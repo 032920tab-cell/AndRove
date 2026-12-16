@@ -189,20 +189,14 @@ fn store(lua: &Lua, world: u64, pairs: BTreeSet<(String, String)>) {
     lua.set_app_data(ActiveContacts { world, pairs });
 }
 
-/// Live character contacts are sampled separately from the local solver.
-/// Only expose pairs still in the same Workspace as the query part.
+/// A poll is not a subscription. Sample just this endpoint without
+/// replacing the event history or requiring a per-frame scene scan.
 pub(crate) fn append_contacts(lua: &Lua, ctx: &world::WorldRef, id: &str, ids: &mut Vec<String>) {
-    let Some(active) = lua.app_data_ref::<ActiveContacts>() else { return };
-    let w = ctx.borrow();
-    if active.world != w.uid || active.pairs.is_empty() || !w.nodes.is_live(id) { return; }
-    let Some(root) = w.services.get("Workspace") else { return };
-    if !in_workspace(ctx, id, root) { return; }
+    if world::uses_actor_namespace(ctx) || !ctx.borrow().nodes.is_live(id) { return; }
+    let Some(pairs) = sample(lua, ctx, &BTreeSet::from([id]), false) else { return };
     let previous = ids.len();
-    for (a, b) in &active.pairs {
-        let other = if a == id { b } else if b == id { a } else { continue };
-        if w.nodes.is_live(other) && in_workspace(ctx, other, root) {
-            ids.push(other.clone());
-        }
+    for (a, b) in pairs {
+        if a == id { ids.push(b); } else if b == id { ids.push(a); }
     }
     if previous != 0 && ids.len() != previous {
         ids.sort_unstable();
@@ -230,21 +224,24 @@ pub(crate) fn note_owned_mover(lua: &Lua, id: &str) {
 
 /// The remembered movers that are still live, unanchored, touchable parts in
 /// Workspace and not part of `character`; the rest are forgotten.
-fn owned_movers(lua: &Lua, ctx: &world::WorldRef, workspace: &str, character: Option<&str>) -> Vec<String> {
-    let Some(mut movers) = lua.remove_app_data::<OwnedMovers>() else {
-        return Vec::new();
-    };
-    movers.0.retain(|id| {
+fn owned_movers(lua: &Lua, ctx: &world::WorldRef, workspace: &str, character: Option<&str>,
+    prune: bool) -> Vec<String> {
+    let eligible = |id: &String| {
         ctx.borrow().nodes.is_live(id)
-            && can_touch(ctx, id)
             && local_physics::read_bool(ctx, id, "Anchored") != Some(true)
             && in_workspace(ctx, id, workspace)
             && character.is_none_or(|character| !in_workspace(ctx, id, character))
-    });
-    let live = movers.0.clone();
-    if !live.is_empty() {
-        lua.set_app_data(movers);
+    };
+    if !prune {
+        return lua.app_data_ref::<OwnedMovers>().map(|m|
+            m.0.iter().filter(|id| eligible(id) && can_touch(ctx,id)).cloned().collect()
+        ).unwrap_or_default();
     }
+    let Some(mut movers) = lua.remove_app_data::<OwnedMovers>() else { return Vec::new() };
+    movers.0.retain(eligible);
+    // CanTouch may be disabled temporarily without ending ownership.
+    let live = movers.0.iter().filter(|id| can_touch(ctx,id)).cloned().collect();
+    if !movers.0.is_empty() { lua.set_app_data(movers); }
     live
 }
 
@@ -266,16 +263,29 @@ pub(super) fn step(lua: &Lua, ctx: &world::WorldRef) -> mlua::Result<()> {
     if observed.is_empty() && previous.is_empty() {
         return Ok(());
     }
+    let listeners = observed.values().flatten().map(String::as_str).collect();
+    let Some(current) = sample(lua, ctx, &listeners, true) else { return Ok(()) };
+    let began: Vec<_> = current.difference(&previous).cloned().collect();
+    let ended: Vec<_> = previous.difference(&current).cloned().collect();
+    store(lua, world_key, current);
+    for (listener, part) in began {
+        fire_pair(lua, ctx, &listener, &part, "Touched")?;
+    }
+    for (listener, part) in ended {
+        fire_pair(lua, ctx, &listener, &part, "TouchEnded")?;
+    }
+    Ok(())
+}
+
+fn sample(lua: &Lua, ctx: &world::WorldRef, listeners: &BTreeSet<&str>, prune: bool)
+    -> Option<BTreeSet<(String, String)>> {
     let character = local_physics::live_driven_character(lua, ctx);
     let has_movers = lua.app_data_ref::<OwnedMovers>().is_some_and(|movers| !movers.0.is_empty());
     if character.is_none() && !has_movers {
         // No character (or local physics owns it): contacts end silently, as on a respawn.
-        return Ok(());
+        return None;
     }
-    let workspace = ctx.borrow().services.get("Workspace").cloned();
-    let Some(workspace) = workspace else {
-        return Ok(());
-    };
+    let workspace = ctx.borrow().services.get("Workspace").cloned()?;
     let mut parts: Vec<(String, Box3, Option<ContactShape>)> = character
         .as_deref()
         .map(|character| world::descendants(ctx, character))
@@ -285,7 +295,7 @@ pub(super) fn step(lua: &Lua, ctx: &world::WorldRef) -> mlua::Result<()> {
         .filter_map(|id| Box3::of(ctx, &id).map(|shape| (id, shape, None)))
         .collect();
     let character_count = parts.len();
-    for id in owned_movers(lua, ctx, &workspace, character.as_deref()) {
+    for id in owned_movers(lua, ctx, &workspace, character.as_deref(), prune) {
         if let Some(shape) = Box3::of(ctx, &id) {
             parts.push((id, shape, None));
         }
@@ -300,7 +310,6 @@ pub(super) fn step(lua: &Lua, ctx: &world::WorldRef) -> mlua::Result<()> {
                 max[i] = max[i].max(shape.center[i] + shape.extents[i]);
             }
         }
-        let listeners: BTreeSet<&String> = observed.values().flatten().collect();
         // A listener on a limb or owned mover needs passive scenery too.
         // Scan the shared broad phase once for the listening bodies only;
         // CanQuery and CanCollide are independent of touch eligibility.
@@ -308,7 +317,7 @@ pub(super) fn step(lua: &Lua, ctx: &world::WorldRef) -> mlua::Result<()> {
         let mut terrain = Vec::new();
         let mut watched = Vec::new();
         for (index,(id, shape, _)) in parts.iter().enumerate() {
-            if listeners.contains(id) { watched.push((index,*shape)); }
+            if listeners.contains(id.as_str()) { watched.push((index,*shape)); }
         }
         if !watched.is_empty() {
             let low = std::array::from_fn(|i| watched.iter().map(|(_,s)| s.center[i]-s.extents[i])
@@ -318,7 +327,7 @@ pub(super) fn step(lua: &Lua, ctx: &world::WorldRef) -> mlua::Result<()> {
             let w = ctx.borrow();
             let rows = geometry::RayCache::navigation_rows(&w);
             for id in rows.navigation_candidates(low, high) {
-                if observed.values().any(|ids| ids.contains(id)) { continue; }
+                if listeners.contains(id) { continue; }
                 if w.nodes.class_name(id) == Some("Terrain") {
                     terrain.push(id.to_owned());
                     continue;
@@ -338,22 +347,22 @@ pub(super) fn step(lua: &Lua, ctx: &world::WorldRef) -> mlua::Result<()> {
             }).as_ref().is_some_and(|g| g.excludes(a,b))
         };
         // Terrain is one contact per body, even across multiple solid cells.
-        for ground in terrain.iter().chain(listeners.iter().copied()
+        for ground in terrain.iter().map(String::as_str).chain(listeners.iter().copied()
             .filter(|id| ctx.borrow().nodes.class_name(id) == Some("Terrain"))) {
             if !in_workspace(ctx,ground,&workspace)
                 || local_physics::read_bool(ctx,ground,"CanTouch") == Some(false) { continue; }
             let direct = listeners.contains(ground);
             for (id, bounds, cached) in &mut parts {
                 if current.len() >= MAX_PAIRS { break; }
-                if !direct && !listeners.contains(&*id) { continue; }
+                if !direct && !listeners.contains(id.as_str()) { continue; }
                 if !excluded(id,ground) && on_terrain(ctx,ground,id,bounds,cached) {
-                    current.insert(if ground < id { (ground.clone(), id.clone()) }
-                        else { (id.clone(), ground.clone()) });
+                    current.insert(if ground < id.as_str() { (ground.to_owned(), id.clone()) }
+                        else { (id.clone(), ground.to_owned()) });
                 }
             }
         }
         let direct = listeners.iter().copied().take(MAX_LISTENERS).map(|id| (id,None));
-        for (listener, passive) in direct.chain(nearby.iter().map(|(id,s)| (id,Some(*s)))) {
+        for (listener, passive) in direct.chain(nearby.iter().map(|(id,s)| (id.as_str(),Some(*s)))) {
             if !ctx.borrow().nodes.is_live(listener)
                 || !can_touch(ctx, listener)
                 || !in_workspace(ctx, listener, &workspace)
@@ -383,22 +392,13 @@ pub(super) fn step(lua: &Lua, ctx: &world::WorldRef) -> mlua::Result<()> {
                     if !target.touches(&shape, source, part_shape) { continue; }
                     // Either order names the same contact (two listening
                     // movers find it twice); fire_pair fires both sides.
-                    let pair = if *listener <= *part { (listener.clone(), part.clone()) } else { (part.clone(), listener.clone()) };
+                    let pair = if listener <= part.as_str() { (listener.to_owned(), part.clone()) } else { (part.clone(), listener.to_owned()) };
                     current.insert(pair);
                 }
             }
         }
     }
-    let began: Vec<_> = current.difference(&previous).cloned().collect();
-    let ended: Vec<_> = previous.difference(&current).cloned().collect();
-    store(lua, world_key, current);
-    for (listener, part) in began {
-        fire_pair(lua, ctx, &listener, &part, "Touched")?;
-    }
-    for (listener, part) in ended {
-        fire_pair(lua, ctx, &listener, &part, "TouchEnded")?;
-    }
-    Ok(())
+    Some(current)
 }
 
 /// Each part's signal gets the other part, as a physical contact gives them.

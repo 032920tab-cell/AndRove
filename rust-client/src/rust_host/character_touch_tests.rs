@@ -251,6 +251,50 @@ fn oriented_boxes_separate_on_a_diagonal_gap_their_bounds_miss() {
 }
 
 #[test]
+fn polling_a_temporarily_disabled_mover_keeps_ownership() {
+    let mut mover = part("body","Body","ws",false,[2.;3],[-84.,211.,-544.]);
+    mover["server_owned"] = json!(true);
+    let (lua,ctx,sched) = setup_with(true,vec![mover]);
+    note_owned_mover(&lua,"body");
+    lua.load(r#"
+        body, sensor = workspace.Body, workspace.Sensor
+        body.CanTouch = false
+        assert(#sensor:GetTouchingParts()==0)
+        hits = 0
+        sensor.Touched:Connect(function(p) if p == body then hits += 1 end end)
+    "#).exec().unwrap();
+    pump(&lua,&ctx,&sched,1);
+    lua.load("assert(hits==0); body.CanTouch=true").exec().unwrap();
+    pump(&lua,&ctx,&sched,2);
+    lua.load("assert(hits==1 and table.find(body:GetTouchingParts(),sensor))").exec().unwrap();
+}
+
+#[test]
+fn polling_contacts_needs_no_connections_and_does_not_consume_events() {
+    let mut floor = part("floor","Floor","ws",true,[12.,2.,12.],[0.,1.,0.]);
+    floor["properties"]["CanCollide"] = json!(true);
+    let (lua,ctx,sched) = setup_with(true,vec![floor]);
+    pump(&lua,&ctx,&sched,2);
+    lua.load(r#"
+        root, floor = workspace.Tester.HumanoidRootPart, workspace.Floor
+        function check(expected)
+            local a,b = root:GetTouchingParts(), floor:GetTouchingParts()
+            assert((table.find(a,floor) ~= nil) == expected, "missing floor")
+            assert((table.find(b,root) ~= nil) == expected, "missing character")
+            assert(not table.find(a,workspace.Tester.Torso))
+        end
+        check(true)
+        hits = 0
+        root.Touched:Connect(function(p) if p == floor then hits += 1 end end)
+        check(true)
+    "#).exec().unwrap();
+    pump(&lua,&ctx,&sched,2);
+    lua.load("assert(hits==1); floor.Position=Vector3.new(0,-5,0)").exec().unwrap();
+    pump(&lua,&ctx,&sched,1);
+    lua.load("check(false)").exec().unwrap();
+}
+
+#[test]
 fn terrain_only_listener_tracks_live_character_without_limb_listeners() {
     let (lua,ctx,sched) = setup(true);
     lua.load(r#"
