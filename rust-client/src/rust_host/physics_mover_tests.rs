@@ -1981,6 +1981,49 @@ fn offset_box_can_grip_a_smaller_turntable_without_tipping() {
 }
 
 #[test]
+fn cylinder_conveyor_balances_axial_force_and_rolls_across_the_axle() {
+    run(r#"
+        workspace.Gravity=120
+        local props=PhysicalProperties.new(1,.5,0)
+        local floor=body(0)
+        floor.Size=v(40,2,40)
+        floor.Position=v(0,48,0)
+        floor.Anchored,floor.CanCollide=true,true
+        floor.CustomPhysicalProperties=props
+        for _,cap in {false,true} do
+            for _,speed in {v(.12,0,0),v(-.12,0,.3),v(2,0,0)} do
+                local drum=body(0)
+                drum.Shape=Enum.PartType.Cylinder
+                drum.Size=if cap then v(2,4,4) else v(4,2,2)
+                if cap then drum.CFrame=CFrame.new(drum.Position)*CFrame.Angles(0,0,math.pi/2) end
+                drum.CustomPhysicalProperties=props
+                drum.CanCollide=true
+                floor.AssemblyLinearVelocity=speed
+                workspace:StepPhysics(1/240,{drum})
+                local roll=if cap then 0 else speed.Z/3
+                local z=if cap then speed.Z else roll
+                local target=v(speed.X,0,z)
+                local scale=math.min(1,.25/target.Magnitude)
+                near(drum.AssemblyAngularVelocity,v(-2*roll*scale,0,0),"no pitch "..tostring(cap))
+                near(drum.AssemblyLinearVelocity,target*scale,"conveyor")
+                drum:Destroy()
+            end
+        end
+        -- The belt would need half a stud of pressure shift, but the
+        -- supported line extends only a quarter stud in either direction.
+        floor.Size=v(.5,2,40)
+        floor.AssemblyLinearVelocity=v(2,0,0)
+        local drum=body(0)
+        drum.Shape=Enum.PartType.Cylinder
+        drum.Size=v(4,2,2)
+        drum.CustomPhysicalProperties=props
+        drum.CanCollide=true
+        workspace:StepPhysics(1/240,{drum})
+        assert(drum.AssemblyAngularVelocity.Z>0,"short support must allow tipping")
+    "#)
+}
+
+#[test]
 fn rolling_contact_transfers_turntable_yaw_without_lateral_drift() {
     run(r#"
         workspace.Gravity=120

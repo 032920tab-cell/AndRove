@@ -2827,6 +2827,40 @@ fn support_patch_impulse(
     Some(restitution)
 }
 
+// A supported cylinder can shift normal pressure along its axle, or
+// across its entire end cap. Only transverse slip rolls a drum. Return
+// the usual point response to the caller when pressure would leave the rim.
+fn cylinder_traction(
+    body:&SimulatedAssembly, face:summaries::Face, local:&ContactArm,
+    tangent:[f64;3], impulse:f64, budget:f64,
+) -> Option<([f64;3],[f64;3])> {
+    if body.shape!=2 || body.compound() || body.local_mesh.is_some() || impulse<=0. {
+        return None;
+    }
+    let n = face.normal;
+    let axle = col0(&body.rot);
+    let height = -dot3(local.arm,n);
+    if height<=0. || len3(cross3(local.arm,n))>1e-6 { return None; }
+    let cap = face.area>0.;
+    let (balanced,rolling,extent) = if cap {
+        let radius = body.half_size[1].min(body.half_size[2]);
+        if len3(cross3(axle,n))>1e-7 || len3(cross3(body.ang_vel,n))>1e-7
+            || face.area < std::f64::consts::PI*radius*radius*(1.-1e-6) { return None; }
+        (scale3(tangent,-body.mass),[0.;3],radius)
+    } else {
+        let across = cross3(axle,n);
+        if face.length<=1e-7 || dot3(axle,n).abs()>1e-7
+            || dot3(across,body.ang_vel).abs()>1e-7 { return None; }
+        let axial = scale3(axle,-dot3(tangent,axle)*body.mass);
+        let roll = scale3(across,-dot3(tangent,across)/local.response(body,across));
+        (axial,roll,0.5*face.length)
+    };
+    let request = add3(balanced,rolling);
+    let scale = (budget/len3(request).max(1e-12)).min(1.);
+    if height*len3(balanced)*scale > extent*impulse { return None; }
+    Some((scale3(request,scale),cross3(local.arm,scale3(rolling,scale))))
+}
+
 pub(super) fn fixed_impulse(
     ctx: &world::WorldRef,
     body: &mut SimulatedAssembly,
@@ -2964,7 +2998,14 @@ pub(super) fn fixed_impulse(
         let tangent = sub3(slip, scale3(n, dot3(slip, n)));
         let speed = len3(tangent);
         let mut drag = 0.;
-        if speed > 1e-7 {
+        let cylinder = if share==1. && speed>1e-7 {
+            cylinder_traction(body,face,&local,tangent,impulse,budget)
+        } else { None };
+        if let Some((push,turn)) = cylinder {
+            drag = len3(push);
+            linear = add3(linear,push);
+            angular = add3(angular,turn);
+        } else if speed > 1e-7 {
             body.ensure_inertia(ctx);
             let axis = scale3(tangent, 1. / speed);
             // On a fully supported box the pressure center can shift to
