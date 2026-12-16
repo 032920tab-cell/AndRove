@@ -251,6 +251,40 @@ fn oriented_boxes_separate_on_a_diagonal_gap_their_bounds_miss() {
 }
 
 #[test]
+fn live_touch_excludes_indirect_welds_and_rechecks_stationary_pairs() {
+    let (lua,ctx,sched) = setup(true);
+    lua.load(r#"
+        head, sensor = workspace.Tester.Head, workspace.Sensor
+        sensor.CFrame = CFrame.new(0,5,0)
+        local link = Instance.new("Part",workspace)
+        link.CanTouch, link.CanCollide = false,false
+        link.CFrame = head.CFrame
+        local first = Instance.new("WeldConstraint",link)
+        first.Part0, first.Part1 = head,link
+        last = Instance.new("WeldConstraint",link)
+        last.Part0, last.Part1 = link,sensor
+        assert(first.Active and last.Active)
+        events = {}
+        sensor.Touched:Connect(function(p) if p == head then table.insert(events,"enter") end end)
+        sensor.TouchEnded:Connect(function(p) if p == head then table.insert(events,"exit") end end)
+        function check(active)
+            assert((table.find(head:GetTouchingParts(),sensor) ~= nil) == active)
+            assert((table.find(sensor:GetTouchingParts(),head) ~= nil) == active)
+        end
+    "#).exec().unwrap();
+    pump(&lua,&ctx,&sched,2);
+    assert_eq!(eval::<usize>(&lua,"return #events"),0);
+    lua.load("check(false); last.Enabled=false").exec().unwrap();
+    pump(&lua,&ctx,&sched,2);
+    lua.load("check(true); last.Enabled=true").exec().unwrap();
+    pump(&lua,&ctx,&sched,2);
+    lua.load("check(false); last:Destroy()").exec().unwrap();
+    pump(&lua,&ctx,&sched,2);
+    lua.load("check(true)").exec().unwrap();
+    assert_eq!(eval::<String>(&lua,"return table.concat(events,',')"),"enter,exit,enter");
+}
+
+#[test]
 fn polling_a_temporarily_disabled_mover_keeps_ownership() {
     let mut mover = part("body","Body","ws",false,[2.;3],[-84.,211.,-544.]);
     mover["server_owned"] = json!(true);

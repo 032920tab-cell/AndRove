@@ -20,7 +20,7 @@
 //! moved this way are remembered (`note_owned_mover`) and tested like
 //! character parts while they stay live, unanchored BaseParts.
 
-use super::super::{geometry::{self, FixedGeometry, PosedPrimitive}, signals, world};
+use super::super::{geometry::{self, FixedGeometry, PosedPrimitive}, joint_graph, signals, world};
 use super::local_physics;
 use mlua::{Lua, MultiValue};
 use std::collections::BTreeSet;
@@ -361,6 +361,25 @@ fn sample(lua: &Lua, ctx: &world::WorldRef, listeners: &BTreeSet<&str>, prune: b
                 }
             }
         }
+        // A rigid assembly cannot touch itself, even through intermediate
+        // parts without CanTouch. Only label components for overlapping pairs.
+        let graph = std::cell::OnceCell::new();
+        let mut labels = joint_graph::FastMap::default();
+        let mut covered = Default::default();
+        let mut joined = |a: &str, b: &str| {
+            let Some(graph) = graph.get_or_init(||
+                joint_graph::Graph::build(ctx, joint_graph::Scope::Rigid).ok()
+            ) else { return false };
+            let Some((key,_)) = graph.incident.get_key_value(a) else { return false };
+            if !graph.incident.contains_key(b) { return false; }
+            if !labels.contains_key(a) {
+                let Ok(others) = graph.connected_ids(key, &mut covered) else { return false };
+                let label = labels.len();
+                labels.insert(key.as_str(), label);
+                labels.extend(others.into_iter().map(|part| (part,label)));
+            }
+            labels.get(a) == labels.get(b)
+        };
         let direct = listeners.iter().copied().take(MAX_LISTENERS).map(|id| (id,None));
         for (listener, passive) in direct.chain(nearby.iter().map(|(id,s)| (id.as_str(),Some(*s)))) {
             if !ctx.borrow().nodes.is_live(listener)
@@ -386,7 +405,7 @@ fn sample(lua: &Lua, ctx: &world::WorldRef, listeners: &BTreeSet<&str>, prune: b
                 if current.len() < MAX_PAIRS
                     && shape.overlaps(part_shape)
                 {
-                    if excluded(listener, part) { continue; }
+                    if excluded(listener, part) || joined(part, listener) { continue; }
                     let source = cached.get_or_insert_with(|| ContactShape::load(ctx, part));
                     let target = detail.get_or_insert_with(|| ContactShape::load(ctx, listener));
                     if !target.touches(&shape, source, part_shape) { continue; }
