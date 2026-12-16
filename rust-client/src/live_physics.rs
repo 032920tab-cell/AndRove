@@ -4766,6 +4766,37 @@ mod tests {
     }
 
     #[test]
+    fn predicted_jump_requires_current_support_after_platform_streaming() {
+        use prediction_rewind::{Rewind, StepInput};
+        for (mapped, replacement, can_jump) in [
+            (true, None, false),
+            (true, Some(-0.5), false),
+            (true, Some(0.0), true),
+            (false, None, true),
+        ] {
+            let mut body = snapshot();
+            body.body.center = [0., 0.5, 0.];
+            body.body.grounded = true;
+            if !mapped {
+                body.surfaces.clear();
+            }
+            let mut sim = LivePhysicsSimulator::from_received(body.clone()).unwrap();
+            let mut rewind = Rewind::default();
+            rewind.advance(&mut sim, 100, Some(server_pose(96, [0., 0.5, 0.], 0.)), 0.).unwrap();
+            body.surfaces.clear();
+            if let Some(top) = replacement {
+                body.surfaces.push(Aabb::new([-10., -1., -10.], [10., top, 10.]).unwrap());
+            }
+            sim.set_surfaces(LivePhysicsSimulator::from_received(body).unwrap().surfaces);
+            rewind.record_input(1, 101, StepInput { direction: [0.; 3], jump: Some(50.) });
+            rewind.advance(&mut sim, 101, None, 0.).unwrap();
+            assert_eq!(rewind.jumped, can_jump, "mapped={mapped} replacement={replacement:?}");
+            assert!(!sim.state.grounded);
+            assert_eq!(sim.state.velocity[1] > 0., can_jump);
+        }
+    }
+
+    #[test]
     fn streamed_platform_replaces_the_fallback_before_the_next_server_pose() {
         use prediction_rewind::{Rewind, StepInput};
         let mut body = snapshot();

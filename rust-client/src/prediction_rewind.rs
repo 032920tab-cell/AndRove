@@ -264,6 +264,13 @@ impl Rewind {
     fn simulate(&mut self, simulator: &mut LivePhysicsSimulator, step: u32) -> Result<bool, LivePhysicsError> {
         let input = self.input_at(step);
         let hint = if self.mapped_floor { None } else { self.floor };
+        // Grounded belongs to the preceding step. A streamed platform can
+        // disappear before takeoff, including when replaying an old input.
+        if self.mapped_floor && input.jump.is_some() && simulator.state.grounded {
+            let center = simulator.state.center;
+            let foot = center[1] - simulator.state.half_size[1];
+            simulator.state.grounded = Self::has_support(simulator, center, foot);
+        }
         let jumped = simulator.step_once(input.direction, input.jump, hint)?;
         self.apply_block(simulator, &input);
         if jumped {
@@ -357,13 +364,17 @@ impl Rewind {
         self.check_floor_geometry(simulator, pose.center, foot);
     }
 
-    fn check_floor_geometry(&mut self, simulator: &mut LivePhysicsSimulator, center: [f64; 3], foot: f64) {
+    fn has_support(simulator: &mut LivePhysicsSimulator, center: [f64; 3], foot: f64) -> bool {
         let dims = simulator.dimensions();
         let params = simulator.motion_params();
-        self.mapped_floor = crate::humanoid_motion::probe_floor(
+        crate::humanoid_motion::probe_floor(
             &simulator.surfaces, center, &dims, &params,
             dims.leg + FLOOR_SNAP, &mut simulator.scratch,
-        ).is_some_and(|hit| (hit.height - foot).abs() < FLOOR_SNAP);
+        ).is_some_and(|hit| (hit.height - foot).abs() < FLOOR_SNAP)
+    }
+
+    fn check_floor_geometry(&mut self, simulator: &mut LivePhysicsSimulator, center: [f64; 3], foot: f64) {
+        self.mapped_floor = Self::has_support(simulator, center, foot);
         self.fallback_scene = if self.mapped_floor { Default::default() }
             else { std::sync::Arc::downgrade(&simulator.surfaces) };
     }
