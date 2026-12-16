@@ -694,10 +694,6 @@ pub(crate) fn two_end_drive(class:&str) -> bool {
         "PrismaticConstraint"|"CylindricalConstraint")
 }
 
-pub(crate) fn hinge_ready(view:&WorldView,id:&str) -> bool {
-    matches!(distance_ends(view,id,None),Some(Ok(_)))
-}
-
 type DistanceEnd = (String,crate::character_contacts::Frame);
 
 // No link (disabled, disconnected, or outside this workspace) is distinct

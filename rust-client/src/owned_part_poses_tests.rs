@@ -301,6 +301,28 @@ fn joint_enable_changes_release_and_reconnect_independent_parts() {
 }
 
 #[test]
+fn inactive_hinges_do_not_freeze_independent_parts() {
+    for (parent,other) in [("workspace","bone"),("workspace","other_world_part"),("other_world","1:8")] {
+        let mut store = world();
+        store.apply_delta(&json!({"version":1,"delta":true,"sequence":17,"actions":[
+            {"sequence":11,"kind":"create","node":{"id":"other_world","class_name":"Workspace","properties":{}}},
+            {"sequence":12,"kind":"create","node":{"id":"other_world_part","class_name":"Part","parent":"other_world","properties":{}}},
+            {"sequence":13,"kind":"create","node":{"id":"1:8","class_name":"Part","parent":"workspace","properties":{}}},
+            {"sequence":14,"kind":"create","node":{"id":"bone","class_name":"Bone","parent":"1:7","properties":{}}},
+            {"sequence":15,"kind":"create","node":{"id":"a","class_name":"Attachment","parent":"1:7","properties":{}}},
+            {"sequence":16,"kind":"create","node":{"id":"b","class_name":"Attachment","parent":other,"properties":{}}},
+            {"sequence":17,"kind":"create","node":{"id":"joint","class_name":"HingeConstraint","parent":parent,
+                "properties":{"Attachment0":{"$ref":"a"},"Attachment1":{"$ref":"b"}}}}
+        ]})).unwrap();
+        let mut model = OwnedPartPoses::default();
+        model.observe(&[intent()]);
+        assert_eq!(model.prepare(&store.view(),&parents(),9,true).len(),1,"{parent} {other} {}",model.report());
+        let topology = model.topology.borrow();
+        assert!(topology.connected.is_empty() && topology.hinge_frames.is_empty());
+    }
+}
+
+#[test]
 fn hinge_membership_tracks_late_nested_attachment_frames() {
     let mut store = world();
     store.apply_delta(&json!({"version":1,"delta":true,"sequence":15,"actions":[

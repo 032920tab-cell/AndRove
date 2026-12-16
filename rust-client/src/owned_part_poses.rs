@@ -192,17 +192,31 @@ impl OwnedPartPoses {
             // Keep incomplete replicated hinges guarded until both endpoints
             // are available. Complete hinges are solved as independent bodies.
             if node.class_name()=="HingeConstraint" {
-                for key in ["Attachment0","Attachment1"] {
-                    let Some(reference) = node.property(key) else { continue };
-                    let Some(mut id) = reference["$ref"].as_str() else { continue };
+                use crate::owned_part_scene::{attachment_part,attachment_frame_ready,workspace};
+                let Some(root) = workspace(view,node.id()) else { return };
+                let refs = [node.property("Attachment0"),node.property("Attachment1")];
+                let sockets = refs.each_ref().map(|v|v.as_ref()?.get("$ref")?.as_str());
+                let parts = sockets.map(|s|s.and_then(|id|attachment_part(view,id)));
+                // A same-body hinge has no relative motion. Cross-world
+                // references are inactive, not a partially loaded assembly.
+                if parts[0].is_some() && parts[0]==parts[1] { return; }
+                if parts.iter().flatten().any(|p|workspace(view,p).as_ref()!=Some(&root)) { return; }
+                let mut ready = parts.iter().all(Option::is_some);
+                for mut id in sockets.into_iter().flatten() {
                     for _ in 0..256 {
-                        if !matches!(view.class_name(id),Some("Bone"|"Attachment")) || hinge_frames.contains_key(id) { break; }
-                        hinge_frames.insert(shared_node_id(view,id),crate::owned_part_scene::attachment_frame_ready(view,id));
+                        if !matches!(view.class_name(id),Some("Bone"|"Attachment")) { break; }
+                        ready &= *hinge_frames.entry(shared_node_id(view,id))
+                            .or_insert_with(||attachment_frame_ready(view,id));
                         let Some(parent) = view.parent(id) else { break };
                         id = parent;
                     }
                 }
-                if crate::owned_part_scene::hinge_ready(view,node.id()) { return; }
+                if !ready {
+                    for part in parts.into_iter().flatten() {
+                        connected.insert(shared_node_id(view,part));
+                    }
+                }
+                return;
             }
             if node.class_name() == "WeldConstraint" || is_a(node.class_name(), "JointInstance", parents) {
                 // Use the same endpoint precedence as the received weld solver.
