@@ -275,14 +275,14 @@ fn solve(
                 *failed = index;
                 let Solved { frame,path,loads } = &mut m.solved;
                 predicted.push((path.len(),step_in_scene(scene,view,&m.id,&m.root,frame,m.size,
-                    remaining,m.gravity,loads,path,!scene.listeners.is_empty())?));
+                    remaining,m.gravity,loads,path,!loads.peers.is_empty() || !scene.listeners.is_empty())?));
             }
             let sweep = |i:usize| {
                 let m = &members[i];
-                (&m.solved.frame,predicted[i].1.position,m.size,m.solved.loads.primitive.unwrap_or(1))
+                (&m.solved.path[predicted[i].0..],m.size,m.solved.loads.primitive.unwrap_or(1))
             };
             let hit = pairs.iter().filter_map(|&(i,j,contact)| {
-                let (t,p,n) = owned_pair_hit(sweep(i),sweep(j),remaining)?;
+                let (t,p,n) = owned_pair_hit(sweep(i),sweep(j))?;
                 Some((t,i,j,contact,p,n))
             }).min_by(|a,b| a.0.total_cmp(&b.0));
             let elapsed = hit.map_or(remaining,|h| h.0);
@@ -291,6 +291,7 @@ fn solve(
                 let Solved { frame,path,loads } = &mut m.solved;
                 if elapsed>=remaining {
                     *frame = end;
+                    if scene.listeners.is_empty() { path.truncate(checkpoint); }
                 } else {
                     path.truncate(checkpoint);
                     if elapsed>1e-12 {

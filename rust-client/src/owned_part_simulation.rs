@@ -33,7 +33,7 @@ fn step_in_scene(scene: &Scene, view: &WorldView, id: &str, root: &str,
                     max[i] = max[i].max(start.position[i]).max(end[i]);
                 }
             }
-            if trace && (start.position != end || start.angular != [0.;3]) {
+            if trace && (!loads.peers.is_empty() || start.position != end || start.angular != [0.;3]) {
                 path.push((start.clone(),end,duration));
             }
         })?;
@@ -1669,6 +1669,39 @@ mod scene_cache_tests {
                 assert!((p.linear[0]+1200.).abs()<1e-4 && (q.linear[0]-600.).abs()<1e-4,"{first} {second} {p:?} {q:?}");
                 assert!((p.position[0]+8./3.).abs()<1e-5 && (q.position[0]-17./6.).abs()<1e-5,"{p:?} {q:?}");
             }
+        }
+    }
+
+    #[test]
+    fn owned_moving_pairs_follow_wall_rebound_before_transfer() {
+        let parents = HashMap::from([("Part".into(),"BasePart".into())]);
+        let mut nodes = vec![
+            json!({"id":"ws","class_name":"Workspace","received_creation_complete":true,"properties":{"Gravity":0.}}),
+            json!({"id":"wall","class_name":"Part","parent":"ws","received_creation_complete":true,
+                "properties":{"Anchored":true,"CanCollide":true,"Size":{"$vector3":[2,40,40]},
+                    "CustomPhysicalProperties":{"$physical_properties":[1,0,1,1,1]},
+                    "CFrame":{"position":[4,0,0],"rotation_id":2}}})];
+        let parts = [("1:1",0.),("1:2",-5.)];
+        for (id,_) in parts {
+            nodes.push(json!({"id":id,"class_name":"Part","parent":"ws","received_creation_complete":true,
+                "properties":{"Mass":1.,"Shape":0,"Size":{"$vector3":[2,2,2]},"NetworkOwnerV3":9,
+                    "CanCollide":true,"CustomPhysicalProperties":{"$physical_properties":[1,0,1,1,1]}}}));
+        }
+        let store = created(json!(nodes));
+        let view = store.view();
+        let mut owner = OwnedPartPoses::default();
+        for (id,x) in parts {
+            owner.observe(&[json!({"kind":"OwnedPartCFrame","instance_id":id,"received_sequence":3,
+                "created_sequence":view.read_only_node(id).unwrap().created_sequence(),"received_owner":9,
+                "cframe":{"$cframe":{"position":[x,0,0],"rotation":[1,0,0,0,1,0,0,0,1]}}})]);
+        }
+        owner.advance(&view,&parents,9,true,0.);
+        owner.simulation.bodies.get_mut("1:1").unwrap().frame.linear[0]=1920.;
+        let step = owner.advance(&view,&parents,9,true,1./240.);
+        assert_eq!(step.parts.len(),2,"{:?}",owner.simulation.skipped);
+        // Eight studs of travel: two to wall, five back to contact, one transferred.
+        for (p,(x,v)) in step.parts.iter().zip([(-3.,0.),(-6.,-1920.)]) {
+            assert!((p.position[0]-x).abs()<1e-4 && (p.linear[0]-v).abs()<1e-5,"{p:?}");
         }
     }
 

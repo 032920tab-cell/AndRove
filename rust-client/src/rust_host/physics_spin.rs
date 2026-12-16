@@ -504,15 +504,33 @@ fn owned_flight(start: &crate::owned_part_poses::PartFrame, end: [f64;3], size: 
         linear: scale3(delta, dt.recip()), offset: 0., tumble }
 }
 
-type PairSweep<'a> = (&'a crate::owned_part_poses::PartFrame,[f64;3],[f64;3],i64);
-pub(crate) fn owned_pair_hit(a: PairSweep<'_>, b: PairSweep<'_>, dt:f64)
+type PairSweep<'a> = (&'a [(crate::owned_part_poses::PartFrame,[f64;3],f64)],[f64;3],i64);
+pub(crate) fn owned_pair_hit(a: PairSweep<'_>, b: PairSweep<'_>)
     -> Option<(f64,[f64;3],[f64;3])> {
-    let radius = (len3(a.2)+len3(b.2))*0.5+1e-5;
-    if (0..3).any(|k| a.0.position[k].min(a.1[k]) > b.0.position[k].max(b.1[k])+radius
-        || b.0.position[k].min(b.1[k]) > a.0.position[k].max(a.1[k])+radius) { return None; }
-    let flight = |p:PairSweep<'_>| owned_flight(p.0,p.1,p.2,dt,p.3);
-    let (time,face) = cast(flight(a),flight(b),dt,false).ok()??;
-    Some((time,face.point,face.normal))
+    // Merge the two timelines. A wall bounce can reverse either trajectory
+    // midway through a flight of the other body, including its free spin.
+    let radius = (len3(a.1)+len3(b.1))*0.5+1e-5;
+    let (mut ta,mut tb) = (0_f64,0_f64);
+    let (mut left,mut right) = (a.0.iter(),b.0.iter());
+    let (mut pa,mut pb) = (left.next()?,right.next()?);
+    loop {
+        let (ea,eb) = (ta+pa.2,tb+pb.2);
+        let start = ta.max(tb);
+        let dt = ea.min(eb)-start;
+        if dt>1e-12 && !(0..3).any(|k|
+            pa.0.position[k].min(pa.1[k]) > pb.0.position[k].max(pb.1[k])+radius ||
+            pb.0.position[k].min(pb.1[k]) > pa.0.position[k].max(pa.1[k])+radius) {
+            let mut p = owned_flight(&pa.0,pa.1,a.1,pa.2,a.2);
+            let mut q = owned_flight(&pb.0,pb.1,b.1,pb.2,b.2);
+            p.offset = start-ta;
+            q.offset = start-tb;
+            if let Ok(Some((time,face))) = cast(p,q,dt,false) {
+                return Some((start+time,face.point,face.normal));
+            }
+        }
+        if ea<=eb { ta=ea; pa=left.next()?; }
+        if eb<=ea { tb=eb; pb=right.next()?; }
+    }
 }
 
 type PairBody<'a> = (&'a mut crate::owned_part_poses::PartFrame,f64,[f64;3]);
