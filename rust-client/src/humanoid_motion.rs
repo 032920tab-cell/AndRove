@@ -132,7 +132,7 @@ impl Floor {
             i => floor_corners(dims.root_half)[i as usize - 1],
         };
         BodyContact {
-            point: [origin[0] + dx, self.height, origin[2] + dz],
+            point: [origin[0] + velocity[0] * elapsed + dx, self.height, origin[2] + velocity[2] * elapsed + dz],
             normal: self.normal, velocity, fraction,
             position: [origin[0] + velocity[0] * elapsed, y, origin[2] + velocity[2] * elapsed],
         }
@@ -277,7 +277,6 @@ impl Motion {
             }
             floor
         };
-        let mut floor = if rising { None } else { support_at(self.position, reach, scratch) };
         let bottom = self.position[1] - dims.root_half[1];
 
         // Climbing: a truss in front of the body, pushed toward.
@@ -299,6 +298,56 @@ impl Motion {
             }
         }
 
+        let feet = bottom - dims.leg;
+        let diagonal = !was_grounded && !rising && fall > 0. && (v[0] != 0. || v[2] != 0.);
+        // Skip the footprint rays entirely when falling through empty air.
+        let empty = if diagonal && input.floor_hint.is_none() {
+            let [x, y, z] = self.position;
+            let dx = v[0].clamp(-speed_limit, speed_limit) * dt;
+            let dz = v[2].clamp(-speed_limit, speed_limit) * dt;
+            world.query([x + dx.min(0.) - dims.root_half[0], feet - fall - LAND_TOLERANCE, z + dz.min(0.) - dims.root_half[2]],
+                        [x + dx.max(0.) + dims.root_half[0], y, z + dz.max(0.) + dims.root_half[2]], scratch);
+            scratch.is_empty()
+        } else { false };
+        let mut floor = if rising || empty { None } else { support_at(self.position, reach, scratch) };
+        if diagonal && !empty
+            && floor.is_none_or(|f| f.height < feet) {
+            let dx = v[0].clamp(-speed_limit, speed_limit) * dt;
+            let dz = v[2].clamp(-speed_limit, speed_limit) * dt;
+            let [x, y, z] = self.position;
+            let linear = [dx, v[1] * dt, dz];
+            let bend = (end_vy - v[1]) * dt * 0.5;
+            let cast = |ox: f64, oz: f64, probe: u8, scratch: &mut Vec<u32>| {
+                world.falling_foot([x + ox, feet, z + oz], linear, bend, params.max_slope_cos, scratch)
+                    .map(|(_, hit)| Floor { height: hit.position[1], normal: hit.normal, collider: hit.collider, probe })
+            };
+            floor = cast(0., 0., 0, scratch);
+            if floor.is_none() {
+                for (i, (ox, oz)) in floor_corners(dims.root_half).into_iter().enumerate() {
+                    if let Some(hit) = cast(ox, oz, i as u8 + 1, scratch) {
+                        let t = hit.touchdown_time(y, dims, v[1], end_vy, dt) / dt;
+                        if floor.is_none_or(|f| hit.height > f.height)
+                            && !world.point_inside([x + dx*t + ox, y + hit.height - feet, z + dz*t + oz], scratch) {
+                            floor = Some(hit);
+                        }
+                    }
+                }
+            }
+            // A hinted floor has no collider. Check it at its own crossing.
+            if let Some((height, center, half)) = input.floor_hint {
+                let hint = Floor { height, normal: [0.,1.,0.], collider: u32::MAX, probe: 0 };
+                if height <= feet && height >= feet - fall - LAND_TOLERANCE && floor.is_none_or(|f| height > f.height) {
+                    let t = hint.touchdown_time(y, dims, v[1], end_vy, dt) / dt;
+                    if (x + dx*t - center[0]).abs() <= half && (z + dz*t - center[1]).abs() <= half {
+                        floor = Some(hint);
+                    }
+                }
+            }
+            if floor.is_none() {
+                floor = support_at([x + dx, y - fall, z + dz], dims.leg + LAND_TOLERANCE, scratch)
+                    .filter(|f| f.height <= feet - fall + 1e-7);
+            }
+        }
         let mut grounded = false;
         let mut target_y = None;
         // Vertical speed at the start of an airborne step (exact ballistic move).

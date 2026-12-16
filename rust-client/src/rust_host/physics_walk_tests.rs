@@ -1463,6 +1463,36 @@ fn moving_welded_platform_reports_the_deck_instead_of_the_chassis() {
 }
 
 #[test]
+fn diagonal_fall_uses_the_footprint_at_impact_not_either_frame_endpoint() {
+    run_after(r#"
+        workspace.Gravity=180
+        local t=2/(120+math.sqrt(120^2+360))
+        expectedX=16*t
+        local target=block(expectedX,19.5,0,.08,1,.2)
+        local stale=block(0,19.75,0,.08,1,.2)
+        local late=block(16/60,19.75,0,.08,1,.2)
+        root.CFrame=CFrame.new(0,24,0)
+        root.AssemblyLinearVelocity=v(0,-120,0)
+        walk()
+        root:BindToCollisionSummaries(function(rows)
+            for _,p in rows do
+                if p.Part1==target then landed=landed or p end
+                if p.Part1==stale then wrong=true end
+                if p.Part1==late then nextStep=nextStep or p.Time end
+            end
+        end)
+        steps(1)
+        assert(math.abs(root.Position.Y-23)<.0001,tostring(root.Position))
+    "#,r#"
+        assert(landed,"missing target")
+        assert(not wrong,"landed on departed platform")
+        assert(nextStep and nextStep>1/60+1e-6,tostring(nextStep))
+        assert(math.abs(landed.Time-expectedX/16)<1e-6,tostring(landed.Time))
+        assert((landed.Point-Vector3.new(expectedX,20,0)).Magnitude<.0001,tostring(landed.Point))
+    "#);
+}
+
+#[test]
 fn fast_fall_onto_a_belt_includes_walls_beyond_the_initial_walk_range() {
     run(r#"
         workspace.Gravity=0

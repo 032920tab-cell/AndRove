@@ -658,12 +658,23 @@ impl CollisionWorld {
     /// Follow the rising part of a jump, using fractions of the whole step.
     /// The displacement at t is linear*t + [0, bend*t², 0].
     pub(crate) fn jump_head(&self, start: Vec3, linear: Vec3, bend: f64, radius: f64, scratch: &mut Vec<u32>) -> Option<(f64, RayHit)> {
+        let limit = if bend < 0. { (-linear[1] / (2. * bend)).min(1.) } else { 1. };
+        self.sweep_arc(start, linear, bend, radius, limit, |n| n[1] < -1e-6, scratch)
+    }
+
+    /// A downward point probe following the same gravity as the root.
+    pub(crate) fn falling_foot(&self, start: Vec3, linear: Vec3, bend: f64, slope: f64, scratch: &mut Vec<u32>) -> Option<(f64, RayHit)> {
+        self.sweep_arc(start, linear, bend, 0., 1., |n| n[1] >= slope, scratch)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn sweep_arc(&self, start: Vec3, linear: Vec3, bend: f64, radius: f64, mut limit: f64,
+        accept: impl Fn(Vec3) -> bool, scratch: &mut Vec<u32>) -> Option<(f64, RayHit)> {
         let at = |t: f64| [
             start[0] + linear[0] * t,
             start[1] + (linear[1] + bend * t) * t,
             start[2] + linear[2] * t,
         ];
-        let mut limit = if bend < 0. { (-linear[1] / (2. * bend)).min(1.) } else { 1. };
         let end = at(limit);
         self.query(
             std::array::from_fn(|i| start[i].min(end[i]) - radius),
@@ -676,14 +687,14 @@ impl CollisionWorld {
             let mut t = 0.;
             for _ in 0..20 {
                 let position = at(t);
-                // The rising arc is monotone on each axis, so the box
+                // The arc is monotone on each axis, so the box
                 // diagonal bounds the distance to any remaining contact.
                 let probe = radius + length(sub(at(limit), position)) + 1e-6;
                 let Some((normal, depth)) = shape.sphere_contact(position, probe) else { break };
                 let gap = probe - depth - radius;
                 let approach = -dot(linear, normal) - 2. * bend * t * normal[1];
                 if gap <= 1e-7 {
-                    if normal[1] < -1e-6 && approach > EPS && (t > 0. || gap >= -1e-6) {
+                    if accept(normal) && approach > EPS && (t > 0. || gap >= -1e-6) {
                         limit = t;
                         best = Some((t, RayHit { position, normal, collider: i, distance: length(sub(position, start)) }));
                     }
