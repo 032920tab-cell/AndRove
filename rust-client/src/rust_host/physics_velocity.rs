@@ -798,6 +798,47 @@ impl Coupled {
         }
     }
 
+    // Find the constrained minimum in motor coordinates. With only three
+    // axes there are at most 26 non-interior faces, edges and corners.
+    // Check the likely active set first, then the remaining possibilities
+    // if coupling releases a bound or pushes another axis to its cap.
+    fn axis_load(matrix: [[f64; 3]; 3], rhs: [f64; 3], free: [f64; 3], caps: [f64; 3]) -> Option<[f64; 3]> {
+        if (0..3).all(|i| free[i].abs() <= caps[i]) { return Some(free); }
+        let guess = (0..3).fold(0, |mask, i| {
+            let side = if free[i] > caps[i] { 1 } else if free[i] < -caps[i] { 2 } else { 0 };
+            mask + side * [1, 3, 9][i]
+        });
+        for mask in std::iter::once(guess).chain((1..27).filter(|&m| m != guess)) {
+            let sides = [mask % 3, mask / 3 % 3, mask / 9];
+            if (0..3).any(|i| sides[i] != 0 && !caps[i].is_finite()) { continue; }
+            let mut reduced = matrix;
+            let mut target = rhs;
+            for i in 0..3 {
+                if sides[i] == 0 { continue; }
+                let fixed = if sides[i] == 1 { caps[i] } else { -caps[i] };
+                for j in 0..3 {
+                    if sides[j] == 0 { target[j] -= matrix[j][i] * fixed; }
+                    reduced[j][i] = 0.;
+                }
+                reduced[i] = [0.; 3];
+                reduced[i][i] = 1.;
+                target[i] = fixed;
+            }
+            let mut load = geometry::assembly_inertia::solve(reduced, target).ok()?;
+            for i in 0..3 {
+                if sides[i] != 0 { load[i] = target[i]; }
+            }
+            // A clamped axis may miss speed only in the direction in
+            // which the motor has no further impulse available.
+            if (0..3).all(|i| match sides[i] {
+                0 => load[i].abs() <= caps[i],
+                1 => dot3(matrix[i], load) <= rhs[i],
+                _ => dot3(matrix[i], load) >= rhs[i],
+            }) { return Some(load); }
+        }
+        None
+    }
+
     // With a spherical impulse limit the remaining velocity error must
     // be parallel to the motor impulse. Solve (response + lambda I) p
     // = error, choosing lambda so |p| hits the cap. Merely rescaling the
@@ -811,7 +852,10 @@ impl Coupled {
             geometry::assembly_inertia::solve(matrix, rhs).ok()
         };
         let mut load = solve(0., error)?;
-        let Limit::Magnitude(max) = limit else { return Some(load) };
+        let max = match limit {
+            Limit::Axes(caps) => return Self::axis_load(response, error, load, scale3(caps, h)),
+            Limit::Magnitude(max) => max,
+        };
         let cap = max * h;
         let mut size = len3(load);
         if size <= cap { return Some(load); }
@@ -917,7 +961,7 @@ impl Coupled {
                 continue;
             };
             let basis = rows[index].basis;
-            let target = if drive.dimensions < 3 || matches!(drive.limit, Limit::Magnitude(f) if f.is_finite()) {
+            let target = if drive.dimensions < 3 || !matches!(drive.limit, Limit::Magnitude(f) if f.is_infinite()) {
                 Self::balanced_speed(body, rows, drive, &basis, h)
             } else {
                 add3(
@@ -1011,6 +1055,12 @@ impl Coupled {
             has_servos |= matches!(b.movers[row.mover], MoverSpec::BodyPosition(_));
             if let MoverSpec::LinearVelocity(d) = &b.movers[row.mover] {
                 row.basis = d.frame.basis(&b.rot);
+                // Every projection round-trips the accumulated impulse
+                // through the transpose. Remove f32 attachment scale drift
+                // once so repeated passes don't leak high motor loads.
+                if row.basis != IDENTITY_ROT {
+                    row.basis = orthonormalize(row.basis);
+                }
             } else {
                 row.basis = [0.; 9];
             }

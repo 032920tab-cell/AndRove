@@ -5220,6 +5220,40 @@ fn opposing_legacy_velocity_drives_cancel_in_either_order() {
 }
 
 #[test]
+fn rotated_axis_caps_preserve_speed_along_the_unlimited_tangent() {
+    run(r#"
+        for _,axis in {Vector3.xAxis,Vector3.yAxis} do
+            local s=Instance.new("BodyPosition",p)
+            s.P,s.D=0,if axis.X==1 then 1000000 else 100000
+            s.MaxForce=axis*2e9
+        end
+        local motor=linear()
+        motor.ForceLimitsEnabled=true
+        motor.ForceLimitMode=Enum.ForceLimitMode.PerAxis
+        motor.RelativeTo=Enum.ActuatorRelativeTo.Attachment0
+        a.CFrame=CFrame.Angles(0,0,math.pi/4)
+        local force=v(1000480,100480,0)
+        local cap=(force.X+force.Y)/math.sqrt(2)
+        motor.MaxAxesForce=v(cap,2e6,0)
+        motor.MaxPlanarAxesForce=Vector2.new(cap,2e6)
+        motor.PrimaryTangentAxis=Vector3.xAxis
+        motor.SecondaryTangentAxis=Vector3.yAxis
+        for _,plane in {false,true} do
+            motor.VelocityConstraintMode=if plane then Enum.VelocityConstraintMode.Plane else Enum.VelocityConstraintMode.Vector
+            for _,sign in {-1,1} do
+                local goal=sign*(math.sqrt(2)+1)
+                motor.VectorVelocity=v(goal,0,0)
+                motor.PlaneVelocity=Vector2.new(goal,0)
+                p.AssemblyLinearVelocity=v(0,0,3)
+                step()
+                near(p.AssemblyLinearVelocity,v(sign,sign,3),"uncapped tangent")
+                near(motor:GetDebugAppliedForce(0)/1000,force*(sign/1000),"axis balance")
+            end
+        end
+    "#);
+}
+
+#[test]
 fn magnitude_limited_motor_balances_unequal_stiff_damping_axes() {
     run(r#"
         local function damp(axis,rate)
