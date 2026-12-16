@@ -1520,6 +1520,25 @@ fn diagonal_turntable_reversal_cannot_cross_a_thin_wall() {
 }
 
 #[test]
+fn belt_transfer_expands_the_wall_query_again_within_the_same_tick() {
+    run(r#"
+        workspace.Gravity=0
+        local first=block(-2,1,0,10,2,12)
+        local second=block(23,1,0,40,2,12)
+        block(12,6,0,.1,12,12)
+        root.CFrame=CFrame.new(0,5.5,0)
+        root.AssemblyLinearVelocity=v(0,-300,0)
+        h:Move(Vector3.zero,false)
+        first.AssemblyLinearVelocity=v(360,0,0)
+        second.AssemblyLinearVelocity=v(1800,0,0)
+        steps(1)
+        assert(math.abs(root.Position.X-11.2)<.01,tostring(root.Position))
+        assert(math.abs(root.AssemblyLinearVelocity.X)<.01,tostring(root.AssemblyLinearVelocity))
+        assert(math.abs(h:GetRelativeVelocityAtFloor().X+1800)<.01)
+    "#);
+}
+
+#[test]
 fn high_speed_belt_acceleration_cannot_skip_a_wall() {
     run(r#"
         local belt=block(0,1,0,120,2,12)

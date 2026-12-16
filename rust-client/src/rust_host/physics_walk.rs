@@ -677,51 +677,61 @@ impl Nearby<'_> {
         if stroke.is_none() {
             area.max[1] += h * speed;
         }
-        self.fill(ctx, cols, area, asm.character_id, |id| {
-            assembly_ignores_part(asm, id, no_collide)
-        });
-        // Belts can start or reverse in a single tick. Check the speed
-        // of prospective floor surfaces before choosing the step count.
-        // The common shared floor is already cached for the body solver.
+        // A landing can reach a second, faster conveyor in this tick.
+        // Recheck newly included supports before fixing the stride count.
         let [px, py, pz] = asm.pos;
-        // Include belts reached during the fall, not just those already
-        // within ground-snap range. Their speed determines both the wall
-        // query bounds and the maximum horizontal stride after touchdown.
-        let lowest_support = area.min[1]; // Includes GROUND_SNAP above.
-        let prospective = if swimming_only { &[][..] } else { self.indices.as_slice() };
-        for (slot, &index) in prospective.iter().enumerate() {
-            let b = &cols.get(index).bounds;
-            if b.min[1] > py || b.max[1] < lowest_support {
-                continue;
-            }
-            let surface = surface_motion(&mut self.velocity, ctx, cols, index);
-            let velocity = surface.at([px, b.max[1], pz]);
-            transport_sq = transport_sq.max(horizontal_sq(velocity));
-            if surface.angular[0] != 0. || surface.angular[2] != 0. {
-                // Pitch or roll can cancel translation at the top of
-                // the bounds but amplify it at a lower landing point.
-                // Horizontal velocity is affine in height, so its maximum
-                // magnitude over the reachable interval is at an endpoint.
-                let shape = self.world.collider(slot as u32);
-                let flat = shape.kind == ShapeKind::Block
-                    && shape.rotation[3..6].iter().any(|v| v.abs() == 1.);
-                if !flat {
-                    let lower = surface.at([px, b.min[1].max(lowest_support), pz]);
-                    transport_sq = transport_sq.max(horizontal_sq(lower));
-                }
-            }
-        }
-        let transport = transport_sq.sqrt();
-        let extra = if swimming_only { 0. } else { reach(transport) - horizontal };
-        if extra > 0.0 {
-            for axis in [0, 2] {
-                area.min[axis] -= extra;
-                area.max[axis] += extra;
-            }
+        let lowest_support = area.min[1];
+        let mut previous = None;
+        let mut covered = horizontal;
+        let mut expansions = 0;
+        let transport = loop {
             self.fill(ctx, cols, area, asm.character_id, |id| {
                 assembly_ignores_part(asm, id, no_collide)
             });
-        }
+            if swimming_only {
+                break transport_sq.sqrt();
+            }
+            let prospective = self.indices.as_slice();
+            for (slot, &index) in prospective.iter().enumerate() {
+                let b = &cols.get(index).bounds;
+                if b.min[1] > py || b.max[1] < lowest_support
+                    || previous.is_some_and(|prior: Aabb3| b.overlaps(&prior, TOUCH_MARGIN))
+                {
+                    continue;
+                }
+                let surface = surface_motion(&mut self.velocity, ctx, cols, index);
+                let velocity = surface.at([px, b.max[1], pz]);
+                transport_sq = transport_sq.max(horizontal_sq(velocity));
+                if surface.angular[0] != 0. || surface.angular[2] != 0. {
+                    // Pitch or roll can cancel translation at the top of
+                    // the bounds but amplify it at a lower landing point.
+                    // Horizontal velocity is affine in height, so its maximum
+                    // magnitude over the reachable interval is at an endpoint.
+                    let shape = self.world.collider(slot as u32);
+                    let flat = shape.kind == ShapeKind::Block
+                        && shape.rotation[3..6].iter().any(|v| v.abs() == 1.);
+                    if !flat {
+                        let lower = surface.at([px, b.min[1].max(lowest_support), pz]);
+                        transport_sq = transport_sq.max(horizontal_sq(lower));
+                    }
+                }
+            }
+            let transport = transport_sq.sqrt();
+            let required = reach(transport);
+            if required <= covered {
+                break transport;
+            }
+            // Bound repeated broad-phase work on a staircase of belts.
+            // One final full-speed sweep covers every clamped stride.
+            let next = if expansions >= 2 { reach(max_speed) } else { required };
+            previous = Some(area);
+            for axis in [0, 2] {
+                area.min[axis] -= next - covered;
+                area.max[axis] += next - covered;
+            }
+            covered = next;
+            expansions += 1;
+        };
         let walk = asm.walk.as_mut().unwrap();
         walk.motion.position = asm.pos;
         walk.motion.velocity = asm.lin_vel;
