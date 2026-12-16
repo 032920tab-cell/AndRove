@@ -1841,9 +1841,19 @@ struct SeatMount {
 }
 
 impl ColliderMemo {
+    fn supports(&self, id: &str, floor: u32) -> bool {
+        self.parts.get(id).is_some_and(|part| part.floor_index == floor)
+            || self.floor_members.get(id).is_some_and(|indices| indices.binary_search(&floor).is_ok())
+    }
+
+    fn affects_support(&self, id: &str, floor: u32) -> bool {
+        self.supports(id, floor) || self.welds.get(id).and_then(|entry| entry.offset.as_ref())
+            .is_some_and(|link| self.supports(&link.part0, floor) || self.supports(&link.part1, floor))
+    }
+
     fn queue_floor(&mut self, id: &str) {
         if let Some((key, entry)) = self.parts.get_key_value(id) {
-            if entry.floor_index != u32::MAX || self.floor_members.contains_key(id) {
+            if (!entry.welded_floor && entry.floor_index != u32::MAX) || self.floor_members.contains_key(id) {
                 self.changed_floors.insert(key.clone());
             }
         }
@@ -1863,7 +1873,7 @@ impl ColliderMemo {
                 let origin = received_vector_ref(read_node_frame(&node)?.get("position"))?;
                 SurfaceMotion::received(view, &node, origin)
             });
-            let direct = (entry.floor_index != u32::MAX).then_some(entry.floor_index);
+            let direct = (!entry.welded_floor && entry.floor_index != u32::MAX).then_some(entry.floor_index);
             for index in direct.into_iter().chain(self.floor_members.get(&id).into_iter().flatten().copied()) {
                 motions.remove(&index);
                 SurfaceMotion::collect(motions, index as usize, motion);
@@ -2005,6 +2015,9 @@ impl ColliderMemo {
 }
 
 struct MemoEntry {
+    // Welded members still identify the supporting shape for geometry
+    // changes, but only their root supplies motion updates.
+    welded_floor: bool,
     floor_index: u32,
     /// The record the result came from.
     record: rove_client_core::world::RecordMark,
@@ -2470,11 +2483,13 @@ fn received_surfaces_memo(
                 }
                 entry.stamp = stamp;
                 entry.floor_index = u32::MAX;
+                entry.welded_floor = false;
                 entry.collider.as_deref().map(MemoCollider::collider)
             }
             None => {
                 let collider = part_collider(view, &node);
                 parts.insert(node.shared_id(), MemoEntry {
+                    welded_floor: false,
                     floor_index: u32::MAX,
                     record: node.record_mark(),
                     collider: MemoCollider::of(collider),
@@ -2534,7 +2549,9 @@ fn received_surfaces_memo(
                 if let Some((key, _)) = parts.get_key_value(root) {
                     memo.floor_members.entry(key.clone()).or_default().push(surfaces.len() as u32);
                 }
-            } else if let Some(part) = parts.get_mut(id) {
+            }
+            if let Some(part) = parts.get_mut(id) {
+                part.welded_floor = placement.is_some();
                 part.floor_index = surfaces.len() as u32;
             }
             let inherited = placement.and_then(|&(root, _)| {
@@ -3053,6 +3070,11 @@ impl LocalPrediction {
     /// world updates as corrections to our local prediction.
     pub fn observe_replication(&mut self, record: &SessionRecord) {
         self.character_children.observe(record.world_sequence, record.world_delta.lifecycle_actions());
+        // A floor sampled on the last step cannot authorize a jump once it
+        // has moved or disappeared. Leave unrelated geometry on its normal
+        // rebuild schedule, and keep velocity-only changes on the fast path.
+        let support = self.simulator.as_ref().and_then(|sim| sim.motion.floor)
+            .map(|f| f.collider).filter(|&index| index != u32::MAX);
         if let Some(actions) = record.world_delta.lifecycle_actions() {
             for action in actions {
                 let memo = &mut self.collider_memo;
@@ -3069,13 +3091,29 @@ impl LocalPrediction {
                             }
                         }
                         Some("remove") => {
-                            if let Some(id) = action["id"].as_str() { memo.queue_floor(id); }
+                            if let Some(id) = action["id"].as_str() {
+                                if support.is_some_and(|floor| memo.affects_support(id, floor)) {
+                                    self.cached_colliders = None;
+                                }
+                                memo.queue_floor(id);
+                            }
                             if action["id"].as_str().is_some_and(|id| memo.welds.remove(id).is_some()) {
                                 memo.seat_mount = None;
                             }
                         }
                         Some("set") => {
                             let fields = &action["fields"];
+                            if let (Some(floor), Some(id)) = (support, action["id"].as_str()) {
+                                if self.cached_colliders.is_some() && memo.affects_support(id, floor)
+                                    && ["CFrame", "ReplicationPV", "Size", "Shape", "shape", "CanCollide",
+                                        "Parent", "Anchored", "AssemblyRootPart", "PhysicsRepRootPart",
+                                        "Enabled", "Part0", "Part1", "Part0Internal", "Part1Internal",
+                                        "Attachment0", "Attachment1", "IsKinematic", "C0", "C1", "CFrame0",
+                                        "Transform", "CurrentAngle"].iter().any(|key| fields.get(*key).is_some())
+                                {
+                                    self.cached_colliders = None;
+                                }
+                            }
                             if ["ReplicationPV", "AssemblyLinearVelocity", "AssemblyAngularVelocity",
                                 "AssemblyCenterOfMass"].iter().any(|key| fields.get(*key).is_some())
                             {
@@ -4414,6 +4452,54 @@ mod tests {
             ]
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn received_floor_loss_cancels_takeoff_inside_the_geometry_cache_window() {
+        use serde_json::json;
+        for (welded, action) in [
+            (false, json!({"kind":"remove","sequence":11,"id":"1:7"})),
+            (false, json!({"kind":"set","sequence":11,"id":"1:7","fields":{"CanCollide":false}})),
+            (false, json!({"kind":"set","sequence":11,"id":"1:7","fields":{
+                "CFrame":{"position":[100,-0.5,0],"rotation_id":2}}})),
+            (true, json!({"kind":"set","sequence":11,"id":"1:9","fields":{"Enabled":false}})),
+            (true, json!({"kind":"remove","sequence":11,"id":"1:9"})),
+            (true, json!({"kind":"set","sequence":11,"id":"1:8","fields":{
+                "CFrame":{"position":[100,-0.5,0],"rotation_id":2}}})),
+        ] {
+            let mut source = received_world(7.).to_snapshot();
+            if welded {
+                let nodes = source["nodes"].as_array_mut().unwrap();
+                let deck = nodes.iter_mut().find(|n| n["id"]=="1:7").unwrap();
+                deck["properties"]["Anchored"] = json!(false);
+                deck["properties"]["CFrame"]["position"] = json!([100,-0.5,0]);
+                nodes.extend([
+                    json!({"id":"1:8","class_name":"Part","parent":"1:4","properties":{
+                        "Anchored":true,"CanCollide":false,"CFrame":{"position":[-3,-0.5,0],"rotation_id":2}}}),
+                    json!({"id":"1:9","class_name":"WeldConstraint","parent":"1:8","properties":{
+                        "Part0Internal":{"$ref":"1:8"},"Part1Internal":{"$ref":"1:7"},
+                        "CFrame0":{"position":[3,0,0],"rotation_id":2}}}),
+                ]);
+            }
+            let mut world = rove_client_core::world::WorldStore::from_snapshot(&source).unwrap();
+            let mut p = LocalPrediction::default();
+            let parents = test_parents();
+            for time in [1., 1.02] {
+                assert!(p.advance(&world.view(), &parents, "1:2", 42, 7, true, &[], time)
+                    .unwrap().unwrap().grounded);
+            }
+            let delta = json!({"version":1,"delta":true,"sequence":11,"actions":[action]});
+            world.apply_delta(&delta).unwrap();
+            p.observe_replication(&SessionRecord {
+                packet_kind: 131, world_sequence: 11, world_delta: delta.into(),
+                events: vec![], pings: vec![], tags: vec![], regions: vec![],
+                metadata: vec![], property_changes: vec![],
+            });
+            let jump = json!({"sequence":1,"kind":"Jump","instance_id":"1:5","jump_settings":{"JumpPower":50}});
+            let frame = p.advance(&world.view(), &parents, "1:2", 42, 7, true, &[jump], 1.04)
+                .unwrap().unwrap();
+            assert!(!frame.grounded && frame.velocity[1] < 0., "{action}: {frame:?}");
+        }
     }
 
     #[test]
