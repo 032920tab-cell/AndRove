@@ -3523,6 +3523,38 @@ fn mechanical_loads_isolate_gravity_and_accumulate_linked_socket_passes() {
 }
 
 #[test]
+fn transferred_movers_cannot_recover_loads_from_their_old_world() {
+    run(r#"
+        local preview = Instance.new("WorldModel", workspace)
+        local folder = Instance.new("Folder", preview)
+        p.Parent = folder
+        local f = Instance.new("VectorForce", p)
+        f.Attachment0 = a
+        f.Force = v(8,0,0)
+        local t = Instance.new("Torque", p)
+        t.Attachment0 = a
+        t.Torque = v(0,0,16)
+        local m = Instance.new("BodyPosition", p)
+        m.Position = p.Position + v(0,5,0)
+        preview:StepPhysics(1/60)
+        assert(f:GetDebugAppliedForce(0).Magnitude > 7)
+        assert(t:GetDebugAppliedTorque(0).Magnitude > 15)
+        assert(m:GetLastForce().Magnitude > 0)
+        local q = body(30)
+        folder.Parent = workspace
+        workspace:StepPhysics(1/60, {q})
+        folder.Parent = preview
+        near(f:GetDebugAppliedForce(0), Vector3.zero, "old force")
+        near(t:GetDebugAppliedTorque(0), Vector3.zero, "old torque")
+        near(m:GetLastForce(), Vector3.zero, "old servo")
+        preview:StepPhysics(1/60)
+        assert(f:GetDebugAppliedForce(0).Magnitude > 7)
+        assert(t:GetDebugAppliedTorque(0).Magnitude > 15)
+        assert(m:GetLastForce().Magnitude > 0)
+    "#)
+}
+
+#[test]
 fn constraint_debug_loads_measure_world_forces_moments_and_limited_drives() {
     run(r#"
         local f = Instance.new("VectorForce",p)

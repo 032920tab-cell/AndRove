@@ -321,7 +321,7 @@ struct LocalPhysicsState {
     // A preview WorldModel has its own simulation clock. Stepping it cannot
     // end the Workspace's contacts, or keep the automatic simulation awake.
     active_touches: HashMap<String, ContactSample>,
-    contact_header_epoch: u64,
+    sample_header_epoch: u64,
     /// The last world root scan (see `WorkspaceScan`).
     scan: Option<Rc<WorkspaceScan>>,
     /// Geometry sampled once per step, shared across unchanged frames.
@@ -1015,7 +1015,7 @@ impl LocalPhysicsState {
         self.active_humanoids.clear();
         self.local_owned_humanoids.clear();
         self.active_touches.clear();
-        self.contact_header_epoch = u64::MAX;
+        self.sample_header_epoch = u64::MAX;
         self.scan = None;
         self.scene = None;
         self.parts_cursor = None;
@@ -1133,16 +1133,30 @@ fn resolve_default_world_root(
 // Explicit steps can visit multiple worlds before the next automatic
 // frame. Retire departed pairs before a destination can start them again.
 // Keep a separate cursor so manual steps never acknowledge idle/sleep edits.
-fn retire_departed_contacts(
-    lua: &Lua, w: &world::World, state: &mut LocalPhysicsState,
+fn retire_departed_samples(
+    lua: &Lua, ctx: &world::WorldRef, state: &mut LocalPhysicsState,
 ) -> Vec<TouchPair> {
     let mut ended = Vec::new();
+    let w = ctx.borrow();
     let epoch = w.nodes.header_epoch();
-    if state.contact_header_epoch == epoch { return ended; }
-    state.contact_header_epoch = epoch;
+    if state.sample_header_epoch == epoch { return ended; }
+    state.sample_header_epoch = epoch;
+    // A filtered step need not select a transferred control. Its old
+    // reading must not reappear if it returns before the next full step.
+    state.loads.retain(|id, reading| w.nodes.is_live(id) && reading.matches(ctx, id));
+    state.positions.retain(|id, record| {
+        if !w.nodes.is_live(id) || !w.nodes.is_live(&record.part) { return false; }
+        if w.nodes.live_parent_str(id).as_deref() != Some(record.part.as_ref())
+            || !in_world_root(&w, id, &record.root)
+        {
+            // Preserve the arrival latch for an unchanged target.
+            record.force = [0.; 3];
+        }
+        true
+    });
     state.active_touches.retain(|root, sample| {
         if !w.nodes.is_live(root) { return false; }
-        let member = |id: &str| in_world_root(w, id, root);
+        let member = |id: &str| in_world_root(&w, id, root);
         sample.pairs.retain(|pair| {
             let (a, b) = pair;
             if member(a) && member(b) { return true; }
@@ -1255,7 +1269,7 @@ fn step_physics_method(
             // for a sleeping assembly that it is not going to integrate.
             refresh_sleepers(ctx, &mut st, root_id);
         }
-        retire_departed_contacts(lua, &ctx.borrow(), &mut st)
+        retire_departed_samples(lua, ctx, &mut st)
     };
     for (a, b) in departed {
         fire_pair_touch(lua, ctx, &a, &b, "TouchEnded")?;
@@ -1688,7 +1702,7 @@ pub(crate) fn step_auto(lua: &Lua, ctx: &world::WorldRef, elapsed: f64) -> mlua:
         let w = ctx.borrow();
         st.idle_record_epoch = record_epoch;
         let check_contacts = refresh_sleepers(ctx, &mut st, &workspace_id);
-        departed = retire_departed_contacts(lua, &w, &mut st);
+        departed = retire_departed_samples(lua, ctx, &mut st);
         st.active_roots.retain(|id| w.nodes.is_live(id));
         st.active_humanoids.retain(|id, _| w.nodes.is_live(id));
         if st.idle_header_epoch != header_epoch {
