@@ -355,7 +355,11 @@ fn bounds_impl(
     let mut low = [f64::INFINITY; 3];
     let mut high = [f64::NEG_INFINITY; 3];
     let mut any = false;
-    let inv = axes.inv();
+    // Only orientation determines the bounding axes. Subtracting a distant
+    // pivot in float32 can collapse nearby parts onto the same coordinate.
+    // Keep the full pivot only for the empty-model return below.
+    let orientation = Frame { p: [0.; 3], ..axes };
+    let inv = orientation.inv();
     for id in ids {
         // Terrain counts as one huge unrotated box for bounds purposes.
         if world::is_a(ctx, id, "Terrain") {
@@ -420,7 +424,7 @@ fn bounds_impl(
     }
     let mut center = Frame::identity();
     center.p = std::array::from_fn(|i| low[i] / 2. + high[i] / 2.);
-    Ok((axes.mul(center)?, size))
+    Ok((orientation.mul(center)?, size))
 }
 fn world_pivot(ctx: &WorldRef, id: &str, ids: Option<&[String]>) -> mlua::Result<Frame> {
     // A destroyed model keeps answering reads (Roblox returns its last pivot); its parts
@@ -464,9 +468,16 @@ fn world_pivot(ctx: &WorldRef, id: &str, ids: Option<&[String]>) -> mlua::Result
             if let Some(char_root) = character_velocity::character_root_of_model(ctx, id) {
                 return frame(ctx, &char_root, "CFrame");
             }
-            let owned = descendants(ctx, id)?;
+            let owned;
+            let ids = match ids {
+                Some(ids) => ids,
+                None => {
+                    owned = descendants(ctx, id)?;
+                    &owned
+                }
+            };
             for root_name in ["HumanoidRootPart", "Torso", "UpperTorso"] {
-                if let Some(root) = owned.iter().find(|d| {
+                if let Some(root) = ids.iter().find(|d| {
                     d.as_str() != id
                         && world::is_a(ctx, d, "BasePart")
                         && ctx
@@ -478,11 +489,11 @@ fn world_pivot(ctx: &WorldRef, id: &str, ids: Option<&[String]>) -> mlua::Result
                     return frame(ctx, root, "CFrame");
                 }
             }
-            if owned.iter().any(|d| {
+            if ids.iter().any(|d| {
                 d.as_str() != id
                     && (world::is_a(ctx, d, "BasePart") || world::is_a(ctx, d, "Terrain"))
             }) {
-                return Ok(bounds_impl(ctx, &owned, Frame::identity(), true)?.0);
+                return Ok(bounds_impl(ctx, ids, Frame::identity(), true)?.0);
             }
             // A model with no parts and no pivot data (every character's Humanoid.Status)
             // answers its default WorldPivot, the origin, as on Roblox (checked: an empty
@@ -810,7 +821,15 @@ fn get_bounds(
         }));
     }
     let ids = descendants(ctx, id)?;
-    let axes = pivot(ctx, id, Some(&ids))?;
+    // Local automatic pivots are the center of these same world-aligned
+    // bounds. Avoid measuring the whole subtree twice to find that center.
+    let axes = if ctx.borrow().nodes.server_owned(id) == Some(false)
+        && automatic(ctx, id) && primary(ctx, id)?.is_none()
+    {
+        Frame::identity()
+    } else {
+        pivot(ctx, id, Some(&ids))?
+    };
     let (cf, size) = bounds(ctx, &ids, axes)?;
     let size = Value::Vector(Vector::new(size[0] as f32, size[1] as f32, size[2] as f32));
     Ok(MultiValue::from_vec(if size_only {

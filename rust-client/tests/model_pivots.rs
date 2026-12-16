@@ -190,6 +190,27 @@ fn cloned_models_preserve_automatic_and_explicit_identity_pivot_modes() {
 }
 
 #[test]
+fn distant_world_pivot_does_not_erase_local_bounds() {
+    run(r#"
+    local p=part(nil,CFrame.new(3,4,5),Vector3.new(2,6,8))
+    local q=part(nil,CFrame.new(9,4,5),Vector3.new(2,2,2))
+    local distant=CFrame.new(1e24,-1e24,1e24)
+    for _,rotation in {CFrame.new(), CFrame.Angles(.3,.4,.7)} do
+        m.WorldPivot=rotation
+        local expected,extent=m:GetBoundingBox()
+        m.WorldPivot=distant*rotation
+        local actual,size=m:GetBoundingBox()
+        same(actual,expected)
+        assert((size-extent).Magnitude<.0001,tostring(size))
+        assert((m:GetExtentsSize()-extent).Magnitude<.0001)
+    end
+    p:Destroy();q:Destroy()
+    local empty,size=m:GetBoundingBox()
+    same(empty,m.WorldPivot);assert(size==Vector3.zero)
+"#);
+}
+
+#[test]
 fn rotated_bounds_match_an_independent_eight_corner_reference() {
     run(r#"
     local parts={part(nil,CFrame.new(-3,5,2)*CFrame.Angles(.2,.4,.6),Vector3.new(4,2,6)),
