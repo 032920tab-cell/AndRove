@@ -700,6 +700,20 @@ fn flight_crosses(moving: Flight, post: Solid, target: &crate::owned_part_scene:
     sensor_crosses(moving, fixed, dt)
 }
 
+pub(crate) fn translation_flips(part: Solid, end:[f64;3], source:Option<&geometry::FixedGeometry>,
+    target:&crate::owned_part_scene::Item, inside:bool, next:bool) -> Option<usize> {
+    if source.is_none() && target.hulls.is_none() { return None; }
+    let bounds = target.bounds?;
+    let post = Solid { position:bounds.center, rotation:bounds.rotation,
+        size:scale3(bounds.half_size,2.), shape:target.shape? };
+    let reach = len3(part.size)*0.5 + len3(bounds.half_size) + 1e-6;
+    if (0..3).any(|i| post.position[i] < part.position[i].min(end[i])-reach ||
+        post.position[i] > part.position[i].max(end[i])+reach) { return Some(usize::from(inside!=next)); }
+    let mesh = target.hulls.as_ref().map(|h|geometry::FixedGeometry::from_hulls(h.scaled_to(post.size)));
+    let runs = geometry::FixedGeometry::translation_runs(&part,source,end,&post,mesh.as_ref())?;
+    (2*runs).checked_sub(usize::from(inside)+usize::from(next))
+}
+
 // A limb follows the root's pivot, not the chord between its endpoints.
 pub(crate) fn character_sensor_flips(
     part: Solid, path: &[crate::live_physics::ContactPoint], target: &crate::owned_part_scene::Item,
@@ -725,7 +739,10 @@ pub(crate) fn character_sensor_flips(
     for (i,w) in path.windows(2).enumerate() {
         let to = pose(&w[1]);
         let next = if i+2 == path.len() { overlap } else { target.overlaps(&to) };
-        if inside != next {
+        let straight = w[0].yaw == w[1].yaw;
+        if let Some(count) = straight.then(|| translation_flips(start,to.position,None,target,inside,next)).flatten() {
+            flips += count;
+        } else if inside != next {
             flips += 1;
         } else if !inside && w[0].yaw == w[1].yaw && (0..3).any(|k|
             post.position[k] < start.position[k].min(to.position[k]) - reach ||

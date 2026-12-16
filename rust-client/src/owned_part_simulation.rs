@@ -897,7 +897,7 @@ impl Simulation {
                             let mut swept = false;
                             if allowed && nearby {
                                 use crate::rust_host::frame_phases::local_physics::{
-                                    owned_sensor_crosses,owned_sensor_separates,
+                                    owned_sensor_crosses,owned_sensor_separates,translation_flips,
                                 };
                                 for (index,(start,end,duration)) in path.iter().enumerate() {
                                     if index==0 && (start.position!=step_start.position ||
@@ -912,7 +912,13 @@ impl Simulation {
                                         touches(&PosedPrimitive {
                                             position:p.position,rotation:p.rotation,..query
                                         }));
-                                    if inside!=next {
+                                    let runs = (start.angular == [0.;3]).then(|| translation_flips(
+                                        PosedPrimitive {position:start.position,rotation:start.rotation,..query},
+                                        *end,mesh,target,inside,next)).flatten();
+                                    if let Some(count) = runs {
+                                        swept |= !inside && count >= 2;
+                                        flips += count;
+                                    } else if inside!=next {
                                         flips += 1;
                                     } else if inside {
                                         if owned_sensor_separates(start,*end,size,*duration,target,query.shape,loads.center_offset(),mesh) {
@@ -5261,6 +5267,30 @@ mod scene_cache_tests {
         eprintln!("one moving sensor of 512 {:?}/step, {} builds",start.elapsed()/20,sim.listeners.builds);
         assert_eq!((sim.character.begins,sim.character.ends),(176,176));
         assert_eq!((sim.listeners.scans,sim.listeners.builds),(1,1));
+    }
+
+    #[test]
+    fn character_touch_counts_disconnected_mesh_intervals_in_one_step() {
+        let store = created(json!([
+            {"id":"1:1","class_name":"Workspace","received_creation_complete":true,"properties":{}},
+            {"id":"1:8","class_name":"MeshPart","parent":"1:1","received_creation_complete":true,
+             "properties":{"Anchored":true,"CanTouch":true,"CanCollide":false,"Size":{"$vector3":[24,2,4]},
+                "PhysicalConfigData":{"$bytes_hex":platform_hex(1)},"CFrame":{"position":[0,0,0],"rotation_id":2}}},
+            {"id":"1:9","class_name":"TouchTransmitter","parent":"1:8","properties":{}},
+            {"id":"2:5","class_name":"Part","parent":"1:1","properties":{}}
+        ]));
+        let parents = HashMap::from([("MeshPart".into(),"TriangleMeshPart".into()),
+            ("TriangleMeshPart".into(),"BasePart".into())]);
+        for (start,end,width,counts) in [(-20.,20.,1.,(2,2)),(20.,-20.,1.,(2,2)),
+            (-20.,8.,1.,(2,1)),(-8.,20.,1.,(2,2)),(-20.,20.,9.,(1,1)),(-20.,20.,8.,(1,1))] {
+            let mut sim = Simulation::default();
+            let limb = CharacterPart {id:"2:5".into(),generation:4,pose:PosedPrimitive{
+                position:[end,0.,0.],rotation:rove_client_core::physics::IDENTITY_ROTATION,
+                size:[width,1.,1.],shape:1}};
+            let path = [start,end].map(|x|crate::live_physics::ContactPoint{position:[x,0.,0.],yaw:0.});
+            sim.character_contacts_along(&store.view(),&parents,"1:1",&[limb],&path,1.);
+            assert_eq!((sim.character.begins,sim.character.ends),counts,"{start} {end} {width}");
+        }
     }
 
     #[test]

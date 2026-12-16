@@ -883,6 +883,24 @@ fn sweep_pieces(
     Ok(best)
 }
 
+#[test]
+fn owned_compound_mesh_translation_merges_simultaneous_piece_hits() {
+    let feet = |half: f64| FixedGeometry::from_hulls([-8.,8.].map(|x| {
+        (0..8).map(|i| [x + if i&1==0 {-half} else {half},
+            if i&2==0 {-1.} else {1.}, if i&4==0 {-2.} else {2.}]).collect()
+    }).into());
+    let moving = PosedPrimitive {position:[0.,0.,-40.],size:[24.,2.,4.],shape:1,
+        rotation:[0.,0.,-1.,0.,1.,0.,1.,0.,0.]};
+    let target = PosedPrimitive {position:[0.;3],..moving};
+    // Two feet crossing two others: the middle two piece hits coincide.
+    // Narrower feet leave three distinct runs.
+    for (half,expected) in [(4.,1),(2.,3)] {
+        let mesh = feet(half);
+        assert_eq!(FixedGeometry::translation_runs(&moving,Some(&mesh),[0.,0.,40.],
+            &target,Some(&mesh)),Some(expected));
+    }
+}
+
 /// Immutable world-space geometry for a single fixed part. The stepper
 /// loads these only after a broad-phase hit and drops them on part edits.
 pub(crate) struct FixedGeometry(Body, std::sync::OnceLock<Option<Box<[[V3;3]]>>>);
@@ -892,6 +910,49 @@ impl std::fmt::Debug for FixedGeometry {
     }
 }
 impl FixedGeometry {
+    // A translating convex pair has one closed contact interval. Cast from
+    // both ends, then union the intervals across all convex piece pairs.
+    pub(in crate::rust_host) fn translation_runs(
+        part: &PosedPrimitive, source: Option<&Self>, end: V3,
+        post: &PosedPrimitive, target: Option<&Self>,
+    ) -> Option<usize> {
+        let delta = sub3(end,part.position);
+        let length = length3(delta);
+        if length < 1e-9 { return None; }
+        let direction = scale3(delta,length.recip());
+        let body = |pose: &PosedPrimitive, mesh: Option<&Self>| {
+            mesh.map_or_else(|| Self::source(pose), |m| m.at_pose(pose).0)
+        };
+        let a = body(part,source);
+        let b = body(&PosedPrimitive { position:end, ..*part },source);
+        let fixed = body(post,target);
+        let forward = Motion { center:part.position, direction, length, gradient:0., margin:0. };
+        let reverse = Motion { center:end, direction:scale3(direction,-1.), ..forward };
+        let mut intervals = Vec::new();
+        let mut work = 0;
+        if a.piece_count().saturating_mul(fixed.piece_count()) > 16384 { return None; }
+        for i in 0..a.piece_count() {
+            let moving = a.piece(i);
+            let swept = moving.bounds().swept_to(part.position,direction,length,length,0.,0.);
+            for j in 0..fixed.piece_count() {
+                let piece = fixed.piece(j);
+                if !swept.overlaps(piece.bounds(),CONTACT_EPS) { continue; }
+                let Some(entry) = sweep_pair(moving,piece,forward,length,&mut work).ok()? else { continue };
+                let exit = length - sweep_pair(b.piece(i),piece,reverse,length,&mut work).ok()??.distance;
+                if exit + CONTACT_EPS < entry.distance { return None; }
+                intervals.push((entry.distance,exit));
+            }
+        }
+        intervals.sort_unstable_by(|a,b| a.0.total_cmp(&b.0));
+        let mut runs = 0;
+        let mut last = f64::NEG_INFINITY;
+        for (lo,hi) in intervals {
+            if lo > last + CONTACT_EPS { runs += 1; }
+            last = last.max(hi);
+        }
+        Some(runs)
+    }
+
     pub(in crate::rust_host) fn primitives_within(a:&PosedPrimitive,b:&PosedPrimitive,margin:f64)->Option<bool> {
         overlap(&Self::source(a),&Self::source(b),margin,&mut 0).ok()
     }
