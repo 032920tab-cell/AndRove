@@ -447,6 +447,46 @@ impl Motion {
         let mut floor = if rising { None } else {
             floor_along(self.position, v, end_vy, dt, fall, reach, !was_grounded && fall > 0., scratch)
         };
+        // The foot cast assumes uninterrupted horizontal travel. Before
+        // committing to a fast landing, check for walls that divert it.
+        // Recast from each impact with the remaining tangent and fall time.
+        if !was_grounded && fall > 0. && dt > 0. && (world.len() > 1 || input.floor_hint.is_some()) {
+            let mut path = v.map(|s| s.clamp(-speed_limit, speed_limit));
+            let mut origin = self.position;
+            let mut remaining = dt;
+            for _ in 0..MAX_SIDE_HITS {
+                let (until, height) = match floor {
+                    Some(f) => (f.touchdown_time(origin[1], dims, path[1], end_vy, remaining),
+                        f.height + dims.leg + dims.root_half[1]),
+                    None => (remaining, origin[1] + (path[1] + end_vy) * 0.5 * remaining),
+                };
+                if (path[0] * path[0] + path[2] * path[2]) * until * until < body_radius(dims).powi(2) {
+                    break;
+                }
+                let mut target = [origin[0] + path[0] * until, height, origin[2] + path[2] * until];
+                let mut first = None;
+                let mut probe = path;
+                sweep_body_sides(world, origin, &mut target, &mut probe, dims, scratch, &mut |_, c| {
+                    if first.is_none() { first = c; }
+                });
+                let Some(hit) = first else { break };
+                let elapsed = until * hit.fraction;
+                let vy = path[1] + (end_vy - path[1]) * (elapsed / remaining);
+                origin[1] += (path[1] + vy) * 0.5 * elapsed;
+                path[1] = vy;
+                let n = hit.normal;
+                let into = (path[0] * n[0] + path[2] * n[2]) / (n[0] * n[0] + n[2] * n[2]);
+                for axis in [0, 2] {
+                    origin[axis] = hit.position[axis] + n[axis] * 1e-6;
+                    path[axis] -= into * n[axis];
+                }
+                remaining -= elapsed;
+                if remaining <= 1e-10 { break; }
+                let drop = -(path[1] + end_vy) * 0.5 * remaining;
+                floor = floor_along(origin, path, end_vy, remaining, drop,
+                    dims.leg + LAND_TOLERANCE + drop, true, scratch);
+            }
+        }
         let mut grounded = false;
         let mut target_y = None;
         // Vertical speed at the start of an airborne step (exact ballistic move).
@@ -1338,6 +1378,45 @@ mod tests {
             assert!(hits.iter().any(|&(i, t)| i == 1 && (t - 0.25).abs() < 1e-6), "{hits:?}");
             if corner {
                 assert!(hits.iter().any(|&(i, t)| i == 2 && (t - 0.5625).abs() < 1e-6), "{hits:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn wall_keeps_a_falling_character_over_a_narrow_ledge() {
+        let world = CollisionWorld::new(vec![
+            block([2.05, 5., 0.], [0.1, 12., 10.]),
+            block([1.25, 1.5, 0.], [0.5, 1., 10.]),
+        ]);
+        let mut m = Motion::new([0., 9., 0.], [240., -240., 0.], false);
+        let fast = Params::new(240., 0., DEFAULT_MAX_SLOPE_ANGLE);
+        m.step(&world, &r15(), &fast, &input([1., 0., 0.]), 1./30., &mut vec![]);
+        assert!(m.grounded && (m.position[1] - 5.).abs() < 1e-6, "{m:?}");
+        assert_eq!(m.floor.unwrap().collider, 1);
+    }
+
+    #[test]
+    fn wall_blocks_landing_on_a_distant_deck_and_reveals_lower_support() {
+        for lower in [false, true] {
+            let wall = block([2.05, 5., 0.], [0.1, 12., 10.]);
+            let deck = block([4., 1.5, 0.], [1., 1., 10.]);
+            let world = if lower { floor_world(vec![wall, deck]) }
+                else { CollisionWorld::new(vec![wall, deck]) };
+            let mut m = Motion::new([0., 9., 0.], [240., -240., 0.], false);
+            let fast = Params::new(240., 0., DEFAULT_MAX_SLOPE_ANGLE);
+            let hit = m.step_with_contacts(&world, &r15(), &fast, &input([1., 0., 0.]), 1./30.,
+                &mut vec![], false, true, |_| ([0.; 3], 0., [0.; 2]), |_, _| {});
+            assert_eq!(m.grounded, lower, "{m:?}");
+            assert!((m.position[0] - 1.25).abs() < 1e-5);
+            if lower {
+                let c = hit.unwrap();
+                assert_eq!(m.floor.unwrap().collider, 0);
+                assert!((c.fraction - 0.75).abs() < 1e-6);
+                assert!((c.point[0] - 1.25).abs() < 1e-5);
+                assert_eq!(c.velocity, [0., -240., 0.]);
+            } else {
+                assert!(hit.is_none());
+                assert!((m.position[1] - 1.).abs() < 1e-6);
             }
         }
     }
