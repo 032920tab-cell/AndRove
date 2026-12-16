@@ -133,6 +133,15 @@ fn is_box_node(view: &WorldView, node: &ReadOnlyNode) -> bool {
         | "VehicleSeat" | "TrussPart") && touch_shape_node(view, node) == Some(1)
 }
 
+pub(crate) fn is_ball(view: &WorldView,id: &str) -> bool {
+    view.class_name(id)==Some("Part") && touch_shape(view,id)==Some(0)
+}
+
+pub(crate) fn moments(size: [f64;3], ball: bool) -> [f64;3] {
+    if ball { return [size.into_iter().fold(f64::INFINITY,f64::min).powi(2)/10.;3]; }
+    std::array::from_fn(|i| (size[(i+1)%3].powi(2)+size[(i+2)%3].powi(2))/12.)
+}
+
 pub(crate) fn is_box(view: &WorldView, id: &str) -> bool {
     view.read_only_node(id)
         .is_some_and(|node| is_box_node(view, &node))
@@ -1005,8 +1014,9 @@ impl Scene {
         if self.unsupported_forces.contains(id) {
             return Err("force_class_unsupported");
         }
+        let ball = is_ball(view,id);
         let Some(forces) = self.forces.get(id) else {
-            return Ok(Loads::default());
+            return Ok(Loads { ball, ..Default::default() });
         };
         let mut motor = None;
         let mut other_linear = Vec::new();
@@ -1184,15 +1194,12 @@ impl Scene {
         if motor.is_none() && angular_motor.is_none() && world_moments.is_empty() && spin_targets.is_empty()
             && velocity_drives.is_empty() && orientations.is_empty() && positions.is_empty()
             && total == [0.; 3] && thrust == [0.; 3] && torque == [0.; 3] {
-            return Ok(Loads::default());
+            return Ok(Loads { ball, ..Default::default() });
         }
         let mass = self.body_mass(view,id,size)?;
         let acceleration = total.map(|v| v / mass);
         let local_linear = thrust.map(|f| f / mass);
-        let inverse_moments = std::array::from_fn(|i| {
-            let moment = mass * (size[(i+1)%3].powi(2) + size[(i+2)%3].powi(2)) / 12.;
-            1. / moment
-        });
+        let inverse_moments = moments(size,ball).map(|m| 1./(mass*m));
         let local_angular = std::array::from_fn(|i| torque[i] * inverse_moments[i]);
         if acceleration.iter().chain(&local_linear).chain(&local_angular)
             .any(|v| !v.is_finite() || v.abs() > 1e20) {
@@ -1201,14 +1208,14 @@ impl Scene {
         let servo = motor.map(|force| Self::read_servo(view, force, mass)).transpose()?;
         let extra_linear = other_linear.into_iter().map(|id| Self::read_servo(view, id, mass))
             .collect::<Result<Vec<_>, _>>()?;
-        let mut angular = angular_motor.map(|id| Self::read_angular(view, id, size, mass)).transpose()?;
-        let mut extra_angular = others.into_iter().map(|id| Self::read_angular(view, id, size, mass))
+        let mut angular = angular_motor.map(|id| Self::read_angular(view, id, inverse_moments)).transpose()?;
+        let mut extra_angular = others.into_iter().map(|id| Self::read_angular(view, id, inverse_moments))
             .collect::<Result<Vec<_>, _>>()?;
         for target in spin_targets {
             let drive = AngularDrive { target, inverse_moments, gain: 0., limits: [0.;3] };
             if let Some(old) = angular.replace(drive) { extra_angular.push(old); }
         }
-        Ok(Loads { shapes: Vec::new(), belts: Vec::new(), contacts: Vec::new(), acceleration, servo, extra_linear, local_linear, local_angular, angular,
+        Ok(Loads { ball, shapes: Vec::new(), belts: Vec::new(), contacts: Vec::new(), acceleration, servo, extra_linear, local_linear, local_angular, angular,
             extra_angular, inverse_moments, world_moments, velocity_drives, mass, orientations, positions })
     }
 
@@ -1444,9 +1451,12 @@ impl Scene {
 
     pub fn body_mass(&self, view: &WorldView,id: &str,size: [f64;3]) -> Result<f64,&'static str> {
         let missing = "body_velocity_mass_unavailable";
+        let volume = || if is_ball(view,id) {
+            size.into_iter().fold(f64::INFINITY,f64::min).powi(3)*std::f64::consts::PI/6.
+        } else { size.into_iter().product::<f64>() };
         let mass = match self.physical(view,id,true)? {
             Physical::Mass(m) => m,
-            Physical::Surface(p) => p[0] * size.into_iter().product::<f64>(),
+            Physical::Surface(p) => p[0] * volume(),
             Physical::Default => {
             let p = &constructors()["classes"]["Part"]["properties"];
             let mass = p["Mass"]["value"]
@@ -1454,7 +1464,7 @@ impl Scene {
                 .ok_or("constructor_mass_unavailable")?;
             let dimensions =
                 vec3_ref(&p["Size"]["value"]).ok_or("constructor_mass_unavailable")?;
-            mass * size.into_iter().product::<f64>() / dimensions.into_iter().product::<f64>()
+            mass * volume() / dimensions.into_iter().product::<f64>()
             }
         };
         if mass.is_finite() && mass > 0. { Ok(mass) } else { Err(missing) }
@@ -1502,16 +1512,13 @@ impl Scene {
             basis,relative==0,support,dimensions,target,directions,cap,caps))
     }
 
-    fn read_angular(view: &WorldView, id: &str, size: [f64;3], mass: f64)
+    fn read_angular(view: &WorldView, id: &str, inverse_moments: [f64;3])
         -> Result<AngularDrive, &'static str> {
         let invalid = "invalid_angular_drive";
         let vector = |name| field(view, id, name).as_ref().and_then(vec3_ref).ok_or(invalid);
         let number = |name| field(view, id, name).and_then(|v| v.as_f64())
             .filter(|v| (0.0..=1e12).contains(v)).ok_or(invalid);
         let limits = vector("MaxTorque")?;
-        let inverse_moments = std::array::from_fn(|i| {
-            12. / (mass * (size[(i+1)%3].powi(2) + size[(i+2)%3].powi(2)))
-        });
         if limits.iter().any(|x| !(0.0..=1e20).contains(x))
             || inverse_moments.iter().any(|x| !x.is_finite() || *x <= 0.) {
             return Err(invalid);
@@ -1753,7 +1760,7 @@ mod tests {
                 linear: [0.,0.,end_z-z], angular: [0.;3],
             };
             crate::rust_host::frame_phases::local_physics::owned_sensor_crosses(
-                &frame, [x,5.25,end_z], begin.size, 1., hitbox)
+                &frame, [x,5.25,end_z], begin.size, 1., hitbox, false)
         };
         assert!(!sweep(-110., 80., 63.));
         assert!(sweep(-117., 80., 5.));

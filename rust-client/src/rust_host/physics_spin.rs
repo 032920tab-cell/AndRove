@@ -487,9 +487,12 @@ pub(super) fn sensor_pair(
     false
 }
 
-fn owned_flight(start: &crate::owned_part_poses::PartFrame, end: [f64;3], size: [f64;3], dt: f64) -> Flight {
-    let part = Solid { position: start.position, rotation: start.rotation, size, shape: 1 };
+fn owned_flight(start: &crate::owned_part_poses::PartFrame, end: [f64;3], size: [f64;3], dt: f64, ball: bool) -> Flight {
+    let part = Solid { position: start.position, rotation: start.rotation, size, shape: if ball {0} else {1} };
     let delta = sub3(end, start.position);
+    if ball {
+        return Flight { part,center:start.position,angular:[0.;3],linear:scale3(delta,dt.recip()),offset:0.,tumble:None };
+    }
     let tumble = if start.angular == [0.;3] {
         None
     } else {
@@ -504,12 +507,12 @@ fn owned_flight(start: &crate::owned_part_poses::PartFrame, end: [f64;3], size: 
 
 pub(crate) fn owned_sensor_separates(
     start: &crate::owned_part_poses::PartFrame, end: [f64;3], size: [f64;3], dt: f64,
-    target: &crate::owned_part_scene::Item,
+    target: &crate::owned_part_scene::Item, ball: bool,
 ) -> bool {
     // The overlap interval for two translating convex shapes is convex.
     // Rotation and disconnected hulls can instead leave and re-enter.
     if start.angular == [0.;3] && target.hulls.is_none() { return false; }
-    let flight = owned_flight(start, end, size, dt);
+    let flight = owned_flight(start, end, size, dt, ball);
     let rate = flight.tumble.as_ref().map_or_else(|| len3(start.angular), |s| s.angular_bounds().0);
     let mut count = (rate * dt / (std::f64::consts::PI / 16.)).ceil().clamp(2., 128.) as usize;
     if target.hulls.is_some() {
@@ -522,7 +525,7 @@ pub(crate) fn owned_sensor_separates(
 
 pub(crate) fn owned_sensor_crosses(
     start: &crate::owned_part_poses::PartFrame, end: [f64;3], size: [f64;3], dt: f64,
-    target: &crate::owned_part_scene::Item,
+    target: &crate::owned_part_scene::Item, ball: bool,
 ) -> bool {
     let (Some(bounds), Some(shape)) = (target.bounds, target.shape) else { return false };
     let reach = len3(size)*0.5 + len3(bounds.half_size) + 1e-6;
@@ -530,7 +533,7 @@ pub(crate) fn owned_sensor_crosses(
         || bounds.center[i] > start.position[i].max(end[i]) + reach) { return false; }
     let post = Solid { position: bounds.center, rotation: bounds.rotation,
         size: scale3(bounds.half_size, 2.), shape };
-    let moving = owned_flight(start, end, size, dt);
+    let moving = owned_flight(start, end, size, dt, ball);
     if let Some(hulls) = &target.hulls {
         let mesh = geometry::FixedGeometry::from_hulls(hulls.scaled_to(post.size));
         return mesh_interval(&mesh, None, dt, moving.speed_bound() + len3(moving.linear),
@@ -771,10 +774,9 @@ pub(crate) fn owned_box_flight(
     surfaces: &[rove_client_core::physics::OrientedSurface],
     loads: &crate::owned_part_dynamics::Loads,
 ) -> Result<f64, &'static str> {
-    let moments: [f64; 3] = std::array::from_fn(|i|
-        (size[(i+1)%3].powi(2) + size[(i+2)%3].powi(2)) / 12.);
+    let moments = crate::owned_part_scene::moments(size,loads.ball);
     let tensor = std::array::from_fn(|i| std::array::from_fn(|j| if i == j { moments[i] } else { 0. }));
-    let part = Solid { position: frame.position, rotation: frame.rotation, size, shape: 1 };
+    let part = Solid { position: frame.position, rotation: frame.rotation, size, shape: if loads.ball {0} else {1} };
     // Match the midpoint angular velocity used by the swept sensor path.
     let kick = mul_mat_vec(&frame.rotation, local_angular_accel);
     let mid = add3(frame.angular, scale3(kick, 0.5 * dt));
@@ -793,6 +795,26 @@ pub(crate) fn owned_box_flight(
         let fixed = obstacle(index);
         let Some((face, depth)) = round::member_contact(&part, &fixed, frame.linear) else { continue };
         let n = face.normal;
+        if loads.ball && depth <= 0.05 && dot3(frame.linear,n).abs() <= 1e-8 {
+            let radius = size.into_iter().fold(f64::INFINITY,f64::min)*0.5;
+            let arm = scale3(n,-radius);
+            let load = (-dot3(acceleration,n)).max(0.);
+            acceleration = add3(acceleration,scale3(n,load));
+            // A sphere's contact velocity includes its spin. The inverse
+            // effective mass for tangent impulses is 1 + r²/I (unit mass).
+            let free_spin = add3(frame.angular,scale3(add3(kick,traction),dt));
+            let free = add3(frame.linear,scale3(acceleration,dt));
+            let slip = sub3(add3(free,cross3(free_spin,arm)),loads.belt(index,face.point,n));
+            let tangent = sub3(slip,scale3(n,dot3(slip,n)));
+            let mu = loads.contacts.get(index).map_or(0.,|p| p.0);
+            let limit = mu*load;
+            let response = 1.+radius*radius/moments[0];
+            let drag = scale3(tangent,-(limit/len3(tangent).max(1e-12)).min(1./(dt*response)));
+            acceleration = add3(acceleration,drag);
+            traction = add3(traction,scale3(cross3(arm,drag),1./moments[0]));
+            resting.push(index);
+            continue;
+        }
         if face.area <= 0. || depth > 0.05 || dot3(frame.linear, n).abs() > 1e-8
             || len3(cross3(mid, n)) > 1e-8 { continue; }
         let local = mul_mat_vec(&transpose_mat(&part.rotation), n);
@@ -909,7 +931,7 @@ pub(crate) fn owned_box_flight(
         // other half into the floor, producing repeated zero-time casts.
         // Rebuild the entire footprint at the common time of impact.
         let speed = -dot3(frame.linear,n);
-        if speed>0. && len3(cross3(spin,n))<1e-8 {
+        if !loads.ball && speed>0. && len3(cross3(spin,n))<1e-8 {
             let local = mul_mat_vec(&transpose_mat(&frame.rotation),n);
             if let Some(axis) = local.iter().position(|v| v.abs()>=1.-1e-10) {
                 let foot = sub3(frame.position,scale3(n,size[axis]*0.5));

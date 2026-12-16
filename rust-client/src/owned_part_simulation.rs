@@ -655,7 +655,7 @@ impl Simulation {
                 if dt <= 0. {
                     return Err("awaiting_physical_step");
                 }
-                if !scene::is_box(view, &id) {
+                if !scene::is_box(view, &id) && !scene::is_ball(view,&id) {
                     return Err("owned_shape_unsupported");
                 }
                 let root = scene::workspace(view, &id).ok_or("workspace_unavailable")?;
@@ -738,7 +738,7 @@ impl Simulation {
                             position: body.frame.position,
                             rotation: body.frame.rotation,
                             size,
-                            shape: 1,
+                            shape: if loads.ball {0} else {1},
                         };
                         for target in &self.scene.listeners {
                             if target.workspace != root || target.id == id || !target.supported {
@@ -780,13 +780,13 @@ impl Simulation {
                                     (0..3).all(|i| bounds.center[i] >= low[i]-reach && bounds.center[i] <= high[i]+reach)
                                 } && path.iter().any(|(start, end, duration)|
                                     crate::rust_host::frame_phases::local_physics::owned_sensor_crosses(
-                                        start, *end, size, *duration, target));
+                                        start, *end, size, *duration, target, loads.ball));
                             let touched = started_inside || swept;
                             let reentered = started_inside && overlaps && path.iter().any(|(start, end, duration)| {
                                 !target.overlaps(&PosedPrimitive {
                                     position: start.position, rotation: start.rotation, ..query
                                 }) || crate::rust_host::frame_phases::local_physics::owned_sensor_separates(
-                                    start, *end, size, *duration, target)
+                                    start, *end, size, *duration, target, loads.ball)
                             });
                             if let Some(other) = parse_guid(&target.id) {
                                 let first = ((body.frame.id >> 32) as u32, body.frame.id as u32);
@@ -1635,6 +1635,34 @@ mod scene_cache_tests {
         for (value, want) in limited.linear.into_iter().zip([4.,-2.,-2.]) {
             assert!((value-want).abs()<1e-9, "{limited:?}");
         }
+    }
+
+    #[test]
+    fn owned_ball_bounces_rolls_and_uses_spherical_mass() {
+        let parents = HashMap::from([("Part".into(),"BasePart".into())]);
+        let store = created(json!([
+            {"id":"ws","class_name":"Workspace","received_creation_complete":true,"properties":{"Gravity":0.}},
+            {"id":"1:1","class_name":"Part","parent":"ws","received_creation_complete":true,
+                "properties":{"Shape":0,"Size":{"$vector3":[2,2,2]},"NetworkOwnerV3":9,"CanCollide":true,
+                    "CustomPhysicalProperties":{"$physical_properties":[3,1,0.5,1,1]}}},
+            {"id":"ground","class_name":"Part","parent":"ws","received_creation_complete":true,
+                "properties":{"Anchored":true,"CanCollide":true,"Size":{"$vector3":[40,2,40]},
+                    "CFrame":{"position":[0,-1,0],"rotation_id":2}}}
+        ]));
+        let view = store.view();
+        let mut owner = OwnedPartPoses::default();
+        owner.observe(&[json!({"kind":"OwnedPartCFrame","instance_id":"1:1","received_sequence":3,
+            "created_sequence":view.read_only_node("1:1").unwrap().created_sequence(),"received_owner":9,
+            "cframe":{"$cframe":{"position":[0,2,0],"rotation":[1,0,0,0,1,0,0,0,1]}}})]);
+        owner.advance(&view,&parents,9,true,0.);
+        owner.simulation.bodies.get_mut("1:1").unwrap().frame.linear = [7.,-20.,0.];
+        let step = owner.advance(&view,&parents,9,true,0.1);
+        assert_eq!(step.parts.len(),1,"{:?}",owner.simulation.skipped);
+        let out = &step.parts[0];
+        assert!((out.position[1]-1.5).abs()<1e-5 && (out.linear[1]-10.).abs()<1e-5,"{out:?}");
+        assert!((out.linear[0]-5.).abs()<1e-5 && (out.angular[2]+5.).abs()<1e-5,"{out:?}");
+        let scene = Scene::build(&view,&parents);
+        assert!((scene.body_mass(&view,"1:1",[2.;3]).unwrap()-4.*std::f64::consts::PI).abs()<1e-8);
     }
 
     #[test]

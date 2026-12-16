@@ -62,7 +62,7 @@ pub(super) fn prepare(
                 if body.at != at {
                     return Err("reaction_time_mismatch");
                 }
-                if !scene::is_box(view, id) {
+                if !scene::is_box(view, id) && !scene::is_ball(view,id) {
                     return Err("owned_shape_unsupported");
                 }
                 let root = scene::workspace(view, id).ok_or("workspace_unavailable")?;
@@ -73,10 +73,8 @@ pub(super) fn prepare(
                     .ok_or("received_gravity_unavailable")?;
                 let size = scene::size(view, id).ok_or("body_size_unavailable")?;
                 let mass = scene.body_mass(view, id, size)?;
-                let inverse = std::array::from_fn(|i| {
-                    12. / (mass * (size[(i + 1) % 3].powi(2) + size[(i + 2) % 3].powi(2)))
-                });
                 let loads = scene.independent_loads(view, id, size, &rows)?;
+                let inverse = scene::moments(size,loads.ball).map(|m| 1./(mass*m));
                 members.push(Member {
                     id: id.clone(),
                     root,

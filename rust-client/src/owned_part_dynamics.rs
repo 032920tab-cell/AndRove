@@ -14,6 +14,7 @@ pub(crate) struct Belt {
 
 #[derive(Debug, Default)]
 pub(crate) struct Loads {
+    pub ball: bool,
     /// Empty for all-box geometry; missing trailing entries are blocks.
     pub shapes: Vec<u8>,
     pub belts: Vec<Belt>,
@@ -451,7 +452,7 @@ pub(crate) fn step_traced(
             }
             outside >= 2
         }).nth(1).is_some());
-    if split || !loads.shapes.is_empty() || loads.belts.iter().any(|b| b.angular != [0.;3])
+    if loads.ball || split || !loads.shapes.is_empty() || loads.belts.iter().any(|b| b.angular != [0.;3])
         || frame.angular != [0.; 3] || loads.local_angular != [0.; 3] || loads.angular.is_some()
         || !loads.world_moments.is_empty() || !loads.orientations.is_empty() || !loads.positions.is_empty() {
         let mut result = frame.clone();
@@ -1018,6 +1019,23 @@ mod tests {
             // normal speed while friction suppresses tangential slip.
             assert!((out.linear[0]-sign*out.angular[2]+8.).abs()<1e-6,"{out:?}");
             assert!((out.linear[1]+out.angular[2]).abs()<1e-6,"{out:?}");
+        }
+    }
+
+    #[test]
+    fn owned_ball_rolls_without_slipping_under_gravity_and_applied_force() {
+        let rotation = rove_client_core::physics::IDENTITY_ROTATION;
+        let floor = OrientedSurface {node_id:"ground".into(),
+            bounds:OrientedBox::new([0.,-1.,0.],[50.,1.,50.],rotation).unwrap()};
+        for (speed,push) in [(5.,0.),(0.,7.)] {
+            let mut frame = PartFrame { id:1,position:[0.,1.,0.],rotation,linear:[speed,0.,0.],angular:[0.,0.,-speed] };
+            let loads = Loads {ball:true,contacts:vec![(0.5,0.)],acceleration:[push,0.,0.],..Default::default()};
+            for _ in 0..60 {
+                frame = step_traced(&frame,[2.;3],1./60.,120.,&loads,std::slice::from_ref(&floor),&mut |_,_,_| {}).unwrap();
+            }
+            assert!((frame.position[1]-1.).abs()<1e-6 && frame.linear[1].abs()<1e-6,"{frame:?}");
+            assert!((frame.linear[0]-5.).abs()<1e-6 && (frame.angular[2]+5.).abs()<1e-6,"{frame:?}");
+            assert!((frame.position[0]-(speed+5.)*0.5).abs()<1e-6,"{frame:?}");
         }
     }
 
