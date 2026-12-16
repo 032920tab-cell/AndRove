@@ -91,6 +91,14 @@ struct Predicted {
     rotation: [f64; 9],
 }
 
+#[derive(Debug)]
+pub(super) struct SeatLaunch {
+    pub position: [f64; 3],
+    pub rotation: [f64; 9],
+    pub velocity: [f64; 3],
+    pub speed: f64,
+}
+
 /// An authoritative pose of the own character from the server.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct ServerPose {
@@ -106,7 +114,7 @@ pub(super) struct ServerPose {
 pub(super) struct Rewind {
     step: Option<u32>,
     /// (first server step, tick, input, stamped by the send loop), by step.
-    inputs: VecDeque<(u32, u64, StepInput, bool)>,
+    inputs: VecDeque<(u32, u64, StepInput, bool, Option<Box<SeatLaunch>>)>,
     history: VecDeque<Predicted>,
     /// Ground height and position of the server's last grounded pose.
     floor: Option<(f64, [f64; 2])>,
@@ -202,9 +210,16 @@ impl Rewind {
                 step = last.0;
             }
         }
-        self.inputs.push_back((step, tick, input, false));
+        self.inputs.push_back((step, tick, input, false, None));
         while self.inputs.len() > MAX_INPUTS {
             self.inputs.pop_front();
+        }
+    }
+
+    /// Keep the mount sample on the input so restamping moves both.
+    pub fn record_seat_launch(&mut self, sample: SeatLaunch) {
+        if let Some(entry) = self.inputs.back_mut() {
+            entry.4 = Some(Box::new(sample));
         }
     }
 
@@ -262,9 +277,24 @@ impl Rewind {
 
     /// Simulate one step with its input; true when it jumped.
     fn simulate(&mut self, simulator: &mut LivePhysicsSimulator, step: u32) -> Result<bool, LivePhysicsError> {
-        let input = self.input_at(step);
+        let entry = self.inputs.iter().rev().find(|entry| ahead(step, entry.0) >= 0);
+        let input = entry.map(|entry| entry.2).unwrap_or_default();
         let hint = if self.mapped_floor { None } else { self.floor };
-        let jumped = simulator.step_once(input.direction, input.jump, hint)?;
+        let jumped = if let Some((at, _, _, _, Some(sample))) = entry {
+            // Unlike movement, the seat release is a one-step event.
+            let release = *at == step && simulator.motion.allows_state(crate::humanoid_motion::JUMPING);
+            if release {
+                simulator.state.center = sample.position;
+                simulator.state.velocity = sample.velocity;
+                simulator.rotation = sample.rotation;
+                simulator.facing.sit = false;
+                simulator.jump_off_seat(sample.speed);
+            }
+            simulator.step_once(input.direction, None, hint)?;
+            release
+        } else {
+            simulator.step_once(input.direction, input.jump, hint)?
+        };
         self.apply_block(simulator, &input);
         if jumped {
             self.jumping = true;

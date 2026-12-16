@@ -3544,7 +3544,23 @@ impl LocalPrediction {
                         direction: self.intent.direction,
                         jump,
                     });
+                    if let (Some(speed), Some((position, rotation, velocity, _, _))) = (jump, &pose) {
+                        self.rewind.record_seat_launch(prediction_rewind::SeatLaunch {
+                            position: *position, rotation: *rotation, velocity: *velocity, speed,
+                        });
+                    }
                     let steps = self.rewind.advance(simulator, target, server_pose, tick_seconds)?;
+                    if self.rewind.jumped {
+                        if let Some((_, _, _, _, weld)) = pose.take() {
+                            self.released_seat_weld = Some(weld);
+                            self.jumped_off_seat = true;
+                            self.facing.sit = false;
+                            if self.facing.state == Some(humanoid_motion::SEATED) {
+                                self.facing.state = None;
+                            }
+                            simulator.facing = self.facing;
+                        }
+                    }
                     self.jump_hold = match self.jump_hold {
                         _ if self.rewind.jumped => None,
                         Some((speed, ticks)) if ticks > 1 => Some((speed, ticks - 1)),
@@ -5892,6 +5908,45 @@ mod tests {
             .expect("owned now");
         assert!((frame.position[0] - 5.0).abs() < 1e-6 && (frame.position[2] - 6.0).abs() < 1e-6, "{:?}", frame.position);
         assert_eq!(prediction.report()["accepted_pivots"], 1);
+    }
+
+    #[test]
+    fn server_prediction_releases_a_moving_seat_once_at_the_jump_step() {
+        let mut world = head_primary_world(7, true);
+        world.apply_delta(&serde_json::json!({"version":1,"delta":true,"sequence":7,"actions":[
+            {"kind":"set","sequence":6,"id":"1:4","fields":{"AuthorityMode":0}},
+            {"kind":"set","sequence":7,"id":"1:30","fields":{"CFrame":{"position":[5,8,5],"rotation_id":2},
+                "AssemblyLinearVelocity":{"$vector3":[6,5,0]}}}
+        ]})).unwrap();
+        let parents = test_parents();
+        let mut p = LocalPrediction::default();
+        p.input_target = Some((100, 1));
+        p.advance(&world.view(), &parents, "1:2", 42, 7, true, &[], 1.).unwrap();
+        assert!(p.server_authority() && p.seated_on.is_some());
+        let jump = serde_json::json!({"sequence":1,"kind":"Jump","instance_id":"1:5",
+            "jump_settings":{"JumpPower":50,"Sit":true}});
+        p.input_target = Some((104, 2));
+        let launch = p.advance(&world.view(), &parents, "1:2", 42, 7, true, &[jump], 1.02).unwrap().unwrap();
+        assert!(p.rewind.jumped && p.seated_on.is_none(), "{launch:?}");
+        assert!((launch.position[0] - 5.025).abs() < 1e-6 && launch.position[1] > 10.);
+        assert!(launch.velocity[1] > 54. && launch.velocity[0] == 6.);
+        p.input_target = Some((108, 3));
+        let next = p.advance(&world.view(), &parents, "1:2", 42, 7, true, &[], 1.04).unwrap().unwrap();
+        assert!(!p.rewind.jumped && next.position[1] > launch.position[1]);
+        assert!(next.velocity[1] < launch.velocity[1] && next.velocity[0] == 6.);
+        let sim = p.simulator.as_mut().unwrap();
+        let before = sim.state;
+        let correction = server_pose(102, [6., 10., 5.], 5.);
+        p.rewind.advance(sim, 108, Some(correction), 0.).unwrap();
+        assert_eq!(p.rewind.report()["replayed_steps"], 6);
+        assert_eq!(sim.state.center, before.center);
+        assert_eq!(sim.state.velocity, before.velocity);
+        assert!(!p.rewind.jumped, "replaying an old launch must not signal a new jump");
+        p.rewind.restamp(2, 105);
+        p.rewind.advance(sim, 108, Some(server_pose(103, [7., 10., 5.], 5.)), 0.).unwrap();
+        assert_eq!(p.rewind.report()["replayed_steps"], 11);
+        assert!((sim.state.center[0] - 5.1).abs() < 1e-6);
+        assert!(!p.rewind.jumped);
     }
 
     #[test]
