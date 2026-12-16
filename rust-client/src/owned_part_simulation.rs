@@ -493,7 +493,7 @@ impl Simulation {
                     for part in parts {
                         if c.active.contains_key(&(part.id.clone(), target.id.clone())) {
                             if let Some(first) = parse_guid(&part.id) {
-                                transitions.push((first, other, false));
+                                transitions.push((first, other, false, 1));
                             }
                         }
                     }
@@ -522,7 +522,7 @@ impl Simulation {
                     if mask & (1 << id) == 0 {
                         if c.active.contains_key(&pair) {
                             if let Some(first) = parse_guid(&part.id) {
-                                transitions.push((first, other, false));
+                                transitions.push((first, other, false, 1));
                             }
                         }
                         continue;
@@ -546,36 +546,50 @@ impl Simulation {
                     updated.insert(pair.clone(), (part.generation, target_generation));
                 }
                 let active = c.active.contains_key(&pair);
-                if !active && !overlap && !solid && !seat && path.len()>1 {
+                let mut flips = usize::from(active!=overlap);
+                if !solid && !seat && path.len()>1 {
                     let position = |p:[f64;3]| std::array::from_fn(|k| part.pose.position[k]+(p[k]-end[k]));
-                    let crossed = path.windows(2).any(|segment| {
-                        let start = PartFrame { id:0, position:position(segment[0]),rotation:part.pose.rotation,
-                            linear:[0.;3],angular:[0.;3] };
-                        target.overlaps(&PosedPrimitive {position:start.position,..part.pose}) ||
-                            crate::rust_host::frame_phases::local_physics::owned_sensor_crosses(
-                                &start,position(segment[1]),part.pose.size,1.,target,part.pose.shape)
-                    });
-                    if crossed {
-                        if let Some(first) = parse_guid(&part.id) {
-                            transitions.extend([(first,other,true),(first,other,false)]);
+                    let mut start = PartFrame { id:0, position:position(path[0]),rotation:part.pose.rotation,
+                        linear:[0.;3],angular:[0.;3] };
+                    let mut inside = target.overlaps(&PosedPrimitive {position:start.position,..part.pose});
+                    flips = usize::from(active!=inside);
+                    for (i,&point) in path.iter().enumerate().skip(1) {
+                        let to = position(point);
+                        let next = if i+1==path.len() { overlap } else {
+                            target.overlaps(&PosedPrimitive {position:to,..part.pose})
+                        };
+                        use crate::rust_host::frame_phases::local_physics::{owned_sensor_crosses,owned_sensor_separates};
+                        if inside!=next {
+                            flips += 1;
+                        } else if if inside {
+                            owned_sensor_separates(&start,to,part.pose.size,1.,target,part.pose.shape)
+                        } else {
+                            owned_sensor_crosses(&start,to,part.pose.size,1.,target,part.pose.shape)
+                        } {
+                            flips += 2;
                         }
+                        start.position = to;
+                        inside = next;
                     }
                 }
-                if overlap != active {
+                if flips>0 {
                     let Some(first) = parse_guid(&part.id) else { continue };
-                    transitions.push((first, other, overlap));
+                    transitions.push((first,other,!active,flips));
                     if c.samples.len() < 8 {
                         c.samples.push(json!({"source":part.id,"target":target.id,
                             "source_position":part.pose.position,"source_shape":part.pose.shape,
                             "target_center":bounds.center,"target_size":bounds.half_size.map(|v|v*2.),
-                            "target_shape":target.shape,"began":overlap}));
+                            "target_shape":target.shape,"began":!active,"transitions":flips}));
                     }
                 }
             }
         }
-        c.begins += transitions.iter().filter(|v| v.2).count() as u64;
-        c.ends += transitions.iter().filter(|v| !v.2).count() as u64;
-        c.reports.push(&transitions);
+        for (first,other,began,flips) in transitions {
+            let begins = (flips+usize::from(began))/2;
+            c.begins += begins as u64;
+            c.ends += (flips-begins) as u64;
+            c.reports.push_run(first,other,began,flips);
+        }
         c.active = updated;
         Self::character_report(c, now)
     }
@@ -2566,6 +2580,19 @@ mod scene_cache_tests {
         assert_eq!(packets,vec![rove_client_core::replication_out::contact_state_batch(
             &[((2,5),(1,8),4)]).unwrap()]);
         assert_eq!((sim.character.begins,sim.character.ends,sim.character.active.len()),(1,1,0));
+        for (time,xs,state,counts) in [
+            (5.,vec![4.,-4.,0.],2,(3,2,1)), // cross, then return inside
+            (6.,vec![0.,4.,0.],1,(4,3,1)),  // leave and re-enter
+            (7.,vec![0.,-4.,4.],5,(5,5,0)), // exit, then cross again
+            (8.,vec![4.,-4.,4.],4,(7,7,0)), // two complete passes
+        ] {
+            let path:Vec<_> = xs.into_iter().map(|x| [x,0.,0.]).collect();
+            let packets = sim.character_contacts_along(&view,&parents,"1:1",
+                &[limb(path.last().unwrap()[0])],&path,time);
+            assert_eq!(packets,vec![rove_client_core::replication_out::contact_state_batch(
+                &[((2,5),(1,8),state)]).unwrap()],"{time}");
+            assert_eq!((sim.character.begins,sim.character.ends,sim.character.active.len()),counts);
+        }
     }
 
     #[test]
