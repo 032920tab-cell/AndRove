@@ -1,11 +1,12 @@
 //! Bounded isolated-box dynamics, ported from scripts/owned_part_dynamics.py.
-//! Inelastic static contacts, world-space BodyForces and one capped velocity or position drive.
+//! Inelastic static contacts, body loads and capped linear and angular drives.
 use super::owned_part_poses::PartFrame;
 pub(crate) use crate::rust_host::frame_phases::local_physics::{AngularDrive, AngularTarget};
 use rove_client_core::physics::{sweep_aabb_oriented_records, OrientedBox, OrientedSurface};
 
 #[derive(Debug, Default)]
 pub(crate) struct Loads {
+    pub extra_linear: Vec<Servo>,
     pub extra_angular: Vec<AngularDrive>,
     pub angular: Option<AngularDrive>,
     pub local_linear: [f64; 3],
@@ -123,20 +124,82 @@ fn correction(p: [f64; 3], h: [f64; 3], b: OrientedBox) -> Option<(f64, [f64; 3]
     best
 }
 
+// Find the speed where net force equals mass * (speed - free) / dt.
+// A capped velocity drive can supply any force within its limits exactly
+// at its target. A spring instead has a continuous, decreasing force curve.
+fn combined_speed(loads: &Loads, axis: usize, position: f64, free: f64, rate: f64) -> f64 {
+    let drives = || loads.servo.iter().chain(&loads.extra_linear);
+    let reach = drives().map(|s| s.max_force[axis]).sum::<f64>() / rate;
+    let mut lo = free - reach;
+    let mut hi = free + reach;
+    let mut speed = free;
+    for pass in 0..128 {
+        let mut residual = rate * (speed - free);
+        let mut slope = rate;
+        let mut available = 0.;
+        let mut lower_target = f64::NEG_INFINITY;
+        let mut upper_target = f64::INFINITY;
+        for s in drives() {
+            let cap = s.max_force[axis];
+            if cap == 0. { continue; }
+            let target = s.target[axis];
+            if let Some(d) = s.position_damping {
+                let damping = d + s.gain * (s.mass / rate);
+                let request = s.gain * (target - position) - damping * speed;
+                residual -= request.clamp(-cap, cap);
+                if request.abs() < cap { slope += damping; }
+            } else if speed < target {
+                residual -= cap;
+                upper_target = upper_target.min(target);
+            } else if speed > target {
+                residual += cap;
+                lower_target = lower_target.max(target);
+            } else {
+                available += cap;
+            }
+        }
+        if residual.abs() <= available { return speed; }
+        // Stop at velocity discontinuities. If a saturated spring causes
+        // the tangent to overshoot the bracket, bisect instead.
+        let next = if residual > 0. {
+            hi = speed;
+            (speed - (residual - available) / slope).max(lower_target)
+        } else {
+            lo = speed;
+            (speed - (residual + available) / slope).min(upper_target)
+        };
+        if next == speed { return speed; }
+        // A large stack of distinct targets must not force one iteration
+        // per motor. After the first few changes, halve the interval.
+        speed = if next < lo || next > hi || pass >= 8 {
+            (lo + hi) * 0.5
+        } else { next };
+    }
+    speed
+}
+
 fn acceleration(
     position: [f64; 3],
     v: [f64; 3],
     loads: &Loads,
+    mut external: [f64; 3],
     dt: f64,
     gravity: f64,
     normals: &[[f64; 3]],
 ) -> [f64; 3] {
-    let mut external = loads.acceleration;
     external[1] -= gravity;
     let external = outward(external, normals);
     let Some(s) = loads.servo else {
         return external;
     };
+    if !loads.extra_linear.is_empty() {
+        let a = std::array::from_fn(|i| {
+            let free = v[i] + external[i] * dt;
+            let end = combined_speed(loads, i, position[i], free, s.mass / dt);
+            (end - v[i]) / dt
+        });
+        return outward(a, normals);
+    }
     if let Some(d) = s.position_damping {
         // Single-body form of physics_position::Servo::project. The damper
         // sees the free velocity after gravity and other world-space forces.
@@ -177,7 +240,8 @@ pub(crate) fn motion_bounds(
         // Rotation can redirect the entire thrust along any world axis.
         let thrust = dot(loads.local_linear, loads.local_linear).sqrt();
         for i in 0..3 {
-            let drive = loads.servo.map_or(0., |s| s.max_force[i] / s.mass);
+            let drive: f64 = loads.servo.iter().chain(&loads.extra_linear)
+                .map(|s| s.max_force[i] / s.mass).sum();
             let external = loads.acceleration[i] - if i == 1 { gravity } else { 0. };
             let reach = v[i].abs()*dt + 0.5*(external.abs()+thrust+drive)*dt*dt;
             low[i] -= reach;
@@ -189,7 +253,7 @@ pub(crate) fn motion_bounds(
     // reverse on any substep; integrate exactly the same capped impulses.
     while dt > 1e-12 {
         let h = if loads.servo.is_some() { dt.min(1./240.) } else { dt };
-        let a = acceleration(p, v, loads, h, gravity, &[]);
+        let a = acceleration(p, v, loads, loads.acceleration, h, gravity, &[]);
         for i in 0..3 {
             let end = v[i] + a[i]*h;
             if (v[i] < 0. && end > 0.) || (v[i] > 0. && end < 0.) {
@@ -252,24 +316,23 @@ pub(crate) fn step_traced(
         let mut steps = 0;
         while remaining > 1e-12 {
             let h = remaining.min(1. / 240.);
-            let mut current = Loads { acceleration: loads.acceleration, servo: loads.servo,
-                local_angular: loads.local_angular, ..Default::default() };
-            if let Some(drive) = loads.angular {
-                current.local_angular = drive.local_acceleration(
+            let mut external = loads.acceleration;
+            let angular = if let Some(drive) = loads.angular {
+                drive.local_acceleration(
                     &result.rotation, result.angular, loads.local_angular, h,
-                    &loads.extra_angular, &mut motor_scratch)?;
-            }
+                    &loads.extra_angular, &mut motor_scratch)?
+            } else { loads.local_angular };
             let mut start = result.clone();
             for i in 0..3 {
                 let axis = &result.rotation[3*i..3*i+3];
                 for j in 0..3 {
-                    current.acceleration[i] += axis[j] * loads.local_linear[j];
-                    start.angular[i] += 0.5 * h * axis[j] * current.local_angular[j];
+                    external[i] += axis[j] * loads.local_linear[j];
+                    start.angular[i] += 0.5 * h * axis[j] * angular[j];
                 }
             }
-            let accel = acceleration(result.position, result.linear, &current, h, gravity, &[]);
+            let accel = acceleration(result.position, result.linear, loads, external, h, gravity, &[]);
             let elapsed = crate::rust_host::frame_phases::local_physics::owned_box_flight(
-                &mut result, size, accel, current.local_angular, h, surfaces)?;
+                &mut result, size, accel, angular, h, surfaces)?;
             if elapsed > 0. { trace(&start, result.position, elapsed); }
             // Sustained edge contact can advance in short, positive
             // intervals. Bound total work separately from zero-time hits.
@@ -295,15 +358,13 @@ pub(crate) fn step_traced(
         std::array::from_fn(|i| (0..3).map(|j| basis[3*i+j] * v[j]).sum())
     } else { v };
     let originals = surfaces;
-    let original_loads = loads;
-    let mut loads = Loads { acceleration: loads.acceleration, servo: loads.servo,
-        local_linear: loads.local_linear, ..Default::default() };
+    let mut external = loads.acceleration;
     if loads.local_linear != [0.; 3] {
         // box_basis folds quarter turns into extents; forces still use
         // the original orientation, not the optimized collision basis.
         for i in 0..3 {
             for j in 0..3 {
-                loads.acceleration[i] += frame.rotation[3*i+j] * loads.local_linear[j];
+                external[i] += frame.rotation[3*i+j] * loads.local_linear[j];
             }
         }
     }
@@ -393,7 +454,7 @@ pub(crate) fn step_traced(
         total -= left;
         let mut normals = resting_normals.clone();
         for index in 0..=4 {
-            let accel = acceleration(result.position, result.linear, &loads, left, gravity, &normals);
+            let accel = acceleration(result.position, result.linear, loads, external, left, gravity, &normals);
             let end = std::array::from_fn(|i| result.linear[i] + accel[i] * left);
             let delta = std::array::from_fn(|i| (result.linear[i] + end[i]) * 0.5 * left);
             if dot(delta, delta) <= 1e-28 {
@@ -424,7 +485,7 @@ pub(crate) fn step_traced(
                 n,
             );
             let a = if elapsed > 0. {
-                acceleration(result.position, result.linear, &loads, elapsed, gravity, &normals)
+                acceleration(result.position, result.linear, loads, external, elapsed, gravity, &normals)
             } else {
                 accel
             };
@@ -450,7 +511,7 @@ pub(crate) fn step_traced(
             ) {
                 let remaining = total + (left - elapsed);
                 if remaining <= 1e-12 { break; }
-                return step_traced(&result, size, remaining, gravity, original_loads, originals, trace);
+                return step_traced(&result, size, remaining, gravity, loads, originals, trace);
             }
             result.linear = outward(velocity, &[n]);
             let fresh = !normals.iter().any(|old| dot(*old, n) > 1. - 1e-8);
@@ -481,6 +542,25 @@ pub(crate) fn step_traced(
 mod tests {
     use super::*;
     use serde_json::Value;
+    #[test]
+    fn spinning_box_shares_spring_load_and_matches_predicted_path() {
+        let spring = Servo { position_damping: Some(479.), target: [1.,0.,0.],
+            max_force: [500.;3], gain: 240., mass: 2. };
+        let loads = Loads {
+            servo: Some(spring),
+            extra_linear: vec![Servo { target: [10.,0.,0.], max_force: [96.;3], ..spring }],
+            ..Default::default()
+        };
+        let frame = PartFrame { id:1, position:[0.;3], rotation:rove_client_core::physics::IDENTITY_ROTATION,
+            linear:[0.;3], angular:[0.,0.,5.] };
+        let h = 1./240.;
+        let out = step_traced(&frame,[2.;3],h,0.,&loads,&[],&mut |_,_,_| {}).unwrap();
+        // 480*v = 240 - 480*v + 96. The second spring stays saturated.
+        assert!((out.linear[0]-0.35).abs()<1e-10, "{out:?}");
+        let (_,high) = motion_bounds(frame.position,frame.linear,h,0.,&loads);
+        assert!((high[0]-out.position[0]).abs()<1e-10);
+    }
+
     #[test]
     fn motion_bounds_include_force_limited_turns_not_unreachable_targets() {
         let servo = Servo { position_damping: None,

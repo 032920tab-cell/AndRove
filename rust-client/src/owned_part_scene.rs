@@ -871,6 +871,7 @@ impl Scene {
             return Ok(Loads::default());
         };
         let mut motor = None;
+        let mut other_linear = Vec::new();
         let mut angular_motor = None;
         let mut others = Vec::new();
         let mut total = [0.; 3];
@@ -902,8 +903,8 @@ impl Scene {
                     }
                 }
                 Some("BodyVelocity" | "BodyPosition") => {
-                    if motor.replace(force.as_ref()).is_some() {
-                        return Err("multiple_velocity_servos_unsupported");
+                    if let Some(previous) = motor.replace(force.as_ref()) {
+                        other_linear.push(previous);
                     }
                 }
                 _ => return Err("force_class_unsupported"),
@@ -948,10 +949,12 @@ impl Scene {
             return Err("invalid_body_force");
         }
         let servo = motor.map(|force| Self::read_servo(view, force, mass)).transpose()?;
+        let extra_linear = other_linear.into_iter().map(|id| Self::read_servo(view, id, mass))
+            .collect::<Result<Vec<_>, _>>()?;
         let angular = angular_motor.map(|id| Self::read_angular(view, id, size, mass)).transpose()?;
         let extra_angular = others.into_iter().map(|id| Self::read_angular(view, id, size, mass))
             .collect::<Result<Vec<_>, _>>()?;
-        Ok(Loads { acceleration, servo, local_linear, local_angular, angular, extra_angular })
+        Ok(Loads { acceleration, servo, extra_linear, local_linear, local_angular, angular, extra_angular })
     }
 
     fn read_angular(view: &WorldView, id: &str, size: [f64;3], mass: f64)

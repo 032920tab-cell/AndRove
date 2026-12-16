@@ -650,7 +650,9 @@ impl Simulation {
                     self.seconds += dt;
                     *owner
                         .velocity_sources
-                        .entry(if loads.servo.is_some_and(|s| s.position_damping.is_some()) {
+                        .entry(if !loads.extra_linear.is_empty() {
+                            "local_owned_part_combined_linear_model"
+                        } else if loads.servo.is_some_and(|s| s.position_damping.is_some()) {
                             "local_owned_part_body_position_model"
                         } else if loads.servo.is_some() {
                             "local_owned_part_body_velocity_model"
@@ -843,6 +845,40 @@ fn parse_guid(id: &str) -> Option<(u32, u32)> {
 mod scene_cache_tests {
     use super::*;
     use rove_client_core::world::WorldStore;
+
+    #[test]
+    fn owned_linear_motors_balance_and_share_force_with_springs_in_either_order() {
+        let parents = HashMap::from([("Part".into(),"BasePart".into()),
+            ("BodyVelocity".into(),"BodyMover".into()), ("BodyPosition".into(),"BodyMover".into())]);
+        for reverse in [false,true] {
+            let mut nodes = json!([
+                {"id":"box","class_name":"Part","properties":{"Mass":2.}},
+                {"id":"left","parent":"box","class_name":"BodyVelocity","received_creation_complete":true,
+                    "properties":{"Velocity":{"$vector3":[-1.,0.,0.]},"MaxForce":{"$vector3":[960.,0.,0.]}}},
+                {"id":"right","parent":"box","class_name":"BodyVelocity","received_creation_complete":true,
+                    "properties":{"Velocity":{"$vector3":[1.,1.,0.]},"MaxForce":{"$vector3":[960.,300.,0.]}}},
+                {"id":"spring","parent":"box","class_name":"BodyPosition","properties":{
+                    "Position":{"$vector3":[0.,0.,0.]},"P":0.,"D":480.,"MaxForce":{"$vector3":[0.,1000.,0.]}}}
+            ]);
+            if reverse { nodes.as_array_mut().unwrap().swap(1,2); }
+            let mut store = created(nodes);
+            let scene = Scene::build(&store.view(),&parents);
+            let frame = PartFrame { id:1, position:[0.;3], rotation:rove_client_core::physics::IDENTITY_ROTATION,
+                linear:[0.;3], angular:[0.;3] };
+            let advance = |view: &WorldView| {
+                let loads = scene.loads(view,"box",[2.;3]).unwrap();
+                dynamics::step_traced(&frame,[2.;3],1./240.,30.,&loads,&[],&mut |_,_,_| {}).unwrap()
+            };
+            let first = advance(&store.view());
+            // 480*v = 300 - 60 - 480*v. X motors oppose one another.
+            assert!(first.linear[0].abs()<1e-9 && (first.linear[1]-0.25).abs()<1e-9,"{first:?}");
+            store.apply_delta(&json!({"version":1,"delta":true,"sequence":5,"actions":[
+                {"kind":"set","sequence":5,"id":"right","fields":{"MaxForce":{"$vector3":[240.,2000.,0.]}}}
+            ]})).unwrap();
+            let next = advance(&store.view());
+            assert!((next.linear[0]+1.).abs()<1e-9 && (next.linear[1]-1.).abs()<1e-9,"{next:?}");
+        }
+    }
 
     #[test]
     fn owned_opposed_motors_balance_then_move_under_a_torque_cap_in_either_order() {
