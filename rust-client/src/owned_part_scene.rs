@@ -709,18 +709,42 @@ pub(crate) fn two_end_drive(class:&str) -> bool {
 }
 
 type DistanceEnd = (String,crate::character_contacts::Frame);
+use crate::rust_host::frame_phases::local_physics::AnimationSpring;
+
+struct AnimationSettings {
+    linear: Option<AnimationSpring>,
+    angular: Option<AnimationSpring>,
+}
+
+fn animation_settings(view:&WorldView,id:&str) -> Option<AnimationSettings> {
+    let complete = received::constructor_known(view,id);
+    let number = |key,default| match view.get_property(id,key) {
+        Some(v) if matches!(key,"MaxForce"|"MaxTorque") => drive_limit(&v),
+        Some(v) => v.as_f64(),
+        None => complete.then_some(default),
+    };
+    let spring = |strength,damping,limit| {
+        let strength = number(strength,1.);
+        let limit = number(limit,10000.);
+        // Either zero disables this channel, even on a partial creation.
+        if strength.is_some_and(|v|v<=0.) || limit.is_some_and(|v|v<=0.) {
+            return Some(None);
+        }
+        Some(Some(AnimationSpring::received(strength?,number(damping,1.)?,limit?)))
+    };
+    Some(AnimationSettings {
+        linear:spring("LinearStrength","LinearDamping","MaxForce")?,
+        angular:spring("AngularStrength","AngularDamping","MaxTorque")?,
+    })
+}
 
 // No link (disabled, disconnected, or outside this workspace) is distinct
 // from a live link whose attachment pose has not finished replicating.
-fn distance_ends(view:&WorldView,id:&str,first_only:Option<&str>) -> Option<Result<(DistanceEnd,DistanceEnd),&'static str>> {
+fn distance_ends(view:&WorldView,id:&str,first_only:Option<&str>)
+    -> Option<Result<(DistanceEnd,DistanceEnd,Option<AnimationSettings>),&'static str>> {
     if field(view,id,"Enabled")==Some(json!(false)) { return None; }
-    if view.class_name(id)==Some("AnimationConstraint") {
-        if kinematic(view,id) { return None; }
-        let off = |key| field(view,id,key).and_then(|v|v.as_f64()).is_some_and(|v|v<=0.);
-        if (off("LinearStrength") || off("MaxForce")) && (off("AngularStrength") || off("MaxTorque")) {
-            return None;
-        }
-    }
+    let animation = view.class_name(id)==Some("AnimationConstraint");
+    if animation && kinematic(view,id) { return None; }
     let root = workspace(view,id)?;
     let endpoint = |key| {
         let reference = view.get_property(id,key)?;
@@ -733,35 +757,33 @@ fn distance_ends(view:&WorldView,id:&str,first_only:Option<&str>) -> Option<Resu
     if first_only.is_some_and(|part|part!=a.0) { return None; }
     let b = endpoint("Attachment1")?;
     if a.0==b.0 { return None; }
+    let settings = if animation {
+        let Some(settings) = animation_settings(view,id) else { return Some(Err("distance_reference_unavailable")); };
+        if settings.linear.is_none() && settings.angular.is_none() { return None; }
+        Some(settings)
+    } else { None };
     Some(match (a.1,b.1) {
-        (Some(first),Some(second)) => Ok(((a.0,first),(b.0,second))),
+        (Some(first),Some(second)) => Ok(((a.0,first),(b.0,second),settings)),
         _ => Err("distance_reference_unavailable"),
     })
 }
 
 fn joint_drives(view:&WorldView,id:&str,mut a:crate::character_contacts::Frame,
-    mut b:crate::character_contacts::Frame,reversed:bool)
+    mut b:crate::character_contacts::Frame,reversed:bool,settings:Option<AnimationSettings>)
     -> Option<[Option<crate::rust_host::frame_phases::local_physics::OwnedPosition>;2]> {
-    use crate::rust_host::frame_phases::local_physics::{AnimationSpring,JointStops,OwnedPosition};
-    if view.class_name(id)!=Some("AnimationConstraint") {
+    use crate::rust_host::frame_phases::local_physics::{JointStops,OwnedPosition};
+    let Some(settings) = settings else {
         return Some([Some(distance_drive(view,id,a,b,reversed)?),None]);
-    }
+    };
     // Transform is relative to Attachment0 even when Attachment1 is the simulated end.
     if let Some(value) = view.get_property(id,"Transform") {
         let first = if reversed { &mut b } else { &mut a };
         *first = crate::character_contacts::mul(first,&crate::character_contacts::parse_frame(&value)?);
     }
-    let number = |key,default| match field(view,id,key) {
-        Some(v) if matches!(key,"MaxForce"|"MaxTorque") => drive_limit(&v),
-        Some(v) => v.as_f64(),
-        None => received::constructor_known(view,id).then_some(default),
-    };
-    let linear = AnimationSpring::received(number("LinearStrength",1.)?,number("LinearDamping",1.)?,number("MaxForce",10000.)?);
-    let angular = AnimationSpring::received(number("AngularStrength",1.)?,number("AngularDamping",1.)?,number("MaxTorque",10000.)?);
     let row = |kind| OwnedPosition { offset:a.0,target:b.0,support:[0.;3],pivot:None,centered:false,
         axes:None,gain:0.,speed:f64::INFINITY,force:f64::INFINITY,distance:None,stops:Some(Box::new(kind)) };
-    Some([linear.active().then(||row(JointStops::AnimationLinear(linear))),
-        angular.active().then(||row(JointStops::AnimationAngular {axes:a.1,other_axes:b.1,spring:angular}))])
+    Some([settings.linear.map(|spring|row(JointStops::AnimationLinear(spring))),
+        settings.angular.map(|spring|row(JointStops::AnimationAngular {axes:a.1,other_axes:b.1,spring}))])
 }
 
 fn distance_drive(view:&WorldView,id:&str,(offset,axes):crate::character_contacts::Frame,
@@ -1194,9 +1216,9 @@ impl Scene {
         for (first,drive) in candidates {
             let class = view.class_name(drive);
             if class.is_some_and(two_end_drive) {
-                let Some(Ok((a,b))) = distance_ends(view,drive,Some(first)) else { continue };
+                let Some(Ok((a,b,settings))) = distance_ends(view,drive,Some(first)) else { continue };
                 if !active(&b.0) { continue; }
-                let Some(drives) = joint_drives(view,drive,a.1,b.1,false) else { continue };
+                let Some(drives) = joint_drives(view,drive,a.1,b.1,false,settings) else { continue };
                 let reacts = class!=Some("LineForce") || field(view,drive,"ReactionForceEnabled")==Some(json!(true));
                 for mut d in drives.into_iter().flatten() {
                     if d.centered { d.target = [0.;3]; }
@@ -1286,7 +1308,7 @@ impl Scene {
                 Some(class) if two_end_drive(class) => {
                     let one_way = class=="LineForce" && field(view,force,"ReactionForceEnabled")!=Some(json!(true));
                     let Some(ends) = distance_ends(view,force,one_way.then_some(id)) else { continue };
-                    let (mut a,mut b) = ends?;
+                    let (mut a,mut b,settings) = ends?;
                     let reversed = a.0!=id;
                     if reversed { std::mem::swap(&mut a,&mut b); }
                     if !one_way && field(view,&b.0,"Anchored")!=Some(json!(true)) {
@@ -1295,7 +1317,7 @@ impl Scene {
                     let missing = "distance_reference_unavailable";
                     let base = crate::character_contacts::received_frame(view,&b.0).ok_or(missing)?;
                     let goal = crate::character_contacts::mul(&base,&b.1);
-                    let drives = joint_drives(view,force,a.1,goal,reversed).ok_or(missing)?;
+                    let drives = joint_drives(view,force,a.1,goal,reversed,settings).ok_or(missing)?;
                     let node = view.read_only_node(&b.0).ok_or(missing)?;
                     let motion = crate::live_physics::SurfaceMotion::received(view,&node,base.0);
                     for mut d in drives.into_iter().flatten() {

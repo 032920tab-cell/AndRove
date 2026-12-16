@@ -981,6 +981,45 @@ mod scene_cache_tests {
     use rove_client_core::world::WorldStore;
 
     #[test]
+    fn owned_animation_independent_springs_during_partial_replication() {
+        let parents = HashMap::from([("Part".into(),"BasePart".into()),
+            ("AnimationConstraint".into(),"Constraint".into())]);
+        let mut store = created(json!([
+            {"id":"ws","class_name":"Workspace","properties":{}},
+            {"id":"bob","class_name":"Part","parent":"ws","properties":{"Mass":2.}},
+            {"id":"base","class_name":"Part","parent":"ws","properties":{"Anchored":true,
+                "CFrame":{"position":[0,0,0],"rotation_id":2}}},
+            {"id":"a","class_name":"Attachment","parent":"base","received_creation_complete":true,"properties":{}},
+            {"id":"b","class_name":"Attachment","parent":"bob","received_creation_complete":true,"properties":{}},
+            {"id":"joint","class_name":"AnimationConstraint","parent":"ws","properties":{
+                "Enabled":true,"IsKinematic":false,"Attachment0":{"$ref":"a"},"Attachment1":{"$ref":"b"},
+                "LinearStrength":1.,"LinearDamping":1.,"MaxForce":480.,"MaxTorque":0.,
+                "Transform":{"position":[0,0,1],"rotation":[0,-1,0,1,0,0,0,0,1]}}}
+        ]));
+        let scene = Scene::build(&store.view(),&parents);
+        let mut frame = PartFrame {id:1,position:[0.;3],rotation:rove_client_core::physics::IDENTITY_ROTATION,
+            linear:[0.;3],angular:[0.;3]};
+        for (seq,fields,expected) in [
+            (7,json!({"MaxTorque":0.}),Some((1.,0.))),
+            (8,json!({"MaxTorque":160.}),None),
+            (9,json!({"AngularStrength":1.,"AngularDamping":1.,"LinearStrength":0.}),Some((1.,0.5))),
+            (10,json!({"LinearStrength":1.}),Some((2.,1.))),
+            (11,json!({"MaxForce":0.,"AngularStrength":0.}),Some((2.,1.))),
+        ] {
+            store.apply_delta(&json!({"version":1,"delta":true,"sequence":seq,"actions":[
+                {"kind":"set","sequence":seq,"id":"joint","fields":fields}
+            ]})).unwrap();
+            let loads = scene.loads(&store.view(),"bob",[2.;3]);
+            let Some((v,w)) = expected else {
+                assert_eq!(loads.err(),Some("distance_reference_unavailable"));
+                continue;
+            };
+            frame = dynamics::step_traced(&frame,[2.;3],1./240.,0.,&loads.unwrap(),&[],&mut |_,_,_| {}).unwrap();
+            assert!((frame.linear[2]-v).abs()<1e-8 && (frame.angular[2]-w).abs()<1e-8,"{seq}: {frame:?}");
+        }
+    }
+
+    #[test]
     fn owned_animation_transform_drives_both_axes_in_either_order() {
         let parents = HashMap::from([("Part".into(),"BasePart".into()),
             ("AnimationConstraint".into(),"Constraint".into())]);
