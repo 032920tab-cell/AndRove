@@ -258,6 +258,48 @@ fn local_subscription(ctx: &WorldRef, key: &str) -> Option<Json> {
     Some(json!({"IsSubscribed":subscribed}))
 }
 
+// Check identity while JSON null is still distinguishable from an absent
+// field. Only pass display fields to the Luau enum and DateTime adapters.
+fn subscription_details(lua: &Lua, ctx: &WorldRef, topic: &str, key: &str) -> Result<Value> {
+    let product = topic == "subscriptionProduct";
+    let source = if product { topic } else { "robloxSubscription" };
+    let invalid = || mlua::Error::runtime("Subscription record unavailable");
+    if key.is_empty() || key.len() > 512 { return Err(invalid()); }
+    let row = crate::rust_host::client_data::keyed_record(lua, ctx, source, key)
+        .or_else(|| (topic == "localRobloxSubscription").then(|| local_subscription(ctx, key)).flatten())
+        .ok_or_else(invalid)?;
+    if !row.is_object() || ["UserId", "userId"].iter().any(|k| {
+        row.get(*k).is_some_and(|v| product || v.as_u64().is_none_or(|id| id.to_string() != key))
+    }) || ["SubscriptionId", "subscriptionId"].iter().any(|k| {
+        row.get(*k).is_some_and(|v| !product || v.as_str() != Some(key))
+    }) {
+        return Err(invalid());
+    }
+    let fields: &[(&str, &str)] = if product {
+        &[("Name","name"), ("Description","description"), ("DisplayPrice","displayPrice"),
+          ("DisplaySubscriptionPeriod","displaySubscriptionPeriod"),
+          ("SubscriptionProviderName","subscriptionProviderName"), ("IconImageAssetId","iconImageAssetId"),
+          ("PriceTier","priceTier"), ("PriceInRobux","priceInRobux"), ("IsForSale","isForSale"),
+          ("SubscriptionPeriod","subscriptionPeriod")]
+    } else {
+        &[("IsSubscribed","isSubscribed"), ("IsOriginExperience","isOriginExperience"), ("StartTime","startTime")]
+    };
+    let out = lua.create_table_with_capacity(0, fields.len())?;
+    let origin = row.get("IsOriginExperience").or_else(|| row.get("isOriginExperience"));
+    if !product && origin.is_some_and(|v| !v.is_boolean()) { return Err(invalid()); }
+    for &(field, alias) in fields {
+        if field == "StartTime" && origin.and_then(Json::as_bool) != Some(true) {
+            continue;
+        }
+        let Some(v) = row.get(field).or_else(|| row.get(alias)) else { continue };
+        if row.get(alias).is_some_and(|other| other != v) || v.is_array() || v.is_object() {
+            return Err(invalid());
+        }
+        out.raw_set(field, values::from_json(lua, v)?)?;
+    }
+    Ok(Value::Table(out))
+}
+
 fn player_join_data(lua: &Lua, ctx: &WorldRef, key: &str, local: bool) -> Result<Value> {
     use crate::rust_host::enums;
     let Ok(user) = key.parse::<u64>() else { return Ok(Value::Nil) };
@@ -353,8 +395,9 @@ pub(super) fn reader(lua: &Lua, ctx: &WorldRef) -> Result<Function> {
                 row.raw_set("IsRenewing", renewing)?;
                 return Ok(Value::Table(row));
             }
-            let local_subscription_query = topic == "localRobloxSubscription";
-            let topic = if local_subscription_query { "robloxSubscription".to_owned() } else { topic };
+            if matches!(topic.as_str(), "localRobloxSubscription" | "robloxSubscription" | "subscriptionProduct") {
+                return subscription_details(lua, &ctx, &topic, a.as_deref().unwrap_or_default());
+            }
             let value = {
                 let w = ctx.borrow();
                 // A UI testing root alone must not opt a connected game
@@ -373,8 +416,6 @@ pub(super) fn reader(lua: &Lua, ctx: &WorldRef) -> Result<Function> {
             };
             let Some(value) = value.or_else(|| {
                 super::super::client_data::lookup(lua, &topic, a.as_deref(), b.as_deref())
-            }).or_else(|| {
-                if local_subscription_query { local_subscription(&ctx, a.as_deref()?) } else { None }
             }) else {
                 return Ok(Value::Nil);
             };

@@ -435,6 +435,47 @@ fn platform_subscription_fallback_needs_a_matching_local_source() {
 }
 
 #[test]
+fn platform_and_product_subscriptions_validate_before_projecting_host_data() {
+    let data=json!({
+        "subscriptionProduct":{"basic":{"subscriptionId":"basic","name":"Basic","priceInRobux":0,
+            "subscriptionPeriod":"Month","displayPrice":"Free","isForSale":false,"internal":true}},
+        "robloxSubscription":{"4":{"userId":4,"isSubscribed":true,"isOriginExperience":true,
+            "startTime":"2025-01-01T00:00:00Z","internal":true}}
+    });
+    let mut initial=snapshot();
+    initial["nodes"][3]["properties"]["HasRobloxSubscription"]=json!(false);
+    let mut vm=Runtime::new(initial,32).unwrap();
+    vm.set_client_data_provider(Some(Box::new(LocalCatalog(data.clone())))).unwrap();
+    let success=r#"
+        local m=game:GetService("MarketplaceService")
+        local info=m:GetSubscriptionProductInfoAsync("basic")
+        assert(info.Name=="Basic" and info.IsForSale==false and info.PriceInRobux==0)
+        assert(info.DisplayPrice=="Free" and info.SubscriptionPeriod==Enum.SubscriptionPeriod.Month)
+        local status=m:GetRobloxSubscriptionDetailsAsync(game.Players.LocalPlayer)
+        assert(status.IsSubscribed and status.IsOriginExperience and status.StartTime.UnixTimestamp==1735689600)
+        assert(not status.internal and not info.internal)
+    "#;
+    run_to_completion(&mut vm,success);
+    vm.patch_client_data(data).unwrap();
+    run_to_completion(&mut vm,success);
+    for (product,platform) in [
+        (json!(false),json!([])),
+        (json!({"basic":{"Name":"Old","name":"New"}}),json!({"4":{"IsSubscribed":true,"isSubscribed":false}})),
+        (json!({"basic":{"SubscriptionId":null,"Name":"Old"}}),json!({"4":{"userId":null,"IsSubscribed":true}})),
+        (json!({"basic":null}),json!({"4":{"IsSubscribed":true,"isOriginExperience":"true","startTime":100}})),
+    ] {
+        vm.patch_client_data(json!({"subscriptionProduct":product,"robloxSubscription":platform})).unwrap();
+        run_to_completion(&mut vm,r#"
+            local m=game:GetService("MarketplaceService")
+            assert(not pcall(m.GetSubscriptionProductInfoAsync,m,"basic"))
+            assert(not pcall(m.GetRobloxSubscriptionDetailsAsync,m,game.Players.LocalPlayer))
+        "#);
+    }
+    vm.patch_client_data(json!({"subscriptionProduct":null,"robloxSubscription":null})).unwrap();
+    run_to_completion(&mut vm,success);
+}
+
+#[test]
 fn subscription_reads_filter_private_fields_and_follow_host_updates() {
     let mut vm = Runtime::new(snapshot(), 32).unwrap();
     vm.set_client_data_provider(Some(Box::new(LocalCatalog(json!({

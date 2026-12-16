@@ -274,6 +274,9 @@ pub trait Provider: 'static {
     /// notify Players.UserSubscriptionStatusChanged after the update.
     /// With no subkey, optionally return a map keyed by subscription ID
     /// to discover unqueried plans when replacing a provider.
+    /// `subscriptionProduct` uses a plan ID; `robloxSubscription` uses a
+    /// decimal user ID. Both support PascalCase or camelCase display fields.
+    /// Only origin-experience platform records may supply a visible StartTime.
     /// `playerPolicy` takes the local user's decimal ID and returns the
     /// complete PolicyService boolean dictionary for this session. PascalCase
     /// and camelCase flags are accepted; duplicate decisions must agree. Do not
