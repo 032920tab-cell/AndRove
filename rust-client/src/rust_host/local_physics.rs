@@ -265,7 +265,9 @@ struct LocalPhysicsState {
 struct SleepingBody {
     support: Box<str>,
     other_supports: Option<Rc<[Arc<str>]>>,
-    humanoid: Option<String>,
+    // Retain the sampled clearance alongside the ID without increasing
+    // the size of the sleep record for ordinary parts.
+    humanoid: Option<(Box<str>, f32)>,
     bounds: Aabb3,
 }
 
@@ -1229,6 +1231,10 @@ fn include_sleeping_stack(sleeping: &HashMap<String, SleepingBody>, wake: &mut H
 }
 
 impl SleepingBody {
+    fn humanoid_id(&self) -> Option<&str> {
+        self.humanoid.as_ref().map(|(id, _)| id.as_ref())
+    }
+
     fn supports(&self) -> impl Iterator<Item = &str> {
         std::iter::once(self.support.as_ref())
             .chain(self.other_supports.iter().flat_map(|ids| ids.iter().map(AsRef::as_ref)))
@@ -1255,6 +1261,7 @@ fn refresh_sleepers(ctx: &world::WorldRef, state: &mut LocalPhysicsState, worksp
                 && scan.current(&w)
         });
     let mut workspace_changed = false;
+    let mut leg_changed = false;
     let mut constraints_changed = false;
     let mut regions = Vec::new();
     let known = state.sleep_cursor.is_some_and(|cursor| {
@@ -1276,6 +1283,7 @@ fn refresh_sleepers(ctx: &world::WorldRef, state: &mut LocalPhysicsState, worksp
                     None => { changed.insert(Arc::from(id)); }
                     Some("NoCollisionConstraint") => constraints_changed = true,
                     Some(class) if matches!(class, "Terrain" | "Humanoid") || world::class_is_a_pub(class, "BasePart") => {
+                        leg_changed |= w.nodes.header_name(id).as_deref() == Some("Left Leg");
                         if let Some(id) = w.nodes.shared_id(id) {
                             changed.insert(id);
                         }
@@ -1383,7 +1391,12 @@ fn refresh_sleepers(ctx: &world::WorldRef, state: &mut LocalPhysicsState, worksp
         if known && !changed.contains(root.as_str()) && !changed.contains(body.support.as_ref())
             && !edited(body.bounds)
             && !body.other_supports.as_ref().is_some_and(|ids| ids.iter().any(|id| changed.contains(id)))
-            && body.humanoid.as_ref().is_none_or(|id| !changed.contains(id.as_str()))
+            && body.humanoid.as_ref().is_none_or(|(id, clearance)| {
+                !changed.contains(id.as_ref()) && ((same_hierarchy && !leg_changed)
+                    || w.nodes.live_parent_str(id).is_some_and(|character| {
+                    compute_humanoid_foot_clearance(ctx, id, &character) as f32 == *clearance
+                }))
+            })
             && !edits.nearby_from(&nearby, body.bounds, 0)
                 .any(|(_, bounds)| bounds.overlaps(&body.bounds, TOUCH_MARGIN))
             && !terrain_edits.iter().any(|(id, sparse, grid)| {
@@ -1411,8 +1424,8 @@ fn refresh_sleepers(ctx: &world::WorldRef, state: &mut LocalPhysicsState, worksp
             && in_world_root(&w, &root, workspace)
             && read_bool(ctx, &root, "Anchored") == Some(false)
         {
-            if let Some(hid) = body.humanoid.filter(|id| w.nodes.is_live(id)) {
-                let ctrl = state.active_humanoids.entry(hid).or_default();
+            if let Some((hid, _)) = body.humanoid.filter(|(id, _)| w.nodes.is_live(id)) {
+                let ctrl = state.active_humanoids.entry(hid.into_string()).or_default();
                 ctrl.floor_world = w.nodes.shared_id(workspace);
                 if w.nodes.class_name(&body.support) != Some("Terrain") {
                     ctrl.loose_support = w.nodes.shared_id(&body.support);
@@ -4722,15 +4735,18 @@ fn run_simulation(
                         water.is_some());
                 }
                 if let Some(old) = st.sleeping.get_mut(asm.root_id.as_ref()).filter(|old| {
-                    old.support.as_ref() == support && old.humanoid.as_deref() == watched
+                    old.support.as_ref() == support && old.humanoid_id() == watched
                 }) {
+                    if let Some((_, clearance)) = &mut old.humanoid {
+                        *clearance = asm.foot_clearance as f32;
+                    }
                     old.bounds = bounds;
                     old.other_supports = other_supports;
                 } else {
                     st.sleeping.insert(asm.root_id.to_string(), SleepingBody {
                         support: support.into(),
                         other_supports,
-                        humanoid: watched.map(str::to_owned),
+                        humanoid: watched.map(|id| (id.into(), asm.foot_clearance as f32)),
                         bounds,
                     });
                 }
@@ -6891,7 +6907,7 @@ fn stale_floor_sample(st: &LocalPhysicsState, ctx: &world::WorldRef, id: &str, r
         if !ctrl.grounded { return false; }
         let Some(support) = ctrl.loose_support.as_deref().or(ctrl.fixed_support.as_deref()) else { return false };
         (support, ctrl.support_cursor, false)
-    } else if let Some(body) = st.sleeping.get(root).filter(|b| b.humanoid.as_deref() == Some(id)) {
+    } else if let Some(body) = st.sleeping.get(root).filter(|b| b.humanoid_id() == Some(id)) {
         let Some(cursor) = st.sleep_cursor else { return true };
         (body.support.as_ref(), cursor, true)
     } else {
@@ -6899,11 +6915,18 @@ fn stale_floor_sample(st: &LocalPhysicsState, ctx: &world::WorldRef, id: &str, r
     };
     let mut edited = !w.nodes.is_live(support);
     let mut humanoid_changed = false;
+    let mut limb_changed = false;
     // Collision rules can remove a contact without moving either part.
     // Skip unrelated motion writes, including the rider's own velocity.
     let known = w.nodes.changes_with_pose_since(cursor, |part, pose_only| {
         if edited { return; }
         humanoid_changed |= part == id;
+        if !pose_only && !limb_changed && part != id && part != root && part != support {
+            // Also catch a leg renamed in place or moved out of the rig.
+            limb_changed = w.nodes.header_name(part).as_deref() == Some("Left Leg")
+                || w.nodes.live_parent_str(part).is_some_and(|parent|
+                    w.nodes.live_parent_str(id).as_deref() == Some(parent.as_ref()));
+        }
         edited = part == support || (part == root && (sleeping || !pose_only))
             || (!pose_only && matches!(w.nodes.class_name(part),
                 Some("NoCollisionConstraint" | "Workspace" | "WorldModel") | None));
@@ -6911,13 +6934,19 @@ fn stale_floor_sample(st: &LocalPhysicsState, ctx: &world::WorldRef, id: &str, r
     if edited || !known { return true; }
     // State feedback and movement commands also write the Humanoid.
     // Only sensor settings should invalidate an otherwise current contact.
-    if humanoid_changed {
+    if humanoid_changed || limb_changed {
+        let Some(character) = w.nodes.live_parent_str(id) else { return true };
+        let clearance = compute_humanoid_foot_clearance(ctx, id, &character) as f32;
+        if sleeping {
+            return humanoid_changed || st.sleeping.get(root).and_then(|b| b.humanoid.as_ref())
+                .is_none_or(|(_, sampled)| *sampled != clearance);
+        }
         let Some(ctrl) = st.active_humanoids.get(id).filter(|c| c.sampled_floor) else { return true };
-        let Some(character) = w.nodes.live_parent(id) else { return true };
+        if ctrl.sample_clearance != clearance { return true; }
+        if !humanoid_changed { return false; }
         let angle = read_number(ctx, id, "MaxSlopeAngle")
             .unwrap_or(crate::humanoid_motion::DEFAULT_MAX_SLOPE_ANGLE);
-        return ctrl.sample_clearance != compute_humanoid_foot_clearance(ctx, id, &character) as f32
-            || ctrl.sample_slope_cos != crate::humanoid_motion::Params::new(0., 0., angle).max_slope_cos as f32;
+        return ctrl.sample_slope_cos != crate::humanoid_motion::Params::new(0., 0., angle).max_slope_cos as f32;
     }
     false
 }
@@ -6950,7 +6979,7 @@ pub(crate) fn relative_velocity(lua: &Lua, ctx: &world::WorldRef, id: &str) -> O
     let base = if let Some(ctrl) = st.active_humanoids.get(id).filter(|c| c.sampled_floor) {
         ctrl.floor_velocity
     } else if st.sleeping.get(&root).is_some_and(|body| {
-        body.humanoid.as_deref() == Some(id)
+        body.humanoid_id() == Some(id)
             && st.scan.as_ref().is_some_and(|scan| in_world_root(&ctx.borrow(), &root, &scan.root))
     }) {
         [0.; 3]

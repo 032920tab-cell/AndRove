@@ -320,6 +320,54 @@ fn unsampled_r6_floor_velocity_reaches_past_the_leg_and_ignores_decoration() {
 }
 
 #[test]
+fn r6_leg_edits_refresh_active_and_sleeping_support_without_a_root_move() {
+    let (lua, ctx, sched) = tests::hero_world();
+    world::set_engine_property(&ctx, "hum", "RigType", json!(0), None).unwrap();
+    let step = |n| tests::pump_frames(&lua, &ctx, &sched, n, 1./60.);
+    lua.load(r#"
+        h=workspace.Hero.Humanoid
+        root=workspace.Hero.HumanoidRootPart
+        h.HipHeight=0
+        leg=Instance.new("Part",workspace.Hero)
+        leg.Name="Left Leg"
+        leg.Anchored=true
+        leg.CanCollide=false
+        leg.CanTouch=false
+        leg.Size=Vector3.new(1,2,1)
+        workspace.Baseplate.AssemblyLinearVelocity=Vector3.new(6,0,0)
+        h:Move(Vector3.zero,false)
+    "#).exec().unwrap();
+    step(5);
+    lua.load(r#"
+        assert(h.FloorMaterial==Enum.Material.Plastic,"initial: "..tostring(root.Position))
+        assert(h:GetRelativeVelocityAtFloor().Magnitude<.01)
+        leg.Size=Vector3.one
+        assert(h.FloorMaterial==Enum.Material.Air,"moving: "..tostring(h.FloorMaterial))
+        assert(math.abs(h:GetRelativeVelocityAtFloor().X-6)<.01,tostring(root.AssemblyLinearVelocity)..":"..tostring(h:GetRelativeVelocityAtFloor()))
+        leg.Size=Vector3.new(1,2,1)
+        assert(h.FloorMaterial==Enum.Material.Plastic)
+        workspace.Baseplate.AssemblyLinearVelocity=Vector3.zero
+    "#).exec().unwrap();
+    step(30);
+    let state = ensure_state(&lua);
+    let runs = state.borrow().runs;
+    step(5);
+    assert_eq!(runs,state.borrow().runs);
+    lua.load(r#"
+        leg.Size=Vector3.one
+        assert(h.FloorMaterial==Enum.Material.Air,"sleeping: "..tostring(h.FloorMaterial))
+    "#).exec().unwrap();
+    step(30);
+    lua.load(r#"
+        assert(math.abs(root.Position.Y-2)<.01,tostring(root.Position))
+        leg.Name="OldLeg"
+        assert(h.FloorMaterial==Enum.Material.Air,"renamed: "..tostring(h.FloorMaterial))
+    "#).exec().unwrap();
+    step(30);
+    lua.load("assert(math.abs(root.Position.Y-1)<.01,tostring(root.Position))").exec().unwrap();
+}
+
+#[test]
 fn changing_hip_height_resettles_a_sleeping_rig() {
     let (lua, ctx, sched) = tests::hero_world();
     let step = |n| tests::pump_frames(&lua, &ctx, &sched, n, 1./60.);
