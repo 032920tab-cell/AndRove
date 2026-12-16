@@ -3874,10 +3874,19 @@ fn run_simulation(
                     let floor = nearby.standing(ctx, colliders, root_pos, root_half, foot_clearance,
                         character_id, &settings.params, |id| !no_collide.is_empty() && component().any(|m|
                             no_collide.get(m).is_some_and(|ids| ids.contains(id))));
-                    if let Some(base) = floor {
+                    // The pair solver runs after takeoff. A platform may have
+                    // changed motion, rotated out from under the feet, or
+                    // disappeared since the previous pair was solved.
+                    let loose = if settings.jump && ctrl.loose_support.is_some() {
+                        floor_probe(ctx, &hid, cid.clone(), root_part, false)?
+                            .filter(|(hit, point)| ctrl.loose_support.as_deref() == Some(hit.id.as_ref())
+                                && point[1] - (root_pos[1] - root_half[1] - foot_clearance) <= 0.25)
+                            .map(|(hit, point)| support_velocity(ctx, &hit.id, point))
+                    } else { None };
+                    if let Some(base) = loose.or(floor) {
                         ctrl.floor_velocity = base;
                     }
-                    floor.is_some() || ctrl.loose_support.as_deref().is_some_and(|id| {
+                    loose.is_some() || floor.is_some() || (!settings.jump && ctrl.loose_support.as_deref().is_some_and(|id| {
                         // Loose assemblies are solved in pairs, outside the static
                         // floor query. A stale contact must not enable a midair jump.
                         in_world_root(&ctx.borrow(), id, world_root_id)
@@ -3890,7 +3899,7 @@ fn run_simulation(
                                     && [0, 2].into_iter().all(|i| root_pos[i] + root_half[i] > b.min[i]
                                         && root_pos[i] - root_half[i] < b.max[i])
                             })
-                    })
+                    }))
                 } else {
                     ctrl.grounded
                 };
@@ -7716,14 +7725,17 @@ fn probed_relative_velocity(
     ctx: &world::WorldRef, hid: &str, character: String, part: &str, velocity: [f64; 3], published: bool,
 ) -> mlua::Result<[f64; 3]> {
     let Some((hit, point)) = floor_probe(ctx, hid, character, part, published)? else { return Ok(velocity) };
-    let base = geometry::velocity_at_point(ctx, &hit.id, point).unwrap_or_else(|_| {
+    Ok(sub3(velocity, support_velocity(ctx, &hit.id, point)))
+}
+
+fn support_velocity(ctx: &world::WorldRef, id: &str, point: [f64; 3]) -> [f64; 3] {
+    geometry::velocity_at_point(ctx, id, point).unwrap_or_else(|_| {
         // Partial snapshots may lack assembly mass or angular velocity.
-        let linear = read_vec3_prop(ctx, &hit.id, "AssemblyLinearVelocity").unwrap_or_default();
-        let angular = read_vec3_prop(ctx, &hit.id, "AssemblyAngularVelocity").unwrap_or_default();
-        let center = read_part_frame(ctx, &hit.id).map_or(point, |(p, _)| p);
+        let linear = read_vec3_prop(ctx, id, "AssemblyLinearVelocity").unwrap_or_default();
+        let angular = read_vec3_prop(ctx, id, "AssemblyAngularVelocity").unwrap_or_default();
+        let center = read_part_frame(ctx, id).map_or(point, |(p, _)| p);
         add3(linear, cross3(angular, sub3(point, center)))
-    });
-    Ok(sub3(velocity, base))
+    })
 }
 
 fn floor_probe(

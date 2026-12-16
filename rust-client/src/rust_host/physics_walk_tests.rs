@@ -2613,6 +2613,43 @@ fn moving_floor_carries_a_stationary_character_and_is_cached_in_air() {
 }
 
 #[test]
+fn jumping_from_a_loose_deck_uses_current_motion_and_requires_contact() {
+    run(r#"
+        local deck=block(0,1,0,40,2,40)
+        deck.CustomPhysicalProperties=PhysicalProperties.new(5,0,0)
+        deck.Anchored=false
+        deck.AssemblyLinearVelocity=v(3,0,0)
+        root.CFrame=CFrame.new(6,5,0)
+        h:Move(Vector3.zero,false)
+        steps(4)
+        assert(h.FloorMaterial~=Enum.Material.Air)
+        deck.AssemblyLinearVelocity=v(-7,0,0)
+        deck.AssemblyAngularVelocity=v(0,2,0)
+        local launch=deck:GetVelocityAtPosition(root.Position)*v(1,0,1)
+        h.Jump=true
+        steps(1)
+        local velocity=root.AssemblyLinearVelocity
+        assert(velocity.Y>30,tostring(velocity))
+        assert((velocity*v(1,0,1)-launch).Magnitude<.05,tostring(velocity).." expected "..tostring(launch))
+        assert((h:GetRelativeVelocityAtFloor()*v(1,0,1)).Magnitude<.05)
+    "#);
+    run(r#"
+        local deck=block(0,1,0,40,2,40)
+        deck.Anchored=false
+        deck.AssemblyLinearVelocity=v(3,0,0)
+        root.CFrame=CFrame.new(6,5,0)
+        h:Move(Vector3.zero,false)
+        steps(4)
+        assert(h.FloorMaterial~=Enum.Material.Air)
+        deck:Destroy()
+        h.Jump=true
+        steps(1)
+        assert(root.AssemblyLinearVelocity.Y<0,tostring(root.AssemblyLinearVelocity))
+        assert(h.FloorMaterial==Enum.Material.Air)
+    "#);
+}
+
+#[test]
 fn loose_turntable_preserves_orbit_while_translating() {
     run(r#"
         local turn=block(0,1,0,40,2,40)
