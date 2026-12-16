@@ -111,12 +111,7 @@ impl Collider {
             return self.ball_impact(start, 0., dir, radius, limit).map(|(t, n, _)| (t, n));
         }
         if self.upright_cylinder() && radius > 0. {
-            if dir[0] == 0. && dir[2] == 0. {
-                return self.vertical_cylinder_impact(start, 0., dir[1], radius, limit).map(|(t, n, _)| (t, n));
-            }
-            if dir[1] == 0. {
-                return self.horizontal_cylinder_impact(start, 0., dir, radius, limit).map(|(t, n, _)| (t, n));
-            }
+            return self.cylinder_impact(start, 0., dir, radius, limit).map(|(t, n, _)| (t, n));
         }
         let mut t = 0.0;
         for _ in 0..20 {
@@ -158,6 +153,70 @@ impl Collider {
         self.kind == ShapeKind::Cylinder
             && self.rotation[0].abs() < EPS && self.rotation[6].abs() < EPS
             && self.rotation[3].abs() == 1.
+    }
+
+    fn cylinder_impact(&self, bottom: Vec3, height: f64, dir: Vec3, radius: f64, limit: f64)
+        -> Option<(f64, Vec3, f64)>
+    {
+        if dir[0] == 0. && dir[2] == 0. {
+            return self.vertical_cylinder_impact(bottom, height, dir[1], radius, limit);
+        }
+        if dir[1] == 0. {
+            return self.horizontal_cylinder_impact(bottom, height, dir, radius, limit);
+        }
+        let r = self.half[1].min(self.half[2]);
+        let p = sub(bottom, self.center);
+        let radial = [p[0], 0., p[2]];
+        let lateral = [dir[0], 0., dir[2]];
+        let low = -self.half[0] - height;
+        let high = self.half[0];
+        // Outside the infinite tube we must enter it first. If the axis
+        // overlaps the cylinder at entry, this is already the exact hit.
+        let mut t = 0.;
+        if dot(radial, radial) >= (r + radius) * (r + radius) {
+            let (entry, n) = Self::round_entry(radial, lateral, r + radius, limit)?;
+            let y = p[1] + dir[1] * entry;
+            if (low..=high).contains(&y) {
+                return Some((entry, n, bottom[1] + (-y).clamp(0., height)));
+            }
+            t = entry;
+        }
+        // Reduce the vertical capsule to its bottom point by extending
+        // the cylinder down by height. Advance towards the closest point
+        // on its disk or rim without repeated capsule-axis searches.
+        for _ in 0..32 {
+            let x = p[0] + dir[0] * t;
+            let y = p[1] + dir[1] * t;
+            let z = p[2] + dir[2] * t;
+            let rho = (x * x + z * z).sqrt();
+            let dr = (rho - r).max(0.);
+            let dy = y - y.clamp(low, high);
+            let distance = (dr * dr + dy * dy).sqrt();
+            if distance == 0. { return None; }
+            let scale = if dr > 0. { dr / (rho * distance) } else { 0. };
+            let n = [x * scale, dy / distance, z * scale];
+            let approach = -dot(n, dir);
+            if approach <= EPS { return None; }
+            let gap = distance - radius;
+            if gap <= 1e-12 {
+                // Near a grazing rim, a tiny gap can still leave a
+                // substantial time error. Refine until the normal velocity
+                // resolves the crossing or reaches floating-point noise.
+                if dr > 0. && dy != 0. && approach < 1e-4 {
+                    if gap > 8. * f64::EPSILON * radius {
+                        t += gap / approach;
+                        if t > limit { return None; }
+                        continue;
+                    }
+                    if approach < 1e-7 { return None; }
+                }
+                let axis = bottom[1] + (-y).clamp(0., height);
+                return (t > 0. || gap >= -1e-6).then_some((t, n, axis));
+            }
+            t += gap / approach;
+            if t > limit { return None; }
+        }
+        None
     }
 
     // For straight jumps and falls the radial distance is constant. The
@@ -263,12 +322,7 @@ impl Collider {
             return self.ball_impact(bottom, height, dir, radius, limit);
         }
         if self.upright_cylinder() && radius > 0. {
-            if dir[0] == 0. && dir[2] == 0. {
-                return self.vertical_cylinder_impact(bottom, height, dir[1], radius, limit);
-            }
-            if dir[1] == 0. {
-                return self.horizontal_cylinder_impact(bottom, height, dir, radius, limit);
-            }
+            return self.cylinder_impact(bottom, height, dir, radius, limit);
         }
         let mut t = 0.;
         for _ in 0..20 {
@@ -1339,6 +1393,40 @@ mod tests {
         assert!(hit.normal[1] > 0.0 && hit.normal[2] < 0.0);
         let hit = wedge.raycast([0.0, 500.4, 50.0], [0.0, 0.0, -1.0], 100.0, &mut s).unwrap();
         assert!((hit.position[2] - 3.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn diagonal_cylinder_casts_keep_side_rim_and_cap_contacts_distinct() {
+        let rotation = [0., -1., 0., 1., 0., 0., 0., 0., 1.];
+        let c = Collider::new(ShapeKind::Cylinder, [0.; 3], rotation, [2., 2., 4.], false).unwrap();
+        let dir = [0.8, 0.6, 0.];
+        let side = |z| c.capsule_impact([-8., -7., z], 2., dir, 0.75, 20.);
+        assert!(side(1.75000001).is_none());
+        assert!(side(1.75).is_none());
+        let (time, normal, axis) = side(1.74999999).unwrap();
+        assert!((time - 9.9997661464).abs() < 1e-8);
+        assert!(normal[0] < 0. && normal[1] == 0.);
+        assert!((axis + time * dir[1]).abs() < 1e-9);
+
+        let rim = |x| c.sphere_impact([x, -2.55, 0.], [-0.6, 0.8, 0.], 0.75, 10.);
+        assert!(rim(4.6).is_none());
+        assert!(rim(4.6 + 1e-10).is_none());
+        assert!(rim(4.6 - 1e-10).is_some());
+
+        for sign in [-1., 1.] {
+            let dir = [0.8, -0.6 * sign, 0.];
+            // At t=5, the leading end lies 0.6 outside the disk and
+            // 0.45 beyond the cap. Its normal points against motion.
+            let y = 4.45 * sign;
+            let bottom = [-5.6, if sign > 0. { y } else { y - 2. }, 0.];
+            assert!(c.capsule_impact(bottom, 2., dir, 0.75, 4.99).is_none());
+            let (t, n, axis) = c.capsule_impact(bottom, 2., dir, 0.75, 5.01).unwrap();
+            assert!((t - 5.).abs() < 1e-9 && (axis - y).abs() < 1e-9);
+            assert!((dot(n, dir) + 1.).abs() < 1e-9);
+            let (t, n) = c.sphere_impact([-4., sign * 4.75, 0.], dir, 0.75, 6.).unwrap();
+            assert!((t - 5.).abs() < 1e-9);
+            assert_eq!(n, [0., sign, 0.]);
+        }
     }
 
     #[test]
