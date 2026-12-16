@@ -1285,6 +1285,40 @@ mod tests {
     }
 
     #[test]
+    fn upright_cylinder_pivots_on_circular_rim_during_landing_and_support() {
+        let rotation = [0.,-1.,0.,1.,0.,0.,0.,0.,1.];
+        for split in [false,true] {
+            for falling in [false,true] {
+                for speed in [0.2,2.] {
+                    let mut floors = Vec::new();
+                    let mut loads = Loads {primitive:Some(2),..Default::default()};
+                    for &x in if split {&[-10.,10.][..]} else {&[0.][..]} {
+                        let center = [x,-1.,0.];
+                        loads.belts.push(Belt {index:floors.len(),center,
+                            linear:[0.6*speed,0.,-0.8*speed],angular:[0.;3]});
+                        loads.contacts.push((0.5,0.));
+                        floors.push(OrientedSurface {node_id:format!("tile{x}"),
+                            bounds:OrientedBox::new(center,[10.,1.,10.],rove_client_core::physics::IDENTITY_ROTATION).unwrap()});
+                    }
+                    let mut p = PartFrame {id:1,position:[0.,if falling {3.001} else {3.},0.],
+                        rotation,linear:[0.,if falling {-0.5} else {0.},0.],angular:[0.;3]};
+                    let gravity = if falling {0.} else {-120.};
+                    crate::rust_host::frame_phases::local_physics::owned_box_flight(
+                        &mut p,[6.,2.,2.],[0.,gravity,0.],[0.;3],None,1./240.,&floors,&loads).unwrap();
+                    let rate = ((3.*speed-0.5)/13.25_f64).min(0.25/2.75);
+                    let drag = (speed-3.*rate).min(0.5*(0.5+rate));
+                    for (actual,expected) in [(p.linear,[0.6*drag,rate,-0.8*drag]),
+                        (p.angular,[0.8*rate,0.,0.6*rate])] {
+                        for i in 0..3 {
+                            assert!((actual[i]-expected[i]).abs()<1e-6,"{split} {falling} {speed} {p:?}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn owned_diagonal_belt_balances_edge_lift_roll_and_yaw() {
         let rotation = rove_client_core::physics::IDENTITY_ROTATION;
         let floor = OrientedSurface {node_id:"belt".into(),

@@ -2883,6 +2883,18 @@ pub(super) fn axle_tip(axle:[f64;3], n:[f64;3], tangent:[f64;3], radius:f64,
     Some((add3(push,scale3(n,width*tilt)),add3(turn,scale3(across,tilt))))
 }
 
+// A full circular cap tips about the rim opposite the applied traction.
+// Its transverse inertia is the same in every radial direction.
+pub(super) fn rim_tip(n:[f64;3], slip:[f64;3], height:f64, radius:f64,
+    moment:f64, area:f64, load:f64, mu:f64) -> Option<([f64;3],[f64;3])> {
+    if height*mu<=radius || area<std::f64::consts::PI*radius*radius*(1.-1e-6) { return None; }
+    let tangent = sub3(slip,scale3(n,dot3(slip,n)));
+    let speed = len3(tangent);
+    let (drag,rate) = pressure_edge(height,radius,moment,speed,load,mu)?;
+    let dir = scale3(tangent,-1./speed);
+    Some((add3(scale3(dir,drag),scale3(n,radius*rate)),scale3(cross3(dir,n),rate)))
+}
+
 // A supported cylinder can shift normal pressure along its axle, or
 // across its entire end cap. Only transverse slip rolls a drum. Return
 // the usual point response to the caller when pressure would leave the rim.
@@ -2914,7 +2926,12 @@ fn cylinder_traction(
     let request = add3(balanced,rolling);
     let scale = (budget/len3(request).max(1e-12)).min(1.);
     if height*len3(balanced)*scale > extent*impulse {
-        if !cap {
+        if cap {
+            let moment = (3.*extent*extent+4.*height*height)/12.;
+            let (push,turn) = rim_tip(n,tangent,height,extent,moment,face.area,
+                impulse/body.mass,budget/impulse)?;
+            return Some((scale3(push,body.mass),scale3(turn,body.mass*moment)));
+        } else {
             let moment = 1./(body.mass*dot3(n,body.spin(n)));
             let axial = 1./(body.mass*dot3(axle,body.spin(axle)));
             let (push,turn) = axle_tip(axle,n,tangent,height,moment,axial,-extent,extent,
@@ -2922,7 +2939,6 @@ fn cylinder_traction(
             let torque = add3(scale3(turn,moment),scale3(axle,dot3(turn,axle)*(axial-moment)));
             return Some((scale3(push,body.mass),scale3(torque,body.mass)));
         }
-        return None;
     }
     Some((scale3(request,scale),cross3(local.arm,scale3(rolling,scale))))
 }

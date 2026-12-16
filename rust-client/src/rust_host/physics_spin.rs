@@ -1153,6 +1153,15 @@ pub(crate) fn owned_box_flight(
             let point = if shared || patch.area == area { foot } else { patch.point };
             let arm = sub3(point,foot);
             let relative = sub3(add3(frame.linear,cross3(mid,arm)),loads.belt(index,point,n));
+            if shape==2 && (shared || patch.area==area) {
+                let slip = add3(scale3(relative,1./dt),free);
+                if let Some((push,turn)) = round::rim_tip(n,slip,size[0]*0.5,size[1].min(size[2])*0.5,
+                    moments[1],area,-load,mu) {
+                    acceleration = add3(acceleration,scale3(push,patch.area/area));
+                    traction = add3(traction,scale3(turn,patch.area/area));
+                    continue;
+                }
+            }
             let mut driven = free;
             crate::owned_part_dynamics::support_drag(&mut driven,relative,dt,n,-mu*load);
             let force = scale3(sub3(driven,free),patch.area/area);
@@ -1277,6 +1286,13 @@ pub(crate) fn owned_box_flight(
                         let arm = sub3(point,frame.position);
                         let slip = sub3(add3(frame.linear,cross3(spin,arm)),loads.belt(i,point,n));
                         let tangent = sub3(slip,scale3(n,dot3(slip,n)));
+                        if shared && cap {
+                            if let Some((push,turn)) = round::rim_tip(n,tangent,height,radius,moments[1],total,normal,mu) {
+                                frame.linear = add3(frame.linear,add3(scale3(n,normal),push));
+                                frame.angular = add3(spin,turn);
+                                return Ok(elapsed);
+                            }
+                        }
                         if shared && side {
                             if let Some((push,tilt)) = round::axle_tip(axle,n,tangent,radius,moments[1],moments[0],lo,hi,normal,mu) {
                                 frame.linear = add3(frame.linear,add3(scale3(n,normal),push));
@@ -1331,6 +1347,13 @@ pub(crate) fn owned_box_flight(
                 let normal = speed*(1.+super::contact_restitution(speed,e));
                 let slip = sub3(add3(frame.linear,cross3(spin,scale3(n,-height))),loads.belt(index,foot,n));
                 let tangent = sub3(slip,scale3(n,dot3(slip,n)));
+                if cap {
+                    if let Some((push,turn)) = round::rim_tip(n,tangent,height,radius,moments[1],face.area,normal,mu) {
+                        frame.linear = add3(frame.linear,add3(scale3(n,normal),push));
+                        frame.angular = add3(spin,turn);
+                        return Ok(elapsed);
+                    }
+                }
                 if side {
                     let offset = dot3(sub3(face.point,foot),axle);
                     if let Some((push,tilt)) = round::axle_tip(axle,n,tangent,radius,moments[1],moments[0],

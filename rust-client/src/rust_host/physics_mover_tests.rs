@@ -1981,6 +1981,34 @@ fn offset_box_can_grip_a_smaller_turntable_without_tipping() {
 }
 
 #[test]
+fn upright_cylinder_pivots_on_diagonal_conveyor() {
+    run(r#"
+        workspace.Gravity=120
+        local props=PhysicalProperties.new(1,.5,0)
+        local floor=body(0)
+        floor.Size=v(40,2,40)
+        floor.Position=v(0,48,0)
+        floor.Anchored,floor.CanCollide=true,true
+        floor.CustomPhysicalProperties=props
+        for _,speed in {.2,2} do
+            local drum=body(0)
+            drum.Shape=Enum.PartType.Cylinder
+            drum.Size=v(6,2,2)
+            drum.CFrame=CFrame.new(0,52,0)*CFrame.Angles(0,0,math.pi/2)
+            drum.CustomPhysicalProperties=props
+            drum.CanCollide=true
+            floor.AssemblyLinearVelocity=v(.6,0,-.8)*speed
+            workspace:StepPhysics(1/240,{drum})
+            local rate=math.min((3*speed-.5)/13.25,.25/2.75)
+            local drag=math.min(speed-3*rate,.5*(.5+rate))
+            near(drum.AssemblyAngularVelocity,v(.8,0,.6)*rate,"rim pivot")
+            near(drum.AssemblyLinearVelocity,v(.6*drag,rate,-.8*drag),"rim lift")
+            drum:Destroy()
+        end
+    "#)
+}
+
+#[test]
 fn cylinder_conveyor_balances_axial_force_and_rolls_across_the_axle() {
     run(r#"
         workspace.Gravity=120
