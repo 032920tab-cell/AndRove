@@ -195,6 +195,9 @@ fn invalid_damage_is_rejected_without_mutation() {
         execute(&mut vm, "return h.Health,#health,deaths,properties"),
         json!([100., 0., 0., 0.])
     );
+    // Roblox (checked) casts the amount like any method argument: '1' is 1,
+    // false is 0, and an extra argument is ignored (0d44e22f).
+    execute(&mut vm, "h:TakeDamage('1');assert(h.Health==99);h:TakeDamage(false);assert(h.Health==99);h:TakeDamage(1,2);assert(h.Health==98)");
 }
 #[test]
 fn rejected_health_receipt_does_not_publish_or_damage() {

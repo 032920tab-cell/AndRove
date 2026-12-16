@@ -343,15 +343,19 @@ fn max_axis_stretch_preserves_the_longest_axis_in_landscape_and_portrait() {
 }
 
 #[test]
-fn unverified_diagonal_stretch_fails_instead_of_using_the_wrong_axis() {
+fn diagonal_stretch_preserves_corner_angle_and_inverts_off_axis_rays() {
     let mut r = setup();
     execute(
         &mut r,
         r#"
         c.FieldOfViewMode=Enum.FieldOfViewMode.Diagonal;c.ViewStretch=2
-        local ok,err=pcall(function() c:WorldToViewportPoint(Vector3.new(0,0,-5)) end)
-        assert(not ok and string.find(err,'not implemented',1,true))
-        assert(not pcall(function() c:ViewportPointToRay(400,300) end))
+        local corner=c:ViewportPointToRay(800,0).Direction
+        near(corner.Z,-3/math.sqrt(34))
+        local point=Vector3.new(1,1,-5)
+        local projected,visible=c:WorldToViewportPoint(point)
+        assert(visible)
+        near(projected.X-400,2*(300-projected.Y))
+        vnear(c:ViewportPointToRay(projected.X,projected.Y).Direction,point.Unit)
         c.ViewStretch=1;local p,on=c:WorldToViewportPoint(Vector3.new(0,0,-5));assert(on)
     "#,
     );

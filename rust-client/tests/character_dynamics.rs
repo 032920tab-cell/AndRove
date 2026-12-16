@@ -326,7 +326,7 @@ fn walk_target_edits_cancel_old_requests_but_same_values_and_later_requests_surv
     advance(&mut prediction, &world, &[], 10.);
     assert_eq!(prediction.report()["expired_move_to"], 0);
     assert!(prediction.feedback().unwrap().get("move_to_result").is_none());
-    run(&mut vm, "h:MoveTo(Vector3.zero,workspace.Target.HumanoidRootPart);h.WalkToPart=nil;h:MoveTo(Vector3.new(-100,2,0))");
+    run(&mut vm, "h:MoveTo(workspace.Target.HumanoidRootPart.CFrame*Vector3.zero,workspace.Target.HumanoidRootPart);h.WalkToPart=nil;h:MoveTo(Vector3.new(-100,2,0))");
     let commands = vm.take_movement_intents();
     assert_eq!(commands.iter().map(|row| row["kind"].as_str().unwrap()).collect::<Vec<_>>(), vec!["MoveTo","CancelMoveTo","MoveTo"]);
     assert!(advance(&mut prediction, &world, &commands, 10.1).velocity[0] < 0.);
@@ -445,7 +445,7 @@ fn actor_direct_root_transforms_forward_once_after_merging() {
 }
 
 #[test]
-fn root_transform_commands_do_not_bypass_received_ownership_or_anchoring() {
+fn newer_ownership_loss_or_anchoring_invalidates_an_older_pivot() {
     for (key, denied, allowed) in [("NetworkOwnerV3",json!(8),json!(7)), ("Anchored",json!(true),json!(false))] {
         let (mut vm, mut world) = runtime();
         run(&mut vm, "game:GetService('Players').LocalPlayer.Character.HumanoidRootPart.CFrame=CFrame.new(20,12,5)");
@@ -455,11 +455,14 @@ fn root_transform_commands_do_not_bypass_received_ownership_or_anchoring() {
         let mut fields = json!({}); fields[key] = denied;
         world.apply_delta(&json!({"version":1,"delta":true,"sequence":2,"actions":[{"kind":"set","sequence":2,"id":"1:6","fields":fields}]})).unwrap();
         let mut prediction = LocalPrediction::default();
-        assert!(prediction.advance(&world.view(), &parents(), "1:2",42,7,true,&commands,1.).unwrap().is_none());
+        assert!(prediction.advance(&world.view(), &parents(), "1:2",42,7,true,&commands,1.).unwrap().is_none(), "{key}");
+        assert_eq!(prediction.report()["accepted_pivots"], 0, "{key}");
         let mut fields = json!({}); fields[key] = allowed;
         world.apply_delta(&json!({"version":1,"delta":true,"sequence":3,"actions":[{"kind":"set","sequence":3,"id":"1:6","fields":fields}]})).unwrap();
-        assert_eq!(advance(&mut prediction, &world, &[], 1.1).position, [0.,2.,0.]);
-        assert_eq!(prediction.report()["accepted_pivots"], 0);
+        assert_eq!(advance(&mut prediction, &world, &[], 1.1).position, [0.,2.,0.], "{key}");
+        assert_eq!(prediction.report()["accepted_pivots"], 0, "{key}");
+        advance(&mut prediction, &world, &[], 1.2);
+        assert_eq!(prediction.report()["accepted_pivots"], 0, "{key}");
     }
 }
 
@@ -781,7 +784,7 @@ fn local_only_move_to_targets_rotate_disappear_and_complete() {
     run(&mut vm,"t.Parent=workspace;t.CFrame=CFrame.new(0,2,-1.6);h:MoveTo(t.Position,t)");
     advance(&mut prediction,&world,&vm.take_movement_intents(),1.3);
     assert_eq!(prediction.report()["completed_move_to"],1);
-    run(&mut vm,"h:MoveTo(Vector3.new(100,0,0),t);t:Destroy()");
+    run(&mut vm,"h:MoveTo(t.CFrame*Vector3.new(100,0,0),t);t:Destroy()");
     assert_eq!(advance(&mut prediction,&world,&vm.take_movement_intents(),1.4).velocity,[0.;3]);
 }
 
@@ -1055,7 +1058,7 @@ fn received_walk_speed_replaces_local_speed_and_rejects_an_older_queued_write() 
 }
 
 #[test]
-fn walk_speed_override_is_discarded_on_character_replacement_and_ownership_loss() {
+fn walk_speed_override_survives_ownership_gap_but_not_replacement_or_server_write() {
     let (mut vm, mut world) = runtime();
     let mut prediction = LocalPrediction::default();
     run(&mut vm, "h=game:GetService('Players').LocalPlayer.Character.Humanoid;h.WalkSpeed=32;h:Move(Vector3.new(1,0,0))");
@@ -1079,6 +1082,11 @@ fn walk_speed_override_is_discarded_on_character_replacement_and_ownership_loss(
         {"kind":"set","sequence":6,"id":"1:9","fields":{"NetworkOwnerV3":7}}
     ]})).unwrap();
     advance(&mut prediction, &world, &[], 1.4);
+    assert_eq!(prediction.report()["walk_speed"], 28.);
+    world.apply_delta(&json!({"version":1,"delta":true,"sequence":7,"actions":[
+        {"kind":"set","sequence":7,"id":"1:5","fields":{"WalkSpeed":16}}
+    ]})).unwrap();
+    advance(&mut prediction, &world, &[], 1.5);
     assert_eq!(prediction.report()["walk_speed"], 16.);
 }
 

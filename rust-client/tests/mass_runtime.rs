@@ -1143,6 +1143,7 @@ fn received_catalog_requires_known_part_inputs_but_defaults_absent_override_name
             let mut h = Harness::new(shared, nodes);
             assert_eq!(h.run("return (pcall(function() return workspace.p.CurrentPhysicalProperties end)),(pcall(function() return workspace.p.Mass end))"),json!([false,false]),"{missing}");
         }
+        // A missing <Material>Name is Roblox's default, no override (27d5d88f).
         let mut nodes = received_material_nodes(false);
         nodes[1]["properties"]
             .as_object_mut()
@@ -1349,6 +1350,7 @@ fn unrelated_materials_and_explicit_named_variants_keep_mass_reports() {
             "separate",
             json!({"CustomPhysicalProperties":{"$physical_properties":[5,0.5,0.2,1,1,0]}}),
         );
+        // Only the named variant's report expires when its density changes.
         assert_eq!(
             h.run("return workspace.mesh.Mass,workspace.named.Mass"),
             json!([123., 40.])
@@ -1589,6 +1591,8 @@ fn received_local_centers_expire_with_geometry_but_not_with_density() {
         );
         h.run("workspace.mesh.CustomPhysicalProperties=PhysicalProperties.new(2,.3,.5)");
         assert_eq!(h.run("return workspace.mesh.CenterOfMass.Y"), json!([2.]));
+        // The received centre expires with the size; without mesh data the
+        // MeshPart's box centre is its origin (27d5d88f).
         h.update("mesh", json!({"Size":{"$vector3":[4,4,4]}}));
         assert_eq!(
             h.run("return workspace.mesh.CenterOfMass==Vector3.zero"),
@@ -1980,6 +1984,7 @@ fn angular_conversion_immovable_unknown_and_invalid_inputs() {
             local f=p.AngularAccelerationToTorque;p:Destroy()
             local dead=pcall(function() f(p,Vector3.one) end);return bad1,bad2,bad3,bad4,dead
         "#),json!([false,false,false,false,false]));
+        // A MeshPart without mesh data has box physics (27d5d88f, as on Roblox).
         let mut unknown = part("p", 0.);
         unknown["class_name"] = json!("MeshPart");
         let mut h = Harness::new(shared, vec![unknown]);
