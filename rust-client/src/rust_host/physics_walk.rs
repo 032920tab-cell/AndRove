@@ -689,7 +689,7 @@ impl Nearby<'_> {
         // query bounds and the maximum horizontal stride after touchdown.
         let lowest_support = area.min[1]; // Includes GROUND_SNAP above.
         let prospective = if swimming_only { &[][..] } else { self.indices.as_slice() };
-        for &index in prospective {
+        for (slot, &index) in prospective.iter().enumerate() {
             let b = &cols.get(index).bounds;
             if b.min[1] > py || b.max[1] < lowest_support {
                 continue;
@@ -697,6 +697,19 @@ impl Nearby<'_> {
             let surface = surface_motion(&mut self.velocity, ctx, cols, index);
             let velocity = surface.at([px, b.max[1], pz]);
             transport_sq = transport_sq.max(horizontal_sq(velocity));
+            if surface.angular[0] != 0. || surface.angular[2] != 0. {
+                // Pitch or roll can cancel translation at the top of
+                // the bounds but amplify it at a lower landing point.
+                // Horizontal velocity is affine in height, so its maximum
+                // magnitude over the reachable interval is at an endpoint.
+                let shape = self.world.collider(slot as u32);
+                let flat = shape.kind == ShapeKind::Block
+                    && shape.rotation[3..6].iter().any(|v| v.abs() == 1.);
+                if !flat {
+                    let lower = surface.at([px, b.min[1].max(lowest_support), pz]);
+                    transport_sq = transport_sq.max(horizontal_sq(lower));
+                }
+            }
         }
         let transport = transport_sq.sqrt();
         let extra = if swimming_only { 0. } else { reach(transport) - horizontal };

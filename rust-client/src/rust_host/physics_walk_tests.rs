@@ -1707,6 +1707,25 @@ fn diagonal_fall_uses_the_footprint_at_impact_not_either_frame_endpoint() {
 }
 
 #[test]
+fn landing_on_a_rolling_ramp_includes_walls_beyond_the_bounding_box_speed() {
+    run(r#"
+        workspace.Gravity=0
+        local wedge=ramp()
+        -- The top edge is stationary, but halfway down the ramp the
+        -- surface travels toward the wall at 500 studs per second.
+        wedge.AssemblyAngularVelocity=v(-100,0,0)
+        wedge.AssemblyLinearVelocity=v(0,0,100*(10-wedge.AssemblyCenterOfMass.Y))
+        block(12,8,5,10,8,.1)
+        root.CFrame=CFrame.new(12,9,0)
+        root.AssemblyLinearVelocity=v(0,-240,0)
+        h:Move(Vector3.zero,false)
+        steps(1)
+        assert(math.abs(root.Position.Z-4.2)<.01,tostring(root.Position))
+        assert(math.abs(root.AssemblyLinearVelocity.Z)<.001,tostring(root.AssemblyLinearVelocity))
+    "#);
+}
+
+#[test]
 fn fast_fall_onto_a_belt_includes_walls_beyond_the_initial_walk_range() {
     run(r#"
         workspace.Gravity=0
