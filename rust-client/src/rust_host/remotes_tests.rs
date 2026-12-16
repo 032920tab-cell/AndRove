@@ -30,6 +30,27 @@ fn runtime() -> (Lua, world::WorldRef, scheduler::SchedulerRef) {
 }
 
 #[test]
+fn local_remote_signals_connect_without_becoming_network_endpoints() {
+    let (lua, ctx, _) = runtime();
+    for class in ["RemoteEvent", "UnreliableRemoteEvent"] {
+        lua.globals().set("remoteClass", class).unwrap();
+        lua.load(r#"
+            localRemote = Instance.new(remoteClass)
+            local signal = localRemote.OnClientEvent
+            local connection = signal:Connect(function() error("unexpected network event") end)
+            assert(connection.Connected)
+            assert(not pcall(function() localRemote:FireServer(42) end))
+            connection:Disconnect()
+            assert(not connection.Connected)
+            destroyConnection = localRemote.OnClientEvent:Connect(function() end)
+        "#).exec().unwrap();
+        let id = world::instance_id(&lua.globals().get("localRemote").unwrap()).unwrap();
+        assert!(super::fire_client_event(&lua, &ctx, &id, &json!([42])).is_err());
+        lua.load("localRemote:Destroy(); assert(not destroyConnection.Connected)").exec().unwrap();
+    }
+}
+
+#[test]
 fn cancelled_remote_callers_stay_cancelled_after_reply_or_destruction() {
     for destroy in [false, true] {
         let (lua, ctx, sched) = runtime();
