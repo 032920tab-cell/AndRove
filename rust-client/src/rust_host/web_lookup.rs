@@ -243,17 +243,27 @@ fn fetch_request(fetch: &dyn Fetch, request: &Request) -> Result<Json, String> {
         // conflicting identities and never accept an ID from another chunk.
         for row in batch.drain(..) {
             let Some(id) = row["id"].as_i64() else { continue };
-            if chunk.binary_search(&id).is_err()
-                || ["Id","UserId","userId"].iter().any(|k| row.get(*k).is_some_and(|v| v.as_i64() != Some(id)))
-            { continue; }
-            let Some(name) = row["name"].as_str().filter(|s| !s.is_empty() && s.len() <= 64) else { continue };
-            let display = row["displayName"].as_str().filter(|s| !s.is_empty() && s.len() <= 256).unwrap_or(name);
+            if chunk.binary_search(&id).is_err() { continue; }
+            let Some((name, display, verified)) = super::client_data::profile_fields(&row, id) else { continue };
             rows.push(serde_json::json!({"id":id,"name":name,"displayName":display,
-                "hasVerifiedBadge":row["hasVerifiedBadge"] == true}));
+                "hasVerifiedBadge":verified}));
         }
     }
     rows.sort_by_key(|row| row["id"].as_i64());
-    rows.dedup_by_key(|row| row["id"].as_i64());
+    // Identical repeats are harmless. Conflicting records cannot be
+    // resolved by response order, even for a shared friend-page batch.
+    let mut kept = 0;
+    let mut start = 0;
+    while start < rows.len() {
+        let mut end = start + 1;
+        while end < rows.len() && rows[end]["id"] == rows[start]["id"] { end += 1; }
+        if rows[start+1..end].iter().all(|other| other == &rows[start]) {
+            rows.swap(kept, start);
+            kept += 1;
+        }
+        start = end;
+    }
+    rows.truncate(kept);
     Ok(Json::Array(rows))
 }
 
@@ -1171,8 +1181,8 @@ fn name_from_user_id(lua: &Lua, ctx: &WorldRef, players: &str, args: MultiValue)
                 return Ok(values(vec![Value::String(lua.create_string(current)?)]));
             }
             let json = json?;
-            let name = json["name"].as_str().filter(|n| !n.is_empty() && n.len() <= 64
-                && json["id"].as_i64() == Some(user)).ok_or_else(|| err("user not found"))?;
+            let (name, _, _) = super::client_data::profile_fields(json, user)
+                .filter(|_| json["id"].as_i64() == Some(user)).ok_or_else(|| err("user not found"))?;
             Ok(values(vec![Value::String(lua.create_string(name)?)]))
         }),
     ))
@@ -1204,7 +1214,7 @@ fn user_id_from_name(lua: &Lua, ctx: &WorldRef, players: &str, args: MultiValue)
                 let [row] = rows.as_slice() else { return None };
                 let requested = row.get("requestedUsername").unwrap_or(&row["name"]);
                 if !requested.as_str()?.eq_ignore_ascii_case(&name) { return None; }
-                row["id"].as_i64().filter(|id| *id > 0)
+                row["id"].as_i64().filter(|id| *id > 0 && super::client_data::profile_id_matches(row, *id))
             }).ok_or_else(|| err("user not found"))?;
             Ok(values(vec![Value::Integer(id)]))
         }),

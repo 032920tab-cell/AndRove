@@ -415,6 +415,8 @@ pub trait Provider: 'static {
     /// Only explicit recipient entries answer targeted queries. These
     /// records never authorize sending an invitation.
     /// `userInfo` uses decimal user IDs; `userIds` uses lowercase usernames.
+    /// Profile records accept Roblox, web and desktop field spellings.
+    /// If multiple spellings are present their values must agree.
     /// Snapshot userInfo rows also allow reverse lookup when unambiguous.
     /// Unkeyed teleportArrival is read once per world. Supply only client-
     /// visible data: {guiId: local ScreenGui node ID, data: teleport value,
@@ -764,14 +766,11 @@ pub(super) fn user_info(lua: &Lua, ctx: &super::world::WorldRef, uid: i64) -> Op
 }
 
 fn parse_profile(row: &Value, uid: i64) -> Option<UserInfo> {
-    let (username, display) = profile_names(row, uid)?;
+    let (username, display, verified) = profile_fields(row, uid)?;
     Some(UserInfo {
         username: username.to_owned(),
         display: display.to_owned(),
-        verified: row
-            .get("HasVerifiedBadge")
-            .and_then(Value::as_bool)
-            .unwrap_or(false),
+        verified,
     })
 }
 
@@ -866,29 +865,37 @@ pub(super) fn resolve_profiles(
     (out, missing)
 }
 
-fn profile_names(row: &Value, uid: i64) -> Option<(&str, &str)> {
-    if row.get("Id").is_some_and(|v| v.as_i64() != Some(uid)) {
+pub(super) fn profile_id_matches(row: &Value, uid: i64) -> bool {
+    ["Id", "id", "UserId", "userId", "user_id"].iter()
+        .all(|key| row.get(*key).is_none_or(|v| v.as_i64() == Some(uid)))
+}
+
+pub(super) fn profile_fields(row: &Value, uid: i64) -> Option<(&str, &str, bool)> {
+    let fields = row.as_object()?;
+    if !profile_id_matches(row, uid) {
         return None;
     }
-    let username = row.get("Username")?.as_str()?;
+    let agreed = |keys: &[&str]| {
+        let mut values = keys.iter().filter_map(|key| fields.get(*key));
+        let first = values.next();
+        values.all(|v| Some(v) == first).then_some(first)
+    };
+    let username = agreed(&["Username", "username", "name"])??.as_str()?;
     if username.is_empty() || username.len() > 64 {
         return None;
     }
-    let display = match row.get("DisplayName") {
+    let display = match agreed(&["DisplayName", "displayName", "display_name"])? {
         Some(value) => value.as_str()?,
         None => username,
     };
     if display.len() > 256 {
         return None;
     }
-    Some((
-        username,
-        if display.is_empty() {
-            username
-        } else {
-            display
-        },
-    ))
+    let verified = match agreed(&["HasVerifiedBadge", "hasVerifiedBadge", "has_verified_badge"])? {
+        Some(value) => value.as_bool()?,
+        None => false,
+    };
+    Some((username, if display.is_empty() { username } else { display }, verified))
 }
 
 #[derive(Default)]
@@ -904,7 +911,7 @@ impl ProfileIndex {
                 if id <= 0 || id.to_string() != *raw {
                     continue;
                 }
-                let Some((username, _)) = profile_names(row, id) else {
+                let Some((username, _, _)) = profile_fields(row, id) else {
                     continue;
                 };
                 // Ambiguous names must not depend on snapshot ordering.
@@ -967,8 +974,8 @@ pub(super) fn username(
         return Err(mlua::Error::runtime("user not found"));
     }
     if let Some(row) = keyed_record(lua, ctx, "userInfo", &uid.to_string()) {
-        return profile_names(&row, uid)
-            .map(|(name, _)| Some(name.to_owned()))
+        return profile_fields(&row, uid)
+            .map(|(name, _, _)| Some(name.to_owned()))
             .ok_or_else(|| mlua::Error::runtime("user not found"));
     }
     Ok(roster_entry(ctx, players, Some(uid), None).map(|(_, name)| name))
@@ -998,7 +1005,7 @@ pub(super) fn user_id(
         return Ok(None);
     };
     if let Some(row) = keyed_record(lua, ctx, "userInfo", &uid.to_string()) {
-        if !profile_names(&row, uid).is_some_and(|(n, _)| n.eq_ignore_ascii_case(name)) {
+        if !profile_fields(&row, uid).is_some_and(|(n, _, _)| n.eq_ignore_ascii_case(name)) {
             return Err(missing());
         }
     }

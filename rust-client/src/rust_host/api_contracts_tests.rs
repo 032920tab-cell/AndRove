@@ -2024,6 +2024,74 @@ fn pending_profile_batch_obeys_new_host_masks_and_omits_absent_rows() -> Result<
 }
 
 #[test]
+fn session_profile_aliases_agree_across_batch_forward_and_reverse_queries() -> Result<()> {
+    let (lua,w) = setup()?;
+    w.borrow_mut().snapshot["client_api"] = json!({"userInfo":{
+        "31":{"id":31,"name":"WebName","displayName":"Web","hasVerifiedBadge":true},
+        "32":{"user_id":32,"name":"DeskName","display_name":"Desk","has_verified_badge":true},
+        "33":{"Id":33,"Username":"Wrong","user_id":99},
+        "34":{"Username":"Conflict","name":"Other"},
+        "35":{"userId":35,"username":"Plain","displayName":""},
+        "36":{"Username":"Mismatch","HasVerifiedBadge":false,"hasVerifiedBadge":true}
+    }});
+    lua.load(r#"
+        local p=game.Players
+        local rows=game:GetService("UserService"):GetUserInfosByUserIdsAsync({32,31,33,34,35,36,31})
+        assert(#rows==3,tostring(#rows))
+        assert(rows[1].Id==32 and rows[1].DisplayName=="Desk" and rows[1].HasVerifiedBadge)
+        assert(rows[2].Id==31 and rows[2].DisplayName=="Web" and rows[2].HasVerifiedBadge)
+        assert(rows[3].DisplayName=="Plain" and not rows[3].HasVerifiedBadge)
+        for _,row in rows do
+            assert(p:GetNameFromUserIdAsync(row.Id)==row.Username)
+            assert(p:GetUserIdFromNameAsync(string.lower(row.Username))==row.Id)
+        end
+        for _,id in {33,34,36} do assert(not pcall(p.GetNameFromUserIdAsync,p,id)) end
+    "#).exec()
+}
+
+#[test]
+fn public_profile_queries_reject_mixed_identities_and_collapse_exact_duplicates() -> Result<()> {
+    use crate::rust_host::web_lookup::{set_fetch, Fetch, Request};
+    struct Users;
+    impl Fetch for Users {
+        fn fetch(&self, request: &Request) -> std::result::Result<serde_json::Value, String> {
+            match request {
+                Request::Get(_) => Ok(json!({"id":31,"name":"Wrong","user_id":99})),
+                Request::PostJson(url, _) if url.contains("usernames/") =>
+                    Ok(json!({"data":[{"requestedUsername":"Wrong","id":31,"UserId":99}]})),
+                Request::PostJson(..) => Ok(json!({"data":[
+                    {"id":31,"name":"Wrong","user_id":99},
+                    {"id":32,"name":"First"},{"id":32,"name":"Second"},{"id":32,"name":"First"},
+                    {"id":33,"name":"Good"},{"id":33,"name":"Good"},
+                    {"id":34,"name":"Last","display_name":"Final"}
+                ]})),
+                _ => Err("unexpected request".into()),
+            }
+        }
+    }
+    let (lua,w) = setup()?;
+    let s = scheduler_for(&lua)?;
+    set_fetch(&lua,std::sync::Arc::new(Users));
+    lua.load(r#"
+        local p=game.Players
+        task.spawn(function() forward=pcall(p.GetNameFromUserIdAsync,p,31) end)
+        task.spawn(function() reverse=pcall(p.GetUserIdFromNameAsync,p,"Wrong") end)
+        task.spawn(function() rows=game:GetService("UserService"):GetUserInfosByUserIdsAsync({34,32,31,33}) end)
+    "#).exec()?;
+    for _ in 0..400 {
+        tick(&lua,&s);
+        if lua.load("return rows~=nil and forward~=nil and reverse~=nil").eval::<bool>()? { break; }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    drop(w);
+    lua.load(r#"
+        assert(forward==false and reverse==false)
+        assert(#rows==2 and rows[1].Id==34 and rows[1].DisplayName=="Final")
+        assert(rows[2].Id==33 and rows[2].Username=="Good")
+    "#).exec()
+}
+
+#[test]
 fn public_user_batches_merge_only_requested_unmasked_profiles() -> Result<()> {
     use crate::rust_host::web_lookup::{set_fetch, Fetch, Request};
     use std::sync::{Arc, Mutex};
