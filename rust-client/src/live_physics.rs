@@ -413,6 +413,7 @@ pub struct LivePhysicsSimulator {
     active_state: Option<u8>,
     mover_velocity: Option<[f64; 3]>,
     velocity_pending: bool,
+    seat_launch: [f64; 2],
     gravity: f64,
     walk_speed: f64,
     /// Collision geometry (oriented primitive shapes in a spatial grid).
@@ -487,6 +488,7 @@ impl LivePhysicsSimulator {
             active_state: None,
             mover_velocity: None,
             velocity_pending: false,
+            seat_launch: [0.; 2],
             gravity,
             walk_speed,
             surfaces,
@@ -569,8 +571,15 @@ impl LivePhysicsSimulator {
     fn step_motion(&mut self, dims: &humanoid_motion::Dimensions, params: &humanoid_motion::Params,
         input: &humanoid_motion::Input) {
         let climb = self.motion.allows_state(humanoid_motion::CLIMBING);
+        let [x, z] = self.seat_launch;
         self.motion.step_with_contacts(&self.surfaces, dims, params, input, self.stepper.step_seconds,
-            &mut self.scratch, climb, false, |_| ([0.; 3], 0., [0.; 2]), |_, _| {});
+            &mut self.scratch, climb, false, |floor| {
+                let base = if floor.is_none() { [x, 0., z] } else { [0.; 3] };
+                (base, 0., [0.; 2])
+            }, |_, _| {});
+        if self.motion.grounded || self.motion.state == humanoid_motion::CLIMBING {
+            self.seat_launch = [0.; 2];
+        }
     }
 
     /// The Humanoid state the controller is in.
@@ -644,6 +653,7 @@ impl LivePhysicsSimulator {
         self.received_revision = revision;
         self.received_at_monotonic = received_at_monotonic;
         self.state = body;
+        self.seat_launch = [0.; 2];
         self.velocity_pending = false;
         self.gravity = gravity;
         self.walk_speed = walk_speed;
@@ -831,13 +841,14 @@ impl LivePhysicsSimulator {
         Ok(jumped)
     }
 
-    /// Jump out of a seat: the seat held the body still, so it takes off
-    /// from where it sits, whatever is under it.
+    /// Take off relative to the seat's velocity at the rider's root.
     fn jump_off_seat(&mut self, speed: f64) {
         self.apply_humanoid_state(8);
         self.sync_motion_from_body();
-        self.motion.jump(speed);
-        self.state.velocity[1] = speed;
+        let [x, y, z] = self.state.velocity;
+        self.seat_launch = [x, z];
+        self.motion.jump(speed + y);
+        self.state.velocity[1] = speed + y;
         self.state.grounded = false;
     }
 
@@ -880,6 +891,7 @@ impl LivePhysicsSimulator {
             || self.last_call_at.is_some_and(|last|now<last)
         { return Err(LivePhysicsError::InvalidIntent); }
         self.state.center=position;
+        self.seat_launch = [0.; 2];
         self.state.grounded=false;
         self.rotation=rotation;
         self.stepper=humanoid_motion::Stepper::new(self.gravity);
@@ -943,6 +955,7 @@ impl LivePhysicsSimulator {
                 return Err(LivePhysicsError::InvalidIntent);
             }
             self.state.velocity = v;
+            self.seat_launch = [0.; 2];
             if v[1] > 0.0 {
                 self.state.grounded = false;
             }
@@ -3274,6 +3287,7 @@ impl LocalPrediction {
                         // A velocity-only receipt must not teleport the body to
                         // the last separately received position.
                         simulator.state.velocity = snapshot.body.velocity;
+                        simulator.seat_launch = [0.; 2];
                         simulator.velocity_pending = true;
                         if simulator.state.velocity[1] > 0. {
                             simulator.state.grounded = false;
@@ -3342,6 +3356,14 @@ impl LocalPrediction {
             }
             self.received_state_dirty = false;
         }
+        // Resolve the mount before input: a moving vehicle can receive a
+        // new pose on the very tick its passenger asks to jump.
+        let welds = self.seat_welds.iter().rev().map(String::as_str)
+            .chain(self.seat_weld.as_deref())
+            .chain(self.collider_memo.seat_welds.iter().rev().map(AsRef::as_ref));
+        let mut pose = seat_pose(view, welds, root_key, self.released_seat_weld.as_deref(),
+            class_parents, &mut self.seat_rig, |seat| ColliderMemo::seat_base(
+                &self.collider_memo.welds, &mut self.collider_memo.seat_mount, view, seat));
         for control in controls {
             match control["kind"].as_str() {
                 Some("Gravity") => {
@@ -3367,6 +3389,7 @@ impl LocalPrediction {
                 Some("AssemblyLinearVelocity") => {
                     if control["root_id"].as_str()!=Some(root_key) { self.rejected_intents+=1;continue; }
                     simulator.state.velocity=received_vector_ref(control.get("vector")).ok_or(LivePhysicsError::InvalidIntent)?;
+                    simulator.seat_launch = [0.; 2];
                     simulator.velocity_pending=true;
                     if simulator.state.velocity[1]>0. {simulator.state.grounded=false;}
                     self.accepted_velocities+=1;
@@ -3446,10 +3469,14 @@ impl LocalPrediction {
                         Some(speed) if speed>0. && !simulator.free_motion && server_authority => {
                             self.jump_hold=Some((speed, JUMP_HOLD_TICKS)); true
                         }
-                        Some(speed) if speed>0. && self.seated_on.is_some() => {
+                        Some(speed) if speed>0. && pose.is_some() => {
                             // Jumping out of a seat (Roblox: the Seated state
                             // jumps, the client breaks its SeatWeld at once).
-                            self.released_seat_weld = self.seat_weld.clone();
+                            let (position, rotation, velocity, _, weld) = pose.take().unwrap();
+                            self.released_seat_weld = Some(weld);
+                            simulator.state.center = position;
+                            simulator.rotation = rotation;
+                            simulator.state.velocity = velocity;
                             self.jumped_off_seat = true;
                             // Up from the seat: no longer sitting, until the
                             // VM's next facing says otherwise.
@@ -3551,13 +3578,6 @@ impl LocalPrediction {
         // Seated: the server's SeatWeld holds the root to the seat (Roblox
         // welds the occupant's root to it); the Humanoid neither walks nor
         // falls until the weld goes (a jump, Sit = false or the server).
-        let root_id = StackInstanceKey::new(simulator.binding().root_part_id);
-        let welds = self.seat_welds.iter().rev().map(String::as_str)
-            .chain(self.seat_weld.as_deref())
-            .chain(self.collider_memo.seat_welds.iter().rev().map(AsRef::as_ref));
-        let pose = seat_pose(view, welds, root_id.as_str(), self.released_seat_weld.as_deref(),
-            class_parents, &mut self.seat_rig, |seat| ColliderMemo::seat_base(
-                &self.collider_memo.welds, &mut self.collider_memo.seat_mount, view, seat));
         match pose {
             Some((position, rotation, velocity, seat, weld)) => {
                 if self.seated_on.as_deref() != Some(seat.as_str()) {
@@ -3567,6 +3587,7 @@ impl LocalPrediction {
                 self.seat_weld = Some(weld);
                 simulator.apply_humanoid_state(13);
                 simulator.motion.set_state(humanoid_motion::SEATED);
+                simulator.seat_launch = [0.; 2];
                 simulator.state.center = position;
                 simulator.state.velocity = velocity;
                 simulator.state.grounded = true;
@@ -5871,6 +5892,49 @@ mod tests {
             .expect("owned now");
         assert!((frame.position[0] - 5.0).abs() < 1e-6 && (frame.position[2] - 6.0).abs() < 1e-6, "{:?}", frame.position);
         assert_eq!(prediction.report()["accepted_pivots"], 1);
+    }
+
+    #[test]
+    fn velocity_override_does_not_restore_old_vehicle_drift() {
+        let mut sim = LivePhysicsSimulator::from_received(snapshot()).unwrap();
+        sim.state.center = [0., 10., 0.];
+        sim.state.velocity = [12., 0., 3.];
+        sim.jump_off_seat(50.);
+        sim.step_once([0.; 3], None, None).unwrap();
+        assert_eq!(sim.state.velocity[0], 12.);
+        sim.set_mover_velocity(Some([0., 5., 0.])).unwrap();
+        sim.step_once([0.; 3], None, None).unwrap();
+        sim.set_mover_velocity(None).unwrap();
+        sim.step_once([0.; 3], None, None).unwrap();
+        assert_eq!([sim.state.velocity[0], sim.state.velocity[2]], [0.; 2]);
+    }
+
+    #[test]
+    fn seat_jump_samples_the_current_vehicle_and_keeps_launch_motion_until_landing() {
+        let mut world = head_primary_world(7, true);
+        let parents = test_parents();
+        let mut p = LocalPrediction::default();
+        p.advance(&world.view(), &parents, "1:2", 42, 7, true, &[], 1.).unwrap();
+        world.apply_delta(&serde_json::json!({"version":1,"delta":true,"sequence":6,"actions":[
+            {"kind":"set","sequence":6,"id":"1:30","fields":{
+                "CFrame":{"position":[5,3,5],"rotation_id":32},
+                "AssemblyLinearVelocity":{"$vector3":[10,5,0]},
+                "AssemblyAngularVelocity":{"$vector3":[0,0,2]}}}
+        ]})).unwrap();
+        let jump = serde_json::json!({"sequence":1,"kind":"Jump","instance_id":"1:5",
+            "jump_settings":{"JumpPower":50,"Sit":true}});
+        let launch = p.advance(&world.view(), &parents, "1:2", 42, 7, true, &[jump], 1.02).unwrap().unwrap();
+        assert!((launch.position[0] - 5. - 6. * launch.simulated_seconds).abs() < 1e-6, "{launch:?}");
+        assert!((launch.velocity[1] - (55. - 196.2 * launch.simulated_seconds)).abs() < 1e-5);
+        assert_eq!(launch.velocity[0], 6.);
+        let free = head_primary_world(7, false);
+        let air = p.advance(&free.view(), &parents, "1:2", 42, 7, true, &[], 1.1).unwrap().unwrap();
+        assert_eq!(air.velocity[0], 6.);
+        for tick in 1..=18 {
+            p.advance(&free.view(), &parents, "1:2", 42, 7, true, &[], 1.1 + tick as f64 * 0.05).unwrap();
+        }
+        let landed = p.last_frame().unwrap();
+        assert!(landed.grounded && landed.velocity[0] == 0., "{landed:?}");
     }
 
     #[test]

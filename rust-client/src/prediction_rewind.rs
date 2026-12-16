@@ -392,6 +392,7 @@ impl Rewind {
     fn adopt(&mut self, simulator: &mut LivePhysicsSimulator, pose: &ServerPose, grounded: bool, fallback_rotation: [f64; 9]) {
         simulator.state.center = pose.center;
         simulator.motion.clear_floor_after_pivot();
+        simulator.seat_launch = [0.; 2];
         simulator.state.velocity = pose.velocity;
         simulator.state.grounded = grounded;
         if grounded {
