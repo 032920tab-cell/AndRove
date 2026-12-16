@@ -5,7 +5,9 @@ use std::{
     cell::RefCell,
     rc::{Rc, Weak},
 };
-type Key = (usize, String, String);
+// Each refresh snapshots the watches before dispatch. Share instance IDs
+// and use static derived names so that snapshotting doesn't copy strings.
+type Key = (usize, Rc<str>, &'static str);
 struct Watch {
     world: Weak<RefCell<world::World>>,
     last: Option<Json>,
@@ -57,7 +59,13 @@ pub(crate) fn watch_signal(lua: &Lua, ctx: &WorldRef, id: &str, signal: &str) ->
     watch_property(lua, ctx, id, key, &r)
 }
 fn watch_property(lua: &Lua, ctx: &WorldRef, id: &str, key: &str, r: &Registry) -> mlua::Result<()> {
-    let token = (Rc::as_ptr(ctx) as usize, id.into(), key.into());
+    let key = match key {
+        "Active" => "Active",
+        "AssemblyRootPart" => "AssemblyRootPart",
+        "AreHingesDetected" => "AreHingesDetected",
+        _ => return Ok(()),
+    };
+    let token: Key = (Rc::as_ptr(ctx) as usize, Rc::from(id), key);
     if !r.0.borrow().entries.contains_key(&token) || !interested(lua, ctx, id, key)? {
         if r.0.borrow().entries.len() >= LIMIT && !r.0.borrow().entries.contains_key(&token) {
             return Err(err("joint observed-property limit exceeded"));
@@ -105,8 +113,8 @@ pub(crate) fn refresh(lua: &Lua) -> mlua::Result<()> {
                 r.0.borrow_mut().entries.remove(&key);
                 continue;
             };
-            if ctx.borrow().nodes.get(&key.1).is_none_or(|n| n.destroyed)
-                || !interested(lua, &ctx, &key.1, &key.2)?
+            if !ctx.borrow().nodes.is_live(&key.1)
+                || !interested(lua, &ctx, &key.1, key.2)?
             {
                 r.0.borrow_mut().entries.remove(&key);
                 continue;
@@ -129,7 +137,7 @@ pub(crate) fn refresh(lua: &Lua) -> mlua::Result<()> {
                 let next = graph
                     .as_ref()
                     .ok()
-                    .and_then(|g| observed_value(&ctx, g, &key.1, &key.2).ok());
+                    .and_then(|g| observed_value(&ctx, g, &key.1, key.2).ok());
                 let mut state = r.0.borrow_mut();
                 let watch = state.entries.get_mut(&key).unwrap();
                 if watch.last != next {
@@ -144,7 +152,7 @@ pub(crate) fn refresh(lua: &Lua) -> mlua::Result<()> {
                 &ctx,
                 &id,
                 "Changed",
-                MultiValue::from_vec(vec![Value::String(lua.create_string(&key)?)]),
+                MultiValue::from_vec(vec![Value::String(lua.create_string(key)?)]),
             )?;
             signals::fire(
                 lua,

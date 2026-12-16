@@ -10762,6 +10762,10 @@ mod nodemap_fast_path_tests {
         assert_eq!(velocity, [1.,6.,3.]);
         assert_eq!(world.borrow().nodes.materialized_count(), baseline_materialized,
             "point velocity should not expand the received part or its ancestors");
+        super::super::joint_graph::watch_signal(&lua, &world, "p1", "property:AssemblyRootPart").unwrap();
+        super::super::joint_graph::refresh(&lua).unwrap();
+        assert_eq!(world.borrow().nodes.materialized_count(), baseline_materialized,
+            "pruning a joint observer should not expand a received part");
 
         // Live `create`, `set`, and `remove` deltas on untouched projected nodes keep stubs compact!
         let create_and_set = json!({"version":1,"delta":true,"sequence":3,"actions":[

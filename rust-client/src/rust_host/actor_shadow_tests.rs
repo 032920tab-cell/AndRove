@@ -444,6 +444,25 @@ fn failed_actor_merge_restores_root_intent_emission_and_rejects_captured_command
 }
 
 #[test]
+fn actor_live_collections_follow_each_root_sync_without_a_frame() {
+    let (lua, root, alua, actor) = setup_worlds();
+    alua.load(r#"
+        events=""
+        local c=game:GetService("CollectionService"):CreateCollection("Part[Anchored=true]",workspace)
+        function c.OnAdded(p) events ..= "+" .. p.Name end
+        function c.OnRemoved(p) events ..= "-" .. p.Name end
+    "#).exec().unwrap();
+    for (value, replay) in [(true, true), (true, true), (false, true), (true, false), (false, false)] {
+        root.borrow_mut().effects.clear();
+        lua.load(format!("workspace.Part.Anchored={value}")).exec().unwrap();
+        let rows = if replay { actor_journal(&root) } else { Vec::new() };
+        world::sync_actor_fork_with_lua(&alua, &actor, &root, &rows).unwrap();
+        assert_eq!(alua.load("return workspace.Part.Anchored").eval::<bool>().unwrap(), value);
+    }
+    assert_eq!(alua.globals().get::<String>("events").unwrap(), "+Part-Part+Part-Part");
+}
+
+#[test]
 fn actor_attributes_follow_root_attribute_changes() {
     let (lua, root, alua, actor) = setup_worlds();
     lua.load(r#"workspace.Part:SetAttribute("Coins", 5)"#).exec().unwrap();
