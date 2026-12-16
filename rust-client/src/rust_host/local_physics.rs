@@ -741,7 +741,7 @@ fn sample_scene(ctx: &world::WorldRef, scan: &WorkspaceScan, st: &mut LocalPhysi
     if !rebuild {
         let scene = st.scene.as_mut().unwrap();
         let mut material_changed = stamp != st.material_stamp;
-        let known = st.parts_cursor.is_some_and(|cursor| w.nodes.changes_since(cursor, |id| {
+        let known = st.parts_cursor.is_some_and(|cursor| w.nodes.physics_changes_with_pose_since(cursor, |id, _| {
             if rebuild { return; }
             let Some(&index) = scan.set.get(id) else {
                 rebuild |= w.nodes.class_name(id) == Some("Terrain");
@@ -7318,7 +7318,7 @@ fn stale_floor_sample(st: &LocalPhysicsState, ctx: &world::WorldRef, id: &str, r
     let mut limb_changed = false;
     // Collision rules can remove a contact without moving either part.
     // Skip unrelated motion writes, including the rider's own velocity.
-    let known = w.nodes.changes_with_pose_since(cursor, |part, pose_only| {
+    let known = w.nodes.physics_changes_with_pose_since(cursor, |part, pose_only| {
         if edited { return; }
         humanoid_changed |= part == id;
         if !pose_only && !limb_changed && part != id && part != root && part != support {
@@ -16146,8 +16146,18 @@ mod tests {
         let first = sample();
         lua.load("workspace:StepPhysics(1/60)").exec().unwrap();
         assert!(Rc::ptr_eq(&first, &sample()));
+        lua.load(r#"
+            workspace.Baseplate.Color = Color3.new(1,0,0)
+            workspace.Baseplate.Transparency = 0.25
+            workspace:StepPhysics(1/60)
+        "#).exec().unwrap();
+        assert!(Rc::ptr_eq(&first, &sample()), "resampled a painted floor during active physics");
         let before = first.fixed[0].bounds.max[1];
-        lua.load("workspace.Baseplate.CFrame = CFrame.new(0,-12,0); workspace:StepPhysics(1/60)").exec().unwrap();
+        lua.load(r#"
+            workspace.Baseplate.CFrame = CFrame.new(0,-12,0)
+            workspace.Baseplate.Transparency = 0.5
+            workspace:StepPhysics(1/60)
+        "#).exec().unwrap();
         assert_eq!(first.fixed[0].bounds.max[1], before, "outer step was mutated");
         assert_eq!(sample().fixed[0].bounds.max[1], -10.);
         lua.load("box.Anchored = true; workspace:StepPhysics(1/60)").exec().unwrap();

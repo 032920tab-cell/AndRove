@@ -208,6 +208,30 @@ const SYNC_LOG_LIMIT: usize = 32_768;
 const _: () = assert!(SYNC_LOG_LIMIT % 128 == 0);
 
 impl SyncLog {
+    // Physics consumers don't need visual-only records. Skip full words of
+    // recolors without decoding their ids; mixed writes stay in source order.
+    fn visit_physics(&self, start: usize, mut visit: impl FnMut(usize)) {
+        let end = self.ids.len();
+        let tagged_end = end.min(self.visual.len() * 64);
+        if start < tagged_end {
+            for word in start / 64..self.visual.len() {
+                let mut mask = !self.visual[word];
+                if word == start / 64 {
+                    mask &= u64::MAX << (start % 64);
+                }
+                while mask != 0 {
+                    let i = word * 64 + mask.trailing_zeros() as usize;
+                    if i >= end { return; }
+                    visit(i);
+                    mask &= mask - 1;
+                }
+            }
+        }
+        for i in start.max(tagged_end)..end {
+            visit(i);
+        }
+    }
+
     fn end(&self) -> u64 {
         self.start + self.ids.len() as u64
     }
@@ -629,13 +653,19 @@ impl NodeMap {
     ) -> bool {
         self.visit_changes(cursor, |log, start| {
             let mut regions = log.terrain.iter().skip_while(|(pos, _)| *pos < cursor.1).peekable();
-            for i in start..log.ids.len() {
+            log.visit_physics(start, |i| {
                 let bounds = regions.next_if(|(pos, _)| *pos == log.start + i as u64);
-                if log.visual.get(i / 64).is_some_and(|word| word & (1 << (i % 64)) != 0) {
-                    continue;
-                }
                 visit(log.ids.get(i), bounds.map(|(_, region)| *region));
-            }
+            });
+        })
+    }
+    pub(crate) fn physics_changes_with_pose_since(
+        &self, cursor: SyncCursor, mut visit: impl FnMut(&str, bool),
+    ) -> bool {
+        self.visit_changes(cursor, |log, start| {
+            log.visit_physics(start, |i| {
+                visit(log.ids.get(i), log.poses[i / 64] & (1 << (i % 64)) != 0);
+            });
         })
     }
     /// Like changes_since, with true only for exclusively pose-related writes.
@@ -2464,6 +2494,41 @@ mod tests {
         assert_ne!(restored, updated);
         map.remove("lake");
         assert_ne!(map.terrain_epoch(), restored);
+    }
+
+    #[test]
+    fn physics_visits_skip_visual_words_and_preserve_pose_and_terrain_order() {
+        let mut map = NodeMap::default();
+        let initial = map.sync_cursor();
+        for _ in 0..17 {
+            map.note_visual_write("paint");
+            map.sync_cursor();
+        }
+        let start = map.sync_cursor();
+        map.record_write("moving", true);
+        for i in 0..150 {
+            map.note_visual_write(if i % 2 == 0 { "red" } else { "blue" });
+        }
+        map.note_terrain_region("lake", [[4; 3]; 2]);
+        for _ in 0..80 {
+            map.record_write("moving", true);
+            map.sync_cursor();
+        }
+        for cursor in [initial, start] {
+            let mut poses = Vec::new();
+            assert!(map.physics_changes_with_pose_since(cursor, |id, pose| {
+                assert_eq!(pose, id == "moving");
+                poses.push(pose);
+            }));
+            assert_eq!(poses.len(), 82);
+            assert!(!poses[1]);
+            let mut count = 0;
+            assert!(map.physics_changes_since(cursor, |id, bounds| {
+                assert_eq!(bounds, (id == "lake").then_some([[4; 3]; 2]));
+                count += 1;
+            }));
+            assert_eq!(count, 82);
+        }
     }
 
     #[test]
