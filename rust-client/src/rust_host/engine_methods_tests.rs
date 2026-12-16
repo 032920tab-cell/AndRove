@@ -1378,6 +1378,35 @@ fn single_collider_separates_physics_from_avatar_queries() -> Result<()> {
 }
 
 #[test]
+fn avatar_neck_tracks_socket_containers_and_ignores_unrelated_folders() -> Result<()> {
+    let (lua, _ctx) = setup()?;
+    lua.load(r#"
+        for _, action in {"detach", "destroy", "move", "socket", "optional"} do
+            local m = game.Players:CreateHumanoidModelFromDescriptionAsync(
+                Instance.new("HumanoidDescription"), Enum.HumanoidRigType.R15)
+            m.Parent = workspace
+            local h, neck = m.Humanoid, m:FindFirstChild("Neck", true)
+            h.BreakJointsOnDeath = false
+            h.RequiresNeck = action ~= "optional"
+            local container = Instance.new("Folder", m.Head)
+            local inner = Instance.new("Folder", container)
+            neck.Attachment1.Parent = inner
+            local unrelated = Instance.new("Folder", m.Head)
+            Instance.new("Attachment", unrelated).Name = neck.Attachment1.Name
+            unrelated:Destroy()
+            local second = Instance.new("Folder", m.Head)
+            container.Parent = second
+            assert(h.Health > 0, "same head or unrelated attachment")
+            if action == "destroy" then container:Destroy()
+            elseif action == "move" then container.Parent = m.UpperTorso
+            elseif action == "socket" then neck.Attachment1:Destroy()
+            else container.Parent = nil end
+            assert((h.Health > 0) == (action == "optional"), action)
+        end
+    "#).exec()
+}
+
+#[test]
 fn avatar_requires_neck_follows_deep_sockets_and_shadowed_joints() -> Result<()> {
     let (lua, _ctx) = setup()?;
     lua.load(r#"

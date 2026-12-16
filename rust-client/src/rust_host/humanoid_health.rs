@@ -275,24 +275,32 @@ pub(super) fn neck_before(
             .filter(|j| w.nodes.name_matches(j, "Neck"))
             .find_map(|j| capture(&j).filter(|(_, humanoid)| humanoid == h))
     };
-    // A container can carry the joint out of the rig even though the
-    // endpoints stay put. Ignore containers outside a character.
-    if matches!(class, "Folder" | "Model") {
-        let h = world::live_attachment_path(&w, id).skip(1)
+    // A folder may carry either the joint itself or an endpoint socket.
+    // Follow the endpoint to the first part, as the joint graph does,
+    // even when non-attachment containers intervene.
+    let container = matches!(class, "Folder" | "Model");
+    let mut ancestors = world::live_attachment_path(&w, id).skip(1)
+        .take_while(|p| !matches!(w.nodes.live_class_name(p), Some("Workspace" | "WorldModel")));
+    let mut enclosing = None;
+    let part = if container || matches!(class, "Attachment" | "Bone") {
+        ancestors.find(|p| {
+            if container && enclosing.is_none() && w.nodes.live_class_name(p) == Some("Model") {
+                enclosing = w.first_child_of_class(p, "Humanoid");
+            }
+            world::is_a(ctx, p, "BasePart")
+        })
+    } else { Some(id) };
+    let endpoint = part.filter(|p| matches!(w.nodes.header_name(p).as_deref(),
+        Some("Head" | "Torso" | "UpperTorso")))
+        .and_then(|p| w.nodes.live_parent_str(p))
+        .and_then(|model| w.first_child_of_class(&model, "Humanoid").map(|h| (model, h)));
+    let Some((model, h)) = endpoint else {
+        if !container { return None; }
+        let h = enclosing.or_else(|| ancestors
             .filter(|p| w.nodes.live_class_name(p) == Some("Model"))
-            .find_map(|p| w.first_child_of_class(p, "Humanoid"))?;
+            .find_map(|p| w.first_child_of_class(p, "Humanoid")))?;
         return nested_neck(id, &h);
-    }
-    let part = world::live_attachment_path(&w, id)
-        .find(|p| !matches!(w.nodes.live_class_name(p), Some("Attachment" | "Bone")))?;
-    if !matches!(
-        w.nodes.header_name(part)?.as_ref(),
-        "Head" | "Torso" | "UpperTorso"
-    ) {
-        return None;
-    }
-    let model = w.nodes.live_parent_str(part)?;
-    let h = w.first_child_of_class(&model, "Humanoid")?;
+    };
     // A neck may live on either endpoint, or directly on the character.
     if let Some(neck) = w
         .first_child_named(&model, "Neck")
