@@ -11,6 +11,30 @@ fn actor_scaling_replays_absolute_commands_in_order() {
     let journal = actor_journal(&actor);
     assert_eq!(journal.len(), 3);
     assert!(journal.iter().all(|r| r["kind"] == "model_scale"));
+    let baseline = &journal[1]["baseline"];
+    let rows = baseline["rows"].as_object().unwrap();
+    // Reconstruct the old per-property payload for this first scale,
+    // where every entry shared the model's unchanged explicit pivot.
+    let mut legacy = rows.clone();
+    let mut origins = 0;
+    for row in legacy.values_mut() {
+        for (name, entry) in row.as_object_mut().unwrap() {
+            if matches!(name.as_str(), "CFrame" | "WorldPivot") {
+                origins += 1;
+                assert_eq!(entry["origin"].as_array().map(Vec::len), Some(3));
+            } else {
+                assert!(entry.get("origin").is_none());
+            }
+            assert!(entry.get("pivot").is_none());
+            entry.as_object_mut().unwrap().remove("origin");
+            entry["pivot"] = baseline["pivot"].clone();
+        }
+    }
+    assert!(origins >= 2);
+    let bytes = serde_json::to_vec(rows).unwrap().len();
+    let old_bytes = serde_json::to_vec(&legacy).unwrap().len();
+    println!("Scale rows: {old_bytes} -> {bytes} bytes");
+    assert!(bytes < old_bytes);
     let report = merge_actor_journal(&lua, &root, &actor, "worker", &journal).unwrap();
     assert!(report.conflicts.is_empty(), "{:?}", report.conflicts);
     assert_eq!(report.applied, 3);

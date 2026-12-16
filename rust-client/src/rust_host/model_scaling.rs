@@ -28,7 +28,10 @@ struct Entry {
     base: Json,
     last: Json,
     at_scale: f64,
-    pivot: Json,
+    // Only world translations depend on a pivot. Retain their original
+    // center across repeated scales, independent of getter roundoff.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    origin: Option<[f64; 3]>,
 }
 impl ScaleState {
     pub(crate) fn baseline(&self, id: &str) -> Json {
@@ -169,13 +172,17 @@ pub(crate) fn clone_scale_state(
         .retain(|id, _| world.nodes.get(id).is_some_and(|n| !n.destroyed));
     for (old, new) in ids {
         if let Some(cache) = world.scale_state.caches.get(old) {
-            let mut copy = (**cache).clone();
-            copy.bytes = Default::default();
-            copy.rows = cache
+            let rows = cache
                 .rows
                 .iter()
                 .filter_map(|(id, fields)| ids.get(id).map(|new| (new.clone(), fields.clone())))
                 .collect();
+            let copy = ScaleCache {
+                scale: cache.scale,
+                pivot: cache.pivot.clone(),
+                rows,
+                bytes: Default::default(),
+            };
             state.caches.insert(new.clone(), Arc::new(copy));
         }
     }
@@ -509,7 +516,7 @@ fn fields(ctx: &WorldRef, id: &str, root: &str) -> mlua::Result<Vec<Field>> {
     Ok(out)
 }
 
-fn scaled(base: &Json, field: &Field, ratio: f64, pivot: Frame) -> mlua::Result<Json> {
+fn scaled(base: &Json, field: &Field, ratio: f64, origin: Option<[f64; 3]>) -> mlua::Result<Json> {
     if !ratio.is_finite() || ratio <= 0. {
         return Err(err("scaled ratio must be positive and finite"));
     }
@@ -547,13 +554,12 @@ fn scaled(base: &Json, field: &Field, ratio: f64, pivot: Frame) -> mlua::Result<
             if ratio == 1. {
                 return Ok(base.clone());
             }
-            cf.p = std::array::from_fn(|i| {
-                if field.shape == LocalFrame {
-                    cf.p[i] * ratio
-                } else {
-                    pivot.p[i] + (cf.p[i] - pivot.p[i]) * ratio
-                }
-            });
+            cf.p = if field.shape == LocalFrame {
+                cf.p.map(|v| v * ratio)
+            } else {
+                let p = origin.ok_or_else(|| err("missing world scale origin"))?;
+                std::array::from_fn(|i| p[i] + (cf.p[i] - p[i]) * ratio)
+            };
             Frame::from_cf(&cf.value())?;
             Ok(cf.json())
         }
@@ -702,7 +708,7 @@ fn apply(
                     base: value.clone(),
                     last: value.clone(),
                     at_scale: current,
-                    pivot: pivot.json(),
+                    origin: (field.shape == Shape::WorldFrame).then_some(pivot.p),
                 });
             if !entry.at_scale.is_finite() || entry.at_scale <= 0. {
                 return Err(err("invalid scale baseline"));
@@ -711,7 +717,7 @@ fn apply(
                 &entry.base,
                 &field,
                 (target / entry.at_scale).powf(field.exponent),
-                Frame::decode(&entry.pivot)?,
+                entry.origin,
             )?;
             if field.name == "Size"
                 && world::is_a(ctx, id, "BasePart")
