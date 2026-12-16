@@ -420,6 +420,7 @@ fn solve(
     let mut supported = vec![false;members.len()];
     let mut drag = vec![[0.;3];members.len()];
     let mut pressure = vec![0.;members.len()];
+    let duration = dt;
     while dt > 1e-12 {
         let h = dt.min(1. / 240.);
         old.fill([0.; 3]);
@@ -524,12 +525,15 @@ fn solve(
         for _ in 0..32 {
             use crate::rust_host::frame_phases::local_physics::{owned_pair_hit,owned_pair_impulse,PairImpulse};
             if remaining<=1e-12 { break; }
+            // References are sampled at the start of the whole frame. All
+            // predictions and replays of this slice share the same clock.
+            let start_time = (duration-dt)+(h-remaining);
             predicted.clear();
             for (index,m) in members.iter_mut().enumerate() {
                 *failed = index;
                 let Solved { frame,path,loads } = &mut m.solved;
                 predicted.push((path.len(),step_in_scene(scene,view,&m.id,&m.root,frame,m.size,
-                    remaining,m.gravity,loads,path,!loads.peers.is_empty() || !scene.listeners.is_empty())?));
+                    remaining,m.gravity,loads,path,!loads.peers.is_empty() || !scene.listeners.is_empty(),start_time)?));
             }
             resting_support(members,&pairs,&predicted,&mut supported);
             stack_drag(members,&pairs,&predicted,&supported,remaining,&mut drag,&mut pressure);
@@ -546,7 +550,7 @@ fn solve(
                 loads.stack_pressure = pressure[i];
                 let acceleration = loads.acceleration;
                 loads.acceleration = std::array::from_fn(|k| acceleration[k]+drag[i][k]);
-                *end = step_in_scene(scene,view,&m.id,&m.root,frame,m.size,remaining,gravity,loads,path,true)?;
+                *end = step_in_scene(scene,view,&m.id,&m.root,frame,m.size,remaining,gravity,loads,path,true,start_time)?;
                 loads.stack_pressure = 0.;
                 loads.acceleration = acceleration;
             }
@@ -577,7 +581,7 @@ fn solve(
                         let acceleration = loads.acceleration;
                         loads.acceleration = std::array::from_fn(|k| acceleration[k]+drag[index][k]);
                         *frame = step_in_scene(scene,view,&m.id,&m.root,frame,m.size,elapsed,
-                            gravity,loads,path,!scene.listeners.is_empty())?;
+                            gravity,loads,path,!scene.listeners.is_empty(),start_time)?;
                         loads.stack_pressure = 0.;
                         loads.acceleration = acceleration;
                     }

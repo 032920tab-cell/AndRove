@@ -470,7 +470,7 @@ pub(crate) fn step_traced(
     step_interval(frame,size,dt,gravity,loads,surfaces,trace,0.)
 }
 
-fn step_interval(frame:&PartFrame, size:[f64;3], dt:f64, gravity:f64, loads:&Loads,
+pub(crate) fn step_interval(frame:&PartFrame, size:[f64;3], dt:f64, gravity:f64, loads:&Loads,
     surfaces:&[OrientedSurface], trace:&mut impl FnMut(&PartFrame,[f64;3],f64), start_time:f64,
 ) -> Result<PartFrame, &'static str> {
     if !dt.is_finite() || dt <= 0. || dt > 0.25 || !gravity.is_finite() || gravity < 0. {
@@ -527,7 +527,7 @@ fn step_interval(frame:&PartFrame, size:[f64;3], dt:f64, gravity:f64, loads:&Loa
             let torque_accel = loads.moments_at(&result.rotation,start_time+dt-remaining,h,&mut external);
             corrections.clear();
             for drive in &loads.orientations {
-                if let Some(c) = drive.prepare(result.position,&result.rotation,h,dt-remaining,loads.inverse_moments) {
+                if let Some(c) = drive.prepare(result.position,&result.rotation,h,start_time+dt-remaining,loads.inverse_moments) {
                     corrections.push(c);
                 }
             }

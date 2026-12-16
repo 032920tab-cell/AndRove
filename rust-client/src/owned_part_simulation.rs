@@ -17,7 +17,7 @@ mod reactions;
 // enter it. Never publish touches from a discarded trajectory.
 fn step_in_scene(scene: &Scene, view: &WorldView, id: &str, root: &str,
     frame: &PartFrame, size: [f64;3], dt: f64, gravity: f64, loads: &mut dynamics::Loads,
-    path: &mut reactions::Path, trace: bool) -> Result<PartFrame,&'static str> {
+    path: &mut reactions::Path, trace: bool, start_time:f64) -> Result<PartFrame,&'static str> {
     let (mut low,mut high) = dynamics::motion_bounds(frame.position,frame.linear,dt,gravity,loads);
     let mut geometry = scene.geometry_in(view,id,root,size,(low,high),&loads.peers)?;
     let start_len = path.len();
@@ -38,7 +38,7 @@ fn step_in_scene(scene: &Scene, view: &WorldView, id: &str, root: &str,
             }
         }
         let (mut min,mut max) = (low,high);
-        let result = dynamics::step_traced(frame,size,dt,gravity,loads,&geometry,&mut |start,end,duration| {
+        let result = dynamics::step_interval(frame,size,dt,gravity,loads,&geometry,&mut |start,end,duration| {
             if !geometry.is_empty() {
                 for i in 0..3 {
                     min[i] = min[i].min(start.position[i]).min(end[i]);
@@ -48,7 +48,7 @@ fn step_in_scene(scene: &Scene, view: &WorldView, id: &str, root: &str,
             if trace && (!loads.peers.is_empty() || start.position != end || start.angular != [0.;3]) {
                 path.push((start.clone(),end,duration));
             }
-        })?;
+        },start_time)?;
         if geometry.is_empty() || (0..3).all(|i|
             min[i].min(result.position[i]) >= low[i]-padding &&
             max[i].max(result.position[i]) <= high[i]+padding) {
@@ -722,7 +722,7 @@ impl Simulation {
                 let filter = self.scene.touch_filter(view, &root, &id);
                 let trace = filter.is_some() && !self.scene.listeners.is_empty();
                 let frame = step_in_scene(&self.scene,view,&id,&root,&body.frame,size,dt,gravity,
-                    &mut loads,&mut path,trace)?;
+                    &mut loads,&mut path,trace,0.)?;
                 for (start,end,_) in &path {
                     for i in 0..3 {
                         low[i] = low[i].min(start.position[i]).min(end[i]);
@@ -1433,6 +1433,49 @@ mod scene_cache_tests {
                     assert!((step.parts[1].angular[2]-arm*impulse*0.375).abs()<1e-7);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn owned_pair_substeps_keep_moving_reference_time() {
+        let parents = HashMap::from([("Part".into(),"BasePart".into()),
+            ("LineForce".into(),"Constraint".into()),("AlignPosition".into(),"Constraint".into()),
+            ("AlignOrientation".into(),"Constraint".into())]);
+        for coupled in [false,true] {
+            let store = created(json!([
+                {"id":"ws","class_name":"Workspace","properties":{"Gravity":0.}},
+                {"id":"1:1","class_name":"Part","parent":"ws","received_creation_complete":true,
+                    "properties":{"Mass":2.,"Size":{"$vector3":[2,2,2]},"NetworkOwnerV3":9,"CanCollide":false}},
+                {"id":"1:2","class_name":"Part","parent":"ws","received_creation_complete":true,
+                    "properties":{"Mass":4.,"Size":{"$vector3":[2,2,2]},"NetworkOwnerV3":9,"CanCollide":false}},
+                {"id":"base","class_name":"Part","parent":"ws","properties":{"Anchored":true,
+                    "AssemblyLinearVelocity":{"$vector3":[12,0,0]},"AssemblyAngularVelocity":{"$vector3":[0,0,3]},
+                    "CFrame":{"position":[0,0,0],"rotation_id":2}}},
+                {"id":"a","class_name":"Attachment","parent":"1:1","received_creation_complete":true,"properties":{}},
+                {"id":"b","class_name":"Attachment","parent":"1:2","received_creation_complete":true,"properties":{}},
+                {"id":"c","class_name":"Attachment","parent":"base","received_creation_complete":true,"properties":{}},
+                {"id":"line","class_name":"LineForce","parent":"ws","received_creation_complete":true,
+                    "properties":{"Attachment0":{"$ref":"a"},"Attachment1":{"$ref":"b"},"Enabled":coupled,
+                        "Magnitude":0.,"ReactionForceEnabled":true}},
+                {"id":"pull","class_name":"AlignPosition","parent":"ws","received_creation_complete":true,
+                    "properties":{"Attachment0":{"$ref":"a"},"Attachment1":{"$ref":"c"},"RigidityEnabled":true}},
+                {"id":"turn","class_name":"AlignOrientation","parent":"ws","received_creation_complete":true,
+                    "properties":{"Attachment0":{"$ref":"a"},"Attachment1":{"$ref":"c"},"RigidityEnabled":true}}
+            ]));
+            let view = store.view();
+            let mut owner = OwnedPartPoses::default();
+            for (id,x) in [("1:1",0.),("1:2",9.)] {
+                owner.observe(&[json!({"kind":"OwnedPartCFrame","instance_id":id,"received_sequence":10,
+                    "created_sequence":view.read_only_node(id).unwrap().created_sequence(),"received_owner":9,
+                    "cframe":{"$cframe":{"position":[x,0,0],"rotation":[1,0,0,0,1,0,0,0,1]}}})]);
+            }
+            owner.advance(&view,&parents,9,true,0.);
+            let step = owner.advance(&view,&parents,9,true,1./60.);
+            assert_eq!(step.parts.len(),2,"{}",owner.report());
+            let p = &step.parts[0];
+            assert!((p.position[0]-0.2).abs()<1e-7,"coupled={coupled} {p:?}");
+            assert!((p.rotation[3]-0.05_f64.sin()).abs()<1e-7,"coupled={coupled} {p:?}");
+            assert!((p.linear[0]-12.).abs()<1e-7 && (p.angular[2]-3.).abs()<1e-7,"{p:?}");
         }
     }
 
@@ -2890,7 +2933,7 @@ mod scene_cache_tests {
                 let frame = PartFrame { id:1,position:[-4.*dir,y,z],rotation:rove_client_core::physics::IDENTITY_ROTATION,
                     linear:[480.*dir,0.,0.],angular:[spin,0.,0.] };
                 step_in_scene(&scene,&view,"box","ws",&frame,[0.2;3],1./60.,0.,
-                    &mut dynamics::Loads::default(),&mut Vec::new(),false).unwrap()
+                    &mut dynamics::Loads::default(),&mut Vec::new(),false,0.).unwrap()
             };
             for spin in [0.,3.] {
                 let clear = run(corner[0],corner[1],spin,1.);
@@ -2904,7 +2947,7 @@ mod scene_cache_tests {
                 let frame = PartFrame { id:1,position:[0.,c,-c],rotation:[1.,0.,0.,0.,c,c,0.,-c,c],
                     linear:[0.,-120.*c,120.*c],angular:[0.;3] };
                 let out = step_in_scene(&scene,&view,"box","ws",&frame,[0.2;3],1./60.,0.,
-                    &mut dynamics::Loads::default(),&mut Vec::new(),false).unwrap();
+                    &mut dynamics::Loads::default(),&mut Vec::new(),false,0.).unwrap();
                 assert!((out.linear[1]-120.*c).abs()<1e-5 && (out.linear[2]+120.*c).abs()<1e-5,"{out:?}");
             }
         }
@@ -2942,7 +2985,7 @@ mod scene_cache_tests {
         // The linked solver appends each substep to the same path. A retry
         // must preserve earlier entries but discard the run through the wall.
         let mut path = vec![(start.clone(),start.position,0.)];
-        step_in_scene(&scene,&view,"1:1","ws",&start,[2.;3],0.25,200.,&mut loads,&mut path,true).unwrap();
+        step_in_scene(&scene,&view,"1:1","ws",&start,[2.;3],0.25,200.,&mut loads,&mut path,true,0.).unwrap();
         assert_eq!(path[0].2,0.);
         assert!(path.len()>1);
         assert!(path.iter().all(|(p,end,_)| p.position[0]<=4.50001 && end[0]<=4.50001));
