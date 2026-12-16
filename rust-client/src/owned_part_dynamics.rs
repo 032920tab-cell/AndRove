@@ -432,7 +432,24 @@ pub(crate) fn step_traced(
     }
     let (half, basis) = box_basis(size, frame.rotation)?;
     let mut linear_scratch = Vec::new();
-    if (!loads.belts.is_empty() && surfaces.len() > 1)
+    let split = surfaces.len()>1 && (!loads.belts.is_empty()
+        || loads.contacts.windows(2).any(|pair| pair[0]!=pair[1])
+        || surfaces.iter().filter(|s| {
+            // A pair of partial supports can span the center even when
+            // neither tile covers it. Cull distant tiles before casting.
+            let radius = 0.5*dot(size,size).sqrt() + dt*dot(frame.linear,frame.linear).sqrt()
+                + 0.5*dt*dt*(gravity+dot(loads.acceleration,loads.acceleration).sqrt());
+            let b = s.bounds;
+            let relative: [f64;3] = std::array::from_fn(|i| frame.position[i]-b.center[i]);
+            let mut outside = 0;
+            for j in 0..3 {
+                let distance = (0..3).map(|i| relative[i]*b.rotation[3*i+j]).sum::<f64>().abs()-b.half_size[j];
+                if distance > radius { return false; }
+                if distance > 1e-6 { outside += 1; }
+            }
+            outside >= 2
+        }).nth(1).is_some());
+    if split
         || frame.angular != [0.; 3] || loads.local_angular != [0.; 3] || loads.angular.is_some()
         || !loads.world_moments.is_empty() || !loads.orientations.is_empty() || !loads.positions.is_empty() {
         let mut result = frame.clone();
@@ -999,6 +1016,39 @@ mod tests {
             // normal speed while friction suppresses tangential slip.
             assert!((out.linear[0]-sign*out.angular[2]+8.).abs()<1e-6,"{out:?}");
             assert!((out.linear[1]+out.angular[2]).abs()<1e-6,"{out:?}");
+        }
+    }
+
+    #[test]
+    fn split_stationary_tiles_share_impacts_and_support_across_a_gap() {
+        let rotation = rove_client_core::physics::IDENTITY_ROTATION;
+        for order in [-1.,1.] {
+            for gap in [0.,0.5] {
+                let sides = [order,-order];
+                let floors = sides.map(|s| OrientedSurface {
+                    node_id:format!("tile{s}"),
+                    bounds:OrientedBox::new([(10.+gap)*s,-1.,0.],[10.,1.,20.],rotation).unwrap(),
+                });
+                let loads = Loads { contacts:sides.map(|s| if s>0. {(1.,1.)} else {(0.,0.)}).to_vec(),
+                    ..Default::default() };
+                for x in [-0.25,0.,0.25] {
+                    let mut frame = PartFrame { id:1,position:[x,3.,0.],rotation,
+                        linear:[0.,-240.,0.],angular:[0.;3] };
+                    let hit = step_traced(&frame,[4.,2.,4.],1./60.,0.,&loads,&floors,&mut |_,_,_| {}).unwrap();
+                    let share = (2.+x-gap)/(4.-2.*gap);
+                    assert!((hit.linear[1]-240.*share).abs()<1e-5,"{x} {gap} {hit:?}");
+                    if gap > 0. {
+                        let uniform = Loads { contacts:vec![(0.,0.5);2], ..Default::default() };
+                        let out = step_traced(&frame,[4.,2.,4.],1./60.,0.,&uniform,&floors,&mut |_,_,_| {}).unwrap();
+                        assert!((out.linear[1]-120.).abs()<1e-6 && dot(out.angular,out.angular)<1e-10,"{out:?}");
+                    }
+                    frame.position[1] = 1.;
+                    frame.linear = [0.,0.,10.];
+                    let out = step_traced(&frame,[4.,2.,4.],1./240.,120.,&loads,&floors,&mut |_,_,_| {}).unwrap();
+                    assert!((out.linear[2]-(10.-0.5*share)).abs()<1e-6,"{out:?}");
+                    assert!(out.angular[1]>0. && out.linear[1].abs()<1e-7,"{out:?}");
+                }
+            }
         }
     }
 

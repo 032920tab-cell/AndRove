@@ -714,6 +714,20 @@ pub(crate) fn owned_box_impact(
     true
 }
 
+// A gap below the center is stable if the clipped support polygon
+// surrounds its projection. Work in the plane of the contact, not XZ.
+fn spans_center(part: &Solid, n: [f64;3], tiles: impl Iterator<Item=Solid>) -> bool {
+    let seed = if n[0].abs()<0.8 { [1.,0.,0.] } else { [0.,0.,1.] };
+    let z = normalize3(cross3(seed,n));
+    let x = cross3(n,z);
+    let mut points = Vec::new();
+    for tile in tiles {
+        poly::face_points(part.position,n,part,&tile,|r| points.push([dot3(r,x),0.,dot3(r,z)]));
+    }
+    let hull = round::convex_boundary(points);
+    hull.len() >= 4 && hull.windows(2).all(|p| cross3(p[0],p[1])[1] <= 1e-10)
+}
+
 /// Advance an isolated box up to its first static contact. Unit mass is
 /// sufficient: the inverse mass cancels from the normal impulse.
 pub(crate) fn owned_box_flight(
@@ -755,10 +769,14 @@ pub(crate) fn owned_box_flight(
         patches.push((index,face,foot,axis,centered));
     }
     for &(index,face,foot,axis,centered) in &patches {
-        if !centered || resting.contains(&index) { continue; }
+        if resting.contains(&index) { continue; }
         let n = face.normal;
         let same_plane = || patches.iter().filter(|(_,f,_,_,_)|
             dot3(f.normal,n) > 1.-1e-8 && dot3(sub3(f.point,face.point),n).abs()<1e-6);
+        if !centered {
+            if same_plane().any(|p| p.4) || same_plane().count()<2 { continue; }
+            if !spans_center(&part,n,same_plane().map(|p| obstacle(surfaces[p.0].bounds))) { continue; }
+        }
         let area: f64 = same_plane().map(|(_,f,_,_,_)| f.area).sum();
         let load = dot3(acceleration, n);
         if load < 0. { acceleration = sub3(acceleration, scale3(n, load)); }
@@ -867,7 +885,7 @@ pub(crate) fn owned_box_flight(
                     area += patch.area;
                     hits.push((i,patch));
                 }
-                if centered && hits.len()>1 {
+                if hits.len()>1 && (centered || spans_center(&pose,n,hits.iter().map(|p| obstacle(surfaces[p.0].bounds)))) {
                     let mut dv = [0.;3];
                     let mut yaw = 0.;
                     for (i,patch) in hits {

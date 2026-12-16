@@ -1976,7 +1976,7 @@ fn support_hull(
     convex_boundary(points)
 }
 
-fn convex_boundary(mut points: Vec<[f64; 3]>) -> Vec<[f64; 3]> {
+pub(super) fn convex_boundary(mut points: Vec<[f64; 3]>) -> Vec<[f64; 3]> {
     points.sort_unstable_by(|a,b| a[0].total_cmp(&b[0]).then(a[2].total_cmp(&b[2])));
     points.dedup();
     let mut hull = Vec::with_capacity(points.len() + 1);
