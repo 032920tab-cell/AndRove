@@ -449,7 +449,7 @@ pub(crate) fn step_traced(
             }
             outside >= 2
         }).nth(1).is_some());
-    if split
+    if split || loads.belts.iter().any(|b| b.angular != [0.;3])
         || frame.angular != [0.; 3] || loads.local_angular != [0.; 3] || loads.angular.is_some()
         || !loads.world_moments.is_empty() || !loads.orientations.is_empty() || !loads.positions.is_empty() {
         let mut result = frame.clone();
@@ -1016,6 +1016,40 @@ mod tests {
             // normal speed while friction suppresses tangential slip.
             assert!((out.linear[0]-sign*out.angular[2]+8.).abs()<1e-6,"{out:?}");
             assert!((out.linear[1]+out.angular[2]).abs()<1e-6,"{out:?}");
+        }
+    }
+
+    #[test]
+    fn owned_bouncing_box_loses_twist_on_impact() {
+        let rotation = rove_client_core::physics::IDENTITY_ROTATION;
+        let floor = OrientedSurface { node_id:"floor".into(),
+            bounds:OrientedBox::new([0.,-1.,0.],[20.,1.,20.],rotation).unwrap() };
+        let loads = Loads { contacts:vec![(0.5,0.5)], ..Default::default() };
+        for speed in [0.,3.,6.,10.] {
+            let frame = PartFrame { id:1,position:[0.,1.01,0.],rotation,linear:[speed,-8.,0.],angular:[0.,10.,0.] };
+            let out = step_traced(&frame,[2.;3],1./240.,0.,&loads,std::slice::from_ref(&floor),&mut |_,_,_| {}).unwrap();
+            let drag = speed.min(6.);
+            let expected = 10.-(36.-drag*drag).sqrt()*2./std::f64::consts::PI.sqrt();
+            assert!((out.angular[1]-expected).abs()<1e-5,"{expected} {out:?}");
+            assert!((out.linear[0]-speed+drag).abs()<1e-6 && (out.linear[1]-4.).abs()<1e-6,"{out:?}");
+        }
+    }
+
+    #[test]
+    fn owned_twist_shares_traction_with_sliding_and_stops_at_surface_speed() {
+        let rotation = rove_client_core::physics::IDENTITY_ROTATION;
+        let floor = OrientedSurface { node_id:"floor".into(),
+            bounds:OrientedBox::new([0.,-1.,0.],[20.,1.,20.],rotation).unwrap() };
+        for (yaw,target,speed) in [(0.,20.,0.),(0.,20.,0.15),(0.,20.,1.),(4.,0.,0.),(-0.1,0.,0.),(0.,-0.1,0.)] {
+            let frame = PartFrame { id:1,position:[0.,1.,0.],rotation,linear:[0.;3],angular:[0.,yaw,0.] };
+            let belt = Belt { index:0, center:floor.bounds.center, linear:[speed,0.,0.], angular:[0.,target,0.] };
+            let loads = Loads { belts:vec![belt], contacts:vec![(0.5,0.)], ..Default::default() };
+            let out = step_traced(&frame,[2.;3],1./240.,120.,&loads,std::slice::from_ref(&floor),&mut |_,_,_| {}).unwrap();
+            let drag = speed.min(0.25);
+            let cap = (0.25*0.25-drag*drag).sqrt()*2./std::f64::consts::PI.sqrt();
+            let expected = yaw+(target-yaw).clamp(-cap,cap);
+            assert!((out.angular[1]-expected).abs()<1e-7,"{expected} {out:?}");
+            assert!((out.linear[0]-drag).abs()<1e-7);
         }
     }
 

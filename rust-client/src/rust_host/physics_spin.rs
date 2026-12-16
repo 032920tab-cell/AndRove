@@ -728,6 +728,28 @@ fn spans_center(part: &Solid, n: [f64;3], tiles: impl Iterator<Item=Solid>) -> b
     hull.len() >= 4 && hull.windows(2).all(|p| cross3(p[0],p[1])[1] <= 1e-10)
 }
 
+#[derive(Default)]
+struct OwnedTwist {
+    cap: f64,
+    weighted_speed: f64,
+}
+
+impl OwnedTwist {
+    fn add(&mut self, loads: &crate::owned_part_dynamics::Loads, index: usize, n: [f64;3],
+        area: f64, budget: f64, drag: f64, moment: f64) {
+        if drag >= budget*(1.-1e-12) { return; }
+        let cap = round::twist_limit(area,budget,drag)/moment;
+        let speed = loads.belts.iter().find(|b| b.index==index).map_or(0.,|b| dot3(b.angular,n));
+        self.cap += cap;
+        self.weighted_speed += cap*speed;
+    }
+
+    fn correction(&self, speed: f64, dt: f64) -> f64 {
+        if self.cap <= 0. { return 0.; }
+        ((self.weighted_speed/self.cap-speed)/dt).clamp(-self.cap,self.cap)
+    }
+}
+
 /// Advance an isolated box up to its first static contact. Unit mass is
 /// sufficient: the inverse mass cancels from the normal impulse.
 pub(crate) fn owned_box_flight(
@@ -781,6 +803,7 @@ pub(crate) fn owned_box_flight(
         let load = dot3(acceleration, n);
         if load < 0. { acceleration = sub3(acceleration, scale3(n, load)); }
         let free = acceleration;
+        let mut twist = OwnedTwist::default();
         for &(index,patch,_,_,_) in same_plane() {
             resting.push(index);
             let mu = loads.contacts.get(index).map_or(0., |pair| pair.0);
@@ -796,7 +819,14 @@ pub(crate) fn owned_box_flight(
             let force = scale3(sub3(driven,free),patch.area/area);
             acceleration = add3(acceleration,force);
             traction = add3(traction,scale3(n,dot3(cross3(arm,force),n)/moments[axis]));
+            // A flat patch can transmit a couple even at zero center slip.
+            // Charge translation first, then use the remaining friction
+            // ellipse for twist, sharing one angular speed across tiles.
+            let budget = -mu*load*patch.area/area;
+            twist.add(loads,index,n,patch.area,budget,len3(force),moments[axis]);
         }
+        let free_spin = dot3(add3(frame.angular,scale3(add3(kick,traction),dt)),n);
+        traction = add3(traction,scale3(n,twist.correction(free_spin,dt)));
     }
     let mid = add3(mid,scale3(traction,0.5*dt));
     let body = Flight {
@@ -868,7 +898,7 @@ pub(crate) fn owned_box_flight(
         // other half into the floor, producing repeated zero-time casts.
         // Rebuild the entire footprint at the common time of impact.
         let speed = -dot3(frame.linear,n);
-        if surfaces.len()>1 && speed>0. && len3(cross3(spin,n))<1e-8 {
+        if speed>0. && len3(cross3(spin,n))<1e-8 {
             let local = mul_mat_vec(&transpose_mat(&frame.rotation),n);
             if let Some(axis) = local.iter().position(|v| v.abs()>=1.-1e-10) {
                 let foot = sub3(frame.position,scale3(n,size[axis]*0.5));
@@ -885,21 +915,26 @@ pub(crate) fn owned_box_flight(
                     area += patch.area;
                     hits.push((i,patch));
                 }
-                if hits.len()>1 && (centered || spans_center(&pose,n,hits.iter().map(|p| obstacle(surfaces[p.0].bounds)))) {
+                if !hits.is_empty() && (centered || (hits.len()>1 && spans_center(&pose,n,hits.iter().map(|p| obstacle(surfaces[p.0].bounds))))) {
                     let mut dv = [0.;3];
                     let mut yaw = 0.;
+                    let mut twist = OwnedTwist::default();
                     for (i,patch) in hits {
-                        let arm = sub3(patch.point,foot);
+                        let point = if patch.area == area { foot } else { patch.point };
+                        let arm = sub3(point,foot);
                         let (mu,e) = loads.contacts.get(i).copied().unwrap_or_default();
                         let normal = speed*(1.+super::contact_restitution(speed,e));
-                        let relative = sub3(add3(frame.linear,cross3(spin,arm)),loads.belt(i,patch.point,n));
+                        let relative = sub3(add3(frame.linear,cross3(spin,arm)),loads.belt(i,point,n));
                         let slide = add3(relative,scale3(n,speed));
                         let drag = scale3(slide,-(normal*mu/len3(slide).max(1e-12)).min(1.));
                         let impulse = scale3(add3(scale3(n,normal),drag),patch.area/area);
+                        let share = patch.area/area;
+                        twist.add(loads,i,n,patch.area,normal*mu*share,len3(drag)*share,moments[axis]);
                         dv = add3(dv,impulse);
                         yaw += dot3(cross3(arm,impulse),n)/moments[axis];
                     }
                     frame.linear = add3(frame.linear,dv);
+                    yaw += twist.correction(dot3(spin,n)+yaw,1.);
                     frame.angular = add3(spin,scale3(n,yaw));
                     return Ok(elapsed);
                 }
