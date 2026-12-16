@@ -132,7 +132,7 @@ fn inactive_link(view:&WorldView,joint:&str,parts:&[Option<Arc<str>>;2],legacy:b
 }
 
 fn assembly_link(class:&str, parents:&HashMap<String,String>) -> bool {
-    class == "WeldConstraint" || is_a(class,"JointInstance",parents)
+    matches!(class,"WeldConstraint"|"AnimationConstraint") || is_a(class,"JointInstance",parents)
         || (is_a(class,"Constraint",parents) && (class=="HingeConstraint" || !crate::owned_part_scene::two_end_drive(class)) && !matches!(class,
             "VectorForce" | "Torque" | "AngularVelocity" | "LinearVelocity" |
             "AlignOrientation" | "AlignPosition" | "NoCollisionConstraint"))
@@ -164,6 +164,7 @@ impl OwnedPartPoses {
                     matches!(a["kind"].as_str(), Some("create" | "remove"))
                         || [
                             "Character",
+                            "IsKinematic",
                             "Part0",
                             "Part1",
                             "Part0Internal",
@@ -219,6 +220,9 @@ impl OwnedPartPoses {
                 }
             }
             if !assembly_link(node.class_name(),parents) || node.property_bool("Enabled")==Some(false) {
+                return;
+            }
+            if node.class_name()=="AnimationConstraint" && !crate::owned_part_scene::kinematic(view,node.id()) {
                 return;
             }
             // Keep incomplete replicated hinges guarded until both endpoints

@@ -306,6 +306,7 @@ fn rigid_links_follow_container_membership_and_ignore_self_connections() {
         ("Weld","Part0","Part1","1:7","1:8"),
         ("WeldConstraint","Part0Internal","Part1Internal","1:7","1:8"),
         ("RigidConstraint","Attachment0","Attachment1","a","b"),
+        ("AnimationConstraint","Attachment0","Attachment1","a","b"),
     ] {
         let mut store = world();
         store.apply_delta(&json!({"version":1,"delta":true,"sequence":16,"actions":[
@@ -341,6 +342,20 @@ fn rigid_links_follow_container_membership_and_ignore_self_connections() {
             model.ensure_topology(&store.view(),&schema);
             for part in ["1:7","1:8"] {
                 assert_eq!(model.topology.borrow().connected.contains(part),active,"{class} {part} {seq}");
+            }
+        }
+        if class=="AnimationConstraint" {
+            for (seq,rigid) in [(23,false),(24,true),(25,false)] {
+                let delta = json!({"version":1,"delta":true,"sequence":seq,"actions":[
+                    {"kind":"set","sequence":seq,"id":"joint","fields":{"IsKinematic":rigid}}
+                ]});
+                store.apply_delta(&delta).unwrap();
+                model.observe_replication(&SessionRecord {
+                    packet_kind:131,world_sequence:seq,world_delta:delta.into(),events:vec![],
+                    pings:vec![],tags:vec![],regions:vec![],metadata:vec![],property_changes:vec![],
+                });
+                model.ensure_topology(&store.view(),&schema);
+                assert_eq!(model.topology.borrow().connected.len(),if rigid {2} else {0});
             }
         }
     }

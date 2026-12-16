@@ -25,6 +25,7 @@ mod physics_angular;
 pub(crate) use physics_angular::{AngularDrive, AngularTarget};
 #[path = "physics_animation.rs"]
 mod animation;
+pub(crate) use animation::Spring as AnimationSpring;
 #[path = "physics_position.rs"]
 mod position;
 #[path = "physics_loads.rs"]

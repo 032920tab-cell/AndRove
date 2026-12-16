@@ -13,6 +13,8 @@ pub(crate) enum DistanceDrive {
 
 #[derive(Debug)]
 pub(crate) enum JointStops {
+    AnimationLinear(AnimationSpring),
+    AnimationAngular { axes:[f64;9],other_axes:[f64;9],spring:AnimationSpring },
     Rail { axes:[f64;9], other_axes:[f64;9], reversed:bool, rail:Rail },
     Hinge { axes:[f64;9], other_axes:[f64;9], reversed:bool, drive:HingeSpin },
     Torsion { axes:[f64;9], other_axes:[f64;9], spring:TorsionSpring },
@@ -40,11 +42,12 @@ pub(crate) struct OwnedPosition {
 
 impl OwnedPosition {
     pub(crate) fn torque_only(&self) -> bool {
-        matches!(self.stops.as_deref(),Some(JointStops::Torsion {..}))
+        matches!(self.stops.as_deref(),Some(JointStops::Torsion {..}|JointStops::AnimationAngular {..}))
     }
 
     pub(crate) fn has_stops(&self) -> bool {
-        self.stops.is_some() || matches!(self.distance,Some(DistanceDrive::Plane {..}))
+        !matches!(self.stops.as_deref(),None|Some(JointStops::AnimationLinear(_)|JointStops::AnimationAngular {..}))
+            || matches!(self.distance,Some(DistanceDrive::Plane {..}))
     }
 
     fn span(&self) -> Option<(f64,f64)> {
@@ -262,7 +265,7 @@ impl OwnedPosition {
             return Ok(([0.;3],[0.;3],[0.;3]));
         }
         let rot = &pose.rotation;
-        if let Some(&JointStops::Torsion {axes,other_axes,spring}) = self.stops.as_deref() {
+        if self.torque_only() {
             let (br,w,inv) = if let Some((b,_,inv)) = other {
                 (b.rotation,b.angular,inv)
             } else if let Some((_,w)) = self.pivot {
@@ -275,7 +278,19 @@ impl OwnedPosition {
             };
             let response = |j|add3(spin(rot,inverse,j),spin(&br,inv,j));
             let free = add3(sub3(w,pose.angular),response(old));
-            let torque = spring.impulse(mul_mat(rot,&axes),mul_mat(&br,&other_axes),free,h,response);
+            let torque = match self.stops.as_deref() {
+                Some(&JointStops::Torsion {axes,other_axes,spring}) =>
+                    spring.impulse(mul_mat(rot,&axes),mul_mat(&br,&other_axes),free,h,response),
+                Some(&JointStops::AnimationAngular {axes,other_axes,spring}) => {
+                    let error = slider::rotation_error(&mul_mat(rot,&axes),&mul_mat(&br,&other_axes))
+                        .map_or([0.;3],|(axis,angle)|scale3(axis,angle));
+                    let delta = spring.delta(error,scale3(free,-1.),h);
+                    let unit = [[1.,0.,0.],[0.,1.,0.],[0.,0.,1.]];
+                    cap(geometry::assembly_inertia::solve(unit.map(response),delta)
+                        .map_err(|_|"animation_inertia_invalid")?,spring.limit*h)
+                }
+                _ => unreachable!(),
+            };
             let change = scale3(sub3(torque,old),relax);
             return Ok((add3(old,change),spin(rot,inverse,change),spin(&br,inv,change)));
         }
@@ -315,7 +330,13 @@ impl OwnedPosition {
         let response = |impulse| add3(scale3(impulse,inv_mass),
             add3(cross3(spin(impulse),arm),cross3(spin_b(impulse),arm_b)));
         let unit = [[1.,0.,0.],[0.,1.,0.],[0.,0.,1.]];
-        let next = if let Some(DistanceDrive::Line {magnitude,inverse_cap}) = self.distance {
+        let next = if let Some(JointStops::AnimationLinear(spring)) = self.stops.as_deref() {
+            let free = sub3(sub3(current,support),response(old));
+            let delta = spring.delta(sub3(goal,point),free,h);
+            let impulse = geometry::assembly_inertia::solve(unit.map(response),delta)
+                .map_err(|_|"animation_response_invalid")?;
+            add3(old,scale3(sub3(cap(impulse,spring.limit*h),old),relax))
+        } else if let Some(DistanceDrive::Line {magnitude,inverse_cap}) = self.distance {
             // A prescribed force, not a positional correction. Accumulate
             // only one substep's impulse across all solver iterations.
             let impulse = physics_line::Line::impulse(sub3(goal,point),magnitude,inverse_cap,h)

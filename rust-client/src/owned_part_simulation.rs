@@ -981,6 +981,32 @@ mod scene_cache_tests {
     use rove_client_core::world::WorldStore;
 
     #[test]
+    fn owned_animation_transform_drives_both_axes_in_either_order() {
+        let parents = HashMap::from([("Part".into(),"BasePart".into()),
+            ("AnimationConstraint".into(),"Constraint".into())]);
+        for (a,b,sign) in [("fixed","moving",1.),("moving","fixed",-1.)] {
+            let store = created(json!([
+                {"id":"ws","class_name":"Workspace","properties":{}},
+                {"id":"bob","class_name":"Part","parent":"ws","properties":{"Mass":2.}},
+                {"id":"base","class_name":"Part","parent":"ws","properties":{"Anchored":true,
+                    "CFrame":{"position":[0,0,0],"rotation_id":2}}},
+                {"id":"moving","class_name":"Attachment","parent":"bob","received_creation_complete":true,"properties":{}},
+                {"id":"fixed","class_name":"Attachment","parent":"base","received_creation_complete":true,"properties":{}},
+                {"id":"joint","class_name":"AnimationConstraint","parent":"ws","received_creation_complete":true,
+                    "properties":{"Attachment0":{"$ref":a},"Attachment1":{"$ref":b},
+                        "Transform":{"position":[0,0,1],"rotation":[0,-1,0,1,0,0,0,0,1]},
+                        "MaxForce":480.,"MaxTorque":160.}}
+            ]));
+            let view = store.view();
+            let loads = Scene::build(&view,&parents).loads(&view,"bob",[2.;3]).unwrap();
+            let start = PartFrame {id:1,position:[0.;3],rotation:rove_client_core::physics::IDENTITY_ROTATION,
+                linear:[0.;3],angular:[0.;3]};
+            let out = dynamics::step_traced(&start,[2.;3],1./240.,0.,&loads,&[],&mut |_,_,_| {}).unwrap();
+            assert!((out.linear[2]-sign).abs()<1e-8 && (out.angular[2]-sign*0.5).abs()<1e-8,"{out:?}");
+        }
+    }
+
+    #[test]
     fn owned_torsion_restores_swing_without_pinning() {
         let parents = HashMap::from([("Part".into(),"BasePart".into()),
             ("TorsionSpringConstraint".into(),"Constraint".into())]);
@@ -1128,7 +1154,7 @@ mod scene_cache_tests {
     #[test]
     fn owned_joints_react_by_mass_and_inertia() {
         for (class,a,b) in ["PlaneConstraint","BallSocketConstraint","TorsionSpringConstraint","HingeConstraint",
-            "PrismaticConstraint","CylindricalConstraint"].into_iter()
+            "PrismaticConstraint","CylindricalConstraint","AnimationConstraint"].into_iter()
             .flat_map(|c|[(c,"a","b"),(c,"b","a")]) {
             let torsion = class=="TorsionSpringConstraint";
             let frame = if torsion {json!({"position":[0,1,0],"rotation":[0,-1,0,1,0,0,0,0,1]})}
@@ -1147,7 +1173,7 @@ mod scene_cache_tests {
                     "CFrame":frame}},
                 {"id":"joint","class_name":class,"parent":"ws","received_creation_complete":true,
                     "properties":{"Enabled":true,"Attachment0":{"$ref":a},"Attachment1":{"$ref":b},
-                        "MaxTorque":160.,"Stiffness":1000.,"ActuatorType":1,
+                        "MaxTorque":160.,"MaxForce":240.,"Stiffness":1000.,"ActuatorType":1,
                         "MotorMaxTorque":160.,"AngularVelocity":5.,"MotorMaxForce":240.,"Velocity":7.}}
             ]));
             let view = store.view();
@@ -1161,6 +1187,12 @@ mod scene_cache_tests {
             let step = owner.advance(&view,&parents,9,true,1./240.);
             assert_eq!(step.parts.len(),2,"{}",owner.report());
             for (i,part) in step.parts.iter().enumerate() {
+                if class=="AnimationConstraint" {
+                    let rate = [0.5,-0.25][i];
+                    assert!((part.linear[0]-rate).abs()<1e-6,"{part:?}");
+                    assert!((part.angular[2]+rate*0.5).abs()<1e-6,"{part:?}");
+                    continue;
+                }
                 if matches!(class,"PrismaticConstraint"|"CylindricalConstraint") {
                     let rate = [-0.5,0.25][i] * if a=="a" {1.} else {-1.};
                     assert!((part.linear[0]-rate).abs()<1e-7,"{class} {part:?}");
@@ -1190,7 +1222,7 @@ mod scene_cache_tests {
     fn owned_joint_waits_for_late_pose_but_ignores_inactive_links() {
         for class in ["RodConstraint","RopeConstraint","SpringConstraint","PlaneConstraint",
             "BallSocketConstraint","UniversalConstraint","TorsionSpringConstraint",
-            "PrismaticConstraint","CylindricalConstraint","HingeConstraint","LineForce"] {
+            "PrismaticConstraint","CylindricalConstraint","HingeConstraint","LineForce","AnimationConstraint"] {
             let parents = HashMap::from([("Part".into(),"BasePart".into()),(class.into(),"Constraint".into())]);
             let mut store = created(json!([
                 {"id":"ws","class_name":"Workspace","properties":{"Gravity":120.}},
@@ -1212,7 +1244,7 @@ mod scene_cache_tests {
             for (seq,id,fields,count) in [
                 (8,"joint",json!({"Enabled":false}),0),
                 (9,"bone",json!({"Transform":{"position":[0,1,0],"rotation_id":2}}),0),
-                (10,"joint",json!({"Enabled":true}),1),
+                (10,"joint",json!({"Enabled":true}),if class=="AnimationConstraint" {2} else {1}),
                 (11,"joint",json!({"Attachment1":null}),0),
             ] {
                 store.apply_delta(&json!({"version":1,"delta":true,"sequence":seq,"actions":[
@@ -1220,6 +1252,20 @@ mod scene_cache_tests {
                 ]})).unwrap();
                 let loads = scene.loads(&store.view(),"bob",[2.;3]).unwrap();
                 assert_eq!(loads.positions.len(),count,"{class} {seq}");
+            }
+            if class=="AnimationConstraint" {
+                for (seq,fields,count) in [
+                    (12,json!({"Attachment1":{"$ref":"b"},"LinearStrength":0.}),1),
+                    (13,json!({"MaxTorque":0.}),0),
+                    (14,json!({"LinearStrength":1.}),1),
+                    (15,json!({"IsKinematic":true}),0),
+                    (16,json!({"IsKinematic":false,"MaxTorque":160.}),2),
+                ] {
+                    store.apply_delta(&json!({"version":1,"delta":true,"sequence":seq,"actions":[
+                        {"kind":"set","sequence":seq,"id":"joint","fields":fields}
+                    ]})).unwrap();
+                    assert_eq!(scene.loads(&store.view(),"bob",[2.;3]).unwrap().positions.len(),count,"{seq}");
+                }
             }
         }
     }

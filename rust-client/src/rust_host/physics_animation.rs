@@ -1,32 +1,32 @@
 //! Non-kinematic animation joints. Kinematic links stay in the rigid pose graph.
 use super::*;
 
-#[derive(Clone)]
-struct Spring {
+#[derive(Debug,Clone,Copy)]
+pub(crate) struct Spring {
     omega: f64,
     damping: f64,
-    limit: f64,
+    pub(super) limit: f64,
 }
 
 impl Spring {
-    fn read(ctx: &world::WorldRef, id: &str, strength: &str, damping: &str, limit: &str) -> Self {
-        let frequency = read_number(ctx, id, strength).unwrap_or(1.).max(0.) * 60.;
-        Self {
-            omega: std::f64::consts::TAU * frequency,
-            damping: read_number(ctx, id, damping).unwrap_or(1.).max(0.),
-            limit: read_number_allow_inf(ctx, id, limit)
-                .unwrap_or(10000.)
-                .max(0.),
-        }
+    pub(crate) fn received(strength:f64, damping:f64, limit:f64) -> Self {
+        Self { omega:std::f64::consts::TAU*(strength.max(0.)*60.),
+            damping:damping.max(0.),limit:limit.max(0.) }
     }
 
-    fn active(&self) -> bool {
+    fn read(ctx: &world::WorldRef, id: &str, strength: &str, damping: &str, limit: &str) -> Self {
+        Self::received(read_number(ctx,id,strength).unwrap_or(1.),
+            read_number(ctx,id,damping).unwrap_or(1.),
+            read_number_allow_inf(ctx,id,limit).unwrap_or(10000.))
+    }
+
+    pub(crate) fn active(&self) -> bool {
         self.omega > 0. && self.limit > 0.
     }
 
     // Backward Euler for a damped oscillator in relative coordinates.
     // Strength is frequency / 60 Hz, damping is the critical damping ratio.
-    fn delta(&self, error: [f64; 3], relative: [f64; 3], h: f64) -> [f64; 3] {
+    pub(super) fn delta(&self, error: [f64; 3], relative: [f64; 3], h: f64) -> [f64; 3] {
         let x = h * self.omega;
         let drag = x * (2. * self.damping + x);
         scale3(
