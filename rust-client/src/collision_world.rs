@@ -827,16 +827,23 @@ impl Collider {
 
     /// Push-out of a sphere (world center, radius) from this shape, if they overlap.
     pub(crate) fn sphere_contact(&self, center: Vec3, radius: f64) -> Option<(Vec3, f64)> {
+        let (normal, distance) = self.surface_distance(center, radius)?;
+        Some((normal, radius - distance))
+    }
+
+    // Signed distance, negative inside. Keep it separate from the probe
+    // radius so a long sweep doesn't lose precision near a tangent.
+    fn surface_distance(&self, center: Vec3, radius: f64) -> Option<(Vec3, f64)> {
         let p = self.to_local(center);
-        let (normal, depth) = match self.kind {
+        let (normal, distance) = match self.kind {
             ShapeKind::Ball => {
                 let r = self.half[0].min(self.half[1]).min(self.half[2]);
                 let l = length(p);
-                let depth = r + radius - l;
-                if depth <= 0.0 {
+                let distance = l - r;
+                if distance >= radius {
                     return None;
                 }
-                (if l > EPS { scale(p, 1.0 / l) } else { [0.0, 1.0, 0.0] }, depth)
+                (if l > EPS { scale(p, 1.0 / l) } else { [0.0, 1.0, 0.0] }, distance)
             }
             ShapeKind::Cylinder => {
                 let r = self.half[1].min(self.half[2]);
@@ -848,9 +855,9 @@ impl Collider {
                     let cap = hx - p[0].abs();
                     let side = r - radial;
                     if cap < side {
-                        ([p[0].signum(), 0.0, 0.0], cap + radius)
+                        ([p[0].signum(), 0.0, 0.0], -cap)
                     } else {
-                        (radial_dir, side + radius)
+                        (radial_dir, -side)
                     }
                 } else {
                     let cx = p[0].clamp(-hx, hx);
@@ -861,7 +868,7 @@ impl Collider {
                     if l >= radius {
                         return None;
                     }
-                    (if l > EPS { scale(d, 1.0 / l) } else { radial_dir }, radius - l)
+                    (if l > EPS { scale(d, 1.0 / l) } else { radial_dir }, l)
                 }
             }
             _ => {
@@ -881,7 +888,7 @@ impl Collider {
                 }
                 if max_sep <= 0.0 {
                     // Inside: the nearest face (redundant planes are never nearer).
-                    (planes[max_plane].0, radius - max_sep)
+                    (planes[max_plane].0, max_sep)
                 } else {
                     // The closest point on a box separates by coordinate.
                     // Avoid enumerating plane pairs and triples per probe.
@@ -895,11 +902,11 @@ impl Collider {
                     if l >= radius {
                         return None;
                     }
-                    (if l > EPS { scale(d, 1.0 / l) } else { planes[max_plane].0 }, radius - l)
+                    (if l > EPS { scale(d, 1.0 / l) } else { planes[max_plane].0 }, l)
                 }
             }
         };
-        Some((self.dir_to_world(normal), depth))
+        Some((self.dir_to_world(normal), distance))
     }
 
     /// Whether a world point is inside the solid.
@@ -1564,16 +1571,28 @@ impl CollisionWorld {
                 continue;
             }
             let mut t = 0.;
-            for _ in 0..20 {
+            for _ in 0..40 {
                 let position = at(t);
                 // The arc is monotone on each axis, so the box
                 // diagonal bounds the distance to any remaining contact.
                 let probe = radius + length(sub(at(limit), position)) + 1e-6;
-                let Some((normal, depth)) = shape.sphere_contact(position, probe) else { break };
-                let gap = probe - depth - radius;
+                let Some((normal, distance)) = shape.surface_distance(position, probe) else { break };
+                let gap = distance - radius;
                 let approach = -dot(linear, normal) - 2. * bend * t * normal[1];
-                if gap <= 1e-7 {
+                // Resolve shallow crossings to roundoff before deciding
+                // whether the normal velocity is distinguishable from zero.
+                let noise = 8. * f64::EPSILON * radius.max(1.);
+                if gap <= noise || (gap <= 1e-12 && approach > 1e-4 && gap <= approach * (limit - t)) {
                     if accept(normal) && approach > EPS && (t > 0. || gap >= -1e-6) {
+                        // Near a tangent, confirm entry just beyond the
+                        // candidate. Large sideways speed alone need not
+                        // imply a graze (e.g. a long flat ceiling).
+                        let speed = length([linear[0], linear[1] + 2. * bend * t, linear[2]]);
+                        if approach <= speed * 1e-6 && gap >= -noise {
+                            let check = at(t + (gap + 8. * noise) / approach);
+                            if shape.surface_distance(check, radius + noise)
+                                .is_none_or(|(_, d)| d >= radius - noise) { break; }
+                        }
                         limit = t;
                         best = Some((t, RayHit { position, normal, collider: i, distance: length(sub(position, start)) }));
                     }
@@ -2124,6 +2143,43 @@ mod tests {
         assert_eq!(hit.collider, 2);
         assert!((hit.distance - 2.5).abs() < 1e-7);
         assert!(world.sweep_head([1.51, 0., 0.], [1.51, 10., 0.], 0.5, &mut s).is_none());
+    }
+
+    #[test]
+    fn diagonal_jump_clips_the_nearest_underside_across_shapes() {
+        for kind in [ShapeKind::Block, ShapeKind::Wedge, ShapeKind::CornerWedge, ShapeKind::Cylinder, ShapeKind::Ball] {
+            let part = |y| Collider::new(kind, [0., y, 0.], I, [2.; 3], false).unwrap();
+            let world = CollisionWorld::new(vec![part(2.49), part(2.25)]);
+            let (time, hit) = world.jump_head([-0.5, 0., 0.], [2., 4., 0.], -4., 0.5, &mut vec![]).unwrap();
+            assert_eq!(hit.collider, 1);
+            assert!((time - 0.25).abs() < 1e-10 && hit.normal[1] < -0.999999);
+        }
+    }
+
+    #[test]
+    fn shallow_ceiling_crossing_survives_high_horizontal_speed() {
+        let roof = Collider::new(ShapeKind::Block, [0., 2., 0.], I, [2000., 1., 4.], false).unwrap();
+        let world = CollisionWorld::new(vec![roof]);
+        let jump = |y| world.jump_head([0., y, 0.], [1000., 4., 0.], -4., 0.5, &mut vec![]);
+        assert!(jump(0.).is_none());
+        assert!(jump(-1e-10).is_none());
+        let (time, _) = jump(1e-10).unwrap();
+        assert!((time - 0.499995).abs() < 1e-9);
+    }
+
+    #[test]
+    fn diagonal_jump_near_tangent_only_hits_on_the_inward_path() {
+        let ball = Collider::new(ShapeKind::Ball, [0.; 3], I, [2.; 3], false).unwrap();
+        let world = CollisionWorld::new(vec![ball]);
+        // At t = 1/2, the velocity [4,3,0] is tangent to the expanded
+        // ball at [1.05,-1.4,0]. Gravity bends the path away from it.
+        let jump = |dy| world.jump_head([-0.95, -3.4 + dy, 0.], [4., 5., 0.], -2., 0.75, &mut vec![]);
+        assert!(jump(-1e-8).is_none());
+        assert!(jump(0.).is_none());
+        let (time, hit) = jump(1e-8).unwrap();
+        assert!(time < 0.5 && time > 0.4999);
+        assert!((length(hit.position) - 1.75).abs() < 1e-12);
+        assert!(dot(hit.normal, [4., 5. - 4. * time, 0.]) < 0.);
     }
 
     #[test]
