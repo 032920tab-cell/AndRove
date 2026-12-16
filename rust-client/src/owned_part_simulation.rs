@@ -1440,6 +1440,48 @@ mod scene_cache_tests {
     }
 
     #[test]
+    fn owned_socket_chain_settles_shared_pivots_and_preserves_momentum() {
+        let parents = HashMap::from([("Part".into(),"BasePart".into()),
+            ("BallSocketConstraint".into(),"Constraint".into())]);
+        for fixed in [false,true] {
+            for reverse in [false,true] {
+                let mut nodes = vec![json!({"id":"ws","class_name":"Workspace","properties":{"Gravity":120.}})];
+                for i in 0..3 {
+                    let id = format!("1:{}",i+1);
+                    nodes.push(json!({"id":id,"class_name":"Part","parent":"ws","received_creation_complete":true,
+                        "properties":{"Mass":2.,"Size":{"$vector3":[2,2,2]},"NetworkOwnerV3":9,"CanCollide":false,
+                            "Anchored":fixed && i==0,"CFrame":{"position":[3*i,0,0],"rotation_id":2}}}));
+                    nodes.push(json!({"id":format!("a{i}"),"class_name":"Attachment","parent":id,
+                        "received_creation_complete":true,"properties":{}}));
+                }
+                for i in 0..2 {
+                    let (a,b) = if reverse {(i+1,i)} else {(i,i+1)};
+                    nodes.push(json!({"id":format!("joint{i}"),"class_name":"BallSocketConstraint","parent":"ws",
+                        "received_creation_complete":true,"properties":{"Enabled":true,
+                            "Attachment0":{"$ref":format!("a{a}")},"Attachment1":{"$ref":format!("a{b}")}}}));
+                }
+                let store = created(Value::Array(nodes));
+                let view = store.view();
+                let mut owner = OwnedPartPoses::default();
+                for i in usize::from(fixed)..3 {
+                    let id = format!("1:{}",i+1);
+                    owner.observe(&[json!({"kind":"OwnedPartCFrame","instance_id":id,"received_sequence":9,
+                        "created_sequence":view.read_only_node(&id).unwrap().created_sequence(),"received_owner":9,
+                        "cframe":{"$cframe":{"position":[3*i,0,0],"rotation":[1,0,0,0,1,0,0,0,1]}}})]);
+                }
+                owner.advance(&view,&parents,9,true,0.);
+                let step = owner.advance(&view,&parents,9,true,1./240.);
+                assert_eq!(step.parts.len(),3-usize::from(fixed),"{}",owner.report());
+                for p in &step.parts {
+                    let (x,vy) = if fixed {(0.,0.)} else {(3.,-0.5)};
+                    assert!((p.position[0]-x).abs()<1e-6 && (p.linear[1]-vy).abs()<1e-6,
+                        "fixed={fixed} reverse={reverse} {p:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn owned_pair_substeps_keep_moving_reference_time() {
         let parents = HashMap::from([("Part".into(),"BasePart".into()),
             ("LineForce".into(),"Constraint".into()),("AlignPosition".into(),"Constraint".into()),

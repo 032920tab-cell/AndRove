@@ -379,6 +379,13 @@ fn separate(members:&mut [Member], pairs:&[(usize,usize,(f64,f64))], dt:f64) {
     }
 }
 
+fn moved(before:&PartFrame,after:&PartFrame) -> bool {
+    let values = |p:&PartFrame| [p.position,p.linear,p.angular];
+    values(before).into_iter().flatten().zip(values(after).into_iter().flatten())
+        .any(|(a,b)|(a-b).abs()>1e-9)
+        || before.rotation.iter().zip(after.rotation).any(|(a,b)|(a-b).abs()>1e-10)
+}
+
 fn solve(
     scene: &Scene,
     view: &WorldView,
@@ -390,7 +397,8 @@ fn solve(
 ) -> Result<(), &'static str> {
     let mut drives = Vec::new();
     let mut changes = vec![[[0.; 3]; 2]; members.len()];
-    let mut degree = vec![[0usize; 2]; members.len()];
+    // Linear drives, angular drives, and joint projections per member.
+    let mut degree = vec![[0usize; 3]; members.len()];
     let mut pairs = Vec::new();
     for (row, &(i, j)) in rows.iter().zip(links) {
         if let Some(contact) = row.contact {
@@ -411,6 +419,30 @@ fn solve(
         if matches!(&row.alignment,Some(scene::Alignment::Position(d)) if !d.centered) {
             degree[i][1] += 1;
             degree[j][1] += usize::from(reacts);
+        }
+        if matches!(&row.alignment,Some(scene::Alignment::Position(d)) if d.has_stops()) {
+            degree[i][2] += 1;
+            degree[j][2] += 1;
+        }
+    }
+    // Only joints sharing an endpoint can disturb a previous projection.
+    let mut linked = Vec::new();
+    let mut anchors = Vec::new();
+    if !drives.is_empty() {
+        for (i,m) in members.iter().enumerate() {
+            if degree[i][2]==0 { continue; }
+            for (k,d) in m.solved.loads.positions.iter().enumerate() {
+                if d.has_stops() {
+                    anchors.push((i,k));
+                    degree[i][2] += 1;
+                }
+            }
+        }
+        for &(row,i,j,_) in &drives {
+            if degree[i][2]<=1 && degree[j][2]<=1 { continue; }
+            if let Some(scene::Alignment::Position(d)) = &row.alignment {
+                if d.has_stops() { linked.push((d,i,j)); }
+            }
         }
     }
     let mut old = vec![[0.; 3]; drives.len()];
@@ -611,6 +643,28 @@ fn solve(
                 let [a,b] = members.get_disjoint_mut([i,j]).expect("distinct constraint ends");
                 d.project_stops(&mut a.solved.frame,a.mass,a.inverse,
                     Some((&mut b.solved.frame,b.mass,b.inverse)),0.,h);
+            }
+        }
+        // Reconcile shared pivots without reapplying motors or friction.
+        // Anchors are sampled at the same instant as the completed flight.
+        if !linked.is_empty() {
+            for _ in 0..32 {
+                let mut changed = false;
+                for &(d,i,j) in &linked {
+                    let [a,b] = members.get_disjoint_mut([i,j]).expect("distinct joint ends");
+                    let (p,q) = (a.solved.frame.clone(),b.solved.frame.clone());
+                    d.project_stops(&mut a.solved.frame,a.mass,a.inverse,
+                        Some((&mut b.solved.frame,b.mass,b.inverse)),0.,0.);
+                    changed |= moved(&p,&a.solved.frame) || moved(&q,&b.solved.frame);
+                }
+                for &(i,k) in &anchors {
+                    let m = &mut members[i];
+                    let p = m.solved.frame.clone();
+                    m.solved.loads.positions[k].project_stops(&mut m.solved.frame,m.mass,m.inverse,
+                        None,duration-dt+h,0.);
+                    changed |= moved(&p,&m.solved.frame);
+                }
+                if !changed { break; }
             }
         }
         dt -= h;
