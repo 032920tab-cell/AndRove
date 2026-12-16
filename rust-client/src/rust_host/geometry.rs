@@ -368,18 +368,7 @@ fn original_property(ctx: &WorldRef, id: &str, key: &str) -> Option<Json> {
         .and_then(|properties| properties.get(key))
         .cloned()
 }
-fn mesh_world_points(ctx: &WorldRef, id: &str, vertices: &[Json], local_scaled: bool) -> mlua::Result<Vec<[f64; 3]>> {
-    let (change_pose, change_size) = {
-        let w = ctx.borrow();
-        let n = w
-            .nodes
-            .get(id)
-            .ok_or_else(|| err("instance is not in this world"))?;
-        (
-            n.local_overrides.contains_key("CFrame"),
-            n.local_overrides.contains_key("Size"),
-        )
-    };
+fn decode_mesh_points(vertices: &[Json]) -> mlua::Result<Vec<[f64; 3]>> {
     let mut points = Vec::with_capacity(vertices.len());
     for vertex in vertices {
         let a = vertex
@@ -397,6 +386,22 @@ fn mesh_world_points(ctx: &WorldRef, id: &str, vertices: &[Json], local_scaled: 
         }
         points.push(p)
     }
+    Ok(points)
+}
+
+fn mesh_world_points(ctx: &WorldRef, id: &str, vertices: &[Json], local_scaled: bool) -> mlua::Result<Vec<[f64; 3]>> {
+    let (change_pose, change_size) = {
+        let w = ctx.borrow();
+        let n = w
+            .nodes
+            .get(id)
+            .ok_or_else(|| err("instance is not in this world"))?;
+        (
+            n.local_overrides.contains_key("CFrame"),
+            n.local_overrides.contains_key("Size"),
+        )
+    };
+    let mut points = decode_mesh_points(vertices)?;
     if !change_pose && !change_size && !local_scaled {
         return Ok(points);
     }

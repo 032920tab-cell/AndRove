@@ -129,6 +129,31 @@ fn placement_distinguishes_closed_mesh_interiors_from_gaps_between_shells() {
 }
 
 #[test]
+fn normalized_mesh_relocation_keeps_openings_from_distant_coordinates() {
+    let mut geometry = cube_shells([[0, -6], [0, 6]]);
+    geometry["local_scaled"] = json!(true);
+    for point in geometry["vertices"].as_array_mut().unwrap() {
+        for i in 0..3 {
+            point[i] = json!(point[i].as_f64().unwrap() / [6., 18., 6.][i]);
+        }
+    }
+    run_with_nodes(r#"
+        local mesh=workspace.Shelves
+        mesh.Parent=m
+        m.PrimaryPart=mesh
+        local blocker=part(workspace,CFrame.new())
+        m:MoveTo(Vector3.zero)
+        same(mesh.CFrame,CFrame.new())
+        blocker.Position=Vector3.new(0,6,0)
+        m:MoveTo(Vector3.zero)
+        same(mesh.CFrame,CFrame.new(0,4,0))
+    "#, vec![json!({"id":"mesh","class_name":"MeshPart","name":"Shelves","parent":"workspace",
+        "properties":{"CanCollide":true,"Anchored":true,"Size":{"$vector3":[6,18,6]},
+        "CFrame":{"$cframe":{"position":[1e20,0,0],"rotation":[1,0,0,0,1,0,0,0,1]}},
+        "CollisionGeometry":geometry}})]);
+}
+
+#[test]
 fn placement_distinguishes_sparse_mesh_pairs_above_the_face_pair_limit() {
     // Even after culling face pairs, testing every containment ray against
     // all 1,812 faces in both directions exceeds the query budget.
