@@ -356,8 +356,7 @@ impl Simulation {
         }
         c.checks += 1;
         let skip = |c: &mut CharacterContacts, reason| *c.skipped.entry(reason).or_default() += 1;
-        // Roblox's default is false; with true, touches follow the collision
-        // matrix, which only the Default group against itself is known for.
+        // CanTouch remains independent of the collision matrix by default.
         let group_filtered =
             scene::field(view, root_workspace, "TouchesUseCollisionGroups") == Some(json!(true));
         let listeners = self.listeners.listeners(view, parents, now);
@@ -385,8 +384,14 @@ impl Simulation {
                 d.sqrt() + p.pose.size.iter().map(|v| v * v).sum::<f64>().sqrt() / 2.
             })
             .fold(0., f64::max);
-        let defaults_collide =
-            !group_filtered || scene::default_collides(view, root_workspace) == Some(true);
+        let groups = group_filtered.then(|| scene::ReceivedGroups::read(view, root_workspace)).flatten();
+        let membership = |id: &str| {
+            let node = view.read_only_node(id)?;
+            groups.as_ref()?.id(&node)
+        };
+        // A rig's limbs may belong to different groups. Decode them once
+        // per check, not once per listener, only in filtering workspaces.
+        let limbs = group_filtered.then(|| parts.iter().map(|p| membership(&p.id)).collect::<Vec<_>>());
         let mut updated = BTreeMap::new();
         let mut transitions = Vec::new();
         for target in listeners {
@@ -422,16 +427,23 @@ impl Simulation {
             }
             let seat = view.class_name(&target.id).is_some_and(scene::is_seat);
             let solid = scene::field(view, &target.id, "CanCollide") == Some(json!(true));
-            for part in parts {
-                if group_filtered
-                    && !(defaults_collide
-                        && scene::default_group(view, &part.id)
-                        && scene::default_group(view, &target.id))
-                {
-                    skip(c, "touch_collision_group_unsupported");
-                    continue;
-                }
+            let allowed = groups.as_ref().and_then(|table| membership(&target.id).map(|id| table.allowed(id)));
+            for (index, part) in parts.iter().enumerate() {
                 let pair = (part.id.clone(), target.id.clone());
+                if let Some(ids) = &limbs {
+                    let (Some(id), Some(mask)) = (ids[index], allowed) else {
+                        skip(c, "touch_collision_group_unsupported");
+                        continue;
+                    };
+                    if mask & (1 << id) == 0 {
+                        if c.active.contains_key(&pair) {
+                            if let Some(first) = parse_guid(&part.id) {
+                                transitions.push((first, other, false));
+                            }
+                        }
+                        continue;
+                    }
+                }
                 let margin = if seat {
                     SEAT_CONTACT_MARGIN
                 } else if solid {
@@ -866,6 +878,40 @@ mod scene_cache_tests {
         // server's part is never sent.
         assert_eq!(sent.iter().take_while(|n| **n == 1).count(), 16, "{sent:?}");
         assert!(sent[16..].iter().all(|n| *n == 0), "{sent:?}");
+    }
+
+    #[test]
+    fn character_touch_groups_filter_each_limb_and_end_on_mask_edits() {
+        let mut store = created(json!([
+            {"id":"1:1","class_name":"Workspace","received_creation_complete":true,
+             "properties":{"TouchesUseCollisionGroups":true,
+                "CollisionGroups":"Default^0^-1\\Players^1^-1\\Sensor^2^-2"}},
+            {"id":"1:8","class_name":"Part","parent":"1:1","received_creation_complete":true,
+             "properties":{"Anchored":true,"CanTouch":true,"CanCollide":false,"Shape":1,
+                "CollisionGroupId":2,"Size":{"$vector3":[2,2,2]},
+                "CFrame":{"$cframe":{"position":[0,0,0],"rotation":[1,0,0,0,1,0,0,0,1]}}}},
+            {"id":"1:9","class_name":"TouchTransmitter","parent":"1:8","properties":{}},
+            {"id":"2:5","class_name":"Part","parent":"1:1","properties":{"CollisionGroupReplicate":"\u{1}Players"}},
+            {"id":"2:6","class_name":"Part","parent":"1:1","properties":{"CollisionGroup":"Default"}}
+        ]));
+        let parents = HashMap::from([("Part".into(), "BasePart".into())]);
+        let limbs = [5,6].map(|n| CharacterPart {
+            id: format!("2:{n}"), generation: n-1,
+            pose: PosedPrimitive {position:[0.;3],rotation:[1.,0.,0.,0.,1.,0.,0.,0.,1.],size:[1.;3],shape:1},
+        });
+        let mut sim = Simulation::default();
+        let mut check = |seq: u64, fields: Value, active: usize, begins: u64, ends: u64| {
+            let rows = vec![json!({"kind":"set","sequence":seq,"id":"1:1","fields":fields})];
+            store.apply_delta(&json!({"version":1,"delta":true,"sequence":seq,"actions":rows})).unwrap();
+            sim.observe_scene_actions(&rows);
+            sim.character_contacts(&store.view(), &parents, "1:1", &limbs, seq as f64);
+            assert_eq!((sim.character.active.len(), sim.character.begins, sim.character.ends),
+                (active, begins, ends), "sequence {seq}");
+        };
+        check(6, json!({"TouchesUseCollisionGroups":true}), 1, 1, 0);
+        check(7, json!({"CollisionGroups":"Default^0^-1\\Players^1^-5\\Sensor^2^-2"}), 0, 1, 1);
+        check(8, json!({"TouchesUseCollisionGroups":false}), 2, 3, 1);
+        check(9, json!({"TouchesUseCollisionGroups":true}), 0, 3, 3);
     }
 
     #[test]
