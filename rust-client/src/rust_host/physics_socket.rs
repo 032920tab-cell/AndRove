@@ -57,6 +57,36 @@ impl<'a> End<'a> {
     }
 }
 
+#[test]
+fn received_inclined_rail_stop_and_coupled_impacts() {
+    for d in [-1_f64,1.] {
+        for (vx,wy,angle_sign,slide,spin) in [
+            (0.,0.,1.,0.,1.25),
+            (11.,-2.,1.,-3.5,1.),
+            (3.,2.,-1.,-3.5,-2.5),
+        ] {
+            let end = -10.*d;
+            let angle = 45.*d*angle_sign;
+            let settings = serde_json::json!({
+                "InclinationAngle":90.,"LimitsEnabled":true,"AngularLimitsEnabled":true,
+                "LowerLimit":end.min(0.),"UpperLimit":end.max(0.),
+                "LowerAngle":angle.min(0.),"UpperAngle":angle.max(0.),
+                "Restitution":0.5,"AngularRestitution":0.5,
+                "AngularVelocity":10.*d,"MotorMaxTorque":11200.
+            });
+            let rail = Rail::received(0,Some(i64::from(vx==0.)),|key|settings.get(key).cloned());
+            let mut part = PartFrame {id:1,position:[0.,0.,-2.],rotation:IDENTITY_ROT,
+                linear:[vx*d,0.,0.],angular:[0.,wy*d,0.]};
+            let a = End::fixed([0.;3],IDENTITY_ROT,[0.;3],[0.;3]);
+            let b = End::moving(&mut part,8.,[3./16.;3],[0.,0.,2.],[0.,-1.,0.,1.,0.,0.,0.,0.,1.]);
+            rail.solve(a,b,1./240.,true);
+            let speed = part.linear[0]+2.*part.angular[1];
+            assert!((speed-slide*d).abs()<1e-8,"vx={vx} {part:?}");
+            assert!((part.angular[1]-spin*d).abs()<1e-8,"vx={vx} {part:?}");
+        }
+    }
+}
+
 impl Rail {
     pub(super) fn solve(&self,mut a:End,mut b:End,h:f64,before:bool) {
         let ConstraintKind::Prismatic {ref spin,limits_enabled,lower_limit,upper_limit,restitution,..} = self.0
@@ -103,16 +133,23 @@ impl Rail {
         let rate = dot3(w,axes[3]);
         let mut rhs:[f64;6] = std::array::from_fn(|i|-dot3(axes[i],if i<3 {v} else {w}));
         let mut caps = [f64::INFINITY;6];
-        if let Some(target) = stop.target(speed,restitution) {
-            rhs[0] = target-speed;
-        } else if let Some(motor) = before.then(||slider::drive_limits(&self.0,station,h)).flatten() {
+        let slide_target = stop.target(speed,restitution).unwrap_or(0.);
+        let twist_target = twist_stop.map_or(0.,|(side,bounce)| {
+            if side.blocks(rate) && !matches!(side,AngularStop::Locked) { -rate*bounce } else { 0. }
+        });
+        let slide_side = match stop {
+            slider::Stop::Lower => Some(AngularStop::Lower),
+            slider::Stop::Upper => Some(AngularStop::Upper),
+            slider::Stop::Locked => Some(AngularStop::Locked),
+            slider::Stop::Free => None,
+        };
+        let stops = [(slide_side,slide_target-speed),(twist_stop.map(|t|t.0),twist_target-rate)];
+        if let Some(motor) = before.then(||slider::drive_limits(&self.0,station,h)).flatten() {
             rhs[0] = motor.change(speed);
-            caps[0] = motor.max_impulse;
+            caps[0] = if stop.permits(speed) {motor.max_impulse} else {0.};
         } else { caps[0] = 0.; }
         if let Some(s) = spin {
-            if let Some((side,bounce)) = twist_stop.filter(|(side,_)|side.blocks(rate)) {
-                rhs[3] = -rate*if matches!(side,AngularStop::Locked) {1.} else {1.+bounce};
-            } else if before {
+            if before && !twist_stop.is_some_and(|(side,_)|side.blocks(rate)) {
                 (rhs[3],caps[3]) = s.request(rate,h,&fa,&fb);
             } else { caps[3] = 0.; }
         }
@@ -128,7 +165,7 @@ impl Rail {
                 matrix[i][j] = dot3(axes[i],if i<3 {dv} else {add3(wa,wb)});
             }
         }
-        let Some(j) = rail_impulse(matrix,rhs,caps) else { return };
+        let Some(j) = rail_impulse(matrix,rhs,caps,stops) else { return };
         let combine = |i:usize|add3(scale3(axes[i],j[i]),add3(scale3(axes[i+1],j[i+1]),scale3(axes[i+2],j[i+2])));
         let (push,turn) = (combine(0),combine(3));
         a.linear = sub3(a.linear,scale3(push,a.inv_mass));
@@ -143,7 +180,9 @@ impl Rail {
 
 // Eliminate the four locked directions first. The remaining 2x2
 // slide/twist system can use the existing bounded motor solver.
-fn rail_impulse(mut m:[[f64;6];6],mut rhs:[f64;6],caps:[f64;6]) -> Option<[f64;6]> {
+fn rail_impulse(mut m:[[f64;6];6],mut rhs:[f64;6],caps:[f64;6],
+    stops:[(Option<AngularStop>,f64);2]) -> Option<[f64;6]> {
+    let requested = [rhs[0],rhs[3]];
     let locked = [1,2,4,5];
     for k in locked {
         let pivot = m[k][k];
@@ -157,8 +196,31 @@ fn rail_impulse(mut m:[[f64;6];6],mut rhs:[f64;6],caps:[f64;6]) -> Option<[f64;6
             rhs[i] -= factor*rhs[k];
         }
     }
-    let [x,y,_] = align::bounded_impulse([[m[0][0],m[0][3],0.],[m[3][0],m[3][3],0.],[0.,0.,1.]],
-        [rhs[0],rhs[3],0.],[caps[0],caps[3],0.])?;
+    let response = [[m[0][0],m[0][3],0.],[m[3][0],m[3][3],0.],[0.,0.,1.]];
+    let bias = [requested[0]-rhs[0],requested[1]-rhs[3]];
+    // Try free motion, each stop alone, then both. A stop can supply
+    // impulse beyond the actuator budget, but cannot pull a separating
+    // carriage back if the other reaction already cleared its target.
+    let [x,y,_] = (0..4).find_map(|mask| {
+        let mut target = [rhs[0],rhs[3],0.];
+        let mut bounds = [caps[0],caps[3],0.];
+        for i in 0..2 {
+            if mask & (1<<i) != 0 {
+                stops[i].0?;
+                target[i] = stops[i].1-bias[i];
+                bounds[i] = f64::INFINITY;
+            }
+        }
+        let impulse = align::bounded_impulse(response,target,bounds)?;
+        for i in 0..2 {
+            let (Some(side),goal) = stops[i] else { continue };
+            let error = bias[i]+dot3(response[i],impulse)-goal;
+            if error.abs()>1e-10 && side.blocks(error) { return None; }
+            if mask & (1<<i) != 0 && !matches!(side,AngularStop::Locked)
+                && side.blocks(impulse[i]) && impulse[i].abs()>caps[3*i]+1e-10 { return None; }
+        }
+        Some(impulse)
+    })?;
     rhs[0] = x;
     rhs[3] = y;
     for i in locked { rhs[i] -= m[i][0]*x+m[i][3]*y; }
