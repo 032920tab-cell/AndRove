@@ -87,7 +87,20 @@ impl Socket {
         b.finish([0.;3]);
     }
 
-    pub(super) fn solve_owned(self,mut a:End,mut b:End,h:f64) {
+    pub(super) fn hinge(drive:&HingeSpin) -> Self {
+        Self {universal:false,cone:Some(0.),twist:drive.limits.map(|(lo,hi,_)|(lo,hi)),
+            restitution:drive.limits.map_or(0.,|l|l.2),friction:0.}
+    }
+
+    pub(super) fn solve_owned(self,mut a:End,mut b:End,h:f64,motor:Option<&HingeSpin>) {
+        let mut applied = 0_f64;
+        let mut request = motor.map(|drive| {
+            let (ra,rb) = (a.frame(),b.frame());
+            let axis = col0(&ra);
+            let speed = dot3(sub3(b.spin,a.spin),axis);
+            let (delta,cap) = drive.request(speed,h,&ra,&rb);
+            (axis,speed+delta,cap)
+        });
         let unit = [[1.,0.,0.],[0.,1.,0.],[0.,0.,1.]];
         if self.friction>0. && h>0. {
             let matrix = unit.map(|n|add3(a.response(n),b.response(n)));
@@ -101,6 +114,17 @@ impl Socket {
         // angular and point rows together, spending friction only once.
         let sum = a.inv_mass+b.inv_mass;
         for _ in 0..16 {
+            if let Some((axis,target,cap)) = request {
+                let inverse = dot3(axis,add3(a.response(axis),b.response(axis)));
+                if cap>0. && inverse>0. {
+                    let speed = dot3(sub3(b.spin,a.spin),axis);
+                    let next = (applied+(target-speed)/inverse).clamp(-cap,cap);
+                    let j = scale3(axis,next-applied);
+                    a.spin = sub3(a.spin,a.response(j));
+                    b.spin = add3(b.spin,b.response(j));
+                    applied = next;
+                }
+            }
             if self.universal {
                 let (u,v) = (col1(&a.frame()),col1(&b.frame()));
                 let cross = cross3(u,v);
@@ -122,6 +146,10 @@ impl Socket {
                 let angle = twist(&a.frame(),&b.frame());
                 if let Some(side) = AngularStop::at(angle,lo,hi) {
                     let axis = col0(&b.frame());
+                    // A stop owns the rebound for the rest of this step.
+                    if side.blocks(dot3(sub3(b.spin,a.spin),axis)) {
+                        request = None;
+                    }
                     Self::owned_stop(&mut a,&mut b,axis,angle-angle.clamp(lo,hi),side,self.restitution);
                 }
             }

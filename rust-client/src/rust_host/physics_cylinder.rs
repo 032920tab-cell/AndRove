@@ -28,8 +28,8 @@ pub(super) fn world_axis(
     world::value_from_json(lua, ctx, &json!({"$vector3":axis})).map(Some)
 }
 
-#[derive(Clone)]
-pub(super) struct Spin {
+#[derive(Debug,Clone)]
+pub(crate) struct Spin {
     incline: Frame,
     mode: i64,
     torque: f64,
@@ -37,7 +37,7 @@ pub(super) struct Spin {
     speed: f64,
     target: f64,
     gain: f64,
-    limits: Option<(f64, f64, f64)>,
+    pub(super) limits: Option<(f64, f64, f64)>,
 }
 
 impl Spin {
@@ -117,8 +117,6 @@ impl Spin {
     }
 
     fn settings(ctx: &world::WorldRef, id: &str, hinge: bool) -> Self {
-        let n = |key, d| read_number(ctx, id, key).unwrap_or(d);
-        let cap = |key, d| read_number_allow_inf(ctx, id, key).unwrap_or(d).max(0.);
         let mode = read_enum_val(
             ctx,
             id,
@@ -129,12 +127,24 @@ impl Spin {
             },
         )
         .unwrap_or(0);
+        let limits = read_bool(ctx,id,if hinge {"LimitsEnabled"} else {"AngularLimitsEnabled"})==Some(true);
+        Self::from_fields(hinge,mode,limits,if hinge {IDENTITY_ROT} else {inclination(ctx,id)},
+            |key|read_number_allow_inf(ctx,id,key))
+    }
+
+    pub(crate) fn received_hinge(mode:i64,field:impl Fn(&str)->Option<serde_json::Value>) -> Self {
+        let limits = field("LimitsEnabled").and_then(|v|v.as_bool())==Some(true);
+        Self::from_fields(true,mode,limits,IDENTITY_ROT,|key| {
+            let v = field(key)?;
+            if v["$number"]=="inf" { Some(f64::INFINITY) } else { v.as_f64() }
+        })
+    }
+
+    fn from_fields(hinge:bool,mode:i64,limits:bool,incline:Frame,number:impl Fn(&str)->Option<f64>) -> Self {
+        let n = |key,d|number(key).filter(|x|x.is_finite()).unwrap_or(d);
+        let cap = |key,d|number(key).unwrap_or(d).max(0.);
         Self {
-            incline: if hinge {
-                IDENTITY_ROT
-            } else {
-                inclination(ctx, id)
-            },
+            incline,
             mode,
             torque: match mode {
                 1 => cap("MotorMaxTorque", 0.),
@@ -156,17 +166,7 @@ impl Spin {
             },
             target: n("TargetAngle", 0.).to_radians(),
             gain: n("AngularResponsiveness", 45.).max(0.),
-            limits: read_bool(
-                ctx,
-                id,
-                if hinge {
-                    "LimitsEnabled"
-                } else {
-                    "AngularLimitsEnabled"
-                },
-            )
-            .unwrap_or(false)
-            .then(|| {
+            limits: limits.then(|| {
                 let a = n("LowerAngle", -45.).to_radians();
                 let b = n("UpperAngle", 45.).to_radians();
                 (

@@ -45,6 +45,7 @@ mod torsion;
 pub(crate) use torsion::Spring as TorsionSpring;
 #[path = "physics_cylinder.rs"]
 mod cylinder;
+pub(crate) use cylinder::Spin as HingeSpin;
 #[path = "physics_slider.rs"]
 mod slider;
 #[path = "physics_rod.rs"]

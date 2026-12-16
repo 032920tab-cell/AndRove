@@ -595,6 +595,9 @@ fn step_interval(frame:&PartFrame, size:[f64;3], dt:f64, gravity:f64, loads:&Loa
                 result.angular = pose.angular;
                 ([0.;3],[0.;3])
             };
+            for drive in &loads.positions {
+                drive.drive_hinge(&mut result,loads.mass,loads.inverse_moments,None,start_time+dt-remaining,h);
+            }
             let mut start = result.clone();
             for i in 0..3 {
                 for j in 0..3 {

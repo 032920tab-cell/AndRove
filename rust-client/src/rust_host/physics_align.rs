@@ -13,6 +13,7 @@ pub(crate) enum DistanceDrive {
 
 #[derive(Debug)]
 pub(crate) enum JointStops {
+    Hinge { axes:[f64;9], other_axes:[f64;9], reversed:bool, drive:HingeSpin },
     Torsion { axes:[f64;9], other_axes:[f64;9], spring:TorsionSpring },
     Rod([f64;9],[f64;9],[f64;2]),
     Socket { axes:[f64;9], other_axes:[f64;9], reversed:bool, socket:Socket },
@@ -43,8 +44,20 @@ impl OwnedPosition {
     }
 
     pub(crate) fn project_stops(&self, a:&mut crate::owned_part_poses::PartFrame, mass:f64,
-        inverse:[f64;3], mut other:Option<(&mut crate::owned_part_poses::PartFrame,f64,[f64;3])>, time:f64, h:f64) {
+        inverse:[f64;3], other:Option<(&mut crate::owned_part_poses::PartFrame,f64,[f64;3])>, time:f64, h:f64) {
         if !self.has_stops() { return; }
+        self.project_joint(a,mass,inverse,other,time,h,false);
+    }
+
+    pub(crate) fn drive_hinge(&self,a:&mut crate::owned_part_poses::PartFrame,mass:f64,
+        inverse:[f64;3],other:Option<(&mut crate::owned_part_poses::PartFrame,f64,[f64;3])>,time:f64,h:f64) {
+        if matches!(self.stops.as_deref(),Some(JointStops::Hinge {..})) {
+            self.project_joint(a,mass,inverse,other,time,h,true);
+        }
+    }
+
+    fn project_joint(&self,a:&mut crate::owned_part_poses::PartFrame,mass:f64,
+        inverse:[f64;3],mut other:Option<(&mut crate::owned_part_poses::PartFrame,f64,[f64;3])>,time:f64,h:f64,before:bool) {
         let mut p = add3(a.position,mul_mat_vec(&a.rotation,self.offset));
         let (q,turn,w,u) = if let Some((b,_,_)) = &other {
             (add3(b.position,mul_mat_vec(&b.rotation,self.target)),b.rotation,b.angular,b.linear)
@@ -82,15 +95,21 @@ impl OwnedPosition {
             Socket::torsion_stop(first,second,spring);
             return;
         }
-        if let Some(&JointStops::Socket {axes,other_axes,reversed,socket}) = self.stops.as_deref() {
+        let pivot = match self.stops.as_deref() {
+            Some(&JointStops::Socket {axes,other_axes,reversed,socket}) => Some((axes,other_axes,reversed,socket,None)),
+            Some(&JointStops::Hinge {axes,other_axes,reversed,ref drive}) =>
+                Some((axes,other_axes,reversed,Socket::hinge(drive),before.then_some(drive))),
+            _ => None,
+        };
+        if let Some((axes,other_axes,reversed,socket,motor)) = pivot {
             use physics_socket::End;
             let first = End::moving(a,mass,inverse,self.offset,axes);
             let second = match other {
                 Some((b,m,inv)) => End::moving(b,m,inv,self.target,other_axes),
                 None => End::fixed(q,mul_mat(&turn,&other_axes),u,w),
             };
-            if reversed { socket.solve_owned(second,first,h); }
-            else { socket.solve_owned(first,second,h); }
+            if reversed { socket.solve_owned(second,first,h,motor); }
+            else { socket.solve_owned(first,second,h,motor); }
             return;
         }
         let Some(&JointStops::Rod(ra,rb,[la,lb])) = self.stops.as_deref() else { return };
@@ -218,7 +237,7 @@ impl OwnedPosition {
         };
         // Socket drift is corrected geometrically after flight. Feeding it
         // into the velocity solve would launch an initially offset pivot.
-        let desired = if matches!(self.stops.as_deref(),Some(JointStops::Socket {..})) {
+        let desired = if matches!(self.stops.as_deref(),Some(JointStops::Socket {..}|JointStops::Hinge {..})) {
             [0.;3]
         } else { cap(scale3(sub3(goal,point),self.gain.min(1./h)),self.speed) };
         let current = add3(pose.linear,cross3(pose.angular,arm));

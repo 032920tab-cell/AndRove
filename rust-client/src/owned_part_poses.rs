@@ -90,7 +90,7 @@ fn is_a(class: &str, target: &str, parents: &HashMap<String, String>) -> bool {
 
 fn assembly_link(class:&str, parents:&HashMap<String,String>) -> bool {
     class == "WeldConstraint" || is_a(class,"JointInstance",parents)
-        || (is_a(class,"Constraint",parents) && !crate::owned_part_scene::two_end_drive(class) && !matches!(class,
+        || (is_a(class,"Constraint",parents) && (class=="HingeConstraint" || !crate::owned_part_scene::two_end_drive(class)) && !matches!(class,
             "VectorForce" | "Torque" | "AngularVelocity" | "LinearVelocity" |
             "AlignOrientation" | "AlignPosition" | "NoCollisionConstraint"))
 }
@@ -160,6 +160,11 @@ impl OwnedPartPoses {
                 }
             }
             if !assembly_link(node.class_name(),parents) || node.property_bool("Enabled")==Some(false) {
+                return;
+            }
+            // Keep incomplete replicated hinges guarded until both endpoints
+            // are available. Complete hinges are solved as independent bodies.
+            if node.class_name()=="HingeConstraint" && crate::owned_part_scene::hinge_ready(view,node.id()) {
                 return;
             }
             if node.class_name() == "WeldConstraint" || is_a(node.class_name(), "JointInstance", parents) {

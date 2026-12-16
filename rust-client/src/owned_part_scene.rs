@@ -683,7 +683,11 @@ fn attachment_pose(view: &WorldView, id: &str, part: &str) -> Option<crate::char
 
 pub(crate) fn two_end_drive(class:&str) -> bool {
     matches!(class,"SpringConstraint"|"RopeConstraint"|"RodConstraint"|"LineForce"|"PlaneConstraint"|
-        "BallSocketConstraint"|"UniversalConstraint"|"TorsionSpringConstraint")
+        "BallSocketConstraint"|"UniversalConstraint"|"TorsionSpringConstraint"|"HingeConstraint")
+}
+
+pub(crate) fn hinge_ready(view:&WorldView,id:&str) -> bool {
+    distance_ends(view,id).is_some()
 }
 
 type DistanceEnd = (String,crate::character_contacts::Frame);
@@ -717,6 +721,11 @@ fn distance_drive(view:&WorldView,id:&str,(offset,axes):crate::character_contact
     let (distance,force) = if let Some(class @ ("BallSocketConstraint"|"UniversalConstraint")) = view.class_name(id) {
         let socket = Socket::received(class,|key|field(view,id,key));
         stops = Some(Box::new(JointStops::Socket {axes,other_axes,reversed,socket}));
+        (None,f64::INFINITY)
+    } else if view.class_name(id)==Some("HingeConstraint") {
+        use crate::rust_host::frame_phases::local_physics::HingeSpin;
+        let drive = HingeSpin::received_hinge(enum_field(view,id,"ActuatorType",0)?,|key|field(view,id,key));
+        stops = Some(Box::new(JointStops::Hinge {axes,other_axes,reversed,drive}));
         (None,f64::INFINITY)
     } else if view.class_name(id)==Some("TorsionSpringConstraint") {
         let spring = TorsionSpring::received(|key|field(view,id,key));

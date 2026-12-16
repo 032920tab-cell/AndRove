@@ -513,6 +513,13 @@ fn solve(
                 break;
             }
         }
+        for &(row,i,j,_) in &drives {
+            if let Some(scene::Alignment::Position(d)) = &row.alignment {
+                let [a,b] = members.get_disjoint_mut([i,j]).expect("distinct hinge ends");
+                d.drive_hinge(&mut a.solved.frame,a.mass,a.inverse,
+                    Some((&mut b.solved.frame,b.mass,b.inverse)),0.,h);
+            }
+        }
         let mut remaining = h;
         for _ in 0..32 {
             use crate::rust_host::frame_phases::local_physics::{owned_pair_hit,owned_pair_impulse,PairImpulse};

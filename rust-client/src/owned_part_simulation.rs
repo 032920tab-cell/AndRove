@@ -1027,6 +1027,16 @@ mod scene_cache_tests {
             ("BallSocketConstraint",json!({"LimitsEnabled":true,"UpperAngle":1.,"Restitution":0.5}),[0.,0.,6.],[0.,0.,-3.]),
             ("BallSocketConstraint",json!({"TwistLimitsEnabled":true,"TwistLowerAngle":-1.,"TwistUpperAngle":1.}),[6.,0.,0.],[0.;3]),
             ("UniversalConstraint",json!({}),[0.;3],[0.;3]),
+            ("HingeConstraint",json!({}),[0.,3.,0.],[0.;3]),
+            ("HingeConstraint",json!({}),[3.,0.,0.],[3.,0.,0.]),
+            ("HingeConstraint",json!({"LimitsEnabled":true,"LowerAngle":-1.,"UpperAngle":1.,
+                "Restitution":0.5}),[6.,0.,0.],[-3.,0.,0.]),
+            ("HingeConstraint",json!({"ActuatorType":1,"MotorMaxTorque":160.,
+                "AngularVelocity":7.}),[0.;3],[0.5,0.,0.]),
+            ("HingeConstraint",json!({"ActuatorType":{"$enum":{"value":1}},"MotorMaxTorque":10000.,
+                "AngularVelocity":7.,"MotorMaxAcceleration":60.}),[0.;3],[0.25,0.,0.]),
+            ("HingeConstraint",json!({"ActuatorType":2,"ServoMaxTorque":10000.,
+                "AngularSpeed":2.,"TargetAngle":45.}),[0.;3],[2.,0.,0.]),
         ] {
             for reverse in [false,true] {
                 let parents = HashMap::from([("Part".into(),"BasePart".into()),(class.into(),"Constraint".into())]);
@@ -1050,6 +1060,11 @@ mod scene_cache_tests {
                 let start = PartFrame {id:1,position:[1.;3],rotation:rove_client_core::physics::IDENTITY_ROTATION,
                     linear:[2.;3],angular:spin};
                 let out = dynamics::step_traced(&start,[2.;3],1./240.,0.,&loads,&[],&mut |_,_,_| {}).unwrap();
+                let mut expected = expected;
+                if settings.get("ActuatorType").is_some() {
+                    if !reverse { expected[0] *= -1.; }
+                    assert!((out.rotation[7]-(expected[0]/240_f64).sin()).abs()<1e-7,"{settings} {out:?}");
+                }
                 for i in 0..3 {
                     assert!(out.position[i].abs()<1e-7 && out.linear[i].abs()<1e-7,"{out:?}");
                     assert!((out.angular[i]-expected[i]).abs()<1e-6,"{settings} {out:?}");
@@ -1060,8 +1075,8 @@ mod scene_cache_tests {
     }
 
     #[test]
-    fn owned_plane_socket_and_torsion_react_by_mass_and_inertia() {
-        for (class,a,b) in ["PlaneConstraint","BallSocketConstraint","TorsionSpringConstraint"].into_iter()
+    fn owned_joints_react_by_mass_and_inertia() {
+        for (class,a,b) in ["PlaneConstraint","BallSocketConstraint","TorsionSpringConstraint","HingeConstraint"].into_iter()
             .flat_map(|c|[(c,"a","b"),(c,"b","a")]) {
             let torsion = class=="TorsionSpringConstraint";
             let frame = if torsion {json!({"position":[0,1,0],"rotation":[0,-1,0,1,0,0,0,0,1]})}
@@ -1080,7 +1095,8 @@ mod scene_cache_tests {
                     "CFrame":frame}},
                 {"id":"joint","class_name":class,"parent":"ws","received_creation_complete":true,
                     "properties":{"Enabled":true,"Attachment0":{"$ref":a},"Attachment1":{"$ref":b},
-                        "MaxTorque":160.,"Stiffness":1000.}}
+                        "MaxTorque":160.,"Stiffness":1000.,"ActuatorType":1,
+                        "MotorMaxTorque":160.,"AngularVelocity":5.}}
             ]));
             let view = store.view();
             let mut owner = OwnedPartPoses::default();
@@ -1096,6 +1112,14 @@ mod scene_cache_tests {
                 let x = if torsion {4.*i as f64} else {8./3.};
                 let spin = if torsion {[0.5,-0.25][i]} else {0.};
                 assert!((part.position[0]-x).abs()<1e-6,"{part:?}");
+                if class=="HingeConstraint" {
+                    // I_pivot = I_center + m*r^2. Each center must move
+                    // opposite its socket velocity to keep the pin stationary.
+                    let rate = [-0.2,0.1][i] * if a=="a" {1.} else {-1.};
+                    assert!((part.angular[0]-rate).abs()<1e-6,"{part:?}");
+                    assert!((part.linear[2]+rate).abs()<1e-6,"{part:?}");
+                    continue;
+                }
                 assert_eq!(part.linear,[0.;3]);
                 assert!((part.angular[2]-spin).abs()<1e-7,"{part:?}");
                 assert_eq!(&part.angular[..2],&[0.;2]);
