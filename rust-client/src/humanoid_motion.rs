@@ -450,7 +450,7 @@ impl Motion {
         // The foot cast assumes uninterrupted horizontal travel. Before
         // committing to a fast landing, check for walls that divert it.
         // Recast from each impact with the remaining tangent and fall time.
-        let mut clear_end = None;
+        let mut flight_probe = None;
         if !was_grounded && fall > 0. && dt > 0. && (world.len() > 1 || input.floor_hint.is_some()) {
             let mut path = v.map(|s| s.clamp(-speed_limit, speed_limit));
             let mut origin = self.position;
@@ -465,12 +465,13 @@ impl Motion {
                     break;
                 }
                 let target = [origin[0] + path[0] * until, height, origin[2] + path[2] * until];
-                let Some((_, hit)) = first_side_hit(world, origin, target, path, dims, scratch) else {
-                    // Reuse only the original unbroken segment. A slide
-                    // starts elsewhere and still needs full resolution.
-                    if origin == self.position { clear_end = Some(target); }
-                    break;
+                let result = first_side_hit(world, origin, target, path, dims, scratch);
+                let result = if origin == self.position {
+                    &flight_probe.insert(FlightProbe { end: target, hit: result }).hit
+                } else {
+                    &result
                 };
+                let Some((_, hit)) = result else { break };
                 let elapsed = until * hit.fraction;
                 let vy = path[1] + (end_vy - path[1]) * (elapsed / remaining);
                 origin[1] += (path[1] + vy) * 0.5 * elapsed;
@@ -804,7 +805,7 @@ impl Motion {
                 // Carry any lateral clipping on the rise into the descent.
                 let mut clipped = peak;
                 let before = flight;
-                sweep_body_sides(world, start, &mut clipped, &mut flight, dims, scratch, &mut |id, hit| {
+                sweep_body_sides(world, start, &mut clipped, &mut flight, dims, scratch, None, &mut |id, hit| {
                     let mut hit = correct_side(id, hit, Some((incoming_y, up)), fraction);
                     if let Some(c) = &mut hit { c.fraction *= fraction; }
                     touch(id, hit);
@@ -835,13 +836,12 @@ impl Motion {
                 } else {
                     Some((incoming_y, incoming_y + (end_vy - incoming_y) * fraction))
                 };
-                if start != self.position || clear_end != Some(at) {
-                    sweep_body_sides(world, start, &mut clipped, &mut flight, dims, scratch, &mut |id, hit| {
-                        let mut hit = correct_side(id, hit, speeds, duration);
-                        if let Some(c) = &mut hit { c.fraction = offset + duration * c.fraction; }
-                        touch(id, hit);
-                    });
-                }
+                let probe = flight_probe.as_mut().filter(|q| start == self.position && q.end == at);
+                sweep_body_sides(world, start, &mut clipped, &mut flight, dims, scratch, probe, &mut |id, hit| {
+                    let mut hit = correct_side(id, hit, speeds, duration);
+                    if let Some(c) = &mut hit { c.fraction = offset + duration * c.fraction; }
+                    touch(id, hit);
+                });
                 for axis in [0, 2] {
                     p[axis] += clipped[axis] - at[axis];
                 }
@@ -856,13 +856,12 @@ impl Motion {
                 offset = fraction;
                 remaining_arc = None;
             }
-            if start != self.position || clear_end != Some(p) {
-                sweep_body_sides(world, start, &mut p, &mut v, dims, scratch, &mut |id, hit| {
-                    let mut hit = correct_side(id, hit, remaining_arc, 1. - offset);
-                    if let Some(c) = &mut hit { c.fraction = offset + (1. - offset) * c.fraction; }
-                    touch(id, hit);
-                });
-            }
+            let probe = flight_probe.as_mut().filter(|q| carry_start.is_none() && start == self.position && q.end == p);
+            sweep_body_sides(world, start, &mut p, &mut v, dims, scratch, probe, &mut |id, hit| {
+                let mut hit = correct_side(id, hit, remaining_arc, 1. - offset);
+                if let Some(c) = &mut hit { c.fraction = offset + (1. - offset) * c.fraction; }
+                touch(id, hit);
+            });
         }
         // Resolution visits the deepest overlap first, not necessarily
         // the first impact. Replay once, matching each wall by collider.
@@ -875,7 +874,7 @@ impl Motion {
                 let rows = impacts.insert([const { None }; MAX_SIDE_HITS]);
                 let mut slots = rows.iter_mut();
                 let mut segment = |start, mut end, mut velocity, offset: f64, duration: f64, initial| {
-                    sweep_body_sides(world, start, &mut end, &mut velocity, dims, scratch, &mut |other, contact| {
+                    sweep_body_sides(world, start, &mut end, &mut velocity, dims, scratch, None, &mut |other, contact| {
                         let contact = correct_side(other, contact, initial, duration);
                         if let (Some(slot), Some(mut c)) = (slots.next(), contact) {
                             c.fraction = offset + duration * c.fraction;
@@ -1041,6 +1040,13 @@ fn body_capsule(p: Vec3, dims: &Dimensions) -> (f64, f64, f64) {
 
 const MAX_SIDE_HITS: usize = 4;
 
+// Only the first segment from the step's original position is reusable.
+// A missing hit means this exact path was already checked and clear.
+struct FlightProbe {
+    end: Vec3,
+    hit: Option<(u32, BodyContact)>,
+}
+
 #[cfg(test)]
 thread_local! {
     static SIDE_QUERIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -1108,13 +1114,20 @@ fn first_side_hit(
 
 /// Clip only lateral motion. Floor probes and the head sweep own vertical
 /// motion. Recast the remaining tangent so the next wall can stop a slide.
+#[allow(clippy::too_many_arguments)]
 fn sweep_body_sides(
     world: &CollisionWorld, mut start: Vec3, end: &mut Vec3, velocity: &mut Vec3,
-    dims: &Dimensions, scratch: &mut Vec<u32>, touch: &mut impl FnMut(u32, Option<BodyContact>),
+    dims: &Dimensions, scratch: &mut Vec<u32>, mut probe: Option<&mut FlightProbe>,
+    touch: &mut impl FnMut(u32, Option<BodyContact>),
 ) {
     let mut elapsed = 0.;
     for _ in 0..MAX_SIDE_HITS {
-        let Some((id, mut hit)) = first_side_hit(world, start, *end, *velocity, dims, scratch) else { return };
+        let result = match probe.take() {
+            Some(q) => q.hit.take(),
+            None => first_side_hit(world, start, *end, *velocity, dims, scratch),
+        };
+        let Some((id, mut hit)) = result else { return };
+        hit.velocity = *velocity;
         elapsed += (1. - elapsed) * hit.fraction;
         hit.fraction = elapsed;
         start = hit.position;
@@ -1403,6 +1416,24 @@ mod tests {
                 assert!(hits.iter().any(|&(i, t)| i == 2 && (t - 0.5625).abs() < 1e-6), "{hits:?}");
             }
         }
+    }
+
+    #[test]
+    fn fast_fall_reuses_wall_probe_without_losing_contact_velocity() {
+        let world = floor_world(vec![block([2.05, 8., 0.], [0.1, 16., 10.])]);
+        let fast = Params::new(240., 0., DEFAULT_MAX_SLOPE_ANGLE);
+        let mut m = Motion::new([0., 10., 0.], [240., -240., 0.], false);
+        let mut hits = Vec::new();
+        SIDE_QUERIES.with(|n| n.set(0));
+        m.step_with_contacts(&world, &r15(), &fast, &input([1., 0., 0.]), 1./60.,
+            &mut vec![], false, true, |_| ([0.; 3], 0., [0.; 2]),
+            |id, hit| if let Some(c) = hit { hits.push((id, c)); });
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].0, 1);
+        assert_eq!(hits[0].1.velocity, [240., -240., 0.]);
+        assert!((hits[0].1.fraction - 1.25/4.).abs() < 1e-6);
+        assert!((m.position[0] - 1.25).abs() < 1e-5);
+        assert_eq!(SIDE_QUERIES.with(|n| n.get()), 1);
     }
 
     #[test]
