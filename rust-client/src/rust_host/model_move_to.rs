@@ -176,27 +176,7 @@ fn lift(ctx: &WorldRef, id: &str, ids: &[String], next: &[Record]) -> mlua::Resu
     let mut intervals = Vec::new();
     let mut pairs = 0usize;
     let mut branches = 0usize;
-    for candidate in descendants(ctx, &root)? {
-        if excluded.contains(candidate.as_str())
-            || !world::is_a(ctx, &candidate, "BasePart")
-            || world::is_a(ctx, &candidate, "Terrain")
-            || world::get_property(ctx, &candidate, "CanCollide")
-                .ok()
-                .and_then(|v| v.as_bool())
-                == Some(false)
-        {
-            continue;
-        }
-        if containing_root(ctx, &candidate)?.as_deref() != Some(root.as_str()) {
-            continue;
-        }
-        // Only received geometry with known Size can obstruct placement. Meshes
-        // use their part bounds; voxel terrain and exact mesh interiors are not handled here.
-        let Ok(Some(obstacle)) =
-            frame(ctx, &candidate, "CFrame").and_then(|f| optional_box_pose(ctx, &candidate, f))
-        else {
-            continue;
-        };
+    let mut visit = |obstacle: BoxPose| -> mlua::Result<()> {
         let area = obstacle.footprint();
         let mut index = 0;
         while index < tree.len() {
@@ -224,6 +204,50 @@ fn lift(ctx: &WorldRef, id: &str, ids: &[String], next: &[Record]) -> mlua::Resu
                     intervals.push(interval);
                 }
             }
+        }
+        Ok(())
+    };
+    for candidate in descendants(ctx, &root)? {
+        let terrain = world::is_a(ctx, &candidate, "Terrain");
+        if excluded.contains(candidate.as_str())
+            || (!terrain && !world::is_a(ctx, &candidate, "BasePart"))
+            || world::get_property(ctx, &candidate, "CanCollide")
+                .ok()
+                .and_then(|v| v.as_bool())
+                == Some(false)
+        {
+            continue;
+        }
+        if containing_root(ctx, &candidate)?.as_deref() != Some(root.as_str()) {
+            continue;
+        }
+        if terrain {
+            // A lift onto one obstacle may reach another above it. Include
+            // the whole column, but only within the model's horizontal span.
+            let area = tree[0].bounds;
+            let bottom = moving.iter().map(|(_, part)| {
+                part.frame.p[1] - (0..3).map(|i| part.frame.r[3 + i].abs() * part.half[i]).sum::<f64>()
+            }).fold(f64::INFINITY, f64::min);
+            let mut result = Ok(());
+            crate::rust_host::geometry::terrain_voxels::touches_solid(
+                ctx, &candidate, [area.min[0], bottom, area.min[1]],
+                [area.max[0], f64::MAX, area.max[1]],
+                |low, high| {
+                    result = visit(BoxPose {
+                        frame: Frame {
+                            p: std::array::from_fn(|i| (low[i] + high[i]) * 0.5),
+                            ..Frame::identity()
+                        },
+                        half: std::array::from_fn(|i| (high[i] - low[i]) * 0.5),
+                    });
+                    result.is_err()
+                },
+            );
+            result?;
+        } else if let Ok(Some(obstacle)) =
+            frame(ctx, &candidate, "CFrame").and_then(|f| optional_box_pose(ctx, &candidate, f))
+        {
+            visit(obstacle)?;
         }
     }
     intervals.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));

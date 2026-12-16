@@ -4,11 +4,14 @@ use serde_json::json;
 use std::time::{Duration, Instant};
 
 fn run(source: &str) {
+    run_with_nodes(source, vec![]);
+}
+
+fn run_with_nodes(source: &str, mut nodes: Vec<serde_json::Value>) {
+    nodes.push(json!({"id":"workspace","class_name":"Workspace","name":"Workspace","properties":{}}));
     let mut vm = Runtime::new(
         json!({"version":1,"sequence":1,
-            "services":{"Workspace":"workspace"},"nodes":[
-            {"id":"workspace","class_name":"Workspace","name":"Workspace","properties":{}}
-        ]}),
+            "services":{"Workspace":"workspace"},"nodes":nodes}),
         32,
     )
     .unwrap();
@@ -44,6 +47,39 @@ fn run(source: &str) {
         vm.take_movement_intents().is_empty(),
         "ordinary models must stay local"
     );
+}
+
+#[test]
+fn terrain_lift_combines_solid_layers_with_parts_but_skips_water_and_air() {
+    run_with_nodes(r#"
+        local root=part(nil,CFrame.new(-20,1,0));m.PrimaryPart=root
+        local ledge=part(workspace,CFrame.new(2,5,2))
+        m:MoveTo(Vector3.new(2,1,2));same(root.CFrame,CFrame.new(2,7,2))
+        m:MoveTo(root.Position);same(root.CFrame,CFrame.new(2,7,2))
+        for _,x in {6,10} do
+            m:MoveTo(Vector3.new(x,1,2));same(root.CFrame,CFrame.new(x,1,2))
+        end
+    "#, vec![json!({"id":"terrain","class_name":"Terrain","name":"Terrain","parent":"workspace",
+        "properties":{"CollisionGeometry":{"kind":"voxel_grid","origin":[0,0,0],
+            "cell_size":[4,2,4],"dimensions":[3,2,1],"occupancy":[true,true,true,true,false,false],
+            "materials":[896,896,2048,2048,896,896]}}})]);
+}
+
+#[test]
+fn placement_follows_terrain_edits_under_a_secondary_part() {
+    run_with_nodes(r#"
+        local t=workspace.Terrain
+        local root=part(nil,CFrame.new(-20,1,0));m.PrimaryPart=root
+        local wing=part(nil,CFrame.new(-12,1,0))
+        local size=Vector3.new(4,4,4)
+        local goal=Vector3.new(-6,1,2)
+        for _,material in {Enum.Material.Rock,Enum.Material.Air,Enum.Material.Water} do
+            t:FillBlock(CFrame.new(2,2,2),size,material)
+            m:MoveTo(goal)
+            local y=if material==Enum.Material.Rock then 5 else 1
+            same(root.CFrame,CFrame.new(-6,y,2));same(wing.CFrame,CFrame.new(2,y,2))
+        end
+    "#, vec![json!({"id":"terrain","class_name":"Terrain","name":"Terrain","parent":"workspace","properties":{}})]);
 }
 
 #[test]
