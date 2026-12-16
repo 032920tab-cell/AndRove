@@ -89,6 +89,8 @@ struct Predicted {
     step: u32,
     body: rove_client_core::physics::BodyState,
     rotation: [f64; 9],
+    /// Horizontal launch contribution, separate from walking input.
+    seat_launch: [f32; 2],
 }
 
 #[derive(Debug)]
@@ -259,7 +261,10 @@ impl Rewind {
     }
 
     fn snapshot(&self, step: u32, simulator: &LivePhysicsSimulator) -> Predicted {
-        Predicted { step, body: simulator.state, rotation: simulator.rotation }
+        Predicted {
+            step, body: simulator.state, rotation: simulator.rotation,
+            seat_launch: simulator.seat_launch.map(|v| v as f32),
+        }
     }
 
     fn push_history(&mut self, predicted: Predicted) {
@@ -615,15 +620,22 @@ impl Rewind {
         }
         let vertical_mismatch = (pose.velocity[1] - predicted.body.velocity[1]).abs() > VERTICAL_SPEED_TOLERANCE
             || (grounded && !predicted.body.grounded);
+        // A rider can be stopped before the position error grows. Compare
+        // against the labeled step, since nearby steps can have other input.
+        let at_step = self.history[index];
+        let launch_mismatch = at_step.seat_launch != [0.; 2] && [0, 2].into_iter().any(|axis| {
+            (pose.velocity[axis] - at_step.body.velocity[axis]).abs() > 0.1
+        });
+        let correct = error > POSITION_TOLERANCE || vertical_mismatch || launch_mismatch;
         let r = |v: [f64; 3]| v.map(|x| (x * 100.0).round() / 100.0);
         self.trace.push_back(serde_json::json!([server_step, current, best as i64 - index as i64, (error * 1000.0).round() / 1000.0,
             r(pose.center), r(predicted.body.center), (pose.velocity[1] * 10.0).round() / 10.0, grounded,
-            error > POSITION_TOLERANCE || vertical_mismatch, predicted.body.grounded, (predicted.body.velocity[1] * 10.0).round() / 10.0,
+            correct, predicted.body.grounded, (predicted.body.velocity[1] * 10.0).round() / 10.0,
             self.floor.map(|f| (f.0 * 100.0).round() / 100.0)]));
         if self.trace.len() > TRACE_LEN {
             self.trace.pop_front();
         }
-        if error <= POSITION_TOLERANCE && !vertical_mismatch {
+        if !correct {
             self.matched += 1;
             return Ok(());
         }
@@ -633,8 +645,25 @@ impl Rewind {
         // At the pose's own step: resetting at the matched step instead
         // would feed the label error back into every later comparison.
         let step_at = server_step;
-        let rotation = self.history[index].rotation;
-        self.adopt(simulator, &pose, grounded, rotation);
+        self.adopt(simulator, &pose, grounded, at_step.rotation);
+        // A correction after launch won't replay the release input. Remove
+        // the walking contribution from that step (not the current input)
+        // so replay adds steering exactly once. Never create launch drift
+        // on a normal jump or carry it through a landing or teleport.
+        if !grounded && !at_step.body.grounded && at_step.seat_launch != [0.; 2]
+            && error <= SMOOTH_LIMIT && simulator.mover_velocity.is_none() && !simulator.free_motion
+        {
+            simulator.seat_launch = [0, 2].map(|axis| {
+                let old = f64::from(at_step.seat_launch[axis / 2]);
+                let steering = at_step.body.velocity[axis] - old;
+                let drift = pose.velocity[axis] - steering;
+                if pose.velocity[axis] == 0. || !drift.is_finite() || drift.abs() > 1.0e6 {
+                    0.
+                } else {
+                    drift
+                }
+            });
+        }
         self.history.truncate(index);
         self.push_history(self.snapshot(step_at, simulator));
         let mut step = step_at;

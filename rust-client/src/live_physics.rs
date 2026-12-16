@@ -5911,6 +5911,37 @@ mod tests {
     }
 
     #[test]
+    fn midair_vehicle_correction_preserves_only_the_server_confirmed_drift() {
+        use prediction_rewind::{Rewind, SeatLaunch, StepInput};
+        let mut sim = LivePhysicsSimulator::from_received(snapshot()).unwrap();
+        let mut rewind = Rewind::default();
+        rewind.advance(&mut sim, 100, None, 0.).unwrap();
+        rewind.record_input(1, 101, StepInput { direction: [1., 0., 0.], jump: Some(50.) });
+        rewind.record_seat_launch(SeatLaunch {
+            position: [0., 10., 0.], rotation: sim.rotation, velocity: [6., 0., 0.], speed: 50.,
+        });
+        rewind.record_input(2, 106, StepInput::default());
+        rewind.advance(&mut sim, 110, None, 0.).unwrap();
+        assert_eq!(sim.state.velocity[0], 6.);
+        // The server saw 10 studs/s walking plus 4 studs/s of vehicle motion.
+        // The rider stopped steering at step 106, after this correction.
+        let mut pose = server_pose(104, [1., 10.8, 0.], 47.);
+        pose.velocity[0] = 14.;
+        rewind.advance(&mut sim, 110, Some(pose), 0.).unwrap();
+        assert_eq!(rewind.report()["replayed_steps"], 6);
+        assert_eq!(sim.state.velocity[0], 4.);
+        assert!((sim.state.center[0] - 1. - (14. + 5. * 4.) / 240.).abs() < 1e-6);
+        assert!(!rewind.jumped);
+        // An authoritative stop must cancel the retained launch velocity.
+        let stopped_x = sim.state.center[0] - 8. / 240.;
+        let stop = server_pose(108, [stopped_x, 11.55, 0.], 43.73);
+        rewind.advance(&mut sim, 110, Some(stop), 0.).unwrap();
+        assert_eq!(sim.state.velocity[0], 0.);
+        assert_eq!(sim.state.center[0], stopped_x);
+        assert_eq!(rewind.report()["replayed_steps"], 8);
+    }
+
+    #[test]
     fn server_prediction_releases_a_moving_seat_once_at_the_jump_step() {
         let mut world = head_primary_world(7, true);
         world.apply_delta(&serde_json::json!({"version":1,"delta":true,"sequence":7,"actions":[
