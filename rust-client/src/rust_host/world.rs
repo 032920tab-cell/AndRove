@@ -6130,10 +6130,10 @@ fn set_property_value_watched(
     {
         super::geometry::ParentMotion::capture(ctx, id, &value)
     } else { None };
-    let (split, join) = if matches!(key, "Enabled" | "IsKinematic" | "Parent" | "Part0" | "Part1" | "Attachment0" | "Attachment1")
+    let rigid_edit = matches!(key, "Enabled" | "IsKinematic" | "Parent" | "Part0" | "Part1" | "Attachment0" | "Attachment1")
         && class.as_deref().is_some_and(super::joint_graph::rigid_class)
-        && old_value.as_ref() != Some(&value)
-        && ctx.borrow().nodes.server_owned(id) == Some(false)
+        && old_value.as_ref() != Some(&value);
+    let (split, join) = if rigid_edit && ctx.borrow().nodes.server_owned(id) == Some(false)
     {
         let split = if old_value.as_ref().is_some_and(|old| !old.is_null()) {
             super::geometry::SplitMotion::capture(ctx, id, &[])
@@ -6255,6 +6255,11 @@ fn set_property_value_watched(
         // Header fields are unchanged: an untouched received record keeps its
         // shared form and gains only this data.
         world.nodes.data_mut(id).unwrap().local_overrides.insert_ref(key, &value);
+    }
+    // Capturing split/join motion can cache the pre-write graph again.
+    // Observers, including live mass selectors, need the new components.
+    if rigid_edit {
+        super::joint_graph::note_topology_ids(&mut world, [id]);
     }
     if key.ends_with("Content") {
         world.assets.bind(id, key, &value);

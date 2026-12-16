@@ -5330,8 +5330,25 @@ fn for_each_mass_contributor(
 }
 
 fn mass_assembly_value(ctx: &WorldRef, id: &str, key: &str) -> mlua::Result<Json> {
-    let is_center = key == "AssemblyCenterOfMass";
     let members = mass_assembly_members(ctx, id)?;
+    mass_value_for_members(ctx, id, key, members)
+}
+
+pub(super) fn query_mass(
+    ctx: &WorldRef, id: &str, key: &str, work: &mut usize,
+) -> mlua::Result<Json> {
+    if key == "Mass" {
+        return Ok(json!(part_mass_properties::read(ctx, id)? as f32 as f64));
+    }
+    let members = mass_assembly_members(ctx, id)?;
+    *work = work.saturating_add(members.len());
+    mass_value_for_members(ctx, id, key, members)
+}
+
+fn mass_value_for_members(
+    ctx: &WorldRef, id: &str, key: &str, members: Vec<String>,
+) -> mlua::Result<Json> {
+    let is_center = key == "AssemblyCenterOfMass";
     if let Ok(value) = world::get_property(ctx, id, key) {
         if !value.is_null() && !mass_assembly_authored(ctx, id, &members, is_center)
             && mass_assembly_report_current(ctx, id, &members, key)? {

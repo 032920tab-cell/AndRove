@@ -36,7 +36,11 @@ impl Comparison {
                 limit,
                 greater,
                 inclusive,
-            } => value.as_f64().is_some_and(|v| {
+            } => value.as_f64().or_else(|| match value.get("$number")?.as_str()? {
+                "inf" => Some(f64::INFINITY),
+                "-inf" => Some(f64::NEG_INFINITY),
+                _ => None,
+            }).is_some_and(|v| {
                 *inclusive && v == *limit || if *greater { v > *limit } else { v < *limit }
             }),
         }
@@ -461,7 +465,16 @@ impl Eval<'_> {
                     class.to_owned()
                 };
                 let key = super::canonical_member(&class, key);
-                match get_property(self.ctx, id, &key) {
+                let value = if matches!(key, "Mass" | "AssemblyMass") && super::class_is_a(&class, "BasePart") {
+                    let value = crate::rust_host::geometry::query_mass(self.ctx, id, key, &mut self.work);
+                    if self.work > 2_000_000 {
+                        return Err("selector work limit exceeded".into());
+                    }
+                    value
+                } else {
+                    get_property(self.ctx, id, key)
+                };
+                match value {
                     Ok(value) => Ok(expected.matches(&value)),
                     Err(_) if !self.live && property_is_known(&class, &key) => {
                         Err("query property is unavailable in this snapshot".into())
@@ -651,6 +664,7 @@ impl Selector {
             list.iter().flatten().flat_map(|step| &step.filters).map(|filter| match filter {
                 Filter::All | Filter::Name(_) | Filter::Class(_) => Inputs::Hierarchy,
                 Filter::Tag(_) | Filter::Attribute(..) => Inputs::Metadata,
+                Filter::Property(key, _) if matches!(key.as_str(), "Mass" | "AssemblyMass") => Inputs::Metadata,
                 Filter::Property(..) => Inputs::Properties,
                 Filter::Not(inner) | Filter::Has(inner) => dependencies(inner),
                 Filter::InRadius(_, inner) => Inputs::Spatial.max(dependencies(inner)),
@@ -666,6 +680,9 @@ impl Selector {
             list.iter().all(|chain| {
                 chain.len() == 1 && chain[0].filters.iter().all(|filter| match filter {
                     Filter::Not(inner) => local(inner),
+                    // A material variant, welded neighbor or joint can
+                    // change the result without writing to the candidate.
+                    Filter::Property(key, _) if matches!(key.as_str(), "Mass" | "AssemblyMass") => false,
                     Filter::Has(_) | Filter::InRadius(..) => false,
                     _ => true,
                 })

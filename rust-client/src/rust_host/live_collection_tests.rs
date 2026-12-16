@@ -316,6 +316,51 @@ fn received_updates_subtree_moves_and_legacy_collection_lookup() -> Result<()> {
 }
 
 #[test]
+fn mass_selectors_follow_welded_members_and_anchor_changes() -> Result<()> {
+    let (lua, _world, _queue) = setup()?;
+    lua.load(r#"
+        local a=Instance.new("Part",folder)
+        a.Name="Root"
+        a.Size=Vector3.one
+        local b=Instance.new("Part",folder)
+        b.Size=Vector3.one
+        local weld=Instance.new("WeldConstraint",folder)
+        weld.Part0=a; weld.Part1=b
+        local heavy=cs:CreateCollection("Part#Root[AssemblyMass>10]",folder)
+        local large=cs:CreateCollection("Part[Mass>10]",folder)
+        local events=""
+        function heavy.OnAdded(p) assert(p==a); events ..= "+" end
+        function heavy.OnRemoved(p) assert(p==a); events ..= "-" end
+        local function check(n,m)
+            assert((a.AssemblyMass>10)==(n==1))
+            assert(heavy:GetCount()==n,"live assembly")
+            assert(large:GetCount()==m,"live part")
+            assert(#folder:QueryDescendants("Part#Root[AssemblyMass>10]")==n,"assembly")
+            assert(#folder:QueryDescendants("Part[Mass>10]")==m,"part")
+        end
+        check(0,0)
+        b.Size=Vector3.one*4
+        check(1,1)
+        weld.Enabled=false
+        assert(events=="+-",events)
+        check(0,1)
+        weld.Enabled=true
+        assert(events=="+-+",events)
+        check(1,1)
+        weld.Part1=nil
+        check(0,1)
+        weld.Part1=b
+        check(1,1)
+        b.Size=Vector3.one
+        check(0,0)
+        b.Anchored=true
+        check(1,0)
+        b.Anchored=false
+        check(0,0)
+    "#).exec()
+}
+
+#[test]
 fn nested_selectors_only_rescan_for_inputs_they_read() -> Result<()> {
     let (lua, world, _queue) = setup()?;
     lua.load(r#"
