@@ -321,6 +321,7 @@ struct LocalPhysicsState {
     // A preview WorldModel has its own simulation clock. Stepping it cannot
     // end the Workspace's contacts, or keep the automatic simulation awake.
     active_touches: HashMap<String, ContactSample>,
+    contact_header_epoch: u64,
     /// The last world root scan (see `WorkspaceScan`).
     scan: Option<Rc<WorkspaceScan>>,
     /// Geometry sampled once per step, shared across unchanged frames.
@@ -1014,6 +1015,7 @@ impl LocalPhysicsState {
         self.active_humanoids.clear();
         self.local_owned_humanoids.clear();
         self.active_touches.clear();
+        self.contact_header_epoch = u64::MAX;
         self.scan = None;
         self.scene = None;
         self.parts_cursor = None;
@@ -1128,6 +1130,33 @@ fn resolve_default_world_root(
     ws.ok_or_else(|| err("Workspace is unavailable"))
 }
 
+// Explicit steps can visit multiple worlds before the next automatic
+// frame. Retire departed pairs before a destination can start them again.
+// Keep a separate cursor so manual steps never acknowledge idle/sleep edits.
+fn retire_departed_contacts(
+    lua: &Lua, w: &world::World, state: &mut LocalPhysicsState,
+) -> Vec<TouchPair> {
+    let mut ended = Vec::new();
+    let epoch = w.nodes.header_epoch();
+    if state.contact_header_epoch == epoch { return ended; }
+    state.contact_header_epoch = epoch;
+    state.active_touches.retain(|root, sample| {
+        if !w.nodes.is_live(root) { return false; }
+        let member = |id: &str| in_world_root(w, id, root);
+        sample.pairs.retain(|pair| {
+            let (a, b) = pair;
+            if member(a) && member(b) { return true; }
+            if signals::may_observe_touches(lua) && w.nodes.is_live(a) && w.nodes.is_live(b) {
+                ended.push(pair.clone());
+            }
+            false
+        });
+        sample.controller_contacts.retain(|c| member(&c.root) && member(&c.surface));
+        !sample.pairs.is_empty()
+    });
+    ended
+}
+
 fn step_physics_method(
     lua: &Lua,
     ctx: &world::WorldRef,
@@ -1217,7 +1246,7 @@ fn step_physics_method(
         )?;
         crate::rust_host::movement::flush_joint_poses(lua, ctx)?;
     }
-    {
+    let departed = {
         let mut st = state_ref.borrow_mut();
         prepare_commands(ctx, &mut st);
         st.paused_activity = false;
@@ -1226,7 +1255,12 @@ fn step_physics_method(
             // for a sleeping assembly that it is not going to integrate.
             refresh_sleepers(ctx, &mut st, root_id);
         }
+        retire_departed_contacts(lua, &ctx.borrow(), &mut st)
+    };
+    for (a, b) in departed {
+        fire_pair_touch(lua, ctx, &a, &b, "TouchEnded")?;
     }
+    if !ctx.borrow().nodes.is_live(root_id) { return Ok(MultiValue::new()); }
     run_simulation(
         lua,
         ctx,
@@ -1645,7 +1679,7 @@ pub(crate) fn step_auto(lua: &Lua, ctx: &world::WorldRef, elapsed: f64) -> mlua:
         elapsed.min(MAX_AUTO_DT),
     );
 
-    let mut preview_ended = Vec::new();
+    let departed;
     let should_run = {
         let mut st = state_rc.borrow_mut();
         // Movement queues and the mutation journal can still mention objects
@@ -1654,34 +1688,12 @@ pub(crate) fn step_auto(lua: &Lua, ctx: &world::WorldRef, elapsed: f64) -> mlua:
         let w = ctx.borrow();
         st.idle_record_epoch = record_epoch;
         let check_contacts = refresh_sleepers(ctx, &mut st, &workspace_id);
+        departed = retire_departed_contacts(lua, &w, &mut st);
         st.active_roots.retain(|id| w.nodes.is_live(id));
         st.active_humanoids.retain(|id, _| w.nodes.is_live(id));
         if st.idle_header_epoch != header_epoch {
             st.idle_header_epoch = header_epoch;
             st.local_owned_humanoids.retain(|id| w.nodes.is_live(id));
-            st.active_touches.retain(|root, sample| {
-                let pairs = &mut sample.pairs;
-                if !w.nodes.is_live(root) {
-                    return false;
-                }
-                if root == &workspace_id {
-                    // The automatic step still needs live departed pairs
-                    // to dispatch TouchEnded. Previews may never step again.
-                    pairs.retain(|(a, b)| w.nodes.is_live(a) && w.nodes.is_live(b));
-                } else {
-                    let member = |id: &str| in_world_root(&w, id, root);
-                    pairs.retain(|pair| {
-                        let (a, b) = pair;
-                        if member(a) && member(b) { return true; }
-                        if signals::may_observe_touches(lua) && w.nodes.is_live(a) && w.nodes.is_live(b) {
-                            preview_ended.push(pair.clone());
-                        }
-                        false
-                    });
-                    sample.controller_contacts.retain(|c| member(&c.root) && member(&c.surface));
-                }
-                !pairs.is_empty()
-            });
             if st.scan.as_ref().is_some_and(|scan| !scan.current(&w)) {
                 st.scan = None;
                 st.scene = None;
@@ -1709,7 +1721,7 @@ pub(crate) fn step_auto(lua: &Lua, ctx: &world::WorldRef, elapsed: f64) -> mlua:
     drop(pins);
     // Publish after removing the pairs and releasing both borrows. A
     // callback can query or step the old preview without a second end.
-    for (a, b) in preview_ended {
+    for (a, b) in departed {
         fire_pair_touch(lua, ctx, &a, &b, "TouchEnded")?;
     }
     if !should_run {
@@ -12093,6 +12105,40 @@ mod tests {
         "#).exec().unwrap();
         poll();
         lua.load("assert(#calls==2)").exec().unwrap();
+    }
+
+    #[test]
+    fn manual_world_transfer_orders_departure_before_new_contact() {
+        let (lua, ctx, sched) = setup_world(Vec::new());
+        lua.load(r#"
+            local preview = Instance.new("WorldModel", workspace)
+            local other = Instance.new("WorldModel", workspace)
+            local folder = Instance.new("Folder", workspace)
+            local sensor = Instance.new("Part", folder)
+            sensor.Anchored = true
+            sensor.CanCollide = false
+            sensor.Size = Vector3.one * 8
+            sensor.Position = Vector3.yAxis * 30
+            local probe = Instance.new("Part", folder)
+            probe.Position = sensor.Position
+            events = {}
+            sensor.Touched:Connect(function(p)
+                if p == probe then table.insert(events, "+") end
+            end)
+            sensor.TouchEnded:Connect(function(p)
+                if p == probe then table.insert(events, "-") end
+            end)
+            workspace:StepPhysics(.01)
+            for _, root in {preview, other, workspace} do
+                folder.Parent = root
+                root:StepPhysics(.01)
+                assert(#sensor:GetTouchingParts() == 1)
+            end
+        "#).exec().unwrap();
+        pump_frames(&lua, &ctx, &sched, 2, 0.01);
+        lua.load(r#"assert(table.concat(events) == "+-+-+-+", table.concat(events))"#)
+            .exec().unwrap();
+        assert_eq!(ensure_state(&lua).borrow().active_touches.len(), 1);
     }
 
     #[test]
