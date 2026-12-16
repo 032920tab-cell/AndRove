@@ -800,21 +800,49 @@ impl Simulation {
                                 rotation: step_start.rotation,
                                 ..query
                             });
-                            let swept = allowed && !was_active && !started_inside && !overlaps
-                                && path.iter().any(|(start, end, duration)|
-                                    crate::rust_host::frame_phases::local_physics::owned_sensor_crosses(
-                                        start, *end, size, *duration, target, query.shape));
-                            let touched = started_inside || swept;
-                            let reentered = started_inside && overlaps && path.iter().any(|(start, end, duration)| {
-                                !target.overlaps(&PosedPrimitive {
-                                    position: start.position, rotation: start.rotation, ..query
-                                }) || crate::rust_host::frame_phases::local_physics::owned_sensor_separates(
-                                    start, *end, size, *duration, target, query.shape)
-                            });
+                            // Count alternating transitions in path order. A
+                            // rebound may cross an entire sensor before the
+                            // return leg ends inside it. Only ContactReports
+                            // should coalesce those passes for transmission.
+                            let mut flips = usize::from(was_active != started_inside);
+                            let mut inside = started_inside;
+                            let mut swept = false;
+                            if allowed && nearby {
+                                use crate::rust_host::frame_phases::local_physics::{
+                                    owned_sensor_crosses,owned_sensor_separates,
+                                };
+                                for (index,(start,end,duration)) in path.iter().enumerate() {
+                                    if index==0 && (start.position!=step_start.position ||
+                                        start.rotation!=step_start.rotation) {
+                                        let corrected = target.overlaps(&PosedPrimitive {
+                                            position:start.position,rotation:start.rotation,..query
+                                        });
+                                        flips += usize::from(inside!=corrected);
+                                        inside = corrected;
+                                    }
+                                    let next = path.get(index+1).map_or(overlaps,|(p,_,_)|
+                                        target.overlaps(&PosedPrimitive {
+                                            position:p.position,rotation:p.rotation,..query
+                                        }));
+                                    if inside!=next {
+                                        flips += 1;
+                                    } else if inside {
+                                        if owned_sensor_separates(start,*end,size,*duration,target,query.shape) {
+                                            flips += 2;
+                                        }
+                                    } else if owned_sensor_crosses(start,*end,size,*duration,target,query.shape) {
+                                        swept = true;
+                                        flips += 2;
+                                    }
+                                    inside = next;
+                                }
+                            }
+                            flips += usize::from(inside!=overlaps);
+                            if flips==0 { continue; }
+                            let reentered = flips>=if was_active {2} else {3};
                             if let Some(other) = parse_guid(&target.id) {
                                 let first = ((body.frame.id >> 32) as u32, body.frame.id as u32);
-                                if self.contact_samples.len() < 8 &&
-                                    (reentered || (!was_active && touched) || overlaps != (was_active || touched)) {
+                                if self.contact_samples.len() < 8 {
                                     self.contact_samples.push(json!({"source":id,"target":target.id,
                                         "at_seconds":now,"start":step_start.position,"end":body.frame.position,
                                         "target_center":bounds.center,"target_half_size":bounds.half_size,
@@ -823,13 +851,8 @@ impl Simulation {
                                         "started_inside":started_inside,"ended_inside":overlaps,
                                         "swept":swept,"reentered":reentered}));
                                 }
-                                if !was_active && touched { transitions.push((first,other,true)); }
-                                if reentered {
-                                    transitions.push((first, other, false));
-                                    transitions.push((first, other, true));
-                                }
-                                if overlaps != (was_active || touched) {
-                                    transitions.push((first,other,overlaps));
+                                for index in 0..flips.min(65usize.saturating_sub(transitions.len())) {
+                                    transitions.push((first,other,was_active ^ (index%2==0)));
                                 }
                             }
                         }
@@ -1807,6 +1830,41 @@ mod scene_cache_tests {
                     && (p.linear[2]+0.8*speed).abs()<1e-6,"{t} {p:?}");
             }
         });
+        }
+    }
+
+    #[test]
+    fn owned_sensor_rebound_records_each_pass_before_report_coalescing() {
+        let parents = HashMap::from([("Part".into(),"BasePart".into())]);
+        let store = created(json!([
+            {"id":"ws","class_name":"Workspace","received_creation_complete":true,
+                "properties":{"Gravity":0.,"TouchesUseCollisionGroups":false}},
+            {"id":"1:1","class_name":"Part","parent":"ws","received_creation_complete":true,
+                "properties":{"CanTouch":true,"CanCollide":true,"NetworkOwnerV3":9,"Size":{"$vector3":[2,2,2]},
+                    "CustomPhysicalProperties":{"$physical_properties":[1,0,1,1,1]}}},
+            {"id":"1:2","class_name":"Part","parent":"ws","received_creation_complete":true,
+                "properties":{"CanTouch":true,"CanCollide":false,"Anchored":true,"Size":{"$vector3":[0.5,4,4]},
+                    "CFrame":{"position":[0,0,0],"rotation_id":2}}},
+            {"id":"1:3","class_name":"TouchTransmitter","parent":"1:2","properties":{}},
+            {"id":"1:4","class_name":"Part","parent":"ws","received_creation_complete":true,
+                "properties":{"CanCollide":true,"Anchored":true,"Size":{"$vector3":[2,10,10]},
+                    "CustomPhysicalProperties":{"$physical_properties":[1,0,1,1,1]},
+                    "CFrame":{"position":[5,0,0],"rotation_id":2}}}
+        ]));
+        let view = store.view();
+        // From -3 to the wall at +3, then back through the sensor at 0.
+        for (travel,ends) in [(9.,1),(12.,2)] {
+            let mut owner = OwnedPartPoses::default();
+            owner.observe(&[json!({"kind":"OwnedPartCFrame","instance_id":"1:1","received_sequence":3,
+                "created_sequence":view.read_only_node("1:1").unwrap().created_sequence(),"received_owner":9,
+                "cframe":{"$cframe":{"position":[-3,0,0],"rotation":[1,0,0,0,1,0,0,0,1]}}})]);
+            owner.advance(&view,&parents,9,true,0.);
+            owner.simulation.bodies.get_mut("1:1").unwrap().frame.linear[0] = travel*240.;
+            let step = owner.advance(&view,&parents,9,true,1./240.);
+            assert!((step.parts[0].position[0]-(9.-travel)).abs()<1e-5);
+            let sim = &owner.simulation;
+            assert_eq!((sim.begins,sim.ends),(2,ends),"{travel}");
+            assert_eq!(sim.active.len(),usize::from(ends==1));
         }
     }
 
