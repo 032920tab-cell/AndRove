@@ -299,7 +299,8 @@ impl Motion {
         }
 
         let feet = bottom - dims.leg;
-        let diagonal = !was_grounded && !rising && fall > 0. && (v[0] != 0. || v[2] != 0.);
+        let falling = !was_grounded && !rising && fall > 0.;
+        let diagonal = falling && (v[0] != 0. || v[2] != 0.);
         // Skip the footprint rays entirely when falling through empty air.
         let empty = if diagonal && input.floor_hint.is_none() {
             let [x, y, z] = self.position;
@@ -310,8 +311,8 @@ impl Motion {
             scratch.is_empty()
         } else { false };
         let mut floor = if rising || empty { None } else { support_at(self.position, reach, scratch) };
-        if diagonal && !empty
-            && floor.is_none_or(|f| f.height < feet) {
+        if falling && !empty && floor.is_none_or(|f| f.height < feet)
+            && (diagonal || floor.is_some_and(|f| f.probe == 0 && (world.len() > 1 || input.floor_hint.is_some()))) {
             let dx = v[0].clamp(-speed_limit, speed_limit) * dt;
             let dz = v[2].clamp(-speed_limit, speed_limit) * dt;
             let [x, y, z] = self.position;
@@ -321,13 +322,31 @@ impl Motion {
                 world.falling_foot([x + ox, feet, z + oz], linear, bend, params.max_slope_cos, scratch)
                     .map(|(_, hit)| Floor { height: hit.position[1], normal: hit.normal, collider: hit.collider, probe })
             };
-            floor = cast(0., 0., 0, scratch);
-            if floor.is_none() {
+            if diagonal {
+                floor = cast(0., 0., 0, scratch);
+            }
+            // The center remains authoritative on a single continuous
+            // slope. A separate raised lip can intercept a corner sooner.
+            let center = floor;
+            let check_corners = center.is_none_or(|f| {
+                if world.len() == 1 && f.collider != u32::MAX { return false; }
+                let (hx, hz) = floor_corners(dims.root_half)[0];
+                world.query(
+                    [x + dx.min(0.) - hx, f.height, z + dz.min(0.) - hz],
+                    [x + dx.max(0.) + hx, feet, z + dz.max(0.) + hz],
+                    scratch,
+                );
+                scratch.iter().any(|&i| i != f.collider && world.collider(i).maximum[1] > f.height + 1e-7)
+            });
+            if check_corners {
                 for (i, (ox, oz)) in floor_corners(dims.root_half).into_iter().enumerate() {
                     if let Some(hit) = cast(ox, oz, i as u8 + 1, scratch) {
+                        if center.is_some_and(|f| f.collider == hit.collider)
+                            || floor.is_some_and(|f| hit.height <= f.height + 1e-7) {
+                            continue;
+                        }
                         let t = hit.touchdown_time(y, dims, v[1], end_vy, dt) / dt;
-                        if floor.is_none_or(|f| hit.height > f.height)
-                            && !world.point_inside([x + dx*t + ox, y + hit.height - feet, z + dz*t + oz], scratch) {
+                        if !world.point_inside([x + dx*t + ox, y + hit.height - feet, z + dz*t + oz], scratch) {
                             floor = Some(hit);
                         }
                     }
@@ -666,16 +685,23 @@ pub(crate) fn probe_floor(world: &CollisionWorld, position: Vec3, dims: &Dimensi
             .filter(|hit| hit.normal[1] >= params.max_slope_cos)
             .map(|hit| Floor { height: hit.position[1], normal: hit.normal, collider: hit.collider, probe })
     };
-    if let Some(center) = cast(0.0, 0.0, 0, scratch) {
-        return Some(center);
-    }
     let bottom = position[1] - dims.root_half[1];
-    let mut best: Option<Floor> = None;
+    let feet = bottom - dims.leg;
+    let center = cast(0., 0., 0, scratch);
+    // Keep a corner already supporting the feet when a lower surface
+    // comes within snap range. Never promote an adjacent step above them.
+    if center.is_some_and(|f| world.len() == 1 || f.height >= feet - 1e-6) {
+        return center;
+    }
+    let mut best = center;
     for (i, (dx, dz)) in floor_corners(dims.root_half).into_iter().enumerate() {
         if world.point_inside([position[0] + dx, position[1], position[2] + dz], scratch) {
             continue;
         }
         if let Some(hit) = cast(dx, dz, i as u8 + 1, scratch).filter(|hit| hit.height <= bottom + CORNER_FLOOR_SLACK) {
+            if center.is_some_and(|f| f.collider == hit.collider || (hit.height - feet).abs() > 1e-5) {
+                continue;
+            }
             if best.is_none_or(|b| hit.height > b.height) {
                 best = Some(hit);
             }

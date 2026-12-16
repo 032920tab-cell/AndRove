@@ -1463,6 +1463,42 @@ fn moving_welded_platform_reports_the_deck_instead_of_the_chassis() {
 }
 
 #[test]
+fn raised_corner_precedes_lower_center_on_vertical_and_diagonal_landings() {
+    for speed in [0, 16] {
+        run_after(&format!(r#"
+            workspace.Gravity=0
+            local lower=block(0,19.5,0,12,1,12)
+            expected=.9+{speed}/180
+            local lip=block(expected,20.9,.45,.12,.2,.12)
+            root.CFrame=CFrame.new(0,25,0)
+            root.AssemblyLinearVelocity=v(0,-180,0)
+            h.WalkSpeed={speed}
+            walk()
+            root:BindToCollisionSummaries(function(rows)
+                for _,p in rows do
+                    if p.Part1==lip then first=first or p end
+                    if p.Part1==lower then below=below or p.Time end
+                end
+            end)
+            steps(1)
+            assert(math.abs(root.Position.Y-24)<.0001,tostring(root.Position))
+            if h.WalkSpeed==0 then
+                workspace.Gravity=180
+                steps(4)
+                assert(math.abs(root.Position.Y-24)<.0001,tostring(root.Position))
+                root.CFrame=CFrame.new(2,24,0)
+                steps(12)
+                assert(math.abs(root.Position.Y-23)<.0001,tostring(root.Position))
+            end
+        "#),r#"
+            assert(first and math.abs(first.Time-1/180)<.000001,"missed lip")
+            assert((first.Point-Vector3.new(expected,21,.45)).Magnitude<.0001,tostring(first.Point))
+            assert(not below or below>1/60+1e-6,"hit lower floor first")
+        "#);
+    }
+}
+
+#[test]
 fn diagonal_fall_uses_the_footprint_at_impact_not_either_frame_endpoint() {
     run_after(r#"
         workspace.Gravity=180
