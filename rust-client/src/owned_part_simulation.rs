@@ -1919,6 +1919,36 @@ mod scene_cache_tests {
     }
 
     #[test]
+    fn inactive_velocity_drives_and_alignment_ignore_pending_attachment_frames() {
+        for class in ["AlignPosition","AlignOrientation","LinearVelocity","AngularVelocity","VectorForce","Torque"] {
+            let parents = HashMap::from([("Part".into(),"BasePart".into()),(class.into(),"Constraint".into())]);
+            for target in ["box","preview","base"] {
+                for pending in ["a","b"] {
+                    let store = created(json!([
+                        {"id":"ws","class_name":"Workspace","properties":{}},
+                        {"id":"world","class_name":"WorldModel","parent":"ws","properties":{}},
+                        {"id":"preview","class_name":"Part","parent":"world","properties":{}},
+                        {"id":"box","class_name":"Part","parent":"ws","properties":{"Mass":2.}},
+                        {"id":"base","class_name":"Part","parent":"ws","properties":{"Anchored":true}},
+                        {"id":"a","class_name":"Attachment","parent":"box","received_creation_complete":pending!="a","properties":{}},
+                        {"id":"b","class_name":"Attachment","parent":target,"received_creation_complete":pending!="b","properties":{}},
+                        {"id":"drive","class_name":class,"parent":"ws","received_creation_complete":true,
+                            "properties":{"Attachment0":{"$ref":"a"},"Attachment1":{"$ref":"b"},
+                                "Mode":1,"RelativeTo":1,"Enabled":true}}
+                    ]));
+                    let view = store.view();
+                    let scene = Scene::build(&view,&parents);
+                    let loads = scene.loads(&view,"box",[2.;3]);
+                    // Force and torque may legitimately use a basis on the same part.
+                    let active = target=="base" || (target=="box" && matches!(class,"VectorForce"|"Torque"));
+                    assert_eq!(loads.err(),active.then_some("attachment_force_unavailable"),
+                        "{class} target={target} pending={pending}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn owned_align_position_follows_turning_support_about_assembly_center() {
         let parents = HashMap::from([("Part".into(),"BasePart".into()),
             ("AlignPosition".into(),"Constraint".into())]);

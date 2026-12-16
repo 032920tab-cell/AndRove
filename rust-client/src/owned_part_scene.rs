@@ -1267,12 +1267,7 @@ impl Scene {
                     }
                     let reference = view.get_property(force,"Attachment0").ok_or(missing)?;
                     let a = reference["$ref"].as_str().ok_or(missing)?;
-                    let (mut arm, axes) = attachment_pose(view,a,id).ok_or(missing)?;
                     let is_force = class == "VectorForce";
-                    if is_force && field(view,force,"ApplyAtCenterOfMass")
-                        .and_then(|v| v.as_bool()).ok_or(missing)? {
-                        arm = [0.;3];
-                    }
                     let orient = class == "AlignOrientation";
                     let spin = class == "AngularVelocity" || orient;
                     let position = class == "AlignPosition";
@@ -1289,17 +1284,29 @@ impl Scene {
                         None if received::constructor_known(view,force) => if spin || linear { 2 } else { 0 },
                         None => return Err(missing),
                     }};
+                    // Resolve membership before requiring either pose. A disconnected
+                    // drive cannot block motion while an attachment is streaming in.
+                    let reference = (relative == 1).then(|| view.get_property(force,"Attachment1")).flatten();
+                    let second = if relative == 1 {
+                        let Some(b) = reference.as_ref().and_then(|v|v["$ref"].as_str()) else { continue };
+                        let Some(part) = attachment_part(view,b) else { continue };
+                        if (part == id && (spin || linear)) || workspace(view,part) != workspace(view,id) {
+                            continue;
+                        }
+                        Some((b,part))
+                    } else { None };
+                    let (mut arm, axes) = attachment_pose(view,a,id).ok_or(missing)?;
+                    if is_force && field(view,force,"ApplyAtCenterOfMass")
+                        .and_then(|v| v.as_bool()).ok_or(missing)? {
+                        arm = [0.;3];
+                    }
                     let (basis,local) = match relative {
                         0 => (axes,true),
                         1 => {
-                            let Some(reference) = view.get_property(force,"Attachment1") else { continue };
-                            let Some(b) = reference["$ref"].as_str() else { continue };
-                            let Some(part) = attachment_part(view,b) else { continue };
-                            if workspace(view,part) != workspace(view,id) { continue; }
+                            let (b,part) = second.ok_or(missing)?;
                             let (offset,axes) = attachment_pose(view,b,part).ok_or(missing)?;
                             let frame = if part != id { Some(received::frame(view,part).ok_or(missing)?) } else { None };
                             if spin || linear {
-                                if part == id { continue; }
                                 let anchored = field(view,part,"Anchored") == Some(json!(true));
                                 let reaction = if spin { "ReactionTorqueEnabled" } else { "ReactionForceEnabled" };
                                 if !anchored && field(view,force,reaction)
