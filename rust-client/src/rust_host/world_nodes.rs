@@ -326,6 +326,22 @@ struct NamedChildren {
     epoch: u64,
     /// (parent, name, first child of that name).
     found: HashTable<(Box<str>, Box<str>, Option<Box<str>>)>,
+    // Keep expensive recursive hits and misses separate from direct names.
+    recursive: std::collections::VecDeque<(Box<str>, DescendantQuery, Box<str>, Option<Box<str>>)>,
+    order: (u64, usize),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum DescendantQuery { Name, IsA }
+
+impl NamedChildren {
+    fn refresh(&mut self, epoch: u64) {
+        if self.epoch != epoch {
+            self.found.clear();
+            self.recursive.clear();
+            self.epoch = epoch;
+        }
+    }
 }
 
 /// Remembered `child_named` answers; all are dropped when one more would not fit.
@@ -1879,10 +1895,8 @@ impl NodeMap {
         let hash = self.hashes.hash_one((parent, name));
         {
             let mut known = self.named_children.borrow_mut();
-            if known.epoch != epoch {
-                known.found.clear();
-                known.epoch = epoch;
-            } else if let Some((_, _, found)) =
+            known.refresh(epoch);
+            if let Some((_, _, found)) =
                 known.found.find(hash, |(p, n, _)| &**p == parent && &**n == name)
             {
                 return found.as_deref().map(str::to_owned);
@@ -2394,6 +2408,36 @@ impl NodeMap {
             result.len() > limit
         })?;
         Some(result)
+    }
+
+    pub(super) fn cached_descendant(
+        &self, root: &str, kind: DescendantQuery, query: &str, order: (u64, usize),
+        search: impl FnOnce() -> Option<String>,
+    ) -> Option<String> {
+        if root.len() > MAX_CACHED_ID_BYTES || query.len() > MAX_CACHED_ID_BYTES {
+            return search();
+        }
+        let epoch = self.header_epoch();
+        {
+            let mut cache = self.named_children.borrow_mut();
+            cache.refresh(epoch);
+            if cache.order != order {
+                cache.recursive.clear();
+                cache.order = order;
+            }
+            if let Some((_, _, _, result)) = cache.recursive.iter().rev().find(|(r, k, q, _)|
+                *k == kind && r.as_ref() == root && q.as_ref() == query)
+            {
+                return result.as_deref().map(str::to_owned);
+            }
+        }
+        let result = search();
+        if result.as_ref().is_none_or(|id| id.len() <= MAX_CACHED_ID_BYTES) {
+            let mut cache = self.named_children.borrow_mut();
+            if cache.recursive.len() == 16 { cache.recursive.pop_front(); }
+            cache.recursive.push_back((root.into(), kind, query.into(), result.as_deref().map(Into::into)));
+        }
+        result
     }
 
     pub(super) fn first_descendant<S: AsRef<str>>(

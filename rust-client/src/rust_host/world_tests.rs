@@ -1356,6 +1356,33 @@ fn sound_listener_round_trips_all_modes_and_rejects_invalid_targets_atomically()
 }
 
 #[test]
+#[ignore = "manual late match and miss benchmark"]
+fn measure_late_child_matches() -> mlua::Result<()> {
+    let lua = Lua::new();
+    let world = fixture();
+    super::install_bindings(&lua, &world)?;
+    let query = lua.load(r#"
+        local root = Instance.new("Folder", workspace)
+        for i=1,4095 do Instance.new("IntValue", root) end
+        local last = Instance.new("Folder", root)
+        last.Name = "Target"
+        return function()
+            assert(root:FindFirstChild("Target", true) == last)
+            assert(root:FindFirstChild("Absent", true) == nil)
+            assert(root:FindFirstChildWhichIsA("Folder", true) == last)
+            assert(root:FindFirstChildWhichIsA("BasePart", true) == nil)
+        end
+    "#).eval::<mlua::Function>()?;
+    query.call::<()>(())?;
+    for _ in 0..3 {
+        let start = std::time::Instant::now();
+        for _ in 0..30 { query.call::<()>(())?; }
+        eprintln!("full query late matches: {:?}", start.elapsed()/30);
+    }
+    Ok(())
+}
+
+#[test]
 #[ignore = "manual early match benchmark"]
 fn measure_early_child_matches() -> mlua::Result<()> {
     let lua = Lua::new();
@@ -1380,6 +1407,38 @@ fn measure_early_child_matches() -> mlua::Result<()> {
         eprintln!("full query early matches: {:?}", start.elapsed()/50);
     }
     Ok(())
+}
+
+#[test]
+fn recursive_search_cache_separates_names_classes_and_roots() -> mlua::Result<()> {
+    let lua = Lua::new();
+    let world = fixture();
+    super::install_bindings(&lua, &world)?;
+    lua.load(r#"
+        local a, b = Instance.new("Folder", workspace), Instance.new("Folder", workspace)
+        local group = Instance.new("Folder", a)
+        local named = Instance.new("IntValue", group)
+        named.Name = "BasePart"
+        local part = Instance.new("Part", group)
+        for i = 1, 3 do
+            assert(a:FindFirstChild("BasePart", true) == named)
+            assert(a:FindFirstChildWhichIsA("BasePart", true) == part)
+            assert(a:FindFirstChild("BasePart") == nil)
+            assert(b:FindFirstChildWhichIsA("BasePart", true) == nil)
+            assert(b:FindFirstChild("BasePart", true) == nil)
+        end
+        group.Parent = b
+        assert(b:FindFirstChild("BasePart") == nil)
+        assert(b:FindFirstChildWhichIsA("BasePart", true) == part)
+        assert(b:FindFirstChild("BasePart", true) == named)
+        assert(a:FindFirstChild("BasePart", true) == nil)
+        named.Name = "New"
+        assert(b:FindFirstChild("BasePart", true) == nil)
+        part:Destroy()
+        assert(b:FindFirstChildWhichIsA("BasePart", true) == nil)
+        for i = 1, 32 do assert(not b:FindFirstChild("missing"..i, true)) end
+        assert(b:FindFirstChild("New", true) == named)
+    "#).exec()
 }
 
 #[test]

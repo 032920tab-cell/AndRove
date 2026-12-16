@@ -576,10 +576,16 @@ impl World {
     pub(crate) fn first_child_of_class(&self, parent: &str, class: &str) -> Option<String> {
         self.nodes.first_matching_child(parent, &self.node_order, |entry| entry.class_name() == class)
     }
-    fn first_descendant(&self, root: &str, matches: impl Fn(&world_nodes::NodeEntry) -> bool) -> Option<String> {
-        self.nodes.first_descendant(root, &self.node_order, &matches).unwrap_or_else(|| {
-            world_descendants(self, root).into_iter()
-                .find(|id| self.nodes.entry(id).is_some_and(&matches))
+    fn first_descendant(&self, root: &str, kind: world_nodes::DescendantQuery, query: &str) -> Option<String> {
+        self.nodes.cached_descendant(root, kind, query, (self.order_epoch, self.node_order.len()), || {
+            let matches = |entry: &world_nodes::NodeEntry| match kind {
+                world_nodes::DescendantQuery::Name => entry.name_matches(query),
+                world_nodes::DescendantQuery::IsA => class_is_a(entry.class_name(), query),
+            };
+            self.nodes.first_descendant(root, &self.node_order, &matches).unwrap_or_else(|| {
+                world_descendants(self, root).into_iter()
+                    .find(|id| self.nodes.entry(id).is_some_and(&matches))
+            })
         })
     }
     pub(crate) fn header_order_from(&self, start: usize) -> impl Iterator<Item = &str> {
@@ -9495,7 +9501,7 @@ impl UserData for InstanceHandle {
                         None => Ok(Value::Nil),
                     };
                 }
-                let id = ctx.borrow().first_descendant(&this.id, |entry| entry.name_matches(&name));
+                let id = ctx.borrow().first_descendant(&this.id, world_nodes::DescendantQuery::Name, &name);
                 match id {
                     Some(id) => instance(lua, &ctx, &id),
                     None => Ok(Value::Nil),
@@ -9524,11 +9530,11 @@ impl UserData for InstanceHandle {
                 let ctx = this.ctx()?;
                 let id = {
                     let world = ctx.borrow();
-                    let matches = |entry: &world_nodes::NodeEntry| class_is_a(entry.class_name(), &class);
                     if recursive {
-                        world.first_descendant(&this.id, matches)
+                        world.first_descendant(&this.id, world_nodes::DescendantQuery::IsA, &class)
                     } else {
-                        world.nodes.first_matching_child(&this.id, &world.node_order, matches)
+                        world.nodes.first_matching_child(&this.id, &world.node_order,
+                            |entry| class_is_a(entry.class_name(), &class))
                     }
                 };
                 match id {
