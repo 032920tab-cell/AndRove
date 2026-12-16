@@ -659,7 +659,42 @@ impl WetTile {
     }
 }
 #[derive(Debug)]
-enum Layer { Uniform([u8;2]), Cells(Box<[[u8;2];512]>) }
+enum Layer {
+    Uniform([u8;2]),
+    // One uninterrupted horizontal slab. Endpoints are in 1/255-cell
+    // units relative to the tile bottom, including partial shore cells.
+    Slab { bottom:u16, top:u16 },
+    Cells(Box<[[u8;2];512]>),
+}
+impl Layer {
+    fn slab(tile:&[[u8;2];512])->Option<Self> {
+        let mut bottom=None;
+        let mut top=0;
+        for (y,row) in tile.chunks_exact(64).enumerate() {
+            let [a,b]=row[0];
+            if row[1..].iter().any(|v|*v!=row[0]) {return None;}
+            if a>=b {continue;}
+            let base=y as u16*255;
+            let start=base+u16::from(a);
+            if bottom.is_some() && start!=top {return None;}
+            bottom.get_or_insert(start);
+            top=base+u16::from(b);
+        }
+        Some(Self::Slab {bottom:bottom?,top})
+    }
+
+    fn cell(&self,i:usize)->[u8;2] {
+        match self {
+            Self::Uniform(v)=>*v,
+            Self::Cells(c)=>c[i],
+            Self::Slab {bottom,top}=>{
+                let base=(i/64) as u16*255;
+                if *top<=base || *bottom>=base+255 {return [0;2];}
+                [bottom.saturating_sub(base) as u8,(top-base).min(255) as u8]
+            }
+        }
+    }
+}
 impl Liquid {
     fn clear_tile(&mut self,key:[i32;3]) {
         if let Some(old)=self.tiles.remove(&key) { self.free.push(old.slot); }
@@ -725,13 +760,25 @@ impl Liquid {
         let mut tile=|key:[i32;3], layer:&Layer| {
             let start:[i32;3]=std::array::from_fn(|i|lo[i].max(key[i]*8));
             let end:[i32;3]=std::array::from_fn(|i|hi[i].min(key[i]*8+7));
-            if let Layer::Uniform([0,255])=layer {
+            if let Layer::Slab {bottom,top}=*layer {
+                let first=key[1]*8+i32::from(bottom/255);
+                let last=key[1]*8+i32::from((top-1)/255);
+                let y0=start[1].max(first);
+                let y1=end[1].min(last);
+                if y0>y1 {return true;}
+                if budget==0 {return false;}
+                budget-=1;
+                let base=if y0==first {(bottom%255) as u8} else {0};
+                let limit=if y1==last {((top-1)%255+1) as u8} else {255};
+                add([start[0],y0,start[2]],[end[0],y1,end[2]],[base,limit]);
+            } else if let Layer::Uniform([0,255])=layer {
                 if budget==0 {return false;}
                 budget-=1;
                 add(start,end,[0,255]);
             } else {
                 for y in start[1]..=end[1] {
                     match layer {
+                        Layer::Slab {..}=>unreachable!(),
                         Layer::Uniform(pair)=>{
                             if budget==0 {return false;}
                             budget-=1;
@@ -782,16 +829,15 @@ impl Liquid {
     }
     pub(crate) fn cell(&self,p:[i32;3])->Option<[u8;2]> {
         let (key,i)=Self::key(p);
-        let pair=match self.tiles.get(&key)?.sample() {
-            Layer::Uniform(v)=>*v,
-            Layer::Cells(c)=>c[i],
-        };
+        let pair=self.tiles.get(&key)?.sample().cell(i);
         (pair[1]>pair[0]).then_some(pair)
     }
     fn write_layer(&mut self,key:[i32;3],tile:&[[u8;2];512]) {
         if tile.iter().all(|v|*v==tile[0]) {
             if tile[0]==[0;2] {self.clear_tile(key);}
             else {self.insert_tile(key,Layer::Uniform(tile[0]));}
+        } else if let Some(layer)=Layer::slab(tile) {
+            self.insert_tile(key,layer);
         } else if let Some(WetTile {layer:Layer::Cells(cells),..})=self.tiles.get_mut(&key) {
             **cells=*tile;
         } else {
@@ -814,6 +860,7 @@ impl Liquid {
                 let mut tile=match self.tiles.get(&base).map(|t|&t.layer) {
                     Some(Layer::Cells(c))=>**c,
                     Some(Layer::Uniform(pair))=>[*pair;512],
+                    Some(layer @ Layer::Slab {..})=>std::array::from_fn(|i|layer.cell(i)),
                     None=>[[0;2];512],
                 };
                 let mut index=0;
@@ -922,6 +969,34 @@ mod tests {
         out.extend((raw.len() as u32).to_le_bytes());
         out.extend(frame);
         out
+    }
+
+    #[test]
+    fn received_water_flat_shores_use_one_cut_and_survive_local_edits() {
+        let mut lake=Liquid::default();
+        // Negative Y tile: partly flooded solid, four full layers, partial top.
+        let mut raw=vec![3,0,255,0,0];
+        for _ in 0..64 {raw.extend([194,80,0,175]);}
+        raw.extend([129,255,193,90,63,128,127,0]);
+        lake.receive(&packet(&raw));
+        let check=|lake:&Liquid| {
+            let mut cuts=Vec::new();
+            assert!(lake.visit([0,-8,0],[7,-1,7],|a,b,v|cuts.push((a,b,v))));
+            assert_eq!(cuts.len(),1);
+            assert_eq!(cuts[0],([0,-8,0],[7,-3,7],[80,90]));
+            assert!(lake.visit([1,-6,2],[4,-4,4],|a,b,v|
+                assert_eq!((a,b,v),([1,-6,2],[4,-4,4],[0,255]))));
+            assert!(!matches!(lake.tiles[&[0,-1,0]].layer,Layer::Cells(_)));
+        };
+        check(&lake);
+        lake.receive(&packet(&[1,0,253,0,1,0]));
+        assert_eq!(lake.cell([0,-6,0]),None);
+        assert_eq!(lake.cell([3,-6,0]),Some([0,255]));
+        assert_eq!(lake.cell([1,-8,1]),Some([80,255]));
+        assert_eq!(lake.cell([1,-3,1]),Some([0,90]));
+        assert_eq!(lake.cell([1,-2,1]),None);
+        lake.receive(&packet(&[1,0,253,0,0,129,7,0]));
+        check(&lake);
     }
 
     #[test]
