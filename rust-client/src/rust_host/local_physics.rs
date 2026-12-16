@@ -2345,7 +2345,13 @@ impl WakePins {
 }
 
 fn receives_reaction(ctx: &world::WorldRef, id: &str, class: &str) -> bool {
-    class != "LineForce" || read_bool(ctx, id, "ReactionForceEnabled") == Some(true)
+    match class {
+        "LinearVelocity" => read_bool(ctx, id, "ReactionForceEnabled") != Some(false),
+        "LineForce" | "AlignPosition" => read_bool(ctx, id, "ReactionForceEnabled") == Some(true),
+        "AngularVelocity" | "AlignOrientation" => read_bool(ctx, id, "ReactionTorqueEnabled") == Some(true),
+        "Torque" | "VectorForce" => false,
+        _ => true,
+    }
 }
 
 fn active_mechanical_constraint_parts(

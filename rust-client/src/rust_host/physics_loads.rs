@@ -160,7 +160,8 @@ fn read(
         .map(|reading| &reading.sample)
         .filter(|s| {
             st.world_uid == ctx.borrow().uid
-                && (!second || s.reaction)
+                && (!second || (s.reaction && ctx.borrow().nodes.class_name(id)
+                    .is_some_and(|class| receives_reaction(ctx, id, class))))
                 && read_bool(ctx, id, "Enabled") != Some(false)
         })
         .map_or([0.; 3], |s| match (torque, second) {

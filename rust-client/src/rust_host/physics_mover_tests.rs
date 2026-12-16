@@ -4506,6 +4506,40 @@ fn welded_supports_wake_free_animation_and_distance_loads_in_both_orders() {
 }
 
 #[test]
+fn disabling_reaction_hides_only_the_second_body_load() {
+    run(r#"
+        local q,b = body(10)
+        local d = linear()
+        d.Attachment1 = b
+        d.RelativeTo = Enum.ActuatorRelativeTo.Attachment1
+        d.VectorVelocity = v(20,0,0)
+        d.ForceLimitsEnabled = true
+        d.MaxForce = 24
+        d.ReactionForceEnabled = true
+        local spin = Instance.new("AngularVelocity",p)
+        spin.Attachment0,spin.Attachment1 = a,b
+        spin.RelativeTo = Enum.ActuatorRelativeTo.Attachment1
+        spin.AngularVelocity = v(10,0,0)
+        spin.MaxTorque = 12
+        spin.ReactionTorqueEnabled = true
+        step()
+        near(d:GetDebugAppliedForce(1),v(-24,0,0),"force reaction")
+        near(spin:GetDebugAppliedTorque(1),v(-12,0,0),"torque reaction")
+        d.ReactionForceEnabled = false
+        spin.ReactionTorqueEnabled = false
+        near(d:GetDebugAppliedForce(1),Vector3.zero,"disabled force reaction")
+        near(spin:GetDebugAppliedTorque(1),Vector3.zero,"disabled torque reaction")
+        near(d:GetDebugAppliedForce(0),v(24,0,0),"primary force")
+        near(spin:GetDebugAppliedTorque(0),v(12,0,0),"primary torque")
+        step()
+        d.ReactionForceEnabled = true
+        spin.ReactionTorqueEnabled = true
+        near(d:GetDebugAppliedForce(1),Vector3.zero,"no reaction in previous step")
+        near(spin:GetDebugAppliedTorque(1),Vector3.zero,"no torque in previous step")
+    "#);
+}
+
+#[test]
 fn torque_loads_ignore_unused_sockets_and_clear_on_reference_changes() {
     run(r#"
         local q,b=body(10)
@@ -4584,6 +4618,10 @@ fn loads_do_not_transfer_between_sockets_on_the_same_body() {
         step()
         near(f:GetDebugAppliedForce(0),v(8,0,0))
         near(line:GetDebugAppliedForce(1),v(-50,0,0))
+        line.ReactionForceEnabled=false
+        near(line:GetDebugAppliedForce(1),Vector3.zero,"disabled line reaction")
+        near(line:GetDebugAppliedForce(0),v(50,0,0),"line driver")
+        line.ReactionForceEnabled=true
         line.Attachment1=newB
         near(line:GetDebugAppliedForce(0),Vector3.zero,"old line")
         near(line:GetDebugAppliedForce(1),Vector3.zero,"old reaction")
