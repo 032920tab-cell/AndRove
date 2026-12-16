@@ -1663,7 +1663,15 @@ pub(crate) fn step_auto(lua: &Lua, ctx: &world::WorldRef, elapsed: f64) -> mlua:
                 if !w.nodes.is_live(root) {
                     return false;
                 }
-                pairs.retain(|(a, b)| w.nodes.is_live(a) && w.nodes.is_live(b));
+                if root == &workspace_id {
+                    // The automatic step still needs live departed pairs
+                    // to dispatch TouchEnded. Previews may never step again.
+                    pairs.retain(|(a, b)| w.nodes.is_live(a) && w.nodes.is_live(b));
+                } else {
+                    let member = |id: &str| in_world_root(&w, id, root);
+                    pairs.retain(|(a, b)| member(a) && member(b));
+                    sample.controller_contacts.retain(|c| member(&c.root) && member(&c.surface));
+                }
                 !pairs.is_empty()
             });
             if st.scan.as_ref().is_some_and(|scan| !scan.current(&w)) {
@@ -12072,6 +12080,34 @@ mod tests {
         "#).exec().unwrap();
         poll();
         lua.load("assert(#calls==2)").exec().unwrap();
+    }
+
+    #[test]
+    fn inactive_preview_forgets_contacts_when_a_folder_leaves_its_world() {
+        let (lua, ctx, sched) = setup_world(Vec::new());
+        lua.load(r#"
+            preview = Instance.new("WorldModel", workspace)
+            folder = Instance.new("Folder", preview)
+            sensor = Instance.new("Part", preview)
+            sensor.Anchored = true
+            sensor.CanCollide = false
+            sensor.Size = Vector3.one * 4
+            sensor.Position = Vector3.yAxis * 30
+            probe = Instance.new("Part", folder)
+            probe.Position = sensor.Position
+            preview:StepPhysics(.01)
+            assert(#sensor:GetTouchingParts() == 1, "no initial contact")
+            folder.Parent = workspace
+            probe.Position = Vector3.yAxis * 60
+            assert(#sensor:GetTouchingParts() == 0)
+        "#).exec().unwrap();
+        pump_frames(&lua, &ctx, &sched, 2, 0.01);
+        lua.load(r#"
+            folder.Parent = preview
+            assert(#sensor:GetTouchingParts() == 0, "old preview contact resurfaced")
+            assert(#probe:GetTouchingParts() == 0)
+        "#).exec().unwrap();
+        assert!(ensure_state(&lua).borrow().active_touches.is_empty());
     }
 
     #[test]
