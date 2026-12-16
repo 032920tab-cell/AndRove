@@ -1149,6 +1149,53 @@ mod scene_cache_tests {
     }
 
     #[test]
+    fn owned_air_pressure_transfers_before_coupled_drives_in_either_order() {
+        for class in ["LinearVelocity","RodConstraint"] {
+            for exposed in ["1:1","1:2"] {
+                let parents = HashMap::from([("Part".into(),"BasePart".into()),(class.into(),"Constraint".into())]);
+                let store = created(json!([
+                    {"id":"ws","class_name":"Workspace","properties":{"Gravity":0.,"FluidForces":1,
+                        "AirDensity":1.,"GlobalWind":{"$vector3":[12,0,0]}}},
+                    {"id":"1:1","class_name":"Part","parent":"ws","received_creation_complete":true,
+                        "properties":{"NetworkOwnerV3":9,"Mass":2.,"Size":{"$vector3":[2,2,2]},
+                            "EnableFluidForces":exposed=="1:1","CanCollide":false}},
+                    {"id":"1:2","class_name":"Part","parent":"ws","received_creation_complete":true,
+                        "properties":{"NetworkOwnerV3":9,"Mass":4.,"Size":{"$vector3":[2,2,2]},
+                            "EnableFluidForces":exposed=="1:2","CanCollide":false,
+                            "CFrame":{"position":[10,0,0],"rotation_id":2}}},
+                    {"id":"a","class_name":"Attachment","parent":"1:1","received_creation_complete":true,"properties":{}},
+                    {"id":"b","class_name":"Attachment","parent":"1:2","received_creation_complete":true,"properties":{}},
+                    {"id":"joint","class_name":class,"parent":"ws","received_creation_complete":true,
+                        "properties":{"Attachment0":{"$ref":"a"},"Attachment1":{"$ref":"b"},"Length":10.,
+                            "RelativeTo":1,"VectorVelocity":{"$vector3":[0,0,0]},
+                            "ForceLimitsEnabled":false,"ReactionForceEnabled":true}}
+                ]));
+                let view = store.view();
+                let mut owner = OwnedPartPoses::default();
+                for (id,x) in [("1:1",0.),("1:2",10.)] {
+                    owner.observe(&[json!({"kind":"OwnedPartCFrame","instance_id":id,"received_sequence":6,
+                        "created_sequence":view.read_only_node(id).unwrap().created_sequence(),"received_owner":9,
+                        "cframe":{"$cframe":{"position":[x,0,0],"rotation":[1,0,0,0,1,0,0,0,1]}}})]);
+                }
+                owner.advance(&view,&parents,9,true,0.);
+                let mut speed = 0_f64;
+                for tick in [1,5] {
+                    for _ in 0..if tick==1 {1} else {4} {
+                        // One exposed face, area 4, moving the combined mass of 6.
+                        speed += 2.*(12.-speed).powi(2)/(240.*6.);
+                    }
+                    let step = owner.advance(&view,&parents,9,true,tick as f64/240.);
+                    assert_eq!(step.parts.len(),2,"{:?}",owner.simulation.skipped);
+                    for p in &step.parts {
+                        assert!((p.linear[0]-speed).abs()<1e-7,"{class} {exposed} tick={tick}: {p:?}");
+                    }
+                    assert!((step.parts[1].position[0]-step.parts[0].position[0]-10.).abs()<1e-7);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn owned_gravity_defaults_and_updates_reach_free_and_coupled_parts() {
         let parents = HashMap::from([("Part".into(),"BasePart".into()),
             ("RodConstraint".into(),"Constraint".into())]);

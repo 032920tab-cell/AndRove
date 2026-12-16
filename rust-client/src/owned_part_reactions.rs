@@ -442,9 +442,19 @@ fn solve(
     let mut supported = vec![false;members.len()];
     let mut drag = vec![[0.;3];members.len()];
     let mut pressure = vec![0.;members.len()];
+    // Wind is an external impulse, so the joint solve must see it before
+    // enforcing relative velocities. Take it out of the per-body flights:
+    // collision prediction and partial replays must not spend it again.
+    let air: Vec<_> = members.iter_mut().enumerate().filter_map(|(index,m)|
+        m.solved.loads.air.take().map(|(field,start)|(index,field,start))).collect();
     let duration = dt;
     while dt > 1e-12 {
         let h = dt.min(1. / 240.);
+        for &(index,field,start) in &air {
+            let m = &mut members[index];
+            let shape = m.solved.loads.primitive.unwrap_or(1) as u8;
+            field.apply_owned(&mut m.solved.frame,m.size,shape,m.mass,m.inverse,h,start+(duration-dt));
+        }
         old.fill([0.; 3]);
         for _ in 0..96 {
             if drives.is_empty() { break; }
