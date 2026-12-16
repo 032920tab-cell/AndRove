@@ -638,7 +638,7 @@ impl Simulation {
         let kept = guid_pairs(&self.active);
         self.reports.forget(|pair| kept.contains(pair));
         let mut bodies = std::mem::take(&mut self.bodies);
-        let mut coupled = reactions::prepare(&self.scene,&bodies,owner,view,parents,scope,now);
+        let mut coupled = reactions::prepare(&mut self.scene,&bodies,owner,view,parents,scope,now);
         let mut transitioned = self.active.clone();
         let mut transitions = Vec::new();
         // Reuse one path buffer across bodies. Test listeners once per frame,
@@ -856,6 +856,7 @@ impl Simulation {
             }
             self.bodies.insert(id, body);
         }
+        self.scene.unresolved.clear();
         if transitions.len() > 64 {
             self.skip("contact_transition_budget");
         } else {
@@ -1794,6 +1795,34 @@ mod scene_cache_tests {
                     && (p.linear[2]+0.8*speed).abs()<1e-6,"{t} {p:?}");
             }
         });
+        }
+    }
+
+    #[test]
+    fn owned_moving_pairs_bad_mass_only_blocks_nearby_motion() {
+        let parents = HashMap::from([("Part".into(),"BasePart".into())]);
+        let mut nodes = vec![json!({"id":"ws","class_name":"Workspace","received_creation_complete":true,
+            "properties":{"Gravity":120.}})];
+        let parts = [("1:1",0.),("1:2",2.),("1:3",100.),("1:4",110.)];
+        for (id,_) in parts {
+            nodes.push(json!({"id":id,"class_name":"Part","parent":"ws","received_creation_complete":true,
+                "properties":{"Mass":if id=="1:1" {0.} else {1.},"Shape":1,"Size":{"$vector3":[2,2,2]},
+                    "NetworkOwnerV3":9,"CanCollide":true}}));
+        }
+        let store = created(json!(nodes));
+        let view = store.view();
+        let mut owner = OwnedPartPoses::default();
+        for (id,x) in parts {
+            owner.observe(&[json!({"kind":"OwnedPartCFrame","instance_id":id,"received_sequence":3,
+                "created_sequence":view.read_only_node(id).unwrap().created_sequence(),"received_owner":9,
+                "cframe":{"$cframe":{"position":[x,0,0],"rotation":[1,0,0,0,1,0,0,0,1]}}})]);
+        }
+        owner.advance(&view,&parents,9,true,0.);
+        let step = owner.advance(&view,&parents,9,true,1./60.);
+        assert_eq!(step.parts.len(),2,"{:?}",owner.simulation.skipped);
+        for (p,x) in step.parts.iter().zip([100.,110.]) {
+            assert_eq!(p.position[0],x);
+            assert!((p.linear[1]+2.).abs()<1e-8);
         }
     }
 

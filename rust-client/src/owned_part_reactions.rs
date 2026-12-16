@@ -19,7 +19,7 @@ struct Member {
 }
 
 pub(super) fn prepare(
-    scene: &Scene,
+    scene: &mut Scene,
     bodies: &BTreeMap<String, Body>,
     owner: &OwnedPartPoses,
     view: &WorldView,
@@ -112,14 +112,14 @@ pub(super) fn prepare(
                 }
             }
             Err(reason) => {
-                // Discard the scratch solution. Only followers depend on a
-                // one-way reference, whereas two-way endpoints fail together.
-                // Retry unaffected links from the original frames; isolated
-                // survivors fall through to normal independent integration.
+                // Drives are dependencies. A potential collision is not:
+                // retry from the original frames with failed bodies left
+                // as unresolved obstacles for the swept geometry query.
                 output.insert(ids[failed].clone(), Err(reason));
                 loop {
                     let mut changed = false;
                     for row in &rows {
+                        if row.contact.is_some() { continue; }
                         if output.contains_key(&row.second) {
                             changed |= output.insert(row.first.clone(), Err(reason)).is_none();
                         } else if row.reacts && output.contains_key(&row.first) {
@@ -131,10 +131,20 @@ pub(super) fn prepare(
                         break;
                     }
                 }
+                for id in &ids {
+                    if !output.contains_key(id) { continue; }
+                    let body = &bodies[id.as_ref()];
+                    if owner.frame(view,parents,scope,id,&body.intent).is_err() { continue; }
+                    let Some(size) = scene::size(view,id) else { continue };
+                    if let Ok(bounds) = rove_client_core::physics::OrientedBox::new(
+                        body.frame.position,size.map(|x| x*0.5),body.frame.rotation) {
+                        scene.unresolved.insert(id.clone(),bounds);
+                    }
+                }
                 pending.extend(
                     rows.into_iter()
                         .rev()
-                        .filter(|row| !output.contains_key(&row.first)),
+                        .filter(|row| !output.contains_key(&row.first) && !output.contains_key(&row.second)),
                 );
             }
         }

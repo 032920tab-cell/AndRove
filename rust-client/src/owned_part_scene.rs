@@ -696,6 +696,9 @@ pub(crate) struct Reaction {
 
 #[derive(Default)]
 pub(crate) struct Scene {
+    // Only populated for the current physical step. Unresolved local
+    // bodies still block nearby sweeps at their last authoritative pose.
+    pub unresolved: HashMap<Arc<str>,OrientedBox>,
     material_service: Option<Arc<str>>,
     variants: Vec<Arc<str>>,
     pub colliders: Vec<Item>,
@@ -938,7 +941,9 @@ impl Scene {
                 continue;
             }
             if !item.anchored && peers.iter().any(|p| p.as_ref()==item.id) { continue; }
-            let b = item.bounds.ok_or("collision_geometry_unavailable")?;
+            let local = if item.anchored || self.unresolved.is_empty() { None }
+                else { self.unresolved.get(item.id.as_str()).copied() };
+            let b = local.or(item.bounds).ok_or("collision_geometry_unavailable")?;
             let extent: [f64; 3] = std::array::from_fn(|i| {
                 (0..3)
                     .map(|j| b.rotation[i * 3 + j].abs() * b.half_size[j])
