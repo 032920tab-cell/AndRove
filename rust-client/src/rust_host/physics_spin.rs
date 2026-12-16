@@ -739,6 +739,8 @@ pub(crate) fn owned_box_flight(
     // torque. Yaw around that normal leaves the support height unchanged.
     // Recheck every substep so a departing body immediately loses support.
     let mut resting = Vec::new();
+    let mut patches = Vec::new();
+    let mut traction = [0.;3];
     for (index, surface) in surfaces.iter().enumerate() {
         let fixed = obstacle(surface.bounds);
         let Some((face, depth)) = round::member_contact(&part, &fixed, frame.linear) else { continue };
@@ -749,16 +751,36 @@ pub(crate) fn owned_box_flight(
         let Some(axis) = local.iter().position(|v| v.abs() >= 1. - 1e-10) else { continue };
         let foot = sub3(part.position, scale3(n, size[axis] * 0.5));
         let offset = mul_mat_vec(&transpose_mat(&fixed.rotation), sub3(foot, fixed.position));
-        if (0..3).any(|i| offset[i].abs() > surface.bounds.half_size[i] + 1e-6) { continue; }
-        let load = dot3(acceleration, n);
-        if load < 0. {
-            acceleration = sub3(acceleration, scale3(n, load));
-            let mu = loads.contacts.get(index).map_or(0., |pair| pair.0);
-            let relative = sub3(frame.linear,loads.belt(index,foot,n));
-            crate::owned_part_dynamics::support_drag(&mut acceleration,relative,dt,n,-mu*load);
-        }
-        resting.push(index);
+        let centered = (0..3).all(|i| offset[i].abs() <= surface.bounds.half_size[i] + 1e-6);
+        patches.push((index,face,foot,axis,centered));
     }
+    for &(index,face,foot,axis,centered) in &patches {
+        if !centered || resting.contains(&index) { continue; }
+        let n = face.normal;
+        let same_plane = || patches.iter().filter(|(_,f,_,_,_)|
+            dot3(f.normal,n) > 1.-1e-8 && dot3(sub3(f.point,face.point),n).abs()<1e-6);
+        let area: f64 = same_plane().map(|(_,f,_,_,_)| f.area).sum();
+        let load = dot3(acceleration, n);
+        if load < 0. { acceleration = sub3(acceleration, scale3(n, load)); }
+        let free = acceleration;
+        for &(index,patch,_,_,_) in same_plane() {
+            resting.push(index);
+            let mu = loads.contacts.get(index).map_or(0., |pair| pair.0);
+            if load >= 0. || mu <= 0. { continue; }
+            // Sample all coplanar patches against the same free velocity.
+            // Their weighted impulses add, but opposing belts produce a
+            // couple about the support normal rather than lateral drift.
+            let point = if patch.area == area { foot } else { patch.point };
+            let arm = sub3(point,foot);
+            let relative = sub3(add3(frame.linear,cross3(mid,arm)),loads.belt(index,point,n));
+            let mut driven = free;
+            crate::owned_part_dynamics::support_drag(&mut driven,relative,dt,n,-mu*load);
+            let force = scale3(sub3(driven,free),patch.area/area);
+            acceleration = add3(acceleration,force);
+            traction = add3(traction,scale3(n,dot3(cross3(arm,force),n)/moments[axis]));
+        }
+    }
+    let mid = add3(mid,scale3(traction,0.5*dt));
     let body = Flight {
         part,
         tumble: FreeSpin::from_tensor(frame.rotation, mid, tensor, len3(mid)),
@@ -819,11 +841,52 @@ pub(crate) fn owned_box_flight(
     frame.position = pose.position;
     frame.rotation = orthonormalize(pose.rotation);
     // Remove the unused portion of the midpoint kick on early impact.
-    let spin = add3(spin, scale3(mul_mat_vec(&frame.rotation, local_angular_accel), elapsed - 0.5 * dt));
+    let spin = add3(spin, scale3(add3(mul_mat_vec(&frame.rotation, local_angular_accel),traction), elapsed - 0.5 * dt));
     frame.angular = spin;
     frame.linear = add3(frame.linear, scale3(acceleration, elapsed));
     if let Some((face, fixed, index)) = contact {
         let n = face.normal;
+        // At a seam, solving one half of a flat impact first can tip the
+        // other half into the floor, producing repeated zero-time casts.
+        // Rebuild the entire footprint at the common time of impact.
+        let speed = -dot3(frame.linear,n);
+        if surfaces.len()>1 && speed>0. && len3(cross3(spin,n))<1e-8 {
+            let local = mul_mat_vec(&transpose_mat(&frame.rotation),n);
+            if let Some(axis) = local.iter().position(|v| v.abs()>=1.-1e-10) {
+                let foot = sub3(frame.position,scale3(n,size[axis]*0.5));
+                let mut centered = false;
+                let mut hits = Vec::new();
+                let mut area = 0.;
+                for (i,s) in surfaces.iter().enumerate() {
+                    let fixed = obstacle(s.bounds);
+                    let Some((_,patch,_)) = poly::members(&pose,&fixed,scale3(n,-1.),2e-6) else { continue };
+                    if dot3(patch.normal,n)<1.-1e-8 || patch.area<=0.
+                        || dot3(sub3(patch.point,foot),n).abs()>2e-6 { continue; }
+                    let off = mul_mat_vec(&transpose_mat(&fixed.rotation),sub3(foot,fixed.position));
+                    centered |= (0..3).all(|j| off[j].abs()<=s.bounds.half_size[j]+2e-6);
+                    area += patch.area;
+                    hits.push((i,patch));
+                }
+                if centered && hits.len()>1 {
+                    let mut dv = [0.;3];
+                    let mut yaw = 0.;
+                    for (i,patch) in hits {
+                        let arm = sub3(patch.point,foot);
+                        let (mu,e) = loads.contacts.get(i).copied().unwrap_or_default();
+                        let normal = speed*(1.+super::contact_restitution(speed,e));
+                        let relative = sub3(add3(frame.linear,cross3(spin,arm)),loads.belt(i,patch.point,n));
+                        let slide = add3(relative,scale3(n,speed));
+                        let drag = scale3(slide,-(normal*mu/len3(slide).max(1e-12)).min(1.));
+                        let impulse = scale3(add3(scale3(n,normal),drag),patch.area/area);
+                        dv = add3(dv,impulse);
+                        yaw += dot3(cross3(arm,impulse),n)/moments[axis];
+                    }
+                    frame.linear = add3(frame.linear,dv);
+                    frame.angular = add3(spin,scale3(n,yaw));
+                    return Ok(elapsed);
+                }
+            }
+        }
         let mut arm = sub3(face.point, frame.position);
         let closing = |r| dot3(add3(frame.linear, cross3(spin, r)), n);
         // The center of a flat contact can be stationary while one edge

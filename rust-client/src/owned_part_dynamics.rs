@@ -432,7 +432,8 @@ pub(crate) fn step_traced(
     }
     let (half, basis) = box_basis(size, frame.rotation)?;
     let mut linear_scratch = Vec::new();
-    if frame.angular != [0.; 3] || loads.local_angular != [0.; 3] || loads.angular.is_some()
+    if (!loads.belts.is_empty() && surfaces.len() > 1)
+        || frame.angular != [0.; 3] || loads.local_angular != [0.; 3] || loads.angular.is_some()
         || !loads.world_moments.is_empty() || !loads.orientations.is_empty() || !loads.positions.is_empty() {
         let mut result = frame.clone();
         let mut remaining = dt;
@@ -998,6 +999,46 @@ mod tests {
             // normal speed while friction suppresses tangential slip.
             assert!((out.linear[0]-sign*out.angular[2]+8.).abs()<1e-6,"{out:?}");
             assert!((out.linear[1]+out.angular[2]).abs()<1e-6,"{out:?}");
+        }
+    }
+
+    #[test]
+    fn split_belts_share_load_and_yaw_in_either_order() {
+        let rotation = rove_client_core::physics::IDENTITY_ROTATION;
+        for order in [-1.,1.] {
+            let floors = [order,-order].map(|s| OrientedSurface {
+                node_id:format!("floor{s}"),
+                bounds:OrientedBox::new([10.*s,-1.,0.],[10.,1.,20.],rotation).unwrap(),
+            });
+            let mut loads = Loads { contacts:vec![(0.5,0.);2], ..Default::default() };
+            for (index,s) in [order,-order].into_iter().enumerate() {
+                loads.belts.push(Belt {index,center:floors[index].bounds.center,
+                    linear:[0.,0.,10.*s],angular:[0.;3]});
+            }
+            for x in [-1.,0.,1.] {
+                let frame = PartFrame { id:1,position:[x,1.,0.],rotation,linear:[0.;3],angular:[0.;3] };
+                let out = step_traced(&frame,[4.,2.,4.],1./60.,120.,&loads,&floors,&mut |_,_,_| {}).unwrap();
+                assert!((out.linear[2]-x*0.5).abs()<0.001,"{out:?}");
+                if x == 0. {
+                    assert!((out.angular[1]+0.375).abs()<0.001,"{out:?}");
+                    assert!(dot(out.linear,out.linear)<1e-8);
+                }
+            }
+            for yaw in [0.,3.] {
+                for mixed in [false,true] {
+                    let frame = PartFrame { id:1,position:[0.,3.,0.],rotation,
+                        linear:[0.,-240.,0.],angular:[0.,yaw,0.] };
+                    for belt in &mut loads.belts {
+                        let side = belt.center[0].signum();
+                        belt.linear[2] = 100.*side;
+                        loads.contacts[belt.index] = (0.1, if mixed && side>0. {1.} else {0.});
+                    }
+                    let out = step_traced(&frame,[4.,2.,4.],1./60.,0.,&loads,&floors,&mut |_,_,_| {}).unwrap();
+                    let expected = if mixed {120.} else {0.};
+                    assert!((out.linear[1]-expected).abs()<0.01,"{out:?}");
+                    if !mixed { assert!(out.linear[2].abs()<0.001,"{out:?}"); }
+                }
+            }
         }
     }
 
