@@ -170,7 +170,7 @@ fn resting_support(members:&[Member], pairs:&[(usize,usize,(f64,f64))],
             let start = &a.solved.frame;
             if a.gravity<=0. || start.linear[1].abs()>1e-9 || predicted[top].1.linear[1]>=0.
                 || start.position[1]<=b.solved.frame.position[1]
-                || start.angular!=[0.;3] || b.solved.frame.angular!=[0.;3] { continue; }
+                || [start,&b.solved.frame].iter().any(|p| p.angular[0].hypot(p.angular[2])>1e-9) { continue; }
             let Some((n,_)) = crate::rust_host::frame_phases::local_physics::owned_overlap(&pose(a),&pose(b))
                 else { continue };
             if n[1]<1.-1e-9 { continue; }
@@ -218,30 +218,28 @@ fn stack_drag(members:&[Member], pairs:&[(usize,usize,(f64,f64))], predicted:&[(
         if count[i]!=0 || load[i]<=0. || !supported[i] { continue; }
         let loads = &m.solved.loads;
         pressure[i] = load[i]/(dt*m.mass);
-        if loads.contacts.len()!=1 { continue; }
-        let mu = loads.contacts[0].0;
-        if mu<=0. { continue; }
+        let area:f64 = loads.floor_patches.iter().map(|p| p.0).sum();
+        if area<=0. || !loads.floor_patches.iter().any(|p| p.1>0.) { continue; }
         let start = &m.solved.frame;
-        // Sample translation and rotation at the bottom face, not the
-        // mass center: a horizontal roller's speed depends on that arm.
-        let half_height = (0..3).map(|k| start.rotation[3+k].abs()*m.size[k]*0.5).sum::<f64>();
-        let mut foot = start.position;
-        foot[1] -= half_height;
-        let surface = loads.belt(0,foot,[0.,1.,0.]);
         let mut undo = [0.;3];
         for k in [0,2] {
             undo[k] = start.linear[k]+dt*loads.acceleration[k]-predicted[i].1.linear[k];
         }
         drag[i] = undo;
-        floors.push((i,mu*(m.gravity+pressure[i])*dt,undo,surface,[0.;3]));
+        floors.push((i,(m.gravity+pressure[i])*dt,undo,area,[0.;3]));
     }
     for _ in 0..64 {
         let mut largest = 0_f64;
-        for &mut (i,limit,_,surface,ref mut impulse) in &mut floors {
-            let mut next = *impulse;
-            for k in [0,2] { next[k] += surface[k]-predicted[i].1.linear[k]-drag[i][k]; }
-            let length = next[0].hypot(next[2]);
-            if length>limit { next = next.map(|x| x*limit/length); }
+        for &mut (i,load,_,area,ref mut impulse) in &mut floors {
+            let mut next = [0.;3];
+            for &(patch,mu,surface) in &members[i].solved.loads.floor_patches {
+                let mut slip = [0.;3];
+                for k in [0,2] { slip[k] = impulse[k]+surface[k]-predicted[i].1.linear[k]-drag[i][k]; }
+                let length = slip[0].hypot(slip[2]);
+                if length<=1e-14 { continue; }
+                let share = (mu*load/length).min(1.)*patch/area;
+                for k in [0,2] { next[k] += slip[k]*share; }
+            }
             for k in [0,2] {
                 let delta = next[k]-impulse[k];
                 drag[i][k] += delta;

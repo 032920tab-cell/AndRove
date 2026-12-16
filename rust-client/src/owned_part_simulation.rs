@@ -25,6 +25,18 @@ fn step_in_scene(scene: &Scene, view: &WorldView, id: &str, root: &str,
     for _ in 0..8 {
         path.truncate(start_len);
         scene.contacts(view,id,&geometry,loads);
+        loads.floor_patches.clear();
+        if !loads.peers.is_empty() && loads.primitive.unwrap_or(1)==1 && frame.linear[1].abs()<1e-9 {
+            let body = PosedPrimitive { position:frame.position,rotation:frame.rotation,size,shape:1 };
+            for (i,surface) in geometry.iter().enumerate() {
+                let b = surface.bounds;
+                let floor = PosedPrimitive { position:b.center,rotation:b.rotation,
+                    size:b.half_size.map(|v| v*2.),shape:loads.shapes.get(i).copied().unwrap_or(1) as i64 };
+                if let Some((area,point)) = crate::rust_host::frame_phases::local_physics::owned_floor_patch(&body,&floor) {
+                    loads.floor_patches.push((area,loads.contacts[i].0,loads.belt(i,point,[0.,1.,0.])));
+                }
+            }
+        }
         let (mut min,mut max) = (low,high);
         let result = dynamics::step_traced(frame,size,dt,gravity,loads,&geometry,&mut |start,end,duration| {
             if !geometry.is_empty() {
@@ -1679,16 +1691,28 @@ mod scene_cache_tests {
     }
 
     fn check_stack(grounded:bool, friction:f64, floor_mu:f64, belt:([f64;3],[f64;3]), speeds:[f64;3], check:impl Fn(f64,&[PartFrame])) {
+        stack_scene(grounded,friction,floor_mu,belt,speeds,false,check);
+    }
+
+    fn stack_scene(grounded:bool, friction:f64, floor_mu:f64, belt:([f64;3],[f64;3]), speeds:[f64;3],
+        tiled:bool, check:impl Fn(f64,&[PartFrame])) {
         let parents = HashMap::from([("Part".into(),"BasePart".into())]);
             let mut nodes = vec![json!({"id":"ws","class_name":"Workspace","received_creation_complete":true,
                 "properties":{"Gravity":120.}})];
             if grounded {
-                nodes.push(json!({"id":"floor","class_name":"Part","parent":"ws","received_creation_complete":true,
-                    "properties":{"Anchored":true,"CanCollide":true,"Size":{"$vector3":[40,2,40]},
+                if tiled {
+                    nodes.push(json!({"id":"wall","class_name":"Part","parent":"ws","received_creation_complete":true,
+                        "properties":{"Anchored":true,"CanCollide":true,"Size":{"$vector3":[1,20,20]},
+                        "CFrame":{"position":[-3,0,0],"rotation_id":2}}}));
+                }
+                for (id,z) in if tiled { vec![("west",-10),("east",10)] } else { vec![("floor",0)] } {
+                nodes.push(json!({"id":id,"class_name":"Part","parent":"ws","received_creation_complete":true,
+                    "properties":{"Anchored":true,"CanCollide":true,"Size":{"$vector3":[40,2,if tiled {20} else {40}]},
                         "CustomPhysicalProperties":{"$physical_properties":[1,floor_mu,0,1,1]},
                         "AssemblyLinearVelocity":{"$vector3":belt.0},
                         "AssemblyAngularVelocity":{"$vector3":belt.1},
-                        "CFrame":{"position":[0,-1,0],"rotation_id":2}}}));
+                        "CFrame":{"position":[0,-1,z],"rotation_id":2}}}));
+                }
             }
             let parts = [("1:1",5.),("1:2",3.),("1:3",1.)];
             for (id,_) in parts {
@@ -1749,6 +1773,15 @@ mod scene_cache_tests {
                 }
             });
         }
+    }
+
+    #[test]
+    fn owned_moving_pairs_tiled_conveyor_ignores_nearby_wall() {
+        stack_scene(true,0.8,0.25,([2.,0.,0.],[0.;3]),[0.;3],true,|t,parts| {
+            for p in parts {
+                assert!((p.linear[0]-(30.*t).min(2.)).abs()<1e-6,"{t} {p:?}");
+            }
+        });
     }
 
     #[test]

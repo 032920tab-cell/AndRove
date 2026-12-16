@@ -14,6 +14,8 @@ pub(crate) struct Belt {
 
 #[derive(Debug, Default)]
 pub(crate) struct Loads {
+    /// Upward support patches (area, friction, surface velocity) for stacks.
+    pub floor_patches: Vec<(f64,f64,[f64;3])>,
     /// Downward load per unit mass from boxes above. Only affects traction
     /// at a supporting surface, never airborne acceleration.
     pub stack_pressure: f64,
