@@ -82,6 +82,7 @@ pub(crate) fn owned_compound_patch(a:&geometry::PosedPrimitive,b:&geometry::Pose
     first:Option<&geometry::FixedGeometry>,second:Option<&geometry::FixedGeometry>)
     ->Option<([f64;3],f64,[f64;3],f64)> {
     let (face,depth)=match (first,second) {
+        (Some(left),Some(right))=>spin::mesh_pair_contact(a,left,&right.at_pose(b))?,
         (Some(mesh),None)=>spin::moving_mesh_contact(a,mesh,b)?,
         (None,Some(mesh))=>{
             let (mut face,depth)=spin::moving_mesh_contact(b,mesh,a)?;
@@ -91,6 +92,12 @@ pub(crate) fn owned_compound_patch(a:&geometry::PosedPrimitive,b:&geometry::Pose
         _=>return None,
     };
     Some((face.normal,face.area,face.point,depth))
+}
+
+pub(crate) fn owned_mesh_pair_support(a:&geometry::PosedPrimitive,source:&geometry::FixedGeometry,
+    target:&geometry::FixedGeometry)->Option<([f64;3],f64,[f64;3])> {
+    let (face,depth)=spin::mesh_pair_contact(a,source,target)?;
+    (depth<=0.05 && face.area>0.).then_some((face.normal,face.area,face.point))
 }
 
 pub(crate) fn owned_mesh_support_patch(a:&geometry::PosedPrimitive,b:&geometry::FixedGeometry)

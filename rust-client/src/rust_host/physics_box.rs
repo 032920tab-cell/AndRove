@@ -67,6 +67,52 @@ pub(super) fn clip(poly: &mut [V; 10], count: usize, normal: V, limit: f64) -> u
     len
 }
 
+// Intersect the coplanar support triangles, keeping disconnected pieces
+// separate. The pressure centroid may lie in the gap between two feet.
+pub(super) fn mesh_pair_face(source:&geometry::FixedGeometry,target:&geometry::FixedGeometry,
+    point:V,normal:V)->summaries::Face {
+    let fallback=summaries::Face{point,normal,area:0.,length:0.};
+    let mut fixed=Vec::new();
+    for tri in target.contact_triangles(point,normal) {
+        if fixed.len()>=4096 {return fallback;}
+        fixed.push(tri.map(|p|sub3(p,point)));
+    }
+    if fixed.is_empty() {return fallback;}
+    let mut budget=65536usize;
+    let mut area=0.;
+    let mut moment=[0.;3];
+    for tri in source.contact_triangles(point,scale3(normal,-1.)) {
+        let tri=tri.map(|p|sub3(p,point));
+        if tri.iter().any(|&p|dot3(p,normal).abs()>2e-6) {continue;}
+        if budget<fixed.len() {return fallback;}
+        budget-=fixed.len();
+        for clipper in &fixed {
+            if clipper.iter().any(|&p|dot3(p,normal).abs()>2e-6) {continue;}
+            let mut poly=[[0.;3];10];
+            poly[..3].copy_from_slice(&tri);
+            let mut count=3;
+            for i in 0..3 {
+                let a=clipper[i];
+                let edge=sub3(clipper[(i+1)%3],a);
+                let mut out=cross3(edge,normal);
+                let side=dot3(out,sub3(clipper[(i+2)%3],a));
+                if side.abs()<1e-14 {count=0;break;}
+                if side>0. {out=scale3(out,-1.);}
+                count=clip(&mut poly,count,out,dot3(out,a));
+                if count<3 {break;}
+            }
+            for i in 2..count {
+                let (a,b,c)=(poly[0],poly[i-1],poly[i]);
+                let weight=0.5*dot3(normal,cross3(sub3(b,a),sub3(c,a))).abs();
+                moment=add3(moment,scale3(add3(a,add3(b,c)),weight/3.));
+                area+=weight;
+            }
+        }
+    }
+    if area<=1e-12 {return fallback;}
+    summaries::Face{point:add3(point,scale3(moment,area.recip())),area,..fallback}
+}
+
 // A convex sweep gives one witness, which need not be near the center
 // of a broad contact. Integrate the clipped coplanar triangles in face-local
 // coordinates so seams and arbitrary triangle diagonals don't add torque.
@@ -159,6 +205,25 @@ pub(super) fn mesh_face(
         area,
         length: 0.,
     }
+}
+
+#[test]
+fn mesh_pair_clips_partial_feet_without_bridging_the_gap() {
+    let rect=|lo:f64,hi:f64,y:f64| (0..8).map(|i|[
+        if i&1==0 {lo} else {hi},if i&2==0 {0.} else {y},
+        if i&4==0 {-1.} else {1.}
+    ]).collect::<Vec<_>>();
+    let feet=geometry::FixedGeometry::from_hulls(vec![rect(-4.,-2.,1.),rect(1.,4.,1.)]);
+    let deck=geometry::FixedGeometry::from_hulls(vec![rect(-3.,3.,-1.)]);
+    // Widths 1 and 2, centered at -2.5 and 2.0. The centroid lies
+    // inside the empty gap, but the area must exclude that gap.
+    for (a,b,n) in [(&feet,&deck,[0.,1.,0.]),(&deck,&feet,[0.,-1.,0.])] {
+        let face=mesh_pair_face(a,b,[2.,0.,0.],n);
+        assert!((face.area-6.).abs()<1e-9);
+        assert!(len3(sub3(face.point,[0.5,0.,0.]))<1e-9);
+    }
+    let post=geometry::FixedGeometry::from_hulls(vec![rect(-1.,0.,-1.)]);
+    assert_eq!(mesh_pair_face(&feet,&post,[0.;3],[0.,1.,0.]).area,0.);
 }
 
 #[test]

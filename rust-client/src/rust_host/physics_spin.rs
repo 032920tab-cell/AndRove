@@ -1039,6 +1039,21 @@ impl OwnedTwist {
     }
 }
 
+pub(super) fn mesh_pair_contact(p:&Solid,source:&geometry::FixedGeometry,target:&geometry::FixedGeometry)
+    ->Option<(summaries::Face,f64)> {
+    let axis=target.surface_from(p.position,&mut 0).map_or([0.,1.,0.],|v|v.0);
+    for retreat in [1e-4,0.05] {
+        let probe=Solid{position:add3(p.position,scale3(axis,retreat)),..*p};
+        let (travel,point,n)=source.at_pose(&probe).sweep_mesh(target,scale3(axis,-retreat-2e-6)).ok()??;
+        let cosine=dot3(axis,n);
+        if cosine<=1e-7 {continue;}
+        let depth=(retreat-travel)*cosine;
+        let corrected=Solid{position:add3(p.position,scale3(n,depth)),..*p};
+        return Some((box_contact::mesh_pair_face(&source.at_pose(&corrected),target,point,n),depth));
+    }
+    None
+}
+
 pub(super) fn moving_mesh_contact(p:&Solid,mesh:&geometry::FixedGeometry,other:&Solid)
     ->Option<(summaries::Face,f64)> {
     let local=precise::relative_to(p,other);
@@ -1095,7 +1110,7 @@ pub(crate) fn owned_box_flight(
         (None,None)=>round::member_contact(p,&obstacle(i),velocity),
         (None,Some(mesh))=>owned_mesh_contact(p,mesh),
         (Some(mesh),None)=>moving_mesh_contact(p,mesh,&obstacle(i)),
-        (Some(_),Some(_))=>None,
+        (Some(moving),Some(fixed))=>mesh_pair_contact(p,moving,fixed),
     };
     // A flat patch supporting the center can balance a normal load without
     // torque. Yaw around that normal leaves the support height unchanged.
@@ -1817,13 +1832,8 @@ fn cast_mesh(
             }
         };
         let contact = |point, normal| {
-            let mut face = if source.is_some() {
-                summaries::Face {
-                    point,
-                    normal,
-                    area: 0.,
-                    length: 0.,
-                }
+            let mut face = if let Some(source)=source {
+                box_contact::mesh_pair_face(&source.at_pose(&part),mesh,point,normal)
             } else {
                 box_contact::mesh_face(&part, mesh, point, normal)
             };

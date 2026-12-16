@@ -64,8 +64,11 @@ fn step_in_scene(scene: &Scene, view: &WorldView, id: &str, root: &str,
                     size:b.half_size.map(|v| v*2.),shape:loads.shapes.get(i).copied().unwrap_or(1) as i64 };
                 use crate::rust_host::frame_phases::local_physics::{owned_mesh_support_patch,owned_support_patch};
                 let patch=match loads.hulls.binary_search_by_key(&i,|p|p.0) {
-                    Ok(_) if loads.moving_mesh.is_some()=>None,
-                    Ok(k)=>owned_mesh_support_patch(&body,&loads.hulls[k].1),
+                    Ok(k)=>match loads.moving_mesh.as_deref() {
+                        Some(source)=>crate::rust_host::frame_phases::local_physics::owned_mesh_pair_support(
+                            &body,source,&loads.hulls[k].1),
+                        None=>owned_mesh_support_patch(&body,&loads.hulls[k].1),
+                    },
                     Err(_) if loads.moving_mesh.is_some()=>
                         crate::rust_host::frame_phases::local_physics::owned_compound_patch(
                             &body,&floor,loads.moving_mesh.as_deref(),None)
@@ -4472,6 +4475,51 @@ mod scene_cache_tests {
         raw.extend(zstd::stream::encode_all(bytes.as_slice(),1).unwrap());
         assert_eq!(crate::physical_config::decode(&raw).unwrap().hulls.len(),2);
         raw.iter().map(|b|format!("{b:02x}")).collect()
+    }
+
+    #[test]
+    fn owned_compound_mesh_balances_on_convex_mesh_deck() {
+        let parents=HashMap::from([("MeshPart".into(),"TriangleMeshPart".into()),
+            ("TriangleMeshPart".into(),"BasePart".into())]);
+        // A trapezoidal deck. Its top spans the gap between both feet,
+        // but neither foot alone contains the moving center of mass.
+        let mut words=vec![2u32,0,0,2,0,24];
+        for i in 0..8 {
+            let y=((i>>1)&1) as f32;
+            let p=[(2.*(i&1) as f32-1.)*(1.-0.125*y),y,((i>>2)&1) as f32];
+            words.extend(p.map(f32::to_bits));
+        }
+        let mut data=vec![0u32,8,0,8,0,words.len() as u32*4,0,0,0];
+        data.extend([-1f32,0.,0.,1.,1.,1.].map(f32::to_bits));
+        data.extend(words);
+        let mut raw=b"CSGPHS\x08\0\0\0\x02\0".to_vec();
+        let bytes:Vec<_>=data.into_iter().flat_map(u32::to_le_bytes).collect();
+        raw.extend(zstd::stream::encode_all(bytes.as_slice(),1).unwrap());
+        let deck:String=raw.iter().map(|b|format!("{b:02x}")).collect();
+        let store=created(json!([
+            {"id":"ws","class_name":"Workspace","properties":{"Gravity":120.}},
+            {"id":"deck","class_name":"MeshPart","parent":"ws","received_creation_complete":true,
+                "properties":{"Anchored":true,"CanCollide":true,"Size":{"$vector3":[32,2,12]},
+                    "PhysicalConfigData":{"$bytes_hex":deck},"CustomPhysicalProperties":{"$physical_properties":[1,0,0,1,1]},
+                    "CFrame":{"position":[0,-1,0],"rotation_id":2}}},
+            {"id":"1:1","class_name":"MeshPart","parent":"ws","received_creation_complete":true,
+                "properties":{"Anchored":false,"CanCollide":true,"Size":{"$vector3":[24,2,8]},
+                    "PhysicalConfigData":{"$bytes_hex":platform_hex(5)},"NetworkOwnerV3":9,
+                    "CustomPhysicalProperties":{"$physical_properties":[1,0,0,1,1]}}}
+        ]));
+        let view=store.view();
+        let mut owner=OwnedPartPoses::default();
+        owner.observe(&[json!({"kind":"OwnedPartCFrame","instance_id":"1:1","received_sequence":view.sequence(),
+            "created_sequence":view.read_only_node("1:1").unwrap().created_sequence(),"received_owner":9,
+            "cframe":{"$cframe":{"position":[0,2,0],"rotation":[1,0,0,0,1,0,0,0,1]}}})]);
+        owner.advance(&view,&parents,9,true,0.);
+        for t in [0.2,0.4,0.6] {
+            let step=owner.advance(&view,&parents,9,true,t);
+            assert_eq!(step.parts.len(),1,"{:?}",owner.simulation.skipped);
+            let p=&step.parts[0];
+            assert!((p.position[1]-1.).abs()<1e-5 && p.linear[1].abs()<1e-5 &&
+                p.angular.iter().all(|v|v.abs()<1e-5),"{p:?}");
+        }
     }
 
     #[test]
