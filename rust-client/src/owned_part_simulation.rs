@@ -1626,6 +1626,65 @@ mod scene_cache_tests {
     }
 
     #[test]
+    fn owned_wedges_plane_stop_uses_mass_center_and_full_inertia() {
+        let parents = HashMap::from([("Part".into(),"BasePart".into()),("WedgePart".into(),"BasePart".into()),
+            ("PlaneConstraint".into(),"Constraint".into())]);
+        for point in [[0.,-1.,1.],[0.;3]] {
+            let store = created(json!([
+                {"id":"ws","class_name":"Workspace","properties":{}},
+                {"id":"bob","class_name":"WedgePart","parent":"ws","properties":{"Mass":2.}},
+                {"id":"base","class_name":"Part","parent":"ws","properties":{"Anchored":true,
+                    "CFrame":{"position":[0,0,0],"rotation_id":2}}},
+                {"id":"a","class_name":"Attachment","parent":"bob","properties":{
+                    "CFrame":{"position":point,"rotation_id":2}}},
+                {"id":"b","class_name":"Attachment","parent":"base","received_creation_complete":true,"properties":{}},
+                {"id":"plane","class_name":"PlaneConstraint","parent":"ws","received_creation_complete":true,
+                    "properties":{"Enabled":true,"Attachment0":{"$ref":"b"},"Attachment1":{"$ref":"a"}}}
+            ]));
+            let view = store.view();
+            let loads = Scene::build(&view,&parents).loads(&view,"bob",[6.;3]).unwrap();
+            let start = PartFrame {id:1,position:[0.;3],rotation:rove_client_core::physics::IDENTITY_ROTATION,
+                linear:[3.,0.,0.],angular:[0.;3]};
+            let out = dynamics::step_traced(&start,[6.;3],1./240.,0.,&loads,&[],&mut |_,_,_|{}).unwrap();
+            // At the origin the unit normal impulse has compliance 1/2 + 2/8.
+            let w = if point==[0.;3] {0.5} else {0.};
+            assert!(out.position[0].abs()<1e-8 && (out.linear[0]-2.*w).abs()<1e-8 &&
+                (out.angular[1]-w).abs()<1e-8 && (out.angular[2]-w).abs()<1e-8,"{point:?} {out:?}");
+        }
+    }
+
+    #[test]
+    fn owned_wedges_socket_at_mass_center_preserves_free_spin() {
+        let parents = HashMap::from([("Part".into(),"BasePart".into()),("WedgePart".into(),"BasePart".into()),
+            ("BallSocketConstraint".into(),"Constraint".into())]);
+        for (a,b) in [("a","b"),("b","a")] {
+            let store = created(json!([
+                {"id":"ws","class_name":"Workspace","properties":{}},
+                {"id":"bob","class_name":"WedgePart","parent":"ws","properties":{"Mass":2.}},
+                {"id":"base","class_name":"Part","parent":"ws","properties":{"Anchored":true,
+                    "CFrame":{"position":[0,0,0],"rotation_id":2}}},
+                {"id":"a","class_name":"Attachment","parent":"bob","properties":{
+                    "CFrame":{"position":[0,-1,1],"rotation_id":2}}},
+                {"id":"b","class_name":"Attachment","parent":"base","received_creation_complete":true,"properties":{}},
+                {"id":"joint","class_name":"BallSocketConstraint","parent":"ws","received_creation_complete":true,
+                    "properties":{"Enabled":true,"Attachment0":{"$ref":a},"Attachment1":{"$ref":b}}}
+            ]));
+            let view = store.view();
+            let loads = Scene::build(&view,&parents).loads(&view,"bob",[6.;3]).unwrap();
+            assert_eq!(loads.positions.len(),1);
+            let start = PartFrame {id:1,position:[0.,1.,-1.],rotation:rove_client_core::physics::IDENTITY_ROTATION,
+                linear:[0.;3],angular:[4.,0.,0.]};
+            let out = dynamics::step_traced(&start,[6.;3],0.125,120.,&loads,&[],&mut |_,_,_|{}).unwrap();
+            for i in 0..3 {
+                let center = out.position[i]-out.rotation[3*i+1]+out.rotation[3*i+2];
+                assert!(center.abs()<1e-7 && out.linear[i].abs()<1e-7 &&
+                    (out.angular[i]-start.angular[i]).abs()<1e-7,"{a} {out:?}");
+            }
+            assert!((out.rotation[4]-0.5f64.cos()).abs()<1e-7,"{out:?}");
+        }
+    }
+
+    #[test]
     fn owned_plane_slides_and_tracks_rotating_anchor() {
         let parents = HashMap::from([("Part".into(),"BasePart".into()),
             ("PlaneConstraint".into(),"Constraint".into())]);

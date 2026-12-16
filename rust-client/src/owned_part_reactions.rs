@@ -827,8 +827,8 @@ fn solve(
         for &(row,i,j,_) in &drives {
             if let Some(scene::Alignment::Position(d)) = &row.alignment {
                 let [a,b] = members.get_disjoint_mut([i,j]).expect("distinct hinge ends");
-                d.drive_joint(&mut a.solved.frame,a.mass,a.inverse,
-                    Some((&mut b.solved.frame,b.mass,b.inverse)),duration-dt,h);
+                d.drive_joint(&mut a.solved.frame,a.mass,a.solved.loads.joint_inertia(a.inverse),
+                    Some((&mut b.solved.frame,b.mass,b.solved.loads.joint_inertia(b.inverse))),duration-dt,h);
             }
         }
         let mut remaining = h;
@@ -925,8 +925,8 @@ fn solve(
             if let Some(scene::Alignment::Position(d)) = &row.alignment {
                 if !d.has_stops() { continue; }
                 let [a,b] = members.get_disjoint_mut([i,j]).expect("distinct constraint ends");
-                d.project_stops(&mut a.solved.frame,a.mass,a.inverse,
-                    Some((&mut b.solved.frame,b.mass,b.inverse)),0.,h);
+                d.project_stops(&mut a.solved.frame,a.mass,a.solved.loads.joint_inertia(a.inverse),
+                    Some((&mut b.solved.frame,b.mass,b.solved.loads.joint_inertia(b.inverse))),0.,h);
             }
         }
         // Reconcile shared pivots without reapplying motors or friction.
@@ -937,14 +937,14 @@ fn solve(
                 for &(d,i,j) in &linked {
                     let [a,b] = members.get_disjoint_mut([i,j]).expect("distinct joint ends");
                     let (p,q) = (a.solved.frame.clone(),b.solved.frame.clone());
-                    d.settle_link(&mut a.solved.frame,a.mass,a.inverse,
-                        Some((&mut b.solved.frame,b.mass,b.inverse)),0.);
+                    d.settle_link(&mut a.solved.frame,a.mass,a.solved.loads.joint_inertia(a.inverse),
+                        Some((&mut b.solved.frame,b.mass,b.solved.loads.joint_inertia(b.inverse))),0.);
                     changed |= p.changed_by_joint(&a.solved.frame) || q.changed_by_joint(&b.solved.frame);
                 }
                 for &(i,k) in &anchors {
                     let m = &mut members[i];
                     let p = m.solved.frame.clone();
-                    m.solved.loads.positions[k].settle_link(&mut m.solved.frame,m.mass,m.inverse,
+                    m.solved.loads.positions[k].settle_link(&mut m.solved.frame,m.mass,m.solved.loads.joint_inertia(m.inverse),
                         None,duration-dt+h);
                     changed |= p.changed_by_joint(&m.solved.frame);
                 }

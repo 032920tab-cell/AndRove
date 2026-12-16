@@ -71,6 +71,9 @@ fn mean_rotated(v:[f64;3], spin:[f64;3], time:f64, h:f64) -> [f64;3] {
 }
 
 impl Loads {
+    pub(crate) fn joint_inertia(&self, diagonal:[f64;3]) -> JointInertia<'_> {
+        JointInertia { diagonal, wedge:self.wedge.as_deref() }
+    }
     pub fn belt(&self,index: usize,point: [f64;3],normal: [f64;3]) -> [f64;3] {
         let Some(b) = self.belts.iter().find(|b| b.index == index) else { return [0.;3] };
         let velocity = std::array::from_fn(|i| {
@@ -142,6 +145,12 @@ pub(crate) struct Servo {
     pub max_force: [f64; 3],
     pub gain: f64,
     pub mass: f64,
+}
+
+#[derive(Clone,Copy)]
+pub(crate) struct JointInertia<'a> {
+    pub diagonal:[f64;3],
+    pub wedge:Option<&'a ([f64;3],[[f64;3];3])>,
 }
 
 impl Servo {
@@ -687,7 +696,7 @@ pub(crate) fn step_interval(frame:&PartFrame, size:[f64;3], dt:f64, gravity:f64,
             // it again at a wall would recreate the same zero-time impact.
             if !retry {
                 for drive in &loads.positions {
-                    drive.drive_joint(&mut result,loads.mass,loads.inverse_moments,None,start_time+dt-remaining,h);
+                    drive.drive_joint(&mut result,loads.mass,loads.joint_inertia(loads.inverse_moments),None,start_time+dt-remaining,h);
                 }
                 if !loads.positions.is_empty() || !corrections.is_empty() {
                     impulse_window = h;
@@ -705,7 +714,7 @@ pub(crate) fn step_interval(frame:&PartFrame, size:[f64;3], dt:f64, gravity:f64,
                 &mut result, size, accel, angular, moment_time, h, surfaces, loads)?;
             let sample = start_time+dt-remaining+elapsed;
             for drive in &loads.positions {
-                drive.project_stops(&mut result,loads.mass,loads.inverse_moments,None,sample,elapsed);
+                drive.project_stops(&mut result,loads.mass,loads.joint_inertia(loads.inverse_moments),None,sample,elapsed);
             }
             // Multiple fixed references share this one body even when there
             // is no moving pair to trigger the group solver.
@@ -714,7 +723,7 @@ pub(crate) fn step_interval(frame:&PartFrame, size:[f64;3], dt:f64, gravity:f64,
                     let mut changed = false;
                     for drive in loads.positions.iter().filter(|d|d.chain_stop()) {
                         let previous = result.clone();
-                        drive.settle_link(&mut result,loads.mass,loads.inverse_moments,None,sample);
+                        drive.settle_link(&mut result,loads.mass,loads.joint_inertia(loads.inverse_moments),None,sample);
                         changed |= previous.changed_by_joint(&result);
                     }
                     if !changed { break; }

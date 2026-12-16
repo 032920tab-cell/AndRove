@@ -1,13 +1,12 @@
 //! Ball and universal joints share a pivot and optional primary-axis cone.
 use super::*;
 
-// A received body has diagonal local inertia. Keep its attachment frame
-// separate from its inertia frame, including when the fixed end comes first.
+use crate::owned_part_dynamics::JointInertia;
 use crate::owned_part_poses::PartFrame;
 pub(super) struct End<'a> {
     body: Option<&'a mut PartFrame>,
     inv_mass: f64,
-    inverse: [f64;3],
+    inverse: JointInertia<'a>,
     offset: [f64;3],
     axes: [f64;9],
     linear: [f64;3],
@@ -15,12 +14,12 @@ pub(super) struct End<'a> {
 }
 
 impl<'a> End<'a> {
-    pub(super) fn moving(body:&'a mut PartFrame,m:f64,inverse:[f64;3],offset:[f64;3],axes:[f64;9]) -> Self {
+    pub(super) fn moving(body:&'a mut PartFrame,m:f64,inverse:JointInertia<'a>,offset:[f64;3],axes:[f64;9]) -> Self {
         Self { linear:body.linear,spin:body.angular,body:Some(body),inv_mass:m.recip(),inverse,offset,axes }
     }
 
     pub(super) fn fixed(point:[f64;3],axes:[f64;9],linear:[f64;3],spin:[f64;3]) -> Self {
-        Self {body:None,inv_mass:0.,inverse:[0.;3],offset:point,axes,linear,spin}
+        Self {body:None,inv_mass:0.,inverse:JointInertia {diagonal:[0.;3],wedge:None},offset:point,axes,linear,spin}
     }
 
     fn frame(&self) -> [f64;9] {
@@ -29,23 +28,27 @@ impl<'a> End<'a> {
 
     fn response(&self,t:[f64;3]) -> [f64;3] {
         let Some(b) = &self.body else { return [0.;3] };
-        let local = mul_mat_vec(&transpose_mat(&b.rotation),t);
-        mul_mat_vec(&b.rotation,std::array::from_fn(|i|local[i]*self.inverse[i]))
+        self.inverse.response(&b.rotation,t)
     }
 
     fn turn(&mut self,n:[f64;3],angle:f64) {
         if angle.abs()<1e-12 { return; }
         if let Some(b) = &mut self.body {
+            let center = self.inverse.center(b);
             b.rotation = orthonormalize(mul_mat(&axis_angle_matrix(n,angle),&b.rotation));
+            if let Some(w) = self.inverse.wedge {
+                b.position = sub3(center,mul_mat_vec(&b.rotation,w.0));
+            }
         }
     }
 
     fn arm(&self) -> [f64;3] {
-        self.body.as_ref().map_or([0.;3],|b|mul_mat_vec(&b.rotation,self.offset))
+        let arm = self.inverse.wedge.map_or(self.offset,|w|sub3(self.offset,w.0));
+        self.body.as_ref().map_or([0.;3],|b|mul_mat_vec(&b.rotation,arm))
     }
 
     fn point(&self) -> [f64;3] {
-        self.body.as_ref().map_or(self.offset,|b|add3(b.position,self.arm()))
+        self.body.as_ref().map_or(self.offset,|b|add3(b.position,mul_mat_vec(&b.rotation,self.offset)))
     }
 
     fn finish(self,shift:[f64;3]) {
@@ -78,7 +81,8 @@ fn received_inclined_rail_stop_and_coupled_impacts() {
             let mut part = PartFrame {id:1,position:[0.,0.,-2.],rotation:IDENTITY_ROT,
                 linear:[vx*d,0.,0.],angular:[0.,wy*d,0.]};
             let a = End::fixed([0.;3],IDENTITY_ROT,[0.;3],[0.;3]);
-            let b = End::moving(&mut part,8.,[3./16.;3],[0.,0.,2.],[0.,-1.,0.,1.,0.,0.,0.,0.,1.]);
+            let b = End::moving(&mut part,8.,JointInertia {diagonal:[3./16.;3],wedge:None},
+                [0.,0.,2.],[0.,-1.,0.,1.,0.,0.,0.,0.,1.]);
             rail.solve(a,b,1./240.,true);
             let speed = part.linear[0]+2.*part.angular[1];
             assert!((speed-slide*d).abs()<1e-8,"vx={vx} {part:?}");

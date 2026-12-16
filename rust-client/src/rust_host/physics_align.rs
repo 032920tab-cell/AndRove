@@ -40,6 +40,18 @@ pub(crate) struct OwnedPosition {
     pub axes: Option<([f64;3], [f64;9], ForceFrame)>,
 }
 
+use crate::owned_part_dynamics::JointInertia;
+
+impl JointInertia<'_> {
+    pub(super) fn center(&self,body:&crate::owned_part_poses::PartFrame) -> [f64;3] {
+        self.wedge.map_or(body.position,|w|add3(body.position,mul_mat_vec(&body.rotation,w.0)))
+    }
+
+    pub(super) fn response(&self,rot:&[f64;9],torque:[f64;3]) -> [f64;3] {
+        physics_angular::spin_response(rot,(self.diagonal,self.wedge.map(|w|&w.1)),torque)
+    }
+}
+
 impl OwnedPosition {
     pub(crate) fn torque_only(&self) -> bool {
         matches!(self.stops.as_deref(),Some(JointStops::Torsion {..}|JointStops::AnimationAngular {..}))
@@ -64,25 +76,25 @@ impl OwnedPosition {
     }
 
     pub(crate) fn settle_link(&self,a:&mut crate::owned_part_poses::PartFrame,mass:f64,
-        inverse:[f64;3],other:Option<(&mut crate::owned_part_poses::PartFrame,f64,[f64;3])>,time:f64) {
+        inverse:JointInertia<'_>,other:Option<(&mut crate::owned_part_poses::PartFrame,f64,JointInertia<'_>)>,time:f64) {
         self.project_joint(a,mass,inverse,other,time,0.,false);
     }
 
     pub(crate) fn project_stops(&self, a:&mut crate::owned_part_poses::PartFrame, mass:f64,
-        inverse:[f64;3], other:Option<(&mut crate::owned_part_poses::PartFrame,f64,[f64;3])>, time:f64, h:f64) {
+        inverse:JointInertia<'_>, other:Option<(&mut crate::owned_part_poses::PartFrame,f64,JointInertia<'_>)>, time:f64, h:f64) {
         if !self.has_stops() { return; }
         self.project_joint(a,mass,inverse,other,time,h,false);
     }
 
     pub(crate) fn drive_joint(&self,a:&mut crate::owned_part_poses::PartFrame,mass:f64,
-        inverse:[f64;3],other:Option<(&mut crate::owned_part_poses::PartFrame,f64,[f64;3])>,time:f64,h:f64) {
+        inverse:JointInertia<'_>,other:Option<(&mut crate::owned_part_poses::PartFrame,f64,JointInertia<'_>)>,time:f64,h:f64) {
         if matches!(self.stops.as_deref(),Some(JointStops::Hinge {..}|JointStops::Rail {..})) {
             self.project_joint(a,mass,inverse,other,time,h,true);
         }
     }
 
     fn project_joint(&self,a:&mut crate::owned_part_poses::PartFrame,mass:f64,
-        inverse:[f64;3],mut other:Option<(&mut crate::owned_part_poses::PartFrame,f64,[f64;3])>,time:f64,h:f64,before:bool) {
+        inverse:JointInertia<'_>,mut other:Option<(&mut crate::owned_part_poses::PartFrame,f64,JointInertia<'_>)>,time:f64,h:f64,before:bool) {
         let mut p = add3(a.position,mul_mat_vec(&a.rotation,self.offset));
         let (mut q,turn,w,u) = if let Some((b,_,_)) = &other {
             (add3(b.position,mul_mat_vec(&b.rotation,self.target)),b.rotation,b.angular,b.linear)
@@ -107,12 +119,12 @@ impl OwnedPosition {
                 let da = scale3(axis,j/mass);
                 p = add3(p,da);
                 a.position = add3(a.position,da);
-                let va = add3(a.linear,cross3(a.angular,sub3(p,a.position)));
-                let vb = if let Some((b,_,_)) = &mut other {
+                let va = add3(a.linear,cross3(a.angular,sub3(p,inverse.center(a))));
+                let vb = if let Some((b,_,inv)) = &mut other {
                     let db = scale3(axis,j*ib);
                     q = sub3(q,db);
                     b.position = sub3(b.position,db);
-                    add3(b.linear,cross3(b.angular,sub3(q,b.position)))
+                    add3(b.linear,cross3(b.angular,sub3(q,inv.center(b))))
                 } else {u};
                 let speed = dot3(sub3(vb,va),axis);
                 if (lower && speed<0.) || (upper && speed>0.) {
@@ -132,9 +144,9 @@ impl OwnedPosition {
             // Both bodies exchange the impulse at the sliding attachment,
             // including the plane's tangential lever arm as its normal turns.
             let at = if reversed {add3(p,da)} else {sub3(q,db)};
-            let va = add3(a.linear,cross3(a.angular,sub3(at,a.position)));
+            let va = add3(a.linear,cross3(a.angular,sub3(at,inverse.center(a))));
             let vb = other.as_ref().map_or_else(||add3(u,cross3(w,sub3(at,q))),
-                |(b,_,_)|add3(b.linear,cross3(b.angular,sub3(at,b.position))));
+                |(b,_,inv)|add3(b.linear,cross3(b.angular,sub3(at,inv.center(b)))));
             Self::stop_rate(a,mass,inverse,&mut other,at,n,dot3(sub3(vb,va),n));
             return;
         }
@@ -205,9 +217,9 @@ impl OwnedPosition {
         }
         for second in [false,true] {
             let at = if second {p} else {q};
-            let va = add3(a.linear,cross3(a.angular,sub3(at,a.position)));
+            let va = add3(a.linear,cross3(a.angular,sub3(at,inverse.center(a))));
             let vb = other.as_ref().map_or_else(||add3(u,cross3(w,sub3(at,q))),
-                |(b,_,_)|add3(b.linear,cross3(b.angular,sub3(at,b.position))));
+                |(b,_,inv)|add3(b.linear,cross3(b.angular,sub3(at,inv.center(b)))));
             let (axis,speed) = if second {
                 let basis = other.as_ref().map_or(br,|(b,_,_)|mul_mat(&b.rotation,&rb));
                 let (axis,v) = rod::cone_rate(sub3(p,q),&basis,sub3(va,vb),lb);
@@ -220,14 +232,13 @@ impl OwnedPosition {
         }
     }
 
-    fn stop_rate(a:&mut crate::owned_part_poses::PartFrame, mass:f64, inverse:[f64;3],
-        other:&mut Option<(&mut crate::owned_part_poses::PartFrame,f64,[f64;3])>,
+    fn stop_rate(a:&mut crate::owned_part_poses::PartFrame, mass:f64, inverse:JointInertia<'_>,
+        other:&mut Option<(&mut crate::owned_part_poses::PartFrame,f64,JointInertia<'_>)>,
         at:[f64;3],axis:[f64;3],speed:f64) {
         if speed==0. { return; }
-        let response = |body:&crate::owned_part_poses::PartFrame,m:f64,inv:[f64;3]| {
-            let r = sub3(at,body.position);
-            let t = mul_mat_vec(&transpose_mat(&body.rotation),cross3(r,axis));
-            let spin = mul_mat_vec(&body.rotation,std::array::from_fn(|i|t[i]*inv[i]));
+        let response = |body:&crate::owned_part_poses::PartFrame,m:f64,inv:JointInertia<'_>| {
+            let r = sub3(at,inv.center(body));
+            let spin = inv.response(&body.rotation,cross3(r,axis));
             (1./m+dot3(axis,cross3(spin,r)),spin)
         };
         let (ia,sa) = response(a,mass,inverse);
