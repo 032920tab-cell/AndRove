@@ -2910,10 +2910,14 @@ fn animator_load(
         return Err(err("animation track limit exceeded"));
     }
     let graph = store.local_graphs.get(&reference).cloned();
-    // Single-clip graphs share the source timeline, not its track settings.
+    // Graphs share source timelines, not their track settings.
     // Keep the graph reference for parameter defaults and provider fetches.
     let graph_source = if let Some(g) = graph.as_ref().filter(|g| !g.nodes.is_empty()) {
         let source = g.source().ok_or_else(|| err("unsupported animation graph output"))?;
+        if source.blend.as_ref().is_some_and(|blend| blend.stops.iter().any(|(_,id)|
+            id.len() > 512 || store.local_graphs.contains_key(id))) {
+            return Err(err("invalid animation blend clip source"));
+        }
         if source.id.len() > 512 || store.local_graphs.contains_key(&source.id) {
             return Err(err("invalid animation graph clip source"));
         }
@@ -2922,6 +2926,12 @@ fn animator_load(
     let timeline = graph_source.as_ref().map_or(&reference, |source| &source.id);
     let clip = store.animation_clips.get(timeline).cloned();
     let requested = !timeline.is_empty() && request_animation(&mut store, ctx, timeline);
+    let mut requested_inputs = Vec::new();
+    if let Some(blend) = graph_source.as_ref().and_then(|g| g.blend.as_ref()) {
+        for (_, id) in blend.stops.iter().skip(1) {
+            if request_animation(&mut store, ctx, id) { requested_inputs.push(id); }
+        }
+    }
     // A counter, not the live count: ids must stay unique after pruning,
     // since a track's signals are keyed by its id.
     static NEXT_TRACK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -2980,6 +2990,9 @@ fn animator_load(
     drop(store);
     if requested {
         content_status::publish(lua, ctx, timeline, content_status::Status::Loading)?;
+    }
+    for input in requested_inputs {
+        content_status::publish(lua, ctx, input, content_status::Status::Loading)?;
     }
     Ok(MultiValue::from_vec(vec![Value::UserData(track_userdata(lua, &state)?)]))
 }

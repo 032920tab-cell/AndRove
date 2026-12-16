@@ -38,6 +38,24 @@ pub(super) struct GraphSource {
     pub id: String,
     rate: f64,
     factors: Vec<expression::Formula>,
+    pub blend: Option<Box<Blend>>,
+}
+
+pub(super) struct Blend {
+    pub stops: Vec<(f64, String)>,
+    position: f64,
+    driver: Option<expression::Formula>,
+}
+
+impl Blend {
+    pub fn samples(&self, params: Option<&mlua::Table>) -> [(&str, f64); 2] {
+        let x = self.driver.as_ref().and_then(|f| f.evaluate(params)).unwrap_or(self.position);
+        let i = self.stops.partition_point(|(p,_)| *p <= x);
+        let (a, left) = &self.stops[i.saturating_sub(1)];
+        let (b, right) = &self.stops[i.min(self.stops.len()-1)];
+        let mix = if a == b { 0. } else { (x-a)/(b-a) };
+        [(left, 1.-mix), (right, mix)]
+    }
 }
 
 impl GraphSource {
@@ -51,6 +69,14 @@ impl GraphSource {
 }
 
 impl LocalGraph {
+    fn formula(&self, wire: &PoseLink) -> Option<expression::Formula> {
+        let output = self.outputs.get(wire.source?.checked_sub(self.nodes.len())?)?;
+        let producer = self.nodes.get(output.parent)?;
+        let ty = producer.properties.get("NodeType")?["$enum"]["value"].as_i64()?;
+        if enums::catalog_name("AnimationValueNodeType", ty)? != "Expression" { return None; }
+        expression::Formula::parse(producer.attributes.get("Expression")?.as_str()?, &self.defaults)
+    }
+
     pub fn source(&self) -> Option<GraphSource> {
         let kind = |node: &GraphNode| {
             node.pins.as_ref()?;
@@ -75,12 +101,7 @@ impl LocalGraph {
                 .filter(|l| l.name == "Speed");
             if let Some(wire) = speeds.next() {
                 if speeds.next().is_some() || factors.len() >= 32 { return None; }
-                let output = self.outputs.get(wire.source?.checked_sub(self.nodes.len())?)?;
-                let producer = self.nodes.get(output.parent)?;
-                let ty = producer.properties.get("NodeType")?["$enum"]["value"].as_i64()?;
-                if enums::catalog_name("AnimationValueNodeType", ty)? != "Expression" { return None; }
-                let text = producer.attributes.get("Expression")?.as_str()?;
-                factors.push(expression::Formula::parse(text, &self.defaults)?);
+                factors.push(self.formula(wire)?);
             } else if let Some(speed) = node.attributes.get("Speed") {
                 rate *= speed.as_f64()?;
                 if !rate.is_finite() { return None; }
@@ -89,7 +110,30 @@ impl LocalGraph {
                 "SpeedNode" => current = source,
                 "ClipNode" => {
                     let id = node.attributes.get("AnimationId")?.as_str().filter(|s| !s.is_empty())?;
-                    return Some(GraphSource { id: id.to_owned(), rate, factors });
+                    return Some(GraphSource { id: id.to_owned(), rate, factors, blend: None });
+                }
+                "Blend1DNode" => {
+                    let mut stops = Vec::new();
+                    let mut driver = None;
+                    for link in self.links[first..].iter().take_while(|l| l.target == source) {
+                        let index = link.source?;
+                        if index >= self.nodes.len() {
+                            if link.name != "Position" || driver.is_some() { return None; }
+                            driver = Some(self.formula(link)?);
+                            continue;
+                        }
+                        let input = &self.nodes[index];
+                        if kind(input)? != "ClipNode" || input.attributes.get("Speed").is_some_and(|s| s.as_f64()!=Some(1.))
+                            || self.links.iter().any(|l| l.target == index) { return None; }
+                        let id = input.attributes.get("AnimationId")?.as_str().filter(|s| !s.is_empty())?;
+                        stops.push((link.attributes.get("Position")?.as_f64()?, id.to_owned()));
+                    }
+                    stops.sort_by(|a,b| a.0.total_cmp(&b.0));
+                    if stops.windows(2).any(|w| w[0].0 == w[1].0) { return None; }
+                    let id = stops.first()?.1.clone();
+                    let position = node.attributes.get("Position").map_or(Some(0.),Json::as_f64)?;
+                    let blend = Some(Box::new(Blend { stops, position, driver }));
+                    return Some(GraphSource { id, rate, factors, blend });
                 }
                 _ => return None,
             }

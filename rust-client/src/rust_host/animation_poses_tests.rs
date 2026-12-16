@@ -116,6 +116,50 @@ fn complete(lua: &Lua, reference: &str, value: Json) {
 }
 
 #[test]
+fn blend_graph_samples_adjacent_motion_and_clamps_position() {
+    let (lua,ctx)=setup();
+    lua.load(r#"
+        local g=Instance.new("AnimationGraphDefinition")
+        g:SetAttribute("Travel",.25)
+        local function node(kind)
+            local n=Instance.new("AnimationNodeDefinition",g)
+            n.NodeType=kind
+            return n
+        end
+        local function wire(target,key,source)
+            local w=Instance.new("ObjectValue",target)
+            w.Name,w.Value=key,source
+            return w
+        end
+        local types=Enum.AnimationNodeType
+        local blend=node(types.Blend1DNode)
+        wire(node(types.GraphOutput),"Pose",blend)
+        local expr=Instance.new("AnimationValueNodeDefinition",g)
+        expr.NodeType=Enum.AnimationValueNodeType.Expression
+        expr:SetAttribute("Expression","Travel")
+        wire(blend,"Position",Instance.new("AnimationValueOutputDefinition",expr))
+        for _,pair in {{"Run",1},{"Idle",0},{"Walk",.5}} do
+            local n=node(types.ClipNode)
+            n:SetAttribute("AnimationId",pair[1])
+            blend:AddInputPin(pair[1])
+            wire(blend,pair[1],n):SetAttribute("Position",pair[2])
+        end
+        movement=load(game:GetService("AnimationClipProvider"):RegisterAnimationClip(g))
+        movement:Play(0)
+    "#).exec().unwrap();
+    for (name,x) in [("Idle",0.),("Walk",4.),("Run",12.)] {
+        complete(&lua,name,clip(x));
+    }
+    step(&lua,&ctx,1.);
+    lua.load("assert(math.abs(joint.Transform.X-1)<.001);movement:AdjustSpeed(0)").exec().unwrap();
+    for (position,x) in [(0.75,4.),(-1.,0.),(2.,6.),(0.5,2.)] {
+        lua.load(format!("movement:SetParameter('Travel',{position})")).exec().unwrap();
+        step(&lua,&ctx,0.01);
+        lua.load(format!("assert(math.abs(joint.Transform.X-{x})<.001);assert(math.abs(bone.Transform.X-{})<.001)",x/2.)).exec().unwrap();
+    }
+}
+
+#[test]
 fn unsupported_loaded_clips_fail_one_track_without_aborting_other_completions() {
     let (lua,ctx)=setup();
     lua.load("track:Play(0); good=load('good')").exec().unwrap();

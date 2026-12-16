@@ -672,109 +672,120 @@ fn plan(ctx: &WorldRef, store: &Store) -> mlua::Result<Plan> {
         if !t.active || t.weight <= 0. {
             continue;
         }
-        let Some(clip) = store.animation_clips.get(t.timeline()) else {
-            continue;
-        };
-        let poses = clip.poses();
-        if poses.channels.is_empty() && poses.numbers.is_empty() {
-            continue;
-        }
-        if !rigs.contains_key(t.animator.as_str()) {
-            let hold = cache.get(t.animator.as_str()).is_some_and(refs_hold);
-            let rig = cached_rig(ctx, &mut cache, &t.animator, hold, now)?;
-            used_rigs.extend(rig.clone());
-            rigs.insert(t.animator.clone(), (rig, Default::default()));
-        }
-        let Some((Some(rig), scale)) = rigs.get(t.animator.as_str()) else {
-            continue;
-        };
-        for channel in &poses.channels {
-            work += 1;
-            if work > 65_536 {
-                return Err(err("animation frame exceeds 65536 channel evaluations"));
-            }
-            let path = &channel.path;
-            if path.len() < 2 {
-                continue;
-            }
-            let Some(targets) = targets::joints(ctx, rig, &t, path) else {
+        let blend = t.graph_source.as_ref().and_then(|g| g.blend.as_ref());
+        let samples = blend.map_or_else(|| [(t.timeline(), 1.), ("", 0.)],
+            |b| b.samples(t.parameters.as_deref()));
+        for (source, influence) in samples {
+            if influence <= 0. { continue; }
+            let Some(clip) = store.animation_clips.get(source) else {
                 continue;
             };
-            // A face clip can contain a Head pose but no bound joints.
-            // Resolve model scale only on the first joint we can drive.
-            let scale = *scale.get_or_init(|| {
-                let value = rig.scale.get()
-                    .filter(|(cursor, _)| Some(*cursor) == previous
-                        && !touched.contains_key(rig.model.as_str()))
-                    .map_or_else(|| movement::model_scale_or_one(ctx, &rig.model), |(_, v)| v);
-                rig.scale.set(Some((now, value)));
-                value
-            });
-            let (mut frame, weight) = channel.sample(t.position)?;
-            if scale != 1. {
-                frame = CFrameValue::new(frame.position.map(|v| v * scale), frame.rotation);
+            let time = match (blend, t.length) {
+                (Some(_), Some(length)) if length > 0. =>
+                    t.position / length * clip["length"].as_f64().unwrap_or(length),
+                _ => t.position,
+            };
+            let poses = clip.poses();
+            if poses.channels.is_empty() && poses.numbers.is_empty() {
+                continue;
             }
-            for id in targets {
-                if contributions.len() >= 4096 && !contributions.contains_key(id) {
-                    return Err(err("animation frame exceeds 4096 targets"));
-                }
+            if !rigs.contains_key(t.animator.as_str()) {
+                let hold = cache.get(t.animator.as_str()).is_some_and(refs_hold);
+                let rig = cached_rig(ctx, &mut cache, &t.animator, hold, now)?;
+                used_rigs.extend(rig.clone());
+                rigs.insert(t.animator.clone(), (rig, Default::default()));
+            }
+            let Some((Some(rig), scale)) = rigs.get(t.animator.as_str()) else {
+                continue;
+            };
+            for channel in &poses.channels {
                 work += 1;
                 if work > 65_536 {
                     return Err(err("animation frame exceeds 65536 channel evaluations"));
                 }
-                contributions
-                    .entry(id.clone())
-                    .or_insert_with(|| Vec::with_capacity(1))
-                    .push(Contribution {
-                        priority: if t.priority == 1000 { -1 } else { t.priority },
-                        frame: frame.clone(),
-                        weight: weight * t.weight,
-                    });
-            }
-        }
-        // Clip compilation requires every numeric path to end in
-        // Head/FaceControls/property. Prefix and property are not used to
-        // bind the face, including when this track has an explicit target.
-        let Some(first) = poses.numbers.first() else { continue };
-        let faces = targets::faces(ctx, rig, &t, &first.path).unwrap_or_default();
-        let mut single = if let [id] = faces {
-            Some(face_groups.remove(id).unwrap_or_default())
-        } else {
-            None
-        };
-        for channel in &poses.numbers {
-            work += 1;
-            if work > 65_536 {
-                return Err(err("animation frame exceeds 65536 channel evaluations"));
-            }
-            if faces.is_empty() {
-                continue;
-            }
-            let property = channel.path.last().unwrap();
-            let (value, weight) = channel.sample(t.position)?;
-            let sample = NumberContribution {
-                priority: if t.priority == 1000 { -1 } else { t.priority },
-                value,
-                weight: weight * t.weight,
-            };
-            let mut add = |group: &mut FaceGroup| -> mlua::Result<()> {
-                group.add(property, sample, &mut face_count)?;
-                work += 1;
-                if work > 65_536 {
-                    return Err(err("animation frame exceeds 65536 channel evaluations"));
+                let path = &channel.path;
+                if path.len() < 2 {
+                    continue;
                 }
-                Ok(())
-            };
-            if let Some(group) = &mut single {
-                add(group)?;
+                let Some(targets) = targets::joints(ctx, rig, &t, path) else {
+                    continue;
+                };
+                // A face clip can contain a Head pose but no bound joints.
+                // Resolve model scale only on the first joint we can drive.
+                let scale = *scale.get_or_init(|| {
+                    let value = rig.scale.get()
+                        .filter(|(cursor, _)| Some(*cursor) == previous
+                            && !touched.contains_key(rig.model.as_str()))
+                        .map_or_else(|| movement::model_scale_or_one(ctx, &rig.model), |(_, v)| v);
+                    rig.scale.set(Some((now, value)));
+                    value
+                });
+                let (mut frame, weight) = channel.sample(time)?;
+                if scale != 1. {
+                    frame = CFrameValue::new(frame.position.map(|v| v * scale), frame.rotation);
+                }
+                for id in targets {
+                    if contributions.len() >= 4096 && !contributions.contains_key(id) {
+                        return Err(err("animation frame exceeds 4096 targets"));
+                    }
+                    work += 1;
+                    if work > 65_536 {
+                        return Err(err("animation frame exceeds 65536 channel evaluations"));
+                    }
+                    contributions
+                        .entry(id.clone())
+                        .or_insert_with(|| Vec::with_capacity(1))
+                        .push(Contribution {
+                            priority: if t.priority == 1000 { -1 } else { t.priority },
+                            frame: frame.clone(),
+                            weight: weight * t.weight * influence,
+                        });
+                }
+            }
+            // Clip compilation requires every numeric path to end in
+            // Head/FaceControls/property. Prefix and property are not used to
+            // bind the face, including when this track has an explicit target.
+            let Some(first) = poses.numbers.first() else { continue };
+            let faces = targets::faces(ctx, rig, &t, &first.path).unwrap_or_default();
+            let mut single = if let [id] = faces {
+                Some(face_groups.remove(id).unwrap_or_default())
             } else {
-                for id in faces {
-                    add(face_groups.entry(id.clone()).or_default())?;
+                None
+            };
+            for channel in &poses.numbers {
+                work += 1;
+                if work > 65_536 {
+                    return Err(err("animation frame exceeds 65536 channel evaluations"));
+                }
+                if faces.is_empty() {
+                    continue;
+                }
+                let property = channel.path.last().unwrap();
+                let (value, weight) = channel.sample(time)?;
+                let sample = NumberContribution {
+                    priority: if t.priority == 1000 { -1 } else { t.priority },
+                    value,
+                    weight: weight * t.weight * influence,
+                };
+                let mut add = |group: &mut FaceGroup| -> mlua::Result<()> {
+                    group.add(property, sample, &mut face_count)?;
+                    work += 1;
+                    if work > 65_536 {
+                        return Err(err("animation frame exceeds 65536 channel evaluations"));
+                    }
+                    Ok(())
+                };
+                if let Some(group) = &mut single {
+                    add(group)?;
+                } else {
+                    for id in faces {
+                        add(face_groups.entry(id.clone()).or_default())?;
+                    }
                 }
             }
-        }
-        if let Some(group) = single {
-            face_groups.insert(faces[0].clone(), group);
+            if let Some(group) = single {
+                face_groups.insert(faces[0].clone(), group);
+            }
         }
     }
     // Blend in id order, as before (the first error must be the same one).
