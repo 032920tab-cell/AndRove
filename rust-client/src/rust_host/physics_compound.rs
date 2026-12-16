@@ -64,6 +64,28 @@ pub(super) struct BodyHit {
     member: usize,
 }
 
+#[derive(Clone, Copy, Default)]
+pub(super) struct PushBlock {
+    offset: [f64; 3],
+    planes: [[f64; 3]; 2],
+    wedged: bool,
+}
+
+impl PushBlock {
+    pub(super) fn apply(&self, rider: &mut SimulatedAssembly) {
+        rider.pos = sub3(rider.pos, self.offset);
+        if self.wedged {
+            rider.lin_vel[0] = 0.;
+            rider.lin_vel[2] = 0.;
+            return;
+        }
+        for n in self.planes {
+            if n == [0.; 3] { break; }
+            rider.lin_vel = sub3(rider.lin_vel, scale3(n, dot3(n, rider.lin_vel).min(0.)));
+        }
+    }
+}
+
 impl BodyHit {
     // Each panel responds independently to the shared change in walker
     // velocity. Eliminate panel impulses to solve just the two horizontal
@@ -133,22 +155,46 @@ impl BodyHit {
     }
 
     // Opposing pushes may cancel before the walker reaches a wall. Cast
-    // once along the net displacement, not along each panel's contribution.
+    // along the net displacement, then slide the remainder along each face.
     pub(super) fn blocked_push(
         hits: &[(usize, Self)], impulses: &[f64], rider: &mut SimulatedAssembly,
         limits: Option<(&world::WorldRef, Colliders<'_>, &CollisionFilter)>,
         contacts: &mut BTreeSet<(String, String)>, substep: f64,
-    ) -> ([f64; 3], f64) {
-        let Some((ctx, cols, filter)) = limits else { return ([0.; 3], 0.) };
+    ) -> PushBlock {
+        let mut blocked = PushBlock::default();
+        let Some((ctx, cols, filter)) = limits else { return blocked };
         let push = hits.iter().zip(impulses).fold([0.; 3], |sum, ((_, hit), j)| {
             add3(sum, scale3(hit.normal, j * substep * (1. - hit.time) / rider.mass))
         });
-        let distance = dot3(push, push).sqrt();
-        if distance <= 1e-7 { return ([0.; 3], 0.); }
-        let dir = scale3(push, 1. / distance);
-        let room = round::clearance(ctx, rider, dir, distance, cols, filter);
-        let room = physics_walk::head_clearance(ctx, rider, cols, filter, dir, room, contacts);
-        (dir, distance - room)
+        let origin = rider.pos;
+        let mut remaining = push;
+        for index in 0..=blocked.planes.len() {
+            let distance = dot3(remaining, remaining).sqrt();
+            if distance <= 1e-7 { break; }
+            let dir = scale3(remaining, 1. / distance);
+            let (room, body_face) = round::clearance_face(ctx, rider, dir, distance, cols, filter);
+            let (room, head_face) = physics_walk::head_clearance(ctx, rider, cols, filter, dir, room, contacts);
+            if distance - room <= 1e-7 { break; }
+            let [x, _, z] = head_face.unwrap_or(body_face);
+            let len = (x*x + z*z).sqrt();
+            if len <= 1e-9 { break; }
+            let plane = [x / len, 0., z / len];
+            rider.pos = add3(rider.pos, scale3(dir, room));
+            let rest = scale3(dir, distance - room);
+            let lost = scale3(plane, dot3(rest, plane).min(0.));
+            remaining = sub3(rest, lost);
+            // Two independent horizontal constraints leave no sliding
+            // direction if the second projection re-enters the first.
+            if index == blocked.planes.len() || dot3(remaining, blocked.planes[0]) < -1e-9 {
+                blocked.offset = add3(blocked.offset, rest);
+                blocked.wedged = true;
+                break;
+            }
+            blocked.planes[index] = plane;
+            blocked.offset = add3(blocked.offset, lost);
+        }
+        rider.pos = origin;
+        blocked
     }
 
     pub(super) fn resolve(
@@ -157,7 +203,7 @@ impl BodyHit {
         limits: Option<(&world::WorldRef, Colliders<'_>, &CollisionFilter)>,
         frame: Option<&mut summaries::Frame>,
         substep: f64,
-        coupled: Option<(f64, ([f64; 3], f64))>,
+        coupled: Option<(f64, &PushBlock)>,
     ) {
         let Self { normal, depth, member, time, sphere_y, rotating } = self;
         let (id, touch) = object.contact_id(member);
@@ -216,14 +262,14 @@ impl BodyHit {
             (depth + speed * remaining) / inverse - speed * remaining / effective
         };
         let mut blocked = 0.;
-        if let Some((_, (dir, amount))) = coupled {
+        if let Some((_, obstruction)) = coupled {
             // Only trailing panels are blocked. Leading panels separate.
-            blocked = amount * dot3(normal, dir).max(0.);
+            blocked = dot3(normal, obstruction.offset).max(0.);
         } else if normal[1].abs() < 1e-6 {
             if let Some((ctx, cols, filter)) = limits {
                 let distance = separation / rider.mass;
                 let room = round::clearance(ctx, rider, normal, distance, cols, filter);
-                blocked = distance - physics_walk::head_clearance(ctx, rider, cols, filter, normal, room, contacts);
+                blocked = distance - physics_walk::head_clearance(ctx, rider, cols, filter, normal, room, contacts).0;
             }
         }
         let rider_block = if coupled.is_some() { 0. } else { blocked };

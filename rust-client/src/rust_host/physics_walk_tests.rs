@@ -2326,6 +2326,45 @@ fn simultaneous_panels_share_one_walker_response_across_contact_heights() {
 }
 
 #[test]
+fn crossing_panels_slide_along_a_beam_until_a_second_stop() {
+    for angle in [0, 1, -30] {
+        run(&format!(r#"
+            workspace.Gravity=0
+            root.CFrame=CFrame.new(0,53,0)
+            block(.87,54.25,0,.2,.25,4)
+            if {angle}~=0 then
+                local beam=block(0,54.25,.89,4,.25,.2)
+                if {angle}<0 then
+                    beam.CFrame=CFrame.new(.02,54.25,.04)*CFrame.Angles(0,math.rad({angle}),0)*CFrame.new(0,0,.85)
+                end
+            end
+            local a=block(-3,52.75,0,.2,.25,16)
+            local b=block(0,53.25,-3,16,.25,.2)
+            a.Anchored=false
+            b.Anchored=false
+            a.AssemblyLinearVelocity=v(150,0,0)
+            b.AssemblyLinearVelocity=v(0,0,150)
+            h:Move(Vector3.zero,false)
+            local speed=150*a.AssemblyMass/(root.AssemblyMass+a.AssemblyMass)
+            local z={angle}~=0 and .04 or speed*.35/150
+            local vz={angle}~=0 and 0 or speed
+            steps(1)
+            local function check(value,target)
+                assert(math.abs(value-target)<.001,tostring(value).." expected "..target)
+            end
+            check(root.Position.X,.02)
+            check(root.Position.Z,z)
+            check(root.AssemblyLinearVelocity.X,0)
+            check(root.AssemblyLinearVelocity.Z,vz)
+            check(a.Position.X,.02-.85)
+            check(b.Position.Z,z-.85)
+            check(a.AssemblyLinearVelocity.X,0)
+            check(b.AssemblyLinearVelocity.Z,vz)
+        "#))
+    }
+}
+
+#[test]
 fn simultaneous_panel_pushes_check_head_room_after_combining_impulses() {
     for ratio in [1, 2, 4] {
         run(&format!(r#"

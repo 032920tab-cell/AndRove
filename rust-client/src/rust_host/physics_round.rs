@@ -2996,13 +2996,21 @@ pub(super) fn remember_support(body: &mut SimulatedAssembly, id: &Arc<str>) {
 // A positional correction is not a second impact. Clip the displacement
 // against fixed geometry without applying friction or restitution again.
 pub(super) fn clearance(
+    ctx: &world::WorldRef, body: &mut SimulatedAssembly, dir: [f64; 3],
+    distance: f64, colliders: Colliders<'_>, ignore: &CollisionFilter,
+) -> f64 {
+    clearance_face(ctx, body, dir, distance, colliders, ignore).0
+}
+
+pub(super) fn clearance_face(
     ctx: &world::WorldRef,
     body: &mut SimulatedAssembly,
     dir: [f64; 3],
     mut distance: f64,
     colliders: Colliders<'_>,
     ignore: &CollisionFilter,
-) -> f64 {
+) -> (f64, [f64; 3]) {
+    let mut normal = [0.; 3];
     let mut blocker = None;
     'pieces: for (member, _, part, area) in solids(body) {
         let bounds = area.swept(scale3(dir, distance));
@@ -3016,6 +3024,7 @@ pub(super) fn clearance(
                 precise::fixed_cast(ctx, colliders.scene, body, member, &part, col, dir, distance)
             {
                 if d < distance && dot3(dir, face.normal) < -1e-7 {
+                    normal = face.normal;
                     blocker = Some(&col.id);
                     distance = d.max(0.);
                     if distance == 0. {
@@ -3030,7 +3039,7 @@ pub(super) fn clearance(
     if let Some(id) = blocker {
         remember_support(body, id);
     }
-    distance
+    (distance, normal)
 }
 
 pub(super) fn resolve(

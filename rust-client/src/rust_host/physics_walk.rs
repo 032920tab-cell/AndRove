@@ -127,8 +127,8 @@ pub(super) fn head_clearance(
     ctx: &world::WorldRef, rider: &mut SimulatedAssembly, cols: Colliders<'_>,
     ignore: &CollisionFilter, dir: [f64; 3], mut distance: f64,
     contacts: &mut BTreeSet<(String, String)>,
-) -> f64 {
-    if distance <= 1e-7 { return distance; }
+) -> (f64, Option<[f64; 3]>) {
+    if distance <= 1e-7 { return (distance, None); }
     let (center, radius) = head_sphere(rider);
     let area = Aabb3::from_center_extents(center, [radius; 3]).swept(scale3(dir, distance));
     let mut nearest = None;
@@ -137,19 +137,20 @@ pub(super) fn head_clearance(
             || (rider.character_id.is_some() && rider.character_id == col.character_ancestor)
             || assembly_ignores_part(rider, &col.id, ignore)
         { continue; }
-        if let Some((hit, _)) = shape(ctx, col).and_then(|c| c.sphere_impact(center, dir, radius, distance)) {
+        if let Some((hit, normal)) = shape(ctx, col).and_then(|c| c.sphere_impact(center, dir, radius, distance)) {
             distance = hit;
-            nearest = Some(col);
+            nearest = Some((col, normal));
             if hit <= 1e-7 { break; }
         }
     }
-    if let Some(col) = nearest {
+    if let Some((col, normal)) = nearest {
         round::remember_support(rider, &col.id);
         if rider.can_touch && col.can_touch {
             insert_ordered_pair(contacts, &rider.root_id, &col.id);
         }
+        return (distance, Some(normal));
     }
-    distance
+    (distance, None)
 }
 
 // Test one surface without building a temporary collision world. The main
