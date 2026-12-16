@@ -176,6 +176,18 @@ fn mesh_volume(view:&WorldView,id:&str,size:[f64;3])->Option<f64> {
     ).map(|(_,v)|f64::from(v))
 }
 
+pub(crate) fn mesh_offset(view:&WorldView,id:&str,size:[f64;3])->[f64;3] {
+    if !view.class_name(id).is_some_and(mesh_class) {return [0.;3];}
+    let Some((scale,_))=crate::rust_host::geometry::part_mass_properties::scaled_mesh_geometry(
+        size,view.get_property(id,"InitialSize").as_ref(),view.get_property(id,"UnscaledVolume").as_ref()
+    ) else {return [0.;3];};
+    let local=view.read_only_node(id).and_then(|n|n.property_vec3("UnscaledCofm")).unwrap_or([0.;3]);
+    std::array::from_fn(|i| {
+        let c=local[i] as f32*scale[i];
+        if c.is_finite() {f64::from(c)} else {0.}
+    })
+}
+
 fn block_marker(node:&ReadOnlyNode)->bool {
     node.small_property("PhysicalConfigData").is_some_and(|v|
         v.as_str()==Some("CSGPHS\0\0\0\0BLOCK") ||
@@ -186,14 +198,7 @@ fn primitive_node(view:&WorldView,node:&ReadOnlyNode) -> Option<i64> {
     match node.class_name() {
         "Part" | "Seat" | "SpawnLocation" | "SkateboardPlatform" | "VehicleSeat" |
         "TrussPart" | "WedgePart" | "CornerWedgePart" => touch_shape_node(view,node),
-        class if mesh_class(class) && (explicit_box(node) || block_marker(node)) => {
-            // Do not rotate an off-center mesh around its bounds center.
-            if node.property_f64("UnscaledVolume").is_some_and(|v|v>0.) &&
-                node.has_property("UnscaledCofm") && node.property_vec3("UnscaledCofm")!=Some([0.;3]) {
-                return None;
-            }
-            Some(1)
-        }
+        class if mesh_class(class) && (explicit_box(node) || block_marker(node)) => Some(1),
         _=>None,
     }
 }
@@ -1529,10 +1534,15 @@ impl Scene {
         let air = atmosphere(view,id,start);
         let forces = self.forces.get(id).map(Vec::as_slice).unwrap_or_default();
         let water=self.water.as_ref().filter(|w|!self.disjoint_flight && !w.empty()).cloned();
-        if water.is_none() && air.is_none() && forces.is_empty() {
+        let offset=mesh_offset(view,id,size);
+        if offset==[0.;3] && water.is_none() && air.is_none() && forces.is_empty() {
             return Ok(Loads { primitive, ..Default::default() });
         }
-        let wedge = if matches!(shape,3|4) {
+        let wedge = if offset!=[0.;3] {
+            let (_,tensor)=crate::rust_host::frame_phases::local_physics::unit_primitive(size,1)
+                .ok_or("invalid_mesh_inertia")?;
+            Some((offset,tensor))
+        } else if matches!(shape,3|4) {
             Some(crate::rust_host::frame_phases::local_physics::unit_primitive(size,shape)
                 .ok_or("invalid_wedge_inertia")?)
         } else { None };
@@ -1766,7 +1776,7 @@ impl Scene {
                 _ => return Err("force_class_unsupported"),
             }
         }
-        if water.is_none() && air.is_none() && motor.is_none() && angular_motor.is_none() && world_moments.is_empty() && spin_targets.is_empty()
+        if offset==[0.;3] && water.is_none() && air.is_none() && motor.is_none() && angular_motor.is_none() && world_moments.is_empty() && spin_targets.is_empty()
             && velocity_drives.is_empty() && orientations.is_empty() && positions.is_empty()
             && total == [0.; 3] && thrust == [0.; 3] && torque == [0.; 3] {
             return Ok(Loads { primitive, ..Default::default() });
@@ -2360,7 +2370,7 @@ mod tests {
                 linear: [0.,0.,end_z-z], angular: [0.;3],
             };
             crate::rust_host::frame_phases::local_physics::owned_sensor_crosses(
-                &frame, [x,5.25,end_z], begin.size, 1., hitbox, 1)
+                &frame, [x,5.25,end_z], begin.size, 1., hitbox, 1,[0.;3])
         };
         assert!(!sweep(-110., 80., 63.));
         assert!(sweep(-117., 80., 5.));

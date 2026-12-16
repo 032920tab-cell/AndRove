@@ -487,23 +487,24 @@ pub(super) fn sensor_pair(
     false
 }
 
-fn owned_inertia(part:&Solid) -> ([f64;3],[[f64;3];3]) {
+fn owned_inertia(part:&Solid,offset:[f64;3]) -> ([f64;3],[[f64;3];3]) {
     if matches!(part.shape,3|4) {
         if let Some((offset,tensor)) = unit_primitive(part.size,part.shape) {
             return (add3(part.position,mul_mat_vec(&part.rotation,offset)),tensor);
         }
     }
     let moments = crate::owned_part_scene::moments(part.size,part.shape);
-    (part.position,std::array::from_fn(|i| std::array::from_fn(|j| if i==j {moments[i]} else {0.})))
+    let center=add3(part.position,mul_mat_vec(&part.rotation,offset));
+    (center,std::array::from_fn(|i| std::array::from_fn(|j| if i==j {moments[i]} else {0.})))
 }
 
-fn owned_flight(start: &crate::owned_part_poses::PartFrame, end: [f64;3], size: [f64;3], dt: f64, shape: i64) -> Flight {
+fn owned_flight(start: &crate::owned_part_poses::PartFrame, end: [f64;3], size: [f64;3], dt: f64, shape: i64,offset:[f64;3]) -> Flight {
     let part = Solid { position: start.position, rotation: start.rotation, size, shape };
     let delta = sub3(end, start.position);
     if shape==0 {
         return Flight { part,center:start.position,angular:[0.;3],linear:scale3(delta,dt.recip()),offset:0.,tumble:None };
     }
-    let (center,tensor) = owned_inertia(&part);
+    let (center,tensor) = owned_inertia(&part,offset);
     let tumble = if start.angular == [0.;3] {
         None
     } else {
@@ -518,12 +519,12 @@ fn owned_flight(start: &crate::owned_part_poses::PartFrame, end: [f64;3], size: 
     flight
 }
 
-type PairSweep<'a> = (&'a [(crate::owned_part_poses::PartFrame,[f64;3],f64)],[f64;3],i64);
+type PairSweep<'a> = (&'a [(crate::owned_part_poses::PartFrame,[f64;3],f64)],[f64;3],i64,[f64;3]);
 pub(crate) fn owned_pair_hit(a: PairSweep<'_>, b: PairSweep<'_>)
     -> Option<(f64,[f64;3],[f64;3])> {
     // Merge the two timelines. A wall bounce can reverse either trajectory
     // midway through a flight of the other body, including its free spin.
-    let radius = (len3(a.1)+len3(b.1))*0.5+1e-5;
+    let radius = (len3(a.1)+len3(b.1))*0.5+2.*(len3(a.3)+len3(b.3))+1e-5;
     let (mut ta,mut tb) = (0_f64,0_f64);
     let (mut left,mut right) = (a.0.iter(),b.0.iter());
     let (mut pa,mut pb) = (left.next()?,right.next()?);
@@ -534,8 +535,8 @@ pub(crate) fn owned_pair_hit(a: PairSweep<'_>, b: PairSweep<'_>)
         if dt>1e-12 && !(0..3).any(|k|
             pa.0.position[k].min(pa.1[k]) > pb.0.position[k].max(pb.1[k])+radius ||
             pb.0.position[k].min(pb.1[k]) > pa.0.position[k].max(pa.1[k])+radius) {
-            let mut p = owned_flight(&pa.0,pa.1,a.1,pa.2,a.2);
-            let mut q = owned_flight(&pb.0,pb.1,b.1,pb.2,b.2);
+            let mut p = owned_flight(&pa.0,pa.1,a.1,pa.2,a.2,a.3);
+            let mut q = owned_flight(&pb.0,pb.1,b.1,pb.2,b.2,b.3);
             p.offset = start-ta;
             q.offset = start-tb;
             if let Ok(Some((time,face))) = cast_contact(p,q,dt,true,true) {
@@ -558,8 +559,9 @@ pub(crate) struct PairImpulse {
 
 impl PairImpulse {
     pub(crate) fn new(a:&crate::owned_part_poses::PartFrame,b:&crate::owned_part_poses::PartFrame,
-        point:[f64;3], n:[f64;3], elasticity:f64, parts:[Solid;2]) -> Self {
-        let wedges = parts.map(|part| matches!(part.shape,3|4).then(||Box::new(owned_inertia(&part))));
+        point:[f64;3], n:[f64;3], elasticity:f64, parts:[Solid;2], offsets:[[f64;3];2]) -> Self {
+        let wedges = std::array::from_fn(|i| (matches!(parts[i].shape,3|4) || offsets[i]!=[0.;3])
+            .then(||Box::new(owned_inertia(&parts[i],offsets[i]))));
         let velocity = |p:&crate::owned_part_poses::PartFrame,i:usize| {
             let pivot = wedges[i].as_ref().map_or(p.position,|w|w.0);
             add3(p.linear,cross3(p.angular,sub3(point,pivot)))
@@ -623,12 +625,12 @@ pub(crate) fn owned_pair_impulse(a:PairBody<'_>, b:PairBody<'_>, point:[f64;3], 
 
 pub(crate) fn owned_sensor_separates(
     start: &crate::owned_part_poses::PartFrame, end: [f64;3], size: [f64;3], dt: f64,
-    target: &crate::owned_part_scene::Item, shape: i64,
+    target: &crate::owned_part_scene::Item, shape: i64, offset:[f64;3],
 ) -> bool {
     // The overlap interval for two translating convex shapes is convex.
     // Rotation and disconnected hulls can instead leave and re-enter.
     if start.angular == [0.;3] && target.hulls.is_none() { return false; }
-    let flight = owned_flight(start, end, size, dt, shape);
+    let flight = owned_flight(start, end, size, dt, shape,offset);
     flight_separates(flight, target, dt)
 }
 
@@ -646,15 +648,15 @@ fn flight_separates(flight: Flight, target: &crate::owned_part_scene::Item, dt: 
 
 pub(crate) fn owned_sensor_crosses(
     start: &crate::owned_part_poses::PartFrame, end: [f64;3], size: [f64;3], dt: f64,
-    target: &crate::owned_part_scene::Item, moving_shape: i64,
+    target: &crate::owned_part_scene::Item, moving_shape: i64, offset:[f64;3],
 ) -> bool {
     let (Some(bounds), Some(shape)) = (target.bounds, target.shape) else { return false };
-    let reach = len3(size)*0.5 + len3(bounds.half_size) + 1e-6;
+    let reach = len3(size)*0.5 + 2.*len3(offset) + len3(bounds.half_size) + 1e-6;
     if (0..3).any(|i| bounds.center[i] < start.position[i].min(end[i]) - reach
         || bounds.center[i] > start.position[i].max(end[i]) + reach) { return false; }
     let post = Solid { position: bounds.center, rotation: bounds.rotation,
         size: scale3(bounds.half_size, 2.), shape };
-    let moving = owned_flight(start, end, size, dt, moving_shape);
+    let moving = owned_flight(start, end, size, dt, moving_shape,offset);
     flight_crosses(moving, post, target, dt)
 }
 
@@ -947,12 +949,11 @@ fn supports_foot(fixed: &Solid, foot: [f64;3], tolerance: f64) -> bool {
 
 // A gap below the center is stable if the clipped support polygon
 // surrounds its projection. Work in the plane of the contact, not XZ.
-fn spans_center(part: &Solid, n: [f64;3], tiles: impl Iterator<Item=Solid>) -> bool {
+fn spans_center(part: &Solid, center:[f64;3], n: [f64;3], tiles: impl Iterator<Item=Solid>) -> bool {
     let seed = if n[0].abs()<0.8 { [1.,0.,0.] } else { [0.,0.,1.] };
     let z = normalize3(cross3(seed,n));
     let x = cross3(n,z);
     let mut points = Vec::new();
-    let center = owned_inertia(part).0;
     for tile in tiles {
         poly::face_points(center,n,part,&tile,|r| points.push([dot3(r,x),0.,dot3(r,z)]));
     }
@@ -1038,7 +1039,7 @@ pub(crate) fn owned_box_flight(
 ) -> Result<f64, &'static str> {
     let shape = loads.primitive.unwrap_or(1);
     let part = Solid { position: frame.position, rotation: frame.rotation, size, shape };
-    let (center,tensor) = owned_inertia(&part);
+    let (center,tensor) = owned_inertia(&part,loads.center_offset());
     let moments:[f64;3] = std::array::from_fn(|i|tensor[i][i]);
     // Match the midpoint angular velocity used by the swept sensor path.
     let kick = mul_mat_vec(&frame.rotation, local_angular_accel);
@@ -1077,7 +1078,7 @@ pub(crate) fn owned_box_flight(
         if face.area <= 0. || depth > 0.05 || dot3(frame.linear, n).abs() > 1e-8
             || len3(cross3(mid, n)) > 1e-8 { continue; }
         let local = mul_mat_vec(&transpose_mat(&part.rotation), n);
-        let (foot,inertia) = if matches!(shape,3|4) {
+        let (foot,inertia) = if matches!(shape,3|4) || center!=part.position {
             let foot = sub3(center,scale3(n,dot3(sub3(center,face.point),n)));
             if !supports_foot(&part,foot,1e-6) { continue; }
             (foot,dot3(local,geometry::assembly_inertia::multiply(tensor,local)))
@@ -1156,7 +1157,7 @@ pub(crate) fn owned_box_flight(
         if !centered {
             if same_plane().any(|p| p.4) || same_plane().count()<2 { continue; }
             if same_plane().any(|p|hull(p.0).is_some()) ||
-                !spans_center(&part,n,same_plane().map(|p| obstacle(p.0))) { continue; }
+                !spans_center(&part,center,n,same_plane().map(|p| obstacle(p.0))) { continue; }
         }
         let area: f64 = same_plane().map(|(_,f,_,_,_)| f.area).sum();
         let shared = area>face.area && shared_footprint(loads,foot,n,same_plane().map(|p|p.0),false);
@@ -1424,7 +1425,7 @@ pub(crate) fn owned_box_flight(
         let pivot = body.pivot(elapsed);
         if matches!(shape,1|3|4) && speed>0. && len3(cross3(spin,n))<1e-8 {
             let local = mul_mat_vec(&transpose_mat(&frame.rotation),n);
-            let support = if shape==1 {
+            let support = if shape==1 && loads.center_offset()==[0.;3] {
                 local.iter().position(|v| v.abs()>=1.-1e-10).map(|axis|
                     (sub3(frame.position,scale3(n,size[axis]*0.5)),moments[axis]))
             } else {
@@ -1460,7 +1461,7 @@ pub(crate) fn owned_box_flight(
                     area += patch.area;
                     hits.push((i,patch));
                 }
-                if !hits.is_empty() && (centered || (hits.len()>1 && hits.iter().all(|p|hull(p.0).is_none()) && spans_center(&pose,n,hits.iter().map(|p| obstacle(p.0))))) {
+                if !hits.is_empty() && (centered || (hits.len()>1 && hits.iter().all(|p|hull(p.0).is_none()) && spans_center(&pose,pivot,n,hits.iter().map(|p| obstacle(p.0))))) {
                     let mut dv = [0.;3];
                     let mut yaw = 0.;
                     let mut twist = OwnedTwist::default();

@@ -43,7 +43,7 @@ fn disjoint_flight(
         let dt = (now-body.at).min(0.25);
         let (mut lo,mut hi) = dynamics::motion_bounds(body.frame.position,body.frame.linear,
             dt,g,&dynamics::Loads::default());
-        let radius = sweep_radius(size,shape);
+        let radius = sweep_radius(size,shape)+offset_margin(scene::mesh_offset(view,&item.id,size));
         for k in 0..3 {
             lo[k]-=radius;
             hi[k]+=radius;
@@ -911,7 +911,7 @@ fn solve(
             }
             let sweep = |i:usize| {
                 let m = &members[i];
-                (&m.solved.path[predicted[i].0..],m.size,m.solved.loads.primitive.unwrap_or(1))
+                (&m.solved.path[predicted[i].0..],m.size,m.solved.loads.primitive.unwrap_or(1),m.solved.loads.center_offset())
             };
             hits.clear();
             let mut elapsed = remaining;
@@ -947,7 +947,8 @@ fn solve(
             // Freeze all restitution targets before any impulse changes a shared body.
             for (_,i,j,contact,p,n,state) in &mut hits {
                 *state = PairImpulse::new(&members[*i].solved.frame,&members[*j].solved.frame,*p,*n,contact.1,
-                    [pose(&members[*i]),pose(&members[*j])]);
+                    [pose(&members[*i]),pose(&members[*j])],
+                    [members[*i].solved.loads.center_offset(),members[*j].solved.loads.center_offset()]);
             }
             for pass in 0..96 {
                 let mut change = 0_f64;

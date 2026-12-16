@@ -12,8 +12,11 @@ use scene::PosedPrimitive;
 #[path = "owned_part_reactions.rs"]
 mod reactions;
 
-// A wedge rotates around an offset mass center. Bound both the
-// initial offset and the rotating corners throughout the sweep.
+// The geometric center can move by twice its distance from the pivot.
+fn offset_margin([x,y,z]:[f64;3])->f64 {
+    2.*(x*x+y*y+z*z).sqrt()
+}
+
 fn sweep_radius(size:[f64;3],shape:i64)->f64 {
     let factor=if matches!(shape,3|4) {1.} else {0.5};
     factor*size[0].hypot(size[1]).hypot(size[2])+1e-5
@@ -26,6 +29,9 @@ fn step_in_scene(scene: &Scene, view: &WorldView, id: &str, root: &str,
     frame: &PartFrame, size: [f64;3], dt: f64, gravity: f64, loads: &mut dynamics::Loads,
     path: &mut reactions::Path, trace: bool, start_time:f64) -> Result<PartFrame,&'static str> {
     let (mut low,mut high) = dynamics::motion_bounds(frame.position,frame.linear,dt,gravity,loads);
+    let margin=offset_margin(loads.center_offset());
+    low=low.map(|v|v-margin);
+    high=high.map(|v|v+margin);
     let mut piece_shapes=Vec::new();
     let mut geometry = scene.sweep_geometry(view,id,root,size,(low,high),&loads.peers,&mut piece_shapes,&mut loads.hulls)?;
     // Isolated ballistic paths have no collision or drive that can
@@ -817,7 +823,8 @@ impl Simulation {
                     // and group data. Unknown policy is not a separation.
                     transitioned.retain(|(source, _), _| source != &id);
                     if let Some(filter) = filter {
-                        let radius = size.iter().map(|v| v*v).sum::<f64>().sqrt()*0.5 + 1e-6;
+                        let radius = size.iter().map(|v| v*v).sum::<f64>().sqrt()*0.5 + 1e-6
+                            +offset_margin(loads.center_offset());
                         // Include stationary endpoints and any displacement
                         // due to overlap recovery outside the traced arcs.
                         for k in 0..3 {
@@ -899,10 +906,10 @@ impl Simulation {
                                     if inside!=next {
                                         flips += 1;
                                     } else if inside {
-                                        if owned_sensor_separates(start,*end,size,*duration,target,query.shape) {
+                                        if owned_sensor_separates(start,*end,size,*duration,target,query.shape,loads.center_offset()) {
                                             flips += 2;
                                         }
-                                    } else if owned_sensor_crosses(start,*end,size,*duration,target,query.shape) {
+                                    } else if owned_sensor_crosses(start,*end,size,*duration,target,query.shape,loads.center_offset()) {
                                         swept = true;
                                         flips += 2;
                                     }
@@ -4288,6 +4295,73 @@ mod scene_cache_tests {
             for i in 0..3 {
                 assert!(step.parts[0].linear[i].abs()<1e-5 && step.parts[0].angular[i].abs()<1e-5 &&
                     (step.parts[1].linear[i]-360.*n[i]).abs()<1e-5,"{class} {:?}",step.parts);
+            }
+        }
+    }
+
+    #[test]
+    fn owned_mesh_lands_on_support_below_offset_mass_center() {
+        let parents=HashMap::from([("MeshPart".into(),"TriangleMeshPart".into()),
+            ("TriangleMeshPart".into(),"BasePart".into()),("Part".into(),"BasePart".into())]);
+        let store=created(json!([
+            {"id":"ws","class_name":"Workspace","properties":{"Gravity":120.}},
+            {"id":"floor","class_name":"Part","parent":"ws","received_creation_complete":true,
+                "properties":{"Anchored":true,"CanCollide":true,"Size":{"$vector3":[1,2,6]},
+                    "CustomPhysicalProperties":{"$physical_properties":[1,0,0,1,1]},
+                    "CFrame":{"position":[1,-1,0],"rotation_id":2}}},
+            {"id":"1:1","class_name":"MeshPart","parent":"ws","received_creation_complete":true,
+                "properties":{"Anchored":false,"CanCollide":true,"Size":{"$vector3":[4,2,2]},
+                    "CollisionFidelity":2,"InitialSize":{"$vector3":[2,2,2]},"UnscaledVolume":2.,
+                    "UnscaledCofm":{"$vector3":[0.5,0,0]},"NetworkOwnerV3":9,
+                    "CustomPhysicalProperties":{"$physical_properties":[1,0,0,1,1]}}}
+        ]));
+        let view=store.view();
+        let mut owner=OwnedPartPoses::default();
+        owner.observe(&[json!({"kind":"OwnedPartCFrame","instance_id":"1:1","received_sequence":view.sequence(),
+            "created_sequence":view.read_only_node("1:1").unwrap().created_sequence(),"received_owner":9,
+            "cframe":{"$cframe":{"position":[0,2,0],"rotation":[1,0,0,0,1,0,0,0,1]}}})]);
+        owner.advance(&view,&parents,9,true,0.);
+        for t in [0.2,0.4] {
+            let step=owner.advance(&view,&parents,9,true,t);
+            assert_eq!(step.parts.len(),1,"{:?}",owner.simulation.skipped);
+            let p=&step.parts[0];
+            assert!((p.position[1]-1.).abs()<1e-6 && p.linear[1].abs()<1e-6 &&
+                p.angular.iter().all(|v|v.abs()<1e-6),"{p:?}");
+        }
+    }
+
+    #[test]
+    fn owned_resized_mesh_rotates_about_received_mass_center() {
+        let parents=HashMap::from([("MeshPart".into(),"TriangleMeshPart".into()),
+            ("TriangleMeshPart".into(),"BasePart".into()),("BodyThrust".into(),"BodyMover".into())]);
+        for thrust in [false,true] {
+            let mut nodes=json!([
+                {"id":"ws","class_name":"Workspace","properties":{"Gravity":120.}},
+                {"id":"1:1","class_name":"MeshPart","parent":"ws","received_creation_complete":true,
+                    "properties":{"Anchored":false,"CanCollide":true,"Size":{"$vector3":[4,2,2]},
+                        "CollisionFidelity":2,"InitialSize":{"$vector3":[2,4,2]},"UnscaledVolume":4.,
+                        "UnscaledCofm":{"$vector3":[0.5,-0.5,0]},"NetworkOwnerV3":9,"Mass":4.}}
+            ]);
+            if thrust {
+                nodes.as_array_mut().unwrap().push(json!({"id":"t","parent":"1:1","class_name":"BodyThrust",
+                    "properties":{"Force":{"$vector3":[0,480,0]},"Location":{"$vector3":[1,-0.25,0]}}}));
+            }
+            let store=created(nodes);
+            let view=store.view();
+            let mut owner=OwnedPartPoses::default();
+            owner.observe(&[json!({"kind":"OwnedPartCFrame","instance_id":"1:1","received_sequence":view.sequence(),
+                "created_sequence":view.read_only_node("1:1").unwrap().created_sequence(),"received_owner":9,
+                "cframe":{"$cframe":{"position":[0,10,0],"rotation":[1,0,0,0,1,0,0,0,1]}}})]);
+            owner.advance(&view,&parents,9,true,0.);
+            if !thrust {owner.simulation.bodies.get_mut("1:1").unwrap().frame.angular=[3.,5.,-2.];}
+            let step=owner.advance(&view,&parents,9,true,0.15);
+            assert_eq!(step.parts.len(),1,"{:?}",owner.simulation.skipped);
+            let p=&step.parts[0];
+            if thrust {assert!(p.angular.iter().all(|v|v.abs()<1e-8),"{p:?}");}
+            else {assert!(p.position[0].abs()>0.01,"{p:?}");}
+            for (i,v) in [1.,if thrust {9.75} else {8.4},0.].into_iter().enumerate() {
+                let center=p.position[i]+p.rotation[3*i]-0.25*p.rotation[3*i+1];
+                assert!((center-v).abs()<1e-7,"{thrust} {p:?}");
             }
         }
     }

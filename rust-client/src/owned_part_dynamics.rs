@@ -615,7 +615,7 @@ pub(crate) fn step_interval(frame:&PartFrame, size:[f64;3], dt:f64, gravity:f64,
     if (loads.stack_pressure>0. && loads.acceleration[1] +
         (0..3).map(|j| frame.rotation[3+j]*loads.local_linear[j]).sum::<f64>() >= gravity-1e-9)
         || loads.water.is_some() || loads.air.is_some() || loads.primitive.is_some() || split || !loads.shapes.is_empty() || !loads.hulls.is_empty() || loads.belts.iter().any(|b| b.angular != [0.;3])
-        || frame.angular != [0.; 3] || loads.local_angular != [0.; 3] || loads.angular.is_some()
+        || loads.wedge.is_some() || frame.angular != [0.; 3] || loads.local_angular != [0.; 3] || loads.angular.is_some()
         || !loads.world_moments.is_empty() || !loads.orientations.is_empty() || !loads.positions.is_empty() {
         let mut result = frame.clone();
         let mut remaining = dt;
