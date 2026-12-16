@@ -5093,6 +5093,7 @@ fn swept_trigger_contacts(
             if !moved {
                 continue;
             }
+            let mut terrain = TerrainVisits::default();
             let mut test = |col: &StaticCollider, meshes: &RefCell<precise::MeshCache>,
                             contacts: &mut BTreeSet<TouchPair>| {
                 if member.can_collide && col.can_collide
@@ -5131,7 +5132,14 @@ fn swept_trigger_contacts(
                     return;
                 }
                 if !col.can_touch || !crosses(start, delta, col.bounds) { return; }
-                if let Some(map) = runs.as_deref_mut().filter(|_| body.local_mesh.is_some() || col.shape & precise::MESH != 0) {
+                if runs.is_some() && ctx.borrow().nodes.class_name(&col.id)==Some("Terrain") {
+                    let part = precise::sensor(body,member);
+                    let source = body.local_geometry(ctx,member.id).map(|(_,m)|m);
+                    if terrain.collect(ctx,col,part,source,delta) { return; }
+                    // Unsupported mesh or exhausted work budget: keep the
+                    // per-cell crossing test without guessing repeat counts.
+                } else if let Some(map) = runs.as_deref_mut()
+                    .filter(|_| body.local_mesh.is_some() || col.shape & precise::MESH != 0) {
                     let source = body.local_geometry(ctx,member.id).map(|(_,m)|m);
                     let fixed = precise::MeshCache::lookup(meshes,ctx,col);
                     // Scene meshes are already posed in world space.
@@ -5165,6 +5173,9 @@ fn swept_trigger_contacts(
                 }
                 contacts.len() < MAX_ACTIVE_TOUCHES
             });
+            if let Some(map) = runs.as_deref_mut() {
+                terrain.finish(map,contacts,member.id);
+            }
         }
     }
 }
@@ -7457,6 +7468,44 @@ fn resting_terrain_contact(
 }
 
 type TouchPair = (String, String);
+
+#[derive(Default)]
+struct TerrainVisits {
+    id: Option<Arc<str>>,
+    intervals: Vec<(f64,f64)>,
+    length: Option<f64>,
+}
+
+impl TerrainVisits {
+    fn collect(&mut self, ctx: &world::WorldRef, col: &StaticCollider,
+        part: geometry::PosedPrimitive, source: Option<&geometry::FixedGeometry>, delta: [f64;3],
+    ) -> bool {
+        if let Some(id) = &self.id {
+            if id != &col.id || self.length.is_none() { return false; }
+        } else {
+            self.id = Some(col.id.clone());
+        }
+        let before = self.intervals.len();
+        self.length = precise::posed(ctx,&col.id,col.shape,col.bounds).and_then(|post|
+            geometry::FixedGeometry::translation_intervals(
+                &part,source,add3(part.position,delta),&post,None,&mut self.intervals));
+        if self.length.is_none() { self.intervals.truncate(before); }
+        self.length.is_some()
+    }
+
+    fn finish(mut self, runs: &mut HashMap<TouchPair,(usize,bool,bool)>,
+        contacts: &mut BTreeSet<TouchPair>, member: &str,
+    ) {
+        if self.intervals.is_empty() { return; }
+        let Some(id) = self.id else { return };
+        if let Some(length) = self.length {
+            let info = geometry::FixedGeometry::merged_visits(&mut self.intervals,length);
+            record_visits(runs,contacts,member,&id,info);
+        } else {
+            insert_ordered_pair(contacts,member,&id);
+        }
+    }
+}
 
 struct ContactSample {
     topology: (u64, usize),
@@ -11882,6 +11931,37 @@ mod tests {
             "#).exec().unwrap();
             pump_frames(&lua,&ctx,&sched,1,1./60.);
             lua.load("assert(table.concat(seen,',')=='begin,end',table.concat(seen,','))").exec().unwrap();
+        }
+    }
+
+    #[test]
+    fn sensor_terrain_visits_merge_adjacent_cells_but_not_gaps() {
+        for (offset,width,expected,dt) in [0.004,0.008,0.016].into_iter().flat_map(|dt|
+            [(4,1,"+-",dt),(8,1,"+-+-",dt),(8,5,"+-",dt)]) {
+            let (lua,_ctx,sched)=setup_world(vec![]);
+            lua.globals().set("dt",dt).unwrap();
+            lua.globals().set("offset",offset).unwrap();
+            lua.globals().set("width",width).unwrap();
+            lua.load(r#"
+                workspace.Gravity=0
+                local t=workspace.Terrain
+                for _,x in {2,2+offset} do
+                    t:FillBlock(CFrame.new(x,18,2),Vector3.one*4,Enum.Material.Rock)
+                end
+                local p=Instance.new("Part",workspace)
+                p.CanCollide=false
+                p.Size=Vector3.new(width,1,1)
+                p.Position=Vector3.new(-4,18,2)
+                p.AssemblyLinearVelocity=Vector3.xAxis*(20/dt)
+                seen=""
+                p.Touched:Connect(function(o) if o==t then seen..="+" end end)
+                p.TouchEnded:Connect(function(o) if o==t then seen..="-" end end)
+                workspace:StepPhysics(dt,{p})
+                assert(#p:GetTouchingParts()==0)
+            "#).exec().unwrap();
+            let result=scheduler::step(&lua,&sched,Instant::now(),Duration::from_millis(50));
+            assert!(result.errors.is_empty());
+            assert_eq!(lua.globals().get::<String>("seen").unwrap(),expected,"offset={offset} width={width} dt={dt}");
         }
     }
 

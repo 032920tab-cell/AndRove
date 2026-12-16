@@ -925,6 +925,17 @@ impl FixedGeometry {
         part: &PosedPrimitive, source: Option<&Self>, end: V3,
         post: &PosedPrimitive, target: Option<&Self>,
     ) -> Option<(usize,bool,bool)> {
+        let mut intervals = Vec::new();
+        let length = Self::translation_intervals(part, source, end, post, target, &mut intervals)?;
+        Some(Self::merged_visits(&mut intervals, length))
+    }
+
+    // Terrain cells share a touch identity. Collect their intervals on
+    // the same distance axis before counting distinct visits.
+    pub(in crate::rust_host) fn translation_intervals(
+        part: &PosedPrimitive, source: Option<&Self>, end: V3,
+        post: &PosedPrimitive, target: Option<&Self>, intervals: &mut Vec<(f64,f64)>,
+    ) -> Option<f64> {
         // A closed triangle shell can contain the moving part between
         // face hits. Only convex decompositions give solid intervals here.
         if [source,target].into_iter().flatten().any(|m| !matches!(m.0.geometry,Geometry::Hulls(_))) {
@@ -942,7 +953,6 @@ impl FixedGeometry {
         let fixed = body(post,target);
         let forward = Motion { center:part.position, direction, length, gradient:0., margin:0. };
         let reverse = Motion { center:end, direction:scale3(direction,-1.), ..forward };
-        let mut intervals = Vec::new();
         let mut work = 0;
         if a.piece_count().saturating_mul(fixed.piece_count()) > 16384 { return None; }
         for i in 0..a.piece_count() {
@@ -954,18 +964,25 @@ impl FixedGeometry {
                 let Some(entry) = sweep_pair(moving,piece,forward,length,&mut work).ok()? else { continue };
                 let exit = length - sweep_pair(b.piece(i),piece,reverse,length,&mut work).ok()??.distance;
                 if exit + CONTACT_EPS < entry.distance { return None; }
+                if intervals.len() >= 16384 { return None; }
                 intervals.push((entry.distance,exit));
             }
         }
+        Some(length)
+    }
+
+    pub(in crate::rust_host) fn merged_visits(
+        intervals: &mut [(f64,f64)], length: f64,
+    ) -> (usize,bool,bool) {
         intervals.sort_unstable_by(|a,b| a.0.total_cmp(&b.0));
         let starts = intervals.first().is_some_and(|v|v.0 <= CONTACT_EPS);
         let mut runs = 0;
         let mut last = f64::NEG_INFINITY;
-        for (lo,hi) in intervals {
+        for &(lo,hi) in intervals.iter() {
             if lo > last + CONTACT_EPS { runs += 1; }
             last = last.max(hi);
         }
-        Some((runs,starts,last >= length-CONTACT_EPS))
+        (runs,starts,last >= length-CONTACT_EPS)
     }
 
     pub(in crate::rust_host) fn primitives_within(a:&PosedPrimitive,b:&PosedPrimitive,margin:f64)->Option<bool> {
