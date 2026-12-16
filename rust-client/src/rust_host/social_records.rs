@@ -310,6 +310,10 @@ pub(in crate::rust_host) enum GroupSource<'a> {
 
 pub(in crate::rust_host) fn groups(lua: &Lua, source: GroupSource<'_>) -> Result<Option<Table>> {
     let out = lua.create_table()?;
+    let session = match source {
+        GroupSource::Session(ctx, _) => Some(ctx),
+        GroupSource::Public(_) => None,
+    };
     // Retain the output index only until the first public role is known.
     let mut seen = std::collections::HashMap::<i64, Option<usize>>::new();
     let mut visit = |item: &Json| -> Result<bool> {
@@ -334,9 +338,19 @@ pub(in crate::rust_host) fn groups(lua: &Lua, source: GroupSource<'_>) -> Result
         let role = web_lookup::public_role(item);
         let t = lua.create_table_with_capacity(0, 8)?;
         t.raw_set("Id", id)?;
-        t.raw_set("Name", g["name"].as_str().unwrap_or_default())?;
-        t.raw_set("EmblemUrl", g["emblemUrl"].as_str().unwrap_or_default())?;
-        t.raw_set("EmblemId", g["emblemId"].as_u64().unwrap_or_default())?;
+        // Only display metadata may come from the group directory. An
+        // explicit empty or masked field wins over an older detail record.
+        let fields = [("name", "Name"), ("emblemUrl", "EmblemUrl"), ("emblemId", "EmblemId")];
+        let inline = |(key, alias): (&str, &str)| g.get(key).or_else(|| g.get(alias));
+        let detail = session.filter(|_| id < 1 << 53 && fields.iter().any(|&f| inline(f).is_none()))
+            .and_then(|ctx| local_record(lua, ctx, "groupInfo", id));
+        let display = |(key, alias)| inline((key, alias)).or_else(|| {
+            let row = detail.as_ref()?;
+            row.get(alias).or_else(|| row.get(key))
+        });
+        t.raw_set("Name", display(fields[0]).and_then(Json::as_str).unwrap_or_default())?;
+        t.raw_set("EmblemUrl", display(fields[1]).and_then(Json::as_str).unwrap_or_default())?;
+        t.raw_set("EmblemId", display(fields[2]).and_then(Json::as_u64).unwrap_or_default())?;
         t.raw_set("IsPrimary", item.get("isPrimary").unwrap_or(&item["isPrimaryGroup"]) == true)?;
         t.raw_set("IsInClan", false)?;
         t.raw_set("Rank", role.and_then(|r| r["rank"].as_i64()).unwrap_or(0))?;

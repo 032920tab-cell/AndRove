@@ -264,7 +264,10 @@ pub trait Provider: 'static {
     /// take the object ID; `groupRoles` takes a user ID and returns the
     /// groups/roles response (`data` array). If nextPageCursor is set,
     /// supply `groupRolePages` keyed by user ID and cursor, with the same
-    /// shape. Optional userId fields must match. `badges` takes user ID and
+    /// shape. Optional userId fields must match. Missing group names,
+    /// emblem URLs and emblem IDs resolve from matching local `groupInfo`
+    /// records; roles and primary status come only from the membership.
+    /// `badges` takes user ID and
     /// badge ID as key/subkey. Return a bool for ownership only, Unix
     /// seconds, an ISO date or a {badgeId, awardedDate} award record.
     /// Optional userId and badgeId fields must match both lookup keys.

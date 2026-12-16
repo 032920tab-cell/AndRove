@@ -1934,6 +1934,36 @@ fn friend_pages_request_only_absent_public_profiles_and_recheck_host_masks() -> 
 }
 
 #[test]
+fn sparse_group_memberships_use_only_matching_local_display_records() -> Result<()> {
+    let (lua, w) = setup()?;
+    w.borrow_mut().snapshot["client_api"] = json!({
+        "groupRoles":{"4":{"data":[{"group":{"id":2}},{"group":{"id":3,"name":"Inline","emblemUrl":""}}],
+            "nextPageCursor":"more"}},
+        "groupRolePages":{"4":{"more":{"data":[
+            {"group":{"id":2},"role":{"name":"Artist","rank":5}},
+            {"group":{"id":5}},{"group":{"id":6},"isMember":false}
+        ]}}},
+        "groupInfo":{
+            "2":{"Id":2,"Name":"Studio","EmblemUrl":"logo","EmblemId":123,"isPrimary":true},
+            "3":{"id":3,"name":"Older","emblemUrl":"old","emblemId":456},
+            "5":{"id":6,"name":"Wrong"},
+            "6":{"id":6,"name":"Not a member"}
+        }
+    });
+    lua.load(r#"
+        local service=game:GetService("GroupService")
+        local rows=service:GetGroupsAsync(4)
+        assert(#rows==3)
+        assert(rows[1].Name=="Studio" and rows[1].EmblemUrl=="logo" and rows[1].EmblemId==123)
+        assert(rows[1].Role=="Artist" and rows[1].Rank==5 and not rows[1].IsPrimary)
+        assert(rows[2].Name=="Inline" and rows[2].EmblemUrl=="" and rows[2].EmblemId==456)
+        assert(rows[3].Id==5 and rows[3].Name=="")
+        rows[1].Name="changed"
+        assert(service:GetGroupsAsync(4)[1].Name=="Studio")
+    "#).exec()
+}
+
+#[test]
 fn public_membership_follows_encoded_cursors_and_caches_only_complete_lists() -> Result<()> {
     use crate::rust_host::web_lookup::{set_fetch, Fetch, Request};
     use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
@@ -1958,6 +1988,7 @@ fn public_membership_follows_encoded_cursors_and_caches_only_complete_lists() ->
     world::set_engine_property(&w, "player", "UserId", json!(4), None)?;
     let fetch = Arc::new(Pages(AtomicUsize::new(0)));
     set_fetch(&lua,fetch.clone());
+    w.borrow_mut().snapshot["client_api"] = json!({"groupInfo":{"2":{"id":2,"name":"Session only"}}});
     lua.load(r#"
         task.spawn(function()
             local p=game.Players.LocalPlayer
@@ -1974,7 +2005,7 @@ fn public_membership_follows_encoded_cursors_and_caches_only_complete_lists() ->
         std::thread::sleep(std::time::Duration::from_millis(2));
     }
     lua.load("assert(cycle==false and member and role=='Artist' and roles.Roles[1].Rank==42)").exec()?;
-    lua.load("assert(#groups==2 and groups[2].Id==21 and groups[2].IsPrimary and groups[2].Role=='Artist')").exec()?;
+    lua.load("assert(#groups==2 and groups[1].Name=='' and groups[2].Id==21 and groups[2].IsPrimary and groups[2].Role=='Artist')").exec()?;
     assert_eq!(fetch.0.load(Ordering::Relaxed),4);
     Ok(())
 }
