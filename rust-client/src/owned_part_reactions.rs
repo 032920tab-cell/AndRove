@@ -185,9 +185,10 @@ fn resting_support(members:&[Member], pairs:&[(usize,usize,(f64,f64))],
 // Accumulate the load from above before projecting each contact impulse
 // onto its friction disk. The shared impulse keeps horizontal momentum.
 fn stack_drag(members:&[Member], pairs:&[(usize,usize,(f64,f64))], predicted:&[(usize,PartFrame)],
-    supported:&[bool], dt:f64, drag:&mut [[f64;3]]) {
+    supported:&[bool], dt:f64, drag:&mut [[f64;3]], pressure:&mut [f64]) {
     drag.fill([0.;3]);
-    if !pairs.iter().any(|&(i,j,c)| c.0>0. && supported[i] && supported[j]) { return; }
+    pressure.fill(0.);
+    if !pairs.iter().any(|&(i,j,_)| supported[i] && supported[j]) { return; }
     let mut rows = Vec::new();
     for &(i,j,(mu,_)) in pairs {
         if !supported[i] || !supported[j] { continue; }
@@ -209,8 +210,39 @@ fn stack_drag(members:&[Member], pairs:&[(usize,usize,(f64,f64))], predicted:&[(
         load[j] += share;
         *limit *= share;
     }
+    // A floor under a stack bears the transmitted load even when the
+    // inter-box friction is zero. Include the floor as a fixed velocity
+    // constraint so the stack can come to rest together without overshoot.
+    let mut floors = Vec::new();
+    for (i,m) in members.iter().enumerate() {
+        if count[i]!=0 || load[i]<=0. || !supported[i] { continue; }
+        let loads = &m.solved.loads;
+        pressure[i] = load[i]/(dt*m.mass);
+        if loads.contacts.len()!=1 || !loads.belts.is_empty() { continue; }
+        let mu = loads.contacts[0].0;
+        if mu<=0. { continue; }
+        let start = &m.solved.frame;
+        let mut undo = [0.;3];
+        for k in [0,2] {
+            undo[k] = start.linear[k]+dt*loads.acceleration[k]-predicted[i].1.linear[k];
+        }
+        drag[i] = undo;
+        floors.push((i,mu*(m.gravity+pressure[i])*dt,undo,[0.;3]));
+    }
     for _ in 0..64 {
         let mut largest = 0_f64;
+        for &mut (i,limit,_,ref mut impulse) in &mut floors {
+            let mut next = *impulse;
+            for k in [0,2] { next[k] -= predicted[i].1.linear[k]+drag[i][k]; }
+            let length = next[0].hypot(next[2]);
+            if length>limit { next = next.map(|x| x*limit/length); }
+            for k in [0,2] {
+                let delta = next[k]-impulse[k];
+                drag[i][k] += delta;
+                largest = largest.max(delta.abs());
+            }
+            *impulse = next;
+        }
         for &mut (i,j,limit,ref mut impulse) in &mut rows {
             let inv = members[i].mass.recip()+members[j].mass.recip();
             let mut next = *impulse;
@@ -229,6 +261,10 @@ fn stack_drag(members:&[Member], pairs:&[(usize,usize,(f64,f64))], predicted:&[(
             *impulse = next;
         }
         if largest<1e-10 { break; }
+    }
+    // The scene integrator applies the actual floor force on replay.
+    for (i,_,undo,impulse) in floors {
+        for k in [0,2] { drag[i][k] -= undo[k]+impulse[k]; }
     }
     for d in drag { for x in d { *x /= dt; } }
 }
@@ -304,6 +340,7 @@ fn solve(
     let mut hits = Vec::new();
     let mut supported = vec![false;members.len()];
     let mut drag = vec![[0.;3];members.len()];
+    let mut pressure = vec![0.;members.len()];
     while dt > 1e-12 {
         let h = dt.min(1. / 240.);
         old.fill([0.; 3]);
@@ -408,20 +445,22 @@ fn solve(
                     remaining,m.gravity,loads,path,!loads.peers.is_empty() || !scene.listeners.is_empty())?));
             }
             resting_support(members,&pairs,&predicted,&mut supported);
-            stack_drag(members,&pairs,&predicted,&supported,remaining,&mut drag);
+            stack_drag(members,&pairs,&predicted,&supported,remaining,&mut drag,&mut pressure);
             // Reintegrate with the weight balanced by the support force,
             // preserving lateral contacts, drives and the actual traced path.
             for (i,m) in members.iter_mut().enumerate() {
                 supported[i] &= predicted[i].1.linear[1] < -1e-9;
-                if !supported[i] && drag[i]==[0.;3] { continue; }
+                if !supported[i] && drag[i]==[0.;3] && pressure[i]==0. { continue; }
                 *failed = i;
                 let (checkpoint,end) = &mut predicted[i];
                 let Solved { frame,path,loads } = &mut m.solved;
                 path.truncate(*checkpoint);
                 let gravity = if supported[i] { 0. } else { m.gravity };
+                loads.stack_pressure = pressure[i];
                 let acceleration = loads.acceleration;
                 loads.acceleration = std::array::from_fn(|k| acceleration[k]+drag[i][k]);
                 *end = step_in_scene(scene,view,&m.id,&m.root,frame,m.size,remaining,gravity,loads,path,true)?;
+                loads.stack_pressure = 0.;
                 loads.acceleration = acceleration;
             }
             let sweep = |i:usize| {
@@ -447,10 +486,12 @@ fn solve(
                     path.truncate(checkpoint);
                     if elapsed>1e-12 {
                         let gravity = if supported[index] { 0. } else { m.gravity };
+                        loads.stack_pressure = pressure[index];
                         let acceleration = loads.acceleration;
                         loads.acceleration = std::array::from_fn(|k| acceleration[k]+drag[index][k]);
                         *frame = step_in_scene(scene,view,&m.id,&m.root,frame,m.size,elapsed,
                             gravity,loads,path,!scene.listeners.is_empty())?;
+                        loads.stack_pressure = 0.;
                         loads.acceleration = acceleration;
                     }
                 }

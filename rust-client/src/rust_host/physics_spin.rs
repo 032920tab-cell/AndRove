@@ -961,6 +961,7 @@ pub(crate) fn owned_box_flight(
         let area: f64 = same_plane().map(|(_,f,_,_,_)| f.area).sum();
         let load = dot3(acceleration, n);
         if load < 0. { acceleration = sub3(acceleration, scale3(n, load)); }
+        let load = if n[1]>1.-1e-9 { load-loads.stack_pressure } else { load };
         let free = acceleration;
         let mut twist = OwnedTwist::default();
         for &(index,patch,_,_,_) in same_plane() {

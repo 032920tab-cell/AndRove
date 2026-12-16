@@ -14,6 +14,9 @@ pub(crate) struct Belt {
 
 #[derive(Debug, Default)]
 pub(crate) struct Loads {
+    /// Downward load per unit mass from boxes above. Only affects traction
+    /// at a supporting surface, never airborne acceleration.
+    pub stack_pressure: f64,
     pub peers: Vec<std::sync::Arc<str>>,
     pub primitive: Option<i64>,
     /// Empty for all-box geometry; missing trailing entries are blocks.
@@ -702,7 +705,8 @@ pub(crate) fn step_traced(
                         for i in 0..3 { free[i] += n[i]*load; }
                         let belt = loads.support_velocity(surface,result.position,n,originals[surface].bounds);
                         let relative = std::array::from_fn(|i| result.linear[i]-belt[i]);
-                        support_drag(&mut a,relative,dt,n,mu*load);
+                        let pressure = if n[1]>1.-1e-9 { loads.stack_pressure } else { 0. };
+                        support_drag(&mut a,relative,dt,n,mu*(load+pressure));
                     }
                     a = outward(a,&normals);
                 }

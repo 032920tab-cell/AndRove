@@ -1678,14 +1678,14 @@ mod scene_cache_tests {
         });
     }
 
-    fn check_stack(grounded:bool, friction:f64, speed:f64, check:impl Fn(f64,&[PartFrame])) {
+    fn check_stack(grounded:bool, friction:f64, floor_mu:f64, speeds:[f64;3], check:impl Fn(f64,&[PartFrame])) {
         let parents = HashMap::from([("Part".into(),"BasePart".into())]);
             let mut nodes = vec![json!({"id":"ws","class_name":"Workspace","received_creation_complete":true,
                 "properties":{"Gravity":120.}})];
             if grounded {
                 nodes.push(json!({"id":"floor","class_name":"Part","parent":"ws","received_creation_complete":true,
                     "properties":{"Anchored":true,"CanCollide":true,"Size":{"$vector3":[40,2,40]},
-                        "CustomPhysicalProperties":{"$physical_properties":[1,0,0,1,1]},
+                        "CustomPhysicalProperties":{"$physical_properties":[1,floor_mu,0,1,1]},
                         "CFrame":{"position":[0,-1,0],"rotation_id":2}}}));
             }
             let parts = [("1:1",5.),("1:2",3.),("1:3",1.)];
@@ -1703,7 +1703,9 @@ mod scene_cache_tests {
                     "cframe":{"$cframe":{"position":[0,y,0],"rotation":[1,0,0,0,1,0,0,0,1]}}})]);
             }
             owner.advance(&view,&parents,9,true,0.);
-            owner.simulation.bodies.get_mut("1:1").unwrap().frame.linear[0] = speed;
+            for ((id,_),speed) in parts.into_iter().zip(speeds) {
+                owner.simulation.bodies.get_mut(id).unwrap().frame.linear[0] = speed;
+            }
             for frame in 1..=6 {
                 let t = frame as f64/60.;
                 let step = owner.advance(&view,&parents,9,true,t);
@@ -1719,16 +1721,29 @@ mod scene_cache_tests {
 
     #[test]
     fn owned_moving_pairs_stack_transmits_support_but_falls_freely() {
-        for grounded in [true,false] { check_stack(grounded,0.,0.,|_,_| {}); }
+        for grounded in [true,false] { check_stack(grounded,0.,0.,[0.;3],|_,_| {}); }
     }
 
     #[test]
     fn owned_moving_pairs_stack_transfers_sliding_friction() {
         for grounded in [true,false] {
-            check_stack(grounded,0.5,6.,|t,parts| {
+            check_stack(grounded,0.5,0.,[6.,0.,0.],|t,parts| {
                 let transfer = if grounded { (60.*t).min(4.) } else { 0. };
                 for (p,v) in parts.iter().zip([6.-transfer,transfer/2.,transfer/2.]) {
                     assert!((p.linear[0]-v).abs()<1e-6,"{grounded} {t} {p:?}");
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn owned_moving_pairs_floor_drag_includes_stack_weight() {
+        for friction in [0.,0.8] {
+            check_stack(true,friction,0.25,[2.;3],|t,parts| {
+                for (i,p) in parts.iter().enumerate() {
+                    let decel = if friction>0. {30.} else if i==2 {90.} else {0.};
+                    let expected = (2.-decel*t).max(0.);
+                    assert!((p.linear[0]-expected).abs()<1e-6,"{friction} {t} {expected} {p:?}");
                 }
             });
         }
