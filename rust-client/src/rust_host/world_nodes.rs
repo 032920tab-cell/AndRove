@@ -1193,6 +1193,13 @@ impl NodeMap {
             .find(self.hashes.hash_one(id), |entry| entry.id() == id)
             .and_then(|entry| entry.peek_node())
     }
+    /// Borrow only standalone local storage. Unlike peek, never expands
+    /// an overlay or treats a projected record as a complete local node.
+    pub(crate) fn standalone_local(&self, id: &str) -> Option<&Node> {
+        let entry = self.entry(id)?;
+        let node = entry.full_node()?;
+        (!node.server_owned && entry.projected().is_none()).then_some(node)
+    }
     pub(crate) fn projected(
         &self,
         id: &str,

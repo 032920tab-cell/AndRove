@@ -7459,6 +7459,20 @@ fn active_part_count(lua: &Lua, ctx: &world::WorldRef, workspace: &str, moving_o
                 } else { 0 };
             }
         }
+        // An independent local part needs only one node lookup. Check
+        // velocity first for motion queries so stationary parts never
+        // need an anchor or sleep lookup. Keep class defaults intact.
+        if let Some(node) = w.nodes.standalone_local(id) {
+            let sleeping = state.as_ref().is_some_and(|st| st.sleeping.contains_key(id));
+            if (moving_only || sleeping) && !has_velocity(node, false) {
+                return 0;
+            }
+            if let Some(Json::Bool(anchored)) = node.local_overrides.get("Anchored")
+                .or_else(|| node.properties.get("Anchored"))
+            {
+                return i64::from(!*anchored);
+            }
+        }
         i64::from(awake(id) && (!moving_only || moving(id)))
     };
     if let Some(scan) = scan {
@@ -9853,6 +9867,11 @@ mod tests {
             local solo = Instance.new("Part",workspace)
             solo.AssemblyAngularVelocity = Vector3.xAxis
             assert(stats.MovingPrimitivesCount == 1, "local angular motion")
+            solo.Anchored = true
+            assert(stats.MovingPrimitivesCount == 0 and workspace:GetNumAwakeParts() == 0, "anchor ignored")
+            solo.Anchored = false
+            solo.AssemblyAngularVelocity = Vector3.xAxis
+            assert(stats.MovingPrimitivesCount == 1 and workspace:GetNumAwakeParts() == 1, "unanchor ignored")
             solo.AssemblyAngularVelocity = Vector3.zero
             assert(stats.MovingPrimitivesCount == 0, "cleared local angular motion")
             solo:Destroy()
