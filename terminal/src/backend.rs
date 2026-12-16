@@ -38,7 +38,10 @@ impl Default for Options {
         Self {
             credential_file: std::env::var_os("ROVE_COOKIE_FILE").map(PathBuf::from),
             seconds: 3600,
-            memory_mib: 32,
+            // Script-heavy games exhaust a small Luau heap in seconds (the VM
+            // raises "not enough memory"); 512 MiB (the clamp max) holds them
+            // and, being a soft allocator ceiling, costs nothing for light ones.
+            memory_mib: 512,
             physics: true,
             lightweight: false,
             job_id: None,

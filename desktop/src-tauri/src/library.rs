@@ -42,7 +42,12 @@ pub fn default_settings() -> Value {
         "launch": {
             "lightweight": false,
             "physics": true,
-            "lua_memory_mib": 64,
+            // Script-heavy games (e.g. Brookhaven: ~2400 scripts, ~10 MB of
+            // bytecode) exhaust a smaller Luau heap within seconds and the VM
+            // raises "not enough memory", ending the session ~7 s in. 512 MiB
+            // (the clamp max) holds them; the cap is a soft allocator ceiling,
+            // so lighter games never reserve it.
+            "lua_memory_mib": 512,
             "minutes": 60,
             "stagger_seconds": 6,
             "auto_rejoin": true,

@@ -4,7 +4,7 @@
 //! The scripts Rove gives a client world are files in the content folder
 //! (`ROBLOX_CONTENT_DIR`, the folder that also holds the fonts), in a folder
 //! per set named after the client version they come from, for example
-//! `core-scripts/0.745.0.7451137/Modules/Common/CommonUtil.lua`.
+//! `core-scripts/0.751.0.7511587/Modules/Common/CommonUtil.lua`.
 //! `roblox_content_manifest.json` lists every file of every set with its size
 //! and SHA-256, and `tools/fetch-roblox-content.py` downloads them.
 //!
@@ -69,13 +69,19 @@ pub(crate) fn set(name: &str) -> Option<&'static Set> {
 /// `(path, text)`. Every file has to be there and match, or none is returned.
 pub(crate) fn read(root: &Path, set: &Set) -> Result<Vec<(String, String)>, Unusable> {
     if !plain_path(&set.folder) {
-        return Err(Unusable::Wrong(format!("{} is not a folder name", set.folder)));
+        return Err(Unusable::Wrong(format!(
+            "{} is not a folder name",
+            set.folder
+        )));
     }
     let folder = match root.join(&set.folder).canonicalize() {
         Ok(folder) if folder.is_dir() => folder,
         _ => return Err(Unusable::Absent),
     };
-    set.files.iter().map(|file| Ok((file.path.clone(), read_file(&folder, file)?))).collect()
+    set.files
+        .iter()
+        .map(|file| Ok((file.path.clone(), read_file(&folder, file)?)))
+        .collect()
 }
 
 fn read_file(folder: &Path, file: &File) -> Result<String, Unusable> {
@@ -83,7 +89,10 @@ fn read_file(folder: &Path, file: &File) -> Result<String, Unusable> {
     if !plain_path(&file.path) || file.bytes > MAX_FILE_BYTES {
         return Err(wrong("is not a usable manifest entry"));
     }
-    let path: PathBuf = folder.join(&file.path).canonicalize().map_err(|_| wrong("is missing"))?;
+    let path: PathBuf = folder
+        .join(&file.path)
+        .canonicalize()
+        .map_err(|_| wrong("is missing"))?;
     // A link out of the folder is not a file of the folder.
     if !path.starts_with(folder) {
         return Err(wrong("is outside the folder"));
@@ -94,7 +103,10 @@ fn read_file(folder: &Path, file: &File) -> Result<String, Unusable> {
         return Err(wrong("is not the pinned size"));
     }
     let mut bytes = Vec::with_capacity(file.bytes as usize);
-    opened.take(file.bytes + 1).read_to_end(&mut bytes).map_err(|_| wrong("cannot be read"))?;
+    opened
+        .take(file.bytes + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| wrong("cannot be read"))?;
     if bytes.len() as u64 != file.bytes || format!("{:x}", Sha256::digest(&bytes)) != file.sha256 {
         return Err(wrong("is not the pinned file"));
     }
@@ -105,7 +117,9 @@ fn plain_path(path: &str) -> bool {
     !path.is_empty()
         && path.len() <= 512
         && !path.contains(['\0', '\\', ':'])
-        && path.split('/').all(|part| !part.is_empty() && part != "." && part != "..")
+        && path
+            .split('/')
+            .all(|part| !part.is_empty() && part != "." && part != "..")
 }
 
 /// The files of the manifest's set `name` under the content folder `root`, or
@@ -119,7 +133,10 @@ pub(crate) fn load(root: Option<&Path>, name: &str) -> Vec<(String, String)> {
         Ok(files) => files,
         Err(Unusable::Absent) => Vec::new(),
         Err(Unusable::Wrong(why)) => {
-            eprintln!("Roblox content {} is not used: {why}", root.join(&set.folder).display());
+            eprintln!(
+                "Roblox content {} is not used: {why}",
+                root.join(&set.folder).display()
+            );
             Vec::new()
         }
     }

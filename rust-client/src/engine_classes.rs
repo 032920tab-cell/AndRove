@@ -1,4 +1,4 @@
-//! Rust implementation of the immutable class-parent lookup and static 0.745
+//! Rust implementation of the immutable class-parent lookup and static 0.751
 //! class/creatable/service catalogs used by native engine bindings and host code.
 //! This module deliberately does not interact with Luau.
 
@@ -28,139 +28,790 @@ const CACHE_ENTRY_OVERHEAD_BYTES: usize = 256;
 const CACHE_NAME_OVERHEAD_BYTES: usize = 128;
 const MAX_SHARED_CLASS_GRAPHS: usize = 16;
 
-const PINNED_CLASS_PARENTS_JSON: &str = include_str!("../../runtime/class-parents-745.json");
+const PINNED_CLASS_PARENTS_JSON: &str = include_str!("../../runtime/class-parents-751.json");
 const NO_PARENT: u16 = u16::MAX;
 
-/// Sorted static slice of all 332 creatable classes in `runtime/class-constructors-745.json`.
+/// Sorted static slice of all 376 creatable classes in Roblox 0.751 `Full-API-Dump.json`.
 const CREATABLE_CLASSES: &[&str] = &[
-    "Accessory", "AccessoryDescription", "Accoutrement", "Actor", "AdGui", "AdPlacement",
-    "AdPortal", "AdvancedDragger", "AirController", "AlignOrientation", "AlignPosition", "AngularVelocity",
-    "Animation", "AnimationConstraint", "AnimationController", "AnimationGraphDefinition", "AnimationNodeDefinition", "AnimationPlayer",
-    "AnimationRigData", "AnimationValueNodeDefinition", "AnimationValueOutputDefinition", "Animator", "Annotation", "ArcHandles",
-    "Atmosphere", "AtmosphereSensor", "Attachment", "AudioAnalyzer", "AudioChannelMixer", "AudioChannelSplitter",
-    "AudioChorus", "AudioCompressor", "AudioDeviceInput", "AudioDeviceOutput", "AudioDistortion", "AudioEcho",
-    "AudioEmitter", "AudioEqualizer", "AudioFader", "AudioFilter", "AudioFlanger", "AudioGate",
-    "AudioLimiter", "AudioListener", "AudioPitchShifter", "AudioPlayer", "AudioRecorder", "AudioReverb",
-    "AudioSearchParams", "AudioSpeechToText", "AudioTextToSpeech", "AudioTremolo", "AudioWindSynthesizer", "AvatarAccessoryRules",
-    "AvatarAnimationRules", "AvatarBodyRules", "AvatarClothingRules", "AvatarCollisionRules", "AvatarRules", "Backpack",
-    "BallSocketConstraint", "Beam", "BillboardGui", "BinaryStringValue", "BindableEvent", "BindableFunction",
-    "BlockMesh", "BloomEffect", "BlurEffect", "BodyAngularVelocity", "BodyColors", "BodyForce",
-    "BodyGyro", "BodyPartDescription", "BodyPosition", "BodyThrust", "BodyVelocity", "Bone",
-    "BoolValue", "BoxHandleAdornment", "BrickColorValue", "BubbleChatMessageProperties", "BuoyancySensor", "CFrameValue",
-    "Camera", "CanvasGroup", "CharacterMesh", "ChorusSoundEffect", "ClickDetector", "ClimbController",
-    "Clouds", "Color3Value", "ColorCorrectionEffect", "ColorGradingEffect", "CompositeValueCurve", "CompressorSoundEffect",
-    "ConeHandleAdornment", "Configuration", "ControlState", "ControllerManager", "ControllerPartSensor", "CornerWedgePart",
-    "CurveAnimation", "CustomEvent", "CustomEventReceiver", "CylinderHandleAdornment", "CylinderMesh", "CylindricalConstraint",
-    "DataStoreGetOptions", "DataStoreIncrementOptions", "DataStoreOptions", "DataStoreSetOptions", "Decal", "DepthOfFieldEffect",
-    "Dialog", "DialogChoice", "DigitsRigDescription", "DistortionSoundEffect", "DoubleConstrainedValue", "DragDetector",
-    "Dragger", "EchoSoundEffect", "EqualizerSoundEffect", "EulerRotationCurve", "ExperienceInviteOptions", "Explosion",
-    "FaceControls", "FeatureMatchingTable", "FileMesh", "Fire", "Flag", "FlagStand",
-    "FlangeSoundEffect", "FloatCurve", "FloorWire", "FluidForceSensor", "Folder", "ForceField",
-    "Frame", "FunctionalTest", "GeneratedFolder", "GetTextBoundsParams", "Glue", "GroundController",
-    "GuiMain", "Handles", "HapticEffect", "Hat", "HiddenSurfaceRemovalAsset", "Highlight",
-    "HingeConstraint", "Hint", "Hole", "HopperBin", "Humanoid", "HumanoidController",
-    "HumanoidDescription", "HumanoidRigDescription", "IKControl", "ImageButton", "ImageHandleAdornment", "ImageLabel",
-    "InputAction", "InputActionLabel", "InputBinding", "InputContext", "IntConstrainedValue", "IntValue",
-    "IntersectOperation", "Keyframe", "KeyframeMarker", "KeyframeSequence", "LineForce", "LineHandleAdornment",
-    "LinearVelocity", "LocalScript", "LocalizationTable", "MakeupDescription", "ManualGlue", "ManualWeld",
-    "MarkerCurve", "MaterialVariant", "MeshPart", "Message", "Model", "ModuleScript",
-    "Motor", "Motor6D", "MotorFeature", "NegateOperation", "NoCollisionConstraint", "NumberPose",
-    "NumberValue", "ObjectValue", "OperationGraph", "Pants", "Part", "PartOperation",
-    "PartOperationAsset", "ParticleEmitter", "ParticleEmitter2D", "Path2D", "Path3D", "PathfindingLink",
-    "PathfindingModifier", "PhysicsActivitySensor", "PitchShiftSoundEffect", "Plane", "PlaneConstraint", "PointLight",
-    "Pose", "PrismaticConstraint", "ProceduralModel", "ProximityPrompt", "PyramidHandleAdornment", "RayValue",
-    "RemoteEvent", "RemoteFunction", "RenderingTest", "ReverbSoundEffect", "RigidConstraint", "RocketPropulsion",
-    "RodConstraint", "RopeConstraint", "Rotate", "RotateP", "RotateV", "RotationCurve",
-    "ScreenGui", "Script", "ScrollingFrame", "Seat", "SelectionBox", "SelectionPartLasso",
-    "SelectionPointLasso", "SelectionSphere", "Shirt", "ShirtGraphic", "SkateboardController", "SkateboardPlatform",
-    "Skin", "Sky", "Smoke", "Snap", "Sound", "SoundGroup",
-    "Sparkles", "SpawnLocation", "SpecialMesh", "SphereHandleAdornment", "SpotLight", "SpringConstraint",
-    "StarterGear", "StateMachineTransitionDefinition", "StringValue", "StyleDerive", "StyleLink", "StyleQuery",
-    "StyleRule", "StyleSheet", "SunRaysEffect", "SurfaceAppearance", "SurfaceGui", "SurfaceLight",
-    "SurfaceSelection", "SwimController", "Team", "TeleportOptions", "TerrainDetail", "TerrainRegion",
-    "TextBox", "TextButton", "TextChannel", "TextChannelWindow", "TextChatCommand", "TextChatMessageProperties",
-    "TextDocument", "TextGenerator", "TextLabel", "Texture", "Tool", "Torque",
-    "TorsionSpringConstraint", "Trail", "TremoloSoundEffect", "TrussPart", "Tween", "UIAspectRatioConstraint",
-    "UIBlur", "UICorner", "UIDragDetector", "UIFlexItem", "UIGradient", "UIGridLayout",
-    "UIListLayout", "UIPadding", "UIPageLayout", "UIScale", "UIShadow", "UISizeConstraint",
-    "UIStroke", "UITableLayout", "UITextSizeConstraint", "UnionOperation", "UniversalConstraint", "UnreliableRemoteEvent",
-    "ValueCurve", "Vector2Value", "Vector3Curve", "Vector3Value", "VectorForce", "VehicleController",
-    "VehicleSeat", "VelocityMotor", "VideoDisplay", "VideoFrame", "VideoPlayer", "ViewportCamera",
-    "ViewportFrame", "VisualizationMode", "VisualizationModeCategory", "WedgePart", "Weld", "WeldConstraint",
-    "Wire", "WireframeHandleAdornment", "WorkspaceAnnotation", "WorldModel", "WrapDeformer", "WrapLayer",
-    "WrapTarget", "WrapTextureTransfer",
+    "Accessory",
+    "AccessoryDescription",
+    "Accoutrement",
+    "Actor",
+    "AdGui",
+    "AdPlacement",
+    "AdPortal",
+    "AdvancedDragger",
+    "AirController",
+    "AlignOrientation",
+    "AlignPosition",
+    "AngularVelocity",
+    "Animation",
+    "AnimationBinding",
+    "AnimationConstraint",
+    "AnimationController",
+    "AnimationGraphDefinition",
+    "AnimationNodeDefinition",
+    "AnimationPlayer",
+    "AnimationRigData",
+    "AnimationValueNodeDefinition",
+    "AnimationValueOutputDefinition",
+    "Animator",
+    "Annotation",
+    "ArcHandles",
+    "Atmosphere",
+    "AtmosphereSensor",
+    "Attachment",
+    "AudioAnalyzer",
+    "AudioChannelMixer",
+    "AudioChannelSplitter",
+    "AudioChorus",
+    "AudioCompressor",
+    "AudioDeviceInput",
+    "AudioDeviceOutput",
+    "AudioDistortion",
+    "AudioEcho",
+    "AudioEmitter",
+    "AudioEqualizer",
+    "AudioFader",
+    "AudioFilter",
+    "AudioFlanger",
+    "AudioGate",
+    "AudioLimiter",
+    "AudioListener",
+    "AudioPitchShifter",
+    "AudioPlayer",
+    "AudioRecorder",
+    "AudioReverb",
+    "AudioSearchParams",
+    "AudioSpeechToText",
+    "AudioStreamReader",
+    "AudioStreamWriter",
+    "AudioTextToSpeech",
+    "AudioTremolo",
+    "AudioWindSynthesizer",
+    "AuroraScript",
+    "AvatarAbilityRules",
+    "AvatarAccessoryRules",
+    "AvatarAnimationRules",
+    "AvatarBodyRules",
+    "AvatarClothingRules",
+    "AvatarCollisionRules",
+    "AvatarEffectDescription",
+    "AvatarRules",
+    "Backpack",
+    "BallSocketConstraint",
+    "Beam",
+    "BillboardGui",
+    "BinaryStringValue",
+    "BindableEvent",
+    "BindableFunction",
+    "BlockMesh",
+    "BloomEffect",
+    "BlurEffect",
+    "BodyAngularVelocity",
+    "BodyColors",
+    "BodyForce",
+    "BodyGyro",
+    "BodyPartDescription",
+    "BodyPosition",
+    "BodyThrust",
+    "BodyVelocity",
+    "Bone",
+    "BoolValue",
+    "BoxHandleAdornment",
+    "Breakpoint",
+    "BrickColorValue",
+    "BubbleChatMessageProperties",
+    "BuoyancySensor",
+    "CFrameValue",
+    "Camera",
+    "CanvasGroup",
+    "CharacterMesh",
+    "ChorusSoundEffect",
+    "ClickDetector",
+    "ClimbController",
+    "Clouds",
+    "Color3Value",
+    "ColorCorrectionEffect",
+    "ColorGradingEffect",
+    "CompositeValueCurve",
+    "CompressorSoundEffect",
+    "ConeHandleAdornment",
+    "Configuration",
+    "ControlState",
+    "ControllerManager",
+    "ControllerPartSensor",
+    "CornerWedgePart",
+    "CurveAnimation",
+    "CustomEvent",
+    "CustomEventReceiver",
+    "CustomFaceControls",
+    "CustomLog",
+    "CylinderHandleAdornment",
+    "CylinderMesh",
+    "CylindricalConstraint",
+    "DataStoreGetOptions",
+    "DataStoreIncrementOptions",
+    "DataStoreOptions",
+    "DataStoreSetOptions",
+    "DebuggerWatch",
+    "Decal",
+    "DepthOfFieldEffect",
+    "Dialog",
+    "DialogChoice",
+    "DigitsRigDescription",
+    "DistortionSoundEffect",
+    "DoubleConstrainedValue",
+    "DragDetector",
+    "Dragger",
+    "EchoSoundEffect",
+    "EqualizerSoundEffect",
+    "EulerRotationCurve",
+    "ExperienceInviteOptions",
+    "ExplorerFilter",
+    "Explosion",
+    "FaceControls",
+    "FeatureMatchingTable",
+    "FileMesh",
+    "Fire",
+    "Flag",
+    "FlagStand",
+    "FlangeSoundEffect",
+    "FloatCurve",
+    "FloorWire",
+    "FluidForceSensor",
+    "Folder",
+    "FollowRotationBoneBehavior",
+    "FollowTwistBoneBehavior",
+    "ForceField",
+    "Frame",
+    "FunctionalTest",
+    "GeneratedFolder",
+    "GetTextBoundsParams",
+    "Glue",
+    "GroundController",
+    "GuiMain",
+    "Handles",
+    "HapticEffect",
+    "Hat",
+    "HiddenSurfaceRemovalAsset",
+    "Highlight",
+    "HingeConstraint",
+    "Hint",
+    "Hole",
+    "HopperBin",
+    "Humanoid",
+    "HumanoidController",
+    "HumanoidDescription",
+    "HumanoidRigDescription",
+    "IKControl",
+    "ImageButton",
+    "ImageHandleAdornment",
+    "ImageLabel",
+    "InputAction",
+    "InputActionLabel",
+    "InputBinding",
+    "InputContext",
+    "IntConstrainedValue",
+    "IntValue",
+    "InternalSyncItem",
+    "IntersectOperation",
+    "Keyframe",
+    "KeyframeMarker",
+    "KeyframeSequence",
+    "LineForce",
+    "LineHandleAdornment",
+    "LinearVelocity",
+    "LocalScript",
+    "LocalizationTable",
+    "MakeupDescription",
+    "ManualGlue",
+    "ManualWeld",
+    "MarkerCurve",
+    "MaterialVariant",
+    "MeshPart",
+    "Message",
+    "Model",
+    "ModuleScript",
+    "Motor",
+    "Motor6D",
+    "MotorFeature",
+    "NavigationGenerator",
+    "NavigationLink",
+    "NavigationMeshConfiguration",
+    "NavigationModifier",
+    "NegateOperation",
+    "NoCollisionConstraint",
+    "Noise",
+    "NumberPose",
+    "NumberValue",
+    "ObjectValue",
+    "OperationGraph",
+    "Pants",
+    "ParabolaAdornment",
+    "Part",
+    "PartOperation",
+    "PartOperationAsset",
+    "ParticleEmitter",
+    "ParticleEmitter2D",
+    "Path2D",
+    "Path3D",
+    "PathfindingLink",
+    "PathfindingModifier",
+    "PhysicsActivitySensor",
+    "PitchShiftSoundEffect",
+    "Plane",
+    "PlaneConstraint",
+    "Player",
+    "PlayerRole",
+    "PluginAction",
+    "PluginCapabilities",
+    "PointLight",
+    "Pose",
+    "PrismaticConstraint",
+    "ProceduralModel",
+    "ProximityPrompt",
+    "PyramidHandleAdornment",
+    "RTAnimationTracker",
+    "RayValue",
+    "RealtimeMedia",
+    "ReflectionMetadata",
+    "ReflectionMetadataCallbacks",
+    "ReflectionMetadataClass",
+    "ReflectionMetadataClasses",
+    "ReflectionMetadataEnum",
+    "ReflectionMetadataEnumItem",
+    "ReflectionMetadataEnums",
+    "ReflectionMetadataEvents",
+    "ReflectionMetadataFunctions",
+    "ReflectionMetadataMember",
+    "ReflectionMetadataProperties",
+    "ReflectionMetadataYieldFunctions",
+    "RelativeGui",
+    "RemoteEvent",
+    "RemoteFunction",
+    "RenderingTest",
+    "ReverbSoundEffect",
+    "RigidConstraint",
+    "RocketPropulsion",
+    "RodConstraint",
+    "RopeConstraint",
+    "Rotate",
+    "RotateP",
+    "RotateV",
+    "RotationCurve",
+    "ScreenGui",
+    "Script",
+    "ScrollingFrame",
+    "Seat",
+    "SelectionBox",
+    "SelectionPartLasso",
+    "SelectionPointLasso",
+    "SelectionSphere",
+    "Shirt",
+    "ShirtGraphic",
+    "SkateboardController",
+    "SkateboardPlatform",
+    "Skin",
+    "Sky",
+    "Smoke",
+    "Snap",
+    "Sound",
+    "SoundGroup",
+    "Sparkles",
+    "SpawnLocation",
+    "SpecialMesh",
+    "SphereHandleAdornment",
+    "SpotLight",
+    "SpringConstraint",
+    "StandalonePluginScripts",
+    "StarterGear",
+    "StateMachineDefinition",
+    "StateMachineTransitionDefinition",
+    "StringValue",
+    "StudioAttachment",
+    "StudioCallout",
+    "StyleDerive",
+    "StyleLink",
+    "StyleQuery",
+    "StyleRule",
+    "StyleSheet",
+    "SunRaysEffect",
+    "SurfaceAppearance",
+    "SurfaceGui",
+    "SurfaceLight",
+    "SurfaceSelection",
+    "SwimController",
+    "Team",
+    "TeleportOptions",
+    "TerrainDetail",
+    "TerrainRegion",
+    "TextBox",
+    "TextButton",
+    "TextChannel",
+    "TextChannelWindow",
+    "TextChatCommand",
+    "TextChatMessageProperties",
+    "TextDocument",
+    "TextGenerator",
+    "TextLabel",
+    "Texture",
+    "Tool",
+    "Torque",
+    "TorsionSpringConstraint",
+    "TrackerStreamAnimation",
+    "Trail",
+    "TremoloSoundEffect",
+    "TrussPart",
+    "Tween",
+    "UIAspectRatioConstraint",
+    "UIBlur",
+    "UICorner",
+    "UIDragDetector",
+    "UIFlexItem",
+    "UIGradient",
+    "UIGridLayout",
+    "UIListLayout",
+    "UIPadding",
+    "UIPageLayout",
+    "UIScale",
+    "UIShadow",
+    "UISizeConstraint",
+    "UIStroke",
+    "UITableLayout",
+    "UITextSizeConstraint",
+    "UnionOperation",
+    "UniversalConstraint",
+    "UnreliableRemoteEvent",
+    "ValueCurve",
+    "Vector3Curve",
+    "Vector3Value",
+    "VectorForce",
+    "VehicleController",
+    "VehicleSeat",
+    "VelocityMotor",
+    "VideoDeviceInput",
+    "VideoDisplay",
+    "VideoFrame",
+    "VideoPlayer",
+    "ViewportCamera",
+    "ViewportFrame",
+    "VisualizationMode",
+    "VisualizationModeCategory",
+    "WedgePart",
+    "Weld",
+    "WeldConstraint",
+    "Wire",
+    "WireframeHandleAdornment",
+    "WorkspaceAnnotation",
+    "WorldModel",
+    "WrapDeformer",
+    "WrapLayer",
+    "WrapTarget",
+    "WrapTextureTransfer",
 ];
 
 /// Sorted static slice of the 32 client-owned local services supported by the local host.
 const LOCAL_SERVICE_CLASSES: &[&str] = &[
-    "AnimationClipProvider", "CollectionService", "ContentProvider", "ContextActionService", "CoreGui", "CorePackages",
-    "Debris", "EncodingService", "GuiService", "HttpService", "JointsService", "KeyframeSequenceProvider",
-    "Lighting", "LocalizationService", "MaterialService", "PathfindingService", "PhysicsService", "ReplicatedFirst",
-    "RunService", "ServerScriptService", "ServerStorage", "SharedTableRegistry", "SoundService", "Stats",
-    "Teams", "TestService", "TextService", "TweenService", "UserInputService", "VRService",
-    "VirtualInputManager", "VirtualUser",
+    "AnimationClipProvider",
+    "CollectionService",
+    "ContentProvider",
+    "ContextActionService",
+    "CoreGui",
+    "CorePackages",
+    "Debris",
+    "EncodingService",
+    "GuiService",
+    "HttpService",
+    "JointsService",
+    "KeyframeSequenceProvider",
+    "Lighting",
+    "LocalizationService",
+    "MaterialService",
+    "PathfindingService",
+    "PhysicsService",
+    "ReplicatedFirst",
+    "RunService",
+    "ServerScriptService",
+    "ServerStorage",
+    "SharedTableRegistry",
+    "SoundService",
+    "Stats",
+    "Teams",
+    "TestService",
+    "TextService",
+    "TweenService",
+    "UserInputService",
+    "VRService",
+    "VirtualInputManager",
+    "VirtualUser",
 ];
 
-/// Sorted static slice of all 344 `Service`-tagged classes in Roblox 0.745 `API-Dump.json`.
+/// Sorted static slice of all 363 `Service`-tagged classes in Roblox 0.751 `Full-API-Dump.json`.
 const SERVICE_CLASSES: &[&str] = &[
-    "AccountService", "AchievementService", "ActivityHistoryEventService", "AdService", "AnalyticsService", "AnimatedImageService",
-    "AnimationClipProvider", "AnimationFromVideoCreatorService", "AnimationFromVideoCreatorStudioService", "AnnotationsService", "AppAgeSignalsService", "AppLifecycleObserverService",
-    "AppRatingPromptService", "AppStorageService", "AppUpdateService", "AssetCounterService", "AssetDeliveryProxy", "AssetImportService",
-    "AssetManagerService", "AssetQualityService", "AssetService", "AudioFocusService", "AvatarChatService", "AvatarCreationService",
-    "AvatarEditorService", "AvatarImportService", "AvatarSettings", "BackendReplicatedStorage", "BackendServerScriptService", "BackendServerStorage",
-    "BadgeService", "BranchService", "BrowserService", "BugReporterService", "CSGDictionaryService", "CacheableContentProvider",
-    "CallingService", "CalloutService", "CaptureService", "ChangeHistoryService", "ChangeHistoryStreamingService", "Chat",
-    "ClientStorageService", "CloudCRUDService", "CloudClientService", "CloudExecutionService", "ClusterPacketCache", "CollaboratorsService",
-    "CollectionService", "CommerceService", "ConfigService", "ConfigureServerService", "ConnectivityService", "ContentProvider",
-    "ContextActionService", "ControllerService", "CookiesService", "CoreGui", "CoreGuiConfiguration", "CorePackages",
-    "CoreScriptDebuggingManagerHelper", "CoreScriptSyncService", "CreationDBService", "CreatorStoreService", "CrossDMScriptChangeListener", "DataStoreService",
-    "Debris", "DebugSettings", "DebuggablePluginWatcher", "DebuggerConnectionManager", "DebuggerManager", "DebuggerUIService",
-    "DeferredAssetManagerService", "DesignFoundationsService", "DeviceDisplayService", "DeviceIdService", "DraftsService", "DraggerService",
-    "EditableService", "EditorSourceService", "EncodingService", "EventIngestService", "ExampleV2Service", "ExperienceAuthService",
-    "ExperienceNotificationService", "ExperienceService", "ExperienceStateCaptureService", "ExperienceStateRecordingService", "ExplorerServiceVisibilityService", "ExternalIdentityService",
-    "FaceAnimatorService", "FacialAgeEstimationService", "FacialAnimationRecordingService", "FacialAnimationStreamingServiceV2", "FeatureMatchingService", "FeatureRestrictionManager",
-    "FileManagerService", "FileSyncReplicationService", "FlagStandService", "FlyweightService", "FriendService", "FriendsCallingService",
-    "GamePassService", "GameSettings", "GamepadService", "GenerationService", "GenericChallengeService", "Geometry",
-    "GeometryService", "GongService", "GroupService", "GuiService", "GuidRegistryService", "HSRDataContentProvider",
-    "HapticService", "HarmonyService", "HeapProfilerService", "HeatmapQueryService", "HeatmapService", "HeightmapImporterService",
-    "HiddenPlayerService", "Hopper", "HttpRbxApiService", "HttpService", "ILegacyStudioBridge", "IXPService",
-    "ImageScreenCaptureService", "IncrementalPatchBuilder", "InputReplayService", "InsertService", "InstanceExtensionsService", "InstanceFileSyncService",
-    "InstanceRegistryService", "IntegrityService", "IntentService", "InternalMessagingService", "InternalMessagingServiceVerifier", "JointsService",
-    "KeyboardService", "KeyframeSequenceProvider", "LanguageService", "LegacyStudioBridge", "Lighting", "LinkingService",
-    "LiveScriptingService", "LiveSyncService", "LocalStorageService", "LocalizationService", "LodDataService", "LogReporterService",
-    "LogService", "LoginService", "LuaSettings", "LuaWebService", "LuauExpressionService", "LuauScriptAnalyzerService",
-    "MLModelDeliveryService", "MLService", "MarketplaceService", "MatchmakingService", "MaterialGenerationService", "MaterialService",
-    "MemStorageService", "MemoryStoreService", "MeshContentProvider", "MessageBusService", "MessagingService", "MetaBreakpointManager",
-    "MicroProfilerService", "ModerationService", "MomentsService", "MouseService", "NetworkClient", "NetworkServer",
-    "NetworkSettings", "NonReplicatedCSGDictionaryService", "NotificationService", "OmniRecommendationsService", "OpenCloudService", "PackageService",
-    "PackageUIService", "Packages", "PartyEmulatorService", "PatchBundlerFileWatch", "PathfindingService", "PerformanceControlService",
-    "PermissionsService", "PhysicsService", "PhysicsSettings", "PinShortcutService", "PlaceAssetIdsService", "PlaceStatsService",
-    "PlacesService", "PlatformCloudStorageService", "PlatformFriendsService", "PlatformLibraries", "PlayerDataService", "PlayerEmulatorService",
-    "PlayerHydrationService", "PlayerViewService", "Players", "PluginConnectionService", "PluginDebugService", "PluginGuiService",
-    "PluginManagementService", "PluginPolicyService", "PointsService", "PolicyService", "PopLatencyService", "Preloaded",
-    "ProceduralBehaviorSchedulerService", "ProcessInstancePhysicsService", "ProjectService", "ProximityPromptService", "PublishService", "QueueService",
-    "RbxAnalyticsService", "RecommendationService", "ReflectionService", "RemoteCommandService", "RemoteCursorService", "RemoteDebuggerServer",
-    "RenderSettings", "ReplicatedFirst", "ReplicatedStorage", "RequestOrchestratorService", "RibbonNotificationService", "RobloxPluginGuiService",
-    "RobloxReplicatedStorage", "RobloxServerStorage", "RolloutValidationService", "RomarkRbxAnalyticsService", "RomarkService", "RtMessagingService",
-    "RunService", "RuntimeContentService", "RuntimeScriptService", "SafetyService", "SceneAnalysisService", "ScriptChangeService",
-    "ScriptCloneWatcher", "ScriptCloneWatcherHelper", "ScriptCommitService", "ScriptContext", "ScriptDebuggerService", "ScriptEditorService",
-    "ScriptProfilerService", "ScriptRegistrationService", "ScriptScannerService", "ScriptService", "Selection", "SelectionHighlightManager",
-    "SerializationService", "ServerScriptService", "ServerStorage", "ServiceVisibilityService", "SessionCheckService", "SessionService",
-    "SharedTableRegistry", "SlimAnimationReplicationService", "SlimContentProvider", "SlimDebugSettings", "SlimReplicationService", "SlimService",
-    "SmoothVoxelsUpgraderService", "SocialService", "SolidModelContentProvider", "SoundService", "SoundShimService", "SpawnerService",
-    "StartPageService", "StarterGui", "StarterPack", "StarterPlayer", "StartupMessageService", "Stats",
-    "StopWatchReporter", "Studio", "StudioAssetService", "StudioCameraService", "StudioCaptureService", "StudioData",
-    "StudioDeviceEmulatorService", "StudioDeviceSimulatorService", "StudioPublishService", "StudioScriptDebugEventListener", "StudioSdkService", "StudioService",
-    "StudioTestService", "StudioUserService", "StudioWidgetsService", "StylingService", "SystemThemeService", "TaskScheduler",
-    "TeamCreateData", "TeamCreatePublishService", "TeamCreateService", "Teams", "TelemetryService", "TeleportService",
-    "TemporaryCageMeshProvider", "TemporaryScriptService", "TestCoordinatorService", "TestService", "TextBoxService", "TextChatService",
-    "TextService", "TextureGenerationService", "ThirdPartyUserService", "TimerService", "ToastNotificationService", "TouchInputService",
-    "TraceRouteService", "TracerService", "TutorialService", "TweenService", "UGCAvatarService", "UGCValidationService",
-    "UIDragDetectorService", "UniqueIdLookupService", "UnvalidatedAssetService", "UserGameSettings", "UserInputService", "UserService",
-    "UserStorageService", "VRService", "VRStatusService", "VersionControlService", "VideoCaptureService", "VideoScreenCaptureService",
-    "VideoService", "VirtualInputManager", "VirtualUser", "VisibilityCheckDispatcher", "Visit", "VisualizationModeService",
-    "VoiceChatInternal", "VoiceChatService", "WebSocketService", "WebViewService", "WindowProtocolService", "Workspace",
-    "WrapContentProvider", "WrapDeformMeshProvider",
+    "AccountService",
+    "AchievementService",
+    "ActivityHistoryEventService",
+    "AdService",
+    "AnalyticsService",
+    "AnimatedImageService",
+    "AnimationClipProvider",
+    "AnimationFromVideoCreatorService",
+    "AnimationFromVideoCreatorStudioService",
+    "AnnotationsService",
+    "AppAgeSignalsService",
+    "AppLifecycleObserverService",
+    "AppRatingPromptService",
+    "AppStorageService",
+    "AppUpdateService",
+    "AssetCounterService",
+    "AssetDeliveryProxy",
+    "AssetImportService",
+    "AssetManagerService",
+    "AssetQualityService",
+    "AssetService",
+    "AudioFocusService",
+    "AuroraScriptService",
+    "AuroraService",
+    "AuthService",
+    "AvatarChatService",
+    "AvatarCreationService",
+    "AvatarEditorService",
+    "AvatarImportService",
+    "AvatarSettings",
+    "BackendReplicatedStorage",
+    "BackendServerScriptService",
+    "BackendServerStorage",
+    "BadgeService",
+    "BranchService",
+    "BrowserService",
+    "BugReporterService",
+    "CSGDictionaryService",
+    "CacheableContentProvider",
+    "CallingService",
+    "CalloutService",
+    "CaptureService",
+    "ChangeHistoryService",
+    "ChangeHistoryStreamingService",
+    "Chat",
+    "ClientStorageService",
+    "CloudCRUDService",
+    "CloudClientService",
+    "CloudExecutionService",
+    "ClusterPacketCache",
+    "CollaboratorsService",
+    "CollectionService",
+    "CommerceService",
+    "ComputeFunctionEditingService",
+    "ComputeFunctionService",
+    "ConfigService",
+    "ConfigureServerService",
+    "ConnectivityService",
+    "ContentProvider",
+    "ContextActionService",
+    "ControllerService",
+    "CookiesService",
+    "CoreGui",
+    "CoreGuiConfiguration",
+    "CorePackages",
+    "CoreScriptDebuggingManagerHelper",
+    "CoreScriptSyncService",
+    "CreationDBService",
+    "CreatorStoreService",
+    "CrossDMCommandService",
+    "CrossDMScriptChangeListener",
+    "DataModelChangeLogService",
+    "DataStoreService",
+    "Debris",
+    "DebugSettings",
+    "DebuggablePluginWatcher",
+    "DebuggerConnectionManager",
+    "DebuggerManager",
+    "DebuggerUIService",
+    "DeferredAssetManagerService",
+    "DesignFoundationsService",
+    "DeviceDisplayService",
+    "DeviceIdService",
+    "DraftsService",
+    "DraggerService",
+    "EditableService",
+    "EditorSourceService",
+    "EncodingService",
+    "EventIngestService",
+    "ExampleV2Service",
+    "ExperienceAuthService",
+    "ExperienceNotificationService",
+    "ExperienceService",
+    "ExperienceStateCaptureService",
+    "ExperienceStateRecordingService",
+    "ExplorerServiceVisibilityService",
+    "ExternalIdentityService",
+    "FaceAnimatorService",
+    "FacialAgeEstimationService",
+    "FacialAnimationRecordingService",
+    "FacialAnimationStreamingServiceV2",
+    "FeatureMatchingService",
+    "FeatureRestrictionManager",
+    "FileManagerService",
+    "FilePickerService",
+    "FileSyncReplicationService",
+    "FlagStandService",
+    "FlyweightService",
+    "FriendService",
+    "FriendsCallingService",
+    "GameDownloaderService",
+    "GamePassService",
+    "GameSettings",
+    "GamepadService",
+    "GenerationService",
+    "GenericChallengeService",
+    "Geometry",
+    "GeometryService",
+    "GongService",
+    "GroupService",
+    "GuiService",
+    "GuidRegistryService",
+    "HSRDataContentProvider",
+    "HapticService",
+    "HarmonyService",
+    "HeapProfilerService",
+    "HeatmapQueryService",
+    "HeatmapService",
+    "HeightmapImporterService",
+    "HiddenPlayerService",
+    "Hopper",
+    "HttpRbxApiService",
+    "HttpService",
+    "ILegacyStudioBridge",
+    "IXPService",
+    "ImageScreenCaptureService",
+    "IncrementalPatchBuilder",
+    "InputDebugService",
+    "InputReplayService",
+    "InsertService",
+    "InstanceExtensionsService",
+    "InstanceFileSyncService",
+    "InstanceRegistryService",
+    "IntegrityService",
+    "IntentService",
+    "InternalMessagingService",
+    "InternalMessagingServiceVerifier",
+    "InternalSyncService",
+    "JointsService",
+    "KeyboardService",
+    "KeyframeSequenceProvider",
+    "LanguageService",
+    "LegacyStudioBridge",
+    "Lighting",
+    "LinkedInstanceService",
+    "LinkingService",
+    "LiveScriptingService",
+    "LiveSyncService",
+    "LoadedFileService",
+    "LocalStorageService",
+    "LocalizationService",
+    "LodDataService",
+    "LogReporterService",
+    "LogService",
+    "LoginService",
+    "LuaSettings",
+    "LuaWebService",
+    "LuauExpressionService",
+    "LuauScriptAnalyzerService",
+    "MLModelDeliveryService",
+    "MLService",
+    "MarketplaceService",
+    "MatchmakingService",
+    "MaterialGenerationService",
+    "MaterialService",
+    "MemStorageService",
+    "MemoryStoreService",
+    "MeshContentProvider",
+    "MessageBusService",
+    "MessagingService",
+    "MetaBreakpointManager",
+    "MicroProfilerService",
+    "ModelInfoService",
+    "ModerationService",
+    "MomentsService",
+    "MouseService",
+    "NavigationService",
+    "NetworkClient",
+    "NetworkServer",
+    "NetworkSettings",
+    "NonReplicatedCSGDictionaryService",
+    "NotificationService",
+    "OmniRecommendationsService",
+    "OpenCloudService",
+    "PackageService",
+    "PackageUIService",
+    "Packages",
+    "PartyEmulatorService",
+    "PatchBundlerFileWatch",
+    "PathfindingService",
+    "PerformanceControlService",
+    "PermissionsService",
+    "PhysicsService",
+    "PhysicsSettings",
+    "PinShortcutService",
+    "PlaceAssetIdsService",
+    "PlaceSettings",
+    "PlaceStatsService",
+    "PlacesService",
+    "PlatformCloudStorageService",
+    "PlatformFriendsService",
+    "PlatformLibraries",
+    "PlayerDataService",
+    "PlayerEmulatorService",
+    "PlayerHydrationService",
+    "PlayerViewService",
+    "Players",
+    "PluginConnectionService",
+    "PluginDebugService",
+    "PluginGuiService",
+    "PluginManagementService",
+    "PluginPolicyService",
+    "PluginService",
+    "PointsService",
+    "PolicyService",
+    "PopLatencyService",
+    "Preloaded",
+    "ProceduralBehaviorSchedulerService",
+    "ProcessInstancePhysicsService",
+    "ProjectService",
+    "ProximityPromptService",
+    "PublishService",
+    "QueueService",
+    "RbxAnalyticsService",
+    "RecommendationService",
+    "ReflectionService",
+    "RemoteCommandService",
+    "RemoteCursorService",
+    "RemoteDebuggerServer",
+    "RenderSettings",
+    "ReplicatedFirst",
+    "ReplicatedStorage",
+    "RequestOrchestratorService",
+    "RibbonNotificationService",
+    "RobloxPluginGuiService",
+    "RobloxReplicatedStorage",
+    "RobloxServerStorage",
+    "RolloutValidationService",
+    "RomarkRbxAnalyticsService",
+    "RomarkService",
+    "RtMessagingService",
+    "RunService",
+    "RuntimeContentService",
+    "RuntimeScriptService",
+    "SafetyService",
+    "SceneAnalysisService",
+    "ScriptChangeService",
+    "ScriptCloneWatcher",
+    "ScriptCloneWatcherHelper",
+    "ScriptCommitService",
+    "ScriptContext",
+    "ScriptDebuggerService",
+    "ScriptDiagnosticsService",
+    "ScriptEditorService",
+    "ScriptProfilerService",
+    "ScriptRegistrationService",
+    "ScriptScannerService",
+    "ScriptService",
+    "Selection",
+    "SelectionHighlightManager",
+    "SerializationService",
+    "ServerScriptService",
+    "ServerStorage",
+    "ServiceVisibilityService",
+    "SessionCheckService",
+    "SessionService",
+    "SessionStorage",
+    "SharedTableRegistry",
+    "SlimAnimationReplicationService",
+    "SlimContentProvider",
+    "SlimDebugSettings",
+    "SlimReplicationService",
+    "SlimService",
+    "SmoothVoxelsUpgraderService",
+    "SocialService",
+    "SolidModelContentProvider",
+    "SoundService",
+    "SoundShimService",
+    "SpawnerService",
+    "StartPageService",
+    "StarterGui",
+    "StarterPack",
+    "StarterPlayer",
+    "StartupMessageService",
+    "Stats",
+    "StopWatchReporter",
+    "Studio",
+    "StudioAssetService",
+    "StudioCameraService",
+    "StudioCaptureService",
+    "StudioData",
+    "StudioDeviceEmulatorService",
+    "StudioDeviceSimulatorService",
+    "StudioPublishService",
+    "StudioScriptDebugEventListener",
+    "StudioSdkService",
+    "StudioService",
+    "StudioTestService",
+    "StudioUserService",
+    "StudioWidgetsService",
+    "StylingService",
+    "SystemThemeService",
+    "TaskScheduler",
+    "TeamCreateData",
+    "TeamCreatePublishService",
+    "TeamCreateService",
+    "Teams",
+    "TelemetryService",
+    "TeleportService",
+    "TemporaryCageMeshProvider",
+    "TemporaryScriptService",
+    "TestCoordinatorService",
+    "TestService",
+    "TextBoxService",
+    "TextChatService",
+    "TextService",
+    "TextureGenerationService",
+    "ThirdPartyUserService",
+    "TimerService",
+    "ToastNotificationService",
+    "TouchInputService",
+    "TraceRouteService",
+    "TracerService",
+    "TutorialService",
+    "TweenService",
+    "UGCAvatarService",
+    "UGCValidationService",
+    "UIDragDetectorService",
+    "UniqueIdLookupService",
+    "UnvalidatedAssetService",
+    "UserGameSettings",
+    "UserInputService",
+    "UserService",
+    "UserStorageService",
+    "VRService",
+    "VRStatusService",
+    "VersionControlService",
+    "VideoCaptureService",
+    "VideoScreenCaptureService",
+    "VideoService",
+    "VirtualFileSystem",
+    "VirtualInputManager",
+    "VirtualUser",
+    "VisibilityCheckDispatcher",
+    "Visit",
+    "VisualizationModeService",
+    "VoiceChatInternal",
+    "VoiceChatService",
+    "WebSocketService",
+    "WebViewService",
+    "WindowProtocolService",
+    "Workspace",
+    "WrapContentProvider",
 ];
 
 #[derive(Deserialize)]
@@ -181,7 +832,7 @@ struct StaticClassTable {
     sorted_classes: Box<[&'static str]>,
     id_by_name: HashMap<&'static str, u16>,
     parent_index: Box<[u16]>,
-    in_raw_745_graph: Box<[bool]>,
+    in_raw_751_graph: Box<[bool]>,
     ancestry_chains: Box<[Box<[&'static str]>]>,
 }
 
@@ -189,7 +840,7 @@ impl StaticClassTable {
     fn build() -> Self {
         let parsed: BorrowedClassParentsFile<'static> =
             serde_json::from_str(PINNED_CLASS_PARENTS_JSON)
-                .expect("pinned runtime/class-parents-745.json must parse");
+                .expect("pinned runtime/class-parents-751.json must parse");
 
         let mut raw_edges: HashMap<&'static str, &'static str> =
             HashMap::with_capacity(parsed.parents.len());
@@ -227,10 +878,10 @@ impl StaticClassTable {
         id_by_name.shrink_to_fit();
 
         let mut parent_index = vec![NO_PARENT; sorted.len()];
-        let mut in_raw_745_graph = vec![false; sorted.len()];
+        let mut in_raw_751_graph = vec![false; sorted.len()];
         for (idx, &name) in sorted.iter().enumerate() {
             if raw_edges.contains_key(name) {
-                in_raw_745_graph[idx] = true;
+                in_raw_751_graph[idx] = true;
             }
             if let Some(&parent_name) = extended_edges.get(name) {
                 parent_index[idx] = id_by_name[parent_name];
@@ -257,22 +908,22 @@ impl StaticClassTable {
             sorted_classes: sorted.into_boxed_slice(),
             id_by_name,
             parent_index: parent_index.into_boxed_slice(),
-            in_raw_745_graph: in_raw_745_graph.into_boxed_slice(),
+            in_raw_751_graph: in_raw_751_graph.into_boxed_slice(),
             ancestry_chains: ancestry_chains.into_boxed_slice(),
         }
     }
 
     /// Exact zero-alloc `O(1)` equivalent of `AncestryIndex::is_a` for the pinned
-    /// `runtime/class-parents-745.json` graph.
+    /// `runtime/class-parents-751.json` graph.
     #[inline]
-    fn raw_745_is_a(&self, actual: &str, requested: &str) -> bool {
+    fn raw_751_is_a(&self, actual: &str, requested: &str) -> bool {
         if actual == requested || requested == "Instance" || requested == "Object" {
             return true;
         }
         let Some(&actual_id) = self.id_by_name.get(actual) else {
             return false;
         };
-        if !self.in_raw_745_graph[actual_id as usize] {
+        if !self.in_raw_751_graph[actual_id as usize] {
             return false;
         }
         let Some(&requested_id) = self.id_by_name.get(requested) else {
@@ -283,11 +934,11 @@ impl StaticClassTable {
             if cur == requested_id {
                 return true;
             }
-            // In `class-parents-745.json`, all intermediate parents are either keys in
+            // In `class-parents-751.json`, all intermediate parents are either keys in
             // `raw_edges` or terminal `"Object"` (`parent_index == NO_PARENT`).
             let prev = cur;
             cur = self.parent_index[cur as usize];
-            if !self.in_raw_745_graph[prev as usize] {
+            if !self.in_raw_751_graph[prev as usize] {
                 break;
             }
         }
@@ -325,13 +976,13 @@ fn static_class_table() -> &'static StaticClassTable {
     STATIC_CLASS_TABLE.get_or_init(StaticClassTable::build)
 }
 
-/// Sorted `&'static [&'static str]` slice of all creatable 0.745 classes.
+/// Sorted `&'static [&'static str]` slice of all creatable 0.751 classes.
 #[inline]
 pub fn creatable_classes() -> &'static [&'static str] {
     CREATABLE_CLASSES
 }
 
-/// Returns `true` in `O(log N)` with `0` heap allocations if `class` is creatable in 0.745.
+/// Returns `true` in `O(log N)` with `0` heap allocations if `class` is creatable in 0.751.
 #[inline]
 pub fn is_creatable_class(class: &str) -> bool {
     CREATABLE_CLASSES.binary_search(&class).is_ok()
@@ -349,25 +1000,25 @@ pub fn is_local_service_class(class: &str) -> bool {
     LOCAL_SERVICE_CLASSES.binary_search(&class).is_ok()
 }
 
-/// Sorted `&'static [&'static str]` slice of all `Service`-tagged 0.745 classes.
+/// Sorted `&'static [&'static str]` slice of all `Service`-tagged 0.751 classes.
 #[inline]
 pub fn service_classes() -> &'static [&'static str] {
     SERVICE_CLASSES
 }
 
-/// Returns `true` in `O(log N)` with `0` heap allocations if `class` is a 0.745 engine service.
+/// Returns `true` in `O(log N)` with `0` heap allocations if `class` is a 0.751 engine service.
 #[inline]
 pub fn is_service_class(class: &str) -> bool {
     SERVICE_CLASSES.binary_search(&class).is_ok()
 }
 
-/// Sorted `&'static [&'static str]` slice of all known classes in the pinned 0.745 hierarchy.
+/// Sorted `&'static [&'static str]` slice of all known classes in the pinned 0.751 hierarchy.
 #[inline]
 pub fn known_classes() -> &'static [&'static str] {
     &static_class_table().sorted_classes
 }
 
-/// Returns `true` in `O(1)` with `0` heap allocations if `class` is in the pinned 0.745 hierarchy.
+/// Returns `true` in `O(1)` with `0` heap allocations if `class` is in the pinned 0.751 hierarchy.
 #[inline]
 pub fn is_known_class(class: &str) -> bool {
     static_class_table().id_by_name.contains_key(class)
@@ -391,7 +1042,7 @@ pub fn class_ancestry(class: &str) -> Option<&'static [&'static str]> {
     Some(&table.ancestry_chains[id as usize])
 }
 
-/// Lock-free `O(1)` `IsA` query against the pinned 0.745 class hierarchy (`0` heap allocations).
+/// Lock-free `O(1)` `IsA` query against the pinned 0.751 class hierarchy (`0` heap allocations).
 #[inline]
 pub fn static_class_is_a(actual: &str, requested: &str) -> bool {
     static_class_table().static_is_a(actual, requested)
@@ -402,7 +1053,7 @@ struct AncestryIndex {
     // string elements, matching runtime/world_bindings.cpp::class_is_a.
     parents: HashMap<String, Vec<String>>,
     cache: Mutex<ClosureCache>,
-    is_pinned_745: bool,
+    is_pinned_751: bool,
 }
 
 struct RegistryEntry {
@@ -430,7 +1081,7 @@ fn pinned_ancestry_index() -> &'static Arc<AncestryIndex> {
         Arc::new(AncestryIndex {
             parents,
             cache: Mutex::new(ClosureCache::default()),
-            is_pinned_745: true,
+            is_pinned_751: true,
         })
     })
 }
@@ -471,15 +1122,15 @@ impl AncestryIndex {
         Ok(Self {
             parents,
             cache: Mutex::new(ClosureCache::default()),
-            is_pinned_745: false,
+            is_pinned_751: false,
         })
     }
 
     fn is_a(&self, actual: &str, requested: &str) -> Result<bool, ()> {
         validate_name(actual)?;
         validate_name(requested)?;
-        if self.is_pinned_745 {
-            return Ok(static_class_table().raw_745_is_a(actual, requested));
+        if self.is_pinned_751 {
+            return Ok(static_class_table().raw_751_is_a(actual, requested));
         }
         // Keep the exact fast-path semantics of the C++ helper.
         if actual == requested || requested == "Instance" || requested == "Object" {
@@ -892,7 +1543,7 @@ mod tests {
         let graph = AncestryIndex {
             parents,
             cache: Mutex::new(ClosureCache::default()),
-            is_pinned_745: false,
+            is_pinned_751: false,
         };
 
         assert!(!graph.is_a(&names[0], "NotPresent").unwrap());
@@ -954,7 +1605,7 @@ mod tests {
     }
 
     #[test]
-    fn static_slices_are_sorted_unique_and_match_pinned_745_catalogs() {
+    fn static_slices_are_sorted_unique_and_match_pinned_751_catalogs() {
         for slice in [
             creatable_classes(),
             local_service_classes(),
@@ -984,37 +1635,67 @@ mod tests {
         assert!(is_service_class("Players"));
         assert!(is_service_class("RunService"));
 
-        let constructors: Value = serde_json::from_str(include_str!(
-            "../../runtime/class-constructors-745.json"
+        let dump: Value = serde_json::from_str(include_str!(
+            "../../vendor/roblox-player-scripts-751/Full-API-Dump.json"
         ))
-        .expect("pinned class-constructors-745.json");
-        let classes = constructors["classes"].as_object().unwrap();
+        .expect("pinned Full-API-Dump.json");
+        let classes = dump["Classes"].as_array().unwrap();
         let mut expected_creatable: Vec<&str> = classes
             .iter()
-            .filter_map(|(name, desc)| {
-                (desc.get("creatable").and_then(Value::as_bool) == Some(true))
-                    .then_some(name.as_str())
+            .filter_map(|class| {
+                let tags = class["Tags"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+                (!tags
+                    .iter()
+                    .any(|tag| tag == "Service" || tag == "NotCreatable"))
+                .then_some(class["Name"].as_str().unwrap())
             })
             .collect();
         expected_creatable.sort_unstable();
         assert_eq!(creatable_classes(), expected_creatable.as_slice());
-        for (name, desc) in classes {
-            let expected = desc.get("creatable").and_then(Value::as_bool) == Some(true);
-            assert_eq!(is_creatable_class(name), expected, "creatable mismatch: {name}");
+        let mut expected_services: Vec<&str> = classes
+            .iter()
+            .filter_map(|class| {
+                class["Tags"]
+                    .as_array()
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[])
+                    .iter()
+                    .any(|tag| tag == "Service")
+                    .then_some(class["Name"].as_str().unwrap())
+            })
+            .collect();
+        expected_services.sort_unstable();
+        assert_eq!(service_classes(), expected_services.as_slice());
+        for class in classes {
+            let name = class["Name"].as_str().unwrap();
+            let tags = class["Tags"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+            let creatable = !tags
+                .iter()
+                .any(|tag| tag == "Service" || tag == "NotCreatable");
+            assert_eq!(
+                is_creatable_class(name),
+                creatable,
+                "creatable mismatch: {name}"
+            );
+            assert_eq!(
+                is_service_class(name),
+                tags.iter().any(|tag| tag == "Service"),
+                "service mismatch: {name}"
+            );
         }
         assert!(!is_creatable_class("DataModel"));
         assert!(!is_creatable_class("NotARealClass"));
     }
 
     #[test]
-    fn pinned_745_fast_path_matches_uncached_ancestry_for_all_class_pairs() {
+    fn pinned_751_fast_path_matches_uncached_ancestry_for_all_class_pairs() {
         let parents_value = crate::runtime_sources::pinned_class_parents_value();
         let json_bytes = serde_json::to_vec(parents_value).unwrap();
         let uncached = AncestryIndex::from_json(&json_bytes).expect("valid 745 json");
-        assert!(!uncached.is_pinned_745);
+        assert!(!uncached.is_pinned_751);
 
         let pinned = pinned_ancestry_index();
-        assert!(pinned.is_pinned_745);
+        assert!(pinned.is_pinned_751);
 
         let mut probe_names: Vec<&str> = known_classes().to_vec();
         probe_names.extend(["UnknownClass", "CustomWidget", ""]);

@@ -15,7 +15,7 @@ use serde_json::{json, Value as Json};
 use std::{
     cell::RefCell,
     cmp::Ordering,
-    collections::{BTreeSet, BinaryHeap, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet},
     rc::{Rc, Weak},
 };
 
@@ -75,7 +75,7 @@ impl PathStatusKind {
 }
 
 #[derive(Clone, Debug)]
-struct AgentParameters {
+pub(crate) struct AgentParameters {
     radius: f64,
     height: f64,
     can_jump: bool,
@@ -2312,6 +2312,57 @@ fn check_climb_step(
     truss_bounds.low[1] <= p1[1] + 2.0 && truss_bounds.high[1] >= p2[1] - 1.5
 }
 
+#[derive(Clone)]
+pub(crate) struct NavigationWaypoint {
+    pub position: [f64; 3],
+    pub action: String,
+    pub label: String,
+}
+
+pub(crate) fn navigation_parameters(options: Option<Value>) -> mlua::Result<AgentParameters> {
+    parse_agent_parameters(options)
+}
+
+pub(crate) fn navigation_costs(params: &mut AgentParameters, costs: BTreeMap<String, f64>) {
+    params.costs = costs.into_iter().collect();
+}
+
+pub(crate) fn navigation_allowed(params: &mut AgentParameters, allowed: &BTreeSet<String>) {
+    params.can_jump = allowed.contains("Jump");
+    params.can_climb = allowed.contains("Climb");
+}
+
+pub(crate) fn navigation_compute(
+    ctx: &WorldRef,
+    params: &AgentParameters,
+    start: [f64; 3],
+    finish: [f64; 3],
+) -> (String, Vec<NavigationWaypoint>) {
+    let (status, waypoints) = run_compute(ctx, params, start, finish, MAX_SEARCH_DISTANCE, true);
+    let waypoints = waypoints
+        .into_iter()
+        .map(|waypoint| NavigationWaypoint {
+            position: waypoint.position,
+            action: if waypoint.action == ACTION_JUMP { "Jump" } else { "Walk" }.into(),
+            label: String::from_utf8_lossy(&waypoint.label).into_owned(),
+        })
+        .collect();
+    (status.as_str().into(), waypoints)
+}
+
+pub(crate) fn navigation_project(
+    ctx: &WorldRef,
+    params: &AgentParameters,
+    position: [f64; 3],
+) -> Option<[f64; 3]> {
+    let bounds = Bounds {
+        low: [position[0] - 64.0, position[1] - 64.0, position[2] - 64.0],
+        high: [position[0] + 64.0, position[1] + 64.0, position[2] + 64.0],
+    };
+    let nav = NavWorld::build(ctx, params, bounds)?;
+    nav.snap_endpoint(position, params).ok().map(|(position, _, _)| position)
+}
+
 fn run_compute(
     ctx: &WorldRef,
     params: &AgentParameters,
@@ -3281,6 +3332,47 @@ fn path_signal_getter(
     signals::signal(lua, ctx, id, key).map(Some)
 }
 
+fn navigation_project_method(
+    lua: &Lua,
+    ctx: &WorldRef,
+    _: &str,
+    args: MultiValue,
+) -> mlua::Result<MultiValue> {
+    let position = read_vec3(args.front().unwrap_or(&Value::Nil), "position")?;
+    let params = navigation_parameters(args.get(1).cloned())?;
+    let Some(position) = navigation_project(ctx, &params, position) else {
+        return Ok(MultiValue::from_vec(vec![Value::Nil]));
+    };
+    Ok(MultiValue::from_vec(vec![super::values::from_json(
+        lua,
+        &json!({"$vector3":position}),
+    )?]))
+}
+
+fn navigation_find_path_method(
+    lua: &Lua,
+    ctx: &WorldRef,
+    _: &str,
+    args: MultiValue,
+) -> mlua::Result<MultiValue> {
+    let start = read_vec3(args.front().unwrap_or(&Value::Nil), "start")?;
+    let finish = read_vec3(args.get(1).unwrap_or(&Value::Nil), "destination")?;
+    let params = navigation_parameters(args.get(2).cloned())?;
+    let (status, computed) = navigation_compute(ctx, &params, start, finish);
+    let waypoints = lua.create_table_with_capacity(computed.len(), 0)?;
+    for (index, waypoint) in computed.into_iter().enumerate() {
+        let row = lua.create_table()?;
+        row.set("position", super::values::from_json(lua, &json!({"$vector3":waypoint.position}))?)?;
+        row.set("action", Value::UserData(enums::enum_item(lua, "PathWaypointAction", &waypoint.action)?))?;
+        row.set("label", waypoint.label)?;
+        waypoints.set(index + 1, row)?;
+    }
+    let result = lua.create_table()?;
+    result.set("status", Value::UserData(enums::enum_item(lua, "PathStatus", &status)?))?;
+    result.set("waypoints", waypoints)?;
+    Ok(MultiValue::from_vec(vec![Value::Table(result)]))
+}
+
 pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
     let _ = registry(lua)?;
 
@@ -3292,6 +3384,10 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
     ] {
         world::register_method(ctx, "PathfindingService", name, method);
     }
+
+    world::register_method(ctx, "NavigationService", "FindPathAsync", navigation_find_path_method);
+    world::register_method(ctx, "NavigationService", "ProjectToNavMesh", navigation_project_method);
+    world::register_method(ctx, "NavigationService", "SnapToNavMesh", navigation_project_method);
 
     for (name, method) in [
         ("ComputeAsync", path_compute_async as world::Method),

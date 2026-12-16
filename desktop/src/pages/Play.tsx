@@ -64,7 +64,7 @@ export function Play() {
   const [jobId, setJobId] = useState("");
   const [opts, setOpts] = useState(() => ({
     lightweight: l?.lightweight ?? false, physics: l?.physics ?? true, auto_rejoin: l?.auto_rejoin ?? true, endless: l?.endless ?? true,
-    lua_memory_mib: l?.lua_memory_mib ?? 64, minutes: l?.minutes ?? 60, stagger: l?.stagger_seconds ?? 6,
+    lua_memory_mib: l?.lua_memory_mib ?? 512, minutes: l?.minutes ?? 60, stagger: l?.stagger_seconds ?? 6,
   }));
   const [sandboxes, setSandboxes] = useState(1);
   const input = useRef<HTMLInputElement>(null);

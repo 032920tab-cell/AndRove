@@ -88,7 +88,10 @@ impl SessionUi {
                 self.runtime.call(command)
             }
             UiOperation::Render => {
-                let result = self
+                if let Some(metrics) = payload.get("metrics") {
+                    self.runtime.observe_render_metrics(metrics)?;
+                }
+                let mut result = self
                     .runtime
                     .render(payload.get("after").and_then(Value::as_u64))?;
                 if let (Some(assets), Some(frame)) =
@@ -96,8 +99,13 @@ impl SessionUi {
                 {
                     assets.observe(frame).map_err(|e| e.to_string())?;
                 }
+                let requests = self.runtime.take_screenshot_requests()?;
+                if !requests.is_empty() {
+                    result["screenshotRequests"] = Value::Array(requests);
+                }
                 Ok(result)
             }
+            UiOperation::Screenshot => self.runtime.complete_screenshot(&payload),
             UiOperation::Gui => self
                 .runtime
                 .call(json!({"op":"gui_action","action":payload,"timeout_ms":20})),
@@ -131,6 +139,11 @@ impl SessionUi {
                 Err("Typed chat requires a server connection; this session is local".into())
             }
             UiOperation::RenderAsset => {
+                #[cfg(feature = "rust-host")]
+                if crate::rust_host::client_0751::preview_asset_token(payload.get("reference")).is_some() {
+                    return self.runtime.preview_asset(&payload)?
+                        .ok_or("Preview mesh is not ready".into());
+                }
                 let store = self
                     .assets
                     .as_mut()
@@ -186,6 +199,7 @@ impl SessionUi {
             "events" => self.dispatch(UiOperation::Events, command),
             "execute" => self.dispatch(UiOperation::Execute, command),
             "render" => self.dispatch(UiOperation::Render, command),
+            "capture" => self.dispatch(UiOperation::Screenshot, command),
             "gui_action" => self.dispatch(
                 UiOperation::Gui,
                 command

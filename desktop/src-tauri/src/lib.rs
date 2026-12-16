@@ -853,6 +853,13 @@ async fn ui_render(state: State<'_, AppState>, instance: u32, after: Option<u64>
     manager.ui_request(instance, instances::UiRequest::Render { after, parts: parts.unwrap_or(false) }).await
 }
 
+/// Complete a requested screenshot with the renderer's PNG bytes or failure.
+#[tauri::command]
+async fn ui_capture(state: State<'_, AppState>, instance: u32, capture: Value) -> Res<Value> {
+    let manager = state.manager.clone();
+    manager.ui_request(instance, instances::UiRequest::Capture(capture)).await
+}
+
 /// A click, pointer, text or wheel action on one of the frame's GUI objects.
 #[tauri::command]
 async fn ui_gui(state: State<'_, AppState>, instance: u32, action: Value) -> Res<Value> {
@@ -1104,7 +1111,7 @@ pub fn run() {
             if std::env::var_os("ROVE_DATA_ROOT").is_none() {
                 if let Ok(resources) = app.path().resource_dir() {
                     let data = resources.join("data");
-                    if data.join("vendor/roblox-player-scripts-745").is_dir() {
+                    if data.join("vendor/roblox-player-scripts-751").is_dir() {
                         std::env::set_var("ROVE_DATA_ROOT", data);
                     }
                 }
@@ -1201,6 +1208,7 @@ pub fn run() {
             logs_around,
             execute,
             ui_render,
+            ui_capture,
             ui_gui,
             ui_asset,
             ui_display,

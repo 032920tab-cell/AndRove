@@ -8,7 +8,7 @@ fetches each listed file from the public MaximumADHD/Roblox-Client-Tracker
 repository at the commit the manifest pins, checks its size, SHA-256 and git
 blob hash, and writes it where Rove looks for it:
 
-    CONTENT_DIR/<set folder>/<path>     e.g. core-scripts/0.745.0.7451137/Modules/Common/CommonUtil.lua
+    CONTENT_DIR/<set folder>/<path>     e.g. core-scripts/0.751.0.7511587/Modules/Common/CommonUtil.lua
 
 usage: fetch-roblox-content.py [--optional] [--set NAME]... [--check] [CONTENT_DIR]
 

@@ -9,7 +9,7 @@ the original notices stay with the files:
 - `vendor/lz4`: lz4 sources, licence and provenance.
 - `vendor/wtransport` and `vendor/wtransport-proto`: transport dependencies, with their upstream licences.
 - `runtime/vendor`: nlohmann json and the archived core-scripts fixture, with their licences and provenance.
-- `vendor/roblox-player-scripts-745`: pinned client-tracker sources and bytecode fixtures. `provenance.json` records where each source came from; `bytecode-v6-manifest.json` records the compiled fixtures.
+- `vendor/roblox-player-scripts-751`: pinned client-tracker sources and bytecode fixtures. `provenance.json` records where each source came from; `bytecode-v6-manifest.json` records the compiled fixtures.
 - `ui/assets`: asset origins are recorded in `provenance.json`. the viewer bundles retain their dependency notices.
 - `tests/fixtures/fonts`: noto sans and noto naskh arabic test fonts, sil open font license 1.1. `OFL.txt` and `README.md` contain the license, source paths and file hashes. the fixture alias is only for tests; these are not roblox fonts.
 

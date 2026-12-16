@@ -87,7 +87,7 @@ export class SoftwareWorldRenderer {
     constructor({canvas=document.createElement('canvas')}={}) {
         this.domElement=canvas;this.context=canvas.getContext('2d',{alpha:false});
         if(!this.context)throw new Error('Neither WebGL 2 nor Canvas 2D is available');
-        this.roveBackend='software';this.width=0;this.height=0;this.disposed=false;this.loop=null;this.animation=null;
+        this.roveBackend='software';this.width=0;this.height=0;this.disposed=false;this.loop=null;this.animation=null;this.info={render:{calls:0,triangles:0}};
         this.instance=new Matrix4();this.model=new Matrix4();this.mvp=new Matrix4();this.viewProjection=new Matrix4();
         this.normal=new Matrix3();this.color=new Color();this.direction=new Vector3();
         this.light=new Vector3(.3,.8,.45).normalize();
@@ -115,6 +115,7 @@ export class SoftwareWorldRenderer {
     }
     render(scene,camera) {
         if(this.disposed||!this.pixels)return;
+        this.info.render.calls=0;this.info.render.triangles=0;
         const bg=scene.background;
         this.pixels.fill(bg?.isColor?packedColor(channel(bg.r),channel(bg.g),channel(bg.b)):packedColor(168,198,220));this.depth.fill(Infinity);
         if(scene.userData.sky){const {top,horizon}=scene.userData.sky;
@@ -134,6 +135,7 @@ export class SoftwareWorldRenderer {
                 samplingMap={image:samplingMap.image,flipY:samplingMap.flipY,repeat:{x,y},offset:{x:u,y:v},wrapS:material.userData.repeatTexture?1000:samplingMap.wrapS,wrapT:material.userData.repeatTexture?1000:samplingMap.wrapT};}
             const count=object.isInstancedMesh?object.count:1;
             for(let instance=0;instance<count;instance++) {
+                this.info.render.calls++;
                 if(object.isInstancedMesh){object.getMatrixAt(instance,this.instance);this.model.multiplyMatrices(object.matrixWorld,this.instance);}else this.model.copy(object.matrixWorld);
                 this.mvp.multiplyMatrices(this.viewProjection,this.model);this.normal.getNormalMatrix(this.model);
                 if(object.isInstancedMesh&&object.instanceColor)object.getColorAt(instance,this.color);else this.color.copy(material?.color||new Color(.64,.64,.64));
@@ -157,6 +159,7 @@ export class SoftwareWorldRenderer {
                     const color=[channel(this.color.r*light[0]),channel(this.color.g*light[1]),channel(this.color.b*light[2])];
                     const appearance=material.userData?.surfaceAppearance,surface=appearance?{tint:appearance.tint.toArray(),overlay:appearance.overlay,light}:null;
                     const projected=clipped.map(v=>[(v[0]/v[3]*.5+.5)*this.width,(-v[1]/v[3]*.5+.5)*this.height,v[2]/v[3],1/v[3],v[4]/v[3],v[5]/v[3]]);
+                    this.info.render.triangles+=projected.length-2;
                     for(let triangle=1;triangle+1<projected.length;triangle++)rasterTriangle([projected[0],projected[triangle],projected[triangle+1]],this.width,this.height,this.pixels,this.depth,color,material?.opacity??1,samplingMap,surface);
                 }
             }

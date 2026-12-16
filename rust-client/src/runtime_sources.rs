@@ -25,7 +25,7 @@ const MAX_BUILTIN_ENTRIES: usize = 256;
 const MAX_BUILTIN_BYTES: usize = 2 * 1024 * 1024;
 const BYTECODE_PROVENANCE: &str = "pinned_builtin_luau_0_705";
 const BYTECODE_COMMIT: &str = "93c83a46d7c6c1b040e58e82ef167340a7db1aef";
-const PINNED_CLASS_PARENTS_JSON: &str = include_str!("../../runtime/class-parents-745.json");
+const PINNED_CLASS_PARENTS_JSON: &str = include_str!("../../runtime/class-parents-751.json");
 
 static PINNED_CLASS_PARENTS_MAP: OnceLock<Arc<HashMap<String, String>>> = OnceLock::new();
 static PINNED_CLASS_PARENTS_VALUE: OnceLock<Arc<Value>> = OnceLock::new();
@@ -80,13 +80,16 @@ pub fn data_root() -> &'static Path {
     static ROOT: OnceLock<PathBuf> = OnceLock::new();
     ROOT.get_or_init(|| {
         if let Some(root) = std::env::var_os("ROVE_DATA_ROOT").map(PathBuf::from) {
-            if root.join("vendor/roblox-player-scripts-745").is_dir() {
+            if root.join("vendor/roblox-player-scripts-751").is_dir() {
                 return root;
             }
         }
         // A downloaded command-line build: `data/` beside the executable.
-        if let Some(root) = std::env::current_exe().ok().and_then(|exe| Some(exe.parent()?.join("data"))) {
-            if root.join("vendor/roblox-player-scripts-745").is_dir() {
+        if let Some(root) = std::env::current_exe()
+            .ok()
+            .and_then(|exe| Some(exe.parent()?.join("data")))
+        {
+            if root.join("vendor/roblox-player-scripts-751").is_dir() {
                 return root;
             }
         }
@@ -144,30 +147,30 @@ fn parse_class_parents_map(bytes: &[u8]) -> Result<HashMap<String, String>> {
     Ok(filtered)
 }
 
-/// Borrow the immutable pinned `runtime/class-parents-745.json` map with zero disk I/O
+/// Borrow the immutable pinned `runtime/class-parents-751.json` map with zero disk I/O
 /// or per-call allocations after one-time initialization.
 pub fn pinned_class_parents_map() -> &'static HashMap<String, String> {
     PINNED_CLASS_PARENTS_MAP
         .get_or_init(|| {
             Arc::new(
                 parse_class_parents_map(PINNED_CLASS_PARENTS_JSON.as_bytes())
-                    .expect("pinned runtime/class-parents-745.json must be valid"),
+                    .expect("pinned runtime/class-parents-751.json must be valid"),
             )
         })
         .as_ref()
 }
 
-/// Return a cheap `Arc` handle to the cached pinned `class-parents-745` map.
+/// Return a cheap `Arc` handle to the cached pinned `class-parents-751` map.
 pub fn pinned_class_parents_arc() -> Arc<HashMap<String, String>> {
     Arc::clone(PINNED_CLASS_PARENTS_MAP.get_or_init(|| {
         Arc::new(
             parse_class_parents_map(PINNED_CLASS_PARENTS_JSON.as_bytes())
-                .expect("pinned runtime/class-parents-745.json must be valid"),
+                .expect("pinned runtime/class-parents-751.json must be valid"),
         )
     }))
 }
 
-/// Borrow the immutable pinned `runtime/class-parents-745.json` JSON object value.
+/// Borrow the immutable pinned `runtime/class-parents-751.json` JSON object value.
 pub fn pinned_class_parents_value() -> &'static Value {
     PINNED_CLASS_PARENTS_VALUE
         .get_or_init(|| {
@@ -181,7 +184,7 @@ pub fn pinned_class_parents_value() -> &'static Value {
         .as_ref()
 }
 
-/// Return a cheap `Arc` handle to the cached pinned `class-parents-745` JSON object value.
+/// Return a cheap `Arc` handle to the cached pinned `class-parents-751` JSON object value.
 pub fn pinned_class_parents_value_arc() -> Arc<Value> {
     let _ = pinned_class_parents_value();
     Arc::clone(
@@ -337,7 +340,7 @@ pub fn load_class_parents(repo_root: &Path) -> Result<Value> {
 }
 
 fn load_class_parents_from_disk(repo_root: &Path) -> Result<Value> {
-    let path = repo_root.join("runtime/class-parents-745.json");
+    let path = repo_root.join("runtime/class-parents-751.json");
     let root: Value = read_json(&path)?;
     let parents = root
         .get("parents")
@@ -380,7 +383,10 @@ pub fn validate_catalog(value: &Value) -> Result<Value> {
             }
         }
         // Admitted bytecode is stored as raw bytes, so its hex text counts half.
-        let hex = entry.get("bytecode_hex").and_then(Value::as_str).map_or(0, str::len);
+        let hex = entry
+            .get("bytecode_hex")
+            .and_then(Value::as_str)
+            .map_or(0, str::len);
         bytes = bytes.saturating_add(json_encoded_len(entry)?.saturating_sub(hex / 2));
         if bytes > MAX_CATALOG_BYTES {
             return invalid("script catalog exceeds 16 MiB");
@@ -499,7 +505,11 @@ pub fn builtin_player_scripts_match(repo_root: &Path, value: &Value) -> Result<b
 
 /// True when `item` is one entry of the pinned builtin bundle (no clone).
 pub fn builtin_player_script_contains(repo_root: &Path, item: &Value) -> Result<bool> {
-    let contains = |bundle: &Value| bundle.as_array().is_some_and(|entries| entries.iter().any(|e| e == item));
+    let contains = |bundle: &Value| {
+        bundle
+            .as_array()
+            .is_some_and(|entries| entries.iter().any(|e| e == item))
+    };
     if is_pinned_repo_root(repo_root) {
         return Ok(contains(pinned_builtin_player_scripts()?));
     }
@@ -514,7 +524,7 @@ pub fn load_builtin_player_scripts(repo_root: &Path) -> Result<Value> {
 }
 
 fn load_builtin_player_scripts_from_disk(repo_root: &Path) -> Result<Value> {
-    let bundle = repo_root.join("vendor/roblox-player-scripts-745");
+    let bundle = repo_root.join("vendor/roblox-player-scripts-751");
     let canonical_bundle = bundle.canonicalize()?;
     let provenance: Value = read_json(&bundle.join("provenance.json"))?;
     let bytecode_manifest: Value = read_json(&bundle.join("bytecode-v6-manifest.json"))?;
@@ -877,7 +887,10 @@ mod tests {
             cached_builtins,
             pinned_builtin_player_scripts().unwrap()
         ));
-        assert_eq!(&load_builtin_player_scripts(&repo).unwrap(), cached_builtins);
+        assert_eq!(
+            &load_builtin_player_scripts(&repo).unwrap(),
+            cached_builtins
+        );
 
         let missing = repo.join("__nonexistent_rove_repo_root__");
         assert!(load_class_parents(&missing).is_err());

@@ -809,6 +809,34 @@ pub(crate) fn callback_now_from(
     Ok(())
 }
 
+pub(crate) fn callback_with_timeout(
+    lua: &Lua,
+    function: Function,
+    args: MultiValue,
+    timeout: Duration,
+) -> Result<TaskOutcome> {
+    let timeout = timeout.clamp(Duration::from_millis(1), Duration::from_secs(60));
+    let policy = TaskPolicy::new(Duration::from_millis(5).min(timeout), timeout, true)?;
+    let thread = enqueue_with_policy(lua, function, args, policy)?;
+    let scheduler = lua
+        .app_data_ref::<SchedulerRef>()
+        .ok_or_else(|| mlua::Error::RuntimeError("scheduler is not installed".into()))?
+        .clone();
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(outcome) = take_outcome(&scheduler, &thread) {
+            return Ok(outcome);
+        }
+        if Instant::now() >= deadline {
+            let close: Function = lua.globals().get::<Table>("coroutine")?.get("close")?;
+            close.call::<()>(thread.clone())?;
+            return Ok(TaskOutcome::TimedOut("test callback timed out".into()));
+        }
+        let _ = step(lua, &scheduler, Instant::now(), Duration::from_millis(5).min(timeout));
+        std::thread::yield_now();
+    }
+}
+
 /// Run a just-enqueued thread now, up to its first yield, as `task.spawn`
 /// does. Other ready work stays queued behind it.
 pub(super) fn run_now(lua: &Lua, thread: &Thread) {

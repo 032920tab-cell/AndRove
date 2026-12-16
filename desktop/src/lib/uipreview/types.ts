@@ -125,6 +125,7 @@ export interface RenderReply {
   pending?: boolean;
   message?: string;
   age_ms?: number;
+  screenshotRequests?: { id: number }[];
   error?: string;
 }
 

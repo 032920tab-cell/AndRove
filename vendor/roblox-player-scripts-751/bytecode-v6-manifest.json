@@ -337,10 +337,10 @@
     },
     {
       "path": "StarterPlayerScripts/PlayerModule.module/ControlModule/PathDisplay.lua",
-      "source_sha256": "a88072ed4536fd774e46535ce3e3d29f18815c5ecbd228e8f2c1376e550ca86e",
+      "source_sha256": "8287b3acd83a87b1024ab638ca73f4b576d0f9323a140d712c8f0a982a81fd87",
       "bytecode_path": "bytecode-v6/StarterPlayerScripts/PlayerModule.module/ControlModule/PathDisplay.lua.luac",
-      "bytecode_sha256": "a68b6144d1df537ee517708ea806ff7140ad9b9efdcc88f53527fd627027468a",
-      "bytecode_size": 2890,
+      "bytecode_sha256": "310afb17e41140df99ed206401db3b0ad449dbf563e85ef4cab466565b7ae5bf",
+      "bytecode_size": 2948,
       "bytecode_version": 6,
       "type_version": 3
     },
@@ -364,10 +364,10 @@
     },
     {
       "path": "StarterPlayerScripts/PlayerModule.module/ControlModule/VRNavigation.lua",
-      "source_sha256": "5baefc826079477cd97dc3c237b4e1c646fc1453aa8cfe3156acb127a06d0a26",
+      "source_sha256": "c3745b7f8e46ecb0c6ce3cf64f72c345812766693aed90e411caba97bb26caf3",
       "bytecode_path": "bytecode-v6/StarterPlayerScripts/PlayerModule.module/ControlModule/VRNavigation.lua.luac",
-      "bytecode_sha256": "50aa800506edbd16a3e0ce8a0af3f46437a96073be2549180850227c4ec49e14",
-      "bytecode_size": 9965,
+      "bytecode_sha256": "d40ab1525f8502fb30f8d9da900c4db25b65167e6ec1d7ddc78accd47c25b081",
+      "bytecode_size": 9971,
       "bytecode_version": 6,
       "type_version": 3
     },

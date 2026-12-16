@@ -131,6 +131,10 @@ export class GuiScene {
     return this.nodes.size;
   }
 
+  captureCss() {
+    return this.fonts.captureCss();
+  }
+
   // ---------- assets ----------
 
   /** At most four asset fetches at once (the worker's own limit). */

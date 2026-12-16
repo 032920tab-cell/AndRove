@@ -1,5 +1,5 @@
 // Builds src/lib/api-data.json for the editor's completions from:
-//  - vendor/roblox-player-scripts-745/API-Dump.json (classes, members, enums)
+//  - vendor/roblox-player-scripts-751/API-Dump.json (classes, members, enums)
 //  - scripts/env-globals.txt (every global Rove's sandbox actually exposes;
 //    regenerate it by listing getfenv(0)/getgenv() inside a Rove client)
 import { readFileSync, writeFileSync } from "node:fs";
@@ -7,7 +7,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const here = dirname(fileURLToPath(import.meta.url));
-const dump = JSON.parse(readFileSync(join(here, "../../vendor/roblox-player-scripts-745/API-Dump.json"), "utf8"));
+const dump = JSON.parse(readFileSync(join(here, "../../vendor/roblox-player-scripts-751/API-Dump.json"), "utf8"));
 const env = readFileSync(join(here, "env-globals.txt"), "utf8").trim().split("\n").map((l) => l.split("|"));
 
 const tags = (x) => new Set((x.Tags || []).filter((t) => typeof t === "string"));

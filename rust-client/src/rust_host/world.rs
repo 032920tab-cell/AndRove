@@ -215,14 +215,21 @@ impl CatalogEntry {
                 }
                 let mut out = Vec::with_capacity(hex.len() / 2);
                 for pair in hex.as_bytes().chunks_exact(2) {
-                    let digit = |c: u8| (c as char).to_digit(16).ok_or("invalid script bytecode encoding");
+                    let digit = |c: u8| {
+                        (c as char)
+                            .to_digit(16)
+                            .ok_or("invalid script bytecode encoding")
+                    };
                     out.push((digit(pair[0])? * 16 + digit(pair[1])?) as u8);
                 }
                 Some(StoredBytecode::new(out))
             }
             Some(_) => return Err("invalid script bytecode".into()),
         };
-        Ok(Self { meta: value, bytecode })
+        Ok(Self {
+            meta: value,
+            bytecode,
+        })
     }
     pub(crate) fn to_json(&self) -> Json {
         let mut value = self.meta.clone();
@@ -264,6 +271,7 @@ pub struct World {
     pub(crate) assembly_history: super::assembly_history::AssemblyHistory,
     pub(crate) curve_state: super::curves::CurveState,
     pub sequence: u64,
+    pub(crate) stats_read_counter: std::cell::Cell<u64>,
     /// Advances only when joint connectivity inputs change. Pose receipts can
     /// advance `sequence` many times without invalidating the rigid graph.
     pub(crate) joint_topology_revision: u64,
@@ -342,7 +350,8 @@ pub struct World {
 /// their own name, matching Instance:GetFullName().
 pub(super) fn instance_full_name(world: &World, instance_id: &str) -> mlua::Result<String> {
     let mut names: Vec<std::borrow::Cow<'_, str>> = Vec::with_capacity(8);
-    let mut current: Option<std::borrow::Cow<'_, str>> = Some(std::borrow::Cow::Borrowed(instance_id));
+    let mut current: Option<std::borrow::Cow<'_, str>> =
+        Some(std::borrow::Cow::Borrowed(instance_id));
     let mut seen = 0usize;
 
     while let Some(id) = current {
@@ -361,9 +370,7 @@ pub(super) fn instance_full_name(world: &World, instance_id: &str) -> mlua::Resu
         current = entry.parent_str();
         seen += 1;
         if seen > 400_000 {
-            return Err(mlua::Error::RuntimeError(
-                "parent cycle detected".into(),
-            ));
+            return Err(mlua::Error::RuntimeError("parent cycle detected".into()));
         }
     }
 
@@ -402,14 +409,16 @@ impl World {
         match action["kind"].as_str() {
             Some("create") => {
                 let leaf = action
-                    .get("node").and_then(|v| v.get("class_name"))
+                    .get("node")
+                    .and_then(|v| v.get("class_name"))
                     .and_then(Json::as_str)
                     .is_some_and(leaf_class);
                 // Orphans received earlier, or children created in this batch, may hang
                 // under it: the whole subtree must be leaves.
                 !(leaf
                     && action
-                        .get("node").and_then(|v| v.get("id"))
+                        .get("node")
+                        .and_then(|v| v.get("id"))
                         .and_then(Json::as_str)
                         .is_some_and(|id| leaf_instance(self, id)))
             }
@@ -419,7 +428,13 @@ impl World {
                 let mut removed = action["id"]
                     .as_str()
                     .into_iter()
-                    .chain(action["ids"].as_array().into_iter().flatten().filter_map(Json::as_str))
+                    .chain(
+                        action["ids"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(Json::as_str),
+                    )
                     .peekable();
                 removed.peek().is_none() || removed.any(|id| !leaf_instance(self, id))
             }
@@ -440,7 +455,13 @@ impl World {
         let mut removed = action["id"]
             .as_str()
             .into_iter()
-            .chain(action["ids"].as_array().into_iter().flatten().filter_map(Json::as_str))
+            .chain(
+                action["ids"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Json::as_str),
+            )
             .peekable();
         removed.peek().is_none()
             || removed.any(|id| match self.nodes.class_name(id) {
@@ -461,7 +482,11 @@ impl World {
             .as_object()
             .map(|fields| fields.keys().map(String::as_str).collect())
             .unwrap_or_default();
-        keys.extend(action["property"].as_str().or_else(|| action["key"].as_str()));
+        keys.extend(
+            action["property"]
+                .as_str()
+                .or_else(|| action["key"].as_str()),
+        );
         keys.into_iter()
             .filter(|key| joint_topology_property(key))
             .map(|key| {
@@ -480,17 +505,20 @@ impl World {
             // Decided before applying (`received_removal_runnable`).
             return self.received_removal_runnable;
         }
-        let Some(id) = action["id"]
-            .as_str()
-            .or_else(|| action.get("node").and_then(|v| v.get("id")).and_then(Json::as_str))
-        else {
+        let Some(id) = action["id"].as_str().or_else(|| {
+            action
+                .get("node")
+                .and_then(|v| v.get("id"))
+                .and_then(Json::as_str)
+        }) else {
             return true;
         };
-        let Some(class) = self
-            .nodes
-            .class_name(id)
-            .or_else(|| action.get("node").and_then(|v| v.get("class_name")).and_then(Json::as_str))
-        else {
+        let Some(class) = self.nodes.class_name(id).or_else(|| {
+            action
+                .get("node")
+                .and_then(|v| v.get("class_name"))
+                .and_then(Json::as_str)
+        }) else {
             return true;
         };
         if matches!(class, "LocalScript" | "Script" | "Actor") {
@@ -498,7 +526,10 @@ impl World {
         }
         let places = kind == Some("create")
             || action["fields"].get("Parent").is_some()
-            || action["property"].as_str().or_else(|| action["key"].as_str()) == Some("Parent");
+            || action["property"]
+                .as_str()
+                .or_else(|| action["key"].as_str())
+                == Some("Parent");
         places && !self.children_of(id).is_empty()
     }
     pub(crate) fn children_of(&self, id: &str) -> Vec<String> {
@@ -509,7 +540,9 @@ impl World {
         self.nodes.child_named(parent, name, &self.node_order)
     }
     pub(crate) fn header_order_from(&self, start: usize) -> impl Iterator<Item = &str> {
-        self.node_order[start.min(self.node_order.len())..].iter().map(AsRef::as_ref)
+        self.node_order[start.min(self.node_order.len())..]
+            .iter()
+            .map(AsRef::as_ref)
     }
     pub(crate) fn header_order(&self) -> impl Iterator<Item = &str> {
         self.node_order.iter().map(AsRef::as_ref)
@@ -540,6 +573,7 @@ impl World {
             assembly_history: self.assembly_history.clone(),
             curve_state: self.curve_state.clone(),
             sequence: self.sequence,
+            stats_read_counter: self.stats_read_counter.clone(),
             joint_topology_revision: self.joint_topology_revision,
             joint_dirty: Default::default(),
             actor_runnable_revision: self.actor_runnable_revision,
@@ -602,14 +636,19 @@ impl World {
     /// Refresh Actor state from root without flattening projected records or
     /// discarding Actor-local instances, overlays, and VM-owned registries.
     pub fn sync_actor_fork(&mut self, root: &World) {
-        let root_topology_changed = self.actor_last_root_topology_revision
-            != Some(root.joint_topology_revision);
+        let root_topology_changed =
+            self.actor_last_root_topology_revision != Some(root.joint_topology_revision);
         let mut topology_merge_changed = false;
         let mut merge_topology_ids: Vec<Box<str>> = Vec::new();
         let material_root = (!self.material_history.shared_with(&root.material_history))
             .then(|| super::material_history::capture(root, None));
         let unchanged = self.actor_sync_stamp
-            == Some((root.nodes.epoch(), root.node_order.len(), self.nodes.epoch(), self.node_order.len()));
+            == Some((
+                root.nodes.epoch(),
+                root.node_order.len(),
+                self.nodes.epoch(),
+                self.node_order.len(),
+            ));
         if !unchanged {
             // Usually only the instances either side changed since the last
             // refresh need merging; otherwise rebuild from root in full.
@@ -621,8 +660,12 @@ impl World {
                 Some(ids) => merge_topology_ids = ids,
                 None => topology_merge_changed = self.merge_root_nodes(root),
             }
-            self.actor_sync_stamp =
-                Some((root.nodes.epoch(), root.node_order.len(), self.nodes.epoch(), self.node_order.len()));
+            self.actor_sync_stamp = Some((
+                root.nodes.epoch(),
+                root.node_order.len(),
+                self.nodes.epoch(),
+                self.node_order.len(),
+            ));
         }
         // Root's own topology changes reach the fork's joint graphs as the ids root
         // logged, and the incremental merge names the instances whose topology it
@@ -679,7 +722,8 @@ impl World {
                 .filter(|(_, id)| id.starts_with(&actor_prefix))
                 .map(|(index, id)| (id.as_ref(), index))
                 .collect::<HashMap<_, _>>();
-            actor_local_ids.sort_by_key(|id| position.get(id.as_str()).copied().unwrap_or(usize::MAX));
+            actor_local_ids
+                .sort_by_key(|id| position.get(id.as_str()).copied().unwrap_or(usize::MAX));
         }
 
         // Warm the root's bounded header cache before forking it. Each Actor
@@ -758,7 +802,11 @@ impl World {
     /// since the last refresh, to the same result as `merge_root_nodes`. None,
     /// before changing anything, when the logs cannot say what changed. Returns the
     /// instances whose joint topology inputs the merge itself changed.
-    fn merge_root_changes(&mut self, root: &World, mut state: Box<ActorSyncState>) -> Option<Vec<Box<str>>> {
+    fn merge_root_changes(
+        &mut self,
+        root: &World,
+        mut state: Box<ActorSyncState>,
+    ) -> Option<Vec<Box<str>>> {
         if state.root_uid != root.uid
             || state.root_order_epoch != root.order_epoch
             || root.node_order.len() < state.root_order_len
@@ -835,7 +883,11 @@ impl World {
             if !checked.insert(id.clone()) {
                 continue;
             }
-            let Some(Some(parent)) = self.nodes.parent_str(&id).map(|parent| parent.map(|p| p.into_owned())) else {
+            let Some(Some(parent)) = self
+                .nodes
+                .parent_str(&id)
+                .map(|parent| parent.map(|p| p.into_owned()))
+            else {
                 continue;
             };
             if self.nodes.contains_key(&parent) {
@@ -877,7 +929,9 @@ impl World {
         self.node_order.extend(
             root_tail
                 .iter()
-                .filter(|id| !(id.starts_with(&actor_prefix) && state.order_locals.contains(id.as_ref())))
+                .filter(|id| {
+                    !(id.starts_with(&actor_prefix) && state.order_locals.contains(id.as_ref()))
+                })
                 .cloned(),
         );
         self.actor_sync = Some(Box::new(state.positioned(root, self)));
@@ -939,8 +993,7 @@ impl World {
         // Large metadata (event signature tables) is written only through
         // `note_snapshot_write`; comparing it on every refresh cost more than
         // the rest of the refresh. Small values are compared every time.
-        let large_unchanged =
-            self.actor_snapshot_seen == Some((root.uid, root.snapshot_revision));
+        let large_unchanged = self.actor_snapshot_seen == Some((root.uid, root.snapshot_revision));
         if let (Some(current), Some(next)) =
             (self.snapshot.as_object_mut(), root.snapshot.as_object())
         {
@@ -967,7 +1020,9 @@ impl World {
             .sync_from_root(&root.curve_state, &self.local_namespace);
         self.sequence = root.sequence;
         match topology {
-            Some(Some(ids)) => super::joint_graph::note_topology_ids(self, ids.iter().map(AsRef::as_ref)),
+            Some(Some(ids)) => {
+                super::joint_graph::note_topology_ids(self, ids.iter().map(AsRef::as_ref))
+            }
             Some(None) => super::joint_graph::note_topology_full(self),
             None => {}
         }
@@ -1021,6 +1076,7 @@ impl World {
             assembly_history: super::assembly_history::AssemblyHistory::default(),
             curve_state: super::curves::CurveState::default(),
             sequence,
+            stats_read_counter: Default::default(),
             joint_topology_revision: 0,
             joint_dirty: Default::default(),
             actor_runnable_revision: 0,
@@ -1141,7 +1197,8 @@ impl World {
                 parent,
                 destroyed,
                 server_owned,
-                received_creation_complete: obj.get("received_creation_complete") == Some(&json!(true)),
+                received_creation_complete: obj.get("received_creation_complete")
+                    == Some(&json!(true)),
                 attributes_known,
                 collection_tags_known,
                 projected,
@@ -1220,8 +1277,7 @@ impl World {
                     // Like a received header, a present section is complete
                     // unless the record explicitly says otherwise.
                     let attributes_section = record.metadata_section("attributes");
-                    let attributes_present =
-                        !matches!(attributes_section, ReadOnlyField::Missing);
+                    let attributes_present = !matches!(attributes_section, ReadOnlyField::Missing);
                     let attributes = match attributes_section {
                         ReadOnlyField::Value(Json::Object(map)) => map,
                         _ => JsonMap::new(),
@@ -1231,8 +1287,7 @@ impl World {
                         .and_then(|value| value.as_bool())
                         .unwrap_or(attributes_present);
                     let tags_section = record.metadata_section("collection_tags");
-                    let collection_tags_present =
-                        !matches!(tags_section, ReadOnlyField::Missing);
+                    let collection_tags_present = !matches!(tags_section, ReadOnlyField::Missing);
                     let collection_tags: Vec<String> = match tags_section {
                         ReadOnlyField::Value(Json::Array(values)) => values
                             .iter()
@@ -1374,7 +1429,8 @@ impl World {
             }
         }
         if let Some(catalog) = root.get("script_sources") {
-            world.script_catalog = Arc::new(super::lifecycle::catalog_entries(catalog).map_err(|e| e.to_string())?);
+            world.script_catalog =
+                Arc::new(super::lifecycle::catalog_entries(catalog).map_err(|e| e.to_string())?);
         }
         world.snapshot = Json::Object(
             root.iter()
@@ -1414,7 +1470,9 @@ impl World {
                 && matches!(action["kind"].as_str(), Some("remove" | "destroy"))
         };
         self.received_removal_runnable = delta["actions"].as_array().is_some_and(|actions| {
-            actions.iter().any(|action| removals(action) && self.removal_changes_runnable(action))
+            actions
+                .iter()
+                .any(|action| removals(action) && self.removal_changes_runnable(action))
         });
         // The effective joint field values received sets are about to write. A set that
         // leaves them unchanged (the same value again, or a field a local write overrides)
@@ -1430,7 +1488,9 @@ impl World {
                             && matches!(action["kind"].as_str(), Some("set" | "set_property"))
                             && action_topology_fields(action)
                     })
-                    .filter_map(|(index, action)| Some((index, self.topology_field_values(action)?)))
+                    .filter_map(|(index, action)| {
+                        Some((index, self.topology_field_values(action)?))
+                    })
                     .collect()
             })
             .unwrap_or_default();
@@ -1451,7 +1511,13 @@ impl World {
                     action["id"]
                         .as_str()
                         .into_iter()
-                        .chain(action["ids"].as_array().into_iter().flatten().filter_map(Json::as_str))
+                        .chain(
+                            action["ids"]
+                                .as_array()
+                                .into_iter()
+                                .flatten()
+                                .filter_map(Json::as_str),
+                        )
                         .map(str::to_owned),
                 );
                 topology_unattributed |= topology_ids.len() == before;
@@ -1461,7 +1527,10 @@ impl World {
         let before_catalog = self.script_catalog.clone();
         if let Some(root) = delta.as_object() {
             for key in root.keys() {
-                if !matches!(key.as_str(), "actions" | "sequence" | "version" | "delta" | "script_sources") {
+                if !matches!(
+                    key.as_str(),
+                    "actions" | "sequence" | "version" | "delta" | "script_sources"
+                ) {
                     before_metadata.push((key.clone(), self.snapshot.get(key).cloned()));
                 }
             }
@@ -1511,9 +1580,13 @@ impl World {
                 topology_fields_before
                     .iter()
                     .filter(|(index, before)| {
-                        self.topology_field_values(&actions[**index]).is_some_and(|after| {
+                        self.topology_field_values(&actions[**index])
+                            .is_some_and(|after| {
                             after.len() == before.len()
-                                && after.iter().zip(before.iter()).all(|(a, b)| attribute_value_eq(a, b))
+                                    && after
+                                        .iter()
+                                        .zip(before.iter())
+                                        .all(|(a, b)| attribute_value_eq(a, b))
                         })
                     })
                     .map(|(index, _)| *index)
@@ -1521,14 +1594,24 @@ impl World {
             })
             .unwrap_or_default();
         let mut topology_changed = self.received_removal_topology;
-        for (index, action) in delta["actions"].as_array().into_iter().flatten().enumerate() {
+        for (index, action) in delta["actions"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .enumerate()
+        {
             if action["sequence"].as_u64().unwrap_or(0) > before_sequence
                 && !matches!(action["kind"].as_str(), Some("remove" | "destroy"))
                 && !noop_topology_sets.contains(&index)
                 && self.action_changes_joint_topology(action)
             {
                 topology_changed = true;
-                match action["id"].as_str().or_else(|| action.get("node").and_then(|v| v.get("id")).and_then(Json::as_str)) {
+                match action["id"].as_str().or_else(|| {
+                    action
+                        .get("node")
+                        .and_then(|v| v.get("id"))
+                        .and_then(Json::as_str)
+                }) {
                     Some(id) => topology_ids.push(id.to_owned()),
                     None => topology_unattributed = true,
                 }
@@ -1538,7 +1621,10 @@ impl World {
             if topology_unattributed {
                 super::joint_graph::note_topology_full(self);
             } else {
-                super::joint_graph::note_topology_ids(self, topology_ids.iter().map(String::as_str));
+                super::joint_graph::note_topology_ids(
+                    self,
+                    topology_ids.iter().map(String::as_str),
+                );
             }
         }
         let runnable_changed = delta.get("script_sources").is_some()
@@ -1577,9 +1663,14 @@ impl World {
             let pending = std::mem::take(&mut self.pending_sets);
             let mut still_missing = Vec::new();
             for action in pending {
-                let Some(id) = action.get("id").and_then(Json::as_str) else { continue };
+                let Some(id) = action.get("id").and_then(Json::as_str) else {
+                    continue;
+                };
                 if self.nodes.contains_key(id) {
-                    let fields = action.get("fields").and_then(Json::as_object).cloned()
+                    let fields = action
+                        .get("fields")
+                        .and_then(Json::as_object)
+                        .cloned()
                         .unwrap_or_default();
                     if let Some(node) = self.nodes.get_mut(id) {
                         for (key, value) in fields {
@@ -1748,7 +1839,8 @@ impl World {
                         let flags = (1u8 << 1)
                             | (u8::from(attributes_known) << 2)
                             | (u8::from(collection_tags_known) << 3);
-                        self.nodes.insert_projected_stub(projected_node.clone(), flags);
+                        self.nodes
+                            .insert_projected_stub(projected_node.clone(), flags);
                         if is_new {
                             self.record_order(id_str);
                         }
@@ -1851,18 +1943,16 @@ impl World {
                                             && !class_is_a(class_name, "Attachment")
                                         {
                                             let mut headers_match = true;
-                                            let mut validate_pair = |k: &str,
-                                                                     v: &Json|
-                                             -> Result<
-                                                (),
-                                                String,
-                                            > {
+                                            let mut validate_pair =
+                                                |k: &str, v: &Json| -> Result<(), String> {
                                                 if super::world_aliases::canonical_key(
                                                     class_name, k,
                                                 )
                                                 .is_some()
                                                 {
-                                                    validate_wire_alias_value(class_name, k, v)?;
+                                                        validate_wire_alias_value(
+                                                            class_name, k, v,
+                                                        )?;
                                                 }
                                                 if k == "Parent" {
                                                     let expected = ref_id(v);
@@ -2024,16 +2114,18 @@ impl World {
                     // expanding it into a full node would keep a private copy
                     // of every attribute forever.
                     let projected = shared.and_then(|v| v.lookup_node(&id));
-                    if let (Some(proj), true) =
-                        (&projected, update.get("known").and_then(Json::as_bool) == Some(true))
-                    {
+                    if let (Some(proj), true) = (
+                        &projected,
+                        update.get("known").and_then(Json::as_bool) == Some(true),
+                    ) {
                         let untouched = self
                             .nodes
                             .entry(&id)
                             .is_some_and(|entry| entry.is_stub() && !entry.is_parent_detached());
                         if untouched
                             && update.get("value").is_some_and(|value| {
-                                proj.raw().metadata_field("attributes", &key).as_ref() == Some(value)
+                                proj.raw().metadata_field("attributes", &key).as_ref()
+                                    == Some(value)
                             })
                         {
                             self.nodes.update_stub_projected(&id, proj.clone());
@@ -2212,11 +2304,20 @@ impl World {
                 }
             }
             if key == "script_sources" {
-                super::lifecycle::apply_catalog_update(&mut self.script_catalog, value).map_err(|e| e.to_string())?;
+                super::lifecycle::apply_catalog_update(&mut self.script_catalog, value)
+                    .map_err(|e| e.to_string())?;
                 continue;
             }
             if let Some(snapshot) = self.snapshot.as_object_mut() {
-                snapshot.insert(key.clone(), value.clone());
+                if key == "session_stats" {
+                    let mut merged = value.as_object().cloned().unwrap_or_default();
+                    if let Some(observed) = snapshot.get("session_stats").and_then(|stats| stats.get("render_observed")) {
+                        merged.insert("render_observed".into(), observed.clone());
+                    }
+                    snapshot.insert(key.clone(), Json::Object(merged));
+                } else {
+                    snapshot.insert(key.clone(), value.clone());
+                }
             }
         }
         if services_might_change && !self.services.is_empty() {
@@ -2233,11 +2334,7 @@ impl World {
     }
 }
 
-fn remember_node(
-    nodes: &NodeMap,
-    before: &mut HashMap<String, world_nodes::SavedEntry>,
-    id: &str,
-) {
+fn remember_node(nodes: &NodeMap, before: &mut HashMap<String, world_nodes::SavedEntry>, id: &str) {
     if !before.contains_key(id) {
         before.insert(id.to_owned(), nodes.save_entry(id));
     }
@@ -2250,11 +2347,7 @@ fn required_string(value: Option<&Json>, what: &str) -> Result<String, String> {
         .ok_or_else(|| format!("{what} must be a string"))
 }
 
-fn validate_wire_alias_value(
-    class_name: &str,
-    wire_key: &str,
-    value: &Json,
-) -> Result<(), String> {
+fn validate_wire_alias_value(class_name: &str, wire_key: &str, value: &Json) -> Result<(), String> {
     if wire_key == "Color3uint8" {
         if let Some(channels) = value.get("$color3").and_then(Json::as_array) {
             if channels.len() != 3
@@ -2532,9 +2625,13 @@ pub fn apply_delta_with_lua(
         }
         if action["kind"] == "create" {
             if let (Some(id), Some(attrs)) = (
-                action.get("node").and_then(|v| v.get("id")).and_then(Json::as_str),
                 action
-                    .get("node").and_then(|v| v.get("attributes"))
+                    .get("node")
+                    .and_then(|v| v.get("id"))
+                    .and_then(Json::as_str),
+                action
+                    .get("node")
+                    .and_then(|v| v.get("attributes"))
                     .and_then(Json::as_object),
             ) {
                 for (name, value) in attrs {
@@ -2570,22 +2667,27 @@ pub fn apply_delta_with_lua(
 }
 
 fn action_topology_fields(action: &Json) -> bool {
-    action["fields"].as_object().is_some_and(|fields| {
-        fields.keys().any(|key| joint_topology_property(key))
-    }) || action["property"]
+    action["fields"]
+        .as_object()
+        .is_some_and(|fields| fields.keys().any(|key| joint_topology_property(key)))
+        || action["property"]
         .as_str()
         .or_else(|| action["key"].as_str())
         .is_some_and(joint_topology_property)
 }
 
 fn action_affects_actor_runnable(action: &Json) -> bool {
-    if matches!(action["kind"].as_str(), Some("create" | "remove" | "destroy")) {
+    if matches!(
+        action["kind"].as_str(),
+        Some("create" | "remove" | "destroy")
+    ) {
         return true;
     }
     const KEYS: &[&str] = &["Parent", "Disabled", "Enabled", "RunContext", "Source"];
-    action["fields"].as_object().is_some_and(|fields| {
-        fields.keys().any(|key| KEYS.contains(&key.as_str()))
-    }) || action["property"]
+    action["fields"]
+        .as_object()
+        .is_some_and(|fields| fields.keys().any(|key| KEYS.contains(&key.as_str())))
+        || action["property"]
         .as_str()
         .or_else(|| action["key"].as_str())
         .is_some_and(|key| KEYS.contains(&key))
@@ -2625,12 +2727,18 @@ impl ActorSyncState {
     const MAX_ENTRIES: usize = 65_536;
 
     fn note_detached(&mut self, parent: &str, id: &str) {
-        self.detached.entry(parent.into()).or_default().push(id.into());
+        self.detached
+            .entry(parent.into())
+            .or_default()
+            .push(id.into());
         self.entries += 1;
     }
     fn note_fork_parent(&mut self, id: &str, parent: Option<&str>) {
         if let Some(parent) = parent {
-            self.fork_parented.entry(parent.into()).or_default().push(id.into());
+            self.fork_parented
+                .entry(parent.into())
+                .or_default()
+                .push(id.into());
             self.entries += 1;
         }
     }
@@ -2717,7 +2825,10 @@ pub(crate) fn name_text_from_bytes(bytes: &[u8]) -> String {
 
 /// The bytes a name text stands for (see `name_text_from_bytes`).
 pub(crate) fn name_bytes(text: &str) -> std::borrow::Cow<'_, [u8]> {
-    if !text.chars().any(|c| (NAME_BYTE_BASE + 0x80..=NAME_BYTE_BASE + 0xFF).contains(&(c as u32))) {
+    if !text
+        .chars()
+        .any(|c| (NAME_BYTE_BASE + 0x80..=NAME_BYTE_BASE + 0xFF).contains(&(c as u32)))
+    {
         return std::borrow::Cow::Borrowed(text.as_bytes());
     }
     let mut bytes = Vec::with_capacity(text.len());
@@ -2738,8 +2849,15 @@ const NAME_BYTE_BASE: u32 = 0x10_FF00;
 fn joint_topology_property(key: &str) -> bool {
     matches!(
         key,
-        "Parent" | "Anchored" | "Enabled" | "Part0" | "Part1" | "Attachment0"
-            | "Attachment1" | "Mode" | "RelativeTo"
+        "Parent"
+            | "Anchored"
+            | "Enabled"
+            | "Part0"
+            | "Part1"
+            | "Attachment0"
+            | "Attachment1"
+            | "Mode"
+            | "RelativeTo"
     )
 }
 
@@ -2792,7 +2910,11 @@ fn data_needs_compaction(data: &NodeData, projected: Option<&ProjectedNode>) -> 
 
 fn compact_node_if_needed(ctx: &WorldRef, id: &str) {
     // Checked in place, so a write overlay is not expanded just to look.
-    if ctx.borrow().nodes.local_data_matches(id, data_needs_compaction) {
+    if ctx
+        .borrow()
+        .nodes
+        .local_data_matches(id, data_needs_compaction)
+    {
         if let Some(node) = ctx.borrow_mut().nodes.get_mut(id) {
             compact_node_data(node);
         }
@@ -2807,7 +2929,9 @@ fn clear_received_property_override(node: &mut Node, key: &str) {
     // Server authority: the own root shows the client's prediction; the
     // server's poses of it reach the prediction, not the scripts directly.
     if matches!(key, "CFrame" | "AssemblyLinearVelocity" | "Velocity")
-        && node.local_overrides.contains_key(super::movement::PREDICTED_POSE)
+        && node
+            .local_overrides
+            .contains_key(super::movement::PREDICTED_POSE)
     {
         return;
     }
@@ -2891,7 +3015,13 @@ pub fn sync_actor_fork_with_lua(
                 .as_str()
                 .or_else(|| row["node"]["id"].as_str())
                 .into_iter()
-                .chain(row["ids"].as_array().into_iter().flatten().filter_map(Json::as_str)),
+                .chain(
+                    row["ids"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Json::as_str),
+                ),
         );
         unnamed |= topology_ids.len() == before;
     }
@@ -3083,8 +3213,13 @@ fn attribute_holder(world: &World, parent: &str, child_name: &str) -> Option<Str
             if !is_synthetic_attribute_holder_id(id) || !world.nodes.is_live(id) {
                 continue;
             }
-            if let (Some(Some(owner)), Some(name)) = (world.nodes.parent(id), world.nodes.header_name(id)) {
-                index.insert((owner.into_boxed_str(), name.into_owned().into_boxed_str()), id.into());
+            if let (Some(Some(owner)), Some(name)) =
+                (world.nodes.parent(id), world.nodes.header_name(id))
+            {
+                index.insert(
+                    (owner.into_boxed_str(), name.into_owned().into_boxed_str()),
+                    id.into(),
+                );
             }
         }
         index
@@ -3249,8 +3384,10 @@ fn compute_class_chain(class: &str, parents: &HashMap<String, Vec<String>>) -> B
     result.into_boxed_slice()
 }
 
-fn cached_class_chains() -> &'static RawHashMap<Box<str>, Box<[String]>, foldhash::fast::FixedState> {
-    static CHAINS: OnceLock<RawHashMap<Box<str>, Box<[String]>, foldhash::fast::FixedState>> = OnceLock::new();
+fn cached_class_chains() -> &'static RawHashMap<Box<str>, Box<[String]>, foldhash::fast::FixedState>
+{
+    static CHAINS: OnceLock<RawHashMap<Box<str>, Box<[String]>, foldhash::fast::FixedState>> =
+        OnceLock::new();
     CHAINS.get_or_init(|| {
         let parents = class_parents();
         let mut all_classes = std::collections::HashSet::<&str>::with_capacity(parents.len() + 16);
@@ -3272,8 +3409,10 @@ fn cached_class_chains() -> &'static RawHashMap<Box<str>, Box<[String]>, foldhas
                 all_classes.insert(ancestor.as_str());
             }
         }
-        let mut chains =
-            RawHashMap::with_capacity_and_hasher(all_classes.len(), foldhash::fast::FixedState::default());
+        let mut chains = RawHashMap::with_capacity_and_hasher(
+            all_classes.len(),
+            foldhash::fast::FixedState::default(),
+        );
         for class in all_classes {
             chains.insert(Box::<str>::from(class), compute_class_chain(class, parents));
         }
@@ -3330,7 +3469,9 @@ fn canonical_member<'a>(class: &str, key: &'a str) -> &'a str {
         "makeJoints" => "MakeJoints",
         "resize" => "Resize",
         "brickColor" => "BrickColor",
-        "loadAnimation" if matches!(class, "Humanoid" | "AnimationController" | "Animator") => "LoadAnimation",
+        "loadAnimation" if matches!(class, "Humanoid" | "AnimationController" | "Animator") => {
+            "LoadAnimation"
+        }
         "takeDamage" if class == "Humanoid" => "TakeDamage",
         "getService" | "service" if class == "DataModel" => "GetService",
         "localPlayer" if class == "Players" => "LocalPlayer",
@@ -3479,7 +3620,8 @@ fn instance_array(lua: &Lua, ctx: &WorldRef, ids: &[String]) -> mlua::Result<mlu
         return Ok(table);
     }
     let cache = instance_cache_table(lua, ctx)?;
-    let pointers: Vec<*const std::os::raw::c_char> = ids.iter().map(|id| id.as_ptr().cast()).collect();
+    let pointers: Vec<*const std::os::raw::c_char> =
+        ids.iter().map(|id| id.as_ptr().cast()).collect();
     let lens: Vec<usize> = ids.iter().map(String::len).collect();
     let mut missing = vec![0usize; ids.len()];
     let count: usize = unsafe {
@@ -3502,19 +3644,17 @@ fn instance_array(lua: &Lua, ctx: &WorldRef, ids: &[String]) -> mlua::Result<mlu
         let world = ctx.borrow();
         let weak = Rc::downgrade(ctx);
         for &i in &missing[..count.min(ids.len())] {
-            table.raw_set(i + 1, instance_from_parts(lua, &cache, &world, &weak, &ids[i])?)?;
+            table.raw_set(
+                i + 1,
+                instance_from_parts(lua, &cache, &world, &weak, &ids[i])?,
+            )?;
         }
     }
     Ok(table)
 }
 
 #[inline]
-fn instance_with_world(
-    lua: &Lua,
-    ctx: &WorldRef,
-    world: &World,
-    id: &str,
-) -> mlua::Result<Value> {
+fn instance_with_world(lua: &Lua, ctx: &WorldRef, world: &World, id: &str) -> mlua::Result<Value> {
     let cache = instance_cache_table(lua, ctx)?;
     if let Value::UserData(value) = cache.raw_get_existing_str::<Value>(id.as_bytes())? {
         return Ok(Value::UserData(value));
@@ -3559,7 +3699,10 @@ pub fn instance(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<Value> {
 /// payload, and puts the script's metatable object back. Nothing observable
 /// changes: the spoofed metatable object identity survives, and the payload
 /// is untouched.
-fn instance_handle_payload(lua: &Lua, userdata: &mlua::AnyUserData) -> mlua::Result<Option<InstanceHandle>> {
+fn instance_handle_payload(
+    lua: &Lua,
+    userdata: &mlua::AnyUserData,
+) -> mlua::Result<Option<InstanceHandle>> {
     if let Ok(handle) = userdata.borrow::<InstanceHandle>() {
         return Ok(Some(InstanceHandle {
             id: handle.id.clone(),
@@ -3575,8 +3718,12 @@ fn instance_handle_payload(lua: &Lua, userdata: &mlua::AnyUserData) -> mlua::Res
         lua.exec_raw_lua(|raw| {
             let state = raw.state();
             // Push: [spoofed_ud, genuine_ud]
-            if mlua::Value::UserData(value.clone()).push_into_stack(raw).is_err()
-                || mlua::Value::UserData(genuine.clone()).push_into_stack(raw).is_err()
+            if mlua::Value::UserData(value.clone())
+                .push_into_stack(raw)
+                .is_err()
+                || mlua::Value::UserData(genuine.clone())
+                    .push_into_stack(raw)
+                    .is_err()
             {
                 RESULT.with(|cell| *cell.borrow_mut() = None);
                 return;
@@ -3617,7 +3764,9 @@ fn instance_handle_payload(lua: &Lua, userdata: &mlua::AnyUserData) -> mlua::Res
                 raw.clear_cached_userdata_mt();
 
                 // Read the payload.
-                if let Ok(inner) = mlua::UserDataRef::<InstanceHandle>::borrow_from_stack(raw, state, spoofed_slot) {
+                if let Ok(inner) =
+                    mlua::UserDataRef::<InstanceHandle>::borrow_from_stack(raw, state, spoofed_slot)
+                {
                     result = Some(InstanceHandle {
                         id: inner.id.clone(),
                         world: inner.world.clone(),
@@ -3695,7 +3844,9 @@ pub fn instance_id(value: &Value) -> Option<String> {
     let Value::UserData(data) = value else {
         return None;
     };
-    data.borrow::<InstanceHandle>().ok().map(|h| h.id.to_string())
+    data.borrow::<InstanceHandle>()
+        .ok()
+        .map(|h| h.id.to_string())
 }
 
 /// True only when this userdata is one of the Instance handles owned by `ctx`.
@@ -3750,9 +3901,9 @@ pub fn value_from_json(lua: &Lua, ctx: &WorldRef, value: &Json) -> mlua::Result<
             }
         } else {
             if let Some(raw_ref) = map.get("$ref") {
-                let id = raw_ref
-                    .as_str()
-                    .ok_or_else(|| mlua::Error::RuntimeError("invalid Instance reference".into()))?;
+                let id = raw_ref.as_str().ok_or_else(|| {
+                    mlua::Error::RuntimeError("invalid Instance reference".into())
+                })?;
                 return instance(lua, ctx, id);
             }
             if map.contains_key("$instance_handle") {
@@ -3964,7 +4115,9 @@ fn begin_instance_wait(
         timeout.filter(|seconds| seconds.is_finite())
     } else {
         if timeout.is_some_and(|seconds| !seconds.is_finite() || seconds <= 0.0) {
-            return Err(mlua::Error::RuntimeError("timeOut must be greater than 0".into()));
+            return Err(mlua::Error::RuntimeError(
+                "timeOut must be greater than 0".into(),
+            ));
         }
         timeout
     };
@@ -4087,7 +4240,10 @@ fn timeout_instance_handle_waiter(lua: &Lua, token: u64) -> mlua::Result<()> {
 /// Test hook: pretend every pending wait started `by` earlier.
 #[cfg(test)]
 pub(super) fn age_instance_waits(lua: &Lua, by: std::time::Duration) {
-    if let Some(waiters) = lua.app_data_ref::<InstanceHandleWaiters>().map(|state| state.clone()) {
+    if let Some(waiters) = lua
+        .app_data_ref::<InstanceHandleWaiters>()
+        .map(|state| state.clone())
+    {
         for waiter in &mut waiters.borrow_mut().pending {
             waiter.started -= by;
         }
@@ -4313,16 +4469,14 @@ const MAX_CHARACTER_LOOKUPS: usize = 256;
 
 fn character_named_for(world: &World, player_name: &str) -> Option<String> {
     if let Some((sequence, result)) = world.character_lookup.borrow().get(player_name) {
-        let still_valid = result.as_deref().is_none_or(|id| {
+        let still_valid =
+            result.as_deref().is_none_or(|id| {
             world.nodes.is_live(id)
                 && world.nodes.name_matches(id, player_name)
                 && world.nodes.class_name(id) == Some("Model")
-                && world
-                    .nodes
-                    .parent(id)
-                    .flatten()
-                    .and_then(|parent| world.nodes.class_name(&parent).map(|c| c == "Workspace"))
-                    == Some(true)
+                    && world.nodes.parent(id).flatten().and_then(|parent| {
+                        world.nodes.class_name(&parent).map(|c| c == "Workspace")
+                    }) == Some(true)
         });
         // A found character is checked again above, so it is reused across received
         // batches; only "not found" waits for the next batch (an arriving character).
@@ -4344,10 +4498,7 @@ fn character_named_for_uncached(world: &World, player_name: &str) -> Option<Stri
     // (child index) instead of every Model in the world.
     if let Some(workspace) = world.services.get("Workspace") {
         if world.nodes.class_name(workspace) == Some("Workspace") {
-            return world
-                .children_of(workspace)
-                .into_iter()
-                .find(|id| {
+            return world.children_of(workspace).into_iter().find(|id| {
                     world.nodes.class_name(id) == Some("Model")
                         && world.nodes.is_live(id)
                         && world.nodes.name_matches(id, player_name)
@@ -4380,21 +4531,31 @@ pub(crate) fn get_property_from_world(world: &World, id: &str, key: &str) -> mlu
     // value or a failed read can be an address, so every other read skips the name check.
     let address_like = match &result {
         Ok(Json::String(_) | Json::Number(_)) | Err(_) => true,
-        Ok(value) => value.get("$content").is_some() || super::reflection::bytes_address(value).is_some(),
+        Ok(value) => {
+            value.get("$content").is_some() || super::reflection::bytes_address(value).is_some()
+        }
     };
     if address_like && super::reflection::address_name(key) {
-        if let Some(address) = super::reflection::address_through_twin(world, id, entry.class_name(), key) {
+        if let Some(address) =
+            super::reflection::address_through_twin(world, id, entry.class_name(), key)
+        {
             return Ok(address);
         }
     }
     match result {
-        Ok(value) if value.is_number() => {
-            Ok(super::reflection::coerce_number(entry.class_name(), key, value))
+        Ok(value) if value.is_number() => Ok(super::reflection::coerce_number(
+            entry.class_name(),
+            key,
+            value,
+        )),
+        Ok(value) if key.ends_with("PhysicalProperties") => Ok(super::reflection::coerce_physical(
+            entry.class_name(),
+            key,
+            value,
+        )),
+        Ok(Json::Null) if super::reflection::text_property(entry.class_name(), key) => {
+            Ok(json!(""))
         }
-        Ok(value) if key.ends_with("PhysicalProperties") => {
-            Ok(super::reflection::coerce_physical(entry.class_name(), key, value))
-        }
-        Ok(Json::Null) if super::reflection::text_property(entry.class_name(), key) => Ok(json!("")),
         other => other,
     }
 }
@@ -4409,10 +4570,11 @@ fn get_property_from_entry(
     // BaseScript.Enabled is the modern spelling of the inverse of Disabled;
     // servers may replicate only one of them.
     if key == "Enabled" && matches!(class_name, "Script" | "LocalScript") {
-        let has_enabled = entry
-            .full_node()
-            .is_some_and(|node| node.properties.contains_key("Enabled") || node.local_overrides.contains_key("Enabled"))
-            || entry.projected().is_some_and(|p| p.property("Enabled").ok().flatten().is_some());
+        let has_enabled = entry.full_node().is_some_and(|node| {
+            node.properties.contains_key("Enabled") || node.local_overrides.contains_key("Enabled")
+        }) || entry
+            .projected()
+            .is_some_and(|p| p.property("Enabled").ok().flatten().is_some());
         if !has_enabled {
             if let Ok(disabled) = get_property_from_entry(world, id, "Disabled", entry) {
                 if let Some(disabled) = disabled.as_bool() {
@@ -4427,17 +4589,33 @@ fn get_property_from_entry(
     if key == "RootPart" && class_name == "Humanoid" {
         let stored = entry
             .full_node()
-            .and_then(|node| node.local_overrides.get(key).cloned().or_else(|| node.properties.get(key).cloned()))
-            .or_else(|| entry.projected().and_then(|p| p.property(key).ok().flatten()));
+            .and_then(|node| {
+                node.local_overrides
+                    .get(key)
+                    .cloned()
+                    .or_else(|| node.properties.get(key).cloned())
+            })
+            .or_else(|| {
+                entry
+                    .projected()
+                    .and_then(|p| p.property(key).ok().flatten())
+            });
         if stored.as_ref().is_none_or(|v| v.is_null()) {
             let root = world
                 .nodes
                 .parent(id)
                 .flatten()
-                .and_then(|model| world.nodes.child_named(&model, "HumanoidRootPart", &world.node_order))
+                .and_then(|model| {
+                    world
+                        .nodes
+                        .child_named(&model, "HumanoidRootPart", &world.node_order)
+                })
                 .filter(|part| {
                     world.nodes.is_live(part)
-                        && world.nodes.class_name(part).is_some_and(|c| class_is_a(c, "BasePart"))
+                        && world
+                            .nodes
+                            .class_name(part)
+                            .is_some_and(|c| class_is_a(c, "BasePart"))
                 });
             return Ok(root.map_or(Json::Null, |part| json!({"$ref": part})));
         }
@@ -4446,7 +4624,9 @@ fn get_property_from_entry(
     // default or empty AnimationId must not hide the real asset (the
     // character's Animate script loads every animation by AnimationId).
     if key == "AnimationId"
-        && !entry.full_node().is_some_and(|node| node.local_overrides.contains_key(key))
+        && !entry
+            .full_node()
+            .is_some_and(|node| node.local_overrides.contains_key(key))
     {
         if let Ok(value) = get_property_from_entry(world, id, "AnimationContent", entry) {
             if value.as_str().is_some_and(|v| !v.is_empty()) {
@@ -4518,9 +4698,11 @@ fn get_property_from_entry(
             match projected.property("Position") {
                 Ok(Some(pos)) if !pos.is_null() => {
                     if projected.raw().property("CFrame").is_some_and(|cf| {
-                        cf.get("$cframe").and_then(|v| v.get("position")).is_none() && cf.get("position").is_none()
+                        cf.get("$cframe").and_then(|v| v.get("position")).is_none()
+                            && cf.get("position").is_none()
                     }) {
-                        return entry.with_node(|node| get_property_from_node(world, id, key, node));
+                        return entry
+                            .with_node(|node| get_property_from_node(world, id, key, node));
                     }
                     return Ok(pos);
                 }
@@ -4533,12 +4715,11 @@ fn get_property_from_entry(
                 Ok(None) | Ok(Some(_)) => {}
                 Err(err) => return Err(mlua::Error::RuntimeError(err)),
             }
-        } else if let Some(cf) = projected.property("CFrame").map_err(mlua::Error::RuntimeError)? {
-            if projected
-                .property(key)
-                .ok()
-                .flatten()
-                .is_some_and(|_| {
+        } else if let Some(cf) = projected
+            .property("CFrame")
+            .map_err(mlua::Error::RuntimeError)?
+        {
+            if projected.property(key).ok().flatten().is_some_and(|_| {
                     let rev_key = projected
                         .revision(key)
                         .ok()
@@ -4552,8 +4733,7 @@ fn get_property_from_entry(
                         .and_then(|v| v.as_u64())
                         .unwrap_or(0);
                     rev_key > rev_cf
-                })
-            {
+            }) {
                 // Explicit higher-revision Orientation/Rotation wins below.
             } else {
                 return super::movement::part_alias_from_frame(&cf, key);
@@ -4588,11 +4768,16 @@ fn get_property_from_entry(
 /// server id and owner (DataModel). None leaves the ordinary lookup in charge.
 fn session_property(world: &World, class_name: &str, key: &str) -> Option<Json> {
     match (class_name, key) {
-        ("Stats", "DataReceiveKbps" | "DataSendKbps") => {
-            let field = if key == "DataReceiveKbps" {
-                "data_receive_kbps"
-            } else {
-                "data_send_kbps"
+        (
+            "Stats",
+            "DataReceiveKbps" | "DataSendKbps" | "PhysicsReceiveKbps" | "PhysicsSendKbps",
+        ) => {
+            let field = match key {
+                "DataReceiveKbps" => "data_receive_kbps",
+                "DataSendKbps" => "data_send_kbps",
+                "PhysicsReceiveKbps" => "physics_receive_kbps",
+                "PhysicsSendKbps" => "physics_send_kbps",
+                _ => unreachable!(),
             };
             world
                 .snapshot
@@ -4739,7 +4924,10 @@ fn get_property_from_node(world: &World, id: &str, key: &str, node: &Node) -> ml
     // An object made here holds Roblox's constructor default for whatever it was not given
     // (measured on a server, see docs/property-defaults.md).
     if !node.server_owned {
-        if let Some(value) = instance_new_default(&node.class_name, canonical_hidden_property_str(&node.class_name, key)) {
+        if let Some(value) = instance_new_default(
+            &node.class_name,
+            canonical_hidden_property_str(&node.class_name, key),
+        ) {
             return Ok(value);
         }
     }
@@ -4762,7 +4950,10 @@ fn get_property_from_node(world: &World, id: &str, key: &str, node: &Node) -> ml
     }
     // A fully received object omits properties that still hold their default.
     if node.server_owned && node.received_creation_complete {
-        if let Some(value) = instance_new_default(&node.class_name, canonical_hidden_property_str(&node.class_name, key)) {
+        if let Some(value) = instance_new_default(
+            &node.class_name,
+            canonical_hidden_property_str(&node.class_name, key),
+        ) {
             return Ok(value);
         }
     }
@@ -4805,7 +4996,9 @@ fn font_enum_from_face(face: &Json) -> Option<Json> {
         .and_then(|name| {
             super::misc_values::LEGACY_FONTS
                 .iter()
-                .position(|(n, w, st)| *n == name && i64::from(*w) == weight && i64::from(*st) == style)
+                .position(|(n, w, st)| {
+                    *n == name && i64::from(*w) == weight && i64::from(*st) == style
+                })
         })
         .unwrap_or(100);
     enum_item_json("Font", value as i64)
@@ -4832,7 +5025,9 @@ fn derived_view(
             font_enum_from_face(&face)
         }
         "FontSize" if super::reflection::derives_font(class) => {
-            let size = get_property_from_entry(world, id, "TextSize", entry).ok()?.as_f64()?;
+            let size = get_property_from_entry(world, id, "TextSize", entry)
+                .ok()?
+                .as_f64()?;
             enum_item_json("FontSize", font_size_for(size))
         }
         _ => None,
@@ -4841,20 +5036,38 @@ fn derived_view(
 
 /// Legacy `Enum.FontSize` values by size, smallest first; Size42 is never chosen.
 const FONT_SIZES: [(f64, i64); 14] = [
-    (8.0, 0), (9.0, 1), (10.0, 2), (11.0, 3), (12.0, 4), (14.0, 5), (18.0, 6),
-    (24.0, 7), (28.0, 10), (32.0, 11), (36.0, 8), (48.0, 9), (60.0, 13), (96.0, 14),
+    (8.0, 0),
+    (9.0, 1),
+    (10.0, 2),
+    (11.0, 3),
+    (12.0, 4),
+    (14.0, 5),
+    (18.0, 6),
+    (24.0, 7),
+    (28.0, 10),
+    (32.0, 11),
+    (36.0, 8),
+    (48.0, 9),
+    (60.0, 13),
+    (96.0, 14),
 ];
 
 /// Roblox (checked): the size truncated, then the smallest legacy size at least that big
 /// (13 gives Size14, 40 gives Size48, anything over 60 Size96).
 fn font_size_for(size: f64) -> i64 {
     let size = size.trunc();
-    FONT_SIZES.iter().find(|(s, _)| *s >= size).map_or(14, |(_, v)| *v)
+    FONT_SIZES
+        .iter()
+        .find(|(s, _)| *s >= size)
+        .map_or(14, |(_, v)| *v)
 }
 
 fn font_size_points(value: &Json) -> Option<f64> {
     let item = value.get("$enum")?.get("value")?.as_i64()?;
-    FONT_SIZES.iter().find(|(_, v)| *v == item).map(|(s, _)| *s)
+    FONT_SIZES
+        .iter()
+        .find(|(_, v)| *v == item)
+        .map(|(s, _)| *s)
         .or((item == 12).then_some(42.0))
 }
 
@@ -4862,7 +5075,9 @@ fn font_size_points(value: &Json) -> Option<f64> {
 fn font_face_from_enum(value: &Json) -> Option<Json> {
     let item = value.get("$enum")?.get("value")?.as_u64()?;
     let (name, weight, style) = *super::misc_values::LEGACY_FONTS.get(item as usize)?;
-    Some(json!({"$font":{"family":format!("rbxasset://fonts/families/{name}.json"),"weight":weight,"style":style}}))
+    Some(
+        json!({"$font":{"family":format!("rbxasset://fonts/families/{name}.json"),"weight":weight,"style":style}}),
+    )
 }
 
 /// The computed property `key` is the source of, and whether its change is signalled
@@ -4882,7 +5097,11 @@ fn derived_of(class: &str, key: &str) -> Option<(String, bool)> {
 }
 
 /// A write of a computed property goes to the property it is computed from.
-fn derived_write(class: &str, key: &str, value: &Json) -> mlua::Result<Option<(&'static str, Json)>> {
+fn derived_write(
+    class: &str,
+    key: &str,
+    value: &Json,
+) -> mlua::Result<Option<(&'static str, Json)>> {
     if let Some(twin) = super::reflection::brick_color_twin(class, key) {
         return Ok(Some((twin, super::sequences::brick_color3_json(value)?)));
     }
@@ -4906,7 +5125,11 @@ fn enum_item_json(enum_type: &str, value: i64) -> Option<Json> {
 
 /// A property Roblox never replicates, on an object the server sent: the
 /// client sees the class default (or, for `Font`, the face's legacy font).
-fn not_replicated_default(class: &str, key: &str, face: impl FnOnce() -> Option<Json>) -> Option<Json> {
+fn not_replicated_default(
+    class: &str,
+    key: &str,
+    face: impl FnOnce() -> Option<Json>,
+) -> Option<Json> {
     if !is_not_replicated(class, key) {
         return super::compat_members::client_default(class, key);
     }
@@ -4923,8 +5146,15 @@ pub(crate) fn instance_new_default(class: &str, key: &str) -> Option<Json> {
     // default here would shadow the live value for parts scripts create.
     if matches!(
         key,
-        "AssemblyLinearVelocity" | "AssemblyAngularVelocity" | "AssemblyCenterOfMass" | "AssemblyMass"
-            | "AssemblyRootPart" | "Velocity" | "RotVelocity" | "Mass" | "CenterOfMass"
+        "AssemblyLinearVelocity"
+            | "AssemblyAngularVelocity"
+            | "AssemblyCenterOfMass"
+            | "AssemblyMass"
+            | "AssemblyRootPart"
+            | "Velocity"
+            | "RotVelocity"
+            | "Mass"
+            | "CenterOfMass"
     ) {
         return None;
     }
@@ -4936,7 +5166,10 @@ pub(crate) fn instance_new_default(class: &str, key: &str) -> Option<Json> {
     // `/$enum/name` too (camera projection, physics modes, ...), so add it.
     if let Some(item) = value.get_mut("$enum").and_then(Json::as_object_mut) {
         if !item.contains_key("name") {
-            let (Some(kind), Some(number)) = (item.get("type").and_then(Json::as_str), item.get("value").and_then(Json::as_i64)) else {
+            let (Some(kind), Some(number)) = (
+                item.get("type").and_then(Json::as_str),
+                item.get("value").and_then(Json::as_i64),
+            ) else {
                 return Some(value);
             };
             if let Some((name, _)) = super::enums::catalog_items(kind)
@@ -4953,7 +5186,12 @@ pub(crate) fn instance_new_default(class: &str, key: &str) -> Option<Json> {
 /// object the script created itself answers Roblox's default instead of an
 /// error. Rove's own default logic has already run by this point; a missing
 /// value on a server object still errors, since the server didn't send it.
-fn default_for_unavailable(ctx: &WorldRef, id: &str, key: &str, error: &mlua::Error) -> Option<Json> {
+fn default_for_unavailable(
+    ctx: &WorldRef,
+    id: &str,
+    key: &str,
+    error: &mlua::Error,
+) -> Option<Json> {
     if !error.to_string().contains("unavailable in snapshot") {
         return None;
     }
@@ -5041,7 +5279,9 @@ fn get_property_from_projected(
         // The server leaves out properties that still hold their default
         // when it creates an object; a Roblox client fills them from the
         // class defaults (ImageLabel.ImageColor3, Shirt.Color3, chat config).
-        if let Some(value) = instance_new_default(class_name, canonical_hidden_property_str(class_name, key)) {
+        if let Some(value) =
+            instance_new_default(class_name, canonical_hidden_property_str(class_name, key))
+        {
             return Ok(value);
         }
     }
@@ -5109,7 +5349,9 @@ fn client_omitted_default(class: &str, key: &str, complete: bool, local: bool) -
             "TeamColor" => Some(json!({"$brickcolor":194})),
             "HasVerifiedBadge" => Some(json!(false)),
             "LocaleId" => Some(json!("en-us")),
-            "MembershipType" => Some(json!({"$enum":{"type":"MembershipType","name":"None","value":0}})),
+            "MembershipType" => {
+                Some(json!({"$enum":{"type":"MembershipType","name":"None","value":0}}))
+            }
             "AccountAge" => Some(json!(0)),
             "IsUnder13" | "Neutral" => Some(json!(true)),
             _ => None,
@@ -5131,10 +5373,18 @@ fn client_omitted_default(class: &str, key: &str, complete: bool, local: bool) -
             }
             "FrameTime" | "HeartbeatTime" | "PhysicsStepTime" => Some(json!(1.0 / 60.0)),
             "HeartbeatTimeMs" | "PhysicsStepTimeMs" => Some(json!(16.6)),
-            "InstanceCount" | "PrimitivesCount" | "MovingPrimitivesCount" | "ContactsCount"
-            | "SceneDrawcallCount" | "SceneTriangleCount" | "ShadowsDrawcallCount"
-            | "ShadowsTriangleCount" | "UI2DDrawcallCount" | "UI2DTriangleCount"
-            | "UI3DDrawcallCount" | "UI3DTriangleCount" => Some(json!(0)),
+            "InstanceCount"
+            | "PrimitivesCount"
+            | "MovingPrimitivesCount"
+            | "ContactsCount"
+            | "SceneDrawcallCount"
+            | "SceneTriangleCount"
+            | "ShadowsDrawcallCount"
+            | "ShadowsTriangleCount"
+            | "UI2DDrawcallCount"
+            | "UI2DTriangleCount"
+            | "UI3DDrawcallCount"
+            | "UI3DTriangleCount" => Some(json!(0)),
             "RenderCPUFrameTime" | "RenderGPUFrameTime" => Some(json!(0.0)),
             "MemoryTrackingEnabled" => Some(json!(true)),
             _ => None,
@@ -5170,8 +5420,12 @@ fn client_omitted_default(class: &str, key: &str, complete: bool, local: bool) -
         return match key {
             "Size" => Some(json!({"$vector3":[2048, 512, 2048]})),
             "Position" => Some(json!({"$vector3":[0, 0, 0]})),
-            "CFrame" => Some(json!({"$cframe":{"position":[0,0,0],"rotation":[1,0,0,0,1,0,0,0,1]}})),
-            "PivotOffset" => Some(json!({"$cframe":{"position":[0,0,0],"rotation":[1,0,0,0,1,0,0,0,1]}})),
+            "CFrame" => {
+                Some(json!({"$cframe":{"position":[0,0,0],"rotation":[1,0,0,0,1,0,0,0,1]}}))
+            }
+            "PivotOffset" => {
+                Some(json!({"$cframe":{"position":[0,0,0],"rotation":[1,0,0,0,1,0,0,0,1]}}))
+            }
             "WaterColor" => Some(json!({"$color3":[0.12,0.5,0.9]})),
             "WaterWaveSize" | "WaterWaveSpeed" => Some(json!(0)),
             "WaterTransparency" => Some(json!(0.1)),
@@ -5222,7 +5476,10 @@ fn value_object_default(class: &str, key: &str) -> Option<Json> {
         return None;
     }
     let value = match class {
-        "NumberValue" | "IntValue" | "FloatValue" | "DoubleConstrainedValue"
+        "NumberValue"
+        | "IntValue"
+        | "FloatValue"
+        | "DoubleConstrainedValue"
         | "IntConstrainedValue" => json!(0),
         "StringValue" => json!(""),
         "BoolValue" => json!(false),
@@ -5286,9 +5543,13 @@ fn gui_object_default(key: &str) -> Option<Json> {
         "BackgroundTransparency" | "Transparency" => json!(0),
         "BorderColor3" => json!({"$color3":[0,0,0]}),
         "BorderSizePixel" => json!(1),
-        "SizeConstraint" => json!({"$enum":{"type":"SizeConstraint","name":"RelativeXY","value":0}}),
+        "SizeConstraint" => {
+            json!({"$enum":{"type":"SizeConstraint","name":"RelativeXY","value":0}})
+        }
         "AutomaticSize" => json!({"$enum":{"type":"AutomaticSize","name":"None","value":0}}),
-        "ClipsDescendants" | "Draggable" | "Selectable" | "Active" | "SelectionGroup" => json!(false),
+        "ClipsDescendants" | "Draggable" | "Selectable" | "Active" | "SelectionGroup" => {
+            json!(false)
+        }
         "Interactable" => json!(true),
         "ZIndex" => json!(1),
         "LayoutOrder" => json!(0),
@@ -5540,7 +5801,8 @@ pub fn set_engine_property(
     revision: Option<u64>,
 ) -> mlua::Result<()> {
     let mut world = ctx.borrow_mut();
-    let unknown = || mlua::Error::RuntimeError("engine update references an unknown instance".into());
+    let unknown =
+        || mlua::Error::RuntimeError("engine update references an unknown instance".into());
     let data = if key == "Name" || key == "Parent" {
         let node = world.nodes.get_mut(id).ok_or_else(unknown)?;
         if key == "Name" {
@@ -5673,8 +5935,6 @@ fn release_address_twin(ctx: &WorldRef, id: &str, key: &str) {
     }
 }
 
-
-
 fn set_property_value(
     lua: &Lua,
     ctx: &WorldRef,
@@ -5703,7 +5963,12 @@ fn set_property_value_watched(
         );
     }
     let class = ctx.borrow().nodes.class_name(id).map(str::to_owned);
-    if let Some((twin, source)) = class.as_deref().map(|class| derived_write(class, key, &value)).transpose()?.flatten() {
+    if let Some((twin, source)) = class
+        .as_deref()
+        .map(|class| derived_write(class, key, &value))
+        .transpose()?
+        .flatten()
+    {
         // Roblox (checked): `BorderColor = Black` signals BorderColor and then
         // BorderColor3; `Font = Arcade` signals FontFace and then Font when it changed.
         if twin.ends_with("Color3") {
@@ -5714,7 +5979,10 @@ fn set_property_value_watched(
     }
     // Roblox (checked) signals a computed view of this property with it: a BrickColor
     // twin just before its colour, Font and FontSize just after FontFace and TextSize.
-    let derived = class.as_deref().filter(|_| watch_derived).and_then(|class| derived_of(class, key));
+    let derived = class
+        .as_deref()
+        .filter(|_| watch_derived)
+        .and_then(|class| derived_of(class, key));
     let derived = match derived {
         Some((name, first))
             if super::signals::has_receivers(lua, ctx, id, "Changed")?
@@ -5767,8 +6035,16 @@ fn set_property_value_watched(
         let Some(target) = ref_id(&value) else {
             return Ok(());
         };
-        let name = world.nodes.header_name(id).map(|n| n.into_owned()).unwrap_or_default();
-        let target = world.nodes.header_name(&target).map(|n| n.into_owned()).unwrap_or_else(|| "NULL".into());
+        let name = world
+            .nodes
+            .header_name(id)
+            .map(|n| n.into_owned())
+            .unwrap_or_default();
+        let target = world
+            .nodes
+            .header_name(&target)
+            .map(|n| n.into_owned())
+            .unwrap_or_else(|| "NULL".into());
         return Err(mlua::Error::RuntimeError(format!(
             "The Parent property of {name} is locked, current parent: NULL, new parent {target}"
         )));
@@ -5859,10 +6135,18 @@ fn set_property_value_watched(
     } else {
         // Header fields are unchanged: an untouched received record keeps its
         // shared form and gains only this data.
-        world.nodes.data_mut(id).unwrap().local_overrides.insert(key.into(), value.clone());
+        world
+            .nodes
+            .data_mut(id)
+            .unwrap()
+            .local_overrides
+            .insert(key.into(), value.clone());
     }
     world.local_revision = world.local_revision.wrapping_add(1).max(1);
-    if matches!(key, "Parent" | "Disabled" | "Enabled" | "RunContext" | "Source") {
+    if matches!(
+        key,
+        "Parent" | "Disabled" | "Enabled" | "RunContext" | "Source"
+    ) {
         world.actor_runnable_revision = world.actor_runnable_revision.wrapping_add(1);
     }
     let revision = world.local_revision;
@@ -6024,11 +6308,16 @@ pub fn ordered_ids(ctx: &WorldRef) -> Vec<String> {
 /// Every live descendant of `root` from the shared child index (no synthetic-holder
 /// filtering), or None when the index cannot answer.
 pub(crate) fn indexed_subtree(world: &World, root: &str, limit: usize) -> Option<Vec<String>> {
-    world.nodes.indexed_descendants(root, &world.node_order, |_| false, limit)
+    world
+        .nodes
+        .indexed_descendants(root, &world.node_order, |_| false, limit)
 }
 
 /// The ids in `ids`, in world order, without copying the whole order.
-pub(crate) fn ordered_ids_in(ctx: &WorldRef, ids: &std::collections::HashSet<String>) -> Vec<String> {
+pub(crate) fn ordered_ids_in(
+    ctx: &WorldRef,
+    ids: &std::collections::HashSet<String>,
+) -> Vec<String> {
     ctx.borrow()
         .node_order
         .iter()
@@ -6038,7 +6327,10 @@ pub(crate) fn ordered_ids_in(ctx: &WorldRef, ids: &std::collections::HashSet<Str
 }
 
 /// The first id in world order that is in `ids`, without copying the order.
-pub(crate) fn first_ordered_id_in(ctx: &WorldRef, ids: &std::collections::HashSet<String>) -> Option<String> {
+pub(crate) fn first_ordered_id_in(
+    ctx: &WorldRef,
+    ids: &std::collections::HashSet<String>,
+) -> Option<String> {
     ctx.borrow()
         .node_order
         .iter()
@@ -6047,7 +6339,10 @@ pub(crate) fn first_ordered_id_in(ctx: &WorldRef, ids: &std::collections::HashSe
 }
 
 /// The first id in world order whose class `matches`, without listing the rest.
-pub(crate) fn first_ordered_matching_id(ctx: &WorldRef, matches: impl Fn(&str) -> bool) -> Option<String> {
+pub(crate) fn first_ordered_matching_id(
+    ctx: &WorldRef,
+    matches: impl Fn(&str) -> bool,
+) -> Option<String> {
     let world = ctx.borrow();
     world
         .node_order
@@ -6067,12 +6362,7 @@ pub(crate) fn ordered_matching_ids(ctx: &WorldRef, matches: impl Fn(&str) -> boo
     world
         .node_order
         .iter()
-        .filter(|id| {
-            world
-                .nodes
-                .class_name(id.as_ref())
-                .is_some_and(&matches)
-        })
+        .filter(|id| world.nodes.class_name(id.as_ref()).is_some_and(&matches))
         .map(|id| id.to_string())
         .collect()
 }
@@ -6121,7 +6411,7 @@ pub fn bump_local_revision(ctx: &WorldRef, id: &str) -> mlua::Result<u64> {
 fn class_parents() -> &'static HashMap<String, Vec<String>> {
     static PARENTS: OnceLock<HashMap<String, Vec<String>>> = OnceLock::new();
     PARENTS.get_or_init(|| {
-        let bytes = include_str!("../../../runtime/class-parents-745.json");
+        let bytes = include_str!("../../../runtime/class-parents-751.json");
         let mut parents = serde_json::from_str::<Json>(bytes)
             .ok()
             .and_then(|v| v.get("parents").cloned())
@@ -6208,7 +6498,11 @@ pub(crate) fn constructor_defaults_for_test(class: &str) -> Option<&'static Json
 }
 
 fn constructor_defaults_map(class: &str) -> Option<&'static JsonMap<String, Json>> {
-    (if class == "Player" { Some(local_player_constructor()) } else { constructor_class(class) })
+    (if class == "Player" {
+        Some(local_player_constructor())
+    } else {
+        constructor_class(class)
+    })
         .and_then(|description| description.get("properties"))
         .and_then(Json::as_object)
 }
@@ -6246,8 +6540,16 @@ pub(crate) fn expand_create_row(row: &mut Json) {
     if !node.contains_key(CONSTRUCTOR_DEFAULTS_MARKER) {
         return;
     }
-    let class = node.get("class_name").and_then(Json::as_str).unwrap_or_default().to_owned();
-    let own = node.get("properties").and_then(Json::as_object).cloned().unwrap_or_default();
+    let class = node
+        .get("class_name")
+        .and_then(Json::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let own = node
+        .get("properties")
+        .and_then(Json::as_object)
+        .cloned()
+        .unwrap_or_default();
     let full = create_row_properties(node, &class, &own).to_map();
     node.remove(CONSTRUCTOR_DEFAULTS_MARKER);
     node.remove(HIDDEN_DEFAULTS_MARKER);
@@ -6393,7 +6695,16 @@ pub fn create_instance(
     class: &str,
     parent: Option<&str>,
 ) -> mlua::Result<Value> {
-    create_initialized_instance(lua, ctx, class, parent, None)
+    create_initialized_instance(lua, ctx, class, parent, None, false)
+}
+
+pub(crate) fn create_internal_instance(
+    lua: &Lua,
+    ctx: &WorldRef,
+    class: &str,
+    parent: Option<&str>,
+) -> mlua::Result<Value> {
+    create_initialized_instance(lua, ctx, class, parent, None, true)
 }
 
 /// Animation downloads arrive as complete initial state. One create row keeps
@@ -6426,7 +6737,7 @@ pub(crate) fn create_animation_node(
             "animation node exceeds supported limits".into(),
         ));
     }
-    create_initialized_instance(lua, ctx, class, parent, Some((name, properties)))
+    create_initialized_instance(lua, ctx, class, parent, Some((name, properties)), false)
 }
 
 /// The constructor description for `class`, or Instance.new's error for a
@@ -6458,7 +6769,9 @@ fn creatable_description(lua: &Lua, class: &str) -> mlua::Result<&'static Json> 
     }
     description
         .filter(|v| v.get("creatable").and_then(Json::as_bool) == Some(true))
-        .ok_or_else(|| mlua::Error::RuntimeError(format!("Unable to create an Instance of type \"{class}\"")))
+        .ok_or_else(|| {
+            mlua::Error::RuntimeError(format!("Unable to create an Instance of type \"{class}\""))
+        })
 }
 
 fn create_initialized_instance(
@@ -6467,8 +6780,16 @@ fn create_initialized_instance(
     class: &str,
     parent: Option<&str>,
     initial: Option<(&str, JsonMap<String, Json>)>,
+    internal: bool,
 ) -> mlua::Result<Value> {
-    let description = creatable_description(lua, class)?;
+    let description = if internal {
+        if !super::enums::api_class_exists(class) {
+            return Err(mlua::Error::RuntimeError(format!("Unable to create an Instance of type \"{class}\"")));
+        }
+        constructor_class(class).unwrap_or(&Json::Null)
+    } else {
+        creatable_description(lua, class)?
+    };
     let parent = parent.map(ToOwned::to_owned);
     // Roblox accepts a destroyed parent here (Instance.new("Folder", gone)
     // parents the new instance to it); only an unknown instance is an error.
@@ -6533,17 +6854,13 @@ fn create_initialized_instance(
         world.nodes.insert(id.clone(), node);
         world.record_order(&id);
     }
-    emit(
-        ctx,
-        "mutations",
-        {
+    emit(ctx, "mutations", {
             let mut row = json!({"kind":"create","node":{"id":id,"class_name":class,"name":name,"parent":initial_parent,
                 "attributes":{},"attributes_known":true,"collection_tags":[],"collection_tags_known":true,
                 "destroyed":false,"server_owned":false,"property_revisions":{}}});
             write_row_properties(row["node"].as_object_mut().unwrap(), &properties);
             row
-        },
-    );
+    });
     if initial.is_some() {
         hierarchy_changed(lua, ctx, &id, None, parent.clone())?;
     } else if let Some(parent) = parent {
@@ -6709,6 +7026,7 @@ fn local_service_supported(class: &str) -> bool {
             | "EncodingService"
             | "ReflectionService"
             | "PathfindingService"
+            | "NavigationService"
             | "CorePackages"
             | "SharedTableRegistry"
             | "TextService"
@@ -6752,6 +7070,9 @@ fn local_service_supported(class: &str) -> bool {
             | "MemoryStoreService"
             | "MessagingService"
             | "AnalyticsService"
+            | "RbxAnalyticsService"
+            | "EventIngestService"
+            | "TelemetryService"
             | "InsertService"
             | "AssetService"
             | "GeometryService"
@@ -6791,8 +7112,17 @@ fn local_service_supported(class: &str) -> bool {
 pub(crate) fn prefers_replicated_service(class: &str) -> bool {
     matches!(
         class,
-        "StarterPlayer" | "StarterPack" | "StarterGui" | "Teams" | "ReplicatedFirst" | "JointsService"
-            | "MaterialService" | "Lighting" | "SoundService" | "LocalizationService" | "Chat"
+        "StarterPlayer"
+            | "StarterPack"
+            | "StarterGui"
+            | "Teams"
+            | "ReplicatedFirst"
+            | "JointsService"
+            | "MaterialService"
+            | "Lighting"
+            | "SoundService"
+            | "LocalizationService"
+            | "Chat"
             | "TextChatService"
     )
 }
@@ -6823,7 +7153,10 @@ pub fn ensure_hidden_ui_container(lua: &Lua, ctx: &WorldRef) -> mlua::Result<Val
             .nodes
             .matching_class_ids(|node_class| node_class == "Folder")
             .filter(|id| {
-                world.nodes.header_name(id).is_some_and(|name| name == "RoveHui")
+                world
+                    .nodes
+                    .header_name(id)
+                    .is_some_and(|name| name == "RoveHui")
                     && world.nodes.parent(id).flatten().as_deref() == Some(coregui_id.as_str())
                     && world.nodes.server_owned(id) == Some(false)
             })
@@ -6905,13 +7238,20 @@ pub fn ensure_client_service(lua: &Lua, ctx: &WorldRef, class: &str) -> mlua::Re
         // the server replicates (StarterPlayer and friends) are the server's
         // instance on a real client, so prefer that over a local copy.
         let container = prefers_replicated_service(class);
-        let local = candidates.iter().find(|id| world.nodes.server_owned(id) == Some(false));
+        let local = candidates
+            .iter()
+            .find(|id| world.nodes.server_owned(id) == Some(false));
         let replicated = candidates.iter().find(|id| {
             world.nodes.server_owned(id) == Some(true)
                 && game_id.is_some()
                 && world.nodes.parent(id).flatten() == game_id
         });
-        let existing_id = if container { replicated.or(local) } else { local }.cloned();
+        let existing_id = if container {
+            replicated.or(local)
+        } else {
+            local
+        }
+        .cloned();
         if let Some(id) = existing_id {
             world.services.insert(class.to_owned(), id.clone());
             Some(id)
@@ -7226,11 +7566,17 @@ fn clone_shared_values(
     properties: &JsonMap<String, Json>,
     defaults: Option<&'static JsonMap<String, Json>>,
 ) -> Option<std::sync::Arc<super::small_map::SmallMap>> {
-    use std::{cell::RefCell, collections::HashMap, sync::{Arc, Weak}};
+    use std::{
+        cell::RefCell,
+        collections::HashMap,
+        sync::{Arc, Weak},
+    };
     fn has_reference(value: &Json) -> bool {
         match value {
             Json::Object(object) => {
-                object.contains_key("$ref") || object.contains_key("$instance_handle") || object.values().any(has_reference)
+                object.contains_key("$ref")
+                    || object.contains_key("$instance_handle")
+                    || object.values().any(has_reference)
             }
             Json::Array(items) => items.iter().any(has_reference),
             _ => false,
@@ -7239,7 +7585,11 @@ fn clone_shared_values(
     thread_local! {
         static SHARED: RefCell<HashMap<String, Weak<super::small_map::SmallMap>>> = RefCell::new(HashMap::new());
     }
-    let default = |key: &str| defaults.and_then(|d| d.get(key)).and_then(|record| record.get("value"));
+    let default = |key: &str| {
+        defaults
+            .and_then(|d| d.get(key))
+            .and_then(|record| record.get("value"))
+    };
     let candidate: Vec<(&String, &Json)> = properties
         .iter()
         .filter(|(key, value)| default(key) != Some(*value) && !has_reference(value))
@@ -7251,7 +7601,9 @@ fn clone_shared_values(
         let mut shared = cell.borrow_mut();
         if let Some(existing) = shared.get(source).and_then(Weak::upgrade) {
             if existing.len() == candidate.len()
-                && candidate.iter().all(|(key, value)| existing.get(key) == Some(*value))
+                && candidate
+                    .iter()
+                    .all(|(key, value)| existing.get(key) == Some(*value))
             {
                 return Some(existing);
             }
@@ -7259,8 +7611,12 @@ fn clone_shared_values(
         if shared.len() >= 4096 {
             shared.retain(|_, held| held.strong_count() > 0);
         }
-        let values: Arc<super::small_map::SmallMap> =
-            Arc::new(candidate.into_iter().map(|(key, value)| (key.clone(), value.clone())).collect());
+        let values: Arc<super::small_map::SmallMap> = Arc::new(
+            candidate
+                .into_iter()
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect(),
+        );
         shared.insert(source.to_owned(), Arc::downgrade(&values));
         Some(values)
     })
@@ -7417,7 +7773,9 @@ pub fn clone_instance_tree(
         // values it got from its source with the other clones of that source.
         let defaults = original.properties.defaults();
         let properties = match clone_shared_values(source_id, &properties, defaults) {
-            Some(shared) => super::property_map::PropertyMap::from_full_sharing(properties, defaults, shared),
+            Some(shared) => {
+                super::property_map::PropertyMap::from_full_sharing(properties, defaults, shared)
+            }
             None => super::property_map::PropertyMap::from_full(properties, defaults),
         };
         let node = Node {
@@ -7457,9 +7815,11 @@ pub fn clone_instance_tree(
         }
     }
     for (source_id, clone_id) in &id_map {
-        let is_script = ctx.borrow().nodes.class_name(source_id).is_some_and(|class| {
-            matches!(class, "Script" | "LocalScript" | "ModuleScript")
-        });
+        let is_script = ctx
+            .borrow()
+            .nodes
+            .class_name(source_id)
+            .is_some_and(|class| matches!(class, "Script" | "LocalScript" | "ModuleScript"));
         if is_script {
             super::lifecycle::record_clone(lua, source_id, clone_id)?;
         }
@@ -7559,7 +7919,12 @@ pub fn destroy_instance(lua: &Lua, ctx: &WorldRef, root_id: &str) -> mlua::Resul
         let world = ctx.borrow();
         selected
             .iter()
-            .filter(|id| matches!(world.nodes.class_name(id), Some("Script" | "LocalScript" | "ModuleScript")))
+            .filter(|id| {
+                matches!(
+                    world.nodes.class_name(id),
+                    Some("Script" | "LocalScript" | "ModuleScript")
+                )
+            })
             .cloned()
             .collect()
     };
@@ -7687,7 +8052,12 @@ fn stub_cannot_have_property_entry(
 /// The part of `stub_cannot_have_property_entry` that depends only on the
 /// class and the name: true when a stub of the class always has an answer
 /// for the property, whatever the server sent.
-fn stub_property_always_answers(world: &World, class: &str, raw_key: &str, property_key: &str) -> bool {
+fn stub_property_always_answers(
+    world: &World,
+    class: &str,
+    raw_key: &str,
+    property_key: &str,
+) -> bool {
     // Client-side defaults (RunContext, locale ids ...) answer properties
     // the server never sends.
     if super::compat_members::client_default(class, property_key).is_some()
@@ -7829,7 +8199,9 @@ fn try_luau_property_from_stub(
         return None;
     }
     if let Some(v) = projected.property_vec3(key) {
-        if v.iter().all(|x| x.is_finite() && x.abs() <= f32::MAX as f64) {
+        if v.iter()
+            .all(|x| x.is_finite() && x.abs() <= f32::MAX as f64)
+        {
             return Some(Ok(Value::Vector(mlua::Vector::new(
                 v[0] as f32,
                 v[1] as f32,
@@ -7841,11 +8213,14 @@ fn try_luau_property_from_stub(
     if let Some(c) = projected.property_color3(key) {
         if c.iter().all(|x| x.is_finite()) {
             return Some(
-                lua.create_userdata(super::numeric::Color3 {
+                lua.create_userdata(
+                    super::numeric::Color3 {
                     r: c[0],
                     g: c[1],
                     b: c[2],
-                }.to_f32())
+                    }
+                    .to_f32(),
+                )
                 .map(Value::UserData),
             );
         }
@@ -7944,7 +8319,9 @@ impl UserData for InstanceHandle {
     fn add_fields<F: UserDataFields<Self>>(fields: &mut F) {
         fields.add_meta_field("__type", "Instance");
         for name in ["GetService", "service", "FindService"] {
-            fields.add_field_method_get(name, move |lua, this| service_provider_member(lua, this, name));
+            fields.add_field_method_get(name, move |lua, this| {
+                service_provider_member(lua, this, name)
+            });
         }
         fields.add_field_method_get("Name", |lua, this| {
             let ctx = this.ctx()?;
@@ -8009,7 +8386,9 @@ impl UserData for InstanceHandle {
             // `p.Parent = p`: the value is this very handle, which the setter
             // holds borrowed, so its id cannot be read. Roblox's message (a
             // service's locked Parent is reported first).
-            if parent_id.is_none() && matches!(&parent, Value::UserData(ud) if ud.borrow::<Self>().is_err()) {
+            if parent_id.is_none()
+                && matches!(&parent, Value::UserData(ud) if ud.borrow::<Self>().is_err())
+            {
                 if let Some(message) =
                     locked_instance_error(&ctx, &this.id, LockedAction::Parent(Some(&this.id)))
                 {
@@ -8017,7 +8396,9 @@ impl UserData for InstanceHandle {
                 }
                 let world = ctx.borrow();
                 let own = instance_full_name(&world, &this.id).unwrap_or_default();
-                return Err(mlua::Error::RuntimeError(format!("Attempt to set {own} as its own parent")));
+                return Err(mlua::Error::RuntimeError(format!(
+                    "Attempt to set {own} as its own parent"
+                )));
             }
             if !parent.is_nil() && !instance_belongs_to(&parent, &ctx) {
                 return Err(mlua::Error::RuntimeError(
@@ -8730,12 +9111,15 @@ impl UserData for InstanceHandle {
                         }
                         if let Some(attr_name) = name.strip_prefix("$Attribute") {
                             if !attr_name.is_empty() && !attr_name.starts_with("RBX") {
-                                let attr_val = ctx
-                                    .borrow()
-                                    .nodes
-                                    .attribute(parent_id, attr_name);
+                                let attr_val = ctx.borrow().nodes.attribute(parent_id, attr_name);
                                 if let Some(val) = attr_val {
-                                    sync_attribute_child(lua, &ctx, parent_id, attr_name, Some(&val))?;
+                                    sync_attribute_child(
+                                        lua,
+                                        &ctx,
+                                        parent_id,
+                                        attr_name,
+                                        Some(&val),
+                                    )?;
                                     let world = ctx.borrow();
                                     return Ok(world.nodes.child_named(
                                         parent_id,
@@ -8921,7 +9305,10 @@ impl UserData for InstanceHandle {
         methods.add_method("Clone", |lua, this, ()| {
             let ctx = this.ctx()?;
             // Roblox (checked): these two services clone to nil.
-            if matches!(ctx.borrow().nodes.class_name(&this.id), Some("RunService" | "LogService")) {
+            if matches!(
+                ctx.borrow().nodes.class_name(&this.id),
+                Some("RunService" | "LogService")
+            ) {
                 return Ok(Value::Nil);
             }
             if let Some(message) = locked_instance_error(&ctx, &this.id, LockedAction::Clone) {
@@ -8935,9 +9322,10 @@ impl UserData for InstanceHandle {
             let own = {
                 let world = ctx.borrow();
                 let class = world.nodes.class_name(&this.id).unwrap_or_default();
-                class_chain(class).iter().filter(|ancestor| ancestor.as_str() != "Instance").find_map(|ancestor| {
-                    world.methods.get(&(ancestor.as_str(), "Remove")).cloned()
-                })
+                class_chain(class)
+                    .iter()
+                    .filter(|ancestor| ancestor.as_str() != "Instance")
+                    .find_map(|ancestor| world.methods.get(&(ancestor.as_str(), "Remove")).cloned())
             };
             if let Some(method) = own {
                 return method(lua, &ctx, &this.id, args);
@@ -9093,14 +9481,19 @@ impl UserData for InstanceHandle {
             |lua, this, (name, value): (String, Value)| {
                 // Roblox's own messages (checked on a live server).
                 if name.is_empty() {
-                    return Err(mlua::Error::RuntimeError("Attribute name cannot be empty (\"\")".into()));
+                    return Err(mlua::Error::RuntimeError(
+                        "Attribute name cannot be empty (\"\")".into(),
+                    ));
                 }
                 if name.len() > 100 {
                     return Err(mlua::Error::RuntimeError(format!(
                         "Attribute name exceeds 100 character limit (\"{name}\")"
                     )));
                 }
-                if let Some(bad) = name.chars().find(|c| !(c.is_ascii_alphanumeric() || "_./-".contains(*c))) {
+                if let Some(bad) = name
+                    .chars()
+                    .find(|c| !(c.is_ascii_alphanumeric() || "_./-".contains(*c)))
+                {
                     return Err(mlua::Error::RuntimeError(format!(
                         "Attribute name contains illegal character '{bad}' (\"{name}\")"
                     )));
@@ -9123,10 +9516,12 @@ impl UserData for InstanceHandle {
                         value = Value::Nil;
                         None
                     }
-                    Value::UserData(_) | Value::LightUserData(_) => match luau_typeof(lua, &value).as_str() {
-                        "Instance" | "Vector3" | "Vector2" | "CFrame" | "Color3" | "BrickColor" | "UDim"
-                        | "UDim2" | "Rect" | "NumberRange" | "NumberSequence" | "ColorSequence" | "Font"
-                        | "EnumItem" | "TweenInfo" => None,
+                    Value::UserData(_) | Value::LightUserData(_) => match luau_typeof(lua, &value)
+                        .as_str()
+                    {
+                        "Instance" | "Vector3" | "Vector2" | "CFrame" | "Color3" | "BrickColor"
+                        | "UDim" | "UDim2" | "Rect" | "NumberRange" | "NumberSequence"
+                        | "ColorSequence" | "Font" | "EnumItem" | "TweenInfo" => None,
                         "Enum" | "Enums" | "userdata" => {
                             value = Value::Nil;
                             None
@@ -9254,7 +9649,12 @@ fn remembered(
     key: &str,
     compute: impl FnOnce() -> bool,
 ) -> bool {
-    if let Some(known) = memo.with(|known| known.borrow().get(class).and_then(|keys| keys.get(key).copied())) {
+    if let Some(known) = memo.with(|known| {
+        known
+            .borrow()
+            .get(class)
+            .and_then(|keys| keys.get(key).copied())
+    }) {
         return known;
     }
     let found = compute();
@@ -9280,7 +9680,9 @@ fn api_enum_property(class: &str, key: &str) -> bool {
         static KNOWN: ClassKeyMemo = RefCell::new(FastMap::default());
     }
     remembered(&KNOWN, class, key, || {
-        class_chain(class).iter().any(|current| super::enums::property_is_enum(current, key))
+        class_chain(class)
+            .iter()
+            .any(|current| super::enums::property_is_enum(current, key))
             || super::reflection::is_enum_property(class, key)
     })
 }
@@ -9452,7 +9854,11 @@ fn refresh_globals(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
 /// Visual-effect methods. A headless client draws nothing, so these only
 /// check their arguments the way Roblox does; effect scripts that call them
 /// (`emitter:Emit(20)` is everywhere) keep running instead of erroring.
-fn effect_method(name: &'static str, optional_number: bool, args: MultiValue) -> mlua::Result<MultiValue> {
+fn effect_method(
+    name: &'static str,
+    optional_number: bool,
+    args: MultiValue,
+) -> mlua::Result<MultiValue> {
     let mut args = args.into_iter();
     match args.next() {
         None | Some(Value::Nil) => {}
@@ -9464,7 +9870,9 @@ fn effect_method(name: &'static str, optional_number: bool, args: MultiValue) ->
             )));
         }
         Some(_) => {
-            return Err(mlua::Error::RuntimeError(format!("{name} takes no arguments")));
+            return Err(mlua::Error::RuntimeError(format!(
+                "{name} takes no arguments"
+            )));
         }
     }
     Ok(MultiValue::new())
@@ -9473,10 +9881,20 @@ fn effect_method(name: &'static str, optional_number: bool, args: MultiValue) ->
 fn emitter_emit(_: &Lua, _: &WorldRef, _: &str, args: MultiValue) -> mlua::Result<MultiValue> {
     effect_method("Emit", true, args)
 }
-fn emitter_fast_forward(_: &Lua, _: &WorldRef, _: &str, args: MultiValue) -> mlua::Result<MultiValue> {
+fn emitter_fast_forward(
+    _: &Lua,
+    _: &WorldRef,
+    _: &str,
+    args: MultiValue,
+) -> mlua::Result<MultiValue> {
     effect_method("FastForward", true, args)
 }
-fn beam_set_texture_offset(_: &Lua, _: &WorldRef, _: &str, args: MultiValue) -> mlua::Result<MultiValue> {
+fn beam_set_texture_offset(
+    _: &Lua,
+    _: &WorldRef,
+    _: &str,
+    args: MultiValue,
+) -> mlua::Result<MultiValue> {
     effect_method("SetTextureOffset", true, args)
 }
 fn effect_clear(_: &Lua, _: &WorldRef, _: &str, args: MultiValue) -> mlua::Result<MultiValue> {
@@ -9495,7 +9913,9 @@ fn body_part_arg(ctx: &WorldRef, method: &str, args: MultiValue) -> mlua::Result
         mlua::Error::RuntimeError(format!("Argument 1 missing or nil to '{method}'"))
     })?;
     if !is_a(ctx, &id, "BasePart") {
-        return Err(mlua::Error::RuntimeError(format!("{method} expects a BasePart")));
+        return Err(mlua::Error::RuntimeError(format!(
+            "{method} expects a BasePart"
+        )));
     }
     Ok(id)
 }
@@ -9518,16 +9938,28 @@ fn is_inside(ctx: &WorldRef, id: &str, ancestor: &str) -> bool {
 }
 
 fn enum_value(lua: &Lua, ctx: &WorldRef, kind: &str, value: u32) -> mlua::Result<MultiValue> {
-    Ok(MultiValue::from_vec(vec![value_from_json(lua, ctx, &json!({"$enum": {"type": kind, "value": value}}))?]))
+    Ok(MultiValue::from_vec(vec![value_from_json(
+        lua,
+        ctx,
+        &json!({"$enum": {"type": kind, "value": value}}),
+    )?]))
 }
 
-
-
 /// Enum.Limb for an R6 or R15 body part of this character; Unknown otherwise.
-fn humanoid_get_limb(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Result<MultiValue> {
+fn humanoid_get_limb(
+    lua: &Lua,
+    ctx: &WorldRef,
+    id: &str,
+    args: MultiValue,
+) -> mlua::Result<MultiValue> {
     let part = body_part_arg(ctx, "GetLimb", args)?;
     let inside = humanoid_character(ctx, id).is_some_and(|c| is_inside(ctx, &part, &c));
-    let name = ctx.borrow().nodes.header_name(&part).map(|n| n.into_owned()).unwrap_or_default();
+    let name = ctx
+        .borrow()
+        .nodes
+        .header_name(&part)
+        .map(|n| n.into_owned())
+        .unwrap_or_default();
     let limb = if !inside {
         6
     } else {
@@ -9545,10 +9977,20 @@ fn humanoid_get_limb(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> m
 }
 
 /// Enum.BodyPartR15 for an R15 body part of this character; Unknown otherwise.
-fn humanoid_get_body_part_r15(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Result<MultiValue> {
+fn humanoid_get_body_part_r15(
+    lua: &Lua,
+    ctx: &WorldRef,
+    id: &str,
+    args: MultiValue,
+) -> mlua::Result<MultiValue> {
     let part = body_part_arg(ctx, "GetBodyPartR15", args)?;
     let inside = humanoid_character(ctx, id).is_some_and(|c| is_inside(ctx, &part, &c));
-    let name = ctx.borrow().nodes.header_name(&part).map(|n| n.into_owned()).unwrap_or_default();
+    let name = ctx
+        .borrow()
+        .nodes
+        .header_name(&part)
+        .map(|n| n.into_owned())
+        .unwrap_or_default();
     let value = if !inside {
         17
     } else {
@@ -9579,7 +10021,10 @@ fn humanoid_get_body_part_r15(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiVa
 
 fn arg_instance(args: &[Value], index: usize, method: &str) -> mlua::Result<String> {
     args.get(index).and_then(instance_id).ok_or_else(|| {
-        mlua::Error::RuntimeError(format!("Argument {} missing or nil to '{method}'", index + 1))
+        mlua::Error::RuntimeError(format!(
+            "Argument {} missing or nil to '{method}'",
+            index + 1
+        ))
     })
 }
 
@@ -9592,12 +10037,19 @@ fn arg_number(args: &[Value], index: usize, method: &str) -> mlua::Result<f64> {
             index + 1,
             other.type_name()
         ))),
-        None => Err(mlua::Error::RuntimeError(format!("Argument {} missing or nil to '{method}'", index + 1))),
+        None => Err(mlua::Error::RuntimeError(format!(
+            "Argument {} missing or nil to '{method}'",
+            index + 1
+        ))),
     }
 }
 
-
-fn mps_prompt_subscription(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Result<MultiValue> {
+fn mps_prompt_subscription(
+    lua: &Lua,
+    ctx: &WorldRef,
+    id: &str,
+    args: MultiValue,
+) -> mlua::Result<MultiValue> {
     // Subscription ids are strings ("EXP-..."); the Finished event passes it back.
     let list: Vec<Value> = args.into_iter().collect();
     let player = arg_instance(&list, 0, "PromptSubscriptionPurchase")?;
@@ -9607,11 +10059,14 @@ fn mps_prompt_subscription(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue
         ctx,
         id,
         "PromptSubscriptionPurchaseFinished",
-        MultiValue::from_vec(vec![instance(lua, ctx, &player)?, subscription, Value::Boolean(false)]),
+        MultiValue::from_vec(vec![
+            instance(lua, ctx, &player)?,
+            subscription,
+            Value::Boolean(false),
+        ]),
     )?;
     Ok(MultiValue::new())
 }
-
 
 #[derive(Default)]
 struct CameraRolls(HashMap<(usize, String), f64>);
@@ -9623,7 +10078,12 @@ fn camera_get_roll(lua: &Lua, ctx: &WorldRef, id: &str, _: MultiValue) -> mlua::
         .unwrap_or(0.0);
     Ok(MultiValue::from_vec(vec![Value::Number(roll)]))
 }
-fn camera_set_roll(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Result<MultiValue> {
+fn camera_set_roll(
+    lua: &Lua,
+    ctx: &WorldRef,
+    id: &str,
+    args: MultiValue,
+) -> mlua::Result<MultiValue> {
     let args: Vec<Value> = args.into_iter().collect();
     let roll = arg_number(&args, 0, "SetRoll")?;
     if lua.app_data_ref::<CameraRolls>().is_none() {
@@ -9634,27 +10094,43 @@ fn camera_set_roll(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlu
     }
     Ok(MultiValue::new())
 }
-fn camera_zoom_to_extents(_: &Lua, _: &WorldRef, _: &str, _: MultiValue) -> mlua::Result<MultiValue> {
+fn camera_zoom_to_extents(
+    _: &Lua,
+    _: &WorldRef,
+    _: &str,
+    _: MultiValue,
+) -> mlua::Result<MultiValue> {
     Ok(MultiValue::new())
 }
 
 fn empty_list(lua: &Lua, _: &WorldRef, _: &str, _: MultiValue) -> mlua::Result<MultiValue> {
-    Ok(MultiValue::from_vec(vec![Value::Table(lua.create_table()?)]))
+    Ok(MultiValue::from_vec(vec![Value::Table(
+        lua.create_table()?,
+    )]))
 }
 fn always_false(_: &Lua, _: &WorldRef, _: &str, _: MultiValue) -> mlua::Result<MultiValue> {
     Ok(MultiValue::from_vec(vec![Value::Boolean(false)]))
 }
 fn empty_string(lua: &Lua, _: &WorldRef, _: &str, _: MultiValue) -> mlua::Result<MultiValue> {
-    Ok(MultiValue::from_vec(vec![Value::String(lua.create_string("")?)]))
+    Ok(MultiValue::from_vec(vec![Value::String(
+        lua.create_string("")?,
+    )]))
 }
 
 /// The character a key types on a US keyboard: letters and digits.
-fn uis_string_for_keycode(lua: &Lua, _: &WorldRef, _: &str, args: MultiValue) -> mlua::Result<MultiValue> {
+fn uis_string_for_keycode(
+    lua: &Lua,
+    _: &WorldRef,
+    _: &str,
+    args: MultiValue,
+) -> mlua::Result<MultiValue> {
     let key = args.into_iter().next().unwrap_or(Value::Nil);
     let name: String = lua
         .load("local k = ... return typeof(k) == 'EnumItem' and k.EnumType == Enum.KeyCode and k.Name or ''")
         .call(key)?;
-    const DIGITS: [&str; 10] = ["Zero", "One", "Two", "Three", "Four", "Five", "Six", "Seven", "Eight", "Nine"];
+    const DIGITS: [&str; 10] = [
+        "Zero", "One", "Two", "Three", "Four", "Five", "Six", "Seven", "Eight", "Nine",
+    ];
     let text = if name.len() == 1 && name.chars().all(|c| c.is_ascii_uppercase()) {
         name
     } else if let Some(digit) = DIGITS.iter().position(|d| *d == name) {
@@ -9662,43 +10138,160 @@ fn uis_string_for_keycode(lua: &Lua, _: &WorldRef, _: &str, args: MultiValue) ->
     } else {
         String::new()
     };
-    Ok(MultiValue::from_vec(vec![Value::String(lua.create_string(&text)?)]))
+    Ok(MultiValue::from_vec(vec![Value::String(
+        lua.create_string(&text)?,
+    )]))
 }
 
 /// Server-only methods, with the exact error the Roblox client raises when a
 /// LocalScript calls them (strings from RobloxPlayer 0.747). Scripts that
 /// pcall these and read the message see what they would on Roblox.
 const SERVER_ONLY_METHODS: &[(&str, &[&str], &str)] = &[
-    ("BasePart", &["GetNetworkOwner", "GetNetworkOwnershipAuto", "SetNetworkOwner", "SetNetworkOwnershipAuto", "CanSetNetworkOwnership"],
-        "Network Ownership API can only be called from the Server."),
-    ("BasePart", &["IntersectAsync", "SubtractAsync", "UnionAsync"], "CSG API can only be called from the Server."),
-    ("Model", &["AddPersistentPlayer", "GetPersistentPlayers", "RemovePersistentPlayer"],
-        "PersistentPerPlayer API can only be called from the Server."),
-    ("Players", &["BanAsync"], "BanAsync() can only be called on the server"),
-    ("Players", &["UnbanAsync"], "UnbanAsync() can only be called on the server"),
-    ("Players", &["GetBanHistoryAsync"], "GetBanHistoryAsync() can only be called on the server"),
-    ("Player", &["LoadCharacter", "LoadCharacterAsync"], "LoadCharacter can only be called by the backend server"),
-    ("HttpService", &["GetAsync", "PostAsync", "RequestAsync"], "Http requests can only be executed by game server"),
-    ("MarketplaceService", &["BindReceiptHandler"], "BindReceiptHandler can only be called from the server"),
-    ("MarketplaceService", &["GetUsersPriceLevelsAsync"], "MarketplaceService:GetUsersPriceLevelsAsync() can only be called on the server"),
-    ("RemoteEvent", &["FireAllClients"], "FireAllClients can only be called from the server"),
-    ("RemoteEvent", &["FireClient"], "FireClient can only be called from the server"),
-    ("UnreliableRemoteEvent", &["FireAllClients"], "FireAllClients can only be called from the server"),
-    ("UnreliableRemoteEvent", &["FireClient"], "FireClient can only be called from the server"),
-    ("RemoteFunction", &["InvokeClient"], "InvokeClient can only be called from the server"),
-    ("DataStoreService", &["GetDataStore", "GetGlobalDataStore", "GetOrderedDataStore", "GetRequestBudgetForRequestType", "ListDataStoresAsync"],
-        "DataStore can't be accessed from client"),
-    ("MessagingService", &["PublishAsync", "SubscribeAsync"], "MessagingService can only be executed by game server"),
-    ("MemoryStoreService", &["GetHashMap", "GetQueue", "GetSortedMap", "GetSortedMapAsync"], "MemoryStoreService must be called from a Server."),
-    ("TeleportService", &["ReserveServer", "ReserveServerAsync"], "TeleportService:ReserveServer can only be called by the server."),
-    ("TeleportService", &["GetPlayerPlaceInstanceAsync"], "TeleportService::GetPlayerPlaceInstanceAsync can only be called from the server."),
-    ("TeleportService", &["TeleportToPrivateServer"], "TeleportToPrivateServer can only be called from the server"),
-    ("AnalyticsService", &["GetPlayerSegmentsAsync"], "AnalyticsService:GetPlayerSegmentsAsync can only be called on the server"),
-    ("DataModel", &["BindToClose"], "BindToClose can only be called on the server."),
+    (
+        "BasePart",
+        &[
+            "GetNetworkOwner",
+            "GetNetworkOwnershipAuto",
+            "SetNetworkOwner",
+            "SetNetworkOwnershipAuto",
+            "CanSetNetworkOwnership",
+        ],
+        "Network Ownership API can only be called from the Server.",
+    ),
+    (
+        "BasePart",
+        &["IntersectAsync", "SubtractAsync", "UnionAsync"],
+        "CSG API can only be called from the Server.",
+    ),
+    (
+        "Model",
+        &[
+            "AddPersistentPlayer",
+            "GetPersistentPlayers",
+            "RemovePersistentPlayer",
+        ],
+        "PersistentPerPlayer API can only be called from the Server.",
+    ),
+    (
+        "Players",
+        &["BanAsync"],
+        "BanAsync() can only be called on the server",
+    ),
+    (
+        "Players",
+        &["UnbanAsync"],
+        "UnbanAsync() can only be called on the server",
+    ),
+    (
+        "Players",
+        &["GetBanHistoryAsync"],
+        "GetBanHistoryAsync() can only be called on the server",
+    ),
+    (
+        "Player",
+        &["LoadCharacter", "LoadCharacterAsync"],
+        "LoadCharacter can only be called by the backend server",
+    ),
+    (
+        "HttpService",
+        &["GetAsync", "PostAsync", "RequestAsync"],
+        "Http requests can only be executed by game server",
+    ),
+    (
+        "MarketplaceService",
+        &["BindReceiptHandler"],
+        "BindReceiptHandler can only be called from the server",
+    ),
+    (
+        "MarketplaceService",
+        &["GetUsersPriceLevelsAsync"],
+        "MarketplaceService:GetUsersPriceLevelsAsync() can only be called on the server",
+    ),
+    (
+        "RemoteEvent",
+        &["FireAllClients"],
+        "FireAllClients can only be called from the server",
+    ),
+    (
+        "RemoteEvent",
+        &["FireClient"],
+        "FireClient can only be called from the server",
+    ),
+    (
+        "UnreliableRemoteEvent",
+        &["FireAllClients"],
+        "FireAllClients can only be called from the server",
+    ),
+    (
+        "UnreliableRemoteEvent",
+        &["FireClient"],
+        "FireClient can only be called from the server",
+    ),
+    (
+        "RemoteFunction",
+        &["InvokeClient"],
+        "InvokeClient can only be called from the server",
+    ),
+    (
+        "DataStoreService",
+        &[
+            "GetDataStore",
+            "GetGlobalDataStore",
+            "GetOrderedDataStore",
+            "GetRequestBudgetForRequestType",
+            "ListDataStoresAsync",
+        ],
+        "DataStore can't be accessed from client",
+    ),
+    (
+        "MessagingService",
+        &["PublishAsync", "SubscribeAsync"],
+        "MessagingService can only be executed by game server",
+    ),
+    (
+        "MemoryStoreService",
+        &[
+            "GetHashMap",
+            "GetQueue",
+            "GetSortedMap",
+            "GetSortedMapAsync",
+        ],
+        "MemoryStoreService must be called from a Server.",
+    ),
+    (
+        "TeleportService",
+        &["ReserveServer", "ReserveServerAsync"],
+        "TeleportService:ReserveServer can only be called by the server.",
+    ),
+    (
+        "TeleportService",
+        &["GetPlayerPlaceInstanceAsync"],
+        "TeleportService::GetPlayerPlaceInstanceAsync can only be called from the server.",
+    ),
+    (
+        "TeleportService",
+        &["TeleportToPrivateServer"],
+        "TeleportToPrivateServer can only be called from the server",
+    ),
+    (
+        "AnalyticsService",
+        &["GetPlayerSegmentsAsync"],
+        "AnalyticsService:GetPlayerSegmentsAsync can only be called on the server",
+    ),
+    (
+        "DataModel",
+        &["BindToClose"],
+        "BindToClose can only be called on the server.",
+    ),
 ];
 
 /// Register `method` unless Rove already has a real implementation.
-fn register_method_if_missing(ctx: &WorldRef, class: &'static str, name: &'static str, method: impl Fn(&Lua, &WorldRef, &str, MultiValue) -> mlua::Result<MultiValue> + 'static) {
+fn register_method_if_missing(
+    ctx: &WorldRef,
+    class: &'static str,
+    name: &'static str,
+    method: impl Fn(&Lua, &WorldRef, &str, MultiValue) -> mlua::Result<MultiValue> + 'static,
+) {
     if ctx.borrow().methods.get(&(class, name)).is_some() {
         return;
     }
@@ -9709,27 +10302,44 @@ fn register_server_only_methods(ctx: &WorldRef) {
     for (class, methods, message) in SERVER_ONLY_METHODS {
         for name in *methods {
             let message: &'static str = message;
-            register_method_if_missing(ctx, class, name, move |_, _, _, _| Err(mlua::Error::RuntimeError(message.into())));
+            register_method_if_missing(ctx, class, name, move |_, _, _, _| {
+                Err(mlua::Error::RuntimeError(message.into()))
+            });
         }
     }
 }
 
 fn register_effect_methods(ctx: &WorldRef) {
     register_server_only_methods(ctx);
-    register_method_if_missing(ctx, "MarketplaceService", "PromptSubscriptionPurchase", mps_prompt_subscription);
+    register_method_if_missing(
+        ctx,
+        "MarketplaceService",
+        "PromptSubscriptionPurchase",
+        mps_prompt_subscription,
+    );
     register_method_if_missing(ctx, "Camera", "GetRoll", camera_get_roll);
     register_method_if_missing(ctx, "Camera", "SetRoll", camera_set_roll);
     register_method_if_missing(ctx, "Camera", "ZoomToExtents", camera_zoom_to_extents);
     // Roblox (checked on a server): without a gamepad the cursor stays off;
     // EnableGamepadCursor takes nil or an Instance, else "Unable to cast value to Object".
-    register_method_if_missing(ctx, "GamepadService", "DisableGamepadCursor", |_, _, _, _| Ok(MultiValue::new()));
-    register_method_if_missing(ctx, "GamepadService", "EnableGamepadCursor", |_, _, _, args| {
-        match args.front() {
+    register_method_if_missing(
+        ctx,
+        "GamepadService",
+        "DisableGamepadCursor",
+        |_, _, _, _| Ok(MultiValue::new()),
+    );
+    register_method_if_missing(
+        ctx,
+        "GamepadService",
+        "EnableGamepadCursor",
+        |_, _, _, args| match args.front() {
             None | Some(Value::Nil) => Ok(MultiValue::new()),
             Some(value) if instance_id(value).is_some() => Ok(MultiValue::new()),
-            Some(_) => Err(mlua::Error::RuntimeError("Unable to cast value to Object".into())),
-        }
-    });
+            Some(_) => Err(mlua::Error::RuntimeError(
+                "Unable to cast value to Object".into(),
+            )),
+        },
+    );
     // A headless client has no gamepads, sensors or on-screen keyboard.
     register_method_if_missing(ctx, "UserInputService", "GetConnectedGamepads", empty_list);
     register_method_if_missing(ctx, "UserInputService", "GetNavigationGamepads", empty_list);
@@ -9740,9 +10350,19 @@ fn register_effect_methods(ctx: &WorldRef) {
     register_method_if_missing(ctx, "UserInputService", "IsGamepadButtonDown", always_false);
     register_method_if_missing(ctx, "GuiService", "GetEmotesMenuOpen", always_false);
     register_method_if_missing(ctx, "UserInputService", "GetImageForKeyCode", empty_string);
-    register_method_if_missing(ctx, "UserInputService", "GetStringForKeyCode", uis_string_for_keycode);
+    register_method_if_missing(
+        ctx,
+        "UserInputService",
+        "GetStringForKeyCode",
+        uis_string_for_keycode,
+    );
     register_method_if_missing(ctx, "Humanoid", "GetLimb", humanoid_get_limb);
-    register_method_if_missing(ctx, "Humanoid", "GetBodyPartR15", humanoid_get_body_part_r15);
+    register_method_if_missing(
+        ctx,
+        "Humanoid",
+        "GetBodyPartR15",
+        humanoid_get_body_part_r15,
+    );
     register_method_if_missing(ctx, "ParticleEmitter", "Emit", emitter_emit);
     register_method_if_missing(ctx, "ParticleEmitter", "FastForward", emitter_fast_forward);
     register_method_if_missing(ctx, "ParticleEmitter", "Clear", effect_clear);
@@ -9804,13 +10424,18 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
             // (numbers convert) read up to a NUL; an unknown class is reported
             // before a bad parent, and the parent must be nil or an Instance.
             let class = super::ctor_args::check_string(lua, &args, 0, "new")?;
-            let class = String::from_utf8_lossy(super::ctor_args::c_str(&class.as_bytes())).into_owned();
+            let class =
+                String::from_utf8_lossy(super::ctor_args::c_str(&class.as_bytes())).into_owned();
             let parent = match args.get(1) {
                 None | Some(Value::Nil) => None,
-                Some(Value::UserData(ud)) if ud.borrow::<InstanceHandle>().is_ok() => Some(ud.clone()),
+                Some(Value::UserData(ud)) if ud.borrow::<InstanceHandle>().is_ok() => {
+                    Some(ud.clone())
+                }
                 Some(_) => {
                     creatable_description(lua, &class)?;
-                    return Err(super::ctor_args::arg_error(lua, &args, 1, "new", "Instance"));
+                    return Err(super::ctor_args::arg_error(
+                        lua, &args, 1, "new", "Instance",
+                    ));
                 }
             };
             let parent_id = if let Some(parent) = parent {
@@ -10108,8 +10733,23 @@ fn service_lookup_names_class(name: &str) -> bool {
     (super::enums::api_name_known(name) && !matches!(name, "Enum" | "Test"))
         || matches!(
             name,
-            "part" | "players" | "lighting" | "workspace" | "model" | "tool" | "sound" | "script"
-                | "new" | "number" | "table" | "value" | "name" | "parent" | "x" | "function" | "nil"
+            "part"
+                | "players"
+                | "lighting"
+                | "workspace"
+                | "model"
+                | "tool"
+                | "sound"
+                | "script"
+                | "new"
+                | "number"
+                | "table"
+                | "value"
+                | "name"
+                | "parent"
+                | "x"
+                | "function"
+                | "nil"
         )
 }
 
@@ -10120,27 +10760,44 @@ fn service_lookup_names_class(name: &str) -> bool {
 /// fails, and children are not matched (`part.thing` misses a child "Thing").
 /// A method found this way is a different function from the canonical one
 /// (`part.getMass ~= part.GetMass`), the same one on every read.
-fn lower_case_member_read(lua: &Lua, this: &InstanceHandle, key: &str, error: mlua::Error) -> mlua::Result<Value> {
+fn lower_case_member_read(
+    lua: &Lua,
+    this: &InstanceHandle,
+    key: &str,
+    error: mlua::Error,
+) -> mlua::Result<Value> {
     let text = error.to_string();
     if !(text.contains("is not a valid member") || text.contains("unavailable in snapshot")) {
         return Err(error);
     }
     let mut chars = key.chars();
-    let Some(first) = chars.next().filter(char::is_ascii_lowercase) else { return Err(error) };
+    let Some(first) = chars.next().filter(char::is_ascii_lowercase) else {
+        return Err(error);
+    };
     let upper = format!("{}{}", first.to_ascii_uppercase(), chars.as_str());
-    let Ok(ctx) = this.ctx() else { return Err(error) };
+    let Ok(ctx) = this.ctx() else {
+        return Err(error);
+    };
     let declared = {
         let world = ctx.borrow();
-        let class = world.nodes.class_name(&this.id).unwrap_or_default().to_owned();
+        let class = world
+            .nodes
+            .class_name(&this.id)
+            .unwrap_or_default()
+            .to_owned();
         // Not for a property scripts cannot use: its read would find a child by that name.
         !class.is_empty()
-            && class_chain(&class).iter().any(|c| super::enums::api_declares(c, &upper))
+            && class_chain(&class)
+                .iter()
+                .any(|c| super::enums::api_declares(c, &upper))
             && !super::reflection::not_scriptable(&class, &upper)
     };
     if !declared {
         return Err(error);
     }
-    let Ok(Value::UserData(handle)) = instance(lua, &ctx, &this.id) else { return Err(error) };
+    let Ok(Value::UserData(handle)) = instance(lua, &ctx, &this.id) else {
+        return Err(error);
+    };
     let value = match handle.get::<Value>(upper.as_str()) {
         Ok(value) => value,
         // Reading a callback member fails the same way under either spelling.
@@ -10153,8 +10810,11 @@ fn lower_case_member_read(lua: &Lua, this: &InstanceHandle, key: &str, error: ml
 /// A method read under another spelling is its own function on Roblox, the
 /// same one on every read; other values pass through.
 fn distinct_alias(lua: &Lua, value: Value, key: &str) -> mlua::Result<Value> {
-    let Value::Function(function) = value else { return Ok(value) };
-    let cache: mlua::Table = match lua.named_registry_value::<Option<mlua::Table>>("Rove.LowerCaseMethods")? {
+    let Value::Function(function) = value else {
+        return Ok(value);
+    };
+    let cache: mlua::Table =
+        match lua.named_registry_value::<Option<mlua::Table>>("Rove.LowerCaseMethods")? {
         Some(t) => t,
         None => {
             let t = lua.create_table()?;
@@ -10182,12 +10842,20 @@ fn roblox_member_error(this: &InstanceHandle, key: &str, error: mlua::Error) -> 
     }
     let Ok(ctx) = this.ctx() else { return error };
     let world = ctx.borrow();
-    let class = world.nodes.class_name(&this.id).unwrap_or_default().to_owned();
+    let class = world
+        .nodes
+        .class_name(&this.id)
+        .unwrap_or_default()
+        .to_owned();
     // A declared property scripts can't read (MaterialService.PlasticName)
     // is "not a valid member" to scripts on Roblox (checked), like an unknown name.
-    let unscriptable = super::reflection::property(&class, key).is_some_and(|(_, p)| !p.scriptable());
+    let unscriptable =
+        super::reflection::property(&class, key).is_some_and(|(_, p)| !p.scriptable());
     if class.is_empty()
-        || (!unscriptable && class_chain(&class).iter().any(|c| super::enums::api_declares(c, key)))
+        || (!unscriptable
+            && class_chain(&class)
+                .iter()
+                .any(|c| super::enums::api_declares(c, key)))
     {
         return error;
     }
@@ -10227,8 +10895,14 @@ enum LockedAction<'a> {
 /// Services whose Parent assignment reads "Cannot change Parent of type X"
 /// (the others report the locked Parent with both parents).
 const FIXED_PARENT_SERVICES: &[&str] = &[
-    "Lighting", "ReplicatedStorage", "ReplicatedFirst", "SoundService", "Chat", "Teams",
-    "HttpService", "LogService",
+    "Lighting",
+    "ReplicatedStorage",
+    "ReplicatedFirst",
+    "SoundService",
+    "Chat",
+    "Teams",
+    "HttpService",
+    "LogService",
 ];
 
 /// Roblox's error when a script reparents, destroys, removes or clones the
@@ -10254,12 +10928,16 @@ fn locked_instance_error(ctx: &WorldRef, id: &str, action: LockedAction<'_>) -> 
         return Some(match action {
             LockedAction::Clone => "Cannot Clone() Terrain".to_owned(),
             LockedAction::Destroy => "Cannot Destroy() Terrain".to_owned(),
-            LockedAction::Parent(_) | LockedAction::Remove => "Cannot change Parent of type Terrain".to_owned(),
+            LockedAction::Parent(_) | LockedAction::Remove => {
+                "Cannot change Parent of type Terrain".to_owned()
+            }
         });
     }
     let root = class == "DataModel";
     let service = !root
-        && parent.as_deref().is_some_and(|p| world.nodes.class_name(p) == Some("DataModel"))
+        && parent
+            .as_deref()
+            .is_some_and(|p| world.nodes.class_name(p) == Some("DataModel"))
         && super::enums::api_class_is_service(class);
     if !root && !service {
         return None;
@@ -10270,9 +10948,15 @@ fn locked_instance_error(ctx: &WorldRef, id: &str, action: LockedAction<'_>) -> 
         LockedAction::Destroy if root => {
             // Destroying the DataModel stops at its first locked child.
             let first = world.children_of(id).into_iter().find(|child| {
-                world.nodes.class_name(child).is_some_and(super::enums::api_class_is_service)
+                world
+                    .nodes
+                    .class_name(child)
+                    .is_some_and(super::enums::api_class_is_service)
             })?;
-            Some(format!("The Parent property of {} is locked", name_of(Some(&first))))
+            Some(format!(
+                "The Parent property of {} is locked",
+                name_of(Some(&first))
+            ))
         }
         LockedAction::Destroy => Some(format!("The Parent property of {name} is locked")),
         LockedAction::Parent(_) if FIXED_PARENT_SERVICES.contains(&class) => {
@@ -10303,9 +10987,7 @@ fn get_service_member(lua: &Lua, this: &InstanceHandle, name: String) -> mlua::R
             .nodes
             .class_name(&this.id)
             .map(str::to_owned)
-            .ok_or_else(|| {
-                mlua::Error::RuntimeError("instance is not in this world".into())
-            })?;
+            .ok_or_else(|| mlua::Error::RuntimeError("instance is not in this world".into()))?;
         let game_id = world.nodes.first_live_id_of_class("DataModel");
         let is_settings = receiver_class == "UserSettings";
         (
@@ -10354,15 +11036,25 @@ fn get_service_member(lua: &Lua, this: &InstanceHandle, name: String) -> mlua::R
         if service_lookup_names_class(&name) {
             return Ok(Value::Nil);
         }
-        return Err(mlua::Error::RuntimeError(format!("'{name}' is not a valid Service name")));
+        return Err(mlua::Error::RuntimeError(format!(
+            "'{name}' is not a valid Service name"
+        )));
     }
     // Services a Roblox game does not hold: GetService gives nil for most (LoginService,
     // which Pet Simulator 99 asks for) and refuses the rest, as a real server does.
-    if service_lookup_outcomes::SERVICES_GIVING_NIL.binary_search(&name.as_str()).is_ok() {
+    if service_lookup_outcomes::SERVICES_GIVING_NIL
+        .binary_search(&name.as_str())
+        .is_ok()
+    {
         return Ok(Value::Nil);
     }
-    if service_lookup_outcomes::SERVICES_NOT_VALID.binary_search(&name.as_str()).is_ok() {
-        return Err(mlua::Error::RuntimeError(format!("'{name}' is not a valid Service name")));
+    if service_lookup_outcomes::SERVICES_NOT_VALID
+        .binary_search(&name.as_str())
+        .is_ok()
+    {
+        return Err(mlua::Error::RuntimeError(format!(
+            "'{name}' is not a valid Service name"
+        )));
     }
     if let Some((_, message)) = service_lookup_outcomes::SERVICES_REFUSED
         .iter()
@@ -10391,9 +11083,10 @@ fn find_service_member(lua: &Lua, this: &InstanceHandle, name: String) -> mlua::
     let ctx = this.ctx()?;
     let (receiver_is_game, receiver_is_settings, mapped, local_id) = {
         let world = ctx.borrow();
-        let receiver_class = world.nodes.class_name(&this.id).ok_or_else(|| {
-            mlua::Error::RuntimeError("instance is not in this world".into())
-        })?;
+        let receiver_class = world
+            .nodes
+            .class_name(&this.id)
+            .ok_or_else(|| mlua::Error::RuntimeError("instance is not in this world".into()))?;
         let is_settings = receiver_class == "UserSettings";
         let game_id = world.nodes.first_live_id_of_class("DataModel");
         let mapped = if prefers_replicated_service(&name) {
@@ -10441,9 +11134,9 @@ fn find_service_member(lua: &Lua, this: &InstanceHandle, name: String) -> mlua::
         // `'Bogus' is not a valid Service name`, while a class that is no service
         // (`Part`) or one of the legacy lowercase class names gives nil (checked on a
         // Roblox server).
-        None if super::enums::api_known() && !service_lookup_names_class(&name) => {
-            Err(mlua::Error::RuntimeError(format!("'{name}' is not a valid Service name")))
-        }
+        None if super::enums::api_known() && !service_lookup_names_class(&name) => Err(
+            mlua::Error::RuntimeError(format!("'{name}' is not a valid Service name")),
+        ),
         None => Ok(Value::Nil),
     }
 }
@@ -10453,14 +11146,20 @@ fn find_service_member(lua: &Lua, this: &InstanceHandle, name: String) -> mlua::
 /// valid member of Workspace \"Workspace\""). They are field getters, so no
 /// other member lookup pays for the check; each provider hands out one
 /// function per name.
-fn service_provider_member(lua: &Lua, this: &InstanceHandle, name: &'static str) -> mlua::Result<Value> {
+fn service_provider_member(
+    lua: &Lua,
+    this: &InstanceHandle,
+    name: &'static str,
+) -> mlua::Result<Value> {
     let ctx = this.ctx()?;
     {
         let world = ctx.borrow();
         let class = world.nodes.class_name(&this.id).unwrap_or("");
         if !matches!(class, "DataModel" | "UserSettings" | "GlobalSettings") {
             let full = instance_full_name(&world, &this.id).unwrap_or_else(|_| class.to_owned());
-            return Err(mlua::Error::RuntimeError(format!("{name} is not a valid member of {class} \"{full}\"")));
+            return Err(mlua::Error::RuntimeError(format!(
+                "{name} is not a valid member of {class} \"{full}\""
+            )));
         }
     }
     let key = format!("Rove.ServiceProvider.{name}");
@@ -10475,12 +11174,18 @@ fn service_provider_member(lua: &Lua, this: &InstanceHandle, name: &'static str)
         let Some(receiver_ud) = receiver_ud else {
             return Err(mlua::Error::RuntimeError(format!(
                 "Expected ':' not '.' calling member function {}",
-                if name == "FindService" { "FindService" } else { "GetService" }
+                if name == "FindService" {
+                    "FindService"
+                } else {
+                    "GetService"
+                }
             )));
         };
         let service_name = match args.get(1) {
             None | Some(Value::Nil) => {
-                return Err(mlua::Error::RuntimeError("Argument 1 missing or nil".into()))
+                return Err(mlua::Error::RuntimeError(
+                    "Argument 1 missing or nil".into(),
+                ))
             }
             // Roblox reads the name as a reflection string (checked on a server):
             // text up to a NUL, numbers as "%.20g" text, any other value as its
@@ -10504,12 +11209,16 @@ fn not_service_provider(lua: &Lua, ctx: &WorldRef, id: &str, method: &str) -> ml
         fn rove_vm_called_by_namecall(state: *mut mlua::ffi::lua_State) -> std::os::raw::c_int;
     }
     if unsafe { rove_vm_called_by_namecall(lua.current_state_ptr()) } == 0 {
-        return mlua::Error::RuntimeError(format!("Expected ':' not '.' calling member function {method}"));
+        return mlua::Error::RuntimeError(format!(
+            "Expected ':' not '.' calling member function {method}"
+        ));
     }
     let world = ctx.borrow();
     let class = world.nodes.class_name(id).unwrap_or_default().to_owned();
     let name = instance_full_name(&world, id).unwrap_or_else(|_| class.clone());
-    mlua::Error::RuntimeError(format!("{method} is not a valid member of {class} \"{name}\""))
+    mlua::Error::RuntimeError(format!(
+        "{method} is not a valid member of {class} \"{name}\""
+    ))
 }
 
 /// Whether the running `__index` lookup was made by `obj:key(...)`.
@@ -10537,7 +11246,11 @@ struct MemberPlans {
     by_class: RefCell<FastMap<Box<str>, FastMap<Box<[u8]>, MemberPlan>>>,
 }
 
-fn fast_member(lua: &Lua, this: &InstanceHandle, raw_key: &mlua::LuaString) -> Option<mlua::Result<Value>> {
+fn fast_member(
+    lua: &Lua,
+    this: &InstanceHandle,
+    raw_key: &mlua::LuaString,
+) -> Option<mlua::Result<Value>> {
     let plans = lua.app_data_ref::<MemberPlans>()?;
     let ctx = this.ctx().ok()?;
     let bytes = raw_key.as_bytes();
@@ -10593,7 +11306,11 @@ fn fast_member(lua: &Lua, this: &InstanceHandle, raw_key: &mlua::LuaString) -> O
                     && super::movement::received_joint_property(node, "Position").is_none()
                 {
                     if let Some(Ok(p)) = super::movement::part_alias_position(node) {
-                        return Some(Ok(Value::Vector(mlua::Vector::new(p[0] as f32, p[1] as f32, p[2] as f32))));
+                        return Some(Ok(Value::Vector(mlua::Vector::new(
+                            p[0] as f32,
+                            p[1] as f32,
+                            p[2] as f32,
+                        ))));
                     }
                 }
             }
@@ -10602,7 +11319,10 @@ fn fast_member(lua: &Lua, this: &InstanceHandle, raw_key: &mlua::LuaString) -> O
         // answers for it (no session, Attachment or Character rule applies):
         // decode it in place instead of copying the JSON first.
         if key == "CFrame" && !class_is_a(class, "Attachment") {
-            if let Some(value) = entry.full_node().and_then(|node| node.local_overrides.get("CFrame")) {
+            if let Some(value) = entry
+                .full_node()
+                .and_then(|node| node.local_overrides.get("CFrame"))
+            {
                 if value.get("$cframe").is_some() {
                     return Some(value_from_json(lua, &ctx, value));
                 }
@@ -10621,15 +11341,24 @@ fn member_plans(lua: &Lua) -> Option<mlua::AppDataRef<'_, MemberPlans>> {
     lua.app_data_ref::<MemberPlans>()
 }
 
-fn remember_instance_method(lua: &Lua, this: &InstanceHandle, key: &str, function: &mlua::Function) {
+fn remember_instance_method(
+    lua: &Lua,
+    this: &InstanceHandle,
+    key: &str,
+    function: &mlua::Function,
+) {
     // The two fallback spellings a child can shadow are never remembered.
     if matches!(key, "waitForChild" | "getFullName") {
         return;
     }
-    let Some(plans) = member_plans(lua) else { return };
+    let Some(plans) = member_plans(lua) else {
+        return;
+    };
     let Ok(ctx) = this.ctx() else { return };
     let Ok(world) = ctx.try_borrow() else { return };
-    let Some(class) = world.nodes.class_name(&this.id) else { return };
+    let Some(class) = world.nodes.class_name(&this.id) else {
+        return;
+    };
     if plans.generation.get() != world.member_generation {
         plans.by_class.borrow_mut().clear();
         plans.generation.set(world.member_generation);
@@ -10643,7 +11372,14 @@ fn remember_instance_method(lua: &Lua, this: &InstanceHandle, key: &str, functio
 }
 
 /// Called where `__index` is about to read a property the ordinary way.
-fn remember_plain_member(lua: &Lua, world: &World, class: &str, raw_key: &str, key: &str, property_key: &str) {
+fn remember_plain_member(
+    lua: &Lua,
+    world: &World,
+    class: &str,
+    raw_key: &str,
+    key: &str,
+    property_key: &str,
+) {
     if raw_key != key
         || key != property_key
         || class == "DataModel"
@@ -10651,7 +11387,9 @@ fn remember_plain_member(lua: &Lua, world: &World, class: &str, raw_key: &str, k
     {
         return;
     }
-    let Some(plans) = member_plans(lua) else { return };
+    let Some(plans) = member_plans(lua) else {
+        return;
+    };
     if plans.generation.get() != world.member_generation {
         plans.by_class.borrow_mut().clear();
         plans.generation.set(world.member_generation);
@@ -10666,7 +11404,14 @@ fn remember_plain_member(lua: &Lua, world: &World, class: &str, raw_key: &str, k
 }
 
 /// Called where `__index` has ruled out every kind of member but a property.
-fn remember_child_member(lua: &Lua, world: &World, class: &str, raw_key: &str, key: &str, property_key: &str) {
+fn remember_child_member(
+    lua: &Lua,
+    world: &World,
+    class: &str,
+    raw_key: &str,
+    key: &str,
+    property_key: &str,
+) {
     if raw_key != key
         || key != property_key
         || class == "DataModel"
@@ -10674,7 +11419,9 @@ fn remember_child_member(lua: &Lua, world: &World, class: &str, raw_key: &str, k
     {
         return;
     }
-    let Some(plans) = member_plans(lua) else { return };
+    let Some(plans) = member_plans(lua) else {
+        return;
+    };
     if plans.generation.get() != world.member_generation {
         plans.by_class.borrow_mut().clear();
         plans.generation.set(world.member_generation);
@@ -10705,7 +11452,9 @@ fn indexed_by_namecall_bytes(lua: &Lua, key: &[u8]) -> bool {
         ) -> std::os::raw::c_int;
     }
     // Only reads the call stack of the thread running this callback.
-    unsafe { rove_vm_index_by_namecall(lua.current_state_ptr(), key.as_ptr().cast(), key.len()) != 0 }
+    unsafe {
+        rove_vm_index_by_namecall(lua.current_state_ptr(), key.as_ptr().cast(), key.len()) != 0
+    }
 }
 
 #[allow(dead_code)]
@@ -10718,7 +11467,9 @@ fn indexed_by_namecall(lua: &Lua, key: &str) -> bool {
         ) -> std::os::raw::c_int;
     }
     // Only reads the call stack of the thread running this callback.
-    unsafe { rove_vm_index_by_namecall(lua.current_state_ptr(), key.as_ptr().cast(), key.len()) != 0 }
+    unsafe {
+        rove_vm_index_by_namecall(lua.current_state_ptr(), key.as_ptr().cast(), key.len()) != 0
+    }
 }
 
 fn check_roblox_assignment(
@@ -10757,7 +11508,10 @@ fn check_roblox_assignment(
     // (`part.Destroy = f` is "Destroy is not a valid member of Part \"Part\"").
     let assignable = chain.iter().any(|c| {
         [raw_key, key].iter().any(|k| {
-            matches!(super::enums::api_member_kind(c, k), Some("Property" | "ReadOnly" | "Callback"))
+            matches!(
+                super::enums::api_member_kind(c, k),
+                Some("Property" | "ReadOnly" | "Callback")
+            )
         })
     });
     if declared && !assignable {
@@ -10770,7 +11524,11 @@ fn check_roblox_assignment(
     super::reflection::check_property_write(lua, class, key)?;
     // Roblox (checked): `part.Mass = 1` is "Unable to assign property Mass.
     // Property is read only", named as the script wrote it.
-    if chain.iter().any(|c| [raw_key, key].iter().any(|k| super::enums::api_member_kind(c, k) == Some("ReadOnly"))) {
+    if chain.iter().any(|c| {
+        [raw_key, key]
+            .iter()
+            .any(|k| super::enums::api_member_kind(c, k) == Some("ReadOnly"))
+    }) {
         return Err(mlua::Error::RuntimeError(format!(
             "Unable to assign property {raw_key}. Property is read only"
         )));
@@ -10786,7 +11544,10 @@ fn check_roblox_assignment(
             "{raw_key} is not a valid member of {class} \"{name}\""
         )));
     }
-    let Some((category, expected)) = chain.iter().find_map(|c| super::enums::api_property_type(c, key)) else {
+    let Some((category, expected)) = chain
+        .iter()
+        .find_map(|c| super::enums::api_property_type(c, key))
+    else {
         return Ok(value);
     };
     assign_declared_type(lua, ctx, class, key, category, expected, value)
@@ -10826,7 +11587,10 @@ fn assign_declared_type(
         ))
     };
     match (category, expected) {
-        ("Primitive", "bool") => Ok(Value::Boolean(!matches!(value, Value::Nil | Value::Boolean(false)))),
+        ("Primitive", "bool") => Ok(Value::Boolean(!matches!(
+            value,
+            Value::Nil | Value::Boolean(false)
+        ))),
         ("Primitive", "float" | "double" | "int" | "int64") => {
             let number = match &value {
                 Value::Integer(i) => Some(*i as f64),
@@ -10856,7 +11620,9 @@ fn assign_declared_type(
                 "int" => super::enums::roblox_int32(number) as f64,
                 "int64" => {
                     let rounded = number.round();
-                    if rounded >= -9_223_372_036_854_775_808.0 && rounded < 9_223_372_036_854_775_808.0 {
+                    if rounded >= -9_223_372_036_854_775_808.0
+                        && rounded < 9_223_372_036_854_775_808.0
+                    {
                         rounded
                     } else {
                         i64::MIN as f64
@@ -10873,9 +11639,11 @@ fn assign_declared_type(
                 .unwrap_or(value)),
             _ => Err(mismatch(expected, &value)),
         },
-        ("Enum", enum_name) => Ok(super::enums::assign_enum_property(lua, enum_name, key, &value)?
+        ("Enum", enum_name) => Ok(
+            super::enums::assign_enum_property(lua, enum_name, key, &value)?
             .map(Value::UserData)
-            .unwrap_or(value)),
+                .unwrap_or(value),
+        ),
         ("Class", expected_class) => {
             if value.is_nil() {
                 return Ok(value);
@@ -10894,9 +11662,11 @@ fn assign_declared_type(
                 world.nodes.class_name(&other).map(ToOwned::to_owned)
             });
             match given {
-                Some(given) if !class_is_a(&given, expected_class) => Err(mlua::Error::RuntimeError(format!(
+                Some(given) if !class_is_a(&given, expected_class) => {
+                    Err(mlua::Error::RuntimeError(format!(
                     "Expected {expected_class} got {given} for {class}.{key}."
-                ))),
+                    )))
+                }
                 _ => Ok(value),
             }
         }
@@ -10904,8 +11674,8 @@ fn assign_declared_type(
         (
             "DataType",
             "Vector3" | "Vector2" | "CFrame" | "UDim" | "UDim2" | "Color3" | "BrickColor" | "Rect"
-            | "NumberRange" | "NumberSequence" | "ColorSequence" | "Ray" | "Faces" | "Axes" | "Font"
-            | "PhysicalProperties" | "Content",
+            | "NumberRange" | "NumberSequence" | "ColorSequence" | "Ray" | "Faces" | "Axes"
+            | "Font" | "PhysicalProperties" | "Content",
         ) => {
             if luau_typeof(lua, &value) == expected {
                 return Ok(value);
@@ -10926,15 +11696,26 @@ fn assign_declared_type(
 /// `Unable to assign property Image. ContentId expected, got nil`, leaving the old value.
 /// Storing them instead made later reads return nil, which Roblox never does (MM2 sets a
 /// vote icon's Image to nil, which broke saving the place).
-pub(crate) fn coerce_text_assignment(lua: &Lua, class: &str, key: &str, value: Value) -> mlua::Result<Value> {
+pub(crate) fn coerce_text_assignment(
+    lua: &Lua,
+    class: &str,
+    key: &str,
+    value: Value,
+) -> mlua::Result<Value> {
     if !super::enums::api_known() || key.starts_with("__") {
         return Ok(value);
     }
     let chain = class_chain(class);
-    let Some((category, expected)) = chain.iter().find_map(|c| super::enums::api_property_type(c, key)) else {
+    let Some((category, expected)) = chain
+        .iter()
+        .find_map(|c| super::enums::api_property_type(c, key))
+    else {
         return Ok(value);
     };
-    let text = matches!((category, expected), ("Primitive", "string") | ("DataType", "ContentId"));
+    let text = matches!(
+        (category, expected),
+        ("Primitive", "string") | ("DataType", "ContentId")
+    );
     if !text && (category, expected) != ("DataType", "Content") {
         return Ok(value);
     }
@@ -10968,4 +11749,3 @@ pub(crate) fn luau_typeof(lua: &Lua, value: &Value) -> String {
         }
     }
 }
-

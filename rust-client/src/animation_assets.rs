@@ -151,6 +151,18 @@ impl Reference {
 
 pub trait AnimationBackend: Send + Sync {
     fn load(&self, reference: &str) -> Result<Value, AssetError>;
+    fn platform_content_session(&self) -> Option<std::sync::Arc<Mutex<RobloxSession>>> {
+        None
+    }
+    fn platform_image_bytes(&self, _reference: &str) -> Result<Vec<u8>, AssetError> {
+        Err(AssetError::LocalUnavailable)
+    }
+    fn platform_audio_bytes(&self, _reference: &str) -> Result<Vec<u8>, AssetError> {
+        Err(AssetError::LocalUnavailable)
+    }
+    fn platform_mesh_bytes(&self, _reference: &str) -> Result<Vec<u8>, AssetError> {
+        Err(AssetError::LocalUnavailable)
+    }
 }
 
 pub fn default_backend() -> std::sync::Arc<dyn AnimationBackend> {
@@ -161,7 +173,7 @@ pub fn default_backend() -> std::sync::Arc<dyn AnimationBackend> {
 
 pub struct AnimationAssetBackend {
     content_root: Option<PathBuf>,
-    account: Option<Mutex<RobloxSession>>,
+    account: Option<std::sync::Arc<Mutex<RobloxSession>>>,
     cdn: ureq::Agent,
 }
 impl AnimationAssetBackend {
@@ -176,7 +188,7 @@ impl AnimationAssetBackend {
             content_root: content_root
                 .and_then(|p| fs::canonicalize(p).ok())
                 .filter(|p| p.is_dir()),
-            account: account.map(Mutex::new),
+            account: account.map(|account| std::sync::Arc::new(Mutex::new(account))),
             cdn: ureq::AgentBuilder::new()
                 .timeout(Duration::from_secs(12))
                 .redirects(0)
@@ -421,6 +433,31 @@ fn cdn_url(raw: &str) -> Result<url::Url, AssetError> {
     Ok(url)
 }
 impl AnimationBackend for AnimationAssetBackend {
+    fn platform_content_session(&self) -> Option<std::sync::Arc<Mutex<RobloxSession>>> {
+        self.account.clone()
+    }
+
+    fn platform_image_bytes(&self, reference: &str) -> Result<Vec<u8>, AssetError> {
+        match Reference::parse(reference)? {
+            Reference::Local(path) => self.local_bytes(&path),
+            Reference::Roblox(id) => self.image_bytes(id),
+        }
+    }
+
+    fn platform_audio_bytes(&self, reference: &str) -> Result<Vec<u8>, AssetError> {
+        match Reference::parse(reference)? {
+            Reference::Local(path) => self.local_bytes(&path),
+            Reference::Roblox(id) => self.remote_bytes(id),
+        }
+    }
+
+    fn platform_mesh_bytes(&self, reference: &str) -> Result<Vec<u8>, AssetError> {
+        match Reference::parse(reference)? {
+            Reference::Local(path) => self.local_bytes(&path),
+            Reference::Roblox(id) => self.remote_bytes(id),
+        }
+    }
+
     fn load(&self, reference: &str) -> Result<Value, AssetError> {
         let parsed = Reference::parse(reference)?;
         let raw = match &parsed {

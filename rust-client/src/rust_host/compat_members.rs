@@ -573,7 +573,13 @@ fn compat(lua: &Lua) -> mlua::Result<Table> {
     Ok(table)
 }
 
-fn call(lua: &Lua, ctx: &WorldRef, id: &str, name: &str, args: MultiValue) -> mlua::Result<MultiValue> {
+fn call(
+    lua: &Lua,
+    ctx: &WorldRef,
+    id: &str,
+    name: &str,
+    args: MultiValue,
+) -> mlua::Result<MultiValue> {
     let f: Function = compat(lua)?.get(name)?;
     let mut all = MultiValue::new();
     all.push_back(world::instance(lua, ctx, id)?);
@@ -582,7 +588,14 @@ fn call(lua: &Lua, ctx: &WorldRef, id: &str, name: &str, args: MultiValue) -> ml
 }
 
 /// Path2D methods get the instance and its id (control points are stored by id).
-fn call_path(lua: &Lua, ctx: &WorldRef, id: &str, name: &str, with_instance: bool, args: MultiValue) -> mlua::Result<MultiValue> {
+fn call_path(
+    lua: &Lua,
+    ctx: &WorldRef,
+    id: &str,
+    name: &str,
+    with_instance: bool,
+    args: MultiValue,
+) -> mlua::Result<MultiValue> {
     let f: Function = compat(lua)?.get(name)?;
     let mut all = MultiValue::new();
     if with_instance {
@@ -595,7 +608,12 @@ fn call_path(lua: &Lua, ctx: &WorldRef, id: &str, name: &str, with_instance: boo
 
 macro_rules! path_method {
     ($fn_name:ident, $name:literal, $with_instance:expr) => {
-        fn $fn_name(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Result<MultiValue> {
+        fn $fn_name(
+            lua: &Lua,
+            ctx: &WorldRef,
+            id: &str,
+            args: MultiValue,
+        ) -> mlua::Result<MultiValue> {
             call_path(lua, ctx, id, $name, $with_instance, args)
         }
     };
@@ -606,18 +624,35 @@ path_method!(path_get_control_point, "Path2DGetControlPoint", false);
 path_method!(path_insert_control_point, "Path2DInsertControlPoint", true);
 path_method!(path_remove_control_point, "Path2DRemoveControlPoint", false);
 path_method!(path_update_control_point, "Path2DUpdateControlPoint", true);
-path_method!(path_get_max_control_points, "Path2DGetMaxControlPoints", false);
+path_method!(
+    path_get_max_control_points,
+    "Path2DGetMaxControlPoints",
+    false
+);
 path_method!(path_get_segment_count, "Path2DGetSegmentCount", true);
 path_method!(path_get_position_on_curve, "Path2DGetPositionOnCurve", true);
-path_method!(path_get_position_on_curve_arc, "Path2DGetPositionOnCurveArcLength", true);
+path_method!(
+    path_get_position_on_curve_arc,
+    "Path2DGetPositionOnCurveArcLength",
+    true
+);
 path_method!(path_get_tangent_on_curve, "Path2DGetTangentOnCurve", true);
-path_method!(path_get_tangent_on_curve_arc, "Path2DGetTangentOnCurveArcLength", true);
+path_method!(
+    path_get_tangent_on_curve_arc,
+    "Path2DGetTangentOnCurveArcLength",
+    true
+);
 path_method!(path_get_length, "Path2DGetLength", true);
 path_method!(path_get_bounding_rect, "Path2DGetBoundingRect", true);
 
 macro_rules! compat_method {
     ($fn_name:ident, $name:literal) => {
-        fn $fn_name(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Result<MultiValue> {
+        fn $fn_name(
+            lua: &Lua,
+            ctx: &WorldRef,
+            id: &str,
+            args: MultiValue,
+        ) -> mlua::Result<MultiValue> {
             call(lua, ctx, id, $name, args)
         }
     };
@@ -643,28 +678,53 @@ fn num_players(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<Option<Value
     if ctx.borrow().nodes.class_name(id) != Some("Players") {
         return Ok(None);
     }
-    Ok(call(lua, ctx, id, "NumPlayers", MultiValue::new())?.into_iter().next())
+    Ok(call(lua, ctx, id, "NumPlayers", MultiValue::new())?
+        .into_iter()
+        .next())
 }
 
-/// Resident memory of this client in MB (Stats:GetTotalMemoryUsageMb()).
 fn resident_mb() -> f64 {
     let pages = std::fs::read_to_string("/proc/self/statm")
         .ok()
-        .and_then(|s| s.split_whitespace().nth(1).and_then(|v| v.parse::<f64>().ok()));
+        .and_then(|s| {
+            s.split_whitespace()
+                .nth(1)
+                .and_then(|v| v.parse::<f64>().ok())
+        });
     match pages {
         Some(pages) => pages * 4096.0 / (1024.0 * 1024.0),
         None => 512.0,
     }
 }
-fn stats_total_memory(_: &Lua, _: &WorldRef, _: &str, _: MultiValue) -> mlua::Result<MultiValue> {
-    Ok(MultiValue::from_vec(vec![Value::Number(resident_mb())]))
+fn client_memory_mb(ctx: &WorldRef) -> f64 {
+    let world = ctx.borrow();
+    let nodes = world.nodes.len() as f64;
+    let scripts = world
+        .nodes
+        .matching_class_ids(|class| {
+            crate::engine_classes::static_class_is_a(class, "LuaSourceContainer")
+        })
+        .count() as f64;
+    (512.0 + nodes * 0.035 + scripts * 0.06)
+        .clamp(512.0, 8192.0)
+        .max(resident_mb())
+}
+fn stats_total_memory(_: &Lua, ctx: &WorldRef, _: &str, _: MultiValue) -> mlua::Result<MultiValue> {
+    Ok(MultiValue::from_vec(vec![Value::Number(client_memory_mb(
+        ctx,
+    ))]))
 }
 /// Per-tag memory (Enum.DeveloperMemoryTag): Luau heap for LuaHeap, a share
 /// of the total for the rest.
 /// The tag is a reflection enum cast (checked on a server): an item, its value (2.5
 /// truncates) or its exact name; nil is "Argument 1 missing or nil", anything else
 /// "Unable to cast <type> to DeveloperMemoryTag".
-fn stats_memory_for_tag(lua: &Lua, _: &WorldRef, _: &str, args: MultiValue) -> mlua::Result<MultiValue> {
+fn stats_memory_for_tag(
+    lua: &Lua,
+    ctx: &WorldRef,
+    _: &str,
+    args: MultiValue,
+) -> mlua::Result<MultiValue> {
     let value = super::enums::cast_enum_arg(lua, "DeveloperMemoryTag", args.front(), 1)?;
     let name = super::enums::catalog_items("DeveloperMemoryTag")
         .unwrap_or_default()
@@ -672,12 +732,35 @@ fn stats_memory_for_tag(lua: &Lua, _: &WorldRef, _: &str, args: MultiValue) -> m
         .find(|(_, v)| *v == value)
         .map(|(name, _)| name)
         .unwrap_or_default();
-    let mb = match name.as_str() {
-        "LuaHeap" | "Script" => lua.used_memory() as f64 / (1024.0 * 1024.0),
-        "Internal" => resident_mb() * 0.4,
-        _ => resident_mb() * 0.05,
+    let total = client_memory_mb(ctx);
+    let share = match name.as_str() {
+        "Internal" => 0.22,
+        "HttpCache" => 0.03,
+        "Instances" => 0.16,
+        "Signals" => 0.02,
+        "LuaHeap" | "Script" => {
+            let heap = lua.used_memory() as f64 / (1024.0 * 1024.0);
+            return Ok(MultiValue::from_vec(vec![Value::Number(
+                heap.max(total * 0.08).min(total),
+            )]));
+        }
+        "PhysicsCollision" => 0.03,
+        "BaseParts" => 0.04,
+        "GraphicsSolidModels" | "GraphicsMeshParts" | "GraphicsParts" | "GraphicsSlimModels" => {
+            0.06
+        }
+        "GraphicsParticles" => 0.02,
+        "GraphicsSpatialHash" => 0.02,
+        "GraphicsTerrain" | "TerrainVoxels" => 0.03,
+        "GraphicsTexture" | "GraphicsTextureCharacter" => 0.12,
+        "Sounds" | "StreamingSounds" => 0.02,
+        "Gui" => 0.06,
+        "Animation" => 0.04,
+        "Navigation" => 0.02,
+        "GeometryCSG" => 0.02,
+        _ => 0.01,
     };
-    Ok(MultiValue::from_vec(vec![Value::Number(mb)]))
+    Ok(MultiValue::from_vec(vec![Value::Number(total * share)]))
 }
 
 pub(super) fn install(ctx: &WorldRef) {
@@ -695,22 +778,63 @@ pub(super) fn install(ctx: &WorldRef) {
         world::register_method(ctx, class, "RecenterUserHeadCFrame", nothing);
     }
     world::register_method(ctx, "Humanoid", "PlayEmote", play_emote);
-    world::register_method(ctx, "Humanoid", "GetAppliedDescription", applied_description);
-    world::register_method(ctx, "TextChannel", "DisplaySystemMessage", display_system_message);
-    world::register_method(ctx, "UserSettings", "IsUserFeatureEnabled", user_feature_enabled);
+    world::register_method(
+        ctx,
+        "Humanoid",
+        "GetAppliedDescription",
+        applied_description,
+    );
+    world::register_method(
+        ctx,
+        "TextChannel",
+        "DisplaySystemMessage",
+        display_system_message,
+    );
+    world::register_method(
+        ctx,
+        "UserSettings",
+        "IsUserFeatureEnabled",
+        user_feature_enabled,
+    );
     // Older analytics calls only send telemetry; a headless client has none
     // to send, so they do nothing instead of erroring in game scripts.
-    for name in ["FireLogEvent", "FireCustomEvent", "FireEvent", "FireInGameEconomyEvent", "FirePlayerProgressionEvent"] {
+    for name in [
+        "FireLogEvent",
+        "FireCustomEvent",
+        "FireEvent",
+        "FireInGameEconomyEvent",
+        "FirePlayerProgressionEvent",
+    ] {
         world::register_method(ctx, "AnalyticsService", name, analytics_noop);
     }
-    world::register_method(ctx, "Humanoid", "GetRelativeVelocityAtFloor", relative_velocity_at_floor);
+    world::register_method(
+        ctx,
+        "Humanoid",
+        "GetRelativeVelocityAtFloor",
+        relative_velocity_at_floor,
+    );
     world::register_method(ctx, "Player", "GetCameraState", get_camera_state);
     world::register_method(ctx, "Camera", "GetPanSpeed", zero_speed);
     world::register_method(ctx, "Camera", "GetTiltSpeed", zero_speed);
-    world::register_method(ctx, "GuiService", "GetInspectMenuEnabled", get_inspect_menu_enabled);
-    world::register_method(ctx, "GuiService", "SetInspectMenuEnabled", set_inspect_menu_enabled);
+    world::register_method(
+        ctx,
+        "GuiService",
+        "GetInspectMenuEnabled",
+        get_inspect_menu_enabled,
+    );
+    world::register_method(
+        ctx,
+        "GuiService",
+        "SetInspectMenuEnabled",
+        set_inspect_menu_enabled,
+    );
     world::register_method(ctx, "SoundService", "GetListener", get_listener);
-    world::register_method(ctx, "ContextActionService", "GetCurrentLocalToolIcon", get_current_local_tool_icon);
+    world::register_method(
+        ctx,
+        "ContextActionService",
+        "GetCurrentLocalToolIcon",
+        get_current_local_tool_icon,
+    );
     world::register_method(ctx, "Stats", "GetTotalMemoryUsageMb", stats_total_memory);
     world::register_method(ctx, "Stats", "GetMemoryUsageMbForTag", stats_memory_for_tag);
     for (name, method) in [
@@ -723,7 +847,10 @@ pub(super) fn install(ctx: &WorldRef) {
         ("GetMaxControlPoints", path_get_max_control_points),
         ("GetSegmentCount", path_get_segment_count),
         ("GetPositionOnCurve", path_get_position_on_curve),
-        ("GetPositionOnCurveArcLength", path_get_position_on_curve_arc),
+        (
+            "GetPositionOnCurveArcLength",
+            path_get_position_on_curve_arc,
+        ),
         ("GetTangentOnCurve", path_get_tangent_on_curve),
         ("GetTangentOnCurveArcLength", path_get_tangent_on_curve_arc),
         ("GetLength", path_get_length),
@@ -743,8 +870,12 @@ pub(super) fn client_default(class: &str, key: &str) -> Option<Json> {
     Some(match (class, key) {
         ("DataModel", "PrivateServerId" | "VIPServerId") => json!(""),
         ("DataModel", "PrivateServerOwnerId" | "VIPServerOwnerId") => json!(0),
-        ("DataModel", "MatchmakingType") => json!({"$enum":{"type":"MatchmakingType","name":"Default","value":0}}),
-        ("DataModel", "GearGenreSetting") => json!({"$enum":{"type":"GearGenreSetting","name":"AllGenres","value":0}}),
+        ("DataModel", "MatchmakingType") => {
+            json!({"$enum":{"type":"MatchmakingType","name":"Default","value":0}})
+        }
+        ("DataModel", "GearGenreSetting") => {
+            json!({"$enum":{"type":"GearGenreSetting","name":"AllGenres","value":0}})
+        }
         ("Workspace", "FilteringEnabled") => json!(true),
         // Place settings read before Workspace's own properties arrive get
         // Roblox's defaults (a Roblox server: Gravity 196.2; sUNC's game reads it).
@@ -762,20 +893,32 @@ pub(super) fn client_default(class: &str, key: &str) -> Option<Json> {
         ("Player", "RespawnLocation") => Json::Null,
         ("UserInputService", "MouseIcon") => json!(""),
         ("UserInputService", "ModalEnabled" | "OnScreenKeyboardVisible") => json!(false),
-        ("UserInputService", "OnScreenKeyboardPosition" | "OnScreenKeyboardSize") => json!({"$vector2":[0,0]}),
+        ("UserInputService", "OnScreenKeyboardPosition" | "OnScreenKeyboardSize") => {
+            json!({"$vector2":[0,0]})
+        }
         ("UserInputService", "UserHeadCFrame") => identity(),
         ("PlayerGui", "SelectionImageObject") => Json::Null,
         // A desktop window is landscape (inferred; not measurable on a server,
         // which has no PlayerGui).
-        ("PlayerGui", "CurrentScreenOrientation") => json!({"$enum":{"type":"ScreenOrientation","name":"LandscapeLeft","value":0}}),
+        ("PlayerGui", "CurrentScreenOrientation") => {
+            json!({"$enum":{"type":"ScreenOrientation","name":"LandscapeLeft","value":0}})
+        }
         ("LocalizationService", "RobloxLocaleId" | "SystemLocaleId") => json!("en-us"),
         // Measured on a Roblox server (no VR device): input is the head, follow cam on.
-        ("VRService", "GuiInputUserCFrame") => json!({"$enum":{"type":"UserCFrame","name":"Head","value":0}}),
+        ("VRService", "GuiInputUserCFrame") => {
+            json!({"$enum":{"type":"UserCFrame","name":"Head","value":0}})
+        }
         ("VRService", "ThirdPersonFollowCamEnabled") => json!(true),
         ("Tool", "TextureId") => json!(""),
-        ("Script" | "LocalScript", "RunContext") => json!({"$enum":{"type":"RunContext","name":"Legacy","value":0}}),
-        ("LocalizationService", "ForcePlayModeGameLocaleId" | "ForcePlayModeRobloxLocaleId") => json!(""),
-        ("Lighting", "ShadowColor") => json!({"$color3":[178.0 / 255.0, 178.0 / 255.0, 184.0 / 255.0]}),
+        ("Script" | "LocalScript", "RunContext") => {
+            json!({"$enum":{"type":"RunContext","name":"Legacy","value":0}})
+        }
+        ("LocalizationService", "ForcePlayModeGameLocaleId" | "ForcePlayModeRobloxLocaleId") => {
+            json!("")
+        }
+        ("Lighting", "ShadowColor") => {
+            json!({"$color3":[178.0 / 255.0, 178.0 / 255.0, 184.0 / 255.0]})
+        }
         _ => return None,
     })
 }
@@ -784,7 +927,12 @@ pub(super) fn client_default(class: &str, key: &str) -> Option<Json> {
 /// character wears (the engine keeps it as a child of the Humanoid), or a
 /// default one. Each call returns a new copy, as on Roblox. Emote menus read
 /// its emote list.
-fn applied_description(lua: &Lua, ctx: &WorldRef, id: &str, _args: MultiValue) -> mlua::Result<MultiValue> {
+fn applied_description(
+    lua: &Lua,
+    ctx: &WorldRef,
+    id: &str,
+    _args: MultiValue,
+) -> mlua::Result<MultiValue> {
     let humanoid = world::instance(lua, ctx, id)?;
     let copy: Value = lua
         .load("local h = ... local d = h:FindFirstChildOfClass('HumanoidDescription') return d and d:Clone() or Instance.new('HumanoidDescription')")
@@ -795,12 +943,21 @@ fn applied_description(lua: &Lua, ctx: &WorldRef, id: &str, _args: MultiValue) -
 /// `TextChannel:DisplaySystemMessage(text)`: a system line in the local chat
 /// window. A headless client has no window, so the line goes to the client's
 /// output instead of failing the game's chat script.
-fn display_system_message(lua: &Lua, _ctx: &WorldRef, _id: &str, args: MultiValue) -> mlua::Result<MultiValue> {
+fn display_system_message(
+    lua: &Lua,
+    _ctx: &WorldRef,
+    _id: &str,
+    args: MultiValue,
+) -> mlua::Result<MultiValue> {
     let text = match args.into_iter().next() {
         Some(Value::String(s)) => s.to_string_lossy().to_string(),
         Some(Value::Number(n)) => n.to_string(),
         Some(Value::Integer(n)) => n.to_string(),
-        _ => return Err(mlua::Error::RuntimeError("Argument 1 missing or nil".into())),
+        _ => {
+            return Err(mlua::Error::RuntimeError(
+                "Argument 1 missing or nil".into(),
+            ))
+        }
     };
     let print: mlua::Function = lua.globals().get("print")?;
     print.call::<()>(format!("[system message] {text}"))?;
@@ -809,14 +966,25 @@ fn display_system_message(lua: &Lua, _ctx: &WorldRef, _id: &str, args: MultiValu
 
 /// `UserSettings():IsUserFeatureEnabled(name)`: Roblox's per-user feature
 /// flags. A client that hasn't been enrolled in any reads false for each.
-fn user_feature_enabled(_lua: &Lua, _ctx: &WorldRef, _id: &str, args: MultiValue) -> mlua::Result<MultiValue> {
+fn user_feature_enabled(
+    _lua: &Lua,
+    _ctx: &WorldRef,
+    _id: &str,
+    args: MultiValue,
+) -> mlua::Result<MultiValue> {
     match args.into_iter().next() {
         Some(Value::String(_)) => Ok(MultiValue::from_vec(vec![Value::Boolean(false)])),
-        _ => Err(mlua::Error::RuntimeError("Argument 1 missing or nil".into())),
+        _ => Err(mlua::Error::RuntimeError(
+            "Argument 1 missing or nil".into(),
+        )),
     }
 }
 
-fn analytics_noop(_lua: &Lua, _ctx: &WorldRef, _id: &str, _args: MultiValue) -> mlua::Result<MultiValue> {
+fn analytics_noop(
+    _lua: &Lua,
+    _ctx: &WorldRef,
+    _id: &str,
+    _args: MultiValue,
+) -> mlua::Result<MultiValue> {
     Ok(MultiValue::new())
 }
-

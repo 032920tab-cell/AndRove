@@ -6,7 +6,7 @@ import json, sys
 from pathlib import Path
 
 root = Path(__file__).resolve().parent.parent
-dump_path = Path(sys.argv[1]) if len(sys.argv) > 1 else root / "vendor/roblox-player-scripts-745/API-Dump.json"
+dump_path = Path(sys.argv[1]) if len(sys.argv) > 1 else root / "vendor/roblox-player-scripts-751/API-Dump.json"
 dump = json.loads(dump_path.read_text())
 # The capability Roblox names in "lacking capability X" (checked on a server).
 CAPABILITY = {"PluginSecurity": "Plugin", "LocalUserSecurity": "LocalUser",

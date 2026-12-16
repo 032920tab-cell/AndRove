@@ -1,9 +1,9 @@
 //! one owner for the official luau vm, running in this process.
 //! keep the VM on its owner thread. frontends send bounded commands
 //! instead of sharing the raw handle or copying the world into another vm.
-use crate::engine_services::{TextServiceBackend, TextServiceQueue};
 use crate::animation_assets::{self, AnimationBackend};
 use crate::animation_queue::AnimationQueue;
+use crate::engine_services::{TextServiceBackend, TextServiceQueue};
 use crate::engine_world_view::SharedProjectedWorldView;
 use crate::native::Session;
 use crate::render_projection::{project_frame, RenderProjection};
@@ -63,14 +63,26 @@ impl Runtime {
             Arc::new(crate::engine_services::local_text::LocalTextBackend::default())
                 as Arc<dyn TextServiceBackend>,
         );
-        Self::with_services(snapshot, memory, backend, animation_assets::default_backend(), world)
+        Self::with_services(
+            snapshot,
+            memory,
+            backend,
+            animation_assets::default_backend(),
+            world,
+        )
     }
     pub fn with_text_backend(
         snapshot: Value,
         memory: u32,
         text_backend: Option<Arc<dyn TextServiceBackend>>,
     ) -> Result<Self, String> {
-        Self::with_services(snapshot, memory, text_backend, animation_assets::default_backend(), None)
+        Self::with_services(
+            snapshot,
+            memory,
+            text_backend,
+            animation_assets::default_backend(),
+            None,
+        )
     }
     pub fn with_text_backend_and_shared_world(
         snapshot: Value,
@@ -78,7 +90,13 @@ impl Runtime {
         text_backend: Option<Arc<dyn TextServiceBackend>>,
         world: &SharedProjectedWorldView,
     ) -> Result<Self, String> {
-        Self::with_services(snapshot, memory, text_backend, animation_assets::default_backend(), Some(world))
+        Self::with_services(
+            snapshot,
+            memory,
+            text_backend,
+            animation_assets::default_backend(),
+            Some(world),
+        )
     }
     pub fn with_animation_backend(
         snapshot: Value,
@@ -86,7 +104,10 @@ impl Runtime {
         animation_backend: Arc<dyn AnimationBackend>,
         world: Option<&SharedProjectedWorldView>,
     ) -> Result<Self, String> {
-        let text = Some(Arc::new(crate::engine_services::local_text::LocalTextBackend::default()) as Arc<dyn TextServiceBackend>);
+        let text = Some(
+            Arc::new(crate::engine_services::local_text::LocalTextBackend::default())
+                as Arc<dyn TextServiceBackend>,
+        );
         Self::with_services(snapshot, memory, text, animation_backend, world)
     }
     pub fn with_services(
@@ -136,6 +157,18 @@ impl Runtime {
                     .unwrap_or(false)
             }),
         };
+        #[cfg(feature = "rust-host")]
+        if let Some(account) = driver.animation_backend.platform_content_session() {
+            driver.with_host_world(|lua, _| {
+                lua.set_app_data(account);
+                Ok(())
+            })?;
+        }
+        let animation_backend = driver.animation_backend.clone();
+        driver.with_host_world(|lua, _| {
+            lua.set_app_data(animation_backend);
+            Ok(())
+        })?;
         let mut command = json!({"op":"init","memory_mb":memory});
         command["snapshot"] = snapshot;
         let result = driver.call_inner(command, false, world)?;
@@ -187,10 +220,17 @@ impl Runtime {
             if command.get("loaded_animation_responses").is_some() {
                 return Err("Animation loading responses are owned by this runtime".into());
             }
-            if command.get("animation_responses").is_none() && command.get("delta").and_then(|v| v.get("animation_responses")).is_none() {
+            if command.get("animation_responses").is_none()
+                && command
+                    .get("delta")
+                    .and_then(|v| v.get("animation_responses"))
+                    .is_none()
+            {
                 if let Some(service) = &self.animation_service {
                     let ready = service.drain();
-                    if !ready.is_empty() { command["loaded_animation_responses"] = Value::Array(ready); }
+                    if !ready.is_empty() {
+                        command["loaded_animation_responses"] = Value::Array(ready);
+                    }
                 }
             }
             if let Some(service) = &self.text_service {
@@ -205,7 +245,11 @@ impl Runtime {
         }
         #[cfg(feature = "rust-host")]
         let mut parsed = {
-            let reply = self.vm.as_mut().unwrap().request_value_with_world(&command, world)?;
+            let reply = self
+                .vm
+                .as_mut()
+                .unwrap()
+                .request_value_with_world(&command, world)?;
             drop(command);
             reply
         };
@@ -214,8 +258,13 @@ impl Runtime {
             self.buffer.clear();
             serde_json::to_writer(&mut self.buffer, &command).map_err(|e| e.to_string())?;
             drop(command);
-            let result = self.vm.as_mut().unwrap().request_owned_with_world(&self.buffer, world)?;
-            serde_json::from_slice(result.as_bytes()).map_err(|e| format!("invalid VM reply: {e}"))?
+            let result = self
+                .vm
+                .as_mut()
+                .unwrap()
+                .request_owned_with_world(&self.buffer, world)?;
+            serde_json::from_slice(result.as_bytes())
+                .map_err(|e| format!("invalid VM reply: {e}"))?
         };
         self.calls += 1;
         // Large one-off source/init frames must not remain resident forever.
@@ -386,7 +435,12 @@ impl Runtime {
                         "scheduler_state":job.get("scheduler_state")});
                     // Preserve measured progress so callers can distinguish a
                     // busy coroutine from one waiting on an external result.
-                    for key in ["resume_count", "yield_count", "slice_interruptions", "execution_ms"] {
+                    for key in [
+                        "resume_count",
+                        "yield_count",
+                        "slice_interruptions",
+                        "execution_ms",
+                    ] {
                         if let Some(value) = job.get(key).filter(|value| value.is_number()) {
                             status[key] = value.clone();
                         }
@@ -452,7 +506,9 @@ impl Runtime {
             if self.animation_service.is_none() && AnimationQueue::has_requests(response) {
                 self.animation_service = Some(AnimationQueue::new(self.animation_backend.clone())?);
             }
-            if let Some(service) = &self.animation_service { service.observe(response)?; }
+            if let Some(service) = &self.animation_service {
+                service.observe(response)?;
+            }
         }
         if let Some(active) = response
             .get("active_text_service_requests")
@@ -555,10 +611,7 @@ impl Runtime {
                 }
             }
         }
-        for field in [
-            "animation_intents",
-            "movement_intents",
-        ] {
+        for field in ["animation_intents", "movement_intents"] {
             if self.networked && field == "movement_intents" {
                 continue;
             }
@@ -591,7 +644,9 @@ impl Runtime {
     }
 
     pub(crate) fn take_movement_intents_up_to(&mut self, available: usize) -> Vec<Value> {
-        let count = self.movement_intents.len()
+        let count = self
+            .movement_intents
+            .len()
             .min(available)
             .min(crate::movement_queue::BATCH_LIMIT);
         self.movement_intents.drain(..count).collect()
@@ -685,6 +740,65 @@ impl Runtime {
 
     pub fn render_projection(&self) -> Option<&RenderProjection> {
         self.render_cache.as_ref().map(|(_, _, frame)| frame)
+    }
+
+    pub fn observe_render_metrics(&mut self, metrics: &Value) -> Result<(), String> {
+        #[cfg(feature = "rust-host")]
+        {
+            self.with_host_world(|_, world| {
+                let mut world = world.borrow_mut();
+                let stats = world.snapshot["session_stats"].as_object().cloned().unwrap_or_default();
+                let mut stats = stats;
+                stats.insert("render_observed".into(), metrics.clone());
+                world.snapshot["session_stats"] = Value::Object(stats);
+                Ok(())
+            })?;
+            Ok(())
+        }
+        #[cfg(not(feature = "rust-host"))]
+        {
+            let _ = metrics;
+            Ok(())
+        }
+    }
+
+    pub fn take_screenshot_requests(&mut self) -> Result<Vec<Value>, String> {
+        #[cfg(feature = "rust-host")]
+        {
+            Ok(self.with_host_world(|lua, _| {
+                crate::rust_host::client_0751::take_screenshot_requests(lua)
+            })?.unwrap_or_default())
+        }
+        #[cfg(not(feature = "rust-host"))]
+        {
+            Ok(Vec::new())
+        }
+    }
+
+    pub fn complete_screenshot(&mut self, payload: &Value) -> Result<Value, String> {
+        #[cfg(feature = "rust-host")]
+        {
+            self.with_host_world(|lua, world| {
+                crate::rust_host::client_0751::complete_screenshot(lua, world, payload)
+            })?.ok_or("Runtime is closed".into())
+        }
+        #[cfg(not(feature = "rust-host"))]
+        {
+            let _ = payload;
+            Err("Screenshot capture requires the Rust host".into())
+        }
+    }
+
+    pub fn preview_asset(&mut self, value: &Value) -> Result<Option<Value>, String> {
+        #[cfg(feature = "rust-host")]
+        {
+            self.with_host_world(|lua, _| Ok(crate::rust_host::client_0751::preview_asset(lua, value))).map(|value| value.flatten())
+        }
+        #[cfg(not(feature = "rust-host"))]
+        {
+            let _ = value;
+            Ok(None)
+        }
     }
 
     pub fn close(&mut self) {
@@ -841,15 +955,19 @@ fn animate_script(root: Option<&std::path::Path>) -> Option<String> {
 }
 
 fn sandbox_snapshot_with(animate_source: Option<&str>) -> Result<Value, String> {
-    let mut snapshot: Value =
-        serde_json::from_str(include_str!("../../tools/fixtures/rust-rewrite/compact/snapshot.json"))
-            .map_err(|_| "Local sandbox fixture is invalid")?;
+    let mut snapshot: Value = serde_json::from_str(include_str!(
+        "../../tools/fixtures/rust-rewrite/compact/snapshot.json"
+    ))
+    .map_err(|_| "Local sandbox fixture is invalid")?;
     snapshot["initial_replication_complete"] = json!(true);
     let Some(source) = animate_source else {
         return Ok(snapshot);
     };
     let character = snapshot["local_player"].as_str().and_then(|player| {
-        snapshot["nodes"].as_array()?.iter().find(|node| node["id"] == player)?["properties"]["Character"]["$ref"]
+        snapshot["nodes"]
+            .as_array()?
+            .iter()
+            .find(|node| node["id"] == player)?["properties"]["Character"]["$ref"]
             .as_str()
             .map(str::to_owned)
     });
@@ -915,7 +1033,8 @@ mod tests {
     #[test]
     fn sandbox_world_without_the_content_folder_is_the_loaded_fixture() {
         assert_eq!(animate_script(None), None);
-        let nowhere = std::env::temp_dir().join(format!("rove-no-avatar-content-{}", std::process::id()));
+        let nowhere =
+            std::env::temp_dir().join(format!("rove-no-avatar-content-{}", std::process::id()));
         assert_eq!(animate_script(Some(&nowhere)), None);
         let mut expected = fixture();
         expected["initial_replication_complete"] = json!(true);
@@ -937,7 +1056,10 @@ mod tests {
     fn sandbox_character_runs_the_animate_script_it_is_given() {
         let snapshot = sandbox_snapshot_with(Some("while true do task.wait(1) end")).unwrap();
         assert_eq!(snapshot["script_sources"].as_object().unwrap().len(), 1);
-        assert!(animate_starts(snapshot), "the sandbox character's Animate script did not start");
+        assert!(
+            animate_starts(snapshot),
+            "the sandbox character's Animate script did not start"
+        );
     }
 
     /// Roblox's own Animate, where this machine has the file.
@@ -952,7 +1074,10 @@ mod tests {
         let source = animate_script(Some(&root)).expect("the pinned Animate script");
         let snapshot = sandbox_snapshot_with(Some(&source)).unwrap();
         assert_eq!(snapshot["initial_replication_complete"], true);
-        assert!(animate_starts(snapshot), "the sandbox character's Animate script did not start");
+        assert!(
+            animate_starts(snapshot),
+            "the sandbox character's Animate script did not start"
+        );
     }
 
     #[test]
@@ -1124,7 +1249,11 @@ mod tests {
         let mut intents = runtime.take_movement_intents();
         assert_eq!(intents.len(), 5);
         // Humanoid:Move carries the Humanoid's facing settings for the predictor.
-        let facing = intents[0].as_object_mut().unwrap().remove("facing").unwrap();
+        let facing = intents[0]
+            .as_object_mut()
+            .unwrap()
+            .remove("facing")
+            .unwrap();
         assert_eq!(facing["humanoid_id"], "scope:humanoid");
         assert_eq!(
             intents[0],
@@ -1171,7 +1300,8 @@ mod tests {
                     localD:FormatLocalTime('YYYY-MM-DD HH:mm:ss','en-us'),
                     d:FormatUniversalTime('literal %% %Y [YYYY] YYYY','zz'),
                     d:FormatUniversalTime('LLLL','en-gb')
-                "#.into(),
+                "#
+                .into(),
                 50,
             )
             .unwrap();
@@ -1218,7 +1348,10 @@ fn cpu_saver_interval() -> Option<Duration> {
         let fps = match text.trim() {
             "" | "0" | "off" | "false" => return None,
             "1" | "on" | "true" => 30.0,
-            other => other.parse::<f64>().ok().filter(|fps| (5.0..60.0).contains(fps))?,
+            other => other
+                .parse::<f64>()
+                .ok()
+                .filter(|fps| (5.0..60.0).contains(fps))?,
         };
         Some(Duration::from_secs_f64(1.0 / fps))
     })

@@ -3,6 +3,7 @@ import {OrbitControls} from 'three/addons/controls/OrbitControls.js';
 import {createWorldRenderer} from './world-renderer-factory.js';
 import {WorldAssets} from './world-assets.js';
 import {clothingFaces} from './world-clothing.js';
+import {compositeScreenCapture} from './screen-capture.js';
 import {finite,clamp,vector,enumValue,materialName,partOpacity,partShape,primitiveGeometries,materialTexture,makeMaterial,decalMaterial,transformOf,PoseTrack} from './world-appearance.js';
 
 const OWN_POSE_BLEND_MS=100;
@@ -19,9 +20,9 @@ export function mount(container,{forceSoftware=false,onBackendChange=()=>{},load
     const geometry=primitiveGeometries();geometry.decal=new T.PlaneGeometry(1,1);
     const batches=new Map(),tracks=new Map(),textures=new Map(),matrix=new T.Matrix4(),color=new T.Color(),offset=new T.Vector3(),size=new T.Vector3(),rotation=new T.Quaternion();
     let destroyed=false,mode='follow',lastFocus=null,focusTrack=null,ready=false,lastFrame=null,dirty=false,lightingKey='',sky=null,pmrem=null,environment=null;
-    let last=performance.now(),frames=0,fps=0,clock=14,shadowEnabled=true,meshBounds=0,skinnedMeshes=0;
+    let last=performance.now(),frames=0,fps=0,clock=14,shadowEnabled=true,meshBounds=0,skinnedMeshes=0,renderStats=null;
     const assets=new WorldAssets(loadAsset,()=>{dirty=true;},{anisotropy:renderer.capabilities?.getMaxAnisotropy?.()||1});
-    const stats=()=>({...assets.stats,meshBounds,skinnedMeshes});
+    const stats=()=>({...assets.stats,meshBounds,skinnedMeshes,render:renderStats});
     function setupRenderer(){
         renderer.setPixelRatio(Math.min(devicePixelRatio,2));renderer.outputColorSpace=T.SRGBColorSpace;
         if(renderer.roveBackend==='webgl'){renderer.shadowMap.enabled=shadowEnabled;renderer.shadowMap.type=T.PCFShadowMap;renderer.toneMapping=T.ACESFilmicToneMapping;renderer.toneMappingExposure=1;pmrem=new T.PMREMGenerator(renderer);}
@@ -148,11 +149,12 @@ export function mount(container,{forceSoftware=false,onBackendChange=()=>{},load
     function draw(){
         if(destroyed||document.hidden)return;const now=performance.now();
         if(dirty&&lastFrame)frame(lastFrame);updatePoses(now);if(mode!=='script')controls.update();
-        try{renderer.render(scene,camera);}catch(error){if(renderer.roveBackend==='webgl')useSoftware();else throw error;}
+        const renderStarted=performance.now();
+        try{renderer.render(scene,camera);const info=renderer.info?.render;renderStats={backend:renderer.roveBackend,cpuFrameMs:performance.now()-renderStarted,...(info?{drawCalls:info.calls,triangles:info.triangles}:{})};}catch(error){if(renderer.roveBackend==='webgl')useSoftware();else throw error;}
         frames++;if(now-last>1000){fps=Math.round(frames*1000/(now-last));frames=0;last=now;}
     }
     const gpuCanvas=renderer.roveBackend==='webgl'?renderer.domElement:null,lost=event=>{event.preventDefault();useSoftware();};gpuCanvas?.addEventListener('webglcontextlost',lost);renderer.setAnimationLoop(draw);
-    return {frame,setMode(value){mode=value;controls.enabled=mode!=='script';lastFocus=null;ready=false;},direction(x,z){const forward=new T.Vector3();camera.getWorldDirection(forward);forward.y=0;forward.normalize();const right=new T.Vector3().crossVectors(forward,camera.up).normalize(),v=right.multiplyScalar(x).addScaledVector(forward,-z);if(v.length()>1)v.normalize();return [v.x,0,v.z];},
+    return {frame,async capture(guiRoot,fontCss=''){draw();const url=await compositeScreenCapture({worldCanvas:renderer.domElement,guiRoot,fontCss}),prefix='data:image/png;base64,';if(!url.startsWith(prefix)||url.length===prefix.length)throw new Error('The renderer did not produce a PNG');return url.slice(prefix.length);},setMode(value){mode=value;controls.enabled=mode!=='script';lastFocus=null;ready=false;},direction(x,z){const forward=new T.Vector3();camera.getWorldDirection(forward);forward.y=0;forward.normalize();const right=new T.Vector3().crossVectors(forward,camera.up).normalize(),v=right.multiplyScalar(x).addScaledVector(forward,-z);if(v.length()>1)v.normalize();return [v.x,0,v.z];},
         get fps(){return fps;},get backend(){return renderer.roveBackend;},get reducedDetail(){return renderer.truncated===true;},get stats(){return stats();},
         dispose(){destroyed=true;gpuCanvas?.removeEventListener('webglcontextlost',lost);observer.disconnect();controls.dispose();assets.dispose();for(const batch of batches.values()){batch.mesh.dispose();batch.mesh.material.dispose();}Object.values(geometry).forEach(g=>g.dispose());for(const texture of textures.values())texture?.dispose();environment?.dispose();pmrem?.dispose();sky?.dispose();sun.shadow.dispose();release(renderer);stage.remove();}};
 }

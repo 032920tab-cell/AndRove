@@ -2,8 +2,9 @@
 //!
 //! Answers the same render / GUI / render-asset / display requests as the
 //! local session UI (`ui_server.rs` + `session_ui.rs`), with identical
-//! validation and reply bodies. Render, GUI and display requests run on the VM
-//! owner thread between frames; asset requests never touch the VM. Nothing is
+//! validation and reply bodies. Render, GUI, display and screenshot-completion
+//! requests run on the VM owner thread between frames; asset requests never
+//! touch the VM. Nothing is
 //! sampled unless a request asks for it: with no requests the per-frame cost
 //! is one atomic load.
 use crate::animation_assets::AnimationAssetBackend;
@@ -81,7 +82,7 @@ impl UiPreview {
     }
 
     pub fn handles(op: &str) -> bool {
-        matches!(op, "ui_render" | "ui_gui" | "ui_asset" | "ui_display")
+        matches!(op, "ui_render" | "ui_gui" | "ui_asset" | "ui_display" | "ui_capture")
     }
 
     /// Accept one request line (any thread). Every request gets exactly one reply.
@@ -98,15 +99,32 @@ impl UiPreview {
                     Some(Value::Bool(keep)) => parts = *keep,
                     Some(_) => return self.reply(id, Err("Invalid render sample".into())),
                 }
-                let body = match request.get_mut("after").map(Value::take) {
+                let mut body = match request.get_mut("after").map(Value::take) {
                     Some(after) => json!({ "after": after }),
                     None => json!({}),
                 };
+                if let Some(metrics) = request.get_mut("metrics").map(Value::take) {
+                    body["metrics"] = metrics;
+                }
                 validate_request("/api/runtime/render", body)
             }
             "ui_gui" => validate_request("/api/runtime/gui", take(&mut request, "action")),
             "ui_display" => validate_request("/api/runtime/display", take(&mut request, "display")),
-            "ui_asset" => return self.asset(id, take(&mut request, "request")),
+            "ui_capture" => validate_request("/api/runtime/capture", take(&mut request, "capture")),
+            "ui_asset" => {
+                let body = take(&mut request, "request");
+                let preview = {
+                    #[cfg(feature = "rust-host")]
+                    { crate::rust_host::client_0751::preview_asset_token(body.get("reference")).is_some() }
+                    #[cfg(not(feature = "rust-host"))]
+                    { false }
+                };
+                if preview {
+                    validate_request("/api/runtime/render-asset", body)
+                } else {
+                    return self.asset(id, body);
+                }
+            }
             _ => Err(format!("Unsupported UI request: {op}")),
         };
         let (operation, payload) = match checked {
@@ -121,9 +139,17 @@ impl UiPreview {
         };
         if queue.len() >= MAX_QUEUED {
             drop(queue);
-            return self.reply(id, Err("UI preview is busy; wait for earlier requests".into()));
+            return self.reply(
+                id,
+                Err("UI preview is busy; wait for earlier requests".into()),
+            );
         }
-        queue.push_back(Request { id, operation, payload, parts });
+        queue.push_back(Request {
+            id,
+            operation,
+            payload,
+            parts,
+        });
         self.queued.store(queue.len(), Ordering::Release);
     }
 
@@ -158,6 +184,9 @@ impl UiPreview {
     ) -> Result<Value, String> {
         match operation {
             UiOperation::Render => {
+                if let Some(metrics) = payload.get("metrics") {
+                    vm.observe_render_metrics(metrics)?;
+                }
                 let mut result =
                     vm.render_view(payload.get("after").and_then(Value::as_u64), parts)?;
                 let sample = result["sample"].as_u64().unwrap_or(0);
@@ -173,9 +202,15 @@ impl UiPreview {
                     if let Some(frame) = result.get_mut("frame").and_then(Value::as_object_mut) {
                         frame.remove("parts");
                     }
+                } else {
+                    let requests = vm.take_screenshot_requests()?;
+                    if !requests.is_empty() {
+                        result["screenshotRequests"] = Value::Array(requests);
+                    }
                 }
                 Ok(result)
             }
+            UiOperation::Screenshot => vm.complete_screenshot(&payload),
             UiOperation::Gui => {
                 // The engine step's own statistics are of no use to a viewer;
                 // keep what ui/workspace.js reads (ok, error, textFocus).
@@ -198,12 +233,16 @@ impl UiPreview {
                 successful(&vm.call(json!({"op":"update","delta":delta,"timeout_ms":20}))?)?;
                 Ok(json!({"ok":true,"display":payload,"state":"applied_local"}))
             }
+            UiOperation::RenderAsset => vm.preview_asset(&payload)?
+                .ok_or("Preview mesh is not ready".into()),
             _ => Err("Unsupported UI preview operation".into()),
         }
     }
 
     fn allow_images(&self, frame: &Value) {
-        let Ok(mut images) = self.images.lock() else { return };
+        let Ok(mut images) = self.images.lock() else {
+            return;
+        };
         images.allowed.clear();
         for gui in frame["gui"].as_array().into_iter().flatten() {
             for key in ["image", "imageHover", "imagePressed"] {
@@ -257,7 +296,10 @@ impl UiPreview {
     ) {
         if self.fetching.fetch_add(1, Ordering::AcqRel) >= MAX_ASSET_FETCHES {
             self.fetching.fetch_sub(1, Ordering::AcqRel);
-            return self.reply(id, Err("UI preview is busy loading assets; retry shortly".into()));
+            return self.reply(
+                id,
+                Err("UI preview is busy loading assets; retry shortly".into()),
+            );
         }
         let this = Arc::clone(self);
         let reply_id = id.clone();
@@ -306,8 +348,8 @@ impl UiPreview {
             .image_bytes(image)
             .map_err(|e| format!("Image {image} is unavailable ({})", e.code()))
             .and_then(|bytes| {
-                let (mime, width, height) =
-                    image_info(&bytes).map_err(|_| format!("Image {image} is not a PNG or JPEG"))?;
+                let (mime, width, height) = image_info(&bytes)
+                    .map_err(|_| format!("Image {image} is not a PNG or JPEG"))?;
                 if width.unwrap_or(1).max(height.unwrap_or(1)) > 8192 {
                     return Err(format!("Image {image} is larger than 8192 pixels"));
                 }
@@ -319,11 +361,14 @@ impl UiPreview {
             Ok(value) => {
                 let size = value["data"].as_str().map_or(0, str::len);
                 let value = Arc::new(value);
-                if size <= IMAGE_CACHE_BYTES && !images.cache.iter().any(|(id, _, _)| *id == image) {
+                if size <= IMAGE_CACHE_BYTES && !images.cache.iter().any(|(id, _, _)| *id == image)
+                {
                     images.cache_bytes += size;
                     images.cache.push_back((image, Arc::clone(&value), size));
                     while images.cache_bytes > IMAGE_CACHE_BYTES {
-                        let Some((_, _, freed)) = images.cache.pop_front() else { break };
+                        let Some((_, _, freed)) = images.cache.pop_front() else {
+                            break;
+                        };
                         images.cache_bytes -= freed;
                     }
                 }
@@ -331,9 +376,13 @@ impl UiPreview {
             }
             Err(error) => {
                 if images.failures.len() >= 1024 {
-                    images.failures.retain(|_, (at, _)| at.elapsed() < FAILURE_TTL);
+                    images
+                        .failures
+                        .retain(|_, (at, _)| at.elapsed() < FAILURE_TTL);
                 }
-                images.failures.insert(image, (Instant::now(), error.clone()));
+                images
+                    .failures
+                    .insert(image, (Instant::now(), error.clone()));
                 Err(error)
             }
         }
@@ -348,7 +397,12 @@ impl UiPreview {
             ok: bool,
             data: &'a Value,
         }
-        let reply = Reply { kind: "ui_reply", id: id.clone(), ok: true, data };
+        let reply = Reply {
+            kind: "ui_reply",
+            id: id.clone(),
+            ok: true,
+            data,
+        };
         match serde_json::to_vec(&reply) {
             Ok(bytes) if bytes.len() <= MAX_REPLY_BYTES => (self.sink)(&bytes),
             Ok(_) => self.reply(id, Err("UI preview reply exceeds 6 MiB".into())),
@@ -437,7 +491,10 @@ mod tests {
         assert_eq!(image_id("rbxassetid://123"), Some(123));
         assert_eq!(image_id("http://www.roblox.com/asset/?id=456"), Some(456));
         assert_eq!(image_id("https://www.roblox.com/asset?id=7"), Some(7));
-        assert_eq!(image_id("https://assetdelivery.roblox.com/v1/asset/?id=9"), Some(9));
+        assert_eq!(
+            image_id("https://assetdelivery.roblox.com/v1/asset/?id=9"),
+            Some(9)
+        );
         assert_eq!(image_id("rbxasset://textures/ui/x.png"), None);
         assert_eq!(image_id("rbxassetid://0"), None);
         assert_eq!(image_id("rbxassetid://12a"), None);
@@ -450,20 +507,40 @@ mod tests {
         let (ui, lines) = preview();
         ui.submit("ui_render", json!({"id":1,"after":0}), true);
         ui.submit("ui_gui", json!({"id":2,"action":{"kind":"click"}}), true);
-        ui.submit("ui_display", json!({"id":3,"display":{"size":[0,10]}}), true);
+        ui.submit(
+            "ui_display",
+            json!({"id":3,"display":{"size":[0,10]}}),
+            true,
+        );
         ui.submit("ui_render", json!({"id":4}), false);
         ui.submit("ui_render", json!({}), true);
-        ui.submit("ui_asset", json!({"id":5,"request":{"kind":"image","reference":"rbxassetid://5"}}), true);
-        ui.submit("ui_asset", json!({"id":6,"request":{"kind":"texture","reference":"rbxasset://x.png","extra":1}}), true);
+        ui.submit(
+            "ui_asset",
+            json!({"id":5,"request":{"kind":"image","reference":"rbxassetid://5"}}),
+            true,
+        );
+        ui.submit(
+            "ui_asset",
+            json!({"id":6,"request":{"kind":"texture","reference":"rbxasset://x.png","extra":1}}),
+            true,
+        );
         let lines = lines.lock().unwrap();
         assert_eq!(lines.len(), 7, "{lines:?}");
-        assert!(lines.iter().all(|l| l["kind"] == "ui_reply" && l["ok"] == false), "{lines:?}");
+        assert!(
+            lines
+                .iter()
+                .all(|l| l["kind"] == "ui_reply" && l["ok"] == false),
+            "{lines:?}"
+        );
         assert_eq!(lines[0]["error"], "Invalid render sample");
         assert_eq!(lines[1]["error"], "Invalid GUI action");
         assert_eq!(lines[2]["error"], "Invalid display profile");
         assert_eq!(lines[3]["error"], WAITING);
         assert_eq!(lines[4]["id"], Value::Null);
-        assert_eq!(lines[5]["error"], "asset is not referenced by the displayed frame");
+        assert_eq!(
+            lines[5]["error"],
+            "asset is not referenced by the displayed frame"
+        );
         assert_eq!(lines[6]["error"], "Invalid visual asset request");
         assert_eq!(ui.queued.load(Ordering::Acquire), 0);
     }
@@ -500,11 +577,23 @@ mod tests {
         {
             let mut lines = lines.lock().unwrap();
             let first = lines.remove(0);
-            assert_eq!(first["data"]["frame"]["viewport"], json!([1920.0, 1080.0]), "{first}");
-            assert!(first["data"]["frame"]["gui"].as_array().unwrap().iter().any(|g| g["name"] == "PreviewButton"));
+            assert_eq!(
+                first["data"]["frame"]["viewport"],
+                json!([1920.0, 1080.0]),
+                "{first}"
+            );
+            assert!(first["data"]["frame"]["gui"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|g| g["name"] == "PreviewButton"));
         }
         std::thread::sleep(Duration::from_millis(110));
-        ui.submit("ui_display", json!({"id":1,"display":{"size":[800,600]}}), true);
+        ui.submit(
+            "ui_display",
+            json!({"id":1,"display":{"size":[800,600]}}),
+            true,
+        );
         ui.submit("ui_render", json!({"id":2,"parts":false}), true);
         ui.poll(&mut vm, true);
         let button = {
@@ -524,17 +613,57 @@ mod tests {
         };
         assert!(ui.images.lock().unwrap().allowed.contains(&424242));
         let before = vm.events(0)["cursor"].as_u64().unwrap();
-        ui.submit("ui_gui", json!({"id":3,"action":{"kind":"click","id":button}}), true);
+        ui.submit(
+            "ui_gui",
+            json!({"id":3,"action":{"kind":"click","id":button}}),
+            true,
+        );
         ui.poll(&mut vm, true);
         {
             let lines = lines.lock().unwrap();
             assert_eq!(lines[2]["ok"], true, "{lines:?}");
-            assert!(lines[2]["data"].get("textFocus").is_some() && lines[2]["data"].get("values").is_none());
+            assert!(
+                lines[2]["data"].get("textFocus").is_some()
+                    && lines[2]["data"].get("values").is_none()
+            );
         }
         for _ in 0..5 {
             vm.poll().unwrap();
         }
         let events = vm.events(before);
         assert!(events.to_string().contains("preview clicked"), "{events}");
+        ui.submit("ui_render", json!({"id":4,"parts":false,"metrics":{"backend":"webgl","cpuFrameMs":4.5,"gpuFrameMs":2.25,"drawCalls":19,"triangles":345}}), true);
+        ui.poll(&mut vm, true);
+        let stats = vm.execute_control("local s=game:GetService('Stats'); return s.RenderCPUFrameTime,s.RenderGPUFrameTime,s.SceneDrawcallCount,s.SceneTriangleCount".into(), 100).unwrap();
+        assert_eq!(stats["values"], json!([4.5,2.25,19.0,345.0]));
+        let sequence = vm.with_host_world(|_, world| Ok(world.borrow().sequence)).unwrap().unwrap();
+        successful(&vm.call(json!({"op":"update","timeout_ms":100,"delta":{"version":1,"delta":true,"sequence":sequence,"actions":[],"session_stats":{"network_rtt_ms":27.5}}})).unwrap()).unwrap();
+        let merged = vm.execute_control("local s=game:GetService('Stats'); return s.RenderCPUFrameTime,s.SceneDrawcallCount,s.Network.ServerStatsItem['Data Ping']:GetValue()".into(), 100).unwrap();
+        assert_eq!(merged["values"], json!([4.5,19.0,27.5]));
+
+        let capture_id = vm.with_host_world(|lua, world| {
+            use crate::rust_host::lua_api::{MultiValue, Value};
+            let instance = crate::rust_host::world::ensure_client_service(lua, world, "CaptureService").map_err(|error| error.to_string())?;
+            let service = crate::rust_host::world::instance_id(&instance).ok_or("CaptureService is unavailable")?;
+            let info = lua.create_string("preview test").map_err(|error| error.to_string())?;
+            let result = crate::rust_host::client_0751::save_screenshot_id(lua, world, &service, MultiValue::from_vec(vec![Value::String(info)]))
+                .map_err(|error| error.to_string())?;
+            match result.front() {
+                Some(Value::Integer(id)) => Ok(*id),
+                _ => Err("Screenshot capture returned no ID".into()),
+            }
+        }).unwrap().unwrap();
+        lines.lock().unwrap().clear();
+        ui.submit("ui_render", json!({"id":5,"parts":false}), true);
+        ui.poll(&mut vm, true);
+        assert!(lines.lock().unwrap()[0]["data"].get("screenshotRequests").is_none());
+        ui.submit("ui_render", json!({"id":6,"parts":true}), true);
+        ui.poll(&mut vm, true);
+        assert_eq!(lines.lock().unwrap()[1]["data"]["screenshotRequests"], json!([{"id":capture_id}]));
+        ui.submit("ui_capture", json!({"id":7,"capture":{"id":capture_id,"data":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="}}), true);
+        ui.poll(&mut vm, true);
+        let lines = lines.lock().unwrap();
+        assert_eq!(lines[2]["ok"], true, "{lines:?}");
+        assert_eq!(lines[2]["data"]["contentId"], json!(format!("Screenshots/{capture_id}.png")));
     }
 }

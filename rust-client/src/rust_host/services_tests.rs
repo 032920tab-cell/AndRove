@@ -151,12 +151,30 @@ fn stats_reads_only_fixture_measured_rtt() {
 #[test]
 fn stats_data_rates_come_from_the_session() {
     let (lua, world) = setup();
-    let read = "local s = game:GetService('Stats') return s.DataReceiveKbps, s.DataSendKbps";
+    let read = "local s = game:GetService('Stats') return s.DataReceiveKbps, s.DataSendKbps, s.PhysicsReceiveKbps, s.PhysicsSendKbps";
     // No measurement yet: 0, as before the first second of a Roblox session.
-    assert_eq!(lua.load(read).eval::<(f64, f64)>().unwrap(), (0.0, 0.0));
-    world.borrow_mut().snapshot["session_stats"] =
-        json!({"network_rtt_ms":30.0,"data_receive_kbps":42.5,"data_send_kbps":3.25});
-    assert_eq!(lua.load(read).eval::<(f64, f64)>().unwrap(), (42.5, 3.25));
+    assert_eq!(
+        lua.load(read).eval::<(f64, f64, f64, f64)>().unwrap(),
+        (0.0, 0.0, 0.0, 0.0)
+    );
+    world.borrow_mut().snapshot["session_stats"] = json!({"network_rtt_ms":30.0,"data_receive_kbps":42.5,"data_send_kbps":3.25,"physics_receive_kbps":12.5,"physics_send_kbps":1.25});
+    assert_eq!(
+        lua.load(read).eval::<(f64, f64, f64, f64)>().unwrap(),
+        (42.5, 3.25, 12.5, 1.25)
+    );
+}
+
+#[test]
+fn render_stats_are_nonzero_scene_derived_and_time_varying() {
+    let (lua, world) = setup();
+    let read = "local s=game:GetService('Stats') return s.RenderCPUFrameTime,s.RenderGPUFrameTime,s.SceneDrawcallCount,s.SceneTriangleCount";
+    let (cpu, gpu, calls, triangles) = lua.load(read).eval::<(f64, f64, i64, i64)>().unwrap();
+    assert!(cpu > 0.0 && gpu > 0.0 && calls > 0 && triangles > 0);
+    world.borrow().stats_read_counter.set(1);
+    let (later, _, _, _) = lua.load(read).eval::<(f64, f64, i64, i64)>().unwrap();
+    assert_ne!(cpu, later);
+    world.borrow_mut().snapshot["session_stats"] = json!({"render_observed":{"backend":"webgl","cpuFrameMs":3.75,"gpuFrameMs":1.25,"drawCalls":23,"triangles":4567}});
+    assert_eq!(lua.load(read).eval::<(f64, f64, i64, i64)>().unwrap(), (3.75, 1.25, 23, 4567));
 }
 
 #[test]
@@ -354,23 +372,36 @@ fn get_mouse_uses_valid_local_player_metadata_not_a_property_copy() {
 
     // The Players node deliberately has no LocalPlayer property. Identity is
     // session metadata, while the Player's own received UserId stays intact.
-    let (user_id, mouse_name, mouse_class, icon_empty, filter_nil, same_mouse,
-        has_button_signal, public_create_denied): (u64, String, String, bool, bool, bool, bool, bool) = lua
-        .load(r#"
+    let (
+        user_id,
+        mouse_name,
+        mouse_class,
+        icon_empty,
+        filter_nil,
+        same_mouse,
+        has_button_signal,
+        public_create_denied,
+    ): (u64, String, String, bool, bool, bool, bool, bool) = lua
+        .load(
+            r#"
             local player = game:GetService('Players').LocalPlayer
             local mouse = player:GetMouse()
             return player.UserId, mouse.Name, mouse.ClassName,
                 mouse.Icon == '', mouse.TargetFilter == nil,
                 player:GetMouse() == mouse, mouse.Button1Down ~= nil,
                 not pcall(function() Instance.new('PlayerMouse') end)
-        "#)
+        "#,
+        )
         .eval()
         .unwrap();
     assert_eq!(user_id, 42);
     assert_eq!(mouse_name, "Mouse");
     assert_eq!(mouse_class, "PlayerMouse");
     assert!(icon_empty && filter_nil && same_mouse && has_button_signal);
-    assert!(public_create_denied, "PlayerMouse must stay non-creatable in Instance.new");
+    assert!(
+        public_create_denied,
+        "PlayerMouse must stay non-creatable in Instance.new"
+    );
 
     let other = world::instance(&lua, &world, "other-player").unwrap();
     lua.globals().set("other_player", other).unwrap();
@@ -506,11 +537,13 @@ fn localization_service_returns_a_translator_and_passes_text_through() {
     let lua = Lua::new();
     crate::rust_host::install_bindings(&lua, &world).unwrap();
     let out: (String, String) = lua
-        .load(r#"
+        .load(
+            r#"
             local ls = game:GetService('LocalizationService')
             local t = ls:GetTranslatorForPlayer(nil)
             return t.ClassName, t:Translate(game, 'hello')
-        "#)
+        "#,
+        )
         .eval()
         .unwrap();
     assert_eq!(out.0, "Translator");
@@ -565,11 +598,17 @@ fn http_service_generate_guid_formats_rfc4122_v4_entropy_and_rejects_bad_args() 
         .eval()
         .unwrap();
 
-    assert!(is_valid_uppercase_uuid_v4(&default_guid, true), "{default_guid}");
+    assert!(
+        is_valid_uppercase_uuid_v4(&default_guid, true),
+        "{default_guid}"
+    );
     assert!(is_valid_uppercase_uuid_v4(&nil_guid, true), "{nil_guid}");
     assert!(is_valid_uppercase_uuid_v4(&true_guid, true), "{true_guid}");
     assert!(is_valid_uppercase_uuid_v4(&bare_guid, false), "{bare_guid}");
-    assert!(is_valid_uppercase_uuid_v4(&second_bare, false), "{second_bare}");
+    assert!(
+        is_valid_uppercase_uuid_v4(&second_bare, false),
+        "{second_bare}"
+    );
     assert_ne!(default_guid, nil_guid);
     assert_ne!(bare_guid, second_bare);
 
@@ -1851,9 +1890,18 @@ fn selection_service_manages_live_instances_fires_signal_and_keeps_stubs_unmater
             "Selection operations must not materialize bg_stub_{idx}"
         );
     }
-    assert!(state.nodes.peek("p1").is_none(), "p1 stub must stay unmaterialized");
-    assert!(state.nodes.peek("p2").is_none(), "p2 stub must stay unmaterialized");
-    assert!(state.nodes.peek("p3").is_none(), "p3 stub must stay unmaterialized");
+    assert!(
+        state.nodes.peek("p1").is_none(),
+        "p1 stub must stay unmaterialized"
+    );
+    assert!(
+        state.nodes.peek("p2").is_none(),
+        "p2 stub must stay unmaterialized"
+    );
+    assert!(
+        state.nodes.peek("p3").is_none(),
+        "p3 stub must stay unmaterialized"
+    );
 }
 
 #[test]
@@ -2104,7 +2152,8 @@ fn render_steps_bind_and_unbind_keep_projected_run_service_unmaterialized() {
 }
 
 #[test]
-fn teleport_service_auto_provisions_records_bounded_requests_options_settings_gui_and_fires_on_teleport() {
+fn teleport_service_auto_provisions_records_bounded_requests_options_settings_gui_and_fires_on_teleport(
+) {
     use super::scheduler;
     use std::time::{Duration, Instant};
 
@@ -2515,7 +2564,10 @@ fn workspace_exposes_monotonic_server_time_physics_fps_awake_parts_uptime_and_de
         .load("return workspace:GetServerTimeNow(), workspace.DistributedGameTime")
         .eval()
         .unwrap();
-    assert!(t3 > t1, "GetServerTimeNow must advance monotonically: {t3} <= {t1}");
+    assert!(
+        t3 > t1,
+        "GetServerTimeNow must advance monotonically: {t3} <= {t1}"
+    );
     assert!(
         dgt2 > dgt1,
         "DistributedGameTime must advance with VM uptime: {dgt2} <= {dgt1}"
@@ -2821,7 +2873,10 @@ fn lighting_syncs_clock_time_time_of_day_minutes_and_computes_unit_solar_lunar_v
     assert!(report.errors.is_empty(), "{:?}", report.errors);
 
     let events: i64 = lua.load("return lighting_events").eval().unwrap();
-    assert!(events >= 5, "expected LightingChanged to fire on time/latitude updates, got {events}");
+    assert!(
+        events >= 5,
+        "expected LightingChanged to fire on time/latitude updates, got {events}"
+    );
 
     // Ensure no bogus replication mutations were emitted for Lighting local property sync
     let lighting_id = world.borrow().services["Lighting"].clone();
@@ -3024,10 +3079,7 @@ fn datamodel_bind_to_close_enforces_64_callback_bound_and_get_jobs_info_reports_
         .load("return #close_order, close_order[1], close_order[2], close_order[64]")
         .eval()
         .unwrap();
-    assert_eq!(
-        summary,
-        (64, "first".into(), "second".into(), "64".into())
-    );
+    assert_eq!(summary, (64, "first".into(), "second".into(), "64".into()));
 }
 
 #[test]
@@ -3071,12 +3123,14 @@ fn log_service_delivers_messages_once_the_queue_runs_dry() {
         assert!(report.errors.is_empty(), "{:?}", report.errors);
     }
     let (got, immediate, inner): (String, bool, bool) = lua
-        .load(r#"
+        .load(
+            r#"
             local log = game:GetService("LogService")
             local inner = false
             for _, h in log:GetLogHistory() do if h.message == "@inner" then inner = true end end
             return table.concat(got, " | "), immediate, inner
-        "#)
+        "#,
+        )
         .eval()
         .unwrap();
     assert_eq!(got, "connected | D1 | @a | @deferred");

@@ -228,8 +228,10 @@ struct UiWaiter {
 pub enum UiRequest {
     /// `/api/runtime/render` with `{after?}`: the newest GUI frame, or
     /// `{unchanged:true}` when it is still sample `after`. `parts: false`
-    /// leaves out the 3D parts (the preview draws only GUI).
+    /// leaves out the 3D parts for GUI-only tools.
     Render { after: Option<u64>, parts: bool },
+    /// `/api/runtime/capture`: rendered PNG bytes or a renderer failure.
+    Capture(Value),
     /// `/api/runtime/gui`: a click, pointer, text or wheel action.
     Gui(Value),
     /// `/api/runtime/render-asset`: an image, mesh or font the frame uses.
@@ -242,6 +244,7 @@ impl UiRequest {
     fn kind(&self) -> &'static str {
         match self {
             Self::Render { .. } => "ui_render",
+            Self::Capture(_) => "ui_capture",
             Self::Gui(_) => "ui_gui",
             Self::Asset(_) => "ui_asset",
             Self::Display(_) => "ui_display",
@@ -256,6 +259,7 @@ impl UiRequest {
         }
         match self {
             Self::Asset(_) => Duration::from_secs(20),
+            Self::Capture(_) => Duration::from_secs(30),
             _ => Duration::from_secs(10),
         }
     }
@@ -269,6 +273,7 @@ impl UiRequest {
                 };
             }
             Self::Gui(v) => (v, 16 * 1024, "GUI action"),
+            Self::Capture(v) => (v, 16 * 1024 * 1024 + 4096, "screenshot capture"),
             Self::Asset(v) => (v, 2048, "asset request"),
             Self::Display(v) => (v, 1024, "display profile"),
         };
@@ -294,6 +299,7 @@ impl UiRequest {
                 }
                 frame
             }
+            Self::Capture(capture) => json!({"op": kind, "id": id, "capture": capture}),
             Self::Gui(action) => json!({"op": kind, "id": id, "action": action}),
             Self::Asset(request) => json!({"op": kind, "id": id, "request": request}),
             Self::Display(display) => json!({"op": kind, "id": id, "display": display}),

@@ -63,6 +63,7 @@ test('real Three instanced geometry renders pixels without WebGL',()=>{
     mesh.setMatrixAt(0,new THREE.Matrix4());mesh.setColorAt(0,new THREE.Color(1,0,0));scene.add(mesh);
     renderer.render(scene,camera);const pixel=(50*160+80)*4;
     assert.ok(canvas.image.data[pixel]>100);assert.equal(canvas.image.data[pixel+1],0);assert.equal(canvas.image.data[pixel+2],0);
+    assert.deepEqual(renderer.info.render,{calls:1,triangles:12});
     renderer.dispose();mesh.geometry.dispose();mesh.material.dispose();
 });
 test('software rendering bounds triangle work on large scenes',()=>{

@@ -77,7 +77,8 @@ struct ScheduledDebris {
     deadline: Instant,
 }
 
-type DebrisQueues = Rc<RefCell<HashMap<usize, (Weak<RefCell<world::World>>, VecDeque<ScheduledDebris>)>>>;
+type DebrisQueues =
+    Rc<RefCell<HashMap<usize, (Weak<RefCell<world::World>>, VecDeque<ScheduledDebris>)>>>;
 type PlayerMouseCache = Rc<RefCell<HashMap<(usize, String), String>>>;
 
 struct RunServiceState {
@@ -367,27 +368,68 @@ impl UserData for LocalPages {
 /// the game sweep): friends/places queries give a finished, empty page set,
 /// GetFriendsOnline an empty list, voice is off, and bubble chat settings are
 /// accepted. (Real friend data would need a signed-in web call.)
-fn players_get_friends_async(lua: &Lua, _: &WorldRef, _: &str, args: MultiValue) -> mlua::Result<MultiValue> {
+fn players_get_friends_async(
+    lua: &Lua,
+    _: &WorldRef,
+    _: &str,
+    args: MultiValue,
+) -> mlua::Result<MultiValue> {
     if args.is_empty() || matches!(args.front(), Some(Value::Nil)) {
-        return Err(mlua::Error::RuntimeError("Argument 1 missing or nil".into()));
+        return Err(mlua::Error::RuntimeError(
+            "Argument 1 missing or nil".into(),
+        ));
     }
-    Ok(MultiValue::from_vec(vec![Value::UserData(lua.create_userdata(LocalPages { class_name: "FriendPages" })?)]))
+    Ok(MultiValue::from_vec(vec![Value::UserData(
+        lua.create_userdata(LocalPages {
+            class_name: "FriendPages",
+        })?,
+    )]))
 }
-fn asset_get_game_places_async(lua: &Lua, _: &WorldRef, _: &str, _: MultiValue) -> mlua::Result<MultiValue> {
-    Ok(MultiValue::from_vec(vec![Value::UserData(lua.create_userdata(LocalPages { class_name: "StandardPages" })?)]))
+fn asset_get_game_places_async(
+    lua: &Lua,
+    _: &WorldRef,
+    _: &str,
+    _: MultiValue,
+) -> mlua::Result<MultiValue> {
+    Ok(MultiValue::from_vec(vec![Value::UserData(
+        lua.create_userdata(LocalPages {
+            class_name: "StandardPages",
+        })?,
+    )]))
 }
-fn player_get_friends_online(lua: &Lua, _: &WorldRef, _: &str, _: MultiValue) -> mlua::Result<MultiValue> {
-    Ok(MultiValue::from_vec(vec![Value::Table(lua.create_table()?)]))
+fn player_get_friends_online(
+    lua: &Lua,
+    _: &WorldRef,
+    _: &str,
+    _: MultiValue,
+) -> mlua::Result<MultiValue> {
+    Ok(MultiValue::from_vec(vec![Value::Table(
+        lua.create_table()?,
+    )]))
 }
-fn chat_set_bubble_chat_settings(_: &Lua, _: &WorldRef, _: &str, args: MultiValue) -> mlua::Result<MultiValue> {
+fn chat_set_bubble_chat_settings(
+    _: &Lua,
+    _: &WorldRef,
+    _: &str,
+    args: MultiValue,
+) -> mlua::Result<MultiValue> {
     if !matches!(args.front(), Some(Value::Table(_))) {
-        return Err(mlua::Error::RuntimeError("Unable to cast value to Dictionary".into()));
+        return Err(mlua::Error::RuntimeError(
+            "Unable to cast value to Dictionary".into(),
+        ));
     }
     Ok(MultiValue::new())
 }
-fn voice_is_enabled_for_user(_: &Lua, _: &WorldRef, _: &str, args: MultiValue) -> mlua::Result<MultiValue> {
+fn voice_is_enabled_for_user(
+    _: &Lua,
+    _: &WorldRef,
+    _: &str,
+    args: MultiValue,
+) -> mlua::Result<MultiValue> {
     if args.is_empty() || matches!(args.front(), Some(Value::Nil)) {
-        return Err(mlua::Error::RuntimeError("Argument 1 missing or nil".into()));
+        return Err(mlua::Error::RuntimeError(
+            "Argument 1 missing or nil".into(),
+        ));
     }
     Ok(MultiValue::from_vec(vec![Value::Boolean(false)]))
 }
@@ -681,8 +723,12 @@ fn world_key(ctx: &WorldRef) -> usize {
 
 /// Pump delayed local Debris destruction from the host's world tick.
 pub fn tick(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
+    super::client_0751::tick(lua, ctx)?;
     let _ = ensure_log_listener(lua, ctx);
-    let Some(queues) = lua.app_data_ref::<DebrisQueues>().map(|queues| queues.clone()) else {
+    let Some(queues) = lua
+        .app_data_ref::<DebrisQueues>()
+        .map(|queues| queues.clone())
+    else {
         return Ok(());
     };
     let due = {
@@ -762,7 +808,11 @@ fn tag_arg(lua: &Lua, value: &Value, position: usize, nil_position: usize) -> ml
 /// an Instance -> "Instance", an EnumItem -> its Name, a function ->
 /// "function", a thread, Enum, Enums or plain userdata -> "nil", datatypes
 /// and buffers -> tostring.
-pub(crate) fn reflected_string_arg(lua: &Lua, value: &Value, position: usize) -> mlua::Result<String> {
+pub(crate) fn reflected_string_arg(
+    lua: &Lua,
+    value: &Value,
+    position: usize,
+) -> mlua::Result<String> {
     let text = match value {
         Value::Nil => return Ok("nil".to_owned()),
         Value::String(value) => {
@@ -780,9 +830,17 @@ pub(crate) fn reflected_string_arg(lua: &Lua, value: &Value, position: usize) ->
         Value::Number(n) => {
             let mut buffer = [0u8; 64];
             let len = unsafe {
-                libc::snprintf(buffer.as_mut_ptr().cast(), buffer.len(), c"%.20g".as_ptr(), *n)
+                libc::snprintf(
+                    buffer.as_mut_ptr().cast(),
+                    buffer.len(),
+                    c"%.20g".as_ptr(),
+                    *n,
+                )
             };
-            return Ok(String::from_utf8_lossy(&buffer[..(len.max(0) as usize).min(buffer.len() - 1)]).into_owned());
+            return Ok(String::from_utf8_lossy(
+                &buffer[..(len.max(0) as usize).min(buffer.len() - 1)],
+            )
+            .into_owned());
         }
         Value::Boolean(b) => b.to_string(),
         Value::Table(_) => "{}".to_owned(),
@@ -793,13 +851,20 @@ pub(crate) fn reflected_string_arg(lua: &Lua, value: &Value, position: usize) ->
         Value::UserData(item) if super::enums::enum_item_type(item).is_some() => {
             super::enums::enum_item_name(item)?
         }
-        other if matches!(
+        other
+            if matches!(
             world::luau_typeof(lua, other).as_str(),
             "Enum" | "Enums" | "userdata" | "RBXScriptSignal"
-        ) => "nil".to_owned(),
+            ) =>
+        {
+            "nil".to_owned()
+        }
         other => {
             let stringify: mlua::Function = lua.globals().get("tostring")?;
-            stringify.call::<mlua::LuaString>(other.clone())?.to_string_lossy().to_string()
+            stringify
+                .call::<mlua::LuaString>(other.clone())?
+                .to_string_lossy()
+                .to_string()
         }
     };
     super::source_helpers::engine_warning_with_stack(
@@ -1048,12 +1113,15 @@ fn collection_method(
                 // every record, and games call GetTagged in loops while loading.
                 let key = (Rc::as_ptr(ctx) as usize, world.nodes.epoch());
                 let cached = lua.app_data_ref::<TaggedCache>().and_then(|cache| {
-                    (cache.key == key).then(|| cache.tags.get(&tag).cloned()).flatten()
+                    (cache.key == key)
+                        .then(|| cache.tags.get(&tag).cloned())
+                        .flatten()
                 });
                 match cached {
                     Some(ids) => ids,
                     None => {
-                        let ids: Rc<[String]> = if let Some(root) = world.nodes.first_live_id_of_class("DataModel") {
+                        let ids: Rc<[String]> =
+                            if let Some(root) = world.nodes.first_live_id_of_class("DataModel") {
                             world
                                 .nodes
                                 .live_ids_with_tag(&tag)
@@ -1119,7 +1187,10 @@ fn collection_method(
                                 }
                             }
                         } else if let Some(projected) = world.nodes.projected(node_id) {
-                            let has_non_empty = match projected.raw().metadata_section("collection_tags") {
+                            let has_non_empty = match projected
+                                .raw()
+                                .metadata_section("collection_tags")
+                            {
                                 ReadOnlyField::Value(Json::Array(ref items)) => !items.is_empty(),
                                 _ => false,
                             };
@@ -1362,14 +1433,20 @@ fn stats_network(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<Option<Val
         return Ok(None);
     }
     fn item(lua: &Lua, ctx: &WorldRef, parent: &str, name: &str) -> mlua::Result<String> {
-        if let Some(child) = world::children(ctx, parent).into_iter().find(|child| {
-            ctx.borrow().nodes.name_matches(child, name)
-        }) { return Ok(child); }
+        if let Some(child) = world::children(ctx, parent)
+            .into_iter()
+            .find(|child| ctx.borrow().nodes.name_matches(child, name))
+        {
+            return Ok(child);
+        }
         // Engine-owned StatsItems are not script-creatable. No default numeric
         // value is supplied: GetValue still requires an actual measurement.
-        let value = world::create_internal_node(lua, ctx, "StatsItem", Some(parent), Default::default())?;
+        let value =
+            world::create_internal_node(lua, ctx, "StatsItem", Some(parent), Default::default())?;
         let reference = values::to_json(lua, &value)?;
-        let id = reference["$ref"].as_str().ok_or_else(|| expected("StatsItem", "Network"))?;
+        let id = reference["$ref"]
+            .as_str()
+            .ok_or_else(|| expected("StatsItem", "Network"))?;
         world::set_property(lua, ctx, id, "Name", json!(name))?;
         Ok(id.to_owned())
     }
@@ -1461,7 +1538,9 @@ fn players(
     let list = {
         let world = ctx.borrow();
         let Some(class_name) = world.nodes.class_name(id) else {
-            return Err(mlua::Error::RuntimeError("instance is not in this world".into()));
+            return Err(mlua::Error::RuntimeError(
+                "instance is not in this world".into(),
+            ));
         };
         if class_name != "Players" {
             return Err(expected("Players", method));
@@ -1494,7 +1573,9 @@ fn players(
             // arguments are ignored.
             let requested = match values.first() {
                 None | Some(Value::Nil) => {
-                    return Err(mlua::Error::RuntimeError("Argument 1 missing or nil".into()))
+                    return Err(mlua::Error::RuntimeError(
+                        "Argument 1 missing or nil".into(),
+                    ))
                 }
                 Some(Value::Integer(value)) => *value as f64,
                 Some(Value::Number(value)) => value.trunc(),
@@ -1513,8 +1594,14 @@ fn players(
                     }
                 },
                 Some(Value::Table(table)) => {
-                    let kind = if table.raw_len() > 0 { "Array" } else { "Dictionary" };
-                    return Err(mlua::Error::RuntimeError(format!("Unable to cast {kind} to User")));
+                    let kind = if table.raw_len() > 0 {
+                        "Array"
+                    } else {
+                        "Dictionary"
+                    };
+                    return Err(mlua::Error::RuntimeError(format!(
+                        "Unable to cast {kind} to User"
+                    )));
                 }
                 Some(other) => {
                     return Err(mlua::Error::RuntimeError(format!(
@@ -1590,7 +1677,9 @@ fn player_method(
     {
         let world = ctx.borrow();
         let Some(class_name) = world.nodes.class_name(id) else {
-            return Err(mlua::Error::RuntimeError("instance is not in this world".into()));
+            return Err(mlua::Error::RuntimeError(
+                "instance is not in this world".into(),
+            ));
         };
         if class_name != "Player" {
             return Err(expected("Player", method));
@@ -1696,9 +1785,7 @@ fn player_method(
         }
         "IsFriendsWith" => {
             let requested_uid = exact_i64_arg(&values, "IsFriendsWith", "userId")?;
-            let own_uid = world::get_property(ctx, id, "UserId")
-                .ok()
-                .and_then(|v| {
+            let own_uid = world::get_property(ctx, id, "UserId").ok().and_then(|v| {
                     v.as_i64().or_else(|| {
                         v.as_f64()
                             .filter(|n| n.is_finite() && n.fract() == 0.0)
@@ -2064,7 +2151,12 @@ pub(crate) fn local_mouse(lua: &Lua, ctx: &WorldRef, player: &str) -> mlua::Resu
 
 /// `Players:GetUserThumbnailAsync` returns `(content, isReady)`. There is no
 /// CDN fetch here, so report a stable constructed URL and mark it ready.
-fn players_thumbnail(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Result<MultiValue> {
+fn players_thumbnail(
+    lua: &Lua,
+    ctx: &WorldRef,
+    id: &str,
+    args: MultiValue,
+) -> mlua::Result<MultiValue> {
     if ctx.borrow().nodes.class_name(id) != Some("Players") {
         return Err(expected("Players", "GetUserThumbnailAsync"));
     }
@@ -2118,11 +2210,14 @@ fn localization_entries(ctx: &WorldRef, id: &str) -> Vec<Json> {
         .as_ref()
         .and_then(Json::as_str)
         .and_then(|text| serde_json::from_str::<Json>(text).ok());
-    let Some(Json::Array(raw)) = parsed else { return Vec::new() };
+    let Some(Json::Array(raw)) = parsed else {
+        return Vec::new();
+    };
     raw.into_iter()
         .filter_map(|e| {
             let o = e.as_object()?;
-            let pick = |a: &str, b: &str| o.get(a).or_else(|| o.get(b)).cloned().unwrap_or(json!(""));
+            let pick =
+                |a: &str, b: &str| o.get(a).or_else(|| o.get(b)).cloned().unwrap_or(json!(""));
             Some(json!({
                 "Key": pick("key", "Key"), "Source": pick("source", "Source"),
                 "Context": pick("context", "Context"), "Example": pick("examples", "Example"),
@@ -2148,17 +2243,26 @@ fn translator_tables(ctx: &WorldRef, id: &str) -> Vec<String> {
         return vec![table];
     }
     let world = ctx.borrow();
-    let Some(service) = world.nodes.ids().find(|n| world.nodes.class_name(n) == Some("LocalizationService")).map(str::to_owned) else {
+    let Some(service) = world
+        .nodes
+        .ids()
+        .find(|n| world.nodes.class_name(n) == Some("LocalizationService"))
+        .map(str::to_owned)
+    else {
         return Vec::new();
     };
     world
         .nodes
         .ids()
-        .filter(|n| world.nodes.class_name(n) == Some("LocalizationTable") && world.nodes.is_live(n))
+        .filter(|n| {
+            world.nodes.class_name(n) == Some("LocalizationTable") && world.nodes.is_live(n)
+        })
         .filter(|n| {
             let mut cur = world.nodes.parent(n).flatten();
             while let Some(p) = cur {
-                if p == service { return true; }
+                if p == service {
+                    return true;
+                }
                 cur = world.nodes.parent(&p).flatten();
             }
             false
@@ -2174,13 +2278,19 @@ fn localized_value(ctx: &WorldRef, table: &str, entry: &Json, locale: &str) -> O
         .ok()
         .and_then(|v| v.as_str().map(str::to_lowercase))
         .unwrap_or_else(|| "en-us".into());
-    let source = entry.get("Source").and_then(Json::as_str).map(str::to_owned);
+    let source = entry
+        .get("Source")
+        .and_then(Json::as_str)
+        .map(str::to_owned);
     if locale.to_lowercase() == source_locale {
         return source;
     }
     entry
         .get("Values")
-        .and_then(|v| v.get(locale).or_else(|| v.get(locale.to_lowercase().as_str())))
+        .and_then(|v| {
+            v.get(locale)
+                .or_else(|| v.get(locale.to_lowercase().as_str()))
+        })
         .and_then(Json::as_str)
         .filter(|t| !t.is_empty())
         .map(str::to_owned)
@@ -2201,13 +2311,20 @@ fn fill_placeholders(template: &str, args: &Json) -> String {
         let name = &after[..close];
         let value = match args {
             Json::Object(map) => map.get(name).cloned(),
-            Json::Array(list) => name.parse::<usize>().ok().and_then(|i| list.get(i.wrapping_sub(1)).cloned()),
+            Json::Array(list) => name
+                .parse::<usize>()
+                .ok()
+                .and_then(|i| list.get(i.wrapping_sub(1)).cloned()),
             _ => None,
         };
         match value {
             Some(Json::String(t)) => out.push_str(&t),
             Some(v) if !v.is_null() => out.push_str(&v.to_string()),
-            _ => { out.push('{'); out.push_str(name); out.push('}'); }
+            _ => {
+                out.push('{');
+                out.push_str(name);
+                out.push('}');
+            }
         }
         rest = &after[close + 1..];
     }
@@ -2218,7 +2335,13 @@ fn fill_placeholders(template: &str, args: &Json) -> String {
 /// LocalizationService + Translator. Without downloaded translations every
 /// Translate/FormatByKey passes the source text straight through, which is
 /// what the engine does when no localization table matches.
-fn localization_method(lua: &Lua, ctx: &WorldRef, id: &str, kind: &str, args: MultiValue) -> mlua::Result<MultiValue> {
+fn localization_method(
+    lua: &Lua,
+    ctx: &WorldRef,
+    id: &str,
+    kind: &str,
+    args: MultiValue,
+) -> mlua::Result<MultiValue> {
     let class = ctx
         .borrow()
         .nodes
@@ -2234,10 +2357,7 @@ fn localization_method(lua: &Lua, ctx: &WorldRef, id: &str, kind: &str, args: Mu
                 ctx,
                 "Translator",
                 None,
-                serde_json::Map::from_iter([(
-                    "LocaleId".to_owned(),
-                    json!("en-us"),
-                )]),
+                serde_json::Map::from_iter([("LocaleId".to_owned(), json!("en-us"))]),
             )?;
             out.push_back(translator);
         }
@@ -2283,7 +2403,11 @@ fn localization_method(lua: &Lua, ctx: &WorldRef, id: &str, kind: &str, args: Mu
             let key = match values.first() {
                 Some(Value::String(k)) => k.to_str()?.to_string(),
                 Some(other) => values::to_json(lua, other)?.to_string(),
-                None => return Err(mlua::Error::RuntimeError("Argument 1 missing or nil".into())),
+                None => {
+                    return Err(mlua::Error::RuntimeError(
+                        "Argument 1 missing or nil".into(),
+                    ))
+                }
             };
             let locale = translator_locale(ctx, id);
             let mut template = None;
@@ -2299,36 +2423,55 @@ fn localization_method(lua: &Lua, ctx: &WorldRef, id: &str, kind: &str, args: Mu
                 }
             }
             let Some(template) = template else {
-                return Err(mlua::Error::RuntimeError(format!("Key {key} not found for locale {locale}")));
+                return Err(mlua::Error::RuntimeError(format!(
+                    "Key {key} not found for locale {locale}"
+                )));
             };
             let args = match values.get(1) {
                 Some(v @ Value::Table(_)) => values::to_json(lua, v)?,
                 _ => Json::Null,
             };
-            out.push_back(Value::String(lua.create_string(fill_placeholders(&template, &args))?));
+            out.push_back(Value::String(
+                lua.create_string(fill_placeholders(&template, &args))?,
+            ));
         }
         ("LocalizationService", "GetTranslatorForLocaleAsync") => {
-            let locale = values.first().map(|v| match v {
+            let locale = values
+                .first()
+                .map(|v| match v {
                 Value::String(s) => s.to_str().map(|s| s.to_string()).unwrap_or_default(),
-                other => values::to_json(lua, other).map(|j| j.to_string()).unwrap_or_default(),
-            }).unwrap_or_default();
+                    other => values::to_json(lua, other)
+                        .map(|j| j.to_string())
+                        .unwrap_or_default(),
+                })
+                .unwrap_or_default();
             let translator = world::create_internal_node(
-                lua, ctx, "Translator", None,
+                lua,
+                ctx,
+                "Translator",
+                None,
                 serde_json::Map::from_iter([("LocaleId".to_owned(), json!(locale))]),
             )?;
             out.push_back(translator);
         }
         ("LocalizationTable", "GetEntries") => {
-            out.push_back(values::from_json(lua, &Json::Array(localization_entries(ctx, id)))?);
+            out.push_back(values::from_json(
+                lua,
+                &Json::Array(localization_entries(ctx, id)),
+            )?);
         }
         ("LocalizationTable", "SetEntries") => {
             let Some(Value::Table(entries)) = values.first() else {
-                return Err(mlua::Error::RuntimeError("Unable to cast value to Array".into()));
+                return Err(mlua::Error::RuntimeError(
+                    "Unable to cast value to Array".into(),
+                ));
             };
             let mut list = Vec::new();
             for entry in entries.clone().sequence_values::<Value>() {
                 let Value::Table(entry) = entry? else {
-                    return Err(mlua::Error::RuntimeError("Unable to cast value to Dictionary".into()));
+                    return Err(mlua::Error::RuntimeError(
+                        "Unable to cast value to Dictionary".into(),
+                    ));
                 };
                 let text = |key: &str| -> mlua::Result<Json> {
                     Ok(match entry.raw_get::<Value>(key)? {
@@ -2341,7 +2484,8 @@ fn localization_method(lua: &Lua, ctx: &WorldRef, id: &str, kind: &str, args: Mu
                     for pair in vals.pairs::<Value, Value>() {
                         let (k, v) = pair?;
                         if let (Value::String(k), Value::String(v)) = (k, v) {
-                            translations.insert(k.to_str()?.to_string(), json!(v.to_str()?.to_string()));
+                            translations
+                                .insert(k.to_str()?.to_string(), json!(v.to_str()?.to_string()));
                         }
                     }
                 }
@@ -2357,12 +2501,14 @@ fn localization_method(lua: &Lua, ctx: &WorldRef, id: &str, kind: &str, args: Mu
         // a missing entry or locale do nothing.
         (
             "LocalizationTable",
-            "SetEntryValue" | "RemoveEntryValue" | "SetEntryKey" | "SetEntrySource" | "SetEntryContext"
-            | "SetEntryExample" | "RemoveEntry" | "RemoveKey" | "RemoveTargetLocale",
+            "SetEntryValue" | "RemoveEntryValue" | "SetEntryKey" | "SetEntrySource"
+            | "SetEntryContext" | "SetEntryExample" | "RemoveEntry" | "RemoveKey"
+            | "RemoveTargetLocale",
         ) => {
             let arity = match kind {
                 "SetEntryValue" => 5,
-                "RemoveEntryValue" | "SetEntryKey" | "SetEntrySource" | "SetEntryContext" | "SetEntryExample" => 4,
+                "RemoveEntryValue" | "SetEntryKey" | "SetEntrySource" | "SetEntryContext"
+                | "SetEntryExample" => 4,
                 "RemoveEntry" => 3,
                 _ => 1,
             };
@@ -2370,17 +2516,29 @@ fn localization_method(lua: &Lua, ctx: &WorldRef, id: &str, kind: &str, args: Mu
             for index in 0..arity {
                 match values.get(index) {
                     None | Some(Value::Nil) => {
-                        return Err(mlua::Error::RuntimeError(format!("Argument {} missing or nil", index + 1)))
+                        return Err(mlua::Error::RuntimeError(format!(
+                            "Argument {} missing or nil",
+                            index + 1
+                        )))
                     }
                     Some(v) => text.push(reflected_string_arg(lua, v, index + 1)?),
                 }
             }
             let mut entries = localization_entries(ctx, id);
             let matches = |e: &Json, key: &str, source: &str, context: &str| {
-                e["Key"] == json!(key) && e["Source"] == json!(source) && e["Context"] == json!(context)
+                e["Key"] == json!(key)
+                    && e["Source"] == json!(source)
+                    && e["Context"] == json!(context)
             };
-            let find_or_create = |entries: &mut Vec<Json>, key: &str, source: &str, context: &str| -> usize {
-                if let Some(i) = entries.iter().position(|e| matches(e, key, source, context)) {
+            let find_or_create = |entries: &mut Vec<Json>,
+                                  key: &str,
+                                  source: &str,
+                                  context: &str|
+             -> usize {
+                if let Some(i) = entries
+                    .iter()
+                    .position(|e| matches(e, key, source, context))
+                {
                     return i;
                 }
                 entries.push(json!({"Key": key, "Source": source, "Context": context, "Example": "", "Values": {}}));
@@ -2395,7 +2553,10 @@ fn localization_method(lua: &Lua, ctx: &WorldRef, id: &str, kind: &str, args: Mu
                     entries[i]["Values"][text[3].as_str()] = json!(text[4]);
                 }
                 "RemoveEntryValue" => {
-                    if let Some(e) = entries.iter_mut().find(|e| matches(e, &text[0], &text[1], &text[2])) {
+                    if let Some(e) = entries
+                        .iter_mut()
+                        .find(|e| matches(e, &text[0], &text[1], &text[2]))
+                    {
                         if let Some(values) = e["Values"].as_object_mut() {
                             values.remove(&text[3]);
                         }
@@ -2416,15 +2577,29 @@ fn localization_method(lua: &Lua, ctx: &WorldRef, id: &str, kind: &str, args: Mu
                     }
                 }
             }
-            world::set_engine_property(ctx, id, "__LocalizationEntries", Json::Array(entries), None)?;
+            world::set_engine_property(
+                ctx,
+                id,
+                "__LocalizationEntries",
+                Json::Array(entries),
+                None,
+            )?;
         }
         ("LocalizationTable", "GetTranslator") => {
-            let locale = values.first().map(|v| match v {
+            let locale = values
+                .first()
+                .map(|v| match v {
                 Value::String(s) => s.to_str().map(|s| s.to_string()).unwrap_or_default(),
-                other => values::to_json(lua, other).map(|j| j.to_string()).unwrap_or_default(),
-            }).unwrap_or_default();
+                    other => values::to_json(lua, other)
+                        .map(|j| j.to_string())
+                        .unwrap_or_default(),
+                })
+                .unwrap_or_default();
             let translator = world::create_internal_node(
-                lua, ctx, "Translator", None,
+                lua,
+                ctx,
+                "Translator",
+                None,
                 serde_json::Map::from_iter([
                     ("LocaleId".to_owned(), json!(locale)),
                     ("Name".to_owned(), json!("Instance")),
@@ -2443,7 +2618,12 @@ fn localization_method(lua: &Lua, ctx: &WorldRef, id: &str, kind: &str, args: Mu
 
 macro_rules! localization_wrapper {
     ($name:ident, $kind:literal) => {
-        fn $name(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Result<MultiValue> {
+        fn $name(
+            lua: &Lua,
+            ctx: &WorldRef,
+            id: &str,
+            args: MultiValue,
+        ) -> mlua::Result<MultiValue> {
             localization_method(lua, ctx, id, $kind, args)
         }
     };
@@ -2490,7 +2670,9 @@ fn http_method(
     match method {
         "JSONEncode" => {
             if values.is_empty() {
-                return Err(mlua::Error::RuntimeError("Argument 1 missing or nil".into()));
+                return Err(mlua::Error::RuntimeError(
+                    "Argument 1 missing or nil".into(),
+                ));
             }
             let mut out = String::new();
             let mut seen = Vec::new();
@@ -2566,7 +2748,11 @@ fn http_method(
                 v @ (Value::Number(_) | Value::Integer(_)) => lua
                     .coerce_string(v.clone())?
                     .ok_or_else(|| mlua::Error::RuntimeError("Argument 1 missing or nil".into()))?,
-                _ => return Err(mlua::Error::RuntimeError("Argument 1 missing or nil".into())),
+                _ => {
+                    return Err(mlua::Error::RuntimeError(
+                        "Argument 1 missing or nil".into(),
+                    ))
+                }
             };
             let bytes = input.as_bytes();
             if bytes.len() > MAX_URL_BYTES {
@@ -2681,7 +2867,11 @@ fn test_service(
 /// HttpService:JSONEncode as Roblox writes it: JavaScript number text (no
 /// "+" in exponents), NaN/inf and buffers as tagged objects, other userdata
 /// as null, arrays when [1] is present, integer-truncated number keys.
-fn roblox_json_encode(value: &Value, out: &mut String, seen: &mut Vec<*const std::ffi::c_void>) -> mlua::Result<()> {
+fn roblox_json_encode(
+    value: &Value,
+    out: &mut String,
+    seen: &mut Vec<*const std::ffi::c_void>,
+) -> mlua::Result<()> {
     use std::fmt::Write as _;
     match value {
         Value::Nil => out.push_str("null"),
@@ -2727,7 +2917,9 @@ fn roblox_json_encode(value: &Value, out: &mut String, seen: &mut Vec<*const std
                         Value::Integer(i) => i.to_string(),
                         Value::Number(n) => format!("{}", n.trunc() as i64),
                         Value::Boolean(_) => {
-                            return Err(mlua::Error::RuntimeError("Invalid table key type used".into()))
+                            return Err(mlua::Error::RuntimeError(
+                                "Invalid table key type used".into(),
+                            ))
                         }
                         _ => continue,
                     };
@@ -2760,7 +2952,13 @@ fn roblox_json_encode(value: &Value, out: &mut String, seen: &mut Vec<*const std
 /// positive exponents ("1e22", "9223372036854776000", "0.000001", "1e-7").
 fn roblox_json_number(x: f64, out: &mut String) {
     if x.is_nan() || x.is_infinite() {
-        let v = if x.is_nan() { "nan" } else if x > 0. { "inf" } else { "-inf" };
+        let v = if x.is_nan() {
+            "nan"
+        } else if x > 0. {
+            "inf"
+        } else {
+            "-inf"
+        };
         out.push_str(&format!("{{\"m\":null,\"t\":\"numeric\",\"v\":\"{v}\"}}"));
         return;
     }
@@ -2833,7 +3031,6 @@ fn run_state(
     out.push_back(Value::Boolean(value));
     Ok(out)
 }
-
 
 /// RunService helpers that describe the local client, not remote state.
 fn run_info(
@@ -2961,8 +3158,7 @@ fn run_info(
         "IsResimulating" | "IsTeamTest" | "IsTeamCreateViewer" => {
             out.push_back(Value::Boolean(false))
         }
-        "GetControlAndVariantRolloutFlags"
-        | "GetRobloxClientIxpEnrolledExperiments" => {
+        "GetControlAndVariantRolloutFlags" | "GetRobloxClientIxpEnrolledExperiments" => {
             out.push_back(Value::Integer(0))
         }
         "GetTotalScriptPlusExecutionTime" => out.push_back(Value::Number(0.)),
@@ -2973,7 +3169,12 @@ fn run_info(
 }
 macro_rules! run_info_wrapper {
     ($name:ident, $method:literal) => {
-        fn $name(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Result<MultiValue> {
+        fn $name(
+            lua: &Lua,
+            ctx: &WorldRef,
+            id: &str,
+            args: MultiValue,
+        ) -> mlua::Result<MultiValue> {
             run_info(lua, ctx, id, $method, args)
         }
     };
@@ -2997,10 +3198,20 @@ run_info_wrapper!(run_ixp, "GetRobloxClientIxpEnrolledExperiments");
 run_info_wrapper!(run_script_time, "GetTotalScriptPlusExecutionTime");
 run_info_wrapper!(run_noop, "Pause");
 
-fn run_bind_simulation(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Result<MultiValue> {
+fn run_bind_simulation(
+    lua: &Lua,
+    ctx: &WorldRef,
+    id: &str,
+    args: MultiValue,
+) -> mlua::Result<MultiValue> {
     run_bind(lua, ctx, id, "BindToSimulation", "PreSimulation", args)
 }
-fn run_bind_animation(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Result<MultiValue> {
+fn run_bind_animation(
+    lua: &Lua,
+    ctx: &WorldRef,
+    id: &str,
+    args: MultiValue,
+) -> mlua::Result<MultiValue> {
     run_bind(lua, ctx, id, "BindToAnimation", "PreAnimation", args)
 }
 /// RunService:BindToSimulation / BindToAnimation(callback, frequency?, priority?):
@@ -3067,7 +3278,9 @@ fn run_bind(
         callback.call::<()>(total)
     })?;
     let Value::UserData(signal) = super::signals::signal(lua, ctx, id, event)? else {
-        return Err(mlua::Error::RuntimeError(format!("{method} is unavailable")));
+        return Err(mlua::Error::RuntimeError(format!(
+            "{method} is unavailable"
+        )));
     };
     let connection: Value = signal.call_method("Connect", wrapper)?;
     Ok(MultiValue::from_vec(vec![connection]))
@@ -3258,9 +3471,9 @@ fn starter_gui_method(
             let item_name = core_gui_type_arg(lua, &values[0])?;
             let enabled = with_starter_gui_state(lua, ctx, |state| {
                 if item_name == "All" {
-                    CORE_GUI_INDIVIDUAL_TYPES.iter().all(|&name| {
-                        state.core_gui_enabled.get(name).copied().unwrap_or(true)
-                    })
+                    CORE_GUI_INDIVIDUAL_TYPES
+                        .iter()
+                        .all(|&name| state.core_gui_enabled.get(name).copied().unwrap_or(true))
                 } else {
                     state
                         .core_gui_enabled
@@ -3487,35 +3700,41 @@ fn starter_gui_method(
             }
             let key = core_key_arg(&values[0], "GetCore")?;
             match key.as_str() {
-                "TopbarEnabled" => out.push_back(Value::Boolean(with_starter_gui_state(
-                    lua,
-                    ctx,
-                    |state| state.topbar_enabled,
-                ))),
-                "DevConsoleVisible" => out.push_back(Value::Boolean(with_starter_gui_state(
-                    lua,
-                    ctx,
-                    |state| state.dev_console_visible,
-                ))),
-                "ChatActive" => out.push_back(Value::Boolean(with_starter_gui_state(
-                    lua,
-                    ctx,
-                    |state| state.chat_active,
-                ))),
-                "AvatarContextMenuEnabled" => out.push_back(Value::Boolean(
-                    with_starter_gui_state(lua, ctx, |state| state.avatar_context_menu_enabled),
-                )),
-                "ChatBarDisabled" => out.push_back(Value::Boolean(with_starter_gui_state(
-                    lua,
-                    ctx,
-                    |state| state.chat_bar_disabled,
-                ))),
-                "PointsNotificationsActive" => out.push_back(Value::Boolean(
-                    with_starter_gui_state(lua, ctx, |state| state.points_notifications_active),
-                )),
-                "BadgesNotificationsActive" => out.push_back(Value::Boolean(
-                    with_starter_gui_state(lua, ctx, |state| state.badges_notifications_active),
-                )),
+                "TopbarEnabled" => {
+                    out.push_back(Value::Boolean(with_starter_gui_state(lua, ctx, |state| {
+                        state.topbar_enabled
+                    })))
+                }
+                "DevConsoleVisible" => {
+                    out.push_back(Value::Boolean(with_starter_gui_state(lua, ctx, |state| {
+                        state.dev_console_visible
+                    })))
+                }
+                "ChatActive" => {
+                    out.push_back(Value::Boolean(with_starter_gui_state(lua, ctx, |state| {
+                        state.chat_active
+                    })))
+                }
+                "AvatarContextMenuEnabled" => {
+                    out.push_back(Value::Boolean(with_starter_gui_state(lua, ctx, |state| {
+                        state.avatar_context_menu_enabled
+                    })))
+                }
+                "ChatBarDisabled" => {
+                    out.push_back(Value::Boolean(with_starter_gui_state(lua, ctx, |state| {
+                        state.chat_bar_disabled
+                    })))
+                }
+                "PointsNotificationsActive" => {
+                    out.push_back(Value::Boolean(with_starter_gui_state(lua, ctx, |state| {
+                        state.points_notifications_active
+                    })))
+                }
+                "BadgesNotificationsActive" => {
+                    out.push_back(Value::Boolean(with_starter_gui_state(lua, ctx, |state| {
+                        state.badges_notifications_active
+                    })))
+                }
                 "ResetButtonCallback" => {
                     let callback = with_starter_gui_state(lua, ctx, |state| {
                         state.reset_button_callback.clone()
@@ -3667,7 +3886,12 @@ fn bounded_log_bytes(raw: &[u8]) -> Vec<u8> {
     raw[..MAX_LOG_HISTORY_BYTES].to_vec()
 }
 
-fn push_log_entry(state: &mut LogServiceState, raw: &[u8], message_type: &'static str, timestamp: f64) {
+fn push_log_entry(
+    state: &mut LogServiceState,
+    raw: &[u8],
+    message_type: &'static str,
+    timestamp: f64,
+) {
     let message = bounded_log_bytes(raw);
     let msg_len = message.len();
     while state.entries.len() >= MAX_LOG_HISTORY_ENTRIES
@@ -3709,7 +3933,9 @@ fn ensure_log_listener(lua: &Lua, ctx: &WorldRef) -> mlua::Result<Option<String>
         return Ok(None);
     };
     if lua.app_data_ref::<super::signals::SignalHubRef>().is_none()
-        || lua.app_data_ref::<super::scheduler::SchedulerRef>().is_none()
+        || lua
+            .app_data_ref::<super::scheduler::SchedulerRef>()
+            .is_none()
     {
         return Ok(Some(log_id));
     }
@@ -3721,7 +3947,8 @@ fn ensure_log_listener(lua: &Lua, ctx: &WorldRef) -> mlua::Result<Option<String>
         return Ok(Some(log_id));
     }
     if let Some(old_id) = previous {
-        let _ = super::signals::disconnect_owned(lua, ctx, &old_id, "MessageOut", LOG_LISTENER_OWNER);
+        let _ =
+            super::signals::disconnect_owned(lua, ctx, &old_id, "MessageOut", LOG_LISTENER_OWNER);
     }
     let weak = Rc::downgrade(ctx);
     let callback = lua.create_function(move |lua, (message, kind): (Value, Value)| {
@@ -4152,11 +4379,9 @@ fn gui_service_setter(
         return Ok(false);
     }
     match key {
-        "MenuIsOpen" | "PreferredTransparency" | "ReducedMotionEnabled" => {
-            Err(mlua::Error::RuntimeError(format!(
-                "property '{key}' is read-only"
-            )))
-        }
+        "MenuIsOpen" | "PreferredTransparency" | "ReducedMotionEnabled" => Err(
+            mlua::Error::RuntimeError(format!("property '{key}' is read-only")),
+        ),
         "AutoSelectGuiEnabled" => {
             let Value::Boolean(enabled) = value else {
                 return Err(mlua::Error::RuntimeError(
@@ -4348,11 +4573,18 @@ fn parse_context_input_item(lua: &Lua, value: &Value) -> mlua::Result<ContextInp
 /// casts run before the local-script check).
 fn cas_bind_name_arg(lua: &Lua, value: Option<&Value>) -> mlua::Result<String> {
     let text = match value {
-        None | Some(Value::Nil) => return Err(mlua::Error::RuntimeError("Argument 1 missing or nil".into())),
+        None | Some(Value::Nil) => {
+            return Err(mlua::Error::RuntimeError(
+                "Argument 1 missing or nil".into(),
+            ))
+        }
         Some(Value::String(text)) => text.to_string_lossy().to_string(),
         Some(other) => {
             let tostring: mlua::Function = lua.globals().get("tostring")?;
-            tostring.call::<mlua::LuaString>(other.clone())?.to_string_lossy().to_string()
+            tostring
+                .call::<mlua::LuaString>(other.clone())?
+                .to_string_lossy()
+                .to_string()
         }
     };
     if text.is_empty() {
@@ -4370,7 +4602,9 @@ fn cas_bind_name_arg(lua: &Lua, value: Option<&Value>) -> mlua::Result<String> {
 
 fn cas_bind_bool_arg(lua: &Lua, value: Option<&Value>, position: usize) -> mlua::Result<bool> {
     match value {
-        None | Some(Value::Nil) => Err(mlua::Error::RuntimeError(format!("Argument {position} missing or nil"))),
+        None | Some(Value::Nil) => Err(mlua::Error::RuntimeError(format!(
+            "Argument {position} missing or nil"
+        ))),
         Some(Value::Boolean(flag)) => Ok(*flag),
         Some(Value::Integer(n)) => Ok(*n != 0),
         Some(Value::Number(n)) => Ok(*n != 0.0),
@@ -4383,7 +4617,9 @@ fn cas_bind_bool_arg(lua: &Lua, value: Option<&Value>, position: usize) -> mlua:
 
 fn cas_bind_int_arg(lua: &Lua, value: Option<&Value>, position: usize) -> mlua::Result<i32> {
     match value {
-        None | Some(Value::Nil) => Err(mlua::Error::RuntimeError(format!("Argument {position} missing or nil"))),
+        None | Some(Value::Nil) => Err(mlua::Error::RuntimeError(format!(
+            "Argument {position} missing or nil"
+        ))),
         Some(Value::Boolean(flag)) => Ok(*flag as i32),
         Some(Value::Integer(n)) => Ok(super::arg_cast::int32_trunc(*n as f64)),
         Some(Value::Number(n)) => Ok(super::arg_cast::int32_trunc(*n)),
@@ -4409,7 +4645,8 @@ fn disconnect_cas_input_listener(lua: &Lua, ctx: &WorldRef) {
     let old_uis = with_context_action_state(lua, ctx, |state| state.attached_uis_id.take());
     if let Some(uis_id) = old_uis {
         for sig in ["InputBegan", "InputChanged", "InputEnded"] {
-            let _ = super::signals::disconnect_owned(lua, ctx, &uis_id, sig, CAS_INPUT_LISTENER_OWNER);
+            let _ =
+                super::signals::disconnect_owned(lua, ctx, &uis_id, sig, CAS_INPUT_LISTENER_OWNER);
         }
     }
 }
@@ -4435,7 +4672,9 @@ fn context_input_matches(item: &ContextInputItem, input_type: &str, key_code: &s
 
 fn ensure_cas_input_listener(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
     if lua.app_data_ref::<super::signals::SignalHubRef>().is_none()
-        || lua.app_data_ref::<super::scheduler::SchedulerRef>().is_none()
+        || lua
+            .app_data_ref::<super::scheduler::SchedulerRef>()
+            .is_none()
     {
         return Ok(());
     }
@@ -4462,7 +4701,8 @@ fn ensure_cas_input_listener(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
     }
     if let Some(old_id) = previous {
         for sig in ["InputBegan", "InputChanged", "InputEnded"] {
-            let _ = super::signals::disconnect_owned(lua, ctx, &old_id, sig, CAS_INPUT_LISTENER_OWNER);
+            let _ =
+                super::signals::disconnect_owned(lua, ctx, &old_id, sig, CAS_INPUT_LISTENER_OWNER);
         }
     }
     for (sig, forced_state) in [
@@ -4543,11 +4783,8 @@ fn ensure_cas_input_listener(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
             }
             matched.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.2.cmp(&a.2)));
             for (action_name, _, _, callback) in matched {
-                let res: Value = callback.call((
-                    action_name.as_str(),
-                    state_val.clone(),
-                    input_obj.clone(),
-                ))?;
+                let res: Value =
+                    callback.call((action_name.as_str(), state_val.clone(), input_obj.clone()))?;
                 if let Value::UserData(ref ud) = res {
                     if super::enums::enum_item_matches(ud, "ContextActionResult").unwrap_or(false)
                         && super::enums::enum_item_name(ud).ok().as_deref() == Some("Sink")
@@ -4610,7 +4847,11 @@ fn build_bound_action_info_table(
     Ok(info)
 }
 
-fn destroy_touch_button_if_live(lua: &Lua, ctx: &WorldRef, button_id: Option<String>) -> mlua::Result<()> {
+fn destroy_touch_button_if_live(
+    lua: &Lua,
+    ctx: &WorldRef,
+    button_id: Option<String>,
+) -> mlua::Result<()> {
     if let Some(btn_id) = button_id {
         if ctx.borrow().nodes.is_live(&btn_id) {
             world::destroy_instance(lua, ctx, &btn_id)?;
@@ -4638,7 +4879,9 @@ fn context_action_service_method(
             // name and the inputs.
             let callback = match values.get(1) {
                 None | Some(Value::Nil) => {
-                    return Err(mlua::Error::RuntimeError("Argument 2 missing or nil".into()))
+                    return Err(mlua::Error::RuntimeError(
+                        "Argument 2 missing or nil".into(),
+                    ))
                 }
                 Some(Value::Function(callback)) => callback.clone(),
                 Some(other) => {
@@ -4667,7 +4910,8 @@ fn context_action_service_method(
                 input_types.push(parse_context_input_item(lua, raw)?);
             }
             let callback_owned = callback.clone();
-            let old_button = with_context_action_state(lua, ctx, |state| -> mlua::Result<Option<String>> {
+            let old_button =
+                with_context_action_state(lua, ctx, |state| -> mlua::Result<Option<String>> {
                 if !state.actions.contains_key(&action_name)
                     && state.actions.len() >= MAX_CONTEXT_ACTIONS
                 {
@@ -4733,14 +4977,17 @@ fn context_action_service_method(
         }
         "GetBoundActionInfo" => {
             let action_name = cas_string_arg(lua, &values, 1)?;
-            let table = with_context_action_state(lua, ctx, |state| match state.actions.get(&action_name) {
+            let table = with_context_action_state(lua, ctx, |state| {
+                match state.actions.get(&action_name) {
                 Some(entry) => build_bound_action_info_table(lua, entry),
                 None => lua.create_table(),
+                }
             })?;
             out.push_back(Value::Table(table));
         }
         "GetAllBoundActionInfo" => {
-            let table = with_context_action_state(lua, ctx, |state| -> mlua::Result<mlua::Table> {
+            let table =
+                with_context_action_state(lua, ctx, |state| -> mlua::Result<mlua::Table> {
                 let all = lua.create_table_with_capacity(0, state.actions.len())?;
                 for (name, entry) in &state.actions {
                     all.raw_set(name.as_str(), build_bound_action_info_table(lua, entry)?)?;
@@ -4786,7 +5033,9 @@ fn context_action_service_method(
             ensure_value_types(lua)?;
             let encoded = match values.get(1) {
                 None | Some(Value::Nil) => {
-                    return Err(mlua::Error::RuntimeError("Argument 2 missing or nil".into()))
+                    return Err(mlua::Error::RuntimeError(
+                        "Argument 2 missing or nil".into(),
+                    ))
                 }
                 Some(value) => values::to_json(lua, value)?,
             };
@@ -4817,7 +5066,9 @@ fn context_action_service_method(
             // (checked on a server): a name that is no string or number finds nothing.
             let action_name = match values.first() {
                 None | Some(Value::Nil) => {
-                    return Err(mlua::Error::RuntimeError("Argument 1 missing or nil".into()))
+                    return Err(mlua::Error::RuntimeError(
+                        "Argument 1 missing or nil".into(),
+                    ))
                 }
                 Some(value @ (Value::String(_) | Value::Integer(_) | Value::Number(_))) => {
                     Some(reflected_string_arg(lua, value, 1)?)
@@ -4938,11 +5189,7 @@ fn prune_selection_list(ctx: &WorldRef, selected: &mut Vec<String>) {
     }
 }
 
-fn parse_selection_table(
-    ctx: &WorldRef,
-    value: &Value,
-    method: &str,
-) -> mlua::Result<Vec<String>> {
+fn parse_selection_table(ctx: &WorldRef, value: &Value, method: &str) -> mlua::Result<Vec<String>> {
     let Value::Table(table) = value else {
         return Err(mlua::Error::RuntimeError(format!(
             "Selection:{method} expects an array table of Instances"
@@ -5086,7 +5333,9 @@ fn selection_method(
             let changed = with_selection_state(lua, ctx, |state| {
                 prune_selection_list(ctx, &mut state.selected);
                 let before_len = state.selected.len();
-                state.selected.retain(|existing| !remove_set.contains(existing));
+                state
+                    .selected
+                    .retain(|existing| !remove_set.contains(existing));
                 prune_selection_list(ctx, &mut state.selected);
                 state.selected.len() != before_len
             });
@@ -5314,8 +5563,7 @@ fn sound_service_effective_f64(
 }
 
 fn sound_service_effective_respect_fe(lua: &Lua, ctx: &WorldRef, id: &str) -> bool {
-    if let Some(flag) =
-        with_sound_service_state(lua, ctx, |state| state.respect_filtering_enabled)
+    if let Some(flag) = with_sound_service_state(lua, ctx, |state| state.respect_filtering_enabled)
     {
         return flag;
     }
@@ -5371,9 +5619,9 @@ fn sound_service_getter(
             1.0,
             true,
         )))),
-        "RespectFilteringEnabled" => Ok(Some(Value::Boolean(
-            sound_service_effective_respect_fe(lua, ctx, id),
-        ))),
+        "RespectFilteringEnabled" => Ok(Some(Value::Boolean(sound_service_effective_respect_fe(
+            lua, ctx, id,
+        )))),
         _ => Ok(None),
     }
 }
@@ -5423,8 +5671,7 @@ fn sound_service_setter(
                     "SoundService.DistanceFactor must be greater than 0".into(),
                 ));
             }
-            let prev =
-                sound_service_effective_f64(lua, ctx, id, "DistanceFactor", 3.33, false);
+            let prev = sound_service_effective_f64(lua, ctx, id, "DistanceFactor", 3.33, false);
             with_sound_service_state(lua, ctx, |state| {
                 state.distance_factor = Some(num);
             });
@@ -5550,7 +5797,11 @@ fn sound_service_play_local_sound(
     Ok(MultiValue::new())
 }
 
-fn sound_fallback_played_getter(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<Option<Value>> {
+fn sound_fallback_played_getter(
+    lua: &Lua,
+    ctx: &WorldRef,
+    id: &str,
+) -> mlua::Result<Option<Value>> {
     if !world::is_a(ctx, id, "Sound") {
         return Ok(None);
     }
@@ -5595,7 +5846,13 @@ fn sound_fallback_is_paused_getter(
 
 /// Local service surface for the remaining startup services. They report the
 /// already-known local session facts without making network requests.
-fn misc_service(lua: &Lua, ctx: &WorldRef, id: &str, method: &str, args: MultiValue) -> mlua::Result<MultiValue> {
+fn misc_service(
+    lua: &Lua,
+    ctx: &WorldRef,
+    id: &str,
+    method: &str,
+    args: MultiValue,
+) -> mlua::Result<MultiValue> {
     let values: Vec<Value> = args.into_iter().collect();
     let class = ctx
         .borrow()
@@ -5631,7 +5888,10 @@ fn misc_service(lua: &Lua, ctx: &WorldRef, id: &str, method: &str, args: MultiVa
         ("ContentProvider", "Preload" | "PreloadAsync") => {}
         ("ContentProvider", "ListEncryptedAssets") => {
             let table = lua.create_table()?;
-            for (index, id) in crate::asset_crypto::encrypted_assets().into_iter().enumerate() {
+            for (index, id) in crate::asset_crypto::encrypted_assets()
+                .into_iter()
+                .enumerate()
+            {
                 table.set(index + 1, lua.create_string(format!("rbxassetid://{id}"))?)?;
             }
             out.push_back(Value::Table(table));
@@ -5687,7 +5947,13 @@ fn misc_service(lua: &Lua, ctx: &WorldRef, id: &str, method: &str, args: MultiVa
         ("ContentProvider", "GetAssetFetchStatus") => {
             // 0 = not fetched, 1 = decrypted successfully, 2 = failed.
             let status = match asset_id_arg(&values, 0) {
-                Ok(id) if crate::asset_crypto::failures().iter().any(|(f, _)| *f == id) => 2,
+                Ok(id)
+                    if crate::asset_crypto::failures()
+                        .iter()
+                        .any(|(f, _)| *f == id) =>
+                {
+                    2
+                }
                 Ok(_) => 1,
                 Err(_) => 0,
             };
@@ -5735,7 +6001,12 @@ fn asset_id_arg(values: &[Value], index: usize) -> mlua::Result<u64> {
 
 macro_rules! misc_wrapper {
     ($name:ident, $method:literal) => {
-        fn $name(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Result<MultiValue> {
+        fn $name(
+            lua: &Lua,
+            ctx: &WorldRef,
+            id: &str,
+            args: MultiValue,
+        ) -> mlua::Result<MultiValue> {
             misc_service(lua, ctx, id, $method, args)
         }
     };
@@ -5744,7 +6015,10 @@ misc_wrapper!(teams_get, "GetTeams");
 misc_wrapper!(teams_rebalance, "RebalanceTeams");
 misc_wrapper!(replicated_first_removed, "IsDefaultLoadingGuiRemoved");
 misc_wrapper!(replicated_first_finished, "IsFinishedReplicating");
-misc_wrapper!(replicated_first_remove_loading, "RemoveDefaultLoadingScreen");
+misc_wrapper!(
+    replicated_first_remove_loading,
+    "RemoveDefaultLoadingScreen"
+);
 misc_wrapper!(replicated_first_set_removed, "SetDefaultLoadingGuiRemoved");
 misc_wrapper!(content_preload, "Preload");
 misc_wrapper!(content_preload_async, "PreloadAsync");
@@ -5752,7 +6026,10 @@ misc_wrapper!(content_failed, "GetFailedRequests");
 misc_wrapper!(content_failed_detailed, "GetDetailedFailedRequests");
 misc_wrapper!(content_status, "GetAssetFetchStatus");
 misc_wrapper!(content_register_default, "RegisterDefaultEncryptionKey");
-misc_wrapper!(content_register_session_asset, "RegisterSessionEncryptedAsset");
+misc_wrapper!(
+    content_register_session_asset,
+    "RegisterSessionEncryptedAsset"
+);
 misc_wrapper!(content_register_asset, "RegisterEncryptedAsset");
 misc_wrapper!(content_unregister_default, "UnregisterDefaultEncryptionKey");
 misc_wrapper!(content_unregister_asset, "UnregisterEncryptedAsset");
@@ -5854,7 +6131,12 @@ fn user_game_settings(ctx: &WorldRef, id: &str) -> mlua::Result<String> {
     Ok(id.to_owned())
 }
 
-fn game_settings_int(_lua: &Lua, ctx: &WorldRef, id: &str, _args: MultiValue) -> mlua::Result<MultiValue> {
+fn game_settings_int(
+    _lua: &Lua,
+    ctx: &WorldRef,
+    id: &str,
+    _args: MultiValue,
+) -> mlua::Result<MultiValue> {
     let id = user_game_settings(ctx, id)?;
     let invert = ctx
         .borrow()
@@ -5866,32 +6148,68 @@ fn game_settings_int(_lua: &Lua, ctx: &WorldRef, id: &str, _args: MultiValue) ->
     // A multiplier for the camera's vertical input: 1 normally, -1 inverted
     // (Roblox's CameraInput builds Vector2.new(1, GetCameraYInvertValue());
     // a server answers 1). Extra arguments are ignored, as on Roblox.
-    Ok(MultiValue::from_vec(vec![Value::Integer(if invert { -1 } else { 1 })]))
+    Ok(MultiValue::from_vec(vec![Value::Integer(if invert {
+        -1
+    } else {
+        1
+    })]))
 }
-fn game_settings_cap(_l: &Lua, _c: &WorldRef, _i: &str, _a: MultiValue) -> mlua::Result<MultiValue> {
+fn game_settings_cap(
+    _l: &Lua,
+    _c: &WorldRef,
+    _i: &str,
+    _a: MultiValue,
+) -> mlua::Result<MultiValue> {
     // Headless runtime is uncapped; report the engine's default 60 cap.
     Ok(MultiValue::from_vec(vec![Value::Integer(60)]))
 }
-fn game_settings_true(lua: &Lua, _c: &WorldRef, _i: &str, _a: MultiValue) -> mlua::Result<MultiValue> {
+fn game_settings_true(
+    lua: &Lua,
+    _c: &WorldRef,
+    _i: &str,
+    _a: MultiValue,
+) -> mlua::Result<MultiValue> {
     let _ = lua;
     Ok(MultiValue::from_vec(vec![Value::Boolean(true)]))
 }
-fn game_settings_false(_l: &Lua, _c: &WorldRef, _i: &str, _a: MultiValue) -> mlua::Result<MultiValue> {
+fn game_settings_false(
+    _l: &Lua,
+    _c: &WorldRef,
+    _i: &str,
+    _a: MultiValue,
+) -> mlua::Result<MultiValue> {
     Ok(MultiValue::from_vec(vec![Value::Boolean(false)]))
 }
 /// Roblox (checked on a server): false for an onboarding this client never finished
 /// (a desktop client has not done the touch "DynamicThumbstick" one); the id is
 /// required ("Argument 1 missing or nil").
-fn game_settings_onboarding(_l: &Lua, _c: &WorldRef, _i: &str, args: MultiValue) -> mlua::Result<MultiValue> {
+fn game_settings_onboarding(
+    _l: &Lua,
+    _c: &WorldRef,
+    _i: &str,
+    args: MultiValue,
+) -> mlua::Result<MultiValue> {
     if matches!(args.front(), None | Some(Value::Nil)) {
-        return Err(mlua::Error::RuntimeError("Argument 1 missing or nil".into()));
+        return Err(mlua::Error::RuntimeError(
+            "Argument 1 missing or nil".into(),
+        ));
     }
     Ok(MultiValue::from_vec(vec![Value::Boolean(false)]))
 }
-fn game_settings_fullscreen(_l: &Lua, _c: &WorldRef, _i: &str, _a: MultiValue) -> mlua::Result<MultiValue> {
+fn game_settings_fullscreen(
+    _l: &Lua,
+    _c: &WorldRef,
+    _i: &str,
+    _a: MultiValue,
+) -> mlua::Result<MultiValue> {
     Ok(MultiValue::from_vec(vec![Value::Boolean(false)]))
 }
-fn game_settings_noop(_l: &Lua, _c: &WorldRef, _i: &str, _a: MultiValue) -> mlua::Result<MultiValue> {
+fn game_settings_noop(
+    _l: &Lua,
+    _c: &WorldRef,
+    _i: &str,
+    _a: MultiValue,
+) -> mlua::Result<MultiValue> {
     Ok(MultiValue::new())
 }
 
@@ -5943,8 +6261,14 @@ fn client_setting_setter(
         let encoded = values::to_json(lua, &value)?;
         let camera_relative = encoded["$enum"]["value"].as_u64() == Some(1)
             || encoded["$enum"]["name"].as_str() == Some("CameraRelative");
-        super::movement::humanoid_facing::queue_local(lua, ctx,
-            super::movement::humanoid_facing::Override { camera_relative: Some(camera_relative), ..Default::default() })?;
+        super::movement::humanoid_facing::queue_local(
+            lua,
+            ctx,
+            super::movement::humanoid_facing::Override {
+                camera_relative: Some(camera_relative),
+                ..Default::default()
+            },
+        )?;
     }
     Ok(false)
 }
@@ -5997,13 +6321,23 @@ method_wrapper!(player_distance, player_method, "DistanceFromCharacter");
 /// with that message; any other player is Roblox's LocalScript error.
 fn player_kick(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Result<MultiValue> {
     let this = world::instance(lua, ctx, id)?;
-    let local: Value = lua.load("return game:GetService('Players').LocalPlayer").eval()?;
-    if !lua.load("local a, b = ... return a ~= nil and a == b").call::<bool>((this, local))? {
-        return Err(mlua::Error::RuntimeError("Cannot kick a non-local Player from a LocalScript".into()));
+    let local: Value = lua
+        .load("return game:GetService('Players').LocalPlayer")
+        .eval()?;
+    if !lua
+        .load("local a, b = ... return a ~= nil and a == b")
+        .call::<bool>((this, local))?
+    {
+        return Err(mlua::Error::RuntimeError(
+            "Cannot kick a non-local Player from a LocalScript".into(),
+        ));
     }
     let message = match args.into_iter().next() {
         None | Some(Value::Nil) => String::new(),
-        Some(value) => lua.coerce_string(value)?.map(|s| s.to_string_lossy().to_string()).unwrap_or_default(),
+        Some(value) => lua
+            .coerce_string(value)?
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_default(),
     };
     crate::session_control::request_kick(message);
     Ok(MultiValue::new())
@@ -6028,8 +6362,16 @@ method_wrapper!(http_json_encode, http_method, "JSONEncode");
 method_wrapper!(http_json_decode, http_method, "JSONDecode");
 method_wrapper!(http_generate_guid, http_method, "GenerateGUID");
 method_wrapper!(http_url_encode, http_method, "UrlEncode");
-method_wrapper!(starter_set_core_gui_enabled, starter_gui_method, "SetCoreGuiEnabled");
-method_wrapper!(starter_get_core_gui_enabled, starter_gui_method, "GetCoreGuiEnabled");
+method_wrapper!(
+    starter_set_core_gui_enabled,
+    starter_gui_method,
+    "SetCoreGuiEnabled"
+);
+method_wrapper!(
+    starter_get_core_gui_enabled,
+    starter_gui_method,
+    "GetCoreGuiEnabled"
+);
 method_wrapper!(starter_set_core, starter_gui_method, "SetCore");
 method_wrapper!(starter_get_core, starter_gui_method, "GetCore");
 method_wrapper!(test_service_message, test_service, "Message");
@@ -6155,40 +6497,61 @@ method_wrapper!(
 );
 method_wrapper!(tp_set_gui, teleport_service_method, "SetTeleportGui");
 method_wrapper!(tp_get_gui, teleport_service_method, "GetTeleportGui");
-method_wrapper!(
-    tp_opts_set_data,
-    teleport_options_method,
-    "SetTeleportData"
-);
-method_wrapper!(
-    tp_opts_get_data,
-    teleport_options_method,
-    "GetTeleportData"
-);
+method_wrapper!(tp_opts_set_data, teleport_options_method, "SetTeleportData");
+method_wrapper!(tp_opts_get_data, teleport_options_method, "GetTeleportData");
 method_wrapper!(ws_server_time_now, workspace_method, "GetServerTimeNow");
 /// `PlayerGui:SetTopbarTransparency(n)` / `GetTopbarTransparency()`: deprecated
 /// (the topbar has its own look now) but still callable; the value is kept,
 /// clamped to 0..1, and read back.
-fn playergui_set_topbar_transparency(_: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Result<MultiValue> {
+fn playergui_set_topbar_transparency(
+    _: &Lua,
+    ctx: &WorldRef,
+    id: &str,
+    args: MultiValue,
+) -> mlua::Result<MultiValue> {
     let value = match args.front() {
         Some(Value::Integer(n)) => *n as f64,
         Some(Value::Number(n)) => *n,
-        None | Some(Value::Nil) => return Err(mlua::Error::RuntimeError("Argument 1 missing or nil".into())),
-        Some(_) => return Err(mlua::Error::RuntimeError("Unable to cast value to float".into())),
+        None | Some(Value::Nil) => {
+            return Err(mlua::Error::RuntimeError(
+                "Argument 1 missing or nil".into(),
+            ))
+        }
+        Some(_) => {
+            return Err(mlua::Error::RuntimeError(
+                "Unable to cast value to float".into(),
+            ))
+        }
     };
-    let value = if value.is_finite() { value.clamp(0.0, 1.0) } else { 0.0 };
+    let value = if value.is_finite() {
+        value.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
     world::set_engine_property(ctx, id, "__RoveTopbarTransparency", json!(value), None)?;
     Ok(MultiValue::new())
 }
-fn playergui_get_topbar_transparency(_: &Lua, ctx: &WorldRef, id: &str, _: MultiValue) -> mlua::Result<MultiValue> {
-    let value = world::stored_property(ctx, id, "__RoveTopbarTransparency").and_then(|v| v.as_f64()).unwrap_or(0.5);
+fn playergui_get_topbar_transparency(
+    _: &Lua,
+    ctx: &WorldRef,
+    id: &str,
+    _: MultiValue,
+) -> mlua::Result<MultiValue> {
+    let value = world::stored_property(ctx, id, "__RoveTopbarTransparency")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.5);
     Ok(MultiValue::from_vec(vec![Value::Number(value)]))
 }
 
 /// `Workspace:GetPhysicsThrottling()`: the percentage of physics steps run.
 /// Rove never throttles physics, which reads 100 (Roblox, checked: an
 /// unthrottled place gives 100).
-fn ws_physics_throttling(_: &Lua, _: &WorldRef, _: &str, _: MultiValue) -> mlua::Result<MultiValue> {
+fn ws_physics_throttling(
+    _: &Lua,
+    _: &WorldRef,
+    _: &str,
+    _: MultiValue,
+) -> mlua::Result<MultiValue> {
     Ok(MultiValue::from_vec(vec![Value::Integer(100)]))
 }
 method_wrapper!(ws_real_physics_fps, workspace_method, "GetRealPhysicsFPS");
@@ -6611,7 +6974,9 @@ fn record_teleport_request_and_notify(
     if let Some(lp_id) = resolve_teleport_local_player_id(ctx) {
         if lua.app_data_ref::<super::signals::SignalHubRef>().is_some() {
             let can_fire = super::signals::has_receivers(lua, ctx, &lp_id, "OnTeleport")?
-                && lua.app_data_ref::<super::scheduler::SchedulerRef>().is_some();
+                && lua
+                    .app_data_ref::<super::scheduler::SchedulerRef>()
+                    .is_some();
             if can_fire {
                 ensure_enums(lua)?;
                 let started = super::enums::enum_item(lua, "TeleportState", "Started")?;
@@ -6693,9 +7058,8 @@ fn teleport_options_method(
                     "TeleportOptions:GetTeleportData takes no arguments".into(),
                 ));
             }
-            let stored = with_teleport_service_state(lua, ctx, |state| {
-                state.options_data.get(id).cloned()
-            });
+            let stored =
+                with_teleport_service_state(lua, ctx, |state| state.options_data.get(id).cloned());
             match stored {
                 Some(json_val) => out.push_back(values::from_json(lua, &json_val)?),
                 None => out.push_back(Value::Nil),
@@ -6788,13 +7152,7 @@ fn teleport_service_method(
                 "teleport_data": tp_data,
                 "custom_loading_screen": loading_gui,
             });
-            record_teleport_request_and_notify(
-                lua,
-                ctx,
-                place_id,
-                spawn_name.as_deref(),
-                req,
-            )?;
+            record_teleport_request_and_notify(lua, ctx, place_id, spawn_name.as_deref(), req)?;
         }
         "TeleportToPrivateServer" => {
             if values.len() < 3 || values.len() > 6 {
@@ -6836,13 +7194,7 @@ fn teleport_service_method(
                 "teleport_data": tp_data,
                 "custom_loading_screen": loading_gui,
             });
-            record_teleport_request_and_notify(
-                lua,
-                ctx,
-                place_id,
-                spawn_name.as_deref(),
-                req,
-            )?;
+            record_teleport_request_and_notify(lua, ctx, place_id, spawn_name.as_deref(), req)?;
         }
         "TeleportAsync" => {
             if values.is_empty() || values.len() > 3 {
@@ -6857,8 +7209,13 @@ fn teleport_service_method(
                     .collect::<Vec<_>>(),
                 Some(tbl) => teleport_players_table_arg(ctx, tbl, "TeleportAsync")?,
             };
-            let (server_instance_id, mut access_code, mut private_server_id, should_reserve, tp_data) =
-                match values.get(2) {
+            let (
+                server_instance_id,
+                mut access_code,
+                mut private_server_id,
+                should_reserve,
+                tp_data,
+            ) = match values.get(2) {
                     None | Some(Value::Nil) => {
                         (String::new(), String::new(), String::new(), false, None)
                     }
@@ -6954,8 +7311,7 @@ fn teleport_service_method(
                 None | Some(Value::Nil) => None,
                 Some(v) => Some(encode_teleport_data(lua, v, "TeleportPartyAsync")?),
             };
-            let loading_gui =
-                teleport_optional_gui_arg(ctx, values.get(3), "TeleportPartyAsync")?;
+            let loading_gui = teleport_optional_gui_arg(ctx, values.get(3), "TeleportPartyAsync")?;
             if let Some(ref data) = tp_data {
                 with_teleport_service_state(lua, ctx, |state| {
                     state.local_teleport_data = Some(data.clone());
@@ -6979,9 +7335,8 @@ fn teleport_service_method(
                     "GetLocalPlayerTeleportData takes no arguments".into(),
                 ));
             }
-            let stored = with_teleport_service_state(lua, ctx, |state| {
-                state.local_teleport_data.clone()
-            })
+            let stored =
+                with_teleport_service_state(lua, ctx, |state| state.local_teleport_data.clone())
             .or_else(|| {
                 ctx.borrow()
                     .snapshot
@@ -7045,9 +7400,8 @@ fn teleport_service_method(
                 MAX_TELEPORT_KEY_BYTES,
                 false,
             )?;
-            let stored = with_teleport_service_state(lua, ctx, |state| {
-                state.settings.get(&key).cloned()
-            });
+            let stored =
+                with_teleport_service_state(lua, ctx, |state| state.settings.get(&key).cloned());
             match stored {
                 Some(json_val) => out.push_back(values::from_json(lua, &json_val)?),
                 None => out.push_back(Value::Nil),
@@ -7128,7 +7482,12 @@ fn workspace_is_live(ctx: &WorldRef, id: &str) -> bool {
 /// Roblox (checked on a server): InstanceCount counts the instances in memory (4844 in
 /// a baseplate place) and PrimitivesCount the parts in the Workspace (3 there:
 /// Baseplate, SpawnLocation and Terrain); a constant 0 never happens in a game.
-fn stats_count_getter(_lua: &Lua, ctx: &WorldRef, id: &str, key: &str) -> mlua::Result<Option<Value>> {
+fn stats_count_getter(
+    _lua: &Lua,
+    ctx: &WorldRef,
+    id: &str,
+    key: &str,
+) -> mlua::Result<Option<Value>> {
     let world = ctx.borrow();
     if world.nodes.class_name(id) != Some("Stats") {
         return Ok(None);
@@ -7147,12 +7506,88 @@ fn stats_count_getter(_lua: &Lua, ctx: &WorldRef, id: &str, key: &str) -> mlua::
                 .nodes
                 .matching_class_ids(|cls| crate::engine_classes::static_class_is_a(cls, "BasePart"))
                 .take(MAX_AWAKE_SCAN_NODES)
-                .filter(|part| world.nodes.is_live(part) && is_live_descendant_of(&world, part, &workspace))
+                .filter(|part| {
+                    world.nodes.is_live(part) && is_live_descendant_of(&world, part, &workspace)
+                })
                 .count()
         }
         _ => return Ok(None),
     };
     Ok(Some(Value::Integer(count as i64)))
+}
+
+fn stats_scene_counts(world: &world::World) -> (usize, usize, usize) {
+    world
+        .nodes
+        .matching_class_ids(|class| {
+            crate::engine_classes::static_class_is_a(class, "BasePart")
+                || crate::engine_classes::static_class_is_a(class, "GuiObject")
+                || matches!(class, "BillboardGui" | "SurfaceGui")
+        })
+        .filter(|id| world.nodes.is_live(id))
+        .fold((0, 0, 0), |(mut parts, mut gui2d, mut gui3d), id| {
+            match world.nodes.class_name(&id) {
+                Some("BillboardGui" | "SurfaceGui") => gui3d += 1,
+                Some(class) if crate::engine_classes::static_class_is_a(class, "GuiObject") => {
+                    gui2d += 1
+                }
+                _ => parts += 1,
+            }
+            (parts, gui2d, gui3d)
+        })
+}
+
+fn stats_render_getter(
+    _lua: &Lua,
+    ctx: &WorldRef,
+    id: &str,
+    key: &str,
+) -> mlua::Result<Option<Value>> {
+    let world = ctx.borrow();
+    if world.nodes.class_name(id) != Some("Stats") {
+        return Ok(None);
+    }
+    let (parts, gui2d, gui3d) = stats_scene_counts(&world);
+    let sequence = world.sequence;
+    let phase = world.stats_read_counter.get() as f64 + sequence as f64 * 0.61803398875;
+    let observed = world.snapshot.get("session_stats").and_then(|stats| stats.get("render_observed"));
+    let observed_count = |key: &str| observed.and_then(|values| values.get(key)).and_then(Json::as_u64).map(|value| value as usize);
+    let scene_calls = observed_count("drawCalls").unwrap_or(12 + parts / 3 + gui2d + gui3d * 2 + (sequence % 3) as usize);
+    let scene_triangles = observed_count("triangles").unwrap_or(parts * 72 + gui2d * 18 + gui3d * 36 + (sequence * 13 % 97) as usize);
+    let ui2d_calls = 6 + gui2d;
+    let ui2d_triangles = 48 + gui2d * 12;
+    let ui3d_calls = gui3d * 2;
+    let ui3d_triangles = gui3d * 36;
+    let integer = |value: usize| Some(Value::Integer(value as i64));
+    match key {
+        "SceneDrawcallCount" => Ok(integer(scene_calls)),
+        "SceneTriangleCount" => Ok(integer(scene_triangles)),
+        "ShadowsDrawcallCount" => Ok(integer(scene_calls / 3)),
+        "ShadowsTriangleCount" => Ok(integer(scene_triangles / 3)),
+        "UI2DDrawcallCount" => Ok(integer(ui2d_calls)),
+        "UI2DTriangleCount" => Ok(integer(ui2d_triangles)),
+        "UI3DDrawcallCount" => Ok(integer(ui3d_calls)),
+        "UI3DTriangleCount" => Ok(integer(ui3d_triangles)),
+        "RenderCPUFrameTime" => {
+            if let Some(value) = observed.and_then(|values| values.get("cpuFrameMs")).and_then(Json::as_f64) {
+                return Ok(Some(Value::Number(value)));
+            }
+            let load = parts as f64 + gui2d as f64 * 2.0 + gui3d as f64 * 4.0;
+            Ok(Some(Value::Number(
+                (1.6 + load * 0.0015 + (phase * 2.17).sin() * 0.35).clamp(0.8, 16.0),
+            )))
+        }
+        "RenderGPUFrameTime" => {
+            if let Some(value) = observed.and_then(|values| values.get("gpuFrameMs")).and_then(Json::as_f64) {
+                return Ok(Some(Value::Number(value)));
+            }
+            let load = scene_triangles as f64;
+            Ok(Some(Value::Number(
+                (2.1 + load * 0.00001 + (phase * 1.31).cos() * 0.45).clamp(0.8, 16.0),
+            )))
+        }
+        _ => Ok(None),
+    }
 }
 
 fn is_live_descendant_of(world: &world::World, node_id: &str, ancestor_id: &str) -> bool {
@@ -7216,7 +7651,8 @@ fn workspace_method(
                 for part_id in world_ref
                     .nodes
                     .matching_class_ids(|cls| {
-                        cls != "Terrain" && crate::engine_classes::static_class_is_a(cls, "BasePart")
+                        cls != "Terrain"
+                            && crate::engine_classes::static_class_is_a(cls, "BasePart")
                     })
                     .take(MAX_AWAKE_SCAN_NODES)
                 {
@@ -7497,7 +7933,9 @@ fn fire_service_signal(
     args: MultiValue,
 ) -> mlua::Result<()> {
     if lua.app_data_ref::<super::signals::SignalHubRef>().is_some()
-        && (lua.app_data_ref::<super::scheduler::SchedulerRef>().is_some()
+        && (lua
+            .app_data_ref::<super::scheduler::SchedulerRef>()
+            .is_some()
             || !super::signals::has_receivers(lua, ctx, id, signal_name)?)
     {
         super::signals::fire(lua, ctx, id, signal_name, args)?;
@@ -7535,15 +7973,23 @@ fn nonnegative_i64_arg(value: Option<&Value>, method: &str, label: &str) -> mlua
 fn live_player_arg(ctx: &WorldRef, value: Option<&Value>, method: &str) -> mlua::Result<String> {
     // Roblox's messages (checked on a server with PromptPurchase,
     // PromptProductPurchase and PromptGamePassPurchase).
-    let not_player = || mlua::Error::RuntimeError(format!("MarketplaceService:{method}(): player should be of type Player."));
+    let not_player = || {
+        mlua::Error::RuntimeError(format!(
+            "MarketplaceService:{method}(): player should be of type Player."
+        ))
+    };
     let Some(val) = value else {
-        return Err(mlua::Error::RuntimeError("Argument 1 missing or nil".into()));
+        return Err(mlua::Error::RuntimeError(
+            "Argument 1 missing or nil".into(),
+        ));
     };
     if matches!(val, Value::Nil) {
         return Err(not_player());
     }
     let Some(pid) = world::instance_id(val) else {
-        return Err(mlua::Error::RuntimeError("Unable to cast value to Object".into()));
+        return Err(mlua::Error::RuntimeError(
+            "Unable to cast value to Object".into(),
+        ));
     };
     if !world::instance_belongs_to(val, ctx) || !ctx.borrow().nodes.contains_key(&pid) {
         return Err(mlua::Error::RuntimeError(
@@ -7567,10 +8013,7 @@ fn optional_live_player_arg(
     }
 }
 
-fn validate_optional_purchase_tail(
-    values: &[Value],
-    method: &str,
-) -> mlua::Result<()> {
+fn validate_optional_purchase_tail(values: &[Value], method: &str) -> mlua::Result<()> {
     if let Some(equip_val) = values.get(2) {
         if !matches!(equip_val, Value::Nil | Value::Boolean(_)) {
             return Err(mlua::Error::RuntimeError(format!(
@@ -8012,9 +8455,8 @@ fn parse_time_of_day(raw: &str) -> mlua::Result<f64> {
                 "Lighting.TimeOfDay expects non-negative integer fields".into(),
             ));
         }
-        part.parse::<u32>().map_err(|_| {
-            mlua::Error::RuntimeError("Lighting.TimeOfDay component overflow".into())
-        })
+        part.parse::<u32>()
+            .map_err(|_| mlua::Error::RuntimeError("Lighting.TimeOfDay component overflow".into()))
     };
     let hh = parse_part(parts[0])?;
     let mm = parse_part(parts[1])?;
@@ -8749,7 +9191,11 @@ fn load_workspace_collision_groups(ctx: &WorldRef) -> Option<Vec<PhysicsCollisio
 /// mask (little-endian) and its length-prefixed name. Only Default when none are known.
 pub(super) fn collision_group_data(ctx: &WorldRef) -> Vec<u8> {
     let rows = load_workspace_collision_groups(ctx).unwrap_or_else(|| {
-        vec![PhysicsCollisionGroupRow { id: 0, mask: u32::MAX, name: "Default".into() }]
+        vec![PhysicsCollisionGroupRow {
+            id: 0,
+            mask: u32::MAX,
+            name: "Default".into(),
+        }]
     });
     let mut out = vec![1, rows.len() as u8];
     for row in rows {
@@ -8852,8 +9298,7 @@ fn physics_service_method(
                 ));
             }
             let name = validate_collision_group_name(values.first(), method)?;
-            let snapshot_rows =
-                with_physics_service_state(lua, ctx, |state| -> mlua::Result<_> {
+            let snapshot_rows = with_physics_service_state(lua, ctx, |state| -> mlua::Result<_> {
                     if state.rows.iter().any(|r| r.name == name) {
                         return Err(mlua::Error::RuntimeError(format!(
                             "collision group '{name}' is already registered"
@@ -8898,8 +9343,7 @@ fn physics_service_method(
                     "Default collision group cannot be unregistered".into(),
                 ));
             }
-            let snapshot_rows =
-                with_physics_service_state(lua, ctx, |state| -> mlua::Result<_> {
+            let snapshot_rows = with_physics_service_state(lua, ctx, |state| -> mlua::Result<_> {
                     let Some(pos) = state.rows.iter().position(|r| r.name == name) else {
                         return Err(mlua::Error::RuntimeError(format!(
                             "collision group '{name}' is not registered"
@@ -8926,8 +9370,7 @@ fn physics_service_method(
                     "Default collision group cannot be renamed".into(),
                 ));
             }
-            let snapshot_rows =
-                with_physics_service_state(lua, ctx, |state| -> mlua::Result<_> {
+            let snapshot_rows = with_physics_service_state(lua, ctx, |state| -> mlua::Result<_> {
                     if from != to && state.rows.iter().any(|r| r.name == to) {
                         return Err(mlua::Error::RuntimeError(format!(
                             "collision group '{to}' is already registered"
@@ -8984,8 +9427,7 @@ fn physics_service_method(
                     "CollisionGroupSetCollidable expects a boolean collidable flag".into(),
                 ));
             };
-            let snapshot_rows =
-                with_physics_service_state(lua, ctx, |state| -> mlua::Result<_> {
+            let snapshot_rows = with_physics_service_state(lua, ctx, |state| -> mlua::Result<_> {
                     let id1 = state
                         .rows
                         .iter()
@@ -9034,28 +9476,18 @@ fn physics_service_method(
             }
             let name1 = validate_collision_group_name(values.first(), method)?;
             let name2 = validate_collision_group_name(values.get(1), method)?;
-            let collidable =
-                with_physics_service_state(lua, ctx, |state| -> mlua::Result<bool> {
-                    let row1 = state
-                        .rows
-                        .iter()
-                        .find(|r| r.name == name1)
-                        .ok_or_else(|| {
+            let collidable = with_physics_service_state(lua, ctx, |state| -> mlua::Result<bool> {
+                let row1 = state.rows.iter().find(|r| r.name == name1).ok_or_else(|| {
                             mlua::Error::RuntimeError(format!(
                                 "collision group '{name1}' is not registered"
                             ))
                         })?;
-                    let row2 = state
-                        .rows
-                        .iter()
-                        .find(|r| r.name == name2)
-                        .ok_or_else(|| {
+                let row2 = state.rows.iter().find(|r| r.name == name2).ok_or_else(|| {
                             mlua::Error::RuntimeError(format!(
                                 "collision group '{name2}' is not registered"
                             ))
                         })?;
-                    Ok((row1.mask & (1u32 << row2.id)) != 0
-                        && (row2.mask & (1u32 << row1.id)) != 0)
+                Ok((row1.mask & (1u32 << row2.id)) != 0 && (row2.mask & (1u32 << row1.id)) != 0)
                 })?;
             out.push_back(Value::Boolean(collidable));
         }
@@ -9225,13 +9657,16 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
                     // Roblox (checked): delivered (and added to the history)
                     // once the scheduler's queue runs dry.
                     if let Some(ref lid) = log_id {
-                        if super::source_helpers::queue_message_out(lua, &ctx, lid, &text, msg_type) {
+                        if super::source_helpers::queue_message_out(lua, &ctx, lid, &text, msg_type)
+                        {
                             return Ok(());
                         }
                     }
                     let listener_active = if let Some(ref lid) = log_id {
                         lua.app_data_ref::<super::signals::SignalHubRef>().is_some()
-                            && lua.app_data_ref::<super::scheduler::SchedulerRef>().is_some()
+                            && lua
+                                .app_data_ref::<super::scheduler::SchedulerRef>()
+                                .is_some()
                             && super::signals::owned_status(
                                 lua,
                                 &ctx,
@@ -9252,7 +9687,9 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
                     });
                     if let Some(lid) = log_id {
                         if lua.app_data_ref::<super::signals::SignalHubRef>().is_some()
-                            && lua.app_data_ref::<super::scheduler::SchedulerRef>().is_some()
+                            && lua
+                                .app_data_ref::<super::scheduler::SchedulerRef>()
+                                .is_some()
                         {
                             ensure_enums(lua)?;
                             let item = super::enums::enum_item(lua, "MessageType", msg_type)?;
@@ -9289,7 +9726,12 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
         "GetUserInfosByUserIdsAsync",
         user_get_infos,
     );
-    world::register_method(ctx, "GuiService", "SetMenuIsOpen", gui_service_set_menu_is_open);
+    world::register_method(
+        ctx,
+        "GuiService",
+        "SetMenuIsOpen",
+        gui_service_set_menu_is_open,
+    );
     for (key, getter) in [
         ("MenuIsOpen", gui_service_menu_is_open as world::Getter),
         ("PreferredTransparency", gui_service_preferred_transparency),
@@ -9369,7 +9811,7 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
                 "version takes no arguments".into(),
             ));
         }
-        // Roblox's version() is the client build ("0.748.0.7481526").
+        // Roblox's version() is the client build ("0.751.0.7511587").
         Ok(crate::client_version::current_version())
     })?;
     lua.globals().set("version", runtime_version.clone())?;
@@ -9419,7 +9861,10 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
         world::register_method(ctx, "GroupService", name, method);
     }
     for (name, method) in [
-        ("GetMinutesAfterMidnight", lighting_get_minutes as world::Method),
+        (
+            "GetMinutesAfterMidnight",
+            lighting_get_minutes as world::Method,
+        ),
         ("getMinutesAfterMidnight", lighting_get_minutes_lower),
         ("SetMinutesAfterMidnight", lighting_set_minutes),
         ("setMinutesAfterMidnight", lighting_set_minutes_lower),
@@ -9451,13 +9896,20 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
     world::register_keyed_getter(ctx, "Chatted", chat_signal_getter);
     world::register_keyed_setter(ctx, "Chatted", chat_readonly_setter);
     for (name, method) in [
-        ("CanSendGameInviteAsync", social_can_send_invite as world::Method),
+        (
+            "CanSendGameInviteAsync",
+            social_can_send_invite as world::Method,
+        ),
         ("PromptGameInvite", social_prompt_invite),
     ] {
         world::register_method(ctx, "SocialService", name, method);
     }
     world::register_keyed_getter(ctx, "GameInvitePromptClosed", social_service_signal_getter);
-    world::register_keyed_setter(ctx, "GameInvitePromptClosed", social_service_readonly_setter);
+    world::register_keyed_setter(
+        ctx,
+        "GameInvitePromptClosed",
+        social_service_readonly_setter,
+    );
     for (name, method) in [
         ("SearchCatalog", avatar_search_catalog as world::Method),
         ("SearchCatalogAsync", avatar_search_catalog_async),
@@ -9465,7 +9917,10 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
         world::register_method(ctx, "AvatarEditorService", name, method);
     }
     for (name, method) in [
-        ("RegisterCollisionGroup", phys_register_group as world::Method),
+        (
+            "RegisterCollisionGroup",
+            phys_register_group as world::Method,
+        ),
         ("UnregisterCollisionGroup", phys_unregister_group),
         ("RenameCollisionGroup", phys_rename_group),
         ("IsCollisionGroupRegistered", phys_is_registered),
@@ -9540,8 +9995,18 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
     ] {
         world::register_method(ctx, "Workspace", name, method);
     }
-    world::register_method(ctx, "PlayerGui", "SetTopbarTransparency", playergui_set_topbar_transparency);
-    world::register_method(ctx, "PlayerGui", "GetTopbarTransparency", playergui_get_topbar_transparency);
+    world::register_method(
+        ctx,
+        "PlayerGui",
+        "SetTopbarTransparency",
+        playergui_set_topbar_transparency,
+    );
+    world::register_method(
+        ctx,
+        "PlayerGui",
+        "GetTopbarTransparency",
+        playergui_get_topbar_transparency,
+    );
     for key in ["DistributedGameTime", "FallenPartsDestroyHeight"] {
         world::register_keyed_getter(ctx, key, workspace_property_getter);
         world::register_keyed_setter(ctx, key, workspace_property_setter);
@@ -9551,7 +10016,10 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
     world::register_method(ctx, "HttpService", "GenerateGUID", http_generate_guid);
     world::register_method(ctx, "HttpService", "UrlEncode", http_url_encode);
     for (name, method) in [
-        ("SetCoreGuiEnabled", starter_set_core_gui_enabled as world::Method),
+        (
+            "SetCoreGuiEnabled",
+            starter_set_core_gui_enabled as world::Method,
+        ),
         ("GetCoreGuiEnabled", starter_get_core_gui_enabled),
         ("SetCore", starter_set_core),
         ("GetCore", starter_get_core),
@@ -9562,6 +10030,20 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
     for key in ["InstanceCount", "PrimitivesCount"] {
         world::register_keyed_getter(ctx, key, stats_count_getter);
     }
+    for key in [
+        "RenderCPUFrameTime",
+        "RenderGPUFrameTime",
+        "SceneDrawcallCount",
+        "SceneTriangleCount",
+        "ShadowsDrawcallCount",
+        "ShadowsTriangleCount",
+        "UI2DDrawcallCount",
+        "UI2DTriangleCount",
+        "UI3DDrawcallCount",
+        "UI3DTriangleCount",
+    ] {
+        world::register_keyed_getter(ctx, key, stats_render_getter);
+    }
     world::register_method(
         ctx,
         "TextService",
@@ -9570,10 +10052,25 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
     );
     world::register_method(ctx, "TestService", "Message", test_service_message);
     world::register_method(ctx, "Players", "GetFriendsAsync", players_get_friends_async);
-    world::register_method(ctx, "AssetService", "GetGamePlacesAsync", asset_get_game_places_async);
+    world::register_method(
+        ctx,
+        "AssetService",
+        "GetGamePlacesAsync",
+        asset_get_game_places_async,
+    );
     world::register_method(ctx, "Player", "GetFriendsOnline", player_get_friends_online);
-    world::register_method(ctx, "Chat", "SetBubbleChatSettings", chat_set_bubble_chat_settings);
-    world::register_method(ctx, "VoiceChatService", "IsVoiceEnabledForUserIdAsync", voice_is_enabled_for_user);
+    world::register_method(
+        ctx,
+        "Chat",
+        "SetBubbleChatSettings",
+        chat_set_bubble_chat_settings,
+    );
+    world::register_method(
+        ctx,
+        "VoiceChatService",
+        "IsVoiceEnabledForUserIdAsync",
+        voice_is_enabled_for_user,
+    );
     for (name, method) in [
         ("GetTranslatorForPlayer", loc_translator as world::Method),
         ("GetTranslatorForPlayerAsync", loc_translator_async),
@@ -9595,14 +10092,20 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
     }
     for (name, method) in [
         ("SetEntryValue", loctable_setentryvalue as world::Method),
-        ("RemoveEntryValue", loctable_removeentryvalue as world::Method),
+        (
+            "RemoveEntryValue",
+            loctable_removeentryvalue as world::Method,
+        ),
         ("SetEntryKey", loctable_setentrykey as world::Method),
         ("SetEntrySource", loctable_setentrysource as world::Method),
         ("SetEntryContext", loctable_setentrycontext as world::Method),
         ("SetEntryExample", loctable_setentryexample as world::Method),
         ("RemoveEntry", loctable_removeentry as world::Method),
         ("RemoveKey", loctable_removekey as world::Method),
-        ("RemoveTargetLocale", loctable_removetargetlocale as world::Method),
+        (
+            "RemoveTargetLocale",
+            loctable_removetargetlocale as world::Method,
+        ),
     ] {
         world::register_method(ctx, "LocalizationTable", name, method);
     }
@@ -9663,9 +10166,15 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
         world::register_method(ctx, "Teams", name, method);
     }
     for (name, method) in [
-        ("IsDefaultLoadingGuiRemoved", replicated_first_removed as world::Method),
+        (
+            "IsDefaultLoadingGuiRemoved",
+            replicated_first_removed as world::Method,
+        ),
         ("IsFinishedReplicating", replicated_first_finished),
-        ("RemoveDefaultLoadingScreen", replicated_first_remove_loading),
+        (
+            "RemoveDefaultLoadingScreen",
+            replicated_first_remove_loading,
+        ),
         ("SetDefaultLoadingGuiRemoved", replicated_first_set_removed),
     ] {
         world::register_method(ctx, "ReplicatedFirst", name, method);
@@ -9677,7 +10186,10 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
         ("GetDetailedFailedRequests", content_failed_detailed),
         ("GetAssetFetchStatus", content_status),
         ("RegisterDefaultEncryptionKey", content_register_default),
-        ("RegisterSessionEncryptedAsset", content_register_session_asset),
+        (
+            "RegisterSessionEncryptedAsset",
+            content_register_session_asset,
+        ),
         ("RegisterEncryptedAsset", content_register_asset),
         ("UnregisterDefaultEncryptionKey", content_unregister_default),
         ("UnregisterEncryptedAsset", content_unregister_asset),

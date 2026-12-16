@@ -1,7 +1,7 @@
 {
   "repository": "MaximumADHD/Roblox-Client-Tracker",
-  "commit": "de521910e9616a0a3add5fad22bef66a9e406e41",
-  "client_version": "0.745.0.7451137",
+  "commit": "c35bde6d52887c25fa3f041d18dcf9dfb70428fe",
+  "client_version": "0.751.0.7511587",
   "origin": "Published extracted client script sources; source files preserved verbatim.",
   "files": [
     {
@@ -259,9 +259,9 @@
     {
       "path": "StarterPlayerScripts/PlayerModule.module/ControlModule/PathDisplay.lua",
       "repository_path": "scripts/PlayerScripts/StarterPlayerScripts/PlayerModule.module/ControlModule/PathDisplay.lua",
-      "git_blob_sha1": "a614ceb074846c0a1915b74178d60ac291d74813",
-      "bytes": 4010,
-      "sha256": "a88072ed4536fd774e46535ce3e3d29f18815c5ecbd228e8f2c1376e550ca86e"
+      "git_blob_sha1": "5dac7172f49baa55cea49af50a8a1b872ecc752b",
+      "bytes": 4044,
+      "sha256": "8287b3acd83a87b1024ab638ca73f4b576d0f9323a140d712c8f0a982a81fd87"
     },
     {
       "path": "StarterPlayerScripts/PlayerModule.module/ControlModule/TouchJump.lua",
@@ -280,9 +280,9 @@
     {
       "path": "StarterPlayerScripts/PlayerModule.module/ControlModule/VRNavigation.lua",
       "repository_path": "scripts/PlayerScripts/StarterPlayerScripts/PlayerModule.module/ControlModule/VRNavigation.lua",
-      "git_blob_sha1": "5a55a835da6b97c314a93422e2d80c762be00462",
-      "bytes": 14122,
-      "sha256": "5baefc826079477cd97dc3c237b4e1c646fc1453aa8cfe3156acb127a06d0a26"
+      "git_blob_sha1": "b9af7f79778fb3ae53c38d4bb224fbf5c824cac7",
+      "bytes": 14112,
+      "sha256": "c3745b7f8e46ecb0c6ce3cf64f72c345812766693aed90e411caba97bb26caf3"
     },
     {
       "path": "StarterPlayerScripts/PlayerModule.module/ControlModule/VehicleController.lua",
@@ -315,29 +315,41 @@
     {
       "path": "PlayerScripts.rbxp",
       "repository_path": "scripts/PlayerScripts/PlayerScripts.rbxp",
-      "sha256": "e8a314588210557b0af2eca37de8a9cf5cdcc360bc454dac0e2b71e091d54d12",
-      "bytes": 31069
+      "sha256": "e9c050c2dc44f300799d39737d56f5ce18bc09334234577809f5b1613b99ef96",
+      "bytes": 1311,
+      "git_blob_sha1": "a9bb1d982158cb32ca1bd1e016f78717a083e07b"
     },
     {
       "path": "PlayerScriptsCommon.rbxp",
       "repository_path": "scripts/PlayerScripts/PlayerScriptsCommon.rbxp",
       "sha256": "0a1573606d084ee6b7a79cbf9cb48d39e5b6a1321e2b8e6cf7dcf1d2e28a56d6",
-      "bytes": 587
+      "bytes": 587,
+      "git_blob_sha1": "20882109ad1eaaaf36b166978584d8863e0d1928"
     },
     {
       "path": "PlayerScriptsLoader.rbxp",
       "repository_path": "scripts/PlayerScripts/PlayerScriptsLoader.rbxp",
       "sha256": "ddfa76dddc1c514d1808a808d4157aec1e32fb047aaddba2be573a9a8ea6e38a",
-      "bytes": 412
+      "bytes": 412,
+      "git_blob_sha1": "8eb5072d8933f2759f916ea2c019dc2e9687b10e"
     }
   ],
   "api_metadata": {
     "path": "API-Dump.json",
     "repository_path": "API-Dump.json",
-    "commit": "de521910e9616a0a3add5fad22bef66a9e406e41",
-    "sha256": "0962f777e3085487e368ed019c35bdb07cd02f6659aa7212dc2ad6e24bb41efe",
-    "git_blob_sha1": "f8770f7d3bcf3ae2d1afc65c1ffc52498f772de7",
-    "bytes": 7669358,
+    "commit": "c35bde6d52887c25fa3f041d18dcf9dfb70428fe",
+    "sha256": "a54aff836124321fd6d4d5d8083a2113848e66b15c678eca0b0aa7a0a8b121b3",
+    "git_blob_sha1": "2a1a496eba6a1483c5577716b32d355c547ecb27",
+    "bytes": 8083914,
     "purpose": "Enum identities and property descriptors; this dump does not supply constructor values."
+  },
+  "full_api_metadata": {
+    "path": "Full-API-Dump.json",
+    "repository_path": "Full-API-Dump.json",
+    "commit": "c35bde6d52887c25fa3f041d18dcf9dfb70428fe",
+    "bytes": 8912819,
+    "sha256": "43156fa4ebf34b8f719cbefb92232c919eaa2cb706bbb7b2798a127a77672e2d",
+    "git_blob_sha1": "196511f618400a960466bff0837c75143b57814c",
+    "purpose": "Full reflection including hidden stored properties used by ReflectionService and saveinstance."
   }
 }

@@ -615,8 +615,10 @@ fn operation_with_ws_timeout(v: Value, websocket_timeout: Duration) -> Result<Va
                 // client; `request` names the executor (Luarmor checks both).
                 .set(
                     "User-Agent",
-                    if v["RobloxHeaders"].as_bool() == Some(true) && v["Identify"].as_bool() != Some(true) {
-                        "Roblox/WinInet"
+                    if v["RobloxHeaders"].as_bool() == Some(true)
+                        && v["Identify"].as_bool() != Some(true)
+                    {
+                        crate::client_version::AGENT_PREFIX
                     } else {
                         headless_luau::EXECUTOR_USER_AGENT
                     },
@@ -629,9 +631,12 @@ fn operation_with_ws_timeout(v: Value, websocket_timeout: Duration) -> Result<Va
                 for (key, value) in headers {
                     let value = value.as_str().ok_or("header value must be text")?;
                     if identify
-                        && [crate::executor_identity::USER_IDENTIFIER_HEADER, crate::executor_identity::FINGERPRINT_HEADER]
-                            .iter()
-                            .any(|name| key.eq_ignore_ascii_case(name))
+                        && [
+                            crate::executor_identity::USER_IDENTIFIER_HEADER,
+                            crate::executor_identity::FINGERPRINT_HEADER,
+                        ]
+                        .iter()
+                        .any(|name| key.eq_ignore_ascii_case(name))
                     {
                         continue;
                     }
@@ -648,15 +653,23 @@ fn operation_with_ws_timeout(v: Value, websocket_timeout: Duration) -> Result<Va
             // Roblox-Session-Id (Luarmor's executor guide asks for both on both).
             if v["RobloxHeaders"].as_bool() == Some(true) {
                 if let Some((session, game)) = crate::session_control::roblox_headers() {
-                    request = request.set("Roblox-Session-Id", &session).set("Roblox-Game-Id", &game);
+                    request = request
+                        .set("Roblox-Session-Id", &session)
+                        .set("Roblox-Game-Id", &game);
                 }
             }
             // UNC `request` identification headers, set after the script's
             // own headers so a script cannot replace them.
             if v["Identify"].as_bool() == Some(true) {
                 request = request
-                    .set(crate::executor_identity::USER_IDENTIFIER_HEADER, crate::executor_identity::user_identifier())
-                    .set(crate::executor_identity::FINGERPRINT_HEADER, crate::executor_identity::fingerprint());
+                    .set(
+                        crate::executor_identity::USER_IDENTIFIER_HEADER,
+                        crate::executor_identity::user_identifier(),
+                    )
+                    .set(
+                        crate::executor_identity::FINGERPRINT_HEADER,
+                        crate::executor_identity::fingerprint(),
+                    );
             }
             let trace = if method == "GET" {
                 response_trace_config()

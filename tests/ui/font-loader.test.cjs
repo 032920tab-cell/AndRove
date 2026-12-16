@@ -53,3 +53,12 @@ test('malformed responses never enter the browser font set',async()=>{
         assert.equal(e.dataset.fontStatus,'failed');assert.equal(f.faces.size,0);
     }
 });
+test('capture CSS preserves the generated family and exact font bytes',async()=>{
+    const f=fixture(async()=>response());
+    f.cache.apply(element(),font('BuilderSans',700,1));await flush();
+    const css=await f.cache.captureCss();
+    assert.match(css,/@font-face\{font-family:"RoveFont[0-9]+"/);
+    assert.match(css,/font-weight:700/);
+    assert.match(css,/font-style:italic/);
+    assert.match(css,new RegExp('data:font/otf;base64,'+response().data));
+});
