@@ -793,11 +793,12 @@ impl Nearby<'_> {
                         let index = indices[floor.collider as usize];
                         let motion = surface_motion(&mut self.velocity, ctx, cols, index);
                         walk.base = motion.at([px, floor.height, pz]);
-                        if motion.angular[1] != 0. {
+                        // Pitch and roll change vertical contact velocity as
+                        // the rider moves, even when the path has no yaw.
+                        if motion.angular != [0.; 3] {
                             rotating = Some((motion, floor.height));
-                            return (walk.base, motion.angular[1], [0.; 2]);
                         }
-                        return (walk.base, 0., [0.; 2]);
+                        return (walk.base, motion.angular[1], [0.; 2]);
                     }
                     if loose { (walk.base, turn.yaw, turn.drift) }
                     else { (walk.base, 0., [0.; 2]) }

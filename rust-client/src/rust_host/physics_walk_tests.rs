@@ -3365,6 +3365,23 @@ fn turntable_walk_and_takeoff_use_the_final_contact_point() {
 }
 
 #[test]
+fn rolling_floor_reports_velocity_at_the_end_of_each_stride() {
+    run(r#"
+        local roller=block(0,1,0,40,2,12)
+        roller.AssemblyAngularVelocity=v(0,0,2)
+        root.CFrame=CFrame.new(0,5,0)
+        walk()
+        for i=1,10 do
+            steps(1)
+            local point=v(root.Position.X,2,root.Position.Z)
+            local expected=root.AssemblyLinearVelocity-roller:GetVelocityAtPosition(point)
+            local actual=h:GetRelativeVelocityAtFloor()
+            assert((actual-expected).Magnitude<.001,tostring(actual).." vs "..tostring(expected))
+        end
+    "#);
+}
+
+#[test]
 fn spinning_platform_supplies_velocity_at_the_character_not_its_center() {
     run(r#"
         local turn=block(0,1,0,24,2,24)
