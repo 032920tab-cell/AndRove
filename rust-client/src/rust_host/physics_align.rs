@@ -255,16 +255,18 @@ impl OwnedPosition {
     }
 
     pub(crate) fn project(&self, pose: &crate::owned_part_poses::PartFrame,
-        mass: f64, inverse: [f64;3], h: f64, elapsed: f64, old: [f64;3], relax: f64)
+        mass: f64, inverse: physics_angular::SpinInertia<'_>, center:[f64;3],
+        h: f64, elapsed: f64, old: [f64;3], relax: f64)
         -> Result<([f64;3],[f64;3],[f64;3]), &'static str> {
-        let (next,spin,_) = self.solve_point(pose,mass,inverse,h,elapsed,old,relax,None)?;
+        let (next,spin,_) = self.solve_point(pose,mass,inverse,center,h,elapsed,old,relax,None)?;
         let linear = if self.torque_only() {[0.;3]} else {scale3(sub3(next,old),1./mass)};
         Ok((next,linear,spin))
     }
 
     pub(crate) fn solve_point(&self, pose: &crate::owned_part_poses::PartFrame,
-        mass: f64, inverse: [f64;3], h: f64, elapsed: f64, old: [f64;3], relax: f64,
-        other: Option<(&crate::owned_part_poses::PartFrame,f64,[f64;3])>)
+        mass: f64, inverse: physics_angular::SpinInertia<'_>, center:[f64;3],
+        h: f64, elapsed: f64, old: [f64;3], relax: f64,
+        other: Option<(&crate::owned_part_poses::PartFrame,f64,physics_angular::SpinInertia<'_>,[f64;3])>)
         -> Result<([f64;3],[f64;3],[f64;3]), &'static str> {
         if matches!(self.distance,Some(DistanceDrive::Plane {..})) ||
             matches!(self.stops.as_deref(),Some(JointStops::Rail {..})) {
@@ -272,16 +274,13 @@ impl OwnedPosition {
         }
         let rot = &pose.rotation;
         if self.torque_only() {
-            let (br,w,inv) = if let Some((b,_,inv)) = other {
+            let (br,w,inv) = if let Some((b,_,inv,_)) = other {
                 (b.rotation,b.angular,inv)
             } else if let Some((_,w)) = self.pivot {
                 let rate = len3(w);
-                (axis_angle_matrix(scale3(w,rate.recip()),rate*elapsed),w,[0.;3])
-            } else { (IDENTITY_ROT,[0.;3],[0.;3]) };
-            let spin = |r:&[f64;9],inv:[f64;3],j| {
-                let t = mul_mat_vec(&transpose_mat(r),j);
-                mul_mat_vec(r,std::array::from_fn(|i|t[i]*inv[i]))
-            };
+                (axis_angle_matrix(scale3(w,rate.recip()),rate*elapsed),w,([0.;3],None))
+            } else { (IDENTITY_ROT,[0.;3],([0.;3],None)) };
+            let spin = physics_angular::spin_response;
             let response = |j|add3(spin(rot,inverse,j),spin(&br,inv,j));
             let free = add3(sub3(w,pose.angular),response(old));
             let torque = match self.stops.as_deref() {
@@ -300,11 +299,13 @@ impl OwnedPosition {
             let change = scale3(sub3(torque,old),relax);
             return Ok((add3(old,change),spin(rot,inverse,change),spin(&br,inv,change)));
         }
-        let arm = mul_mat_vec(rot,self.offset);
-        let point = add3(pose.position,arm);
-        let (goal,support,arm_b,inv_mass) = if let Some((b,m,_)) = other {
-            let r = mul_mat_vec(&b.rotation,self.target);
-            (add3(b.position,r), add3(b.linear,cross3(b.angular,r)), r, 1./mass+1./m)
+        // Attachment positions are origin-relative; point velocities and
+        // impulse arms are relative to the translating mass center.
+        let arm = mul_mat_vec(rot,sub3(self.offset,center));
+        let point = add3(pose.position,mul_mat_vec(rot,self.offset));
+        let (goal,support,arm_b,inv_mass) = if let Some((b,m,_,center_b)) = other {
+            let r = mul_mat_vec(&b.rotation,sub3(self.target,center_b));
+            (add3(b.position,mul_mat_vec(&b.rotation,self.target)), add3(b.linear,cross3(b.angular,r)), r, 1./mass+1./m)
         } else if let Some((center,spin)) = self.pivot {
             // Average the rotating endpoint's velocity over this substep.
             // A rigid row then lands exactly on its next arc sample.
@@ -326,13 +327,12 @@ impl OwnedPosition {
         } else { cap(scale3(sub3(goal,point),self.gain.min(1./h)),self.speed) };
         let current = add3(pose.linear,cross3(pose.angular,arm));
         let delta = sub3(add3(desired,support),current);
-        let turn = |rot: &[f64;9], inverse: [f64;3], arm, impulse| {
+        let turn = |rot: &[f64;9], inverse: physics_angular::SpinInertia<'_>, arm, impulse| {
             if self.centered { return [0.;3]; }
-            let local = mul_mat_vec(&transpose_mat(rot),cross3(arm,impulse));
-            mul_mat_vec(rot,std::array::from_fn(|i| local[i]*inverse[i]))
+            physics_angular::spin_response(rot,inverse,cross3(arm,impulse))
         };
         let spin = |impulse| turn(rot,inverse,arm,impulse);
-        let spin_b = |impulse| other.map_or([0.;3],|(b,_,inv)| turn(&b.rotation,inv,arm_b,impulse));
+        let spin_b = |impulse| other.map_or([0.;3],|(b,_,inv,_)| turn(&b.rotation,inv,arm_b,impulse));
         let response = |impulse| add3(scale3(impulse,inv_mass),
             add3(cross3(spin(impulse),arm),cross3(spin_b(impulse),arm_b)));
         let unit = [[1.,0.,0.],[0.,1.,0.],[0.,0.,1.]];
@@ -397,7 +397,7 @@ impl OwnedPosition {
             let basis = match frame {
                 ForceFrame::Body => mul_mat(rot,&axes),
                 ForceFrame::World => axes,
-                ForceFrame::Reference => if let Some((b,_,_)) = other {
+                ForceFrame::Reference => if let Some((b,_,_,_)) = other {
                     mul_mat(&b.rotation,&axes)
                 } else if let Some((_,spin)) = self.pivot {
                     // Uncoupled axes are already in world space at receipt time.

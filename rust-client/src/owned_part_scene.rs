@@ -1606,11 +1606,11 @@ impl Scene {
         let acceleration = total.map(|v| v / mass);
         let local_linear = thrust.map(|f| f / mass);
         let inverse_moments = moments(size,shape).map(|m| 1./(mass*m));
-        let inverse_tensor = wedge.map(|(_,tensor)|
+        let wedge = wedge.map(|(center,tensor)|
             crate::rust_host::frame_phases::local_physics::inverse_wedge_tensor(tensor,mass)
-                .map(Box::new)).transpose()?;
-        let local_angular = std::array::from_fn(|i| inverse_tensor.as_ref().map_or_else(
-            || torque[i]*inverse_moments[i], |tensor|(0..3).map(|j|tensor[i][j]*torque[j]).sum()));
+                .map(|inverse|Box::new((center,inverse)))).transpose()?;
+        let local_angular = std::array::from_fn(|i| wedge.as_ref().map_or_else(
+            || torque[i]*inverse_moments[i], |w|(0..3).map(|j|w.1[i][j]*torque[j]).sum()));
         if acceleration.iter().chain(&local_linear).chain(&local_angular)
             .any(|v| !v.is_finite() || v.abs() > 1e20) {
             return Err("invalid_body_force");
@@ -1626,7 +1626,7 @@ impl Scene {
             if let Some(old) = angular.replace(drive) { extra_angular.push(old); }
         }
         Ok(Loads { primitive, floor_patches:Vec::new(), ceiling_patches:Vec::new(), wall_patches:Vec::new(), stack_pressure:0., peers:Vec::new(), shapes: Vec::new(), belts: Vec::new(), contacts: Vec::new(), acceleration, servo, extra_linear, local_linear, local_angular, angular,
-            air, extra_angular, inverse_moments, inverse_tensor, world_moments, velocity_drives, mass, orientations, positions })
+            air, extra_angular, inverse_moments, wedge, world_moments, velocity_drives, mass, orientations, positions })
     }
 
     fn read_alignment(view: &WorldView, force: &str, position: bool, arm: [f64;3],

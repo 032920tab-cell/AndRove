@@ -36,7 +36,7 @@ pub(crate) struct Loads {
     pub mass: f64,
     pub world_moments: Vec<WorldMoment>,
     pub inverse_moments: [f64; 3],
-    pub inverse_tensor: Option<Box<[[f64;3];3]>>,
+    pub wedge: Option<Box<([f64;3],[[f64;3];3])>>,
     pub extra_linear: Vec<Servo>,
     pub extra_angular: Vec<AngularDrive>,
     pub angular: Option<AngularDrive>,
@@ -90,6 +90,14 @@ impl Loads {
         let depth = dot(center,n)-dot(floor.center,n)-radius;
         self.belt(index,std::array::from_fn(|i| center[i]-depth*n[i]),n)
     }
+    pub(crate) fn inverse_tensor(&self) -> Option<&[[f64;3];3]> {
+        self.wedge.as_ref().map(|w|&w.1)
+    }
+
+    pub(crate) fn center_offset(&self) -> [f64;3] {
+        self.wedge.as_ref().map_or([0.;3],|w|w.0)
+    }
+
     pub(crate) fn moments_at(&self, rotation: &[f64;9], time:f64, h:f64, external:&mut [f64;3]) -> [f64;3] {
         self.resolve_moments(&self.world_moments,self.local_angular,rotation,time,h,external)
     }
@@ -118,7 +126,7 @@ impl Loads {
                 }
             });
             for i in 0..3 {
-                a[i] += self.inverse_tensor.as_ref().map_or_else(
+                a[i] += self.inverse_tensor().map_or_else(
                     || torque[i]*self.inverse_moments[i], |tensor|dot(tensor[i],torque));
             }
         }
@@ -599,7 +607,7 @@ pub(crate) fn step_interval(frame:&PartFrame, size:[f64;3], dt:f64, gravity:f64,
             corrections.clear();
             for drive in loads.orientations.iter().filter(|_| !retry) {
                 if let Some(c) = drive.prepare(result.position,&result.rotation,h,start_time+dt-remaining,
-                    (loads.inverse_moments,loads.inverse_tensor.as_deref())) {
+                    (loads.inverse_moments,loads.inverse_tensor())) {
                     corrections.push(c);
                 }
             }
@@ -613,13 +621,13 @@ pub(crate) fn step_interval(frame:&PartFrame, size:[f64;3], dt:f64, gravity:f64,
                 let free = std::array::from_fn(|i| result.angular[i] + h *
                     (0..3).map(|j| result.rotation[3*i+j]*torque_accel[j]).sum::<f64>());
                 result.angular = crate::rust_host::frame_phases::local_physics::aligned_spin(
-                    &result.rotation,free,loads.inverse_moments,loads.inverse_tensor.as_deref(),h,&corrections,
+                    &result.rotation,free,loads.inverse_moments,loads.inverse_tensor(),h,&corrections,
                     primary.as_ref(),extra,&mut impulses)?;
                 [0.;3]
             } else if let Some(drive) = primary {
                 drive.local_acceleration(
                     &result.rotation, result.angular, torque_accel, h,
-                    extra, &mut motor_scratch, &mut impulses,loads.inverse_tensor.as_deref())?
+                    extra, &mut motor_scratch, &mut impulses,loads.inverse_tensor())?
             } else { torque_accel };
             if angular.iter().any(|v| !v.is_finite() || v.abs() > 1e20) {
                 return Err("invalid_body_torque");
@@ -655,13 +663,14 @@ pub(crate) fn step_interval(frame:&PartFrame, size:[f64;3], dt:f64, gravity:f64,
                         (0..3).map(|j| result.rotation[3*i+j]*angular[j]).sum::<f64>());
                     if !corrections.is_empty() || loads.angular.is_some() {
                         pose.angular = crate::rust_host::frame_phases::local_physics::aligned_spin(
-                            &result.rotation,pose.angular,loads.inverse_moments,loads.inverse_tensor.as_deref(),h,&corrections,
+                            &result.rotation,pose.angular,loads.inverse_moments,loads.inverse_tensor(),h,&corrections,
                             primary.as_ref(),extra,&mut impulses)?;
                     }
                     if pass == 96 { break; }
                     let mut largest = 0_f64;
                     for (drive,old) in loads.positions.iter().zip(&mut pushes) {
-                        let (next,change,spin) = drive.project(&pose,loads.mass,loads.inverse_moments,
+                        let (next,change,spin) = drive.project(&pose,loads.mass,
+                            (loads.inverse_moments,loads.inverse_tensor()),loads.center_offset(),
                             h,start_time+dt-remaining,*old,relax)?;
                         *old = next;
                         largest = largest.max(dot(change,change)).max(dot(spin,spin));

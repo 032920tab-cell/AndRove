@@ -3794,6 +3794,68 @@ mod scene_cache_tests {
     }
 
     #[test]
+    fn owned_wedges_align_position_uses_attachment_for_goal_and_mass_center_for_torque() {
+        let parents = HashMap::from([("WedgePart".into(),"BasePart".into()),("AlignPosition".into(),"Constraint".into())]);
+        for (point,centered) in [([0.,-1.,1.],false),([0.;3],false),([0.;3],true)] {
+            let store = created(json!([
+                {"id":"ws","class_name":"Workspace","properties":{"Gravity":0.}},
+                {"id":"ramp","class_name":"WedgePart","parent":"ws","received_creation_complete":true,
+                    "properties":{"Mass":2.,"Size":{"$vector3":[6,6,6]}}},
+                {"id":"a","class_name":"Attachment","parent":"ramp","received_creation_complete":true,
+                    "properties":{"CFrame":{"position":point,"rotation_id":2}}},
+                {"id":"drive","class_name":"AlignPosition","parent":"ws","received_creation_complete":true,
+                    "properties":{"Attachment0":{"$ref":"a"},"Mode":0,"MaxForce":48.,"ApplyAtCenterOfMass":centered,
+                        "Position":{"$vector3":[10,point[1],point[2]]}}}
+            ]));
+            let view = store.view();
+            let loads = Scene::build(&view,&parents).loads(&view,"ramp",[6.;3]).unwrap();
+            let start = PartFrame {id:1,position:[0.;3],rotation:rove_client_core::physics::IDENTITY_ROTATION,
+                linear:[0.;3],angular:[0.;3]};
+            let out = dynamics::step_traced(&start,[6.;3],1./240.,0.,&loads,&[],&mut |_,_,_|{}).unwrap();
+            assert!((out.linear[0]-0.1).abs()<1e-8 && out.linear[1].hypot(out.linear[2])<1e-8,"{out:?}");
+            // A 0.2 impulse applied at the origin yields (-0.2,-0.2)
+            // angular momentum in YZ, along the inertia-8 principal axis.
+            let w = if !centered && point==[0.;3] {-0.025} else {0.};
+            assert!(out.angular[0].abs()<1e-8 && (out.angular[1]-w).abs()<1e-8 &&
+                (out.angular[2]-w).abs()<1e-8,"{point:?} {centered} {out:?}");
+        }
+    }
+
+    #[test]
+    fn owned_wedges_position_reaction_uses_both_mass_centers() {
+        let parents = HashMap::from([("WedgePart".into(),"BasePart".into()),("AlignPosition".into(),"Constraint".into())]);
+        for reacts in [false,true] {
+            let store = created(json!([
+                {"id":"ws","class_name":"Workspace","properties":{"Gravity":0.}},
+                {"id":"1:1","class_name":"WedgePart","parent":"ws","received_creation_complete":true,
+                    "properties":{"Mass":2.,"Size":{"$vector3":[6,6,6]},"NetworkOwnerV3":9,"CanCollide":false}},
+                {"id":"1:2","class_name":"WedgePart","parent":"ws","received_creation_complete":true,
+                    "properties":{"Mass":4.,"Size":{"$vector3":[6,6,6]},"NetworkOwnerV3":9,"CanCollide":false}},
+                {"id":"a","class_name":"Attachment","parent":"1:1","received_creation_complete":true,"properties":{}},
+                {"id":"b","class_name":"Attachment","parent":"1:2","received_creation_complete":true,"properties":{}},
+                {"id":"pull","class_name":"AlignPosition","parent":"ws","received_creation_complete":true,
+                    "properties":{"Attachment0":{"$ref":"a"},"Attachment1":{"$ref":"b"},
+                        "MaxForce":48.,"ReactionForceEnabled":reacts,"ApplyAtCenterOfMass":false}}
+            ]));
+            let view = store.view();
+            let mut owner = OwnedPartPoses::default();
+            for (id,x) in [("1:1",0.),("1:2",10.)] {
+                owner.observe(&[json!({"kind":"OwnedPartCFrame","instance_id":id,"received_sequence":view.sequence(),
+                    "created_sequence":view.read_only_node(id).unwrap().created_sequence(),"received_owner":9,
+                    "cframe":{"$cframe":{"position":[x,0,0],"rotation":[1,0,0,0,1,0,0,0,1]}}})]);
+            }
+            owner.advance(&view,&parents,9,true,0.);
+            let step = owner.advance(&view,&parents,9,true,1./240.);
+            assert_eq!(step.parts.len(),2,"{:?}",owner.simulation.skipped);
+            for (p,factor) in step.parts.iter().zip([1.,if reacts {-0.5} else {0.}]) {
+                assert!((p.linear[0]-0.1*factor).abs()<1e-8 &&
+                    (p.angular[1]+0.025*factor).abs()<1e-8 &&
+                    (p.angular[2]+0.025*factor).abs()<1e-8,"{reacts} {p:?}");
+            }
+        }
+    }
+
+    #[test]
     fn owned_wedges_respect_angular_motor_torque_caps() {
         let parents = HashMap::from([("WedgePart".into(),"BasePart".into()),
             ("AngularVelocity".into(),"Constraint".into()),("BodyAngularVelocity".into(),"BodyMover".into())]);

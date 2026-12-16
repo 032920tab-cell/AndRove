@@ -138,10 +138,10 @@ pub(super) fn prepare(
                 let mut loads = scene.independent_loads(view,id,size,&rows,now-dt)?;
                 // A passive reference may have no independent actuators
                 // but still needs its tensor for angular reaction impulses.
-                if loads.inverse_tensor.is_none() && matches!(loads.primitive,Some(3|4)) {
+                if loads.wedge.is_none() && matches!(loads.primitive,Some(3|4)) {
                     use crate::rust_host::frame_phases::local_physics::{unit_primitive,inverse_wedge_tensor};
-                    let (_,tensor) = unit_primitive(size,loads.primitive.unwrap()).ok_or("invalid_wedge_inertia")?;
-                    loads.inverse_tensor = Some(Box::new(inverse_wedge_tensor(tensor,mass)?));
+                    let (center,tensor) = unit_primitive(size,loads.primitive.unwrap()).ok_or("invalid_wedge_inertia")?;
+                    loads.wedge = Some(Box::new((center,inverse_wedge_tensor(tensor,mass)?)));
                 }
                 let inverse = scene::moments(size,loads.primitive.unwrap_or(1)).map(|m| 1./(mass*m));
                 members.push(Member {
@@ -752,8 +752,8 @@ fn solve(
                         || matches!(row.alignment, Some(scene::Alignment::Orientation(_))),
                 );
                 let relax = 1. / degree[i][axis].max(degree[j][axis]) as f64;
-                let spin_a = (a.inverse,a.solved.loads.inverse_tensor.as_deref());
-                let spin_b = (inv_b,if reacts {b.solved.loads.inverse_tensor.as_deref()} else {None});
+                let spin_a = (a.inverse,a.solved.loads.inverse_tensor());
+                let spin_b = (inv_b,if reacts {b.solved.loads.inverse_tensor()} else {None});
                 let (next, da, db) = if let Some(scene::Alignment::Position(d)) = &row.alignment {
                     let relax = if d.centered {
                         relax
@@ -763,12 +763,13 @@ fn solve(
                     let (next, wa, wb) = d.solve_point(
                         p,
                         a.mass,
-                        a.inverse,
+                        spin_a,
+                        a.solved.loads.center_offset(),
                         h,
                         0.,
                         *previous,
                         relax,
-                        Some((q, mass_b, inv_b)),
+                        Some((q, mass_b, spin_b,b.solved.loads.center_offset())),
                     )?;
                     for k in 0..3 {
                         changes[i][1][k] += wa[k];
