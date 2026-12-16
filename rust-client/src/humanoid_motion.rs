@@ -198,7 +198,7 @@ impl Motion {
     }
 
     pub(crate) fn allows_state(&self, state: u8) -> bool {
-        self.state_enabled & (1 << state) != 0
+        state < u32::BITS as u8 && self.state_enabled & (1 << state) != 0
     }
 
     pub(crate) fn set_state(&mut self, state: u8) {
@@ -259,6 +259,7 @@ impl Motion {
     }
 
     pub(crate) fn jump_from_support(&mut self, support: Option<Floor>, speed: f64) -> bool {
+        if !self.allows_state(JUMPING) { return false; }
         let can = match self.state {
             CLIMBING | SEATED | SWIMMING => true,
             RUNNING | LANDED | FREEFALL => {
@@ -286,6 +287,7 @@ impl Motion {
 
     /// Take off at `speed` now (the caller decided the Humanoid may jump).
     pub(crate) fn jump(&mut self, speed: f64) {
+        if !self.allows_state(JUMPING) { return; }
         self.settling = false;
         self.velocity[1] = speed;
         self.grounded = false;
@@ -314,11 +316,13 @@ impl Motion {
         input: &Input, dt: f64, scratch: &mut Vec<u32>, can_climb: bool, report_landing: bool,
         mut support_velocity: impl FnMut(Option<Floor>) -> (Vec3, f64, [f64; 2]), mut touch: impl FnMut(u32, Option<BodyContact>),
     ) -> Option<BodyContact> {
-        if let Some(state) = input.forced {
+        // A rejected state must not suppress normal movement transitions.
+        let requested = input.forced.filter(|&state| self.allows_state(state));
+        if let Some(state) = requested {
             self.set_state(state);
         }
         self.settling = false;
-        let forced = input.forced.is_some();
+        let forced = requested.is_some();
         let gravity = if input.no_gravity || input.mover_velocity.is_some() { 0.0 } else { params.gravity };
         let was_grounded = self.grounded && !input.mover_velocity.is_some_and(|mv| mv[1] > 1e-6);
         let mut v = input.mover_velocity.unwrap_or(self.velocity);
@@ -357,7 +361,7 @@ impl Motion {
         // An upward jump should clear the ladder even if the player is
         // still holding forward. Climbing itself has positive Y velocity.
         let jumping_away = rising && matches!(self.state, JUMPING | FREEFALL);
-        let climb = (can_climb && !forced && !jumping_away && input.mover_velocity.is_none())
+        let climb = (can_climb && self.allows_state(CLIMBING) && !forced && !jumping_away && input.mover_velocity.is_none())
             .then(|| truss_ahead(world, self.position, dims, input, self.state == CLIMBING, scratch))
             .flatten();
 
@@ -2161,6 +2165,72 @@ mod tests {
         let mut m = Motion::new([0.0, 13.5, 0.0], [0.0; 3], false);
         run(&world, &mut m, input([0.0; 3]), 1.0);
         assert!((m.position[1] - 13.0).abs() < 1e-6 && m.grounded, "{:?}", m.position);
+    }
+
+    #[test]
+    fn disabling_jump_prevents_launch_and_preserves_support() {
+        let world = floor_world(vec![]);
+        let mut m = Motion::new([0., 3., 0.], [0.; 3], true);
+        m.step(&world, &r15(), &params(), &input([0.; 3]), DT, &mut vec![]);
+        m.state_enabled &= !(1 << JUMPING);
+        let before = m.clone();
+        assert!(!m.request_jump(&world, &r15(), &params(), 50., &mut vec![]));
+        m.jump(50.);
+        assert_eq!(m, before);
+        m.state_enabled |= 1 << JUMPING;
+        assert!(m.request_jump(&world, &r15(), &params(), 50., &mut vec![]));
+        assert_eq!(m.state, JUMPING);
+        assert_eq!(m.velocity[1], 50.);
+    }
+
+    #[test]
+    fn disabled_climb_does_not_move_the_body_up_the_truss() {
+        let truss = Collider::new(ShapeKind::Block, [0., 10., -2.], I, [2., 20., 2.], true).unwrap();
+        let world = floor_world(vec![truss]);
+        let mut m = Motion::new([0., 3., 0.5], [0.; 3], true);
+        m.state_enabled &= !(1 << CLIMBING);
+        let forward = input([0., 0., -1.]);
+        run(&world, &mut m, forward, 0.25);
+        assert!(m.grounded && (m.position[1] - 3.).abs() < 1e-8, "{m:?}");
+        assert_eq!(m.state, RUNNING);
+        m.state_enabled |= 1 << CLIMBING;
+        run(&world, &mut m, forward, 0.25);
+        assert!(m.position[1] > 3. && m.state == CLIMBING);
+    }
+
+    #[test]
+    fn unknown_state_ids_do_not_alias_valid_states() {
+        let mut m = Motion::new([0., 3., 0.], [0.; 3], true);
+        for state in [32, 32 + FREEFALL, u8::MAX] {
+            assert!(!m.allows_state(state));
+            m.set_state(state);
+            assert_eq!(m.state, RUNNING);
+        }
+        assert!(m.transitions().is_empty());
+    }
+
+    #[test]
+    fn disabled_landing_keeps_floor_contact_and_skips_to_running() {
+        let world = floor_world(vec![]);
+        let mut m = Motion::new([0., 3.01, 0.], [0., -5., 0.], false);
+        m.state_enabled &= !(1 << LANDED);
+        m.step(&world, &r15(), &params(), &input([0.; 3]), DT, &mut vec![]);
+        assert!(m.grounded && m.floor.is_some());
+        assert_eq!(m.state, RUNNING);
+        assert_eq!(m.take_transitions(), [RUNNING]);
+    }
+
+    #[test]
+    fn disabled_forced_state_does_not_suppress_landing() {
+        let world = floor_world(vec![]);
+        let mut m = Motion::new([0., 3.01, 0.], [0., -5., 0.], false);
+        m.state_enabled &= !(1 << SEATED);
+        let mut cmd = input([0.; 3]);
+        cmd.forced = Some(SEATED);
+        m.step(&world, &r15(), &params(), &cmd, DT, &mut vec![]);
+        assert!(m.grounded);
+        assert_eq!(m.state, LANDED);
+        assert_eq!(m.take_transitions(), [LANDED]);
     }
 
     #[test]
