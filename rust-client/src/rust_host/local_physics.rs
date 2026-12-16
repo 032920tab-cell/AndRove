@@ -7634,11 +7634,35 @@ fn floor_probe(
     ) else {
         return Ok(None);
     };
-    let reach = compute_humanoid_foot_clearance(ctx, hid, &character) + size[1] * 0.5 + 1.5;
+    use crate::humanoid_motion as motion;
+    let half = scale3(size, 0.5);
+    let feet = compute_humanoid_foot_clearance(ctx, hid, &character) + half[1];
+    let reach = feet + motion::GROUND_SNAP;
+    let angle = read_number(ctx, hid, "MaxSlopeAngle").unwrap_or(motion::DEFAULT_MAX_SLOPE_ANGLE);
+    let slope = motion::Params::new(0., 0., angle).max_slope_cos;
     let mut filter = geometry::sensor_filter(ctx, &scene, part)?;
     filter.exclude_character(character);
-    let hit = geometry::sensor_rays(ctx, &scene, &filter, reach, None)?(origin, [0., -1., 0.])?;
-    Ok(hit.map(|hit| {
+    let mut cast = geometry::sensor_rays(ctx, &scene, &filter, reach, None)?;
+    let down = [0., -1., 0.];
+    let center = cast(origin, down)?.filter(|hit| hit.normal[1] >= slope);
+    let mut corner: Option<geometry::RayPick<i64>> = None;
+    // Match the controller's center-first probe, including a raised
+    // ledge supporting a corner above a lower center hit.
+    if center.as_ref().is_none_or(|hit| hit.distance > feet + 1e-6) {
+        for (dx, dz) in motion::floor_corners(half) {
+            let Some(hit) = cast(add3(origin, [dx, 0., dz]), down)? else { continue };
+            if hit.normal[1] < slope || hit.distance < half[1] - motion::CORNER_FLOOR_SLACK {
+                continue;
+            }
+            if center.as_ref().is_some_and(|c| c.id == hit.id || (hit.distance - feet).abs() > 1e-5) {
+                continue;
+            }
+            if corner.as_ref().or(center.as_ref()).is_none_or(|prev| hit.distance < prev.distance) {
+                corner = Some(hit);
+            }
+        }
+    }
+    Ok(corner.or(center).map(|hit| {
         let point = sub3(origin, [0., hit.distance, 0.]);
         (hit, point)
     }))

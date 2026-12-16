@@ -89,6 +89,55 @@ fn moving_between_worlds_discards_the_last_conveyor_sample() {
 }
 
 #[test]
+fn unsampled_floor_reads_follow_slope_limit_changes() {
+    run(r#"
+        local scene=Instance.new("WorldModel",workspace)
+        rig.Parent=scene
+        local ramp=block(0,0,0,10,1,10)
+        ramp.Parent=scene
+        ramp.CFrame=CFrame.Angles(0,0,math.rad(45))*CFrame.new(0,-.5,0)
+        ramp.Material=Enum.Material.Brick
+        ramp.AssemblyLinearVelocity=v(0,0,4)
+        h.MaxSlopeAngle=30
+        assert(h.FloorMaterial==Enum.Material.Air,tostring(h.FloorMaterial))
+        assert(h:GetRelativeVelocityAtFloor().Magnitude<.001)
+        h.MaxSlopeAngle=50
+        assert(h.FloorMaterial==Enum.Material.Brick,tostring(h.FloorMaterial))
+        assert(math.abs(h:GetRelativeVelocityAtFloor().Z+4)<.001)
+    "#);
+}
+
+#[test]
+fn unsampled_ledge_support_drives_material_and_relative_velocity_together() {
+    run(r#"
+        local scene=Instance.new("WorldModel",workspace)
+        rig.Parent=scene
+        local base=block(0,-1.5,0,12,1,12)
+        base.Parent=scene
+        base.Material=Enum.Material.Grass
+        base.AssemblyLinearVelocity=v(-3,0,0)
+        local lip=block(.9,-.1,.45,.15,.2,.15)
+        lip.Parent=scene
+        lip.Material=Enum.Material.Slate
+        lip.AssemblyLinearVelocity=v(7,0,0)
+        local function check(material,speed)
+            assert(h.FloorMaterial==material,tostring(h.FloorMaterial))
+            local relative=h:GetRelativeVelocityAtFloor()
+            assert(math.abs(relative.X-speed)<.001,tostring(relative))
+        end
+        check(Enum.Material.Slate,-7)
+        local pair=Instance.new("NoCollisionConstraint",scene)
+        pair.Part0,pair.Part1=root,lip
+        check(Enum.Material.Grass,3)
+        pair:Destroy()
+        base:Destroy()
+        check(Enum.Material.Slate,-7)
+        lip.Position=v(.9,2.5,.45)
+        check(Enum.Material.Air,0)
+    "#);
+}
+
+#[test]
 fn floor_material_before_first_step_tracks_local_support_and_air() {
     run(r#"
         local scene = Instance.new("WorldModel",workspace)

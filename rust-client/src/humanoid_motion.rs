@@ -658,7 +658,7 @@ impl Stepper {
 /// 0.06-0.16 under, the root then hung on the edge in Freefall until it slid
 /// off); a quarter stud keeps edges within ~0.56 of the body's axis, while a
 /// wall the body is pressed against, its top 0.6 above the bottom, stays out.
-const CORNER_FLOOR_SLACK: f64 = 0.25;
+pub(crate) const CORNER_FLOOR_SLACK: f64 = 0.25;
 
 pub(crate) fn floor_corners(root_half: Vec3) -> [(f64, f64); 4] {
     let (hx, hz) = (root_half[0] * 0.9, root_half[2] * 0.9);
