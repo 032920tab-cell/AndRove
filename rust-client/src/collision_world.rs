@@ -108,7 +108,7 @@ impl Collider {
 
     pub(crate) fn sphere_impact(&self, start: Vec3, dir: Vec3, radius: f64, limit: f64) -> Option<(f64, Vec3)> {
         if matches!(self.kind, ShapeKind::Wedge | ShapeKind::CornerWedge) && radius > 0. {
-            return self.wedge_impact(start, 0., dir, radius, limit).map(|(t, n, _)| (t, n));
+            return self.polytope_impact(start, 0., dir, radius, limit).map(|(t, n, _)| (t, n));
         }
         if self.kind == ShapeKind::Block && radius > 0. {
             return self.box_impact(start, dir, radius, limit);
@@ -152,7 +152,7 @@ impl Collider {
     // The swept vertical segment can touch a face at an endpoint, an
     // edge anywhere along the segment, or a vertex. Check the supporting
     // plane of each candidate so hidden portions never produce impacts.
-    fn wedge_impact(&self, bottom: Vec3, height: f64, dir: Vec3, radius: f64, limit: f64)
+    fn polytope_impact(&self, bottom: Vec3, height: f64, dir: Vec3, radius: f64, limit: f64)
         -> Option<(f64, Vec3, f64)>
     {
         let origin = sub(bottom, self.center);
@@ -175,16 +175,25 @@ impl Collider {
             }
         }
         let [x, y, z] = self.half;
-        let corner = self.kind == ShapeKind::CornerWedge;
-        let apex = if corner { [x, y, -z] } else { [-x, y, z] };
-        let vertices = [[-x,-y,-z], [x,-y,-z], [x,-y,z], [-x,-y,z], apex, [x,y,z]]
-            .map(|v| self.dir_to_world(v));
-        let vertices = &vertices[..if corner { 5 } else { 6 }];
-        let edges: &[(usize, usize)] = if corner {
-            &[(0,1),(1,2),(2,3),(3,0),(0,4),(1,4),(2,4),(3,4)]
-        } else {
-            &[(0,1),(1,2),(2,3),(3,0),(0,4),(3,4),(1,5),(2,5),(4,5)]
+        // Shared base, then the upper edge of a wedge, then the two
+        // remaining top corners. A corner wedge only has vertex 6 above.
+        let mut vertices = [
+            [-x,-y,-z], [x,-y,-z], [x,-y,z], [-x,-y,z],
+            [-x,y,z], [x,y,z], [x,y,-z], [-x,y,-z],
+        ];
+        let (count, edges): (usize, &[(usize, usize)]) = match self.kind {
+            ShapeKind::Block => (8, &[
+                (0,1),(1,2),(2,3),(3,0),(4,5),(5,6),(6,7),(7,4),(0,7),(1,6),(2,5),(3,4),
+            ]),
+            ShapeKind::Wedge => (6, &[(0,1),(1,2),(2,3),(3,0),(0,4),(3,4),(1,5),(2,5),(4,5)]),
+            ShapeKind::CornerWedge => {
+                vertices[4] = vertices[6];
+                (5, &[(0,1),(1,2),(2,3),(3,0),(0,4),(1,4),(2,4),(3,4)])
+            }
+            _ => unreachable!(),
         };
+        for v in &mut vertices[..count] { *v = self.dir_to_world(*v); }
+        let vertices = &vertices[..count];
         let supports = |a: Vec3, n: Vec3| vertices.iter().all(|&v| dot(sub(v, a), n) <= 1e-10);
         for &(i, j) in edges {
             let a = vertices[i];
@@ -569,8 +578,8 @@ impl Collider {
         if height == 0. {
             return self.sphere_impact(bottom, dir, radius, limit).map(|(t, n)| (t, n, bottom[1]));
         }
-        if matches!(self.kind, ShapeKind::Wedge | ShapeKind::CornerWedge) && radius > 0. {
-            return self.wedge_impact(bottom, height, dir, radius, limit);
+        if self.kind != ShapeKind::Cylinder && radius > 0. {
+            return self.polytope_impact(bottom, height, dir, radius, limit);
         }
         if self.kind == ShapeKind::Cylinder && radius > 0. {
             if self.rotation[3] == 0. {
@@ -1924,13 +1933,15 @@ mod tests {
     }
 
     #[test]
-    fn rotated_wedge_casts_reach_known_support_points() {
+    fn rotated_polytope_casts_reach_known_support_points() {
         let rot = [0.8, -0.36, -0.48, 0., 0.8, -0.6, 0.6, 0.48, 0.64];
-        for kind in [ShapeKind::Wedge, ShapeKind::CornerWedge] {
+        for kind in [ShapeKind::Block, ShapeKind::Wedge, ShapeKind::CornerWedge] {
             for rotation in [I, rot] {
                 let c = Collider::new(kind, [4., -7., 2.], rotation, [4., 2., 6.], false).unwrap();
                 let mut vertices = vec![[-2.,-1.,-3.], [2.,-1.,-3.], [-2.,-1.,3.], [2.,-1.,3.]];
-                if kind == ShapeKind::Wedge {
+                if kind == ShapeKind::Block {
+                    vertices.extend([[-2.,1.,-3.], [2.,1.,-3.], [-2.,1.,3.], [2.,1.,3.]]);
+                } else if kind == ShapeKind::Wedge {
                     vertices.extend([[-2.,1.,3.], [2.,1.,3.]]);
                 } else {
                     vertices.push([2.,1.,-3.]);
@@ -2036,6 +2047,21 @@ mod tests {
             let (t, n) = cast(3.25, 1.5, 5.51).unwrap();
             assert!((t - 5.5).abs() < 1e-10);
             assert!(length(sub(n, c.dir_to_world([-2./3., 1./3., 2./3.]))) < 1e-10);
+        }
+    }
+
+    #[test]
+    fn body_slides_past_tilted_box_without_snagging_the_end() {
+        for tilt in [-0.6, 0.6] {
+            let rotation = [0.8, -tilt, 0., tilt, 0.8, 0., 0., 0., 1.];
+            let c = Collider::new(ShapeKind::Block, [1., 3., -2.], rotation, [4., 2., 6.], false).unwrap();
+            // The rightmost edge is 2.2 studs from the box center.
+            let cast = |x| c.capsule_impact([x, 2., -11.], 2., [0., 0., 1.], 0.75, 12.);
+            assert!(cast(3.95000001).is_none());
+            assert!(cast(3.95).is_none());
+            let (time, normal, axis) = cast(3.94999999).unwrap();
+            assert!((time - 5.9998775255).abs() < 1e-8 && normal[0] > 0.99999);
+            assert!((axis - 3. - 0.4 * tilt.signum()).abs() < 1e-9);
         }
     }
 

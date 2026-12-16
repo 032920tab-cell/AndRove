@@ -1340,6 +1340,25 @@ mod tests {
     }
 
     #[test]
+    fn fast_mover_grazes_a_tilted_rail_but_stops_on_a_direct_hit() {
+        let rotation = [0.8, -0.6, 0., 0.6, 0.8, 0., 0., 0., 1.];
+        let rail = Collider::new(ShapeKind::Block, [0., 3., 0.], rotation, [0.4, 0.2, 6.], false).unwrap();
+        let world = floor_world(vec![rail]);
+        let mut cmd = input([0.; 3]);
+        cmd.mover_velocity = Some([0., 0., 1200.]);
+        for clearance in [0., 1e-8] {
+            let x = rail.maximum[0] + body_radius(&r15()) + clearance;
+            let mut m = Motion::new([x, 3., -6.], [0.; 3], true);
+            m.step(&world, &r15(), &params(), &cmd, DT, &mut vec![]);
+            assert!((m.position[0] - x).abs() < 1e-9 && m.velocity[0].abs() < 1e-9, "{m:?}");
+            assert!((m.position[2] + 1.).abs() < 1e-9);
+        }
+        let mut m = Motion::new([0., 3., -6.], [0.; 3], true);
+        m.step(&world, &r15(), &params(), &cmd, DT, &mut vec![]);
+        assert!((m.position[2] + 3.75).abs() < 1e-5 && m.velocity[2].abs() < 1e-5, "{m:?}");
+    }
+
+    #[test]
     fn fast_capsule_hits_round_and_tilted_obstacles_between_samples() {
         let c = std::f64::consts::FRAC_1_SQRT_2;
         let tilt = [1., 0., 0., 0., c, -c, 0., c, c];
