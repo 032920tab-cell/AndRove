@@ -9,11 +9,19 @@ const MIN_BODIES: usize = RUN * 6;
 #[derive(Default)]
 pub(super) struct ContactBlocks {
     pub(super) substep: f64,
+    pub(super) walkers: Vec<WalkerCandidate>,
     boxes: Vec<Aabb3>,
     pub(super) shapes: super::compound::Shapes,
     pub(super) summaries: Option<Box<super::summaries::Frame>>,
     #[cfg(test)]
     exhaustive: bool,
+}
+
+pub(super) struct WalkerCandidate {
+    pub rank: usize,
+    pub path: Aabb3,
+    pub dirty: bool,
+    pub next: Option<(usize, super::compound::BodyHit)>,
 }
 
 impl Aabb3 {
@@ -98,6 +106,12 @@ impl ContactBlocks {
     pub(super) fn moved(&mut self, rank: usize, id: usize, body: &SimulatedAssembly) {
         if let Some(block) = self.boxes.get_mut(rank / RUN) {
             block.include(self.shapes.bounds(id, body));
+        }
+    }
+
+    pub(super) fn include_path(&mut self, rank: usize, path: Aabb3) {
+        if let Some(block) = self.boxes.get_mut(rank / RUN) {
+            block.include(path);
         }
     }
 

@@ -2248,6 +2248,31 @@ fn moving_thin_rail_hits_between_torso_samples_at_the_actual_contact_height() {
 }
 
 #[test]
+fn independent_walker_impacts_keep_identical_motion_across_contact_blocks() {
+    run(r#"
+        workspace.Gravity=0
+        local characters={}
+        for i=1,64 do
+            local model=if i==1 then rig else rig:Clone()
+            model.Parent=workspace
+            local body=model.HumanoidRootPart
+            body.CFrame=CFrame.new(0,53,12*i)
+            model.Humanoid:Move(Vector3.zero,false)
+            local panel=block(-4,53,12*i+2,.2,1,6)
+            panel.Anchored=false
+            panel.AssemblyLinearVelocity=v(240,0,0)
+            table.insert(characters,body)
+        end
+        steps(1)
+        local expected=characters[1].AssemblyLinearVelocity.X
+        assert(expected>0)
+        for _,body in characters do
+            assert(math.abs(body.AssemblyLinearVelocity.X-expected)<.001,tostring(body.AssemblyLinearVelocity))
+        end
+    "#);
+}
+
+#[test]
 fn walker_induced_spin_hits_second_character_on_outgoing_arc() {
     for (touch, height) in [(false, 3.2), (true, 3.2), (false, 2.9), (true, 2.9)] {
         run_after(&format!(r#"

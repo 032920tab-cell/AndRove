@@ -5503,13 +5503,27 @@ fn solve_dynamic_collisions(
     // Recast after each hit; leave support and resting pairs to the stack pass.
     let mut resolved_walkers = Vec::new();
     if order.iter().filter(|&&i| assemblies[i].walk.is_some()).take(2).count() == 2 {
+        // Cache one candidate per walker, not every possible pair. A
+        // changed flight can invalidate an old winner or create a new hit.
+        let mut walkers = std::mem::take(&mut blocks.walkers);
+        walkers.clear();
+        for (rank, &r) in order.iter().enumerate() {
+            let rider = &assemblies[r];
+            if rider.walk.is_some() {
+                walkers.push(contact_blocks::WalkerCandidate {
+                    rank, path: spin::walker_bounds(rider, blocks.shapes.bounds(r, rider)),
+                    dirty: true, next: None,
+                });
+            }
+        }
         let mut elapsed = 0.;
         loop {
-            let mut next = None;
-            for (rank, &r) in order.iter().enumerate() {
+            for row in walkers.iter_mut().filter(|row| row.dirty) {
+                row.dirty = false;
+                row.next = None;
+                let r = order[row.rank];
                 let rider = &assemblies[r];
-                if rider.walk.is_none() { continue; }
-                let path = spin::walker_bounds(rider, blocks.shapes.bounds(r, rider));
+                let path = row.path;
                 for (deck_rank, &d) in blocks.nearby_from(order, path, 0) {
                     let deck = &assemblies[d];
                     if deck.humanoid_id.is_some()
@@ -5520,21 +5534,32 @@ fn solve_dynamic_collisions(
                     }
                     let Some(hit) = blocks.shapes.moving_body_hit(rider, deck, d, no_collide) else { continue };
                     if hit.time >= elapsed && hit.time < 1.
-                        && next.as_ref().is_none_or(|(_, _, _, _, old): &(_, _, _, _, compound::BodyHit)| hit.time < old.time) {
-                        next = Some((rank, r, deck_rank, d, hit));
+                        && row.next.is_none_or(|(_, old)| hit.time < old.time) {
+                        row.next = Some((deck_rank, hit));
                     }
                 }
             }
-            let Some((rank, r, deck_rank, d, hit)) = next else { break };
+            let Some((rank, deck_rank, hit)) = walkers.iter()
+                .filter_map(|row| row.next.map(|(deck, hit)| (row.rank, deck, hit)))
+                .min_by(|a, b| a.2.time.total_cmp(&b.2.time)) else { break };
+            let (r, d) = (order[rank], order[deck_rank]);
             let [rider, object] = assemblies.get_disjoint_mut([r,d]).unwrap();
             elapsed = hit.time;
             hit.resolve(rider, object, r, substep_contacts, limits.map(|(c,f)| (ctx,c,f)),
                 blocks.summaries.as_deref_mut(), blocks.substep);
             blocks.shapes.refresh(d, object);
-            blocks.moved(rank, r, rider);
-            blocks.moved(deck_rank, d, object);
+            let changed = spin::walker_bounds(object, blocks.shapes.bounds(d, object));
+            let moved = spin::walker_bounds(rider, blocks.shapes.bounds(r, rider));
+            blocks.include_path(rank, moved);
+            blocks.include_path(deck_rank, changed);
+            for row in &mut walkers {
+                if row.rank == rank { row.path = moved; }
+                row.dirty = row.rank == rank || row.next.is_some_and(|(old, _)| old == deck_rank)
+                    || row.path.overlaps(&changed, 0.);
+            }
             resolved_walkers.push((d,r));
         }
+        blocks.walkers = walkers;
         resolved_walkers.sort_unstable();
     }
     for (rank, &first) in order.iter().enumerate() {
