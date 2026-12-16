@@ -1023,6 +1023,36 @@ mod tests {
     }
 
     #[test]
+    fn split_round_impacts_share_bounce_and_traction() {
+        let identity = rove_client_core::physics::IDENTITY_ROTATION;
+        for order in [-1.,1.] {
+            for (shape,cap,gap) in [(0,false,0.),(2,false,0.),(2,false,0.5),(2,true,0.)] {
+                let sides = [order,-order];
+                let floors = sides.map(|s| OrientedSurface {node_id:format!("belt{s}"),
+                    bounds:OrientedBox::new([(10.+gap)*s,-1.,0.],[10.,1.,10.],identity).unwrap()});
+                let mut loads = Loads {primitive:Some(shape),..Default::default()};
+                for (index,s) in sides.into_iter().enumerate() {
+                    loads.belts.push(Belt {index,center:floors[index].bounds.center,
+                        linear:[0.,0.,s*100.],angular:[0.;3]});
+                }
+                let rotation = if cap { [0.,-1.,0.,1.,0.,0.,0.,0.,1.] } else { identity };
+                let height = if cap {2.} else {1.};
+                let frame = PartFrame {id:1,position:[0.,height+0.05,0.],rotation,
+                    linear:[0.,-24.,0.],angular:[0.;3]};
+                for mixed in [false,true] {
+                    loads.contacts = sides.map(|s| (0.1,if mixed && s>0. {1.} else {0.})).to_vec();
+                    let out = step_traced(&frame,[4.,2.,2.],1./240.,0.,&loads,&floors,&mut |_,_,_| {}).unwrap();
+                    let rebound = if mixed {12.} else {0.};
+                    assert!((out.linear[1]-rebound).abs()<1e-5,"{shape} {cap} {gap} {out:?}");
+                    assert!((out.linear[2]-rebound*0.1).abs()<1e-5,"{shape} {cap} {gap} {out:?}");
+                    if shape==2 { assert!(out.angular[1]<0.,"{out:?}"); }
+                    else if !mixed { assert_eq!(out.angular,[0.;3]); }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn rolling_bodies_share_coplanar_conveyor_contacts_in_both_orders() {
         let rotation = rove_client_core::physics::IDENTITY_ROTATION;
         for order in [-1.,1.] {

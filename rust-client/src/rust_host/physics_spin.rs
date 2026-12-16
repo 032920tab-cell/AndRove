@@ -965,6 +965,73 @@ pub(crate) fn owned_box_flight(
         // other half into the floor, producing repeated zero-time casts.
         // Rebuild the entire footprint at the common time of impact.
         let speed = -dot3(frame.linear,n);
+        if surfaces.len()>1 && speed>0. && (shape==0 || shape==2) {
+            let axle = [pose.rotation[0],pose.rotation[3],pose.rotation[6]];
+            let cap = shape==2 && face.area>0. && len3(cross3(axle,n))<1e-8 && len3(cross3(spin,n))<1e-8;
+            let side = shape==2 && face.length>1e-7 && dot3(axle,n).abs()<1e-8
+                && dot3(cross3(spin,axle),n).abs()<1e-8;
+            if shape==0 || cap || side {
+                let radius = if shape==0 { size[0].min(size[1]).min(size[2])*0.5 } else { size[1].min(size[2])*0.5 };
+                let height = if cap { size[0]*0.5 } else { radius };
+                let foot = sub3(frame.position,scale3(n,height));
+                let mut hits = Vec::new();
+                let mut total = 0.;
+                let (mut lo,mut hi) = (f64::INFINITY,f64::NEG_INFINITY);
+                for i in 0..surfaces.len() {
+                    let Some((p,depth)) = round::member_contact(&pose,&obstacle(i),frame.linear) else { continue };
+                    if depth.abs()>2e-6 || dot3(n,p.normal)<1.-1e-8 { continue; }
+                    let weight = if cap { p.area } else if side { p.length } else { 1. };
+                    if weight<=1e-9 { continue; }
+                    let offset = dot3(sub3(p.point,foot),axle);
+                    lo = lo.min(offset-p.length*0.5);
+                    hi = hi.max(offset+p.length*0.5);
+                    total += weight;
+                    hits.push((i,p,weight));
+                }
+                if hits.len()>1 {
+                    let mut dv = [0.;3];
+                    let mut dw = [0.;3];
+                    let mut twist = OwnedTwist::default();
+                    for &(i,p,weight) in &hits {
+                        let share = weight/total;
+                        let (mu,e) = loads.contacts.get(i).copied().unwrap_or_default();
+                        let normal = speed*(1.+super::contact_restitution(speed,e));
+                        let arm = sub3(p.point,frame.position);
+                        let slip = sub3(add3(frame.linear,cross3(spin,arm)),loads.belt(i,p.point,n));
+                        let tangent = sub3(slip,scale3(n,dot3(slip,n)));
+                        let axial = if side { scale3(axle,dot3(tangent,axle)) } else { [0.;3] };
+                        let offset = dot3(arm,axle);
+                        let response = if cap { 1. } else {
+                            1.+radius*radius/moments[0]+if side { offset*offset/moments[1] } else { 0. }
+                        };
+                        let request = add3(axial,scale3(sub3(tangent,axial),1./response));
+                        let drag = scale3(request,-share*(mu*normal/len3(request).max(1e-12)).min(1.));
+                        dv = add3(dv,add3(scale3(n,normal*share),drag));
+                        let torque = cross3(arm,drag);
+                        if cap {
+                            twist.add(loads,i,n,p.area,mu*normal*share,len3(drag),moments[0]);
+                            dw = add3(dw,scale3(n,dot3(torque,n)/moments[0]));
+                        } else if side {
+                            dw = add3(dw,add3(scale3(axle,dot3(torque,axle)/moments[0]),
+                                scale3(n,dot3(torque,n)/moments[1])));
+                        } else { dw = add3(dw,scale3(torque,1./moments[0])); }
+                    }
+                    let normal = dot3(dv,n);
+                    let shift = scale3(sub3(dv,scale3(n,normal)),-height/normal);
+                    let supported = if cap {
+                        len3(shift)<=radius && hits.iter().any(|p| supports_foot(&obstacle(p.0),add3(foot,shift),2e-6))
+                    } else if side {
+                        (lo-1e-7..=hi+1e-7).contains(&dot3(shift,axle))
+                    } else { true };
+                    if supported {
+                        frame.linear = add3(frame.linear,dv);
+                        let next = add3(spin,dw);
+                        frame.angular = add3(next,scale3(n,twist.correction(dot3(next,n),1.)));
+                        return Ok(elapsed);
+                    }
+                }
+            }
+        }
         if shape==2 && speed>0. {
             let axle = [pose.rotation[0],pose.rotation[3],pose.rotation[6]];
             let cap = face.area>0. && len3(cross3(axle,n))<1e-8 && len3(cross3(spin,n))<1e-8;
