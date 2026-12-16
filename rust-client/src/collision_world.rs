@@ -1511,10 +1511,47 @@ impl CollisionWorld {
         let mut best = None;
         for &i in scratch.iter() {
             let shape = &self.colliders[i as usize];
-            if linear[0] == 0. && linear[2] == 0. && radius > 0. && shape.upright_cylinder() {
-                // Convert the exact rise at contact back to jump time.
-                let Some((rise, normal, _)) = shape.vertical_cylinder_impact(
-                    start, 0., 1., radius, at(limit)[1] - start[1],
+            if radius == 0. && matches!(shape.kind, ShapeKind::Block | ShapeKind::Wedge | ShapeKind::CornerWedge) {
+                // A foot is a point, not a rounded probe. Intersect the
+                // parabola with each walkable face so a simultaneous side
+                // and floor crossing cannot replace the floor normal.
+                let (planes, count) = shape.planes();
+                let planes = &planes[..count];
+                let origin = shape.to_local(start);
+                for (index, &(local, distance)) in planes.iter().enumerate() {
+                    // The bounding box also has planes that touch the
+                    // wedge at only a single edge or vertex.
+                    if matches!((shape.kind, index),
+                        (ShapeKind::Wedge, 2 | 5) | (ShapeKind::CornerWedge, 1 | 2 | 4))
+                    { continue; }
+                    let normal = shape.dir_to_world(local);
+                    if !accept(normal) { continue; }
+                    let gap = dot(local, origin) - distance;
+                    let approach = -dot(linear, normal);
+                    let a = bend * normal[1];
+                    let disc = approach * approach - 4. * a * gap;
+                    if disc <= EPS * EPS { continue; }
+                    let speed = disc.sqrt();
+                    let t = if approach >= 0. {
+                        2. * gap / (approach + speed)
+                    } else if a != 0. {
+                        (approach - speed) / (2. * a)
+                    } else { continue };
+                    if t < 0. || t > limit { continue; }
+                    let position = at(t);
+                    let point = shape.to_local(position);
+                    if planes.iter().any(|&(n, d)| dot(n, point) > d + 1e-10) { continue; }
+                    limit = t;
+                    best = Some((t, RayHit { position, normal, collider: i, distance: length(sub(position, start)) }));
+                }
+                continue;
+            }
+            if linear[0] == 0. && linear[2] == 0. && radius > 0. {
+                // Gravity changes the timing but not the path of a
+                // vertical ascent. Use the same shape cast as a straight
+                // sweep, then invert the rise on the ascending branch.
+                let Some((rise, normal)) = shape.sphere_impact(
+                    start, [0., 1., 0.], radius, (linear[1] + bend * limit) * limit,
                 ) else { continue };
                 let speed = (linear[1] * linear[1] + 4. * bend * rise).max(0.).sqrt();
                 if speed * -normal[1] > EPS && accept(normal) {
@@ -2087,6 +2124,55 @@ mod tests {
         assert_eq!(hit.collider, 2);
         assert!((hit.distance - 2.5).abs() < 1e-7);
         assert!(world.sweep_head([1.51, 0., 0.], [1.51, 10., 0.], 0.5, &mut s).is_none());
+    }
+
+    #[test]
+    fn vertical_jump_does_not_snag_the_side_of_a_ceiling() {
+        for kind in [ShapeKind::Block, ShapeKind::Wedge, ShapeKind::CornerWedge, ShapeKind::Ball, ShapeKind::Cylinder] {
+            let c = Collider::new(kind, [0., 3., 0.], I, [2.; 3], false).unwrap();
+            let world = CollisionWorld::new(vec![c]);
+            let jump = |x| world.jump_head([x, 0., 0.], [0., 8., 0.], -4., 0.75, &mut vec![]);
+            assert!(jump(1.75).is_none(), "{kind:?}");
+            let (t, hit) = jump(1.74999999).unwrap();
+            let (rise, n) = c.sphere_impact([1.74999999, 0., 0.], [0., 1., 0.], 0.75, 4.).unwrap();
+            assert!((8. * t - 4. * t * t - rise).abs() < 1e-9 && length(sub(n, hit.normal)) < 1e-9);
+        }
+    }
+
+    #[test]
+    fn falling_foot_uses_the_real_ramp_slope_even_at_the_peak() {
+        for (kind, x, z, expected) in [
+            (ShapeKind::Wedge, 0., 1., [0., 1., -2.]),
+            (ShapeKind::CornerWedge, 1., -1., [0., 1., 2.]),
+        ] {
+            let ramp = Collider::new(kind, [0.; 3], I, [2., 4., 2.], false).unwrap();
+            let world = CollisionWorld::new(vec![ramp]);
+            let fall = |slope| world.falling_foot([x, 4., z], [0., -3., 0.], -2., slope, &mut vec![]);
+            assert!(fall(0.5).is_none());
+            let (t, hit) = fall(0.4).unwrap();
+            assert!((t - 0.5).abs() < 1e-12);
+            assert!(length(sub(hit.normal, normalize(expected))) < 1e-10);
+        }
+    }
+
+    #[test]
+    fn diagonal_fall_at_a_platform_corner_uses_the_floor_normal() {
+        let c = Collider::new(ShapeKind::Block, [0.; 3], I, [2.; 3], false).unwrap();
+        let world = CollisionWorld::new(vec![c]);
+        // At t=0.5 the foot enters the top and side planes together.
+        let (t, hit) = world.falling_foot([3., 3., 0.], [-4., -3., 0.], -2., 0.8, &mut vec![]).unwrap();
+        assert!((t - 0.5).abs() < 1e-12 && hit.normal == [0., 1., 0.]);
+    }
+
+    #[test]
+    fn falling_point_just_outside_a_ledge_does_not_land_on_its_corner() {
+        let c = Collider::new(ShapeKind::Block, [0.; 3], I, [2.; 3], false).unwrap();
+        let world = CollisionWorld::new(vec![c]);
+        // The falling point crosses y=1 at t=0.5, moving away from the edge.
+        let fall = |x| world.falling_foot([x, 3., 0.], [1., -3., 0.], -2., 0.5, &mut vec![]);
+        assert!(fall(0.50000001).is_none());
+        let (t, hit) = fall(0.49999999).unwrap();
+        assert!((t - 0.5).abs() < 1e-12 && hit.normal == [0., 1., 0.]);
     }
 
     #[test]
