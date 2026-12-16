@@ -5940,11 +5940,36 @@ fn game_settings_false(_l: &Lua, _c: &WorldRef, _i: &str, _a: MultiValue) -> mlu
 /// Roblox (checked on a server): false for an onboarding this client never finished
 /// (a desktop client has not done the touch "DynamicThumbstick" one); the id is
 /// required ("Argument 1 missing or nil").
-fn game_settings_onboarding(_l: &Lua, _c: &WorldRef, _i: &str, args: MultiValue) -> mlua::Result<MultiValue> {
+fn onboarding(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue, update: Option<bool>) -> mlua::Result<MultiValue> {
+    user_game_settings(ctx, id)?;
     if matches!(args.front(), None | Some(Value::Nil)) {
         return Err(mlua::Error::RuntimeError("Argument 1 missing or nil".into()));
     }
-    Ok(MultiValue::from_vec(vec![Value::Boolean(false)]))
+    if !matches!(args.front(), Some(Value::String(s)) if s.as_bytes().as_ref() == b"DynamicThumbstick") {
+        return Err(mlua::Error::runtime("Invalid onboarding ID"));
+    }
+    // A script's local UserId override must never select a preference owner.
+    let user = {
+        let w = ctx.borrow();
+        live_local_player(&w)
+            .and_then(|p| world::stored_parts(&w, p, "UserId").1)
+            .and_then(|v| v.as_i64())
+            .filter(|id| (1..=9_007_199_254_740_991).contains(id))
+            .unwrap_or(0)
+    };
+    let local = world::stored_property(ctx, id, "OnboardingsCompleted");
+    let known = local.as_ref().and_then(Json::as_str).map(|s| s=="DynamicThumbstick");
+    if let Some(done) = update {
+        if known != Some(done) {
+            let value = if done { "DynamicThumbstick" } else { "" };
+            world::set_engine_property(ctx, id, "OnboardingsCompleted", json!(value), None)?;
+            super::client_data::thumbstick_preference(lua, user, Some(done));
+            world::emit_property_changed(lua, ctx, id, "OnboardingsCompleted")?;
+        }
+        return Ok(MultiValue::new());
+    }
+    let done = known.unwrap_or_else(|| super::client_data::thumbstick_preference(lua, user, None));
+    Ok(MultiValue::from_vec(vec![Value::Boolean(done)]))
 }
 fn game_settings_fullscreen(_l: &Lua, _c: &WorldRef, _i: &str, _a: MultiValue) -> mlua::Result<MultiValue> {
     Ok(MultiValue::from_vec(vec![Value::Boolean(false)]))
@@ -9831,14 +9856,17 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
     for (name, method) in [
         ("GetCameraYInvertValue", game_settings_int as world::Method),
         ("GetDefaultFramerateCap", game_settings_cap),
-        ("GetOnboardingCompleted", game_settings_onboarding),
+        ("GetOnboardingCompleted", |l,c,i,a| onboarding(l,c,i,a,None)),
         ("GetTutorialState", game_settings_true),
         ("InFullScreen", game_settings_fullscreen),
         ("InStudioMode", game_settings_false),
-        ("ResetOnboardingCompleted", game_settings_noop),
+        ("ResetOnboardingCompleted", |l,c,i,a| {
+            super::reflection::check_method_capability(l, "UserGameSettings", "ResetOnboardingCompleted")?;
+            onboarding(l,c,i,a,Some(false))
+        }),
         ("SetCameraYInvertVisible", game_settings_noop),
         ("SetGamepadCameraSensitivityVisible", game_settings_noop),
-        ("SetOnboardingCompleted", game_settings_noop),
+        ("SetOnboardingCompleted", |l,c,i,a| onboarding(l,c,i,a,Some(true))),
         ("SetTutorialState", game_settings_noop),
     ] {
         world::register_method(ctx, "UserGameSettings", name, method);

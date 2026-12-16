@@ -268,6 +268,11 @@ fn notify_subscriptions(lua: &Lua, world: &world::WorldRef, changes: Vec<(String
 }
 
 pub trait Provider: 'static {
+    /// Optional account-scoped DynamicThumbstick tutorial preference.
+    /// Use only local storage, and ignore users other than the host's owner.
+    fn thumbstick_completed(&self, _user: i64) -> bool { false }
+    fn set_thumbstick_completed(&self, _user: i64, _completed: bool) {}
+
     /// `subscription` maps decimal user ID and subscription ID to
     /// {IsSubscribed, IsRenewing} (also camelCase). Null owner or plan
     /// records mask provider data. Patches with two confirmed states
@@ -480,6 +485,17 @@ pub trait Provider: 'static {
     fn lookup(&self, query: Query<'_>) -> Option<Value>;
 }
 struct Installed(Box<dyn Provider>);
+
+pub(super) fn thumbstick_preference(lua: &Lua, user: i64, update: Option<bool>) -> bool {
+    if user <= 0 { return false; }
+    let Some(host) = lua.app_data_ref::<Installed>() else { return false };
+    if let Some(completed) = update {
+        host.0.set_thumbstick_completed(user, completed);
+        completed
+    } else {
+        host.0.thumbstick_completed(user)
+    }
+}
 
 pub(super) fn installed(lua: &Lua) -> bool {
     lua.app_data_ref::<Installed>().is_some()

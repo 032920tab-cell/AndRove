@@ -97,6 +97,43 @@ impl headless_luau::rust_host::client_data::Provider for LocalCatalog {
 }
 
 #[test]
+fn onboarding_round_trips_through_account_scoped_preferences() {
+    use headless_luau::rust_host::client_data::{Provider, Query};
+    use std::{cell::RefCell, rc::Rc};
+    #[derive(Clone, Default)]
+    struct Settings(Rc<RefCell<Vec<(i64,bool)>>>);
+    impl Provider for Settings {
+        fn lookup(&self, _: Query<'_>) -> Option<Value> { None }
+        fn thumbstick_completed(&self, user: i64) -> bool {
+            self.0.borrow().iter().rev().find(|r| r.0==user).is_some_and(|r| r.1)
+        }
+        fn set_thumbstick_completed(&self, user: i64, done: bool) {
+            self.0.borrow_mut().push((user,done));
+        }
+    }
+    let settings = Settings::default();
+    let open = |user| {
+        let mut initial = snapshot();
+        initial["nodes"][3]["properties"]["UserId"] = json!(user);
+        let mut vm = Runtime::new(initial,32).unwrap();
+        vm.set_client_data_provider(Some(Box::new(settings.clone()))).unwrap();
+        vm
+    };
+    let read = r#"return UserSettings().GameSettings:GetOnboardingCompleted("DynamicThumbstick")"#;
+    let mut first = open(4);
+    assert_eq!(run(&mut first,read),json!([false]));
+    run(&mut first,r#"
+        local gs=UserSettings().GameSettings
+        gs:SetOnboardingCompleted("DynamicThumbstick")
+        gs:SetOnboardingCompleted("DynamicThumbstick")
+    "#);
+    drop(first);
+    assert_eq!(*settings.0.borrow(), vec![(4,true)]);
+    assert_eq!(run(&mut open(4),read),json!([true]));
+    assert_eq!(run(&mut open(5),read),json!([false]));
+}
+
+#[test]
 fn keyed_subscription_providers_notify_previously_read_plans() {
     use headless_luau::rust_host::client_data::{Provider, Query};
     struct Keyed(bool);
