@@ -229,7 +229,7 @@ impl<'a> Alias<'a> {
 // Compare the components visible to Luau, not encoding metadata or
 // intermediate double precision. Leave ordinary numeric properties alone.
 pub(super) fn property_equal(key: &str, left: &Json, right: &Json) -> bool {
-    if matches!(key, "CFrame" | "Transform" | "C0" | "C1" | "WorldPivot" | "CoordinateFrame" | "PivotOffset")
+    if matches!(key, "CFrame" | "Transform" | "C0" | "C1" | "WorldPivot" | "CoordinateFrame" | "PivotOffset" | "Value")
         && left.get("$cframe").is_some() && right.get("$cframe").is_some()
     {
         if let (Ok(a), Ok(b)) = (
@@ -239,7 +239,7 @@ pub(super) fn property_equal(key: &str, left: &Json, right: &Json) -> bool {
             return a.to_f32() == b.to_f32();
         }
     }
-    if matches!(key, "Position" | "Orientation" | "Rotation") {
+    if matches!(key, "Position" | "Orientation" | "Rotation" | "Value") {
         if let (Some(a), Some(b)) = (
             left.get("$vector3").and_then(Json::as_array),
             right.get("$vector3").and_then(Json::as_array),
@@ -672,6 +672,34 @@ mod tests {
         assert!(aliases.0[&0][0].value.is_none());
         // Only the wire-alias planning path expands its record.
         assert_eq!(ctx.borrow().nodes.materialized_count(), before + 1);
+    }
+
+    #[test]
+    fn value_receipts_suppress_equivalent_poses_but_preserve_numeric_precision() {
+        let ctx = Rc::new(RefCell::new(World::from_snapshot(&json!({
+            "version":1,"sequence":0,"nodes":[
+                {"id":"v","class_name":"Vector3Value","name":"V","properties":{}},
+                {"id":"c","class_name":"CFrameValue","name":"C","properties":{}},
+                {"id":"n","class_name":"NumberValue","name":"N","properties":{}}
+            ]
+        }), None).unwrap()));
+        let update = |sequence: u64, id: &str, value: Json| json!({
+            "kind":"set","sequence":sequence,"id":id,"property":"Value","value":value
+        });
+        let actions = [
+            update(1, "v", json!({"$vector3":[8.00000001,0,0]})),
+            update(2, "c", json!({"$cframe":{"position":[8,0,0],"rotation_id":2}})),
+            update(3, "n", json!(8.00000001)),
+            update(4, "v", json!({"$vector3":[8,0,0]})),
+            update(5, "c", json!({"$cframe":{"position":[8,0,0],"rotation":[1,0,0,0,1,0,0,0,1]}})),
+            update(6, "n", json!(8)),
+            update(7, "v", json!({"$vector3":[8.000001,0,0]})),
+            update(8, "c", json!({"$cframe":{"position":[8,0,0],"rotation_id":3}})),
+        ];
+        let receipt = prepare(&Lua::new(), &ctx, &actions, Some(0));
+        for i in 0..actions.len() {
+            assert_eq!(receipt.0.contains_key(&i), !matches!(i, 3 | 4), "{}", actions[i]);
+        }
     }
 
     #[test]

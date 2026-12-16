@@ -656,6 +656,47 @@ fn tool_lifecycle_signals_local_mouse_cas_and_grip_basis_sync() {
 }
 
 #[test]
+fn value_objects_notify_only_for_luau_visible_changes() {
+    let (lua, ctx) = runtime();
+    lua.load(r#"
+        cf = Instance.new("CFrameValue", workspace)
+        vec = Instance.new("Vector3Value", workspace)
+        num = Instance.new("NumberValue", workspace)
+    "#).exec().unwrap();
+    for (class, raw) in [
+        ("CFrameValue", json!({"$cframe":{"position":[8,0,0],"rotation_id":2}})),
+        ("Vector3Value", json!({"$vector3":[8.00000001,0,0]})),
+        ("NumberValue", json!(8.00000001)),
+    ] {
+        let id = ctx.borrow().first_child_of_class("ws", class).unwrap();
+        world::set_engine_property(&ctx, &id, "Value", raw, None).unwrap();
+    }
+    lua.load(r#"
+        changes, props = {}, {}
+        for _, obj in {cf, vec, num} do
+            local key = obj.ClassName
+            changes[key], props[key] = {}, 0
+            obj.Changed:Connect(function(v) table.insert(changes[key], v) end)
+            obj:GetPropertyChangedSignal("Value"):Connect(function() props[key]+=1 end)
+        end
+        cf.Value = CFrame.new(8,0,0)
+        vec.Value = Vector3.new(8,0,0)
+        num.Value = 8
+        cf.Value = CFrame.new(9,0,0)
+        vec.Value = Vector3.new(9,0,0)
+    "#).exec().unwrap();
+    let sched = lua.app_data_ref::<super::super::scheduler::SchedulerRef>().unwrap().clone();
+    let report = super::super::scheduler::step(&lua, &sched, std::time::Instant::now(), std::time::Duration::from_secs(1));
+    assert!(report.errors.is_empty(), "{report:?}");
+    lua.load(r#"
+        for key, expected in {CFrameValue=CFrame.new(9,0,0), Vector3Value=Vector3.new(9,0,0), NumberValue=8} do
+            assert(#changes[key] == 1 and props[key] == 1, key..":"..#changes[key]..":"..props[key])
+            assert(changes[key][1] == expected, key)
+        end
+    "#).exec().unwrap();
+}
+
+#[test]
 fn attachment_signals_compare_visible_frames_not_storage() {
     let (lua, ctx) = runtime();
     lua.load(r#"

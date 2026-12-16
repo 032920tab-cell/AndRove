@@ -6335,7 +6335,7 @@ fn set_property_value_watched(
     }
     let changed = !old_value
         .as_ref()
-        .is_some_and(|old| attribute_value_eq(old, &value));
+        .is_some_and(|old| super::property_events::property_equal(key, old, &value));
     if key == "CurrentCamera" {
         super::camera::refresh(lua, ctx)?;
     }
