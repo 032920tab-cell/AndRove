@@ -24,21 +24,23 @@ use super::super::{geometry::{self, FixedGeometry, PosedPrimitive}, joint_graph,
 use super::local_physics;
 use mlua::{Lua, MultiValue};
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 /// Above this threshold, cull direct listeners with cached world bounds.
 const MAX_LISTENERS: usize = 2_048;
-/// Contact pairs kept at once.
-const MAX_PAIRS: usize = 1_024;
 /// Script-moved owned parts remembered at once (the oldest is forgotten first).
 const MAX_OWNED_MOVERS: usize = 256;
 /// Faces that meet count as touching, as Roblox's contact tolerance does.
 const CONTACT_MARGIN: f64 = 1.0e-3;
 
-/// The (listener part, character part) pairs touching after the last frame.
+// A busy limb can be in thousands of pairs. Share its ID across them
+// rather than evicting still-active contacts and inventing TouchEnded.
+type ContactPairs = BTreeSet<(Arc<str>, Arc<str>)>;
+
 #[derive(Default)]
 struct ActiveContacts {
     world: u64,
-    pairs: BTreeSet<(String, String)>,
+    pairs: ContactPairs,
 }
 
 #[derive(Clone, Copy)]
@@ -185,7 +187,7 @@ fn in_workspace(ctx: &world::WorldRef, id: &str, workspace: &str) -> bool {
     false
 }
 
-fn store(lua: &Lua, world: u64, pairs: BTreeSet<(String, String)>) {
+fn store(lua: &Lua, world: u64, pairs: ContactPairs) {
     lua.set_app_data(ActiveContacts { world, pairs });
 }
 
@@ -275,33 +277,29 @@ pub(super) fn step(lua: &Lua, ctx: &world::WorldRef) -> mlua::Result<()> {
 }
 
 // A single-endpoint query needs only the other IDs, not a second copy
-// of every pair or a slot in the bounded frame-to-frame event history.
+// of every pair or a slot in the frame-to-frame event history.
 enum Contacts<'a> {
-    Events(&'a mut BTreeSet<(String,String)>),
+    Events(&'a mut ContactPairs),
     Poll(&'a str, &'a mut Vec<String>),
 }
 
 impl Contacts<'_> {
-    fn full(&self) -> bool {
-        matches!(self, Self::Events(pairs) if pairs.len() >= MAX_PAIRS)
-    }
-
-    fn record(&mut self, a: &str, b: &str) {
+    fn record(&mut self, ctx: &world::WorldRef, a: &str, b: &Arc<str>) {
         match self {
             Self::Events(pairs) => {
-                let (left,right) = if a < b { (a,b) } else { (b,a) };
-                pairs.insert((left.to_owned(),right.to_owned()));
+                let Some(other) = ctx.borrow().nodes.shared_id(a) else { return };
+                pairs.insert(if a < b.as_ref() { (other,b.clone()) } else { (b.clone(),other) });
             }
             Self::Poll(id,ids) => {
-                if a == *id { ids.push(b.to_owned()); }
-                else if b == *id { ids.push(a.to_owned()); }
+                if a == *id { ids.push(b.to_string()); }
+                else if b.as_ref() == *id { ids.push(a.to_owned()); }
             }
         }
     }
 }
 
 fn sample(lua: &Lua, ctx: &world::WorldRef, listeners: &BTreeSet<&str>)
-    -> Option<BTreeSet<(String, String)>> {
+    -> Option<ContactPairs> {
     let mut pairs = BTreeSet::new();
     sample_into(lua,ctx,listeners,Contacts::Events(&mut pairs))?;
     Some(pairs)
@@ -317,18 +315,18 @@ fn sample_into(lua: &Lua, ctx: &world::WorldRef, listeners: &BTreeSet<&str>,
         return None;
     }
     let workspace = ctx.borrow().services.get("Workspace").cloned()?;
-    let mut parts: Vec<(String, Box3, Option<ContactShape>)> = character
+    let mut parts: Vec<(Arc<str>, Box3, Option<ContactShape>)> = character
         .as_deref()
         .map(|character| world::descendants(ctx, character))
         .unwrap_or_default()
         .into_iter()
         .filter(|id| can_touch(ctx, id) && in_workspace(ctx, id, &workspace))
-        .filter_map(|id| Box3::of(ctx, &id).map(|shape| (id, shape, None)))
+        .filter_map(|id| Box3::of(ctx, &id).map(|shape| (id.into(), shape, None)))
         .collect();
     let character_count = parts.len();
     for id in owned_movers(lua, ctx, &workspace, character.as_deref(), prune) {
         if let Some(shape) = Box3::of(ctx, &id) {
-            parts.push((id, shape, None));
+            parts.push((id.into(), shape, None));
         }
     }
     if !parts.is_empty() {
@@ -345,7 +343,7 @@ fn sample_into(lua: &Lua, ctx: &world::WorldRef, listeners: &BTreeSet<&str>,
         // CanQuery and CanCollide are independent of touch eligibility.
         let mut watched = Vec::new();
         for (index,(id, shape, _)) in parts.iter().enumerate() {
-            if listeners.contains(id.as_str()) { watched.push((index,*shape)); }
+            if listeners.contains(id.as_ref()) { watched.push((index,*shape)); }
         }
         let region = (!watched.is_empty()).then(|| {
             let low = std::array::from_fn(|i| watched.iter().map(|(_,s)| s.center[i]-s.extents[i])
@@ -415,16 +413,14 @@ fn sample_into(lua: &Lua, ctx: &world::WorldRef, listeners: &BTreeSet<&str>,
         let direct = listeners.iter().copied().take_while(|_| candidates.is_none())
             .chain(candidates.iter().flatten().copied()).map(|id| (std::borrow::Cow::Borrowed(id),false));
         for (candidate, passive) in direct.chain(nearby) {
-            if current.full() { break; }
             let listener = candidate.as_ref();
             if ctx.borrow().nodes.class_name(listener) == Some("Terrain") {
                 if !in_workspace(ctx,listener,&workspace)
                     || local_physics::read_bool(ctx,listener,"CanTouch") == Some(false) { continue; }
                 for (id, bounds, cached) in &mut parts {
-                    if current.full() { break; }
-                    if passive && !listeners.contains(id.as_str()) { continue; }
+                    if passive && !listeners.contains(id.as_ref()) { continue; }
                     if !excluded(id,listener) && on_terrain(ctx,listener,id,bounds,cached) {
-                        current.record(listener,id);
+                        current.record(ctx,listener,id);
                     }
                 }
                 continue;
@@ -440,16 +436,15 @@ fn sample_into(lua: &Lua, ctx: &world::WorldRef, listeners: &BTreeSet<&str>,
                 continue;
             }
             let mut detail = None;
-            let own_limb = parts[..character_count].iter().any(|(id,_,_)| id == listener);
+            let own_limb = parts[..character_count].iter().any(|(id,_,_)| id.as_ref() == listener);
             let count = if passive { watched.len() } else { parts.len() };
             for i in 0..count {
                 let index = if passive { watched[i].0 } else { i };
                 let (id, part_shape, cached) = &mut parts[index];
                 let part = &*id;
-                if part == listener || (own_limb && index < character_count) {
+                if part.as_ref() == listener || (own_limb && index < character_count) {
                     continue;
                 }
-                if current.full() { break; }
                 if shape.overlaps(part_shape) {
                     if excluded(listener, part) || joined(part, listener) { continue; }
                     let source = cached.get_or_insert_with(|| ContactShape::load(ctx, part));
@@ -457,7 +452,7 @@ fn sample_into(lua: &Lua, ctx: &world::WorldRef, listeners: &BTreeSet<&str>,
                     if !target.touches(&shape, source, part_shape) { continue; }
                     // Either order names the same contact (two listening
                     // movers find it twice); fire_pair fires both sides.
-                    current.record(listener,part);
+                    current.record(ctx,listener,part);
                 }
             }
         }

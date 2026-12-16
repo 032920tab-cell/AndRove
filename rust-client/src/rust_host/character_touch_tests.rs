@@ -329,8 +329,35 @@ fn polling_contacts_needs_no_connections_and_does_not_consume_events() {
 }
 
 #[test]
-fn character_poll_returns_all_contacts_beyond_event_budget() {
-    let count = MAX_PAIRS + 37;
+fn active_character_contacts_survive_an_earlier_listener_entering() {
+    let mut extra: Vec<_> = (0..1024).map(|i|
+        part(&format!("zone{i}"),"Zone","ws",true,[0.5;3],[0.,4.5,0.])).collect();
+    extra.push(part("early","Early","ws",true,[0.5;3],[0.,44.,0.]));
+    let (lua,ctx,sched) = setup_with(true,extra);
+    lua.load(r#"
+        starts, stops = 0, 0
+        local head = workspace.Tester.Head
+        head.Touched:Connect(function() starts += 1 end)
+        head.TouchEnded:Connect(function() stops += 1 end)
+        workspace.Early.Touched:Connect(function() end)
+    "#).exec().unwrap();
+    let check = |began,ended| {
+        step(&lua,&ctx).unwrap();
+        let result = scheduler::step(&lua,&sched,Instant::now(),Duration::from_secs(2));
+        assert!(result.errors.is_empty());
+        assert_eq!(eval::<(usize,usize)>(&lua,"return starts, stops"),(began,ended));
+    };
+    check(1024,0);
+    lua.load("workspace.Early.Position = workspace.Tester.Head.Position").exec().unwrap();
+    check(1025,0);
+    check(1025,0);
+    lua.load("workspace.Early.CanTouch = false").exec().unwrap();
+    check(1025,1);
+}
+
+#[test]
+fn character_poll_returns_all_contacts_without_changing_history() {
+    let count = 1061;
     let extra = (0..count).map(|i|
         part(&format!("zone{i}"),"Zone","ws",true,[0.5;3],[0.,4.5,0.])).collect();
     let (lua,ctx,_sched) = setup_with(true,extra);
@@ -348,7 +375,10 @@ fn character_poll_returns_all_contacts_beyond_event_budget() {
         assert(#head:GetTouchingParts() == expected-1)
     "#).exec().unwrap();
     assert!(lua.app_data_ref::<ActiveContacts>().is_none());
-    assert_eq!(sample(&lua,&ctx,&BTreeSet::from(["head"])).unwrap().len(),MAX_PAIRS);
+    let pairs = sample(&lua,&ctx,&BTreeSet::from(["head"])).unwrap();
+    assert_eq!(pairs.len(),count-1);
+    let head = &pairs.first().unwrap().0;
+    assert!(pairs.iter().all(|(id,_)| Arc::ptr_eq(id,head)));
 }
 
 #[test]
@@ -403,7 +433,7 @@ fn distant_listeners_do_not_starve_nearby_character_contacts() {
     ids.push("zznear".to_owned());
     let listeners = ids.iter().map(String::as_str).collect();
     let pairs = sample(&lua,&ctx,&listeners).unwrap();
-    assert_eq!(pairs,BTreeSet::from([("head".to_owned(),"zznear".to_owned())]));
+    assert_eq!(pairs,BTreeSet::from([("head".into(),"zznear".into())]));
     lua.load(r#"
         workspace.Near.Position=Vector3.one*500
         workspace.Far.CanQuery=false
@@ -413,7 +443,7 @@ fn distant_listeners_do_not_starve_nearby_character_contacts() {
     assert_eq!(pairs.len(),1);
     let (sensor,limb) = pairs.first().unwrap();
     assert!(sensor.starts_with("away"));
-    assert_eq!(limb,"head");
+    assert_eq!(limb.as_ref(),"head");
 }
 
 #[test]
