@@ -688,6 +688,11 @@ impl Motion {
                 }
             }
         }
+        // A fast body can cross the center of a thin wall in one step.
+        // Ordinary strides stay on the inexpensive penetration path.
+        if (p[0] - self.position[0]).powi(2) + (p[2] - self.position[2]).powi(2) >= radius * radius {
+            sweep_body_sides(world, self.position, &mut p, &mut v, dims, scratch, &mut touch);
+        }
         let (resolved, landed_on_body, steep) = resolve_body(world, p, &mut v, dims, params, grounded, scratch, touch);
         p = resolved;
         self.sliding = steep && !grounded && !landed_on_body && climb.is_none();
@@ -819,6 +824,61 @@ pub(crate) fn body_spheres(p: Vec3, dims: &Dimensions) -> ([f64; 8], usize, f64)
         *y = if count == 1 { bottom } else { bottom + (top - bottom) * i as f64 / (count - 1) as f64 };
     }
     (ys, count, r)
+}
+
+/// Clip only lateral motion. Floor probes and the head sweep own vertical
+/// motion. Recast the remaining tangent so the next wall can stop a slide.
+fn sweep_body_sides(
+    world: &CollisionWorld, mut start: Vec3, end: &mut Vec3, velocity: &mut Vec3,
+    dims: &Dimensions, scratch: &mut Vec<u32>, touch: &mut impl FnMut(u32, Option<BodyContact>),
+) {
+    let mut elapsed = 0.;
+    for _ in 0..4 {
+        let delta: Vec3 = std::array::from_fn(|i| end[i] - start[i]);
+        let horizontal = delta[0] * delta[0] + delta[2] * delta[2];
+        if horizontal < 1e-16 { return; }
+        let length = (horizontal + delta[1] * delta[1]).sqrt();
+        let dir = delta.map(|d| d / length);
+        let (ys, count, radius) = body_spheres(start, dims);
+        let mut lo = std::array::from_fn(|i| start[i].min(end[i]) - radius);
+        let mut hi = std::array::from_fn(|i| start[i].max(end[i]) + radius);
+        lo[1] = ys[0] + delta[1].min(0.) - radius;
+        hi[1] = ys[count - 1] + delta[1].max(0.) + radius;
+        world.query(lo, hi, scratch);
+        let mut limit = length;
+        let mut best = None;
+        for &id in scratch.iter() {
+            let shape = world.collider(id);
+            for &y in &ys[..count] {
+                let center = [start[0], y, start[2]];
+                if let Some((t, n)) = shape.sphere_impact(center, dir, radius, limit) {
+                    if n[1].abs() < 0.3 && dir[0] * n[0] + dir[2] * n[2] < -1e-9 {
+                        limit = t;
+                        best = Some((id, center, n));
+                    }
+                }
+            }
+        }
+        let Some((id, center, normal)) = best else { return };
+        elapsed += (1. - elapsed) * limit / length;
+        start = std::array::from_fn(|i| start[i] + dir[i] * limit);
+        touch(id, Some(BodyContact {
+            point: std::array::from_fn(|i| center[i] + dir[i] * limit - radius * normal[i]),
+            normal, position: start, velocity: *velocity, fraction: elapsed,
+        }));
+        let h = normal[0].hypot(normal[2]);
+        let n = [normal[0] / h, 0., normal[2] / h];
+        let remaining = (end[0] - start[0]) * n[0] + (end[2] - start[2]) * n[2];
+        let into = (velocity[0] * n[0] + velocity[2] * n[2]).min(0.);
+        for i in [0, 2] {
+            start[i] += n[i] * 1e-6;
+            end[i] += n[i] * (1e-6 - remaining);
+            velocity[i] -= n[i] * into;
+        }
+    }
+    // Do not advance through untested geometry after exhausting the clip budget.
+    end[0] = start[0];
+    end[2] = start[2];
 }
 
 /// Push the body out of the world; removes velocity into each contact.
@@ -982,6 +1042,33 @@ mod tests {
             states.extend(m.take_transitions());
         }
         states
+    }
+
+    #[test]
+    fn fast_mover_slides_along_thin_walls_and_stops_in_a_corner() {
+        let wall = block([2.05, 4., 0.], [0.1, 8., 20.]);
+        let mut cmd = input([0.; 3]);
+        cmd.mover_velocity = Some([1200., 0., 960.]);
+        for corner in [false, true] {
+            let mut obstacles = vec![wall.clone()];
+            if corner {
+                obstacles.push(block([0., 4., 3.05], [20., 8., 0.1]));
+            }
+            let world = floor_world(obstacles);
+            let mut m = Motion::new([0., 3., 0.], [0.; 3], true);
+            let mut hits = Vec::new();
+            m.step_with_contacts(&world, &r15(), &params(), &cmd, DT, &mut vec![], false, false,
+                |_| ([0.; 3], 0., [0.; 2]), |id, hit| {
+                    if let Some(hit) = hit { hits.push((id, hit.fraction)); }
+                });
+            assert!((m.position[0] - 1.25).abs() < 1e-5, "{m:?}");
+            assert!((m.position[2] - if corner { 2.25 } else { 4. }).abs() < 1e-5);
+            assert_eq!(m.velocity, [0., 0., if corner { 0. } else { 960. }]);
+            assert!(hits.iter().any(|&(i, t)| i == 1 && (t - 0.25).abs() < 1e-6), "{hits:?}");
+            if corner {
+                assert!(hits.iter().any(|&(i, t)| i == 2 && (t - 0.5625).abs() < 1e-6), "{hits:?}");
+            }
+        }
     }
 
     #[test]
