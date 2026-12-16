@@ -656,6 +656,36 @@ fn tool_lifecycle_signals_local_mouse_cas_and_grip_basis_sync() {
 }
 
 #[test]
+fn attachment_constraints_follow_edits_and_keep_world_order() {
+    let (lua, _world) = runtime();
+    lua.load(r#"
+        local a = Instance.new("Attachment", workspace)
+        local b = Instance.new("Bone", workspace)
+        assert(#a:GetConstraints() == 0)
+        local first = Instance.new("RopeConstraint", workspace)
+        local second = Instance.new("RigidConstraint", workspace)
+        first.Attachment0, first.Attachment1 = a, a
+        second.Attachment1 = a
+        first.Enabled = false
+        local list = a:GetConstraints()
+        assert(#list == 2 and list[1] == first and list[2] == second)
+        list[1] = nil
+        assert(a:GetConstraints()[1] == first)
+        first.Attachment0 = b
+        assert(#a:GetConstraints() == 2 and b:GetConstraints()[1] == first)
+        first.Attachment1 = nil
+        assert(#a:GetConstraints() == 1 and a:GetConstraints()[1] == second)
+        local force = Instance.new("VectorForce")
+        force.Attachment0 = b
+        assert(b:GetConstraints()[2] == force)
+        first:Destroy()
+        assert(#b:GetConstraints() == 1 and b:GetConstraints()[1] == force)
+        second:Destroy()
+        assert(#a:GetConstraints() == 0)
+    "#).exec().unwrap();
+}
+
+#[test]
 fn accessory_weld_follows_deep_attachment_chains_on_both_sides() {
     let (lua, _world) = runtime();
     lua.load(r#"

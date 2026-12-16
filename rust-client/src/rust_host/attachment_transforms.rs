@@ -628,37 +628,115 @@ pub(crate) fn replay_attachment_pose(
     set_json(lua, root, id, key, input)?;
     Ok(true)
 }
+// Built only for VMs that ask for GetConstraints. Keep shared IDs in
+// receipt order, not Lua handles, so removed instances can be collected.
+#[derive(Default)]
+struct ConstraintIndex {
+    cursor: Option<world::SyncCursor>,
+    order_epoch: u64,
+    scanned: usize,
+    by_socket: std::collections::HashMap<String, Vec<std::sync::Arc<str>>>,
+    // If an endpoint is missing, only its known partner can safely query.
+    partial: PartialRefs,
+    #[cfg(test)]
+    inspected: usize,
+}
+
+#[derive(Default)]
+enum PartialRefs {
+    #[default]
+    Complete,
+    Known(String),
+    Unavailable,
+}
+
+impl ConstraintIndex {
+    fn lookup(&mut self, w: &world::World, id: &str) -> mlua::Result<Vec<std::sync::Arc<str>>> {
+        let is_constraint = |node: &str| w.nodes.class_name(node)
+            .is_some_and(|class| world::class_is_a_pub(class, "Constraint"));
+        let mut dirty = false;
+        let valid = self.order_epoch == w.order_epoch && self.scanned <= w.order_len()
+            && self.cursor.is_some_and(|cursor| w.nodes.general_changes_since(cursor, |node| {
+                dirty |= !w.nodes.contains_key(node) || is_constraint(node);
+            }));
+        if !valid || dirty {
+            self.scanned = 0;
+            self.by_socket = Default::default();
+            self.partial = PartialRefs::Complete;
+        }
+        for candidate in w.header_order_shared_from(self.scanned) {
+            #[cfg(test)]
+            { self.inspected += 1; }
+            if !is_constraint(candidate) || !w.nodes.is_live(candidate) {
+                continue;
+            }
+            let refs = ["Attachment0", "Attachment1"].map(|key|
+                world::get_property_from_world(w, candidate, key)
+                    .map(|v| v.get("$ref").and_then(Json::as_str).map(str::to_owned)));
+            let [a, b] = refs;
+            if a.is_err() || b.is_err() {
+                let known = a.as_ref().ok().or_else(|| b.as_ref().ok()).and_then(Option::as_ref);
+                match (&self.partial, known) {
+                    (PartialRefs::Complete, Some(k)) => self.partial = PartialRefs::Known(k.clone()),
+                    (PartialRefs::Known(prior), Some(k)) if prior == k => {}
+                    _ => self.partial = PartialRefs::Unavailable,
+                }
+            }
+            let (a, b) = (a.ok().flatten(), b.ok().flatten());
+            if b != a {
+                if let Some(b) = b {
+                    self.by_socket.entry(b).or_default().push(candidate.clone());
+                }
+            }
+            if let Some(a) = a {
+                self.by_socket.entry(a).or_default().push(candidate.clone());
+            }
+        }
+        self.cursor = Some(w.nodes.sync_cursor());
+        self.order_epoch = w.order_epoch;
+        self.scanned = w.order_len();
+        match &self.partial {
+            PartialRefs::Complete => {}
+            PartialRefs::Known(k) if k == id => {}
+            _ => return Err(err("constraint attachment references are unavailable in snapshot")),
+        }
+        Ok(self.by_socket.get(id).cloned().unwrap_or_default())
+    }
+}
+
 fn constraints(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Result<MultiValue> {
     require_attachment(ctx, id)?;
     if !args.is_empty() {
         return Err(err("GetConstraints expects no arguments"));
     }
-    let result = lua.create_table()?;
-    let mut count = 0;
-    for candidate in world::ordered_ids(ctx) {
-        if !world::is_a(ctx, &candidate, "Constraint") || !ctx.borrow().nodes.is_live(&candidate) {
-            continue;
-        }
-        let refs = [
-            world::get_property(ctx, &candidate, "Attachment0"),
-            world::get_property(ctx, &candidate, "Attachment1"),
-        ];
-        if refs.iter().any(|r| {
-            r.as_ref()
-                .ok()
-                .and_then(|v| v.get("$ref"))
-                .and_then(Json::as_str)
-                == Some(id)
-        }) {
-            count += 1;
-            result.raw_set(count, world::instance(lua, ctx, &candidate)?)?;
-        } else if refs.iter().any(Result::is_err) {
-            return Err(err(
-                "constraint attachment references are unavailable in snapshot",
-            ));
-        }
+    if lua.app_data_ref::<ConstraintIndex>().is_none() {
+        lua.set_app_data(ConstraintIndex::default());
+    }
+    let ids = lua.app_data_mut::<ConstraintIndex>().unwrap().lookup(&ctx.borrow(), id)?;
+    let result = lua.create_table_with_capacity(ids.len(), 0)?;
+    for (index, candidate) in ids.iter().enumerate() {
+        result.raw_set(index + 1, world::instance(lua, ctx, candidate)?)?;
     }
     Ok(MultiValue::from_vec(vec![Value::Table(result)]))
+}
+
+#[test]
+fn constraint_index_reuses_order_and_preserves_partial_refs() {
+    let mut nodes = vec![
+        json!({"id":"a","name":"A","class_name":"Attachment","properties":{}}),
+        json!({"id":"j","name":"J","class_name":"RopeConstraint","properties":{"Attachment0":{"$ref":"a"}}}),
+    ];
+    for i in 0..1000 {
+        nodes.push(json!({"id":format!("f{i}"),"name":"F","class_name":"Folder","properties":{}}));
+    }
+    let snapshot = json!({"version":1,"sequence":1,"services":{},"nodes":nodes});
+    let w = world::World::from_snapshot(&snapshot, None).unwrap();
+    let mut index = ConstraintIndex::default();
+    for _ in 0..100 {
+        assert_eq!(index.lookup(&w, "a").unwrap()[0].as_ref(), "j");
+        assert!(index.lookup(&w, "other").is_err());
+    }
+    assert_eq!(index.inspected, w.order_len());
 }
 pub(super) fn install(ctx: &WorldRef) {
     for key in LOCAL.into_iter().chain(WORLD).chain(TRANSFORMED) {
