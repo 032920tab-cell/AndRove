@@ -9321,6 +9321,13 @@ impl UserData for InstanceHandle {
         });
         methods.add_method("GetChildren", |lua, this, ()| {
             let ctx = this.ctx()?;
+            let shared = {
+                let w = ctx.borrow();
+                w.nodes.shared_children(&this.id, &w.node_order)
+            };
+            if let Some(ids) = shared {
+                return instance_array(lua, &ctx, &ids);
+            }
             let ids = children(&ctx, &this.id);
             instance_array(lua, &ctx, &ids)
         });

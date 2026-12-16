@@ -1356,24 +1356,34 @@ fn sound_listener_round_trips_all_modes_and_rejects_invalid_targets_atomically()
 }
 
 #[test]
+#[ignore = "manual Luau child array benchmark"]
+fn measure_full_child_array() -> mlua::Result<()> {
+    measure_instance_array("GetChildren")
+}
+
+#[test]
 #[ignore = "manual full Luau instance traversal benchmark"]
 fn measure_full_descendant_array() -> mlua::Result<()> {
+    measure_instance_array("GetDescendants")
+}
+
+fn measure_instance_array(method: &str) -> mlua::Result<()> {
     let lua = Lua::new();
     let world = fixture();
     super::install_bindings(&lua, &world)?;
     let query = lua.load(r#"
         local root = Instance.new("Folder", workspace)
         for i=1,4096 do Instance.new("IntValue", root) end
-        local keep = root:GetDescendants()
+        local keep = root:METHOD()
         return function()
-            local result = root:GetDescendants()
+            local result = root:METHOD()
             assert(#result == 4096 and result[4096] == keep[4096])
         end
-    "#).eval::<mlua::Function>()?;
+    "#.replace("METHOD", method)).eval::<mlua::Function>()?;
     for _ in 0..3 {
         let start = std::time::Instant::now();
         for _ in 0..100 { query.call::<()>(())?; }
-        eprintln!("full query: {:?}", start.elapsed()/100);
+        eprintln!("full query {method}: {:?}", start.elapsed()/100);
     }
     Ok(())
 }
@@ -1388,11 +1398,21 @@ fn descendant_array_survives_reparenting_and_returns_fresh_tables() -> mlua::Res
         local a = Instance.new("Folder", root)
         local leaf = Instance.new("IntValue", a)
         local b = Instance.new("Folder", root)
+        for _ = 1, 10 do
+            local children = root:GetChildren()
+            assert(#children == 2 and children[1] == a and children[2] == b)
+        end
         local before = root:GetDescendants()
+        local direct = root:GetChildren()
+        assert(#direct == 2 and direct[1] == a and direct[2] == b)
+        direct[1] = nil
+        assert(root:GetChildren()[1] == a)
         assert(#before == 3 and before[1] == a and before[2] == b and before[3] == leaf)
         before[1] = nil
         leaf.Parent = b
         a:Destroy()
+        assert(#root:GetChildren() == 1 and root:GetChildren()[1] == b)
+        assert(b:GetChildren()[1] == leaf and direct[2] == b)
         local after = root:GetDescendants()
         assert(#after == 2 and after[1] == b and after[2] == leaf)
         assert(before[2] == b and before[3] == leaf)

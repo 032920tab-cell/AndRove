@@ -2353,55 +2353,45 @@ impl NodeMap {
     /// Children from the lazily built index, in `order` order. Returns None
     /// (scan instead) while the index is not warranted or cannot be trusted.
     fn indexed_children<S: AsRef<str>>(&self, parent: &str, order: &[S]) -> Option<Vec<String>> {
+        self.map_indexed_children(parent, order, |id| id.as_ref().to_owned())
+    }
+
+    // Do not advance the scan counter here: on a cold index the ordinary
+    // children path handles small cached lists and decides when to build.
+    pub(super) fn shared_children<S: AsRef<str> + Clone>(
+        &self, parent: &str, order: &[S],
+    ) -> Option<Vec<S>> {
+        if self.child_index.borrow().is_none() { return None; }
+        self.map_indexed_children(parent, order, Clone::clone)
+    }
+
+    fn map_indexed_children<S: AsRef<str>, T>(
+        &self, parent: &str, order: &[S], map: impl Fn(&S) -> T,
+    ) -> Option<Vec<T>> {
         if !self.ensure_child_index(order, false) {
             return None;
         }
+        // Reconciliation consumes the entire journal and inserts moved
+        // children in order. No second pass or position buffer is needed.
         if !self.reconcile_child_index_in(order) {
             self.drop_child_index();
             return None;
         }
         let index = self.child_index.borrow();
-        let index_ref = index.as_ref()?;
-        let positions = index_ref.parents.get(parent).map_or(&[][..], |positions| &positions[..]);
-        let is_dirty = |id: &str| index_ref.is_dirty(self.hashes.hash_one(id), id);
-        let mut result: Vec<(usize, String)> = Vec::with_capacity(positions.len());
+        let positions = index.as_ref()?.parents.get(parent).map_or(&[][..], Vec::as_slice);
+        let mut result = Vec::with_capacity(positions.len());
         for &position in positions {
-            let id = order.get(position as usize)?.as_ref();
+            let key = order.get(position as usize)?;
+            let id = key.as_ref();
             let entry = self.records.find(self.hashes.hash_one(id), |entry| entry.id() == id);
-            match entry.filter(|entry| entry.is_child(parent)) {
-                Some(entry) => result.push((position as usize, entry.id().to_owned())),
-                // A mutated record that left this parent (or was destroyed).
-                None if is_dirty(id) => {}
-                None => {
-                    // The order slice changed without a map mutation.
-                    drop(index);
-                    self.drop_child_index();
-                    return None;
-                }
-            }
-        }
-        // Mutated records that became children of `parent` since the build.
-        for (dirty, _) in &index_ref.dirty {
-            let dirty = dirty.as_ref();
-            if result.iter().any(|(_, id)| id == dirty) {
-                continue;
-            }
-            let Some(entry) = self.records.find(self.hashes.hash_one(dirty), |entry| entry.id() == dirty) else {
-                continue;
-            };
-            if !entry.is_child(parent) {
-                continue;
-            }
-            // Rare (a reparent into `parent`): place it by its order position.
-            let Some(position) = order.iter().position(|id| id.as_ref() == dirty) else {
+            if !entry.is_some_and(|entry| entry.is_child(parent)) {
                 drop(index);
                 self.drop_child_index();
                 return None;
-            };
-            let at = result.partition_point(|(existing, _)| *existing < position);
-            result.insert(at, (position, entry.id().to_owned()));
+            }
+            result.push(map(key));
         }
-        Some(result.into_iter().map(|(_, id)| id).collect())
+        Some(result)
     }
 
     /// Breadth-first descendants of `root`: each level in `order` order, no ID
