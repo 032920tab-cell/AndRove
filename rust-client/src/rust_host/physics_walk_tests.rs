@@ -2004,6 +2004,37 @@ fn ceiling_hit_integrates_remaining_fall_and_can_land_in_the_same_step() {
 }
 
 #[test]
+fn short_stride_wall_summary_uses_contact_time_and_incoming_jump_speed() {
+    for power in [0, 48] {
+        run_after(&format!(r#"
+            workspace.Gravity=180
+            local wall=block(1,5,0,.25,10,8)
+            root:BindToCollisionSummaries(function(rows)
+                for _,p in rows do
+                    if p.Part1==wall and p.Time<=1/60 then
+                        assert(not hit,"duplicate wall contact")
+                        hit=p
+                    end
+                end
+            end)
+            walk()
+            h.JumpPower={power}
+            h.UseJumpPower=true
+            h.Jump={power}>0
+            steps(1)
+            assert(math.abs(root.Position.X-.125)<.0001,tostring(root.Position))
+        "#), &format!(r#"
+            local t=.125/16
+            assert(hit and math.abs(hit.Time-t)<1e-6,tostring(hit and hit.Time))
+            local vy={power}>0 and {power}-180*t or 0
+            assert((hit.RelativeVelocity-Vector3.new(-16,-vy,0)).Magnitude<.001,tostring(hit.RelativeVelocity))
+            local y=3.5+({power}>0 and {power}*t-90*t*t or 0)
+            assert((hit.Point-Vector3.new(.875,y,0)).Magnitude<.0001,tostring(hit.Point))
+        "#));
+    }
+}
+
+#[test]
 fn walking_jump_reports_ballistic_ceiling_contact_even_on_short_rises() {
     for (power, gap) in [(180, 1.), (36, 0.25)] {
         run_after(&format!(r#"

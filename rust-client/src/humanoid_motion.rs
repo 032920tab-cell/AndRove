@@ -694,10 +694,46 @@ impl Motion {
         }
         // A fast body can cross the center of a thin wall in one step.
         // Ordinary strides stay on the inexpensive penetration path.
-        if (p[0] - self.position[0]).powi(2) + (p[2] - self.position[2]).powi(2) >= radius * radius {
-            sweep_body_sides(world, self.position, &mut p, &mut v, dims, scratch, &mut touch);
+        let stride_sq = (p[0] - self.position[0]).powi(2) + (p[2] - self.position[2]).powi(2);
+        let ballistic = airborne_vy.filter(|_| !grounded && v[1] == end_vy);
+        let correct_side = |id, mut hit: Option<BodyContact>| {
+            if let (Some(vy), Some(c)) = (ballistic, &mut hit) {
+                // The side sweep follows the chord. Restore the height
+                // and incoming speed on the free-flight arc at impact.
+                let t = c.fraction;
+                let lift = 0.5 * (vy - end_vy) * dt * t * (1. - t);
+                c.position[1] += lift;
+                if c.normal[1] == 0. {
+                    let shape = world.collider(id);
+                    c.point[1] = (c.point[1] + lift).clamp(shape.minimum[1], shape.maximum[1]);
+                }
+                c.velocity[1] = vy + (end_vy - vy) * t;
+            }
+            hit
+        };
+        if stride_sq >= radius * radius {
+            sweep_body_sides(world, self.position, &mut p, &mut v, dims, scratch, &mut |id, hit| {
+                touch(id, correct_side(id, hit));
+            });
         }
-        let (resolved, landed_on_body, steep) = resolve_body(world, p, &mut v, dims, params, grounded, scratch, touch);
+        // Recover the time of a short stride's first wall hit only when
+        // resolution finds one. Keep the actual response listener-independent.
+        let mut replay = report_landing && stride_sq > 1e-16 && stride_sq < radius * radius;
+        let incoming = v;
+        let (resolved, landed_on_body, steep) = resolve_body(world, p, &mut v, dims, params, grounded, scratch, |id, hit, scratch| {
+            if std::mem::take(&mut replay) && hit.as_ref().is_some_and(|c| c.normal[1].abs() < 0.3) {
+                let (mut end, mut velocity) = (p, incoming);
+                let mut first = None;
+                sweep_body_sides(world, self.position, &mut end, &mut velocity, dims, scratch, &mut |other, contact| {
+                    if id == other && first.is_none() { first = contact; }
+                });
+                if first.is_some() {
+                    touch(id, correct_side(id, first));
+                    return;
+                }
+            }
+            touch(id, hit);
+        });
         p = resolved;
         self.sliding = steep && !grounded && !landed_on_body && climb.is_none();
         if landed_on_body && !grounded && v[1] <= 0.0 && climb.is_none() {
@@ -905,7 +941,7 @@ fn sweep_body_sides(
 /// Returns the new position, whether the body rests on a walkable surface and
 /// whether it touched one too steep to stand on.
 #[allow(clippy::too_many_arguments)]
-fn resolve_body(world: &CollisionWorld, mut p: Vec3, v: &mut Vec3, dims: &Dimensions, params: &Params, grounded: bool, scratch: &mut Vec<u32>, mut touch: impl FnMut(u32, Option<BodyContact>)) -> (Vec3, bool, bool) {
+fn resolve_body(world: &CollisionWorld, mut p: Vec3, v: &mut Vec3, dims: &Dimensions, params: &Params, grounded: bool, scratch: &mut Vec<u32>, mut touch: impl FnMut(u32, Option<BodyContact>, &mut Vec<u32>)) -> (Vec3, bool, bool) {
     let mut supported = false;
     let mut steep = false;
     for _ in 0..4 {
@@ -915,7 +951,7 @@ fn resolve_body(world: &CollisionWorld, mut p: Vec3, v: &mut Vec3, dims: &Dimens
             touch(contact.collider, Some(BodyContact {
                 point: std::array::from_fn(|k| center[k] + (contact.depth - r) * contact.normal[k]),
                 normal: contact.normal, position: p, velocity: *v, fraction: 1.,
-            }));
+            }), scratch);
             let mut n = contact.normal;
             // The root is a flat-bottomed box: a walkable surface right under
             // it holds it up. Edges and steep faces met while walking only stop
