@@ -251,6 +251,58 @@ fn oriented_boxes_separate_on_a_diagonal_gap_their_bounds_miss() {
 }
 
 #[test]
+fn terrain_only_listener_tracks_live_character_without_limb_listeners() {
+    let (lua,ctx,sched) = setup(true);
+    lua.load(r#"
+        local terrain = workspace.Terrain
+        events = {}
+        terrain.Touched:Connect(function(p) table.insert(events,"+"..p.Name) end)
+        terrain.TouchEnded:Connect(function(p) table.insert(events,"-"..p.Name) end)
+        terrain:FillBlock(CFrame.new(0,6,0),Vector3.new(8,4,8),Enum.Material.Rock)
+    "#).exec().unwrap();
+    pump(&lua,&ctx,&sched,2);
+    lua.load("workspace.Terrain:Clear()").exec().unwrap();
+    pump(&lua,&ctx,&sched,2);
+    assert_eq!(eval::<String>(&lua,"return table.concat(events,',')"),
+        "+Head,+HumanoidRootPart,+Torso,-Head,-HumanoidRootPart,-Torso");
+}
+
+#[test]
+fn live_terrain_contacts_follow_received_ground_and_voxel_edits() {
+    let (lua,ctx,sched) = setup_with(true,vec![json!({
+        "id":"ground","class_name":"Terrain","name":"Terrain","parent":"ws",
+        "properties":{"CanTouch":true,"CollisionGeometry":{"kind":"voxel_grid",
+            "origin":[-2,0,-2],"cell_size":[2,2,4],"dimensions":[2,1,1],
+            "occupancy":[true,true],"material":896}}
+    })]);
+    lua.load(r#"
+        ground, root, events = workspace.Terrain, workspace.Tester.HumanoidRootPart, {}
+        root.Touched:Connect(function(p)
+            if p == ground then table.insert(events,"enter") end
+        end)
+        root.TouchEnded:Connect(function(p)
+            if p == ground then table.insert(events,"exit") end
+        end)
+    "#).exec().unwrap();
+    pump(&lua,&ctx,&sched,2);
+    assert_eq!(eval::<String>(&lua,"return table.concat(events,',')"),"enter");
+    lua.load(r#"
+        assert(table.find(root:GetTouchingParts(),ground))
+        assert(table.find(ground:GetTouchingParts(),root))
+        ground:Clear()
+        ground:FillBlock(CFrame.new(0,2,0), Vector3.new(8,4,8), Enum.Material.Water)
+    "#).exec().unwrap();
+    pump(&lua,&ctx,&sched,2);
+    lua.load(r#"
+        ground:FillBlock(CFrame.new(0,2,0), Vector3.new(8,4,8), Enum.Material.Rock)
+    "#).exec().unwrap();
+    pump(&lua,&ctx,&sched,2);
+    lua.load("ground.CanTouch = false").exec().unwrap();
+    pump(&lua,&ctx,&sched,2);
+    assert_eq!(eval::<String>(&lua,"return table.concat(events,',')"),"enter,exit,enter,exit");
+}
+
+#[test]
 fn character_only_listener_finds_unobserved_parts_in_its_world() {
     let mut wall = part("wall","Wall","ws",true,[3.,1.,2.],[0.,5.,0.]);
     wall["properties"]["CanQuery"] = json!(false);

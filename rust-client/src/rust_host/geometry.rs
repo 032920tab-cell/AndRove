@@ -6451,6 +6451,15 @@ pub(crate) mod terrain_voxels {
         Some(move |low, high| grid.any_solid(low, high))
     }
 
+    pub(crate) fn touches_solid(
+        ctx: &WorldRef, id: &str, low: [f64;3], high: [f64;3],
+        mut hit: impl FnMut([f64;3], [f64;3]) -> bool,
+    ) -> bool {
+        any_solid_cell(ctx, Some(id), low, high, |a,b,_,_| hit(a,b))
+            || snapshot::Snapshot::read(&ctx.borrow(), id)
+                .is_some_and(|grid| grid.any_solid_where(low, high, hit))
+    }
+
     pub(crate) fn any_solid_cell(
         ctx: &WorldRef,
         terrain_id: Option<&str>,

@@ -149,6 +149,22 @@ impl ContactShape {
     }
 }
 
+fn on_terrain(ctx: &world::WorldRef, terrain: &str, id: &str, bounds: &Box3,
+    cached: &mut Option<ContactShape>) -> bool {
+    let low = std::array::from_fn(|i| bounds.center[i] - bounds.extents[i] - CONTACT_MARGIN);
+    let high = std::array::from_fn(|i| bounds.center[i] + bounds.extents[i] + CONTACT_MARGIN);
+    geometry::terrain_voxels::touches_solid(ctx, terrain, low, high, |min,max| {
+        let half = std::array::from_fn(|i| (max[i] - min[i]) * 0.5);
+        let cell = Box3 {
+            center: std::array::from_fn(|i| min[i] + half[i]),
+            axes: [[1.,0.,0.],[0.,1.,0.],[0.,0.,1.]],
+            half, extents: half,
+        };
+        cell.overlaps(bounds) && cached.get_or_insert_with(|| ContactShape::load(ctx,id))
+            .touches(bounds, &ContactShape::Block, &cell)
+    })
+}
+
 fn can_touch(ctx: &world::WorldRef, id: &str) -> bool {
     world::is_a(ctx, id, "BasePart")
         && !world::is_a(ctx, id, "Terrain")
@@ -289,6 +305,7 @@ pub(super) fn step(lua: &Lua, ctx: &world::WorldRef) -> mlua::Result<()> {
         // Scan the shared broad phase once for the listening bodies only;
         // CanQuery and CanCollide are independent of touch eligibility.
         let mut nearby = Vec::new();
+        let mut terrain = Vec::new();
         let mut watched = Vec::new();
         for (index,(id, shape, _)) in parts.iter().enumerate() {
             if listeners.contains(id) { watched.push((index,*shape)); }
@@ -302,6 +319,10 @@ pub(super) fn step(lua: &Lua, ctx: &world::WorldRef) -> mlua::Result<()> {
             let rows = geometry::RayCache::navigation_rows(&w);
             for id in rows.navigation_candidates(low, high) {
                 if observed.values().any(|ids| ids.contains(id)) { continue; }
+                if w.nodes.class_name(id) == Some("Terrain") {
+                    terrain.push(id.to_owned());
+                    continue;
+                }
                 let Some(shape) = Box3::of(ctx, id) else { continue };
                 if !watched.iter().any(|(_, s)| shape.overlaps(s)) { continue; }
                 nearby.push((id.to_owned(),shape));
@@ -309,6 +330,28 @@ pub(super) fn step(lua: &Lua, ctx: &world::WorldRef) -> mlua::Result<()> {
             }
         }
         let mut groups = None;
+        let mut excluded = |a: &str, b: &str| {
+            groups.get_or_insert_with(|| {
+                if local_physics::read_bool(ctx, &workspace, "TouchesUseCollisionGroups") == Some(true) {
+                    geometry::PhysicsGroups::read(ctx, &workspace)
+                } else { None }
+            }).as_ref().is_some_and(|g| g.excludes(a,b))
+        };
+        // Terrain is one contact per body, even across multiple solid cells.
+        for ground in terrain.iter().chain(listeners.iter().copied()
+            .filter(|id| ctx.borrow().nodes.class_name(id) == Some("Terrain"))) {
+            if !in_workspace(ctx,ground,&workspace)
+                || local_physics::read_bool(ctx,ground,"CanTouch") == Some(false) { continue; }
+            let direct = listeners.contains(ground);
+            for (id, bounds, cached) in &mut parts {
+                if current.len() >= MAX_PAIRS { break; }
+                if !direct && !listeners.contains(&*id) { continue; }
+                if !excluded(id,ground) && on_terrain(ctx,ground,id,bounds,cached) {
+                    current.insert(if ground < id { (ground.clone(), id.clone()) }
+                        else { (id.clone(), ground.clone()) });
+                }
+            }
+        }
         let direct = listeners.iter().copied().take(MAX_LISTENERS).map(|id| (id,None));
         for (listener, passive) in direct.chain(nearby.iter().map(|(id,s)| (id,Some(*s)))) {
             if !ctx.borrow().nodes.is_live(listener)
@@ -334,12 +377,7 @@ pub(super) fn step(lua: &Lua, ctx: &world::WorldRef) -> mlua::Result<()> {
                 if current.len() < MAX_PAIRS
                     && shape.overlaps(part_shape)
                 {
-                    let filter = groups.get_or_insert_with(|| {
-                        if local_physics::read_bool(ctx, &workspace, "TouchesUseCollisionGroups") == Some(true) {
-                            geometry::PhysicsGroups::read(ctx, &workspace)
-                        } else { None }
-                    });
-                    if filter.as_ref().is_some_and(|g| g.excludes(listener, part)) { continue; }
+                    if excluded(listener, part) { continue; }
                     let source = cached.get_or_insert_with(|| ContactShape::load(ctx, part));
                     let target = detail.get_or_insert_with(|| ContactShape::load(ctx, listener));
                     if !target.touches(&shape, source, part_shape) { continue; }

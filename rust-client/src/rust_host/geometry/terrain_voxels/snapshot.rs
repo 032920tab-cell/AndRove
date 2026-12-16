@@ -264,6 +264,11 @@ impl<'a> Snapshot<'a> {
     }
 
     pub(super) fn any_solid(&self, low: [f64; 3], high: [f64; 3]) -> bool {
+        self.any_solid_where(low, high, |_, _| true)
+    }
+
+    pub(super) fn any_solid_where(&self, low: [f64; 3], high: [f64; 3],
+        mut hit: impl FnMut([f64; 3], [f64; 3]) -> bool) -> bool {
         let [xs, ys, zs] = self.range(low, high);
         if xs.is_empty() || ys.is_empty() || zs.is_empty() {
             return false;
@@ -272,11 +277,11 @@ impl<'a> Snapshot<'a> {
         for x in xs {
             for y in ys.clone() {
                 let row = (x * height + y) * depth;
-                if zs
-                    .clone()
-                    .any(|z| !matches!(self.material(row + z), MATERIAL_AIR | MATERIAL_WATER))
-                {
-                    return true;
+                for z in zs.clone() {
+                    if matches!(self.material(row + z), MATERIAL_AIR | MATERIAL_WATER) { continue; }
+                    let min = std::array::from_fn(|i| self.grid.origin[i] +
+                        [x,y,z][i] as f64 * self.grid.cell_size[i]);
+                    if hit(min, add3(min, self.grid.cell_size)) { return true; }
                 }
             }
         }
