@@ -507,12 +507,13 @@ const MAX_CELLS_PER_COLLIDER: i64 = 256;
 ///
 /// The grid is stored flat: the occupied cells sorted by (x, z), each with the
 /// start of its run in `cell_items` (collider indices, ascending in each cell).
-/// That is 12 bytes a cell and 4 an entry, where a map of vectors was about
-/// 90 bytes a cell (map slot, vector header, its own allocation).
+/// Cell keys cost 4 or 8 bytes, offsets 0 or 4 bytes and entries 4 bytes.
 #[derive(Debug, Default)]
 pub(crate) struct CollisionWorld {
     colliders: Vec<Collider>,
     cell_keys: Vec<(i32, i32)>,
+    packed: Vec<u32>,
+    base: (i32, i32),
     /// Run boundaries, or just the end sentinel when every cell has one item.
     cell_starts: Vec<u32>,
     cell_items: Vec<u32>,
@@ -567,17 +568,18 @@ impl CollisionWorld {
         } else if right - left <= u16::MAX as i64 && front - back <= u16::MAX as i64 {
             // Pack relative cells above the collider ID. Numeric order is
             // exactly (x, z, id), with no truncation of world coordinates.
-            world.build_sparse(total,
+            world.base = (left as i32, back as i32);
+            world.build_sparse::<_, true>(total,
                 |x, z, id| ((x - left) as u64) << 48 | ((z - back) as u64) << 32 | id as u64,
                 |entry| (((left + (entry >> 48) as i64) as i32,
                     (back + (entry >> 32) as u16 as i64) as i32), entry as u32));
         } else {
-            world.build_sparse(total, |x, z, id| ((x as i32, z as i32), id), |entry| entry);
+            world.build_sparse::<_, false>(total, |x, z, id| ((x as i32, z as i32), id), |entry| entry);
         }
         world
     }
 
-    fn build_sparse<T: Ord + Copy>(&mut self, total: usize,
+    fn build_sparse<T: Ord + Copy, const PACKED: bool>(&mut self, total: usize,
         pack: impl Fn(i64, i64, u32) -> T, unpack: impl Fn(T) -> ((i32, i32), u32)) {
         let mut entries = Vec::with_capacity(total);
         let mut large = self.large.iter().copied().peekable();
@@ -593,10 +595,16 @@ impl CollisionWorld {
         // Stable order inside a cell is the collider order, as pushing did.
         entries.sort_unstable();
         self.cell_items.reserve_exact(total);
+        let mut last = None;
         for (k, entry) in entries.into_iter().enumerate() {
             let (cell, index) = unpack(entry);
-            if self.cell_keys.last() != Some(&cell) {
-                self.cell_keys.push(cell);
+            if last != Some(cell) {
+                last = Some(cell);
+                if PACKED {
+                    self.packed.push(((cell.0 - self.base.0) as u32) << 16 | (cell.1 - self.base.1) as u32);
+                } else {
+                    self.cell_keys.push(cell);
+                }
                 if !self.cell_starts.is_empty() {
                     self.cell_starts.push(k as u32);
                 }
@@ -608,6 +616,7 @@ impl CollisionWorld {
             self.cell_items.push(index);
         }
         self.cell_starts.push(total as u32);
+        self.packed.shrink_to_fit();
         self.cell_keys.shrink_to_fit();
         self.cell_starts.shrink_to_fit();
     }
@@ -686,6 +695,25 @@ impl CollisionWorld {
             })
     }
 
+    fn packed_column(&self, x: i32, z0: i32, z1: i32, mut visit: impl FnMut(i32, &[u32])) {
+        let single = self.cell_starts.len() == 1;
+        let ids = |k: usize| if single {
+            &self.cell_items[k..k + 1]
+        } else {
+            &self.cell_items[self.cell_starts[k] as usize..self.cell_starts[k + 1] as usize]
+        };
+        let dx = x - self.base.0;
+        let low = (z0 - self.base.1).max(0);
+        let high = (z1 - self.base.1).min(u16::MAX as i32);
+        if dx as u32 > u16::MAX as u32 || low > high { return; }
+        let prefix = (dx as u32) << 16;
+        let first = self.packed.partition_point(|&key| key < (prefix | low as u32));
+        for (i, &key) in self.packed[first..].iter().enumerate() {
+            if key > (prefix | high as u32) { break; }
+            visit(self.base.1 + key as u16 as i32, ids(first + i));
+        }
+    }
+
     /// Colliders whose bounds overlap the world box `[lo, hi]`, each once.
     pub(crate) fn query(&self, lo: Vec3, hi: Vec3, out: &mut Vec<u32>) {
         out.clear();
@@ -725,22 +753,38 @@ impl CollisionWorld {
         // Cells beyond i32 hold nothing (such colliders are in `large`).
         let clamp = |v: i64| v.clamp(i32::MIN as i64, i32::MAX as i64) as i32;
         let (z0c, z1c) = (clamp(z0), clamp(z1));
-        for x in x0..=x1 {
-            if x < i32::MIN as i64 || x > i32::MAX as i64 {
-                continue;
-            }
-            for (z, ids) in self.column(x as i32, z0c, z1c) {
-                for &i in ids {
-                    // Each part occupies a rectangle of cells. Emit it
-                    // only in the first cell shared with this query.
-                    let c = &self.colliders[i as usize];
-                    if (x == x0 || c.minimum[0] >= x as f64 * CELL)
-                        && (z == z0c || c.minimum[2] >= z as f64 * CELL)
-                        && overlaps(c)
-                    {
-                        out.push(i);
+        // Keep the two column loops specialized. Only emit a part in
+        // the first cell shared by its bounds and the query rectangle.
+        if self.packed.is_empty() {
+            for x in x0..=x1 {
+                for (z, ids) in self.column(x as i32, z0c, z1c) {
+                    for &i in ids {
+                        let c = &self.colliders[i as usize];
+                        // Beyond the first column/row, membership in this
+                        // cell already guarantees overlap along that axis.
+                        if (if x == x0 { c.maximum[0] >= lo[0] } else { c.minimum[0] >= x as f64 * CELL })
+                            && (if z == z0c { c.maximum[2] >= lo[2] } else { c.minimum[2] >= z as f64 * CELL })
+                            && c.minimum[0] <= hi[0] && c.minimum[2] <= hi[2]
+                            && c.minimum[1] <= hi[1] && c.maximum[1] >= lo[1]
+                        {
+                            out.push(i);
+                        }
                     }
                 }
+            }
+        } else {
+            for x in x0..=x1 {
+                self.packed_column(x as i32, z0c, z1c, |z, ids| {
+                    for &i in ids {
+                        let c = &self.colliders[i as usize];
+                        if (x == x0 || c.minimum[0] >= x as f64 * CELL)
+                            && (z == z0c || c.minimum[2] >= z as f64 * CELL)
+                            && overlaps(c)
+                        {
+                            out.push(i);
+                        }
+                    }
+                });
             }
         }
         if x1 > x0 || z1 > z0 {
@@ -1113,7 +1157,11 @@ mod tests {
             let world = CollisionWorld::new(vec![part(far, far), big, part(origin, far),
                 part(far, origin), part(origin, origin), part(far, far)]);
             assert_eq!(world.large, [1]);
-            assert_eq!(world.cell_keys, [(origin, origin), (origin, far), (far, origin), (far, far)]);
+            if width == 65535 {
+                assert_eq!(world.packed, [0, 65535, 0xffff0000, u32::MAX]);
+            } else {
+                assert_eq!(world.cell_keys, [(origin, origin), (origin, far), (far, origin), (far, far)]);
+            }
             assert_eq!(world.cell_items, [4, 2, 3, 0, 5]);
             assert_eq!(world.cell_starts, [0, 1, 2, 3, 5]);
             let mut hits = Vec::new();
