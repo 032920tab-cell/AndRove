@@ -265,14 +265,20 @@ fn stack_drag(members:&[Member], pairs:&[(usize,usize,(f64,f64))], predicted:&[(
     supported:&[bool], dt:f64, drag:&mut [[f64;3]], pressure:&mut [f64]) {
     drag.fill([0.;3]);
     pressure.fill(0.);
-    let lifting = members.iter().enumerate().any(|(i,m)|
-        predicted[i].1.linear[1] > m.solved.frame.linear[1]+1e-9);
-    if !lifting && !pairs.iter().any(|&(i,j,_)| supported[i] && supported[j]) { return; }
+    // A free stack needs contact forces only when the predicted motion
+    // compresses it. Use relative speed so gravity and common drift cancel.
+    let airborne = pairs.iter().any(|&(i,j,_)| {
+        if supported[i] && supported[j] { return false; }
+        let (a,b) = (&members[i].solved.frame,&members[j].solved.frame);
+        if (a.linear[1]-b.linear[1]).abs()>1e-9 { return false; }
+        let closing = predicted[j].1.linear[1]-predicted[i].1.linear[1];
+        if a.position[1]>b.position[1] { closing>1e-9 } else { closing < -1e-9 }
+    });
     let mut rows = Vec::new();
     for &(i,j,(mu,_)) in pairs {
         if !supported[i] || !supported[j] {
             let (a,b) = (&members[i].solved.frame,&members[j].solved.frame);
-            if !lifting || (a.linear[1]-b.linear[1]).abs()>1e-9 ||
+            if !airborne || (a.linear[1]-b.linear[1]).abs()>1e-9 ||
                 [a,b].iter().any(|p|p.angular[0].hypot(p.angular[2])>1e-9) { continue; }
         }
         let (i,j) = if members[i].solved.frame.position[1]>members[j].solved.frame.position[1] {(i,j)} else {(j,i)};
@@ -288,7 +294,7 @@ fn stack_drag(members:&[Member], pairs:&[(usize,usize,(f64,f64))], predicted:&[(
         m.mass*(-predicted[i].1.linear[1]).max(0.)).collect();
     let mut count = vec![0;members.len()];
     for &(i,_,_,_) in &rows { count[i]+=1; }
-    if lifting {
+    if airborne {
         // A lifting base can carry several boxes or stay pinned beneath
         // their combined weight. Solve nonnegative normal impulses before
         // friction; separating faces cannot pull the lower body along.

@@ -3125,6 +3125,57 @@ mod scene_cache_tests {
     }
 
     #[test]
+    fn owned_airborne_stack_shares_compression_but_not_tension() {
+        let parents = HashMap::from([("Part".into(),"BasePart".into()),("BodyForce".into(),"BodyMover".into())]);
+        let stack = [("1:1",5.,1.),("1:2",3.,2.),("1:3",1.,3.)];
+        for (k,(source,_,_)) in stack.iter().enumerate() {
+            for force in [-60.,60.] {
+                let mut nodes = vec![
+                    json!({"id":"ws","class_name":"Workspace","properties":{"Gravity":120.}}),
+                    json!({"id":"push","class_name":"BodyForce","parent":source,"received_creation_complete":true,
+                        "properties":{"Force":{"$vector3":[0,force,0]}}})
+                ];
+                for (id,_,mass) in stack {
+                    nodes.push(json!({"id":id,"class_name":"Part","parent":"ws","received_creation_complete":true,
+                        "properties":{"Mass":mass,"Size":{"$vector3":[2,2,2]},"NetworkOwnerV3":9,
+                            "CustomPhysicalProperties":{"$physical_properties":[1,0.5,0,1,1]}}}));
+                }
+                let store = created(json!(nodes));
+                let view = store.view();
+                let mut owner = OwnedPartPoses::default();
+                for (id,y,_) in stack {
+                    owner.observe(&[json!({"kind":"OwnedPartCFrame","instance_id":id,"received_sequence":4,
+                        "created_sequence":view.read_only_node(id).unwrap().created_sequence(),"received_owner":9,
+                        "cframe":{"$cframe":{"position":[0,y,0],"rotation":[1,0,0,0,1,0,0,0,1]}}})]);
+                }
+                owner.advance(&view,&parents,9,true,0.);
+                // Downward pushes carry only boxes below; upward pushes carry only those above.
+                owner.simulation.bodies.get_mut("1:1").unwrap().frame.linear[0] = 4.;
+                let carries = |i:usize| if force<0. { i>=k } else { i<=k };
+                let mass:f64 = stack.iter().enumerate().filter(|(i,_)|carries(*i)).map(|(_,p)|p.2).sum();
+                for tick in 1..=4 {
+                    let t = tick as f64/60.;
+                    let step = owner.advance(&view,&parents,9,true,t);
+                    assert_eq!(step.parts.len(),3,"{source} {force} {:?}",owner.simulation.skipped);
+                    for (i,(p,(_,y,_))) in step.parts.iter().zip(stack).enumerate() {
+                        let a = -120. + if carries(i) {force/mass} else {0.};
+                        // Pressing the top down transfers 50 units of normal
+                        // force, so friction shares 25 across the lower five mass units.
+                        if k==0 && force<0. {
+                            let vx = if i==0 {4.-25.*t} else {5.*t};
+                            assert!((p.linear[0]-vx).abs()<1e-7,"{t} expected {vx}: {p:?}");
+                        } else if !carries(0) || k==0 {
+                            assert!((p.linear[0]-if i==0 {4.} else {0.}).abs()<1e-7,"{p:?}");
+                        }
+                        assert!((p.position[1]-y-0.5*a*t*t).abs()<1e-7 && (p.linear[1]-a*t).abs()<1e-7,
+                            "{source} {force} {t} expected {a}: {p:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn owned_moving_pairs_stack_transmits_support_but_falls_freely() {
         for grounded in [true,false] { check_stack(grounded,0.,0.,Default::default(),[0.;3],|_,_| {}); }
     }
