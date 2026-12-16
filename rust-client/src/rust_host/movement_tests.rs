@@ -656,6 +656,50 @@ fn tool_lifecycle_signals_local_mouse_cas_and_grip_basis_sync() {
 }
 
 #[test]
+fn attachment_signals_compare_visible_frames_not_storage() {
+    let (lua, ctx) = runtime();
+    lua.load(r#"
+        body = Instance.new("Part", workspace)
+        tip = Instance.new("Bone", body)
+    "#).exec().unwrap();
+    let id = ctx.borrow().first_child_named("ws", "Part").unwrap();
+    let tip = ctx.borrow().first_child_named(&id, "Bone").unwrap();
+    for key in ["CFrame", "Transform"] {
+        world::set_engine_property(&ctx, &tip, key,
+            json!({"$cframe":{"position":[0,1.000000001,0],"rotation_id":2}}), None).unwrap();
+    }
+    lua.load(r#"
+        counts = {CFrame=0, Transform=0, WorldPosition=0, TransformedWorldCFrame=0}
+        for k in counts do
+            tip:GetPropertyChangedSignal(k):Connect(function() counts[k]+=1 end)
+        end
+        tip.CFrame = CFrame.new(0,1,0)
+        tip.Transform = CFrame.new(0,1,0)
+        body.CFrame = CFrame.new(3,0,0)
+    "#).exec().unwrap();
+    for _ in 0..10 {
+        super::refresh_attachments(&lua).unwrap();
+    }
+    let sched = lua.app_data_ref::<super::super::scheduler::SchedulerRef>().unwrap().clone();
+    let pump = || {
+        let report = super::super::scheduler::step(&lua, &sched, std::time::Instant::now(), std::time::Duration::from_secs(1));
+        assert!(report.errors.is_empty(), "{report:?}");
+    };
+    pump();
+    lua.load(r#"
+        assert(counts.CFrame == 0 and counts.Transform == 0, counts.CFrame..":"..counts.Transform)
+        assert(counts.WorldPosition == 1 and counts.TransformedWorldCFrame == 1)
+        tip.CFrame = CFrame.new(0,2,0)
+        tip.Transform = CFrame.new(0,3,0)
+    "#).exec().unwrap();
+    pump();
+    lua.load(r#"
+        assert(counts.CFrame == 1 and counts.Transform == 1)
+        assert(counts.WorldPosition == 2 and counts.TransformedWorldCFrame == 3)
+    "#).exec().unwrap();
+}
+
+#[test]
 fn attachment_constraints_follow_edits_and_keep_world_order() {
     let (lua, _world) = runtime();
     lua.load(r#"
