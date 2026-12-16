@@ -621,6 +621,28 @@ pub(crate) struct Liquid {
 enum Layer { Uniform([u8;2]), Cells(Box<[[u8;2];512]>) }
 impl Liquid {
     pub(crate) fn empty(&self)->bool { self.tiles.is_empty() }
+    // Conservative broad phase: a wet 8-cell tile spans 32 studs.
+    // Large sweeps use the regular solver rather than scanning the map.
+    pub(crate) fn may_overlap(&self,low:[f64;3],high:[f64;3])->bool {
+        if self.empty() {return false;}
+        let tile=|v:f64|(v/32.).floor() as i32;
+        let first=low.map(tile);
+        let last=high.map(tile);
+        let mut count=1i64;
+        for i in 0..3 {
+            if !low[i].is_finite() || !high[i].is_finite() || low[i]>high[i] {return true;}
+            count=count.saturating_mul(i64::from(last[i])-i64::from(first[i])+1);
+        }
+        if count>64 {return true;}
+        for y in first[1]..=last[1] {
+            for z in first[2]..=last[2] {
+                for x in first[0]..=last[0] {
+                    if self.tiles.contains_key(&[x,y,z]) {return true;}
+                }
+            }
+        }
+        false
+    }
     // Visit only occupied tiles. A full tile is one solid block of
     // water; partial occupancy repeats vertically with a gap per layer.
     // Return false if the caller should retry at bounded resolution.

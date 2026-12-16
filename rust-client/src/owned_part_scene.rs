@@ -1361,7 +1361,7 @@ impl Scene {
         let primitive = (shape!=1).then_some(shape);
         let air = atmosphere(view,id,start);
         let forces = self.forces.get(id).map(Vec::as_slice).unwrap_or_default();
-        let water=self.water.as_ref().filter(|w|!w.empty()).cloned();
+        let water=self.water.as_ref().filter(|w|!self.disjoint_flight && !w.empty()).cloned();
         if water.is_none() && air.is_none() && forces.is_empty() {
             return Ok(Loads { primitive, ..Default::default() });
         }

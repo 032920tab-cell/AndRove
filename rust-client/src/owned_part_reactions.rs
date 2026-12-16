@@ -25,8 +25,7 @@ fn disjoint_flight(
     scene:&Scene, bodies:&BTreeMap<String,Body>, view:&WorldView, now:f64,
     active:impl Fn(&str)->bool,
 ) -> bool {
-    if scene.water.as_ref().is_some_and(|w|!w.empty())
-        || scene.overflow || scene.colliders.len()<bodies.len() || !scene.forces.is_empty()
+    if scene.overflow || scene.colliders.len()<bodies.len() || !scene.forces.is_empty()
         || !scene.unsupported_forces.is_empty() { return false; }
     let mut envelopes = Vec::with_capacity(bodies.len());
     let mut low = [f64::INFINITY;3];
@@ -35,7 +34,8 @@ fn disjoint_flight(
         if !item.has_collision_group() || !active(&item.id) { return false; }
         let body = &bodies[&item.id];
         let Some(size) = scene::size(view,&item.id) else { return false };
-        if scene::moving_shape(view,&item.id).is_none() || scene.body_mass(view,&item.id,size).is_err() {
+        let Some(shape)=scene::moving_shape(view,&item.id) else {return false;};
+        if scene.body_mass(view,&item.id,size).is_err() {
             return false;
         }
         if scene::air_enabled(view,&item.workspace) { return false; }
@@ -43,13 +43,14 @@ fn disjoint_flight(
         let dt = (now-body.at).min(0.25);
         let (mut lo,mut hi) = dynamics::motion_bounds(body.frame.position,body.frame.linear,
             dt,g,&dynamics::Loads::default());
-        let radius = 0.5*size[0].hypot(size[1]).hypot(size[2])+1e-5;
+        let radius = sweep_radius(size,shape);
         for k in 0..3 {
             lo[k]-=radius;
             hi[k]+=radius;
             low[k] = low[k].min(lo[k]);
             high[k] = high[k].max(hi[k]);
         }
+        if scene.water.as_ref().is_some_and(|w|w.may_overlap(lo,hi)) {return false;}
         envelopes.push((lo,hi));
     }
     if envelopes.len()!=bodies.len() { return false; }

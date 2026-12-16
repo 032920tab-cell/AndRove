@@ -12,6 +12,13 @@ use scene::PosedPrimitive;
 #[path = "owned_part_reactions.rs"]
 mod reactions;
 
+// A wedge rotates around an offset mass center. Bound both the
+// initial offset and the rotating corners throughout the sweep.
+fn sweep_radius(size:[f64;3],shape:i64)->f64 {
+    let factor=if matches!(shape,3|4) {1.} else {0.5};
+    factor*size[0].hypot(size[1]).hypot(size[2])+1e-5
+}
+
 // A belt, ramp or rebound can redirect the body outside its free-flight
 // envelope. Grow the query monotonically and replay only when new colliders
 // enter it. Never publish touches from a discarded trajectory.
@@ -20,6 +27,15 @@ fn step_in_scene(scene: &Scene, view: &WorldView, id: &str, root: &str,
     path: &mut reactions::Path, trace: bool, start_time:f64) -> Result<PartFrame,&'static str> {
     let (mut low,mut high) = dynamics::motion_bounds(frame.position,frame.linear,dt,gravity,loads);
     let mut geometry = scene.geometry_in(view,id,root,size,(low,high),&loads.peers)?;
+    // Isolated ballistic paths have no collision or drive that can
+    // redirect them into water outside the predicted envelope.
+    if loads.water.is_some() && geometry.is_empty() && loads.peers.is_empty()
+        && loads.air.is_none() && !scene.forces.contains_key(id) {
+        let radius=sweep_radius(size,loads.primitive.unwrap_or(1));
+        if loads.water.as_ref().is_some_and(|w|!w.may_overlap(low.map(|v|v-radius),high.map(|v|v+radius))) {
+            loads.water=None;
+        }
+    }
     let start_len = path.len();
     let padding = size.into_iter().fold(f64::INFINITY,f64::min).max(1.);
     for _ in 0..8 {
@@ -1106,6 +1122,51 @@ mod scene_cache_tests {
         out.extend((raw.len() as u32).to_le_bytes());
         out.extend(frame);
         out
+    }
+
+    #[test]
+    fn received_water_only_blocks_disjoint_flight_on_reachable_tiles() {
+        let parents=HashMap::from([("Part".into(),"BasePart".into())]);
+        let store=created(json!([
+            {"id":"ws","class_name":"Workspace","received_creation_complete":true,"properties":{"Gravity":0.}},
+            {"id":"1:1","class_name":"Part","parent":"ws","received_creation_complete":true,
+                "properties":{"Size":{"$vector3":[2,2,2]},"Mass":8.,"NetworkOwnerV3":9,"CanCollide":true,
+                    "CFrame":{"position":[8,4,4],"rotation_id":2}}},
+            {"id":"1:2","class_name":"Part","parent":"ws","received_creation_complete":true,
+                "properties":{"Size":{"$vector3":[2,2,2]},"Mass":8.,"NetworkOwnerV3":9,"CanCollide":true,
+                    "CFrame":{"position":[40,4,4],"rotation_id":2}}}
+        ]));
+        let view=store.view();
+        let mut owner=OwnedPartPoses::default();
+        owner.receive_water(&water_packet(&[1,255,0,0,0,129,7,0]));
+        for (id,x) in [("1:1",8.),("1:2",40.)] {
+            owner.observe(&[json!({"kind":"OwnedPartCFrame","instance_id":id,"received_sequence":view.sequence(),
+                "created_sequence":view.read_only_node(id).unwrap().created_sequence(),"received_owner":9,
+                "cframe":{"$cframe":{"position":[x,4,4],"rotation":[1,0,0,0,1,0,0,0,1]}}})]);
+        }
+        owner.advance(&view,&parents,9,true,0.);
+        let mut sim=std::mem::take(&mut owner.simulation);
+        for (vx,clear) in [(0.,true),(-120.,false)] {
+            sim.bodies.get_mut("1:1").unwrap().frame.linear[0]=vx;
+            reactions::prepare(&mut sim.scene,&sim.bodies,&owner,&view,&parents,9,0.1);
+            assert_eq!(sim.scene.disjoint_flight,clear,"speed {vx}");
+            if clear {
+                assert!(sim.scene.loads(&view,"1:1",[2.;3]).unwrap().water.is_none());
+            }
+            sim.scene.disjoint_flight=false;
+        }
+        let frame=&sim.bodies["1:1"].frame;
+        for (vx,wet) in [(0.,false),(-120.,true)] {
+            let mut loads=sim.scene.loads(&view,"1:1",[2.;3]).unwrap();
+            let start=PartFrame {linear:[vx,0.,0.],..frame.clone()};
+            step_in_scene(&sim.scene,&view,"1:1","ws",&start,[2.;3],0.1,0.,
+                &mut loads,&mut Vec::new(),false,0.).unwrap();
+            assert_eq!(loads.water.is_some(),wet);
+        }
+        owner.simulation=sim;
+        let out=owner.advance(&view,&parents,9,true,0.1);
+        assert_eq!(out.parts.len(),2);
+        assert!(out.parts[0].linear[0]> -119. && out.parts[0].position[0]<0.);
     }
 
     #[test]
