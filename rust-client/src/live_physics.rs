@@ -1758,6 +1758,8 @@ pub(crate) struct ColliderMemo {
     // Only welded roots need a one-to-many lookup. Direct indices fit
     // alongside the build stamp in the existing part memo.
     floor_members: HashMap<Arc<str>, Vec<u32>>,
+    // Sorted by collider index. Only welded floors need component lookup.
+    floor_components: Vec<(u32, u32)>,
     changed_floors: std::collections::HashSet<Arc<str>>,
     class_is_part: HashMap<Box<str>, bool, foldhash::fast::RandomState>,
     stamp: u32,
@@ -1842,7 +1844,9 @@ struct SeatMount {
 
 impl ColliderMemo {
     fn supports(&self, id: &str, floor: u32) -> bool {
-        self.parts.get(id).is_some_and(|part| part.floor_index == floor)
+        self.parts.get(id).is_some_and(|part| part.floor_index == floor
+            || (part.component != 0 && self.floor_components.binary_search_by_key(&floor, |p| p.0)
+                .is_ok_and(|i| self.floor_components[i].1 == part.component)))
             || self.floor_members.get(id).is_some_and(|indices| indices.binary_search(&floor).is_ok())
     }
 
@@ -2015,6 +2019,7 @@ impl ColliderMemo {
 }
 
 struct MemoEntry {
+    component: u32,
     // Welded members still identify the supporting shape for geometry
     // changes, but only their root supplies motion updates.
     welded_floor: bool,
@@ -2232,6 +2237,7 @@ fn welded_part_frames<'a>(
     view: &WorldView,
     welds: impl Iterator<Item = &'a WeldOffset>,
     loose: &'a [(Collider, Arc<str>)],
+    parts: &mut HashMap<Arc<str>, MemoEntry, foldhash::fast::RandomState>,
 ) -> HashMap<&'a str, (&'a str, crate::character_contacts::Frame)> {
     let mut placed = HashMap::new();
     if loose.is_empty() {
@@ -2254,15 +2260,20 @@ fn welded_part_frames<'a>(
     };
     let mut roots: HashMap<&str, ([f64; 3], [f64; 9])> = HashMap::new();
     let mut queue = std::collections::VecDeque::new();
+    // Assign build-local component numbers during the pose walks. This
+    // includes intermediate parts with no collider of their own.
+    let mut component_id = 0u32;
     for &id in incident.keys() {
         if anchored(id) {
             if let Some(frame) = pose(id) {
                 roots.insert(id, frame);
-                queue.push_back(id);
+                component_id += 1;
+                if let Some(part) = parts.get_mut(id) { part.component = component_id; }
+                queue.push_back((id, component_id));
             }
         }
     }
-    while let Some(parent) = queue.pop_front() {
+    while let Some((parent, group)) = queue.pop_front() {
         let Some((root, parent_frame)) = roots.get(parent).map(|&frame| (parent, frame))
             .or_else(|| placed.get(parent).copied()) else {
             continue;
@@ -2277,7 +2288,8 @@ fn welded_part_frames<'a>(
                 continue;
             }
             placed.insert(child, (root, frame_mul(parent_frame, offset)));
-            queue.push_back(child);
+            if let Some(part) = parts.get_mut(child) { part.component = group; }
+            queue.push_back((child, group));
         }
     }
     // A free assembly can receive just its root's pose. Index each requested
@@ -2296,9 +2308,11 @@ fn welded_part_frames<'a>(
             if root == id { break; }
             if !incident.contains_key(root.as_str()) { continue; }
             if !relative.contains_key(id) {
+                component_id += 1;
                 relative.insert(id, (id, ([0.;3], [1.,0.,0.,0.,1.,0.,0.,0.,1.])));
                 pending.push_back(id);
                 while let Some(parent) = pending.pop_front() {
+                    if let Some(part) = parts.get_mut(parent) { part.component = component_id; }
                     let (_, base) = relative[parent];
                     for &w in &incident[parent] {
                         let (child, offset) = if w.part0 == parent {
@@ -2351,6 +2365,7 @@ fn received_surfaces_memo(
     memo.seat_mount = None;
     memo.pending_links.clear();
     memo.floor_members.clear();
+    memo.floor_components.clear();
     memo.changed_floors.clear();
     // Simulator restarts can reuse the same geometry. Keep its sparse
     // motion table alive alongside it, never cloning the previous entries.
@@ -2483,12 +2498,14 @@ fn received_surfaces_memo(
                 }
                 entry.stamp = stamp;
                 entry.floor_index = u32::MAX;
+                entry.component = 0;
                 entry.welded_floor = false;
                 entry.collider.as_deref().map(MemoCollider::collider)
             }
             None => {
                 let collider = part_collider(view, &node);
                 parts.insert(node.shared_id(), MemoEntry {
+                    component: 0,
                     welded_floor: false,
                     floor_index: u32::MAX,
                     record: node.record_mark(),
@@ -2520,7 +2537,7 @@ fn received_surfaces_memo(
     });
     memo_welds.retain(|_, entry| entry.stamp == stamp);
     let welds = memo_welds.values().filter_map(|entry| entry.offset.as_ref());
-    let welded = welded_part_frames(view, welds, &unanchored);
+    let welded = welded_part_frames(view, welds, &unanchored, parts);
     // A noncolliding hub can be the only source of velocity for an entire
     // deck. Decode once per connected root, keeping its pivot in world space.
     let mut hub_motion = HashMap::new();
@@ -2553,6 +2570,9 @@ fn received_surfaces_memo(
             if let Some(part) = parts.get_mut(id) {
                 part.welded_floor = placement.is_some();
                 part.floor_index = surfaces.len() as u32;
+                if part.welded_floor && part.component != 0 {
+                    memo.floor_components.push((part.floor_index, part.component));
+                }
             }
             let inherited = placement.and_then(|&(root, _)| {
                 *hub_motion.entry(root).or_insert_with(|| {
@@ -4464,6 +4484,8 @@ mod tests {
                 "CFrame":{"position":[100,-0.5,0],"rotation_id":2}}})),
             (true, json!({"kind":"set","sequence":11,"id":"1:9","fields":{"Enabled":false}})),
             (true, json!({"kind":"remove","sequence":11,"id":"1:9"})),
+            (true, json!({"kind":"set","sequence":11,"id":"1:12","fields":{"Enabled":false}})),
+            (true, json!({"kind":"remove","sequence":11,"id":"1:10"})),
             (true, json!({"kind":"set","sequence":11,"id":"1:8","fields":{
                 "CFrame":{"position":[100,-0.5,0],"rotation_id":2}}})),
         ] {
@@ -4477,8 +4499,18 @@ mod tests {
                     json!({"id":"1:8","class_name":"Part","parent":"1:4","properties":{
                         "Anchored":true,"CanCollide":false,"CFrame":{"position":[-3,-0.5,0],"rotation_id":2}}}),
                     json!({"id":"1:9","class_name":"WeldConstraint","parent":"1:8","properties":{
-                        "Part0Internal":{"$ref":"1:8"},"Part1Internal":{"$ref":"1:7"},
-                        "CFrame0":{"position":[3,0,0],"rotation_id":2}}}),
+                        "Part0Internal":{"$ref":"1:8"},"Part1Internal":{"$ref":"1:10"},
+                        "CFrame0":{"position":[1,0,0],"rotation_id":2}}}),
+                    json!({"id":"1:10","class_name":"Part","parent":"1:4","properties":{
+                        "Anchored":false,"CanCollide":false}}),
+                    json!({"id":"1:11","class_name":"Part","parent":"1:4","properties":{
+                        "Anchored":false,"CanCollide":false}}),
+                    json!({"id":"1:12","class_name":"WeldConstraint","parent":"1:4","properties":{
+                        "Part0Internal":{"$ref":"1:11"},"Part1Internal":{"$ref":"1:10"},
+                        "CFrame0":{"position":[-1,0,0],"rotation_id":2}}}),
+                    json!({"id":"1:13","class_name":"WeldConstraint","parent":"1:4","properties":{
+                        "Part0Internal":{"$ref":"1:11"},"Part1Internal":{"$ref":"1:7"},
+                        "CFrame0":{"position":[1,0,0],"rotation_id":2}}}),
                 ]);
             }
             let mut world = rove_client_core::world::WorldStore::from_snapshot(&source).unwrap();
