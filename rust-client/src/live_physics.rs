@@ -1778,6 +1778,7 @@ impl ColliderMemo {
         welds: &HashMap<Arc<str>, WeldMemo, foldhash::fast::RandomState>,
         mount_cache: &mut Option<SeatMount>,
         view: &WorldView,
+        parents: &HashMap<String, String>,
         seat: &str,
     ) -> Option<SeatBase> {
         let direct = |id: &str| {
@@ -1840,10 +1841,10 @@ impl ColliderMemo {
             let Some(node) = view.read_only_node(id) else { return direct(seat) };
             let w = entry.offset.as_ref()?;
             // Re-read edited transforms without following stale endpoints.
-            let offset = if entry.record.is(&node) {
+            let offset = if entry.record.is(&node) && !socket_link(node.class_name()) {
                 (w.position, w.rotation)
             } else {
-                let Some(current) = weld_offset(&node) else { return direct(seat) };
+                let Some(current) = weld_offset(view, parents, &node) else { return direct(seat) };
                 if current.part0 != w.part0 || current.part1 != w.part1 {
                     return direct(seat);
                 }
@@ -1964,10 +1965,42 @@ fn weld_frame(value: serde_json::Value) -> Option<([f64; 3], [f64; 9])> {
     Some((received_vector_ref(frame.get("position"))?, parse_frame_rotation(&frame)?))
 }
 
+fn socket_link(class: &str) -> bool {
+    matches!(class, "RigidConstraint" | "AnimationConstraint")
+}
+
+fn socket_endpoint(
+    view: &WorldView, parents: &HashMap<String, String>, endpoint: &str,
+) -> Option<(String, crate::character_contacts::Frame)> {
+    let mut id = endpoint;
+    let mut pose = ([0.; 3], [1.,0.,0.,0.,1.,0.,0.,0.,1.]);
+    for depth in 0..256 {
+        let node = view.read_only_node(id)?;
+        match node.class_name() {
+            "Attachment" | "Bone" => {
+                if node.class_name() == "Bone" {
+                    if let Some(transform) = node.property("Transform") {
+                        pose = frame_mul(weld_frame(transform)?, pose);
+                    }
+                }
+                if let Some(rest) = node.property("CFrame") {
+                    pose = frame_mul(weld_frame(rest)?, pose);
+                }
+            }
+            _ if depth == 0 => return None,
+            class if is_base_part_class(parents, class) => return Some((id.to_owned(), pose)),
+            "WorldModel" | "Workspace" => return None,
+            _ => {}
+        }
+        id = view.parent(id)?;
+    }
+    None
+}
+
 /// A WeldConstraint keeps the offset taken when it was welded (CFrame0, with
 /// its parts replicated as Part0Internal/Part1Internal); a Weld keeps
 /// C0 * C1:Inverse().
-fn weld_offset(node: &rove_client_core::world::ReadOnlyNode) -> Option<WeldOffset> {
+fn weld_offset(view: &WorldView, parents: &HashMap<String, String>, node: &ReadOnlyNode) -> Option<WeldOffset> {
     if node.property("Enabled").and_then(|v| v.as_bool()) == Some(false) {
         return None;
     }
@@ -1975,7 +2008,19 @@ fn weld_offset(node: &rove_client_core::world::ReadOnlyNode) -> Option<WeldOffse
         node.property(key)
             .and_then(|v| v.get("$ref").and_then(serde_json::Value::as_str).map(str::to_owned))
     };
-    let (part0, part1, (position, rotation)) = if node.class_name() == "WeldConstraint" {
+    let (part0, part1, (position, rotation)) = if socket_link(node.class_name()) {
+        let animated = node.class_name() == "AnimationConstraint";
+        if animated && node.property_bool("IsKinematic") != Some(true) { return None; }
+        let (a, mut first) = socket_endpoint(view, parents, &reference("Attachment0")?)?;
+        let (b, second) = socket_endpoint(view, parents, &reference("Attachment1")?)?;
+        if a == b { return None; }
+        if animated {
+            if let Some(transform) = node.property("Transform") {
+                first = frame_mul(first, weld_frame(transform)?);
+            }
+        }
+        (a, b, frame_mul(first, frame_inverse(second)))
+    } else if node.class_name() == "WeldConstraint" {
         (
             reference("Part0Internal").or_else(|| reference("Part0"))?,
             reference("Part1Internal").or_else(|| reference("Part1"))?,
@@ -2128,16 +2173,16 @@ fn received_surfaces_memo(
             return;
         }
         if matches!(node.class_name(), "WeldConstraint" | "Weld" | "ManualWeld" | "Snap"
-            | "Glue" | "ManualGlue" | "Motor" | "Motor6D") {
-            // A weld's offset comes from its own properties only: re-read it
-            // when its record changed.
+            | "Glue" | "ManualGlue" | "Motor" | "Motor6D") || socket_link(node.class_name()) {
+            // Socket offsets also depend on ancestor frames, not just the
+            // constraint record. Re-evaluate those once per collider build.
             let entry = memo_welds.entry(node.shared_id()).or_insert_with(|| WeldMemo {
                 record: node.record_mark(),
-                offset: weld_offset(&node),
+                offset: None,
                 stamp,
             });
-            if !entry.record.is(&node) {
-                entry.offset = weld_offset(&node);
+            if socket_link(node.class_name()) || entry.stamp == stamp || !entry.record.is(&node) {
+                entry.offset = weld_offset(view, parents, &node);
                 entry.record = node.record_mark();
             }
             entry.stamp = stamp;
@@ -3432,7 +3477,7 @@ impl LocalPrediction {
             .chain(self.collider_memo.seat_welds.iter().rev().map(AsRef::as_ref));
         let mut pose = seat_pose(view, welds, root_key, self.released_seat_weld.as_deref(),
             class_parents, &mut self.seat_rig, |seat| ColliderMemo::seat_base(
-                &self.collider_memo.welds, &mut self.collider_memo.seat_mount, view, seat));
+                &self.collider_memo.welds, &mut self.collider_memo.seat_mount, view, class_parents, seat));
         for control in controls {
             match control["kind"].as_str() {
                 Some("Gravity") => {
@@ -5951,6 +5996,46 @@ mod tests {
     }
 
     #[test]
+    fn received_socket_colliders_follow_nested_bones_and_release_nonkinematic_links() {
+        use serde_json::json;
+        for class in ["RigidConstraint", "AnimationConstraint"] {
+            let mut source = received_world(7.0).to_snapshot();
+            let frame = |x: i32| json!({"position":[x,0,0],"rotation_id":2});
+            source["nodes"].as_array_mut().unwrap().extend([
+                json!({"id":"1:300","class_name":"Part","parent":"1:4","properties":{
+                    "Anchored":true,"CanCollide":false,"CFrame":frame(20)}}),
+                json!({"id":"1:301","class_name":"Part","parent":"1:4","properties":{
+                    "Anchored":false,"CanCollide":true,"Size":{"$vector3":[1,1,1]},"CFrame":frame(40)}}),
+                json!({"id":"1:302","class_name":"Bone","parent":"1:300","properties":{
+                    "CFrame":frame(2),"Transform":{"position":[0,1,0],"rotation":[0,-1,0,1,0,0,0,0,1]}}}),
+                json!({"id":"1:303","class_name":"Attachment","parent":"1:302","properties":{"CFrame":frame(3)}}),
+                json!({"id":"1:304","class_name":"Attachment","parent":"1:301","properties":{"CFrame":frame(1)}}),
+                json!({"id":"1:305","class_name":class,"parent":"1:300","properties":{
+                    "Enabled":true,"Attachment0":{"$ref":"1:303"},"Attachment1":{"$ref":"1:304"},
+                    "IsKinematic":true,"Transform":frame(4)}}),
+            ]);
+            let mut world = rove_client_core::world::WorldStore::from_snapshot(&source).unwrap();
+            let parents = test_parents();
+            let mut memo = ColliderMemo::default();
+            let mut check = |world: &rove_client_core::world::WorldStore, center: [f64; 3]| {
+                let surfaces = received_surfaces_memo(&world.view(), &parents, None, None, None, &mut memo).0;
+                assert!(surfaces.iter().any(|c| c.center==center), "{class}: {center:?}");
+            };
+            let y = if class=="RigidConstraint" {3.} else {7.};
+            check(&world, [22.,y,0.]);
+            world.apply_delta(&json!({"version":1,"delta":true,"sequence":11,"actions":[
+                {"kind":"set","sequence":11,"id":"1:303","fields":{"CFrame":frame(6)}}
+            ]})).unwrap();
+            check(&world, [22.,y+3.,0.]);
+            let release = if class=="RigidConstraint" {json!({"Enabled":false})} else {json!({"IsKinematic":false})};
+            world.apply_delta(&json!({"version":1,"delta":true,"sequence":12,"actions":[
+                {"kind":"set","sequence":12,"id":"1:305","fields":release}
+            ]})).unwrap();
+            check(&world, [40.,0.,0.]);
+        }
+    }
+
+    #[test]
     fn motor_collider_follows_joint_edits_without_a_root_update() {
         for class in ["Motor", "Motor6D"] {
             let mut source = received_world(7.0).to_snapshot();
@@ -6528,6 +6613,32 @@ mod tests {
             }
             assert_eq!(p.collider_builds, 1);
         }
+    }
+
+    #[test]
+    fn occupied_seat_tracks_socket_edits_between_collision_builds() {
+        let mut world = head_primary_world(7, true);
+        world.apply_delta(&serde_json::json!({"version":1,"delta":true,"sequence":10,"actions":[
+            {"kind":"set","sequence":6,"id":"1:30","fields":{"Anchored":false}},
+            {"kind":"create","sequence":7,"node":{"id":"1:40","class_name":"Part","parent":"1:4",
+                "properties":{"Anchored":true,"CFrame":{"position":[20,1,10],"rotation_id":2}}}},
+            {"kind":"create","sequence":8,"node":{"id":"1:41","class_name":"Attachment","parent":"1:40",
+                "properties":{"CFrame":{"position":[2,0,0],"rotation_id":2}}}},
+            {"kind":"create","sequence":9,"node":{"id":"1:42","class_name":"Attachment","parent":"1:30","properties":{}}},
+            {"kind":"create","sequence":10,"node":{"id":"1:43","class_name":"RigidConstraint","parent":"1:40",
+                "properties":{"Attachment0":{"$ref":"1:42"},"Attachment1":{"$ref":"1:41"}}}}
+        ]})).unwrap();
+        let mut parents = test_parents();
+        parents.insert("Seat".into(), "Part".into());
+        let mut p = LocalPrediction::default();
+        let first = p.advance(&world.view(), &parents, "1:2", 42, 7, true, &[], 1.).unwrap().unwrap();
+        assert_eq!(first.position, [22.,3.,10.]);
+        world.apply_delta(&serde_json::json!({"version":1,"delta":true,"sequence":11,"actions":[
+            {"kind":"set","sequence":11,"id":"1:41","fields":{"CFrame":{"position":[5,0,0],"rotation_id":2}}}
+        ]})).unwrap();
+        let moved = p.advance(&world.view(), &parents, "1:2", 42, 7, true, &[], 1.02).unwrap().unwrap();
+        assert_eq!(moved.position, [25.,3.,10.]);
+        assert_eq!(p.collider_builds, 1);
     }
 
     #[test]
