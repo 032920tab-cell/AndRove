@@ -56,6 +56,41 @@ fn observe(
 struct Watches {
     entries: HashMap<Key, Watch>,
     refreshing: bool,
+    last: Option<Inputs>,
+}
+
+// Most VMs watch a single world. Avoid copying the observer list and
+// walking all listeners on every pose tick. Unknown history must rescan.
+struct Inputs {
+    world: Weak<RefCell<world::World>>,
+    topology: (u64, usize),
+    headers: world::HeaderMark,
+    cursor: world::SyncCursor,
+}
+impl Inputs {
+    fn capture(ctx: &WorldRef) -> Self {
+        let w = ctx.borrow();
+        Self {
+            world: Rc::downgrade(ctx),
+            topology: Graph::topology_mark(ctx),
+            headers: w.nodes.header_mark(),
+            cursor: w.nodes.sync_cursor(),
+        }
+    }
+
+    fn unchanged(&mut self) -> bool {
+        let Some(ctx) = self.world.upgrade() else { return false };
+        let w = ctx.borrow();
+        if self.topology != Graph::topology_mark(&ctx) || self.headers != w.nodes.header_mark() {
+            return false;
+        }
+        let mut changed = false;
+        if !w.nodes.general_changes_since(self.cursor, |_| changed = true) || changed {
+            return false;
+        }
+        self.cursor = w.nodes.sync_cursor();
+        true
+    }
 }
 #[derive(Clone, Default)]
 struct Registry(Rc<RefCell<Watches>>);
@@ -93,8 +128,13 @@ pub(crate) fn watch_signal(lua: &Lua, ctx: &WorldRef, id: &str, signal: &str) ->
     } else {
         return Ok(());
     };
-    refresh(lua)?;
     let r = registry(lua);
+    // Near capacity always prune disconnected listeners, allowing room
+    // for both VehicleSeat properties even on an otherwise idle world.
+    if r.0.borrow().entries.len() >= LIMIT - 1 {
+        r.0.borrow_mut().last = None;
+    }
+    refresh(lua)?;
     // Register both before the listener is attached. A second refresh
     // here would prune the first watch as not yet having any listeners.
     if signal == "Changed" && ctx.borrow().nodes.class_name(id) == Some("VehicleSeat") {
@@ -124,7 +164,13 @@ fn watch_property(lua: &Lua, ctx: &WorldRef, id: &str, key: &str, r: &Registry) 
         )
         .and_then(|g| observe(ctx, &g, &token, &mut HashMap::new()))
         .ok();
-        r.0.borrow_mut().entries.insert(
+        let mut state = r.0.borrow_mut();
+        if state.entries.is_empty() {
+            state.last = Some(Inputs::capture(ctx));
+        } else if state.last.as_ref().is_some_and(|inputs| inputs.world.as_ptr() != Rc::as_ptr(ctx)) {
+            state.last = None;
+        }
+        state.entries.insert(
             token,
             Watch {
                 world: Rc::downgrade(ctx),
@@ -143,6 +189,10 @@ pub(crate) fn refresh(lua: &Lua) -> mlua::Result<()> {
         if state.refreshing || state.entries.is_empty() {
             return Ok(());
         }
+        if state.last.as_mut().is_some_and(Inputs::unchanged) {
+            return Ok(());
+        }
+        state.last = None;
         state.refreshing = true;
         state
             .entries
@@ -168,6 +218,10 @@ pub(crate) fn refresh(lua: &Lua) -> mlua::Result<()> {
                 .or_insert_with(|| (ctx, Vec::new()))
                 .1
                 .push(key);
+        }
+        if worlds.len() == 1 {
+            let (ctx, _) = worlds.values().next().unwrap();
+            r.0.borrow_mut().last = Some(Inputs::capture(ctx));
         }
         let mut changes = Vec::new();
         for (_, (ctx, keys)) in worlds {
@@ -212,7 +266,9 @@ pub(crate) fn refresh(lua: &Lua) -> mlua::Result<()> {
         }
         Ok(())
     })();
-    r.0.borrow_mut().refreshing = false;
+    let mut state = r.0.borrow_mut();
+    state.refreshing = false;
+    if result.is_err() { state.last = None; }
     result
 }
 
@@ -238,24 +294,35 @@ fn observer_refresh_resolves_each_rigid_group_once() {
                 links[i]=w
             end
         end
+    "#).exec().unwrap();
+    ROOT_READS.with(|n| n.set(0));
+    lua.load(r#"
         for i,p in parts do
             p:GetPropertyChangedSignal("AssemblyRootPart"):Connect(function()
                 seen[i]=p.AssemblyRootPart
             end)
         end
     "#).exec().unwrap();
-    let check = |expected| {
+    assert_eq!(ROOT_READS.with(|n| n.get()), 12, "registration must not rescan earlier listeners");
+    let check = |edit: &str, expected| {
         ROOT_READS.with(|n| n.set(0));
+        lua.load(edit).exec().unwrap();
         refresh(&lua).unwrap();
         assert_eq!(ROOT_READS.with(|n| n.get()), expected);
     };
-    check(1);
-    lua.load("links[7].Enabled=false").exec().unwrap();
-    check(2);
-    lua.load("parts[12].RootPriority=100").exec().unwrap();
-    check(2);
+    refresh(&lua).unwrap();
+    check("", 0);
+    check("parts[2].Color=Color3.new(1,0,0)", 0);
+    let part = lua.load("return parts[3]").eval::<Value>().unwrap();
+    ctx.borrow_mut().nodes.pose_data_mut(&world::instance_id(&part).unwrap()).unwrap()
+        .local_overrides.insert("AssemblyLinearVelocity".into(), json!({"$vector3":[1,0,0]}));
+    check("", 0);
+    check("links[7].Enabled=false", 2);
+    check("parts[12].RootPriority=100", 2);
     crate::rust_host::scheduler::step(&lua, &queue, std::time::Instant::now(), std::time::Duration::from_secs(1));
     lua.load("for i=7,12 do assert(seen[i]==parts[12]) end; assert(seen[1]==nil)").exec().unwrap();
-    lua.load("links[7].Enabled=true").exec().unwrap();
-    check(1);
+    check("links[7].Enabled=true", 1);
+    check("parts[12].RootPriority=0", 1);
+    check("parts[4].Name='HumanoidRootPart'", 1);
+    lua.load("assert(parts[1].AssemblyRootPart==parts[4])").exec().unwrap();
 }
