@@ -107,6 +107,7 @@ pub(crate) fn character_parts(
 }
 
 /// What `character_parts` reads from the world: everything but the root's pose.
+#[derive(Debug)]
 struct Structure {
     root: String,
     /// (part a, part b, pose of b relative to a)
@@ -276,12 +277,13 @@ impl Structure {
 /// when a node record under the character changed (records are copied on
 /// write, so an unchanged record is the same allocation). The physics tick
 /// asks every frame; the character rarely changes.
-#[derive(Default)]
+#[derive(Default, Debug)]
 pub(crate) struct CharacterPartsCache {
     key: Option<(String, String, usize)>,
     records: Vec<rove_client_core::world::ReadOnlyNode>,
     structure: Option<Structure>,
     pub(crate) rebuilds: u64,
+    limb_offset: Option<(String, Frame)>,
 }
 
 impl CharacterPartsCache {
@@ -293,15 +295,37 @@ impl CharacterPartsCache {
         root: &str,
         root_pose: Frame,
     ) -> Vec<CharacterPart> {
-        let key = (character.to_owned(), root.to_owned(), parents as *const _ as usize);
-        if self.key.as_ref() != Some(&key) || !self.unchanged(view, character) {
+        self.refresh(view, parents, character, root);
+        self.structure.as_ref().map_or_else(Vec::new, |s| s.pose(root_pose))
+    }
+
+    /// Seat welds can bind a limb even when it has no touch primitive.
+    pub(crate) fn limb_offset(&mut self, view: &WorldView, parents: &HashMap<String, String>,
+        character: &str, root: &str, limb: &str) -> Option<Frame> {
+        self.refresh(view, parents, character, root);
+        if let Some((id, frame)) = &self.limb_offset {
+            if id == limb { return Some(*frame); }
+        }
+        let rig = self.structure.as_ref()?;
+        let identity = ([0.; 3], [1., 0., 0., 0., 1., 0., 0., 0., 1.]);
+        let offset = rig.joined(identity).into_iter().chain(rig.rest.iter().cloned())
+            .find(|(id, _)| id == limb)?;
+        let frame = offset.1;
+        self.limb_offset = Some(offset);
+        Some(frame)
+    }
+
+    fn refresh(&mut self, view: &WorldView, parents: &HashMap<String, String>, character: &str, root: &str) {
+        let schema = parents as *const _ as usize;
+        let same = self.key.as_ref().is_some_and(|(c, r, p)| c == character && r == root && *p == schema);
+        if !same || !self.unchanged(view, character) {
+            self.limb_offset = None;
             let mut records = Vec::new();
             self.structure = structure(view, parents, character, root, |node| records.push(node.clone()));
             self.records = records;
-            self.key = Some(key);
+            self.key = Some((character.to_owned(), root.to_owned(), schema));
             self.rebuilds += 1;
         }
-        self.structure.as_ref().map_or_else(Vec::new, |s| s.pose(root_pose))
     }
 
     /// The same walk as `structure`, comparing each node's record.

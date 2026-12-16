@@ -2393,6 +2393,7 @@ pub struct LocalPrediction {
     /// Welds created since the session began that may be a SeatWeld
     /// (the server's seat holding a root); bounded.
     seat_welds: Vec<String>,
+    seat_rig: Option<Box<crate::character_contacts::CharacterPartsCache>>,
     /// The seat holding this character, while seated.
     seated_on: Option<String>,
     /// The SeatWeld holding it then.
@@ -2457,6 +2458,7 @@ impl LocalPrediction {
         self.last_received_walk_speed = None;
         self.jump_hold = None;
         self.seated_on = None;
+        self.seat_rig = None;
         self.seat_weld = None;
         self.released_seat_weld = None;
         self.jumped_off_seat = false;
@@ -2517,6 +2519,7 @@ impl Default for LocalPrediction {
             last_simulated_binding: None,
             last_rejected: None,
             seat_welds: Vec::new(),
+            seat_rig: None,
             seated_on: None,
             seat_weld: None,
             released_seat_weld: None,
@@ -3381,7 +3384,8 @@ impl LocalPrediction {
         // welds the occupant's root to it); the Humanoid neither walks nor
         // falls until the weld goes (a jump, Sit = false or the server).
         let root_id = StackInstanceKey::new(simulator.binding().root_part_id);
-        match seat_pose(view, &self.seat_welds, root_id.as_str(), self.released_seat_weld.as_deref()) {
+        match seat_pose(view, &self.seat_welds, root_id.as_str(), self.released_seat_weld.as_deref(),
+            class_parents, &mut self.seat_rig) {
             Some((position, rotation, seat, weld)) => {
                 if self.seated_on.as_deref() != Some(seat.as_str()) {
                     *self.resets.entry("seated").or_default() += 1;
@@ -3405,6 +3409,7 @@ impl LocalPrediction {
                 self.intent = MovementIntent { direction: [0.0; 3] };
             }
             None if self.seated_on.take().is_some() => {
+                self.seat_rig = None;
                 self.seat_weld = None;
                 // Out of the seat: the controller takes the body again from
                 // where the seat left it (in the air when it jumped out).
@@ -3579,14 +3584,15 @@ impl LocalPrediction {
     }
 }
 
-/// Where the server's SeatWeld holds `root`: the seat's received pose times
-/// C0 times C1 inverse (Part0 the seat, Part1 the root), and the seat. Only
-/// welds the session saw created are checked (`seat_welds`).
+/// Solve the weld in either direction, then undo any root-to-limb
+/// transform to place the character root rather than the welded limb.
 fn seat_pose(
     view: &WorldView,
     welds: &[String],
     root: &str,
     released: Option<&str>,
+    parents: &HashMap<String, String>,
+    rig: &mut Option<Box<crate::character_contacts::CharacterPartsCache>>,
 ) -> Option<([f64; 3], [f64; 9], String, String)> {
     use crate::character_contacts::{inverse, mul, parse_frame, received_frame};
     for weld in welds.iter().rev() {
@@ -3601,20 +3607,30 @@ fn seat_pose(
         let part0 = received_reference(view.get_property(weld, "Part0"));
         // Match the host's occupant resolution in either weld order. The
         // offset on the root side is always the one to invert.
-        let (seat, seat_key, root_key) = match (part0, part1) {
-            (Some(a), Some(b)) if b == root => (a, "C0", "C1"),
-            (Some(a), Some(b)) if a == root => (b, "C1", "C0"),
+        let (seat, part, seat_key, root_key) = match (part0, part1) {
+            (Some(a), Some(b)) if view.parent(weld) == Some(a.as_str()) => (a, b, "C0", "C1"),
+            (Some(a), Some(b)) if view.parent(weld) == Some(b.as_str()) => (b, a, "C1", "C0"),
             _ => continue,
         };
-        if !matches!(view.class_name(&seat), Some("Seat" | "VehicleSeat"))
-            || view.parent(weld) != Some(seat.as_str())
-        {
+        if !matches!(view.class_name(&seat), Some("Seat" | "VehicleSeat")) {
             continue;
         }
+        let limb = if part == root {
+            None
+        } else {
+            let Some(character) = view.parent(root) else { continue };
+            let Some(parent) = view.parent(&part) else { continue };
+            if parent != character && !(matches!(view.class_name(parent), Some("Accessory" | "Hat"))
+                && view.parent(parent) == Some(character)) { continue; }
+            let Some(offset) = rig.get_or_insert_with(Default::default)
+                .limb_offset(view, parents, character, root, &part) else { continue };
+            Some(offset)
+        };
         let Some(seat_offset) = view.get_property(weld, seat_key).as_ref().and_then(parse_frame) else { continue };
         let Some(root_offset) = view.get_property(weld, root_key).as_ref().and_then(parse_frame) else { continue };
         let Some(base) = received_frame(view, &seat) else { continue };
         let pose = mul(&mul(&base, &seat_offset), &inverse(&root_offset));
+        let pose = limb.map_or(pose, |offset| mul(&pose, &inverse(&offset)));
         return Some((pose.0, pose.1, seat, weld.clone()));
     }
     None
@@ -5681,6 +5697,37 @@ mod tests {
             .expect("owned now");
         assert!((frame.position[0] - 5.0).abs() < 1e-6 && (frame.position[2] - 6.0).abs() < 1e-6, "{:?}", frame.position);
         assert_eq!(prediction.report()["accepted_pivots"], 1);
+    }
+
+    #[test]
+    fn seat_weld_to_a_character_limb_uses_the_joint_offset_even_without_touch() {
+        let mut world = head_primary_world(7, true);
+        world.apply_delta(&serde_json::json!({"version":1,"delta":true,"sequence":8,"actions":[
+            {"kind":"set","sequence":6,"id":"1:31","fields":{"Part1":{"$ref":"1:9"}}},
+            {"kind":"set","sequence":7,"id":"1:9","fields":{"CanTouch":false}},
+            {"kind":"create","sequence":8,"node":{"id":"1:33","class_name":"Motor6D","parent":"1:6",
+                "properties":{"Part0":{"$ref":"1:6"},"Part1":{"$ref":"1:9"},
+                "C0":{"position":[0,-1,0],"rotation_id":2},"C1":{"position":[0,0,0],"rotation_id":2}}}}
+        ]})).unwrap();
+        let mut parents = test_parents();
+        parents.insert("Motor6D".into(), "JointInstance".into());
+        let mut p = LocalPrediction::default();
+        p.note_weld("1:31");
+        for (seq, dy) in [(8, 1.), (9, 2.)] {
+            if seq == 9 {
+                world.apply_delta(&serde_json::json!({"version":1,"delta":true,"sequence":9,"actions":[
+                    {"kind":"set","sequence":9,"id":"1:33","fields":{"C0":{"position":[0,-2,0],"rotation_id":2}}}
+                ]})).unwrap();
+            }
+            let frame = p.advance(&world.view(), &parents, "1:2", 42, 7, true, &[], seq as f64).unwrap().unwrap();
+            assert_eq!(frame.position, [10., 3. + dy, 10.]);
+            assert_eq!(frame.humanoid_state, 13);
+        }
+        world.apply_delta(&serde_json::json!({"version":1,"delta":true,"sequence":10,"actions":[
+            {"kind":"set","sequence":10,"id":"1:31","fields":{"Part1":{"$ref":"1:20"}}}
+        ]})).unwrap();
+        p.advance(&world.view(), &parents, "1:2", 42, 7, true, &[], 10.).unwrap();
+        assert!(p.seated_on.is_none());
     }
 
     #[test]
