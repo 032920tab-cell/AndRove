@@ -1829,6 +1829,13 @@ fn parse_size_json(v: &Json) -> Option<[f64; 3]> {
     Some(out)
 }
 
+#[test]
+fn camera_frames_distinguish_absent_and_invalid_rotations() {
+    assert_eq!(parse_cframe_json(&json!({"position":[1,2,3]})).unwrap().1, IDENTITY_ROT);
+    assert!(parse_cframe_json(&json!({"position":[1,2,3],"rotation_id":99})).is_none());
+    assert!(parse_cframe_json(&json!({"position":[1,2,3],"rotation":"bad"})).is_none());
+}
+
 #[inline]
 fn parse_cframe_json(v: &Json) -> Option<([f64; 3], [f64; 9], bool)> {
     let inner = v.get("$cframe").unwrap_or(v);
@@ -1847,9 +1854,7 @@ fn parse_cframe_json(v: &Json) -> Option<([f64; 3], [f64; 9], bool)> {
     // A received CFrame may carry a rotation id (24 axis-aligned rotations,
     // 2 is the identity) or a packed quaternion instead of nine numbers.
     let Some(r_val) = inner.get("rotation").filter(|value| value.is_array()) else {
-        let Some(rot) = inner.as_object().and_then(super::cframe::wire_rotation) else {
-            return Some((pos, IDENTITY_ROT, true));
-        };
+        let rot = super::cframe::compact_or_position_only(inner.as_object()?)?;
         let is_id = validate_part_rot(&rot)?;
         return Some((pos, rot, is_id));
     };

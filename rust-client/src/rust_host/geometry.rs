@@ -246,9 +246,8 @@ fn parse_frame_inner(inner: &Json) -> mlua::Result<([f64; 3], [f64; 9], bool)> {
     // or a packed quaternion. A part turned 90 degrees arrives that way, and
     // reading it as unrotated put the part's box across the wrong axis.
     let Some(value) = inner.get("rotation").filter(|value| value.is_array()) else {
-        let Some(rot) = inner.as_object().and_then(super::cframe::wire_rotation) else {
-            return Ok((pos, IDENTITY_ROT, true));
-        };
+        let rot = inner.as_object().and_then(super::cframe::compact_or_position_only)
+            .ok_or_else(|| err("ray query needs a rigid part rotation"))?;
         let is_identity = validate_rotation(&rot)?;
         return Ok((pos, rot, is_identity));
     };
@@ -2031,6 +2030,19 @@ fn parse_size_ref(v: &Json) -> Option<[f64; 3]> {
     Some(x)
 }
 
+#[test]
+fn query_frames_distinguish_absent_and_invalid_rotations() {
+    let position = json!({"position":[1,2,3]});
+    assert_eq!(parse_frame_inner(&position).unwrap().1, IDENTITY_ROT);
+    assert_eq!(parse_frame_ref(&position, true).unwrap().1, IDENTITY_ROT);
+    for mut raw in [json!({"rotation_id":1}), json!({"rotation_id":99}),
+                    json!({"rotation":"bad"}), json!({"rotation_id":0,"packed_rotation":"zz"})] {
+        raw["position"] = json!([1,2,3]);
+        assert!(parse_frame_inner(&raw).is_err());
+        assert!(parse_frame_ref(&json!({"$cframe":raw}), false).is_none());
+    }
+}
+
 #[inline]
 fn parse_frame_ref(v: &Json, allow_untagged: bool) -> Option<([f64; 3], [f64; 9], bool)> {
     let inner = match v.get("$cframe") {
@@ -2053,9 +2065,7 @@ fn parse_frame_ref(v: &Json, allow_untagged: bool) -> Option<([f64; 3], [f64; 9]
     // A rotation id or packed quaternion instead of nine numbers (see
     // `parse_frame_inner`).
     let Some(rot_val) = inner.get("rotation").filter(|value| value.is_array()) else {
-        let Some(rot) = inner.as_object().and_then(super::cframe::wire_rotation) else {
-            return Some((pos, IDENTITY_ROT, true));
-        };
+        let rot = super::cframe::compact_or_position_only(inner.as_object()?)?;
         let is_identity = validate_rotation(&rot).ok()?;
         return Some((pos, rot, is_identity));
     };

@@ -8749,8 +8749,10 @@ pub(super) fn read_part_frame(ctx: &world::WorldRef, id: &str) -> Option<([f64; 
     {
         return Some(cf);
     }
-    if let Some(cf) = read_cframe_prop(ctx, id, "CFrame") {
-        return Some(cf);
+    if let Ok(value) = world::get_property(ctx, id, "CFrame") {
+        if !value.is_null() {
+            return parse_cframe_json(&value);
+        }
     }
     if ctx.borrow().nodes.class_name(id) == Some("Terrain") {
         return Some(([0.; 3], IDENTITY_ROT));
@@ -8819,8 +8821,7 @@ fn parse_cframe_json(v: &Json) -> Option<([f64; 3], [f64; 9])> {
     }
     // Match ray queries and camera geometry, including optional CFrames
     // whose rotation is a compact selector or packed quaternion.
-    let rot = raw.as_object().and_then(crate::rust_host::cframe::wire_rotation)
-        .unwrap_or(IDENTITY_ROT);
+    let rot = crate::rust_host::cframe::compact_or_position_only(raw.as_object()?)?;
     Some((pos, rot))
 }
 
@@ -9072,6 +9073,18 @@ mod tests {
             assert_eq!(active.len(), 2);
             assert!(active.contains("moving") && active.contains("rotating"));
         }
+    }
+
+    #[test]
+    fn invalid_part_rotation_cannot_fall_back_to_position() {
+        let (_lua, ctx, _) = setup_world(vec![json!({
+            "id":"body","class_name":"Part","parent":"ws","name":"Body",
+            "properties":{"Position":{"$vector3":[1,2,3]},
+                "CFrame":{"$cframe":{"position":[1,2,3],"rotation_id":99}}}
+        })]);
+        assert!(read_part_frame(&ctx, "body").is_none());
+        let position = json!({"position":[1,2,3]});
+        assert_eq!(parse_cframe_json(&position), Some(([1.,2.,3.], IDENTITY_ROT)));
     }
 
     #[test]

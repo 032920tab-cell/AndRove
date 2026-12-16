@@ -1657,6 +1657,15 @@ pub(crate) fn wire_rotation(raw: &serde_json::Map<String, Json>) -> Option<[f64;
     }
 }
 
+/// Geometry accepts position-only frames, but a supplied rotation that
+/// cannot be decoded is not evidence of an axis-aligned body.
+pub(crate) fn compact_or_position_only(raw: &serde_json::Map<String, Json>) -> Option<[f64; 9]> {
+    if !raw.contains_key("rotation") && !raw.contains_key("rotation_id") && !raw.contains_key("packed_rotation") {
+        return Some(IDENTITY_ROT);
+    }
+    wire_rotation(raw)
+}
+
 /// The rotation Roblox's wire format names by a small id instead of nine numbers: one of
 /// the 24 axis-aligned rotations, `id = 6 * right + up + 1`, where `right` and `up` are the
 /// faces (Right, Top, Back, Left, Bottom, Front) its first two columns point at.

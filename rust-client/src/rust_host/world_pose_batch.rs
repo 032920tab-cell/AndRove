@@ -55,9 +55,9 @@ fn non_finite_cframe(key: &str, value: &Json) -> bool {
     let Some(cf) = value.get("$cframe") else { return false };
     [("position", 3), ("rotation", 9)].iter().any(|(name, count)| {
         match cf.get(*name).and_then(Json::as_array) {
-            // A missing rotation is fine only for an Attachment's CFrame, which
-            // the batch checks itself; elsewhere it can't be applied either.
-            None => *name == "position" || key != "CFrame",
+            // Compact rotations need decoding during validation. Don't drop
+            // a valid Transform or silently filter a malformed selector.
+            None => *name == "position",
             Some(v) => v.len() != *count
                 || v.iter().any(|n| n.as_f64().is_none_or(|f| !f.is_finite() || f.abs() > f32::MAX as f64)),
         }
@@ -232,15 +232,20 @@ fn commit_pose(
                     "CFrame" | "CoordinateFrame" | "WorldPivot" | "Transform" | "C0" | "C1"
                 ) {
                     let cf = value
-                        .get("$cframe")
+                        .get_mut("$cframe")
                         .ok_or_else(|| error("pose field requires a CFrame"))?;
-                    // non_finite_cframe already checked dimensions, numbers
-                    // and range. Its only exception is a missing rotation
-                    // on CFrame; only an attachment can accept that shorthand.
-                    if key == "CFrame" && !cf.get("rotation").is_some_and(Json::is_array)
-                        && !(attachment && cf.get("rotation").is_none())
-                    {
-                        return Err(mlua::Error::RuntimeError(format!("pose field {key} requires a complete finite CFrame")));
+                    if !cf.get("rotation").is_some_and(Json::is_array) {
+                        let position_only = attachment && key == "CFrame"
+                            && cf.get("rotation").is_none() && cf.get("rotation_id").is_none()
+                            && cf.get("packed_rotation").is_none();
+                        if !position_only {
+                            let rotation = cf.as_object().and_then(crate::rust_host::cframe::wire_rotation)
+                                .ok_or_else(|| error(&format!("pose field {key} requires a complete finite CFrame")))?;
+                            let fields = cf.as_object_mut().unwrap();
+                            fields.remove("rotation_id");
+                            fields.remove("packed_rotation");
+                            fields.insert("rotation".into(), json!(rotation));
+                        }
                     }
                 } else if value
                     .get("$vector3")
@@ -493,6 +498,42 @@ mod tests {
                 assert_eq!(rows[0]["property"], "Position");
                 assert_eq!(rows[0]["value"], position);
             }
+        }
+    }
+
+    #[test]
+    fn compact_pose_batch_preserves_rotations_and_rejects_invalid_endpoints_atomically() {
+        let ctx = Rc::new(RefCell::new(World::from_snapshot(
+            &json!({"version":1,"sequence":1,"nodes":[
+                {"id":"part","class_name":"Part","name":"Part","properties":{}},
+                {"id":"bone","class_name":"Bone","name":"Bone","parent":"part","properties":{}}
+            ]}), None,
+        ).unwrap()));
+        let mut part = write("part");
+        part.fields["CFrame"]["$cframe"] = json!({"position":[1,2,3],"rotation_id":3});
+        let mut bone = PoseWrite {
+            id: "bone".into(),
+            fields: [("Transform".into(), json!({"$cframe":{
+                "position":[0,1,0],"rotation":"000000000000"
+            }}))].into_iter().collect(),
+        };
+        let changes = apply_pose_batch(&ctx, [part, bone.clone()], false).unwrap();
+        assert_eq!(changes.len(), 2);
+        let revision = ctx.borrow().local_revision;
+        let part_frame = get_property(&ctx, "part", "CFrame").unwrap();
+        let bone_frame = get_property(&ctx, "bone", "Transform").unwrap();
+        let rotation = |v: &Json| crate::rust_host::movement::cframe_from_json(v).unwrap().rotation;
+        assert_eq!(rotation(&part_frame), [1.,0.,0.,0.,0.,-1.,0.,1.,0.]);
+        assert_eq!(rotation(&bone_frame), [1.,0.,0.,0.,-1.,0.,0.,0.,-1.]);
+        for bad in [json!({"rotation_id":99}), json!({"rotation":1}),
+                    json!({"rotation_id":0,"packed_rotation":"bad"})] {
+            let mut raw = bad;
+            raw["position"] = json!([1,2,3]);
+            bone.fields["Transform"]["$cframe"] = raw;
+            assert!(apply_pose_batch(&ctx, [write("part"), bone.clone()], false).is_err());
+            assert_eq!(ctx.borrow().local_revision, revision);
+            assert_eq!(get_property(&ctx, "part", "CFrame").unwrap(), part_frame);
+            assert_eq!(get_property(&ctx, "bone", "Transform").unwrap(), bone_frame);
         }
     }
 
