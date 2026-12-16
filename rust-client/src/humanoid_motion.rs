@@ -221,10 +221,31 @@ impl Motion {
         let can = match self.state {
             CLIMBING | SEATED | SWIMMING => true,
             RUNNING | LANDED | FREEFALL => {
-                let gap = if self.settling { 2.5 } else { LAND_TOLERANCE };
-                self.grounded || (self.velocity[1] <= 0.0
-                    && probe_floor(world, self.position, dims, params, dims.leg + gap, scratch)
-                        .is_some_and(|f| f.height - (self.position[1] - dims.root_half[1] - dims.leg) <= 0.25))
+                // Trust a received grounded pose before its first sample.
+                // A sampled contact, however, belongs to the previous step:
+                // the supporting surface may have moved or streamed out.
+                if self.grounded && self.floor.is_none() {
+                    true
+                } else {
+                    let gap = if self.grounded { GROUND_SNAP }
+                        else if self.settling { 2.5 } else { LAND_TOLERANCE };
+                    let supported = (self.grounded || self.velocity[1] <= 0.0)
+                        && probe_floor(world, self.position, dims, params, dims.leg + gap, scratch)
+                            .is_some_and(|f| {
+                                let feet = self.position[1] - dims.root_half[1] - dims.leg;
+                                // Downhill motion lags the sampled surface. Compare
+                                // with its last height, not just the moving feet.
+                                let reference = self.floor.filter(|_| self.grounded)
+                                    .map_or(feet, |old| feet.min(old.height));
+                                f.height <= feet + 0.25
+                                    && (!self.grounded || f.height >= reference - 0.2)
+                            });
+                    if !supported {
+                        self.grounded = false;
+                        self.floor = None;
+                    }
+                    supported
+                }
             }
             _ => false,
         };
@@ -1081,6 +1102,20 @@ mod tests {
         let states = run(&world, &mut m, input([1.0, 0.0, 0.0]), 1.0);
         assert_eq!(states, vec![FREEFALL, LANDED, RUNNING]);
         assert!((m.position[1] - 3.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn takeoff_follows_a_running_character_up_and_down_a_ramp() {
+        let rot = [0., 0., 1., 0., 1., 0., -1., 0., 0.];
+        let wedge = Collider::new(ShapeKind::Wedge, [10., 5., 0.], rot, [10., 10., 20.], false).unwrap();
+        let world = floor_world(vec![wedge]);
+        for direction in [-1., 1.] {
+            let mut m = Motion::new([10., 8., 0.], [0.; 3], true);
+            run(&world, &mut m, input([direction, 0., 0.]), 0.04);
+            assert!(m.grounded && m.floor.is_some());
+            assert!(m.request_jump(&world, &r15(), &params(), 50., &mut Vec::new()), "{m:?}");
+            assert_eq!(m.state, JUMPING);
+        }
     }
 
     #[test]

@@ -644,6 +644,7 @@ impl LivePhysicsSimulator {
         self.walk_speed = walk_speed;
         self.set_surfaces(surfaces);
         self.stepper = humanoid_motion::Stepper::new(gravity);
+        self.motion.clear_floor_after_pivot();
         self.sync_motion_from_body();
         self.last_call_at = None;
         self.last_frame_at = None;
@@ -836,9 +837,9 @@ impl LivePhysicsSimulator {
         let dims = self.dimensions();
         let params = self.motion_params();
         let jumped = self.motion.request_jump(&self.surfaces, &dims, &params, speed, &mut self.scratch);
+        self.state.grounded = self.motion.grounded;
         if jumped {
             self.state.velocity[1] = speed;
-            self.state.grounded = false;
         }
         Ok(jumped)
     }
@@ -4353,6 +4354,30 @@ mod tests {
         let mut falling = LivePhysicsSimulator::from_received(snapshot()).unwrap();
         falling.step_once([0.; 3], None, None).unwrap();
         assert_eq!(falling.apply_jump(50.), Ok(false));
+    }
+
+    #[test]
+    fn local_jump_rechecks_sampled_floor_after_streaming() {
+        for top in [None, Some(-0.5), Some(0.)] {
+            let mut body = snapshot();
+            let mut sim = LivePhysicsSimulator::from_received(body.clone()).unwrap();
+            sim.advance(1., idle()).unwrap();
+            for tick in 1..=10 {
+                sim.advance(1. + tick as f64 * 0.02, idle()).unwrap();
+            }
+            assert!(sim.state.grounded && sim.motion.floor.is_some());
+            body.surfaces.clear();
+            if let Some(y) = top {
+                body.surfaces.push(Aabb::new([-10., -1., -10.], [10., y, 10.]).unwrap());
+            }
+            sim.set_surfaces(LivePhysicsSimulator::from_received(body).unwrap().surfaces);
+            let supported = top == Some(0.);
+            assert_eq!(sim.apply_jump(50.), Ok(supported), "top={top:?}");
+            assert!(!sim.state.grounded && sim.motion.floor.is_none());
+            let frame = sim.advance(1.22, idle()).unwrap();
+            assert!(!frame.grounded);
+            assert_eq!(frame.velocity[1] > 0., supported);
+        }
     }
 
     #[test]
