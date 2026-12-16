@@ -400,8 +400,9 @@ struct ClusterEntry {
     log2: u8,
     /// Chunk coordinate (units of 2^(log2 + lod) voxels).
     position: [i32; 3],
-    /// None: an empty (all-air) chunk. Runs are kept only at LOD 0.
+    /// Expanded voxels only for export. Physics keeps validated byte ranges.
     cells: Option<Vec<Voxel>>,
+    water_runs: Option<std::ops::Range<usize>>,
     // Physics-only shortcut. Some([0,0]) clears an entire dry chunk.
     uniform_water: Option<[u8;2]>,
 }
@@ -458,7 +459,6 @@ fn read_runs(data: &[u8], cells: usize, mut emit:impl FnMut(Voxel,usize)) -> Res
 /// change-box list after each entry.
 fn parse_cluster_entries(data: &[u8], boxes: bool, physics:bool) -> Result<Vec<ClusterEntry>, String> {
     let mut entries = Vec::new();
-    let mut expansion=1usize<<20;
     let mut tiles=16384usize;
     let mut at = 0;
     let mut position = [0i32; 3];
@@ -490,6 +490,7 @@ fn parse_cluster_entries(data: &[u8], boxes: bool, physics:bool) -> Result<Vec<C
         at += 1;
         let count=1usize << (3*log2 as usize);
         let mut uniform_water=None;
+        let mut water_runs=None;
         if physics && lod==0 {
             tiles=tiles.checked_sub((count/512).max(1)).ok_or("cluster tile budget")?;
         }
@@ -498,7 +499,7 @@ fn parse_cluster_entries(data: &[u8], boxes: bool, physics:bool) -> Result<Vec<C
         } else if lod!=0 {
             at+=read_runs(&data[at..],count,|_,_|{})?;
             None
-        } else if physics && log2>=3 {
+        } else if physics {
             // Compare liquid occupancy directly on runs. Different dry
             // materials are all equivalent for the water cache.
             let mut first=None;
@@ -507,18 +508,14 @@ fn parse_cluster_entries(data: &[u8], boxes: bool, physics:bool) -> Result<Vec<C
                 let pair=liquid_layer(voxel);
                 mixed|=*first.get_or_insert(pair)!=pair;
             })?;
-            if mixed {
-                expansion=expansion.checked_sub(count).ok_or("cluster cell budget")?;
-                let mut cells=Vec::with_capacity(count);
-                at+=read_runs(&data[at..],count,|v,n|cells.extend(std::iter::repeat_n(v,n)))?;
-                Some(cells)
+            if mixed || log2<3 {
+                water_runs=Some(at..at+bytes);
             } else {
-                at+=bytes;
                 uniform_water=first;
-                None
             }
+            at+=bytes;
+            None
         } else {
-            if physics { expansion=expansion.checked_sub(count).ok_or("cluster cell budget")?; }
             let mut cells=Vec::with_capacity(count);
             at+=read_runs(&data[at..],count,|v,n|cells.extend(std::iter::repeat_n(v,n)))?;
             Some(cells)
@@ -530,7 +527,7 @@ fn parse_cluster_entries(data: &[u8], boxes: bool, physics:bool) -> Result<Vec<C
                 return Err("truncated cluster change boxes".into());
             }
         }
-        if lod==0 {entries.push(ClusterEntry { log2, position, cells, uniform_water });}
+        if lod==0 {entries.push(ClusterEntry { log2, position, cells, uniform_water, water_runs });}
     }
     Ok(entries)
 }
@@ -610,16 +607,16 @@ fn write_entry(grid: &mut Grid, entry: &ClusterEntry) {
 /// Apply one cluster packet (id 141) to `grid`. Only full-resolution (LOD 0)
 /// chunks are written; coarser LOD chunks are skipped.
 pub fn apply_cluster_packet(grid: &mut Grid, packet: &[u8]) -> Result<(), String> {
-    for entry in &cluster_entries(packet,false)? {
+    for entry in &cluster_entries(packet,false)?.0 {
         write_entry(grid,entry);
     }
     Ok(())
 }
 
-fn cluster_entries(packet:&[u8], physics:bool) -> Result<Vec<ClusterEntry>,String> {
+fn cluster_entries(packet:&[u8], physics:bool) -> Result<(Vec<ClusterEntry>,Vec<u8>),String> {
     let (frame, raw_len) = cluster_stream(packet)?;
     if raw_len == 0 {
-        return Ok(Vec::new());
+        return Ok((Vec::new(),Vec::new()));
     }
     let data = zstd::bulk::decompress(frame, raw_len).map_err(|e| format!("cluster zstd: {e}"))?;
     if data.len() != raw_len {
@@ -635,7 +632,7 @@ fn cluster_entries(packet:&[u8], physics:bool) -> Result<Vec<ClusterEntry>,Strin
             Err(_) => return Err(error),
         },
     };
-    Ok(entries)
+    Ok((entries,if physics {data} else {Vec::new()}))
 }
 
 // Physics keeps only wet tiles. Uniform lakes use a single pair of
@@ -791,43 +788,83 @@ impl Liquid {
         };
         (pair[1]>pair[0]).then_some(pair)
     }
+    fn write_layer(&mut self,key:[i32;3],tile:&[[u8;2];512]) {
+        if tile.iter().all(|v|*v==tile[0]) {
+            if tile[0]==[0;2] {self.clear_tile(key);}
+            else {self.insert_tile(key,Layer::Uniform(tile[0]));}
+        } else if let Some(WetTile {layer:Layer::Cells(cells),..})=self.tiles.get_mut(&key) {
+            **cells=*tile;
+        } else {
+            self.insert_tile(key,Layer::Cells(Box::new(*tile)));
+        }
+    }
+
     pub(crate) fn receive(&mut self,packet:&[u8]) {
-        let Ok(entries)=cluster_entries(packet,true) else {return};
+        let Ok((entries,data))=cluster_entries(packet,true) else {return};
+        // Runs advance X, Z, Y. Buffer only eight Y layers, arranged
+        // in tile order, so each completed tile is committed once.
+        let mut slab=Vec::new();
         for entry in entries {
             let side=1usize<<entry.log2;
             let origin=entry.position.map(|v|i64::from(v)*side as i64);
             if origin.iter().any(|&v|v<i32::MIN as i64 || v+side as i64>i32::MAX as i64) {continue;}
             let origin=origin.map(|v|v as i32);
-            let block=side.min(8);
-            for y in (0..side).step_by(block) {
-                for z in (0..side).step_by(block) {
-                    for x in (0..side).step_by(block) {
-                        let (key,offset)=Self::key([origin[0]+x as i32,origin[1]+y as i32,origin[2]+z as i32]);
-                        if entry.cells.is_none() && block==8 {
-                            match entry.uniform_water {
-                                Some(pair) if pair[1]>pair[0]=>self.insert_tile(key,Layer::Uniform(pair)),
-                                _=>self.clear_tile(key),
-                            }
-                            continue;
+            let (base,offset)=Self::key(origin);
+            if side<8 {
+                let mut tile=match self.tiles.get(&base).map(|t|&t.layer) {
+                    Some(Layer::Cells(c))=>**c,
+                    Some(Layer::Uniform(pair))=>[*pair;512],
+                    None=>[[0;2];512],
+                };
+                let mut index=0;
+                let mut fill=|v,n| {
+                    let pair=liquid_layer(v);
+                    for _ in 0..n {
+                        let x=index%side;
+                        let z=index/side%side;
+                        let y=index/(side*side);
+                        tile[offset+x+8*z+64*y]=pair;
+                        index+=1;
+                    }
+                };
+                if let Some(range)=entry.water_runs {
+                    read_runs(&data[range],side.pow(3),fill).expect("validated terrain runs");
+                } else {fill(AIR,side.pow(3));}
+                self.write_layer(base,&tile);
+                continue;
+            }
+            let width=side/8;
+            let key=|x:usize,y:usize,z:usize| [base[0]+x as i32,base[1]+y as i32,base[2]+z as i32];
+            let Some(range)=entry.water_runs else {
+                for y in 0..width { for z in 0..width { for x in 0..width {
+                    let k=key(x,y,z);
+                    match entry.uniform_water {
+                        Some(pair) if pair[1]>pair[0]=>self.insert_tile(k,Layer::Uniform(pair)),
+                        _=>self.clear_tile(k),
+                    }
+                }}}
+                continue;
+            };
+            slab.resize(width*width,[[0u8;2];512]);
+            let mut index=0usize;
+            read_runs(&data[range],side.pow(3),|v,mut n| {
+                let pair=liquid_layer(v);
+                while n>0 {
+                    let x=index%side;
+                    let z=index/side%side;
+                    let y=index/(side*side);
+                    let start=x%8+8*(z%8)+64*(y%8);
+                    let take=n.min(8-x%8);
+                    slab[x/8+width*(z/8)][start..start+take].fill(pair);
+                    index+=take;
+                    n-=take;
+                    if index%(side*side*8)==0 {
+                        for (i,tile) in slab.iter().enumerate() {
+                            self.write_layer(key(i%width,y/8,i/width),tile);
                         }
-                        let mut tile=match self.tiles.get(&key).map(|t|&t.layer) {
-                            Some(Layer::Cells(c)) if block<8=>**c,
-                            Some(Layer::Uniform(pair)) if block<8=>[*pair;512],
-                            _=>[[0;2];512],
-                        };
-                        for j in 0..block { for k in 0..block { for i in 0..block {
-                            let index=x+i+side*(z+k+side*(y+j));
-                            let v=entry.cells.as_ref().map_or(AIR,|c|c[index]);
-                            tile[offset+i+8*k+64*j]=liquid_layer(v);
-                        }}}
-                        let layer=if tile.iter().all(|v|*v==tile[0]) {
-                            if tile[0]==[0;2] {self.clear_tile(key);continue;}
-                            Layer::Uniform(tile[0])
-                        } else {Layer::Cells(Box::new(tile))};
-                        self.insert_tile(key,layer);
                     }
                 }
-            }
+            }).expect("validated terrain runs");
         }
     }
 }
@@ -888,6 +925,62 @@ mod tests {
     }
 
     #[test]
+    fn received_water_runs_match_export_across_rows_tiles_and_partial_edits() {
+        let mut lake=Liquid::default();
+        let mut grid=Grid::default();
+        // Uneven runs cross rows, 8-cell tile seams and Y slab boundaries.
+        let mut raw=vec![5,255,0,0,0];
+        let mut left=32usize.pow(3);
+        let mut run=0usize;
+        while left>0 {
+            let n=(2+run*47%255).min(left);
+            let flag=if run%3==0 {2} else {1};
+            raw.extend([flag|64|if n>1 {128} else {0},(run%254+1) as u8]);
+            if n>1 {raw.push((n-1) as u8);}
+            left-=n;
+            run+=1;
+        }
+        raw.push(0);
+        for data in [raw,vec![2,254,1,1,0,129,63,0],vec![1,253,2,2,1,0]] {
+            let bytes=packet(&data);
+            apply_cluster_packet(&mut grid,&bytes).unwrap();
+            lake.receive(&bytes);
+            let chunk=&grid.chunks[&[-1,0,0]];
+            for y in 0..32 {for z in 0..32 {for x in 0..32 {
+                let p=[x as i32-32,y as i32,z as i32];
+                let pair=liquid_layer(chunk.voxels[Chunk::index(x,y,z)]);
+                assert_eq!(lake.cell(p),(pair[0]<pair[1]).then_some(pair),"{p:?}");
+            }}}
+        }
+    }
+
+    #[test]
+    fn received_water_mixed_batch_preserves_shores_and_rejects_truncation() {
+        let mut lake=Liquid::default();
+        let mut raw=Vec::new();
+        for i in 0..6 {
+            raw.extend([6,if i==0 {253} else {1},0,0,0]);
+            // Lower half full water; one partially flooded solid above it.
+            for _ in 0..512 {raw.extend([129,255]);}
+            raw.extend([194,80,0,120,128,254]);
+            for _ in 0..511 {raw.extend([128,255]);}
+            raw.push(0);
+        }
+        lake.receive(&packet(&raw));
+        assert_eq!(lake.tiles.len(),6*257);
+        for x in -3..3 {
+            assert_eq!(lake.cell([64*x+63,31,63]),Some([0,255]));
+            assert_eq!(lake.cell([64*x,32,0]),Some([80,200]));
+            assert_eq!(lake.cell([64*x+1,32,0]),None);
+            assert_eq!(lake.cell([64*x,63,63]),None);
+        }
+        raw[5]=128;
+        raw.truncate(raw.len()-2);
+        lake.receive(&packet(&raw));
+        assert_eq!(lake.cell([-192,0,0]),Some([0,255]));
+    }
+
+    #[test]
     fn received_water_large_uniform_batches_load_and_clear_atomically() {
         let mut lake=Liquid::default();
         let mut raw=Vec::new();
@@ -900,7 +993,7 @@ mod tests {
             clear.extend([6,delta,0,0,1,0]);
         }
         let batch=packet(&raw);
-        let entries=cluster_entries(&batch,true).unwrap();
+        let (entries,_)=cluster_entries(&batch,true).unwrap();
         assert_eq!(entries.len(),6);
         assert!(entries.iter().all(|e|e.cells.is_none() && e.uniform_water==Some([0,255])));
         lake.receive(&batch);
