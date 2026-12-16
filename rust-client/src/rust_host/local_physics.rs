@@ -42,6 +42,7 @@ pub(crate) use physics_angular::{aligned_spin,pair_spin};
 mod physics_line;
 #[path = "physics_torsion.rs"]
 mod torsion;
+pub(crate) use torsion::Spring as TorsionSpring;
 #[path = "physics_cylinder.rs"]
 mod cylinder;
 #[path = "physics_slider.rs"]

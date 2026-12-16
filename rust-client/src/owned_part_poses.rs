@@ -90,10 +90,9 @@ fn is_a(class: &str, target: &str, parents: &HashMap<String, String>) -> bool {
 
 fn assembly_link(class:&str, parents:&HashMap<String,String>) -> bool {
     class == "WeldConstraint" || is_a(class,"JointInstance",parents)
-        || (is_a(class,"Constraint",parents) && !matches!(class,
+        || (is_a(class,"Constraint",parents) && !crate::owned_part_scene::two_end_drive(class) && !matches!(class,
             "VectorForce" | "Torque" | "AngularVelocity" | "LinearVelocity" |
-            "AlignOrientation" | "AlignPosition" | "SpringConstraint" | "RopeConstraint" | "RodConstraint" |
-            "LineForce" | "PlaneConstraint" | "BallSocketConstraint" | "UniversalConstraint" | "NoCollisionConstraint"))
+            "AlignOrientation" | "AlignPosition" | "NoCollisionConstraint"))
 }
 
 impl OwnedPartPoses {

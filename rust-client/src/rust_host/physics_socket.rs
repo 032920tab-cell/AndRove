@@ -58,6 +58,35 @@ impl<'a> End<'a> {
 }
 
 impl Socket {
+    pub(super) fn torsion_stop(mut a:End,mut b:End,spring:torsion::Spring) {
+        let Some(limit) = spring.limit else { return };
+        let (ra,rb) = (a.frame(),b.frame());
+        let error = torsion::angle(&ra,&rb)-limit;
+        let axis = torsion::axis(&ra,&rb,sub3(b.spin,a.spin));
+        if limit==0. {
+            let ia = dot3(axis,a.response(axis));
+            let ib = dot3(axis,b.response(axis));
+            if ia+ib<=0. { return; }
+            a.turn(axis,error*ia/(ia+ib));
+            b.turn(axis,-error*ib/(ia+ib));
+            // Project the two swing directions together for unequal inertias.
+            let x = col0(&a.frame());
+            let y = cross3(col1(&a.frame()),x);
+            let response = |n|add3(a.response(n),b.response(n));
+            let (u,v) = (response(x),response(y));
+            let rel = sub3(b.spin,a.spin);
+            let [jx,jy] = torsion::swing_torque(dot3(x,u),dot3(y,v),dot3(x,v),
+                [dot3(x,rel),dot3(y,rel)],f64::INFINITY);
+            let j = add3(scale3(x,jx),scale3(y,jy));
+            a.spin = add3(a.spin,a.response(j));
+            b.spin = sub3(b.spin,b.response(j));
+        } else if limit<std::f64::consts::PI && error>=-1e-7 {
+            Self::owned_stop(&mut a,&mut b,axis,error.max(0.),AngularStop::Upper,spring.restitution);
+        }
+        a.finish([0.;3]);
+        b.finish([0.;3]);
+    }
+
     pub(super) fn solve_owned(self,mut a:End,mut b:End,h:f64) {
         let unit = [[1.,0.,0.],[0.,1.,0.],[0.,0.,1.]];
         if self.friction>0. && h>0. {

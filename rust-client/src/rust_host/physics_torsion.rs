@@ -1,13 +1,13 @@
 //! Torsion springs act on the secondary axes only, without pinning the endpoints.
 use super::*;
 
-#[derive(Clone, Copy)]
-pub(super) struct Spring {
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Spring {
     pub(super) stiffness: f64,
     pub(super) damping: f64,
     pub(super) cap: f64,
-    limit: Option<f64>,
-    restitution: f64,
+    pub(super) limit: Option<f64>,
+    pub(super) restitution: f64,
 }
 
 pub(super) fn angle(a: &[f64; 9], b: &[f64; 9]) -> f64 {
@@ -31,6 +31,18 @@ pub(super) fn axis(a: &[f64; 9], b: &[f64; 9], relative: [f64; 3]) -> [f64; 3] {
 }
 
 impl Spring {
+    pub(crate) fn received(field:impl Fn(&str)->Option<serde_json::Value>) -> Self {
+        let enabled = |key|field(key).and_then(|v|v.as_bool())==Some(true);
+        let number = |key,default|field(key).and_then(|v|v.as_f64()).unwrap_or(default).max(0.);
+        Self {
+            stiffness:number("Stiffness",100.), damping:number("Damping",0.01),
+            cap:number("MaxTorque",f64::INFINITY),
+            limit:(enabled("LimitsEnabled") || enabled("LimitEnabled"))
+                .then(||number("MaxAngle",45.).min(180.).to_radians()),
+            restitution:number("Restitution",0.).min(1.),
+        }
+    }
+
     pub(super) fn read(ctx: &world::WorldRef, id: &str) -> Self {
         let enabled = read_bool(ctx, id, "LimitsEnabled") == Some(true)
             || read_bool(ctx, id, "LimitEnabled") == Some(true);
@@ -77,17 +89,27 @@ impl Spring {
         let (_, a, _, wa, ..) = eval_endpoint(&mc.ep0, bodies);
         let (_, b, _, wb, ..) = eval_endpoint(&mc.ep1, bodies);
         let relative = sub3(wb, wa);
+        let impulse = self.impulse(a,b,relative,h,|axis| {
+            let spin = |ep:&ConstraintEndpoint|ep.body().map_or([0.;3],|i|bodies[i].spin(axis));
+            add3(spin(&mc.ep0),spin(&mc.ep1))
+        });
+        for (ep, sign) in [(&mc.ep0, 1.), (&mc.ep1, -1.)] {
+            if let Some(i) = ep.body() {
+                let body = &mut bodies[i];
+                body.ang_vel = add3(body.ang_vel, body.spin(scale3(impulse, sign)));
+            }
+        }
+    }
+
+    pub(super) fn impulse(self,a:[f64;9],b:[f64;9],relative:[f64;3],h:f64,
+        response:impl Fn([f64;3])->[f64;3]) -> [f64;3] {
+        if self.cap==0. { return [0.;3]; }
         let n = axis(&a, &b, relative);
         let rate = dot3(n, relative);
         let displacement = angle(&a, &b);
         if displacement == 0. && rate == 0. {
-            return;
+            return [0.;3];
         }
-        let response = |axis| {
-            let spin =
-                |ep: &ConstraintEndpoint| ep.body().map_or([0.; 3], |i| bodies[i].spin(axis));
-            add3(spin(&mc.ep0), spin(&mc.ep1))
-        };
         let along = response(n);
         let inverse = dot3(n, along);
         // Implicit spring and damper avoid injecting energy on light assemblies.
@@ -95,7 +117,7 @@ impl Spring {
         let drive = self.stiffness * displacement + drag * rate;
         let diagonal = 1. + h * inverse * drag;
         if !drive.is_finite() || !diagonal.is_finite() {
-            return;
+            return [0.;3];
         }
         let mut impulse = scale3(n, h * (drive / diagonal).clamp(-self.cap, self.cap));
         if displacement < 1e-10 {
@@ -109,12 +131,7 @@ impl Spring {
                 impulse = add3(scale3(n, h * x), scale3(tangent, h * y));
             }
         }
-        for (ep, sign) in [(&mc.ep0, 1.), (&mc.ep1, -1.)] {
-            if let Some(i) = ep.body() {
-                let body = &mut bodies[i];
-                body.ang_vel = add3(body.ang_vel, body.spin(scale3(impulse, sign)));
-            }
-        }
+        impulse
     }
 
     pub(super) fn project(self, mc: &MechanicalConstraintSpec, bodies: &mut [SimulatedAssembly]) {

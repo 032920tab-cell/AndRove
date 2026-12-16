@@ -465,7 +465,8 @@ fn solve(
                         changes[j][1][k] -= wb[k];
                         largest = largest.max(wa[k].abs()).max(wb[k].abs());
                     }
-                    let impulse: [f64; 3] = std::array::from_fn(|k| next[k] - previous[k]);
+                    let impulse: [f64; 3] = if d.torque_only() { [0.;3] }
+                        else { std::array::from_fn(|k| next[k] - previous[k]) };
                     (
                         next,
                         impulse.map(|x| x / a.mass),

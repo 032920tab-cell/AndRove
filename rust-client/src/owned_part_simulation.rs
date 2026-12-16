@@ -976,6 +976,49 @@ mod scene_cache_tests {
     use rove_client_core::world::WorldStore;
 
     #[test]
+    fn owned_torsion_restores_swing_without_pinning() {
+        let parents = HashMap::from([("Part".into(),"BasePart".into()),
+            ("TorsionSpringConstraint".into(),"Constraint".into())]);
+        for (a,b) in [("a","b"),("b","a")] {
+            for (limit,cap,spin,expected) in [
+                (180_f64,160.,[0.;3],0.5),
+                (45.,0.,[0.,0.,-2.],1.),
+                (0.,0.,[0.,0.,-2.],0.),
+            ] {
+                let store = created(json!([
+                    {"id":"ws","class_name":"Workspace","properties":{}},
+                    {"id":"bob","class_name":"Part","parent":"ws","properties":{"Mass":2.}},
+                    {"id":"base","class_name":"Part","parent":"ws","properties":{"Anchored":true,
+                        "CFrame":{"position":[0,0,0],"rotation_id":2}}},
+                    {"id":"a","class_name":"Attachment","parent":"bob","received_creation_complete":true,"properties":{}},
+                    {"id":"b","class_name":"Attachment","parent":"base","properties":{
+                        "CFrame":{"position":[0,0,0],"rotation":[0,-1,0,1,0,0,0,0,1]}}},
+                    {"id":"joint","class_name":"TorsionSpringConstraint","parent":"ws","received_creation_complete":true,
+                        "properties":{"Enabled":true,"Attachment0":{"$ref":a},"Attachment1":{"$ref":b},
+                            "Stiffness":1000.,"Damping":0.,"MaxTorque":cap,"LimitsEnabled":true,
+                            "MaxAngle":limit,"Restitution":0.5}}
+                ]));
+                let view = store.view();
+                let scene = Scene::build(&view,&parents);
+                let loads = scene.loads(&view,"bob",[2.;3]).unwrap();
+                let start = PartFrame {id:1,position:[3.,0.,0.],rotation:rove_client_core::physics::IDENTITY_ROTATION,
+                    linear:[3.,0.,0.],angular:spin};
+                let out = dynamics::step_traced(&start,[2.;3],1./240.,0.,&loads,&[],&mut |_,_,_| {}).unwrap();
+                assert!((out.angular[2]-expected).abs()<1e-7,"{out:?}");
+                assert!((out.position[0]-3.0125).abs()<1e-8 && out.linear==start.linear,"{out:?}");
+                if limit<180. { assert!((out.rotation[0]-limit.to_radians().sin()).abs()<1e-7); }
+                if limit==0. {
+                    let aligned = PartFrame {rotation:[0.,-1.,0.,1.,0.,0.,0.,0.,1.],
+                        angular:[3.,2.,1.],..start};
+                    let free = dynamics::step_traced(&aligned,[2.;3],1./240.,0.,&loads,&[],&mut |_,_,_| {}).unwrap();
+                    assert!((free.angular[0]-3.).abs()<1e-7 && free.angular[1].abs()<1e-7
+                        && free.angular[2].abs()<1e-7,"{free:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn owned_socket_limits_and_free_axes() {
         for (class,props,spin,expected) in [
             ("BallSocketConstraint",json!({}),[3.,0.,0.],[3.,0.,0.]),
@@ -1017,9 +1060,12 @@ mod scene_cache_tests {
     }
 
     #[test]
-    fn owned_plane_and_socket_share_correction_by_inverse_mass() {
-        for (class,a,b) in ["PlaneConstraint","BallSocketConstraint"].into_iter()
+    fn owned_plane_socket_and_torsion_react_by_mass_and_inertia() {
+        for (class,a,b) in ["PlaneConstraint","BallSocketConstraint","TorsionSpringConstraint"].into_iter()
             .flat_map(|c|[(c,"a","b"),(c,"b","a")]) {
+            let torsion = class=="TorsionSpringConstraint";
+            let frame = if torsion {json!({"position":[0,1,0],"rotation":[0,-1,0,1,0,0,0,0,1]})}
+                else {json!({"position":[0,1,0],"rotation_id":2})};
             let parents = HashMap::from([("Part".into(),"BasePart".into()),(class.into(),"Constraint".into())]);
             let store = created(json!([
                 {"id":"ws","class_name":"Workspace","properties":{"Gravity":0.}},
@@ -1031,9 +1077,10 @@ mod scene_cache_tests {
                 {"id":"a","class_name":"Attachment","parent":"1:1","properties":{
                     "CFrame":{"position":[0,1,0],"rotation_id":2}}},
                 {"id":"b","class_name":"Attachment","parent":"1:2","properties":{
-                    "CFrame":{"position":[0,1,0],"rotation_id":2}}},
+                    "CFrame":frame}},
                 {"id":"joint","class_name":class,"parent":"ws","received_creation_complete":true,
-                    "properties":{"Enabled":true,"Attachment0":{"$ref":a},"Attachment1":{"$ref":b}}}
+                    "properties":{"Enabled":true,"Attachment0":{"$ref":a},"Attachment1":{"$ref":b},
+                        "MaxTorque":160.,"Stiffness":1000.}}
             ]));
             let view = store.view();
             let mut owner = OwnedPartPoses::default();
@@ -1045,10 +1092,13 @@ mod scene_cache_tests {
             owner.advance(&view,&parents,9,true,0.);
             let step = owner.advance(&view,&parents,9,true,1./240.);
             assert_eq!(step.parts.len(),2,"{}",owner.report());
-            for part in &step.parts {
-                assert!((part.position[0]-8./3.).abs()<1e-6,"{part:?}");
+            for (i,part) in step.parts.iter().enumerate() {
+                let x = if torsion {4.*i as f64} else {8./3.};
+                let spin = if torsion {[0.5,-0.25][i]} else {0.};
+                assert!((part.position[0]-x).abs()<1e-6,"{part:?}");
                 assert_eq!(part.linear,[0.;3]);
-                assert_eq!(part.angular,[0.;3]);
+                assert!((part.angular[2]-spin).abs()<1e-7,"{part:?}");
+                assert_eq!(&part.angular[..2],&[0.;2]);
             }
         }
     }

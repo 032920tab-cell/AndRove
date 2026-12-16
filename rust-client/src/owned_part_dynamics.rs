@@ -584,7 +584,7 @@ fn step_interval(frame:&PartFrame, size:[f64;3], dt:f64, gravity:f64, loads:&Loa
                     let mut largest = 0_f64;
                     for (drive,old) in loads.positions.iter().zip(&mut pushes) {
                         let (next,change,spin) = drive.project(&pose,loads.mass,loads.inverse_moments,
-                            h,dt-remaining,*old,relax)?;
+                            h,start_time+dt-remaining,*old,relax)?;
                         *old = next;
                         largest = largest.max(dot(change,change)).max(dot(spin,spin));
                         for i in 0..3 { dv[i] += change[i]; dw[i] += spin[i]; }

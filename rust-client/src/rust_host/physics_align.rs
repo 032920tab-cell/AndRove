@@ -13,6 +13,7 @@ pub(crate) enum DistanceDrive {
 
 #[derive(Debug)]
 pub(crate) enum JointStops {
+    Torsion { axes:[f64;9], other_axes:[f64;9], spring:TorsionSpring },
     Rod([f64;9],[f64;9],[f64;2]),
     Socket { axes:[f64;9], other_axes:[f64;9], reversed:bool, socket:Socket },
 }
@@ -33,6 +34,10 @@ pub(crate) struct OwnedPosition {
 }
 
 impl OwnedPosition {
+    pub(crate) fn torque_only(&self) -> bool {
+        matches!(self.stops.as_deref(),Some(JointStops::Torsion {..}))
+    }
+
     pub(crate) fn has_stops(&self) -> bool {
         self.stops.is_some() || matches!(self.distance,Some(DistanceDrive::Plane {..}))
     }
@@ -64,6 +69,17 @@ impl OwnedPosition {
             let vb = other.as_ref().map_or_else(||add3(u,cross3(w,sub3(at,q))),
                 |(b,_,_)|add3(b.linear,cross3(b.angular,sub3(at,b.position))));
             Self::stop_rate(a,mass,inverse,&mut other,at,n,dot3(sub3(vb,va),n));
+            return;
+        }
+        if let Some(&JointStops::Torsion {axes,other_axes,spring}) = self.stops.as_deref() {
+            if spring.limit.is_none() { return; }
+            use physics_socket::End;
+            let first = End::moving(a,mass,inverse,self.offset,axes);
+            let second = match other {
+                Some((b,m,inv)) => End::moving(b,m,inv,self.target,other_axes),
+                None => End::fixed(q,mul_mat(&turn,&other_axes),u,w),
+            };
+            Socket::torsion_stop(first,second,spring);
             return;
         }
         if let Some(&JointStops::Socket {axes,other_axes,reversed,socket}) = self.stops.as_deref() {
@@ -136,6 +152,7 @@ impl OwnedPosition {
     }
 
     pub(crate) fn reach(&self, p: [f64;3], dt: f64) -> f64 {
+        if self.torque_only() { return 0.; }
         let spin_speed = self.pivot.map_or(0., |(center,spin)|
             len3(cross3(spin,sub3(self.target,center))));
         let extension = match self.distance {
@@ -151,7 +168,8 @@ impl OwnedPosition {
         mass: f64, inverse: [f64;3], h: f64, elapsed: f64, old: [f64;3], relax: f64)
         -> Result<([f64;3],[f64;3],[f64;3]), &'static str> {
         let (next,spin,_) = self.solve_point(pose,mass,inverse,h,elapsed,old,relax,None,false)?;
-        Ok((next,scale3(sub3(next,old),1./mass),spin))
+        let linear = if self.torque_only() {[0.;3]} else {scale3(sub3(next,old),1./mass)};
+        Ok((next,linear,spin))
     }
 
     pub(crate) fn solve_point(&self, pose: &crate::owned_part_poses::PartFrame,
@@ -162,6 +180,23 @@ impl OwnedPosition {
             return Ok(([0.;3],[0.;3],[0.;3]));
         }
         let rot = &pose.rotation;
+        if let Some(&JointStops::Torsion {axes,other_axes,spring}) = self.stops.as_deref() {
+            let (br,w,inv) = if let Some((b,_,inv)) = other {
+                (b.rotation,b.angular,inv)
+            } else if let Some((_,w)) = self.pivot {
+                let rate = len3(w);
+                (axis_angle_matrix(scale3(w,rate.recip()),rate*elapsed),w,[0.;3])
+            } else { (IDENTITY_ROT,[0.;3],[0.;3]) };
+            let spin = |r:&[f64;9],inv:[f64;3],j| {
+                let t = mul_mat_vec(&transpose_mat(r),j);
+                mul_mat_vec(r,std::array::from_fn(|i|t[i]*inv[i]))
+            };
+            let response = |j|add3(spin(rot,inverse,j),spin(&br,inv,j));
+            let free = add3(sub3(w,pose.angular),response(old));
+            let torque = spring.impulse(mul_mat(rot,&axes),mul_mat(&br,&other_axes),free,h,response);
+            let change = scale3(sub3(torque,old),relax);
+            return Ok((add3(old,change),spin(rot,inverse,change),spin(&br,inv,change)));
+        }
         let arm = mul_mat_vec(rot,self.offset);
         let point = add3(pose.position,arm);
         let (goal,support,arm_b,inv_mass) = if let Some((b,m,_)) = other {
