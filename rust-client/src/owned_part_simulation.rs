@@ -1586,6 +1586,43 @@ mod scene_cache_tests {
     }
 
     #[test]
+    fn owned_turning_reference_integrates_vector_force_and_torque() {
+        let parents = HashMap::from([("Part".into(),"BasePart".into()),
+            ("VectorForce".into(),"Constraint".into()),("Torque".into(),"Constraint".into())]);
+        let rate = std::f64::consts::TAU;
+        let mut store = created(json!([
+            {"id":"ws","class_name":"Workspace","properties":{}},
+            {"id":"box","class_name":"Part","parent":"ws","properties":{"Mass":2.}},
+            {"id":"a","class_name":"Attachment","parent":"box","received_creation_complete":true,"properties":{}},
+            {"id":"base","class_name":"Part","parent":"ws","properties":{"Anchored":true,
+                "AssemblyAngularVelocity":{"$vector3":[0,0,rate]},"CFrame":{"position":[0,0,0],"rotation_id":2}}},
+            {"id":"b","class_name":"Attachment","parent":"base","received_creation_complete":true,"properties":{}},
+            {"id":"push","class_name":"VectorForce","parent":"ws","received_creation_complete":true,
+                "properties":{"Attachment0":{"$ref":"a"},"Attachment1":{"$ref":"b"},"RelativeTo":1,
+                    "ApplyAtCenterOfMass":true,"Force":{"$vector3":[8,0,2]}}},
+            {"id":"turn","class_name":"Torque","parent":"ws","received_creation_complete":true,
+                "properties":{"Attachment0":{"$ref":"a"},"Attachment1":{"$ref":"b"},"RelativeTo":1,
+                    "Torque":{"$vector3":[4,0,0]}}}
+        ]));
+        let scene = Scene::build(&store.view(),&parents);
+        for (seq,sign) in [(8,1.),(9,-1.)] {
+            store.apply_delta(&json!({"version":1,"delta":true,"sequence":seq,"actions":[
+                {"kind":"set","sequence":seq,"id":"base","fields":{"RotVelocity":{"$vector3":[0,0,sign*rate]}}}
+            ]})).unwrap();
+            let loads = scene.loads(&store.view(),"box",[2.;3]).unwrap();
+            let start = PartFrame { id:1, position:[0.;3], rotation:rove_client_core::physics::IDENTITY_ROTATION,
+                linear:[0.;3], angular:[0.;3] };
+            let out = dynamics::step_traced(&start,[2.;3],0.25,0.,&loads,&[],&mut |_,_,_| {}).unwrap();
+            // A quarter turn integrates cos and sin to equal magnitudes.
+            for (i,k) in [1.,sign,0.].into_iter().enumerate() {
+                let expected = if i==2 {0.25} else {4.*k/rate};
+                assert!((out.linear[i]-expected).abs()<1e-7,"{out:?}");
+                assert!((out.angular[i]-3.*k/rate).abs()<1e-5,"{out:?}");
+            }
+        }
+    }
+
+    #[test]
     fn owned_attachment_forces_follow_endpoints_and_recompute_world_torque() {
         let parents = HashMap::from([("Part".into(),"BasePart".into()),
             ("VectorForce".into(),"Constraint".into()), ("Torque".into(),"Constraint".into())]);

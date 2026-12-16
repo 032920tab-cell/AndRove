@@ -1154,6 +1154,12 @@ impl Scene {
                                     }
                                 }
                             }
+                            if !spin && !linear && part != id {
+                                let node = view.read_only_node(part).ok_or(missing)?;
+                                if let Some(m) = crate::live_physics::SurfaceMotion::received(view,&node,[0.;3]) {
+                                    if m.spin != [0.;3] { pivot = Some((m.center,m.spin)); }
+                                }
+                            }
                             if part == id { (axes,true) } else {
                                 let frame = frame.ok_or(missing)?;
                                 let r = received_rotation(&frame).ok_or(missing)?;
@@ -1204,6 +1210,13 @@ impl Scene {
                             }
                             spin_targets.push(AngularTarget::Constraint { target, local, max_torque });
                         }
+                        continue;
+                    }
+                    if let Some((_,spin)) = pivot {
+                        if v.iter().any(|x| !x.is_finite() || x.abs()>1e20) {
+                            return Err("invalid_body_force");
+                        }
+                        world_moments.push(WorldMoment::Rotating {vector:v,spin,arm:is_force.then_some(arm)});
                         continue;
                     }
                     if !local && !is_force {

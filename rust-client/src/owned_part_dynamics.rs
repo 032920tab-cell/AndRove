@@ -45,6 +45,24 @@ pub(crate) struct Loads {
 pub(crate) enum WorldMoment {
     Torque([f64; 3]),
     ForceAt { force: [f64; 3], local_arm: [f64; 3] },
+    Rotating { vector: [f64;3], spin: [f64;3], arm: Option<[f64;3]> },
+}
+
+// Mean of a constant-rate Rodrigues rotation over one integration step.
+// Only the component perpendicular to the axis sweeps an arc.
+fn mean_rotated(v:[f64;3], spin:[f64;3], time:f64, h:f64) -> [f64;3] {
+    let rate = dot(spin,spin).sqrt();
+    if rate < 1e-12 { return v; }
+    let axis = spin.map(|x| x/rate);
+    let along = dot(axis,v);
+    let half = rate*h*0.5;
+    let scale = if half.abs()<1e-8 { 1. } else { half.sin()/half };
+    let (s,c) = (rate*time+half).sin_cos();
+    std::array::from_fn(|i| {
+        let (j,k) = ((i+1)%3,(i+2)%3);
+        let parallel = axis[i]*along;
+        parallel + scale*(c*(v[i]-parallel)+s*(axis[j]*v[k]-axis[k]*v[j]))
+    })
 }
 
 impl Loads {
@@ -67,20 +85,27 @@ impl Loads {
         let depth = dot(center,n)-dot(floor.center,n)-radius;
         self.belt(index,std::array::from_fn(|i| center[i]-depth*n[i]),n)
     }
-    fn angular_at(&self, rotation: &[f64;9]) -> [f64;3] {
+    pub(crate) fn moments_at(&self, rotation: &[f64;9], time:f64, h:f64, external:&mut [f64;3]) -> [f64;3] {
         let mut a = self.local_angular;
         for moment in &self.world_moments {
-            let world = match moment {
-                WorldMoment::Torque(t) => t,
-                WorldMoment::ForceAt { force, .. } => force,
+            let (world,arm) = match *moment {
+                WorldMoment::Torque(t) => (t,None),
+                WorldMoment::ForceAt { force, local_arm } => (force,Some(local_arm)),
+                WorldMoment::Rotating { vector,spin,arm } => {
+                    let value = mean_rotated(vector,spin,time,h);
+                    if arm.is_some() {
+                        for i in 0..3 { external[i] += value[i]/self.mass; }
+                    }
+                    (value,arm)
+                }
             };
             let local: [f64;3] = std::array::from_fn(|i|
                 (0..3).map(|j| rotation[3*j+i] * world[j]).sum());
             for i in 0..3 {
                 let (j,k) = ((i+1)%3,(i+2)%3);
-                let torque = match moment {
-                    WorldMoment::Torque(_) => local[i],
-                    WorldMoment::ForceAt { local_arm:r, .. } => r[j]*local[k] - r[k]*local[j],
+                let torque = match arm {
+                    None => local[i],
+                    Some(r) => r[j]*local[k] - r[k]*local[j],
                 };
                 a[i] += torque * self.inverse_moments[i];
             }
@@ -362,10 +387,14 @@ pub(crate) fn motion_bounds(
     mut p: [f64;3], mut v: [f64;3], mut dt: f64, gravity: f64, loads: &Loads,
 ) -> ([f64;3], [f64;3]) {
     let (mut low, mut high) = (p, p);
-    if loads.local_linear != [0.; 3] || !loads.velocity_drives.is_empty() || !loads.positions.is_empty() {
+    let rotating: f64 = loads.world_moments.iter().filter_map(|m| match *m {
+        WorldMoment::Rotating {vector,arm:Some(_),..} => Some(dot(vector,vector).sqrt()/loads.mass),
+        _ => None,
+    }).sum();
+    if rotating>0. || loads.local_linear != [0.; 3] || !loads.velocity_drives.is_empty() || !loads.positions.is_empty() {
         let alignment: f64 = loads.positions.iter().map(|d| d.reach(p,dt)).sum();
         // Rotation can redirect the entire thrust along any world axis.
-        let thrust = dot(loads.local_linear, loads.local_linear).sqrt();
+        let thrust = dot(loads.local_linear, loads.local_linear).sqrt()+rotating;
         let velocity_reach = if loads.velocity_drives.is_empty() { 0. } else {
             let targets: f64 = loads.velocity_drives.iter().map(|d| d.speed_bound()).sum();
             let force = dot(loads.acceleration,loads.acceleration).sqrt()+gravity;
@@ -486,7 +515,7 @@ fn step_interval(frame:&PartFrame, size:[f64;3], dt:f64, gravity:f64, loads:&Loa
         while remaining > 1e-12 {
             let h = remaining.min(1. / 240.);
             let mut external = loads.acceleration;
-            let torque_accel = loads.angular_at(&result.rotation);
+            let torque_accel = loads.moments_at(&result.rotation,start_time+dt-remaining,h,&mut external);
             corrections.clear();
             for drive in &loads.orientations {
                 if let Some(c) = drive.prepare(result.position,&result.rotation,h,dt-remaining,loads.inverse_moments) {
@@ -563,8 +592,10 @@ fn step_interval(frame:&PartFrame, size:[f64;3], dt:f64, gravity:f64, loads:&Loa
                     start.angular[i] += 0.5*h*result.rotation[3*i+j]*angular[j];
                 }
             }
+            let moment_time = (!loads.world_moments.is_empty() && loads.positions.is_empty()
+                && corrections.is_empty() && loads.angular.is_none()).then_some(start_time+dt-remaining);
             let elapsed = crate::rust_host::frame_phases::local_physics::owned_box_flight(
-                &mut result, size, accel, angular, h, surfaces, loads)?;
+                &mut result, size, accel, angular, moment_time, h, surfaces, loads)?;
             if elapsed > 0. { trace(&start, result.position, elapsed); }
             // Sustained edge contact can advance in short, positive
             // intervals. Bound total work separately from zero-time hits.

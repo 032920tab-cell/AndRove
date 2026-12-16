@@ -918,6 +918,7 @@ pub(crate) fn owned_box_flight(
     size: [f64; 3],
     mut acceleration: [f64; 3],
     local_angular_accel: [f64; 3],
+    moment_time: Option<f64>,
     dt: f64,
     surfaces: &[rove_client_core::physics::OrientedSurface],
     loads: &crate::owned_part_dynamics::Loads,
@@ -1106,7 +1107,11 @@ pub(crate) fn owned_box_flight(
     frame.position = pose.position;
     frame.rotation = orthonormalize(pose.rotation);
     // Remove the unused portion of the midpoint kick on early impact.
-    let spin = add3(spin, scale3(add3(mul_mat_vec(&frame.rotation, local_angular_accel),traction), elapsed - 0.5 * dt));
+    // A world torque does not turn with the body between the two
+    // half-kicks. Reproject it using the final pose and lever arm.
+    let final_accel = moment_time.map_or(local_angular_accel, |t|
+        loads.moments_at(&frame.rotation,t,dt,&mut [0.;3]));
+    let spin = add3(spin, scale3(add3(mul_mat_vec(&frame.rotation, final_accel),traction), elapsed - 0.5 * dt));
     frame.angular = spin;
     frame.linear = add3(frame.linear, scale3(acceleration, elapsed));
     if let Some((face, fixed, index)) = contact {
