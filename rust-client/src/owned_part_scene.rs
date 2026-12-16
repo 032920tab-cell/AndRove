@@ -652,7 +652,7 @@ impl ListenerIndex {
     }
 }
 
-fn attachment_part<'a>(view: &'a WorldView, id: &'a str) -> Option<&'a str> {
+pub(crate) fn attachment_part<'a>(view: &'a WorldView, id: &'a str) -> Option<&'a str> {
     let mut cursor = id;
     for depth in 0..256 {
         match view.class_name(cursor)? {

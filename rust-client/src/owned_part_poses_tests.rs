@@ -269,6 +269,45 @@ fn owned_part_frames_reject_revoked_authority_new_receipts_and_generations() {
 }
 
 #[test]
+fn nested_constraint_and_internal_weld_endpoints_follow_rebinding() {
+    let mut store = world();
+    store.apply_delta(&json!({"version":1,"delta":true,"sequence":15,"actions":[
+        {"sequence":11,"kind":"create","node":{"id":"1:8","class_name":"Part","parent":"workspace","properties":{}}},
+        {"sequence":12,"kind":"create","node":{"id":"bone","class_name":"Bone","parent":"1:7","properties":{}}},
+        {"sequence":13,"kind":"create","node":{"id":"socket","class_name":"Attachment","parent":"bone","properties":{}}},
+        {"sequence":14,"kind":"create","node":{"id":"hinge","class_name":"HingeConstraint","parent":"workspace",
+            "properties":{"Attachment0":{"$ref":"socket"}}}},
+        {"sequence":15,"kind":"create","node":{"id":"weld","class_name":"WeldConstraint","parent":"workspace",
+            "properties":{"Part0Internal":{"$ref":"1:8"}}}}
+    ]})).unwrap();
+    let mut model = OwnedPartPoses::default();
+    let schema = parents();
+    let check = |model:&OwnedPartPoses,store:&WorldStore,expected:&[&str]| {
+        model.ensure_topology(&store.view(),&schema);
+        let topology = model.topology.borrow();
+        for &id in expected { assert!(topology.connected.contains(id),"{:?}",topology.connected); }
+        assert_eq!(topology.connected.len(),expected.len());
+    };
+    check(&model,&store,&["1:7","1:8"]);
+    for (seq,id,fields,expected) in [
+        (16,"bone",json!({"Parent":{"$ref":"1:8"}}),vec!["1:8"]),
+        (17,"weld",json!({"Part0Internal":{"$ref":"1:7"}}),vec!["1:7","1:8"]),
+        (18,"weld",json!({"Part0Internal":null}),vec!["1:8"]),
+        (19,"weld",json!({"Part1Internal":{"$ref":"1:7"}}),vec!["1:7","1:8"]),
+    ] {
+        let delta = json!({"version":1,"delta":true,"sequence":seq,"actions":[
+            {"kind":"set","sequence":seq,"id":id,"fields":fields}
+        ]});
+        store.apply_delta(&delta).unwrap();
+        model.observe_replication(&SessionRecord {
+            packet_kind:131,world_sequence:seq,world_delta:delta.into(),events:vec![],
+            pings:vec![],tags:vec![],regions:vec![],metadata:vec![],property_changes:vec![],
+        });
+        check(&model,&store,&expected);
+    }
+}
+
+#[test]
 fn owned_part_frames_exclude_characters_and_connected_bodies() {
     for (class, fields) in [
         (

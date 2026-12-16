@@ -100,6 +100,8 @@ impl OwnedPartPoses {
                             "Character",
                             "Part0",
                             "Part1",
+                            "Part0Internal",
+                            "Part1Internal",
                             "Attachment0",
                             "Attachment1",
                             "Parent",
@@ -142,11 +144,17 @@ impl OwnedPartPoses {
             if is_a(node.class_name(), "JointInstance", parents)
                 || node.class_name() == "WeldConstraint"
             {
-                for name in ["Part0", "Part1"] {
-                    if let Some(v) = node.property(name) {
-                        if let Some(id) = v.get("$ref").and_then(Value::as_str) {
-                            connected.insert(shared_node_id(view, id));
-                        }
+                // Use the same endpoint precedence as the received weld solver.
+                for (name, internal) in [("Part0","Part0Internal"),("Part1","Part1Internal")] {
+                    let endpoint = |key| {
+                        let v = node.property(key)?;
+                        Some(shared_node_id(view, v.get("$ref")?.as_str()?))
+                    };
+                    let part = if node.class_name() == "WeldConstraint" {
+                        endpoint(internal).or_else(|| endpoint(name))
+                    } else { endpoint(name) };
+                    if let Some(id) = part {
+                        connected.insert(id);
                     }
                 }
             }
@@ -157,7 +165,7 @@ impl OwnedPartPoses {
                 for name in ["Attachment0", "Attachment1"] {
                     if let Some(v) = node.property(name) {
                         if let Some(att_id) = v.get("$ref").and_then(Value::as_str) {
-                            if let Some(part) = view.parent(att_id) {
+                            if let Some(part) = crate::owned_part_scene::attachment_part(view,att_id) {
                                 connected.insert(shared_node_id(view, part));
                             }
                         }
