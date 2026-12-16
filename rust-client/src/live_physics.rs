@@ -412,7 +412,6 @@ pub struct LivePhysicsSimulator {
     flying: bool,
     active_state: Option<u8>,
     mover_velocity: Option<[f64; 3]>,
-    state_enabled: u32,
     velocity_pending: bool,
     gravity: f64,
     walk_speed: f64,
@@ -487,7 +486,6 @@ impl LivePhysicsSimulator {
             flying: false,
             active_state: None,
             mover_velocity: None,
-            state_enabled: u32::MAX,
             velocity_pending: false,
             gravity,
             walk_speed,
@@ -568,13 +566,9 @@ impl LivePhysicsSimulator {
         humanoid_motion::Params::new(self.walk_speed, self.stepper.gravity, self.max_slope_angle)
     }
 
-    fn allows_state(&self, state: u8) -> bool {
-        self.state_enabled & (1 << state) != 0
-    }
-
     fn step_motion(&mut self, dims: &humanoid_motion::Dimensions, params: &humanoid_motion::Params,
         input: &humanoid_motion::Input) {
-        let climb = self.allows_state(humanoid_motion::CLIMBING);
+        let climb = self.motion.allows_state(humanoid_motion::CLIMBING);
         self.motion.step_with_contacts(&self.surfaces, dims, params, input, self.stepper.step_seconds,
             &mut self.scratch, climb, false, |_| ([0.; 3], 0., [0.; 2]), |_, _| {});
     }
@@ -787,7 +781,7 @@ impl LivePhysicsSimulator {
         let mut jumped = false;
         if let Some(speed) = jump.filter(|s| s.is_finite() && *s > 0.0 && *s <= 100_000.0) {
             if self.state.grounded
-                && self.allows_state(humanoid_motion::JUMPING)
+                && self.motion.allows_state(humanoid_motion::JUMPING)
                 && !self.free_motion
                 && self.mover_velocity.is_none()
                 && self.facing.may_walk(self.active_state)
@@ -854,7 +848,7 @@ impl LivePhysicsSimulator {
         if !speed.is_finite() || speed <= 0.0 || speed > 100_000.0 {
             return Err(LivePhysicsError::InvalidIntent);
         }
-        if !self.allows_state(humanoid_motion::JUMPING) {
+        if !self.motion.allows_state(humanoid_motion::JUMPING) {
             return Ok(false);
         }
         self.sync_motion_from_body();
@@ -3248,14 +3242,14 @@ impl LocalPrediction {
                             .as_bool()
                             .ok_or(LivePhysicsError::InvalidIntent)?;
                         if enabled {
-                            simulator.state_enabled |= mask;
+                            simulator.motion.state_enabled |= mask;
                         } else {
-                            simulator.state_enabled &= !mask;
+                            simulator.motion.state_enabled &= !mask;
                             if state == u64::from(humanoid_motion::JUMPING) {
                                 self.jump_hold = None;
                             }
                         }
-                    } else if simulator.state_enabled & mask != 0 {
+                    } else if simulator.motion.state_enabled & mask != 0 {
                         simulator.apply_humanoid_state(state);
                         if state == 3
                             && simulator.mover_velocity.is_none()
@@ -3269,7 +3263,7 @@ impl LocalPrediction {
                     }
                 }
                 Some("Jump") => {
-                    if !simulator.allows_state(humanoid_motion::JUMPING) {
+                    if !simulator.motion.allows_state(humanoid_motion::JUMPING) {
                         self.rejected_jumps += 1;
                         continue;
                     }
@@ -3446,6 +3440,7 @@ impl LocalPrediction {
             }
             if last != Some(now) {
                 if now == humanoid_motion::RUNNING
+                    && simulator.motion.allows_state(humanoid_motion::LANDED)
                     && matches!(last, Some(humanoid_motion::FREEFALL | humanoid_motion::JUMPING))
                 {
                     transitions.push(humanoid_motion::LANDED);
@@ -3762,6 +3757,37 @@ mod tests {
         assert!(p.move_to.is_none());
         assert_eq!(p.intent.direction, [0.; 3]);
         assert!(p.state_log.iter().all(|&(seq, _)| seq > prior_sequence));
+    }
+
+    #[test]
+    fn automatic_jump_feedback_skips_disabled_states_without_stopping_gravity() {
+        for (disabled, name, expected) in [
+            (5, "Freefall", vec![3, 7, 8]),
+            (7, "Landed", vec![3, 5, 8]),
+            (8, "Running", vec![3, 5, 7]),
+        ] {
+            let world = received_world(7.);
+            let parents = test_parents();
+            let mut p = LocalPrediction::default();
+            let toggle = |sequence, enabled| serde_json::json!({
+                "sequence":sequence, "kind":"SetStateEnabled", "instance_id":"1:5",
+                "state":name, "state_value":disabled, "enabled":enabled
+            });
+            let controls = [toggle(1, false), serde_json::json!({
+                "sequence":2, "kind":"Jump", "instance_id":"1:5", "jump_settings":{"JumpPower":50}
+            })];
+            p.advance(&world.view(), &parents, "1:2", 42, 7, true, &[], 1.).unwrap();
+            for tick in 1..=60 {
+                let inputs: &[_] = if tick == 1 { &controls } else { &[] };
+                let frame = p.advance(&world.view(), &parents, "1:2", 42, 7, true,
+                    inputs, 1. + tick as f64 / 60.).unwrap().unwrap();
+                assert_ne!(frame.wire_humanoid_state(), disabled, "{name}");
+            }
+            assert!(p.last_frame().unwrap().grounded);
+            assert_eq!(p.state_log.iter().map(|&(_, s)| s).collect::<Vec<_>>(), expected, "{name}");
+            p.advance(&world.view(), &parents, "1:2", 42, 7, true, &[toggle(3, true)], 2.02).unwrap();
+            assert_eq!(p.feedback().unwrap()["state"]["value"], 8);
+        }
     }
 
     #[test]
@@ -4460,7 +4486,7 @@ mod tests {
             let direction = [0., 0., -1.];
             sim.advance(1., idle()).unwrap();
             for tick in 1..=2 {
-                sim.state_enabled = if tick == 1 { !(1 << humanoid_motion::CLIMBING) } else { u32::MAX };
+                sim.motion.state_enabled = if tick == 1 { !(1 << humanoid_motion::CLIMBING) } else { u32::MAX };
                 if server {
                     sim.step_once(direction, None, None).unwrap();
                 } else {

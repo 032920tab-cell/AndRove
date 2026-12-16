@@ -150,6 +150,7 @@ pub(crate) struct Motion {
     pub position: Vec3,
     pub velocity: Vec3,
     pub state: u8,
+    pub(crate) state_enabled: u32,
     pub grounded: bool,
     pub floor: Option<Floor>,
     /// Ground contacts (touchdowns and supported steps) in the last call.
@@ -179,6 +180,7 @@ impl Motion {
             position,
             velocity,
             state: if grounded { RUNNING } else { FREEFALL },
+            state_enabled: u32::MAX,
             grounded,
             floor: None,
             contacts: 0,
@@ -188,7 +190,17 @@ impl Motion {
         }
     }
 
+    pub(crate) fn allows_state(&self, state: u8) -> bool {
+        self.state_enabled & (1 << state) != 0
+    }
+
     fn set_state(&mut self, state: u8) {
+        // Contact and gravity still resolve when a state is disabled. A
+        // skipped landing goes directly to the normal ground state.
+        let state = if state == LANDED && !self.allows_state(LANDED) { RUNNING } else { state };
+        if !self.allows_state(state) {
+            return;
+        }
         if self.state != state {
             self.state = state;
             if self.transitions.len() >= MAX_TRANSITIONS {
