@@ -89,13 +89,15 @@ impl FreeSpin {
         let Some(mass) = &body.inertia else {
             return None;
         };
-        let tensor = mass.tensor;
-        let omega = mul_mat_vec(&transpose_mat(&body.rot), body.ang_vel);
+        Self::from_tensor(body.rot, body.ang_vel, mass.tensor, speed)
+    }
+
+    pub(super) fn from_tensor(before: [f64; 9], angular: [f64; 3], tensor: [[f64; 3]; 3], speed: f64) -> Option<Self> {
+        let omega = mul_mat_vec(&transpose_mat(&before), angular);
         let momentum = assembly_inertia::multiply(tensor, omega);
         if len3(cross3(momentum, omega)) <= 1e-7 * speed * len3(momentum) {
             return None;
         }
-        let before = body.rot;
         // Symmetry lets us use the three solved columns as rows, once
         // per flight instead of factoring the tensor at every iteration.
         let mut inverse = [[0.; 3]; 3];

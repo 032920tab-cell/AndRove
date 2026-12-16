@@ -567,6 +567,83 @@ impl Flight {
     }
 }
 
+/// Advance an isolated box up to its first static contact. Unit mass is
+/// sufficient: the inverse mass cancels from the normal impulse.
+pub(crate) fn owned_box_flight(
+    frame: &mut crate::owned_part_poses::PartFrame,
+    size: [f64; 3],
+    acceleration: [f64; 3],
+    dt: f64,
+    surfaces: &[rove_client_core::physics::OrientedSurface],
+) -> Result<f64, &'static str> {
+    let moments: [f64; 3] = std::array::from_fn(|i|
+        (size[(i+1)%3].powi(2) + size[(i+2)%3].powi(2)) / 12.);
+    let tensor = std::array::from_fn(|i| std::array::from_fn(|j| if i == j { moments[i] } else { 0. }));
+    let body = Flight {
+        part: Solid { position: frame.position, rotation: frame.rotation, size, shape: 1 },
+        tumble: FreeSpin::from_tensor(frame.rotation, frame.angular, tensor, len3(frame.angular)),
+        center: frame.position, offset: 0.,
+        linear: add3(frame.linear, scale3(acceleration, 0.5 * dt)),
+        angular: frame.angular,
+    };
+    let mut elapsed = dt;
+    let mut contact = None;
+    for surface in surfaces {
+        let b = surface.bounds;
+        let fixed = Flight {
+            part: Solid { position: b.center, rotation: b.rotation, size: scale3(b.half_size, 2.), shape: 1 },
+            center: b.center, offset: 0., tumble: None, linear: [0.;3], angular: [0.;3],
+        };
+        let hit = cast(body, fixed, elapsed, true).or_else(|_| {
+            // After an inelastic impact normal speed is zero. Conservative
+            // advancement can stall at that tangent. Check the remaining
+            // arc in fractions of the narrower feature, including the end.
+            let width = size.into_iter().chain(fixed.part.size).fold(f64::INFINITY, f64::min);
+            let travel = (body.speed_bound() + len3(body.linear)) * elapsed;
+            let count = (travel * 8. / width).ceil().max(1.) as usize;
+            if count > 256 { return Err("rotation_cast_unresolved"); }
+            let mut cursor = SpinCursor::default();
+            for i in 1..=count {
+                let time = elapsed * (i as f64 / count as f64);
+                let (pose, angular) = body.sample(time, &mut cursor);
+                let Some((face, _)) = round::member_contact(&pose, &fixed.part, [0.;3]) else { continue };
+                let velocity = body.velocity(time, face.point, angular);
+                if dot3(velocity, face.normal) < -1e-9 { return Ok(Some((time, face))); }
+            }
+            Ok(None)
+        })?;
+        if let Some((time, face)) = hit {
+            elapsed = time;
+            contact = Some((face, fixed.part));
+        }
+    }
+    let (pose, spin) = body.sample(elapsed, &mut SpinCursor::default());
+    frame.position = pose.position;
+    frame.rotation = orthonormalize(pose.rotation);
+    frame.angular = spin;
+    frame.linear = add3(frame.linear, scale3(acceleration, elapsed));
+    if let Some((face, fixed)) = contact {
+        let n = face.normal;
+        let mut arm = sub3(face.point, frame.position);
+        let closing = |r| dot3(add3(frame.linear, cross3(spin, r)), n);
+        // The center of a flat contact can be stationary while one edge
+        // closes. Resolve that edge rather than discarding its torque.
+        poly::face_points(frame.position, n, &pose, &fixed, |r| {
+            if closing(r) < closing(arm) - 1e-9 { arm = r; }
+        });
+        let approach = closing(arm);
+        if approach < 0. {
+            let torque = cross3(arm, n);
+            let local = mul_mat_vec(&transpose_mat(&frame.rotation), torque);
+            let response = mul_mat_vec(&frame.rotation, std::array::from_fn(|i| local[i] / moments[i]));
+            let impulse = -approach / (1. + dot3(torque, response));
+            frame.linear = add3(frame.linear, scale3(n, impulse));
+            frame.angular = add3(frame.angular, scale3(response, impulse));
+        }
+    }
+    Ok(elapsed)
+}
+
 fn cast(a: Flight, b: Flight, limit: f64, check_edges: bool) -> Result<Option<(f64, summaries::Face)>, ()> {
     let bound = a.speed_bound() + b.speed_bound() + len3(sub3(a.linear, b.linear));
     if bound < 1e-10 {

@@ -67,6 +67,7 @@ mod precise;
 mod round;
 #[path = "physics_spin.rs"]
 mod spin;
+pub(crate) use spin::owned_box_flight;
 #[path = "physics_box.rs"]
 mod box_contact;
 #[path = "physics_poly.rs"]

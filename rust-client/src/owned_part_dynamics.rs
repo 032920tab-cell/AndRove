@@ -139,8 +139,8 @@ pub(crate) fn step(
     if !dt.is_finite() || dt <= 0. || dt > 0.25 || !gravity.is_finite() || gravity < 0. {
         return Err("invalid_simulation_interval");
     }
-    if frame.angular.iter().any(|v| *v != 0.) {
-        return Err("angular_dynamics_unsupported");
+    if frame.angular.iter().any(|v| !v.is_finite() || v.abs() >= 1e9) {
+        return Err("invalid_angular_velocity");
     }
     if let Some(s) = servo {
         if !s.mass.is_finite()
@@ -156,6 +156,29 @@ pub(crate) fn step(
         }
     }
     let (half, basis) = box_basis(size, frame.rotation)?;
+    if frame.angular != [0.; 3] {
+        let mut result = frame.clone();
+        let mut remaining = dt;
+        let mut stalled = 0;
+        let mut steps = 0;
+        while remaining > 1e-12 {
+            let h = remaining.min(1. / 240.);
+            let accel = acceleration(result.linear, servo, h, gravity, &[]);
+            let elapsed = crate::rust_host::frame_phases::local_physics::owned_box_flight(
+                &mut result, size, accel, h, surfaces)?;
+            // Sustained edge contact can advance in short, positive
+            // intervals. Bound total work separately from zero-time hits.
+            steps += 1;
+            stalled = if elapsed <= 1e-12 { stalled + 1 } else { 0 };
+            if stalled > 8 || steps > 1024 { return Err("contact_progress_unresolved"); }
+            if result.position.iter().chain(&result.linear).chain(&result.angular)
+                .any(|v| !v.is_finite() || v.abs() >= 1e9)
+                || !super::physics_sender::validate_rotation(result.rotation)
+            { return Err("invalid_spinning_body"); }
+            remaining -= elapsed;
+        }
+        return Ok(result);
+    }
     // A fixed orientation makes the ordinary AABB/OBB sweep exact in
     // body space. Rotate only the geometry, keeping gravity, servo limits
     // and the contact response in world coordinates.
@@ -470,17 +493,38 @@ mod tests {
     }
 
     #[test]
+    fn owned_spin_advances_in_free_flight_and_hits_a_post_between_clear_poses() {
+        let frame = PartFrame {
+            id: 1, position: [0.; 3], rotation: rove_client_core::physics::IDENTITY_ROTATION,
+            linear: [0.; 3], angular: [0.,0.,std::f64::consts::PI * 10.],
+        };
+        let size = [8.,0.2,0.2];
+        let free = step(&frame, size, 0.1, 10., None, &[]).unwrap();
+        assert!((free.rotation[0]+1.).abs() < 1e-8);
+        assert!((free.position[1]+0.05).abs() < 1e-8);
+        assert_eq!(free.angular, frame.angular);
+        let post = OrientedSurface {
+            node_id: "post".into(),
+            bounds: OrientedBox::new([2.,2.,0.], [0.1,0.1,1.], frame.rotation).unwrap(),
+        };
+        let hit = step(&frame, size, 0.1, 0., None, &[post]).unwrap();
+        assert!(hit.angular[2].abs() < frame.angular[2], "{hit:?}");
+        assert!(hit.position[0] > 0. && hit.position[1] < 0., "{hit:?}");
+        assert!(super::super::physics_sender::validate_rotation(hit.rotation));
+    }
+
+    #[test]
     fn owned_dynamics_rejects_unsupported_motion_atomically() {
         let mut frame = PartFrame {
             id: 1,
             position: [0.; 3],
             rotation: rove_client_core::physics::IDENTITY_ROTATION,
             linear: [0.; 3],
-            angular: [1., 0., 0.],
+            angular: [f64::NAN, 0., 0.],
         };
         assert_eq!(
             step(&frame, [2.; 3], 0.01, 10., None, &[]).unwrap_err(),
-            "angular_dynamics_unsupported"
+            "invalid_angular_velocity"
         );
         frame.angular = [0.; 3];
         assert!(step(&frame, [2.; 3], 0., 10., None, &[]).is_err());
