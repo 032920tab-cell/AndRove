@@ -6891,8 +6891,13 @@ fn stale_floor_sample(st: &LocalPhysicsState, ctx: &world::WorldRef, id: &str, r
         return false;
     };
     let mut edited = !w.nodes.is_live(support);
-    let known = w.nodes.changes_since(cursor, |part| {
-        edited |= part == support || (sleeping && part == root);
+    // Collision rules can remove a contact without moving either part.
+    // Skip unrelated motion writes, including the rider's own velocity.
+    let known = w.nodes.changes_with_pose_since(cursor, |part, pose_only| {
+        if edited { return; }
+        edited = part == support || (part == root && (sleeping || !pose_only))
+            || (!pose_only && matches!(w.nodes.class_name(part),
+                Some("NoCollisionConstraint" | "Workspace" | "WorldModel") | None));
     });
     edited || !known
 }

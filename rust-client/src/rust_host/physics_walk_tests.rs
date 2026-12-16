@@ -2431,6 +2431,47 @@ fn moving_a_rider_clear_of_a_belt_discards_old_support_without_a_world_change() 
 }
 
 #[test]
+fn sampled_floor_tracks_collision_rules_between_steps() {
+    run(r#"
+        local physics=game:GetService("PhysicsService")
+        physics:RegisterCollisionGroup("Deck")
+        physics:RegisterCollisionGroup("Ghost")
+        physics:CollisionGroupSetCollidable("Ghost","Deck",false)
+        local belt=block(0,19.5,0,40,1,12)
+        belt.Material=Enum.Material.Slate
+        belt.CollisionGroup="Deck"
+        belt.AssemblyLinearVelocity=v(9,0,0)
+        root.CFrame=CFrame.new(0,23,0)
+        h:Move(Vector3.zero,false)
+        local rule=Instance.new("NoCollisionConstraint",workspace)
+        rule.Enabled=false
+        rule.Part0,rule.Part1=root,belt
+        local function check(on,label)
+            local mat=h.FloorMaterial
+            assert(mat==(on and Enum.Material.Slate or Enum.Material.Air),label..": "..tostring(mat))
+            local rel=h:GetRelativeVelocityAtFloor()
+            assert(math.abs(rel.X-(on and 0 or 9))<.001,label..": "..tostring(rel))
+        end
+        steps(3)
+        check(true,"initial")
+        rule.Enabled=true
+        check(false,"pair")
+        rule.Enabled=false
+        check(true,"disabled")
+        steps(1)
+        physics:CollisionGroupSetCollidable("Default","Deck",false)
+        check(false,"matrix")
+        physics:CollisionGroupSetCollidable("Default","Deck",true)
+        check(true,"restored")
+        steps(1)
+        root.CollisionGroup="Ghost"
+        check(false,"group")
+        root.CollisionGroup="Default"
+        check(true,"default")
+    "#);
+}
+
+#[test]
 fn grounded_reads_follow_belt_edits_before_the_next_step() {
     run(r#"
         local belt=block(0,19.5,0,20,1,12)
