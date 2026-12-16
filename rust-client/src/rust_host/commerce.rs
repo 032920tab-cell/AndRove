@@ -16,13 +16,20 @@ fn product_id(text: &str) -> Option<&str> {
         .then_some(id)
 }
 
+fn field<'a>(row: &'a Json, key: &str, wire: &str) -> Result<Option<&'a Json>> {
+    match (row.get(key), row.get(wire)) {
+        (Some(a), Some(b)) if a != b => Err(unavailable()),
+        (a, b) => Ok(a.or(b)),
+    }
+}
+
 fn display(lua: &Lua, row: &Json, benefit: bool) -> Result<Table> {
     if !row.is_object() {
         return Err(unavailable());
     }
     let out = lua.create_table()?;
-    for key in ["Name", "Description", "DisplayPrice"] {
-        if let Some(value) = row.get(key) {
+    for (key, wire) in [("Name", "name"), ("Description", "description"), ("DisplayPrice", "displayPrice")] {
+        if let Some(value) = field(row, key, wire)? {
             let text = value
                 .as_str()
                 .filter(|s| s.len() <= 16384)
@@ -30,20 +37,20 @@ fn display(lua: &Lua, row: &Json, benefit: bool) -> Result<Table> {
             out.raw_set(key, text)?;
         }
     }
-    if let Some(value) = row.get("IsPurchasable") {
+    if let Some(value) = field(row, "IsPurchasable", "isPurchasable")? {
         out.raw_set("IsPurchasable", value.as_bool().ok_or_else(unavailable)?)?;
     }
-    for key in [
-        "IconImageAssetId",
-        "AssetId",
-        "DeveloperProductId",
-        "ProductId",
-        "BundleId",
+    for (key, wire) in [
+        ("IconImageAssetId", "iconImageAssetId"),
+        ("AssetId", "assetId"),
+        ("DeveloperProductId", "developerProductId"),
+        ("ProductId", "productId"),
+        ("BundleId", "bundleId"),
     ] {
         if !benefit && key != "IconImageAssetId" {
             continue;
         }
-        if let Some(value) = row.get(key) {
+        if let Some(value) = field(row, key, wire)? {
             out.raw_set(
                 key,
                 value
@@ -70,9 +77,13 @@ fn product(lua: &Lua, ctx: &WorldRef, _: &str, args: MultiValue) -> Result<Multi
     let snapshot = ctx.borrow();
     // Snapshots may contain only some experiences or products. Explicit
     // nulls are tombstones and must not resurrect older provider records.
-    let supplied = snapshot.snapshot["client_api"]["commerceProducts"]
-        .get(&key)
-        .and_then(|products| products.get(id));
+    let supplied = match snapshot.snapshot["client_api"].get("commerceProducts") {
+        Some(catalog) => match catalog.as_object().ok_or_else(unavailable)?.get(&key) {
+            Some(products) => products.as_object().ok_or_else(unavailable)?.get(id),
+            None => None,
+        },
+        None => None,
+    };
     let provided;
     let row = if let Some(data) = supplied {
         data
@@ -97,11 +108,12 @@ fn product(lua: &Lua, ctx: &WorldRef, _: &str, args: MultiValue) -> Result<Multi
     let result = lua.create_table()?;
     result.raw_set(
         "IsForSale",
-        row["IsForSale"].as_bool().ok_or_else(unavailable)?,
+        field(row, "IsForSale", "isForSale")?.and_then(Json::as_bool).ok_or_else(unavailable)?,
     )?;
-    result.raw_set("Item", display(lua, &row["Item"], false)?)?;
+    let item = field(row, "Item", "item")?.ok_or_else(unavailable)?;
+    result.raw_set("Item", display(lua, item, false)?)?;
     let benefits = lua.create_table()?;
-    if let Some(data) = row.get("Benefits") {
+    if let Some(data) = field(row, "Benefits", "benefits")? {
         for (index, value) in data
             .as_array()
             .filter(|v| v.len() <= 128)

@@ -245,7 +245,9 @@ pub trait Provider: 'static {
     /// and camelCase flags are accepted; duplicate decisions must agree. Do not
     /// synthesize a policy when a host decision is unavailable.
     /// Read-only commerce display data: `commerceProducts` uses decimal
-    /// experience and product IDs as key/subkey. `commerceEligibility`
+    /// experience and product IDs as key/subkey. Display records accept
+    /// PascalCase or camelCase. Explicit null catalogs, experience entries
+    /// or products suppress fallback to older records. `commerceEligibility`
     /// takes the local user ID and returns a boolean, never purchase rights.
     /// Unkeyed `upcomingEvents` accepts full event records, string IDs or
     /// {Id} / {EventId} references. `experienceEvent` takes a string ID and

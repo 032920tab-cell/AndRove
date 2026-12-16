@@ -584,6 +584,45 @@ fn commerce_uses_local_product_and_eligibility_records_only() {
 }
 
 #[test]
+fn commerce_display_supports_wire_fields_and_respects_experience_masks() {
+    let data = json!({"commerceProducts":{"12":{
+        "123":{"universeId":12,"commerceProductId":"COM-123","isForSale":true,
+            "item":{"name":"Book","displayPrice":"€9","isPurchasable":false,"iconImageAssetId":4},
+            "benefits":[{"assetId":88,"name":"Item"},{"bundleId":7,"description":"Set"}]},
+        "124":{"isForSale":true,"IsForSale":false,"item":{}},
+        "125":{"isForSale":false,"item":{"IsPurchasable":false,"isPurchasable":true}},
+        "126":{"isForSale":false,"item":{},"benefits":[{"assetId":5,"AssetId":6}]}
+    }}});
+    for provider in [false,true] {
+        let mut initial=snapshot();
+        if !provider { initial["client_api"]=data.clone(); }
+        let mut vm=Runtime::new(initial,32).unwrap();
+        if provider { vm.set_client_data_provider(Some(Box::new(LocalCatalog(data.clone())))).unwrap(); }
+        run(&mut vm,r#"
+            local s=game:GetService("CommerceService")
+            local info=s:GetCommerceProductInfoAsync("COM-123")
+            assert(info.IsForSale and info.Item.Name=="Book" and info.Item.DisplayPrice=="€9")
+            assert(info.Item.IconImageAssetId==4 and info.Item.IsPurchasable==false)
+            assert(info.Benefits[1].AssetId==88 and info.Benefits[2].BundleId==7)
+            assert(info.Benefits[2].Description=="Set" and info.item==nil)
+            for _,id in {"124","125","126"} do assert(not pcall(s.GetCommerceProductInfoAsync,s,id)) end
+        "#);
+    }
+    for masked in [json!(null),json!({"12":null}),json!({"12":[]})] {
+        let mut initial=snapshot();
+        initial["client_api"]["commerceProducts"]=masked;
+        let mut vm=Runtime::new(initial,32).unwrap();
+        vm.set_client_data_provider(Some(Box::new(LocalCatalog(json!({
+            "commerceProducts":{"12":{"123":{"IsForSale":true,"Item":{"Name":"Stale"}}}}
+        }))))).unwrap();
+        run(&mut vm,r#"
+            local s=game:GetService("CommerceService")
+            assert(not pcall(s.GetCommerceProductInfoAsync,s,"123"))
+        "#);
+    }
+}
+
+#[test]
 fn commerce_does_not_infer_eligibility_or_override_explicit_snapshot_records() {
     let mut initial = snapshot();
     initial["client_api"]["commerceEligibility"] = json!({"5":true});
