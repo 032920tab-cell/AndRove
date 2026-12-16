@@ -683,6 +683,7 @@ pub(crate) enum Alignment {
 }
 
 pub(crate) struct Reaction {
+    pub contact: Option<(f64,f64)>,
     pub reacts: bool,
     pub alignment: Option<Alignment>,
     pub reference_axes: bool,
@@ -908,11 +909,11 @@ impl Scene {
         loads: &Loads,
     ) -> Result<Vec<OrientedSurface>, &'static str> {
         let bounds = super::owned_part_dynamics::motion_bounds(p,v,dt,gravity,loads);
-        self.geometry_in(view,id,root,size,bounds)
+        self.geometry_in(view,id,root,size,bounds,&loads.peers)
     }
 
     pub fn geometry_in(&self, view: &WorldView, id: &str, root: &str, size: [f64;3],
-        (low,high): ([f64;3],[f64;3])) -> Result<Vec<OrientedSurface>, &'static str> {
+        (low,high): ([f64;3],[f64;3]), peers: &[Arc<str>]) -> Result<Vec<OrientedSurface>, &'static str> {
         if self.overflow {
             return Err("scene_geometry_budget");
         }
@@ -936,6 +937,7 @@ impl Scene {
                 || item.group.is_some_and(|other| allowed & (1 << other) == 0) {
                 continue;
             }
+            if !item.anchored && peers.iter().any(|p| p.as_ref()==item.id) { continue; }
             let b = item.bounds.ok_or("collision_geometry_unavailable")?;
             let extent: [f64; 3] = std::array::from_fn(|i| {
                 (0..3)
@@ -957,6 +959,29 @@ impl Scene {
             });
         }
         Ok(output)
+    }
+    pub fn moving_contacts(&self, view: &WorldView, active: impl Fn(&str)->bool, rows: &mut Vec<Reaction>) {
+        let mut parts: Vec<_> = self.colliders.iter().filter(|c| !c.anchored && c.group.is_some()
+            && active(&c.id) && moving_shape(view,&c.id).is_some()).collect();
+        parts.sort_unstable_by_key(|c| &c.id);
+        for (i,a) in parts.iter().enumerate() {
+            let Some(table) = self.groups.get(&a.workspace) else { continue };
+            let allowed = table.allowed(a.group.unwrap());
+            for b in &parts[i+1..] {
+                if a.workspace!=b.workspace || allowed & (1 << b.group.unwrap()) == 0
+                    || self.exclusions.get(a.id.as_str()).is_some_and(|ids| ids.contains(b.id.as_str())) {
+                    continue;
+                }
+                let read = |id| match self.physical(view,id,false) {
+                    Ok(Physical::Surface(p)) => Some(p),
+                    _ => None,
+                };
+                let contact = crate::rust_host::frame_phases::local_physics::owned_contact(read(&a.id),read(&b.id));
+                rows.push(Reaction { contact:Some(contact), reacts:true, drive:Arc::from(""),
+                    first:shared_node_id(view,&a.id), second:shared_node_id(view,&b.id),
+                    linear:None, angular:None, alignment:None, reference_axes:false });
+            }
+        }
     }
     pub fn reactions<'a>(&'a self,view: &WorldView, ids: impl Iterator<Item=&'a String>,
         active: impl Fn(&str)->bool) -> Vec<Reaction> {
@@ -980,7 +1005,7 @@ impl Scene {
                 || field(view,second,"Anchored") != Some(json!(false)) { continue; }
             let Some((offset,basis)) = attachment_pose(view,b,second) else { continue };
             if !super::physics_sender::validate_rotation(basis) { continue; }
-            let mut row = Reaction { reacts, drive:drive.clone(), first:first.clone(),
+            let mut row = Reaction { contact:None, reacts, drive:drive.clone(), first:first.clone(),
                 second:shared_node_id(view,second), linear:None, angular:None, alignment:None, reference_axes:false };
             if align {
                 let Some(reference) = view.get_property(drive,"Attachment0") else { continue };
@@ -1224,7 +1249,7 @@ impl Scene {
             let drive = AngularDrive { target, inverse_moments, gain: 0., limits: [0.;3] };
             if let Some(old) = angular.replace(drive) { extra_angular.push(old); }
         }
-        Ok(Loads { primitive, shapes: Vec::new(), belts: Vec::new(), contacts: Vec::new(), acceleration, servo, extra_linear, local_linear, local_angular, angular,
+        Ok(Loads { primitive, peers:Vec::new(), shapes: Vec::new(), belts: Vec::new(), contacts: Vec::new(), acceleration, servo, extra_linear, local_linear, local_angular, angular,
             extra_angular, inverse_moments, world_moments, velocity_drives, mass, orientations, positions })
     }
 

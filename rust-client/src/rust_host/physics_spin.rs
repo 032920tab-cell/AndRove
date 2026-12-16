@@ -504,6 +504,49 @@ fn owned_flight(start: &crate::owned_part_poses::PartFrame, end: [f64;3], size: 
         linear: scale3(delta, dt.recip()), offset: 0., tumble }
 }
 
+type PairSweep<'a> = (&'a crate::owned_part_poses::PartFrame,[f64;3],[f64;3],i64);
+pub(crate) fn owned_pair_hit(a: PairSweep<'_>, b: PairSweep<'_>, dt:f64)
+    -> Option<(f64,[f64;3],[f64;3])> {
+    let radius = (len3(a.2)+len3(b.2))*0.5+1e-5;
+    if (0..3).any(|k| a.0.position[k].min(a.1[k]) > b.0.position[k].max(b.1[k])+radius
+        || b.0.position[k].min(b.1[k]) > a.0.position[k].max(a.1[k])+radius) { return None; }
+    let flight = |p:PairSweep<'_>| owned_flight(p.0,p.1,p.2,dt,p.3);
+    let (time,face) = cast(flight(a),flight(b),dt,false).ok()??;
+    Some((time,face.point,face.normal))
+}
+
+type PairBody<'a> = (&'a mut crate::owned_part_poses::PartFrame,f64,[f64;3]);
+pub(crate) fn owned_pair_impulse(a:PairBody<'_>, b:PairBody<'_>, point:[f64;3], n:[f64;3],
+    (mu,e):(f64,f64)) -> bool {
+    let (ra,rb) = (sub3(point,a.0.position),sub3(point,b.0.position));
+    let spin = |body:&PairBody<'_>, arm, axis| {
+        let rot = &body.0.rotation;
+        let local = mul_mat_vec(&transpose_mat(rot),cross3(arm,axis));
+        mul_mat_vec(rot,std::array::from_fn(|i| local[i]*body.2[i]))
+    };
+    let inv = a.1.recip()+b.1.recip();
+    let relative = |a:&PairBody<'_>,b:&PairBody<'_>| sub3(
+        add3(a.0.linear,cross3(a.0.angular,ra)),add3(b.0.linear,cross3(b.0.angular,rb)));
+    let speed = -dot3(relative(&a,&b),n);
+    if speed <= 1e-9 { return false; }
+    let apply = |a:&mut PairBody<'_>,b:&mut PairBody<'_>,axis,target:f64,limit:f64| {
+        let (wa,wb) = (spin(a,ra,axis),spin(b,rb,axis));
+        let j = (target/(inv+dot3(cross3(ra,axis),wa)+dot3(cross3(rb,axis),wb))).min(limit);
+        a.0.linear = add3(a.0.linear,scale3(axis,j/a.1));
+        b.0.linear = sub3(b.0.linear,scale3(axis,j/b.1));
+        a.0.angular = add3(a.0.angular,scale3(wa,j));
+        b.0.angular = sub3(b.0.angular,scale3(wb,j));
+        j
+    };
+    let (mut a,mut b) = (a,b);
+    let j = apply(&mut a,&mut b,n,speed*(1.+super::contact_restitution(speed,e)),f64::INFINITY);
+    let v = relative(&a,&b);
+    let slip = sub3(v,scale3(n,dot3(v,n)));
+    let s = len3(slip);
+    if mu>0. && s>1e-10 { apply(&mut a,&mut b,scale3(slip,-1./s),s,mu*j); }
+    true
+}
+
 pub(crate) fn owned_sensor_separates(
     start: &crate::owned_part_poses::PartFrame, end: [f64;3], size: [f64;3], dt: f64,
     target: &crate::owned_part_scene::Item, shape: i64,

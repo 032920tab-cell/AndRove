@@ -14,6 +14,7 @@ pub(crate) struct Belt {
 
 #[derive(Debug, Default)]
 pub(crate) struct Loads {
+    pub peers: Vec<std::sync::Arc<str>>,
     pub primitive: Option<i64>,
     /// Empty for all-box geometry; missing trailing entries are blocks.
     pub shapes: Vec<u8>,

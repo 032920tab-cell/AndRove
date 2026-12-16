@@ -28,6 +28,10 @@ pub(super) fn prepare(
     now: f64,
 ) -> HashMap<Arc<str>, Result<Solved, &'static str>> {
     let mut pending = scene.reactions(view, bodies.keys(), |id| bodies.contains_key(id));
+    if bodies.len()>1 {
+        scene.moving_contacts(view, |id| bodies.get(id).is_some_and(|b| b.at < now
+            && owner.frame(view, parents, scope, id, &b.intent).is_ok()), &mut pending);
+    }
     let mut output = HashMap::new();
     while let Some(first) = pending.pop() {
         let mut ids = vec![first.first.clone(), first.second.clone()];
@@ -150,7 +154,14 @@ fn solve(
     let mut old = vec![[0.; 3]; rows.len()];
     let mut changes = vec![[[0.; 3]; 2]; members.len()];
     let mut degree = vec![[0usize; 2]; members.len()];
+    let mut pairs = Vec::new();
     for (row, &(i, j)) in rows.iter().zip(links) {
+        if let Some(contact) = row.contact {
+            members[i].solved.loads.peers.push(row.second.clone());
+            members[j].solved.loads.peers.push(row.first.clone());
+            pairs.push((i,j,contact));
+            continue;
+        }
         let axis = usize::from(
             row.angular.is_some()
                 || matches!(row.alignment, Some(scene::Alignment::Orientation(_))),
@@ -162,6 +173,7 @@ fn solve(
             degree[j][1] += usize::from(row.reacts);
         }
     }
+    let mut predicted = Vec::with_capacity(members.len());
     while dt > 1e-12 {
         let h = dt.min(1. / 240.);
         old.fill([0.; 3]);
@@ -169,6 +181,7 @@ fn solve(
             let mut largest = 0_f64;
             changes.fill([[0.; 3]; 2]);
             for ((row, &(i, j)), previous) in rows.iter().zip(links).zip(&mut old) {
+                if row.contact.is_some() { continue; }
                 *failed = i;
                 let (a, b) = (&members[i], &members[j]);
                 let (p, q) = (&a.solved.frame, &b.solved.frame);
@@ -253,12 +266,48 @@ fn solve(
                 break;
             }
         }
-        for (index, m) in members.iter_mut().enumerate() {
-            *failed = index;
-            let Solved { frame, path, loads } = &mut m.solved;
-            *frame = step_in_scene(scene, view, &m.id, &m.root, frame, m.size, h,
-                m.gravity, loads, path, !scene.listeners.is_empty())?;
+        let mut remaining = h;
+        for _ in 0..32 {
+            use crate::rust_host::frame_phases::local_physics::{owned_pair_hit,owned_pair_impulse};
+            if remaining<=1e-12 { break; }
+            predicted.clear();
+            for (index,m) in members.iter_mut().enumerate() {
+                *failed = index;
+                let Solved { frame,path,loads } = &mut m.solved;
+                predicted.push((path.len(),step_in_scene(scene,view,&m.id,&m.root,frame,m.size,
+                    remaining,m.gravity,loads,path,!scene.listeners.is_empty())?));
+            }
+            let sweep = |i:usize| {
+                let m = &members[i];
+                (&m.solved.frame,predicted[i].1.position,m.size,m.solved.loads.primitive.unwrap_or(1))
+            };
+            let hit = pairs.iter().filter_map(|&(i,j,contact)| {
+                let (t,p,n) = owned_pair_hit(sweep(i),sweep(j),remaining)?;
+                Some((t,i,j,contact,p,n))
+            }).min_by(|a,b| a.0.total_cmp(&b.0));
+            let elapsed = hit.map_or(remaining,|h| h.0);
+            for (index,(m,(checkpoint,end))) in members.iter_mut().zip(predicted.drain(..)).enumerate() {
+                *failed = index;
+                let Solved { frame,path,loads } = &mut m.solved;
+                if elapsed>=remaining {
+                    *frame = end;
+                } else {
+                    path.truncate(checkpoint);
+                    if elapsed>1e-12 {
+                        *frame = step_in_scene(scene,view,&m.id,&m.root,frame,m.size,elapsed,
+                            m.gravity,loads,path,!scene.listeners.is_empty())?;
+                    }
+                }
+            }
+            remaining -= elapsed;
+            let Some((_,i,j,contact,p,n)) = hit else { break };
+            let [a,b] = members.get_disjoint_mut([i,j]).expect("distinct contact endpoints");
+            if !owned_pair_impulse((&mut a.solved.frame,a.mass,a.inverse),
+                (&mut b.solved.frame,b.mass,b.inverse),p,n,contact) && elapsed<=1e-12 {
+                return Err("moving_contact_stalled");
+            }
         }
+        if remaining>1e-12 { return Err("moving_contact_budget"); }
         dt -= h;
     }
     Ok(())

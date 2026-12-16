@@ -19,7 +19,7 @@ fn step_in_scene(scene: &Scene, view: &WorldView, id: &str, root: &str,
     frame: &PartFrame, size: [f64;3], dt: f64, gravity: f64, loads: &mut dynamics::Loads,
     path: &mut reactions::Path, trace: bool) -> Result<PartFrame,&'static str> {
     let (mut low,mut high) = dynamics::motion_bounds(frame.position,frame.linear,dt,gravity,loads);
-    let mut geometry = scene.geometry_in(view,id,root,size,(low,high))?;
+    let mut geometry = scene.geometry_in(view,id,root,size,(low,high),&loads.peers)?;
     let start_len = path.len();
     let padding = size.into_iter().fold(f64::INFINITY,f64::min).max(1.);
     for _ in 0..8 {
@@ -46,7 +46,7 @@ fn step_in_scene(scene: &Scene, view: &WorldView, id: &str, root: &str,
             low[i] = min[i].min(result.position[i]);
             high[i] = max[i].max(result.position[i]);
         }
-        let expanded = scene.geometry_in(view,id,root,size,(low,high))?;
+        let expanded = scene.geometry_in(view,id,root,size,(low,high),&loads.peers)?;
         if expanded.len()==geometry.len() { return Ok(result); }
         geometry = expanded;
     }
@@ -1634,6 +1634,69 @@ mod scene_cache_tests {
         let limited = advance(&store.view(),0.2);
         for (value, want) in limited.linear.into_iter().zip([4.,-2.,-2.]) {
             assert!((value-want).abs()<1e-9, "{limited:?}");
+        }
+    }
+
+    #[test]
+    fn owned_moving_pairs_exchange_momentum_between_frames() {
+        let parents = HashMap::from([("Part".into(),"BasePart".into())]);
+        for (first,second) in [(0,0),(1,1),(0,1),(2,1),(2,2)] {
+            for reverse in [false,true] {
+                let (a,b) = if reverse {("1:2","1:1")} else {("1:1","1:2")};
+                let store = created(json!([
+                    {"id":"ws","class_name":"Workspace","received_creation_complete":true,"properties":{"Gravity":0.}},
+                    {"id":a,"class_name":"Part","parent":"ws","received_creation_complete":true,
+                        "properties":{"Mass":2.,"Shape":first,"Size":{"$vector3":[2,2,2]},"NetworkOwnerV3":9,"CanCollide":true,
+                        "CustomPhysicalProperties":{"$physical_properties":[1,0,1,1,1]}}},
+                    {"id":b,"class_name":"Part","parent":"ws","received_creation_complete":true,
+                        "properties":{"Mass":4.,"Shape":second,"Size":{"$vector3":[2,2,2]},"NetworkOwnerV3":9,"CanCollide":true,
+                        "CustomPhysicalProperties":{"$physical_properties":[1,0,1,1,1]}}}
+                ]));
+                let view = store.view();
+                let mut owner = OwnedPartPoses::default();
+                for (id,x) in [(a,-3.),(b,3.)] {
+                    owner.observe(&[json!({"kind":"OwnedPartCFrame","instance_id":id,"received_sequence":3,
+                        "created_sequence":view.read_only_node(id).unwrap().created_sequence(),"received_owner":9,
+                        "cframe":{"$cframe":{"position":[x,0,0],"rotation":[1,0,0,0,1,0,0,0,1]}}})]);
+                }
+                owner.advance(&view,&parents,9,true,0.);
+                owner.simulation.bodies.get_mut(a).unwrap().frame.linear[0]=1200.;
+                owner.simulation.bodies.get_mut(b).unwrap().frame.linear[0]= -600.;
+                let step = owner.advance(&view,&parents,9,true,1./240.);
+                assert_eq!(step.parts.len(),2,"{:?}",owner.simulation.skipped);
+                let p = &step.parts[reverse as usize];
+                let q = &step.parts[!reverse as usize];
+                assert!((p.linear[0]+1200.).abs()<1e-4 && (q.linear[0]-600.).abs()<1e-4,"{first} {second} {p:?} {q:?}");
+                assert!((p.position[0]+8./3.).abs()<1e-5 && (q.position[0]-17./6.).abs()<1e-5,"{p:?} {q:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn owned_moving_pairs_recast_after_each_impact() {
+        let parents = HashMap::from([("Part".into(),"BasePart".into())]);
+        let mut nodes = vec![json!({"id":"ws","class_name":"Workspace","received_creation_complete":true,
+            "properties":{"Gravity":0.}})];
+        let parts = [("1:1",-4.),("1:2",0.),("1:3",4.),("1:4",-1.)];
+        for (id,_) in parts {
+            nodes.push(json!({"id":id,"class_name":"Part","parent":"ws","received_creation_complete":true,
+                "properties":{"Mass":1.,"Shape":0,"Size":{"$vector3":[2,2,2]},"NetworkOwnerV3":9,
+                    "CanCollide":id!="1:4","CustomPhysicalProperties":{"$physical_properties":[1,0,1,1,1]}}}));
+        }
+        let store = created(json!(nodes));
+        let view = store.view();
+        let mut owner = OwnedPartPoses::default();
+        for (id,x) in parts {
+            owner.observe(&[json!({"kind":"OwnedPartCFrame","instance_id":id,"received_sequence":3,
+                "created_sequence":view.read_only_node(id).unwrap().created_sequence(),"received_owner":9,
+                "cframe":{"$cframe":{"position":[x,0,0],"rotation":[1,0,0,0,1,0,0,0,1]}}})]);
+        }
+        owner.advance(&view,&parents,9,true,0.);
+        owner.simulation.bodies.get_mut("1:1").unwrap().frame.linear[0]=1440.;
+        let step = owner.advance(&view,&parents,9,true,1./240.);
+        assert_eq!(step.parts.len(),4,"{:?}",owner.simulation.skipped);
+        for (p,(x,v)) in step.parts.iter().zip([(-2.,0.),(2.,0.),(6.,1440.),(-1.,0.)]) {
+            assert!((p.position[0]-x).abs()<1e-5 && (p.linear[0]-v).abs()<1e-5,"{p:?}");
         }
     }
 
