@@ -177,10 +177,29 @@ fn register_graph(lua: &Lua, ctx: &WorldRef, id: &str, active: bool) -> mlua::Re
     let mut nodes = Vec::new();
     let mut remaining = 64 * 1024usize;
     let children = world::children(ctx, id);
-    let indices: HashMap<_,_> = children.iter().enumerate().map(|(i,n)| (n.as_str(),i)).collect();
+    let mut indices: HashMap<_,_> = children.iter().enumerate().map(|(i,n)| (n.clone(),i)).collect();
+    let mut outputs = Vec::new();
+    let mut wires = Vec::new();
+    for (parent, child) in children.iter().enumerate() {
+        for input in world::children(ctx, child) {
+            if world::is_a(ctx, &input, "AnimationValueOutputDefinition") {
+                if !world::is_a(ctx, child, "AnimationValueNodeDefinition") || !world::children(ctx,&input).is_empty() {
+                    return Err(err("invalid animation value output"));
+                }
+                let attributes = ctx.borrow().nodes.get(&input).filter(|n| n.attributes_known)
+                    .ok_or_else(|| err("animation output attributes unavailable"))?.attributes.to_map();
+                let output = animation_parameters::ValueOutput { parent, name: name(ctx,&input)?, attributes };
+                remaining = remaining.checked_sub(serde_json::to_vec(&output).map_err(mlua::Error::external)?.len())
+                    .ok_or_else(|| err("animation graph exceeds local preview limits"))?;
+                indices.insert(input, children.len()+outputs.len());
+                outputs.push(output);
+            } else {
+                wires.push((parent,input));
+            }
+        }
+    }
     let mut links = Vec::new();
-    for (target, child) in children.iter().cloned().enumerate() {
-        for input in world::children(ctx, &child) {
+    for (target, input) in wires {
             if !world::is_a(ctx, &input, "ObjectValue") || !world::children(ctx, &input).is_empty() {
                 return Err(err("unsupported animation graph connection"));
             }
@@ -196,7 +215,8 @@ fn register_graph(lua: &Lua, ctx: &WorldRef, id: &str, active: bool) -> mlua::Re
             remaining = remaining.checked_sub(serde_json::to_vec(&link).map_err(mlua::Error::external)?.len())
                 .ok_or_else(|| err("animation graph exceeds local preview limits"))?;
             links.push(link);
-        }
+    }
+    for child in children {
         let pins = if world::is_a(ctx, &child, "AnimationNodeDefinition") {
             let Value::UserData(node) = world::instance(lua, ctx, &child)? else {
                 return Err(err("invalid animation graph node"));
@@ -236,6 +256,7 @@ fn register_graph(lua: &Lua, ctx: &WorldRef, id: &str, active: bool) -> mlua::Re
         ]),
         defaults,
         nodes,
+        outputs,
         links,
     };
     let bytes = serde_json::to_vec(&graph).map_err(mlua::Error::external)?;

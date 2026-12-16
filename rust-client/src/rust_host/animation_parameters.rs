@@ -11,6 +11,8 @@ pub(super) struct LocalGraph {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub nodes: Vec<GraphNode>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub outputs: Vec<ValueOutput>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub links: Vec<PoseLink>,
 }
 
@@ -22,9 +24,30 @@ pub(super) struct PoseLink {
     pub attributes: serde_json::Map<String, Json>,
 }
 
+#[derive(serde::Serialize)]
+pub(super) struct ValueOutput {
+    pub parent: usize,
+    pub name: String,
+    pub attributes: serde_json::Map<String, Json>,
+}
+
+#[path = "animation_expression.rs"]
+mod expression;
+
 pub(super) struct GraphSource {
     pub id: String,
-    pub rate: f64,
+    rate: f64,
+    factors: Vec<expression::Formula>,
+}
+
+impl GraphSource {
+    pub fn rate(&self, params: Option<&mlua::Table>) -> f64 {
+        let mut speed = self.rate;
+        for factor in &self.factors {
+            speed *= factor.evaluate(params).unwrap_or(0.);
+        }
+        if speed.is_finite() { speed } else { 0. }
+    }
 }
 
 impl LocalGraph {
@@ -39,6 +62,7 @@ impl LocalGraph {
         // Registration stores links in target order. Bound the traversal
         // by node count so cycles cannot hang or recurse during loading.
         let mut rate = 1.;
+        let mut factors = Vec::new();
         for _ in 0..self.nodes.len() {
             let first = self.links.partition_point(|l| l.target < current);
             let mut inputs = self.links[first..].iter().take_while(|l| l.target == current)
@@ -46,7 +70,18 @@ impl LocalGraph {
             let source = inputs.next()?.source?;
             if inputs.next().is_some() { return None; }
             let node = self.nodes.get(source)?;
-            if let Some(speed) = node.attributes.get("Speed") {
+            let first = self.links.partition_point(|l| l.target < source);
+            let mut speeds = self.links[first..].iter().take_while(|l| l.target == source)
+                .filter(|l| l.name == "Speed");
+            if let Some(wire) = speeds.next() {
+                if speeds.next().is_some() || factors.len() >= 32 { return None; }
+                let output = self.outputs.get(wire.source?.checked_sub(self.nodes.len())?)?;
+                let producer = self.nodes.get(output.parent)?;
+                let ty = producer.properties.get("NodeType")?["$enum"]["value"].as_i64()?;
+                if enums::catalog_name("AnimationValueNodeType", ty)? != "Expression" { return None; }
+                let text = producer.attributes.get("Expression")?.as_str()?;
+                factors.push(expression::Formula::parse(text, &self.defaults)?);
+            } else if let Some(speed) = node.attributes.get("Speed") {
                 rate *= speed.as_f64()?;
                 if !rate.is_finite() { return None; }
             }
@@ -54,7 +89,7 @@ impl LocalGraph {
                 "SpeedNode" => current = source,
                 "ClipNode" => {
                     let id = node.attributes.get("AnimationId")?.as_str().filter(|s| !s.is_empty())?;
-                    return Some(GraphSource { id: id.to_owned(), rate });
+                    return Some(GraphSource { id: id.to_owned(), rate, factors });
                 }
                 _ => return None,
             }

@@ -3737,7 +3737,7 @@ fn advance_tracks(
             }
             continue;
         }
-        let rate = t.speed * t.graph_source.as_ref().map_or(1., |source| source.rate);
+        let rate = t.speed * t.graph_source.as_ref().map_or(1., |source| source.rate(t.parameters.as_deref()));
         if rate == 0. {
             continue;
         }

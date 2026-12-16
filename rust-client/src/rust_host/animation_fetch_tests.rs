@@ -61,6 +61,54 @@ fn complete(lua: &Lua, clip: Json) {
 }
 
 #[test]
+fn speed_expression_follows_per_track_overrides_and_restores_defaults() {
+    let (lua, ctx, scheduler) = setup();
+    start(&lua, &scheduler, r#"
+        local provider=game:GetService("AnimationClipProvider")
+        local graph=Instance.new("AnimationGraphDefinition")
+        graph:SetAttribute("MovementSpeed",1.5)
+        graph:SetAttribute("MaxSpeed",4)
+        local output=Instance.new("AnimationNodeDefinition",graph)
+        output.NodeType=Enum.AnimationNodeType.GraphOutput
+        local clip=Instance.new("AnimationNodeDefinition",graph)
+        clip.Name,clip.NodeType="Source",Enum.AnimationNodeType.ClipNode
+        clip:SetAttribute("AnimationId","asset")
+        local pose=Instance.new("ObjectValue",output)
+        pose.Name,pose.Value="Pose",clip
+        local expr=Instance.new("AnimationValueNodeDefinition",graph)
+        expr.Name,expr.NodeType="Rate",Enum.AnimationValueNodeType.Expression
+        expr:SetAttribute("Expression","math.clamp((MovementSpeed + 0.5) / MaxSpeed, 0, 1)")
+        local result=Instance.new("AnimationValueOutputDefinition",expr)
+        result.Name="Result"
+        local wire=Instance.new("ObjectValue",clip)
+        wire.Name,wire.Value="Speed",result
+        local id=provider:RegisterAnimationClip(graph)
+        graph:Destroy()
+        local copy=provider:GetAnimationClipAsync(id)
+        assert(copy.Source.Speed.Value==copy.Rate.Result)
+        assert(provider:RegisterAnimationClip(copy)==id)
+        local a=Instance.new("Animation")
+        a.AnimationId=id
+        local animator=Instance.new("Animator",Instance.new("AnimationController",workspace))
+        first,second=animator:LoadAnimation(a),animator:LoadAnimation(a)
+        first:SetParameter("MovementSpeed",10)
+        first:Play(0)
+        second:Play(0)
+    "#);
+    finish(&lua,&ctx,&scheduler);
+    complete(&lua,fixture());
+    super::super::step(&lua,&ctx,0.125).unwrap();
+    lua.load(r#"
+        assert(first.TimePosition==.125 and second.TimePosition==.0625,
+            tostring(first.TimePosition)..","..tostring(second.TimePosition))
+        first:SetParameter("MovementSpeed",nil)
+        second:SetParameter("MovementSpeed",-1)
+    "#).exec().unwrap();
+    super::super::step(&lua,&ctx,0.125).unwrap();
+    lua.load("assert(first.TimePosition==.1875 and second.TimePosition==.0625)").exec().unwrap();
+}
+
+#[test]
 fn graph_speed_chain_scales_clip_time_without_overwriting_track_speed() {
     let (lua, ctx, scheduler) = setup();
     start(&lua, &scheduler, r#"
