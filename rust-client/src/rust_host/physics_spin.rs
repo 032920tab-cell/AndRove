@@ -572,15 +572,38 @@ impl Flight {
 pub(crate) fn owned_box_flight(
     frame: &mut crate::owned_part_poses::PartFrame,
     size: [f64; 3],
-    acceleration: [f64; 3],
+    mut acceleration: [f64; 3],
     dt: f64,
     surfaces: &[rove_client_core::physics::OrientedSurface],
 ) -> Result<f64, &'static str> {
     let moments: [f64; 3] = std::array::from_fn(|i|
         (size[(i+1)%3].powi(2) + size[(i+2)%3].powi(2)) / 12.);
     let tensor = std::array::from_fn(|i| std::array::from_fn(|j| if i == j { moments[i] } else { 0. }));
+    let part = Solid { position: frame.position, rotation: frame.rotation, size, shape: 1 };
+    let obstacle = |b: rove_client_core::physics::OrientedBox| Solid {
+        position: b.center, rotation: b.rotation, size: scale3(b.half_size, 2.), shape: 1,
+    };
+    // A flat patch supporting the center can balance a normal load without
+    // torque. Yaw around that normal leaves the support height unchanged.
+    // Recheck every substep so a departing body immediately loses support.
+    let mut resting = Vec::new();
+    for (index, surface) in surfaces.iter().enumerate() {
+        let fixed = obstacle(surface.bounds);
+        let Some((face, depth)) = round::member_contact(&part, &fixed, frame.linear) else { continue };
+        let n = face.normal;
+        if face.area <= 0. || depth > 0.05 || dot3(frame.linear, n).abs() > 1e-8
+            || len3(cross3(frame.angular, n)) > 1e-8 { continue; }
+        let local = mul_mat_vec(&transpose_mat(&part.rotation), n);
+        let Some(axis) = local.iter().position(|v| v.abs() >= 1. - 1e-10) else { continue };
+        let foot = sub3(part.position, scale3(n, size[axis] * 0.5));
+        let offset = mul_mat_vec(&transpose_mat(&fixed.rotation), sub3(foot, fixed.position));
+        if (0..3).any(|i| offset[i].abs() > surface.bounds.half_size[i] + 1e-6) { continue; }
+        let load = dot3(acceleration, n);
+        if load < 0. { acceleration = sub3(acceleration, scale3(n, load)); }
+        resting.push(index);
+    }
     let body = Flight {
-        part: Solid { position: frame.position, rotation: frame.rotation, size, shape: 1 },
+        part,
         tumble: FreeSpin::from_tensor(frame.rotation, frame.angular, tensor, len3(frame.angular)),
         center: frame.position, offset: 0.,
         linear: add3(frame.linear, scale3(acceleration, 0.5 * dt)),
@@ -588,10 +611,11 @@ pub(crate) fn owned_box_flight(
     };
     let mut elapsed = dt;
     let mut contact = None;
-    for surface in surfaces {
+    for (index, surface) in surfaces.iter().enumerate() {
+        if resting.contains(&index) { continue; }
         let b = surface.bounds;
         let fixed = Flight {
-            part: Solid { position: b.center, rotation: b.rotation, size: scale3(b.half_size, 2.), shape: 1 },
+            part: obstacle(b),
             center: b.center, offset: 0., tumble: None, linear: [0.;3], angular: [0.;3],
         };
         let hit = cast(body, fixed, elapsed, true).or_else(|_| {

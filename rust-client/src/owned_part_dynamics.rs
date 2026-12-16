@@ -493,6 +493,30 @@ mod tests {
     }
 
     #[test]
+    fn spinning_box_lands_and_slides_on_a_floor_without_losing_yaw() {
+        let mut frame = PartFrame {
+            id: 1, position: [0., 2., 0.], rotation: rove_client_core::physics::IDENTITY_ROTATION,
+            linear: [3., -2., 0.], angular: [0., 4., 0.],
+        };
+        let floor = OrientedSurface {
+            node_id: "floor".into(),
+            bounds: OrientedBox::new([0.,-1.,0.], [20.,1.,20.], frame.rotation).unwrap(),
+        };
+        for tick in 1..=60 {
+            frame = step(&frame, [4.,2.,1.], 1./60., 196.2, None, std::slice::from_ref(&floor))
+                .unwrap_or_else(|err| panic!("tick {tick}: {err} {frame:?}"));
+            assert!(frame.position[1] >= 1.-1e-6, "{frame:?}");
+        }
+        assert!((frame.position[0] - 3.).abs() < 1e-6);
+        assert!((frame.position[1] - 1.).abs() < 1e-6);
+        assert!(frame.linear[1].abs() < 1e-6);
+        assert!((frame.rotation[0] - 4_f64.cos()).abs() < 1e-6);
+        assert!((frame.angular[1] - 4.).abs() < 1e-6);
+        let released = step(&frame, [4.,2.,1.], 0.05, 196.2, None, &[]).unwrap();
+        assert!(released.position[1] < 0.8);
+    }
+
+    #[test]
     fn owned_spin_advances_in_free_flight_and_hits_a_post_between_clear_poses() {
         let frame = PartFrame {
             id: 1, position: [0.; 3], rotation: rove_client_core::physics::IDENTITY_ROTATION,
