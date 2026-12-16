@@ -939,6 +939,48 @@ pub(crate) fn owned_box_flight(
         // other half into the floor, producing repeated zero-time casts.
         // Rebuild the entire footprint at the common time of impact.
         let speed = -dot3(frame.linear,n);
+        if shape==2 && speed>0. {
+            let axle = [pose.rotation[0],pose.rotation[3],pose.rotation[6]];
+            let cap = face.area>0. && len3(cross3(axle,n))<1e-8 && len3(cross3(spin,n))<1e-8;
+            let side = face.length>1e-7 && dot3(axle,n).abs()<1e-8
+                && dot3(cross3(spin,axle),n).abs()<1e-8;
+            if cap || side {
+                let radius = size[1].min(size[2])*0.5;
+                let height = if cap { size[0]*0.5 } else { radius };
+                let foot = sub3(frame.position,scale3(n,height));
+                let (mu,e) = loads.contacts.get(index).copied().unwrap_or_default();
+                let normal = speed*(1.+super::contact_restitution(speed,e));
+                let slip = sub3(add3(frame.linear,cross3(spin,scale3(n,-height))),loads.belt(index,foot,n));
+                let tangent = sub3(slip,scale3(n,dot3(slip,n)));
+                let axial = scale3(axle,dot3(tangent,axle));
+                let request = if cap { tangent } else {
+                    add3(axial,scale3(sub3(tangent,axial),1./(1.+radius*radius/moments[0])))
+                };
+                let drag = scale3(request,-(mu*normal/len3(request).max(1e-12)).min(1.));
+                // Normal pressure may shift along the supported line or
+                // across the cap to cancel pitch, but never beyond the rim.
+                let balanced = if cap { drag } else { scale3(axle,dot3(drag,axle)) };
+                let shift = scale3(balanced,-height/normal);
+                let center = add3(foot,shift);
+                let supported = if cap {
+                    len3(shift)<=radius && supports_foot(&fixed,center,2e-6)
+                } else {
+                    dot3(sub3(center,face.point),axle).abs()<=0.5*face.length+1e-7
+                };
+                if supported {
+                    frame.linear = add3(frame.linear,add3(scale3(n,normal),drag));
+                    if cap {
+                        let mut twist = OwnedTwist::default();
+                        twist.add(loads,index,n,face.area,mu*normal,len3(drag),moments[0]);
+                        frame.angular = add3(spin,scale3(n,twist.correction(dot3(spin,n),1.)));
+                    } else {
+                        let torque = cross3(scale3(n,-radius),drag);
+                        frame.angular = add3(spin,scale3(axle,dot3(torque,axle)/moments[0]));
+                    }
+                    return Ok(elapsed);
+                }
+            }
+        }
         if shape==1 && speed>0. && len3(cross3(spin,n))<1e-8 {
             let local = mul_mat_vec(&transpose_mat(&frame.rotation),n);
             if let Some(axis) = local.iter().position(|v| v.abs()>=1.-1e-10) {

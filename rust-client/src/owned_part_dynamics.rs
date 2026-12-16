@@ -1023,6 +1023,34 @@ mod tests {
     }
 
     #[test]
+    fn owned_cylinder_impact_balances_pitch_within_contact_patch() {
+        let floor = OrientedSurface {node_id:"ground".into(),
+            bounds:OrientedBox::new([0.,-1.,0.],[50.,1.,50.],rove_client_core::physics::IDENTITY_ROTATION).unwrap()};
+        let loads = Loads {primitive:Some(2),contacts:vec![(0.5,0.5)],..Default::default()};
+        for cap in [false,true] {
+            for sign in [-1.,1.] {
+                let rotation = if cap { [0.,-1.,0.,1.,0.,0.,0.,0.,1.] } else { rove_client_core::physics::IDENTITY_ROTATION };
+                let height = if cap { 2. } else { 1. };
+                let frame = PartFrame { id:1,position:[0.,height+0.05,0.],rotation,
+                    linear:[sign*3.,-20.,6.],angular:[0.;3] };
+                let out = step_traced(&frame,[4.,2.,2.],1./240.,0.,&loads,std::slice::from_ref(&floor),&mut |_,_,_| {}).unwrap();
+                assert!(out.linear[0].abs()<1e-5 && (out.linear[1]-10.).abs()<1e-5,"{cap} {out:?}");
+                let roll = if cap { 0. } else { 4. };
+                assert!((out.linear[2]-roll).abs()<1e-5 && (out.angular[0]-roll).abs()<1e-5,"{cap} {out:?}");
+                assert!(out.angular[2].abs()<1e-5,"{cap} {out:?}");
+                let edge = OrientedSurface { node_id:"edge".into(),
+                    bounds:OrientedBox::new([sign*0.8,-1.,0.],[0.15,1.,5.],
+                        rove_client_core::physics::IDENTITY_ROTATION).unwrap() };
+                let drop = PartFrame { linear:[0.,-20.,0.], ..frame };
+                let smooth = Loads { primitive:Some(2),contacts:vec![(0.,0.5)],..Default::default() };
+                let tip = step_traced(&drop,[4.,2.,2.],0.002501,0.,&smooth,&[edge],&mut |_,_,_| {}).unwrap();
+                assert!(tip.angular[2]*sign>1.,"{cap} {tip:?}");
+                assert!(tip.linear[1]<10.,"{cap} {tip:?}");
+            }
+        }
+    }
+
+    #[test]
     fn owned_ball_rolls_without_slipping_under_gravity_and_applied_force() {
         let rotation = rove_client_core::physics::IDENTITY_ROTATION;
         let floor = OrientedSurface {node_id:"ground".into(),
