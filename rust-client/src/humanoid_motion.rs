@@ -509,6 +509,7 @@ impl Motion {
         // one. Height still follows the supporting surface, not the
         // vertical velocity of the belt.
         let can_ride = climb.is_none() && input.mover_velocity.is_none() && !input.keep_velocity && !self.sliding;
+        let mut carry_start = None;
         let mut horizontal = |mut v: Vec3, surface: Option<Floor>, impact: Option<&BodyContact>| {
             let mut yaw = 0.;
             let mut drift = [0.; 2];
@@ -525,6 +526,10 @@ impl Motion {
                     };
                     start[0] += dx;
                     start[2] += dz;
+                    if elapsed > 0. {
+                        let y = f.height + dims.root_half[1] + dims.leg;
+                        carry_start = Some(([start[0], y, start[2]], elapsed / dt));
+                    }
                     base[0] += spin * dz;
                     base[2] -= spin * dx;
                     carry_dt -= elapsed;
@@ -715,14 +720,47 @@ impl Motion {
             }
             hit
         };
-        if stride_sq >= radius * radius {
-            sweep_body_sides(world, self.position, &mut p, &mut v, dims, scratch, &mut |id, hit| {
-                touch(id, correct_side(id, hit, ballistic, 1.));
+        let fast = stride_sq >= radius * radius || carry_start.is_some_and(|(at, _)| {
+            [self.position, p].iter().any(|q| {
+                (q[0] - at[0]).powi(2) + (q[2] - at[2]).powi(2) >= radius * radius
+            })
+        });
+        if fast {
+            // A falling body does not travel along the chord from its
+            // airborne pose to the end of the belt ride. Split even with
+            // no summary listeners, using the solver's actual touchdown.
+            let (mut start, mut offset) = (self.position, 0.);
+            if let Some((at, fraction)) = carry_start {
+                let mut flight = incoming;
+                let mut clipped = at;
+                let speeds = (incoming_y <= 0.).then_some((incoming_y, incoming_y + (end_vy - incoming_y) * fraction));
+                sweep_body_sides(world, start, &mut clipped, &mut flight, dims, scratch, &mut |id, hit| {
+                    let mut hit = correct_side(id, hit, speeds, fraction);
+                    if let Some(c) = &mut hit { c.fraction *= fraction; }
+                    touch(id, hit);
+                });
+                for axis in [0, 2] {
+                    p[axis] += clipped[axis] - at[axis];
+                }
+                if let Some(c) = &mut landing {
+                    for axis in [0, 2] {
+                        c.point[axis] += clipped[axis] - at[axis];
+                        c.position[axis] = clipped[axis];
+                        c.velocity[axis] = flight[axis];
+                    }
+                }
+                start = clipped;
+                offset = fraction;
+            }
+            sweep_body_sides(world, start, &mut p, &mut v, dims, scratch, &mut |id, hit| {
+                let mut hit = correct_side(id, hit, ballistic, 1.);
+                if let Some(c) = &mut hit { c.fraction = offset + (1. - offset) * c.fraction; }
+                touch(id, hit);
             });
         }
         // Resolution visits the deepest overlap first, not necessarily
         // the first impact. Replay once, matching each wall by collider.
-        let mut replay = report_landing && stride_sq > 1e-16 && stride_sq < radius * radius;
+        let mut replay = report_landing && stride_sq > 1e-16 && !fast;
         let mut impacts = None;
         let incoming = v;
         let (resolved, landed_on_body, steep) = resolve_body(world, p, &mut v, dims, params, grounded, scratch, |id, hit, scratch| {
@@ -1240,6 +1278,48 @@ mod tests {
             if corner {
                 assert!(hits.iter().any(|&(i, t)| i == 2 && (t - 0.5625).abs() < 1e-6), "{hits:?}");
             }
+        }
+    }
+
+    #[test]
+    fn reversing_belt_does_not_hide_an_airborne_wall_hit() {
+        let wall = block([2.05, 3., 0.], [0.1, 6., 10.]);
+        let world = floor_world(vec![wall]);
+        let mut m = Motion::new([0., 5., 0.], [0., -240., 0.], false);
+        let mut cmd = input([1., 0., 0.]);
+        cmd.no_gravity = true;
+        let mut hits = Vec::new();
+        let fast = Params::new(240., 0., DEFAULT_MAX_SLOPE_ANGLE);
+        // Without the wall the body moves two studs outward and back.
+        let landing = m.step_with_contacts(&world, &r15(), &fast, &cmd, 1./60., &mut vec![], false, true,
+            |_| ([-480., 0., 0.], 0., [0.; 2]), |id, hit| {
+                if id == 1 { hits.push(hit.unwrap()); }
+            }).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert!((hits[0].fraction - 1.25/4.).abs() < 1e-6);
+        assert_eq!(hits[0].velocity, [240., -240., 0.]);
+        assert!((landing.position[0] - 1.25).abs() < 1e-5);
+        assert_eq!(landing.velocity, [0., -240., 0.]);
+        assert!((m.position[0] + 0.75).abs() < 1e-5, "{m:?}");
+    }
+
+    #[test]
+    fn fast_belt_only_sweeps_at_floor_height_after_a_vertical_fall() {
+        for watched in [false, true] {
+            let rail = block([1.25, 5.7, 0.], [0.1, 0.2, 10.]);
+            let wall = block([2.8, 3., 0.], [0.1, 6., 10.]);
+            let world = floor_world(vec![rail, wall]);
+            let mut m = Motion::new([0., 5., 0.], [0., -240., 0.], false);
+            let mut cmd = input([0.; 3]);
+            cmd.no_gravity = true;
+            let mut contacts = Vec::new();
+            m.step_with_contacts(&world, &r15(), &params(), &cmd, 1./60., &mut vec![], false, watched,
+                |floor| if floor.is_some() { ([360., 0., 0.], 0., [0.; 2]) } else { ([0.; 3], 0., [0.; 2]) },
+                |id, hit| if let Some(hit) = hit { contacts.push((id, hit.fraction)); });
+            assert!((m.position[0] - 2.).abs() < 1e-5, "{m:?} {contacts:?}");
+            assert_eq!(contacts.len(), 1);
+            assert_eq!(contacts[0].0, 2);
+            assert!((contacts[0].1 - 5./6.).abs() < 1e-6, "{contacts:?}");
         }
     }
 
