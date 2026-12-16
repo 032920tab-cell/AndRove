@@ -4766,6 +4766,52 @@ mod tests {
     }
 
     #[test]
+    fn predicted_takeoff_respects_the_server_only_floor_bounds() {
+        use prediction_rewind::{Rewind, StepInput};
+        for (x, y, supported) in [
+            (FLOOR_HALF_EXTENT, 0.5, true),
+            (FLOOR_HALF_EXTENT + 0.1, 0.5, false),
+            (0., 1., false),
+        ] {
+            let mut body = snapshot();
+            body.surfaces.clear();
+            body.body.center = [0., 0.5, 0.];
+            body.body.grounded = true;
+            let mut sim = LivePhysicsSimulator::from_received(body).unwrap();
+            let mut rewind = Rewind::default();
+            rewind.advance(&mut sim, 100, Some(server_pose(96, [0., 0.5, 0.], 0.)), 0.).unwrap();
+            // The previous step's grounded flag survives a position correction.
+            sim.state.center = [x, y, 0.];
+            rewind.record_input(1, 101, StepInput { direction: [0.; 3], jump: Some(50.) });
+            rewind.advance(&mut sim, 101, None, 0.).unwrap();
+            assert_eq!(rewind.jumped, supported, "x={x} y={y}");
+            assert_eq!(sim.state.velocity[1] > 0., supported);
+        }
+    }
+
+    #[test]
+    fn locally_predicted_landing_needs_support_before_the_next_server_pose() {
+        use prediction_rewind::{Rewind, StepInput};
+        for remove in [true, false] {
+            let mut body = snapshot();
+            let mut sim = LivePhysicsSimulator::from_received(body.clone()).unwrap();
+            let mut rewind = Rewind::default();
+            rewind.advance(&mut sim, 100, Some(server_pose(96, body.body.center, -1.)), 0.).unwrap();
+            rewind.advance(&mut sim, 124, None, 0.).unwrap();
+            assert!(sim.state.grounded);
+            if remove {
+                body.surfaces.clear();
+                sim.set_surfaces(LivePhysicsSimulator::from_received(body).unwrap().surfaces);
+            }
+            rewind.record_input(1, 125, StepInput { direction: [0.; 3], jump: Some(50.) });
+            rewind.advance(&mut sim, 125, None, 0.).unwrap();
+            assert_eq!(rewind.jumped, !remove);
+            assert!(!sim.state.grounded);
+            assert_eq!(sim.state.velocity[1] > 0., !remove);
+        }
+    }
+
+    #[test]
     fn predicted_jump_requires_current_support_after_platform_streaming() {
         use prediction_rewind::{Rewind, StepInput};
         for (mapped, replacement, can_jump) in [

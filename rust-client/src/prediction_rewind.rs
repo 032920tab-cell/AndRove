@@ -266,10 +266,11 @@ impl Rewind {
         let hint = if self.mapped_floor { None } else { self.floor };
         // Grounded belongs to the preceding step. A streamed platform can
         // disappear before takeoff, including when replaying an old input.
-        if self.mapped_floor && input.jump.is_some() && simulator.state.grounded {
+        if input.jump.is_some() && simulator.state.grounded {
             let center = simulator.state.center;
             let foot = center[1] - simulator.state.half_size[1];
-            simulator.state.grounded = Self::has_support(simulator, center, foot);
+            simulator.state.grounded = Self::matches_floor(hint, center, foot)
+                || Self::has_support(simulator, center, foot);
         }
         let jumped = simulator.step_once(input.direction, input.jump, hint)?;
         self.apply_block(simulator, &input);
@@ -379,15 +380,20 @@ impl Rewind {
             else { std::sync::Arc::downgrade(&simulator.surfaces) };
     }
 
+    fn matches_floor(floor: Option<(f64, [f64; 2])>, position: [f64; 3], foot: f64) -> bool {
+        floor.is_some_and(|(top, center)| {
+            (foot - top).abs() < FLOOR_SNAP
+                && crate::humanoid_motion::inside_floor_hint(
+                    position[0], position[2], center, super::FLOOR_HALF_EXTENT,
+                )
+        })
+    }
+
     /// A pose resting on the server's floor: a settling body bounces by a
     /// few studs/s (seen live after landings), which is not a fall.
     fn on_floor(&self, pose: &ServerPose, half_height: f64) -> bool {
-        self.floor.is_some_and(|(top, center)| {
-            (pose.center[1] - half_height - top).abs() < FLOOR_SNAP && pose.velocity[1].abs() < SETTLE_SPEED
-                && crate::humanoid_motion::inside_floor_hint(
-                    pose.center[0], pose.center[2], center, super::FLOOR_HALF_EXTENT,
-                )
-        })
+        pose.velocity[1].abs() < SETTLE_SPEED
+            && Self::matches_floor(self.floor, pose.center, pose.center[1] - half_height)
     }
 
     /// Put the simulator in the server's state.
