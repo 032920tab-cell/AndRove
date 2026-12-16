@@ -1638,6 +1638,46 @@ mod scene_cache_tests {
     }
 
     #[test]
+    fn owned_box_casts_against_anchored_primitives_without_filling_empty_corners() {
+        let parents = HashMap::from([("Part".into(),"BasePart".into()),("WedgePart".into(),"BasePart".into()),
+            ("CornerWedgePart".into(),"BasePart".into())]);
+        for (class,shape,corner) in [("Part",0,[1.7,1.7]),("Part",2,[1.7,1.7]),
+            ("WedgePart",3,[1.7,-1.7]),("CornerWedgePart",4,[1.7,1.7])] {
+            let store = created(json!([
+                {"id":"ws","class_name":"Workspace","received_creation_complete":true,"properties":{}},
+                {"id":"box","class_name":"Part","parent":"ws","received_creation_complete":true,
+                    "properties":{"CanCollide":true,"CustomPhysicalProperties":{"$physical_properties":[1,0,1,1,1]}}},
+                {"id":"solid","class_name":class,"parent":"ws","received_creation_complete":true,
+                    "properties":{"Shape":shape,"Anchored":true,"CanCollide":true,"Size":{"$vector3":[4,4,4]},
+                        "CFrame":{"position":[0,0,0],"rotation_id":2}}}
+            ]));
+            let view = store.view();
+            let scene = Scene::build(&view,&parents);
+            let run = |y,z,spin,dir: f64| {
+                let frame = PartFrame { id:1,position:[-4.*dir,y,z],rotation:rove_client_core::physics::IDENTITY_ROTATION,
+                    linear:[480.*dir,0.,0.],angular:[spin,0.,0.] };
+                step_in_scene(&scene,&view,"box","ws",&frame,[0.2;3],1./60.,0.,
+                    &mut dynamics::Loads::default(),&mut Vec::new(),false).unwrap()
+            };
+            for spin in [0.,3.] {
+                let clear = run(corner[0],corner[1],spin,1.);
+                assert!((clear.position[0]-4.).abs()<1e-6,"{class} {shape} {clear:?}");
+                let dir = if shape==4 { -1. } else { 1. };
+                let hit = if shape==3 { run(-1.,1.,spin,dir) } else { run(0.,0.,spin,dir) };
+                assert!(hit.linear[0]*dir< -479.9 && hit.position[0]*dir< -2.1,"{class} {shape} {hit:?}");
+            }
+            if shape == 3 {
+                let c = std::f64::consts::FRAC_1_SQRT_2;
+                let frame = PartFrame { id:1,position:[0.,c,-c],rotation:[1.,0.,0.,0.,c,c,0.,-c,c],
+                    linear:[0.,-120.*c,120.*c],angular:[0.;3] };
+                let out = step_in_scene(&scene,&view,"box","ws",&frame,[0.2;3],1./60.,0.,
+                    &mut dynamics::Loads::default(),&mut Vec::new(),false).unwrap();
+                assert!((out.linear[1]-120.*c).abs()<1e-5 && (out.linear[2]+120.*c).abs()<1e-5,"{out:?}");
+            }
+        }
+    }
+
+    #[test]
     fn owned_conveyor_reaches_wall_outside_free_motion_bounds() {
         let parents = HashMap::from([("Part".into(),"BasePart".into())]);
         let store = created(json!([

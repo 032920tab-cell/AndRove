@@ -93,7 +93,7 @@ pub(super) fn member_contact(
     ))
 }
 
-fn surface_distance(delta: [f64; 3], rot: &[f64; 9], h: [f64; 3], shape: u8) -> ([f64; 3], f64) {
+pub(super) fn surface_distance(delta: [f64; 3], rot: &[f64; 9], h: [f64; 3], shape: u8) -> ([f64; 3], f64) {
     if shape == 2 {
         return drum::distance(delta, rot, h);
     }

@@ -714,6 +714,16 @@ pub(crate) fn owned_box_impact(
     true
 }
 
+fn supports_foot(fixed: &Solid, foot: [f64;3], tolerance: f64) -> bool {
+    let offset = sub3(foot,fixed.position);
+    let half = scale3(fixed.size,0.5);
+    if fixed.shape == 1 {
+        let local = mul_mat_vec(&transpose_mat(&fixed.rotation),offset);
+        return (0..3).all(|i| local[i].abs() <= half[i]+tolerance);
+    }
+    round::surface_distance(offset,&fixed.rotation,half,fixed.shape as u8).1 <= tolerance
+}
+
 // A gap below the center is stable if the clipped support polygon
 // surrounds its projection. Work in the plane of the contact, not XZ.
 fn spans_center(part: &Solid, n: [f64;3], tiles: impl Iterator<Item=Solid>) -> bool {
@@ -768,8 +778,10 @@ pub(crate) fn owned_box_flight(
     // Match the midpoint angular velocity used by the swept sensor path.
     let kick = mul_mat_vec(&frame.rotation, local_angular_accel);
     let mid = add3(frame.angular, scale3(kick, 0.5 * dt));
-    let obstacle = |b: rove_client_core::physics::OrientedBox| Solid {
-        position: b.center, rotation: b.rotation, size: scale3(b.half_size, 2.), shape: 1,
+    let obstacle = |index: usize| {
+        let b = surfaces[index].bounds;
+        Solid { position: b.center, rotation: b.rotation, size: scale3(b.half_size, 2.),
+            shape: loads.shapes.get(index).copied().unwrap_or(1) as i64 }
     };
     // A flat patch supporting the center can balance a normal load without
     // torque. Yaw around that normal leaves the support height unchanged.
@@ -777,8 +789,8 @@ pub(crate) fn owned_box_flight(
     let mut resting = Vec::new();
     let mut patches = Vec::new();
     let mut traction = [0.;3];
-    for (index, surface) in surfaces.iter().enumerate() {
-        let fixed = obstacle(surface.bounds);
+    for index in 0..surfaces.len() {
+        let fixed = obstacle(index);
         let Some((face, depth)) = round::member_contact(&part, &fixed, frame.linear) else { continue };
         let n = face.normal;
         if face.area <= 0. || depth > 0.05 || dot3(frame.linear, n).abs() > 1e-8
@@ -786,8 +798,7 @@ pub(crate) fn owned_box_flight(
         let local = mul_mat_vec(&transpose_mat(&part.rotation), n);
         let Some(axis) = local.iter().position(|v| v.abs() >= 1. - 1e-10) else { continue };
         let foot = sub3(part.position, scale3(n, size[axis] * 0.5));
-        let offset = mul_mat_vec(&transpose_mat(&fixed.rotation), sub3(foot, fixed.position));
-        let centered = (0..3).all(|i| offset[i].abs() <= surface.bounds.half_size[i] + 1e-6);
+        let centered = supports_foot(&fixed,foot,1e-6);
         patches.push((index,face,foot,axis,centered));
     }
     for &(index,face,foot,axis,centered) in &patches {
@@ -797,7 +808,7 @@ pub(crate) fn owned_box_flight(
             dot3(f.normal,n) > 1.-1e-8 && dot3(sub3(f.point,face.point),n).abs()<1e-6);
         if !centered {
             if same_plane().any(|p| p.4) || same_plane().count()<2 { continue; }
-            if !spans_center(&part,n,same_plane().map(|p| obstacle(surfaces[p.0].bounds))) { continue; }
+            if !spans_center(&part,n,same_plane().map(|p| obstacle(p.0))) { continue; }
         }
         let area: f64 = same_plane().map(|(_,f,_,_,_)| f.area).sum();
         let load = dot3(acceleration, n);
@@ -842,7 +853,7 @@ pub(crate) fn owned_box_flight(
         if resting.contains(&index) { continue; }
         let b = surface.bounds;
         let fixed = Flight {
-            part: obstacle(b),
+            part: obstacle(index),
             center: b.center, offset: 0., tumble: None, linear: [0.;3], angular: [0.;3],
         };
         let hit = cast(body, fixed, elapsed, true).and_then(|hit| {
@@ -905,17 +916,17 @@ pub(crate) fn owned_box_flight(
                 let mut centered = false;
                 let mut hits = Vec::new();
                 let mut area = 0.;
-                for (i,s) in surfaces.iter().enumerate() {
-                    let fixed = obstacle(s.bounds);
+                for i in 0..surfaces.len() {
+                    let fixed = obstacle(i);
+                    if !matches!(fixed.shape,1|3|4) { continue; }
                     let Some((_,patch,_)) = poly::members(&pose,&fixed,scale3(n,-1.),2e-6) else { continue };
                     if dot3(patch.normal,n)<1.-1e-8 || patch.area<=0.
                         || dot3(sub3(patch.point,foot),n).abs()>2e-6 { continue; }
-                    let off = mul_mat_vec(&transpose_mat(&fixed.rotation),sub3(foot,fixed.position));
-                    centered |= (0..3).all(|j| off[j].abs()<=s.bounds.half_size[j]+2e-6);
+                    centered |= supports_foot(&fixed,foot,2e-6);
                     area += patch.area;
                     hits.push((i,patch));
                 }
-                if !hits.is_empty() && (centered || (hits.len()>1 && spans_center(&pose,n,hits.iter().map(|p| obstacle(surfaces[p.0].bounds))))) {
+                if !hits.is_empty() && (centered || (hits.len()>1 && spans_center(&pose,n,hits.iter().map(|p| obstacle(p.0))))) {
                     let mut dv = [0.;3];
                     let mut yaw = 0.;
                     let mut twist = OwnedTwist::default();

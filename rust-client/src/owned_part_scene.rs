@@ -827,7 +827,11 @@ impl Scene {
             };
             let anchored = field(view, n.id(), "Anchored") == Some(json!(true));
             let bounds = node_bounds(view, &n);
-            let supported = is_box_node(view, &n);
+            let supported = match n.class_name() {
+                "WedgePart" | "CornerWedgePart" => true,
+                "Part" | "Seat" | "SpawnLocation" | "SkateboardPlatform" => touch_shape_node(view,&n).is_some(),
+                _ => is_box_node(view,&n),
+            };
             let group = out.groups.get(&root).and_then(|table| table.body_id(view, &n));
             if listeners.contains(n.id())
                 && anchored
@@ -1204,7 +1208,7 @@ impl Scene {
             let drive = AngularDrive { target, inverse_moments, gain: 0., limits: [0.;3] };
             if let Some(old) = angular.replace(drive) { extra_angular.push(old); }
         }
-        Ok(Loads { belts: Vec::new(), contacts: Vec::new(), acceleration, servo, extra_linear, local_linear, local_angular, angular,
+        Ok(Loads { shapes: Vec::new(), belts: Vec::new(), contacts: Vec::new(), acceleration, servo, extra_linear, local_linear, local_angular, angular,
             extra_angular, inverse_moments, world_moments, velocity_drives, mass, orientations, positions })
     }
 
@@ -1399,6 +1403,7 @@ impl Scene {
 
     pub fn contacts(&self, view: &WorldView, id: &str, surfaces: &[OrientedSurface], loads: &mut Loads) {
         loads.contacts.clear();
+        loads.shapes.clear();
         loads.belts.clear();
         if surfaces.is_empty() { return; }
         let read = |part: &str| match self.physical(view,part,false) {
@@ -1407,6 +1412,10 @@ impl Scene {
         };
         let body = read(id);
         for (index,surface) in surfaces.iter().enumerate() {
+            if let Some(shape) = touch_shape(view,&surface.node_id).filter(|s| *s!=1) {
+                loads.shapes.resize(index+1,1);
+                loads.shapes[index] = shape as u8;
+            }
             let other = read(&surface.node_id);
             let moving = view.read_only_node(&surface.node_id).and_then(|node| {
                 let revision = |key| node.metadata_field("property_revisions",key)

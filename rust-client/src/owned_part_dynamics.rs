@@ -14,6 +14,8 @@ pub(crate) struct Belt {
 
 #[derive(Debug, Default)]
 pub(crate) struct Loads {
+    /// Empty for all-box geometry; missing trailing entries are blocks.
+    pub shapes: Vec<u8>,
     pub belts: Vec<Belt>,
     /// Friction and elasticity in the original sweep geometry order.
     pub contacts: Vec<(f64,f64)>,
@@ -449,7 +451,7 @@ pub(crate) fn step_traced(
             }
             outside >= 2
         }).nth(1).is_some());
-    if split || loads.belts.iter().any(|b| b.angular != [0.;3])
+    if split || !loads.shapes.is_empty() || loads.belts.iter().any(|b| b.angular != [0.;3])
         || frame.angular != [0.; 3] || loads.local_angular != [0.; 3] || loads.angular.is_some()
         || !loads.world_moments.is_empty() || !loads.orientations.is_empty() || !loads.positions.is_empty() {
         let mut result = frame.clone();
