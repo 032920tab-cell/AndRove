@@ -1863,14 +1863,9 @@ impl ColliderMemo {
             part = parent;
             if anchored(part) { break; }
         }
-        let pose_revision = |id: &str| {
-            let node = view.read_only_node(id)?;
-            Some(["CFrame", "ReplicationPV"].into_iter()
-                .filter_map(|key| node.metadata_u64("property_revisions", key)).max().unwrap_or(0))
-        };
         if part != seat && (anchored(part)
             || (mount_cache.as_ref()?.reported_roots.iter().any(|id| id.as_deref() == Some(part))
-                && pose_revision(part) >= pose_revision(seat)))
+                && pose_revision(view, part) >= pose_revision(view, seat)))
         {
             if let Some(mut base) = direct(part) {
                 base.pose = frame_mul(base.pose, relative);
@@ -2075,13 +2070,19 @@ fn frame_inverse(a: ([f64; 3], [f64; 9])) -> ([f64; 3], [f64; 9]) {
     (position, rotation)
 }
 
+fn pose_revision(view: &WorldView, id: &str) -> Option<u64> {
+    let node = view.read_only_node(id)?;
+    Some(["CFrame", "ReplicationPV"].into_iter()
+        .filter_map(|key| node.metadata_u64("property_revisions", key)).max().unwrap_or(0))
+}
+
 /// Where unanchored parts welded (through any chain of welds) to an anchored
 /// part are: the anchored part's received CFrame times the welds' offsets.
 /// The server replicates only the anchored part it moves; on Roblox setting a
 /// part's CFrame moves its whole assembly, so a client places the rest from
 /// the welds. weird strict dad opens a door by turning its anchored hinge,
 /// and the leaf's collider stayed across the doorway.
-fn welded_part_frames(view: &WorldView, welds: &[WeldOffset]) -> HashMap<String, ([f64; 3], [f64; 9])> {
+fn welded_part_frames(view: &WorldView, welds: &[WeldOffset], loose: &[(Collider, Arc<str>)]) -> HashMap<String, ([f64; 3], [f64; 9])> {
     let mut placed: HashMap<String, ([f64; 3], [f64; 9])> = HashMap::new();
     if welds.is_empty() {
         return placed;
@@ -2126,6 +2127,46 @@ fn welded_part_frames(view: &WorldView, welds: &[WeldOffset]) -> HashMap<String,
             }
             placed.insert(child.to_owned(), frame_mul(parent_frame, offset));
             queue.push_back(child.to_owned());
+        }
+    }
+    // A free assembly can receive just its root's pose. Index each requested
+    // component once in relative coordinates, so following a reported root
+    // never crosses disconnected links or requires a walk per collider.
+    let mut relative = HashMap::new();
+    let mut pending = std::collections::VecDeque::new();
+    for (_, id) in loose {
+        let id = id.as_ref();
+        if placed.contains_key(id) || !incident.contains_key(id) { continue; }
+        let Some(node) = view.read_only_node(id) else { continue };
+        for key in ["PhysicsRepRootPart", "AssemblyRootPart"] {
+            let Some(root) = received_reference(node.property(key)) else { continue };
+            if root == id { break; }
+            if !incident.contains_key(root.as_str()) { continue; }
+            if !relative.contains_key(id) {
+                relative.insert(id, (id, ([0.;3], [1.,0.,0.,0.,1.,0.,0.,0.,1.])));
+                pending.push_back(id);
+                while let Some(parent) = pending.pop_front() {
+                    let (_, base) = relative[parent];
+                    for &index in &incident[parent] {
+                        let w = &welds[index];
+                        let (child, offset) = if w.part0 == parent {
+                            (w.part1.as_str(), (w.position, w.rotation))
+                        } else {
+                            (w.part0.as_str(), frame_inverse((w.position, w.rotation)))
+                        };
+                        if relative.len() >= 65_536 || relative.contains_key(child) { continue; }
+                        relative.insert(child, (id, frame_mul(base, offset)));
+                        pending.push_back(child);
+                    }
+                }
+            }
+            let (component, member) = relative[id];
+            let Some(&(owner, origin)) = relative.get(root.as_str()) else { continue };
+            if component != owner { continue; }
+            if pose_revision(view, &root) < pose_revision(view, id) { break; }
+            let Some(base) = pose(&root) else { continue };
+            placed.insert(id.to_owned(), frame_mul(base, frame_mul(frame_inverse(origin), member)));
+            break;
         }
     }
     placed
@@ -2312,7 +2353,7 @@ fn received_surfaces_memo(
             }
         }
     });
-    let welded = welded_part_frames(view, &welds);
+    let welded = welded_part_frames(view, &welds, &unanchored);
     memo.counts = [surfaces.len() + unanchored.len(), unanchored.len(), welds.len()];
     for (mut bounds, id) in unanchored {
         if let Some((position, rotation)) = welded.get(id.as_ref()) {
@@ -6055,6 +6096,44 @@ mod tests {
         assert!(open.iter().any(|c| near(c, [19.75, 0., -5.], [20.25, 8., 0.])), "open leaf: {open:?}");
         // The handle sits 2 studs along the leaf and 0.5 out: now at (20.5, 4, -4.5).
         assert!(open.iter().any(|c| near(c, [20.0, 3.5, -4.75], [21.0, 4.5, -4.25])), "handle: {open:?}");
+    }
+
+    #[test]
+    fn loose_colliders_follow_connected_roots_through_reversed_links_and_newer_receipts() {
+        use serde_json::json;
+        for key in ["AssemblyRootPart", "PhysicsRepRootPart"] {
+            let mut source = received_world(7.).to_snapshot();
+            let frame = |x| json!({"position":[x,0,0],"rotation_id":2});
+            source["nodes"].as_array_mut().unwrap().extend([
+                json!({"id":"1:300","class_name":"Part","parent":"1:4","properties":{
+                    "Anchored":false,"CanCollide":false,"CFrame":frame(20)}}),
+                json!({"id":"1:301","class_name":"Part","parent":"1:4","properties":{
+                    "Anchored":false,"CanCollide":false,"CFrame":frame(10)}}),
+                json!({"id":"1:302","class_name":"Part","parent":"1:4","properties":{
+                    "Anchored":false,"CanCollide":true,"Size":{"$vector3":[2,1,1]},
+                    "CFrame":frame(40),(key):{"$ref":"1:300"}}}),
+                json!({"id":"1:303","class_name":"Weld","parent":"1:300","properties":{
+                    "Part0":{"$ref":"1:300"},"Part1":{"$ref":"1:301"},"C0":frame(2),"C1":frame(0)}}),
+                json!({"id":"1:304","class_name":"Weld","parent":"1:301","properties":{
+                    "Part0":{"$ref":"1:302"},"Part1":{"$ref":"1:301"},"C0":frame(-1),"C1":frame(0)}}),
+            ]);
+            let mut world = rove_client_core::world::WorldStore::from_snapshot(&source).unwrap();
+            let mut memo = ColliderMemo::default();
+            for (seq,id,fields,expected) in [
+                (11,"1:300",json!({"ReplicationPV":{"position":[25,3,10],"rotation_id":32}}),[25.,3.,7.]),
+                (12,"1:302",json!({"CFrame":frame(50)}),[50.,0.,0.]),
+                (13,"1:300",json!({"CFrame":frame(30)}),[33.,0.,0.]),
+                (14,"1:303",json!({"Enabled":false}),[50.,0.,0.]),
+                (15,"1:303",json!({"Enabled":true}),[33.,0.,0.]),
+                (16,"1:302",json!({(key):{"$ref":"1:7"}}),[50.,0.,0.]),
+            ] {
+                world.apply_delta(&json!({"version":1,"delta":true,"sequence":seq,"actions":[
+                    {"kind":"set","sequence":seq,"id":id,"fields":fields}
+                ]})).unwrap();
+                let surfaces = received_surfaces_memo(&world.view(), &test_parents(), Some("1:3"), Some("1:6"), None, &mut memo).0;
+                assert!(surfaces.iter().any(|c| c.center==expected), "{key} at {seq}: {surfaces:?}");
+            }
+        }
     }
 
     #[test]
