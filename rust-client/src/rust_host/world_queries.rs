@@ -620,11 +620,45 @@ fn property_is_known(class: &str, key: &str) -> bool {
 
 pub(super) struct Selector(Vec<Vec<Step>>);
 
+// Each level includes the changes of the previous level. Property
+// comparisons can read computed values, so they need the complete journal.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Inputs {
+    Hierarchy,
+    Metadata,
+    Spatial,
+    Properties,
+}
+
+impl Inputs {
+    pub(super) fn visit(self, world: &super::World, cursor: super::SyncCursor, mut visit: impl FnMut(&str)) -> bool {
+        match self {
+            Self::Hierarchy => true, // handled by the separate header log
+            Self::Metadata => world.nodes.general_changes_since(cursor, visit),
+            Self::Spatial => world.nodes.physics_changes_with_pose_since(cursor, |id, _| visit(id)),
+            Self::Properties => world.nodes.changes_since(cursor, visit),
+        }
+    }
+}
+
 fn failed(e: String) -> mlua::Error {
     mlua::Error::RuntimeError(format!("QueryDescendants failed: {e}"))
 }
 
 impl Selector {
+    pub(super) fn inputs(&self) -> Inputs {
+        fn dependencies(list: &[Vec<Step>]) -> Inputs {
+            list.iter().flatten().flat_map(|step| &step.filters).map(|filter| match filter {
+                Filter::All | Filter::Name(_) | Filter::Class(_) => Inputs::Hierarchy,
+                Filter::Tag(_) | Filter::Attribute(..) => Inputs::Metadata,
+                Filter::Property(..) => Inputs::Properties,
+                Filter::Not(inner) | Filter::Has(inner) => dependencies(inner),
+                Filter::InRadius(_, inner) => Inputs::Spatial.max(dependencies(inner)),
+            }).max().unwrap_or(Inputs::Hierarchy)
+        }
+        dependencies(&self.0)
+    }
+
     // A local filter depends only on the candidate. Ancestry, children and
     // spatial joins can invalidate other candidates, so refresh those in full.
     pub(super) fn independent(&self) -> bool {

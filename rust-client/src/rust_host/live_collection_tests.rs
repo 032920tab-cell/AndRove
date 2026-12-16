@@ -316,6 +316,45 @@ fn received_updates_subtree_moves_and_legacy_collection_lookup() -> Result<()> {
 }
 
 #[test]
+fn nested_selectors_only_rescan_for_inputs_they_read() -> Result<()> {
+    let (lua, world, _queue) = setup()?;
+    lua.load(r#"
+        group=Instance.new("Model",folder)
+        p=Instance.new("Part",group)
+        p.Name="Mover"
+        beacon=Instance.new("Part",folder)
+        beacon.Name="Beacon"
+        children=cs:CreateCollection("Model > Part#Mover",folder)
+        tagged=cs:CreateCollection("Model > Part:not(.Hidden)",folder)
+        nearby=cs:CreateCollection("Part#Mover:in-radius(8,#Beacon)",folder)
+        visible=cs:CreateCollection("Model > Part:not([Transparency>=0.5])",folder)
+        for i=1,20 do
+            p.Transparency=i/20
+            assert(visible:GetCount()==(if i<10 then 1 else 0))
+        end
+        assert(children:GetCount()==1 and tagged:GetCount()==1 and nearby:GetCount()==1)
+    "#).exec()?;
+    let counts = || super::live_collections::scan_counts(&lua, &world);
+    assert_eq!(&counts()[..3], &[1, 1, 1]);
+    lua.load(r#"
+        p.Position=Vector3.new(20,0,0)
+        assert(nearby:GetCount()==0)
+        p:AddTag("Hidden")
+        assert(tagged:GetCount()==0)
+        assert(children:GetCount()==1)
+    "#).exec()?;
+    assert_eq!(counts()[0], 1);
+    lua.load(r#"
+        p.Name="Other"
+        assert(children:GetCount()==0)
+        p.Name="Mover"
+        assert(children:GetCount()==1)
+        group.Parent=workspace
+        assert(children:GetCount()==0)
+    "#).exec()
+}
+
+#[test]
 fn simple_selectors_track_many_leaf_edits_without_rescanning() -> Result<()> {
     let (lua, world, _queue) = setup()?;
     lua.load(

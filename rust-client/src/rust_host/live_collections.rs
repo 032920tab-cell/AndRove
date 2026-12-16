@@ -34,6 +34,7 @@ struct State {
     root: String,
     text: String,
     selector: Selector,
+    inputs: super::world_queries::Inputs,
     independent: bool,
     enabled: Cell<bool>,
     // Defer re-enabling until the previous generation is fully disconnected.
@@ -269,6 +270,20 @@ impl Collection {
             if s.epoch.get().is_some_and(|(old, _, _)| old == epoch) {
                 return Ok(());
             }
+            // Relational queries require a full scan only when an input
+            // changed. Advance the cursor even when skipping a batch.
+            if !s.independent && s.inputs != super::world_queries::Inputs::Properties {
+                if let Some((_, cursor, header)) = s.epoch.get() {
+                    let mut changed = false;
+                    if w.nodes.header_mark() == header
+                        && s.inputs.visit(&w, cursor, |_| changed = true)
+                        && !changed
+                    {
+                        s.epoch.set(Some((epoch, w.nodes.sync_cursor(), header)));
+                        return Ok(());
+                    }
+                }
+            }
             let mut dirty = HashSet::new();
             let incremental = s.independent
                 && s.epoch.get().is_some_and(|(_, cursor, header)| {
@@ -281,8 +296,10 @@ impl Collection {
                         })
                         .is_some();
                     if !known
-                        || !w.nodes.changes_since(cursor, |id| {
-                            dirty.insert(id.to_owned());
+                        || !s.inputs.visit(&w, cursor, |id| {
+                            if !dirty.contains(id) {
+                                dirty.insert(id.to_owned());
+                            }
                         })
                     {
                         return false;
@@ -615,6 +632,7 @@ fn create(lua: &Lua, ctx: &WorldRef, _: &str, args: MultiValue) -> Result<MultiV
         root,
         text,
         independent: selector.independent(),
+        inputs: selector.inputs(),
         selector,
         enabled: Cell::new(true),
         disabling: Cell::new(None),
