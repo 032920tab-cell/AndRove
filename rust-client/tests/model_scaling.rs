@@ -125,6 +125,34 @@ fn callbacks_observe_complete_geometry_and_scaled_mass() {
 "#);
 }
 #[test]
+fn nested_scale_underflow_cannot_leave_a_child_with_unreadable_scale() {
+    run(r#"
+ m.WorldPivot=CFrame.new()
+ local child=Instance.new("Model",m)
+ child.WorldPivot=CFrame.new(3,2,1)
+ child:ScaleTo(1e-200)
+ local ok=pcall(function() m:ScaleTo(1e-200) end)
+ assert(not ok, "parent accepted zero child scale")
+ assert(m:GetScale()==1 and child:GetScale()==1e-200)
+ assert(child.WorldPivot==CFrame.new(3,2,1))
+ child:ScaleTo(1)
+ m:ScaleTo(2)
+ assert(child:GetScale()==2 and child.WorldPivot==CFrame.new(6,4,2))
+"#);
+}
+#[test]
+fn scale_does_not_publish_zero_size_to_vector3_readers() {
+    run(r#"
+ m.WorldPivot=CFrame.new()
+ local a=part(nil,CFrame.new(4,5,6))
+ local cf,sz=a.CFrame,a.Size
+ assert(not pcall(function() m:ScaleTo(1e-60) end), "zero Vector3 size")
+ assert(a.Size==sz and a.CFrame==cf and m:GetScale()==1)
+ m:ScaleTo(2)
+ assert(a.Size==sz*2)
+"#);
+}
+#[test]
 fn invalid_arguments_and_overflow_are_atomic() {
     run(r#"
  m.WorldPivot=CFrame.new();local a=part();local cf,sz=a.CFrame,a.Size

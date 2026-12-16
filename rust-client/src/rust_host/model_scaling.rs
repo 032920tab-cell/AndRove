@@ -713,7 +713,8 @@ fn apply(
         let mut after = Map::new();
         let mut entries = BTreeMap::new();
         for field in fields(ctx, id, root)? {
-            let value = if field.name == "Scale" && model(ctx, id) {
+            let child_scale = field.name == "Scale" && model(ctx, id);
+            let value = if child_scale {
                 json!(scale(ctx, id)?)
             } else {
                 match world::get_property(ctx, id, field.name) {
@@ -742,13 +743,20 @@ fn apply(
                 (target / at_scale).powf(field.exponent),
                 origin,
             )?;
+            // A positive ratio can still underflow when multiplied by an
+            // already tiny child scale. Keep GetScale readable after commit.
+            if child_scale && next.as_f64().is_none_or(|v| v <= 0.) {
+                return Err(err("scaled child model scale must be positive"));
+            }
+            // Validate the actual Vector3 components exposed to scripts,
+            // not just their wider intermediate JSON representation.
             if field.name == "Size"
                 && world::is_a(ctx, id, "BasePart")
                 && next["$vector3"]
                     .as_array()
                     .unwrap()
                     .iter()
-                    .any(|v| v.as_f64().is_none_or(|v| v <= 0.))
+                    .any(|v| v.as_f64().is_none_or(|v| (v as f32) <= 0.))
             {
                 return Err(err("scaled part Size must be positive"));
             }
