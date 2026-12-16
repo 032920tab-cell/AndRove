@@ -1836,7 +1836,10 @@ impl ColliderMemo {
         }
         let mut part = seat;
         let mut relative = ([0.; 3], [1., 0., 0., 0., 1., 0., 0., 0., 1.]);
+        let workspace = received_workspace_id(view, seat)?;
         for id in &mount_cache.as_ref()?.path {
+            // Ancestor moves can detach a mount between collider builds.
+            if received_workspace_id(view, id) != Some(workspace) { return direct(seat); }
             let entry = welds.get(id)?;
             let Some(node) = view.read_only_node(id) else { return direct(seat) };
             let w = entry.offset.as_ref()?;
@@ -1855,6 +1858,7 @@ impl ColliderMemo {
             } else {
                 (w.part1.as_str(), frame_inverse(offset))
             };
+            if received_workspace_id(view, parent) != Some(workspace) { return direct(seat); }
             relative = frame_mul(transform, relative);
             part = parent;
             if anchored(part) { break; }
@@ -2174,6 +2178,9 @@ fn received_surfaces_memo(
         }
         if matches!(node.class_name(), "WeldConstraint" | "Weld" | "ManualWeld" | "Snap"
             | "Glue" | "ManualGlue" | "Motor" | "Motor6D") || socket_link(node.class_name()) {
+            if workspace.is_some_and(|ws| !is_descendant_memo(view, node.id(), ws, &mut in_workspace_known)) {
+                return;
+            }
             // Socket offsets also depend on ancestor frames, not just the
             // constraint record. Re-evaluate those once per collider build.
             let entry = memo_welds.entry(node.shared_id()).or_insert_with(|| WeldMemo {
@@ -2184,6 +2191,16 @@ fn received_surfaces_memo(
             if socket_link(node.class_name()) || entry.stamp == stamp || !entry.record.is(&node) {
                 entry.offset = weld_offset(view, parents, &node);
                 entry.record = node.record_mark();
+            }
+            // The joint and both endpoints must share the physics space.
+            // An enclosing folder can move without touching any of their records.
+            if let (Some(ws), Some(link)) = (workspace, &entry.offset) {
+                if !is_descendant_memo(view, &link.part0, ws, &mut in_workspace_known)
+                    || !is_descendant_memo(view, &link.part1, ws, &mut in_workspace_known)
+                {
+                    memo_welds.remove(node.id());
+                    return;
+                }
             }
             entry.stamp = stamp;
             if let (Some(character), "Weld", rove_client_core::world::ReadOnlyField::Value(seat)) =
@@ -2208,6 +2225,9 @@ fn received_surfaces_memo(
         }
         // The server's session-local network id: Terrain is always server-owned.
         if node.class_name() == "Terrain" {
+            if workspace.is_some_and(|ws| !is_descendant_memo(view, node.id(), ws, &mut in_workspace_known)) {
+                return;
+            }
             if terrain_owner.is_none() {
                 terrain_owner = read_node_owner_id(&node);
             }
@@ -4018,6 +4038,10 @@ fn seat_pose<'a>(
         if !matches!(view.class_name(&seat), Some("Seat" | "VehicleSeat")) {
             continue;
         }
+        // Recently received welds can be considered before the next scan.
+        if received_workspace_id(view, &seat) != received_workspace_id(view, root) {
+            continue;
+        }
         let limb = if part == root {
             None
         } else {
@@ -4591,6 +4615,44 @@ mod tests {
             ("Part".into(), "BasePart".into()),
             ("SpawnLocation".into(), "Part".into()),
         ])
+    }
+
+    #[test]
+    fn preview_edges_and_terrain_cannot_move_workspace_colliders() {
+        use serde_json::json;
+        for (root, joint, x) in [("1:4","1:4",22.), ("1:8","1:4",40.), ("1:4","1:8",40.)] {
+            let mut snapshot = received_world(7.).to_snapshot();
+            snapshot["nodes"].as_array_mut().unwrap().extend([
+                json!({"id":"1:8","class_name":"WorldModel","parent":"1:4","properties":{}}),
+                json!({"id":"1:9","class_name":"Terrain","parent":"1:8","properties":{
+                    "Size":{"$vector3":[100,100,100]}}}),
+                json!({"id":"1:10","class_name":"Part","parent":root,"properties":{
+                    "Anchored":true,"CanCollide":false,"CFrame":{"position":[20,4,0],"rotation_id":2}}}),
+                json!({"id":"1:11","class_name":"Part","parent":"1:4","properties":{
+                    "Anchored":false,"CanCollide":true,"Size":{"$vector3":[1,1,1]},
+                    "CFrame":{"position":[40,4,0],"rotation_id":2}}}),
+                json!({"id":"1:12","class_name":"Weld","parent":joint,"properties":{
+                    "Part0":{"$ref":"1:10"},"Part1":{"$ref":"1:11"},
+                    "C0":{"position":[2,0,0],"rotation_id":2},"C1":{"position":[0,0,0],"rotation_id":2}}}),
+            ]);
+            let world = rove_client_core::world::WorldStore::from_snapshot(&snapshot).unwrap();
+            let surfaces = received_surfaces_excluding(&world.view(), &test_parents(), Some("1:3"), Some("1:6"));
+            assert!(surfaces.iter().any(|c| c.center==[x,4.,0.]), "root {root} joint {joint}");
+            assert_eq!(surfaces.len(), 2, "preview terrain");
+        }
+    }
+
+    #[test]
+    fn preview_seat_cannot_capture_a_workspace_character() {
+        let mut source = head_primary_world(7, true).to_snapshot();
+        let nodes = source["nodes"].as_array_mut().unwrap();
+        nodes.push(serde_json::json!({"id":"1:88","class_name":"WorldModel","parent":"1:4","properties":{}}));
+        nodes.iter_mut().find(|node| node["id"]=="1:30").unwrap()["parent"] = serde_json::json!("1:88");
+        let world = rove_client_core::world::WorldStore::from_snapshot(&source).unwrap();
+        let mut p = LocalPrediction::default();
+        p.note_weld("1:31");
+        p.advance(&world.view(), &test_parents(), "1:2", 42, 7, true, &[], 1.).unwrap().unwrap();
+        assert!(p.seated_on.is_none());
     }
 
     #[test]
