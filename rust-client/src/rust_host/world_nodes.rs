@@ -1934,46 +1934,17 @@ impl NodeMap {
         let index = self.child_index.borrow();
         let index_ref = index.as_ref()?;
         let positions = index_ref.parents.get(parent).map_or(&[][..], |positions| &positions[..]);
-        let is_dirty = |id: &str| index_ref.is_dirty(self.hashes.hash_one(id), id);
-        let mut best: Option<(usize, &str)> = None;
+        // Reconciliation has already inserted moved children in order.
         for &position in positions {
             let id = order.get(position as usize)?.as_ref();
-            let entry = self.records.find(self.hashes.hash_one(id), |entry| entry.id() == id);
-            match entry.filter(|entry| entry.is_child(parent)) {
-                Some(entry) => {
-                    if best.is_none() && matches(entry) {
-                        best = Some((position as usize, entry.id()));
-                    }
-                }
-                None if is_dirty(id) => {}
-                None => {
-                    drop(index);
-                    self.drop_child_index();
-                    return None;
-                }
-            }
-        }
-        for (dirty, _) in &index_ref.dirty {
-            let dirty = dirty.as_ref();
-            let Some(entry) = self.records.find(self.hashes.hash_one(dirty), |entry| entry.id() == dirty) else {
-                continue;
-            };
-            if !entry.is_child(parent) || !matches(entry) {
-                continue;
-            }
-            if positions.iter().any(|&position| order.get(position as usize).is_some_and(|id| id.as_ref() == dirty)) {
-                continue;
-            }
-            let Some(position) = order.iter().position(|id| id.as_ref() == dirty) else {
+            let Some(entry) = self.entry(id).filter(|e| e.is_child(parent)) else {
                 drop(index);
                 self.drop_child_index();
                 return None;
             };
-            if best.is_none_or(|(at, _)| position < at) {
-                best = Some((position, entry.id()));
-            }
+            if matches(entry) { return Some(Some(id.to_owned())); }
         }
-        Some(best.map(|(_, id)| id.to_owned()))
+        Some(None)
     }
     pub fn first_live_id_of_class(&self, class: &str) -> Option<String> {
         {
@@ -2417,6 +2388,35 @@ impl NodeMap {
         limit: usize,
         map: impl Fn(&S) -> T,
     ) -> Option<Vec<T>> {
+        let mut result = Vec::new();
+        self.visit_descendants(root, order, skip, limit, |key, _| {
+            result.push(map(key));
+            result.len() > limit
+        })?;
+        Some(result)
+    }
+
+    pub(super) fn first_descendant<S: AsRef<str>>(
+        &self, root: &str, order: &[S], matches: &impl Fn(&NodeEntry) -> bool,
+    ) -> Option<Option<String>> {
+        let mut result = None;
+        let mut count = 0;
+        self.visit_descendants(root, order, |_| false, 16, |key, entry| {
+            if matches(entry) {
+                result = Some(key.as_ref().to_owned());
+                return true;
+            }
+            count += 1;
+            count > 400_000
+        })?;
+        Some(result)
+    }
+
+    // A visitor may stop early without allocating a full list of IDs.
+    fn visit_descendants<S: AsRef<str>>(
+        &self, root: &str, order: &[S], skip: impl Fn(&str) -> bool,
+        reserve: usize, mut stop: impl FnMut(&S, &NodeEntry) -> bool,
+    ) -> Option<()> {
         if !self.ensure_child_index(order, true) {
             return None;
         }
@@ -2432,7 +2432,7 @@ impl NodeMap {
         let index = self.child_index.borrow();
         let parents = &index.as_ref()?.parents;
         let Some(positions) = parents.get(root) else {
-            return Some(Vec::new());
+            return Some(());
         };
         // Borrow sibling lists from the index instead of copying one queue
         // entry per child. A bounded walk may stop midway through a list;
@@ -2442,11 +2442,10 @@ impl NodeMap {
         // A cycle guard only (the index is a tree); the fast hasher and a
         // presized set were a third of GetDescendants with SipHash growth.
         let mut seen = std::collections::HashSet::<&str, foldhash::fast::RandomState>::with_capacity_and_hasher(
-            (positions.len() * 4 + 16).min(limit.saturating_add(2)).min(order.len().saturating_add(1)),
+            (positions.len() * 4 + 16).min(reserve.saturating_add(2)).min(order.len().saturating_add(1)),
             Default::default(),
         );
         seen.insert(root);
-        let mut result = Vec::new();
         loop {
             let Some(&position) = siblings.1.next() else {
                 let Some(next) = queue.pop_front() else { break };
@@ -2456,24 +2455,22 @@ impl NodeMap {
             let key = order.get(position as usize)?;
             let id = key.as_ref();
             let parent = siblings.0;
-            let entry = self.records.find(self.hashes.hash_one(id), |entry| entry.id() == id);
-            if !entry.is_some_and(|entry| entry.is_child(parent)) {
+            let Some(entry) = self.entry(id).filter(|e| e.is_child(parent)) else {
                 drop(index);
                 self.drop_child_index();
                 return None;
-            }
+            };
             if skip(id) || !seen.insert(id) {
                 continue;
             }
-            result.push(map(key));
-            if result.len() > limit {
+            if stop(key, entry) {
                 break;
             }
             if let Some(positions) = parents.get(id) {
                 queue.push_back((id, positions.iter()));
             }
         }
-        Some(result)
+        Some(())
     }
 }
 

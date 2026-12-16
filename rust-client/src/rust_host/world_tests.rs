@@ -1356,6 +1356,60 @@ fn sound_listener_round_trips_all_modes_and_rejects_invalid_targets_atomically()
 }
 
 #[test]
+#[ignore = "manual early match benchmark"]
+fn measure_early_child_matches() -> mlua::Result<()> {
+    let lua = Lua::new();
+    let world = fixture();
+    super::install_bindings(&lua, &world)?;
+    let query = lua.load(r#"
+        local root = Instance.new("Folder", workspace)
+        local first = Instance.new("IntValue", root)
+        first.Name = "Target"
+        for i=1,4095 do Instance.new("IntValue", root) end
+        return function()
+            assert(root:FindFirstChild("Target", true) == first)
+            assert(root:FindFirstChildWhichIsA("ValueBase", true) == first)
+            assert(root:FindFirstChildWhichIsA("ValueBase") == first)
+            assert(root:FindFirstChildOfClass("IntValue") == first)
+        end
+    "#).eval::<mlua::Function>()?;
+    query.call::<()>(())?;
+    for _ in 0..3 {
+        let start = std::time::Instant::now();
+        for _ in 0..50 { query.call::<()>(())?; }
+        eprintln!("full query early matches: {:?}", start.elapsed()/50);
+    }
+    Ok(())
+}
+
+#[test]
+fn child_search_keeps_breadth_first_order_through_mutations() -> mlua::Result<()> {
+    let lua = Lua::new();
+    let world = fixture();
+    super::install_bindings(&lua, &world)?;
+    lua.load(r#"
+        local root = Instance.new("Folder", workspace)
+        local folder = Instance.new("Folder", root)
+        local deep = Instance.new("IntValue", folder)
+        local direct = Instance.new("IntValue", root)
+        deep.Name, direct.Name = "Same", "Same"
+        assert(root:FindFirstChild("Same", true) == direct)
+        assert(root:FindFirstChildWhichIsA("ValueBase", true) == direct)
+        assert(root:FindFirstChildOfClass("ValueBase") == nil)
+        direct.Name = "Moved"
+        assert(root:FindFirstChild("Same", true) == deep)
+        assert(root:FindFirstChild("Same") == nil)
+        direct.Parent = folder
+        assert(root:FindFirstChildOfClass("IntValue", true) == nil)
+        assert(root:FindFirstChildWhichIsA("ValueBase") == nil)
+        assert(root:FindFirstChildWhichIsA("ValueBase", true) == deep)
+        deep:Destroy()
+        assert(root:FindFirstChild("Same", true) == nil)
+        assert(root:FindFirstChildWhichIsA("ValueBase", true) == direct)
+    "#).exec()
+}
+
+#[test]
 #[ignore = "manual Luau child array benchmark"]
 fn measure_full_child_array() -> mlua::Result<()> {
     measure_instance_array("GetChildren")

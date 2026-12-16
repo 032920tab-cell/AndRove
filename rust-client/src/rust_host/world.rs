@@ -576,6 +576,12 @@ impl World {
     pub(crate) fn first_child_of_class(&self, parent: &str, class: &str) -> Option<String> {
         self.nodes.first_matching_child(parent, &self.node_order, |entry| entry.class_name() == class)
     }
+    fn first_descendant(&self, root: &str, matches: impl Fn(&world_nodes::NodeEntry) -> bool) -> Option<String> {
+        self.nodes.first_descendant(root, &self.node_order, &matches).unwrap_or_else(|| {
+            world_descendants(self, root).into_iter()
+                .find(|id| self.nodes.entry(id).is_some_and(&matches))
+        })
+    }
     pub(crate) fn header_order_from(&self, start: usize) -> impl Iterator<Item = &str> {
         self.node_order[start.min(self.node_order.len())..].iter().map(AsRef::as_ref)
     }
@@ -9489,13 +9495,7 @@ impl UserData for InstanceHandle {
                         None => Ok(Value::Nil),
                     };
                 }
-                let id = {
-                    let candidates = descendants(&ctx, &this.id);
-                    let world = ctx.borrow();
-                    candidates
-                        .into_iter()
-                        .find(|id| world.nodes.name_matches(id, &name))
-                };
+                let id = ctx.borrow().first_descendant(&this.id, |entry| entry.name_matches(&name));
                 match id {
                     Some(id) => instance(lua, &ctx, &id),
                     None => Ok(Value::Nil),
@@ -9508,19 +9508,8 @@ impl UserData for InstanceHandle {
                 // Roblox's FindFirstChildOfClass has one parameter: a second
                 // argument is ignored and only children are searched.
                 let class = class.text(lua, 1)?;
-                let recursive = false;
                 let ctx = this.ctx()?;
-                let candidates = if recursive {
-                    descendants(&ctx, &this.id)
-                } else {
-                    children(&ctx, &this.id)
-                };
-                let id = {
-                    let world = ctx.borrow();
-                    candidates
-                        .into_iter()
-                        .find(|id| world.nodes.class_name(id) == Some(class.as_str()))
-                };
+                let id = ctx.borrow().first_child_of_class(&this.id, &class);
                 match id {
                     Some(id) => instance(lua, &ctx, &id),
                     None => Ok(Value::Nil),
@@ -9533,19 +9522,14 @@ impl UserData for InstanceHandle {
                 let class = class.text(lua, 1)?;
                 let recursive = recursive.get(lua)?;
                 let ctx = this.ctx()?;
-                let candidates = if recursive {
-                    descendants(&ctx, &this.id)
-                } else {
-                    children(&ctx, &this.id)
-                };
                 let id = {
                     let world = ctx.borrow();
-                    candidates.into_iter().find(|id| {
-                        world
-                            .nodes
-                            .class_name(id)
-                            .is_some_and(|node_class| class_is_a(node_class, &class))
-                    })
+                    let matches = |entry: &world_nodes::NodeEntry| class_is_a(entry.class_name(), &class);
+                    if recursive {
+                        world.first_descendant(&this.id, matches)
+                    } else {
+                        world.nodes.first_matching_child(&this.id, &world.node_order, matches)
+                    }
                 };
                 match id {
                     Some(id) => instance(lua, &ctx, &id),
