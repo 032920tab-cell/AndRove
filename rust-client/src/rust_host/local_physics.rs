@@ -206,6 +206,8 @@ struct HumanoidController {
     sampled_floor: bool,
     // Compare at published CFrame precision, not solver precision.
     sample_position: [f32; 3],
+    fixed_support: Option<Arc<str>>,
+    support_cursor: (u64, u64),
     last_speed: f64,
 }
 
@@ -4665,7 +4667,8 @@ fn run_simulation(
         if let Some(ref hid) = asm.humanoid_id {
             physics_walk::publish_floor(lua, ctx, hid, asm, colliders, &assemblies, &mut last_floor)?;
             let loose_support = asm.resting_on.map(|(idx, member)| assemblies[idx].support_id(member));
-            finalize_humanoid_step(lua, ctx, state_rc, asm, hid, loose_support)?;
+            let fixed_support = asm.floor_index.map(|index| &colliders.get(index).id);
+            finalize_humanoid_step(lua, ctx, state_rc, asm, hid, loose_support, fixed_support)?;
         } else {
             let passive = passive_rigs.get(asm.root_id.as_ref()).copied();
             if let Some(hid) = passive {
@@ -6651,6 +6654,7 @@ fn finalize_humanoid_step(
     asm: &SimulatedAssembly,
     hid: &str,
     loose_support: Option<&Arc<str>>,
+    fixed_support: Option<&Arc<str>>,
 ) -> mlua::Result<()> {
     // Check if character arrived within 1.5 studs during this step's integration!
     let mut arrival = None;
@@ -6665,6 +6669,10 @@ fn finalize_humanoid_step(
             ctrl.loose_turn = asm.walk.as_ref().map(|walk| walk.turn).unwrap_or_default();
             ctrl.sampled_floor = asm.walk.is_some();
             ctrl.sample_position = asm.pos.map(|x| x as f32);
+            ctrl.fixed_support = fixed_support.cloned();
+            if ctrl.sampled_floor && asm.grounded {
+                ctrl.support_cursor = ctx.borrow().nodes.sync_cursor();
+            }
             if let Some(walk) = &asm.walk {
                 ctrl.floor_velocity = walk.base;
             } else if asm.grounded {
@@ -6863,6 +6871,32 @@ fn emit_humanoid_state_change(
     humanoid_state::emit(lua, ctx, hid, old, next)
 }
 
+// Check just the sampled contact. Airborne motion retains the takeoff
+// velocity even if a script changes or removes the old platform.
+fn stale_floor_sample(st: &LocalPhysicsState, ctx: &world::WorldRef, id: &str, root: &str) -> bool {
+    let w = ctx.borrow();
+    let (support, cursor, sleeping) = if let Some(ctrl) = st.active_humanoids.get(id).filter(|c| c.sampled_floor) {
+        if !ctrl.floor_world.as_deref().is_some_and(|scene| in_world_root(&w, root, scene))
+            || read_part_frame(ctx, root).is_none_or(|(p, _)| ctrl.sample_position != p.map(|x| x as f32))
+        {
+            return true;
+        }
+        if !ctrl.grounded { return false; }
+        let Some(support) = ctrl.loose_support.as_deref().or(ctrl.fixed_support.as_deref()) else { return false };
+        (support, ctrl.support_cursor, false)
+    } else if let Some(body) = st.sleeping.get(root).filter(|b| b.humanoid.as_deref() == Some(id)) {
+        let Some(cursor) = st.sleep_cursor else { return true };
+        (body.support.as_ref(), cursor, true)
+    } else {
+        return false;
+    };
+    let mut edited = !w.nodes.is_live(support);
+    let known = w.nodes.changes_since(cursor, |part| {
+        edited |= part == support || (sleeping && part == root);
+    });
+    edited || !known
+}
+
 /// For simulated characters, reuse the floor chosen by the solver, even
 /// after takeoff. Read current root velocity so writes since the last
 /// step take effect immediately. Unsimulated rigs retain their fallback.
@@ -6882,16 +6916,13 @@ pub(crate) fn relative_velocity(lua: &Lua, ctx: &world::WorldRef, id: &str) -> O
     let Some(root) = root.filter(|r| ctx.borrow().nodes.is_live(r)) else {
         return Some([0.; 3]);
     };
+    if stale_floor_sample(&st, ctx, id, &root) {
+        drop(st);
+        let character = ctx.borrow().nodes.live_parent(id)?;
+        let velocity = read_vec3_prop(ctx, &root, "AssemblyLinearVelocity").unwrap_or_default();
+        return probed_relative_velocity(ctx, id, character, &root, velocity, false).ok();
+    }
     let base = if let Some(ctrl) = st.active_humanoids.get(id).filter(|c| c.sampled_floor) {
-        if !in_world_root(&ctx.borrow(), &root, ctrl.floor_world.as_deref()?) {
-            return None;
-        }
-        if ctrl.sample_position != read_part_frame(ctx, &root)?.0.map(|x| x as f32) {
-            drop(st);
-            let character = ctx.borrow().nodes.live_parent(id)?;
-            let velocity = read_vec3_prop(ctx, &root, "AssemblyLinearVelocity").unwrap_or_default();
-            return probed_relative_velocity(ctx, id, character, &root, velocity, false).ok();
-        }
         ctrl.floor_velocity
     } else if st.sleeping.get(&root).is_some_and(|body| {
         body.humanoid.as_deref() == Some(id)
@@ -7698,11 +7729,8 @@ pub(crate) fn relocated_floor_material(lua: &Lua, ctx: &world::WorldRef, hid: &s
     if st.world_uid != ctx.borrow().uid || !st.local_owned_humanoids.contains(hid) {
         return None;
     }
-    let ctrl = st.active_humanoids.get(hid).filter(|c| c.sampled_floor)?;
     let part = read_ref(ctx, hid, "RootPart")?;
-    if ctrl.sample_position == read_part_frame(ctx, &part)?.0.map(|x| x as f32)
-        && in_world_root(&ctx.borrow(), &part, ctrl.floor_world.as_deref()?)
-    {
+    if !stale_floor_sample(&st, ctx, hid, &part) {
         return None;
     }
     drop(st);

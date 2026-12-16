@@ -1358,6 +1358,9 @@ fn sleeping_rider_wakes_on_a_belt_start_and_runs_relative_to_support() {
     lua.load("workspace.Baseplate.AssemblyLinearVelocity=Vector3.new(6,0,0)")
         .exec()
         .unwrap();
+    lua.load("assert(math.abs(h:GetRelativeVelocityAtFloor().X+6)<.001,tostring(h:GetRelativeVelocityAtFloor()))")
+        .exec()
+        .unwrap();
     step(15);
     lua.load(
         r#"
@@ -2424,6 +2427,31 @@ fn moving_a_rider_clear_of_a_belt_discards_old_support_without_a_world_change() 
         steps(1)
         assert(h.FloorMaterial==Enum.Material.Grass)
         assert(math.abs(root.Position.X-(30-7/60))<.001,tostring(root.Position))
+    "#);
+}
+
+#[test]
+fn grounded_reads_follow_belt_edits_before_the_next_step() {
+    run(r#"
+        local belt=block(0,19.5,0,20,1,12)
+        belt.Material=Enum.Material.Slate
+        belt.AssemblyLinearVelocity=v(12,0,0)
+        root.CFrame=CFrame.new(0,23,0)
+        h:Move(Vector3.zero,false)
+        steps(3)
+        assert(h:GetRelativeVelocityAtFloor().Magnitude<.001)
+        belt.AssemblyLinearVelocity=v(-5,0,0)
+        local rel=h:GetRelativeVelocityAtFloor()
+        assert(math.abs(rel.X-17)<.001,tostring(rel))
+        belt.Material=Enum.Material.Grass
+        assert(h.FloorMaterial==Enum.Material.Grass,tostring(h.FloorMaterial))
+        belt.CFrame=CFrame.new(40,19.5,0)
+        assert(h.FloorMaterial==Enum.Material.Air,tostring(h.FloorMaterial))
+        assert((h:GetRelativeVelocityAtFloor()-root.AssemblyLinearVelocity).Magnitude<.001)
+        belt.CFrame=CFrame.new(0,19.5,0)
+        steps(1)
+        belt:Destroy()
+        assert(h.FloorMaterial==Enum.Material.Air,tostring(h.FloorMaterial))
     "#);
 }
 
