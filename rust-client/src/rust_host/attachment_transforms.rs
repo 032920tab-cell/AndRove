@@ -633,74 +633,125 @@ pub(crate) fn replay_attachment_pose(
 #[derive(Default)]
 struct ConstraintIndex {
     cursor: Option<world::SyncCursor>,
+    headers: Option<world::HeaderMark>,
     order_epoch: u64,
     scanned: usize,
-    by_socket: std::collections::HashMap<String, Vec<std::sync::Arc<str>>>,
-    // If an endpoint is missing, only its known partner can safely query.
-    partial: PartialRefs,
+    slots: std::collections::HashMap<SharedId, usize>,
+    candidates: Vec<(SharedId, [Option<SharedId>; 2])>,
+    by_socket: std::collections::HashMap<SharedId, Vec<usize>>,
+    // Only the known partner of an unavailable endpoint can safely query it.
+    partial: std::collections::HashMap<usize, Option<SharedId>>,
     #[cfg(test)]
     inspected: usize,
+    #[cfg(test)]
+    refreshed: usize,
 }
 
-#[derive(Default)]
-enum PartialRefs {
-    #[default]
-    Complete,
-    Known(String),
-    Unavailable,
-}
+type SharedId = std::sync::Arc<str>;
 
 impl ConstraintIndex {
-    fn lookup(&mut self, w: &world::World, id: &str) -> mlua::Result<Vec<std::sync::Arc<str>>> {
-        let is_constraint = |node: &str| w.nodes.class_name(node)
-            .is_some_and(|class| world::class_is_a_pub(class, "Constraint"));
-        let mut dirty = false;
-        let valid = self.order_epoch == w.order_epoch && self.scanned <= w.order_len()
-            && self.cursor.is_some_and(|cursor| w.nodes.general_changes_since(cursor, |node| {
-                dirty |= !w.nodes.contains_key(node) || is_constraint(node);
-            }));
-        if !valid || dirty {
-            self.scanned = 0;
-            self.by_socket = Default::default();
-            self.partial = PartialRefs::Complete;
-        }
-        for candidate in w.header_order_shared_from(self.scanned) {
+    fn append_candidates(&mut self, w: &world::World, start: usize) {
+        for candidate in w.header_order_shared_from(start) {
             #[cfg(test)]
             { self.inspected += 1; }
-            if !is_constraint(candidate) || !w.nodes.is_live(candidate) {
-                continue;
+            if w.nodes.class_name(candidate).is_some_and(|c| world::class_is_a_pub(c, "Constraint")) {
+                self.slots.insert(candidate.clone(), self.candidates.len());
+                self.candidates.push((candidate.clone(), [None, None]));
             }
-            let refs = ["Attachment0", "Attachment1"].map(|key|
-                world::get_property_from_world(w, candidate, key)
-                    .map(|v| v.get("$ref").and_then(Json::as_str).map(str::to_owned)));
-            let [a, b] = refs;
-            if a.is_err() || b.is_err() {
-                let known = a.as_ref().ok().or_else(|| b.as_ref().ok()).and_then(Option::as_ref);
-                match (&self.partial, known) {
-                    (PartialRefs::Complete, Some(k)) => self.partial = PartialRefs::Known(k.clone()),
-                    (PartialRefs::Known(prior), Some(k)) if prior == k => {}
-                    _ => self.partial = PartialRefs::Unavailable,
+        }
+    }
+
+    fn refresh(&mut self, w: &world::World, slot: usize) {
+        #[cfg(test)]
+        { self.refreshed += 1; }
+        let (candidate, old) = &mut self.candidates[slot];
+        let mut endpoints = [None, None];
+        let mut missing = false;
+        if w.nodes.is_live(candidate) {
+            for (i, key) in ["Attachment0", "Attachment1"].into_iter().enumerate() {
+                match world::get_property_from_world(w, candidate, key) {
+                    Ok(v) => if let Some(target) = v.get("$ref").and_then(Json::as_str) {
+                        endpoints[i] = Some(old[i].as_ref().filter(|s| s.as_ref() == target)
+                            .cloned().unwrap_or_else(|| SharedId::from(target)));
+                    },
+                    Err(_) => missing = true,
                 }
             }
-            let (a, b) = (a.ok().flatten(), b.ok().flatten());
-            if b != a {
-                if let Some(b) = b {
-                    self.by_socket.entry(b).or_default().push(candidate.clone());
+        }
+        if missing {
+            self.partial.insert(slot, endpoints.iter().flatten().next().cloned());
+        } else {
+            self.partial.remove(&slot);
+        }
+        if endpoints[0] == endpoints[1] {
+            endpoints[1] = None;
+        }
+        if *old == endpoints {
+            return;
+        }
+        for target in old.iter().flatten() {
+            if let Some(ids) = self.by_socket.get_mut(target) {
+                if let Ok(i) = ids.binary_search(&slot) {
+                    ids.remove(i);
+                }
+                if ids.is_empty() {
+                    self.by_socket.remove(target);
                 }
             }
-            if let Some(a) = a {
-                self.by_socket.entry(a).or_default().push(candidate.clone());
+        }
+        for target in endpoints.iter().flatten() {
+            let ids = self.by_socket.entry(target.clone()).or_default();
+            if let Err(i) = ids.binary_search(&slot) {
+                ids.insert(i, slot);
             }
+        }
+        *old = endpoints;
+    }
+
+    fn lookup(&mut self, w: &world::World, id: &str) -> mlua::Result<Vec<SharedId>> {
+        let is_constraint = |node: &str| w.nodes.class_name(node)
+            .is_some_and(|class| world::class_is_a_pub(class, "Constraint"));
+        let mut changed = Vec::new();
+        let valid = self.order_epoch == w.order_epoch && self.scanned <= w.order_len()
+            && self.cursor.is_some_and(|cursor| w.nodes.general_changes_since(cursor, |node| {
+                if let Some(&slot) = self.slots.get(node) {
+                    changed.push(slot);
+                }
+            }));
+        // Only an order change, a lost log or a change in class membership
+        // invalidates existing slot numbers. Resolve newly appended IDs first.
+        let start = self.candidates.len();
+        if valid {
+            self.append_candidates(w, self.scanned);
+        }
+        let rebuild = !valid || self.headers.and_then(|mark| {
+            w.nodes.header_changes_since(mark, |node| is_constraint(node) != self.slots.contains_key(node))
+        }) != Some(false);
+        if rebuild {
+            self.candidates = Vec::new();
+            self.slots = Default::default();
+            self.by_socket = Default::default();
+            self.partial = Default::default();
+            self.append_candidates(w, 0);
+        } else {
+            changed.sort_unstable();
+            changed.dedup();
+            for slot in changed {
+                self.refresh(w, slot);
+            }
+        }
+        for slot in (if rebuild { 0 } else { start })..self.candidates.len() {
+            self.refresh(w, slot);
         }
         self.cursor = Some(w.nodes.sync_cursor());
+        self.headers = Some(w.nodes.header_mark());
         self.order_epoch = w.order_epoch;
         self.scanned = w.order_len();
-        match &self.partial {
-            PartialRefs::Complete => {}
-            PartialRefs::Known(k) if k == id => {}
-            _ => return Err(err("constraint attachment references are unavailable in snapshot")),
+        if self.partial.values().any(|known| known.as_deref() != Some(id)) {
+            return Err(err("constraint attachment references are unavailable in snapshot"));
         }
-        Ok(self.by_socket.get(id).cloned().unwrap_or_default())
+        Ok(self.by_socket.get(id).into_iter().flatten()
+            .map(|&slot| self.candidates[slot].0.clone()).collect())
     }
 }
 
@@ -725,17 +776,31 @@ fn constraint_index_reuses_order_and_preserves_partial_refs() {
     let mut nodes = vec![
         json!({"id":"a","name":"A","class_name":"Attachment","properties":{}}),
         json!({"id":"j","name":"J","class_name":"RopeConstraint","properties":{"Attachment0":{"$ref":"a"}}}),
+        json!({"id":"f","name":"Force","class_name":"VectorForce","properties":{"Attachment0":{"$ref":"a"},"Attachment1":null}}),
     ];
     for i in 0..1000 {
         nodes.push(json!({"id":format!("f{i}"),"name":"F","class_name":"Folder","properties":{}}));
     }
     let snapshot = json!({"version":1,"sequence":1,"services":{},"nodes":nodes});
-    let w = world::World::from_snapshot(&snapshot, None).unwrap();
+    let mut w = world::World::from_snapshot(&snapshot, None).unwrap();
     let mut index = ConstraintIndex::default();
-    for _ in 0..100 {
-        assert_eq!(index.lookup(&w, "a").unwrap()[0].as_ref(), "j");
+    for i in 0..100 {
+        let fields = &mut w.nodes.data_mut("f").unwrap().local_overrides;
+        fields.insert("Force".into(), json!({"$vector3":[i,0,0]}));
+        let target = if i % 10 < 5 { "a" } else { "other" };
+        fields.insert("Attachment0".into(), json!({"$ref":target}));
+        let ids = index.lookup(&w, "a").unwrap();
+        assert_eq!(ids[0].as_ref(), "j");
+        assert_eq!(ids.len(), if target == "a" { 2 } else { 1 });
         assert!(index.lookup(&w, "other").is_err());
     }
+    assert_eq!(index.inspected, w.order_len());
+    assert_eq!(index.refreshed, 101);
+    w.nodes.data_mut("j").unwrap().local_overrides
+        .insert("Attachment1".into(), json!({"$ref":"other"}));
+    let ids = index.lookup(&w, "other").unwrap();
+    assert_eq!(ids.iter().map(|id| id.as_ref()).collect::<Vec<_>>(), ["j", "f"]);
+    assert_eq!(index.refreshed, 102);
     assert_eq!(index.inspected, w.order_len());
 }
 pub(super) fn install(ctx: &WorldRef) {
