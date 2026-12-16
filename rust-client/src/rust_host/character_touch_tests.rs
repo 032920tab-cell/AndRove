@@ -2,6 +2,7 @@ use super::*;
 use crate::rust_host::{frame_phases, scheduler};
 use serde_json::{json, Value as Json};
 use std::cell::RefCell;
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 fn part(id: &str, name: &str, parent: &str, anchored: bool, size: [f64; 3], pos: [f64; 3]) -> Json {
@@ -247,6 +248,45 @@ fn oriented_boxes_separate_on_a_diagonal_gap_their_bounds_miss() {
     assert!(!a.overlaps(&b));
     let c = rotated(quarter, [0.9 * quarter.sin(), 0.0, 0.9 * quarter.cos()]);
     assert!(a.overlaps(&c));
+}
+
+#[test]
+fn live_character_queries_and_events_follow_collision_group_changes() {
+    let (lua, ctx, sched) = setup(true);
+    world::set_engine_property(&ctx,"ws","CollisionGroups",json!("Default^0^1\\Ghost^1^2"),None).unwrap();
+    world::set_engine_property(&ctx,"ws","TouchesUseCollisionGroups",json!(true),None).unwrap();
+    lua.load(r#"
+        sensor, root = workspace.Sensor, workspace.Tester.HumanoidRootPart
+        sensor.CollisionGroup = "Ghost"
+        sensor.Position = root.Position
+        events = {}
+        sensor.Touched:Connect(function(p)
+            if p == root then table.insert(events,"enter") end
+        end)
+        sensor.TouchEnded:Connect(function(p)
+            if p == root then table.insert(events,"exit") end
+        end)
+        function check(active)
+            for _,pair in {{sensor,root},{root,sensor}} do
+                local n = 0
+                for _,p in pair[1]:GetTouchingParts() do
+                    if p == pair[2] then n += 1 end
+                end
+                assert(n == (if active then 1 else 0),pair[1].Name.." "..n)
+            end
+        end
+    "#).exec().unwrap();
+    pump(&lua,&ctx,&sched,2);
+    assert_eq!(eval::<usize>(&lua,"return #events"),0);
+    lua.load("check(false); sensor.CollisionGroup='Default'").exec().unwrap();
+    pump(&lua,&ctx,&sched,2);
+    lua.load("check(true); sensor.CollisionGroup='Ghost'").exec().unwrap();
+    pump(&lua,&ctx,&sched,2);
+    lua.load("check(false)").exec().unwrap();
+    world::set_engine_property(&ctx,"ws","TouchesUseCollisionGroups",json!(false),None).unwrap();
+    pump(&lua,&ctx,&sched,2);
+    lua.load("check(true)").exec().unwrap();
+    assert_eq!(eval::<String>(&lua,"return table.concat(events,',')"),"enter,exit,enter");
 }
 
 #[test]

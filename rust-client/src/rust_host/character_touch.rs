@@ -25,7 +25,6 @@ use super::super::{geometry::{self, FixedGeometry, PosedPrimitive}, signals, wor
 use super::local_physics;
 use mlua::{Lua, MultiValue};
 use std::collections::BTreeSet;
-use std::rc::Rc;
 
 /// Listener parts tested a frame; beyond this the rest wait for a later frame.
 const MAX_LISTENERS: usize = 2_048;
@@ -39,7 +38,7 @@ const CONTACT_MARGIN: f64 = 1.0e-3;
 /// The (listener part, character part) pairs touching after the last frame.
 #[derive(Default)]
 struct ActiveContacts {
-    world: usize,
+    world: u64,
     pairs: BTreeSet<(String, String)>,
 }
 
@@ -170,8 +169,29 @@ fn in_workspace(ctx: &world::WorldRef, id: &str, workspace: &str) -> bool {
     false
 }
 
-fn store(lua: &Lua, world: usize, pairs: BTreeSet<(String, String)>) {
+fn store(lua: &Lua, world: u64, pairs: BTreeSet<(String, String)>) {
     lua.set_app_data(ActiveContacts { world, pairs });
+}
+
+/// Live character contacts are sampled separately from the local solver.
+/// Only expose pairs still in the same Workspace as the query part.
+pub(crate) fn append_contacts(lua: &Lua, ctx: &world::WorldRef, id: &str, ids: &mut Vec<String>) {
+    let Some(active) = lua.app_data_ref::<ActiveContacts>() else { return };
+    let w = ctx.borrow();
+    if active.world != w.uid || active.pairs.is_empty() || !w.nodes.is_live(id) { return; }
+    let Some(root) = w.services.get("Workspace") else { return };
+    if !in_workspace(ctx, id, root) { return; }
+    let previous = ids.len();
+    for (a, b) in &active.pairs {
+        let other = if a == id { b } else if b == id { a } else { continue };
+        if w.nodes.is_live(other) && in_workspace(ctx, other, root) {
+            ids.push(other.clone());
+        }
+    }
+    if previous != 0 && ids.len() != previous {
+        ids.sort_unstable();
+        ids.dedup();
+    }
 }
 
 /// Received unanchored parts this client owns that a script moved by CFrame,
@@ -217,7 +237,7 @@ pub(super) fn step(lua: &Lua, ctx: &world::WorldRef) -> mlua::Result<()> {
     if world::uses_actor_namespace(ctx) {
         return Ok(());
     }
-    let world_key = Rc::as_ptr(ctx) as usize;
+    let world_key = ctx.borrow().uid;
     let previous = lua
         .remove_app_data::<ActiveContacts>()
         .filter(|active| active.world == world_key)
@@ -264,6 +284,7 @@ pub(super) fn step(lua: &Lua, ctx: &world::WorldRef) -> mlua::Result<()> {
             }
         }
         let listeners: BTreeSet<&String> = observed.values().flatten().collect();
+        let mut groups = None;
         for listener in listeners.into_iter().take(MAX_LISTENERS) {
             // A character part listening is not tested against the
             // character; a listening owned mover is still touched by others.
@@ -289,6 +310,12 @@ pub(super) fn step(lua: &Lua, ctx: &world::WorldRef) -> mlua::Result<()> {
                 if current.len() < MAX_PAIRS
                     && shape.overlaps(part_shape)
                 {
+                    let filter = groups.get_or_insert_with(|| {
+                        if local_physics::read_bool(ctx, &workspace, "TouchesUseCollisionGroups") == Some(true) {
+                            geometry::PhysicsGroups::read(ctx, &workspace)
+                        } else { None }
+                    });
+                    if filter.as_ref().is_some_and(|g| g.excludes(listener, part)) { continue; }
                     let source = cached.get_or_insert_with(|| ContactShape::load(ctx, part));
                     let target = detail.get_or_insert_with(|| ContactShape::load(ctx, listener));
                     if !target.touches(&shape, source, part_shape) { continue; }

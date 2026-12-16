@@ -2146,7 +2146,8 @@ pub(crate) fn install(ctx: &WorldRef) {
         if !world::is_a(ctx, id, "BasePart") {
             return Err(err("GetTouchingParts requires a BasePart"));
         }
-        let ids = super::frame_phases::local_physics::touching_parts(lua, ctx, id);
+        let mut ids = super::frame_phases::local_physics::touching_parts(lua, ctx, id);
+        super::frame_phases::character_touch::append_contacts(lua, ctx, id, &mut ids);
         let table = lua.create_table_with_capacity(ids.len(), 0)?;
         for (index, other) in ids.iter().enumerate() {
             table.raw_set(index + 1, world::instance(lua, ctx, other)?)?;
