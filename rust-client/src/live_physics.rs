@@ -3389,6 +3389,7 @@ impl LocalPrediction {
                 }
                 self.seat_weld = Some(weld);
                 simulator.apply_humanoid_state(13);
+                simulator.motion.set_state(humanoid_motion::SEATED);
                 simulator.state.center = position;
                 simulator.state.velocity = [0.0; 3];
                 simulator.state.grounded = true;
@@ -3398,7 +3399,6 @@ impl LocalPrediction {
                 frame.rotation = rotation;
                 frame.velocity = [0.0; 3];
                 frame.grounded = true;
-                frame.humanoid_state = 13;
                 // A MoveTo stays pending while seated: it times out after its
                 // 8 s (MoveToFinished(false)) unless the Humanoid gets up and
                 // walks there first.
@@ -3410,9 +3410,7 @@ impl LocalPrediction {
                 // where the seat left it (in the air when it jumped out).
                 if !self.jumped_off_seat {
                     simulator.apply_humanoid_state(8);
-                    simulator.motion.state = humanoid_motion::RUNNING;
-                    frame.humanoid_state = humanoid_motion::RUNNING;
-                    frame.passed_state = None;
+                    simulator.motion.set_state(humanoid_motion::RUNNING);
                 }
             }
             None => {}
@@ -3598,18 +3596,24 @@ fn seat_pose(
         {
             continue;
         }
-        if received_reference(view.get_property(weld, "Part1")).as_deref() != Some(root) {
-            continue;
-        }
-        let seat = received_reference(view.get_property(weld, "Part0"))?;
+        let part1 = received_reference(view.get_property(weld, "Part1"));
+        let part0 = received_reference(view.get_property(weld, "Part0"));
+        // Match the host's occupant resolution in either weld order. The
+        // offset on the root side is always the one to invert.
+        let (seat, seat_key, root_key) = match (part0, part1) {
+            (Some(a), Some(b)) if b == root => (a, "C0", "C1"),
+            (Some(a), Some(b)) if a == root => (b, "C1", "C0"),
+            _ => continue,
+        };
         if !matches!(view.class_name(&seat), Some("Seat" | "VehicleSeat"))
             || view.parent(weld) != Some(seat.as_str())
         {
             continue;
         }
-        let c0 = parse_frame(&view.get_property(weld, "C0")?)?;
-        let c1 = parse_frame(&view.get_property(weld, "C1")?)?;
-        let pose = mul(&mul(&received_frame(view, &seat)?, &c0), &inverse(&c1));
+        let Some(seat_offset) = view.get_property(weld, seat_key).as_ref().and_then(parse_frame) else { continue };
+        let Some(root_offset) = view.get_property(weld, root_key).as_ref().and_then(parse_frame) else { continue };
+        let Some(base) = received_frame(view, &seat) else { continue };
+        let pose = mul(&mul(&base, &seat_offset), &inverse(&root_offset));
         return Some((pose.0, pose.1, seat, weld.clone()));
     }
     None
@@ -5676,6 +5680,38 @@ mod tests {
             .expect("owned now");
         assert!((frame.position[0] - 5.0).abs() < 1e-6 && (frame.position[2] - 6.0).abs() < 1e-6, "{:?}", frame.position);
         assert_eq!(prediction.report()["accepted_pivots"], 1);
+    }
+
+    #[test]
+    fn seat_contact_reports_immediate_entry_and_enabled_release_in_both_weld_orders() {
+        for reverse in [false, true] {
+            let mut world = head_primary_world(7, true);
+            if reverse {
+                world.apply_delta(&serde_json::json!({"version":1,"delta":true,"sequence":7,"actions":[
+                    {"kind":"remove","sequence":6,"id":"1:31"},
+                    {"kind":"create","sequence":7,"node":{"id":"1:32","class_name":"Weld","name":"SeatWeld","parent":"1:30",
+                        "properties":{"Part0":{"$ref":"1:6"},"Part1":{"$ref":"1:30"},
+                            "C0":{"position":[0,-1.5,0],"rotation_id":2},"C1":{"position":[0,0.5,0],"rotation_id":2}}}}
+                ]})).unwrap();
+            }
+            let mut p = LocalPrediction::default();
+            p.note_weld(if reverse { "1:32" } else { "1:31" });
+            let parents = test_parents();
+            let toggle = |sequence, enabled| serde_json::json!({
+                "sequence":sequence,"kind":"SetStateEnabled","instance_id":"1:5",
+                "state":"Running","state_value":8,"enabled":enabled
+            });
+            let frame = p.advance(&world.view(), &parents, "1:2", 42, 7, true, &[], 1.).unwrap().unwrap();
+            assert_eq!(frame.position, [10., 3., 10.]);
+            assert_eq!(frame.wire_humanoid_state(), 13);
+            assert_eq!(p.state_log.back().unwrap().1, 13);
+            let free = head_primary_world(7, false);
+            let frame = p.advance(&free.view(), &parents, "1:2", 42, 7, true, &[toggle(1, false)], 1.02).unwrap().unwrap();
+            assert_ne!(frame.humanoid_state, 8);
+            assert!(p.seated_on.is_none());
+            p.advance(&free.view(), &parents, "1:2", 42, 7, true, &[toggle(2, true)], 1.04).unwrap();
+            assert_eq!(p.state_log.iter().map(|&(_, state)| state).collect::<Vec<_>>(), [13, 8]);
+        }
     }
 
     #[test]

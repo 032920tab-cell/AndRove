@@ -194,7 +194,7 @@ impl Motion {
         self.state_enabled & (1 << state) != 0
     }
 
-    fn set_state(&mut self, state: u8) {
+    pub(crate) fn set_state(&mut self, state: u8) {
         // Contact and gravity still resolve when a state is disabled. A
         // skipped landing goes directly to the normal ground state.
         let state = if state == LANDED && !self.allows_state(LANDED) { RUNNING } else { state };
