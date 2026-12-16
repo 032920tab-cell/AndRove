@@ -1696,6 +1696,8 @@ pub(crate) struct ColliderMemo {
     parts: HashMap<Arc<str>, MemoEntry, foldhash::fast::RandomState>,
     /// Weld offsets by weld, from the record they were read from.
     welds: HashMap<Arc<str>, WeldMemo, foldhash::fast::RandomState>,
+    /// Seat welds present at the last collision build, including at join.
+    seat_welds: Vec<Arc<str>>,
     class_is_part: HashMap<Box<str>, bool, foldhash::fast::RandomState>,
     stamp: u32,
     /// The last build's surface, unanchored and weld counts, to size this one.
@@ -1921,6 +1923,8 @@ fn received_surfaces_memo(
     let stamp = memo.stamp;
     let parts = &mut memo.parts;
     let memo_welds = &mut memo.welds;
+    let seat_welds = &mut memo.seat_welds;
+    seat_welds.clear();
     let class_is_part = &mut memo.class_is_part;
     let mut in_character_known = HashMap::with_hasher(foldhash::fast::RandomState::default());
     // Only parts in the Workspace collide (not ReplicatedStorage, Lighting, ...).
@@ -1952,6 +1956,21 @@ fn received_surfaces_memo(
                 entry.record = node.record_mark();
             }
             entry.stamp = stamp;
+            if let (Some(character), "Weld", rove_client_core::world::ReadOnlyField::Value(seat)) =
+                (exclude_character, node.class_name(), node.parent())
+            {
+                // Skip other characters' seats. Incomplete welds can still
+                // receive their endpoints before the next collider build.
+                if matches!(view.class_name(seat), Some("Seat" | "VehicleSeat"))
+                    && received::name_is(view, node.id(), "SeatWeld")
+                    && entry.offset.as_ref().is_none_or(|weld| {
+                        let part = if weld.part0 == seat { &weld.part1 } else { &weld.part0 };
+                        view.parent(part).is_none_or(|parent| parent == character || view.parent(parent) == Some(character))
+                    })
+                {
+                    seat_welds.push(node.shared_id());
+                }
+            }
             if let Some(weld) = &entry.offset {
                 welds.push(weld.clone());
             }
@@ -2537,8 +2556,10 @@ impl Default for LocalPrediction {
 }
 
 impl LocalPrediction {
-    #[cfg(test)]
     fn note_weld(&mut self, id: &str) {
+        if self.seat_welds.len() >= 64 {
+            self.seat_welds.remove(0);
+        }
         self.seat_welds.push(id.to_owned());
     }
 
@@ -2549,12 +2570,14 @@ impl LocalPrediction {
         self.character_children.observe(record.world_sequence, record.world_delta.lifecycle_actions());
         if let Some(actions) = record.world_delta.lifecycle_actions() {
             for action in actions {
-                if action["kind"] == "create" && action["node"]["class_name"] == "Weld" {
+                if action["kind"] == "set" && (action["fields"].get("Part0").is_some()
+                    || action["fields"].get("Part1").is_some()) {
+                    if let Some(id) = action["id"].as_str() {
+                        self.note_weld(id);
+                    }
+                } else if action["kind"] == "create" && action["node"]["class_name"] == "Weld" {
                     if let Some(id) = action["node"]["id"].as_str() {
-                        if self.seat_welds.len() >= 64 {
-                            self.seat_welds.remove(0);
-                        }
-                        self.seat_welds.push(id.to_owned());
+                        self.note_weld(id);
                     }
                 }
             }
@@ -2909,6 +2932,7 @@ impl LocalPrediction {
             let terrain_voxels_received = self.terrain_voxels_received;
             let terrain_floor = &mut self.terrain_floor;
             let collider_memo = &mut self.collider_memo;
+            let recent_welds = &mut self.seat_welds;
             let computed = resolve_snapshot_parts(
                 view,
                 class_parents,
@@ -2961,6 +2985,8 @@ impl LocalPrediction {
                         collider_memo,
                     );
                     *collider_builds = collider_builds.saturating_add(1);
+                    // The snapshot now covers every creation up to this tick.
+                    recent_welds.clear();
                     let surfaces = Arc::new(CollisionWorld::new(vec_surfaces));
                     if let Some(shared) = player_shared_id.clone() {
                         *cached_colliders = Some(CachedColliderSet {
@@ -3384,7 +3410,10 @@ impl LocalPrediction {
         // welds the occupant's root to it); the Humanoid neither walks nor
         // falls until the weld goes (a jump, Sit = false or the server).
         let root_id = StackInstanceKey::new(simulator.binding().root_part_id);
-        match seat_pose(view, &self.seat_welds, root_id.as_str(), self.released_seat_weld.as_deref(),
+        let welds = self.seat_welds.iter().rev().map(String::as_str)
+            .chain(self.seat_weld.as_deref())
+            .chain(self.collider_memo.seat_welds.iter().rev().map(AsRef::as_ref));
+        match seat_pose(view, welds, root_id.as_str(), self.released_seat_weld.as_deref(),
             class_parents, &mut self.seat_rig) {
             Some((position, rotation, seat, weld)) => {
                 if self.seated_on.as_deref() != Some(seat.as_str()) {
@@ -3586,19 +3615,19 @@ impl LocalPrediction {
 
 /// Solve the weld in either direction, then undo any root-to-limb
 /// transform to place the character root rather than the welded limb.
-fn seat_pose(
+fn seat_pose<'a>(
     view: &WorldView,
-    welds: &[String],
+    welds: impl Iterator<Item = &'a str>,
     root: &str,
     released: Option<&str>,
     parents: &HashMap<String, String>,
     rig: &mut Option<Box<crate::character_contacts::CharacterPartsCache>>,
 ) -> Option<([f64; 3], [f64; 9], String, String)> {
     use crate::character_contacts::{inverse, mul, parse_frame, received_frame};
-    for weld in welds.iter().rev() {
+    for weld in welds {
         if view.class_name(weld) != Some("Weld")
             || !received::name_is(view, weld, "SeatWeld")
-            || released == Some(weld.as_str())
+            || released == Some(weld)
             || view.get_property(weld, "Enabled").and_then(|v| v.as_bool()) == Some(false)
         {
             continue;
@@ -3631,7 +3660,7 @@ fn seat_pose(
         let Some(base) = received_frame(view, &seat) else { continue };
         let pose = mul(&mul(&base, &seat_offset), &inverse(&root_offset));
         let pose = limb.map_or(pose, |offset| mul(&pose, &inverse(&offset)));
-        return Some((pose.0, pose.1, seat, weld.clone()));
+        return Some((pose.0, pose.1, seat, weld.to_owned()));
     }
     None
 }
@@ -5697,6 +5726,26 @@ mod tests {
             .expect("owned now");
         assert!((frame.position[0] - 5.0).abs() < 1e-6 && (frame.position[2] - 6.0).abs() < 1e-6, "{:?}", frame.position);
         assert_eq!(prediction.report()["accepted_pivots"], 1);
+    }
+
+    #[test]
+    fn existing_seat_weld_survives_unrelated_weld_traffic_without_an_initial_create() {
+        let world = head_primary_world(7, true);
+        let mut p = LocalPrediction::default();
+        let parents = test_parents();
+        for tick in 0..=1 {
+            if tick == 1 {
+                for index in 0..80 {
+                    p.note_weld(&format!("2:{index}"));
+                }
+            }
+            let frame = p.advance(&world.view(), &parents, "1:2", 42, 7, true, &[], 1. + tick as f64 * 0.02)
+                .unwrap().unwrap();
+            assert_eq!(frame.position, [10., 3., 10.]);
+            assert_eq!(p.seat_weld.as_deref(), Some("1:31"));
+            assert_eq!(p.collider_memo.seat_welds.len(), 1);
+        }
+        assert_eq!(p.collider_builds, 1);
     }
 
     #[test]
