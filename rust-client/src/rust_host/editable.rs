@@ -35,6 +35,7 @@ pub(super) use image::{copy_frame, retain_frame, snapshot};
 pub(super) use image::wireframe::forget as forget_wireframe;
 pub(super) use preview::project;
 mod mesh;
+pub(in crate::rust_host) use mesh::water_faces;
 use mesh::Mesh;
 
 pub(super) fn is_editable(value: &AnyUserData) -> bool {

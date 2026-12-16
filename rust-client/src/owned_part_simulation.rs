@@ -4478,6 +4478,35 @@ mod scene_cache_tests {
     }
 
     #[test]
+    fn owned_compound_mesh_water_excludes_the_gap() {
+        let size=[24.,2.,4.];
+        let mut grid=crate::save_game::terrain::Liquid::default();
+        grid.receive(&water_packet(&[1,255,0,0,0,129,7,0]));
+        for (kind,fraction) in [(1,0.5),(5,5./13.)] {
+            let pieces=crate::physical_config::hulls(&json!({"$bytes_hex":platform_hex(kind)})).unwrap();
+            let mesh=crate::rust_host::geometry::FixedGeometry::from_hulls(pieces.scaled_to(size));
+            let loads=crate::owned_part_dynamics::Loads {moving_mesh:Some(Arc::new(mesh)),
+                mass:10.,mesh_volume:Some(10./fraction),..Default::default()};
+            let mut p=PartFrame{id:1,position:[-4.,4.,4.],rotation:rove_client_core::physics::IDENTITY_ROTATION,
+                linear:[0.;3],angular:[0.;3]};
+            assert!(!loads.water_step(&grid,&mut p,size,120.,1./240.,false),"{p:?}");
+            p.position[0]=-12.;
+            assert!(loads.water_step(&grid,&mut p,size,120.,1./240.,false));
+            assert!((p.linear[1]-0.5).abs()<1e-8,"{p:?}");
+            let sample=|center,rotation|crate::rust_host::geometry::terrain_voxels::water::received_mesh(
+                &grid,loads.moving_mesh.as_ref().unwrap(),center,rotation,size).unwrap();
+            let wet=sample(p.position,&p.rotation);
+            let y=if kind==5 {3.8} else {4.};
+            assert!((wet.center[0]+4.).abs()<1e-8 && (wet.center[1]-y).abs()<1e-8,"{wet:?}");
+            // Rotate the right foot into +Z, with its bottom half underwater.
+            let half=sample([-4.,8.,-4.],&[0.,0.,-1.,0.,1.,0.,1.,0.,0.]);
+            assert!((half.fraction-0.25).abs()<1e-8 && (half.center[2]-4.).abs()<1e-8,"{half:?}");
+            let slope=if kind==5 {5./26.} else {0.25};
+            assert!((half.gradient-slope).abs()<1e-8,"{half:?}");
+        }
+    }
+
+    #[test]
     fn owned_compound_mesh_balances_on_convex_mesh_deck() {
         let parents=HashMap::from([("MeshPart".into(),"TriangleMeshPart".into()),
             ("TriangleMeshPart".into(),"BasePart".into())]);

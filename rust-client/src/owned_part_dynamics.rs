@@ -79,7 +79,9 @@ impl Loads {
         p:&mut PartFrame,size:[f64;3],gravity:f64,h:f64,shared_vertical:bool) -> bool {
         use crate::rust_host::geometry::{part_mass_properties,terrain_voxels::water};
         let shape=self.primitive.unwrap_or(1);
-        let wet=water::received(grid,shape as u8,p.position,&p.rotation,size);
+        let wet=self.moving_mesh.as_ref()
+            .and_then(|mesh|water::received_mesh(grid,mesh,p.position,&p.rotation,size))
+            .unwrap_or_else(||water::received(grid,shape as u8,p.position,&p.rotation,size));
         if wet.fraction<=0. || self.mass<=0. {return false;}
         let volume=self.mesh_volume.unwrap_or_else(||part_mass_properties::primitive_volume(size,shape));
         let displaced=volume*wet.fraction;

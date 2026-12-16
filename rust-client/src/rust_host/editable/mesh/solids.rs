@@ -8,6 +8,7 @@ use crate::rust_host::{
 use query::{add, cross, dot, mul, sub, unit};
 mod fracture;
 mod boolean;
+pub(in crate::rust_host) use boolean::water_faces;
 mod history;
 pub(super) use history::History;
 mod primitives;

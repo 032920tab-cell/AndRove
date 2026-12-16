@@ -886,18 +886,24 @@ fn sweep_pieces(
 
 /// Immutable world-space geometry for a single fixed part. The stepper
 /// loads these only after a broad-phase hit and drops them on part edits.
-pub(crate) struct FixedGeometry(Body);
+pub(crate) struct FixedGeometry(Body, std::sync::OnceLock<Option<Box<[[V3;3]]>>>);
 impl std::fmt::Debug for FixedGeometry {
     fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result {
         f.debug_struct("FixedGeometry").field("pieces",&self.0.piece_count()).finish()
     }
 }
 impl FixedGeometry {
+    pub(in crate::rust_host) fn water_faces(&self) -> Option<&[[V3;3]]> {
+        self.1.get_or_init(|| {
+            let Geometry::Hulls(pieces) = &self.0.geometry else { return None };
+            crate::rust_host::editable::water_faces(pieces)
+        }).as_deref()
+    }
     pub(in crate::rust_host) fn query_mesh(ctx: &WorldRef, id: &str, work: &mut usize)
         -> mlua::Result<Option<Self>> {
         if !moving_mesh(&ctx.borrow(), id) { return Ok(None); }
         let body = Body::load(ctx, id, None, None, work)?;
-        Ok((!matches!(body.geometry, Geometry::Primitive(_))).then_some(Self(body)))
+        Ok((!matches!(body.geometry, Geometry::Primitive(_))).then_some(Self(body, Default::default())))
     }
 
     pub(in crate::rust_host) fn closed_shell(&self) -> bool {
@@ -986,7 +992,7 @@ impl FixedGeometry {
             center: [0.; 3],
             bounds,
             geometry: Geometry::Hulls(hulls),
-        })
+        }, Default::default())
     }
     pub(in crate::rust_host) fn supports_point(&self,p:V3,tolerance:f64)->bool {
         self.nearest_delta(p,&mut 0).is_ok_and(|(_,d)|d<=tolerance)
@@ -994,13 +1000,13 @@ impl FixedGeometry {
     pub(in crate::rust_host) fn local(ctx: &WorldRef, id: &str) -> Option<Self> {
         let frame = CFrameValue::new([0.;3], [1.,0.,0.,0.,1.,0.,0.,0.,1.]);
         let body = Body::load(ctx, id, Some(frame), None, &mut 0).ok()?;
-        (!matches!(body.geometry, Geometry::Primitive(_))).then_some(Self(body))
+        (!matches!(body.geometry, Geometry::Primitive(_))).then_some(Self(body, Default::default()))
     }
 
     pub(in crate::rust_host) fn load(ctx:&WorldRef,id:&str)->Option<Self>{
         let target=Body::load(ctx,id,None,None,&mut 0).ok()?;
         if matches!(target.geometry,Geometry::Primitive(_)){return None}
-        Some(Self(target))
+        Some(Self(target, Default::default()))
     }
     pub(in crate::rust_host) fn bytes(&self)->usize {
         std::mem::size_of::<Self>()+match &self.0.geometry {
@@ -1038,7 +1044,7 @@ impl FixedGeometry {
             }
             Geometry::Primitive(_) => unreachable!("mesh geometry required"),
         };
-        Self(Body { geometry, bounds, center: transform(self.0.center) })
+        Self(Body { geometry, bounds, center: transform(self.0.center) }, Default::default())
     }
 
     pub(in crate::rust_host) fn mesh_gap(
@@ -1180,7 +1186,7 @@ impl FixedGeometry {
         let mut work = 0;
         let body = Body::load(ctx,id,None,None,&mut work)?;
         if matches!(body.geometry, Geometry::Primitive(_)) { return Ok(None); }
-        let (delta, signed) = Self(body).nearest_delta(center,&mut work)?;
+        let (delta, signed) = Self(body, Default::default()).nearest_delta(center,&mut work)?;
         Ok(Some(if signed <= CONTACT_EPS { center } else { sub3(center,delta) }))
     }
 

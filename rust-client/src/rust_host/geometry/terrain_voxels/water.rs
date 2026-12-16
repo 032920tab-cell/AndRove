@@ -187,6 +187,35 @@ pub(crate) fn sample(
     sample_bounds(ctx, id, min, max, sensor, None, None, None, None)
 }
 
+fn slab(start:[i32;3],end:[i32;3],[base,top]:[u8;2])->([f64;3],[f64;3]) {
+    let mut a=start.map(|v|f64::from(v)*CELL_SIZE);
+    let mut b=end.map(|v|(f64::from(v)+1.)*CELL_SIZE);
+    a[1]+=f64::from(base)*CELL_SIZE/255.;
+    b[1]-=f64::from(255-top)*CELL_SIZE/255.;
+    (a,b)
+}
+
+pub(crate) fn received_mesh(grid:&crate::save_game::terrain::Liquid,
+    mesh:&crate::rust_host::geometry::FixedGeometry,center:[f64;3],
+    rotation:&[f64;9],size:[f64;3])->Option<Immersion> {
+    let axes=axes_rot(rotation);
+    let ext=std::array::from_fn(|i| (0..3).map(|k|axes[k][i].abs()*size[k]*0.5).sum());
+    let min=sub3(center,ext);
+    let max=add3(center,ext);
+    if !grid.may_overlap(min,max) {return Some(Immersion::default());}
+    let (lo,hi)=aabb_cell_bounds(min,max)?;
+    let faces=mesh.water_faces()?;
+    let rotate=|v:[f64;3]|std::array::from_fn(|i|(0..3).map(|k|axes[k][i]*v[k]).sum());
+    let mut exact=false;
+    let result=box_cut::integrate(center,faces.iter().map(|t|Some(t.map(rotate))),|add| {
+        exact=grid.visit(lo,hi,16384/faces.len().max(1),|start,end,levels| {
+            let (a,b)=slab(start,end,levels);
+            add(a,b,1.);
+        });
+    });
+    if exact {result} else {None}
+}
+
 pub(crate) fn received(grid:&crate::save_game::terrain::Liquid, shape:u8, center:[f64;3],
     rotation:&[f64;9], size:[f64;3]) -> Immersion {
     received_with_budget(grid,shape,center,rotation,size,16384)
@@ -230,11 +259,8 @@ pub(crate) fn received_with_budget(grid:&crate::save_game::terrain::Liquid, shap
             _=>poly.add(body,a,b,1.),
         }
     };
-    let exact=grid.visit(lo,hi,budget,|start,end,[base,top]| {
-        let mut a=start.map(|v|f64::from(v)*CELL_SIZE);
-        let mut b=end.map(|v|(f64::from(v)+1.)*CELL_SIZE);
-        a[1]+=f64::from(base)*CELL_SIZE/255.;
-        b[1]-=f64::from(255-top)*CELL_SIZE/255.;
+    let exact=grid.visit(lo,hi,budget,|start,end,levels| {
+        let (a,b)=slab(start,end,levels);
         add(&mut ball,&mut drum,&mut poly,a,b);
     });
     if !exact {

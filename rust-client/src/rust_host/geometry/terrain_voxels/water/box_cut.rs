@@ -435,7 +435,14 @@ pub(super) fn mesh(
     visit: impl FnOnce(&mut dyn FnMut(V, V, f64)),
 ) -> Option<Immersion> {
     let surface = Surface::new(w, id, rotation, half)?;
-    let triangles = surface.triangles;
+    integrate(center, surface.triangles.iter().map(|tri|surface.triangle(tri)), visit)
+}
+
+pub(super) fn integrate(
+    center: V,
+    triangles: impl ExactSizeIterator<Item=Option<[V;3]>>,
+    visit: impl FnOnce(&mut dyn FnMut(V, V, f64)),
+) -> Option<Immersion> {
     let mut cells = Vec::new();
     // Bound work for dense meshes and large snapshot/local edit overlaps.
     let limit = 16384 / triangles.len().max(1);
@@ -449,10 +456,13 @@ pub(super) fn mesh(
     if cells.len() > limit {
         return None;
     }
+    if cells.is_empty() {
+        return Some(Immersion::default());
+    }
     let mut total = 0.;
     let mut cut = Cut::default();
     for tri in triangles {
-        let [a, b, c] = surface.triangle(tri)?;
+        let [a, b, c] = tri?;
         let dv = dot3(a, cross(b, c)) / 6.;
         if dv == 0. {
             continue;

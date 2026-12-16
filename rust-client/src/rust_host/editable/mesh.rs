@@ -10,6 +10,7 @@ mod packet;
 pub(super) mod query;
 mod rig;
 pub(super) mod solids;
+pub(in crate::rust_host) use solids::water_faces;
 pub(super) mod wrap;
 type Id = u32;
 type Point = [f32; 3];

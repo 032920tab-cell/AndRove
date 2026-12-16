@@ -450,6 +450,20 @@ fn async_method(lua: &Lua, ctx: &WorldRef, _: &str, name: &str) -> Result<Option
     Ok(Some(Value::Function(f)))
 }
 
+// Received collision pieces retain points but not face connectivity.
+pub(in crate::rust_host) fn water_faces(pieces: &[Vec<V>]) -> Option<Box<[[V;3]]>> {
+    let mut budget = Budget(250_000);
+    let mut faces = Vec::new();
+    for points in pieces {
+        if points.len() > 4096 { return None; }
+        for face in hull(points, &mut budget).ok()? {
+            if faces.len() >= 16384 { return None; }
+            faces.push(face.try_into().ok()?);
+        }
+    }
+    Some(faces.into_boxed_slice())
+}
+
 // Incremental convex envelope of two adjacent poses. Horizon edges are
 // oriented by the interior seed point to keep all triangles outward.
 fn hull(points: &[V], budget: &mut Budget) -> Result<Surface> {
