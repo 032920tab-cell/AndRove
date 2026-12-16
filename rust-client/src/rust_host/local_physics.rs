@@ -10831,7 +10831,7 @@ mod tests {
     fn rigid_socket_parent_changes_transfer_motion() {
         let (lua, _ctx, _sched) = setup_world(vec![]);
         lua.load(r#"
-            for i=1,4 do
+            for i=1,5 do
                 local function cube(x)
                     local p=Instance.new("Part",workspace)
                     p.Size=Vector3.one*2
@@ -10840,15 +10840,22 @@ mod tests {
                 end
                 local a,b,c=cube(-1),cube(1),cube(-1)
                 local s=Instance.new("Attachment",a)
+                local endpoint, destination = s, c
+                if i == 5 then
+                    for _ = 1,270 do
+                        endpoint = Instance.new("Attachment", endpoint)
+                        destination = Instance.new("Attachment", destination)
+                    end
+                end
                 local t=Instance.new("Attachment",b)
                 t.Position=-Vector3.xAxis*2
                 local w=Instance.new("RigidConstraint",workspace)
-                w.Attachment0=s; w.Attachment1=t
+                w.Attachment0=endpoint; w.Attachment1=t
                 a.AssemblyAngularVelocity=Vector3.zAxis*4
                 a.AssemblyLinearVelocity=Vector3.xAxis*6
                 if i==1 then s:Destroy()
                 elseif i==2 then s.Parent=nil
-                elseif i==3 then s.Parent=c
+                elseif i==3 or i==5 then s.Parent=destination
                 else s.Parent=nil; s.Parent=c end
                 assert(a.AssemblyLinearVelocity==Vector3.new(6,-4,0),i..": "..tostring(a.AssemblyLinearVelocity))
                 if i<=2 then

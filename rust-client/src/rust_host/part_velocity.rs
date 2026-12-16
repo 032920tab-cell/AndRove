@@ -776,14 +776,14 @@ impl ParentMotion {
             let edge = graph.edge(&joint)?;
             parts.extend(edge.a.iter().chain(&edge.b).cloned());
         }
-        let mut next = world::ref_id(parent);
-        for _ in 0..256 {
-            let Some(p) = next else { break };
-            if world::is_a(ctx, &p, "BasePart") {
-                parts.insert(p);
-                break;
+        if let Some(id) = world::ref_id(parent) {
+            let w = ctx.borrow();
+            for p in world::live_attachment_path(&w, &id) {
+                if world::is_a(ctx, p, "BasePart") {
+                    parts.insert(p.to_owned());
+                    break;
+                }
             }
-            next = ctx.borrow().nodes.live_parent(&p);
         }
         Self::sample(ctx, parts)
     }

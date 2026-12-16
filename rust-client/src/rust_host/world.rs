@@ -8620,6 +8620,19 @@ impl<'a> ParentPath<'a> {
     }
 }
 
+/// Self followed by parents, stopping at a missing or destroyed record.
+/// Joint consumers use the same ancestry budget as attachment transforms.
+pub(super) fn live_attachment_path<'a>(world: &'a World, start: &'a str) -> impl Iterator<Item = &'a str> {
+    let mut path = ParentPath::new(world, start);
+    std::iter::from_fn(move || {
+        let id = path.current?;
+        let entry = world.nodes.entry(id)?;
+        if entry.destroyed() { return None; }
+        path.follow(entry.parent_ref());
+        Some(id)
+    }).take(100_000)
+}
+
 fn find_ancestor_matching(
     world: &World,
     start_id: &str,

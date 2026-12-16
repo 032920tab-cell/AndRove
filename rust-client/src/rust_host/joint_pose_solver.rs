@@ -170,33 +170,30 @@ fn previous(ctx: &WorldRef, id: &str) -> mlua::Result<Frame> {
 // beneath several bones, so the solver needs their offsets in part space.
 fn socket_frame(ctx: &WorldRef, id: &str, slot: usize, inputs: &mut Inputs) -> mlua::Result<Frame> {
     let attachment = inputs.attachment(ctx, id, slot)?;
-    let mut node = std::borrow::Cow::Borrowed(attachment.as_ref());
-    let (mut result, direct) = inputs.offset(ctx, &node)?;
+    let node = attachment.as_ref();
+    let (mut result, direct) = inputs.offset(ctx, node)?;
     // Cache only the rest frame. The endpoint itself may be a Bone whose
     // animated transform changes without invalidating the attachment cache.
-    if ctx.borrow().nodes.class_name(&node) == Some("Bone") {
-        result = result.mul(frame(ctx, &node, "Transform").unwrap_or_else(|_| Frame::identity()))?;
+    if ctx.borrow().nodes.class_name(node) == Some("Bone") {
+        result = result.mul(frame(ctx, node, "Transform").unwrap_or_else(|_| Frame::identity()))?;
     }
     if direct {
         return Ok(result);
     }
     let w = ctx.borrow();
-    for _ in 0..256 {
-        let parent = w.nodes.live_parent_str(&node)
-            .ok_or_else(|| err("joint attachment has no parent part"))?;
-        if world::is_a(ctx, &parent, "BasePart") {
+    for parent in world::live_attachment_path(&w, node).skip(1) {
+        if world::is_a(ctx, parent, "BasePart") {
             return Ok(result);
         }
-        if world::is_a(ctx, &parent, "Attachment") {
-            let (mut offset, _) = inputs.offset(ctx, &parent)?;
-            if world::is_a(ctx, &parent, "Bone") {
-                offset = offset.mul(frame(ctx, &parent, "Transform").unwrap_or_else(|_| Frame::identity()))?;
+        if world::is_a(ctx, parent, "Attachment") {
+            let (mut offset, _) = inputs.offset(ctx, parent)?;
+            if world::is_a(ctx, parent, "Bone") {
+                offset = offset.mul(frame(ctx, parent, "Transform").unwrap_or_else(|_| Frame::identity()))?;
             }
             result = offset.mul(result)?;
         }
-        node = parent;
     }
-    Err(err("joint attachment chain is too deep"))
+    Err(err("joint attachment has no reachable parent part"))
 }
 
 pub(super) fn relative(

@@ -1443,17 +1443,14 @@ impl Graph {
                 let Some(id) = property_in_world(&w, &edge.id, key).ok().and_then(|v| world::ref_id(&v)) else {
                     continue;
                 };
-                let mut node = std::borrow::Cow::Borrowed(id.as_str());
-                for _ in 0..256 {
-                    if sockets.contains(node.as_ref()) {
+                for node in world::live_attachment_path(&w, &id) {
+                    if edge.a.as_deref() == Some(node) || edge.b.as_deref() == Some(node) {
+                        break;
+                    }
+                    if sockets.contains(node) {
                         out.insert(edge.id.clone());
                         return;
                     }
-                    let Some(parent) = w.nodes.live_parent_str(&node) else { break };
-                    if edge.a.as_deref() == Some(&parent) || edge.b.as_deref() == Some(&parent) {
-                        break;
-                    }
-                    node = parent;
                 }
             }
         };

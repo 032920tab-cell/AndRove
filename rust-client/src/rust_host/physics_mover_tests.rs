@@ -4398,6 +4398,42 @@ fn rigid_constraint_joins_rotated_sockets_and_releases_on_disable() {
 }
 
 #[test]
+fn deep_rigid_socket_tracks_ancestor_edits_and_reparenting() {
+    let (lua, ctx, sched) = tests::setup_world(Vec::new());
+    lua.load(r#"
+        workspace.Gravity = 0
+        local function anchor(y)
+            local p = Instance.new("Part", workspace)
+            p.Anchored = true
+            p.Position = Vector3.yAxis*y
+            return p
+        end
+        base, other = anchor(50), anchor(80)
+        tip = Instance.new("Part", workspace)
+        tip.CanCollide = false
+        socket = Instance.new("Attachment", base)
+        local last = socket
+        for i=1,270 do
+            last = Instance.new("Attachment", last)
+            last.Position = Vector3.xAxis/128
+        end
+        local joint = Instance.new("RigidConstraint", workspace)
+        joint.Attachment0 = last
+        joint.Attachment1 = Instance.new("Attachment", tip)
+    "#).exec().unwrap();
+    for (edit, y) in [("", 50), ("socket.Position = Vector3.yAxis*3", 53),
+                      ("socket.Parent = other", 83), ("socket.Position = Vector3.zero", 80)] {
+        lua.load(edit).exec().unwrap();
+        tests::pump_frames(&lua, &ctx, &sched, 2, 1./60.);
+        lua.globals().set("expected", y).unwrap();
+        lua.load(r#"
+            assert((tip.Position-Vector3.new(270/128,expected,0)).Magnitude < .001,
+                tostring(tip.Position).." expected Y "..expected)
+        "#).exec().unwrap();
+    }
+}
+
+#[test]
 fn rigid_constraint_follows_nested_socket_and_rewires_on_frames() {
     let (lua, ctx, sched) = tests::setup_world(Vec::new());
     lua.load(r#"
