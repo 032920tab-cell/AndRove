@@ -4023,21 +4023,26 @@ fn policy_service_method(
     }
     // Missing values cannot safely default to false: some flags are
     // restrictions while others grant permission.
-    const FLAGS: [&str; 10] = [
-        "AreAdsAllowed",
-        "ArePaidRandomItemsRestricted",
-        "IsContentSharingAllowed",
-        "IsEligibleToPurchaseCommerceProduct",
-        "IsEligibleToPurchaseSubscription",
-        "IsPaidItemTradingAllowed",
-        "IsPhotoToAvatarAllowed",
-        "IsSubjectToChinaPolicies",
-        "IsEndlessContentLoadAllowed",
-        "IsEndlessContentAutoplayAllowed",
+    const FLAGS: [(&str, &str); 10] = [
+        ("AreAdsAllowed", "areAdsAllowed"),
+        ("ArePaidRandomItemsRestricted", "arePaidRandomItemsRestricted"),
+        ("IsContentSharingAllowed", "isContentSharingAllowed"),
+        ("IsEligibleToPurchaseCommerceProduct", "isEligibleToPurchaseCommerceProduct"),
+        ("IsEligibleToPurchaseSubscription", "isEligibleToPurchaseSubscription"),
+        ("IsPaidItemTradingAllowed", "isPaidItemTradingAllowed"),
+        ("IsPhotoToAvatarAllowed", "isPhotoToAvatarAllowed"),
+        ("IsSubjectToChinaPolicies", "isSubjectToChinaPolicies"),
+        ("IsEndlessContentLoadAllowed", "isEndlessContentLoadAllowed"),
+        ("IsEndlessContentAutoplayAllowed", "isEndlessContentAutoplayAllowed"),
     ];
     let info = lua.create_table_with_capacity(0, FLAGS.len()+1)?;
-    for flag in FLAGS {
-        info.raw_set(flag, record[flag].as_bool().ok_or_else(unavailable)?)?;
+    for (flag, wire) in FLAGS {
+        let value = record.get(flag).or_else(|| record.get(wire))
+            .and_then(Json::as_bool).ok_or_else(unavailable)?;
+        if record.get(wire).is_some_and(|other| other.as_bool() != Some(value)) {
+            return Err(unavailable());
+        }
+        info.raw_set(flag, value)?;
     }
     info.raw_set("AllowedExternalLinkReferences", lua.create_table()?)?;
     Ok(MultiValue::from_vec(vec![Value::Table(info)]))

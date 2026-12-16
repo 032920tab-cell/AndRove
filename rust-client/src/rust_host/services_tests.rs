@@ -1431,6 +1431,43 @@ fn log_service_tracks_message_out_in_bounded_ring_buffer_and_clears_output() {
 }
 
 #[test]
+fn local_policy_accepts_wire_fields_and_rejects_conflicting_decisions() {
+    let (lua, world) = setup();
+    world.borrow_mut().snapshot["local_player"] = json!("player");
+    let policy = json!({
+        "userId":42, "areAdsAllowed":false, "arePaidRandomItemsRestricted":true,
+        "isPaidItemTradingAllowed":false, "isSubjectToChinaPolicies":false,
+        "isContentSharingAllowed":false, "isPhotoToAvatarAllowed":true,
+        "isEligibleToPurchaseCommerceProduct":false, "isEligibleToPurchaseSubscription":false,
+        "isEndlessContentLoadAllowed":true, "isEndlessContentAutoplayAllowed":false,
+        "AllowedExternalLinkReferences":["ignored"], "internal":"not for scripts"
+    });
+    world.borrow_mut().snapshot["client_api"]["playerPolicy"]["42"] = policy.clone();
+    lua.load(r#"
+        function currentPolicy()
+            return game:GetService("PolicyService"):GetPolicyInfoForPlayerAsync(game.Players.LocalPlayer)
+        end
+        local info=currentPolicy()
+        assert(info.ArePaidRandomItemsRestricted and info.AreAdsAllowed==false)
+        assert(info.IsEndlessContentLoadAllowed and not info.IsEndlessContentAutoplayAllowed)
+        assert(info.internal==nil and info.userId==nil and info.areAdsAllowed==nil)
+        assert(#info.AllowedExternalLinkReferences==0)
+    "#).exec().unwrap();
+    for (key,value) in [
+        ("ArePaidRandomItemsRestricted",json!(false)), ("AreAdsAllowed",json!(true)),
+        ("UserId",json!(43)), ("isContentSharingAllowed",json!(null)),
+        ("IsPaidItemTradingAllowed",json!("false")),
+    ] {
+        let mut invalid = policy.clone();
+        invalid[key] = value;
+        world.borrow_mut().snapshot["client_api"]["playerPolicy"]["42"] = invalid;
+        lua.load("assert(not pcall(currentPolicy))").exec().unwrap();
+    }
+    world.borrow_mut().snapshot["client_api"]["playerPolicy"]["42"] = policy;
+    lua.load("assert(currentPolicy().ArePaidRandomItemsRestricted)").exec().unwrap();
+}
+
+#[test]
 fn policy_service_validates_player_and_returns_client_policy_table() {
     let (lua, world) = setup();
     world.borrow_mut().snapshot["local_player"] = json!("player");

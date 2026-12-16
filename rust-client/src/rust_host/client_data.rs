@@ -241,7 +241,8 @@ pub trait Provider: 'static {
     /// With no subkey, optionally return a map keyed by subscription ID
     /// to discover unqueried plans when replacing a provider.
     /// `playerPolicy` takes the local user's decimal ID and returns the
-    /// complete PolicyService boolean dictionary for this session. Do not
+    /// complete PolicyService boolean dictionary for this session. PascalCase
+    /// and camelCase flags are accepted; duplicate decisions must agree. Do not
     /// synthesize a policy when a host decision is unavailable.
     /// Read-only commerce display data: `commerceProducts` uses decimal
     /// experience and product IDs as key/subkey. `commerceEligibility`
