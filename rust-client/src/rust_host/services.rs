@@ -5854,6 +5854,7 @@ fn ensure_user_settings(lua: &Lua, ctx: &WorldRef) -> mlua::Result<String> {
         ),
         ("TouchMovementMode", "Default", "TouchMovementMode"),
         ("ControlMode", "Classic", "ControlMode"),
+        ("SavedQualitySetting", "Automatic", "SavedQualityLevel"),
         ("RotationType", "MovementRelative", "RotationType"),
     ] {
         let enum_items: mlua::AnyUserData = enums.get::<mlua::AnyUserData>(enum_type)?;
@@ -5879,24 +5880,39 @@ fn ensure_user_settings(lua: &Lua, ctx: &WorldRef) -> mlua::Result<String> {
     Ok(settings_id)
 }
 
-/// Expose the local defaults for settings properties as read-only values.
+/// Script writes take priority over host preferences, which take priority
+/// over local constructor values. Keep method and property reads consistent.
+pub(super) fn game_preference(lua: &Lua, ctx: &WorldRef, id: &str, key: &str) -> Option<Json> {
+    let (written, fallback) = world::stored_parts(&ctx.borrow(), id, key);
+    if written.is_some() { return written; }
+    let raw = super::client_data::keyed_record(lua, ctx, "clientSettings", key);
+    let preference = raw.and_then(|v| match key {
+        "CameraYInverted" => v.as_bool().map(Json::Bool),
+        "MouseSensitivity" | "GamepadCameraSensitivity" => v.as_f64()
+            .filter(|n| *n >= 0. && *n <= if key == "MouseSensitivity" { 4. } else { f32::MAX as f64 })
+            .map(|n| json!(n as f32 as f64)),
+        "SavedQualityLevel" => {
+            let code = v.as_i64()?;
+            let name = super::enums::catalog_name("SavedQualitySetting", code)?;
+            Some(json!({"$enum":{"type":"SavedQualitySetting","name":name,"value":code}}))
+        }
+        _ => None,
+    });
+    preference.or(fallback)
+}
+
 fn client_setting_getter(
     lua: &Lua,
     ctx: &WorldRef,
     id: &str,
     key: &str,
 ) -> mlua::Result<Option<Value>> {
-    let value = ctx
-        .borrow()
-        .nodes
-        .get(id)
-        .filter(|n| n.class_name == "UserGameSettings")
-        .and_then(|n| {
-            n.local_overrides
-                .get(key)
-                .or_else(|| n.properties.get(key))
-                .cloned()
-        });
+    if ctx.borrow().nodes.class_name(id) != Some("UserGameSettings") { return Ok(None); }
+    let value = match key {
+        "CameraYInverted" | "MouseSensitivity" | "GamepadCameraSensitivity" | "SavedQualityLevel" =>
+            game_preference(lua, ctx, id, key),
+        _ => world::stored_property(ctx, id, key),
+    };
     match value {
         Some(value) => values::from_json(lua, &value).map(Some),
         None => Ok(None),
@@ -5912,20 +5928,25 @@ fn user_game_settings(ctx: &WorldRef, id: &str) -> mlua::Result<String> {
     Ok(id.to_owned())
 }
 
-fn game_settings_int(_lua: &Lua, ctx: &WorldRef, id: &str, _args: MultiValue) -> mlua::Result<MultiValue> {
+fn game_settings_int(lua: &Lua, ctx: &WorldRef, id: &str, _args: MultiValue) -> mlua::Result<MultiValue> {
     let id = user_game_settings(ctx, id)?;
-    let invert = ctx
-        .borrow()
-        .nodes
-        .get(&id)
-        .and_then(|n| n.properties.get("CameraYInverted"))
-        .and_then(Json::as_bool)
-        .unwrap_or(false);
+    let invert = game_preference(lua, ctx, &id, "CameraYInverted") == Some(Json::Bool(true));
     // A multiplier for the camera's vertical input: 1 normally, -1 inverted
     // (Roblox's CameraInput builds Vector2.new(1, GetCameraYInvertValue());
     // a server answers 1). Extra arguments are ignored, as on Roblox.
     Ok(MultiValue::from_vec(vec![Value::Integer(if invert { -1 } else { 1 })]))
 }
+fn show_camera_setting(lua: &Lua, ctx: &WorldRef, id: &str, property: &str) -> mlua::Result<MultiValue> {
+    user_game_settings(ctx, id)?;
+    // BaseCamera calls both methods on each construction. Making the option
+    // visible must not toggle the actual preference or repeat change signals.
+    if world::stored_property(ctx, id, property) != Some(Json::Bool(true)) {
+        world::set_engine_property(ctx, id, property, Json::Bool(true), None)?;
+        world::emit_property_changed(lua, ctx, id, property)?;
+    }
+    Ok(MultiValue::new())
+}
+
 fn game_settings_cap(_l: &Lua, _c: &WorldRef, _i: &str, _a: MultiValue) -> mlua::Result<MultiValue> {
     // Headless runtime is uncapped; report the engine's default 60 cap.
     Ok(MultiValue::from_vec(vec![Value::Integer(60)]))
@@ -9835,6 +9856,7 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
     for property in [
         "MouseSensitivity",
         "GamepadCameraSensitivity",
+        "SavedQualityLevel",
         "CameraYInverted",
         "IsUsingCameraYInverted",
         "IsUsingGamepadCameraSensitivity",
@@ -9864,8 +9886,8 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
             super::reflection::check_method_capability(l, "UserGameSettings", "ResetOnboardingCompleted")?;
             onboarding(l,c,i,a,Some(false))
         }),
-        ("SetCameraYInvertVisible", game_settings_noop),
-        ("SetGamepadCameraSensitivityVisible", game_settings_noop),
+        ("SetCameraYInvertVisible", |l,c,i,_| show_camera_setting(l,c,i,"IsUsingCameraYInverted")),
+        ("SetGamepadCameraSensitivityVisible", |l,c,i,_| show_camera_setting(l,c,i,"IsUsingGamepadCameraSensitivity")),
         ("SetOnboardingCompleted", |l,c,i,a| onboarding(l,c,i,a,Some(true))),
         ("SetTutorialState", game_settings_noop),
     ] {

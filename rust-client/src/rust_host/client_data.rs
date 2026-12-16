@@ -60,6 +60,8 @@ type ObservedProperty = (String, &'static str, String);
 fn host_value(lua: &Lua, ctx: &world::WorldRef, id: &str, key: &str) -> Option<String> {
     match key {
         "PartyId" => Some(party_id(lua, ctx, id)),
+        "CameraYInverted" | "MouseSensitivity" | "GamepadCameraSensitivity" | "SavedQualityLevel" =>
+            services::game_preference(lua, ctx, id, key).map(|v| v.to_string()),
         "CreatorId" | "CreatorType" => {
             let (owner, kind) = services::product_info::place_creator(lua, ctx, id).unwrap_or((0, "User"));
             Some(if key == "CreatorId" { owner.to_string() } else { kind.to_owned() })
@@ -82,6 +84,10 @@ fn observed_properties(
         ("Player", "LocaleId", "property:LocaleId", settings || changed("playerLocales")),
         ("LocalizationService", "RobloxLocaleId", "property:RobloxLocaleId", settings),
         ("LocalizationService", "SystemLocaleId", "property:SystemLocaleId", settings),
+        ("UserGameSettings", "CameraYInverted", "property:CameraYInverted", settings),
+        ("UserGameSettings", "MouseSensitivity", "property:MouseSensitivity", settings),
+        ("UserGameSettings", "GamepadCameraSensitivity", "property:GamepadCameraSensitivity", settings),
+        ("UserGameSettings", "SavedQualityLevel", "property:SavedQualityLevel", settings),
     ];
     let mut names: Vec<_> = fields.iter().filter(|f| f.3).map(|f| f.2).collect();
     if names.is_empty() {
@@ -443,6 +449,9 @@ pub trait Provider: 'static {
     /// a loaded cloud LocalizationTable as an array of GetEntries rows.
     /// `clientSettings.CorescriptLocalizations` lists world node IDs of
     /// public core LocalizationTables in lookup order (at most 4096).
+    /// The same topic accepts CameraYInverted (bool), MouseSensitivity
+    /// and GamepadCameraSensitivity (numbers), and SavedQualityLevel
+    /// (SavedQualitySetting code, 0 for automatic). Local edits win.
     /// `friendsOnline` and `friendsInUniverse` take a decimal user ID and
     /// return ordered online friend IDs or presence records with VisitorId.
     /// Also accepts desktop Presence rows or a userPresences response scoped

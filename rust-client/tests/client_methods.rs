@@ -3148,6 +3148,44 @@ fn client_metadata_and_wrap_content_preserve_supplied_values() {
 }
 
 #[test]
+fn camera_and_graphics_preferences_follow_effective_host_changes() {
+    let mut vm = Runtime::new(snapshot(), 32).unwrap();
+    run(&mut vm,r#"
+        gs=UserSettings():GetService("UserGameSettings")
+        assert(gs.SavedQualityLevel==Enum.SavedQualitySetting.Automatic)
+        assert(gs:GetCameraYInvertValue()==1)
+        qualityChanges=0
+        gs:GetPropertyChangedSignal("SavedQualityLevel"):Connect(function() qualityChanges+=1 end)
+    "#);
+    vm.set_client_data_provider(Some(Box::new(LocalCatalog(json!({"clientSettings":{
+        "SavedQualityLevel":7,"CameraYInverted":true,"MouseSensitivity":2.5,"GamepadCameraSensitivity":1.75
+    }}))))).unwrap();
+    run_to_completion(&mut vm,r#"
+        task.wait()
+        assert(gs.SavedQualityLevel==Enum.SavedQualitySetting.QualityLevel7,tostring(gs.SavedQualityLevel))
+        assert(gs:GetCameraYInvertValue()==-1 and gs.MouseSensitivity==2.5)
+        assert(gs.GamepadCameraSensitivity==1.75 and qualityChanges==1,tostring(gs.GamepadCameraSensitivity)..":"..qualityChanges)
+        gs.MouseSensitivity=1.25
+    "#);
+    vm.patch_client_data(json!({"clientSettings":{
+        "SavedQualityLevel":7,"CameraYInverted":false,"MouseSensitivity":3,"GamepadCameraSensitivity":-1
+    }})).unwrap();
+    run_to_completion(&mut vm,r#"
+        task.wait()
+        assert(gs.MouseSensitivity==1.25 and gs.GamepadCameraSensitivity==1,"overrides")
+        assert(gs:GetCameraYInvertValue()==1 and qualityChanges==1)
+    "#);
+    vm.patch_client_data(json!({"clientSettings":{"SavedQualityLevel":11}})).unwrap();
+    run_to_completion(&mut vm,r#"
+        task.wait()
+        assert(gs.SavedQualityLevel==Enum.SavedQualitySetting.Automatic and qualityChanges==2,qualityChanges)
+        assert(gs:GetCameraYInvertValue()==-1)
+        gs.SavedQualityLevel=Enum.SavedQualitySetting.QualityLevel3
+        assert(gs.SavedQualityLevel==Enum.SavedQualitySetting.QualityLevel3)
+    "#);
+}
+
+#[test]
 fn workspace_settings_follow_typed_host_updates_but_not_over_received_properties() {
     let mut world = snapshot();
     world["nodes"][1]["properties"] = json!({"StreamingTargetRadius":512});

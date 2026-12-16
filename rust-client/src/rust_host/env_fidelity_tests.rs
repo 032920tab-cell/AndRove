@@ -245,6 +245,32 @@ fn stats_count_instances_and_workspace_parts_and_cast_memory_tags() {
 }
 
 #[test]
+fn camera_settings_reflect_local_writes_and_repeated_camera_setup() {
+    let (lua, _ctx, sched) = setup();
+    run(&lua, &sched, r#"
+        local gs = UserSettings():GetService("UserGameSettings")
+        local original = getthreadidentity()
+        local changes = 0
+        gs:GetPropertyChangedSignal("IsUsingCameraYInverted"):Connect(function() changes += 1 end)
+        assert(not gs.IsUsingCameraYInverted and not gs.IsUsingGamepadCameraSensitivity)
+        gs.CameraYInverted = true
+        setthreadidentity(2)
+        assert(gs:GetCameraYInvertValue() == -1, "ignored inverted camera")
+        for _ = 1, 2 do
+            gs:SetCameraYInvertVisible()
+            gs:SetGamepadCameraSensitivityVisible()
+        end
+        setthreadidentity(original)
+        assert(gs.IsUsingCameraYInverted and gs.IsUsingGamepadCameraSensitivity)
+        assert(gs:GetCameraYInvertValue() == -1 and gs.GamepadCameraSensitivity == 1)
+        gs.CameraYInverted = false
+        assert(gs:GetCameraYInvertValue() == 1)
+        task.wait()
+        assert(changes == 1, changes)
+    "#);
+}
+
+#[test]
 fn client_settings_and_menus_answer_like_a_desktop_client() {
     let (lua, _ctx, sched) = setup();
     run(&lua, &sched, r#"
