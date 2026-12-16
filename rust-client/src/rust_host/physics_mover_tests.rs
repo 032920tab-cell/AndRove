@@ -5220,6 +5220,40 @@ fn opposing_legacy_velocity_drives_cancel_in_either_order() {
 }
 
 #[test]
+fn damped_follower_tracks_final_reference_speed_without_back_driving() {
+    run(r#"
+        local q,b=body(10)
+        local r,c=body(20)
+        local function follow(part,first,second)
+            local s=Instance.new("BodyPosition",part)
+            s.P,s.D=0,999520
+            s.MaxForce=v(1e7,0,0)
+            local motor=Instance.new("LinearVelocity",part)
+            motor.Attachment0,motor.Attachment1=first,second
+            motor.RelativeTo=Enum.ActuatorRelativeTo.Attachment1
+            motor.ReactionForceEnabled=false
+            motor.ForceLimitsEnabled=false
+            motor.VectorVelocity=v(1,0,0)
+            return motor
+        end
+        local tail=follow(p,a,b)
+        local mid=follow(q,b,c)
+        local lead=Instance.new("LinearVelocity",r)
+        lead.Attachment0=c
+        lead.ForceLimitsEnabled=false
+        lead.VectorVelocity=v(2,0,0)
+        step()
+        near(r.AssemblyLinearVelocity,v(2,0,0),"lead")
+        near(q.AssemblyLinearVelocity,v(3,0,0),"middle")
+        near(p.AssemblyLinearVelocity,v(4,0,0),"tail")
+        near(tail:GetDebugAppliedForce(0),v(4e6,0,0),"tail force")
+        near(mid:GetDebugAppliedForce(0),v(3e6,0,0),"middle force")
+        near(mid:GetDebugAppliedForce(1),Vector3.zero,"no reaction")
+        near(lead:GetDebugAppliedForce(0),v(960,0,0),"independent lead")
+    "#);
+}
+
+#[test]
 fn reaction_motor_balances_stiff_damping_on_both_moving_bodies() {
     run(r#"
         local q,b=body(10)

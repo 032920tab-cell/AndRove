@@ -595,6 +595,7 @@ impl Coupled {
             servos: usize,
             legacy_spin: usize,
             position: bool,
+            follower: Option<std::num::NonZeroUsize>,
         }
         let mut degree = vec![Degree::default(); bodies.len()];
         for (i, k, _, reaction, angular, position) in drives.clone() {
@@ -611,6 +612,7 @@ impl Coupled {
         }
         let mut linear = Self::default();
         let mut spins = Self::default();
+        let mut followers = false;
         for (i, k, reference, reaction, angular, position) in drives {
             let count = |j: usize| degree[j].count[angular as usize];
             let n = count(i).max(reaction.map_or(0, count));
@@ -653,6 +655,10 @@ impl Coupled {
                 let motors = |j: usize| count(j) - degree[j].servos;
                 motors(i).max(reaction.map_or(0, motors))
             };
+            if !angular && isolated && reference.is_some() && reaction.is_none() && !mixed {
+                degree[i].follower = std::num::NonZeroUsize::new(group.rows.len() + 1);
+                followers = true;
+            }
             group.rows.push(Row {
                 body: i,
                 mover: k,
@@ -662,6 +668,29 @@ impl Coupled {
                 impulse: [0.; 3],
                 relaxation: 1. / (if follows { block_size.max(2) } else { block_size }) as f64,
             });
+        }
+        if followers {
+            // Each one-way motor reads at most one other assembly. Walk
+            // each path once, then seed in reverse so references go first.
+            // Cycles lack a lead body; leave them to the symmetric passes.
+            let mut path = Vec::new();
+            for start in 0..degree.len() {
+                let mut i = start;
+                while let Some(slot) = degree[i].follower.take() {
+                    let row = &linear.rows[slot.get() - 1];
+                    path.push(i);
+                    i = row.reference.expect("one-way reference");
+                }
+                if path.is_empty() { continue; }
+                if path.contains(&i) {
+                    path.clear();
+                    continue;
+                }
+                for body in path.drain(..).rev() {
+                    let first = linear.rows.partition_point(|r| r.body < body);
+                    linear.isolated.push(first..first + degree[body].count[0]);
+                }
+            }
         }
         for group in [&mut linear, &mut spins] {
             if !group.rows.is_empty() {
@@ -913,12 +942,12 @@ impl Coupled {
         body: &SimulatedAssembly,
         rows: &[Row],
         other: Option<(&SimulatedAssembly, &[Row])>,
+        mut reference: [f64; 3],
         drive: &Drive,
         basis: &[f64; 9],
         h: f64,
     ) -> ([f64; 3], [f64; 3]) {
         let local = transpose_mat(basis);
-        let mut reference = other.map_or_else(|| drive.frame.support_velocity(), |(b,_)| b.lin_vel);
         let mut speed = body.lin_vel;
         for _ in 0..8 {
             let (free, inv) = Self::servo_response(body, rows, speed, h);
@@ -975,6 +1004,8 @@ impl Coupled {
                 continue;
             };
             let basis = rows[index].basis;
+            let reference = rows[index].reference.map_or_else(
+                || drive.frame.support_velocity(), |j| bodies[j].lin_vel);
             let pair = rows[index].reaction.map(|j| {
                 let start = self.rows.partition_point(|r| r.body < j);
                 let end = self.rows.partition_point(|r| r.body <= j);
@@ -983,12 +1014,9 @@ impl Coupled {
             let (target, other_target) = if pair.is_some() || drive.dimensions < 3
                 || !matches!(drive.limit, Limit::Magnitude(f) if f.is_infinite()) {
                 let other = pair.as_ref().map(|(j,r)| (&bodies[*j], &self.rows[r.clone()]));
-                Self::balanced_speed(body, rows, other, drive, &basis, h)
+                Self::balanced_speed(body, rows, other, reference, drive, &basis, h)
             } else {
-                (add3(
-                    mul_mat_vec(&basis, drive.target),
-                    drive.frame.support_velocity(),
-                ), [0.; 3])
+                (add3(mul_mat_vec(&basis, drive.target), reference), [0.; 3])
             };
             let rows = &mut self.rows[range.clone()];
             let mut required = scale3(sub3(target, body.lin_vel), body.mass);
