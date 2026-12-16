@@ -326,6 +326,7 @@ struct NamedChildren {
     epoch: u64,
     /// (parent, name, first child of that name).
     found: HashTable<(Box<str>, Box<str>, Option<Box<str>>)>,
+    string_bytes: usize,
     // Keep expensive recursive hits and misses separate from direct names.
     recursive: std::collections::VecDeque<(Box<str>, DescendantQuery, Box<str>, Option<Box<str>>)>,
     order: (u64, usize),
@@ -337,7 +338,14 @@ pub(super) enum DescendantQuery { Name, IsA }
 impl NamedChildren {
     fn refresh(&mut self, epoch: u64) {
         if self.epoch != epoch {
-            self.found.clear();
+            // Don't keep a large table from a previous hierarchy alive
+            // for the rest of the session. Reuse small, common tables.
+            if self.found.capacity() > MAX_CACHED_CHILDREN {
+                self.found = HashTable::new();
+            } else {
+                self.found.clear();
+            }
+            self.string_bytes = 0;
             self.recursive.clear();
             self.epoch = epoch;
         }
@@ -346,6 +354,7 @@ impl NamedChildren {
 
 /// Remembered `child_named` answers; all are dropped when one more would not fit.
 const MAX_NAMED_CHILDREN: usize = 8192;
+const MAX_NAMED_STRING_BYTES: usize = 256 * 1024;
 
 /// Full child scans after which `children` builds a `ChildIndex`.
 const CHILD_INDEX_AFTER_SCANS: u32 = 4;
@@ -1892,6 +1901,10 @@ impl NodeMap {
         order: &[S],
     ) -> Option<String> {
         let epoch = self.header_epoch();
+        let lookup = || self.first_matching_child(parent, order, |entry| entry.matches_child_name(parent, name));
+        if parent.len() > MAX_CACHED_ID_BYTES || name.len() > MAX_CACHED_ID_BYTES {
+            return lookup();
+        }
         let hash = self.hashes.hash_one((parent, name));
         {
             let mut known = self.named_children.borrow_mut();
@@ -1902,11 +1915,16 @@ impl NodeMap {
                 return found.as_deref().map(str::to_owned);
             }
         }
-        let found = self.first_matching_child(parent, order, |entry| entry.matches_child_name(parent, name));
+        let found = lookup();
+        let id_bytes = found.as_ref().map_or(0, String::len);
+        if id_bytes > MAX_CACHED_ID_BYTES { return found; }
+        let bytes = parent.len() + name.len() + id_bytes;
         let mut known = self.named_children.borrow_mut();
-        if known.found.len() >= MAX_NAMED_CHILDREN {
+        if known.found.len() >= MAX_NAMED_CHILDREN || known.string_bytes + bytes > MAX_NAMED_STRING_BYTES {
             known.found.clear();
+            known.string_bytes = 0;
         }
+        known.string_bytes += bytes;
         let hashes = &self.hashes;
         known.found.insert_unique(
             hash,
@@ -2951,6 +2969,47 @@ mod tests {
             root.get_mut(&format!("absent-{i}"));
         }
         assert!(root.orphan_ids().is_empty());
+    }
+
+    #[test]
+    fn named_lookup_storage_stays_bounded_and_releases_burst_capacity() {
+        let mut nodes = NodeMap::default();
+        nodes.insert("a".into(), node("a", "root"));
+        let order = ["a"];
+        for i in 0..8192 {
+            let name = format!("{i:0200}");
+            assert!(nodes.child_named("root", &name, &order).is_none());
+        }
+        let bytes = |nodes: &NodeMap| {
+            let cache = nodes.named_children.borrow();
+            let strings = cache.found.iter().map(|(p,n,id)|
+                p.len() + n.len() + id.as_ref().map_or(0, |s| s.len())).sum::<usize>();
+            (strings, cache.found.capacity())
+        };
+        let (strings, capacity) = bytes(&nodes);
+        eprintln!("name cache: {strings} string bytes, {capacity} slots");
+        assert!(strings <= 256 * 1024);
+        nodes.get_mut("a").unwrap().name = "new".into();
+        assert_eq!(nodes.child_named("root", "new", &order).as_deref(), Some("a"));
+        assert_eq!(bytes(&nodes).0, 8);
+        assert!(bytes(&nodes).1 <= 256);
+    }
+
+    #[test]
+    fn oversized_names_and_ids_are_searchable_without_retaining_them() {
+        let mut nodes = NodeMap::default();
+        let long = "x".repeat(8192);
+        let order = ["a", "b", long.as_str()];
+        nodes.insert("a".into(), node("a", "root"));
+        nodes.get_mut("a").unwrap().name = long.as_str().into();
+        nodes.insert("b".into(), node("b", &long));
+        nodes.insert(long.clone(), node(&long, "root"));
+        nodes.get_mut(&long).unwrap().name = "large".into();
+        assert_eq!(nodes.child_named("root", &long, &order).as_deref(), Some("a"));
+        assert_eq!(nodes.child_named(&long, "b", &order).as_deref(), Some("b"));
+        assert_eq!(nodes.child_named("root", "large", &order).as_deref(), Some(long.as_str()));
+        assert!(nodes.child_named("missing", &long, &order).is_none());
+        assert!(nodes.named_children.borrow().found.is_empty());
     }
 
     #[test]
