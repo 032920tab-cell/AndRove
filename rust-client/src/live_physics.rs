@@ -1711,6 +1711,36 @@ struct WeldMemo {
     stamp: u32,
 }
 
+struct SeatBase {
+    pose: crate::character_contacts::Frame,
+    source: ReadOnlyNode,
+    origin: [f64; 3],
+}
+
+impl SeatBase {
+    fn rider_velocity(&self, view: &WorldView, position: [f64; 3]) -> [f64; 3] {
+        let node = &self.source;
+        let revision = |key: &str| node.metadata_u64("property_revisions", key).unwrap_or(0);
+        let pv = node.has_property("ReplicationPV")
+            .then(|| crate::owned_part_poses::velocities(view, node).ok()).flatten();
+        let component = |key: &str, decoded: Option<[f64; 3]>| {
+            if revision("ReplicationPV") >= revision(key) {
+                if let Some(value) = decoded { return value; }
+            }
+            received_vector(node.property(key)).or(decoded).unwrap_or([0.; 3])
+        };
+        let linear = component("AssemblyLinearVelocity", pv.map(|v| v.0));
+        let spin = component("AssemblyAngularVelocity", pv.map(|v| v.1));
+        let center = received_vector(node.property("AssemblyCenterOfMass")).unwrap_or(self.origin);
+        let result = std::array::from_fn(|i| {
+            let j = (i + 1) % 3;
+            let k = (i + 2) % 3;
+            linear[i] + spin[j] * (position[k] - center[k]) - spin[k] * (position[j] - center[j])
+        });
+        if result.iter().all(|v| v.is_finite() && v.abs() <= 1.0e6) { result } else { [0.; 3] }
+    }
+}
+
 struct SeatMount {
     seat: String,
     reported_roots: [Option<String>; 2],
@@ -1724,8 +1754,12 @@ impl ColliderMemo {
         mount_cache: &mut Option<SeatMount>,
         view: &WorldView,
         seat: &str,
-    ) -> Option<crate::character_contacts::Frame> {
-        let direct = |id: &str| weld_frame(read_node_frame(&view.read_only_node(id)?)?);
+    ) -> Option<SeatBase> {
+        let direct = |id: &str| {
+            let source = view.read_only_node(id)?;
+            let pose = weld_frame(read_node_frame(&source)?)?;
+            Some(SeatBase { pose, source, origin: pose.0 })
+        };
         let anchored = |id: &str| view.read_only_node(id)
             .is_some_and(|node| node.property_bool("Anchored") == Some(true));
         if anchored(seat) {
@@ -1808,8 +1842,9 @@ impl ColliderMemo {
             || (mount_cache.as_ref()?.reported_roots.iter().any(|id| id.as_deref() == Some(part))
                 && pose_revision(part) >= pose_revision(seat)))
         {
-            if let Some(base) = direct(part) {
-                return Some(frame_mul(base, relative));
+            if let Some(mut base) = direct(part) {
+                base.pose = frame_mul(base.pose, relative);
+                return Some(base);
             }
         }
         direct(seat)
@@ -3524,7 +3559,7 @@ impl LocalPrediction {
             class_parents, &mut self.seat_rig, |seat| ColliderMemo::seat_base(
                 &self.collider_memo.welds, &mut self.collider_memo.seat_mount, view, seat));
         match pose {
-            Some((position, rotation, seat, weld)) => {
+            Some((position, rotation, velocity, seat, weld)) => {
                 if self.seated_on.as_deref() != Some(seat.as_str()) {
                     *self.resets.entry("seated").or_default() += 1;
                     self.seated_on = Some(seat);
@@ -3533,13 +3568,13 @@ impl LocalPrediction {
                 simulator.apply_humanoid_state(13);
                 simulator.motion.set_state(humanoid_motion::SEATED);
                 simulator.state.center = position;
-                simulator.state.velocity = [0.0; 3];
+                simulator.state.velocity = velocity;
                 simulator.state.grounded = true;
                 simulator.rotation = rotation;
                 simulator.sync_motion_from_body();
                 frame.position = position;
                 frame.rotation = rotation;
-                frame.velocity = [0.0; 3];
+                frame.velocity = velocity;
                 frame.grounded = true;
                 // A MoveTo stays pending while seated: it times out after its
                 // 8 s (MoveToFinished(false)) unless the Humanoid gets up and
@@ -3631,7 +3666,7 @@ impl LocalPrediction {
             "humanoid_id":humanoid,
             "state":{"name":state_name,"value":state_val},
             "state_transitions":self.state_log.iter().map(|(sequence, state)| serde_json::json!([sequence, state])).collect::<Vec<_>>(),
-            "running_speed":frame.velocity[0].hypot(frame.velocity[2]),
+            "running_speed":if self.seated_on.is_some() { 0. } else { frame.velocity[0].hypot(frame.velocity[2]) },
             "move_input":crate::movement_math::horizontal_input(self.intent.direction),
             "move_sequence":self.cursor,
             "motion":{"root_id":root,"linear_velocity":frame.velocity},
@@ -3731,8 +3766,8 @@ fn seat_pose<'a>(
     released: Option<&str>,
     parents: &HashMap<String, String>,
     rig: &mut Option<Box<crate::character_contacts::CharacterPartsCache>>,
-    mut seat_base: impl FnMut(&str) -> Option<crate::character_contacts::Frame>,
-) -> Option<([f64; 3], [f64; 9], String, String)> {
+    mut seat_base: impl FnMut(&str) -> Option<SeatBase>,
+) -> Option<([f64; 3], [f64; 9], [f64; 3], String, String)> {
     use crate::character_contacts::{inverse, mul, parse_frame};
     for weld in welds {
         if view.class_name(weld) != Some("Weld")
@@ -3768,9 +3803,9 @@ fn seat_pose<'a>(
         let Some(seat_offset) = view.get_property(weld, seat_key).as_ref().and_then(parse_frame) else { continue };
         let Some(root_offset) = view.get_property(weld, root_key).as_ref().and_then(parse_frame) else { continue };
         let Some(base) = seat_base(&seat) else { continue };
-        let pose = mul(&mul(&base, &seat_offset), &inverse(&root_offset));
+        let pose = mul(&mul(&base.pose, &seat_offset), &inverse(&root_offset));
         let pose = limb.map_or(pose, |offset| mul(&pose, &inverse(&offset)));
-        return Some((pose.0, pose.1, seat, weld.to_owned()));
+        return Some((pose.0, pose.1, base.rider_velocity(view, pose.0), seat, weld.to_owned()));
     }
     None
 }
@@ -5839,6 +5874,31 @@ mod tests {
     }
 
     #[test]
+    fn seated_motion_uses_vehicle_point_velocity_without_reporting_running() {
+        let mut world = head_primary_world(7, true);
+        let parents = test_parents();
+        let mut p = LocalPrediction::default();
+        for (seq, fields, expected) in [
+            (6, serde_json::json!({"AssemblyLinearVelocity":{"$vector3":[5,1,2]},
+                "AssemblyAngularVelocity":{"$vector3":[0,0,2]},
+                "AssemblyCenterOfMass":{"$vector3":[9,1,10]}}), [1.,3.,2.]),
+            (7, serde_json::json!({"ReplicationPV":{"position":[10,1,10],"rotation_id":2,
+                "decoded_velocities":[[6,0,0],[0,1,0]]}}), [6.,0.,-1.]),
+            (8, serde_json::json!({"AssemblyLinearVelocity":{"$vector3":[0,0,0]}}), [0.,0.,-1.]),
+        ] {
+            world.apply_delta(&serde_json::json!({"version":1,"delta":true,"sequence":seq,"actions":[
+                {"kind":"set","sequence":seq,"id":"1:30","fields":fields}
+            ]})).unwrap();
+            let frame = p.advance(&world.view(), &parents, "1:2", 42, 7, true, &[], 1. + seq as f64 * 0.02)
+                .unwrap().unwrap();
+            assert_eq!(frame.velocity, expected);
+            let feedback = p.feedback().unwrap();
+            assert_eq!(feedback["motion"]["linear_velocity"], serde_json::json!(expected));
+            assert_eq!(feedback["running_speed"], 0.);
+        }
+    }
+
+    #[test]
     fn loose_vehicle_uses_only_a_connected_received_root_and_the_newest_pose() {
         for key in ["AssemblyRootPart", "PhysicsRepRootPart"] {
             let mut world = head_primary_world(7, true);
@@ -5853,7 +5913,8 @@ mod tests {
             let parents = test_parents();
             let mut p = LocalPrediction::default();
             for (seq, id, fields, expected) in [
-                (9, "1:40", serde_json::json!({"ReplicationPV":{"position":[25,1,10],"rotation_id":32}}), [25.,3.,8.]),
+                (9, "1:40", serde_json::json!({"ReplicationPV":{"position":[25,1,10],"rotation_id":32,
+                    "decoded_velocities":[[10,0,0],[0,2,0]]}}), [25.,3.,8.]),
                 (10, "1:30", serde_json::json!({"CFrame":{"position":[12,1,10],"rotation_id":2}}), [12.,3.,10.]),
                 (11, "1:40", serde_json::json!({"ReplicationPV":{"position":[30,1,10],"rotation_id":2}}), [32.,3.,10.]),
                 (12, "1:30", serde_json::json!({(key):{"$ref":"1:20"}}), [12.,3.,10.]),
@@ -5866,6 +5927,8 @@ mod tests {
                 let frame = p.advance(&world.view(), &parents, "1:2", 42, 7, true, &[], 1. + seq as f64 * 0.01)
                     .unwrap().unwrap();
                 assert_eq!(frame.position, expected, "{key} at {seq}");
+                if seq == 9 { assert_eq!(frame.velocity, [6., 0., 0.]); }
+                if seq == 10 { assert_eq!(frame.velocity, [0.; 3]); }
             }
             assert_eq!(p.collider_builds, 1);
         }

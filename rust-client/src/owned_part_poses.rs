@@ -421,7 +421,7 @@ fn compact_velocity(value: &Value) -> Option<[f64; 3]> {
     Some(q.map(|v| v as f64 * 2_f64.powi(exponent) / 2047.))
 }
 
-fn velocities(
+pub(crate) fn velocities(
     view: &WorldView,
     node: &rove_client_core::world::ReadOnlyNode,
 ) -> Result<([f64; 3], [f64; 3], &'static str), &'static str> {
