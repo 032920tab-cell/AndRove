@@ -145,84 +145,6 @@ pub(super) fn json_identity_rotation() -> Json {
             .collect(),
     )
 }
-/// Decode all 24 orthogonal wire `rotation_id` selectors (`1..=36`, where `2` is identity),
-/// matching `client-core/src/replication.rs` (`attribute_cframe_matrix`) and `rpc.rs`.
-pub(super) fn wire_selector_matrix(selector: u64) -> Option<[f64; 9]> {
-    if !(1..=36).contains(&selector) {
-        return None;
-    }
-    let code = (selector - 1) as usize;
-    const AXES: [[f64; 3]; 6] = [
-        [1.0, 0.0, 0.0],
-        [0.0, 1.0, 0.0],
-        [0.0, 0.0, 1.0],
-        [-1.0, 0.0, 0.0],
-        [0.0, -1.0, 0.0],
-        [0.0, 0.0, -1.0],
-    ];
-    let first = AXES[code / 6];
-    let second = AXES[code % 6];
-    let dot = first[0] * second[0] + first[1] * second[1] + first[2] * second[2];
-    if dot != 0.0 {
-        return None;
-    }
-    let cross = [
-        first[1] * second[2] - first[2] * second[1],
-        first[2] * second[0] - first[0] * second[2],
-        first[0] * second[1] - first[1] * second[0],
-    ];
-    Some([
-        first[0], second[0], cross[0],
-        first[1], second[1], cross[1],
-        first[2], second[2], cross[2],
-    ])
-}
-
-fn unpack_wire_quaternion(hex: &str) -> Option<[f64; 9]> {
-    if hex.len() != 12 {
-        return None;
-    }
-    let mut bytes = [0u8; 6];
-    for (i, slot) in bytes.iter_mut().enumerate() {
-        *slot = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).ok()?;
-    }
-    let first = u16::from_le_bytes([bytes[0], bytes[1]]) as u32;
-    let second = u32::from_le_bytes([bytes[2], bytes[3], bytes[4], bytes[5]]);
-    let omitted = (second >> 30) as usize;
-    let packed = [first & 0x7fff, (second >> 15) & 0x7fff, second & 0x7fff];
-    let indices = [[1usize, 2, 3], [0, 2, 3], [0, 1, 3], [0, 1, 2]][omitted];
-    let mut q = [0.0_f64; 4];
-    for (idx, raw) in indices.into_iter().zip(packed) {
-        let signed = if raw & 0x4000 != 0 {
-            (raw as i32) - 0x8000
-        } else {
-            raw as i32
-        };
-        q[idx] = (signed as f64 / 16383.0) * std::f64::consts::FRAC_1_SQRT_2;
-    }
-    let rem = (1.0 - (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3])).max(0.0);
-    q[omitted] = rem.sqrt();
-    let norm = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]).sqrt();
-    if !norm.is_finite() || norm <= 0.0 {
-        return None;
-    }
-    for c in &mut q {
-        *c /= norm;
-    }
-    let [x, y, z, w] = q;
-    Some([
-        1.0 - 2.0 * (y * y + z * z),
-        2.0 * (x * y - z * w),
-        2.0 * (x * z + y * w),
-        2.0 * (x * y + z * w),
-        1.0 - 2.0 * (x * x + z * z),
-        2.0 * (y * z - x * w),
-        2.0 * (x * z - y * w),
-        2.0 * (y * z + x * w),
-        1.0 - 2.0 * (x * x + y * y),
-    ])
-}
-
 /// Validate a right-handed rotation matrix (tolerating up to `2e-3` `f32` drift from
 /// `CFrame.lookAt` / `CFrame.Angles` chains) and Gram-Schmidt re-orthonormalize to `f64`
 /// precision whenever drift exceeds `1e-12`.
@@ -318,13 +240,9 @@ pub(super) fn orthonormalize_rotation(r: [f64; 9]) -> Option<[f64; 9]> {
     ])
 }
 
-fn cframe_from_json_inner(value: &Json, lenient_shorthand: bool) -> mlua::Result<CFrameValue> {
-    let raw = value
-        .get("$cframe")
-        .unwrap_or(value);
-    if !raw.is_object() {
-        return Err(err("CFrame is unavailable in snapshot"));
-    }
+pub(super) fn cframe_from_json(value: &Json) -> mlua::Result<CFrameValue> {
+    let raw = value.get("$cframe").and_then(Json::as_object)
+        .ok_or_else(|| err("CFrame is unavailable in snapshot"))?;
     let p = raw
         .get("position")
         .and_then(Json::as_array)
@@ -344,31 +262,10 @@ fn cframe_from_json_inner(value: &Json, lenient_shorthand: bool) -> mlua::Result
     let r = match raw.get("rotation").and_then(Json::as_array) {
         Some(r) => r,
         None => {
-            let id = raw
-                .get("rotation_id")
-                .and_then(Json::as_u64)
-                .ok_or_else(|| err("CFrame rotation is unavailable in snapshot"))?;
-            if id == 2 {
-                return Ok(CFrameValue::new(
-                    position,
-                    [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
-                ));
-            }
-            let has_wire_marker = raw.get("packed_rotation").is_some();
-            if !lenient_shorthand && !has_wire_marker {
-                return Err(err("CFrame rotated shorthand is unsupported"));
-            }
-            if id == 0 {
-                let packed = raw
-                    .get("packed_rotation")
-                    .and_then(Json::as_str)
-                    .ok_or_else(|| err("CFrame packed_rotation is unavailable"))?;
-                let rotation = unpack_wire_quaternion(packed)
-                    .ok_or_else(|| err("CFrame packed_rotation is invalid"))?;
-                return Ok(CFrameValue::new(position, rotation));
-            }
-            let rotation = wire_selector_matrix(id)
-                .ok_or_else(|| err("CFrame rotated shorthand is unsupported"))?;
+            // Match the CFrame userdata reader, including optional CFrames
+            // that put a selector or packed quaternion under "rotation".
+            let rotation = super::cframe::wire_rotation(raw)
+                .ok_or_else(|| err("CFrame rotation is unavailable or invalid in snapshot"))?;
             return Ok(CFrameValue::new(position, rotation));
         }
     };
@@ -387,19 +284,7 @@ fn cframe_from_json_inner(value: &Json, lenient_shorthand: bool) -> mlua::Result
     Ok(CFrameValue::new(position, rotation))
 }
 
-pub(super) fn cframe_from_json(value: &Json) -> mlua::Result<CFrameValue> {
-    if value.get("$cframe").is_none() {
-        return Err(err("CFrame is unavailable in snapshot"));
-    }
-    cframe_from_json_inner(value, false)
-}
-
-pub(super) fn cframe_from_json_lenient(value: &Json) -> mlua::Result<CFrameValue> {
-    if value.get("$cframe").is_none() {
-        return Err(err("CFrame is unavailable in snapshot"));
-    }
-    cframe_from_json_inner(value, true)
-}
+pub(super) use cframe_from_json as cframe_from_json_lenient;
 fn cframe_arg(value: &Value) -> mlua::Result<CFrameValue> {
     match value {
         Value::UserData(data) => super::cframe::userdata_value(data),

@@ -117,6 +117,36 @@ pub(crate) fn position_from_frame(cf: &Json) -> [f64; 3] {
         _ => [0., 0., 0.],
     }
 }
+#[test]
+fn compact_rotations_match_explicit_part_aliases() {
+    let mut valid = 0;
+    for id in 1..=36 {
+        let matrix = crate::rust_host::cframe::axis_aligned_rotation(id);
+        for compact in [
+            json!({"$cframe":{"position":[1,2,3],"rotation_id":id}}),
+            json!({"$cframe":{"position":[1,2,3],"rotation":id}}),
+        ] {
+            for key in ["Orientation", "Rotation"] {
+                if let Some(rotation) = matrix {
+                    let full = json!({"$cframe":{"position":[1,2,3],"rotation":rotation}});
+                    assert_eq!(from_frame(&compact, key).unwrap(), from_frame(&full, key).unwrap());
+                } else {
+                    assert!(from_frame(&compact, key).is_err());
+                }
+            }
+        }
+        valid += usize::from(matrix.is_some());
+    }
+    assert_eq!(valid, 24);
+    let packed = json!({"$cframe":{"position":[1,2,3],"rotation":"0000000000c0"}});
+    let identity = json!({"$cframe":{"position":[1,2,3],"rotation_id":2}});
+    assert_eq!(from_frame(&packed, "Orientation").unwrap(), from_frame(&identity, "Orientation").unwrap());
+    for invalid in [json!(99), json!("invalid"), json!(null), json!([1,2])] {
+        let frame = json!({"$cframe":{"position":[1,2,3],"rotation":invalid}});
+        assert!(from_frame(&frame, "Rotation").is_err());
+    }
+}
+
 /// Use the same projection for reads and per-action notifications.
 pub(crate) fn from_frame(cf: &Json, key: &str) -> mlua::Result<Json> {
     if key == "Position" {
