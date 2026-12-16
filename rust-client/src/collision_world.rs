@@ -107,6 +107,9 @@ impl Collider {
     }
 
     pub(crate) fn sphere_impact(&self, start: Vec3, dir: Vec3, radius: f64, limit: f64) -> Option<(f64, Vec3)> {
+        if self.kind == ShapeKind::Block && radius > 0. {
+            return self.box_impact(start, dir, radius, limit);
+        }
         if self.kind == ShapeKind::Ball {
             return self.ball_impact(start, 0., dir, radius, limit).map(|(t, n, _)| (t, n));
         }
@@ -139,6 +142,49 @@ impl Collider {
             // Convex shapes cannot be hit before the supporting plane.
             t += gap / approach;
             if t > limit { break; }
+        }
+        None
+    }
+
+    // Between crossings of the six box planes, the nearest feature
+    // stays fixed. Only coordinates outside its slabs contribute to
+    // distance, so each interval has one line, circle or sphere test.
+    fn box_impact(&self, start: Vec3, dir: Vec3, radius: f64, limit: f64) -> Option<(f64, Vec3)> {
+        let p = self.to_local(start);
+        let d = self.dir_to_local(dir);
+        let mut cuts = [0.; 7];
+        let mut count = 0;
+        for i in 0..3 {
+            if d[i] == 0. {
+                if p[i].abs() >= self.half[i] + radius { return None; }
+                continue;
+            }
+            for plane in [-self.half[i], self.half[i]] {
+                let t = (plane - p[i]) / d[i];
+                if t > 0. && t < limit {
+                    cuts[count] = t;
+                    count += 1;
+                }
+            }
+        }
+        cuts[..count].sort_unstable_by(f64::total_cmp);
+        cuts[count] = limit;
+        let mut lo = 0.;
+        for &hi in &cuts[..=count] {
+            let mid = lo + (hi - lo) * 0.5;
+            let mut offset = [0.; 3];
+            let mut velocity = [0.; 3];
+            for i in 0..3 {
+                let x = p[i] + mid * d[i];
+                if x.abs() > self.half[i] {
+                    offset[i] = p[i] + lo * d[i] - self.half[i].copysign(x);
+                    velocity[i] = d[i];
+                }
+            }
+            if let Some((dt, n)) = Self::round_entry(offset, velocity, radius, hi - lo) {
+                return Some((lo + dt, self.dir_to_world(n)));
+            }
+            lo = hi;
         }
         None
     }
@@ -737,7 +783,13 @@ impl Collider {
                     // Inside: the nearest face (redundant planes are never nearer).
                     (planes[max_plane].0, radius - max_sep)
                 } else {
-                    let q = closest_point_polytope(planes, p)?;
+                    // The closest point on a box separates by coordinate.
+                    // Avoid enumerating plane pairs and triples per probe.
+                    let q = if self.kind == ShapeKind::Block {
+                        std::array::from_fn(|i| p[i].clamp(-self.half[i], self.half[i]))
+                    } else {
+                        closest_point_polytope(planes, p)?
+                    };
                     let d = sub(p, q);
                     let l = length(d);
                     if l >= radius {
@@ -803,7 +855,7 @@ fn closest_point_polytope(planes: &[(Vec3, f64)], p: Vec3) -> Option<Vec3> {
                     [di * nj[0] - dj * ni[0], di * nj[1] - dj * ni[1], di * nj[2] - dj * ni[2]],
                     dir,
                 ),
-                -1.0 / dd,
+                1.0 / dd,
             );
             let t = dot(sub(p, x0), dir) / dd;
             consider([x0[0] + dir[0] * t, x0[1] + dir[1] * t, x0[2] + dir[2] * t]);
@@ -1758,6 +1810,72 @@ mod tests {
         }
         assert_eq!(ball.capsule_impact([-1., -1., 0.], 2., right, 0.75, 10.), None);
         assert_eq!(ball.capsule_impact([1.75, -1., 0.], 2., right, 0.75, 10.), None);
+    }
+
+    #[test]
+    fn edge_projection_does_not_require_an_opposite_plane() {
+        let planes = [([1., 0., 0.], 2.), ([0., 1., 0.], 1.)];
+        assert_eq!(closest_point_polytope(&planes, [3., 4., -5.]), Some([2., 1., -5.]));
+    }
+
+    #[test]
+    fn sloped_edges_project_to_the_near_side_of_the_wedge() {
+        for (kind, edge, outward) in [
+            (ShapeKind::Wedge, [1., 0., 0.], [1., 1., -1.]),
+            (ShapeKind::Wedge, [-1., 0., 0.], [-1., 1., -1.]),
+            (ShapeKind::CornerWedge, [0., 0., 0.], [-1., 2., 1.]),
+            (ShapeKind::CornerWedge, [1., 0., 0.], [1., 1., 1.]),
+        ] {
+            let c = Collider::new(kind, [0.; 3], I, [2.; 3], false).unwrap();
+            let n = normalize(outward);
+            let point = |d: f64| std::array::from_fn(|i| edge[i] + d * n[i]);
+            let (normal, depth) = c.sphere_contact(point(0.25), 0.5).unwrap();
+            assert!(length(sub(n, normal)) < 1e-9 && (depth - 0.25).abs() < 1e-9);
+            let (time, normal) = c.sphere_impact(point(3.), scale(n, -1.), 0.5, 3.).unwrap();
+            assert!((time - 2.5).abs() < 1e-9 && length(sub(n, normal)) < 1e-9);
+        }
+    }
+
+    #[test]
+    fn box_sweeps_follow_known_face_edge_and_corner_contacts() {
+        let rot = [0.8, -0.36, -0.48, 0., 0.8, -0.6, 0.6, 0.48, 0.64];
+        let c = Collider::new(ShapeKind::Block, [2., 3., -4.], rot, [2., 4., 6.], false).unwrap();
+        for index in 0..27 {
+            let feature: Vec3 = std::array::from_fn(|i| ((index / 3i32.pow(i as u32)) % 3 - 1) as f64);
+            if feature == [0.; 3] { continue; }
+            let n = c.dir_to_world(normalize(feature));
+            let offset = c.dir_to_world(std::array::from_fn(|i| feature[i] * c.half[i]));
+            let probe = std::array::from_fn(|i| c.center[i] + offset[i] + n[i] * 0.5);
+            let (normal, depth) = c.sphere_contact(probe, 0.75).unwrap();
+            assert!((depth - 0.25).abs() < 1e-9 && length(sub(normal, n)) < 1e-9);
+            for step in -10..=10 {
+                let tangent = scale(normalize(cross(n, [1., 2., 3.])), step as f64);
+                let d = normalize(sub(tangent, n));
+                let start = std::array::from_fn(|i| c.center[i] + offset[i] + n[i] * 0.75 - d[i] * 20.);
+                assert!(c.sphere_impact(start, d, 0.75, 19.9999).is_none());
+                let (t, normal) = c.sphere_impact(start, d, 0.75, 20.0001).unwrap();
+                assert!((t - 20.).abs() < 1e-9 && length(sub(normal, n)) < 1e-9);
+            }
+        }
+    }
+
+    #[test]
+    fn box_casts_do_not_catch_parallel_motion_on_a_rounded_edge() {
+        for rotation in [I, [0.8, 0., -0.6, 0., 1., 0., 0.6, 0., 0.8]] {
+            let c = Collider::new(ShapeKind::Block, [0.; 3], rotation, [4., 6., 2.], false).unwrap();
+            let cast = |y, z, limit| c.sphere_impact(c.dir_to_world([-8., y, z]),
+                c.dir_to_world([1., 0., 0.]), 0.75, limit);
+            assert!(cast(0., 1.75000001, 10.).is_none());
+            assert!(cast(0., 1.75, 10.).is_none());
+            assert!(cast(3.45, 1.6, 10.).is_none());
+            let (t, n) = cast(0., 1.74999999, 10.).unwrap();
+            assert!((t - 5.9998775255).abs() < 1e-8);
+            assert!(dot(n, c.dir_to_world([0., 0., 1.])) > 0.99999);
+            assert!(cast(3.25, 1.5, 5.49).is_none());
+            let (t, n) = cast(3.25, 1.5, 5.51).unwrap();
+            assert!((t - 5.5).abs() < 1e-10);
+            assert!(length(sub(n, c.dir_to_world([-2./3., 1./3., 2./3.]))) < 1e-10);
+        }
     }
 
     #[test]
