@@ -115,6 +115,45 @@ fn python_submitted_model_preserves_authored_pose_and_exact_begin_end_records() 
 }
 
 #[test]
+fn owned_touch_groups_follow_matrix_edits_in_both_motion_models() {
+    for submitted in [false, true] {
+        let mut store = contact_world();
+        store.apply_delta(&json!({"version":1,"delta":true,"sequence":17,"actions":[
+            {"kind":"set","sequence":15,"id":"workspace","fields":{"Gravity":0.,
+                "TouchesUseCollisionGroups":true,"CollisionGroups":"Default^0^-1\\Crates^1^-1\\Sensor^2^-1"}},
+            {"kind":"set","sequence":16,"id":"1:7","fields":{"CollisionGroupId":1}},
+            {"kind":"set","sequence":17,"id":"1:8","fields":{"CanCollide":false,"CollisionGroup":"Sensor"}}
+        ]})).unwrap();
+        let mut model = OwnedPartPoses {python_submitted_model:submitted,..Default::default()};
+        model.observe(&[contact_intent()]);
+        let first = model.advance(&store.view(), &parents(), 9, true, 1.);
+        let began = if submitted { first } else {
+            assert!(first.contacts.is_empty());
+            model.advance(&store.view(), &parents(), 9, true, 1.02)
+        };
+        assert_eq!(began.contacts.len(), 1, "submitted={submitted}");
+        for (seq, fields, active) in [
+            (18,json!({"CollisionGroups":"Default^0^-1\\Crates^1^-1\\Sensor^2^-3"}),false),
+            (19,json!({"TouchesUseCollisionGroups":false}),true),
+            (20,json!({"TouchesUseCollisionGroups":true}),false),
+        ] {
+            let delta = json!({"version":1,"delta":true,"sequence":seq,"actions":[
+                {"kind":"set","sequence":seq,"id":"workspace","fields":fields}
+            ]});
+            store.apply_delta(&delta).unwrap();
+            model.observe_replication(&SessionRecord {
+                packet_kind:131,world_sequence:seq,world_delta:delta.into(),events:vec![],
+                pings:vec![],tags:vec![],regions:vec![],metadata:vec![],property_changes:vec![],
+            });
+            if submitted { model.observe(&[contact_intent()]); }
+            let frame = model.advance(&store.view(), &parents(), 9, true, 1. + (seq-17) as f64 * 0.15);
+            assert_eq!(frame.contacts.len(),1,"submitted={submitted}, seq={seq}");
+            assert_eq!(model.report()["local_dynamics"]["active_contacts"], usize::from(active));
+        }
+    }
+}
+
+#[test]
 fn owned_part_contacts_require_a_physical_step_and_preserve_the_received_world() {
     let store = contact_world();
     let before = store.to_snapshot();

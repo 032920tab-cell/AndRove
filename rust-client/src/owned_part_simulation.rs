@@ -146,8 +146,7 @@ impl Simulation {
             updated.retain(|(a,_),_|a!=&id);
             let Some(root)=scene::workspace(view,&id) else {continue;};
             let Some(shape)=scene::touch_shape(view,&id) else {continue;};
-            if scene::field(view,&id,"CanTouch")!=Some(json!(true))
-                || scene::field(view,&root,"TouchesUseCollisionGroups")!=Some(json!(false)) {continue;}
+            let Some(filter) = self.scene.touch_filter(view, &root, &id) else { continue };
             let Some(size)=scene::size(view,&id) else {continue;};
             let query=PosedPrimitive{position:frame.position,rotation:frame.rotation,size,shape};
             let Some(generation)=view.read_only_node(&id).and_then(|n|n.created_sequence()) else {continue;};
@@ -157,7 +156,8 @@ impl Simulation {
                 let Some(other)=parse_guid(&target.id) else {continue;};
                 let Some(target_generation)=view.read_only_node(&target.id).and_then(|n|n.created_sequence()) else {continue;};
                 let pair=(id.clone(),target.id.clone());
-                let overlap=target.overlaps(&query);
+                let Some(allowed) = filter.allows(target) else { continue };
+                let overlap = allowed && target.overlaps(&query);
                 if overlap {updated.insert(pair.clone(),(generation,target_generation));}
                 if overlap!=self.active.contains_key(&pair) {
                     transitions.push((((frame.id>>32)as u32,frame.id as u32),other,overlap));
@@ -644,10 +644,10 @@ impl Simulation {
                         "workspace_touch_groups":scene::field(view,&root,"TouchesUseCollisionGroups"),
                         "listeners":self.scene.listeners.len(),
                         "supported_listeners":self.scene.listeners.iter().filter(|v|v.supported && v.bounds.is_some()).count()});
-                    if scene::field(view, &id, "CanTouch") == Some(json!(true))
-                        && scene::field(view, &root, "TouchesUseCollisionGroups")
-                            == Some(json!(false))
-                    {
+                    // Re-establish only contacts backed by current listener
+                    // and group data. Unknown policy is not a separation.
+                    transitioned.retain(|(source, _), _| source != &id);
+                    if let Some(filter) = self.scene.touch_filter(view, &root, &id) {
                         let query = PosedPrimitive {
                             position: body.frame.position,
                             rotation: body.frame.rotation,
@@ -668,7 +668,8 @@ impl Simulation {
                                 continue;
                             };
                             let pair = (id.clone(), target.id.clone());
-                            let overlaps = target.overlaps(&query);
+                            let Some(allowed) = filter.allows(target) else { continue };
+                            let overlaps = allowed && target.overlaps(&query);
                             if overlaps {
                                 transitioned.insert(
                                     pair.clone(),
@@ -677,13 +678,11 @@ impl Simulation {
                                         generation,
                                     ),
                                 );
-                            } else {
-                                transitioned.remove(&pair);
                             }
                             // A supported physical phase can begin and end a contact
                             // within one interval, including depenetration followed
                             // by separation. A teleport alone never reaches here.
-                            let started_inside = target.overlaps(&PosedPrimitive {
+                            let started_inside = allowed && target.overlaps(&PosedPrimitive {
                                 position: step_start.position,
                                 rotation: step_start.rotation,
                                 ..query

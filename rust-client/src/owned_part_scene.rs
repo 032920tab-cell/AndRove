@@ -634,7 +634,31 @@ pub(crate) struct Scene {
     pair_rules: HashSet<Arc<str>>,
     exclusions: HashMap<Arc<str>, HashSet<Arc<str>>>,
 }
+pub(crate) enum TouchFilter {
+    All,
+    Mask(u32),
+}
+
+impl TouchFilter {
+    pub(crate) fn allows(&self, target: &Item) -> Option<bool> {
+        match self {
+            Self::All => Some(true),
+            Self::Mask(mask) => Some(mask & (1 << target.group?) != 0),
+        }
+    }
+}
+
 impl Scene {
+    pub(crate) fn touch_filter(&self, view: &WorldView, root: &str, id: &str) -> Option<TouchFilter> {
+        if !field(view, id, "CanTouch")?.as_bool()? { return None; }
+        if !field(view, root, "TouchesUseCollisionGroups")?.as_bool()? {
+            return Some(TouchFilter::All);
+        }
+        let table = self.groups.get(root)?;
+        let group = table.body_id(view, &view.read_only_node(id)?)?;
+        Some(TouchFilter::Mask(table.allowed(group)))
+    }
+
     pub fn is_pair_rule(&self, id: &str) -> bool {
         self.pair_rules.contains(id)
     }
