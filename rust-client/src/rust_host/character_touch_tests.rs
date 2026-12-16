@@ -250,6 +250,39 @@ fn oriented_boxes_separate_on_a_diagonal_gap_their_bounds_miss() {
 }
 
 #[test]
+fn moving_union_gap_and_round_sensor_corners_do_not_fire_touches() {
+    let mut house=part("house","House","ws",false,[69.13855743408203,25.416210174560547,58.92287063598633],
+        [69.1,9.7,-15.5]);
+    house["class_name"]=json!("UnionOperation");
+    house["server_owned"]=json!(true);
+    house["properties"]["PhysicalConfigData"]=json!({"$bytes_hex":crate::physical_config::tests::HOUSE_HITBOX});
+    let mut ball=part("ball","Ball","ws",true,[2.;3],[1.8,3.,1.3]);
+    ball["properties"]["Shape"]=json!(0);
+    let (lua,ctx,sched)=setup_with(true,vec![house,ball,
+        part("probe","Probe","ws",true,[2.,2.,1.],[100.,0.,0.])]);
+    note_owned_mover(&lua,"house");
+    lua.load(r#"
+        hits, ends = 0, 0
+        for _,sensor in {workspace.Probe, workspace.Ball} do
+            sensor.Touched:Connect(function(other)
+                if other == workspace.House or other.Name == "HumanoidRootPart" then hits += 1 end
+            end)
+            sensor.TouchEnded:Connect(function(other)
+                if other == workspace.House or other.Name == "HumanoidRootPart" then ends += 1 end
+            end)
+        end
+    "#).exec().unwrap();
+    pump(&lua,&ctx,&sched,2);
+    assert_eq!(eval::<usize>(&lua,"return hits"),0);
+    lua.load("workspace.Probe.CFrame=CFrame.new(94.1,0.7,-11.5); workspace.Ball.CFrame=CFrame.new(1.6,3,1.1)").exec().unwrap();
+    pump(&lua,&ctx,&sched,2);
+    assert_eq!(eval::<usize>(&lua,"return hits"),2);
+    lua.load("workspace.Probe.CFrame=CFrame.new(100,0,0); workspace.Ball.CFrame=CFrame.new(1.8,3,1.3)").exec().unwrap();
+    pump(&lua,&ctx,&sched,2);
+    assert_eq!(eval::<usize>(&lua,"return ends"),2);
+}
+
+#[test]
 fn a_union_touches_the_character_with_its_replicated_hulls() {
     // weird strict dad's house hitbox: standing in the garage (inside the
     // union's box, outside its hulls) is no touch; inside the house is.

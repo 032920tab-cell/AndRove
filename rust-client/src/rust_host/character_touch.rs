@@ -10,7 +10,8 @@
 //! and waits for its Touched connection to run.
 //!
 //! Only parts with a local Touched or TouchEnded connection are tested, against
-//! each part of the character (oriented boxes of Size), once a frame.
+//! each part of the character once a frame. Oriented boxes cull distant
+//! pairs before either side needs its detailed collision geometry.
 //!
 //! The same holds for a received unanchored part this client owns (simulates)
 //! that a script moves by CFrame: the client finds the contact and fires
@@ -20,7 +21,7 @@
 //! moved this way are remembered (`note_owned_mover`) and tested like
 //! character parts while they stay live, unanchored BaseParts.
 
-use super::super::{signals, world};
+use super::super::{geometry::{self, FixedGeometry, PosedPrimitive}, signals, world};
 use super::local_physics;
 use mlua::{Lua, MultiValue};
 use std::collections::BTreeSet;
@@ -111,58 +112,43 @@ impl Box3 {
     }
 }
 
-/// A MeshPart or union touches with the hulls in its PhysicalConfigData when
-/// they decode (as the touches the server gets, `owned_part_scene`), else its
-/// box. `hulls` caches the listener's hulls in world space across its parts.
-fn within_hulls(
-    ctx: &world::WorldRef,
-    listener: &str,
-    shape: &Box3,
-    part: &Box3,
-    hulls: &mut Option<Option<Vec<Vec<[f64; 3]>>>>,
-) -> bool {
-    let world_hulls = hulls.get_or_insert_with(|| {
-        if !world::is_a(ctx, listener, "TriangleMeshPart") {
-            return None;
+// Cache only for this step: scripts can change the pose, size or fidelity
+// between frames. Keep the common block path allocation-free.
+enum ContactShape {
+    Block,
+    Primitive(i64),
+    Mesh(Box<FixedGeometry>),
+}
+
+impl ContactShape {
+    fn load(ctx: &world::WorldRef, id: &str) -> Self {
+        if let Ok(Some(mesh)) = FixedGeometry::query_mesh(ctx, id, &mut 0) {
+            return Self::Mesh(Box::new(mesh));
         }
-        let data = world::get_property(ctx, listener, "PhysicalConfigData").ok()?;
-        let mode = crate::rust_host::geometry::FixedGeometry::fidelity(ctx, listener);
-        let decoded = crate::physical_config::collision_hulls(&data, mode)?;
-        let size = shape.half.map(|h| h * 2.);
-        Some(
-            decoded
-                .scaled_to(size)
-                .into_iter()
-                .map(|hull| {
-                    hull.into_iter()
-                        .map(|p| {
-                            std::array::from_fn(|i| {
-                                shape.center[i]
-                                    + shape.axes[0][i] * p[0]
-                                    + shape.axes[1][i] * p[1]
-                                    + shape.axes[2][i] * p[2]
-                            })
-                        })
-                        .collect()
-                })
-                .collect(),
-        )
-    });
-    let Some(world_hulls) = world_hulls else { return true };
-    let rotation = [
-        part.axes[0][0], part.axes[1][0], part.axes[2][0],
-        part.axes[0][1], part.axes[1][1], part.axes[2][1],
-        part.axes[0][2], part.axes[1][2], part.axes[2][2],
-    ];
-    let posed = crate::rust_host::geometry::PosedPrimitive {
-        position: part.center,
-        rotation,
-        size: part.half.map(|h| h * 2.),
-        shape: 1,
-    };
-    world_hulls
-        .iter()
-        .any(|hull| crate::rust_host::geometry::hull_overlaps_primitive(hull, &posed) == Some(true))
+        match geometry::simulation_shape(&ctx.borrow(), id) {
+            1 => Self::Block,
+            kind => Self::Primitive(i64::from(kind)),
+        }
+    }
+
+    fn posed(&self, bounds: &Box3) -> PosedPrimitive {
+        PosedPrimitive {
+            position: bounds.center,
+            rotation: std::array::from_fn(|i| bounds.axes[i % 3][i / 3]),
+            size: bounds.half.map(|h| h * 2.),
+            shape: match self { Self::Primitive(kind) => *kind, _ => 1 },
+        }
+    }
+
+    fn touches(&self, a: &Box3, other: &Self, b: &Box3) -> bool {
+        match (self, other) {
+            (Self::Block, Self::Block) => Some(true), // already passed the oriented box test
+            (Self::Mesh(x), Self::Mesh(y)) => x.mesh_within(y, CONTACT_MARGIN, &mut 0),
+            (Self::Mesh(x), _) => x.within_motion(&other.posed(b), CONTACT_MARGIN, &mut 0),
+            (_, Self::Mesh(y)) => y.within_motion(&self.posed(a), CONTACT_MARGIN, &mut 0),
+            _ => FixedGeometry::primitives_within(&self.posed(a), &other.posed(b), CONTACT_MARGIN),
+        }.unwrap_or(false)
+    }
 }
 
 fn can_touch(ctx: &world::WorldRef, id: &str) -> bool {
@@ -254,24 +240,24 @@ pub(super) fn step(lua: &Lua, ctx: &world::WorldRef) -> mlua::Result<()> {
     let Some(workspace) = workspace else {
         return Ok(());
     };
-    let mut parts: Vec<(String, Box3)> = character
+    let mut parts: Vec<(String, Box3, Option<ContactShape>)> = character
         .as_deref()
         .map(|character| world::descendants(ctx, character))
         .unwrap_or_default()
         .into_iter()
         .filter(|id| can_touch(ctx, id))
-        .filter_map(|id| Box3::of(ctx, &id).map(|shape| (id, shape)))
+        .filter_map(|id| Box3::of(ctx, &id).map(|shape| (id, shape, None)))
         .collect();
     for id in owned_movers(lua, ctx, &workspace, character.as_deref()) {
         if let Some(shape) = Box3::of(ctx, &id) {
-            parts.push((id, shape));
+            parts.push((id, shape, None));
         }
     }
     let mut current = BTreeSet::new();
     if !parts.is_empty() {
         let mut min = [f64::INFINITY; 3];
         let mut max = [f64::NEG_INFINITY; 3];
-        for (_, shape) in &parts {
+        for (_, shape, _) in &parts {
             for i in 0..3 {
                 min[i] = min[i].min(shape.center[i] - shape.extents[i]);
                 max[i] = max[i].max(shape.center[i] + shape.extents[i]);
@@ -281,7 +267,7 @@ pub(super) fn step(lua: &Lua, ctx: &world::WorldRef) -> mlua::Result<()> {
         for listener in listeners.into_iter().take(MAX_LISTENERS) {
             // A character part listening is not tested against the
             // character; a listening owned mover is still touched by others.
-            let is_character_part = parts.iter().any(|(id, _)| id == listener)
+            let is_character_part = parts.iter().any(|(id, _, _)| id == listener)
                 && !lua.app_data_ref::<OwnedMovers>().is_some_and(|m| m.0.iter().any(|id| id == listener));
             if is_character_part
                 || !ctx.borrow().nodes.is_live(listener)
@@ -294,15 +280,18 @@ pub(super) fn step(lua: &Lua, ctx: &world::WorldRef) -> mlua::Result<()> {
             if !shape.bounds_overlap(min, max) {
                 continue;
             }
-            let mut hulls = None;
-            for (part, part_shape) in &parts {
+            let mut detail = None;
+            for (id, part_shape, cached) in &mut parts {
+                let part = &*id;
                 if part == listener {
                     continue;
                 }
                 if current.len() < MAX_PAIRS
                     && shape.overlaps(part_shape)
-                    && within_hulls(ctx, listener, &shape, part_shape, &mut hulls)
                 {
+                    let source = cached.get_or_insert_with(|| ContactShape::load(ctx, part));
+                    let target = detail.get_or_insert_with(|| ContactShape::load(ctx, listener));
+                    if !target.touches(&shape, source, part_shape) { continue; }
                     // Either order names the same contact (two listening
                     // movers find it twice); fire_pair fires both sides.
                     let pair = if *listener <= *part { (listener.clone(), part.clone()) } else { (part.clone(), listener.clone()) };

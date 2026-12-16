@@ -892,8 +892,8 @@ impl std::fmt::Debug for FixedGeometry {
     }
 }
 impl FixedGeometry {
-    pub(in crate::rust_host) fn fidelity(ctx:&WorldRef,id:&str)->Option<i64> {
-        Body::fidelity(ctx,id)
+    pub(in crate::rust_host) fn primitives_within(a:&PosedPrimitive,b:&PosedPrimitive,margin:f64)->Option<bool> {
+        overlap(&Self::source(a),&Self::source(b),margin,&mut 0).ok()
     }
     pub(in crate::rust_host) fn water_faces(&self) -> Option<&[[V3;3]]> {
         self.1.get_or_init(|| {
