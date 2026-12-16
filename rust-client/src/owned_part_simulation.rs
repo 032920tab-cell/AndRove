@@ -38,8 +38,11 @@ fn step_in_scene(scene: &Scene, view: &WorldView, id: &str, root: &str,
             }
         }
         let (mut min,mut max) = (low,high);
+        // Even with no initial contacts, a motor can leave the predicted
+        // bounds and return before the end of the frame.
+        let track_bounds = !geometry.is_empty() || (!loads.positions.is_empty() && !scene.disjoint_flight);
         let result = dynamics::step_interval(frame,size,dt,gravity,loads,&geometry,&mut |start,end,duration| {
-            if !geometry.is_empty() {
+            if track_bounds {
                 for i in 0..3 {
                     min[i] = min[i].min(start.position[i]).min(end[i]);
                     max[i] = max[i].max(start.position[i]).max(end[i]);
@@ -49,7 +52,7 @@ fn step_in_scene(scene: &Scene, view: &WorldView, id: &str, root: &str,
                 path.push((start.clone(),end,duration));
             }
         },start_time)?;
-        if geometry.is_empty() || (0..3).all(|i|
+        if !track_bounds || (0..3).all(|i|
             min[i].min(result.position[i]) >= low[i]-padding &&
             max[i].max(result.position[i]) <= high[i]+padding) {
             return Ok(result);
@@ -2949,6 +2952,44 @@ mod scene_cache_tests {
                 let out = step_in_scene(&scene,&view,"box","ws",&frame,[0.2;3],1./60.,0.,
                     &mut dynamics::Loads::default(),&mut Vec::new(),false,0.).unwrap();
                 assert!((out.linear[1]-120.*c).abs()<1e-5 && (out.linear[2]+120.*c).abs()<1e-5,"{out:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn owned_fast_rail_rechecks_initially_empty_sweep() {
+        let parents = HashMap::from([("Part".into(),"BasePart".into()),
+            ("PrismaticConstraint".into(),"Constraint".into())]);
+        for sign in [-1.,1.] {
+            let store = created(json!([
+                {"id":"ws","class_name":"Workspace","received_creation_complete":true,"properties":{"Gravity":0.}},
+                {"id":"box","class_name":"Part","parent":"ws","received_creation_complete":true,
+                    "properties":{"Mass":2.,"CanCollide":true,"Size":{"$vector3":[2,2,2]},
+                        "CustomPhysicalProperties":{"$physical_properties":[1,0,0,1,1]}}},
+                {"id":"base","class_name":"Part","parent":"ws","received_creation_complete":true,
+                    "properties":{"CanCollide":false,"Anchored":true,"CFrame":{"position":[0,0,0],"rotation_id":2}}},
+                {"id":"a","class_name":"Attachment","parent":"base","received_creation_complete":true,"properties":{}},
+                {"id":"b","class_name":"Attachment","parent":"box","received_creation_complete":true,"properties":{}},
+                {"id":"joint","class_name":"PrismaticConstraint","parent":"ws","received_creation_complete":true,
+                    "properties":{"Enabled":true,"Attachment0":{"$ref":"a"},"Attachment1":{"$ref":"b"},
+                        "ActuatorType":1,"MotorMaxForce":1e7,"MotorMaxAcceleration":1e7,"Velocity":1440.*sign}},
+                {"id":"wall","class_name":"Part","parent":"ws","received_creation_complete":true,
+                    "properties":{"CanCollide":true,"Anchored":true,"Size":{"$vector3":[1,6,10]},
+                        "CustomPhysicalProperties":{"$physical_properties":[1,0,0,1,1]},
+                        "CFrame":{"position":[6.*sign,0,0],"rotation_id":2}}}
+            ]));
+            let view = store.view();
+            let scene = Scene::build(&view,&parents);
+            let mut loads = scene.loads(&view,"box",[2.;3]).unwrap();
+            let start = PartFrame { position:[0.;3],linear:[0.;3],angular:[0.;3],
+                rotation:rove_client_core::physics::IDENTITY_ROTATION,id:1 };
+            let mut path = Vec::new();
+            for dt in [1./240.,1./60.] {
+                path.clear();
+                let out = step_in_scene(&scene,&view,"box","ws",&start,[2.;3],dt,0.,
+                    &mut loads,&mut path,true,0.).unwrap();
+                assert!((sign*out.position[0]-4.5).abs()<1e-5 && out.linear[0].abs()<1e-5,"{out:?}");
+                assert!(!path.is_empty() && path.iter().all(|(_,end,_)|sign*end[0]<=4.50001));
             }
         }
     }

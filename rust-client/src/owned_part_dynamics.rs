@@ -513,9 +513,10 @@ pub(crate) fn step_interval(frame:&PartFrame, size:[f64;3], dt:f64, gravity:f64,
         let mut impulses = Vec::new();
         let mut corrections = Vec::new();
         let mut pushes = vec![[0.;3];loads.positions.len()];
+        let mut joint_window = 0_f64;
         let mut steps = 0;
         while remaining > 1e-12 {
-            let h = remaining.min(1. / 240.);
+            let h = if joint_window>1e-12 {remaining.min(joint_window)} else {remaining.min(1. / 240.)};
             let end = start_time+dt-remaining+h;
             let primary = loads.angular.map(|d| d.at_time(end));
             let extra = if rotate_extra {
@@ -595,8 +596,15 @@ pub(crate) fn step_interval(frame:&PartFrame, size:[f64;3], dt:f64, gravity:f64,
                 result.angular = pose.angular;
                 ([0.;3],[0.;3])
             };
-            for drive in &loads.positions {
-                drive.drive_joint(&mut result,loads.mass,loads.inverse_moments,None,start_time+dt-remaining,h);
+            // An impact can split a motor step into several flights. The
+            // actuator already spent its impulse for this interval; applying
+            // it again at a wall would recreate the same zero-time impact.
+            if joint_window<=1e-12 {
+                for drive in &loads.positions {
+                    if drive.drive_joint(&mut result,loads.mass,loads.inverse_moments,None,start_time+dt-remaining,h) {
+                        joint_window = h;
+                    }
+                }
             }
             let mut start = result.clone();
             for i in 0..3 {
@@ -612,6 +620,7 @@ pub(crate) fn step_interval(frame:&PartFrame, size:[f64;3], dt:f64, gravity:f64,
                 drive.project_stops(&mut result,loads.mass,loads.inverse_moments,None,start_time+dt-remaining+elapsed,elapsed);
             }
             if elapsed > 0. { trace(&start, result.position, elapsed); }
+            joint_window -= elapsed;
             // Sustained edge contact can advance in short, positive
             // intervals. Bound total work separately from zero-time hits.
             steps += 1;
