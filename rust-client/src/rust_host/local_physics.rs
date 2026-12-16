@@ -166,6 +166,7 @@ const MECHANICAL_CONSTRAINT_CLASSES: &[&str] = &[
     "CylindricalConstraint",
     "UniversalConstraint",
     "TorsionSpringConstraint",
+    "Plane",
     "PlaneConstraint",
     "BallSocketConstraint",
     "LineForce",
@@ -830,6 +831,12 @@ enum ScanRole {
     Skip,
 }
 
+// Index both concrete classes, but use the inherited solver for both
+// workspace scans and the separate idle constraint wake pass.
+fn solver_class(class: &str) -> &str {
+    if class == "Plane" { "PlaneConstraint" } else { class }
+}
+
 fn scan_role(class: &str) -> ScanRole {
     match class {
         "Humanoid" => ScanRole::Humanoid,
@@ -839,7 +846,7 @@ fn scan_role(class: &str) -> ScanRole {
         "NoCollisionConstraint" => ScanRole::Control("NoCollisionConstraint"),
         _ if world::class_is_a_pub(class, "BasePart") => ScanRole::Part,
         _ => MOVER_CLASSES.iter().chain(MECHANICAL_CONSTRAINT_CLASSES)
-            .find(|&&name| name == class).copied().map_or(ScanRole::Skip, ScanRole::Control),
+            .find(|&&name| name == class).copied().map_or(ScanRole::Skip, |name| ScanRole::Control(solver_class(name))),
     }
 }
 
@@ -2274,7 +2281,7 @@ fn active_mechanical_constraint_parts(
             return None;
         }
         (
-            w.nodes.class_name(cid)?.to_owned(),
+            solver_class(w.nodes.class_name(cid)?).to_owned(),
             w.nodes.server_owned(cid) == Some(true),
             w.nodes.local_revision(cid).unwrap_or(0),
         )

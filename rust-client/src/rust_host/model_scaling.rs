@@ -377,7 +377,7 @@ fn force_fields(class: &str) -> Option<Vec<Field>> {
             Field::new("Radius", Scalar),
         ],
         "UniversalConstraint" => scalar(&["Radius"], 1.),
-        "PlaneConstraint" | "NoCollisionConstraint" | "RigidConstraint" | "WeldConstraint" => {
+        "Plane" | "PlaneConstraint" | "NoCollisionConstraint" | "RigidConstraint" | "WeldConstraint" => {
             vec![]
         }
         _ => return None,

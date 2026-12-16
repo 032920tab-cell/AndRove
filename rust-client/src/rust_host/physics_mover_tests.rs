@@ -2676,6 +2676,7 @@ fn plane_gravity_error(hz: usize) -> f64 {
     lua.load(r#"
         workspace.Gravity = 0
         cases = {}
+        for _,class in {"PlaneConstraint","Plane"} do
         for _,movingPlane in {false,true} do
             for _,mode in {"slope","wall","offset","level"} do
                 local base = Instance.new("Part",workspace)
@@ -2693,10 +2694,11 @@ fn plane_gravity_error(hz: usize) -> f64 {
                 elseif mode=="level" then
                     a.Position = Vector3.xAxis*2
                 end
-                local c = Instance.new("PlaneConstraint",workspace)
+                local c = Instance.new(class,workspace)
                 c.Attachment0,c.Attachment1 = a,b
                 table.insert(cases,{body,a,b,mode})
             end
+        end
         end
     "#).exec().unwrap();
     tests::pump_frames(&lua, &ctx, &sched, 4, 1./60.);
@@ -7793,6 +7795,28 @@ fn plane_supports_socket_payload_without_resisting_slide() {
         near(guide:GetDebugAppliedForce(1),v(0,14880,0),"combined load")
         near(link:GetDebugAppliedForce(1),v(0,14400,0),"payload")
     "#)
+}
+
+#[test]
+fn plane_subclass_uses_attachment_axis_and_publishes_reaction() {
+    run(r#"
+        workspace.Gravity=60
+        p.Anchored=true
+        local q,b=body(4)
+        a.CFrame=CFrame.new(0,2,0)*CFrame.Angles(0,0,math.pi/2)
+        local joint=Instance.new("Plane",workspace)
+        assert(joint:IsA("PlaneConstraint"))
+        joint.Attachment0,joint.Attachment1=a,b
+        q.AssemblyLinearVelocity=v(3,0,9)
+        step()
+        near(q.Position,v(4.05,52,.15),"plane projection")
+        near(q.AssemblyLinearVelocity,v(3,0,9),"slide")
+        near(joint:GetDebugAppliedForce(1),v(0,60,0)*q.AssemblyMass,"support")
+        near(joint:GetDebugAppliedForce(0),-joint:GetDebugAppliedForce(1),"reaction")
+        joint.Enabled=false
+        step()
+        near(q.AssemblyLinearVelocity,v(3,-1,9),"released")
+    "#);
 }
 
 #[test]
