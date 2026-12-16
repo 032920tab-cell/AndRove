@@ -9201,6 +9201,9 @@ fn line_force_follows_a_rolling_socket_at_instantaneous_rest() {
         base.AssemblyLinearVelocity=Vector3.new(0,0,-20)
         assert(base:GetVelocityAtPosition(tip.Position).Magnitude<1e-5)
         "#).exec().unwrap();
+        let before = ensure_state(&lua).borrow().runs;
+        tests::pump_frames(&lua, &ctx, &sched, 4, 1./60.);
+        assert_eq!(ensure_state(&lua).borrow().runs, before);
         if automatic {
             tests::pump_frames(&lua, &ctx, &sched, 1, 1./15.);
         } else {

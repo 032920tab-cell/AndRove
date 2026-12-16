@@ -24,7 +24,8 @@ impl Line {
         (square > 1.0e-20 && square.is_finite()).then_some(square)
     }
 
-    pub(super) fn wants_wake(self, ctx: &world::WorldRef, a: &str, b: &str) -> bool {
+    pub(super) fn wants_wake(self, ctx: &world::WorldRef, a: &str, b: &str,
+        check_later_samples: impl FnOnce() -> bool) -> bool {
         let point = |att: &str| {
             if !self.centered {
                 return read_attachment_world_frame(ctx, att).map(|frame| frame.0);
@@ -36,6 +37,7 @@ impl Line {
         if Self::separation(sub3(end, start)).is_some() {
             return true;
         }
+        if !check_later_samples() { return false; }
         // Coincident points can separate before the next substep. Spin
         // moves an offset socket, but never the assembly center itself.
         let motion = |att: &str, point| {

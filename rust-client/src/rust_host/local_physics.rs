@@ -2446,6 +2446,17 @@ fn active_mechanical_constraint_parts(
         }) {
             return None;
         }
+    } else if class == "LineForce" {
+        let line = physics_line::Line::read(ctx, cid)?;
+        if !line.wants_wake(ctx, &att0, &att1, || {
+            // At coincident points the first sample applies no impulse.
+            // Keep the gravity path: waking the receiver can itself move it.
+            if read_gravity(ctx, world_root_id) > 0. { return true; }
+            *idle_support_dt = Some(dt.max(MAX_SUBSTEP_DT));
+            substep_count(dt) > 1
+        }) {
+            return None;
+        }
     } else if !mechanical_constraint_wants_wake(ctx, cid, &class, &att0, &att1)
         && !(u0 != u1 && moving_support_load(ctx, cid, &class,
             if u0 { &part1 } else { &part0 }, [&att0, &att1], u0, dt, idle_support_dt))
@@ -2803,7 +2814,7 @@ fn mechanical_constraint_wants_wake(
     }
     if cls == "LineForce" {
         return physics_line::Line::read(ctx, id)
-            .is_some_and(|line| line.wants_wake(ctx, att0_id, att1_id));
+            .is_some_and(|line| line.wants_wake(ctx, att0_id, att1_id, || true));
     }
     let Some((p0, r0)) = read_attachment_world_frame(ctx, att0_id) else {
         return false;
