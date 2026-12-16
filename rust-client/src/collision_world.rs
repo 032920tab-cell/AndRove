@@ -107,6 +107,9 @@ impl Collider {
     }
 
     pub(crate) fn sphere_impact(&self, start: Vec3, dir: Vec3, radius: f64, limit: f64) -> Option<(f64, Vec3)> {
+        if self.kind == ShapeKind::Ball {
+            return self.ball_impact(start, 0., dir, radius, limit).map(|(t, n, _)| (t, n));
+        }
         let mut t = 0.0;
         for _ in 0..20 {
             let position = std::array::from_fn(|k| start[k] + dir[k] * t);
@@ -122,6 +125,51 @@ impl Collider {
             // Convex shapes cannot be hit before the supporting plane.
             t += gap / approach;
             if t > limit { break; }
+        }
+        None
+    }
+
+    // Expand the ball by the moving radius. The closest axis point is
+    // either on the vertical side or one of the two hemispherical ends.
+    fn ball_impact(&self, bottom: Vec3, height: f64, dir: Vec3, radius: f64, limit: f64)
+        -> Option<(f64, Vec3, f64)>
+    {
+        let r = radius + self.half[0].min(self.half[1]).min(self.half[2]);
+        let p = sub(bottom, self.center);
+        let entry = |o: Vec3, d: Vec3| {
+            let a = dot(d, d);
+            let b = dot(o, d);
+            if a == 0. || b >= 0. { return None; }
+            let offset = cross(o, d);
+            let squared = a * r * r;
+            let disc = squared - dot(offset, offset);
+            // A tangent has no inward velocity. Allow for rounding in
+            // the squared offset so sliding past a ball cannot snag.
+            if disc <= 8. * f64::EPSILON * squared { return None; }
+            let t = (-b - disc.sqrt()) / a;
+            if t > limit || (t < 0. && length(o) < r - 1e-6) { return None; }
+            let t = t.max(0.);
+            let n = normalize(std::array::from_fn(|i| o[i] + d[i] * t));
+            (dot(n, d) < -EPS).then_some((t, n))
+        };
+        if height == 0. {
+            return entry(p, dir).map(|(t, n)| (t, n, bottom[1]));
+        }
+        if let Some((t, n)) = entry([p[0], 0., p[2]], [dir[0], 0., dir[2]]) {
+            let h = -(p[1] + dir[1] * t);
+            if (0.0..=height).contains(&h) {
+                return Some((t, n, bottom[1] + h));
+            }
+        }
+        // Ignore the inward halves: they lie inside the swept side.
+        if p[1].max(p[1] + dir[1] * limit) >= 0. {
+            if let Some((t, n)) = entry(p, dir) {
+                if n[1] >= 0. { return Some((t, n, bottom[1])); }
+            }
+        }
+        if p[1].min(p[1] + dir[1] * limit) + height <= 0. {
+            let (t, n) = entry([p[0], p[1] + height, p[2]], dir)?;
+            if n[1] <= 0. { return Some((t, n, bottom[1] + height)); }
         }
         None
     }
@@ -156,6 +204,9 @@ impl Collider {
     pub(crate) fn capsule_impact(&self, bottom: Vec3, height: f64, dir: Vec3, radius: f64, limit: f64)
         -> Option<(f64, Vec3, f64)>
     {
+        if self.kind == ShapeKind::Ball {
+            return self.ball_impact(bottom, height, dir, radius, limit);
+        }
         let mut t = 0.;
         for _ in 0..20 {
             let p = std::array::from_fn(|i| bottom[i] + t * dir[i]);
@@ -1210,6 +1261,32 @@ mod tests {
         assert!(hit.normal[1] > 0.0 && hit.normal[2] < 0.0);
         let hit = wedge.raycast([0.0, 500.4, 50.0], [0.0, 0.0, -1.0], 100.0, &mut s).unwrap();
         assert!((hit.position[2] - 3.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn capsule_ball_sweeps_distinguish_grazes_and_select_the_exposed_end() {
+        let ball = Collider::new(ShapeKind::Ball, [0.; 3], I, [2., 4., 6.], false).unwrap();
+        let right = [1., 0., 0.];
+        let side = |z| ball.capsule_impact([-10., -1., z], 2., right, 0.75, 20.);
+        assert_eq!(side(1.75000001), None);
+        assert_eq!(side(1.75), None);
+        assert_eq!(ball.capsule_impact([-10., 1.05, 1.4], 2., right, 0.75, 20.), None);
+        let z = 1.74999999;
+        let (t, n, y) = side(z).unwrap();
+        assert!((t - (10. - (1.75_f64.powi(2) - z*z).sqrt())).abs() < 1e-9);
+        assert_eq!(y, 0.);
+        assert!(n[0] < 0. && n[1] == 0.);
+        for sign in [-1., 1.] {
+            let start = [0., 6. * sign - 1., 0.];
+            let dir = [0., -sign, 0.];
+            assert_eq!(ball.capsule_impact(start, 2., dir, 0.75, 10.),
+                Some((3.25, [0., sign, 0.], 5. * sign)));
+            assert_eq!(ball.capsule_impact(start, 2., dir, 0.75, 3.), None);
+            assert_eq!(ball.sphere_impact(start, dir, 0.75, 10.),
+                Some((start[1].abs() - 1.75, [0., sign, 0.])));
+        }
+        assert_eq!(ball.capsule_impact([-1., -1., 0.], 2., right, 0.75, 10.), None);
+        assert_eq!(ball.capsule_impact([1.75, -1., 0.], 2., right, 0.75, 10.), None);
     }
 
     #[test]
