@@ -7420,7 +7420,10 @@ fn active_part_count(lua: &Lua, ctx: &world::WorldRef, workspace: &str, moving_o
     let state = state.as_ref().and_then(|s| s.0.try_borrow().ok())
         .filter(|s| s.world_uid == w.uid);
     let awake = |id: &str| {
-        !state.as_ref().is_some_and(|st| st.sleeping.contains_key(id))
+        // The sleep journal catches up on the next solver step. A local
+        // velocity write is already visible to scripts in the meantime.
+        (!state.as_ref().is_some_and(|st| st.sleeping.contains_key(id))
+            || part_has_active_local_velocity(ctx, id))
             && matches!(world::get_property_from_world(&w, id, "Anchored"), Ok(Json::Bool(false)))
     };
     // Snapshot velocities matter here even for parts we don't own locally.
@@ -9887,7 +9890,15 @@ mod tests {
         assert_eq!(ensure_state(&lua).borrow().sleeping.len(),1);
         lua.load(r#"
             assert(workspace:GetNumAwakeParts()==0, "sleeping assembly still counted")
+            local stats = game:GetService("Stats")
+            assert(stats.MovingPrimitivesCount==0)
+            b.AssemblyAngularVelocity = Vector3.yAxis*2
+            assert(workspace:GetNumAwakeParts()==2, "spin on welded member left stale sleep count")
+            assert(stats.MovingPrimitivesCount==2, "spin not visible until frame end")
+            b.AssemblyAngularVelocity = Vector3.zero
             a.AssemblyLinearVelocity = Vector3.yAxis*40
+            assert(workspace:GetNumAwakeParts()==2, "velocity write left stale sleep count")
+            assert(stats.MovingPrimitivesCount==2, "motion not visible until frame end")
         "#).exec().unwrap();
         pump_frames(&lua,&ctx,&sched,2,1./60.);
         lua.load("assert(workspace:GetNumAwakeParts()==2, 'assembly did not wake')").exec().unwrap();
