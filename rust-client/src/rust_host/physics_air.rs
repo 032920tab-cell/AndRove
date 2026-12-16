@@ -444,6 +444,7 @@ impl Air {
 pub(super) struct Watch {
     current: Option<Air>,
     cursor: Option<(u64, u64)>,
+    header: Option<world::HeaderMark>,
 }
 impl Watch {
     pub(super) fn present(&self) -> bool {
@@ -482,7 +483,7 @@ pub(super) fn wake(
         }
     };
     if changed
-        || state.idle_header_epoch != w.nodes.header_epoch()
+        || state.wind.header.is_none_or(|mark| fluid_subtrees_need_scan(&w, mark, false, &mut consider))
         || !state
             .wind
             .cursor
@@ -496,6 +497,7 @@ pub(super) fn wake(
             consider(&node.id);
         }
     }
+    state.wind.header = Some(w.nodes.header_mark());
     state.wind.published(&w);
 }
 fn time(lua: &Lua) -> f64 {
@@ -995,6 +997,54 @@ mod checks {
         lua.load("assert(p.Position.Y>1.01,tostring(p.Position))")
             .exec()
             .unwrap();
+    }
+
+    #[test]
+    fn wind_rechecks_moved_descendants_without_waking_unrelated_parts() {
+        let (lua, ctx, _) = tests::setup_world(vec![]);
+        world::set_engine_property(&ctx, "ws", "FluidForces",
+            json!({"$enum":{"type":"FluidForces","value":1}}), None).unwrap();
+        lua.load(r#"
+            resting=Instance.new("Part",workspace)
+            holder=Instance.new("Configuration")
+            local inner=Instance.new("Folder",holder)
+            moving=Instance.new("Part",inner)
+            local fixed=Instance.new("Part",inner)
+            fixed.Anchored=true
+            local disabled=Instance.new("Part",inner)
+            disabled.EnableFluidForces=false
+            workspace.GlobalWind=Vector3.new(80,0,0)
+        "#).exec().unwrap();
+        let mut state = LocalPhysicsState::default();
+        state.ensure_world(&ctx);
+        state.idle_header_epoch = ctx.borrow().nodes.header_epoch();
+        wake(&ctx, &mut state, "ws", None);
+        assert_eq!(state.active_roots.len(), 1);
+        let resting = state.active_roots.iter().next().unwrap().clone();
+        state.active_roots.clear();
+        lua.load("Instance.new('StringValue',workspace).Name='Score'").exec().unwrap();
+        wake(&ctx, &mut state, "ws", None);
+        assert!(state.active_roots.is_empty(), "unrelated hierarchy edit woke resting part");
+        lua.load("holder.Parent=workspace").exec().unwrap();
+        wake(&ctx, &mut state, "ws", None);
+        assert_eq!(state.active_roots.len(), 1);
+        assert!(!state.active_roots.contains(&resting));
+        state.active_roots.clear();
+        lua.load("moving.Parent=workspace").exec().unwrap();
+        wake(&ctx, &mut state, "ws", None);
+        assert_eq!(state.active_roots.len(), 1);
+        assert!(!state.active_roots.contains(&resting));
+        state.active_roots.clear();
+        lua.load("holder.Parent=nil; moving.Parent=holder").exec().unwrap();
+        wake(&ctx, &mut state, "ws", None);
+        assert!(state.active_roots.is_empty());
+        lua.load("holder.Parent=workspace").exec().unwrap();
+        wake(&ctx, &mut state, "ws", None);
+        assert_eq!(state.active_roots.len(), 1);
+        state.active_roots.clear();
+        lua.load("workspace.GlobalWind=Vector3.new(0,0,80)").exec().unwrap();
+        wake(&ctx, &mut state, "ws", None);
+        assert_eq!(state.active_roots.len(), 2);
     }
 
     #[test]

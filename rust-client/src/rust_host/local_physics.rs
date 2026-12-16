@@ -8141,6 +8141,37 @@ fn collect_world_root_descendants(ctx: &world::WorldRef, world_root_id: &str, sc
     }
 }
 
+// Reparenting only journals the moved object's header. Visit its descendants
+// as well, falling back to one world scan on large edits or a stale journal.
+fn fluid_subtrees_need_scan(
+    w: &world::World,
+    mark: world::HeaderMark,
+    terrain_sensitive: bool,
+    mut consider: impl FnMut(&str),
+) -> bool {
+    let mut remaining = 256;
+    w.nodes.header_changes_since(mark, |id| {
+        if !w.nodes.is_live(id) {
+            return false;
+        }
+        if remaining == 0 || (terrain_sensitive && w.nodes.class_name(id) == Some("Terrain")) {
+            return true;
+        }
+        remaining -= 1;
+        let Some(children) = world::indexed_subtree(w, id, remaining) else {
+            return true;
+        };
+        if children.len() > remaining {
+            return true;
+        }
+        remaining -= children.len();
+        for child in children {
+            consider(&child);
+        }
+        false
+    }) != Some(false)
+}
+
 fn in_world_root(w: &world::World, start: &str, ancestor: &str) -> bool {
     let mut cur = std::borrow::Cow::Borrowed(start);
     for _ in 0..=w.nodes.len() {
