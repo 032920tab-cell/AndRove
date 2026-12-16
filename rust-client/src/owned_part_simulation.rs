@@ -2655,7 +2655,7 @@ mod scene_cache_tests {
             nodes.push(json!({"id":format!("3:{i}"),"class_name":"TouchTransmitter",
                 "parent":format!("2:{i}"),"properties":{}}));
         }
-        let store = created(json!(nodes));
+        let mut store = created(json!(nodes));
         let parents = HashMap::from([("Part".into(),"BasePart".into())]);
         let view = store.view();
         let mut sim = Simulation::default();
@@ -2674,6 +2674,22 @@ mod scene_cache_tests {
         for limb in &mut limbs { limb.pose.position[0] = -500.; }
         sim.character_contacts(&view,&parents,"1:1",&limbs,0.3);
         assert_eq!((sim.character.begins,sim.character.ends,sim.character.active.len()),(16,16,0));
+        drop(view);
+        let start = std::time::Instant::now();
+        for i in 0..20 {
+            let seq = 1026+i;
+            let key = if i%2==0 { "ReplicationPV" } else { "CFrame" };
+            let x = if i%2==0 { -500 } else { 20 };
+            let rows = vec![json!({"kind":"set","sequence":seq,"id":"2:1","fields":{
+                (key):{"position":[x,0,0],"rotation_id":2}}})];
+            store.apply_delta(&json!({"version":1,"delta":true,"sequence":seq,"actions":rows})).unwrap();
+            sim.observe_scene_actions(&rows);
+            sim.character_contacts(&store.view(),&parents,"1:1",&limbs,0.4+i as f64/120.);
+            assert_eq!(sim.character.active.len(),if i%2==0 {16} else {0});
+        }
+        eprintln!("one moving sensor of 512 {:?}/step, {} builds",start.elapsed()/20,sim.listeners.builds);
+        assert_eq!((sim.character.begins,sim.character.ends),(176,176));
+        assert_eq!((sim.listeners.scans,sim.listeners.builds),(1,1));
     }
 
     #[test]

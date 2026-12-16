@@ -534,6 +534,8 @@ pub(crate) struct ListenerIndex {
     changed: bool,
     items: Vec<Item>,
     listener_ids: HashSet<Arc<str>>,
+    // Stable sorted item slots until the next membership rebuild.
+    moved: HashSet<usize>,
     /// Shared model/folder paths, including detached subtrees that can
     /// return to a Workspace without any update to the listener itself.
     ancestors: HashSet<Arc<str>>,
@@ -577,8 +579,13 @@ impl ListenerIndex {
                     if let Some(fields) = action["fields"].as_object() {
                         self.changed |= fields.keys().any(|k| {
                             matches!(k.as_str(), "Parent" | "Anchored" | "CanTouch" | "Size" | "size"
-                                | "Shape" | "shape" | "CFrame" | "ReplicationPV" | "Disabled")
+                                | "Shape" | "shape" | "PhysicalConfigData" | "Disabled")
                         });
+                        if !self.changed && (fields.contains_key("CFrame") || fields.contains_key("ReplicationPV")) {
+                            if let Ok(slot) = self.items.binary_search_by(|item| item.id.as_str().cmp(id)) {
+                                self.moved.insert(slot);
+                            }
+                        }
                     } else {
                         self.changed = true;
                     }
@@ -625,6 +632,7 @@ impl ListenerIndex {
             }
         }
         if dirty || self.built_at.is_none_or(|t| !(now - t < INDEX_REFRESH_SECONDS)) {
+            self.moved.clear();
             // Transmitters that left or moved follow the current world.
             self.transmitters.retain(|t| view.class_name(t) == Some("TouchTransmitter"));
             self.seats.retain(|id| view.class_name(id).is_some_and(is_seat));
@@ -654,6 +662,11 @@ impl ListenerIndex {
             self.changed = false;
             self.built_at = Some(now);
             self.builds += 1;
+        } else if !self.moved.is_empty() {
+            for slot in self.moved.drain() {
+                let item = &mut self.items[slot];
+                item.bounds = bounds(view,&item.id);
+            }
         }
         &self.items
     }
