@@ -1755,6 +1755,10 @@ pub(crate) struct ColliderMemo {
     // receipt IDs against the committed view only if a rider needs a mount.
     pending_links: Vec<String>,
     floor_motion: Arc<HashMap<u32, SurfaceMotion>>,
+    // Only welded roots need a one-to-many lookup. Direct indices fit
+    // alongside the build stamp in the existing part memo.
+    floor_members: HashMap<Arc<str>, Vec<u32>>,
+    changed_floors: std::collections::HashSet<Arc<str>>,
     class_is_part: HashMap<Box<str>, bool, foldhash::fast::RandomState>,
     stamp: u32,
     /// The last build's surface and unanchored counts, to size this one.
@@ -1837,6 +1841,36 @@ struct SeatMount {
 }
 
 impl ColliderMemo {
+    fn queue_floor(&mut self, id: &str) {
+        if let Some((key, entry)) = self.parts.get_key_value(id) {
+            if entry.floor_index != u32::MAX || self.floor_members.contains_key(id) {
+                self.changed_floors.insert(key.clone());
+            }
+        }
+    }
+
+    fn refresh_floors(&mut self, view: &WorldView, simulator: &mut LivePhysicsSimulator) {
+        if self.changed_floors.is_empty() { return; }
+        // Drop our second reference before editing; don't copy the whole
+        // velocity table on every packet.
+        if Arc::ptr_eq(&simulator.floor_motion, &self.floor_motion) {
+            simulator.floor_motion = Arc::default();
+        }
+        let motions = Arc::make_mut(&mut self.floor_motion);
+        for id in self.changed_floors.drain() {
+            let Some(entry) = self.parts.get(&id) else { continue };
+            let motion = view.read_only_node(&id).and_then(|node| {
+                let origin = received_vector_ref(read_node_frame(&node)?.get("position"))?;
+                SurfaceMotion::received(view, &node, origin)
+            });
+            let direct = (entry.floor_index != u32::MAX).then_some(entry.floor_index);
+            for index in direct.into_iter().chain(self.floor_members.get(&id).into_iter().flatten().copied()) {
+                motions.remove(&index);
+                SurfaceMotion::collect(motions, index as usize, motion);
+            }
+        }
+    }
+
     fn receive_links(
         pending: &mut Vec<String>,
         welds: &mut HashMap<Arc<str>, WeldMemo, foldhash::fast::RandomState>,
@@ -1971,6 +2005,7 @@ impl ColliderMemo {
 }
 
 struct MemoEntry {
+    floor_index: u32,
     /// The record the result came from.
     record: rove_client_core::world::RecordMark,
     collider: Option<Box<MemoCollider>>,
@@ -2302,6 +2337,8 @@ fn received_surfaces_memo(
     memo.stamp = memo.stamp.wrapping_add(1);
     memo.seat_mount = None;
     memo.pending_links.clear();
+    memo.floor_members.clear();
+    memo.changed_floors.clear();
     // Simulator restarts can reuse the same geometry. Keep its sparse
     // motion table alive alongside it, never cloning the previous entries.
     if !memo.floor_motion.is_empty() {
@@ -2432,11 +2469,13 @@ fn received_surfaces_memo(
                     entry.record = node.record_mark();
                 }
                 entry.stamp = stamp;
+                entry.floor_index = u32::MAX;
                 entry.collider.as_deref().map(MemoCollider::collider)
             }
             None => {
                 let collider = part_collider(view, &node);
                 parts.insert(node.shared_id(), MemoEntry {
+                    floor_index: u32::MAX,
                     record: node.record_mark(),
                     collider: MemoCollider::of(collider),
                     stamp,
@@ -2454,6 +2493,7 @@ fn received_surfaces_memo(
             let in_workspace = workspace.is_none_or(|ws| is_descendant_memo(view, node.id(), ws, &mut in_workspace_known));
             if !in_character && in_workspace && surfaces.len() + unanchored.len() < 65_536 {
                 if anchored {
+                    parts.get_mut(node.id()).unwrap().floor_index = surfaces.len() as u32;
                     SurfaceMotion::collect(floor_motion, surfaces.len(),
                         SurfaceMotion::received(view, &node, bounds.center));
                     surfaces.push(bounds);
@@ -2490,6 +2530,13 @@ fn received_surfaces_memo(
             current = view.parent(parent);
         }
         if !character {
+            if let Some(&(root, _)) = placement {
+                if let Some((key, _)) = parts.get_key_value(root) {
+                    memo.floor_members.entry(key.clone()).or_default().push(surfaces.len() as u32);
+                }
+            } else if let Some(part) = parts.get_mut(id) {
+                part.floor_index = surfaces.len() as u32;
+            }
             let inherited = placement.and_then(|&(root, _)| {
                 *hub_motion.entry(root).or_insert_with(|| {
                     let node = view.read_only_node(root)?;
@@ -3022,13 +3069,19 @@ impl LocalPrediction {
                             }
                         }
                         Some("remove") => {
+                            if let Some(id) = action["id"].as_str() { memo.queue_floor(id); }
                             if action["id"].as_str().is_some_and(|id| memo.welds.remove(id).is_some()) {
                                 memo.seat_mount = None;
                             }
                         }
-                        Some("set") if memo.seat_mount.is_some() => {
+                        Some("set") => {
                             let fields = &action["fields"];
-                            if ["Enabled", "Part0", "Part1", "Part0Internal", "Part1Internal",
+                            if ["ReplicationPV", "AssemblyLinearVelocity", "AssemblyAngularVelocity",
+                                "AssemblyCenterOfMass"].iter().any(|key| fields.get(*key).is_some())
+                            {
+                                if let Some(id) = action["id"].as_str() { memo.queue_floor(id); }
+                            }
+                            if memo.seat_mount.is_some() && ["Enabled", "Part0", "Part1", "Part0Internal", "Part1Internal",
                                 "Attachment0", "Attachment1", "IsKinematic"].iter().any(|key| fields.get(*key).is_some())
                                 && action["id"].as_str().is_some_and(|id| memo.welds.contains_key(id))
                             {
@@ -3642,6 +3695,7 @@ impl LocalPrediction {
         self.last_received_pose = Some(received_pose);
         self.last_received_velocity = Some(received_velocity);
         let simulator = self.simulator.as_mut().unwrap();
+        self.collider_memo.refresh_floors(view, simulator);
         if !self.collider_memo.floor_motion.is_empty()
             && !Arc::ptr_eq(&simulator.floor_motion, &self.collider_memo.floor_motion)
         {
@@ -4360,6 +4414,46 @@ mod tests {
             ]
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn live_floor_velocity_changes_before_cached_geometry_expires() {
+        use serde_json::json;
+        for welded in [false, true] {
+            let mut source = received_world(7.).to_snapshot();
+            let id = if welded {
+                let nodes = source["nodes"].as_array_mut().unwrap();
+                nodes.iter_mut().find(|n| n["id"]=="1:7").unwrap()["properties"]["Anchored"] = json!(false);
+                nodes.extend([
+                    json!({"id":"1:8","class_name":"Part","parent":"1:4","properties":{
+                        "Anchored":true,"CanCollide":false,"CFrame":{"position":[-3,-0.5,0],"rotation_id":2}}}),
+                    json!({"id":"1:9","class_name":"WeldConstraint","parent":"1:8","properties":{
+                        "Part0Internal":{"$ref":"1:8"},"Part1Internal":{"$ref":"1:7"},
+                        "CFrame0":{"position":[3,0,0],"rotation_id":2}}}),
+                ]);
+                "1:8"
+            } else { "1:7" };
+            let mut world = rove_client_core::world::WorldStore::from_snapshot(&source).unwrap();
+            let mut p = LocalPrediction::default();
+            let parents = test_parents();
+            p.advance(&world.view(), &parents, "1:2", 42, 7, true, &[], 1.).unwrap();
+            for (seq, speed) in [(11,6.),(12,-9.),(13,0.)] {
+                let delta = json!({"version":1,"delta":true,"sequence":seq,"actions":[
+                    {"kind":"set","sequence":seq,"id":id,"fields":{
+                        "AssemblyLinearVelocity":{"$vector3":[speed,0,0]}}}
+                ]});
+                world.apply_delta(&delta).unwrap();
+                p.observe_replication(&SessionRecord {
+                    packet_kind: 131, world_sequence: seq, world_delta: delta.into(),
+                    events: vec![], pings: vec![], tags: vec![], regions: vec![],
+                    metadata: vec![], property_changes: vec![],
+                });
+                let frame = p.advance(&world.view(), &parents, "1:2", 42, 7, true, &[],
+                    1. + (seq - 10) as f64 * 0.02).unwrap().unwrap();
+                assert_eq!(frame.velocity[0], speed, "seq {seq}, welded={welded}");
+                assert_eq!(p.collider_builds, 1);
+            }
+        }
     }
 
     #[test]
