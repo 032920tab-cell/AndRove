@@ -130,10 +130,10 @@ fn placement_distinguishes_closed_mesh_interiors_from_gaps_between_shells() {
 
 #[test]
 fn placement_distinguishes_sparse_mesh_pairs_above_the_face_pair_limit() {
-    // 504 faces per rack, but only corresponding cubes can touch when aligned.
-    let geometry = cube_shells((0..42).map(|i| [16 * i - 328, 0]));
+    // 1,080 faces per rack: a full pair scan exceeds the query budget.
+    let geometry = cube_shells((0..90).map(|i| [16 * i - 712, 0]));
     let rack = |name: &str| json!({"id":name,"class_name":"MeshPart","name":name,"parent":"workspace",
-        "properties":{"CanCollide":true,"Anchored":true,"Size":{"$vector3":[662,6,6]},
+        "properties":{"CanCollide":true,"Anchored":true,"Size":{"$vector3":[1430,6,6]},
         "CFrame":{"$cframe":{"position":[0,0,0],"rotation":[1,0,0,0,1,0,0,0,1]}},
         "CollisionGeometry":geometry}});
     run_with_nodes(r#"

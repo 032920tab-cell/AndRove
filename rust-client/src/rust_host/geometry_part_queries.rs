@@ -679,14 +679,73 @@ fn mesh_inside_target(mesh: &Mesh, target: &Body, work: &mut usize) -> mlua::Res
     Ok(false)
 }
 
+// Query-local interval index. Prefix maxima keep long pieces that start
+// before the query but extend into it. Small pairs use the original scan.
+struct PieceIndex {
+    axis: usize,
+    spans: Vec<(f64, f64, usize)>,
+    hits: Vec<usize>,
+}
+
+impl PieceIndex {
+    fn new(a: &Body, b: &Body, work: &mut usize) -> mlua::Result<Self> {
+        let n = b.piece_count();
+        let mut index = Self { axis: 0, spans: Vec::new(), hits: Vec::new() };
+        if n < 32 || a.piece_count() < 32 || a.piece_count().saturating_mul(n) <= 16384 {
+            return Ok(index);
+        }
+        let widths = sub3(b.bounds.high, b.bounds.low);
+        let axis = (0..3).max_by(|&i, &j| widths[i].total_cmp(&widths[j])).unwrap();
+        let levels = n.ilog2() as usize + 1;
+        let cost = (a.piece_count() + n) * levels;
+        if cost > WORK_LIMIT.saturating_sub(*work) {
+            return Ok(index);
+        }
+        charge(work, cost)?;
+        index.axis = axis;
+        index.spans = (0..n).map(|i| {
+            let bounds = b.piece(i).bounds();
+            (bounds.low[axis], bounds.high[axis], i)
+        }).collect();
+        index.spans.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+        let mut high = f64::NEG_INFINITY;
+        for span in &mut index.spans {
+            high = high.max(span.1);
+            span.1 = high;
+        }
+        Ok(index)
+    }
+
+    fn query(&mut self, bounds: Bounds, margin: f64, count: usize) -> impl Iterator<Item = usize> + '_ {
+        self.hits.clear();
+        let mut len = count;
+        if !self.spans.is_empty() {
+            let axis = self.axis;
+            let start = self.spans.partition_point(|s| s.1 + margin < bounds.low[axis]);
+            let end = self.spans.partition_point(|s| s.0 <= bounds.high[axis] + margin);
+            let size = end.saturating_sub(start);
+            if size == 0 {
+                len = 0;
+            } else if size <= count / 2 && size <= 4096 {
+                // Preserve original face order for equal-distance hits.
+                self.hits.extend(self.spans[start..end].iter().map(|s| s.2));
+                self.hits.sort_unstable();
+                len = size;
+            }
+        }
+        (0..len).map(|i| self.hits.get(i).copied().unwrap_or(i))
+    }
+}
+
 fn overlap(a: &Body, b: &Body, tolerance: f64, work: &mut usize) -> mlua::Result<bool> {
     if !a.bounds.overlaps(b.bounds, tolerance + CONTACT_EPS) {
         return Ok(false);
     }
+    let mut index = PieceIndex::new(a, b, work)?;
     for i in 0..a.piece_count() {
         let ap = a.piece(i);
         let ab = ap.bounds();
-        for j in 0..b.piece_count() {
+        for j in index.query(ab, tolerance + CONTACT_EPS, b.piece_count()) {
             charge(work, 1)?;
             let bp = b.piece(j);
             if !ab.overlaps(bp.bounds(), tolerance + CONTACT_EPS) {
@@ -880,6 +939,7 @@ fn sweep_pieces(
     work: &mut usize,
 ) -> mlua::Result<Option<ConvexHit>> {
     let mut best: Option<ConvexHit> = None;
+    let mut index = PieceIndex::new(a, b, work)?;
     for i in 0..a.piece_count() {
         let ap = a.piece(i);
         let cur_limit = best.as_ref().map_or(limit, |h| h.distance);
@@ -891,7 +951,7 @@ fn sweep_pieces(
             motion.gradient,
             motion.margin,
         );
-        for j in 0..b.piece_count() {
+        for j in index.query(swept, CONTACT_EPS, b.piece_count()) {
             charge(work, 1)?;
             let bp = b.piece(j);
             if !swept.overlaps(bp.bounds(), CONTACT_EPS) {
@@ -914,6 +974,24 @@ fn sweep_pieces(
         }
     }
     Ok(best)
+}
+
+#[test]
+fn geometry_piece_index_keeps_long_spans_margin_and_original_order() {
+    let mut hulls: Vec<_> = (0..160).rev()
+        .map(|i| vec![[i as f64, 0., 0.], [i as f64 + 0.5, 1., 1.]])
+        .collect();
+    hulls[111] = vec![[48., 0., 0.], [78., 1., 1.]];
+    let body = FixedGeometry::from_hulls(hulls).0;
+    let mut index = PieceIndex::new(&body, &body, &mut 0).unwrap();
+    assert!(!index.spans.is_empty());
+    for x in [-5., 49., 77., 78.5, 105., 170.] {
+        let bounds = Bounds { low: [x, 0., 0.], high: [x + 1., 1., 1.] };
+        let matches = |&i: &usize| bounds.overlaps(body.piece(i).bounds(), 0.5);
+        let expected: Vec<_> = (0..body.piece_count()).filter(matches).collect();
+        let actual: Vec<_> = index.query(bounds, 0.5, body.piece_count()).filter(matches).collect();
+        assert_eq!(actual, expected);
+    }
 }
 
 #[test]
@@ -1011,14 +1089,13 @@ impl FixedGeometry {
         let mut candidates = 0;
         let large = a.piece_count().saturating_mul(fixed.piece_count()) > MAX_PAIRS;
         if large { charge(&mut work, a.piece_count()).ok()?; }
+        let mut index = PieceIndex::new(&a, &fixed, &mut work).ok()?;
         for i in 0..a.piece_count() {
             let moving = a.piece(i);
             let swept = moving.bounds().swept_to(part.position,direction,length,length,0.,0.);
-            if large {
-                if !swept.overlaps(fixed.bounds, CONTACT_EPS) { continue; }
-                charge(&mut work, fixed.piece_count()).ok()?;
-            }
-            for j in 0..fixed.piece_count() {
+            if large && !swept.overlaps(fixed.bounds, CONTACT_EPS) { continue; }
+            for j in index.query(swept, CONTACT_EPS, fixed.piece_count()) {
+                if large { charge(&mut work, 1).ok()?; }
                 let piece = fixed.piece(j);
                 if !swept.overlaps(piece.bounds(),CONTACT_EPS) { continue; }
                 candidates += 1;
@@ -1239,11 +1316,12 @@ impl FixedGeometry {
     ) -> mlua::Result<Option<(f64, f64, V3, V3)>> {
         let mut best = None;
         let mut margin = reach;
+        let mut index = PieceIndex::new(&other.0, &self.0, work)?;
         for i in 0..other.0.piece_count() {
             let moving = other.0.piece(i);
             let bounds = moving.bounds();
             if !bounds.overlaps(self.0.bounds, margin) { continue; }
-            for j in 0..self.0.piece_count() {
+            for j in index.query(bounds, margin, self.0.piece_count()) {
                 charge(work, 1)?;
                 let piece = self.0.piece(j);
                 if !bounds.overlaps(piece.bounds(), margin) { continue; }
