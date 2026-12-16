@@ -112,11 +112,20 @@ pub(super) struct ServerPose {
     pub rotation: Option<[f64; 9]>,
 }
 
+#[derive(Debug)]
+struct RecordedInput {
+    step: u32,
+    tick: u64,
+    input: StepInput,
+    stamped: bool,
+    launch: Option<Box<SeatLaunch>>,
+    goal: Option<[f64; 2]>,
+}
+
 #[derive(Debug, Default)]
 pub(super) struct Rewind {
     step: Option<u32>,
-    /// (first server step, tick, input, stamped by the send loop), by step.
-    inputs: VecDeque<(u32, u64, StepInput, bool, Option<Box<SeatLaunch>>)>,
+    inputs: VecDeque<RecordedInput>,
     history: VecDeque<Predicted>,
     /// Ground height and position of the server's last grounded pose.
     floor: Option<(f64, [f64; 2])>,
@@ -200,63 +209,72 @@ impl Rewind {
     pub fn record_input(&mut self, tick: u64, step: u32, input: StepInput) {
         let mut step = step;
         if let Some(last) = self.inputs.back_mut() {
-            if last.1 == tick || (!last.3 && ahead(step, last.0) <= 0) {
+            if last.tick == tick || (!last.stamped && ahead(step, last.step) <= 0) {
                 // Same tick, or an unsent tick for no newer step: the newer
                 // input replaces it (the sender updates its newest frame the
                 // same way); a jump request stays.
-                last.1 = tick;
-                last.2 = StepInput { jump: input.jump.or(last.2.jump), ..input };
+                last.tick = tick;
+                last.goal = None;
+                last.input = StepInput { jump: input.jump.or(last.input.jump), ..input };
                 return;
             }
-            if ahead(step, last.0) < 0 {
-                step = last.0;
+            if ahead(step, last.step) < 0 {
+                step = last.step;
             }
         }
-        self.inputs.push_back((step, tick, input, false, None));
+        self.inputs.push_back(RecordedInput {
+            step, tick, input, stamped: false, launch: None, goal: None,
+        });
         while self.inputs.len() > MAX_INPUTS {
             self.inputs.pop_front();
+        }
+    }
+
+    pub fn record_walk_goal(&mut self, goal: [f64; 3]) {
+        if let Some(entry) = self.inputs.back_mut() {
+            entry.goal = Some([goal[0], goal[2]]);
         }
     }
 
     /// Keep the mount sample on the input so restamping moves both.
     pub fn record_seat_launch(&mut self, sample: SeatLaunch) {
         if let Some(entry) = self.inputs.back_mut() {
-            entry.4 = Some(Box::new(sample));
+            entry.launch = Some(Box::new(sample));
         }
     }
 
     /// The send loop stamped tick `tick`'s frame for server step `step`.
     pub fn restamp(&mut self, tick: u64, step: u32) {
-        let Some(index) = self.inputs.iter().position(|entry| entry.1 == tick) else {
+        let Some(index) = self.inputs.iter().position(|entry| entry.tick == tick) else {
             return;
         };
         let moving = |input: &StepInput| input.direction[0].hypot(input.direction[2]) > 1e-6;
-        if moving(&self.inputs[index].2) && (index == 0 || !moving(&self.inputs[index - 1].2)) {
+        if moving(&self.inputs[index].input) && (index == 0 || !moving(&self.inputs[index - 1].input)) {
             self.input_starts.push_back(step);
             if self.input_starts.len() > 16 {
                 self.input_starts.pop_front();
             }
         }
-        if self.inputs[index].0 == step && self.inputs[index].3 {
+        if self.inputs[index].step == step && self.inputs[index].stamped {
             return;
         }
-        self.inputs[index].0 = step;
-        self.inputs[index].3 = true;
+        self.inputs[index].step = step;
+        self.inputs[index].stamped = true;
         // Keep the order by step, then tick: of two ticks stamped for one
         // step the later one is what the server got (the sender replaced
         // its frame), and `input_at` finds it first. A tick not stamped yet
         // sorts before stamped ones of its step (it will move on when it is
         // stamped), and none is dropped.
-        let base = self.inputs[0].0;
-        self.inputs.make_contiguous().sort_by_key(|entry| (ahead(entry.0, base), entry.3, entry.1));
+        let base = self.inputs[0].step;
+        self.inputs.make_contiguous().sort_by_key(|entry| (ahead(entry.step, base), entry.stamped, entry.tick));
     }
 
     fn input_at(&self, step: u32) -> StepInput {
         self.inputs
             .iter()
             .rev()
-            .find(|entry| ahead(step, entry.0) >= 0)
-            .map(|entry| entry.2)
+            .find(|entry| ahead(step, entry.step) >= 0)
+            .map(|entry| entry.input)
             .unwrap_or_default()
     }
 
@@ -274,7 +292,7 @@ impl Rewind {
         }
         // Inputs before the oldest kept step are needed only for that step.
         if let Some(oldest) = self.history.front().map(|p| p.step) {
-            while self.inputs.len() > 1 && ahead(oldest, self.inputs[1].0) >= 0 {
+            while self.inputs.len() > 1 && ahead(oldest, self.inputs[1].step) >= 0 {
                 self.inputs.pop_front();
             }
         }
@@ -282,10 +300,19 @@ impl Rewind {
 
     /// Simulate one step with its input; true when it jumped.
     fn simulate(&mut self, simulator: &mut LivePhysicsSimulator, step: u32) -> Result<bool, LivePhysicsError> {
-        let entry = self.inputs.iter().rev().find(|entry| ahead(step, entry.0) >= 0);
-        let input = entry.map(|entry| entry.2).unwrap_or_default();
+        let entry = self.inputs.iter().rev().find(|entry| ahead(step, entry.step) >= 0);
+        let mut input = entry.map(|entry| entry.input).unwrap_or_default();
+        // Recompute steering from the replayed position, not the position at
+        // receipt. Limit the last stride without clipping external motion.
+        if let Some([x, z]) = entry.and_then(|entry| entry.goal) {
+            let dx = x - simulator.state.center[0];
+            let dz = z - simulator.state.center[2];
+            let stride = simulator.walk_speed * simulator.stepper.step_seconds;
+            let scale = dx.hypot(dz).max(stride);
+            input.direction = if scale > 1e-9 { [dx / scale, 0., dz / scale] } else { [0.; 3] };
+        }
         let hint = if self.mapped_floor { None } else { self.floor };
-        let jumped = if let Some((at, _, _, _, Some(sample))) = entry {
+        let jumped = if let Some(RecordedInput { step: at, launch: Some(sample), .. }) = entry {
             // Unlike movement, the seat release is a one-step event.
             let release = *at == step && simulator.motion.allows_state(crate::humanoid_motion::JUMPING);
             if release {
@@ -338,8 +365,8 @@ impl Rewind {
         let input = self.input_at(step);
         let want = crate::movement_math::horizontal_input(input.direction);
         let want_speed = want[0].hypot(want[2]) * walk_speed;
-        let held = self.inputs.iter().rev().find(|entry| ahead(step, entry.0) >= 0)
-            .is_some_and(|entry| ahead(step, entry.0) >= BLOCK_STEADY_STEPS);
+        let held = self.inputs.iter().rev().find(|entry| ahead(step, entry.step) >= 0)
+            .is_some_and(|entry| ahead(step, entry.step) >= BLOCK_STEADY_STEPS);
         if want_speed < 4.0 {
             self.block = None;
             self.block_votes = 0;

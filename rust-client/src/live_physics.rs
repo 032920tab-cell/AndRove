@@ -3566,6 +3566,9 @@ impl LocalPrediction {
                         direction: self.intent.direction,
                         jump,
                     });
+                    if let Some((_, goal)) = walk_goal.filter(|_| walk_remaining.is_some()) {
+                        self.rewind.record_walk_goal(goal);
+                    }
                     if let (Some(speed), Some((position, rotation, velocity, _, _))) = (jump, &pose) {
                         self.rewind.record_seat_launch(prediction_rewind::SeatLaunch {
                             position: *position, rotation: *rotation, velocity: *velocity, speed,
@@ -4350,6 +4353,26 @@ mod tests {
         let frame = p.advance(&world.view(), &test_parents(), "1:2", 42, 7, true, &[walk], 1.).unwrap().unwrap();
         assert_eq!(frame.position, [10., 3., 10.]);
         assert!(p.move_to.is_some() && p.move_to_result.is_none());
+    }
+
+    #[test]
+    fn server_walk_overshoot_during_catch_up() {
+        let mut world = received_world(7.);
+        world.apply_delta(&serde_json::json!({"version":1,"delta":true,"sequence":11,"actions":[
+            {"kind":"set","sequence":11,"id":"1:4","fields":{"AuthorityMode":0}}
+        ]})).unwrap();
+        let parents = test_parents();
+        let mut p = LocalPrediction::default();
+        p.input_target = Some((100, 1));
+        let walk = [serde_json::json!({"sequence":1,"kind":"MoveTo","instance_id":"1:5","vector":[2,0,0]})];
+        p.advance(&world.view(), &parents, "1:2", 42, 7, true, &walk, 1.).unwrap();
+        for tick in 2..=3 {
+            p.input_target = Some((100 + 60 * (tick - 1) as u32, tick));
+            let now = 1. + (tick - 1) as f64 * 0.25;
+            let frame = p.advance(&world.view(), &parents, "1:2", 42, 7, true, &[], now).unwrap().unwrap();
+            assert!((frame.position[0] - 2.).abs() < 1e-6, "{:?}", frame.position);
+            assert_eq!(p.move_to_result, Some((1, true)));
+        }
     }
 
     #[test]
@@ -5246,6 +5269,32 @@ mod tests {
         rewind.record_input(3, 1008, StepInput { direction: [1.0, 0.0, 0.0], jump: Some(50.0) });
         rewind.advance(&mut sim, 1008, None, 1.0 / 60.0).unwrap();
         assert!(rewind.jumping && sim.state.velocity[1] > 0.0 && sim.state.center[1] > 0.5);
+    }
+
+    #[test]
+    fn server_walk_replays_from_corrected_position_then_yields_to_manual_input() {
+        use prediction_rewind::{Rewind, StepInput};
+        let mut body = snapshot();
+        body.body.center = [0., 0.5, 0.];
+        body.body.grounded = true;
+        let mut sim = LivePhysicsSimulator::from_received(body).unwrap();
+        let mut rewind = Rewind::default();
+        let walk = StepInput { direction: [1., 0., 0.], jump: None };
+        rewind.record_input(1, 100, walk);
+        rewind.record_walk_goal([1.25, 0., 0.]);
+        rewind.restamp(1, 102);
+        rewind.advance(&mut sim, 100, Some(server_pose(60, [0., 0.5, 0.], 0.)), 0.).unwrap();
+        rewind.advance(&mut sim, 160, None, 0.25).unwrap();
+        assert!((sim.state.center[0] - 1.25).abs() < 1e-8);
+        // Replay from a lateral correction with enough steps to reach the goal.
+        rewind.advance(&mut sim, 160, Some(server_pose(110, [0., 0.5, 1.5], 0.)), 0.).unwrap();
+        assert_eq!(rewind.report()["replayed_steps"], 50);
+        assert!((sim.state.center[0] - 1.25).hypot(sim.state.center[2]) < 1e-8, "{:?}", sim.state.center);
+        rewind.record_input(2, 161, walk);
+        rewind.record_walk_goal([1.3, 0., 0.]);
+        rewind.record_input(2, 161, walk);
+        rewind.advance(&mut sim, 185, None, 0.1).unwrap();
+        assert!((sim.state.center[0] - 1.25 - 25. * 10. / 240.).abs() < 1e-8);
     }
 
     #[test]
