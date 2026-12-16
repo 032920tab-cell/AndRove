@@ -1285,6 +1285,45 @@ mod tests {
     }
 
     #[test]
+    fn tiled_turntable_matches_continuous_surface_for_offset_centers() {
+        let rotation = rove_client_core::physics::IDENTITY_ROTATION;
+        for (shape,x,z) in [(1,0.,0.),(2,0.,0.),(3,0.,1.),(4,0.75,-0.75)] {
+            let body_rotation = if shape==2 { [0.,-1.,0.,1.,0.,0.,0.,0.,1.] } else { rotation };
+            for falling in [false,true] {
+                for rate in [-20.,0.1] {
+                    let simulate = |tiles:&[f64]| {
+                        let mut floors = Vec::new();
+                        let mut loads = Loads { primitive:Some(shape), ..Default::default() };
+                        for &cx in tiles {
+                            let center = [cx,-1.,0.];
+                            floors.push(OrientedSurface {node_id:format!("tile{cx}"),
+                                bounds:OrientedBox::new(center,[10.,1.,10.],rotation).unwrap()});
+                            loads.belts.push(Belt { index:loads.contacts.len(),center,
+                                linear:[-rate*z,0.,rate*(x-cx)],angular:[0.,rate,0.] });
+                            loads.contacts.push((0.5,0.5));
+                        }
+                        let mut p = PartFrame {id:1,position:[0.,if falling {3.05} else {3.},0.],
+                            rotation:body_rotation,linear:[0.,if falling {-24.} else {0.},0.],angular:[0.;3]};
+                        crate::rust_host::frame_phases::local_physics::owned_box_flight(
+                            &mut p,[6.;3],[0.,-120.,0.],[0.;3],None,1./240.,&floors,&loads).unwrap();
+                        p
+                    };
+                    let single = simulate(&[0.]);
+                    assert!(single.angular[1]*rate>0.);
+                    for tiles in [[-10.,10.],[10.,-10.]] {
+                        let split = simulate(&tiles);
+                        for i in 0..3 {
+                            assert!((single.linear[i]-split.linear[i]).abs()<1e-6 &&
+                                (single.angular[i]-split.angular[i]).abs()<1e-6,
+                                "{shape} {falling} {rate}: {single:?} {split:?}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn flat_wedge_impacts_share_turntable_grip_and_split_floor_rebound() {
         let rotation = rove_client_core::physics::IDENTITY_ROTATION;
         for (shape,x,z) in [(3,0.,1.),(4,0.75,-0.75)] {

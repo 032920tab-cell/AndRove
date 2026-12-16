@@ -960,6 +960,24 @@ fn spans_center(part: &Solid, n: [f64;3], tiles: impl Iterator<Item=Solid>) -> b
     hull.len() >= 4 && hull.windows(2).all(|p| cross3(p[0],p[1])[1] <= 1e-10)
 }
 
+// A rigid surface split into tiles still has one friction footprint.
+// Compare velocities at a common point (not each tile's center) and
+// their in-plane rotation, which together determine the full slip field.
+fn shared_footprint(loads:&crate::owned_part_dynamics::Loads, foot:[f64;3], n:[f64;3],
+    mut tiles:impl Iterator<Item=usize>, impact:bool) -> bool {
+    let Some(first) = tiles.next() else { return false };
+    let material = |i| loads.contacts.get(i).copied().unwrap_or_default();
+    let yaw = |i| loads.belts.iter().find(|b| b.index==i).map_or(0.,|b|dot3(b.angular,n));
+    let (mu,e) = material(first);
+    let speed = loads.belt(first,foot,n);
+    let spin = yaw(first);
+    tiles.all(|i| {
+        let (other,bounce) = material(i);
+        other==mu && (!impact || bounce==e) && (yaw(i)-spin).abs()<1e-9
+            && len3(sub3(loads.belt(i,foot,n),speed))<1e-8
+    })
+}
+
 #[derive(Default)]
 struct OwnedTwist {
     cap: f64,
@@ -1094,6 +1112,7 @@ pub(crate) fn owned_box_flight(
             if !spans_center(&part,n,same_plane().map(|p| obstacle(p.0))) { continue; }
         }
         let area: f64 = same_plane().map(|(_,f,_,_,_)| f.area).sum();
+        let shared = area>face.area && shared_footprint(loads,foot,n,same_plane().map(|p|p.0),false);
         let load = dot3(acceleration, n);
         if load < 0. { acceleration = sub3(acceleration, scale3(n, load)); }
         let load = if n[1]>1.-1e-9 { load-loads.stack_pressure } else { load };
@@ -1106,7 +1125,7 @@ pub(crate) fn owned_box_flight(
             // Sample all coplanar patches against the same free velocity.
             // Their weighted impulses add, but opposing belts produce a
             // couple about the support normal rather than lateral drift.
-            let point = if patch.area == area { foot } else { patch.point };
+            let point = if shared || patch.area == area { foot } else { patch.point };
             let arm = sub3(point,foot);
             let relative = sub3(add3(frame.linear,cross3(mid,arm)),loads.belt(index,point,n));
             let mut driven = free;
@@ -1118,7 +1137,7 @@ pub(crate) fn owned_box_flight(
             // Charge translation first, then use the remaining friction
             // ellipse for twist, sharing one angular speed across tiles.
             let budget = -mu*load*patch.area/area;
-            twist.add(loads,index,n,patch.area,budget,len3(force),inertia);
+            twist.add(loads,index,n,if shared {area} else {patch.area},budget,len3(force),inertia);
         }
         let free_spin = dot3(add3(frame.angular,scale3(add3(kick,traction),dt)),n);
         traction = add3(traction,scale3(n,twist.correction(free_spin,dt)));
@@ -1224,12 +1243,14 @@ pub(crate) fn owned_box_flight(
                     let mut dv = [0.;3];
                     let mut dw = [0.;3];
                     let mut twist = OwnedTwist::default();
+                    let shared = cap && shared_footprint(loads,foot,n,hits.iter().map(|p|p.0),true);
                     for &(i,p,weight) in &hits {
                         let share = weight/total;
                         let (mu,e) = loads.contacts.get(i).copied().unwrap_or_default();
                         let normal = speed*(1.+super::contact_restitution(speed,e));
-                        let arm = sub3(p.point,frame.position);
-                        let slip = sub3(add3(frame.linear,cross3(spin,arm)),loads.belt(i,p.point,n));
+                        let point = if shared {foot} else {p.point};
+                        let arm = sub3(point,frame.position);
+                        let slip = sub3(add3(frame.linear,cross3(spin,arm)),loads.belt(i,point,n));
                         let tangent = sub3(slip,scale3(n,dot3(slip,n)));
                         let axial = if side { scale3(axle,dot3(tangent,axle)) } else { [0.;3] };
                         let offset = dot3(arm,axle);
@@ -1241,7 +1262,7 @@ pub(crate) fn owned_box_flight(
                         dv = add3(dv,add3(scale3(n,normal*share),drag));
                         let torque = cross3(arm,drag);
                         if cap {
-                            twist.add(loads,i,n,p.area,mu*normal*share,len3(drag),moments[0]);
+                            twist.add(loads,i,n,if shared {total} else {p.area},mu*normal*share,len3(drag),moments[0]);
                             dw = add3(dw,scale3(n,dot3(torque,n)/moments[0]));
                         } else if side {
                             dw = add3(dw,add3(scale3(axle,dot3(torque,axle)/moments[0]),
@@ -1344,8 +1365,9 @@ pub(crate) fn owned_box_flight(
                     let mut dv = [0.;3];
                     let mut yaw = 0.;
                     let mut twist = OwnedTwist::default();
+                    let shared = hits.len()>1 && shared_footprint(loads,foot,n,hits.iter().map(|p|p.0),true);
                     for (i,patch) in hits {
-                        let point = if patch.area == area { foot } else { patch.point };
+                        let point = if shared || patch.area == area { foot } else { patch.point };
                         let arm = sub3(point,foot);
                         let (mu,e) = loads.contacts.get(i).copied().unwrap_or_default();
                         let normal = speed*(1.+super::contact_restitution(speed,e));
@@ -1354,7 +1376,7 @@ pub(crate) fn owned_box_flight(
                         let drag = scale3(slide,-(normal*mu/len3(slide).max(1e-12)).min(1.));
                         let impulse = scale3(add3(scale3(n,normal),drag),patch.area/area);
                         let share = patch.area/area;
-                        twist.add(loads,i,n,patch.area,normal*mu*share,len3(drag)*share,inertia);
+                        twist.add(loads,i,n,if shared {area} else {patch.area},normal*mu*share,len3(drag)*share,inertia);
                         dv = add3(dv,impulse);
                         yaw += dot3(cross3(arm,impulse),n)/inertia;
                     }
