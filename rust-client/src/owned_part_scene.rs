@@ -654,7 +654,14 @@ fn attachment_pose(view: &WorldView, id: &str, part: &str) -> Option<crate::char
     None
 }
 
+pub(crate) enum Alignment {
+    Position(crate::rust_host::frame_phases::local_physics::OwnedPosition),
+    Orientation(crate::rust_host::frame_phases::local_physics::OwnedOrientation),
+}
+
 pub(crate) struct Reaction {
+    pub alignment: Option<Alignment>,
+    pub reference_axes: bool,
     pub drive: Arc<str>,
     pub first: Arc<str>,
     pub second: Arc<str>,
@@ -916,10 +923,13 @@ impl Scene {
         let candidates = ids.filter_map(|id| self.forces.get_key_value(id.as_str()))
             .flat_map(|(first,drives)| drives.iter().map(move |drive| (first,drive)));
         for (first,drive) in candidates {
-            if !matches!(view.class_name(drive),Some("AngularVelocity"|"LinearVelocity"))
+            let class = view.class_name(drive);
+            let align = matches!(class,Some("AlignPosition"|"AlignOrientation"));
+            let mode = if align { enum_field(view,drive,"Mode",1) } else { enum_field(view,drive,"RelativeTo",2) };
+            if !(align || matches!(class,Some("AngularVelocity"|"LinearVelocity")))
                 || field(view,drive,"Enabled") != Some(json!(true))
-                || enum_field(view,drive,"RelativeTo",2) != Some(1) { continue; }
-            let spin = view.class_name(drive)==Some("AngularVelocity");
+                || mode != Some(1) { continue; }
+            let spin = matches!(class,Some("AngularVelocity"|"AlignOrientation"));
             let key = if spin { "ReactionTorqueEnabled" } else { "ReactionForceEnabled" };
             if field(view,drive,key) != Some(json!(true)) { continue; }
             let Some(reference) = view.get_property(drive,"Attachment1") else { continue };
@@ -927,11 +937,20 @@ impl Scene {
             let Some(second) = attachment_part(view,b) else { continue };
             if first.as_ref()==second || !active(second) || workspace(view,first)!=workspace(view,second)
                 || field(view,second,"Anchored") != Some(json!(false)) { continue; }
-            let Some((_,basis)) = attachment_pose(view,b,second) else { continue };
+            let Some((offset,basis)) = attachment_pose(view,b,second) else { continue };
             if !super::physics_sender::validate_rotation(basis) { continue; }
             let mut row = Reaction { drive:drive.clone(), first:first.clone(),
-                second:shared_node_id(view,second), linear:None, angular:None };
-            if spin {
+                second:shared_node_id(view,second), linear:None, angular:None, alignment:None, reference_axes:false };
+            if align {
+                let Some(reference) = view.get_property(drive,"Attachment0") else { continue };
+                let Some(a) = reference["$ref"].as_str() else { continue };
+                let Some((arm,axes)) = attachment_pose(view,a,first) else { continue };
+                if !super::physics_sender::validate_rotation(axes) { continue; }
+                let Ok(alignment) = Self::read_alignment(view,drive,!spin,arm,axes,basis,
+                    Some(offset),[0.;3],1) else { continue };
+                row.reference_axes = !spin && enum_field(view,drive,"ForceRelativeTo",2)==Some(1);
+                row.alignment = alignment;
+            } else if spin {
                 let Some(v) = field(view,drive,"AngularVelocity").as_ref().and_then(vec3_ref) else { continue };
                 let Some(cap) = field(view,drive,"MaxTorque").and_then(|x| x.as_f64()) else { continue };
                 let target = std::array::from_fn(|i| (0..3).map(|j| basis[3*i+j]*v[j]).sum());
@@ -1058,58 +1077,10 @@ impl Scene {
                         return Err(missing);
                     }
                     if orient || position {
-                        let flag = |key| field(view,force,key).and_then(|v| v.as_bool()).ok_or(missing);
-                        let number = |key| field(view,force,key).and_then(|v| {
-                            if v["$number"] == "inf" { Some(f64::INFINITY) } else { v.as_f64() }
-                        }).ok_or(missing);
-                        let rigid = flag("RigidityEnabled")?;
-                        if position {
-                            let target = match reference_point {
-                                Some(goal) => goal,
-                                None => field(view,force,"Position").as_ref().and_then(vec3_ref).ok_or(missing)?,
-                            };
-                            let limits = if !rigid && enum_field(view,force,"ForceLimitMode",0).ok_or(missing)? == 1 {
-                                let f = field(view,force,"MaxAxesForce").as_ref().and_then(vec3_ref)
-                                    .ok_or(missing)?.map(|x| x.max(0.));
-                                if f == [0.;3] { continue; }
-                                let (r,local) = match enum_field(view,force,"ForceRelativeTo",2).ok_or(missing)? {
-                                    0 => (axes,true),
-                                    1 => (basis,false),
-                                    2 => (rove_client_core::physics::IDENTITY_ROTATION,false),
-                                    _ => return Err(missing),
-                                };
-                                Some((f,r,local))
-                            } else { None };
-                            let max = if rigid || limits.is_some() { f64::INFINITY } else { number("MaxForce")? };
-                            if max > 0. {
-                                positions.push(crate::rust_host::frame_phases::local_physics::OwnedPosition {
-                                    target, support, offset: arm, axes: limits, force: max,
-                                    centered: flag("ApplyAtCenterOfMass")?,
-                                    gain: if rigid { f64::INFINITY } else { number("Responsiveness")?.clamp(1.,200.)*0.8 },
-                                    speed: if rigid { f64::INFINITY } else { number("MaxVelocity")?.max(0.) },
-                                });
-                            }
-                            continue;
-                        }
-                        let mut kind = enum_field(view,force,"AlignType",5).ok_or(missing)?;
-                        if kind == 5 && flag("PrimaryAxisOnly")? { kind = 2; }
-                        let look = if relative == 2 && kind == 4 {
-                            Some(field(view,force,"LookAtPosition").as_ref().and_then(vec3_ref).ok_or(missing)?)
-                        } else { None };
-                        let goal = if relative == 1 || look.is_some() { basis } else {
-                            let value = field(view,force,"CFrame").ok_or(missing)?;
-                            received_rotation(value.get("$cframe").unwrap_or(&value))
-                                .filter(|r| super::physics_sender::validate_rotation(*r)).ok_or(missing)?
-                        };
-                        let (gain,speed,torque) = if rigid {
-                            (f64::INFINITY,f64::INFINITY,f64::INFINITY)
-                        } else {
-                            (number("Responsiveness")?.clamp(1.,200.)*0.5,
-                             number("MaxAngularVelocity")?.max(0.),number("MaxTorque")?)
-                        };
-                        if torque > 0. {
-                            orientations.push(crate::rust_host::frame_phases::local_physics::OwnedOrientation::new(
-                                arm,axes,goal,support,kind,look,gain,speed,torque));
+                        match Self::read_alignment(view,force,position,arm,axes,basis,reference_point,support,relative)? {
+                            Some(Alignment::Position(d)) => positions.push(d),
+                            Some(Alignment::Orientation(d)) => orientations.push(d),
+                            None => {}
                         }
                         continue;
                     }
@@ -1213,6 +1184,66 @@ impl Scene {
         }
         Ok(Loads { acceleration, servo, extra_linear, local_linear, local_angular, angular,
             extra_angular, inverse_moments, world_moments, velocity_drives, mass, orientations, positions })
+    }
+
+    fn read_alignment(view: &WorldView, force: &str, position: bool, arm: [f64;3],
+        axes: [f64;9], basis: [f64;9], reference_point: Option<[f64;3]>, support: [f64;3],
+        relative: i64) -> Result<Option<Alignment>, &'static str> {
+        let missing = "attachment_force_unavailable";
+        let flag = |key| field(view,force,key).and_then(|v| v.as_bool()).ok_or(missing);
+        let number = |key| field(view,force,key).and_then(|v| {
+            if v["$number"] == "inf" { Some(f64::INFINITY) } else { v.as_f64() }
+        }).ok_or(missing);
+        let rigid = flag("RigidityEnabled")?;
+        if position {
+            let target = match reference_point {
+                Some(goal) => goal,
+                None => field(view,force,"Position").as_ref().and_then(vec3_ref).ok_or(missing)?,
+            };
+            let limits = if !rigid && enum_field(view,force,"ForceLimitMode",0).ok_or(missing)? == 1 {
+                let f = field(view,force,"MaxAxesForce").as_ref().and_then(vec3_ref)
+                    .ok_or(missing)?.map(|x| x.max(0.));
+                if f == [0.;3] { return Ok(None); }
+                let (r,local) = match enum_field(view,force,"ForceRelativeTo",2).ok_or(missing)? {
+                    0 => (axes,true),
+                    1 => (basis,false),
+                    2 => (rove_client_core::physics::IDENTITY_ROTATION,false),
+                    _ => return Err(missing),
+                };
+                Some((f,r,local))
+            } else { None };
+            let max = if rigid || limits.is_some() { f64::INFINITY } else { number("MaxForce")? };
+            if max > 0. {
+                return Ok(Some(Alignment::Position(crate::rust_host::frame_phases::local_physics::OwnedPosition {
+                    target, support, offset: arm, axes: limits, force: max,
+                    centered: flag("ApplyAtCenterOfMass")?,
+                    gain: if rigid { f64::INFINITY } else { number("Responsiveness")?.clamp(1.,200.)*0.8 },
+                    speed: if rigid { f64::INFINITY } else { number("MaxVelocity")?.max(0.) },
+                })));
+            }
+            return Ok(None);
+        }
+        let mut kind = enum_field(view,force,"AlignType",5).ok_or(missing)?;
+        if kind == 5 && flag("PrimaryAxisOnly")? { kind = 2; }
+        let look = if relative == 2 && kind == 4 {
+            Some(field(view,force,"LookAtPosition").as_ref().and_then(vec3_ref).ok_or(missing)?)
+        } else { None };
+        let goal = if relative == 1 || look.is_some() { basis } else {
+            let value = field(view,force,"CFrame").ok_or(missing)?;
+            received_rotation(value.get("$cframe").unwrap_or(&value))
+                .filter(|r| super::physics_sender::validate_rotation(*r)).ok_or(missing)?
+        };
+        let (gain,speed,torque) = if rigid {
+            (f64::INFINITY,f64::INFINITY,f64::INFINITY)
+        } else {
+            (number("Responsiveness")?.clamp(1.,200.)*0.5,
+             number("MaxAngularVelocity")?.max(0.),number("MaxTorque")?)
+        };
+        if torque > 0. {
+            return Ok(Some(Alignment::Orientation(crate::rust_host::frame_phases::local_physics::OwnedOrientation::new(
+                arm,axes,goal,support,kind,look,gain,speed,torque))));
+        }
+        Ok(None)
     }
 
     pub fn body_mass(view: &WorldView,id: &str,size: [f64;3]) -> Result<f64,&'static str> {

@@ -173,12 +173,16 @@ impl Drive {
     }
 
     fn target_at(&self, pos: [f64;3], rot: &[f64;9], h: f64) -> Option<(Target,f64)> {
-        let from = mul_mat(rot, &self.rotation);
         let goal = if self.frame.has_reference() {
             self.frame.basis(rot)
         } else {
             self.goal
         };
+        self.target_for_goal(pos,rot,goal,h)
+    }
+
+    fn target_for_goal(&self,pos:[f64;3],rot:&[f64;9],goal:[f64;9],h:f64) -> Option<(Target,f64)> {
+        let from = mul_mat(rot, &self.rotation);
         let rate = |angle: f64| (angle * self.gain.min(1. / h)).clamp(-self.speed, self.speed);
         let desired = if self.kind == 5 {
             Target::All(slider::rotation_error(&from, &goal)
@@ -226,6 +230,26 @@ impl std::fmt::Debug for OwnedOrientation {
 }
 
 impl OwnedOrientation {
+    pub(crate) fn pair(&self, a: &crate::owned_part_poses::PartFrame, inv_a: [f64;3],
+        b: &crate::owned_part_poses::PartFrame, inv_b: [f64;3], h: f64, old: [f64;3], relax: f64)
+        -> Result<([f64;3],[f64;3],[f64;3]), &'static str> {
+        let goal = mul_mat(&b.rotation,&self.drive.goal);
+        let (target,limit) = self.drive.target_for_goal(a.position,&a.rotation,goal,h)
+            .ok_or("alignment_target_invalid")?;
+        let spin = |rot: &[f64;9], inverse: [f64;3], impulse| {
+            let local = mul_mat_vec(&transpose_mat(rot),impulse);
+            mul_mat_vec(rot,std::array::from_fn(|i| local[i]*inverse[i]))
+        };
+        let first = |v| spin(&a.rotation,inv_a,v);
+        let second = |v| spin(&b.rotation,inv_b,v);
+        let matrix = target.response_with(|v| add3(first(v),second(v)), |_| unreachable!(),true);
+        let delta = target.correction(sub3(a.angular,b.angular));
+        let impulse = geometry::assembly_inertia::multiply(matrix,delta);
+        let next = align::cap(add3(old,scale3(impulse,relax)),limit);
+        let change = sub3(next,old);
+        Ok((next,first(change),second(change)))
+    }
+
     pub(crate) fn new(offset: [f64;3], rotation: [f64;9], goal: [f64;9], support: [f64;3],
         kind: i64, look: Option<[f64;3]>, gain: f64, speed: f64, torque: f64) -> Self {
         Self { drive: Drive { frame: velocity::Frame::simple(false), offset, rotation, goal,

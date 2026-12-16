@@ -875,6 +875,53 @@ mod scene_cache_tests {
     use rove_client_core::world::WorldStore;
 
     #[test]
+    fn owned_alignment_reacts_at_both_attachments_and_splits_rigid_correction() {
+        let parents = HashMap::from([("Part".into(),"BasePart".into()),
+            ("AlignPosition".into(),"Constraint".into()),("AlignOrientation".into(),"Constraint".into())]);
+        for (rigid, arm) in [(false,1.), (true,0.), (true,1.)] {
+            let store = created(json!([
+                {"id":"ws","class_name":"Workspace","properties":{"Gravity":0.}},
+                {"id":"1:1","class_name":"Part","parent":"ws","received_creation_complete":true,
+                    "properties":{"Mass":2.,"Size":{"$vector3":[2,2,2]},"NetworkOwnerV3":9,"CanCollide":false}},
+                {"id":"1:2","class_name":"Part","parent":"ws","received_creation_complete":true,
+                    "properties":{"Mass":4.,"Size":{"$vector3":[2,2,2]},"NetworkOwnerV3":9,"CanCollide":false}},
+                {"id":"a","class_name":"Attachment","parent":"1:1","properties":{"CFrame":{
+                    "position":[0,arm,0],"rotation":[1,0,0,0,1,0,0,0,1]}}},
+                {"id":"b","class_name":"Attachment","parent":"1:2","properties":{"CFrame":{
+                    "position":[0,arm,0],"rotation":[0,-1,0,1,0,0,0,0,1]}}},
+                {"id":"pull","class_name":"AlignPosition","parent":"ws","received_creation_complete":true,
+                    "properties":{"Attachment0":{"$ref":"a"},"Attachment1":{"$ref":"b"},
+                        "ApplyAtCenterOfMass":rigid,"RigidityEnabled":rigid,"MaxForce":48.,"ReactionForceEnabled":true}},
+                {"id":"turn","class_name":"AlignOrientation","parent":"ws","received_creation_complete":true,
+                    "properties":{"Attachment0":{"$ref":"a"},"Attachment1":{"$ref":"b"},
+                        "RigidityEnabled":rigid,"MaxTorque":16.,"ReactionTorqueEnabled":true}}
+            ]));
+            let view = store.view();
+            let mut owner = OwnedPartPoses::default();
+            for (id,x) in [("1:1",0.),("1:2",9.)] {
+                owner.observe(&[json!({"kind":"OwnedPartCFrame","instance_id":id,"received_sequence":7,
+                    "created_sequence":view.read_only_node(id).unwrap().created_sequence(),"received_owner":9,
+                    "cframe":{"$cframe":{"position":[x,0,0],"rotation":[1,0,0,0,1,0,0,0,1]}}})]);
+            }
+            owner.advance(&view,&parents,9,true,0.);
+            let step = owner.advance(&view,&parents,9,true,1./240.);
+            assert_eq!(step.parts.len(),2,"{:?}",owner.simulation.skipped);
+            let (a,b) = (&step.parts[0],&step.parts[1]);
+            assert!((a.linear[0]+2.*b.linear[0]).abs()<1e-8);
+            assert!((a.angular[2]+2.*b.angular[2]).abs()<1e-8);
+            if rigid {
+                // The velocity solver closes the gap at the attachments. At a
+                // +Y offset the angular contribution to X velocity is -arm * omega_z.
+                let point_x = |p: &PartFrame| p.position[0] - arm * p.angular[2] / 240.;
+                assert!((point_x(a)-6.).abs()<1e-8 && (point_x(b)-6.).abs()<1e-8,"{a:?} {b:?}");
+                assert!((a.rotation[0]-0.5).abs()<1e-8 && (b.rotation[3]+0.5).abs()<1e-8,"{a:?} {b:?}");
+            } else {
+                assert!((a.linear[0]-0.1).abs()<1e-8 && (a.angular[2]+0.1).abs()<1e-8,"{a:?}");
+            }
+        }
+    }
+
+    #[test]
     fn owned_reaction_drives_preserve_momentum_on_unequal_boxes_in_either_order() {
         let parents = HashMap::from([("Part".into(),"BasePart".into()),
             ("LinearVelocity".into(),"Constraint".into()),("AngularVelocity".into(),"Constraint".into())]);

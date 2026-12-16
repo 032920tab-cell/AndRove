@@ -129,9 +129,16 @@ fn solve(
     let mut changes = vec![[[0.; 3]; 2]; members.len()];
     let mut degree = vec![[0usize; 2]; members.len()];
     for (row, &(i, j)) in rows.iter().zip(links) {
-        let axis = usize::from(row.angular.is_some());
+        let axis = usize::from(
+            row.angular.is_some()
+                || matches!(row.alignment, Some(scene::Alignment::Orientation(_))),
+        );
         degree[i][axis] += 1;
         degree[j][axis] += 1;
+        if matches!(&row.alignment,Some(scene::Alignment::Position(d)) if !d.centered) {
+            degree[i][1] += 1;
+            degree[j][1] += 1;
+        }
     }
     while dt > 1e-12 {
         let h = dt.min(1. / 240.);
@@ -142,9 +149,42 @@ fn solve(
             for ((row, &(i, j)), previous) in rows.iter().zip(links).zip(&mut old) {
                 let (a, b) = (&members[i], &members[j]);
                 let (p, q) = (&a.solved.frame, &b.solved.frame);
-                let axis = usize::from(row.angular.is_some());
+                let axis = usize::from(
+                    row.angular.is_some()
+                        || matches!(row.alignment, Some(scene::Alignment::Orientation(_))),
+                );
                 let relax = 1. / degree[i][axis].max(degree[j][axis]) as f64;
-                let (next, da, db) = if let Some(d) = &row.linear {
+                let (next, da, db) = if let Some(scene::Alignment::Position(d)) = &row.alignment {
+                    let relax = if d.centered {
+                        relax
+                    } else {
+                        relax.min(1. / degree[i][1].max(degree[j][1]) as f64)
+                    };
+                    let (next, wa, wb) = d.solve_point(
+                        p,
+                        a.mass,
+                        a.inverse,
+                        h,
+                        0.,
+                        *previous,
+                        relax,
+                        Some((q, b.mass, b.inverse)),
+                        row.reference_axes,
+                    )?;
+                    for k in 0..3 {
+                        changes[i][1][k] += wa[k];
+                        changes[j][1][k] -= wb[k];
+                        largest = largest.max(wa[k].abs()).max(wb[k].abs());
+                    }
+                    let impulse: [f64; 3] = std::array::from_fn(|k| next[k] - previous[k]);
+                    (
+                        next,
+                        impulse.map(|x| x / a.mass),
+                        impulse.map(|x| x / b.mass),
+                    )
+                } else if let Some(scene::Alignment::Orientation(d)) = &row.alignment {
+                    d.pair(p, a.inverse, q, b.inverse, h, *previous, relax)?
+                } else if let Some(d) = &row.linear {
                     let inv = 1. / a.mass + 1. / b.mass;
                     let relative = std::array::from_fn(|k| p.linear[k] - q.linear[k]);
                     let next = d.project(&q.rotation, relative, h * inv, *previous, relax);
