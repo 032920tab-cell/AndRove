@@ -9,8 +9,7 @@
 //! the latter: it moves the anchored "I AM SUNC_0" part onto the idle character
 //! and waits for its Touched connection to run.
 //!
-//! Only parts with a local Touched or TouchEnded connection are tested, against
-//! each part of the character once a frame. Oriented boxes cull distant
+//! Either side can own the Touched or TouchEnded connection. Oriented boxes cull distant
 //! pairs before either side needs its detailed collision geometry.
 //!
 //! The same holds for a received unanchored part this client owns (simulates)
@@ -162,6 +161,7 @@ fn in_workspace(ctx: &world::WorldRef, id: &str, workspace: &str) -> bool {
     for _ in 0..512 {
         match current {
             Some(parent) if parent == workspace => return true,
+            Some(parent) if world.nodes.class_name(&parent) == Some("WorldModel") => return false,
             Some(parent) => current = world.nodes.live_parent(&parent),
             None => return false,
         }
@@ -265,9 +265,10 @@ pub(super) fn step(lua: &Lua, ctx: &world::WorldRef) -> mlua::Result<()> {
         .map(|character| world::descendants(ctx, character))
         .unwrap_or_default()
         .into_iter()
-        .filter(|id| can_touch(ctx, id))
+        .filter(|id| can_touch(ctx, id) && in_workspace(ctx, id, &workspace))
         .filter_map(|id| Box3::of(ctx, &id).map(|shape| (id, shape, None)))
         .collect();
+    let character_count = parts.len();
     for id in owned_movers(lua, ctx, &workspace, character.as_deref()) {
         if let Some(shape) = Box3::of(ctx, &id) {
             parts.push((id, shape, None));
@@ -284,27 +285,50 @@ pub(super) fn step(lua: &Lua, ctx: &world::WorldRef) -> mlua::Result<()> {
             }
         }
         let listeners: BTreeSet<&String> = observed.values().flatten().collect();
+        // A listener on a limb or owned mover needs passive scenery too.
+        // Scan the shared broad phase once for the listening bodies only;
+        // CanQuery and CanCollide are independent of touch eligibility.
+        let mut nearby = Vec::new();
+        let mut watched = Vec::new();
+        for (index,(id, shape, _)) in parts.iter().enumerate() {
+            if listeners.contains(id) { watched.push((index,*shape)); }
+        }
+        if !watched.is_empty() {
+            let low = std::array::from_fn(|i| watched.iter().map(|(_,s)| s.center[i]-s.extents[i])
+                .fold(f64::INFINITY, f64::min) - CONTACT_MARGIN);
+            let high = std::array::from_fn(|i| watched.iter().map(|(_,s)| s.center[i]+s.extents[i])
+                .fold(f64::NEG_INFINITY, f64::max) + CONTACT_MARGIN);
+            let w = ctx.borrow();
+            let rows = geometry::RayCache::navigation_rows(&w);
+            for id in rows.navigation_candidates(low, high) {
+                if observed.values().any(|ids| ids.contains(id)) { continue; }
+                let Some(shape) = Box3::of(ctx, id) else { continue };
+                if !watched.iter().any(|(_, s)| shape.overlaps(s)) { continue; }
+                nearby.push((id.to_owned(),shape));
+                if nearby.len() == MAX_LISTENERS { break; }
+            }
+        }
         let mut groups = None;
-        for listener in listeners.into_iter().take(MAX_LISTENERS) {
-            // A character part listening is not tested against the
-            // character; a listening owned mover is still touched by others.
-            let is_character_part = parts.iter().any(|(id, _, _)| id == listener)
-                && !lua.app_data_ref::<OwnedMovers>().is_some_and(|m| m.0.iter().any(|id| id == listener));
-            if is_character_part
-                || !ctx.borrow().nodes.is_live(listener)
+        let direct = listeners.iter().copied().take(MAX_LISTENERS).map(|id| (id,None));
+        for (listener, passive) in direct.chain(nearby.iter().map(|(id,s)| (id,Some(*s)))) {
+            if !ctx.borrow().nodes.is_live(listener)
                 || !can_touch(ctx, listener)
                 || !in_workspace(ctx, listener, &workspace)
             {
                 continue;
             }
-            let Some(shape) = Box3::of(ctx, listener) else { continue };
+            let Some(shape) = passive.or_else(|| Box3::of(ctx, listener)) else { continue };
             if !shape.bounds_overlap(min, max) {
                 continue;
             }
             let mut detail = None;
-            for (id, part_shape, cached) in &mut parts {
+            let own_limb = parts[..character_count].iter().any(|(id,_,_)| id == listener);
+            let count = if passive.is_some() { watched.len() } else { parts.len() };
+            for i in 0..count {
+                let index = if passive.is_some() { watched[i].0 } else { i };
+                let (id, part_shape, cached) = &mut parts[index];
                 let part = &*id;
-                if part == listener {
+                if part == listener || (own_limb && index < character_count) {
                     continue;
                 }
                 if current.len() < MAX_PAIRS

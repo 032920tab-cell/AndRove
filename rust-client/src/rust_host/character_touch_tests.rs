@@ -251,6 +251,31 @@ fn oriented_boxes_separate_on_a_diagonal_gap_their_bounds_miss() {
 }
 
 #[test]
+fn character_only_listener_finds_unobserved_parts_in_its_world() {
+    let mut wall = part("wall","Wall","ws",true,[3.,1.,2.],[0.,5.,0.]);
+    wall["properties"]["CanQuery"] = json!(false);
+    let (lua,ctx,sched) = setup_with(true,vec![wall,
+        json!({"id":"preview","class_name":"WorldModel","name":"Preview","parent":"ws"}),
+        part("other","Other","preview",true,[3.,1.,2.],[0.,5.,0.])]);
+    lua.load(r#"
+        events = {}
+        local head = workspace.Tester.Head
+        head.Touched:Connect(function(p) table.insert(events,"+"..p.Name) end)
+        head.TouchEnded:Connect(function(p) table.insert(events,"-"..p.Name) end)
+    "#).exec().unwrap();
+    pump(&lua,&ctx,&sched,3);
+    assert_eq!(eval::<String>(&lua,"return table.concat(events,',')"),"+Wall");
+    lua.load(r#"
+        assert(workspace.Tester.Head:GetTouchingParts()[1] == workspace.Wall)
+        workspace.Wall.Touched:Connect(function() end)
+    "#).exec().unwrap();
+    pump(&lua,&ctx,&sched,2);
+    lua.load("workspace.Wall.Position = Vector3.new(100,5,0)").exec().unwrap();
+    pump(&lua,&ctx,&sched,2);
+    assert_eq!(eval::<String>(&lua,"return table.concat(events,',')"),"+Wall,-Wall");
+}
+
+#[test]
 fn live_character_queries_and_events_follow_collision_group_changes() {
     let (lua, ctx, sched) = setup(true);
     world::set_engine_property(&ctx,"ws","CollisionGroups",json!("Default^0^1\\Ghost^1^2"),None).unwrap();
