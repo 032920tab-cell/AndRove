@@ -206,6 +206,7 @@ struct OwnedMovers {
     world: u64,
     ids: BTreeSet<Arc<str>>,
     next_cleanup: usize,
+    validated: Option<(u64, (u64,u64), Option<String>, String)>,
 }
 
 /// Remember a received part this client owns that a script just moved, so its
@@ -215,11 +216,12 @@ pub(crate) fn note_owned_mover(lua: &Lua, ctx: &world::WorldRef, id: &str) {
     let mut movers = lua.remove_app_data::<OwnedMovers>()
         .filter(|m|m.world == world.uid)
         .unwrap_or_else(|| OwnedMovers {
-            world: world.uid, ids: BTreeSet::new(), next_cleanup: 256,
+            world: world.uid, ids: BTreeSet::new(), next_cleanup: 256, validated: None,
         });
     if !movers.ids.contains(id) {
         if let Some(shared) = world.nodes.shared_id(id) {
             movers.ids.insert(shared);
+            movers.validated = None;
         }
         // Without listeners there is no frame scan. Reclaim destroyed
         // IDs on geometric growth instead of scanning on every write.
@@ -231,28 +233,36 @@ pub(crate) fn note_owned_mover(lua: &Lua, ctx: &world::WorldRef, id: &str) {
     lua.set_app_data(movers);
 }
 
-/// The remembered movers that are still live, unanchored, touchable parts in
-/// Workspace and not part of `character`; the rest are forgotten.
+// Terrain can occupy sparse cells outside its nominal box. Unknown
+// poses and large listener sets also use the full candidate path.
+fn listener_region(ctx: &world::WorldRef, listeners: &BTreeSet<&str>, count: usize)
+    -> Option<([f64;3],[f64;3])> {
+    if count < 32 || listeners.is_empty() || listeners.len() > 16 { return None; }
+    let mut low = [f64::INFINITY;3];
+    let mut high = [f64::NEG_INFINITY;3];
+    for &id in listeners {
+        if ctx.borrow().nodes.class_name(id) == Some("Terrain") { return None; }
+        let b = Box3::of(ctx,id)?;
+        for i in 0..3 {
+            low[i] = low[i].min(b.center[i]-b.extents[i]-CONTACT_MARGIN);
+            high[i] = high[i].max(b.center[i]+b.extents[i]+CONTACT_MARGIN);
+        }
+    }
+    Some((low,high))
+}
+
 fn owned_movers(lua: &Lua, ctx: &world::WorldRef, workspace: &str, character: Option<&str>,
-    poll: Option<&str>) -> Vec<Arc<str>> {
+    poll: bool, listeners: &BTreeSet<&str>) -> Vec<Arc<str>> {
     let eligible = |id: &Arc<str>| {
         ctx.borrow().nodes.is_live(id)
             && local_physics::read_bool(ctx, id, "Anchored") != Some(true)
             && in_workspace(ctx, id, workspace)
             && character.is_none_or(|character| !in_workspace(ctx, id, character))
     };
-    if let Some(target) = poll {
+    if poll {
         let Some(movers) = lua.app_data_ref::<OwnedMovers>()
             .filter(|m| m.world == ctx.borrow().uid) else { return Vec::new() };
-        // One endpoint bounds every possible hit. Cull before reading
-        // ancestry and properties; never prune distant movers on a poll.
-        // Terrain can represent sparse cells outside its nominal box.
-        let region = if movers.ids.len() >= 32 && ctx.borrow().nodes.class_name(target) != Some("Terrain") {
-            Box3::of(ctx,target).map(|b| (
-                std::array::from_fn(|i| b.center[i]-b.extents[i]-CONTACT_MARGIN),
-                std::array::from_fn(|i| b.center[i]+b.extents[i]+CONTACT_MARGIN),
-            ))
-        } else { None };
+        let region = listener_region(ctx,listeners,movers.ids.len());
         let w = ctx.borrow();
         let bounds = region.map(|(low,high)| (geometry::RayCache::navigation_rows(&w),low,high));
         return movers.ids.iter().filter(|id| {
@@ -262,10 +272,28 @@ fn owned_movers(lua: &Lua, ctx: &world::WorldRef, workspace: &str, character: Op
     }
     let Some(mut movers) = lua.remove_app_data::<OwnedMovers>()
         .filter(|m|m.world == ctx.borrow().uid) else { return Vec::new() };
-    movers.ids.retain(eligible);
+    // Pose-only edits do not change ancestry or anchoring. Revalidate
+    // on topology changes, new movers, or an incomplete change journal.
+    let w = ctx.borrow();
+    let header = w.nodes.header_epoch();
+    let reusable = movers.validated.as_ref().is_some_and(|(epoch,cursor,owner,root)| {
+        if *epoch != header || owner.as_deref() != character || root != workspace { return false; }
+        let mut changed = false;
+        w.nodes.general_changes_since(*cursor,|id| changed |= movers.ids.contains(id)) && !changed
+    });
+    if !reusable {
+        movers.ids.retain(eligible);
+        movers.validated = Some((header,w.nodes.sync_cursor(),character.map(str::to_owned),workspace.to_owned()));
+    } else if let Some(state) = &mut movers.validated {
+        state.1 = w.nodes.sync_cursor();
+    }
     movers.next_cleanup = movers.ids.len().saturating_mul(2).max(256);
     // CanTouch may be disabled temporarily without ending ownership.
-    let live = movers.ids.iter().filter(|id| can_touch(ctx,id)).cloned().collect();
+    let region = listener_region(ctx,listeners,movers.ids.len());
+    let bounds = region.map(|(low,high)| (geometry::RayCache::navigation_rows(&w),low,high));
+    let live = movers.ids.iter().filter(|id|
+        bounds.as_ref().is_none_or(|(rows,low,high)| rows.may_touch_bounds(id,*low,*high))
+            && can_touch(ctx,id)).cloned().collect();
     if !movers.ids.is_empty() { lua.set_app_data(movers); }
     live
 }
@@ -333,10 +361,7 @@ fn sample(lua: &Lua, ctx: &world::WorldRef, listeners: &BTreeSet<&str>)
 
 fn sample_into(lua: &Lua, ctx: &world::WorldRef, listeners: &BTreeSet<&str>,
     mut current: Contacts<'_>) -> Option<()> {
-    let poll = match &current {
-        Contacts::Events(_) => None,
-        Contacts::Poll(id,_) => Some(*id),
-    };
+    let poll = matches!(current,Contacts::Poll(..));
     let character = local_physics::live_driven_character(lua, ctx);
     let has_movers = lua.app_data_ref::<OwnedMovers>()
         .is_some_and(|movers| movers.world == ctx.borrow().uid && !movers.ids.is_empty());
@@ -354,7 +379,7 @@ fn sample_into(lua: &Lua, ctx: &world::WorldRef, listeners: &BTreeSet<&str>,
         .filter_map(|id| Box3::of(ctx, &id).map(|shape| (id.into(), shape, None)))
         .collect();
     let character_count = parts.len();
-    for id in owned_movers(lua, ctx, &workspace, character.as_deref(), poll) {
+    for id in owned_movers(lua, ctx, &workspace, character.as_deref(), poll, listeners) {
         if let Some(shape) = Box3::of(ctx, &id) {
             parts.push((id, shape, None));
         }

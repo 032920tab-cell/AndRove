@@ -290,11 +290,11 @@ fn owned_movers_are_unique_and_scoped_to_their_world() {
     let (lua,first,_) = setup_with(false,vec![body.clone()]);
     let (_other,second,_) = setup_with(false,vec![body]);
     for _ in 0..3 { note_owned_mover(&lua,&first,"body"); }
-    assert_eq!(owned_movers(&lua,&first,"ws",None,Some("sensor")).len(),1);
-    assert!(owned_movers(&lua,&second,"ws",None,Some("sensor")).is_empty());
+    assert_eq!(owned_movers(&lua,&first,"ws",None,true,&BTreeSet::from(["sensor"])).len(),1);
+    assert!(owned_movers(&lua,&second,"ws",None,true,&BTreeSet::from(["sensor"])).is_empty());
     note_owned_mover(&lua,&second,"body");
-    assert!(owned_movers(&lua,&first,"ws",None,Some("sensor")).is_empty());
-    assert_eq!(owned_movers(&lua,&second,"ws",None,None).len(),1);
+    assert!(owned_movers(&lua,&first,"ws",None,true,&BTreeSet::from(["sensor"])).is_empty());
+    assert_eq!(owned_movers(&lua,&second,"ws",None,false,&BTreeSet::new()).len(),1);
 }
 
 #[test]
@@ -318,13 +318,28 @@ fn polling_one_sensor_tracks_movers_entering_and_leaving_cached_bounds() {
     let start = Instant::now();
     for _ in 0..100 { assert_eq!(poll(),["moving511"]); }
     eprintln!("100 sensor polls, 512 movers: {:?}",start.elapsed());
+    let listeners = BTreeSet::from(["sensor"]);
+    let active = || sample(&lua,&ctx,&listeners).unwrap();
+    let start = Instant::now();
+    for _ in 0..100 {
+        assert_eq!(active(),BTreeSet::from([("moving511".into(),"sensor".into())]));
+    }
+    eprintln!("100 event samples, 512 movers: {:?}",start.elapsed());
     lua.load(r#"
         workspace.Moving511.Position=Vector3.zero
         workspace.Sensor.Position=workspace.Moving32.Position
     "#).exec().unwrap();
     assert_eq!(poll(),["moving32"]);
+    assert_eq!(active(),BTreeSet::from([("moving32".into(),"sensor".into())]));
     lua.load("workspace.Moving32.CanTouch=false").exec().unwrap();
     assert!(poll().is_empty());
+    assert!(active().is_empty());
+    lua.load("workspace.Moving77.Anchored=true").exec().unwrap();
+    assert!(active().is_empty());
+    assert!(!lua.app_data_ref::<OwnedMovers>().unwrap().ids.contains("moving77"));
+    lua.load("workspace.Moving78.Parent=game.Store").exec().unwrap();
+    assert!(active().is_empty());
+    assert!(!lua.app_data_ref::<OwnedMovers>().unwrap().ids.contains("moving78"));
     lua.load(r#"
         local terrain = workspace.Terrain
         terrain:FillBlock(CFrame.new(1502,82,2),Vector3.one*4,Enum.Material.Rock)
