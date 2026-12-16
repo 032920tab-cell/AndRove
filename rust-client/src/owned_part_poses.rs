@@ -35,6 +35,8 @@ struct TopologyCache {
     idle_ticks: u16,
     characters: HashSet<Arc<str>>,
     connected: HashSet<Arc<str>>,
+    hinge_frames: HashMap<Arc<str>,bool>,
+    pending_frames: HashSet<Arc<str>>,
     pending_enabled: Vec<String>,
 }
 
@@ -113,6 +115,12 @@ impl OwnedPartPoses {
             .lifecycle_actions()
             .is_some_and(|actions| {
                 actions.iter().any(|a| {
+                    if t.ready && !t.hinge_frames.is_empty() &&
+                        (a["fields"].get("CFrame").is_some() || a["fields"].get("Transform").is_some()) {
+                        if let Some((id,_)) = a["id"].as_str().and_then(|id|t.hinge_frames.get_key_value(id)) {
+                            t.pending_frames.insert(id.clone());
+                        }
+                    }
                     if t.ready && a["fields"].get("Enabled").is_some() {
                         // Resolve class against the committed view. UI and
                         // effect toggles must not trigger a world scan.
@@ -138,8 +146,9 @@ impl OwnedPartPoses {
             })
         {
             t.ready = false;
+            t.pending_frames.clear();
             t.pending_enabled.clear();
-            if t.idle_ticks > 0 && (t.characters.capacity() > 0 || t.connected.capacity() > 0) {
+            if t.idle_ticks > 0 && (t.characters.capacity() > 0 || t.connected.capacity() > 0 || t.hinge_frames.capacity()>0) {
                 *t = TopologyCache::default();
             }
         }
@@ -149,15 +158,24 @@ impl OwnedPartPoses {
         let mut topology = self.topology.borrow_mut();
         topology.used_this_tick = true;
         topology.idle_ticks = 0;
-        if topology.ready && !topology.pending_enabled.drain(..).any(|id|
+        // A bone may animate every frame. Only a transition between usable
+        // and missing/malformed frames affects the connectivity guard.
+        let t = &mut *topology;
+        let pose_changed = t.pending_frames.drain().any(|id|
+            t.hinge_frames.get(&id).copied()!=Some(crate::owned_part_scene::attachment_frame_ready(view,&id)));
+        if topology.ready && !pose_changed && !topology.pending_enabled.drain(..).any(|id|
             view.class_name(&id).is_some_and(|class| assembly_link(class,parents))) {
             return;
         }
         let TopologyCache {
             characters,
             connected,
+            hinge_frames,
+            pending_enabled,
             ..
         } = &mut *topology;
+        pending_enabled.clear();
+        hinge_frames.clear();
         characters.clear();
         connected.clear();
         view.for_each_node(|node| {
@@ -173,8 +191,18 @@ impl OwnedPartPoses {
             }
             // Keep incomplete replicated hinges guarded until both endpoints
             // are available. Complete hinges are solved as independent bodies.
-            if node.class_name()=="HingeConstraint" && crate::owned_part_scene::hinge_ready(view,node.id()) {
-                return;
+            if node.class_name()=="HingeConstraint" {
+                for key in ["Attachment0","Attachment1"] {
+                    let Some(reference) = node.property(key) else { continue };
+                    let Some(mut id) = reference["$ref"].as_str() else { continue };
+                    for _ in 0..256 {
+                        if !matches!(view.class_name(id),Some("Bone"|"Attachment")) || hinge_frames.contains_key(id) { break; }
+                        hinge_frames.insert(shared_node_id(view,id),crate::owned_part_scene::attachment_frame_ready(view,id));
+                        let Some(parent) = view.parent(id) else { break };
+                        id = parent;
+                    }
+                }
+                if crate::owned_part_scene::hinge_ready(view,node.id()) { return; }
             }
             if node.class_name() == "WeldConstraint" || is_a(node.class_name(), "JointInstance", parents) {
                 // Use the same endpoint precedence as the received weld solver.
@@ -207,6 +235,9 @@ impl OwnedPartPoses {
         }
         if connected.capacity() > connected.len().saturating_mul(4).max(64) {
             connected.shrink_to(connected.len().max(16));
+        }
+        if hinge_frames.capacity()>hinge_frames.len().saturating_mul(4).max(32) {
+            hinge_frames.shrink_to_fit();
         }
         topology.ready = true;
     }
@@ -397,7 +428,8 @@ impl OwnedPartPoses {
         } else {
             t.idle_ticks = t.idle_ticks.saturating_add(1);
             if (!t.ready || t.idle_ticks >= TOPOLOGY_IDLE_RESET_TICKS)
-                && (t.characters.capacity() > 0 || t.connected.capacity() > 0 || t.pending_enabled.capacity()>0)
+                && (t.characters.capacity() > 0 || t.connected.capacity() > 0 || t.pending_enabled.capacity()>0
+                    || t.hinge_frames.capacity()>0 || t.pending_frames.capacity()>0)
             {
                 *t = TopologyCache::default();
             }

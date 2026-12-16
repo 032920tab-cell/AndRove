@@ -301,6 +301,48 @@ fn joint_enable_changes_release_and_reconnect_independent_parts() {
 }
 
 #[test]
+fn hinge_membership_tracks_late_nested_attachment_frames() {
+    let mut store = world();
+    store.apply_delta(&json!({"version":1,"delta":true,"sequence":15,"actions":[
+        {"sequence":11,"kind":"create","node":{"id":"1:8","class_name":"Part","parent":"workspace","properties":{}}},
+        {"sequence":12,"kind":"create","node":{"id":"bone","class_name":"Bone","parent":"1:7","properties":{}}},
+        {"sequence":13,"kind":"create","node":{"id":"socket","class_name":"Attachment","parent":"bone",
+            "properties":{"CFrame":{"position":[0,0,0],"rotation_id":2}}}},
+        {"sequence":14,"kind":"create","node":{"id":"other","class_name":"Attachment","parent":"1:8",
+            "properties":{"CFrame":{"position":[0,0,0],"rotation_id":2}}}},
+        {"sequence":15,"kind":"create","node":{"id":"hinge","class_name":"HingeConstraint","parent":"workspace",
+            "properties":{"Attachment0":{"$ref":"socket"},"Attachment1":{"$ref":"other"}}}}
+    ]})).unwrap();
+    let mut model = OwnedPartPoses::default();
+    let schema = parents();
+    model.ensure_topology(&store.view(),&schema);
+    assert!(model.topology.borrow().connected.contains("1:7"));
+    let pose = json!({"position":[0,1,0],"rotation_id":2});
+    for (seq,id,fields,ready) in [
+        (16,"1:8",json!({"CFrame":pose}),false),
+        (17,"bone",json!({"CFrame":pose}),true),
+        (18,"bone",json!({"Transform":{}}),false),
+        (19,"bone",json!({"Transform":pose}),true),
+        (20,"other",json!({"CFrame":{}}),false),
+        (21,"other",json!({"CFrame":pose}),true),
+    ] {
+        let delta = json!({"version":1,"delta":true,"sequence":seq,"actions":[
+            {"kind":"set","sequence":seq,"id":id,"fields":fields}
+        ]});
+        store.apply_delta(&delta).unwrap();
+        model.observe_replication(&SessionRecord {
+            packet_kind:131,world_sequence:seq,world_delta:delta.into(),events:vec![],
+            pings:vec![],tags:vec![],regions:vec![],metadata:vec![],property_changes:vec![],
+        });
+        assert!(model.topology.borrow().ready);
+        model.ensure_topology(&store.view(),&schema);
+        for part in ["1:7","1:8"] {
+            assert_eq!(model.topology.borrow().connected.contains(part),!ready,"{seq} {part}");
+        }
+    }
+}
+
+#[test]
 fn nested_constraint_and_internal_weld_endpoints_follow_rebinding() {
     let mut store = world();
     store.apply_delta(&json!({"version":1,"delta":true,"sequence":15,"actions":[

@@ -663,6 +663,13 @@ pub(crate) fn attachment_part<'a>(view: &'a WorldView, id: &'a str) -> Option<&'
     None
 }
 
+pub(crate) fn attachment_frame_ready(view:&WorldView,id:&str) -> bool {
+    use crate::character_contacts::parse_frame;
+    field(view,id,"CFrame").is_some_and(|v|parse_frame(&v).is_some()) &&
+        (view.class_name(id)!=Some("Bone") ||
+            view.get_property(id,"Transform").is_none_or(|v|parse_frame(&v).is_some()))
+}
+
 fn attachment_pose(view: &WorldView, id: &str, part: &str) -> Option<crate::character_contacts::Frame> {
     use crate::character_contacts::{mul, parse_frame};
     let mut pose = ([0.;3], rove_client_core::physics::IDENTITY_ROTATION);
