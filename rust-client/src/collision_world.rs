@@ -307,11 +307,15 @@ impl Collider {
                 if c < 0.0 {
                     return None;
                 }
-                let disc = b * b - c;
-                if disc < 0.0 {
+                // Squaring the distance along a long ray can round away
+                // the entire radius. Use the perpendicular offset instead.
+                let a = dot(d, d);
+                let offset = cross(o, d);
+                let disc = a * r * r - dot(offset, offset);
+                if disc < 0.0 || a == 0.0 {
                     return None;
                 }
-                let t = -b - disc.sqrt();
+                let t = (-b - disc.sqrt()) / a;
                 (t >= 0.0 && t <= max).then(|| (t, normalize([o[0] + d[0] * t, o[1] + d[1] * t, o[2] + d[2] * t])))
             }
             ShapeKind::Cylinder => {
@@ -324,10 +328,12 @@ impl Collider {
                 let mut best: Option<(f64, Vec3)> = None;
                 // Side.
                 let a = d[1] * d[1] + d[2] * d[2];
-                if a > EPS {
+                // a is squared speed, not speed. Even a shallow approach
+                // can reach the wall before passing the far cap.
+                if a > EPS * EPS {
                     let b = o[1] * d[1] + o[2] * d[2];
-                    let c = o[1] * o[1] + o[2] * o[2] - r * r;
-                    let disc = b * b - a * c;
+                    let offset = o[1] * d[2] - o[2] * d[1];
+                    let disc = a * r * r - offset * offset;
                     if disc >= 0.0 {
                         let t = (-b - disc.sqrt()) / a;
                         let x = o[0] + d[0] * t;
@@ -1372,6 +1378,29 @@ mod tests {
         let inside = world.raycast([10., 0., 10.], dir, 1500., &mut scratch).unwrap();
         assert_eq!(inside.collider, 65);
         assert!(scratch.capacity() <= 256, "scratch capacity {}", scratch.capacity());
+    }
+
+    #[test]
+    fn distant_curved_hits_preserve_radius_and_normal() {
+        for kind in [ShapeKind::Ball, ShapeKind::Cylinder] {
+            let shape = Collider::new(kind, [0.; 3], I, [2.; 3], false).unwrap();
+            let dir = [0., 0., 1.];
+            assert_eq!(shape.raycast([0., 1.01, -1e9], dir, 2e9), None);
+            assert_eq!(shape.raycast([0., 0., -1e9], dir, 2e9),
+                Some((1e9 - 1., [0., 0., -1.])));
+            assert_eq!(shape.raycast([0., 0., -1e9], dir, 1e9 - 2.), None);
+        }
+    }
+
+    #[test]
+    fn shallow_rays_hit_cylinder_side_before_end_cap() {
+        let shape = Collider::new(ShapeKind::Cylinder, [0.; 3], I, [200., 2., 2.], false).unwrap();
+        let dir = normalize([1., -0.00002, 0.]);
+        let start = [-100., 1.001, 0.];
+        let (t, normal) = shape.raycast(start, dir, 200.).unwrap();
+        assert!((t - 50. / dir[0]).abs() < 1e-8);
+        assert_eq!(normal, [0., 1., 0.]);
+        assert_eq!(shape.raycast(start, dir, 49.), None);
     }
 
     #[test]

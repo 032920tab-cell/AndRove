@@ -1062,16 +1062,14 @@ fn ray_primitive(
     }
     if shape == 0 || shape == 2 {
         let first = if shape == 2 { 1 } else { 0 };
-        let mut a = 0.;
-        let mut b = 0.;
-        let mut c = -1.;
+        let mut p = [0.; 3];
+        let mut v = [0.; 3];
         for i in first..3 {
-            let p = o[i] / half[i];
-            let v = d[i] / half[i];
-            a += v * v;
-            b += 2. * p * v;
-            c += p * p
+            p[i] = o[i] / half[i];
+            v[i] = d[i] / half[i];
         }
+        let a = dot3(v, v);
+        let b = dot3(p, v);
         let mut best: Option<(f64, [f64; 3])> = None;
         let mut add = |t: f64, n: [f64; 3]| {
             if t.is_finite()
@@ -1085,10 +1083,17 @@ fn ray_primitive(
                 }
             }
         };
-        let disc = b * b - 4. * a * c;
+        // In scaled unit space, |p x v| measures the perpendicular
+        // offset times speed, without subtracting two huge squares.
+        let offset = [
+            p[1] * v[2] - p[2] * v[1],
+            p[2] * v[0] - p[0] * v[2],
+            p[0] * v[1] - p[1] * v[0],
+        ];
+        let disc = a - dot3(offset, offset);
         if a > 0. && disc >= 0. {
             let root = disc.sqrt();
-            for t in [(-b - root) / (2. * a), (-b + root) / (2. * a)] {
+            for t in [(-b - root) / a, (-b + root) / a] {
                 if shape != 2 || (o[0] + t * d[0]).abs() <= half[0] {
                     let mut n = [0.; 3];
                     for i in first..3 {

@@ -999,6 +999,17 @@ fn spherecast_supports_zero_and_positive_radii_oblique_contacts_and_terrain() ->
 }
 
 #[test]
+fn long_rays_keep_scaled_curved_surfaces_and_misses_distinct() {
+    for shape in [0, 2] {
+        let half = [4., 2., 1.];
+        let dir = [0., 0., 2.];
+        assert_eq!(ray_primitive([0., 2.01, -1e9], dir, half, shape, 1e9), None);
+        let hit = ray_primitive([0., 0., -1e9], dir, half, shape, 1e9).unwrap();
+        assert_eq!(hit, ((1e9 - 1.) / 2., [0., 0., -1.]));
+    }
+}
+
+#[test]
 fn raycast_skips_the_part_it_starts_inside() -> mlua::Result<()> {
     let (lua, _world) = spatial_test_world(vec![]);
     let ok: bool = lua
