@@ -513,7 +513,7 @@ const MAX_CELLS_PER_COLLIDER: i64 = 256;
 pub(crate) struct CollisionWorld {
     colliders: Vec<Collider>,
     cell_keys: Vec<(i32, i32)>,
-    /// `cell_starts[k]..cell_starts[k + 1]` is cell k's run; one longer than `cell_keys`.
+    /// Run boundaries, or just the end sentinel when every cell has one item.
     cell_starts: Vec<u32>,
     cell_items: Vec<u32>,
     large: Vec<u32>,
@@ -597,7 +597,13 @@ impl CollisionWorld {
             let (cell, index) = unpack(entry);
             if self.cell_keys.last() != Some(&cell) {
                 self.cell_keys.push(cell);
-                self.cell_starts.push(k as u32);
+                if !self.cell_starts.is_empty() {
+                    self.cell_starts.push(k as u32);
+                }
+            } else if self.cell_starts.is_empty() {
+                // Until the first shared cell, offsets are the identity.
+                // Avoid allocating and writing them for isolated parts.
+                self.cell_starts.extend(0..k as u32);
             }
             self.cell_items.push(index);
         }
@@ -666,11 +672,17 @@ impl CollisionWorld {
     /// The collider indices in cells `(x, z0..=z1)`, cell by cell.
     fn column(&self, x: i32, z0: i32, z1: i32) -> impl Iterator<Item = (i32, &[u32])> + '_ {
         let first = self.cell_keys.partition_point(|&key| key < (x, z0));
+        let single = self.cell_starts.len() == 1;
         self.cell_keys[first..].iter().enumerate()
             .take_while(move |(_, key)| **key <= (x, z1))
             .map(move |(k, &(_, z))| {
                 let k = first + k;
-                (z, &self.cell_items[self.cell_starts[k] as usize..self.cell_starts[k + 1] as usize])
+                let ids = if single {
+                    &self.cell_items[k..k + 1]
+                } else {
+                    &self.cell_items[self.cell_starts[k] as usize..self.cell_starts[k + 1] as usize]
+                };
+                (z, ids)
             })
     }
 
@@ -1069,6 +1081,25 @@ mod tests {
                 .collect();
             assert_eq!(got, expected, "query {q}");
         }
+    }
+
+    #[test]
+    fn sparse_singletons_need_no_offset_array_until_a_shared_cell() {
+        let mut parts = (0..1000).map(|i| Collider::new(ShapeKind::Block,
+            [i as f64 * 64. + 8., 0., 8.], I, [2.; 3], false).unwrap()).collect::<Vec<_>>();
+        let world = CollisionWorld::new(parts.clone());
+        assert_eq!(world.cell_starts, [1000]);
+        let mut hits = Vec::new();
+        let p = parts[999].center;
+        world.query(p, p, &mut hits);
+        assert_eq!(hits, [999]);
+        parts.push(parts[998]);
+        let shared = CollisionWorld::new(parts);
+        let q = shared.collider(998).center;
+        shared.query(q, q, &mut hits);
+        assert_eq!(hits, [998, 1000]);
+        shared.query(p, p, &mut hits);
+        assert_eq!(hits, [999]);
     }
 
     #[test]
