@@ -1982,8 +1982,25 @@ fn weld_offset(node: &rove_client_core::world::ReadOnlyNode) -> Option<WeldOffse
             weld_frame(node.property("CFrame0")?)?,
         )
     } else {
-        let c0 = weld_frame(node.property("C0")?)?;
+        let mut c0 = weld_frame(node.property("C0")?)?;
         let c1 = weld_frame(node.property("C1")?)?;
+        // Match the local joint pose solver. Motor transforms act in
+        // joint space, before the inverse child offset. Missing local
+        // animation fields leave the received rest pose intact.
+        if node.class_name() == "Motor6D" {
+            if let Some(transform) = node.property("Transform") {
+                c0 = frame_mul(c0, weld_frame(transform)?);
+            }
+        }
+        if matches!(node.class_name(), "Motor" | "Motor6D") {
+            if let Some(value) = node.property("CurrentAngle") {
+                let angle = value.as_f64().filter(|a| a.is_finite())?;
+                if angle != 0. {
+                    let (s,c) = angle.sin_cos();
+                    c0 = frame_mul(c0, ([0.;3], [c,-s,0.,s,c,0.,0.,0.,1.]));
+                }
+            }
+        }
         (reference("Part0")?, reference("Part1")?, frame_mul(c0, frame_inverse(c1)))
     };
     Some(WeldOffset { part0, part1, position, rotation })
@@ -2110,7 +2127,8 @@ fn received_surfaces_memo(
             }
             return;
         }
-        if matches!(node.class_name(), "WeldConstraint" | "Weld" | "ManualWeld" | "Snap" | "Glue" | "ManualGlue") {
+        if matches!(node.class_name(), "WeldConstraint" | "Weld" | "ManualWeld" | "Snap"
+            | "Glue" | "ManualGlue" | "Motor" | "Motor6D") {
             // A weld's offset comes from its own properties only: re-read it
             // when its record changed.
             let entry = memo_welds.entry(node.shared_id()).or_insert_with(|| WeldMemo {
@@ -5930,6 +5948,50 @@ mod tests {
         assert!(open.iter().any(|c| near(c, [19.75, 0., -5.], [20.25, 8., 0.])), "open leaf: {open:?}");
         // The handle sits 2 studs along the leaf and 0.5 out: now at (20.5, 4, -4.5).
         assert!(open.iter().any(|c| near(c, [20.0, 3.5, -4.75], [21.0, 4.5, -4.25])), "handle: {open:?}");
+    }
+
+    #[test]
+    fn motor_collider_follows_joint_edits_without_a_root_update() {
+        for class in ["Motor", "Motor6D"] {
+            let mut source = received_world(7.0).to_snapshot();
+            source["nodes"].as_array_mut().unwrap().extend([
+                serde_json::json!({"id":"1:300","class_name":"Part","parent":"1:4","properties":{
+                    "Anchored":true,"CanCollide":false,"Size":{"$vector3":[1,1,1]},
+                    "CFrame":{"position":[20,4,0],"rotation_id":2}}}),
+                serde_json::json!({"id":"1:301","class_name":"Part","parent":"1:4","properties":{
+                    "Anchored":false,"CanCollide":true,"Size":{"$vector3":[4,1,1]},
+                    "CFrame":{"position":[30,4,0],"rotation_id":2}}}),
+                serde_json::json!({"id":"1:302","class_name":class,"parent":"1:300","properties":{
+                    "Part0":{"$ref":"1:300"},"Part1":{"$ref":"1:301"},"Enabled":true,
+                    "C0":{"position":[1,0,0],"rotation_id":2},"C1":{"position":[-2,0,0],"rotation_id":2}}}),
+            ]);
+            let mut world = rove_client_core::world::WorldStore::from_snapshot(&source).unwrap();
+            let parents = test_parents();
+            let mut prediction = LocalPrediction::default();
+            let mut now = 1.;
+            let mut check = |world: &rove_client_core::world::WorldStore, center: [f64;3], half: [f64;3]| {
+                prediction.advance(&world.view(), &parents, "1:2", 42, 7, true, &[], now).unwrap().unwrap();
+                now += COLLIDER_REUSE_SECONDS + 0.01;
+                let surfaces = &prediction.cached_colliders.as_ref().unwrap().surfaces;
+                assert!((0..surfaces.len()).map(|i| surfaces.collider(i as u32)).any(|c| (0..3).all(|i|
+                    (c.center[i]-center[i]).abs()<1e-4 && (c.maximum[i]-c.center[i]-half[i]).abs()<1e-4
+                )), "{class} at {center:?}");
+            };
+            check(&world, [23.,4.,0.], [2.,0.5,0.5]);
+            let fields = if class=="Motor6D" {
+                serde_json::json!({"Transform":{"position":[0,1,0],"rotation":[0,-1,0,1,0,0,0,0,1]}})
+            } else {
+                serde_json::json!({"CurrentAngle":std::f64::consts::FRAC_PI_2})
+            };
+            world.apply_delta(&serde_json::json!({"version":1,"delta":true,"sequence":11,"actions":[
+                {"kind":"set","sequence":11,"id":"1:302","fields":fields}
+            ]})).unwrap();
+            check(&world, [21.,if class=="Motor6D" {7.} else {6.},0.], [0.5,2.,0.5]);
+            world.apply_delta(&serde_json::json!({"version":1,"delta":true,"sequence":12,"actions":[
+                {"kind":"set","sequence":12,"id":"1:302","fields":{"Enabled":false}}
+            ]})).unwrap();
+            check(&world, [30.,4.,0.], [2.,0.5,0.5]);
+        }
     }
 
     #[test]
