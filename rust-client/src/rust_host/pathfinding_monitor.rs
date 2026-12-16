@@ -63,6 +63,24 @@ impl Block {
 }
 
 #[test]
+fn path_monitor_skips_recoloring_but_not_motion_or_collision_changes() {
+    let (lua, ctx, _sched) = crate::rust_host::pathfinding_tests::setup();
+    lua.load("wall=Instance.new('Part',workspace); wall.Anchored=true").exec().unwrap();
+    let mut monitor = Monitor::default();
+    monitor.sample(&ctx.borrow());
+    let initial = monitor.revision;
+    lua.load("wall.Color=Color3.new(1,0,0); wall.Transparency=0.5").exec().unwrap();
+    monitor.sample(&ctx.borrow());
+    assert_eq!(monitor.revision, initial);
+    lua.load("wall.Position=Vector3.new(12,0,0); wall.Transparency=0").exec().unwrap();
+    monitor.sample(&ctx.borrow());
+    assert_eq!(monitor.revision, initial + 1);
+    lua.load("wall.CanCollide=false").exec().unwrap();
+    monitor.sample(&ctx.borrow());
+    assert_eq!(monitor.revision, initial + 2);
+}
+
+#[test]
 fn partial_scans_match_whole_route_changes_across_splits_and_merges() {
     // Exhaust all six-waypoint routes and scan boundaries. The prefix
     // stays unchanged, so a full rescan must give the same event indices.
@@ -110,7 +128,7 @@ impl Monitor {
         let mut dirty = header != self.header;
         if !dirty {
             let known = self.cursor.is_some_and(|cursor| {
-                nodes.changes_since(cursor, |id| {
+                nodes.physics_changes_with_pose_since(cursor, |id, _| {
                     if dirty {
                         return;
                     }

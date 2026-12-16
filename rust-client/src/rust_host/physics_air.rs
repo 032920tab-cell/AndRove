@@ -486,7 +486,7 @@ pub(super) fn wake(
         || !state
             .wind
             .cursor
-            .is_some_and(|cursor| w.nodes.changes_since(cursor, &mut consider))
+            .is_some_and(|cursor| w.nodes.physics_changes_with_pose_since(cursor, |id, _| consider(id)))
     {
         for node in w
             .nodes
@@ -995,6 +995,30 @@ mod checks {
         lua.load("assert(p.Position.Y>1.01,tostring(p.Position))")
             .exec()
             .unwrap();
+    }
+
+    #[test]
+    fn wind_ignores_recoloring_but_rechecks_changed_surfaces() {
+        let (lua, ctx, _) = tests::setup_world(vec![]);
+        world::set_engine_property(&ctx, "ws", "FluidForces",
+            json!({"$enum":{"type":"FluidForces","value":1}}), None).unwrap();
+        lua.load(r#"
+            p=Instance.new("Part",workspace)
+            p.Position=Vector3.new(0,30,0)
+            workspace.GlobalWind=Vector3.new(80,0,0)
+        "#).exec().unwrap();
+        let mut state = LocalPhysicsState::default();
+        state.ensure_world(&ctx);
+        state.idle_header_epoch = ctx.borrow().nodes.header_epoch();
+        wake(&ctx, &mut state, "ws", None);
+        assert_eq!(state.active_roots.len(), 1);
+        state.active_roots.clear();
+        lua.load("p.Color=Color3.new(1,0,0)").exec().unwrap();
+        wake(&ctx, &mut state, "ws", None);
+        assert!(state.active_roots.is_empty());
+        lua.load("p.Size=Vector3.new(8,8,8)").exec().unwrap();
+        wake(&ctx, &mut state, "ws", None);
+        assert_eq!(state.active_roots.len(), 1);
     }
 
     #[test]

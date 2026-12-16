@@ -691,11 +691,12 @@ impl NodeMap {
             }
         })
     }
-    /// Skip whole words of pose-only writes when checking rig references.
+    /// Rig references, root scores and touch ownership cannot change from
+    /// part recolors or pose-only writes. Actor sync still uses changes_since.
     pub(crate) fn general_changes_since(&self, cursor: SyncCursor, mut visit: impl FnMut(&str)) -> bool {
-        self.visit_changes(cursor, |log, start| {
+        self.visit_physics_changes(cursor, |log, start| {
             for word in start / 64..log.poses.len() {
-                let mut general = !log.poses[word];
+                let mut general = !(log.poses[word] | log.visual.get(word).copied().unwrap_or(0));
                 if word == start / 64 {
                     general &= u64::MAX << (start % 64);
                 }
@@ -2519,6 +2520,20 @@ mod tests {
         assert_ne!(restored, updated);
         map.remove("lake");
         assert_ne!(map.terrain_epoch(), restored);
+    }
+
+    #[test]
+    fn rig_changes_ignore_cosmetic_edits_but_preserve_endpoint_edits() {
+        let mut map = NodeMap::default();
+        let start = map.sync_cursor();
+        for i in 0..256 {
+            map.note_visual_write(if i % 2 == 0 { "red" } else { "blue" });
+        }
+        map.record_write("joint", false);
+        map.record_write("moving", true);
+        let mut changed = Vec::new();
+        assert!(map.general_changes_since(start, |id| changed.push(id.to_owned())));
+        assert_eq!(changed, ["joint"]);
     }
 
     #[test]
