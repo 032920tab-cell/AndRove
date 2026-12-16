@@ -5498,6 +5498,45 @@ fn solve_dynamic_collisions(
     let has_hulls = blocks.shapes.present();
     let limits = fixed.as_ref().map(|(c, _)| (*c, no_collide));
     let sweep_heads = blocks.rebuild_solids(order, assemblies);
+    // Height order is not impact order. A panel can start spinning on one
+    // walker and reach another whose initial straight cast was a miss.
+    // Recast after each hit; leave support and resting pairs to the stack pass.
+    let mut resolved_walkers = Vec::new();
+    if order.iter().filter(|&&i| assemblies[i].walk.is_some()).take(2).count() == 2 {
+        let mut elapsed = 0.;
+        loop {
+            let mut next = None;
+            for (rank, &r) in order.iter().enumerate() {
+                let rider = &assemblies[r];
+                if rider.walk.is_none() { continue; }
+                let path = spin::walker_bounds(rider, blocks.shapes.bounds(r, rider));
+                for (deck_rank, &d) in blocks.nearby_from(order, path, 0) {
+                    let deck = &assemblies[d];
+                    if deck.humanoid_id.is_some()
+                        || !spin::walker_bounds(deck, blocks.shapes.bounds(d, deck)).overlaps(&path, 0.)
+                        || resolved_walkers.contains(&(d, r))
+                        || blocks.shapes.landing(rider, deck, d, no_collide).is_some() {
+                        continue;
+                    }
+                    let Some(hit) = blocks.shapes.moving_body_hit(rider, deck, d, no_collide) else { continue };
+                    if hit.time >= elapsed && hit.time < 1.
+                        && next.as_ref().is_none_or(|(_, _, _, _, old): &(_, _, _, _, compound::BodyHit)| hit.time < old.time) {
+                        next = Some((rank, r, deck_rank, d, hit));
+                    }
+                }
+            }
+            let Some((rank, r, deck_rank, d, hit)) = next else { break };
+            let [rider, object] = assemblies.get_disjoint_mut([r,d]).unwrap();
+            elapsed = hit.time;
+            hit.resolve(rider, object, r, substep_contacts, limits.map(|(c,f)| (ctx,c,f)),
+                blocks.summaries.as_deref_mut(), blocks.substep);
+            blocks.shapes.refresh(d, object);
+            blocks.moved(rank, r, rider);
+            blocks.moved(deck_rank, d, object);
+            resolved_walkers.push((d,r));
+        }
+        resolved_walkers.sort_unstable();
+    }
     for (rank, &first) in order.iter().enumerate() {
         let mut next = rank + 1;
         while next < order.len() {
@@ -5523,6 +5562,7 @@ fn solve_dynamic_collisions(
             let mut landing = None;
             let mut body_hit = None;
             if let Some((r, d)) = walker {
+                if resolved_walkers.binary_search(&(d,r)).is_ok() { continue; }
                 let rider = &assemblies[r];
                 if let Some(hit) = blocks.shapes.landing(rider, &assemblies[d], d, no_collide) {
                     if hit.time > 1e-7 && order.len() > 2 {

@@ -2249,17 +2249,18 @@ fn moving_thin_rail_hits_between_torso_samples_at_the_actual_contact_height() {
 
 #[test]
 fn walker_induced_spin_hits_second_character_on_outgoing_arc() {
-    for touch in [false, true] {
+    for (touch, height) in [(false, 3.2), (true, 3.2), (false, 2.9), (true, 2.9)] {
         run_after(&format!(r#"
             workspace.Gravity=0
-            local panel=block(-4,3.1,2,.2,1,6)
+            root.CFrame=CFrame.new(0,53,0)
+            local panel=block(-4,53.1,2,.2,1,6)
             panel.CanTouch={touch}
             panel.Anchored=false
             panel.AssemblyLinearVelocity=v(240,0,0)
             local second=rig:Clone()
             second.Parent=workspace
             local other=second.HumanoidRootPart
-            other.CFrame=CFrame.new(.95,3.2,4.4)
+            other.CFrame=CFrame.new(.95,50+{height},4.4)
             second.Humanoid:Move(Vector3.zero,false)
             h:Move(Vector3.zero,false)
             panel:BindToCollisionSummaries(function(rows)
