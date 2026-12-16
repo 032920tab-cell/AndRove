@@ -27,7 +27,7 @@ fn step_in_scene(scene: &Scene, view: &WorldView, id: &str, root: &str,
         scene.contacts(view,id,&geometry,loads);
         loads.floor_patches.clear();
         loads.ceiling_patches.clear();
-        loads.wall_normals.clear();
+        loads.wall_patches.clear();
         if !loads.peers.is_empty() && loads.primitive.unwrap_or(1)==1 {
             let body = PosedPrimitive { position:frame.position,rotation:frame.rotation,size,shape:1 };
             for (i,surface) in geometry.iter().enumerate() {
@@ -39,9 +39,8 @@ fn step_in_scene(scene: &Scene, view: &WorldView, id: &str, root: &str,
                         loads.floor_patches.push((area,loads.contacts[i].0,loads.belt(i,point,[0.,1.,0.])));
                     } else if n[1]< -1.+1e-9 && frame.linear[1].abs()<1e-9 {
                         loads.ceiling_patches.push((area,loads.contacts[i].0,loads.belt(i,point,[0.,-1.,0.])));
-                    } else if n[1].abs()<1e-9 && (n[0]*frame.linear[0]+n[2]*frame.linear[2]).abs()<1e-9
-                        && !loads.wall_normals.contains(&n) {
-                        loads.wall_normals.push(n);
+                    } else if n[1].abs()<1e-9 && (n[0]*frame.linear[0]+n[2]*frame.linear[2]).abs()<1e-9 {
+                        loads.wall_patches.push((n,area,loads.contacts[i].0,loads.belt(i,point,n)));
                     }
                 }
             }
@@ -3233,9 +3232,11 @@ mod scene_cache_tests {
     #[test]
     fn owned_moving_pairs_share_floor_resistance_under_side_pressure() {
         let parents = HashMap::from([("Part".into(),"BasePart".into()),("BodyForce".into(),"BodyMover".into())]);
-        for (push,wall) in [(60.,None),(120.,None),(240.,None),(240.,Some(6.)),(480.,Some(6.)),(240.,Some(-2.))] {
+        for (push,wall,belt) in [(60.,None,0_f64),(120.,None,0.),(240.,None,0.),(240.,Some(6.),0.),
+            (480.,Some(6.),0.),(240.,Some(-2.),0.),(240.,Some(6.),20.),(480.,Some(6.),-20.),
+            (240.,Some(6.),0.1),(240.,Some(-2.),20.),(360.,Some(6.),20.)] {
             let mut nodes = vec![
-                json!({"id":"ws","class_name":"Workspace","properties":{"Gravity":120.}}),
+                json!({"id":"ws","class_name":"Workspace","properties":{"Gravity":if belt==0. {120.} else {0.}}}),
                 json!({"id":"floor","class_name":"Part","parent":"ws","received_creation_complete":true,
                     "properties":{"Anchored":true,"Size":{"$vector3":[40,2,40]},
                         "CustomPhysicalProperties":{"$physical_properties":[1,0.25,0,1,1]},
@@ -3244,9 +3245,16 @@ mod scene_cache_tests {
                     "properties":{"Force":{"$vector3":[push,0,0]}}})
             ];
             if let Some(x) = wall {
-                nodes.push(json!({"id":"wall","class_name":"Part","parent":"ws","received_creation_complete":true,
-                    "properties":{"Anchored":true,"Size":{"$vector3":[2,20,20]},
-                        "CFrame":{"position":[x,1,0],"rotation_id":2}}}));
+                let tiles:&[(&str,f64,f64)] = if push==360. {
+                    &[("lower",-4.5,10.),("upper",5.5,10.)]
+                } else { &[("wall",1.,20.)] };
+                for &(id,y,height) in tiles {
+                    nodes.push(json!({"id":id,"class_name":"Part","parent":"ws","received_creation_complete":true,
+                        "properties":{"Anchored":true,"Size":{"$vector3":[2,height,20]},
+                            "AssemblyLinearVelocity":{"$vector3":[0,0,belt]},
+                            "CustomPhysicalProperties":{"$physical_properties":[1,0.25,0,1,1]},
+                            "CFrame":{"position":[x,y,0],"rotation_id":2}}}));
+                }
             }
             let row = [("1:1",0.,1.),("1:2",2.,2.),("1:3",4.,3.)];
             for (id,_,mass) in row {
@@ -3266,8 +3274,10 @@ mod scene_cache_tests {
             let t = 1./30.;
             let step = owner.advance(&view,&parents,9,true,t);
             assert_eq!(step.parts.len(),3,"{push} {:?}",owner.simulation.skipped);
-            let a = if wall==Some(6.) {0.} else {(push/6_f64-30.).max(0.)};
+            let a = if wall==Some(6.) {0.} else {(push/6_f64-if belt==0. {30.} else {0.}).max(0.)};
+            let speed = if wall==Some(6.) {belt.clamp(-push*t/24.,push*t/24.)} else {0.};
             for (p,(_,x,_)) in step.parts.iter().zip(row) {
+                assert!((p.linear[2]-speed).abs()<1e-7,"{push} {belt} expected {speed}: {:?}",step.parts);
                 assert!((p.position[0]-x-0.5*a*t*t).abs()<1e-7 && (p.linear[0]-a*t).abs()<1e-7,
                     "{push} expected {a}: {p:?}");
             }

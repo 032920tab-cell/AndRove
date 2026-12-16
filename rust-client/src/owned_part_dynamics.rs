@@ -18,8 +18,8 @@ pub(crate) struct Loads {
     /// Upward support patches (area, friction, surface velocity) for stacks.
     pub floor_patches: Vec<(f64,f64,[f64;3])>,
     pub ceiling_patches: Vec<(f64,f64,[f64;3])>,
-    /// Static side faces touching this box at the start of a shared solve.
-    pub wall_normals: Vec<[f64;3]>,
+    /// Side contacts: normal, patch area, friction, tangential belt velocity.
+    pub wall_patches: Vec<([f64;3],f64,f64,[f64;3])>,
     /// Downward load per unit mass from boxes above. Only affects traction
     /// at a supporting surface, never airborne acceleration.
     pub stack_pressure: f64,

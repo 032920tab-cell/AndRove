@@ -466,10 +466,14 @@ fn side_pressure(members:&[Member], pairs:&[(usize,usize,(f64,f64))],
     let mut walls = Vec::new();
     for (i,m) in members.iter().enumerate() {
         let patches = &m.solved.loads.floor_patches;
-        let normals = &m.solved.loads.wall_normals;
+        let sides = &m.solved.loads.wall_patches;
         let friction = patches.iter().any(|p|p.1>0.);
-        if (!friction && normals.is_empty()) || !rows.iter().any(|r|r.0==i || r.1==i) { continue; }
-        walls.extend(normals.iter().map(|&n|(i,n,0_f64)));
+        if (!friction && sides.is_empty()) || !rows.iter().any(|r|r.0==i || r.1==i) { continue; }
+        for (k,&(n,_,_,_)) in sides.iter().enumerate() {
+            if sides[..k].iter().any(|p|dot(p.0,n)>1.-1e-9) { continue; }
+            let area:f64 = sides.iter().filter(|p|dot(p.0,n)>1.-1e-9).map(|p|p.1).sum();
+            walls.push((i,n,area,0_f64,[0_f64;3]));
+        }
         if !friction { continue; }
         let external = external_acceleration(m);
         let load = (m.gravity-external[1]-drag[i][1]+pressure[i]).max(0.);
@@ -502,11 +506,27 @@ fn side_pressure(members:&[Member], pairs:&[(usize,usize,(f64,f64))],
         // Fixed walls can resist compression but never pull a row back.
         // Retain the reaction during iteration so floor friction only
         // sees the motion that remains after the wall resists the push.
-        for &mut (i,n,ref mut reaction) in &mut walls {
+        for &mut (i,n,area,ref mut reaction,ref mut traction) in &mut walls {
             let v = std::array::from_fn(|k|predicted[i].1.linear[k]+drag[i][k]*dt);
-            let delta = (-dot(n,v)/dt).max(-*reaction);
+            let speed = dot(n,v);
+            let delta = (-speed/dt).max(-*reaction);
             *reaction += delta;
-            for k in [0,2] { drag[i][k] += delta*n[k]; }
+            // All coplanar patches see the same slip before wall friction.
+            // Weight their contributions by area, not by tile count.
+            let mut next = [0.;3];
+            for &(normal,patch,mu,belt) in &members[i].solved.loads.wall_patches {
+                if dot(normal,n)<=1.-1e-9 { continue; }
+                let slip = std::array::from_fn(|k|belt[k]-v[k]+speed*n[k]+dt*traction[k]);
+                let length = dot(slip,slip).sqrt();
+                if length<=1e-14 { continue; }
+                let share = (mu * *reaction/length).min(1./dt)*patch/area;
+                for k in 0..3 { next[k] += slip[k]*share; }
+            }
+            for k in 0..3 {
+                drag[i][k] += delta*n[k]+next[k]-traction[k];
+                change = change.max((next[k]-traction[k]).abs()*dt);
+            }
+            *traction = next;
             change = change.max(delta.abs()*dt);
         }
         for &mut (i,j,n,mu,ref mut normal,ref mut tangent) in &mut rows {
@@ -532,8 +552,8 @@ fn side_pressure(members:&[Member], pairs:&[(usize,usize,(f64,f64))],
     for (i,_,_,_,correction) in floors {
         for k in [0,2] { drag[i][k] -= correction[k]; }
     }
-    for (i,n,reaction) in walls {
-        for k in [0,2] { drag[i][k] -= reaction*n[k]; }
+    for (i,n,_,reaction,traction) in walls {
+        for k in 0..3 { drag[i][k] -= reaction*n[k]+traction[k]; }
     }
 }
 
