@@ -226,26 +226,32 @@ impl Motion {
         self.transitions.drain(..).map(|(state, _)| state).collect()
     }
 
-    pub(crate) fn has_takeoff_support(&self, world: &CollisionWorld, dims: &Dimensions, params: &Params, scratch: &mut Vec<u32>) -> bool {
+    pub(crate) fn takeoff_support(&self, world: &CollisionWorld, dims: &Dimensions, params: &Params, scratch: &mut Vec<u32>) -> Option<Floor> {
         let gap = if self.grounded { GROUND_SNAP }
             else if self.settling { 2.5 } else { LAND_TOLERANCE };
-        (self.grounded || self.velocity[1] <= 0.0)
-            && probe_floor(world, self.position, dims, params, dims.leg + gap, scratch)
-                .is_some_and(|f| {
-                    let feet = self.position[1] - dims.root_half[1] - dims.leg;
-                    // Downhill motion lags the sampled surface. Compare
-                    // with its last height, not just the moving feet.
-                    let reference = self.floor.filter(|old| self.grounded && old.collider != u32::MAX)
-                        .map_or(feet, |old| feet.min(old.height));
-                    f.height <= feet + 0.25
-                        && (!self.grounded || f.height >= reference - 0.2)
-                })
+        if !self.grounded && self.velocity[1] > 0.0 { return None; }
+        probe_floor(world, self.position, dims, params, dims.leg + gap, scratch)
+            .filter(|f| {
+                let feet = self.position[1] - dims.root_half[1] - dims.leg;
+                // Downhill motion lags the sampled surface. Compare
+                // with its last height, not just the moving feet.
+                let reference = self.floor.filter(|old| self.grounded && old.collider != u32::MAX)
+                    .map_or(feet, |old| feet.min(old.height));
+                f.height <= feet + 0.25
+                    && (!self.grounded || f.height >= reference - 0.2)
+            })
     }
 
     /// Jump at `speed` if the Humanoid can (standing, landed, climbing, seated,
     /// or settling onto a floor within 2.5 studs at spawn):
     /// the take-off velocity applies at once and the state becomes Jumping.
+    #[cfg(test)]
     pub(crate) fn request_jump(&mut self, world: &CollisionWorld, dims: &Dimensions, params: &Params, speed: f64, scratch: &mut Vec<u32>) -> bool {
+        let support = self.takeoff_support(world, dims, params, scratch);
+        self.jump_from_support(support, speed)
+    }
+
+    pub(crate) fn jump_from_support(&mut self, support: Option<Floor>, speed: f64) -> bool {
         let can = match self.state {
             CLIMBING | SEATED | SWIMMING => true,
             RUNNING | LANDED | FREEFALL => {
@@ -255,7 +261,7 @@ impl Motion {
                 if self.grounded && self.floor.is_none() {
                     true
                 } else {
-                    let supported = self.has_takeoff_support(world, dims, params, scratch);
+                    let supported = support.is_some();
                     if !supported {
                         self.grounded = false;
                         self.floor = None;

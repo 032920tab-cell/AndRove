@@ -90,7 +90,7 @@ struct Predicted {
     body: rove_client_core::physics::BodyState,
     rotation: [f64; 9],
     /// Horizontal launch contribution, separate from walking input.
-    seat_launch: [f32; 2],
+    launch_drift: [f32; 2],
 }
 
 #[derive(Debug)]
@@ -310,7 +310,7 @@ impl Rewind {
     fn snapshot(&self, step: u32, simulator: &LivePhysicsSimulator) -> Predicted {
         Predicted {
             step, body: simulator.state, rotation: simulator.rotation,
-            seat_launch: simulator.seat_launch.map(|v| v as f32),
+            launch_drift: simulator.launch_drift.map(|v| v as f32),
         }
     }
 
@@ -484,7 +484,7 @@ impl Rewind {
     fn adopt(&mut self, simulator: &mut LivePhysicsSimulator, pose: &ServerPose, grounded: bool, fallback_rotation: [f64; 9]) {
         simulator.state.center = pose.center;
         simulator.motion.clear_floor_after_pivot();
-        simulator.seat_launch = [0.; 2];
+        simulator.launch_drift = [0.; 2];
         simulator.state.velocity = pose.velocity;
         simulator.state.grounded = grounded;
         if grounded {
@@ -680,7 +680,7 @@ impl Rewind {
         // A rider can be stopped before the position error grows. Compare
         // against the labeled step, since nearby steps can have other input.
         let at_step = self.history[index];
-        let launch_mismatch = at_step.seat_launch != [0.; 2] && [0, 2].into_iter().any(|axis| {
+        let launch_mismatch = at_step.launch_drift != [0.; 2] && [0, 2].into_iter().any(|axis| {
             (pose.velocity[axis] - at_step.body.velocity[axis]).abs() > 0.1
         });
         let correct = error > POSITION_TOLERANCE || vertical_mismatch || launch_mismatch;
@@ -707,11 +707,11 @@ impl Rewind {
         // the walking contribution from that step (not the current input)
         // so replay adds steering exactly once. Never create launch drift
         // on a normal jump or carry it through a landing or teleport.
-        if !grounded && !at_step.body.grounded && at_step.seat_launch != [0.; 2]
+        if !grounded && !at_step.body.grounded && at_step.launch_drift != [0.; 2]
             && error <= SMOOTH_LIMIT && simulator.mover_velocity.is_none() && !simulator.free_motion
         {
-            simulator.seat_launch = [0, 2].map(|axis| {
-                let old = f64::from(at_step.seat_launch[axis / 2]);
+            simulator.launch_drift = [0, 2].map(|axis| {
+                let old = f64::from(at_step.launch_drift[axis / 2]);
                 let steering = at_step.body.velocity[axis] - old;
                 let drift = pose.velocity[axis] - steering;
                 if pose.velocity[axis] == 0. || !drift.is_finite() || drift.abs() > 1.0e6 {

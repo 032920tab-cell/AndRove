@@ -413,7 +413,7 @@ pub struct LivePhysicsSimulator {
     active_state: Option<u8>,
     mover_velocity: Option<[f64; 3]>,
     velocity_pending: bool,
-    seat_launch: [f64; 2],
+    launch_drift: [f64; 2],
     gravity: f64,
     walk_speed: f64,
     /// Collision geometry (oriented primitive shapes in a spatial grid).
@@ -489,7 +489,7 @@ impl LivePhysicsSimulator {
             active_state: None,
             mover_velocity: None,
             velocity_pending: false,
-            seat_launch: [0.; 2],
+            launch_drift: [0.; 2],
             gravity,
             walk_speed,
             surfaces,
@@ -574,7 +574,7 @@ impl LivePhysicsSimulator {
     fn step_motion(&mut self, dims: &humanoid_motion::Dimensions, params: &humanoid_motion::Params,
         input: &humanoid_motion::Input) {
         let climb = self.motion.allows_state(humanoid_motion::CLIMBING);
-        let [x, z] = self.seat_launch;
+        let [x, z] = self.launch_drift;
         let [px, _, pz] = self.motion.position;
         let moving = &self.floor_motion;
         self.motion.step_with_contacts(&self.surfaces, dims, params, input, self.stepper.step_seconds,
@@ -588,7 +588,7 @@ impl LivePhysicsSimulator {
                 (base, 0., [0.; 2])
             }, |_, _| {});
         if self.motion.grounded || self.motion.state == humanoid_motion::CLIMBING {
-            self.seat_launch = [0.; 2];
+            self.launch_drift = [0.; 2];
         }
     }
 
@@ -663,7 +663,7 @@ impl LivePhysicsSimulator {
         self.received_revision = revision;
         self.received_at_monotonic = received_at_monotonic;
         self.state = body;
-        self.seat_launch = [0.; 2];
+        self.launch_drift = [0.; 2];
         self.velocity_pending = false;
         self.gravity = gravity;
         self.walk_speed = walk_speed;
@@ -821,11 +821,13 @@ impl LivePhysicsSimulator {
                 // Running uphill gives positive vertical speed even though
                 // the previous step ended on the ground. Check contact instead.
                 let foot = self.state.center[1] - self.state.half_size[1];
-                if prediction_rewind::Rewind::matches_floor(floor, self.state.center, foot)
-                    || self.motion.has_takeoff_support(&self.surfaces, &self.dimensions(),
-                        &self.motion_params(), &mut self.scratch)
+                let support = self.motion.takeoff_support(&self.surfaces, &self.dimensions(),
+                    &self.motion_params(), &mut self.scratch);
+                if support.is_some() || prediction_rewind::Rewind::matches_floor(floor, self.state.center, foot)
                 {
-                    self.motion.jump(speed);
+                    let [x, y, z] = self.takeoff_velocity(support);
+                    self.launch_drift = [x, z];
+                    self.motion.jump(speed + y);
                     jumped = true;
                 } else {
                     self.motion.grounded = false;
@@ -863,12 +865,24 @@ impl LivePhysicsSimulator {
         Ok(jumped)
     }
 
+    // Sample the actual contact, not a cached index that may refer to a
+    // different collider after streaming. Hinted floors have no velocity.
+    fn takeoff_velocity(&self, support: Option<humanoid_motion::Floor>) -> [f64; 3] {
+        if self.free_motion || self.mover_velocity.is_some() || self.velocity_pending
+            || !matches!(self.motion.state, humanoid_motion::RUNNING | humanoid_motion::LANDED | humanoid_motion::FREEFALL)
+        { return [0.; 3]; }
+        let Some(floor) = support else { return [0.; 3] };
+        let Some(motion) = self.floor_motion.get(&floor.collider) else { return [0.; 3] };
+        let [x, _, z] = self.motion.position;
+        motion.at([x, floor.height, z])
+    }
+
     /// Take off relative to the seat's velocity at the rider's root.
     fn jump_off_seat(&mut self, speed: f64) {
         self.apply_humanoid_state(8);
         self.sync_motion_from_body();
         let [x, y, z] = self.state.velocity;
-        self.seat_launch = [x, z];
+        self.launch_drift = [x, z];
         self.motion.jump(speed + y);
         self.state.velocity[1] = speed + y;
         self.state.grounded = false;
@@ -887,10 +901,13 @@ impl LivePhysicsSimulator {
         self.sync_motion_from_body();
         let dims = self.dimensions();
         let params = self.motion_params();
-        let jumped = self.motion.request_jump(&self.surfaces, &dims, &params, speed, &mut self.scratch);
+        let support = self.motion.takeoff_support(&self.surfaces, &dims, &params, &mut self.scratch);
+        let [x, y, z] = self.takeoff_velocity(support);
+        let jumped = self.motion.jump_from_support(support, speed + y);
         self.state.grounded = self.motion.grounded;
         if jumped {
-            self.state.velocity[1] = speed;
+            self.launch_drift = [x, z];
+            self.state.velocity[1] = speed + y;
         }
         Ok(jumped)
     }
@@ -913,7 +930,7 @@ impl LivePhysicsSimulator {
             || self.last_call_at.is_some_and(|last|now<last)
         { return Err(LivePhysicsError::InvalidIntent); }
         self.state.center=position;
-        self.seat_launch = [0.; 2];
+        self.launch_drift = [0.; 2];
         self.state.grounded=false;
         self.rotation=rotation;
         self.stepper=humanoid_motion::Stepper::new(self.gravity);
@@ -977,7 +994,7 @@ impl LivePhysicsSimulator {
                 return Err(LivePhysicsError::InvalidIntent);
             }
             self.state.velocity = v;
-            self.seat_launch = [0.; 2];
+            self.launch_drift = [0.; 2];
             if v[1] > 0.0 {
                 self.state.grounded = false;
             }
@@ -3573,7 +3590,7 @@ impl LocalPrediction {
                         // A velocity-only receipt must not teleport the body to
                         // the last separately received position.
                         simulator.state.velocity = snapshot.body.velocity;
-                        simulator.seat_launch = [0.; 2];
+                        simulator.launch_drift = [0.; 2];
                         simulator.velocity_pending = true;
                         if simulator.state.velocity[1] > 0. {
                             simulator.state.grounded = false;
@@ -3692,7 +3709,7 @@ impl LocalPrediction {
                 Some("AssemblyLinearVelocity") => {
                     if control["root_id"].as_str()!=Some(root_key) { self.rejected_intents+=1;continue; }
                     simulator.state.velocity=received_vector_ref(control.get("vector")).ok_or(LivePhysicsError::InvalidIntent)?;
-                    simulator.seat_launch = [0.; 2];
+                    simulator.launch_drift = [0.; 2];
                     simulator.velocity_pending=true;
                     if simulator.state.velocity[1]>0. {simulator.state.grounded=false;}
                     self.accepted_velocities+=1;
@@ -3921,7 +3938,7 @@ impl LocalPrediction {
                 self.seat_weld = Some(weld);
                 simulator.apply_humanoid_state(13);
                 simulator.motion.set_state(humanoid_motion::SEATED);
-                simulator.seat_launch = [0.; 2];
+                simulator.launch_drift = [0.; 2];
                 simulator.state.center = position;
                 simulator.state.velocity = velocity;
                 simulator.state.grounded = true;
@@ -4326,6 +4343,35 @@ mod tests {
             ]
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn moving_floor_jump_inherits_the_contact_velocity_once_in_both_prediction_modes() {
+        use serde_json::json;
+        let mut world = received_world(7.);
+        world.apply_delta(&json!({"version":1,"delta":true,"sequence":11,"actions":[
+            {"kind":"set","sequence":11,"id":"1:7","fields":{
+                "AssemblyLinearVelocity":{"$vector3":[4,3,0]},
+                "AssemblyAngularVelocity":{"$vector3":[0,2,0]},
+                "AssemblyCenterOfMass":{"$vector3":[-3,0,0]}}}
+        ]})).unwrap();
+        let mut p = LocalPrediction::default();
+        p.advance(&world.view(), &test_parents(), "1:2", 42, 7, true, &[], 1.).unwrap();
+        for replay in [false, true] {
+            let mut sim = p.simulator.clone().unwrap();
+            let dt = sim.stepper.step_seconds;
+            let dir = [1., 0., 0.];
+            if !replay { assert!(sim.apply_jump(50.).unwrap()); }
+            assert_eq!(sim.step_once(dir, replay.then_some(50.), None).unwrap(), replay);
+            assert!((sim.state.velocity[1] - (53. - 196.2 * dt)).abs() < 1e-6);
+            assert_eq!(sim.state.velocity[0], 20.);
+            assert_eq!(sim.state.velocity[2], -6.);
+            sim.set_surfaces(Arc::new(CollisionWorld::default()));
+            for _ in 0..10 {
+                assert!(!sim.step_once([0.; 3], Some(50.), None).unwrap());
+                assert_eq!([sim.state.velocity[0], sim.state.velocity[2]], [4., -6.]);
+            }
+        }
     }
 
     #[test]
