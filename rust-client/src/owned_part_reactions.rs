@@ -434,9 +434,14 @@ fn side_pressure(members:&[Member], pairs:&[(usize,usize,(f64,f64))],
     // Replace predicted floor drag with a fresh projection after each
     // pressure update. Only the side forces are replayed in the scene.
     let mut floors = Vec::new();
+    let mut walls = Vec::new();
     for (i,m) in members.iter().enumerate() {
         let patches = &m.solved.loads.floor_patches;
-        if !patches.iter().any(|p|p.1>0.) || !rows.iter().any(|r|r.0==i || r.1==i) { continue; }
+        let normals = &m.solved.loads.wall_normals;
+        let friction = patches.iter().any(|p|p.1>0.);
+        if (!friction && normals.is_empty()) || !rows.iter().any(|r|r.0==i || r.1==i) { continue; }
+        walls.extend(normals.iter().map(|&n|(i,n,0_f64)));
+        if !friction { continue; }
         let external = external_acceleration(m);
         let load = (m.gravity-external[1]-drag[i][1]+pressure[i]).max(0.);
         let area:f64 = patches.iter().map(|p|p.0).sum();
@@ -465,6 +470,16 @@ fn side_pressure(members:&[Member], pairs:&[(usize,usize,(f64,f64))],
             }
             *correction = next;
         }
+        // Fixed walls can resist compression but never pull a row back.
+        // Retain the reaction during iteration so floor friction only
+        // sees the motion that remains after the wall resists the push.
+        for &mut (i,n,ref mut reaction) in &mut walls {
+            let v = std::array::from_fn(|k|predicted[i].1.linear[k]+drag[i][k]*dt);
+            let delta = (-dot(n,v)/dt).max(-*reaction);
+            *reaction += delta;
+            for k in [0,2] { drag[i][k] += delta*n[k]; }
+            change = change.max(delta.abs()*dt);
+        }
         for &mut (i,j,n,mu,ref mut normal,ref mut tangent) in &mut rows {
             let inv = members[i].mass.recip()+members[j].mass.recip();
             let v = relative(i,j,drag);
@@ -487,6 +502,9 @@ fn side_pressure(members:&[Member], pairs:&[(usize,usize,(f64,f64))],
     }
     for (i,_,_,_,correction) in floors {
         for k in [0,2] { drag[i][k] -= correction[k]; }
+    }
+    for (i,n,reaction) in walls {
+        for k in [0,2] { drag[i][k] -= reaction*n[k]; }
     }
 }
 

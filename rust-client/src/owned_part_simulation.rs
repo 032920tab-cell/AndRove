@@ -26,14 +26,20 @@ fn step_in_scene(scene: &Scene, view: &WorldView, id: &str, root: &str,
         path.truncate(start_len);
         scene.contacts(view,id,&geometry,loads);
         loads.floor_patches.clear();
-        if !loads.peers.is_empty() && loads.primitive.unwrap_or(1)==1 && frame.linear[1].abs()<1e-9 {
+        loads.wall_normals.clear();
+        if !loads.peers.is_empty() && loads.primitive.unwrap_or(1)==1 {
             let body = PosedPrimitive { position:frame.position,rotation:frame.rotation,size,shape:1 };
             for (i,surface) in geometry.iter().enumerate() {
                 let b = surface.bounds;
                 let floor = PosedPrimitive { position:b.center,rotation:b.rotation,
                     size:b.half_size.map(|v| v*2.),shape:loads.shapes.get(i).copied().unwrap_or(1) as i64 };
-                if let Some((area,point)) = crate::rust_host::frame_phases::local_physics::owned_floor_patch(&body,&floor) {
-                    loads.floor_patches.push((area,loads.contacts[i].0,loads.belt(i,point,[0.,1.,0.])));
+                if let Some((n,area,point)) = crate::rust_host::frame_phases::local_physics::owned_support_patch(&body,&floor) {
+                    if n[1]>1.-1e-9 && frame.linear[1].abs()<1e-9 {
+                        loads.floor_patches.push((area,loads.contacts[i].0,loads.belt(i,point,[0.,1.,0.])));
+                    } else if n[1].abs()<1e-9 && (n[0]*frame.linear[0]+n[2]*frame.linear[2]).abs()<1e-9
+                        && !loads.wall_normals.contains(&n) {
+                        loads.wall_normals.push(n);
+                    }
                 }
             }
         }
@@ -3193,7 +3199,7 @@ mod scene_cache_tests {
     #[test]
     fn owned_moving_pairs_share_floor_resistance_under_side_pressure() {
         let parents = HashMap::from([("Part".into(),"BasePart".into()),("BodyForce".into(),"BodyMover".into())]);
-        for push in [60.,120.,240.] {
+        for (push,wall) in [(60.,None),(120.,None),(240.,None),(240.,Some(6.)),(480.,Some(6.)),(240.,Some(-2.))] {
             let mut nodes = vec![
                 json!({"id":"ws","class_name":"Workspace","properties":{"Gravity":120.}}),
                 json!({"id":"floor","class_name":"Part","parent":"ws","received_creation_complete":true,
@@ -3203,6 +3209,11 @@ mod scene_cache_tests {
                 json!({"id":"push","class_name":"BodyForce","parent":"1:1","received_creation_complete":true,
                     "properties":{"Force":{"$vector3":[push,0,0]}}})
             ];
+            if let Some(x) = wall {
+                nodes.push(json!({"id":"wall","class_name":"Part","parent":"ws","received_creation_complete":true,
+                    "properties":{"Anchored":true,"Size":{"$vector3":[2,20,20]},
+                        "CFrame":{"position":[x,1,0],"rotation_id":2}}}));
+            }
             let row = [("1:1",0.,1.),("1:2",2.,2.),("1:3",4.,3.)];
             for (id,_,mass) in row {
                 nodes.push(json!({"id":id,"class_name":"Part","parent":"ws","received_creation_complete":true,
@@ -3221,7 +3232,7 @@ mod scene_cache_tests {
             let t = 1./30.;
             let step = owner.advance(&view,&parents,9,true,t);
             assert_eq!(step.parts.len(),3,"{push} {:?}",owner.simulation.skipped);
-            let a = (push/6_f64-30.).max(0.);
+            let a = if wall==Some(6.) {0.} else {(push/6_f64-30.).max(0.)};
             for (p,(_,x,_)) in step.parts.iter().zip(row) {
                 assert!((p.position[0]-x-0.5*a*t*t).abs()<1e-7 && (p.linear[0]-a*t).abs()<1e-7,
                     "{push} expected {a}: {p:?}");

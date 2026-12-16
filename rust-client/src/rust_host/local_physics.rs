@@ -78,10 +78,10 @@ mod precise;
 mod round;
 #[path = "physics_spin.rs"]
 mod spin;
-pub(crate) fn owned_floor_patch(a:&geometry::PosedPrimitive,b:&geometry::PosedPrimitive)
-    -> Option<(f64,[f64;3])> {
+pub(crate) fn owned_support_patch(a:&geometry::PosedPrimitive,b:&geometry::PosedPrimitive)
+    -> Option<([f64;3],f64,[f64;3])> {
     let (face,depth) = round::member_contact(a,b,[0.;3])?;
-    (face.normal[1]>1.-1e-9 && depth<=0.05 && face.area>0.).then_some((face.area,face.point))
+    (depth<=0.05 && face.area>0.).then_some((face.normal,face.area,face.point))
 }
 
 pub(crate) fn owned_overlap(a:&geometry::PosedPrimitive,b:&geometry::PosedPrimitive)
