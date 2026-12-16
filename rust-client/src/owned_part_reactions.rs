@@ -37,8 +37,7 @@ fn disjoint_flight(
         if scene::moving_shape(view,&item.id).is_none() || scene.body_mass(view,&item.id,size).is_err() {
             return false;
         }
-        let Some(g) = view.get_property(&item.workspace,"Gravity").and_then(|v| v.as_f64())
-            .filter(|v| (0.0..=1000.).contains(v)) else { return false };
+        let Some(g) = scene::gravity(view,&item.workspace) else { return false };
         let dt = (now-body.at).min(0.25);
         let (mut lo,mut hi) = dynamics::motion_bounds(body.frame.position,body.frame.linear,
             dt,g,&dynamics::Loads::default());
@@ -132,11 +131,7 @@ pub(super) fn prepare(
                     return Err("owned_shape_unsupported");
                 }
                 let root = scene::workspace(view, id).ok_or("workspace_unavailable")?;
-                let gravity = view
-                    .get_property(&root, "Gravity")
-                    .and_then(|v| v.as_f64())
-                    .filter(|v| (0.0..=1000.).contains(v))
-                    .ok_or("received_gravity_unavailable")?;
+                let gravity = scene::gravity(view,&root).ok_or("received_gravity_unavailable")?;
                 let size = scene::size(view, id).ok_or("body_size_unavailable")?;
                 let mass = scene.body_mass(view, id, size)?;
                 let loads = scene.independent_loads(view,id,size,&rows,now-dt)?;

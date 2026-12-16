@@ -22,6 +22,11 @@ fn constructors() -> &'static Value {
     })
 }
 
+pub(crate) fn gravity(view:&WorldView, root:&str) -> Option<f64> {
+    received::property(view,root,"Gravity")?.as_f64()
+        .filter(|g|(0.0..=crate::live_physics::MAX_LOCAL_GRAVITY).contains(g))
+}
+
 pub(crate) fn field(view: &WorldView, id: &str, name: &str) -> Option<Value> {
     if let Some(v) = view.get_property(id, name).or_else(|| match name {
         "Size" => view.get_property(id, "size"),

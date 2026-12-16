@@ -705,11 +705,7 @@ impl Simulation {
                     return Err("owned_shape_unsupported");
                 }
                 let root = scene::workspace(view, &id).ok_or("workspace_unavailable")?;
-                let gravity = view
-                    .get_property(&root, "Gravity")
-                    .and_then(|v| v.as_f64())
-                    .filter(|v| v.is_finite() && *v >= 0. && *v <= 1000.)
-                    .ok_or("received_gravity_unavailable")?;
+                let gravity = scene::gravity(view,&root).ok_or("received_gravity_unavailable")?;
                 let size = scene::size(view, &id).ok_or("body_size_unavailable")?;
                 if let Some(result) = reaction {
                     let solved = result?;
@@ -1084,6 +1080,51 @@ mod scene_cache_tests {
                     assert!((free.angular[0]-3.).abs()<1e-7 && free.angular[1].abs()<1e-7
                         && free.angular[2].abs()<1e-7,"{free:?}");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn owned_gravity_defaults_and_updates_reach_free_and_coupled_parts() {
+        let parents = HashMap::from([("Part".into(),"BasePart".into()),
+            ("RodConstraint".into(),"Constraint".into())]);
+        for linked in [false,true] {
+            let mut nodes = json!([
+                {"id":"ws","class_name":"Workspace","properties":{}},
+                {"id":"1:1","class_name":"Part","parent":"ws","received_creation_complete":true,
+                    "properties":{"NetworkOwnerV3":9,"Mass":2.,"Size":{"$vector3":[2,2,2]}}},
+                {"id":"1:2","class_name":"Part","parent":"ws","received_creation_complete":true,
+                    "properties":{"NetworkOwnerV3":9,"Mass":2.,"Size":{"$vector3":[2,2,2]},
+                        "CFrame":{"position":[10,0,0],"rotation_id":2}}}
+            ]);
+            if linked {
+                nodes.as_array_mut().unwrap().extend([
+                    json!({"id":"a","class_name":"Attachment","parent":"1:1","received_creation_complete":true,"properties":{}}),
+                    json!({"id":"b","class_name":"Attachment","parent":"1:2","received_creation_complete":true,"properties":{}}),
+                    json!({"id":"rod","class_name":"RodConstraint","parent":"ws","received_creation_complete":true,
+                        "properties":{"Attachment0":{"$ref":"a"},"Attachment1":{"$ref":"b"},"Length":10.}})
+                ]);
+            }
+            let mut store = created(nodes);
+            let mut owner = OwnedPartPoses::default();
+            for (id,x) in [("1:1",0.),("1:2",10.)] {
+                owner.observe(&[json!({"kind":"OwnedPartCFrame","instance_id":id,"received_sequence":if linked {6} else {3},
+                    "created_sequence":store.view().read_only_node(id).unwrap().created_sequence(),"received_owner":9,
+                    "cframe":{"$cframe":{"position":[x,0,0],"rotation":[1,0,0,0,1,0,0,0,1]}}})]);
+            }
+            owner.advance(&store.view(),&parents,9,true,0.);
+            let mut speed = 0.;
+            for (tick,g) in [196.2,1800.,0.,crate::live_physics::MAX_LOCAL_GRAVITY].into_iter().enumerate() {
+                if tick!=0 {
+                    let seq = (if linked {6} else {3})+tick;
+                    store.apply_delta(&json!({"version":1,"delta":true,"sequence":seq,"actions":[
+                        {"kind":"set","sequence":seq,"id":"ws","fields":{"Gravity":g}}
+                    ]})).unwrap();
+                }
+                let step = owner.advance(&store.view(),&parents,9,true,(tick+1) as f64/240.);
+                assert_eq!(step.parts.len(),2,"linked={linked} gravity={g}: {:?}",owner.simulation.skipped);
+                speed -= g/240.;
+                for p in step.parts { assert!((p.linear[1]-speed).abs()<1e-7,"{p:?}"); }
             }
         }
     }
