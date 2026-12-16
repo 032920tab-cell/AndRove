@@ -3049,10 +3049,23 @@ mod scene_cache_tests {
 
     #[test]
     fn owned_stack_transmits_wind_pressure_to_conveyor_without_sinking() {
-        let parents = HashMap::from([("Part".into(),"BasePart".into())]);
+        stack_pressure_cases(None);
+    }
+
+    #[test]
+    fn owned_stack_transmits_scripted_pressure_to_conveyor_without_sinking() {
+        for class in ["BodyForce","BodyThrust","VectorForce"] {
+            stack_pressure_cases(Some(class));
+        }
+    }
+
+    fn stack_pressure_cases(force:Option<&str>) {
+        let parents = HashMap::from([("Part".into(),"BasePart".into()),
+            ("BodyForce".into(),"BodyMover".into()),("BodyThrust".into(),"BodyMover".into()),
+            ("VectorForce".into(),"Constraint".into())]);
         for (gravity,wind_y) in [(0.,-10.),(120.,-10.),(120.,10.)] {
             for exposed in ["1:1","1:2","1:3"] {
-                let store = created(json!([
+                let mut nodes = json!([
                     {"id":"ws","class_name":"Workspace","properties":{"Gravity":gravity,
                         "FluidForces":1,"AirDensity":0.5,"GlobalWind":{"$vector3":[0,wind_y,0]}}},
                     {"id":"floor","class_name":"Part","parent":"ws","received_creation_complete":true,
@@ -3062,30 +3075,44 @@ mod scene_cache_tests {
                             "CFrame":{"position":[0,-1,0],"rotation_id":2}}},
                     {"id":"1:1","class_name":"Part","parent":"ws","received_creation_complete":true,
                         "properties":{"Mass":1.,"Size":{"$vector3":[2,2,2]},"NetworkOwnerV3":9,
-                            "EnableFluidForces":exposed=="1:1","CustomPhysicalProperties":{"$physical_properties":[1,0,0,1,1]}}},
+                            "EnableFluidForces":force.is_none() && exposed=="1:1","CustomPhysicalProperties":{"$physical_properties":[1,0,0,1,1]}}},
                     {"id":"1:2","class_name":"Part","parent":"ws","received_creation_complete":true,
                         "properties":{"Mass":1.,"Size":{"$vector3":[2,2,2]},"NetworkOwnerV3":9,
-                            "EnableFluidForces":exposed=="1:2","CustomPhysicalProperties":{"$physical_properties":[1,0,0,1,1]}}},
+                            "EnableFluidForces":force.is_none() && exposed=="1:2","CustomPhysicalProperties":{"$physical_properties":[1,0,0,1,1]}}},
                     {"id":"1:3","class_name":"Part","parent":"ws","received_creation_complete":true,
                         "properties":{"Mass":1.,"Size":{"$vector3":[2,2,2]},"NetworkOwnerV3":9,
-                            "EnableFluidForces":exposed=="1:3","CustomPhysicalProperties":{"$physical_properties":[1,0,0,0,1]}}}
-                ]));
+                            "EnableFluidForces":force.is_none() && exposed=="1:3","CustomPhysicalProperties":{"$physical_properties":[1,0,0,0,1]}}}
+                ]);
+                if let Some(class) = force {
+                    nodes.as_array_mut().unwrap().extend([
+                        json!({"id":"at","class_name":"Attachment","parent":exposed,"received_creation_complete":true,"properties":{}}),
+                        json!({"id":"push","class_name":class,"parent":exposed,"received_creation_complete":true,
+                            "properties":{"Force":{"$vector3":if class=="BodyThrust" {[10.*wind_y,0.,0.]} else {[0.,10.*wind_y,0.]}},
+                                "Location":{"$vector3":[0,0,0]},
+                                "Attachment0":{"$ref":"at"},"RelativeTo":2,"ApplyAtCenterOfMass":true}})
+                    ]);
+                }
+                let store = created(nodes);
                 let view = store.view();
                 let mut owner = OwnedPartPoses::default();
                 let stack = [("1:1",5.),("1:2",3.),("1:3",1.)];
                 for (id,y) in stack {
+                    let rotation = if id==exposed && force==Some("BodyThrust") {
+                        [0,-1,0,1,0,0,0,0,1]
+                    } else { [1,0,0,0,1,0,0,0,1] };
                     owner.observe(&[json!({"kind":"OwnedPartCFrame","instance_id":id,"received_sequence":4,
                         "created_sequence":view.read_only_node(id).unwrap().created_sequence(),"received_owner":9,
-                        "cframe":{"$cframe":{"position":[0,y,0],"rotation":[1,0,0,0,1,0,0,0,1]}}})]);
+                        "cframe":{"$cframe":{"position":[0,y,0],"rotation":rotation}}})]);
                 }
                 owner.advance(&view,&parents,9,true,0.);
-                let step = owner.advance(&view,&parents,9,true,1./240.);
-                assert_eq!(step.parts.len(),3,"{:?}",owner.simulation.skipped);
+                let dt = if force.is_some() {1./30.} else {1./240.};
+                let step = owner.advance(&view,&parents,9,true,dt);
+                assert_eq!(step.parts.len(),3,"{force:?} {gravity} {exposed} {:?}",owner.simulation.skipped);
                 let y = stack.iter().find(|p|p.0==exposed).unwrap().1;
-                let wind = -10.*wind_y*(-20f64.ln()*y/100000.).exp();
-                let speed = 0.25*(3.*gravity+wind)/240.;
+                let pressure = -10.*wind_y*if force.is_some() {1.} else {(-20f64.ln()*y/100000.).exp()};
+                let speed = 0.25*(3.*gravity+pressure)*dt;
                 assert!((step.parts[2].linear[0]-speed).abs()<1e-7,
-                    "{gravity} {exposed} expected {speed}: {:?}",step.parts);
+                    "{force:?} {gravity} {exposed} expected {speed}: {:?}",step.parts);
                 for (part,(_,y)) in step.parts.iter().zip(stack) {
                     assert!((part.position[1]-y).abs()<1e-8 && part.linear[1].abs()<1e-8,"{part:?}");
                 }

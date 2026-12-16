@@ -217,6 +217,13 @@ fn pose(m:&Member) -> PosedPrimitive {
     }
 }
 
+fn external_acceleration(m:&Member) -> [f64;3] {
+    let loads = &m.solved.loads;
+    let rotation = &m.solved.frame.rotation;
+    std::array::from_fn(|i| loads.acceleration[i] +
+        (0..3).map(|j| rotation[3*i+j]*loads.local_linear[j]).sum::<f64>())
+}
+
 // Propagate support from a body whose own scene step already resisted
 // gravity. Never infer support from zero initial velocity alone: a whole
 // stack can be in free fall. Keep lateral motion and rotation in the sweep.
@@ -225,9 +232,9 @@ fn resting_support(members:&[Member], pairs:&[(usize,usize,(f64,f64))],
     for (i,m) in members.iter().enumerate() {
         let start = &m.solved.frame;
         let end = &predicted[i].1;
-        supported[i] = (m.gravity>0. || !m.solved.loads.floor_patches.is_empty())
-            && start.linear[1].abs()<1e-9 && end.linear[1].abs()<1e-9
-            && (end.position[1]-start.position[1]).abs()<1e-10;
+        supported[i] = start.linear[1].abs()<1e-9 && end.linear[1].abs()<1e-9
+            && (end.position[1]-start.position[1]).abs()<1e-10
+            && (!m.solved.loads.floor_patches.is_empty() || m.gravity>external_acceleration(m)[1]);
     }
     if !supported.contains(&true) { return; }
     loop {
@@ -291,12 +298,13 @@ fn stack_drag(members:&[Member], pairs:&[(usize,usize,(f64,f64))], predicted:&[(
         let area:f64 = loads.floor_patches.iter().map(|p| p.0).sum();
         if area<=0. || !loads.floor_patches.iter().any(|p| p.1>0.) { continue; }
         let start = &m.solved.frame;
+        let external = external_acceleration(m);
         let mut undo = [0.;3];
         for k in [0,2] {
-            undo[k] = start.linear[k]+dt*loads.acceleration[k]-predicted[i].1.linear[k];
+            undo[k] = start.linear[k]+dt*external[k]-predicted[i].1.linear[k];
         }
         drag[i] = undo;
-        floors.push((i,(m.gravity+pressure[i])*dt,undo,area,[0.;3]));
+        floors.push((i,(m.gravity-external[1]+pressure[i]).max(0.)*dt,undo,area,[0.;3]));
     }
     for _ in 0..64 {
         let mut largest = 0_f64;
@@ -624,13 +632,17 @@ fn solve(
             // Reintegrate with the weight balanced by the support force,
             // preserving lateral contacts, drives and the actual traced path.
             for (i,m) in members.iter_mut().enumerate() {
-                supported[i] &= predicted[i].1.linear[1] < -1e-9;
-                if !supported[i] && drag[i]==[0.;3] && pressure[i]==0. { continue; }
+                // Balance the predicted normal impulse, including local
+                // thrust and world forces, for both full and partial replays.
+                if supported[i] && predicted[i].1.linear[1] < -1e-9 {
+                    drag[i][1] = -predicted[i].1.linear[1]/remaining;
+                }
+                if drag[i]==[0.;3] && pressure[i]==0. { continue; }
                 *failed = i;
                 let (checkpoint,end) = &mut predicted[i];
                 let Solved { frame,path,loads } = &mut m.solved;
                 path.truncate(*checkpoint);
-                let gravity = if supported[i] { 0. } else { m.gravity };
+                let gravity = m.gravity;
                 loads.stack_pressure = pressure[i];
                 let acceleration = loads.acceleration;
                 loads.acceleration = std::array::from_fn(|k| acceleration[k]+drag[i][k]);
@@ -660,7 +672,7 @@ fn solve(
                 } else {
                     path.truncate(checkpoint);
                     if elapsed>1e-12 {
-                        let gravity = if supported[index] { 0. } else { m.gravity };
+                        let gravity = m.gravity;
                         loads.stack_pressure = pressure[index];
                         let acceleration = loads.acceleration;
                         loads.acceleration = std::array::from_fn(|k| acceleration[k]+drag[index][k]);
