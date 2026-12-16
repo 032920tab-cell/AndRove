@@ -1,6 +1,38 @@
 use super::*;
 
 #[test]
+fn default_part_scale_rows_skip_invariants_and_rebase_later_edits() {
+    let (lua, root, actor_lua, actor) = setup_worlds();
+    prepare_pivot_model(&lua, &root, &actor);
+    actor_lua.load("workspace.Mover:ScaleTo(2); workspace.Mover:ScaleTo(4)").exec().unwrap();
+    let journal = actor_journal(&actor);
+    let rows = journal[1]["baseline"]["rows"].as_object().unwrap();
+    println!("Default scale rows: {} bytes", serde_json::to_vec(rows).unwrap().len());
+    assert_eq!(rows.len(), 2);
+    for row in rows.values() {
+        assert!(row.get("CFrame").is_some() && row.get("Size").is_some());
+        assert_eq!(row.as_object().unwrap().len(), 2);
+    }
+    let report = merge_actor_journal(&lua, &root, &actor, "worker", &journal).unwrap();
+    assert!(report.conflicts.is_empty());
+    lua.load(r#"
+        local m = workspace.Mover
+        local a = m.A
+        a.PivotOffset = CFrame.new(.25, 1, -2)
+        m.B.PivotOffset = CFrame.Angles(.13, -.21, .53)
+        local rotation = m.B.PivotOffset
+        a.AssemblyLinearVelocity = Vector3.new(8, 4, -2)
+        m:ScaleTo(1)
+        assert(a.PivotOffset == CFrame.new(.0625, .25, -.5))
+        assert(a.AssemblyLinearVelocity == Vector3.new(2, 1, -.5))
+        m:ScaleTo(4)
+        assert(a.PivotOffset == CFrame.new(.25, 1, -2))
+        assert(a.AssemblyLinearVelocity == Vector3.new(8, 4, -2))
+        assert(m.B.PivotOffset == rotation)
+    "#).exec().unwrap();
+}
+
+#[test]
 fn actor_scaling_replays_absolute_commands_in_order() {
     let (lua, root, actor_lua, actor) = setup_worlds();
     prepare_pivot_model(&lua, &root, &actor);

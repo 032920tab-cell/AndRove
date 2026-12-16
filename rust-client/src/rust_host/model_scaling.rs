@@ -696,28 +696,25 @@ fn apply(
                     Err(_) => continue,
                 }
             };
-            let mut entry = old
+            let previous = old
                 .as_ref()
                 .and_then(|c| c.rows.get(id))
                 .and_then(|row| row.get(field.name))
                 .filter(|entry| {
                     entry.last == value && (field.shape != Shape::WorldFrame || same_pivot)
-                })
-                .cloned()
-                .unwrap_or_else(|| Entry {
-                    base: value.clone(),
-                    last: value.clone(),
-                    at_scale: current,
-                    origin: (field.shape == Shape::WorldFrame).then_some(pivot.p),
                 });
-            if !entry.at_scale.is_finite() || entry.at_scale <= 0. {
+            let (base, at_scale, origin) = match previous {
+                Some(entry) => (&entry.base, entry.at_scale, entry.origin),
+                None => (&value, current, (field.shape == Shape::WorldFrame).then_some(pivot.p)),
+            };
+            if !at_scale.is_finite() || at_scale <= 0. {
                 return Err(err("invalid scale baseline"));
             }
             let next = scaled(
-                &entry.base,
+                base,
                 &field,
-                (target / entry.at_scale).powf(field.exponent),
-                entry.origin,
+                (target / at_scale).powf(field.exponent),
+                origin,
             )?;
             if field.name == "Size"
                 && world::is_a(ctx, id, "BasePart")
@@ -729,10 +726,33 @@ fn apply(
             {
                 return Err(err("scaled part Size must be positive"));
             }
-            entry.last = next.clone();
-            entries.insert(field.name.into(), entry);
-            if next != value {
-                after.insert(field.name.into(), next.clone());
+            // Omit only exact invariant baselines, not values rounded to
+            // zero by an earlier scale. World frames still depend on pivot.
+            if field.name != "CFrame" {
+                let zero = |v: &Json| v.as_array().is_some_and(|a| {
+                    a.iter().all(|n| n.as_f64() == Some(0.))
+                });
+                let invariant = match field.shape {
+                    Shape::Vector3 => zero(&base["$vector3"]),
+                    Shape::Vector2 => zero(&base["$vector2"]),
+                    Shape::LocalFrame => {
+                        let frame = &base["$cframe"];
+                        zero(&frame["position"]) && frame["rotation"].as_array().is_some_and(|r| {
+                            r.len() == 9 && r.iter().zip(Frame::identity().r)
+                                .all(|(n, expected)| n.as_f64() == Some(expected))
+                        })
+                    }
+                    Shape::Scalar => base.as_f64() == Some(0.),
+                    _ => false,
+                };
+                if invariant {
+                    // Preserve canonicalization writes (e.g. integer zeros
+                    // becoming floating-point zeros) without retaining a row.
+                    if next != value {
+                        after.insert(field.name.into(), next);
+                    }
+                    continue;
+                }
             }
             if field.name == "CFrame" {
                 for (key, value) in part_fields(&Frame::decode(&next)?.value()) {
@@ -741,6 +761,15 @@ fn apply(
                     }
                 }
             }
+            if next != value {
+                after.insert(field.name.into(), next.clone());
+            }
+            entries.insert(field.name.into(), Entry {
+                base: previous.map_or(value, |entry| entry.base.clone()),
+                last: next,
+                at_scale,
+                origin,
+            });
         }
         if id == root {
             after.insert("Scale".into(), json!(target));
