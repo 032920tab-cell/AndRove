@@ -3169,6 +3169,54 @@ fn gravity_drives_rail_travel_and_independent_cylinder_spin() {
 }
 
 #[test]
+fn rolling_cylinder_support_wakes_after_initial_point_velocity_cancels() {
+    let simulate = |automatic: bool| {
+        let (lua, ctx, sched) = tests::setup_world(Vec::new());
+        lua.load(r#"
+            workspace.Gravity=0
+            cases={}
+            for i,reverse in {false,true} do
+                local base=Instance.new("Part",workspace)
+                base.Anchored,base.CanCollide=true,false
+                base.Position=Vector3.new(0,50,i*20)
+                local tip=Instance.new("Part",workspace)
+                tip.CanCollide=false
+                tip.Position=base.Position+Vector3.new(4,1,0)
+                local a,b=Instance.new("Attachment",base),Instance.new("Attachment",tip)
+                a.Position=Vector3.yAxis
+                local c=Instance.new("CylindricalConstraint",workspace)
+                c.Attachment0,c.Attachment1=if reverse then b else a,if reverse then a else b
+                table.insert(cases,{base,tip})
+            end
+        "#).exec().unwrap();
+        tests::pump_frames(&lua, &ctx, &sched, 6, 1./60.);
+        lua.load(r#"
+            for _,pair in cases do
+                pair[1].AssemblyAngularVelocity=Vector3.new(6,0,0)
+                pair[1].AssemblyLinearVelocity=Vector3.new(0,0,-6)
+            end
+        "#).exec().unwrap();
+        tests::pump_frames(&lua, &ctx, &sched, 1, 1./60.);
+        lua.load("for _,p in cases do assert(p[2].AssemblyLinearVelocity==Vector3.zero) end").exec().unwrap();
+        if automatic {
+            tests::pump_frames(&lua, &ctx, &sched, 1, 1./15.);
+        } else {
+            lua.load("workspace:StepPhysics(1/15)").exec().unwrap();
+        }
+        lua.load(r#"
+            local speeds={}
+            for _,pair in cases do
+                table.insert(speeds,pair[2].AssemblyLinearVelocity)
+            end
+            return speeds
+        "#).eval::<Vec<mlua::Vector>>().unwrap()
+    };
+    let expected = simulate(false);
+    assert!(expected.iter().all(|v| v.y() < -1.));
+    assert_eq!(simulate(true), expected);
+}
+
+#[test]
 fn moving_rail_wakes_an_aligned_slider_during_normal_frames() {
     let (lua, ctx, sched) = tests::setup_world(Vec::new());
     lua.load(r#"

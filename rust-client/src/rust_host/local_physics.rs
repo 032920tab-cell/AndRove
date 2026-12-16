@@ -2543,6 +2543,31 @@ fn moving_support_load(
                 || (class == "PrismaticConstraint" && non_zero_vec3(angular)) {
                 return true;
             }
+            // A freely spinning cylinder can roll about an offset socket.
+            // Translation may cancel its orbital speed only at the first
+            // sample. Check subsequent virtual support poses before sleeping.
+            if class == "CylindricalConstraint" && non_zero_vec3(angular) {
+                *idle_support_dt = Some(dt.max(MAX_SUBSTEP_DT));
+                let steps = substep_count(dt);
+                if steps > 1 {
+                    let linear = read_vec3_prop(ctx, part, "AssemblyLinearVelocity").unwrap_or_default();
+                    let mut basis = frame;
+                    let mut speed = velocity;
+                    let mut offset = sub3(tip, point);
+                    for _ in 1..steps {
+                        let travel = advance_support(&mut basis, angular, Some((&mut speed, linear)), dt / steps as f64);
+                        offset = sub3(offset, travel);
+                        let (normal, motion) = if reversed {
+                            (axis, speed)
+                        } else {
+                            (col0(&basis), add3(speed, cross3(angular, offset)))
+                        };
+                        if non_zero_vec3(cross3(normal, motion)) || len3(cross3(normal, offset)) > 1e-4 {
+                            return true;
+                        }
+                    }
+                }
+            }
             let speed = dot3(relative, axis);
             if speed.abs() <= 1e-6 { return false; }
             if read_bool(ctx, id, "LimitsEnabled") == Some(true) {
