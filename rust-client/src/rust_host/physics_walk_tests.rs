@@ -2248,6 +2248,35 @@ fn moving_thin_rail_hits_between_torso_samples_at_the_actual_contact_height() {
 }
 
 #[test]
+fn walker_induced_spin_does_not_rotate_the_incoming_sensor_path() {
+    run_after(r#"
+        workspace.Gravity=0
+        local panel=block(-4,3,2,.2,1,6)
+        panel.Anchored=false
+        panel.AssemblyLinearVelocity=v(240,0,0)
+        local crossed=block(-3.8,3,4.8,.05,.05,.05)
+        local behind=block(-4.35,3,-.8,.05,.05,.05)
+        -- Beyond the final center's translation and clear of the final tip.
+        local turning=block(.05,3,4.8,.05,.05,.05)
+        crossed.CanCollide=false
+        behind.CanCollide=false
+        turning.CanCollide=false
+        panel.Touched:Connect(function(p)
+            if p==crossed then entered=true end
+            if p==behind then phantom=true end
+            if p==turning then swept=true end
+        end)
+        h:Move(Vector3.zero,false)
+        steps(1)
+        assert(panel.AssemblyAngularVelocity.Y>0)
+    "#,r#"
+        assert(entered,"missed incoming sensor")
+        assert(swept,"missed sensor on the outgoing arc")
+        assert(not phantom,"retroactive rotation touched a sensor behind the panel")
+    "#);
+}
+
+#[test]
 fn offset_walker_impact_transfers_momentum_into_spin() {
     for offset in [-2, 0, 2] {
         run(&format!(r#"
