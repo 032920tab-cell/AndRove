@@ -1761,6 +1761,42 @@ fn fast_fall_onto_a_belt_includes_walls_beyond_the_initial_walk_range() {
 }
 
 #[test]
+fn landing_near_the_axis_does_not_skip_a_full_turn_of_wall_contacts() {
+    run_after(r#"
+        workspace.Gravity=0
+        local turn=block(0,19.5,0,60,1,60)
+        turn.AssemblyAngularVelocity=v(0,240*math.pi,0)
+        local wall=block(0,23,-1.5,12,6,.1)
+        root.CFrame=CFrame.new(0,25,0)
+        root.AssemblyLinearVelocity=v(0,-240,0)
+        h.WalkSpeed=90
+        root:BindToCollisionSummaries(function(rows)
+            for _,p in rows do if p.Part1==wall then impact=impact or p end end
+        end)
+        walk()
+        steps(1)
+    "#,r#"
+        assert(impact and impact.Time>1/120 and impact.Time<1/60,tostring(impact))
+    "#);
+}
+
+#[test]
+fn turntable_landing_bounds_the_arc_from_the_touchdown_point() {
+    run(r#"
+        workspace.Gravity=0
+        local turn=block(0,19.5,0,60,1,60)
+        turn.AssemblyAngularVelocity=v(0,120*math.pi,0)
+        local wall=block(0,23,-7,60,6,.1)
+        root.CFrame=CFrame.new(0,26,0)
+        root.AssemblyLinearVelocity=v(0,-240,0)
+        h.WalkSpeed=600
+        walk()
+        steps(1)
+        assert(table.find(root:GetTouchingParts(),wall),tostring(root.Position))
+    "#);
+}
+
+#[test]
 fn conveyor_and_turntable_only_carry_for_the_grounded_part_of_a_landing() {
     run(r#"
         workspace.Gravity=0

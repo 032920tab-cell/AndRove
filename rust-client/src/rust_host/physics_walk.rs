@@ -684,6 +684,7 @@ impl Nearby<'_> {
         let mut previous = None;
         let mut covered = horizontal;
         let mut expansions = 0;
+        let mut landing_spin: f64 = 0.;
         let transport = loop {
             self.fill(ctx, cols, area, asm.character_id, |id| {
                 assembly_ignores_part(asm, id, no_collide)
@@ -700,6 +701,9 @@ impl Nearby<'_> {
                     continue;
                 }
                 let surface = surface_motion(&mut self.velocity, ctx, cols, index);
+                if !asm.grounded {
+                    landing_spin = landing_spin.max(surface.angular[1].abs());
+                }
                 let velocity = surface.at([px, b.max[1], pz]);
                 transport_sq = transport_sq.max(horizontal_sq(velocity));
                 if surface.angular[0] != 0. || surface.angular[2] != 0. {
@@ -716,7 +720,10 @@ impl Nearby<'_> {
                     }
                 }
             }
-            let transport = transport_sq.sqrt();
+            // A diagonal fall can start on the rotation axis and land
+            // off-axis. Bound the added tangent speed at touchdown by
+            // |omega| times the maximum airborne horizontal displacement.
+            let transport = transport_sq.sqrt() + landing_spin * h * dry_speed;
             let required = reach(transport);
             if required <= covered {
                 break transport;
