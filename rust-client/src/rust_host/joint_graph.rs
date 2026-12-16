@@ -1498,19 +1498,26 @@ impl Graph {
         Ok(result)
     }
     pub fn root(&self, ctx: &WorldRef, id: &str) -> mlua::Result<Option<String>> {
+        self.root_with_work(ctx, id, &mut 0)
+    }
+
+    fn root_with_work(&self, ctx: &WorldRef, id: &str, work: &mut usize) -> mlua::Result<Option<String>> {
         if container(ctx, id, false)?.is_none() {
             return Ok(None);
         }
-        geometry::mass_assembly_root(ctx, &self.connected(id, true)?, id).map(Some)
+        let members = self.connected(id, true)?;
+        *work = work.saturating_add(members.len());
+        geometry::mass_assembly_root(ctx, &members, id).map(Some)
     }
 
     // A surface hinge is a Rotate joint, not a modern HingeConstraint.
     // Only edges crossing the chassis boundary can turn a separate wheel.
-    fn vehicle_hinges(&self, seat: &str) -> mlua::Result<usize> {
+    fn vehicle_hinges(&self, seat: &str, work: &mut usize) -> mlua::Result<usize> {
         let mut chassis = HashSet::default();
         self.connected_ids(seat, &mut chassis)?;
         let mut count = 0;
         for part in &chassis {
+            *work = work.saturating_add(self.incident.get(*part).map_or(0, Vec::len));
             for &index in self.incident.get(*part).into_iter().flatten() {
                 let edge = &self.edges[index];
                 if edge.class != "Rotate" || !edge.active || edge.error.is_some() {
@@ -1532,15 +1539,27 @@ pub(crate) fn derived_property(ctx: &WorldRef, id: &str, key: &str) -> bool {
         || key == "AssemblyRootPart" && world::is_a(ctx, id, "BasePart")
         || key == "AreHingesDetected" && ctx.borrow().nodes.class_name(id) == Some("VehicleSeat")
 }
+pub(super) fn derived_value(ctx: &WorldRef, id: &str, key: &str, work: &mut usize) -> mlua::Result<Json> {
+    let scope = if key == "AssemblyRootPart" { Scope::Rigid } else { Scope::All };
+    let graph = Graph::build(ctx, scope)?;
+    observed_with_work(ctx, &graph, id, key, work)
+}
+
 fn observed_value(ctx: &WorldRef, graph: &Graph, id: &str, key: &str) -> mlua::Result<Json> {
+    observed_with_work(ctx, graph, id, key, &mut 0)
+}
+
+fn observed_with_work(
+    ctx: &WorldRef, graph: &Graph, id: &str, key: &str, work: &mut usize,
+) -> mlua::Result<Json> {
     if key == "AreHingesDetected" {
-        return Ok(json!(graph.vehicle_hinges(id)?));
+        return Ok(json!(graph.vehicle_hinges(id, work)?));
     }
     if key == "Active" {
         return Ok(json!(graph.active(id)?));
     }
     Ok(graph
-        .root(ctx, id)?
+        .root_with_work(ctx, id, work)?
         .map(|id| json!({"$ref":id}))
         .unwrap_or(Json::Null))
 }
@@ -1549,10 +1568,7 @@ pub(crate) fn origin(ctx: &WorldRef, id: &str, key: &str) -> Option<String> {
         return None;
     }
     Some(
-        if Graph::build(ctx, Scope::All)
-            .and_then(|g| observed_value(ctx, &g, id, key))
-            .is_ok()
-        {
+        if derived_value(ctx, id, key, &mut 0).is_ok() {
             "local"
         } else {
             "unavailable"
@@ -2170,18 +2186,10 @@ pub(crate) fn install(ctx: &WorldRef) {
             if !derived_property(ctx, id, key) {
                 return Ok(None);
             }
-            let graph = Graph::build(
-                ctx,
-                if key != "AssemblyRootPart" {
-                    Scope::All
-                } else {
-                    Scope::Rigid
-                },
-            )?;
             Ok(Some(world::value_from_json(
                 lua,
                 ctx,
-                &observed_value(ctx, &graph, id, key)?,
+                &derived_value(ctx, id, key, &mut 0)?,
             )?))
         });
         world::register_keyed_setter(ctx, key, |_, ctx, id, key, _| {
@@ -2208,14 +2216,8 @@ pub(crate) fn install(ctx: &WorldRef) {
         Ok(MultiValue::new())
     });
     for key in ["Part0", "Part1", "Attachment0", "Attachment1"] {
-        world::register_keyed_setter(ctx, key, |lua, ctx, id, key, value| {
-            if set_endpoint(lua, ctx, id, key, value)? {
-                invalidate_id(ctx, id);
-                Ok(true)
-            } else {
-                Ok(false)
-            }
-        });
+        // The property write invalidates the graph before notifying observers.
+        world::register_keyed_setter(ctx, key, set_endpoint);
     }
     for key in ["Anchored", "Enabled"] {
         world::register_keyed_setter(ctx, key, |_, ctx, id, _, _| {

@@ -1,5 +1,6 @@
 //! Bounded selector evaluation shared by QueryDescendants and live collections.
 use super::{get_property, instance, WorldRef};
+use crate::rust_host::joint_graph;
 use mlua::{Lua, Table};
 use serde_json::{json, Value as Json};
 
@@ -466,14 +467,15 @@ impl Eval<'_> {
                 };
                 let key = super::canonical_member(&class, key);
                 let value = if matches!(key, "Mass" | "AssemblyMass") && super::class_is_a(&class, "BasePart") {
-                    let value = crate::rust_host::geometry::query_mass(self.ctx, id, key, &mut self.work);
-                    if self.work > 2_000_000 {
-                        return Err("selector work limit exceeded".into());
-                    }
-                    value
+                    crate::rust_host::geometry::query_mass(self.ctx, id, key, &mut self.work)
+                } else if joint_graph::derived_property(self.ctx, id, key) {
+                    joint_graph::derived_value(self.ctx, id, key, &mut self.work)
                 } else {
                     get_property(self.ctx, id, key)
                 };
+                if self.work > 2_000_000 {
+                    return Err("selector work limit exceeded".into());
+                }
                 match value {
                     Ok(value) => Ok(expected.matches(&value)),
                     Err(_) if !self.live && property_is_known(&class, &key) => {
@@ -682,7 +684,8 @@ impl Selector {
                     Filter::Not(inner) => local(inner),
                     // A material variant, welded neighbor or joint can
                     // change the result without writing to the candidate.
-                    Filter::Property(key, _) if matches!(key.as_str(), "Mass" | "AssemblyMass") => false,
+                    Filter::Property(key, _) if ["Mass", "AssemblyMass", "Active", "AssemblyRootPart", "AreHingesDetected"]
+                        .iter().any(|name| key.eq_ignore_ascii_case(name)) => false,
                     Filter::Has(_) | Filter::InRadius(..) => false,
                     _ => true,
                 })

@@ -6258,7 +6258,9 @@ fn set_property_value_watched(
     }
     // Capturing split/join motion can cache the pre-write graph again.
     // Observers, including live mass selectors, need the new components.
-    if rigid_edit {
+    if rigid_edit || (matches!(key, "Part0" | "Part1" | "Attachment0" | "Attachment1")
+        && class.as_deref().is_some_and(super::joint_graph::joint_class))
+    {
         super::joint_graph::note_topology_ids(&mut world, [id]);
     }
     if key.ends_with("Content") {

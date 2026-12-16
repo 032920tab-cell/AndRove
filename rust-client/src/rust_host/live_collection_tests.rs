@@ -316,6 +316,44 @@ fn received_updates_subtree_moves_and_legacy_collection_lookup() -> Result<()> {
 }
 
 #[test]
+fn joint_selectors_follow_competing_welds_and_vehicle_hinges() -> Result<()> {
+    let (lua, _world, _queue) = setup()?;
+    lua.load(r#"
+        local a,b=Instance.new("Part",folder),Instance.new("Part",folder)
+        local x,y=Instance.new("WeldConstraint",folder),Instance.new("WeldConstraint",folder)
+        x.Part0=a; x.Part1=b
+        y.Part0=a; y.Part1=b
+        local q="WeldConstraint[Active=true]"
+        local active=cs:CreateCollection(q,folder)
+        local function check()
+            assert(x.Active~=y.Active,"redundant weld")
+            local expected=x.Active and x or y
+            assert(active:GetCount()==1,"live active count")
+            assert(table.find(cs:GetCollections(expected),active),"wrong live weld")
+            local found=folder:QueryDescendants(q)
+            assert(#found==1 and found[1]==expected,"active weld")
+        end
+        check()
+        local first=x.Active and x or y
+        first.Enabled=false
+        check()
+        assert(not first.Active)
+        local seat=Instance.new("VehicleSeat",folder)
+        local hinges="VehicleSeat[AreHingesDetected>0]"
+        local seats=cs:CreateCollection(hinges,folder)
+        local hinge=Instance.new("Rotate",folder)
+        hinge.Part0=seat; hinge.Part1=b
+        assert(seat.AreHingesDetected==1,"hinge")
+        assert(seats:GetCount()==1 and #folder:QueryDescendants(hinges)==1)
+        hinge.Part1=nil
+        assert(seat.AreHingesDetected==0 and seats:GetCount()==0)
+        local button=Instance.new("TextButton",folder)
+        button.Active=true
+        assert(folder:QueryDescendants("TextButton[Active=true]")[1]==button)
+    "#).exec()
+}
+
+#[test]
 fn mass_selectors_follow_welded_members_and_anchor_changes() -> Result<()> {
     let (lua, _world, _queue) = setup()?;
     lua.load(r#"
