@@ -590,13 +590,14 @@ fn received_player_aliases_track_changes_in_shared_and_eager_worlds() {
         initial_world["local_player"] = json!("p");
         initial_world["session_player"] = json!({"user":7,"properties":{
             "AccountAge":1,"MembershipType":1,"FollowUserId":2,"HasVerifiedBadge":true,
-            "CharacterAppearanceId":83
+            "CharacterAppearanceId":83,"AgeChecked":1
         }});
         session.request_value_with_world(&json!({"op":"init","memory_mb":32,"snapshot":initial_world}),shared.then_some(&view)).unwrap();
         let initial=command(&mut session,json!({"op":"execute","source":r#"
             p=game.Tester
             assert(p.HasVerifiedBadge==false)
             assert(p.CharacterAppearanceId==83)
+            assert(p.AgeChecked==Enum.AgeCheckStatus.Checked)
             changes={}
             for _,key in {"AccountAge","FollowUserId","MembershipType","CharacterAppearanceId"} do
                 changes[key]=0
@@ -609,7 +610,7 @@ fn received_player_aliases_track_changes_in_shared_and_eager_worlds() {
             let delta=json!({"version":1,"delta":true,"sequence":sequence,"actions":[
                 {"kind":"set","sequence":sequence,"id":"p","fields":{
                     "AccountAgeReplicate":236,"FollowUserIdReplicated":0,"MembershipTypeReplicate":0,
-                    "CharacterAppearanceId":0}}
+                    "CharacterAppearanceId":0,"AgeChecked":{"$enum":{"type":"AgeCheckStatus","name":"Unchecked","value":0}}}}
             ]});
             store.apply_delta(&delta).unwrap();
             let next=SharedWorldView::projected(store.view(),context.clone());
@@ -617,6 +618,7 @@ fn received_player_aliases_track_changes_in_shared_and_eager_worlds() {
             assert_eq!(update["ok"],true,"{update}");
             let result=command(&mut session,json!({"op":"execute","source":r#"
                 assert(p.CharacterAppearanceId==0 and changes.CharacterAppearanceId==1)
+                assert(p.AgeChecked==Enum.AgeCheckStatus.Unchecked)
                 return p.AccountAge,p.FollowUserId,p.MembershipType==Enum.MembershipType.None,
                     changes.AccountAge,changes.FollowUserId,changes.MembershipType
             "#}));

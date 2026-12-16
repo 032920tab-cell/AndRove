@@ -3049,6 +3049,16 @@ impl SessionPlayer {
             .filter(|s| (1..=512).contains(&s.len()) && !s.chars().any(char::is_control))
             .map(str::to_owned);
         let mut properties = serde_json::Map::new();
+        // Join metadata may use the numeric enum or its login wire string.
+        // Unknown codes are not evidence of either verification status.
+        let checked = match fields["AgeChecked"].as_str() {
+            Some("0") => Some(0),
+            Some("1") => Some(1),
+            _ => fields["AgeChecked"].as_u64().filter(|n| *n <= 1),
+        };
+        if let Some(code) = checked {
+            properties.insert("AgeChecked".into(), code.into());
+        }
         for key in ["HasVerifiedBadge", "HasRobloxSubscription"] {
             if let Some(value) = fields[key].as_bool() {
                 properties.insert(key.into(), Value::Bool(value));
@@ -3401,6 +3411,13 @@ mod tests {
     #[cfg(feature="rust-host")]
     fn session_player_properties_reach_only_the_issued_player() {
         use super::*;
+        for invalid in [json!(-1), json!(2), json!(7), json!(false), json!("01"), json!("Checked")] {
+            assert!(SessionPlayer::from_fields(7, &json!({"AgeChecked":invalid})).is_none());
+        }
+        for (raw, status) in [(json!(0),0), (json!("0"),0), (json!(1),1), (json!("1"),1)] {
+            let player = SessionPlayer::from_fields(7, &json!({"AgeChecked":raw})).unwrap();
+            assert_eq!(player.properties["AgeChecked"], json!(status));
+        }
         for invalid in [json!(-1), json!(1.5), json!("123"), json!(9_007_199_254_740_992_u64)] {
             assert!(SessionPlayer::from_fields(7, &json!({"characterAppearanceId":invalid})).is_none());
         }
@@ -3419,9 +3436,9 @@ mod tests {
         SessionPlayer::from_fields(7, &json!({
             "CountryCode":"cA","PartyId":"team","AccountAge":456,"HasVerifiedBadge":true,
             "HasRobloxSubscription":true,"MembershipType":4,"FollowUserId":8,"Other":"ignored",
-            "characterAppearanceId":9000000002_u64
+            "characterAppearanceId":9000000002_u64,"AgeChecked":"1"
         })).unwrap().install(&mut snapshot);
-        assert_eq!(snapshot["session_player"]["properties"].as_object().unwrap().len(),6);
+        assert_eq!(snapshot["session_player"]["properties"].as_object().unwrap().len(),7);
         assert_eq!(snapshot["client_api"],json!({"clientSettings":{"RobloxLocaleId":"pt-br"},"region":{"7":"CA"},"initialPartyId":{"7":"team"}}));
         let view = fixture_shared_view(&snapshot);
         compact_snapshot(&mut snapshot, &view).unwrap();
@@ -3436,6 +3453,15 @@ mod tests {
             p.CharacterAppearanceId=0
             assert(p.CharacterAppearanceId==0 and p.UserId==7)
             assert(p.AccountAge==456 and guest.AccountAge==0)
+            assert(p.AgeChecked==Enum.AgeCheckStatus.Checked)
+            local original=getthreadidentity()
+            setthreadidentity(2)
+            local wrote, reason=pcall(function() p.AgeChecked=Enum.AgeCheckStatus.Unchecked end)
+            setthreadidentity(original)
+            assert(not wrote and string.find(tostring(reason),"RobloxEngine",1,true),tostring(reason))
+            assert(p.AgeChecked==Enum.AgeCheckStatus.Checked)
+            local ok, status=pcall(function() return guest.AgeChecked end)
+            assert(not ok or status~=Enum.AgeCheckStatus.Checked)
             assert(p.HasVerifiedBadge and not guest.HasVerifiedBadge)
             assert(p.HasRobloxSubscription and not guest.HasRobloxSubscription)
             local store=game:GetService("MarketplaceService")

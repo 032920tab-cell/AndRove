@@ -4467,7 +4467,7 @@ fn get_property_from_entry(
     }
     if matches!(key,
         "AccountAge" | "CharacterAppearanceId" | "FollowUserId" | "HasVerifiedBadge"
-            | "MembershipType" | "HasRobloxSubscription"
+            | "MembershipType" | "HasRobloxSubscription" | "AgeChecked"
     ) && entry.class_name() == "Player" {
         if let Some(value) = session_player_default(world, id, key) {
             return Ok(value);
@@ -4503,6 +4503,10 @@ fn session_player_default(world: &World, id: &str, key: &str) -> Option<Json> {
         || super::world_aliases::wire_key("Player", key).is_some_and(present)
     {
         return None;
+    }
+    if key == "AgeChecked" {
+        let code = value.as_i64().filter(|n| matches!(n, 0 | 1))?;
+        return enum_item_for("Player", key, code);
     }
     if key == "MembershipType" {
         return enum_item_for("Player", key, value.as_i64()?);
