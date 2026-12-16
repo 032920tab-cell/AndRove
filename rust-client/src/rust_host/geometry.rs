@@ -2312,7 +2312,7 @@ pub(super) fn preserve_clone_mesh(ctx: &WorldRef, source: &str, geometry: &mut J
     {
         // Preserve material and other receipt fields. If the receipt is
         // malformed, leave it untouched for the query to diagnose as usual.
-        let _ = apply_mesh::local_geometry(ctx, source, geometry);
+        let _ = apply_mesh::local_geometry(ctx, source, source, geometry);
     }
 }
 

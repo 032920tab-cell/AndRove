@@ -17,6 +17,22 @@ const WORK_LIMIT: usize = 1_000_000;
 const MAX_SIDE: f64 = 512.0;
 const MAX_SWEEP: f64 = 1024.0;
 
+pub(super) fn checked_triangle(vertices: &[V3], face: &Json, scale: V3) -> mlua::Result<[usize; 3]> {
+    let ids = face.as_array().filter(|v| v.len() == 3)
+        .ok_or_else(|| err("collision triangle requires three indices"))?;
+    let mut indices = [0; 3];
+    for i in 0..3 {
+        indices[i] = ids[i].as_u64()
+            .filter(|v| *v < vertices.len() as u64)
+            .ok_or_else(|| err("collision triangle index out of range"))? as usize;
+    }
+    let [a, b, c] = indices.map(|i| [0, 1, 2].map(|j| vertices[i][j] * scale[j]));
+    if length3(cross(sub3(b, a), sub3(c, a))) <= 1e-12 {
+        return Err(err("decoded mesh has a degenerate triangle"));
+    }
+    Ok(indices)
+}
+
 fn contact_material(world: &world::World, id: &str) -> mlua::Result<Json> {
     let material = world::local_fields(world, id)
         .and_then(|fields| fields.get("Material")).cloned()
@@ -476,25 +492,9 @@ impl Body {
         let mut faces = Vec::with_capacity(raw.len());
         let mut used = vec![false; vertices.len()];
         for face in raw {
-            let ids = face
-                .as_array()
-                .filter(|v| v.len() == 3)
-                .ok_or_else(|| err("collision triangle requires three indices"))?;
-            let mut indices = [0; 3];
+            let indices = checked_triangle(&vertices, face, [1.; 3])?;
             for i in 0..3 {
-                indices[i] = ids[i]
-                    .as_u64()
-                    .filter(|v| *v < vertices.len() as u64)
-                    .ok_or_else(|| err("collision triangle index out of range"))?
-                    as usize;
                 used[indices[i]] = true;
-            }
-            let a = sub3(vertices[indices[1]], vertices[indices[0]]);
-            let b = sub3(vertices[indices[2]], vertices[indices[0]]);
-            if length3(cross(a, b)) <= 1e-12 {
-                return Err(err("decoded mesh has a degenerate triangle"));
-            }
-            for i in 0..3 {
                 let a = key(vertices[indices[i]]);
                 let b = key(vertices[indices[(i + 1) % 3]]);
                 *edges

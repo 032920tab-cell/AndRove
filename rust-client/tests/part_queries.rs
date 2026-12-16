@@ -482,6 +482,35 @@ fn mesh_source_can_be_swept_scaled_rotated_and_flattened() {
 }
 
 #[test]
+fn apply_mesh_rejects_invalid_vertices_and_faces_before_replacing_target() {
+    for (normalized, vertices) in [
+        (true, json!([[0,0,0],[1,0,0],[0,"bad",0]])),
+        (true, json!([[0,0,0],[1,0,0],[0,1e39,0]])),
+        (true, json!([[0,0,0],[1,0,0],[0,1e38,0]])),
+        (true, json!([[0,0,0],[1,0,0],[2,0,0]])),
+        (false, json!([[9,0,0],[10,0,0],[11,0,0]])),
+    ] {
+        let mut mesh = mesh_node("mesh", [10.,0.,0.], [2.;3], vec![], vec![[0,1,2]]);
+        mesh["properties"]["CollisionGeometry"]["vertices"] = vertices;
+        mesh["properties"]["CollisionGeometry"]["local_scaled"] = json!(normalized);
+        mesh["properties"]["TextureID"] = json!("rbxassetid://6");
+        run_mesh(mesh, r#"
+            local dst=Instance.new("MeshPart",workspace)
+            dst.Anchored=true
+            dst.Size=Vector3.new(4,4,4)
+            dst.CFrame=CFrame.new(10,0,0)
+            dst.TextureID="rbxassetid://5"
+            assert(not pcall(function() dst:ApplyMesh(mesh) end),"accepted invalid mesh")
+            assert(dst.TextureID=="rbxassetid://5")
+            mesh:Destroy()
+            local hit=workspace:Shapecast(source,Vector3.new(20,0,0))
+            assert(hit.Instance==dst)
+            near(hit.Distance,7)
+        "#);
+    }
+}
+
+#[test]
 fn copied_mesh_reports_target_material_for_rays_and_shape_casts() {
     let (v, f) = cube([10., 0., 0.], 1.);
     let mut mesh = mesh_node("mesh", [10., 0., 0.], [2.; 3], v, f);

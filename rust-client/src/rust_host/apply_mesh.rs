@@ -50,7 +50,7 @@ fn read(ctx: &WorldRef, id: &str, key: &str) -> mlua::Result<Json> {
 // Received triangle vertices are in the source's original world space.
 // Store a dimensionless local copy so edits to either part, and clones
 // of the target, never require looking up the source again.
-pub(super) fn local_geometry(ctx: &WorldRef, source: &str, data: &mut Json) -> mlua::Result<()> {
+pub(super) fn local_geometry(ctx: &WorldRef, source: &str, target: &str, data: &mut Json) -> mlua::Result<()> {
     if data.is_null() {
         return Ok(());
     }
@@ -65,28 +65,45 @@ pub(super) fn local_geometry(ctx: &WorldRef, source: &str, data: &mut Json) -> m
         .as_array()
         .filter(|faces| !faces.is_empty() && faces.len() <= 131_072)
         .ok_or_else(|| err("ApplyMesh has invalid triangles"))?;
-    for face in faces {
-        if !face.as_array().is_some_and(|f| {
-            f.len() == 3
-                && f.iter()
-                    .all(|i| i.as_u64().is_some_and(|v| v < points.len() as u64))
-        }) {
-            return Err(err("ApplyMesh triangle index outside mesh"));
+    let normalized = data["local_scaled"] == true;
+    let vertices = if normalized {
+        decode_mesh_points(points)?
+    } else {
+        let cf = read_frame(&world::get_property(ctx, source, "CFrame")?)?;
+        let size = point(&world::get_property(ctx, source, "Size")?)?;
+        let mut local = mesh_local_points(ctx, source, points, false, &cf, size)?;
+        for p in &mut local {
+            for i in 0..3 {
+                p[i] /= size[i];
+                if !p[i].is_finite() || p[i].abs() > f32::MAX as f64 {
+                    return Err(err("ApplyMesh normalized vertex exceeds finite Vector3 range"));
+                }
+            }
+        }
+        local
+    };
+    // Validate at the receiving size before publishing any mesh properties.
+    let size = point(&world::get_property(ctx, target, "Size")?)?;
+    for p in &vertices {
+        for i in 0..3 {
+            if (p[i] * size[i]).abs() > f32::MAX as f64 {
+                return Err(err("ApplyMesh target vertex exceeds finite Vector3 range"));
+            }
         }
     }
-    if data["local_scaled"] == true {
+    for face in faces {
+        part_queries::checked_triangle(&vertices, face, size)?;
+    }
+    if normalized {
         return Ok(());
     }
-    let cf = read_frame(&world::get_property(ctx, source, "CFrame")?)?;
-    let size = point(&world::get_property(ctx, source, "Size")?)?;
-    let local_points = mesh_local_points(ctx, source, points, false, &cf, size)?;
     for (point, local) in data["vertices"]
         .as_array_mut()
         .unwrap()
         .iter_mut()
-        .zip(local_points)
+        .zip(vertices)
     {
-        *point = json!([local[0] / size[0], local[1] / size[1], local[2] / size[2]]);
+        *point = json!(local);
     }
     data["local_scaled"] = json!(true);
     Ok(())
@@ -131,7 +148,7 @@ pub(super) fn apply(
     for &key in GEOMETRY {
         let mut value = world::stored_property(ctx, &source, key).unwrap_or_default();
         if key == "CollisionGeometry" {
-            local_geometry(ctx, &source, &mut value)?;
+            local_geometry(ctx, &source, id, &mut value)?;
             // Applying geometry never copies the source part's material.
             if let Some(data) = value.as_object_mut() {
                 data.remove("material");
