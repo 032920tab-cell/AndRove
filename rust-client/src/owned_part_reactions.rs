@@ -181,6 +181,58 @@ fn resting_support(members:&[Member], pairs:&[(usize,usize,(f64,f64))],
     }
 }
 
+// Flat, non-rotating faces transmit friction through their pressure patch.
+// Accumulate the load from above before projecting each contact impulse
+// onto its friction disk. The shared impulse keeps horizontal momentum.
+fn stack_drag(members:&[Member], pairs:&[(usize,usize,(f64,f64))], predicted:&[(usize,PartFrame)],
+    supported:&[bool], dt:f64, drag:&mut [[f64;3]]) {
+    drag.fill([0.;3]);
+    if !pairs.iter().any(|&(i,j,c)| c.0>0. && supported[i] && supported[j]) { return; }
+    let mut rows = Vec::new();
+    for &(i,j,(mu,_)) in pairs {
+        if !supported[i] || !supported[j] { continue; }
+        let (i,j) = if members[i].solved.frame.position[1]>members[j].solved.frame.position[1] {(i,j)} else {(j,i)};
+        let (a,b) = (pose(&members[i]),pose(&members[j]));
+        if a.shape!=1 || b.shape!=1 || predicted[i].1.linear[1]>=-1e-9 { continue; }
+        let Some((n,_)) = crate::rust_host::frame_phases::local_physics::owned_overlap(&a,&b)
+            else { continue };
+        if n[1]>1.-1e-9 { rows.push((i,j,mu,[0.;3])); }
+    }
+    if rows.is_empty() { return; }
+    rows.sort_unstable_by(|a,b| members[b.0].solved.frame.position[1].total_cmp(&members[a.0].solved.frame.position[1]));
+    let mut load:Vec<_> = members.iter().enumerate().map(|(i,m)|
+        m.mass*(-predicted[i].1.linear[1]).max(0.)).collect();
+    let mut count = vec![0;members.len()];
+    for &(i,_,_,_) in &rows { count[i]+=1; }
+    for &mut (i,j,ref mut limit,_) in &mut rows {
+        let share = load[i]/count[i] as f64;
+        load[j] += share;
+        *limit *= share;
+    }
+    for _ in 0..64 {
+        let mut largest = 0_f64;
+        for &mut (i,j,limit,ref mut impulse) in &mut rows {
+            let inv = members[i].mass.recip()+members[j].mass.recip();
+            let mut next = *impulse;
+            for k in [0,2] {
+                let slip = predicted[i].1.linear[k]+drag[i][k]-predicted[j].1.linear[k]-drag[j][k];
+                next[k] -= slip/inv;
+            }
+            let length = next[0].hypot(next[2]);
+            if length>limit { next = next.map(|x| x*limit/length); }
+            for k in [0,2] {
+                let delta = next[k]-impulse[k];
+                drag[i][k] += delta/members[i].mass;
+                drag[j][k] -= delta/members[j].mass;
+                largest = largest.max(delta.abs()*inv);
+            }
+            *impulse = next;
+        }
+        if largest<1e-10 { break; }
+    }
+    for d in drag { for x in d { *x /= dt; } }
+}
+
 // Correct position independently of velocity. Freeze the initial penetration
 // targets so iterating shared contacts doesn't multiply the recovery rate.
 fn separate(members:&mut [Member], pairs:&[(usize,usize,(f64,f64))], dt:f64) {
@@ -251,6 +303,7 @@ fn solve(
     let mut predicted = Vec::with_capacity(members.len());
     let mut hits = Vec::new();
     let mut supported = vec![false;members.len()];
+    let mut drag = vec![[0.;3];members.len()];
     while dt > 1e-12 {
         let h = dt.min(1. / 240.);
         old.fill([0.; 3]);
@@ -355,16 +408,21 @@ fn solve(
                     remaining,m.gravity,loads,path,!loads.peers.is_empty() || !scene.listeners.is_empty())?));
             }
             resting_support(members,&pairs,&predicted,&mut supported);
+            stack_drag(members,&pairs,&predicted,&supported,remaining,&mut drag);
             // Reintegrate with the weight balanced by the support force,
             // preserving lateral contacts, drives and the actual traced path.
             for (i,m) in members.iter_mut().enumerate() {
                 supported[i] &= predicted[i].1.linear[1] < -1e-9;
-                if !supported[i] { continue; }
+                if !supported[i] && drag[i]==[0.;3] { continue; }
                 *failed = i;
                 let (checkpoint,end) = &mut predicted[i];
                 let Solved { frame,path,loads } = &mut m.solved;
                 path.truncate(*checkpoint);
-                *end = step_in_scene(scene,view,&m.id,&m.root,frame,m.size,remaining,0.,loads,path,true)?;
+                let gravity = if supported[i] { 0. } else { m.gravity };
+                let acceleration = loads.acceleration;
+                loads.acceleration = std::array::from_fn(|k| acceleration[k]+drag[i][k]);
+                *end = step_in_scene(scene,view,&m.id,&m.root,frame,m.size,remaining,gravity,loads,path,true)?;
+                loads.acceleration = acceleration;
             }
             let sweep = |i:usize| {
                 let m = &members[i];
@@ -389,8 +447,11 @@ fn solve(
                     path.truncate(checkpoint);
                     if elapsed>1e-12 {
                         let gravity = if supported[index] { 0. } else { m.gravity };
+                        let acceleration = loads.acceleration;
+                        loads.acceleration = std::array::from_fn(|k| acceleration[k]+drag[index][k]);
                         *frame = step_in_scene(scene,view,&m.id,&m.root,frame,m.size,elapsed,
                             gravity,loads,path,!scene.listeners.is_empty())?;
+                        loads.acceleration = acceleration;
                     }
                 }
             }

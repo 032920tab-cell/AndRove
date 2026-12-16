@@ -1678,22 +1678,21 @@ mod scene_cache_tests {
         });
     }
 
-    #[test]
-    fn owned_moving_pairs_stack_transmits_support_but_falls_freely() {
+    fn check_stack(grounded:bool, friction:f64, speed:f64, check:impl Fn(f64,&[PartFrame])) {
         let parents = HashMap::from([("Part".into(),"BasePart".into())]);
-        for grounded in [true,false] {
             let mut nodes = vec![json!({"id":"ws","class_name":"Workspace","received_creation_complete":true,
                 "properties":{"Gravity":120.}})];
             if grounded {
                 nodes.push(json!({"id":"floor","class_name":"Part","parent":"ws","received_creation_complete":true,
                     "properties":{"Anchored":true,"CanCollide":true,"Size":{"$vector3":[40,2,40]},
+                        "CustomPhysicalProperties":{"$physical_properties":[1,0,0,1,1]},
                         "CFrame":{"position":[0,-1,0],"rotation_id":2}}}));
             }
             let parts = [("1:1",5.),("1:2",3.),("1:3",1.)];
             for (id,_) in parts {
                 nodes.push(json!({"id":id,"class_name":"Part","parent":"ws","received_creation_complete":true,
                     "properties":{"Mass":1.,"Shape":1,"Size":{"$vector3":[2,2,2]},"NetworkOwnerV3":9,
-                        "CanCollide":true,"CustomPhysicalProperties":{"$physical_properties":[1,0,0,1,1]}}}));
+                        "CanCollide":true,"CustomPhysicalProperties":{"$physical_properties":[1,friction,0,if id=="1:3" {0} else {1},1]}}}));
             }
             let store = created(json!(nodes));
             let view = store.view();
@@ -1704,16 +1703,34 @@ mod scene_cache_tests {
                     "cframe":{"$cframe":{"position":[0,y,0],"rotation":[1,0,0,0,1,0,0,0,1]}}})]);
             }
             owner.advance(&view,&parents,9,true,0.);
+            owner.simulation.bodies.get_mut("1:1").unwrap().frame.linear[0] = speed;
             for frame in 1..=6 {
                 let t = frame as f64/60.;
                 let step = owner.advance(&view,&parents,9,true,t);
                 assert_eq!(step.parts.len(),3,"{grounded} {:?}",owner.simulation.skipped);
+                check(t,&step.parts);
                 let fall = if grounded {0.} else {t};
                 for (p,(_,y)) in step.parts.iter().zip(parts) {
                     assert!((p.position[1]-y+60.*fall*fall).abs()<1e-6
                         && (p.linear[1]+120.*fall).abs()<1e-6,"{grounded} {frame} {p:?}");
                 }
             }
+    }
+
+    #[test]
+    fn owned_moving_pairs_stack_transmits_support_but_falls_freely() {
+        for grounded in [true,false] { check_stack(grounded,0.,0.,|_,_| {}); }
+    }
+
+    #[test]
+    fn owned_moving_pairs_stack_transfers_sliding_friction() {
+        for grounded in [true,false] {
+            check_stack(grounded,0.5,6.,|t,parts| {
+                let transfer = if grounded { (60.*t).min(4.) } else { 0. };
+                for (p,v) in parts.iter().zip([6.-transfer,transfer/2.,transfer/2.]) {
+                    assert!((p.linear[0]-v).abs()<1e-6,"{grounded} {t} {p:?}");
+                }
+            });
         }
     }
 
