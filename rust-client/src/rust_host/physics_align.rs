@@ -2,6 +2,60 @@
 //! application point determines whether the force produces torque.
 use super::*;
 
+#[derive(Debug)]
+pub(crate) struct OwnedPosition {
+    pub offset: [f64;3],
+    pub target: [f64;3],
+    pub support: [f64;3],
+    pub centered: bool,
+    pub gain: f64,
+    pub speed: f64,
+    pub force: f64,
+    pub axes: Option<([f64;3], [f64;9], bool)>,
+}
+
+impl OwnedPosition {
+    pub(crate) fn reach(&self, p: [f64;3], dt: f64) -> f64 {
+        (len3(sub3(self.target,p)) + len3(self.offset)).min(self.speed*dt)
+            + len3(self.support)*dt + len3(self.offset)
+    }
+
+    pub(crate) fn project(&self, pose: &crate::owned_part_poses::PartFrame,
+        mass: f64, inverse: [f64;3], h: f64, elapsed: f64, old: [f64;3], relax: f64)
+        -> Result<([f64;3],[f64;3],[f64;3]), &'static str> {
+        let rot = &pose.rotation;
+        let arm = mul_mat_vec(rot,self.offset);
+        let point = add3(pose.position,arm);
+        let goal = add3(self.target,scale3(self.support,elapsed));
+        let desired = cap(scale3(sub3(goal,point),self.gain.min(1./h)),self.speed);
+        let current = add3(pose.linear,cross3(pose.angular,arm));
+        let delta = sub3(add3(desired,self.support),current);
+        let spin = |impulse| {
+            if self.centered { return [0.;3]; }
+            let local = mul_mat_vec(&transpose_mat(rot),cross3(arm,impulse));
+            mul_mat_vec(rot,std::array::from_fn(|i| local[i]*inverse[i]))
+        };
+        let response = |impulse| add3(scale3(impulse,1./mass),cross3(spin(impulse),arm));
+        let unit = [[1.,0.,0.],[0.,1.,0.],[0.,0.,1.]];
+        let next = if let Some((limits,axes,local)) = self.axes {
+            let basis = if local { mul_mat(rot,&axes) } else { axes };
+            let inv = transpose_mat(&basis);
+            let matrix = unit.map(|axis| mul_mat_vec(&inv,response(mul_mat_vec(&basis,axis))));
+            let rhs = mul_mat_vec(&inv,add3(response(old),scale3(delta,relax)));
+            let impulse = bounded_impulse(matrix,rhs,scale3(limits,h)).ok_or("alignment_response_invalid")?;
+            mul_mat_vec(&basis,impulse)
+        } else {
+            let correction = if self.centered { scale3(delta,mass) } else {
+                geometry::assembly_inertia::solve(unit.map(response),delta)
+                    .map_err(|_| "alignment_response_invalid")?
+            };
+            cap(add3(old,scale3(correction,relax)),self.force*h)
+        };
+        let change = sub3(next,old);
+        Ok((next,scale3(change,1./mass),spin(change)))
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct Position {
     pub frame: velocity::Frame,

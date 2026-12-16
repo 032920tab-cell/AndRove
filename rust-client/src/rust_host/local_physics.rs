@@ -31,6 +31,7 @@ mod position;
 mod loads;
 #[path = "physics_align.rs"]
 mod align;
+pub(crate) use align::OwnedPosition;
 #[path = "physics_orientation.rs"]
 mod orientation;
 pub(crate) use orientation::OwnedOrientation;

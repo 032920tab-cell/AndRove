@@ -754,7 +754,7 @@ impl Scene {
                     listeners.insert(shared_node_id(view, p));
                 }
             }
-            if matches!(n.class_name(), "VectorForce" | "Torque" | "AngularVelocity" | "LinearVelocity" | "AlignOrientation") {
+            if matches!(n.class_name(), "VectorForce" | "Torque" | "AngularVelocity" | "LinearVelocity" | "AlignOrientation" | "AlignPosition") {
                 let Some(root) = node_workspace(view, &n) else { return };
                 let Some(reference) = n.property("Attachment0") else { return };
                 let Some(part) = reference["$ref"].as_str().and_then(|a| attachment_part(view,a)) else { return };
@@ -925,9 +925,10 @@ impl Scene {
         let mut spin_targets = Vec::new();
         let mut velocity_drives = Vec::new();
         let mut orientations = Vec::new();
+        let mut positions = Vec::new();
         for force in forces {
             match view.class_name(force) {
-                Some(class @ ("VectorForce" | "Torque" | "AngularVelocity" | "LinearVelocity" | "AlignOrientation")) => {
+                Some(class @ ("VectorForce" | "Torque" | "AngularVelocity" | "LinearVelocity" | "AlignOrientation" | "AlignPosition")) => {
                     let missing = "attachment_force_unavailable";
                     if !field(view,force,"Enabled").and_then(|v| v.as_bool()).ok_or(missing)? {
                         continue;
@@ -942,9 +943,11 @@ impl Scene {
                     }
                     let orient = class == "AlignOrientation";
                     let spin = class == "AngularVelocity" || orient;
-                    let linear = class == "LinearVelocity";
+                    let position = class == "AlignPosition";
+                    let linear = class == "LinearVelocity" || position;
+                    let mut reference_point = None;
                     let mut support = [0.;3];
-                    let relative = if orient {
+                    let relative = if orient || position {
                         match enum_field(view,force,"Mode",1).ok_or(missing)? {
                             0 => 2, 1 => 1, _ => return Err(missing),
                         }
@@ -960,7 +963,7 @@ impl Scene {
                             let Some(b) = reference["$ref"].as_str() else { continue };
                             let Some(part) = attachment_part(view,b) else { continue };
                             if workspace(view,part) != workspace(view,id) { continue; }
-                            let (_,axes) = attachment_pose(view,b,part).ok_or(missing)?;
+                            let (offset,axes) = attachment_pose(view,b,part).ok_or(missing)?;
                             if spin || linear {
                                 if part == id { continue; }
                                 let anchored = field(view,part,"Anchored") == Some(json!(true));
@@ -979,7 +982,21 @@ impl Scene {
                                 };
                             }
                             if part == id { (axes,true) } else {
-                                let r = received_rotation(&received::frame(view,part).ok_or(missing)?).ok_or(missing)?;
+                                let frame = received::frame(view,part).ok_or(missing)?;
+                                let r = received_rotation(&frame).ok_or(missing)?;
+                                if position {
+                                    let center = vec3_ref(&frame["position"]).ok_or(missing)?;
+                                    let delta = crate::character_contacts::mul(&([0.;3],r),&(offset,axes)).0;
+                                    reference_point = Some(std::array::from_fn(|i| center[i]+delta[i]));
+                                    let w = if let Some(v) = view.get_property(part,"AssemblyAngularVelocity") {
+                                        vec3_ref(&v).ok_or(missing)?
+                                    } else if field(view,part,"Anchored")==Some(json!(true)) { [0.;3] }
+                                    else { super::owned_part_poses::velocities(view,&view.read_only_node(part).ok_or(missing)?)?.1 };
+                                    for i in 0..3 {
+                                        let (j,k) = ((i+1)%3,(i+2)%3);
+                                        support[i] += w[j]*delta[k] - w[k]*delta[j];
+                                    }
+                                }
                                 (crate::character_contacts::mul(&([0.;3],r), &([0.;3],axes)).1,false)
                             }
                         }
@@ -990,12 +1007,40 @@ impl Scene {
                         || arm.iter().any(|x| !x.is_finite() || x.abs() >= 1e9) {
                         return Err(missing);
                     }
-                    if orient {
+                    if orient || position {
                         let flag = |key| field(view,force,key).and_then(|v| v.as_bool()).ok_or(missing);
                         let number = |key| field(view,force,key).and_then(|v| {
                             if v["$number"] == "inf" { Some(f64::INFINITY) } else { v.as_f64() }
                         }).ok_or(missing);
                         let rigid = flag("RigidityEnabled")?;
+                        if position {
+                            let target = match reference_point {
+                                Some(goal) => goal,
+                                None => field(view,force,"Position").as_ref().and_then(vec3_ref).ok_or(missing)?,
+                            };
+                            let limits = if !rigid && enum_field(view,force,"ForceLimitMode",0).ok_or(missing)? == 1 {
+                                let f = field(view,force,"MaxAxesForce").as_ref().and_then(vec3_ref)
+                                    .ok_or(missing)?.map(|x| x.max(0.));
+                                if f == [0.;3] { continue; }
+                                let (r,local) = match enum_field(view,force,"ForceRelativeTo",2).ok_or(missing)? {
+                                    0 => (axes,true),
+                                    1 => (basis,false),
+                                    2 => (rove_client_core::physics::IDENTITY_ROTATION,false),
+                                    _ => return Err(missing),
+                                };
+                                Some((f,r,local))
+                            } else { None };
+                            let max = if rigid || limits.is_some() { f64::INFINITY } else { number("MaxForce")? };
+                            if max > 0. {
+                                positions.push(crate::rust_host::frame_phases::local_physics::OwnedPosition {
+                                    target, support, offset: arm, axes: limits, force: max,
+                                    centered: flag("ApplyAtCenterOfMass")?,
+                                    gain: if rigid { f64::INFINITY } else { number("Responsiveness")?.clamp(1.,200.)*0.8 },
+                                    speed: if rigid { f64::INFINITY } else { number("MaxVelocity")?.max(0.) },
+                                });
+                            }
+                            continue;
+                        }
                         let mut kind = enum_field(view,force,"AlignType",5).ok_or(missing)?;
                         if kind == 5 && flag("PrimaryAxisOnly")? { kind = 2; }
                         let look = if relative == 2 && kind == 4 {
@@ -1090,7 +1135,7 @@ impl Scene {
             }
         }
         if motor.is_none() && angular_motor.is_none() && world_moments.is_empty() && spin_targets.is_empty()
-            && velocity_drives.is_empty() && orientations.is_empty()
+            && velocity_drives.is_empty() && orientations.is_empty() && positions.is_empty()
             && total == [0.; 3] && thrust == [0.; 3] && torque == [0.; 3] {
             return Ok(Loads::default());
         }
@@ -1140,7 +1185,7 @@ impl Scene {
             if let Some(old) = angular.replace(drive) { extra_angular.push(old); }
         }
         Ok(Loads { acceleration, servo, extra_linear, local_linear, local_angular, angular,
-            extra_angular, inverse_moments, world_moments, velocity_drives, mass, orientations })
+            extra_angular, inverse_moments, world_moments, velocity_drives, mass, orientations, positions })
     }
 
     fn read_linear(view: &WorldView, id: &str, basis: [f64;9], relative: i64, support: [f64;3])

@@ -650,7 +650,9 @@ impl Simulation {
                     self.seconds += dt;
                     *owner
                         .velocity_sources
-                        .entry(if !loads.velocity_drives.is_empty() {
+                        .entry(if !loads.positions.is_empty() {
+                            "local_owned_part_align_position_model"
+                        } else if !loads.velocity_drives.is_empty() {
                             "local_owned_part_linear_velocity_model"
                         } else if !loads.extra_linear.is_empty() {
                             "local_owned_part_combined_linear_model"
@@ -851,6 +853,62 @@ fn parse_guid(id: &str) -> Option<(u32, u32)> {
 mod scene_cache_tests {
     use super::*;
     use rove_client_core::world::WorldStore;
+
+    #[test]
+    fn owned_align_position_applies_point_impulses_and_tracks_attachment_goals() {
+        let parents = HashMap::from([("Part".into(),"BasePart".into()),
+            ("AlignPosition".into(),"Constraint".into())]);
+        let mut store = created(json!([
+            {"id":"ws","class_name":"Workspace","properties":{}},
+            {"id":"box","class_name":"Part","parent":"ws","properties":{"Mass":2.}},
+            {"id":"a","class_name":"Attachment","parent":"box","properties":{"CFrame":{
+                "position":[0,1,0],"rotation":[0,-1,0,1,0,0,0,0,1]}}},
+            {"id":"base","class_name":"Part","parent":"ws","properties":{"Anchored":true,
+                "CFrame":{"position":[4,1,0],"rotation":[0,-1,0,1,0,0,0,0,1]}}},
+            {"id":"b","class_name":"Attachment","parent":"base","properties":{"CFrame":{
+                "position":[2,0,0],"rotation":[1,0,0,0,1,0,0,0,1]}}},
+            {"id":"drive","class_name":"AlignPosition","parent":"ws","received_creation_complete":true,
+                "properties":{"Attachment0":{"$ref":"a"},"Mode":0,"MaxForce":48.,
+                    "Position":{"$vector3":[10,1,0]}}}
+        ]));
+        let scene = Scene::build(&store.view(),&parents);
+        let advance = |view: &WorldView| {
+            let size = [2.;3];
+            let loads = scene.loads(view,"box",size).unwrap();
+            let frame = PartFrame { id:1, position:[0.;3], rotation:rove_client_core::physics::IDENTITY_ROTATION,
+                linear:[0.;3], angular:[0.;3] };
+            dynamics::step_traced(&frame,size,1./240.,0.,&loads,&[],&mut |_,_,_| {}).unwrap()
+        };
+        let edit = |store: &mut WorldStore, seq, fields: Value| {
+            store.apply_delta(&json!({"version":1,"delta":true,"sequence":seq,"actions":[
+                {"kind":"set","sequence":seq,"id":"drive","fields":fields}
+            ]})).unwrap();
+        };
+        let pull = advance(&store.view());
+        assert!((pull.linear[0]-0.1).abs()<1e-8 && (pull.angular[2]+0.15).abs()<1e-8,"{pull:?}");
+        edit(&mut store,7,json!({"ApplyAtCenterOfMass":true,"MaxForce":1e6,"MaxVelocity":1.5}));
+        let centered = advance(&store.view());
+        assert_eq!(centered.angular,[0.;3]);
+        assert!((centered.linear[0]-1.5).abs()<1e-8,"{centered:?}");
+        edit(&mut store,8,json!({"ForceLimitMode":1,"ForceRelativeTo":0,"MaxAxesForce":{"$vector3":[0.,96.,0.]}}));
+        assert!((advance(&store.view()).linear[0]-0.2).abs()<1e-8);
+        edit(&mut store,9,json!({"Mode":1,"Attachment1":{"$ref":"b"},"RigidityEnabled":true}));
+        let rigid = advance(&store.view());
+        assert!((rigid.position[0]-4.).abs()<1e-8 && (rigid.position[1]-2.).abs()<1e-8,"{rigid:?}");
+        edit(&mut store,10,json!({"Mode":0,"RigidityEnabled":false,"ForceLimitMode":0,
+            "ApplyAtCenterOfMass":false,"MaxVelocity":1.,"MaxForce":960.}));
+        store.apply_delta(&json!({"version":1,"delta":true,"sequence":11,"actions":[
+            {"kind":"create","sequence":11,"node":{"id":"brake","class_name":"LinearVelocity",
+                "parent":"ws","received_creation_complete":true,"properties":{
+                    "Attachment0":{"$ref":"a"},"ForceLimitsEnabled":false}}}
+        ]})).unwrap();
+        let view = store.view();
+        let loads = Scene::build(&view,&parents).loads(&view,"box",[2.;3]).unwrap();
+        let frame = PartFrame { id:1, position:[0.;3], rotation:rove_client_core::physics::IDENTITY_ROTATION,
+            linear:[0.;3], angular:[0.;3] };
+        let held = dynamics::step_traced(&frame,[2.;3],1./240.,0.,&loads,&[],&mut |_,_,_| {}).unwrap();
+        assert!(held.linear[0].abs()<1e-8 && (held.angular[2]+1.).abs()<1e-8,"{held:?}");
+    }
 
     #[test]
     fn owned_align_orientation_caps_torque_tracks_reference_and_leaves_twist_free() {

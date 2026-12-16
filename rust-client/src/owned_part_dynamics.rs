@@ -6,6 +6,7 @@ use rove_client_core::physics::{sweep_aabb_oriented_records, OrientedBox, Orient
 
 #[derive(Debug, Default)]
 pub(crate) struct Loads {
+    pub positions: Vec<crate::rust_host::frame_phases::local_physics::OwnedPosition>,
     pub orientations: Vec<crate::rust_host::frame_phases::local_physics::OwnedOrientation>,
     pub velocity_drives: Vec<crate::rust_host::frame_phases::local_physics::OwnedLinear>,
     pub mass: f64,
@@ -305,7 +306,8 @@ pub(crate) fn motion_bounds(
     mut p: [f64;3], mut v: [f64;3], mut dt: f64, gravity: f64, loads: &Loads,
 ) -> ([f64;3], [f64;3]) {
     let (mut low, mut high) = (p, p);
-    if loads.local_linear != [0.; 3] || !loads.velocity_drives.is_empty() {
+    if loads.local_linear != [0.; 3] || !loads.velocity_drives.is_empty() || !loads.positions.is_empty() {
+        let alignment: f64 = loads.positions.iter().map(|d| d.reach(p,dt)).sum();
         // Rotation can redirect the entire thrust along any world axis.
         let thrust = dot(loads.local_linear, loads.local_linear).sqrt();
         let velocity_reach = if loads.velocity_drives.is_empty() { 0. } else {
@@ -317,7 +319,7 @@ pub(crate) fn motion_bounds(
             let drive: f64 = loads.servo.iter().chain(&loads.extra_linear)
                 .map(|s| s.max_force[i] / s.mass).sum();
             let external = loads.acceleration[i] - if i == 1 { gravity } else { 0. };
-            let reach = velocity_reach + v[i].abs()*dt + 0.5*(external.abs()+thrust+drive)*dt*dt;
+            let reach = alignment + velocity_reach + v[i].abs()*dt + 0.5*(external.abs()+thrust+drive)*dt*dt;
             low[i] -= reach;
             high[i] += reach;
         }
@@ -385,13 +387,14 @@ pub(crate) fn step_traced(
     let (half, basis) = box_basis(size, frame.rotation)?;
     let mut linear_scratch = Vec::new();
     if frame.angular != [0.; 3] || loads.local_angular != [0.; 3] || loads.angular.is_some()
-        || !loads.world_moments.is_empty() || !loads.orientations.is_empty() {
+        || !loads.world_moments.is_empty() || !loads.orientations.is_empty() || !loads.positions.is_empty() {
         let mut result = frame.clone();
         let mut remaining = dt;
         let mut stalled = 0;
         let mut motor_scratch = Vec::new();
         let mut impulses = Vec::new();
         let mut corrections = Vec::new();
+        let mut pushes = vec![[0.;3];loads.positions.len()];
         let mut steps = 0;
         while remaining > 1e-12 {
             let h = remaining.min(1. / 240.);
@@ -403,7 +406,9 @@ pub(crate) fn step_traced(
                     corrections.push(c);
                 }
             }
-            let angular = if !corrections.is_empty() {
+            let angular = if !loads.positions.is_empty() {
+                torque_accel
+            } else if !corrections.is_empty() {
                 // Orientation drives impose a velocity before the sweep;
                 // a rigid target must complete its entire turn in this step.
                 let free = std::array::from_fn(|i| result.angular[i] + h *
@@ -420,16 +425,57 @@ pub(crate) fn step_traced(
             if angular.iter().any(|v| !v.is_finite() || v.abs() > 1e20) {
                 return Err("invalid_body_torque");
             }
-            let mut start = result.clone();
             for i in 0..3 {
                 let axis = &result.rotation[3*i..3*i+3];
                 for j in 0..3 {
                     external[i] += axis[j] * loads.local_linear[j];
-                    start.angular[i] += 0.5 * h * axis[j] * angular[j];
                 }
             }
-            let accel = acceleration(result.position, result.linear, loads, &result.rotation,
-                &mut linear_scratch, external, h, gravity, &[]);
+            let (accel,angular) = if loads.positions.is_empty() {
+                (acceleration(result.position, result.linear, loads, &result.rotation,
+                    &mut linear_scratch, external, h, gravity, &[]),angular)
+            } else {
+                // Project every attachment against the same velocity snapshot.
+                // Re-solve velocity constraints with accumulated point impulses,
+                // so a brake can hold the center while the arm still turns.
+                pushes.fill([0.;3]);
+                let mut dv = [0.;3];
+                let mut dw = [0.;3];
+                let mut pose = result.clone();
+                let relax = 1./loads.positions.len() as f64;
+                for pass in 0..=96 {
+                    let linear = std::array::from_fn(|i| result.linear[i]+dv[i]);
+                    let a = acceleration(result.position,linear,loads,&result.rotation,
+                        &mut linear_scratch,external,h,gravity,&[]);
+                    pose.linear = std::array::from_fn(|i| linear[i]+a[i]*h);
+                    pose.angular = std::array::from_fn(|i| result.angular[i]+dw[i]+h*
+                        (0..3).map(|j| result.rotation[3*i+j]*angular[j]).sum::<f64>());
+                    if !corrections.is_empty() || loads.angular.is_some() {
+                        pose.angular = crate::rust_host::frame_phases::local_physics::aligned_spin(
+                            &result.rotation,pose.angular,loads.inverse_moments,h,&corrections,
+                            loads.angular.as_ref(),&loads.extra_angular,&mut impulses)?;
+                    }
+                    if pass == 96 { break; }
+                    let mut largest = 0_f64;
+                    for (drive,old) in loads.positions.iter().zip(&mut pushes) {
+                        let (next,change,spin) = drive.project(&pose,loads.mass,loads.inverse_moments,
+                            h,dt-remaining,*old,relax)?;
+                        *old = next;
+                        largest = largest.max(dot(change,change)).max(dot(spin,spin));
+                        for i in 0..3 { dv[i] += change[i]; dw[i] += spin[i]; }
+                    }
+                    if largest < 1e-22 { break; }
+                }
+                result.linear = pose.linear;
+                result.angular = pose.angular;
+                ([0.;3],[0.;3])
+            };
+            let mut start = result.clone();
+            for i in 0..3 {
+                for j in 0..3 {
+                    start.angular[i] += 0.5*h*result.rotation[3*i+j]*angular[j];
+                }
+            }
             let elapsed = crate::rust_host::frame_phases::local_physics::owned_box_flight(
                 &mut result, size, accel, angular, h, surfaces)?;
             if elapsed > 0. { trace(&start, result.position, elapsed); }
