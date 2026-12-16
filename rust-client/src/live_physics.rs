@@ -1787,12 +1787,16 @@ struct SurfaceMotion {
 }
 
 impl SurfaceMotion {
-    fn collect(out: &mut HashMap<u32, Self>, index: usize, view: &WorldView, node: &ReadOnlyNode, origin: [f64; 3]) {
+    fn received(view: &WorldView, node: &ReadOnlyNode, origin: [f64; 3]) -> Option<Self> {
         if !node.has_property("AssemblyLinearVelocity") && !node.has_property("AssemblyAngularVelocity")
-            && !node.has_property("ReplicationPV") { return; }
+            && !node.has_property("ReplicationPV") { return None; }
         let motion = Self::read(view, node, origin);
-        if (motion.linear != [0.; 3] || motion.spin != [0.; 3])
-            && motion.spin.iter().chain(&motion.linear).all(|v| v.is_finite() && v.abs() <= 1e6)
+        motion.spin.iter().chain(&motion.linear).all(|v| v.is_finite() && v.abs() <= 1e6)
+            .then_some(motion)
+    }
+
+    fn collect(out: &mut HashMap<u32, Self>, index: usize, motion: Option<Self>) {
+        if let Some(motion) = motion.filter(|m| m.linear != [0.; 3] || m.spin != [0.; 3])
         {
             out.insert(index as u32, motion);
         }
@@ -2180,7 +2184,7 @@ fn welded_part_frames<'a>(
     view: &WorldView,
     welds: impl Iterator<Item = &'a WeldOffset>,
     loose: &'a [(Collider, Arc<str>)],
-) -> HashMap<&'a str, ([f64; 3], [f64; 9])> {
+) -> HashMap<&'a str, (&'a str, crate::character_contacts::Frame)> {
     let mut placed = HashMap::new();
     if loose.is_empty() {
         return placed;
@@ -2211,7 +2215,8 @@ fn welded_part_frames<'a>(
         }
     }
     while let Some(parent) = queue.pop_front() {
-        let Some(parent_frame) = roots.get(parent).copied().or_else(|| placed.get(parent).copied()) else {
+        let Some((root, parent_frame)) = roots.get(parent).map(|&frame| (parent, frame))
+            .or_else(|| placed.get(parent).copied()) else {
             continue;
         };
         for &weld in &incident[parent] {
@@ -2223,7 +2228,7 @@ fn welded_part_frames<'a>(
             if roots.contains_key(child) || placed.contains_key(child) || placed.len() >= 65_536 {
                 continue;
             }
-            placed.insert(child, frame_mul(parent_frame, offset));
+            placed.insert(child, (root, frame_mul(parent_frame, offset)));
             queue.push_back(child);
         }
     }
@@ -2267,7 +2272,7 @@ fn welded_part_frames<'a>(
             });
             if revision < pose_revision(view, id) { break; }
             let Some(base) = base else { continue };
-            placed.insert(id, frame_mul(base, member));
+            placed.insert(id, (root, frame_mul(base, member)));
             break;
         }
     }
@@ -2449,7 +2454,8 @@ fn received_surfaces_memo(
             let in_workspace = workspace.is_none_or(|ws| is_descendant_memo(view, node.id(), ws, &mut in_workspace_known));
             if !in_character && in_workspace && surfaces.len() + unanchored.len() < 65_536 {
                 if anchored {
-                    SurfaceMotion::collect(floor_motion, surfaces.len(), view, &node, bounds.center);
+                    SurfaceMotion::collect(floor_motion, surfaces.len(),
+                        SurfaceMotion::received(view, &node, bounds.center));
                     surfaces.push(bounds);
                 } else {
                     unanchored.push((bounds, node.shared_id()));
@@ -2460,9 +2466,13 @@ fn received_surfaces_memo(
     memo_welds.retain(|_, entry| entry.stamp == stamp);
     let welds = memo_welds.values().filter_map(|entry| entry.offset.as_ref());
     let welded = welded_part_frames(view, welds, &unanchored);
+    // A noncolliding hub can be the only source of velocity for an entire
+    // deck. Decode once per connected root, keeping its pivot in world space.
+    let mut hub_motion = HashMap::new();
     memo.counts = [surfaces.len() + unanchored.len(), unanchored.len()];
     for &(mut bounds, ref id) in &unanchored {
-        if let Some((position, rotation)) = welded.get(id.as_ref()) {
+        let placement = welded.get(id.as_ref());
+        if let Some((_, (position, rotation))) = placement {
             // The same part at its welded pose: its shape, size and flags are
             // the ones just read from its record.
             if position.iter().chain(rotation.iter()).all(|v| v.is_finite()) {
@@ -2480,9 +2490,16 @@ fn received_surfaces_memo(
             current = view.parent(parent);
         }
         if !character {
-            if let Some(node) = view.read_only_node(id) {
-                SurfaceMotion::collect(floor_motion, surfaces.len(), view, &node, bounds.center);
-            }
+            let inherited = placement.and_then(|&(root, _)| {
+                *hub_motion.entry(root).or_insert_with(|| {
+                    let node = view.read_only_node(root)?;
+                    let origin = received_vector_ref(read_node_frame(&node)?.get("position"))?;
+                    SurfaceMotion::received(view, &node, origin)
+                })
+            });
+            SurfaceMotion::collect(floor_motion, surfaces.len(), inherited.or_else(|| {
+                SurfaceMotion::received(view, &view.read_only_node(id)?, bounds.center)
+            }));
             surfaces.push(bounds);
         }
     }
@@ -4343,6 +4360,43 @@ mod tests {
             ]
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn welded_deck_inherits_motion_at_the_root_pivot_until_detached() {
+        use serde_json::json;
+        for pinned in [false, true] {
+            let mut source = received_world(7.).to_snapshot();
+            let deck = &mut source["nodes"].as_array_mut().unwrap().iter_mut()
+                .find(|n| n["id"] == "1:7").unwrap()["properties"];
+            deck["Anchored"] = json!(false);
+            deck["AssemblyRootPart"] = json!({"$ref":"1:8"});
+            source["nodes"].as_array_mut().unwrap().extend([
+                json!({"id":"1:8","class_name":"Part","parent":"1:4","properties":{
+                    "CanCollide":false,"Anchored":pinned,
+                    "ReplicationPV":{"position":[-3,-0.5,0],"rotation_id":2,
+                        "decoded_velocities":[[4,0,0],[0,2,0]]}}}),
+                json!({"id":"1:9","class_name":"WeldConstraint","parent":"1:8","properties":{
+                    "Part0Internal":{"$ref":"1:7"},"Part1Internal":{"$ref":"1:8"},
+                    "CFrame0":{"position":[-3,0,0],"rotation_id":2}}}),
+            ]);
+            let mut world = rove_client_core::world::WorldStore::from_snapshot(&source).unwrap();
+            let mut memo = ColliderMemo::default();
+            for (seq, id, fields, expected) in [
+                (11,"1:9",json!({"Enabled":true}),[4.,0.,-6.]),
+                (12,"1:8",json!({"AssemblyLinearVelocity":{"$vector3":[7,0,0]}}),[7.,0.,-6.]),
+                (13,"1:9",json!({"Enabled":false}),[0.;3]),
+            ] {
+                world.apply_delta(&json!({"version":1,"delta":true,"sequence":seq,"actions":[
+                    {"kind":"set","sequence":seq,"id":id,"fields":fields}
+                ]})).unwrap();
+                let (surfaces, _) = received_surfaces_memo(&world.view(), &test_parents(),
+                    Some("1:3"), Some("1:6"), None, &mut memo);
+                let index = surfaces.iter().position(|c| c.center == [0.,-0.5,0.]).unwrap() as u32;
+                let actual = memo.floor_motion.get(&index).map_or([0.;3], |m| m.at([0.;3]));
+                assert_eq!(actual, expected, "anchored={pinned}, seq={seq}");
+            }
+        }
     }
 
     #[test]
