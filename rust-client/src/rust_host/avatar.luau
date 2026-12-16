@@ -467,20 +467,34 @@ local function emote(h,name)
     local ids=description and description:GetEmotes()[name]
     if not ids or not ids[1] then error("Emote "..name.." was not found in HumanoidDescription",2) end
     assert(h:IsDescendantOf(game),"Humanoid is not in the DataModel")
-    local uri="rbxassetid://"..tostring(ids[1])
-    local ready=animationReady(uri)
-    if ready==nil and task and coroutine.isyieldable() then
-        local elapsed=0
-        while ready==nil and elapsed<30 do
+    local elapsed=0
+    local tried=if #ids>1 then {} else nil
+    for _,id in ipairs(ids) do
+        if tried then
+            if tried[id] then continue end
+            tried[id]=true
+        end
+        local uri="rbxassetid://"..tostring(id)
+        local ready=animationReady(uri)
+        while ready==nil and task and coroutine.isyieldable() and elapsed<30 do
             elapsed+=task.wait(0.05)
+            if description.Parent~=h or not h:IsDescendantOf(game) then return false end
             ready=animationReady(uri)
         end
+        if description.Parent~=h or not h:IsDescendantOf(game) then return false end
+        if ready==nil then return false end
+        if ready then
+            -- A yield can change the emote library without replacing the description.
+            local current=description:GetEmotes()[name]
+            if not current or not table.find(current,id) then return false end
+            local track=emoteTrack(h,name,uri)
+            track.Priority=Enum.AnimationPriority.Action
+            track:Play()
+            return track.IsPlaying
+        end
+        if elapsed>=30 then return false end
     end
-    if ready~=true or not h:IsDescendantOf(game) or description.Parent~=h then return false end
-    local track=emoteTrack(h,name,uri)
-    track.Priority=Enum.AnimationPriority.Action
-    track:Play()
-    return track.IsPlaying
+    return false
 end
 M.PlayEmoteAsync=emote
 M.PlayEmote=emote

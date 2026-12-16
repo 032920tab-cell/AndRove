@@ -262,13 +262,16 @@ fn emote_starts_only_after_asset_completion_and_unknown_names_fail() {
     let (lua, ctx, s) = setup();
     lua.load(
         r#"
-        d:SetEmotes({Hello={1234},Broken={555}})
+        d:SetEmotes({Hello={1234},Broken={555},Alternate={555,1234},Removed={1234}})
         rig=players:CreateHumanoidModelFromDescriptionAsync(d,Enum.HumanoidRigType.R6)
         rig.Parent=workspace
         h=rig.Humanoid
         assert(not pcall(h.PlayEmoteAsync,h,"missing"))
         task.spawn(function() started=h:PlayEmoteAsync("Hello") end)
         task.spawn(function() failed=h:PlayEmoteAsync("Broken") end)
+        task.spawn(function() fallback=h:PlayEmoteAsync("Alternate") end)
+        task.spawn(function() removed=h:PlayEmoteAsync("Removed") end)
+        h:FindFirstChildOfClass("HumanoidDescription"):RemoveEmote("Removed")
     "#,
     )
     .exec()
@@ -283,7 +286,7 @@ fn emote_starts_only_after_asset_completion_and_unknown_names_fail() {
         assert!(report.errors.is_empty(), "{:?}", report.errors);
     };
     pump(0);
-    lua.load("assert(started==nil and failed==nil)")
+    lua.load("assert(started==nil and failed==nil and fallback==nil and removed==nil)")
         .exec()
         .unwrap();
     playback::complete_animation_requests(&lua,&json!([
@@ -294,6 +297,13 @@ fn emote_starts_only_after_asset_completion_and_unknown_names_fail() {
     lua.load(
         r#"
         assert(started==true and failed==false,tostring(started).." "..tostring(failed))
+        assert(fallback==true and removed==false,tostring(fallback)..":"..tostring(removed))
+        for _,track in h:GetPlayingAnimationTracks() do
+            if track.Animation.Name=="Alternate" then
+                assert(track.Animation.AnimationId=="rbxassetid://1234")
+                track:Stop(0)
+            end
+        end
         local tracks=h:GetPlayingAnimationTracks()
         assert(#tracks==1 and tracks[1].Animation.Name=="Hello")
         assert(tracks[1].Priority==Enum.AnimationPriority.Action)

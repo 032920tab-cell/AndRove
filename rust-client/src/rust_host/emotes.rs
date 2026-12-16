@@ -128,11 +128,21 @@ pub(super) fn normalize_avatar(row: &mut Json) -> std::result::Result<(), &'stat
     alias(row, "emotes", "Emotes")?;
     alias(row, "equippedEmotes", "EquippedEmotes")?;
     if let Some(rows) = row.get_mut("emotes").and_then(Json::as_array_mut) {
-        for item in rows {
+        for item in rows.iter_mut() {
             alias(item, "name", "Name")?;
             alias(item, "slot", "Slot")?;
             alias(item, "assetId", "AssetId")?;
         }
+        // A service batch can repeat a slot. Preserve the first usable
+        // entry for both appearance info and the generated description.
+        let mut occupied = [false; 8];
+        rows.retain(|item| {
+            let Some(slot) = item["slot"].as_u64().filter(|n| (1..=8).contains(n)) else { return false };
+            item["name"].as_str().is_some_and(|s| !s.is_empty())
+                && item["assetId"].as_i64().is_some_and(|id| (1..(1 << 53)).contains(&id))
+                && !std::mem::replace(&mut occupied[slot as usize - 1], true)
+        });
+        rows.sort_unstable_by_key(|item| item["slot"].as_u64());
         return Ok(());
     }
     let Some(names) = row.get("emotes").and_then(Json::as_object) else {
@@ -187,26 +197,19 @@ pub(super) fn load_avatar(ctx: &WorldRef, id: &str, row: &Json) -> Result<()> {
         return Ok(());
     }
     let Some(rows) = row["emotes"].as_array() else { return Ok(()) };
-    let mut slots = std::collections::BTreeMap::new();
-    for row in rows {
-        let (Some(slot), Some(name), Some(asset)) = (
-            row["slot"].as_u64().filter(|n| (1..=8).contains(n)),
-            row["name"].as_str().filter(|s| !s.is_empty()),
-            row["assetId"].as_i64().filter(|n| *n > 0),
-        ) else { continue };
-        slots.entry(slot).or_insert((name, asset));
-    }
-    if slots.is_empty() {
+    if rows.is_empty() {
         return Ok(());
     }
     let mut by_name = std::collections::BTreeMap::new();
-    let mut equipped = Vec::with_capacity(slots.len());
-    for (slot, (name, asset)) in slots {
+    let mut equipped = Vec::with_capacity(rows.len());
+    for item in rows {
+        let name = item["name"].as_str().ok_or_else(|| err("Missing emote name"))?;
+        let asset = item["assetId"].as_i64().ok_or_else(|| err("Missing emote asset"))?;
         let ids = by_name.entry(name).or_insert_with(Vec::new);
         if !ids.contains(&asset) {
             ids.push(asset);
         }
-        equipped.push(json!({"Name": name, "Slot": slot}));
+        equipped.push(json!({"Name": name, "Slot": item["slot"]}));
     }
     world::set_engine_property(ctx, id, EMOTES, json!(by_name), None)?;
     world::set_engine_property(ctx, id, EQUIPPED, Json::Array(equipped), None)

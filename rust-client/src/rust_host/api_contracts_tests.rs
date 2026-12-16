@@ -983,7 +983,9 @@ fn avatar_and_outfit_emotes_keep_alternates_sparse_slots_and_unequipped_names() 
         "appearance":{
             "71":{"assets":[],"emotes":{"Wave":[101,102],"Idle":[103],"Hello":[104]},
                 "equippedEmotes":[{"Name":"Hello","Slot":7},{"Name":"Wave","Slot":2}]},
-            "72":{"assets":[],"Emotes":[{"Name":"Wave","Slot":3,"AssetId":105}]},
+            "72":{"assets":[],"Emotes":[{"Name":"Last","Slot":8,"AssetId":108},
+                {"Name":"Invalid","Slot":3,"AssetId":0},{"Name":"Wave","Slot":3,"AssetId":105},
+                {"Name":"Duplicate","Slot":3,"AssetId":106}]},
             "73":{"assets":[],"emotes":{"Wave":[101]},"equippedEmotes":["Missing"]},
             "74":{"assets":[],"emotes":{"Wave":[101],"Hi":[102]},
                 "equippedEmotes":[{"Name":"Wave","Slot":1},{"Name":"Hi","Slot":1}]}
@@ -1005,6 +1007,9 @@ fn avatar_and_outfit_emotes_keep_alternates_sparse_slots_and_unequipped_names() 
         local rows=p:GetCharacterAppearanceInfoAsync(71).emotes
         assert(#rows==2 and rows[1].slot==2 and rows[1].assetId==101 and rows[2].name=="Hello")
         local d=p:GetHumanoidDescriptionFromUserIdAsync(72)
+        local batch=p:GetCharacterAppearanceInfoAsync(72).emotes
+        assert(#batch==2 and batch[1].name=="Wave" and batch[2].slot==8)
+        assert(not d:GetEmotes().Duplicate and not d:GetEmotes().Invalid)
         assert(d:GetEmotes().Wave[1]==105 and d:GetEquippedEmotes()[1].Slot==3)
         for _,id in {73,74} do assert(not pcall(p.GetHumanoidDescriptionFromUserIdAsync,p,id)) end
     "#).exec()
