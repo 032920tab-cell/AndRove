@@ -4478,6 +4478,40 @@ mod scene_cache_tests {
     }
 
     #[test]
+    fn owned_compound_mesh_fidelity_selects_the_same_gap_for_touches_and_motion() {
+        let parents=HashMap::from([("MeshPart".into(),"TriangleMeshPart".into()),
+            ("TriangleMeshPart".into(),"BasePart".into())]);
+        let hex=platform_hex(1);
+        for (mode,closed) in [(json!(0),false),(json!({"$enum":{"value":1}}),true),
+            (json!(2),true),(json!(3),false),(json!(1),true)] {
+            let store=created(json!([
+                {"id":"ws","class_name":"Workspace","properties":{}},
+                {"id":"floor","class_name":"MeshPart","parent":"ws","received_creation_complete":true,
+                    "properties":{"Anchored":true,"CanCollide":true,"CanTouch":true,"Size":{"$vector3":[24,2,8]},
+                        "PhysicalConfigData":{"$bytes_hex":hex},"CollisionFidelity":mode,
+                        "CFrame":{"position":[0,0,0],"rotation_id":2}}},
+                {"id":"t","class_name":"TouchTransmitter","parent":"floor","properties":{}},
+                {"id":"1:1","class_name":"MeshPart","parent":"ws","received_creation_complete":true,
+                    "properties":{"Anchored":false,"CanCollide":true,"Size":{"$vector3":[24,2,8]},
+                        "PhysicalConfigData":{"$bytes_hex":hex},"CollisionFidelity":mode,"Mass":4.}}
+            ]));
+            let view=store.view();
+            let mut scene=Scene::build(&view,&parents);
+            let mut grid=crate::save_game::terrain::Liquid::default();
+            grid.receive(&water_packet(&[1,255,0,0,0,129,7,0]));
+            scene.water=Some(Arc::new(grid));
+            let probe=PosedPrimitive{position:[0.;3],rotation:rove_client_core::physics::IDENTITY_ROTATION,
+                size:[2.;3],shape:1};
+            assert_eq!(scene.listeners[0].overlaps(&probe),closed,"{mode}");
+            let hits=scene.geometry_in(&view,"1:1","ws",[2.;3],([0.;3],[0.;3]),&[]).unwrap();
+            assert_eq!(!hits.is_empty(),closed,"{mode}");
+            let loads=scene.loads(&view,"1:1",[24.,2.,8.]).unwrap();
+            let mut p=PartFrame{id:1,position:[-4.,4.,4.],rotation:probe.rotation,linear:[0.;3],angular:[0.;3]};
+            assert_eq!(loads.water_step(scene.water.as_ref().unwrap(),&mut p,[24.,2.,8.],120.,1./240.,false),closed,"{mode}");
+        }
+    }
+
+    #[test]
     fn owned_compound_mesh_water_excludes_the_gap() {
         let size=[24.,2.,4.];
         let mut grid=crate::save_game::terrain::Liquid::default();

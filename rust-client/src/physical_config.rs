@@ -236,17 +236,35 @@ thread_local! {
 /// Decoded hulls for a PhysicalConfigData value, memoised by content (the
 /// same mesh appears on many parts and is asked for every frame).
 pub fn hulls(value: &Value) -> Option<Arc<Hulls>> {
+    collision_hulls(value, None)
+}
+
+pub(crate) fn fidelity(v: &Value) -> Option<i64> {
+    v.as_i64().or_else(|| v["$enum"].as_i64()).or_else(|| v["$enum"]["value"].as_i64())
+}
+
+/// Hull uses a single support set across all pieces. Keep it separate
+/// from the detailed decomposition even when both parts share the asset.
+pub(crate) fn collision_hulls(value: &Value, mode: Option<i64>) -> Option<Arc<Hulls>> {
+    if mode == Some(2) { return None; }
+    let combined = mode == Some(1);
     let raw = bytes(value)?;
     let key = {
         use std::hash::{Hash, Hasher};
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         raw.hash(&mut hasher);
+        combined.hash(&mut hasher);
         hasher.finish()
     };
     if let Some(hit) = CACHE.with(|c| c.borrow().get(&key).cloned()) {
         return hit;
     }
-    let decoded = decode(&raw).map(Arc::new);
+    let decoded = decode(&raw).map(|mut data| {
+        if combined && data.hulls.len() > 1 {
+            data.hulls = vec![data.hulls.into_iter().flatten().collect()];
+        }
+        Arc::new(data)
+    });
     CACHE.with(|c| {
         let mut c = c.borrow_mut();
         if c.len() >= 4096 {

@@ -126,7 +126,8 @@ fn within_hulls(
             return None;
         }
         let data = world::get_property(ctx, listener, "PhysicalConfigData").ok()?;
-        let decoded = crate::physical_config::hulls(&data)?;
+        let mode = crate::rust_host::geometry::FixedGeometry::fidelity(ctx, listener);
+        let decoded = crate::physical_config::collision_hulls(&data, mode)?;
         let size = shape.half.map(|h| h * 2.);
         Some(
             decoded

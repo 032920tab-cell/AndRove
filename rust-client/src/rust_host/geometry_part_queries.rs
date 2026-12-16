@@ -270,7 +270,7 @@ impl Body {
         let v = n.local_overrides.get("CollisionFidelity")
             .or_else(|| received_joint_field(n, "CollisionFidelity"))
             .or_else(|| n.properties.get("CollisionFidelity"))?;
-        v["$enum"]["value"].as_i64().or_else(|| v.as_i64())
+        crate::physical_config::fidelity(v)
     }
 
     fn load(
@@ -298,7 +298,7 @@ impl Body {
                 // box but outside its shape is not returned).
                 let hulls = world::get_property(ctx, id, "PhysicalConfigData")
                     .ok()
-                    .and_then(|v| crate::physical_config::hulls(&v));
+                    .and_then(|v| crate::physical_config::collision_hulls(&v, fidelity));
                 let Some(hulls) = hulls else {
                     return Ok(Self::primitive(actual_frame, scale3(actual_size, 0.5), 1));
                 };
@@ -320,11 +320,10 @@ impl Body {
                     })
                     .collect();
                 charge(work, world_hulls.iter().map(Vec::len).sum())?;
-                let all: Vec<V3> = world_hulls.iter().flatten().copied().collect();
                 return Ok(Self {
                     center: actual_frame.position,
-                    bounds: vertex_bounds(&all),
-                    geometry: Geometry::Hulls(if fidelity == Some(1) { vec![all] } else { world_hulls }),
+                    bounds: vertex_bounds(world_hulls.iter().flatten()),
+                    geometry: Geometry::Hulls(world_hulls),
                 });
             };
             if data.get("kind").and_then(Json::as_str) != Some("triangle_mesh") {
@@ -600,7 +599,7 @@ fn cross(a: V3, b: V3) -> V3 {
     ]
 }
 
-fn vertex_bounds(vertices: &[V3]) -> Bounds {
+fn vertex_bounds<'a>(vertices: impl IntoIterator<Item=&'a V3>) -> Bounds {
     let mut bounds = Bounds {
         low: [f64::INFINITY; 3],
         high: [f64::NEG_INFINITY; 3],
@@ -893,6 +892,9 @@ impl std::fmt::Debug for FixedGeometry {
     }
 }
 impl FixedGeometry {
+    pub(in crate::rust_host) fn fidelity(ctx:&WorldRef,id:&str)->Option<i64> {
+        Body::fidelity(ctx,id)
+    }
     pub(in crate::rust_host) fn water_faces(&self) -> Option<&[[V3;3]]> {
         self.1.get_or_init(|| {
             let Geometry::Hulls(pieces) = &self.0.geometry else { return None };
@@ -986,8 +988,7 @@ impl FixedGeometry {
         Ok(sweep(&point,&body,motion,limit,work)?.map(|h|(h.distance,h.normal)))
     }
     pub(crate) fn from_hulls(hulls: Vec<Vec<V3>>) -> Self {
-        let bounds=if let [points]=hulls.as_slice() {vertex_bounds(points)}
-            else {vertex_bounds(&hulls.iter().flatten().copied().collect::<Vec<_>>())};
+        let bounds=vertex_bounds(hulls.iter().flatten());
         Self(Body {
             center: [0.; 3],
             bounds,

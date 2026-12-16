@@ -161,8 +161,12 @@ pub(crate) fn size(view: &WorldView, id: &str) -> Option<[f64; 3]> {
 fn explicit_box(node:&ReadOnlyNode) -> bool {
     // Missing fidelity is common on received meshes and does not prove
     // that their hulls can be replaced by the oriented size box.
-    node.property("CollisionFidelity").is_some_and(|v|
-        v.as_i64().or_else(||v["$enum"].as_i64()).or_else(||v["$enum"]["value"].as_i64())==Some(2))
+    node.property("CollisionFidelity").is_some_and(|v|crate::physical_config::fidelity(&v)==Some(2))
+}
+
+fn collision_hulls(node:&ReadOnlyNode)->Option<Arc<crate::physical_config::Hulls>> {
+    let mode=node.property("CollisionFidelity").and_then(|v|crate::physical_config::fidelity(&v));
+    crate::physical_config::collision_hulls(&node.property("PhysicalConfigData")?,mode)
 }
 
 fn mesh_class(class:&str)->bool {
@@ -253,10 +257,10 @@ fn touch_hulls(
     node: &ReadOnlyNode,
     parents: &HashMap<String, String>,
 ) -> Option<Arc<crate::physical_config::Hulls>> {
-    if !isa(node.class_name(), "TriangleMeshPart", parents) || explicit_box(node) {
+    if !isa(node.class_name(), "TriangleMeshPart", parents) {
         return None;
     }
-    crate::physical_config::hulls(&node.property("PhysicalConfigData")?)
+    collision_hulls(node)
 }
 
 use crate::live_physics::parse_frame_rotation as received_rotation;
@@ -532,7 +536,7 @@ impl MeshPiece {
     }
 
     fn decode(node:&ReadOnlyNode)->Option<Vec<Self>> {
-        let hulls=crate::physical_config::hulls(&node.property("PhysicalConfigData")?)?;
+        let hulls=collision_hulls(node)?;
         let extent:[f64;3]=std::array::from_fn(|i|hulls.max[i]-hulls.min[i]);
         if extent.iter().any(|&v|v<=1e-9) {return None;}
         hulls.hulls.iter().map(|points|{
@@ -1539,8 +1543,7 @@ impl Scene {
         let shape = moving_shape(view,id).unwrap_or(1);
         let moving_mesh=if let Some(cache)=self.moving_meshes.get(id) {
             Some(cache.get_or_init(||{
-                let data=view.get_property(id,"PhysicalConfigData")?;
-                let hulls=crate::physical_config::hulls(&data)?;
+                let hulls=collision_hulls(&view.read_only_node(id)?)?;
                 if (0..3).any(|i|hulls.max[i]-hulls.min[i]<=1e-9) ||
                     hulls.hulls.iter().any(|h|h.len()<4 || h.iter().any(|p|
                         (0..3).any(|i|p[i]<hulls.min[i] || p[i]>hulls.max[i]))) {
@@ -2365,8 +2368,8 @@ mod tests {
         };
         // In the garage (inside the box, outside the hulls): no touch.
         assert!(!hitbox.overlaps(&torso(-110., 63.)));
-        // Only an explicit Box request should close that gap. Collision
-        // and touch must select the same solid despite retained hull data.
+        // Even the single convex hull excludes this outside corner.
+        // Only an explicit Box request should close that gap.
         for (fidelity,boxed) in [(json!(2),true),(json!({"$enum":{"value":1}}),false),
             (json!(0),false),(json!(3),false)] {
             let mut variant=nodes.clone();
