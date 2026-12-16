@@ -123,13 +123,8 @@ pub(crate) fn size(view: &WorldView, id: &str) -> Option<[f64; 3]> {
 }
 
 fn is_box_node(view: &WorldView, node: &ReadOnlyNode) -> bool {
-    if node.class_name() != "Part" {
-        return false;
-    }
-    match node.property("Shape").or_else(|| node.property("shape")) {
-        Some(v) => v.as_i64() == Some(1),
-        None => received::constructor_known(view, node.id()),
-    }
+    matches!(node.class_name(), "Part" | "Seat" | "SpawnLocation" | "SkateboardPlatform"
+        | "VehicleSeat" | "TrussPart") && touch_shape_node(view, node) == Some(1)
 }
 
 pub(crate) fn is_box(view: &WorldView, id: &str) -> bool {
@@ -152,8 +147,9 @@ fn touch_shape_node(view: &WorldView, node: &ReadOnlyNode) -> Option<i64> {
     match node.class_name() {
         "WedgePart" => Some(3),
         "CornerWedgePart" => Some(4),
-        "Part" => match node.property("Shape").or_else(|| node.property("shape")) {
-            Some(v) => v.as_i64().filter(|v| (0..=4).contains(v)),
+        "Part" | "Seat" | "SpawnLocation" | "SkateboardPlatform" => match node.property("Shape").or_else(|| node.property("shape")) {
+            Some(v) => v.as_i64().or_else(|| v["$enum"].as_i64())
+                .or_else(|| v["$enum"]["value"].as_i64()).filter(|v| (0..=4).contains(v)),
             None => received::constructor_known(view, node.id()).then_some(1),
         },
         _ => Some(1),
@@ -825,7 +821,8 @@ impl Scene {
             .ok_or("collision_group_unsupported")?;
         let allowed = table.allowed(group);
         let excluded = self.exclusions.get(id);
-        let radius = size.into_iter().fold(0., f64::max) * 0.5
+        // A tilted corner can extend farther than the longest half-axis.
+        let radius = size[0].hypot(size[1]).hypot(size[2]) * 0.5
             + size.into_iter().fold(f64::INFINITY, f64::min).max(1.);
         let end = std::array::from_fn::<_, 3, _>(|i| {
             p[i] + v[i] * dt - if i == 1 { 0.5 * gravity * dt * dt } else { 0. }
@@ -947,6 +944,22 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn owned_geometry_distinguishes_block_subclasses_and_non_block_enum_shapes() {
+        for class in ["Part","Seat","SpawnLocation","SkateboardPlatform","VehicleSeat","TrussPart"] {
+            let store = WorldStore::from_snapshot(&json!({"version":1,"nodes":[
+                {"id":"block","class_name":class,"received_creation_complete":true,"properties":{}},
+                {"id":"shaped","class_name":class,"properties":{"Shape":{"$enum":{"value":2}}}}
+            ]})).unwrap();
+            let view = store.view();
+            assert!(is_box(&view,"block"), "{class}");
+            if !matches!(class,"VehicleSeat" | "TrussPart") {
+                assert!(!is_box(&view,"shaped"));
+                assert_eq!(touch_shape(&view,"shaped"), Some(2));
+            }
+        }
+    }
+
     #[test]
     fn owned_geometry_uses_both_group_masks_before_testing_shape_support() {
         let parents = HashMap::from([("Part".into(), "BasePart".into())]);

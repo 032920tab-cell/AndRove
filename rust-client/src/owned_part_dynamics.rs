@@ -32,7 +32,7 @@ fn outward(mut v: [f64; 3], normals: &[[f64; 3]]) -> [f64; 3] {
     }
     v
 }
-pub(crate) fn half_size(size: [f64; 3], r: [f64; 9]) -> Result<[f64; 3], &'static str> {
+fn box_basis(size: [f64; 3], r: [f64; 9]) -> Result<([f64; 3], [f64; 9]), &'static str> {
     if size.iter().any(|v| !v.is_finite() || *v <= 0.)
         || !super::physics_sender::validate_rotation(r)
     {
@@ -41,12 +41,12 @@ pub(crate) fn half_size(size: [f64; 3], r: [f64; 9]) -> Result<[f64; 3], &'stati
     for row in r.chunks_exact(3) {
         let mut nonzero = row.iter().filter(|v| v.abs() > 1e-8);
         if nonzero.next().is_none_or(|v| (v.abs() - 1.).abs() > 1e-8) || nonzero.next().is_some() {
-            return Err("rotation_not_axis_aligned");
+            return Ok((size.map(|s| s * 0.5), r));
         }
     }
-    Ok(std::array::from_fn(|i| {
+    Ok((std::array::from_fn(|i| {
         (0..3).map(|j| r[i * 3 + j].abs() * size[j] * 0.5).sum()
-    }))
+    }), rove_client_core::physics::IDENTITY_ROTATION))
 }
 
 // The same stable minimum-axis tie handling as the Python model. All axes
@@ -155,7 +155,29 @@ pub(crate) fn step(
             return Err("invalid_velocity_servo");
         }
     }
-    let half = half_size(size, frame.rotation)?;
+    let (half, basis) = box_basis(size, frame.rotation)?;
+    // A fixed orientation makes the ordinary AABB/OBB sweep exact in
+    // body space. Rotate only the geometry, keeping gravity, servo limits
+    // and the contact response in world coordinates.
+    let tilted = basis != rove_client_core::physics::IDENTITY_ROTATION;
+    let local = |v: [f64; 3]| if tilted {
+        std::array::from_fn(|i| (0..3).map(|j| basis[3*j+i] * v[j]).sum())
+    } else { v };
+    let world = |v: [f64; 3]| if tilted {
+        std::array::from_fn(|i| (0..3).map(|j| basis[3*i+j] * v[j]).sum())
+    } else { v };
+    let transformed;
+    let surfaces = if tilted {
+        let inverse = crate::character_contacts::inverse(&([0.;3], basis));
+        transformed = surfaces.iter().map(|s| {
+            let (center, rotation) = crate::character_contacts::mul(&inverse, &(s.bounds.center, s.bounds.rotation));
+            OrientedSurface {
+                node_id: s.node_id.clone(),
+                bounds: OrientedBox { center, rotation, half_size: s.bounds.half_size },
+            }
+        }).collect::<Vec<_>>();
+        transformed.as_slice()
+    } else { surfaces };
     let mut result = frame.clone();
     let correction_limit = size.into_iter().fold(f64::INFINITY, f64::min).max(1.);
     let mut total_correction = 0.;
@@ -178,12 +200,13 @@ pub(crate) fn step(
             .iter()
             .enumerate()
             .filter(|(index, _)| !resting.contains(index))
-            .filter_map(|(index, s)| correction(result.position, half, s.bounds).map(|c| (index, c)))
+            .filter_map(|(index, s)| correction(local(result.position), half, s.bounds).map(|c| (index, c)))
             .min_by(|a, b| a.1 .0.total_cmp(&b.1 .0));
         let Some((index, (depth, normal))) = next else {
             corrected = true;
             break;
         };
+        let normal = world(normal);
         let excess = depth - ALLOWED_PENETRATION;
         if excess > 1e-9 {
             total_correction += excess;
@@ -196,7 +219,7 @@ pub(crate) fn step(
             }
         }
         result.linear = outward(result.linear, &[normal]);
-        if correction(result.position, half, surfaces[index].bounds).is_some() {
+        if correction(local(result.position), half, surfaces[index].bounds).is_some() {
             resting.push(index);
             resting_normals.push(normal);
         }
@@ -205,7 +228,7 @@ pub(crate) fn step(
         && surfaces
             .iter()
             .enumerate()
-            .any(|(index, s)| !resting.contains(&index) && correction(result.position, half, s.bounds).is_some())
+            .any(|(index, s)| !resting.contains(&index) && correction(local(result.position), half, s.bounds).is_some())
     {
         return Err("overlap_correction_limit");
     }
@@ -240,7 +263,7 @@ pub(crate) fn step(
                 break;
             }
             let delta = outward(delta, &resting_normals);
-            let hit = sweep_aabb_oriented_records(result.position, half, delta, surfaces, "")
+            let hit = sweep_aabb_oriented_records(local(result.position), half, local(delta), surfaces, "")
                 .map_err(|_| "invalid_collision_geometry")?;
             let Some(hit) = hit else {
                 for i in 0..3 {
@@ -249,7 +272,7 @@ pub(crate) fn step(
                 result.linear = end;
                 break;
             };
-            let n = hit.hit.normal;
+            let n = world(hit.hit.normal);
             if dot(n, n) < 1e-20 {
                 return Err("initial_interpenetration");
             }
@@ -423,6 +446,29 @@ mod tests {
         let expected = -(196.2 - 1000. / 6.72) * 0.1;
         assert!((weak.linear[1] - expected).abs() < 1e-9, "{:?}", weak.linear);
     }
+    #[test]
+    fn tilted_box_lands_on_its_corner_without_hitting_empty_envelope_space() {
+        let c = std::f64::consts::FRAC_1_SQRT_2;
+        let frame = PartFrame {
+            id: 1, position: [0., 5., 0.], linear: [0., -30., 0.], angular: [0.; 3],
+            rotation: [c,-c,0., c,c,0., 0.,0.,1.],
+        };
+        let wall = |center, half_size| OrientedSurface {
+            node_id: "1:2".into(),
+            bounds: OrientedBox::new(center, half_size, rove_client_core::physics::IDENTITY_ROTATION).unwrap(),
+        };
+        let size = [4.,1.,1.];
+        let floor = wall([0.,-1.,0.],[10.,1.,10.]);
+        let landed = step(&frame, size, 0.2, 10., None, &[floor]).unwrap();
+        assert!((landed.position[1] - 2.5*c).abs() < 1e-7, "{landed:?}");
+        assert!(landed.linear.iter().all(|v| v.abs() < 1e-7));
+        assert_eq!(landed.rotation, frame.rotation);
+        let post = wall([1.4,3.6,0.],[0.1,0.1,0.1]);
+        let clear = step(&frame, size, 0.01, 0., None, &[post]).unwrap();
+        assert!((clear.position[1]-4.7).abs() < 1e-7);
+        assert_eq!(clear.linear, frame.linear);
+    }
+
     #[test]
     fn owned_dynamics_rejects_unsupported_motion_atomically() {
         let mut frame = PartFrame {
