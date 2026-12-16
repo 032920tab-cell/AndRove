@@ -1699,6 +1699,45 @@ fn topology_nodes(actor: bool, chain: bool) -> Vec<Value> {
     nodes
 }
 #[test]
+fn late_socket_creation_expires_only_the_joined_parts_reports() {
+    for shared in [false, true] {
+        for class in ["Attachment", "Bone"] {
+            let mut nodes = topology_nodes(false, false);
+            for node in &mut nodes {
+                match node["id"].as_str().unwrap() {
+                    "p" => {
+                        node["properties"]["AssemblyMass"] = json!(16);
+                        node["properties"]["AssemblyCenterOfMass"] = json!({"$vector3":[0,0,0]});
+                    }
+                    "q" => node["properties"]["AssemblyMass"] = json!(8),
+                    "r" => node["properties"]["AssemblyMass"] = json!(91),
+                    "joint" => {
+                        node["class_name"] = json!("RigidConstraint");
+                        node["properties"] = json!({"Attachment0":{"$ref":"a"},"Attachment1":{"$ref":"b"},"Enabled":true});
+                    }
+                    _ => {}
+                }
+            }
+            nodes.push(json!({"id":"a","name":"a","class_name":"Attachment","parent":"p",
+                "properties":{"CFrame":frame(0.)}}));
+            let mut h = Harness::new(shared, nodes);
+            let sample = "return workspace.p.AssemblyMass,workspace.q.AssemblyMass,workspace.r.AssemblyMass,workspace.p.AssemblyCenterOfMass.X,workspace.p:GetVelocityAtPosition(Vector3.zero).Y";
+            assert_eq!(h.run(sample), json!([16.,8.,91.,0.,0.]));
+            let socket = json!({"id":"b","name":"b","class_name":class,"parent":"q",
+                "properties":{"CFrame":frame(-6.),"Transform":frame(0.)}});
+            h.apply(json!({"version":1,"delta":true,"sequence":1,"actions":[
+                {"kind":"create","sequence":1,"node":socket}]}));
+            assert_eq!(h.run(sample), json!([24.,24.,91.,2.,-4.]), "{class} shared={shared}");
+            h.update("p", json!({"AssemblyMass":75}));
+            assert_eq!(h.run("return workspace.p.AssemblyMass"), json!([75.]));
+            h.apply(json!({"version":1,"delta":true,"sequence":3,"actions":[
+                {"kind":"remove","sequence":3,"id":"b"}]}));
+            assert_eq!(h.run(sample), json!([16.,8.,91.,0.,0.]));
+        }
+    }
+}
+
+#[test]
 fn moving_a_received_socket_releases_its_old_part() {
     for shared in [false, true] {
         let mut nodes = topology_nodes(false, false);

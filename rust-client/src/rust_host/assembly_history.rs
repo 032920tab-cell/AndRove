@@ -73,6 +73,32 @@ fn remove_id_relevant(w: &World, id: &str) -> bool {
     !w.children_of(id).is_empty()
 }
 pub(crate) struct Causes(HashMap<String, Cause>);
+// An attachment may finish an already received constraint even though it
+// has no orphan children. Collect missing endpoints once per create batch,
+// not once per streamed attachment. No graph rebuild for unrelated sockets.
+fn missing_sockets(w: &World) -> Option<HashSet<String>> {
+    let mut missing = HashSet::new();
+    const SOCKET_CLASSES: &[&str] = &["RigidConstraint", "AnimationConstraint"];
+    // Match the capture budget rather than allocating an unbounded second
+    // index on maps with thousands of animated joints.
+    if w.nodes.static_class_count(SOCKET_CLASSES) > MAX_EDGES {
+        return None;
+    }
+    let mut bytes = 0;
+    for id in w.nodes.live_class_subset(SOCKET_CLASSES, MAX_EDGES, |_| false).0 {
+        for key in ["Attachment0", "Attachment1"] {
+            if let Ok(value) = joint_graph::property_in_world(w, id, key) {
+                if let Some(target) = value["$ref"].as_str().filter(|s| !w.nodes.is_live(s)) {
+                    bytes += target.len();
+                    if bytes > ID_BYTES { return None; }
+                    missing.insert(target.to_owned());
+                }
+            }
+        }
+    }
+    Some(missing)
+}
+
 impl Causes {
     pub(crate) fn received(w: &World, delta: &Json) -> Option<Self> {
         let rows = delta["actions"].as_array()?;
@@ -80,6 +106,7 @@ impl Causes {
             return None;
         }
         let mut orphan_parents: Option<HashSet<String>> = None;
+        let mut sockets = None;
         let mut relevant = |row: &Json| {
             if row["sequence"].as_u64().unwrap_or(0) <= w.sequence {
                 return false;
@@ -99,6 +126,12 @@ impl Causes {
                         return true;
                     }
                     if is_assembly_create_class(class) || w.assembly_history.tracks_id(id) {
+                        return true;
+                    }
+                    if world::class_is_a_pub(class, "Attachment")
+                        && sockets.get_or_insert_with(|| missing_sockets(w)).as_ref()
+                            .is_none_or(|missing| missing.contains(id))
+                    {
                         return true;
                     }
                     if let Some(existing_class) = w.nodes.class_name(id) {
@@ -685,6 +718,23 @@ mod tests {
             {"id":"j","class_name":"WeldConstraint","parent":"ws","properties":{"Part0":{"$ref":"p"},"Part1":{"$ref":"q"},"Enabled":true}}
         ]})
     }
+    #[test]
+    fn only_referenced_socket_creates_require_history_capture() {
+        let mut data = snapshot();
+        data["nodes"].as_array_mut().unwrap().push(json!({
+            "id":"rig","class_name":"AnimationConstraint","parent":"ws",
+            "properties":{"Attachment0":{"$ref":"a"},"Attachment1":{"$ref":"b"},
+                "Enabled":true,"IsKinematic":true}
+        }));
+        let world = World::from_snapshot(&data, None).unwrap();
+        let delta = |id: &str| json!({"actions":[
+            {"kind":"create","sequence":1,"node":{"id":"unrelated","class_name":"Attachment","parent":"p"}},
+            {"kind":"create","sequence":2,"node":{"id":id,"class_name":"Bone","parent":"q"}}
+        ]});
+        assert!(Causes::received(&world, &delta("unused")).is_none());
+        assert!(Causes::received(&world, &delta("b")).is_some());
+    }
+
     #[test]
     fn animated_rigs_and_welds_share_one_history_component() {
         let mut data = snapshot();
