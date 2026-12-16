@@ -3126,14 +3126,26 @@ mod scene_cache_tests {
 
     #[test]
     fn owned_airborne_stack_shares_compression_but_not_tension() {
+        check_compression_axis(1,0);
+    }
+
+    #[test]
+    fn owned_moving_pairs_share_side_pressure_without_stalling() {
+        check_compression_axis(0,2);
+        check_compression_axis(2,0);
+    }
+
+    fn check_compression_axis(axis:usize,slide:usize) {
         let parents = HashMap::from([("Part".into(),"BasePart".into()),("BodyForce".into(),"BodyMover".into())]);
         let stack = [("1:1",5.,1.),("1:2",3.,2.),("1:3",1.,3.)];
         for (k,(source,_,_)) in stack.iter().enumerate() {
             for force in [-60.,60.] {
+                let mut push = [0.;3];
+                push[axis] = force;
                 let mut nodes = vec![
                     json!({"id":"ws","class_name":"Workspace","properties":{"Gravity":120.}}),
                     json!({"id":"push","class_name":"BodyForce","parent":source,"received_creation_complete":true,
-                        "properties":{"Force":{"$vector3":[0,force,0]}}})
+                        "properties":{"Force":{"$vector3":push}}})
                 ];
                 for (id,_,mass) in stack {
                     nodes.push(json!({"id":id,"class_name":"Part","parent":"ws","received_creation_complete":true,
@@ -3144,13 +3156,15 @@ mod scene_cache_tests {
                 let view = store.view();
                 let mut owner = OwnedPartPoses::default();
                 for (id,y,_) in stack {
+                    let mut position = [0.;3];
+                    position[axis] = y;
                     owner.observe(&[json!({"kind":"OwnedPartCFrame","instance_id":id,"received_sequence":4,
                         "created_sequence":view.read_only_node(id).unwrap().created_sequence(),"received_owner":9,
-                        "cframe":{"$cframe":{"position":[0,y,0],"rotation":[1,0,0,0,1,0,0,0,1]}}})]);
+                        "cframe":{"$cframe":{"position":position,"rotation":[1,0,0,0,1,0,0,0,1]}}})]);
                 }
                 owner.advance(&view,&parents,9,true,0.);
                 // Downward pushes carry only boxes below; upward pushes carry only those above.
-                owner.simulation.bodies.get_mut("1:1").unwrap().frame.linear[0] = 4.;
+                owner.simulation.bodies.get_mut("1:1").unwrap().frame.linear[slide] = 4.;
                 let carries = |i:usize| if force<0. { i>=k } else { i<=k };
                 let mass:f64 = stack.iter().enumerate().filter(|(i,_)|carries(*i)).map(|(_,p)|p.2).sum();
                 for tick in 1..=4 {
@@ -3158,19 +3172,59 @@ mod scene_cache_tests {
                     let step = owner.advance(&view,&parents,9,true,t);
                     assert_eq!(step.parts.len(),3,"{source} {force} {:?}",owner.simulation.skipped);
                     for (i,(p,(_,y,_))) in step.parts.iter().zip(stack).enumerate() {
-                        let a = -120. + if carries(i) {force/mass} else {0.};
+                        let a = if axis==1 {-120.} else {0.} + if carries(i) {force/mass} else {0.};
+                        if axis!=1 { assert!((p.linear[1]+120.*t).abs()<1e-7,"{p:?}"); }
                         // Pressing the top down transfers 50 units of normal
                         // force, so friction shares 25 across the lower five mass units.
                         if k==0 && force<0. {
                             let vx = if i==0 {4.-25.*t} else {5.*t};
-                            assert!((p.linear[0]-vx).abs()<1e-7,"{t} expected {vx}: {p:?}");
+                            assert!((p.linear[slide]-vx).abs()<1e-7,"{t} expected {vx}: {p:?}");
                         } else if !carries(0) || k==0 {
-                            assert!((p.linear[0]-if i==0 {4.} else {0.}).abs()<1e-7,"{p:?}");
+                            assert!((p.linear[slide]-if i==0 {4.} else {0.}).abs()<1e-7,"{p:?}");
                         }
-                        assert!((p.position[1]-y-0.5*a*t*t).abs()<1e-7 && (p.linear[1]-a*t).abs()<1e-7,
+                        assert!((p.position[axis]-y-0.5*a*t*t).abs()<1e-7 && (p.linear[axis]-a*t).abs()<1e-7,
                             "{source} {force} {t} expected {a}: {p:?}");
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn owned_moving_pairs_share_floor_resistance_under_side_pressure() {
+        let parents = HashMap::from([("Part".into(),"BasePart".into()),("BodyForce".into(),"BodyMover".into())]);
+        for push in [60.,120.,240.] {
+            let mut nodes = vec![
+                json!({"id":"ws","class_name":"Workspace","properties":{"Gravity":120.}}),
+                json!({"id":"floor","class_name":"Part","parent":"ws","received_creation_complete":true,
+                    "properties":{"Anchored":true,"Size":{"$vector3":[40,2,40]},
+                        "CustomPhysicalProperties":{"$physical_properties":[1,0.25,0,1,1]},
+                        "CFrame":{"position":[0,-1,0],"rotation_id":2}}}),
+                json!({"id":"push","class_name":"BodyForce","parent":"1:1","received_creation_complete":true,
+                    "properties":{"Force":{"$vector3":[push,0,0]}}})
+            ];
+            let row = [("1:1",0.,1.),("1:2",2.,2.),("1:3",4.,3.)];
+            for (id,_,mass) in row {
+                nodes.push(json!({"id":id,"class_name":"Part","parent":"ws","received_creation_complete":true,
+                    "properties":{"Mass":mass,"Size":{"$vector3":[2,2,2]},"NetworkOwnerV3":9,
+                        "CustomPhysicalProperties":{"$physical_properties":[1,0.25,0,1,1]}}}));
+            }
+            let store = created(json!(nodes));
+            let view = store.view();
+            let mut owner = OwnedPartPoses::default();
+            for (id,x,_) in row {
+                owner.observe(&[json!({"kind":"OwnedPartCFrame","instance_id":id,"received_sequence":4,
+                    "created_sequence":view.read_only_node(id).unwrap().created_sequence(),"received_owner":9,
+                    "cframe":{"$cframe":{"position":[x,1,0],"rotation":[1,0,0,0,1,0,0,0,1]}}})]);
+            }
+            owner.advance(&view,&parents,9,true,0.);
+            let t = 1./30.;
+            let step = owner.advance(&view,&parents,9,true,t);
+            assert_eq!(step.parts.len(),3,"{push} {:?}",owner.simulation.skipped);
+            let a = (push/6_f64-30.).max(0.);
+            for (p,(_,x,_)) in step.parts.iter().zip(row) {
+                assert!((p.position[0]-x-0.5*a*t*t).abs()<1e-7 && (p.linear[0]-a*t).abs()<1e-7,
+                    "{push} expected {a}: {p:?}");
             }
         }
     }

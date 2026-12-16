@@ -403,6 +403,93 @@ fn stack_drag(members:&[Member], pairs:&[(usize,usize,(f64,f64))], predicted:&[(
     for d in drag { for x in d { *x /= dt; } }
 }
 
+// Co-moving side faces have no impact speed, but unequal acceleration
+// can press them together. Solve the normal and sliding impulses together
+// so a push propagates through a row, including faces at an angle.
+fn side_pressure(members:&[Member], pairs:&[(usize,usize,(f64,f64))],
+    predicted:&[(usize,PartFrame)], dt:f64, drag:&mut [[f64;3]], pressure:&[f64]) {
+    if !pairs.iter().any(|&(i,j,_)| [0,2].iter().any(|&k|
+        ((predicted[i].1.linear[k]-members[i].solved.frame.linear[k]+dt*drag[i][k])
+        -(predicted[j].1.linear[k]-members[j].solved.frame.linear[k]+dt*drag[j][k])).abs()>1e-10)) {
+        return;
+    }
+    let dot = |a:[f64;3],b:[f64;3]| a[0]*b[0]+a[1]*b[1]+a[2]*b[2];
+    let mut rows = Vec::new();
+    let mut closing = false;
+    let relative = |i:usize,j:usize,d:&[[f64;3]]| std::array::from_fn(|k|
+        predicted[i].1.linear[k]-predicted[j].1.linear[k]+dt*(d[i][k]-d[j][k]));
+    for &(i,j,(mu,_)) in pairs {
+        let (a,b) = (&members[i],&members[j]);
+        if [a,b].iter().any(|m| m.solved.loads.primitive.unwrap_or(1)!=1 ||
+            m.solved.frame.angular.iter().any(|w|w.abs()>1e-9)) { continue; }
+        let (pa,pb) = (pose(a),pose(b));
+        let Some((n,_)) = crate::rust_host::frame_phases::local_physics::owned_overlap(&pa,&pb)
+            else { continue };
+        if n[1].abs()>1e-9 || dot(n,std::array::from_fn(|k|
+            a.solved.frame.linear[k]-b.solved.frame.linear[k])).abs()>1e-9 { continue; }
+        closing |= dot(n,relative(i,j,drag)) < -1e-10;
+        rows.push((i,j,n,mu,0_f64,[0.;3]));
+    }
+    if !closing { return; }
+    // Replace predicted floor drag with a fresh projection after each
+    // pressure update. Only the side forces are replayed in the scene.
+    let mut floors = Vec::new();
+    for (i,m) in members.iter().enumerate() {
+        let patches = &m.solved.loads.floor_patches;
+        if !patches.iter().any(|p|p.1>0.) || !rows.iter().any(|r|r.0==i || r.1==i) { continue; }
+        let external = external_acceleration(m);
+        let load = (m.gravity-external[1]-drag[i][1]+pressure[i]).max(0.);
+        let area:f64 = patches.iter().map(|p|p.0).sum();
+        let free:[f64;3] = std::array::from_fn(|k|m.solved.frame.linear[k]+external[k]*dt);
+        floors.push((i,free,load,area,[0.;3]));
+    }
+    for _ in 0..192 {
+        let mut change = 0_f64;
+        for &mut (i,free,load,area,ref mut correction) in &mut floors {
+            let mut v = free;
+            for k in [0,2] {
+                drag[i][k] -= correction[k];
+                v[k] += drag[i][k]*dt;
+            }
+            let mut next = [0.;3];
+            for &(patch,mu,surface) in &members[i].solved.loads.floor_patches {
+                let slip = (surface[0]-v[0]).hypot(surface[2]-v[2]);
+                if slip<=1e-14 { continue; }
+                let share = (mu*load/slip).min(1./dt)*patch/area;
+                for k in [0,2] { next[k] += (surface[k]-v[k])*share; }
+            }
+            for k in [0,2] {
+                next[k] += (free[k]-predicted[i].1.linear[k])/dt;
+                change = change.max((next[k]-correction[k]).abs()*dt);
+                drag[i][k] += next[k];
+            }
+            *correction = next;
+        }
+        for &mut (i,j,n,mu,ref mut normal,ref mut tangent) in &mut rows {
+            let inv = members[i].mass.recip()+members[j].mass.recip();
+            let v = relative(i,j,drag);
+            let speed = dot(v,n);
+            let delta = (-speed/inv).max(-*normal);
+            *normal += delta;
+            let mut next = std::array::from_fn(|k| tangent[k]-(v[k]-speed*n[k])/inv);
+            let length = dot(next,next).sqrt();
+            let limit = mu * *normal;
+            if length>limit { next = next.map(|x|x*limit/length); }
+            for k in 0..3 {
+                let impulse = delta*n[k]+next[k]-tangent[k];
+                drag[i][k] += impulse/(dt*members[i].mass);
+                drag[j][k] -= impulse/(dt*members[j].mass);
+                change = change.max(impulse.abs()*inv);
+            }
+            *tangent = next;
+        }
+        if change<1e-12 { break; }
+    }
+    for (i,_,_,_,correction) in floors {
+        for k in [0,2] { drag[i][k] -= correction[k]; }
+    }
+}
+
 // Correct position independently of velocity. Freeze the initial penetration
 // targets so iterating shared contacts doesn't multiply the recovery rate.
 fn separate(members:&mut [Member], pairs:&[(usize,usize,(f64,f64))], dt:f64) {
@@ -677,6 +764,7 @@ fn solve(
             }
             resting_support(members,&pairs,&predicted,&mut supported);
             stack_drag(members,&pairs,&predicted,&supported,remaining,&mut drag,&mut pressure);
+            side_pressure(members,&pairs,&predicted,remaining,&mut drag,&pressure);
             // Reintegrate with the weight balanced by the support force,
             // preserving lateral contacts, drives and the actual traced path.
             for (i,m) in members.iter_mut().enumerate() {
