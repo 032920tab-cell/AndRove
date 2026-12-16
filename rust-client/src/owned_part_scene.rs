@@ -454,6 +454,7 @@ struct MeshPiece {
     center:[f64;3],
     half:[f64;3],
     primitive:Option<(u8,[i8;3])>,
+    vertices:Box<[[f64;3]]>,
 }
 
 impl MeshPiece {
@@ -522,8 +523,13 @@ impl MeshPiece {
                     mask|=1<<corner;
                 }
             }
+            let primitive=Self::classify(mask,points,lo,hi);
+            let vertices=if primitive.is_some() {Box::default()} else {
+                points.iter().map(|p|std::array::from_fn(|i|
+                    (p[i]-hulls.min[i])*2./extent[i]-1.)).collect::<Box<[_]>>()
+            };
             Some(Self{
-                primitive:Self::classify(mask,points,lo,hi),
+                primitive,vertices,
                 center:std::array::from_fn(|i|((lo[i]-hulls.min[i])+(hi[i]-hulls.max[i]))/extent[i]),
                 half:std::array::from_fn(|i|(hi[i]-lo[i])/extent[i]),
             })
@@ -1312,12 +1318,14 @@ impl Scene {
     #[cfg(test)]
     pub fn geometry_in(&self, view: &WorldView, id: &str, root: &str, size: [f64;3],
         bounds:([f64;3],[f64;3]), peers:&[Arc<str>]) -> Result<Vec<OrientedSurface>, &'static str> {
-        self.sweep_geometry(view,id,root,size,bounds,peers,&mut Vec::new())
+        self.sweep_geometry(view,id,root,size,bounds,peers,&mut Vec::new(),&mut Vec::new())
     }
 
     pub fn sweep_geometry(&self, view: &WorldView, id: &str, root: &str, size: [f64;3],
-        (low,high): ([f64;3],[f64;3]), peers: &[Arc<str>], piece_shapes:&mut Vec<(usize,u8)>) -> Result<Vec<OrientedSurface>, &'static str> {
+        (low,high): ([f64;3],[f64;3]), peers: &[Arc<str>], piece_shapes:&mut Vec<(usize,u8)>,
+        hulls:&mut Vec<(usize,crate::rust_host::geometry::FixedGeometry)>) -> Result<Vec<OrientedSurface>, &'static str> {
         piece_shapes.clear();
+        hulls.clear();
         if self.overflow {
             return Err("scene_geometry_budget");
         }
@@ -1367,8 +1375,14 @@ impl Scene {
                     if (0..3).any(|i|bounds.center[i]+span[i]<low[i]-radius ||
                         bounds.center[i]-span[i]>high[i]+radius) {continue;}
                     if output.len()>=65536 {return Err("scene_geometry_budget");}
-                    let (shape,_)=piece.primitive.ok_or(unsupported)?;
-                    if shape!=1 {piece_shapes.push((output.len(),shape));}
+                    if let Some((shape,_))=piece.primitive {
+                        if shape!=1 {piece_shapes.push((output.len(),shape));}
+                    } else {
+                        let points=piece.vertices.iter().map(|p|std::array::from_fn(|i|
+                            b.center[i]+(0..3).map(|j|b.rotation[3*i+j]*b.half_size[j]*p[j]).sum::<f64>()
+                        )).collect();
+                        hulls.push((output.len(),crate::rust_host::geometry::FixedGeometry::from_hulls(vec![points])));
+                    }
                     output.push(OrientedSurface{node_id:item.id.clone(),bounds});
                 }
                 continue;
@@ -1756,7 +1770,7 @@ impl Scene {
             let drive = AngularDrive { target, inverse_moments, gain: 0., limits: [0.;3] };
             if let Some(old) = angular.replace(drive) { extra_angular.push(old); }
         }
-        Ok(Loads { primitive, floor_patches:Vec::new(), ceiling_patches:Vec::new(), wall_patches:Vec::new(), stack_pressure:0., peers:Vec::new(), shapes: Vec::new(), belts: Vec::new(), contacts: Vec::new(), acceleration, servo, extra_linear, local_linear, local_angular, angular,
+        Ok(Loads { primitive, floor_patches:Vec::new(), ceiling_patches:Vec::new(), wall_patches:Vec::new(), stack_pressure:0., peers:Vec::new(), shapes: Vec::new(), hulls:Vec::new(), belts: Vec::new(), contacts: Vec::new(), acceleration, servo, extra_linear, local_linear, local_angular, angular,
             water, air, extra_angular, inverse_moments, wedge, world_moments, velocity_drives, mass, orientations, positions })
     }
 

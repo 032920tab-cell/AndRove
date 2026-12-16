@@ -78,6 +78,12 @@ mod precise;
 mod round;
 #[path = "physics_spin.rs"]
 mod spin;
+pub(crate) fn owned_mesh_support_patch(a:&geometry::PosedPrimitive,b:&geometry::FixedGeometry)
+    -> Option<([f64;3],f64,[f64;3])> {
+    let (face,depth)=spin::owned_mesh_contact(a,b)?;
+    (depth<=0.05 && face.area>0.).then_some((face.normal,face.area,face.point))
+}
+
 pub(crate) fn owned_support_patch(a:&geometry::PosedPrimitive,b:&geometry::PosedPrimitive)
     -> Option<([f64;3],f64,[f64;3])> {
     let (face,depth) = round::member_contact(a,b,[0.;3])?;

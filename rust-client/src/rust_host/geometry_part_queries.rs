@@ -886,7 +886,12 @@ fn sweep_pieces(
 
 /// Immutable world-space geometry for a single fixed part. The stepper
 /// loads these only after a broad-phase hit and drops them on part edits.
-pub(in crate::rust_host) struct FixedGeometry(Body);
+pub(crate) struct FixedGeometry(Body);
+impl std::fmt::Debug for FixedGeometry {
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result {
+        f.debug_struct("FixedGeometry").field("pieces",&self.0.piece_count()).finish()
+    }
+}
 impl FixedGeometry {
     pub(in crate::rust_host) fn query_mesh(ctx: &WorldRef, id: &str, work: &mut usize)
         -> mlua::Result<Option<Self>> {
@@ -974,13 +979,17 @@ impl FixedGeometry {
         let motion = Motion { center:origin, direction, length:limit, gradient:0., margin:0. };
         Ok(sweep(&point,&body,motion,limit,work)?.map(|h|(h.distance,h.normal)))
     }
-    pub(in crate::rust_host) fn from_hulls(hulls: Vec<Vec<V3>>) -> Self {
-        let points: Vec<_> = hulls.iter().flatten().copied().collect();
+    pub(crate) fn from_hulls(hulls: Vec<Vec<V3>>) -> Self {
+        let bounds=if let [points]=hulls.as_slice() {vertex_bounds(points)}
+            else {vertex_bounds(&hulls.iter().flatten().copied().collect::<Vec<_>>())};
         Self(Body {
             center: [0.; 3],
-            bounds: vertex_bounds(&points),
+            bounds,
             geometry: Geometry::Hulls(hulls),
         })
+    }
+    pub(in crate::rust_host) fn supports_point(&self,p:V3,tolerance:f64)->bool {
+        self.nearest_delta(p,&mut 0).is_ok_and(|(_,d)|d<=tolerance)
     }
     pub(in crate::rust_host) fn local(ctx: &WorldRef, id: &str) -> Option<Self> {
         let frame = CFrameValue::new([0.;3], [1.,0.,0.,0.,1.,0.,0.,0.,1.]);
@@ -1175,7 +1184,7 @@ impl FixedGeometry {
         Ok(Some(if signed <= CONTACT_EPS { center } else { sub3(center,delta) }))
     }
 
-    fn surface_from(&self, center: V3, work: &mut usize) -> Option<(V3, f64)> {
+    pub(in crate::rust_host) fn surface_from(&self, center: V3, work: &mut usize) -> Option<(V3, f64)> {
         let (delta, signed) = self.nearest_delta(center, work).ok()?;
         if signed.abs() <= CONTACT_EPS { return None; }
         Some((scale3(delta, 1. / signed), signed))
