@@ -241,7 +241,7 @@ impl Simulation {
                                 }
                             }
                         }
-                        "Parent" | "Anchored" | "CanCollide" | "CanTouch" | "Size" | "size"
+                        "Parent" | "Attachment0" | "Anchored" | "CanCollide" | "CanTouch" | "Size" | "size"
                         | "Shape" | "shape" | "CollisionGroup" | "CollisionGroupId"
                         | "CollisionGroupReplicate" | "CollisionGroupData" | "CollisionGroups" => self.dirty = true,
                         "Enabled" | "Part0" | "Part1"
@@ -658,6 +658,8 @@ impl Simulation {
                             "local_owned_part_body_velocity_model"
                         } else if loads.angular.is_some() {
                             "local_owned_part_angular_drive_model"
+                        } else if !loads.world_moments.is_empty() {
+                            "local_owned_part_world_moment_model"
                         } else if loads.local_linear != [0.;3] || loads.local_angular != [0.;3] {
                             "local_owned_part_body_thrust_model"
                         } else if loads.acceleration != [0.; 3] {
@@ -845,6 +847,64 @@ fn parse_guid(id: &str) -> Option<(u32, u32)> {
 mod scene_cache_tests {
     use super::*;
     use rove_client_core::world::WorldStore;
+
+    #[test]
+    fn owned_attachment_forces_follow_endpoints_and_recompute_world_torque() {
+        let parents = HashMap::from([("Part".into(),"BasePart".into()),
+            ("VectorForce".into(),"Constraint".into()), ("Torque".into(),"Constraint".into())]);
+        let mut store = created(json!([
+            {"id":"ws","class_name":"Workspace","properties":{}},
+            {"id":"box","class_name":"Part","parent":"ws","properties":{"Mass":2.,
+                "CFrame":{"position":[0,0,0],"rotation":[1,0,0,0,1,0,0,0,1]}}},
+            {"id":"other","class_name":"Part","parent":"ws","properties":{"Mass":2.}},
+            {"id":"a","class_name":"Attachment","parent":"box","properties":{"CFrame":{
+                "position":[1,0,0],"rotation":[0,-1,0,1,0,0,0,0,1]}}},
+            {"id":"b","class_name":"Attachment","parent":"other","received_creation_complete":true,"properties":{}},
+            {"id":"push","class_name":"VectorForce","parent":"other","received_creation_complete":true,
+                "properties":{"Attachment0":{"$ref":"a"},"Force":{"$vector3":[8,0,0]}}},
+            {"id":"twist","class_name":"Torque","parent":"ws","received_creation_complete":true,
+                "properties":{"Attachment0":{"$ref":"a"},"RelativeTo":2,"Torque":{"$vector3":[0,0,-8]}}}
+        ]));
+        let mut sim = Simulation::default();
+        let advance = |sim: &mut Simulation, view: &WorldView, id: &str| {
+            sim.refresh_scene(view,&parents);
+            let size = [2.;3];
+            let loads = sim.scene.loads(view,id,size).unwrap();
+            let frame = PartFrame { id:1, position:[0.;3], rotation:rove_client_core::physics::IDENTITY_ROTATION,
+                linear:[0.;3], angular:[0.;3] };
+            dynamics::step_traced(&frame,size,0.1,0.,&loads,&[],&mut |_,_,_| {}).unwrap()
+        };
+        let owner = OwnedPartPoses::default();
+        owner.ensure_topology(&store.view(),&parents);
+        assert!(!owner.topology.borrow().connected.contains("box"));
+        let first = advance(&mut sim,&store.view(),"box");
+        assert!((first.linear[1]-0.4).abs()<1e-9 && first.angular[2].abs()<1e-9,"{first:?}");
+        assert_eq!(advance(&mut sim,&store.view(),"other").linear,[0.;3]);
+        let edit = |sim: &mut Simulation, store: &mut WorldStore, seq, id: &str, fields: Value| {
+            let actions = json!([{"kind":"set","sequence":seq,"id":id,"fields":fields}]);
+            sim.note_scene_actions(actions.as_array().unwrap());
+            store.apply_delta(&json!({"version":1,"delta":true,"sequence":seq,"actions":actions})).unwrap();
+        };
+        edit(&mut sim,&mut store,8,"push",json!({"ApplyAtCenterOfMass":true,"RelativeTo":2}));
+        let center = advance(&mut sim,&store.view(),"box");
+        assert!((center.linear[0]-0.4).abs()<1e-9 && (center.angular[2]+0.6).abs()<1e-9,"{center:?}");
+        edit(&mut sim,&mut store,9,"push",json!({"Attachment0":{"$ref":"b"},"RelativeTo":1,"Attachment1":{"$ref":"a"}}));
+        assert_eq!(advance(&mut sim,&store.view(),"box").linear,[0.;3]);
+        let referenced = advance(&mut sim,&store.view(),"other");
+        assert!((referenced.linear[1]-0.4).abs()<1e-9, "{referenced:?}");
+        edit(&mut sim,&mut store,10,"push",json!({"RelativeTo":0}));
+        assert!((advance(&mut sim,&store.view(),"other").linear[0]-0.4).abs()<1e-9);
+        edit(&mut sim,&mut store,11,"push",json!({"Enabled":false}));
+        assert_eq!(advance(&mut sim,&store.view(),"other").linear,[0.;3]);
+        edit(&mut sim,&mut store,12,"twist",json!({"Enabled":false}));
+        edit(&mut sim,&mut store,13,"push",json!({"Enabled":true,"Attachment0":{"$ref":"a"},
+            "ApplyAtCenterOfMass":false,"RelativeTo":{"$enum":{"type":"ActuatorRelativeTo","value":2}},
+            "Force":{"$vector3":[0,80,0]}}));
+        let turned = advance(&mut sim,&store.view(),"box");
+        // Fixed world force, rotating arm. Torque falls as the arm turns toward Y.
+        assert!(turned.angular[2]>5.7 && turned.angular[2]<5.99, "{turned:?}");
+        assert!((turned.linear[1]-4.).abs()<1e-9 && turned.linear[0].abs()<1e-9);
+    }
 
     #[test]
     fn owned_linear_motors_balance_and_share_force_with_springs_in_either_order() {

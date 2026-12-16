@@ -152,7 +152,8 @@ impl OwnedPartPoses {
             }
             // Constraints can also make this a multi-body assembly. Until that
             // solver exists, treat either endpoint as connected even if disabled.
-            if is_a(node.class_name(), "Constraint", parents) {
+            if is_a(node.class_name(), "Constraint", parents)
+                && !matches!(node.class_name(), "VectorForce" | "Torque") {
                 for name in ["Attachment0", "Attachment1"] {
                     if let Some(v) = node.property(name) {
                         if let Some(att_id) = v.get("$ref").and_then(Value::as_str) {

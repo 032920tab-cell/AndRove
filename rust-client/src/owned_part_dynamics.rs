@@ -6,6 +6,8 @@ use rove_client_core::physics::{sweep_aabb_oriented_records, OrientedBox, Orient
 
 #[derive(Debug, Default)]
 pub(crate) struct Loads {
+    pub world_moments: Vec<WorldMoment>,
+    pub inverse_moments: [f64; 3],
     pub extra_linear: Vec<Servo>,
     pub extra_angular: Vec<AngularDrive>,
     pub angular: Option<AngularDrive>,
@@ -13,6 +15,35 @@ pub(crate) struct Loads {
     pub local_angular: [f64; 3],
     pub acceleration: [f64;3],
     pub servo: Option<Servo>,
+}
+
+#[derive(Debug)]
+pub(crate) enum WorldMoment {
+    Torque([f64; 3]),
+    ForceAt { force: [f64; 3], local_arm: [f64; 3] },
+}
+
+impl Loads {
+    fn angular_at(&self, rotation: &[f64;9]) -> [f64;3] {
+        let mut a = self.local_angular;
+        for moment in &self.world_moments {
+            let world = match moment {
+                WorldMoment::Torque(t) => t,
+                WorldMoment::ForceAt { force, .. } => force,
+            };
+            let local: [f64;3] = std::array::from_fn(|i|
+                (0..3).map(|j| rotation[3*j+i] * world[j]).sum());
+            for i in 0..3 {
+                let (j,k) = ((i+1)%3,(i+2)%3);
+                let torque = match moment {
+                    WorldMoment::Torque(_) => local[i],
+                    WorldMoment::ForceAt { local_arm:r, .. } => r[j]*local[k] - r[k]*local[j],
+                };
+                a[i] += torque * self.inverse_moments[i];
+            }
+        }
+        a
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -308,7 +339,8 @@ pub(crate) fn step_traced(
         s.validated()?;
     }
     let (half, basis) = box_basis(size, frame.rotation)?;
-    if frame.angular != [0.; 3] || loads.local_angular != [0.; 3] || loads.angular.is_some() {
+    if frame.angular != [0.; 3] || loads.local_angular != [0.; 3] || loads.angular.is_some()
+        || !loads.world_moments.is_empty() {
         let mut result = frame.clone();
         let mut remaining = dt;
         let mut stalled = 0;
@@ -317,11 +349,15 @@ pub(crate) fn step_traced(
         while remaining > 1e-12 {
             let h = remaining.min(1. / 240.);
             let mut external = loads.acceleration;
+            let torque_accel = loads.angular_at(&result.rotation);
             let angular = if let Some(drive) = loads.angular {
                 drive.local_acceleration(
-                    &result.rotation, result.angular, loads.local_angular, h,
+                    &result.rotation, result.angular, torque_accel, h,
                     &loads.extra_angular, &mut motor_scratch)?
-            } else { loads.local_angular };
+            } else { torque_accel };
+            if angular.iter().any(|v| !v.is_finite() || v.abs() > 1e20) {
+                return Err("invalid_body_torque");
+            }
             let mut start = result.clone();
             for i in 0..3 {
                 let axis = &result.rotation[3*i..3*i+3];

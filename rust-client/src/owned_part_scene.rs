@@ -1,5 +1,5 @@
 //! Small physics view of the received scene. Does not retain a world snapshot.
-use super::{owned_part_dynamics::{AngularDrive, AngularTarget, Loads, Servo}, physics_properties as received};
+use super::{owned_part_dynamics::{AngularDrive, AngularTarget, Loads, Servo, WorldMoment}, physics_properties as received};
 pub(crate) use crate::rust_host::geometry::{primitives_overlap, PosedPrimitive};
 use rove_client_core::{
     physics::{received_rotation, OrientedBox, OrientedSurface},
@@ -619,6 +619,35 @@ impl ListenerIndex {
     }
 }
 
+fn attachment_part<'a>(view: &'a WorldView, id: &'a str) -> Option<&'a str> {
+    let mut cursor = id;
+    for depth in 0..256 {
+        match view.class_name(cursor)? {
+            "Attachment" | "Bone" => cursor = view.parent(cursor)?,
+            _ => return (depth > 0).then_some(cursor),
+        }
+    }
+    None
+}
+
+fn attachment_pose(view: &WorldView, id: &str, part: &str) -> Option<crate::character_contacts::Frame> {
+    use crate::character_contacts::{mul, parse_frame};
+    let mut pose = ([0.;3], rove_client_core::physics::IDENTITY_ROTATION);
+    let mut cursor = id;
+    for _ in 0..256 {
+        if cursor == part { return Some(pose); }
+        if view.class_name(cursor) == Some("Bone") {
+            if let Some(v) = view.get_property(cursor,"Transform") {
+                pose = mul(&parse_frame(&v)?, &pose);
+            }
+        }
+        let rest = field(view,cursor,"CFrame")?;
+        pose = mul(&parse_frame(&rest)?, &pose);
+        cursor = view.parent(cursor)?;
+    }
+    None
+}
+
 #[derive(Default)]
 pub(crate) struct Scene {
     pub colliders: Vec<Item>,
@@ -718,6 +747,15 @@ impl Scene {
                 if let ReadOnlyField::Value(p) = n.parent() {
                     listeners.insert(shared_node_id(view, p));
                 }
+            }
+            if matches!(n.class_name(), "VectorForce" | "Torque") {
+                let Some(root) = node_workspace(view, &n) else { return };
+                let Some(reference) = n.property("Attachment0") else { return };
+                let Some(part) = reference["$ref"].as_str().and_then(|a| attachment_part(view,a)) else { return };
+                if workspace(view,part).as_ref() == Some(&root) {
+                    out.forces.entry(shared_node_id(view,part)).or_default().push(n.shared_id());
+                }
+                return;
             }
             if isa(n.class_name(), "BodyMover", parents)
                 || isa(n.class_name(), "Constraint", parents)
@@ -877,8 +915,69 @@ impl Scene {
         let mut total = [0.; 3];
         let mut thrust = [0.; 3];
         let mut torque = [0.; 3];
+        let mut world_moments = Vec::new();
         for force in forces {
             match view.class_name(force) {
+                Some(class @ ("VectorForce" | "Torque")) => {
+                    let missing = "attachment_force_unavailable";
+                    if !field(view,force,"Enabled").and_then(|v| v.as_bool()).ok_or(missing)? {
+                        continue;
+                    }
+                    let reference = view.get_property(force,"Attachment0").ok_or(missing)?;
+                    let a = reference["$ref"].as_str().ok_or(missing)?;
+                    let (mut arm, axes) = attachment_pose(view,a,id).ok_or(missing)?;
+                    let is_force = class == "VectorForce";
+                    if is_force && field(view,force,"ApplyAtCenterOfMass")
+                        .and_then(|v| v.as_bool()).ok_or(missing)? {
+                        arm = [0.;3];
+                    }
+                    let raw = field(view,force,if is_force { "Force" } else { "Torque" })
+                        .as_ref().and_then(vec3_ref).ok_or(missing)?;
+                    if raw == [0.;3] { continue; }
+                    let relative = match view.get_property(force,"RelativeTo") {
+                        Some(v) => v.as_i64().or_else(|| v["$enum"]["value"].as_i64()).ok_or(missing)?,
+                        None if received::constructor_known(view,force) => 0,
+                        None => return Err(missing),
+                    };
+                    let (basis,local) = match relative {
+                        0 => (axes,true),
+                        1 => {
+                            let Some(reference) = view.get_property(force,"Attachment1") else { continue };
+                            let Some(b) = reference["$ref"].as_str() else { continue };
+                            let Some(part) = attachment_part(view,b) else { continue };
+                            if workspace(view,part) != workspace(view,id) { continue; }
+                            let (_,axes) = attachment_pose(view,b,part).ok_or(missing)?;
+                            if part == id { (axes,true) } else {
+                                let r = received_rotation(&received::frame(view,part).ok_or(missing)?).ok_or(missing)?;
+                                (crate::character_contacts::mul(&([0.;3],r), &([0.;3],axes)).1,false)
+                            }
+                        }
+                        2 => (rove_client_core::physics::IDENTITY_ROTATION,false),
+                        _ => return Err(missing),
+                    };
+                    if !super::physics_sender::validate_rotation(basis)
+                        || arm.iter().any(|x| !x.is_finite() || x.abs() >= 1e9) {
+                        return Err(missing);
+                    }
+                    let v: [f64;3] = std::array::from_fn(|i| (0..3).map(|j| basis[3*i+j]*raw[j]).sum());
+                    if !local && !is_force {
+                        world_moments.push(WorldMoment::Torque(v));
+                    } else if !local && arm != [0.;3] {
+                        world_moments.push(WorldMoment::ForceAt { force:v, local_arm:arm });
+                    }
+                    for i in 0..3 {
+                        let (j,k) = ((i+1)%3,(i+2)%3);
+                        match (local,is_force) {
+                            (true,true) => {
+                                thrust[i] += v[i];
+                                torque[i] += arm[j]*v[k] - arm[k]*v[j];
+                            }
+                            (true,false) => torque[i] += v[i],
+                            (false,true) => total[i] += v[i],
+                            (false,false) => {}
+                        }
+                    }
+                }
                 Some("BodyAngularVelocity" | "BodyGyro") => {
                     if let Some(previous) = angular_motor.replace(force.as_ref()) {
                         others.push(previous);
@@ -910,7 +1009,7 @@ impl Scene {
                 _ => return Err("force_class_unsupported"),
             }
         }
-        if motor.is_none() && angular_motor.is_none()
+        if motor.is_none() && angular_motor.is_none() && world_moments.is_empty()
             && total == [0.; 3] && thrust == [0.; 3] && torque == [0.; 3] {
             return Ok(Loads::default());
         }
@@ -940,10 +1039,11 @@ impl Scene {
         };
         let acceleration = total.map(|v| v / mass);
         let local_linear = thrust.map(|f| f / mass);
-        let local_angular = std::array::from_fn(|i| {
+        let inverse_moments = std::array::from_fn(|i| {
             let moment = mass * (size[(i+1)%3].powi(2) + size[(i+2)%3].powi(2)) / 12.;
-            torque[i] / moment
+            1. / moment
         });
+        let local_angular = std::array::from_fn(|i| torque[i] * inverse_moments[i]);
         if acceleration.iter().chain(&local_linear).chain(&local_angular)
             .any(|v| !v.is_finite() || v.abs() > 1e20) {
             return Err("invalid_body_force");
@@ -954,7 +1054,8 @@ impl Scene {
         let angular = angular_motor.map(|id| Self::read_angular(view, id, size, mass)).transpose()?;
         let extra_angular = others.into_iter().map(|id| Self::read_angular(view, id, size, mass))
             .collect::<Result<Vec<_>, _>>()?;
-        Ok(Loads { acceleration, servo, extra_linear, local_linear, local_angular, angular, extra_angular })
+        Ok(Loads { acceleration, servo, extra_linear, local_linear, local_angular, angular,
+            extra_angular, inverse_moments, world_moments })
     }
 
     fn read_angular(view: &WorldView, id: &str, size: [f64;3], mass: f64)
