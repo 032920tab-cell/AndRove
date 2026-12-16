@@ -246,14 +246,13 @@ fn bytes(v: &Value) -> Option<Cow<'_, [u8]>> {
     Some(Cow::Owned(decoded))
 }
 
-fn validate_collision_rows(rows: &[(u8, &str, u32)]) -> Option<bool> {
+fn validate_collision_rows(rows: &[(u8, &str, u32)]) -> Option<()> {
     if rows.is_empty() || rows.len() > 32 {
         return None;
     }
     let mut seen_ids = 0u32;
     let mut names = HashSet::with_capacity(rows.len());
-    let mut result = None;
-    for &(id, name, mask) in rows {
+    for &(id, name, _) in rows {
         if id >= 32
             || name.is_empty()
             || name.len() > 100
@@ -265,11 +264,8 @@ fn validate_collision_rows(rows: &[(u8, &str, u32)]) -> Option<bool> {
             return None;
         }
         seen_ids |= 1u32 << id;
-        if id == 0 {
-            result = Some(mask & 1 != 0);
-        }
     }
-    result
+    (seen_ids & 1 != 0).then_some(())
 }
 
 // The isolated model currently handles Default against Default. Respect its
@@ -279,10 +275,20 @@ pub(crate) fn default_collides(view: &WorldView, root: &str) -> Option<bool> {
     default_collidable(view, root, None)
 }
 fn default_collidable(view: &WorldView, root: &str, service: Option<&str>) -> Option<bool> {
+    with_collision_rows(view, root, service, |rows| {
+        rows.iter().any(|&(id, _, mask)| id == 0 && mask & 1 != 0)
+    })
+}
+
+fn with_collision_rows<T>(
+    view: &WorldView, root: &str, service: Option<&str>,
+    read: impl FnOnce(&[(u8, &str, u32)]) -> T,
+) -> Option<T> {
+    const DEFAULT: &[(u8, &str, u32)] = &[(0, "Default", u32::MAX)];
     if let Some(v) = view.get_property(root, "CollisionGroupData") {
         let raw = bytes(&v)?;
         if raw.is_empty() {
-            return Some(true);
+            return Some(read(DEFAULT));
         }
         if raw.len() < 2 || raw[0] != 1 || !(1..=32).contains(&raw[1]) {
             return None;
@@ -308,7 +314,8 @@ fn default_collidable(view: &WorldView, root: &str, service: Option<&str>) -> Op
         if at != raw.len() {
             return None;
         }
-        return validate_collision_rows(&rows);
+        validate_collision_rows(&rows)?;
+        return Some(read(&rows));
     }
     if let Some(v) = view
         .get_property(root, "CollisionGroups")
@@ -317,7 +324,7 @@ fn default_collidable(view: &WorldView, root: &str, service: Option<&str>) -> Op
         let raw = bytes(&v)?;
         let text = std::str::from_utf8(&raw).ok()?;
         if text.is_empty() {
-            return Some(true);
+            return Some(read(DEFAULT));
         }
         let mut rows = Vec::new();
         for row in text.split('\\') {
@@ -336,9 +343,54 @@ fn default_collidable(view: &WorldView, root: &str, service: Option<&str>) -> Op
                 return None;
             }
         }
-        return validate_collision_rows(&rows);
+        validate_collision_rows(&rows)?;
+        return Some(read(&rows));
     }
-    received::constructor_known(view, root).then_some(true)
+    received::constructor_known(view, root).then(|| read(DEFAULT))
+}
+
+pub(crate) struct CharacterGroups {
+    names: HashMap<String, u8>,
+    registered: u32,
+    excluded: u32,
+}
+
+impl CharacterGroups {
+    pub(crate) fn read(view: &WorldView, workspace: &str, root: &str) -> Option<Self> {
+        let node = view.read_only_node(root)?;
+        with_collision_rows(view, workspace, None, |rows| {
+            if rows.iter().all(|r| r.2 == u32::MAX) { return None; }
+            let mut groups = Self {
+                names: rows.iter().map(|&(id, name, _)| (name.to_owned(), id)).collect(),
+                registered: rows.iter().fold(0, |bits, row| bits | (1 << row.0)),
+                excluded: 0,
+            };
+            let player = groups.id(&node);
+            let mask = rows.iter().find(|row| row.0 == player)?.2;
+            for &(id, _, other) in rows {
+                if mask & (1 << id) == 0 || other & (1 << player) == 0 {
+                    groups.excluded |= 1 << id;
+                }
+            }
+            (groups.excluded != 0).then_some(groups)
+        })?
+    }
+
+    fn id(&self, node: &ReadOnlyNode) -> u8 {
+        for (key, prefix) in [("CollisionGroup", 0), ("CollisionGroupReplicate", 1)] {
+            if let Some(value) = node.property(key) {
+                return bytes(&value).and_then(|raw| {
+                    self.names.get(std::str::from_utf8(raw.get(prefix..)?).ok()?).copied()
+                }).unwrap_or(0);
+            }
+        }
+        node.property("CollisionGroupId").and_then(|value| value.as_u64())
+            .filter(|&id| id < 32 && self.registered & (1 << id) != 0).unwrap_or(0) as u8
+    }
+
+    pub(crate) fn excludes(&self, node: &ReadOnlyNode) -> bool {
+        self.excluded & (1 << self.id(node)) != 0
+    }
 }
 fn isa<'a>(mut class: &'a str, target: &str, parents: &'a HashMap<String, String>) -> bool {
     for _ in 0..128 {

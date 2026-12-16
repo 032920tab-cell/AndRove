@@ -2382,6 +2382,8 @@ fn received_surfaces_memo(
     let mut in_character_known = HashMap::with_hasher(foldhash::fast::RandomState::default());
     // Only parts in the Workspace collide (not ReplicatedStorage, Lighting, ...).
     let workspace = exclude_root.and_then(|root| received_workspace_id(view, root));
+    let groups = workspace.zip(exclude_root).and_then(|(ws, root)|
+        crate::owned_part_scene::CharacterGroups::read(view, ws, root));
     let mut in_workspace_known = HashMap::with_hasher(foldhash::fast::RandomState::default());
     // Unanchored parts collide too (Natural Disaster Survival's maps are mostly
     // unanchored), except those of characters: a Model holding a Humanoid.
@@ -2445,6 +2447,7 @@ fn received_surfaces_memo(
             if terrain_owner.is_none() {
                 terrain_owner = read_node_owner_id(&node);
             }
+            if groups.as_ref().is_some_and(|g| g.excludes(&node)) { return; }
             if exclude_root.is_some_and(|root| node.id() == root) {
                 return;
             }
@@ -2516,6 +2519,9 @@ fn received_surfaces_memo(
             }
         };
         if let Some((bounds, anchored)) = collider {
+            // Keep excluded parts in the weld graph: a nonblocking root
+            // can still place a collidable deck.
+            if groups.as_ref().is_some_and(|g| g.excludes(&node)) { return; }
             // Membership in the character can change through an ancestor, so
             // it is checked on every build (only for colliders).
             let in_character = exclude_character.is_some_and(|char_id| {
@@ -3123,6 +3129,13 @@ impl LocalPrediction {
                         }
                         Some("set") => {
                             let fields = &action["fields"];
+                            // Membership edits can introduce a previously
+                            // filtered collider, not just remove support.
+                            if ["CollisionGroup", "CollisionGroupReplicate", "CollisionGroupId",
+                                "CollisionGroupData", "CollisionGroups"].iter().any(|key| fields.get(*key).is_some())
+                            {
+                                self.cached_colliders = None;
+                            }
                             if let (Some(floor), Some(id)) = (support, action["id"].as_str()) {
                                 if self.cached_colliders.is_some() && memo.affects_support(id, floor)
                                     && ["CFrame", "ReplicationPV", "Size", "Shape", "shape", "CanCollide",
@@ -4472,6 +4485,41 @@ mod tests {
             ]
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn prediction_filters_received_groups_and_rechecks_cached_membership() {
+        use serde_json::json;
+        for (key, table) in [
+            ("CollisionGroups", json!("Default^0^-1\\Players^1^-5\\Ghost^2^-1")),
+            ("CollisionGroupData", json!({"$bytes_hex":
+                "01030004ffffffff0744656661756c740104ffffffff07506c61796572730204fdffffff0547686f7374"})),
+        ] {
+            let mut world = received_world(7.);
+            let mut p = LocalPrediction::default();
+            let parents = test_parents();
+            for (seq, id, fields, expected) in [
+                (11,"1:4",json!({(key):table}),1),
+                (12,"1:6",json!({"CollisionGroup":"Players"}),1),
+                (13,"1:7",json!({"CollisionGroupId":2}),0),
+                (14,"1:6",json!({"CollisionGroup":"Default"}),1),
+                (15,"1:7",json!({"CollisionGroupReplicate":{"$bytes_hex":"0247686f7374"}}),1),
+                (16,"1:6",json!({"CollisionGroup":"Players"}),0),
+                (17,"1:4",json!({(key):""}),1),
+            ] {
+                let delta = json!({"version":1,"delta":true,"sequence":seq,"actions":[
+                    {"kind":"set","sequence":seq,"id":id,"fields":fields}
+                ]});
+                world.apply_delta(&delta).unwrap();
+                p.observe_replication(&SessionRecord {
+                    packet_kind: 131, world_sequence: seq, world_delta: delta.into(),
+                    events: vec![], pings: vec![], tags: vec![], regions: vec![],
+                    metadata: vec![], property_changes: vec![],
+                });
+                p.advance(&world.view(), &parents, "1:2", 42, 7, true, &[], 1. + seq as f64 * 0.01).unwrap();
+                assert_eq!(p.report()["ground_collider_count"], expected, "{key} at {seq}");
+            }
+        }
     }
 
     #[test]
