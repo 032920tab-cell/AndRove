@@ -2076,6 +2076,38 @@ fn free_search_pages_filter_before_offset_and_stop_after_one_page() {
 }
 
 #[test]
+fn free_store_checks_all_price_and_identity_aliases_before_paging() {
+    let mut initial=snapshot();
+    initial["client_api"]["freeModels"]=json!([
+        {"Id":1,"Name":"Paid","priceInRobux":2},
+        {"Id":2,"Name":"Deleted","isContentDeleted":true},
+        {"Id":3,"Name":"Wrong","assetTypeId":13},
+        {"Id":4,"Name":"Mixed","targetId":99},
+        {"Id":5,"Name":"Bundle","itemType":"Bundle"},
+        {"Id":6,"Name":"Off","priceStatus":"Off Sale"},
+        {"Id":7,"Name":"Paid","Price":0,"price":3},
+        {"Id":8,"Name":"Wrong","asset":{"id":8,"assetTypeId":10,"name":"Wrong","isForSale":false},
+         "creatorStoreProduct":{"purchasePrice":{"quantity":{"significand":0}}}},
+        {"id":9,"name":"Pine","creator":{"name":"Studio"},"assetVersionId":45}
+    ]);
+    let mut vm=Runtime::new(initial,32).unwrap();
+    vm.set_client_data_provider(Some(Box::new(LocalCatalog(json!({
+        "freeDecals":{"data":[{"assetId":"10"},{"assetId":11,"assetName":"Leaf","assetTypeId":13,
+            "priceInRobux":0,"creatorName":"Artist"},{"id":12,"name":"Missing price","assetTypeId":13}]},
+        "productInfo":{"Asset":{"10":{"assetId":10,"name":"Oak","assetTypeId":13,"price":0}}}
+    }))))).unwrap();
+    run_to_completion(&mut vm,r#"
+        local ins=game:GetService("InsertService")
+        local m=ins:GetFreeModelsAsync("",0)[1].Results
+        assert(#m==1 and m[1].AssetId==9,tostring(#m))
+        assert(m[1].CreatorName=="Studio" and m[1].AssetVersionId==45)
+        local d=ins:GetFreeDecals("",0)[1].Results
+        assert(#d==2 and d[1].AssetId==10 and d[1].Name=="Oak")
+        assert(d[2].AssetId==11 and d[2].Name=="Leaf" and d[2].CreatorName=="Artist")
+    "#);
+}
+
+#[test]
 fn free_store_lists_validate_prices_types_and_resolve_asset_ids() {
     let mut initial=snapshot();
     initial["client_api"]["freeModels"]=json!([

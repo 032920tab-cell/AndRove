@@ -26,7 +26,7 @@ struct FreeEntry<'a> {
 impl<'a> FreeEntry<'a> {
     fn store(item: &'a Json, expected: i64) -> Option<Self> {
         let asset = &item["asset"];
-        if asset["assetTypeId"].as_i64() != Some(expected)
+        if !available_free(asset) || asset["assetTypeId"].as_i64() != Some(expected)
             || item
                 .pointer("/creatorStoreProduct/purchasePrice/quantity/significand")?
                 .as_i64()
@@ -147,37 +147,52 @@ fn asset_reference(row: &Json) -> Option<i64> {
         if fields.len() != 1 {
             return None;
         }
-        store_id(fields.get("Id").or_else(|| fields.get("AssetId"))?)
+        store_id(
+            fields
+                .get("Id")
+                .or_else(|| fields.get("AssetId"))
+                .or_else(|| fields.get("id"))
+                .or_else(|| fields.get("assetId"))?,
+        )
     })
 }
 
-fn local_audio(lua: &Lua, row: &Json, expected: Option<i64>) -> Result<Option<Table>> {
-    if !row.is_object() {
-        return Ok(None);
+// An unnamed legacy asset can lack an ID. Any supplied IDs must agree.
+struct AssetIdentity(Option<i64>);
+
+fn asset_identity(row: &Json, kind: i64, mut id: Option<i64>) -> Option<AssetIdentity> {
+    if !row.is_object() || row.get("BundleId").is_some() || row.get("bundleId").is_some() {
+        return None;
     }
-    let mut id = expected;
     for field in ["Id", "id", "AssetId", "assetId", "TargetId", "targetId"]
         .into_iter()
         .filter_map(|k| row.get(k))
         .chain(row["asset"].get("id"))
     {
         let Some(n) = store_id(field) else {
-            return Ok(None);
+            return None;
         };
         if id.is_some_and(|v| v != n) {
-            return Ok(None);
+            return None;
         }
         id = Some(n);
     }
     if ["AssetTypeId", "assetTypeId"]
         .iter()
-        .any(|k| row.get(*k).is_some_and(|v| v.as_i64() != Some(3)))
+        .any(|k| row.get(*k).is_some_and(|v| v.as_i64() != Some(kind)))
         || ["InfoType", "infoType", "ItemType", "itemType"]
             .iter()
             .any(|k| row.get(*k).is_some_and(|v| v != "Asset"))
     {
-        return Ok(None);
+        return None;
     }
+    Some(AssetIdentity(id))
+}
+
+fn local_audio(lua: &Lua, row: &Json, expected: Option<i64>) -> Result<Option<Table>> {
+    let Some(AssetIdentity(id)) = asset_identity(row, 3, expected) else {
+        return Ok(None);
+    };
     if row.get("asset").is_some() {
         return translate(lua, row, 3);
     }
@@ -287,13 +302,7 @@ fn audio_list(lua: &Lua, ctx: &WorldRef, rows: &Json) -> Result<Option<MultiValu
     let out = lua.create_table()?;
     catalog_queries::visit_catalog(lua, ctx, rows, "audioCatalogPages", |rows| {
         for row in rows {
-            let reference = asset_reference(row).or_else(|| {
-                let fields = row.as_object()?;
-                if fields.len() != 1 {
-                    return None;
-                }
-                store_id(fields.get("id").or_else(|| fields.get("assetId"))?)
-            });
+            let reference = asset_reference(row);
             let item = if let Some(id) = reference {
                 if seen.contains(&id) {
                     continue;
@@ -349,81 +358,77 @@ pub(super) fn metadata(lua: &Lua, ctx: &WorldRef, _: &str, args: MultiValue) -> 
     )
 }
 
+// An explicit negative flag or nonzero price wins over any other alias.
+fn available_free(row: &Json) -> bool {
+    ["IsForSale", "isForSale", "IsFree", "isFree"]
+        .iter()
+        .all(|k| row[*k] != false)
+        && [
+            "IsOffSale",
+            "isOffSale",
+            "IsContentDeleted",
+            "isContentDeleted",
+        ]
+        .iter()
+        .all(|k| row[*k] != true)
+        && ["PriceStatus", "priceStatus"]
+            .iter()
+            .all(|k| row[*k] != "Off Sale")
+        && [
+            "PriceInRobux",
+            "priceInRobux",
+            "Price",
+            "price",
+            "PriceInTickets",
+            "priceInTickets",
+        ]
+        .iter()
+        .filter_map(|k| row.get(*k))
+        .all(|v| v.as_f64() == Some(0.))
+}
+
 fn free_row(
     row: &Json,
     expected: i64,
     reference: Option<i64>,
     legacy: bool,
 ) -> Option<FreeEntry<'_>> {
-    if !row.is_object()
-        || row
-            .get("AssetTypeId")
-            .is_some_and(|v| v.as_i64() != Some(expected))
-        || row.get("InfoType").is_some_and(|v| v != "Asset")
-        || row["IsForSale"] == false
-        || row["IsOffSale"] == true
-        || row["IsContentDeleted"] == true
-        || row["PriceStatus"] == "Off Sale"
-        || row["IsFree"] == false
-    {
+    let AssetIdentity(id) = asset_identity(row, expected, reference)?;
+    if !available_free(row) {
         return None;
     }
-    let mut id = reference;
-    for field in [
-        row.get("Id"),
-        row.get("AssetId"),
-        row.get("TargetId"),
-        row["asset"].get("id"),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        let Some(n) = store_id(field) else {
-            return None;
-        };
-        if id.is_some_and(|v| v != n) {
-            return None;
-        }
-        id = Some(n);
-    }
-    let priced = row.get("PriceInRobux").is_some() || row.get("Price").is_some();
-    for price in [
-        row.get("PriceInRobux"),
-        row.get("Price"),
-        row.get("PriceInTickets"),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        if price.as_f64() != Some(0.) {
-            return None;
-        }
-    }
+    let priced = ["PriceInRobux", "priceInRobux", "Price", "price"]
+        .iter()
+        .any(|k| row.get(*k).is_some());
     if row.get("asset").is_some() {
         return FreeEntry::store(row, expected);
     }
     // Named snapshot entries predate typed store metadata and are already
     // curated. For all other sources require explicit type and zero price.
-    if !legacy && (!priced || id.is_none() || row["AssetTypeId"].as_i64() != Some(expected)) {
+    let field = |name: &str, alias: &str| row.get(name).unwrap_or(&row[alias]);
+    if !legacy
+        && (!priced
+            || id.is_none()
+            || field("AssetTypeId", "assetTypeId").as_i64() != Some(expected))
+    {
         return None;
     }
-    let Some(name) = row
-        .get("Name")
-        .or_else(|| row.get("AssetName"))
-        .and_then(Json::as_str)
-        .filter(|s| !s.is_empty())
-    else {
-        return None;
-    };
+    let asset_name = field("AssetName", "assetName").as_str();
+    let name = field("Name", "name")
+        .as_str()
+        .or(asset_name)
+        .filter(|s| !s.is_empty())?;
+    let creator = field("Creator", "creator");
     Some(FreeEntry {
         id,
         name,
-        include_id: row.get("Id").is_some(),
-        asset_name: row["AssetName"].as_str(),
-        creator: row["CreatorName"]
+        include_id: field("Id", "id").is_number() || field("Id", "id").is_string(),
+        asset_name,
+        creator: field("CreatorName", "creatorName")
             .as_str()
-            .or_else(|| row["Creator"]["Name"].as_str()),
-        version: store_id(&row["AssetVersionId"]),
+            .or_else(|| creator["Name"].as_str())
+            .or_else(|| creator["name"].as_str()),
+        version: store_id(field("AssetVersionId", "assetVersionId")),
     })
 }
 
