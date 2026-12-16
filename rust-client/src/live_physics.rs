@@ -4766,6 +4766,44 @@ mod tests {
     }
 
     #[test]
+    fn streamed_platform_replaces_the_fallback_before_the_next_server_pose() {
+        use prediction_rewind::{Rewind, StepInput};
+        let mut body = snapshot();
+        let platform = LivePhysicsSimulator::from_received(body.clone()).unwrap().surfaces;
+        body.surfaces.clear();
+        body.body.center = [9.5, 0.5, 0.];
+        body.body.grounded = true;
+        let mut sim = LivePhysicsSimulator::from_received(body).unwrap();
+        let mut rewind = Rewind::default();
+        rewind.record_input(1, 100, StepInput { direction: [1., 0., 0.], jump: None });
+        rewind.advance(&mut sim, 100, Some(server_pose(96, [9.5,0.5,0.],0.)), 0.).unwrap();
+        rewind.advance(&mut sim, 104, None, 0.).unwrap();
+        assert!(sim.state.grounded);
+        sim.set_surfaces(platform);
+        rewind.advance(&mut sim, 144, None, 0.).unwrap();
+        assert!(!sim.state.grounded && sim.state.velocity[1] < 0., "{:?}",sim.state);
+    }
+
+    #[test]
+    fn server_ground_pose_on_a_known_ledge_does_not_bridge_the_drop() {
+        use prediction_rewind::{Rewind, StepInput};
+        let mut body = snapshot();
+        body.surfaces.push(Aabb::new([-20., -5., -20.], [20., -4., 20.]).unwrap());
+        body.body.center = [9.5, 0.5, 0.];
+        body.body.grounded = true;
+        let mut sim = LivePhysicsSimulator::from_received(body).unwrap();
+        let mut rewind = Rewind::default();
+        rewind.record_input(1, 100, StepInput { direction: [1., 0., 0.], jump: None });
+        rewind.advance(&mut sim, 100, Some(server_pose(96, [9.5,0.5,0.],0.)), 0.).unwrap();
+        rewind.advance(&mut sim, 108, Some(server_pose(100, [9.5,0.5,0.],0.)), 0.).unwrap();
+        assert!(sim.state.grounded);
+        rewind.advance(&mut sim, 144, None, 0.).unwrap();
+        assert!(!sim.state.grounded && sim.state.velocity[1] < 0., "{:?}",sim.state);
+        rewind.advance(&mut sim, 208, None, 0.).unwrap();
+        assert!(sim.state.grounded && (sim.state.center[1]+3.5).abs()<1e-6, "{:?}",sim.state);
+    }
+
+    #[test]
     fn server_authority_keeps_the_ground_the_server_stood_on() {
         use prediction_rewind::{Rewind, StepInput};
         // No collider under the character at all (a mesh Rove cannot see):

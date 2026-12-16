@@ -110,6 +110,10 @@ pub(super) struct Rewind {
     history: VecDeque<Predicted>,
     /// Ground height and position of the server's last grounded pose.
     floor: Option<(f64, [f64; 2])>,
+    /// A matching local collider supplies its own edges, slopes and holes.
+    /// Keep the server height for settling, but don't extend it into space.
+    mapped_floor: bool,
+    fallback_scene: std::sync::Weak<crate::collision_world::CollisionWorld>,
     /// (step, center, vertical speed) of the last server pose.
     last_server: Option<(u32, [f64; 3], f64)>,
     pub jumping: bool,
@@ -259,7 +263,8 @@ impl Rewind {
     /// Simulate one step with its input; true when it jumped.
     fn simulate(&mut self, simulator: &mut LivePhysicsSimulator, step: u32) -> Result<bool, LivePhysicsError> {
         let input = self.input_at(step);
-        let jumped = simulator.step_once(input.direction, input.jump, self.floor)?;
+        let hint = if self.mapped_floor { None } else { self.floor };
+        let jumped = simulator.step_once(input.direction, input.jump, hint)?;
         self.apply_block(simulator, &input);
         if jumped {
             self.jumping = true;
@@ -346,6 +351,23 @@ impl Rewind {
         }
     }
 
+    fn remember_floor(&mut self, simulator: &mut LivePhysicsSimulator, pose: &ServerPose) {
+        let foot = pose.center[1] - simulator.state.half_size[1];
+        self.floor = Some((foot, [pose.center[0], pose.center[2]]));
+        self.check_floor_geometry(simulator, pose.center, foot);
+    }
+
+    fn check_floor_geometry(&mut self, simulator: &mut LivePhysicsSimulator, center: [f64; 3], foot: f64) {
+        let dims = simulator.dimensions();
+        let params = simulator.motion_params();
+        self.mapped_floor = crate::humanoid_motion::probe_floor(
+            &simulator.surfaces, center, &dims, &params,
+            dims.leg + FLOOR_SNAP, &mut simulator.scratch,
+        ).is_some_and(|hit| (hit.height - foot).abs() < FLOOR_SNAP);
+        self.fallback_scene = if self.mapped_floor { Default::default() }
+            else { std::sync::Arc::downgrade(&simulator.surfaces) };
+    }
+
     /// A pose resting on the server's floor: a settling body bounces by a
     /// few studs/s (seen live after landings), which is not a fall.
     fn on_floor(&self, pose: &ServerPose, half_height: f64) -> bool {
@@ -410,6 +432,7 @@ impl Rewind {
             self.adopt(simulator, &pose, false, rotation);
             self.history.clear();
             self.floor = None;
+            self.mapped_floor = false;
             self.last_server = None;
             self.candidates.clear();
             self.spawn = Some(pose.center);
@@ -436,8 +459,7 @@ impl Rewind {
                 // the round trip): take its state as the present.
                 let grounded = self.server_grounded(server_step, &pose);
                 if grounded {
-                    let foot = pose.center[1] - simulator.state.half_size[1];
-                    self.floor = Some((foot, [pose.center[0], pose.center[2]]));
+                    self.remember_floor(simulator, &pose);
                 }
                 self.last_server = Some((server_step, pose.center, pose.velocity[1]));
                 let rotation = simulator.rotation;
@@ -452,8 +474,7 @@ impl Rewind {
                 // a character): still the server's ground.
                 self.stale_poses += 1;
                 if self.server_grounded(server_step, &pose) {
-                    let foot = pose.center[1] - simulator.state.half_size[1];
-                    self.floor = Some((foot, [pose.center[0], pose.center[2]]));
+                    self.remember_floor(simulator, &pose);
                 }
                 self.last_server = Some((server_step, pose.center, pose.velocity[1]));
             }
@@ -533,8 +554,7 @@ impl Rewind {
             // Settling on the floor: put it on the floor's top.
             Some((top, _)) if settled => pose.center[1] = top + simulator.state.half_size[1],
             _ if grounded => {
-                let foot = pose.center[1] - simulator.state.half_size[1];
-                self.floor = Some((foot, [pose.center[0], pose.center[2]]));
+                self.remember_floor(simulator, &pose);
             }
             _ => {}
         }
@@ -601,8 +621,7 @@ impl Rewind {
             if let Some(pose) = server.as_ref() {
                 self.spawn = Some(pose.center);
                 if pose.velocity[1].abs() < GROUND_SPEED && simulator.state.grounded {
-                    let foot = pose.center[1] - simulator.state.half_size[1];
-                    self.floor = Some((foot, [pose.center[0], pose.center[2]]));
+                    self.remember_floor(simulator, pose);
                 }
                 let rotation = simulator.rotation;
                 self.adopt(simulator, pose, simulator.state.grounded, rotation);
@@ -615,6 +634,12 @@ impl Rewind {
             return Ok(0);
         }
         self.ticks_since_isr = self.ticks_since_isr.saturating_add(1);
+        // Retire a fallback when its geometry streams in. Do not resurrect
+        // a known platform after removal without fresh server evidence.
+        if let Some((top, [x, z])) = self.floor.filter(|_| !self.mapped_floor
+            && self.fallback_scene.as_ptr() != std::sync::Arc::as_ptr(&simulator.surfaces)) {
+            self.check_floor_geometry(simulator, [x, top + simulator.state.half_size[1], z], top);
+        }
         if let Some(pose) = server {
             self.reconcile(simulator, pose)?;
         }
