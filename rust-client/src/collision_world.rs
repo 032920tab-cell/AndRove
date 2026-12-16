@@ -324,6 +324,43 @@ impl Collider {
         (depth > 0.).then_some((contact.0, depth, p[1]))
     }
 
+    // For a horizontal cylinder, the closest point on a vertical segment
+    // is always at the cylinder center's height, clamped to that segment.
+    fn roller_impact(&self, bottom: Vec3, height: f64, dir: Vec3, radius: f64, limit: f64)
+        -> Option<(f64, Vec3, f64)>
+    {
+        let cy = self.center[1];
+        let low = bottom[1];
+        let high = low + height;
+        if dir[1] == 0. {
+            let y = cy.clamp(low, high);
+            return self.sphere_impact([bottom[0], y, bottom[2]], dir, radius, limit)
+                .map(|(t, n)| (t, n, y));
+        }
+        // First try the infinite vertical line. Its projected velocity
+        // is shorter than one, so convert the cast distance back to time.
+        let lateral = [dir[0], 0., dir[2]];
+        let speed = length(lateral);
+        if speed > EPS {
+            let origin = [bottom[0], cy, bottom[2]];
+            if let Some((s, n)) = self.sphere_impact(origin, scale(lateral, 1. / speed), radius, limit * speed) {
+                let t = s / speed;
+                let y = cy - t * dir[1];
+                if (low..=high).contains(&y) { return Some((t, n, y)); }
+            }
+        }
+        // Only the exposed hemisphere of either endpoint can hit first.
+        // The projection can already overlap when the jump starts.
+        for (y, sign) in [(low, 1.), (high, -1.)] {
+            if sign * (y - cy) < 0. && sign * (y + dir[1] * limit - cy) < 0. { continue; }
+            let origin = [bottom[0], y, bottom[2]];
+            if let Some((t, n)) = self.sphere_impact(origin, dir, radius, limit) {
+                if sign * (y + dir[1] * t - cy) >= 0. { return Some((t, n, y)); }
+            }
+        }
+        None
+    }
+
     /// Cast a vertical capsule against a convex primitive. Return travel,
     /// outward normal and the initial height of the contacting axis point.
     pub(crate) fn capsule_impact(&self, bottom: Vec3, height: f64, dir: Vec3, radius: f64, limit: f64)
@@ -337,6 +374,9 @@ impl Collider {
         }
         if height == 0. {
             return self.sphere_impact(bottom, dir, radius, limit).map(|(t, n)| (t, n, bottom[1]));
+        }
+        if self.kind == ShapeKind::Cylinder && self.rotation[3] == 0. && radius > 0. {
+            return self.roller_impact(bottom, height, dir, radius, limit);
         }
         let mut t = 0.;
         for _ in 0..20 {
@@ -1407,6 +1447,74 @@ mod tests {
         assert!(hit.normal[1] > 0.0 && hit.normal[2] < 0.0);
         let hit = wedge.raycast([0.0, 500.4, 50.0], [0.0, 0.0, -1.0], 100.0, &mut s).unwrap();
         assert!((hit.position[2] - 3.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn roller_sweeps_match_segment_distance_along_random_paths() {
+        let c = Collider::new(ShapeKind::Cylinder, [3., 2., -7.],
+            [0.8, -0.36, -0.48, 0., 0.8, -0.6, 0.6, 0.48, 0.64], [6., 2., 4.], false).unwrap();
+        let mut seed = 19u64;
+        let mut random = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (seed >> 32) as f64 / u32::MAX as f64 * 2. - 1.
+        };
+        let mut hits = 0;
+        for _ in 0..2000 {
+            let bottom = std::array::from_fn(|i| c.center[i] + random() * 6.);
+            let dir = normalize([random(), random(), random()]);
+            let gap = |t: f64| {
+                let [x, y, z] = std::array::from_fn(|i| bottom[i] + dir[i] * t - c.center[i]);
+                let axial = ((0.8 * x + 0.6 * z).abs() - 3.).max(0.);
+                let vertical = y.max(-y - 2.).max(0.);
+                let radial = (vertical.hypot(0.8 * z - 0.6 * x) - 1.).max(0.);
+                axial.hypot(radial) - 0.75
+            };
+            if gap(0.) < 1e-5 { continue; }
+            let hit = c.capsule_impact(bottom, 2., dir, 0.75, 10.);
+            if let Some((t, n, y)) = hit {
+                hits += 1;
+                assert!((0.0..=10.0).contains(&t) && gap(t).abs() < 1e-8);
+                assert!(gap(t - 1e-5) > 0. && dot(n, dir) < 0.);
+                let low = bottom[1] + t * dir[1];
+                let nearest = c.center[1].clamp(low, low + 2.);
+                assert!((y + t * dir[1] - nearest).abs() < 1e-8);
+            } else {
+                for step in 1..=100 {
+                    assert!(gap(step as f64 / 10.) >= 0., "{bottom:?} {dir:?}");
+                }
+            }
+        }
+        assert!(hits > 100);
+    }
+
+    #[test]
+    fn horizontal_roller_sweeps_use_the_nearest_point_on_the_body() {
+        for (a, b) in [(1., 0.), (0.8, 0.6)] {
+            let rotation = [a, 0., -b, 0., 1., 0., b, 0., a];
+            let c = Collider::new(ShapeKind::Cylinder, [0.; 3], rotation, [6., 2., 4.], false).unwrap();
+            let cast = |x, y, d: Vec3, limit| c.capsule_impact(c.dir_to_world([x, y, -6.]), 2.,
+                c.dir_to_world(d), 0.75, limit);
+            let across = [0., 0., 1.];
+            assert!(cast(3.75000001, -1., across, 10.).is_none());
+            assert!(cast(3.75, -1., across, 10.).is_none());
+            let (t, n, y) = cast(3.74999999, -1., across, 10.).unwrap();
+            assert!((t - 4.9998775255).abs() < 1e-8 && y.abs() < 1e-9);
+            assert!(dot(n, c.dir_to_world([1., 0., 0.])) > 0.99999);
+            for sign in [-1., 1.] {
+                let d = [0., -0.6 * sign, 0.8];
+                let start = sign * 3.75 - 1.;
+                // The axis spans the roller's center at side impact.
+                let time = 4.25 / 0.8;
+                assert!(cast(0., start, d, time - 0.001).is_none());
+                let (t, n, y) = cast(0., start, d, 10.).unwrap();
+                assert!((t - time).abs() < 1e-9 && (y + t * d[1]).abs() < 1e-9);
+                assert!(length(sub(n, c.dir_to_world([0., 0., -1.]))) < 1e-9);
+                // After passing the center, the trailing endpoint hits instead.
+                let (t, n, y) = cast(0., sign * 1.4 - 1., d, 10.).unwrap();
+                assert!((t - 5.75).abs() < 1e-8 && (y - sign * 2.4).abs() < 1e-8);
+                assert!((n[1] + sign * 0.6).abs() < 1e-8);
+            }
+        }
     }
 
     #[test]
