@@ -174,6 +174,7 @@ fn solve(
         }
     }
     let mut predicted = Vec::with_capacity(members.len());
+    let mut hits = Vec::new();
     while dt > 1e-12 {
         let h = dt.min(1. / 240.);
         old.fill([0.; 3]);
@@ -268,7 +269,7 @@ fn solve(
         }
         let mut remaining = h;
         for _ in 0..32 {
-            use crate::rust_host::frame_phases::local_physics::{owned_pair_hit,owned_pair_impulse};
+            use crate::rust_host::frame_phases::local_physics::{owned_pair_hit,owned_pair_impulse,PairImpulse};
             if remaining<=1e-12 { break; }
             predicted.clear();
             for (index,m) in members.iter_mut().enumerate() {
@@ -281,11 +282,15 @@ fn solve(
                 let m = &members[i];
                 (&m.solved.path[predicted[i].0..],m.size,m.solved.loads.primitive.unwrap_or(1))
             };
-            let hit = pairs.iter().filter_map(|&(i,j,contact)| {
-                let (t,p,n) = owned_pair_hit(sweep(i),sweep(j))?;
-                Some((t,i,j,contact,p,n))
-            }).min_by(|a,b| a.0.total_cmp(&b.0));
-            let elapsed = hit.map_or(remaining,|h| h.0);
+            hits.clear();
+            let mut elapsed = remaining;
+            for &(i,j,contact) in &pairs {
+                if let Some((t,p,n)) = owned_pair_hit(sweep(i),sweep(j)) {
+                    elapsed = elapsed.min(t);
+                    hits.push((t,i,j,contact,p,n,PairImpulse::default()));
+                }
+            }
+            hits.retain(|hit| hit.0 <= elapsed+1e-10);
             for (index,(m,(checkpoint,end))) in members.iter_mut().zip(predicted.drain(..)).enumerate() {
                 *failed = index;
                 let Solved { frame,path,loads } = &mut m.solved;
@@ -301,11 +306,20 @@ fn solve(
                 }
             }
             remaining -= elapsed;
-            let Some((_,i,j,contact,p,n)) = hit else { break };
-            let [a,b] = members.get_disjoint_mut([i,j]).expect("distinct contact endpoints");
-            if !owned_pair_impulse((&mut a.solved.frame,a.mass,a.inverse),
-                (&mut b.solved.frame,b.mass,b.inverse),p,n,contact) && elapsed<=1e-12 {
-                return Err("moving_contact_stalled");
+            if hits.is_empty() { break; }
+            // Freeze all restitution targets before any impulse changes a shared body.
+            for (_,i,j,contact,p,n,state) in &mut hits {
+                *state = PairImpulse::new(&members[*i].solved.frame,&members[*j].solved.frame,*p,*n,contact.1);
+            }
+            for pass in 0..96 {
+                let mut change = 0_f64;
+                for (_,i,j,contact,p,n,state) in &mut hits {
+                    let [a,b] = members.get_disjoint_mut([*i,*j]).expect("distinct contact endpoints");
+                    change = change.max(owned_pair_impulse((&mut a.solved.frame,a.mass,a.inverse),
+                        (&mut b.solved.frame,b.mass,b.inverse),*p,*n,contact.0,state));
+                }
+                if pass==0 && change==0. && elapsed<=1e-12 { return Err("moving_contact_stalled"); }
+                if change<1e-11 { break; }
             }
         }
         if remaining>1e-12 { return Err("moving_contact_budget"); }

@@ -1705,8 +1705,7 @@ mod scene_cache_tests {
         }
     }
 
-    #[test]
-    fn owned_moving_pairs_recast_after_each_impact() {
+    fn moving_ball_line(elasticity:f64, left:f64, right:f64) -> Vec<PartFrame> {
         let parents = HashMap::from([("Part".into(),"BasePart".into())]);
         let mut nodes = vec![json!({"id":"ws","class_name":"Workspace","received_creation_complete":true,
             "properties":{"Gravity":0.}})];
@@ -1714,7 +1713,7 @@ mod scene_cache_tests {
         for (id,_) in parts {
             nodes.push(json!({"id":id,"class_name":"Part","parent":"ws","received_creation_complete":true,
                 "properties":{"Mass":1.,"Shape":0,"Size":{"$vector3":[2,2,2]},"NetworkOwnerV3":9,
-                    "CanCollide":id!="1:4","CustomPhysicalProperties":{"$physical_properties":[1,0,1,1,1]}}}));
+                    "CanCollide":id!="1:4","CustomPhysicalProperties":{"$physical_properties":[1,0,elasticity,1,1]}}}));
         }
         let store = created(json!(nodes));
         let view = store.view();
@@ -1725,10 +1724,28 @@ mod scene_cache_tests {
                 "cframe":{"$cframe":{"position":[x,0,0],"rotation":[1,0,0,0,1,0,0,0,1]}}})]);
         }
         owner.advance(&view,&parents,9,true,0.);
-        owner.simulation.bodies.get_mut("1:1").unwrap().frame.linear[0]=1440.;
+        owner.simulation.bodies.get_mut("1:1").unwrap().frame.linear[0]=left;
+        owner.simulation.bodies.get_mut("1:3").unwrap().frame.linear[0]=right;
         let step = owner.advance(&view,&parents,9,true,1./240.);
         assert_eq!(step.parts.len(),4,"{:?}",owner.simulation.skipped);
-        for (p,(x,v)) in step.parts.iter().zip([(-2.,0.),(2.,0.),(6.,1440.),(-1.,0.)]) {
+        step.parts
+    }
+
+    #[test]
+    fn owned_moving_pairs_symmetric_impacts_preserve_center() {
+        for e in [0.5,0.,1.] {
+            let parts = moving_ball_line(e,960.,-960.);
+            for (p,side) in parts.iter().zip([-1.,0.,1.]) {
+                assert!((p.position[0]-side*(2.+2.*e)).abs()<1e-5
+                    && (p.linear[0]-side*960.*e).abs()<1e-5,"{e} {p:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn owned_moving_pairs_recast_after_each_impact() {
+        let parts = moving_ball_line(1.,1440.,0.);
+        for (p,(x,v)) in parts.iter().zip([(-2.,0.),(2.,0.),(6.,1440.),(-1.,0.)]) {
             assert!((p.position[0]-x).abs()<1e-5 && (p.linear[0]-v).abs()<1e-5,"{p:?}");
         }
     }

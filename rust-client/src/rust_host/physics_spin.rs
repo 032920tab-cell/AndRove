@@ -534,8 +534,25 @@ pub(crate) fn owned_pair_hit(a: PairSweep<'_>, b: PairSweep<'_>)
 }
 
 type PairBody<'a> = (&'a mut crate::owned_part_poses::PartFrame,f64,[f64;3]);
+#[derive(Default)]
+pub(crate) struct PairImpulse {
+    target:f64,
+    normal:f64,
+    tangent:[f64;3],
+}
+
+impl PairImpulse {
+    pub(crate) fn new(a:&crate::owned_part_poses::PartFrame,b:&crate::owned_part_poses::PartFrame,
+        point:[f64;3], n:[f64;3], elasticity:f64) -> Self {
+        let velocity = |p:&crate::owned_part_poses::PartFrame|
+            add3(p.linear,cross3(p.angular,sub3(point,p.position)));
+        let speed = dot3(sub3(velocity(b),velocity(a)),n).max(0.);
+        Self { target:speed*super::contact_restitution(speed,elasticity), ..Default::default() }
+    }
+}
+
 pub(crate) fn owned_pair_impulse(a:PairBody<'_>, b:PairBody<'_>, point:[f64;3], n:[f64;3],
-    (mu,e):(f64,f64)) -> bool {
+    mu:f64, state:&mut PairImpulse) -> f64 {
     let (ra,rb) = (sub3(point,a.0.position),sub3(point,b.0.position));
     let spin = |body:&PairBody<'_>, arm, axis| {
         let rot = &body.0.rotation;
@@ -545,24 +562,38 @@ pub(crate) fn owned_pair_impulse(a:PairBody<'_>, b:PairBody<'_>, point:[f64;3], 
     let inv = a.1.recip()+b.1.recip();
     let relative = |a:&PairBody<'_>,b:&PairBody<'_>| sub3(
         add3(a.0.linear,cross3(a.0.angular,ra)),add3(b.0.linear,cross3(b.0.angular,rb)));
-    let speed = -dot3(relative(&a,&b),n);
-    if speed <= 1e-9 { return false; }
-    let apply = |a:&mut PairBody<'_>,b:&mut PairBody<'_>,axis,target:f64,limit:f64| {
+    let compliance = |a:&PairBody<'_>,b:&PairBody<'_>,axis| {
+        inv+dot3(cross3(ra,axis),spin(a,ra,axis))+dot3(cross3(rb,axis),spin(b,rb,axis))
+    };
+    let apply = |a:&mut PairBody<'_>,b:&mut PairBody<'_>,axis| {
         let (wa,wb) = (spin(a,ra,axis),spin(b,rb,axis));
-        let j = (target/(inv+dot3(cross3(ra,axis),wa)+dot3(cross3(rb,axis),wb))).min(limit);
-        a.0.linear = add3(a.0.linear,scale3(axis,j/a.1));
-        b.0.linear = sub3(b.0.linear,scale3(axis,j/b.1));
-        a.0.angular = add3(a.0.angular,scale3(wa,j));
-        b.0.angular = sub3(b.0.angular,scale3(wb,j));
-        j
+        a.0.linear = add3(a.0.linear,scale3(axis,a.1.recip()));
+        b.0.linear = sub3(b.0.linear,scale3(axis,b.1.recip()));
+        a.0.angular = add3(a.0.angular,wa);
+        b.0.angular = sub3(b.0.angular,wb);
     };
     let (mut a,mut b) = (a,b);
-    let j = apply(&mut a,&mut b,n,speed*(1.+super::contact_restitution(speed,e)),f64::INFINITY);
+    let error = state.target-dot3(relative(&a,&b),n);
+    let k = compliance(&a,&b,n);
+    let delta = (error/k).max(-state.normal);
+    state.normal += delta;
+    apply(&mut a,&mut b,scale3(n,delta));
+    let change = delta.abs()*k;
+    if mu<=0. { return change; }
     let v = relative(&a,&b);
     let slip = sub3(v,scale3(n,dot3(v,n)));
     let s = len3(slip);
-    if mu>0. && s>1e-10 { apply(&mut a,&mut b,scale3(slip,-1./s),s,mu*j); }
-    true
+    let mut drag = state.tangent;
+    if s>1e-10 {
+        drag = sub3(drag,scale3(slip,compliance(&a,&b,scale3(slip,s.recip())).recip()));
+    }
+    let length = len3(drag);
+    let limit = mu*state.normal;
+    if length>limit { drag = scale3(drag,limit/length); }
+    let correction = sub3(drag,state.tangent);
+    state.tangent = drag;
+    apply(&mut a,&mut b,correction);
+    change.max(inv*len3(correction))
 }
 
 pub(crate) fn owned_sensor_separates(
