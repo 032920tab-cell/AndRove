@@ -605,6 +605,9 @@ fn step_interval(frame:&PartFrame, size:[f64;3], dt:f64, gravity:f64, loads:&Loa
                 && corrections.is_empty() && loads.angular.is_none()).then_some(start_time+dt-remaining);
             let elapsed = crate::rust_host::frame_phases::local_physics::owned_box_flight(
                 &mut result, size, accel, angular, moment_time, h, surfaces, loads)?;
+            for drive in &loads.positions {
+                drive.project_cones(&mut result,loads.mass,loads.inverse_moments,None,start_time+dt-remaining+elapsed);
+            }
             if elapsed > 0. { trace(&start, result.position, elapsed); }
             // Sustained edge contact can advance in short, positive
             // intervals. Bound total work separately from zero-time hits.

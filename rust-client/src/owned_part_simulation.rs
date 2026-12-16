@@ -981,7 +981,7 @@ mod scene_cache_tests {
             ("RodConstraint".into(),"Constraint".into())]);
         for reverse in [false,true] {
             let (a,b) = if reverse {("b","a")} else {("a","b")};
-            let store = created(json!([
+            let mut store = created(json!([
                 {"id":"ws","class_name":"Workspace","properties":{}},
                 {"id":"bob","class_name":"Part","parent":"ws","properties":{"Mass":2.}},
                 {"id":"base","class_name":"Part","parent":"ws","properties":{"Anchored":true,
@@ -1001,6 +1001,33 @@ mod scene_cache_tests {
                 assert!((px.hypot(py)-4.).abs()<1e-7,"{out:?}");
                 assert!((px*out.linear[1]-py*out.linear[0]-x*vy).abs()<1e-6,"{out:?}");
                 if vy>0. { assert!(py>3.3 && px>2.1,"{out:?}"); }
+            }
+            // Anchor allows 30 degrees around +X. The bob must face the
+            // anchor within 15 degrees, regardless of endpoint ordering.
+            let (lo,hi) = if reverse {(30.,15.)} else {(15.,30.)};
+            store.apply_delta(&json!({"version":1,"delta":true,"sequence":7,"actions":[
+                {"kind":"set","id":"rod","sequence":7,"fields":{
+                    "LimitsEnabled":true,"LimitAngle0":lo,"LimitAngle1":hi}}
+            ]})).unwrap();
+            let view = store.view();
+            let loads = Scene::build(&view,&parents).loads(&view,"bob",[2.;3]).unwrap();
+            let start = PartFrame { id:1,position:[0.,4.,0.],rotation:rove_client_core::physics::IDENTITY_ROTATION,
+                linear:[0.;3],angular:[0.;3] };
+            let out = dynamics::step_traced(&start,[2.;3],1./240.,0.,&loads,&[],&mut |_,_,_| {}).unwrap();
+            let [x,y,_] = out.position;
+            assert!((x-3_f64.sqrt()*2.).abs()<1e-7 && (y-2.).abs()<1e-7,"{out:?}");
+            let dot = -(x*out.rotation[0]+y*out.rotation[3])/4.;
+            assert!((dot-15_f64.to_radians().cos()).abs()<1e-7,"{out:?}");
+            for sign in [-1.,1.] {
+                let mut edge = out.clone();
+                edge.linear = [-y*sign,x*sign,0.];
+                edge.angular = [0.,0.,sign];
+                let next = dynamics::step_traced(&edge,[2.;3],1./240.,0.,&loads,&[],&mut |_,_,_| {}).unwrap();
+                let [px,py,_] = next.position;
+                assert!((px.hypot(py)-4.).abs()<1e-7);
+                let tangent = px*next.linear[1]-py*next.linear[0];
+                if sign>0. { assert!(tangent.abs()<1e-7,"{next:?}"); }
+                else { assert!(tangent < -15.9,"{next:?}"); }
             }
         }
     }
@@ -1055,7 +1082,8 @@ mod scene_cache_tests {
                 (false,2.,false,1e6,0.),(false,4.,true,0.,0.),(true,4.,true,0.,0.),
                 (false,2.,false,1e6,1.),(true,2.,false,1e6,1.)];
             let ropes = [(false,2.,false,48.,1.),(false,2.,false,1e6,0.),(false,4.,true,0.,0.)];
-            let rods = [(false,3.,false,0.,0.),(false,5.,false,0.,0.),(false,3.,false,0.,1.)];
+            let rods = [(false,3.,false,0.,0.),(false,5.,false,0.,0.),(false,3.,false,0.,1.),
+                (false,4.,true,0.,0.)];
             for (class,(fixed,free,limit,cap,arm)) in springs.into_iter().map(|s|("SpringConstraint",s))
                 .chain(ropes.into_iter().map(|r|("RopeConstraint",r)))
                 .chain(rods.into_iter().map(|r|("RodConstraint",r))) {
@@ -1077,7 +1105,8 @@ mod scene_cache_tests {
                             "WinchEnabled":true,"WinchForce":cap,"WinchTarget":free,
                             "WinchSpeed":3.,"WinchResponsiveness":45.,"Restitution":0.,
                             "Stiffness":120.,"Damping":12.,"FreeLength":free,"MaxForce":cap,
-                            "LimitsEnabled":limit,"MinLength":1.,"MaxLength":3.}}
+                            "LimitsEnabled":limit,"MinLength":1.,"MaxLength":3.,
+                            "LimitAngle0":30.,"LimitAngle1":60.}}
                 ]));
                 let view = store.view();
                 let mut owner = OwnedPartPoses::default();
@@ -1092,6 +1121,11 @@ mod scene_cache_tests {
                 let step = owner.advance(&view,&parents,9,true,h);
                 assert_eq!(step.parts.len(),if fixed {1} else {2},"{}",owner.report());
                 let v = step.parts[0].linear[0];
+                if class=="RodConstraint" && limit {
+                    let expected = if reverse {30_f64} else {60_f64};
+                    assert!((step.parts[1].rotation[0]+expected.to_radians().cos()).abs()<1e-7);
+                    assert_eq!(step.parts[0].rotation,rove_client_core::physics::IDENTITY_ROTATION);
+                }
                 let inv = (if fixed {0.5} else {0.75})*(1.+1.5*arm*arm);
                 let impulse = if class=="RodConstraint" {(4.-free)/(h*inv)}
                 else if limit {1./(h*inv)} else if class=="RopeConstraint" {(3_f64/inv).min(cap*h)} else {

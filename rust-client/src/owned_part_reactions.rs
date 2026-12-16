@@ -593,6 +593,14 @@ fn solve(
             }
         }
         if remaining>1e-12 { return Err("moving_contact_budget"); }
+        for &(row,i,j,_) in &drives {
+            if let Some(scene::Alignment::Position(d)) = &row.alignment {
+                if d.cones.is_none() { continue; }
+                let [a,b] = members.get_disjoint_mut([i,j]).expect("distinct rod ends");
+                d.project_cones(&mut a.solved.frame,a.mass,a.inverse,
+                    Some((&mut b.solved.frame,b.mass,b.inverse)),0.);
+            }
+        }
         dt -= h;
     }
     Ok(())

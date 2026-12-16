@@ -95,20 +95,7 @@ fn cone_pose(
 ) -> bool {
     let (p, r, ..) = eval_endpoint(end, bodies);
     let (q, ..) = eval_endpoint(other, bodies);
-    let dir = normalize3(sub3(q, p));
-    let axis = col0(&r);
-    let cosine = dot3(axis, dir);
-    if cosine >= limit.cos() {
-        return false;
-    }
-    let cross = cross3(axis, dir);
-    let len = len3(cross);
-    let normal = if len > 1e-10 {
-        scale3(cross, 1. / len)
-    } else {
-        col1(&r)
-    };
-    let excess = len.atan2(cosine) - limit;
+    let Some((normal,excess)) = cone_turn(sub3(q,p),&r,limit) else { return false };
     if let Some(i) = end.body() {
         let body = &mut bodies[i];
         let turn = axis_angle_matrix(normal, excess);
@@ -120,6 +107,24 @@ fn cone_pose(
         bodies[i].pos = add3(bodies[i].pos, sub3(target, sub3(q, p)));
     }
     excess > 1e-8
+}
+
+pub(super) fn cone_turn(delta:[f64;3],r:&[f64;9],limit:f64) -> Option<([f64;3],f64)> {
+    let dir = normalize3(delta);
+    let axis = col0(&r);
+    let cosine = dot3(axis, dir);
+    if cosine >= limit.cos() {
+        return None;
+    }
+    let cross = cross3(axis, dir);
+    let len = len3(cross);
+    let normal = if len > 1e-10 {
+        scale3(cross, 1. / len)
+    } else {
+        col1(&r)
+    };
+    let excess = len.atan2(cosine) - limit;
+    Some((normal,excess))
 }
 
 // Both impulses act on the same line of action. Measuring at the opposite

@@ -11,6 +11,7 @@ pub(crate) enum DistanceDrive {
 
 #[derive(Debug)]
 pub(crate) struct OwnedPosition {
+    pub cones: Option<Box<([f64;9],[f64;9],[f64;2])>>,
     pub distance: Option<DistanceDrive>,
     pub offset: [f64;3],
     pub target: [f64;3],
@@ -24,6 +25,67 @@ pub(crate) struct OwnedPosition {
 }
 
 impl OwnedPosition {
+    pub(crate) fn project_cones(&self, a:&mut crate::owned_part_poses::PartFrame, mass:f64,
+        inverse:[f64;3], mut other:Option<(&mut crate::owned_part_poses::PartFrame,f64,[f64;3])>, time:f64) {
+        let Some(&(ra,rb,[la,lb])) = self.cones.as_deref() else { return };
+        let mut p = add3(a.position,mul_mat_vec(&a.rotation,self.offset));
+        let (q,br,w,u) = if let Some((b,_,_)) = &other {
+            (add3(b.position,mul_mat_vec(&b.rotation,self.target)),mul_mat(&b.rotation,&rb),b.angular,b.linear)
+        } else if let Some((center,w)) = self.pivot {
+            let rate = len3(w);
+            let turn = axis_angle_matrix(scale3(w,rate.recip()),rate*time);
+            let r = mul_mat_vec(&turn,sub3(self.target,center));
+            (add3(add3(center,scale3(self.support,time)),r),mul_mat(&turn,&rb),w,add3(self.support,cross3(w,r)))
+        } else { (add3(self.target,scale3(self.support,time)),rb,[0.;3],self.support) };
+        if len3(sub3(q,p))<1e-10 { return; }
+        // Fixed ends pivot the entire rod. Free ends turn about their socket.
+        let orient = |body:&mut crate::owned_part_poses::PartFrame, point, axis, angle| {
+            let turn = axis_angle_matrix(axis,angle);
+            body.position = add3(point,mul_mat_vec(&turn,sub3(body.position,point)));
+            body.rotation = orthonormalize(mul_mat(&turn,&body.rotation));
+        };
+        if let Some((axis,angle)) = rod::cone_turn(sub3(p,q),&br,lb) {
+            if let Some((b,_,_)) = &mut other { orient(b,q,axis,angle); }
+            else {
+                let next = add3(q,mul_mat_vec(&axis_angle_matrix(axis,-angle),sub3(p,q)));
+                a.position = add3(a.position,sub3(next,p));
+                p = next;
+            }
+        }
+        if let Some((axis,angle)) = rod::cone_turn(sub3(q,p),&mul_mat(&a.rotation,&ra),la) {
+            orient(a,p,axis,angle);
+        }
+        for second in [false,true] {
+            let at = if second {p} else {q};
+            let va = add3(a.linear,cross3(a.angular,sub3(at,a.position)));
+            let vb = other.as_ref().map_or_else(||add3(u,cross3(w,sub3(at,q))),
+                |(b,_,_)|add3(b.linear,cross3(b.angular,sub3(at,b.position))));
+            let (axis,speed) = if second {
+                let basis = other.as_ref().map_or(br,|(b,_,_)|mul_mat(&b.rotation,&rb));
+                let (axis,v) = rod::cone_rate(sub3(p,q),&basis,sub3(va,vb),lb);
+                (scale3(axis,-1.),v)
+            } else {
+                rod::cone_rate(sub3(q,p),&mul_mat(&a.rotation,&ra),sub3(vb,va),la)
+            };
+            if speed<=1e-10 { continue; }
+            let response = |body:&crate::owned_part_poses::PartFrame,m:f64,inv:[f64;3]| {
+                let r = sub3(at,body.position);
+                let t = mul_mat_vec(&transpose_mat(&body.rotation),cross3(r,axis));
+                let spin = mul_mat_vec(&body.rotation,std::array::from_fn(|i|t[i]*inv[i]));
+                (1./m+dot3(axis,cross3(spin,r)),spin)
+            };
+            let (ia,sa) = response(a,mass,inverse);
+            let (ib,sb) = other.as_ref().map_or((0.,[0.;3]),|(b,m,inv)|response(b,*m,*inv));
+            let impulse = speed/(ia+ib);
+            a.linear = add3(a.linear,scale3(axis,impulse/mass));
+            a.angular = add3(a.angular,scale3(sa,impulse));
+            if let Some((b,m,_)) = &mut other {
+                b.linear = sub3(b.linear,scale3(axis,impulse/ *m));
+                b.angular = sub3(b.angular,scale3(sb,impulse));
+            }
+        }
+    }
+
     pub(crate) fn reach(&self, p: [f64;3], dt: f64) -> f64 {
         let spin_speed = self.pivot.map_or(0., |(center,spin)|
             len3(cross3(spin,sub3(self.target,center))));
