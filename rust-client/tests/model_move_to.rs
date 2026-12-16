@@ -230,6 +230,48 @@ fn placement_uses_slopes_of_wedges_and_corner_wedges() {
 }
 
 #[test]
+fn horizontal_cylinder_rim_clearance_in_either_order() {
+    run(r#"
+        local root=part(nil,CFrame.new(-20,0,0))
+        m.PrimaryPart=root
+        local obstacle=part(workspace,CFrame.new())
+        for _,reverse in {false,true} do
+            local ball,cylinder=if reverse then root else obstacle,if reverse then obstacle else root
+            ball.Shape=Enum.PartType.Ball
+            ball.Size=Vector3.new(10,10,10)
+            cylinder.Shape=Enum.PartType.Cylinder
+            cylinder.Size=Vector3.new(4,6,6)
+            m:MoveTo(Vector3.new(5,0,7))
+            same(root.CFrame,CFrame.new(5,0,7))
+            m:MoveTo(Vector3.new(5,0,6))
+            same(root.CFrame,CFrame.new(5,math.sqrt(13),6))
+            m:MoveTo(root.Position)
+            same(root.CFrame,CFrame.new(5,math.sqrt(13),6))
+        end
+    "#);
+}
+
+#[test]
+fn upright_cylinder_distinguishes_side_tangency_from_cap_overlap() {
+    run(r#"
+        local root=part(nil,CFrame.new(-20,0,0),Vector3.new(4,4,4))
+        root.Shape=Enum.PartType.Ball
+        m.PrimaryPart=root
+        local obstacle=part(workspace,CFrame.Angles(0,0,math.pi/2),Vector3.new(10,6,6))
+        obstacle.Shape=Enum.PartType.Cylinder
+        m:MoveTo(Vector3.new(3,0,4))
+        same(root.CFrame,CFrame.new(3,0,4))
+        m:MoveTo(Vector3.new(0,0,4))
+        same(root.CFrame,CFrame.new(0,5+math.sqrt(3),4))
+        m:MoveTo(Vector3.new(0,0,1))
+        same(root.CFrame,CFrame.new(0,7,1))
+        obstacle.CFrame=CFrame.Angles(0,math.pi/4,0)
+        m:MoveTo(Vector3.new(2,0,2))
+        same(root.CFrame,CFrame.new(2,math.sqrt(17),2))
+    "#);
+}
+
+#[test]
 fn cylinder_placement_uses_the_curved_side() {
     run(r#"
         local root=part(nil,CFrame.new(-20,0,0));m.PrimaryPart=root

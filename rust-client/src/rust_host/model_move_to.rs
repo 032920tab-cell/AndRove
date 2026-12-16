@@ -237,10 +237,44 @@ fn sphere_box_heights(a: &BoxPose, b: &BoxPose) -> Option<(f64, f64)> {
     (high > y).then_some((low - y, high - y))
 }
 
+// The sphere center must stay one radius from the finite cylinder. For
+// vertical and horizontal axes, either the radial or axial gap is constant
+// throughout the lift, including at the circular rim.
+fn sphere_cylinder_heights(a: &BoxPose, b: &BoxPose) -> Option<(f64, f64)> {
+    let (ball, cylinder) = if a.shape == 0 { (a, b) } else { (b, a) };
+    let radius = ball.half.into_iter().fold(f64::INFINITY, f64::min);
+    let half = cylinder.half[0];
+    let side = cylinder.half[1].min(cylinder.half[2]);
+    let [x, y, z] = a.frame.relative_to(b.frame.p).p;
+    let r = cylinder.frame.r;
+    let span = if r[3].abs() > 0.5 {
+        let gap = (x.hypot(z) - side).max(0.);
+        if gap >= radius { return None; }
+        half + ((radius - gap) * (radius + gap)).sqrt()
+    } else {
+        let norm = r[0].hypot(r[6]);
+        let gap = ((x * r[0] + z * r[6]).abs() / norm - half).max(0.);
+        if gap >= radius { return None; }
+        let reach = side + ((radius - gap) * (radius + gap)).sqrt();
+        let across = (x * r[6] - z * r[0]).abs() / norm;
+        if across >= reach { return None; }
+        ((reach - across) * (reach + across)).sqrt()
+    };
+    (span > y).then_some((-span - y, span - y))
+}
+
 // Intersect all 15 separating-axis constraints to get the open interval of
 // upward translations that would intersect two oriented part bounds. Touching
 // faces are allowed, so a model on a floor does not move on every call.
 fn blocked_heights(a: &BoxPose, b: &BoxPose) -> Option<(f64, f64)> {
+    if matches!((a.shape, b.shape), (0, 2) | (2, 0)) {
+        let r = if a.shape == 2 { a.frame.r } else { b.frame.r };
+        // CFrame.Angles rounds the quarter turn to single precision.
+        let epsilon = f32::EPSILON as f64;
+        if r[3].abs() <= epsilon || r[0].hypot(r[6]) <= epsilon {
+            return sphere_cylinder_heights(a, b);
+        }
+    }
     if matches!((a.shape, b.shape), (0, 1) | (1, 0)) {
         return sphere_box_heights(a, b);
     }
