@@ -467,6 +467,24 @@ fn sample_into(lua: &Lua, ctx: &world::WorldRef, listeners: &BTreeSet<&str>,
         });
         let direct = listeners.iter().copied().take_while(|_| candidates.is_none())
             .chain(candidates.iter().flatten().copied()).map(|id| (std::borrow::Cow::Borrowed(id),false));
+        // Sort a compact index, not the parts: the character prefix and
+        // watched indices must remain stable. Expand by the largest mover
+        // radius on this axis so wide or rotated bodies cannot be skipped.
+        let spatial = (parts.len() >= 64 && listeners.len() >= 16).then(|| {
+            let axis = (0..3).max_by(|&a,&b| (max[a]-min[a]).total_cmp(&(max[b]-min[b]))).unwrap();
+            let mut radius = 0.0_f64;
+            let mut rows: Vec<_> = parts.iter().enumerate().map(|(index,(id,b,_))| {
+                radius = radius.max(b.extents[axis]);
+                (b.center[axis],index,listeners.contains(id.as_ref()))
+            }).collect();
+            rows.sort_unstable_by(|a,b| a.0.total_cmp(&b.0));
+            (axis,radius+CONTACT_MARGIN,rows)
+        });
+        // Watched bodies have already passed the live, workspace and
+        // touch checks. Reuse their poses when they are direct listeners.
+        let known = (watched.len() >= 16).then(|| watched.iter()
+            .map(|&(i,_)| (parts[i].0.clone(),i))
+            .collect::<joint_graph::FastMap<_,_>>());
         for (candidate, passive) in direct.chain(nearby) {
             let listener = candidate.as_ref();
             if ctx.borrow().nodes.class_name(listener) == Some("Terrain") {
@@ -480,21 +498,37 @@ fn sample_into(lua: &Lua, ctx: &world::WorldRef, listeners: &BTreeSet<&str>,
                 }
                 continue;
             }
-            if !ctx.borrow().nodes.is_live(listener)
-                || (!passive && !can_touch(ctx, listener))
-                || !in_workspace(ctx, listener, &workspace)
-            {
-                continue;
-            }
-            let Some(shape) = Box3::of(ctx, listener) else { continue };
+            let (shape,own_limb) = if let Some(&i) = known.as_ref().and_then(|m| m.get(listener)) {
+                (parts[i].1,i < character_count)
+            } else {
+                if !ctx.borrow().nodes.is_live(listener)
+                    || (!passive && !can_touch(ctx, listener))
+                    || !in_workspace(ctx, listener, &workspace)
+                {
+                    continue;
+                }
+                let Some(shape) = Box3::of(ctx, listener) else { continue };
+                (shape,parts[..character_count].iter().any(|(id,_,_)| id.as_ref() == listener))
+            };
             if !shape.bounds_overlap(min, max) {
                 continue;
             }
             let mut detail = None;
-            let own_limb = parts[..character_count].iter().any(|(id,_,_)| id.as_ref() == listener);
-            let count = if passive { watched.len() } else { parts.len() };
+            let range = spatial.as_ref().filter(|_| !passive || watched.len() >= 16)
+                .map(|(axis,radius,rows)| {
+                    let center = shape.center[*axis];
+                    let reach = shape.extents[*axis] + radius;
+                    let first = rows.partition_point(|r| r.0 < center-reach);
+                    let last = rows.partition_point(|r| r.0 <= center+reach);
+                    &rows[first..last]
+                });
+            let count = range.map_or(if passive { watched.len() } else { parts.len() }, |rows| rows.len());
             for i in 0..count {
-                let index = if passive { watched[i].0 } else { i };
+                let index = if let Some(rows) = range {
+                    let (_,index,listening) = rows[i];
+                    if passive && !listening { continue; }
+                    index
+                } else if passive { watched[i].0 } else { i };
                 let (id, part_shape, cached) = &mut parts[index];
                 let part = &*id;
                 if part.as_ref() == listener || (own_limb && index < character_count) {

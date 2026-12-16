@@ -298,6 +298,33 @@ fn owned_movers_are_unique_and_scoped_to_their_world() {
 }
 
 #[test]
+fn scattered_mover_listeners_find_passive_scenery_and_each_other() {
+    let mut extra: Vec<_> = (0..512).map(|i| {
+        let mut p = part(&format!("moving{i}"),&format!("Moving{i}"),"ws",false,
+            [1.;3],[0.,80.,(i*137%512) as f64*3.]);
+        p["server_owned"] = json!(true);
+        p
+    }).collect();
+    extra.push(part("deck","Deck","ws",true,[4.,1.,4.],[0.,79.,0.]));
+    let (lua,ctx,_) = setup_with(false,extra);
+    let ids: Vec<_> = (0..512).map(|i| format!("moving{i}")).collect();
+    for id in &ids { note_owned_mover(&lua,&ctx,id); }
+    let listeners = ids.iter().map(String::as_str).collect();
+    let active = || sample(&lua,&ctx,&listeners).unwrap();
+    let expected = BTreeSet::from([("deck".into(),"moving0".into())]);
+    assert_eq!(active(),expected);
+    let start = Instant::now();
+    for _ in 0..10 { assert_eq!(active(),expected); }
+    eprintln!("10 samples with 512 scattered listeners: {:?}",start.elapsed());
+    lua.load("workspace.Moving511.Position=workspace.Moving0.Position").exec().unwrap();
+    let pairs = active();
+    assert_eq!(pairs.len(),3);
+    assert!(pairs.contains(&("moving0".into(),"moving511".into())));
+    lua.load("workspace.Deck.Size=Vector3.new(4,1,3200)").exec().unwrap();
+    assert_eq!(active().len(),513);
+}
+
+#[test]
 fn polling_one_sensor_tracks_movers_entering_and_leaving_cached_bounds() {
     let extra = (0..512).map(|i| {
         let mut p = part(&format!("moving{i}"),&format!("Moving{i}"),"ws",false,
