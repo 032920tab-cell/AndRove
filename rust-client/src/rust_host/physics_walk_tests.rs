@@ -2248,6 +2248,39 @@ fn moving_thin_rail_hits_between_torso_samples_at_the_actual_contact_height() {
 }
 
 #[test]
+fn simultaneous_side_hits_share_the_preimpact_walker_velocity() {
+    for ratio in [1, 2] {
+        run_after(&format!(r#"
+            workspace.Gravity=0
+            root.CFrame=CFrame.new(0,53,0)
+            local a=block(-3,53,0,.2,1,4)
+            local b=block(3,53,0,.2,1,4*{ratio})
+            a.Anchored=false
+            b.Anchored=false
+            a.AssemblyLinearVelocity=v(150,0,0)
+            b.AssemblyLinearVelocity=v(-150,0,0)
+            h:Move(Vector3.zero,false)
+            expected=150*(a.AssemblyMass-b.AssemblyMass)/(root.AssemblyMass+a.AssemblyMass+b.AssemblyMass)
+            root:BindToCollisionSummaries(function(rows)
+                for _,hit in rows do
+                    if hit.Part1==a then left=left or hit end
+                    if hit.Part1==b then right=right or hit end
+                end
+            end)
+            steps(1)
+            final=root.Position.X
+            speeds={{root.AssemblyLinearVelocity.X,a.AssemblyLinearVelocity.X,b.AssemblyLinearVelocity.X}}
+        "#),r#"
+            for _,speed in speeds do assert(math.abs(speed-expected)<.001,tostring(speed)) end
+            assert(math.abs(final-expected*.35/150)<.001,tostring(final))
+            assert(left and right,"missing paired report")
+            assert(math.abs(left.Time-right.Time)<1e-6,tostring(left.Time).." "..tostring(right.Time))
+            assert(left.RelativeVelocity.X==150 and right.RelativeVelocity.X==-150)
+        "#);
+    }
+}
+
+#[test]
 fn opposite_panels_hit_a_single_walker_on_successive_flights() {
     run_after(r#"
         workspace.Gravity=0

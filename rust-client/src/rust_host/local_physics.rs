@@ -5513,7 +5513,7 @@ fn solve_dynamic_collisions(
                 walkers.push(contact_blocks::WalkerCandidate {
                     since: 0., origin: rider.step_start,
                     rank, path: spin::walker_bounds(rider, blocks.shapes.bounds(r, rider)),
-                    dirty: true, next: None,
+                    dirty: true, next: None, simultaneous: None,
                 });
             }
         }
@@ -5522,6 +5522,7 @@ fn solve_dynamic_collisions(
             for row in walkers.iter_mut().filter(|row| row.dirty) {
                 row.dirty = false;
                 row.next = None;
+                row.simultaneous = None;
                 let r = order[row.rank];
                 let saved = assemblies[r].step_start;
                 assemblies[r].step_start = row.origin;
@@ -5536,9 +5537,12 @@ fn solve_dynamic_collisions(
                         continue;
                     }
                     let Some(hit) = blocks.shapes.body_hit_since(rider, deck, d, no_collide, row.since) else { continue };
-                    if hit.time >= elapsed && hit.time < 1.
-                        && row.next.is_none_or(|(_, old)| hit.time < old.time) {
+                    if hit.time < elapsed || hit.time >= 1. { continue; }
+                    if row.next.is_some_and(|(_, old)| (old.time - hit.time).abs() <= 1e-8) {
+                        row.simultaneous = Some((deck_rank, hit));
+                    } else if row.next.is_none_or(|(_, old)| hit.time < old.time) {
                         row.next = Some((deck_rank, hit));
+                        row.simultaneous = None;
                     }
                 }
                 assemblies[r].step_start = saved;
@@ -5548,13 +5552,33 @@ fn solve_dynamic_collisions(
                 .min_by(|a, b| a.2.time.total_cmp(&b.2.time)) else { break };
             let rank = row.rank;
             let (r, d) = (order[rank], order[deck_rank]);
-            let [rider, object] = assemblies.get_disjoint_mut([r,d]).unwrap();
             elapsed = hit.time;
-            let saved = rider.step_start;
-            rider.step_start = row.origin;
-            let before = rider.pos;
+            let saved = assemblies[r].step_start;
+            assemblies[r].step_start = row.origin;
+            let before = assemblies[r].pos;
+            let paired = row.simultaneous.and_then(|(rank2, second)| {
+                let d2 = order[rank2];
+                let [rider, a, b] = assemblies.get_disjoint_mut([r,d,d2]).unwrap();
+                let impulses = hit.coupled_side_impulses(second, rider, a, b, ctx)?;
+                let velocity = rider.lin_vel;
+                second.resolve(rider, b, r, substep_contacts, limits.map(|(c,f)| (ctx,c,f)),
+                    blocks.summaries.as_deref_mut(), blocks.substep, Some(impulses[1]));
+                let delta = (sub3(rider.pos, before), sub3(rider.lin_vel, velocity));
+                rider.pos = before;
+                rider.lin_vel = velocity;
+                blocks.shapes.refresh(d2, b);
+                let path = spin::walker_bounds(b, blocks.shapes.bounds(d2, b));
+                blocks.include_path(rank2, path);
+                resolved_walkers.push((d2,r));
+                Some((impulses[0], delta, rank2, path))
+            });
+            let [rider, object] = assemblies.get_disjoint_mut([r,d]).unwrap();
             hit.resolve(rider, object, r, substep_contacts, limits.map(|(c,f)| (ctx,c,f)),
-                blocks.summaries.as_deref_mut(), blocks.substep);
+                blocks.summaries.as_deref_mut(), blocks.substep, paired.map(|x| x.0));
+            if let Some((_, (dp, dv), _, _)) = paired {
+                rider.pos = add3(rider.pos, dp);
+                rider.lin_vel = add3(rider.lin_vel, dv);
+            }
             rider.step_start = saved;
             // Express the outgoing segment in whole-step coordinates so
             // summaries and rotating casts keep their original time base.
@@ -5570,8 +5594,10 @@ fn solve_dynamic_collisions(
             blocks.include_path(deck_rank, changed);
             for row in &mut walkers {
                 if row.rank == rank { row.path = moved; }
-                row.dirty = row.rank == rank || row.next.is_some_and(|(old, _)| old == deck_rank)
-                    || row.path.overlaps(&changed, 0.);
+                let affected = |id, path: Aabb3| row.next.is_some_and(|(old, _)| old == id)
+                    || row.simultaneous.is_some_and(|(old, _)| old == id) || row.path.overlaps(&path, 0.);
+                row.dirty = row.rank == rank || affected(deck_rank, changed)
+                    || paired.is_some_and(|(_, _, id, path)| affected(id, path));
             }
             resolved_walkers.push((d,r));
         }
@@ -5646,10 +5672,10 @@ fn solve_dynamic_collisions(
                 let room = limits.map(|(cols,filter)| (ctx,cols,filter));
                 let frame = blocks.summaries.as_deref_mut();
                 if r == i {
-                    hit.resolve(a,b,r,substep_contacts,room,frame,blocks.substep);
+                    hit.resolve(a,b,r,substep_contacts,room,frame,blocks.substep,None);
                     blocks.shapes.refresh(j, b);
                 } else {
-                    hit.resolve(b,a,r,substep_contacts,room,frame,blocks.substep);
+                    hit.resolve(b,a,r,substep_contacts,room,frame,blocks.substep,None);
                     blocks.shapes.refresh(i, a);
                 }
                 blocks.moved(ra, i, a);

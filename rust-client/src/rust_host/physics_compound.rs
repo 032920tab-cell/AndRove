@@ -65,12 +65,42 @@ pub(super) struct BodyHit {
 }
 
 impl BodyHit {
+    // Two simultaneous side contacts share the walker's translation.
+    // Solve their 2x2 effective mass matrix before either changes velocity.
+    pub(super) fn coupled_side_impulses(
+        self, other: Self, rider: &SimulatedAssembly,
+        a: &mut SimulatedAssembly, b: &mut SimulatedAssembly, ctx: &world::WorldRef,
+    ) -> Option<[f64; 2]> {
+        let (_, radius) = physics_walk::head_sphere(rider);
+        let row = |hit: Self, body: &mut SimulatedAssembly| {
+            if hit.normal[1].abs() > 1e-6 || hit.rotating.is_some() || body.ang_vel != [0.; 3] {
+                return None;
+            }
+            let closing = dot3(sub3(body.lin_vel, rider.lin_vel), hit.normal);
+            if closing <= 0. { return None; }
+            let point = sub3([rider.pos[0],hit.sphere_y,rider.pos[2]], scale3(hit.normal, radius));
+            let travel = sub3(sub3(rider.pos, rider.step_start), sub3(body.pos, body.step_start));
+            let arm = sub3(sub3(point, body.center()), scale3(travel, 1. - hit.time));
+            let torque = cross3(arm, hit.normal);
+            if dot3(torque, torque) > 1e-16 { body.ensure_inertia(ctx); }
+            Some((closing, 1. / rider.mass + 1. / body.mass + dot3(torque, body.spin(torque)).max(0.)))
+        };
+        let (va, aa) = row(self, a)?;
+        let (vb, bb) = row(other, b)?;
+        let ab = dot3(self.normal, other.normal) / rider.mass;
+        let det = aa * bb - ab * ab;
+        if det <= 0. { return None; }
+        let impulses = [(va * bb - vb * ab) / det, (vb * aa - va * ab) / det];
+        impulses.iter().all(|j| j.is_finite() && *j > 0.).then_some(impulses)
+    }
+
     pub(super) fn resolve(
         self, rider: &mut SimulatedAssembly, object: &mut SimulatedAssembly,
         rider_index: usize, contacts: &mut BTreeSet<(String, String)>,
         limits: Option<(&world::WorldRef, Colliders<'_>, &CollisionFilter)>,
         frame: Option<&mut summaries::Frame>,
         substep: f64,
+        coupled: Option<f64>,
     ) {
         let Self { normal, depth, member, time, sphere_y, rotating } = self;
         let (id, touch) = object.contact_id(member);
@@ -119,7 +149,10 @@ impl BodyHit {
             && speed < 0. && effective > inverse {
             (substep * (1. - time)).min(depth / -speed)
         } else { 0. };
-        let separation = if split {
+        let impulse = coupled.unwrap_or(-speed / effective);
+        let separation = if coupled.is_some() {
+            impulse * substep * (1. - time)
+        } else if split {
             -speed * remaining / effective
         } else {
             (depth + speed * remaining) / inverse - speed * remaining / effective
@@ -135,9 +168,9 @@ impl BodyHit {
         rider.pos = add3(rider.pos, sub3(scale3(response, separation), scale3(normal, blocked)));
         object.pos = add3(object.pos, sub3(scale3(push, separation), scale3(normal, blocked)));
         if speed < 0. {
-            object.ang_vel = add3(object.ang_vel, scale3(spin, speed / effective));
-            rider.lin_vel = add3(rider.lin_vel, scale3(response, -speed / effective));
-            object.lin_vel = add3(object.lin_vel, scale3(push, -speed / effective));
+            object.ang_vel = sub3(object.ang_vel, scale3(spin, impulse));
+            rider.lin_vel = add3(rider.lin_vel, scale3(response, impulse));
+            object.lin_vel = add3(object.lin_vel, scale3(push, impulse));
             if remaining > 0. {
                 let start = substep - remaining;
                 let endpoint = object.pos;
