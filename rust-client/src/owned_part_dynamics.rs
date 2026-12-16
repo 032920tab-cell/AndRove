@@ -189,6 +189,7 @@ pub(crate) fn step(
     let world = |v: [f64; 3]| if tilted {
         std::array::from_fn(|i| (0..3).map(|j| basis[3*i+j] * v[j]).sum())
     } else { v };
+    let originals = surfaces;
     let transformed;
     let surfaces = if tilted {
         let inverse = crate::character_contacts::inverse(&([0.;3], basis));
@@ -316,6 +317,20 @@ pub(crate) fn step(
             let error = plane - dot(result.position, n);
             for i in 0..3 {
                 result.position[i] += n[i] * error;
+            }
+            result.linear = velocity;
+            let original_index = if resting.is_empty() {
+                hit.surface_index
+            } else {
+                (0..originals.len()).filter(|i| !resting.contains(i)).nth(hit.surface_index)
+                    .ok_or("invalid_collision_geometry")?
+            };
+            if crate::rust_host::frame_phases::local_physics::owned_box_impact(
+                &mut result, size, originals[original_index].bounds, n,
+            ) {
+                let remaining = total + (left - elapsed);
+                if remaining <= 1e-12 { break; }
+                return step(&result, size, remaining, gravity, servo, originals);
             }
             result.linear = outward(velocity, &[n]);
             let fresh = !normals.iter().any(|old| dot(*old, n) > 1. - 1e-8);
@@ -482,14 +497,46 @@ mod tests {
         };
         let size = [4.,1.,1.];
         let floor = wall([0.,-1.,0.],[10.,1.,10.]);
-        let landed = step(&frame, size, 0.2, 10., None, &[floor]).unwrap();
+        let hit_time = (5. - 2.5*c) / 30.;
+        let landed = step(&frame, size, hit_time + 1e-9, 0., None, std::slice::from_ref(&floor)).unwrap();
         assert!((landed.position[1] - 2.5*c).abs() < 1e-7, "{landed:?}");
-        assert!(landed.linear.iter().all(|v| v.abs() < 1e-7));
-        assert_eq!(landed.rotation, frame.rotation);
+        assert!(landed.angular[2] < -1., "{landed:?}");
+        assert!((landed.linear[1] - landed.angular[2]*1.5*c).abs() < 1e-5, "{landed:?}");
+        let tipped = step(&frame, size, 0.2, 10., None, &[floor]).unwrap();
+        let extent = 2.*tipped.rotation[3].abs() + 0.5*(tipped.rotation[4].abs()+tipped.rotation[5].abs());
+        assert!(tipped.position[1] >= extent - 0.05, "{tipped:?}");
+        assert!(tipped.rotation[3].abs() < c, "{tipped:?}");
         let post = wall([1.4,3.6,0.],[0.1,0.1,0.1]);
         let clear = step(&frame, size, 0.01, 0., None, &[post]).unwrap();
         assert!((clear.position[1]-4.7).abs() < 1e-7);
         assert_eq!(clear.linear, frame.linear);
+    }
+
+    #[test]
+    fn stationary_spin_is_broken_only_by_an_offset_impact() {
+        let frame = PartFrame {
+            id: 1, position: [0.;3], linear: [20.,0.,0.], angular: [0.;3],
+            rotation: rove_client_core::physics::IDENTITY_ROTATION,
+        };
+        let hit = |y, dt| {
+            let post = OrientedSurface {
+                node_id: "post".into(),
+                bounds: OrientedBox::new([2.,y,0.], [0.5,0.5,1.], frame.rotation).unwrap(),
+            };
+            step(&frame, [2.,4.,2.], dt, 0., None, &[post]).unwrap()
+        };
+        let centered = hit(0.25, 0.05);
+        assert_eq!(centered.angular, [0.;3]);
+        assert_eq!(centered.linear, [0.;3]);
+        for sign in [-1.,1.] {
+            let result = hit(sign*1.5, 0.025 + 1e-9);
+            // Nearest edge is one stud from center. Izz/m = 5/3;
+            // normal impulse/m = 20/(1+3/5) = 12.5.
+            assert!((result.angular[2] - sign*7.5).abs() < 1e-6, "{result:?}");
+            assert!((result.linear[0] - 7.5).abs() < 1e-6, "{result:?}");
+            let later = hit(sign*1.5, 0.05);
+            assert!(later.rotation[3]*sign > 0.18, "{later:?}");
+        }
     }
 
     #[test]

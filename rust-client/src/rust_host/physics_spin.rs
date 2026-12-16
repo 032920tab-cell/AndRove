@@ -567,6 +567,61 @@ impl Flight {
     }
 }
 
+/// For a translating box the entire contact patch closes at the same
+/// speed. Choose the pressure point minimizing angular response: the
+/// center projection if supported, otherwise the closest edge in the
+/// inverse-inertia metric. This avoids artificial spin on partial floors.
+pub(crate) fn owned_box_impact(
+    frame: &mut crate::owned_part_poses::PartFrame,
+    size: [f64; 3],
+    fixed: rove_client_core::physics::OrientedBox,
+    n: [f64; 3],
+) -> bool {
+    let speed = -dot3(frame.linear, n);
+    if speed <= 1e-9 { return false; }
+    let part = Solid { position: frame.position, rotation: frame.rotation, size, shape: 1 };
+    let obstacle = Solid { position: fixed.center, rotation: fixed.rotation,
+        size: scale3(fixed.half_size, 2.), shape: 1 };
+    let inverse = transpose_mat(&frame.rotation);
+    let moments: [f64; 3] = std::array::from_fn(|i|
+        (size[(i+1)%3].powi(2) + size[(i+2)%3].powi(2)) / 12.);
+    let torque = |r| mul_mat_vec(&inverse, cross3(r, n));
+    let response = |t: [f64;3]| std::array::from_fn(|i| t[i] / moments[i]);
+    let mut first = None;
+    let mut prev = [0.;3];
+    let mut best = f64::INFINITY;
+    let mut selected = [0.;3];
+    let mut edge = |a, b| {
+        let start = torque(a);
+        let delta = torque(sub3(b, a));
+        let slope = response(delta);
+        let denom = dot3(delta, slope);
+        let u = if denom > 0. { (-dot3(start, slope) / denom).clamp(0.,1.) } else { 0. };
+        let t = add3(start, scale3(delta, u));
+        let cost = dot3(t, response(t));
+        if cost < best { best = cost; selected = t; }
+    };
+    poly::face_points(frame.position, n, &part, &obstacle, |p| {
+        if first.is_some() { edge(prev, p); } else { first = Some(p); }
+        prev = p;
+    });
+    if let Some(p) = first {
+        let foot = add3(frame.position, scale3(n, dot3(p, n)));
+        let local = mul_mat_vec(&transpose_mat(&fixed.rotation), sub3(foot, fixed.center));
+        if (0..3).all(|i| local[i].abs() <= fixed.half_size[i] + 1e-7) { return false; }
+        edge(prev, p);
+    } else {
+        let Some((face, _)) = round::member_contact(&part, &obstacle, frame.linear) else { return false };
+        selected = torque(sub3(face.point, frame.position));
+        best = dot3(selected, response(selected));
+    }
+    if best <= 1e-16 { return false; }
+    let impulse = speed / (1. + best);
+    frame.linear = add3(frame.linear, scale3(n, impulse));
+    frame.angular = scale3(mul_mat_vec(&frame.rotation, response(selected)), impulse);
+    true
+}
+
 /// Advance an isolated box up to its first static contact. Unit mass is
 /// sufficient: the inverse mass cancels from the normal impulse.
 pub(crate) fn owned_box_flight(
@@ -618,7 +673,24 @@ pub(crate) fn owned_box_flight(
             part: obstacle(b),
             center: b.center, offset: 0., tumble: None, linear: [0.;3], angular: [0.;3],
         };
-        let hit = cast(body, fixed, elapsed, true).or_else(|_| {
+        let hit = cast(body, fixed, elapsed, true).and_then(|hit| {
+            // The cast uses midpoint velocity. Gravity can make that
+            // velocity close at t=0 even when the actual contact is
+            // tangent and the rotating corner is about to lift away.
+            // Resolve those contacts on the arc, not repeatedly at t=0.
+            if let Some((time, face)) = hit {
+                if time <= 1e-12 && dot3(acceleration, face.normal) < 0. {
+                    let n = face.normal;
+                    let closing = |r| dot3(add3(frame.linear, cross3(frame.angular, r)), n);
+                    let mut speed = closing(sub3(face.point, frame.position));
+                    poly::face_points(frame.position, n, &part, &fixed.part, |r| {
+                        speed = speed.min(closing(r));
+                    });
+                    if speed >= -1e-9 { return Err(()); }
+                }
+            }
+            Ok(hit)
+        }).or_else(|_| {
             // After an inelastic impact normal speed is zero. Conservative
             // advancement can stall at that tangent. Check the remaining
             // arc in fractions of the narrower feature, including the end.
