@@ -895,8 +895,31 @@ impl CollisionWorld {
     /// Nearest hit along a ray (unit `dir`).
     pub(crate) fn raycast(&self, origin: Vec3, dir: Vec3, max: f64, scratch: &mut Vec<u32>) -> Option<RayHit> {
         let end = [origin[0] + dir[0] * max, origin[1] + dir[1] * max, origin[2] + dir[2] * max];
-        let lo = std::array::from_fn(|i| origin[i].min(end[i]));
-        let hi = std::array::from_fn(|i| origin[i].max(end[i]));
+        // A diagonal's bounding rectangle grows quadratically. Walk small
+        // boxes in ray order, but always cast from the original origin:
+        // starting inside a part must not create a hit at a segment edge.
+        if self.cell_items.len() >= 512 && self.large.len() <= self.colliders.len() / 64 {
+            let span = (end[0] - origin[0]).abs().min((end[2] - origin[2]).abs());
+            let steps = (span / (8. * CELL)).ceil() as usize;
+            if (3..=256).contains(&steps) && steps <= self.colliders.len() / 32 {
+                let mut from = origin;
+                for step in 1..steps {
+                    let limit = max * (step as f64 / steps as f64);
+                    let to = std::array::from_fn(|i| origin[i] + dir[i] * limit);
+                    if let Some(hit) = self.ray_segment(origin, dir, limit, from, to, scratch) {
+                        return Some(hit);
+                    }
+                    from = to;
+                }
+                return self.ray_segment(origin, dir, max, from, end, scratch);
+            }
+        }
+        self.ray_segment(origin, dir, max, origin, end, scratch)
+    }
+
+    fn ray_segment(&self, origin: Vec3, dir: Vec3, max: f64, from: Vec3, end: Vec3, scratch: &mut Vec<u32>) -> Option<RayHit> {
+        let lo = std::array::from_fn(|i| from[i].min(end[i]));
+        let hi = std::array::from_fn(|i| from[i].max(end[i]));
         self.query(lo, hi, scratch);
         let mut best: Option<RayHit> = None;
         for &i in scratch.iter() {
@@ -1262,6 +1285,51 @@ mod tests {
         assert!(out.is_empty());
         world.query([-96., -1., -32.], [96., 1., 32.], &mut out);
         assert_eq!(out, [48, 49, 50, 51, 148, 149, 150, 151]);
+    }
+
+    #[test]
+    fn segmented_rays_preserve_inside_exclusion_and_boundary_ties() {
+        let block = |pos, size| Collider::new(ShapeKind::Block, pos, I, size, false).unwrap();
+        let mut parts = vec![
+            block([0.; 3], [600., 8., 600.]),
+            block([129., 0., 129.], [2.; 3]),
+            block([129., 0., 129.], [2.; 3]),
+        ];
+        parts.resize(1024, block([0., 50., 0.], [1.; 3]));
+        let world = CollisionWorld::new(parts);
+        let mut scratch = Vec::new();
+        let dir = normalize([1., 0., 1.]);
+        let hit = world.raycast([0.; 3], dir, 512. / dir[0], &mut scratch).unwrap();
+        assert_eq!(hit.collider, 1);
+        assert!((hit.position[0] - 128.).abs() < 1e-9);
+        assert!(world.raycast([0.; 3], dir, 127. / dir[0], &mut scratch).is_none());
+    }
+
+    #[test]
+    fn long_diagonal_rays_bound_scratch_and_match_exhaustive_hits() {
+        let mut parts = Vec::new();
+        for x in -64..64 {
+            for z in -64..64 {
+                parts.push(Collider::new(ShapeKind::Block,
+                    [x as f64 * CELL + 8., 0., z as f64 * CELL + 8.], I, [4.; 3], false).unwrap());
+            }
+        }
+        let world = CollisionWorld::new(parts);
+        let mut scratch = Vec::new();
+        for (origin, direction) in [
+            ([-1024., 0., -1024.], [1., 0., 1.]),
+            ([1024., 0., 1024.], [-1., 0., -1.]),
+            ([-1024., 0., -1016.], [1., 0., 1.]),
+            ([-1024., 45., 1024.], [1., -0.03, -1.]),
+        ] {
+            let dir = normalize(direction);
+            let expected = world.colliders.iter().enumerate().filter_map(|(i, c)| {
+                c.raycast(origin, dir, 3000.).map(|(t, _)| (t, i as u32))
+            }).min_by(|a,b| a.0.total_cmp(&b.0));
+            let hit = world.raycast(origin, dir, 3000., &mut scratch);
+            assert_eq!(hit.map(|h| (h.distance, h.collider)), expected);
+            assert!(scratch.capacity() <= 512, "scratch capacity {}", scratch.capacity());
+        }
     }
 
     #[test]
