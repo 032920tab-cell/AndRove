@@ -190,6 +190,9 @@ struct SyncLog {
     id: u64,
     /// Position of `ids[0]`.
     start: u64,
+    // Earliest cursor still valid for physics. May precede start when
+    // only cosmetic entries have been discarded since that cursor.
+    physics_start: u64,
     ids: LoggedIds,
     // Only a pose setter can promise that shape and assembly rank did not
     // change. One bit per entry, not a new field on every world instance.
@@ -248,6 +251,16 @@ impl SyncLog {
         }
         if self.ids.len() >= SYNC_LOG_LIMIT {
             let dropped = SYNC_LOG_LIMIT / 2;
+            // Find the newest discarded nonvisual edit, one word at a time.
+            // Missing visual words consist entirely of ordinary writes.
+            for word in (0..dropped / 64).rev() {
+                let physical = !self.visual.get(word).copied().unwrap_or(0);
+                if physical != 0 {
+                    let end = (word + 1) * 64 - physical.leading_zeros() as usize;
+                    self.physics_start = self.start + end as u64;
+                    break;
+                }
+            }
             self.ids.discard_prefix(dropped);
             self.poses.drain(..dropped / 64);
             self.visual.drain(..self.visual.len().min(dropped / 64));
@@ -263,6 +276,7 @@ impl SyncLog {
     /// A change the log cannot name: every earlier position becomes unreadable.
     fn reset(&mut self) {
         self.start = self.end() + 1;
+        self.physics_start = self.start;
         self.terrain.clear();
         self.visual.clear();
         self.ids = LoggedIds::default();
@@ -633,6 +647,7 @@ impl NodeMap {
         let log = slot.get_or_insert_with(|| SyncLog {
             id: NEXT_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             start: 0,
+            physics_start: 0,
             ids: LoggedIds::default(),
             poses: Vec::new(),
             visual: Vec::new(),
@@ -651,7 +666,7 @@ impl NodeMap {
     pub(crate) fn physics_changes_since(
         &self, cursor: SyncCursor, mut visit: impl FnMut(&str, Option<[[i32; 3]; 2]>),
     ) -> bool {
-        self.visit_changes(cursor, |log, start| {
+        self.visit_physics_changes(cursor, |log, start| {
             let mut regions = log.terrain.iter().skip_while(|(pos, _)| *pos < cursor.1).peekable();
             log.visit_physics(start, |i| {
                 let bounds = regions.next_if(|(pos, _)| *pos == log.start + i as u64);
@@ -662,7 +677,7 @@ impl NodeMap {
     pub(crate) fn physics_changes_with_pose_since(
         &self, cursor: SyncCursor, mut visit: impl FnMut(&str, bool),
     ) -> bool {
-        self.visit_changes(cursor, |log, start| {
+        self.visit_physics_changes(cursor, |log, start| {
             log.visit_physics(start, |i| {
                 visit(log.ids.get(i), log.poses[i / 64] & (1 << (i % 64)) != 0);
             });
@@ -695,6 +710,16 @@ impl NodeMap {
             }
         })
     }
+    fn visit_physics_changes(&self, cursor: SyncCursor, visit: impl FnOnce(&SyncLog, usize)) -> bool {
+        let slot = self.sync_log.borrow();
+        let Some(log) = slot.as_ref() else { return false };
+        if log.id != cursor.0 || cursor.1 < log.physics_start || cursor.1 > log.end() {
+            return false;
+        }
+        visit(log, cursor.1.saturating_sub(log.start) as usize);
+        true
+    }
+
     fn visit_changes(&self, cursor: SyncCursor, visit: impl FnOnce(&SyncLog, usize)) -> bool {
         let slot = self.sync_log.borrow();
         let Some(log) = slot.as_ref() else { return false };
@@ -2494,6 +2519,30 @@ mod tests {
         assert_ne!(restored, updated);
         map.remove("lake");
         assert_ne!(map.terrain_epoch(), restored);
+    }
+
+    #[test]
+    fn physics_history_survives_visual_overflow_without_hiding_lost_edits() {
+        let mut map = NodeMap::default();
+        let stale = map.sync_cursor();
+        map.note_terrain_region("old", [[2; 3]; 2]);
+        let current = map.sync_cursor();
+        for i in 0..SYNC_LOG_LIMIT * 2 {
+            map.note_visual_write(if i % 2 == 0 { "red" } else { "blue" });
+        }
+        assert!(!map.changes_since(current, |_| panic!("actor history was lost")));
+        assert!(!map.physics_changes_since(stale, |_, _| panic!("lost terrain edit")));
+        assert!(map.physics_changes_since(current, |_, _| panic!("visual wake")));
+        map.note_terrain_region("new", [[3; 3]; 2]);
+        map.record_write("box", true);
+        let mut edits = Vec::new();
+        assert!(map.physics_changes_since(current, |id, bounds| edits.push((id.to_owned(), bounds))));
+        assert_eq!(edits, [("new".into(), Some([[3; 3]; 2])), ("box".into(), None)]);
+        let mut poses = Vec::new();
+        assert!(map.physics_changes_with_pose_since(current, |_, pose| poses.push(pose)));
+        assert_eq!(poses, [false, true]);
+        map.bump_epoch_all();
+        assert!(!map.physics_changes_since(current, |_, _| panic!("bulk reset")));
     }
 
     #[test]

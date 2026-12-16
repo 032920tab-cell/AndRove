@@ -12729,6 +12729,13 @@ mod tests {
         };
         receive(1, json!({"Transparency":0.5,"CastShadow":false}));
         lua.load("assert(workspace.Baseplate.Transparency==0.5)").exec().unwrap();
+        // More than a full sync log between physics samples, with no
+        // physical changes. Keep revisions visible to ordinary readers.
+        for revision in 1..=40_000 {
+            world::set_engine_property(&ctx, "floor", "Transparency",
+                json!((revision % 2) as f64), Some(revision)).unwrap();
+            ctx.borrow().nodes.sync_cursor();
+        }
         world::set_engine_property(&ctx, "floor", "Reflectance", json!(0.25), Some(1)).unwrap();
         pump_frames(&lua, &ctx, &sched, 3, 1./60.);
         lua.load("assert(workspace.Baseplate.Reflectance==0.25)").exec().unwrap();
