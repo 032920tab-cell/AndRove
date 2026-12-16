@@ -218,22 +218,28 @@ fn stack_drag(members:&[Member], pairs:&[(usize,usize,(f64,f64))], predicted:&[(
         if count[i]!=0 || load[i]<=0. || !supported[i] { continue; }
         let loads = &m.solved.loads;
         pressure[i] = load[i]/(dt*m.mass);
-        if loads.contacts.len()!=1 || !loads.belts.is_empty() { continue; }
+        if loads.contacts.len()!=1 { continue; }
         let mu = loads.contacts[0].0;
         if mu<=0. { continue; }
         let start = &m.solved.frame;
+        // Sample translation and rotation at the bottom face, not the
+        // mass center: a horizontal roller's speed depends on that arm.
+        let half_height = (0..3).map(|k| start.rotation[3+k].abs()*m.size[k]*0.5).sum::<f64>();
+        let mut foot = start.position;
+        foot[1] -= half_height;
+        let surface = loads.belt(0,foot,[0.,1.,0.]);
         let mut undo = [0.;3];
         for k in [0,2] {
             undo[k] = start.linear[k]+dt*loads.acceleration[k]-predicted[i].1.linear[k];
         }
         drag[i] = undo;
-        floors.push((i,mu*(m.gravity+pressure[i])*dt,undo,[0.;3]));
+        floors.push((i,mu*(m.gravity+pressure[i])*dt,undo,surface,[0.;3]));
     }
     for _ in 0..64 {
         let mut largest = 0_f64;
-        for &mut (i,limit,_,ref mut impulse) in &mut floors {
+        for &mut (i,limit,_,surface,ref mut impulse) in &mut floors {
             let mut next = *impulse;
-            for k in [0,2] { next[k] -= predicted[i].1.linear[k]+drag[i][k]; }
+            for k in [0,2] { next[k] += surface[k]-predicted[i].1.linear[k]-drag[i][k]; }
             let length = next[0].hypot(next[2]);
             if length>limit { next = next.map(|x| x*limit/length); }
             for k in [0,2] {
@@ -263,7 +269,7 @@ fn stack_drag(members:&[Member], pairs:&[(usize,usize,(f64,f64))], predicted:&[(
         if largest<1e-10 { break; }
     }
     // The scene integrator applies the actual floor force on replay.
-    for (i,_,undo,impulse) in floors {
+    for (i,_,undo,_,impulse) in floors {
         for k in [0,2] { drag[i][k] -= undo[k]+impulse[k]; }
     }
     for d in drag { for x in d { *x /= dt; } }
