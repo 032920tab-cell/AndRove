@@ -656,6 +656,37 @@ fn tool_lifecycle_signals_local_mouse_cas_and_grip_basis_sync() {
 }
 
 #[test]
+fn accessory_weld_follows_deep_attachment_chains_on_both_sides() {
+    let (lua, _world) = runtime();
+    lua.load(r#"
+        local char = game:GetService("Players").LocalPlayer.Character
+        local head = Instance.new("Part", char)
+        head.Name = "Head"
+        head.CFrame = CFrame.new(4,5,6)
+        local hat = Instance.new("Accessory")
+        local handle = Instance.new("Part", hat)
+        handle.Name = "Handle"
+        local function socket(parent, prefix, delta)
+            for i = 1, 270 do
+                parent = Instance.new("Attachment", parent)
+                parent.Name = prefix..i
+                parent.Position = delta
+            end
+            parent.Name = "CrownPin"
+            return parent
+        end
+        local target = socket(head, "head", Vector3.yAxis/128)
+        local pin = socket(handle, "hat", Vector3.xAxis/128)
+        char.Humanoid:AddAccessory(hat)
+        local weld = assert(handle:FindFirstChild("AccessoryWeld"), "deep weld missing")
+        assert(weld.Part0 == handle and weld.Part1 == head)
+        assert(weld.C0.Position == Vector3.xAxis*(270/128))
+        assert(weld.C1.Position == Vector3.yAxis*(270/128))
+        assert((pin.WorldPosition-target.WorldPosition).Magnitude < 1e-4)
+    "#).exec().unwrap();
+}
+
+#[test]
 fn accessory_weld_resolves_nested_bone_and_handle_offsets() {
     let (lua, _world) = runtime();
     lua.load(r#"
