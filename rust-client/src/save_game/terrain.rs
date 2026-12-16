@@ -1113,6 +1113,48 @@ mod tests {
     }
 
     #[test]
+    fn received_water_half_cylinders_match_disk_and_axial_sections() {
+        use crate::rust_host::geometry::terrain_voxels::water::received;
+        let mut lake=Liquid::default();
+        lake.insert_tile([0,0,0],Layer::Uniform([0,255]));
+        let pi=std::f64::consts::PI;
+        for (rotation,depth,slope) in [
+            (rove_client_core::physics::IDENTITY_ROTATION,16./(3.*pi),0.5/pi),
+            ([0.,-1.,0.,1.,0.,0.,0.,0.,1.],5.,0.05),
+            ([0.,0.,1.,0.,1.,0.,-1.,0.,0.],16./(3.*pi),0.5/pi),
+        ] {
+            let wet=received(&lake,2,[16.,32.,16.],&rotation,[20.,8.,8.]);
+            assert!((wet.fraction-0.5).abs()<1e-9,"{wet:?}");
+            assert!((wet.center[1]-(32.-depth)).abs()<1e-9,"{wet:?}");
+            assert!((wet.gradient-slope).abs()<1e-9,"{wet:?}");
+        }
+    }
+
+    #[test]
+    fn received_water_round_bodies_keep_displacement_when_spinning() {
+        use crate::rust_host::geometry::terrain_voxels::water::received;
+        let mut lake=Liquid::default();
+        // Many separate partial layers force bounded sampling. A shoreline
+        // through the body makes differences in the sampling grid visible.
+        for x in 0..8 {for y in 0..8 {for z in 0..5 {
+            lake.insert_tile([x,y,z],Layer::Uniform([0,128]));
+        }}}
+        let identity=rove_client_core::physics::IDENTITY_ROTATION;
+        let spin=[1.,0.,0.,0.,0.8,-0.6,0.,0.6,0.8];
+        for shape in [0,2] {
+            let sample=|rot|received(&lake,shape,[128.;3],rot,[192.;3]);
+            let before=sample(&identity);
+            let after=sample(&spin);
+            assert!(before.fraction>0.1 && before.fraction<0.5,"{before:?}");
+            assert!((before.fraction-after.fraction).abs()<1e-7,"{shape}: {before:?} {after:?}");
+            assert!((before.gradient-after.gradient).abs()<1e-7,"{shape}: {before:?} {after:?}");
+            for (a,b) in before.center.into_iter().zip(after.center) {
+                assert!((a-b).abs()<1e-5,"{shape}: {before:?} {after:?}");
+            }
+        }
+    }
+
+    #[test]
     fn received_water_narrow_channels_displace_aligned_boxes() {
         use crate::rust_host::geometry::terrain_voxels::water::received;
         let mut lake=Liquid::default();

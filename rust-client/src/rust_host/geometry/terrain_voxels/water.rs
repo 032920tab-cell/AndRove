@@ -199,7 +199,13 @@ pub(crate) fn received_with_budget(grid:&crate::save_game::terrain::Liquid, shap
     if shape==2 { half[1]=half[1].min(half[2]); half[2]=half[1]; }
     let axes=axes_rot(rotation);
     let body=box_cut::Bounds {shape,center,axes,half};
-    let ext:[f64;3]=std::array::from_fn(|i| (0..3).map(|k|axes[k][i].abs()*half[k]).sum());
+    // The fallback grid must not rotate or grow with a sphere's spin
+    // or a cylinder's roll. Project the disk perpendicular to its axis.
+    let ext:[f64;3]=match shape {
+        0=>half,
+        2=>axes[0].map(|v|half[0]*v.abs()+half[1]*(1.-v*v).max(0.).sqrt()),
+        _=>std::array::from_fn(|i| (0..3).map(|k|axes[k][i].abs()*half[k]).sum()),
+    };
     let Some((lo,hi))=aabb_cell_bounds(sub3(center,ext),add3(center,ext)) else { return Immersion::default() };
     let mut ball=sphere::Cut::default();
     let mut drum=CylinderCut::default();
@@ -209,11 +215,18 @@ pub(crate) fn received_with_budget(grid:&crate::save_game::terrain::Liquid, shap
     let aligned=shape==1 && axes.iter().all(|axis|
         axis.iter().filter(|&&v|v.abs()>1e-12).count()==1);
     let budget=if aligned {aligned_budget} else {512};
-    let mut add=|a,b| {
+    // A cylinder aligned with a world axis has a constant disk section.
+    // Use the same analytic cut as terrain brushes, even while rolling.
+    let disk=if shape==2 {
+        axes[0].iter().position(|v|v.abs()==1.).map(|axis|(axis,scale3(ext,2.)))
+    } else {None};
+    let add=|ball:&mut sphere::Cut,drum:&mut CylinderCut,poly:&mut box_cut::Cut,a,b| {
         match shape {
             0=>ball.add(center,half[0],a,b,1.),
             1 if aligned=>poly.add_aligned(center,ext,a,b),
-            2=>tilted::add(&mut drum,body,a,b,1.),
+            2=>if let Some((axis,span))=disk {
+                drum.add(axis,center,span,a,b,1.);
+            } else {tilted::add(drum,body,a,b,1.)},
             _=>poly.add(body,a,b,1.),
         }
     };
@@ -222,7 +235,7 @@ pub(crate) fn received_with_budget(grid:&crate::save_game::terrain::Liquid, shap
         let mut b=end.map(|v|(f64::from(v)+1.)*CELL_SIZE);
         a[1]+=f64::from(base)*CELL_SIZE/255.;
         b[1]-=f64::from(255-top)*CELL_SIZE/255.;
-        add(a,b);
+        add(&mut ball,&mut drum,&mut poly,a,b);
     });
     if !exact {
         // Replace, never append to, the incomplete integral. Keep exact
@@ -269,12 +282,7 @@ pub(crate) fn received_with_budget(grid:&crate::save_game::terrain::Liquid, shap
                 let mid=moment/depth;
                 let a=[x,mid-depth*0.5,z];
                 let b=[x+span[0],mid+depth*0.5,z+span[2]];
-                match shape {
-                    0=>ball.add(center,half[0],a,b,1.),
-                    1 if aligned=>poly.add_aligned(center,ext,a,b),
-                    2=>tilted::add(&mut drum,body,a,b,1.),
-                    _=>poly.add(body,a,b,1.),
-                }
+                add(&mut ball,&mut drum,&mut poly,a,b);
             }
         }}
     }
