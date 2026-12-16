@@ -2579,6 +2579,39 @@ mod scene_cache_tests {
     }
 
     #[test]
+    fn character_touch_tracks_parent_models_without_unrelated_rebuilds() {
+        let mut store = created(json!([
+            {"id":"ws","class_name":"Workspace","received_creation_complete":true,"properties":{}},
+            {"id":"outer","class_name":"Model","parent":"ws","properties":{}},
+            {"id":"inner","class_name":"Folder","parent":"outer","properties":{}},
+            {"id":"1:2","class_name":"Part","parent":"inner","received_creation_complete":true,
+                "properties":{"Anchored":true,"CanTouch":true}},
+            {"id":"1:4","class_name":"TouchTransmitter","parent":"1:2","properties":{}},
+            {"id":"preview","class_name":"WorldModel","parent":"ws","properties":{}},
+            {"id":"unrelated","class_name":"Model","parent":"ws","properties":{}}
+        ]));
+        let parents = HashMap::from([("Part".into(),"BasePart".into())]);
+        let mut index = scene::ListenerIndex::default();
+        assert_eq!(index.listeners(&store.view(),&parents,0.).len(),1);
+        for (seq,id,fields,count,builds) in [
+            (8,"unrelated",json!({"Parent":null}),1,1),
+            (9,"outer",json!({"Name":"renamed"}),1,1),
+            (10,"outer",json!({"Parent":{"$ref":"preview"}}),0,2),
+            (11,"outer",json!({"Parent":{"$ref":"ws"}}),1,3),
+            (12,"inner",json!({"Parent":null}),0,4),
+            (13,"outer",json!({"Parent":null}),0,4),
+            (14,"inner",json!({"Parent":{"$ref":"outer"}}),0,5),
+            (15,"outer",json!({"Parent":{"$ref":"ws"}}),1,6),
+        ] {
+            let rows = vec![json!({"kind":"set","sequence":seq,"id":id,"fields":fields})];
+            store.apply_delta(&json!({"version":1,"delta":true,"sequence":seq,"actions":rows})).unwrap();
+            index.observe(&rows);
+            assert_eq!(index.listeners(&store.view(),&parents,seq as f64/100.).len(),count,"{seq}");
+            assert_eq!((index.scans,index.builds),(1,builds),"{seq}");
+        }
+    }
+
+    #[test]
     fn character_touch_tracks_detached_transmitters_and_disabled_seats() {
         let mut store = created(json!([
             {"id":"1:1","class_name":"Workspace","received_creation_complete":true,"properties":{}},

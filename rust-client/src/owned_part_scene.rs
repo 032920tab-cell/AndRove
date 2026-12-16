@@ -534,6 +534,9 @@ pub(crate) struct ListenerIndex {
     changed: bool,
     items: Vec<Item>,
     listener_ids: HashSet<Arc<str>>,
+    /// Shared model/folder paths, including detached subtrees that can
+    /// return to a Workspace without any update to the listener itself.
+    ancestors: HashSet<Arc<str>>,
     built_at: Option<f64>,
     pub scans: u64,
     pub builds: u64,
@@ -559,11 +562,15 @@ impl ListenerIndex {
                 Some("remove" | "destroy") => {
                     if let Some(id) = action["id"].as_str() {
                         self.changed |=
-                            self.transmitters.contains(id) || self.listener_ids.contains(id);
+                            self.transmitters.contains(id) || self.listener_ids.contains(id)
+                            || self.ancestors.contains(id);
                     }
                 }
                 _ => {
                     let Some(id) = action["id"].as_str() else { continue };
+                    if action["fields"].get("Parent").is_some() && self.ancestors.contains(id) {
+                        self.changed = true;
+                    }
                     if !(self.transmitters.contains(id) || self.listener_ids.contains(id)) {
                         continue;
                     }
@@ -581,8 +588,8 @@ impl ListenerIndex {
     }
 
     /// The current listeners. Rebuilt when one was created, changed or
-    /// removed, and at least every INDEX_REFRESH_SECONDS (an ancestor moved
-    /// out of the Workspace sends no row for the listener itself).
+    /// removed, or its parent chain changed. Keep the periodic refresh
+    /// for changes without a corresponding lifecycle action.
     pub fn listeners(
         &mut self,
         view: &WorldView,
@@ -606,6 +613,7 @@ impl ListenerIndex {
             dirty = true;
         }
         for id in std::mem::take(&mut self.created) {
+            dirty |= self.ancestors.contains(id.as_str()) || self.listener_ids.contains(id.as_str());
             if let Some(n) = view.read_only_node(&id) {
                 if n.class_name() == "TouchTransmitter" {
                     self.transmitters.insert(n.shared_id());
@@ -624,6 +632,18 @@ impl ListenerIndex {
             self.listener_ids.extend(self.transmitters.iter().filter_map(|t| view.parent(t))
                 .map(|parent| shared_node_id(view,parent)).chain(self.seats.iter().cloned()));
             self.listener_ids.shrink_to(self.listener_ids.len()*2);
+            self.ancestors.clear();
+            for id in &self.listener_ids {
+                let mut cursor = view.parent(id);
+                // Each ancestor has one parent. Once another listener has
+                // covered this chain, the rest is already indexed.
+                while let Some(parent) = cursor {
+                    if !self.ancestors.insert(shared_node_id(view,parent)) { break; }
+                    if matches!(view.class_name(parent),Some("Workspace"|"WorldModel")) { break; }
+                    cursor = view.parent(parent);
+                }
+            }
+            self.ancestors.shrink_to(self.ancestors.len()*2);
             self.items = self
                 .listener_ids
                 .iter()
