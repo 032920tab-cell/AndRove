@@ -4610,6 +4610,9 @@ fn filtered_drive_support_selection_follows_a_weld_chain() {
             workspace:StepPhysics(1/60,{p,part})
             near(d:GetDebugAppliedForce(1),v(-24,0,0),"welded support")
             near(tip.Position,v(14,50,0),"pinned tip")
+            workspace:StepPhysics(1/60,{part})
+            near(d:GetDebugAppliedForce(1),Vector3.zero,"welded receiver only")
+            near(d:GetDebugAppliedForce(0),v(24,0,0),"driver not stepped")
         end
         workspace:StepPhysics(1/60,{p})
         near(d:GetDebugAppliedForce(1),Vector3.zero,"excluded chain")
@@ -4652,6 +4655,46 @@ fn anchored_drive_support_reports_load_only_when_included() {
             near(spin:GetDebugAppliedTorque(1),v(12*sign,0,0),mode.." torque")
             near(q.Position,v(10,50,0),"support")
             near(q.AssemblyAngularVelocity,Vector3.zero,"support spin")
+        end
+    "#);
+}
+
+#[test]
+fn stepping_only_the_drive_receiver_retires_its_previous_reaction() {
+    run(r#"
+        local q,b=body(10)
+        local other=body(30)
+        local d=linear()
+        d.Attachment1=b
+        d.RelativeTo=Enum.ActuatorRelativeTo.Attachment1
+        d.VectorVelocity=v(20,0,0)
+        d.ForceLimitsEnabled=true
+        d.MaxForce=24
+        d.ReactionForceEnabled=true
+        local spin=Instance.new("AngularVelocity",p)
+        spin.Attachment0,spin.Attachment1=a,b
+        spin.RelativeTo=Enum.ActuatorRelativeTo.Attachment1
+        spin.AngularVelocity=v(10,0,0)
+        spin.MaxTorque=12
+        spin.ReactionTorqueEnabled=true
+        for _,anchored in {false,true} do
+            q.Anchored=anchored
+            step()
+            workspace:StepPhysics(1/60,{other})
+            near(d:GetDebugAppliedForce(1),v(-24,0,0),"untouched force")
+            near(spin:GetDebugAppliedTorque(1),v(-12,0,0),"untouched torque")
+            local speed=q.AssemblyLinearVelocity
+            workspace:StepPhysics(1/60,{q})
+            near(q.AssemblyLinearVelocity,speed,"no new impulse")
+            near(d:GetDebugAppliedForce(1),Vector3.zero,"stale receiver force")
+            near(spin:GetDebugAppliedTorque(1),Vector3.zero,"stale receiver torque")
+            near(d:GetDebugAppliedForce(0),v(24,0,0),"unselected driver")
+            near(spin:GetDebugAppliedTorque(0),v(12,0,0),"unselected motor")
+            step()
+            d.Attachment1=Instance.new("Attachment",other)
+            workspace:StepPhysics(1/60,{q})
+            d.Attachment1=b
+            near(d:GetDebugAppliedForce(1),Vector3.zero,"rewired receiver")
         end
     "#);
 }

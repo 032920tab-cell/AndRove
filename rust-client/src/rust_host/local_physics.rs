@@ -4159,6 +4159,27 @@ fn run_simulation(
         });
     }
 
+    // Filtered steps select whole rigid assemblies. Expand fixed
+    // components lazily, once for both mechanical joints and drives.
+    let mut selected_pins = None;
+    let mut support_selected = |part: &str| {
+        let Some(filter) = filter_parts.filter(|f| !f.contains(part) && !visited_members.contains(part)) else { return true };
+        if !graph.incident.contains_key(part) { return false; }
+        let included = selected_pins.get_or_insert_with(|| {
+            let mut seen = HashSet::default();
+            let mut pins = HashSet::<&str, foldhash::fast::RandomState>::default();
+            for id in filter {
+                if !root_set.contains_key(id.as_str()) || scene.moving_part(root_set,id).is_some() {
+                    continue;
+                }
+                if let Ok(others) = graph.connected_ids(id,&mut seen) {
+                    pins.extend(others);
+                }
+            }
+            pins
+        });
+        included.contains(part)
+    };
     if !state_rc.borrow().loads.is_empty() || !state_rc.borrow().positions.is_empty() {
         let w = ctx.borrow();
         let mut state = state_rc.borrow_mut();
@@ -4166,8 +4187,7 @@ fn run_simulation(
         for (id, class) in &scan.controls {
             if *class == "BodyPosition" {
                 if let Some(record) = state.positions.get_mut(id.as_ref()) {
-                    if filter_parts.is_none_or(|filter| w.nodes.live_parent_str(id).is_some_and(|part|
-                        filter.contains(part.as_ref()) || visited_members.contains(part.as_ref())))
+                    if filter_parts.is_none() || w.nodes.live_parent_str(id).is_some_and(|part| support_selected(&part))
                     {
                         // The solver republishes selected free servos. Keep
                         // the arrival latch even if a weld pinned this one.
@@ -4176,20 +4196,18 @@ fn run_simulation(
                 }
                 continue;
             }
-            if !state.loads.contains_key(id) {
-                continue;
-            }
-            let selected = filter_parts.is_none_or(|filter| {
-                let affected = |key| {
-                    let Some(att) = read_ref(ctx, id, key) else { return true };
-                    attachment_owner(&w, &att, |_| {}).is_none_or(|part|
-                        filter.contains(part.as_ref()) || visited_members.contains(part.as_ref()))
-                };
-                affected("Attachment0") ||
-                    (MECHANICAL_CONSTRAINT_CLASSES.contains(class) && affected("Attachment1"))
-            });
-            if selected {
+            let Some(reading) = state.loads.get_mut(id) else { continue };
+            // Retire the actual recipients of the previous impulse, even
+            // if the sockets have since been rewired. A drive cannot run
+            // without its primary body, unlike a two-sided joint.
+            if support_selected(&reading.first) {
                 state.loads.remove(id);
+            } else if reading.second.as_deref().is_some_and(&mut support_selected) {
+                if MECHANICAL_CONSTRAINT_CLASSES.contains(class) {
+                    state.loads.remove(id);
+                } else {
+                    reading.sample.excluded[1] = true;
+                }
             }
         }
     }
@@ -4222,27 +4240,6 @@ fn run_simulation(
     let mut moving_pins = Vec::new();
     let may_substep = dt > MAX_SUBSTEP_DT || !deadlines.is_empty();
     let mut member_lookup = MemberLookup::default();
-    // Filtered steps select whole rigid assemblies. Expand fixed
-    // components lazily, once for both mechanical joints and drives.
-    let mut selected_pins = None;
-    let mut support_selected = |part: &str| {
-        let Some(filter) = filter_parts.filter(|f| !f.contains(part)) else { return true };
-        if !graph.incident.contains_key(part) { return false; }
-        let included = selected_pins.get_or_insert_with(|| {
-            let mut seen = HashSet::default();
-            let mut pins = HashSet::<&str, foldhash::fast::RandomState>::default();
-            for id in filter {
-                if !root_set.contains_key(id.as_str()) || scene.moving_part(root_set,id).is_some() {
-                    continue;
-                }
-                if let Ok(others) = graph.connected_ids(id,&mut seen) {
-                    pins.extend(others);
-                }
-            }
-            pins
-        });
-        included.contains(part)
-    };
     if !joints.is_empty() || drive_references > 3 || !goal_parts.is_empty() || !controllers.is_empty() {
         member_lookup.reserve(assemblies.len());
         for (asm_idx, asm) in assemblies.iter().enumerate() {
