@@ -194,18 +194,8 @@ fn fetch_request(fetch: &dyn Fetch, request: &Request) -> Result<Json, String> {
             [row] if row["targetId"].as_i64() == Some(*user) => Some(row),
             _ => None,
         }).ok_or("Invalid thumbnail target")?;
-        return match row["state"].as_str() {
-            Some("Completed") => {
-                let image = row["imageUrl"].as_str().filter(|s|
-                    s.len() <= 8192 && !s.chars().any(char::is_control)
-                    && url::Url::parse(s).is_ok_and(|u| u.scheme() == "https"
-                        && u.domain().is_some_and(|d| d.ends_with(".rbxcdn.com"))))
-                    .ok_or("Invalid thumbnail image")?;
-                Ok(Json::String(image.to_owned()))
-            }
-            Some("Pending" | "InReview" | "Blocked" | "TemporarilyUnavailable") => Ok(Json::Null),
-            _ => Err("Thumbnail unavailable".into()),
-        };
+        return thumbnail_image(row, *user).map(|image| image.map_or(Json::Null, |s| Json::String(s.into())))
+            .map_err(String::from);
     }
     if let Request::BadgeInfo(id) = request {
         let mut row = fetch.fetch(&Request::Get(format!("{}/{id}", request.url())))?;
@@ -774,7 +764,27 @@ fn integer(args: &MultiValue, index: usize, method: &str, what: &str) -> mlua::R
 }
 
 
-/// The host supplies an optional {Content, IsReady} record per exact variant.
+fn thumbnail_target(row: &Json, user: i64) -> bool {
+    ["targetId", "TargetId", "UserId", "userId", "user_id"].iter()
+        .all(|key| row.get(*key).is_none_or(|v| v.as_i64() == Some(user)))
+}
+
+fn thumbnail_image(row: &Json, user: i64) -> Result<Option<&str>, &'static str> {
+    if row["targetId"].as_i64() != Some(user) || !thumbnail_target(row, user) {
+        return Err("Invalid thumbnail target");
+    }
+    match row["state"].as_str() {
+        Some("Completed") => row["imageUrl"].as_str().filter(|s|
+            s.len() <= 8192 && !s.chars().any(char::is_control)
+            && url::Url::parse(s).is_ok_and(|u| u.scheme() == "https"
+                && u.domain().is_some_and(|d| d.ends_with(".rbxcdn.com"))))
+            .map(Some).ok_or("Invalid thumbnail image"),
+        Some("Pending" | "InReview" | "Blocked" | "TemporarilyUnavailable") => Ok(None),
+        _ => Err("Thumbnail unavailable"),
+    }
+}
+
+/// The host supplies an optional {Content, IsReady} record or service reply per exact variant.
 /// A local content reference alone does not establish that the image is ready.
 fn thumbnail(lua: &Lua, ctx: &WorldRef, _: &str, args: MultiValue) -> mlua::Result<Start> {
     const METHOD: &str = "GetUserThumbnailAsync";
@@ -798,7 +808,7 @@ fn thumbnail(lua: &Lua, ctx: &WorldRef, _: &str, args: MultiValue) -> mlua::Resu
     };
     let pixels = size.strip_prefix("Size").and_then(|s| s.split_once('x'))
         .filter(|(w, h)| w == h).map(|(w, _)| w)
-        .ok_or_else(|| mlua::Error::runtime("Invalid thumbnail size"))?;
+        .ok_or_else(|| mlua::Error::runtime("Invalid thumbnail size"))?.to_owned();
     let key = match scoped {
         Some(_) => format!("scoped/{}/{user}/{kind}/{size}", super::scoped_user::experience(ctx)),
         None => format!("{user}/{kind}/{size}"),
@@ -823,9 +833,29 @@ fn thumbnail(lua: &Lua, ctx: &WorldRef, _: &str, args: MultiValue) -> mlua::Resu
         move |lua, ctx| {
             let row = super::client_data::keyed_record(lua, ctx, "userThumbnails", &key);
             if row.is_none() && !local_only { return Ok(None); }
-            let content = row.as_ref().and_then(|v| v.get("Content")).and_then(Json::as_str)
+            let Some(record) = row.as_ref().filter(|v| !v.is_null()) else {
+                return result(lua, &pending, false).map(Some);
+            };
+            let matches_variant = |v: &Json| thumbnail_target(v, user)
+                && v.get("ThumbnailType").is_none_or(|t| t.as_str() == Some(kind.as_str()))
+                && v.get("ThumbnailSize").is_none_or(|s| s.as_str() == Some(size.as_str()));
+            if !matches_variant(record) { return Err(err("Invalid thumbnail variant")); }
+            if record.get("data").is_some() || record.get("state").is_some() {
+                let image_row = if let Some(data) = record.get("data") {
+                    let rows = data.as_array().ok_or_else(|| err("Invalid thumbnail batch"))?;
+                    let mut matching = rows.iter().filter(|r| r["targetId"].as_i64() == Some(user));
+                    let first = matching.next().ok_or_else(|| err("Missing thumbnail target"))?;
+                    if matching.next().is_some() || !matches_variant(first) {
+                        return Err(err("Ambiguous thumbnail target"));
+                    }
+                    first
+                } else { record };
+                let image = thumbnail_image(image_row, user).map_err(err)?;
+                return result(lua, image.unwrap_or(&pending), image.is_some()).map(Some);
+            }
+            let content = record.get("Content").and_then(Json::as_str)
                 .filter(|s| !s.is_empty() && s.len() <= 8192 && !s.chars().any(char::is_control));
-            let ready = content.is_some() && row.as_ref().is_some_and(|v| v["IsReady"] == true);
+            let ready = content.is_some() && record["IsReady"] == true;
             result(lua, content.unwrap_or(&pending), ready).map(Some)
         },
         || Ok(Request::Thumbnail(user, format!(

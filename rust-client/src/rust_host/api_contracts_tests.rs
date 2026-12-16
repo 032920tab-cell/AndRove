@@ -1214,6 +1214,71 @@ fn cancelled_profile_queries_release_capacity_without_cancelling_shared_fetch() 
 }
 
 #[test]
+fn session_thumbnail_batches_select_exact_targets_and_validate_variants() -> Result<()> {
+    let (lua,w) = setup()?;
+    w.borrow_mut().snapshot["client_api"]["userThumbnails"]=json!({
+        "4/HeadShot/Size48x48":{"data":[
+            {"targetId":12,"state":"Completed","imageUrl":"https://tr.rbxcdn.com/other"},
+            {"targetId":4,"state":"Completed","imageUrl":"https://tr.rbxcdn.com/head"}]},
+        "5/HeadShot/Size48x48":{"targetId":5,"state":"Pending","imageUrl":"https://tr.rbxcdn.com/stale"},
+        "6/HeadShot/Size48x48":{"Content":"rbxassetid://123","IsReady":true},
+        "7/HeadShot/Size48x48":{"Content":"rbxassetid://456","IsReady":true,"UserId":8},
+        "8/HeadShot/Size48x48":{"data":[{"targetId":8,"state":"Pending"},{"targetId":8,"state":"Blocked"}]},
+        "9/HeadShot/Size48x48":{"targetId":9,"state":"Completed","imageUrl":"https://example.org/wrong"},
+        "10/HeadShot/Size48x48":{"targetId":10,"state":"Completed","imageUrl":"https://tr.rbxcdn.com/direct"},
+        "11/HeadShot/Size48x48":{"Content":"rbxassetid://789","IsReady":true,"ThumbnailType":"AvatarBust"}
+    });
+    lua.load(r#"
+        local function head(id)
+            return game.Players:GetUserThumbnailAsync(id,Enum.ThumbnailType.HeadShot,Enum.ThumbnailSize.Size48x48)
+        end
+        local image,ready=head(4)
+        assert(ready and image=="https://tr.rbxcdn.com/head",image)
+        image,ready=head(5)
+        assert(not ready and image=="rbxthumb://type=AvatarHeadShot&id=5&w=48&h=48")
+        image,ready=head(6)
+        assert(ready and image=="rbxassetid://123")
+        image,ready=head(10)
+        assert(ready and image=="https://tr.rbxcdn.com/direct")
+        for _,id in {7,8,9,11} do assert(not pcall(head,id),tostring(id)) end
+    "#).exec()
+}
+
+#[test]
+fn pending_thumbnail_uses_session_batch_before_public_request_finishes() -> Result<()> {
+    use crate::rust_host::web_lookup::{set_fetch, Fetch, Request};
+    use std::sync::{Arc, Mutex};
+    struct Delayed(Arc<Mutex<()>>);
+    impl Fetch for Delayed {
+        fn fetch(&self, _: &Request) -> std::result::Result<serde_json::Value, String> {
+            let _guard = self.0.lock().unwrap();
+            Ok(json!({"data":[{"targetId":4,"state":"Completed","imageUrl":"https://tr.rbxcdn.com/old"}]}))
+        }
+    }
+    let (lua,w) = setup()?;
+    let s = scheduler_for(&lua)?;
+    let gate = Arc::new(Mutex::new(()));
+    let guard = gate.lock().unwrap();
+    set_fetch(&lua,Arc::new(Delayed(gate.clone())));
+    lua.load(r#"
+        task.spawn(function()
+            image,ready=game.Players:GetUserThumbnailAsync(4,Enum.ThumbnailType.HeadShot,Enum.ThumbnailSize.Size48x48)
+        end)
+    "#).exec()?;
+    tick(&lua,&s);
+    lua.load("assert(image==nil)").exec()?;
+    w.borrow_mut().snapshot.patch_client_data(serde_json::Map::from_iter([
+        ("userThumbnails".into(),json!({"4/HeadShot/Size48x48":{"data":[
+            {"targetId":4,"state":"Completed","imageUrl":"https://tr.rbxcdn.com/current"}
+        ]}}))
+    ]));
+    for _ in 0..4 { tick(&lua,&s); }
+    let result = lua.load("assert(ready and image=='https://tr.rbxcdn.com/current',tostring(image))").exec();
+    drop(guard);
+    result
+}
+
+#[test]
 fn thumbnail_lookup_retries_pending_and_isolates_scoped_users_and_variants() -> Result<()> {
     use crate::rust_host::web_lookup::{set_fetch, Fetch, Request};
     use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};

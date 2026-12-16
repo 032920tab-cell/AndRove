@@ -418,6 +418,9 @@ pub trait Provider: 'static {
     /// Profile records accept Roblox, web and desktop field spellings.
     /// If multiple spellings are present their values must agree.
     /// Snapshot userInfo rows also allow reverse lookup when unambiguous.
+    /// `userThumbnails` keys are userId/ThumbnailType/ThumbnailSize (or
+    /// scoped/experienceId/ followed by that key). Supply {Content, IsReady},
+    /// a thumbnail service row or {data:[...]} with one matching targetId.
     /// Unkeyed teleportArrival is read once per world. Supply only client-
     /// visible data: {guiId: local ScreenGui node ID, data: teleport value,
     /// settings: map of values carried into this experience}.
