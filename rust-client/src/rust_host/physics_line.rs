@@ -10,6 +10,15 @@ pub(super) struct Line {
 }
 
 impl Line {
+    pub(super) fn impulse(delta:[f64;3], magnitude:f64, inverse_cap:Option<f64>, h:f64) -> Option<[f64;3]> {
+        let square = Self::separation(delta)?;
+        let force = match inverse_cap {
+            Some(cap) => (magnitude / square).clamp(-cap,cap),
+            None => magnitude,
+        };
+        let impulse = scale3(delta,h*force/square.sqrt());
+        impulse.iter().all(|x|x.is_finite()).then_some(impulse)
+    }
     fn separation(delta: [f64; 3]) -> Option<f64> {
         let square = dot3(delta, delta);
         (square > 1.0e-20 && square.is_finite()).then_some(square)
@@ -93,15 +102,7 @@ impl Line {
         let start = mc.ep0.force_point(bodies, self.centered);
         let end = mc.ep1.force_point(bodies, self.centered);
         let delta = sub3(end, start);
-        let Some(square) = Self::separation(delta) else { return };
-        let force = match self.inverse_cap {
-            Some(cap) => (self.magnitude / square).clamp(-cap, cap),
-            None => self.magnitude,
-        };
-        let impulse = scale3(delta, h * force / square.sqrt());
-        if impulse.iter().any(|x| !x.is_finite()) {
-            return;
-        }
+        let Some(impulse) = Self::impulse(delta,self.magnitude,self.inverse_cap,h) else { return };
         mc.ep0.push(bodies, start, impulse);
         if self.reaction {
             mc.ep1.push(bodies, end, scale3(impulse, -1.));

@@ -976,6 +976,52 @@ mod scene_cache_tests {
     use rove_client_core::world::WorldStore;
 
     #[test]
+    fn owned_line_force_respects_reaction_caps_and_application_points() {
+        let parents = HashMap::from([("Part".into(),"BasePart".into()),
+            ("LineForce".into(),"Constraint".into())]);
+        for (fixed,react,centered,inverse,magnitude,cap,force) in [
+            (false,false,false,false,48.,1.,48.),
+            (false,true,false,true,-960.,24.,-24.),
+            (false,true,true,true,768.,90.,48.),
+            (true,false,false,true,768.,90.,48.),
+            (true,true,true,false,-48.,1.,-48.),
+        ] {
+            let store = created(json!([
+                {"id":"ws","class_name":"Workspace","properties":{"Gravity":0.}},
+                {"id":"1:1","class_name":"Part","parent":"ws","received_creation_complete":true,
+                    "properties":{"Mass":2.,"Size":{"$vector3":[2,2,2]},"NetworkOwnerV3":9,"CanCollide":false}},
+                {"id":"1:2","class_name":"Part","parent":"ws","received_creation_complete":true,
+                    "properties":{"Mass":4.,"Size":{"$vector3":[2,2,2]},"NetworkOwnerV3":9,"CanCollide":false,
+                        "Anchored":fixed,"CFrame":{"position":[4,0,0],"rotation_id":2}}},
+                {"id":"a","class_name":"Attachment","parent":"1:1","properties":{
+                    "CFrame":{"position":[0,1,0],"rotation_id":2}}},
+                {"id":"b","class_name":"Attachment","parent":"1:2","properties":{
+                    "CFrame":{"position":[0,1,0],"rotation_id":2}}},
+                {"id":"line","class_name":"LineForce","parent":"ws","received_creation_complete":true,
+                    "properties":{"Enabled":true,"Attachment0":{"$ref":"a"},"Attachment1":{"$ref":"b"},
+                        "Magnitude":magnitude,"InverseSquareLaw":inverse,"MaxForce":cap,
+                        "ReactionForceEnabled":react,"ApplyAtCenterOfMass":centered}}
+            ]));
+            let view = store.view();
+            let mut owner = OwnedPartPoses::default();
+            for (id,x) in [("1:1",0.),("1:2",4.)] {
+                if fixed && x>0. { continue; }
+                owner.observe(&[json!({"kind":"OwnedPartCFrame","instance_id":id,"received_sequence":6,
+                    "created_sequence":view.read_only_node(id).unwrap().created_sequence(),"received_owner":9,
+                    "cframe":{"$cframe":{"position":[x,0,0],"rotation":[1,0,0,0,1,0,0,0,1]}}})]);
+            }
+            owner.advance(&view,&parents,9,true,0.);
+            let step = owner.advance(&view,&parents,9,true,1./240.);
+            assert_eq!(step.parts.len(),if fixed {1} else {2},"{}",owner.report());
+            for (i,part) in step.parts.iter().enumerate() {
+                let v = if i==0 {force/480.} else if react {-force/960.} else {0.};
+                assert!((part.linear[0]-v).abs()<1e-8,"{part:?}");
+                assert!((part.angular[2]+if centered {0.} else {1.5*v}).abs()<1e-8,"{part:?}");
+            }
+        }
+    }
+
+    #[test]
     fn owned_rod_holds_length_during_swing_stretch_and_compression() {
         let parents = HashMap::from([("Part".into(),"BasePart".into()),
             ("RodConstraint".into(),"Constraint".into())]);

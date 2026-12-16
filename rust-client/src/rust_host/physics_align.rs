@@ -4,6 +4,7 @@ use super::*;
 
 #[derive(Debug,Clone,Copy)]
 pub(crate) enum DistanceDrive {
+    Line { magnitude:f64, inverse_cap:Option<f64> },
     Rod { length:f64 },
     Spring { stiffness:f64, damping:f64, rest:f64, limits:Option<(f64,f64)> },
     Rope { length:f64, restitution:f64, winch:Option<physics_winch::Winch> },
@@ -92,7 +93,7 @@ impl OwnedPosition {
         let extension = match self.distance {
             Some(DistanceDrive::Spring {rest,limits,..}) => rest.max(limits.map_or(0.,|l| l.0)),
             Some(DistanceDrive::Rope {length,..} | DistanceDrive::Rod {length}) => length,
-            None => 0.,
+            Some(DistanceDrive::Line {..}) | None => 0.,
         };
         (len3(sub3(self.target,p)) + len3(self.offset) + extension).min(self.speed*dt)
             + (len3(self.support)+spin_speed)*dt + len3(self.offset)
@@ -142,7 +143,13 @@ impl OwnedPosition {
         let response = |impulse| add3(scale3(impulse,inv_mass),
             add3(cross3(spin(impulse),arm),cross3(spin_b(impulse),arm_b)));
         let unit = [[1.,0.,0.],[0.,1.,0.],[0.,0.,1.]];
-        let next = if let Some(distance) = self.distance {
+        let next = if let Some(DistanceDrive::Line {magnitude,inverse_cap}) = self.distance {
+            // A prescribed force, not a positional correction. Accumulate
+            // only one substep's impulse across all solver iterations.
+            let impulse = physics_line::Line::impulse(sub3(goal,point),magnitude,inverse_cap,h)
+                .unwrap_or([0.;3]);
+            add3(old,scale3(sub3(impulse,old),relax))
+        } else if let Some(distance) = self.distance {
             let separation = sub3(goal,point);
             let length = len3(separation);
             let axis = if length > 1e-6 { scale3(separation,length.recip()) } else { [0.,1.,0.] };
@@ -157,6 +164,7 @@ impl OwnedPosition {
             };
             if !(inverse>0.) { return Err("distance_response_invalid"); }
             let impulse = match distance {
+                DistanceDrive::Line {..} => unreachable!("handled as a force"),
                 DistanceDrive::Rod {length:target} => (rate-radial(target))/inverse,
                 DistanceDrive::Spring {stiffness,damping,rest,limits} => {
                     let drag = damping + stiffness*h;

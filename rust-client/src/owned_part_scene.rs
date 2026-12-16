@@ -707,7 +707,18 @@ fn distance_drive(view:&WorldView,id:&str,(offset,axes):crate::character_contact
         None => received::constructor_known(view,id).then_some(default),
     };
     let mut cones = None;
-    let (distance,force) = if view.class_name(id)==Some("RodConstraint") {
+    let line = view.class_name(id)==Some("LineForce");
+    let centered = line && field(view,id,"ApplyAtCenterOfMass")==Some(json!(true));
+    let (distance,force) = if line {
+        let magnitude = match field(view,id,"Magnitude") {
+            Some(v) => v.as_f64()?,
+            None => received::constructor_known(view,id).then_some(1000.)?,
+        };
+        let inverse_cap = if field(view,id,"InverseSquareLaw")==Some(json!(true)) {
+            Some(number("MaxForce",f64::INFINITY)?)
+        } else { None };
+        (Some(DistanceDrive::Line {magnitude,inverse_cap}),f64::INFINITY)
+    } else if view.class_name(id)==Some("RodConstraint") {
         let length = number("Length",5.)?;
         if length>0. && field(view,id,"LimitsEnabled")==Some(json!(true)) {
             let mut limits = [number("LimitAngle0",90.)?,number("LimitAngle1",90.)?]
@@ -734,7 +745,7 @@ fn distance_drive(view:&WorldView,id:&str,(offset,axes):crate::character_contact
             damping:number("Damping",0.)?,rest:number("FreeLength",1.)?,limits }),number("MaxForce",f64::INFINITY)?)
     };
     Some(crate::rust_host::frame_phases::local_physics::OwnedPosition {
-        offset,target,support:[0.;3],pivot:None,centered:false,axes:None,
+        offset:if centered {[0.;3]} else {offset},target,support:[0.;3],pivot:None,centered,axes:None,
         gain:f64::INFINITY,speed:f64::INFINITY,force,distance,cones,
     })
 }
@@ -879,7 +890,7 @@ impl Scene {
                     listeners.insert(shared_node_id(view, p));
                 }
             }
-            if matches!(n.class_name(),"SpringConstraint"|"RopeConstraint"|"RodConstraint") {
+            if matches!(n.class_name(),"SpringConstraint"|"RopeConstraint"|"RodConstraint"|"LineForce") {
                 let Some(root) = node_workspace(view,&n) else { return };
                 for key in ["Attachment0","Attachment1"] {
                     let Some(reference) = n.property(key) else { continue };
@@ -1083,13 +1094,15 @@ impl Scene {
             .flat_map(|(first,drives)| drives.iter().map(move |drive| (first,drive)));
         for (first,drive) in candidates {
             let class = view.class_name(drive);
-            if matches!(class,Some("SpringConstraint"|"RopeConstraint"|"RodConstraint")) {
+            if matches!(class,Some("SpringConstraint"|"RopeConstraint"|"RodConstraint"|"LineForce")) {
                 let Some((a,b)) = distance_ends(view,drive) else { continue };
                 if first.as_ref()!=a.0 || !active(&b.0) { continue; }
-                let Some(d) = distance_drive(view,drive,a.1,b.1,false) else { continue };
+                let Some(mut d) = distance_drive(view,drive,a.1,b.1,false) else { continue };
+                if d.centered { d.target = [0.;3]; }
+                let reacts = class!=Some("LineForce") || field(view,drive,"ReactionForceEnabled")==Some(json!(true));
                 let row = ReactionDrive { id:drive.clone(),linear:None,angular:None,
                     alignment:Some(Alignment::Position(d)),reference_axes:false };
-                rows.push(Reaction { contact:None,reacts:true,first:first.clone(),
+                rows.push(Reaction { contact:None,reacts,first:first.clone(),
                     second:shared_node_id(view,&b.0),drive:Some(Box::new(row)) });
                 continue;
             }
@@ -1170,11 +1183,13 @@ impl Scene {
         for force in forces {
             if coupled.iter().any(|r| r.drive.as_ref().is_some_and(|d| d.id == *force)) { continue; }
             match view.class_name(force) {
-                Some("SpringConstraint"|"RopeConstraint"|"RodConstraint") => {
+                Some(class @ ("SpringConstraint"|"RopeConstraint"|"RodConstraint"|"LineForce")) => {
                     let Some((mut a,mut b)) = distance_ends(view,force) else { continue };
                     let reversed = a.0!=id;
+                    let one_way = class=="LineForce" && field(view,force,"ReactionForceEnabled")!=Some(json!(true));
+                    if reversed && one_way { continue; }
                     if reversed { std::mem::swap(&mut a,&mut b); }
-                    if field(view,&b.0,"Anchored")!=Some(json!(true)) {
+                    if !one_way && field(view,&b.0,"Anchored")!=Some(json!(true)) {
                         return Err("distance_requires_coupled_body");
                     }
                     let missing = "distance_reference_unavailable";
@@ -1182,6 +1197,9 @@ impl Scene {
                     let goal = crate::character_contacts::mul(&base,&b.1);
                     let mut d = distance_drive(view,force,a.1,goal,reversed).ok_or(missing)?;
                     let node = view.read_only_node(&b.0).ok_or(missing)?;
+                    if d.centered {
+                        d.target = node.property("AssemblyCenterOfMass").as_ref().and_then(vec3_ref).unwrap_or(base.0);
+                    }
                     if let Some(m) = crate::live_physics::SurfaceMotion::received(view,&node,base.0) {
                         d.support = m.linear;
                         if m.spin != [0.;3] { d.pivot = Some((m.center,m.spin)); }
