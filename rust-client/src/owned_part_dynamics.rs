@@ -14,7 +14,7 @@ pub(crate) struct Belt {
 
 #[derive(Debug, Default)]
 pub(crate) struct Loads {
-    pub ball: bool,
+    pub primitive: Option<i64>,
     /// Empty for all-box geometry; missing trailing entries are blocks.
     pub shapes: Vec<u8>,
     pub belts: Vec<Belt>,
@@ -452,7 +452,7 @@ pub(crate) fn step_traced(
             }
             outside >= 2
         }).nth(1).is_some());
-    if loads.ball || split || !loads.shapes.is_empty() || loads.belts.iter().any(|b| b.angular != [0.;3])
+    if loads.primitive.is_some() || split || !loads.shapes.is_empty() || loads.belts.iter().any(|b| b.angular != [0.;3])
         || frame.angular != [0.; 3] || loads.local_angular != [0.; 3] || loads.angular.is_some()
         || !loads.world_moments.is_empty() || !loads.orientations.is_empty() || !loads.positions.is_empty() {
         let mut result = frame.clone();
@@ -1029,7 +1029,7 @@ mod tests {
             bounds:OrientedBox::new([0.,-1.,0.],[50.,1.,50.],rotation).unwrap()};
         for (speed,push) in [(5.,0.),(0.,7.)] {
             let mut frame = PartFrame { id:1,position:[0.,1.,0.],rotation,linear:[speed,0.,0.],angular:[0.,0.,-speed] };
-            let loads = Loads {ball:true,contacts:vec![(0.5,0.)],acceleration:[push,0.,0.],..Default::default()};
+            let loads = Loads {primitive:Some(0),contacts:vec![(0.5,0.)],acceleration:[push,0.,0.],..Default::default()};
             for _ in 0..60 {
                 frame = step_traced(&frame,[2.;3],1./60.,120.,&loads,std::slice::from_ref(&floor),&mut |_,_,_| {}).unwrap();
             }

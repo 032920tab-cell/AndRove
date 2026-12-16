@@ -283,7 +283,7 @@ pub(crate) fn assembly_inputs_current(
         && observation.material_report_current(sequence))
 }
 
-fn primitive_volume(size: [f64; 3], shape: i64) -> f64 {
+pub(crate) fn primitive_volume(size: [f64; 3], shape: i64) -> f64 {
     let mut volume = size[0] * size[1] * size[2];
     match shape {
         0 => {

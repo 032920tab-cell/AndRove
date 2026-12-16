@@ -133,12 +133,20 @@ fn is_box_node(view: &WorldView, node: &ReadOnlyNode) -> bool {
         | "VehicleSeat" | "TrussPart") && touch_shape_node(view, node) == Some(1)
 }
 
-pub(crate) fn is_ball(view: &WorldView,id: &str) -> bool {
-    view.class_name(id)==Some("Part") && touch_shape(view,id)==Some(0)
+pub(crate) fn moving_shape(view: &WorldView,id: &str) -> Option<i64> {
+    if view.class_name(id)==Some("Part") {
+        return touch_shape(view,id).filter(|s| matches!(s,0..=2));
+    }
+    is_box(view,id).then_some(1)
 }
 
-pub(crate) fn moments(size: [f64;3], ball: bool) -> [f64;3] {
-    if ball { return [size.into_iter().fold(f64::INFINITY,f64::min).powi(2)/10.;3]; }
+pub(crate) fn moments(size: [f64;3], shape: i64) -> [f64;3] {
+    if shape==0 { return [size.into_iter().fold(f64::INFINITY,f64::min).powi(2)/10.;3]; }
+    if shape==2 {
+        let r2 = size[1].min(size[2]).powi(2)/4.;
+        let transverse = (3.*r2+size[0].powi(2))/12.;
+        return [r2/2.,transverse,transverse];
+    }
     std::array::from_fn(|i| (size[(i+1)%3].powi(2)+size[(i+2)%3].powi(2))/12.)
 }
 
@@ -1014,9 +1022,10 @@ impl Scene {
         if self.unsupported_forces.contains(id) {
             return Err("force_class_unsupported");
         }
-        let ball = is_ball(view,id);
+        let shape = moving_shape(view,id).unwrap_or(1);
+        let primitive = (shape!=1).then_some(shape);
         let Some(forces) = self.forces.get(id) else {
-            return Ok(Loads { ball, ..Default::default() });
+            return Ok(Loads { primitive, ..Default::default() });
         };
         let mut motor = None;
         let mut other_linear = Vec::new();
@@ -1194,12 +1203,12 @@ impl Scene {
         if motor.is_none() && angular_motor.is_none() && world_moments.is_empty() && spin_targets.is_empty()
             && velocity_drives.is_empty() && orientations.is_empty() && positions.is_empty()
             && total == [0.; 3] && thrust == [0.; 3] && torque == [0.; 3] {
-            return Ok(Loads { ball, ..Default::default() });
+            return Ok(Loads { primitive, ..Default::default() });
         }
         let mass = self.body_mass(view,id,size)?;
         let acceleration = total.map(|v| v / mass);
         let local_linear = thrust.map(|f| f / mass);
-        let inverse_moments = moments(size,ball).map(|m| 1./(mass*m));
+        let inverse_moments = moments(size,shape).map(|m| 1./(mass*m));
         let local_angular = std::array::from_fn(|i| torque[i] * inverse_moments[i]);
         if acceleration.iter().chain(&local_linear).chain(&local_angular)
             .any(|v| !v.is_finite() || v.abs() > 1e20) {
@@ -1215,7 +1224,7 @@ impl Scene {
             let drive = AngularDrive { target, inverse_moments, gain: 0., limits: [0.;3] };
             if let Some(old) = angular.replace(drive) { extra_angular.push(old); }
         }
-        Ok(Loads { ball, shapes: Vec::new(), belts: Vec::new(), contacts: Vec::new(), acceleration, servo, extra_linear, local_linear, local_angular, angular,
+        Ok(Loads { primitive, shapes: Vec::new(), belts: Vec::new(), contacts: Vec::new(), acceleration, servo, extra_linear, local_linear, local_angular, angular,
             extra_angular, inverse_moments, world_moments, velocity_drives, mass, orientations, positions })
     }
 
@@ -1451,9 +1460,8 @@ impl Scene {
 
     pub fn body_mass(&self, view: &WorldView,id: &str,size: [f64;3]) -> Result<f64,&'static str> {
         let missing = "body_velocity_mass_unavailable";
-        let volume = || if is_ball(view,id) {
-            size.into_iter().fold(f64::INFINITY,f64::min).powi(3)*std::f64::consts::PI/6.
-        } else { size.into_iter().product::<f64>() };
+        let volume = || crate::rust_host::geometry::part_mass_properties::primitive_volume(
+            size,moving_shape(view,id).unwrap_or(1));
         let mass = match self.physical(view,id,true)? {
             Physical::Mass(m) => m,
             Physical::Surface(p) => p[0] * volume(),
@@ -1760,7 +1768,7 @@ mod tests {
                 linear: [0.,0.,end_z-z], angular: [0.;3],
             };
             crate::rust_host::frame_phases::local_physics::owned_sensor_crosses(
-                &frame, [x,5.25,end_z], begin.size, 1., hitbox, false)
+                &frame, [x,5.25,end_z], begin.size, 1., hitbox, 1)
         };
         assert!(!sweep(-110., 80., 63.));
         assert!(sweep(-117., 80., 5.));
