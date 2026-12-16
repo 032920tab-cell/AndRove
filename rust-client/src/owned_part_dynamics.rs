@@ -4,8 +4,17 @@ use super::owned_part_poses::PartFrame;
 pub(crate) use crate::rust_host::frame_phases::local_physics::{AngularDrive, AngularTarget};
 use rove_client_core::physics::{sweep_aabb_oriented_records, OrientedBox, OrientedSurface};
 
+#[derive(Debug,Clone,Copy)]
+pub(crate) struct Belt {
+    pub index: usize,
+    pub center: [f64;3],
+    pub linear: [f64;3],
+    pub angular: [f64;3],
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct Loads {
+    pub belts: Vec<Belt>,
     /// Friction and elasticity in the original sweep geometry order.
     pub contacts: Vec<(f64,f64)>,
     pub positions: Vec<crate::rust_host::frame_phases::local_physics::OwnedPosition>,
@@ -30,6 +39,25 @@ pub(crate) enum WorldMoment {
 }
 
 impl Loads {
+    pub fn belt(&self,index: usize,point: [f64;3],normal: [f64;3]) -> [f64;3] {
+        let Some(b) = self.belts.iter().find(|b| b.index == index) else { return [0.;3] };
+        let velocity = std::array::from_fn(|i| {
+            let (j,k) = ((i+1)%3,(i+2)%3);
+            b.linear[i]+b.angular[j]*(point[k]-b.center[k])-b.angular[k]*(point[j]-b.center[j])
+        });
+        let along = dot(velocity,normal);
+        std::array::from_fn(|i| velocity[i]-normal[i]*along)
+    }
+
+    fn support_velocity(&self,index: usize,center: [f64;3],n: [f64;3],floor: OrientedBox) -> [f64;3] {
+        if self.belts.is_empty() { return [0.;3]; }
+        // Project onto the actual support plane. Sampling at the box center
+        // exaggerates the tangential speed of a horizontal-axis roller.
+        let radius: f64 = (0..3).map(|i| floor.half_size[i] *
+            (0..3).map(|j| floor.rotation[3*j+i]*n[j]).sum::<f64>().abs()).sum();
+        let depth = dot(center,n)-dot(floor.center,n)-radius;
+        self.belt(index,std::array::from_fn(|i| center[i]-depth*n[i]),n)
+    }
     fn angular_at(&self, rotation: &[f64;9]) -> [f64;3] {
         let mut a = self.local_angular;
         for moment in &self.world_moments {
@@ -495,7 +523,7 @@ pub(crate) fn step_traced(
                 }
             }
             let elapsed = crate::rust_host::frame_phases::local_physics::owned_box_flight(
-                &mut result, size, accel, angular, h, surfaces, &loads.contacts)?;
+                &mut result, size, accel, angular, h, surfaces, loads)?;
             if elapsed > 0. { trace(&start, result.position, elapsed); }
             // Sustained edge contact can advance in short, positive
             // intervals. Bound total work separately from zero-time hits.
@@ -560,7 +588,7 @@ pub(crate) fn step_traced(
     let frames = dt * 60.;
     let mut resting: Vec<usize> = Vec::new();
     let mut resting_normals: Vec<[f64; 3]> = Vec::new();
-    let mut friction = Vec::new();
+    let mut supports = Vec::new();
     for _ in 0..4 {
         let next = surfaces
             .iter()
@@ -588,7 +616,7 @@ pub(crate) fn step_traced(
         if correction(local(result.position), half, surfaces[index].bounds).is_some() {
             resting.push(index);
             resting_normals.push(normal);
-            friction.push(loads.contacts.get(index).map_or(0.,|p| p.0));
+            supports.push((index,loads.contacts.get(index).map_or(0.,|p| p.0)));
         }
     }
     if !corrected
@@ -612,7 +640,7 @@ pub(crate) fn step_traced(
             for i in (0..resting.len()).rev() {
                 if correction(local(result.position),half,surfaces[resting[i]].bounds).is_none() {
                     resting_normals.remove(i);
-                    friction.remove(i);
+                    supports.remove(i);
                     resting.remove(i);
                 }
             }
@@ -629,22 +657,24 @@ pub(crate) fn step_traced(
             swept.as_slice()
         };
         let mut normals = resting_normals.clone();
-        friction.truncate(normals.len());
+        supports.truncate(normals.len());
         for index in 0..=4 {
             let mut supported = |dt| {
                 let mut a = acceleration(result.position,result.linear,loads,&result.rotation,
                     &mut linear_scratch,external,dt,gravity,&normals);
-                if friction.iter().any(|&mu| mu > 0.) {
+                if supports.iter().any(|&(_,mu)| mu > 0.) {
                     let mut free = if loads.servo.is_none() && loads.velocity_drives.is_empty() {
                         [external[0],external[1]-gravity,external[2]]
                     } else {
                         acceleration(result.position,result.linear,loads,&result.rotation,
                             &mut linear_scratch,external,dt,gravity,&[])
                     };
-                    for (&n,&mu) in normals.iter().zip(&friction) {
+                    for (&n,&(surface,mu)) in normals.iter().zip(&supports) {
                         let load = (-dot(n,free)).max(0.);
                         for i in 0..3 { free[i] += n[i]*load; }
-                        support_drag(&mut a,result.linear,dt,n,mu*load);
+                        let belt = loads.support_velocity(surface,result.position,n,originals[surface].bounds);
+                        let relative = std::array::from_fn(|i| result.linear[i]-belt[i]);
+                        support_drag(&mut a,relative,dt,n,mu*load);
                     }
                     a = outward(a,&normals);
                 }
@@ -706,22 +736,24 @@ pub(crate) fn step_traced(
             let speed = (-dot(velocity,n)).max(0.);
             let bounce = crate::rust_host::frame_phases::local_physics::contact_restitution(speed,elasticity);
             if crate::rust_host::frame_phases::local_physics::owned_box_impact(
-                &mut result, size, originals[original_index].bounds, n, bounce, mu,
+                &mut result, size, originals[original_index].bounds, n, bounce, mu, loads, original_index,
             ) {
                 let remaining = total + (left - elapsed);
                 if remaining <= 1e-12 { break; }
                 return step_traced(&result, size, remaining, gravity, loads, originals, trace);
             }
             result.linear = outward(velocity, &[n]);
-            let tangent = dot(result.linear,result.linear).sqrt();
+            let belt = loads.support_velocity(original_index,result.position,n,originals[original_index].bounds);
+            let slip = std::array::from_fn(|i| result.linear[i]-belt[i]);
+            let tangent = dot(slip,slip).sqrt();
             let drag = if tangent > 0. { (mu*speed*(1.+bounce)/tangent).min(1.) } else { 0. };
             for k in 0..3 {
-                result.linear[k] = result.linear[k]*(1.-drag) + n[k]*speed*bounce;
+                result.linear[k] += n[k]*speed*bounce - slip[k]*drag;
             }
             let fresh = !normals.iter().any(|old| dot(*old, n) > 1. - 1e-8);
             if fresh && bounce == 0. {
                 normals.push(n);
-                friction.push(mu);
+                supports.push((original_index,mu));
             }
             left -= elapsed;
             if left <= 1e-12 {

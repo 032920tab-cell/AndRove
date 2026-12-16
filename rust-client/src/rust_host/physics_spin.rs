@@ -626,9 +626,9 @@ impl Flight {
 // Tangential impulse with a compensating normal component so friction
 // cannot change the separating speed already chosen by restitution.
 fn owned_drag(frame: &mut crate::owned_part_poses::PartFrame, moments: [f64;3],
-    arm: [f64;3], n: [f64;3], friction: f64, normal_impulse: f64) {
+    arm: [f64;3], n: [f64;3], friction: f64, normal_impulse: f64, belt: [f64;3]) {
     if friction <= 0. { return; }
-    let velocity = add3(frame.linear,cross3(frame.angular,arm));
+    let velocity = add3(sub3(frame.linear,belt),cross3(frame.angular,arm));
     let slide = sub3(velocity,scale3(n,dot3(velocity,n)));
     let speed = len3(slide);
     if speed <= 1e-10 { return; }
@@ -658,6 +658,8 @@ pub(crate) fn owned_box_impact(
     n: [f64; 3],
     bounce: f64,
     friction: f64,
+    loads: &crate::owned_part_dynamics::Loads,
+    index: usize,
 ) -> bool {
     let speed = -dot3(frame.linear, n);
     if speed <= 1e-9 { return false; }
@@ -707,7 +709,8 @@ pub(crate) fn owned_box_impact(
     let impulse = speed * (1. + bounce) / (1. + best);
     frame.linear = add3(frame.linear, scale3(n, impulse));
     frame.angular = scale3(mul_mat_vec(&frame.rotation, response(selected)), impulse);
-    owned_drag(frame,moments,arm,n,friction,impulse);
+    let belt = loads.belt(index,add3(frame.position,arm),n);
+    owned_drag(frame,moments,arm,n,friction,impulse,belt);
     true
 }
 
@@ -720,7 +723,7 @@ pub(crate) fn owned_box_flight(
     local_angular_accel: [f64; 3],
     dt: f64,
     surfaces: &[rove_client_core::physics::OrientedSurface],
-    contacts: &[(f64,f64)],
+    loads: &crate::owned_part_dynamics::Loads,
 ) -> Result<f64, &'static str> {
     let moments: [f64; 3] = std::array::from_fn(|i|
         (size[(i+1)%3].powi(2) + size[(i+2)%3].powi(2)) / 12.);
@@ -750,8 +753,9 @@ pub(crate) fn owned_box_flight(
         let load = dot3(acceleration, n);
         if load < 0. {
             acceleration = sub3(acceleration, scale3(n, load));
-            let mu = contacts.get(index).map_or(0., |pair| pair.0);
-            crate::owned_part_dynamics::support_drag(&mut acceleration,frame.linear,dt,n,-mu*load);
+            let mu = loads.contacts.get(index).map_or(0., |pair| pair.0);
+            let relative = sub3(frame.linear,loads.belt(index,foot,n));
+            crate::owned_part_dynamics::support_drag(&mut acceleration,relative,dt,n,-mu*load);
         }
         resting.push(index);
     }
@@ -832,12 +836,13 @@ pub(crate) fn owned_box_flight(
             let torque = cross3(arm, n);
             let local = mul_mat_vec(&transpose_mat(&frame.rotation), torque);
             let response = mul_mat_vec(&frame.rotation, std::array::from_fn(|i| local[i] / moments[i]));
-            let (friction, elasticity) = contacts.get(index).copied().unwrap_or_default();
+            let (friction, elasticity) = loads.contacts.get(index).copied().unwrap_or_default();
             let bounce = super::contact_restitution(-approach, elasticity);
             let impulse = -approach * (1. + bounce) / (1. + dot3(torque, response));
             frame.linear = add3(frame.linear, scale3(n, impulse));
             frame.angular = add3(frame.angular, scale3(response, impulse));
-            owned_drag(frame,moments,arm,n,friction,impulse);
+            let belt = loads.belt(index,add3(frame.position,arm),n);
+            owned_drag(frame,moments,arm,n,friction,impulse,belt);
         }
     }
     Ok(elapsed)

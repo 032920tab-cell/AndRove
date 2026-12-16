@@ -1008,6 +1008,46 @@ mod scene_cache_tests {
     }
 
     #[test]
+    fn owned_conveyor_and_turntable_use_live_contact_velocity() {
+        use rove_client_core::physics::{OrientedBox,OrientedSurface,IDENTITY_ROTATION};
+        let mut store = created(json!([
+            {"id":"box","class_name":"Part","properties":{"CustomPhysicalProperties":{"$physical_properties":[1,0.5,0,1,1]}}},
+            {"id":"floor","class_name":"Part","properties":{"Anchored":true,"AssemblyLinearVelocity":{"$vector3":[6,0,8]}}}
+        ]));
+        let scene = Scene::build(&store.view(),&HashMap::new());
+        let surfaces = [OrientedSurface { node_id:"floor".into(),
+            bounds:OrientedBox::new([0.,-1.,0.],[20.,1.,20.],IDENTITY_ROTATION).unwrap() }];
+        let run = |view: &WorldView, x, yaw, dt| {
+            let mut loads = dynamics::Loads::default();
+            scene.contacts(view,"box",&surfaces,&mut loads);
+            let frame = PartFrame { id:1, position:[x,1.,0.],rotation:IDENTITY_ROTATION,
+                linear:[0.;3],angular:[0.,yaw,0.] };
+            dynamics::step_traced(&frame,[2.;3],dt,120.,&loads,&surfaces,&mut |_,_,_| {}).unwrap()
+        };
+        for yaw in [0.,2.] {
+            let out = run(&store.view(),0.,yaw,1./60.);
+            assert!((out.linear[0]-0.6).abs()<1e-6 && (out.linear[2]-0.8).abs()<1e-6,"{out:?}");
+            let out = run(&store.view(),0.,yaw,0.25);
+            assert!((out.linear[0]-6.).abs()<1e-6 && (out.linear[2]-8.).abs()<1e-6,"{out:?}");
+        }
+        store.apply_delta(&json!({"version":1,"delta":true,"sequence":3,"actions":[
+            {"kind":"set","sequence":3,"id":"floor","fields":{
+                "Velocity":{"$vector3":[0,0,0]},"AssemblyAngularVelocity":{"$vector3":[0,2,0]}}}
+        ]})).unwrap();
+        for x in [-2.,2.] {
+            let out = run(&store.view(),x,0.,1./240.);
+            assert!((out.linear[2]+x*0.125).abs()<1e-7,"{out:?}");
+        }
+        store.apply_delta(&json!({"version":1,"delta":true,"sequence":4,"actions":[
+            {"kind":"set","sequence":4,"id":"floor","fields":{"RotVelocity":{"$vector3":[0,0,2]}}}
+        ]})).unwrap();
+        for yaw in [0.,2.] {
+            let out = run(&store.view(),0.,yaw,0.1);
+            assert!((out.linear[0]+2.).abs()<1e-7,"{out:?}");
+        }
+    }
+
+    #[test]
     fn owned_material_impact_weights_bounce_and_friction() {
         use rove_client_core::physics::{OrientedBox,OrientedSurface,IDENTITY_ROTATION};
         let store = created(json!([
