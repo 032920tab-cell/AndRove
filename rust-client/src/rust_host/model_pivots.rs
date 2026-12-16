@@ -354,33 +354,24 @@ fn bounds_impl(
 ) -> mlua::Result<(Frame, [f64; 3])> {
     let mut low = [f64::INFINITY; 3];
     let mut high = [f64::NEG_INFINITY; 3];
-    let mut any = false;
-    // Only orientation determines the bounding axes. Subtracting a distant
-    // pivot in float32 can collapse nearby parts onto the same coordinate.
-    // Keep the full pivot only for the empty-model return below.
+    // Measure relative to the first part, not the pivot or world origin:
+    // either can be far enough away to erase small offsets during rotation.
+    let mut origin = None;
     let orientation = Frame { p: [0.; 3], ..axes };
     let inv = orientation.inv();
     for id in ids {
-        // Terrain counts as one huge unrotated box for bounds purposes.
-        if world::is_a(ctx, id, "Terrain") {
-            let size = world::get_property(ctx, id, "Size")?;
-            let size = size
-                .get("$vector3")
-                .and_then(Json::as_array)
-                .filter(|v| v.len() == 3)
-                .ok_or_else(|| err("Terrain bounds require Size"))?;
-            for row in 0..3 {
-                let half = size[row].as_f64().unwrap_or(0.) / 2.;
-                low[row] = low[row].min(-half);
-                high[row] = high[row].max(half);
-            }
-            any = true;
+        let terrain = world::is_a(ctx, id, "Terrain");
+        if !terrain && !world::is_a(ctx, id, "BasePart") {
             continue;
         }
-        if !world::is_a(ctx, id, "BasePart") {
-            continue;
-        }
-        let cf = inv.mul(frame(ctx, id, "CFrame")?)?;
+        let mut part = if terrain { Frame::identity() } else { frame(ctx, id, "CFrame")? };
+        let anchor = origin.get_or_insert(part.p);
+        part.p = std::array::from_fn(|i| part.p[i] - anchor[i]);
+        let cf = if orientation == Frame::identity() {
+            part
+        } else {
+            Frame::from_cf(&compose(&inv.value(), &part.value()))?
+        };
         let half = match world::get_property(ctx, id, "Size") {
             Ok(value) => {
                 if let Some(size) = value
@@ -397,13 +388,13 @@ fn bounds_impl(
                             / 2.;
                     }
                     half
-                } else if tolerate_missing_size {
+                } else if tolerate_missing_size && !terrain {
                     [0.; 3]
                 } else {
                     return Err(err("model bounds require complete part Size"));
                 }
             }
-            Err(_) if tolerate_missing_size => [0.; 3],
+            Err(_) if tolerate_missing_size && !terrain => [0.; 3],
             Err(e) => return Err(e),
         };
         for row in 0..3 {
@@ -413,18 +404,20 @@ fn bounds_impl(
             low[row] = low[row].min(cf.p[row] - extent);
             high[row] = high[row].max(cf.p[row] + extent);
         }
-        any = true;
     }
-    if !any {
+    let Some(anchor) = origin else {
         return Ok((axes, [0.; 3]));
-    }
+    };
     let size = std::array::from_fn(|i| high[i] - low[i]);
     if size.iter().any(|v| !v.is_finite() || *v > f32::MAX as f64) {
         return Err(err("model bounds exceed finite Vector3 range"));
     }
-    let mut center = Frame::identity();
-    center.p = std::array::from_fn(|i| low[i] / 2. + high[i] / 2.);
-    Ok((orientation.mul(center)?, size))
+    let offset: [f64; 3] = std::array::from_fn(|i| low[i] / 2. + high[i] / 2.);
+    let mut center = orientation;
+    center.p = std::array::from_fn(|i| {
+        anchor[i] + (0..3).map(|j| orientation.r[i * 3 + j] * offset[j]).sum::<f64>()
+    });
+    Ok((Frame::from_cf(&center.value())?, size))
 }
 fn world_pivot(ctx: &WorldRef, id: &str, ids: Option<&[String]>) -> mlua::Result<Frame> {
     // A destroyed model keeps answering reads (Roblox returns its last pivot); its parts

@@ -190,6 +190,28 @@ fn cloned_models_preserve_automatic_and_explicit_identity_pivot_modes() {
 }
 
 #[test]
+fn bounds_preserve_extents_after_large_world_translations() {
+    run(r#"
+    local rotation=CFrame.Angles(.31,.72,-.41)
+    local a=part(nil,rotation,Vector3.new(2,6,8))
+    local b=part(nil,CFrame.new(32,16,-64)*CFrame.Angles(.2,-.3,.7),Vector3.new(3,4,7))
+    m.PrimaryPart=a
+    local _,expected=m:GetBoundingBox()
+    local shift=Vector3.new(2^27,-2^27,2^27)
+    a.CFrame+=shift
+    b.CFrame+=shift
+    local _,size=m:GetBoundingBox()
+    assert((size-expected).Magnitude<.0001,tostring(size).." vs "..tostring(expected))
+    assert((m:GetExtentsSize()-expected).Magnitude<.0001)
+    b:Destroy()
+    a.CFrame=CFrame.new(1e24,-1e24,1e24)*rotation
+    local box,extent=m:GetBoundingBox()
+    assert(box.Position==a.Position)
+    assert((extent-a.Size).Magnitude<.0001,tostring(extent))
+"#);
+}
+
+#[test]
 fn distant_world_pivot_does_not_erase_local_bounds() {
     run(r#"
     local p=part(nil,CFrame.new(3,4,5),Vector3.new(2,6,8))
