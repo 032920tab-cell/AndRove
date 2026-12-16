@@ -4487,28 +4487,7 @@ mod scene_cache_tests {
         check_mesh_platforms(5);
     }
 
-    fn platform_hex(kind:u8)->String {
-        let ramp=kind==3;
-        // Version 8 explicit vertex tables for two separate platforms.
-        let count=if ramp {14} else {16};
-        let mut words=vec![3u32,0,0,0,3,0,24,count*3];
-        for x in [-3f32,1.] {
-            for i in 0..8 {
-                if ramp && x>0. && i&6==2 {continue;}
-                let mut p=[x+2.*(i&1) as f32,((i>>1)&1) as f32,2.*((i>>2)&1) as f32];
-                if kind==5 && x>0. && p[1]>0. {p[2]=0.75+0.25*p[2];}
-                words.extend(p.map(f32::to_bits));
-            }
-        }
-        let mut data=vec![0u32,count,0,8,0,words.len() as u32*4,0,0,0];
-        data.extend([-3f32,0.,0.,3.,1.,2.].map(f32::to_bits));
-        data.extend(words);
-        let mut raw=b"CSGPHS\x08\0\0\0\x02\0".to_vec();
-        let bytes:Vec<_>=data.into_iter().flat_map(u32::to_le_bytes).collect();
-        raw.extend(zstd::stream::encode_all(bytes.as_slice(),1).unwrap());
-        assert_eq!(crate::physical_config::decode(&raw).unwrap().hulls.len(),2);
-        raw.iter().map(|b|format!("{b:02x}")).collect()
-    }
+    use crate::physical_config::tests::platform_hex;
 
     #[test]
     fn owned_compound_mesh_fidelity_selects_the_same_gap_for_touches_and_motion() {

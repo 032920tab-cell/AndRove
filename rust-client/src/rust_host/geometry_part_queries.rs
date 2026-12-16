@@ -916,6 +916,20 @@ impl FixedGeometry {
         part: &PosedPrimitive, source: Option<&Self>, end: V3,
         post: &PosedPrimitive, target: Option<&Self>,
     ) -> Option<usize> {
+        Self::translation_visits(part,source,end,post,target).map(|v|v.0)
+    }
+
+    // Count runs and retain boundary occupancy so adjacent substeps only
+    // merge when the same visit actually spans the boundary.
+    pub(in crate::rust_host) fn translation_visits(
+        part: &PosedPrimitive, source: Option<&Self>, end: V3,
+        post: &PosedPrimitive, target: Option<&Self>,
+    ) -> Option<(usize,bool,bool)> {
+        // A closed triangle shell can contain the moving part between
+        // face hits. Only convex decompositions give solid intervals here.
+        if [source,target].into_iter().flatten().any(|m| !matches!(m.0.geometry,Geometry::Hulls(_))) {
+            return None;
+        }
         let delta = sub3(end,part.position);
         let length = length3(delta);
         if length < 1e-9 { return None; }
@@ -944,13 +958,14 @@ impl FixedGeometry {
             }
         }
         intervals.sort_unstable_by(|a,b| a.0.total_cmp(&b.0));
+        let starts = intervals.first().is_some_and(|v|v.0 <= CONTACT_EPS);
         let mut runs = 0;
         let mut last = f64::NEG_INFINITY;
         for (lo,hi) in intervals {
             if lo > last + CONTACT_EPS { runs += 1; }
             last = last.max(hi);
         }
-        Some(runs)
+        Some((runs,starts,last >= length-CONTACT_EPS))
     }
 
     pub(in crate::rust_host) fn primitives_within(a:&PosedPrimitive,b:&PosedPrimitive,margin:f64)->Option<bool> {

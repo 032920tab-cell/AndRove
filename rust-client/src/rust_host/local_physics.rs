@@ -4394,7 +4394,7 @@ fn run_simulation(
     let moving_sensor = touch_groups.is_some() || assemblies.iter().any(SimulatedAssembly::has_sensor);
     let trace = moving_sensor || colliders.has_triggers() || !passive.is_empty();
     let walkers = contact_order.iter().any(|&i| assemblies[i].walk.is_some());
-    let track_visits = trace && substeps > 1 && signals::may_observe_touches(lua);
+    let track_visits = trace && signals::may_observe_touches(lua);
     let mut previous_h = 0.;
     for substep in 0..substeps {
         let (end, h) = if let Some(&end) = boundaries.get(substep) {
@@ -4647,7 +4647,7 @@ fn run_simulation(
         let swept = if track_visits { &mut visits.current } else { &mut substep_contacts };
         swept_trigger_contacts(
             ctx, &assemblies, colliders, &passive, swept, &mut blocks, h, moving_sensor, touch_groups,
-            visits.check_resting,
+            visits.check_resting, track_visits.then_some(&mut visits.runs),
         );
         if track_visits {
             visits.finish(substep, &mut substep_contacts);
@@ -5005,6 +5005,7 @@ fn swept_trigger_contacts(
     triggers: bool,
     touch_groups: Option<&geometry::PhysicsGroups>,
     check_resting: bool,
+    mut runs: Option<&mut HashMap<TouchPair,(usize,bool,bool)>>,
 ) {
     // Equal translations normally need no sweep. During a multi-step
     // visit they can mean continued contact rather than separation.
@@ -5063,8 +5064,14 @@ fn swept_trigger_contacts(
                     }
                     for target in targets {
                         let bounds = swept_member_bounds(other, target);
-                        if crosses(start, relative, bounds)
-                            && precise::moving_crossing(ctx,body,member,other,target,relative) {
+                        if !crosses(start, relative, bounds) { continue; }
+                        if let Some(map) = runs.as_deref_mut().filter(|_|body.local_mesh.is_some() || other.local_mesh.is_some()) {
+                            let a = body.local_geometry(ctx,member.id).map(|(_,m)|m);
+                            let b = other.local_geometry(ctx,target.id).map(|(_,m)|m);
+                            if record_mesh_visits(map,contacts,member.id,target.id,
+                                precise::sensor(body,member),a,precise::sensor(other,target),b,relative) { continue; }
+                        }
+                        if precise::moving_crossing(ctx,body,member,other,target,relative) {
                             insert_ordered_pair(contacts, &member.id, &target.id);
                         }
                     }
@@ -5095,8 +5102,18 @@ fn swept_trigger_contacts(
                     }
                     return;
                 }
-                if col.can_touch && crosses(start, delta, col.bounds)
-                    && precise::fixed_crossing(ctx,scene,body,member.id,precise::sensor(body,member),col,delta) {
+                if !col.can_touch || !crosses(start, delta, col.bounds) { return; }
+                if let Some(map) = runs.as_deref_mut().filter(|_| body.local_mesh.is_some() || col.shape & precise::MESH != 0) {
+                    let source = body.local_geometry(ctx,member.id).map(|(_,m)|m);
+                    let fixed = scene.mesh(ctx,col);
+                    // Scene meshes are already posed in world space.
+                    let post = if fixed.is_some() {
+                        Some(geometry::PosedPrimitive {position:[0.;3],rotation:IDENTITY_ROT,size:[1.;3],shape:1})
+                    } else { precise::posed(ctx,&col.id,col.shape,col.bounds) };
+                    if post.is_some_and(|p| record_mesh_visits(map,contacts,member.id,&col.id,
+                        precise::sensor(body,member),source,p,fixed.as_deref(),delta)) { return; }
+                }
+                if precise::fixed_crossing(ctx,scene,body,member.id,precise::sensor(body,member),col,delta) {
                     insert_ordered_pair(contacts, &member.id, &col.id);
                 }
             };
@@ -7418,6 +7435,22 @@ struct ContactSample {
     controller_contacts: Vec<physics_walk::ControllerContact>,
 }
 
+fn record_mesh_visits(
+    runs:&mut HashMap<TouchPair,(usize,bool,bool)>, contacts:&mut BTreeSet<TouchPair>,
+    a:&str, b:&str, part:geometry::PosedPrimitive, source:Option<&geometry::FixedGeometry>,
+    post:geometry::PosedPrimitive, target:Option<&geometry::FixedGeometry>, delta:[f64;3],
+) -> bool {
+    if source.is_none() && target.is_none() { return false; }
+    let Some(info) = geometry::FixedGeometry::translation_visits(
+        &part,source,add3(part.position,delta),&post,target) else {return false};
+    if info.0 != 0 && contacts.len() < MAX_ACTIVE_TOUCHES {
+        let pair = if a<b {(a.to_owned(),b.to_owned())} else {(b.to_owned(),a.to_owned())};
+        contacts.insert(pair.clone());
+        runs.insert(pair,info);
+    }
+    true
+}
+
 // A swept hit spanning adjacent substeps is one visit. A later sweep
 // after a gap closes and reopens the pair, even if both visits are over
 // by the time final contacts are published.
@@ -7425,7 +7458,8 @@ struct ContactSample {
 struct SensorVisits {
     check_resting: bool,
     current: BTreeSet<TouchPair>,
-    last: HashMap<TouchPair, usize>,
+    last: HashMap<TouchPair, (usize,bool)>,
+    runs: HashMap<TouchPair, (usize,bool,bool)>,
     repeated: Vec<TouchPair>,
 }
 
@@ -7435,15 +7469,20 @@ impl SensorVisits {
         // interval cannot extend a visit. Resume the motion-only fast path.
         self.check_resting = !self.current.is_empty();
         for pair in std::mem::take(&mut self.current) {
-            if let Some(last) = self.last.get_mut(&pair) {
-                if step > *last + 1 && self.repeated.len() < MAX_ACTIVE_TOUCHES {
-                    self.repeated.push(pair);
-                }
-                *last = step;
+            let (count,starts,ends) = self.runs.remove(&pair).unwrap_or((1,true,true));
+            let mut repeats = count-1;
+            if let Some((last,held)) = self.last.get_mut(&pair) {
+                repeats += usize::from(step > *last + 1 || !*held || !starts);
+                (*last,*held) = (step,ends);
             } else if contacts.len() < MAX_ACTIVE_TOUCHES {
                 contacts.insert(pair.clone());
-                self.last.insert(pair, step);
+                if repeats == 0 {
+                    self.last.insert(pair, (step,ends));
+                    continue;
+                }
+                self.last.insert(pair.clone(), (step,ends));
             }
+            self.repeated.extend(std::iter::repeat_n(pair,repeats.min(MAX_ACTIVE_TOUCHES-self.repeated.len())));
         }
     }
 }
@@ -14809,6 +14848,40 @@ mod tests {
                 assert(table.concat(list,",")=="fixed,moving",i..": "..table.concat(list,","))
             end
         "#).exec().unwrap();
+    }
+
+    #[test]
+    fn sensor_reports_each_disconnected_hull_pass_within_and_between_steps() {
+        for (fixed,dt,width) in [(true,0.004,0.1),(false,0.004,0.1),(true,0.008,0.1),
+            (false,0.008,0.1),(true,0.008,1.),(false,0.008,1.)] {
+            let (lua,_ctx,sched)=setup_world(vec![json!({
+                "id":"gate","class_name":"UnionOperation","name":"Gate","parent":"ws",
+                "properties":{"Anchored":fixed,"CanCollide":false,"CanTouch":true,
+                    "Size":{"$vector3":[2.4,2,2]},
+                    "CFrame":{"$cframe":{"position":[0,40,0],"rotation":[1,0,0,0,1,0,0,0,1]}},
+                    "PhysicalConfigData":{"$bytes_hex":crate::physical_config::tests::platform_hex(1)}}
+            })]);
+            lua.globals().set("dt",dt).unwrap();
+            lua.globals().set("width",width).unwrap();
+            lua.load(r#"
+                workspace.Gravity=0
+                local gate=workspace.Gate
+                local p=Instance.new("Part",workspace)
+                p.Size=Vector3.one*width
+                p.Position=Vector3.new(-2,40,0)
+                p.AssemblyLinearVelocity=Vector3.xAxis*(4/dt)
+                if not gate.Anchored then gate.AssemblyLinearVelocity=-Vector3.xAxis end
+                events={}
+                p.Touched:Connect(function(x) if x==gate then table.insert(events,"+") end end)
+                p.TouchEnded:Connect(function(x) if x==gate then table.insert(events,"-") end end)
+                workspace:StepPhysics(dt,if gate.Anchored then {p} else {p,gate})
+                assert(#p:GetTouchingParts()==0)
+            "#).exec().unwrap();
+            let result=scheduler::step(&lua,&sched,Instant::now(),Duration::from_millis(50));
+            assert!(result.errors.is_empty());
+            let events:String=lua.load("return table.concat(events)").eval().unwrap();
+            assert_eq!(events,if width>0.8 {"+-"} else {"+-+-"},"fixed={fixed} dt={dt} width={width}");
+        }
     }
 
     #[test]
