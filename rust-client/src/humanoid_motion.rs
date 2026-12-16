@@ -461,7 +461,8 @@ impl Motion {
                         f.height + dims.leg + dims.root_half[1]),
                     None => (remaining, origin[1] + (path[1] + end_vy) * 0.5 * remaining),
                 };
-                if (path[0] * path[0] + path[2] * path[2]) * until * until < body_radius(dims).powi(2) {
+                let lateral_sq = (path[0] * path[0] + path[2] * path[2]) * until * until;
+                if !needs_side_sweep(lateral_sq, height - origin[1], body_radius(dims)) {
                     break;
                 }
                 let target = [origin[0] + path[0] * until, height, origin[2] + path[2] * until];
@@ -755,10 +756,12 @@ impl Motion {
         // A fast body can cross the center of a thin wall in one step.
         // Ordinary strides stay on the inexpensive penetration path.
         let stride_sq = (p[0] - self.position[0]).powi(2) + (p[2] - self.position[2]).powi(2);
+        let rise = if was_grounded { 0. } else { p[1] - self.position[1] };
+        let sweep_stride = needs_side_sweep(stride_sq, rise, radius);
         // Even without belt transport the path bends at touchdown.
         // Use the clamped displacement so retained velocity and mover
         // commands follow the same sweep as ordinary walking.
-        if carry_start.is_none() && stride_sq >= radius * radius && grounded && !was_grounded && dt > 0. {
+        if carry_start.is_none() && sweep_stride && grounded && !was_grounded && dt > 0. {
             if let Some(surface) = floor {
                 let fraction = return_fraction.unwrap_or_else(|| {
                     surface.touchdown_time(self.position[1], dims, incoming_y, end_vy, dt) / dt
@@ -788,9 +791,10 @@ impl Motion {
             }
             hit
         };
-        let fast = stride_sq >= radius * radius || carry_start.is_some_and(|(at, _)| {
+        let fast = sweep_stride || carry_start.is_some_and(|(at, _)| {
             [self.position, p].iter().any(|q| {
-                (q[0] - at[0]).powi(2) + (q[2] - at[2]).powi(2) >= radius * radius
+                let lateral_sq = (q[0] - at[0]).powi(2) + (q[2] - at[2]).powi(2);
+                needs_side_sweep(lateral_sq, q[1] - at[1], radius)
             })
         });
         if fast {
@@ -1059,6 +1063,12 @@ struct FlightProbe {
 #[cfg(test)]
 thread_local! {
     static SIDE_QUERIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+// An airborne body can clear a rail vertically even when the lateral
+// stride is short. Pure vertical travel has no side velocity to clip.
+fn needs_side_sweep(lateral_sq: f64, rise: f64, radius: f64) -> bool {
+    lateral_sq >= 1e-16 && lateral_sq + rise * rise >= radius * radius
 }
 
 fn first_side_hit(
@@ -1512,6 +1522,52 @@ mod tests {
             } else {
                 assert!(hit.is_none());
                 assert!((m.position[1] - 1.).abs() < 1e-6);
+            }
+        }
+    }
+
+    #[test]
+    fn short_strides_only_sweep_during_fast_diagonal_flight() {
+        let world = floor_world(vec![block([100., 5., 0.], [1., 10., 10.])]);
+        for (grounded, vx, vy, expected) in [
+            (true, 16., 0., 0), (false, 16., -16., 0),
+            (false, 0., -480., 0), (false, 16., -480., 1),
+        ] {
+            let y = if grounded { 3. } else { 10. };
+            let mut m = Motion::new([0., y, 0.], [vx, vy, 0.], grounded);
+            let mut cmd = input([0.; 3]);
+            cmd.keep_velocity = true;
+            cmd.no_gravity = true;
+            SIDE_QUERIES.with(|n| n.set(0));
+            m.step(&world, &r15(), &params(), &cmd, DT, &mut vec![]);
+            assert_eq!(SIDE_QUERIES.with(|n| n.get()), expected, "{vx} {vy}");
+        }
+    }
+
+    #[test]
+    fn short_stride_fall_clips_a_high_rail_before_landing() {
+        // A normal walking stride is shorter than the body radius. At
+        // terminal speed the head still passes the whole rail in one tick.
+        let wall = block([0.81, 5.55, 0.], [0.1, 0.5, 10.]);
+        let world = floor_world(vec![wall]);
+        let mut cmd = input([0.; 3]);
+        cmd.keep_velocity = true;
+        cmd.no_gravity = true;
+        for report in [false, true] {
+            let mut m = Motion::new([0., 4.9, 0.], [16., -480., 4.], false);
+            let mut hits = Vec::new();
+            let landing = m.step_with_contacts(&world, &r15(), &params(), &cmd, DT,
+                &mut vec![], false, report, |_| ([0.; 3], 0., [0.; 2]),
+                |id, contact| if id == 1 { hits.push(contact.unwrap()); });
+            assert!(m.grounded && (m.position[0] - 0.01).abs() < 1e-5, "{m:?}");
+            assert_eq!(m.velocity, [0., 0., 4.]);
+            assert!((m.position[2] - 4. * DT).abs() < 1e-9);
+            assert_eq!(hits.len(), 1);
+            assert!((hits[0].fraction - 0.15).abs() < 1e-8);
+            assert_eq!(landing.is_some(), report);
+            if let Some(c) = landing {
+                assert!((c.position[0] - 0.01).abs() < 1e-5);
+                assert_eq!(c.velocity, [0., -480., 4.]);
             }
         }
     }
