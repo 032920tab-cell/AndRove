@@ -73,14 +73,28 @@ impl BodyHit {
     ) {
         let Self { normal, depth, member, time, sphere_y, rotating } = self;
         let (id, touch) = object.contact_id(member);
+        let (_, radius) = physics_walk::head_sphere(rider);
+        let center = [rider.pos[0], sphere_y, rider.pos[2]];
+        let point = sub3(center, scale3(normal, radius));
         if let Some(frame) = frame {
-            let (_, radius) = physics_walk::head_sphere(rider);
-            let center = [rider.pos[0], sphere_y, rider.pos[2]];
             frame.swept_pair(rider, object, &rider.root_id, id, time, summaries::Face {
-                point: sub3(center, scale3(normal, radius)), normal, area: 0., length: 0.,
+                point, normal, area: 0., length: 0.,
             }, rotating.map(|(_, velocity)| velocity));
         }
         if touch && rider.can_touch { insert_ordered_pair(contacts, &rider.root_id, id); }
+        // A translating part can acquire spin on its first side impact. Rewind
+        // both centers before separation changes the lever arm.
+        let (arm, surface) = rotating.unwrap_or_else(|| {
+            // A flat panel supported by a grounded walker uses the resting
+            // constraint below. Reapplying a point torque each gravity step
+            // breaks that support into repeated detachments.
+            if rider.grounded && normal[1] < -0.9999 {
+                return ([0.; 3], object.lin_vel);
+            }
+            let travel = sub3(sub3(rider.pos, rider.step_start), sub3(object.pos, object.step_start));
+            let arm = sub3(sub3(point, object.center()), scale3(travel, 1. - time));
+            (arm, add3(object.lin_vel, cross3(object.ang_vel, arm)))
+        });
         // A grounded walker can move sideways but not down through its floor.
         let mut response = scale3(normal, 1. / rider.mass);
         if rider.grounded { response[1] = 0.; }
@@ -96,10 +110,12 @@ impl BodyHit {
         }
         rider.pos = add3(rider.pos, sub3(scale3(response, depth / inverse), scale3(normal, blocked)));
         object.pos = add3(object.pos, sub3(scale3(push, depth / inverse), scale3(normal, blocked)));
-        let (arm, surface) = rotating.unwrap_or(([0.; 3], object.lin_vel));
         let speed = dot3(sub3(rider.lin_vel, surface), normal);
         if speed < 0. {
             let torque = cross3(arm, normal);
+            if dot3(torque, torque) > 1e-16 {
+                if let Some((ctx, _, _)) = limits { object.ensure_inertia(ctx); }
+            }
             let spin = object.spin(torque);
             let inverse = inverse + dot3(torque, spin).max(0.);
             object.ang_vel = add3(object.ang_vel, scale3(spin, speed / inverse));

@@ -2238,6 +2238,29 @@ fn moving_thin_rail_hits_between_torso_samples_at_the_actual_contact_height() {
 }
 
 #[test]
+fn offset_walker_impact_transfers_momentum_into_spin() {
+    for offset in [-2, 0, 2] {
+        run(&format!(r#"
+            workspace.Gravity=0
+            local panel=block(-4,3,{offset},.2,1,6)
+            panel.Anchored=false
+            panel.AssemblyLinearVelocity=v(240,0,0)
+            h:Move(Vector3.zero,false)
+            local m=panel.AssemblyMass
+            local riderMass=root.AssemblyMass
+            steps(1)
+            local speed=panel.AssemblyLinearVelocity.X
+            local impulse=root.AssemblyLinearVelocity.X*riderMass
+            assert(impulse>0 and math.abs(impulse-m*(240-speed))<.001,tostring(impulse))
+            local inertia=m*(6*6+.2*.2)/12
+            local spin=panel.AssemblyAngularVelocity.Y
+            assert(math.abs(spin*inertia - {offset}*impulse)<.001,tostring(spin))
+            assert(math.abs(speed-spin*{offset}-root.AssemblyLinearVelocity.X)<.001)
+        "#));
+    }
+}
+
+#[test]
 fn fast_side_impact_pushes_a_walker_instead_of_crossing_it() {
     for welded in [false,true] {
         run_after(&format!(r#"
