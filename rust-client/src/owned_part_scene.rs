@@ -1770,8 +1770,8 @@ impl Scene {
         let vector = |name| field(view, id, name).as_ref().and_then(vec3_ref).ok_or(invalid);
         let number = |name| field(view, id, name).and_then(|v| v.as_f64())
             .filter(|v| (0.0..=1e12).contains(v)).ok_or(invalid);
-        let limits = vector("MaxTorque")?;
-        if limits.iter().any(|x| !(0.0..=1e20).contains(x))
+        let limits = field(view,id,"MaxTorque").as_ref().and_then(drive_limits).ok_or(invalid)?;
+        if limits.iter().any(|x| *x != f64::INFINITY && !(0.0..=1e20).contains(x))
             || inverse_moments.iter().any(|x| !x.is_finite() || *x <= 0.) {
             return Err(invalid);
         }
@@ -1796,7 +1796,7 @@ impl Scene {
             return Servo {
                 position_damping: Some(number("D")?),
                 target: vector("Position")?,
-                max_force: vector("MaxForce")?,
+                max_force: field(view,force,"MaxForce").as_ref().and_then(drive_limits).ok_or(missing)?,
                 gain: number("P")?,
                 mass,
             }.validated();
@@ -1806,23 +1806,10 @@ impl Scene {
                 .and_then(|v| v.as_f64())
                 .ok_or("velocity_servo_property_unavailable")
         };
-        let vector_prop = |name| -> Result<[f64; 3], &'static str> {
-            if let Some(v) = view.get_property(force, name) {
-                return vec3_ref(&v).ok_or("velocity_servo_property_unavailable");
-            }
-            if !received::constructor_known(view, force) {
-                return Err("velocity_servo_property_unavailable");
-            }
-            let class = view
-                .class_name(force)
-                .ok_or("velocity_servo_property_unavailable")?;
-            constructors()["classes"][class]["properties"][name]
-                .get("value")
-                .and_then(vec3_ref)
-                .ok_or("velocity_servo_property_unavailable")
-        };
-        let target = vector_prop("Velocity")?;
-        let max_force = vector_prop("MaxForce")?;
+        let target = field(view,force,"Velocity").as_ref().and_then(vec3_ref)
+            .ok_or("velocity_servo_property_unavailable")?;
+        let max_force = field(view,force,"MaxForce").as_ref().and_then(drive_limits)
+            .ok_or("velocity_servo_property_unavailable")?;
         Servo { position_damping: None, target, max_force, gain: scalar("P")?, mass }.validated()
     }
 }

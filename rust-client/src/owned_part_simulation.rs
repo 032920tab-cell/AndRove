@@ -40,7 +40,9 @@ fn step_in_scene(scene: &Scene, view: &WorldView, id: &str, root: &str,
         let (mut min,mut max) = (low,high);
         // Even with no initial contacts, a motor can leave the predicted
         // bounds and return before the end of the frame.
-        let track_bounds = !geometry.is_empty() || (!loads.positions.is_empty() && !scene.disjoint_flight);
+        let track_bounds = !geometry.is_empty() || (!scene.disjoint_flight &&
+            (!loads.positions.is_empty() || loads.servo.iter().chain(&loads.extra_linear)
+                .any(|s| s.max_force.contains(&f64::INFINITY))));
         let result = dynamics::step_interval(frame,size,dt,gravity,loads,&geometry,&mut |start,end,duration| {
             if track_bounds {
                 for i in 0..3 {
@@ -2443,6 +2445,17 @@ mod scene_cache_tests {
             ]})).unwrap();
             let next = advance(&store.view());
             assert!((next.linear[0]+1.).abs()<1e-9 && (next.linear[1]-1.).abs()<1e-9,"{next:?}");
+            store.apply_delta(&json!({"version":1,"delta":true,"sequence":8,"actions":[
+                {"kind":"set","sequence":6,"id":"left","fields":{"MaxForce":{"$vector3":[{"$number":"inf"},0.,0.]}}},
+                {"kind":"set","sequence":7,"id":"right","fields":{"MaxForce":{"$vector3":[{"$number":"inf"},300.,0.]}}},
+                {"kind":"set","sequence":8,"id":"spring","fields":{"MaxForce":{"$vector3":[0.,{"$number":"inf"},0.]}}}
+            ]})).unwrap();
+            let balanced = advance(&store.view());
+            assert!(balanced.linear[0].abs()<1e-9 && (balanced.linear[1]-0.25).abs()<1e-9,"{balanced:?}");
+            store.apply_delta(&json!({"version":1,"delta":true,"sequence":9,"actions":[
+                {"kind":"set","sequence":9,"id":"left","fields":{"MaxForce":{"$vector3":[960.,0.,0.]}}}
+            ]})).unwrap();
+            assert_eq!(advance(&store.view()).linear[0],1.);
         }
     }
 
@@ -2481,6 +2494,11 @@ mod scene_cache_tests {
             let capped = advance(&store.view());
             // 320*w = 320*(1-w) - 64.
             assert!((capped.angular[2]-0.4).abs()<1e-8, "{capped:?}");
+            store.apply_delta(&json!({"version":1,"delta":true,"sequence":6,"actions":[
+                {"kind":"set","sequence":5,"id":"spin","fields":{"MaxTorque":{"$vector3":[0.,0.,{"$number":"inf"}]}}},
+                {"kind":"set","sequence":6,"id":"brake","fields":{"MaxTorque":{"$vector3":[0.,0.,{"$number":"inf"}]}}}
+            ]})).unwrap();
+            assert!(advance(&store.view()).angular[2].abs()<1e-8);
         }
     }
 

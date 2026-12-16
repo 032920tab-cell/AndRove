@@ -131,7 +131,7 @@ impl Servo {
         }
         if !self.mass.is_finite() || self.mass <= 0.
             || !(0.0..=1e12).contains(&self.gain)
-            || self.max_force.iter().any(|v| !(0.0..=1e20).contains(v))
+            || self.max_force.iter().any(|v| *v != f64::INFINITY && !(0.0..=1e20).contains(v))
             || self.target.iter().any(|v| !v.is_finite() || v.abs() >= 1e9)
         {
             return Err(if self.position_damping.is_some() {
@@ -244,10 +244,42 @@ fn correction(p: [f64; 3], h: [f64; 3], b: OrientedBox) -> Option<(f64, [f64; 3]
 // at its target. A spring instead has a continuous, decreasing force curve.
 fn combined_speed(loads: &Loads, axis: usize, position: f64, free: f64, rate: f64) -> f64 {
     let drives = || loads.servo.iter().chain(&loads.extra_linear);
-    let reach = drives().map(|s| s.max_force[axis]).sum::<f64>() / rate;
-    let mut lo = free - reach;
-    let mut hi = free + reach;
-    let mut speed = free;
+    // Equal, unbounded velocity caps dominate outside their median interval
+    // and cancel inside it. Solve the remaining finite forces in that interval.
+    let mut targets = Vec::new();
+    let mut first_target = None;
+    let mut reach = 0.;
+    for s in drives() {
+        let cap = s.max_force[axis];
+        if cap.is_finite() {
+            reach += cap;
+        } else if let Some(d) = s.position_damping {
+            // The spring is dissipative: its force at free speed bounds
+            // how far it alone can pull the solution away from free.
+            reach += (s.gain*(s.target[axis]-position)-(d+s.gain*s.mass/rate)*free).abs();
+        } else {
+            if let Some(first) = first_target {
+                if targets.is_empty() { targets.push(first); }
+                targets.push(s.target[axis]);
+            } else {
+                first_target = Some(s.target[axis]);
+            }
+        }
+    }
+    let mut lo = free - reach/rate;
+    let mut hi = free + reach/rate;
+    if let Some(first) = first_target {
+        if targets.is_empty() { return first; }
+        let mid = targets.len()/2;
+        let odd = targets.len()%2 != 0;
+        let (below,upper,_) = targets.select_nth_unstable_by(mid,f64::total_cmp);
+        if odd { return *upper; }
+        let lower = below.iter().copied().fold(f64::NEG_INFINITY,f64::max);
+        lo = lo.clamp(lower,*upper);
+        hi = hi.clamp(lower,*upper);
+        if lo == hi { return lo; }
+    }
+    let mut speed = free.clamp(lo,hi);
     for pass in 0..128 {
         let mut residual = rate * (speed - free);
         let mut slope = rate;
@@ -256,7 +288,7 @@ fn combined_speed(loads: &Loads, axis: usize, position: f64, free: f64, rate: f6
         let mut upper_target = f64::INFINITY;
         for s in drives() {
             let cap = s.max_force[axis];
-            if cap == 0. { continue; }
+            if cap == 0. || (cap.is_infinite() && s.position_damping.is_none()) { continue; }
             let target = s.target[axis];
             if let Some(d) = s.position_damping {
                 let damping = d + s.gain * (s.mass / rate);
@@ -287,7 +319,9 @@ fn combined_speed(loads: &Loads, axis: usize, position: f64, free: f64, rate: f6
         // A large stack of distinct targets must not force one iteration
         // per motor. After the first few changes, halve the interval.
         speed = if next < lo || next > hi || pass >= 8 {
-            (lo + hi) * 0.5
+            let middle = (lo + hi) * 0.5;
+            if middle == speed { return speed; }
+            middle
         } else { next };
     }
     speed
@@ -401,10 +435,21 @@ pub(crate) fn motion_bounds(
             dt*(dot(v,v).sqrt()+targets+dt*force)
         };
         for i in 0..3 {
-            let drive: f64 = loads.servo.iter().chain(&loads.extra_linear)
-                .map(|s| s.max_force[i] / s.mass).sum();
+            let mut speed = v[i].abs();
+            let mut drive = 0.;
+            for s in loads.servo.iter().chain(&loads.extra_linear) {
+                if s.max_force[i].is_finite() {
+                    drive += s.max_force[i] / s.mass;
+                } else if s.position_damping.is_some() {
+                    // Convert the spring's initial potential energy to a speed
+                    // bound instead of querying every collider in the world.
+                    speed += (s.target[i]-p[i]).abs()*(s.gain/s.mass).sqrt();
+                } else {
+                    speed += s.target[i].abs();
+                }
+            }
             let external = loads.acceleration[i] - if i == 1 { gravity } else { 0. };
-            let reach = alignment + velocity_reach + v[i].abs()*dt + 0.5*(external.abs()+thrust+drive)*dt*dt;
+            let reach = alignment + velocity_reach + speed*dt + 0.5*(external.abs()+thrust+drive)*dt*dt;
             low[i] -= reach;
             high[i] += reach;
         }
@@ -922,6 +967,18 @@ mod tests {
         assert!((out.linear[0]-0.35).abs()<1e-10, "{out:?}");
         let (_,high) = motion_bounds(frame.position,frame.linear,h,0.,&loads);
         assert!((high[0]-out.position[0]).abs()<1e-10);
+    }
+
+    #[test]
+    fn motion_bounds_for_unlimited_motors_with_rotating_thrust_stay_local() {
+        let motor = Servo { position_damping: None, target:[4.,0.,0.],
+            max_force:[f64::INFINITY,0.,0.], mass:2., gain:1250. };
+        let loads = Loads { servo:Some(motor), local_linear:[0.,0.,2.],
+            extra_linear:vec![Servo { position_damping:Some(20.),target:[0.,1.,0.],
+                max_force:[0.,f64::INFINITY,0.],gain:200.,..motor }], ..Default::default() };
+        let (lo,hi) = motion_bounds([0.;3],[0.;3],0.25,0.,&loads);
+        assert!(hi[0]>=1. && hi[1]>=1.);
+        assert!(lo.iter().chain(&hi).all(|v|v.abs()<3.));
     }
 
     #[test]
