@@ -2048,6 +2048,39 @@ fn swept_character_summaries_use_hit_member_time_and_preimpact_motion() {
 }
 
 #[test]
+fn single_panel_drives_a_walker_along_an_oblique_head_beam() {
+    for angle in [-45, 30, 60] {
+        run(&format!(r#"
+            workspace.Gravity=0
+            root.CFrame=CFrame.new(0,53,0)
+            local theta=math.rad({angle})
+            local beam=block(0,54.25,0,.2,.25,6)
+            beam.CFrame=CFrame.new(.02,54.25,0)*CFrame.Angles(0,theta,0)*CFrame.new(.85,0,0)
+            local panel=block(-3,53,0,.2,1,4)
+            panel.Anchored=false
+            panel.AssemblyLinearVelocity=v(150,0,0)
+            h:Move(Vector3.zero,false)
+            local m,M=panel.AssemblyMass,root.AssemblyMass
+            local s,c=math.sin(theta),math.cos(theta)
+            local speed=150*m/(M+m)
+            local remaining=.35/150-.02/speed
+            local tangent=150*m*s/(M+m*s*s)
+            local vx,vz=tangent*s,tangent*c
+            steps(1)
+            local function check(value,target)
+                assert(math.abs(value-target)<.001,tostring(value).." expected "..target)
+            end
+            check(root.Position.Z,vz*remaining)
+            check(root.Position.X,.02+vx*remaining)
+            check(root.AssemblyLinearVelocity.X,vx)
+            check(root.AssemblyLinearVelocity.Z,vz)
+            check(panel.Position.X,root.Position.X-.85)
+            check(panel.AssemblyLinearVelocity.X,vx)
+        "#))
+    }
+}
+
+#[test]
 fn sideways_push_stops_at_head_height_beam_and_respects_exclusions() {
     run_after(r#"
         local beam=block(2.5,4.3,0,.1,.3,10)

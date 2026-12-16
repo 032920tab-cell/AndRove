@@ -5594,7 +5594,7 @@ fn solve_dynamic_collisions(
                 blocks.summaries.as_deref_mut(), blocks.substep, coupled.then(|| (*impulses.last().unwrap(), &obstruction)));
             rider.pos = add3(rider.pos, dp);
             rider.lin_vel = add3(rider.lin_vel, dv);
-            if coupled { obstruction.apply(rider); }
+            if coupled { obstruction.apply(rider, None); }
             rider.step_start = saved;
             // Express the outgoing segment in whole-step coordinates so
             // summaries and rotating casts keep their original time base.
