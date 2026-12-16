@@ -672,6 +672,8 @@ pub(crate) struct Reaction {
 
 #[derive(Default)]
 pub(crate) struct Scene {
+    material_service: Option<Arc<str>>,
+    variants: Vec<Arc<str>>,
     pub colliders: Vec<Item>,
     pub listeners: Vec<Item>,
     pub forces: HashMap<Arc<str>, Vec<Arc<str>>>,
@@ -753,6 +755,11 @@ impl Scene {
         let mut service: Option<Arc<str>> = None;
         let mut roots = Vec::new();
         view.for_each_node(|n| {
+            match n.class_name() {
+                "MaterialService" if out.material_service.is_none() => out.material_service = Some(n.shared_id()),
+                "MaterialVariant" if out.variants.len() <= 4096 => out.variants.push(n.shared_id()),
+                _ => {}
+            }
             if n.class_name() == "PhysicsService" {
                 service = Some(n.shared_id());
             }
@@ -1163,7 +1170,7 @@ impl Scene {
             && total == [0.; 3] && thrust == [0.; 3] && torque == [0.; 3] {
             return Ok(Loads::default());
         }
-        let mass = Self::body_mass(view,id,size)?;
+        let mass = self.body_mass(view,id,size)?;
         let acceleration = total.map(|v| v / mass);
         let local_linear = thrust.map(|f| f / mass);
         let inverse_moments = std::array::from_fn(|i| {
@@ -1249,15 +1256,91 @@ impl Scene {
         Ok(None)
     }
 
-    pub fn body_mass(view: &WorldView,id: &str,size: [f64;3]) -> Result<f64,&'static str> {
+    fn material_density(&self, view: &WorldView, service: &str, base: i64, variant: &str)
+        -> Result<f64, &'static str> {
+        use crate::rust_host::{override_default, override_field, geometry::part_mass_properties::canonical_physical};
+        let missing = "body_velocity_mass_unavailable";
+        let builtin = || crate::engine_physical_properties::PhysicalPropertiesValue::from_material(base)
+            .map(|p| f64::from(p.density)).ok_or(missing);
+        // Read live fields in receipt order. A named variant may inherit the
+        // service override when its own custom properties are explicitly nil.
+        let lookup = |name: &str, allow_absent: bool| -> Result<Option<f64>, &'static str> {
+            if self.variants.len() > 4096 { return Err(missing); }
+            for id in &self.variants {
+                if view.name(id) != Some(name) { continue; }
+                let mut parent = view.parent(id);
+                for _ in 0..1024 {
+                    let Some(p) = parent else { break };
+                    if p == service { break; }
+                    parent = view.parent(p);
+                }
+                if parent != Some(service) { continue; }
+                if enum_field(view,id,"BaseMaterial",256).ok_or(missing)? != base { continue; }
+                let value = field(view,id,"CustomPhysicalProperties")
+                    .or_else(|| received::constructor_known(view,id).then_some(Value::Null)).ok_or(missing)?;
+                if value.is_null() { return Ok(None); }
+                return Ok(Some(canonical_physical(&value).map_err(|_| missing)?[0]));
+            }
+            if allow_absent { Ok(None) } else { Err(missing) }
+        };
+        if !variant.is_empty() {
+            if let Some(density) = lookup(variant,false)? { return Ok(density); }
+        }
+        if let Some(key) = override_field(base) {
+            let default = override_default(key);
+            let value = view.get_property(service,key);
+            let name = match &value {
+                None | Some(Value::Null) => default,
+                Some(v) => v.as_str().ok_or(missing)?,
+            };
+            if !name.is_empty() {
+                if let Some(density) = lookup(name,name == default)? { return Ok(density); }
+            }
+        }
+        builtin()
+    }
+
+    pub fn body_mass(&self, view: &WorldView,id: &str,size: [f64;3]) -> Result<f64,&'static str> {
         use crate::rust_host::geometry::part_mass_properties::canonical_physical;
         let missing = "body_velocity_mass_unavailable";
         let node = view.read_only_node(id).ok_or(missing)?;
         let created = node.created_sequence().unwrap_or(0);
         let revision = |key| node.metadata_field("property_revisions",key)
             .and_then(|v| v.as_u64()).unwrap_or(created);
-        let material = ["Material","MaterialVariant","MaterialVariantSerialized","CustomPhysicalProperties"]
+        let mut material = ["Material","MaterialVariant","MaterialVariantSerialized","CustomPhysicalProperties"]
             .into_iter().map(revision).max().unwrap_or(created);
+        let custom = view.get_property(id,"CustomPhysicalProperties").filter(|v| !v.is_null());
+        let variant_name = || {
+            let (first,second) = if revision("MaterialVariantSerialized") > revision("MaterialVariant") {
+                ("MaterialVariantSerialized","MaterialVariant")
+            } else { ("MaterialVariant","MaterialVariantSerialized") };
+            view.get_property(id,first).or_else(|| view.get_property(id,second))
+        };
+        // A catalog edit can supersede a report even without a part delta.
+        // Per-part custom properties do not inherit catalog changes.
+        if custom.is_none() && (node.property("Mass").is_some() || node.property("CurrentPhysicalProperties").is_some()) {
+            if let Some(service) = self.material_service.as_deref() {
+                let named = variant_name();
+                let key = enum_field(view,id,"Material",256).and_then(crate::rust_host::override_field);
+                let override_value = key.and_then(|k| view.get_property(service,k));
+                let base_name = override_value.as_ref().and_then(Value::as_str)
+                    .or_else(|| key.map(crate::rust_host::override_default));
+                if let (Some(s),Some(k)) = (view.read_only_node(service),key) {
+                    material = material.max(s.metadata_field("property_revisions",k)
+                        .and_then(|v| v.as_u64()).unwrap_or(0));
+                }
+                for variant in &self.variants {
+                    let Some(name) = view.name(variant) else { continue };
+                    if Some(name) != base_name && Some(name) != named.as_ref().and_then(Value::as_str) { continue; }
+                    if let Some(v) = view.read_only_node(variant) {
+                        for k in ["Name","Parent","BaseMaterial","CustomPhysicalProperties"] {
+                            material = material.max(v.metadata_field("property_revisions",k)
+                                .and_then(|n| n.as_u64()).unwrap_or(v.created_sequence().unwrap_or(0)));
+                        }
+                    }
+                }
+            }
+        }
         let current = revision("CurrentPhysicalProperties");
         if let Some(mass) = view.get_property(id,"Mass").filter(|v| !v.is_null()) {
             let report = revision("Mass");
@@ -1268,12 +1351,22 @@ impl Scene {
         }
         // Box volume changes do not invalidate the density report. Custom
         // properties take precedence over any inherited material snapshot.
-        let physical = view.get_property(id,"CustomPhysicalProperties").filter(|v| !v.is_null())
+        let physical = custom
             .or_else(|| (current >= material).then(|| view.get_property(id,"CurrentPhysicalProperties"))
                 .flatten().filter(|v| !v.is_null()));
         let mass = if let Some(value) = physical {
             let density = canonical_physical(&value).map_err(|_| missing)?[0];
             density * size.into_iter().product::<f64>()
+        } else if let Some(service) = self.material_service.as_deref() {
+            if field(view,id,"CustomPhysicalProperties") != Some(Value::Null) { return Err(missing); }
+            let base = enum_field(view,id,"Material",256).ok_or(missing)?;
+            let variant = variant_name();
+            let name = match &variant {
+                Some(v) => v.as_str().ok_or(missing)?,
+                None if received::constructor_known(view,id) => "",
+                None => return Err(missing),
+            };
+            self.material_density(view,service,base,name)? * size.into_iter().product::<f64>()
         } else {
             if !received::constructor_known(view, id)
                 || view.get_property(id, "Material").is_some()

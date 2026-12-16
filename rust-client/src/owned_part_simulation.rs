@@ -1007,6 +1007,38 @@ mod scene_cache_tests {
     }
 
     #[test]
+    fn owned_material_mass_follows_service_and_named_variants() {
+        let mut store = created(json!([
+            {"id":"svc","class_name":"MaterialService"},
+            {"id":"folder","class_name":"Folder","parent":"svc"},
+            {"id":"foreign","class_name":"MaterialVariant","name":"Dense","properties":{
+                "BaseMaterial":512,"CustomPhysicalProperties":{"$physical_properties":[10,0,0,1,1]}}},
+            {"id":"v","class_name":"MaterialVariant","name":"Dense","parent":"folder","properties":{
+                "BaseMaterial":{"$enum":{"type":"Material","value":512}},
+                "CustomPhysicalProperties":{"$physical_properties":[2,0,0,1,1]}}},
+            {"id":"wood","class_name":"Part","received_creation_complete":true,"properties":{"Material":512}},
+            {"id":"named","class_name":"Part","received_creation_complete":true,"properties":{
+                "Material":{"$enum":{"type":"Material","value":512}},"MaterialVariantSerialized":"Dense"}}
+        ]));
+        let scene = Scene::build(&store.view(),&HashMap::new());
+        let mass = |view: &WorldView,id| scene.body_mass(view,id,[2.;3]);
+        assert!((mass(&store.view(),"wood").unwrap()-2.8).abs()<1e-6);
+        assert_eq!(mass(&store.view(),"named"),Ok(16.));
+        store.apply_delta(&json!({"version":1,"delta":true,"sequence":9,"actions":[
+            {"kind":"set","sequence":7,"id":"wood","fields":{"Mass":5.}},
+            {"kind":"set","sequence":8,"id":"named","fields":{"CurrentPhysicalProperties":{"$physical_properties":[4,0,0,1,1]}}},
+            {"kind":"set","sequence":9,"id":"svc","fields":{"WoodName":"Dense"}}
+        ]})).unwrap();
+        assert_eq!(mass(&store.view(),"wood"),Ok(16.));
+        store.apply_delta(&json!({"version":1,"delta":true,"sequence":11,"actions":[
+            {"kind":"set","sequence":10,"id":"named","fields":{"CurrentPhysicalProperties":{"$physical_properties":[4,0,0,1,1]}}},
+            {"kind":"set","sequence":11,"id":"v","fields":{"CustomPhysicalProperties":{"$physical_properties":[3,0,0,1,1]}}}
+        ]})).unwrap();
+        assert_eq!(mass(&store.view(),"wood"),Ok(24.));
+        assert_eq!(mass(&store.view(),"named"),Ok(24.));
+    }
+
+    #[test]
     fn owned_box_mass_tracks_density_and_size_revisions() {
         let mut store = created(json!([
             {"id":"p","class_name":"Part","received_creation_complete":true,"properties":{
@@ -1016,19 +1048,19 @@ mod scene_cache_tests {
             {"id":"bad","class_name":"Part","received_creation_complete":true,"properties":{
                 "CustomPhysicalProperties":{"$physical_properties":[-1,0,0,1,1]}}}
         ]));
-        assert_eq!(Scene::body_mass(&store.view(),"p",[2.;3]),Ok(9.));
-        assert_eq!(Scene::body_mass(&store.view(),"q",[2.;3]),Ok(24.));
-        assert!(Scene::body_mass(&store.view(),"bad",[2.;3]).is_err());
+        assert_eq!(Scene::default().body_mass(&store.view(),"p",[2.;3]),Ok(9.));
+        assert_eq!(Scene::default().body_mass(&store.view(),"q",[2.;3]),Ok(24.));
+        assert!(Scene::default().body_mass(&store.view(),"bad",[2.;3]).is_err());
         store.apply_delta(&json!({"version":1,"delta":true,"sequence":5,"actions":[
             {"kind":"set","sequence":4,"id":"p","fields":{"Size":{"$vector3":[3,2,2]}}},
             {"kind":"set","sequence":5,"id":"q","fields":{"MaterialVariant":"Other"}}
         ]})).unwrap();
-        assert_eq!(Scene::body_mass(&store.view(),"p",[3.,2.,2.]),Ok(24.));
-        assert!(Scene::body_mass(&store.view(),"q",[2.;3]).is_err());
+        assert_eq!(Scene::default().body_mass(&store.view(),"p",[3.,2.,2.]),Ok(24.));
+        assert!(Scene::default().body_mass(&store.view(),"q",[2.;3]).is_err());
         store.apply_delta(&json!({"version":1,"delta":true,"sequence":6,"actions":[
             {"kind":"set","sequence":6,"id":"p","fields":{"CustomPhysicalProperties":{"$physical_properties":[0.5,0,0,1,1,0]}}}
         ]})).unwrap();
-        assert_eq!(Scene::body_mass(&store.view(),"p",[3.,2.,2.]),Ok(6.));
+        assert_eq!(Scene::default().body_mass(&store.view(),"p",[3.,2.,2.]),Ok(6.));
     }
 
     #[test]

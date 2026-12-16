@@ -2186,8 +2186,11 @@ fn is_revision_tracked_property(key: &str) -> bool {
             | "Size"
             | "size"
             | "Shape"
+            | "shape"
             | "Material"
             | "MaterialVariant"
+            | "MaterialVariantSerialized"
+            | "BaseMaterial"
             | "CustomPhysicalProperties"
             | "CurrentPhysicalProperties"
             | "CenterOfMass"
@@ -2253,7 +2256,8 @@ fn apply_set_to_record<'a>(
     // new per-field metadata.
     let mut revision_keys = Vec::new();
     for key in fields.keys() {
-        if !crate::lightweight::omitted(key) && is_revision_tracked_property(key) {
+        let material_override = changed.class_name.as_ref() == "MaterialService" && key.ends_with("Name");
+        if !crate::lightweight::omitted(key) && (is_revision_tracked_property(key) || material_override) {
             revision_keys.push(key);
         }
     }

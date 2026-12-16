@@ -75,6 +75,7 @@ pub mod service_requests;
 pub mod text_chat;
 pub mod services;
 mod material_service;
+pub(crate) use material_service::fields::{override_default, override_field};
 mod material_history;
 mod assembly_history;
 pub mod session;

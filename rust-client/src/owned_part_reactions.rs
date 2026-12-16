@@ -72,7 +72,7 @@ pub(super) fn prepare(
                     .filter(|v| (0.0..=1000.).contains(v))
                     .ok_or("received_gravity_unavailable")?;
                 let size = scene::size(view, id).ok_or("body_size_unavailable")?;
-                let mass = Scene::body_mass(view, id, size)?;
+                let mass = scene.body_mass(view, id, size)?;
                 let inverse = std::array::from_fn(|i| {
                     12. / (mass * (size[(i + 1) % 3].powi(2) + size[(i + 2) % 3].powi(2)))
                 });
