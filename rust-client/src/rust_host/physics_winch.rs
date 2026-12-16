@@ -2,8 +2,8 @@
 //! An inactive or slack rope must not behave like a rod.
 use super::*;
 
-#[derive(Clone, Copy)]
-pub(super) struct Winch {
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Winch {
     target: f64,
     speed: f64,
     force: f64,
@@ -18,12 +18,13 @@ impl Winch {
         let speed = read_number(ctx, id, "WinchSpeed").unwrap_or(2.);
         let force = read_number_allow_inf(ctx, id, "WinchForce").unwrap_or(10000.);
         let response = read_number(ctx, id, "WinchResponsiveness").unwrap_or(45.);
-        if speed <= 0. || force <= 0. || response <= 0. {
-            return None;
-        }
-        let target = read_number(ctx, id, "WinchTarget")
-            .unwrap_or(5.)
-            .clamp(0., length);
+        let target = read_number(ctx, id, "WinchTarget").unwrap_or(5.);
+        Self::new(length,target,speed,force,response)
+    }
+
+    pub(crate) fn new(length:f64,target:f64,speed:f64,force:f64,response:f64) -> Option<Self> {
+        if speed <= 0. || force <= 0. || response <= 0. { return None; }
+        let target = target.clamp(0.,length);
         Some(Self {
             target,
             speed,

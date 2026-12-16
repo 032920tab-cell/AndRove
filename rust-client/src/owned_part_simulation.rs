@@ -976,13 +976,56 @@ mod scene_cache_tests {
     use rove_client_core::world::WorldStore;
 
     #[test]
-    fn owned_spring_constraint_reacts_and_limits_in_both_orders() {
+    fn owned_rope_slack_bounce_and_motor_caps() {
         let parents = HashMap::from([("Part".into(),"BasePart".into()),
-            ("SpringConstraint".into(),"Constraint".into())]);
+            ("RopeConstraint".into(),"Constraint".into())]);
         for reverse in [false,true] {
-            for (fixed,free,limit,cap,arm) in [(false,2.,false,48.,0.),(true,6.,false,48.,0.),
+            let (a,b) = if reverse {("b","a")} else {("a","b")};
+            let mut store = created(json!([
+                {"id":"ws","class_name":"Workspace","properties":{}},
+                {"id":"bob","class_name":"Part","parent":"ws","properties":{"Mass":2.}},
+                {"id":"base","class_name":"Part","parent":"ws","properties":{"Anchored":true,
+                    "CFrame":{"position":[4,0,0],"rotation_id":2}}},
+                {"id":"a","class_name":"Attachment","parent":"bob","received_creation_complete":true,"properties":{}},
+                {"id":"b","class_name":"Attachment","parent":"base","received_creation_complete":true,"properties":{}},
+                {"id":"rope","class_name":"RopeConstraint","parent":"ws","received_creation_complete":true,
+                    "properties":{"Enabled":true,"Attachment0":{"$ref":a},"Attachment1":{"$ref":b},
+                        "Length":5.,"Restitution":0.5}}
+            ]));
+            let scene = Scene::build(&store.view(),&parents);
+            for (seq,fields,speed,expected) in [
+                (7,json!({"Length":5.}),-4.,-4.),
+                (8,json!({"Length":4.}),-4.,2.),
+                (9,json!({"Length":4.}),3.,3.),
+                (10,json!({"Length":6.,"WinchEnabled":true,"WinchTarget":1.,
+                    "WinchSpeed":3.,"WinchForce":48.,"WinchResponsiveness":45.}),0.,0.1),
+                (11,json!({"WinchForce":10000.}),0.,3.),
+                (12,json!({"WinchTarget":5.}),0.,-3.),
+                (13,json!({"WinchEnabled":false}),0.,0.),
+            ] {
+                store.apply_delta(&json!({"version":1,"delta":true,"sequence":seq,"actions":[
+                    {"kind":"set","sequence":seq,"id":"rope","fields":fields}
+                ]})).unwrap();
+                let loads = scene.loads(&store.view(),"bob",[2.;3]).unwrap();
+                let start = PartFrame { id:1, position:[0.;3], rotation:rove_client_core::physics::IDENTITY_ROTATION,
+                    linear:[speed,0.,0.], angular:[0.;3] };
+                let out = dynamics::step_traced(&start,[2.;3],1./240.,0.,&loads,&[],&mut |_,_,_| {}).unwrap();
+                assert!((out.linear[0]-expected).abs()<1e-8,"{reverse} {seq} {out:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn owned_spring_and_rope_constraints_react_and_limit_in_both_orders() {
+        let parents = HashMap::from([("Part".into(),"BasePart".into()),
+            ("SpringConstraint".into(),"Constraint".into()),("RopeConstraint".into(),"Constraint".into())]);
+        for reverse in [false,true] {
+            let springs = [(false,2.,false,48.,0.),(true,6.,false,48.,0.),
                 (false,2.,false,1e6,0.),(false,4.,true,0.,0.),(true,4.,true,0.,0.),
-                (false,2.,false,1e6,1.),(true,2.,false,1e6,1.)] {
+                (false,2.,false,1e6,1.),(true,2.,false,1e6,1.)];
+            let ropes = [(false,2.,false,48.,1.),(false,2.,false,1e6,0.),(false,4.,true,0.,0.)];
+            for (rope,(fixed,free,limit,cap,arm)) in springs.into_iter().map(|s|(false,s))
+                .chain(ropes.into_iter().map(|r|(true,r))) {
                 let (a,b) = if reverse {("b","a")} else {("a","b")};
                 let store = created(json!([
                     {"id":"ws","class_name":"Workspace","properties":{"Gravity":0.}},
@@ -995,8 +1038,10 @@ mod scene_cache_tests {
                         "CFrame":{"position":[0,arm,0],"rotation_id":2}}},
                     {"id":"b","class_name":"Attachment","parent":"1:2","properties":{
                         "CFrame":{"position":[0,arm,0],"rotation_id":2}}},
-                    {"id":"spring","class_name":"SpringConstraint","parent":"ws","received_creation_complete":true,
+                    {"id":"drive","class_name":if rope {"RopeConstraint"} else {"SpringConstraint"},"parent":"ws","received_creation_complete":true,
                         "properties":{"Enabled":true,"Attachment0":{"$ref":a},"Attachment1":{"$ref":b},
+                            "Length":if limit {3.} else {6.},"WinchEnabled":true,"WinchForce":cap,"WinchTarget":free,
+                            "WinchSpeed":3.,"WinchResponsiveness":45.,"Restitution":0.,
                             "Stiffness":120.,"Damping":12.,"FreeLength":free,"MaxForce":cap,
                             "LimitsEnabled":limit,"MinLength":1.,"MaxLength":3.}}
                 ]));
@@ -1014,7 +1059,7 @@ mod scene_cache_tests {
                 assert_eq!(step.parts.len(),if fixed {1} else {2},"{}",owner.report());
                 let v = step.parts[0].linear[0];
                 let inv = (if fixed {0.5} else {0.75})*(1.+1.5*arm*arm);
-                let impulse = if limit {1./(h*inv)} else {
+                let impulse = if limit {1./(h*inv)} else if rope {(3_f64/inv).min(cap*h)} else {
                     (120.*(4.-free)/(1.+h*(12.+120.*h)*inv)).clamp(-cap,cap)*h
                 };
                 assert!((v-impulse/2.).abs()<1e-7,"{reverse} {fixed} {v} {impulse}");

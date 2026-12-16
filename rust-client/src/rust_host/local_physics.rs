@@ -31,7 +31,8 @@ mod position;
 mod loads;
 #[path = "physics_align.rs"]
 mod align;
-pub(crate) use align::OwnedPosition;
+pub(crate) use align::{OwnedPosition,DistanceDrive};
+pub(crate) use physics_winch::Winch;
 #[path = "physics_orientation.rs"]
 mod orientation;
 pub(crate) use orientation::OwnedOrientation;

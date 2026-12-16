@@ -681,9 +681,9 @@ fn attachment_pose(view: &WorldView, id: &str, part: &str) -> Option<crate::char
     None
 }
 
-type SpringEnd = (String,[f64;3]);
+type DistanceEnd = (String,[f64;3]);
 
-fn spring_ends(view:&WorldView,id:&str) -> Option<(SpringEnd,SpringEnd)> {
+fn distance_ends(view:&WorldView,id:&str) -> Option<(DistanceEnd,DistanceEnd)> {
     if field(view,id,"Enabled")==Some(json!(false)) { return None; }
     let root = workspace(view,id)?;
     let endpoint = |key| {
@@ -697,21 +697,34 @@ fn spring_ends(view:&WorldView,id:&str) -> Option<(SpringEnd,SpringEnd)> {
     (a.0!=b.0).then_some((a,b))
 }
 
-fn spring_drive(view:&WorldView,id:&str,offset:[f64;3],target:[f64;3])
+fn distance_drive(view:&WorldView,id:&str,offset:[f64;3],target:[f64;3])
     -> Option<crate::rust_host::frame_phases::local_physics::OwnedPosition> {
+    use crate::rust_host::frame_phases::local_physics::{DistanceDrive,Winch};
     let number = |key,default:f64| match field(view,id,key) {
-        Some(v) if key=="MaxForce" && v["$number"]=="inf" => Some(f64::INFINITY),
+        Some(v) if matches!(key,"MaxForce"|"WinchForce") && v["$number"]=="inf" => Some(f64::INFINITY),
         Some(v) => Some(v.as_f64()?.max(0.)),
         None => received::constructor_known(view,id).then_some(default),
     };
-    let limits = if field(view,id,"LimitsEnabled")==Some(json!(true)) {
-        let min = number("MinLength",0.)?;
-        Some((min,number("MaxLength",5.)?.max(min)))
-    } else { None };
+    let (distance,force) = if view.class_name(id)==Some("RopeConstraint") {
+        let length = number("Length",5.)?;
+        let restitution = number("Restitution",0.)?.min(1.);
+        let winch = if field(view,id,"WinchEnabled")==Some(json!(true)) {
+            Winch::new(length,number("WinchTarget",5.)?,number("WinchSpeed",2.)?,
+                number("WinchForce",10000.)?,number("WinchResponsiveness",45.)?)
+        } else { None };
+        // A zero-length rope pins all three axes rather than picking a radial axis.
+        ((length>0.).then_some(DistanceDrive::Rope {length,restitution,winch}),f64::INFINITY)
+    } else {
+        let limits = if field(view,id,"LimitsEnabled")==Some(json!(true)) {
+            let min = number("MinLength",0.)?;
+            Some((min,number("MaxLength",5.)?.max(min)))
+        } else { None };
+        (Some(DistanceDrive::Spring { stiffness:number("Stiffness",0.)?,
+            damping:number("Damping",0.)?,rest:number("FreeLength",1.)?,limits }),number("MaxForce",f64::INFINITY)?)
+    };
     Some(crate::rust_host::frame_phases::local_physics::OwnedPosition {
         offset,target,support:[0.;3],pivot:None,centered:false,axes:None,
-        gain:0.,speed:f64::INFINITY,force:number("MaxForce",f64::INFINITY)?,
-        spring:Some((number("Stiffness",0.)?,number("Damping",0.)?,number("FreeLength",1.)?,limits)),
+        gain:f64::INFINITY,speed:f64::INFINITY,force,distance,
     })
 }
 
@@ -855,7 +868,7 @@ impl Scene {
                     listeners.insert(shared_node_id(view, p));
                 }
             }
-            if n.class_name()=="SpringConstraint" {
+            if matches!(n.class_name(),"SpringConstraint"|"RopeConstraint") {
                 let Some(root) = node_workspace(view,&n) else { return };
                 for key in ["Attachment0","Attachment1"] {
                     let Some(reference) = n.property(key) else { continue };
@@ -1059,10 +1072,10 @@ impl Scene {
             .flat_map(|(first,drives)| drives.iter().map(move |drive| (first,drive)));
         for (first,drive) in candidates {
             let class = view.class_name(drive);
-            if class==Some("SpringConstraint") {
-                let Some((a,b)) = spring_ends(view,drive) else { continue };
+            if matches!(class,Some("SpringConstraint"|"RopeConstraint")) {
+                let Some((a,b)) = distance_ends(view,drive) else { continue };
                 if first.as_ref()!=a.0 || !active(&b.0) { continue; }
-                let Some(d) = spring_drive(view,drive,a.1,b.1) else { continue };
+                let Some(d) = distance_drive(view,drive,a.1,b.1) else { continue };
                 let row = ReactionDrive { id:drive.clone(),linear:None,angular:None,
                     alignment:Some(Alignment::Position(d)),reference_axes:false };
                 rows.push(Reaction { contact:None,reacts:true,first:first.clone(),
@@ -1146,16 +1159,16 @@ impl Scene {
         for force in forces {
             if coupled.iter().any(|r| r.drive.as_ref().is_some_and(|d| d.id == *force)) { continue; }
             match view.class_name(force) {
-                Some("SpringConstraint") => {
-                    let Some((mut a,mut b)) = spring_ends(view,force) else { continue };
+                Some("SpringConstraint"|"RopeConstraint") => {
+                    let Some((mut a,mut b)) = distance_ends(view,force) else { continue };
                     if a.0!=id { std::mem::swap(&mut a,&mut b); }
                     if field(view,&b.0,"Anchored")!=Some(json!(true)) {
-                        return Err("spring_requires_coupled_body");
+                        return Err("distance_requires_coupled_body");
                     }
-                    let missing = "spring_reference_unavailable";
+                    let missing = "distance_reference_unavailable";
                     let base = crate::character_contacts::received_frame(view,&b.0).ok_or(missing)?;
                     let goal = crate::character_contacts::mul(&base,&(b.1,rove_client_core::physics::IDENTITY_ROTATION)).0;
-                    let mut d = spring_drive(view,force,a.1,goal).ok_or(missing)?;
+                    let mut d = distance_drive(view,force,a.1,goal).ok_or(missing)?;
                     let node = view.read_only_node(&b.0).ok_or(missing)?;
                     if let Some(m) = crate::live_physics::SurfaceMotion::received(view,&node,base.0) {
                         d.support = m.linear;
@@ -1399,7 +1412,7 @@ impl Scene {
             let max = if rigid || limits.is_some() { f64::INFINITY } else { number("MaxForce")? };
             if max > 0. {
                 return Ok(Some(Alignment::Position(crate::rust_host::frame_phases::local_physics::OwnedPosition {
-                    target, support, spring:None, pivot:None, offset: arm, axes: limits, force: max,
+                    target, support, distance:None, pivot:None, offset: arm, axes: limits, force: max,
                     centered: flag("ApplyAtCenterOfMass")?,
                     gain: if rigid { f64::INFINITY } else { number("Responsiveness")?.clamp(1.,200.)*0.8 },
                     speed: if rigid { f64::INFINITY } else { number("MaxVelocity")?.max(0.) },
