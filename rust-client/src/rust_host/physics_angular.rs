@@ -3,14 +3,21 @@
 use super::*;
 use geometry::assembly_inertia;
 
+pub(crate) type SpinInertia<'a> = ([f64;3],Option<&'a [[f64;3];3]>);
+
+pub(super) fn spin_response(rot:&[f64;9],(diagonal,tensor):SpinInertia<'_>,impulse:[f64;3]) -> [f64;3] {
+    let local = mul_mat_vec(&transpose_mat(rot),impulse);
+    mul_mat_vec(rot,match tensor {
+        Some(t) => assembly_inertia::multiply(*t,local),
+        None => std::array::from_fn(|i|local[i]*diagonal[i]),
+    })
+}
+
 pub(crate) fn pair_spin(
-    a: (&[f64;9], [f64;3], [f64;3]), b: (&[f64;9], [f64;3], [f64;3]),
+    a: (&[f64;9], SpinInertia<'_>, [f64;3]), b: (&[f64;9], SpinInertia<'_>, [f64;3]),
     target: [f64;3], limit: f64, old: [f64;3], relax: f64,
 ) -> Result<([f64;3],[f64;3],[f64;3]), &'static str> {
-    let response = |rot: &[f64;9], inverse: [f64;3], impulse| {
-        let local = mul_mat_vec(&transpose_mat(rot),impulse);
-        mul_mat_vec(rot,std::array::from_fn(|i| local[i]*inverse[i]))
-    };
+    let response = spin_response;
     let matrix = [[1.,0.,0.],[0.,1.,0.],[0.,0.,1.]].map(|axis|
         add3(response(a.0,a.1,axis),response(b.0,b.1,axis)));
     let delta = sub3(mul_mat_vec(b.0,target),sub3(a.2,b.2));
@@ -21,13 +28,20 @@ pub(crate) fn pair_spin(
 }
 
 pub(crate) fn aligned_spin(
-    rot: &[f64;9], free: [f64;3], inverse_moments: [f64;3], h: f64,
+    rot: &[f64;9], free: [f64;3], inverse_moments: [f64;3], tensor:Option<&[[f64;3];3]>, h: f64,
     corrections: &[orientation::OwnedCorrection], first: Option<&AngularDrive>,
     others: &[AngularDrive], impulses: &mut Vec<[f64;3]>,
 ) -> Result<[f64;3], &'static str> {
-    let inverse = std::array::from_fn(|i| std::array::from_fn(|j| {
-        (0..3).map(|k| rot[3*i+k]*rot[3*j+k]*inverse_moments[k]).sum()
-    }));
+    let inverse = if let Some(t) = tensor {
+        std::array::from_fn(|i| {
+            let axis = [rot[3*i],rot[3*i+1],rot[3*i+2]];
+            mul_mat_vec(rot,assembly_inertia::multiply(*t,axis))
+        })
+    } else {
+        std::array::from_fn(|i| std::array::from_fn(|j| {
+            (0..3).map(|k| rot[3*i+k]*rot[3*j+k]*inverse_moments[k]).sum()
+        }))
+    };
     let n = corrections.len() + usize::from(first.is_some()) + others.len();
     if n == 1 && !corrections.is_empty() {
         return Ok(add3(free, assembly_inertia::multiply(inverse,corrections[0].project(free,[0.;3],1.))));
@@ -49,7 +63,10 @@ pub(crate) fn aligned_spin(
                     AngularTarget::Constraint { target,local,max_torque,.. } => {
                         let goal = if local { mul_mat_vec(rot,target) } else { target };
                         let error = mul_mat_vec(&transpose_mat(rot),sub3(goal,current));
-                        let change = mul_mat_vec(rot,std::array::from_fn(|k| error[k]/inverse_moments[k]));
+                        let impulse = if let Some(t) = tensor {
+                            assembly_inertia::solve(*t,error).map_err(|_|"angular_drive_singular")?
+                        } else { std::array::from_fn(|k|error[k]/inverse_moments[k]) };
+                        let change = mul_mat_vec(rot,impulse);
                         align::cap(add3(*old,scale3(change,relax)),max_torque*h)
                     }
                     _ => {
@@ -121,8 +138,13 @@ impl AngularDrive {
     pub(crate) fn local_acceleration(
         &self, rot: &[f64; 9], speed: [f64; 3], external: [f64; 3], h: f64,
         others: &[Self], scratch: &mut Vec<LegacyMotor>, impulses: &mut Vec<[f64;3]>,
+        tensor: Option<&[[f64;3];3]>,
     ) -> Result<[f64; 3], &'static str> {
         let free = add3(speed, scale3(mul_mat_vec(rot, external), h));
+        if tensor.is_some() {
+            let current = aligned_spin(rot,free,self.inverse_moments,tensor,h,&[],Some(self),others,impulses)?;
+            return Ok(scale3(mul_mat_vec(&transpose_mat(rot),sub3(current,speed)),1./h));
+        }
         if let AngularTarget::Constraint { target, local, max_torque, .. } = self.target {
             let target = if local { mul_mat_vec(rot,target) } else { target };
             let transpose = transpose_mat(rot);
@@ -144,7 +166,7 @@ impl AngularDrive {
                     return Ok(std::array::from_fn(|i| external[i]+local[i]*self.inverse_moments[i]/h));
                 }
             }
-            let current = aligned_spin(rot,free,self.inverse_moments,h,&[],Some(self),others,impulses)?;
+            let current = aligned_spin(rot,free,self.inverse_moments,None,h,&[],Some(self),others,impulses)?;
             return Ok(scale3(mul_mat_vec(&transpose,sub3(current,speed)),1./h));
         }
         let motor = self.motor(rot, h);

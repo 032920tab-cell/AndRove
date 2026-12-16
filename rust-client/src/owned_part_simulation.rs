@@ -3754,6 +3754,76 @@ mod scene_cache_tests {
     }
 
     #[test]
+    fn owned_wedges_preserve_angular_momentum_across_reaction_motors() {
+        let parents = HashMap::from([("WedgePart".into(),"BasePart".into()),("Part".into(),"BasePart".into()),
+            ("AngularVelocity".into(),"Constraint".into()),("AlignOrientation".into(),"Constraint".into())]);
+        for class in ["AngularVelocity","AlignOrientation"] {
+            for reacts in [false,true] {
+                let store = created(json!([
+                    {"id":"ws","class_name":"Workspace","properties":{"Gravity":0.}},
+                    {"id":"1:1","class_name":"Part","parent":"ws","received_creation_complete":true,
+                        "properties":{"Mass":1.,"Size":{"$vector3":[6,6,6]},"NetworkOwnerV3":9,"CanCollide":false}},
+                    {"id":"1:2","class_name":"WedgePart","parent":"ws","received_creation_complete":true,
+                        "properties":{"Mass":2.,"Size":{"$vector3":[6,6,6]},"NetworkOwnerV3":9,"CanCollide":false}},
+                    {"id":"a","class_name":"Attachment","parent":"1:1","received_creation_complete":true,"properties":{}},
+                    {"id":"b","class_name":"Attachment","parent":"1:2","received_creation_complete":true,
+                        "properties":{"CFrame":{"position":[0,0,0],"rotation":[0,0,1,0,1,0,-1,0,0]}}},
+                    {"id":"drive","class_name":class,"parent":"ws","received_creation_complete":true,
+                        "properties":{"Attachment0":{"$ref":"a"},"Attachment1":{"$ref":"b"},"RelativeTo":1,
+                            "Mode":1,"MaxTorque":24.,"ReactionTorqueEnabled":reacts,"AngularVelocity":{"$vector3":[0,10,0]}}}
+                ]));
+                let view = store.view();
+                let mut owner = OwnedPartPoses::default();
+                for (id,x) in [("1:1",0.),("1:2",10.)] {
+                    owner.observe(&[json!({"kind":"OwnedPartCFrame","instance_id":id,"received_sequence":view.sequence(),
+                        "created_sequence":view.read_only_node(id).unwrap().created_sequence(),"received_owner":9,
+                        "cframe":{"$cframe":{"position":[x,0,0],"rotation":[1,0,0,0,1,0,0,0,1]}}})]);
+                }
+                owner.advance(&view,&parents,9,true,0.);
+                let step = owner.advance(&view,&parents,9,true,1./240.);
+                assert_eq!(step.parts.len(),2,"{class} {:?}",owner.simulation.skipped);
+                let [_,y,z] = step.parts[0].angular;
+                let [_,b,c] = step.parts[1].angular;
+                assert!((6.*y.hypot(z)-0.1).abs()<1e-7,"{class} {:?}",step.parts);
+                if reacts {
+                    assert!((6.*y+10.*b-2.*c).abs()<1e-7 && (6.*z+10.*c-2.*b).abs()<1e-7,
+                        "{class} {:?}",step.parts);
+                } else { assert_eq!(step.parts[1].angular,[0.;3]); }
+            }
+        }
+    }
+
+    #[test]
+    fn owned_wedges_respect_angular_motor_torque_caps() {
+        let parents = HashMap::from([("WedgePart".into(),"BasePart".into()),
+            ("AngularVelocity".into(),"Constraint".into()),("BodyAngularVelocity".into(),"BodyMover".into())]);
+        for legacy in [true,false] {
+            let store = created(json!([
+                {"id":"ws","class_name":"Workspace","properties":{"Gravity":0.}},
+                {"id":"ramp","class_name":"WedgePart","parent":"ws","received_creation_complete":true,
+                    "properties":{"Mass":2.,"Size":{"$vector3":[6,6,6]}}},
+                {"id":"at","class_name":"Attachment","parent":"ramp","received_creation_complete":true,"properties":{}},
+                {"id":"motor","class_name":if legacy {"BodyAngularVelocity"} else {"AngularVelocity"},
+                    "parent":"ramp","received_creation_complete":true,
+                    "properties":{"Attachment0":{"$ref":"at"},"RelativeTo":2,"P":10000.,
+                        "AngularVelocity":{"$vector3":[0,10,0]},
+                        "MaxTorque":if legacy {json!({"$vector3":[0,24,0]})} else {json!(24.)}}}
+            ]));
+            let view = store.view();
+            let loads = Scene::build(&view,&parents).loads(&view,"ramp",[6.;3]).unwrap();
+            let start = PartFrame {id:1,position:[0.;3],rotation:rove_client_core::physics::IDENTITY_ROTATION,
+                linear:[0.;3],angular:[0.;3]};
+            let out = dynamics::step_traced(&start,[6.;3],1./240.,0.,&loads,&[],&mut |_,_,_|{}).unwrap();
+            // Inertia in YZ is [[10,-2],[-2,10]]. A per-axis cap permits
+            // only Y torque; a magnitude cap scales the whole momentum.
+            let [x,y,z] = out.angular;
+            let (iy,iz) = (10.*y-2.*z,10.*z-2.*y);
+            assert!(x.abs()<1e-6 && (iy.hypot(iz)-0.1).abs()<1e-7 && iy>0. &&
+                if legacy {iz.abs()<1e-7} else {z.abs()<1e-7},"{legacy} {out:?}");
+        }
+    }
+
+    #[test]
     fn owned_wedges_use_mass_center_and_full_tensor_for_forces() {
         let parents = HashMap::from([("WedgePart".into(),"BasePart".into()),("CornerWedgePart".into(),"BasePart".into()),
             ("BodyThrust".into(),"BodyMover".into()),("VectorForce".into(),"Constraint".into()),

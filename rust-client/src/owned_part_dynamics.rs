@@ -598,7 +598,8 @@ pub(crate) fn step_interval(frame:&PartFrame, size:[f64;3], dt:f64, gravity:f64,
             let torque_accel = loads.moments_at(&result.rotation,start_time+dt-remaining,h,&mut external);
             corrections.clear();
             for drive in loads.orientations.iter().filter(|_| !retry) {
-                if let Some(c) = drive.prepare(result.position,&result.rotation,h,start_time+dt-remaining,loads.inverse_moments) {
+                if let Some(c) = drive.prepare(result.position,&result.rotation,h,start_time+dt-remaining,
+                    (loads.inverse_moments,loads.inverse_tensor.as_deref())) {
                     corrections.push(c);
                 }
             }
@@ -612,13 +613,13 @@ pub(crate) fn step_interval(frame:&PartFrame, size:[f64;3], dt:f64, gravity:f64,
                 let free = std::array::from_fn(|i| result.angular[i] + h *
                     (0..3).map(|j| result.rotation[3*i+j]*torque_accel[j]).sum::<f64>());
                 result.angular = crate::rust_host::frame_phases::local_physics::aligned_spin(
-                    &result.rotation,free,loads.inverse_moments,h,&corrections,
+                    &result.rotation,free,loads.inverse_moments,loads.inverse_tensor.as_deref(),h,&corrections,
                     primary.as_ref(),extra,&mut impulses)?;
                 [0.;3]
             } else if let Some(drive) = primary {
                 drive.local_acceleration(
                     &result.rotation, result.angular, torque_accel, h,
-                    extra, &mut motor_scratch, &mut impulses)?
+                    extra, &mut motor_scratch, &mut impulses,loads.inverse_tensor.as_deref())?
             } else { torque_accel };
             if angular.iter().any(|v| !v.is_finite() || v.abs() > 1e20) {
                 return Err("invalid_body_torque");
@@ -654,7 +655,7 @@ pub(crate) fn step_interval(frame:&PartFrame, size:[f64;3], dt:f64, gravity:f64,
                         (0..3).map(|j| result.rotation[3*i+j]*angular[j]).sum::<f64>());
                     if !corrections.is_empty() || loads.angular.is_some() {
                         pose.angular = crate::rust_host::frame_phases::local_physics::aligned_spin(
-                            &result.rotation,pose.angular,loads.inverse_moments,h,&corrections,
+                            &result.rotation,pose.angular,loads.inverse_moments,loads.inverse_tensor.as_deref(),h,&corrections,
                             primary.as_ref(),extra,&mut impulses)?;
                     }
                     if pass == 96 { break; }

@@ -135,7 +135,14 @@ pub(super) fn prepare(
                 let gravity = scene::gravity(view,&root).ok_or("received_gravity_unavailable")?;
                 let size = scene::size(view, id).ok_or("body_size_unavailable")?;
                 let mass = scene.body_mass(view, id, size)?;
-                let loads = scene.independent_loads(view,id,size,&rows,now-dt)?;
+                let mut loads = scene.independent_loads(view,id,size,&rows,now-dt)?;
+                // A passive reference may have no independent actuators
+                // but still needs its tensor for angular reaction impulses.
+                if loads.inverse_tensor.is_none() && matches!(loads.primitive,Some(3|4)) {
+                    use crate::rust_host::frame_phases::local_physics::{unit_primitive,inverse_wedge_tensor};
+                    let (_,tensor) = unit_primitive(size,loads.primitive.unwrap()).ok_or("invalid_wedge_inertia")?;
+                    loads.inverse_tensor = Some(Box::new(inverse_wedge_tensor(tensor,mass)?));
+                }
                 let inverse = scene::moments(size,loads.primitive.unwrap_or(1)).map(|m| 1./(mass*m));
                 members.push(Member {
                     id: id.clone(),
@@ -745,6 +752,8 @@ fn solve(
                         || matches!(row.alignment, Some(scene::Alignment::Orientation(_))),
                 );
                 let relax = 1. / degree[i][axis].max(degree[j][axis]) as f64;
+                let spin_a = (a.inverse,a.solved.loads.inverse_tensor.as_deref());
+                let spin_b = (inv_b,if reacts {b.solved.loads.inverse_tensor.as_deref()} else {None});
                 let (next, da, db) = if let Some(scene::Alignment::Position(d)) = &row.alignment {
                     let relax = if d.centered {
                         relax
@@ -774,7 +783,7 @@ fn solve(
                         impulse.map(|x| x / mass_b),
                     )
                 } else if let Some(scene::Alignment::Orientation(d)) = &row.alignment {
-                    d.pair(p, a.inverse, q, inv_b, h, *previous, relax)?
+                    d.pair(p, spin_a, q, spin_b, h, *previous, relax)?
                 } else if let Some(d) = &row.linear {
                     let inv = 1. / a.mass + 1. / mass_b;
                     let relative = std::array::from_fn(|k| p.linear[k] - q.linear[k]);
@@ -787,8 +796,8 @@ fn solve(
                     )
                 } else if let Some((target, limit)) = row.angular {
                     crate::rust_host::frame_phases::local_physics::pair_spin(
-                        (&p.rotation, a.inverse, p.angular),
-                        (&q.rotation, inv_b, q.angular),
+                        (&p.rotation, spin_a, p.angular),
+                        (&q.rotation, spin_b, q.angular),
                         target,
                         limit * h,
                         *previous,

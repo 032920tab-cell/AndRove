@@ -230,16 +230,13 @@ impl std::fmt::Debug for OwnedOrientation {
 }
 
 impl OwnedOrientation {
-    pub(crate) fn pair(&self, a: &crate::owned_part_poses::PartFrame, inv_a: [f64;3],
-        b: &crate::owned_part_poses::PartFrame, inv_b: [f64;3], h: f64, old: [f64;3], relax: f64)
+    pub(crate) fn pair(&self, a: &crate::owned_part_poses::PartFrame, inv_a: physics_angular::SpinInertia<'_>,
+        b: &crate::owned_part_poses::PartFrame, inv_b: physics_angular::SpinInertia<'_>, h: f64, old: [f64;3], relax: f64)
         -> Result<([f64;3],[f64;3],[f64;3]), &'static str> {
         let goal = mul_mat(&b.rotation,&self.drive.goal);
         let (target,limit) = self.drive.target_for_goal(a.position,&a.rotation,goal,h)
             .ok_or("alignment_target_invalid")?;
-        let spin = |rot: &[f64;9], inverse: [f64;3], impulse| {
-            let local = mul_mat_vec(&transpose_mat(rot),impulse);
-            mul_mat_vec(rot,std::array::from_fn(|i| local[i]*inverse[i]))
-        };
+        let spin = physics_angular::spin_response;
         let first = |v| spin(&a.rotation,inv_a,v);
         let second = |v| spin(&b.rotation,inv_b,v);
         let matrix = target.response_with(|v| add3(first(v),second(v)), |_| unreachable!(),true);
@@ -256,7 +253,7 @@ impl OwnedOrientation {
             kind, look, gain, speed, torque }, support }
     }
 
-    pub(crate) fn prepare(&self, pos: [f64;3], rot: &[f64;9], h: f64, elapsed: f64, inverse: [f64;3])
+    pub(crate) fn prepare(&self, pos: [f64;3], rot: &[f64;9], h: f64, elapsed: f64, inverse: physics_angular::SpinInertia<'_>)
         -> Option<OwnedCorrection> {
         // The supplied basis is the attachment at the start of this
         // interval. Advance it in world space before measuring drift;
@@ -270,12 +267,11 @@ impl OwnedOrientation {
             }
         }
         let (target,cap) = self.drive.target_for_goal(pos,rot,goal,h)?;
-        let apply = |v, inv| {
+        let momentum = |v| {
             let local = mul_mat_vec(&transpose_mat(rot),v);
-            mul_mat_vec(rot,std::array::from_fn(|i|
-                if inv { local[i]*inverse[i] } else { local[i]/inverse[i] }))
+            mul_mat_vec(rot,std::array::from_fn(|i|local[i]/inverse.0[i]))
         };
-        let matrix = target.response_with(|v| apply(v,true),|v| apply(v,false),false);
+        let matrix = target.response_with(|v|physics_angular::spin_response(rot,inverse,v),momentum,inverse.1.is_some());
         Some(OwnedCorrection { target, matrix, cap, support: self.support })
     }
 }
