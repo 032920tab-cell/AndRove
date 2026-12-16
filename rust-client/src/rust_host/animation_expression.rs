@@ -27,12 +27,67 @@ fn numeric_graph_formulas_reject_invalid_inputs_and_bound_work() {
     }
 }
 
+#[test]
+fn graph_math_matches_luau() {
+    let lua = Lua::new();
+    let defaults = serde_json::Map::new();
+    for expression in [
+        "-2^2 + 2^3^2",
+        "2^-3",
+        "-7%3 + 7%-3",
+        "-9//2",
+        "1.25e-2 + .5E+1",
+        "math.lerp(-3, 9, .25)",
+        "math.map(3, 1, 5, -2, 8)",
+        "math.max(-3, math.min(1, 8, -1), -4)",
+        "math.min(5)",
+        "math.sqrt(math.abs(-9)) + math.round(-1.5) + math.sign(0)",
+        "math.floor(-1.1) + math.ceil(2.3)",
+        "math.sin(math.pi/2) + math.cos(0)",
+        "math.deg(math.atan2(1, 1))",
+        "math.pow(3, 2) + math.rad(90)",
+    ] {
+        let expected = lua
+            .load(format!("return {expression}"))
+            .eval::<f64>()
+            .unwrap();
+        let actual = Formula::parse(expression, &defaults)
+            .unwrap()
+            .evaluate(None)
+            .unwrap();
+        assert!(
+            (actual - expected).abs() < 1e-12,
+            "{expression}: {actual} vs {expected}"
+        );
+    }
+    for invalid in [
+        "math.min()",
+        "math.abs(1,2)",
+        "math.max(1,)",
+        "math.random()",
+        "1e+",
+        "2^^2",
+    ] {
+        assert!(Formula::parse(invalid, &defaults).is_none(), "{invalid}");
+    }
+    for invalid in ["math.sqrt(-1)", "3%0", "2//0", "math.map(1,0,0,1,2)"] {
+        assert!(Formula::parse(invalid, &defaults)
+            .unwrap()
+            .evaluate(None)
+            .is_none());
+    }
+}
+
 pub(super) struct Formula(Vec<Op>);
 enum Op {
     Number(f64),
     Param(String, f64),
     Neg,
     Binary(u8),
+    UnaryMath(fn(f64) -> f64),
+    BinaryMath(fn(f64, f64) -> f64),
+    Lerp,
+    Map,
     Clamp,
 }
 
@@ -53,6 +108,63 @@ impl Parser<'_> {
         }
     }
 
+    fn math(&mut self, depth: usize) -> Option<()> {
+        let len = self
+            .rest
+            .bytes()
+            .take_while(u8::is_ascii_alphanumeric)
+            .count();
+        let (name, rest) = self.rest.split_at(len);
+        self.rest = rest;
+        if name == "pi" {
+            self.code.push(Op::Number(std::f64::consts::PI));
+            return Some(());
+        }
+        self.eat("(").then_some(())?;
+        self.expr(0, depth + 1)?;
+        if matches!(name, "min" | "max") {
+            // Fold as we go: argument count doesn't increase the evaluation stack.
+            while self.eat(",") {
+                self.expr(0, depth + 1)?;
+                self.code.push(Op::BinaryMath(if name == "min" {
+                    f64::min
+                } else {
+                    f64::max
+                }));
+            }
+            return self.eat(")").then_some(());
+        }
+        let (arity, op) = match name {
+            "abs" => (1, Op::UnaryMath(f64::abs)),
+            "sqrt" => (1, Op::UnaryMath(f64::sqrt)),
+            "round" => (1, Op::UnaryMath(f64::round)),
+            "floor" => (1, Op::UnaryMath(f64::floor)),
+            "ceil" => (1, Op::UnaryMath(f64::ceil)),
+            "sign" => (1, Op::UnaryMath(|x| if x == 0. { 0. } else { x.signum() })),
+            "sin" => (1, Op::UnaryMath(f64::sin)),
+            "cos" => (1, Op::UnaryMath(f64::cos)),
+            "tan" => (1, Op::UnaryMath(f64::tan)),
+            "asin" => (1, Op::UnaryMath(f64::asin)),
+            "acos" => (1, Op::UnaryMath(f64::acos)),
+            "atan" => (1, Op::UnaryMath(f64::atan)),
+            "deg" => (1, Op::UnaryMath(f64::to_degrees)),
+            "rad" => (1, Op::UnaryMath(f64::to_radians)),
+            "atan2" => (2, Op::BinaryMath(f64::atan2)),
+            "pow" => (2, Op::BinaryMath(f64::powf)),
+            "clamp" => (3, Op::Clamp),
+            "lerp" => (3, Op::Lerp),
+            "map" => (5, Op::Map),
+            _ => return None,
+        };
+        for _ in 1..arity {
+            self.eat(",").then_some(())?;
+            self.expr(0, depth + 1)?;
+        }
+        self.eat(")").then_some(())?;
+        self.code.push(op);
+        Some(())
+    }
+
     fn expr(&mut self, min: u8, depth: usize) -> Option<()> {
         if depth >= 32 || self.code.len() >= 128 {
             return None;
@@ -63,13 +175,8 @@ impl Parser<'_> {
         } else if self.eat("(") {
             self.expr(0, depth + 1)?;
             self.eat(")").then_some(())?;
-        } else if self.eat("math.clamp") {
-            for token in ["(", ",", ","] {
-                self.eat(token).then_some(())?;
-                self.expr(0, depth + 1)?;
-            }
-            self.eat(")").then_some(())?;
-            self.code.push(Op::Clamp);
+        } else if self.eat("math.") {
+            self.math(depth)?;
         } else {
             let first = *self.rest.as_bytes().first()?;
             let numeric = first.is_ascii_digit() || first == b'.';
@@ -87,6 +194,17 @@ impl Parser<'_> {
             if len == 0 {
                 return None;
             }
+            let mut len = len;
+            if numeric && self.rest[len..].starts_with(['e', 'E']) {
+                len += 1;
+                if self.rest[len..].starts_with(['+', '-']) {
+                    len += 1;
+                }
+                len += self.rest[len..]
+                    .bytes()
+                    .take_while(u8::is_ascii_digit)
+                    .count();
+            }
             let (token, rest) = self.rest.split_at(len);
             self.rest = rest;
             self.code.push(if numeric {
@@ -103,15 +221,21 @@ impl Parser<'_> {
             };
             let priority = match op {
                 b'+' | b'-' => 1,
-                b'*' | b'/' => 2,
+                b'*' | b'/' | b'%' => 2,
+                b'^' => 4,
                 _ => break,
             };
             if priority < min {
                 break;
             }
-            self.rest = &self.rest[1..];
-            self.expr(priority + 1, depth + 1)?;
-            self.code.push(Op::Binary(op));
+            let floor_div = self.rest.starts_with("//");
+            self.rest = &self.rest[if floor_div { 2 } else { 1 }..];
+            self.expr(if op == b'^' { priority } else { priority + 1 }, depth + 1)?;
+            self.code.push(if floor_div {
+                Op::BinaryMath(|a, b| (a / b).floor())
+            } else {
+                Op::Binary(op)
+            });
         }
         Some(())
     }
@@ -158,8 +282,32 @@ impl Formula {
                         b'-' => x - y,
                         b'*' => x * y,
                         b'/' => x / y,
+                        b'%' => x - (x / y).floor() * y,
+                        b'^' => x.powf(y),
                         _ => return None,
                     }
+                }
+                Op::UnaryMath(f) => {
+                    n -= 1;
+                    f(stack[n])
+                }
+                Op::BinaryMath(f) => {
+                    n -= 2;
+                    f(stack[n], stack[n + 1])
+                }
+                Op::Lerp => {
+                    n -= 3;
+                    let (a, b, t) = (stack[n], stack[n + 1], stack[n + 2]);
+                    if t == 1. {
+                        b
+                    } else {
+                        a + (b - a) * t
+                    }
+                }
+                Op::Map => {
+                    n -= 5;
+                    let s = &stack[n..];
+                    s[3] + (s[0] - s[1]) * (s[4] - s[3]) / (s[2] - s[1])
                 }
                 Op::Clamp => {
                     n -= 3;
