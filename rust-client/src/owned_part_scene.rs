@@ -253,7 +253,7 @@ fn touch_shape_node(view: &WorldView, node: &ReadOnlyNode) -> Option<i64> {
 
 /// The collision hulls a MeshPart or union replicates (PhysicalConfigData),
 /// when they decode; otherwise it touches with its box.
-fn touch_hulls(
+pub(crate) fn touch_hulls(
     node: &ReadOnlyNode,
     parents: &HashMap<String, String>,
 ) -> Option<Arc<crate::physical_config::Hulls>> {

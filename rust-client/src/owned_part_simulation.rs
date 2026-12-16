@@ -598,7 +598,10 @@ impl Simulation {
                 } else {
                     0.
                 };
-                let overlap = if margin > 0. {
+                let overlap = if let Some(mesh) = part.mesh.as_deref() {
+                    crate::rust_host::frame_phases::local_physics::mesh_sensor_overlap(
+                        &part.pose,target,mesh,margin)
+                } else if margin > 0. {
                     let mut near = part.pose;
                     near.size = near.size.map(|v| v + 2. * margin);
                     target.overlaps(&near)
@@ -611,7 +614,7 @@ impl Simulation {
                 let active = c.active.contains_key(&pair);
                 let flips = if !solid && !seat && path.len()>1 {
                     crate::rust_host::frame_phases::local_physics::character_sensor_flips(
-                        part.pose,path,target,active,overlap)
+                        part.pose,path,target,active,overlap,part.mesh.as_deref())
                 } else { usize::from(active!=overlap) };
                 if flips>0 {
                     let Some(first) = parse_guid(&part.id) else { continue };
@@ -5146,7 +5149,7 @@ mod scene_cache_tests {
             {"id":"1:9","class_name":"TouchTransmitter","parent":"1:8","properties":{}}
         ]));
         let parents = HashMap::from([("Part".into(),"BasePart".into())]);
-        let limb = |x| CharacterPart { id:"2:5".into(),generation:4,
+        let limb = |x| CharacterPart { mesh:None, id:"2:5".into(),generation:4,
             pose:PosedPrimitive {position:[x;3],rotation:[1.,0.,0.,0.,1.,0.,0.,0.,1.],size:[1.;3],shape:1} };
         let mut sim = Simulation::default();
         for (t,x,active) in [(1.,1.25,1),(2.,1.31,0)] {
@@ -5236,7 +5239,7 @@ mod scene_cache_tests {
         let parents = HashMap::from([("Part".into(),"BasePart".into())]);
         let view = store.view();
         let mut sim = Simulation::default();
-        let mut limbs:Vec<_> = (1..=16).map(|i| CharacterPart {
+        let mut limbs:Vec<_> = (1..=16).map(|i| CharacterPart { mesh:None,
             id:format!("4:{i}"),generation:i,pose:PosedPrimitive {
                 position:[20.,0.,0.],rotation:[1.,0.,0.,0.,1.,0.,0.,0.,1.],size:[0.5;3],shape:1,
             }
@@ -5270,6 +5273,45 @@ mod scene_cache_tests {
     }
 
     #[test]
+    fn character_touch_uses_moving_mesh_pieces_for_gaps_and_sweeps() {
+        let parents = HashMap::from([("MeshPart".into(),"TriangleMeshPart".into()),
+            ("TriangleMeshPart".into(),"BasePart".into()),("Part".into(),"BasePart".into())]);
+        let mut store = created(json!([
+            {"id":"1:1","class_name":"Workspace","received_creation_complete":true,"properties":{}},
+            {"id":"1:8","class_name":"Part","parent":"1:1","received_creation_complete":true,
+             "properties":{"Anchored":true,"CanTouch":true,"CanCollide":false,"Shape":1,"Size":{"$vector3":[1,1,1]},
+                "CFrame":{"position":[0,0,0],"rotation_id":2}}},
+            {"id":"1:9","class_name":"TouchTransmitter","parent":"1:8","properties":{}},
+            {"id":"rig","class_name":"Model","parent":"1:1","properties":{}},
+            {"id":"2:5","class_name":"MeshPart","parent":"rig","received_creation_complete":true,
+             "properties":{"Size":{"$vector3":[24,2,4]},"PhysicalConfigData":{"$bytes_hex":platform_hex(1)}}}
+        ]));
+        let mut cache = crate::character_contacts::CharacterPartsCache::default();
+        for (start,end,yaw,expected) in [
+            ([0.;3],[0.;3],0.,(0,0)),([0.,0.,-8.],[0.,0.,8.],0.,(0,0)),
+            ([-20.,0.,0.],[20.,0.,0.],0.,(2,2)),([0.;3],[0.;3],std::f64::consts::PI,(0,0)),
+            ([0.,0.,8.],[0.,0.,8.],std::f64::consts::PI,(1,1)),([8.,0.,0.],[8.,0.,0.],0.,(1,0))] {
+            let view=store.view();
+            let parts=cache.character_parts(&view,&parents,"rig","2:5",(end,rove_client_core::physics::IDENTITY_ROTATION));
+            assert_eq!(parts.len(),1);
+            let path=[crate::live_physics::ContactPoint{position:start,yaw},
+                crate::live_physics::ContactPoint{position:end,yaw:0.}];
+            let mut sim=Simulation::default();
+            sim.character_contacts_along(&view,&parents,"1:1",&parts,&path,1.);
+            assert_eq!((sim.character.begins,sim.character.ends),expected,"{start:?} {end:?} {yaw}");
+        }
+        let seq=store.view().sequence()+1;
+        store.apply_delta(&json!({"version":1,"delta":true,"sequence":seq,"actions":[
+            {"kind":"set","sequence":seq,"id":"2:5","fields":{"CollisionFidelity":2}}
+        ]})).unwrap();
+        let view=store.view();
+        let parts=cache.character_parts(&view,&parents,"rig","2:5",([0.;3],rove_client_core::physics::IDENTITY_ROTATION));
+        let mut sim=Simulation::default();
+        sim.character_contacts(&view,&parents,"1:1",&parts,1.);
+        assert_eq!(sim.character.begins,1);
+    }
+
+    #[test]
     fn character_touch_counts_disconnected_mesh_intervals_in_one_step() {
         let store = created(json!([
             {"id":"1:1","class_name":"Workspace","received_creation_complete":true,"properties":{}},
@@ -5284,7 +5326,7 @@ mod scene_cache_tests {
         for (start,end,width,counts) in [(-20.,20.,1.,(2,2)),(20.,-20.,1.,(2,2)),
             (-20.,8.,1.,(2,1)),(-8.,20.,1.,(2,2)),(-20.,20.,9.,(1,1)),(-20.,20.,8.,(1,1))] {
             let mut sim = Simulation::default();
-            let limb = CharacterPart {id:"2:5".into(),generation:4,pose:PosedPrimitive{
+            let limb = CharacterPart { mesh:None,id:"2:5".into(),generation:4,pose:PosedPrimitive{
                 position:[end,0.,0.],rotation:rove_client_core::physics::IDENTITY_ROTATION,
                 size:[width,1.,1.],shape:1}};
             let path = [start,end].map(|x|crate::live_physics::ContactPoint{position:[x,0.,0.],yaw:0.});
@@ -5306,7 +5348,7 @@ mod scene_cache_tests {
             {"id":"2:5","class_name":"Part","parent":"1:1","properties":{}}
         ]));
         let parents = HashMap::from([("Part".into(),"BasePart".into())]);
-        let limb = |x| CharacterPart { id:"2:5".into(),generation:4,
+        let limb = |x| CharacterPart { mesh:None, id:"2:5".into(),generation:4,
             pose:PosedPrimitive {position:[x,2.,0.],rotation:[1.,0.,0.,0.,1.,0.,0.,0.,1.],size:[0.5;3],shape:1} };
         let mut sim = Simulation::default();
         let view = store.view();
@@ -5362,7 +5404,7 @@ mod scene_cache_tests {
             {"id":"2:6","class_name":"Part","parent":"1:1","properties":{"CollisionGroup":"Default"}}
         ]));
         let parents = HashMap::from([("Part".into(), "BasePart".into())]);
-        let limbs = [5,6].map(|n| CharacterPart {
+        let limbs = [5,6].map(|n| CharacterPart { mesh:None,
             id: format!("2:{n}"), generation: n-1,
             pose: PosedPrimitive {position:[0.;3],rotation:[1.,0.,0.,0.,1.,0.,0.,0.,1.],size:[1.;3],shape:1},
         });
@@ -5393,7 +5435,7 @@ mod scene_cache_tests {
             {"id":"2:5","class_name":"MeshPart","parent":"1:1","properties":{"Size":{"$vector3":[1,1,1]}}}
         ]));
         let parents = HashMap::from([("Part".into(), "BasePart".into()), ("MeshPart".into(), "BasePart".into())]);
-        let limb = |x: f64, y: f64| crate::character_contacts::CharacterPart {
+        let limb = |x: f64, y: f64| crate::character_contacts::CharacterPart { mesh:None,
             id: "2:5".into(), generation: 4,
             pose: PosedPrimitive {position:[x,y,0.],rotation:[1.,0.,0.,0.,1.,0.,0.,0.,1.],size:[1.,1.,1.],shape:1},
         };
@@ -5435,7 +5477,7 @@ mod scene_cache_tests {
         ]));
         let parents = HashMap::from([("Part".into(), "BasePart".into()), ("Seat".into(), "Part".into()),
             ("VehicleSeat".into(), "BasePart".into())]);
-        let root = |x: f64| crate::character_contacts::CharacterPart {
+        let root = |x: f64| crate::character_contacts::CharacterPart { mesh:None,
             id: "2:5".into(), generation: 4,
             pose: PosedPrimitive {position:[x,2.2,0.],rotation:[1.,0.,0.,0.,1.,0.,0.,0.,1.],size:[2.,2.,1.],shape:1},
         };
@@ -5450,7 +5492,7 @@ mod scene_cache_tests {
             rove_client_core::replication_out::contact_batch(&[((2,5),(1,8),false)]).unwrap());
         // Standing on the seat's top face, a hair above it (a CanCollide seat
         // holds the body on top), still touches it: the seat's top is y 1.5.
-        let standing = |y: f64| crate::character_contacts::CharacterPart {
+        let standing = |y: f64| crate::character_contacts::CharacterPart { mesh:None,
             id: "2:5".into(), generation: 4,
             pose: PosedPrimitive {position:[0.,y,0.],rotation:[1.,0.,0.,0.,1.,0.,0.,0.,1.],size:[2.,2.,1.],shape:1},
         };
@@ -5483,7 +5525,7 @@ mod scene_cache_tests {
             {"id":"2:5","class_name":"Part","parent":"1:1","properties":{"Size":{"$vector3":[2,2,1]}}}
         ]));
         let parents = HashMap::from([("Part".into(), "BasePart".into())]);
-        let torso = |x: f64, z: f64| crate::character_contacts::CharacterPart {
+        let torso = |x: f64, z: f64| crate::character_contacts::CharacterPart { mesh:None,
             id: "2:5".into(), generation: 4,
             pose: PosedPrimitive {position:[x,4.5,z],rotation:[1.,0.,0.,0.,1.,0.,0.,0.,1.],size:[2.,2.,1.],shape:1},
         };

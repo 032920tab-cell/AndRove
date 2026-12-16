@@ -632,14 +632,19 @@ pub(crate) fn owned_pair_impulse(a:PairBody<'_>, b:PairBody<'_>, point:[f64;3], 
 pub(crate) fn owned_sensor_overlap(part:&Solid,target:&crate::owned_part_scene::Item,
     source:Option<&geometry::FixedGeometry>)->bool {
     let Some(mesh)=source else {return target.overlaps(part)};
+    mesh_sensor_overlap(part,target,mesh,0.)
+}
+
+pub(crate) fn mesh_sensor_overlap(part:&Solid,target:&crate::owned_part_scene::Item,
+    mesh:&geometry::FixedGeometry,margin:f64)->bool {
     let (Some(bounds),Some(shape))=(target.bounds,target.shape) else {return false};
     let post=Solid{position:bounds.center,rotation:bounds.rotation,size:scale3(bounds.half_size,2.),shape};
     let other=precise::relative_to(part,&post);
     if let Some(hulls)=&target.hulls {
         let local=geometry::FixedGeometry::from_hulls(hulls.scaled_to(post.size));
-        mesh.intersects_mesh(&local.at_pose(&other))==Some(true)
+        mesh.mesh_within(&local.at_pose(&other),margin,&mut 0)==Some(true)
     } else {
-        mesh.within_motion(&other,0.,&mut 0)==Some(true)
+        mesh.within_motion(&other,margin,&mut 0)==Some(true)
     }
 }
 
@@ -677,6 +682,11 @@ pub(crate) fn owned_sensor_crosses(
     let post = Solid { position: bounds.center, rotation: bounds.rotation,
         size: scale3(bounds.half_size, 2.), shape };
     let moving = owned_flight(start, end, size, dt, moving_shape,offset);
+    flight_crosses(moving,post,target,dt,source)
+}
+
+fn flight_crosses(moving: Flight, post: Solid, target: &crate::owned_part_scene::Item, dt:f64,
+    source:Option<&geometry::FixedGeometry>) -> bool {
     if let Some(mesh)=source {
         let other=target.hulls.as_ref().map(|h|geometry::FixedGeometry::from_hulls(h.scaled_to(post.size)));
         let radius=len3(sub3(post.position,moving.center))+len3(post.size)*0.5+dt*len3(moving.linear);
@@ -684,10 +694,6 @@ pub(crate) fn owned_sensor_crosses(
         return mesh_interval(mesh,other.as_ref(),dt,len3(moving.linear)+rate*radius,
             &mut 0,&mut 256,|t|precise::relative_to(&moving.sample(t,&mut SpinCursor::default()).0,&post));
     }
-    flight_crosses(moving, post, target, dt)
-}
-
-fn flight_crosses(moving: Flight, post: Solid, target: &crate::owned_part_scene::Item, dt:f64) -> bool {
     if let Some(hulls) = &target.hulls {
         let mesh = geometry::FixedGeometry::from_hulls(hulls.scaled_to(post.size));
         return mesh_interval(&mesh, None, dt, moving.speed_bound() + len3(moving.linear),
@@ -717,7 +723,7 @@ pub(crate) fn translation_flips(part: Solid, end:[f64;3], source:Option<&geometr
 // A limb follows the root's pivot, not the chord between its endpoints.
 pub(crate) fn character_sensor_flips(
     part: Solid, path: &[crate::live_physics::ContactPoint], target: &crate::owned_part_scene::Item,
-    active: bool, overlap: bool,
+    active: bool, overlap: bool, source: Option<&geometry::FixedGeometry>,
 ) -> usize {
     let (Some(bounds),Some(shape)) = (target.bounds,target.shape) else { return usize::from(active != overlap) };
     let post = Solid { position:bounds.center, rotation:bounds.rotation,
@@ -734,13 +740,13 @@ pub(crate) fn character_sensor_flips(
             rotation:mul_mat(&turn,&part.rotation), ..part }
     };
     let mut start = pose(&path[0]);
-    let mut inside = target.overlaps(&start);
+    let mut inside = owned_sensor_overlap(&start,target,source);
     let mut flips = usize::from(active != inside);
     for (i,w) in path.windows(2).enumerate() {
         let to = pose(&w[1]);
-        let next = if i+2 == path.len() { overlap } else { target.overlaps(&to) };
+        let next = if i+2 == path.len() { overlap } else { owned_sensor_overlap(&to,target,source) };
         let straight = w[0].yaw == w[1].yaw;
-        if let Some(count) = straight.then(|| translation_flips(start,to.position,None,target,inside,next)).flatten() {
+        if let Some(count) = straight.then(|| translation_flips(start,to.position,source,target,inside,next)).flatten() {
             flips += count;
         } else if inside != next {
             flips += 1;
@@ -753,9 +759,9 @@ pub(crate) fn character_sensor_flips(
                 linear:sub3(w[1].position,w[0].position), angular:[0.,w[1].yaw-w[0].yaw,0.],
                 tumble:None, offset:0. };
             let crossed = if inside {
-                (flight.angular[1]!=0. || target.hulls.is_some()) && flight_separates(flight,target,1.,None)
+                (!straight || target.hulls.is_some() || source.is_some()) && flight_separates(flight,target,1.,source)
             } else {
-                flight_crosses(flight,post,target,1.)
+                flight_crosses(flight,post,target,1.,source)
             };
             if crossed { flips += 2; }
         }

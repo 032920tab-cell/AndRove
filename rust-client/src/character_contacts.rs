@@ -18,6 +18,7 @@ const MAX_PARTS: usize = 128;
 
 #[derive(Clone, Debug)]
 pub(crate) struct CharacterPart {
+    pub mesh: Option<std::sync::Arc<crate::rust_host::geometry::FixedGeometry>>,
     pub id: String,
     pub generation: u64,
     pub pose: PosedPrimitive,
@@ -226,11 +227,16 @@ fn structure(
     let touch = offsets.iter().filter_map(|(id, frame)| {
         let (position,rotation) = *frame;
         if scene::field(view, id, "CanTouch") == Some(json!(false)) { return None; }
+        let node = view.read_only_node(id)?;
+        let size = scene::size(view, id)?;
+        let mesh = scene::touch_hulls(&node, parents).map(|hulls| std::sync::Arc::new(
+            crate::rust_host::geometry::FixedGeometry::from_hulls(hulls.scaled_to(size))));
         Some(CharacterPart {
+            mesh,
             id: id.clone(),
-            generation: view.read_only_node(id)?.created_sequence()?,
+            generation: node.created_sequence()?,
             pose: PosedPrimitive {
-                position, rotation, size: scene::size(view, id)?,
+                position, rotation, size,
                 shape: scene::touch_shape(view, id).unwrap_or(1),
             },
         })
