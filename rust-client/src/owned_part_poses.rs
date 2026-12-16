@@ -99,6 +99,38 @@ fn is_a(class: &str, target: &str, parents: &HashMap<String, String>) -> bool {
     false
 }
 
+// Unresolved ancestry is not evidence that a joint is inactive. Keep the
+// existing guard until replication identifies the containing physics world.
+fn joint_root<'a>(view:&'a WorldView,mut id:&'a str) -> Option<(&'a str,&'a str)> {
+    for _ in 0..256 {
+        let class = view.class_name(id)?;
+        if matches!(class,"Workspace"|"WorldModel"|"JointsService") {
+            return Some((id,class));
+        }
+        id = view.parent(id)?;
+    }
+    None
+}
+
+fn inactive_link(view:&WorldView,joint:&str,parts:&[Option<Arc<str>>;2],legacy:bool) -> bool {
+    if parts[0].is_some() && parts[0]==parts[1] { return true; }
+    let root = joint_root(view,joint);
+    let mut world = match root {
+        Some((_,"JointsService")) if !legacy => return true,
+        Some((_,"JointsService")) | None => None,
+        Some((id,_)) => Some(id),
+    };
+    for part in parts.iter().flatten() {
+        let Some((id,class)) = joint_root(view,part) else { continue };
+        if class=="JointsService" || world.is_some_and(|w|w!=id) ||
+            (matches!(root,Some((_,"JointsService"))) && class!="Workspace") {
+            return true;
+        }
+        world = Some(id);
+    }
+    false
+}
+
 fn assembly_link(class:&str, parents:&HashMap<String,String>) -> bool {
     class == "WeldConstraint" || is_a(class,"JointInstance",parents)
         || (is_a(class,"Constraint",parents) && (class=="HingeConstraint" || !crate::owned_part_scene::two_end_drive(class)) && !matches!(class,
@@ -218,30 +250,27 @@ impl OwnedPartPoses {
                 }
                 return;
             }
-            if node.class_name() == "WeldConstraint" || is_a(node.class_name(), "JointInstance", parents) {
+            let legacy = is_a(node.class_name(),"JointInstance",parents);
+            let parts = if node.class_name() == "WeldConstraint" || legacy {
                 // Use the same endpoint precedence as the received weld solver.
-                for (name, internal) in [("Part0","Part0Internal"),("Part1","Part1Internal")] {
+                [("Part0","Part0Internal"),("Part1","Part1Internal")].map(|(name,internal)| {
                     let endpoint = |key| {
                         let v = node.property(key)?;
                         Some(shared_node_id(view, v.get("$ref")?.as_str()?))
                     };
-                    let part = if node.class_name() == "WeldConstraint" {
+                    if node.class_name() == "WeldConstraint" {
                         endpoint(internal).or_else(|| endpoint(name))
-                    } else { endpoint(name) };
-                    if let Some(id) = part {
-                        connected.insert(id);
-                    }
-                }
+                    } else { endpoint(name) }
+                })
             } else {
-                for name in ["Attachment0", "Attachment1"] {
-                    if let Some(v) = node.property(name) {
-                        if let Some(att_id) = v.get("$ref").and_then(Value::as_str) {
-                            if let Some(part) = crate::owned_part_scene::attachment_part(view,att_id) {
-                                connected.insert(shared_node_id(view, part));
-                            }
-                        }
-                     }
-                }
+                ["Attachment0","Attachment1"].map(|key| {
+                    let reference = node.property(key)?;
+                    let part = crate::owned_part_scene::attachment_part(view,reference["$ref"].as_str()?)?;
+                    Some(shared_node_id(view,part))
+                })
+            };
+            if !inactive_link(view,node.id(),&parts,legacy) {
+                connected.extend(parts.into_iter().flatten());
             }
         });
         if characters.capacity() > characters.len().saturating_mul(4).max(16) {

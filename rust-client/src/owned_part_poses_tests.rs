@@ -301,6 +301,52 @@ fn joint_enable_changes_release_and_reconnect_independent_parts() {
 }
 
 #[test]
+fn rigid_links_follow_container_membership_and_ignore_self_connections() {
+    for (class,k0,k1,a,b) in [
+        ("Weld","Part0","Part1","1:7","1:8"),
+        ("WeldConstraint","Part0Internal","Part1Internal","1:7","1:8"),
+        ("RigidConstraint","Attachment0","Attachment1","a","b"),
+    ] {
+        let mut store = world();
+        store.apply_delta(&json!({"version":1,"delta":true,"sequence":16,"actions":[
+            {"sequence":11,"kind":"create","node":{"id":"other","class_name":"WorldModel","parent":"workspace","properties":{}}},
+            {"sequence":12,"kind":"create","node":{"id":"1:8","class_name":"Part","parent":"other","properties":{}}},
+            {"sequence":13,"kind":"create","node":{"id":"a","class_name":"Attachment","parent":"1:7","properties":{}}},
+            {"sequence":14,"kind":"create","node":{"id":"b","class_name":"Attachment","parent":"1:8","properties":{}}},
+            {"sequence":15,"kind":"create","node":{"id":"service","class_name":"JointsService","properties":{}}},
+            {"sequence":16,"kind":"create","node":{"id":"joint","class_name":class,"parent":"workspace",
+                "properties":{k0:{"$ref":a},k1:{"$ref":b}}}}
+        ]})).unwrap();
+        let mut schema = parents();
+        schema.insert("RigidConstraint".into(),"Constraint".into());
+        let mut model = OwnedPartPoses::default();
+        model.ensure_topology(&store.view(),&schema);
+        assert!(model.topology.borrow().connected.is_empty(),"{class}: separate worlds");
+        for (seq,id,key,target,active) in [
+            (17,"1:8","Parent","workspace",true),
+            (18,"joint",k1,a,false),
+            (19,"joint",k1,b,true),
+            (20,"joint","Parent","other",false),
+            (21,"joint","Parent","service",class=="Weld"),
+            (22,"joint","Parent","workspace",true),
+        ] {
+            let delta = json!({"version":1,"delta":true,"sequence":seq,"actions":[
+                {"kind":"set","sequence":seq,"id":id,"fields":{key:{"$ref":target}}}
+            ]});
+            store.apply_delta(&delta).unwrap();
+            model.observe_replication(&SessionRecord {
+                packet_kind:131,world_sequence:seq,world_delta:delta.into(),events:vec![],
+                pings:vec![],tags:vec![],regions:vec![],metadata:vec![],property_changes:vec![],
+            });
+            model.ensure_topology(&store.view(),&schema);
+            for part in ["1:7","1:8"] {
+                assert_eq!(model.topology.borrow().connected.contains(part),active,"{class} {part} {seq}");
+            }
+        }
+    }
+}
+
+#[test]
 fn inactive_hinges_do_not_freeze_independent_parts() {
     for (parent,other) in [("workspace","bone"),("workspace","other_world_part"),("other_world","1:8")] {
         let mut store = world();
