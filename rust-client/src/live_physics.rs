@@ -1775,7 +1775,7 @@ struct SeatMount {
 
 impl ColliderMemo {
     fn seat_base(
-        welds: &HashMap<Arc<str>, WeldMemo, foldhash::fast::RandomState>,
+        welds: &mut HashMap<Arc<str>, WeldMemo, foldhash::fast::RandomState>,
         mount_cache: &mut Option<SeatMount>,
         view: &WorldView,
         parents: &HashMap<String, String>,
@@ -1794,11 +1794,34 @@ impl ColliderMemo {
         let reported_roots = ["PhysicsRepRootPart", "AssemblyRootPart"]
             .map(|key| received_reference(view.get_property(seat, key))
                 .filter(|id| id != seat && view.class_name(id).is_some()));
-        if mount_cache.as_ref().is_none_or(|mount| mount.seat != seat || mount.reported_roots != reported_roots) {
+        // A mount can be rewired before the next collision build. Refresh
+        // only its cached path on ordinary ticks, rediscovering the route
+        // when endpoints change. Keep disabled links on the path so a
+        // subsequent re-enable is visible without a full rebuild.
+        let mut reroute = mount_cache.as_ref().is_none_or(|mount|
+            mount.seat != seat || mount.reported_roots != reported_roots);
+        if let Some(mount) = mount_cache.as_ref().filter(|_| !reroute) {
+            for id in &mount.path {
+                let entry = welds.get_mut(id)?;
+                let Some(node) = view.read_only_node(id) else { return direct(seat) };
+                if entry.record.is(&node) && !socket_link(node.class_name()) { continue; }
+                let Some(current) = weld_offset(view, parents, &node) else { return direct(seat) };
+                reroute |= entry.offset.as_ref().is_none_or(|old|
+                    current.part0 != old.part0 || current.part1 != old.part1);
+                entry.offset = Some(current);
+                entry.record = node.record_mark();
+            }
+        }
+        if reroute {
             // Discover the chain once per collider build, never through
             // the occupant's own SeatWeld.
             let mut edges: HashMap<&str, Vec<(&str, &Arc<str>)>> = HashMap::new();
-            for (id, entry) in welds {
+            for (id, entry) in welds.iter_mut() {
+                let Some(node) = view.read_only_node(id) else { continue };
+                if !entry.record.is(&node) || socket_link(node.class_name()) {
+                    entry.offset = weld_offset(view, parents, &node);
+                    entry.record = node.record_mark();
+                }
                 let Some(w) = &entry.offset else { continue };
                 if received::name_is(view, id, "SeatWeld") { continue; }
                 edges.entry(&w.part0).or_default().push((&w.part1, id));
@@ -1841,18 +1864,8 @@ impl ColliderMemo {
             // Ancestor moves can detach a mount between collider builds.
             if received_workspace_id(view, id) != Some(workspace) { return direct(seat); }
             let entry = welds.get(id)?;
-            let Some(node) = view.read_only_node(id) else { return direct(seat) };
             let w = entry.offset.as_ref()?;
-            // Re-read edited transforms without following stale endpoints.
-            let offset = if entry.record.is(&node) && !socket_link(node.class_name()) {
-                (w.position, w.rotation)
-            } else {
-                let Some(current) = weld_offset(view, parents, &node) else { return direct(seat) };
-                if current.part0 != w.part0 || current.part1 != w.part1 {
-                    return direct(seat);
-                }
-                (current.position, current.rotation)
-            };
+            let offset = (w.position, w.rotation);
             let (parent, transform) = if w.part1 == part {
                 (w.part0.as_str(), offset)
             } else {
@@ -3541,7 +3554,7 @@ impl LocalPrediction {
             .chain(self.collider_memo.seat_welds.iter().rev().map(AsRef::as_ref));
         let mut pose = seat_pose(view, welds, root_key, self.released_seat_weld.as_deref(),
             class_parents, &mut self.seat_rig, |seat| ColliderMemo::seat_base(
-                &self.collider_memo.welds, &mut self.collider_memo.seat_mount, view, class_parents, seat));
+                &mut self.collider_memo.welds, &mut self.collider_memo.seat_mount, view, class_parents, seat));
         for control in controls {
             match control["kind"].as_str() {
                 Some("Gravity") => {
@@ -6791,6 +6804,39 @@ mod tests {
         ]})).unwrap();
         let moved = p.advance(&world.view(), &parents, "1:2", 42, 7, true, &[], 1.02).unwrap().unwrap();
         assert_eq!(moved.position, [25.,3.,10.]);
+        assert_eq!(p.collider_builds, 1);
+    }
+
+    #[test]
+    fn seat_switches_chassis_when_a_mount_is_rewired_between_builds() {
+        use serde_json::json;
+        let mut world = head_primary_world(7, true);
+        world.apply_delta(&json!({"version":1,"delta":true,"sequence":9,"actions":[
+            {"kind":"set","sequence":6,"id":"1:30","fields":{"Anchored":false}},
+            {"kind":"create","sequence":7,"node":{"id":"1:40","class_name":"Part","parent":"1:4",
+                "properties":{"Anchored":true,"CFrame":{"position":[20,1,10],"rotation_id":2}}}},
+            {"kind":"create","sequence":8,"node":{"id":"1:42","class_name":"Part","parent":"1:4",
+                "properties":{"Anchored":true,"CFrame":{"position":[35,1,10],"rotation_id":2}}}},
+            {"kind":"create","sequence":9,"node":{"id":"1:41","class_name":"WeldConstraint","parent":"1:40",
+                "properties":{"Part0Internal":{"$ref":"1:40"},"Part1Internal":{"$ref":"1:30"},
+                    "CFrame0":{"position":[2,0,0],"rotation_id":2},"Enabled":true}}}
+        ]})).unwrap();
+        let mut p = LocalPrediction::default();
+        let parents = test_parents();
+        for (seq, fields, x) in [
+            (10,json!({"Enabled":true}),22.),
+            (11,json!({"Part0Internal":{"$ref":"1:42"}}),37.),
+            (12,json!({"Part0Internal":{"$ref":"1:30"},"Part1Internal":{"$ref":"1:42"}}),33.),
+            (13,json!({"Enabled":false}),10.),
+            (14,json!({"Enabled":true}),33.),
+        ] {
+            world.apply_delta(&json!({"version":1,"delta":true,"sequence":seq,"actions":[
+                {"kind":"set","sequence":seq,"id":"1:41","fields":fields}
+            ]})).unwrap();
+            let frame = p.advance(&world.view(), &parents, "1:2", 42, 7, true, &[], 1. + seq as f64 * 0.01)
+                .unwrap().unwrap();
+            assert_eq!(frame.position, [x,3.,10.], "sequence {seq}");
+        }
         assert_eq!(p.collider_builds, 1);
     }
 
