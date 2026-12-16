@@ -73,7 +73,7 @@ fn mean_rotated(v:[f64;3], spin:[f64;3], time:f64, h:f64) -> [f64;3] {
 
 impl Loads {
     pub(crate) fn water_step(&self, grid:&crate::save_game::terrain::Liquid,
-        p:&mut PartFrame,size:[f64;3],gravity:f64,h:f64) -> bool {
+        p:&mut PartFrame,size:[f64;3],gravity:f64,h:f64,jointed:bool) -> bool {
         use crate::rust_host::geometry::{part_mass_properties,terrain_voxels::water};
         let shape=self.primitive.unwrap_or(1);
         let wet=water::received(grid,shape as u8,p.position,&p.rotation,size);
@@ -84,11 +84,16 @@ impl Loads {
         // Gravity is integrated later by the motion solver. Evaluate the
         // implicit water drag after gravity, then remove that advance.
         let mut velocity=p.linear;
-        velocity[1]+=gravity*h*(ratio-1.);
+        // For a jointed body the free buoyancy advance is not actual
+        // motion: another member can exactly balance it. Dampen only
+        // existing velocity until the joint has shared the impulse.
+        let advance=gravity*h*(ratio-1.);
+        if !jointed {velocity[1]+=advance;}
         let drag=h*ratio*(10.+0.3*dot(velocity,velocity).sqrt().min(60.));
         let stiffness=gravity*h*h*volume*wet.gradient/self.mass;
         p.linear=velocity.map(|v|v/(1.+drag));
         p.linear[1]=velocity[1]/(1.+drag+stiffness)+gravity*h;
+        if jointed {p.linear[1]+=advance;}
         let rotate=|v:[f64;3]| -> [f64;3] {
             std::array::from_fn(|i|(0..3).map(|j|p.rotation[3*i+j]*v[j]).sum())
         };
@@ -632,7 +637,7 @@ pub(crate) fn step_interval(frame:&PartFrame, size:[f64;3], dt:f64, gravity:f64,
                 buoyancy = 0.;
                 if let Some(grid)=&loads.water {
                     let vertical=result.linear[1];
-                    if loads.water_step(grid,&mut result,size,gravity,h) {
+                    if loads.water_step(grid,&mut result,size,gravity,h,false) {
                         // Apply lift over the same interval as gravity. Equal
                         // forces must cancel in position as well as velocity.
                         buoyancy=(result.linear[1]-vertical)/h;

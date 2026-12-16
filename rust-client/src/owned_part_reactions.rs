@@ -693,6 +693,7 @@ fn solve(
     }
     let mut water:Vec<_>=members.iter_mut().enumerate().filter_map(|(i,m)|
         m.solved.loads.water.take().map(|grid|(i,grid,m.solved.loads.acceleration[1],coupled(i),0.))).collect();
+    let mut water_lift=if water.is_empty() {Vec::new()} else {vec![0.;members.len()]};
     let air: Vec<_> = members.iter_mut().enumerate().filter_map(|(index,m)|
         m.solved.loads.air.take().map(|(field,start)|(index,field,start,m.solved.loads.acceleration[1],coupled(index)))).collect();
     let mut stacked = if air.is_empty() { Vec::new() } else { vec![false;members.len()] };
@@ -708,8 +709,9 @@ fn solve(
             let m=&mut members[*index];
             m.solved.loads.acceleration[1]=*baseline;
             let before=m.solved.frame.linear[1];
-            m.solved.loads.water_step(grid,&mut m.solved.frame,m.size,m.gravity,h);
+            m.solved.loads.water_step(grid,&mut m.solved.frame,m.size,m.gravity,h,*jointed);
             *lift=m.solved.frame.linear[1]-before;
+            water_lift[*index]=*lift;
             m.solved.frame.linear[1]=before;
             if !*jointed {
                 m.solved.loads.acceleration[1]+=*lift/h;
@@ -957,8 +959,17 @@ fn solve(
         if remaining>1e-12 { return Err("moving_contact_budget"); }
         for &(row,i,j,_) in &drives {
             if let Some(scene::Alignment::Position(d)) = &row.alignment {
-                if !d.has_stops() { continue; }
                 let [a,b] = members.get_disjoint_mut([i,j]).expect("distinct constraint ends");
+                // Replaying lift as continuous acceleration changes the
+                // displacement after the velocity solve. Restore hard
+                // distance bounds without applying the drive a second time.
+                if !d.has_stops() {
+                    if d.chain_stop() && !water.is_empty() && water_lift[i]!=water_lift[j] {
+                        d.settle_link(&mut a.solved.frame,a.mass,a.solved.loads.joint_inertia(a.inverse),
+                            Some((&mut b.solved.frame,b.mass,b.solved.loads.joint_inertia(b.inverse))),0.);
+                    }
+                    continue;
+                }
                 d.project_stops(&mut a.solved.frame,a.mass,a.solved.loads.joint_inertia(a.inverse),
                     Some((&mut b.solved.frame,b.mass,b.solved.loads.joint_inertia(b.inverse))),0.,h);
             }

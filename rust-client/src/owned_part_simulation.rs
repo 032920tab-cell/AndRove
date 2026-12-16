@@ -1170,6 +1170,44 @@ mod scene_cache_tests {
     }
 
     #[test]
+    fn received_water_submerged_float_supports_dry_rod_load() {
+        let parents=HashMap::from([("Part".into(),"BasePart".into()),("RodConstraint".into(),"Constraint".into())]);
+        let store=created(json!([
+            {"id":"ws","class_name":"Workspace","received_creation_complete":true,"properties":{"Gravity":120.}},
+            {"id":"1:1","class_name":"Part","parent":"ws","received_creation_complete":true,
+                "properties":{"Shape":1,"Size":{"$vector3":[2,2,2]},"Mass":4.,"NetworkOwnerV3":9,"CanCollide":false}},
+            {"id":"1:2","class_name":"Part","parent":"ws","received_creation_complete":true,
+                "properties":{"Shape":1,"Size":{"$vector3":[2,2,2]},"Mass":4.,"NetworkOwnerV3":9,"CanCollide":false}},
+            {"id":"a","class_name":"Attachment","parent":"1:1","received_creation_complete":true,"properties":{}},
+            {"id":"b","class_name":"Attachment","parent":"1:2","received_creation_complete":true,"properties":{}},
+            {"id":"rod","class_name":"RodConstraint","parent":"ws","received_creation_complete":true,
+                "properties":{"Enabled":true,"Length":4.,"Attachment0":{"$ref":"a"},"Attachment1":{"$ref":"b"}}}
+        ]));
+        let view=store.view();
+        let mut owner=OwnedPartPoses::default();
+        owner.receive_water(&water_packet(&[1,255,0,0,0,129,7,0]));
+        for (id,y) in [("1:1",6.),("1:2",10.)] {
+            owner.observe(&[json!({"kind":"OwnedPartCFrame","instance_id":id,"received_sequence":view.sequence(),
+                "created_sequence":view.read_only_node(id).unwrap().created_sequence(),"received_owner":9,
+                "cframe":{"$cframe":{"position":[-4,y,4],"rotation":[1,0,0,0,1,0,0,0,1]}}})]);
+        }
+        owner.advance(&view,&parents,9,true,0.);
+        for i in 1..=6 {
+            let out=owner.advance(&view,&parents,9,true,i as f64/60.);
+            assert_eq!(out.parts.len(),2,"{:?}",owner.simulation.skipped);
+            for (p,y) in out.parts.iter().zip([6.,10.]) {
+                assert!((p.position[1]-y).abs()<1e-7 && p.linear[1].abs()<1e-7,"{p:?}");
+            }
+        }
+        owner.receive_water(&water_packet(&[1,255,0,0,1,0]));
+        let out=owner.advance(&view,&parents,9,true,7./60.);
+        assert_eq!(out.parts.len(),2);
+        for p in &out.parts {
+            assert!((p.linear[1]+2.).abs()<1e-7,"{p:?}");
+        }
+    }
+
+    #[test]
     fn received_water_neutral_pairs_do_not_drift_or_accumulate_lift() {
         let parents=HashMap::from([("Part".into(),"BasePart".into()),("RodConstraint".into(),"Constraint".into())]);
         for (wind,joint) in [(false,false),(true,false),(false,true),(true,true)] {
