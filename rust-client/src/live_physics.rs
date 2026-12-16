@@ -1713,7 +1713,8 @@ struct WeldMemo {
 
 struct SeatMount {
     seat: String,
-    // Weld IDs from the seat toward the anchored assembly root.
+    reported_roots: [Option<String>; 2],
+    // Weld IDs from the seat toward the anchored or replicated root.
     path: Vec<Arc<str>>,
 }
 
@@ -1730,7 +1731,10 @@ impl ColliderMemo {
         if anchored(seat) {
             return direct(seat);
         }
-        if mount_cache.as_ref().is_none_or(|mount| mount.seat != seat) {
+        let reported_roots = ["PhysicsRepRootPart", "AssemblyRootPart"]
+            .map(|key| received_reference(view.get_property(seat, key))
+                .filter(|id| id != seat && view.class_name(id).is_some()));
+        if mount_cache.as_ref().is_none_or(|mount| mount.seat != seat || mount.reported_roots != reported_roots) {
             // Discover the chain once per collider build, never through
             // the occupant's own SeatWeld.
             let mut edges: HashMap<&str, Vec<(&str, &Arc<str>)>> = HashMap::new();
@@ -1743,15 +1747,15 @@ impl ColliderMemo {
             let mut queue = std::collections::VecDeque::from([seat]);
             let mut previous = HashMap::new();
             let mut path = Vec::new();
-            while let Some(mut part) = queue.pop_front() {
+            let mut source = None;
+            while let Some(part) = queue.pop_front() {
                 if anchored(part) {
-                    while part != seat {
-                        let (parent, id): (&str, &Arc<str>) = previous[part];
-                        path.push(Arc::clone(id));
-                        part = parent;
-                    }
-                    path.reverse();
+                    source = Some(part);
                     break;
+                }
+                if reported_roots[0].as_deref() == Some(part)
+                    || (source.is_none() && reported_roots[1].as_deref() == Some(part)) {
+                    source = Some(part);
                 }
                 for &(next, id) in edges.get(part).into_iter().flatten() {
                     if next != seat && !previous.contains_key(next) {
@@ -1760,7 +1764,15 @@ impl ColliderMemo {
                     }
                 }
             }
-            *mount_cache = Some(SeatMount { seat: seat.to_owned(), path });
+            if let Some(mut part) = source {
+                while part != seat {
+                    let (parent, id): (&str, &Arc<str>) = previous[part];
+                    path.push(Arc::clone(id));
+                    part = parent;
+                }
+                path.reverse();
+            }
+            *mount_cache = Some(SeatMount { seat: seat.to_owned(), reported_roots, path });
         }
         let mut part = seat;
         let mut relative = ([0.; 3], [1., 0., 0., 0., 1., 0., 0., 0., 1.]);
@@ -1787,7 +1799,15 @@ impl ColliderMemo {
             part = parent;
             if anchored(part) { break; }
         }
-        if part != seat && anchored(part) {
+        let pose_revision = |id: &str| {
+            let node = view.read_only_node(id)?;
+            Some(["CFrame", "ReplicationPV"].into_iter()
+                .filter_map(|key| node.metadata_u64("property_revisions", key)).max().unwrap_or(0))
+        };
+        if part != seat && (anchored(part)
+            || (mount_cache.as_ref()?.reported_roots.iter().any(|id| id.as_deref() == Some(part))
+                && pose_revision(part) >= pose_revision(seat)))
+        {
             if let Some(base) = direct(part) {
                 return Some(frame_mul(base, relative));
             }
@@ -5816,6 +5836,39 @@ mod tests {
             .expect("owned now");
         assert!((frame.position[0] - 5.0).abs() < 1e-6 && (frame.position[2] - 6.0).abs() < 1e-6, "{:?}", frame.position);
         assert_eq!(prediction.report()["accepted_pivots"], 1);
+    }
+
+    #[test]
+    fn loose_vehicle_uses_only_a_connected_received_root_and_the_newest_pose() {
+        for key in ["AssemblyRootPart", "PhysicsRepRootPart"] {
+            let mut world = head_primary_world(7, true);
+            world.apply_delta(&serde_json::json!({"version":1,"delta":true,"sequence":8,"actions":[
+                {"kind":"set","sequence":6,"id":"1:30","fields":{"Anchored":false,(key):{"$ref":"1:40"}}},
+                {"kind":"create","sequence":7,"node":{"id":"1:40","class_name":"Part","parent":"1:4",
+                    "properties":{"Anchored":false,"CFrame":{"position":[20,1,10],"rotation_id":2}}}},
+                {"kind":"create","sequence":8,"node":{"id":"1:41","class_name":"Weld","parent":"1:40",
+                    "properties":{"Part0":{"$ref":"1:30"},"Part1":{"$ref":"1:40"},
+                        "C0":{"position":[-2,0,0],"rotation_id":2},"C1":{"position":[0,0,0],"rotation_id":2}}}}
+            ]})).unwrap();
+            let parents = test_parents();
+            let mut p = LocalPrediction::default();
+            for (seq, id, fields, expected) in [
+                (9, "1:40", serde_json::json!({"ReplicationPV":{"position":[25,1,10],"rotation_id":32}}), [25.,3.,8.]),
+                (10, "1:30", serde_json::json!({"CFrame":{"position":[12,1,10],"rotation_id":2}}), [12.,3.,10.]),
+                (11, "1:40", serde_json::json!({"ReplicationPV":{"position":[30,1,10],"rotation_id":2}}), [32.,3.,10.]),
+                (12, "1:30", serde_json::json!({(key):{"$ref":"1:20"}}), [12.,3.,10.]),
+                (13, "1:30", serde_json::json!({"PhysicsRepRootPart":{"$ref":"1:20"},
+                    "AssemblyRootPart":{"$ref":"1:40"}}), [32.,3.,10.]),
+            ] {
+                world.apply_delta(&serde_json::json!({"version":1,"delta":true,"sequence":seq,"actions":[
+                    {"kind":"set","sequence":seq,"id":id,"fields":fields}
+                ]})).unwrap();
+                let frame = p.advance(&world.view(), &parents, "1:2", 42, 7, true, &[], 1. + seq as f64 * 0.01)
+                    .unwrap().unwrap();
+                assert_eq!(frame.position, expected, "{key} at {seq}");
+            }
+            assert_eq!(p.collider_builds, 1);
+        }
     }
 
     #[test]
