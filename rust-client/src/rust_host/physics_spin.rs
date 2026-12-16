@@ -801,7 +801,7 @@ impl Flight {
 
 // Tangential impulse with a compensating normal component so friction
 // cannot change the separating speed already chosen by restitution.
-fn owned_drag(frame: &mut crate::owned_part_poses::PartFrame, moments: [f64;3],
+fn owned_drag(frame: &mut crate::owned_part_poses::PartFrame, response:impl Fn([f64;3])->[f64;3],
     arm: [f64;3], n: [f64;3], friction: f64, normal_impulse: f64, belt: [f64;3]) {
     if friction <= 0. { return; }
     let velocity = add3(sub3(frame.linear,belt),cross3(frame.angular,arm));
@@ -811,14 +811,35 @@ fn owned_drag(frame: &mut crate::owned_part_poses::PartFrame, moments: [f64;3],
     let tangent = scale3(slide,-1./speed);
     let spin = |axis| {
         let local = mul_mat_vec(&transpose_mat(&frame.rotation),cross3(arm,axis));
-        mul_mat_vec(&frame.rotation,std::array::from_fn(|i| local[i]/moments[i]))
+        mul_mat_vec(&frame.rotation,response(local))
     };
     let normal_arm = cross3(arm,n);
-    let coupling = dot3(normal_arm,spin(tangent))/(1.+dot3(normal_arm,spin(n)));
-    let axis = sub3(tangent,scale3(n,coupling));
-    let turn = spin(axis);
-    let limit = friction*normal_impulse/(1.+friction*coupling).max(1e-10);
-    let drag = (speed/(1.+dot3(cross3(arm,tangent),turn))).min(limit);
+    let normal_spin = spin(n);
+    let compliance = 1.+dot3(normal_arm,normal_spin);
+    let projected = |dir| {
+        let turn = spin(dir);
+        let coupling = dot3(normal_arm,turn)/compliance;
+        (sub3(dir,scale3(n,coupling)),sub3(turn,scale3(normal_spin,coupling)),coupling)
+    };
+    let (mut axis,mut turn,mut coupling) = projected(tangent);
+    let mut resistance = 1.+dot3(cross3(arm,tangent),turn);
+    // An eccentric impact couples the two tangent directions. Eliminate
+    // the perpendicular slip while preserving the normal rebound, then
+    // bound the combined tangential impulse by the final normal load.
+    let across = cross3(n,tangent);
+    let cross = dot3(cross3(arm,across),turn);
+    let mut length = 1.;
+    if cross.abs()>1e-12 {
+        let (side,twist,extra) = projected(across);
+        let ratio = -cross/(1.+dot3(cross3(arm,across),twist));
+        axis = add3(axis,scale3(side,ratio));
+        turn = add3(turn,scale3(twist,ratio));
+        coupling += ratio*extra;
+        resistance += ratio*cross;
+        length = 1_f64.hypot(ratio);
+    }
+    let limit = friction*normal_impulse/(length+friction*coupling).max(1e-10);
+    let drag = (speed/resistance).min(limit);
     frame.linear = add3(frame.linear,scale3(axis,drag));
     frame.angular = add3(frame.angular,scale3(turn,drag));
 }
@@ -886,7 +907,7 @@ pub(crate) fn owned_box_impact(
     frame.linear = add3(frame.linear, scale3(n, impulse));
     frame.angular = scale3(mul_mat_vec(&frame.rotation, response(selected)), impulse);
     let belt = loads.belt(index,add3(frame.position,arm),n);
-    owned_drag(frame,moments,arm,n,friction,impulse,belt);
+    owned_drag(frame,response,arm,n,friction,impulse,belt);
     true
 }
 
@@ -1329,16 +1350,23 @@ pub(crate) fn owned_box_flight(
         if approach < 0. {
             let torque = cross3(arm, n);
             let local = mul_mat_vec(&transpose_mat(&frame.rotation), torque);
-            let response = mul_mat_vec(&frame.rotation, if matches!(shape,3|4) {
-                geometry::assembly_inertia::solve(tensor,local).map_err(|_|"invalid_wedge_inertia")?
-            } else { std::array::from_fn(|i| local[i] / moments[i]) });
+            // Normal and tangential impulses must use the same inverse
+            // inertia, including cross-axis terms for asymmetric solids.
+            let inverse = if matches!(shape,3|4) {
+                Some(inverse_wedge_tensor(tensor,1.)?)
+            } else { None };
+            let angular_response = |v:[f64;3]| match inverse {
+                Some(matrix) => geometry::assembly_inertia::multiply(matrix,v),
+                None => std::array::from_fn(|i|v[i]/moments[i]),
+            };
+            let response = mul_mat_vec(&frame.rotation,angular_response(local));
             let (friction, elasticity) = loads.contacts.get(index).copied().unwrap_or_default();
             let bounce = super::contact_restitution(-approach, elasticity);
             let impulse = -approach * (1. + bounce) / (1. + dot3(torque, response));
             frame.linear = add3(frame.linear, scale3(n, impulse));
             frame.angular = add3(frame.angular, scale3(response, impulse));
             let belt = loads.belt(index,add3(pivot,arm),n);
-            owned_drag(frame,moments,arm,n,friction,impulse,belt);
+            owned_drag(frame,angular_response,arm,n,friction,impulse,belt);
         }
     }
     Ok(elapsed)

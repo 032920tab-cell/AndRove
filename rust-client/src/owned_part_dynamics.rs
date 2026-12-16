@@ -1285,6 +1285,41 @@ mod tests {
     }
 
     #[test]
+    fn owned_corner_wedge_tip_friction_preserves_rebound_and_angular_impulse() {
+        let floor = OrientedSurface {node_id:"floor".into(),
+            bounds:OrientedBox::new([0.,-1.,0.],[50.,1.,50.],rove_client_core::physics::IDENTITY_ROTATION).unwrap()};
+        // Turn the pyramid upside down. Its apex is the unique contact.
+        let rotation = [1.,0.,0.,0.,-1.,0.,0.,0.,-1.];
+        let arm = [2.25,-4.5,2.25];
+        let tensor = [[6.975,1.35,-0.675],[1.35,8.55,1.35],[-0.675,1.35,6.975]];
+        for friction in [0.,0.2,1.] {
+            let loads = Loads {primitive:Some(4),contacts:vec![(friction,0.5)],..Default::default()};
+            let v = [8.,-24.,-3.];
+            let mut p = PartFrame {id:1,position:[0.,3.05,0.],rotation,linear:v,angular:[0.;3]};
+            let elapsed = crate::rust_host::frame_phases::local_physics::owned_box_flight(
+                &mut p,[6.;3],[0.;3],[0.;3],None,1./240.,std::slice::from_ref(&floor),&loads).unwrap();
+            assert!((elapsed-0.05/24.).abs()<1e-6,"{p:?}");
+            let j:[f64;3] = std::array::from_fn(|i|2.*(p.linear[i]-v[i]));
+            let rebound = p.linear[1]+p.angular[2]*arm[0]-p.angular[0]*arm[2];
+            assert!((rebound-12.).abs()<1e-5,"{friction} {rebound} {p:?}");
+            assert!(j[0].hypot(j[2])<=friction*j[1]+1e-7);
+            if friction>0. { assert!(j[0].hypot(j[2])>0.1); }
+            if friction == 1. {
+                assert!(j[0].hypot(j[2]) < friction*j[1]-1e-6, "{j:?}");
+                let vx = p.linear[0]+p.angular[1]*arm[2]-p.angular[2]*arm[1];
+                let vz = p.linear[2]+p.angular[0]*arm[1]-p.angular[1]*arm[0];
+                assert!(vx.hypot(vz)<1e-5,"residual slip: {vx} {vz}");
+            }
+            for i in 0..3 {
+                let (a,b) = ((i+1)%3,(i+2)%3);
+                let angular = arm[a]*j[b]-arm[b]*j[a];
+                // The sweep locates the contact within a microstud.
+                assert!((dot(tensor[i],p.angular)-angular).abs()<1e-4,"{friction} {i} {p:?}");
+            }
+        }
+    }
+
+    #[test]
     fn owned_cylinder_impact_balances_pitch_within_contact_patch() {
         let floor = OrientedSurface {node_id:"ground".into(),
             bounds:OrientedBox::new([0.,-1.,0.],[50.,1.,50.],rove_client_core::physics::IDENTITY_ROTATION).unwrap()};
