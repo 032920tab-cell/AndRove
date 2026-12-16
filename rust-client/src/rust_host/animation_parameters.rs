@@ -7,6 +7,17 @@ pub(super) struct LocalGraph {
     pub name: String,
     pub properties: serde_json::Map<String, Json>,
     pub defaults: serde_json::Map<String, Json>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub nodes: Vec<GraphNode>,
+}
+
+#[derive(serde::Serialize)]
+pub(super) struct GraphNode {
+    pub name: String,
+    pub properties: serde_json::Map<String, Json>,
+    pub attributes: serde_json::Map<String, Json>,
+    // Value nodes have no ordered pose inputs.
+    pub pins: Option<Vec<String>>,
 }
 
 pub(super) fn add_methods<M: UserDataMethods<TrackHandle>>(m: &mut M) {

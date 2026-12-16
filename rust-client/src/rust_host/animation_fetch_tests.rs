@@ -61,6 +61,41 @@ fn complete(lua: &Lua, clip: Json) {
 }
 
 #[test]
+fn graph_nodes_preserve_order_attributes_and_independent_pin_lists() {
+    let (lua, ctx, scheduler) = setup();
+    start(&lua, &scheduler, r#"
+        local provider=game:GetService("AnimationClipProvider")
+        local graph=Instance.new("AnimationGraphDefinition")
+        graph:SetAttribute("Speed",4)
+        local blend=Instance.new("AnimationNodeDefinition",graph)
+        blend.NodeId,blend.Name="blend","Movement"
+        blend.NodeType=Enum.AnimationNodeType.Blend1DNode
+        blend:SetOrderedInputPinNames({"Walk","Run"})
+        blend:SetAttribute("Threshold",.5)
+        local param=Instance.new("AnimationValueNodeDefinition",graph)
+        param.Name,param.NodeId="Rate","rate"
+        param:SetAttribute("Parameter","Speed")
+        local id=provider:RegisterAnimationClip(graph)
+        blend:RemoveInputPin("Run")
+        assert(provider:RegisterAnimationClip(graph)~=id)
+        graph:Destroy()
+        local copy=provider:GetAnimationClipAsync(id)
+        local a,b=unpack(copy:GetChildren())
+        assert(a.Name=="Movement" and a.NodeId=="blend" and a.NodeType==Enum.AnimationNodeType.Blend1DNode)
+        assert(a:GetAttribute("Threshold")==.5 and copy:GetAttribute("Speed")==4)
+        assert(b.Name=="Rate" and b.NodeId=="rate" and b:GetAttribute("Parameter")=="Speed")
+        assert(table.concat(a:GetOrderedInputPinNames(),",")=="Walk,Run")
+        assert(provider:RegisterAnimationClip(copy)==id)
+        a:RemoveInputPin("Run")
+        local other=provider:GetAnimationClipAsync(id)
+        assert(#other.Movement:GetOrderedInputPinNames()==2)
+        completed=true
+    "#);
+    finish(&lua, &ctx, &scheduler);
+    assert!(lua.globals().get::<bool>("completed").unwrap());
+}
+
+#[test]
 fn locally_registered_graph_copies_are_editable_and_do_not_request_assets() {
     let (lua, ctx, scheduler) = setup();
     start(&lua, &scheduler, r#"
@@ -266,6 +301,36 @@ fn large_result_is_built_across_bounded_frames() {
     assert!(lua.globals().get::<Value>("result").unwrap().is_userdata());
 }
 #[test]
+fn cancelled_graph_fetch_cleans_up_nodes_across_frame_boundaries() {
+    let (lua, ctx, scheduler) = setup();
+    let thread = start(&lua, &scheduler, r#"
+        local provider=game:GetService("AnimationClipProvider")
+        local graph=Instance.new("AnimationGraphDefinition")
+        for i=1,150 do
+            local n=Instance.new("AnimationNodeDefinition",graph)
+            n.NodeId=tostring(i)
+            n.NodeType=Enum.AnimationNodeType.SpeedNode
+        end
+        local id=provider:RegisterActiveAnimationClip(graph)
+        graph:Destroy()
+        provider:GetAnimationClipAsync(id)
+        escaped=true
+    "#);
+    ctx.borrow_mut().effects.clear();
+    step(&lua).unwrap();
+    let created = match state(&lua).borrow().pending[0].builder.as_ref().unwrap() {
+        Builder::Graph(_, ids) => ids.clone(),
+        Builder::Timeline(_) => panic!("expected graph"),
+    };
+    assert!((2..=NODES_PER_FRAME).contains(&created.len()));
+    lua.globals().set("pending", thread).unwrap();
+    lua.load("task.cancel(pending)").exec().unwrap();
+    finish(&lua, &ctx, &scheduler);
+    assert!(lua.globals().get::<Value>("escaped").unwrap().is_nil());
+    assert!(created.iter().all(|id| !ctx.borrow().nodes.is_live(id)));
+}
+
+#[test]
 fn cancelled_request_destroys_partial_tree_without_resuming_the_script() {
     let (lua, ctx, scheduler) = setup();
     let thread = start(
@@ -276,12 +341,10 @@ fn cancelled_request_destroys_partial_tree_without_resuming_the_script() {
     complete(&lua, large_clip(400));
     ctx.borrow_mut().effects.clear();
     step(&lua).unwrap();
-    let created = state(&lua).borrow().pending[0]
-        .builder
-        .as_ref()
-        .unwrap()
-        .created
-        .clone();
+    let created = match state(&lua).borrow().pending[0].builder.as_ref().unwrap() {
+        Builder::Timeline(tree) => tree.created.clone(),
+        Builder::Graph(_, _) => panic!("expected timeline"),
+    };
     assert!(!created.is_empty());
     lua.globals().set("pending", thread).unwrap();
     lua.load("task.cancel(pending)").exec().unwrap();

@@ -171,12 +171,39 @@ fn sequence(ctx: &WorldRef, id: &str) -> mlua::Result<Json> {
     )
 }
 
-// Local parameter-only graphs have no poses to compile. Keep their defaults
-// separate from the timeline cache; do not advertise support for evaluating
-// animation nodes that this player cannot play.
+// Snapshot authored definitions independently of timeline evaluation.
 fn register_graph(lua: &Lua, ctx: &WorldRef, id: &str, active: bool) -> mlua::Result<MultiValue> {
-    if !world::children(ctx, id).is_empty() {
-        return Err(err("Animation graph node evaluation is not supported"));
+    use mlua::ObjectLike as _;
+    let mut nodes = Vec::new();
+    let mut remaining = 64 * 1024usize;
+    for child in world::children(ctx, id) {
+        if !world::children(ctx, &child).is_empty() {
+            return Err(err("nested animation graph definitions are unsupported"));
+        }
+        let pins = if world::is_a(ctx, &child, "AnimationNodeDefinition") {
+            let Value::UserData(node) = world::instance(lua, ctx, &child)? else {
+                return Err(err("invalid animation graph node"));
+            };
+            Some(node.call_method::<Vec<String>>("GetOrderedInputPinNames", ())?)
+        } else if world::is_a(ctx, &child, "AnimationValueNodeDefinition") {
+            None
+        } else {
+            return Err(err("unsupported animation graph child"));
+        };
+        let attributes = ctx.borrow().nodes.get(&child).filter(|n| n.attributes_known)
+            .ok_or_else(|| err("animation node attributes are unavailable"))?.attributes.to_map();
+        let node = animation_parameters::GraphNode {
+            name: name(ctx, &child)?,
+            properties: serde_json::Map::from_iter([
+                ("NodeId".into(), world::get_property(ctx, &child, "NodeId")?),
+                ("NodeType".into(), world::get_property(ctx, &child, "NodeType")?),
+            ]),
+            attributes,
+            pins,
+        };
+        remaining = remaining.checked_sub(serde_json::to_vec(&node).map_err(mlua::Error::external)?.len())
+            .ok_or_else(|| err("animation graph exceeds local preview limits"))?;
+        nodes.push(node);
     }
     let defaults = {
         let world = ctx.borrow();
@@ -191,6 +218,7 @@ fn register_graph(lua: &Lua, ctx: &WorldRef, id: &str, active: bool) -> mlua::Re
             ("Priority".into(), world::get_property(ctx, id, "Priority")?),
         ]),
         defaults,
+        nodes,
     };
     let bytes = serde_json::to_vec(&graph).map_err(mlua::Error::external)?;
     if graph.name.len() > 1024 || bytes.len() > 64 * 1024 {

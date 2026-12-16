@@ -15,8 +15,54 @@ struct Pending {
     reference: String,
     thread: Option<mlua::Thread>,
     deadline: Instant,
-    builder: Option<animation_tree::Builder>,
+    builder: Option<Builder>,
     evaluator: bool,
+}
+enum Builder {
+    Timeline(animation_tree::Builder),
+    Graph(Rc<animation_parameters::LocalGraph>, Vec<String>),
+}
+
+impl Builder {
+    fn root(&self) -> &str {
+        match self {
+            Self::Timeline(tree) => tree.root.as_deref().unwrap(),
+            Self::Graph(_, ids) => &ids[0],
+        }
+    }
+
+    fn cleanup_one(&mut self, lua: &Lua, ctx: &WorldRef) -> mlua::Result<bool> {
+        match self {
+            Self::Timeline(tree) => tree.cleanup_one(lua, ctx),
+            Self::Graph(_, ids) => {
+                if let Some(id) = ids.pop() { world::destroy_instance(lua, ctx, &id)?; }
+                Ok(ids.is_empty())
+            }
+        }
+    }
+
+    fn advance(&mut self, lua: &Lua, ctx: &WorldRef) -> mlua::Result<bool> {
+        use mlua::ObjectLike as _;
+        let (graph, ids) = match self {
+            Self::Timeline(tree) => return tree.advance(lua, ctx),
+            Self::Graph(graph, ids) => (graph, ids),
+        };
+        if ids.is_empty() {
+            let root = world::create_animation_graph(lua, ctx, &graph.name,
+                graph.properties.clone(), &graph.defaults)?;
+            ids.push(world::instance_id(&root).ok_or_else(|| err("invalid graph root"))?);
+        } else {
+            let node = &graph.nodes[ids.len() - 1];
+            let class = if node.pins.is_some() { "AnimationNodeDefinition" } else { "AnimationValueNodeDefinition" };
+            let value = world::create_initialized_instance(lua, ctx, class, Some(&ids[0]),
+                Some((&node.name, node.properties.clone())), Some(&node.attributes))?;
+            ids.push(world::instance_id(&value).ok_or_else(|| err("invalid graph node"))?);
+            if let (Some(pins), Value::UserData(ud)) = (&node.pins, value) {
+                ud.call_method::<()>("SetOrderedInputPinNames", lua.create_sequence_from(pins.iter().cloned())?)?;
+            }
+        }
+        Ok(ids.len() > graph.nodes.len())
+    }
 }
 #[derive(Default)]
 struct State {
@@ -182,23 +228,7 @@ pub(super) fn step(lua: &Lua) -> mlua::Result<()> {
                     )
                 };
                 if let Some(graph) = graph {
-                    if bytes + 72 * 1024 > BYTES_PER_FRAME {
-                        queue.push_front(pending);
-                        break;
-                    }
-                    match world::create_animation_graph(
-                        lua, &pending.world, &graph.name, graph.properties.clone(), &graph.defaults,
-                    ) {
-                        Ok(value) => scheduler::resume(
-                            lua,
-                            pending.thread.take().unwrap(),
-                            MultiValue::from_vec(vec![Value::Boolean(true), value]),
-                        )?,
-                        Err(error) => fail(lua, &mut pending, &error.to_string())?,
-                    }
-                    bytes += 72 * 1024;
-                    waiting = 0;
-                    continue;
+                    pending.builder = Some(Builder::Graph(graph, Vec::new()));
                 } else if let Some(failure) = failure {
                     fail(lua, &mut pending, &failure)?;
                 } else if let Some(clip) = clip {
@@ -210,7 +240,7 @@ pub(super) fn step(lua: &Lua) -> mlua::Result<()> {
                         continue;
                     }
                     match animation_tree::Builder::new(clip) {
-                        Ok(builder) => pending.builder = Some(builder),
+                        Ok(builder) => pending.builder = Some(Builder::Timeline(builder)),
                         Err(error) => fail(lua, &mut pending, &error.to_string())?,
                     }
                 } else {
@@ -243,7 +273,7 @@ pub(super) fn step(lua: &Lua) -> mlua::Result<()> {
                 match builder.advance(lua, &pending.world) {
                     Ok(true) => {
                         let result =
-                            world::instance(lua, &pending.world, builder.root.as_ref().unwrap())?;
+                            world::instance(lua, &pending.world, builder.root())?;
                         scheduler::resume(
                             lua,
                             pending.thread.take().unwrap(),

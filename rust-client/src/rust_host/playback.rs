@@ -2904,6 +2904,9 @@ fn animator_load(
     }
     let clip = store.animation_clips.get(&reference).cloned();
     let graph = store.local_graphs.get(&reference).cloned();
+    if graph.as_ref().is_some_and(|g| !g.nodes.is_empty()) {
+        return Err(err("Animation graph node evaluation is not supported"));
+    }
     let requested = !reference.is_empty() && request_animation(&mut store, ctx, &reference);
     // A counter, not the live count: ids must stay unique after pruning,
     // since a track's signals are keyed by its id.
