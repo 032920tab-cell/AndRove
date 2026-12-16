@@ -2092,6 +2092,29 @@ fn moving_wall_cannot_push_a_walker_through_a_fixed_wall() {
 }
 
 #[test]
+fn moving_thin_rail_hits_between_torso_samples_at_the_actual_contact_height() {
+    for ball in [false, true] {
+        run_after(&format!(r#"
+            workspace.Gravity=0
+            local rail=block(-4,3.125,0,.1,.1,if {ball} then .1 else 6)
+            if {ball} then rail.Shape=Enum.PartType.Ball end
+            rail.Anchored=false
+            rail.AssemblyLinearVelocity=v(480,0,0)
+            h:Move(Vector3.zero,false)
+            root:BindToCollisionSummaries(function(rows)
+                for _,hit in rows do if hit.Part1==rail then contact=contact or hit end end
+            end)
+            steps(1)
+        "#),r#"
+            assert(contact,"rail crossed the torso")
+            assert(math.abs(contact.Time-3.2/480)<.00001,tostring(contact.Time))
+            assert(math.abs(contact.Point.X+.75)<.001 and contact.Normal.X>.99,tostring(contact.Point))
+            assert(math.abs(contact.Point.Y-3.125)<.001,tostring(contact.Point))
+        "#);
+    }
+}
+
+#[test]
 fn fast_side_impact_pushes_a_walker_instead_of_crossing_it() {
     for welded in [false,true] {
         run_after(&format!(r#"

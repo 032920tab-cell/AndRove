@@ -303,7 +303,7 @@ impl Shapes {
         best
     }
 
-    // Sweep the controller's sphere column in the other body's frame.
+    // Sweep the controller's capsule in the other body's frame.
     pub(super) fn moving_body_hit(
         &self, rider: &SimulatedAssembly, object: &SimulatedAssembly,
         object_index: usize, ignore: &CollisionFilter,
@@ -329,18 +329,20 @@ impl Shapes {
             let kind = ShapeKind::of("Part", Some(pose.shape));
             let Some(c) = Collider::new(kind, pose.position, pose.rotation, pose.size, false) else { continue };
             if sideways {
-                use crate::humanoid_motion::{body_spheres, Dimensions};
-                let dims = Dimensions { root_half: rider.collision_half(), leg: rider.foot_clearance };
-                let (ys, count, _) = body_spheres(rider.pos, &dims);
                 let dir = scale3(relative, 1. / travel);
-                for &y in &ys[..count] {
-                    let start = sub3([center[0], y, center[2]], relative);
-                    let Some((distance, normal)) = c.sphere_impact(start, dir, radius, travel) else { continue };
-                    if normal[1].abs() > 1e-6 { continue; }
-                    let time = distance / travel;
-                    let depth = (travel - distance).max(0.) * -dot3(dir, normal);
-                    if best.is_none_or(|old: BodyHit| time < old.time) {
-                        best = Some(BodyHit { time, normal, depth, member: piece.index, sphere_y: y });
+                let bottom = rider.pos[1] - rider.collision_half()[1] + radius;
+                let start = sub3([center[0], bottom, center[2]], relative);
+                let height = (center[1] - bottom).max(0.);
+                if let Some((distance, normal, y)) = c.capsule_impact(start, height, dir, radius, travel) {
+                    if normal[1].abs() <= 1e-6 {
+                        let time = distance / travel;
+                        let depth = (travel - distance).max(0.) * -dot3(dir, normal);
+                        if best.is_none_or(|old: BodyHit| time < old.time) {
+                            // swept_pair expects the endpoint frame, before it
+                            // rewinds both bodies to the contact fraction.
+                            let sphere_y = y + relative[1];
+                            best = Some(BodyHit { time, normal, depth, member: piece.index, sphere_y });
+                        }
                     }
                 }
             }

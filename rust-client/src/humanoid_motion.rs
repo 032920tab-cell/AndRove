@@ -813,17 +813,12 @@ pub(crate) fn body_radius(dims: &Dimensions) -> f64 {
     ((dims.root_half[0] + dims.root_half[2]) * 0.5).clamp(0.25, 4.0).min(dims.root_half[1].max(0.25))
 }
 
-/// Sphere centres along the body (root bottom to head top).
-pub(crate) fn body_spheres(p: Vec3, dims: &Dimensions) -> ([f64; 8], usize, f64) {
+/// Vertical capsule axis endpoints and radius (root bottom to head top).
+fn body_capsule(p: Vec3, dims: &Dimensions) -> (f64, f64, f64) {
     let r = body_radius(dims);
     let bottom = p[1] - dims.root_half[1] + r;
     let top = (p[1] + dims.root_half[1] + HEAD_ABOVE_ROOT - r).max(bottom);
-    let count = (((top - bottom) / r).ceil() as usize + 1).clamp(1, 8);
-    let mut ys = [0.0; 8];
-    for (i, y) in ys.iter_mut().enumerate().take(count) {
-        *y = if count == 1 { bottom } else { bottom + (top - bottom) * i as f64 / (count - 1) as f64 };
-    }
-    (ys, count, r)
+    (bottom, top, r)
 }
 
 /// Clip only lateral motion. Floor probes and the head sweep own vertical
@@ -839,11 +834,11 @@ fn sweep_body_sides(
         if horizontal < 1e-16 { return; }
         let length = (horizontal + delta[1] * delta[1]).sqrt();
         let dir = delta.map(|d| d / length);
-        let (ys, count, radius) = body_spheres(start, dims);
+        let (low, high, radius) = body_capsule(start, dims);
         let mut lo = std::array::from_fn(|i| start[i].min(end[i]) - radius);
         let mut hi = std::array::from_fn(|i| start[i].max(end[i]) + radius);
-        lo[1] = ys[0] + delta[1].min(0.) - radius;
-        hi[1] = ys[count - 1] + delta[1].max(0.) + radius;
+        lo[1] = low + delta[1].min(0.) - radius;
+        hi[1] = high + delta[1].max(0.) + radius;
         world.query(lo, hi, scratch);
         let mut limit = length;
         let mut best = None;
@@ -856,10 +851,10 @@ fn sweep_body_sides(
             if shape.kind == crate::collision_world::ShapeKind::Block
                 && shape.rotation[1] == 0. && shape.rotation[7] == 0.
             {
-                let half_axis = 0.5 * (ys[count - 1] - ys[0]);
+                let half_axis = 0.5 * (high - low);
                 let mut extended = *shape;
                 extended.half[1] += half_axis;
-                let mut center = [start[0], ys[0] + half_axis, start[2]];
+                let mut center = [start[0], low + half_axis, start[2]];
                 if let Some((t, n)) = extended.sphere_impact(center, dir, radius, limit) {
                     if n[1].abs() < 0.3 && dir[0] * n[0] + dir[2] * n[2] < -1e-9 {
                         // Map the hit on the extended face back to the actual
@@ -872,8 +867,8 @@ fn sweep_body_sides(
                 }
                 continue;
             }
-            let bottom = [start[0], ys[0], start[2]];
-            if let Some((t, n, y)) = shape.capsule_impact(bottom, ys[count - 1] - ys[0], dir, radius, limit) {
+            let bottom = [start[0], low, start[2]];
+            if let Some((t, n, y)) = shape.capsule_impact(bottom, high - low, dir, radius, limit) {
                 if n[1].abs() < 0.3 && dir[0] * n[0] + dir[2] * n[2] < -1e-9 {
                     limit = t;
                     best = Some((id, [start[0], y, start[2]], n));
@@ -910,8 +905,8 @@ fn resolve_body(world: &CollisionWorld, mut p: Vec3, v: &mut Vec3, dims: &Dimens
     let mut supported = false;
     let mut steep = false;
     for _ in 0..4 {
-        let (ys, count, r) = body_spheres(p, dims);
-        if let Some((contact, y)) = world.capsule_contact([p[0], ys[0], p[2]], ys[count - 1], r, scratch) {
+        let (low, high, r) = body_capsule(p, dims);
+        if let Some((contact, y)) = world.capsule_contact([p[0], low, p[2]], high, r, scratch) {
             let center = [p[0], y, p[2]];
             touch(contact.collider, Some(BodyContact {
                 point: std::array::from_fn(|k| center[k] + (contact.depth - r) * contact.normal[k]),
@@ -923,7 +918,7 @@ fn resolve_body(world: &CollisionWorld, mut p: Vec3, v: &mut Vec3, dims: &Dimens
             // it (no climbing over a ledge taller than the hip); in the air
             // the body slides off them.
             let walkable = n[1] >= params.max_slope_cos;
-            if walkable && n[1] >= 0.7 && y == ys[0] {
+            if walkable && n[1] >= 0.7 && y == low {
                 supported = true;
             } else if !walkable && n[1] >= 0.3 && !grounded {
                 steep = true;
