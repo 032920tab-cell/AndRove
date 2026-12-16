@@ -1278,6 +1278,42 @@ mod scene_cache_tests {
     }
 
     #[test]
+    fn owned_align_position_follows_turning_support_about_assembly_center() {
+        let parents = HashMap::from([("Part".into(),"BasePart".into()),
+            ("AlignPosition".into(),"Constraint".into())]);
+        let mut store = created(json!([
+            {"id":"ws","class_name":"Workspace","properties":{}},
+            {"id":"box","class_name":"Part","parent":"ws","properties":{"Mass":2.}},
+            {"id":"a","class_name":"Attachment","parent":"box","received_creation_complete":true,"properties":{}},
+            {"id":"base","class_name":"Part","parent":"ws","properties":{"Anchored":true,
+                "AssemblyCenterOfMass":{"$vector3":[3,3,0]},"CFrame":{"position":[4,1,0],"rotation_id":2},
+                "AssemblyAngularVelocity":{"$vector3":[0,0,1]}}},
+            {"id":"b","class_name":"Attachment","parent":"base","properties":{
+                "CFrame":{"position":[0,2,0],"rotation_id":2}}},
+            {"id":"drive","class_name":"AlignPosition","parent":"ws","received_creation_complete":true,
+                "properties":{"Attachment0":{"$ref":"a"},"Attachment1":{"$ref":"b"},"Mode":1,
+                    "ApplyAtCenterOfMass":true,"RigidityEnabled":true}}
+        ]));
+        let scene = Scene::build(&store.view(),&parents);
+        let rate = std::f64::consts::TAU;
+        for (seq,fields,expected) in [
+            (7,json!({"ReplicationPV":{"position":[4,1,0],"rotation":1,
+                "decoded_velocities":[[2,0,0],[0,0,rate]]}}),[3.5,4.,0.]),
+            (8,json!({"RotVelocity":{"$vector3":[0,0,-rate]}}),[3.5,2.,0.]),
+            (9,json!({"Velocity":{"$vector3":[0,0,0]}}),[6.,1.,0.]),
+        ] {
+            store.apply_delta(&json!({"version":1,"delta":true,"sequence":seq,"actions":[
+                {"kind":"set","sequence":seq,"id":"base","fields":fields}
+            ]})).unwrap();
+            let loads = scene.loads(&store.view(),"box",[2.;3]).unwrap();
+            let frame = PartFrame { id:1, position:[4.,3.,0.], rotation:rove_client_core::physics::IDENTITY_ROTATION,
+                linear:[0.;3], angular:[0.;3] };
+            let out = dynamics::step_traced(&frame,[2.;3],0.25,0.,&loads,&[],&mut |_,_,_| {}).unwrap();
+            for i in 0..3 { assert!((out.position[i]-expected[i]).abs()<0.001,"step {seq}: {out:?}"); }
+        }
+    }
+
+    #[test]
     fn owned_align_position_applies_point_impulses_and_tracks_attachment_goals() {
         let parents = HashMap::from([("Part".into(),"BasePart".into()),
             ("AlignPosition".into(),"Constraint".into())]);

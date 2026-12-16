@@ -7,6 +7,7 @@ pub(crate) struct OwnedPosition {
     pub offset: [f64;3],
     pub target: [f64;3],
     pub support: [f64;3],
+    pub pivot: Option<([f64;3], [f64;3])>,
     pub centered: bool,
     pub gain: f64,
     pub speed: f64,
@@ -16,8 +17,10 @@ pub(crate) struct OwnedPosition {
 
 impl OwnedPosition {
     pub(crate) fn reach(&self, p: [f64;3], dt: f64) -> f64 {
+        let spin_speed = self.pivot.map_or(0., |(center,spin)|
+            len3(cross3(spin,sub3(self.target,center))));
         (len3(sub3(self.target,p)) + len3(self.offset)).min(self.speed*dt)
-            + len3(self.support)*dt + len3(self.offset)
+            + (len3(self.support)+spin_speed)*dt + len3(self.offset)
     }
 
     pub(crate) fn project(&self, pose: &crate::owned_part_poses::PartFrame,
@@ -37,6 +40,17 @@ impl OwnedPosition {
         let (goal,support,arm_b,inv_mass) = if let Some((b,m,_)) = other {
             let r = mul_mat_vec(&b.rotation,self.target);
             (add3(b.position,r), add3(b.linear,cross3(b.angular,r)), r, 1./mass+1./m)
+        } else if let Some((center,spin)) = self.pivot {
+            // Average the rotating endpoint's velocity over this substep.
+            // A rigid row then lands exactly on its next arc sample.
+            let speed = len3(spin);
+            let axis = scale3(spin,speed.recip());
+            let offset = sub3(self.target,center);
+            let rotate = |v,t| mul_mat_vec(&axis_angle_matrix(axis,speed*t),v);
+            let arm = rotate(offset,elapsed);
+            let goal = add3(add3(center,scale3(self.support,elapsed)),arm);
+            let velocity = add3(self.support,scale3(sub3(rotate(arm,h),arm),h.recip()));
+            (goal,velocity,[0.;3],1./mass)
         } else {
             (add3(self.target,scale3(self.support,elapsed)), self.support, [0.;3], 1./mass)
         };

@@ -1108,6 +1108,7 @@ impl Scene {
                     let position = class == "AlignPosition";
                     let linear = class == "LinearVelocity" || position;
                     let mut reference_point = None;
+                    let mut pivot = None;
                     let mut support = [0.;3];
                     let relative = if orient || position {
                         match enum_field(view,force,"Mode",1).ok_or(missing)? {
@@ -1126,6 +1127,7 @@ impl Scene {
                             let Some(part) = attachment_part(view,b) else { continue };
                             if workspace(view,part) != workspace(view,id) { continue; }
                             let (offset,axes) = attachment_pose(view,b,part).ok_or(missing)?;
+                            let frame = if part != id { Some(received::frame(view,part).ok_or(missing)?) } else { None };
                             if spin || linear {
                                 if part == id { continue; }
                                 let anchored = field(view,part,"Anchored") == Some(json!(true));
@@ -1135,29 +1137,30 @@ impl Scene {
                                     return Err(if spin { "angular_reaction_requires_coupled_body" }
                                         else { "linear_reaction_requires_coupled_body" });
                                 }
-                                let velocity = if spin { "AssemblyAngularVelocity" } else { "AssemblyLinearVelocity" };
-                                support = if let Some(v) = view.get_property(part,velocity) {
-                                    vec3_ref(&v).ok_or(missing)?
-                                } else if anchored { [0.;3] } else {
-                                    let (v,w,_) = super::owned_part_poses::velocities(view,&view.read_only_node(part).ok_or(missing)?)?;
-                                    if spin { w } else { v }
-                                };
+                                let node = view.read_only_node(part).ok_or(missing)?;
+                                let origin = vec3_ref(&frame.as_ref().ok_or(missing)?["position"]).ok_or(missing)?;
+                                let motion = crate::live_physics::SurfaceMotion::received(view,&node,origin);
+                                if !anchored {
+                                    let has_linear = node.has_property("AssemblyLinearVelocity") || node.has_property("Velocity");
+                                    let has_spin = node.has_property("AssemblyAngularVelocity") || node.has_property("RotVelocity");
+                                    if (linear && !has_linear) || ((position || spin) && !has_spin) {
+                                        super::owned_part_poses::velocities(view,&node)?;
+                                    }
+                                }
+                                if let Some(m) = motion {
+                                    support = if spin { m.spin } else { m.linear };
+                                    if position && m.spin.iter().any(|v| v.abs()>1e-10) {
+                                        pivot = Some((m.center,m.spin));
+                                    }
+                                }
                             }
                             if part == id { (axes,true) } else {
-                                let frame = received::frame(view,part).ok_or(missing)?;
+                                let frame = frame.ok_or(missing)?;
                                 let r = received_rotation(&frame).ok_or(missing)?;
                                 if position {
                                     let center = vec3_ref(&frame["position"]).ok_or(missing)?;
                                     let delta = crate::character_contacts::mul(&([0.;3],r),&(offset,axes)).0;
                                     reference_point = Some(std::array::from_fn(|i| center[i]+delta[i]));
-                                    let w = if let Some(v) = view.get_property(part,"AssemblyAngularVelocity") {
-                                        vec3_ref(&v).ok_or(missing)?
-                                    } else if field(view,part,"Anchored")==Some(json!(true)) { [0.;3] }
-                                    else { super::owned_part_poses::velocities(view,&view.read_only_node(part).ok_or(missing)?)?.1 };
-                                    for i in 0..3 {
-                                        let (j,k) = ((i+1)%3,(i+2)%3);
-                                        support[i] += w[j]*delta[k] - w[k]*delta[j];
-                                    }
                                 }
                                 (crate::character_contacts::mul(&([0.;3],r), &([0.;3],axes)).1,false)
                             }
@@ -1171,7 +1174,10 @@ impl Scene {
                     }
                     if orient || position {
                         match Self::read_alignment(view,force,position,arm,axes,basis,reference_point,support,relative)? {
-                            Some(Alignment::Position(d)) => positions.push(d),
+                            Some(Alignment::Position(mut d)) => {
+                                d.pivot = pivot;
+                                positions.push(d);
+                            }
                             Some(Alignment::Orientation(d)) => orientations.push(d),
                             None => {}
                         }
@@ -1305,7 +1311,7 @@ impl Scene {
             let max = if rigid || limits.is_some() { f64::INFINITY } else { number("MaxForce")? };
             if max > 0. {
                 return Ok(Some(Alignment::Position(crate::rust_host::frame_phases::local_physics::OwnedPosition {
-                    target, support, offset: arm, axes: limits, force: max,
+                    target, support, pivot:None, offset: arm, axes: limits, force: max,
                     centered: flag("ApplyAtCenterOfMass")?,
                     gain: if rigid { f64::INFINITY } else { number("Responsiveness")?.clamp(1.,200.)*0.8 },
                     speed: if rigid { f64::INFINITY } else { number("MaxVelocity")?.max(0.) },
