@@ -4439,6 +4439,11 @@ fn rolling_supports_wake_pins_and_transformed_animation_goals() {
                 pair[1].AssemblyLinearVelocity=Vector3.new(0,0,-10)
             end
         "#).exec().unwrap();
+        // At a single solver sample each pivot is at rest. Avoid running
+        // physics repeatedly, but invalidate that decision on a long frame.
+        let before = ensure_state(&lua).borrow().runs;
+        tests::pump_frames(&lua, &ctx, &sched, 4, 1./60.);
+        assert_eq!(ensure_state(&lua).borrow().runs, before);
         if automatic {
             tests::pump_frames(&lua, &ctx, &sched, 1, 1./15.);
         } else {

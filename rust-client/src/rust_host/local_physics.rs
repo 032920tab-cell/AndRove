@@ -2416,7 +2416,7 @@ fn active_mechanical_constraint_parts(
             let moving = part_has_active_local_velocity(ctx, base) && {
                 let (origin,_) = read_part_frame(ctx, base)?;
                 let (v,w) = support_motion(ctx, base, origin, pivot);
-                support_point_moves(ctx, base, v, w) || spin.spin_load(&r,&s,w)
+                support_point_moves(ctx, base, v, w, dt, idle_support_dt) || spin.spin_load(&r,&s,w)
             };
             if !moving {
                 if read_gravity(ctx, world_root_id) == 0. { return None; }
@@ -2442,7 +2442,7 @@ fn active_mechanical_constraint_parts(
         let (origin, _) = read_part_frame(ctx, support)?;
         let (velocity, angular) = support_motion(ctx, support, origin, point);
         if !drive.support_load(frame, velocity, angular, u0, |speed| {
-            support_point_moves(ctx, support, speed, angular)
+            support_point_moves(ctx, support, speed, angular, dt, idle_support_dt)
         }) {
             return None;
         }
@@ -2461,9 +2461,20 @@ fn active_mechanical_constraint_parts(
 
 // If translation cancels orbital velocity at this instant, only the latter
 // rotates on the next substep.
-fn support_point_moves(ctx: &world::WorldRef, part: &str, speed: [f64; 3], angular: [f64; 3]) -> bool {
-    non_zero_vec3(speed) || (non_zero_vec3(angular)
-        && read_vec3_prop(ctx, part, "AssemblyLinearVelocity").is_some_and(non_zero_vec3))
+fn support_point_moves(
+    ctx: &world::WorldRef, part: &str, speed: [f64; 3], angular: [f64; 3],
+    dt: f64, idle_support_dt: &mut Option<f64>,
+) -> bool {
+    if non_zero_vec3(speed) { return true; }
+    if !non_zero_vec3(angular)
+        || !read_vec3_prop(ctx, part, "AssemblyLinearVelocity").is_some_and(non_zero_vec3)
+    {
+        return false;
+    }
+    // Virtual supports start at the source pose each frame. A single
+    // sample never advances to the point where cancellation breaks.
+    *idle_support_dt = Some(dt.max(MAX_SUBSTEP_DT));
+    substep_count(dt) > 1
 }
 
 // An aligned joint can still transmit motion. Ignore velocity along a
@@ -2483,7 +2494,6 @@ fn moving_support_load(
     let Some((point, frame)) = read_attachment_world_frame(ctx, att) else { return false };
     let Some((origin, _)) = read_part_frame(ctx, part) else { return false };
     let (velocity, angular) = support_motion(ctx, part, origin, point);
-    let point_moves = |speed| support_point_moves(ctx, part, speed, angular);
     if non_zero_vec3(angular) && matches!(class, "HingeConstraint" | "CylindricalConstraint"
         | "BallSocketConstraint" | "UniversalConstraint" | "TorsionSpringConstraint") {
         let Some((_, other)) = read_attachment_world_frame(ctx, other_att) else { return false };
@@ -2590,7 +2600,8 @@ fn moving_support_load(
             }
         }
         "TorsionSpringConstraint" => false,
-        "HingeConstraint" | "BallSocketConstraint" | "UniversalConstraint" => point_moves(velocity),
+        "HingeConstraint" | "BallSocketConstraint" | "UniversalConstraint" =>
+            support_point_moves(ctx, part, velocity, angular, dt, idle_support_dt),
         _ => {
             let Some((tip, other)) = read_attachment_world_frame(ctx, other_att)
                 else { return false };
