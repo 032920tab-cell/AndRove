@@ -285,11 +285,53 @@ fn live_touch_excludes_indirect_welds_and_rechecks_stationary_pairs() {
 }
 
 #[test]
+fn owned_movers_are_unique_and_scoped_to_their_world() {
+    let body = part("body","Body","ws",false,[1.;3],[-84.,211.,-544.]);
+    let (lua,first,_) = setup_with(false,vec![body.clone()]);
+    let (_other,second,_) = setup_with(false,vec![body]);
+    for _ in 0..3 { note_owned_mover(&lua,&first,"body"); }
+    assert_eq!(owned_movers(&lua,&first,"ws",None,false).len(),1);
+    assert!(owned_movers(&lua,&second,"ws",None,false).is_empty());
+    note_owned_mover(&lua,&second,"body");
+    assert!(owned_movers(&lua,&first,"ws",None,false).is_empty());
+    assert_eq!(owned_movers(&lua,&second,"ws",None,true).len(),1);
+}
+
+#[test]
+fn later_owned_movers_do_not_evict_an_active_sensor_contact() {
+    let extra = (0..300).map(|i| {
+        let pos = if i == 0 { [-84.,211.,-544.] } else { [i as f64*5.,80.,0.] };
+        let mut p = part(&format!("body{i}"),&format!("Body{i}"),"ws",false,[1.;3],pos);
+        p["server_owned"] = json!(true);
+        p
+    }).collect();
+    let (lua,ctx,sched) = setup_with(true,extra);
+    note_owned_mover(&lua,&ctx,"body0");
+    lua.load(r#"
+        seen = ""
+        workspace.Sensor.Touched:Connect(function(p) if p==workspace.Body0 then seen..="+" end end)
+        workspace.Sensor.TouchEnded:Connect(function(p) if p==workspace.Body0 then seen..="-" end end)
+    "#).exec().unwrap();
+    let check = |expected| {
+        step(&lua,&ctx).unwrap();
+        let result = scheduler::step(&lua,&sched,Instant::now(),Duration::from_millis(100));
+        assert!(result.errors.is_empty());
+        assert_eq!(eval::<String>(&lua,"return seen"),expected);
+    };
+    check("+");
+    for i in 1..300 { note_owned_mover(&lua,&ctx,&format!("body{i}")); }
+    check("+");
+    lua.load("assert(table.find(workspace.Sensor:GetTouchingParts(),workspace.Body0))").exec().unwrap();
+    lua.load("workspace.Body0.Anchored = true").exec().unwrap();
+    check("+-");
+}
+
+#[test]
 fn polling_a_temporarily_disabled_mover_keeps_ownership() {
     let mut mover = part("body","Body","ws",false,[2.;3],[-84.,211.,-544.]);
     mover["server_owned"] = json!(true);
     let (lua,ctx,sched) = setup_with(true,vec![mover]);
-    note_owned_mover(&lua,"body");
+    note_owned_mover(&lua,&ctx,"body");
     lua.load(r#"
         body, sensor = workspace.Body, workspace.Sensor
         body.CanTouch = false
@@ -573,7 +615,7 @@ fn moving_union_gap_and_round_sensor_corners_do_not_fire_touches() {
     ball["properties"]["Shape"]=json!(0);
     let (lua,ctx,sched)=setup_with(true,vec![house,ball,
         part("probe","Probe","ws",true,[2.,2.,1.],[100.,0.,0.])]);
-    note_owned_mover(&lua,"house");
+    note_owned_mover(&lua,&ctx,"house");
     lua.load(r#"
         hits, ends = 0, 0
         for _,sensor in {workspace.Probe, workspace.Ball} do
@@ -667,7 +709,7 @@ fn an_owned_part_a_script_moves_into_a_listening_part_fires_touched_and_touch_en
     lua.load("workspace.Hand.CFrame = CFrame.new(0, -255.5215, 450)").exec().unwrap();
     pump(&lua, &ctx, &sched, 2);
 
-    frame_phases::character_touch::note_owned_mover(&lua, "hand");
+    frame_phases::character_touch::note_owned_mover(&lua,&ctx, "hand");
     lua.load("workspace.Hand.CFrame = CFrame.new(0, -221.5235, 451.1351)").exec().unwrap();
     pump(&lua, &ctx, &sched, 1);
     assert_eq!(eval::<String>(&lua, "return table.concat(touched, ',')"), "Hand");

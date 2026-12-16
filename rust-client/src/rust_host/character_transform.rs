@@ -20,7 +20,7 @@ pub(super) fn prepare(
         supersede_owned_part_pose(lua, ctx, id);
         // This client simulates the part, so it finds the part's contacts
         // and fires Touched locally, as for its own character.
-        crate::rust_host::frame_phases::character_touch::note_owned_mover(lua, id);
+        crate::rust_host::frame_phases::character_touch::note_owned_mover(lua, ctx, id);
         return Ok(intent_queue_has_room(lua, ctx).then_some(intent));
     };
     prepare_bound(lua, ctx, id, target_frame, player, character).map(Some)

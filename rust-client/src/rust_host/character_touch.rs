@@ -28,8 +28,6 @@ use std::sync::Arc;
 
 /// Above this threshold, cull direct listeners with cached world bounds.
 const MAX_LISTENERS: usize = 2_048;
-/// Script-moved owned parts remembered at once (the oldest is forgotten first).
-const MAX_OWNED_MOVERS: usize = 256;
 /// Faces that meet count as touching, as Roblox's contact tolerance does.
 const CONTACT_MARGIN: f64 = 1.0e-3;
 
@@ -203,20 +201,32 @@ pub(crate) fn append_contacts(lua: &Lua, ctx: &world::WorldRef, id: &str, ids: &
     }
 }
 
-/// Received unanchored parts this client owns that a script moved by CFrame,
-/// oldest first.
-#[derive(Default)]
-struct OwnedMovers(Vec<String>);
+/// A Lua state can outlive the world and see the same instance IDs again.
+struct OwnedMovers {
+    world: u64,
+    ids: BTreeSet<Arc<str>>,
+    next_cleanup: usize,
+}
 
 /// Remember a received part this client owns that a script just moved, so its
 /// contacts with listening parts fire Touched and TouchEnded locally.
-pub(crate) fn note_owned_mover(lua: &Lua, id: &str) {
-    let mut movers = lua.remove_app_data::<OwnedMovers>().unwrap_or_default();
-    if !movers.0.iter().any(|known| known == id) {
-        if movers.0.len() >= MAX_OWNED_MOVERS {
-            movers.0.remove(0);
+pub(crate) fn note_owned_mover(lua: &Lua, ctx: &world::WorldRef, id: &str) {
+    let world = ctx.borrow();
+    let mut movers = lua.remove_app_data::<OwnedMovers>()
+        .filter(|m|m.world == world.uid)
+        .unwrap_or_else(|| OwnedMovers {
+            world: world.uid, ids: BTreeSet::new(), next_cleanup: 256,
+        });
+    if !movers.ids.contains(id) {
+        if let Some(shared) = world.nodes.shared_id(id) {
+            movers.ids.insert(shared);
         }
-        movers.0.push(id.to_owned());
+        // Without listeners there is no frame scan. Reclaim destroyed
+        // IDs on geometric growth instead of scanning on every write.
+        if movers.ids.len() >= movers.next_cleanup {
+            movers.ids.retain(|id| world.nodes.is_live(id));
+            movers.next_cleanup = movers.ids.len().saturating_mul(2).max(256);
+        }
     }
     lua.set_app_data(movers);
 }
@@ -224,23 +234,25 @@ pub(crate) fn note_owned_mover(lua: &Lua, id: &str) {
 /// The remembered movers that are still live, unanchored, touchable parts in
 /// Workspace and not part of `character`; the rest are forgotten.
 fn owned_movers(lua: &Lua, ctx: &world::WorldRef, workspace: &str, character: Option<&str>,
-    prune: bool) -> Vec<String> {
-    let eligible = |id: &String| {
+    prune: bool) -> Vec<Arc<str>> {
+    let eligible = |id: &Arc<str>| {
         ctx.borrow().nodes.is_live(id)
             && local_physics::read_bool(ctx, id, "Anchored") != Some(true)
             && in_workspace(ctx, id, workspace)
             && character.is_none_or(|character| !in_workspace(ctx, id, character))
     };
     if !prune {
-        return lua.app_data_ref::<OwnedMovers>().map(|m|
-            m.0.iter().filter(|id| eligible(id) && can_touch(ctx,id)).cloned().collect()
+        return lua.app_data_ref::<OwnedMovers>().filter(|m|m.world == ctx.borrow().uid).map(|m|
+            m.ids.iter().filter(|id| eligible(id) && can_touch(ctx,id)).cloned().collect()
         ).unwrap_or_default();
     }
-    let Some(mut movers) = lua.remove_app_data::<OwnedMovers>() else { return Vec::new() };
-    movers.0.retain(eligible);
+    let Some(mut movers) = lua.remove_app_data::<OwnedMovers>()
+        .filter(|m|m.world == ctx.borrow().uid) else { return Vec::new() };
+    movers.ids.retain(eligible);
+    movers.next_cleanup = movers.ids.len().saturating_mul(2).max(256);
     // CanTouch may be disabled temporarily without ending ownership.
-    let live = movers.0.iter().filter(|id| can_touch(ctx,id)).cloned().collect();
-    if !movers.0.is_empty() { lua.set_app_data(movers); }
+    let live = movers.ids.iter().filter(|id| can_touch(ctx,id)).cloned().collect();
+    if !movers.ids.is_empty() { lua.set_app_data(movers); }
     live
 }
 
@@ -309,7 +321,8 @@ fn sample_into(lua: &Lua, ctx: &world::WorldRef, listeners: &BTreeSet<&str>,
     mut current: Contacts<'_>) -> Option<()> {
     let prune = matches!(current, Contacts::Events(_));
     let character = local_physics::live_driven_character(lua, ctx);
-    let has_movers = lua.app_data_ref::<OwnedMovers>().is_some_and(|movers| !movers.0.is_empty());
+    let has_movers = lua.app_data_ref::<OwnedMovers>()
+        .is_some_and(|movers| movers.world == ctx.borrow().uid && !movers.ids.is_empty());
     if character.is_none() && !has_movers {
         // No character (or local physics owns it): contacts end silently, as on a respawn.
         return None;
@@ -326,7 +339,7 @@ fn sample_into(lua: &Lua, ctx: &world::WorldRef, listeners: &BTreeSet<&str>,
     let character_count = parts.len();
     for id in owned_movers(lua, ctx, &workspace, character.as_deref(), prune) {
         if let Some(shape) = Box3::of(ctx, &id) {
-            parts.push((id.into(), shape, None));
+            parts.push((id, shape, None));
         }
     }
     if !parts.is_empty() {
