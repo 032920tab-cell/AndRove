@@ -519,7 +519,7 @@ fn owned_flight(start: &crate::owned_part_poses::PartFrame, end: [f64;3], size: 
     flight
 }
 
-type PairSweep<'a> = (&'a [(crate::owned_part_poses::PartFrame,[f64;3],f64)],[f64;3],i64,[f64;3]);
+type PairSweep<'a> = (&'a [(crate::owned_part_poses::PartFrame,[f64;3],f64)],[f64;3],i64,[f64;3],Option<&'a geometry::FixedGeometry>);
 pub(crate) fn owned_pair_hit(a: PairSweep<'_>, b: PairSweep<'_>)
     -> Option<(f64,[f64;3],[f64;3])> {
     // Merge the two timelines. A wall bounce can reverse either trajectory
@@ -539,7 +539,13 @@ pub(crate) fn owned_pair_hit(a: PairSweep<'_>, b: PairSweep<'_>)
             let mut q = owned_flight(&pb.0,pb.1,b.1,pb.2,b.2,b.3);
             p.offset = start-ta;
             q.offset = start-tb;
-            if let Ok(Some((time,face))) = cast_contact(p,q,dt,true,true) {
+            let hit=match (a.4,b.4) {
+                (Some(mesh),source)=>cast_mesh(p,mesh,dt,Some(q),source),
+                (None,Some(mesh))=>cast_mesh(q,mesh,dt,Some(p),None).map(|hit|
+                    hit.map(|(t,mut face)|{face.normal=scale3(face.normal,-1.);(t,face)})),
+                _=>cast_contact(p,q,dt,true,true),
+            };
+            if let Ok(Some((time,face))) = hit {
                 return Some((start+time,face.point,face.normal));
             }
         }
@@ -623,32 +629,46 @@ pub(crate) fn owned_pair_impulse(a:PairBody<'_>, b:PairBody<'_>, point:[f64;3], 
     change.max(inv*len3(correction))
 }
 
+pub(crate) fn owned_sensor_overlap(part:&Solid,target:&crate::owned_part_scene::Item,
+    source:Option<&geometry::FixedGeometry>)->bool {
+    let Some(mesh)=source else {return target.overlaps(part)};
+    let (Some(bounds),Some(shape))=(target.bounds,target.shape) else {return false};
+    let post=Solid{position:bounds.center,rotation:bounds.rotation,size:scale3(bounds.half_size,2.),shape};
+    let other=precise::relative_to(part,&post);
+    if let Some(hulls)=&target.hulls {
+        let local=geometry::FixedGeometry::from_hulls(hulls.scaled_to(post.size));
+        mesh.intersects_mesh(&local.at_pose(&other))==Some(true)
+    } else {
+        mesh.within_motion(&other,0.,&mut 0)==Some(true)
+    }
+}
+
 pub(crate) fn owned_sensor_separates(
     start: &crate::owned_part_poses::PartFrame, end: [f64;3], size: [f64;3], dt: f64,
-    target: &crate::owned_part_scene::Item, shape: i64, offset:[f64;3],
+    target: &crate::owned_part_scene::Item, shape: i64, offset:[f64;3], source:Option<&geometry::FixedGeometry>,
 ) -> bool {
     // The overlap interval for two translating convex shapes is convex.
     // Rotation and disconnected hulls can instead leave and re-enter.
-    if start.angular == [0.;3] && target.hulls.is_none() { return false; }
+    if start.angular == [0.;3] && target.hulls.is_none() && source.is_none() { return false; }
     let flight = owned_flight(start, end, size, dt, shape,offset);
-    flight_separates(flight, target, dt)
+    flight_separates(flight, target, dt,source)
 }
 
-fn flight_separates(flight: Flight, target: &crate::owned_part_scene::Item, dt: f64) -> bool {
+fn flight_separates(flight: Flight, target: &crate::owned_part_scene::Item, dt: f64,source:Option<&geometry::FixedGeometry>) -> bool {
     let size = flight.part.size;
     let rate = flight.tumble.as_ref().map_or_else(|| len3(flight.angular), |s| s.angular_bounds().0);
     let mut count = (rate * dt / (std::f64::consts::PI / 16.)).ceil().clamp(2., 128.) as usize;
-    if target.hulls.is_some() {
+    if target.hulls.is_some() || source.is_some() {
         let width = size.into_iter().fold(f64::INFINITY, f64::min);
         count = count.max((len3(flight.linear)*dt*2./width).ceil().min(128.) as usize);
     }
     let mut cursor = SpinCursor::default();
-    (1..count).any(|i| !target.overlaps(&flight.sample(dt*i as f64/count as f64, &mut cursor).0))
+    (1..count).any(|i| !owned_sensor_overlap(&flight.sample(dt*i as f64/count as f64, &mut cursor).0,target,source))
 }
 
 pub(crate) fn owned_sensor_crosses(
     start: &crate::owned_part_poses::PartFrame, end: [f64;3], size: [f64;3], dt: f64,
-    target: &crate::owned_part_scene::Item, moving_shape: i64, offset:[f64;3],
+    target: &crate::owned_part_scene::Item, moving_shape: i64, offset:[f64;3],source:Option<&geometry::FixedGeometry>,
 ) -> bool {
     let (Some(bounds), Some(shape)) = (target.bounds, target.shape) else { return false };
     let reach = len3(size)*0.5 + 2.*len3(offset) + len3(bounds.half_size) + 1e-6;
@@ -657,6 +677,13 @@ pub(crate) fn owned_sensor_crosses(
     let post = Solid { position: bounds.center, rotation: bounds.rotation,
         size: scale3(bounds.half_size, 2.), shape };
     let moving = owned_flight(start, end, size, dt, moving_shape,offset);
+    if let Some(mesh)=source {
+        let other=target.hulls.as_ref().map(|h|geometry::FixedGeometry::from_hulls(h.scaled_to(post.size)));
+        let radius=len3(sub3(post.position,moving.center))+len3(post.size)*0.5+dt*len3(moving.linear);
+        let rate=moving.tumble.as_ref().map_or_else(||len3(moving.angular),|s|s.angular_bounds().0);
+        return mesh_interval(mesh,other.as_ref(),dt,len3(moving.linear)+rate*radius,
+            &mut 0,&mut 256,|t|precise::relative_to(&moving.sample(t,&mut SpinCursor::default()).0,&post));
+    }
     flight_crosses(moving, post, target, dt)
 }
 
@@ -709,7 +736,7 @@ pub(crate) fn character_sensor_flips(
                 linear:sub3(w[1].position,w[0].position), angular:[0.,w[1].yaw-w[0].yaw,0.],
                 tumble:None, offset:0. };
             let crossed = if inside {
-                (flight.angular[1]!=0. || target.hulls.is_some()) && flight_separates(flight,target,1.)
+                (flight.angular[1]!=0. || target.hulls.is_some()) && flight_separates(flight,target,1.,None)
             } else {
                 flight_crosses(flight,post,target,1.)
             };
@@ -1012,6 +1039,15 @@ impl OwnedTwist {
     }
 }
 
+pub(super) fn moving_mesh_contact(p:&Solid,mesh:&geometry::FixedGeometry,other:&Solid)
+    ->Option<(summaries::Face,f64)> {
+    let local=precise::relative_to(p,other);
+    let (mut face,depth)=owned_mesh_contact(&local,mesh)?;
+    face.point=add3(p.position,mul_mat_vec(&p.rotation,face.point));
+    face.normal=scale3(mul_mat_vec(&p.rotation,face.normal),-1.);
+    Some((face,depth))
+}
+
 pub(super) fn owned_mesh_contact(part:&Solid,mesh:&geometry::FixedGeometry)->Option<(summaries::Face,f64)> {
     if let Some(hit)=precise::overlap_face(part,mesh) {return Some(hit);}
     // A flush face has no penetration normal. Probe back from outside
@@ -1054,9 +1090,12 @@ pub(crate) fn owned_box_flight(
         Some(mesh)=>mesh.supports_point(foot,tolerance),
         None=>supports_foot(&obstacle(i),foot,tolerance),
     };
-    let member=|i,p:&Solid,velocity|match hull(i) {
-        None=>round::member_contact(p,&obstacle(i),velocity),
-        Some(mesh)=>owned_mesh_contact(p,mesh),
+    let source=loads.moving_mesh.as_deref();
+    let member=|i,p:&Solid,velocity|match (source,hull(i)) {
+        (None,None)=>round::member_contact(p,&obstacle(i),velocity),
+        (None,Some(mesh))=>owned_mesh_contact(p,mesh),
+        (Some(mesh),None)=>moving_mesh_contact(p,mesh,&obstacle(i)),
+        (Some(_),Some(_))=>None,
     };
     // A flat patch supporting the center can balance a normal load without
     // torque. Yaw around that normal leaves the support height unchanged.
@@ -1078,7 +1117,7 @@ pub(crate) fn owned_box_flight(
         if face.area <= 0. || depth > 0.05 || dot3(frame.linear, n).abs() > 1e-8
             || len3(cross3(mid, n)) > 1e-8 { continue; }
         let local = mul_mat_vec(&transpose_mat(&part.rotation), n);
-        let (foot,inertia) = if matches!(shape,3|4) || center!=part.position {
+        let (foot,inertia) = if source.is_some() || matches!(shape,3|4) || center!=part.position {
             let foot = sub3(center,scale3(n,dot3(sub3(center,face.point),n)));
             if !supports_foot(&part,foot,1e-6) { continue; }
             (foot,dot3(local,geometry::assembly_inertia::multiply(tensor,local)))
@@ -1217,9 +1256,10 @@ pub(crate) fn owned_box_flight(
             center: b.center, offset: 0., tumble: None, linear: [0.;3], angular: [0.;3],
         };
         let mesh=hull(index);
-        let hit = match mesh {
-            Some(mesh)=>cast_mesh(body,mesh,elapsed,None,None),
-            None=>cast(body,fixed,elapsed,true),
+        let hit = match (source,mesh) {
+            (_,Some(mesh))=>cast_mesh(body,mesh,elapsed,None,source),
+            (Some(moving),None)=>cast_mesh(body,moving,elapsed,Some(fixed),None),
+            (None,None)=>cast(body,fixed,elapsed,true),
         }.and_then(|hit| {
             // The cast uses midpoint velocity. Gravity can make that
             // velocity close at t=0 even when the actual contact is
@@ -1230,7 +1270,7 @@ pub(crate) fn owned_box_flight(
                     let n = face.normal;
                     let closing = |r| dot3(add3(frame.linear, cross3(frame.angular, r)), n);
                     let mut speed = closing(sub3(face.point, center));
-                    if mesh.is_none() {
+                    if mesh.is_none() && source.is_none() {
                         poly::face_points(center, n, &part, &fixed.part, |r| {
                             speed = speed.min(closing(r));
                         });
@@ -1425,7 +1465,7 @@ pub(crate) fn owned_box_flight(
         let pivot = body.pivot(elapsed);
         if matches!(shape,1|3|4) && speed>0. && len3(cross3(spin,n))<1e-8 {
             let local = mul_mat_vec(&transpose_mat(&frame.rotation),n);
-            let support = if shape==1 && loads.center_offset()==[0.;3] {
+            let support = if shape==1 && source.is_none() && loads.center_offset()==[0.;3] {
                 local.iter().position(|v| v.abs()>=1.-1e-10).map(|axis|
                     (sub3(frame.position,scale3(n,size[axis]*0.5)),moments[axis]))
             } else {
@@ -1441,7 +1481,7 @@ pub(crate) fn owned_box_flight(
                 let mut area = 0.;
                 for i in 0..surfaces.len() {
                     let fixed = obstacle(i);
-                    let patch = if hull(i).is_some() {
+                    let patch = if hull(i).is_some() || source.is_some() {
                         if i==index {face} else {
                             let Some((patch,_))=member(i,&pose,frame.linear) else {continue};
                             patch
@@ -1492,7 +1532,7 @@ pub(crate) fn owned_box_flight(
         // The center of a flat contact can be stationary while one edge
         // closes. Resolve that edge rather than discarding its torque.
         let mut check = |r| if closing(r) < closing(arm) - 1e-9 { arm = r; };
-        if hull(index).is_none() {
+        if hull(index).is_none() && source.is_none() {
             if shape==2 || fixed.shape==2 {
                 drum::boundary(&pose,&fixed,face,spin,|p| check(sub3(p,pivot)));
             } else {

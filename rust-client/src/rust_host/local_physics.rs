@@ -78,6 +78,21 @@ mod precise;
 mod round;
 #[path = "physics_spin.rs"]
 mod spin;
+pub(crate) fn owned_compound_patch(a:&geometry::PosedPrimitive,b:&geometry::PosedPrimitive,
+    first:Option<&geometry::FixedGeometry>,second:Option<&geometry::FixedGeometry>)
+    ->Option<([f64;3],f64,[f64;3],f64)> {
+    let (face,depth)=match (first,second) {
+        (Some(mesh),None)=>spin::moving_mesh_contact(a,mesh,b)?,
+        (None,Some(mesh))=>{
+            let (mut face,depth)=spin::moving_mesh_contact(b,mesh,a)?;
+            face.normal=scale3(face.normal,-1.);
+            (face,depth)
+        }
+        _=>return None,
+    };
+    Some((face.normal,face.area,face.point,depth))
+}
+
 pub(crate) fn owned_mesh_support_patch(a:&geometry::PosedPrimitive,b:&geometry::FixedGeometry)
     -> Option<([f64;3],f64,[f64;3])> {
     let (face,depth)=spin::owned_mesh_contact(a,b)?;
@@ -108,7 +123,7 @@ pub(crate) fn inverse_wedge_tensor(tensor:[[f64;3];3],mass:f64) -> Result<[[f64;
 }
 pub(crate) use spin::{owned_pair_hit,owned_pair_impulse,PairImpulse};
 pub(crate) use spin::character_sensor_flips;
-pub(crate) use spin::{owned_box_flight, owned_box_impact, owned_sensor_crosses, owned_sensor_separates};
+pub(crate) use spin::{owned_box_flight, owned_box_impact, owned_sensor_crosses, owned_sensor_separates,owned_sensor_overlap};
 #[path = "physics_box.rs"]
 mod box_contact;
 #[path = "physics_poly.rs"]

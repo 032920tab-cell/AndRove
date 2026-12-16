@@ -64,7 +64,12 @@ fn step_in_scene(scene: &Scene, view: &WorldView, id: &str, root: &str,
                     size:b.half_size.map(|v| v*2.),shape:loads.shapes.get(i).copied().unwrap_or(1) as i64 };
                 use crate::rust_host::frame_phases::local_physics::{owned_mesh_support_patch,owned_support_patch};
                 let patch=match loads.hulls.binary_search_by_key(&i,|p|p.0) {
+                    Ok(_) if loads.moving_mesh.is_some()=>None,
                     Ok(k)=>owned_mesh_support_patch(&body,&loads.hulls[k].1),
+                    Err(_) if loads.moving_mesh.is_some()=>
+                        crate::rust_host::frame_phases::local_physics::owned_compound_patch(
+                            &body,&floor,loads.moving_mesh.as_deref(),None)
+                            .filter(|p|p.1>0. && p.3<=0.05).map(|(n,a,p,_)|(n,a,p)),
                     Err(_)=>owned_support_patch(&body,&floor),
                 };
                 if let Some((n,area,point)) = patch {
@@ -320,9 +325,7 @@ impl Simulation {
             if self.pose_changes.capacity() != 0 {
                 self.pose_changes = HashSet::new();
             }
-            if self.scene.colliders.capacity() != 0 {
-                self.scene.discard_colliders();
-            }
+            self.scene.discard_colliders();
         }
     }
     fn note_scene_actions(&mut self, rows: &[Value]) {
@@ -861,7 +864,10 @@ impl Simulation {
                                 continue;
                             };
                             let Some(allowed) = filter.allows(target) else { continue };
-                            let overlaps = allowed && target.overlaps(&query);
+                            let mesh=loads.moving_mesh.as_deref();
+                            let touches=|p:&PosedPrimitive|
+                                crate::rust_host::frame_phases::local_physics::owned_sensor_overlap(p,target,mesh);
+                            let overlaps = allowed && touches(&query);
                             if overlaps {
                                 transitioned.insert(
                                     pair.clone(),
@@ -874,7 +880,7 @@ impl Simulation {
                             // A supported physical phase can begin and end a contact
                             // within one interval, including depenetration followed
                             // by separation. A teleport alone never reaches here.
-                            let started_inside = allowed && target.overlaps(&PosedPrimitive {
+                            let started_inside = allowed && touches(&PosedPrimitive {
                                 position: step_start.position,
                                 rotation: step_start.rotation,
                                 ..query
@@ -893,23 +899,23 @@ impl Simulation {
                                 for (index,(start,end,duration)) in path.iter().enumerate() {
                                     if index==0 && (start.position!=step_start.position ||
                                         start.rotation!=step_start.rotation) {
-                                        let corrected = target.overlaps(&PosedPrimitive {
+                                        let corrected = touches(&PosedPrimitive {
                                             position:start.position,rotation:start.rotation,..query
                                         });
                                         flips += usize::from(inside!=corrected);
                                         inside = corrected;
                                     }
                                     let next = path.get(index+1).map_or(overlaps,|(p,_,_)|
-                                        target.overlaps(&PosedPrimitive {
+                                        touches(&PosedPrimitive {
                                             position:p.position,rotation:p.rotation,..query
                                         }));
                                     if inside!=next {
                                         flips += 1;
                                     } else if inside {
-                                        if owned_sensor_separates(start,*end,size,*duration,target,query.shape,loads.center_offset()) {
+                                        if owned_sensor_separates(start,*end,size,*duration,target,query.shape,loads.center_offset(),mesh) {
                                             flips += 2;
                                         }
-                                    } else if owned_sensor_crosses(start,*end,size,*duration,target,query.shape,loads.center_offset()) {
+                                    } else if owned_sensor_crosses(start,*end,size,*duration,target,query.shape,loads.center_offset(),mesh) {
                                         swept = true;
                                         flips += 2;
                                     }
@@ -4445,7 +4451,7 @@ mod scene_cache_tests {
         check_mesh_platforms(5);
     }
 
-    fn check_mesh_platforms(kind:u8) {
+    fn platform_hex(kind:u8)->String {
         let ramp=kind==3;
         // Version 8 explicit vertex tables for two separate platforms.
         let count=if ramp {14} else {16};
@@ -4465,7 +4471,91 @@ mod scene_cache_tests {
         let bytes:Vec<_>=data.into_iter().flat_map(u32::to_le_bytes).collect();
         raw.extend(zstd::stream::encode_all(bytes.as_slice(),1).unwrap());
         assert_eq!(crate::physical_config::decode(&raw).unwrap().hulls.len(),2);
-        let hex:String=raw.iter().map(|b|format!("{b:02x}")).collect();
+        raw.iter().map(|b|format!("{b:02x}")).collect()
+    }
+
+    #[test]
+    fn owned_compound_mesh_moving_pair_respects_gap_in_both_orders() {
+        let parents=HashMap::from([("Part".into(),"BasePart".into()),
+            ("MeshPart".into(),"TriangleMeshPart".into()),("TriangleMeshPart".into(),"BasePart".into())]);
+        for (mesh,part) in [("1:1","1:2"),("1:2","1:1")] {
+            let store=created(json!([
+                {"id":"ws","class_name":"Workspace","properties":{"Gravity":0.}},
+                {"id":part,"class_name":"Part","parent":"ws","received_creation_complete":true,
+                    "properties":{"Anchored":false,"CanCollide":true,"Size":{"$vector3":[2,2,2]},
+                        "Mass":4.,"NetworkOwnerV3":9}},
+                {"id":mesh,"class_name":"MeshPart","parent":"ws","received_creation_complete":true,
+                    "properties":{"Anchored":false,"CanCollide":true,"Size":{"$vector3":[24,2,8]},
+                        "PhysicalConfigData":{"$bytes_hex":platform_hex(5)},"NetworkOwnerV3":9,"Mass":4.}}
+            ]));
+            let view=store.view();
+            for x in [0,-8] {
+                let mut owner=OwnedPartPoses::default();
+                for (id,pos) in [(part,[x,0,0]),(mesh,[0,4,0])] {
+                    owner.observe(&[json!({"kind":"OwnedPartCFrame","instance_id":id,"received_sequence":view.sequence(),
+                        "created_sequence":view.read_only_node(id).unwrap().created_sequence(),"received_owner":9,
+                        "cframe":{"$cframe":{"position":pos,"rotation":[1,0,0,0,1,0,0,0,1]}}})]);
+                }
+                owner.advance(&view,&parents,9,true,0.);
+                owner.simulation.bodies.get_mut(mesh).unwrap().frame.linear[1]=-40.;
+                let step=owner.advance(&view,&parents,9,true,0.2);
+                assert_eq!(step.parts.len(),2,"{x} {:?}",owner.simulation.skipped);
+                let a=&owner.simulation.bodies[mesh].frame;
+                let b=&owner.simulation.bodies[part].frame;
+                assert!((a.linear[1]+b.linear[1]+40.).abs()<1e-6);
+                if x==0 {assert!((a.position[1]+4.).abs()<1e-6 && b.linear==[0.;3],"{a:?} {b:?}");}
+                else {assert!(b.linear[1]< -1. && a.angular[2]< -0.1,"{a:?} {b:?}");}
+            }
+        }
+    }
+
+    #[test]
+    fn owned_compound_mesh_falls_around_post_and_lands_on_deck() {
+        let parents=HashMap::from([("Part".into(),"BasePart".into()),
+            ("MeshPart".into(),"TriangleMeshPart".into()),("TriangleMeshPart".into(),"BasePart".into())]);
+        for width in [2,32] {
+            let store=created(json!([
+                {"id":"ws","class_name":"Workspace","properties":{"Gravity":120.,"TouchesUseCollisionGroups":false}},
+                {"id":"2:1","class_name":"Part","parent":"ws","received_creation_complete":true,
+                    "properties":{"Anchored":true,"CanTouch":true,"CanCollide":false,"Size":{"$vector3":[2,1,2]},
+                        "CFrame":{"position":[0,0,0],"rotation_id":2}}},
+                {"id":"2:2","class_name":"Part","parent":"ws","received_creation_complete":true,
+                    "properties":{"Anchored":true,"CanTouch":true,"CanCollide":false,"Size":{"$vector3":[2,1,2]},
+                        "CFrame":{"position":[-8,0,0],"rotation_id":2}}},
+                {"id":"3:1","class_name":"TouchTransmitter","parent":"2:1","properties":{}},
+                {"id":"3:2","class_name":"TouchTransmitter","parent":"2:2","properties":{}},
+                {"id":"floor","class_name":"Part","parent":"ws","received_creation_complete":true,
+                    "properties":{"Anchored":true,"CanCollide":true,"Size":{"$vector3":[width,2,12]},
+                        "CustomPhysicalProperties":{"$physical_properties":[1,0,0,1,1]},
+                        "CFrame":{"position":[0,-1,0],"rotation_id":2}}},
+                {"id":"1:1","class_name":"MeshPart","parent":"ws","received_creation_complete":true,
+                    "properties":{"Anchored":false,"CanCollide":true,"Size":{"$vector3":[24,2,8]},
+                        "PhysicalConfigData":{"$bytes_hex":platform_hex(5)},"NetworkOwnerV3":9,"CanTouch":true,
+                        "CustomPhysicalProperties":{"$physical_properties":[1,0,0,1,1]}}}
+            ]));
+            let view=store.view();
+            let mut owner=OwnedPartPoses::default();
+            owner.observe(&[json!({"kind":"OwnedPartCFrame","instance_id":"1:1","received_sequence":view.sequence(),
+                "created_sequence":view.read_only_node("1:1").unwrap().created_sequence(),"received_owner":9,
+                "cframe":{"$cframe":{"position":[0,2,0],"rotation":[1,0,0,0,1,0,0,0,1]}}})]);
+            owner.advance(&view,&parents,9,true,0.);
+            for t in [0.2,0.4] {
+                let step=owner.advance(&view,&parents,9,true,t);
+                assert_eq!(step.parts.len(),1,"{width} {:?}",owner.simulation.skipped);
+                let p=&step.parts[0];
+                let (y,v)=if width==2 {(2.-60.*t*t,-120.*t)} else {(1.,0.)};
+                assert!((p.position[1]-y).abs()<1e-5 && (p.linear[1]-v).abs()<1e-5 &&
+                    p.angular.iter().all(|v|v.abs()<1e-5),"{width} {p:?}");
+            }
+            let sim=&owner.simulation;
+            assert_eq!((sim.begins,sim.ends),(1,u64::from(width==2)),"{:?}",sim.contact_samples);
+            assert!(sim.contact_samples.iter().all(|v|v["target"]=="2:2"));
+        }
+    }
+
+    fn check_mesh_platforms(kind:u8) {
+        let ramp=kind==3;
+        let hex=platform_hex(kind);
         let parents=HashMap::from([("Part".into(),"BasePart".into()),
             ("MeshPart".into(),"TriangleMeshPart".into()),("TriangleMeshPart".into(),"BasePart".into())]);
         let mut store=created(json!([

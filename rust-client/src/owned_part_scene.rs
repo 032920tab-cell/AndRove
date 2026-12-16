@@ -198,7 +198,8 @@ fn primitive_node(view:&WorldView,node:&ReadOnlyNode) -> Option<i64> {
     match node.class_name() {
         "Part" | "Seat" | "SpawnLocation" | "SkateboardPlatform" | "VehicleSeat" |
         "TrussPart" | "WedgePart" | "CornerWedgePart" => touch_shape_node(view,node),
-        class if mesh_class(class) && (explicit_box(node) || block_marker(node)) => Some(1),
+        class if mesh_class(class) && (explicit_box(node) || block_marker(node) ||
+            (node.property_bool("Anchored")!=Some(true) && node.has_property("PhysicalConfigData"))) => Some(1),
         _=>None,
     }
 }
@@ -1102,6 +1103,7 @@ pub(crate) struct Scene {
     variants: Vec<Arc<str>>,
     pub colliders: Vec<Item>,
     mesh_pieces: HashMap<Arc<str>,OnceLock<Option<Vec<MeshPiece>>>>,
+    moving_meshes: HashMap<Arc<str>,OnceLock<Option<Arc<crate::rust_host::geometry::FixedGeometry>>>>,
     pub listeners: Vec<Item>,
     pub forces: HashMap<Arc<str>, Vec<Arc<str>>>,
     pub unsupported_forces: HashSet<Arc<str>>,
@@ -1128,6 +1130,7 @@ impl Scene {
     pub fn discard_colliders(&mut self) {
         self.colliders=Vec::new();
         self.mesh_pieces=HashMap::new();
+        self.moving_meshes=HashMap::new();
     }
 
     pub(crate) fn touch_filter(&self, view: &WorldView, root: &str, id: &str) -> Option<TouchFilter> {
@@ -1275,6 +1278,10 @@ impl Scene {
             };
             let anchored = field(view, n.id(), "Anchored") == Some(json!(true));
             let bounds = node_bounds(view, &n);
+            if !anchored && mesh_class(n.class_name()) && n.has_property("PhysicalConfigData")
+                && !explicit_box(&n) && !block_marker(&n) {
+                out.moving_meshes.insert(n.shared_id(),OnceLock::new());
+            }
             let supported = if anchored && mesh_class(n.class_name()) {
                 explicit_box(&n) || block_marker(&n)
             } else {primitive_node(view,&n).is_some()};
@@ -1530,13 +1537,25 @@ impl Scene {
             return Err("force_class_unsupported");
         }
         let shape = moving_shape(view,id).unwrap_or(1);
+        let moving_mesh=if let Some(cache)=self.moving_meshes.get(id) {
+            Some(cache.get_or_init(||{
+                let data=view.get_property(id,"PhysicalConfigData")?;
+                let hulls=crate::physical_config::hulls(&data)?;
+                if (0..3).any(|i|hulls.max[i]-hulls.min[i]<=1e-9) ||
+                    hulls.hulls.iter().any(|h|h.len()<4 || h.iter().any(|p|
+                        (0..3).any(|i|p[i]<hulls.min[i] || p[i]>hulls.max[i]))) {
+                    return None;
+                }
+                Some(Arc::new(crate::rust_host::geometry::FixedGeometry::from_hulls(hulls.scaled_to(size))))
+            }).clone().ok_or("moving_mesh_geometry_unavailable")?)
+        } else {None};
         let primitive = (shape!=1).then_some(shape);
         let air = atmosphere(view,id,start);
         let forces = self.forces.get(id).map(Vec::as_slice).unwrap_or_default();
         let water=self.water.as_ref().filter(|w|!self.disjoint_flight && !w.empty()).cloned();
         let offset=mesh_offset(view,id,size);
         if offset==[0.;3] && water.is_none() && air.is_none() && forces.is_empty() {
-            return Ok(Loads { primitive, ..Default::default() });
+            return Ok(Loads { primitive, moving_mesh, ..Default::default() });
         }
         let wedge = if offset!=[0.;3] {
             let (_,tensor)=crate::rust_host::frame_phases::local_physics::unit_primitive(size,1)
@@ -1779,7 +1798,7 @@ impl Scene {
         if offset==[0.;3] && water.is_none() && air.is_none() && motor.is_none() && angular_motor.is_none() && world_moments.is_empty() && spin_targets.is_empty()
             && velocity_drives.is_empty() && orientations.is_empty() && positions.is_empty()
             && total == [0.; 3] && thrust == [0.; 3] && torque == [0.; 3] {
-            return Ok(Loads { primitive, ..Default::default() });
+            return Ok(Loads { primitive, moving_mesh, ..Default::default() });
         }
         let mass = self.body_mass(view,id,size)?;
         let acceleration = total.map(|v| v / mass);
@@ -1805,7 +1824,7 @@ impl Scene {
             if let Some(old) = angular.replace(drive) { extra_angular.push(old); }
         }
         Ok(Loads { primitive, floor_patches:Vec::new(), ceiling_patches:Vec::new(), wall_patches:Vec::new(), stack_pressure:0., peers:Vec::new(), shapes: Vec::new(), hulls:Vec::new(), belts: Vec::new(), contacts: Vec::new(), acceleration, servo, extra_linear, local_linear, local_angular, angular,
-            mesh_volume:water.as_ref().and_then(|_|mesh_volume(view,id,size)),
+            moving_mesh,mesh_volume:water.as_ref().and_then(|_|mesh_volume(view,id,size)),
             water, air, extra_angular, inverse_moments, wedge, world_moments, velocity_drives, mass, orientations, positions })
     }
 
@@ -2370,7 +2389,7 @@ mod tests {
                 linear: [0.,0.,end_z-z], angular: [0.;3],
             };
             crate::rust_host::frame_phases::local_physics::owned_sensor_crosses(
-                &frame, [x,5.25,end_z], begin.size, 1., hitbox, 1,[0.;3])
+                &frame, [x,5.25,end_z], begin.size, 1., hitbox, 1,[0.;3],None)
         };
         assert!(!sweep(-110., 80., 63.));
         assert!(sweep(-117., 80., 5.));

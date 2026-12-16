@@ -235,11 +235,19 @@ fn external_acceleration(m:&Member) -> [f64;3] {
 
 // A cylinder cap has a finite pressure patch, unlike a rolling side or
 // rim. Use the same contact geometry as static support for mixed faces.
-fn pressure_normal(a:&PosedPrimitive,b:&PosedPrimitive) -> Option<[f64;3]> {
+fn pair_contact(first:&Member,second:&Member,pressure:bool)->Option<([f64;3],f64)> {
     use crate::rust_host::frame_phases::local_physics::{owned_overlap,owned_support_patch};
+    let (a,b)=(&pose(first),&pose(second));
+    let left=first.solved.loads.moving_mesh.as_deref();
+    let right=second.solved.loads.moving_mesh.as_deref();
+    if left.is_some() || right.is_some() {
+        let (n,area,_,depth)=crate::rust_host::frame_phases::local_physics::owned_compound_patch(a,b,left,right)?;
+        return (!pressure || (area>0. && depth<=0.05)).then_some((n,depth));
+    }
+    if !pressure {return owned_overlap(a,b);}
     match (a.shape,b.shape) {
-        (1,1) => owned_overlap(a,b).map(|p|p.0),
-        (1|2,1|2) => owned_support_patch(a,b).map(|p|p.0),
+        (1,1) => owned_overlap(a,b),
+        (1|2,1|2) => owned_support_patch(a,b).map(|p|(p.0,0.)),
         _ => None,
     }
 }
@@ -268,7 +276,7 @@ fn resting_support(members:&[Member], pairs:&[(usize,usize,(f64,f64))],
             if start.linear[1].abs()>1e-9 || predicted[top].1.linear[1]>0.
                 || start.position[1]<=b.solved.frame.position[1]
                 || [start,&b.solved.frame].iter().any(|p| p.angular[0].hypot(p.angular[2])>1e-9) { continue; }
-            let Some((n,_)) = crate::rust_host::frame_phases::local_physics::owned_overlap(&pose(a),&pose(b))
+            let Some((n,_)) = pair_contact(a,b,false)
                 else { continue };
             if n[1]<1.-1e-9 { continue; }
             supported[top] = true;
@@ -302,8 +310,7 @@ fn stack_drag(members:&[Member], pairs:&[(usize,usize,(f64,f64))], predicted:&[(
                 [a,b].iter().any(|p|p.angular[0].hypot(p.angular[2])>1e-9) { continue; }
         }
         let (i,j) = if members[i].solved.frame.position[1]>members[j].solved.frame.position[1] {(i,j)} else {(j,i)};
-        let (a,b) = (pose(&members[i]),pose(&members[j]));
-        let Some(n) = pressure_normal(&a,&b) else { continue };
+        let Some((n,_)) = pair_contact(&members[i],&members[j],true) else { continue };
         if n[1]>1.-1e-9 { rows.push((i,j,mu,[0.;3])); }
     }
     if rows.is_empty() { return; }
@@ -469,8 +476,7 @@ fn side_pressure(members:&[Member], pairs:&[(usize,usize,(f64,f64))],
         let (a,b) = (&members[i],&members[j]);
         if [a,b].iter().any(|m| !matches!(m.solved.loads.primitive.unwrap_or(1),1|2) ||
             m.solved.frame.angular.iter().any(|w|w.abs()>1e-9)) { continue; }
-        let (pa,pb) = (pose(a),pose(b));
-        let Some(n) = pressure_normal(&pa,&pb) else { continue };
+        let Some((n,_)) = pair_contact(a,b,true) else { continue };
         if n[1].abs()>1e-9 || dot(n,std::array::from_fn(|k|
             a.solved.frame.linear[k]-b.solved.frame.linear[k])).abs()>1e-9 { continue; }
         closing |= dot(n,relative(i,j,drag)) < -1e-10;
@@ -582,7 +588,7 @@ fn separate(members:&mut [Member], pairs:&[(usize,usize,(f64,f64))], dt:f64) {
         let (a,b) = (pose(&members[i]),pose(&members[j]));
         let radius = 0.5*(a.size.iter().sum::<f64>()+b.size.iter().sum::<f64>());
         if (0..3).any(|k| (a.position[k]-b.position[k]).abs()>radius) { continue; }
-        let Some((normal,depth)) = crate::rust_host::frame_phases::local_physics::owned_overlap(&a,&b)
+        let Some((normal,depth)) = pair_contact(&members[i],&members[j],false)
             else { continue };
         let push = dynamics::overlap_push(depth,dt);
         if push>0. { rows.push((i,j,normal,push,0_f64)); }
@@ -711,7 +717,7 @@ fn solve(
                 let (p,q) = (&a.solved.frame,&b.solved.frame);
                 if (p.linear[1]-q.linear[1]).abs()>1e-9 ||
                     [p,q].iter().any(|f| f.angular[0].hypot(f.angular[2])>1e-9) {continue;}
-                if pressure_normal(&pose(a),&pose(b)).is_some_and(|n| n[1].abs()>1.-1e-9) {
+                if pair_contact(a,b,true).is_some_and(|(n,_)| n[1].abs()>1.-1e-9) {
                     stacked[i] = true;
                     stacked[j] = true;
                 }
@@ -911,7 +917,8 @@ fn solve(
             }
             let sweep = |i:usize| {
                 let m = &members[i];
-                (&m.solved.path[predicted[i].0..],m.size,m.solved.loads.primitive.unwrap_or(1),m.solved.loads.center_offset())
+                (&m.solved.path[predicted[i].0..],m.size,m.solved.loads.primitive.unwrap_or(1),
+                    m.solved.loads.center_offset(),m.solved.loads.moving_mesh.as_deref())
             };
             hits.clear();
             let mut elapsed = remaining;
