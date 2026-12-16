@@ -1754,6 +1754,7 @@ pub(crate) struct ColliderMemo {
     // New links aren't in the last collider snapshot. Resolve their compact
     // receipt IDs against the committed view only if a rider needs a mount.
     pending_links: Vec<String>,
+    pair_rules: std::collections::HashSet<Arc<str>>,
     floor_motion: Arc<HashMap<u32, SurfaceMotion>>,
     // Only welded roots need a one-to-many lookup. Direct indices fit
     // alongside the build stamp in the existing part memo.
@@ -2364,6 +2365,9 @@ fn received_surfaces_memo(
     memo.stamp = memo.stamp.wrapping_add(1);
     memo.seat_mount = None;
     memo.pending_links.clear();
+    memo.pair_rules.clear();
+    let mut blocked = std::collections::HashSet::new();
+    let mut terrain_index = None;
     memo.floor_members.clear();
     memo.floor_components.clear();
     memo.changed_floors.clear();
@@ -2390,6 +2394,18 @@ fn received_surfaces_memo(
     let mut humanoid_models = std::collections::HashSet::<Arc<str>, foldhash::fast::RandomState>::default();
     let mut unanchored: Vec<(Collider, Arc<str>)> = Vec::with_capacity(memo.counts[1]);
     view.for_each_node(|node| {
+        if node.class_name() == "NoCollisionConstraint" {
+            let (Some(root), Some(ws)) = (exclude_root, workspace) else { return };
+            memo.pair_rules.insert(node.shared_id());
+            if node.property_bool("Enabled") == Some(false)
+                || !is_descendant_memo(view, node.id(), ws, &mut in_workspace_known) { return; }
+            if let (Some(a), Some(b)) = (received_reference(node.property("Part0")),
+                received_reference(node.property("Part1"))) {
+                if a == root { blocked.insert(b); }
+                else if b == root { blocked.insert(a); }
+            }
+            return;
+        }
         if node.class_name() == "Humanoid" {
             if let rove_client_core::world::ReadOnlyField::Value(parent) = node.parent() {
                 humanoid_models.insert(Arc::from(parent));
@@ -2473,6 +2489,7 @@ fn received_surfaces_memo(
                     (None, _) => None,
                 };
                 if let Some(bounds) = bounds.and_then(Collider::from_aabb) {
+                    terrain_index = Some((node.shared_id(), surfaces.len() as u32));
                     surfaces.push(bounds);
                 }
             }
@@ -2542,6 +2559,44 @@ fn received_surfaces_memo(
         }
     });
     memo_welds.retain(|_, entry| entry.stamp == stamp);
+    // Constraints may arrive after their endpoints. Compact anchored
+    // surfaces before adding loose parts, preserving receipt order and
+    // remapping both the velocity table and the cached floor indices.
+    if !blocked.is_empty() {
+        unanchored.retain(|(_, id)| !blocked.contains(id.as_ref()));
+        let mut removed: Vec<_> = blocked.iter().filter_map(|id| {
+            let part = parts.get(id.as_str())?;
+            (part.stamp == stamp && part.floor_index != u32::MAX).then_some(part.floor_index)
+        }).collect();
+        if let Some((id, index)) = terrain_index {
+            if blocked.contains(id.as_ref()) { removed.push(index); }
+        }
+        if !removed.is_empty() {
+            removed.sort_unstable();
+            let mut remap = Vec::with_capacity(surfaces.len());
+            let mut skipped = 0;
+            surfaces.retain(|_| {
+                let old = remap.len() as u32;
+                if removed.get(skipped) == Some(&old) {
+                    skipped += 1;
+                    remap.push(u32::MAX);
+                    false
+                } else {
+                    remap.push(old - skipped as u32);
+                    true
+                }
+            });
+            for part in parts.values_mut() {
+                if part.stamp == stamp && part.floor_index != u32::MAX {
+                    part.floor_index = remap[part.floor_index as usize];
+                }
+            }
+            *floor_motion = floor_motion.drain().filter_map(|(old, motion)| {
+                let new = remap[old as usize];
+                (new != u32::MAX).then_some((new, motion))
+            }).collect();
+        }
+    }
     let welds = memo_welds.values().filter_map(|entry| entry.offset.as_ref());
     let welded = welded_part_frames(view, welds, &unanchored, parts);
     // A noncolliding hub can be the only source of velocity for an entire
@@ -3106,6 +3161,9 @@ impl LocalPrediction {
                 let memo = &mut self.collider_memo;
                 if memo.stamp != 0 {
                     match action["kind"].as_str() {
+                        Some("create") if action["node"]["class_name"] == "NoCollisionConstraint" => {
+                            self.cached_colliders = None;
+                        }
                         Some("create") if action["node"]["class_name"].as_str().is_some_and(mount_link) => {
                             if let Some(id) = action["node"]["id"].as_str() {
                                 if memo.pending_links.len() < 4096 {
@@ -3118,7 +3176,7 @@ impl LocalPrediction {
                         }
                         Some("remove") => {
                             if let Some(id) = action["id"].as_str() {
-                                if support.is_some_and(|floor| memo.affects_support(id, floor)) {
+                                if memo.pair_rules.contains(id) || support.is_some_and(|floor| memo.affects_support(id, floor)) {
                                     self.cached_colliders = None;
                                 }
                                 memo.queue_floor(id);
@@ -3129,6 +3187,9 @@ impl LocalPrediction {
                         }
                         Some("set") => {
                             let fields = &action["fields"];
+                            if !memo.pair_rules.is_empty() && action["id"].as_str().is_some_and(|id| memo.pair_rules.contains(id)) {
+                                self.cached_colliders = None;
+                            }
                             // Membership edits can introduce a previously
                             // filtered collider, not just remove support.
                             if ["CollisionGroup", "CollisionGroupReplicate", "CollisionGroupId",
@@ -4485,6 +4546,54 @@ mod tests {
             ]
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn predicted_no_collision_pairs_follow_both_orders_without_shifting_conveyors() {
+        use serde_json::json;
+        let mut source = received_world(7.).to_snapshot();
+        source["nodes"].as_array_mut().unwrap().extend([
+            json!({"id":"1:8","class_name":"Part","parent":"1:4","properties":{
+                "Anchored":false,"CanCollide":true,"Size":{"$vector3":[3,1,3]},
+                "CFrame":{"position":[50,0,0],"rotation_id":2}}}),
+            json!({"id":"1:9","class_name":"Part","parent":"1:4","properties":{
+                "Anchored":true,"CanCollide":true,"Size":{"$vector3":[3,1,3]},
+                "AssemblyLinearVelocity":{"$vector3":[8,0,0]},
+                "CFrame":{"position":[60,0,0],"rotation_id":2}}}),
+            json!({"id":"1:10","class_name":"WorldModel","parent":"1:4","properties":{}}),
+            json!({"id":"1:11","class_name":"NoCollisionConstraint","parent":"1:10","properties":{
+                "Part0":{"$ref":"1:6"},"Part1":{"$ref":"1:9"}}}),
+        ]);
+        let mut world = rove_client_core::world::WorldStore::from_snapshot(&source).unwrap();
+        let mut p = LocalPrediction::default();
+        let parents = test_parents();
+        p.advance(&world.view(), &parents, "1:2", 42, 7, true, &[], 1.).unwrap();
+        for (seq, action, expected) in [
+            (11,json!({"kind":"create","node":{"id":"1:12","class_name":"NoCollisionConstraint",
+                "parent":"1:4","properties":{"Part0":{"$ref":"1:6"},"Part1":{"$ref":"1:7"}}}}),2),
+            (12,json!({"kind":"set","id":"1:12","fields":{"Enabled":false}}),3),
+            (13,json!({"kind":"set","id":"1:12","fields":{"Enabled":true,
+                "Part0":{"$ref":"1:8"},"Part1":{"$ref":"1:6"}}}),2),
+            (14,json!({"kind":"set","id":"1:12","fields":{"Part1":{"$ref":"1:7"}}}),3),
+            (15,json!({"kind":"set","id":"1:12","fields":{"Part1":{"$ref":"1:6"}}}),2),
+            (16,json!({"kind":"remove","id":"1:12"}),3),
+        ] {
+            let mut action = action;
+            action["sequence"] = json!(seq);
+            let delta = json!({"version":1,"delta":true,"sequence":seq,"actions":[action]});
+            world.apply_delta(&delta).unwrap();
+            p.observe_replication(&SessionRecord {
+                packet_kind: 131, world_sequence: seq, world_delta: delta.into(),
+                events: vec![], pings: vec![], tags: vec![], regions: vec![],
+                metadata: vec![], property_changes: vec![],
+            });
+            p.advance(&world.view(), &parents, "1:2", 42, 7, true, &[], 1. + (seq-10) as f64 * 0.006).unwrap();
+            let sim = p.simulator.as_ref().unwrap();
+            assert_eq!(sim.surfaces.len(), expected, "seq {seq}");
+            let (&index, motion) = sim.floor_motion.iter().next().unwrap();
+            assert_eq!(sim.surfaces.collider(index).center, [60.,0.,0.]);
+            assert_eq!(motion.linear, [8.,0.,0.]);
+        }
     }
 
     #[test]
