@@ -650,7 +650,9 @@ impl Simulation {
                     self.seconds += dt;
                     *owner
                         .velocity_sources
-                        .entry(if loads.servo.is_some() {
+                        .entry(if loads.servo.is_some_and(|s| s.position_damping.is_some()) {
+                            "local_owned_part_body_position_model"
+                        } else if loads.servo.is_some() {
                             "local_owned_part_body_velocity_model"
                         } else if loads.acceleration != [0.; 3] {
                             "local_owned_part_body_force_model"
@@ -837,6 +839,37 @@ fn parse_guid(id: &str) -> Option<(u32, u32)> {
 mod scene_cache_tests {
     use super::*;
     use rove_client_core::world::WorldStore;
+
+    #[test]
+    fn owned_position_tracks_target_with_damping_force_limits_and_gravity() {
+        let parents = HashMap::from([("Part".into(),"BasePart".into()),
+            ("BodyPosition".into(),"BodyMover".into())]);
+        let mut store = created(json!([
+            {"id":"box","class_name":"Part","properties":{"Mass":2.}},
+            {"id":"spring","class_name":"BodyPosition","parent":"box",
+                "received_creation_complete":true,"properties":{}}
+        ]));
+        let scene = Scene::build(&store.view(),&parents);
+        let frame = PartFrame { id:1, position:[0.,49.9,0.],
+            rotation:rove_client_core::physics::IDENTITY_ROTATION,
+            linear:[0.;3], angular:[0.;3] };
+        let h = 1./240.;
+        let advance = |view: &WorldView, dt| {
+            let loads = scene.loads(view,"box",[1.;3]).unwrap();
+            dynamics::step_traced(&frame,[1.;3],dt,10.,loads,&[],&mut |_,_,_| {}).unwrap()
+        };
+        let first = advance(&store.view(),h);
+        let expected = (10000.*0.1 - 2.*10.)*h / (2. + h*(1250. + 10000.*h));
+        assert!((first.linear[1]-expected).abs()<1e-10, "{first:?}");
+        store.apply_delta(&json!({"version":1,"delta":true,"sequence":3,"actions":[
+            {"kind":"set","sequence":3,"id":"spring","fields":{
+                "Position":{"$vector3":[100.,49.9,-100.]},"MaxForce":{"$vector3":[40.,0.,20.]}}}
+        ]})).unwrap();
+        let limited = advance(&store.view(),0.2);
+        for (value, want) in limited.linear.into_iter().zip([4.,-2.,-2.]) {
+            assert!((value-want).abs()<1e-9, "{limited:?}");
+        }
+    }
 
     #[test]
     fn owned_force_drives_box_into_wall_and_updates_without_scene_rebuild() {

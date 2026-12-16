@@ -724,7 +724,7 @@ impl Scene {
             {
                 if let ReadOnlyField::Value(p) = n.parent() {
                     let parent_id = shared_node_id(view, p);
-                    if matches!(n.class_name(), "BodyVelocity" | "BodyForce") {
+                    if matches!(n.class_name(), "BodyVelocity" | "BodyPosition" | "BodyForce") {
                         out.forces.entry(parent_id).or_default().push(n.shared_id());
                     } else {
                         out.unsupported_forces.insert(parent_id);
@@ -880,7 +880,7 @@ impl Scene {
                         total[i] += value[i];
                     }
                 }
-                Some("BodyVelocity") => {
+                Some("BodyVelocity" | "BodyPosition") => {
                     if motor.replace(force.as_ref()).is_some() {
                         return Err("multiple_velocity_servos_unsupported");
                     }
@@ -919,11 +919,23 @@ impl Scene {
         if acceleration.iter().any(|v| !v.is_finite() || v.abs() > 1e20) {
             return Err("invalid_body_force");
         }
-        let servo = motor.map(|force| Self::velocity_servo(view, force, mass)).transpose()?;
+        let servo = motor.map(|force| Self::read_servo(view, force, mass)).transpose()?;
         Ok(Loads { acceleration, servo })
     }
 
-    fn velocity_servo(view: &WorldView, force: &str, mass: f64) -> Result<Servo, &'static str> {
+    fn read_servo(view: &WorldView, force: &str, mass: f64) -> Result<Servo, &'static str> {
+        if view.class_name(force) == Some("BodyPosition") {
+            let missing = "position_servo_property_unavailable";
+            let number = |name| field(view, force, name).and_then(|v| v.as_f64()).ok_or(missing);
+            let vector = |name| field(view, force, name).as_ref().and_then(vec3_ref).ok_or(missing);
+            return Servo {
+                position_damping: Some(number("D")?),
+                target: vector("Position")?,
+                max_force: vector("MaxForce")?,
+                gain: number("P")?,
+                mass,
+            }.validated();
+        }
         let scalar = |name| {
             field(view, force, name)
                 .and_then(|v| v.as_f64())
@@ -946,7 +958,7 @@ impl Scene {
         };
         let target = vector_prop("Velocity")?;
         let max_force = vector_prop("MaxForce")?;
-        Servo { target, max_force, gain: scalar("P")?, mass }.validated()
+        Servo { position_damping: None, target, max_force, gain: scalar("P")?, mass }.validated()
     }
 }
 

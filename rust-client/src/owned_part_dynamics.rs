@@ -1,5 +1,5 @@
 //! Bounded isolated-box dynamics, ported from scripts/owned_part_dynamics.py.
-//! Inelastic static contacts, world-space BodyForces and one capped BodyVelocity.
+//! Inelastic static contacts, world-space BodyForces and one capped velocity or position drive.
 use super::owned_part_poses::PartFrame;
 use rove_client_core::physics::{sweep_aabb_oriented_records, OrientedBox, OrientedSurface};
 
@@ -11,6 +11,8 @@ pub(crate) struct Loads {
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Servo {
+    // None is a velocity drive. Position drives include a damping coefficient.
+    pub position_damping: Option<f64>,
     pub target: [f64; 3],
     pub max_force: [f64; 3],
     pub gain: f64,
@@ -19,12 +21,19 @@ pub(crate) struct Servo {
 
 impl Servo {
     pub(crate) fn validated(self) -> Result<Self, &'static str> {
+        if self.position_damping.is_some_and(|d| !(0.0..=1e12).contains(&d)) {
+            return Err("invalid_position_servo");
+        }
         if !self.mass.is_finite() || self.mass <= 0.
             || !(0.0..=1e12).contains(&self.gain)
             || self.max_force.iter().any(|v| !(0.0..=1e20).contains(v))
             || self.target.iter().any(|v| !v.is_finite() || v.abs() >= 1e9)
         {
-            return Err("invalid_velocity_servo");
+            return Err(if self.position_damping.is_some() {
+                "invalid_position_servo"
+            } else {
+                "invalid_velocity_servo"
+            });
         }
         Ok(self)
     }
@@ -110,6 +119,7 @@ fn correction(p: [f64; 3], h: [f64; 3], b: OrientedBox) -> Option<(f64, [f64; 3]
 }
 
 fn acceleration(
+    position: [f64; 3],
     v: [f64; 3],
     loads: Loads,
     dt: f64,
@@ -122,6 +132,19 @@ fn acceleration(
     let Some(s) = loads.servo else {
         return external;
     };
+    if let Some(d) = s.position_damping {
+        // Single-body form of physics_position::Servo::project. The damper
+        // sees the free velocity after gravity and other world-space forces.
+        let damping = d + s.gain * dt;
+        let factor = s.mass / (s.mass + damping * dt);
+        let a = std::array::from_fn(|i| {
+            let free = v[i] + external[i] * dt;
+            let request = s.gain * (s.target[i] - position[i]) - damping * free;
+            let force = (request * factor).clamp(-s.max_force[i], s.max_force[i]);
+            external[i] + force / s.mass
+        });
+        return outward(a, normals);
+    }
     // A BodyVelocity is a velocity constraint, not a spring: each step it
     // applies the force that brings the velocity (after gravity) exactly to
     // the target, capped per axis by MaxForce. A real client holds sUNC's
@@ -149,7 +172,7 @@ pub(crate) fn motion_bounds(
     // reverse on any substep; integrate exactly the same capped impulses.
     while dt > 1e-12 {
         let h = if loads.servo.is_some() { dt.min(1./240.) } else { dt };
-        let a = acceleration(v, loads, h, gravity, &[]);
+        let a = acceleration(p, v, loads, h, gravity, &[]);
         for i in 0..3 {
             let end = v[i] + a[i]*h;
             if (v[i] < 0. && end > 0.) || (v[i] > 0. && end < 0.) {
@@ -211,7 +234,7 @@ pub(crate) fn step_traced(
         let mut steps = 0;
         while remaining > 1e-12 {
             let h = remaining.min(1. / 240.);
-            let accel = acceleration(result.linear, loads, h, gravity, &[]);
+            let accel = acceleration(result.position, result.linear, loads, h, gravity, &[]);
             let start = result.clone();
             let elapsed = crate::rust_host::frame_phases::local_physics::owned_box_flight(
                 &mut result, size, accel, h, surfaces)?;
@@ -326,7 +349,7 @@ pub(crate) fn step_traced(
         total -= left;
         let mut normals = resting_normals.clone();
         for index in 0..=4 {
-            let accel = acceleration(result.linear, loads, left, gravity, &normals);
+            let accel = acceleration(result.position, result.linear, loads, left, gravity, &normals);
             let end = std::array::from_fn(|i| result.linear[i] + accel[i] * left);
             let delta = std::array::from_fn(|i| (result.linear[i] + end[i]) * 0.5 * left);
             if dot(delta, delta) <= 1e-28 {
@@ -357,7 +380,7 @@ pub(crate) fn step_traced(
                 n,
             );
             let a = if elapsed > 0. {
-                acceleration(result.linear, loads, elapsed, gravity, &normals)
+                acceleration(result.position, result.linear, loads, elapsed, gravity, &normals)
             } else {
                 accel
             };
@@ -416,7 +439,7 @@ mod tests {
     use serde_json::Value;
     #[test]
     fn motion_bounds_include_force_limited_turns_not_unreachable_targets() {
-        let servo = Servo {
+        let servo = Servo { position_damping: None,
             target: [-10000., 0., 10000.], max_force: [1600., 400., 0.],
             mass: 2., gain: 1250.,
         };
@@ -454,7 +477,7 @@ mod tests {
                 })
                 .collect::<Vec<_>>();
             let s = &case["servo"];
-            let servo = (!s.is_null()).then(|| Servo {
+            let servo = (!s.is_null()).then(|| Servo { position_damping: None,
                 target: vec(&s["target_velocity"]),
                 max_force: vec(&s["max_force"]),
                 gain: s["gain"].as_f64().unwrap(),
@@ -491,7 +514,7 @@ mod tests {
             node_id: "1:2".into(),
             bounds: OrientedBox::new([0., 0., 0.], [2., 0.5, 1.], rove_client_core::physics::IDENTITY_ROTATION).unwrap(),
         };
-        let servo = Some(Servo { target: [0.; 3], max_force: [4000.; 3], gain: 1250., mass: 6.72 });
+        let servo = Some(Servo { position_damping: None, target: [0.; 3], max_force: [4000.; 3], gain: 1250., mass: 6.72 });
         let placed = |depth: f64| PartFrame {
             id: 1,
             position: [0., 1.1 - depth, 0.],
@@ -519,7 +542,7 @@ mod tests {
     #[test]
     fn body_velocity_holds_its_target_exactly_within_max_force() {
         // sUNC's stage-2 Hand: mass 6.72, Velocity 0, MaxForce 4000, P 1250.
-        let hand = |gain: f64, max_y: f64| Servo {
+        let hand = |gain: f64, max_y: f64| Servo { position_damping: None,
             target: [0.; 3],
             max_force: [4000., max_y, 4000.],
             gain,
