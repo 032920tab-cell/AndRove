@@ -1411,6 +1411,28 @@ mod scene_cache_tests {
         edit(&mut store,10,json!({"PrimaryAxisOnly":true}));
         let twist = advance(&store.view(),[3.,0.,0.]);
         assert!((twist.angular[0]-3.).abs()<1e-8,"{twist:?}");
+
+        // Start aligned with a tilted reference. World-space spin must
+        // pre-multiply the tilt, and keep moving after the first substep.
+        let tilt = [1.,0.,0.,0.,0.,-1.,0.,1.,0.];
+        store.apply_delta(&json!({"version":1,"delta":true,"sequence":11,"actions":[
+            {"kind":"set","sequence":11,"id":"b","fields":{
+                "CFrame":{"position":[0,0,0],"rotation":tilt}}}
+        ]})).unwrap();
+        for (seq,primary,speed) in [(12,true,2.),(14,false,-3.)] {
+            edit(&mut store,seq,json!({"PrimaryAxisOnly":primary}));
+            store.apply_delta(&json!({"version":1,"delta":true,"sequence":seq+1,"actions":[
+                {"kind":"set","sequence":seq+1,"id":"base","fields":{"RotVelocity":{"$vector3":[0,0,speed]}}}
+            ]})).unwrap();
+            let loads = scene.loads(&store.view(),"box",[2.;3]).unwrap();
+            let start = PartFrame { id:1, position:[0.;3], rotation:tilt, linear:[0.;3], angular:[0.;3] };
+            let out = dynamics::step_traced(&start,[2.;3],0.25,0.,&loads,&[],&mut |_,_,_| {}).unwrap();
+            let (s,c) = (speed*0.25_f64).sin_cos();
+            for (v,want) in out.rotation.into_iter().zip([c,0.,s,s,0.,-c,0.,1.,0.]) {
+                assert!((v-want).abs()<1e-7,"primary={primary}: {out:?}");
+            }
+            assert!((out.angular[2]-speed).abs()<1e-7,"{out:?}");
+        }
     }
 
     #[test]

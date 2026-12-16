@@ -482,7 +482,7 @@ pub(crate) fn step_traced(
             let torque_accel = loads.angular_at(&result.rotation);
             corrections.clear();
             for drive in &loads.orientations {
-                if let Some(c) = drive.prepare(result.position,&result.rotation,h,loads.inverse_moments) {
+                if let Some(c) = drive.prepare(result.position,&result.rotation,h,dt-remaining,loads.inverse_moments) {
                     corrections.push(c);
                 }
             }

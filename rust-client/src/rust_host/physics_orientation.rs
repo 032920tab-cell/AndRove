@@ -256,9 +256,20 @@ impl OwnedOrientation {
             kind, look, gain, speed, torque }, support }
     }
 
-    pub(crate) fn prepare(&self, pos: [f64;3], rot: &[f64;9], h: f64, inverse: [f64;3])
+    pub(crate) fn prepare(&self, pos: [f64;3], rot: &[f64;9], h: f64, elapsed: f64, inverse: [f64;3])
         -> Option<OwnedCorrection> {
-        let (target,cap) = self.drive.target_at(pos,rot,h)?;
+        // The supplied basis is the attachment at the start of this
+        // interval. Advance it in world space before measuring drift;
+        // project() accounts for the reference rate during the next h.
+        let mut goal = self.drive.goal;
+        if elapsed > 0. && self.support != [0.;3] {
+            let rate = len3(self.support);
+            if rate > 1e-12 {
+                let turn = axis_angle_matrix(scale3(self.support,rate.recip()),rate*elapsed);
+                goal = mul_mat(&turn,&goal);
+            }
+        }
+        let (target,cap) = self.drive.target_for_goal(pos,rot,goal,h)?;
         let apply = |v, inv| {
             let local = mul_mat_vec(&transpose_mat(rot),v);
             mul_mat_vec(rot,std::array::from_fn(|i|
