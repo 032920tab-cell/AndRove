@@ -911,6 +911,50 @@ impl Coupled {
         }
     }
 
+    // Solve all position servos on one body against the same final
+    // velocity. Independent projections converge arbitrarily slowly when
+    // opposing dampers are much stiffer than mass / h.
+    fn servo_block(rows: &mut [Row], body: &SimulatedAssembly, h: f64) -> [f64; 3] {
+        // Servo rows have no orientation basis. Reuse that scratch for
+        // impulse at current speed, slope and per-axis cap.
+        for row in rows.iter_mut() {
+            let MoverSpec::BodyPosition(s) = &body.movers[row.mover] else { continue };
+            row.basis[..3].copy_from_slice(&scale3(s.request(body, body.lin_vel, h), h));
+            row.basis[3] = (s.d + s.p * h) * h;
+            row.basis[4..7].copy_from_slice(&s.limits.map(|x| x.max(0.) * h));
+        }
+        std::array::from_fn(|axis| {
+            let mut lo = f64::NEG_INFINITY;
+            let mut hi = f64::INFINITY;
+            let mut dv = 0.;
+            // Momentum residual is continuous, piecewise linear and
+            // strictly decreasing. Newton is exact within an active set;
+            // bisect when crossing caps would cycle between two sets.
+            for _ in 0..56 {
+                let mut residual = -body.mass * dv;
+                let mut slope = body.mass;
+                for row in rows.iter() {
+                    if !matches!(body.movers[row.mover], MoverSpec::BodyPosition(_)) { continue; }
+                    let cap = row.basis[4 + axis];
+                    let request = row.basis[axis] - row.basis[3] * dv;
+                    residual += request.clamp(-cap, cap) - row.impulse[axis];
+                    if request.abs() < cap { slope += row.basis[3]; }
+                }
+                if residual.abs() <= 1e-12 * body.mass { break; }
+                if residual > 0. { lo = dv; } else { hi = dv; }
+                let next = dv + residual / slope;
+                if next == dv { break; }
+                dv = if next > lo && next < hi { next } else { (lo + hi) * 0.5 };
+            }
+            for row in rows.iter_mut() {
+                if !matches!(body.movers[row.mover], MoverSpec::BodyPosition(_)) { continue; }
+                let cap = row.basis[4 + axis];
+                row.impulse[axis] = (row.basis[axis] - row.basis[3] * dv).clamp(-cap, cap);
+            }
+            dv
+        })
+    }
+
     fn apply(
         &mut self,
         spins: &mut Self,
@@ -942,19 +986,19 @@ impl Coupled {
             // Resolve compliant springs first, so a stiff velocity drive
             // can respond to their new force within the same iteration.
             if has_servos {
-                for row in &mut self.rows {
-                    let b = &bodies[row.body];
-                    if let MoverSpec::BodyPosition(s) = &b.movers[row.mover] {
-                        let next = s.project(b, h, row.impulse, row.relaxation);
-                        let dv = scale3(sub3(next, row.impulse), 1. / b.mass);
+                for rows in self.rows.chunk_by_mut(|a,b| a.body == b.body) {
+                    let b = &mut bodies[rows[0].body];
+                    let Some(row) = rows.iter_mut().find(|r| matches!(b.movers[r.mover], MoverSpec::BodyPosition(_))) else { continue };
+                    let dv = if row.relaxation == 1. {
+                        let MoverSpec::BodyPosition(s) = &b.movers[row.mover] else { unreachable!() };
+                        let next = s.project(b, h, row.impulse, 1.);
+                        let delta = scale3(sub3(next, row.impulse), 1. / b.mass);
                         row.impulse = next;
-                        self.changes[row.body] = add3(self.changes[row.body], dv);
-                        largest = largest.max(dot3(dv, dv));
-                    }
-                }
-                for row in &self.rows {
-                    let dv = std::mem::take(&mut self.changes[row.body]);
-                    let b = &mut bodies[row.body];
+                        delta
+                    } else {
+                        Self::servo_block(rows, b, h)
+                    };
+                    largest = largest.max(dot3(dv, dv));
                     b.lin_vel = add3(b.lin_vel, dv);
                 }
             }

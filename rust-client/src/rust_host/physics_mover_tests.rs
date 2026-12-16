@@ -5220,6 +5220,57 @@ fn opposing_legacy_velocity_drives_cancel_in_either_order() {
 }
 
 #[test]
+fn capped_position_servos_settle_between_opposite_saturation_limits() {
+    run(r#"
+        for _,sign in {-1,1} do
+            local servos={}
+            for i=1,3 do
+                local m=Instance.new("BodyPosition",p)
+                m.Position=p.Position+v(sign,-sign,0)
+                m.P,m.D=10000,1000000
+                m.MaxForce=v(100,100,0)
+                table.insert(servos,m)
+            end
+            p.AssemblyLinearVelocity=Vector3.zero
+            step()
+            local speed=sign*30000/(480+3*(1000000+10000/60))
+            near(p.AssemblyLinearVelocity,v(speed,-speed,0),"servo speed")
+            for _,m in servos do
+                near(m:GetLastForce(),v(speed,-speed,0)*160,"shared force")
+                m:Destroy()
+            end
+        end
+    "#);
+}
+
+#[test]
+fn opposed_stiff_position_servos_balance_individual_loads_on_a_weld() {
+    run(r#"
+        local q=body(4)
+        local w=Instance.new("WeldConstraint",p)
+        w.Part0,w.Part1=p,q
+        local function pull(part,sign)
+            local m=Instance.new("BodyPosition",part)
+            m.MaxForce=v(120000,0,0)
+            m.P,m.D=100000,1000000
+            m.Position=part.Position+v(sign,0,0)
+            return m
+        end
+        local left,right=pull(p,-1),pull(q,1)
+        step()
+        near(p.AssemblyLinearVelocity,Vector3.zero,"balanced motion")
+        near(left:GetLastForce(),v(-100000,0,0),"left load")
+        near(right:GetLastForce(),v(100000,0,0),"right load")
+        left.MaxForce=v(10000,0,0)
+        step()
+        local speed=90000/(16*60+1000000+100000/60)
+        near(p.AssemblyLinearVelocity,v(speed,0,0),"released motion")
+        near(left:GetLastForce(),v(-10000,0,0),"limited load")
+        near(right:GetLastForce()/1000,v((10000+960*speed)/1000,0,0),"remaining load")
+    "#);
+}
+
+#[test]
 fn stiff_position_damping_preserves_free_motion_on_oblique_lines_and_planes() {
     run(r#"
         local s = Instance.new("BodyPosition",p)

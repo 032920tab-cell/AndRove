@@ -35,7 +35,7 @@ impl Servo {
         add3(body.lin_vel, scale3(impulse, 1. / body.mass))
     }
 
-    fn request(&self, body: &SimulatedAssembly, velocity: [f64; 3], h: f64) -> [f64; 3] {
+    pub(super) fn request(&self, body: &SimulatedAssembly, velocity: [f64; 3], h: f64) -> [f64; 3] {
         let arm = sub3(
             mul_mat_vec(&body.rot, self.offset),
             sub3(body.center(), body.pos),
