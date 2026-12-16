@@ -878,7 +878,8 @@ mod scene_cache_tests {
     fn owned_alignment_reacts_at_both_attachments_and_splits_rigid_correction() {
         let parents = HashMap::from([("Part".into(),"BasePart".into()),
             ("AlignPosition".into(),"Constraint".into()),("AlignOrientation".into(),"Constraint".into())]);
-        for (rigid, arm) in [(false,1.), (true,0.), (true,1.)] {
+        for (rigid, arm, react) in [(false,1.,true), (true,0.,true), (true,1.,true),
+                                    (false,1.,false), (true,0.,false), (true,1.,false)] {
             let store = created(json!([
                 {"id":"ws","class_name":"Workspace","properties":{"Gravity":0.}},
                 {"id":"1:1","class_name":"Part","parent":"ws","received_creation_complete":true,
@@ -891,10 +892,10 @@ mod scene_cache_tests {
                     "position":[0,arm,0],"rotation":[0,-1,0,1,0,0,0,0,1]}}},
                 {"id":"pull","class_name":"AlignPosition","parent":"ws","received_creation_complete":true,
                     "properties":{"Attachment0":{"$ref":"a"},"Attachment1":{"$ref":"b"},
-                        "ApplyAtCenterOfMass":rigid,"RigidityEnabled":rigid,"MaxForce":48.,"ReactionForceEnabled":true}},
+                        "ApplyAtCenterOfMass":rigid,"RigidityEnabled":rigid,"MaxForce":48.,"ReactionForceEnabled":react}},
                 {"id":"turn","class_name":"AlignOrientation","parent":"ws","received_creation_complete":true,
                     "properties":{"Attachment0":{"$ref":"a"},"Attachment1":{"$ref":"b"},
-                        "RigidityEnabled":rigid,"MaxTorque":16.,"ReactionTorqueEnabled":true}}
+                        "RigidityEnabled":rigid,"MaxTorque":16.,"ReactionTorqueEnabled":react}}
             ]));
             let view = store.view();
             let mut owner = OwnedPartPoses::default();
@@ -907,14 +908,20 @@ mod scene_cache_tests {
             let step = owner.advance(&view,&parents,9,true,1./240.);
             assert_eq!(step.parts.len(),2,"{:?}",owner.simulation.skipped);
             let (a,b) = (&step.parts[0],&step.parts[1]);
-            assert!((a.linear[0]+2.*b.linear[0]).abs()<1e-8);
-            assert!((a.angular[2]+2.*b.angular[2]).abs()<1e-8);
+            if react {
+                assert!((a.linear[0]+2.*b.linear[0]).abs()<1e-8);
+                assert!((a.angular[2]+2.*b.angular[2]).abs()<1e-8);
+            } else {
+                assert_eq!(b.linear,[0.;3]);
+                assert_eq!(b.angular,[0.;3]);
+            }
             if rigid {
                 // The velocity solver closes the gap at the attachments. At a
                 // +Y offset the angular contribution to X velocity is -arm * omega_z.
                 let point_x = |p: &PartFrame| p.position[0] - arm * p.angular[2] / 240.;
-                assert!((point_x(a)-6.).abs()<1e-8 && (point_x(b)-6.).abs()<1e-8,"{a:?} {b:?}");
-                assert!((a.rotation[0]-0.5).abs()<1e-8 && (b.rotation[3]+0.5).abs()<1e-8,"{a:?} {b:?}");
+                let (goal,cos_a,sin_b) = if react { (6.,0.5,-0.5) } else { (9.,0.,0.) };
+                assert!((point_x(a)-goal).abs()<1e-8 && (point_x(b)-goal).abs()<1e-8,"{a:?} {b:?}");
+                assert!((a.rotation[0]-cos_a).abs()<1e-8 && (b.rotation[3]-sin_b).abs()<1e-8,"{a:?} {b:?}");
             } else {
                 assert!((a.linear[0]-0.1).abs()<1e-8 && (a.angular[2]+0.1).abs()<1e-8,"{a:?}");
             }
@@ -925,7 +932,7 @@ mod scene_cache_tests {
     fn owned_reaction_drives_preserve_momentum_on_unequal_boxes_in_either_order() {
         let parents = HashMap::from([("Part".into(),"BasePart".into()),
             ("LinearVelocity".into(),"Constraint".into()),("AngularVelocity".into(),"Constraint".into())]);
-        for reverse in [false,true] {
+        for (reverse,react) in [(false,true),(true,true),(false,false),(true,false)] {
             let (a,b) = if reverse { ("1:2","1:1") } else { ("1:1","1:2") };
             let mut store = created(json!([
                 {"id":"ws","class_name":"Workspace","properties":{"Gravity":0.}},
@@ -937,10 +944,10 @@ mod scene_cache_tests {
                 {"id":"b","class_name":"Attachment","parent":b,"received_creation_complete":true,"properties":{}},
                 {"id":"push","class_name":"LinearVelocity","parent":"ws","received_creation_complete":true,
                     "properties":{"Attachment0":{"$ref":"a"},"Attachment1":{"$ref":"b"},"RelativeTo":1,
-                        "VectorVelocity":{"$vector3":[3,0,0]},"MaxForce":480.}},
+                        "VectorVelocity":{"$vector3":[3,0,0]},"MaxForce":480.,"ReactionForceEnabled":react}},
                 {"id":"spin","class_name":"AngularVelocity","parent":"ws","received_creation_complete":true,
                     "properties":{"Attachment0":{"$ref":"a"},"Attachment1":{"$ref":"b"},"RelativeTo":1,
-                        "AngularVelocity":{"$vector3":[3,0,0]},"MaxTorque":640.,"ReactionTorqueEnabled":true}}
+                        "AngularVelocity":{"$vector3":[3,0,0]},"MaxTorque":640.,"ReactionTorqueEnabled":react}}
             ]));
             let view = store.view();
             let mut owner = OwnedPartPoses::default();
@@ -950,16 +957,29 @@ mod scene_cache_tests {
                     "cframe":{"$cframe":{"position":[x,0,0],"rotation":[1,0,0,0,1,0,0,0,1]}}})]);
             }
             owner.advance(&view,&parents,9,true,0.);
+            if !react {
+                let target = &mut owner.simulation.bodies.get_mut(b).unwrap().frame;
+                target.linear[0] = 1.;
+                target.angular[0] = -1.;
+            }
             for tick in 1..=3 {
                 let step = owner.advance(&view,&parents,9,true,tick as f64/240.);
                 assert_eq!(step.parts.len(),2,"{:?}",owner.simulation.skipped);
                 let p = &step.parts[reverse as usize];
                 let q = &step.parts[!reverse as usize];
+                if !react {
+                    assert_eq!(q.linear,[1.,0.,0.]);
+                    assert!((q.angular[0]+1.).abs()<1e-8);
+                    assert!((p.linear[0]-f64::from(tick)).abs()<1e-8,"{p:?}");
+                    assert!((p.angular[0]-2.).abs()<1e-8,"{p:?}");
+                    continue;
+                }
                 assert!((p.linear[0]-f64::from(tick.min(2))).abs()<1e-8,"{p:?}");
                 assert!((p.angular[0]-2.).abs()<1e-8,"{p:?}");
                 assert!((p.linear[0]+2.*q.linear[0]).abs()<1e-8);
                 assert!((p.angular[0]+2.*q.angular[0]).abs()<1e-8);
             }
+            if !react { continue; }
             drop(view);
             let before = owner.simulation.bodies[a].frame.clone();
             store.apply_delta(&json!({"version":1,"delta":true,"sequence":8,"actions":[

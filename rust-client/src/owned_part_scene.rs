@@ -660,6 +660,7 @@ pub(crate) enum Alignment {
 }
 
 pub(crate) struct Reaction {
+    pub reacts: bool,
     pub alignment: Option<Alignment>,
     pub reference_axes: bool,
     pub drive: Arc<str>,
@@ -931,7 +932,7 @@ impl Scene {
                 || mode != Some(1) { continue; }
             let spin = matches!(class,Some("AngularVelocity"|"AlignOrientation"));
             let key = if spin { "ReactionTorqueEnabled" } else { "ReactionForceEnabled" };
-            if field(view,drive,key) != Some(json!(true)) { continue; }
+            let Some(reacts) = field(view,drive,key).and_then(|v| v.as_bool()) else { continue };
             let Some(reference) = view.get_property(drive,"Attachment1") else { continue };
             let Some(b) = reference["$ref"].as_str() else { continue };
             let Some(second) = attachment_part(view,b) else { continue };
@@ -939,7 +940,7 @@ impl Scene {
                 || field(view,second,"Anchored") != Some(json!(false)) { continue; }
             let Some((offset,basis)) = attachment_pose(view,b,second) else { continue };
             if !super::physics_sender::validate_rotation(basis) { continue; }
-            let mut row = Reaction { drive:drive.clone(), first:first.clone(),
+            let mut row = Reaction { reacts, drive:drive.clone(), first:first.clone(),
                 second:shared_node_id(view,second), linear:None, angular:None, alignment:None, reference_axes:false };
             if align {
                 let Some(reference) = view.get_property(drive,"Attachment0") else { continue };
@@ -960,7 +961,9 @@ impl Scene {
                 row.linear = linear;
                 if let Some(d) = &mut row.linear { d.follow_reference(); }
             }
-            rows.push(row);
+            if row.alignment.is_some() || row.angular.is_some() || row.linear.is_some() {
+                rows.push(row);
+            }
         }
         rows
     }

@@ -134,10 +134,10 @@ fn solve(
                 || matches!(row.alignment, Some(scene::Alignment::Orientation(_))),
         );
         degree[i][axis] += 1;
-        degree[j][axis] += 1;
+        degree[j][axis] += usize::from(row.reacts);
         if matches!(&row.alignment,Some(scene::Alignment::Position(d)) if !d.centered) {
             degree[i][1] += 1;
-            degree[j][1] += 1;
+            degree[j][1] += usize::from(row.reacts);
         }
     }
     while dt > 1e-12 {
@@ -149,6 +149,13 @@ fn solve(
             for ((row, &(i, j)), previous) in rows.iter().zip(links).zip(&mut old) {
                 let (a, b) = (&members[i], &members[j]);
                 let (p, q) = (&a.solved.frame, &b.solved.frame);
+                // A one-way drive follows the live reference pose and velocity,
+                // but the reference contributes no compliance or recoil to this row.
+                let (mass_b, inv_b) = if row.reacts {
+                    (b.mass, b.inverse)
+                } else {
+                    (f64::INFINITY, [0.; 3])
+                };
                 let axis = usize::from(
                     row.angular.is_some()
                         || matches!(row.alignment, Some(scene::Alignment::Orientation(_))),
@@ -168,7 +175,7 @@ fn solve(
                         0.,
                         *previous,
                         relax,
-                        Some((q, b.mass, b.inverse)),
+                        Some((q, mass_b, inv_b)),
                         row.reference_axes,
                     )?;
                     for k in 0..3 {
@@ -180,24 +187,24 @@ fn solve(
                     (
                         next,
                         impulse.map(|x| x / a.mass),
-                        impulse.map(|x| x / b.mass),
+                        impulse.map(|x| x / mass_b),
                     )
                 } else if let Some(scene::Alignment::Orientation(d)) = &row.alignment {
-                    d.pair(p, a.inverse, q, b.inverse, h, *previous, relax)?
+                    d.pair(p, a.inverse, q, inv_b, h, *previous, relax)?
                 } else if let Some(d) = &row.linear {
-                    let inv = 1. / a.mass + 1. / b.mass;
+                    let inv = 1. / a.mass + 1. / mass_b;
                     let relative = std::array::from_fn(|k| p.linear[k] - q.linear[k]);
                     let next = d.project(&q.rotation, relative, h * inv, *previous, relax);
                     let impulse: [f64; 3] = std::array::from_fn(|k| (next[k] - previous[k]) / inv);
                     (
                         next,
                         impulse.map(|x| x / a.mass),
-                        impulse.map(|x| x / b.mass),
+                        impulse.map(|x| x / mass_b),
                     )
                 } else if let Some((target, limit)) = row.angular {
                     crate::rust_host::frame_phases::local_physics::pair_spin(
                         (&p.rotation, a.inverse, p.angular),
-                        (&q.rotation, b.inverse, q.angular),
+                        (&q.rotation, inv_b, q.angular),
                         target,
                         limit * h,
                         *previous,
