@@ -194,6 +194,9 @@ struct SyncLog {
     // Only a pose setter can promise that shape and assembly rank did not
     // change. One bit per entry, not a new field on every world instance.
     poses: Vec<u64>,
+    // Lazily allocated: visual-only part writes still synchronize to actors
+    // but cannot change a sleeping body's contacts.
+    visual: Vec<u64>,
     /// Last position handed out: an id logged before it is not repeated after it.
     handed_out: u64,
     // Sparse writes only. Missing or evicted bounds mean a general edit.
@@ -210,8 +213,11 @@ impl SyncLog {
     }
     fn record(&mut self, id: &str, pose: bool) {
         if self.end() > self.handed_out && self.ids.last() == Some(id) {
+            let i = self.ids.len() - 1;
+            if let Some(word) = self.visual.get_mut(i / 64) {
+                *word &= !(1 << (i % 64));
+            }
             if !pose {
-                let i = self.ids.len() - 1;
                 self.poses[i / 64] &= !(1 << (i % 64));
             }
             return;
@@ -220,6 +226,7 @@ impl SyncLog {
             let dropped = SYNC_LOG_LIMIT / 2;
             self.ids.discard_prefix(dropped);
             self.poses.drain(..dropped / 64);
+            self.visual.drain(..self.visual.len().min(dropped / 64));
             self.start += dropped as u64;
         }
         let i = self.ids.len();
@@ -233,6 +240,7 @@ impl SyncLog {
     fn reset(&mut self) {
         self.start = self.end() + 1;
         self.terrain.clear();
+        self.visual.clear();
         self.ids = LoggedIds::default();
         self.poses = Vec::new();
     }
@@ -603,6 +611,7 @@ impl NodeMap {
             start: 0,
             ids: LoggedIds::default(),
             poses: Vec::new(),
+            visual: Vec::new(),
             handed_out: 0,
             terrain: Default::default(),
         });
@@ -622,6 +631,9 @@ impl NodeMap {
             let mut regions = log.terrain.iter().skip_while(|(pos, _)| *pos < cursor.1).peekable();
             for i in start..log.ids.len() {
                 let bounds = regions.next_if(|(pos, _)| *pos == log.start + i as u64);
+                if log.visual.get(i / 64).is_some_and(|word| word & (1 << (i % 64)) != 0) {
+                    continue;
+                }
                 visit(log.ids.get(i), bounds.map(|(_, region)| *region));
             }
         })
@@ -1151,6 +1163,24 @@ impl NodeMap {
             None => false,
         }
     }
+    /// Visual part edits synchronize normally but leave spatial caches intact.
+    pub(crate) fn visual_data_mut(&mut self, id: &str) -> Option<&mut super::NodeData> {
+        self.bump_epoch();
+        if let Some(log) = self.sync_log.get_mut() {
+            // A pending pose or general edit must stay visible to physics.
+            if log.end() <= log.handed_out || log.ids.last() != Some(id) {
+                log.record(id, false);
+                let i = log.ids.len() - 1;
+                log.visual.resize(i / 64 + 1, 0);
+                log.visual[i / 64] |= 1 << (i % 64);
+            } else {
+                let i = log.ids.len() - 1;
+                log.poses[i / 64] &= !(1 << (i % 64));
+            }
+        }
+        self.edit_data(id)
+    }
+
     /// Local data for a write that changes no header field (not `Name`,
     /// `Parent` or lifecycle flags). An untouched received record keeps its
     /// shared form plus this data, instead of a full wrapper. Same cache
@@ -2419,6 +2449,28 @@ mod tests {
         assert_ne!(restored, updated);
         map.remove("lake");
         assert_ne!(map.terrain_epoch(), restored);
+    }
+
+    #[test]
+    fn visual_edits_sync_without_masking_physics_writes_in_either_order() {
+        let mut map = NodeMap::default();
+        map.insert("p".into(), node("p", "ws"));
+        let start = map.sync_cursor();
+        map.visual_data_mut("p").unwrap();
+        let mut ids = Vec::new();
+        assert!(map.changes_with_pose_since(start, |id, pose| ids.push((id.to_owned(), pose))));
+        assert_eq!(ids, [("p".to_string(), false)]);
+        assert!(map.physics_changes_since(start, |_, _| panic!("visual-only wake")));
+        for reverse in [false, true] {
+            let start = map.sync_cursor();
+            if reverse { map.visual_data_mut("p").unwrap(); }
+            map.pose_data_mut("p").unwrap();
+            if !reverse { map.visual_data_mut("p").unwrap(); }
+            let mut count = 0;
+            assert!(map.physics_changes_since(start, |_, _| count += 1));
+            assert_eq!(count, 1);
+            assert!(map.changes_with_pose_since(start, |_, pose| assert!(!pose)));
+        }
     }
 
     #[test]

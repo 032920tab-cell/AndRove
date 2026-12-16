@@ -12707,6 +12707,49 @@ mod tests {
     }
 
     #[test]
+    fn sleeping_box_tracks_mesh_replacement_but_not_texture_changes() {
+        let (lua, ctx, sched) = setup_world(Vec::new());
+        lua.load(r#"
+            local model=Instance.new("Model")
+            for _,x in {-4,4} do
+                local rail=Instance.new("Part",model)
+                rail.Anchored=true
+                rail.Size=Vector3.new(4,2,12)
+                rail.CFrame=CFrame.new(x,8,0)
+            end
+            rails=game:GetService("GeometryService"):BakeToMeshAsync(model)
+            rails.Parent=nil
+            shelf=Instance.new("MeshPart",workspace)
+            shelf.Anchored=true
+            shelf.CanTouch=false
+            shelf.Size=Vector3.new(12,2,12)
+            shelf.CFrame=CFrame.new(0,8,0)
+            box=Instance.new("Part",workspace)
+            box.Size=Vector3.new(2,2,2)
+            box.CFrame=CFrame.new(0,14,0)
+            box.AssemblyLinearVelocity=Vector3.new(0,-1,0)
+        "#).exec().unwrap();
+        pump_frames(&lua, &ctx, &sched, 40, 1./60.);
+        lua.load("assert(math.abs(box.Position.Y-10)<.01,box.Position.Y)").exec().unwrap();
+        let state = ensure_state(&lua);
+        assert!(state.borrow().active_roots.is_empty());
+        let before = state.borrow().runs;
+        lua.load(r#"
+            shelf.TextureID='rbxassetid://123'
+            shelf.Transparency=0.5
+            shelf.Reflectance=0.25
+            shelf.CastShadow=false
+            assert(shelf.Transparency==0.5 and shelf.TextureID=='rbxassetid://123')
+        "#).exec().unwrap();
+        pump_frames(&lua, &ctx, &sched, 5, 1./60.);
+        let after = state.borrow().runs;
+        lua.load("shelf:ApplyMesh(rails)").exec().unwrap();
+        pump_frames(&lua, &ctx, &sched, 40, 1./60.);
+        lua.load("assert(math.abs(box.Position.Y-1)<.01,box.Position.Y)").exec().unwrap();
+        assert_eq!(after, before, "texture change woke the resting box");
+    }
+
+    #[test]
     fn sleeping_body_wakes_when_its_support_changes_even_without_touch_events() {
         for can_touch in [true, false] {
             let (lua, ctx, sched) = setup_world(Vec::new());

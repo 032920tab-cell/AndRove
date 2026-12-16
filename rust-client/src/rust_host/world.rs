@@ -6212,6 +6212,9 @@ fn set_property_value_watched(
     if key == "JobId" && world.nodes.class_name(id) == Some("DataModel") {
         return Err(mlua::Error::RuntimeError("JobId is read-only".into()));
     }
+    let visual = matches!(key, "TextureID" | "TextureId" | "TextureContent" | "Transparency"
+        | "LocalTransparencyModifier" | "Reflectance" | "CastShadow")
+        && class.as_deref().is_some_and(|c| class_is_a_pub(c, "BasePart"));
     if key == "Name" || key == "Parent" {
         let node = world.nodes.get_mut(id).unwrap();
         if key == "Name" {
@@ -6223,6 +6226,11 @@ fn set_property_value_watched(
             node.parent = ref_id(&value);
         }
         node.local_overrides.insert_ref(key, &value);
+    } else if visual {
+        let revision = world.local_revision.wrapping_add(1).max(1);
+        let data = world.nodes.visual_data_mut(id).unwrap();
+        data.local_overrides.insert_ref(key, &value);
+        data.local_revision = revision;
     } else {
         // Header fields are unchanged: an untouched received record keeps its
         // shared form and gains only this data.
@@ -6238,8 +6246,10 @@ fn set_property_value_watched(
         world.actor_runnable_revision = world.actor_runnable_revision.wrapping_add(1);
     }
     let revision = world.local_revision;
-    if let Some(data) = world.nodes.data_mut(id) {
-        data.local_revision = revision;
+    if !visual {
+        if let Some(data) = world.nodes.data_mut(id) {
+            data.local_revision = revision;
+        }
     }
     let mut mutation = json!({"kind":"set","id":id,"property":key,"value":value});
     if world.local_namespace.starts_with("local:actor:") {
