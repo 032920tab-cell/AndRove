@@ -119,7 +119,23 @@ struct RecordedInput {
     input: StepInput,
     stamped: bool,
     launch: Option<Box<SeatLaunch>>,
-    goal: Option<[f64; 2]>,
+    goal: Option<WalkGoal>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct WalkGoal {
+    xz: [f64; 2],
+    last_step: u32,
+}
+
+impl RecordedInput {
+    fn at(&self, step: u32) -> StepInput {
+        if self.goal.is_some_and(|goal| ahead(step, goal.last_step) > 0) {
+            StepInput { direction: [0.; 3], ..self.input }
+        } else {
+            self.input
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -230,10 +246,23 @@ impl Rewind {
         }
     }
 
-    pub fn record_walk_goal(&mut self, goal: [f64; 3]) {
+    pub fn record_walk_goal(&mut self, goal: [f64; 3], last_step: u32) {
         if let Some(entry) = self.inputs.back_mut() {
-            entry.goal = Some([goal[0], goal[2]]);
+            entry.goal = Some(WalkGoal { xz: [goal[0], goal[2]], last_step });
         }
+    }
+
+    /// A late frame can span the deadline. Only use a sample belonging to
+    /// this advance, never an older walk or a gap skipped by catch-up.
+    pub fn pending_walk_deadline(&self, target: u32) -> Option<u32> {
+        let current = self.step?;
+        let goal = self.inputs.iter().rev().find(|e| ahead(current, e.step) >= 0)?.goal?;
+        (ahead(goal.last_step, current) >= 0 && ahead(target, goal.last_step) >= 0)
+            .then_some(goal.last_step)
+    }
+
+    pub fn position_at(&self, step: u32) -> Option<[f64; 3]> {
+        self.history.iter().rev().find(|p| p.step == step).map(|p| p.body.center)
     }
 
     /// Keep the mount sample on the input so restamping moves both.
@@ -274,7 +303,7 @@ impl Rewind {
             .iter()
             .rev()
             .find(|entry| ahead(step, entry.step) >= 0)
-            .map(|entry| entry.input)
+            .map(|entry| entry.at(step))
             .unwrap_or_default()
     }
 
@@ -301,10 +330,11 @@ impl Rewind {
     /// Simulate one step with its input; true when it jumped.
     fn simulate(&mut self, simulator: &mut LivePhysicsSimulator, step: u32) -> Result<bool, LivePhysicsError> {
         let entry = self.inputs.iter().rev().find(|entry| ahead(step, entry.step) >= 0);
-        let mut input = entry.map(|entry| entry.input).unwrap_or_default();
+        let mut input = entry.map(|entry| entry.at(step)).unwrap_or_default();
         // Recompute steering from the replayed position, not the position at
         // receipt. Limit the last stride without clipping external motion.
-        if let Some([x, z]) = entry.and_then(|entry| entry.goal) {
+        if let Some([x, z]) = entry.and_then(|entry| entry.goal)
+            .filter(|goal| ahead(step, goal.last_step) <= 0).map(|goal| goal.xz) {
             let dx = x - simulator.state.center[0];
             let dz = z - simulator.state.center[2];
             let stride = simulator.walk_speed * simulator.stepper.step_seconds;

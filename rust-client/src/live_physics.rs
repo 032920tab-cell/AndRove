@@ -3276,9 +3276,6 @@ impl LocalPrediction {
         let reset_rotation = self.last_received_pose != Some(received_pose)
             || self.simulator.as_ref().is_none_or(|s| s.binding() != snapshot.evidence.binding);
         let server_authority = snapshot.evidence.server_authority();
-        if server_authority {
-            self.expire_walk(now_monotonic);
-        }
         if server_authority != self.server_authority {
             self.rewind.reset();
             self.server_authority = server_authority;
@@ -3546,11 +3543,18 @@ impl LocalPrediction {
             }
         }
         simulator.facing = self.facing;
+        let expired = self.move_to.as_ref().is_some_and(|t| now_monotonic >= t.started_at + 8.);
+        let server_cutoff = if server_authority && expired && !pivoted {
+            self.input_target.and_then(|(step, _)| self.rewind.pending_walk_deadline(step))
+        } else {
+            None
+        };
+        let mut server_arrival = None;
         let mut walk_window = None;
         let mut walk_goal = None;
         if let Some(target) = self.move_to.as_ref().filter(|target| {
             let deadline = target.started_at + 8.;
-            now_monotonic < deadline || (!pivoted && simulator.last_frame_at.is_some_and(|last|
+            !expired || server_cutoff.is_some() || (!server_authority && !pivoted && simulator.last_frame_at.is_some_and(|last|
                 last.max(now_monotonic - MAX_DELTA_SECONDS) < deadline))
         }) {
             if let Some(goal) = target.resolve(view, class_parents, workspace) {
@@ -3562,14 +3566,14 @@ impl LocalPrediction {
                     goal[2] - position[2],
                 ];
                 let distance = direction[0].hypot(direction[2]);
-                if distance <= 1.0 || pose.is_some() {
-                    self.intent = MovementIntent { direction: [0.; 3] };
-                } else {
+                if pose.is_none() && (distance > 1.0 || !server_authority) {
                     walk_window = Some(WalkWindow {
                         remaining: distance, deadline: target.started_at + 8., at_deadline: None,
                     });
-                    self.intent = MovementIntent { direction };
                 }
+                self.intent = MovementIntent {
+                    direction: if distance <= 1.0 || pose.is_some() { [0.; 3] } else { direction },
+                };
             } else {
                 // A streamed-out target has no observed goal. Stop steering until
                 // its pose returns or the original MoveTo deadline expires.
@@ -3584,12 +3588,21 @@ impl LocalPrediction {
             let jump = self.jump_hold.map(|(speed, _)| speed);
             match self.input_target {
                 Some((target, tick)) => {
+                    // A held input covers the gap up to this tick. The new
+                    // input must not restart it beyond the deadline.
+                    if expired && server_cutoff != Some(target) {
+                        self.intent = MovementIntent { direction: [0.; 3] };
+                    }
                     self.rewind.record_input(tick, target, prediction_rewind::StepInput {
                         direction: self.intent.direction,
                         jump,
                     });
-                    if let Some((_, goal)) = walk_goal.filter(|_| walk_window.is_some()) {
-                        self.rewind.record_walk_goal(goal);
+                    if let (Some((_, goal)), Some(window)) = (walk_goal, &walk_window) {
+                        if !expired || server_cutoff == Some(target) {
+                            let steps = ((window.deadline - now_monotonic + 1e-12)
+                                / simulator.stepper.step_seconds).floor() as u32;
+                            self.rewind.record_walk_goal(goal, target.wrapping_add(steps));
+                        }
                     }
                     if let (Some(speed), Some((position, rotation, velocity, _, _))) = (jump, &pose) {
                         self.rewind.record_seat_launch(prediction_rewind::SeatLaunch {
@@ -3597,6 +3610,10 @@ impl LocalPrediction {
                         });
                     }
                     let steps = self.rewind.advance(simulator, target, server_pose, tick_seconds)?;
+                    if let Some(cutoff) = server_cutoff {
+                        server_arrival = self.rewind.position_at(cutoff);
+                        if server_arrival.is_none() { walk_goal = None; }
+                    }
                     if self.rewind.jumped {
                         if let Some((_, _, _, _, weld)) = pose.take() {
                             self.released_seat_weld = Some(weld);
@@ -3681,7 +3698,7 @@ impl LocalPrediction {
         // Resolve arrival against the actual post-step root, not the
         // previous frame, an interpolated display pose, or a pre-weld pose.
         if let Some((sequence, goal)) = walk_goal.filter(|_| self.seated_on.is_none()) {
-            let position = walk_window.and_then(|window| window.at_deadline)
+            let position = server_arrival.or_else(|| walk_window.and_then(|window| window.at_deadline))
                 .unwrap_or_else(|| simulator.position());
             if (goal[0] - position[0]).hypot(goal[2] - position[2]) <= 1.0 {
                 self.move_to = None;
@@ -4423,6 +4440,28 @@ mod tests {
         let frame = p.advance(&world.view(), &test_parents(), "1:2", 42, 7, true, &[walk], 1.).unwrap().unwrap();
         assert_eq!(frame.position, [10., 3., 10.]);
         assert!(p.move_to.is_some() && p.move_to_result.is_none());
+    }
+
+    #[test]
+    fn server_walk_deadline_limits_held_input_across_step_wrap() {
+        let mut world = received_world(7.);
+        world.apply_delta(&serde_json::json!({"version":1,"delta":true,"sequence":11,"actions":[
+            {"kind":"set","sequence":11,"id":"1:4","fields":{"AuthorityMode":0}}
+        ]})).unwrap();
+        let parents = test_parents();
+        for (x, reached) in [(2., true), (3., false)] {
+            let mut p = LocalPrediction::default();
+            let walk = serde_json::json!({"sequence":1,"kind":"MoveTo","instance_id":"1:5","vector":[x,0,0]});
+            p.advance(&world.view(), &parents, "1:2", 42, 7, false, &[walk], 1.).unwrap();
+            p.input_target = Some((u32::MAX - 15, 1));
+            p.advance(&world.view(), &parents, "1:2", 42, 7, true, &[], 8.9).unwrap();
+            p.input_target = Some((32, 2));
+            let frame = p.advance(&world.view(), &parents, "1:2", 42, 7, true, &[], 9.1).unwrap().unwrap();
+            assert_eq!(frame.fixed_steps, 48);
+            assert!((frame.position[0] - 1.6).abs() < 1e-6, "{:?}", frame.position);
+            assert_eq!(p.move_to_result, Some((1, reached)));
+            assert_eq!(p.feedback().unwrap()["move_input"], serde_json::json!([0., 0., 0.]));
+        }
     }
 
     #[test]
@@ -5342,6 +5381,26 @@ mod tests {
     }
 
     #[test]
+    fn server_walk_deadline_survives_restamping_and_correction_replay() {
+        use prediction_rewind::{Rewind, StepInput};
+        let mut body = snapshot();
+        body.body.center = [0., 0.5, 0.];
+        body.body.grounded = true;
+        let mut sim = LivePhysicsSimulator::from_received(body).unwrap();
+        let mut rewind = Rewind::default();
+        rewind.record_input(1, 100, StepInput { direction: [1., 0., 0.], jump: None });
+        rewind.record_walk_goal([20., 0., 0.], 124);
+        rewind.restamp(1, 102);
+        rewind.advance(&mut sim, 100, Some(server_pose(60, [0., 0.5, 0.], 0.)), 0.).unwrap();
+        rewind.advance(&mut sim, 160, None, 0.25).unwrap();
+        assert!((sim.state.center[0] - 23. * 10. / 240.).abs() < 1e-8);
+        rewind.advance(&mut sim, 160, Some(server_pose(110, [-1.5, 0.5, 0.], 0.)), 0.).unwrap();
+        assert_eq!(rewind.report()["replayed_steps"], 50);
+        assert!((sim.state.center[0] + 1.5 - 14. * 10. / 240.).abs() < 1e-8, "{:?}", sim.state.center);
+        assert_eq!(rewind.position_at(124), Some(sim.state.center));
+    }
+
+    #[test]
     fn server_walk_replays_from_corrected_position_then_yields_to_manual_input() {
         use prediction_rewind::{Rewind, StepInput};
         let mut body = snapshot();
@@ -5351,7 +5410,7 @@ mod tests {
         let mut rewind = Rewind::default();
         let walk = StepInput { direction: [1., 0., 0.], jump: None };
         rewind.record_input(1, 100, walk);
-        rewind.record_walk_goal([1.25, 0., 0.]);
+        rewind.record_walk_goal([1.25, 0., 0.], 200);
         rewind.restamp(1, 102);
         rewind.advance(&mut sim, 100, Some(server_pose(60, [0., 0.5, 0.], 0.)), 0.).unwrap();
         rewind.advance(&mut sim, 160, None, 0.25).unwrap();
@@ -5361,7 +5420,7 @@ mod tests {
         assert_eq!(rewind.report()["replayed_steps"], 50);
         assert!((sim.state.center[0] - 1.25).hypot(sim.state.center[2]) < 1e-8, "{:?}", sim.state.center);
         rewind.record_input(2, 161, walk);
-        rewind.record_walk_goal([1.3, 0., 0.]);
+        rewind.record_walk_goal([1.3, 0., 0.], 200);
         rewind.record_input(2, 161, walk);
         rewind.advance(&mut sim, 185, None, 0.1).unwrap();
         assert!((sim.state.center[0] - 1.25 - 25. * 10. / 240.).abs() < 1e-8);
