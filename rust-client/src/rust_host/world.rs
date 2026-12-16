@@ -5282,6 +5282,7 @@ fn client_omitted_default(class: &str, key: &str, complete: bool, local: bool) -
             "Team" | "ReplicationFocus" => Some(Json::Null),
             "TeamColor" => Some(json!({"$brickcolor":194})),
             "HasVerifiedBadge" => Some(json!(false)),
+            "AgeChecked" => enum_item_for("Player", key, 0),
             "LocaleId" => Some(json!("en-us")),
             "MembershipType" => Some(json!({"$enum":{"type":"MembershipType","name":"None","value":0}})),
             "AccountAge" => Some(json!(0)),

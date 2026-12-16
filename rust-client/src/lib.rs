@@ -1,5 +1,7 @@
 //! the rust client pieces, plus the bridge to the pinned official luau vm.
 extern crate self as headless_luau;
+/// Public base for Roblox website asset links, including the trailing slash.
+pub(crate) const PUBLIC_WEB_ROOT: &str = "https://www.roblox.com/";
 pub(crate) const EXECUTOR_NAME: &str = "rove";
 pub(crate) const EXECUTOR_VERSION: &str = "1.00";
 /// `request()`'s User-Agent, `Name/Version` as Luarmor's executor guide asks

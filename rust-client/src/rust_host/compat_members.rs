@@ -727,6 +727,11 @@ fn client_setting(lua: &Lua, ctx: &WorldRef, id: &str, key: &str) -> mlua::Resul
         return Ok(None);
     }
     let Some(raw) = super::client_data::keyed_record(lua, ctx, "clientSettings", key) else {
+        // Absent metadata uses the client's configured public web root.
+        // Explicit invalid overrides still fail validation below.
+        if key == "BaseUrl" {
+            return Ok(Some(Value::String(lua.create_string(crate::PUBLIC_WEB_ROOT)?)));
+        }
         return Ok(None);
     };
     Ok(match key {

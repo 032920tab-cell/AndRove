@@ -3080,6 +3080,9 @@ fn client_metadata_and_wrap_content_preserve_supplied_values() {
     let mut vm = Runtime::new(world, 32).unwrap();
     run(&mut vm, r#"
         local layer=Instance.new("WrapLayer")
+        local base=game:GetService("ContentProvider").BaseUrl
+        assert(base.."asset/?id=7"=="https://www.roblox.com/asset/?id=7")
+        assert(Instance.new("Player").AgeChecked==Enum.AgeCheckStatus.Unchecked)
         assert(layer.RotateScaleDeformationMap==Content.none and layer.ScaleOnlyDeformationMap==Content.none)
         assert(workspace.Layer.ScaleOnlyDeformationMap.Uri=="rbxassetid://7")
         assert(workspace.Layer.RotateScaleDeformationMap==Content.none)
@@ -3090,11 +3093,11 @@ fn client_metadata_and_wrap_content_preserve_supplied_values() {
         assert(math.abs(game:GetService("Selection").SelectionThickness-.02)<1e-6)
     "#);
     vm.set_client_data_provider(Some(Box::new(LocalCatalog(json!({"clientSettings":{
-        "Version":42,"SelectionThickness":0.125,"BaseUrl":"https://www.roblox.com/"
+        "Version":42,"SelectionThickness":0.125,"BaseUrl":"https://www.roblox.com/custom/"
     }}))))).unwrap();
     run(&mut vm,r#"
         assert(game:GetService("CoreGui").Version==42)
-        assert(game:GetService("ContentProvider").BaseUrl=="https://www.roblox.com/")
+        assert(game:GetService("ContentProvider").BaseUrl=="https://www.roblox.com/custom/")
         assert(game:GetService("Selection").SelectionThickness==.125)
     "#);
     vm.patch_client_data(json!({"clientSettings":{

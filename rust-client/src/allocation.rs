@@ -251,7 +251,7 @@ impl RobloxSession {
             // so claim the live desktop client identity on every call.
             ("User-Agent".into(), crate::client_version::user_agent()),
             ("Origin".into(), "https://www.roblox.com".into()),
-            ("Referer".into(), "https://www.roblox.com/".into()),
+            ("Referer".into(), crate::PUBLIC_WEB_ROOT.into()),
             // Present on real client traffic; some endpoints key off them.
             ("Accept-Language".into(), "en-US,en;q=0.9".into()),
             ("Roblox-Browser-Asset-Request".into(), "false".into()),
