@@ -628,11 +628,14 @@ impl Motion {
                 v[0] += base[0];
                 v[2] += base[2];
             }
-            integrate(start, v, carry_dt, yaw, drift)
+            let arc = (surface.is_some() && yaw.is_finite() && yaw.abs() > 1e-8)
+                .then_some((v, carry_dt, yaw, drift));
+            let (p, v) = integrate(start, v, carry_dt, yaw, drift);
+            (p, v, arc)
         };
         let surface = if grounded { floor } else { None };
         let incoming = v;
-        let (mut p, mut v) = horizontal(v, surface, None);
+        let (mut p, mut v, mut ride_arc) = horizontal(v, surface, None);
         let vy_move = airborne_vy.map_or(v[1], |vy0| (vy0 + v[1]) * 0.5);
         p[1] += vy_move * dt;
         if let Some(y) = target_y {
@@ -673,6 +676,7 @@ impl Motion {
                         p[2] = self.position[2];
                         v[0] = 0.;
                         v[2] = 0.;
+                        ride_arc = None;
                     }
                 }
             }
@@ -741,7 +745,7 @@ impl Motion {
                             // support callback samples at the original root pose.
                             let mut relative = incoming;
                             relative[1] = 0.;
-                            (p, v) = horizontal(relative, Some(surface), Some(&contact));
+                            (p, v, ride_arc) = horizontal(relative, Some(surface), Some(&contact));
                         }
                         if report_landing {
                             landing = Some(contact);
@@ -800,7 +804,16 @@ impl Motion {
             }
             hit
         };
-        let fast = sweep_stride || carry_start.is_some_and(|(at, _)| {
+        // The chord of a turn can cross a central obstacle or miss an
+        // outside rail. Bound the chord error by acceleration * dt² / 8.
+        let arc_steps = |(velocity, seconds, yaw, drift): (Vec3, f64, f64, [f64; 2])| {
+            let relative = (velocity[0].clamp(-speed_limit, speed_limit) - drift[0])
+                .hypot(velocity[2].clamp(-speed_limit, speed_limit) - drift[1]);
+            let error = relative * seconds * yaw.abs() / 8.;
+            ((error / (radius * 0.01)).sqrt().ceil() as usize).clamp(1, 32)
+        };
+        let fast = sweep_stride || ride_arc.is_some_and(|arc| arc_steps(arc) > 1)
+            || carry_start.is_some_and(|(at, _)| {
             [self.position, p].iter().any(|q| {
                 let lateral_sq = (q[0] - at[0]).powi(2) + (q[2] - at[2]).powi(2);
                 needs_side_sweep(lateral_sq, q[1] - at[1], radius)
@@ -872,6 +885,7 @@ impl Motion {
                         base[1] - spin * (clipped[0] - self.position[0]),
                     ];
                     (p, v) = integrate(clipped, velocity, remaining, spin * remaining, drift);
+                    ride_arc = Some((velocity, remaining, spin * remaining, drift));
                 } else {
                     for axis in [0, 2] {
                         if passive {
@@ -893,12 +907,47 @@ impl Motion {
                 offset = fraction;
                 remaining_arc = None;
             }
-            let probe = flight_probe.as_mut().filter(|q| carry_start.is_none() && start == self.position && q.end == p);
-            sweep_body_sides(world, start, &mut p, &mut v, dims, scratch, probe, &mut |id, hit| {
-                let mut hit = correct_side(id, hit, remaining_arc, 1. - offset);
-                if let Some(c) = &mut hit { c.fraction = offset + (1. - offset) * c.fraction; }
-                touch(id, hit);
-            });
+            if let Some(arc @ (velocity, seconds, yaw, drift)) = ride_arc.filter(|arc| arc_steps(*arc) > 1) {
+                let steps = arc_steps(arc);
+                let origin = start;
+                let mut previous = origin;
+                let mut last_wall = None;
+                for i in 1..=steps {
+                    let u = i as f64 / steps as f64;
+                    let (mut target, mut tangent) = integrate(origin, velocity, seconds*u, yaw*u, drift);
+                    target[1] = origin[1] + (p[1] - origin[1]) * u;
+                    tangent[1] = v[1];
+                    // Carry the correction from earlier rail contacts into
+                    // the next segment rather than snapping back onto the arc.
+                    let mut end = std::array::from_fn(|k| start[k] + (target[k] - previous[k]));
+                    let mut wall = None;
+                    sweep_body_sides(world, start, &mut end, &mut tangent, dims, scratch, None, &mut |id, hit| {
+                        wall = Some(id);
+                        if last_wall == Some(id) { return; }
+                        let hit = hit.map(|mut c| {
+                            let f = (i as f64 - 1. + c.fraction) / steps as f64;
+                            c.fraction = offset + (1. - offset) * f;
+                            let (_, at_hit) = integrate(origin, velocity, seconds*f, yaw*f, drift);
+                            c.velocity[0] = at_hit[0];
+                            c.velocity[2] = at_hit[2];
+                            c
+                        });
+                        touch(id, hit);
+                    });
+                    last_wall = wall;
+                    start = end;
+                    previous = target;
+                    v = tangent;
+                }
+                p = start;
+            } else {
+                let probe = flight_probe.as_mut().filter(|q| carry_start.is_none() && start == self.position && q.end == p);
+                sweep_body_sides(world, start, &mut p, &mut v, dims, scratch, probe, &mut |id, hit| {
+                    let mut hit = correct_side(id, hit, remaining_arc, 1. - offset);
+                    if let Some(c) = &mut hit { c.fraction = offset + (1. - offset) * c.fraction; }
+                    touch(id, hit);
+                });
+            }
         }
         // Resolution visits the deepest overlap first, not necessarily
         // the first impact. Replay once, matching each wall by collider.
@@ -1347,6 +1396,52 @@ mod tests {
             states.extend(m.take_transitions());
         }
         states
+    }
+
+    #[test]
+    fn spinning_floor_full_turn_checks_walls_but_slow_turns_skip_extra_queries() {
+        let world = floor_world(vec![block([0., 3., -1.3], [12., 6., 0.1])]);
+        for yaw in [0.01, std::f64::consts::TAU] {
+            let spin = yaw / DT;
+            let mut m = Motion::new([1., 3., 0.], [0.; 3], true);
+            let mut hits = Vec::new();
+            SIDE_QUERIES.with(|n| n.set(0));
+            m.step_with_contacts(&world, &r15(), &params(), &input([0.; 3]), DT,
+                &mut vec![], false, true, |_| ([0., 0., -spin], spin, [0.; 2]),
+                |id, hit| if id == 1 { hits.push(hit.unwrap().fraction); });
+            let queries = SIDE_QUERIES.with(|n| n.get());
+            if yaw < 1. {
+                assert!(hits.is_empty());
+                assert_eq!(queries, 0);
+            } else {
+                assert_eq!(hits.len(), 1);
+                assert!((hits[0] - 1./12.).abs() < 0.002);
+                assert!(queries <= 32 * MAX_SIDE_HITS);
+            }
+        }
+    }
+
+    #[test]
+    fn spinning_platform_checks_arc_instead_of_cutting_across_center() {
+        for sign in [-1., 1.] {
+            let spin = sign * std::f64::consts::PI / DT;
+            let run = |wall| {
+                let world = floor_world(vec![wall]);
+                let mut m = Motion::new([2., 3., 0.], [0.; 3], true);
+                let mut hits = Vec::new();
+                m.step_with_contacts(&world, &r15(), &params(), &input([0.; 3]), DT,
+                    &mut vec![], false, true, |_| ([0., 0., -2.*spin], spin, [0.; 2]),
+                    |id, hit| if id == 1 { hits.push(hit.unwrap()); });
+                (m, hits)
+            };
+            let (m, hits) = run(block([0., 3., 0.], [0.1, 6., 0.1]));
+            assert!(hits.is_empty() && (m.position[0] + 2.).abs() < 1e-9, "{m:?}");
+            let (_, hits) = run(block([0., 3., -1.8*sign], [12., 6., 0.1]));
+            let first = hits.first().unwrap();
+            assert!((first.fraction - 1./6.).abs() < 0.002, "{}", first.fraction);
+            assert!((first.position[2] + sign).abs() < 1e-6);
+            assert!((first.velocity[2] + 3f64.sqrt()*spin).abs() < 5.);
+        }
     }
 
     #[test]
