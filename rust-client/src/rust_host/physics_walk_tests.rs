@@ -2248,6 +2248,42 @@ fn moving_thin_rail_hits_between_torso_samples_at_the_actual_contact_height() {
 }
 
 #[test]
+fn simultaneous_panels_share_one_walker_response_across_contact_heights() {
+    for flip in [-1, 1] {
+        run_after(&format!(r#"
+            workspace.Gravity=0
+            root.CFrame=CFrame.new(0,53,0)
+            local panels={{}}
+            for i,side in {{1,-1,1}} do
+                local panel=block(3*side*{flip},52.75+.5*(i-1),0,.2,.25,4)
+                panel.Anchored=false
+                panel.AssemblyLinearVelocity=v(-150*side*{flip},0,0)
+                panels[i]=panel
+            end
+            h:Move(Vector3.zero,false)
+            local m=panels[1].AssemblyMass
+            expected=-150*{flip}*m/(root.AssemblyMass+3*m)
+            contacts={{}}
+            root:BindToCollisionSummaries(function(rows)
+                for _,hit in rows do
+                    local index=table.find(panels,hit.Part1)
+                    if index and not contacts[index] then contacts[index]=hit end
+                end
+            end)
+            steps(1)
+            speeds={{root.AssemblyLinearVelocity.X}}
+            for _,panel in panels do table.insert(speeds,panel.AssemblyLinearVelocity.X) end
+        "#),r#"
+            for _,speed in speeds do assert(math.abs(speed-expected)<.001,tostring(speed).." expected "..expected) end
+            for i=1,3 do
+                assert(math.abs(contacts[i].Time-2.15/150)<.00001)
+                assert(math.abs(contacts[i].RelativeVelocity.X)==150)
+            end
+        "#);
+    }
+}
+
+#[test]
 fn simultaneous_side_hits_share_the_preimpact_walker_velocity() {
     for ratio in [1, 2] {
         run_after(&format!(r#"

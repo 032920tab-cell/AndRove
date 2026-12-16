@@ -24,7 +24,7 @@ pub(super) struct WalkerCandidate {
     pub path: Aabb3,
     pub dirty: bool,
     pub next: Option<(usize, super::compound::BodyHit)>,
-    pub simultaneous: Option<(usize, super::compound::BodyHit)>,
+    pub simultaneous: Vec<(usize, super::compound::BodyHit)>,
 }
 
 impl Aabb3 {

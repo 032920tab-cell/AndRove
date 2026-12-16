@@ -65,33 +65,47 @@ pub(super) struct BodyHit {
 }
 
 impl BodyHit {
-    // Two simultaneous side contacts share the walker's translation.
-    // Solve their 2x2 effective mass matrix before either changes velocity.
+    // Each panel responds independently to the shared change in walker
+    // velocity. Eliminate panel impulses to solve just the two horizontal
+    // components, regardless of the number of simultaneous contacts.
     pub(super) fn coupled_side_impulses(
-        self, other: Self, rider: &SimulatedAssembly,
-        a: &mut SimulatedAssembly, b: &mut SimulatedAssembly, ctx: &world::WorldRef,
-    ) -> Option<[f64; 2]> {
-        let (_, radius) = physics_walk::head_sphere(rider);
-        let row = |hit: Self, body: &mut SimulatedAssembly| {
+        hits: &[(usize, Self)], order: &[usize], bodies: &mut [SimulatedAssembly],
+        r: usize, ctx: &world::WorldRef, impulses: &mut Vec<f64>,
+    ) -> bool {
+        impulses.clear();
+        let mass = bodies[r].mass;
+        let (mut xx, mut zz, mut xz) = (mass, mass, 0.);
+        let (mut x, mut z) = (0., 0.);
+        for &(rank, hit) in hits {
+            let [rider, body] = bodies.get_disjoint_mut([r, order[rank]]).unwrap();
             if hit.normal[1].abs() > 1e-6 || hit.rotating.is_some() || body.ang_vel != [0.; 3] {
-                return None;
+                return false;
             }
             let closing = dot3(sub3(body.lin_vel, rider.lin_vel), hit.normal);
-            if closing <= 0. { return None; }
-            let point = sub3([rider.pos[0],hit.sphere_y,rider.pos[2]], scale3(hit.normal, radius));
+            if closing <= 0. { return false; }
+            let center = [rider.pos[0], hit.sphere_y, rider.pos[2]];
             let travel = sub3(sub3(rider.pos, rider.step_start), sub3(body.pos, body.step_start));
-            let arm = sub3(sub3(point, body.center()), scale3(travel, 1. - hit.time));
+            let arm = sub3(sub3(center, body.center()), scale3(travel, 1. - hit.time));
             let torque = cross3(arm, hit.normal);
             if dot3(torque, torque) > 1e-16 { body.ensure_inertia(ctx); }
-            Some((closing, 1. / rider.mass + 1. / body.mass + dot3(torque, body.spin(torque)).max(0.)))
-        };
-        let (va, aa) = row(self, a)?;
-        let (vb, bb) = row(other, b)?;
-        let ab = dot3(self.normal, other.normal) / rider.mass;
-        let det = aa * bb - ab * ab;
-        if det <= 0. { return None; }
-        let impulses = [(va * bb - vb * ab) / det, (vb * aa - va * ab) / det];
-        impulses.iter().all(|j| j.is_finite() && *j > 0.).then_some(impulses)
+            let weight = 1. / (1. / body.mass + dot3(torque, body.spin(torque)).max(0.));
+            impulses.push(weight);
+            let [nx, _, nz] = hit.normal;
+            xx += weight * nx * nx;
+            zz += weight * nz * nz;
+            xz += weight * nx * nz;
+            x += weight * nx * closing;
+            z += weight * nz * closing;
+        }
+        let det = xx * zz - xz * xz;
+        if det <= 0. { return false; }
+        let delta = [(x * zz - z * xz) / det, 0., (z * xx - x * xz) / det];
+        let velocity = add3(bodies[r].lin_vel, delta);
+        for (&(rank, hit), j) in hits.iter().zip(impulses) {
+            *j *= dot3(sub3(bodies[order[rank]].lin_vel, velocity), hit.normal);
+            if !j.is_finite() || *j <= 0. { return false; }
+        }
+        true
     }
 
     pub(super) fn resolve(
