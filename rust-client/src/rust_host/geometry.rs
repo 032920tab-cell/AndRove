@@ -2306,6 +2306,16 @@ pub(super) fn fixed_mesh(world: &world::World, id: &str) -> bool {
     part_class_info(world.nodes.class_name(id).unwrap_or_default()) == PartClass::TriangleMesh
 }
 
+pub(super) fn preserve_clone_mesh(ctx: &WorldRef, source: &str, geometry: &mut Json) {
+    if geometry["kind"] == "triangle_mesh" && geometry["local_scaled"] != true
+        && fixed_mesh(&ctx.borrow(), source)
+    {
+        // Preserve material and other receipt fields. If the receipt is
+        // malformed, leave it untouched for the query to diagnose as usual.
+        let _ = apply_mesh::local_geometry(ctx, source, geometry);
+    }
+}
+
 pub(super) fn simulation_shape(world: &world::World, id: &str) -> u8 {
     let class = part_class_info(world.nodes.class_name(id).unwrap_or_default());
     read_part_shape_fast(world, id, class, ShapeMode::Lenient).unwrap_or(1) as u8

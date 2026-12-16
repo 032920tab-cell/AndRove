@@ -7927,6 +7927,15 @@ pub fn clone_instance_tree(
             None => original.properties.shared().cloned(),
         };
         properties.extend(original.local_overrides.snapshots());
+        // Flattening overrides discards the source pose and dimensions
+        // needed to interpret world-space triangle vertices.
+        if let Some(geometry) = properties.get_mut("CollisionGeometry") {
+            if original.local_overrides.contains_key("CFrame")
+                || original.local_overrides.contains_key("Size")
+            {
+                super::geometry::preserve_clone_mesh(ctx, source_id, geometry);
+            }
+        }
         world_pose_batch::preserve_pivot_mode(&original, &mut properties);
         super::movement::preserve_scale(ctx, source_id, &mut properties);
         super::movement::preserve_attachment_pose(&original, &mut properties);

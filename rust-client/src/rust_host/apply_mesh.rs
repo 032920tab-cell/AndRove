@@ -50,9 +50,10 @@ fn read(ctx: &WorldRef, id: &str, key: &str) -> mlua::Result<Json> {
 // Received triangle vertices are in the source's original world space.
 // Store a dimensionless local copy so edits to either part, and clones
 // of the target, never require looking up the source again.
-fn local_geometry(ctx: &WorldRef, source: &str, mut data: Json) -> mlua::Result<Json> {
+// Returns true only when world-space vertices were converted.
+pub(super) fn local_geometry(ctx: &WorldRef, source: &str, data: &mut Json) -> mlua::Result<bool> {
     if data.is_null() {
-        return Ok(data);
+        return Ok(false);
     }
     if data["kind"] != "triangle_mesh" {
         return Err(err("ApplyMesh requires decoded triangle geometry"));
@@ -75,7 +76,7 @@ fn local_geometry(ctx: &WorldRef, source: &str, mut data: Json) -> mlua::Result<
         }
     }
     if data["local_scaled"] == true {
-        return Ok(data);
+        return Ok(false);
     }
     let cf = read_frame(&world::get_property(ctx, source, "CFrame")?)?;
     let size = point(&world::get_property(ctx, source, "Size")?)?;
@@ -88,9 +89,8 @@ fn local_geometry(ctx: &WorldRef, source: &str, mut data: Json) -> mlua::Result<
     {
         *point = json!([local[0] / size[0], local[1] / size[1], local[2] / size[2]]);
     }
-    data.as_object_mut().unwrap().remove("material");
     data["local_scaled"] = json!(true);
-    Ok(data)
+    Ok(true)
 }
 
 pub(super) fn apply(
@@ -130,12 +130,10 @@ pub(super) fn apply(
         }
     }
     for &key in GEOMETRY {
-        let value = world::stored_property(ctx, &source, key).unwrap_or_default();
-        let value = if key == "CollisionGeometry" {
-            local_geometry(ctx, &source, value)?
-        } else {
-            value
-        };
+        let mut value = world::stored_property(ctx, &source, key).unwrap_or_default();
+        if key == "CollisionGeometry" && local_geometry(ctx, &source, &mut value)? {
+            value.as_object_mut().unwrap().remove("material");
+        }
         if world::stored_property(ctx, id, key).unwrap_or_default() != value {
             fields.insert(key.to_owned(), value);
         }

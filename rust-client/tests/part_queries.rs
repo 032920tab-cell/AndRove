@@ -416,6 +416,30 @@ fn hollow_mesh_keeps_its_cavity_empty_and_reports_inner_wall() {
 }
 
 #[test]
+fn cloned_mesh_keeps_edited_geometry_independent_of_original_pose() {
+    let (v, f) = cube([10., 0., 0.], 1.);
+    run_mesh(
+        mesh_node("mesh", [10., 0., 0.], [2.; 3], v, f),
+        r#"
+        mesh.Size=Vector3.new(4,2,2)
+        mesh.CFrame=CFrame.new(30,0,0)*CFrame.Angles(0,0,math.pi/2)
+        local copy=mesh:Clone()
+        mesh:Destroy()
+        copy.Parent=workspace
+        local delta=Vector3.new(40,0,0)
+        near(workspace:Shapecast(source,delta).Distance,28)
+        copy.CFrame=CFrame.new(14,0,0)
+        copy.Size=Vector3.new(6,2,2)
+        local second=copy:Clone()
+        copy:Destroy()
+        second.Parent=workspace
+        near(workspace:Shapecast(source,delta).Distance,10)
+        near(workspace:Raycast(Vector3.new(3,0,0),delta).Distance,8)
+    "#,
+    );
+}
+
+#[test]
 fn distant_mesh_retains_source_vertices_for_pose_overrides_and_apply_mesh() {
     let (v, f) = cube([10., 0., 0.], 1.);
     run_mesh(
