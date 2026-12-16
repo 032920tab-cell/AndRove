@@ -30,6 +30,65 @@ struct BoxPose {
     half: [f64; 3],
 }
 
+// Moving upward cannot change a box's horizontal projection. Group nearby
+// parts once so a sparse model doesn't test every part against every obstacle.
+#[derive(Clone, Copy)]
+struct Footprint {
+    min: [f64; 2],
+    max: [f64; 2],
+}
+
+impl BoxPose {
+    fn footprint(&self) -> Footprint {
+        let radius = [0, 2].map(|row| {
+            (0..3).map(|i| self.frame.r[3 * row + i].abs() * self.half[i]).sum::<f64>()
+        });
+        let [x, _, z] = self.frame.p;
+        Footprint {
+            min: [x - radius[0], z - radius[1]],
+            max: [x + radius[0], z + radius[1]],
+        }
+    }
+}
+
+impl Footprint {
+    fn overlaps(self, other: Self) -> bool {
+        (0..2).all(|i| self.min[i] <= other.max[i] && other.min[i] <= self.max[i])
+    }
+
+    fn union(self, other: Self) -> Self {
+        Self {
+            min: std::array::from_fn(|i| self.min[i].min(other.min[i])),
+            max: std::array::from_fn(|i| self.max[i].max(other.max[i])),
+        }
+    }
+}
+
+struct Branch {
+    bounds: Footprint,
+    // Index immediately after this subtree in preorder.
+    skip: usize,
+    leaf: std::ops::Range<usize>,
+}
+
+fn index_parts(parts: &mut [(Footprint, BoxPose)], start: usize, tree: &mut Vec<Branch>) {
+    let bounds = parts.iter().map(|p| p.0).reduce(Footprint::union).unwrap();
+    let index = tree.len();
+    tree.push(Branch { bounds, skip: 0, leaf: start..start + parts.len() });
+    if parts.len() > 8 {
+        let axis = usize::from(bounds.max[1] - bounds.min[1] > bounds.max[0] - bounds.min[0]);
+        let mid = parts.len() / 2;
+        parts.select_nth_unstable_by(mid, |a, b| {
+            a.1.frame.p[axis * 2].total_cmp(&b.1.frame.p[axis * 2])
+        });
+        tree[index].leaf = 0..0;
+        let (left, right) = parts.split_at_mut(mid);
+        index_parts(left, start, tree);
+        index_parts(right, start + mid, tree);
+    }
+    tree[index].skip = tree.len();
+}
+
 fn optional_box_pose(ctx: &WorldRef, id: &str, frame: Frame) -> mlua::Result<Option<BoxPose>> {
     let Ok(size) = world::get_property(ctx, id, "Size") else {
         return Ok(None);
@@ -105,15 +164,18 @@ fn lift(ctx: &WorldRef, id: &str, ids: &[String], next: &[Record]) -> mlua::Resu
     let mut moving = Vec::new();
     for record in next.iter().filter(|record| record.kind == Kind::Part) {
         if let Some(box_pose) = optional_box_pose(ctx, &record.id, record.frame)? {
-            moving.push(box_pose);
+            moving.push((box_pose.footprint(), box_pose));
         }
     }
     if moving.is_empty() {
         return Ok(0.);
     }
+    let mut tree = Vec::new();
+    index_parts(&mut moving, 0, &mut tree);
     let excluded: HashSet<&str> = ids.iter().map(String::as_str).collect();
     let mut intervals = Vec::new();
     let mut pairs = 0usize;
+    let mut branches = 0usize;
     for candidate in descendants(ctx, &root)? {
         if excluded.contains(candidate.as_str())
             || !world::is_a(ctx, &candidate, "BasePart")
@@ -135,13 +197,32 @@ fn lift(ctx: &WorldRef, id: &str, ids: &[String], next: &[Record]) -> mlua::Resu
         else {
             continue;
         };
-        for part in &moving {
-            pairs += 1;
-            if pairs > MAX_PAIRS {
-                return Err(err("MoveTo collision query budget exceeded"));
+        let area = obstacle.footprint();
+        let mut index = 0;
+        while index < tree.len() {
+            // Bound traversal too: overlapping group bounds can otherwise
+            // cost quadratic work even when all individual boxes miss.
+            branches += 1;
+            if branches > MAX_PAIRS * 8 {
+                return Err(err("MoveTo spatial query budget exceeded"));
             }
-            if let Some(interval) = blocked_heights(part, &obstacle) {
-                intervals.push(interval);
+            let branch = &tree[index];
+            if !branch.bounds.overlaps(area) {
+                index = branch.skip;
+                continue;
+            }
+            index += 1;
+            for (bounds, part) in &moving[branch.leaf.clone()] {
+                if !bounds.overlaps(area) {
+                    continue;
+                }
+                pairs += 1;
+                if pairs > MAX_PAIRS {
+                    return Err(err("MoveTo collision query budget exceeded"));
+                }
+                if let Some(interval) = blocked_heights(part, &obstacle) {
+                    intervals.push(interval);
+                }
             }
         }
     }
@@ -191,13 +272,14 @@ fn move_to(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Resul
         p: position,
         ..Frame::identity()
     };
-    let delta = target.mul(frame(ctx, &root, "CFrame")?.inv())?;
+    let source = frame(ctx, &root, "CFrame")?;
+    let delta = target.mul(Frame { p: [0.; 3], ..source }.inv())?;
     let mut next = records(ctx, &ids, false)?;
     for record in &mut next {
         record.frame = if record.id == root {
             target
         } else {
-            delta.mul(record.frame)?
+            delta.mul(record.frame.relative_to(source.p))?
         };
     }
     let height = lift(ctx, id, &ids, &next)?;

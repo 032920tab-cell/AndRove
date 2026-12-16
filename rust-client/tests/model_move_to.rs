@@ -47,6 +47,38 @@ fn run(source: &str) {
 }
 
 #[test]
+fn distant_rotated_root_preserves_child_offset_when_placing_model() {
+    run(r#"
+        local rotation=CFrame.Angles(.31,.72,-.41)
+        local shift=Vector3.new(2^27,-2^27,2^27)
+        local offset=Vector3.new(32,16,-64)
+        local root=part(nil,CFrame.new(shift)*rotation)
+        local child=part(nil,CFrame.new(shift+offset)*rotation)
+        m.PrimaryPart=root
+        m:MoveTo(Vector3.new(3,4,5))
+        same(root.CFrame,CFrame.new(3,4,5))
+        same(child.CFrame,root.CFrame*CFrame.new(rotation:VectorToObjectSpace(offset)))
+    "#);
+}
+
+#[test]
+fn sparse_placement_skips_unrelated_pairs_and_lifts_at_the_far_end() {
+    run(r#"
+        local root=part(nil,CFrame.new(-100,1,0))
+        m.PrimaryPart=root
+        local last
+        for i=1,1000 do
+            last=part(nil,CFrame.new(-100,1,i*8))
+            part(workspace,CFrame.new(0,1,i*8-4))
+        end
+        part(workspace,CFrame.new(0,1,8000))
+        m:MoveTo(Vector3.new(0,1,0))
+        same(root.CFrame,CFrame.new(0,3,0))
+        same(last.CFrame,CFrame.new(0,3,8000))
+    "#);
+}
+
+#[test]
 fn primary_origin_ignores_pivot_offset_resets_rotation_and_preserves_part_offsets() {
     run(r#"
         local root=part(nil,CFrame.new(2,3,4)*CFrame.Angles(.2,.7,.1))
