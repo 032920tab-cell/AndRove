@@ -604,11 +604,16 @@ pub(crate) fn owned_sensor_separates(
     // Rotation and disconnected hulls can instead leave and re-enter.
     if start.angular == [0.;3] && target.hulls.is_none() { return false; }
     let flight = owned_flight(start, end, size, dt, shape);
-    let rate = flight.tumble.as_ref().map_or_else(|| len3(start.angular), |s| s.angular_bounds().0);
+    flight_separates(flight, target, dt)
+}
+
+fn flight_separates(flight: Flight, target: &crate::owned_part_scene::Item, dt: f64) -> bool {
+    let size = flight.part.size;
+    let rate = flight.tumble.as_ref().map_or_else(|| len3(flight.angular), |s| s.angular_bounds().0);
     let mut count = (rate * dt / (std::f64::consts::PI / 16.)).ceil().clamp(2., 128.) as usize;
     if target.hulls.is_some() {
         let width = size.into_iter().fold(f64::INFINITY, f64::min);
-        count = count.max((len3(sub3(end, start.position))*2./width).ceil().min(128.) as usize);
+        count = count.max((len3(flight.linear)*dt*2./width).ceil().min(128.) as usize);
     }
     let mut cursor = SpinCursor::default();
     (1..count).any(|i| !target.overlaps(&flight.sample(dt*i as f64/count as f64, &mut cursor).0))
@@ -625,6 +630,10 @@ pub(crate) fn owned_sensor_crosses(
     let post = Solid { position: bounds.center, rotation: bounds.rotation,
         size: scale3(bounds.half_size, 2.), shape };
     let moving = owned_flight(start, end, size, dt, moving_shape);
+    flight_crosses(moving, post, target, dt)
+}
+
+fn flight_crosses(moving: Flight, post: Solid, target: &crate::owned_part_scene::Item, dt:f64) -> bool {
     if let Some(hulls) = &target.hulls {
         let mesh = geometry::FixedGeometry::from_hulls(hulls.scaled_to(post.size));
         return mesh_interval(&mesh, None, dt, moving.speed_bound() + len3(moving.linear),
@@ -635,6 +644,54 @@ pub(crate) fn owned_sensor_crosses(
     let fixed = Flight { part: post, center: post.position, angular: [0.;3],
         linear: [0.;3], offset: 0., tumble: None };
     sensor_crosses(moving, fixed, dt)
+}
+
+// A limb follows the root's pivot, not the chord between its endpoints.
+pub(crate) fn character_sensor_flips(
+    part: Solid, path: &[crate::live_physics::ContactPoint], target: &crate::owned_part_scene::Item,
+    active: bool, overlap: bool,
+) -> usize {
+    let (Some(bounds),Some(shape)) = (target.bounds,target.shape) else { return usize::from(active != overlap) };
+    let post = Solid { position:bounds.center, rotation:bounds.rotation,
+        size:scale3(bounds.half_size,2.), shape };
+    let end = path.last().unwrap().position;
+    let reach = len3(part.size)*0.5 + len3(bounds.half_size) + 1e-6;
+    let pose = |p:&crate::live_physics::ContactPoint| {
+        let offset = sub3(part.position,end);
+        if p.yaw == 0. {
+            return Solid { position:add3(part.position,sub3(p.position,end)), ..part };
+        }
+        let turn = axis_angle_matrix([0.,1.,0.],p.yaw);
+        Solid { position:add3(p.position,mul_mat_vec(&turn,offset)),
+            rotation:mul_mat(&turn,&part.rotation), ..part }
+    };
+    let mut start = pose(&path[0]);
+    let mut inside = target.overlaps(&start);
+    let mut flips = usize::from(active != inside);
+    for (i,w) in path.windows(2).enumerate() {
+        let to = pose(&w[1]);
+        let next = if i+2 == path.len() { overlap } else { target.overlaps(&to) };
+        if inside != next {
+            flips += 1;
+        } else if !inside && w[0].yaw == w[1].yaw && (0..3).any(|k|
+            post.position[k] < start.position[k].min(to.position[k]) - reach ||
+            post.position[k] > start.position[k].max(to.position[k]) + reach) {
+            // Translation only: the endpoint envelope bounds the whole segment.
+        } else {
+            let flight = Flight { part:start, center:w[0].position,
+                linear:sub3(w[1].position,w[0].position), angular:[0.,w[1].yaw-w[0].yaw,0.],
+                tumble:None, offset:0. };
+            let crossed = if inside {
+                (flight.angular[1]!=0. || target.hulls.is_some()) && flight_separates(flight,target,1.)
+            } else {
+                flight_crosses(flight,post,target,1.)
+            };
+            if crossed { flips += 2; }
+        }
+        start = to;
+        inside = next;
+    }
+    flips
 }
 
 fn sensor_crosses(a: Flight, b: Flight, dt: f64) -> bool {

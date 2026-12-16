@@ -374,7 +374,7 @@ impl OwnedPartPoses {
         parents: &HashMap<String, String>,
         root_workspace: &str,
         parts: &[crate::character_contacts::CharacterPart],
-        path: &[[f64;3]],
+        path: &[crate::live_physics::ContactPoint],
         now: f64,
     ) -> Vec<Vec<u8>> {
         self.simulation

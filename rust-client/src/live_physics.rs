@@ -399,6 +399,13 @@ const JUMP_HOLD_TICKS: u32 = 30;
 /// and the ground sweep only catches surfaces from above).
 const FLOOR_SNAP: f64 = 0.25;
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ContactPoint {
+    pub position: [f64; 3],
+    /// World Y rotation relative to the final posed rig.
+    pub yaw: f64,
+}
+
 /// Predicts the received local character in memory; no transport is attached.
 #[derive(Clone, Debug)]
 pub struct LivePhysicsSimulator {
@@ -431,7 +438,7 @@ pub struct LivePhysicsSimulator {
     job_scheduler: PhysicsJobScheduler,
     last_call_at: Option<f64>,
     last_frame_at: Option<f64>,
-    contact_path: Vec<[f64;3]>,
+    contact_path: Vec<ContactPoint>,
     invalidated: bool,
 }
 
@@ -752,7 +759,7 @@ impl LivePhysicsSimulator {
         self.sync_motion_from_body();
         self.motion.contacts = 0;
         self.contact_path.clear();
-        self.contact_path.push(self.motion.position);
+        self.contact_path.push(ContactPoint { position:self.motion.position, yaw:0. });
         for step in 0..clock.fixed_steps {
             if cutoff == Some(step) {
                 if let Some(window) = walk.as_mut() {
@@ -761,9 +768,7 @@ impl LivePhysicsSimulator {
                 input.move_dir = [0.; 3];
             }
             self.step_motion(&dims, &params, &input);
-            if self.contact_path.last()!=Some(&self.motion.position) {
-                self.contact_path.push(self.motion.position);
-            }
+            self.contact_path.push(ContactPoint { position:self.motion.position, yaw:0. });
         }
         if self.flying {
             self.motion.grounded = false;
@@ -778,8 +783,26 @@ impl LivePhysicsSimulator {
             contacts: self.motion.contacts,
         };
         // AutoRotate: the Humanoid turns its root toward the move direction.
-        self.rotation = self.facing.turn(self.rotation, intent.direction, steering_seconds,
+        let initial = self.rotation;
+        self.rotation = self.facing.turn(initial, intent.direction, steering_seconds,
             self.active_state.or(Some(self.motion.state)), self.free_motion);
+        if initial != self.rotation && clock.fixed_steps > 0 {
+            let yaw = prediction_facing::yaw_of;
+            if let (Some(from),Some(to)) = (yaw(initial),yaw(self.rotation)) {
+                let mut delta = (to-from).rem_euclid(std::f64::consts::TAU);
+                if delta > std::f64::consts::PI { delta -= std::f64::consts::TAU; }
+                self.contact_path[0].yaw = -delta;
+                let gain = |s:f64| -(-prediction_facing::TURN_RATE*s).exp_m1();
+                let total = gain(steering_seconds);
+                if self.facing.camera_heading.is_none() && total > 0. {
+                    for i in 1..clock.fixed_steps as usize {
+                        let elapsed = capped_delta * i as f64 / clock.fixed_steps as f64;
+                        self.contact_path[i].yaw = delta * (gain(elapsed.min(steering_seconds))/total - 1.);
+                    }
+                }
+            }
+        }
+        self.contact_path.dedup_by(|a,b| a.position == b.position && a.yaw == b.yaw);
         if report.fixed_steps > 0 { self.velocity_pending=false; }
         self.job_statistics
             .completed(now_monotonic, self.integrity.as_ref());
@@ -4328,11 +4351,11 @@ impl LocalPrediction {
 
     // Use only physical movement from this tick, never a chord between
     // received poses or across a script pivot, seat weld or rewind.
-    pub(crate) fn contact_path(&self) -> &[[f64;3]] {
+    pub(crate) fn contact_path(&self) -> &[ContactPoint] {
         if self.server_authority || self.seated_on.is_some() { return &[]; }
         let Some(frame) = self.frame.as_ref().filter(|f| !f.pivoted && f.fixed_steps>0) else { return &[] };
         let Some(sim) = self.simulator.as_ref() else { return &[] };
-        if sim.contact_path.last()!=Some(&frame.position) { return &[]; }
+        if sim.contact_path.last().map(|p|p.position) != Some(frame.position) || sim.rotation != frame.rotation { return &[]; }
         &sim.contact_path
     }
 
@@ -5082,6 +5105,8 @@ mod tests {
         let mut sequence = 0u64;
         let mut now = 1.0;
         let mut run = |prediction: &mut LocalPrediction, intents: Vec<serde_json::Value>, seconds: f64| {
+            let first_walk = sequence == 0;
+            let mut saw_turn = false;
             let mut intents = intents;
             let mut frame = None;
             for step in 0..(seconds * 120.0).round() as usize {
@@ -5092,8 +5117,19 @@ mod tests {
                     intent
                 }).collect();
                 frame = prediction.advance(&view, &test_parents(), "1:2", 42, 7, true, &batch, now).unwrap();
+                if first_walk {
+                    let path = prediction.contact_path();
+                    if frame.as_ref().unwrap().fixed_steps == 0 {
+                        assert!(path.is_empty());
+                    } else {
+                        assert!(path[0].yaw > 0.);
+                        assert_eq!(path.last().unwrap().yaw, 0.);
+                        saw_turn = true;
+                    }
+                }
                 now += 1.0 / 120.0;
             }
+            assert!(!first_walk || saw_turn);
             frame.unwrap()
         };
         let yaw = |frame: &PredictionFrame| prediction_facing::yaw_of(frame.rotation).unwrap().to_degrees();

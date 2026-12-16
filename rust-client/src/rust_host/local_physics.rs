@@ -84,6 +84,7 @@ pub(crate) fn owned_overlap(a:&geometry::PosedPrimitive,b:&geometry::PosedPrimit
 }
 
 pub(crate) use spin::{owned_pair_hit,owned_pair_impulse,PairImpulse};
+pub(crate) use spin::character_sensor_flips;
 pub(crate) use spin::{owned_box_flight, owned_box_impact, owned_sensor_crosses, owned_sensor_separates};
 #[path = "physics_box.rs"]
 mod box_contact;

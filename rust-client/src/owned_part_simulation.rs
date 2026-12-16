@@ -415,7 +415,7 @@ impl Simulation {
 
     pub fn character_contacts_along(
         &mut self, view:&WorldView, parents:&HashMap<String,String>, root_workspace:&str,
-        parts:&[CharacterPart], path:&[[f64;3]], now:f64,
+        parts:&[CharacterPart], path:&[crate::live_physics::ContactPoint], now:f64,
     ) -> Vec<Vec<u8>> {
         let c = &mut self.character;
         c.parts = parts.len();
@@ -449,13 +449,12 @@ impl Simulation {
         // Most listeners never touch this rig. Look up old contacts once
         // per distant target, not once per limb with two cloned strings.
         let active_targets: HashSet<&str> = c.active.keys().map(|(_,id)| id.as_str()).collect();
-        let root = parts[0].pose.position;
-        let end = path.last().copied().unwrap_or(root);
+        let root = path.last().map_or(parts[0].pose.position, |p|p.position);
         let mut low = root;
         let mut high = root;
         for point in path {
             for k in 0..3 {
-                let p = root[k]+(point[k]-end[k]);
+                let p = point.position[k];
                 low[k] = low[k].min(p);
                 high[k] = high[k].max(p);
             }
@@ -551,32 +550,10 @@ impl Simulation {
                     updated.insert(pair.clone(), (part.generation, target_generation));
                 }
                 let active = c.active.contains_key(&pair);
-                let mut flips = usize::from(active!=overlap);
-                if !solid && !seat && path.len()>1 {
-                    let position = |p:[f64;3]| std::array::from_fn(|k| part.pose.position[k]+(p[k]-end[k]));
-                    let mut start = PartFrame { id:0, position:position(path[0]),rotation:part.pose.rotation,
-                        linear:[0.;3],angular:[0.;3] };
-                    let mut inside = target.overlaps(&PosedPrimitive {position:start.position,..part.pose});
-                    flips = usize::from(active!=inside);
-                    for (i,&point) in path.iter().enumerate().skip(1) {
-                        let to = position(point);
-                        let next = if i+1==path.len() { overlap } else {
-                            target.overlaps(&PosedPrimitive {position:to,..part.pose})
-                        };
-                        use crate::rust_host::frame_phases::local_physics::{owned_sensor_crosses,owned_sensor_separates};
-                        if inside!=next {
-                            flips += 1;
-                        } else if if inside {
-                            owned_sensor_separates(&start,to,part.pose.size,1.,target,part.pose.shape)
-                        } else {
-                            owned_sensor_crosses(&start,to,part.pose.size,1.,target,part.pose.shape)
-                        } {
-                            flips += 2;
-                        }
-                        start.position = to;
-                        inside = next;
-                    }
-                }
+                let flips = if !solid && !seat && path.len()>1 {
+                    crate::rust_host::frame_phases::local_physics::character_sensor_flips(
+                        part.pose,path,target,active,overlap)
+                } else { usize::from(active!=overlap) };
                 if flips>0 {
                     let Some(first) = parse_guid(&part.id) else { continue };
                     transitions.push((first,other,!active,flips));
@@ -2694,6 +2671,8 @@ mod scene_cache_tests {
 
     #[test]
     fn character_touch_uses_physics_segments_not_teleport_chords() {
+        let points = |path: &[[f64;3]]| path.iter().map(|&position|
+            crate::live_physics::ContactPoint {position,yaw:0.}).collect::<Vec<_>>();
         let store = created(json!([
             {"id":"1:1","class_name":"Workspace","received_creation_complete":true,"properties":{}},
             {"id":"1:8","class_name":"Part","parent":"1:1","received_creation_complete":true,
@@ -2711,10 +2690,10 @@ mod scene_cache_tests {
             (1.,-4.,vec![]),(2.,4.,vec![]),
             (3.,-4.,vec![[4.,0.,0.],[4.,0.,3.],[-4.,0.,3.],[-4.,0.,0.]])
         ] {
-            assert!(sim.character_contacts_along(&view,&parents,"1:1",&[limb(x)],&path,time).is_empty());
+            assert!(sim.character_contacts_along(&view,&parents,"1:1",&[limb(x)],&points(&path),time).is_empty());
         }
         let packets = sim.character_contacts_along(&view,&parents,"1:1",&[limb(4.)],
-            &[[-4.,0.,0.],[4.,0.,0.]],4.);
+            &points(&[[-4.,0.,0.],[4.,0.,0.]]),4.);
         assert_eq!(packets,vec![rove_client_core::replication_out::contact_state_batch(
             &[((2,5),(1,8),4)]).unwrap()]);
         assert_eq!((sim.character.begins,sim.character.ends,sim.character.active.len()),(1,1,0));
@@ -2726,10 +2705,21 @@ mod scene_cache_tests {
         ] {
             let path:Vec<_> = xs.into_iter().map(|x| [x,0.,0.]).collect();
             let packets = sim.character_contacts_along(&view,&parents,"1:1",
-                &[limb(path.last().unwrap()[0])],&path,time);
+                &[limb(path.last().unwrap()[0])],&points(&path),time);
             assert_eq!(packets,vec![rove_client_core::replication_out::contact_state_batch(
                 &[((2,5),(1,8),state)]).unwrap()],"{time}");
             assert_eq!((sim.character.begins,sim.character.ends,sim.character.active.len()),counts);
+        }
+        // Half-turn about a stationary root, even when the root cannot
+        // touch and the only reported part is an offset hand.
+        for (z,expected) in [(0.,0),(-4.,1)] {
+            let mut sim = Simulation::default();
+            let mut hand = limb(4.);
+            hand.pose.position[2] = z;
+            let mut arc = points(&[[0.,2.,z];2]);
+            arc[0].yaw = -std::f64::consts::PI;
+            sim.character_contacts_along(&view,&parents,"1:1",&[hand],&arc,9.);
+            assert_eq!((sim.character.begins,sim.character.ends),(expected,expected),"pivot z={z}");
         }
     }
 
