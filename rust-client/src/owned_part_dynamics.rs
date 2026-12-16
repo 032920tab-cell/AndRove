@@ -276,6 +276,7 @@ fn acceleration(
     scratch: &mut Vec<[f64;3]>,
     mut external: [f64; 3],
     dt: f64,
+    elapsed: f64,
     gravity: f64,
     normals: &[[f64; 3]],
 ) -> [f64; 3] {
@@ -286,7 +287,7 @@ fn acceleration(
         let scale = dt/loads.mass;
         let drives = &loads.velocity_drives;
         if drives.len()==1 && loads.servo.is_none() {
-            let delta = drives[0].project(rotation,free,scale,[0.;3],1.);
+            let delta = drives[0].project_at(rotation,free,scale,[0.;3],1.,elapsed+dt);
             return outward(std::array::from_fn(|i| external[i]+delta[i]/dt),normals);
         }
         scratch.clear();
@@ -302,7 +303,7 @@ fn acceleration(
             });
             let mut largest = 0_f64;
             for (drive,old) in drives.iter().zip(scratch.iter_mut()) {
-                let next = drive.project(rotation,end,scale,*old,relax);
+                let next = drive.project_at(rotation,end,scale,*old,relax,elapsed+dt);
                 for i in 0..3 {
                     let change = next[i]-old[i];
                     largest = largest.max(change.abs());
@@ -385,7 +386,7 @@ pub(crate) fn motion_bounds(
     while dt > 1e-12 {
         let h = if loads.servo.is_some() { dt.min(1./240.) } else { dt };
         let a = acceleration(p, v, loads, &rove_client_core::physics::IDENTITY_ROTATION,
-            &mut Vec::new(), loads.acceleration, h, gravity, &[]);
+            &mut Vec::new(), loads.acceleration, h, 0., gravity, &[]);
         for i in 0..3 {
             let end = v[i] + a[i]*h;
             if (v[i] < 0. && end > 0.) || (v[i] > 0. && end < 0.) {
@@ -436,6 +437,12 @@ pub(crate) fn step_traced(
     loads: &Loads,
     surfaces: &[OrientedSurface],
     trace: &mut impl FnMut(&PartFrame, [f64;3], f64),
+) -> Result<PartFrame, &'static str> {
+    step_interval(frame,size,dt,gravity,loads,surfaces,trace,0.)
+}
+
+fn step_interval(frame:&PartFrame, size:[f64;3], dt:f64, gravity:f64, loads:&Loads,
+    surfaces:&[OrientedSurface], trace:&mut impl FnMut(&PartFrame,[f64;3],f64), start_time:f64,
 ) -> Result<PartFrame, &'static str> {
     if !dt.is_finite() || dt <= 0. || dt > 0.25 || !gravity.is_finite() || gravity < 0. {
         return Err("invalid_simulation_interval");
@@ -513,7 +520,7 @@ pub(crate) fn step_traced(
             }
             let (accel,angular) = if loads.positions.is_empty() {
                 (acceleration(result.position, result.linear, loads, &result.rotation,
-                    &mut linear_scratch, external, h, gravity, &[]),angular)
+                    &mut linear_scratch, external, h, start_time+dt-remaining, gravity, &[]),angular)
             } else {
                 // Project every attachment against the same velocity snapshot.
                 // Re-solve velocity constraints with accumulated point impulses,
@@ -526,7 +533,7 @@ pub(crate) fn step_traced(
                 for pass in 0..=96 {
                     let linear = std::array::from_fn(|i| result.linear[i]+dv[i]);
                     let a = acceleration(result.position,linear,loads,&result.rotation,
-                        &mut linear_scratch,external,h,gravity,&[]);
+                        &mut linear_scratch,external,h,start_time+dt-remaining,gravity,&[]);
                     pose.linear = std::array::from_fn(|i| linear[i]+a[i]*h);
                     pose.angular = std::array::from_fn(|i| result.angular[i]+dw[i]+h*
                         (0..3).map(|j| result.rotation[3*i+j]*angular[j]).sum::<f64>());
@@ -692,15 +699,16 @@ pub(crate) fn step_traced(
         let mut normals = resting_normals.clone();
         supports.truncate(normals.len());
         for index in 0..=4 {
+            let elapsed_before = start_time+dt-total-left;
             let mut supported = |dt| {
                 let mut a = acceleration(result.position,result.linear,loads,&result.rotation,
-                    &mut linear_scratch,external,dt,gravity,&normals);
+                    &mut linear_scratch,external,dt,elapsed_before,gravity,&normals);
                 if supports.iter().any(|&(_,mu)| mu > 0.) {
                     let mut free = if loads.servo.is_none() && loads.velocity_drives.is_empty() {
                         [external[0],external[1]-gravity,external[2]]
                     } else {
                         acceleration(result.position,result.linear,loads,&result.rotation,
-                            &mut linear_scratch,external,dt,gravity,&[])
+                            &mut linear_scratch,external,dt,elapsed_before,gravity,&[])
                     };
                     for (&n,&(surface,mu)) in normals.iter().zip(&supports) {
                         let load = (-dot(n,free)).max(0.);
@@ -779,7 +787,8 @@ pub(crate) fn step_traced(
             ) {
                 let remaining = total + (left - elapsed);
                 if remaining <= 1e-12 { break; }
-                return step_traced(&result, size, remaining, gravity, loads, originals, trace);
+                return step_interval(&result, size, remaining, gravity, loads, originals, trace,
+                    start_time+dt-remaining);
             }
             result.linear = outward(velocity, &[n]);
             let belt = loads.support_velocity(original_index,result.position,n,originals[original_index].bounds);

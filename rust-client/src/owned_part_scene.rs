@@ -1149,7 +1149,7 @@ impl Scene {
                                 }
                                 if let Some(m) = motion {
                                     support = if spin { m.spin } else { m.linear };
-                                    if position && m.spin.iter().any(|v| v.abs()>1e-10) {
+                                    if linear && m.spin.iter().any(|v| v.abs()>1e-10) {
                                         pivot = Some((m.center,m.spin));
                                     }
                                 }
@@ -1184,7 +1184,8 @@ impl Scene {
                         continue;
                     }
                     if linear {
-                        if let Some(drive) = Self::read_linear(view,force,basis,relative,support)? {
+                        if let Some(mut drive) = Self::read_linear(view,force,basis,relative,support)? {
+                            if let Some((_,spin)) = pivot { drive.reference_spin = spin; }
                             velocity_drives.push(drive);
                         }
                         continue;

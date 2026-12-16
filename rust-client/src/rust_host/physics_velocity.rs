@@ -185,6 +185,7 @@ fn axes(x: [f64; 3], y: [f64; 3], z: [f64; 3]) -> [f64; 9] {
 pub(crate) struct OwnedLinear {
     drive: Drive,
     support: [f64;3],
+    pub reference_spin: [f64;3],
 }
 
 impl std::fmt::Debug for OwnedLinear {
@@ -212,12 +213,26 @@ impl OwnedLinear {
             mul_mat(&basis,&axes(primary,cross3(normal,primary),normal))
         } else { basis };
         let limit = caps.map_or(Limit::Magnitude(cap), Limit::Axes);
-        Some(Self { drive: Drive { frame, dimensions, target, limit }, support })
+        Some(Self { drive: Drive { frame, dimensions, target, limit }, support, reference_spin:[0.;3] })
     }
 
     pub(crate) fn project(&self, rotation: &[f64;9], velocity: [f64;3], scale: f64,
         previous: [f64;3], relaxation: f64) -> [f64;3] {
-        let basis = self.drive.frame.basis(rotation);
+        self.project_at(rotation,velocity,scale,previous,relaxation,0.)
+    }
+
+    pub(crate) fn project_at(&self, rotation: &[f64;9], velocity: [f64;3], scale: f64,
+        previous: [f64;3], relaxation: f64, end_time:f64) -> [f64;3] {
+        let mut basis = self.drive.frame.basis(rotation);
+        // A velocity drive constrains the end-of-step velocity. Rotate
+        // its axes (including force limits), not the free velocity.
+        if self.reference_spin != [0.;3] && end_time>0. {
+            let rate = len3(self.reference_spin);
+            if rate > 1e-12 {
+                let turn = axis_angle_matrix(scale3(self.reference_spin,rate.recip()),rate*end_time);
+                basis = mul_mat(&turn,&basis);
+            }
+        }
         let old = mul_mat_vec(&transpose_mat(&basis),previous);
         self.drive.project(&basis,sub3(velocity,self.support),scale,old,relaxation).0
     }

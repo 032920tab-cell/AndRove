@@ -1436,6 +1436,37 @@ mod scene_cache_tests {
     }
 
     #[test]
+    fn owned_linear_velocity_rotates_reference_axes_in_every_mode() {
+        let parents = HashMap::from([("Part".into(),"BasePart".into()),
+            ("LinearVelocity".into(),"Constraint".into())]);
+        let rate = std::f64::consts::TAU;
+        for mode in [2,1,0] {
+            let store = created(json!([
+                {"id":"ws","class_name":"Workspace","properties":{}},
+                {"id":"box","class_name":"Part","parent":"ws","properties":{"Mass":2.}},
+                {"id":"a","class_name":"Attachment","parent":"box","received_creation_complete":true,"properties":{}},
+                {"id":"base","class_name":"Part","parent":"ws","properties":{"Anchored":true,
+                    "AssemblyLinearVelocity":{"$vector3":[1,0,0]},"AssemblyAngularVelocity":{"$vector3":[0,0,rate]},
+                    "CFrame":{"position":[0,0,0],"rotation_id":2}}},
+                {"id":"b","class_name":"Attachment","parent":"base","received_creation_complete":true,"properties":{}},
+                {"id":"drive","class_name":"LinearVelocity","parent":"ws","received_creation_complete":true,
+                    "properties":{"Attachment0":{"$ref":"a"},"Attachment1":{"$ref":"b"},"RelativeTo":1,
+                    "VelocityConstraintMode":mode,"ForceLimitsEnabled":false,
+                    "VectorVelocity":{"$vector3":[4,0,0]},"PlaneVelocity":{"$vector2":[4,0]},
+                    "LineDirection":{"$vector3":[1,0,0]},"LineVelocity":4.}}
+            ]));
+            let view = store.view();
+            let loads = Scene::build(&view,&parents).loads(&view,"box",[2.;3]).unwrap();
+            let start = PartFrame { id:1, position:[0.;3], rotation:rove_client_core::physics::IDENTITY_ROTATION,
+                linear:[5.,0.,7.], angular:[0.;3] };
+            let out = dynamics::step_traced(&start,[2.;3],0.25,0.,&loads,&[],&mut |_,_,_| {}).unwrap();
+            assert!((out.linear[1]-4.).abs()<1e-7,"mode={mode}: {out:?}");
+            if mode!=0 { assert!((out.linear[0]-1.).abs()<1e-7,"{out:?}"); }
+            assert!((out.linear[2]-if mode==2 {0.} else {7.}).abs()<1e-7);
+        }
+    }
+
+    #[test]
     fn owned_linear_velocity_oblique_lines_share_load_without_stopping_free_axis() {
         let parents = HashMap::from([("Part".into(),"BasePart".into()),
             ("LinearVelocity".into(),"Constraint".into())]);
