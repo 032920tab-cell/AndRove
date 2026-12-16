@@ -579,13 +579,13 @@ impl CollisionWorld {
     }
 
     /// The collider indices in cells `(x, z0..=z1)`, cell by cell.
-    fn column(&self, x: i32, z0: i32, z1: i32) -> impl Iterator<Item = &[u32]> + '_ {
+    fn column(&self, x: i32, z0: i32, z1: i32) -> impl Iterator<Item = (i32, &[u32])> + '_ {
         let first = self.cell_keys.partition_point(|&key| key < (x, z0));
         self.cell_keys[first..].iter().enumerate()
             .take_while(move |(_, key)| **key <= (x, z1))
-            .map(move |(k, _)| {
+            .map(move |(k, &(_, z))| {
                 let k = first + k;
-                &self.cell_items[self.cell_starts[k] as usize..self.cell_starts[k + 1] as usize]
+                (z, &self.cell_items[self.cell_starts[k] as usize..self.cell_starts[k + 1] as usize])
             })
     }
 
@@ -612,9 +612,13 @@ impl CollisionWorld {
             return;
         }
         let (x0, x1, z0, z1) = (cell_of(lo[0]), cell_of(hi[0]), cell_of(lo[2]), cell_of(hi[2]));
-        if (x1 - x0 + 1).saturating_mul(z1 - z0 + 1) > 4096 {
+        let cells = (x1 - x0 + 1).saturating_mul(z1 - z0 + 1);
+        if cells > 4096 || cells > self.colliders.len() as i64 {
+            // Both lists are in insertion order. Skip the already emitted
+            // large parts in a single pass, preserving tie-breaking order.
+            let mut large = self.large.iter().copied().peekable();
             for (i, c) in self.colliders.iter().enumerate() {
-                if overlaps(c) && !self.large.contains(&(i as u32)) {
+                if large.next_if_eq(&(i as u32)).is_none() && overlaps(c) {
                     out.push(i as u32);
                 }
             }
@@ -628,9 +632,15 @@ impl CollisionWorld {
             if x < i32::MIN as i64 || x > i32::MAX as i64 {
                 continue;
             }
-            for ids in self.column(x as i32, z0c, z1c) {
+            for (z, ids) in self.column(x as i32, z0c, z1c) {
                 for &i in ids {
-                    if overlaps(&self.colliders[i as usize]) {
+                    // Each part occupies a rectangle of cells. Emit it
+                    // only in the first cell shared with this query.
+                    let c = &self.colliders[i as usize];
+                    if (x == x0 || c.minimum[0] >= x as f64 * CELL)
+                        && (z == z0c || c.minimum[2] >= z as f64 * CELL)
+                        && overlaps(c)
+                    {
                         out.push(i);
                     }
                 }
@@ -638,14 +648,6 @@ impl CollisionWorld {
         }
         if x1 > x0 || z1 > z0 {
             out[first_cell..].sort_unstable();
-            let mut w = first_cell;
-            for r in first_cell..out.len() {
-                if r == first_cell || out[r] != out[w - 1] {
-                    out[w] = out[r];
-                    w += 1;
-                }
-            }
-            out.truncate(w);
         }
     }
 
@@ -981,6 +983,24 @@ mod tests {
                 .filter(|&i| { let k = &colliders[i as usize]; (0..3).all(|a| k.maximum[a] >= lo[a] && k.minimum[a] <= hi[a]) })
                 .collect();
             assert_eq!(got, expected, "query {q}");
+        }
+    }
+
+    #[test]
+    fn wide_queries_keep_large_first_order_without_duplicate_scratch_entries() {
+        let small = Collider::new(ShapeKind::Block, [0.; 3], I, [240., 2., 240.], false).unwrap();
+        let large = Collider::new(ShapeKind::Block, [0.; 3], I, [400., 2., 400.], false).unwrap();
+        let high = Collider::new(ShapeKind::Block, [0., 50., 0.], I, [400., 2., 400.], false).unwrap();
+        let mut parts = vec![small, large, high, small, large, small];
+        // Keep the 200-stud case on the grid and the 1000-stud one on
+        // the full scan, with the same matching parts in both.
+        parts.resize(800, Collider::new(ShapeKind::Block, [3000.; 3], I, [1.; 3], false).unwrap());
+        let world = CollisionWorld::new(parts);
+        let mut out = Vec::with_capacity(5);
+        for half in [1000., 200., 10., 0.] {
+            world.query([-half, -1., -half], [half, 1., half], &mut out);
+            assert_eq!(out, [1, 4, 0, 3, 5]);
+            assert_eq!(out.capacity(), 5, "half width {half}");
         }
     }
 
