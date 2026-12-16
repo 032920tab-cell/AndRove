@@ -1934,6 +1934,47 @@ fn friend_pages_request_only_absent_public_profiles_and_recheck_host_masks() -> 
 }
 
 #[test]
+fn membership_role_references_resolve_only_public_assigned_roles() -> Result<()> {
+    let (lua, w) = setup()?;
+    world::set_engine_property(&w, "player", "UserId", json!(4), None)?;
+    w.borrow_mut().snapshot["client_api"] = json!({
+        "groupRoles":{"4":{"data":[
+            {"group":{"id":2},"roles":[{"id":7},{"id":8},{"id":9},{"id":10,"name":"Current"},
+                {"id":11,"isPublic":false},{"id":12},{"id":99}],
+                "role":{"id":7,"name":"Hidden","rank":40}},
+            {"group":{"id":3},"role":{"id":9}},
+            {"group":{"id":4},"role":{"id":9}}
+        ]}},
+        "groupInfo":{
+            "2":{"Id":2,"Roles":[
+                {"Id":1,"Name":"Unassigned","Rank":255},
+                {"Id":7,"Name":"Hidden","Rank":40,"IsPublic":false},
+                {"Id":8,"Name":"Base","Rank":1,"IsBaseRole":true},
+                {"Id":9,"Name":"Designer","Rank":10},
+                {"Id":10,"Name":"Old","Rank":12},
+                {"Id":11,"Name":"Masked","Rank":20},
+                {"Id":12,"Name":"Duplicate","Rank":21},{"Id":12,"Name":"Conflict","Rank":22}
+            ]},
+            "3":{"id":3,"roles":[{"id":9,"name":"Builder","rank":5}]},
+            "4":{"id":3,"roles":[{"id":9,"name":"Wrong","rank":5}]}
+        }
+    });
+    lua.load(r#"
+        local g,p=game:GetService("GroupService"),game.Players.LocalPlayer
+        local r=g:GetRolesInGroupAsync(4,2)
+        assert(r.IsMember and #r.Roles==2)
+        assert(r.Roles[1].Name=="Designer" and r.Roles[1].Id==9)
+        assert(r.Roles[2].Name=="Current" and r.Roles[2].Rank==12)
+        local groups=g:GetGroupsAsync(4)
+        for i,name in {"Designer","Builder","Member"} do
+            assert(groups[i].Role==name and p:GetRoleInGroupAsync(i+1)==name)
+            assert(p:GetRankInGroup(i+1)==groups[i].Rank and p:IsInGroupAsync(i+1))
+        end
+        assert(groups[1].Rank==10 and groups[2].Rank==5 and groups[3].Rank==0)
+    "#).exec()
+}
+
+#[test]
 fn sparse_group_memberships_use_only_matching_local_display_records() -> Result<()> {
     let (lua, w) = setup()?;
     w.borrow_mut().snapshot["client_api"] = json!({

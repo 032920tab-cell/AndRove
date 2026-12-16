@@ -228,7 +228,7 @@ pub(super) fn roles(lua: &Lua, ctx: &WorldRef, _: &str, args: MultiValue) -> Res
         lua, ctx,
         move |lua, ctx| {
             let mut list = RoleList::new(lua)?;
-            let supplied = crate::rust_host::client_data::visit_groups(lua, ctx, user, |row| {
+            let supplied = crate::rust_host::client_data::visit_groups(lua, ctx, user, Some(group), true, |row, _| {
                 list.visit(lua, group, row)?;
                 Ok(true)
             })?;

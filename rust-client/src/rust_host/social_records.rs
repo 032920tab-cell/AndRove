@@ -310,13 +310,9 @@ pub(in crate::rust_host) enum GroupSource<'a> {
 
 pub(in crate::rust_host) fn groups(lua: &Lua, source: GroupSource<'_>) -> Result<Option<Table>> {
     let out = lua.create_table()?;
-    let session = match source {
-        GroupSource::Session(ctx, _) => Some(ctx),
-        GroupSource::Public(_) => None,
-    };
     // Retain the output index only until the first public role is known.
     let mut seen = std::collections::HashMap::<i64, Option<usize>>::new();
-    let mut visit = |item: &Json| -> Result<bool> {
+    let mut visit = |item: &Json, detail: Option<&client_data::GroupDetail<'_>>| -> Result<bool> {
         let g = &item["group"];
         let Some(id) = g["id"].as_i64().filter(|id| *id > 0) else {
             return Ok(true);
@@ -342,10 +338,8 @@ pub(in crate::rust_host) fn groups(lua: &Lua, source: GroupSource<'_>) -> Result
         // explicit empty or masked field wins over an older detail record.
         let fields = [("name", "Name"), ("emblemUrl", "EmblemUrl"), ("emblemId", "EmblemId")];
         let inline = |(key, alias): (&str, &str)| g.get(key).or_else(|| g.get(alias));
-        let detail = session.filter(|_| id < 1 << 53 && fields.iter().any(|&f| inline(f).is_none()))
-            .and_then(|ctx| local_record(lua, ctx, "groupInfo", id));
         let display = |(key, alias)| inline((key, alias)).or_else(|| {
-            let row = detail.as_ref()?;
+            let row = detail?.get()?;
             row.get(alias).or_else(|| row.get(key))
         });
         t.raw_set("Name", display(fields[0]).and_then(Json::as_str).unwrap_or_default())?;
@@ -363,14 +357,14 @@ pub(in crate::rust_host) fn groups(lua: &Lua, source: GroupSource<'_>) -> Result
         Ok(true)
     };
     if let GroupSource::Session(ctx, user) = source {
-        if !client_data::visit_groups(lua, ctx, user, &mut visit)?
+        if !client_data::visit_groups(lua, ctx, user, None, true, &mut visit)?
             && ctx.borrow().snapshot["offline_sandbox"] != true && user > 0
         {
             return Ok(None);
         }
     } else if let GroupSource::Public(public) = source {
         for row in public["data"].as_array().into_iter().flatten() {
-            visit(row)?;
+            visit(row, None)?;
         }
     }
     Ok(Some(out))

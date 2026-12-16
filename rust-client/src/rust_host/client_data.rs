@@ -266,7 +266,8 @@ pub trait Provider: 'static {
     /// supply `groupRolePages` keyed by user ID and cursor, with the same
     /// shape. Optional userId fields must match. Missing group names,
     /// emblem URLs and emblem IDs resolve from matching local `groupInfo`
-    /// records; roles and primary status come only from the membership.
+    /// records. Only assigned role IDs may reference that group's role
+    /// directory for missing names and ranks. Primary status is per user.
     /// `badges` takes user ID and
     /// badge ID as key/subkey. Return a bool for ownership only, Unix
     /// seconds, an ISO date or a {badgeId, awardedDate} award record.
@@ -609,17 +610,82 @@ pub(super) fn check_membership(row: &Value, user: i64) -> mlua::Result<()> {
     Ok(())
 }
 
+// Expand only sparse assignments. Never infer membership from a directory
+// or replace an explicit value (including null) in a membership record.
+fn resolve_role_refs<'a>(row: &Value, detail: impl FnOnce() -> Option<&'a Value>) -> Option<Value> {
+    let sparse = |r: &Value| r["id"].as_i64().is_some_and(|n| (1..1 << 53).contains(&n))
+        && (r.get("name").is_none() || r.get("rank").is_none());
+    if row["isMember"] == false || !(sparse(&row["role"])
+        || row["roles"].as_array().is_some_and(|rs| rs.iter().any(sparse))) {
+        return None;
+    }
+    let group = detail()?;
+    let roles = group.get("Roles").or_else(|| group.get("roles"))?.as_array()?;
+    let mut directory = std::collections::HashMap::new();
+    for role in roles {
+        let Some(key) = role.get("Id").or_else(|| role.get("id")).and_then(Value::as_i64) else { continue };
+        let valid = role.get("id").is_none_or(|v| v.as_i64() == Some(key))
+            && ["isPublic","IsPublic"].iter().all(|k| role.get(*k).is_none_or(|v| v == true))
+            && ["isBaseRole","IsBaseRole"].iter().all(|k| role.get(*k).is_none_or(|v| v == false));
+        directory.entry(key).and_modify(|entry| *entry = None).or_insert(valid.then_some(role));
+    }
+    let enrich = |r: &mut Value| {
+        if !sparse(r) { return; }
+        let key = r["id"].as_i64().unwrap();
+        let Some(Some(detail)) = directory.get(&key) else { return };
+        for (field, alias) in [("name","Name"), ("rank","Rank")] {
+            if r.get(field).is_none() {
+                if let Some(value) = detail.get(alias).or_else(|| detail.get(field)) {
+                    r[field] = value.clone();
+                }
+            }
+        }
+    };
+    let mut result = row.clone();
+    if let Some(list) = result.get_mut("roles").and_then(Value::as_array_mut) {
+        list.iter_mut().for_each(enrich);
+    }
+    if let Some(role) = result.get_mut("role") { enrich(role); }
+    Some(result)
+}
+
+// A membership row's display and role fields must see the same host reply.
+pub(super) struct GroupDetail<'a> {
+    load: &'a dyn Fn() -> Option<Value>,
+    cache: std::cell::OnceCell<Option<Value>>,
+}
+
+impl GroupDetail<'_> {
+    pub(super) fn get(&self) -> Option<&Value> {
+        self.cache.get_or_init(self.load).as_ref()
+    }
+}
+
 /// Return false only when no local source exists. An incomplete local
 /// listing cannot establish non-membership or authorize a web fallback.
 pub(super) fn visit_groups(
     lua: &Lua,
     ctx: &world::WorldRef,
     user: i64,
-    mut visit: impl FnMut(&Value) -> mlua::Result<bool>,
+    target: Option<i64>,
+    need_roles: bool,
+    mut visit: impl FnMut(&Value, Option<&GroupDetail<'_>>) -> mlua::Result<bool>,
 ) -> mlua::Result<bool> {
     visit_list(lua, ctx, user, "groupRoles", |row| {
         check_membership(row, user)?;
-        visit(row)
+        if target.is_some_and(|id| row["group"]["id"].as_i64() != Some(id)) { return Ok(true); }
+        let load = || {
+            let id = row["group"]["id"].as_i64().filter(|id| (1..1 << 53).contains(id))?;
+            let group = keyed_record(lua, ctx, "groupInfo", &id.to_string())?;
+            (group.is_object() && ["Id", "id"].iter().all(|k|
+                group.get(*k).is_none_or(|v| v.as_i64() == Some(id))
+            )).then_some(group)
+        };
+        let detail = GroupDetail { load: &load, cache: Default::default() };
+        if need_roles {
+            if let Some(expanded) = resolve_role_refs(row, || detail.get()) { return visit(&expanded, Some(&detail)); }
+        }
+        visit(row, Some(&detail))
     })
 }
 

@@ -1118,7 +1118,7 @@ pub(super) fn known_group(
         return Ok(Some(legacy_group(entry)));
     }
     let mut found = Membership::default();
-    if super::client_data::visit_groups(lua, ctx, user, |row| {
+    if super::client_data::visit_groups(lua, ctx, user, Some(group), !membership_only, |row, _| {
         Ok(found.needs_more(row, group, membership_only))
     })? {
         return Ok(Some(found.result()));
