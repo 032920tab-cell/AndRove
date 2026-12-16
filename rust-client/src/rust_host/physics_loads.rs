@@ -50,6 +50,9 @@ impl Reading {
 pub(super) struct Sample {
     pub applied: bool,
     pub fixed_reaction: bool,
+    // Static endpoints can be real anchors or excluded reference bodies.
+    // Only the former receive a reportable load in a filtered step.
+    pub excluded: [bool; 2],
     force: [f64; 3],
     other_force: [f64; 3],
     torque: [f64; 3],
@@ -161,6 +164,7 @@ fn read(
         .map(|reading| &reading.sample)
         .filter(|s| {
             st.world_uid == ctx.borrow().uid
+                && !s.excluded[usize::from(second)]
                 && (!second || (s.reaction && ctx.borrow().nodes.class_name(id)
                     .is_some_and(|class| receives_reaction(ctx, id, class))))
                 && read_bool(ctx, id, "Enabled") != Some(false)

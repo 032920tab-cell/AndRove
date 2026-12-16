@@ -4222,6 +4222,27 @@ fn run_simulation(
     let mut moving_pins = Vec::new();
     let may_substep = dt > MAX_SUBSTEP_DT || !deadlines.is_empty();
     let mut member_lookup = MemberLookup::default();
+    // Filtered steps select whole rigid assemblies. Expand fixed
+    // components lazily, once for both mechanical joints and drives.
+    let mut selected_pins = None;
+    let mut support_selected = |part: &str| {
+        let Some(filter) = filter_parts.filter(|f| !f.contains(part)) else { return true };
+        if !graph.incident.contains_key(part) { return false; }
+        let included = selected_pins.get_or_insert_with(|| {
+            let mut seen = HashSet::default();
+            let mut pins = HashSet::<&str, foldhash::fast::RandomState>::default();
+            for id in filter {
+                if !root_set.contains_key(id.as_str()) || scene.moving_part(root_set,id).is_some() {
+                    continue;
+                }
+                if let Ok(others) = graph.connected_ids(id,&mut seen) {
+                    pins.extend(others);
+                }
+            }
+            pins
+        });
+        included.contains(part)
+    };
     if !joints.is_empty() || drive_references > 3 || !goal_parts.is_empty() || !controllers.is_empty() {
         member_lookup.reserve(assemblies.len());
         for (asm_idx, asm) in assemblies.iter().enumerate() {
@@ -4252,6 +4273,12 @@ fn run_simulation(
                         moving_pins.push((mech_constraints.len(), side, linear));
                     }
                 }
+                let mut sample = loads::Sample::default();
+                for (side,ep) in [&spec.ep0,&spec.ep1].into_iter().enumerate() {
+                    if ep.body().is_none() && !support_selected(parts[side]) {
+                        sample.excluded[side] = true;
+                    }
+                }
                 readings.push((loads::Binding {
                     id: ctx.borrow().nodes.shared_id(&spec.id).expect("scanned constraint"),
                     first: root_set[parts[0]],
@@ -4259,7 +4286,7 @@ fn run_simulation(
                     sockets: if legacy_axis(&spec.class) { [None, None] } else {
                         [&spec.att0_id, &spec.att1_id].map(|a| ctx.borrow().nodes.shared_id(a))
                     },
-                }, loads::Sample::default()));
+                }, sample));
                 mech_constraints.push(spec);
             }
         }
@@ -4268,7 +4295,6 @@ fn run_simulation(
         velocity::bind(ctx, &mut assemblies, &member_lookup, may_substep);
         // A pinned reference has no inverse mass, but still carries a
         // reaction. A filtered-out reference supplies only its motion.
-        let mut selected_pins = None;
         for body in &mut assemblies {
             for mover in &mut body.movers {
                 let Some(frame) = mover.frame() else { continue };
@@ -4276,25 +4302,7 @@ fn run_simulation(
                 if frame.bound_body().is_some() { continue; }
                 let index = root_set[part];
                 if scene.pinned.binary_search(&index).is_ok() || read_bool(ctx,part,"Anchored") == Some(true) {
-                    // StepPhysics selects whole rigid assemblies. Expand
-                    // fixed components lazily, once per filtered step.
-                    if let Some(filter) = filter_parts.filter(|f| !f.contains(part)) {
-                        if !graph.incident.contains_key(part) { continue; }
-                        let included = selected_pins.get_or_insert_with(|| {
-                            let mut seen = HashSet::default();
-                            let mut pins = HashSet::<&str, foldhash::fast::RandomState>::default();
-                            for id in filter {
-                                if !root_set.contains_key(id.as_str()) || scene.moving_part(root_set,id).is_some() {
-                                    continue;
-                                }
-                                if let Ok(others) = graph.connected_ids(id,&mut seen) {
-                                    pins.extend(others);
-                                }
-                            }
-                            pins
-                        });
-                        if !included.contains(part) { continue; }
-                    }
+                    if !support_selected(part) { continue; }
                     readings[frame.slot].1.fixed_reaction = true;
                     if let MoverSpec::AlignPosition(d) = mover {
                         d.bind_fixed_arm(ctx,&scan.parts[index]);

@@ -4532,6 +4532,32 @@ fn anchored_alignment_reports_the_support_lever_not_the_driver_lever() {
 }
 
 #[test]
+fn filtered_line_reports_only_the_selected_end_in_either_order() {
+    run(r#"
+        local q,b=body(10)
+        local line=Instance.new("LineForce",workspace)
+        line.Attachment0,line.Attachment1=a,b
+        line.Magnitude=48
+        line.ReactionForceEnabled=true
+        a.Position,b.Position=v(0,1,0),v(0,1,0)
+        for _,side in {0,1} do
+            p.CFrame,q.CFrame=CFrame.new(0,50,0),CFrame.new(10,50,0)
+            p.AssemblyAngularVelocity,q.AssemblyAngularVelocity=Vector3.zero,Vector3.zero
+            p.AssemblyLinearVelocity,q.AssemblyLinearVelocity=Vector3.zero,Vector3.zero
+            local selected = if side==0 then p else q
+            local omitted = if side==0 then q else p
+            workspace:StepPhysics(1/240,{selected})
+            local force = v(if side==0 then 48 else -48,0,0)
+            near(line:GetDebugAppliedForce(side),force,"selected force")
+            near(line:GetDebugAppliedTorque(side),v(0,1,0):Cross(force),"selected torque")
+            near(omitted.AssemblyLinearVelocity,Vector3.zero,"excluded speed")
+            near(line:GetDebugAppliedForce(1-side),Vector3.zero,"excluded force")
+            near(line:GetDebugAppliedTorque(1-side),Vector3.zero,"excluded torque")
+        end
+    "#);
+}
+
+#[test]
 fn filtered_drive_support_selection_follows_a_weld_chain() {
     run(r#"
         local anchor = body(10)
