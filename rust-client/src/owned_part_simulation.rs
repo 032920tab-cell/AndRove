@@ -2579,6 +2579,39 @@ mod scene_cache_tests {
     }
 
     #[test]
+    fn character_touch_tracks_detached_transmitters_and_disabled_seats() {
+        let mut store = created(json!([
+            {"id":"1:1","class_name":"Workspace","received_creation_complete":true,"properties":{}},
+            {"id":"1:2","class_name":"Part","parent":"1:1","received_creation_complete":true,
+                "properties":{"Anchored":true,"CanTouch":true}},
+            {"id":"1:3","class_name":"Part","parent":"1:1","received_creation_complete":true,
+                "properties":{"Anchored":true,"CanTouch":true}},
+            {"id":"1:4","class_name":"TouchTransmitter","parent":"1:2","properties":{}},
+            {"id":"1:5","class_name":"TouchTransmitter","properties":{}},
+            {"id":"1:6","class_name":"VehicleSeat","parent":"1:1","received_creation_complete":true,
+                "properties":{"Disabled":true,"CanTouch":true}}
+        ]));
+        let parents = HashMap::from([("Part".into(),"BasePart".into()),("VehicleSeat".into(),"BasePart".into())]);
+        let mut index = scene::ListenerIndex::default();
+        assert_eq!(index.listeners(&store.view(),&parents,0.).len(),1);
+        for (seq,id,fields,expected) in [
+            (7,"1:4",json!({"Parent":null}),vec![]),
+            (8,"1:5",json!({"Parent":{"$ref":"1:3"}}),vec!["1:3"]),
+            (9,"1:4",json!({"Parent":{"$ref":"1:3"}}),vec!["1:3"]),
+            (10,"1:5",json!({"Parent":{"$ref":"1:2"}}),vec!["1:2","1:3"]),
+            (11,"1:6",json!({"Disabled":false}),vec!["1:2","1:3","1:6"]),
+            (12,"1:6",json!({"Disabled":true}),vec!["1:2","1:3"]),
+        ] {
+            let rows = vec![json!({"kind":"set","sequence":seq,"id":id,"fields":fields})];
+            store.apply_delta(&json!({"version":1,"delta":true,"sequence":seq,"actions":rows})).unwrap();
+            index.observe(&rows);
+            let items = index.listeners(&store.view(),&parents,seq as f64/100.);
+            assert_eq!(items.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(),expected,"{seq}");
+        }
+        assert_eq!(index.scans,1);
+    }
+
+    #[test]
     fn character_touch_distant_listeners_preserve_active_exits() {
         let mut nodes = vec![json!({"id":"1:1","class_name":"Workspace","received_creation_complete":true,"properties":{}})];
         for i in 1..=512 {

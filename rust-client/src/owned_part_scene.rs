@@ -525,8 +525,8 @@ const INDEX_REFRESH_SECONDS: f64 = 1.0;
 #[derive(Default)]
 pub(crate) struct ListenerIndex {
     scanned: bool,
-    /// TouchTransmitter id -> the part it listens on.
-    transmitters: HashMap<Arc<str>, Arc<str>>,
+    /// Keep detached transmitters so a later Parent edit reactivates them.
+    transmitters: HashSet<Arc<str>>,
     /// Seats and VehicleSeats (touch-interested without a script).
     seats: HashSet<Arc<str>>,
     created: Vec<String>,
@@ -559,18 +559,18 @@ impl ListenerIndex {
                 Some("remove" | "destroy") => {
                     if let Some(id) = action["id"].as_str() {
                         self.changed |=
-                            self.transmitters.contains_key(id) || self.listener_ids.contains(id);
+                            self.transmitters.contains(id) || self.listener_ids.contains(id);
                     }
                 }
                 _ => {
                     let Some(id) = action["id"].as_str() else { continue };
-                    if !(self.transmitters.contains_key(id) || self.listener_ids.contains(id)) {
+                    if !(self.transmitters.contains(id) || self.listener_ids.contains(id)) {
                         continue;
                     }
                     if let Some(fields) = action["fields"].as_object() {
                         self.changed |= fields.keys().any(|k| {
                             matches!(k.as_str(), "Parent" | "Anchored" | "CanTouch" | "Size" | "size"
-                                | "Shape" | "shape" | "CFrame" | "ReplicationPV")
+                                | "Shape" | "shape" | "CFrame" | "ReplicationPV" | "Disabled")
                         });
                     } else {
                         self.changed = true;
@@ -595,9 +595,7 @@ impl ListenerIndex {
             self.seats.clear();
             view.for_each_node(|n| {
                 if n.class_name() == "TouchTransmitter" {
-                    if let ReadOnlyField::Value(p) = n.parent() {
-                        self.transmitters.insert(n.shared_id(), shared_node_id(view, p));
-                    }
+                    self.transmitters.insert(n.shared_id());
                 } else if is_seat(n.class_name()) {
                     self.seats.insert(n.shared_id());
                 }
@@ -610,10 +608,8 @@ impl ListenerIndex {
         for id in std::mem::take(&mut self.created) {
             if let Some(n) = view.read_only_node(&id) {
                 if n.class_name() == "TouchTransmitter" {
-                    if let ReadOnlyField::Value(p) = n.parent() {
-                        self.transmitters.insert(n.shared_id(), shared_node_id(view, p));
-                        dirty = true;
-                    }
+                    self.transmitters.insert(n.shared_id());
+                    dirty = true;
                 } else if is_seat(n.class_name()) {
                     self.seats.insert(n.shared_id());
                     dirty = true;
@@ -622,16 +618,12 @@ impl ListenerIndex {
         }
         if dirty || self.built_at.is_none_or(|t| !(now - t < INDEX_REFRESH_SECONDS)) {
             // Transmitters that left or moved follow the current world.
-            self.transmitters.retain(|t, _| view.class_name(t) == Some("TouchTransmitter"));
-            for (t, p) in self.transmitters.iter_mut() {
-                if let Some(parent) = view.parent(t) {
-                    if parent != p.as_ref() {
-                        *p = shared_node_id(view, parent);
-                    }
-                }
-            }
+            self.transmitters.retain(|t| view.class_name(t) == Some("TouchTransmitter"));
             self.seats.retain(|id| view.class_name(id).is_some_and(is_seat));
-            self.listener_ids = self.transmitters.values().cloned().chain(self.seats.iter().cloned()).collect();
+            self.listener_ids.clear();
+            self.listener_ids.extend(self.transmitters.iter().filter_map(|t| view.parent(t))
+                .map(|parent| shared_node_id(view,parent)).chain(self.seats.iter().cloned()));
+            self.listener_ids.shrink_to(self.listener_ids.len()*2);
             self.items = self
                 .listener_ids
                 .iter()
