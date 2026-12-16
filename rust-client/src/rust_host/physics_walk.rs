@@ -643,7 +643,7 @@ impl Nearby<'_> {
             let peak = x.hypot(z) + (walk.base[0]-x).hypot(walk.base[2]-z);
             transport_sq = peak * peak;
         }
-        let max_speed = motion::TERMINAL_SPEED * 4. * std::f64::consts::SQRT_2;
+        let max_speed = motion::AXIS_SPEED_LIMIT * std::f64::consts::SQRT_2;
         let reach = |transport: f64| r + h * (speed + transport).min(max_speed);
         // A fast stroke can end on dry land. Include the faster dry
         // movement and possible floor transport after crossing the bank.

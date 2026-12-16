@@ -46,6 +46,8 @@ pub(crate) const HEAD_ABOVE_ROOT: f64 = 1.0;
 pub(crate) const CLIMB_SPEED_FACTOR: f64 = 0.7;
 /// Velocity cap, as Rove's stepper had.
 pub(crate) const TERMINAL_SPEED: f64 = 512.0;
+/// Per-axis bound shared by motion, contact reporting and scene queries.
+pub(crate) const AXIS_SPEED_LIMIT: f64 = TERMINAL_SPEED * 4.;
 /// Roblox's default MaxSlopeAngle (degrees).
 pub(crate) const DEFAULT_MAX_SLOPE_ANGLE: f64 = 89.0;
 
@@ -131,6 +133,11 @@ impl Floor {
         let y = self.height + dims.leg + dims.root_half[1];
         let elapsed = self.touchdown_time(origin[1], dims, velocity[1], end_vy, dt);
         let fraction = elapsed / dt;
+        // The falling foot probes follow capped horizontal motion, not
+        // the raw mover command. Preserve their path for corner hits too.
+        for axis in [0, 2] {
+            velocity[axis] = velocity[axis].clamp(-AXIS_SPEED_LIMIT, AXIS_SPEED_LIMIT);
+        }
         velocity[1] += (end_vy - velocity[1]) * fraction;
         let (dx, dz) = match self.probe {
             0 => (0., 0.),
@@ -315,7 +322,7 @@ impl Motion {
         let gravity = if input.no_gravity || input.mover_velocity.is_some() { 0.0 } else { params.gravity };
         let was_grounded = self.grounded && !input.mover_velocity.is_some_and(|mv| mv[1] > 1e-6);
         let mut v = input.mover_velocity.unwrap_or(self.velocity);
-        let speed_limit = TERMINAL_SPEED * 4.0;
+        let speed_limit = AXIS_SPEED_LIMIT;
         v[1] = v[1].clamp(-speed_limit, speed_limit);
 
         // Probe exactly as far as the airborne integrator will move, including
@@ -1420,6 +1427,25 @@ mod tests {
             assert_eq!(contacts.len(), 1);
             assert_eq!(contacts[0].0, 2);
             assert!((contacts[0].1 - 5./6.).abs() < 1e-6, "{contacts:?}");
+        }
+    }
+
+    #[test]
+    fn landing_report_matches_capped_airborne_path_on_both_axes() {
+        let world = floor_world(vec![]);
+        for sign in [-1., 1.] {
+            let mut m = Motion::new([0., 5., 0.], [0.; 3], false);
+            let mut cmd = input([0.; 3]);
+            cmd.mover_velocity = Some([sign * 5000., -240., -sign * 3000.]);
+            let hit = m.step_with_contacts(&world, &r15(), &params(), &cmd, 1./60.,
+                &mut vec![], false, true, |_| ([0.; 3], 0., [0.; 2]), |_, _| {}).unwrap();
+            assert!((hit.fraction - 0.5).abs() < 1e-6);
+            for axis in [0, 2] {
+                assert!((hit.point[axis] - m.position[axis] * hit.fraction).abs() < 1e-6,
+                    "axis {axis}: {:?} vs {:?}", hit.point, m.position);
+                assert_eq!(hit.position[axis], hit.point[axis]);
+                assert_eq!(hit.velocity[axis], m.velocity[axis]);
+            }
         }
     }
 
