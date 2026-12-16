@@ -226,15 +226,29 @@ impl<'a> Alias<'a> {
         changed
     }
 }
-// CFrame packet metadata is not part of the Luau value. Compare validated
-// position/rotation components so an equal explicit frame after PV stays silent.
-fn property_equal(key: &str, left: &Json, right: &Json) -> bool {
-    if key == "CFrame" {
+// Compare the components visible to Luau, not encoding metadata or
+// intermediate double precision. Leave ordinary numeric properties alone.
+pub(super) fn property_equal(key: &str, left: &Json, right: &Json) -> bool {
+    if matches!(key, "CFrame" | "Transform" | "C0" | "C1" | "WorldPivot" | "CoordinateFrame" | "PivotOffset")
+        && left.get("$cframe").is_some() && right.get("$cframe").is_some()
+    {
         if let (Ok(a), Ok(b)) = (
             super::movement::cframe_from_json(left),
             super::movement::cframe_from_json(right),
         ) {
-            return a == b;
+            return a.to_f32() == b.to_f32();
+        }
+    }
+    if matches!(key, "Position" | "Orientation" | "Rotation") {
+        if let (Some(a), Some(b)) = (
+            left.get("$vector3").and_then(Json::as_array),
+            right.get("$vector3").and_then(Json::as_array),
+        ) {
+            if a.len() == 3 && b.len() == 3 && a.iter().zip(b).all(|(x, y)| {
+                matches!((x.as_f64(), y.as_f64()), (Some(x), Some(y)) if x as f32 == y as f32)
+            }) {
+                return true;
+            }
         }
     }
     world::attribute_value_eq(left, right)
@@ -443,7 +457,7 @@ fn prepare_where<'a>(
                 });
                 let next = super::movement::part_alias_from_frame(frame, key).ok();
                 let changed = !silent_physics && match (old.as_deref(), next.as_ref()) {
-                    (Some(a), Some(b)) => !world::attribute_value_eq(a, b),
+                    (Some(a), Some(b)) => !property_equal(key, a, b),
                     (None, None) => false,
                     _ => true,
                 };
@@ -658,6 +672,32 @@ mod tests {
         assert!(aliases.0[&0][0].value.is_none());
         // Only the wire-alias planning path expands its record.
         assert_eq!(ctx.borrow().nodes.materialized_count(), before + 1);
+    }
+
+    #[test]
+    fn pose_signals_use_visible_precision_and_ignore_encoding_changes() {
+        let compact = json!({"$cframe":{"position":[8,0,0],"rotation_id":3}});
+        let explicit = |x| json!({"$cframe":{"position":[x,0,0],"rotation":[1,0,0,0,0,-1,0,1,0]}});
+        let ctx = Rc::new(RefCell::new(World::from_snapshot(&json!({
+            "version":1,"sequence":0,"nodes":[
+                {"id":"part","class_name":"Part","name":"Part","properties":{}},
+                {"id":"joint","class_name":"Motor6D","name":"Joint","properties":{}}
+            ]
+        }), None).unwrap()));
+        let actions = [
+            json!({"kind":"set","sequence":1,"id":"part","fields":{"CFrame":compact},"_physics_fields":["CFrame"]}),
+            json!({"kind":"set","sequence":2,"id":"part","fields":{"CFrame":explicit(8.00000001)}}),
+            json!({"kind":"set","sequence":3,"id":"joint","fields":{"C0":compact,"C1":compact,"Transform":compact}}),
+            json!({"kind":"set","sequence":4,"id":"joint","fields":{"C0":explicit(8.),"C1":explicit(8.),"Transform":explicit(8.)}}),
+            json!({"kind":"set","sequence":5,"id":"part","fields":{"CFrame":explicit(8.000001)}}),
+            json!({"kind":"set","sequence":6,"id":"joint","fields":{"C0":explicit(9.)}}),
+        ];
+        let receipt = prepare(&Lua::new(), &ctx, &actions, Some(0));
+        assert!(!receipt.0.contains_key(&1), "sub-f32 movement");
+        assert!(!receipt.0.contains_key(&3), "equivalent joint matrix");
+        let keys = |i| receipt.0[&i].iter().map(|c| c.key.as_str()).collect::<Vec<_>>();
+        assert_eq!(keys(4), ["CFrame","Position"]);
+        assert_eq!(keys(5), ["C0"]);
     }
 
     #[test]

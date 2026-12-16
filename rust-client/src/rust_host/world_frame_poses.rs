@@ -272,16 +272,19 @@ fn commit(
             let equal = fields
                 .and_then(|f| {
                     if i == 0 {
-                        f.packed_matrix(key).map(|v| v == (p.position, p.rotation))
+                        f.packed_matrix(key).map(|(pos, rot)| {
+                            pos.map(|x| x as f32) == p.position.map(|x| x as f32)
+                                && rot.map(|x| x as f32) == p.rotation.map(|x| x as f32)
+                        })
                     } else {
                         f.packed_vector(key)
-                            .map(|v| v == aliases.last().unwrap()[i - 1])
+                            .map(|v| v.map(|x| x as f32) == aliases.last().unwrap()[i - 1].map(|x| x as f32))
                     }
                 })
                 .unwrap_or_else(|| {
                     let encoded =
                         encoded.get_or_insert_with(|| target.fields(p.position, p.rotation));
-                    entry.with_node(|node| node_property_is(node, key, &encoded[key]))
+                    entry.with_node(|node| world_pose_batch::pose_matches(node, key, &encoded[key]))
                 });
             if !equal {
                 changed.push((p.id.clone(), key.to_owned()));
@@ -397,11 +400,16 @@ mod tests {
                 .insert("mutations".into(), json!([{"kind":"duplicate-check"}]));
         }
         internal_frame(&compact, || {
-            for x in [1., 1., 2., 0.125] {
+            for x in [1., 1., 1.00000001, 1.00000012, 2., 0.125] {
                 for (id, kind) in [("part", PoseTarget::Part), ("motor", PoseTarget::Transform)] {
                     let expected = fallback(&regular, kind, vec![pose(id, x)]).unwrap();
                     let actual = apply_frame_poses(&compact, kind, vec![pose(id, x)]).unwrap();
                     assert_eq!(actual, expected);
+                    if x == 1.00000001 {
+                        assert!(actual.is_empty());
+                    } else if x == 1.00000012 {
+                        assert!(!actual.is_empty());
+                    }
                     assert_eq!(
                         compact.borrow().local_revision,
                         regular.borrow().local_revision

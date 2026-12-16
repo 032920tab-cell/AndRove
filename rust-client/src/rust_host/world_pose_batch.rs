@@ -64,6 +64,12 @@ fn non_finite_cframe(key: &str, value: &Json) -> bool {
     })
 }
 
+pub(super) fn pose_matches(node: &Node, key: &str, value: &Json) -> bool {
+    node.local_overrides.pose_matches(key, value).unwrap_or_else(|| {
+        node_property(node, key).is_some_and(|old| super::super::property_events::property_equal(key, &old, value))
+    })
+}
+
 pub(crate) fn apply_pose_batch(
     ctx: &WorldRef,
     writes: impl AsMut<[PoseWrite]>,
@@ -262,8 +268,8 @@ fn commit_pose(
                 }
                 if key != EXPLICIT_PIVOT
                     && !(cframe_only && matches!(key.as_str(), "Position" | "Orientation" | "Rotation"))
-                    && !overlay.and_then(|data| data.local_overrides.matches(key, value))
-                        .unwrap_or_else(|| entry.with_node(|node| node_property_is(node, key, value)))
+                    && !overlay.and_then(|data| data.local_overrides.pose_matches(key, value))
+                        .unwrap_or_else(|| entry.with_node(|node| pose_matches(node, key, value)))
                 {
                     changed.push((write.id.clone(), key.clone()));
                 }
