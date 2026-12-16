@@ -156,9 +156,10 @@ fn local_audio(lua: &Lua, row: &Json, expected: Option<i64>) -> Result<Option<Ta
         return Ok(None);
     }
     let mut id = expected;
-    for field in [row.get("Id"), row.get("AssetId"), row["asset"].get("id")]
+    for field in ["Id", "id", "AssetId", "assetId", "TargetId", "targetId"]
         .into_iter()
-        .flatten()
+        .filter_map(|k| row.get(k))
+        .chain(row["asset"].get("id"))
     {
         let Some(n) = store_id(field) else {
             return Ok(None);
@@ -168,9 +169,12 @@ fn local_audio(lua: &Lua, row: &Json, expected: Option<i64>) -> Result<Option<Ta
         }
         id = Some(n);
     }
-    if row
-        .get("AssetTypeId")
-        .is_some_and(|v| v.as_i64() != Some(3))
+    if ["AssetTypeId", "assetTypeId"]
+        .iter()
+        .any(|k| row.get(*k).is_some_and(|v| v.as_i64() != Some(3)))
+        || ["InfoType", "infoType", "ItemType", "itemType"]
+            .iter()
+            .any(|k| row.get(*k).is_some_and(|v| v != "Asset"))
     {
         return Ok(None);
     }
@@ -179,47 +183,78 @@ fn local_audio(lua: &Lua, row: &Json, expected: Option<i64>) -> Result<Option<Ta
     }
     let result = lua.create_table()?;
     result.raw_set("Id", id)?;
-    for k in [
-        "Title",
-        "Name",
-        "Artist",
-        "Album",
-        "Description",
-        "CreateTime",
-        "UpdateTime",
-        "Created",
+    let field = |key: &str, alias: &str| row.get(key).unwrap_or(&row[alias]);
+    for (k, alias) in [
+        ("Title", "title"),
+        ("Name", "name"),
+        ("Artist", "artist"),
+        ("Album", "album"),
+        ("Description", "description"),
+        ("CreateTime", "createTime"),
+        ("UpdateTime", "updateTime"),
+        ("Created", "created"),
     ] {
-        if let Some(s) = row[k].as_str() {
+        if let Some(s) = field(k, alias).as_str() {
             result.raw_set(k, s)?;
         }
     }
-    for k in ["Duration", "DurationInSeconds", "TrendScore", "Uses"] {
-        if let Some(n) = row[k].as_f64().filter(|n| *n >= 0.) {
+    for (k, alias) in [
+        ("Duration", "duration"),
+        ("DurationInSeconds", "durationInSeconds"),
+        ("TrendScore", "trendScore"),
+        ("Uses", "uses"),
+    ] {
+        if let Some(n) = field(k, alias).as_f64().filter(|n| *n >= 0.) {
             result.raw_set(k, n)?;
         }
     }
-    for k in ["AudioType", "AudioSubType"] {
-        if row[k].is_string() || row[k].is_i64() {
-            result.raw_set(k, codec::from_json(lua, &row[k])?)?;
+    if !result.contains_key("Duration")? && !result.contains_key("DurationInSeconds")? {
+        result.raw_set(
+            "Duration",
+            row["durationSeconds"].as_f64().filter(|n| *n >= 0.),
+        )?;
+    }
+    for (k, alias) in [("AudioType", "audioType"), ("AudioSubType", "audioSubType")] {
+        let value = field(k, alias);
+        if value.is_string() || value.is_i64() {
+            result.raw_set(k, codec::from_json(lua, value)?)?;
         }
     }
-    if let Some(s) = row["Tags"].as_str() {
+    let tags = field("Tags", "tags");
+    if let Some(s) = tags.as_str() {
         result.raw_set("Tags", s)?;
-    } else if let Some(tags) = row["Tags"].as_array() {
+    } else if let Some(tags) = tags.as_array() {
         let list = lua.create_table()?;
         for s in tags.iter().filter_map(Json::as_str).take(64) {
             list.raw_push(s)?;
         }
         result.raw_set("Tags", list)?;
     }
-    if let Some(creator) = row["Creator"].as_object() {
+    if let Some(creator) = field("Creator", "creator").as_object() {
         let author = lua.create_table()?;
-        for k in ["Id", "Type", "Name", "IsVerifiedCreator"] {
+        for (k, alias) in [
+            ("Id", "id"),
+            ("Type", "type"),
+            ("Name", "name"),
+            ("IsVerifiedCreator", "verified"),
+        ] {
             if let Some(v) = creator
                 .get(k)
+                .or_else(|| creator.get(alias))
                 .filter(|v| v.is_string() || v.is_boolean() || v.is_i64())
             {
                 author.raw_set(k, codec::from_json(lua, v)?)?;
+            }
+        }
+        if !author.contains_key("Id")? {
+            if let Some((id, kind)) = creator
+                .get("groupId")
+                .and_then(store_id)
+                .map(|n| (n, 2))
+                .or_else(|| creator.get("userId").and_then(store_id).map(|n| (n, 1)))
+            {
+                author.raw_set("Id", id)?;
+                author.raw_set("Type", kind)?;
             }
         }
         result.raw_set("Creator", author)?;
@@ -252,7 +287,14 @@ fn audio_list(lua: &Lua, ctx: &WorldRef, rows: &Json) -> Result<Option<MultiValu
     let out = lua.create_table()?;
     catalog_queries::visit_catalog(lua, ctx, rows, "audioCatalogPages", |rows| {
         for row in rows {
-            let item = if let Some(id) = asset_reference(row) {
+            let reference = asset_reference(row).or_else(|| {
+                let fields = row.as_object()?;
+                if fields.len() != 1 {
+                    return None;
+                }
+                store_id(fields.get("id").or_else(|| fields.get("assetId"))?)
+            });
+            let item = if let Some(id) = reference {
                 if seen.contains(&id) {
                     continue;
                 }

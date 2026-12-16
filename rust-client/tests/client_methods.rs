@@ -1636,6 +1636,41 @@ fn catalog_search_filters_sorts_and_freezes_host_results() {
 }
 
 #[test]
+fn audio_flat_aliases_preserve_search_filters_and_reject_mixed_identities() {
+    let mut initial=snapshot();
+    initial["client_api"]["audioCatalog"]=json!([
+        {"assetId":"7"},8,9,10,11,12,
+        {"id":13,"title":"Cloud","artist":"Sky","durationSeconds":9,"tags":["Wind"],"audioType":"Music"},
+        {"Id":14,"assetId":15,"Title":"Wrong"}
+    ]);
+    initial["client_api"]["audioMetadata"]=json!({
+        "7":{"assetId":7,"assetTypeId":3,"title":"Breeze","artist":"Sky","audioType":"Music",
+            "durationSeconds":5,"tags":["Wind"],"creator":{"userId":2,"name":"Maker","private":true}},
+        "8":{"Id":8,"id":88,"Title":"Wrong"},
+        "9":{"AssetId":9,"assetTypeId":10,"Title":"Model"},
+        "10":{"assetId":11,"asset":{"id":10,"assetTypeId":3,"title":"Wrong"}},
+        "11":{"AssetTypeId":3,"InfoType":"Bundle","Title":"Set"},
+        "12":{"Id":12,"targetId":22,"Title":"Wrong"}
+    });
+    let mut vm=Runtime::new(initial,32).unwrap();
+    run_to_completion(&mut vm,r#"
+        local svc=game:GetService("AssetService")
+        local rows=svc:GetAudioMetadataAsync({7,8,9,10,11,12})
+        assert(rows[1].Title=="Breeze" and rows[1].Artist=="Sky" and rows[1].Duration==5)
+        assert(rows[1].AudioType==Enum.AudioSubType.Music)
+        for i=2,6 do assert(not rows[i].Title,tostring(i)) end
+        local p=Instance.new("AudioSearchParams")
+        local all=svc:SearchAudioAsync(p):GetCurrentPage()
+        assert(#all==2,tostring(#all))
+        p.Artist,p.Tag,p.MinDuration="sky","wind",4
+        p.SortType=Enum.AudioSortType.LongestToShortest
+        local hits=svc:SearchAudioAsync(p):GetCurrentPage()
+        assert(#hits==2 and hits[1].Id==13 and hits[2].Id==7)
+        assert(hits[2].Creator.Name=="Maker" and hits[2].Creator.Id==2 and not hits[2].Creator.private)
+    "#);
+}
+
+#[test]
 fn audio_lists_and_metadata_share_validated_local_records() {
     let mut vm=Runtime::new(snapshot(),32).unwrap();
     vm.set_client_data_provider(Some(Box::new(LocalCatalog(json!({
