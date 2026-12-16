@@ -126,6 +126,31 @@ impl Collider {
         None
     }
 
+    fn axis_contact(&self, mut p: Vec3, height: f64, radius: f64) -> Option<(Vec3, f64, f64)> {
+        let probe = radius + height + 1e-6;
+        let base = p[1];
+        let (mut lo, mut hi) = (base, base + height);
+        // Distance to a convex solid is convex along the capsule axis.
+        // The vertical normal gives its derivative. A ball's closest
+        // axis point is known directly; a flat face often takes one probe.
+        p[1] = self.center[1].clamp(lo, hi);
+        let mut contact = self.sphere_contact(p, probe)?;
+        for iteration in 0..32 {
+            let ny = contact.0[1];
+            if ny.abs() < 1e-10 || self.kind == ShapeKind::Ball { break; }
+            if ny > 0. { hi = p[1]; } else { lo = p[1]; }
+            if hi - lo < 1e-9 { break; }
+            p[1] = if iteration == 0 {
+                if ny > 0. { lo } else { hi }
+            } else {
+                0.5 * (lo + hi)
+            };
+            contact = self.sphere_contact(p, probe)?;
+        }
+        let depth = contact.1 - (probe - radius);
+        (depth > 0.).then_some((contact.0, depth, p[1]))
+    }
+
     /// Cast a vertical capsule against a convex primitive. Return travel,
     /// outward normal and the initial height of the contacting axis point.
     pub(crate) fn capsule_impact(&self, bottom: Vec3, height: f64, dir: Vec3, radius: f64, limit: f64)
@@ -133,33 +158,14 @@ impl Collider {
     {
         let mut t = 0.;
         for _ in 0..20 {
-            let mut p: Vec3 = std::array::from_fn(|i| bottom[i] + t * dir[i]);
-            let base = p[1];
-            let (mut lo, mut hi) = (base, base + height);
-            // Distance to a convex solid is convex along the capsule axis.
-            // The vertical normal gives its derivative. A ball's closest
-            // axis point is known directly; a flat face often takes one probe.
-            p[1] = self.center[1].clamp(lo, hi);
-            let probe = radius + (limit - t) + height + 1e-6;
-            let mut contact = self.sphere_contact(p, probe)?;
-            for iteration in 0..32 {
-                let ny = contact.0[1];
-                if ny.abs() < 1e-10 || self.kind == ShapeKind::Ball { break; }
-                if ny > 0. { hi = p[1]; } else { lo = p[1]; }
-                if hi - lo < 1e-9 { break; }
-                p[1] = if iteration == 0 {
-                    if ny > 0. { lo } else { hi }
-                } else {
-                    0.5 * (lo + hi)
-                };
-                contact = self.sphere_contact(p, probe)?;
-            }
-            let (normal, depth) = contact;
+            let p = std::array::from_fn(|i| bottom[i] + t * dir[i]);
+            let probe = radius + (limit - t) + 1e-6;
+            let (normal, depth, y) = self.axis_contact(p, height, probe)?;
             let approach = -dot(dir, normal);
             if approach <= EPS { return None; }
             let gap = probe - depth - radius;
             if gap <= 1e-7 {
-                return (t > 0. || gap >= -1e-6).then_some((t, normal, p[1] - t * dir[1]));
+                return (t > 0. || gap >= -1e-6).then_some((t, normal, y - t * dir[1]));
             }
             t += gap / approach;
             if t > limit { break; }
@@ -748,6 +754,32 @@ impl CollisionWorld {
                 if denom <= EPS { break; }
                 t += 2. * gap / denom;
                 if t > limit { break; }
+            }
+        }
+        best
+    }
+
+    /// One broad-phase query per body, including the spaces between the
+    /// former sphere samples. Upright boxes need only one closest-point test.
+    pub(crate) fn capsule_contact(&self, bottom: Vec3, top: f64, radius: f64, scratch: &mut Vec<u32>)
+        -> Option<(Contact, f64)>
+    {
+        let lo = bottom.map(|x| x - radius);
+        let hi = [bottom[0] + radius, top + radius, bottom[2] + radius];
+        self.query(lo, hi, scratch);
+        let mut best: Option<(Contact, f64)> = None;
+        for &i in scratch.iter() {
+            let shape = &self.colliders[i as usize];
+            let hit = if shape.kind == ShapeKind::Block && shape.rotation[1] == 0. && shape.rotation[7] == 0. {
+                let y = shape.center[1].clamp(bottom[1], top);
+                shape.sphere_contact([bottom[0], y, bottom[2]], radius).map(|(n, d)| (n, d, y))
+            } else {
+                shape.axis_contact(bottom, top - bottom[1], radius)
+            };
+            if let Some((normal, depth, y)) = hit {
+                if best.is_none_or(|(b, _)| depth > b.depth) {
+                    best = Some((Contact { normal, depth, collider: i }, y));
+                }
             }
         }
         best

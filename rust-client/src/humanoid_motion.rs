@@ -911,44 +911,39 @@ fn resolve_body(world: &CollisionWorld, mut p: Vec3, v: &mut Vec3, dims: &Dimens
     let mut steep = false;
     for _ in 0..4 {
         let (ys, count, r) = body_spheres(p, dims);
-        let mut moved = false;
-        for &y in &ys[..count] {
+        if let Some((contact, y)) = world.capsule_contact([p[0], ys[0], p[2]], ys[count - 1], r, scratch) {
             let center = [p[0], y, p[2]];
-            if let Some(contact) = world.sphere_contact(center, r, scratch) {
-                touch(contact.collider, Some(BodyContact {
-                    point: std::array::from_fn(|k| center[k] + (contact.depth - r) * contact.normal[k]),
-                    normal: contact.normal, position: p, velocity: *v, fraction: 1.,
-                }));
-                let mut n = contact.normal;
-                // The root is a flat-bottomed box: a walkable surface right under
-                // it holds it up. Edges and steep faces met while walking only stop
-                // it (no climbing over a ledge taller than the hip); in the air
-                // the body slides off them.
-                let walkable = n[1] >= params.max_slope_cos;
-                if walkable && n[1] >= 0.7 && y == ys[0] {
-                    supported = true;
-                } else if !walkable && n[1] >= 0.3 && !grounded {
-                    steep = true;
-                } else if n[1] > -0.7 && (grounded || n[1].abs() < 0.3) {
-                    let h = (n[0] * n[0] + n[2] * n[2]).sqrt();
-                    if h > 1e-9 {
-                        n = [n[0] / h, 0.0, n[2] / h];
-                    }
+            touch(contact.collider, Some(BodyContact {
+                point: std::array::from_fn(|k| center[k] + (contact.depth - r) * contact.normal[k]),
+                normal: contact.normal, position: p, velocity: *v, fraction: 1.,
+            }));
+            let mut n = contact.normal;
+            // The root is a flat-bottomed box: a walkable surface right under
+            // it holds it up. Edges and steep faces met while walking only stop
+            // it (no climbing over a ledge taller than the hip); in the air
+            // the body slides off them.
+            let walkable = n[1] >= params.max_slope_cos;
+            if walkable && n[1] >= 0.7 && y == ys[0] {
+                supported = true;
+            } else if !walkable && n[1] >= 0.3 && !grounded {
+                steep = true;
+            } else if n[1] > -0.7 && (grounded || n[1].abs() < 0.3) {
+                let h = (n[0] * n[0] + n[2] * n[2]).sqrt();
+                if h > 1e-9 {
+                    n = [n[0] / h, 0.0, n[2] / h];
                 }
-                let depth = contact.depth.min(r * 2.0) + 1e-6;
-                p[0] += n[0] * depth;
-                p[1] += n[1] * depth;
-                p[2] += n[2] * depth;
-                let into = v[0] * n[0] + v[1] * n[1] + v[2] * n[2];
-                if into < 0.0 {
-                    v[0] -= into * n[0];
-                    v[1] -= into * n[1];
-                    v[2] -= into * n[2];
-                }
-                moved = true;
             }
-        }
-        if !moved {
+            let depth = contact.depth.min(r * 2.0) + 1e-6;
+            p[0] += n[0] * depth;
+            p[1] += n[1] * depth;
+            p[2] += n[2] * depth;
+            let into = v[0] * n[0] + v[1] * n[1] + v[2] * n[2];
+            if into < 0.0 {
+                v[0] -= into * n[0];
+                v[1] -= into * n[1];
+                v[2] -= into * n[2];
+            }
+        } else {
             break;
         }
     }
@@ -1063,6 +1058,21 @@ mod tests {
             states.extend(m.take_transitions());
         }
         states
+    }
+
+    #[test]
+    fn walking_and_fast_motion_stop_at_the_same_thin_rail_clearance() {
+        for kind in [ShapeKind::Block, ShapeKind::Ball, ShapeKind::Cylinder] {
+            let cross = [0., 0., -1., 0., 1., 0., 1., 0., 0.];
+            let part = Collider::new(kind, [2.05, 3.125, 0.], cross, [6., 0.1, 0.1], false).unwrap();
+            let world = floor_world(vec![part]);
+            let mut m = Motion::new([1.25, 3., 0.], [0.; 3], true);
+            run(&world, &mut m, input([1., 0., 0.]), 0.25);
+            assert!((m.position[0] - 1.25).abs() < 1e-5, "{kind:?}: {m:?}");
+            assert!(m.velocity[0].abs() < 1e-6 && m.grounded);
+            run(&world, &mut m, input([-1., 0., 0.]), 0.125);
+            assert!((m.position[0] + 0.75).abs() < 1e-5);
+        }
     }
 
     #[test]
