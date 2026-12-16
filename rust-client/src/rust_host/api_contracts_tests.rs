@@ -1109,7 +1109,10 @@ fn individual_user_lookups_respect_masks_and_pending_host_updates() -> Result<()
                     let query: serde_json::Value = serde_json::from_str(body).unwrap();
                     let name = query["usernames"][0].as_str().unwrap();
                     self.0.lock().unwrap().push(name.to_owned());
-                    Ok(json!({"data":[{"id":77,"requestedUsername":name}]}))
+                    let id = match name {
+                        "Removed" => 78, "Renamed" => 79, _ => 77,
+                    };
+                    Ok(json!({"data":[{"id":id,"requestedUsername":name}]}))
                 }
                 _ => Err("unexpected request".into()),
             }
@@ -1127,7 +1130,7 @@ fn individual_user_lookups_respect_masks_and_pending_host_updates() -> Result<()
     lua.load(r#"
         results={}
         local p=game.Players
-        for _,key in {11,12,13,14,15,"Masked","Updated","Hidden","Public"} do
+        for _,key in {11,12,13,14,15,"Masked","Updated","Hidden","Public","Removed","Renamed"} do
             task.spawn(function()
                 local f=if type(key)=="number" then p.GetNameFromUserIdAsync else p.GetUserIdFromNameAsync
                 local ok,v=pcall(f,p,key)
@@ -1136,22 +1139,29 @@ fn individual_user_lookups_respect_masks_and_pending_host_updates() -> Result<()
         end
     "#).exec()?;
     w.borrow_mut().snapshot.patch_client_data(serde_json::Map::from_iter([
-        ("userInfo".into(),json!({"13":{"Username":"New"},"14":null})),
-        ("userIds".into(),json!({"updated":42,"hidden":null})),
+        ("userInfo".into(),json!({"13":{"Username":"New"},"14":null,
+            "78":null,"79":{"name":"Replacement"},"80":{"id":81,"name":"Malformed"}})),
+        ("userIds".into(),json!({"updated":42,"hidden":null,"stale":79,"revoked":78,"malformed":80})),
     ]));
     drop(guard);
     for _ in 0..400 {
         tick(&lua,&s);
-        if lua.load("local n=0 for _ in results do n+=1 end return n==9").eval::<bool>()? { break; }
+        if lua.load("local n=0 for _ in results do n+=1 end return n==11").eval::<bool>()? { break; }
         std::thread::sleep(std::time::Duration::from_millis(2));
     }
     let mut requests = mock.0.lock().unwrap().clone();
     requests.sort();
-    assert_eq!(requests, ["13","14","15","Hidden","Public","Updated"]);
+    assert_eq!(requests, ["13","14","15","Hidden","Public","Removed","Renamed","Updated"]);
     lua.load(r#"
         assert(results[11]==false and results[12]==false and results.Masked==false)
         assert(results[13]=="New" and results[14]==false and results[15]=="Old")
         assert(results.Updated==42 and results.Hidden==false and results.Public==77)
+        assert(results.Removed==false and results.Renamed==false,tostring(results.Removed)..":"..tostring(results.Renamed))
+        local p=game.Players
+        assert(not pcall(p.GetUserIdFromNameAsync,p,"Malformed"))
+        assert(p:GetUserIdFromNameAsync("Replacement")==79)
+        assert(not pcall(p.GetUserIdFromNameAsync,p,"Stale"))
+        assert(not pcall(p.GetUserIdFromNameAsync,p,"Revoked"))
     "#).exec()
 }
 
@@ -2032,7 +2042,8 @@ fn session_profile_aliases_agree_across_batch_forward_and_reverse_queries() -> R
         "33":{"Id":33,"Username":"Wrong","user_id":99},
         "34":{"Username":"Conflict","name":"Other"},
         "35":{"userId":35,"username":"Plain","displayName":""},
-        "36":{"Username":"Mismatch","HasVerifiedBadge":false,"hasVerifiedBadge":true}
+        "36":{"Username":"Mismatch","HasVerifiedBadge":false,"hasVerifiedBadge":true},
+        "9007199254740993":{"Username":"Rounded"}
     }});
     lua.load(r#"
         local p=game.Players
@@ -2046,6 +2057,8 @@ fn session_profile_aliases_agree_across_batch_forward_and_reverse_queries() -> R
             assert(p:GetUserIdFromNameAsync(string.lower(row.Username))==row.Id)
         end
         for _,id in {33,34,36} do assert(not pcall(p.GetNameFromUserIdAsync,p,id)) end
+        assert(not pcall(p.GetUserIdFromNameAsync,p,"Rounded"))
+        assert(not pcall(p.GetNameFromUserIdAsync,p,"9007199254740993"))
     "#).exec()
 }
 

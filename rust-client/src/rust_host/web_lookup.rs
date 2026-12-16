@@ -1216,6 +1216,7 @@ fn user_id_from_name(lua: &Lua, ctx: &WorldRef, players: &str, args: MultiValue)
                 if !requested.as_str()?.eq_ignore_ascii_case(&name) { return None; }
                 row["id"].as_i64().filter(|id| *id > 0 && super::client_data::profile_id_matches(row, *id))
             }).ok_or_else(|| err("user not found"))?;
+            let id = super::client_data::checked_user_id(lua, &ctx, &name, id)?;
             Ok(values(vec![Value::Integer(id)]))
         }),
     ))

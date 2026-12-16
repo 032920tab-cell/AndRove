@@ -970,7 +970,7 @@ pub(super) fn username(
     players: &str,
     uid: i64,
 ) -> mlua::Result<Option<String>> {
-    if uid <= 0 {
+    if !(1..(1 << 53)).contains(&uid) {
         return Err(mlua::Error::runtime("user not found"));
     }
     if let Some(row) = keyed_record(lua, ctx, "userInfo", &uid.to_string()) {
@@ -979,6 +979,19 @@ pub(super) fn username(
             .ok_or_else(|| mlua::Error::runtime("user not found"));
     }
     Ok(roster_entry(ctx, players, Some(uid), None).map(|(_, name)| name))
+}
+
+// A name index or pending web result may predate a session profile
+// replacement. An absent profile is fine; a mask or mismatch is not.
+pub(super) fn checked_user_id(
+    lua: &Lua, ctx: &super::world::WorldRef, name: &str, uid: i64,
+) -> mlua::Result<i64> {
+    if !(1..(1 << 53)).contains(&uid) || keyed_record(lua, ctx, "userInfo", &uid.to_string())
+        .is_some_and(|row| !profile_fields(&row, uid).is_some_and(|(n, _, _)| n.eq_ignore_ascii_case(name)))
+    {
+        return Err(mlua::Error::runtime("user not found"));
+    }
+    Ok(uid)
 }
 
 pub(super) fn user_id(
@@ -990,7 +1003,7 @@ pub(super) fn user_id(
     let missing = || mlua::Error::runtime("user not found");
     let key = name.to_ascii_lowercase();
     if let Some(record) = keyed_record(lua, ctx, "userIds", &key) {
-        return record.as_i64().filter(|id| *id > 0).map(Some).ok_or_else(missing);
+        return checked_user_id(lua, ctx, name, record.as_i64().ok_or_else(missing)?).map(Some);
     }
     let world = ctx.borrow();
     let snapshot = &world.snapshot;
@@ -998,18 +1011,13 @@ pub(super) fn user_id(
         .profile_index
         .lookup(&snapshot["client_api"]["userInfo"], &key)
     {
-        return (id > 0).then_some(Some(id)).ok_or_else(missing);
+        return (1..(1 << 53)).contains(&id).then_some(Some(id)).ok_or_else(missing);
     }
     drop(world);
     let Some((uid, _)) = roster_entry(ctx, players, None, Some(name)) else {
         return Ok(None);
     };
-    if let Some(row) = keyed_record(lua, ctx, "userInfo", &uid.to_string()) {
-        if !profile_fields(&row, uid).is_some_and(|(n, _, _)| n.eq_ignore_ascii_case(name)) {
-            return Err(missing());
-        }
-    }
-    Ok(Some(uid))
+    checked_user_id(lua, ctx, name, uid).map(Some)
 }
 
 impl Runtime {
