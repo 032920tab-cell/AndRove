@@ -601,7 +601,7 @@ pub(crate) fn step_interval(frame:&PartFrame, size:[f64;3], dt:f64, gravity:f64,
             if !retry {
                 if let Some((air,epoch)) = loads.air {
                     air.apply_owned(&mut result,size,loads.primitive.unwrap_or(1) as u8,
-                        loads.mass,loads.inverse_moments,h,epoch+start_time+(dt-remaining));
+                        loads.mass,loads.joint_inertia(loads.inverse_moments),h,epoch+start_time+(dt-remaining));
                     impulse_window = h;
                 }
             }

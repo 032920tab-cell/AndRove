@@ -1094,6 +1094,43 @@ mod scene_cache_tests {
     }
 
     #[test]
+    fn owned_wedges_air_pressure_turns_about_mass_center() {
+        let parents = HashMap::from([("WedgePart".into(),"BasePart".into()),("CornerWedgePart".into(),"BasePart".into())]);
+        for (class,wind,force,torque) in [
+            // The triangular side's pressure line passes through the center.
+            ("WedgePart",[-20.,0.,0.],[-36.,0.,0.],[0.;3]),
+            // Sloped face centroid (1,-1,1) minus mass center (.75,-1.5,-.75).
+            ("CornerWedgePart",[0.,0.,-20.],[0.,-18.,-18.],[22.5,4.5,-4.5]),
+        ] {
+            for rot in [rove_client_core::physics::IDENTITY_ROTATION,[0.,-1.,0.,1.,0.,0.,0.,0.,1.]] {
+                let world = |v:[f64;3]| -> [f64;3] {
+                    std::array::from_fn(|i|(0..3).map(|j|rot[i*3+j]*v[j]).sum())
+                };
+                let store = created(json!([
+                    {"id":"ws","class_name":"Workspace","properties":{"FluidForces":1,
+                        "AirDensity":0.01,"GlobalWind":{"$vector3":world(wind)}}},
+                    {"id":"ramp","class_name":class,"parent":"ws","received_creation_complete":true,
+                        "properties":{"Mass":2.,"Size":{"$vector3":[6,6,6]}}}
+                ]));
+                let view = store.view();
+                let loads = Scene::build(&view,&parents).loads(&view,"ramp",[6.;3]).unwrap();
+                let start = PartFrame {id:1,position:[0.;3],rotation:rot,linear:[0.;3],angular:[0.;3]};
+                let dt = 1./240.;
+                let p = dynamics::step_traced(&start,[6.;3],dt,0.,&loads,&[],&mut |_,_,_|{}).unwrap();
+                let tensor = if class=="WedgePart" {[[8.,0.,0.],[0.,10.,-2.],[0.,-2.,10.]]}
+                    else {[[6.975,-1.35,0.675],[-1.35,8.55,1.35],[0.675,1.35,6.975]]};
+                let spin:[f64;3] = std::array::from_fn(|i|(0..3).map(|j|p.rotation[3*j+i]*p.angular[j]).sum());
+                let momentum:[f64;3] = std::array::from_fn(|i|(0..3).map(|j|tensor[i][j]*spin[j]).sum());
+                for i in 0..3 {
+                    let angular:f64 = (0..3).map(|j|p.rotation[3*i+j]*momentum[j]).sum();
+                    assert!((p.linear[i]*2.-world(force)[i]*dt).abs()<1e-8 && (angular-world(torque)[i]*dt).abs()<1e-8,
+                        "{class} {i} angular impulse {angular} {p:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn owned_air_pressure_tracks_shape_height_spin_and_opt_out() {
         let parents = HashMap::from([("Part".into(),"BasePart".into())]);
         let mut store = created(json!([
@@ -1204,7 +1241,8 @@ mod scene_cache_tests {
 
     #[test]
     fn owned_air_pressure_transfers_before_coupled_drives_in_either_order() {
-        for class in ["LinearVelocity","RodConstraint"] {
+        for (class,shape) in [("LinearVelocity",1),("RodConstraint",1),("LinearVelocity",3),("RodConstraint",3)] {
+            let center = if shape==3 {[0.,-1./3.,1./3.]} else {[0.;3]};
             for exposed in ["1:1","1:2"] {
                 let parents = HashMap::from([("Part".into(),"BasePart".into()),(class.into(),"Constraint".into())]);
                 let store = created(json!([
@@ -1212,13 +1250,15 @@ mod scene_cache_tests {
                         "AirDensity":1.,"GlobalWind":{"$vector3":[12,0,0]}}},
                     {"id":"1:1","class_name":"Part","parent":"ws","received_creation_complete":true,
                         "properties":{"NetworkOwnerV3":9,"Mass":2.,"Size":{"$vector3":[2,2,2]},
-                            "EnableFluidForces":exposed=="1:1","CanCollide":false}},
+                            "Shape":shape,"EnableFluidForces":exposed=="1:1","CanCollide":false}},
                     {"id":"1:2","class_name":"Part","parent":"ws","received_creation_complete":true,
                         "properties":{"NetworkOwnerV3":9,"Mass":4.,"Size":{"$vector3":[2,2,2]},
-                            "EnableFluidForces":exposed=="1:2","CanCollide":false,
+                            "Shape":shape,"EnableFluidForces":exposed=="1:2","CanCollide":false,
                             "CFrame":{"position":[10,0,0],"rotation_id":2}}},
-                    {"id":"a","class_name":"Attachment","parent":"1:1","received_creation_complete":true,"properties":{}},
-                    {"id":"b","class_name":"Attachment","parent":"1:2","received_creation_complete":true,"properties":{}},
+                    {"id":"a","class_name":"Attachment","parent":"1:1","received_creation_complete":true,
+                        "properties":{"CFrame":{"position":center,"rotation_id":2}}},
+                    {"id":"b","class_name":"Attachment","parent":"1:2","received_creation_complete":true,
+                        "properties":{"CFrame":{"position":center,"rotation_id":2}}},
                     {"id":"joint","class_name":class,"parent":"ws","received_creation_complete":true,
                         "properties":{"Attachment0":{"$ref":"a"},"Attachment1":{"$ref":"b"},"Length":10.,
                             "RelativeTo":1,"VectorVelocity":{"$vector3":[0,0,0]},
@@ -1235,13 +1275,15 @@ mod scene_cache_tests {
                 let mut speed = 0_f64;
                 for tick in [1,5] {
                     for _ in 0..if tick==1 {1} else {4} {
-                        // One exposed face, area 4, moving the combined mass of 6.
-                        speed += 2.*(12.-speed).powi(2)/(240.*6.);
+                        // A triangular end has half the area of the box face.
+                        let area = if shape==3 {2.} else {4.};
+                        speed += 0.5*area*(12.-speed).powi(2)/(240.*6.);
                     }
                     let step = owner.advance(&view,&parents,9,true,tick as f64/240.);
                     assert_eq!(step.parts.len(),2,"{:?}",owner.simulation.skipped);
                     for p in &step.parts {
-                        assert!((p.linear[0]-speed).abs()<1e-7,"{class} {exposed} tick={tick}: {p:?}");
+                        assert!((p.linear[0]-speed).abs()<1e-7 && p.angular.iter().all(|w|w.abs()<1e-8),
+                            "{class} shape={shape} {exposed} tick={tick}: {p:?}");
                     }
                     assert!((step.parts[1].position[0]-step.parts[0].position[0]-10.).abs()<1e-7);
                 }

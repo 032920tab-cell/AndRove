@@ -355,16 +355,18 @@ impl Air {
         self
     }
     pub(crate) fn apply_owned(&self,body:&mut crate::owned_part_poses::PartFrame,
-        size:V,shape:u8,mass:f64,inverse:V,h:f64,t:f64) {
+        size:V,shape:u8,mass:f64,inertia:crate::owned_part_dynamics::JointInertia<'_>,h:f64,t:f64) {
         let air = self.at(body.position,t);
         let flow = sub3(body.linear,air.wind);
         if flow==ZERO && body.angular==ZERO { return; }
         let mut load = Load::default();
-        load.primitive(air.density,shape,scale3(size,0.5),body.rotation,ZERO,flow,body.angular);
+        // Faces are defined about the part origin, but their velocities
+        // and torque arms are measured from the moving center of mass.
+        let offset = inertia.wedge.map_or(ZERO,|w|scale3(mul_mat_vec(&body.rotation,w.0),-1.));
+        load.primitive(air.density,shape,scale3(size,0.5),body.rotation,offset,flow,body.angular);
         if !(load.weight>0. && load.weight.is_finite()) { return; }
         let dv = scale3(load.force,h/mass);
-        let torque = mul_mat_vec(&transpose_mat(&body.rotation),load.torque);
-        let dw = mul_mat_vec(&body.rotation,std::array::from_fn(|i|torque[i]*inverse[i]*h));
+        let dw = inertia.response(&body.rotation,scale3(load.torque,h));
         let power = dot3(flow,load.force)+dot3(body.angular,load.torque);
         Self::impulse(&mut body.linear,&mut body.angular,&load,dv,dw,power);
     }

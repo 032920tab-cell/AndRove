@@ -723,7 +723,8 @@ fn solve(
             m.solved.loads.acceleration[1] = baseline;
             let shape = m.solved.loads.primitive.unwrap_or(1) as u8;
             let vertical = m.solved.frame.linear[1];
-            field.apply_owned(&mut m.solved.frame,m.size,shape,m.mass,m.inverse,h,start+(duration-dt));
+            field.apply_owned(&mut m.solved.frame,m.size,shape,m.mass,
+                m.solved.loads.joint_inertia(m.inverse),h,start+(duration-dt));
             // Apply pressure continuously through co-moving faces, even
             // when it exceeds gravity. Joint drives still need the impulse.
             if stacked[index] && !coupled {
