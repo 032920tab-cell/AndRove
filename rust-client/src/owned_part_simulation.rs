@@ -1185,6 +1185,44 @@ mod scene_cache_tests {
     }
 
     #[test]
+    fn owned_joint_waits_for_late_pose_but_ignores_inactive_links() {
+        for class in ["RodConstraint","RopeConstraint","SpringConstraint","PlaneConstraint",
+            "BallSocketConstraint","UniversalConstraint","TorsionSpringConstraint",
+            "PrismaticConstraint","CylindricalConstraint","HingeConstraint","LineForce"] {
+            let parents = HashMap::from([("Part".into(),"BasePart".into()),(class.into(),"Constraint".into())]);
+            let mut store = created(json!([
+                {"id":"ws","class_name":"Workspace","properties":{"Gravity":120.}},
+                {"id":"bob","class_name":"Part","parent":"ws","properties":{"Mass":2.}},
+                {"id":"base","class_name":"Part","parent":"ws","properties":{"Anchored":true,
+                    "CFrame":{"position":[0,0,0],"rotation_id":2}}},
+                {"id":"a","class_name":"Attachment","parent":"bob","received_creation_complete":true,"properties":{}},
+                {"id":"bone","class_name":"Bone","parent":"base","properties":{"CFrame":{
+                    "position":[0,0,0],"rotation_id":2},"Transform":{}}},
+                {"id":"b","class_name":"Attachment","parent":"bone","received_creation_complete":true,"properties":{}},
+                {"id":"joint","class_name":class,"parent":"ws","received_creation_complete":true,
+                    "properties":{"Enabled":true,"Attachment0":{"$ref":"a"},"Attachment1":{"$ref":"b"}}}
+            ]));
+            let scene = Scene::build(&store.view(),&parents);
+            assert!(matches!(scene.loads(&store.view(),"bob",[2.;3]),Err("distance_reference_unavailable")),"{class}");
+            if class=="LineForce" {
+                assert!(scene.loads(&store.view(),"base",[2.;3]).unwrap().positions.is_empty());
+            }
+            for (seq,id,fields,count) in [
+                (8,"joint",json!({"Enabled":false}),0),
+                (9,"bone",json!({"Transform":{"position":[0,1,0],"rotation_id":2}}),0),
+                (10,"joint",json!({"Enabled":true}),1),
+                (11,"joint",json!({"Attachment1":null}),0),
+            ] {
+                store.apply_delta(&json!({"version":1,"delta":true,"sequence":seq,"actions":[
+                    {"kind":"set","sequence":seq,"id":id,"fields":fields}
+                ]})).unwrap();
+                let loads = scene.loads(&store.view(),"bob",[2.;3]).unwrap();
+                assert_eq!(loads.positions.len(),count,"{class} {seq}");
+            }
+        }
+    }
+
+    #[test]
     fn owned_intersecting_planes_follow_supports_and_preserve_free_travel() {
         let parents = HashMap::from([("Part".into(),"BasePart".into()),
             ("PlaneConstraint".into(),"Constraint".into())]);

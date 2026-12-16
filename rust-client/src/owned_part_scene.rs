@@ -695,12 +695,14 @@ pub(crate) fn two_end_drive(class:&str) -> bool {
 }
 
 pub(crate) fn hinge_ready(view:&WorldView,id:&str) -> bool {
-    distance_ends(view,id).is_some()
+    matches!(distance_ends(view,id,None),Some(Ok(_)))
 }
 
 type DistanceEnd = (String,crate::character_contacts::Frame);
 
-fn distance_ends(view:&WorldView,id:&str) -> Option<(DistanceEnd,DistanceEnd)> {
+// No link (disabled, disconnected, or outside this workspace) is distinct
+// from a live link whose attachment pose has not finished replicating.
+fn distance_ends(view:&WorldView,id:&str,first_only:Option<&str>) -> Option<Result<(DistanceEnd,DistanceEnd),&'static str>> {
     if field(view,id,"Enabled")==Some(json!(false)) { return None; }
     let root = workspace(view,id)?;
     let endpoint = |key| {
@@ -708,10 +710,16 @@ fn distance_ends(view:&WorldView,id:&str) -> Option<(DistanceEnd,DistanceEnd)> {
         let socket = reference["$ref"].as_str()?;
         let part = attachment_part(view,socket)?;
         if workspace(view,part)? != root { return None; }
-        Some((part.to_owned(),attachment_pose(view,socket,part)?))
+        Some((part.to_owned(),attachment_pose(view,socket,part)))
     };
-    let (a,b) = (endpoint("Attachment0")?,endpoint("Attachment1")?);
-    (a.0!=b.0).then_some((a,b))
+    let a = endpoint("Attachment0")?;
+    if first_only.is_some_and(|part|part!=a.0) { return None; }
+    let b = endpoint("Attachment1")?;
+    if a.0==b.0 { return None; }
+    Some(match (a.1,b.1) {
+        (Some(first),Some(second)) => Ok(((a.0,first),(b.0,second))),
+        _ => Err("distance_reference_unavailable"),
+    })
 }
 
 fn distance_drive(view:&WorldView,id:&str,(offset,axes):crate::character_contacts::Frame,
@@ -1145,8 +1153,8 @@ impl Scene {
         for (first,drive) in candidates {
             let class = view.class_name(drive);
             if class.is_some_and(two_end_drive) {
-                let Some((a,b)) = distance_ends(view,drive) else { continue };
-                if first.as_ref()!=a.0 || !active(&b.0) { continue; }
+                let Some(Ok((a,b))) = distance_ends(view,drive,Some(first)) else { continue };
+                if !active(&b.0) { continue; }
                 let Some(mut d) = distance_drive(view,drive,a.1,b.1,false) else { continue };
                 if d.centered { d.target = [0.;3]; }
                 let reacts = class!=Some("LineForce") || field(view,drive,"ReactionForceEnabled")==Some(json!(true));
@@ -1234,10 +1242,10 @@ impl Scene {
             if coupled.iter().any(|r| r.drive.as_ref().is_some_and(|d| d.id == *force)) { continue; }
             match view.class_name(force) {
                 Some(class) if two_end_drive(class) => {
-                    let Some((mut a,mut b)) = distance_ends(view,force) else { continue };
-                    let reversed = a.0!=id;
                     let one_way = class=="LineForce" && field(view,force,"ReactionForceEnabled")!=Some(json!(true));
-                    if reversed && one_way { continue; }
+                    let Some(ends) = distance_ends(view,force,one_way.then_some(id)) else { continue };
+                    let (mut a,mut b) = ends?;
+                    let reversed = a.0!=id;
                     if reversed { std::mem::swap(&mut a,&mut b); }
                     if !one_way && field(view,&b.0,"Anchored")!=Some(json!(true)) {
                         return Err("distance_requires_coupled_body");
