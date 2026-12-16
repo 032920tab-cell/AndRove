@@ -734,7 +734,7 @@ impl ParentMotion {
             ctx.borrow().nodes.class_name(id),
             Some("Attachment" | "Bone")
         );
-        if !socket {
+        let container_changed = if !socket {
             let w = ctx.borrow();
             if joint_graph::leaf_instance(&w, id)
                 || w.nodes.static_class_count(joint_graph::RIGID_CLASSES) == 0
@@ -747,32 +747,33 @@ impl ParentMotion {
                 Some(p) => joint_graph::container(ctx, &p, true).ok()?,
                 None => None,
             };
-            if old == new {
-                return None;
-            }
-            let graph = Graph::build(ctx, Scope::Rigid).ok()?;
-            let parts = graph.parent_motion_parts(ctx, id);
-            return Self::sample(ctx, parts);
-        }
-        if ctx
-            .borrow()
-            .nodes
-            .class_count(&["RigidConstraint", "AnimationConstraint"])
-            == 0
-        {
+            old != new
+        } else {
+            false
+        };
+        // A folder can move a socket between parts without changing worlds.
+        // It can also carry other joints, so sample both sets together.
+        let check_sockets = ctx.borrow().nodes
+            .class_count(&["RigidConstraint", "AnimationConstraint"]) != 0
+            && (socket || !world::is_a(ctx, id, "BasePart"));
+        if !container_changed && !check_sockets {
             return None;
         }
         let graph = Graph::build(ctx, Scope::Rigid).ok()?;
+        let mut parts = if container_changed {
+            graph.parent_motion_parts(ctx, id)
+        } else {
+            std::collections::BTreeSet::new()
+        };
         let mut joints = std::collections::HashSet::<String>::new();
-        graph.socket_targets(ctx, &[id.to_owned()].into(), &mut joints, false);
-        if joints.is_empty() {
-            return None;
+        if check_sockets {
+            graph.socket_targets(ctx, &[id.to_owned()].into(), &mut joints, false);
+            joints.retain(|joint| ctx.borrow().nodes.server_owned(joint) == Some(false));
         }
-        let mut parts = std::collections::BTreeSet::new();
+        if joints.is_empty() {
+            return if parts.is_empty() { None } else { Self::sample(ctx, parts) };
+        }
         for joint in joints {
-            if ctx.borrow().nodes.server_owned(&joint) != Some(false) {
-                continue;
-            }
             let edge = graph.edge(&joint)?;
             parts.extend(edge.a.iter().chain(&edge.b).cloned());
         }
