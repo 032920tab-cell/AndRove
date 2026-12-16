@@ -243,7 +243,7 @@ impl Simulation {
                         }
                         "Parent" | "Anchored" | "CanCollide" | "CanTouch" | "Size" | "size"
                         | "Shape" | "shape" | "CollisionGroup" | "CollisionGroupId"
-                        | "CollisionGroupReplicate" => self.dirty = true,
+                        | "CollisionGroupReplicate" | "CollisionGroupData" | "CollisionGroups" => self.dirty = true,
                         _ => {}
                     }
                 }

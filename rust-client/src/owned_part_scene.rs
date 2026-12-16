@@ -213,24 +213,6 @@ fn bounds(view: &WorldView, id: &str) -> Option<OrientedBox> {
     node_bounds(view, &node)
 }
 
-fn default_group_node(view: &WorldView, node: &ReadOnlyNode) -> bool {
-    if let Some(v) = node.property("CollisionGroup") {
-        return bytes(&v).is_some_and(|v| v.as_ref() == b"Default");
-    }
-    if let Some(v) = node.property("CollisionGroupReplicate") {
-        return bytes(&v).is_some_and(|v| v.len() == 1 || (v.len() > 1 && &v[1..] == b"Default"));
-    }
-    if let Some(v) = node.property("CollisionGroupId") {
-        return v.as_i64() == Some(0);
-    }
-    received::constructor_known(view, node.id())
-}
-
-pub(crate) fn default_group(view: &WorldView, id: &str) -> bool {
-    view.read_only_node(id)
-        .is_some_and(|node| default_group_node(view, &node))
-}
-
 fn bytes(v: &Value) -> Option<Cow<'_, [u8]>> {
     if let Some(s) = v.as_str().filter(|s| s.len() <= 4096) {
         return Some(Cow::Borrowed(s.as_bytes()));
@@ -266,14 +248,6 @@ fn validate_collision_rows(rows: &[(u8, &str, u32)]) -> Option<()> {
         seen_ids |= 1u32 << id;
     }
     (seen_ids & 1 != 0).then_some(())
-}
-
-// The isolated model currently handles Default against Default. Respect its
-// actual mask; unfamiliar groups remain unsupported instead of assuming yes.
-fn default_collidable(view: &WorldView, root: &str, service: Option<&str>) -> Option<bool> {
-    with_collision_rows(view, root, service, |rows| {
-        rows.iter().any(|&(id, _, mask)| id == 0 && mask & 1 != 0)
-    })
 }
 
 fn with_collision_rows<T>(
@@ -372,7 +346,11 @@ impl CharacterGroups {
 
 impl ReceivedGroups {
     pub(crate) fn read(view: &WorldView, workspace: &str) -> Option<Self> {
-        with_collision_rows(view, workspace, None, |rows| {
+        Self::with_service(view, workspace, None)
+    }
+
+    fn with_service(view: &WorldView, workspace: &str, service: Option<&str>) -> Option<Self> {
+        with_collision_rows(view, workspace, service, |rows| {
             let mut masks = [0; 32];
             for &(id, _, mask) in rows { masks[id as usize] = mask; }
             Self {
@@ -408,6 +386,15 @@ impl ReceivedGroups {
         let id = value.as_u64()?;
         (id < 32 && self.registered & (1 << id) != 0).then_some(id as u8)
     }
+
+    // Isolated bodies need a known membership: an incomplete streamed
+    // record without a group field is not evidence of Default.
+    fn body_id(&self, view: &WorldView, node: &ReadOnlyNode) -> Option<u8> {
+        if !node.has_property("CollisionGroup") && !node.has_property("CollisionGroupReplicate")
+            && !node.has_property("CollisionGroupId") && !received::constructor_known(view, node.id())
+        { return None; }
+        self.id(node)
+    }
 }
 fn isa<'a>(mut class: &'a str, target: &str, parents: &'a HashMap<String, String>) -> bool {
     for _ in 0..128 {
@@ -422,6 +409,7 @@ fn isa<'a>(mut class: &'a str, target: &str, parents: &'a HashMap<String, String
     false
 }
 pub(crate) struct Item {
+    group: Option<u8>,
     pub id: String,
     pub workspace: Arc<str>,
     pub bounds: Option<OrientedBox>,
@@ -484,6 +472,7 @@ fn listener_item(view: &WorldView, parents: &HashMap<String, String>, id: &str) 
     }
     let shape = touch_shape_node(view, &node);
     Some(Item {
+        group: None,
         id: id.into(),
         workspace: node_workspace(view, &node)?,
         bounds: node_bounds(view, &node),
@@ -637,7 +626,7 @@ pub(crate) struct Scene {
     pub forces: HashMap<Arc<str>, Vec<Arc<str>>>,
     pub unsupported_forces: HashSet<Arc<str>>,
     pub overflow: bool,
-    default_masks: HashMap<Arc<str>, Option<bool>>,
+    groups: HashMap<Arc<str>, ReceivedGroups>,
 }
 impl Scene {
     // Pose receipts do not change membership or collision policy. Refresh the
@@ -703,14 +692,15 @@ impl Scene {
             }
         });
         for root in roots {
-            let collidable = default_collidable(view, &root, service.as_deref());
-            out.default_masks.insert(root, collidable);
+            if let Some(table) = ReceivedGroups::with_service(view, &root, service.as_deref()) {
+                out.groups.insert(root, table);
+            }
         }
         if listeners.len() > 4096 {
             out.overflow = true;
             out.forces.shrink_to_fit();
             out.unsupported_forces.shrink_to_fit();
-            out.default_masks.shrink_to_fit();
+            out.groups.shrink_to_fit();
             return out;
         }
         view.for_each_node(|n| {
@@ -723,6 +713,7 @@ impl Scene {
             let anchored = field(view, n.id(), "Anchored") == Some(json!(true));
             let bounds = node_bounds(view, &n);
             let supported = is_box_node(view, &n);
+            let group = out.groups.get(&root).and_then(|table| table.body_id(view, &n));
             if listeners.contains(n.id())
                 && anchored
                 && field(view, n.id(), "CanTouch") == Some(json!(true))
@@ -730,6 +721,7 @@ impl Scene {
                 // Any primitive or box-approximated solid can be touched.
                 let shape = touch_shape_node(view, &n);
                 out.listeners.push(Item {
+                    group,
                     id: n.id().into(),
                     workspace: Arc::clone(&root),
                     bounds,
@@ -745,10 +737,11 @@ impl Scene {
                     return;
                 }
                 out.colliders.push(Item {
+                    group,
                     id: n.id().into(),
                     workspace: root,
                     bounds,
-                    supported: supported && default_group_node(view, &n),
+                    supported,
                     anchored,
                     shape: None,
                     hulls: None,
@@ -762,7 +755,7 @@ impl Scene {
         }
         out.forces.shrink_to_fit();
         out.unsupported_forces.shrink_to_fit();
-        out.default_masks.shrink_to_fit();
+        out.groups.shrink_to_fit();
         out
     }
     pub fn motion_geometry(
@@ -782,15 +775,10 @@ impl Scene {
         if field(view, id, "CanCollide") == Some(json!(false)) {
             return Ok(Vec::new());
         }
-        if !default_group(view, id) {
-            return Err("collision_group_unsupported");
-        }
-        let defaults_collide = self
-            .default_masks
-            .get(root)
-            .copied()
-            .flatten()
-            .ok_or("collision_matrix_unavailable")?;
+        let table = self.groups.get(root).ok_or("collision_matrix_unavailable")?;
+        let group = view.read_only_node(id).and_then(|node| table.body_id(view, &node))
+            .ok_or("collision_group_unsupported")?;
+        let allowed = table.allowed(group);
         let radius = size.into_iter().fold(0., f64::max) * 0.5
             + size.into_iter().fold(f64::INFINITY, f64::min).max(1.);
         let end = std::array::from_fn::<_, 3, _>(|i| {
@@ -799,6 +787,9 @@ impl Scene {
         let mut output = Vec::new();
         for item in &self.colliders {
             if item.id == id || item.workspace.as_ref() != root {
+                continue;
+            }
+            if item.group.is_some_and(|other| allowed & (1 << other) == 0) {
                 continue;
             }
             let b = item.bounds.ok_or("collision_geometry_unavailable")?;
@@ -813,11 +804,8 @@ impl Scene {
             }) {
                 continue;
             }
-            if !item.anchored || !item.supported {
+            if !item.anchored || !item.supported || item.group.is_none() {
                 return Err("nearby_collision_geometry_unsupported");
-            }
-            if !defaults_collide {
-                continue;
             }
             output.push(OrientedSurface {
                 node_id: item.id.clone(),
@@ -913,6 +901,35 @@ mod tests {
         }
     }
     #[test]
+    fn owned_geometry_uses_both_group_masks_before_testing_shape_support() {
+        let parents = HashMap::from([("Part".into(), "BasePart".into())]);
+        for (crate_mask, ghost_mask, expected) in [(-5,-1,true),(-1,-3,true),(-1,-1,false)] {
+            let store = WorldStore::from_snapshot(&json!({"version":1,"nodes":[
+                {"id":"ws","class_name":"Workspace","properties":{
+                    "CollisionGroups":format!("Default^0^-1\\Crates^1^{crate_mask}\\Ghost^2^{ghost_mask}")}},
+                {"id":"box","class_name":"Part","parent":"ws","received_creation_complete":true,
+                 "properties":{"CanCollide":true,"CollisionGroupReplicate":"\u{1}Crates"}},
+                {"id":"ground","class_name":"Part","parent":"ws","received_creation_complete":true,
+                 "properties":{"Anchored":true,"CanCollide":true,"CollisionGroupId":0,
+                    "CFrame":{"position":[0,-1,0],"rotation_id":2},"Size":{"$vector3":[20,2,20]}}},
+                {"id":"ghost","class_name":"Part","parent":"ws","received_creation_complete":true,
+                 "properties":{"Anchored":false,"CanCollide":true,"CollisionGroup":"Ghost","Shape":0,
+                    "CFrame":{"position":[0,1,0],"rotation_id":2},"Size":{"$vector3":[2,2,2]}}}
+            ]})).unwrap();
+            let view = store.view();
+            let scene = Scene::build(&view, &parents);
+            let geometry = scene.motion_geometry(&view,"box","ws",[0.,1.,0.],[0.;3],[2.;3],0.02,196.2);
+            if expected {
+                let surfaces = geometry.unwrap();
+                assert_eq!(surfaces.len(),1);
+                assert_eq!(surfaces[0].node_id,"ground");
+            } else {
+                assert_eq!(geometry.unwrap_err(),"nearby_collision_geometry_unsupported");
+            }
+        }
+    }
+
+    #[test]
     fn owned_scene_default_collision_mask_is_received_not_assumed() {
         for (property, value, expected) in [
             ("CollisionGroups", json!("Default^0^-1"), Some(true)),
@@ -935,7 +952,7 @@ mod tests {
             ]}))
             .unwrap();
             assert_eq!(
-                default_collidable(&store.view(), "root", None),
+                ReceivedGroups::read(&store.view(), "root").map(|table| table.allowed(0) & 1 != 0),
                 expected,
                 "{property}: {value}"
             );
@@ -1032,6 +1049,7 @@ mod tests {
         assert!(!hitbox.overlaps(&torso(-85., 67.)));
         // Without hulls the box decides, as before.
         let boxed = Item {
+            group: None,
             id: hitbox.id.clone(),
             workspace: Arc::clone(&hitbox.workspace),
             bounds: hitbox.bounds,
