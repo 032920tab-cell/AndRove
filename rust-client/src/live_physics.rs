@@ -2141,7 +2141,7 @@ fn weld_frame(value: serde_json::Value) -> Option<([f64; 3], [f64; 9])> {
     Some((received_vector_ref(frame.get("position"))?, parse_frame_rotation(&frame)?))
 }
 
-fn socket_link(class: &str) -> bool {
+pub(crate) fn socket_link(class: &str) -> bool {
     matches!(class, "RigidConstraint" | "AnimationConstraint")
 }
 
@@ -2150,7 +2150,7 @@ fn mount_link(class: &str) -> bool {
         | "Glue" | "ManualGlue" | "Motor" | "Motor6D") || socket_link(class)
 }
 
-fn socket_endpoint(
+pub(crate) fn socket_endpoint(
     view: &WorldView, parents: &HashMap<String, String>, endpoint: &str,
 ) -> Option<(String, crate::character_contacts::Frame)> {
     let mut id = endpoint;
@@ -2176,6 +2176,13 @@ fn socket_endpoint(
         id = view.parent(id)?;
     }
     None
+}
+
+pub(crate) fn rig_offset(view: &WorldView, parents: &HashMap<String, String>, node: &ReadOnlyNode)
+    -> Option<(String, String, crate::character_contacts::Frame)>
+{
+    let link = weld_offset(view, parents, node)?;
+    Some((link.part0, link.part1, (link.position, link.rotation)))
 }
 
 /// A WeldConstraint keeps the offset taken when it was welded (CFrame0, with

@@ -5,8 +5,8 @@
 //! character's limbs) and parts with touch listeners; the server then fires
 //! `Touched`. Limbs follow the root through their joints:
 //! `Part1 = Part0 * C0 * C1:Inverse()` for JointInstances (Motor6D, Weld, ...)
-//! and the received relative pose for WeldConstraints. Motor6D.Transform
-//! (animation) is not replicated and is left out: limbs are in their rest pose.
+//! and attachment frames for rigid or kinematic constraints. Use received
+//! motor transforms when present; otherwise keep the rest pose.
 use crate::owned_part_scene::{self as scene, PosedPrimitive};
 use rove_client_core::{physics::received_rotation, world::WorldView};
 use serde_json::{json, Value};
@@ -137,26 +137,31 @@ fn structure(
             if isa(class, "BasePart", parents) {
                 parts.insert(node.id().to_owned());
             }
-            let p0 = reference(node.property("Part0"));
-            let p1 = reference(node.property("Part1"));
-            if let (Some(p0), Some(p1)) = (p0, p1) {
-                if p0 == p1 {
-                    // No link.
-                } else if node.property("Enabled") == Some(json!(false)) {
-                    if class == "WeldConstraint" || isa(class, "JointInstance", parents) {
-                        disabled.extend([p0,p1]);
-                    }
-                } else if isa(class, "JointInstance", parents) {
-                    let c0 = node.property("C0").and_then(|v| parse_frame(&v));
-                    let c1 = node.property("C1").and_then(|v| parse_frame(&v));
-                    if let (Some(c0), Some(c1)) = (c0, c1) {
-                        edges.push((p0, p1, mul(&c0, &inverse(&c1))));
-                    }
-                } else if class == "WeldConstraint" {
-                    if let (Some(f0), Some(f1)) =
-                        (received_frame(view, &p0), received_frame(view, &p1))
-                    {
-                        edges.push((p0, p1, mul(&inverse(&f0), &f1)));
+            use crate::live_physics::{rig_offset, socket_endpoint, socket_link};
+            let socket = socket_link(class);
+            if socket || class == "WeldConstraint" || isa(class,"JointInstance",parents) {
+                if let Some(edge) = rig_offset(view,parents,&node) {
+                    edges.push(edge);
+                } else {
+                    let endpoint = |key:&str| {
+                        if socket {
+                            let id = reference(node.property(&format!("Attachment{key}")))?;
+                            return Some(socket_endpoint(view,parents,&id)?.0);
+                        }
+                        let name = format!("Part{key}");
+                        reference(node.property(&format!("{name}Internal")))
+                            .or_else(|| reference(node.property(&name)))
+                    };
+                    if let (Some(a),Some(b)) = (endpoint("0"),endpoint("1")) {
+                        if a != b && (node.property_bool("Enabled") == Some(false)
+                            || (class == "AnimationConstraint" && node.property_bool("IsKinematic") != Some(true))) {
+                            disabled.extend([a,b]);
+                        } else if class == "WeldConstraint" && a != b && node.property("CFrame0").is_none() {
+                            // Older snapshots may carry only the two world poses.
+                            if let (Some(f0),Some(f1)) = (received_frame(view,&a),received_frame(view,&b)) {
+                                edges.push((a,b,mul(&inverse(&f0),&f1)));
+                            }
+                        }
                     }
                 }
             }
@@ -396,6 +401,46 @@ mod tests {
         let ball = |z: f64| PosedPrimitive { position: [0., 2., z], rotation: yaw, size: [1., 1., 1.], shape: 0 };
         assert_eq!(scene::primitives_overlap(&ball(1.05), &coin), Some(true));
         assert_eq!(scene::primitives_overlap(&ball(1.15), &coin), Some(false));
+    }
+
+    #[test]
+    fn attachment_rig_reposes_contacts_and_seat_offsets() {
+        let parents = HashMap::from([("Part".into(),"BasePart".into())]);
+        let root = ([10.,0.,0.],[1.,0.,0.,0.,1.,0.,0.,0.,1.]);
+        for class in ["RigidConstraint","AnimationConstraint"] {
+            let mut store = created(json!([
+                {"id":"w","class_name":"Workspace","properties":{}},
+                {"id":"rig","class_name":"Model","parent":"w","properties":{}},
+                {"id":"root","class_name":"Part","parent":"rig","properties":{
+                    "CFrame":cf([0,0,0]),"Size":{"$vector3":[1,1,1]}}},
+                {"id":"hand","class_name":"Part","parent":"rig","properties":{
+                    "CFrame":cf([0,0,0]),"Size":{"$vector3":[1,1,1]}}},
+                {"id":"bone","class_name":"Bone","parent":"root","properties":{
+                    "CFrame":cf([2,0,0]),"Transform":cf([1,0,0])}},
+                {"id":"a","class_name":"Attachment","parent":"bone","properties":{"CFrame":cf([2,0,0])}},
+                {"id":"b","class_name":"Attachment","parent":"hand","properties":{"CFrame":cf([1,0,0])}},
+                {"id":"link","class_name":class,"parent":"rig","properties":{
+                    "Attachment0":{"$ref":"a"},"Attachment1":{"$ref":"b"},
+                    "IsKinematic":true,"Transform":cf([3,0,0])}}
+            ]));
+            let mut cache = CharacterPartsCache::default();
+            let x = if class == "RigidConstraint" {4.} else {7.};
+            for (sequence,id,fields,expected) in [
+                (10,"link",json!({"Enabled":true}),Some(x)),
+                (11,"bone",json!({"Transform":cf([2,0,0])}),Some(x+1.)),
+                (12,"link",json!({"Enabled":false}),None),
+                (13,"link",json!({"Enabled":true,"IsKinematic":false}),
+                    (class=="RigidConstraint").then_some(x+1.)),
+            ] {
+                store.apply_delta(&json!({"version":1,"delta":true,"sequence":sequence,"actions":[
+                    {"kind":"set","sequence":sequence,"id":id,"fields":fields}]})).unwrap();
+                let view = store.view();
+                let parts = cache.character_parts(&view,&parents,"rig","root",root);
+                assert_eq!(parts.iter().find(|p| p.id=="hand").map(|p|p.pose.position[0]),
+                    expected.map(|v|10.+v),"{class} {sequence}");
+                assert_eq!(cache.limb_offset(&view,&parents,"rig","root","hand").map(|f|f.0[0]),expected);
+            }
+        }
     }
 
     #[test]
