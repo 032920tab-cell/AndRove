@@ -28,6 +28,7 @@ fn containing_root(ctx: &WorldRef, id: &str) -> mlua::Result<Option<String>> {
 struct BoxPose {
     frame: Frame,
     half: [f64; 3],
+    shape: u8,
 }
 
 // Moving upward cannot change a box's horizontal projection. Group nearby
@@ -117,13 +118,23 @@ fn optional_box_pose(ctx: &WorldRef, id: &str, frame: Frame) -> mlua::Result<Opt
             .ok_or_else(|| err("MoveTo requires a finite, non-negative part Size"))?;
         *out = size * 0.5;
     }
-    Ok(Some(BoxPose { frame, half }))
+    let shape = crate::rust_host::geometry::simulation_shape(&ctx.borrow(), id);
+    Ok(Some(BoxPose { frame, half, shape }))
 }
 
 // Intersect all 15 separating-axis constraints to get the open interval of
 // upward translations that would intersect two oriented part bounds. Touching
 // faces are allowed, so a model on a floor does not move on every call.
 fn blocked_heights(a: &BoxPose, b: &BoxPose) -> Option<(f64, f64)> {
+    if a.shape == 0 && b.shape == 0 {
+        let radius = |p: &BoxPose| p.half.into_iter().fold(f64::INFINITY, f64::min);
+        let r = radius(a) + radius(b);
+        let [x, y, z] = a.frame.relative_to(b.frame.p).p;
+        let span = r * r - x * x - z * z;
+        if span <= 0. { return None; }
+        let dy = span.sqrt();
+        return (dy > y).then_some((-y - dy, -y + dy));
+    }
     let axes =
         |f: Frame| -> [[f64; 3]; 3] { std::array::from_fn(|i| [f.r[i], f.r[3 + i], f.r[6 + i]]) };
     let aa = axes(a.frame);
@@ -165,7 +176,30 @@ fn blocked_heights(a: &BoxPose, b: &BoxPose) -> Option<(f64, f64)> {
             }
         }
     }
-    (high.is_finite() && high > 0.).then_some((low, high))
+    if !high.is_finite() || high <= 0. { return None; }
+    if (a.shape == 1 && b.shape == 1) || a.shape > 4 || b.shape > 4 {
+        return Some((low, high));
+    }
+
+    // A convex pair has a single contact interval along the vertical.
+    // Sweep inward from both ends of its box interval to find the actual
+    // entry and exit. Work relative to b to avoid large world coordinates.
+    let primitive = |p: &BoxPose, position| crate::rust_host::geometry::PosedPrimitive {
+        position, rotation: p.frame.r, size: p.half.map(|h| 2. * h), shape: p.shape.into(),
+    };
+    let fixed = primitive(b, [0.; 3]);
+    let sweep = |from: f64, to: f64| {
+        let moving = primitive(a, [delta[0], delta[1] + from, delta[2]]);
+        match moving.sweep_against(&fixed, 1, to - from) {
+            Ok(Some((d, _, _))) => Some(from + d),
+            Ok(None) => None,
+            // Keep the conservative bound if the geometry solver stalls.
+            Err(_) => Some(from),
+        }
+    };
+    let enter = sweep(low, high)?;
+    let leave = sweep(high, low)?;
+    (leave > 0. && leave > enter + 1e-8).then_some((enter, leave))
 }
 
 fn lift(ctx: &WorldRef, id: &str, ids: &[String], next: &[Record]) -> mlua::Result<f64> {
@@ -262,6 +296,7 @@ fn lift(ctx: &WorldRef, id: &str, ids: &[String], next: &[Record]) -> mlua::Resu
                 [area.max[0], f64::MAX, area.max[1]],
                 |low, high| {
                     result = visit(BoxPose {
+                        shape: 1,
                         frame: Frame {
                             p: std::array::from_fn(|i| (low[i] + high[i]) * 0.5),
                             ..Frame::identity()

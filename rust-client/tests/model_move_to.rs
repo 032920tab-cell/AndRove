@@ -83,6 +83,63 @@ fn placement_follows_terrain_edits_under_a_secondary_part() {
 }
 
 #[test]
+fn placement_uses_round_surfaces_in_both_orders() {
+    run(r#"
+        local root=part(nil,CFrame.new(-20,0,0))
+        m.PrimaryPart=root
+        local obstacle=part(workspace,CFrame.new())
+        for _,reverse in {false,true} do
+            local ball,box=if reverse then root else obstacle,if reverse then obstacle else root
+            box.Shape=Enum.PartType.Block
+            box.Size=Vector3.new(2,2,2)
+            ball.Shape=Enum.PartType.Ball
+            ball.Size=Vector3.new(10,10,10)
+            m:MoveTo(Vector3.new(5,0,5))
+            same(root.CFrame,CFrame.new(5,0,5))
+            m:MoveTo(Vector3.new(4,0,0))
+            same(root.CFrame,CFrame.new(4,5,0))
+        end
+        obstacle.Shape=Enum.PartType.Ball
+        obstacle.Size=Vector3.new(10,10,10)
+        m:MoveTo(Vector3.new(6,0,0))
+        same(root.CFrame,CFrame.new(6,8,0))
+        m:MoveTo(Vector3.new(6,0,8))
+        same(root.CFrame,CFrame.new(6,0,8))
+    "#);
+}
+
+#[test]
+fn placement_uses_slopes_of_wedges_and_corner_wedges() {
+    run(r#"
+        local root=part(nil,CFrame.new(-20,0,0));m.PrimaryPart=root
+        for _,class in {"WedgePart","CornerWedgePart"} do
+            local obstacle=Instance.new(class,workspace)
+            obstacle.Anchored=true
+            obstacle.Size=Vector3.new(10,10,10)
+            obstacle.CFrame=CFrame.new()
+            m:MoveTo(Vector3.new(0,-1,0))
+            same(root.CFrame,CFrame.new(0,2,0))
+            m:MoveTo(root.Position)
+            same(root.CFrame,CFrame.new(0,2,0))
+            obstacle:Destroy()
+        end
+    "#);
+}
+
+#[test]
+fn cylinder_placement_uses_the_curved_side() {
+    run(r#"
+        local root=part(nil,CFrame.new(-20,0,0));m.PrimaryPart=root
+        local obstacle=part(workspace,CFrame.new(),Vector3.new(4,10,10))
+        obstacle.Shape=Enum.PartType.Cylinder
+        m:MoveTo(Vector3.new(0,0,4))
+        same(root.CFrame,CFrame.new(0,5,4))
+        m:MoveTo(root.Position)
+        same(root.CFrame,CFrame.new(0,5,4))
+    "#);
+}
+
+#[test]
 fn distant_rotated_root_preserves_child_offset_when_placing_model() {
     run(r#"
         local rotation=CFrame.Angles(.31,.72,-.41)
