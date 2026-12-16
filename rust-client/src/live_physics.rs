@@ -1724,6 +1724,9 @@ pub(crate) struct ColliderMemo {
     /// Seat welds present at the last collision build, including at join.
     seat_welds: Vec<Arc<str>>,
     seat_mount: Option<SeatMount>,
+    // New links aren't in the last collider snapshot. Resolve their compact
+    // receipt IDs against the committed view only if a rider needs a mount.
+    pending_links: Vec<String>,
     class_is_part: HashMap<Box<str>, bool, foldhash::fast::RandomState>,
     stamp: u32,
     /// The last build's surface and unanchored counts, to size this one.
@@ -1774,6 +1777,24 @@ struct SeatMount {
 }
 
 impl ColliderMemo {
+    fn receive_links(
+        pending: &mut Vec<String>,
+        welds: &mut HashMap<Arc<str>, WeldMemo, foldhash::fast::RandomState>,
+        stamp: u32,
+        view: &WorldView,
+        parents: &HashMap<String, String>,
+    ) {
+        for id in pending.drain(..) {
+            let Some(node) = view.read_only_node(&id) else { continue };
+            if !mount_link(node.class_name()) { continue; }
+            welds.insert(node.shared_id(), WeldMemo {
+                record: node.record_mark(),
+                offset: weld_offset(view, parents, &node),
+                stamp,
+            });
+        }
+    }
+
     fn seat_base(
         welds: &mut HashMap<Arc<str>, WeldMemo, foldhash::fast::RandomState>,
         mount_cache: &mut Option<SeatMount>,
@@ -1813,7 +1834,7 @@ impl ColliderMemo {
             }
         }
         if reroute {
-            // Discover the chain once per collider build, never through
+            // Discover the chain once per topology change, never through
             // the occupant's own SeatWeld.
             let mut edges: HashMap<&str, Vec<(&str, &Arc<str>)>> = HashMap::new();
             for (id, entry) in welds.iter_mut() {
@@ -1978,6 +1999,11 @@ fn weld_frame(value: serde_json::Value) -> Option<([f64; 3], [f64; 9])> {
 
 fn socket_link(class: &str) -> bool {
     matches!(class, "RigidConstraint" | "AnimationConstraint")
+}
+
+fn mount_link(class: &str) -> bool {
+    matches!(class, "WeldConstraint" | "Weld" | "ManualWeld" | "Snap"
+        | "Glue" | "ManualGlue" | "Motor" | "Motor6D") || socket_link(class)
 }
 
 fn socket_endpoint(
@@ -2214,6 +2240,7 @@ fn received_surfaces_memo(
     let mut terrain_owner = None;
     memo.stamp = memo.stamp.wrapping_add(1);
     memo.seat_mount = None;
+    memo.pending_links.clear();
     let stamp = memo.stamp;
     let parts = &mut memo.parts;
     let memo_welds = &mut memo.welds;
@@ -2235,8 +2262,7 @@ fn received_surfaces_memo(
             }
             return;
         }
-        if matches!(node.class_name(), "WeldConstraint" | "Weld" | "ManualWeld" | "Snap"
-            | "Glue" | "ManualGlue" | "Motor" | "Motor6D") || socket_link(node.class_name()) {
+        if mount_link(node.class_name()) {
             if workspace.is_some_and(|ws| !is_descendant_memo(view, node.id(), ws, &mut in_workspace_known)) {
                 return;
             }
@@ -2899,6 +2925,36 @@ impl LocalPrediction {
         self.character_children.observe(record.world_sequence, record.world_delta.lifecycle_actions());
         if let Some(actions) = record.world_delta.lifecycle_actions() {
             for action in actions {
+                let memo = &mut self.collider_memo;
+                if memo.stamp != 0 {
+                    match action["kind"].as_str() {
+                        Some("create") if action["node"]["class_name"].as_str().is_some_and(mount_link) => {
+                            if let Some(id) = action["node"]["id"].as_str() {
+                                if memo.pending_links.len() < 4096 {
+                                    memo.pending_links.push(id.to_owned());
+                                } else {
+                                    self.cached_colliders = None;
+                                }
+                                memo.seat_mount = None;
+                            }
+                        }
+                        Some("remove") => {
+                            if action["id"].as_str().is_some_and(|id| memo.welds.remove(id).is_some()) {
+                                memo.seat_mount = None;
+                            }
+                        }
+                        Some("set") if memo.seat_mount.is_some() => {
+                            let fields = &action["fields"];
+                            if ["Enabled", "Part0", "Part1", "Part0Internal", "Part1Internal",
+                                "Attachment0", "Attachment1", "IsKinematic"].iter().any(|key| fields.get(*key).is_some())
+                                && action["id"].as_str().is_some_and(|id| memo.welds.contains_key(id))
+                            {
+                                memo.seat_mount = None;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
                 if action["kind"] == "set" && (action["fields"].get("Part0").is_some()
                     || action["fields"].get("Part1").is_some()) {
                     if let Some(id) = action["id"].as_str() {
@@ -3553,8 +3609,12 @@ impl LocalPrediction {
             .chain(self.seat_weld.as_deref())
             .chain(self.collider_memo.seat_welds.iter().rev().map(AsRef::as_ref));
         let mut pose = seat_pose(view, welds, root_key, self.released_seat_weld.as_deref(),
-            class_parents, &mut self.seat_rig, |seat| ColliderMemo::seat_base(
-                &mut self.collider_memo.welds, &mut self.collider_memo.seat_mount, view, class_parents, seat));
+            class_parents, &mut self.seat_rig, |seat| {
+                ColliderMemo::receive_links(&mut self.collider_memo.pending_links,
+                    &mut self.collider_memo.welds, self.collider_memo.stamp, view, class_parents);
+                ColliderMemo::seat_base(&mut self.collider_memo.welds, &mut self.collider_memo.seat_mount,
+                    view, class_parents, seat)
+            });
         for control in controls {
             match control["kind"].as_str() {
                 Some("Gravity") => {
@@ -6804,6 +6864,44 @@ mod tests {
         ]})).unwrap();
         let moved = p.advance(&world.view(), &parents, "1:2", 42, 7, true, &[], 1.02).unwrap().unwrap();
         assert_eq!(moved.position, [25.,3.,10.]);
+        assert_eq!(p.collider_builds, 1);
+    }
+
+    #[test]
+    fn seated_prediction_receives_late_and_initially_disabled_mounts() {
+        use serde_json::json;
+        let mut world = head_primary_world(7, true);
+        world.apply_delta(&json!({"version":1,"delta":true,"sequence":7,"actions":[
+            {"kind":"set","sequence":6,"id":"1:30","fields":{"Anchored":false}},
+            {"kind":"create","sequence":7,"node":{"id":"1:40","class_name":"Part","parent":"1:4",
+                "properties":{"Anchored":true,"CFrame":{"position":[20,1,10],"rotation_id":2}}}}
+        ]})).unwrap();
+        let mut p = LocalPrediction::default();
+        let parents = test_parents();
+        let advance = |p: &mut LocalPrediction, view: &WorldView, t| {
+            p.advance(view, &parents, "1:2", 42, 7, true, &[], t).unwrap().unwrap().position
+        };
+        assert_eq!(advance(&mut p, &world.view(), 1.), [10.,3.,10.]);
+        for (seq, action, x) in [
+            (8,json!({"kind":"create","sequence":8,"node":{"id":"1:41","class_name":"WeldConstraint","parent":"1:40",
+                "properties":{"Part0Internal":{"$ref":"1:40"},"Part1Internal":{"$ref":"1:30"},
+                    "CFrame0":{"position":[2,0,0],"rotation_id":2},"Enabled":false}}}),10.),
+            (9,json!({"kind":"set","sequence":9,"id":"1:41","fields":{"Enabled":true}}),22.),
+            (10,json!({"kind":"remove","sequence":10,"id":"1:41"}),10.),
+            (11,json!({"kind":"create","sequence":11,"node":{"id":"1:42","class_name":"Weld","parent":"1:40",
+                "properties":{"Part0":{"$ref":"1:40"},"Part1":{"$ref":"1:30"},
+                    "C0":{"position":[4,0,0],"rotation_id":2},"C1":{"position":[0,0,0],"rotation_id":2}}}}),24.),
+        ] {
+            let delta = json!({"version":1,"delta":true,"sequence":seq,"actions":[action]});
+            world.apply_delta(&delta).unwrap();
+            p.observe_replication(&SessionRecord {
+                packet_kind: 131, world_sequence: seq, world_delta: delta.into(),
+                events: vec![], pings: vec![], tags: vec![], regions: vec![],
+                metadata: vec![], property_changes: vec![],
+            });
+            assert_eq!(advance(&mut p, &world.view(), 1. + (seq - 7) as f64 * 0.001),
+                [x,3.,10.], "sequence {seq}");
+        }
         assert_eq!(p.collider_builds, 1);
     }
 
