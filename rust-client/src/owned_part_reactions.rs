@@ -269,6 +269,7 @@ fn solve(
                 m.gravity,
                 loads,
             )?;
+            scene.contacts(view, &m.id, &geometry, loads);
             *frame = dynamics::step_traced(
                 frame,
                 m.size,

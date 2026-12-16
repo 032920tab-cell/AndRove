@@ -654,6 +654,12 @@ fn attachment_pose(view: &WorldView, id: &str, part: &str) -> Option<crate::char
     None
 }
 
+enum Physical {
+    Mass(f64),
+    Surface([f64;6]),
+    Default,
+}
+
 pub(crate) enum Alignment {
     Position(crate::rust_host::frame_phases::local_physics::OwnedPosition),
     Orientation(crate::rust_host::frame_phases::local_physics::OwnedOrientation),
@@ -1192,7 +1198,7 @@ impl Scene {
             let drive = AngularDrive { target, inverse_moments, gain: 0., limits: [0.;3] };
             if let Some(old) = angular.replace(drive) { extra_angular.push(old); }
         }
-        Ok(Loads { acceleration, servo, extra_linear, local_linear, local_angular, angular,
+        Ok(Loads { contacts: Vec::new(), acceleration, servo, extra_linear, local_linear, local_angular, angular,
             extra_angular, inverse_moments, world_moments, velocity_drives, mass, orientations, positions })
     }
 
@@ -1256,15 +1262,15 @@ impl Scene {
         Ok(None)
     }
 
-    fn material_density(&self, view: &WorldView, service: &str, base: i64, variant: &str)
-        -> Result<f64, &'static str> {
+    fn material_properties(&self, view: &WorldView, service: &str, base: i64, variant: &str)
+        -> Result<[f64;6], &'static str> {
         use crate::rust_host::{override_default, override_field, geometry::part_mass_properties::canonical_physical};
         let missing = "body_velocity_mass_unavailable";
         let builtin = || crate::engine_physical_properties::PhysicalPropertiesValue::from_material(base)
-            .map(|p| f64::from(p.density)).ok_or(missing);
+            .map(|p| p.components().map(f64::from)).ok_or(missing);
         // Read live fields in receipt order. A named variant may inherit the
         // service override when its own custom properties are explicitly nil.
-        let lookup = |name: &str, allow_absent: bool| -> Result<Option<f64>, &'static str> {
+        let lookup = |name: &str, allow_absent: bool| -> Result<Option<[f64;6]>, &'static str> {
             if self.variants.len() > 4096 { return Err(missing); }
             for id in &self.variants {
                 if view.name(id) != Some(name) { continue; }
@@ -1279,7 +1285,7 @@ impl Scene {
                 let value = field(view,id,"CustomPhysicalProperties")
                     .or_else(|| received::constructor_known(view,id).then_some(Value::Null)).ok_or(missing)?;
                 if value.is_null() { return Ok(None); }
-                return Ok(Some(canonical_physical(&value).map_err(|_| missing)?[0]));
+                return Ok(Some(canonical_physical(&value).map_err(|_| missing)?));
             }
             if allow_absent { Ok(None) } else { Err(missing) }
         };
@@ -1300,7 +1306,7 @@ impl Scene {
         builtin()
     }
 
-    pub fn body_mass(&self, view: &WorldView,id: &str,size: [f64;3]) -> Result<f64,&'static str> {
+    fn physical(&self, view: &WorldView,id: &str, allow_mass: bool) -> Result<Physical,&'static str> {
         use crate::rust_host::geometry::part_mass_properties::canonical_physical;
         let missing = "body_velocity_mass_unavailable";
         let node = view.read_only_node(id).ok_or(missing)?;
@@ -1342,11 +1348,11 @@ impl Scene {
             }
         }
         let current = revision("CurrentPhysicalProperties");
-        if let Some(mass) = view.get_property(id,"Mass").filter(|v| !v.is_null()) {
+        if let Some(mass) = view.get_property(id,"Mass").filter(|v| allow_mass && !v.is_null()) {
             let report = revision("Mass");
             if report >= material.max(current) && ["Size","size","Shape","shape"]
                 .into_iter().all(|key| revision(key) <= report) {
-                return mass.as_f64().filter(|m| m.is_finite() && *m > 0.).ok_or(missing);
+                return mass.as_f64().filter(|m| m.is_finite() && *m > 0.).map(Physical::Mass).ok_or(missing);
             }
         }
         // Box volume changes do not invalidate the density report. Custom
@@ -1354,9 +1360,8 @@ impl Scene {
         let physical = custom
             .or_else(|| (current >= material).then(|| view.get_property(id,"CurrentPhysicalProperties"))
                 .flatten().filter(|v| !v.is_null()));
-        let mass = if let Some(value) = physical {
-            let density = canonical_physical(&value).map_err(|_| missing)?[0];
-            density * size.into_iter().product::<f64>()
+        if let Some(value) = physical {
+            canonical_physical(&value).map(Physical::Surface).map_err(|_| missing)
         } else if let Some(service) = self.material_service.as_deref() {
             if field(view,id,"CustomPhysicalProperties") != Some(Value::Null) { return Err(missing); }
             let base = enum_field(view,id,"Material",256).ok_or(missing)?;
@@ -1366,7 +1371,13 @@ impl Scene {
                 None if received::constructor_known(view,id) => "",
                 None => return Err(missing),
             };
-            self.material_density(view,service,base,name)? * size.into_iter().product::<f64>()
+            let properties = self.material_properties(view,service,base,name)?;
+            if !allow_mass && name.is_empty() && node.property("Material").is_none()
+                && Some(properties) == crate::engine_physical_properties::PhysicalPropertiesValue::from_material(256)
+                    .map(|p| p.components().map(f64::from)) {
+                return Ok(Physical::Default);
+            }
+            Ok(Physical::Surface(properties))
         } else {
             if !received::constructor_known(view, id)
                 || view.get_property(id, "Material").is_some()
@@ -1376,6 +1387,33 @@ impl Scene {
             {
                 return Err("body_velocity_mass_unavailable");
             }
+            Ok(Physical::Default)
+        }
+    }
+
+    pub fn contacts(&self, view: &WorldView, id: &str, surfaces: &[OrientedSurface], loads: &mut Loads) {
+        loads.contacts.clear();
+        if surfaces.is_empty() { return; }
+        let read = |part: &str| match self.physical(view,part,false) {
+            Ok(Physical::Surface(p)) => Some(p),
+            _ => None,
+        };
+        let body = read(id);
+        for surface in surfaces {
+            let other = read(&surface.node_id);
+            let pair = if body.is_none() && other.is_none() { (0.,0.) } else {
+                crate::rust_host::frame_phases::local_physics::owned_contact(body,other)
+            };
+            loads.contacts.push(pair);
+        }
+    }
+
+    pub fn body_mass(&self, view: &WorldView,id: &str,size: [f64;3]) -> Result<f64,&'static str> {
+        let missing = "body_velocity_mass_unavailable";
+        let mass = match self.physical(view,id,true)? {
+            Physical::Mass(m) => m,
+            Physical::Surface(p) => p[0] * size.into_iter().product::<f64>(),
+            Physical::Default => {
             let p = &constructors()["classes"]["Part"]["properties"];
             let mass = p["Mass"]["value"]
                 .as_f64()
@@ -1383,6 +1421,7 @@ impl Scene {
             let dimensions =
                 vec3_ref(&p["Size"]["value"]).ok_or("constructor_mass_unavailable")?;
             mass * size.into_iter().product::<f64>() / dimensions.into_iter().product::<f64>()
+            }
         };
         if mass.is_finite() && mass > 0. { Ok(mass) } else { Err(missing) }
     }

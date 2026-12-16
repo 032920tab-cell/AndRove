@@ -623,6 +623,30 @@ impl Flight {
     }
 }
 
+// Tangential impulse with a compensating normal component so friction
+// cannot change the separating speed already chosen by restitution.
+fn owned_drag(frame: &mut crate::owned_part_poses::PartFrame, moments: [f64;3],
+    arm: [f64;3], n: [f64;3], friction: f64, normal_impulse: f64) {
+    if friction <= 0. { return; }
+    let velocity = add3(frame.linear,cross3(frame.angular,arm));
+    let slide = sub3(velocity,scale3(n,dot3(velocity,n)));
+    let speed = len3(slide);
+    if speed <= 1e-10 { return; }
+    let tangent = scale3(slide,-1./speed);
+    let spin = |axis| {
+        let local = mul_mat_vec(&transpose_mat(&frame.rotation),cross3(arm,axis));
+        mul_mat_vec(&frame.rotation,std::array::from_fn(|i| local[i]/moments[i]))
+    };
+    let normal_arm = cross3(arm,n);
+    let coupling = dot3(normal_arm,spin(tangent))/(1.+dot3(normal_arm,spin(n)));
+    let axis = sub3(tangent,scale3(n,coupling));
+    let turn = spin(axis);
+    let limit = friction*normal_impulse/(1.+friction*coupling).max(1e-10);
+    let drag = (speed/(1.+dot3(cross3(arm,tangent),turn))).min(limit);
+    frame.linear = add3(frame.linear,scale3(axis,drag));
+    frame.angular = add3(frame.angular,scale3(turn,drag));
+}
+
 /// For a translating box the entire contact patch closes at the same
 /// speed. Choose the pressure point minimizing angular response: the
 /// center projection if supported, otherwise the closest edge in the
@@ -632,6 +656,8 @@ pub(crate) fn owned_box_impact(
     size: [f64; 3],
     fixed: rove_client_core::physics::OrientedBox,
     n: [f64; 3],
+    bounce: f64,
+    friction: f64,
 ) -> bool {
     let speed = -dot3(frame.linear, n);
     if speed <= 1e-9 { return false; }
@@ -647,6 +673,7 @@ pub(crate) fn owned_box_impact(
     let mut prev = [0.;3];
     let mut best = f64::INFINITY;
     let mut selected = [0.;3];
+    let mut arm = [0.;3];
     let mut edge = |a, b| {
         let start = torque(a);
         let delta = torque(sub3(b, a));
@@ -655,7 +682,11 @@ pub(crate) fn owned_box_impact(
         let u = if denom > 0. { (-dot3(start, slope) / denom).clamp(0.,1.) } else { 0. };
         let t = add3(start, scale3(delta, u));
         let cost = dot3(t, response(t));
-        if cost < best { best = cost; selected = t; }
+        if cost < best {
+            best = cost;
+            selected = t;
+            arm = add3(a,scale3(sub3(b,a),u));
+        }
     };
     poly::face_points(frame.position, n, &part, &obstacle, |p| {
         if first.is_some() { edge(prev, p); } else { first = Some(p); }
@@ -668,13 +699,15 @@ pub(crate) fn owned_box_impact(
         edge(prev, p);
     } else {
         let Some((face, _)) = round::member_contact(&part, &obstacle, frame.linear) else { return false };
-        selected = torque(sub3(face.point, frame.position));
+        arm = sub3(face.point, frame.position);
+        selected = torque(arm);
         best = dot3(selected, response(selected));
     }
     if best <= 1e-16 { return false; }
-    let impulse = speed / (1. + best);
+    let impulse = speed * (1. + bounce) / (1. + best);
     frame.linear = add3(frame.linear, scale3(n, impulse));
     frame.angular = scale3(mul_mat_vec(&frame.rotation, response(selected)), impulse);
+    owned_drag(frame,moments,arm,n,friction,impulse);
     true
 }
 
@@ -687,6 +720,7 @@ pub(crate) fn owned_box_flight(
     local_angular_accel: [f64; 3],
     dt: f64,
     surfaces: &[rove_client_core::physics::OrientedSurface],
+    contacts: &[(f64,f64)],
 ) -> Result<f64, &'static str> {
     let moments: [f64; 3] = std::array::from_fn(|i|
         (size[(i+1)%3].powi(2) + size[(i+2)%3].powi(2)) / 12.);
@@ -770,7 +804,7 @@ pub(crate) fn owned_box_flight(
         })?;
         if let Some((time, face)) = hit {
             elapsed = time;
-            contact = Some((face, fixed.part));
+            contact = Some((face, fixed.part, index));
         }
     }
     let (pose, spin) = body.sample(elapsed, &mut SpinCursor::default());
@@ -780,7 +814,7 @@ pub(crate) fn owned_box_flight(
     let spin = add3(spin, scale3(mul_mat_vec(&frame.rotation, local_angular_accel), elapsed - 0.5 * dt));
     frame.angular = spin;
     frame.linear = add3(frame.linear, scale3(acceleration, elapsed));
-    if let Some((face, fixed)) = contact {
+    if let Some((face, fixed, index)) = contact {
         let n = face.normal;
         let mut arm = sub3(face.point, frame.position);
         let closing = |r| dot3(add3(frame.linear, cross3(spin, r)), n);
@@ -794,9 +828,12 @@ pub(crate) fn owned_box_flight(
             let torque = cross3(arm, n);
             let local = mul_mat_vec(&transpose_mat(&frame.rotation), torque);
             let response = mul_mat_vec(&frame.rotation, std::array::from_fn(|i| local[i] / moments[i]));
-            let impulse = -approach / (1. + dot3(torque, response));
+            let (friction, elasticity) = contacts.get(index).copied().unwrap_or_default();
+            let bounce = super::contact_restitution(-approach, elasticity);
+            let impulse = -approach * (1. + bounce) / (1. + dot3(torque, response));
             frame.linear = add3(frame.linear, scale3(n, impulse));
             frame.angular = add3(frame.angular, scale3(response, impulse));
+            owned_drag(frame,moments,arm,n,friction,impulse);
         }
     }
     Ok(elapsed)

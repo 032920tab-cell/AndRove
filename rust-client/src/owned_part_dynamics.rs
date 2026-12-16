@@ -1,11 +1,13 @@
 //! Bounded isolated-box dynamics, ported from scripts/owned_part_dynamics.py.
-//! Inelastic static contacts, body loads and capped linear and angular drives.
+//! Static material contacts, body loads and capped linear and angular drives.
 use super::owned_part_poses::PartFrame;
 pub(crate) use crate::rust_host::frame_phases::local_physics::{AngularDrive, AngularTarget};
 use rove_client_core::physics::{sweep_aabb_oriented_records, OrientedBox, OrientedSurface};
 
 #[derive(Debug, Default)]
 pub(crate) struct Loads {
+    /// Friction and elasticity in the original sweep geometry order.
+    pub contacts: Vec<(f64,f64)>,
     pub positions: Vec<crate::rust_host::frame_phases::local_physics::OwnedPosition>,
     pub orientations: Vec<crate::rust_host::frame_phases::local_physics::OwnedOrientation>,
     pub velocity_drives: Vec<crate::rust_host::frame_phases::local_physics::OwnedLinear>,
@@ -477,7 +479,7 @@ pub(crate) fn step_traced(
                 }
             }
             let elapsed = crate::rust_host::frame_phases::local_physics::owned_box_flight(
-                &mut result, size, accel, angular, h, surfaces)?;
+                &mut result, size, accel, angular, h, surfaces, &loads.contacts)?;
             if elapsed > 0. { trace(&start, result.position, elapsed); }
             // Sustained edge contact can advance in short, positive
             // intervals. Bound total work separately from zero-time hits.
@@ -653,16 +655,24 @@ pub(crate) fn step_traced(
                 (0..originals.len()).filter(|i| !resting.contains(i)).nth(hit.surface_index)
                     .ok_or("invalid_collision_geometry")?
             };
+            let (friction,elasticity) = loads.contacts.get(original_index).copied().unwrap_or_default();
+            let speed = (-dot(velocity,n)).max(0.);
+            let bounce = crate::rust_host::frame_phases::local_physics::contact_restitution(speed,elasticity);
             if crate::rust_host::frame_phases::local_physics::owned_box_impact(
-                &mut result, size, originals[original_index].bounds, n,
+                &mut result, size, originals[original_index].bounds, n, bounce, friction,
             ) {
                 let remaining = total + (left - elapsed);
                 if remaining <= 1e-12 { break; }
                 return step_traced(&result, size, remaining, gravity, loads, originals, trace);
             }
             result.linear = outward(velocity, &[n]);
+            let tangent = dot(result.linear,result.linear).sqrt();
+            let drag = if tangent > 0. { (friction*speed*(1.+bounce)/tangent).min(1.) } else { 0. };
+            for k in 0..3 {
+                result.linear[k] = result.linear[k]*(1.-drag) + n[k]*speed*bounce;
+            }
             let fresh = !normals.iter().any(|old| dot(*old, n) > 1. - 1e-8);
-            if fresh {
+            if fresh && bounce == 0. {
                 normals.push(n);
             }
             left -= elapsed;
@@ -898,6 +908,16 @@ mod tests {
             assert!((result.linear[0] - 7.5).abs() < 1e-6, "{result:?}");
             let later = hit(sign*1.5, 0.05);
             assert!(later.rotation[3]*sign > 0.18, "{later:?}");
+            let post = OrientedSurface {
+                node_id: "post".into(),
+                bounds: OrientedBox::new([2.,sign*1.5,0.], [0.5,0.5,1.], frame.rotation).unwrap(),
+            };
+            let loads = Loads { contacts:vec![(0.5,0.4)], ..Default::default() };
+            let out = step_traced(&frame,[2.,4.,2.],0.025+1e-9,0.,&loads,&[post],&mut |_,_,_| {}).unwrap();
+            // At the pressure point r=(1, +/-1, 0), restitution fixes
+            // normal speed while friction suppresses tangential slip.
+            assert!((out.linear[0]-sign*out.angular[2]+8.).abs()<1e-6,"{out:?}");
+            assert!((out.linear[1]+out.angular[2]).abs()<1e-6,"{out:?}");
         }
     }
 

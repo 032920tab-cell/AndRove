@@ -144,7 +144,7 @@ const BOUNCE_VELOCITY_THRESHOLD: f64 = 1.0;
 // Classify contacts by the predicted separating speed. A tangential
 // velocity can switch the cast algorithm but must not change this cutoff.
 #[inline]
-fn contact_restitution(approach: f64, elasticity: f64) -> f64 {
+pub(crate) fn contact_restitution(approach: f64, elasticity: f64) -> f64 {
     if approach * elasticity > BOUNCE_VELOCITY_THRESHOLD { elasticity } else { 0. }
 }
 const IDENTITY_ROT: [f64; 9] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
@@ -6708,6 +6708,13 @@ fn read_surface_props(ctx: &world::WorldRef, id: &str) -> SurfaceProps {
         return SurfaceProps { density, friction, elasticity, friction_weight, elasticity_weight, customized: true };
     }
     SurfaceProps::default()
+}
+
+pub(crate) fn owned_contact(a: Option<[f64;6]>, b: Option<[f64;6]>) -> (f64,f64) {
+    let surface = |[density, friction, elasticity, friction_weight, elasticity_weight, _]: [f64;6]| SurfaceProps {
+        density, friction, elasticity, friction_weight, elasticity_weight, customized: true,
+    };
+    combine_surface_props(a.map(surface).unwrap_or_default(), b.map(surface).unwrap_or_default())
 }
 
 #[inline]

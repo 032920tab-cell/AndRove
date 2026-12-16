@@ -635,7 +635,7 @@ impl Simulation {
                     let filter = self.scene.touch_filter(view,&root,&id);
                     return Ok((solved.frame,size,root,solved.loads,filter));
                 }
-                let loads = self.scene.loads(view, &id, size)?;
+                let mut loads = self.scene.loads(view, &id, size)?;
                 let geometry = self.scene.motion_geometry(
                     view,
                     &id,
@@ -647,6 +647,7 @@ impl Simulation {
                     gravity,
                     &loads,
                 )?;
+                self.scene.contacts(view,&id,&geometry,&mut loads);
                 let filter = self.scene.touch_filter(view, &root, &id);
                 let trace = filter.is_some() && !self.scene.listeners.is_empty();
                 let frame = dynamics::step_traced(&body.frame, size, dt, gravity, &loads, &geometry,
@@ -1003,6 +1004,31 @@ mod scene_cache_tests {
             assert!(!owner.simulation.bodies.contains_key(b));
             assert_eq!(owner.simulation.bodies[a].frame.position,before.position);
             assert_eq!(owner.simulation.bodies[a].frame.linear,before.linear);
+        }
+    }
+
+    #[test]
+    fn owned_material_impact_weights_bounce_and_friction() {
+        use rove_client_core::physics::{OrientedBox,OrientedSurface,IDENTITY_ROTATION};
+        let store = created(json!([
+            {"id":"box","class_name":"Part","properties":{"CustomPhysicalProperties":{"$physical_properties":[1,0,0,1,1]}}},
+            {"id":"floor","class_name":"Part","properties":{"CustomPhysicalProperties":{"$physical_properties":[1,0.5,1,1,3]}}}
+        ]));
+        let view = store.view();
+        let scene = Scene::build(&view,&HashMap::new());
+        let surfaces = [OrientedSurface { node_id:"floor".into(),
+            bounds:OrientedBox::new([0.,-1.,0.],[20.,1.,20.],IDENTITY_ROTATION).unwrap() }];
+        let mut loads = dynamics::Loads::default();
+        scene.contacts(&view,"box",&surfaces,&mut loads);
+        assert_eq!(loads.contacts,vec![(0.25,0.75)]);
+        for (speed,slide,yaw) in [(8.,5.,0.),(8.,0.,2.),(1.,0.,0.)] {
+            let frame = PartFrame { id:1, position:[0.,1.+speed/480.,0.],rotation:IDENTITY_ROTATION,
+                linear:[slide,-speed,0.],angular:[0.,yaw,0.] };
+            let out = dynamics::step_traced(&frame,[2.;3],1./240.,0.,&loads,&surfaces,&mut |_,_,_| {}).unwrap();
+            let rebound = if speed == 1. { 0. } else { 6. };
+            assert!((out.linear[1]-rebound).abs()<1e-5,"{out:?}");
+            assert!((out.position[1]-1.-rebound/480.).abs()<1e-5,"{out:?}");
+            if slide > 0. { assert!((out.linear[0]-1.5).abs()<1e-6,"{out:?}"); }
         }
     }
 
