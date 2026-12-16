@@ -555,14 +555,12 @@ impl Motion {
                 p[2] = start[2] + (drift[1] + along * z - across * x) * carry_dt;
                 v[0] = drift[0] + cos * x + sin * z;
                 v[2] = drift[1] + cos * z - sin * x;
-                // Opposing translation and spin can cancel at the initial
-                // point but exceed the movement sweep budget later in the arc.
-                if drift != [0.; 2] {
-                    for axis in [0, 2] {
-                        let limit = speed_limit * dt;
-                        p[axis] = p[axis].clamp(self.position[axis] - limit, self.position[axis] + limit);
-                        v[axis] = v[axis].clamp(-speed_limit, speed_limit);
-                    }
+                // Even a fixed center can rotate diagonal motion onto one
+                // axis. Keep both the arc endpoint and tangent in budget.
+                let limit = speed_limit * dt;
+                for axis in [0, 2] {
+                    p[axis] = p[axis].clamp(self.position[axis] - limit, self.position[axis] + limit);
+                    v[axis] = v[axis].clamp(-speed_limit, speed_limit);
                 }
             }
             (p,v)
@@ -1059,6 +1057,24 @@ mod tests {
             states.extend(m.take_transitions());
         }
         states
+    }
+
+    #[test]
+    fn rotating_diagonal_transport_respects_axis_limits_even_without_drift() {
+        let world = floor_world(vec![]);
+        let limit = TERMINAL_SPEED * 4.;
+        for sign in [-1., 1.] {
+            for drift in [[0.; 2], [0.001, 0.]] {
+                let mut m = Motion::new([0., 3., 0.], [0.; 3], true);
+                let spin = sign * std::f64::consts::FRAC_PI_4 / DT;
+                m.step_with_contacts(&world, &r15(), &params(), &input([0.; 3]), DT,
+                    &mut vec![], false, false, |_| ([limit, 0., limit], spin, drift), |_, _| {});
+                let axis = if sign > 0. { 0 } else { 2 };
+                assert_eq!(m.velocity[axis], limit);
+                assert_eq!(m.position[axis], limit * DT);
+                assert!(m.velocity[2 - axis].abs() < 0.01);
+            }
+        }
     }
 
     #[test]
