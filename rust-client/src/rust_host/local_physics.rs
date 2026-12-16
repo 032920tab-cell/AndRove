@@ -1645,6 +1645,7 @@ pub(crate) fn step_auto(lua: &Lua, ctx: &world::WorldRef, elapsed: f64) -> mlua:
         elapsed.min(MAX_AUTO_DT),
     );
 
+    let mut preview_ended = Vec::new();
     let should_run = {
         let mut st = state_rc.borrow_mut();
         // Movement queues and the mutation journal can still mention objects
@@ -1669,7 +1670,14 @@ pub(crate) fn step_auto(lua: &Lua, ctx: &world::WorldRef, elapsed: f64) -> mlua:
                     pairs.retain(|(a, b)| w.nodes.is_live(a) && w.nodes.is_live(b));
                 } else {
                     let member = |id: &str| in_world_root(&w, id, root);
-                    pairs.retain(|(a, b)| member(a) && member(b));
+                    pairs.retain(|pair| {
+                        let (a, b) = pair;
+                        if member(a) && member(b) { return true; }
+                        if signals::may_observe_touches(lua) && w.nodes.is_live(a) && w.nodes.is_live(b) {
+                            preview_ended.push(pair.clone());
+                        }
+                        false
+                    });
                     sample.controller_contacts.retain(|c| member(&c.root) && member(&c.surface));
                 }
                 !pairs.is_empty()
@@ -1699,6 +1707,11 @@ pub(crate) fn step_auto(lua: &Lua, ctx: &world::WorldRef, elapsed: f64) -> mlua:
     };
     // Release shared scene/graph handles before updating either cache.
     drop(pins);
+    // Publish after removing the pairs and releasing both borrows. A
+    // callback can query or step the old preview without a second end.
+    for (a, b) in preview_ended {
+        fire_pair_touch(lua, ctx, &a, &b, "TouchEnded")?;
+    }
     if !should_run {
         state_rc.borrow_mut().workspace_time += elapsed.min(MAX_AUTO_DT);
         return controller::publish(lua, ctx, &workspace_id, false);
@@ -12080,6 +12093,44 @@ mod tests {
         "#).exec().unwrap();
         poll();
         lua.load("assert(#calls==2)").exec().unwrap();
+    }
+
+    #[test]
+    fn crossing_world_boundaries_ends_each_live_contact_once() {
+        for from_preview in [false, true] {
+            let (lua, ctx, sched) = setup_world(Vec::new());
+            lua.globals().set("fromPreview", from_preview).unwrap();
+            lua.load(r#"
+                local preview = Instance.new("WorldModel", workspace)
+                origin = if fromPreview then preview else workspace
+                destination = if fromPreview then workspace else preview
+                sensor = Instance.new("Part", origin)
+                sensor.Anchored = true
+                sensor.CanCollide = false
+                sensor.Size = Vector3.one * 4
+                sensor.Position = Vector3.yAxis * 30
+                folder = Instance.new("Folder", origin)
+                probe = Instance.new("Part", folder)
+                probe.Position = sensor.Position
+                left, right = 0, 0
+                sensor.TouchEnded:Connect(function(other)
+                    if other == probe then left += 1 end
+                end)
+                probe.TouchEnded:Connect(function(other)
+                    if other == sensor then right += 1 end
+                end)
+                origin:StepPhysics(.01)
+                assert(#sensor:GetTouchingParts() == 1)
+                folder.Parent = destination
+            "#).exec().unwrap();
+            pump_frames(&lua, &ctx, &sched, 2, 0.01);
+            lua.load("origin:StepPhysics(.01)").exec().unwrap();
+            pump_frames(&lua, &ctx, &sched, 2, 0.01);
+            lua.load(r#"
+                assert(left == 1 and right == 1, origin.Name..": "..left.."/"..right)
+                assert(#sensor:GetTouchingParts() == 0 and #probe:GetTouchingParts() == 0)
+            "#).exec().unwrap();
+        }
     }
 
     #[test]
