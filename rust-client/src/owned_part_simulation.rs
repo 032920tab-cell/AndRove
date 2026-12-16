@@ -1732,6 +1732,43 @@ mod scene_cache_tests {
     }
 
     #[test]
+    fn owned_moving_pairs_rotating_edge_hits_while_centers_retreat() {
+        let parents = HashMap::from([("Part".into(),"BasePart".into())]);
+        for shape in [1,2] {
+            let mut nodes = vec![json!({"id":"ws","class_name":"Workspace","received_creation_complete":true,
+                "properties":{"Gravity":0.}})];
+            let parts = [("1:1",-1.),("1:2",1.)];
+            for (id,_) in parts {
+                nodes.push(json!({"id":id,"class_name":"Part","parent":"ws","received_creation_complete":true,
+                    "properties":{"Mass":1.,"Shape":shape,"Size":{"$vector3":[2,2,2]},"NetworkOwnerV3":9,
+                        "CanCollide":true,"CustomPhysicalProperties":{"$physical_properties":[1,0,1,1,1]}}}));
+            }
+            let store = created(json!(nodes));
+            let view = store.view();
+            let mut owner = OwnedPartPoses::default();
+            for (id,x) in parts {
+                owner.observe(&[json!({"kind":"OwnedPartCFrame","instance_id":id,"received_sequence":3,
+                    "created_sequence":view.read_only_node(id).unwrap().created_sequence(),"received_owner":9,
+                    "cframe":{"$cframe":{"position":[x,0,0],"rotation":[1,0,0,0,1,0,0,0,1]}}})]);
+            }
+            owner.advance(&view,&parents,9,true,0.);
+            let left = &mut owner.simulation.bodies.get_mut("1:1").unwrap().frame;
+            left.linear[0] = -2.;
+            left.angular[2] = 10.;
+            let step = owner.advance(&view,&parents,9,true,1./240.);
+            assert_eq!(step.parts.len(),2,"{:?}",owner.simulation.skipped);
+            let inv = if shape==1 {1.5} else {12./7.};
+            // The bottom edge closes at 8 studs/s. Both bodies have unit
+            // mass, unit lever arm and identical transverse inertia.
+            let impulse = 16./(2.+2.*inv);
+            for (p,(v,w)) in step.parts.iter().zip([(-2.-impulse,10.-inv*impulse),(impulse,inv*impulse)]) {
+                assert!((p.linear[0]-v).abs()<1e-5 && (p.angular[2]-w).abs()<1e-5
+                    && p.angular[1].abs()<1e-6,"{shape} {p:?}");
+            }
+        }
+    }
+
+    #[test]
     fn owned_moving_pairs_symmetric_impacts_preserve_center() {
         for e in [0.5,0.,1.] {
             let parts = moving_ball_line(e,960.,-960.);

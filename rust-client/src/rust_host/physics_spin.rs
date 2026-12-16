@@ -524,7 +524,7 @@ pub(crate) fn owned_pair_hit(a: PairSweep<'_>, b: PairSweep<'_>)
             let mut q = owned_flight(&pb.0,pb.1,b.1,pb.2,b.2);
             p.offset = start-ta;
             q.offset = start-tb;
-            if let Ok(Some((time,face))) = cast(p,q,dt,false) {
+            if let Ok(Some((time,face))) = cast_contact(p,q,dt,true,true) {
                 return Some((start+time,face.point,face.normal));
             }
         }
@@ -1236,6 +1236,11 @@ pub(crate) fn owned_box_flight(
 }
 
 fn cast(a: Flight, b: Flight, limit: f64, check_edges: bool) -> Result<Option<(f64, summaries::Face)>, ()> {
+    cast_contact(a,b,limit,check_edges,false)
+}
+
+fn cast_contact(a: Flight, b: Flight, limit: f64, check_edges: bool, resolve_edge: bool)
+    -> Result<Option<(f64, summaries::Face)>, ()> {
     let bound = a.speed_bound() + b.speed_bound() + len3(sub3(a.linear, b.linear));
     if bound < 1e-10 {
         return Ok(None);
@@ -1260,10 +1265,25 @@ fn cast(a: Flight, b: Flight, limit: f64, check_edges: bool) -> Result<Option<(f
                     if check_edges && (face.area > 0. || face.length > 1e-7)
                         && len3(cross3(sub3(wa, wb), face.normal)) > 1e-8
                     {
-                        let mut closing = false;
+                        // A single-point pair impulse must act at the closing
+                        // edge, not the separating centroid. Average tied
+                        // vertices so a flat edge doesn't inject extra twist.
+                        let mut best = 1e-8;
+                        let mut sum = [0.;3];
+                        let mut count = 0;
                         let mut check = |point| {
                             let slip = sub3(a.velocity(time, point, wa), b.velocity(time, point, wb));
-                            closing |= dot3(slip, face.normal) < -1e-8;
+                            let speed = -dot3(slip,face.normal);
+                            if speed<=1e-8 { return; }
+                            if speed>best+1e-10 {
+                                sum = [0.;3];
+                                count = 0;
+                            }
+                            if speed>=best-1e-10 {
+                                best = speed.max(best);
+                                sum = add3(sum,point);
+                                count += 1;
+                            }
                         };
                         if p.shape != 2 && q.shape != 2 {
                             poly::face_points(a.pivot(time), face.normal, &p, &q,
@@ -1271,7 +1291,10 @@ fn cast(a: Flight, b: Flight, limit: f64, check_edges: bool) -> Result<Option<(f
                         } else {
                             drum::boundary(&p, &q, face, sub3(wa, wb), check);
                         }
-                        if closing { return Ok(Some((time, face))); }
+                        if count>0 {
+                            let point = if resolve_edge { scale3(sum,1./count as f64) } else { face.point };
+                            return Ok(Some((time,summaries::Face { point,..face })));
+                        }
                     }
                     // A rebounding tip can be moving away while the opposite
                     // tip swings into the same wall later in this interval.

@@ -706,6 +706,11 @@ pub(crate) fn step_traced(
             let end = std::array::from_fn(|i| result.linear[i] + accel[i] * left);
             let delta = std::array::from_fn(|i| (result.linear[i] + end[i]) * 0.5 * left);
             if dot(delta, delta) <= 1e-28 {
+                // A stationary box still occupies its interval in the
+                // synchronized path swept by another moving body.
+                if !loads.peers.is_empty() {
+                    trace(&result, std::array::from_fn(|i| result.position[i]+delta[i]), left);
+                }
                 for i in 0..3 {
                     result.position[i] += delta[i];
                 }
