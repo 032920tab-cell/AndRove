@@ -327,7 +327,7 @@ fn solve(
     mut dt: f64,
     failed: &mut usize,
 ) -> Result<(), &'static str> {
-    let mut old = vec![[0.; 3]; rows.len()];
+    let mut drives = Vec::new();
     let mut changes = vec![[[0.; 3]; 2]; members.len()];
     let mut degree = vec![[0usize; 2]; members.len()];
     let mut pairs = Vec::new();
@@ -338,17 +338,21 @@ fn solve(
             pairs.push((i,j,contact));
             continue;
         }
+        let reacts = row.reacts;
+        let row = row.drive.as_deref().expect("drive edge");
+        drives.push((row,i,j,reacts));
         let axis = usize::from(
             row.angular.is_some()
                 || matches!(row.alignment, Some(scene::Alignment::Orientation(_))),
         );
         degree[i][axis] += 1;
-        degree[j][axis] += usize::from(row.reacts);
+        degree[j][axis] += usize::from(reacts);
         if matches!(&row.alignment,Some(scene::Alignment::Position(d)) if !d.centered) {
             degree[i][1] += 1;
-            degree[j][1] += usize::from(row.reacts);
+            degree[j][1] += usize::from(reacts);
         }
     }
+    let mut old = vec![[0.; 3]; drives.len()];
     separate(members,&pairs,dt);
     let mut predicted = Vec::with_capacity(members.len());
     let mut hits = Vec::new();
@@ -359,16 +363,16 @@ fn solve(
         let h = dt.min(1. / 240.);
         old.fill([0.; 3]);
         for _ in 0..96 {
+            if drives.is_empty() { break; }
             let mut largest = 0_f64;
             changes.fill([[0.; 3]; 2]);
-            for ((row, &(i, j)), previous) in rows.iter().zip(links).zip(&mut old) {
-                if row.contact.is_some() { continue; }
+            for (&(row,i,j,reacts), previous) in drives.iter().zip(&mut old) {
                 *failed = i;
                 let (a, b) = (&members[i], &members[j]);
                 let (p, q) = (&a.solved.frame, &b.solved.frame);
                 // A one-way drive follows the live reference pose and velocity,
                 // but the reference contributes no compliance or recoil to this row.
-                let (mass_b, inv_b) = if row.reacts {
+                let (mass_b, inv_b) = if reacts {
                     (b.mass, b.inverse)
                 } else {
                     (f64::INFINITY, [0.; 3])

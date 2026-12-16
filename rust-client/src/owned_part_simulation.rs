@@ -1799,6 +1799,31 @@ mod scene_cache_tests {
     }
 
     #[test]
+    fn owned_moving_pairs_dense_contact_setup() {
+        let parents = HashMap::from([("Part".into(),"BasePart".into())]);
+        let mut nodes = vec![json!({"id":"ws","class_name":"Workspace","received_creation_complete":true,
+            "properties":{"Gravity":120.}})];
+        for i in 1..=64 {
+            nodes.push(json!({"id":format!("1:{i}"),"class_name":"Part","parent":"ws",
+                "received_creation_complete":true,"properties":{"CanCollide":true,"Shape":1,
+                    "Size":{"$vector3":[2,2,2]},"CustomPhysicalProperties":{"$physical_properties":[1,0.4,0.3,1,1]}}}));
+        }
+        let store = created(json!(nodes));
+        let view = store.view();
+        let scene = Scene::build(&view,&parents);
+        let mut rows = Vec::new();
+        let start = std::time::Instant::now();
+        for _ in 0..8 {
+            rows.clear();
+            scene.moving_contacts(&view, |_| true,&mut rows);
+            assert_eq!(rows.len(),2016);
+            assert!(rows.iter().all(|r| r.contact.is_some_and(|(mu,e)|
+                (mu-0.4).abs()<1e-6 && (e-0.3).abs()<1e-6)));
+        }
+        eprintln!("pair setup {:?}/step, {} bytes per row",start.elapsed()/8,std::mem::size_of::<scene::Reaction>());
+    }
+
+    #[test]
     fn owned_moving_pairs_bad_mass_only_blocks_nearby_motion() {
         let parents = HashMap::from([("Part".into(),"BasePart".into())]);
         let mut nodes = vec![json!({"id":"ws","class_name":"Workspace","received_creation_complete":true,

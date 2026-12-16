@@ -685,11 +685,17 @@ pub(crate) enum Alignment {
 pub(crate) struct Reaction {
     pub contact: Option<(f64,f64)>,
     pub reacts: bool,
-    pub alignment: Option<Alignment>,
-    pub reference_axes: bool,
-    pub drive: Arc<str>,
     pub first: Arc<str>,
     pub second: Arc<str>,
+    pub drive: Option<Box<ReactionDrive>>,
+}
+
+// Collision pairs outnumber actual drives quadratically. Keep the large
+// alignment and velocity data only on the constraint edges that use it.
+pub(crate) struct ReactionDrive {
+    pub alignment: Option<Alignment>,
+    pub reference_axes: bool,
+    pub id: Arc<str>,
     pub linear: Option<crate::rust_host::frame_phases::local_physics::OwnedLinear>,
     pub angular: Option<([f64;3],f64)>,
 }
@@ -969,22 +975,26 @@ impl Scene {
         let mut parts: Vec<_> = self.colliders.iter().filter(|c| !c.anchored && c.group.is_some()
             && active(&c.id) && moving_shape(view,&c.id).is_some()).collect();
         parts.sort_unstable_by_key(|c| &c.id);
+        if parts.len()<2 { return; }
+        let properties: Vec<_> = parts.iter().map(|c| {
+            let surface = match self.physical(view,&c.id,false) {
+                Ok(Physical::Surface(p)) => Some(p),
+                _ => None,
+            };
+            (shared_node_id(view,&c.id),surface)
+        }).collect();
         for (i,a) in parts.iter().enumerate() {
             let Some(table) = self.groups.get(&a.workspace) else { continue };
             let allowed = table.allowed(a.group.unwrap());
-            for b in &parts[i+1..] {
+            let excluded = self.exclusions.get(a.id.as_str());
+            for (j,b) in parts.iter().enumerate().skip(i+1) {
                 if a.workspace!=b.workspace || allowed & (1 << b.group.unwrap()) == 0
-                    || self.exclusions.get(a.id.as_str()).is_some_and(|ids| ids.contains(b.id.as_str())) {
+                    || excluded.is_some_and(|ids| ids.contains(b.id.as_str())) {
                     continue;
                 }
-                let read = |id| match self.physical(view,id,false) {
-                    Ok(Physical::Surface(p)) => Some(p),
-                    _ => None,
-                };
-                let contact = crate::rust_host::frame_phases::local_physics::owned_contact(read(&a.id),read(&b.id));
-                rows.push(Reaction { contact:Some(contact), reacts:true, drive:Arc::from(""),
-                    first:shared_node_id(view,&a.id), second:shared_node_id(view,&b.id),
-                    linear:None, angular:None, alignment:None, reference_axes:false });
+                let contact = crate::rust_host::frame_phases::local_physics::owned_contact(properties[i].1,properties[j].1);
+                rows.push(Reaction { contact:Some(contact), reacts:true, drive:None,
+                    first:properties[i].0.clone(), second:properties[j].0.clone() });
             }
         }
     }
@@ -1010,8 +1020,7 @@ impl Scene {
                 || field(view,second,"Anchored") != Some(json!(false)) { continue; }
             let Some((offset,basis)) = attachment_pose(view,b,second) else { continue };
             if !super::physics_sender::validate_rotation(basis) { continue; }
-            let mut row = Reaction { contact:None, reacts, drive:drive.clone(), first:first.clone(),
-                second:shared_node_id(view,second), linear:None, angular:None, alignment:None, reference_axes:false };
+            let mut row = ReactionDrive { id:drive.clone(), linear:None, angular:None, alignment:None, reference_axes:false };
             if align {
                 let Some(reference) = view.get_property(drive,"Attachment0") else { continue };
                 let Some(a) = reference["$ref"].as_str() else { continue };
@@ -1032,7 +1041,8 @@ impl Scene {
                 if let Some(d) = &mut row.linear { d.follow_reference(); }
             }
             if row.alignment.is_some() || row.angular.is_some() || row.linear.is_some() {
-                rows.push(row);
+                rows.push(Reaction { contact:None, reacts, drive:Some(Box::new(row)),
+                    first:first.clone(), second:shared_node_id(view,second) });
             }
         }
         rows
@@ -1070,7 +1080,7 @@ impl Scene {
         let mut orientations = Vec::new();
         let mut positions = Vec::new();
         for force in forces {
-            if coupled.iter().any(|r| r.drive == *force) { continue; }
+            if coupled.iter().any(|r| r.drive.as_ref().is_some_and(|d| d.id == *force)) { continue; }
             match view.class_name(force) {
                 Some(class @ ("VectorForce" | "Torque" | "AngularVelocity" | "LinearVelocity" | "AlignOrientation" | "AlignPosition")) => {
                     let missing = "attachment_force_unavailable";
