@@ -507,12 +507,15 @@ const MAX_CELLS_PER_COLLIDER: i64 = 256;
 ///
 /// The grid is stored flat: the occupied cells sorted by (x, z), each with the
 /// start of its run in `cell_items` (collider indices, ascending in each cell).
-/// Cell keys cost 4 or 8 bytes, offsets 0 or 4 bytes and entries 4 bytes.
+/// Cell keys cost 2, 4 or 8 bytes, offsets 0 or 4 bytes and entries 4 bytes.
 #[derive(Debug, Default)]
 pub(crate) struct CollisionWorld {
     colliders: Vec<Collider>,
     cell_keys: Vec<(i32, i32)>,
     packed: Vec<u32>,
+    /// Optional per-X boundaries when cheaper than repeated full-grid searches.
+    columns: Vec<u32>,
+    rows: Vec<u16>,
     base: (i32, i32),
     /// Run boundaries, or just the end sentinel when every cell has one item.
     cell_starts: Vec<u32>,
@@ -569,17 +572,18 @@ impl CollisionWorld {
             // Pack relative cells above the collider ID. Numeric order is
             // exactly (x, z, id), with no truncation of world coordinates.
             world.base = (left as i32, back as i32);
-            world.build_sparse::<_, true>(total,
+            let width = (right - left + 1) as usize;
+            world.build_sparse::<_, true>(total, width,
                 |x, z, id| ((x - left) as u64) << 48 | ((z - back) as u64) << 32 | id as u64,
                 |entry| (((left + (entry >> 48) as i64) as i32,
                     (back + (entry >> 32) as u16 as i64) as i32), entry as u32));
         } else {
-            world.build_sparse::<_, false>(total, |x, z, id| ((x as i32, z as i32), id), |entry| entry);
+            world.build_sparse::<_, false>(total, 0, |x, z, id| ((x as i32, z as i32), id), |entry| entry);
         }
         world
     }
 
-    fn build_sparse<T: Ord + Copy, const PACKED: bool>(&mut self, total: usize,
+    fn build_sparse<T: Ord + Copy, const PACKED: bool>(&mut self, total: usize, width: usize,
         pack: impl Fn(i64, i64, u32) -> T, unpack: impl Fn(T) -> ((i32, i32), u32)) {
         let mut entries = Vec::with_capacity(total);
         let mut large = self.large.iter().copied().peekable();
@@ -595,12 +599,30 @@ impl CollisionWorld {
         // Stable order inside a cell is the collider order, as pushing did.
         entries.sort_unstable();
         self.cell_items.reserve_exact(total);
+        // Count distinct cells only when columns could pay for themselves.
+        // Write rows directly instead of holding two key formats at once.
+        let by_column = PACKED && width + 1 <= total / 32 && {
+            let cells = 1 + entries.windows(2).filter(|pair| unpack(pair[0]).0 != unpack(pair[1]).0).count();
+            if width + 1 <= cells / 32 {
+                self.columns.reserve_exact(width + 1);
+                self.rows.reserve_exact(cells);
+                true
+            } else {
+                false
+            }
+        };
         let mut last = None;
         for (k, entry) in entries.into_iter().enumerate() {
             let (cell, index) = unpack(entry);
             if last != Some(cell) {
                 last = Some(cell);
-                if PACKED {
+                if by_column {
+                    let x = (cell.0 - self.base.0) as usize;
+                    if self.columns.len() <= x {
+                        self.columns.resize(x + 1, self.rows.len() as u32);
+                    }
+                    self.rows.push((cell.1 - self.base.1) as u16);
+                } else if PACKED {
                     self.packed.push(((cell.0 - self.base.0) as u32) << 16 | (cell.1 - self.base.1) as u32);
                 } else {
                     self.cell_keys.push(cell);
@@ -616,6 +638,7 @@ impl CollisionWorld {
             self.cell_items.push(index);
         }
         self.cell_starts.push(total as u32);
+        if by_column { self.columns.push(self.rows.len() as u32); }
         self.packed.shrink_to_fit();
         self.cell_keys.shrink_to_fit();
         self.cell_starts.shrink_to_fit();
@@ -706,6 +729,18 @@ impl CollisionWorld {
         let low = (z0 - self.base.1).max(0);
         let high = (z1 - self.base.1).min(u16::MAX as i32);
         if dx as u32 > u16::MAX as u32 || low > high { return; }
+        if !self.columns.is_empty() {
+            let x = dx as usize;
+            if x + 1 >= self.columns.len() { return; }
+            let start = self.columns[x] as usize;
+            let end = self.columns[x + 1] as usize;
+            let first = start + self.rows[start..end].partition_point(|&z| z < low as u16);
+            for (i, &z) in self.rows[first..end].iter().enumerate() {
+                if z > high as u16 { break; }
+                visit(self.base.1 + z as i32, ids(first + i));
+            }
+            return;
+        }
         let prefix = (dx as u32) << 16;
         let first = self.packed.partition_point(|&key| key < (prefix | low as u32));
         for (i, &key) in self.packed[first..].iter().enumerate() {
@@ -755,7 +790,7 @@ impl CollisionWorld {
         let (z0c, z1c) = (clamp(z0), clamp(z1));
         // Keep the two column loops specialized. Only emit a part in
         // the first cell shared by its bounds and the query rectangle.
-        if self.packed.is_empty() {
+        if self.packed.is_empty() && self.columns.is_empty() {
             for x in x0..=x1 {
                 for (z, ids) in self.column(x as i32, z0c, z1c) {
                     for &i in ids {
@@ -1125,6 +1160,34 @@ mod tests {
                 .collect();
             assert_eq!(got, expected, "query {q}");
         }
+    }
+
+    #[test]
+    fn sparse_columns_skip_gaps_and_preserve_shared_rows_at_coordinate_limits() {
+        let part = |x: i32, z: i32| Collider::new(ShapeKind::Block,
+            [x as f64 * CELL + 8., 0., z as f64 * CELL + 8.], I, [2.; 3], false).unwrap();
+        let mut parts = Vec::new();
+        for x in [-2, 1] {
+            for z in -50..50 { parts.push(part(x, z)); }
+        }
+        parts.push(part(1, 65535 - 50));
+        parts.push(parts[200]);
+        let world = CollisionWorld::new(parts);
+        assert!(world.packed.is_empty());
+        assert_eq!(world.columns, [0, 100, 100, 100, 201]);
+        assert_eq!(world.rows.len(), 201);
+        let mut out = Vec::new();
+        for (i, c) in world.colliders.iter().take(200).enumerate() {
+            world.query(c.minimum, c.maximum, &mut out);
+            assert_eq!(out, [i as u32]);
+        }
+        let far = world.collider(200).center;
+        world.query(far, far, &mut out);
+        assert_eq!(out, [200, 201]);
+        world.query([-16., -1., -16.], [15., 1., 16.], &mut out);
+        assert!(out.is_empty());
+        world.query([-96., -1., -32.], [96., 1., 32.], &mut out);
+        assert_eq!(out, [48, 49, 50, 51, 148, 149, 150, 151]);
     }
 
     #[test]
