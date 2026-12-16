@@ -3850,6 +3850,7 @@ fn run_simulation(
                 && settings.enabled && !settings.stopped;
             let can_swim = walking && water.is_some() && read_humanoid_state_enabled(ctx, &hid, 4);
             let move_finished: Option<(u64, bool)>;
+            let jumped;
             {
                 let mut st = state_rc.borrow_mut();
                 st.local_owned_humanoids.insert(hid.clone());
@@ -3934,8 +3935,11 @@ fn run_simulation(
                     &settings,
                 );
                 humanoid_walk_vel = walk_vel;
+                jumped = jump_v.is_some();
                 if let Some(jv) = jump_v {
-                    adj_lin_vel[1] = jv;
+                    // Jump power is relative to the current supporting surface.
+                    // A climbing jump without a floor must not reuse an old lift.
+                    adj_lin_vel[1] = jv + if initially_grounded { ctrl.floor_velocity[1] } else { 0. };
                     ctrl.grounded = false;
                     was_grounded = false;
                 }
@@ -3997,10 +4001,8 @@ fn run_simulation(
                     "MoveToFinished",
                     MultiValue::from_vec(vec![Value::Boolean(reached)]),
                 )?;
-                if adj_lin_vel[1] > 0.0 {
-                    emit_humanoid_state_change(lua, ctx, &hid, 3)?;
-                }
-            } else if adj_lin_vel[1] > lin_vel[1] && adj_lin_vel[1] > 0.0 {
+            }
+            if jumped {
                 emit_humanoid_state_change(lua, ctx, &hid, 3)?;
             }
             humanoid_id = Some(hid);

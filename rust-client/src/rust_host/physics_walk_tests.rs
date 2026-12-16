@@ -2404,6 +2404,31 @@ fn rider_retains_floor_contacts_until_jump_or_support_removal() {
 }
 
 #[test]
+fn finishing_a_walk_on_a_rising_lift_does_not_trigger_jumping() {
+    run_after(r#"
+        local lift=block(0,20,0,20,2,20)
+        lift.Anchored=false
+        local drive=Instance.new("BodyVelocity",lift)
+        drive.MaxForce=v(1e8,1e8,1e8)
+        drive.P=1e8
+        drive.Velocity=v(0,6,0)
+        lift.AssemblyLinearVelocity=drive.Velocity
+        root.CFrame=CFrame.new(0,24,0)
+        root.AssemblyLinearVelocity=drive.Velocity
+        h:Move(Vector3.zero,false)
+        steps(6)
+        jumps=0
+        h.Jumping:Connect(function(active) if active then jumps+=1 end end)
+        h.MoveToFinished:Connect(function(ok) arrived=ok end)
+        h:MoveTo(root.Position)
+        steps(2)
+    "#,r#"
+        assert(arrived==true,tostring(arrived))
+        assert(jumps==0,tostring(jumps))
+    "#);
+}
+
+#[test]
 fn powered_lift_supports_riders_in_both_directions() {
     for speed in [6, -6] {
         run(&format!(r#"
@@ -2428,8 +2453,14 @@ fn powered_lift_supports_riders_in_both_directions() {
             end
             assert(math.abs(lift.Position.Y-20-({speed})*33/60)<.1,tostring(lift.Position))
             assert(math.abs(lift.Position.X-root.Position.X)<.15,tostring(root.Position))
+            h.UseJumpPower=true
+            h.JumpPower=50
             h.Jump=true
-            steps(5)
+            steps(1)
+            local relative=h:GetRelativeVelocityAtFloor()
+            assert(math.abs(relative.Y-(50-workspace.Gravity/60))<.05,tostring(relative))
+            assert(math.abs(root.AssemblyLinearVelocity.Y-relative.Y-({speed}))<.05)
+            steps(4)
             assert(root.Position.Y-lift.Position.Y>6,tostring(root.Position))
             assert(h.FloorMaterial==Enum.Material.Air)
         "#));
