@@ -164,6 +164,45 @@ fn child_methods_filter_direct_children_and_keep_removed_nodes_alive() {
 }
 
 #[test]
+fn sparse_facial_tracks_rebuild_shared_zero_weight_parents_per_frame() {
+    let (lua, ctx, scheduler) = setup();
+    let mut clip = fixture();
+    for (i, frame) in clip["keyframes"].as_array_mut().unwrap().iter_mut().enumerate() {
+        frame["poses"] = if i == 0 {
+            json!([{"path":["Root"],"position":[2,0,0],"rotation":[1,0,0,0,1,0,0,0,1],"weight":0.5}])
+        } else { json!([]) };
+        frame["number_poses"] = json!([
+            {"path":["Root","Head","FaceControls","JawDrop"],"value":0.25},
+            {"path":["Root","Head","FaceControls","LeftEyeClosed"],"value":0.75}
+        ]);
+    }
+    start(&lua, &scheduler, r#"
+        local provider=game:GetService("AnimationClipProvider")
+        local function check(sequence)
+            local frames=sequence:GetKeyframes()
+            assert(#frames==2)
+            for i,frame in frames do
+                assert(#frame:GetPoses()==1 and #frame.Root:GetSubPoses()==1)
+                assert(frame.Root.Weight==(if i==1 then .5 else 0))
+                assert(frame.Root.CFrame.X==(if i==1 then 2 else 0))
+                local head=frame.Root.Head
+                assert(head.Weight==0 and #head:GetChildren()==1)
+                local face=head.FaceControls
+                assert(face:IsA("Folder") and #face:GetChildren()==2)
+                assert(face.JawDrop.Value==.25 and face.LeftEyeClosed.Value==.75)
+            end
+        end
+        local seq=provider:GetAnimationClipAsync("asset")
+        check(seq)
+        check(provider:GetAnimationClipAsync(provider:RegisterActiveAnimationClip(seq)))
+        completed=true
+    "#);
+    complete(&lua, clip);
+    finish(&lua, &ctx, &scheduler);
+    assert!(lua.globals().get::<bool>("completed").unwrap());
+}
+
+#[test]
 fn auxiliary_facial_and_binary_rig_data_survive_retrieval_and_registration() {
     let (lua, ctx, scheduler) = setup();
     let mut clip = fixture();

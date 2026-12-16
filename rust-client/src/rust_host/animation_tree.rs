@@ -131,6 +131,26 @@ impl Builder {
         Ok(id)
     }
 
+    // Body and facial channels may both omit structural poses. Reuse
+    // authored ancestors and add at most one inert pose per builder tick.
+    fn pose_parent(&mut self, lua: &Lua, ctx: &WorldRef, frame: &str, path: &[String])
+        -> mlua::Result<Option<String>>
+    {
+        let mut parent = frame;
+        for depth in 1..=path.len() {
+            if let Some(id) = self.paths.get(&path[..depth]) {
+                parent = id;
+            } else {
+                let parent = parent.to_owned();
+                let id = self.create(lua, ctx, "Pose", &path[depth - 1], Some(&parent),
+                    json!({"Weight":0.}))?;
+                self.paths.insert(path[..depth].to_vec(), id);
+                return Ok(None);
+            }
+        }
+        Ok(Some(parent.to_owned()))
+    }
+
     /// Returns true when complete; otherwise creates at most one node.
     pub fn advance(&mut self, lua: &Lua, ctx: &WorldRef) -> mlua::Result<bool> {
         let clip = self.clip.clone();
@@ -179,31 +199,8 @@ impl Builder {
                     self.channel += 1;
                     continue;
                 };
-                // Sparse manually supplied channels may omit structural parents.
-                // Their weight is zero so rebuilding does not add active motion.
-                for depth in 1..channel.path.len() {
-                    if !self.paths.contains_key(&channel.path[..depth]) {
-                        let parent = if depth == 1 {
-                            frame_id.clone()
-                        } else {
-                            self.paths[&channel.path[..depth - 1]].clone()
-                        };
-                        let id = self.create(
-                            lua,
-                            ctx,
-                            "Pose",
-                            &channel.path[depth - 1],
-                            Some(&parent),
-                            json!({"Weight":0.}),
-                        )?;
-                        self.paths.insert(channel.path[..depth].to_vec(), id);
-                        return Ok(false);
-                    }
-                }
-                let parent = if channel.path.len() == 1 {
-                    frame_id.clone()
-                } else {
-                    self.paths[&channel.path[..channel.path.len() - 1]].clone()
+                let Some(parent) = self.pose_parent(lua, ctx, &frame_id, &channel.path[..channel.path.len() - 1])? else {
+                    return Ok(false);
                 };
                 let id = self.create(lua, ctx, "Pose", channel.path.last().unwrap(), Some(&parent),
                     json!({"CFrame":{"$cframe":{"position":key.frame.position,"rotation":key.frame.rotation}},
@@ -217,11 +214,9 @@ impl Builder {
                 let path = path(&number["path"])?;
                 let folder_path = &path[..path.len() - 1];
                 let Some(folder) = self.paths.get(folder_path).cloned() else {
-                    let parent = self
-                        .paths
-                        .get(&path[..path.len() - 2])
-                        .cloned()
-                        .ok_or_else(|| err("number pose has no body pose parent"))?;
+                    let Some(parent) = self.pose_parent(lua, ctx, &frame_id, &path[..path.len() - 2])? else {
+                        return Ok(false);
+                    };
                     let id =
                         self.create(lua, ctx, "Folder", "FaceControls", Some(&parent), json!({}))?;
                     self.paths.insert(folder_path.to_vec(), id);
