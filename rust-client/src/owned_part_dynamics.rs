@@ -408,6 +408,13 @@ const ALLOWED_PENETRATION: f64 = 0.05;
 const EXCESS_LEFT_SCALE: f64 = 0.0264;
 const EXCESS_LEFT_POWER: f64 = 2.86;
 
+pub(crate) fn overlap_push(depth:f64, dt:f64) -> f64 {
+    let excess = depth-ALLOWED_PENETRATION;
+    if excess<=1e-9 { return 0.; }
+    let keep = (EXCESS_LEFT_SCALE * excess.powf(EXCESS_LEFT_POWER - 1.)).min(1.).powf(dt*60.);
+    excess*(1.-keep)
+}
+
 #[cfg(test)]
 fn step(
     frame: &PartFrame, size: [f64; 3], dt: f64, gravity: f64,
@@ -607,7 +614,6 @@ pub(crate) fn step_traced(
     // another stays outside it, which Roblox does not count as touching
     // (GetTouchingParts on a server: overlap under 0.0001 stud is not
     // touching, 0.001 is).
-    let frames = dt * 60.;
     let mut resting: Vec<usize> = Vec::new();
     let mut resting_normals: Vec<[f64; 3]> = Vec::new();
     let mut supports = Vec::new();
@@ -629,9 +635,9 @@ pub(crate) fn step_traced(
             if total_correction > correction_limit + 1e-9 {
                 return Err("overlap_correction_limit");
             }
-            let keep = (EXCESS_LEFT_SCALE * excess.powf(EXCESS_LEFT_POWER - 1.)).min(1.).powf(frames);
+            let push = overlap_push(depth,dt);
             for i in 0..3 {
-                result.position[i] += excess * (1. - keep) * normal[i];
+                result.position[i] += push * normal[i];
             }
         }
         result.linear = outward(result.linear, &[normal]);

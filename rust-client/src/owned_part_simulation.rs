@@ -1637,8 +1637,7 @@ mod scene_cache_tests {
         }
     }
 
-    #[test]
-    fn owned_moving_pairs_exchange_momentum_between_frames() {
+    fn unequal_pairs(distance:f64, speeds:[f64;2], dt:f64, check:impl Fn(i64,i64,&PartFrame,&PartFrame)) {
         let parents = HashMap::from([("Part".into(),"BasePart".into())]);
         for (first,second) in [(0,0),(1,1),(0,1),(2,1),(2,2)] {
             for reverse in [false,true] {
@@ -1654,21 +1653,43 @@ mod scene_cache_tests {
                 ]));
                 let view = store.view();
                 let mut owner = OwnedPartPoses::default();
-                for (id,x) in [(a,-3.),(b,3.)] {
+                for (id,x) in [(a,-distance/2.),(b,distance/2.)] {
                     owner.observe(&[json!({"kind":"OwnedPartCFrame","instance_id":id,"received_sequence":3,
                         "created_sequence":view.read_only_node(id).unwrap().created_sequence(),"received_owner":9,
                         "cframe":{"$cframe":{"position":[x,0,0],"rotation":[1,0,0,0,1,0,0,0,1]}}})]);
                 }
                 owner.advance(&view,&parents,9,true,0.);
-                owner.simulation.bodies.get_mut(a).unwrap().frame.linear[0]=1200.;
-                owner.simulation.bodies.get_mut(b).unwrap().frame.linear[0]= -600.;
-                let step = owner.advance(&view,&parents,9,true,1./240.);
+                owner.simulation.bodies.get_mut(a).unwrap().frame.linear[0]=speeds[0];
+                owner.simulation.bodies.get_mut(b).unwrap().frame.linear[0]=speeds[1];
+                let step = owner.advance(&view,&parents,9,true,dt);
                 assert_eq!(step.parts.len(),2,"{:?}",owner.simulation.skipped);
                 let p = &step.parts[reverse as usize];
                 let q = &step.parts[!reverse as usize];
-                assert!((p.linear[0]+1200.).abs()<1e-4 && (q.linear[0]-600.).abs()<1e-4,"{first} {second} {p:?} {q:?}");
-                assert!((p.position[0]+8./3.).abs()<1e-5 && (q.position[0]-17./6.).abs()<1e-5,"{p:?} {q:?}");
+                check(first,second,p,q);
             }
+        }
+    }
+
+    #[test]
+    fn owned_moving_pairs_exchange_momentum_between_frames() {
+        unequal_pairs(6.,[1200.,-600.],1./240.,|first,second,p,q| {
+            assert!((p.linear[0]+1200.).abs()<1e-4 && (q.linear[0]-600.).abs()<1e-4,"{first} {second} {p:?} {q:?}");
+            assert!((p.position[0]+8./3.).abs()<1e-5 && (q.position[0]-17./6.).abs()<1e-5,"{p:?} {q:?}");
+        });
+    }
+
+    #[test]
+    fn owned_moving_pairs_correct_overlap_without_launching() {
+        for distance in [1.7,1.98] {
+            unequal_pairs(distance,[0.;2],1./60.,|first,second,p,q| {
+                let gap = q.position[0]-p.position[0];
+                assert!((gap-distance.max(1.95)).abs()<0.001,"{first} {second} {p:?} {q:?}");
+                assert!((p.position[0]+2.*q.position[0]-distance/2.).abs()<1e-8);
+                for body in [p,q] {
+                    assert_eq!(body.linear,[0.;3]);
+                    assert_eq!(body.angular,[0.;3]);
+                }
+            });
         }
     }
 

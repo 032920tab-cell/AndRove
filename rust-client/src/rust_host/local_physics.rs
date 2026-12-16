@@ -71,6 +71,12 @@ mod precise;
 mod round;
 #[path = "physics_spin.rs"]
 mod spin;
+pub(crate) fn owned_overlap(a:&geometry::PosedPrimitive,b:&geometry::PosedPrimitive)
+    -> Option<([f64;3],f64)> {
+    let (face,depth) = round::member_contact(a,b,[0.;3])?;
+    Some((face.normal,depth))
+}
+
 pub(crate) use spin::{owned_pair_hit,owned_pair_impulse,PairImpulse};
 pub(crate) use spin::{owned_box_flight, owned_box_impact, owned_sensor_crosses, owned_sensor_separates};
 #[path = "physics_box.rs"]

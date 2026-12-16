@@ -142,6 +142,45 @@ pub(super) fn prepare(
     output
 }
 
+// Correct position independently of velocity. Freeze the initial penetration
+// targets so iterating shared contacts doesn't multiply the recovery rate.
+fn separate(members:&mut [Member], pairs:&[(usize,usize,(f64,f64))], dt:f64) {
+    let pose = |m:&Member| PosedPrimitive {
+        position:m.solved.frame.position, rotation:m.solved.frame.rotation,
+        shape:m.solved.loads.primitive.unwrap_or(1), size:m.size,
+    };
+    let mut rows = Vec::new();
+    for &(i,j,_) in pairs {
+        let (a,b) = (pose(&members[i]),pose(&members[j]));
+        let radius = 0.5*(a.size.iter().sum::<f64>()+b.size.iter().sum::<f64>());
+        if (0..3).any(|k| (a.position[k]-b.position[k]).abs()>radius) { continue; }
+        let Some((normal,depth)) = crate::rust_host::frame_phases::local_physics::owned_overlap(&a,&b)
+            else { continue };
+        let push = dynamics::overlap_push(depth,dt);
+        if push>0. { rows.push((i,j,normal,push,0_f64)); }
+    }
+    if rows.is_empty() { return; }
+    let mut shifts = vec![[0.;3];members.len()];
+    for _ in 0..96 {
+        let mut largest = 0_f64;
+        for &mut (i,j,n,target,ref mut total) in &mut rows {
+            let moved = (0..3).map(|k| n[k]*(shifts[i][k]-shifts[j][k])).sum::<f64>();
+            let delta = (target-moved).max(-*total);
+            *total += delta;
+            largest = largest.max(delta.abs());
+            let share = members[j].mass/(members[i].mass+members[j].mass);
+            for k in 0..3 {
+                shifts[i][k] += n[k]*delta*share;
+                shifts[j][k] -= n[k]*delta*(1.-share);
+            }
+        }
+        if largest<1e-10 { break; }
+    }
+    for (m,shift) in members.iter_mut().zip(shifts) {
+        for k in 0..3 { m.solved.frame.position[k] += shift[k]; }
+    }
+}
+
 fn solve(
     scene: &Scene,
     view: &WorldView,
@@ -173,6 +212,7 @@ fn solve(
             degree[j][1] += usize::from(row.reacts);
         }
     }
+    separate(members,&pairs,dt);
     let mut predicted = Vec::with_capacity(members.len());
     let mut hits = Vec::new();
     while dt > 1e-12 {
