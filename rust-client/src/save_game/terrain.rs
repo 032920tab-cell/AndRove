@@ -615,11 +615,58 @@ fn cluster_entries(packet:&[u8], budget:usize) -> Result<Vec<ClusterEntry>,Strin
 // occupancy bytes per 8^3 tile; partial shorelines expand on demand.
 #[derive(Debug,Default)]
 pub(crate) struct Liquid {
-    tiles:std::collections::HashMap<[i32;3],Layer>,
+    tiles:std::collections::HashMap<[i32;3],WetTile>,
+    slots:Vec<[i32;3]>,
+    free:Vec<u16>,
+    hand:usize,
+}
+const LIQUID_LIMIT:usize=4096;
+
+#[derive(Debug)]
+struct WetTile {
+    layer:Layer,
+    slot:u16,
+    sampled:std::sync::atomic::AtomicBool,
+}
+impl WetTile {
+    fn sample(&self)->&Layer {
+        self.sampled.store(true,std::sync::atomic::Ordering::Relaxed);
+        &self.layer
+    }
 }
 #[derive(Debug)]
 enum Layer { Uniform([u8;2]), Cells(Box<[[u8;2];512]>) }
 impl Liquid {
+    fn clear_tile(&mut self,key:[i32;3]) {
+        if let Some(old)=self.tiles.remove(&key) { self.free.push(old.slot); }
+    }
+
+    fn insert_tile(&mut self,key:[i32;3],layer:Layer) {
+        if let Some(tile)=self.tiles.get_mut(&key) {
+            tile.layer=layer;
+            return;
+        }
+        // Clock replacement keeps the sampling path allocation-free.
+        // Only scan when full, and reuse holes left by streamed clears.
+        let slot=if let Some(slot)=self.free.pop() {
+            usize::from(slot)
+        } else if self.slots.len()<LIQUID_LIMIT {
+            self.slots.push(key);
+            self.slots.len()-1
+        } else {
+            loop {
+                let slot=self.hand;
+                self.hand=(slot+1)%LIQUID_LIMIT;
+                let old=self.slots[slot];
+                let tile=self.tiles.get_mut(&old).expect("occupied water slot");
+                if std::mem::take(tile.sampled.get_mut()) {continue;}
+                self.tiles.remove(&old);
+                break slot;
+            }
+        };
+        self.slots[slot]=key;
+        self.tiles.insert(key,WetTile {layer,slot:slot as u16,sampled:Default::default()});
+    }
     pub(crate) fn empty(&self)->bool { self.tiles.is_empty() }
     // Conservative broad phase: a wet 8-cell tile spans 32 studs.
     // Large sweeps use the regular solver rather than scanning the map.
@@ -693,13 +740,13 @@ impl Liquid {
         let count=(0..3).fold(1i64,|n,i|n.saturating_mul(i64::from(last[i]-first[i])+1));
         if count>4096 {
             for (&key,layer) in &self.tiles {
-                if (0..3).all(|i|key[i]>=first[i] && key[i]<=last[i]) && !tile(key,layer) {return false;}
+                if (0..3).all(|i|key[i]>=first[i] && key[i]<=last[i]) && !tile(key,layer.sample()) {return false;}
             }
         } else {
             for y in first[1]..=last[1] { for z in first[2]..=last[2] { for x in first[0]..=last[0] {
                 let key=[x,y,z];
                 if let Some(layer)=self.tiles.get(&key) {
-                    if !tile(key,layer) {return false;}
+                    if !tile(key,layer.sample()) {return false;}
                 }
             }}}
         }
@@ -711,7 +758,7 @@ impl Liquid {
     }
     pub(crate) fn cell(&self,p:[i32;3])->Option<[u8;2]> {
         let (key,i)=Self::key(p);
-        let pair=match self.tiles.get(&key)? {
+        let pair=match self.tiles.get(&key)?.sample() {
             Layer::Uniform(v)=>*v,
             Layer::Cells(c)=>c[i],
         };
@@ -729,11 +776,11 @@ impl Liquid {
                 for z in (0..side).step_by(block) {
                     for x in (0..side).step_by(block) {
                         let (key,offset)=Self::key([origin[0]+x as i32,origin[1]+y as i32,origin[2]+z as i32]);
-                        if entry.cells.is_none() && block==8 { self.tiles.remove(&key); continue; }
-                        let mut tile=match self.tiles.remove(&key) {
-                            Some(Layer::Cells(c))=>*c,
-                            Some(Layer::Uniform(pair))=>[pair;512],
-                            None=>[[0;2];512],
+                        if entry.cells.is_none() && block==8 { self.clear_tile(key); continue; }
+                        let mut tile=match self.tiles.get(&key).map(|t|&t.layer) {
+                            Some(Layer::Cells(c)) if block<8=>**c,
+                            Some(Layer::Uniform(pair)) if block<8=>[*pair;512],
+                            _=>[[0;2];512],
                         };
                         for j in 0..block { for k in 0..block { for i in 0..block {
                             let index=x+i+side*(z+k+side*(y+j));
@@ -744,12 +791,11 @@ impl Liquid {
                                 _=>[0;2],
                             };
                         }}}
-                        if self.tiles.len()>=4096 { continue; }
                         let layer=if tile.iter().all(|v|*v==tile[0]) {
-                            if tile[0]==[0;2] {continue;}
+                            if tile[0]==[0;2] {self.clear_tile(key);continue;}
                             Layer::Uniform(tile[0])
                         } else {Layer::Cells(Box::new(tile))};
-                        self.tiles.insert(key,layer);
+                        self.insert_tile(key,layer);
                     }
                 }
             }
@@ -810,6 +856,36 @@ mod tests {
         out.extend((raw.len() as u32).to_le_bytes());
         out.extend(frame);
         out
+    }
+
+    #[test]
+    fn received_water_streaming_keeps_active_tiles_and_admits_new_lakes() {
+        let mut lake=Liquid::default();
+        let full=|x:u8| {
+            let mut raw=vec![6,x,0,0,0];
+            for _ in 0..1024 {raw.extend([129,255]);}
+            raw.push(0);
+            packet(&raw)
+        };
+        for x in 0..8 {lake.receive(&full(x));}
+        assert_eq!(lake.tiles.len(),4096);
+        // First tile is still being sampled; the next one is cold.
+        assert_eq!(lake.cell([0,0,0]),Some([0,255]));
+        lake.receive(&full(8));
+        assert_eq!(lake.cell([512,0,0]),Some([0,255]));
+        assert_eq!(lake.cell([0,0,0]),Some([0,255]));
+        assert_eq!(lake.cell([8,0,0]),None);
+        assert_eq!(lake.tiles.len(),4096);
+        // Editing an existing tile must not evict a second tile.
+        lake.receive(&packet(&[1,0,0,0,1,0]));
+        assert_eq!(lake.cell([0,0,0]),None);
+        assert_eq!(lake.cell([2,0,0]),Some([0,255]));
+        assert_eq!(lake.tiles.len(),4096);
+        lake.receive(&packet(&[6,8,0,0,1,0]));
+        assert_eq!(lake.tiles.len(),3584);
+        lake.receive(&full(9));
+        assert_eq!(lake.tiles.len(),4096);
+        assert_eq!(lake.cell([576,0,0]),Some([0,255]));
     }
 
     #[test]
