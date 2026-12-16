@@ -226,13 +226,14 @@ impl Simulation {
                 }
             }
         }
-        if transitions.len()>64 {self.skip("contact_transition_budget");return output;}
         if !transitions.is_empty() {
-            match rove_client_core::replication_out::contact_batch(&transitions) {
-                Ok(packet)=>{
+            let packets = transitions.chunks(crate::contact_reports::MAX_RECORDS_PER_PACKET)
+                .map(rove_client_core::replication_out::contact_batch).collect::<Result<Vec<_>,_>>();
+            match packets {
+                Ok(packets)=>{
                     self.begins+=transitions.iter().filter(|v|v.2).count()as u64;
                     self.ends+=transitions.iter().filter(|v|!v.2).count()as u64;
-                    output.contacts.push(packet);
+                    output.contacts.extend(packets);
                 },
                 Err(_)=>{self.skip("contact_reference_invalid");return output;}
             }
@@ -535,10 +536,6 @@ impl Simulation {
                 }
             }
         }
-        if transitions.len() > 64 {
-            skip(c, "contact_transition_budget");
-            return Self::character_report(c, now);
-        }
         c.begins += transitions.iter().filter(|v| v.2).count() as u64;
         c.ends += transitions.iter().filter(|v| !v.2).count() as u64;
         c.reports.push(&transitions);
@@ -640,7 +637,6 @@ impl Simulation {
         let mut bodies = std::mem::take(&mut self.bodies);
         let mut coupled = reactions::prepare(&mut self.scene,&bodies,owner,view,parents,scope,now);
         let mut transitioned = self.active.clone();
-        let mut transitions = Vec::new();
         // Reuse one path buffer across bodies. Test listeners once per frame,
         // and only sweep segments for candidates inside the path envelope.
         let mut path = Vec::new();
@@ -851,9 +847,10 @@ impl Simulation {
                                         "started_inside":started_inside,"ended_inside":overlaps,
                                         "swept":swept,"reentered":reentered}));
                                 }
-                                for index in 0..flips.min(65usize.saturating_sub(transitions.len())) {
-                                    transitions.push((first,other,was_active ^ (index%2==0)));
-                                }
+                                let begins = (flips+usize::from(!was_active))/2;
+                                self.begins += begins as u64;
+                                self.ends += (flips-begins) as u64;
+                                self.reports.push_run(first,other,!was_active,flips);
                             }
                         }
                     }
@@ -892,14 +889,7 @@ impl Simulation {
         }
         self.scene.unresolved.clear();
         self.scene.disjoint_flight = false;
-        if transitions.len() > 64 {
-            self.skip("contact_transition_budget");
-        } else {
-            self.begins += transitions.iter().filter(|v| v.2).count() as u64;
-            self.ends += transitions.iter().filter(|v| !v.2).count() as u64;
-            self.reports.push(&transitions);
-            self.active = transitioned;
-        }
+        self.active = transitioned;
         output.contacts = self.owned_report(now);
         output
     }
@@ -1831,6 +1821,37 @@ mod scene_cache_tests {
             }
         });
         }
+    }
+
+    #[test]
+    fn owned_sensor_burst_keeps_all_crossings_across_packet_boundary() {
+        let parents = HashMap::from([("Part".into(),"BasePart".into())]);
+        let mut nodes = vec![
+            json!({"id":"ws","class_name":"Workspace","received_creation_complete":true,
+                "properties":{"Gravity":0.,"TouchesUseCollisionGroups":false}}),
+            json!({"id":"1:1","class_name":"Part","parent":"ws","received_creation_complete":true,
+                "properties":{"CanTouch":true,"CanCollide":true,"NetworkOwnerV3":9,"Size":{"$vector3":[2,2,2]}}})
+        ];
+        for i in 1..=65 {
+            nodes.push(json!({"id":format!("2:{i}"),"class_name":"Part","parent":"ws","received_creation_complete":true,
+                "properties":{"Anchored":true,"CanTouch":true,"CanCollide":false,"Size":{"$vector3":[0.5,4,4]},
+                    "CFrame":{"position":[0,0,0],"rotation_id":2}}}));
+            nodes.push(json!({"id":format!("3:{i}"),"class_name":"TouchTransmitter","parent":format!("2:{i}"),"properties":{}}));
+        }
+        let store = created(json!(nodes));
+        let view = store.view();
+        let mut owner = OwnedPartPoses::default();
+        owner.observe(&[json!({"kind":"OwnedPartCFrame","instance_id":"1:1","received_sequence":3,
+            "created_sequence":view.read_only_node("1:1").unwrap().created_sequence(),"received_owner":9,
+            "cframe":{"$cframe":{"position":[-5,0,0],"rotation":[1,0,0,0,1,0,0,0,1]}}})]);
+        owner.advance(&view,&parents,9,true,0.);
+        owner.simulation.bodies.get_mut("1:1").unwrap().frame.linear[0] = 600.;
+        let step = owner.advance(&view,&parents,9,true,1./60.);
+        let sim = &owner.simulation;
+        assert_eq!((sim.begins,sim.ends,sim.active.len()),(65,65,0),"{:?}",sim.skipped);
+        assert_eq!(step.contacts.len(),2);
+        assert_eq!(sim.reports.records,65);
+        assert!(owner.advance(&view,&parents,9,true,0.15).contacts.is_empty());
     }
 
     #[test]

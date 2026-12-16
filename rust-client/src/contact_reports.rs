@@ -14,54 +14,75 @@ use std::collections::{BTreeMap, BTreeSet};
 
 /// Seconds between two touch reports.
 pub(crate) const REPORT_INTERVAL: f64 = 0.1;
-const MAX_RECORDS_PER_PACKET: usize = 64;
+pub(crate) const MAX_RECORDS_PER_PACKET: usize = 64;
 
 #[derive(Default, Debug)]
 pub(crate) struct ContactReports {
     /// Pairs in contact as of the last report.
     reported: BTreeSet<(Guid, Guid)>,
     /// Contact changes since the last report, per pair, in first-seen order.
-    pending: Vec<((Guid, Guid), Vec<bool>)>,
+    pending: Vec<((Guid, Guid), Changes)>,
     index: BTreeMap<(Guid, Guid), usize>,
     next_at: Option<f64>,
     pub reports: u64,
     pub records: u64,
 }
 
-/// The record for a pair: (state, contact after the report), or None when
-/// the changes cancel out to nothing the server would see.
-fn summarise(start: bool, changes: &[bool]) -> Option<(u8, bool)> {
-    let mut now = start;
-    let mut flips = 0u32;
-    for &touching in changes {
-        if touching != now {
-            now = touching;
-            flips += 1;
-        }
+#[derive(Clone, Copy, Debug)]
+struct Changes {
+    start: bool,
+    now: bool,
+    flips: usize,
+}
+
+impl Changes {
+    fn new(start:bool) -> Self { Self {start,now:start,flips:0} }
+
+    fn append(&mut self, first:bool, count:usize) {
+        if count==0 { return; }
+        self.flips += count-usize::from(first==self.now);
+        self.now = first ^ (count%2==0);
     }
-    let state = match (flips, start) {
-        (0, _) => return None,
-        (1, false) => 0,
-        (1, true) => 3,
-        (n, false) if n % 2 == 0 => 4,
-        (_, false) => 2,
-        (n, true) if n % 2 == 0 => 1,
-        (_, true) => 5,
-    };
-    Some((state, now))
+
+    fn summary(self) -> Option<(u8, bool)> {
+        let Self { start, now, flips } = self;
+        let state = match (flips, start) {
+            (0, _) => return None,
+            (1, false) => 0,
+            (1, true) => 3,
+            (n, false) if n % 2 == 0 => 4,
+            (_, false) => 2,
+            (n, true) if n % 2 == 0 => 1,
+            (_, true) => 5,
+        };
+        Some((state, now))
+    }
+}
+
+#[cfg(test)]
+fn summarise(start:bool, changes:&[bool]) -> Option<(u8,bool)> {
+    let mut run = Changes::new(start);
+    for &change in changes { run.append(change,1); }
+    run.summary()
 }
 
 impl ContactReports {
     /// Contact changes from one physical step, in order (true = began).
     pub fn push(&mut self, transitions: &[(Guid, Guid, bool)]) {
         for &(a, b, began) in transitions {
-            let key = (a, b);
-            let at = *self.index.entry(key).or_insert_with(|| {
-                self.pending.push((key, Vec::new()));
-                self.pending.len() - 1
-            });
-            self.pending[at].1.push(began);
+            self.push_run(a,b,began,1);
         }
+    }
+
+    /// Keep one fixed-size summary per pair even for repeated rebounds.
+    pub fn push_run(&mut self,a:Guid,b:Guid,first:bool,count:usize) {
+        if count==0 { return; }
+        let key = (a,b);
+        let at = *self.index.entry(key).or_insert_with(|| {
+            self.pending.push((key,Changes::new(self.reported.contains(&key))));
+            self.pending.len()-1
+        });
+        self.pending[at].1.append(first,count);
     }
 
     /// Forgets a pair's reported contact without reporting an end (the part
@@ -93,8 +114,7 @@ impl ContactReports {
         self.index.clear();
         let mut records = Vec::new();
         for ((a, b), changes) in std::mem::take(&mut self.pending) {
-            let start = self.reported.contains(&(a, b));
-            let Some((state, after)) = summarise(start, &changes) else { continue };
+            let Some((state, after)) = changes.summary() else { continue };
             if after {
                 self.reported.insert((a, b));
             } else {
