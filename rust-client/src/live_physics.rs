@@ -680,7 +680,7 @@ impl LivePhysicsSimulator {
         now_monotonic: f64,
         intent: MovementIntent,
         cap_late_frame: bool,
-        walk_remaining: Option<f64>,
+        mut walk: Option<&mut WalkWindow>,
     ) -> Result<PredictionFrame, LivePhysicsError> {
         if self.invalidated {
             return Err(LivePhysicsError::Invalidated);
@@ -717,12 +717,18 @@ impl LivePhysicsSimulator {
             );
         }
         let mut input = self.motion_input(intent.direction, None);
+        // Count only fixed steps ending by the deadline, including the
+        // fractional step carried from the preceding frame.
+        let steering_seconds = walk.as_ref().map_or(capped_delta, |w|
+            (w.deadline - (now_monotonic - capped_delta)).clamp(0., capped_delta));
+        let cutoff = (steering_seconds < capped_delta).then(||
+            self.stepper.clone().advance(steering_seconds).fixed_steps);
         let clock = self.stepper.advance(capped_delta);
         // A single steering decision drives every fixed step in this frame.
         // Don't walk through a nearby destination and reverse on every tick.
         // Only limit the commanded walk, never an impulse or a mover.
-        if let Some(remaining) = walk_remaining {
-            let travel = self.walk_speed * clock.simulated_seconds;
+        if let Some(remaining) = walk.as_ref().map(|w| w.remaining) {
+            let travel = self.walk_speed * cutoff.unwrap_or(clock.fixed_steps) as f64 * self.stepper.step_seconds;
             if travel > remaining {
                 let scale = remaining / travel;
                 input.move_dir[0] *= scale;
@@ -733,7 +739,13 @@ impl LivePhysicsSimulator {
         let params = self.motion_params();
         self.sync_motion_from_body();
         self.motion.contacts = 0;
-        for _ in 0..clock.fixed_steps {
+        for step in 0..clock.fixed_steps {
+            if cutoff == Some(step) {
+                if let Some(window) = walk.as_mut() {
+                    window.at_deadline = Some(self.motion.position);
+                }
+                input.move_dir = [0.; 3];
+            }
             self.step_motion(&dims, &params, &input);
         }
         if self.flying {
@@ -749,7 +761,7 @@ impl LivePhysicsSimulator {
             contacts: self.motion.contacts,
         };
         // AutoRotate: the Humanoid turns its root toward the move direction.
-        self.rotation = self.facing.turn(self.rotation, intent.direction, capped_delta,
+        self.rotation = self.facing.turn(self.rotation, intent.direction, steering_seconds,
             self.active_state.or(Some(self.motion.state)), self.free_motion);
         if report.fixed_steps > 0 { self.velocity_pending=false; }
         self.job_statistics
@@ -2361,6 +2373,12 @@ fn jump_speed(settings: &serde_json::Value, gravity: f64) -> Option<f64> {
     speed.is_finite().then_some(speed)
 }
 
+struct WalkWindow {
+    remaining: f64,
+    deadline: f64,
+    at_deadline: Option<[f64; 3]>,
+}
+
 #[derive(Clone, Debug)]
 struct MoveToState {
     target: [f64; 3],
@@ -3085,15 +3103,6 @@ impl LocalPrediction {
                 .saturating_add(u64::from(relative_to_camera));
             self.intent = MovementIntent { direction };
         }
-        // The walk deadline belongs to the Humanoid, not the availability
-        // of a physics frame. Process cancellations and replacements first.
-        if let Some(target) = self.move_to.as_ref().filter(|t| now_monotonic - t.started_at >= 8.) {
-            self.move_to_result = Some((target.sequence, false));
-            self.move_to_expired_this_tick = true;
-            self.expired_move_to = self.expired_move_to.saturating_add(1);
-            self.move_to = None;
-            self.intent = MovementIntent { direction: [0.; 3] };
-        }
         let char_children = character
             .as_deref()
             .and_then(|id| self.character_children.get(view, id));
@@ -3206,6 +3215,7 @@ impl LocalPrediction {
             self.last_received_walk_speed = observed_speed;
         }
         let Some(mut snapshot) = resolved else {
+            self.expire_walk(now_monotonic);
             self.remember_state_settings(&controls)?;
             self.simulator = None;
             self.frame = None;
@@ -3225,6 +3235,7 @@ impl LocalPrediction {
             self.geometry = Arc::clone(&snapshot.surfaces);
         }
         if !snapshot.evidence.eligible() {
+            self.expire_walk(now_monotonic);
             self.remember_state_settings(&controls)?;
             self.refused_evidence = Some(snapshot.evidence);
             *self.resets.entry("ineligible").or_default() += 1;
@@ -3265,6 +3276,9 @@ impl LocalPrediction {
         let reset_rotation = self.last_received_pose != Some(received_pose)
             || self.simulator.as_ref().is_none_or(|s| s.binding() != snapshot.evidence.binding);
         let server_authority = snapshot.evidence.server_authority();
+        if server_authority {
+            self.expire_walk(now_monotonic);
+        }
         if server_authority != self.server_authority {
             self.rewind.reset();
             self.server_authority = server_authority;
@@ -3532,9 +3546,13 @@ impl LocalPrediction {
             }
         }
         simulator.facing = self.facing;
-        let mut walk_remaining = None;
+        let mut walk_window = None;
         let mut walk_goal = None;
-        if let Some(target) = self.move_to.as_ref() {
+        if let Some(target) = self.move_to.as_ref().filter(|target| {
+            let deadline = target.started_at + 8.;
+            now_monotonic < deadline || (!pivoted && simulator.last_frame_at.is_some_and(|last|
+                last.max(now_monotonic - MAX_DELTA_SECONDS) < deadline))
+        }) {
             if let Some(goal) = target.resolve(view, class_parents, workspace) {
                 walk_goal = Some((target.sequence, goal));
                 let position = simulator.position();
@@ -3547,7 +3565,9 @@ impl LocalPrediction {
                 if distance <= 1.0 || pose.is_some() {
                     self.intent = MovementIntent { direction: [0.; 3] };
                 } else {
-                    walk_remaining = Some(distance);
+                    walk_window = Some(WalkWindow {
+                        remaining: distance, deadline: target.started_at + 8., at_deadline: None,
+                    });
                     self.intent = MovementIntent { direction };
                 }
             } else {
@@ -3555,6 +3575,8 @@ impl LocalPrediction {
                 // its pose returns or the original MoveTo deadline expires.
                 self.intent = MovementIntent { direction: [0.; 3] };
             }
+        } else if self.move_to.is_some() {
+            self.intent = MovementIntent { direction: [0.; 3] };
         }
         let mut frame = if server_authority {
             let tick_seconds = self.last_tick_at.map_or(0.0, |last| now_monotonic - last);
@@ -3566,7 +3588,7 @@ impl LocalPrediction {
                         direction: self.intent.direction,
                         jump,
                     });
-                    if let Some((_, goal)) = walk_goal.filter(|_| walk_remaining.is_some()) {
+                    if let Some((_, goal)) = walk_goal.filter(|_| walk_window.is_some()) {
                         self.rewind.record_walk_goal(goal);
                     }
                     if let (Some(speed), Some((position, rotation, velocity, _, _))) = (jump, &pose) {
@@ -3614,7 +3636,7 @@ impl LocalPrediction {
                 }
             }
         } else {
-            simulator.advance_with_policy(now_monotonic, self.intent, true, walk_remaining)?
+            simulator.advance_with_policy(now_monotonic, self.intent, true, walk_window.as_mut())?
         };
         // Seated: the server's SeatWeld holds the root to the seat (Roblox
         // welds the occupant's root to it); the Humanoid neither walks nor
@@ -3659,7 +3681,8 @@ impl LocalPrediction {
         // Resolve arrival against the actual post-step root, not the
         // previous frame, an interpolated display pose, or a pre-weld pose.
         if let Some((sequence, goal)) = walk_goal.filter(|_| self.seated_on.is_none()) {
-            let position = simulator.position();
+            let position = walk_window.and_then(|window| window.at_deadline)
+                .unwrap_or_else(|| simulator.position());
             if (goal[0] - position[0]).hypot(goal[2] - position[2]) <= 1.0 {
                 self.move_to = None;
                 self.intent = MovementIntent { direction: [0.; 3] };
@@ -3709,7 +3732,18 @@ impl LocalPrediction {
             self.state_log.push_back((self.state_sequence, state));
         }
         self.frame = Some(frame);
+        self.expire_walk(now_monotonic);
         Ok(self.frame)
+    }
+
+    fn expire_walk(&mut self, now: f64) {
+        if let Some(target) = self.move_to.as_ref().filter(|t| now >= t.started_at + 8.) {
+            self.move_to_result = Some((target.sequence, false));
+            self.move_to_expired_this_tick = true;
+            self.expired_move_to = self.expired_move_to.saturating_add(1);
+            self.move_to = None;
+            self.intent = MovementIntent { direction: [0.; 3] };
+        }
     }
 
     fn remember_state_settings(&mut self, controls: &[&serde_json::Value]) -> Result<(), LivePhysicsError> {
@@ -4326,6 +4360,42 @@ mod tests {
         p.advance(&world.view(), &parents, "1:2", 42, 7, false, &[cancel], 3.).unwrap();
         p.advance(&world.view(), &parents, "1:2", 42, 7, true, &[], 10.).unwrap();
         assert!(p.move_to.is_none() && p.move_to_result.is_none());
+    }
+
+    #[test]
+    fn walk_timeout_samples_the_deadline_without_stopping_a_body_mover() {
+        let world = received_world(7.);
+        let parents = test_parents();
+        for (goal, reached) in [(2., true), (4., false)] {
+            let mut p = LocalPrediction::default();
+            let walk = serde_json::json!({"sequence":1,"kind":"MoveTo","instance_id":"1:5","vector":[goal,0,0]});
+            p.advance(&world.view(), &parents, "1:2", 42, 7, false, &[walk], 1.).unwrap();
+            let mover = serde_json::json!({"sequence":2,"kind":"BodyMoverVelocity","root_id":"1:6",
+                "player_id":"1:2","character_id":"1:3","velocity":[20.,0.,0.]});
+            p.advance(&world.view(), &parents, "1:2", 42, 7, true, &[mover], 8.9).unwrap();
+            let frame = p.advance(&world.view(), &parents, "1:2", 42, 7, true, &[], 9.1).unwrap().unwrap();
+            assert!((frame.position[0] - 4.).abs() < 1e-6, "{:?}", frame.position);
+            assert_eq!(p.move_to_result, Some((1, reached)));
+        }
+    }
+
+    #[test]
+    fn walk_deadline_splits_a_late_frame_before_reporting_arrival() {
+        let world = received_world(7.);
+        let parents = test_parents();
+        for (x, reached) in [(2., true), (3., false)] {
+            let mut p = LocalPrediction::default();
+            let walk = serde_json::json!({"sequence":1,"kind":"MoveTo","instance_id":"1:5","vector":[x,0,0]});
+            p.advance(&world.view(), &parents, "1:2", 42, 7, false, &[walk], 1.).unwrap();
+            p.advance(&world.view(), &parents, "1:2", 42, 7, true, &[], 8.9).unwrap();
+            let frame = p.advance(&world.view(), &parents, "1:2", 42, 7, true, &[], 9.1).unwrap().unwrap();
+            assert_eq!(frame.fixed_steps, 48);
+            assert!((frame.position[0] - 1.6).abs() < 1e-6, "{:?}", frame.position);
+            assert_eq!(p.move_to_result, Some((1, reached)));
+            assert_eq!(p.feedback().unwrap()["move_input"], serde_json::json!([0., 0., 0.]));
+            p.advance(&world.view(), &parents, "1:2", 42, 7, true, &[], 9.2).unwrap();
+            assert_eq!((p.completed_move_to, p.expired_move_to), (reached as u64, (!reached) as u64));
+        }
     }
 
     #[test]
