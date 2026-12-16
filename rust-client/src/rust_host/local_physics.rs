@@ -7431,16 +7431,23 @@ pub(crate) fn touching_parts(lua: &Lua, ctx: &world::WorldRef, id: &str) -> Vec<
 // A filtered step samples sparse voxels only near moving assemblies. Check
 // resting pairs against the current grid, not the step's temporary cells.
 fn resting_terrain_contact(
-    ctx: &world::WorldRef, scene: &Scene, part: &str, terrain: &str, root: &str,
+    ctx: &world::WorldRef, scene: &Scene, part: &Arc<str>, terrain: &str, root: &str,
+    meshes: &RefCell<precise::MeshCache>,
 ) -> bool {
     if joint_graph::world_root(ctx, terrain).as_deref() != Some(root) {
         return false;
     }
     let Some(bounds) = part_world_aabb(ctx, part) else { return false };
     let pose = precise::stationary(ctx, part);
+    // Resolve the mesh before entering the voxel iterator, which may
+    // already hold a world borrow. Reuse it across all candidate cells.
+    let mesh = precise::resting_mesh(ctx, meshes, part, bounds);
     let overlaps = |bb: Aabb3| {
-        bounds.overlaps(&bb, TOUCH_MARGIN) && pose.zip(precise::posed(ctx, terrain, 1, bb))
-            .is_none_or(|(a, b)| precise::crossing(a, b, [0.; 3]))
+        bounds.overlaps(&bb, TOUCH_MARGIN) && precise::posed(ctx, terrain, 1, bb)
+            .is_none_or(|cell| match &mesh {
+                Some(shape) => shape.overlaps(&cell).unwrap_or(true),
+                None => pose.is_none_or(|a| precise::crossing(a, cell, [0.; 3])),
+            })
     };
     scene.nearby(bounds).any(|(_, c)| c.id.as_ref() == terrain && c.can_touch && overlaps(c.bounds))
         || geometry::terrain_voxels::any_solid_cell(
@@ -7556,8 +7563,8 @@ fn process_touch_events(
                 }
             };
             if let Some((part, terrain)) = terrain_pair {
-                if root_set.contains_key(part.as_str())
-                    && resting_terrain_contact(ctx, colliders.scene, part, terrain, world_root_id)
+                if root_set.get_key_value(part.as_str()).is_some_and(|(id,_)|
+                    resting_terrain_contact(ctx, colliders.scene, id, terrain, world_root_id, &passive.meshes))
                 {
                     new_overlaps.insert((a.clone(), b.clone()));
                 }
@@ -11879,6 +11886,53 @@ mod tests {
     }
 
     #[test]
+    fn sensor_resting_mesh_terrain_gap_ends_touch() {
+        for snapshot in [false,true] {
+            let mut nodes=vec![json!({
+                "id":"gate","class_name":"UnionOperation","name":"Gate","parent":"ws",
+                "properties":{"Anchored":false,"CanCollide":false,"CanTouch":true,
+                    "Size":{"$vector3":[24,2,4]},
+                    "CFrame":{"$cframe":{"position":[-6,18,2],"rotation":[1,0,0,0,1,0,0,0,1]}},
+                    "PhysicalConfigData":{"$bytes_hex":crate::physical_config::tests::platform_hex(1)}}
+            })];
+            if snapshot {
+                nodes.push(json!({
+                    "id":"sheet","class_name":"Terrain","name":"Terrain","parent":"ws","server_owned":true,
+                    "properties":{"CanCollide":false,"CanTouch":true,"CollisionGeometry":{
+                        "kind":"voxel_grid","origin":[0,16,0],"cell_size":[4,4,4],
+                        "dimensions":[1,1,1],"occupancy":[true],"materials":[896]
+                    }}
+                }));
+            }
+            let (lua,_ctx,sched)=setup_world(nodes);
+            lua.globals().set("snapshot",snapshot).unwrap();
+            lua.load(r#"
+                workspace.Gravity=0
+                local t,p=workspace.Terrain,workspace.Gate
+                if not snapshot then
+                    t:FillBlock(CFrame.new(2,18,2),Vector3.one*4,Enum.Material.Rock)
+                end
+                seen=""
+                p.Touched:Connect(function(o) if o==t then seen..="+" end end)
+                p.TouchEnded:Connect(function(o) if o==t then seen..="-" end end)
+                workspace:StepPhysics(.01,{p})
+                assert(p:GetTouchingParts()[1]==t,"missing terrain")
+                local other=Instance.new("Part",workspace)
+                other.Position=Vector3.one*50
+                other.AssemblyLinearVelocity=Vector3.xAxis
+                workspace:StepPhysics(.01,{other})
+                assert(p:GetTouchingParts()[1]==t,"lost resting terrain")
+                p.Position=Vector3.new(2,18,2)
+                workspace:StepPhysics(.01,{other})
+                assert(#p:GetTouchingParts()==0,"terrain inside gap")
+            "#).exec().unwrap();
+            let result=scheduler::step(&lua,&sched,Instant::now(),Duration::from_millis(50));
+            assert!(result.errors.is_empty());
+            assert_eq!(lua.globals().get::<String>("seen").unwrap(),"+-","snapshot={snapshot}");
+        }
+    }
+
+    #[test]
     fn nonblocking_terrain_reports_crossings_and_resting_contacts() {
         for snapshot in [false, true] {
             let nodes = if snapshot { vec![json!({
@@ -14958,6 +15012,35 @@ mod tests {
         assert!(result.errors.is_empty());
         let events:String=lua.load("return table.concat(events)").eval().unwrap();
         assert_eq!(events,"+-");
+    }
+
+    #[test]
+    fn sensor_reopens_existing_touch_after_crossing_gap() {
+        let (lua,_ctx,sched)=setup_world(vec![json!({
+            "id":"gate","class_name":"UnionOperation","name":"Gate","parent":"ws",
+            "properties":{"Anchored":false,"CanCollide":false,"CanTouch":true,
+                "Size":{"$vector3":[2.4,2,2]},
+                "CFrame":{"$cframe":{"position":[0,40,0],"rotation":[1,0,0,0,1,0,0,0,1]}},
+                "PhysicalConfigData":{"$bytes_hex":crate::physical_config::tests::platform_hex(1)}}
+        })]);
+        lua.load(r#"
+            workspace.Gravity=0
+            local gate=workspace.Gate
+            local p=Instance.new("Part",workspace)
+            p.Size=Vector3.one*.1
+            p.Position=Vector3.new(-.8,40,0)
+            seen=""
+            p.Touched:Connect(function(o) if o==gate then seen..="+" end end)
+            p.TouchEnded:Connect(function(o) if o==gate then seen..="-" end end)
+            for _,speed in {0,400,-400,0} do
+                p.AssemblyLinearVelocity=Vector3.xAxis*speed
+                workspace:StepPhysics(.004,{p})
+                assert(p:GetTouchingParts()[1]==gate)
+            end
+        "#).exec().unwrap();
+        let result=scheduler::step(&lua,&sched,Instant::now(),Duration::from_millis(50));
+        assert!(result.errors.is_empty());
+        assert_eq!(lua.globals().get::<String>("seen").unwrap(),"+-+-+");
     }
 
     #[test]

@@ -285,17 +285,23 @@ pub(super) fn relative_to(part: &Solid, other: &Solid) -> Solid {
     }
 }
 
+pub(super) fn resting_mesh(
+    ctx: &world::WorldRef,
+    meshes: &RefCell<MeshCache>,
+    id: &Arc<str>,
+    bounds: Aabb3,
+) -> Option<Rc<geometry::FixedGeometry>> {
+    if !geometry::fixed_mesh(&ctx.borrow(), id) { return None; }
+    MeshCache::lookup(meshes, ctx, &StaticCollider::passive(ctx, id, bounds)?)
+}
+
 pub(super) fn resting_touch(
     ctx: &world::WorldRef,
     meshes: &RefCell<MeshCache>,
     a: &Arc<str>, ba: Aabb3,
     b: &Arc<str>, bb: Aabb3,
 ) -> bool {
-    let mesh = |id: &Arc<str>, bounds| {
-        if !geometry::fixed_mesh(&ctx.borrow(), id) { return None; }
-        MeshCache::lookup(meshes, ctx, &StaticCollider::passive(ctx, id, bounds)?)
-    };
-    match (mesh(a, ba), mesh(b, bb)) {
+    match (resting_mesh(ctx, meshes, a, ba), resting_mesh(ctx, meshes, b, bb)) {
         (Some(left), Some(right)) => left.intersects_mesh(&right).unwrap_or(true),
         (Some(left), None) => stationary(ctx,b).and_then(|p| left.overlaps(&p)).unwrap_or(true),
         (None, Some(right)) => stationary(ctx,a).and_then(|p| right.overlaps(&p)).unwrap_or(true),
