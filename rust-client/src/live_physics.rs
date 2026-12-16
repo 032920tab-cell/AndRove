@@ -1791,15 +1791,16 @@ impl SeatBase {
 }
 
 #[derive(Clone, Copy, Debug)]
-struct SurfaceMotion {
-    linear: [f64; 3],
-    spin: [f64; 3],
-    center: [f64; 3],
+pub(crate) struct SurfaceMotion {
+    pub linear: [f64; 3],
+    pub spin: [f64; 3],
+    pub center: [f64; 3],
 }
 
 impl SurfaceMotion {
-    fn received(view: &WorldView, node: &ReadOnlyNode, origin: [f64; 3]) -> Option<Self> {
+    pub(crate) fn received(view: &WorldView, node: &ReadOnlyNode, origin: [f64; 3]) -> Option<Self> {
         if !node.has_property("AssemblyLinearVelocity") && !node.has_property("AssemblyAngularVelocity")
+            && !node.has_property("Velocity") && !node.has_property("RotVelocity")
             && !node.has_property("ReplicationPV") { return None; }
         let motion = Self::read(view, node, origin);
         motion.spin.iter().chain(&motion.linear).all(|v| v.is_finite() && v.abs() <= 1e6)
@@ -1814,18 +1815,30 @@ impl SurfaceMotion {
     }
 
     fn read(view: &WorldView, node: &ReadOnlyNode, origin: [f64; 3]) -> Self {
-        let revision = |key: &str| node.metadata_u64("property_revisions", key).unwrap_or(0);
+        let created = node.created_sequence().unwrap_or(0);
+        let revision = |key: &str| node.metadata_u64("property_revisions", key).unwrap_or(created);
         let pv = node.has_property("ReplicationPV")
             .then(|| crate::owned_part_poses::velocities(view, node).ok()).flatten();
-        let component = |key: &str, decoded: Option<[f64; 3]>| {
-            if revision("ReplicationPV") >= revision(key) {
-                if let Some(value) = decoded { return value; }
+        // Select each component independently: changing spin must not
+        // restore an older linear velocity from the same physics packet.
+        let component = |modern, legacy, decoded: Option<[f64; 3]>| {
+            let keys = if revision(legacy) > revision(modern) { [legacy,modern] } else { [modern,legacy] };
+            for key in keys {
+                if revision("ReplicationPV") > revision(key) {
+                    if let Some(value) = decoded { return (value,false); }
+                }
+                if let Some(value) = received_vector(node.property(key)) {
+                    return (value,key == legacy);
+                }
             }
-            received_vector(node.property(key)).or(decoded).unwrap_or([0.; 3])
+            (decoded.unwrap_or([0.;3]),false)
         };
-        let linear = component("AssemblyLinearVelocity", pv.map(|v| v.0));
-        let spin = component("AssemblyAngularVelocity", pv.map(|v| v.1));
-        let center = received_vector(node.property("AssemblyCenterOfMass")).unwrap_or(origin);
+        let (linear,at_part) = component("AssemblyLinearVelocity","Velocity",pv.map(|v| v.0));
+        let (spin,_) = component("AssemblyAngularVelocity","RotVelocity",pv.map(|v| v.1));
+        // Legacy Velocity is already evaluated at the part, not the assembly COM.
+        let center = if at_part { origin } else {
+            received_vector(node.property("AssemblyCenterOfMass")).unwrap_or(origin)
+        };
         Self { linear, spin, center }
     }
 
@@ -3220,7 +3233,7 @@ impl LocalPrediction {
                                 }
                             }
                             if ["ReplicationPV", "AssemblyLinearVelocity", "AssemblyAngularVelocity",
-                                "AssemblyCenterOfMass"].iter().any(|key| fields.get(*key).is_some())
+                                "Velocity", "RotVelocity", "AssemblyCenterOfMass"].iter().any(|key| fields.get(*key).is_some())
                             {
                                 if let Some(id) = action["id"].as_str() { memo.queue_floor(id); }
                             }
@@ -4733,10 +4746,11 @@ mod tests {
             let mut p = LocalPrediction::default();
             let parents = test_parents();
             p.advance(&world.view(), &parents, "1:2", 42, 7, true, &[], 1.).unwrap();
-            for (seq, speed) in [(11,6.),(12,-9.),(13,0.)] {
+            for (seq, speed) in [(11,6.),(12,-9.),(13,0.),(14,3.)] {
+                let key = if seq==12 || seq==13 { "Velocity" } else { "AssemblyLinearVelocity" };
                 let delta = json!({"version":1,"delta":true,"sequence":seq,"actions":[
                     {"kind":"set","sequence":seq,"id":id,"fields":{
-                        "AssemblyLinearVelocity":{"$vector3":[speed,0,0]}}}
+                        (key):{"$vector3":[speed,0,0]}}}
                 ]});
                 world.apply_delta(&delta).unwrap();
                 p.observe_replication(&SessionRecord {
@@ -4775,7 +4789,8 @@ mod tests {
             for (seq, id, fields, expected) in [
                 (11,"1:9",json!({"Enabled":true}),[4.,0.,-6.]),
                 (12,"1:8",json!({"AssemblyLinearVelocity":{"$vector3":[7,0,0]}}),[7.,0.,-6.]),
-                (13,"1:9",json!({"Enabled":false}),[0.;3]),
+                (13,"1:8",json!({"RotVelocity":{"$vector3":[0,-2,0]}}),[7.,0.,6.]),
+                (14,"1:9",json!({"Enabled":false}),[0.;3]),
             ] {
                 world.apply_delta(&json!({"version":1,"delta":true,"sequence":seq,"actions":[
                     {"kind":"set","sequence":seq,"id":id,"fields":fields}

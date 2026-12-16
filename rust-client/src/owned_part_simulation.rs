@@ -1145,6 +1145,15 @@ mod scene_cache_tests {
             let out = run(&store.view(),0.,yaw,0.1);
             assert!((out.linear[0]+2.).abs()<1e-7,"{out:?}");
         }
+        store.apply_delta(&json!({"version":1,"delta":true,"sequence":5,"actions":[
+            {"kind":"set","sequence":5,"id":"floor","fields":{
+                "AssemblyCenterOfMass":{"$vector3":[3,-1,0]},
+                "AssemblyLinearVelocity":{"$vector3":[1,0,0]},
+                "AssemblyAngularVelocity":{"$vector3":[0,2,0]}}}
+        ]})).unwrap();
+        let mut loads = dynamics::Loads::default();
+        scene.contacts(&store.view(),"box",&surfaces,&mut loads);
+        assert_eq!(loads.belt(0,[0.;3],[0.,1.,0.]),[1.,0.,6.]);
     }
 
     #[test]

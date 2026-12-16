@@ -1482,20 +1482,9 @@ impl Scene {
             }
             let other = read(&surface.node_id);
             let moving = view.read_only_node(&surface.node_id).and_then(|node| {
-                let revision = |key| node.metadata_field("property_revisions",key)
-                    .and_then(|v| v.as_u64()).unwrap_or(node.created_sequence().unwrap_or(0));
-                let pv = node.property("ReplicationPV").and_then(|_|
-                    super::owned_part_poses::velocities(view,&node).ok());
-                let component = |a,b,fallback| {
-                    let (first,second) = if revision(b)>revision(a) { (b,a) } else { (a,b) };
-                    if pv.is_some() && revision("ReplicationPV") > revision(first) { return fallback; }
-                    node.property(first).or_else(|| node.property(second)).as_ref()
-                        .and_then(vec3_ref).unwrap_or(fallback)
-                };
-                let linear = component("AssemblyLinearVelocity","Velocity",pv.map_or([0.;3],|p| p.0));
-                let angular = component("AssemblyAngularVelocity","RotVelocity",pv.map_or([0.;3],|p| p.1));
-                (linear != [0.;3] || angular != [0.;3]).then_some(super::owned_part_dynamics::Belt {
-                    index,center:surface.bounds.center,linear,angular,
+                let motion = crate::live_physics::SurfaceMotion::received(view,&node,surface.bounds.center)?;
+                (motion.linear != [0.;3] || motion.spin != [0.;3]).then_some(super::owned_part_dynamics::Belt {
+                    index, center:motion.center, linear:motion.linear, angular:motion.spin,
                 })
             });
             if let Some(belt) = moving { loads.belts.push(belt); }
