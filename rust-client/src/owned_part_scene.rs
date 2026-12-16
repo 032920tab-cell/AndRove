@@ -1,5 +1,5 @@
 //! Small physics view of the received scene. Does not retain a world snapshot.
-use super::{owned_part_dynamics::Servo, physics_properties as received};
+use super::{owned_part_dynamics::{Loads, Servo}, physics_properties as received};
 pub(crate) use crate::rust_host::geometry::{primitives_overlap, PosedPrimitive};
 use rove_client_core::{
     physics::{received_rotation, OrientedBox, OrientedSurface},
@@ -724,7 +724,7 @@ impl Scene {
             {
                 if let ReadOnlyField::Value(p) = n.parent() {
                     let parent_id = shared_node_id(view, p);
-                    if n.class_name() == "BodyVelocity" {
+                    if matches!(n.class_name(), "BodyVelocity" | "BodyForce") {
                         out.forces.entry(parent_id).or_default().push(n.shared_id());
                     } else {
                         out.unsupported_forces.insert(parent_id);
@@ -809,7 +809,7 @@ impl Scene {
         size: [f64; 3],
         dt: f64,
         gravity: f64,
-        servo: Option<Servo>,
+        loads: Loads,
     ) -> Result<Vec<OrientedSurface>, &'static str> {
         if self.overflow {
             return Err("scene_geometry_budget");
@@ -825,7 +825,7 @@ impl Scene {
         // A tilted corner can extend farther than the longest half-axis.
         let radius = size[0].hypot(size[1]).hypot(size[2]) * 0.5
             + size.into_iter().fold(f64::INFINITY, f64::min).max(1.);
-        let (low, high) = super::owned_part_dynamics::motion_bounds(p, v, dt, gravity, servo);
+        let (low, high) = super::owned_part_dynamics::motion_bounds(p, v, dt, gravity, loads);
         let mut output = Vec::new();
         for item in &self.colliders {
             if item.id == id || item.workspace.as_ref() != root {
@@ -857,44 +857,40 @@ impl Scene {
         }
         Ok(output)
     }
-    pub fn servo(
+    pub fn loads(
         &self,
         view: &WorldView,
         id: &str,
         size: [f64; 3],
-    ) -> Result<Option<Servo>, &'static str> {
+    ) -> Result<Loads, &'static str> {
         if self.unsupported_forces.contains(id) {
             return Err("force_class_unsupported");
         }
         let Some(forces) = self.forces.get(id) else {
-            return Ok(None);
+            return Ok(Loads::default());
         };
-        if forces.len() != 1 {
-            return Err("multiple_velocity_servos_unsupported");
+        let mut motor = None;
+        let mut total = [0.; 3];
+        for force in forces {
+            match view.class_name(force) {
+                Some("BodyForce") => {
+                    let value = field(view, force, "Force").as_ref()
+                        .and_then(vec3_ref).ok_or("body_force_unavailable")?;
+                    for i in 0..3 {
+                        total[i] += value[i];
+                    }
+                }
+                Some("BodyVelocity") => {
+                    if motor.replace(force.as_ref()).is_some() {
+                        return Err("multiple_velocity_servos_unsupported");
+                    }
+                }
+                _ => return Err("force_class_unsupported"),
+            }
         }
-        let force = &forces[0];
-        let scalar = |name| {
-            field(view, force, name)
-                .and_then(|v| v.as_f64())
-                .ok_or("velocity_servo_property_unavailable")
-        };
-        let vector_prop = |name| -> Result<[f64; 3], &'static str> {
-            if let Some(v) = view.get_property(force, name) {
-                return vec3_ref(&v).ok_or("velocity_servo_property_unavailable");
-            }
-            if !received::constructor_known(view, force) {
-                return Err("velocity_servo_property_unavailable");
-            }
-            let class = view
-                .class_name(force)
-                .ok_or("velocity_servo_property_unavailable")?;
-            constructors()["classes"][class]["properties"][name]
-                .get("value")
-                .and_then(vec3_ref)
-                .ok_or("velocity_servo_property_unavailable")
-        };
-        let target = vector_prop("Velocity")?;
-        let max_force = vector_prop("MaxForce")?;
+        if motor.is_none() && total == [0.; 3] {
+            return Ok(Loads::default());
+        }
         // Same mass admission as Python: a received mass, or a complete
         // default-material block's measured constructor mass scaled by volume.
         let mass = if let Some(mass) = view
@@ -919,12 +915,38 @@ impl Scene {
                 vec3_ref(&p["Size"]["value"]).ok_or("constructor_mass_unavailable")?;
             mass * size.into_iter().product::<f64>() / dimensions.into_iter().product::<f64>()
         };
-        Ok(Some(Servo {
-            target,
-            max_force,
-            gain: scalar("P")?,
-            mass,
-        }.validated()?))
+        let acceleration = total.map(|v| v / mass);
+        if acceleration.iter().any(|v| !v.is_finite() || v.abs() > 1e20) {
+            return Err("invalid_body_force");
+        }
+        let servo = motor.map(|force| Self::velocity_servo(view, force, mass)).transpose()?;
+        Ok(Loads { acceleration, servo })
+    }
+
+    fn velocity_servo(view: &WorldView, force: &str, mass: f64) -> Result<Servo, &'static str> {
+        let scalar = |name| {
+            field(view, force, name)
+                .and_then(|v| v.as_f64())
+                .ok_or("velocity_servo_property_unavailable")
+        };
+        let vector_prop = |name| -> Result<[f64; 3], &'static str> {
+            if let Some(v) = view.get_property(force, name) {
+                return vec3_ref(&v).ok_or("velocity_servo_property_unavailable");
+            }
+            if !received::constructor_known(view, force) {
+                return Err("velocity_servo_property_unavailable");
+            }
+            let class = view
+                .class_name(force)
+                .ok_or("velocity_servo_property_unavailable")?;
+            constructors()["classes"][class]["properties"][name]
+                .get("value")
+                .and_then(vec3_ref)
+                .ok_or("velocity_servo_property_unavailable")
+        };
+        let target = vector_prop("Velocity")?;
+        let max_force = vector_prop("MaxForce")?;
+        Servo { target, max_force, gain: scalar("P")?, mass }.validated()
     }
 }
 
@@ -977,7 +999,7 @@ mod tests {
             ]})).unwrap();
             let view = store.view();
             let scene = Scene::build(&view, &parents);
-            let geometry = scene.motion_geometry(&view,"box","ws",[0.,1.,0.],[0.;3],[2.;3],0.02,196.2,None);
+            let geometry = scene.motion_geometry(&view,"box","ws",[0.,1.,0.],[0.;3],[2.;3],0.02,196.2,Default::default());
             if expected {
                 let surfaces = geometry.unwrap();
                 assert_eq!(surfaces.len(),1);
@@ -1062,7 +1084,7 @@ mod tests {
         assert!(Arc::ptr_eq(&forces[0], &force_arc));
         assert_eq!(scene.colliders.capacity(), scene.colliders.len());
         assert_eq!(scene.listeners.capacity(), scene.listeners.len());
-        let servo = scene.servo(&view, "1:5", [4., 1.2, 2.]).unwrap().unwrap();
+        let servo = scene.loads(&view, "1:5", [4., 1.2, 2.]).unwrap().servo.unwrap();
         assert_eq!(servo.target, [0., 2., 0.]);
         assert_eq!(servo.max_force, [4000., 4000., 4000.]);
     }

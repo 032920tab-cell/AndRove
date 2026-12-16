@@ -1,7 +1,13 @@
 //! Bounded isolated-box dynamics, ported from scripts/owned_part_dynamics.py.
-//! Inelastic static contacts and one capped BodyVelocity; no assembly solver.
+//! Inelastic static contacts, world-space BodyForces and one capped BodyVelocity.
 use super::owned_part_poses::PartFrame;
 use rove_client_core::physics::{sweep_aabb_oriented_records, OrientedBox, OrientedSurface};
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Loads {
+    pub acceleration: [f64;3],
+    pub servo: Option<Servo>,
+}
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Servo {
@@ -105,13 +111,15 @@ fn correction(p: [f64; 3], h: [f64; 3], b: OrientedBox) -> Option<(f64, [f64; 3]
 
 fn acceleration(
     v: [f64; 3],
-    servo: Option<Servo>,
+    loads: Loads,
     dt: f64,
     gravity: f64,
     normals: &[[f64; 3]],
 ) -> [f64; 3] {
-    let external = outward([0., -gravity, 0.], normals);
-    let Some(s) = servo else {
+    let mut external = loads.acceleration;
+    external[1] -= gravity;
+    let external = outward(external, normals);
+    let Some(s) = loads.servo else {
         return external;
     };
     // A BodyVelocity is a velocity constraint, not a spring: each step it
@@ -134,14 +142,14 @@ fn acceleration(
 /// Envelope of the unimpeded center path, before the scene expands it
 /// by the body's rotation radius and overlap correction allowance.
 pub(crate) fn motion_bounds(
-    mut p: [f64;3], mut v: [f64;3], mut dt: f64, gravity: f64, servo: Option<Servo>,
+    mut p: [f64;3], mut v: [f64;3], mut dt: f64, gravity: f64, loads: Loads,
 ) -> ([f64;3], [f64;3]) {
     let (mut low, mut high) = (p, p);
-    // Gravity alone is one parabola. A servo can reach its target or
+    // Constant acceleration gives one parabola. A servo can reach its target or
     // reverse on any substep; integrate exactly the same capped impulses.
     while dt > 1e-12 {
-        let h = if servo.is_some() { dt.min(1./240.) } else { dt };
-        let a = acceleration(v, servo, h, gravity, &[]);
+        let h = if loads.servo.is_some() { dt.min(1./240.) } else { dt };
+        let a = acceleration(v, loads, h, gravity, &[]);
         for i in 0..3 {
             let end = v[i] + a[i]*h;
             if (v[i] < 0. && end > 0.) || (v[i] > 0. && end < 0.) {
@@ -174,7 +182,7 @@ fn step(
     frame: &PartFrame, size: [f64; 3], dt: f64, gravity: f64,
     servo: Option<Servo>, surfaces: &[OrientedSurface],
 ) -> Result<PartFrame, &'static str> {
-    step_traced(frame, size, dt, gravity, servo, surfaces, &mut |_, _, _| {})
+    step_traced(frame, size, dt, gravity, Loads { servo, ..Default::default() }, surfaces, &mut |_, _, _| {})
 }
 
 pub(crate) fn step_traced(
@@ -182,7 +190,7 @@ pub(crate) fn step_traced(
     size: [f64; 3],
     dt: f64,
     gravity: f64,
-    servo: Option<Servo>,
+    loads: Loads,
     surfaces: &[OrientedSurface],
     trace: &mut impl FnMut(&PartFrame, [f64;3], f64),
 ) -> Result<PartFrame, &'static str> {
@@ -192,7 +200,7 @@ pub(crate) fn step_traced(
     if frame.angular.iter().any(|v| !v.is_finite() || v.abs() >= 1e9) {
         return Err("invalid_angular_velocity");
     }
-    if let Some(s) = servo {
+    if let Some(s) = loads.servo {
         s.validated()?;
     }
     let (half, basis) = box_basis(size, frame.rotation)?;
@@ -203,7 +211,7 @@ pub(crate) fn step_traced(
         let mut steps = 0;
         while remaining > 1e-12 {
             let h = remaining.min(1. / 240.);
-            let accel = acceleration(result.linear, servo, h, gravity, &[]);
+            let accel = acceleration(result.linear, loads, h, gravity, &[]);
             let start = result.clone();
             let elapsed = crate::rust_host::frame_phases::local_physics::owned_box_flight(
                 &mut result, size, accel, h, surfaces)?;
@@ -318,7 +326,7 @@ pub(crate) fn step_traced(
         total -= left;
         let mut normals = resting_normals.clone();
         for index in 0..=4 {
-            let accel = acceleration(result.linear, servo, left, gravity, &normals);
+            let accel = acceleration(result.linear, loads, left, gravity, &normals);
             let end = std::array::from_fn(|i| result.linear[i] + accel[i] * left);
             let delta = std::array::from_fn(|i| (result.linear[i] + end[i]) * 0.5 * left);
             if dot(delta, delta) <= 1e-28 {
@@ -349,7 +357,7 @@ pub(crate) fn step_traced(
                 n,
             );
             let a = if elapsed > 0. {
-                acceleration(result.linear, servo, elapsed, gravity, &normals)
+                acceleration(result.linear, loads, elapsed, gravity, &normals)
             } else {
                 accel
             };
@@ -375,7 +383,7 @@ pub(crate) fn step_traced(
             ) {
                 let remaining = total + (left - elapsed);
                 if remaining <= 1e-12 { break; }
-                return step_traced(&result, size, remaining, gravity, servo, originals, trace);
+                return step_traced(&result, size, remaining, gravity, loads, originals, trace);
             }
             result.linear = outward(velocity, &[n]);
             let fresh = !normals.iter().any(|old| dot(*old, n) > 1. - 1e-8);
@@ -412,7 +420,8 @@ mod tests {
             target: [-10000., 0., 10000.], max_force: [1600., 400., 0.],
             mass: 2., gain: 1250.,
         };
-        let (low, high) = motion_bounds([0.;3], [100.,0.,-4.], 0.25, 196.2, Some(servo));
+        let loads = Loads { servo: Some(servo), ..Default::default() };
+        let (low, high) = motion_bounds([0.;3], [100.,0.,-4.], 0.25, 196.2, loads);
         // The x-axis reverses at 0.125s; the y-axis holds against gravity
         // and the z-axis is unpowered, regardless of the requested speed.
         assert!((high[0]-6.25).abs()<1e-9 && low[0].abs()<1e-9);
