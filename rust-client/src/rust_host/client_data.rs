@@ -293,6 +293,9 @@ pub trait Provider: 'static {
     /// {AssetId, Schema, RawFeatures, Offset, Scale, MetadataColumns?} records.
     /// Use $buffer_hex for little-endian float32 rows and per-dimension
     /// transforms. Schema has Name, Channels[{Name, Dimensions}], TagColumns?.
+    /// Optional Normalizations maps canonical nonzero signed decimal keys
+    /// (absolute value below 2^53) to {Offset, Scale} buffers of the same
+    /// dimension. Key zero always uses the top-level transform.
     /// `imageAssets` and `imageVersions` take asset and asset version IDs
     /// respectively. Supply {Width, Height, RgbaBase64} with 1–1024 pixels
     /// per side and tightly packed row-major RGBA8 bytes (standard Base64).

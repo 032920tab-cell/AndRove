@@ -145,6 +145,66 @@ fn feature_load_async_yields_for_objects_and_admitted_host_buffers() -> Result<(
 }
 
 #[test]
+fn feature_host_rejects_ambiguous_keys_and_invalid_transforms() -> Result<()> {
+    let (lua,w)=setup()?;
+    let mut tables=json!({});
+    for (i,(key,scale)) in [
+        ("0","0000803f"), ("01","0000803f"), ("9007199254740992","0000803f"),
+        ("2","00000000"), ("3","0000807f"), ("4","00"),
+    ].into_iter().enumerate() {
+        let id=100+i;
+        tables[id.to_string()]=json!({
+            "AssetId":id,"Schema":{"Name":"X","Channels":[{"Name":"X","Dimensions":1}]},
+            "RawFeatures":{"$buffer_hex":"00000000"},"Offset":{"$buffer_hex":"00000000"},
+            "Scale":{"$buffer_hex":"0000803f"},
+            "Normalizations":{(key):{"Offset":{"$buffer_hex":"00000000"},"Scale":{"$buffer_hex":scale}}}
+        });
+    }
+    w.borrow_mut().snapshot["client_api"]=json!({"featureTables":tables});
+    lua.load(r#"
+        local svc=game:GetService("FeatureMatchingService")
+        for id=100,105 do
+            local ok,err=pcall(svc.LoadAsync,svc,Content.fromAssetId(id))
+            assert(not ok and string.find(tostring(err),"feature"),tostring(err))
+        end
+    "#).exec()
+}
+
+#[test]
+fn feature_host_normalizations_are_scoped_to_each_search_plan() -> Result<()> {
+    let (lua,w)=setup()?;
+    let s=scheduler_for(&lua)?;
+    w.borrow_mut().snapshot["client_api"]=json!({"featureTables":{
+        "47":{"AssetId":47,"Schema":{"Name":"Motion","Channels":[{"Name":"XY","Dimensions":2}]},
+            "RawFeatures":{"$buffer_hex":"0000004000000000000000000000803f"},
+            "Offset":{"$buffer_hex":"0000000000000000"},"Scale":{"$buffer_hex":"0000803f0000803f"},
+            "Normalizations":{"4294967297":{"Offset":{"$buffer_hex":"0000803f00000000"},
+                "Scale":{"$buffer_hex":"000080400000803f"}}}}
+    }});
+    lua.load(r#"
+        svc=game:GetService("FeatureMatchingService")
+        task.spawn(function() host=svc:LoadAsync(Content.fromAssetId(47)) end)
+    "#).exec()?;
+    tick(&lua,&s);
+    lua.load(r#"
+        local q=buffer.create(8)
+        local named,default=svc:CreateSearchParams(),svc:CreateSearchParams()
+        named.NormalizationKey=4294967297
+        named.ReturnChannelCosts=true
+        local hit=host:Search(q,named).Results[1]
+        assert(hit.Row==0 and hit.Distance==.5 and hit.ChannelCosts.XY==.25)
+        local batch=host:SearchBatch({q,q},nil,{default,named})
+        assert(batch[1].Results[1].Row==1 and batch[2].Results[1].Row==0)
+        named.MaxDistance=.4
+        assert(#host:SearchBatch({q},named)[1].Results==0)
+        named.NormalizationKey=1
+        assert(not pcall(host.Search,host,q,named))
+        assert(host:Search(q).Results[1].Row==1)
+        assert(buffer.readf32(host:StandardizeQuery(q),0)==0)
+    "#).exec()
+}
+
+#[test]
 fn local_feature_search_ranks_filters_and_batches_independent_queries() -> Result<()> {
     let (lua, _w) = setup()?;
     lua.load(r#"

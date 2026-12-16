@@ -98,12 +98,13 @@ end
 
 -- Local layout convention: raw query and stored rows use the same units.
 -- Standardize deltas by the per-dimension scale before scoring.
-local function standardize(data,query,validateOnly)
+local function standardize(data,query,validateOnly,transform)
+    transform=transform or data
     assert(buffer.len(query)==data.stride,"Invalid query dimensions")
     local result=not validateOnly and buffer.create(data.stride)
     for i=0,data.stride-4,4 do
-        local value=buffer.readf32(query,i)-buffer.readf32(data.offset,i)
-        local scale=finite(buffer.readf32(data.scale,i))
+        local value=buffer.readf32(query,i)-buffer.readf32(transform.offset,i)
+        local scale=finite(buffer.readf32(transform.scale,i))
         local normalized=finite(value/scale)
         if result then
             buffer.writef32(result,i,normalized)
@@ -149,7 +150,9 @@ end
 local function prepare(data,p)
     assert(typeof(p)=="Object" and p.ClassName=="FeatureSearchParams","Expected FeatureSearchParams")
     assert(p.MaxResults>0 and p.MaxDistance>=0 and p.AnchorCostScale>=0,"Invalid search limits")
-    assert(p.NormalizationKey==0,"Named normalization unavailable for local feature tables")
+    local key=p.NormalizationKey
+    local transform=if key==0 then data else data.transforms and data.transforms[key]
+    assert(transform,"Unknown feature normalization key")
     local weights=p:GetChannelWeights()
     local channels={}
     local start=0
@@ -177,14 +180,15 @@ local function prepare(data,p)
     end
     local random=p.SelectionMode==Enum.FeatureSelectionMode.WeightedRandom
     assert(not random or p.SelectionTemperature>0,"Invalid selection temperature")
-    return {channels=channels,filters=filters,biases=biases,fields=p:GetReturnedFields(),
+    return {transform=transform,channels=channels,filters=filters,biases=biases,fields=p:GetReturnedFields(),
         costs=p.ReturnChannelCosts,limit=p.MaxResults,maxCost=p.MaxDistance^2,
         anchor=p.AnchorRow,ignore=p.AnchorIgnoresTagFilters,scale=p.AnchorCostScale,
         random=random,seed=p.SelectionSeed,temp=p.SelectionTemperature}
 end
 
 local function search(data,query,plan)
-    standardize(data,query,true)
+    standardize(data,query,true,plan.transform)
+    local scale=plan.transform.scale
     local rng=plan.random and Random.new(plan.seed)
     local hits={}
     local function distance(row,parts)
@@ -196,7 +200,7 @@ local function search(data,query,plan)
                 -- The offset cancels. Subtract before scaling so identical
                 -- inputs stay exact even when the quotient rounds in float32.
                 local x=buffer.readf32(data.raw,base+i)-buffer.readf32(query,i)
-                local delta=x/buffer.readf32(data.scale,i)
+                local delta=x/buffer.readf32(scale,i)
                 sum+=delta*delta
             end
             sum*=c.weight
@@ -334,6 +338,24 @@ function M.LoadAsync(svc,source)
         local asset=readHost("featureTables",key)
         assert(type(asset)=="table" and asset.AssetId==tonumber(key),"Feature table unavailable")
         data=featureData(asset.Schema,asset.RawFeatures,asset.Offset,asset.Scale,asset.MetadataColumns,true)
+        if asset.Normalizations~=nil then
+            assert(type(asset.Normalizations)=="table","Expected feature normalization map")
+            local bytes=buffer.len(data.raw)+2*data.stride
+            data.transforms={}
+            for name,t in asset.Normalizations do
+                local id=type(name)=="string" and #name<=17 and tonumber(name)
+                assert(id and id~=0 and math.abs(id)<2^53 and string.format("%.0f",id)==name,
+                    "Invalid feature normalization key")
+                bytes+=2*data.stride
+                assert(bytes<=maxBytes and type(t)=="table" and buffer.len(t.Offset)==data.stride
+                    and buffer.len(t.Scale)==data.stride,"Invalid feature normalization buffers")
+                for i=0,data.stride-4,4 do
+                    finite(buffer.readf32(t.Offset,i))
+                    assert(finite(buffer.readf32(t.Scale,i))~=0,"Zero feature scale")
+                end
+                data.transforms[id]={offset=t.Offset,scale=t.Scale}
+            end
+        end
     end
     return makeSession(svc,data)
 end
