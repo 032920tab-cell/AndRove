@@ -299,7 +299,7 @@ impl Simulation {
                                 }
                             }
                         }
-                        "Parent" | "Attachment0" | "Anchored" | "CanCollide" | "CanTouch" | "Size" | "size"
+                        "Parent" | "Attachment0" | "Attachment1" | "Anchored" | "CanCollide" | "CanTouch" | "Size" | "size"
                         | "Shape" | "shape" | "CollisionGroup" | "CollisionGroupId"
                         | "CollisionGroupReplicate" | "CollisionGroupData" | "CollisionGroups" => self.dirty = true,
                         "Enabled" | "Part0" | "Part1"
@@ -974,6 +974,58 @@ fn parse_guid(id: &str) -> Option<(u32, u32)> {
 mod scene_cache_tests {
     use super::*;
     use rove_client_core::world::WorldStore;
+
+    #[test]
+    fn owned_spring_constraint_reacts_and_limits_in_both_orders() {
+        let parents = HashMap::from([("Part".into(),"BasePart".into()),
+            ("SpringConstraint".into(),"Constraint".into())]);
+        for reverse in [false,true] {
+            for (fixed,free,limit,cap,arm) in [(false,2.,false,48.,0.),(true,6.,false,48.,0.),
+                (false,2.,false,1e6,0.),(false,4.,true,0.,0.),(true,4.,true,0.,0.),
+                (false,2.,false,1e6,1.),(true,2.,false,1e6,1.)] {
+                let (a,b) = if reverse {("b","a")} else {("a","b")};
+                let store = created(json!([
+                    {"id":"ws","class_name":"Workspace","properties":{"Gravity":0.}},
+                    {"id":"1:1","class_name":"Part","parent":"ws","received_creation_complete":true,
+                        "properties":{"Mass":2.,"Size":{"$vector3":[2,2,2]},"NetworkOwnerV3":9,"CanCollide":false}},
+                    {"id":"1:2","class_name":"Part","parent":"ws","received_creation_complete":true,
+                        "properties":{"Mass":4.,"Size":{"$vector3":[2,2,2]},"NetworkOwnerV3":9,"CanCollide":false,
+                            "Anchored":fixed,"CFrame":{"position":[4,0,0],"rotation_id":2}}},
+                    {"id":"a","class_name":"Attachment","parent":"1:1","properties":{
+                        "CFrame":{"position":[0,arm,0],"rotation_id":2}}},
+                    {"id":"b","class_name":"Attachment","parent":"1:2","properties":{
+                        "CFrame":{"position":[0,arm,0],"rotation_id":2}}},
+                    {"id":"spring","class_name":"SpringConstraint","parent":"ws","received_creation_complete":true,
+                        "properties":{"Enabled":true,"Attachment0":{"$ref":a},"Attachment1":{"$ref":b},
+                            "Stiffness":120.,"Damping":12.,"FreeLength":free,"MaxForce":cap,
+                            "LimitsEnabled":limit,"MinLength":1.,"MaxLength":3.}}
+                ]));
+                let view = store.view();
+                let mut owner = OwnedPartPoses::default();
+                for (id,x) in [("1:1",0.),("1:2",4.)] {
+                    if fixed && x>0. { continue; }
+                    owner.observe(&[json!({"kind":"OwnedPartCFrame","instance_id":id,"received_sequence":6,
+                        "created_sequence":view.read_only_node(id).unwrap().created_sequence(),"received_owner":9,
+                        "cframe":{"$cframe":{"position":[x,0,0],"rotation":[1,0,0,0,1,0,0,0,1]}}})]);
+                }
+                owner.advance(&view,&parents,9,true,0.);
+                let h = 1./240.;
+                let step = owner.advance(&view,&parents,9,true,h);
+                assert_eq!(step.parts.len(),if fixed {1} else {2},"{}",owner.report());
+                let v = step.parts[0].linear[0];
+                let inv = (if fixed {0.5} else {0.75})*(1.+1.5*arm*arm);
+                let impulse = if limit {1./(h*inv)} else {
+                    (120.*(4.-free)/(1.+h*(12.+120.*h)*inv)).clamp(-cap,cap)*h
+                };
+                assert!((v-impulse/2.).abs()<1e-7,"{reverse} {fixed} {v} {impulse}");
+                assert!((step.parts[0].angular[2]+arm*impulse*0.75).abs()<1e-7);
+                if !fixed {
+                    assert!((v+2.*step.parts[1].linear[0]).abs()<1e-7);
+                    assert!((step.parts[1].angular[2]-arm*impulse*0.375).abs()<1e-7);
+                }
+            }
+        }
+    }
 
     #[test]
     fn owned_alignment_reacts_at_both_attachments_and_splits_rigid_correction() {

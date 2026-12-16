@@ -681,6 +681,40 @@ fn attachment_pose(view: &WorldView, id: &str, part: &str) -> Option<crate::char
     None
 }
 
+type SpringEnd = (String,[f64;3]);
+
+fn spring_ends(view:&WorldView,id:&str) -> Option<(SpringEnd,SpringEnd)> {
+    if field(view,id,"Enabled")==Some(json!(false)) { return None; }
+    let root = workspace(view,id)?;
+    let endpoint = |key| {
+        let reference = view.get_property(id,key)?;
+        let socket = reference["$ref"].as_str()?;
+        let part = attachment_part(view,socket)?;
+        if workspace(view,part)? != root { return None; }
+        Some((part.to_owned(),attachment_pose(view,socket,part)?.0))
+    };
+    let (a,b) = (endpoint("Attachment0")?,endpoint("Attachment1")?);
+    (a.0!=b.0).then_some((a,b))
+}
+
+fn spring_drive(view:&WorldView,id:&str,offset:[f64;3],target:[f64;3])
+    -> Option<crate::rust_host::frame_phases::local_physics::OwnedPosition> {
+    let number = |key,default:f64| match field(view,id,key) {
+        Some(v) if key=="MaxForce" && v["$number"]=="inf" => Some(f64::INFINITY),
+        Some(v) => Some(v.as_f64()?.max(0.)),
+        None => received::constructor_known(view,id).then_some(default),
+    };
+    let limits = if field(view,id,"LimitsEnabled")==Some(json!(true)) {
+        let min = number("MinLength",0.)?;
+        Some((min,number("MaxLength",5.)?.max(min)))
+    } else { None };
+    Some(crate::rust_host::frame_phases::local_physics::OwnedPosition {
+        offset,target,support:[0.;3],pivot:None,centered:false,axes:None,
+        gain:0.,speed:f64::INFINITY,force:number("MaxForce",f64::INFINITY)?,
+        spring:Some((number("Stiffness",0.)?,number("Damping",0.)?,number("FreeLength",1.)?,limits)),
+    })
+}
+
 enum Physical {
     Mass(f64),
     Surface([f64;6]),
@@ -820,6 +854,17 @@ impl Scene {
                 if let ReadOnlyField::Value(p) = n.parent() {
                     listeners.insert(shared_node_id(view, p));
                 }
+            }
+            if n.class_name()=="SpringConstraint" {
+                let Some(root) = node_workspace(view,&n) else { return };
+                for key in ["Attachment0","Attachment1"] {
+                    let Some(reference) = n.property(key) else { continue };
+                    let Some(part) = reference["$ref"].as_str().and_then(|a|attachment_part(view,a)) else { continue };
+                    if workspace(view,part).as_ref()==Some(&root) {
+                        out.forces.entry(shared_node_id(view,part)).or_default().push(n.shared_id());
+                    }
+                }
+                return;
             }
             if matches!(n.class_name(), "VectorForce" | "Torque" | "AngularVelocity" | "LinearVelocity" | "AlignOrientation" | "AlignPosition") {
                 let Some(root) = node_workspace(view, &n) else { return };
@@ -1014,6 +1059,16 @@ impl Scene {
             .flat_map(|(first,drives)| drives.iter().map(move |drive| (first,drive)));
         for (first,drive) in candidates {
             let class = view.class_name(drive);
+            if class==Some("SpringConstraint") {
+                let Some((a,b)) = spring_ends(view,drive) else { continue };
+                if first.as_ref()!=a.0 || !active(&b.0) { continue; }
+                let Some(d) = spring_drive(view,drive,a.1,b.1) else { continue };
+                let row = ReactionDrive { id:drive.clone(),linear:None,angular:None,
+                    alignment:Some(Alignment::Position(d)),reference_axes:false };
+                rows.push(Reaction { contact:None,reacts:true,first:first.clone(),
+                    second:shared_node_id(view,&b.0),drive:Some(Box::new(row)) });
+                continue;
+            }
             let align = matches!(class,Some("AlignPosition"|"AlignOrientation"));
             let mode = if align { enum_field(view,drive,"Mode",1) } else { enum_field(view,drive,"RelativeTo",2) };
             if !(align || matches!(class,Some("AngularVelocity"|"LinearVelocity")))
@@ -1091,6 +1146,23 @@ impl Scene {
         for force in forces {
             if coupled.iter().any(|r| r.drive.as_ref().is_some_and(|d| d.id == *force)) { continue; }
             match view.class_name(force) {
+                Some("SpringConstraint") => {
+                    let Some((mut a,mut b)) = spring_ends(view,force) else { continue };
+                    if a.0!=id { std::mem::swap(&mut a,&mut b); }
+                    if field(view,&b.0,"Anchored")!=Some(json!(true)) {
+                        return Err("spring_requires_coupled_body");
+                    }
+                    let missing = "spring_reference_unavailable";
+                    let base = crate::character_contacts::received_frame(view,&b.0).ok_or(missing)?;
+                    let goal = crate::character_contacts::mul(&base,&(b.1,rove_client_core::physics::IDENTITY_ROTATION)).0;
+                    let mut d = spring_drive(view,force,a.1,goal).ok_or(missing)?;
+                    let node = view.read_only_node(&b.0).ok_or(missing)?;
+                    if let Some(m) = crate::live_physics::SurfaceMotion::received(view,&node,base.0) {
+                        d.support = m.linear;
+                        if m.spin != [0.;3] { d.pivot = Some((m.center,m.spin)); }
+                    }
+                    positions.push(d);
+                }
                 Some(class @ ("VectorForce" | "Torque" | "AngularVelocity" | "LinearVelocity" | "AlignOrientation" | "AlignPosition")) => {
                     let missing = "attachment_force_unavailable";
                     if !field(view,force,"Enabled").and_then(|v| v.as_bool()).ok_or(missing)? {
@@ -1327,7 +1399,7 @@ impl Scene {
             let max = if rigid || limits.is_some() { f64::INFINITY } else { number("MaxForce")? };
             if max > 0. {
                 return Ok(Some(Alignment::Position(crate::rust_host::frame_phases::local_physics::OwnedPosition {
-                    target, support, pivot:None, offset: arm, axes: limits, force: max,
+                    target, support, spring:None, pivot:None, offset: arm, axes: limits, force: max,
                     centered: flag("ApplyAtCenterOfMass")?,
                     gain: if rigid { f64::INFINITY } else { number("Responsiveness")?.clamp(1.,200.)*0.8 },
                     speed: if rigid { f64::INFINITY } else { number("MaxVelocity")?.max(0.) },

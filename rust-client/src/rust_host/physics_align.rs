@@ -4,6 +4,8 @@ use super::*;
 
 #[derive(Debug)]
 pub(crate) struct OwnedPosition {
+    /// Stiffness, damping, rest length and optional hard travel stops.
+    pub spring: Option<(f64,f64,f64,Option<(f64,f64)>)>,
     pub offset: [f64;3],
     pub target: [f64;3],
     pub support: [f64;3],
@@ -19,7 +21,8 @@ impl OwnedPosition {
     pub(crate) fn reach(&self, p: [f64;3], dt: f64) -> f64 {
         let spin_speed = self.pivot.map_or(0., |(center,spin)|
             len3(cross3(spin,sub3(self.target,center))));
-        (len3(sub3(self.target,p)) + len3(self.offset)).min(self.speed*dt)
+        let extension = self.spring.map_or(0.,|(_,_,rest,limits)| rest.max(limits.map_or(0.,|l| l.0)));
+        (len3(sub3(self.target,p)) + len3(self.offset) + extension).min(self.speed*dt)
             + (len3(self.support)+spin_speed)*dt + len3(self.offset)
     }
 
@@ -67,7 +70,25 @@ impl OwnedPosition {
         let response = |impulse| add3(scale3(impulse,inv_mass),
             add3(cross3(spin(impulse),arm),cross3(spin_b(impulse),arm_b)));
         let unit = [[1.,0.,0.],[0.,1.,0.],[0.,0.,1.]];
-        let next = if let Some((limits,axes,local)) = self.axes {
+        let next = if let Some((stiffness,damping,rest,limits)) = self.spring {
+            let separation = sub3(goal,point);
+            let length = len3(separation);
+            let axis = if length > 1e-6 { scale3(separation,length.recip()) } else { [0.,1.,0.] };
+            let inverse = dot3(axis,response(axis));
+            // Recover the rate before this row's accumulated impulse.
+            // Implicit damping includes compliance at both attachment arms.
+            let rate = dot3(axis,add3(sub3(support,current),response(old)));
+            let drag = damping + stiffness*h;
+            let force = (stiffness*(length-rest)+drag*rate)/(1.+h*drag*inverse);
+            if !force.is_finite() || !(inverse>0.) { return Err("spring_response_invalid"); }
+            let mut impulse = h*force.clamp(-self.force,self.force);
+            if let Some((min,max)) = limits {
+                // Hard stops are independent of the actuator's force cap.
+                let predicted = length+h*(rate-inverse*impulse);
+                impulse += (predicted-predicted.clamp(min,max))/(h*inverse);
+            }
+            add3(old,scale3(sub3(scale3(axis,impulse),old),relax))
+        } else if let Some((limits,axes,local)) = self.axes {
             let basis = if local { mul_mat(rot,&axes) } else if reference_axes {
                 mul_mat(&other.ok_or("alignment_reference_missing")?.0.rotation,&axes)
             } else { axes };
