@@ -613,7 +613,7 @@ pub(super) fn wake(
     };
     // Moved descendants can enter unchanged water outside this frame's flood bounds.
     let rescan = watch.header.is_some_and(|mark| {
-        fluid_subtrees_need_scan(&w, mark, true, |id| consider(id, &[]))
+        subtrees_need_scan(&w, mark, true, |id| consider(id, &[]))
     });
     // Changed parts may have moved into unchanged water in the same
     // frame. Only restrict the extra flood scan, never those direct edits.

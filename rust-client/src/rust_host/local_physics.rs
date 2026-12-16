@@ -309,6 +309,7 @@ struct LocalPhysicsState {
     sleeping: HashMap<String, SleepingBody>,
     sleeping_groups: compound::SleepingGroups,
     sleep_cursor: Option<(u64, u64)>,
+    sleep_headers: Option<world::HeaderMark>,
     sleep_rules: geometry::GroupRules,
     sleep_destroy_height: Option<f64>,
     sleep_exclusions: ExclusionPairs,
@@ -1009,6 +1010,7 @@ impl LocalPhysicsState {
         self.water = physics_water::Watch::default();
         self.wind = air::Watch::default();
         self.sleep_cursor = None;
+        self.sleep_headers = None;
         self.sleep_rules = geometry::GroupRules::default();
         self.sleep_destroy_height = None;
         self.sleep_exclusions.clear();
@@ -1418,6 +1420,22 @@ fn refresh_sleepers(ctx: &world::WorldRef, state: &mut LocalPhysicsState, worksp
         })
     });
     state.sleep_cursor = Some(w.nodes.sync_cursor());
+    // A folder moved into Workspace brings fixed colliders with it, but
+    // only the folder itself is journaled. Include the incoming parts in
+    // the normal bounds checks. A lost or oversized journal must not
+    // leave sleeping bodies embedded in an unobserved collider.
+    let headers = w.nodes.header_mark();
+    let previous = state.sleep_headers.replace(headers);
+    let known = known && (state.sleeping.is_empty() || same_hierarchy
+        || previous == Some(headers) || previous.is_some_and(|mark| {
+            !subtrees_need_scan(&w, mark, false, |id| {
+                if w.nodes.class_name(id).is_some_and(|class| world::class_is_a_pub(class, "BasePart"))
+                    && in_world_root(&w, id, workspace)
+                {
+                    if let Some(key) = w.nodes.shared_id(id) { changed.insert(key); }
+                }
+            })
+        }));
     // A disabled, destroyed or reparented constraint may no longer expose
     // either endpoint. Compare effective pairs, not constraint identities:
     // duplicate rules must not wake a stack until the last one goes away.
@@ -5058,6 +5076,7 @@ fn run_simulation(
         let mut st = state_rc.borrow_mut();
         let w = ctx.borrow();
         st.sleep_cursor = Some(w.nodes.sync_cursor());
+        st.sleep_headers = Some(w.nodes.header_mark());
         st.sleep_rules = no_collide.rules();
         st.sleep_destroy_height = destroy_height;
         st.sleep_exclusions = std::mem::take(&mut no_collide.pairs);
@@ -8216,7 +8235,7 @@ fn collect_world_root_descendants(ctx: &world::WorldRef, world_root_id: &str, sc
 
 // Reparenting only journals the moved object's header. Visit its descendants
 // as well, falling back to one world scan on large edits or a stale journal.
-fn fluid_subtrees_need_scan(
+fn subtrees_need_scan(
     w: &world::World,
     mark: world::HeaderMark,
     terrain_sensitive: bool,
@@ -10002,6 +10021,61 @@ mod tests {
         "#).exec().unwrap();
         pump_frames(&lua,&ctx,&sched,2,1./60.);
         lua.load("assert(workspace:GetNumAwakeParts()==2, 'assembly did not wake')").exec().unwrap();
+    }
+
+    #[test]
+    fn incoming_folder_sensor_wakes_only_overlapping_sleepers() {
+        let (lua, ctx, sched) = setup_world(vec![]);
+        lua.load(r#"
+            local preview = Instance.new("WorldModel", workspace)
+            folder = Instance.new("Folder", preview)
+            sensor = Instance.new("Part", Instance.new("Model", folder))
+            sensor.Anchored = true
+            sensor.CanCollide = false
+            sensor.Size = Vector3.one * 4
+            sensor.Position = Vector3.yAxis
+            platform = Instance.new("Part", Instance.new("Folder", preview))
+            platform.Anchored = true
+            platform.CanTouch = false
+            platform.Size = Vector3.new(6,1,6)
+            platform.Position = Vector3.zero
+            local function box(x)
+                local p = Instance.new("Part", workspace)
+                p.Size = Vector3.one * 2
+                p.Position = Vector3.new(x,3,0)
+                p.CustomPhysicalProperties = PhysicalProperties.new(1,.5,0)
+                p.AssemblyLinearVelocity = -Vector3.yAxis
+                return p
+            end
+            nearBox, farBox = box(0), box(20)
+            hits = 0
+            sensor.Touched:Connect(function(p)
+                if p == nearBox then hits += 1 end
+            end)
+        "#).exec().unwrap();
+        pump_frames(&lua,&ctx,&sched,45,1./60.);
+        assert_eq!(ensure_state(&lua).borrow().sleeping.len(), 2);
+        lua.load("folder.Parent = workspace").exec().unwrap();
+        pump_frames(&lua,&ctx,&sched,3,1./60.);
+        lua.load(r#"
+            assert(hits == 1, "incoming sensor missed sleeping body: "..hits)
+            local contacts = sensor:GetTouchingParts()
+            assert(#contacts == 1 and contacts[1] == nearBox)
+            platform.Parent.Parent = workspace
+        "#).exec().unwrap();
+        let state = ensure_state(&lua);
+        {
+            let mut st = state.borrow_mut();
+            assert_eq!(st.sleeping.len(), 2);
+            refresh_sleepers(&ctx, &mut st, "ws");
+            assert_eq!(st.sleeping.len(), 1, "only the nearby box should wake");
+            assert!(st.sleeping.values().next().unwrap().bounds.min[0] > 15.);
+        }
+        pump_frames(&lua,&ctx,&sched,4,1./60.);
+        lua.load(r#"
+            assert(nearBox.Position.Y > 1.49, "box embedded in platform")
+            assert(math.abs(farBox.Position.Y - 1) < .01)
+        "#).exec().unwrap();
     }
 
     #[test]

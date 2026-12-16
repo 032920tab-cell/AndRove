@@ -483,7 +483,7 @@ pub(super) fn wake(
         }
     };
     if changed
-        || state.wind.header.is_none_or(|mark| fluid_subtrees_need_scan(&w, mark, false, &mut consider))
+        || state.wind.header.is_none_or(|mark| subtrees_need_scan(&w, mark, false, &mut consider))
         || !state
             .wind
             .cursor
