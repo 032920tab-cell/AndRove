@@ -5220,6 +5220,54 @@ fn opposing_legacy_velocity_drives_cancel_in_either_order() {
 }
 
 #[test]
+fn damped_followers_share_a_leader_with_multiple_passive_servos() {
+    run(r#"
+        local q,b=body(10)
+        local r,c=body(20)
+        local function damp(part,rate)
+            local s=Instance.new("BodyPosition",part)
+            s.P,s.D=0,rate
+            s.MaxForce=v(1e7,0,0)
+            return s
+        end
+        local function follow(part,attachment)
+            damp(part,999520)
+            local motor=Instance.new("LinearVelocity",part)
+            motor.Attachment0,motor.Attachment1=attachment,c
+            motor.RelativeTo=Enum.ActuatorRelativeTo.Attachment1
+            motor.ReactionForceEnabled=false
+            motor.ForceLimitsEnabled=false
+            motor.VectorVelocity=v(1,0,0)
+            return motor
+        end
+        local left,right=follow(p,a),follow(q,b)
+        local s,t=damp(r,120),damp(r,360)
+        r.AssemblyLinearVelocity=v(4,0,0)
+        step()
+        near(r.AssemblyLinearVelocity,v(2,0,0),"damped lead")
+        near(s:GetLastForce()+t:GetLastForce(),v(-960,0,0),"lead load")
+        for _,m in {left,right} do
+            near(m.Parent.AssemblyLinearVelocity,v(3,0,0),"shared reference speed")
+            near(m:GetDebugAppliedForce(0),v(3e6,0,0),"follower load")
+            near(m:GetDebugAppliedForce(1),Vector3.zero,"passive reference")
+        end
+        -- One brake saturates, changing the common reference. Reverse
+        -- travel and cap only the left follower on the next step.
+        t.MaxForce=v(120,0,0)
+        r.AssemblyLinearVelocity=v(-4,0,0)
+        p.AssemblyLinearVelocity,q.AssemblyLinearVelocity=Vector3.zero,Vector3.zero
+        left.ForceLimitsEnabled=true
+        left.MaxForce=500000
+        step()
+        near(r.AssemblyLinearVelocity,v(-3,0,0),"capped brake")
+        near(p.AssemblyLinearVelocity,v(-.5,0,0),"capped follower")
+        near(q.AssemblyLinearVelocity,v(-2,0,0),"independent branch")
+        near(s:GetLastForce(),v(360,0,0),"free brake")
+        near(t:GetLastForce(),v(120,0,0),"limited brake")
+    "#);
+}
+
+#[test]
 fn damped_follower_tracks_final_reference_speed_without_back_driving() {
     run(r#"
         local q,b=body(10)

@@ -686,6 +686,15 @@ impl Coupled {
                     path.clear();
                     continue;
                 }
+                // A single servo is already applied in the uncoupled
+                // pass. Multiple servos share a block: solve that block
+                // before the first follower reads its lead velocity.
+                let lead = &mut degree[i];
+                if lead.servos > 1 && lead.servos == lead.count[0] && lead.count[1] == 0 {
+                    let first = linear.rows.partition_point(|r| r.body < i);
+                    linear.isolated.push(first..first + lead.servos);
+                    lead.servos = 0; // Other branches share this solution.
+                }
                 for body in path.drain(..).rev() {
                     let first = linear.rows.partition_point(|r| r.body < body);
                     linear.isolated.push(first..first + degree[body].count[0]);
@@ -1001,6 +1010,8 @@ impl Coupled {
                         _ => None,
                     })
             else {
+                let dv = Self::servo_block(&mut self.rows[range.clone()], body, h);
+                bodies[i].lin_vel = add3(body.lin_vel, dv);
                 continue;
             };
             let basis = rows[index].basis;
