@@ -33,6 +33,8 @@ mod loads;
 mod align;
 #[path = "physics_orientation.rs"]
 mod orientation;
+pub(crate) use orientation::OwnedOrientation;
+pub(crate) use physics_angular::aligned_spin;
 #[path = "physics_line.rs"]
 mod physics_line;
 #[path = "physics_torsion.rs"]

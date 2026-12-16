@@ -15,7 +15,7 @@ pub(super) struct Drive {
     torque: f64,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub(super) enum Target {
     All([f64; 3]),
     Angle([f64; 3], f64),
@@ -35,6 +35,11 @@ impl Target {
             let dw = body.spin(axis);
             other.map_or(dw, |b| add3(dw, b.spin(axis)))
         };
+        self.response_with(spin, |axis| body.momentum(axis), other.is_some())
+    }
+
+    fn response_with(self, spin: impl Fn([f64;3])->[f64;3], momentum: impl Fn([f64;3])->[f64;3],
+        coupled: bool) -> [[f64;3];3] {
         let unit = [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]];
         if let Self::Angle(axis, _) = self {
             let inverse = dot3(axis, spin(axis));
@@ -43,11 +48,11 @@ impl Target {
             }
             return axis.map(|component| scale3(axis, component / inverse));
         }
-        let mut mass = if other.is_some() {
+        let mut mass = if coupled {
             let inverse = unit.map(spin);
             unit.map(|axis| geometry::assembly_inertia::solve(inverse, axis).unwrap_or_default())
         } else {
-            unit.map(|axis| body.momentum(axis))
+            unit.map(momentum)
         };
         if let Self::FreeTwist(axis, _) = self {
             // Let the twist rate change just enough to give zero axial impulse.
@@ -164,9 +169,13 @@ impl Drive {
     // Geometry stays fixed during velocity iterations; the free components
     // of relative spin must still be sampled on every iteration.
     pub(super) fn target(&self, body: &SimulatedAssembly, h: f64) -> Option<(Target, f64)> {
-        let from = mul_mat(&body.rot, &self.rotation);
+        self.target_at(body.pos, &body.rot, h)
+    }
+
+    fn target_at(&self, pos: [f64;3], rot: &[f64;9], h: f64) -> Option<(Target,f64)> {
+        let from = mul_mat(rot, &self.rotation);
         let goal = if self.frame.has_reference() {
-            self.frame.basis(&body.rot)
+            self.frame.basis(rot)
         } else {
             self.goal
         };
@@ -177,7 +186,7 @@ impl Drive {
         } else {
             let x = col0(&from);
             let y = if let Some(point) = self.look {
-                let vector = sub3(point, add3(body.pos, mul_mat_vec(&body.rot, self.offset)));
+                let vector = sub3(point, add3(pos, mul_mat_vec(rot, self.offset)));
                 if len3(vector) < 1e-9 {
                     return None;
                 }
@@ -202,5 +211,51 @@ impl Drive {
             }
         };
         Some((desired, self.torque * h))
+    }
+}
+
+pub(crate) struct OwnedOrientation {
+    drive: Drive,
+    support: [f64;3],
+}
+
+impl std::fmt::Debug for OwnedOrientation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OwnedOrientation").field("kind",&self.drive.kind).finish()
+    }
+}
+
+impl OwnedOrientation {
+    pub(crate) fn new(offset: [f64;3], rotation: [f64;9], goal: [f64;9], support: [f64;3],
+        kind: i64, look: Option<[f64;3]>, gain: f64, speed: f64, torque: f64) -> Self {
+        Self { drive: Drive { frame: velocity::Frame::simple(false), offset, rotation, goal,
+            kind, look, gain, speed, torque }, support }
+    }
+
+    pub(crate) fn prepare(&self, pos: [f64;3], rot: &[f64;9], h: f64, inverse: [f64;3])
+        -> Option<OwnedCorrection> {
+        let (target,cap) = self.drive.target_at(pos,rot,h)?;
+        let apply = |v, inv| {
+            let local = mul_mat_vec(&transpose_mat(rot),v);
+            mul_mat_vec(rot,std::array::from_fn(|i|
+                if inv { local[i]*inverse[i] } else { local[i]/inverse[i] }))
+        };
+        let matrix = target.response_with(|v| apply(v,true),|v| apply(v,false),false);
+        Some(OwnedCorrection { target, matrix, cap, support: self.support })
+    }
+}
+
+pub(crate) struct OwnedCorrection {
+    target: Target,
+    matrix: [[f64;3];3],
+    cap: f64,
+    support: [f64;3],
+}
+
+impl OwnedCorrection {
+    pub(super) fn project(&self, speed: [f64;3], previous: [f64;3], relaxation: f64) -> [f64;3] {
+        let delta = self.target.correction(sub3(speed,self.support));
+        let impulse = geometry::assembly_inertia::multiply(self.matrix,delta);
+        align::cap(add3(previous,scale3(impulse,relaxation)),self.cap)
     }
 }

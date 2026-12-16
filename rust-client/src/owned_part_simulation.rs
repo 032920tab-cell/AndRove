@@ -658,6 +658,8 @@ impl Simulation {
                             "local_owned_part_body_position_model"
                         } else if loads.servo.is_some() {
                             "local_owned_part_body_velocity_model"
+                        } else if !loads.orientations.is_empty() {
+                            "local_owned_part_align_orientation_model"
                         } else if loads.angular.is_some() {
                             "local_owned_part_angular_drive_model"
                         } else if !loads.world_moments.is_empty() {
@@ -849,6 +851,50 @@ fn parse_guid(id: &str) -> Option<(u32, u32)> {
 mod scene_cache_tests {
     use super::*;
     use rove_client_core::world::WorldStore;
+
+    #[test]
+    fn owned_align_orientation_caps_torque_tracks_reference_and_leaves_twist_free() {
+        let parents = HashMap::from([("Part".into(),"BasePart".into()),
+            ("AlignOrientation".into(),"Constraint".into())]);
+        let mut store = created(json!([
+            {"id":"ws","class_name":"Workspace","properties":{}},
+            {"id":"box","class_name":"Part","parent":"ws","properties":{"Mass":2.}},
+            {"id":"a","class_name":"Attachment","parent":"box","properties":{"CFrame":{
+                "position":[0,1,0],"rotation":[1,0,0,0,1,0,0,0,1]}}},
+            {"id":"base","class_name":"Part","parent":"ws","properties":{"Anchored":true,
+                "AssemblyAngularVelocity":{"$vector3":[0.,0.,2.]},
+                "CFrame":{"position":[0,0,0],"rotation":[1,0,0,0,1,0,0,0,1]}}},
+            {"id":"b","class_name":"Attachment","parent":"base","received_creation_complete":true,"properties":{}},
+            {"id":"drive","class_name":"AlignOrientation","parent":"ws","received_creation_complete":true,
+                "properties":{"Attachment0":{"$ref":"a"},"Mode":0,"MaxTorque":32.,
+                    "CFrame":{"position":[0,0,0],"rotation":[0,-1,0,1,0,0,0,0,1]}}}
+        ]));
+        let scene = Scene::build(&store.view(),&parents);
+        let advance = |view: &WorldView, angular| {
+            let size = [2.;3];
+            let loads = scene.loads(view,"box",size).unwrap();
+            let frame = PartFrame { id:1, position:[0.;3], rotation:rove_client_core::physics::IDENTITY_ROTATION,
+                linear:[0.;3], angular };
+            dynamics::step_traced(&frame,size,1./240.,0.,&loads,&[],&mut |_,_,_| {}).unwrap()
+        };
+        let edit = |store: &mut WorldStore, seq, fields: Value| {
+            store.apply_delta(&json!({"version":1,"delta":true,"sequence":seq,"actions":[
+                {"kind":"set","sequence":seq,"id":"drive","fields":fields}
+            ]})).unwrap();
+        };
+        let cap = advance(&store.view(),[0.;3]);
+        assert!((cap.angular[2]-0.1).abs()<1e-8,"{cap:?}");
+        edit(&mut store,7,json!({"MaxTorque":1e6,"MaxAngularVelocity":0.5}));
+        assert!((advance(&store.view(),[0.;3]).angular[2]-0.5).abs()<1e-8);
+        edit(&mut store,8,json!({"RigidityEnabled":true,"AlignType":4,"LookAtPosition":{"$vector3":[0.,1.,10.]}}));
+        let look = advance(&store.view(),[0.;3]);
+        assert!((look.rotation[6]-1.).abs()<1e-8,"{look:?}");
+        edit(&mut store,9,json!({"Mode":1,"AlignType":5,"Attachment1":{"$ref":"b"}}));
+        assert!((advance(&store.view(),[0.;3]).angular[2]-2.).abs()<1e-8);
+        edit(&mut store,10,json!({"PrimaryAxisOnly":true}));
+        let twist = advance(&store.view(),[3.,0.,0.]);
+        assert!((twist.angular[0]-3.).abs()<1e-8,"{twist:?}");
+    }
 
     #[test]
     fn owned_linear_velocity_oblique_lines_share_load_without_stopping_free_axis() {

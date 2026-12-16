@@ -6,6 +6,7 @@ use rove_client_core::physics::{sweep_aabb_oriented_records, OrientedBox, Orient
 
 #[derive(Debug, Default)]
 pub(crate) struct Loads {
+    pub orientations: Vec<crate::rust_host::frame_phases::local_physics::OwnedOrientation>,
     pub velocity_drives: Vec<crate::rust_host::frame_phases::local_physics::OwnedLinear>,
     pub mass: f64,
     pub world_moments: Vec<WorldMoment>,
@@ -384,18 +385,34 @@ pub(crate) fn step_traced(
     let (half, basis) = box_basis(size, frame.rotation)?;
     let mut linear_scratch = Vec::new();
     if frame.angular != [0.; 3] || loads.local_angular != [0.; 3] || loads.angular.is_some()
-        || !loads.world_moments.is_empty() {
+        || !loads.world_moments.is_empty() || !loads.orientations.is_empty() {
         let mut result = frame.clone();
         let mut remaining = dt;
         let mut stalled = 0;
         let mut motor_scratch = Vec::new();
         let mut impulses = Vec::new();
+        let mut corrections = Vec::new();
         let mut steps = 0;
         while remaining > 1e-12 {
             let h = remaining.min(1. / 240.);
             let mut external = loads.acceleration;
             let torque_accel = loads.angular_at(&result.rotation);
-            let angular = if let Some(drive) = loads.angular {
+            corrections.clear();
+            for drive in &loads.orientations {
+                if let Some(c) = drive.prepare(result.position,&result.rotation,h,loads.inverse_moments) {
+                    corrections.push(c);
+                }
+            }
+            let angular = if !corrections.is_empty() {
+                // Orientation drives impose a velocity before the sweep;
+                // a rigid target must complete its entire turn in this step.
+                let free = std::array::from_fn(|i| result.angular[i] + h *
+                    (0..3).map(|j| result.rotation[3*i+j]*torque_accel[j]).sum::<f64>());
+                result.angular = crate::rust_host::frame_phases::local_physics::aligned_spin(
+                    &result.rotation,free,loads.inverse_moments,h,&corrections,
+                    loads.angular.as_ref(),&loads.extra_angular,&mut impulses)?;
+                [0.;3]
+            } else if let Some(drive) = loads.angular {
                 drive.local_acceleration(
                     &result.rotation, result.angular, torque_accel, h,
                     &loads.extra_angular, &mut motor_scratch, &mut impulses)?

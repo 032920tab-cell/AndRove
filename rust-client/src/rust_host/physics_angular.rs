@@ -3,6 +3,57 @@
 use super::*;
 use geometry::assembly_inertia;
 
+pub(crate) fn aligned_spin(
+    rot: &[f64;9], free: [f64;3], inverse_moments: [f64;3], h: f64,
+    corrections: &[orientation::OwnedCorrection], first: Option<&AngularDrive>,
+    others: &[AngularDrive], impulses: &mut Vec<[f64;3]>,
+) -> Result<[f64;3], &'static str> {
+    let inverse = std::array::from_fn(|i| std::array::from_fn(|j| {
+        (0..3).map(|k| rot[3*i+k]*rot[3*j+k]*inverse_moments[k]).sum()
+    }));
+    let n = corrections.len() + usize::from(first.is_some()) + others.len();
+    if n == 1 && !corrections.is_empty() {
+        return Ok(add3(free, assembly_inertia::multiply(inverse,corrections[0].project(free,[0.;3],1.))));
+    }
+    impulses.clear();
+    impulses.resize(n,[0.;3]);
+    let relax = 1./n as f64;
+    let mut current = free;
+    for _ in 0..96 {
+        let mut largest = 0_f64;
+        let mut sum = [0.;3];
+        for (i,old) in impulses.iter_mut().enumerate() {
+            let next = if let Some(c) = corrections.get(i) {
+                c.project(current,*old,relax)
+            } else {
+                let j = i-corrections.len();
+                let d = if j == 0 { first.ok_or("missing_angular_drive")? } else { &others[j-1] };
+                match d.target {
+                    AngularTarget::Constraint { target,local,max_torque } => {
+                        let goal = if local { mul_mat_vec(rot,target) } else { target };
+                        let error = mul_mat_vec(&transpose_mat(rot),sub3(goal,current));
+                        let change = mul_mat_vec(rot,std::array::from_fn(|k| error[k]/inverse_moments[k]));
+                        align::cap(add3(*old,scale3(change,relax)),max_torque*h)
+                    }
+                    _ => {
+                        let base = sub3(current,assembly_inertia::multiply(inverse,*old));
+                        let wish = d.motor(rot,h).solve_free(base,inverse).ok_or("angular_drive_unresolved")?;
+                        add3(*old,scale3(sub3(wish,*old),relax))
+                    }
+                }
+            };
+            let change = sub3(next,*old);
+            largest = largest.max(dot3(change,change));
+            sum = add3(sum,change);
+            *old = next;
+        }
+        let delta = assembly_inertia::multiply(inverse,sum);
+        current = add3(current,delta);
+        if largest.max(dot3(delta,delta)) < 1e-22 { break; }
+    }
+    Ok(current)
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum AngularTarget {
     Constraint { target: [f64;3], local: bool, max_torque: f64 },
@@ -58,43 +109,8 @@ impl AngularDrive {
                     return Ok(std::array::from_fn(|i| external[i]+local[i]*self.inverse_moments[i]/h));
                 }
             }
-            {
-                // Same simultaneous projected impulse updates as the local
-                // assembly solver. Each drive sees the same speed per pass.
-                let inverse = std::array::from_fn(|i| std::array::from_fn(|j| {
-                    (0..3).map(|k| rot[3*i+k]*rot[3*j+k]*self.inverse_moments[k]).sum()
-                }));
-                impulses.clear();
-                impulses.resize(others.len()+1,[0.;3]);
-                let relax = 1./impulses.len() as f64;
-                let mut current = free;
-                for _ in 0..96 {
-                    let mut largest = 0_f64;
-                    let mut sum = [0.;3];
-                    for (d, old) in std::iter::once(self).chain(others).zip(impulses.iter_mut()) {
-                        let next = match d.target {
-                            AngularTarget::Constraint { target,local,max_torque } => {
-                                let goal = if local { mul_mat_vec(rot,target) } else { target };
-                                let change = momentum(sub3(goal,current));
-                                align::cap(add3(*old,scale3(change,relax)),max_torque*h)
-                            }
-                            _ => {
-                                let base = sub3(current,assembly_inertia::multiply(inverse,*old));
-                                let wish = d.motor(rot,h).solve_free(base,inverse).ok_or("angular_drive_unresolved")?;
-                                add3(*old,scale3(sub3(wish,*old),relax))
-                            }
-                        };
-                        let change = sub3(next,*old);
-                        largest = largest.max(dot3(change,change));
-                        sum = add3(sum,change);
-                        *old = next;
-                    }
-                    let delta = assembly_inertia::multiply(inverse,sum);
-                    current = add3(current,delta);
-                    if largest.max(dot3(delta,delta)) < 1e-22 { break; }
-                }
-                return Ok(scale3(mul_mat_vec(&transpose,sub3(current,speed)),1./h));
-            }
+            let current = aligned_spin(rot,free,self.inverse_moments,h,&[],Some(self),others,impulses)?;
+            return Ok(scale3(mul_mat_vec(&transpose,sub3(current,speed)),1./h));
         }
         let motor = self.motor(rot, h);
         if !others.is_empty() {
