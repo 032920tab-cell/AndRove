@@ -439,6 +439,7 @@ pub(super) struct Position {
     pub offset: [f64; 3],
     pub rotation: [f64; 9],
     pub target: [f64; 3],
+    pub(super) fixed_arm: [f64; 3],
     centered: bool,
     gain: f64,
     speed: f64,
@@ -464,12 +465,15 @@ impl Push {
         dot3(self.impulse, self.impulse)
     }
 
-    pub(super) fn measure(&self, bodies: &[SimulatedAssembly], i: usize, h: f64, sample: &mut loads::Sample) {
+    pub(super) fn measure(&self, bodies: &[SimulatedAssembly], i: usize, h: f64,
+        sample: &mut loads::Sample, fixed_arm: [f64;3]) {
         let force = scale3(self.impulse, 1./h);
         let other = self.second.as_ref().and_then(ConstraintEndpoint::body);
         sample.record(force, cross3(sub3(self.p, bodies[i].center()), force), other.is_some());
         if let Some(j) = other {
             sample.other_torque = cross3(sub3(bodies[j].center(), self.q), force);
+        } else if sample.fixed_reaction {
+            sample.other_torque = cross3(force, fixed_arm);
         }
     }
 
@@ -482,6 +486,14 @@ impl Push {
 }
 
 impl Position {
+    pub(super) fn bind_fixed_arm(&mut self, ctx: &world::WorldRef, part: &str) {
+        if !self.centered {
+            if let Some(center) = geometry::assembly_center_for_motion(ctx,part) {
+                self.fixed_arm = sub3(self.target,center);
+            }
+        }
+    }
+
     pub(super) fn read(
         ctx: &world::WorldRef,
         id: &str,
@@ -531,6 +543,7 @@ impl Position {
         Some(Self {
             frame,
             target,
+            fixed_arm: [0.;3],
             offset,
             rotation,
             axes,

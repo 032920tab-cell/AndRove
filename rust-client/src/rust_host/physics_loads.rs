@@ -49,6 +49,7 @@ impl Reading {
 #[derive(Default)]
 pub(super) struct Sample {
     pub applied: bool,
+    pub fixed_reaction: bool,
     force: [f64; 3],
     other_force: [f64; 3],
     torque: [f64; 3],
@@ -62,7 +63,7 @@ impl Sample {
         self.force = force;
         self.other_force = scale3(force, -1.);
         self.torque = torque;
-        self.reaction = reaction;
+        self.reaction = reaction || self.fixed_reaction;
         self.other_torque = scale3(torque, -1.);
     }
 }

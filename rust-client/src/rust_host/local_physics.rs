@@ -4266,6 +4266,24 @@ fn run_simulation(
     }
     if drive_references != 0 {
         velocity::bind(ctx, &mut assemblies, &member_lookup, may_substep);
+        // A pinned reference has no inverse mass, but still carries a
+        // reaction. A filtered-out reference supplies only its motion.
+        for body in &mut assemblies {
+            for mover in &mut body.movers {
+                let Some(frame) = mover.frame() else { continue };
+                let Some(part) = frame.reaction_part() else { continue };
+                if frame.bound_body().is_some() || filter_parts.is_some_and(|f| !f.contains(part)) {
+                    continue;
+                }
+                let index = root_set[part];
+                if scene.pinned.binary_search(&index).is_ok() || read_bool(ctx,part,"Anchored") == Some(true) {
+                    readings[frame.slot].1.fixed_reaction = true;
+                    if let MoverSpec::AlignPosition(d) = mover {
+                        d.bind_fixed_arm(ctx,&scan.parts[index]);
+                    }
+                }
+            }
+        }
     }
     let mut moving_goals = Vec::with_capacity(goal_parts.len());
     for (walker, part, point) in goal_parts {

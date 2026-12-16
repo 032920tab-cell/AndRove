@@ -4506,6 +4506,66 @@ fn welded_supports_wake_free_animation_and_distance_loads_in_both_orders() {
 }
 
 #[test]
+fn anchored_alignment_reports_the_support_lever_not_the_driver_lever() {
+    run(r#"
+        local q,b = body(10)
+        q.Anchored=true
+        b.Position=v(0,2,0)
+        local d=Instance.new("AlignPosition",p)
+        d.Attachment0,d.Attachment1=a,b
+        d.ReactionForceEnabled=true
+        d.MaxForce=48
+        step()
+        local force=d:GetDebugAppliedForce(0)
+        assert(force.Magnitude>47)
+        near(d:GetDebugAppliedForce(1),-force,"anchor reaction")
+        near(d:GetDebugAppliedTorque(0),Vector3.zero,"centered driver")
+        near(d:GetDebugAppliedTorque(1),b.Position:Cross(-force),"anchor lever")
+        q.AssemblyAngularVelocity=v(0,0,4)
+        workspace:StepPhysics(.1)
+        local arm=CFrame.Angles(0,0,4*(.1-1/60))*b.Position
+        near(d:GetDebugAppliedTorque(1),arm:Cross(d:GetDebugAppliedForce(1)),"rotating lever")
+        d.ApplyAtCenterOfMass=true
+        workspace:StepPhysics(.1)
+        near(d:GetDebugAppliedTorque(1),Vector3.zero,"centered support")
+    "#);
+}
+
+#[test]
+fn anchored_drive_support_reports_load_only_when_included() {
+    run(r#"
+        local q,b = body(10)
+        q.Anchored = true
+        local drive = linear()
+        drive.Attachment1 = b
+        drive.RelativeTo = Enum.ActuatorRelativeTo.Attachment1
+        drive.VectorVelocity = v(20,0,0)
+        drive.ForceLimitsEnabled = true
+        drive.MaxForce = 24
+        drive.ReactionForceEnabled = true
+        local spin = Instance.new("AngularVelocity",p)
+        spin.Attachment0,spin.Attachment1 = a,b
+        spin.RelativeTo = Enum.ActuatorRelativeTo.Attachment1
+        spin.AngularVelocity = v(10,0,0)
+        spin.MaxTorque = 12
+        spin.ReactionTorqueEnabled = true
+        for _,mode in {"all","excluded","included","disabled"} do
+            local enabled = mode~="disabled"
+            drive.ReactionForceEnabled,spin.ReactionTorqueEnabled = enabled,enabled
+            if mode=="all" then step() else
+                workspace:StepPhysics(1/60,if mode=="excluded" then {p} else {p,q})
+            end
+            local sign = if enabled and mode~="excluded" then -1 else 0
+            near(drive:GetDebugAppliedForce(0),v(24,0,0),"primary")
+            near(drive:GetDebugAppliedForce(1),v(24*sign,0,0),mode.." force")
+            near(spin:GetDebugAppliedTorque(1),v(12*sign,0,0),mode.." torque")
+            near(q.Position,v(10,50,0),"support")
+            near(q.AssemblyAngularVelocity,Vector3.zero,"support spin")
+        end
+    "#);
+}
+
+#[test]
 fn disabling_reaction_hides_only_the_second_body_load() {
     run(r#"
         local q,b = body(10)

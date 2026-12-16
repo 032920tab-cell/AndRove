@@ -511,6 +511,11 @@ pub(super) fn refresh_frames(bodies: &mut [SimulatedAssembly], previous_h: f64) 
                 let travel = advance_support(&mut r.rotation, angular, point, previous_h);
                 if let MoverSpec::AlignPosition(d) = mover {
                     d.target = add3(d.target, travel);
+                    if let Motion::Support { linear, .. } = motion {
+                        if d.fixed_arm != [0.;3] {
+                            d.fixed_arm = add3(d.fixed_arm,sub3(travel,scale3(linear,previous_h)));
+                        }
+                    }
                 }
                 continue;
             };
@@ -989,7 +994,7 @@ impl Coupled {
                     ) {
                         // Report the total load, but apply only this iteration's
                         // change, after every drive has sampled the same motion.
-                        push.measure(bodies, i, h, sample);
+                        push.measure(bodies, i, h, sample, d.fixed_arm);
                         push.update(&mut row.impulse);
                         let inverse =
                             1. / b.mass + row.reaction.map_or(0., |j| 1. / bodies[j].mass);
@@ -1131,7 +1136,7 @@ pub(super) fn solve(
                     let sample = &mut readings[d.frame.slot].1;
                     sample.record([0.; 3], [0.; 3], false);
                     if let Some(push) = d.impulse(bodies, i, h) {
-                        push.measure(bodies, i, h, sample);
+                        push.measure(bodies, i, h, sample, d.fixed_arm);
                         push.apply(bodies);
                     }
                     continue;
