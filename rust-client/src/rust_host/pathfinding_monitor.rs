@@ -28,15 +28,17 @@ impl Block {
 
     // Only the suffix starting at 'start' was checked. Retain the rest
     // verbatim, including the original index of a partially checked wall.
-    fn update(old: &mut Vec<Self>, start: usize, mut now: Vec<Self>) -> (Vec<usize>, Vec<usize>) {
+    fn update(old: &mut Vec<Self>, start: usize, now: Vec<Self>) -> (Vec<usize>, Vec<usize>) {
         let cut = old.partition_point(|r| r.first < start);
+        // A blocked first sample continues the prefix even if the old
+        // wall ended exactly one waypoint before the scan boundary.
+        let joins_prefix = cut > 0 && old[cut - 1].last >= start - 1
+            && now.first().is_some_and(|r| r.first == start);
+        let suffix = &now[usize::from(joins_prefix)..];
         let mut cleared = Vec::new();
         let mut blocked = Vec::new();
         let mut index = cut;
-        for current in &now {
-            if current.first == start && cut > 0 && old[cut - 1].last >= start {
-                continue;
-            }
+        for current in suffix {
             while index < old.len() && old[index].first < current.first {
                 cleared.push(old[index].first);
                 index += 1;
@@ -53,15 +55,38 @@ impl Block {
         } else {
             old.truncate(cut);
             let prior = &mut old[cut - 1];
-            if prior.last >= start {
-                prior.last = start - 1;
-                if now.first().is_some_and(|r| r.first == start) {
-                    prior.last = now.remove(0).last;
-                }
-            }
-            old.extend(now);
+            prior.last = if joins_prefix { now[0].last } else { prior.last.min(start - 1) };
+            old.extend_from_slice(suffix);
         }
         (blocked, cleared)
+    }
+}
+
+#[test]
+fn partial_scans_match_whole_route_changes_across_splits_and_merges() {
+    // Exhaust all six-waypoint routes and scan boundaries. The prefix
+    // stays unchanged, so a full rescan must give the same event indices.
+    let runs = |mask: u32| {
+        let mut blocks = Vec::new();
+        for i in 0..6 {
+            if mask & (1 << i) != 0 { Block::record(&mut blocks, i + 1); }
+        }
+        blocks
+    };
+    let starts = |mask: u32| mask & !(mask << 1);
+    let indices = |mask: u32| (1..=6).filter(|i| mask & (1 << (i - 1)) != 0).collect::<Vec<usize>>();
+    for start in 1..=6 {
+        let prefix = (1 << (start - 1)) - 1;
+        for before in 0..64 {
+            for suffix in (0..64).step_by(1 << (start - 1)) {
+                let after = (before & prefix) | suffix;
+                let mut actual = runs(before);
+                let (hits, clears) = Block::update(&mut actual, start, runs(suffix));
+                assert_eq!(actual, runs(after));
+                assert_eq!(hits, indices(starts(after) & !starts(before)));
+                assert_eq!(clears, indices(starts(before) & !starts(after)));
+            }
+        }
     }
 }
 

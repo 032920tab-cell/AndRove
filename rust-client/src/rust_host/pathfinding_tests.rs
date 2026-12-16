@@ -1172,6 +1172,47 @@ fn pathfinding_discounted_dead_end_does_not_exhaust_the_search_budget() -> mlua:
 }
 
 #[test]
+fn pathfinding_suffix_extending_a_wall_preserves_its_original_event() -> mlua::Result<()> {
+    let (lua, _world, sched) = setup();
+    let flush = || {
+        let report = scheduler::step(&lua, &sched, Instant::now(), Duration::from_millis(50));
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+    };
+    lua.load(r#"
+        local floor=Instance.new("Part",workspace)
+        floor.Anchored=true
+        floor.Size=Vector3.new(100,2,20)
+        floor.Position=Vector3.new(0,-1,0)
+        path=game:GetService("PathfindingService"):CreatePath({WaypointSpacing=4,AgentCanJump=false})
+        path:ComputeAsync(Vector3.new(-32,0,0),Vector3.new(32,0,0))
+        hits,clears={},{}
+        path.Blocked:Connect(function(i) table.insert(hits,i) end)
+        path.Unblocked:Connect(function(i) table.insert(clears,i) end)
+        wall=Instance.new("Part",workspace)
+        wall.Anchored=true
+        wall.Size=Vector3.new(2,12,12)
+        wall.Position=Vector3.new(0,6,0)
+        first=path:CheckOcclusionAsync(1)
+        assert(first>1)
+        local nextIndex=first+1
+        while path:CheckOcclusionAsync(nextIndex)~=-1 do nextIndex+=1 end
+        wall.Size=Vector3.new(18,12,12)
+        wall.Position=Vector3.new(8,6,0)
+        assert(path:CheckOcclusionAsync(nextIndex)==nextIndex)
+        assert(path:CheckOcclusionAsync(1)==first)
+    "#).exec()?;
+    flush();
+    lua.load(r#"
+        assert(#hits==1 and hits[1]==first,"duplicate hits: "..table.concat(hits,","))
+        assert(#clears==0,"spurious clear")
+        wall:Destroy()
+        assert(path:CheckOcclusionAsync(1)==-1)
+    "#).exec()?;
+    flush();
+    lua.load("assert(#clears==1 and clears[1]==first)").exec()
+}
+
+#[test]
 fn pathfinding_reports_separate_blockages_and_clears_them_independently() -> mlua::Result<()> {
     let (lua, world, sched) = setup();
     let frame = || -> mlua::Result<()> {
