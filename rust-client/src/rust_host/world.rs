@@ -402,25 +402,22 @@ pub struct World {
 /// their own name, matching Instance:GetFullName().
 pub(super) fn instance_full_name(world: &World, instance_id: &str) -> mlua::Result<String> {
     let mut names: Vec<std::borrow::Cow<'_, str>> = Vec::with_capacity(8);
-    let mut current: Option<std::borrow::Cow<'_, str>> = Some(std::borrow::Cow::Borrowed(instance_id));
-    let mut seen = 0usize;
-
-    while let Some(id) = current {
-        let Some(entry) = world.nodes.entry(id.as_ref()) else {
+    let mut path = ParentPath::new(world, instance_id);
+    while let Some(id) = path.current {
+        let Some(entry) = world.nodes.entry(id) else {
             break;
         };
         let class_name = entry.class_name();
         // game is the container, not part of a descendant's full name.
-        if class_name == "DataModel" && id.as_ref() != instance_id {
+        if class_name == "DataModel" && id != instance_id {
             break;
         }
         names.push(entry.header_name());
         if class_name == "DataModel" {
             break;
         }
-        current = entry.parent_str();
-        seen += 1;
-        if seen > 400_000 {
+        path.follow(entry.parent_ref());
+        if path.cycle {
             return Err(mlua::Error::RuntimeError(
                 "parent cycle detected".into(),
             ));
@@ -8590,57 +8587,54 @@ fn try_luau_property_from_stub(
     None
 }
 
+// Borrow headers directly. Brent's doubling checkpoints detect malformed
+// parent cycles in constant space without a second lookup per level.
+struct ParentPath<'a> {
+    world: &'a World,
+    start: &'a str,
+    current: Option<&'a str>,
+    checkpoint: &'a str,
+    steps: usize,
+    cycle: bool,
+}
+
+impl<'a> ParentPath<'a> {
+    fn new(world: &'a World, start: &'a str) -> Self {
+        Self { world, start, current: Some(start), checkpoint: start, steps: 0, cycle: false }
+    }
+
+    fn advance(&mut self) {
+        self.follow(self.current.and_then(|id| self.world.nodes.entry(id)?.parent_ref()));
+    }
+
+    fn follow(&mut self, parent: Option<&'a str>) {
+        self.current = parent;
+        let Some(id) = parent else { return };
+        self.steps += 1;
+        if id == self.start || id == self.checkpoint || self.steps > 400_000 {
+            self.cycle = true;
+            self.current = None;
+        } else if self.steps.is_power_of_two() {
+            self.checkpoint = id;
+        }
+    }
+}
+
 fn find_ancestor_matching(
     world: &World,
     start_id: &str,
     include_self: bool,
     pred: impl Fn(&str, &world_nodes::NodeEntry) -> Option<bool>,
 ) -> Option<String> {
-    let mut current: Option<std::borrow::Cow<'_, str>> = if include_self {
-        Some(std::borrow::Cow::Borrowed(start_id))
-    } else {
-        world.nodes.parent_str(start_id).flatten()
-    };
-    let mut inline_seen = [""; 16];
-    let mut inline_len = 0usize;
-    let mut overflow_seen: Option<std::collections::HashSet<String>> = None;
-    while let Some(id) = current {
-        if let Some(ref mut set) = overflow_seen {
-            if !set.insert(id.as_ref().to_owned()) {
-                break;
-            }
-        } else if let std::borrow::Cow::Borrowed(borrowed) = id {
-            if inline_seen[..inline_len].contains(&borrowed) {
-                break;
-            }
-            if inline_len < inline_seen.len() {
-                inline_seen[inline_len] = borrowed;
-                inline_len += 1;
-            } else {
-                let mut set = std::collections::HashSet::with_capacity(32);
-                for &item in &inline_seen {
-                    set.insert(item.to_owned());
-                }
-                set.insert(borrowed.to_owned());
-                overflow_seen = Some(set);
-            }
-        } else {
-            let mut set = std::collections::HashSet::with_capacity(32);
-            for &item in &inline_seen[..inline_len] {
-                set.insert(item.to_owned());
-            }
-            set.insert(id.as_ref().to_owned());
-            overflow_seen = Some(set);
-        }
-        let Some(entry) = world.nodes.entry(id.as_ref()) else {
-            break;
-        };
-        match pred(id.as_ref(), entry) {
-            Some(true) => return Some(id.into_owned()),
+    let mut path = ParentPath::new(world, start_id);
+    if !include_self { path.advance(); }
+    while let Some(id) = path.current {
+        let entry = world.nodes.entry(id)?;
+        match pred(id, entry) {
+            Some(true) => return Some(id.to_owned()),
             Some(false) => break,
-            None => {}
+            None => path.follow(entry.parent_ref()),
         }
-        current = entry.parent_str();
     }
     None
 }
@@ -9576,20 +9570,7 @@ impl UserData for InstanceHandle {
                 .map_err(|_| mlua::Error::RuntimeError("expected Instance".into()))?
                 .id
                 .clone();
-            let world = ctx.borrow();
-            let mut current = world.nodes.parent_str(&this.id).flatten();
-            let mut seen = 0;
-            while let Some(id) = current {
-                if id.as_ref() == &*parent {
-                    return Ok(true);
-                }
-                current = world.nodes.parent_str(id.as_ref()).flatten();
-                seen += 1;
-                if seen > 400_000 {
-                    break;
-                }
-            }
-            Ok(false)
+            Ok(is_inside(&ctx, &this.id, &parent))
         });
         methods.add_method("IsAncestorOf", |lua, this, args: MultiValue| {
             // Roblox (checked): no argument is "Argument 1 missing or nil",
@@ -9613,20 +9594,7 @@ impl UserData for InstanceHandle {
                 .map_err(|_| mlua::Error::RuntimeError("expected Instance".into()))?
                 .id
                 .clone();
-            let world = ctx.borrow();
-            let mut current = world.nodes.parent_str(&descendant).flatten();
-            let mut seen = 0;
-            while let Some(id) = current {
-                if id.as_ref() == &*this.id {
-                    return Ok(true);
-                }
-                current = world.nodes.parent_str(id.as_ref()).flatten();
-                seen += 1;
-                if seen > 400_000 {
-                    break;
-                }
-            }
-            Ok(false)
+            Ok(is_inside(&ctx, &descendant, &this.id))
         });
         methods.add_method("Destroy", |lua, this, ()| {
             let ctx = this.ctx()?;
@@ -10132,18 +10100,13 @@ fn body_part_arg(ctx: &WorldRef, method: &str, args: MultiValue) -> mlua::Result
 }
 
 pub(super) fn is_inside(ctx: &WorldRef, id: &str, ancestor: &str) -> bool {
+    if id == ancestor { return false; }
     let world = ctx.borrow();
-    let mut current = world.nodes.parent(id).flatten();
-    let mut hops = 0;
-    while let Some(parent) = current {
-        if parent == ancestor {
-            return true;
-        }
-        hops += 1;
-        if hops > 256 {
-            return false;
-        }
-        current = world.nodes.parent(&parent).flatten();
+    let mut path = ParentPath::new(&world, id);
+    path.advance();
+    while let Some(parent) = path.current {
+        if parent == ancestor { return true; }
+        path.advance();
     }
     false
 }

@@ -1410,6 +1410,49 @@ fn measure_early_child_matches() -> mlua::Result<()> {
 }
 
 #[test]
+fn deep_ancestry_agrees_with_engine_membership_after_reparent() -> mlua::Result<()> {
+    let lua = Lua::new();
+    let world = fixture();
+    super::install_bindings(&lua, &world)?;
+    lua.load(r#"
+        local parent = workspace
+        for i=1,300 do
+            parent = Instance.new("Folder", parent)
+            if i == 100 then middle = parent end
+        end
+        leaf = Instance.new("Part", parent)
+        assert(leaf:IsDescendantOf(workspace) and workspace:IsAncestorOf(leaf))
+        assert(leaf:FindFirstAncestorOfClass("Workspace") == workspace)
+    "#).exec()?;
+    let id = instance_id(&lua.globals().get::<Value>("leaf")?).unwrap();
+    assert!(super::world::is_inside(&world, &id, "ws"));
+    lua.load(r#"
+        middle.Parent = nil
+        middle.Name = "Detached"
+        assert(not leaf:IsDescendantOf(workspace) and not workspace:IsAncestorOf(leaf))
+        assert(leaf:FindFirstAncestor("Detached") == middle)
+        assert(leaf:FindFirstAncestorOfClass("Workspace") == nil)
+    "#).exec()?;
+    assert!(!super::world::is_inside(&world, &id, "ws"));
+    Ok(())
+}
+
+#[test]
+fn cyclic_ancestry_does_not_report_self_or_expand_full_names() -> mlua::Result<()> {
+    let lua = Lua::new();
+    let world = fixture();
+    super::install_bindings(&lua, &world)?;
+    lua.globals().set("part", instance(&lua, &world, "p")?)?;
+    world.borrow_mut().nodes.get_mut("ws").unwrap().parent = Some("p".into());
+    lua.load(r#"
+        assert(not part:IsDescendantOf(part) and not part:IsAncestorOf(part))
+        assert(part:FindFirstAncestor("Part") == nil)
+        assert(part:FindFirstAncestor("missing") == nil)
+        assert(not pcall(function() part:GetFullName() end))
+    "#).exec()
+}
+
+#[test]
 fn recursive_search_cache_separates_names_classes_and_roots() -> mlua::Result<()> {
     let lua = Lua::new();
     let world = fixture();
