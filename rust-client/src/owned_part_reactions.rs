@@ -442,14 +442,35 @@ fn solve(
     let mut supported = vec![false;members.len()];
     let mut drag = vec![[0.;3];members.len()];
     let mut pressure = vec![0.;members.len()];
-    // Wind is an external impulse, so the joint solve must see it before
-    // enforcing relative velocities. Take it out of the per-body flights:
-    // collision prediction and partial replays must not spend it again.
+    // External impulses must be visible to the joint solve before
+    // enforcing relative velocities. Remove them from per-body flights
+    // so collision prediction and partial replays cannot spend them again.
+    // Leave contact-only bodies on the continuous acceleration sweep.
+    let mut scripted = Vec::new();
+    for (index,m) in members.iter_mut().enumerate() {
+        let loads = &mut m.solved.loads;
+        if loads.acceleration==[0.;3] && loads.local_linear==[0.;3] &&
+            loads.local_angular==[0.;3] && loads.world_moments.is_empty() { continue; }
+        if degree[index][0]==0 && degree[index][1]==0 &&
+            !drives.iter().any(|&(_,_,j,reacts)| !reacts && j==index) { continue; }
+        scripted.push((index,std::mem::take(&mut loads.acceleration),
+            std::mem::take(&mut loads.local_linear),std::mem::take(&mut loads.local_angular),
+            std::mem::take(&mut loads.world_moments)));
+    }
     let air: Vec<_> = members.iter_mut().enumerate().filter_map(|(index,m)|
         m.solved.loads.air.take().map(|(field,start)|(index,field,start))).collect();
     let duration = dt;
     while dt > 1e-12 {
         let h = dt.min(1. / 240.);
+        for (index,world,thrust,torque,moments) in &scripted {
+            let Solved { frame,loads,.. } = &mut members[*index].solved;
+            let mut linear = *world;
+            let angular = loads.resolve_moments(moments,*torque,&frame.rotation,duration-dt,h,&mut linear);
+            for i in 0..3 {
+                frame.linear[i] += h * (linear[i]+(0..3).map(|j|frame.rotation[3*i+j]*thrust[j]).sum::<f64>());
+                frame.angular[i] += h * (0..3).map(|j|frame.rotation[3*i+j]*angular[j]).sum::<f64>();
+            }
+        }
         for &(index,field,start) in &air {
             let m = &mut members[index];
             let shape = m.solved.loads.primitive.unwrap_or(1) as u8;

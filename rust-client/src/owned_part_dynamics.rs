@@ -87,8 +87,12 @@ impl Loads {
         self.belt(index,std::array::from_fn(|i| center[i]-depth*n[i]),n)
     }
     pub(crate) fn moments_at(&self, rotation: &[f64;9], time:f64, h:f64, external:&mut [f64;3]) -> [f64;3] {
-        let mut a = self.local_angular;
-        for moment in &self.world_moments {
+        self.resolve_moments(&self.world_moments,self.local_angular,rotation,time,h,external)
+    }
+
+    pub(crate) fn resolve_moments(&self,moments:&[WorldMoment],mut a:[f64;3],
+        rotation:&[f64;9],time:f64,h:f64,external:&mut [f64;3]) -> [f64;3] {
+        for moment in moments {
             let (world,arm) = match *moment {
                 WorldMoment::Torque(t) => (t,None),
                 WorldMoment::ForceAt { force, local_arm } => (force,Some(local_arm)),

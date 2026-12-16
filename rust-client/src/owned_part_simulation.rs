@@ -1149,6 +1149,51 @@ mod scene_cache_tests {
     }
 
     #[test]
+    fn owned_coupled_drives_share_scripted_force_and_torque_on_first_step() {
+        let parents = HashMap::from([("Part".into(),"BasePart".into()),
+            ("AngularVelocity".into(),"Constraint".into()),("LinearVelocity".into(),"Constraint".into()),
+            ("BodyThrust".into(),"BodyMover".into()),("BodyForce".into(),"BodyMover".into())]);
+        for (source,socket) in [("1:1","a"),("1:2","b")] {
+            for world in [false,true] {
+                let store = created(json!([
+                    {"id":"ws","class_name":"Workspace","properties":{"Gravity":0.}},
+                    {"id":"1:1","class_name":"Part","parent":"ws","received_creation_complete":true,
+                        "properties":{"Mass":2.,"Size":{"$vector3":[2,2,2]},"NetworkOwnerV3":9,"CanCollide":false}},
+                    {"id":"1:2","class_name":"Part","parent":"ws","received_creation_complete":true,
+                        "properties":{"Mass":4.,"Size":{"$vector3":[2,2,2]},"NetworkOwnerV3":9,"CanCollide":false}},
+                    {"id":"a","class_name":"Attachment","parent":"1:1","received_creation_complete":true,"properties":{}},
+                    {"id":"b","class_name":"Attachment","parent":"1:2","received_creation_complete":true,"properties":{}},
+                    {"id":"linear","class_name":"LinearVelocity","parent":"ws","received_creation_complete":true,
+                        "properties":{"Attachment0":{"$ref":"a"},"Attachment1":{"$ref":"b"},"RelativeTo":1,
+                            "ForceLimitsEnabled":false,"ReactionForceEnabled":true,"VectorVelocity":{"$vector3":[0,0,0]}}},
+                    {"id":"angular","class_name":"AngularVelocity","parent":"ws","received_creation_complete":true,
+                        "properties":{"Attachment0":{"$ref":"a"},"Attachment1":{"$ref":"b"},"RelativeTo":1,
+                            "MaxTorque":10000.,"ReactionTorqueEnabled":true,"AngularVelocity":{"$vector3":[0,0,0]}}},
+                    {"id":"push","class_name":if world {"BodyForce"} else {"BodyThrust"},"parent":source,
+                        "properties":{"Force":{"$vector3":[480,0,0]},"Location":{"$vector3":[0,1,0]}}},
+                    {"id":"spin","class_name":"Torque","parent":"ws","received_creation_complete":true,
+                        "properties":{"Enabled":world,"Attachment0":{"$ref":socket},"RelativeTo":2,"Torque":{"$vector3":[0,0,-480]}}}
+                ]));
+                let view = store.view();
+                let mut owner = OwnedPartPoses::default();
+                for (id,x) in [("1:1",0.),("1:2",10.)] {
+                    owner.observe(&[json!({"kind":"OwnedPartCFrame","instance_id":id,"received_sequence":9,
+                        "created_sequence":view.read_only_node(id).unwrap().created_sequence(),"received_owner":9,
+                        "cframe":{"$cframe":{"position":[x,0,0],"rotation":[1,0,0,0,1,0,0,0,1]}}})]);
+                }
+                owner.advance(&view,&parents,9,true,0.);
+                let step = owner.advance(&view,&parents,9,true,1./240.);
+                assert_eq!(step.parts.len(),2,"{:?}",owner.simulation.skipped);
+                // Impulses +2 and -2 shared by total mass 6 and inertia 4.
+                for p in step.parts {
+                    assert!((p.linear[0]-1./3.).abs()<1e-8 && (p.angular[2]+0.5).abs()<1e-8,
+                        "source={source} world={world}: {p:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn owned_air_pressure_transfers_before_coupled_drives_in_either_order() {
         for class in ["LinearVelocity","RodConstraint"] {
             for exposed in ["1:1","1:2"] {
