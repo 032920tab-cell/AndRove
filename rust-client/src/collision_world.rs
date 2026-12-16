@@ -361,6 +361,66 @@ impl Collider {
         None
     }
 
+    // Minimize squared distance from the vertical segment to a tilted
+    // cylinder in local space. Its derivative along the segment is twice
+    // the vertical component of the displacement from the nearest point.
+    fn tilted_impact(&self, bottom: Vec3, height: f64, dir: Vec3, radius: f64, limit: f64)
+        -> Option<(f64, Vec3, f64)>
+    {
+        let origin = self.to_local(bottom);
+        let velocity = self.dir_to_local(dir);
+        let up = self.dir_to_local([0., 1., 0.]);
+        let half = self.half[0];
+        let r = self.half[1].min(self.half[2]);
+        let mut t = 0.;
+        let mut h = (self.center[1] - bottom[1]).clamp(0., height);
+        for _ in 0..40 {
+            let mut lo = 0.;
+            let mut hi = height;
+            let mut tried_low = false;
+            let mut tried_high = false;
+            let mut offset = [0.; 3];
+            for step in 0..56 {
+                let [x, y, z] = std::array::from_fn(|i| origin[i] + velocity[i] * t + up[i] * h);
+                let rho = (y * y + z * z).sqrt();
+                let radial = if rho > r { (rho - r) / rho } else { 0. };
+                offset = [x - x.clamp(-half, half), y * radial, z * radial];
+                let slope = dot(offset, up);
+                if slope.abs() < 1e-13 || step == 55 { break; }
+                tried_low |= h == 0.;
+                tried_high |= h == height;
+                if slope > 0. { hi = h; } else { lo = h; }
+                if hi - lo < 1e-12 { break; }
+                // Newton step on the current face or rim. Bracket the
+                // minimum across feature changes and flat sections.
+                let mut curvature = if x.abs() > half { up[0] * up[0] } else { 0. };
+                if rho > r {
+                    let speed = (y * up[1] + z * up[2]) / rho;
+                    curvature += radial * (up[1] * up[1] + up[2] * up[2])
+                        + (1. - radial) * speed * speed;
+                }
+                let next = if curvature > 0. { h - slope / curvature } else { h };
+                h = if step < 8 && next > lo && next < hi { next }
+                    else if slope > 0. && lo == 0. && !tried_low { lo }
+                    else if slope < 0. && hi == height && !tried_high { hi }
+                    else { 0.5 * (lo + hi) };
+            }
+            let distance = length(offset);
+            if distance == 0. { return None; }
+            let normal = scale(offset, 1. / distance);
+            let approach = -dot(normal, velocity);
+            if approach <= EPS { return None; }
+            let gap = distance - radius;
+            if gap <= 8. * f64::EPSILON * radius || (gap <= 1e-12 && approach >= 1e-4) {
+                if (t == 0. && gap < -1e-6) || approach < 1e-7 { return None; }
+                return Some((t, self.dir_to_world(normal), bottom[1] + h));
+            }
+            t += gap / approach;
+            if t > limit { return None; }
+        }
+        None
+    }
+
     /// Cast a vertical capsule against a convex primitive. Return travel,
     /// outward normal and the initial height of the contacting axis point.
     pub(crate) fn capsule_impact(&self, bottom: Vec3, height: f64, dir: Vec3, radius: f64, limit: f64)
@@ -375,8 +435,11 @@ impl Collider {
         if height == 0. {
             return self.sphere_impact(bottom, dir, radius, limit).map(|(t, n)| (t, n, bottom[1]));
         }
-        if self.kind == ShapeKind::Cylinder && self.rotation[3] == 0. && radius > 0. {
-            return self.roller_impact(bottom, height, dir, radius, limit);
+        if self.kind == ShapeKind::Cylinder && radius > 0. {
+            if self.rotation[3] == 0. {
+                return self.roller_impact(bottom, height, dir, radius, limit);
+            }
+            return self.tilted_impact(bottom, height, dir, radius, limit);
         }
         let mut t = 0.;
         for _ in 0..20 {
@@ -1447,6 +1510,51 @@ mod tests {
         assert!(hit.normal[1] > 0.0 && hit.normal[2] < 0.0);
         let hit = wedge.raycast([0.0, 500.4, 50.0], [0.0, 0.0, -1.0], 100.0, &mut s).unwrap();
         assert!((hit.position[2] - 3.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn tilted_body_sweeps_reach_support_points_at_the_known_time() {
+        for angle in [-1.55_f64, -0.7, -0.01, 0.01, 0.7, 1.55] {
+            let (s, a) = angle.sin_cos();
+            let rotation = [0.8*a, -0.8*s, -0.6, s, a, 0., 0.6*a, -0.6*s, 0.8];
+            let c = Collider::new(ShapeKind::Cylinder, [4., -3., 2.], rotation, [6., 2., 4.], false).unwrap();
+            for i in 0..32 {
+                let (z, x) = (0.1 + i as f64 * 0.2).sin_cos();
+                for y in [-0.75, 0., 0.75] {
+                    let n = normalize([x, y, z]);
+                    let [u, v, w] = c.dir_to_local(n);
+                    let radial = v.hypot(w);
+                    let rim = c.dir_to_world([3. * u.signum(), v / radial, w / radial]);
+                    let h = if y < 0. { 2. } else if y > 0. { 0. } else { 1. };
+                    let dir = normalize([-n[0] + 0.3, -n[1] - 0.2, -n[2]]);
+                    let mut bottom: Vec3 = std::array::from_fn(|k|
+                        c.center[k] + rim[k] + 0.75 * n[k] - 5. * dir[k]);
+                    bottom[1] -= h;
+                    let cast = |limit| c.capsule_impact(bottom, 2., dir, 0.75, limit);
+                    assert!(cast(4.99999).is_none());
+                    let (t, normal, axis) = cast(5.00001).unwrap();
+                    assert!((t - 5.).abs() < 1e-8 && length(sub(normal, n)) < 1e-8);
+                    assert!((axis - bottom[1] - h).abs() < 1e-8);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn tilted_capsule_sweeps_distinguish_rim_grazes_from_hits() {
+        for b in [-0.6, 0.6] {
+            let rot = [0.8, -b, 0., b, 0.8, 0., 0., 0., 1.];
+            let c = Collider::new(ShapeKind::Cylinder, [0.; 3], rot, [6., 2., 4.], false).unwrap();
+            // The outermost rim point lies at x=3, y=+/-1.
+            let cast = |x| c.capsule_impact([x, b.signum() - 1., -8.], 2., [0., 0., 1.], 0.75, 20.);
+            assert!(cast(3.75000001).is_none());
+            assert!(cast(3.75).is_none());
+            let (t, n, y) = cast(3.74999999).unwrap();
+            assert!(t > 7.999 && t < 8. && n[0] > 0.99999 && n[2] < 0.);
+            assert!((y - b.signum()).abs() < 1e-6);
+            let hit = c.capsule_impact([8., b.signum() - 1., 0.], 2., [-1., 0., 0.], 0.75, 10.).unwrap();
+            assert!((hit.0 - 4.25).abs() < 1e-9 && hit.1[0] > 0.999999);
+        }
     }
 
     #[test]
