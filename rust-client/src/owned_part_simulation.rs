@@ -918,7 +918,12 @@ impl Simulation {
                                     let runs = (start.angular == [0.;3]).then(|| translation_flips(
                                         PosedPrimitive {position:start.position,rotation:start.rotation,..query},
                                         *end,mesh,target,inside,next)).flatten();
-                                    if let Some(count) = runs {
+                                    if start.angular != [0.;3] && *duration > 0. && query.shape != 0 {
+                                        let count = crate::rust_host::frame_phases::local_physics::owned_arc_flips(
+                                            start,*end,size,*duration,target,query.shape,loads.center_offset(),mesh,inside,next);
+                                        swept |= !inside && count >= 2;
+                                        flips += count;
+                                    } else if let Some(count) = runs {
                                         swept |= !inside && count >= 2;
                                         flips += count;
                                     } else if inside!=next {
@@ -3707,6 +3712,25 @@ mod scene_cache_tests {
     }
 
     #[test]
+    fn owned_sensor_counts_thin_contacts_between_rotating_beam_samples() {
+        let store=created(json!([
+            {"id":"ws","class_name":"Workspace","properties":{}},
+            {"id":"1:8","class_name":"Part","parent":"ws","received_creation_complete":true,
+                "properties":{"Anchored":true,"CanTouch":true,"CanCollide":false,"Shape":1,
+                    "Size":{"$vector3":[0.04,1,0.04]},"CFrame":{"position":[0.76,0,8],"rotation_id":2}}},
+            {"id":"1:9","class_name":"TouchTransmitter","parent":"1:8","properties":{}}
+        ]));
+        let scene=Scene::build(&store.view(),&HashMap::from([("Part".into(),"BasePart".into())]));
+        for turns in [-2.,1.,2.] {
+            let start=PartFrame{id:1,position:[0.;3],rotation:rove_client_core::physics::IDENTITY_ROTATION,
+                linear:[0.;3],angular:[0.,turns*std::f64::consts::TAU,0.]};
+            let flips=crate::rust_host::frame_phases::local_physics::owned_arc_flips(
+                &start,[0.;3],[20.,1.,0.04],1.,&scene.listeners[0],1,[0.;3],None,false,false);
+            assert_eq!(flips,4*turns.abs() as usize,"{turns}");
+        }
+    }
+
+    #[test]
     fn owned_sensor_burst_keeps_all_crossings_across_packet_boundary() {
         let parents = HashMap::from([("Part".into(),"BasePart".into())]);
         let mut nodes = vec![
@@ -5290,6 +5314,9 @@ mod scene_cache_tests {
         for (start,end,yaw,expected) in [
             ([0.;3],[0.;3],0.,(0,0)),([0.,0.,-8.],[0.,0.,8.],0.,(0,0)),
             ([-20.,0.,0.],[20.,0.,0.],0.,(2,2)),([0.;3],[0.;3],std::f64::consts::PI,(0,0)),
+            ([0.,0.,8.],[0.,0.,8.],std::f64::consts::TAU,(2,2)),
+            ([8.,0.,0.],[8.,0.,0.],-std::f64::consts::TAU,(3,2)),
+            ([-20.,0.,0.],[20.,0.,0.],0.01,(2,2)),
             ([0.,0.,8.],[0.,0.,8.],std::f64::consts::PI,(1,1)),([8.,0.,0.],[8.,0.,0.],0.,(1,0))] {
             let view=store.view();
             let parts=cache.character_parts(&view,&parents,"rig","2:5",(end,rove_client_core::physics::IDENTITY_ROTATION));

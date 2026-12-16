@@ -648,6 +648,52 @@ pub(crate) fn mesh_sensor_overlap(part:&Solid,target:&crate::owned_part_scene::I
     }
 }
 
+// A rotating body can enter and leave several times, even when both
+// endpoints have the same pose. Keep the original pivot and spin history
+// for every sub-arc. Cast between samples so thin sensors aren't skipped.
+fn arc_flips(flight:Flight, dt:f64, target:&crate::owned_part_scene::Item,
+    source:Option<&geometry::FixedGeometry>, mut inside:bool, next:bool) -> usize {
+    let (Some(bounds),Some(shape))=(target.bounds,target.shape) else {return usize::from(inside!=next)};
+    let post=Solid {position:bounds.center,rotation:bounds.rotation,
+        size:scale3(bounds.half_size,2.),shape};
+    let speed=flight.speed_bound()+len3(flight.linear);
+    let reach=(len3(flight.part.size)+len3(post.size))*0.5+1e-6;
+    if len3(sub3(flight.part.position,post.position)) > reach + speed*dt {
+        return usize::from(inside!=next);
+    }
+    let rate=flight.tumble.as_ref().map_or_else(||len3(flight.angular),|s|s.angular_bounds().0);
+    let mut steps=(rate*dt/(std::f64::consts::PI/16.)).ceil();
+    if source.is_some() || target.hulls.is_some() {
+        let width=flight.part.size.into_iter().chain(post.size).fold(f64::INFINITY,f64::min);
+        steps=steps.max((speed*dt/width).ceil());
+    }
+    let count=steps.clamp(2.,128.) as usize;
+    let h=dt/count as f64;
+    let mut cursor=SpinCursor::default();
+    let mut flips=0;
+    for i in 1..=count {
+        let pose=flight.sample(h*i as f64,&mut cursor).0;
+        let distance=len3(sub3(pose.position,post.position));
+        let hit=if i==count {next} else {
+            distance<=reach && owned_sensor_overlap(&pose,target,source)
+        };
+        if hit!=inside {
+            flips+=1;
+        } else if !inside && distance<=reach+speed*h {
+            let arc=Flight {offset:flight.offset+h*(i-1) as f64,..flight};
+            if flight_crosses(arc,post,target,h,source) {flips+=2;}
+        }
+        inside=hit;
+    }
+    flips
+}
+
+pub(crate) fn owned_arc_flips(start:&crate::owned_part_poses::PartFrame,end:[f64;3],
+    size:[f64;3],dt:f64,target:&crate::owned_part_scene::Item,shape:i64,offset:[f64;3],
+    source:Option<&geometry::FixedGeometry>,inside:bool,next:bool)->usize {
+    arc_flips(owned_flight(start,end,size,dt,shape,offset),dt,target,source,inside,next)
+}
+
 pub(crate) fn owned_sensor_separates(
     start: &crate::owned_part_poses::PartFrame, end: [f64;3], size: [f64;3], dt: f64,
     target: &crate::owned_part_scene::Item, shape: i64, offset:[f64;3], source:Option<&geometry::FixedGeometry>,
@@ -689,7 +735,7 @@ fn flight_crosses(moving: Flight, post: Solid, target: &crate::owned_part_scene:
     source:Option<&geometry::FixedGeometry>) -> bool {
     if let Some(mesh)=source {
         let other=target.hulls.as_ref().map(|h|geometry::FixedGeometry::from_hulls(h.scaled_to(post.size)));
-        let radius=len3(sub3(post.position,moving.center))+len3(post.size)*0.5+dt*len3(moving.linear);
+        let radius=len3(sub3(post.position,moving.pivot(0.)))+len3(post.size)*0.5+dt*len3(moving.linear);
         let rate=moving.tumble.as_ref().map_or_else(||len3(moving.angular),|s|s.angular_bounds().0);
         return mesh_interval(mesh,other.as_ref(),dt,len3(moving.linear)+rate*radius,
             &mut 0,&mut 256,|t|precise::relative_to(&moving.sample(t,&mut SpinCursor::default()).0,&post));
@@ -746,11 +792,16 @@ pub(crate) fn character_sensor_flips(
         let to = pose(&w[1]);
         let next = if i+2 == path.len() { overlap } else { owned_sensor_overlap(&to,target,source) };
         let straight = w[0].yaw == w[1].yaw;
-        if let Some(count) = straight.then(|| translation_flips(start,to.position,source,target,inside,next)).flatten() {
+        if !straight {
+            let flight = Flight { part:start, center:w[0].position,
+                linear:sub3(w[1].position,w[0].position), angular:[0.,w[1].yaw-w[0].yaw,0.],
+                tumble:None, offset:0. };
+            flips += arc_flips(flight,1.,target,source,inside,next);
+        } else if let Some(count) = translation_flips(start,to.position,source,target,inside,next) {
             flips += count;
         } else if inside != next {
             flips += 1;
-        } else if !inside && w[0].yaw == w[1].yaw && (0..3).any(|k|
+        } else if !inside && (0..3).any(|k|
             post.position[k] < start.position[k].min(to.position[k]) - reach ||
             post.position[k] > start.position[k].max(to.position[k]) + reach) {
             // Translation only: the endpoint envelope bounds the whole segment.
@@ -759,7 +810,7 @@ pub(crate) fn character_sensor_flips(
                 linear:sub3(w[1].position,w[0].position), angular:[0.,w[1].yaw-w[0].yaw,0.],
                 tumble:None, offset:0. };
             let crossed = if inside {
-                (!straight || target.hulls.is_some() || source.is_some()) && flight_separates(flight,target,1.,source)
+                (target.hulls.is_some() || source.is_some()) && flight_separates(flight,target,1.,source)
             } else {
                 flight_crosses(flight,post,target,1.,source)
             };
