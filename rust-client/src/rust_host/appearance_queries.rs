@@ -53,12 +53,56 @@ pub(super) fn avatar_record(lua: &Lua, ctx: &WorldRef, topic: &str, id: i64) -> 
     let Some(row) = crate::rust_host::client_data::keyed_record(lua, ctx, topic, &id.to_string()) else {
         return Ok(None);
     };
-    if !row.is_object() || row.get("userId").is_some_and(|v| v.as_i64() != Some(id))
-        || row.get("assets").is_some_and(|v| !v.is_array())
-    {
-        return Err(err("Invalid avatar record"));
+    normalize_avatar(row, id).map(Some).map_err(err)
+}
+
+// Normalize once, before a public reply is shared or any instances are created.
+pub(super) fn normalize_avatar(mut row: Json, id: i64) -> std::result::Result<Json, &'static str> {
+    let fields = row.as_object_mut().ok_or("Invalid avatar record")?;
+    if ["userId", "UserId", "user_id"].iter().any(|k| fields.get(*k).is_some_and(|v| v.as_i64() != Some(id))) {
+        return Err("Unexpected avatar owner");
     }
-    Ok(Some(row))
+    if let Some(scale) = fields.remove("scale") {
+        if fields.get("scales").is_some_and(|v| v != &scale) { return Err("Conflicting avatar scales"); }
+        fields.insert("scales".into(), scale);
+    }
+    if fields.get("scales").is_some_and(|v| !v.is_object()) { return Err("Invalid avatar scales"); }
+    if let Some(assets) = fields.get_mut("assets") {
+        for asset in assets.as_array_mut().ok_or("Invalid avatar assets")? {
+            if !asset.is_object() { return Err("Invalid avatar asset"); }
+            let mut asset_id = None;
+            let mut kind = None;
+            let read = |slot: &mut Option<i64>, value: &Json| {
+                let n = value.as_i64().filter(|n| (1..(1 << 53)).contains(n)).ok_or("Invalid avatar identifier")?;
+                if slot.replace(n).is_some_and(|old| old != n) { return Err("Conflicting avatar identifiers"); }
+                Ok(())
+            };
+            for key in ["id","Id","assetId","AssetId","asset_id"] {
+                if let Some(v) = asset.get(key) { read(&mut asset_id, v)?; }
+            }
+            for key in ["assetTypeId","AssetTypeId","asset_type_id"] {
+                if let Some(v) = asset.get(key) { read(&mut kind, v)?; }
+            }
+            if let Some(t) = asset.get("assetType") {
+                if t.is_number() { read(&mut kind, t)?; }
+                for key in ["id","Id"] {
+                    if let Some(v) = t.get(key) { read(&mut kind, v)?; }
+                }
+            }
+            if asset.get("id").is_none() {
+                asset["id"] = Json::from(asset_id.ok_or("Missing avatar asset id")?);
+            }
+            if let Some(kind) = kind {
+                if !asset["assetType"].is_object() {
+                    let name = asset["assetType"].as_str().map(str::to_owned);
+                    asset["assetType"] = Json::Object(Default::default());
+                    if let Some(name) = name { asset["assetType"]["name"] = Json::String(name); }
+                }
+                asset["assetType"]["id"] = Json::from(kind);
+            }
+        }
+    }
+    Ok(row)
 }
 
 pub(super) fn appearance(lua: &Lua, ctx: &WorldRef, _: &str, args: MultiValue) -> Result<Start> {
@@ -84,7 +128,7 @@ pub(super) fn appearance(lua: &Lua, ctx: &WorldRef, _: &str, args: MultiValue) -
             if let Some(colors) = json.get("bodyColor3s").and_then(Json::as_object) {
                 let palette = lua.create_table()?;
                 for (k, v) in colors {
-                    if let Some(c) = color3_hex(v.as_str().filter(|s| s.is_ascii())) {
+                    if let Some(c) = avatar_color(v) {
                         palette
                             .raw_set(k.as_str(), crate::rust_host::values::from_json(lua, &c)?)?;
                     }

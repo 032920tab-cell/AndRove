@@ -57,6 +57,7 @@ pub(crate) enum Request {
     Friends(i64),
     FriendIds(i64),
     Thumbnail(i64, String),
+    Avatar(i64, String),
 }
 
 impl Request {
@@ -66,7 +67,7 @@ impl Request {
 
     pub(crate) fn url(&self) -> &str {
         match self {
-            Request::Get(url) | Request::PostJson(url, _) | Request::Thumbnail(_, url) => url,
+            Request::Get(url) | Request::PostJson(url, _) | Request::Thumbnail(_, url) | Request::Avatar(_, url) => url,
             Request::Users(_) => "https://users.roblox.com/v1/users",
             Request::GroupRoles(_) => "https://groups.roblox.com/v2/users",
             Request::GroupInfo(_) => "https://groups.roblox.com/v1/groups",
@@ -97,7 +98,7 @@ impl Fetch for Https {
         }
         let result = match request {
             Request::GamePass(..) | Request::ItemOwnership(..) => return Err("unexpanded lookup".into()),
-            Request::FriendIds(_) | Request::Friends(_) | Request::Users(_) | Request::GroupRoles(_) | Request::GroupInfo(_) | Request::BadgeInfo(_) | Request::BadgeAwards(..) | Request::Thumbnail(..) =>
+            Request::Avatar(..) | Request::FriendIds(_) | Request::Friends(_) | Request::Users(_) | Request::GroupRoles(_) | Request::GroupInfo(_) | Request::BadgeInfo(_) | Request::BadgeAwards(..) | Request::Thumbnail(..) =>
                 return Err("unexpanded lookup".into()),
             Request::Get(url) => self.0.get(url).set("Accept", "application/json").call(),
             Request::PostJson(url, body) => self
@@ -161,6 +162,10 @@ fn fetch_awards(reader: &dyn super::client_data::BadgeAwardReader, user: i64, id
 }
 
 fn fetch_request(fetch: &dyn Fetch, request: &Request) -> Result<Json, String> {
+    if let Request::Avatar(user, url) = request {
+        let row = fetch.fetch(&Request::Get(url.clone()))?;
+        return appearance_queries::normalize_avatar(row, *user).map_err(String::from);
+    }
     if let Request::ItemOwnership(user, kind, item) = request {
         let reply = fetch.fetch(&Request::Get(format!(
             "{}/{user}/items/{kind}/{item}/is-owned", request.url()
@@ -870,7 +875,7 @@ fn user_id_of(ctx: &WorldRef, player: &str) -> mlua::Result<i64> {
 }
 
 pub(super) fn avatar_request(user: i64) -> Request {
-    Request::Get(format!("https://avatar.roblox.com/v2/avatar/users/{user}/avatar"))
+    Request::Avatar(user, format!("https://avatar.roblox.com/v2/avatar/users/{user}/avatar"))
 }
 
 pub(super) fn clear_appearance(lua: &Lua, user: i64) {
@@ -1260,7 +1265,7 @@ fn user_id_from_name(lua: &Lua, ctx: &WorldRef, players: &str, args: MultiValue)
 /// AccessoryDescription children Roblox gives it (checked on a server).
 fn humanoid_description_from_user_id(lua: &Lua, ctx: &WorldRef, _: &str, args: MultiValue) -> mlua::Result<Start> {
     let user = integer(&args, 0, "GetHumanoidDescriptionFromUserId", "userId")?;
-    if user <= 0 {
+    if !(1..(1 << 53)).contains(&user) {
         return Err(err("Players:GetHumanoidDescriptionFromUserId() got invalid userId"));
     }
     let weak = Rc::downgrade(ctx);

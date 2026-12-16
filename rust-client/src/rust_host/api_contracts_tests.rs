@@ -977,6 +977,60 @@ fn recorder_capture_and_media_pin_contracts() -> Result<()> {
 }
 
 #[test]
+fn avatar_sources_share_owner_checks_asset_aliases_and_retry_invalid_replies() -> Result<()> {
+    use crate::rust_host::web_lookup::{set_fetch, Fetch, Request};
+    use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+    struct Avatars(AtomicUsize);
+    impl Fetch for Avatars {
+        fn fetch(&self, req: &Request) -> std::result::Result<serde_json::Value, String> {
+            assert_eq!(req.url(),"https://avatar.roblox.com/v2/avatar/users/75/avatar");
+            Ok(match self.0.fetch_add(1,Ordering::Relaxed) {
+                0 => json!({"userId":76,"assets":[]}),
+                1 => json!({"userId":75,"assets":[{"id":99,"assetId":88}]}),
+                _ => json!({"userId":75,"assets":[{"assetId":67,"assetTypeId":11}]}),
+            })
+        }
+    }
+    let (lua,w)=setup()?;
+    let s=scheduler_for(&lua)?;
+    let fetch=Arc::new(Avatars(AtomicUsize::new(0)));
+    set_fetch(&lua,fetch.clone());
+    w.borrow_mut().snapshot["client_api"]["appearance"]=json!({
+        "71":{"UserId":71,"scale":{"height":0.94},"bodyColor3s":{"headColor3":{"$color3":[1,0,0]}},
+              "assets":[{"assetId":42,"assetTypeId":11}]},
+        "72":{"userId":72,"user_id":73,"assets":[]},
+        "73":{"assets":[{"id":67,"assetType":{"id":11},"assetTypeId":12}]},
+        "74":{"scale":{"height":1.1},"scales":{"height":0.9},"assets":[]}
+    });
+    lua.load(r#"
+        local p=game.Players
+        local info=p:GetCharacterAppearanceInfoAsync(71)
+        assert(info.scales and math.abs(info.scales.height-.94)<.001)
+        assert(info.bodyColor3s.headColor3==Color3.new(1,0,0))
+        assert(info.assets[1].id==42 and info.assets[1].assetType.id==11)
+        assert(p:GetHumanoidDescriptionFromUserIdAsync(71).Shirt==42)
+        for _,id in {72,73,74} do
+            assert(not pcall(p.GetCharacterAppearanceInfoAsync,p,id))
+            assert(not pcall(p.GetHumanoidDescriptionFromUserIdAsync,p,id))
+        end
+        task.spawn(function()
+            wrong=pcall(p.GetCharacterAppearanceInfoAsync,p,75)
+            conflict=pcall(p.GetHumanoidDescriptionFromUserIdAsync,p,75)
+            shirt=p:GetHumanoidDescriptionFromUserIdAsync(75).Shirt
+            cached=p:GetCharacterAppearanceInfoAsync(75).assets[1].id
+        end)
+    "#).exec()?;
+    for _ in 0..400 {
+        tick(&lua,&s);
+        if lua.load("return cached~=nil").eval::<bool>()? { break; }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    lua.load("assert(wrong==false and conflict==false and shirt==67 and cached==67)").exec()?;
+    assert_eq!(fetch.0.load(Ordering::Relaxed),3);
+    Ok(())
+}
+
+#[test]
 fn pending_avatar_and_group_queries_use_current_session_records() -> Result<()> {
     check_pending_session(false)?;
     check_pending_session(true)
