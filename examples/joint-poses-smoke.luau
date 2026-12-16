@@ -11,6 +11,9 @@ local function part(name,x)
     local p=Instance.new("Part",m);p.Name=name;p.CFrame=CFrame.new(x,0,0);return p
 end
 local a,b,c=part("A",0),part("B",4),part("C",8);a.RootPriority=100
+-- The clone starts at the exact same pose. Keep contact impulses out of this joint test.
+a.Anchored=true
+a.CanCollide=false;b.CanCollide=false;c.CanCollide=false
 local ab=Instance.new("Motor6D",a);ab.Name="AB";ab.Part0=a;ab.Part1=b;ab.C0=CFrame.new(4,0,0)
 local bc=Instance.new("Motor6D",b);bc.Name="BC";bc.Part0=b;bc.Part1=c;bc.C0=CFrame.new(4,0,0)
 ab.C0=CFrame.new(6,2,0)

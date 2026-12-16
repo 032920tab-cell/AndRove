@@ -230,8 +230,11 @@ task.wait(.001);vec(b.Position,Vector3.new(4,0,0))
 #[test]
 fn parenting_whole_model_and_rewiring_endpoint() {
     run(r###"
+workspace.Gravity=0
 local m=Instance.new("Model");local a=Instance.new("Part",m);a.Anchored=true
 local b=Instance.new("Part",m);b.CFrame=CFrame.new(100,0,0)
+-- Rewiring places c directly on the detached b. Test the weld, not separation.
+b.CanCollide=false
 local j=Instance.new("Weld",a);j.C0=CFrame.new(3,0,0);j.Part0=a;j.Part1=b
 m.Parent=workspace;task.wait(.001);vec(b.Position,Vector3.new(3,0,0))
 local c=Instance.new("Part",workspace);c.CFrame=CFrame.new(90,0,0)

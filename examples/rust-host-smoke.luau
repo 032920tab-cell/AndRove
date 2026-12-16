@@ -1,7 +1,7 @@
 -- quick local check with tests/fixtures/world_snapshot.json
 local passed = {}
-local function check(name, condition)
-    assert(condition, name)
+local function check(name, condition, reason)
+    assert(condition, reason or name)
     table.insert(passed, name)
 end
 
@@ -348,6 +348,8 @@ wallPart:Destroy()
 cam.CFrame = savedCamCf
 
 local tool = Instance.new("Tool")
+tool.RequiresHandle = false
+tool.Parent = player.Character
 local toolActivated = 0
 tool.Activated:Connect(function()
     toolActivated += 1
@@ -458,10 +460,12 @@ local uiOk = initialPage == page1
     and math.abs(hostSize.X / hostSize.Y - 1.5) < 0.02
 screenGui:Destroy()
 
-check("actors, saveinstance, terrain, camera, constraints and ui",
-    actorOk and saveOk and fflagOk and terrainOk and wallcheckOk
-    and toolActivated == 1 and accOk and resizeOk and breakOk
-    and constraintsOk and mpsOk and lightingOk and uiOk)
+local failed = {}
+local results = {actorOk,saveOk,fflagOk,terrainOk,wallcheckOk,toolActivated==1,accOk,resizeOk,breakOk,constraintsOk,mpsOk,lightingOk,uiOk}
+for i, name in ipairs({"actor","save","flag","terrain","wall","tool","accessory","resize","break","constraints","marketplace","lighting","ui"}) do
+    if not results[i] then table.insert(failed,name) end
+end
+check("actors, saveinstance, terrain, camera, constraints and ui", #failed==0, "Failed checks: "..table.concat(failed,", "))
 
 part:Destroy()
 event:Destroy()

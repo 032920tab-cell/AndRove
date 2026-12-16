@@ -6,8 +6,10 @@ use std::time::{Duration, Instant};
 
 #[test]
 fn complete_engine_smoke_runs_through_the_persistent_runtime() {
-    let snapshot: Value =
+    let mut snapshot: Value =
         serde_json::from_str(include_str!("../../tests/fixtures/world_snapshot.json")).unwrap();
+    snapshot["client_api"]["productInfo"]["Asset"]["1818"] =
+        json!({"Name":"Fixture asset", "AssetId":1818, "ProductId":54});
     let mut runtime = Runtime::new(snapshot, 32).unwrap();
     let response = runtime
         .call(json!({
