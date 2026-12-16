@@ -11,6 +11,19 @@ pub(crate) struct Servo {
     pub mass: f64,
 }
 
+impl Servo {
+    pub(crate) fn validated(self) -> Result<Self, &'static str> {
+        if !self.mass.is_finite() || self.mass <= 0.
+            || !(0.0..=1e12).contains(&self.gain)
+            || self.max_force.iter().any(|v| !(0.0..=1e20).contains(v))
+            || self.target.iter().any(|v| !v.is_finite() || v.abs() >= 1e9)
+        {
+            return Err("invalid_velocity_servo");
+        }
+        Ok(self)
+    }
+}
+
 fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
     (0..3).map(|i| a[i] * b[i]).sum()
 }
@@ -118,6 +131,34 @@ fn acceleration(
     outward(a, normals)
 }
 
+/// Envelope of the unimpeded center path, before the scene expands it
+/// by the body's rotation radius and overlap correction allowance.
+pub(crate) fn motion_bounds(
+    mut p: [f64;3], mut v: [f64;3], mut dt: f64, gravity: f64, servo: Option<Servo>,
+) -> ([f64;3], [f64;3]) {
+    let (mut low, mut high) = (p, p);
+    // Gravity alone is one parabola. A servo can reach its target or
+    // reverse on any substep; integrate exactly the same capped impulses.
+    while dt > 1e-12 {
+        let h = if servo.is_some() { dt.min(1./240.) } else { dt };
+        let a = acceleration(v, servo, h, gravity, &[]);
+        for i in 0..3 {
+            let end = v[i] + a[i]*h;
+            if (v[i] < 0. && end > 0.) || (v[i] > 0. && end < 0.) {
+                let turn = p[i] - 0.5*v[i]*v[i]/a[i];
+                low[i] = low[i].min(turn);
+                high[i] = high[i].max(turn);
+            }
+            p[i] += 0.5*(v[i]+end)*h;
+            v[i] = end;
+            low[i] = low[i].min(p[i]);
+            high[i] = high[i].max(p[i]);
+        }
+        dt -= h;
+    }
+    (low, high)
+}
+
 /// How deep a Roblox client's solver lets a body sit in an anchored part
 /// without pushing it out, and the share of any deeper overlap one step of
 /// 1/60 s leaves (see `step`).
@@ -152,17 +193,7 @@ pub(crate) fn step_traced(
         return Err("invalid_angular_velocity");
     }
     if let Some(s) = servo {
-        if !s.mass.is_finite()
-            || s.mass <= 0.
-            || !s.gain.is_finite()
-            || !(0.0..=1e12).contains(&s.gain)
-            || s.max_force
-                .iter()
-                .any(|v| !v.is_finite() || *v < 0. || *v > 1e20)
-            || s.target.iter().any(|v| !v.is_finite() || v.abs() >= 1e9)
-        {
-            return Err("invalid_velocity_servo");
-        }
+        s.validated()?;
     }
     let (half, basis) = box_basis(size, frame.rotation)?;
     if frame.angular != [0.; 3] {
@@ -375,6 +406,20 @@ pub(crate) fn step_traced(
 mod tests {
     use super::*;
     use serde_json::Value;
+    #[test]
+    fn motion_bounds_include_force_limited_turns_not_unreachable_targets() {
+        let servo = Servo {
+            target: [-10000., 0., 10000.], max_force: [1600., 400., 0.],
+            mass: 2., gain: 1250.,
+        };
+        let (low, high) = motion_bounds([0.;3], [100.,0.,-4.], 0.25, 196.2, Some(servo));
+        // The x-axis reverses at 0.125s; the y-axis holds against gravity
+        // and the z-axis is unpowered, regardless of the requested speed.
+        assert!((high[0]-6.25).abs()<1e-9 && low[0].abs()<1e-9);
+        assert!(low[1].abs()<1e-9 && high[1].abs()<1e-9);
+        assert!((low[2]+1.).abs()<1e-9 && high[2]==0.);
+    }
+
     #[test]
     fn owned_dynamics_matches_independent_python_steps() {
         let cases: Value =

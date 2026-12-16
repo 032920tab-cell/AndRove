@@ -809,6 +809,7 @@ impl Scene {
         size: [f64; 3],
         dt: f64,
         gravity: f64,
+        servo: Option<Servo>,
     ) -> Result<Vec<OrientedSurface>, &'static str> {
         if self.overflow {
             return Err("scene_geometry_budget");
@@ -824,9 +825,7 @@ impl Scene {
         // A tilted corner can extend farther than the longest half-axis.
         let radius = size[0].hypot(size[1]).hypot(size[2]) * 0.5
             + size.into_iter().fold(f64::INFINITY, f64::min).max(1.);
-        let end = std::array::from_fn::<_, 3, _>(|i| {
-            p[i] + v[i] * dt - if i == 1 { 0.5 * gravity * dt * dt } else { 0. }
-        });
+        let (low, high) = super::owned_part_dynamics::motion_bounds(p, v, dt, gravity, servo);
         let mut output = Vec::new();
         for item in &self.colliders {
             if item.id == id || item.workspace.as_ref() != root {
@@ -843,8 +842,8 @@ impl Scene {
                     .sum()
             });
             if (0..3).any(|i| {
-                b.center[i] + extent[i] < p[i].min(end[i]) - radius
-                    || b.center[i] - extent[i] > p[i].max(end[i]) + radius
+                b.center[i] + extent[i] < low[i] - radius
+                    || b.center[i] - extent[i] > high[i] + radius
             }) {
                 continue;
             }
@@ -925,7 +924,7 @@ impl Scene {
             max_force,
             gain: scalar("P")?,
             mass,
-        }))
+        }.validated()?))
     }
 }
 
@@ -978,7 +977,7 @@ mod tests {
             ]})).unwrap();
             let view = store.view();
             let scene = Scene::build(&view, &parents);
-            let geometry = scene.motion_geometry(&view,"box","ws",[0.,1.,0.],[0.;3],[2.;3],0.02,196.2);
+            let geometry = scene.motion_geometry(&view,"box","ws",[0.,1.,0.],[0.;3],[2.;3],0.02,196.2,None);
             if expected {
                 let surfaces = geometry.unwrap();
                 assert_eq!(surfaces.len(),1);

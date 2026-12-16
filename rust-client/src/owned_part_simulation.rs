@@ -627,6 +627,7 @@ impl Simulation {
                     size,
                     dt,
                     gravity,
+                    servo,
                 )?;
                 let filter = self.scene.touch_filter(view, &root, &id);
                 let trace = filter.is_some() && !self.scene.listeners.is_empty();
@@ -836,6 +837,51 @@ mod scene_cache_tests {
     use rove_client_core::world::WorldStore;
 
     #[test]
+    fn owned_motion_keeps_ceiling_at_apex_and_wall_reached_by_servo() {
+        let parents = HashMap::from([("Part".into(),"BasePart".into()),
+            ("BodyVelocity".into(),"BodyMover".into())]);
+        for driven in [false,true] {
+            let mut nodes = json!([
+                {"id":"ws","class_name":"Workspace","received_creation_complete":true,"properties":{}},
+                {"id":"box","class_name":"Part","parent":"ws","received_creation_complete":true,
+                    "properties":{"Anchored":false,"CanCollide":true,"Mass":1.}},
+                {"id":"wall","class_name":"Part","parent":"ws","received_creation_complete":true,
+                    "properties":{"Anchored":true,"CanCollide":true,"Size":{"$vector3":[1,1,1]},
+                    "CFrame":{"position":if driven {[6,0,0]} else {[0,6,0]},"rotation_id":2}}}
+            ]);
+            if driven {
+                nodes.as_array_mut().unwrap().push(json!({"id":"motor","class_name":"BodyVelocity",
+                    "parent":"box","properties":{"P":1250,"MaxForce":{"$vector3":[10000,0,0]},
+                    "Velocity":{"$vector3":[40,0,0]}}}));
+            }
+            if driven {
+                let mut invalid = nodes.clone();
+                invalid[3]["properties"]["MaxForce"]["$vector3"][0] = json!(-1.);
+                let bad = created(invalid);
+                let view = bad.view();
+                assert_eq!(Scene::build(&view,&parents).servo(&view,"box",[1.;3]).unwrap_err(),
+                    "invalid_velocity_servo");
+            }
+            let store = created(nodes);
+            let view = store.view();
+            let scene = Scene::build(&view,&parents);
+            let size = [1.;3];
+            let servo = scene.servo(&view,"box",size).unwrap();
+            let gravity = if driven { 0. } else { 800. };
+            let frame = PartFrame { id:1, position:[0.;3], rotation:rove_client_core::physics::IDENTITY_ROTATION,
+                linear:if driven {[0.;3]} else {[0.,100.,0.]}, angular:[0.;3] };
+            let hits = scene.motion_geometry(&view,"box","ws",frame.position,frame.linear,size,0.25,gravity,servo).unwrap();
+            assert_eq!(hits.len(),1,"driven={driven}");
+            let result = dynamics::step_traced(&frame,size,0.25,gravity,servo,&hits,&mut |_,_,_| {}).unwrap();
+            if driven {
+                assert!((result.position[0]-5.).abs()<1e-6,"{result:?}");
+            } else {
+                assert!(result.position[1] < -5., "{result:?}");
+            }
+        }
+    }
+
+    #[test]
     fn owned_no_collision_filters_only_the_linked_pair_and_tracks_rewiring() {
         let mut store = created(json!([
             {"id":"ws","class_name":"Workspace","received_creation_complete":true,"properties":{}},
@@ -866,7 +912,7 @@ mod scene_cache_tests {
             let view = store.view();
             sim.refresh_scene(&view, &parents);
             assert!(sim.scene.servo(&view, "box", [2.;3]).unwrap().is_none());
-            let hits = sim.scene.motion_geometry(&view,"box","ws",[0.;3],[0.;3],[2.;3],0.02,196.2).unwrap();
+            let hits = sim.scene.motion_geometry(&view,"box","ws",[0.;3],[0.;3],[2.;3],0.02,196.2,None).unwrap();
             assert_eq!(hits.iter().map(|h| h.node_id.as_str()).collect::<Vec<_>>(), expected, "seq {seq}");
         }
     }
