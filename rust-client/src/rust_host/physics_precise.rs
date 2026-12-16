@@ -327,7 +327,28 @@ pub(super) fn piece(b: &SimulatedAssembly, index: usize) -> Solid {
     }
 }
 
+// The walker box includes the standing clearance below the root. Preserve
+// that support volume, but reject empty corners of a moving part's bounds
+// before publishing a touch or applying a separation impulse.
+fn walker_overlap(rider: &SimulatedAssembly, part: Solid) -> bool {
+    if oriented(part.shape as u8, &part.rotation) == 1 { return true; }
+    let bounds = rider.contact_bounds();
+    let body = Solid {
+        position: scale3(add3(bounds.min, bounds.max), 0.5),
+        size: sub3(bounds.max, bounds.min),
+        rotation: IDENTITY_ROT,
+        shape: 1,
+    };
+    geometry::primitives_overlap(&body, &part).unwrap_or(true)
+}
+
 pub(super) fn pair(a: &SimulatedAssembly, i: usize, b: &SimulatedAssembly, j: usize) -> bool {
+    if a.walk.is_some() && b.humanoid_id.is_none() {
+        return walker_overlap(a, piece(b, j));
+    }
+    if b.walk.is_some() && a.humanoid_id.is_none() {
+        return walker_overlap(b, piece(a, i));
+    }
     a.humanoid_id.is_some()
         || b.humanoid_id.is_some()
         || crossing(piece(a, i), piece(b, j), [0.; 3])
@@ -348,6 +369,9 @@ pub(super) fn touches(
         .unwrap_or(true)
 }
 pub(super) fn dynamic(a: &SimulatedAssembly, b: &SimulatedAssembly) -> bool {
+    if a.walk.is_some() || b.walk.is_some() {
+        return pair(a, 0, b, 0);
+    }
     if a.humanoid_id.is_some()
         || b.humanoid_id.is_some()
         || (oriented(a.shape, &a.rot) == 1 && oriented(b.shape, &b.rot) == 1)

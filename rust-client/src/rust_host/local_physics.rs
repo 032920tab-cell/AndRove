@@ -5617,7 +5617,7 @@ fn solve_dynamic_collisions(
                 blocks.moved(rb, j, b);
                 continue;
             }
-            if !linked && !precise::dynamic(a,b) {
+            if !linked && landing.is_none() && !precise::dynamic(a,b) {
                 continue;
             }
 

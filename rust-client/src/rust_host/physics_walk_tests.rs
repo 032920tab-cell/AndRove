@@ -2092,6 +2092,34 @@ fn moving_wall_cannot_push_a_walker_through_a_fixed_wall() {
 }
 
 #[test]
+fn diagonal_beam_bounds_do_not_push_or_touch_a_distant_walker() {
+    for welded in [false,true] {
+        run_after(&format!(r#"
+            workspace.Gravity=0
+            local beam=block(3,3.125,0,10,.1,.1)
+            beam.CFrame=beam.CFrame*CFrame.Angles(0,math.pi/4,0)
+            beam.Anchored=false
+            local drive=beam
+            if {welded} then
+                drive=block(3,8,0,1,1,1)
+                drive.RootPriority=100
+                drive.Anchored=false
+                local link=Instance.new("WeldConstraint",drive)
+                link.Part0,link.Part1=drive,beam
+            end
+            drive.AssemblyAngularVelocity=v(0,1,0)
+            h:Move(Vector3.zero,false)
+            root:BindToCollisionSummaries(function(rows)
+                for _,hit in rows do if hit.Part1==beam then phantom=true end end
+            end)
+            root.Touched:Connect(function(other) if other==beam then phantom=true end end)
+            steps(1)
+            assert((root.Position-v(0,3,0)).Magnitude<.001,tostring(root.Position))
+        "#),r#"assert(not phantom,"bounding box produced a false contact")"#);
+    }
+}
+
+#[test]
 fn spinning_beam_strikes_head_before_passing_below_it() {
     for grounded in [false, true] {
         run_after(&format!(r#"
