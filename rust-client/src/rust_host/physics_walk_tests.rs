@@ -2004,6 +2004,33 @@ fn ceiling_hit_integrates_remaining_fall_and_can_land_in_the_same_step() {
 }
 
 #[test]
+fn short_stride_corner_reports_both_impacts_in_time_order() {
+    run_after(r#"
+        local side=block(.9375,5,0,.25,10,8)
+        local endWall=block(0,5,1,8,10,.25)
+        hits={}
+        root:BindToCollisionSummaries(function(rows)
+            for _,p in rows do
+                if (p.Part1==side or p.Part1==endWall) and p.Time<=1/60 then
+                    table.insert(hits,p)
+                end
+            end
+        end)
+        h.WalkSpeed=20
+        h:Move(v(.6,0,.8),false)
+        steps(1)
+        assert((root.Position-v(.0625,3,.125)).Magnitude<.0001,tostring(root.Position))
+    "#,r#"
+        assert(#hits==2,tostring(#hits))
+        local a,b=hits[1],hits[2]
+        assert(math.abs(a.Time-.0625/12)<1e-6,tostring(a.Time))
+        assert(math.abs(b.Time-.125/16)<1e-6,tostring(b.Time))
+        assert((a.RelativeVelocity-Vector3.new(-12,0,-16)).Magnitude<.001,tostring(a.RelativeVelocity))
+        assert((b.RelativeVelocity-Vector3.new(0,0,-16)).Magnitude<.001,tostring(b.RelativeVelocity))
+    "#);
+}
+
+#[test]
 fn short_stride_wall_summary_uses_contact_time_and_incoming_jump_speed() {
     for power in [0, 48] {
         run_after(&format!(r#"

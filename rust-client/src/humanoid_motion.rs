@@ -716,19 +716,26 @@ impl Motion {
                 touch(id, correct_side(id, hit));
             });
         }
-        // Recover the time of a short stride's first wall hit only when
-        // resolution finds one. Keep the actual response listener-independent.
+        // Resolution visits the deepest overlap first, not necessarily
+        // the first impact. Replay once, matching each wall by collider.
         let mut replay = report_landing && stride_sq > 1e-16 && stride_sq < radius * radius;
+        let mut impacts = None;
         let incoming = v;
         let (resolved, landed_on_body, steep) = resolve_body(world, p, &mut v, dims, params, grounded, scratch, |id, hit, scratch| {
-            if std::mem::take(&mut replay) && hit.as_ref().is_some_and(|c| c.normal[1].abs() < 0.3) {
+            if replay && hit.as_ref().is_some_and(|c| c.normal[1].abs() < 0.3) {
+                replay = false;
                 let (mut end, mut velocity) = (p, incoming);
-                let mut first = None;
+                let rows = impacts.insert([const { None }; MAX_SIDE_HITS]);
+                let mut slots = rows.iter_mut();
                 sweep_body_sides(world, self.position, &mut end, &mut velocity, dims, scratch, &mut |other, contact| {
-                    if id == other && first.is_none() { first = contact; }
+                    if let (Some(slot), Some(c)) = (slots.next(), contact) {
+                        *slot = Some((other, c));
+                    }
                 });
-                if first.is_some() {
-                    touch(id, correct_side(id, first));
+            }
+            if let Some(rows) = &mut impacts {
+                if let Some((_, c)) = rows.iter_mut().find_map(|row| row.take_if(|(other, _)| *other == id)) {
+                    touch(id, correct_side(id, Some(c)));
                     return;
                 }
             }
@@ -861,6 +868,8 @@ fn body_capsule(p: Vec3, dims: &Dimensions) -> (f64, f64, f64) {
     (bottom, top, r)
 }
 
+const MAX_SIDE_HITS: usize = 4;
+
 /// Clip only lateral motion. Floor probes and the head sweep own vertical
 /// motion. Recast the remaining tangent so the next wall can stop a slide.
 fn sweep_body_sides(
@@ -868,7 +877,7 @@ fn sweep_body_sides(
     dims: &Dimensions, scratch: &mut Vec<u32>, touch: &mut impl FnMut(u32, Option<BodyContact>),
 ) {
     let mut elapsed = 0.;
-    for _ in 0..4 {
+    for _ in 0..MAX_SIDE_HITS {
         let delta: Vec3 = std::array::from_fn(|i| end[i] - start[i]);
         let horizontal = delta[0] * delta[0] + delta[2] * delta[2];
         if horizontal < 1e-16 { return; }
