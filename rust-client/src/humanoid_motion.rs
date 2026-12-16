@@ -842,8 +842,17 @@ impl Motion {
                     if let Some(c) = &mut hit { c.fraction = offset + duration * c.fraction; }
                     touch(id, hit);
                 });
+                // A passive body carries the clipped airborne velocity
+                // through the rest of this frame. Walking and commanded
+                // movers can drive into the wall again after touchdown.
+                let passive = input.mover_velocity.is_none() && (input.keep_velocity || self.sliding);
                 for axis in [0, 2] {
-                    p[axis] += clipped[axis] - at[axis];
+                    if passive {
+                        v[axis] = flight[axis];
+                        p[axis] = clipped[axis] + flight[axis] * dt * (1. - fraction);
+                    } else {
+                        p[axis] += clipped[axis] - at[axis];
+                    }
                 }
                 if let Some(c) = &mut landing {
                     for axis in [0, 2] {
@@ -1504,6 +1513,58 @@ mod tests {
                 assert!(hit.is_none());
                 assert!((m.position[1] - 1.).abs() < 1e-6);
             }
+        }
+    }
+
+    #[test]
+    fn falling_past_a_high_wall_does_not_restore_blocked_momentum_at_landing() {
+        let wall = block([2.05, 9., 0.], [0.1, 2., 10.]);
+        let world = floor_world(vec![wall]);
+        let mut m = Motion::new([0., 9., 0.], [240., -240., 0.], false);
+        let mut cmd = input([0.; 3]);
+        cmd.keep_velocity = true;
+        let fast = Params::new(240., 0., DEFAULT_MAX_SLOPE_ANGLE);
+        let landing = m.step_with_contacts(&world, &r15(), &fast, &cmd, 1./30.,
+            &mut vec![], false, true, |_| ([0.; 3], 0., [0.; 2]), |_, _| {}).unwrap();
+        assert!((landing.position[0] - 1.25).abs() < 1e-5 && landing.velocity[0].abs() < 1e-6);
+        assert!((m.position[0] - 1.25).abs() < 1e-5 && m.velocity[0].abs() < 1e-6, "{m:?}");
+    }
+
+    #[test]
+    fn passive_wall_slide_matches_a_step_split_at_touchdown() {
+        let world = floor_world(vec![block([2.05, 9., 0.], [0.1, 2., 10.])]);
+        let fast = Params::new(240., 0., DEFAULT_MAX_SLOPE_ANGLE);
+        let mut cmd = input([0.; 3]);
+        cmd.keep_velocity = true;
+        for tangent in [-60., 60.] {
+            let mut whole = Motion::new([0., 9., 0.], [240., -240., tangent], false);
+            let mut split = whole.clone();
+            let step = |m: &mut Motion, dt| m.step_with_contacts(&world, &r15(), &fast, &cmd, dt,
+                &mut vec![], false, false, |_| ([0.; 3], 0., [0.; 2]), |_, _| {});
+            step(&mut whole, 1./30.);
+            step(&mut split, 1./40.);
+            step(&mut split, 1./120.);
+            assert!(whole.grounded && split.grounded);
+            assert!((whole.position[2] - tangent / 30.).abs() < 1e-8);
+            assert_eq!(whole.velocity, [0., 0., tangent]);
+            assert_eq!(whole.velocity, split.velocity);
+            for axis in 0..3 {
+                assert!((whole.position[axis] - split.position[axis]).abs() < 1e-8);
+            }
+        }
+    }
+
+    #[test]
+    fn commanded_motion_resumes_below_a_high_wall() {
+        let world = floor_world(vec![block([2.05, 9., 0.], [0.1, 2., 10.])]);
+        let fast = Params::new(240., 0., DEFAULT_MAX_SLOPE_ANGLE);
+        for mover in [false, true] {
+            let mut m = Motion::new([0., 9., 0.], [240., -240., 0.], false);
+            let mut cmd = input([1., 0., 0.]);
+            if mover { cmd.mover_velocity = Some(m.velocity); }
+            m.step(&world, &r15(), &fast, &cmd, 1./30., &mut vec![]);
+            assert!(m.grounded && (m.position[0] - 3.25).abs() < 1e-5);
+            assert_eq!(m.velocity[0], 240.);
         }
     }
 
