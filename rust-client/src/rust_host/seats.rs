@@ -152,7 +152,7 @@ pub(super) fn sync(lua: &Lua, ctx: &WorldRef, seat: &str) -> mlua::Result<()> {
     if local_humanoid(ctx, &humanoid) {
         super::movement::set_sit(lua, ctx, &humanoid, true)?;
         let old = humanoid_state::observed(ctx, &humanoid)?;
-        if old != Some(13) {
+        if old != Some(13) && flag(ctx, &humanoid, "__HumanoidStateEnabled_13") != Some(false) {
             world::set_engine_property(ctx, &humanoid, "__HumanoidStateFeedback", json!(13), None)?;
             humanoid_state::emit(lua, ctx, &humanoid, old.or(Some(8)), 13)?;
         }
@@ -181,11 +181,15 @@ fn leave(lua: &Lua, ctx: &WorldRef, seat: &str, humanoid: &str) -> mlua::Result<
             // without its weld it is no longer sitting.
             set(lua, ctx, humanoid, "SeatPart", Json::Null)?;
             super::movement::end_sit(lua, ctx, humanoid)?;
-            world::set_engine_property(ctx, humanoid, "__HumanoidStateFeedback", json!(8), None)?;
-            humanoid_state::emit(lua, ctx, humanoid, Some(13), 8)?;
+            if flag(ctx, humanoid, "__HumanoidStateEnabled_8") != Some(false) {
+                world::set_engine_property(ctx, humanoid, "__HumanoidStateFeedback", json!(8), None)?;
+                humanoid_state::emit(lua, ctx, humanoid, Some(13), 8)?;
+            }
         } else if local_humanoid(ctx, humanoid) {
-            // It already got up (jumped out): Seated(false) came with that.
+            // An earlier jump or a disabled Seated state can leave the
+            // physical weld without a matching Seated state to exit.
             set(lua, ctx, humanoid, "SeatPart", Json::Null)?;
+            super::movement::end_sit(lua, ctx, humanoid)?;
         } else {
             set(lua, ctx, humanoid, "SeatPart", Json::Null)?;
             signals::fire(lua, ctx, humanoid, "Seated", MultiValue::from_vec(vec![Value::Boolean(false), Value::Nil]))?;
@@ -467,6 +471,27 @@ mod tests {
         cframe::install(&lua).unwrap();
         super::super::movement::install(&lua, &world).unwrap();
         (lua, world)
+    }
+
+    #[test]
+    fn seat_weld_occupancy_is_independent_of_disabled_humanoid_transitions() {
+        for disabled in ["Seated", "Running"] {
+            let (lua, world) = runtime();
+            w::set_engine_property(&world, "hum", "__HumanoidStateFeedback", json!(8), None).unwrap();
+            lua.globals().set("disabled", disabled).unwrap();
+            lua.load("h=workspace.Me.Humanoid; h:SetStateEnabled(Enum.HumanoidStateType[disabled], false)").exec().unwrap();
+            super::sync(&lua, &world, "seat").unwrap();
+            lua.load(r#"
+                assert(h.SeatPart == workspace.Car.VehicleSeat and h.SeatPart.Occupant == h)
+                assert((h:GetState().Name == "Seated") == (disabled ~= "Seated"))
+            "#).exec().unwrap();
+            w::set_engine_property(&world, "weld", "Parent", json!(null), None).unwrap();
+            super::sync(&lua, &world, "seat").unwrap();
+            lua.load(r#"
+                assert(not h.Sit and not h.SeatPart and not workspace.Car.VehicleSeat.Occupant)
+                assert(h:GetState().Name ~= disabled)
+            "#).exec().unwrap();
+        }
     }
 
     #[test]
