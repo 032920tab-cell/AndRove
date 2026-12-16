@@ -819,6 +819,12 @@ impl CollisionWorld {
                 out.push(i);
             }
         }
+        self.query_grid(lo, hi, out);
+    }
+
+    /// Append only indexed parts. Segmented rays test oversized parts once.
+    fn query_grid(&self, lo: Vec3, hi: Vec3, out: &mut Vec<u32>) {
+        let overlaps = |c: &Collider| (0..3).all(|i| c.maximum[i] >= lo[i] && c.minimum[i] <= hi[i]);
         let (mut x0, mut x1, mut z0, mut z1) = (cell_of(lo[0]), cell_of(hi[0]), cell_of(lo[2]), cell_of(hi[2]));
         let cells = (x1 - x0 + 1).saturating_mul(z1 - z0 + 1);
         let limit = 4096.min(self.colliders.len() as i64);
@@ -898,31 +904,42 @@ impl CollisionWorld {
         // A diagonal's bounding rectangle grows quadratically. Walk small
         // boxes in ray order, but always cast from the original origin:
         // starting inside a part must not create a hit at a segment edge.
-        if self.cell_items.len() >= 512 && self.large.len() <= self.colliders.len() / 64 {
+        if self.cell_items.len() >= 512 {
             let span = (end[0] - origin[0]).abs().min((end[2] - origin[2]).abs());
             let steps = (span / (8. * CELL)).ceil() as usize;
-            if (3..=256).contains(&steps) && steps <= self.colliders.len() / 32 {
+            if (3..=256).contains(&steps) && steps <= (self.colliders.len() - self.large.len()) / 32 {
+                let lo: Vec3 = std::array::from_fn(|i| origin[i].min(end[i]));
+                let hi: Vec3 = std::array::from_fn(|i| origin[i].max(end[i]));
+                let large = self.large.iter().copied().filter(|&id| {
+                    let c = &self.colliders[id as usize];
+                    (0..3).all(|i| c.maximum[i] >= lo[i] && c.minimum[i] <= hi[i])
+                });
+                let best = self.nearest(origin, dir, max, large, None);
+                let stop = best.map_or(max, |h| h.distance);
                 let mut from = origin;
-                for step in 1..steps {
-                    let limit = max * (step as f64 / steps as f64);
+                for step in 1..=steps {
+                    let limit = (max * (step as f64 / steps as f64)).min(stop);
                     let to = std::array::from_fn(|i| origin[i] + dir[i] * limit);
-                    if let Some(hit) = self.ray_segment(origin, dir, limit, from, to, scratch) {
-                        return Some(hit);
+                    scratch.clear();
+                    self.query_grid(std::array::from_fn(|i| from[i].min(to[i])),
+                        std::array::from_fn(|i| from[i].max(to[i])), scratch);
+                    let hit = self.nearest(origin, dir, limit, scratch.iter().copied(), best);
+                    if limit >= stop || hit.is_some_and(|h| h.distance <= limit) {
+                        return hit;
                     }
                     from = to;
                 }
-                return self.ray_segment(origin, dir, max, from, end, scratch);
+                return best;
             }
         }
-        self.ray_segment(origin, dir, max, origin, end, scratch)
+        let lo = std::array::from_fn(|i| origin[i].min(end[i]));
+        let hi = std::array::from_fn(|i| origin[i].max(end[i]));
+        self.query(lo, hi, scratch);
+        self.nearest(origin, dir, max, scratch.iter().copied(), None)
     }
 
-    fn ray_segment(&self, origin: Vec3, dir: Vec3, max: f64, from: Vec3, end: Vec3, scratch: &mut Vec<u32>) -> Option<RayHit> {
-        let lo = std::array::from_fn(|i| from[i].min(end[i]));
-        let hi = std::array::from_fn(|i| from[i].max(end[i]));
-        self.query(lo, hi, scratch);
-        let mut best: Option<RayHit> = None;
-        for &i in scratch.iter() {
+    fn nearest(&self, origin: Vec3, dir: Vec3, max: f64, ids: impl Iterator<Item = u32>, mut best: Option<RayHit>) -> Option<RayHit> {
+        for i in ids {
             let c = &self.colliders[i as usize];
             if let Some((t, normal)) = c.raycast(origin, dir, max) {
                 if best.is_none_or(|b| t < b.distance) {
@@ -1303,6 +1320,33 @@ mod tests {
         assert_eq!(hit.collider, 1);
         assert!((hit.position[0] - 128.).abs() < 1e-9);
         assert!(world.raycast([0.; 3], dir, 127. / dir[0], &mut scratch).is_none());
+    }
+
+    #[test]
+    fn diagonal_rays_check_oversized_parts_once_and_keep_large_first_ties() {
+        let block = |x, z, width| Collider::new(ShapeKind::Block,
+            [x, 0., z], I, [width, 4., width], false).unwrap();
+        let mut parts = Vec::new();
+        for x in 0..64 {
+            for z in 0..64 {
+                parts.push(block(x as f64 * CELL + 8., z as f64 * CELL + 8., 4.));
+            }
+        }
+        let large_id = parts.len() as u32;
+        parts.push(block(206., 206., 400.));
+        parts.resize(4500, block(0., 0., 4096.));
+        let world = CollisionWorld::new(parts);
+        let mut scratch = Vec::new();
+        let dir = normalize([1., 0., 1.]);
+        let tie = world.raycast([0.; 3], dir, 1500., &mut scratch).unwrap();
+        assert_eq!(tie.collider, large_id);
+        // From the other side the large block is farther away. Its hit
+        // must not hide the closer indexed block in the first segment.
+        let near = world.raycast([1024., 0., 1024.], scale(dir, -1.), 1500., &mut scratch).unwrap();
+        assert_eq!(near.collider, 4095);
+        let inside = world.raycast([10., 0., 10.], dir, 1500., &mut scratch).unwrap();
+        assert_eq!(inside.collider, 65);
+        assert!(scratch.capacity() <= 256, "scratch capacity {}", scratch.capacity());
     }
 
     #[test]
