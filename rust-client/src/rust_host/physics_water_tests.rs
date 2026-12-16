@@ -585,6 +585,41 @@ fn mixed_terrain_cell_has_distinct_solid_and_liquid_surfaces() {
 }
 
 #[test]
+fn welded_force_sensors_follow_terrain_collision_switch() {
+    let (lua, ctx, _) = tests::setup_world(vec![]);
+    lua.load(format!("{SETUP}\n{}", r#"
+        fill()
+        -- Only the left pontoon displaces water, 11 studs from the mass center.
+        left, gauge = part(-3,24,.25)
+        right = part(19,24,.25)
+        local weld = Instance.new("WeldConstraint",left)
+        weld.Part0=left; weld.Part1=right
+        a=Instance.new("FluidForceSensor",left)
+        b=Instance.new("FluidForceSensor",right)
+        function check(wet)
+            local expected = wet and 8*workspace.Gravity or 0
+            near(a.BuoyancyForce.Y,expected,.01)
+            near(b.BuoyancyForce.Y,expected,.01)
+            near(a.BuoyancyTorque.Z,-11*expected,.01)
+            near(b.BuoyancyTorque.Z,-11*expected,.01)
+            assert(gauge.FullySubmerged,"the water geometry is unchanged")
+        end
+        check(true)
+    "#)).exec().unwrap();
+    let terrain = ctx.borrow().nodes.first_live_id_of_class("Terrain").unwrap();
+    for enabled in [false, true] {
+        world::set_engine_property(&ctx, &terrain, "CanCollide", json!(enabled), None).unwrap();
+        lua.load(format!(r#"
+            check({enabled})
+            left.AssemblyLinearVelocity=Vector3.zero
+            workspace:StepPhysics(1/60,{{left}})
+            assert((left.AssemblyLinearVelocity.Y>0)=={enabled}, "wrong buoyancy direction")
+            assert((left.AssemblyAngularVelocity.Z<-.001)=={enabled}, "wrong buoyancy torque")
+        "#)).exec().unwrap();
+    }
+}
+
+#[test]
 fn replacing_common_snapshot_material_updates_support_and_water_sensors() {
     let (lua, ctx, _sched) = tests::setup_world(vec![json!({
         "id":"pond","class_name":"Terrain","name":"Terrain","parent":"ws","server_owned":true,

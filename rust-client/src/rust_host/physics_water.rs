@@ -379,10 +379,15 @@ pub(super) struct Water<'a> {
     volumes: Vec<f64>,
 }
 
+// Force sensors and both simulation paths must select the same water.
+// Submersion probes measure geometry even when it exerts no force.
+pub(super) fn exerts_force(ctx: &world::WorldRef, terrain: &str) -> bool {
+    water::present(ctx, terrain) && read_bool(ctx, terrain, "CanCollide") != Some(false)
+}
+
 impl<'a> Water<'a> {
     pub(super) fn new(ctx: &world::WorldRef, terrain: &'a [Arc<str>]) -> Option<Self> {
-        let terrain = terrain.iter().find(|id| water::present(ctx, id)
-            && read_bool(ctx, id, "CanCollide") != Some(false))?;
+        let terrain = terrain.iter().find(|id| exerts_force(ctx, id))?;
         Some(Self {
             terrain,
             resting: [0; MAX_SIMULATED_ASSEMBLIES.div_ceil(64)],
@@ -573,8 +578,7 @@ pub(super) fn wake(
             .into_iter()
             .find(|tid| {
                 w.nodes.live_parent_str(tid).as_deref() == Some(root)
-                    && read_bool(ctx, tid, "CanCollide") != Some(false)
-                    && water::present(ctx, tid)
+                    && exerts_force(ctx, tid)
             })
             .and_then(|id| w.nodes.shared_id(&id));
     }

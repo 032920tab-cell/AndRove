@@ -700,6 +700,7 @@ fn update(lua: &Lua, ctx: &world::WorldRef, id: &str) -> mlua::Result<()> {
                     .into_iter()
                     .find(|t| {
                         ctx.borrow().nodes.live_parent_str(t).as_deref() == Some(root.as_str())
+                            && physics_water::exerts_force(ctx, t)
                     });
                 let gravity = read_gravity(ctx, &root);
                 let enabled = read_enum_val(ctx, &root, "FluidForces") == Some(1);
