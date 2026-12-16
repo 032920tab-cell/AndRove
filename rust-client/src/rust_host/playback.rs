@@ -2325,6 +2325,25 @@ fn playback_event(
 ) -> mlua::Result<()> {
     super::signals::fire(lua, ctx, id, key, MultiValue::from_vec(args))
 }
+// Input order is validated at clip load. Equal-time markers must stay
+// together, even on the first tick after a loop or direction change.
+fn crossed_frames(
+    frames: &[animation_clip::KeyframeMeta],
+    from: f64,
+    to: f64,
+    forward: bool,
+    include_start: bool,
+) -> impl Iterator<Item = &animation_clip::KeyframeMeta> {
+    let (lo, hi) = if forward {
+        let lo = frames.partition_point(|f| f.time < from || (!include_start && f.time == from));
+        (lo, lo + frames[lo..].partition_point(|f| f.time <= to))
+    } else {
+        let hi = frames.partition_point(|f| f.time < from || (include_start && f.time == from));
+        (frames[..hi].partition_point(|f| f.time < to), hi)
+    };
+    (lo..hi).map(move |i| &frames[if forward { i } else { hi - 1 - (i - lo) }])
+}
+
 fn fire_animation_frames(
     lua: &Lua,
     ctx: &WorldRef,
@@ -2336,22 +2355,7 @@ fn fire_animation_frames(
     include_start: bool,
     work: &mut usize,
 ) -> mlua::Result<()> {
-    let frames = clip.keyframes();
-    let ordered: Box<dyn Iterator<Item = &animation_clip::KeyframeMeta> + '_> = if forward {
-        Box::new(frames.iter())
-    } else {
-        Box::new(frames.iter().rev())
-    };
-    for frame in ordered {
-        let at = frame.time;
-        let crossed = if forward {
-            (at > from || (include_start && at == from)) && at <= to
-        } else {
-            (at < from || (include_start && at == from)) && at >= to
-        };
-        if !crossed {
-            continue;
-        }
+    for frame in crossed_frames(clip.keyframes(), from, to, forward, include_start) {
         *work += 1;
         if *work > 100_000 {
             return Err(err("animation timeline event budget exceeded"));

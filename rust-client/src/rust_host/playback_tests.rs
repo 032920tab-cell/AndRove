@@ -520,6 +520,32 @@ fn local_graph_registration_snapshots_typed_parameter_defaults() -> mlua::Result
 }
 
 #[test]
+fn keyframe_ranges_match_linear_crossings_in_both_directions() {
+    let rows: Vec<_> = [0., 0., 0.5, 1., 1., 2., 2.].into_iter().enumerate()
+        .map(|(i,time)| json!({"name":i.to_string(),"time":time,"poses":[]}))
+        .collect();
+    let clip = animation_clip::Clip::compile(&json!({"length":2.,"keyframes":rows})).unwrap();
+    let frames = clip.keyframes();
+    for from in [0., 0.25, 0.5, 1., 1.5, 2.] {
+        for to in [0., 0.25, 0.5, 1., 1.5, 2.] {
+            for forward in [true, false] {
+                for start in [true, false] {
+                    let mut expected: Vec<_> = frames.iter().filter(|f| {
+                        let initial = start && f.time == from;
+                        if forward { (initial || f.time > from) && f.time <= to }
+                        else { (initial || f.time < from) && f.time >= to }
+                    }).map(|f| &f.name).collect();
+                    if !forward { expected.reverse(); }
+                    let actual: Vec<_> = crossed_frames(frames, from, to, forward, start)
+                        .map(|f| &f.name).collect();
+                    assert_eq!(actual, expected, "{from} -> {to}, forward={forward}, start={start}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn animation_response_drives_keyframe_and_marker_signals() {
     let lua = Lua::new();
     let ctx = test_world();
