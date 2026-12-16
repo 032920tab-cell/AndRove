@@ -174,6 +174,27 @@ pub(super) struct Cut {
 }
 
 impl Cut {
+    // Intersect world-aligned boxes directly. Accumulate relative to the
+    // body center just like the general polyhedron integrator.
+    pub(super) fn add_aligned(&mut self, center: V, ext: V, a: V, b: V) {
+        let low: V = std::array::from_fn(|i| (a[i] - center[i]).max(-ext[i]));
+        let high: V = std::array::from_fn(|i| (b[i] - center[i]).min(ext[i]));
+        let [dx, dy, dz] = sub3(high, low);
+        if dx <= 0. || dy <= 0. || dz <= 0. {
+            return;
+        }
+        let area = dx * dz;
+        let volume = area * dy;
+        self.volume += volume;
+        self.moment = add3(self.moment, scale3(add3(low, high), volume * 0.5));
+        if low[1] == -ext[1] {
+            self.slope += area;
+        }
+        if high[1] == ext[1] {
+            self.slope -= area;
+        }
+    }
+
     pub(super) fn add(&mut self, mut body: Bounds, a: V, b: V, sign: f64) {
         let mut cell = Bounds::cell(a, b);
         cell.center = sub3(cell.center, body.center);

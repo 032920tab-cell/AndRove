@@ -189,6 +189,11 @@ pub(crate) fn sample(
 
 pub(crate) fn received(grid:&crate::save_game::terrain::Liquid, shape:u8, center:[f64;3],
     rotation:&[f64;9], size:[f64;3]) -> Immersion {
+    received_with_budget(grid,shape,center,rotation,size,16384)
+}
+
+pub(crate) fn received_with_budget(grid:&crate::save_game::terrain::Liquid, shape:u8, center:[f64;3],
+    rotation:&[f64;9], size:[f64;3], aligned_budget:usize) -> Immersion {
     let mut half=size.map(|v|v*0.5);
     if shape==0 { half=[half[0].min(half[1]).min(half[2]);3]; }
     if shape==2 { half[1]=half[1].min(half[2]); half[2]=half[1]; }
@@ -199,14 +204,20 @@ pub(crate) fn received(grid:&crate::save_game::terrain::Liquid, shape:u8, center
     let mut ball=sphere::Cut::default();
     let mut drum=CylinderCut::default();
     let mut poly=box_cut::Cut::default();
+    // Direct interval overlap is cheap enough to handle fragmented shores
+    // well beyond the polygon clipping budget. Include quarter turns.
+    let aligned=shape==1 && axes.iter().all(|axis|
+        axis.iter().filter(|&&v|v.abs()>1e-12).count()==1);
+    let budget=if aligned {aligned_budget} else {512};
     let mut add=|a,b| {
         match shape {
             0=>ball.add(center,half[0],a,b,1.),
+            1 if aligned=>poly.add_aligned(center,ext,a,b),
             2=>tilted::add(&mut drum,body,a,b,1.),
             _=>poly.add(body,a,b,1.),
         }
     };
-    let exact=grid.visit(lo,hi,|start,end,[base,top]| {
+    let exact=grid.visit(lo,hi,budget,|start,end,[base,top]| {
         let mut a=start.map(|v|f64::from(v)*CELL_SIZE);
         let mut b=end.map(|v|(f64::from(v)+1.)*CELL_SIZE);
         a[1]+=f64::from(base)*CELL_SIZE/255.;
@@ -260,6 +271,7 @@ pub(crate) fn received(grid:&crate::save_game::terrain::Liquid, shape:u8, center
                 let b=[x+span[0],mid+depth*0.5,z+span[2]];
                 match shape {
                     0=>ball.add(center,half[0],a,b,1.),
+                    1 if aligned=>poly.add_aligned(center,ext,a,b),
                     2=>tilted::add(&mut drum,body,a,b,1.),
                     _=>poly.add(body,a,b,1.),
                 }

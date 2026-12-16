@@ -752,11 +752,10 @@ impl Liquid {
     // Visit only occupied tiles. A full tile is one solid block of
     // water; partial occupancy repeats vertically with a gap per layer.
     // Return false if the caller should retry at bounded resolution.
-    pub(crate) fn visit(&self,lo:[i32;3],hi:[i32;3],
+    pub(crate) fn visit(&self,lo:[i32;3],hi:[i32;3],mut budget:usize,
         mut add:impl FnMut([i32;3],[i32;3],[u8;2])) -> bool {
         let first=lo.map(|x|x.div_euclid(8));
         let last=hi.map(|x|x.div_euclid(8));
-        let mut budget=512usize;
         let mut tile=|key:[i32;3], layer:&Layer| {
             let start:[i32;3]=std::array::from_fn(|i|lo[i].max(key[i]*8));
             let end:[i32;3]=std::array::from_fn(|i|hi[i].min(key[i]*8+7));
@@ -981,10 +980,10 @@ mod tests {
         lake.receive(&packet(&raw));
         let check=|lake:&Liquid| {
             let mut cuts=Vec::new();
-            assert!(lake.visit([0,-8,0],[7,-1,7],|a,b,v|cuts.push((a,b,v))));
+            assert!(lake.visit([0,-8,0],[7,-1,7],512,|a,b,v|cuts.push((a,b,v))));
             assert_eq!(cuts.len(),1);
             assert_eq!(cuts[0],([0,-8,0],[7,-3,7],[80,90]));
-            assert!(lake.visit([1,-6,2],[4,-4,4],|a,b,v|
+            assert!(lake.visit([1,-6,2],[4,-4,4],512,|a,b,v|
                 assert_eq!((a,b,v),([1,-6,2],[4,-4,4],[0,255]))));
             assert!(!matches!(lake.tiles[&[0,-1,0]].layer,Layer::Cells(_)));
         };
@@ -1114,6 +1113,27 @@ mod tests {
     }
 
     #[test]
+    fn received_water_narrow_channels_displace_aligned_boxes() {
+        use crate::rust_host::geometry::terrain_voxels::water::received;
+        let mut lake=Liquid::default();
+        let mut tile=[[0,0];512];
+        for row in tile.chunks_exact_mut(8) {row[0]=[0,255];}
+        for x in -8..8 {lake.write_layer([x,0,0],&tile);}
+        assert!(!lake.visit([-64,0,0],[63,7,7],512,|_,_,_|{}));
+        for (rot,size) in [
+            (rove_client_core::physics::IDENTITY_ROTATION,[512.,32.,32.]),
+            ([0.,0.,1.,0.,1.,0.,-1.,0.,0.],[32.,32.,512.]),
+        ] {
+            let wet=received(&lake,1,[0.,24.,16.],&rot,size);
+            assert!((wet.fraction-0.75/8.).abs()<1e-9,"{wet:?}");
+            assert!((wet.gradient-1./256.).abs()<1e-9,"{wet:?}");
+            for (v,want) in wet.center.into_iter().zip([-14.,20.,16.]) {
+                assert!((v-want).abs()<1e-9,"{wet:?}");
+            }
+        }
+    }
+
+    #[test]
     fn large_received_water_shapes_keep_displacement_and_shoreline_moments() {
         use crate::rust_host::geometry::terrain_voxels::water::received;
         let rot=rove_client_core::physics::IDENTITY_ROTATION;
@@ -1135,6 +1155,11 @@ mod tests {
         lake.receive(&packet(&[1,255,0,0,1,0]));
         let wet=received(&lake,1,[-64.,64.,64.],&rot,[128.;3]);
         assert!((wet.fraction-(1.-1./4096.)).abs()<1e-8,"{wet:?}");
+        // Force the same clipping budget as a tilted body to exercise
+        // the fallback even with the faster aligned box integrator.
+        let sample=|lake:&Liquid,center,size|
+            crate::rust_host::geometry::terrain_voxels::water::received_with_budget(
+                lake,1,center,&rot,size,512);
         // More than 512 separate slabs: the bounded sampler should
         // still see the correct waterline and not count any slab twice.
         let mut raw=vec![6,255,0,0,0];
@@ -1143,11 +1168,11 @@ mod tests {
         lake.receive(&packet(&raw));
         raw[1]=0;
         lake.receive(&packet(&raw));
-        let wet=received(&lake,1,[0.,16.,128.],&rot,[512.,32.,256.]);
+        let wet=sample(&lake,[0.,16.,128.],[512.,32.,256.]);
         assert!((wet.fraction-128./255.).abs()<1e-7,"{wet:?}");
         // Tall shapes used to sample the same offset in every fourth
         // cell, promoting half-full cells to completely full ones.
-        let wet=received(&lake,1,[0.,64.,128.],&rot,[512.,128.,256.]);
+        let wet=sample(&lake,[0.,64.,128.],[512.,128.,256.]);
         assert!((wet.fraction-128./255.).abs()<1e-7,"{wet:?}");
         assert!((wet.center[1]-(62.+2.*128./255.)).abs()<1e-7,"{wet:?}");
         // Separate shallow bands between the old vertical sample points.
@@ -1160,8 +1185,8 @@ mod tests {
             raw.push(0);
             lake.receive(&packet(&raw));
         }
-        assert!(!lake.visit([-64,0,0],[63,31,63],|_,_,_|{}));
-        let wet=received(&lake,1,[0.,64.,128.],&rot,[512.,128.,256.]);
+        assert!(!lake.visit([-64,0,0],[63,31,63],512,|_,_,_|{}));
+        let wet=sample(&lake,[0.,64.,128.],[512.,128.,256.]);
         assert!((wet.fraction-64./(255.*4.)).abs()<1e-7,"{wet:?}");
         assert!((wet.center[1]-(60.+2.*64./255.)).abs()<1e-7,"{wet:?}");
     }
