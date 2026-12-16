@@ -3180,6 +3180,19 @@ impl LocalPrediction {
             }
             computed
         };
+        // WalkSpeed belongs to the Humanoid, not to the transient root
+        // simulator. Compare the property revision even for equal values.
+        let observed_speed = resolved.as_ref().map(|s| (s.walk_speed, s.walk_speed_revision))
+            .or_else(|| {
+                let node = view.read_only_node(&humanoid)?;
+                let speed = node.property_f64("WalkSpeed")
+                    .or_else(|| received::property(view, &humanoid, "WalkSpeed")?.as_f64())?;
+                Some((speed, node.metadata_u64("property_revisions", "WalkSpeed").unwrap_or(0)))
+            });
+        if self.last_received_walk_speed != observed_speed {
+            self.walk_speed_override = None;
+            self.last_received_walk_speed = observed_speed;
+        }
         let Some(mut snapshot) = resolved else {
             self.remember_state_settings(&controls)?;
             self.simulator = None;
@@ -3239,14 +3252,6 @@ impl LocalPrediction {
         let received_rotation = snapshot.received_rotation;
         let received_pose = (snapshot.body.center, received_rotation, self.received_pose_revision);
         let received_velocity = (snapshot.body.velocity, self.received_velocity_revision);
-        let walk_speed_revision = snapshot.walk_speed_revision;
-        let received_walk_speed = (snapshot.walk_speed, walk_speed_revision);
-        if self.last_received_walk_speed != Some(received_walk_speed)
-            || self.simulator.as_ref().is_none_or(|s| s.binding() != snapshot.evidence.binding)
-        {
-            self.walk_speed_override = None;
-        }
-        self.last_received_walk_speed = Some(received_walk_speed);
         let reset_rotation = self.last_received_pose != Some(received_pose)
             || self.simulator.as_ref().is_none_or(|s| s.binding() != snapshot.evidence.binding);
         let server_authority = snapshot.evidence.server_authority();
@@ -3401,12 +3406,10 @@ impl LocalPrediction {
                     }
                 }
                 Some("WalkSpeed") => {
-                    let observed = control["received_sequence"].as_u64().unwrap();
-                    if observed < walk_speed_revision || observed > view.sequence() {
+                    let Some(speed) = current_walk_speed_write(control, self.last_received_walk_speed, view.sequence()) else {
                         self.rejected_intents += 1;
                         continue;
-                    }
-                    let speed = control["value"].as_f64().unwrap();
+                    };
                     simulator.walk_speed = speed;
                     self.walk_speed_override = Some(speed);
                     self.accepted_walk_speed_writes += 1;
@@ -3700,6 +3703,13 @@ impl LocalPrediction {
         for control in controls {
             if control["kind"] == "SetStateEnabled" {
                 self.enabled_states = updated_state_mask(self.enabled_states, control)?;
+            } else if control["kind"] == "WalkSpeed" {
+                if let Some(speed) = current_walk_speed_write(control, self.last_received_walk_speed, self.observed_world_revision) {
+                    self.walk_speed_override = Some(speed);
+                    self.accepted_walk_speed_writes += 1;
+                } else {
+                    self.rejected_intents += 1;
+                }
             }
         }
         self.jump_hold = None;
@@ -3822,6 +3832,12 @@ impl LocalPrediction {
             "streaming_region":e.streaming_region_confirmed})));
         report
     }
+}
+
+fn current_walk_speed_write(control: &serde_json::Value, received: Option<(f64, u64)>, world_sequence: u64) -> Option<f64> {
+    let observed = control["received_sequence"].as_u64()?;
+    let (_, revision) = received?;
+    control["value"].as_f64().filter(|_| (revision..=world_sequence).contains(&observed))
 }
 
 fn updated_state_mask(current: u32, control: &serde_json::Value) -> Result<u32, LivePhysicsError> {
@@ -4024,6 +4040,39 @@ mod tests {
         p.advance(&world.view(), &parents, "1:2", 42, 7, false, &[], 2.1).unwrap();
         let restored = p.advance(&world.view(), &parents, "1:2", 42, 7, true, &[], 2.2).unwrap().unwrap();
         assert_eq!(restored.humanoid_state, humanoid_motion::LANDED);
+    }
+
+    #[test]
+    fn walk_speed_tracks_humanoid_through_streaming_and_new_server_writes() {
+        let mut world = received_world(7.);
+        let parents = test_parents();
+        let mut p = LocalPrediction::default();
+        let speed = |sequence, observed, value| serde_json::json!({
+            "kind":"WalkSpeed","sequence":sequence,"instance_id":"1:5","player_id":"1:2",
+            "character_id":"1:3","received_sequence":observed,"value":value
+        });
+        p.advance(&world.view(), &parents, "1:2", 42, 7, true, &[speed(1, 10, 24.)], 1.).unwrap();
+        assert!(p.advance(&world.view(), &parents, "1:2", 42, 7, false, &[], 1.1).unwrap().is_none());
+        p.advance(&world.view(), &parents, "1:2", 42, 7, true, &[], 1.2).unwrap();
+        assert_eq!(p.simulator.as_ref().unwrap().walk_speed, 24.);
+        assert!(p.advance(&world.view(), &parents, "1:2", 42, 7, false,
+            &[speed(2, 10, 0.)], 1.3).unwrap().is_none());
+        p.advance(&world.view(), &parents, "1:2", 42, 7, true, &[], 1.4).unwrap();
+        assert_eq!(p.simulator.as_ref().unwrap().walk_speed, 0.);
+        let walk = serde_json::json!({"sequence":3,"kind":"Move","instance_id":"1:5",
+            "vector":[1,0,0],"relative_to_camera":false});
+        let paused = p.advance(&world.view(), &parents, "1:2", 42, 7, true, &[walk], 1.45).unwrap().unwrap();
+        assert!(paused.fixed_steps > 0);
+        assert_eq!(paused.position[0], 0.);
+        world.apply_delta(&serde_json::json!({"version":1,"delta":true,"sequence":11,"actions":[
+            {"kind":"set","sequence":11,"id":"1:5","fields":{"WalkSpeed":16.}}
+        ]})).unwrap();
+        p.advance(&world.view(), &parents, "1:2", 42, 7, false,
+            &[speed(4, 10, 21.), speed(5, 12, 23.)], 1.5).unwrap();
+        p.advance(&world.view(), &parents, "1:2", 42, 7, true, &[], 1.6).unwrap();
+        assert_eq!(p.simulator.as_ref().unwrap().walk_speed, 16.);
+        assert_eq!(p.accepted_walk_speed_writes, 2);
+        assert_eq!(p.rejected_intents, 2);
     }
 
     #[test]
