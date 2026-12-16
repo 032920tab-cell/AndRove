@@ -58,6 +58,7 @@ pub(crate) enum Request {
     FriendIds(i64),
     Thumbnail(i64, String),
     Avatar(i64, String),
+    Outfit(i64, String),
 }
 
 impl Request {
@@ -67,7 +68,8 @@ impl Request {
 
     pub(crate) fn url(&self) -> &str {
         match self {
-            Request::Get(url) | Request::PostJson(url, _) | Request::Thumbnail(_, url) | Request::Avatar(_, url) => url,
+            Request::Get(url) | Request::PostJson(url, _) | Request::Thumbnail(_, url)
+            | Request::Avatar(_, url) | Request::Outfit(_, url) => url,
             Request::Users(_) => "https://users.roblox.com/v1/users",
             Request::GroupRoles(_) => "https://groups.roblox.com/v2/users",
             Request::GroupInfo(_) => "https://groups.roblox.com/v1/groups",
@@ -98,7 +100,7 @@ impl Fetch for Https {
         }
         let result = match request {
             Request::GamePass(..) | Request::ItemOwnership(..) => return Err("unexpanded lookup".into()),
-            Request::Avatar(..) | Request::FriendIds(_) | Request::Friends(_) | Request::Users(_) | Request::GroupRoles(_) | Request::GroupInfo(_) | Request::BadgeInfo(_) | Request::BadgeAwards(..) | Request::Thumbnail(..) =>
+            Request::Outfit(..) | Request::Avatar(..) | Request::FriendIds(_) | Request::Friends(_) | Request::Users(_) | Request::GroupRoles(_) | Request::GroupInfo(_) | Request::BadgeInfo(_) | Request::BadgeAwards(..) | Request::Thumbnail(..) =>
                 return Err("unexpanded lookup".into()),
             Request::Get(url) => self.0.get(url).set("Accept", "application/json").call(),
             Request::PostJson(url, body) => self
@@ -162,6 +164,10 @@ fn fetch_awards(reader: &dyn super::client_data::BadgeAwardReader, user: i64, id
 }
 
 fn fetch_request(fetch: &dyn Fetch, request: &Request) -> Result<Json, String> {
+    if let Request::Outfit(id, url) = request {
+        let row = fetch.fetch(&Request::Get(url.clone()))?;
+        return appearance_queries::public_outfit(row, *id);
+    }
     if let Request::Avatar(user, url) = request {
         let row = fetch.fetch(&Request::Get(url.clone()))?;
         return appearance_queries::normalize_avatar(row, *user).map_err(String::from);

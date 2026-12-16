@@ -977,6 +977,63 @@ fn recorder_capture_and_media_pin_contracts() -> Result<()> {
 }
 
 #[test]
+fn outfit_description_and_details_share_validated_session_and_public_records() -> Result<()> {
+    use crate::rust_host::web_lookup::{set_fetch, Fetch, Request};
+    use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+    struct Outfits(AtomicUsize);
+    impl Fetch for Outfits {
+        fn fetch(&self, req: &Request) -> std::result::Result<serde_json::Value, String> {
+            assert_eq!(req.url(),"https://avatar.roblox.com/v4/outfits/75/details");
+            Ok(match self.0.fetch_add(1,Ordering::Relaxed) {
+                0 => json!({"outfitModel":{"id":76,"assets":[]}}),
+                1 => json!({"outfitId":76,"outfitModel":{"id":75,"assets":[]}}),
+                2 => json!({"outfitModel":{"id":75,"name":"Incomplete"}}),
+                _ => json!({"outfitModel":{"id":75,"assets":[{"assetId":67,"assetTypeId":11}]}}),
+            })
+        }
+    }
+    let (lua,w)=setup()?;
+    let s=scheduler_for(&lua)?;
+    let fetch=Arc::new(Outfits(AtomicUsize::new(0)));
+    set_fetch(&lua,fetch.clone());
+    lua.load(r#"
+        task.spawn(function()
+            local p=game.Players
+            local a=game:GetService("AvatarEditorService")
+            wrong=pcall(p.GetHumanoidDescriptionFromOutfitIdAsync,p,75)
+            conflict=pcall(a.GetOutfitDetailsAsync,a,75)
+            incomplete=pcall(p.GetHumanoidDescriptionFromOutfitIdAsync,p,75)
+            shirt=p:GetHumanoidDescriptionFromOutfitIdAsync(75).Shirt
+            cached=a:GetOutfitDetailsAsync(75).Assets[1].Id
+        end)
+    "#).exec()?;
+    for _ in 0..400 {
+        tick(&lua,&s);
+        if lua.load("return cached~=nil").eval::<bool>()? { break; }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    lua.load("assert(wrong==false and conflict==false and incomplete==false and shirt==67 and cached==67)").exec()?;
+    assert_eq!(fetch.0.load(Ordering::Relaxed),4);
+    w.borrow_mut().snapshot["client_api"]=json!({"outfitDetails":{
+        "71":{"Name":"One","Assets":[{"AssetId":42,"AssetTypeId":11}],"Scale":{"Height":0.94}},
+        "72":{"outfitId":73,"assets":[]},
+        "73":{"assets":[{"id":67,"assetType":{"id":11},"assetTypeId":12}]},
+        "74":{"scale":{"height":1.1},"scales":{"height":0.9},"assets":[]}
+    }});
+    lua.load(r#"
+        local p=game.Players
+        local a=game:GetService("AvatarEditorService")
+        local d=p:GetHumanoidDescriptionFromOutfitIdAsync(71)
+        assert(d.Shirt==42 and math.abs(d.HeightScale-.94)<.001)
+        assert(a:GetOutfitDetailsAsync(71).Assets[1].Id==42)
+        for _,id in {72,73,74} do
+            assert(not pcall(a.GetOutfitDetailsAsync,a,id))
+            assert(not pcall(p.GetHumanoidDescriptionFromOutfitIdAsync,p,id))
+        end
+    "#).exec()
+}
+
+#[test]
 fn avatar_sources_share_owner_checks_asset_aliases_and_retry_invalid_replies() -> Result<()> {
     use crate::rust_host::web_lookup::{set_fetch, Fetch, Request};
     use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};

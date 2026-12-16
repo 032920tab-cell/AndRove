@@ -23,10 +23,10 @@ pub(super) fn record(lua: &Lua, ctx: &WorldRef, id: i64) -> Result<Option<Json>>
             Ok(None)
         };
     };
-    normalize_record(&mut row, id)?;
+    normalize_record(&mut row, id, false)?;
     if summary && row.get("assets").is_none() {
         if let Some(mut full) = read("outfitAvatar") {
-            normalize_record(&mut full, id)?;
+            normalize_record(&mut full, id, false)?;
             for (k, v) in full.as_object_mut().unwrap().iter_mut() {
                 if row.get(k).is_none() {
                     row[k] = v.take();
@@ -34,10 +34,28 @@ pub(super) fn record(lua: &Lua, ctx: &WorldRef, id: i64) -> Result<Option<Json>>
             }
         }
     }
+    check_scales(&row)?;
     Ok(Some(row))
 }
 
-fn normalize_record(row: &mut Json, id: i64) -> Result<()> {
+fn check_scales(row: &Json) -> Result<()> {
+    if let (Some(a), Some(b)) = (row.get("scale"), row.get("scales")) {
+        if a != b { return Err(err("Conflicting outfit scales")); }
+    }
+    Ok(())
+}
+
+pub(super) fn normalize_record(row: &mut Json, id: i64, public: bool) -> Result<()> {
+    let mut identified = false;
+    for source in std::iter::once(&*row).chain(row.get("outfitModel")) {
+        for key in ["id","Id","outfitId","OutfitId","outfit_id"] {
+            if let Some(value) = source.get(key) {
+                if value.as_i64() != Some(id) { return Err(err("Unexpected outfit id")); }
+                identified = true;
+            }
+        }
+    }
+    if public && !identified { return Err(err("Missing outfit id")); }
     if let Some(inner) = row.get_mut("outfitModel") {
         *row = inner.take();
     }
@@ -70,9 +88,6 @@ fn normalize_record(row: &mut Json, id: i64) -> Result<()> {
             "emotes",
         ],
     )?;
-    if row.get("id").is_some_and(|v| v.as_i64() != Some(id)) {
-        return Err(err("Unexpected outfit id"));
-    }
     row["id"] = id.into();
     for key in ["scale", "scales"] {
         if let Some(scale) = row.get_mut(key) {
@@ -82,6 +97,7 @@ fn normalize_record(row: &mut Json, id: i64) -> Result<()> {
             )?;
         }
     }
+    check_scales(row)?;
     for key in ["bodyColors", "bodyColor3s"] {
         if let Some(colors) = row.get_mut(key) {
             normalize(
@@ -134,6 +150,7 @@ fn normalize_record(row: &mut Json, id: i64) -> Result<()> {
             }
         }
     }
+    normalize_assets(row).map_err(err)?;
     if let Some(emotes) = row.get_mut("emotes").and_then(Json::as_array_mut) {
         for emote in emotes {
             normalize(emote, &["name", "assetId", "slot"])?;

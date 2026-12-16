@@ -532,9 +532,8 @@ pub(super) fn batch(lua: &Lua, ctx: &WorldRef, _: &str, args: MultiValue) -> Res
 pub(super) fn outfit(lua: &Lua, ctx: &WorldRef, _: &str, args: MultiValue) -> Result<Start> {
     let n = id(&args, 0)?;
     let finish: Finish = Rc::new(move |lua, v| {
-        let data = v.get("outfitModel").unwrap_or(v);
-        check(data, n)?;
-        let t = convert(lua, data, 0)?;
+        check(v, n)?;
+        let t = convert(lua, v, 0)?;
         if let Value::Table(row) = &t {
             row.raw_set("IsEditable", false)?;
         }
@@ -542,7 +541,7 @@ pub(super) fn outfit(lua: &Lua, ctx: &WorldRef, _: &str, args: MultiValue) -> Re
     });
     appearance_queries::lookup(
         lua, ctx, move |lua, ctx| appearance_queries::outfit_record(lua, ctx, n),
-        || Request::Get(format!("https://avatar.roblox.com/v4/outfits/{n}/details")),
+        || appearance_queries::outfit_request(n),
         finish,
     )
 }

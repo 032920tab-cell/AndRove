@@ -67,8 +67,13 @@ pub(super) fn normalize_avatar(mut row: Json, id: i64) -> std::result::Result<Js
         fields.insert("scales".into(), scale);
     }
     if fields.get("scales").is_some_and(|v| !v.is_object()) { return Err("Invalid avatar scales"); }
-    if let Some(assets) = fields.get_mut("assets") {
-        for asset in assets.as_array_mut().ok_or("Invalid avatar assets")? {
+    normalize_assets(&mut row)?;
+    Ok(row)
+}
+
+fn normalize_assets(row: &mut Json) -> std::result::Result<(), &'static str> {
+    if let Some(assets) = row.get_mut("assets") {
+        for asset in assets.as_array_mut().filter(|a| a.len() <= 10000).ok_or("Invalid avatar assets")? {
             if !asset.is_object() { return Err("Invalid avatar asset"); }
             let mut asset_id = None;
             let mut kind = None;
@@ -102,7 +107,7 @@ pub(super) fn normalize_avatar(mut row: Json, id: i64) -> std::result::Result<Js
             }
         }
     }
-    Ok(row)
+    Ok(())
 }
 
 pub(super) fn appearance(lua: &Lua, ctx: &WorldRef, _: &str, args: MultiValue) -> Result<Start> {
@@ -142,6 +147,16 @@ pub(super) fn appearance(lua: &Lua, ctx: &WorldRef, _: &str, args: MultiValue) -
 
 #[path = "outfit_records.rs"]
 mod outfit_records;
+pub(super) fn outfit_request(id: i64) -> Request {
+    Request::Outfit(id, format!("https://avatar.roblox.com/v4/outfits/{id}/details"))
+}
+
+pub(super) fn public_outfit(mut row: Json, id: i64) -> std::result::Result<Json, String> {
+    outfit_records::normalize_record(&mut row, id, true).map_err(|e| e.to_string())?;
+    if !row["assets"].is_array() { return Err("Missing outfit assets".into()); }
+    Ok(row)
+}
+
 pub(super) fn outfit_record(lua: &Lua, ctx: &WorldRef, id: i64) -> Result<Option<Json>> {
     outfit_records::record(lua, ctx, id)
 }
@@ -151,10 +166,9 @@ pub(super) fn outfit(lua: &Lua, ctx: &WorldRef, _: &str, args: MultiValue) -> Re
     let weak = Rc::downgrade(ctx);
     lookup(
         lua, ctx, move |lua, ctx| outfit_record(lua, ctx, id),
-        || Request::Get(format!("https://avatar.roblox.com/v4/outfits/{id}/details")),
+        || outfit_request(id),
         Rc::new(move |lua, json| {
             let ctx = weak.upgrade().ok_or_else(|| err("world released"))?;
-            let json = json.get("outfitModel").unwrap_or(json);
             if !json.get("assets").is_some_and(Json::is_array) {
                 return Err(err("Invalid outfit details"));
             }
