@@ -130,18 +130,19 @@ fn placement_distinguishes_closed_mesh_interiors_from_gaps_between_shells() {
 
 #[test]
 fn placement_distinguishes_sparse_mesh_pairs_above_the_face_pair_limit() {
-    // 1,080 faces per rack: a full pair scan exceeds the query budget.
-    let geometry = cube_shells((0..90).map(|i| [16 * i - 712, 0]));
+    // Even after culling face pairs, testing every containment ray against
+    // all 1,812 faces in both directions exceeds the query budget.
+    let geometry = cube_shells((-75..=75).map(|i| [13 * i, 0]));
     let rack = |name: &str| json!({"id":name,"class_name":"MeshPart","name":name,"parent":"workspace",
-        "properties":{"CanCollide":true,"Anchored":true,"Size":{"$vector3":[1430,6,6]},
+        "properties":{"CanCollide":true,"Anchored":true,"Size":{"$vector3":[1956,6,6]},
         "CFrame":{"$cframe":{"position":[0,0,0],"rotation":[1,0,0,0,1,0,0,0,1]}},
         "CollisionGeometry":geometry}});
     run_with_nodes(r#"
         local mesh=workspace.MovingRack
         mesh.Parent=m
         m.PrimaryPart=mesh
-        m:MoveTo(Vector3.new(8,0,0))
-        same(mesh.CFrame,CFrame.new(8,0,0))
+        m:MoveTo(Vector3.new(6.5,0,0))
+        same(mesh.CFrame,CFrame.new(6.5,0,0))
         m:MoveTo(Vector3.zero)
         same(mesh.CFrame,CFrame.new(0,6,0))
     "#, vec![rack("MovingRack"), rack("FixedRack")]);

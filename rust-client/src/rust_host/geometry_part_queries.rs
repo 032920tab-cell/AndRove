@@ -539,6 +539,10 @@ impl Body {
         }
     }
     fn contains(&self, p: V3, work: &mut usize) -> mlua::Result<bool> {
+        self.contains_indexed(p, work, &PieceIndex::default())
+    }
+
+    fn contains_indexed(&self, p: V3, work: &mut usize, index: &PieceIndex) -> mlua::Result<bool> {
         if !self.bounds.contains(p, CONTACT_EPS) {
             return Ok(false);
         }
@@ -567,8 +571,10 @@ impl Body {
                 let axes = [[1., 0.371, 0.529], [0.193, 1., 0.617], [0.419, 0.283, 1.]];
                 for (i, axis) in axes.into_iter().enumerate() {
                     hits.clear();
-                    charge(work, m.faces.len())?;
-                    for face in m.faces.iter() {
+                    let candidates = index.ray_faces(self.bounds, p, axis, m.faces.len());
+                    charge(work, candidates.len())?;
+                    for id in candidates {
+                        let face = &m.faces[id];
                         if let Some((t, _)) = ray_triangle(
                             p,
                             axis,
@@ -654,7 +660,7 @@ fn piece_distance(ap: Piece<'_>, bp: Piece<'_>, work: &mut usize) -> mlua::Resul
 // Only called after ruling out surface contact. Inside/outside cannot change
 // along a connected triangle surface without crossing the target boundary.
 // Build components on demand so ordinary casts don't retain extra mesh data.
-fn mesh_inside_target(mesh: &Mesh, target: &Body, work: &mut usize) -> mlua::Result<bool> {
+fn mesh_inside_target(mesh: &Mesh, target: &Body, work: &mut usize, index: &PieceIndex) -> mlua::Result<bool> {
     fn root(parents: &mut [usize], mut i: usize) -> usize {
         while parents[i] != i {
             parents[i] = parents[parents[i]];
@@ -672,7 +678,7 @@ fn mesh_inside_target(mesh: &Mesh, target: &Body, work: &mut usize) -> mlua::Res
         }
     }
     for (i, parent) in parents.into_iter().enumerate() {
-        if i == parent && target.contains(mesh.vertices[i], work)? {
+        if i == parent && target.contains_indexed(mesh.vertices[i], work, index)? {
             return Ok(true);
         }
     }
@@ -681,6 +687,7 @@ fn mesh_inside_target(mesh: &Mesh, target: &Body, work: &mut usize) -> mlua::Res
 
 // Query-local interval index. Prefix maxima keep long pieces that start
 // before the query but extend into it. Small pairs use the original scan.
+#[derive(Default)]
 struct PieceIndex {
     axis: usize,
     spans: Vec<(f64, f64, usize)>,
@@ -690,7 +697,7 @@ struct PieceIndex {
 impl PieceIndex {
     fn new(a: &Body, b: &Body, work: &mut usize) -> mlua::Result<Self> {
         let n = b.piece_count();
-        let mut index = Self { axis: 0, spans: Vec::new(), hits: Vec::new() };
+        let mut index = Self::default();
         if n < 32 || a.piece_count() < 32 || a.piece_count().saturating_mul(n) <= 16384 {
             return Ok(index);
         }
@@ -714,6 +721,26 @@ impl PieceIndex {
             span.1 = high;
         }
         Ok(index)
+    }
+
+    // Parity rays sort their hits by distance, so face order is irrelevant.
+    // Clip the positive ray to the mesh box before looking up its axis span.
+    fn ray_faces(&self, bounds: Bounds, p: V3, d: V3, count: usize)
+        -> impl ExactSizeIterator<Item = usize> + '_
+    {
+        let range = if self.spans.is_empty() {
+            0..count
+        } else {
+            debug_assert!(d.iter().all(|v| *v > 0.));
+            let exit = (0..3).map(|i| (bounds.high[i] + CONTACT_EPS - p[i]) / d[i])
+                .fold(f64::INFINITY, f64::min).max(0.);
+            let low = p[self.axis];
+            let high = low + d[self.axis] * exit;
+            let start = self.spans.partition_point(|s| s.1 + CONTACT_EPS < low);
+            let end = self.spans.partition_point(|s| s.0 <= high + CONTACT_EPS);
+            start..end
+        };
+        range.map(|i| self.spans.get(i).map_or(i, |s| s.2))
     }
 
     fn query(&mut self, bounds: Bounds, margin: f64, count: usize) -> impl Iterator<Item = usize> + '_ {
@@ -758,9 +785,12 @@ fn overlap(a: &Body, b: &Body, tolerance: f64, work: &mut usize) -> mlua::Result
     }
     // Intersecting surfaces miss the case where a closed mesh completely contains
     // the other body inside its shell without any triangle intersection.
-    for (source, target) in [(a, b), (b, a)] {
+    for (source, target, reverse) in [(a, b, false), (b, a, true)] {
         if !matches!(&target.geometry, Geometry::Mesh(m) if m.closed) {
             continue;
+        }
+        if reverse {
+            index = PieceIndex::new(source, target, work)?;
         }
         match &source.geometry {
             Geometry::Primitive(_) => {
@@ -769,14 +799,14 @@ fn overlap(a: &Body, b: &Body, tolerance: f64, work: &mut usize) -> mlua::Result
                 }
             }
             Geometry::Mesh(m) => {
-                if mesh_inside_target(m, target, work)? {
+                if mesh_inside_target(m, target, work, &index)? {
                     return Ok(true);
                 }
             }
             Geometry::Hulls(hulls) => {
                 for p in hulls.iter().filter_map(|h| h.first()) {
                     charge(work, 1)?;
-                    if target.contains(*p, work)? {
+                    if target.contains_indexed(*p, work, &index)? {
                         return Ok(true);
                     }
                 }
@@ -974,6 +1004,38 @@ fn sweep_pieces(
         }
     }
     Ok(best)
+}
+
+#[test]
+fn geometry_indexed_containment_matches_full_rays_on_each_axis() {
+    for axis in 0..3 {
+        let mut vertices = Vec::new();
+        let mut faces = Vec::new();
+        for i in 0..40 {
+            let base = vertices.len();
+            for mut p in [[0.; 3], [4., 0., 0.], [0., 4., 0.], [0., 0., 4.]] {
+                p[axis] += 10. * i as f64;
+                vertices.push(p);
+            }
+            for tri in [[0,1,2],[0,1,3],[0,2,3],[1,2,3]] {
+                faces.push(tri.map(|j: usize| base + j));
+            }
+        }
+        let body = Body::mesh(vertices, &serde_json::json!({"triangles":faces}), [0.;3], &mut 0).unwrap();
+        let mut indexed = 0;
+        let mut full = 0;
+        let index = PieceIndex::new(&body, &body, &mut indexed).unwrap();
+        for i in 0..40 {
+            for offset in [0.5, 3., 7.] {
+                let mut p = [1.; 3];
+                p[axis] = 10. * i as f64 + offset;
+                let expected = body.contains(p, &mut full).unwrap();
+                assert_eq!(expected, offset == 0.5);
+                assert_eq!(body.contains_indexed(p, &mut indexed, &index).unwrap(), expected);
+            }
+        }
+        assert!(indexed < full / 2, "{indexed} vs {full}");
+    }
 }
 
 #[test]
