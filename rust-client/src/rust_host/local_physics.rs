@@ -1428,13 +1428,15 @@ fn refresh_sleepers(ctx: &world::WorldRef, state: &mut LocalPhysicsState, worksp
     let previous = state.sleep_headers.replace(headers);
     let known = known && (state.sleeping.is_empty() || same_hierarchy
         || previous == Some(headers) || previous.is_some_and(|mark| {
-            !subtrees_need_scan(&w, mark, false, |id| {
+            let mut consider = |id: &str| {
                 if w.nodes.class_name(id).is_some_and(|class| world::class_is_a_pub(class, "BasePart"))
                     && in_world_root(&w, id, workspace)
                 {
                     if let Some(key) = w.nodes.shared_id(id) { changed.insert(key); }
                 }
-            })
+            };
+            !subtrees_need_scan(&w, mark, false, &mut consider)
+                || visit_moved_parts(&w, mark, &mut consider)
         }));
     // A disabled, destroyed or reparented constraint may no longer expose
     // either endpoint. Compare effective pairs, not constraint identities:
@@ -8233,6 +8235,32 @@ fn collect_world_root_descendants(ctx: &world::WorldRef, world_root_id: &str, sc
     }
 }
 
+// Large moves can contain mostly non-physical nodes. Walk the part headers
+// once instead of waking every assembly or copying whole subtrees. Bound
+// ancestry work even for malformed cycles or deeply nested scenes.
+fn visit_moved_parts(w: &world::World, mark: world::HeaderMark, mut consider: impl FnMut(&str)) -> bool {
+    let mut moved = HashSet::<Arc<str>, foldhash::fast::RandomState>::default();
+    if w.nodes.header_changes_since(mark, |id| {
+        if let Some(key) = w.nodes.shared_id(id) { moved.insert(key); }
+        false
+    }).is_none() { return false; }
+    let mut budget = w.nodes.len().saturating_mul(16);
+    for part in w.nodes.matching_class_ids(|class| world::class_is_a_pub(class, "BasePart")) {
+        let mut parent = w.nodes.live_parent_str(part);
+        while let Some(id) = parent {
+            if budget == 0 { return false; }
+            budget -= 1;
+            if matches!(w.nodes.class_name(&id), Some("Workspace" | "WorldModel")) { break; }
+            if moved.contains(id.as_ref()) {
+                consider(part);
+                break;
+            }
+            parent = w.nodes.live_parent_str(&id);
+        }
+    }
+    true
+}
+
 // Reparenting only journals the moved object's header. Visit its descendants
 // as well, falling back to one world scan on large edits or a stale journal.
 fn subtrees_need_scan(
@@ -10035,6 +10063,8 @@ mod tests {
             sensor.Size = Vector3.one * 4
             sensor.Position = Vector3.yAxis
             platform = Instance.new("Part", Instance.new("Folder", preview))
+            -- Exceed the short subtree walk without adding any colliders.
+            for i = 1, 300 do Instance.new("IntValue", platform.Parent) end
             platform.Anchored = true
             platform.CanTouch = false
             platform.Size = Vector3.new(6,1,6)
