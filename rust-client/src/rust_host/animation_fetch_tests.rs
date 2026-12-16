@@ -61,6 +61,81 @@ fn complete(lua: &Lua, clip: Json) {
 }
 
 #[test]
+fn graph_loads_source_asynchronously_without_overwriting_graph_settings() {
+    let (lua, ctx, _) = setup();
+    lua.load(r#"
+        local provider=game:GetService("AnimationClipProvider")
+        local graph=Instance.new("AnimationGraphDefinition")
+        graph.Priority=Enum.AnimationPriority.Action3
+        graph.Loop=true
+        local output=Instance.new("AnimationNodeDefinition",graph)
+        output.NodeType=Enum.AnimationNodeType.GraphOutput
+        local source=Instance.new("AnimationNodeDefinition",graph)
+        source.NodeType=Enum.AnimationNodeType.ClipNode
+        source:SetAttribute("AnimationId","asset")
+        local link=Instance.new("ObjectValue",output)
+        link.Name,link.Value="Pose",source
+        local a=Instance.new("Animation")
+        a.AnimationId=provider:RegisterActiveAnimationClip(graph)
+        local animator=Instance.new("Animator",Instance.new("AnimationController",workspace))
+        track=animator:LoadAnimation(a)
+        track:Play(0)
+    "#).exec().unwrap();
+    assert_eq!(ctx.borrow().effects["animation_requests"][0]["reference"], "asset");
+    let mut clip=fixture();
+    clip["looped"]=json!(false);
+    clip["priority"]=json!(0);
+    complete(&lua,clip);
+    super::super::step(&lua, &ctx, 0.125).unwrap();
+    lua.load(r#"
+        assert(track.Looped and track.Priority==Enum.AnimationPriority.Action3)
+        assert(track.Length>0 and math.abs(track.TimePosition-.125)<.001)
+    "#).exec().unwrap();
+}
+
+#[test]
+fn graph_output_plays_a_registered_clip_and_rebinds_copied_links() {
+    let (lua, ctx, scheduler) = setup();
+    start(&lua, &scheduler, r#"
+        local provider=game:GetService("AnimationClipProvider")
+        local seq=Instance.new("KeyframeSequence")
+        for i=0,1 do
+            local frame=Instance.new("Keyframe",seq)
+            frame.Time=i
+            frame.Name="Beat"..i
+            Instance.new("Pose",frame).Name="Root"
+        end
+        local graph=Instance.new("AnimationGraphDefinition")
+        graph.Priority=Enum.AnimationPriority.Action
+        graph.Loop=false
+        local output=Instance.new("AnimationNodeDefinition",graph)
+        output.Name,output.NodeId,output.NodeType="Out","out",Enum.AnimationNodeType.GraphOutput
+        local clip=Instance.new("AnimationNodeDefinition",graph)
+        clip.Name,clip.NodeId,clip.NodeType="Source","src",Enum.AnimationNodeType.ClipNode
+        clip:SetAttribute("AnimationId",provider:RegisterAnimationClip(seq))
+        local link=Instance.new("ObjectValue",output)
+        link.Name,link.Value="Pose",clip
+        link:SetAttribute("Position",.75)
+        local id=provider:RegisterAnimationClip(graph)
+        graph:Destroy()
+        local copy=provider:GetAnimationClipAsync(id)
+        assert(copy.Out.Pose.Value==copy.Source and copy.Out.Pose:GetAttribute("Position")==.75)
+        assert(provider:RegisterAnimationClip(copy)==id)
+        local a=Instance.new("Animation")
+        a.AnimationId=id
+        local animator=Instance.new("Animator",Instance.new("AnimationController",workspace))
+        track=animator:LoadAnimation(a)
+        assert(track.Length==1 and track:GetTimeOfKeyframe("Beat1")==1)
+        assert(track.Priority==Enum.AnimationPriority.Action and not track.Looped)
+        track:Play(0)
+    "#);
+    finish(&lua, &ctx, &scheduler);
+    lua.load("assert(track.IsPlaying)").exec().unwrap();
+    super::super::step(&lua, &ctx, 0.25).unwrap();
+    lua.load("assert(math.abs(track.TimePosition-.25)<.001)").exec().unwrap();
+}
+
+#[test]
 fn graph_nodes_preserve_order_attributes_and_independent_pin_lists() {
     let (lua, ctx, scheduler) = setup();
     start(&lua, &scheduler, r#"

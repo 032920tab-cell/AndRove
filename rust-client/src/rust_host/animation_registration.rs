@@ -176,9 +176,26 @@ fn register_graph(lua: &Lua, ctx: &WorldRef, id: &str, active: bool) -> mlua::Re
     use mlua::ObjectLike as _;
     let mut nodes = Vec::new();
     let mut remaining = 64 * 1024usize;
-    for child in world::children(ctx, id) {
-        if !world::children(ctx, &child).is_empty() {
-            return Err(err("nested animation graph definitions are unsupported"));
+    let children = world::children(ctx, id);
+    let indices: HashMap<_,_> = children.iter().enumerate().map(|(i,n)| (n.as_str(),i)).collect();
+    let mut links = Vec::new();
+    for (target, child) in children.iter().cloned().enumerate() {
+        for input in world::children(ctx, &child) {
+            if !world::is_a(ctx, &input, "ObjectValue") || !world::children(ctx, &input).is_empty() {
+                return Err(err("unsupported animation graph connection"));
+            }
+            let value = world::get_property(ctx, &input, "Value")?;
+            let source = if value.is_null() { None } else {
+                let key = value.as_str().or_else(|| value.get("$ref")?.as_str())
+                    .ok_or_else(|| err("invalid pose connection"))?;
+                Some(*indices.get(key).ok_or_else(|| err("pose connection outside graph"))?)
+            };
+            let attributes = ctx.borrow().nodes.get(&input).filter(|n| n.attributes_known)
+                .ok_or_else(|| err("animation link attributes are unavailable"))?.attributes.to_map();
+            let link = animation_parameters::PoseLink { target, source, name: name(ctx,&input)?, attributes };
+            remaining = remaining.checked_sub(serde_json::to_vec(&link).map_err(mlua::Error::external)?.len())
+                .ok_or_else(|| err("animation graph exceeds local preview limits"))?;
+            links.push(link);
         }
         let pins = if world::is_a(ctx, &child, "AnimationNodeDefinition") {
             let Value::UserData(node) = world::instance(lua, ctx, &child)? else {
@@ -219,6 +236,7 @@ fn register_graph(lua: &Lua, ctx: &WorldRef, id: &str, active: bool) -> mlua::Re
         ]),
         defaults,
         nodes,
+        links,
     };
     let bytes = serde_json::to_vec(&graph).map_err(mlua::Error::external)?;
     if graph.name.len() > 1024 || bytes.len() > 64 * 1024 {

@@ -566,6 +566,7 @@ fn animation_response_drives_keyframe_and_marker_signals() {
         animator: "humanoid".into(),
         animation: "animation".into(),
         reference: reference.into(),
+        graph_source: None,
         position: 0.,
         length: Some(2.),
         playing: true,

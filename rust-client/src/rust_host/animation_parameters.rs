@@ -1,6 +1,7 @@
 //! AnimationTrack parameter state. Keep it separate from Instance attributes
 //! and from the keyframe player: parameters don't turn a sequence into a graph.
 use super::*;
+use crate::rust_host::enums;
 
 #[derive(serde::Serialize)]
 pub(super) struct LocalGraph {
@@ -9,6 +10,33 @@ pub(super) struct LocalGraph {
     pub defaults: serde_json::Map<String, Json>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub nodes: Vec<GraphNode>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub links: Vec<PoseLink>,
+}
+
+#[derive(serde::Serialize)]
+pub(super) struct PoseLink {
+    pub target: usize,
+    pub source: Option<usize>,
+    pub name: String,
+    pub attributes: serde_json::Map<String, Json>,
+}
+
+impl LocalGraph {
+    pub fn direct_clip(&self) -> Option<&str> {
+        let kind = |node: &GraphNode| {
+            node.pins.as_ref()?;
+            enums::catalog_name("AnimationNodeType", node.properties.get("NodeType")?["$enum"]["value"].as_i64()?)
+        };
+        let outputs = self.nodes.iter().position(|n| kind(n) == Some("GraphOutput"))?;
+        if self.nodes[outputs+1..].iter().any(|n| kind(n) == Some("GraphOutput")) { return None; }
+        let mut inputs = self.links.iter().filter(|l| l.target == outputs && l.name == "Pose");
+        let source = inputs.next()?.source?;
+        if inputs.next().is_some() { return None; }
+        let node = self.nodes.get(source)?;
+        if kind(node) != Some("ClipNode") { return None; }
+        node.attributes.get("AnimationId")?.as_str().filter(|s| !s.is_empty())
+    }
 }
 
 #[derive(serde::Serialize)]

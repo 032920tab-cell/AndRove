@@ -51,7 +51,7 @@ impl Builder {
             let root = world::create_animation_graph(lua, ctx, &graph.name,
                 graph.properties.clone(), &graph.defaults)?;
             ids.push(world::instance_id(&root).ok_or_else(|| err("invalid graph root"))?);
-        } else {
+        } else if ids.len() <= graph.nodes.len() {
             let node = &graph.nodes[ids.len() - 1];
             let class = if node.pins.is_some() { "AnimationNodeDefinition" } else { "AnimationValueNodeDefinition" };
             let value = world::create_initialized_instance(lua, ctx, class, Some(&ids[0]),
@@ -60,8 +60,16 @@ impl Builder {
             if let (Some(pins), Value::UserData(ud)) = (&node.pins, value) {
                 ud.call_method::<()>("SetOrderedInputPinNames", lua.create_sequence_from(pins.iter().cloned())?)?;
             }
+        } else {
+            // All nodes exist before the first wire, including forward references.
+            let link = &graph.links[ids.len() - graph.nodes.len() - 1];
+            let source = link.source.map_or(Json::Null, |i| json!({"$ref":ids[i+1]}));
+            let props = serde_json::Map::from_iter([("Value".into(), source)]);
+            let value = world::create_initialized_instance(lua, ctx, "ObjectValue",
+                Some(&ids[link.target+1]), Some((&link.name, props)), Some(&link.attributes))?;
+            ids.push(world::instance_id(&value).ok_or_else(|| err("invalid pose connection"))?);
         }
-        Ok(ids.len() > graph.nodes.len())
+        Ok(ids.len() > graph.nodes.len() + graph.links.len())
     }
 }
 #[derive(Default)]

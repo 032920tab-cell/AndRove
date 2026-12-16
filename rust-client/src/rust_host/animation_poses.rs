@@ -672,7 +672,7 @@ fn plan(ctx: &WorldRef, store: &Store) -> mlua::Result<Plan> {
         if !t.active || t.weight <= 0. {
             continue;
         }
-        let Some(clip) = store.animation_clips.get(&t.reference) else {
+        let Some(clip) = store.animation_clips.get(t.timeline()) else {
             continue;
         };
         let poses = clip.poses();

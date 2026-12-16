@@ -1185,6 +1185,7 @@ struct TrackState {
     animator: String,
     animation: String,
     reference: String,
+    graph_source: Option<Rc<str>>,
     position: f64,
     length: Option<f64>,
     playing: bool,
@@ -1200,6 +1201,12 @@ struct TrackState {
     priority: i32,
     priority_override: bool,
     loop_override: bool,
+}
+
+impl TrackState {
+    fn timeline(&self) -> &str {
+        self.graph_source.as_deref().unwrap_or(&self.reference)
+    }
 }
 
 fn prune_sounds(sounds: &mut Vec<SoundState>, reclaim_idle: bool) {
@@ -2570,7 +2577,7 @@ impl UserData for TrackHandle {
                 // bad asset can't kill the character's Animate script.
                 let failure = lua
                     .app_data_ref::<Store>()
-                    .and_then(|store| store.animation_errors.get(&t.reference).cloned());
+                    .and_then(|store| store.animation_errors.get(t.timeline()).cloned());
                 if let Some(failure) = failure {
                     let world = t.world.clone();
                     let reference = t.reference.clone();
@@ -2761,7 +2768,7 @@ impl UserData for TrackHandle {
                 .ok_or_else(|| err("animation store is unavailable"))?;
             let clip = store
                 .animation_clips
-                .get(&t.reference)
+                .get(t.timeline())
                 .ok_or_else(|| err("animation is not loaded"))?;
             clip.keyframes()
                 .iter()
@@ -2902,12 +2909,19 @@ fn animator_load(
     if store.tracks.len() >= MAX_LOADED_TRACKS {
         return Err(err("animation track limit exceeded"));
     }
-    let clip = store.animation_clips.get(&reference).cloned();
     let graph = store.local_graphs.get(&reference).cloned();
-    if graph.as_ref().is_some_and(|g| !g.nodes.is_empty()) {
-        return Err(err("Animation graph node evaluation is not supported"));
-    }
-    let requested = !reference.is_empty() && request_animation(&mut store, ctx, &reference);
+    // A direct output shares the source timeline, not its track settings.
+    // Keep the graph reference for parameter defaults and provider fetches.
+    let graph_source: Option<Rc<str>> = if let Some(g) = graph.as_ref().filter(|g| !g.nodes.is_empty()) {
+        let source = g.direct_clip().ok_or_else(|| err("unsupported animation graph output"))?;
+        if source.len() > 512 || store.local_graphs.contains_key(source) {
+            return Err(err("invalid animation graph clip source"));
+        }
+        Some(Rc::from(source))
+    } else { None };
+    let timeline = graph_source.as_deref().unwrap_or(&reference);
+    let clip = store.animation_clips.get(timeline).cloned();
+    let requested = !timeline.is_empty() && request_animation(&mut store, ctx, timeline);
     // A counter, not the live count: ids must stay unique after pruning,
     // since a track's signals are keyed by its id.
     static NEXT_TRACK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -2926,6 +2940,7 @@ fn animator_load(
         animator,
         animation,
         reference: reference.clone(),
+        graph_source: graph_source.clone(),
         position: 0.,
         length: clip
             .as_ref()
@@ -2934,6 +2949,7 @@ fn animator_load(
         active: false,
         looped: clip
             .as_ref()
+            .filter(|_| graph.is_none())
             .and_then(|clip| clip.get("looped").and_then(Json::as_bool))
             .or_else(|| graph.as_ref()?.properties.get("Loop")?.as_bool())
             .unwrap_or(false),
@@ -2946,6 +2962,7 @@ fn animator_load(
         start_pending: false,
         priority: clip
             .as_ref()
+            .filter(|_| graph.is_none())
             .and_then(|clip| {
                 clip.get("priority")
                     .and_then(Json::as_i64)
@@ -2962,7 +2979,7 @@ fn animator_load(
     store.tracks.push(state.clone());
     drop(store);
     if requested {
-        content_status::publish(lua, ctx, &reference, content_status::Status::Loading)?;
+        content_status::publish(lua, ctx, timeline, content_status::Status::Loading)?;
     }
     Ok(MultiValue::from_vec(vec![Value::UserData(track_userdata(lua, &state)?)]))
 }
@@ -3107,7 +3124,7 @@ fn sweep_clips(store: &mut Store) {
     for track in &store.tracks {
         let Ok(t) = track.try_borrow() else { continue };
         if t.active || t.playing {
-            if let Some(clip) = store.animation_clips.get(&t.reference) {
+            if let Some(clip) = store.animation_clips.get(t.timeline()) {
                 clip.touch(now);
             }
         }
@@ -3256,12 +3273,12 @@ fn complete_animation_entries(lua: &Lua, entries: &[Json], loaded: bool) -> mlua
         if let Some(clip) = clip {
             for track in &store.tracks {
                 let mut t = track.borrow_mut();
-                if t.reference == reference {
+                if t.timeline() == reference {
                     t.length = clip.get("length").and_then(Json::as_f64);
-                    if !t.loop_override {
+                    if !t.loop_override && t.graph_source.is_none() {
                         t.looped = clip.get("looped").and_then(Json::as_bool).unwrap_or(false);
                     }
-                    if !t.priority_override {
+                    if !t.priority_override && t.graph_source.is_none() {
                         t.priority = clip
                             .get("priority")
                             .and_then(Json::as_i64)
@@ -3276,7 +3293,7 @@ fn complete_animation_entries(lua: &Lua, entries: &[Json], loaded: bool) -> mlua
             store.animation_errors.insert(reference.clone(), failure);
             for track in &store.tracks {
                 let mut t = track.borrow_mut();
-                if t.reference == reference {
+                if t.timeline() == reference {
                     if t.playing {
                         t.playing = false;
                         t.active = false;
@@ -3723,7 +3740,7 @@ fn advance_tracks(
         if t.speed == 0. {
             continue;
         }
-        let Some(clip) = clips.get(&t.reference) else {
+        let Some(clip) = clips.get(t.timeline()) else {
             continue;
         };
         let Some(length) = clip

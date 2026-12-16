@@ -82,7 +82,7 @@ fn names(poses: &animation_clip::PoseData) -> impl Iterator<Item = (&str, Kind)>
 fn clip(lua: &Lua, t: &TrackState) -> Option<Rc<animation_clip::Clip>> {
     lua.app_data_ref::<Store>()?
         .animation_clips
-        .get(&t.reference)
+        .get(t.timeline())
         .cloned()
 }
 
