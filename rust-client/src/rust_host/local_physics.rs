@@ -5120,8 +5120,10 @@ fn swept_trigger_contacts(
                 if rotating && col.shape & precise::MESH == 0 {
                     if !col.can_touch || !area.overlaps(&col.bounds,TOUCH_MARGIN) {return;}
                     let Some(p)=precise::posed(ctx,&col.id,col.shape,col.bounds) else {return};
-                    if let Some(map)=runs.as_deref_mut().filter(|_|ctx.borrow().nodes.class_name(&col.id)!=Some("Terrain")) {
-                        if let Some(info)=spin::sensor_visits(ctx,body,member,p,None) {
+                    if let Some(map)=runs.as_deref_mut() {
+                        if ctx.borrow().nodes.class_name(&col.id)==Some("Terrain") {
+                            if terrain.collect_arc(col,p) { return; }
+                        } else if let Some(info)=spin::sensor_visits(ctx,body,member,p,None) {
                             record_visits(map,contacts,member.id,&col.id,info);
                             return;
                         }
@@ -5174,7 +5176,7 @@ fn swept_trigger_contacts(
                 contacts.len() < MAX_ACTIVE_TOUCHES
             });
             if let Some(map) = runs.as_deref_mut() {
-                terrain.finish(map,contacts,member.id);
+                terrain.finish(ctx,body,member,map,contacts);
             }
         }
     }
@@ -7472,11 +7474,25 @@ type TouchPair = (String, String);
 #[derive(Default)]
 struct TerrainVisits {
     id: Option<Arc<str>>,
+    cells: Vec<geometry::PosedPrimitive>,
+    overflow: bool,
     intervals: Vec<(f64,f64)>,
     length: Option<f64>,
 }
 
 impl TerrainVisits {
+    fn collect_arc(&mut self, col:&StaticCollider, cell:geometry::PosedPrimitive) -> bool {
+        if self.id.get_or_insert_with(|| col.id.clone()) != &col.id { return false; }
+        // Bound per-sample work in dense worlds. Beyond the limit fall
+        // back to the original continuous per-cell crossing checks.
+        if self.cells.len() >= 128 {
+            self.overflow = true;
+            return false;
+        }
+        self.cells.push(cell);
+        true
+    }
+
     fn collect(&mut self, ctx: &world::WorldRef, col: &StaticCollider,
         part: geometry::PosedPrimitive, source: Option<&geometry::FixedGeometry>, delta: [f64;3],
     ) -> bool {
@@ -7493,11 +7509,24 @@ impl TerrainVisits {
         self.length.is_some()
     }
 
-    fn finish(mut self, runs: &mut HashMap<TouchPair,(usize,bool,bool)>,
-        contacts: &mut BTreeSet<TouchPair>, member: &str,
+    fn finish(mut self, ctx:&world::WorldRef, body:&SimulatedAssembly, part:MemberView<'_>,
+        runs: &mut HashMap<TouchPair,(usize,bool,bool)>, contacts: &mut BTreeSet<TouchPair>,
     ) {
-        if self.intervals.is_empty() { return; }
         let Some(id) = self.id else { return };
+        let member = part.id;
+        if !self.cells.is_empty() {
+            if !self.overflow {
+                if let Some(info) = spin::terrain_visits(ctx,body,part,&self.cells) {
+                    record_visits(runs,contacts,member,&id,info);
+                    return;
+                }
+            }
+            if self.cells.iter().any(|&cell| spin::sensor_fixed(ctx,body,part,cell)) {
+                insert_ordered_pair(contacts,member,&id);
+            }
+            return;
+        }
+        if self.intervals.is_empty() { return; }
         if let Some(length) = self.length {
             let info = geometry::FixedGeometry::merged_visits(&mut self.intervals,length);
             record_visits(runs,contacts,member,&id,info);
@@ -11931,6 +11960,34 @@ mod tests {
             "#).exec().unwrap();
             pump_frames(&lua,&ctx,&sched,1,1./60.);
             lua.load("assert(table.concat(seen,',')=='begin,end',table.concat(seen,','))").exec().unwrap();
+        }
+    }
+
+    #[test]
+    fn sensor_rotating_terrain_visits_follow_the_arc_across_cells() {
+        for (x,y,expected) in [(14,26,"+-"),(6,30,"+-+-"),(26,30,"+-")] {
+            let (lua,_ctx,sched)=setup_world(vec![]);
+            lua.globals().set("x",x).unwrap();
+            lua.globals().set("y",y).unwrap();
+            lua.load(r#"
+                workspace.Gravity=0
+                local t=workspace.Terrain
+                t:FillBlock(CFrame.new(14,22,2),Vector3.one*4,Enum.Material.Rock)
+                t:FillBlock(CFrame.new(x,y,2),Vector3.one*4,Enum.Material.Rock)
+                local beam=Instance.new("Part",workspace)
+                beam.CanCollide=false
+                beam.Size=Vector3.new(36,.5,.5)
+                beam.Position=Vector3.new(2,18,2)
+                beam.AssemblyAngularVelocity=Vector3.zAxis*(math.pi/2/.004)
+                seen=""
+                beam.Touched:Connect(function(o) if o==t then seen..="+" end end)
+                beam.TouchEnded:Connect(function(o) if o==t then seen..="-" end end)
+                workspace:StepPhysics(.004,{beam})
+                assert(not table.find(beam:GetTouchingParts(),t),"beam should clear terrain")
+            "#).exec().unwrap();
+            let result=scheduler::step(&lua,&sched,Instant::now(),Duration::from_millis(50));
+            assert!(result.errors.is_empty());
+            assert_eq!(lua.globals().get::<String>("seen").unwrap(),expected,"cell={x},{y}");
         }
     }
 

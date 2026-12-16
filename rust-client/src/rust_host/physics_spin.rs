@@ -422,11 +422,11 @@ struct VisitTrace {
 
 impl VisitTrace {
     fn segment(&mut self, a:Flight, b:Flight, dt:f64, left:Option<&geometry::FixedGeometry>,
-        right:Option<&geometry::FixedGeometry>) -> Option<()> {
+        right:Option<&geometry::FixedGeometry>, cells:&[Solid]) -> Option<()> {
         let rate = |f:Flight| f.tumble.as_ref().map_or_else(||len3(f.angular),|s|s.angular_bounds().0);
         let speed = a.speed_bound()+b.speed_bound()+len3(sub3(a.linear,b.linear));
         let mut steps = ((rate(a)+rate(b))*dt/(std::f64::consts::PI/16.)).ceil();
-        if left.is_some() || right.is_some() {
+        if left.is_some() || right.is_some() || !cells.is_empty() {
             let width=a.part.size.into_iter().chain(b.part.size).fold(f64::INFINITY,f64::min);
             steps=steps.max((speed*dt/width).ceil());
         }
@@ -435,6 +435,18 @@ impl VisitTrace {
         let sample=|f:Flight,t|f.sample(t,&mut SpinCursor::default()).0;
         let within=|t,margin,work:&mut usize| {
             let (p,q)=(sample(a,t),sample(b,t));
+            // Adjacent terrain cells describe a single sensor. Sample
+            // their union at a common time, including on rebound arcs.
+            if !cells.is_empty() {
+                for cell in cells {
+                    let hit = match left {
+                        Some(mesh) => mesh.within_motion(&precise::relative_to(&p,cell),margin,work)?,
+                        None => geometry::FixedGeometry::primitives_within(&p,cell,margin)?,
+                    };
+                    if hit { return Some(true); }
+                }
+                return Some(false);
+            }
             match (left,right) {
                 (Some(x),Some(y))=>y.mesh_within(&x.at_pose(&precise::relative_to(&q,&p)),margin,work),
                 (Some(x),None)=>x.within_motion(&precise::relative_to(&p,&q),margin,work),
@@ -452,7 +464,7 @@ impl VisitTrace {
             if !hit && next {
                 self.runs+=1;
             } else if !hit {
-                if left.is_none() && right.is_none() {
+                if left.is_none() && right.is_none() && cells.is_empty() {
                     let advance=|f:Flight| Flight {offset:f.offset+t,..f};
                     self.runs+=usize::from(sensor_crosses(advance(a),advance(b),h));
                 } else {
@@ -493,7 +505,19 @@ pub(super) fn sensor_visits(ctx:&world::WorldRef, body:&SimulatedAssembly, membe
     let source=body.local_geometry(ctx,member.id).map(|(_,m)|m);
     let post=Flight {part:fixed,center:fixed.position,linear:[0.;3],angular:[0.;3],offset:0.,tumble:None};
     for step in body.arcs.as_ref()?.iter() {
-        trace.segment(step.flight(member),post,step.duration,source,target)?;
+        trace.segment(step.flight(member),post,step.duration,source,target,&[])?;
+    }
+    Some((trace.runs,trace.starts?,trace.held))
+}
+
+pub(super) fn terrain_visits(ctx:&world::WorldRef, body:&SimulatedAssembly,
+    member:MemberView<'_>, cells:&[Solid]) -> Option<(usize,bool,bool)> {
+    let fixed = *cells.first()?;
+    let mut trace = VisitTrace::default();
+    let source = body.local_geometry(ctx,member.id).map(|(_,m)|m);
+    let post = Flight {part:fixed,center:fixed.position,linear:[0.;3],angular:[0.;3],offset:0.,tumble:None};
+    for step in body.arcs.as_ref()?.iter() {
+        trace.segment(step.flight(member),post,step.duration,source,None,cells)?;
     }
     Some((trace.runs,trace.starts?,trace.held))
 }
@@ -544,7 +568,7 @@ pub(super) fn sensor_pair(
             };
             let (p, q) = (at(x, a, m), at(y, b, n));
             if visits.is_some() {
-                if trace.segment(p,q,dt,first,second).is_some() {
+                if trace.segment(p,q,dt,first,second,&[]).is_some() {
                     if end_x <= end_y {i+=1;}
                     if end_y <= end_x {j+=1;}
                     continue;
