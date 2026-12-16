@@ -185,7 +185,11 @@ impl Piece<'_> {
         }
     }
     fn bounds(self) -> Bounds {
-        Bounds::from_support(|v| self.support(v))
+        match self {
+            Self::Triangle(v) => vertex_bounds(&v),
+            Self::Hull(v) => vertex_bounds(v),
+            Self::Primitive(_) => Bounds::from_support(|v| self.support(v)),
+        }
     }
 }
 
@@ -647,6 +651,34 @@ fn piece_distance(ap: Piece<'_>, bp: Piece<'_>, work: &mut usize) -> mlua::Resul
     Ok((nearest.distance - r_sum).max(0.))
 }
 
+// Only called after ruling out surface contact. Inside/outside cannot change
+// along a connected triangle surface without crossing the target boundary.
+// Build components on demand so ordinary casts don't retain extra mesh data.
+fn mesh_inside_target(mesh: &Mesh, target: &Body, work: &mut usize) -> mlua::Result<bool> {
+    fn root(parents: &mut [usize], mut i: usize) -> usize {
+        while parents[i] != i {
+            parents[i] = parents[parents[i]];
+            i = parents[i];
+        }
+        i
+    }
+    charge(work, mesh.faces.len() * 3 + mesh.vertices.len())?;
+    let mut parents: Vec<_> = (0..mesh.vertices.len()).collect();
+    for &[a, b, c] in mesh.faces.iter() {
+        let representative = root(&mut parents, a);
+        for index in [b, c] {
+            let other = root(&mut parents, index);
+            parents[other] = representative;
+        }
+    }
+    for (i, parent) in parents.into_iter().enumerate() {
+        if i == parent && target.contains(mesh.vertices[i], work)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn overlap(a: &Body, b: &Body, tolerance: f64, work: &mut usize) -> mlua::Result<bool> {
     if !a.bounds.overlaps(b.bounds, tolerance + CONTACT_EPS) {
         return Ok(false);
@@ -678,11 +710,8 @@ fn overlap(a: &Body, b: &Body, tolerance: f64, work: &mut usize) -> mlua::Result
                 }
             }
             Geometry::Mesh(m) => {
-                for p in &m.vertices {
-                    charge(work, 1)?;
-                    if target.contains(*p, work)? {
-                        return Ok(true);
-                    }
+                if mesh_inside_target(m, target, work)? {
+                    return Ok(true);
                 }
             }
             Geometry::Hulls(hulls) => {
@@ -885,6 +914,27 @@ fn sweep_pieces(
         }
     }
     Ok(best)
+}
+
+#[test]
+fn geometry_overlap_checks_each_disconnected_surface_for_containment() {
+    let target = Body::mesh(
+        vec![[0.; 3], [8., 0., 0.], [0., 8., 0.], [0., 0., 8.]],
+        &serde_json::json!({"triangles":[[0,1,2],[0,1,3],[0,2,3],[1,2,3]]}),
+        [0.; 3], &mut 0,
+    ).unwrap();
+    for x in [6., 1.] {
+        // Both triangles are inside the bounding box, but only the second
+        // can be inside the tetrahedron. Neither crosses a face.
+        let source = Body::mesh(
+            vec![[5., 5., 5.], [6., 5., 5.], [5., 6., 5.],
+                 [x, 2., 2.], [x, 3., 2.], [x, 2., 3.]],
+            &serde_json::json!({"triangles":[[0,1,2],[3,4,5]]}),
+            [0.; 3], &mut 0,
+        ).unwrap();
+        assert_eq!(overlap(&source, &target, 0., &mut 0).unwrap(), x == 1.);
+        assert_eq!(overlap(&target, &source, 0., &mut 0).unwrap(), x == 1.);
+    }
 }
 
 #[test]
