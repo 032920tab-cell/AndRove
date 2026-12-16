@@ -51,12 +51,10 @@ impl OwnedPosition {
     }
 
     pub(crate) fn drive_joint(&self,a:&mut crate::owned_part_poses::PartFrame,mass:f64,
-        inverse:[f64;3],other:Option<(&mut crate::owned_part_poses::PartFrame,f64,[f64;3])>,time:f64,h:f64) -> bool {
+        inverse:[f64;3],other:Option<(&mut crate::owned_part_poses::PartFrame,f64,[f64;3])>,time:f64,h:f64) {
         if matches!(self.stops.as_deref(),Some(JointStops::Hinge {..}|JointStops::Rail {..})) {
             self.project_joint(a,mass,inverse,other,time,h,true);
-            return true;
         }
-        false
     }
 
     fn project_joint(&self,a:&mut crate::owned_part_poses::PartFrame,mass:f64,

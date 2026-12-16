@@ -513,10 +513,11 @@ pub(crate) fn step_interval(frame:&PartFrame, size:[f64;3], dt:f64, gravity:f64,
         let mut impulses = Vec::new();
         let mut corrections = Vec::new();
         let mut pushes = vec![[0.;3];loads.positions.len()];
-        let mut joint_window = 0_f64;
+        let mut impulse_window = 0_f64;
         let mut steps = 0;
         while remaining > 1e-12 {
-            let h = if joint_window>1e-12 {remaining.min(joint_window)} else {remaining.min(1. / 240.)};
+            let retry = impulse_window>1e-12;
+            let h = if retry {remaining.min(impulse_window)} else {remaining.min(1. / 240.)};
             let end = start_time+dt-remaining+h;
             let primary = loads.angular.map(|d| d.at_time(end));
             let extra = if rotate_extra {
@@ -527,12 +528,14 @@ pub(crate) fn step_interval(frame:&PartFrame, size:[f64;3], dt:f64, gravity:f64,
             let mut external = loads.acceleration;
             let torque_accel = loads.moments_at(&result.rotation,start_time+dt-remaining,h,&mut external);
             corrections.clear();
-            for drive in &loads.orientations {
+            for drive in loads.orientations.iter().filter(|_| !retry) {
                 if let Some(c) = drive.prepare(result.position,&result.rotation,h,start_time+dt-remaining,loads.inverse_moments) {
                     corrections.push(c);
                 }
             }
-            let angular = if !loads.positions.is_empty() {
+            let angular = if retry {
+                [0.;3]
+            } else if !loads.positions.is_empty() {
                 torque_accel
             } else if !corrections.is_empty() {
                 // Orientation drives impose a velocity before the sweep;
@@ -557,7 +560,11 @@ pub(crate) fn step_interval(frame:&PartFrame, size:[f64;3], dt:f64, gravity:f64,
                     external[i] += axis[j] * loads.local_linear[j];
                 }
             }
-            let (accel,angular) = if loads.positions.is_empty() {
+            let (accel,angular) = if retry && !loads.positions.is_empty() {
+                // The point solve below already folded external loads and
+                // gravity into the velocity for the entire substep.
+                ([0.;3],[0.;3])
+            } else if loads.positions.is_empty() {
                 (acceleration(result.position, result.linear, loads, &result.rotation,
                     &mut linear_scratch, external, h, start_time+dt-remaining, gravity, &[]),angular)
             } else {
@@ -599,11 +606,12 @@ pub(crate) fn step_interval(frame:&PartFrame, size:[f64;3], dt:f64, gravity:f64,
             // An impact can split a motor step into several flights. The
             // actuator already spent its impulse for this interval; applying
             // it again at a wall would recreate the same zero-time impact.
-            if joint_window<=1e-12 {
+            if !retry {
                 for drive in &loads.positions {
-                    if drive.drive_joint(&mut result,loads.mass,loads.inverse_moments,None,start_time+dt-remaining,h) {
-                        joint_window = h;
-                    }
+                    drive.drive_joint(&mut result,loads.mass,loads.inverse_moments,None,start_time+dt-remaining,h);
+                }
+                if !loads.positions.is_empty() || !corrections.is_empty() {
+                    impulse_window = h;
                 }
             }
             let mut start = result.clone();
@@ -613,14 +621,14 @@ pub(crate) fn step_interval(frame:&PartFrame, size:[f64;3], dt:f64, gravity:f64,
                 }
             }
             let moment_time = (!loads.world_moments.is_empty() && loads.positions.is_empty()
-                && corrections.is_empty() && loads.angular.is_none()).then_some(start_time+dt-remaining);
+                && !retry && corrections.is_empty() && loads.angular.is_none()).then_some(start_time+dt-remaining);
             let elapsed = crate::rust_host::frame_phases::local_physics::owned_box_flight(
                 &mut result, size, accel, angular, moment_time, h, surfaces, loads)?;
             for drive in &loads.positions {
                 drive.project_stops(&mut result,loads.mass,loads.inverse_moments,None,start_time+dt-remaining+elapsed,elapsed);
             }
             if elapsed > 0. { trace(&start, result.position, elapsed); }
-            joint_window -= elapsed;
+            impulse_window -= elapsed;
             // Sustained edge contact can advance in short, positive
             // intervals. Bound total work separately from zero-time hits.
             steps += 1;

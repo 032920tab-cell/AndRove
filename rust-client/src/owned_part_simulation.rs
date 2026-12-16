@@ -2957,22 +2957,30 @@ mod scene_cache_tests {
     }
 
     #[test]
-    fn owned_fast_rail_rechecks_initially_empty_sweep() {
-        let parents = HashMap::from([("Part".into(),"BasePart".into()),
-            ("PrismaticConstraint".into(),"Constraint".into())]);
-        for sign in [-1.,1.] {
+    fn owned_fast_drives_stop_at_wall_without_repeating_impulses() {
+        for (class,sign) in ["PrismaticConstraint","AlignPosition","LinearVelocity","LineForce"].into_iter()
+            .flat_map(|c|[(c,-1.),(c,1.)]) {
+            let parents = HashMap::from([("Part".into(),"BasePart".into()),(class.into(),"Constraint".into())]);
+            let props = match class {
+                "PrismaticConstraint" => json!({"Enabled":true,"Attachment0":{"$ref":"a"},"Attachment1":{"$ref":"b"},
+                    "ActuatorType":1,"MotorMaxForce":1e7,"MotorMaxAcceleration":1e7,"Velocity":1440.*sign}),
+                "AlignPosition" => json!({"Enabled":true,"Attachment0":{"$ref":"b"},"Mode":0,
+                    "RigidityEnabled":true,"Position":{"$vector3":[6.*sign,0,0]}}),
+                "LineForce" => json!({"Enabled":true,"Attachment0":{"$ref":"b"},"Attachment1":{"$ref":"a"},
+                    "Magnitude":691200.,"ApplyAtCenterOfMass":true}),
+                _ => json!({"Enabled":true,"Attachment0":{"$ref":"b"},"RelativeTo":2,
+                    "ForceLimitsEnabled":false,"VectorVelocity":{"$vector3":[2880.*sign,0,0]}}),
+            };
             let store = created(json!([
                 {"id":"ws","class_name":"Workspace","received_creation_complete":true,"properties":{"Gravity":0.}},
                 {"id":"box","class_name":"Part","parent":"ws","received_creation_complete":true,
                     "properties":{"Mass":2.,"CanCollide":true,"Size":{"$vector3":[2,2,2]},
                         "CustomPhysicalProperties":{"$physical_properties":[1,0,0,1,1]}}},
                 {"id":"base","class_name":"Part","parent":"ws","received_creation_complete":true,
-                    "properties":{"CanCollide":false,"Anchored":true,"CFrame":{"position":[0,0,0],"rotation_id":2}}},
+                    "properties":{"CanCollide":false,"Anchored":true,"CFrame":{"position":[if class=="LineForce" {20.*sign} else {0.},0,0],"rotation_id":2}}},
                 {"id":"a","class_name":"Attachment","parent":"base","received_creation_complete":true,"properties":{}},
                 {"id":"b","class_name":"Attachment","parent":"box","received_creation_complete":true,"properties":{}},
-                {"id":"joint","class_name":"PrismaticConstraint","parent":"ws","received_creation_complete":true,
-                    "properties":{"Enabled":true,"Attachment0":{"$ref":"a"},"Attachment1":{"$ref":"b"},
-                        "ActuatorType":1,"MotorMaxForce":1e7,"MotorMaxAcceleration":1e7,"Velocity":1440.*sign}},
+                {"id":"joint","class_name":class,"parent":"ws","received_creation_complete":true,"properties":props},
                 {"id":"wall","class_name":"Part","parent":"ws","received_creation_complete":true,
                     "properties":{"CanCollide":true,"Anchored":true,"Size":{"$vector3":[1,6,10]},
                         "CustomPhysicalProperties":{"$physical_properties":[1,0,0,1,1]},
@@ -2986,9 +2994,11 @@ mod scene_cache_tests {
             let mut path = Vec::new();
             for dt in [1./240.,1./60.] {
                 path.clear();
-                let out = step_in_scene(&scene,&view,"box","ws",&start,[2.;3],dt,0.,
-                    &mut loads,&mut path,true,0.).unwrap();
-                assert!((sign*out.position[0]-4.5).abs()<1e-5 && out.linear[0].abs()<1e-5,"{out:?}");
+                let gravity = if class=="LineForce" && dt==1./240. {120.} else {0.};
+                let out = step_in_scene(&scene,&view,"box","ws",&start,[2.;3],dt,gravity,
+                    &mut loads,&mut path,true,0.).unwrap_or_else(|e|panic!("{class}: {e}"));
+                assert!((out.linear[1]+gravity*dt).abs()<1e-6,"{class} {out:?}");
+                assert!((sign*out.position[0]-4.5).abs()<1e-5 && out.linear[0].abs()<1e-5,"{class} {out:?}");
                 assert!(!path.is_empty() && path.iter().all(|(_,end,_)|sign*end[0]<=4.50001));
             }
         }
