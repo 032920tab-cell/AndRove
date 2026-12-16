@@ -190,6 +190,26 @@ fn cloned_models_preserve_automatic_and_explicit_identity_pivot_modes() {
 }
 
 #[test]
+fn rotated_moves_preserve_relative_spacing_from_distant_coordinates() {
+    run(r#"
+    local rotation=CFrame.Angles(.31,.72,-.41)
+    local shift=Vector3.new(2^27,-2^27,2^27)
+    local offset=Vector3.new(32,16,-64)
+    for _,legacy in {false,true} do
+        local model=Instance.new("Model",workspace)
+        local a=part(model,CFrame.new(shift)*rotation)
+        local b=part(model,CFrame.new(shift+offset)*rotation)
+        model.PrimaryPart=a
+        local target=CFrame.new(3,4,5)*CFrame.Angles(-.4,.2,.1)
+        if legacy then model:SetPrimaryPartCFrame(target) else model:PivotTo(target) end
+        same(a.CFrame,target)
+        local expected=target:PointToWorldSpace(rotation:VectorToObjectSpace(offset))
+        assert((b.Position-expected).Magnitude<.0001,tostring(b.Position).." vs "..tostring(expected))
+    end
+"#);
+}
+
+#[test]
 fn bounds_preserve_extents_after_large_world_translations() {
     run(r#"
     local rotation=CFrame.Angles(.31,.72,-.41)

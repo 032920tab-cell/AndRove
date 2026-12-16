@@ -95,6 +95,9 @@ impl Frame {
             r: cf.rotation,
         }
     }
+    fn relative_to(self, origin: [f64; 3]) -> Self {
+        Self { p: std::array::from_fn(|i| self.p[i] - origin[i]), ..self }
+    }
 }
 fn frame(ctx: &WorldRef, id: &str, key: &str) -> mlua::Result<Frame> {
     Frame::decode_shorthand(&world::get_property(ctx, id, key)?)
@@ -364,9 +367,8 @@ fn bounds_impl(
         if !terrain && !world::is_a(ctx, id, "BasePart") {
             continue;
         }
-        let mut part = if terrain { Frame::identity() } else { frame(ctx, id, "CFrame")? };
-        let anchor = origin.get_or_insert(part.p);
-        part.p = std::array::from_fn(|i| part.p[i] - anchor[i]);
+        let part = if terrain { Frame::identity() } else { frame(ctx, id, "CFrame")? };
+        let part = part.relative_to(*origin.get_or_insert(part.p));
         let cf = if orientation == Frame::identity() {
             part
         } else {
@@ -853,9 +855,12 @@ fn pivot_to(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Resu
     let offsets = if let Some(cached) = cached_offsets(lua, ctx, id, source, &current) {
         cached
     } else {
+        // Subtract in world space before rotating. Rotating two large
+        // positions independently can lose the entire local displacement.
+        let inverse_rotation = Frame { p: [0.; 3], ..source }.inv();
         current
             .iter()
-            .map(|r| source.inv().mul(r.frame))
+            .map(|r| inverse_rotation.mul(r.frame.relative_to(source.p)))
             .collect::<mlua::Result<Vec<_>>>()?
     };
     let mut next = current;
@@ -915,6 +920,7 @@ fn legacy_move(
     }
     let ids = descendants(ctx, id)?;
     let mut delta = Frame::identity();
+    let mut origin = [0.; 3];
     let mut exact = None;
     if primary_mode {
         let primary = primary(ctx, id)?.ok_or_else(|| err("Model:SetPrimaryPartCFrame() failed because no PrimaryPart has been set, or the PrimaryPart no longer exists. Please set Model.PrimaryPart before using this."))?;
@@ -922,7 +928,9 @@ fn legacy_move(
             return Err(err("PrimaryPart must be inside the model"));
         }
         let target = Frame::from_cf(&cframe_arg(&args[0])?)?;
-        delta = target.mul(frame(ctx, &primary, "CFrame")?.inv())?;
+        let source = frame(ctx, &primary, "CFrame")?;
+        origin = source.p;
+        delta = target.mul(Frame { p: [0.; 3], ..source }.inv())?;
         exact = Some((primary, target));
     } else {
         delta.p = vector(&args[0], "TranslateBy")?;
@@ -932,7 +940,7 @@ fn legacy_move(
         r.frame = if let Some((_, f)) = exact.as_ref().filter(|(id, _)| id == &r.id) {
             *f
         } else {
-            delta.mul(r.frame)?
+            delta.mul(r.frame.relative_to(origin))?
         };
     }
     let intent = if primary_mode {
