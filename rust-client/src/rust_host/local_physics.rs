@@ -2989,6 +2989,16 @@ struct StaticCollider {
 }
 
 impl StaticCollider {
+    fn passive(ctx: &world::WorldRef, id: &Arc<str>, bounds: Aabb3) -> Option<Self> {
+        let (_, rotation) = read_part_frame(ctx, id)?;
+        Some(Self {
+            shape: precise::kind(ctx, id, &rotation),
+            can_touch: true,
+            can_collide: false,
+            ..Self::terrain(id, bounds)
+        })
+    }
+
     fn terrain(id: &Arc<str>, bounds: Aabb3) -> Self {
         Self { id: id.clone(), character_ancestor: None, bounds, surface: ColliderSurface::Default, shape: 1,
             can_touch: false, can_collide: true }
@@ -5083,14 +5093,15 @@ fn swept_trigger_contacts(
             if !moved {
                 continue;
             }
-            let mut test = |col: &StaticCollider| {
+            let mut test = |col: &StaticCollider, meshes: &RefCell<precise::MeshCache>,
+                            contacts: &mut BTreeSet<TouchPair>| {
                 if member.can_collide && col.can_collide
                     && !touch_groups.is_some_and(|g|g.excludes(member.id,&col.id)) {
                     return;
                 }
                 if rotating && col.shape & precise::MESH != 0 {
                     if !col.can_touch || !area.overlaps(&col.bounds,TOUCH_MARGIN) { return; }
-                    if let Some(mesh) = scene.mesh(ctx,col) {
+                    if let Some(mesh) = precise::MeshCache::lookup(meshes,ctx,col) {
                         if let Some(map)=runs.as_deref_mut() {
                             let post=geometry::PosedPrimitive {position:[0.;3],rotation:IDENTITY_ROT,
                                 size:sub3(col.bounds.max,col.bounds.min),shape:1};
@@ -5122,7 +5133,7 @@ fn swept_trigger_contacts(
                 if !col.can_touch || !crosses(start, delta, col.bounds) { return; }
                 if let Some(map) = runs.as_deref_mut().filter(|_| body.local_mesh.is_some() || col.shape & precise::MESH != 0) {
                     let source = body.local_geometry(ctx,member.id).map(|(_,m)|m);
-                    let fixed = scene.mesh(ctx,col);
+                    let fixed = precise::MeshCache::lookup(meshes,ctx,col);
                     // Scene meshes are already posed in world space.
                     let post = if fixed.is_some() {
                         Some(geometry::PosedPrimitive {position:[0.;3],rotation:IDENTITY_ROT,size:[1.;3],shape:1})
@@ -5130,33 +5141,27 @@ fn swept_trigger_contacts(
                     if post.is_some_and(|p| record_mesh_visits(map,contacts,member.id,&col.id,
                         precise::sensor(body,member),source,p,fixed.as_deref(),delta)) { return; }
                 }
-                if precise::fixed_crossing(ctx,scene,body,member.id,precise::sensor(body,member),col,delta) {
+                if precise::fixed_crossing(ctx,meshes,body,member.id,precise::sensor(body,member),col,delta) {
                     insert_ordered_pair(contacts, &member.id, &col.id);
                 }
             };
             if member.can_collide && touch_groups.is_none() {
-                scene.visit_triggers(area, &mut test);
+                scene.visit_triggers(area, |col| test(col,&scene.meshes,contacts));
                 if colliders.terrain_triggers {
                     for col in colliders.terrain.iter().filter(|c| !c.can_collide) {
-                        test(col);
+                        test(col,&scene.meshes,contacts);
                     }
                 }
             } else {
                 for (_, col) in colliders.nearby(area) {
-                    test(col);
+                    test(col,&scene.meshes,contacts);
                 }
             }
             passive.visit(area, |id, bounds| {
-                if rotating {
-                    if area.overlaps(&bounds,TOUCH_MARGIN) && precise::stationary(ctx,id)
-                        .is_some_and(|p|spin::sensor_fixed(ctx,body,member,p)) {
-                        insert_ordered_pair(contacts,member.id,id);
+                if area.overlaps(&bounds,TOUCH_MARGIN) {
+                    if let Some(col) = StaticCollider::passive(ctx,id,bounds) {
+                        test(&col,&passive.meshes,contacts);
                     }
-                    return contacts.len()<MAX_ACTIVE_TOUCHES;
-                }
-                if crosses(start, delta, bounds) && precise::stationary(ctx,id)
-                    .is_none_or(|b| precise::crossing(precise::sensor(body,member),b,delta)) {
-                    insert_ordered_pair(contacts, &member.id, id);
                 }
                 contacts.len() < MAX_ACTIVE_TOUCHES
             });
@@ -7558,9 +7563,10 @@ fn process_touch_events(
                 }
                 continue;
             }
-            if !root_set.contains_key(a.as_str()) || !root_set.contains_key(b.as_str()) {
+            let (Some((left,_)), Some((right,_))) =
+                (root_set.get_key_value(a.as_str()), root_set.get_key_value(b.as_str())) else {
                 continue;
-            }
+            };
             // A weld can join two previously touching bodies without moving
             // either. Label only components involved in resting pairs, once
             // per topology change, including indirect and pinned connections.
@@ -7577,9 +7583,8 @@ fn process_touch_events(
                 }
             }
             if let (Some(ba), Some(bb)) = (part_world_aabb(ctx, a), part_world_aabb(ctx, b)) {
-                if ba.overlaps(&bb, TOUCH_MARGIN) && precise::stationary(ctx,a)
-                    .zip(precise::stationary(ctx,b))
-                    .is_none_or(|(a,b)| precise::crossing(a,b,[0.;3])) {
+                if ba.overlaps(&bb, TOUCH_MARGIN)
+                    && precise::resting_touch(ctx,&passive.meshes,left,ba,right,bb) {
                     new_overlaps.insert((a.clone(), b.clone()));
                 }
             }
@@ -7593,14 +7598,14 @@ fn process_touch_events(
                 break;
             }
             if part.can_touch && ca.bounds.overlaps(&part.bounds, TOUCH_MARGIN)
-                && precise::fixed_touch(ctx,colliders.scene,ca,part,&assemblies[ca.assembly_idx as usize]) {
+                && precise::fixed_touch(ctx,&colliders.scene.meshes,ca,part,&assemblies[ca.assembly_idx as usize]) {
                 insert_ordered_pair(&mut new_overlaps, ca.id, &part.id);
             }
         }
         passive.visit(ca.bounds, |id, bounds| {
             if ca.bounds.overlaps(&bounds, TOUCH_MARGIN)
-                && precise::stationary(ctx,id).is_none_or(|b| precise::touches(
-                    ctx,ca,id,precise::oriented(b.shape as u8,&b.rotation),bounds)) {
+                && StaticCollider::passive(ctx,id,bounds).is_some_and(|col| precise::fixed_touch(
+                    ctx,&passive.meshes,ca,&col,&assemblies[ca.assembly_idx as usize])) {
                 insert_ordered_pair(&mut new_overlaps, ca.id, id);
             }
             new_overlaps.len() < MAX_ACTIVE_TOUCHES
@@ -14628,6 +14633,7 @@ mod tests {
         lua.load(r#"
             workspace.Gravity=0
             hits={}
+            visits={}
             for i,shape in {Enum.PartType.Ball,Enum.PartType.Block,Enum.PartType.Ball} do
                 local function part(x,z)
                     local p=Instance.new("Part",workspace)
@@ -14648,6 +14654,7 @@ mod tests {
                     table.insert(bodies,part(30,0))
                 end
                 hits[i]={}
+                visits[i]=""
                 for j,z in {0,-2,-4,-6,0} do
                     local sensor=part(if j==5 then 5 else 2,z)
                     sensor.CanCollide=false
@@ -14656,6 +14663,10 @@ mod tests {
                         table.insert(bodies,sensor)
                     end
                     sensor.Touched:Connect(function(p) if p==body then table.insert(hits[i],j) end end)
+                    if j==1 then
+                        sensor.Touched:Connect(function(p) if p==body then visits[i]..="+" end end)
+                        sensor.TouchEnded:Connect(function(p) if p==body then visits[i]..="-" end end)
+                    end
                 end
                 workspace:StepPhysics(1/60,bodies)
                 assert(math.abs(body.Position.X)<.001,tostring(body.Position))
@@ -14666,7 +14677,9 @@ mod tests {
         lua.load(r#"
             for i,list in hits do
                 table.sort(list)
-                assert(table.concat(list,",")=="1,2,4",i..": "..table.concat(list,","))
+                -- The stationary sensor at x=2 is crossed outbound and on return.
+                assert(visits[i]=="+-+-",i..": "..visits[i])
+                assert(table.concat(list,",")=="1,1,2,4",i..": "..table.concat(list,","))
             end
         "#).exec().unwrap();
     }
@@ -14757,6 +14770,7 @@ mod tests {
             workspace.Gravity=0
             local g=game:GetService("GeometryService")
             hits={}
+            rebound=""
             for i,spin in {true,false} do
                 local center=Vector3.yAxis*(40*i)
                 local function part(size,offset,parent)
@@ -14784,6 +14798,10 @@ mod tests {
                     mesh.CanCollide=false
                     mesh.Parent=workspace
                     mesh.Touched:Connect(function(p) if p==body then table.insert(hits,10*i+j) end end)
+                    if not spin and j==1 then
+                        mesh.Touched:Connect(function(p) if p==body then rebound..="+" end end)
+                        mesh.TouchEnded:Connect(function(p) if p==body then rebound..="-" end end)
+                    end
                 end
                 workspace:StepPhysics(1/60,{body})
                 body.AssemblyLinearVelocity=Vector3.zero
@@ -14791,7 +14809,11 @@ mod tests {
             end
         "#).exec().unwrap();
         pump_frames(&lua, &ctx, &sched, 2, 1./60.);
-        lua.load("table.sort(hits) assert(table.concat(hits,',')=='11,21',table.concat(hits,','))").exec().unwrap();
+        lua.load(r#"
+            table.sort(hits)
+            assert(rebound=="+-+-",rebound)
+            assert(table.concat(hits,",")=="11,21,21",table.concat(hits,","))
+        "#).exec().unwrap();
     }
 
     #[test]
@@ -14903,9 +14925,45 @@ mod tests {
     }
 
     #[test]
+    fn sensor_passive_mesh_gap_clears_resting_contacts() {
+        let (lua,_ctx,sched)=setup_world(vec![json!({
+            "id":"gate","class_name":"UnionOperation","name":"Gate","parent":"ws",
+            "properties":{"Anchored":false,"CanCollide":false,"CanTouch":true,
+                "Size":{"$vector3":[24,2,4]},
+                "CFrame":{"$cframe":{"position":[0,40,0],"rotation":[1,0,0,0,1,0,0,0,1]}},
+                "PhysicalConfigData":{"$bytes_hex":crate::physical_config::tests::platform_hex(1)}}
+        })]);
+        lua.load(r#"
+            workspace.Gravity=0
+            local gate=workspace.Gate
+            local p=Instance.new("Part",workspace)
+            p.Size=Vector3.one*.5
+            p.CanCollide=false
+            events={}
+            p.Touched:Connect(function(x) if x==gate then table.insert(events,"+") end end)
+            p.TouchEnded:Connect(function(x) if x==gate then table.insert(events,"-") end end)
+            for _,x in {0,8} do
+                p.Position=Vector3.new(x,40,-4)
+                p.AssemblyLinearVelocity=Vector3.zAxis*240
+                workspace:StepPhysics(1/60,{p})
+                assert(#p:GetTouchingParts()==(if x==0 then 0 else 1),"x="..x)
+            end
+            gate.Position=Vector3.new(8,40,0)
+            local other=Instance.new("Part",workspace)
+            other.AssemblyLinearVelocity=Vector3.xAxis
+            workspace:StepPhysics(1/60,{other})
+            assert(#p:GetTouchingParts()==0,"resting in gap")
+        "#).exec().unwrap();
+        let result=scheduler::step(&lua,&sched,Instant::now(),Duration::from_millis(50));
+        assert!(result.errors.is_empty());
+        let events:String=lua.load("return table.concat(events)").eval().unwrap();
+        assert_eq!(events,"+-");
+    }
+
+    #[test]
     fn sensor_reports_each_disconnected_hull_pass_within_and_between_steps() {
-        for (fixed,dt,width) in [(true,0.004,0.1),(false,0.004,0.1),(true,0.008,0.1),
-            (false,0.008,0.1),(true,0.008,1.),(false,0.008,1.)] {
+        for (fixed,passive,dt,width) in [(true,false),(false,false),(false,true)].into_iter()
+            .flat_map(|(f,p)| [(f,p,0.004,0.1),(f,p,0.008,0.1),(f,p,0.008,1.)]) {
             let (lua,_ctx,sched)=setup_world(vec![json!({
                 "id":"gate","class_name":"UnionOperation","name":"Gate","parent":"ws",
                 "properties":{"Anchored":fixed,"CanCollide":false,"CanTouch":true,
@@ -14915,6 +14973,7 @@ mod tests {
             })]);
             lua.globals().set("dt",dt).unwrap();
             lua.globals().set("width",width).unwrap();
+            lua.globals().set("passive",passive).unwrap();
             lua.load(r#"
                 workspace.Gravity=0
                 local gate=workspace.Gate
@@ -14922,17 +14981,17 @@ mod tests {
                 p.Size=Vector3.one*width
                 p.Position=Vector3.new(-2,40,0)
                 p.AssemblyLinearVelocity=Vector3.xAxis*(4/dt)
-                if not gate.Anchored then gate.AssemblyLinearVelocity=-Vector3.xAxis end
+                if not gate.Anchored and not passive then gate.AssemblyLinearVelocity=-Vector3.xAxis end
                 events={}
                 p.Touched:Connect(function(x) if x==gate then table.insert(events,"+") end end)
                 p.TouchEnded:Connect(function(x) if x==gate then table.insert(events,"-") end end)
-                workspace:StepPhysics(dt,if gate.Anchored then {p} else {p,gate})
+                workspace:StepPhysics(dt,if gate.Anchored or passive then {p} else {p,gate})
                 assert(#p:GetTouchingParts()==0)
             "#).exec().unwrap();
             let result=scheduler::step(&lua,&sched,Instant::now(),Duration::from_millis(50));
             assert!(result.errors.is_empty());
             let events:String=lua.load("return table.concat(events)").eval().unwrap();
-            assert_eq!(events,if width>0.8 {"+-"} else {"+-+-"},"fixed={fixed} dt={dt} width={width}");
+            assert_eq!(events,if width>0.8 {"+-"} else {"+-+-"},"fixed={fixed} passive={passive} dt={dt} width={width}");
         }
     }
 

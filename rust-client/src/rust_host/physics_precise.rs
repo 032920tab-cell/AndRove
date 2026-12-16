@@ -41,10 +41,20 @@ impl Scene {
         ctx: &world::WorldRef,
         col: &StaticCollider,
     ) -> Option<Rc<geometry::FixedGeometry>> {
+        MeshCache::lookup(&self.meshes, ctx, col)
+    }
+}
+
+impl MeshCache {
+    pub(super) fn lookup(
+        meshes: &RefCell<Self>,
+        ctx: &world::WorldRef,
+        col: &StaticCollider,
+    ) -> Option<Rc<geometry::FixedGeometry>> {
         if col.shape & MESH == 0 {
             return None;
         }
-        if let Some(found) = self.meshes.borrow().entries.get(&col.id) {
+        if let Some(found) = meshes.borrow().entries.get(&col.id) {
             return found.clone();
         }
         const BUDGET: usize = 2 * 1024 * 1024;
@@ -53,7 +63,7 @@ impl Scene {
         if bytes > BUDGET {
             return item;
         }
-        let mut cache = self.meshes.borrow_mut();
+        let mut cache = meshes.borrow_mut();
         if cache.entries.len() >= 256 || cache.bytes + bytes > BUDGET {
             cache.entries.clear();
             cache.bytes = 0;
@@ -187,7 +197,7 @@ pub(super) fn moving_touch(
 
 pub(super) fn fixed_crossing(
     ctx: &world::WorldRef,
-    scene: &Scene,
+    meshes: &RefCell<MeshCache>,
     assembly: &SimulatedAssembly,
     member: &str,
     a: Solid,
@@ -204,7 +214,7 @@ pub(super) fn fixed_crossing(
     if oriented(a.shape as u8, &a.rotation) == 1 && col.shape == 1 {
         return true;
     }
-    if let Some(mesh) = scene.mesh(ctx, col) {
+    if let Some(mesh) = MeshCache::lookup(meshes, ctx, col) {
         if let Some((_, local)) = assembly.local_geometry(ctx, member) {
             return local
                 .at_pose(&a)
@@ -275,9 +285,28 @@ pub(super) fn relative_to(part: &Solid, other: &Solid) -> Solid {
     }
 }
 
+pub(super) fn resting_touch(
+    ctx: &world::WorldRef,
+    meshes: &RefCell<MeshCache>,
+    a: &Arc<str>, ba: Aabb3,
+    b: &Arc<str>, bb: Aabb3,
+) -> bool {
+    let mesh = |id: &Arc<str>, bounds| {
+        if !geometry::fixed_mesh(&ctx.borrow(), id) { return None; }
+        MeshCache::lookup(meshes, ctx, &StaticCollider::passive(ctx, id, bounds)?)
+    };
+    match (mesh(a, ba), mesh(b, bb)) {
+        (Some(left), Some(right)) => left.intersects_mesh(&right).unwrap_or(true),
+        (Some(left), None) => stationary(ctx,b).and_then(|p| left.overlaps(&p)).unwrap_or(true),
+        (None, Some(right)) => stationary(ctx,a).and_then(|p| right.overlaps(&p)).unwrap_or(true),
+        (None, None) => stationary(ctx,a).zip(stationary(ctx,b))
+            .is_none_or(|(a,b)| crossing(a,b,[0.;3])),
+    }
+}
+
 pub(super) fn fixed_touch(
     ctx: &world::WorldRef,
-    scene: &Scene,
+    meshes: &RefCell<MeshCache>,
     a: &TouchCandidate<'_>,
     col: &StaticCollider,
     assembly: &SimulatedAssembly,
@@ -291,7 +320,7 @@ pub(super) fn fixed_touch(
             }
         }
     }
-    if let Some(mesh) = scene.mesh(ctx, col) {
+    if let Some(mesh) = MeshCache::lookup(meshes, ctx, col) {
         if let Some((i, local)) = assembly.local_geometry(ctx, a.id) {
             return local
                 .at_pose(&piece(assembly, i))

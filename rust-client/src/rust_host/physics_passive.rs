@@ -21,6 +21,9 @@ struct Member {
 
 #[derive(Default)]
 pub(super) struct Passives<'a> {
+    // Passive parts may move on the next step; never reuse their world
+    // geometry in the persistent anchored collider cache.
+    pub(super) meshes: RefCell<precise::MeshCache>,
     snapshot: Option<Rc<PassiveIndex>>,
     parts: &'a [Arc<str>],
 }
@@ -87,6 +90,7 @@ impl PassiveIndex {
             cache.rebuild_block(count / WIDTH);
         }
         Passives {
+            meshes: Default::default(),
             snapshot: (count > 0).then(|| Rc::clone(&index)),
             parts: &scan.parts,
         }
@@ -112,7 +116,7 @@ impl<'a> Passives<'a> {
         self.snapshot.is_none()
     }
 
-    pub(super) fn visit(&self, area: Aabb3, mut visit: impl FnMut(&'a str, Aabb3) -> bool) {
+    pub(super) fn visit(&self, area: Aabb3, mut visit: impl FnMut(&'a Arc<str>, Aabb3) -> bool) {
         let Some(cache) = self.snapshot.as_deref() else {
             return;
         };
@@ -122,7 +126,7 @@ impl<'a> Passives<'a> {
             }
             for m in members {
                 if !visit(
-                    self.parts[m.index as usize].as_ref(),
+                    &self.parts[m.index as usize],
                     cache.rows[m.row as usize],
                 ) {
                     return;
@@ -212,7 +216,7 @@ mod tests {
                 let mut got = vec![];
                 index.visit(area, |id, b| {
                     if b.overlaps(&area, TOUCH_MARGIN) {
-                        got.push(id)
+                        got.push(id.as_ref())
                     }
                     true
                 });
@@ -228,7 +232,7 @@ mod tests {
         let mut found = vec![];
         orig.visit(area, |id, b| {
             if b.overlaps(&area, TOUCH_MARGIN) {
-                found.push(id)
+                found.push(id.as_ref())
             }
             true
         });
