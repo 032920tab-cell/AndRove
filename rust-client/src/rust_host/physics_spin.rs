@@ -487,21 +487,35 @@ pub(super) fn sensor_pair(
     false
 }
 
+fn owned_inertia(part:&Solid) -> ([f64;3],[[f64;3];3]) {
+    if matches!(part.shape,3|4) {
+        if let Some((offset,tensor)) = unit_primitive(part.size,part.shape) {
+            return (add3(part.position,mul_mat_vec(&part.rotation,offset)),tensor);
+        }
+    }
+    let moments = crate::owned_part_scene::moments(part.size,part.shape);
+    (part.position,std::array::from_fn(|i| std::array::from_fn(|j| if i==j {moments[i]} else {0.})))
+}
+
 fn owned_flight(start: &crate::owned_part_poses::PartFrame, end: [f64;3], size: [f64;3], dt: f64, shape: i64) -> Flight {
     let part = Solid { position: start.position, rotation: start.rotation, size, shape };
     let delta = sub3(end, start.position);
     if shape==0 {
         return Flight { part,center:start.position,angular:[0.;3],linear:scale3(delta,dt.recip()),offset:0.,tumble:None };
     }
+    let (center,tensor) = owned_inertia(&part);
     let tumble = if start.angular == [0.;3] {
         None
     } else {
-        let moments = crate::owned_part_scene::moments(size,shape);
-        let tensor = std::array::from_fn(|i| std::array::from_fn(|j| if i == j { moments[i] } else { 0. }));
         FreeSpin::from_tensor(start.rotation, start.angular, tensor, len3(start.angular))
     };
-    Flight { part, center: start.position, angular: start.angular,
-        linear: scale3(delta, dt.recip()), offset: 0., tumble }
+    let mut flight = Flight { part, center, angular: start.angular,
+        linear: scale3(delta, dt.recip()), offset: 0., tumble };
+    if center!=start.position && start.angular!=[0.;3] {
+        let sampled = flight.sample(dt,&mut SpinCursor::default()).0;
+        flight.linear = add3(flight.linear,scale3(sub3(end,sampled.position),dt.recip()));
+    }
+    flight
 }
 
 type PairSweep<'a> = (&'a [(crate::owned_part_poses::PartFrame,[f64;3],f64)],[f64;3],i64);
@@ -536,6 +550,7 @@ pub(crate) fn owned_pair_hit(a: PairSweep<'_>, b: PairSweep<'_>)
 type PairBody<'a> = (&'a mut crate::owned_part_poses::PartFrame,f64,[f64;3]);
 #[derive(Default)]
 pub(crate) struct PairImpulse {
+    wedges:[Option<Box<([f64;3],[[f64;3];3])>>;2],
     target:f64,
     normal:f64,
     tangent:[f64;3],
@@ -543,30 +558,40 @@ pub(crate) struct PairImpulse {
 
 impl PairImpulse {
     pub(crate) fn new(a:&crate::owned_part_poses::PartFrame,b:&crate::owned_part_poses::PartFrame,
-        point:[f64;3], n:[f64;3], elasticity:f64) -> Self {
-        let velocity = |p:&crate::owned_part_poses::PartFrame|
-            add3(p.linear,cross3(p.angular,sub3(point,p.position)));
-        let speed = dot3(sub3(velocity(b),velocity(a)),n).max(0.);
-        Self { target:speed*super::contact_restitution(speed,elasticity), ..Default::default() }
+        point:[f64;3], n:[f64;3], elasticity:f64, parts:[Solid;2]) -> Self {
+        let wedges = parts.map(|part| matches!(part.shape,3|4).then(||Box::new(owned_inertia(&part))));
+        let velocity = |p:&crate::owned_part_poses::PartFrame,i:usize| {
+            let pivot = wedges[i].as_ref().map_or(p.position,|w|w.0);
+            add3(p.linear,cross3(p.angular,sub3(point,pivot)))
+        };
+        let speed = dot3(sub3(velocity(b,1),velocity(a,0)),n).max(0.);
+        Self { wedges,target:speed*super::contact_restitution(speed,elasticity), ..Default::default() }
     }
 }
 
 pub(crate) fn owned_pair_impulse(a:PairBody<'_>, b:PairBody<'_>, point:[f64;3], n:[f64;3],
     mu:f64, state:&mut PairImpulse) -> f64 {
-    let (ra,rb) = (sub3(point,a.0.position),sub3(point,b.0.position));
-    let spin = |body:&PairBody<'_>, arm, axis| {
+    let [wa,wb] = &state.wedges;
+    let ra = sub3(point,wa.as_ref().map_or(a.0.position,|w|w.0));
+    let rb = sub3(point,wb.as_ref().map_or(b.0.position,|w|w.0));
+    let spin = |body:&PairBody<'_>, arm, axis, i:usize| {
         let rot = &body.0.rotation;
         let local = mul_mat_vec(&transpose_mat(rot),cross3(arm,axis));
+        if let Some(wedge) = &state.wedges[i] {
+            if let Ok(dw) = geometry::assembly_inertia::solve(wedge.1,local) {
+                return mul_mat_vec(rot,scale3(dw,body.1.recip()));
+            }
+        }
         mul_mat_vec(rot,std::array::from_fn(|i| local[i]*body.2[i]))
     };
     let inv = a.1.recip()+b.1.recip();
     let relative = |a:&PairBody<'_>,b:&PairBody<'_>| sub3(
         add3(a.0.linear,cross3(a.0.angular,ra)),add3(b.0.linear,cross3(b.0.angular,rb)));
     let compliance = |a:&PairBody<'_>,b:&PairBody<'_>,axis| {
-        inv+dot3(cross3(ra,axis),spin(a,ra,axis))+dot3(cross3(rb,axis),spin(b,rb,axis))
+        inv+dot3(cross3(ra,axis),spin(a,ra,axis,0))+dot3(cross3(rb,axis),spin(b,rb,axis,1))
     };
     let apply = |a:&mut PairBody<'_>,b:&mut PairBody<'_>,axis| {
-        let (wa,wb) = (spin(a,ra,axis),spin(b,rb,axis));
+        let (wa,wb) = (spin(a,ra,axis,0),spin(b,rb,axis,1));
         a.0.linear = add3(a.0.linear,scale3(axis,a.1.recip()));
         b.0.linear = sub3(b.0.linear,scale3(axis,b.1.recip()));
         a.0.angular = add3(a.0.angular,wa);
@@ -882,8 +907,9 @@ fn spans_center(part: &Solid, n: [f64;3], tiles: impl Iterator<Item=Solid>) -> b
     let z = normalize3(cross3(seed,n));
     let x = cross3(n,z);
     let mut points = Vec::new();
+    let center = owned_inertia(part).0;
     for tile in tiles {
-        poly::face_points(part.position,n,part,&tile,|r| points.push([dot3(r,x),0.,dot3(r,z)]));
+        poly::face_points(center,n,part,&tile,|r| points.push([dot3(r,x),0.,dot3(r,z)]));
     }
     let hull = round::convex_boundary(points);
     hull.len() >= 4 && hull.windows(2).all(|p| cross3(p[0],p[1])[1] <= 1e-10)
@@ -924,9 +950,9 @@ pub(crate) fn owned_box_flight(
     loads: &crate::owned_part_dynamics::Loads,
 ) -> Result<f64, &'static str> {
     let shape = loads.primitive.unwrap_or(1);
-    let moments = crate::owned_part_scene::moments(size,shape);
-    let tensor = std::array::from_fn(|i| std::array::from_fn(|j| if i == j { moments[i] } else { 0. }));
     let part = Solid { position: frame.position, rotation: frame.rotation, size, shape };
+    let (center,tensor) = owned_inertia(&part);
+    let moments:[f64;3] = std::array::from_fn(|i|tensor[i][i]);
     // Match the midpoint angular velocity used by the swept sensor path.
     let kick = mul_mat_vec(&frame.rotation, local_angular_accel);
     let mid = add3(frame.angular, scale3(kick, 0.5 * dt));
@@ -956,10 +982,16 @@ pub(crate) fn owned_box_flight(
         if face.area <= 0. || depth > 0.05 || dot3(frame.linear, n).abs() > 1e-8
             || len3(cross3(mid, n)) > 1e-8 { continue; }
         let local = mul_mat_vec(&transpose_mat(&part.rotation), n);
-        let Some(axis) = local.iter().position(|v| v.abs() >= 1. - 1e-10) else { continue };
-        let foot = sub3(part.position, scale3(n, size[axis] * 0.5));
+        let (foot,inertia) = if matches!(shape,3|4) {
+            let foot = sub3(center,scale3(n,dot3(sub3(center,face.point),n)));
+            if !supports_foot(&part,foot,1e-6) { continue; }
+            (foot,dot3(local,geometry::assembly_inertia::multiply(tensor,local)))
+        } else {
+            let Some(axis) = local.iter().position(|v| v.abs() >= 1. - 1e-10) else { continue };
+            (sub3(part.position,scale3(n,size[axis]*0.5)),moments[axis])
+        };
         let centered = supports_foot(&fixed,foot,1e-6);
-        patches.push((index,face,foot,axis,centered));
+        patches.push((index,face,foot,inertia,centered));
     }
     for &(index,face) in &round_contacts {
         if resting.contains(&index) { continue; }
@@ -1007,7 +1039,7 @@ pub(crate) fn owned_box_flight(
             traction = add3(traction,turn);
         }
     }
-    for &(index,face,foot,axis,centered) in &patches {
+    for &(index,face,foot,inertia,centered) in &patches {
         if resting.contains(&index) { continue; }
         let n = face.normal;
         let same_plane = || patches.iter().filter(|(_,f,_,_,_)|
@@ -1036,12 +1068,12 @@ pub(crate) fn owned_box_flight(
             crate::owned_part_dynamics::support_drag(&mut driven,relative,dt,n,-mu*load);
             let force = scale3(sub3(driven,free),patch.area/area);
             acceleration = add3(acceleration,force);
-            traction = add3(traction,scale3(n,dot3(cross3(arm,force),n)/moments[axis]));
+            traction = add3(traction,scale3(n,dot3(cross3(arm,force),n)/inertia));
             // A flat patch can transmit a couple even at zero center slip.
             // Charge translation first, then use the remaining friction
             // ellipse for twist, sharing one angular speed across tiles.
             let budget = -mu*load*patch.area/area;
-            twist.add(loads,index,n,patch.area,budget,len3(force),moments[axis]);
+            twist.add(loads,index,n,patch.area,budget,len3(force),inertia);
         }
         let free_spin = dot3(add3(frame.angular,scale3(add3(kick,traction),dt)),n);
         traction = add3(traction,scale3(n,twist.correction(free_spin,dt)));
@@ -1050,7 +1082,7 @@ pub(crate) fn owned_box_flight(
     let body = Flight {
         part,
         tumble: FreeSpin::from_tensor(frame.rotation, mid, tensor, len3(mid)),
-        center: frame.position, offset: 0.,
+        center, offset: 0.,
         linear: add3(frame.linear, scale3(acceleration, 0.5 * dt)),
         angular: mid,
     };
@@ -1072,8 +1104,8 @@ pub(crate) fn owned_box_flight(
                 if time <= 1e-12 && dot3(acceleration, face.normal) < 0. {
                     let n = face.normal;
                     let closing = |r| dot3(add3(frame.linear, cross3(frame.angular, r)), n);
-                    let mut speed = closing(sub3(face.point, frame.position));
-                    poly::face_points(frame.position, n, &part, &fixed.part, |r| {
+                    let mut speed = closing(sub3(face.point, center));
+                    poly::face_points(center, n, &part, &fixed.part, |r| {
                         speed = speed.min(closing(r));
                     });
                     if speed >= -1e-9 { return Err(()); }
@@ -1271,27 +1303,41 @@ pub(crate) fn owned_box_flight(
                 }
             }
         }
-        let mut arm = sub3(face.point, frame.position);
+        let pivot = body.pivot(elapsed);
+        if matches!(shape,3|4) && speed>0. && face.area>0. && len3(cross3(spin,n))<1e-8 {
+            let foot = sub3(pivot,scale3(n,dot3(sub3(pivot,face.point),n)));
+            if supports_foot(&fixed,foot,2e-6) && supports_foot(&pose,foot,2e-6) {
+                let (mu,e) = loads.contacts.get(index).copied().unwrap_or_default();
+                let normal = speed*(1.+super::contact_restitution(speed,e));
+                frame.linear = add3(frame.linear,scale3(n,normal));
+                let slide = sub3(sub3(frame.linear,scale3(n,dot3(frame.linear,n))),loads.belt(index,foot,n));
+                frame.linear = sub3(frame.linear,scale3(slide,(normal*mu/len3(slide).max(1e-12)).min(1.)));
+                return Ok(elapsed);
+            }
+        }
+        let mut arm = sub3(face.point, pivot);
         let closing = |r| dot3(add3(frame.linear, cross3(spin, r)), n);
         // The center of a flat contact can be stationary while one edge
         // closes. Resolve that edge rather than discarding its torque.
         let mut check = |r| if closing(r) < closing(arm) - 1e-9 { arm = r; };
         if shape==2 || fixed.shape==2 {
-            drum::boundary(&pose,&fixed,face,spin,|p| check(sub3(p,frame.position)));
+            drum::boundary(&pose,&fixed,face,spin,|p| check(sub3(p,pivot)));
         } else {
-            poly::face_points(frame.position,n,&pose,&fixed,check);
+            poly::face_points(pivot,n,&pose,&fixed,check);
         }
         let approach = closing(arm);
         if approach < 0. {
             let torque = cross3(arm, n);
             let local = mul_mat_vec(&transpose_mat(&frame.rotation), torque);
-            let response = mul_mat_vec(&frame.rotation, std::array::from_fn(|i| local[i] / moments[i]));
+            let response = mul_mat_vec(&frame.rotation, if matches!(shape,3|4) {
+                geometry::assembly_inertia::solve(tensor,local).map_err(|_|"invalid_wedge_inertia")?
+            } else { std::array::from_fn(|i| local[i] / moments[i]) });
             let (friction, elasticity) = loads.contacts.get(index).copied().unwrap_or_default();
             let bounce = super::contact_restitution(-approach, elasticity);
             let impulse = -approach * (1. + bounce) / (1. + dot3(torque, response));
             frame.linear = add3(frame.linear, scale3(n, impulse));
             frame.angular = add3(frame.angular, scale3(response, impulse));
-            let belt = loads.belt(index,add3(frame.position,arm),n);
+            let belt = loads.belt(index,add3(pivot,arm),n);
             owned_drag(frame,moments,arm,n,friction,impulse,belt);
         }
     }

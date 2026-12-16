@@ -73,6 +73,12 @@ fn primitive(size: [f64; 3], shape: i64) -> mlua::Result<([f64; 3], Matrix)> {
     Ok((center, c))
 }
 
+pub(crate) fn unit_primitive(size:[f64;3], shape:i64) -> Option<([f64;3], Matrix)> {
+    let (center,covariance) = primitive(size,shape).ok()?;
+    let inertia = Accumulator { mass:1., center, covariance }.finish().ok()?;
+    Some((center,inertia.tensor))
+}
+
 fn rotate(c: Matrix, r: [f64; 9]) -> Matrix {
     std::array::from_fn(|i| {
         std::array::from_fn(|j| {

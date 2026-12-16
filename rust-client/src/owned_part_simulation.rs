@@ -3754,6 +3754,83 @@ mod scene_cache_tests {
     }
 
     #[test]
+    fn owned_wedges_exchange_momentum_through_sloped_faces() {
+        let parents = HashMap::from([("Part".into(),"BasePart".into()),("WedgePart".into(),"BasePart".into()),
+            ("CornerWedgePart".into(),"BasePart".into())]);
+        let c = std::f64::consts::FRAC_1_SQRT_2;
+        for (class,n,foot) in [("WedgePart",[0.,c,-c],[0.;3]),("CornerWedgePart",[-c,c,0.],[-0.25,-0.25,-0.5])] {
+            let store = created(json!([
+                {"id":"ws","class_name":"Workspace","properties":{"Gravity":0.}},
+                {"id":"1:1","class_name":class,"parent":"ws","received_creation_complete":true,
+                    "properties":{"Mass":1.,"Size":{"$vector3":[4,4,4]},"NetworkOwnerV3":9,
+                        "CustomPhysicalProperties":{"$physical_properties":[1,0,1,1,1]}}},
+                {"id":"1:2","class_name":"Part","parent":"ws","received_creation_complete":true,
+                    "properties":{"Mass":1.,"Shape":0,"Size":{"$vector3":[1,1,1]},"NetworkOwnerV3":9,
+                        "CustomPhysicalProperties":{"$physical_properties":[1,0,1,1,1]}}}
+            ]));
+            let view = store.view();
+            let mut owner = OwnedPartPoses::default();
+            let ball:[f64;3] = std::array::from_fn(|i|foot[i]+3.5*n[i]);
+            for (id,position) in [("1:1",[0.;3]),("1:2",ball)] {
+                owner.observe(&[json!({"kind":"OwnedPartCFrame","instance_id":id,"received_sequence":view.sequence(),
+                    "created_sequence":view.read_only_node(id).unwrap().created_sequence(),"received_owner":9,
+                    "cframe":{"$cframe":{"position":position,"rotation":[1,0,0,0,1,0,0,0,1]}}})]);
+            }
+            owner.advance(&view,&parents,9,true,0.);
+            owner.simulation.bodies.get_mut("1:1").unwrap().frame.linear=n.map(|v|v*360.);
+            let step = owner.advance(&view,&parents,9,true,1./60.);
+            assert_eq!(step.parts.len(),2,"{class} {:?}",owner.simulation.skipped);
+            for i in 0..3 {
+                assert!(step.parts[0].linear[i].abs()<1e-5 && step.parts[0].angular[i].abs()<1e-5 &&
+                    (step.parts[1].linear[i]-360.*n[i]).abs()<1e-5,"{class} {:?}",step.parts);
+            }
+        }
+    }
+
+    #[test]
+    fn owned_wedges_fall_land_and_spin_about_mass_center() {
+        let parents = HashMap::from([("Part".into(),"BasePart".into()),("WedgePart".into(),"BasePart".into()),
+            ("CornerWedgePart".into(),"BasePart".into())]);
+        for (class,shape) in [("Part",3),("Part",4),("WedgePart",3),("CornerWedgePart",4)] {
+            let store = created(json!([
+                {"id":"ws","class_name":"Workspace","properties":{"Gravity":120.}},
+                {"id":"floor","class_name":"Part","parent":"ws","received_creation_complete":true,
+                    "properties":{"Anchored":true,"Size":{"$vector3":[40,2,40]},
+                        "CustomPhysicalProperties":{"$physical_properties":[1,0,0,1,1]},
+                        "CFrame":{"position":[0,-1,0],"rotation_id":2}}},
+                {"id":"1:1","class_name":class,"parent":"ws","received_creation_complete":true,
+                    "properties":{"Mass":1.,"Shape":shape,"Size":{"$vector3":[4,4,4]},"NetworkOwnerV3":9,
+                        "CustomPhysicalProperties":{"$physical_properties":[1,0,0,1,1]}}}
+            ]));
+            let view = store.view();
+            for spin in [false,true] {
+                let mut owner = OwnedPartPoses::default();
+                let y = if spin {20.} else {2.5};
+                owner.observe(&[json!({"kind":"OwnedPartCFrame","instance_id":"1:1","received_sequence":view.sequence(),
+                    "created_sequence":view.read_only_node("1:1").unwrap().created_sequence(),"received_owner":9,
+                    "cframe":{"$cframe":{"position":[0,y,0],"rotation":[1,0,0,0,1,0,0,0,1]}}})]);
+                owner.advance(&view,&parents,9,true,0.);
+                if spin { owner.simulation.bodies.get_mut("1:1").unwrap().frame.angular=[3.,5.,-2.]; }
+                let t = 0.15;
+                let step = owner.advance(&view,&parents,9,true,t);
+                assert_eq!(step.parts.len(),1,"{class} {shape} {:?}",owner.simulation.skipped);
+                let p = &step.parts[0];
+                if spin {
+                    let offset = if shape==3 {[0.,-2./3.,2./3.]} else {[0.5,-1.,-0.5]};
+                    for i in 0..3 {
+                        let center = p.position[i]+(0..3).map(|j|p.rotation[i*3+j]*offset[j]).sum::<f64>();
+                        let expected = offset[i]+if i==1 {y-60.*t*t} else {0.};
+                        assert!((center-expected).abs()<1e-7,"{class} {shape} {p:?}");
+                    }
+                } else {
+                    assert!((p.position[1]-2.).abs()<1e-6 && p.linear[1].abs()<1e-7 &&
+                        p.angular.iter().all(|v|v.abs()<1e-7),"{class} {shape} {p:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn owned_box_casts_against_anchored_primitives_without_filling_empty_corners() {
         let parents = HashMap::from([("Part".into(),"BasePart".into()),("WedgePart".into(),"BasePart".into()),
             ("CornerWedgePart".into(),"BasePart".into())]);

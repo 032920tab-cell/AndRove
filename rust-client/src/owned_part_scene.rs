@@ -164,13 +164,18 @@ fn is_box_node(view: &WorldView, node: &ReadOnlyNode) -> bool {
 }
 
 pub(crate) fn moving_shape(view: &WorldView,id: &str) -> Option<i64> {
-    if view.class_name(id)==Some("Part") {
-        return touch_shape(view,id).filter(|s| matches!(s,0..=2));
+    if matches!(view.class_name(id),Some("Part"|"WedgePart"|"CornerWedgePart")) {
+        return touch_shape(view,id);
     }
     is_box(view,id).then_some(1)
 }
 
 pub(crate) fn moments(size: [f64;3], shape: i64) -> [f64;3] {
+    if matches!(shape,3|4) {
+        if let Some((_,tensor)) = crate::rust_host::frame_phases::local_physics::unit_primitive(size,shape) {
+            return std::array::from_fn(|i|tensor[i][i]);
+        }
+    }
     if shape==0 { return [size.into_iter().fold(f64::INFINITY,f64::min).powi(2)/10.;3]; }
     if shape==2 {
         let r2 = size[1].min(size[2]).powi(2)/4.;

@@ -896,7 +896,8 @@ fn solve(
             if hits.is_empty() { break; }
             // Freeze all restitution targets before any impulse changes a shared body.
             for (_,i,j,contact,p,n,state) in &mut hits {
-                *state = PairImpulse::new(&members[*i].solved.frame,&members[*j].solved.frame,*p,*n,contact.1);
+                *state = PairImpulse::new(&members[*i].solved.frame,&members[*j].solved.frame,*p,*n,contact.1,
+                    [pose(&members[*i]),pose(&members[*j])]);
             }
             for pass in 0..96 {
                 let mut change = 0_f64;
