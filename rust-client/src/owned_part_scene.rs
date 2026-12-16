@@ -748,7 +748,7 @@ impl Scene {
                     listeners.insert(shared_node_id(view, p));
                 }
             }
-            if matches!(n.class_name(), "VectorForce" | "Torque") {
+            if matches!(n.class_name(), "VectorForce" | "Torque" | "AngularVelocity") {
                 let Some(root) = node_workspace(view, &n) else { return };
                 let Some(reference) = n.property("Attachment0") else { return };
                 let Some(part) = reference["$ref"].as_str().and_then(|a| attachment_part(view,a)) else { return };
@@ -916,9 +916,10 @@ impl Scene {
         let mut thrust = [0.; 3];
         let mut torque = [0.; 3];
         let mut world_moments = Vec::new();
+        let mut spin_targets = Vec::new();
         for force in forces {
             match view.class_name(force) {
-                Some(class @ ("VectorForce" | "Torque")) => {
+                Some(class @ ("VectorForce" | "Torque" | "AngularVelocity")) => {
                     let missing = "attachment_force_unavailable";
                     if !field(view,force,"Enabled").and_then(|v| v.as_bool()).ok_or(missing)? {
                         continue;
@@ -931,12 +932,14 @@ impl Scene {
                         .and_then(|v| v.as_bool()).ok_or(missing)? {
                         arm = [0.;3];
                     }
-                    let raw = field(view,force,if is_force { "Force" } else { "Torque" })
+                    let spin = class == "AngularVelocity";
+                    let raw = field(view,force,if is_force { "Force" } else { class })
                         .as_ref().and_then(vec3_ref).ok_or(missing)?;
-                    if raw == [0.;3] { continue; }
+                    if raw == [0.;3] && !spin { continue; }
+                    let mut support = [0.;3];
                     let relative = match view.get_property(force,"RelativeTo") {
                         Some(v) => v.as_i64().or_else(|| v["$enum"]["value"].as_i64()).ok_or(missing)?,
-                        None if received::constructor_known(view,force) => 0,
+                        None if received::constructor_known(view,force) => if spin { 2 } else { 0 },
                         None => return Err(missing),
                     };
                     let (basis,local) = match relative {
@@ -947,6 +950,19 @@ impl Scene {
                             let Some(part) = attachment_part(view,b) else { continue };
                             if workspace(view,part) != workspace(view,id) { continue; }
                             let (_,axes) = attachment_pose(view,b,part).ok_or(missing)?;
+                            if spin {
+                                if part == id { continue; }
+                                let anchored = field(view,part,"Anchored") == Some(json!(true));
+                                if !anchored && field(view,force,"ReactionTorqueEnabled")
+                                    .and_then(|v| v.as_bool()).ok_or(missing)? {
+                                    return Err("angular_reaction_requires_coupled_body");
+                                }
+                                support = if let Some(v) = view.get_property(part,"AssemblyAngularVelocity") {
+                                    vec3_ref(&v).ok_or(missing)?
+                                } else if anchored { [0.;3] } else {
+                                    super::owned_part_poses::velocities(view,&view.read_only_node(part).ok_or(missing)?)?.1
+                                };
+                            }
                             if part == id { (axes,true) } else {
                                 let r = received_rotation(&received::frame(view,part).ok_or(missing)?).ok_or(missing)?;
                                 (crate::character_contacts::mul(&([0.;3],r), &([0.;3],axes)).1,false)
@@ -960,6 +976,18 @@ impl Scene {
                         return Err(missing);
                     }
                     let v: [f64;3] = std::array::from_fn(|i| (0..3).map(|j| basis[3*i+j]*raw[j]).sum());
+                    if spin {
+                        let max_torque = field(view,force,"MaxTorque").and_then(|v| v.as_f64())
+                            .filter(|n| n.is_finite()).ok_or(missing)?;
+                        if max_torque > 0. {
+                            let target = std::array::from_fn(|i| v[i]+support[i]);
+                            if target.iter().any(|x| !x.is_finite() || x.abs() >= 1e9) {
+                                return Err("invalid_angular_drive");
+                            }
+                            spin_targets.push(AngularTarget::Constraint { target, local, max_torque });
+                        }
+                        continue;
+                    }
                     if !local && !is_force {
                         world_moments.push(WorldMoment::Torque(v));
                     } else if !local && arm != [0.;3] {
@@ -1009,7 +1037,7 @@ impl Scene {
                 _ => return Err("force_class_unsupported"),
             }
         }
-        if motor.is_none() && angular_motor.is_none() && world_moments.is_empty()
+        if motor.is_none() && angular_motor.is_none() && world_moments.is_empty() && spin_targets.is_empty()
             && total == [0.; 3] && thrust == [0.; 3] && torque == [0.; 3] {
             return Ok(Loads::default());
         }
@@ -1051,9 +1079,13 @@ impl Scene {
         let servo = motor.map(|force| Self::read_servo(view, force, mass)).transpose()?;
         let extra_linear = other_linear.into_iter().map(|id| Self::read_servo(view, id, mass))
             .collect::<Result<Vec<_>, _>>()?;
-        let angular = angular_motor.map(|id| Self::read_angular(view, id, size, mass)).transpose()?;
-        let extra_angular = others.into_iter().map(|id| Self::read_angular(view, id, size, mass))
+        let mut angular = angular_motor.map(|id| Self::read_angular(view, id, size, mass)).transpose()?;
+        let mut extra_angular = others.into_iter().map(|id| Self::read_angular(view, id, size, mass))
             .collect::<Result<Vec<_>, _>>()?;
+        for target in spin_targets {
+            let drive = AngularDrive { target, inverse_moments, gain: 0., limits: [0.;3] };
+            if let Some(old) = angular.replace(drive) { extra_angular.push(old); }
+        }
         Ok(Loads { acceleration, servo, extra_linear, local_linear, local_angular, angular,
             extra_angular, inverse_moments, world_moments })
     }

@@ -345,6 +345,7 @@ pub(crate) fn step_traced(
         let mut remaining = dt;
         let mut stalled = 0;
         let mut motor_scratch = Vec::new();
+        let mut impulses = Vec::new();
         let mut steps = 0;
         while remaining > 1e-12 {
             let h = remaining.min(1. / 240.);
@@ -353,7 +354,7 @@ pub(crate) fn step_traced(
             let angular = if let Some(drive) = loads.angular {
                 drive.local_acceleration(
                     &result.rotation, result.angular, torque_accel, h,
-                    &loads.extra_angular, &mut motor_scratch)?
+                    &loads.extra_angular, &mut motor_scratch, &mut impulses)?
             } else { torque_accel };
             if angular.iter().any(|v| !v.is_finite() || v.abs() > 1e20) {
                 return Err("invalid_body_torque");

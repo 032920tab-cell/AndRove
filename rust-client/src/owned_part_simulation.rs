@@ -849,6 +849,62 @@ mod scene_cache_tests {
     use rove_client_core::world::WorldStore;
 
     #[test]
+    fn owned_angular_velocity_caps_total_torque_and_tracks_reference_spin() {
+        let parents = HashMap::from([("Part".into(),"BasePart".into()),
+            ("AngularVelocity".into(),"Constraint".into())]);
+        let mut store = created(json!([
+            {"id":"ws","class_name":"Workspace","properties":{}},
+            {"id":"box","class_name":"Part","parent":"ws","properties":{"Mass":2.}},
+            {"id":"a","class_name":"Attachment","parent":"box","properties":{"CFrame":{
+                "position":[0,0,0],"rotation":[0,-1,0,1,0,0,0,0,1]}}},
+            {"id":"base","class_name":"Part","parent":"ws","properties":{
+                "AssemblyAngularVelocity":{"$vector3":[0.,0.,2.]},
+                "CFrame":{"position":[0,0,0],"rotation":[1,0,0,0,1,0,0,0,1]}}},
+            {"id":"b","class_name":"Attachment","parent":"base","received_creation_complete":true,"properties":{}},
+            {"id":"drive","class_name":"AngularVelocity","parent":"ws","received_creation_complete":true,
+                "properties":{"Attachment0":{"$ref":"a"},"MaxTorque":320.,"AngularVelocity":{"$vector3":[3.,4.,0.]}}}
+        ]));
+        let scene = Scene::build(&store.view(),&parents);
+        let advance = |view: &WorldView, angular| {
+            let size = [2.;3];
+            let loads = scene.loads(view,"box",size)?;
+            let frame = PartFrame { id:1, position:[0.;3], rotation:rove_client_core::physics::IDENTITY_ROTATION,
+                linear:[0.;3], angular };
+            dynamics::step_traced(&frame,size,1./240.,0.,&loads,&[],&mut |_,_,_| {})
+        };
+        let edit = |store: &mut WorldStore, seq, fields: Value| {
+            store.apply_delta(&json!({"version":1,"delta":true,"sequence":seq,"actions":[
+                {"kind":"set","sequence":seq,"id":"drive","fields":fields}
+            ]})).unwrap();
+        };
+        let cap = advance(&store.view(),[0.;3]).unwrap();
+        assert!((cap.angular[0]-0.6).abs()<1e-9 && (cap.angular[1]-0.8).abs()<1e-9,"{cap:?}");
+        edit(&mut store,7,json!({"RelativeTo":0,"MaxTorque":3200.}));
+        let local = advance(&store.view(),[0.;3]).unwrap();
+        assert!((local.angular[0]+4.).abs()<1e-9 && (local.angular[1]-3.).abs()<1e-9,"{local:?}");
+        edit(&mut store,8,json!({"RelativeTo":1,"Attachment1":{"$ref":"b"},"AngularVelocity":{"$vector3":[0.,0.,1.]}}));
+        let relative = advance(&store.view(),[0.;3]).unwrap();
+        assert!((relative.angular[2]-3.).abs()<1e-9,"{relative:?}");
+        edit(&mut store,9,json!({"RelativeTo":2,"AngularVelocity":{"$vector3":[0.,0.,0.]}}));
+        let brake = advance(&store.view(),[0.,0.,4.]).unwrap();
+        assert!(brake.angular[2].abs()<1e-9,"{brake:?}");
+        edit(&mut store,10,json!({"RelativeTo":1,"ReactionTorqueEnabled":true}));
+        assert_eq!(advance(&store.view(),[0.;3]).unwrap_err(),"angular_reaction_requires_coupled_body");
+        edit(&mut store,11,json!({"RelativeTo":2,"AngularVelocity":{"$vector3":[0.,0.,1.]},"MaxTorque":640.}));
+        store.apply_delta(&json!({"version":1,"delta":true,"sequence":12,"actions":[
+            {"kind":"create","sequence":12,"node":{"id":"opposed","parent":"box","class_name":"AngularVelocity",
+                "received_creation_complete":true,"properties":{"Attachment0":{"$ref":"a"},"MaxTorque":640.,
+                    "AngularVelocity":{"$vector3":[0.,0.,-1.]}}}}
+        ]})).unwrap();
+        let view = store.view();
+        let loads = Scene::build(&view,&parents).loads(&view,"box",[2.;3]).unwrap();
+        let frame = PartFrame { id:1, position:[0.;3], rotation:rove_client_core::physics::IDENTITY_ROTATION,
+            linear:[0.;3], angular:[0.;3] };
+        let opposed = dynamics::step_traced(&frame,[2.;3],1./240.,0.,&loads,&[],&mut |_,_,_| {}).unwrap();
+        assert_eq!(opposed.angular,[0.;3]);
+    }
+
+    #[test]
     fn owned_attachment_forces_follow_endpoints_and_recompute_world_torque() {
         let parents = HashMap::from([("Part".into(),"BasePart".into()),
             ("VectorForce".into(),"Constraint".into()), ("Torque".into(),"Constraint".into())]);
