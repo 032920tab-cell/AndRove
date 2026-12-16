@@ -329,6 +329,29 @@ fn polling_contacts_needs_no_connections_and_does_not_consume_events() {
 }
 
 #[test]
+fn character_poll_returns_all_contacts_beyond_event_budget() {
+    let count = MAX_PAIRS + 37;
+    let extra = (0..count).map(|i|
+        part(&format!("zone{i}"),"Zone","ws",true,[0.5;3],[0.,4.5,0.])).collect();
+    let (lua,ctx,_sched) = setup_with(true,extra);
+    lua.globals().set("expected",count).unwrap();
+    lua.load(r#"
+        local head = workspace.Tester.Head
+        local contacts = head:GetTouchingParts()
+        assert(#contacts == expected, tostring(#contacts))
+        local unique = {}
+        for _,part in contacts do
+            assert(part.Name == "Zone" and not unique[part])
+            unique[part] = true
+        end
+        contacts[1].CanTouch = false
+        assert(#head:GetTouchingParts() == expected-1)
+    "#).exec().unwrap();
+    assert!(lua.app_data_ref::<ActiveContacts>().is_none());
+    assert_eq!(sample(&lua,&ctx,&BTreeSet::from(["head"])).unwrap().len(),MAX_PAIRS);
+}
+
+#[test]
 fn passive_batches_resume_after_empty_sphere_corners() {
     let extra = (0..400).map(|i| {
         let mut node = part(&format!("ball{i}"),"Ball","ws",true,[2.;3],[1.8,4.5,1.3]);
@@ -379,14 +402,14 @@ fn distant_listeners_do_not_starve_nearby_character_contacts() {
     let mut ids: Vec<_> = (0..MAX_LISTENERS).map(|i|format!("away{i}")).collect();
     ids.push("zznear".to_owned());
     let listeners = ids.iter().map(String::as_str).collect();
-    let pairs = sample(&lua,&ctx,&listeners,true).unwrap();
+    let pairs = sample(&lua,&ctx,&listeners).unwrap();
     assert_eq!(pairs,BTreeSet::from([("head".to_owned(),"zznear".to_owned())]));
     lua.load(r#"
         workspace.Near.Position=Vector3.one*500
         workspace.Far.CanQuery=false
         workspace.Far.Position=Vector3.new(0,5.25,0)
     "#).exec().unwrap();
-    let pairs = sample(&lua,&ctx,&listeners,true).unwrap();
+    let pairs = sample(&lua,&ctx,&listeners).unwrap();
     assert_eq!(pairs.len(),1);
     let (sensor,limb) = pairs.first().unwrap();
     assert!(sensor.starts_with("away"));

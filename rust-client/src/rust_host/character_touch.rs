@@ -193,12 +193,9 @@ fn store(lua: &Lua, world: u64, pairs: BTreeSet<(String, String)>) {
 /// replacing the event history or requiring a per-frame scene scan.
 pub(crate) fn append_contacts(lua: &Lua, ctx: &world::WorldRef, id: &str, ids: &mut Vec<String>) {
     if world::uses_actor_namespace(ctx) || !ctx.borrow().nodes.is_live(id) { return; }
-    let Some(pairs) = sample(lua, ctx, &BTreeSet::from([id]), false) else { return };
     let previous = ids.len();
-    for (a, b) in pairs {
-        if a == id { ids.push(b); } else if b == id { ids.push(a); }
-    }
-    if previous != 0 && ids.len() != previous {
+    sample_into(lua, ctx, &BTreeSet::from([id]), Contacts::Poll(id,ids));
+    if ids.len() != previous {
         ids.sort_unstable();
         ids.dedup();
     }
@@ -264,7 +261,7 @@ pub(super) fn step(lua: &Lua, ctx: &world::WorldRef) -> mlua::Result<()> {
         return Ok(());
     }
     let listeners = observed.values().flatten().map(String::as_str).collect();
-    let Some(current) = sample(lua, ctx, &listeners, true) else { return Ok(()) };
+    let Some(current) = sample(lua, ctx, &listeners) else { return Ok(()) };
     let began: Vec<_> = current.difference(&previous).cloned().collect();
     let ended: Vec<_> = previous.difference(&current).cloned().collect();
     store(lua, world_key, current);
@@ -277,8 +274,42 @@ pub(super) fn step(lua: &Lua, ctx: &world::WorldRef) -> mlua::Result<()> {
     Ok(())
 }
 
-fn sample(lua: &Lua, ctx: &world::WorldRef, listeners: &BTreeSet<&str>, prune: bool)
+// A single-endpoint query needs only the other IDs, not a second copy
+// of every pair or a slot in the bounded frame-to-frame event history.
+enum Contacts<'a> {
+    Events(&'a mut BTreeSet<(String,String)>),
+    Poll(&'a str, &'a mut Vec<String>),
+}
+
+impl Contacts<'_> {
+    fn full(&self) -> bool {
+        matches!(self, Self::Events(pairs) if pairs.len() >= MAX_PAIRS)
+    }
+
+    fn record(&mut self, a: &str, b: &str) {
+        match self {
+            Self::Events(pairs) => {
+                let (left,right) = if a < b { (a,b) } else { (b,a) };
+                pairs.insert((left.to_owned(),right.to_owned()));
+            }
+            Self::Poll(id,ids) => {
+                if a == *id { ids.push(b.to_owned()); }
+                else if b == *id { ids.push(a.to_owned()); }
+            }
+        }
+    }
+}
+
+fn sample(lua: &Lua, ctx: &world::WorldRef, listeners: &BTreeSet<&str>)
     -> Option<BTreeSet<(String, String)>> {
+    let mut pairs = BTreeSet::new();
+    sample_into(lua,ctx,listeners,Contacts::Events(&mut pairs))?;
+    Some(pairs)
+}
+
+fn sample_into(lua: &Lua, ctx: &world::WorldRef, listeners: &BTreeSet<&str>,
+    mut current: Contacts<'_>) -> Option<()> {
+    let prune = matches!(current, Contacts::Events(_));
     let character = local_physics::live_driven_character(lua, ctx);
     let has_movers = lua.app_data_ref::<OwnedMovers>().is_some_and(|movers| !movers.0.is_empty());
     if character.is_none() && !has_movers {
@@ -300,7 +331,6 @@ fn sample(lua: &Lua, ctx: &world::WorldRef, listeners: &BTreeSet<&str>, prune: b
             parts.push((id, shape, None));
         }
     }
-    let mut current = BTreeSet::new();
     if !parts.is_empty() {
         let mut min = [f64::INFINITY; 3];
         let mut max = [f64::NEG_INFINITY; 3];
@@ -385,17 +415,16 @@ fn sample(lua: &Lua, ctx: &world::WorldRef, listeners: &BTreeSet<&str>, prune: b
         let direct = listeners.iter().copied().take_while(|_| candidates.is_none())
             .chain(candidates.iter().flatten().copied()).map(|id| (std::borrow::Cow::Borrowed(id),false));
         for (candidate, passive) in direct.chain(nearby) {
-            if current.len() >= MAX_PAIRS { break; }
+            if current.full() { break; }
             let listener = candidate.as_ref();
             if ctx.borrow().nodes.class_name(listener) == Some("Terrain") {
                 if !in_workspace(ctx,listener,&workspace)
                     || local_physics::read_bool(ctx,listener,"CanTouch") == Some(false) { continue; }
                 for (id, bounds, cached) in &mut parts {
-                    if current.len() >= MAX_PAIRS { break; }
+                    if current.full() { break; }
                     if passive && !listeners.contains(id.as_str()) { continue; }
                     if !excluded(id,listener) && on_terrain(ctx,listener,id,bounds,cached) {
-                        current.insert(if listener < id.as_str() { (listener.to_owned(), id.clone()) }
-                            else { (id.clone(), listener.to_owned()) });
+                        current.record(listener,id);
                     }
                 }
                 continue;
@@ -420,22 +449,20 @@ fn sample(lua: &Lua, ctx: &world::WorldRef, listeners: &BTreeSet<&str>, prune: b
                 if part == listener || (own_limb && index < character_count) {
                     continue;
                 }
-                if current.len() < MAX_PAIRS
-                    && shape.overlaps(part_shape)
-                {
+                if current.full() { break; }
+                if shape.overlaps(part_shape) {
                     if excluded(listener, part) || joined(part, listener) { continue; }
                     let source = cached.get_or_insert_with(|| ContactShape::load(ctx, part));
                     let target = detail.get_or_insert_with(|| ContactShape::load(ctx, listener));
                     if !target.touches(&shape, source, part_shape) { continue; }
                     // Either order names the same contact (two listening
                     // movers find it twice); fire_pair fires both sides.
-                    let pair = if listener <= part.as_str() { (listener.to_owned(), part.clone()) } else { (part.clone(), listener.to_owned()) };
-                    current.insert(pair);
+                    current.record(listener,part);
                 }
             }
         }
     }
-    Some(current)
+    Some(())
 }
 
 /// Each part's signal gets the other part, as a physical contact gives them.
