@@ -110,8 +110,19 @@ impl Collider {
         if self.kind == ShapeKind::Ball {
             return self.ball_impact(start, 0., dir, radius, limit).map(|(t, n, _)| (t, n));
         }
-        if self.upright_cylinder() && radius > 0. {
-            return self.cylinder_impact(start, 0., dir, radius, limit).map(|(t, n, _)| (t, n));
+        if self.kind == ShapeKind::Cylinder && radius > 0. {
+            if self.upright_cylinder() {
+                return self.cylinder_impact(start, 0., dir, radius, limit).map(|(t, n, _)| (t, n));
+            }
+            // A sphere is rotation invariant. Swap local X (cylinder axis)
+            // with Y for the upright solver, then undo both transforms.
+            let swap = |[x, y, z]: Vec3| [y, x, z];
+            let local = Self::from_half(ShapeKind::Cylinder, [0.; 3],
+                [0., -1., 0., 1., 0., 0., 0., 0., 1.], self.half, false);
+            let (t, n, _) = local.cylinder_impact(
+                swap(self.to_local(start)), 0., swap(self.dir_to_local(dir)), radius, limit,
+            )?;
+            return Some((t, self.dir_to_world(swap(n))));
         }
         let mut t = 0.0;
         for _ in 0..20 {
@@ -323,6 +334,9 @@ impl Collider {
         }
         if self.upright_cylinder() && radius > 0. {
             return self.cylinder_impact(bottom, height, dir, radius, limit);
+        }
+        if height == 0. {
+            return self.sphere_impact(bottom, dir, radius, limit).map(|(t, n)| (t, n, bottom[1]));
         }
         let mut t = 0.;
         for _ in 0..20 {
@@ -1393,6 +1407,34 @@ mod tests {
         assert!(hit.normal[1] > 0.0 && hit.normal[2] < 0.0);
         let hit = wedge.raycast([0.0, 500.4, 50.0], [0.0, 0.0, -1.0], 100.0, &mut s).unwrap();
         assert!((hit.position[2] - 3.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn rotated_cylinder_sphere_casts_reject_grazes_and_preserve_normals() {
+        for (a, b) in [(1., 0.), (0.8, 0.6), (-0.6, 0.8)] {
+            let rotation = [a, -b, 0., b, a, 0., 0., 0., 1.];
+            let c = Collider::new(ShapeKind::Cylinder, [3., -1., 5.], rotation, [6., 2., 4.], false).unwrap();
+            let point = |v| {
+                let d = c.dir_to_world(v);
+                std::array::from_fn(|i| c.center[i] + d[i])
+            };
+            let side = |z| c.sphere_impact(point([0., -8., z]), c.dir_to_world([0., 1., 0.]), 0.75, 20.);
+            assert!(side(1.75000001).is_none());
+            assert!(side(1.75).is_none());
+            let (t, _) = side(1.74999999).unwrap();
+            assert!((t - 7.999812917).abs() < 1e-8);
+            for n in [[1., 0., 0.], [-0.6, 0.8, 0.], [0., 0., -1.]] {
+                let normal = c.dir_to_world(n);
+                let edge = n.map(|x| if x == 0. { 0. } else { x.signum() });
+                let start = point(std::array::from_fn(|i| edge[i] * [3., 1., 1.][i] + 5.75 * n[i]));
+                let dir = scale(normal, -1.);
+                assert!(c.sphere_impact(start, dir, 0.75, 4.99).is_none());
+                let (time, hit) = c.sphere_impact(start, dir, 0.75, 5.01).unwrap();
+                assert!((time - 5.).abs() < 1e-9 && length(sub(hit, normal)) < 1e-9);
+                let capsule = c.capsule_impact(start, 0., dir, 0.75, 5.01).unwrap();
+                assert_eq!(capsule, (time, hit, start[1]));
+            }
+        }
     }
 
     #[test]
