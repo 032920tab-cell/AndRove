@@ -746,6 +746,14 @@ impl Simulation {
                     transitioned.retain(|(source, _), _| source != &id);
                     if let Some(filter) = filter {
                         let radius = size.iter().map(|v| v*v).sum::<f64>().sqrt()*0.5 + 1e-6;
+                        // Include stationary endpoints and any displacement
+                        // due to overlap recovery outside the traced arcs.
+                        for k in 0..3 {
+                            low[k] = low[k].min(step_start.position[k]).min(body.frame.position[k]);
+                            high[k] = high[k].max(step_start.position[k]).max(body.frame.position[k]);
+                        }
+                        let had_contacts = !self.active.is_empty() && self.active
+                            .range((id.clone(),String::new())..).next().is_some_and(|((a,_),_)| a==&id);
                         let query = PosedPrimitive {
                             position: body.frame.position,
                             rotation: body.frame.rotation,
@@ -759,13 +767,20 @@ impl Simulation {
                             let Some(bounds) = target.bounds else {
                                 continue;
                             };
+                            // Preserve TouchEnded when a sensor moves away
+                            // between frames, even outside the swept envelope.
+                            let reach = radius + bounds.half_size.iter().map(|v| v*v).sum::<f64>().sqrt();
+                            let nearby = (0..3).all(|i| bounds.center[i] >= low[i]-reach && bounds.center[i] <= high[i]+reach);
+                            if !nearby && !had_contacts { continue; }
+                            let pair = (id.clone(), target.id.clone());
+                            let was_active = had_contacts && self.active.contains_key(&pair);
+                            if !nearby && !was_active { continue; }
                             let Some(generation) = view
                                 .read_only_node(&target.id)
                                 .and_then(|n| n.created_sequence())
                             else {
                                 continue;
                             };
-                            let pair = (id.clone(), target.id.clone());
                             let Some(allowed) = filter.allows(target) else { continue };
                             let overlaps = allowed && target.overlaps(&query);
                             if overlaps {
@@ -785,12 +800,8 @@ impl Simulation {
                                 rotation: step_start.rotation,
                                 ..query
                             });
-                            let was_active = self.active.contains_key(&pair);
                             let swept = allowed && !was_active && !started_inside && !overlaps
-                                && !path.is_empty() && {
-                                    let reach = radius + bounds.half_size.iter().map(|v| v*v).sum::<f64>().sqrt();
-                                    (0..3).all(|i| bounds.center[i] >= low[i]-reach && bounds.center[i] <= high[i]+reach)
-                                } && path.iter().any(|(start, end, duration)|
+                                && path.iter().any(|(start, end, duration)|
                                     crate::rust_host::frame_phases::local_physics::owned_sensor_crosses(
                                         start, *end, size, *duration, target, query.shape));
                             let touched = started_inside || swept;
@@ -1797,6 +1808,59 @@ mod scene_cache_tests {
             }
         });
         }
+    }
+
+    #[test]
+    fn owned_moving_pairs_sensor_crossing_and_exit_during_free_flight() {
+        let parents = HashMap::from([("Part".into(),"BasePart".into())]);
+        let mut nodes = vec![json!({"id":"ws","class_name":"Workspace","received_creation_complete":true,
+            "properties":{"Gravity":0.,"TouchesUseCollisionGroups":false}})];
+        for i in 1..=16 {
+            nodes.push(json!({"id":format!("1:{i}"),"class_name":"Part","parent":"ws",
+                "received_creation_complete":true,"properties":{"CanCollide":true,"CanTouch":true,
+                    "Shape":1,"NetworkOwnerV3":9,"Size":{"$vector3":[2,2,2]}}}));
+        }
+        for i in 1..=128 {
+            let id = format!("2:{i}");
+            nodes.push(json!({"id":id,"class_name":"Part","parent":"ws","received_creation_complete":true,
+                "properties":{"Anchored":true,"CanTouch":true,"CanCollide":false,"Size":{"$vector3":[0.5,4,4]},
+                    "CFrame":{"position":[0,0,i*20],"rotation_id":2}}}));
+            nodes.push(json!({"id":format!("3:{i}"),"class_name":"TouchTransmitter","parent":id,"properties":{}}));
+        }
+        let sequence = nodes.len()+1;
+        let mut store = created(json!(nodes));
+        let view = store.view();
+        let mut owner = OwnedPartPoses::default();
+        for i in 1..=16 {
+            let id = format!("1:{i}");
+            owner.observe(&[json!({"kind":"OwnedPartCFrame","instance_id":id,"received_sequence":3,
+                "created_sequence":view.read_only_node(&id).unwrap().created_sequence(),"received_owner":9,
+                "cframe":{"$cframe":{"position":[-5,0,i*20],"rotation":[1,0,0,0,1,0,0,0,1]}}})]);
+        }
+        owner.advance(&view,&parents,9,true,0.);
+        for body in owner.simulation.bodies.values_mut() {
+            body.frame.linear[0] = if body.frame.id%2==0 {600.} else {300.};
+        }
+        let start = std::time::Instant::now();
+        for frame in 1..=8 {
+            let step = owner.advance(&view,&parents,9,true,frame as f64/60.);
+            assert_eq!(step.parts.len(),16);
+            let sim = &owner.simulation;
+            assert_eq!((sim.begins,sim.ends,sim.active.len()),if frame==1 {(16,8,8)} else {(16,16,0)});
+        }
+        eprintln!("16 bodies and 128 sensors {:?}/step",start.elapsed()/8);
+        let body = owner.simulation.bodies.get_mut("1:1").unwrap();
+        body.frame.position[0] = 0.;
+        body.frame.linear = [0.;3];
+        owner.advance(&view,&parents,9,true,9./60.);
+        assert_eq!(owner.simulation.active.len(),1);
+        let rows = vec![json!({"kind":"set","sequence":sequence,"id":"2:1","fields":{
+            "CFrame":{"position":[-500,0,20],"rotation_id":2}}})];
+        store.apply_delta(&json!({"version":1,"delta":true,"sequence":sequence,"actions":rows})).unwrap();
+        owner.simulation.observe_scene_actions(&rows);
+        owner.advance(&store.view(),&parents,9,true,10./60.);
+        let sim = &owner.simulation;
+        assert_eq!((sim.begins,sim.ends,sim.active.len()),(17,17,0));
     }
 
     #[test]

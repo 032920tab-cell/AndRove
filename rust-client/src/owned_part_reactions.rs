@@ -26,7 +26,7 @@ fn disjoint_flight(
     active:impl Fn(&str)->bool,
 ) -> bool {
     if scene.overflow || scene.colliders.len()<bodies.len() || !scene.forces.is_empty()
-        || !scene.unsupported_forces.is_empty() || !scene.listeners.is_empty() { return false; }
+        || !scene.unsupported_forces.is_empty() { return false; }
     let mut envelopes = Vec::with_capacity(bodies.len());
     let mut low = [f64::INFINITY;3];
     let mut high = [f64::NEG_INFINITY;3];
