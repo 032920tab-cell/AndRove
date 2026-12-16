@@ -2,7 +2,7 @@
 use super::{owned_part_dynamics::{AngularDrive, AngularTarget, Loads, Servo, WorldMoment}, physics_properties as received};
 pub(crate) use crate::rust_host::geometry::{primitives_overlap, PosedPrimitive};
 use rove_client_core::{
-    physics::{received_rotation, OrientedBox, OrientedSurface},
+    physics::{OrientedBox, OrientedSurface},
     world::{ReadOnlyField, ReadOnlyNode, WorldView},
 };
 use serde_json::{json, Value};
@@ -191,34 +191,14 @@ fn touch_hulls(
     crate::physical_config::hulls(&node.property("PhysicalConfigData")?)
 }
 
+use crate::live_physics::parse_frame_rotation as received_rotation;
+
 fn node_bounds(view: &WorldView, node: &ReadOnlyNode) -> Option<OrientedBox> {
-    // The same precedence scripts see (engine_world_projection): ReplicationPV
-    // wins only when strictly newer than CFrame, and a missing revision counts
-    // as the creation sequence. Preferring ReplicationPV on a tie put a touch
-    // listener at a stale pose (the sUNC game's CP9 trigger sat at the origin
-    // in some sessions, so its touch was never detected).
-    let created = node.created_sequence().unwrap_or(0);
-    let revision = |key| {
-        node.metadata_field("property_revisions", key)
-            .and_then(|v| v.as_u64())
-            .unwrap_or(created)
-    };
-    let keys = if revision("ReplicationPV") > revision("CFrame") {
-        ["ReplicationPV", "CFrame"]
-    } else {
-        ["CFrame", "ReplicationPV"]
-    };
-    let (value, pos) = keys.into_iter().find_map(|key| {
-        let value = node.property(key)?;
-        let frame = value.get("$cframe").unwrap_or(&value);
-        let pos = vec3_ref(frame.get("position")?)?;
-        Some((value, pos))
-    })?;
-    let frame = value.get("$cframe").unwrap_or(&value);
+    let frame = crate::physics_properties::node_frame(node)?;
     OrientedBox::new(
-        pos,
+        vec3_ref(frame.get("position")?)?,
         size_node(view, node)?.map(|v| v / 2.),
-        received_rotation(frame)?,
+        received_rotation(&frame)?,
     )
     .ok()
 }

@@ -1111,33 +1111,7 @@ fn received_instance_key(id: &str) -> Option<u64> {
 }
 
 fn read_node_frame(node: &ReadOnlyNode) -> Option<serde_json::Value> {
-    let cf = node.property("CFrame");
-    let pv = node.property("ReplicationPV");
-    let accept = |v: serde_json::Value| -> Option<serde_json::Value> {
-        let has_pos = received_vector_ref(v.get("$cframe").unwrap_or(&v).get("position")).is_some();
-        if !has_pos {
-            return None;
-        }
-        Some(match v {
-            serde_json::Value::Object(mut map) => map
-                .remove("$cframe")
-                .unwrap_or(serde_json::Value::Object(map)),
-            other => other,
-        })
-    };
-    match (cf, pv) {
-        (Some(cf), None) => accept(cf),
-        (None, Some(pv)) => accept(pv),
-        (None, None) => None,
-        (Some(cf), Some(pv)) => {
-            let rev = |key| node.metadata_u64("property_revisions", key).unwrap_or(0);
-            if rev("CFrame") > rev("ReplicationPV") {
-                accept(cf).or_else(|| accept(pv))
-            } else {
-                accept(pv).or_else(|| accept(cf))
-            }
-        }
-    }
+    received::node_frame(node)
 }
 
 fn read_node_bool_with_default(view: &WorldView, node: &ReadOnlyNode, key: &str) -> Option<bool> {

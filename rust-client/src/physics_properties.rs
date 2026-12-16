@@ -74,22 +74,28 @@ pub fn vector(value: Option<Value>) -> Option<[f64; 3]> {
 }
 
 pub fn frame(view: &WorldView, id: &str) -> Option<Value> {
-    let node = view.read_only_node(id)?;
-    let revision = |key| {
-        node.metadata_field("property_revisions", key)
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0)
-    };
-    let keys = if revision("CFrame") > revision("ReplicationPV") {
-        ["CFrame", "ReplicationPV"]
-    } else {
+    node_frame(&view.read_only_node(id)?)
+}
+
+// Match the projected script pose: creation is the implicit revision and
+// only a strictly newer physics receipt supersedes an explicit CFrame.
+pub(crate) fn node_frame(node: &rove_client_core::world::ReadOnlyNode) -> Option<Value> {
+    let created = node.created_sequence().unwrap_or(0);
+    let revision = |key| node.metadata_u64("property_revisions", key).unwrap_or(created);
+    let keys = if revision("ReplicationPV") > revision("CFrame") {
         ["ReplicationPV", "CFrame"]
+    } else {
+        ["CFrame", "ReplicationPV"]
     };
     keys.into_iter().find_map(|key| {
-        let value = node.property(key)?;
-        let frame = value.get("$cframe").cloned().unwrap_or(value);
-        vector(frame.get("position").cloned())?;
-        Some(frame)
+        let mut value = node.property(key)?;
+        if let Value::Object(map) = &mut value {
+            if let Some(frame) = map.remove("$cframe") { value = frame; }
+        }
+        let position = value.get("position")?;
+        let xyz = position.get("$vector3").unwrap_or(position).as_array()?;
+        (xyz.len() == 3 && xyz.iter().all(|v| v.as_f64().is_some_and(f64::is_finite)))
+            .then_some(value)
     })
 }
 

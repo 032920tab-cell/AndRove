@@ -8,7 +8,7 @@
 //! and attachment frames for rigid or kinematic constraints. Use received
 //! motor transforms when present; otherwise keep the rest pose.
 use crate::owned_part_scene::{self as scene, PosedPrimitive};
-use rove_client_core::{physics::received_rotation, world::WorldView};
+use rove_client_core::world::WorldView;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 
@@ -44,7 +44,8 @@ pub(crate) fn inverse(a: &Frame) -> Frame {
 
 pub(crate) fn parse_frame(value: &Value) -> Option<Frame> {
     let frame = value.get("$cframe").unwrap_or(value);
-    let pos = frame.get("position")?.as_array()?;
+    let pos = frame.get("position")?;
+    let pos = pos.get("$vector3").unwrap_or(pos).as_array()?;
     if pos.len() != 3 {
         return None;
     }
@@ -52,13 +53,11 @@ pub(crate) fn parse_frame(value: &Value) -> Option<Frame> {
     for (out, v) in position.iter_mut().zip(pos) {
         *out = v.as_f64().filter(|v| v.is_finite())?;
     }
-    Some((position, received_rotation(frame)?))
+    Some((position, crate::live_physics::parse_frame_rotation(frame)?))
 }
 
 pub(crate) fn received_frame(view: &WorldView, id: &str) -> Option<Frame> {
-    ["CFrame", "ReplicationPV"]
-        .into_iter()
-        .find_map(|key| parse_frame(&view.get_property(id, key)?))
+    parse_frame(&crate::physics_properties::frame(view, id)?)
 }
 
 /// The newest receipt that set the part's pose.
@@ -401,6 +400,40 @@ mod tests {
         let ball = |z: f64| PosedPrimitive { position: [0., 2., z], rotation: yaw, size: [1., 1., 1.], shape: 0 };
         assert_eq!(scene::primitives_overlap(&ball(1.05), &coin), Some(true));
         assert_eq!(scene::primitives_overlap(&ball(1.15), &coin), Some(false));
+    }
+
+    #[test]
+    fn weld_fallback_uses_latest_pose_and_rejects_stale_free_limbs() {
+        let parents = HashMap::from([("Part".into(),"BasePart".into())]);
+        let mut store = created(json!([
+            {"id":"w","class_name":"Workspace","properties":{}},
+            {"id":"rig","class_name":"Model","parent":"w","properties":{}},
+            {"id":"root","class_name":"Part","parent":"rig","properties":{
+                "CFrame":cf([1,0,0]),"ReplicationPV":{"position":[99,0,0],"rotation":1}}},
+            {"id":"hand","class_name":"Part","parent":"rig","properties":{
+                "CFrame":cf([3,0,0]),"Size":{"$vector3":[1,1,1]}}},
+            {"id":"hat","class_name":"Part","parent":"rig","properties":{
+                "CFrame":cf([2,0,0]),"Size":{"$vector3":[1,1,1]}}},
+            {"id":"link","class_name":"WeldConstraint","parent":"rig","properties":{
+                "Part0":{"$ref":"root"},"Part1":{"$ref":"hand"}}}
+        ]));
+        let mut cache = CharacterPartsCache::default();
+        for (sequence,id,fields,offset,hat) in [
+            (7,"root",json!({"Name":"Root"}),2.,Some(1.)),
+            (8,"hand",json!({"ReplicationPV":{"position":[6,0,0],"rotation":1}}),5.,Some(1.)),
+            (9,"root",json!({"ReplicationPV":{"position":[4,0,0],"rotation":1}}),2.,None),
+            (10,"hand",json!({"CFrame":cf([8,0,0])}),4.,None),
+            (11,"hat",json!({"ReplicationPV":{"position":[7,0,0],"rotation":1}}),4.,Some(3.)),
+        ] {
+            store.apply_delta(&json!({"version":1,"delta":true,"sequence":sequence,"actions":[
+                {"kind":"set","sequence":sequence,"id":id,"fields":fields}]})).unwrap();
+            let view = store.view();
+            let mut x = |id| cache.limb_offset(&view,&parents,"rig","root",id).map(|f|f.0[0]);
+            assert_eq!(x("hand"),Some(offset),"step {sequence}");
+            assert_eq!(x("hat"),hat,"step {sequence}");
+            let root = crate::physics_properties::frame(&view,"root").unwrap();
+            assert_eq!(root["position"][0],if sequence<9 {1} else {4});
+        }
     }
 
     #[test]
