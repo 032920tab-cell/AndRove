@@ -93,7 +93,7 @@ fn assembly_link(class:&str, parents:&HashMap<String,String>) -> bool {
         || (is_a(class,"Constraint",parents) && !matches!(class,
             "VectorForce" | "Torque" | "AngularVelocity" | "LinearVelocity" |
             "AlignOrientation" | "AlignPosition" | "SpringConstraint" | "RopeConstraint" | "RodConstraint" |
-            "LineForce" | "NoCollisionConstraint"))
+            "LineForce" | "PlaneConstraint" | "NoCollisionConstraint"))
 }
 
 impl OwnedPartPoses {

@@ -709,7 +709,11 @@ fn distance_drive(view:&WorldView,id:&str,(offset,axes):crate::character_contact
     let mut cones = None;
     let line = view.class_name(id)==Some("LineForce");
     let centered = line && field(view,id,"ApplyAtCenterOfMass")==Some(json!(true));
-    let (distance,force) = if line {
+    let (distance,force) = if view.class_name(id)==Some("PlaneConstraint") {
+        let basis = if reversed {other_axes} else {axes};
+        let normal = [basis[0],basis[3],basis[6]];
+        (Some(DistanceDrive::Plane {normal,reversed}),f64::INFINITY)
+    } else if line {
         let magnitude = match field(view,id,"Magnitude") {
             Some(v) => v.as_f64()?,
             None => received::constructor_known(view,id).then_some(1000.)?,
@@ -890,7 +894,7 @@ impl Scene {
                     listeners.insert(shared_node_id(view, p));
                 }
             }
-            if matches!(n.class_name(),"SpringConstraint"|"RopeConstraint"|"RodConstraint"|"LineForce") {
+            if matches!(n.class_name(),"SpringConstraint"|"RopeConstraint"|"RodConstraint"|"LineForce"|"PlaneConstraint") {
                 let Some(root) = node_workspace(view,&n) else { return };
                 for key in ["Attachment0","Attachment1"] {
                     let Some(reference) = n.property(key) else { continue };
@@ -1094,7 +1098,7 @@ impl Scene {
             .flat_map(|(first,drives)| drives.iter().map(move |drive| (first,drive)));
         for (first,drive) in candidates {
             let class = view.class_name(drive);
-            if matches!(class,Some("SpringConstraint"|"RopeConstraint"|"RodConstraint"|"LineForce")) {
+            if matches!(class,Some("SpringConstraint"|"RopeConstraint"|"RodConstraint"|"LineForce"|"PlaneConstraint")) {
                 let Some((a,b)) = distance_ends(view,drive) else { continue };
                 if first.as_ref()!=a.0 || !active(&b.0) { continue; }
                 let Some(mut d) = distance_drive(view,drive,a.1,b.1,false) else { continue };
@@ -1183,7 +1187,7 @@ impl Scene {
         for force in forces {
             if coupled.iter().any(|r| r.drive.as_ref().is_some_and(|d| d.id == *force)) { continue; }
             match view.class_name(force) {
-                Some(class @ ("SpringConstraint"|"RopeConstraint"|"RodConstraint"|"LineForce")) => {
+                Some(class @ ("SpringConstraint"|"RopeConstraint"|"RodConstraint"|"LineForce"|"PlaneConstraint")) => {
                     let Some((mut a,mut b)) = distance_ends(view,force) else { continue };
                     let reversed = a.0!=id;
                     let one_way = class=="LineForce" && field(view,force,"ReactionForceEnabled")!=Some(json!(true));

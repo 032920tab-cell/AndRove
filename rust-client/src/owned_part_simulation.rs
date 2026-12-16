@@ -976,6 +976,85 @@ mod scene_cache_tests {
     use rove_client_core::world::WorldStore;
 
     #[test]
+    fn owned_plane_shares_correction_by_inverse_mass() {
+        let parents = HashMap::from([("Part".into(),"BasePart".into()),
+            ("PlaneConstraint".into(),"Constraint".into())]);
+        for (a,b) in [("a","b"),("b","a")] {
+            let store = created(json!([
+                {"id":"ws","class_name":"Workspace","properties":{"Gravity":0.}},
+                {"id":"1:1","class_name":"Part","parent":"ws","received_creation_complete":true,
+                    "properties":{"Mass":2.,"Size":{"$vector3":[2,2,2]},"NetworkOwnerV3":9,"CanCollide":false}},
+                {"id":"1:2","class_name":"Part","parent":"ws","received_creation_complete":true,
+                    "properties":{"Mass":4.,"Size":{"$vector3":[2,2,2]},"NetworkOwnerV3":9,"CanCollide":false,
+                        "CFrame":{"position":[4,0,0],"rotation_id":2}}},
+                {"id":"a","class_name":"Attachment","parent":"1:1","properties":{
+                    "CFrame":{"position":[0,1,0],"rotation_id":2}}},
+                {"id":"b","class_name":"Attachment","parent":"1:2","properties":{
+                    "CFrame":{"position":[0,1,0],"rotation_id":2}}},
+                {"id":"plane","class_name":"PlaneConstraint","parent":"ws","received_creation_complete":true,
+                    "properties":{"Enabled":true,"Attachment0":{"$ref":a},"Attachment1":{"$ref":b}}}
+            ]));
+            let view = store.view();
+            let mut owner = OwnedPartPoses::default();
+            for (id,x) in [("1:1",0.),("1:2",4.)] {
+                owner.observe(&[json!({"kind":"OwnedPartCFrame","instance_id":id,"received_sequence":6,
+                    "created_sequence":view.read_only_node(id).unwrap().created_sequence(),"received_owner":9,
+                    "cframe":{"$cframe":{"position":[x,0,0],"rotation":[1,0,0,0,1,0,0,0,1]}}})]);
+            }
+            owner.advance(&view,&parents,9,true,0.);
+            let step = owner.advance(&view,&parents,9,true,1./240.);
+            assert_eq!(step.parts.len(),2,"{}",owner.report());
+            for part in &step.parts {
+                assert!((part.position[0]-8./3.).abs()<1e-6,"{part:?}");
+                assert_eq!(part.linear,[0.;3]);
+            }
+        }
+    }
+
+    #[test]
+    fn owned_plane_slides_and_tracks_rotating_anchor() {
+        let parents = HashMap::from([("Part".into(),"BasePart".into()),
+            ("PlaneConstraint".into(),"Constraint".into())]);
+        for reverse in [false,true] {
+            let (a,b) = if reverse {("b","a")} else {("a","b")};
+            let mut store = created(json!([
+                {"id":"ws","class_name":"Workspace","properties":{}},
+                {"id":"bob","class_name":"Part","parent":"ws","properties":{"Mass":2.}},
+                {"id":"base","class_name":"Part","parent":"ws","properties":{"Anchored":true,
+                    "CFrame":{"position":[0,0,0],"rotation_id":2}}},
+                {"id":"a","class_name":"Attachment","parent":"bob","received_creation_complete":true,"properties":{}},
+                {"id":"b","class_name":"Attachment","parent":"base","properties":{
+                    "CFrame":{"position":[0,0,0],"rotation":[0,-1,0,1,0,0,0,0,1]}}},
+                {"id":"plane","class_name":"PlaneConstraint","parent":"ws","received_creation_complete":true,
+                    "properties":{"Enabled":true,"Attachment0":{"$ref":a},"Attachment1":{"$ref":b}}}
+            ]));
+            let scene = Scene::build(&store.view(),&parents);
+            let run = |view:&WorldView,position,linear| {
+                let loads = scene.loads(view,"bob",[2.;3]).unwrap();
+                let start = PartFrame { id:1,position,rotation:rove_client_core::physics::IDENTITY_ROTATION,
+                    linear,angular:[0.;3] };
+                dynamics::step_traced(&start,[2.;3],1./240.,0.,&loads,&[],&mut |_,_,_| {}).unwrap()
+            };
+            let axis = usize::from(reverse);
+            let mut pos = [0.;3];
+            pos[axis] = 3.;
+            let out = run(&store.view(),pos,[2.,3.,0.]);
+            assert!(out.position[axis].abs()<1e-8,"{out:?}");
+            assert!((out.linear[1-axis]-[2.,3.][1-axis]).abs()<1e-8);
+            if reverse {
+                assert!(out.linear[1].abs()<1e-8);
+                store.apply_delta(&json!({"version":1,"delta":true,"sequence":7,"actions":[
+                    {"kind":"set","sequence":7,"id":"base","fields":{"AssemblyAngularVelocity":{"$vector3":[0,0,2]}}}
+                ]})).unwrap();
+                let turned = run(&store.view(),[3.,0.,0.],[0.;3]);
+                assert!((turned.linear[1]-6.).abs()<0.001,"{turned:?}");
+            } else {
+                assert!(out.angular[2]<0. && out.linear[0].abs()<0.001,"{out:?}");
+            }
+        }
+    }
+
+    #[test]
     fn owned_line_force_respects_reaction_caps_and_application_points() {
         let parents = HashMap::from([("Part".into(),"BasePart".into()),
             ("LineForce".into(),"Constraint".into())]);

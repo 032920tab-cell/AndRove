@@ -4,6 +4,7 @@ use super::*;
 
 #[derive(Debug,Clone,Copy)]
 pub(crate) enum DistanceDrive {
+    Plane { normal:[f64;3], reversed:bool },
     Line { magnitude:f64, inverse_cap:Option<f64> },
     Rod { length:f64 },
     Spring { stiffness:f64, damping:f64, rest:f64, limits:Option<(f64,f64)> },
@@ -26,18 +27,41 @@ pub(crate) struct OwnedPosition {
 }
 
 impl OwnedPosition {
-    pub(crate) fn project_cones(&self, a:&mut crate::owned_part_poses::PartFrame, mass:f64,
+    pub(crate) fn has_stops(&self) -> bool {
+        self.cones.is_some() || matches!(self.distance,Some(DistanceDrive::Plane {..}))
+    }
+
+    pub(crate) fn project_stops(&self, a:&mut crate::owned_part_poses::PartFrame, mass:f64,
         inverse:[f64;3], mut other:Option<(&mut crate::owned_part_poses::PartFrame,f64,[f64;3])>, time:f64) {
-        let Some(&(ra,rb,[la,lb])) = self.cones.as_deref() else { return };
+        if !self.has_stops() { return; }
         let mut p = add3(a.position,mul_mat_vec(&a.rotation,self.offset));
-        let (q,br,w,u) = if let Some((b,_,_)) = &other {
-            (add3(b.position,mul_mat_vec(&b.rotation,self.target)),mul_mat(&b.rotation,&rb),b.angular,b.linear)
+        let (q,turn,w,u) = if let Some((b,_,_)) = &other {
+            (add3(b.position,mul_mat_vec(&b.rotation,self.target)),b.rotation,b.angular,b.linear)
         } else if let Some((center,w)) = self.pivot {
             let rate = len3(w);
             let turn = axis_angle_matrix(scale3(w,rate.recip()),rate*time);
             let r = mul_mat_vec(&turn,sub3(self.target,center));
-            (add3(add3(center,scale3(self.support,time)),r),mul_mat(&turn,&rb),w,add3(self.support,cross3(w,r)))
-        } else { (add3(self.target,scale3(self.support,time)),rb,[0.;3],self.support) };
+            (add3(add3(center,scale3(self.support,time)),r),turn,w,add3(self.support,cross3(w,r)))
+        } else { (add3(self.target,scale3(self.support,time)),rove_client_core::physics::IDENTITY_ROTATION,[0.;3],self.support) };
+        if let Some(DistanceDrive::Plane {normal,reversed}) = self.distance {
+            let n = mul_mat_vec(if reversed {&turn} else {&a.rotation},normal);
+            let ib = other.as_ref().map_or(0.,|(_,m,_)|m.recip());
+            let correction = scale3(n,dot3(sub3(q,p),n)/(mass.recip()+ib));
+            let da = scale3(correction,mass.recip());
+            let db = scale3(correction,ib);
+            a.position = add3(a.position,da);
+            if let Some((b,_,_)) = &mut other { b.position = sub3(b.position,db); }
+            // Both bodies exchange the impulse at the sliding attachment,
+            // including the plane's tangential lever arm as its normal turns.
+            let at = if reversed {add3(p,da)} else {sub3(q,db)};
+            let va = add3(a.linear,cross3(a.angular,sub3(at,a.position)));
+            let vb = other.as_ref().map_or_else(||add3(u,cross3(w,sub3(at,q))),
+                |(b,_,_)|add3(b.linear,cross3(b.angular,sub3(at,b.position))));
+            Self::stop_rate(a,mass,inverse,&mut other,at,n,dot3(sub3(vb,va),n));
+            return;
+        }
+        let Some(&(ra,rb,[la,lb])) = self.cones.as_deref() else { return };
+        let br = mul_mat(&turn,&rb);
         if len3(sub3(q,p))<1e-10 { return; }
         // Fixed ends pivot the entire rod. Free ends turn about their socket.
         let orient = |body:&mut crate::owned_part_poses::PartFrame, point, axis, angle| {
@@ -69,21 +93,28 @@ impl OwnedPosition {
                 rod::cone_rate(sub3(q,p),&mul_mat(&a.rotation,&ra),sub3(vb,va),la)
             };
             if speed<=1e-10 { continue; }
-            let response = |body:&crate::owned_part_poses::PartFrame,m:f64,inv:[f64;3]| {
-                let r = sub3(at,body.position);
-                let t = mul_mat_vec(&transpose_mat(&body.rotation),cross3(r,axis));
-                let spin = mul_mat_vec(&body.rotation,std::array::from_fn(|i|t[i]*inv[i]));
-                (1./m+dot3(axis,cross3(spin,r)),spin)
-            };
-            let (ia,sa) = response(a,mass,inverse);
-            let (ib,sb) = other.as_ref().map_or((0.,[0.;3]),|(b,m,inv)|response(b,*m,*inv));
-            let impulse = speed/(ia+ib);
-            a.linear = add3(a.linear,scale3(axis,impulse/mass));
-            a.angular = add3(a.angular,scale3(sa,impulse));
-            if let Some((b,m,_)) = &mut other {
-                b.linear = sub3(b.linear,scale3(axis,impulse/ *m));
-                b.angular = sub3(b.angular,scale3(sb,impulse));
-            }
+            Self::stop_rate(a,mass,inverse,&mut other,at,axis,speed);
+        }
+    }
+
+    fn stop_rate(a:&mut crate::owned_part_poses::PartFrame, mass:f64, inverse:[f64;3],
+        other:&mut Option<(&mut crate::owned_part_poses::PartFrame,f64,[f64;3])>,
+        at:[f64;3],axis:[f64;3],speed:f64) {
+        if speed==0. { return; }
+        let response = |body:&crate::owned_part_poses::PartFrame,m:f64,inv:[f64;3]| {
+            let r = sub3(at,body.position);
+            let t = mul_mat_vec(&transpose_mat(&body.rotation),cross3(r,axis));
+            let spin = mul_mat_vec(&body.rotation,std::array::from_fn(|i|t[i]*inv[i]));
+            (1./m+dot3(axis,cross3(spin,r)),spin)
+        };
+        let (ia,sa) = response(a,mass,inverse);
+        let (ib,sb) = other.as_ref().map_or((0.,[0.;3]),|(b,m,inv)|response(b,*m,*inv));
+        let impulse = speed/(ia+ib);
+        a.linear = add3(a.linear,scale3(axis,impulse/mass));
+        a.angular = add3(a.angular,scale3(sa,impulse));
+        if let Some((b,m,_)) = other {
+            b.linear = sub3(b.linear,scale3(axis,impulse/ *m));
+            b.angular = sub3(b.angular,scale3(sb,impulse));
         }
     }
 
@@ -93,7 +124,7 @@ impl OwnedPosition {
         let extension = match self.distance {
             Some(DistanceDrive::Spring {rest,limits,..}) => rest.max(limits.map_or(0.,|l| l.0)),
             Some(DistanceDrive::Rope {length,..} | DistanceDrive::Rod {length}) => length,
-            Some(DistanceDrive::Line {..}) | None => 0.,
+            Some(DistanceDrive::Line {..} | DistanceDrive::Plane {..}) | None => 0.,
         };
         (len3(sub3(self.target,p)) + len3(self.offset) + extension).min(self.speed*dt)
             + (len3(self.support)+spin_speed)*dt + len3(self.offset)
@@ -110,6 +141,9 @@ impl OwnedPosition {
         mass: f64, inverse: [f64;3], h: f64, elapsed: f64, old: [f64;3], relax: f64,
         other: Option<(&crate::owned_part_poses::PartFrame,f64,[f64;3])>, reference_axes: bool)
         -> Result<([f64;3],[f64;3],[f64;3]), &'static str> {
+        if matches!(self.distance,Some(DistanceDrive::Plane {..})) {
+            return Ok(([0.;3],[0.;3],[0.;3]));
+        }
         let rot = &pose.rotation;
         let arm = mul_mat_vec(rot,self.offset);
         let point = add3(pose.position,arm);
@@ -165,6 +199,7 @@ impl OwnedPosition {
             if !(inverse>0.) { return Err("distance_response_invalid"); }
             let impulse = match distance {
                 DistanceDrive::Line {..} => unreachable!("handled as a force"),
+                DistanceDrive::Plane {..} => unreachable!("projected after integration"),
                 DistanceDrive::Rod {length:target} => (rate-radial(target))/inverse,
                 DistanceDrive::Spring {stiffness,damping,rest,limits} => {
                     let drag = damping + stiffness*h;
