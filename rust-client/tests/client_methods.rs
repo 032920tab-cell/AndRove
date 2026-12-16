@@ -2082,6 +2082,50 @@ fn free_store_lists_validate_prices_types_and_resolve_asset_ids() {
 }
 
 #[test]
+fn insert_archive_pages_keep_source_scope_and_retry_missing_tails() {
+    let mut vm=Runtime::new(snapshot(),32).unwrap();
+    vm.set_client_data_provider(Some(Box::new(LocalCatalog(json!({
+        "baseSets":{"data":[{"AssetSetId":1}],"nextPageCursor":"next"},
+        "baseSetPages":{"next":{"data":[{"CategoryId":2}]}},
+        "userSets":{"4":{"UserId":4,"data":[{"CategoryId":3}],"nextPageCursor":"next"},
+                    "5":{"data":[],"nextPageCursor":"next"}},
+        "userSetPages":{"4":{"next":{"userId":4,"data":[{"AssetSetId":4}]}},
+                        "5":{"next":{"UserId":5,"userId":4,"data":[{"CategoryId":5}]}}},
+        "userCategories":{"6":{"data":[],"nextPageCursor":"next"}},
+        "userCategoryPages":{"6":{"next":{"data":[{"CategoryId":6}]}}},
+        "assetCollections":{"3":{"CategoryId":3,"data":[7],"nextPageCursor":"next"},
+                            "4":{"data":[7],"nextPageCursor":"next"},
+                            "5":{"data":[],"nextPageCursor":"a"},
+                            "6":{"data":[],"nextPageCursor":"next"}},
+        "assetCollectionPages":{"3":{"next":{"categoryId":3,"data":[{"AssetId":8,"Name":"Oak"},7]}},
+                                "4":{"next":{"CategoryId":3,"data":[7]}},
+                                "5":{"a":{"data":[],"nextPageCursor":"b"},"b":{"data":[],"nextPageCursor":"a"}}},
+        "productInfo":{"Asset":{"7":{"AssetId":7,"Name":"Pine"}}}
+    }))))).unwrap();
+    run_to_completion(&mut vm,r#"
+        local s=game:GetService("InsertService")
+        assert(s:GetBaseCategories()[2].CategoryId=="2")
+        assert(s:GetUserCategories(4)[2].AssetSetId=="4")
+        assert(s:GetUserCategories(6)[1].CategoryId=="6")
+        assert(not pcall(s.GetUserSets,s,5))
+        local rows=s:GetCollection(3)
+        assert(#rows==3 and rows[1].Name=="Pine" and rows[2].Name=="Oak" and rows[3].AssetId==7)
+        for id=4,6 do assert(not pcall(s.GetCollection,s,id),tostring(id)) end
+    "#);
+    vm.patch_client_data(json!({
+        "assetCollectionPages":{"6":{"next":{"data":[7]}}},
+        "baseCategories":{"data":[],"nextPageCursor":"next"},
+        "baseCategoryPages":{"next":{"data":[{"CategoryId":17}],"nextPageCursor":""}}
+    })).unwrap();
+    run_to_completion(&mut vm,r#"
+        assert(game.InsertService:GetCollection(6)[1].Name=="Pine")
+        local categories=game.InsertService:GetBaseCategories()
+        assert(#categories==1 and categories[1].CategoryId=="17")
+        assert(game.InsertService:GetBaseSets()[2].CategoryId=="2")
+    "#);
+}
+
+#[test]
 fn insert_service_reads_archived_sets_without_granting_asset_access() {
     let mut vm=Runtime::new(snapshot(),32).unwrap();
     vm.set_client_data_provider(Some(Box::new(LocalCatalog(json!({

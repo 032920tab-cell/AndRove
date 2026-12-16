@@ -278,6 +278,10 @@ pub trait Provider: 'static {
     /// rows. Categories default to sets if absent. `assetCollections`
     /// takes a category ID and returns ordered asset rows or numeric IDs
     /// referencing productInfo.Asset. These lists grant no asset access.
+    /// Lists may also use {data, nextPageCursor?}. Supply baseSetPages
+    /// and baseCategoryPages by cursor; userSetPages, userCategoryPages
+    /// and assetCollectionPages by original ID and cursor. Optional UserId
+    /// or CategoryId must match the requested user or collection.
     /// `packages` takes a decimal package ID and returns an ordered array
     /// of asset IDs or asset rows, optionally under AssetIds, Items or data.
     /// For chunked lists supply nextPageCursor and key `packagePages` by
@@ -445,6 +449,11 @@ pub(super) fn lookup(
         | "userSets"
         | "userCategories"
         | "assetCollections"
+        | "baseSetPages"
+        | "baseCategoryPages"
+        | "userSetPages"
+        | "userCategoryPages"
+        | "assetCollectionPages"
         | "assetVersions"
         | "assetVersionHistory"
         | "latestVersionUri"

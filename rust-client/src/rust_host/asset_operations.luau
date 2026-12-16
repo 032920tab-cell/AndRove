@@ -57,17 +57,63 @@ local function userId(user)
 end
 
 -- The old sets service no longer exists. Only use archived public rows.
+local pageTopics={
+    baseSets="baseSetPages",baseCategories="baseCategoryPages",
+    userSets="userSetPages",userCategories="userCategoryPages",
+    assetCollections="assetCollectionPages",
+}
 local function archive(topic,key,fallback)
     pause()
-    local rows=read(topic,key)
-    if rows==nil and fallback then rows=read(fallback,key) end
-    if rows==nil then return {} end
-    assert(type(rows)=="table" and #rows<=10000,"Invalid archived list")
-    return rows
+    local chunk=read(topic,key)
+    if chunk==nil and fallback then
+        topic=fallback
+        chunk=read(topic,key)
+    end
+    if chunk==nil then chunk={} end
+    local pages=pageTopics[topic]
+    local seen={}
+    local chunks=0
+    local rows,index,total,cursor=nil,0,0,nil
+    -- Only retain the current chunk while projecting the public fields.
+    return function()
+        while not rows or index==#rows do
+            if rows then
+                if not cursor then return nil end
+                chunk=if key then read(pages,key,cursor) else read(pages,cursor)
+            end
+            assert(type(chunk)=="table","Missing archived list")
+            chunks+=1
+            if key then
+                local collection=topic=="assetCollections"
+                local a=if collection then chunk.CategoryId else chunk.UserId
+                local b=if collection then chunk.categoryId else chunk.userId
+                assert((a==nil or a==key) and (b==nil or b==key),"Mismatched archive owner")
+            end
+            rows=if chunk.data==nil then chunk else chunk.data
+            assert(type(rows)=="table" and total+#rows<=10000,"Invalid archived list")
+            local n=0
+            for k in rows do
+                assert(type(k)=="number" and k>=1 and k%1==0 and k<=#rows,"Invalid archived row index")
+                n+=1
+            end
+            assert(n==#rows,"Incomplete archived list")
+            index=0
+            cursor=chunk.nextPageCursor
+            if cursor=="" then cursor=nil end
+            if cursor~=nil then
+                assert(type(cursor)=="string" and #cursor<=512 and not seen[cursor],"Invalid archive cursor")
+                seen[cursor]=true
+                assert(chunks<1024,"Too many archive chunks")
+            end
+        end
+        index+=1
+        total+=1
+        return total,rows[index]
+    end
 end
 local function sets(topic,key,fallback)
     local out={}
-    for i,row in ipairs(archive(topic,key,fallback)) do
+    for i,row in archive(topic,key,fallback) do
         assert(type(row)=="table","Invalid set record")
         local item={}
         for _,field in {"Name","Description","ImageAssetId","CreatorName","AssetSetId","CategoryId","SetType"} do
@@ -88,7 +134,7 @@ function M.GetUserSets(_,user) return sets("userSets",userId(user)) end
 function M.GetUserCategories(_,user) return sets("userCategories",userId(user),"userSets") end
 function M.GetCollection(_,category)
     local out={}
-    for _,source in ipairs(archive("assetCollections",id(category))) do
+    for _,source in archive("assetCollections",id(category)) do
         local ref=type(source)=="number"
         local n=if ref then id(source) else id(source.AssetId or source.assetId or source.Id or source.id)
         local row=if ref then read("productInfo","Asset",n) else source
