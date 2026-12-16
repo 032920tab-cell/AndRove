@@ -5573,7 +5573,7 @@ fn solve_dynamic_collisions(
                 obstruction = compound::BodyHit::blocked_push(&row.simultaneous, &impulses,
                     &mut assemblies[r], limits.map(|(c,f)| (ctx,c,f)), substep_contacts, blocks.substep);
                 row.simultaneous.pop();
-                for (&(rank2, second), &impulse) in row.simultaneous.iter().zip(&impulses) {
+                for (&(rank2, second), &(impulse, _)) in row.simultaneous.iter().zip(&impulses) {
                     let d2 = order[rank2];
                     let [rider, b] = assemblies.get_disjoint_mut([r,d2]).unwrap();
                     second.resolve(rider, b, r, substep_contacts, limits.map(|(c,f)| (ctx,c,f)),
@@ -5591,10 +5591,10 @@ fn solve_dynamic_collisions(
             }
             let [rider, object] = assemblies.get_disjoint_mut([r,d]).unwrap();
             hit.resolve(rider, object, r, substep_contacts, limits.map(|(c,f)| (ctx,c,f)),
-                blocks.summaries.as_deref_mut(), blocks.substep, coupled.then(|| (*impulses.last().unwrap(), &obstruction)));
+                blocks.summaries.as_deref_mut(), blocks.substep, coupled.then(|| (impulses.last().unwrap().0, &obstruction)));
             rider.pos = add3(rider.pos, dp);
             rider.lin_vel = add3(rider.lin_vel, dv);
-            if coupled { obstruction.apply(rider, None); }
+            if coupled { obstruction.apply(rider); }
             rider.step_start = saved;
             // Express the outgoing segment in whole-step coordinates so
             // summaries and rotating casts keep their original time base.

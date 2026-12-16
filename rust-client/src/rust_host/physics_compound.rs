@@ -67,33 +67,16 @@ pub(super) struct BodyHit {
 #[derive(Clone, Copy, Default)]
 pub(super) struct PushBlock {
     offset: [f64; 3],
-    planes: [[f64; 3]; 2],
-    wedged: bool,
+    lost_velocity: [f64; 3],
 }
 
 impl PushBlock {
     // A panel still pressing into the walker adds inertia along its own
     // normal. Project in that mass metric so the pair keeps its momentum
     // tangent to the fixed face, even for a glancing impact.
-    fn correction(v: [f64; 3], n: [f64; 3], drive: Option<([f64; 3], f64)>) -> [f64; 3] {
-        let mut response = n;
-        if let Some((axis, share)) = drive {
-            response = sub3(n, scale3(axis, share * dot3(axis, n).min(0.)));
-        }
-        scale3(response, dot3(n, v).min(0.) / dot3(n, response).max(1e-12))
-    }
-
-    pub(super) fn apply(&self, rider: &mut SimulatedAssembly, drive: Option<([f64; 3], f64)>) {
+    pub(super) fn apply(&self, rider: &mut SimulatedAssembly) {
         rider.pos = sub3(rider.pos, self.offset);
-        if self.wedged {
-            rider.lin_vel[0] = 0.;
-            rider.lin_vel[2] = 0.;
-            return;
-        }
-        for n in self.planes {
-            if n == [0.; 3] { break; }
-            rider.lin_vel = sub3(rider.lin_vel, Self::correction(rider.lin_vel, n, drive));
-        }
+        rider.lin_vel = sub3(rider.lin_vel, self.lost_velocity);
     }
 }
 
@@ -103,7 +86,7 @@ impl BodyHit {
     // components, regardless of the number of simultaneous contacts.
     pub(super) fn coupled_side_impulses(
         hits: &[(usize, Self)], order: &[usize], bodies: &mut [SimulatedAssembly],
-        r: usize, ctx: &world::WorldRef, impulses: &mut Vec<f64>,
+        r: usize, ctx: &world::WorldRef, impulses: &mut Vec<(f64, f64)>,
     ) -> bool {
         impulses.clear();
         let mass = bodies[r].mass;
@@ -122,7 +105,7 @@ impl BodyHit {
             let torque = cross3(arm, hit.normal);
             if dot3(torque, torque) > 1e-16 { body.ensure_inertia(ctx); }
             let weight = 1. / (1. / body.mass + dot3(torque, body.spin(torque)).max(0.));
-            impulses.push(weight);
+            impulses.push((0., weight));
             let [nx, _, nz] = hit.normal;
             xx += weight * nx * nx;
             zz += weight * nz * nz;
@@ -138,7 +121,7 @@ impl BodyHit {
             if det <= 0. { return false; }
             let delta = [(x * zz - z * xz) / det, 0., (z * xx - x * xz) / det];
             let mut changed = false;
-            for (&(rank, hit), weight) in hits.iter().zip(impulses.iter_mut()) {
+            for (&(rank, hit), (_, weight)) in hits.iter().zip(impulses.iter_mut()) {
                 let relative = sub3(bodies[order[rank]].lin_vel, bodies[r].lin_vel);
                 let closing = dot3(relative, hit.normal);
                 let residual = closing - dot3(delta, hit.normal);
@@ -155,9 +138,9 @@ impl BodyHit {
                 }
             }
             if changed { continue; }
-            for (&(rank, hit), j) in hits.iter().zip(impulses.iter_mut()) {
+            for (&(rank, hit), (j, weight)) in hits.iter().zip(impulses.iter_mut()) {
                 let relative = sub3(bodies[order[rank]].lin_vel, bodies[r].lin_vel);
-                *j = j.max(0.) * dot3(sub3(relative, delta), hit.normal).max(0.);
+                *j = weight.max(0.) * dot3(sub3(relative, delta), hit.normal).max(0.);
                 if !j.is_finite() { return false; }
             }
             return true;
@@ -168,25 +151,33 @@ impl BodyHit {
     // Opposing pushes may cancel before the walker reaches a wall. Cast
     // along the net displacement, then slide the remainder along each face.
     pub(super) fn blocked_push(
-        hits: &[(usize, Self)], impulses: &[f64], rider: &mut SimulatedAssembly,
+        hits: &[(usize, Self)], impulses: &[(f64, f64)], rider: &mut SimulatedAssembly,
         limits: Option<(&world::WorldRef, Colliders<'_>, &CollisionFilter)>,
         contacts: &mut BTreeSet<(String, String)>, substep: f64,
     ) -> PushBlock {
         let Some(limits) = limits else { return PushBlock::default() };
-        let push = hits.iter().zip(impulses).fold([0.; 3], |sum, ((_, hit), j)| {
-            add3(sum, scale3(hit.normal, j * substep * (1. - hit.time) / rider.mass))
-        });
-        Self::slide_push(rider, limits, contacts, push, None)
+        let mut push = [0.; 3];
+        let mut velocity = rider.lin_vel;
+        for ((_, hit), &(j, _)) in hits.iter().zip(impulses) {
+            let dv = scale3(hit.normal, j / rider.mass);
+            velocity = add3(velocity, dv);
+            push = add3(push, scale3(dv, substep * (1. - hit.time)));
+        }
+        Self::slide_push(rider, limits, contacts, push, velocity,
+            hits.iter().zip(impulses).filter_map(|((_, hit), &(j, weight))|
+                (j > 0.).then_some((hit.normal, weight))))
     }
 
     fn slide_push(
         rider: &mut SimulatedAssembly, (ctx, cols, filter): (&world::WorldRef, Colliders<'_>, &CollisionFilter),
-        contacts: &mut BTreeSet<(String, String)>, push: [f64; 3], drive: Option<([f64; 3], f64)>,
+        contacts: &mut BTreeSet<(String, String)>, push: [f64; 3], velocity: [f64; 3],
+        drives: impl Iterator<Item=([f64; 3], f64)> + Clone,
     ) -> PushBlock {
         let mut blocked = PushBlock::default();
         let origin = rider.pos;
         let mut remaining = push;
-        for index in 0..=blocked.planes.len() {
+        let mut first = [0.; 3];
+        for index in 0..=2 {
             let distance = dot3(remaining, remaining).sqrt();
             if distance <= 1e-7 { break; }
             let dir = scale3(remaining, 1. / distance);
@@ -199,16 +190,34 @@ impl BodyHit {
             let plane = [x / len, 0., z / len];
             rider.pos = add3(rider.pos, scale3(dir, room));
             let rest = scale3(dir, distance - room);
-            let lost = PushBlock::correction(rest, plane, drive);
+            // The wall fixes the normal component. Solve the remaining
+            // tangent component using only panels that press into the rider.
+            let tangent = [-plane[2], 0., plane[0]];
+            let mut response = plane;
+            for _ in 0..16 {
+                let (mut cross, mut mass) = (0., rider.mass);
+                for (axis, weight) in drives.clone() {
+                    if dot3(axis, response) >= 0. { continue; }
+                    let t = dot3(axis, tangent);
+                    cross += weight * t * dot3(axis, plane);
+                    mass += weight * t * t;
+                }
+                let next = sub3(plane, scale3(tangent, cross / mass));
+                if next == response { break; }
+                response = next;
+            }
+            let lost = scale3(response, dot3(rest, plane).min(0.));
             remaining = sub3(rest, lost);
             // Two independent horizontal constraints leave no sliding
             // direction if the second projection re-enters the first.
-            if index == blocked.planes.len() || dot3(remaining, blocked.planes[0]) < -1e-9 {
+            if index == 2 || dot3(remaining, first) < -1e-9 {
                 blocked.offset = add3(blocked.offset, rest);
-                blocked.wedged = true;
+                blocked.lost_velocity = [velocity[0], 0., velocity[2]];
                 break;
             }
-            blocked.planes[index] = plane;
+            if index == 0 { first = plane; }
+            let incoming = sub3(velocity, blocked.lost_velocity);
+            blocked.lost_velocity = add3(blocked.lost_velocity, scale3(response, dot3(incoming, plane).min(0.)));
             blocked.offset = add3(blocked.offset, lost);
         }
         rider.pos = origin;
@@ -280,9 +289,11 @@ impl BodyHit {
             (depth + speed * remaining) / inverse - speed * remaining / effective
         };
         let movement = scale3(response, separation);
-        let drive = (speed < 0.).then_some((normal, 1. / (rider.mass * effective)));
         let single = if coupled.is_none() && normal[1].abs() < 1e-6 && separation > 0. {
-            limits.map(|room| Self::slide_push(rider, room, contacts, movement, drive))
+            let weight = 1. / (1. / object.mass + dot3(torque, spin).max(0.));
+            let drive = (speed < 0.).then_some((normal, weight));
+            let velocity = add3(rider.lin_vel, scale3(response, impulse.max(0.)));
+            limits.map(|room| Self::slide_push(rider, room, contacts, movement, velocity, drive.into_iter()))
         } else { None };
         let obstruction = coupled.map(|(_, block)| block).or(single.as_ref());
         let blocked = obstruction.map_or(0., |b| dot3(normal, b.offset).max(0.));
@@ -308,10 +319,10 @@ impl BodyHit {
                 object.step_extents = world_extents(&object.rot, object.collision_half());
             }
         }
-        if let Some(block) = single { block.apply(rider, drive); }
+        if let Some(block) = single { block.apply(rider); }
         if blocked > 1e-7 {
-            let target = if coupled.is_some() { 0. } else { dot3(normal, rider.lin_vel) };
-            let excess = dot3(normal, object.lin_vel) - target;
+            let excess = coupled.map_or_else(|| dot3(normal, sub3(object.lin_vel, rider.lin_vel)),
+                |(_, block)| dot3(normal, block.lost_velocity));
             object.lin_vel = sub3(object.lin_vel, scale3(normal, excess.max(0.)));
         }
         if rider.grounded && normal[1] < -0.9999 {

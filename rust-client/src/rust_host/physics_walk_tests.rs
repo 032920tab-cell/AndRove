@@ -2048,19 +2048,24 @@ fn swept_character_summaries_use_hit_member_time_and_preimpact_motion() {
 }
 
 #[test]
-fn single_panel_drives_a_walker_along_an_oblique_head_beam() {
-    for angle in [-45, 30, 60] {
+fn single_and_split_panels_drive_a_walker_along_an_oblique_head_beam() {
+    for (angle, count) in [(-45,1), (30,1), (60,1), (-45,2), (30,2), (60,3)] {
         run(&format!(r#"
             workspace.Gravity=0
             root.CFrame=CFrame.new(0,53,0)
             local theta=math.rad({angle})
             local beam=block(0,54.25,0,.2,.25,6)
             beam.CFrame=CFrame.new(.02,54.25,0)*CFrame.Angles(0,theta,0)*CFrame.new(.85,0,0)
-            local panel=block(-3,53,0,.2,1,4)
-            panel.Anchored=false
-            panel.AssemblyLinearVelocity=v(150,0,0)
+            local panels={{}}
+            local m,M=0,root.AssemblyMass
+            for i=1,{count} do
+                local panel=block(-3,53+(i-1)*.375,0,.2,.25,16/{count})
+                panel.Anchored=false
+                panel.AssemblyLinearVelocity=v(150,0,0)
+                m+=panel.AssemblyMass
+                panels[i]=panel
+            end
             h:Move(Vector3.zero,false)
-            local m,M=panel.AssemblyMass,root.AssemblyMass
             local s,c=math.sin(theta),math.cos(theta)
             local speed=150*m/(M+m)
             local remaining=.35/150-.02/speed
@@ -2074,8 +2079,10 @@ fn single_panel_drives_a_walker_along_an_oblique_head_beam() {
             check(root.Position.X,.02+vx*remaining)
             check(root.AssemblyLinearVelocity.X,vx)
             check(root.AssemblyLinearVelocity.Z,vz)
-            check(panel.Position.X,root.Position.X-.85)
-            check(panel.AssemblyLinearVelocity.X,vx)
+            for _,panel in panels do
+                check(panel.Position.X,root.Position.X-.85)
+                check(panel.AssemblyLinearVelocity.X,vx)
+            end
         "#))
     }
 }
@@ -2356,6 +2363,41 @@ fn simultaneous_panels_share_one_walker_response_across_contact_heights() {
             end
         "#);
     }
+}
+
+#[test]
+fn unequal_crossing_panels_preserve_momentum_along_a_diagonal_stop() {
+    run(r#"
+        workspace.Gravity=0
+        root.CFrame=CFrame.new(0,53,0)
+        local beam=block(0,54.25,0,.2,.25,6)
+        beam.CFrame=CFrame.new(.02,54.25,.02)*CFrame.Angles(0,-math.pi/4,0)*CFrame.new(.85,0,0)
+        local a=block(-3,52.75,0,.2,.25,16)
+        local b=block(0,53.25,-3,8,.25,.2)
+        a.Anchored=false
+        b.Anchored=false
+        a.AssemblyLinearVelocity=v(150,0,0)
+        b.AssemblyLinearVelocity=v(0,0,150)
+        h:Move(Vector3.zero,false)
+        local m,x,z=root.AssemblyMass,a.AssemblyMass,b.AssemblyMass
+        local vx,vz=150*x/(m+x),150*z/(m+z)
+        local time=.04/(vx+vz)
+        local slide=150*(x-z)/(2*m+x+z)
+        local px=vx*time+slide*(.35/150-time)
+        local pz=.04-px
+        steps(1)
+        local function check(value,target)
+            assert(math.abs(value-target)<.001,tostring(value).." expected "..target)
+        end
+        check(root.Position.X,px)
+        check(root.Position.Z,pz)
+        check(root.AssemblyLinearVelocity.X,slide)
+        check(root.AssemblyLinearVelocity.Z,-slide)
+        check(a.Position.X,px-.85)
+        check(b.Position.Z,pz-.85)
+        check(a.AssemblyLinearVelocity.X,slide)
+        check(b.AssemblyLinearVelocity.Z,-slide)
+    "#)
 }
 
 #[test]
