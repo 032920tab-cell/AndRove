@@ -2430,31 +2430,30 @@ impl NodeMap {
         }
         let index = self.child_index.borrow();
         let parents = &index.as_ref()?.parents;
-        // Queue entries: (child position, parent position), ROOT for `root`.
-        const ROOT: u32 = u32::MAX;
         let Some(positions) = parents.get(root) else {
             return Some(Vec::new());
         };
-        let mut queue: Vec<(u32, u32)> = positions.iter()
-            .map(|&position| (position, ROOT)).collect();
+        // Borrow sibling lists from the index instead of copying one queue
+        // entry per child. A bounded walk may stop midway through a list;
+        // skipped children don't consume its budget.
+        let mut queue = std::collections::VecDeque::new();
+        let mut siblings = (root, positions.iter());
         // A cycle guard only (the index is a tree); the fast hasher and a
         // presized set were a third of GetDescendants with SipHash growth.
         let mut seen = std::collections::HashSet::<&str, foldhash::fast::RandomState>::with_capacity_and_hasher(
-            queue.len() * 4 + 16,
+            (positions.len() * 4 + 16).min(limit.saturating_add(2)),
             Default::default(),
         );
         seen.insert(root);
         let mut result = Vec::new();
-        let mut cursor = 0;
-        while cursor < queue.len() {
-            let (position, parent_position) = queue[cursor];
-            cursor += 1;
-            let id = order.get(position as usize)?.as_ref();
-            let parent = if parent_position == ROOT {
-                root
-            } else {
-                order.get(parent_position as usize)?.as_ref()
+        loop {
+            let Some(&position) = siblings.1.next() else {
+                let Some(next) = queue.pop_front() else { break };
+                siblings = next;
+                continue;
             };
+            let id = order.get(position as usize)?.as_ref();
+            let parent = siblings.0;
             let entry = self.records.find(self.hashes.hash_one(id), |entry| entry.id() == id);
             if !entry.is_some_and(|entry| entry.is_child(parent)) {
                 drop(index);
@@ -2469,7 +2468,7 @@ impl NodeMap {
                 break;
             }
             if let Some(positions) = parents.get(id) {
-                queue.extend(positions.iter().map(|&child| (child, position)));
+                queue.push_back((id, positions.iter()));
             }
         }
         Some(result)
@@ -3348,6 +3347,47 @@ mod tests {
     }
 
     /// `indexed_descendants` must equal the whole-world grouping it replaces.
+    #[test]
+    fn wide_subtrees_keep_breadth_first_order_after_skipping_a_prefix() {
+        let mut nodes = NodeMap::default();
+        let mut order = vec!["nested".to_owned()];
+        nodes.insert("nested".into(), node("nested", "root"));
+        for i in 0..2048 {
+            let id = format!("child{i}");
+            nodes.insert(id.clone(), node(&id, "nested"));
+            order.push(id);
+        }
+        for (id, parent) in [("tail", "root"), ("leaf", "tail")] {
+            nodes.insert(id.into(), node(id, parent));
+            order.push(id.into());
+        }
+        let skip = |id: &str| id.starts_with("child") && id != "child2047";
+        assert_eq!(nodes.indexed_descendants("root", &order, skip, 2).unwrap(),
+            ["nested", "tail", "child2047"]);
+        assert_eq!(nodes.indexed_descendants("root", &order, skip, usize::MAX).unwrap(),
+            ["nested", "tail", "child2047", "leaf"]);
+        assert_eq!(nodes.indexed_descendants("nested", &order, |_| false, 0).unwrap(), ["child0"]);
+    }
+
+    #[test]
+    #[ignore = "manual bounded hierarchy traversal benchmark"]
+    fn measure_wide_subtree_limit() {
+        let mut nodes = NodeMap::default();
+        let mut order = Vec::new();
+        for i in 0..16384 {
+            let id = format!("child{i}");
+            nodes.insert(id.clone(), node(&id, "root"));
+            order.push(id);
+        }
+        let query = || nodes.indexed_descendants("root", &order, |_| false, 256).unwrap();
+        assert_eq!(query().len(), 257);
+        for _ in 0..3 {
+            let start = std::time::Instant::now();
+            for _ in 0..200 { assert_eq!(query().len(), 257); }
+            eprintln!("wide query: {:?}", start.elapsed()/200);
+        }
+    }
+
     #[test]
     fn indexed_descendants_match_the_grouping_traversal() {
         fn reference(nodes: &NodeMap, root: &str, order: &[String], skip: &dyn Fn(&str) -> bool, limit: usize) -> Vec<String> {
