@@ -995,8 +995,7 @@ impl OwnedTwist {
     fn line(&mut self, loads:&crate::owned_part_dynamics::Loads, index:usize, n:[f64;3],
         length:f64, budget:f64, drag:f64, moment:f64) {
         if drag >= budget*(1.-1e-12) { return; }
-        // Mean absolute distance from the midpoint under uniform line pressure.
-        let cap = length*0.25*((budget-drag)*(budget+drag)).sqrt()/moment;
+        let cap = round::line_twist_limit(length,budget,drag)/moment;
         self.accumulate(loads,index,n,cap);
     }
 

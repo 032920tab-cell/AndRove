@@ -1375,7 +1375,7 @@ fn resolve_batch(
                 hit.left.push(a, diff);
                 hit.right.push(b, scale3(diff, -1.));
                 hit.drag = drag;
-                if !hit.distributed && hit.face.area > 0. {
+                if !hit.distributed && !point_contact(hit.face) {
                     let (twist, residual) = transfer_twist(
                         a, b, hit.face, cap, magnitude, hit.twist, false, false,
                     );
@@ -2625,6 +2625,17 @@ pub(super) fn twist_limit(area: f64, budget: f64, drag: f64) -> f64 {
     (2. / 3.) * (area / std::f64::consts::PI * (budget - drag) * (budget + drag)).sqrt()
 }
 
+// A uniformly loaded line has mean lever length/4 about its midpoint.
+pub(super) fn line_twist_limit(length:f64, budget:f64, drag:f64) -> f64 {
+    if length <= 1e-7 || drag >= budget { return 0.; }
+    length*0.25*((budget-drag)*(budget+drag)).sqrt()
+}
+
+fn contact_twist_limit(face:summaries::Face, budget:f64, drag:f64) -> f64 {
+    if face.area > 0. { twist_limit(face.area,budget,drag) }
+    else { line_twist_limit(face.length,budget,drag) }
+}
+
 // Project the total torque impulse, not just this iteration's increment.
 // A neighboring contact can take back load or consume more of it in drag.
 fn transfer_twist(
@@ -2640,7 +2651,7 @@ fn transfer_twist(
     let wb = if support_b { [0.; 3] } else { b.spin(n) };
     let inverse = dot3(n, add3(wa, wb));
     if inverse <= 0. { return (previous, 0.); }
-    let cap = twist_limit(face.area, budget, drag);
+    let cap = contact_twist_limit(face, budget, drag);
     let next = (previous + rate / inverse).clamp(-cap, cap);
     let delta = next - previous;
     a.ang_vel = add3(a.ang_vel, scale3(wa, delta));
@@ -2830,7 +2841,34 @@ pub(super) fn fixed_impulse(
         && (body.shape == 2 || colliders.get(first.1).shape & 7 == 2
             || body.members.iter().any(|m| m.can_collide && m.shape == 2)
             || ties.iter().any(|&(_, i, _)| colliders.get(i).shape & 7 == 2));
-    if (shared_points || cylinder)
+    // A continuous cylinder contact split at tile boundaries has no
+    // additional pressure points at the seams. Keep the rim solver for
+    // gaps, overhangs, tipping, independent rollers and mixed materials.
+    let uniform_line = if body.shape==2 && !body.compound() && !ties.is_empty()
+        && first.2.length>1e-7 && first.2.area==0. {
+        let axis = col0(&body.rot);
+        let n = first.2.normal;
+        let center = body.center();
+        let mut spans = Vec::with_capacity(ties.len()+1);
+        let aligned = std::iter::once(&first).chain(ties).all(|&(_,_,face)| {
+            let r = sub3(face.point,center);
+            let x = dot3(r,axis);
+            spans.push((x-face.length*0.5,x+face.length*0.5));
+            face.length>1e-7 && face.area==0. && dot3(face.normal,n)>1.-1e-8
+                && len3(cross3(sub3(r,scale3(axis,x)),n))<1e-6
+                && dot3(sub3(face.point,first.2.point),n).abs()<1e-6
+        });
+        spans.sort_unstable_by(|a,b|a.0.total_cmp(&b.0));
+        let motion = summaries::Motion::fixed(ctx,colliders.get(first.1));
+        aligned && dot3(axis,n).abs()<1e-7
+            && dot3(cross3(axis,n),body.ang_vel).abs()<1e-8
+            && dot3(cross3(axis,n),motion.angular).abs()<1e-8
+            && (spans[0].0+spans.last().unwrap().1).abs()<1e-6
+            && spans.windows(2).all(|s|(s[0].1-s[1].0).abs()<1e-6)
+            && uniform_support(ctx,colliders,surfaces,first.0,first.1,first.2.point,
+                ties.iter().map(|(member,index,face)|(*member,*index,face.length)))
+    } else { false };
+    if (shared_points || cylinder) && !uniform_line
         && !body.horizontal_drive && body.local_mesh.is_none() && body.humanoid_id.is_none()
     {
         if let Some(e) = support_patch_impulse(ctx, body, colliders, surfaces, first, ties) {
@@ -2865,7 +2903,7 @@ pub(super) fn fixed_impulse(
     // keeps a balanced object from tipping on a seam between identical tiles.
     let mut extra = Vec::new();
     let mut primary = None;
-    let uniform = !ties.is_empty() && first.2.area > 0. && uniform_support(
+    let uniform = uniform_line || !ties.is_empty() && first.2.area > 0. && uniform_support(
         ctx, colliders, surfaces, first.0, first.1, combined.point,
         ties.iter().map(|(member, index, face)| (*member, *index, face.area)),
     );
@@ -2894,7 +2932,7 @@ pub(super) fn fixed_impulse(
         restitution += share * e;
         impulse += load;
         if mu > 0. && load > 0. && !body.horizontal_drive {
-            let row = (face.point, surface, mu * load, share, face.area, motion.angular);
+            let row = (face, surface, mu * load, share, motion.angular);
             if primary.is_none() {
                 primary = Some(row);
             } else {
@@ -2916,9 +2954,10 @@ pub(super) fn fixed_impulse(
     // would let whichever belt was visited last dominate the result.
     let mut linear = [0.; 3];
     let mut angular = [0.; 3];
-    for (point, surface, budget, share, area, spin) in primary.into_iter().chain(extra) {
+    for (face, surface, budget, share, spin) in primary.into_iter().chain(extra) {
+        let area = face.area;
         let local = ContactArm {
-            arm: sub3(point, body.center()),
+            arm: sub3(face.point, body.center()),
             inverse: arm.inverse,
         };
         let slip = sub3(local.velocity(body), surface);
@@ -2971,10 +3010,10 @@ pub(super) fn fixed_impulse(
             }
         }
         let rate = dot3(sub3(spin, body.ang_vel), n);
-        if area > 0. && rate.abs() > 1e-8 && drag < budget {
+        if !point_contact(face) && rate.abs() > 1e-8 && drag < budget {
             let inverse = dot3(n, body.spin(n));
             if inverse > 0. {
-                let cap = twist_limit(area, budget, drag);
+                let cap = contact_twist_limit(face, budget, drag);
                 angular = add3(angular, scale3(n, (share * rate / inverse).clamp(-cap, cap)));
             }
         }
@@ -3354,7 +3393,7 @@ pub(super) fn resolve_material(
         left.push(a, scale3(dir, -drag));
         right.push(b, scale3(dir, drag));
     }
-    if face.area > 0. {
+    if !point_contact(face) {
         transfer_twist(a, b, face, friction * impulse, drag, 0., support_a, support_b);
     }
 }

@@ -1981,6 +1981,37 @@ fn offset_box_can_grip_a_smaller_turntable_without_tipping() {
 }
 
 #[test]
+fn rolling_contact_transfers_turntable_yaw_without_lateral_drift() {
+    run(r#"
+        workspace.Gravity=120
+        local props=PhysicalProperties.new(1,.5,0)
+        for _,split in {false,true} do
+            local tiles={}
+            for _,x in (if split then {-10,10} else {0}) do
+                local floor=body(x)
+                floor.Size=v(20,2,40)
+                floor.Position=v(x,48,0)
+                floor.Anchored,floor.CanCollide=true,true
+                floor.CustomPhysicalProperties=props
+                floor.AssemblyAngularVelocity=v(0,20,0)
+                floor.AssemblyLinearVelocity=v(0,0,-20*x)
+                table.insert(tiles,floor)
+            end
+            local drum=body(0)
+            drum.Size=v(4,2,2)
+            drum.Shape=Enum.PartType.Cylinder
+            drum.CustomPhysicalProperties=props
+            drum.CanCollide=true
+            workspace:StepPhysics(1/60,{drum})
+            near(drum.AssemblyLinearVelocity,Vector3.zero,"centered cylinder")
+            near(drum.AssemblyAngularVelocity,v(0,12/19,0),"line friction "..tostring(split))
+            drum:Destroy()
+            for _,tile in tiles do tile:Destroy() end
+        end
+    "#)
+}
+
+#[test]
 fn centered_turntable_grips_flat_faces_and_releases_point_contacts() {
     run(r#"
         workspace.Gravity=120
