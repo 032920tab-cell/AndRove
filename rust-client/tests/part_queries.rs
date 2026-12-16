@@ -416,6 +416,27 @@ fn hollow_mesh_keeps_its_cavity_empty_and_reports_inner_wall() {
 }
 
 #[test]
+fn distant_mesh_retains_source_vertices_for_pose_overrides_and_apply_mesh() {
+    let (v, f) = cube([10., 0., 0.], 1.);
+    run_mesh(
+        mesh_node("mesh", [10., 0., 0.], [2.; 3], v, f),
+        r#"
+        mesh.Size=Vector3.new(4,2,2)
+        mesh.CFrame=CFrame.new(1e20,0,0)*CFrame.Angles(0,0,math.pi/2)
+        local delta=Vector3.new(-20,0,0)
+        local pose=CFrame.new(10,0,0)
+        near(workspace:Shapecast(mesh,delta,nil,pose).Distance,7)
+        near(workspace:Shapecast(mesh,delta,nil,pose,Vector3.new(6,2,2)).Distance,6)
+        local copy=Instance.new("MeshPart",workspace)
+        copy:ApplyMesh(mesh)
+        copy.Size=Vector3.new(6,2,2)
+        copy.CFrame=pose
+        near(workspace:Shapecast(copy,delta).Distance,6)
+    "#,
+    );
+}
+
+#[test]
 fn mesh_source_can_be_swept_scaled_rotated_and_flattened() {
     let (v, f) = cube([10., 0., 0.], 1.);
     run_mesh(

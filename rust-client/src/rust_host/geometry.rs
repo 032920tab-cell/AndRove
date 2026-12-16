@@ -389,57 +389,69 @@ fn decode_mesh_points(vertices: &[Json]) -> mlua::Result<Vec<[f64; 3]>> {
     Ok(points)
 }
 
-fn mesh_world_points(ctx: &WorldRef, id: &str, vertices: &[Json], local_scaled: bool) -> mlua::Result<Vec<[f64; 3]>> {
-    let (change_pose, change_size) = {
-        let w = ctx.borrow();
-        let n = w
-            .nodes
-            .get(id)
-            .ok_or_else(|| err("instance is not in this world"))?;
-        (
-            n.local_overrides.contains_key("CFrame"),
-            n.local_overrides.contains_key("Size"),
-        )
-    };
+// Recover part-space vertices directly from the receipt. Never pass them
+// through the current world position when applying a different pose.
+fn mesh_local_points(
+    ctx: &WorldRef, id: &str, vertices: &[Json], local_scaled: bool,
+    current: &CFrameValue, size: [f64; 3],
+) -> mlua::Result<Vec<[f64; 3]>> {
     let mut points = decode_mesh_points(vertices)?;
-    if !change_pose && !change_size && !local_scaled {
-        return Ok(points);
-    }
-    let before = if local_scaled {
-        CFrameValue::new([0.; 3], IDENTITY_ROT)
-    } else {
-        read_frame(
-            &original_property(ctx, id, "CFrame")
-                .ok_or_else(|| err("decoded geometry source pose is unavailable"))?,
-        )?
-    };
-    let after = read_frame(&world::get_property(ctx, id, "CFrame")?)?;
-    let mut scale = [1.; 3];
-    if local_scaled {
-        scale = point(&world::get_property(ctx, id, "Size")?)?;
-    } else if change_size {
-        let old = point(
-            &original_property(ctx, id, "Size")
-                .ok_or_else(|| err("decoded geometry source Size is unavailable"))?,
-        )?;
-        let new = point(&world::get_property(ctx, id, "Size")?)?;
+    let mut scale = size;
+    if !local_scaled {
+        let w = ctx.borrow();
+        let n = w.nodes.get(id)
+            .ok_or_else(|| err("instance is not in this world"))?;
+        let before = if n.local_overrides.contains_key("CFrame") {
+            read_frame(
+                &original_property(ctx, id, "CFrame")
+                    .ok_or_else(|| err("decoded geometry source pose is unavailable"))?,
+            )?
+        } else {
+            current.clone()
+        };
+        for p in &mut points {
+            *p = mul_t(before.rotation, sub3(*p, before.position));
+        }
+        if !n.local_overrides.contains_key("Size") {
+            return Ok(points);
+        }
+        let old = point(&original_property(ctx, id, "Size")
+            .ok_or_else(|| err("decoded geometry source Size is unavailable"))?)?;
         for i in 0..3 {
             if old[i] <= 0. {
                 return Err(err("decoded geometry source Size is invalid"));
             }
-            scale[i] = new[i] / old[i]
+            scale[i] /= old[i];
         }
     }
     for p in &mut points {
-        let d = [
-            p[0] - before.position[0],
-            p[1] - before.position[1],
-            p[2] - before.position[2],
-        ];
-        let mut local = mul_t(before.rotation, d);
         for i in 0..3 {
-            local[i] *= scale[i]
+            p[i] *= scale[i];
+            if !p[i].is_finite() || p[i].abs() > f32::MAX as f64 {
+                return Err(err("decoded mesh vertex exceeds finite Vector3 range"));
+            }
         }
+    }
+    Ok(points)
+}
+
+fn mesh_world_points(ctx: &WorldRef, id: &str, vertices: &[Json], local_scaled: bool) -> mlua::Result<Vec<[f64; 3]>> {
+    let resized = {
+        let w = ctx.borrow();
+        let n = w.nodes.get(id).ok_or_else(|| err("instance is not in this world"))?;
+        let resized = n.local_overrides.contains_key("Size");
+        if !local_scaled && !resized && !n.local_overrides.contains_key("CFrame") {
+            return decode_mesh_points(vertices);
+        }
+        resized
+    };
+    let after = read_frame(&world::get_property(ctx, id, "CFrame")?)?;
+    let size = if local_scaled || resized {
+        point(&world::get_property(ctx, id, "Size")?)?
+    } else { [1.; 3] };
+    let mut points = mesh_local_points(ctx, id, vertices, local_scaled, &after, size)?;
+    for p in &mut points {
+        let local = *p;
         for i in 0..3 {
             p[i] = after.position[i]
                 + after.rotation[i * 3] * local[0]

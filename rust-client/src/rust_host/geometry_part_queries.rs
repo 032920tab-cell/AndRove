@@ -344,34 +344,15 @@ impl Body {
                 .filter(|v| !v.is_empty() && v.len() <= 65_536)
                 .ok_or_else(|| err("decoded collision mesh vertex count is invalid"))?;
             charge(work, raw.len())?;
-            // Validate normalized meshes in part space. Translating to a
-            // distant current pose and back can collapse distinct vertices
-            // before the requested pose is even applied.
-            let normalized = data["local_scaled"] == true;
-            let points = if normalized {
-                let mut points = decode_mesh_points(raw)?;
-                for point in &mut points {
-                    for i in 0..3 {
-                        point[i] *= original_size[i];
-                        if !point[i].is_finite() || point[i].abs() > f32::MAX as f64 {
-                            return Err(err("decoded mesh vertex exceeds finite Vector3 range"));
-                        }
-                    }
-                }
-                points
-            } else {
-                mesh_world_points(ctx, id, raw, false)?
-            };
+            let points = mesh_local_points(
+                ctx, id, raw, data["local_scaled"] == true, &frame, original_size,
+            )?;
             let mut body = Self::mesh(points, &data, actual_frame.position, work)?;
             let Geometry::Mesh(mesh) = &mut body.geometry else {
                 unreachable!()
             };
             for p in &mut mesh.vertices {
-                let mut local = if normalized {
-                    *p
-                } else {
-                    mul_t(frame.rotation, sub3(*p, frame.position))
-                };
+                let mut local = *p;
                 for i in 0..3 {
                     local[i] *= actual_size[i] / original_size[i];
                 }

@@ -79,14 +79,13 @@ fn local_geometry(ctx: &WorldRef, source: &str, mut data: Json) -> mlua::Result<
     }
     let cf = read_frame(&world::get_property(ctx, source, "CFrame")?)?;
     let size = point(&world::get_property(ctx, source, "Size")?)?;
-    let world_points = mesh_world_points(ctx, source, points, false)?;
-    for (point, p) in data["vertices"]
+    let local_points = mesh_local_points(ctx, source, points, false, &cf, size)?;
+    for (point, local) in data["vertices"]
         .as_array_mut()
         .unwrap()
         .iter_mut()
-        .zip(world_points)
+        .zip(local_points)
     {
-        let local = mul_t(cf.rotation, sub3(p, cf.position));
         *point = json!([local[0] / size[0], local[1] / size[1], local[2] / size[2]]);
     }
     data.as_object_mut().unwrap().remove("material");
