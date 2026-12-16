@@ -4870,6 +4870,32 @@ fn readings_do_not_follow_rebound_attachments_or_reparented_servos() {
 }
 
 #[test]
+fn detached_controls_do_not_recover_loads_after_their_body_steps() {
+    run(r#"
+        local q=body(30)
+        local f=Instance.new("VectorForce",p)
+        f.Attachment0=a
+        f.Force=v(24,0,0)
+        local m=Instance.new("BodyPosition",p)
+        m.MaxForce=v(0,12,0)
+        m.Position=v(0,200,0)
+        for _,mode in {"filtered","reparent","full"} do
+            step()
+            near(f:GetDebugAppliedForce(0),v(24,0,0),"active force")
+            near(m:GetLastForce(),v(0,12,0),"active servo")
+            local parent=if mode=="reparent" then q else nil
+            f.Parent,m.Parent=parent,parent
+            if parent then f.Attachment0=Instance.new("Attachment",q) end
+            if mode=="full" then step() else workspace:StepPhysics(1/60,{p}) end
+            f.Parent,m.Parent=p,p
+            f.Attachment0=a
+            near(f:GetDebugAppliedForce(0),Vector3.zero,mode.." detached force")
+            near(m:GetLastForce(),Vector3.zero,mode.." detached servo")
+        end
+    "#);
+}
+
+#[test]
 fn applied_loads_belong_to_the_world_that_stepped_the_rig() {
     run(r#"
         local outer=Instance.new("WorldModel",workspace)
@@ -4939,6 +4965,7 @@ fn idle_welds_clear_applied_loads_without_erasing_preview_or_arrival_state() {
         assert(f:GetDebugAppliedForce(0).Magnitude>9 and t:GetDebugAppliedTorque(0).Magnitude>0)
         assert(m:GetLastForce().Magnitude>0 and arrived==1)
         previous=pm:lastForce()
+        m.Parent=nil
         local base=Instance.new("Part",workspace)
         base.Anchored=true
         weld=Instance.new("WeldConstraint",workspace)
@@ -4950,6 +4977,7 @@ fn idle_welds_clear_applied_loads_without_erasing_preview_or_arrival_state() {
     lua.load(r#"
         assert(f:GetDebugAppliedForce(0)==Vector3.zero,"pinned force")
         assert(t:GetDebugAppliedTorque(0)==Vector3.zero,"pinned torque")
+        m.Parent=p
         assert(m:lastForce()==Vector3.zero,"pinned servo")
         assert(pf:GetDebugAppliedForce(0).Magnitude>9 and pt:GetDebugAppliedTorque(0).Magnitude>0)
         assert(pm:GetLastForce()==previous)

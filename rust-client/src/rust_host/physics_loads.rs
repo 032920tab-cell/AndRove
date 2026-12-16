@@ -22,7 +22,7 @@ pub(super) struct Reading {
 }
 
 impl Reading {
-    fn matches(&self, ctx: &world::WorldRef, id: &str) -> bool {
+    pub(super) fn matches(&self, ctx: &world::WorldRef, id: &str) -> bool {
         let w = ctx.borrow();
         // Switching modes can change the participating bodies without
         // changing either socket property. A load belongs to the binding

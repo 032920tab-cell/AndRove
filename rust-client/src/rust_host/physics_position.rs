@@ -15,8 +15,8 @@ pub(super) struct Servo {
 }
 
 pub(super) struct Record {
-    root: Arc<str>,
-    part: Arc<str>,
+    pub root: Arc<str>,
+    pub part: Arc<str>,
     pub goal: Option<[f64; 3]>,
     pub force: [f64; 3],
 }
@@ -102,7 +102,6 @@ pub(super) fn publish(
     {
         let mut st = state.borrow_mut();
         let w = ctx.borrow();
-        st.positions.retain(|id, _| w.nodes.is_live(id));
         for body in bodies {
             for mover in &body.movers {
                 let MoverSpec::BodyPosition(s) = mover else {

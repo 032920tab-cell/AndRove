@@ -2290,27 +2290,24 @@ impl WakePins {
         let w = ctx.borrow();
         state.loads.retain(|id, reading| {
             if !w.nodes.is_live(id) { return false; }
-            if !in_world_root(&w, id, &reading.root) { return false; }
             if reading.root.as_ref() != root { return true; }
-            if read_bool(ctx, id, "Enabled") == Some(false) { return false; }
-            let endpoint = |key| {
-                read_ref(ctx, id, key)
-                    .and_then(|att| resolve_attachment_part(ctx, &att))
-                    .filter(|part| in_world_root(&w, part, root))
-            };
-            let Some(first) = endpoint("Attachment0") else { return false };
+            if read_bool(ctx, id, "Enabled") == Some(false) || !reading.matches(ctx, id) {
+                return false;
+            }
+            let first = &reading.first;
             let Some(class) = w.nodes.class_name(id) else { return false };
             if !MECHANICAL_CONSTRAINT_CLASSES.contains(&class) {
-                return self.free(ctx, &first);
+                return self.free(ctx, first);
             }
-            let Some(second) = endpoint("Attachment1") else { return false };
-            first != second && (self.free(ctx, &first)
-                || (receives_reaction(ctx, id, class) && self.free(ctx, &second)))
+            let Some(second) = &reading.second else { return false };
+            first != second && (self.free(ctx, first)
+                || (receives_reaction(ctx, id, class) && self.free(ctx, second)))
         });
         state.positions.retain(|id, record| {
-            if !w.nodes.is_live(id) { return false; }
-            if record.force != [0.; 3] && in_world_root(&w, id, root)
-                && w.nodes.live_parent_str(id).is_none_or(|part| !self.free(ctx, &part))
+            if !w.nodes.is_live(id) || !w.nodes.is_live(&record.part) { return false; }
+            if record.force != [0.; 3] && record.root.as_ref() == root
+                && (w.nodes.live_parent_str(id).as_deref() != Some(record.part.as_ref())
+                    || !in_world_root(&w, id, root) || !self.free(ctx, &record.part))
             {
                 record.force = [0.; 3];
             }
@@ -4183,33 +4180,30 @@ fn run_simulation(
     if !state_rc.borrow().loads.is_empty() || !state_rc.borrow().positions.is_empty() {
         let w = ctx.borrow();
         let mut state = state_rc.borrow_mut();
-        state.loads.retain(|id, _| w.nodes.is_live(id));
-        for (id, class) in &scan.controls {
-            if *class == "BodyPosition" {
-                if let Some(record) = state.positions.get_mut(id.as_ref()) {
-                    if filter_parts.is_none() || w.nodes.live_parent_str(id).is_some_and(|part| support_selected(&part))
-                    {
-                        // The solver republishes selected free servos. Keep
-                        // the arrival latch even if a weld pinned this one.
-                        record.force = [0.; 3];
-                    }
-                }
-                continue;
+        // A detached control is absent from scan.controls. Retire readings
+        // by the world and recipients that actually produced them.
+        state.positions.retain(|id, record| {
+            if !w.nodes.is_live(id) || !w.nodes.is_live(&record.part) { return false; }
+            if record.root.as_ref() == world_root_id && support_selected(&record.part) {
+                // Keep the arrival latch when a weld pins the servo.
+                record.force = [0.; 3];
             }
-            let Some(reading) = state.loads.get_mut(id) else { continue };
-            // Retire the actual recipients of the previous impulse, even
-            // if the sockets have since been rewired. A drive cannot run
-            // without its primary body, unlike a two-sided joint.
-            if support_selected(&reading.first) {
-                state.loads.remove(id);
-            } else if reading.second.as_deref().is_some_and(&mut support_selected) {
-                if MECHANICAL_CONSTRAINT_CLASSES.contains(class) {
-                    state.loads.remove(id);
-                } else {
-                    reading.sample.excluded[1] = true;
+            true
+        });
+        state.loads.retain(|id, reading| {
+            if !w.nodes.is_live(id) { return false; }
+            if reading.root.as_ref() != world_root_id { return true; }
+            if support_selected(&reading.first) { return false; }
+            if reading.second.as_deref().is_some_and(&mut support_selected) {
+                // A drive cannot run without its primary body, unlike
+                // a two-sided mechanical joint.
+                if w.nodes.class_name(id).is_some_and(|class| MECHANICAL_CONSTRAINT_CLASSES.contains(&class)) {
+                    return false;
                 }
+                reading.sample.excluded[1] = true;
             }
-        }
+            true
+        });
     }
     if assemblies.is_empty() {
         if !explicit_call {
