@@ -3533,9 +3533,10 @@ impl LocalPrediction {
         }
         simulator.facing = self.facing;
         let mut walk_remaining = None;
+        let mut walk_goal = None;
         if let Some(target) = self.move_to.as_ref() {
-            let sequence = target.sequence;
             if let Some(goal) = target.resolve(view, class_parents, workspace) {
+                walk_goal = Some((target.sequence, goal));
                 let position = simulator.position();
                 let direction = [
                     goal[0] - position[0],
@@ -3543,13 +3544,8 @@ impl LocalPrediction {
                     goal[2] - position[2],
                 ];
                 let distance = direction[0].hypot(direction[2]);
-                if distance <= 1.0 {
-                    self.move_to = None;
-                    self.intent = MovementIntent {
-                        direction: [0.0; 3],
-                    };
-                    self.completed_move_to = self.completed_move_to.saturating_add(1);
-                    self.move_to_result = Some((sequence, true));
+                if distance <= 1.0 || pose.is_some() {
+                    self.intent = MovementIntent { direction: [0.; 3] };
                 } else {
                     walk_remaining = Some(distance);
                     self.intent = MovementIntent { direction };
@@ -3657,6 +3653,17 @@ impl LocalPrediction {
             None => {}
         }
         self.jumped_off_seat = false;
+        // Resolve arrival against the actual post-step root, not the
+        // previous frame, an interpolated display pose, or a pre-weld pose.
+        if let Some((sequence, goal)) = walk_goal.filter(|_| self.seated_on.is_none()) {
+            let position = simulator.position();
+            if (goal[0] - position[0]).hypot(goal[2] - position[2]) <= 1.0 {
+                self.move_to = None;
+                self.intent = MovementIntent { direction: [0.; 3] };
+                self.completed_move_to = self.completed_move_to.saturating_add(1);
+                self.move_to_result = Some((sequence, true));
+            }
+        }
         frame.pivoted = pivoted;
         self.fixed_steps = self.fixed_steps.saturating_add(frame.fixed_steps as u64);
         self.simulated_seconds += frame.simulated_seconds;
@@ -4316,6 +4323,33 @@ mod tests {
         p.advance(&world.view(), &parents, "1:2", 42, 7, false, &[cancel], 3.).unwrap();
         p.advance(&world.view(), &parents, "1:2", 42, 7, true, &[], 10.).unwrap();
         assert!(p.move_to.is_none() && p.move_to_result.is_none());
+    }
+
+    #[test]
+    fn walk_arrival_on_last_frame_before_timeout_is_not_lost() {
+        let world = received_world(7.);
+        let parents = test_parents();
+        let mut p = LocalPrediction::default();
+        let walk = serde_json::json!({"sequence":1,"kind":"MoveTo","instance_id":"1:5","vector":[2,0,0]});
+        p.advance(&world.view(), &parents, "1:2", 42, 7, true, &[walk], 1.).unwrap();
+        p.advance(&world.view(), &parents, "1:2", 42, 7, false, &[], 8.).unwrap();
+        p.advance(&world.view(), &parents, "1:2", 42, 7, true, &[], 8.85).unwrap();
+        let frame = p.advance(&world.view(), &parents, "1:2", 42, 7, true, &[], 8.95).unwrap().unwrap();
+        assert!((frame.position[0] - 2.).abs() <= 1.);
+        assert_eq!(p.move_to_result, Some((1, true)));
+        assert_eq!(p.feedback().unwrap()["move_input"], serde_json::json!([0., 0., 0.]));
+        p.advance(&world.view(), &parents, "1:2", 42, 7, true, &[], 9.05).unwrap();
+        assert_eq!((p.completed_move_to, p.expired_move_to), (1, 0));
+    }
+
+    #[test]
+    fn seated_walk_does_not_finish_at_the_pre_weld_spawn_pose() {
+        let world = head_primary_world(7, true);
+        let mut p = LocalPrediction::default();
+        let walk = serde_json::json!({"sequence":1,"kind":"MoveTo","instance_id":"1:5","vector":[0,0,0]});
+        let frame = p.advance(&world.view(), &test_parents(), "1:2", 42, 7, true, &[walk], 1.).unwrap().unwrap();
+        assert_eq!(frame.position, [10., 3., 10.]);
+        assert!(p.move_to.is_some() && p.move_to_result.is_none());
     }
 
     #[test]
