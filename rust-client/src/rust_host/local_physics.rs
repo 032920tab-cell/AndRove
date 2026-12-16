@@ -270,6 +270,7 @@ struct LocalPhysicsState {
     sleeping_groups: compound::SleepingGroups,
     sleep_cursor: Option<(u64, u64)>,
     sleep_rules: geometry::GroupRules,
+    sleep_destroy_height: Option<f64>,
     sleep_exclusions: ExclusionPairs,
     water: physics_water::Watch,
     wind: air::Watch,
@@ -968,6 +969,7 @@ impl LocalPhysicsState {
         self.wind = air::Watch::default();
         self.sleep_cursor = None;
         self.sleep_rules = geometry::GroupRules::default();
+        self.sleep_destroy_height = None;
         self.sleep_exclusions.clear();
         self.active_humanoids.clear();
         self.local_owned_humanoids.clear();
@@ -1356,6 +1358,18 @@ fn refresh_sleepers(ctx: &world::WorldRef, state: &mut LocalPhysicsState, worksp
     let known = known && (!workspace_changed ||
         state.sleep_rules == CollisionFilter::read(ctx, workspace).rules());
     let mut wake = HashSet::new();
+    // A raised or re-enabled cutoff can reach stationary bodies without
+    // changing their supports. Include low members of compound assemblies;
+    // publication tests each member's center and server ownership exactly.
+    if known && workspace_changed {
+        let height = read_fallen_parts_destroy_height(ctx,workspace);
+        if let Some(y) = height.filter(|y|state.sleep_destroy_height.is_none_or(|old|*y>old)) {
+            wake.extend(state.sleeping.iter()
+                .filter(|(_,body)|body.bounds.min[1]<=y)
+                .map(|(root,_)|root.clone()));
+        }
+        state.sleep_destroy_height = height;
+    }
     state.sleeping_groups.disturb(ctx, &w, &changed, &mut wake, &mut state.active_roots);
     if known && same_hierarchy && changed.is_empty() && wake.is_empty() && regions.is_empty() {
         return rewired;
@@ -4668,19 +4682,25 @@ fn run_simulation(
         }
     }
 
-    for fallen_id in &fallen_to_destroy {
-        if ctx.borrow().nodes.is_live(fallen_id) {
-            world::destroy_instance(lua, ctx, fallen_id)?;
-        }
-        let mut st = state_rc.borrow_mut();
-        st.active_roots.remove(fallen_id);
-        if let Some(contacts) = st.active_touches.get_mut(world_root_id) {
-            contacts.pairs.retain(|(a, b)| a != fallen_id && b != fallen_id);
-        }
-    }
     if !fallen_to_destroy.is_empty() {
+        for id in &fallen_to_destroy {
+            if ctx.borrow().nodes.is_live(id) {
+                world::destroy_instance(lua, ctx, id)?;
+            }
+        }
+        // A whole stack can fall together. Scan contact sets once per batch.
+        let fallen: ActiveRoots = fallen_to_destroy.into_iter().collect();
+        let mut st = state_rc.borrow_mut();
+        for id in &fallen {
+            st.active_roots.remove(id);
+            st.sleeping.remove(id);
+            st.sleeping_groups.forget(id);
+        }
+        if let Some(contacts) = st.active_touches.get_mut(world_root_id) {
+            contacts.pairs.retain(|(a,b)| !fallen.contains(a) && !fallen.contains(b));
+        }
         substep_contacts
-            .retain(|(a, b)| !fallen_to_destroy.contains(a) && !fallen_to_destroy.contains(b));
+            .retain(|(a, b)| !fallen.contains(a) && !fallen.contains(b));
     }
 
     world::refresh_derived_properties(lua)?;
@@ -4838,7 +4858,7 @@ fn run_simulation(
     // same final moving-part bounds. Build the index once for both.
     blocks.rebuild(&touch_candidates, |c| c.bounds);
     for rider in &assemblies {
-        if rider.walk.is_some() && rider.can_touch && !fallen_to_destroy.iter().any(|id| id == rider.root_id.as_ref()) {
+        if rider.walk.is_some() && rider.can_touch && ctx.borrow().nodes.is_live(&rider.root_id) {
             physics_walk::controller_contacts(ctx, colliders, rider, &assemblies, &touch_candidates,
                 &blocks, &no_collide, &mut controller_pairs, &mut controller_contacts);
         }
@@ -4848,6 +4868,7 @@ fn run_simulation(
         let w = ctx.borrow();
         st.sleep_cursor = Some(w.nodes.sync_cursor());
         st.sleep_rules = no_collide.rules();
+        st.sleep_destroy_height = destroy_height;
         st.sleep_exclusions = std::mem::take(&mut no_collide.pairs);
         if !explicit_call {
             // The solver's own writeback is already reflected in the contacts.
@@ -12223,6 +12244,41 @@ mod tests {
         }
         let events:String=lua.load("return table.concat(events,',')").eval().unwrap();
         assert_eq!(events,"enter,exit,enter");
+    }
+
+    #[test]
+    fn sleeping_parts_recheck_raised_and_reenabled_fall_height() {
+        for disabled in [false,true] {
+            let (lua,ctx,sched) = setup_world(Vec::new());
+            lua.globals().set("disabled",disabled).unwrap();
+            lua.load(r#"
+                workspace.FallHeightEnabled=not disabled
+                workspace.FallenPartsDestroyHeight=if disabled then 2 else -500
+                box=Instance.new("Part",workspace)
+                box.Size=Vector3.one*2
+                box.Position=Vector3.yAxis*4
+                box.AssemblyLinearVelocity=-Vector3.yAxis
+                shelf=Instance.new("Part",workspace)
+                shelf.Anchored=true
+                shelf.Size=Vector3.new(6,2,6)
+                shelf.Position=Vector3.new(15,8,0)
+                high=box:Clone()
+                high.Position=Vector3.new(15,14,0)
+                high.Parent=workspace
+                high.AssemblyLinearVelocity=-Vector3.yAxis
+            "#).exec().unwrap();
+            pump_frames(&lua,&ctx,&sched,60,1./60.);
+            let state=ensure_state(&lua);
+            assert_eq!(state.borrow().sleeping.len(),2);
+            lua.load(r#"
+                assert(box.Parent==workspace and math.abs(box.Position.Y-1)<.01)
+                if disabled then workspace.FallHeightEnabled=true
+                else workspace.FallenPartsDestroyHeight=2 end
+            "#).exec().unwrap();
+            pump_frames(&lua,&ctx,&sched,2,1./60.);
+            lua.load("assert(not box.Parent and high.Parent==workspace)").exec().unwrap();
+            assert_eq!(state.borrow().sleeping.len(),1);
+        }
     }
 
     #[test]
