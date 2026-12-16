@@ -940,11 +940,8 @@ impl FixedGeometry {
         part: &PosedPrimitive, source: Option<&Self>, end: V3,
         post: &PosedPrimitive, target: Option<&Self>, intervals: &mut Vec<(f64,f64)>,
     ) -> Option<f64> {
-        // A closed triangle shell can contain the moving part between
-        // face hits. Only convex decompositions give solid intervals here.
-        if [source,target].into_iter().flatten().any(|m| !matches!(m.0.geometry,Geometry::Hulls(_))) {
-            return None;
-        }
+        let closed = [source, target].into_iter().flatten().any(Self::closed_shell);
+        let first = intervals.len();
         let delta = sub3(end,part.position);
         let length = length3(delta);
         if length < 1e-9 { return None; }
@@ -970,6 +967,37 @@ impl FixedGeometry {
                 if exit + CONTACT_EPS < entry.distance { return None; }
                 if intervals.len() >= 16384 { return None; }
                 intervals.push((entry.distance,exit));
+            }
+        }
+        if closed {
+            // Face contacts partition the sweep into stretches of constant
+            // containment. Probe each uncovered stretch once: a completely
+            // enclosed piece can miss every face, even for the entire sweep.
+            // Restrict sorting to this pair (terrain callers accumulate runs).
+            let last = intervals.len();
+            intervals[first..last].sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+            let mut cursor = 0_f64;
+            let mut run_start = 0_f64;
+            let mut write = first;
+            for index in first..=last {
+                let (start, stop) = if index == last { (length, length) } else { intervals[index] };
+                if start > cursor + CONTACT_EPS {
+                    let position = add3(part.position, scale3(direction, (cursor + start) * 0.5));
+                    let probe = body(&PosedPrimitive { position, ..*part }, source);
+                    if !overlap(&probe, &fixed, 0., &mut work).ok()? {
+                        if cursor > run_start {
+                            intervals[write] = (run_start, cursor);
+                            write += 1;
+                        }
+                        run_start = start;
+                    }
+                }
+                cursor = cursor.max(stop);
+            }
+            intervals.truncate(write);
+            if cursor > run_start {
+                if intervals.len() >= 16384 { return None; }
+                intervals.push((run_start, cursor));
             }
         }
         Some(length)
