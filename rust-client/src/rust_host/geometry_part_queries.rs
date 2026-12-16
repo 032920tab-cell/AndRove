@@ -255,6 +255,7 @@ pub(super) fn finite_cframe_arg(lua: &Lua, value: &Value) -> mlua::Result<CFrame
 
 impl Body {
     fn primitive(frame: CFrameValue, half: V3, kind: i64) -> Self {
+        let half = collision_half(half, kind);
         let center = frame.position;
         let is_id = frame.rotation == IDENTITY_ROT;
         let primitive = Primitive { frame, half, kind };
@@ -276,13 +277,18 @@ impl Body {
     #[inline]
     fn from_part_pose(pose: PartPose) -> Self {
         let center = pose.pos;
-        let half = pose.half();
+        let half = collision_half(pose.half(), pose.shape);
         let primitive = Primitive {
             frame: pose.cframe(),
             half,
             kind: pose.shape,
         };
-        let bounds = if pose.shape == 1 || (pose.shape == 0 && pose.is_identity) {
+        let bounds = if pose.shape == 0 {
+            Bounds {
+                low: sub3(center, half),
+                high: add3(center, half),
+            }
+        } else if pose.shape == 1 {
             Bounds {
                 low: sub3(center, pose.ext),
                 high: add3(center, pose.ext),

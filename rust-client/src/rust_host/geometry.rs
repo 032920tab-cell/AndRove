@@ -1044,6 +1044,19 @@ fn leaves_part(local_normal: [f64; 3], local_direction: [f64; 3]) -> bool {
         + local_normal[2] * local_direction[2]
         > 0.
 }
+/// Physical radii for exact queries. Bounds-only APIs still use the full Size.
+#[inline]
+fn collision_half(half: [f64; 3], shape: i64) -> [f64; 3] {
+    match shape {
+        0 => [half[0].min(half[1]).min(half[2]); 3],
+        2 => {
+            let r = half[1].min(half[2]);
+            [half[0], r, r]
+        }
+        _ => half,
+    }
+}
+
 fn ray_primitive(
     o: [f64; 3],
     d: [f64; 3],
@@ -1186,6 +1199,19 @@ fn closest_primitive(point: [f64; 3], half: [f64; 3], shape: i64) -> mlua::Resul
         let mut out = point;
         if shape == 2 {
             out[0] = point[0].clamp(-half[0], half[0])
+        }
+        // Physical balls and cylinder cross-sections are round. Project
+        // directly; only nonuniform helper inputs need the ellipse solver.
+        let radius = half[first];
+        if half[first..].iter().all(|&h| h == radius) {
+            let length = point[first..].iter().fold(0.0_f64, |len, &x| len.hypot(x));
+            if length > radius {
+                let scale = radius / length;
+                for x in &mut out[first..] {
+                    *x *= scale;
+                }
+            }
+            return Ok(out);
         }
         let norm = |lambda: f64| {
             let mut sum = 0.;
@@ -3117,7 +3143,7 @@ fn cast_ray_rows<'a>(
                     (mul_t(pose.rot, delta), mul_t(pose.rot, direction))
                 };
                 let Some((distance, local_normal)) =
-                    ray_primitive(local_o, local_d, pose.half(), pose.shape, cur_limit)
+                    ray_primitive(local_o, local_d, collision_half(pose.half(), pose.shape), pose.shape, cur_limit)
                 else {
                     continue;
                 };
@@ -3261,7 +3287,7 @@ fn cast_ray_rows<'a>(
                 let shape = read_part_shape_fast(world, id, part_class, ShapeMode::Lenient)
                     .unwrap_or(1);
                 let Some((distance, local_normal)) =
-                    ray_primitive(local_o, local_d, half, shape, cur_limit)
+                    ray_primitive(local_o, local_d, collision_half(half, shape), shape, cur_limit)
                 else {
                     continue;
                 };
@@ -4307,15 +4333,7 @@ impl PosedPrimitive {
     /// min(Size.Y, Size.Z)/2 (checked with GetPartsInPart on a real server,
     /// 3 Dec 2026, ~/luraph-agents/touch/overlap.lua).
     fn support_half(&self) -> [f64; 3] {
-        let half = self.size.map(|v| v / 2.);
-        match self.shape {
-            0 => [half[0].min(half[1]).min(half[2]); 3],
-            2 => {
-                let r = half[1].min(half[2]);
-                [half[0], r, r]
-            }
-            _ => half,
-        }
+        collision_half(self.size.map(|v| v / 2.), self.shape)
     }
 
     fn world_support(&self, half: [f64; 3], axis: [f64; 3]) -> [f64; 3] {
@@ -5002,7 +5020,7 @@ fn nearest_part_point(ctx:&WorldRef,id:&str,p:[f64;3])->mlua::Result<[f64;3]> {
     ];
     let local = mul_t(frame.rotation, d);
     let half = [size[0] * 0.5, size[1] * 0.5, size[2] * 0.5];
-    let closest = closest_primitive(local, half, shape)?;
+    let closest = closest_primitive(local, collision_half(half, shape), shape)?;
     let outside = closest != local;
     let result = if !outside {
         p

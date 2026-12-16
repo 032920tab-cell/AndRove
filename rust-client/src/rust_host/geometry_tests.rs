@@ -130,6 +130,12 @@ fn overlap_bounds_use_oriented_sat_and_sphere_distance() {
 
 #[test]
 fn closest_point_projects_to_ellipsoid_and_wedge_surface() {
+    for (shape, half, x) in [(0, [2.; 3], 0.), (2, [3., 2., 2.], 5.)] {
+        let q = closest_primitive([x, 3., 4.], half, shape).unwrap();
+        assert_eq!(q[0], x.min(half[0]));
+        assert!((q[1] - 1.2).abs() < 1e-12 && (q[2] - 1.6).abs() < 1e-12);
+        assert_eq!(closest_primitive([0.; 3], half, shape).unwrap(), [0.; 3]);
+    }
     let ellipse = closest_primitive([3.0, 0.0, 0.0], [2.0, 1.0, 1.0], 0).unwrap();
     // Along the major axis the closest ellipsoid surface point is the tip.
     assert!((ellipse[0] - 2.0).abs() < 1e-9);
@@ -996,6 +1002,40 @@ fn spherecast_supports_zero_and_positive_radii_oblique_contacts_and_terrain() ->
         .eval()?;
     assert!(ok);
     Ok(())
+}
+
+#[test]
+fn curved_part_queries_use_round_collision_dimensions() -> mlua::Result<()> {
+    let (lua, _world) = spatial_test_world(vec![]);
+    lua.load(r#"
+        local p = Instance.new("Part", workspace)
+        p.Anchored = true
+        local probe = Instance.new("Part", workspace)
+        probe.Anchored = true
+        probe.Size = Vector3.one * .2
+        for _, shape in {Enum.PartType.Ball, Enum.PartType.Cylinder} do
+            p.Shape = shape
+            p.Size = Vector3.new(6, 4, 5)
+            for _, cf in {CFrame.identity, CFrame.new(3,4,5)*CFrame.Angles(.3,.4,.1)} do
+                p.CFrame = cf
+                probe.Position = cf:PointToWorldSpace(Vector3.new(0,0,2.3))
+                assert(#workspace:GetPartsInPart(probe) == 0, "false overlap")
+                probe.Position = cf:PointToWorldSpace(Vector3.new(0,0,1.95))
+                assert(#workspace:GetPartsInPart(probe) == 1, "missing overlap")
+                probe.Position = Vector3.new(100,100,100)
+                local from = cf:PointToWorldSpace(Vector3.new(0,0,6))
+                local dir = cf.LookVector * 12
+                local hit = workspace:Raycast(from, dir)
+                assert(hit and math.abs(hit.Distance - 4) < .001, "ray distance")
+                assert((p:GetClosestPointOnSurface(from) - hit.Position).Magnitude < .001)
+                local sweep = workspace:Spherecast(from, .5, dir)
+                assert(sweep and math.abs(sweep.Distance - 3.5) < .002, "sweep distance")
+                local top = cf:PointToWorldSpace(Vector3.new(2.4,6,0))
+                local down = workspace:Raycast(top, -cf.UpVector * 12)
+                assert((down ~= nil) == (shape == Enum.PartType.Cylinder))
+            end
+        end
+    "#).exec()
 }
 
 #[test]
