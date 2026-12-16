@@ -221,30 +221,50 @@ pub(crate) fn received(grid:&crate::save_game::terrain::Liquid, shape:u8, center
         poly=Default::default();
         let min=sub3(center,ext);
         let max=add3(center,ext);
+        // Keep horizontal resolution at shorelines. Within each of the
+        // eight vertical bins integrate actual liquid intervals, replacing
+        // separated layers with one slab of equal depth and first moment.
+        // A single interval (including a thin surface) remains exact.
         let span=scale3(ext,2./N as f64);
         let layers=i64::from(hi[1])-i64::from(lo[1])+1;
-        for ix in 0..N { for iz in 0..N { for iy in 0..N.min(layers as usize) {
-            let mut a=add3(min,[ix as f64*span[0],iy as f64*span[1],iz as f64*span[2]]);
-            let mut b=add3(a,span);
-            if layers<=N as i64 {
-                a[1]=((f64::from(lo[1])+iy as f64)*CELL_SIZE).max(min[1]);
-                b[1]=((f64::from(lo[1])+iy as f64+1.)*CELL_SIZE).min(max[1]);
+        let bins=layers.min(N as i64);
+        for ix in 0..N { for iz in 0..N {
+            let x=min[0]+ix as f64*span[0];
+            let z=min[2]+iz as f64*span[2];
+            let cx=((x+0.5*span[0])/CELL_SIZE).floor() as i32;
+            let cz=((z+0.5*span[2])/CELL_SIZE).floor() as i32;
+            for iy in 0..bins {
+                let start=i64::from(lo[1])+iy*layers/bins;
+                let end=i64::from(lo[1])+(iy+1)*layers/bins;
+                let mut depth=0.;
+                let mut moment=0.;
+                // Bound lookup work even for extreme dimensions. For bins
+                // taller than 64 cells, sample occupancy rather than a point.
+                let samples=(end-start).min(64);
+                for j in 0..samples {
+                    let first=start+j*(end-start)/samples;
+                    let last=start+(j+1)*(end-start)/samples;
+                    let cy=(first+last-1).div_euclid(2) as i32;
+                    let Some([base,top])=grid.cell([cx,cy,cz]) else {continue};
+                    let level=|v:u8| (first as f64+(last-first) as f64*f64::from(v)/255.)*CELL_SIZE;
+                    let low=level(base).max(min[1]);
+                    let high=level(top).min(max[1]);
+                    if high>low {
+                        depth+=high-low;
+                        moment+=(high-low)*(low+high)*0.5;
+                    }
+                }
+                if depth<=0. {continue;}
+                let mid=moment/depth;
+                let a=[x,mid-depth*0.5,z];
+                let b=[x+span[0],mid+depth*0.5,z+span[2]];
+                match shape {
+                    0=>ball.add(center,half[0],a,b,1.),
+                    2=>tilted::add(&mut drum,body,a,b,1.),
+                    _=>poly.add(body,a,b,1.),
+                }
             }
-            let mid=scale3(add3(a,b),0.5);
-            let cell=mid.map(|v|(v/CELL_SIZE).floor() as i32);
-            let Some([base,top])=grid.cell(cell) else {continue};
-            let level=|v:u8| (f64::from(cell[1])+f64::from(v)/255.)*CELL_SIZE;
-            if layers<=N as i64 {
-                a[1]=a[1].max(level(base));
-                b[1]=b[1].min(level(top));
-                if a[1]>=b[1] {continue;}
-            } else if mid[1]<level(base) || mid[1]>=level(top) {continue;}
-            match shape {
-                0=>ball.add(center,half[0],a,b,1.),
-                2=>tilted::add(&mut drum,body,a,b,1.),
-                _=>poly.add(body,a,b,1.),
-            }
-        }}}
+        }}
     }
     match shape {
         0=>ball.finish(center,half[0]),

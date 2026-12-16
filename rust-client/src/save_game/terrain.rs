@@ -1145,6 +1145,25 @@ mod tests {
         lake.receive(&packet(&raw));
         let wet=received(&lake,1,[0.,16.,128.],&rot,[512.,32.,256.]);
         assert!((wet.fraction-128./255.).abs()<1e-7,"{wet:?}");
+        // Tall shapes used to sample the same offset in every fourth
+        // cell, promoting half-full cells to completely full ones.
+        let wet=received(&lake,1,[0.,64.,128.],&rot,[512.,128.,256.]);
+        assert!((wet.fraction-128./255.).abs()<1e-7,"{wet:?}");
+        assert!((wet.center[1]-(62.+2.*128./255.)).abs()<1e-7,"{wet:?}");
+        // Separate shallow bands between the old vertical sample points.
+        for x in [-1i8,0] {
+            let mut raw=vec![6,x as u8,0,0,0];
+            for i in 0..1024 {
+                if (i/16)%4==1 {raw.extend([193,64,255]);}
+                else {raw.extend([128,255]);}
+            }
+            raw.push(0);
+            lake.receive(&packet(&raw));
+        }
+        assert!(!lake.visit([-64,0,0],[63,31,63],|_,_,_|{}));
+        let wet=received(&lake,1,[0.,64.,128.],&rot,[512.,128.,256.]);
+        assert!((wet.fraction-64./(255.*4.)).abs()<1e-7,"{wet:?}");
+        assert!((wet.center[1]-(60.+2.*64./255.)).abs()<1e-7,"{wet:?}");
     }
 
     #[test]
