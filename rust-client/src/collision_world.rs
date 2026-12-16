@@ -500,6 +500,7 @@ fn closest_point_polytope(planes: &[(Vec3, f64)], p: Vec3) -> Option<Vec3> {
 }
 
 const CELL: f64 = 16.0;
+const CELL_LIMIT: i32 = 1_000_000_000;
 /// Colliders covering more cells than this go to the always-checked list.
 const MAX_CELLS_PER_COLLIDER: i64 = 256;
 
@@ -528,7 +529,7 @@ pub(crate) struct CollisionWorld {
 }
 
 fn cell_of(v: f64) -> i64 {
-    (v / CELL).floor().clamp(-1.0e9, 1.0e9) as i64
+    (v / CELL).floor().clamp(-f64::from(CELL_LIMIT), f64::from(CELL_LIMIT)) as i64
 }
 
 fn grid_span(c: &Collider) -> (i64, i64, i64, i64) {
@@ -905,9 +906,9 @@ impl CollisionWorld {
         // boxes in ray order, but always cast from the original origin:
         // starting inside a part must not create a hit at a segment edge.
         if self.cell_items.len() >= 512 {
-            let span = (end[0] - origin[0]).abs().min((end[2] - origin[2]).abs());
-            let steps = (span / (8. * CELL)).ceil() as usize;
-            if (3..=256).contains(&steps) && steps <= (self.colliders.len() - self.large.len()) / 32 {
+            let pace = dir[0].abs().min(dir[2].abs());
+            let budget = 256.min((self.colliders.len() - self.large.len()) / 32);
+            if budget >= 3 && max.is_finite() && pace * max > 16. * CELL {
                 let lo: Vec3 = std::array::from_fn(|i| origin[i].min(end[i]));
                 let hi: Vec3 = std::array::from_fn(|i| origin[i].max(end[i]));
                 let large = self.large.iter().copied().filter(|&id| {
@@ -915,16 +916,40 @@ impl CollisionWorld {
                     (0..3).all(|i| c.maximum[i] >= lo[i] && c.minimum[i] <= hi[i])
                 });
                 let best = self.nearest(origin, dir, max, large, None);
-                let stop = best.map_or(max, |h| h.distance);
-                let mut from = origin;
+                let mut stop = best.map_or(max, |h| h.distance);
+                let mut start: f64 = 0.;
+                scratch.clear();
+                // Only the interval inside the indexed XZ rectangle needs
+                // subdivision. Oversized parts outside it were tested above.
+                // The extreme cells are open-ended because cell_of saturates.
+                for (axis, pair) in [(0, 0), (2, 2)] {
+                    let min = self.grid_bounds[pair];
+                    let max = self.grid_bounds[pair + 1];
+                    let low = if min == -CELL_LIMIT { f64::NEG_INFINITY } else { min as f64 * CELL };
+                    let high = if max == CELL_LIMIT { f64::INFINITY } else { (max as f64 + 1.) * CELL };
+                    let a = (low - origin[axis]) / dir[axis];
+                    let b = (high - origin[axis]) / dir[axis];
+                    start = start.max(a.min(b));
+                    stop = stop.min(a.max(b));
+                }
+                if start > stop { return best; }
+                let span = (stop - start) / CELL;
+                let mut steps = ((span * pace / 8.).ceil() as usize).clamp(1, budget);
+                // If even the small boxes would trigger full-grid scans,
+                // do one instead of repeating it for every segment.
+                let cells = |axis: usize| (span * dir[axis].abs() / steps as f64).ceil() + 1.;
+                if cells(0) * cells(2) > self.colliders.len().min(4096) as f64 {
+                    steps = 1;
+                }
+                let mut from: Vec3 = std::array::from_fn(|i| origin[i] + dir[i] * start);
                 for step in 1..=steps {
-                    let limit = (max * (step as f64 / steps as f64)).min(stop);
+                    let limit = if step == steps { stop } else { start + (stop - start) * (step as f64 / steps as f64) };
                     let to = std::array::from_fn(|i| origin[i] + dir[i] * limit);
                     scratch.clear();
                     self.query_grid(std::array::from_fn(|i| from[i].min(to[i])),
                         std::array::from_fn(|i| from[i].max(to[i])), scratch);
                     let hit = self.nearest(origin, dir, limit, scratch.iter().copied(), best);
-                    if limit >= stop || hit.is_some_and(|h| h.distance <= limit) {
+                    if hit.is_some_and(|h| h.distance <= limit) {
                         return hit;
                     }
                     from = to;
@@ -1347,6 +1372,32 @@ mod tests {
         let inside = world.raycast([10., 0., 10.], dir, 1500., &mut scratch).unwrap();
         assert_eq!(inside.collider, 65);
         assert!(scratch.capacity() <= 256, "scratch capacity {}", scratch.capacity());
+    }
+
+    #[test]
+    fn remote_diagonal_rays_only_search_the_crossed_grid_interval() {
+        let mut parts = Vec::new();
+        for x in -32..32 {
+            for z in -32..32 {
+                parts.push(Collider::new(ShapeKind::Block,
+                    [x as f64 * CELL + 8., 0., z as f64 * CELL + 8.], I, [4.; 3], false).unwrap());
+            }
+        }
+        parts.push(Collider::new(ShapeKind::Block, [2000., 0., 2000.], I, [400.; 3], false).unwrap());
+        let world = CollisionWorld::new(parts);
+        let mut scratch = Vec::new();
+        for (origin, direction) in [
+            ([-100000., 0., -100000.], [1., 0., 1.]),
+            ([-100000., 0., -99992.], [1., 0., 1.]),
+            ([100000., 0., 100000.], [-1., 0., -1.]),
+            ([100000., 0., -100000.], [-1., 0., 1.]),
+            ([-100000., 0., -98000.], [1., 0., 1.]),
+        ] {
+            let dir = normalize(direction);
+            let expected = world.nearest(origin, dir, 300000., 0..world.len() as u32, None);
+            assert_eq!(world.raycast(origin, dir, 300000., &mut scratch), expected);
+            assert!(scratch.capacity() <= 256, "scratch capacity {}", scratch.capacity());
+        }
     }
 
     #[test]
