@@ -110,6 +110,9 @@ impl Collider {
         if self.kind == ShapeKind::Ball {
             return self.ball_impact(start, 0., dir, radius, limit).map(|(t, n, _)| (t, n));
         }
+        if self.horizontal_cylinder(dir, radius) {
+            return self.horizontal_cylinder_impact(start, 0., dir, radius, limit).map(|(t, n, _)| (t, n));
+        }
         let mut t = 0.0;
         for _ in 0..20 {
             let position = std::array::from_fn(|k| start[k] + dir[k] * t);
@@ -129,6 +132,45 @@ impl Collider {
         None
     }
 
+    fn round_entry(o: Vec3, d: Vec3, r: f64, limit: f64) -> Option<(f64, Vec3)> {
+        let a = dot(d, d);
+        let b = dot(o, d);
+        if a == 0. || b >= 0. { return None; }
+        let offset = cross(o, d);
+        let squared = a * r * r;
+        let disc = squared - dot(offset, offset);
+        // A tangent has no inward velocity. Allow for rounding in
+        // the squared offset so sliding past a ball cannot snag.
+        if disc <= 8. * f64::EPSILON * squared { return None; }
+        let t = (-b - disc.sqrt()) / a;
+        if t > limit || (t < 0. && length(o) < r - 1e-6) { return None; }
+        let t = t.max(0.);
+        let n = normalize(std::array::from_fn(|i| o[i] + d[i] * t));
+        (dot(n, d) < -EPS).then_some((t, n))
+    }
+
+    fn horizontal_cylinder(&self, dir: Vec3, radius: f64) -> bool {
+        self.kind == ShapeKind::Cylinder && radius > 0. && dir[1] == 0.
+            && self.rotation[0].abs() < EPS && self.rotation[6].abs() < EPS
+            && self.rotation[3].abs() == 1.
+    }
+
+    // Horizontal motion keeps the gap between the two vertical intervals
+    // constant. At the rim only the remaining radial reach can hit the disk.
+    fn horizontal_cylinder_impact(&self, bottom: Vec3, height: f64, dir: Vec3, radius: f64, limit: f64)
+        -> Option<(f64, Vec3, f64)>
+    {
+        let y = self.center[1].clamp(bottom[1], bottom[1] + height);
+        let gap = y - y.clamp(self.minimum[1], self.maximum[1]);
+        if gap.abs() >= radius { return None; }
+        let reach = (radius * radius - gap * gap).sqrt();
+        let r = self.half[1].min(self.half[2]) + reach;
+        let p = [bottom[0] - self.center[0], 0., bottom[2] - self.center[2]];
+        let (t, n) = Self::round_entry(p, dir, r, limit)?;
+        let normal = [n[0] * reach / radius, gap / radius, n[2] * reach / radius];
+        Some((t, normal, y))
+    }
+
     // Expand the ball by the moving radius. The closest axis point is
     // either on the vertical side or one of the two hemispherical ends.
     fn ball_impact(&self, bottom: Vec3, height: f64, dir: Vec3, radius: f64, limit: f64)
@@ -136,22 +178,7 @@ impl Collider {
     {
         let r = radius + self.half[0].min(self.half[1]).min(self.half[2]);
         let p = sub(bottom, self.center);
-        let entry = |o: Vec3, d: Vec3| {
-            let a = dot(d, d);
-            let b = dot(o, d);
-            if a == 0. || b >= 0. { return None; }
-            let offset = cross(o, d);
-            let squared = a * r * r;
-            let disc = squared - dot(offset, offset);
-            // A tangent has no inward velocity. Allow for rounding in
-            // the squared offset so sliding past a ball cannot snag.
-            if disc <= 8. * f64::EPSILON * squared { return None; }
-            let t = (-b - disc.sqrt()) / a;
-            if t > limit || (t < 0. && length(o) < r - 1e-6) { return None; }
-            let t = t.max(0.);
-            let n = normalize(std::array::from_fn(|i| o[i] + d[i] * t));
-            (dot(n, d) < -EPS).then_some((t, n))
-        };
+        let entry = |o, d| Self::round_entry(o, d, r, limit);
         if height == 0. {
             return entry(p, dir).map(|(t, n)| (t, n, bottom[1]));
         }
@@ -206,6 +233,9 @@ impl Collider {
     {
         if self.kind == ShapeKind::Ball {
             return self.ball_impact(bottom, height, dir, radius, limit);
+        }
+        if self.horizontal_cylinder(dir, radius) {
+            return self.horizontal_cylinder_impact(bottom, height, dir, radius, limit);
         }
         let mut t = 0.;
         for _ in 0..20 {
@@ -1261,6 +1291,31 @@ mod tests {
         assert!(hit.normal[1] > 0.0 && hit.normal[2] < 0.0);
         let hit = wedge.raycast([0.0, 500.4, 50.0], [0.0, 0.0, -1.0], 100.0, &mut s).unwrap();
         assert!((hit.position[2] - 3.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn horizontal_cylinder_sweeps_use_side_and_rim_reach() {
+        let right = [1., 0., 0.];
+        for sign in [-1., 1.] {
+            let rotation = [0., -sign, 0., sign, 0., 0., 0., 0., 1.];
+            let c = Collider::new(ShapeKind::Cylinder, [0.; 3], rotation, [2., 2., 4.], false).unwrap();
+            let sweep = |y, z| c.capsule_impact([-10., y, z], 2., right, 0.75, 20.);
+            assert_eq!(sweep(-1., 1.75000001), None);
+            assert_eq!(sweep(-1., 1.75), None);
+            assert_eq!(sweep(-1., 0.), Some((8.25, [-1., 0., 0.], 0.)));
+            assert_eq!(sweep(1.75, 0.), None);
+            assert_eq!(sweep(-3.75, 0.), None);
+            for side in [-1.0_f64, 1.] {
+                let y = side * 1.45;
+                let (t, n, axis) = sweep(y.min(y + side * 2.), 0.).unwrap();
+                assert!((t - 8.4).abs() < 1e-10);
+                assert!((axis - y).abs() < 1e-10);
+                assert!((n[0] + 0.8).abs() < 1e-10 && (n[1] - side * 0.6).abs() < 1e-10);
+                let start = [-10., y, 0.];
+                assert!(c.sphere_impact(start, right, 0.75, 8.39).is_none());
+                assert!(c.sphere_impact(start, right, 0.75, 8.41).is_some());
+            }
+        }
     }
 
     #[test]
