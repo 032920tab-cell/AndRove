@@ -4282,6 +4282,38 @@ mod scene_cache_tests {
     }
 
     #[test]
+    fn owned_shaped_subclasses_land_on_explicit_box_meshes() {
+        let parents=HashMap::from([("Part".into(),"BasePart".into()),("Seat".into(),"Part".into()),
+            ("SpawnLocation".into(),"Part".into()),("SkateboardPlatform".into(),"Part".into()),
+            ("MeshPart".into(),"TriangleMeshPart".into()),("TriangleMeshPart".into(),"BasePart".into()),
+            ("UnionOperation".into(),"PartOperation".into()),("PartOperation".into(),"TriangleMeshPart".into())]);
+        for (class,shape,floor) in [("Part",1,"MeshPart"),("Seat",2,"Part"),
+            ("SpawnLocation",3,"UnionOperation"),("SkateboardPlatform",0,"MeshPart")] {
+            let store=created(json!([
+                {"id":"ws","class_name":"Workspace","properties":{"Gravity":120.}},
+                {"id":"floor","class_name":floor,"parent":"ws","received_creation_complete":true,
+                    "properties":{"Anchored":true,"CanCollide":true,"Size":{"$vector3":[40,2,40]},
+                        "CollisionFidelity":{"$enum":{"type":"CollisionFidelity","value":2}},
+                        "CustomPhysicalProperties":{"$physical_properties":[1,0,0,1,1]},
+                        "CFrame":{"position":[0,-1,0],"rotation_id":2}}},
+                {"id":"1:1","class_name":class,"parent":"ws","received_creation_complete":true,
+                    "properties":{"Mass":1.,"Shape":shape,"Size":{"$vector3":[4,4,4]},"NetworkOwnerV3":9,
+                        "CanCollide":true,"Anchored":false,"CustomPhysicalProperties":{"$physical_properties":[1,0,0,1,1]}}}
+            ]));
+            let view=store.view();
+            let mut owner=OwnedPartPoses::default();
+            owner.observe(&[json!({"kind":"OwnedPartCFrame","instance_id":"1:1","received_sequence":view.sequence(),
+                "created_sequence":view.read_only_node("1:1").unwrap().created_sequence(),"received_owner":9,
+                "cframe":{"$cframe":{"position":[0,2.5,0],"rotation":[1,0,0,0,1,0,0,0,1]}}})]);
+            owner.advance(&view,&parents,9,true,0.);
+            let step=owner.advance(&view,&parents,9,true,0.15);
+            assert_eq!(step.parts.len(),1,"{class} {floor} {:?}",owner.simulation.skipped);
+            let p=&step.parts[0];
+            assert!((p.position[1]-2.).abs()<1e-6 && p.linear[1].abs()<1e-7,"{class} {floor} {p:?}");
+        }
+    }
+
+    #[test]
     fn owned_wedges_fall_land_and_spin_about_mass_center() {
         let parents = HashMap::from([("Part".into(),"BasePart".into()),("WedgePart".into(),"BasePart".into()),
             ("CornerWedgePart".into(),"BasePart".into())]);

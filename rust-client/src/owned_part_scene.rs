@@ -158,16 +158,23 @@ pub(crate) fn size(view: &WorldView, id: &str) -> Option<[f64; 3]> {
     size_node(view, &node)
 }
 
-fn is_box_node(view: &WorldView, node: &ReadOnlyNode) -> bool {
-    matches!(node.class_name(), "Part" | "Seat" | "SpawnLocation" | "SkateboardPlatform"
-        | "VehicleSeat" | "TrussPart") && touch_shape_node(view, node) == Some(1)
+fn explicit_box(node:&ReadOnlyNode) -> bool {
+    // Missing fidelity is common on received meshes and does not prove
+    // that their hulls can be replaced by the oriented size box.
+    node.property("CollisionFidelity").is_some_and(|v|
+        v.as_i64().or_else(||v["$enum"].as_i64()).or_else(||v["$enum"]["value"].as_i64())==Some(2))
+}
+
+fn primitive_node(view:&WorldView,node:&ReadOnlyNode) -> Option<i64> {
+    match node.class_name() {
+        "Part" | "Seat" | "SpawnLocation" | "SkateboardPlatform" | "VehicleSeat" |
+        "TrussPart" | "WedgePart" | "CornerWedgePart" => touch_shape_node(view,node),
+        _=>None,
+    }
 }
 
 pub(crate) fn moving_shape(view: &WorldView,id: &str) -> Option<i64> {
-    if matches!(view.class_name(id),Some("Part"|"WedgePart"|"CornerWedgePart")) {
-        return touch_shape(view,id);
-    }
-    is_box(view,id).then_some(1)
+    primitive_node(view,&view.read_only_node(id)?)
 }
 
 pub(crate) fn moments(size: [f64;3], shape: i64) -> [f64;3] {
@@ -183,11 +190,6 @@ pub(crate) fn moments(size: [f64;3], shape: i64) -> [f64;3] {
         return [r2/2.,transverse,transverse];
     }
     std::array::from_fn(|i| (size[(i+1)%3].powi(2)+size[(i+2)%3].powi(2))/12.)
-}
-
-pub(crate) fn is_box(view: &WorldView, id: &str) -> bool {
-    view.read_only_node(id)
-        .is_some_and(|node| is_box_node(view, &node))
 }
 
 /// The solid a BasePart touches with, as Enum.PartType numbers (Ball 0,
@@ -220,7 +222,7 @@ fn touch_hulls(
     node: &ReadOnlyNode,
     parents: &HashMap<String, String>,
 ) -> Option<Arc<crate::physical_config::Hulls>> {
-    if !isa(node.class_name(), "TriangleMeshPart", parents) {
+    if !isa(node.class_name(), "TriangleMeshPart", parents) || explicit_box(node) {
         return None;
     }
     crate::physical_config::hulls(&node.property("PhysicalConfigData")?)
@@ -1138,11 +1140,10 @@ impl Scene {
             };
             let anchored = field(view, n.id(), "Anchored") == Some(json!(true));
             let bounds = node_bounds(view, &n);
-            let supported = match n.class_name() {
-                "WedgePart" | "CornerWedgePart" => true,
-                "Part" | "Seat" | "SpawnLocation" | "SkateboardPlatform" => touch_shape_node(view,&n).is_some(),
-                _ => is_box_node(view,&n),
-            };
+            // A box collision mesh provides an exact static surface. Dynamic
+            // meshes still need their own center of mass and inertia.
+            let supported = primitive_node(view,&n).is_some() ||
+                (anchored && isa(n.class_name(),"TriangleMeshPart",parents) && explicit_box(&n));
             let group = out.groups.get(&root).and_then(|table| table.body_id(view, &n));
             if listeners.contains(n.id())
                 && anchored
@@ -1987,9 +1988,9 @@ mod tests {
                 {"id":"shaped","class_name":class,"properties":{"Shape":{"$enum":{"value":2}}}}
             ]})).unwrap();
             let view = store.view();
-            assert!(is_box(&view,"block"), "{class}");
+            assert_eq!(moving_shape(&view,"block"),Some(1),"{class}");
             if !matches!(class,"VehicleSeat" | "TrussPart") {
-                assert!(!is_box(&view,"shaped"));
+                assert_eq!(moving_shape(&view,"shaped"),Some(2));
                 assert_eq!(touch_shape(&view,"shaped"), Some(2));
             }
         }
@@ -2138,6 +2139,19 @@ mod tests {
         };
         // In the garage (inside the box, outside the hulls): no touch.
         assert!(!hitbox.overlaps(&torso(-110., 63.)));
+        // Only an explicit Box request should close that gap. Collision
+        // and touch must select the same solid despite retained hull data.
+        for (fidelity,boxed) in [(json!(2),true),(json!({"$enum":{"value":1}}),false),
+            (json!(0),false),(json!(3),false)] {
+            let mut variant=nodes.clone();
+            variant[1]["properties"]["CollisionFidelity"]=fidelity;
+            variant[1]["properties"]["CanCollide"]=json!(true);
+            let store=WorldStore::from_snapshot(&json!({"version":1,"nodes":variant})).unwrap();
+            let scene=Scene::build(&store.view(),&parents);
+            assert_eq!(scene.listeners[0].overlaps(&torso(-110.,63.)),boxed);
+            assert_eq!(scene.colliders[0].supported,boxed);
+            assert_eq!(moving_shape(&store.view(),"1:7"),None);
+        }
         // Through the garage door into the house: touching.
         assert!(hitbox.overlaps(&torso(-117., 45.)));
         // Sweep a small box in listener space. A point in the garage
