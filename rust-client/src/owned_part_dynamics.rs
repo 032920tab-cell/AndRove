@@ -15,6 +15,7 @@ pub(crate) struct Belt {
 #[derive(Debug, Default)]
 pub(crate) struct Loads {
     pub water: Option<std::sync::Arc<crate::save_game::terrain::Liquid>>,
+    pub mesh_volume: Option<f64>,
     pub air: Option<(crate::rust_host::frame_phases::local_physics::OwnedAir,f64)>,
     /// Upward support patches (area, friction, surface velocity) for stacks.
     pub floor_patches: Vec<(f64,f64,[f64;3])>,
@@ -79,7 +80,7 @@ impl Loads {
         let shape=self.primitive.unwrap_or(1);
         let wet=water::received(grid,shape as u8,p.position,&p.rotation,size);
         if wet.fraction<=0. || self.mass<=0. {return false;}
-        let volume=part_mass_properties::primitive_volume(size,shape);
+        let volume=self.mesh_volume.unwrap_or_else(||part_mass_properties::primitive_volume(size,shape));
         let displaced=volume*wet.fraction;
         let ratio=displaced/self.mass;
         // Gravity is integrated later by the motion solver. Evaluate the

@@ -4293,6 +4293,70 @@ mod scene_cache_tests {
     }
 
     #[test]
+    fn owned_mesh_mass_revisions_and_water_use_scaled_volume() {
+        let mut store=created(json!([
+            {"id":"ws","class_name":"Workspace","properties":{"Gravity":120.}},
+            {"id":"m","class_name":"MeshPart","parent":"ws","received_creation_complete":true,
+                "properties":{"CollisionFidelity":2,"Size":{"$vector3":[4,2,2]},"Mass":9.,
+                    "InitialSize":{"$vector3":[2,2,2]},"UnscaledVolume":1.,
+                    "CustomPhysicalProperties":{"$physical_properties":[1,0,0,1,1]}}}
+        ]));
+        let mut scene=Scene::default();
+        let size=[4.,2.,2.];
+        assert_eq!(scene.body_mass(&store.view(),"m",size),Ok(9.));
+        for (seq,fields,want) in [(3,json!({"UnscaledVolume":3.}),6.),(4,json!({"Mass":7.}),7.),
+            (5,json!({"InitialSize":{"$vector3":[4,2,2]}}),3.)] {
+            store.apply_delta(&json!({"version":1,"delta":true,"sequence":seq,"actions":[
+                {"kind":"set","sequence":seq,"id":"m","fields":fields}
+            ]})).unwrap();
+            assert_eq!(scene.body_mass(&store.view(),"m",size),Ok(want));
+        }
+        let mut grid=crate::save_game::terrain::Liquid::default();
+        grid.receive(&water_packet(&[1,255,0,0,0,129,7,0]));
+        scene.water=Some(Arc::new(grid));
+        let loads=scene.loads(&store.view(),"m",size).unwrap();
+        let mut p=PartFrame{id:1,position:[-4.,4.,4.],rotation:rove_client_core::physics::IDENTITY_ROTATION,
+            linear:[0.;3],angular:[0.;3]};
+        assert!(loads.water_step(loads.water.as_ref().unwrap(),&mut p,size,120.,1./240.,false));
+        assert!((p.linear[1]-0.5).abs()<1e-8,"{p:?}");
+    }
+
+    #[test]
+    fn owned_block_mesh_falls_and_resized_mesh_uses_received_volume() {
+        let parents=HashMap::from([("MeshPart".into(),"TriangleMeshPart".into()),
+            ("TriangleMeshPart".into(),"BasePart".into())]);
+        let block=json!({"$bytes_hex":"43534750485300000000424c4f434b"});
+        for (config,volume,expected) in [(block,json!({"$number":"nan"}),32.),
+            (Value::Null,json!(2.),8.)] {
+            let store=created(json!([
+                {"id":"ws","class_name":"Workspace","properties":{"Gravity":120.}},
+                {"id":"floor","class_name":"MeshPart","parent":"ws","received_creation_complete":true,
+                    "properties":{"Anchored":true,"CanCollide":true,"Size":{"$vector3":[40,2,40]},
+                        "PhysicalConfigData":"CSGPHS\u{0}\u{0}\u{0}\u{0}BLOCK",
+                        "CustomPhysicalProperties":{"$physical_properties":[1,0,0,1,1]},
+                        "CFrame":{"position":[0,-1,0],"rotation_id":2}}},
+                {"id":"1:1","class_name":"MeshPart","parent":"ws","received_creation_complete":true,
+                    "properties":{"Anchored":false,"CanCollide":true,"Size":{"$vector3":[4,2,2]},
+                        "PhysicalConfigData":config,"CollisionFidelity":if config.is_null(){2}else{0},
+                        "UnscaledVolume":volume,"InitialSize":{"$vector3":[2,2,2]},
+                        "UnscaledCofm":{"$vector3":[0,0,0]},"NetworkOwnerV3":9,
+                        "CustomPhysicalProperties":{"$physical_properties":[2,0,0,1,1]}}}
+            ]));
+            let view=store.view();
+            let mut owner=OwnedPartPoses::default();
+            owner.observe(&[json!({"kind":"OwnedPartCFrame","instance_id":"1:1","received_sequence":view.sequence(),
+                "created_sequence":view.read_only_node("1:1").unwrap().created_sequence(),"received_owner":9,
+                "cframe":{"$cframe":{"position":[0,2,0],"rotation":[1,0,0,0,1,0,0,0,1]}}})]);
+            owner.advance(&view,&parents,9,true,0.);
+            let step=owner.advance(&view,&parents,9,true,0.2);
+            assert_eq!(step.parts.len(),1,"{:?}",owner.simulation.skipped);
+            let p=&step.parts[0];
+            assert!((p.position[1]-1.).abs()<1e-6 && p.linear[1].abs()<1e-6,"{p:?}");
+            assert_eq!(owner.simulation.scene.body_mass(&view,"1:1",[4.,2.,2.]),Ok(expected));
+        }
+    }
+
+    #[test]
     fn owned_mesh_pieces_preserve_the_gap_between_platforms() {
         check_mesh_platforms(1);
     }

@@ -165,10 +165,35 @@ fn explicit_box(node:&ReadOnlyNode) -> bool {
         v.as_i64().or_else(||v["$enum"].as_i64()).or_else(||v["$enum"]["value"].as_i64())==Some(2))
 }
 
+fn mesh_class(class:&str)->bool {
+    matches!(class,"MeshPart"|"UnionOperation"|"PartOperation"|"NegateOperation"|"IntersectOperation")
+}
+
+fn mesh_volume(view:&WorldView,id:&str,size:[f64;3])->Option<f64> {
+    if !view.class_name(id).is_some_and(mesh_class) {return None;}
+    crate::rust_host::geometry::part_mass_properties::scaled_mesh_geometry(
+        size,view.get_property(id,"InitialSize").as_ref(),view.get_property(id,"UnscaledVolume").as_ref()
+    ).map(|(_,v)|f64::from(v))
+}
+
+fn block_marker(node:&ReadOnlyNode)->bool {
+    node.small_property("PhysicalConfigData").is_some_and(|v|
+        v.as_str()==Some("CSGPHS\0\0\0\0BLOCK") ||
+        v["$bytes_hex"].as_str().is_some_and(|s|s.eq_ignore_ascii_case("43534750485300000000424c4f434b")))
+}
+
 fn primitive_node(view:&WorldView,node:&ReadOnlyNode) -> Option<i64> {
     match node.class_name() {
         "Part" | "Seat" | "SpawnLocation" | "SkateboardPlatform" | "VehicleSeat" |
         "TrussPart" | "WedgePart" | "CornerWedgePart" => touch_shape_node(view,node),
+        class if mesh_class(class) && (explicit_box(node) || block_marker(node)) => {
+            // Do not rotate an off-center mesh around its bounds center.
+            if node.property_f64("UnscaledVolume").is_some_and(|v|v>0.) &&
+                node.has_property("UnscaledCofm") && node.property_vec3("UnscaledCofm")!=Some([0.;3]) {
+                return None;
+            }
+            Some(1)
+        }
         _=>None,
     }
 }
@@ -1245,10 +1270,9 @@ impl Scene {
             };
             let anchored = field(view, n.id(), "Anchored") == Some(json!(true));
             let bounds = node_bounds(view, &n);
-            // A box collision mesh provides an exact static surface. Dynamic
-            // meshes still need their own center of mass and inertia.
-            let supported = primitive_node(view,&n).is_some() ||
-                (anchored && isa(n.class_name(),"TriangleMeshPart",parents) && explicit_box(&n));
+            let supported = if anchored && mesh_class(n.class_name()) {
+                explicit_box(&n) || block_marker(&n)
+            } else {primitive_node(view,&n).is_some()};
             let group = out.groups.get(&root).and_then(|table| table.body_id(view, &n));
             if listeners.contains(n.id())
                 && anchored
@@ -1771,6 +1795,7 @@ impl Scene {
             if let Some(old) = angular.replace(drive) { extra_angular.push(old); }
         }
         Ok(Loads { primitive, floor_patches:Vec::new(), ceiling_patches:Vec::new(), wall_patches:Vec::new(), stack_pressure:0., peers:Vec::new(), shapes: Vec::new(), hulls:Vec::new(), belts: Vec::new(), contacts: Vec::new(), acceleration, servo, extra_linear, local_linear, local_angular, angular,
+            mesh_volume:water.as_ref().and_then(|_|mesh_volume(view,id,size)),
             water, air, extra_angular, inverse_moments, wedge, world_moments, velocity_drives, mass, orientations, positions })
     }
 
@@ -1923,7 +1948,7 @@ impl Scene {
         let current = revision("CurrentPhysicalProperties");
         if let Some(mass) = view.get_property(id,"Mass").filter(|v| allow_mass && !v.is_null()) {
             let report = revision("Mass");
-            if report >= material.max(current) && ["Size","size","Shape","shape"]
+            if report >= material.max(current) && ["Size","size","Shape","shape","InitialSize","UnscaledVolume"]
                 .into_iter().all(|key| revision(key) <= report) {
                 return mass.as_f64().filter(|m| m.is_finite() && *m > 0.).map(Physical::Mass).ok_or(missing);
             }
@@ -1999,8 +2024,9 @@ impl Scene {
 
     pub fn body_mass(&self, view: &WorldView,id: &str,size: [f64;3]) -> Result<f64,&'static str> {
         let missing = "body_velocity_mass_unavailable";
-        let volume = || crate::rust_host::geometry::part_mass_properties::primitive_volume(
-            size,moving_shape(view,id).unwrap_or(1));
+        let volume = || mesh_volume(view,id,size).unwrap_or_else(||
+            crate::rust_host::geometry::part_mass_properties::primitive_volume(
+                size,moving_shape(view,id).unwrap_or(1)));
         let mass = match self.physical(view,id,true)? {
             Physical::Mass(m) => m,
             Physical::Surface(p) => p[0] * volume(),
@@ -2321,7 +2347,7 @@ mod tests {
             let scene=Scene::build(&store.view(),&parents);
             assert_eq!(scene.listeners[0].overlaps(&torso(-110.,63.)),boxed);
             assert_eq!(scene.colliders[0].supported,boxed);
-            assert_eq!(moving_shape(&store.view(),"1:7"),None);
+            assert_eq!(moving_shape(&store.view(),"1:7"),boxed.then_some(1));
         }
         // Through the garage door into the house: touching.
         assert!(hitbox.overlaps(&torso(-117., 45.)));

@@ -4126,6 +4126,15 @@ impl PackedProperties {
             .is_some_and(|(pv, _)| !small_lacks(pv, key) && select_packed_path(pv, &[key]).is_some())
     }
 
+    pub(crate) fn get_small(&self, key: &str) -> Option<Value> {
+        if let Some(ov) = &self.overflow {
+            if ov.large.iter().any(|(name, v)| name.as_ref() == key && v.expanded >= 256) {
+                return None;
+            }
+        }
+        self.get(key)
+    }
+
     pub fn get(&self, key: &str) -> Option<Value> {
         if let Some(slice) = self.typed_slice(key) {
             return Some(decode_typed_value(slice));

@@ -2183,6 +2183,8 @@ fn is_revision_tracked_property(key: &str) -> bool {
             | "AssemblyAngularVelocity"
             | "RotVelocity"
             | "Mass"
+            | "InitialSize"
+            | "UnscaledVolume"
             | "Size"
             | "size"
             | "Shape"
@@ -2756,6 +2758,12 @@ impl ReadOnlyNode {
     /// an absent property returns `None`.
     pub fn property(&self, key: &str) -> Option<Value> {
         self.0.property(key)
+    }
+
+    /// Probe a short marker without expanding separately stored large payloads.
+    /// Returns None for a missing property or a skipped large value.
+    pub fn small_property(&self, key: &str) -> Option<Value> {
+        self.0.properties.get_small(key)
     }
 
     /// Check whether `key` is present in the node's property map (including

@@ -383,6 +383,12 @@ fn mesh_geometry(
     if !is_triangle_mesh(class) {
         return None;
     }
+    scaled_mesh_geometry(size,initial,unscaled)
+}
+
+pub(crate) fn scaled_mesh_geometry(
+    size: [f64;3], initial: Option<&Json>, unscaled: Option<&Json>,
+) -> Option<([f32;3],f32)> {
     let unscaled = unscaled?.as_f64().filter(|v| v.is_finite() && *v > 0.)? as f32;
     let initial = vector3(initial?)?;
     if initial.iter().any(|v| !v.is_finite() || *v <= 0.) {
