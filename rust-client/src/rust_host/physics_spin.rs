@@ -487,6 +487,39 @@ pub(super) fn sensor_pair(
     false
 }
 
+fn owned_flight(start: &crate::owned_part_poses::PartFrame, end: [f64;3], size: [f64;3], dt: f64) -> Flight {
+    let part = Solid { position: start.position, rotation: start.rotation, size, shape: 1 };
+    let delta = sub3(end, start.position);
+    let tumble = if start.angular == [0.;3] {
+        None
+    } else {
+        let moments: [f64;3] = std::array::from_fn(|i|
+            (size[(i+1)%3].powi(2) + size[(i+2)%3].powi(2)) / 12.);
+        let tensor = std::array::from_fn(|i| std::array::from_fn(|j| if i == j { moments[i] } else { 0. }));
+        FreeSpin::from_tensor(start.rotation, start.angular, tensor, len3(start.angular))
+    };
+    Flight { part, center: start.position, angular: start.angular,
+        linear: scale3(delta, dt.recip()), offset: 0., tumble }
+}
+
+pub(crate) fn owned_sensor_separates(
+    start: &crate::owned_part_poses::PartFrame, end: [f64;3], size: [f64;3], dt: f64,
+    target: &crate::owned_part_scene::Item,
+) -> bool {
+    // The overlap interval for two translating convex shapes is convex.
+    // Rotation and disconnected hulls can instead leave and re-enter.
+    if start.angular == [0.;3] && target.hulls.is_none() { return false; }
+    let flight = owned_flight(start, end, size, dt);
+    let rate = flight.tumble.as_ref().map_or_else(|| len3(start.angular), |s| s.angular_bounds().0);
+    let mut count = (rate * dt / (std::f64::consts::PI / 16.)).ceil().clamp(2., 128.) as usize;
+    if target.hulls.is_some() {
+        let width = size.into_iter().fold(f64::INFINITY, f64::min);
+        count = count.max((len3(sub3(end, start.position))*2./width).ceil().min(128.) as usize);
+    }
+    let mut cursor = SpinCursor::default();
+    (1..count).any(|i| !target.overlaps(&flight.sample(dt*i as f64/count as f64, &mut cursor).0))
+}
+
 pub(crate) fn owned_sensor_crosses(
     start: &crate::owned_part_poses::PartFrame, end: [f64;3], size: [f64;3], dt: f64,
     target: &crate::owned_part_scene::Item,
@@ -495,21 +528,9 @@ pub(crate) fn owned_sensor_crosses(
     let reach = len3(size)*0.5 + len3(bounds.half_size) + 1e-6;
     if (0..3).any(|i| bounds.center[i] < start.position[i].min(end[i]) - reach
         || bounds.center[i] > start.position[i].max(end[i]) + reach) { return false; }
-    let part = Solid { position: start.position, rotation: start.rotation, size, shape: 1 };
     let post = Solid { position: bounds.center, rotation: bounds.rotation,
         size: scale3(bounds.half_size, 2.), shape };
-    let delta = sub3(end, start.position);
-    let tumble = if start.angular == [0.;3] {
-        if delta == [0.;3] { return false; }
-        None
-    } else {
-        let moments: [f64;3] = std::array::from_fn(|i|
-            (size[(i+1)%3].powi(2) + size[(i+2)%3].powi(2)) / 12.);
-        let tensor = std::array::from_fn(|i| std::array::from_fn(|j| if i == j { moments[i] } else { 0. }));
-        FreeSpin::from_tensor(start.rotation, start.angular, tensor, len3(start.angular))
-    };
-    let moving = Flight { part, center: start.position, angular: start.angular,
-        linear: scale3(delta, dt.recip()), offset: 0., tumble };
+    let moving = owned_flight(start, end, size, dt);
     if let Some(hulls) = &target.hulls {
         let mesh = geometry::FixedGeometry::from_hulls(hulls.scaled_to(post.size));
         return mesh_interval(&mesh, None, dt, moving.speed_bound() + len3(moving.linear),

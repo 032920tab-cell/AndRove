@@ -713,19 +713,29 @@ impl Simulation {
                                     crate::rust_host::frame_phases::local_physics::owned_sensor_crosses(
                                         start, *end, size, *duration, target));
                             let touched = started_inside || swept;
+                            let reentered = started_inside && overlaps && path.iter().any(|(start, end, duration)| {
+                                !target.overlaps(&PosedPrimitive {
+                                    position: start.position, rotation: start.rotation, ..query
+                                }) || crate::rust_host::frame_phases::local_physics::owned_sensor_separates(
+                                    start, *end, size, *duration, target)
+                            });
                             if let Some(other) = parse_guid(&target.id) {
                                 let first = ((body.frame.id >> 32) as u32, body.frame.id as u32);
                                 if self.contact_samples.len() < 8 &&
-                                    ((!was_active && touched) || overlaps != (was_active || touched)) {
+                                    (reentered || (!was_active && touched) || overlaps != (was_active || touched)) {
                                     self.contact_samples.push(json!({"source":id,"target":target.id,
                                         "at_seconds":now,"start":step_start.position,"end":body.frame.position,
                                         "target_center":bounds.center,"target_half_size":bounds.half_size,
                                         "source_size":size,"source_owner":scene::field(view,&id,"NetworkOwnerV3"),
                                         "client_scope":scope,"was_active":was_active,
                                         "started_inside":started_inside,"ended_inside":overlaps,
-                                        "swept":swept}));
+                                        "swept":swept,"reentered":reentered}));
                                 }
                                 if !was_active && touched { transitions.push((first,other,true)); }
+                                if reentered {
+                                    transitions.push((first, other, false));
+                                    transitions.push((first, other, true));
+                                }
                                 if overlaps != (was_active || touched) {
                                     transitions.push((first,other,overlaps));
                                 }

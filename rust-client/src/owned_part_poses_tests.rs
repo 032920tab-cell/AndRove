@@ -421,6 +421,40 @@ fn owned_part_wire_matches_independent_python_and_constructor_catalog() {
 }
 
 #[test]
+fn owned_sensor_reentry_preserves_order_and_active_state() {
+    for (x, spin, expected) in [
+        (2., std::f64::consts::PI*240., 2),
+        (2., std::f64::consts::TAU*240., 2),
+        (0., std::f64::consts::TAU*240., 0),
+    ] {
+        let mut store = contact_world();
+        store.apply_delta(&json!({"version":1,"delta":true,"sequence":17,"actions":[
+            {"kind":"set","sequence":15,"id":"workspace","fields":{"Gravity":0.}},
+            {"kind":"set","sequence":16,"id":"1:7","fields":{"Size":{"$vector3":[6.,0.1,0.1]},
+                "ReplicationPV":{"decoded_velocities":[[0.,0.,0.],[0.,0.,spin]]}}},
+            {"kind":"set","sequence":17,"id":"1:8","fields":{"CanCollide":false,"Size":{"$vector3":[0.1,0.1,0.1]}}}
+        ]})).unwrap();
+        let mut sender = OwnedPartPoses::default();
+        let mut command = contact_intent();
+        command["received_sequence"] = json!(17);
+        command["cframe"]["$cframe"]["position"] = json!([x,0.,0.]);
+        sender.observe(&[command]);
+        sender.advance(&store.view(), &parents(), 9, true, 1.);
+        let packet = |state| rove_client_core::replication_out::contact_state_batch(&[
+            ((1,7),(1,8),state)]).unwrap();
+        let first = sender.advance(&store.view(), &parents(), 9, true, 1.+1./240.);
+        assert_eq!(first.contacts, [packet(expected)], "x={x} spin={spin}");
+        let next = sender.advance(&store.view(), &parents(), 9, true, 1.+25./240.);
+        if x == 0. {
+            assert!(next.contacts.is_empty());
+        } else {
+            assert_eq!(next.contacts, [packet(1)]);
+        }
+        assert_eq!(sender.report()["local_dynamics"]["active_contacts"], 1);
+    }
+}
+
+#[test]
 fn owned_motion_reports_transient_sensor_passes_between_clear_poses() {
     for (start, size, linear, spin, crosses) in [
         ([-5.,0.,0.], [0.1;3], [2400.,0.,0.], 0., true),
