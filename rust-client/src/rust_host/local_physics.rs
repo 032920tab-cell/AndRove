@@ -4268,15 +4268,33 @@ fn run_simulation(
         velocity::bind(ctx, &mut assemblies, &member_lookup, may_substep);
         // A pinned reference has no inverse mass, but still carries a
         // reaction. A filtered-out reference supplies only its motion.
+        let mut selected_pins = None;
         for body in &mut assemblies {
             for mover in &mut body.movers {
                 let Some(frame) = mover.frame() else { continue };
                 let Some(part) = frame.reaction_part() else { continue };
-                if frame.bound_body().is_some() || filter_parts.is_some_and(|f| !f.contains(part)) {
-                    continue;
-                }
+                if frame.bound_body().is_some() { continue; }
                 let index = root_set[part];
                 if scene.pinned.binary_search(&index).is_ok() || read_bool(ctx,part,"Anchored") == Some(true) {
+                    // StepPhysics selects whole rigid assemblies. Expand
+                    // fixed components lazily, once per filtered step.
+                    if let Some(filter) = filter_parts.filter(|f| !f.contains(part)) {
+                        if !graph.incident.contains_key(part) { continue; }
+                        let included = selected_pins.get_or_insert_with(|| {
+                            let mut seen = HashSet::default();
+                            let mut pins = HashSet::<&str, foldhash::fast::RandomState>::default();
+                            for id in filter {
+                                if !root_set.contains_key(id.as_str()) || scene.moving_part(root_set,id).is_some() {
+                                    continue;
+                                }
+                                if let Ok(others) = graph.connected_ids(id,&mut seen) {
+                                    pins.extend(others);
+                                }
+                            }
+                            pins
+                        });
+                        if !included.contains(part) { continue; }
+                    }
                     readings[frame.slot].1.fixed_reaction = true;
                     if let MoverSpec::AlignPosition(d) = mover {
                         d.bind_fixed_arm(ctx,&scan.parts[index]);

@@ -4532,6 +4532,43 @@ fn anchored_alignment_reports_the_support_lever_not_the_driver_lever() {
 }
 
 #[test]
+fn filtered_drive_support_selection_follows_a_weld_chain() {
+    run(r#"
+        local anchor = body(10)
+        anchor.Anchored = true
+        local mid = body(12)
+        local tip,b = body(14)
+        local function weld(x,y)
+            local w = Instance.new("WeldConstraint",x)
+            w.Part0,w.Part1 = x,y
+            return w
+        end
+        weld(anchor,mid)
+        local link = weld(mid,tip)
+        local d = linear()
+        d.Attachment1 = b
+        d.RelativeTo = Enum.ActuatorRelativeTo.Attachment1
+        d.VectorVelocity = v(20,0,0)
+        d.ReactionForceEnabled = true
+        d.ForceLimitsEnabled = true
+        d.MaxForce = 24
+        for _,part in {tip,anchor,mid} do
+            workspace:StepPhysics(1/60,{p,part})
+            near(d:GetDebugAppliedForce(1),v(-24,0,0),"welded support")
+            near(tip.Position,v(14,50,0),"pinned tip")
+        end
+        workspace:StepPhysics(1/60,{p})
+        near(d:GetDebugAppliedForce(1),Vector3.zero,"excluded chain")
+        link.Enabled=false
+        workspace:StepPhysics(1/60,{p,anchor})
+        near(d:GetDebugAppliedForce(1),Vector3.zero,"disconnected tip")
+        link.Enabled=true
+        workspace:StepPhysics(1/60,{p,anchor})
+        near(d:GetDebugAppliedForce(1),v(-24,0,0),"reconnected tip")
+    "#);
+}
+
+#[test]
 fn anchored_drive_support_reports_load_only_when_included() {
     run(r#"
         local q,b = body(10)
