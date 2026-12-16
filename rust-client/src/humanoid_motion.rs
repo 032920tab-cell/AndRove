@@ -450,6 +450,7 @@ impl Motion {
         // The foot cast assumes uninterrupted horizontal travel. Before
         // committing to a fast landing, check for walls that divert it.
         // Recast from each impact with the remaining tangent and fall time.
+        let mut clear_end = None;
         if !was_grounded && fall > 0. && dt > 0. && (world.len() > 1 || input.floor_hint.is_some()) {
             let mut path = v.map(|s| s.clamp(-speed_limit, speed_limit));
             let mut origin = self.position;
@@ -463,13 +464,13 @@ impl Motion {
                 if (path[0] * path[0] + path[2] * path[2]) * until * until < body_radius(dims).powi(2) {
                     break;
                 }
-                let mut target = [origin[0] + path[0] * until, height, origin[2] + path[2] * until];
-                let mut first = None;
-                let mut probe = path;
-                sweep_body_sides(world, origin, &mut target, &mut probe, dims, scratch, &mut |_, c| {
-                    if first.is_none() { first = c; }
-                });
-                let Some(hit) = first else { break };
+                let target = [origin[0] + path[0] * until, height, origin[2] + path[2] * until];
+                let Some((_, hit)) = first_side_hit(world, origin, target, path, dims, scratch) else {
+                    // Reuse only the original unbroken segment. A slide
+                    // starts elsewhere and still needs full resolution.
+                    if origin == self.position { clear_end = Some(target); }
+                    break;
+                };
                 let elapsed = until * hit.fraction;
                 let vy = path[1] + (end_vy - path[1]) * (elapsed / remaining);
                 origin[1] += (path[1] + vy) * 0.5 * elapsed;
@@ -834,11 +835,13 @@ impl Motion {
                 } else {
                     Some((incoming_y, incoming_y + (end_vy - incoming_y) * fraction))
                 };
-                sweep_body_sides(world, start, &mut clipped, &mut flight, dims, scratch, &mut |id, hit| {
-                    let mut hit = correct_side(id, hit, speeds, duration);
-                    if let Some(c) = &mut hit { c.fraction = offset + duration * c.fraction; }
-                    touch(id, hit);
-                });
+                if start != self.position || clear_end != Some(at) {
+                    sweep_body_sides(world, start, &mut clipped, &mut flight, dims, scratch, &mut |id, hit| {
+                        let mut hit = correct_side(id, hit, speeds, duration);
+                        if let Some(c) = &mut hit { c.fraction = offset + duration * c.fraction; }
+                        touch(id, hit);
+                    });
+                }
                 for axis in [0, 2] {
                     p[axis] += clipped[axis] - at[axis];
                 }
@@ -853,11 +856,13 @@ impl Motion {
                 offset = fraction;
                 remaining_arc = None;
             }
-            sweep_body_sides(world, start, &mut p, &mut v, dims, scratch, &mut |id, hit| {
-                let mut hit = correct_side(id, hit, remaining_arc, 1. - offset);
-                if let Some(c) = &mut hit { c.fraction = offset + (1. - offset) * c.fraction; }
-                touch(id, hit);
-            });
+            if start != self.position || clear_end != Some(p) {
+                sweep_body_sides(world, start, &mut p, &mut v, dims, scratch, &mut |id, hit| {
+                    let mut hit = correct_side(id, hit, remaining_arc, 1. - offset);
+                    if let Some(c) = &mut hit { c.fraction = offset + (1. - offset) * c.fraction; }
+                    touch(id, hit);
+                });
+            }
         }
         // Resolution visits the deepest overlap first, not necessarily
         // the first impact. Replay once, matching each wall by collider.
@@ -1036,6 +1041,71 @@ fn body_capsule(p: Vec3, dims: &Dimensions) -> (f64, f64, f64) {
 
 const MAX_SIDE_HITS: usize = 4;
 
+#[cfg(test)]
+thread_local! {
+    static SIDE_QUERIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn first_side_hit(
+    world: &CollisionWorld, start: Vec3, end: Vec3, velocity: Vec3,
+    dims: &Dimensions, scratch: &mut Vec<u32>,
+) -> Option<(u32, BodyContact)> {
+    let delta: Vec3 = std::array::from_fn(|i| end[i] - start[i]);
+    let horizontal = delta[0] * delta[0] + delta[2] * delta[2];
+    if horizontal < 1e-16 { return None; }
+    let length = (horizontal + delta[1] * delta[1]).sqrt();
+    let dir = delta.map(|d| d / length);
+    let (low, high, radius) = body_capsule(start, dims);
+    let mut lo = std::array::from_fn(|i| start[i].min(end[i]) - radius);
+    let mut hi = std::array::from_fn(|i| start[i].max(end[i]) + radius);
+    lo[1] = low + delta[1].min(0.) - radius;
+    hi[1] = high + delta[1].max(0.) + radius;
+    #[cfg(test)]
+    SIDE_QUERIES.with(|n| n.set(n.get() + 1));
+    world.query(lo, hi, scratch);
+    let mut limit = length;
+    let mut best = None;
+    for &id in scratch.iter() {
+        let shape = world.collider(id);
+        // Sweeping a vertical capsule against a yawed box is equivalent
+        // to sweeping one sphere against the box extended by the capsule
+        // axis. This closes gaps between samples on thin rails and avoids
+        // repeating the same cast up a tall wall.
+        if shape.kind == crate::collision_world::ShapeKind::Block
+            && shape.rotation[1] == 0. && shape.rotation[7] == 0.
+        {
+            let half_axis = 0.5 * (high - low);
+            let mut extended = *shape;
+            extended.half[1] += half_axis;
+            let mut center = [start[0], low + half_axis, start[2]];
+            if let Some((t, n)) = extended.sphere_impact(center, dir, radius, limit) {
+                if n[1].abs() < 0.3 && dir[0] * n[0] + dir[2] * n[2] < -1e-9 {
+                    // Map the hit on the extended face back to the actual
+                    // collider so contact forces use the correct lever arm.
+                    let y = center[1] + dir[1] * t - radius * n[1];
+                    center[1] += y.clamp(shape.minimum[1], shape.maximum[1]) - y;
+                    limit = t;
+                    best = Some((id, center, n));
+                }
+            }
+            continue;
+        }
+        let bottom = [start[0], low, start[2]];
+        if let Some((t, n, y)) = shape.capsule_impact(bottom, high - low, dir, radius, limit) {
+            if n[1].abs() < 0.3 && dir[0] * n[0] + dir[2] * n[2] < -1e-9 {
+                limit = t;
+                best = Some((id, [start[0], y, start[2]], n));
+            }
+        }
+    }
+    let (id, center, normal) = best?;
+    Some((id, BodyContact {
+        point: std::array::from_fn(|i| center[i] + dir[i] * limit - radius * normal[i]),
+        position: std::array::from_fn(|i| start[i] + dir[i] * limit),
+        normal, velocity, fraction: limit / length,
+    }))
+}
+
 /// Clip only lateral motion. Floor probes and the head sweep own vertical
 /// motion. Recast the remaining tangent so the next wall can stop a slide.
 fn sweep_body_sides(
@@ -1044,59 +1114,12 @@ fn sweep_body_sides(
 ) {
     let mut elapsed = 0.;
     for _ in 0..MAX_SIDE_HITS {
-        let delta: Vec3 = std::array::from_fn(|i| end[i] - start[i]);
-        let horizontal = delta[0] * delta[0] + delta[2] * delta[2];
-        if horizontal < 1e-16 { return; }
-        let length = (horizontal + delta[1] * delta[1]).sqrt();
-        let dir = delta.map(|d| d / length);
-        let (low, high, radius) = body_capsule(start, dims);
-        let mut lo = std::array::from_fn(|i| start[i].min(end[i]) - radius);
-        let mut hi = std::array::from_fn(|i| start[i].max(end[i]) + radius);
-        lo[1] = low + delta[1].min(0.) - radius;
-        hi[1] = high + delta[1].max(0.) + radius;
-        world.query(lo, hi, scratch);
-        let mut limit = length;
-        let mut best = None;
-        for &id in scratch.iter() {
-            let shape = world.collider(id);
-            // Sweeping a vertical capsule against a yawed box is equivalent
-            // to sweeping one sphere against the box extended by the capsule
-            // axis. This closes gaps between samples on thin rails and avoids
-            // repeating the same cast up a tall wall.
-            if shape.kind == crate::collision_world::ShapeKind::Block
-                && shape.rotation[1] == 0. && shape.rotation[7] == 0.
-            {
-                let half_axis = 0.5 * (high - low);
-                let mut extended = *shape;
-                extended.half[1] += half_axis;
-                let mut center = [start[0], low + half_axis, start[2]];
-                if let Some((t, n)) = extended.sphere_impact(center, dir, radius, limit) {
-                    if n[1].abs() < 0.3 && dir[0] * n[0] + dir[2] * n[2] < -1e-9 {
-                        // Map the hit on the extended face back to the actual
-                        // collider so contact forces use the correct lever arm.
-                        let y = center[1] + dir[1] * t - radius * n[1];
-                        center[1] += y.clamp(shape.minimum[1], shape.maximum[1]) - y;
-                        limit = t;
-                        best = Some((id, center, n));
-                    }
-                }
-                continue;
-            }
-            let bottom = [start[0], low, start[2]];
-            if let Some((t, n, y)) = shape.capsule_impact(bottom, high - low, dir, radius, limit) {
-                if n[1].abs() < 0.3 && dir[0] * n[0] + dir[2] * n[2] < -1e-9 {
-                    limit = t;
-                    best = Some((id, [start[0], y, start[2]], n));
-                }
-            }
-        }
-        let Some((id, center, normal)) = best else { return };
-        elapsed += (1. - elapsed) * limit / length;
-        start = std::array::from_fn(|i| start[i] + dir[i] * limit);
-        touch(id, Some(BodyContact {
-            point: std::array::from_fn(|i| center[i] + dir[i] * limit - radius * normal[i]),
-            normal, position: start, velocity: *velocity, fraction: elapsed,
-        }));
+        let Some((id, mut hit)) = first_side_hit(world, start, *end, *velocity, dims, scratch) else { return };
+        elapsed += (1. - elapsed) * hit.fraction;
+        hit.fraction = elapsed;
+        start = hit.position;
+        let normal = hit.normal;
+        touch(id, Some(hit));
         let h = normal[0].hypot(normal[2]);
         let n = [normal[0] / h, 0., normal[2] / h];
         let remaining = (end[0] - start[0]) * n[0] + (end[2] - start[2]) * n[2];
@@ -1379,6 +1402,19 @@ mod tests {
             if corner {
                 assert!(hits.iter().any(|&(i, t)| i == 2 && (t - 0.5625).abs() < 1e-6), "{hits:?}");
             }
+        }
+    }
+
+    #[test]
+    fn unobstructed_fast_fall_queries_each_flight_segment_once() {
+        let world = floor_world(vec![block([100., 5., 0.], [1., 10., 10.])]);
+        let fast = Params::new(240., 0., DEFAULT_MAX_SLOPE_ANGLE);
+        for (height, expected) in [(10., 1), (5., 2)] {
+            let mut m = Motion::new([0., height, 0.], [240., -240., 0.], false);
+            SIDE_QUERIES.with(|n| n.set(0));
+            m.step(&world, &r15(), &fast, &input([1., 0., 0.]), 1./60., &mut vec![]);
+            assert_eq!(m.position, [4., (height - 4.).max(3.), 0.]);
+            assert_eq!(SIDE_QUERIES.with(|n| n.get()), expected);
         }
     }
 
