@@ -369,7 +369,7 @@ impl Nearby<'_> {
         ignore: impl Fn(&str) -> bool,
     ) -> Option<[f64; 3]> {
         let mut area = Aabb3::from_center_extents(pos, root_half);
-        area.min[1] -= leg + 0.25;
+        area.min[1] -= leg + motion::LAND_TOLERANCE;
         self.fill(ctx, cols, area, character, ignore);
         let dims = Dimensions { root_half, leg };
         motion::probe_floor(
@@ -377,10 +377,11 @@ impl Nearby<'_> {
             pos,
             &dims,
             params,
-            leg + 0.25,
+            leg + motion::LAND_TOLERANCE,
             &mut self.scratch,
         )
-        .filter(|floor| (pos[1] - root_half[1] - leg - floor.height).abs() <= 0.25)
+        // Permit shallow penetration on spawn, but not a gap below the feet.
+        .filter(|floor| floor.height - (pos[1] - root_half[1] - leg) <= 0.25)
         .map(|floor| {
             let index = self.indices[floor.collider as usize];
             let motion = surface_motion(&mut self.velocity, ctx, cols, index);

@@ -3860,7 +3860,8 @@ fn run_simulation(
                             && read_bool(ctx, id, "CanCollide") == Some(true)
                             && !component().any(|m| no_collide.get(m).is_some_and(|ids| ids.contains(id)))
                             && part_world_aabb(ctx, id).is_some_and(|b| {
-                                (root_pos[1] - root_half[1] - foot_clearance - b.max[1]).abs() <= 0.25
+                                (-0.25..=crate::humanoid_motion::LAND_TOLERANCE)
+                                    .contains(&(root_pos[1] - root_half[1] - foot_clearance - b.max[1]))
                                     && [0, 2].into_iter().all(|i| root_pos[i] + root_half[i] > b.min[i]
                                         && root_pos[i] - root_half[i] < b.max[i])
                             })
@@ -7610,7 +7611,8 @@ pub(crate) fn unsampled_relative_velocity(
     if air || matches!(humanoid_state::observed(ctx, hid)?, Some(3 | 5 | 6)) {
         return Ok(velocity);
     }
-    let Some((hit, point)) = floor_probe(ctx, hid, character, &part)? else { return Ok(velocity) };
+    let published = material.as_ref().is_some_and(|v| !v.is_null());
+    let Some((hit, point)) = floor_probe(ctx, hid, character, &part, published)? else { return Ok(velocity) };
     let base = geometry::velocity_at_point(ctx, &hit.id, point).unwrap_or_else(|_| {
         // Partial snapshots may lack assembly mass or angular velocity.
         let linear = read_vec3_prop(ctx, &hit.id, "AssemblyLinearVelocity").unwrap_or_default();
@@ -7626,6 +7628,7 @@ fn floor_probe(
     hid: &str,
     character: String,
     part: &str,
+    published: bool,
 ) -> mlua::Result<Option<(geometry::RayPick<i64>, [f64; 3])>> {
     let (Some(scene), Some((origin, _)), Some(size)) = (
         joint_graph::world_root(ctx, part),
@@ -7637,7 +7640,9 @@ fn floor_probe(
     use crate::humanoid_motion as motion;
     let half = scale3(size, 0.5);
     let feet = compute_humanoid_foot_clearance(ctx, hid, &character) + half[1];
-    let reach = feet + motion::GROUND_SNAP;
+    // Only a published non-air floor can justify looking farther down
+    // for a support while following stairs. New rigs need actual contact.
+    let reach = feet + if published { motion::GROUND_SNAP } else { motion::LAND_TOLERANCE };
     let angle = read_number(ctx, hid, "MaxSlopeAngle").unwrap_or(motion::DEFAULT_MAX_SLOPE_ANGLE);
     let slope = motion::Params::new(0., 0., angle).max_slope_cos;
     let mut filter = geometry::sensor_filter(ctx, &scene, part)?;
@@ -7671,7 +7676,7 @@ fn floor_probe(
 pub(crate) fn unsampled_floor_material(ctx: &world::WorldRef, hid: &str) -> Option<i32> {
     let character = ctx.borrow().nodes.live_parent(hid)?;
     let part = read_ref(ctx, hid, "RootPart")?;
-    let hit = floor_probe(ctx, hid, character, &part).ok()?;
+    let hit = floor_probe(ctx, hid, character, &part, false).ok()?;
     Some(hit.map_or(geometry::terrain_voxels::MATERIAL_AIR, |(hit, _)| hit.material as i32))
 }
 

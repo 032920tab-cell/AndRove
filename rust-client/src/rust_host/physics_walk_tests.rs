@@ -128,7 +128,10 @@ fn unsampled_ledge_support_drives_material_and_relative_velocity_together() {
         check(Enum.Material.Slate,-7)
         local pair=Instance.new("NoCollisionConstraint",scene)
         pair.Part0,pair.Part1=root,lip
+        check(Enum.Material.Air,0)
+        root.CFrame=CFrame.new(0,2,0)
         check(Enum.Material.Grass,3)
+        root.CFrame=CFrame.new(0,3,0)
         pair:Destroy()
         base:Destroy()
         check(Enum.Material.Slate,-7)
@@ -1650,6 +1653,40 @@ fn fixed_floor_summary_tracks_ballistic_touchdown_on_a_corner_probe() {
         assert((first.RelativeVelocity-Vector3.new(3,speed,0)).Magnitude<.001,tostring(first.RelativeVelocity))
         assert(second.RelativeVelocity==-first.RelativeVelocity and second.Point==first.Point)
     "#);
+}
+
+#[test]
+fn airborne_gap_does_not_attach_to_a_belt_before_contact() {
+    for gap in [0.04, 0.34] {
+        run(&format!(r#"
+            workspace.Gravity=0
+            local belt=block(0,19.5,0,12,1,12)
+            belt.Material=Enum.Material.Slate
+            belt.AssemblyLinearVelocity=v(12,0,0)
+            root.CFrame=CFrame.new(0,23+{gap},0)
+            local vy=if {gap}>.1 then -18 else 0
+            root.AssemblyLinearVelocity=v(0,vy,0)
+            h:Move(Vector3.zero,false)
+            assert(h.FloorMaterial==Enum.Material.Air,"premature floor before step")
+            assert(math.abs(h:GetRelativeVelocityAtFloor().X)<.001,"premature belt before step")
+            steps(1)
+            assert(h.FloorMaterial==Enum.Material.Air,tostring(h.FloorMaterial))
+            assert((root.Position-v(0,23.04,0)).Magnitude<.0001,tostring(root.Position))
+            assert((root.AssemblyLinearVelocity-v(0,vy,0)).Magnitude<.001,tostring(root.AssemblyLinearVelocity))
+            assert(not table.find(root:GetTouchingParts(),belt))
+            if vy==0 then
+                steps(3)
+                assert((root.Position-v(0,23.04,0)).Magnitude<.0001,tostring(root.Position))
+                h.Jump=true
+                steps(1)
+                assert(math.abs(root.AssemblyLinearVelocity.Y)<.001,"jumped across an air gap")
+            else
+                steps(1)
+                assert(h.FloorMaterial==Enum.Material.Slate)
+                assert(math.abs(root.Position.X-12*(1/60-.04/18))<.0001,tostring(root.Position))
+            end
+        "#));
+    }
 }
 
 #[test]

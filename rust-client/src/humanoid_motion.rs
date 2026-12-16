@@ -36,8 +36,9 @@ pub(crate) const PLATFORM_STANDING: u8 = 14;
 /// How far below the legs a floor still holds a grounded Humanoid (it then
 /// follows the floor down instead of entering Freefall).
 pub(crate) const GROUND_SNAP: f64 = 1.5;
-/// Extra reach of the floor rays for an airborne body (touchdown tolerance).
-const LAND_TOLERANCE: f64 = 0.05;
+/// Roundoff allowance for an airborne crossing. Ground snap only applies
+/// after contact; a gap must not start conveyor transport or clear a fall.
+pub(crate) const LAND_TOLERANCE: f64 = 1e-6;
 /// Height of the head above the root part's top (R6: Head 1 stud on a
 /// 2-stud Torso level with the root; R15's head top is ~1 stud above the root too).
 pub(crate) const HEAD_ABOVE_ROOT: f64 = 1.0;
