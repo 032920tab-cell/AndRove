@@ -1023,6 +1023,34 @@ mod tests {
     }
 
     #[test]
+    fn rolling_bodies_share_coplanar_conveyor_contacts_in_both_orders() {
+        let rotation = rove_client_core::physics::IDENTITY_ROTATION;
+        for order in [-1.,1.] {
+            for (shape,gap,x) in [(0,0.,0.),(2,0.,0.),(2,0.5,0.),(2,0.,1.)] {
+                let sides = [order,-order];
+                let floors = sides.map(|s| OrientedSurface {node_id:format!("belt{s}"),
+                    bounds:OrientedBox::new([(10.+gap)*s,-1.,0.],[10.,1.,10.],rotation).unwrap()});
+                let mut loads = Loads {primitive:Some(shape),contacts:vec![(0.5,0.);2],..Default::default()};
+                for (index,s) in sides.into_iter().enumerate() {
+                    loads.belts.push(Belt { index,center:floors[index].bounds.center,
+                        linear:[0.,0.,s*10.],angular:[0.;3] });
+                }
+                let frame = PartFrame {id:1,position:[x,1.,0.],rotation,linear:[0.;3],angular:[0.;3]};
+                let out = step_traced(&frame,[4.,2.,2.],1./240.,120.,&loads,&floors,&mut |_,_,_| {}).unwrap();
+                assert!((out.linear[2]-x*0.125).abs()<1e-7 && out.linear[1].abs()<1e-7,"{shape} {gap} {x} {out:?}");
+                if shape==0 {
+                    assert_eq!(out.angular,[0.;3]);
+                } else {
+                    let lever = if gap>0. {1.25} else {1.-x*x/4.};
+                    let yaw = -0.25*lever/(19./12.);
+                    assert!((out.angular[1]-yaw).abs()<1e-6,"{out:?}");
+                    assert!((out.angular[0]+x*0.25).abs()<1e-6,"{out:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn owned_cylinder_impact_balances_pitch_within_contact_patch() {
         let floor = OrientedSurface {node_id:"ground".into(),
             bounds:OrientedBox::new([0.,-1.,0.],[50.,1.,50.],rove_client_core::physics::IDENTITY_ROTATION).unwrap()};

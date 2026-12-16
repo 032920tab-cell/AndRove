@@ -790,37 +790,17 @@ pub(crate) fn owned_box_flight(
     // Recheck every substep so a departing body immediately loses support.
     let mut resting = Vec::new();
     let mut patches = Vec::new();
+    let mut round_contacts = Vec::new();
     let mut traction = [0.;3];
+    let axle = [part.rotation[0],part.rotation[3],part.rotation[6]];
     for index in 0..surfaces.len() {
         let fixed = obstacle(index);
         let Some((face, depth)) = round::member_contact(&part, &fixed, frame.linear) else { continue };
         let n = face.normal;
-        let axle = [part.rotation[0],part.rotation[3],part.rotation[6]];
         let rolling = shape==2 && dot3(axle,n).abs()<1e-7 && face.length>1e-7
-            && dot3(cross3(mid,axle),n).abs()<1e-8
-            && dot3(sub3(face.point,part.position),axle).abs()<=face.length*0.5+1e-7;
+            && dot3(cross3(mid,axle),n).abs()<1e-8;
         if (shape==0 || rolling) && depth <= 0.05 && dot3(frame.linear,n).abs() <= 1e-8 {
-            let radius = if rolling { size[1].min(size[2])*0.5 }
-                else { size.into_iter().fold(f64::INFINITY,f64::min)*0.5 };
-            let arm = scale3(n,-radius);
-            let load = (-dot3(acceleration,n)).max(0.);
-            acceleration = add3(acceleration,scale3(n,load));
-            // Along the cylinder axle the pressure center can shift to
-            // balance pitch. Only transverse slip drives axial rotation.
-            let free_spin = add3(frame.angular,scale3(add3(kick,traction),dt));
-            let free = add3(frame.linear,scale3(acceleration,dt));
-            let slip = sub3(add3(free,cross3(free_spin,arm)),loads.belt(index,face.point,n));
-            let tangent = sub3(slip,scale3(n,dot3(slip,n)));
-            let mu = loads.contacts.get(index).map_or(0.,|p| p.0);
-            let limit = mu*load;
-            let response = 1.+radius*radius/moments[0];
-            let axial = if rolling { scale3(axle,dot3(tangent,axle)) } else { [0.;3] };
-            let request = add3(axial,scale3(sub3(tangent,axial),1./response));
-            let drag = scale3(request,-(limit/len3(request).max(1e-12)).min(1./dt));
-            acceleration = add3(acceleration,drag);
-            let turn = scale3(cross3(arm,drag),1./moments[0]);
-            traction = add3(traction,if rolling { scale3(axle,dot3(turn,axle)) } else { turn });
-            resting.push(index);
+            round_contacts.push((index,face));
             continue;
         }
         if face.area <= 0. || depth > 0.05 || dot3(frame.linear, n).abs() > 1e-8
@@ -830,6 +810,52 @@ pub(crate) fn owned_box_flight(
         let foot = sub3(part.position, scale3(n, size[axis] * 0.5));
         let centered = supports_foot(&fixed,foot,1e-6);
         patches.push((index,face,foot,axis,centered));
+    }
+    for &(index,face) in &round_contacts {
+        if resting.contains(&index) { continue; }
+        let n = face.normal;
+        let rolling = shape==2;
+        let plane = || round_contacts.iter().filter(|(_,p)| dot3(n,p.normal)>1.-1e-8
+            && dot3(n,sub3(p.point,face.point)).abs()<1e-6);
+        let mut total = 0.;
+        let (mut lo,mut hi) = (f64::INFINITY,f64::NEG_INFINITY);
+        for (_,p) in plane() {
+            let offset = dot3(sub3(p.point,part.position),axle);
+            lo = lo.min(offset-p.length*0.5);
+            hi = hi.max(offset+p.length*0.5);
+            total += if rolling { p.length } else { 1. };
+        }
+        // A gap can support an axle, but a single overhanging end must tip.
+        if rolling && (lo>1e-7 || hi< -1e-7) { continue; }
+        let load = (-dot3(acceleration,n)).max(0.);
+        acceleration = add3(acceleration,scale3(n,load));
+        let free_spin = add3(frame.angular,scale3(add3(kick,traction),dt));
+        let free = add3(frame.linear,scale3(acceleration,dt));
+        for &(index,face) in plane() {
+            resting.push(index);
+            if load<=0. { continue; }
+            let share = if rolling { face.length/total } else { 1./total };
+            let offset = if rolling && share<1. { dot3(sub3(face.point,part.position),axle) } else { 0. };
+            let radius = if rolling { size[1].min(size[2])*0.5 }
+                else { size.into_iter().fold(f64::INFINITY,f64::min)*0.5 };
+            let arm = add3(scale3(n,-radius),scale3(axle,offset));
+            // Along the cylinder axle the pressure center can shift to
+            // balance pitch. Only transverse slip drives axial rotation.
+            let slip = sub3(add3(free,cross3(free_spin,arm)),loads.belt(index,face.point,n));
+            let tangent = sub3(slip,scale3(n,dot3(slip,n)));
+            let mu = loads.contacts.get(index).map_or(0.,|p| p.0);
+            let limit = mu*load;
+            let response = 1.+radius*radius/moments[0]+offset*offset/moments[1];
+            let axial = if rolling { scale3(axle,dot3(tangent,axle)) } else { [0.;3] };
+            let request = add3(axial,scale3(sub3(tangent,axial),1./response));
+            let drag = scale3(request,-share*(limit/len3(request).max(1e-12)).min(1./dt));
+            acceleration = add3(acceleration,drag);
+            let torque = cross3(arm,drag);
+            let turn = if rolling {
+                add3(scale3(axle,dot3(torque,axle)/moments[0]),scale3(n,dot3(torque,n)/moments[1]))
+            } else { scale3(torque,1./moments[0]) };
+            traction = add3(traction,turn);
+        }
     }
     for &(index,face,foot,axis,centered) in &patches {
         if resting.contains(&index) { continue; }
