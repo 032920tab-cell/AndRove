@@ -1691,7 +1691,7 @@ mod scene_cache_tests {
                         "VectorVelocity":{"$vector3":[3,0,0]},"MaxForce":480.,"ReactionForceEnabled":react}},
                 {"id":"spin","class_name":"AngularVelocity","parent":"ws","received_creation_complete":true,
                     "properties":{"Attachment0":{"$ref":"a"},"Attachment1":{"$ref":"b"},"RelativeTo":1,
-                        "AngularVelocity":{"$vector3":[3,0,0]},"MaxTorque":640.,"ReactionTorqueEnabled":react}}
+                        "AngularVelocity":{"$vector3":[3,0,0]},"MaxTorque":if reverse { json!({"$number":"inf"}) } else { json!(640.) },"ReactionTorqueEnabled":react}}
             ]));
             let view = store.view();
             let mut owner = OwnedPartPoses::default();
@@ -2229,6 +2229,14 @@ mod scene_cache_tests {
             "PlaneVelocity":{"$vector2":[5.,-8.]},"SecondaryTangentAxis":{"$vector3":[1.,0.,1.]},
             "MaxPlanarAxesForce":{"$vector2":[480.,960.]},"ForceLimitsEnabled":true}));
         advance(&store.view(),[0.,3.,0.],120.,[1.,2.5,-2.]);
+        edit(&mut store,8,json!({"MaxPlanarAxesForce":{"$vector2":[{"$number":"inf"},960.]}}));
+        advance(&store.view(),[0.,3.,0.],120.,[5.,2.5,-2.]);
+        edit(&mut store,9,json!({"VelocityConstraintMode":2,"MaxAxesForce":{"$vector3":[480.,{"$number":"inf"},0.]}}));
+        advance(&store.view(),[0.,0.,7.],0.,[1.,4.,7.]);
+        edit(&mut store,10,json!({"ForceLimitMode":0,"MaxForce":{"$number":"inf"}}));
+        advance(&store.view(),[0.,0.,7.],0.,[3.,4.,0.]);
+        edit(&mut store,11,json!({"VectorVelocity":{"$vector3":[{"$number":"inf"},0.,0.]}}));
+        assert_eq!(scene.loads(&store.view(),"box",[2.;3]).err(),Some("linear_drive_property_unavailable"));
     }
 
     #[test]
@@ -2262,7 +2270,7 @@ mod scene_cache_tests {
         };
         let cap = advance(&store.view(),[0.;3]).unwrap();
         assert!((cap.angular[0]-0.6).abs()<1e-9 && (cap.angular[1]-0.8).abs()<1e-9,"{cap:?}");
-        edit(&mut store,7,json!({"RelativeTo":0,"MaxTorque":3200.}));
+        edit(&mut store,7,json!({"RelativeTo":0,"MaxTorque":{"$number":"inf"}}));
         let local = advance(&store.view(),[0.;3]).unwrap();
         assert!((local.angular[0]+4.).abs()<1e-9 && (local.angular[1]-3.).abs()<1e-9,"{local:?}");
         edit(&mut store,8,json!({"RelativeTo":1,"Attachment1":{"$ref":"b"},"AngularVelocity":{"$vector3":[0.,0.,1.]}}));

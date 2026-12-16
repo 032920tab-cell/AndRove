@@ -57,6 +57,16 @@ fn enum_field(view: &WorldView, id: &str, key: &str, default: i64) -> Option<i64
         None => received::constructor_known(view,id).then_some(default),
     }
 }
+// Positive infinity removes a drive limit, but is never a velocity or pose.
+fn drive_limit(v: &Value) -> Option<f64> {
+    if v["$number"] == "inf" { Some(f64::INFINITY) } else { v.as_f64() }
+}
+
+fn drive_limits(v: &Value) -> Option<[f64;3]> {
+    let [x,y,z] = v.get("$vector3").unwrap_or(v).as_array()?.as_slice() else { return None };
+    Some([drive_limit(x)?,drive_limit(y)?,drive_limit(z)?])
+}
+
 fn vec3_ref(value: &Value) -> Option<[f64; 3]> {
     let values = value.get("$vector3").unwrap_or(value).as_array()?;
     if values.len() != 3 {
@@ -1185,7 +1195,7 @@ impl Scene {
                 row.alignment = alignment;
             } else if spin {
                 let Some(v) = field(view,drive,"AngularVelocity").as_ref().and_then(vec3_ref) else { continue };
-                let Some(cap) = field(view,drive,"MaxTorque").and_then(|x| x.as_f64()) else { continue };
+                let Some(cap) = field(view,drive,"MaxTorque").as_ref().and_then(drive_limit) else { continue };
                 let target = std::array::from_fn(|i| (0..3).map(|j| basis[3*i+j]*v[j]).sum());
                 row.angular = Some((target,cap.max(0.)));
             } else {
@@ -1376,8 +1386,7 @@ impl Scene {
                     if raw == [0.;3] && !spin { continue; }
                     let v: [f64;3] = std::array::from_fn(|i| (0..3).map(|j| basis[3*i+j]*raw[j]).sum());
                     if spin {
-                        let max_torque = field(view,force,"MaxTorque").and_then(|v| v.as_f64())
-                            .filter(|n| n.is_finite()).ok_or(missing)?;
+                        let max_torque = field(view,force,"MaxTorque").as_ref().and_then(drive_limit).ok_or(missing)?;
                         if max_torque > 0. {
                             let target = std::array::from_fn(|i| v[i]+support[i]);
                             if target.iter().any(|x| !x.is_finite() || x.abs() >= 1e9) {
@@ -1487,7 +1496,7 @@ impl Scene {
                 None => field(view,force,"Position").as_ref().and_then(vec3_ref).ok_or(missing)?,
             };
             let limits = if !rigid && enum_field(view,force,"ForceLimitMode",0).ok_or(missing)? == 1 {
-                let f = field(view,force,"MaxAxesForce").as_ref().and_then(vec3_ref)
+                let f = field(view,force,"MaxAxesForce").as_ref().and_then(drive_limits)
                     .ok_or(missing)?.map(|x| x.max(0.));
                 if f == [0.;3] { return Ok(None); }
                 use crate::rust_host::frame_phases::local_physics::ForceFrame;
@@ -1727,7 +1736,8 @@ impl Scene {
             };
             let [x,y] = v.get("$vector2").unwrap_or(&v).as_array().ok_or(missing)?.as_slice()
                 else { return Err(missing) };
-            Ok([x.as_f64().ok_or(missing)?,y.as_f64().ok_or(missing)?,0.])
+            let component = |v:&Value| if key=="MaxPlanarAxesForce" { drive_limit(v) } else { v.as_f64() };
+            Ok([component(x).ok_or(missing)?,component(y).ok_or(missing)?,0.])
         };
         let (dimensions,target,directions) = match mode("VelocityConstraintMode",2)? {
             0 => (1,[number("LineVelocity")?,0.,0.],Some([vector("LineDirection")?,[0.;3]])),
@@ -1742,11 +1752,11 @@ impl Scene {
         if field(view,id,"ForceLimitsEnabled").and_then(|v| v.as_bool()).ok_or(missing)? {
             if dimensions > 1 && mode("ForceLimitMode",0)? == 1 {
                 let limits = if dimensions == 2 { pair("MaxPlanarAxesForce",1000.)? }
-                    else { vector("MaxAxesForce")? };
+                    else { field(view,id,"MaxAxesForce").as_ref().and_then(drive_limits).ok_or(missing)? };
                 if limits.iter().all(|x| *x <= 0.) { return Ok(None); }
                 caps = Some(limits.map(|x| x.max(0.)));
             } else {
-                cap = number("MaxForce")?;
+                cap = field(view,id,"MaxForce").as_ref().and_then(drive_limit).ok_or(missing)?;
                 if cap <= 0. { return Ok(None); }
             }
         }
