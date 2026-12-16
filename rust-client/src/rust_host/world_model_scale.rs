@@ -114,7 +114,11 @@ pub(crate) fn commit_mesh(
         rows.push(row);
     }
     serde_json::to_writer(&mut budget, &rows).map_err(|_| error())?;
-    let data = w.nodes.data_mut(id).ok_or_else(|| mlua::Error::RuntimeError("Missing MeshPart".into()))?;
+    let data = if fields.keys().all(|key| visual_part_property(key)) {
+        w.nodes.visual_data_mut(id)
+    } else {
+        w.nodes.data_mut(id)
+    }.ok_or_else(|| mlua::Error::RuntimeError("Missing MeshPart".into()))?;
     for (key, value) in fields {
         data.local_overrides.insert(key, value);
     }

@@ -6000,6 +6000,12 @@ fn constrained_limit(ctx: &WorldRef, id: &str, value: &Json) -> Option<Json> {
     }
 }
 
+fn visual_part_property(key: &str) -> bool {
+    matches!(key, "TextureID" | "TextureId" | "TextureContent" | "Transparency"
+        | "LocalTransparencyModifier" | "Reflectance" | "CastShadow" | "Color"
+        | "Color3uint8" | "RenderFidelity")
+}
+
 fn set_property_value_watched(
     lua: &Lua,
     ctx: &WorldRef,
@@ -6212,8 +6218,7 @@ fn set_property_value_watched(
     if key == "JobId" && world.nodes.class_name(id) == Some("DataModel") {
         return Err(mlua::Error::RuntimeError("JobId is read-only".into()));
     }
-    let visual = matches!(key, "TextureID" | "TextureId" | "TextureContent" | "Transparency"
-        | "LocalTransparencyModifier" | "Reflectance" | "CastShadow")
+    let visual = visual_part_property(key)
         && class.as_deref().is_some_and(|c| class_is_a_pub(c, "BasePart"));
     if key == "Name" || key == "Parent" {
         let node = world.nodes.get_mut(id).unwrap();

@@ -12707,7 +12707,7 @@ mod tests {
     }
 
     #[test]
-    fn sleeping_box_tracks_mesh_replacement_but_not_texture_changes() {
+    fn sleeping_box_tracks_mesh_replacement_but_not_visual_changes() {
         let (lua, ctx, sched) = setup_world(Vec::new());
         lua.load(r#"
             local model=Instance.new("Model")
@@ -12724,6 +12724,8 @@ mod tests {
             shelf.CanTouch=false
             shelf.Size=Vector3.new(12,2,12)
             shelf.CFrame=CFrame.new(0,8,0)
+            paint=Instance.new("MeshPart")
+            paint.TextureID='rbxassetid://456'
             box=Instance.new("Part",workspace)
             box.Size=Vector3.new(2,2,2)
             box.CFrame=CFrame.new(0,14,0)
@@ -12743,10 +12745,25 @@ mod tests {
         "#).exec().unwrap();
         pump_frames(&lua, &ctx, &sched, 5, 1./60.);
         let after = state.borrow().runs;
-        lua.load("shelf:ApplyMesh(rails)").exec().unwrap();
+        lua.load(r#"
+            shelf.Color=Color3.new(1,0,0)
+            shelf.BrickColor=BrickColor.new("Bright blue")
+            assert(shelf.BrickColor==BrickColor.new("Bright blue"))
+        "#).exec().unwrap();
+        pump_frames(&lua, &ctx, &sched, 5, 1./60.);
+        let colored = state.borrow().runs;
+        lua.load("shelf:ApplyMesh(paint); assert(shelf.TextureID==paint.TextureID)").exec().unwrap();
+        pump_frames(&lua, &ctx, &sched, 5, 1./60.);
+        let painted = state.borrow().runs;
+        lua.load(r#"
+            rails.TextureID='rbxassetid://789'
+            shelf:ApplyMesh(rails)
+            assert(shelf.TextureID==rails.TextureID)
+        "#).exec().unwrap();
         pump_frames(&lua, &ctx, &sched, 40, 1./60.);
         lua.load("assert(math.abs(box.Position.Y-1)<.01,box.Position.Y)").exec().unwrap();
         assert_eq!(after, before, "texture change woke the resting box");
+        assert_eq!((colored, painted), (after, after), "color or texture-only ApplyMesh woke the resting box");
     }
 
     #[test]

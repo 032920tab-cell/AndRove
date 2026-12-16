@@ -132,7 +132,8 @@ pub(super) fn apply(
     for &key in VISIBLE {
         let value = read(ctx, &source, key)?;
         let before = read(ctx, id, key)?;
-        if !world::attribute_value_eq(&before, &value) {
+        let changed = !world::attribute_value_eq(&before, &value);
+        if changed {
             changes.push(key);
             fields.insert(key.to_owned(), value.clone());
         }
@@ -141,7 +142,12 @@ pub(super) fn apply(
             "MeshSize" => "InitialSize",
             _ => continue,
         };
-        if world::stored_property(ctx, id, alias).as_ref() != Some(&value) {
+        // Don't turn a texture-only edit into a physics change by writing
+        // absent wire aliases for unchanged constructor defaults.
+        let stored = world::stored_property(ctx, id, alias);
+        if (changed || stored.is_some() || world::stored_property(ctx, &source, alias).is_some())
+            && stored.as_ref() != Some(&value)
+        {
             fields.insert(alias.to_owned(), value);
         }
     }
