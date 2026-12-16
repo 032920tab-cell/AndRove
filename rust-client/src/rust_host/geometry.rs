@@ -4482,6 +4482,14 @@ fn overlap_query(
             Value::UserData(u) => super::cframe::userdata_value(u)?,
             _ => return Err(err("CFrame expected")),
         };
+        // Preserve the overlap API's size and matrix rules, but validate
+        // partial frames just as Blockcast does instead of using the
+        // identity placeholder stored in the userdata.
+        let cf = if cf.rotation_known {
+            cf
+        } else {
+            part_queries::finite_cframe_arg(lua, &arg0)?
+        };
         // Roblox (checked): a negative or NaN size is no error; the query
         // still finds what contains the box's centre.
         let size = read_vec_any(&arg1)?.map(|x| if x.is_finite() { x.abs() } else { 0. });

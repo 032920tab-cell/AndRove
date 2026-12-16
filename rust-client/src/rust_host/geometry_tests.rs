@@ -609,6 +609,25 @@ fn spatial_test_world(extra_nodes: Vec<serde_json::Value>) -> (mlua::Lua, WorldR
 }
 
 #[test]
+fn box_queries_reject_unresolved_property_rotations() -> mlua::Result<()> {
+    let (lua, _world) = spatial_test_world(vec![]);
+    for selector in [1, 3, 99] {
+        let raw = json!({"$cframe":{"position":[0,0,0],"rotation":selector}});
+        let frame = crate::rust_host::values::from_json(&lua, &raw)?;
+        lua.globals().set("pose", frame)?;
+        lua.globals().set("valid", selector == 3)?;
+        lua.load(r#"
+            assert(pose.Position == Vector3.zero)
+            local cast = pcall(function() workspace:Blockcast(pose, Vector3.one, Vector3.yAxis) end)
+            local overlap = pcall(function() workspace:GetPartBoundsInBox(pose, Vector3.one) end)
+            assert(cast == valid, "Blockcast")
+            assert(overlap == valid, "GetPartBoundsInBox")
+        "#).exec()?;
+    }
+    Ok(())
+}
+
+#[test]
 fn borrowed_ray_parent_matches_full_membership_and_work() -> mlua::Result<()> {
     let mut extra = Vec::new();
     for (id, class, parent) in [

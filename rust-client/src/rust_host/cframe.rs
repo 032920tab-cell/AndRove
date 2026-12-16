@@ -1611,9 +1611,7 @@ fn decode(lua: &Lua, j: &Json) -> mlua::Result<Value> {
             json_num(r8).ok_or_else(|| err("invalid CFrame rotation"))?,
         ];
         CFrameValue::new(pos, rotation)
-    } else if let Some(rotation) =
-        wire_rotation(raw_obj).or_else(|| crate::live_physics::parse_frame_rotation(raw))
-    {
+    } else if let Some(rotation) = wire_rotation(raw_obj) {
         // Received CFrames carry a compact rotation id (1..=36) or a packed
         // quaternion instead of a matrix; physics already decodes both. Keep
         // the wire form so an untouched value encodes back exactly.
@@ -1633,8 +1631,8 @@ fn decode(lua: &Lua, j: &Json) -> mlua::Result<Value> {
     };
     Ok(Value::UserData(new_userdata(lua, c.to_f32())?))
 }
-// A property's numeric rotation is a rotation id (36 values), not the physics
-// packets' 24-value selector, so property values are decoded here first.
+// A property's numeric rotation is an axis pair, not a dense physics
+// selector. Never reinterpret invalid pairs as unrelated valid poses.
 /// The rotation of a received CFrame that does not carry its nine numbers: a rotation id
 /// (`rotation_id`, or a number under `rotation` for optional CFrames), or Roblox's 6-byte
 /// compressed quaternion as hex (`packed_rotation` when the id is 0, or a string under
@@ -1645,10 +1643,11 @@ pub(crate) fn wire_rotation(raw: &serde_json::Map<String, Json>) -> Option<[f64;
             .and_then(Json::as_str)
             .and_then(crate::live_physics::unpack_hex_quaternion_matrix)
     };
-    match raw.get("rotation_id").and_then(Json::as_u64) {
-        Some(0) => return packed(raw.get("packed_rotation")),
-        Some(id) => return axis_aligned_rotation(id),
-        None => {}
+    if let Some(id) = raw.get("rotation_id") {
+        return match id.as_u64()? {
+            0 => packed(raw.get("packed_rotation")),
+            id => axis_aligned_rotation(id),
+        };
     }
     match raw.get("rotation") {
         Some(Json::Number(id)) => id.as_u64().and_then(axis_aligned_rotation),
