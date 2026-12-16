@@ -293,6 +293,8 @@ pub trait Provider: 'static {
     /// {AssetId, Schema, RawFeatures, Offset, Scale, MetadataColumns?} records.
     /// Use $buffer_hex for little-endian float32 rows and per-dimension
     /// transforms. Schema has Name, Channels[{Name, Dimensions}], TagColumns?.
+    /// Channel.Normalization may be "None", "StandardScore" (default), or
+    /// "UnitL2" (normalize each row and query channel, leaving zero unchanged).
     /// Optional Normalizations maps canonical nonzero signed decimal keys
     /// (absolute value below 2^53) to {Offset, Scale} buffers of the same
     /// dimension. Key zero always uses the top-level transform.

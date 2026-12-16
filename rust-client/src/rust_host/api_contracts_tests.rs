@@ -117,6 +117,12 @@ fn feature_load_async_yields_for_objects_and_admitted_host_buffers() -> Result<(
             "RawFeatures":{"$buffer_hex":"0000803f00000040"},"Offset":{"$buffer_hex":"00000000"},
             "Scale":{"$buffer_hex":"0000803f"},"MetadataColumns":{"Label":["slow","fast"]}},
         "43":{"AssetId":42},
+        "46":{"AssetId":46,"Schema":{"Name":"Direction","Channels":[
+            {"Name":"Facing","Dimensions":2,"Normalization":"UnitL2"},
+            {"Name":"Height","Dimensions":1,"Normalization":"None"}]},
+            "RawFeatures":{"$buffer_hex":"00002041000000000000803f000000000000803f0000803f"},
+            "Offset":{"$buffer_hex":"000000000000000000000000"},
+            "Scale":{"$buffer_hex":"000080400000804000008040"}},
         "44":{"AssetId":44,"Schema":{"Name":"Bad","Channels":[{"Name":"X","Dimensions":1}]},
             "RawFeatures":{"$buffer_hex":"00"},"Offset":{"$buffer_hex":"00000000"},
             "Scale":{"$buffer_hex":"0000803f"}}
@@ -128,6 +134,7 @@ fn feature_load_async_yields_for_objects_and_admitted_host_buffers() -> Result<(
         local t=svc:CreateTable({Name="Own",Channels={{Name="V",Dimensions=1}}},b,b,b)
         task.spawn(function() own=svc:LoadAsync(Content.fromObject(t)) end)
         task.spawn(function() host=svc:LoadAsync(Content.fromAssetId(42)) end)
+        task.spawn(function() direction=svc:LoadAsync(Content.fromAssetId(46)) end)
         assert(not own and not host)
         t:Destroy()
     "#).exec()?;
@@ -137,10 +144,57 @@ fn feature_load_async_yields_for_objects_and_admitted_host_buffers() -> Result<(
         assert(host:GetSchemaName()=="Velocity" and host:GetRowCount()==2)
         assert(host:GetMetadataRow(1).Label=="fast")
         assert(host:Search(host:GetFeatureRow(1)).Results[1].Row==1)
+        local q=buffer.create(12)
+        buffer.writef32(q,0,1)
+        buffer.writef32(q,8,3)
+        assert(direction:GetChannels()[1].Normalization==Enum.FeatureNormalization.UnitL2)
+        local match=direction:Search(q).Results[1]
+        assert(match.Row==0 and match.Distance==2)
+        assert(buffer.readf32(direction:StandardizeQuery(q),8)==3)
         for _,id in {43,44,45} do assert(not pcall(svc.LoadAsync,svc,Content.fromAssetId(id))) end
         assert(not pcall(svc.LoadAsync,svc,Content.fromObject(workspace)))
         assert(not pcall(svc.LoadAsync,svc,Content.fromUri("rbxassetid://42?invalid")))
         assert(not pcall(svc.LoadAsync,svc,{Uri="rbxassetid://42"}))
+    "#).exec()
+}
+
+#[test]
+fn feature_channel_modes_apply_to_queries_rows_and_batch_costs() -> Result<()> {
+    let (lua,_w)=setup()?;
+    lua.load(r#"
+        local svc=game:GetService("FeatureMatchingService")
+        local function floats(...)
+            local b=buffer.create(select('#',...)*4)
+            for i,n in {...} do buffer.writef32(b,(i-1)*4,n) end
+            return b
+        end
+        local modes=Enum.FeatureNormalization
+        local schema={Name="Tracking",Channels={
+            {Name="Heading",Dimensions=2,Normalization=modes.UnitL2},
+            {Name="Speed",Dimensions=1,Normalization=modes.StandardScore},
+            {Name="Height",Dimensions=1,Normalization=modes.None},
+        }}
+        local raw=floats(30,40,6,5, 4,-3,8,5, 0,0,8,5)
+        local offset,scale=floats(1,1,4,2),floats(2,2,2,4)
+        local t=svc:CreateTable(schema,raw,offset,scale)
+        local s=svc:Load(t:Clone())
+        assert(s:GetChannels()[1].Normalization==modes.UnitL2)
+        local q=floats(3,4,8,5)
+        local b=s:StandardizeQuery(q)
+        assert(math.abs(buffer.readf32(b,0)-.6)<1e-6 and math.abs(buffer.readf32(b,4)-.8)<1e-6)
+        assert(buffer.readf32(b,8)==2 and buffer.readf32(b,12)==5)
+        local p=svc:CreateSearchParams()
+        p.MaxResults=3
+        p.ReturnChannelCosts=true
+        p:SetChannelWeights({Speed=.25})
+        local batch=s:SearchBatch({q,floats(0,0,8,5),floats(4,-3,8,5)},p)
+        local a=batch[1].Results
+        assert(a[1].Row==0 and a[1].Distance==.5 and a[1].ChannelCosts.Speed==.25)
+        assert(a[2].Row==2 and a[2].Distance==1 and math.abs(a[3].ChannelCosts.Heading-2)<1e-6)
+        assert(batch[2].Results[1].Row==2 and batch[3].Results[1].Row==1)
+        assert(buffer.readf32(s:GetFeatureRow(0),0)==30)
+        schema.Channels[1].Normalization=Enum.FeatureSelectionMode.WeightedRandom
+        assert(not pcall(svc.CreateTable,svc,schema,raw,offset,scale))
     "#).exec()
 }
 

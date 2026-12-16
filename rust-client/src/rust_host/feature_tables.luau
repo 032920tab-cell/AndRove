@@ -11,6 +11,7 @@ end
 local function snapshot(source)
     local entries,bytes=0,0
     local function copy(v,depth)
+        if typeof(v)=="EnumItem" and v.EnumType==Enum.FeatureNormalization then return v end
         if type(v)=="buffer" then
             bytes+=buffer.len(v)
             assert(bytes<=maxBytes,"Feature data too large")
@@ -52,6 +53,12 @@ local function featureData(schema,raw,offset,scale,columns,hostOwned)
     if schema.TagColumns then length(schema.TagColumns) end
     local dims=0
     for _,channel in schema.Channels do
+        local mode=channel.Normalization
+        if mode~=nil then
+            if type(mode)=="string" then mode=Enum.FeatureNormalization[mode] end
+            assert(typeof(mode)=="EnumItem" and mode.EnumType==Enum.FeatureNormalization,"Invalid feature normalization")
+            channel.Normalization=mode
+        end
         local n=channel.Dimensions
         assert(type(n)=="number" and n>0 and n%1==0,"Invalid channel dimensions")
         dims+=n
@@ -96,20 +103,42 @@ local function finite(x)
     return x
 end
 
--- Local layout convention: raw query and stored rows use the same units.
--- Standardize deltas by the per-dimension scale before scoring.
-local function standardize(data,query,validateOnly,transform)
-    transform=transform or data
+local function norm(b,start,stop)
+    local sum=0
+    for i=start,stop-4,4 do
+        local v=buffer.readf32(b,i)
+        sum+=v*v
+    end
+    return if sum==0 then 1 else math.sqrt(finite(sum))
+end
+
+-- Compute query norms once per search, not once per candidate row.
+local function standardize(data,query,plan)
+    local transform=if plan then plan.transform else data
     assert(buffer.len(query)==data.stride,"Invalid query dimensions")
-    local result=not validateOnly and buffer.create(data.stride)
-    for i=0,data.stride-4,4 do
-        local value=buffer.readf32(query,i)-buffer.readf32(transform.offset,i)
-        local scale=finite(buffer.readf32(transform.scale,i))
-        local normalized=finite(value/scale)
-        if result then
-            buffer.writef32(result,i,normalized)
-            finite(buffer.readf32(result,i))
+    local result=not plan and buffer.create(data.stride)
+    local start=0
+    for index,c in data.schema.Channels do
+        local stop=start+4*c.Dimensions
+        local mode=c.Normalization or Enum.FeatureNormalization.StandardScore
+        local unit=mode==Enum.FeatureNormalization.UnitL2
+        local score=mode==Enum.FeatureNormalization.StandardScore
+        local divisor=unit and norm(query,start,stop) or 1
+        if plan and unit then plan.channels[index].divisor=divisor end
+        for i=start,stop-4,4 do
+            local value=buffer.readf32(query,i)
+            if score then
+                value=(value-buffer.readf32(transform.offset,i))/finite(buffer.readf32(transform.scale,i))
+            elseif unit then
+                value/=divisor
+            end
+            finite(value)
+            if result then
+                buffer.writef32(result,i,value)
+                finite(buffer.readf32(result,i))
+            end
         end
+        start=stop
     end
     return result
 end
@@ -160,7 +189,8 @@ local function prepare(data,p)
         local weight=weights[c.Name] or 1
         assert(weight>=0,"Invalid channel weight")
         local stop=start+4*c.Dimensions
-        channels[i]={name=c.Name,start=start,stop=stop,weight=weight}
+        channels[i]={name=c.Name,start=start,stop=stop,weight=weight,
+            score=c.Normalization==nil or c.Normalization==Enum.FeatureNormalization.StandardScore}
         start=stop
     end
     local filters={}
@@ -187,7 +217,7 @@ local function prepare(data,p)
 end
 
 local function search(data,query,plan)
-    standardize(data,query,true,plan.transform)
+    standardize(data,query,plan)
     local scale=plan.transform.scale
     local rng=plan.random and Random.new(plan.seed)
     local hits={}
@@ -196,11 +226,14 @@ local function search(data,query,plan)
         local base=row*data.stride
         for _,c in plan.channels do
             local sum=0
+            local divisor=c.divisor and norm(data.raw,base+c.start,base+c.stop)
             for i=c.start,c.stop-4,4 do
                 -- The offset cancels. Subtract before scaling so identical
                 -- inputs stay exact even when the quotient rounds in float32.
-                local x=buffer.readf32(data.raw,base+i)-buffer.readf32(query,i)
-                local delta=x/buffer.readf32(scale,i)
+                local x=buffer.readf32(data.raw,base+i)
+                local q=buffer.readf32(query,i)
+                local delta=if divisor then x/divisor-q/c.divisor
+                    elseif c.score then (x-q)/buffer.readf32(scale,i) else x-q
                 sum+=delta*delta
             end
             sum*=c.weight
