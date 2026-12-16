@@ -1211,6 +1211,23 @@ fn swimming_uses_documented_speed_and_three_axis_controls_then_returns_to_land()
 }
 
 #[test]
+fn drained_swimmer_lands_even_when_freefall_is_disabled() {
+    run(&format!("{RIG}\n{}", r#"
+        h:Move(Vector3.zero)
+        workspace:StepPhysics(.05)
+        state(states.Swimming)
+        h:SetStateEnabled(states.Freefall,false)
+        t:Clear()
+        workspace:StepPhysics(.05)
+        assert(root.Position.Y < 24)
+        workspace:StepPhysics(.6)
+        near(root.Position.Y,3)
+        state(states.Running)
+        assert(h.FloorMaterial ~= Enum.Material.Air)
+    "#));
+}
+
+#[test]
 fn disabled_swimming_respects_gravity_and_a_dry_jump_stays_ballistic() {
     run(&format!(
         "{RIG}\n{}",
