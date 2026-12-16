@@ -36,30 +36,38 @@ struct BoxPose {
 struct Footprint {
     min: [f64; 2],
     max: [f64; 2],
+    bottom: f64,
+    top: f64,
 }
 
 impl BoxPose {
     fn footprint(&self) -> Footprint {
-        let radius = [0, 2].map(|row| {
+        let [rx, ry, rz] = [0, 1, 2].map(|row| {
             (0..3).map(|i| self.frame.r[3 * row + i].abs() * self.half[i]).sum::<f64>()
         });
-        let [x, _, z] = self.frame.p;
+        let [x, y, z] = self.frame.p;
         Footprint {
-            min: [x - radius[0], z - radius[1]],
-            max: [x + radius[0], z + radius[1]],
+            min: [x - rx, z - rz],
+            max: [x + rx, z + rz],
+            bottom: y - ry,
+            top: y + ry,
         }
     }
 }
 
 impl Footprint {
-    fn overlaps(self, other: Self) -> bool {
-        (0..2).all(|i| self.min[i] <= other.max[i] && other.min[i] <= self.max[i])
+    fn can_reach(self, other: Self) -> bool {
+        // The lift can reach higher obstacles but never ones already below.
+        self.bottom <= other.top
+            && (0..2).all(|i| self.min[i] <= other.max[i] && other.min[i] <= self.max[i])
     }
 
     fn union(self, other: Self) -> Self {
         Self {
             min: std::array::from_fn(|i| self.min[i].min(other.min[i])),
             max: std::array::from_fn(|i| self.max[i].max(other.max[i])),
+            bottom: self.bottom.min(other.bottom),
+            top: self.top.max(other.top),
         }
     }
 }
@@ -76,10 +84,15 @@ fn index_parts(parts: &mut [(Footprint, BoxPose)], start: usize, tree: &mut Vec<
     let index = tree.len();
     tree.push(Branch { bounds, skip: 0, leaf: start..start + parts.len() });
     if parts.len() > 8 {
-        let axis = usize::from(bounds.max[1] - bounds.min[1] > bounds.max[0] - bounds.min[0]);
+        let horizontal = usize::from(bounds.max[1] - bounds.min[1] > bounds.max[0] - bounds.min[0]);
+        let axis = if bounds.top - bounds.bottom > bounds.max[horizontal] - bounds.min[horizontal] {
+            1
+        } else {
+            horizontal * 2
+        };
         let mid = parts.len() / 2;
         parts.select_nth_unstable_by(mid, |a, b| {
-            a.1.frame.p[axis * 2].total_cmp(&b.1.frame.p[axis * 2])
+            a.1.frame.p[axis].total_cmp(&b.1.frame.p[axis])
         });
         tree[index].leaf = 0..0;
         let (left, right) = parts.split_at_mut(mid);
@@ -187,13 +200,13 @@ fn lift(ctx: &WorldRef, id: &str, ids: &[String], next: &[Record]) -> mlua::Resu
                 return Err(err("MoveTo spatial query budget exceeded"));
             }
             let branch = &tree[index];
-            if !branch.bounds.overlaps(area) {
+            if !branch.bounds.can_reach(area) {
                 index = branch.skip;
                 continue;
             }
             index += 1;
             for (bounds, part) in &moving[branch.leaf.clone()] {
-                if !bounds.overlaps(area) {
+                if !bounds.can_reach(area) {
                     continue;
                 }
                 pairs += 1;
@@ -225,12 +238,9 @@ fn lift(ctx: &WorldRef, id: &str, ids: &[String], next: &[Record]) -> mlua::Resu
             // A lift onto one obstacle may reach another above it. Include
             // the whole column, but only within the model's horizontal span.
             let area = tree[0].bounds;
-            let bottom = moving.iter().map(|(_, part)| {
-                part.frame.p[1] - (0..3).map(|i| part.frame.r[3 + i].abs() * part.half[i]).sum::<f64>()
-            }).fold(f64::INFINITY, f64::min);
             let mut result = Ok(());
             crate::rust_host::geometry::terrain_voxels::touches_solid(
-                ctx, &candidate, [area.min[0], bottom, area.min[1]],
+                ctx, &candidate, [area.min[0], area.bottom, area.min[1]],
                 [area.max[0], f64::MAX, area.max[1]],
                 |low, high| {
                     result = visit(BoxPose {

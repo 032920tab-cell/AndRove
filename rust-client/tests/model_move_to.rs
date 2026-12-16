@@ -98,6 +98,25 @@ fn distant_rotated_root_preserves_child_offset_when_placing_model() {
 }
 
 #[test]
+fn stacked_placement_skips_floors_already_below_the_model() {
+    run(r#"
+        local root=part(nil,CFrame.new(-100,1,0))
+        m.PrimaryPart=root
+        local last
+        for i=1,1000 do
+            last=part(nil,CFrame.new(-100,1+i*8,0))
+            part(workspace,CFrame.new(0,-i*8,0))
+        end
+        -- This obstacle's center is below the model but its rotated top
+        -- reaches y=2. The bottom of the model must rest on that face.
+        part(workspace,CFrame.new(0,-2,0)*CFrame.Angles(0,0,math.pi/2),Vector3.new(8,2,2))
+        m:MoveTo(Vector3.new(0,1,0))
+        same(root.CFrame,CFrame.new(0,3,0))
+        same(last.CFrame,CFrame.new(0,8003,0))
+    "#);
+}
+
+#[test]
 fn sparse_placement_skips_unrelated_pairs_and_lifts_at_the_far_end() {
     run(r#"
         local root=part(nil,CFrame.new(-100,1,0))
