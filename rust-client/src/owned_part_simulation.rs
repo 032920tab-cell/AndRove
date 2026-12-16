@@ -1185,6 +1185,40 @@ mod scene_cache_tests {
     }
 
     #[test]
+    fn owned_intersecting_planes_follow_supports_and_preserve_free_travel() {
+        let parents = HashMap::from([("Part".into(),"BasePart".into()),
+            ("PlaneConstraint".into(),"Constraint".into())]);
+        for reverse in [false,true] {
+            let (first,second) = if reverse {("tilt","axis")} else {("axis","tilt")};
+            let store = created(json!([
+                {"id":"ws","class_name":"Workspace","properties":{}},
+                {"id":"bob","class_name":"Part","parent":"ws","properties":{"Mass":2.}},
+                {"id":"base","class_name":"Part","parent":"ws","properties":{"Anchored":true,
+                    "AssemblyLinearVelocity":{"$vector3":[2,3,0]},"CFrame":{"position":[0,0,0],"rotation_id":2}}},
+                {"id":"a","class_name":"Attachment","parent":"bob","received_creation_complete":true,"properties":{}},
+                {"id":"axis","class_name":"Attachment","parent":"base","received_creation_complete":true,"properties":{}},
+                {"id":"tilt","class_name":"Attachment","parent":"base","properties":{
+                    "CFrame":{"position":[0,0,0],"rotation":[0.6,-0.8,0,0.8,0.6,0,0,0,1]}}},
+                {"id":"p","class_name":"PlaneConstraint","parent":"ws","received_creation_complete":true,
+                    "properties":{"Enabled":true,"Attachment0":{"$ref":first},"Attachment1":{"$ref":"a"}}},
+                {"id":"q","class_name":"PlaneConstraint","parent":"ws","received_creation_complete":true,
+                    "properties":{"Enabled":true,"Attachment0":{"$ref":second},"Attachment1":{"$ref":"a"}}}
+            ]));
+            let view = store.view();
+            let scene = Scene::build(&view,&parents);
+            let loads = scene.loads(&view,"bob",[2.;3]).unwrap();
+            let start = PartFrame {id:1,position:[3.,-2.,0.],rotation:rove_client_core::physics::IDENTITY_ROTATION,
+                linear:[8.,-4.,5.],angular:[0.;3]};
+            for h in [1./240.,1./60.] {
+                let out = dynamics::step_traced(&start,[2.;3],h,0.,&loads,&[],&mut |_,_,_| {}).unwrap();
+                for (i,v) in [2.,3.,5.].into_iter().enumerate() {
+                    assert!((out.position[i]-v*h).abs()<1e-7 && (out.linear[i]-v).abs()<1e-7,"{out:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn owned_plane_slides_and_tracks_rotating_anchor() {
         let parents = HashMap::from([("Part".into(),"BasePart".into()),
             ("PlaneConstraint".into(),"Constraint".into())]);

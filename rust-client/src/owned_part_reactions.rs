@@ -379,13 +379,6 @@ fn separate(members:&mut [Member], pairs:&[(usize,usize,(f64,f64))], dt:f64) {
     }
 }
 
-fn moved(before:&PartFrame,after:&PartFrame) -> bool {
-    let values = |p:&PartFrame| [p.position,p.linear,p.angular];
-    values(before).into_iter().flatten().zip(values(after).into_iter().flatten())
-        .any(|(a,b)|(a-b).abs()>1e-9)
-        || before.rotation.iter().zip(after.rotation).any(|(a,b)|(a-b).abs()>1e-10)
-}
-
 fn solve(
     scene: &Scene,
     view: &WorldView,
@@ -655,14 +648,14 @@ fn solve(
                     let (p,q) = (a.solved.frame.clone(),b.solved.frame.clone());
                     d.settle_link(&mut a.solved.frame,a.mass,a.inverse,
                         Some((&mut b.solved.frame,b.mass,b.inverse)),0.);
-                    changed |= moved(&p,&a.solved.frame) || moved(&q,&b.solved.frame);
+                    changed |= p.changed_by_joint(&a.solved.frame) || q.changed_by_joint(&b.solved.frame);
                 }
                 for &(i,k) in &anchors {
                     let m = &mut members[i];
                     let p = m.solved.frame.clone();
                     m.solved.loads.positions[k].settle_link(&mut m.solved.frame,m.mass,m.inverse,
                         None,duration-dt+h);
-                    changed |= moved(&p,&m.solved.frame);
+                    changed |= p.changed_by_joint(&m.solved.frame);
                 }
                 if !changed { break; }
             }

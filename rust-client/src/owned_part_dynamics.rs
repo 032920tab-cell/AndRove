@@ -513,6 +513,7 @@ pub(crate) fn step_interval(frame:&PartFrame, size:[f64;3], dt:f64, gravity:f64,
         let mut impulses = Vec::new();
         let mut corrections = Vec::new();
         let mut pushes = vec![[0.;3];loads.positions.len()];
+        let shared_stops = loads.positions.iter().filter(|d|d.chain_stop()).nth(1).is_some();
         let mut impulse_window = 0_f64;
         let mut steps = 0;
         while remaining > 1e-12 {
@@ -624,8 +625,22 @@ pub(crate) fn step_interval(frame:&PartFrame, size:[f64;3], dt:f64, gravity:f64,
                 && !retry && corrections.is_empty() && loads.angular.is_none()).then_some(start_time+dt-remaining);
             let elapsed = crate::rust_host::frame_phases::local_physics::owned_box_flight(
                 &mut result, size, accel, angular, moment_time, h, surfaces, loads)?;
+            let sample = start_time+dt-remaining+elapsed;
             for drive in &loads.positions {
-                drive.project_stops(&mut result,loads.mass,loads.inverse_moments,None,start_time+dt-remaining+elapsed,elapsed);
+                drive.project_stops(&mut result,loads.mass,loads.inverse_moments,None,sample,elapsed);
+            }
+            // Multiple fixed references share this one body even when there
+            // is no moving pair to trigger the group solver.
+            if shared_stops {
+                for _ in 0..32 {
+                    let mut changed = false;
+                    for drive in loads.positions.iter().filter(|d|d.chain_stop()) {
+                        let previous = result.clone();
+                        drive.settle_link(&mut result,loads.mass,loads.inverse_moments,None,sample);
+                        changed |= previous.changed_by_joint(&result);
+                    }
+                    if !changed { break; }
+                }
             }
             if elapsed > 0. { trace(&start, result.position, elapsed); }
             impulse_window -= elapsed;

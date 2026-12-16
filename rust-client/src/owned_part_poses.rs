@@ -19,6 +19,15 @@ pub(crate) struct PartFrame {
     pub angular: [f64; 3],
 }
 
+impl PartFrame {
+    pub(crate) fn changed_by_joint(&self,after:&Self) -> bool {
+        let values = |p:&Self| [p.position,p.linear,p.angular];
+        values(self).into_iter().flatten().zip(values(after).into_iter().flatten())
+            .any(|(a,b)|(a-b).abs()>1e-9)
+            || self.rotation.iter().zip(after.rotation).any(|(a,b)|(a-b).abs()>1e-10)
+    }
+}
+
 #[derive(Default)]
 struct TopologyCache {
     ready: bool,
