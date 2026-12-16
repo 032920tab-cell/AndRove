@@ -748,7 +748,11 @@ pub(crate) fn owned_box_flight(
         let offset = mul_mat_vec(&transpose_mat(&fixed.rotation), sub3(foot, fixed.position));
         if (0..3).any(|i| offset[i].abs() > surface.bounds.half_size[i] + 1e-6) { continue; }
         let load = dot3(acceleration, n);
-        if load < 0. { acceleration = sub3(acceleration, scale3(n, load)); }
+        if load < 0. {
+            acceleration = sub3(acceleration, scale3(n, load));
+            let mu = contacts.get(index).map_or(0., |pair| pair.0);
+            crate::owned_part_dynamics::support_drag(&mut acceleration,frame.linear,dt,n,-mu*load);
+        }
         resting.push(index);
     }
     let body = Flight {

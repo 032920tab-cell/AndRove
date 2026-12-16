@@ -85,6 +85,20 @@ impl Servo {
 fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
     (0..3).map(|i| a[i] * b[i]).sum()
 }
+/// Resist predicted tangential slip up to the available normal load.
+/// Capping at zero slip also lets static friction balance a small push.
+pub(crate) fn support_drag(a: &mut [f64;3], v: [f64;3], dt: f64, n: [f64;3], limit: f64) {
+    if limit <= 0. || dot(v,n) > 1e-8 || dot(*a,n) > 1e-8 { return; }
+    let free = std::array::from_fn(|i| v[i]+dt*a[i]);
+    let normal = dot(free,n);
+    let slip = std::array::from_fn(|i| free[i]-normal*n[i]);
+    let speed = dot(slip,slip).sqrt();
+    if speed > 0. {
+        let scale = (limit/speed).min(1./dt);
+        for i in 0..3 { a[i] -= scale*slip[i]; }
+    }
+}
+
 fn outward(mut v: [f64; 3], normals: &[[f64; 3]]) -> [f64; 3] {
     for _ in 0..4 {
         let mut changed = false;
@@ -126,9 +140,10 @@ fn correction(p: [f64; 3], h: [f64; 3], b: OrientedBox) -> Option<(f64, [f64; 3]
     let world = [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]];
     let axes: [[f64; 3]; 3] =
         std::array::from_fn(|j| std::array::from_fn(|i| b.rotation[i * 3 + j]));
-    let mut candidates = Vec::with_capacity(15);
-    candidates.extend(world);
-    candidates.extend(axes);
+    let mut candidates = [[0.;3];15];
+    candidates[..3].copy_from_slice(&world);
+    candidates[3..6].copy_from_slice(&axes);
+    let mut count = 6;
     for a in world {
         for b in axes {
             let c = [
@@ -138,13 +153,14 @@ fn correction(p: [f64; 3], h: [f64; 3], b: OrientedBox) -> Option<(f64, [f64; 3]
             ];
             let length = dot(c, c).sqrt();
             if length > 1e-12 {
-                candidates.push(c.map(|v| v / length));
+                candidates[count] = c.map(|v| v / length);
+                count += 1;
             }
         }
     }
     let delta = std::array::from_fn(|i| p[i] - b.center[i]);
     let mut best: Option<(f64, [f64; 3])> = None;
-    for axis in candidates {
+    for &axis in &candidates[..count] {
         let d = dot(delta, axis);
         let ra = (0..3).map(|i| h[i] * axis[i].abs()).sum::<f64>();
         let rb = (0..3)
@@ -544,6 +560,7 @@ pub(crate) fn step_traced(
     let frames = dt * 60.;
     let mut resting: Vec<usize> = Vec::new();
     let mut resting_normals: Vec<[f64; 3]> = Vec::new();
+    let mut friction = Vec::new();
     for _ in 0..4 {
         let next = surfaces
             .iter()
@@ -571,6 +588,7 @@ pub(crate) fn step_traced(
         if correction(local(result.position), half, surfaces[index].bounds).is_some() {
             resting.push(index);
             resting_normals.push(normal);
+            friction.push(loads.contacts.get(index).map_or(0.,|p| p.0));
         }
     }
     if !corrected
@@ -583,26 +601,56 @@ pub(crate) fn step_traced(
     }
     // Surfaces the body is still inside push it out (above) and stop motion into
     // them; they are not swept against, since a sweep starts outside.
-    let swept: Vec<OrientedSurface>;
-    let surfaces = if resting.is_empty() {
-        surfaces
-    } else {
-        swept = surfaces
-            .iter()
-            .enumerate()
-            .filter(|(index, _)| !resting.contains(index))
-            .map(|(_, s)| s.clone())
-            .collect();
-        &swept[..]
-    };
+    let mut swept = Vec::new();
     let mut total = dt;
     while total > 1e-12 {
         let mut left = total.min(1. / 240.);
         total -= left;
+        // The initial overlap list is excluded from the sweep. Stop
+        // applying its support once the body slides beyond the patch.
+        if !resting.is_empty() && total + left < dt && result.position != frame.position {
+            for i in (0..resting.len()).rev() {
+                if correction(local(result.position),half,surfaces[resting[i]].bounds).is_none() {
+                    resting_normals.remove(i);
+                    friction.remove(i);
+                    resting.remove(i);
+                }
+            }
+        }
+        // A released surface becomes eligible for another hit immediately.
+        let surfaces = if resting.is_empty() {
+            surfaces
+        } else {
+            if swept.len() != surfaces.len()-resting.len() {
+                swept.clear();
+                swept.extend(surfaces.iter().enumerate()
+                    .filter(|(i,_)| !resting.contains(i)).map(|(_,s)| s.clone()));
+            }
+            swept.as_slice()
+        };
         let mut normals = resting_normals.clone();
+        friction.truncate(normals.len());
         for index in 0..=4 {
-            let accel = acceleration(result.position, result.linear, loads, &result.rotation,
-                &mut linear_scratch, external, left, gravity, &normals);
+            let mut supported = |dt| {
+                let mut a = acceleration(result.position,result.linear,loads,&result.rotation,
+                    &mut linear_scratch,external,dt,gravity,&normals);
+                if friction.iter().any(|&mu| mu > 0.) {
+                    let mut free = if loads.servo.is_none() && loads.velocity_drives.is_empty() {
+                        [external[0],external[1]-gravity,external[2]]
+                    } else {
+                        acceleration(result.position,result.linear,loads,&result.rotation,
+                            &mut linear_scratch,external,dt,gravity,&[])
+                    };
+                    for (&n,&mu) in normals.iter().zip(&friction) {
+                        let load = (-dot(n,free)).max(0.);
+                        for i in 0..3 { free[i] += n[i]*load; }
+                        support_drag(&mut a,result.linear,dt,n,mu*load);
+                    }
+                    a = outward(a,&normals);
+                }
+                a
+            };
+            let accel = supported(left);
             let end = std::array::from_fn(|i| result.linear[i] + accel[i] * left);
             let delta = std::array::from_fn(|i| (result.linear[i] + end[i]) * 0.5 * left);
             if dot(delta, delta) <= 1e-28 {
@@ -633,8 +681,7 @@ pub(crate) fn step_traced(
                 n,
             );
             let a = if elapsed > 0. {
-                acceleration(result.position, result.linear, loads, &result.rotation,
-                    &mut linear_scratch, external, elapsed, gravity, &normals)
+                supported(elapsed)
             } else {
                 accel
             };
@@ -655,11 +702,11 @@ pub(crate) fn step_traced(
                 (0..originals.len()).filter(|i| !resting.contains(i)).nth(hit.surface_index)
                     .ok_or("invalid_collision_geometry")?
             };
-            let (friction,elasticity) = loads.contacts.get(original_index).copied().unwrap_or_default();
+            let (mu,elasticity) = loads.contacts.get(original_index).copied().unwrap_or_default();
             let speed = (-dot(velocity,n)).max(0.);
             let bounce = crate::rust_host::frame_phases::local_physics::contact_restitution(speed,elasticity);
             if crate::rust_host::frame_phases::local_physics::owned_box_impact(
-                &mut result, size, originals[original_index].bounds, n, bounce, friction,
+                &mut result, size, originals[original_index].bounds, n, bounce, mu,
             ) {
                 let remaining = total + (left - elapsed);
                 if remaining <= 1e-12 { break; }
@@ -667,13 +714,14 @@ pub(crate) fn step_traced(
             }
             result.linear = outward(velocity, &[n]);
             let tangent = dot(result.linear,result.linear).sqrt();
-            let drag = if tangent > 0. { (friction*speed*(1.+bounce)/tangent).min(1.) } else { 0. };
+            let drag = if tangent > 0. { (mu*speed*(1.+bounce)/tangent).min(1.) } else { 0. };
             for k in 0..3 {
                 result.linear[k] = result.linear[k]*(1.-drag) + n[k]*speed*bounce;
             }
             let fresh = !normals.iter().any(|old| dot(*old, n) > 1. - 1e-8);
             if fresh && bounce == 0. {
                 normals.push(n);
+                friction.push(mu);
             }
             left -= elapsed;
             if left <= 1e-12 {
@@ -918,6 +966,40 @@ mod tests {
             // normal speed while friction suppresses tangential slip.
             assert!((out.linear[0]-sign*out.angular[2]+8.).abs()<1e-6,"{out:?}");
             assert!((out.linear[1]+out.angular[2]).abs()<1e-6,"{out:?}");
+        }
+    }
+
+    #[test]
+    fn sliding_beyond_an_overlapping_floor_releases_support() {
+        let rotation = rove_client_core::physics::IDENTITY_ROTATION;
+        let floor = OrientedSurface { node_id:"floor".into(),
+            bounds:OrientedBox::new([0.,-1.,0.],[1.;3],rotation).unwrap() };
+        let frame = PartFrame { id:1,position:[1.9,0.98,0.],rotation,
+            linear:[24.,0.,0.],angular:[0.;3] };
+        let loads = Loads { contacts:vec![(0.5,0.)], ..Default::default() };
+        let out = step_traced(&frame,[2.;3],0.2,10.,&loads,&[floor],&mut |_,_,_| {}).unwrap();
+        assert!(out.linear[1] < -1.9 && out.linear[0] > 23.95,"{out:?}");
+    }
+
+    #[test]
+    fn sustained_friction_stops_sliding_and_holds_small_pushes() {
+        let rot = rove_client_core::physics::IDENTITY_ROTATION;
+        let floor = OrientedSurface {
+            node_id:"floor".into(),
+            bounds:OrientedBox::new([0.,-1.,0.],[20.,1.,20.],rot).unwrap(),
+        };
+        for (height,yaw) in [(1.,0.),(0.98,0.),(1.,2.)] {
+            for (speed,push,expected) in [(3.,0.,2.),(0.3,0.,0.),(0.,4.,0.),(0.,7.,0.4)] {
+                let frame = PartFrame { id:1,position:[0.,height,0.],rotation:rot,
+                    linear:[speed,0.,0.],angular:[0.,yaw,0.] };
+                let loads = Loads { contacts:vec![(0.5,0.)], acceleration:[push,0.,0.], ..Default::default() };
+                let out = step_traced(&frame,[2.;3],0.2,10.,&loads,std::slice::from_ref(&floor),
+                    &mut |_,_,_| {}).unwrap();
+                assert!((out.linear[0]-expected).abs()<1e-7,"{frame:?} {out:?}");
+                assert!(out.linear[1].abs()<1e-7);
+                assert!(out.position[0]>=-1e-9);
+                if speed == 3. { assert!((out.position[0]-0.5).abs()<1e-7); }
+            }
         }
     }
 
