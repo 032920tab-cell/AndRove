@@ -16,7 +16,7 @@ rove-runtime-sys = { path = "../rust-runtime-sys", optional = true }
 rove-client-core = { path = "../client-core", features = ["transport"] }
 mimalloc = { version = "=0.1.52", optional = true, default-features = false }
 serde_json = { version = "=1.0.154", features = ["float_roundtrip", "raw_value"] }
-serde = { version = "=1.0.229", features = ["derive"] }
+serde = { version = "=1.0.229", features = ["derive", "rc"] }
 base64 = "=0.22.1"
 blake2 = "=0.10.6"
 blake3 = "=1.8.7"

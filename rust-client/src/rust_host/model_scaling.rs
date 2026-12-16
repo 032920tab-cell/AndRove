@@ -15,7 +15,7 @@ pub(crate) struct ScaleState {
 struct ScaleCache {
     scale: f64,
     pivot: Json,
-    rows: BTreeMap<String, BTreeMap<String, Entry>>,
+    rows: BTreeMap<String, Arc<ScaleRow>>,
     /// `rows_bytes`, worked out once: a cache is not changed after it is
     /// stored. Every Clone() and ScaleTo checks the budget of all caches, and
     /// serializing them all each time to measure them was a third of a live
@@ -23,7 +23,28 @@ struct ScaleCache {
     #[serde(skip)]
     bytes: std::sync::OnceLock<usize>,
 }
-#[derive(Clone, Serialize, Deserialize)]
+// A clone remaps instance IDs, but shares the immutable property baselines.
+// Scaling either model builds new rows, never mutating the sibling's data.
+#[derive(Serialize, Deserialize)]
+#[serde(transparent)]
+struct ScaleRow {
+    fields: BTreeMap<String, Entry>,
+    #[serde(skip)]
+    bytes: std::sync::OnceLock<usize>,
+}
+
+impl ScaleRow {
+    fn bytes(&self) -> usize {
+        *self.bytes.get_or_init(|| {
+            self.fields.iter().fold(0usize, |bytes, (key, entry)| {
+                bytes.saturating_add(key.len() + 256)
+                    .saturating_add(crate::json_bounds::serialized_len(entry).unwrap_or(usize::MAX))
+            })
+        })
+    }
+}
+
+#[derive(Serialize, Deserialize)]
 struct Entry {
     base: Json,
     last: Json,
@@ -34,6 +55,13 @@ struct Entry {
     origin: Option<[f64; 3]>,
 }
 impl ScaleState {
+    #[cfg(test)]
+    pub(crate) fn row_counts(&self) -> (usize, usize) {
+        let rows = self.caches.values().flat_map(|cache| cache.rows.values());
+        let unique = rows.clone().map(Arc::as_ptr).collect::<std::collections::HashSet<_>>();
+        (rows.count(), unique.len())
+    }
+
     pub(crate) fn baseline(&self, id: &str) -> Json {
         self.caches.get(id).map_or(Json::Null, |cache| {
             serde_json::to_value(cache.as_ref()).expect("validated scale baseline")
@@ -57,12 +85,10 @@ impl ScaleState {
         // Include map/key/container overhead as well as serialized geometry.
         let rows = *cache.bytes.get_or_init(|| {
             let mut bytes = 0usize;
-            for (id, fields) in &cache.rows {
+            for (id, row) in &cache.rows {
                 bytes = bytes.saturating_add(id.len() + 128);
-                for (key, entry) in fields {
-                    bytes = bytes.saturating_add(key.len() + 256);
-                    bytes = bytes.saturating_add(serde_json::to_vec(entry).map_or(usize::MAX / 4, |v| v.len()));
-                }
+                // Charge every model in full even if another shares its rows.
+                bytes = bytes.saturating_add(row.bytes());
             }
             bytes
         });
@@ -150,7 +176,7 @@ pub(crate) fn import_scale_baseline(
             || cache
                 .rows
                 .iter()
-                .any(|(id, fields)| !id.starts_with(&format!("{prefix}:")) || fields.len() > 32)
+                .any(|(id, row)| !id.starts_with(&format!("{prefix}:")) || row.fields.len() > 32)
         {
             return Err(err(
                 "cloned scale baseline exceeds its namespace or field limit",
@@ -699,7 +725,7 @@ fn apply(
             let previous = old
                 .as_ref()
                 .and_then(|c| c.rows.get(id))
-                .and_then(|row| row.get(field.name))
+                .and_then(|row| row.fields.get(field.name))
                 .filter(|entry| {
                     entry.last == value && (field.shape != Shape::WorldFrame || same_pivot)
                 });
@@ -775,7 +801,10 @@ fn apply(
             after.insert("Scale".into(), json!(target));
         }
         if !entries.is_empty() {
-            cache.rows.insert(id.clone(), entries);
+            cache.rows.insert(id.clone(), Arc::new(ScaleRow {
+                fields: entries,
+                bytes: Default::default(),
+            }));
         }
         if !after.is_empty() {
             writes.push(world::PoseWrite {

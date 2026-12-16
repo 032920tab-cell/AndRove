@@ -1,6 +1,35 @@
 use super::*;
 
 #[test]
+fn scaled_clones_share_baselines_until_rescaled() {
+    let (lua, root, _, actor) = setup_worlds();
+    prepare_pivot_model(&lua, &root, &actor);
+    lua.load(r#"
+        local m = workspace.Mover
+        m:ScaleTo(2)
+        copies = {}
+        for i = 1, 100 do
+            copies[i] = m:Clone()
+        end
+    "#).exec().unwrap();
+    assert_eq!(root.borrow().scale_state.row_counts(), (202, 2));
+    lua.load(r#"
+        copies[1].A.Size = Vector3.new(8, 12, 16)
+        copies[1]:ScaleTo(1)
+        assert(copies[1].A.Size == Vector3.new(4, 6, 8))
+        assert(copies[1].A.Position.X == -2)
+        assert(copies[2].A.Position.X == -4 and workspace.Mover.A.Position.X == -4)
+    "#).exec().unwrap();
+    assert_eq!(root.borrow().scale_state.row_counts(), (202, 4));
+    lua.load(r#"
+        workspace.Mover:Destroy()
+        copies[2]:ScaleTo(1)
+        assert(copies[2].A.Position.X == -2 and copies[3].A.Position.X == -4)
+    "#).exec().unwrap();
+    assert_eq!(root.borrow().scale_state.row_counts(), (200, 6));
+}
+
+#[test]
 fn default_part_scale_rows_skip_invariants_and_rebase_later_edits() {
     let (lua, root, actor_lua, actor) = setup_worlds();
     prepare_pivot_model(&lua, &root, &actor);
