@@ -2256,6 +2256,11 @@ fn offset_walker_impact_transfers_momentum_into_spin() {
             local spin=panel.AssemblyAngularVelocity.Y
             assert(math.abs(spin*inertia - {offset}*impulse)<.001,tostring(spin))
             assert(math.abs(speed-spin*{offset}-root.AssemblyLinearVelocity.X)<.001)
+            -- Contact at x=-.85 leaves .85 studs of the original flight.
+            local remaining=.85/240
+            assert(math.abs(root.Position.X-root.AssemblyLinearVelocity.X*remaining)<.001,tostring(root.Position))
+            assert(math.abs(panel.Position.X-(-.85+speed*remaining))<.001,tostring(panel.Position))
+            assert(math.abs(panel.CFrame.RightVector.Z+math.sin(spin*remaining))<.001,tostring(panel.CFrame))
         "#));
     }
 }

@@ -4318,6 +4318,7 @@ fn run_simulation(
         // this substep. Sample gusts at that same instant, as sensors do.
         let air_time = start_time + elapsed;
         elapsed = end;
+        blocks.substep = h;
         if let Some(frame) = blocks.summaries.as_deref_mut() {
             frame.time = start_time + elapsed;
             frame.substep = h;
@@ -5563,8 +5564,13 @@ fn solve_dynamic_collisions(
             if let Some((r, hit)) = body_hit {
                 let room = limits.map(|(cols,filter)| (ctx,cols,filter));
                 let frame = blocks.summaries.as_deref_mut();
-                if r == i { hit.resolve(a,b,r,substep_contacts,room,frame); }
-                else { hit.resolve(b,a,r,substep_contacts,room,frame); }
+                if r == i {
+                    hit.resolve(a,b,r,substep_contacts,room,frame,blocks.substep);
+                    blocks.shapes.refresh(j, b);
+                } else {
+                    hit.resolve(b,a,r,substep_contacts,room,frame,blocks.substep);
+                    blocks.shapes.refresh(i, a);
+                }
                 blocks.moved(ra, i, a);
                 blocks.moved(rb, j, b);
                 continue;

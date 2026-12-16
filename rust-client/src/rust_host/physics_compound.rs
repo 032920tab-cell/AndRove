@@ -70,6 +70,7 @@ impl BodyHit {
         rider_index: usize, contacts: &mut BTreeSet<(String, String)>,
         limits: Option<(&world::WorldRef, Colliders<'_>, &CollisionFilter)>,
         frame: Option<&mut summaries::Frame>,
+        substep: f64,
     ) {
         let Self { normal, depth, member, time, sphere_y, rotating } = self;
         let (id, touch) = object.contact_id(member);
@@ -100,27 +101,39 @@ impl BodyHit {
         if rider.grounded { response[1] = 0.; }
         let inverse = 1. / object.mass + dot3(normal, response);
         let push = scale3(normal, -1. / object.mass);
+        let speed = dot3(sub3(rider.lin_vel, surface), normal);
+        let torque = cross3(arm, normal);
+        if speed < 0. && dot3(torque, torque) > 1e-16 {
+            if let Some((ctx, _, _)) = limits { object.ensure_inertia(ctx); }
+        }
+        let spin = object.spin(torque);
+        let effective = inverse + dot3(torque, spin).max(0.);
+        // A straight flight was integrated through the contact. Only the
+        // remaining interval picks up the new linear and angular velocities.
+        // Keep any initial penetration correction independent of the impulse.
+        let remaining = if rotating.is_none() && object.ang_vel == [0.; 3]
+            && speed < 0. && effective > inverse {
+            (substep * (1. - time)).min(depth / -speed)
+        } else { 0. };
+        let separation = (depth + speed * remaining) / inverse - speed * remaining / effective;
         let mut blocked = 0.;
         if normal[1].abs() < 1e-6 {
             if let Some((ctx, cols, filter)) = limits {
-                let distance = depth / (inverse * rider.mass);
+                let distance = separation / rider.mass;
                 let room = round::clearance(ctx, rider, normal, distance, cols, filter);
                 blocked = distance - physics_walk::head_clearance(ctx, rider, cols, filter, normal, room, contacts);
             }
         }
-        rider.pos = add3(rider.pos, sub3(scale3(response, depth / inverse), scale3(normal, blocked)));
-        object.pos = add3(object.pos, sub3(scale3(push, depth / inverse), scale3(normal, blocked)));
-        let speed = dot3(sub3(rider.lin_vel, surface), normal);
+        rider.pos = add3(rider.pos, sub3(scale3(response, separation), scale3(normal, blocked)));
+        object.pos = add3(object.pos, sub3(scale3(push, separation), scale3(normal, blocked)));
         if speed < 0. {
-            let torque = cross3(arm, normal);
-            if dot3(torque, torque) > 1e-16 {
-                if let Some((ctx, _, _)) = limits { object.ensure_inertia(ctx); }
+            object.ang_vel = add3(object.ang_vel, scale3(spin, speed / effective));
+            rider.lin_vel = add3(rider.lin_vel, scale3(response, -speed / effective));
+            object.lin_vel = add3(object.lin_vel, scale3(push, -speed / effective));
+            if remaining > 0. {
+                integrate_rotation(object, remaining);
+                object.step_extents = world_extents(&object.rot, object.collision_half());
             }
-            let spin = object.spin(torque);
-            let inverse = inverse + dot3(torque, spin).max(0.);
-            object.ang_vel = add3(object.ang_vel, scale3(spin, speed / inverse));
-            rider.lin_vel = add3(rider.lin_vel, scale3(response, -speed / inverse));
-            object.lin_vel = add3(object.lin_vel, scale3(push, -speed / inverse));
         }
         if blocked > 1e-7 {
             for v in [&mut rider.lin_vel, &mut object.lin_vel] {
