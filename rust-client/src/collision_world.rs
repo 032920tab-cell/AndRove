@@ -517,6 +517,8 @@ pub(crate) struct CollisionWorld {
     columns: Vec<u32>,
     rows: Vec<u16>,
     base: (i32, i32),
+    /// Nonzero for a row-major rectangle indexed directly by (x, z).
+    depth: usize,
     /// Run boundaries, or just the end sentinel when every cell has one item.
     cell_starts: Vec<u32>,
     cell_items: Vec<u32>,
@@ -662,8 +664,10 @@ impl CollisionWorld {
         starts.resize(area + 1, 0);
         visit(&mut |cell, _| starts[cell] += 1);
         let mut total = 0;
+        let mut occupied = 0;
         for count in &mut starts[..area] {
             let n = *count;
+            occupied += usize::from(n != 0);
             *count = total;
             total += n;
         }
@@ -672,6 +676,18 @@ impl CollisionWorld {
             self.cell_items[starts[cell] as usize] = id;
             starts[cell] += 1;
         });
+        // Keep empty offsets only if they cost no more than explicit
+        // coordinates. The write cursors already hold exclusive ends.
+        // Very crowded cells spend most of their time filtering parts.
+        // Keep the compact sorted path there instead of paying for a
+        // rectangle to avoid searches over an already small key set.
+        if area <= occupied * 3 && total as usize <= occupied * 64 {
+            self.base = (left as i32, back as i32);
+            self.depth = depth as usize;
+            starts.copy_within(..area, 1);
+            starts[0] = 0;
+            return;
+        }
         // Cursors now mark run ends. Compact occupied cells in place
         // while restoring starts and retaining insertion order per cell.
         let mut previous = 0;
@@ -749,6 +765,33 @@ impl CollisionWorld {
         }
     }
 
+    fn direct_query(&self, lo: Vec3, hi: Vec3, cells: (i64, i64, i64, i64), out: &mut Vec<u32>) {
+        let (x0, x1, z0, z1) = cells;
+        let left = self.base.0 as i64;
+        let back = self.base.1 as i64;
+        let width = (self.cell_starts.len() - 1) / self.depth;
+        let last_x = left + width as i64 - 1;
+        let last_z = back + self.depth as i64 - 1;
+        for x in x0.max(left)..=x1.min(last_x) {
+            let start = (x - left) as usize * self.depth;
+            for z in z0.max(back)..=z1.min(last_z) {
+                let k = start + (z - back) as usize;
+                let ids = &self.cell_items[self.cell_starts[k] as usize..self.cell_starts[k + 1] as usize];
+                for &i in ids {
+                    let c = &self.colliders[i as usize];
+                    if (if x == x0 { c.maximum[0] >= lo[0] } else { c.minimum[0] >= x as f64 * CELL })
+                        && (if z == z0 { c.maximum[2] >= lo[2] } else { c.minimum[2] >= z as f64 * CELL })
+                        && (x != x1 || c.minimum[0] <= hi[0])
+                        && (z != z1 || c.minimum[2] <= hi[2])
+                        && c.minimum[1] <= hi[1] && c.maximum[1] >= lo[1]
+                    {
+                        out.push(i);
+                    }
+                }
+            }
+        }
+    }
+
     /// Colliders whose bounds overlap the world box `[lo, hi]`, each once.
     pub(crate) fn query(&self, lo: Vec3, hi: Vec3, out: &mut Vec<u32>) {
         out.clear();
@@ -790,7 +833,9 @@ impl CollisionWorld {
         let (z0c, z1c) = (clamp(z0), clamp(z1));
         // Keep the two column loops specialized. Only emit a part in
         // the first cell shared by its bounds and the query rectangle.
-        if self.packed.is_empty() && self.columns.is_empty() {
+        if self.depth != 0 {
+            self.direct_query(lo, hi, (x0, x1, z0, z1), out);
+        } else if self.packed.is_empty() && self.columns.is_empty() {
             for x in x0..=x1 {
                 for (z, ids) in self.column(x as i32, z0c, z1c) {
                     for &i in ids {
@@ -1231,6 +1276,31 @@ mod tests {
             let p = world.collider(0).center;
             world.query(p, p, &mut hits);
             assert_eq!(hits, [0, 5]);
+        }
+    }
+
+    #[test]
+    fn direct_grid_handles_empty_rows_and_queries_crossing_its_edges() {
+        let mut parts = Vec::new();
+        for x in -8..8 {
+            for z in -8..8 {
+                if x == 0 || z == 0 { continue; }
+                parts.push(Collider::new(ShapeKind::Block,
+                    [x as f64 * CELL + 8., 0., z as f64 * CELL + 8.], I, [2.; 3], false).unwrap());
+            }
+        }
+        parts.extend_from_within(..);
+        let world = CollisionWorld::new(parts);
+        assert_eq!(world.depth, 16);
+        assert!(world.cell_keys.is_empty());
+        assert_eq!(world.cell_starts.len(), 257);
+        let mut hits = Vec::new();
+        for (lo, hi) in [(-150., -100.), (-8., 8.), (0., 64.), (114., 148.), (160., 240.)] {
+            world.query([lo, -2., lo], [hi, 2., hi], &mut hits);
+            let expected: Vec<_> = world.colliders.iter().enumerate()
+                .filter(|(_, c)| [0, 2].iter().all(|&i| c.minimum[i] <= hi && c.maximum[i] >= lo))
+                .map(|(i, _)| i as u32).collect();
+            assert_eq!(hits, expected);
         }
     }
 
