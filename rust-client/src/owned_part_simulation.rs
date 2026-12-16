@@ -9,6 +9,9 @@ use crate::character_contacts::CharacterPart;
 use crate::contact_reports::ContactReports;
 use scene::PosedPrimitive;
 
+#[path = "owned_part_reactions.rs"]
+mod reactions;
+
 /// How near a character part may come to a Seat and still touch it: a
 /// character standing or landing on a seat (a CanCollide one holds it on top,
 /// face to face) sits down in Roblox; Rove's controller can rest a hair above
@@ -581,6 +584,7 @@ impl Simulation {
         let kept = guid_pairs(&self.active);
         self.reports.forget(|pair| kept.contains(pair));
         let mut bodies = std::mem::take(&mut self.bodies);
+        let mut coupled = reactions::prepare(&self.scene,&bodies,owner,view,parents,scope,now);
         let mut transitioned = self.active.clone();
         let mut transitions = Vec::new();
         // Reuse one path buffer across bodies. Test listeners once per frame,
@@ -600,6 +604,8 @@ impl Simulation {
             path.clear();
             let mut low = [f64::INFINITY;3];
             let mut high = [f64::NEG_INFINITY;3];
+            let reaction = coupled.remove(id.as_str());
+            let paired = reaction.is_some();
             let physical = (|| {
                 if elapsed < 0. {
                     return Err("simulation_clock_moved_backward");
@@ -617,6 +623,18 @@ impl Simulation {
                     .filter(|v| v.is_finite() && *v >= 0. && *v <= 1000.)
                     .ok_or("received_gravity_unavailable")?;
                 let size = scene::size(view, &id).ok_or("body_size_unavailable")?;
+                if let Some(result) = reaction {
+                    let solved = result?;
+                    for (start,end,_) in &solved.path {
+                        for i in 0..3 {
+                            low[i] = low[i].min(start.position[i]).min(end[i]);
+                            high[i] = high[i].max(start.position[i]).max(end[i]);
+                        }
+                    }
+                    path = solved.path;
+                    let filter = self.scene.touch_filter(view,&root,&id);
+                    return Ok((solved.frame,size,root,solved.loads,filter));
+                }
                 let loads = self.scene.loads(view, &id, size)?;
                 let geometry = self.scene.motion_geometry(
                     view,
@@ -650,7 +668,9 @@ impl Simulation {
                     self.seconds += dt;
                     *owner
                         .velocity_sources
-                        .entry(if !loads.positions.is_empty() {
+                        .entry(if paired {
+                            "local_owned_part_reaction_model"
+                        } else if !loads.positions.is_empty() {
                             "local_owned_part_align_position_model"
                         } else if !loads.velocity_drives.is_empty() {
                             "local_owned_part_linear_velocity_model"
@@ -853,6 +873,58 @@ fn parse_guid(id: &str) -> Option<(u32, u32)> {
 mod scene_cache_tests {
     use super::*;
     use rove_client_core::world::WorldStore;
+
+    #[test]
+    fn owned_reaction_drives_preserve_momentum_on_unequal_boxes_in_either_order() {
+        let parents = HashMap::from([("Part".into(),"BasePart".into()),
+            ("LinearVelocity".into(),"Constraint".into()),("AngularVelocity".into(),"Constraint".into())]);
+        for reverse in [false,true] {
+            let (a,b) = if reverse { ("1:2","1:1") } else { ("1:1","1:2") };
+            let mut store = created(json!([
+                {"id":"ws","class_name":"Workspace","properties":{"Gravity":0.}},
+                {"id":a,"class_name":"Part","parent":"ws","received_creation_complete":true,
+                    "properties":{"Mass":2.,"Size":{"$vector3":[2,2,2]},"NetworkOwnerV3":9,"CanCollide":false}},
+                {"id":b,"class_name":"Part","parent":"ws","received_creation_complete":true,
+                    "properties":{"Mass":4.,"Size":{"$vector3":[2,2,2]},"NetworkOwnerV3":9,"CanCollide":false}},
+                {"id":"a","class_name":"Attachment","parent":a,"received_creation_complete":true,"properties":{}},
+                {"id":"b","class_name":"Attachment","parent":b,"received_creation_complete":true,"properties":{}},
+                {"id":"push","class_name":"LinearVelocity","parent":"ws","received_creation_complete":true,
+                    "properties":{"Attachment0":{"$ref":"a"},"Attachment1":{"$ref":"b"},"RelativeTo":1,
+                        "VectorVelocity":{"$vector3":[3,0,0]},"MaxForce":480.}},
+                {"id":"spin","class_name":"AngularVelocity","parent":"ws","received_creation_complete":true,
+                    "properties":{"Attachment0":{"$ref":"a"},"Attachment1":{"$ref":"b"},"RelativeTo":1,
+                        "AngularVelocity":{"$vector3":[3,0,0]},"MaxTorque":640.,"ReactionTorqueEnabled":true}}
+            ]));
+            let view = store.view();
+            let mut owner = OwnedPartPoses::default();
+            for (id,x) in [(a,0.),(b,10.)] {
+                owner.observe(&[json!({"kind":"OwnedPartCFrame","instance_id":id,"received_sequence":7,
+                    "created_sequence":view.read_only_node(id).unwrap().created_sequence(),"received_owner":9,
+                    "cframe":{"$cframe":{"position":[x,0,0],"rotation":[1,0,0,0,1,0,0,0,1]}}})]);
+            }
+            owner.advance(&view,&parents,9,true,0.);
+            for tick in 1..=3 {
+                let step = owner.advance(&view,&parents,9,true,tick as f64/240.);
+                assert_eq!(step.parts.len(),2,"{:?}",owner.simulation.skipped);
+                let p = &step.parts[reverse as usize];
+                let q = &step.parts[!reverse as usize];
+                assert!((p.linear[0]-f64::from(tick.min(2))).abs()<1e-8,"{p:?}");
+                assert!((p.angular[0]-2.).abs()<1e-8,"{p:?}");
+                assert!((p.linear[0]+2.*q.linear[0]).abs()<1e-8);
+                assert!((p.angular[0]+2.*q.angular[0]).abs()<1e-8);
+            }
+            drop(view);
+            let before = owner.simulation.bodies[a].frame.clone();
+            store.apply_delta(&json!({"version":1,"delta":true,"sequence":8,"actions":[
+                {"kind":"set","sequence":8,"id":b,"fields":{"NetworkOwnerV3":10}}
+            ]})).unwrap();
+            let stopped = owner.advance(&store.view(),&parents,9,true,4./240.);
+            assert!(stopped.parts.is_empty());
+            assert!(!owner.simulation.bodies.contains_key(b));
+            assert_eq!(owner.simulation.bodies[a].frame.position,before.position);
+            assert_eq!(owner.simulation.bodies[a].frame.linear,before.linear);
+        }
+    }
 
     #[test]
     fn owned_align_position_applies_point_impulses_and_tracks_attachment_goals() {

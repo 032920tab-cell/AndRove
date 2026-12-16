@@ -195,6 +195,10 @@ impl std::fmt::Debug for OwnedLinear {
 }
 
 impl OwnedLinear {
+    pub(crate) fn follow_reference(&mut self) {
+        self.drive.frame.follows_self = true;
+    }
+
     pub(crate) fn new(
         basis: [f64;9], local: bool, support: [f64;3], dimensions: usize,
         target: [f64;3], directions: Option<[[f64;3];2]>, cap: f64, caps: Option<[f64;3]>,

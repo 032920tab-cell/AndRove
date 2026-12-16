@@ -3,6 +3,23 @@
 use super::*;
 use geometry::assembly_inertia;
 
+pub(crate) fn pair_spin(
+    a: (&[f64;9], [f64;3], [f64;3]), b: (&[f64;9], [f64;3], [f64;3]),
+    target: [f64;3], limit: f64, old: [f64;3], relax: f64,
+) -> Result<([f64;3],[f64;3],[f64;3]), &'static str> {
+    let response = |rot: &[f64;9], inverse: [f64;3], impulse| {
+        let local = mul_mat_vec(&transpose_mat(rot),impulse);
+        mul_mat_vec(rot,std::array::from_fn(|i| local[i]*inverse[i]))
+    };
+    let matrix = [[1.,0.,0.],[0.,1.,0.],[0.,0.,1.]].map(|axis|
+        add3(response(a.0,a.1,axis),response(b.0,b.1,axis)));
+    let delta = sub3(mul_mat_vec(b.0,target),sub3(a.2,b.2));
+    let impulse = assembly_inertia::solve(matrix,delta).map_err(|_| "pair_inertia_invalid")?;
+    let next = align::cap(add3(old,scale3(impulse,relax)),limit);
+    let change = sub3(next,old);
+    Ok((next,response(a.0,a.1,change),response(b.0,b.1,change)))
+}
+
 pub(crate) fn aligned_spin(
     rot: &[f64;9], free: [f64;3], inverse_moments: [f64;3], h: f64,
     corrections: &[orientation::OwnedCorrection], first: Option<&AngularDrive>,

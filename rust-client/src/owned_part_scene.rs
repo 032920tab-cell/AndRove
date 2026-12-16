@@ -654,6 +654,14 @@ fn attachment_pose(view: &WorldView, id: &str, part: &str) -> Option<crate::char
     None
 }
 
+pub(crate) struct Reaction {
+    pub drive: Arc<str>,
+    pub first: Arc<str>,
+    pub second: Arc<str>,
+    pub linear: Option<crate::rust_host::frame_phases::local_physics::OwnedLinear>,
+    pub angular: Option<([f64;3],f64)>,
+}
+
 #[derive(Default)]
 pub(crate) struct Scene {
     pub colliders: Vec<Item>,
@@ -902,12 +910,53 @@ impl Scene {
         }
         Ok(output)
     }
+    pub fn reactions<'a>(&'a self,view: &WorldView, ids: impl Iterator<Item=&'a String>,
+        active: impl Fn(&str)->bool) -> Vec<Reaction> {
+        let mut rows = Vec::new();
+        let candidates = ids.filter_map(|id| self.forces.get_key_value(id.as_str()))
+            .flat_map(|(first,drives)| drives.iter().map(move |drive| (first,drive)));
+        for (first,drive) in candidates {
+            if !matches!(view.class_name(drive),Some("AngularVelocity"|"LinearVelocity"))
+                || field(view,drive,"Enabled") != Some(json!(true))
+                || enum_field(view,drive,"RelativeTo",2) != Some(1) { continue; }
+            let spin = view.class_name(drive)==Some("AngularVelocity");
+            let key = if spin { "ReactionTorqueEnabled" } else { "ReactionForceEnabled" };
+            if field(view,drive,key) != Some(json!(true)) { continue; }
+            let Some(reference) = view.get_property(drive,"Attachment1") else { continue };
+            let Some(b) = reference["$ref"].as_str() else { continue };
+            let Some(second) = attachment_part(view,b) else { continue };
+            if first.as_ref()==second || !active(second) || workspace(view,first)!=workspace(view,second)
+                || field(view,second,"Anchored") != Some(json!(false)) { continue; }
+            let Some((_,basis)) = attachment_pose(view,b,second) else { continue };
+            if !super::physics_sender::validate_rotation(basis) { continue; }
+            let mut row = Reaction { drive:drive.clone(), first:first.clone(),
+                second:shared_node_id(view,second), linear:None, angular:None };
+            if spin {
+                let Some(v) = field(view,drive,"AngularVelocity").as_ref().and_then(vec3_ref) else { continue };
+                let Some(cap) = field(view,drive,"MaxTorque").and_then(|x| x.as_f64()) else { continue };
+                let target = std::array::from_fn(|i| (0..3).map(|j| basis[3*i+j]*v[j]).sum());
+                row.angular = Some((target,cap.max(0.)));
+            } else {
+                let Ok(linear) = Self::read_linear(view,drive,basis,1,[0.;3]) else { continue };
+                row.linear = linear;
+                if let Some(d) = &mut row.linear { d.follow_reference(); }
+            }
+            rows.push(row);
+        }
+        rows
+    }
+
     pub fn loads(
         &self,
         view: &WorldView,
         id: &str,
         size: [f64; 3],
     ) -> Result<Loads, &'static str> {
+        self.independent_loads(view,id,size,&[])
+    }
+
+    pub fn independent_loads(&self, view: &WorldView, id: &str, size: [f64;3],
+        coupled: &[Reaction]) -> Result<Loads,&'static str> {
         if self.unsupported_forces.contains(id) {
             return Err("force_class_unsupported");
         }
@@ -927,6 +976,7 @@ impl Scene {
         let mut orientations = Vec::new();
         let mut positions = Vec::new();
         for force in forces {
+            if coupled.iter().any(|r| r.drive == *force) { continue; }
             match view.class_name(force) {
                 Some(class @ ("VectorForce" | "Torque" | "AngularVelocity" | "LinearVelocity" | "AlignOrientation" | "AlignPosition")) => {
                     let missing = "attachment_force_unavailable";
@@ -1139,6 +1189,33 @@ impl Scene {
             && total == [0.; 3] && thrust == [0.; 3] && torque == [0.; 3] {
             return Ok(Loads::default());
         }
+        let mass = Self::body_mass(view,id,size)?;
+        let acceleration = total.map(|v| v / mass);
+        let local_linear = thrust.map(|f| f / mass);
+        let inverse_moments = std::array::from_fn(|i| {
+            let moment = mass * (size[(i+1)%3].powi(2) + size[(i+2)%3].powi(2)) / 12.;
+            1. / moment
+        });
+        let local_angular = std::array::from_fn(|i| torque[i] * inverse_moments[i]);
+        if acceleration.iter().chain(&local_linear).chain(&local_angular)
+            .any(|v| !v.is_finite() || v.abs() > 1e20) {
+            return Err("invalid_body_force");
+        }
+        let servo = motor.map(|force| Self::read_servo(view, force, mass)).transpose()?;
+        let extra_linear = other_linear.into_iter().map(|id| Self::read_servo(view, id, mass))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut angular = angular_motor.map(|id| Self::read_angular(view, id, size, mass)).transpose()?;
+        let mut extra_angular = others.into_iter().map(|id| Self::read_angular(view, id, size, mass))
+            .collect::<Result<Vec<_>, _>>()?;
+        for target in spin_targets {
+            let drive = AngularDrive { target, inverse_moments, gain: 0., limits: [0.;3] };
+            if let Some(old) = angular.replace(drive) { extra_angular.push(old); }
+        }
+        Ok(Loads { acceleration, servo, extra_linear, local_linear, local_angular, angular,
+            extra_angular, inverse_moments, world_moments, velocity_drives, mass, orientations, positions })
+    }
+
+    pub fn body_mass(view: &WorldView,id: &str,size: [f64;3]) -> Result<f64,&'static str> {
         // Same mass admission as Python: a received mass, or a complete
         // default-material block's measured constructor mass scaled by volume.
         let mass = if let Some(mass) = view
@@ -1163,29 +1240,7 @@ impl Scene {
                 vec3_ref(&p["Size"]["value"]).ok_or("constructor_mass_unavailable")?;
             mass * size.into_iter().product::<f64>() / dimensions.into_iter().product::<f64>()
         };
-        let acceleration = total.map(|v| v / mass);
-        let local_linear = thrust.map(|f| f / mass);
-        let inverse_moments = std::array::from_fn(|i| {
-            let moment = mass * (size[(i+1)%3].powi(2) + size[(i+2)%3].powi(2)) / 12.;
-            1. / moment
-        });
-        let local_angular = std::array::from_fn(|i| torque[i] * inverse_moments[i]);
-        if acceleration.iter().chain(&local_linear).chain(&local_angular)
-            .any(|v| !v.is_finite() || v.abs() > 1e20) {
-            return Err("invalid_body_force");
-        }
-        let servo = motor.map(|force| Self::read_servo(view, force, mass)).transpose()?;
-        let extra_linear = other_linear.into_iter().map(|id| Self::read_servo(view, id, mass))
-            .collect::<Result<Vec<_>, _>>()?;
-        let mut angular = angular_motor.map(|id| Self::read_angular(view, id, size, mass)).transpose()?;
-        let mut extra_angular = others.into_iter().map(|id| Self::read_angular(view, id, size, mass))
-            .collect::<Result<Vec<_>, _>>()?;
-        for target in spin_targets {
-            let drive = AngularDrive { target, inverse_moments, gain: 0., limits: [0.;3] };
-            if let Some(old) = angular.replace(drive) { extra_angular.push(old); }
-        }
-        Ok(Loads { acceleration, servo, extra_linear, local_linear, local_angular, angular,
-            extra_angular, inverse_moments, world_moments, velocity_drives, mass, orientations, positions })
+        Ok(mass)
     }
 
     fn read_linear(view: &WorldView, id: &str, basis: [f64;9], relative: i64, support: [f64;3])
