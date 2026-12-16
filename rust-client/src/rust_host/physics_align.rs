@@ -12,8 +12,14 @@ pub(crate) enum DistanceDrive {
 }
 
 #[derive(Debug)]
+pub(crate) enum JointStops {
+    Rod([f64;9],[f64;9],[f64;2]),
+    Socket { axes:[f64;9], other_axes:[f64;9], reversed:bool, socket:Socket },
+}
+
+#[derive(Debug)]
 pub(crate) struct OwnedPosition {
-    pub cones: Option<Box<([f64;9],[f64;9],[f64;2])>>,
+    pub stops: Option<Box<JointStops>>,
     pub distance: Option<DistanceDrive>,
     pub offset: [f64;3],
     pub target: [f64;3],
@@ -28,11 +34,11 @@ pub(crate) struct OwnedPosition {
 
 impl OwnedPosition {
     pub(crate) fn has_stops(&self) -> bool {
-        self.cones.is_some() || matches!(self.distance,Some(DistanceDrive::Plane {..}))
+        self.stops.is_some() || matches!(self.distance,Some(DistanceDrive::Plane {..}))
     }
 
     pub(crate) fn project_stops(&self, a:&mut crate::owned_part_poses::PartFrame, mass:f64,
-        inverse:[f64;3], mut other:Option<(&mut crate::owned_part_poses::PartFrame,f64,[f64;3])>, time:f64) {
+        inverse:[f64;3], mut other:Option<(&mut crate::owned_part_poses::PartFrame,f64,[f64;3])>, time:f64, h:f64) {
         if !self.has_stops() { return; }
         let mut p = add3(a.position,mul_mat_vec(&a.rotation,self.offset));
         let (q,turn,w,u) = if let Some((b,_,_)) = &other {
@@ -60,7 +66,18 @@ impl OwnedPosition {
             Self::stop_rate(a,mass,inverse,&mut other,at,n,dot3(sub3(vb,va),n));
             return;
         }
-        let Some(&(ra,rb,[la,lb])) = self.cones.as_deref() else { return };
+        if let Some(&JointStops::Socket {axes,other_axes,reversed,socket}) = self.stops.as_deref() {
+            use physics_socket::End;
+            let first = End::moving(a,mass,inverse,self.offset,axes);
+            let second = match other {
+                Some((b,m,inv)) => End::moving(b,m,inv,self.target,other_axes),
+                None => End::fixed(q,mul_mat(&turn,&other_axes),u,w),
+            };
+            if reversed { socket.solve_owned(second,first,h); }
+            else { socket.solve_owned(first,second,h); }
+            return;
+        }
+        let Some(&JointStops::Rod(ra,rb,[la,lb])) = self.stops.as_deref() else { return };
         let br = mul_mat(&turn,&rb);
         if len3(sub3(q,p))<1e-10 { return; }
         // Fixed ends pivot the entire rod. Free ends turn about their socket.
@@ -164,7 +181,11 @@ impl OwnedPosition {
         } else {
             (add3(self.target,scale3(self.support,elapsed)), self.support, [0.;3], 1./mass)
         };
-        let desired = cap(scale3(sub3(goal,point),self.gain.min(1./h)),self.speed);
+        // Socket drift is corrected geometrically after flight. Feeding it
+        // into the velocity solve would launch an initially offset pivot.
+        let desired = if matches!(self.stops.as_deref(),Some(JointStops::Socket {..})) {
+            [0.;3]
+        } else { cap(scale3(sub3(goal,point),self.gain.min(1./h)),self.speed) };
         let current = add3(pose.linear,cross3(pose.angular,arm));
         let delta = sub3(add3(desired,support),current);
         let turn = |rot: &[f64;9], inverse: [f64;3], arm, impulse| {

@@ -1,6 +1,134 @@
 //! Ball and universal joints share a pivot and optional primary-axis cone.
 use super::*;
 
+// A received body has diagonal local inertia. Keep its attachment frame
+// separate from its inertia frame, including when the fixed end comes first.
+use crate::owned_part_poses::PartFrame;
+pub(super) struct End<'a> {
+    body: Option<&'a mut PartFrame>,
+    inv_mass: f64,
+    inverse: [f64;3],
+    offset: [f64;3],
+    axes: [f64;9],
+    linear: [f64;3],
+    spin: [f64;3],
+}
+
+impl<'a> End<'a> {
+    pub(super) fn moving(body:&'a mut PartFrame,m:f64,inverse:[f64;3],offset:[f64;3],axes:[f64;9]) -> Self {
+        Self { linear:body.linear,spin:body.angular,body:Some(body),inv_mass:m.recip(),inverse,offset,axes }
+    }
+
+    pub(super) fn fixed(point:[f64;3],axes:[f64;9],linear:[f64;3],spin:[f64;3]) -> Self {
+        Self {body:None,inv_mass:0.,inverse:[0.;3],offset:point,axes,linear,spin}
+    }
+
+    fn frame(&self) -> [f64;9] {
+        self.body.as_ref().map_or(self.axes,|b|mul_mat(&b.rotation,&self.axes))
+    }
+
+    fn response(&self,t:[f64;3]) -> [f64;3] {
+        let Some(b) = &self.body else { return [0.;3] };
+        let local = mul_mat_vec(&transpose_mat(&b.rotation),t);
+        mul_mat_vec(&b.rotation,std::array::from_fn(|i|local[i]*self.inverse[i]))
+    }
+
+    fn turn(&mut self,n:[f64;3],angle:f64) {
+        if angle.abs()<1e-12 { return; }
+        if let Some(b) = &mut self.body {
+            b.rotation = orthonormalize(mul_mat(&axis_angle_matrix(n,angle),&b.rotation));
+        }
+    }
+
+    fn arm(&self) -> [f64;3] {
+        self.body.as_ref().map_or([0.;3],|b|mul_mat_vec(&b.rotation,self.offset))
+    }
+
+    fn point(&self) -> [f64;3] {
+        self.body.as_ref().map_or(self.offset,|b|add3(b.position,self.arm()))
+    }
+
+    fn finish(self,shift:[f64;3]) {
+        if let Some(b) = self.body {
+            b.position = add3(b.position,scale3(shift,self.inv_mass));
+            b.linear = self.linear;
+            b.angular = self.spin;
+        }
+    }
+}
+
+impl Socket {
+    pub(super) fn solve_owned(self,mut a:End,mut b:End,h:f64) {
+        let unit = [[1.,0.,0.],[0.,1.,0.],[0.,0.,1.]];
+        if self.friction>0. && h>0. {
+            let matrix = unit.map(|n|add3(a.response(n),b.response(n)));
+            if let Ok(t) = geometry::assembly_inertia::solve(matrix,sub3(b.spin,a.spin)) {
+                let t = align::cap(t,self.friction*h);
+                a.spin = add3(a.spin,a.response(t));
+                b.spin = sub3(b.spin,b.response(t));
+            }
+        }
+        // Pinning an off-center socket changes angular speed. Iterate the
+        // angular and point rows together, spending friction only once.
+        let sum = a.inv_mass+b.inv_mass;
+        for _ in 0..16 {
+            if self.universal {
+                let (u,v) = (col1(&a.frame()),col1(&b.frame()));
+                let cross = cross3(u,v);
+                let len = len3(cross);
+                let axis = if len<1e-10 {col0(&a.frame())} else {scale3(cross,len.recip())};
+                Self::owned_stop(&mut a,&mut b,axis,-dot3(u,v).atan2(len),AngularStop::Locked,0.);
+            }
+            if let Some(max) = self.cone {
+                let (axis,angle) = swing(&a.frame(),&b.frame());
+                if max==0. {
+                    Self::owned_stop(&mut a,&mut b,axis,angle,AngularStop::Locked,0.);
+                    let tangent = cross3(col0(&a.frame()),axis);
+                    Self::owned_stop(&mut a,&mut b,tangent,0.,AngularStop::Locked,0.);
+                } else if max<std::f64::consts::PI && angle>=max-1e-7 {
+                    Self::owned_stop(&mut a,&mut b,axis,(angle-max).max(0.),AngularStop::Upper,self.restitution);
+                }
+            }
+            if let Some((lo,hi)) = self.twist {
+                let angle = twist(&a.frame(),&b.frame());
+                if let Some(side) = AngularStop::at(angle,lo,hi) {
+                    let axis = col0(&b.frame());
+                    Self::owned_stop(&mut a,&mut b,axis,angle-angle.clamp(lo,hi),side,self.restitution);
+                }
+            }
+            let (ra,rb) = (a.arm(),b.arm());
+            let delta = sub3(add3(b.linear,cross3(b.spin,rb)),add3(a.linear,cross3(a.spin,ra)));
+            if dot3(delta,delta)<1e-20 && !self.wants_wake(&a.frame(),&b.frame()) { break; }
+            let matrix = unit.map(|n|add3(scale3(n,sum),add3(
+                cross3(a.response(cross3(ra,n)),ra),cross3(b.response(cross3(rb,n)),rb))));
+            let Ok(j) = geometry::assembly_inertia::solve(matrix,delta) else { break };
+            a.linear = add3(a.linear,scale3(j,a.inv_mass));
+            b.linear = sub3(b.linear,scale3(j,b.inv_mass));
+            a.spin = add3(a.spin,a.response(cross3(ra,j)));
+            b.spin = sub3(b.spin,b.response(cross3(rb,j)));
+        }
+        let shift = scale3(sub3(b.point(),a.point()),sum.recip());
+        a.finish(shift);
+        b.finish(scale3(shift,-1.));
+    }
+
+    fn owned_stop(a:&mut End,b:&mut End,n:[f64;3],error:f64,side:AngularStop,bounce:f64) {
+        let (ia,ib) = (dot3(n,a.response(n)),dot3(n,b.response(n)));
+        let sum = ia+ib;
+        if sum<=0. { return; }
+        let speed = dot3(n,sub3(b.spin,a.spin));
+        if side.blocks(speed) {
+            let factor = if matches!(side,AngularStop::Locked) {1.} else {1.+bounce};
+            let j = scale3(n,speed*factor/sum);
+            a.spin = add3(a.spin,a.response(j));
+            b.spin = sub3(b.spin,b.response(j));
+        }
+        a.turn(n,error*ia/sum);
+        b.turn(n,-error*ib/sum);
+    }
+}
+
+
 #[derive(Clone, Copy)]
 pub(super) enum AngularStop {
     Lower,
@@ -30,8 +158,8 @@ impl AngularStop {
     }
 }
 
-#[derive(Clone, Copy)]
-pub(super) struct Socket {
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Socket {
     universal: bool,
     cone: Option<f64>,
     twist: Option<(f64, f64)>,
@@ -45,17 +173,29 @@ impl Socket {
     }
 
     pub(super) fn read(ctx: &world::WorldRef, id: &str, class: &str) -> Self {
+        Self::settings(class, |key| read_bool(ctx,id,key)==Some(true),
+            |key| read_number_allow_inf(ctx,id,key))
+    }
+
+    pub(crate) fn received(class:&str, field:impl Fn(&str)->Option<serde_json::Value>) -> Self {
+        Self::settings(class, |key| field(key).and_then(|v|v.as_bool())==Some(true), |key| {
+            let value = field(key)?;
+            if value["$number"]=="inf" { Some(f64::INFINITY) } else { value.as_f64() }
+        })
+    }
+
+    fn settings(class:&str, enabled:impl Fn(&str)->bool, number:impl Fn(&str)->Option<f64>) -> Self {
         let universal = class == "UniversalConstraint";
         let angle = |name, default| {
-            read_number(ctx, id, name)
+            number(name)
                 .unwrap_or(default)
                 .clamp(-180., 180.)
                 .to_radians()
         };
         let cone_key = if universal { "MaxAngle" } else { "UpperAngle" };
-        let cone = (read_bool(ctx, id, "LimitsEnabled") == Some(true))
+        let cone = enabled("LimitsEnabled")
             .then(|| angle(cone_key, 45.).max(0.));
-        let twist = if !universal && read_bool(ctx, id, "TwistLimitsEnabled") == Some(true) {
+        let twist = if !universal && enabled("TwistLimitsEnabled") {
             let lo = angle("TwistLowerAngle", -45.);
             let hi = angle("TwistUpperAngle", 45.);
             (lo <= hi).then_some((lo, hi))
@@ -69,11 +209,11 @@ impl Socket {
             friction: if universal {
                 0.
             } else {
-                read_number_allow_inf(ctx, id, "MaxFrictionTorque")
+                number("MaxFrictionTorque")
                     .unwrap_or(0.)
                     .max(0.)
             },
-            restitution: read_number(ctx, id, "Restitution")
+            restitution: number("Restitution")
                 .unwrap_or(0.)
                 .clamp(0., 1.),
         }

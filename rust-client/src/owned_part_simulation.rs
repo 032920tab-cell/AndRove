@@ -976,10 +976,51 @@ mod scene_cache_tests {
     use rove_client_core::world::WorldStore;
 
     #[test]
-    fn owned_plane_shares_correction_by_inverse_mass() {
-        let parents = HashMap::from([("Part".into(),"BasePart".into()),
-            ("PlaneConstraint".into(),"Constraint".into())]);
-        for (a,b) in [("a","b"),("b","a")] {
+    fn owned_socket_limits_and_free_axes() {
+        for (class,props,spin,expected) in [
+            ("BallSocketConstraint",json!({}),[3.,0.,0.],[3.,0.,0.]),
+            ("BallSocketConstraint",json!({"MaxFrictionTorque":160.}),[3.,0.,0.],[2.5,0.,0.]),
+            ("BallSocketConstraint",json!({"LimitsEnabled":true,"UpperAngle":0.}),[0.,3.,0.],[0.;3]),
+            ("BallSocketConstraint",json!({"LimitsEnabled":true,"UpperAngle":1.,"Restitution":0.5}),[0.,0.,6.],[0.,0.,-3.]),
+            ("BallSocketConstraint",json!({"TwistLimitsEnabled":true,"TwistLowerAngle":-1.,"TwistUpperAngle":1.}),[6.,0.,0.],[0.;3]),
+            ("UniversalConstraint",json!({}),[0.;3],[0.;3]),
+        ] {
+            for reverse in [false,true] {
+                let parents = HashMap::from([("Part".into(),"BasePart".into()),(class.into(),"Constraint".into())]);
+                let (a,b) = if reverse {("b","a")} else {("a","b")};
+                let mut settings = props.clone();
+                settings["Enabled"] = json!(true);
+                settings["Attachment0"] = json!({"$ref":a});
+                settings["Attachment1"] = json!({"$ref":b});
+                let store = created(json!([
+                    {"id":"ws","class_name":"Workspace","properties":{}},
+                    {"id":"bob","class_name":"Part","parent":"ws","properties":{"Mass":2.}},
+                    {"id":"base","class_name":"Part","parent":"ws","properties":{"Anchored":true,
+                        "CFrame":{"position":[0,0,0],"rotation_id":2}}},
+                    {"id":"a","class_name":"Attachment","parent":"bob","received_creation_complete":true,"properties":{}},
+                    {"id":"b","class_name":"Attachment","parent":"base","received_creation_complete":true,"properties":{}},
+                    {"id":"joint","class_name":class,"parent":"ws","received_creation_complete":true,"properties":settings}
+                ]));
+                let view = store.view();
+                let scene = Scene::build(&view,&parents);
+                let loads = scene.loads(&view,"bob",[2.;3]).unwrap();
+                let start = PartFrame {id:1,position:[1.;3],rotation:rove_client_core::physics::IDENTITY_ROTATION,
+                    linear:[2.;3],angular:spin};
+                let out = dynamics::step_traced(&start,[2.;3],1./240.,0.,&loads,&[],&mut |_,_,_| {}).unwrap();
+                for i in 0..3 {
+                    assert!(out.position[i].abs()<1e-7 && out.linear[i].abs()<1e-7,"{out:?}");
+                    assert!((out.angular[i]-expected[i]).abs()<1e-6,"{settings} {out:?}");
+                }
+                if class=="UniversalConstraint" { assert!(out.rotation[4].abs()<1e-7); }
+            }
+        }
+    }
+
+    #[test]
+    fn owned_plane_and_socket_share_correction_by_inverse_mass() {
+        for (class,a,b) in ["PlaneConstraint","BallSocketConstraint"].into_iter()
+            .flat_map(|c|[(c,"a","b"),(c,"b","a")]) {
+            let parents = HashMap::from([("Part".into(),"BasePart".into()),(class.into(),"Constraint".into())]);
             let store = created(json!([
                 {"id":"ws","class_name":"Workspace","properties":{"Gravity":0.}},
                 {"id":"1:1","class_name":"Part","parent":"ws","received_creation_complete":true,
@@ -991,7 +1032,7 @@ mod scene_cache_tests {
                     "CFrame":{"position":[0,1,0],"rotation_id":2}}},
                 {"id":"b","class_name":"Attachment","parent":"1:2","properties":{
                     "CFrame":{"position":[0,1,0],"rotation_id":2}}},
-                {"id":"plane","class_name":"PlaneConstraint","parent":"ws","received_creation_complete":true,
+                {"id":"joint","class_name":class,"parent":"ws","received_creation_complete":true,
                     "properties":{"Enabled":true,"Attachment0":{"$ref":a},"Attachment1":{"$ref":b}}}
             ]));
             let view = store.view();
@@ -1007,6 +1048,7 @@ mod scene_cache_tests {
             for part in &step.parts {
                 assert!((part.position[0]-8./3.).abs()<1e-6,"{part:?}");
                 assert_eq!(part.linear,[0.;3]);
+                assert_eq!(part.angular,[0.;3]);
             }
         }
     }

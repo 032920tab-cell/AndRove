@@ -700,16 +700,20 @@ fn distance_ends(view:&WorldView,id:&str) -> Option<(DistanceEnd,DistanceEnd)> {
 fn distance_drive(view:&WorldView,id:&str,(offset,axes):crate::character_contacts::Frame,
     (target,other_axes):crate::character_contacts::Frame,reversed:bool)
     -> Option<crate::rust_host::frame_phases::local_physics::OwnedPosition> {
-    use crate::rust_host::frame_phases::local_physics::{DistanceDrive,Winch};
+    use crate::rust_host::frame_phases::local_physics::{DistanceDrive,Winch,JointStops,Socket};
     let number = |key,default:f64| match field(view,id,key) {
         Some(v) if matches!(key,"MaxForce"|"WinchForce") && v["$number"]=="inf" => Some(f64::INFINITY),
         Some(v) => Some(v.as_f64()?.max(0.)),
         None => received::constructor_known(view,id).then_some(default),
     };
-    let mut cones = None;
+    let mut stops = None;
     let line = view.class_name(id)==Some("LineForce");
     let centered = line && field(view,id,"ApplyAtCenterOfMass")==Some(json!(true));
-    let (distance,force) = if view.class_name(id)==Some("PlaneConstraint") {
+    let (distance,force) = if let Some(class @ ("BallSocketConstraint"|"UniversalConstraint")) = view.class_name(id) {
+        let socket = Socket::received(class,|key|field(view,id,key));
+        stops = Some(Box::new(JointStops::Socket {axes,other_axes,reversed,socket}));
+        (None,f64::INFINITY)
+    } else if view.class_name(id)==Some("PlaneConstraint") {
         let basis = if reversed {other_axes} else {axes};
         let normal = [basis[0],basis[3],basis[6]];
         (Some(DistanceDrive::Plane {normal,reversed}),f64::INFINITY)
@@ -728,7 +732,7 @@ fn distance_drive(view:&WorldView,id:&str,(offset,axes):crate::character_contact
             let mut limits = [number("LimitAngle0",90.)?,number("LimitAngle1",90.)?]
                 .map(|a| a.min(180.).to_radians());
             if reversed { limits.swap(0,1); }
-            cones = Some(Box::new((axes,other_axes,limits)));
+            stops = Some(Box::new(JointStops::Rod(axes,other_axes,limits)));
         }
         ((length>0.).then_some(DistanceDrive::Rod {length}),f64::INFINITY)
     } else if view.class_name(id)==Some("RopeConstraint") {
@@ -750,7 +754,7 @@ fn distance_drive(view:&WorldView,id:&str,(offset,axes):crate::character_contact
     };
     Some(crate::rust_host::frame_phases::local_physics::OwnedPosition {
         offset:if centered {[0.;3]} else {offset},target,support:[0.;3],pivot:None,centered,axes:None,
-        gain:f64::INFINITY,speed:f64::INFINITY,force,distance,cones,
+        gain:f64::INFINITY,speed:f64::INFINITY,force,distance,stops,
     })
 }
 
@@ -894,7 +898,7 @@ impl Scene {
                     listeners.insert(shared_node_id(view, p));
                 }
             }
-            if matches!(n.class_name(),"SpringConstraint"|"RopeConstraint"|"RodConstraint"|"LineForce"|"PlaneConstraint") {
+            if matches!(n.class_name(),"SpringConstraint"|"RopeConstraint"|"RodConstraint"|"LineForce"|"PlaneConstraint"|"BallSocketConstraint"|"UniversalConstraint") {
                 let Some(root) = node_workspace(view,&n) else { return };
                 for key in ["Attachment0","Attachment1"] {
                     let Some(reference) = n.property(key) else { continue };
@@ -1098,7 +1102,7 @@ impl Scene {
             .flat_map(|(first,drives)| drives.iter().map(move |drive| (first,drive)));
         for (first,drive) in candidates {
             let class = view.class_name(drive);
-            if matches!(class,Some("SpringConstraint"|"RopeConstraint"|"RodConstraint"|"LineForce"|"PlaneConstraint")) {
+            if matches!(class,Some("SpringConstraint"|"RopeConstraint"|"RodConstraint"|"LineForce"|"PlaneConstraint"|"BallSocketConstraint"|"UniversalConstraint")) {
                 let Some((a,b)) = distance_ends(view,drive) else { continue };
                 if first.as_ref()!=a.0 || !active(&b.0) { continue; }
                 let Some(mut d) = distance_drive(view,drive,a.1,b.1,false) else { continue };
@@ -1187,7 +1191,7 @@ impl Scene {
         for force in forces {
             if coupled.iter().any(|r| r.drive.as_ref().is_some_and(|d| d.id == *force)) { continue; }
             match view.class_name(force) {
-                Some(class @ ("SpringConstraint"|"RopeConstraint"|"RodConstraint"|"LineForce"|"PlaneConstraint")) => {
+                Some(class @ ("SpringConstraint"|"RopeConstraint"|"RodConstraint"|"LineForce"|"PlaneConstraint"|"BallSocketConstraint"|"UniversalConstraint")) => {
                     let Some((mut a,mut b)) = distance_ends(view,force) else { continue };
                     let reversed = a.0!=id;
                     let one_way = class=="LineForce" && field(view,force,"ReactionForceEnabled")!=Some(json!(true));
@@ -1446,7 +1450,7 @@ impl Scene {
             let max = if rigid || limits.is_some() { f64::INFINITY } else { number("MaxForce")? };
             if max > 0. {
                 return Ok(Some(Alignment::Position(crate::rust_host::frame_phases::local_physics::OwnedPosition {
-                    target, support, distance:None, cones:None, pivot:None, offset: arm, axes: limits, force: max,
+                    target, support, distance:None, stops:None, pivot:None, offset: arm, axes: limits, force: max,
                     centered: flag("ApplyAtCenterOfMass")?,
                     gain: if rigid { f64::INFINITY } else { number("Responsiveness")?.clamp(1.,200.)*0.8 },
                     speed: if rigid { f64::INFINITY } else { number("MaxVelocity")?.max(0.) },

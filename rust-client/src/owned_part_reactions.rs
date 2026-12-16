@@ -598,7 +598,7 @@ fn solve(
                 if !d.has_stops() { continue; }
                 let [a,b] = members.get_disjoint_mut([i,j]).expect("distinct constraint ends");
                 d.project_stops(&mut a.solved.frame,a.mass,a.inverse,
-                    Some((&mut b.solved.frame,b.mass,b.inverse)),0.);
+                    Some((&mut b.solved.frame,b.mass,b.inverse)),0.,h);
             }
         }
         dt -= h;
