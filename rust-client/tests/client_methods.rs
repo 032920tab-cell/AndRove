@@ -126,6 +126,43 @@ fn keyed_subscription_providers_notify_previously_read_plans() {
 }
 
 #[test]
+fn subscription_owner_masks_cover_reads_and_provider_events() {
+    let mut vm=Runtime::new(snapshot(),32).unwrap();
+    let provider=|active| Box::new(LocalCatalog(json!({"subscription":{"4":{
+        "basic":{"IsSubscribed":active,"IsRenewing":false}
+    }}})));
+    vm.set_client_data_provider(Some(provider(true))).unwrap();
+    run_to_completion(&mut vm,r#"
+        local p=game.Players.LocalPlayer
+        local m=game:GetService("MarketplaceService")
+        function status() return m:GetUserSubscriptionStatusAsync(p,"basic") end
+        assert(status().IsSubscribed)
+        updates=0
+        game.Players.UserSubscriptionStatusChanged:Connect(function(player,plan)
+            assert(player==p and plan=="basic")
+            updates+=1
+        end)
+    "#);
+    vm.patch_client_data(json!({"subscription":{"4":null}})).unwrap();
+    vm.set_client_data_provider(Some(provider(false))).unwrap();
+    run_to_completion(&mut vm,"task.wait(); assert(not pcall(status)); assert(updates==0)");
+    vm.patch_client_data(json!({"subscription":{"4":{"basic":{
+        "userId":4,"subscriptionId":"basic","isSubscribed":true,"isRenewing":true
+    }}}})).unwrap();
+    run_to_completion(&mut vm,"task.wait(); assert(status().IsRenewing and updates==0)");
+    vm.patch_client_data(json!({"subscription":null})).unwrap();
+    run_to_completion(&mut vm,"task.wait(); assert(not status().IsSubscribed and updates==1)");
+    for bad in [
+        json!({"IsSubscribed":true,"isSubscribed":false,"IsRenewing":true}),
+        json!({"UserId":null,"IsSubscribed":true,"IsRenewing":true}),
+        json!({"SubscriptionId":"other","IsSubscribed":true,"IsRenewing":true}),
+    ] {
+        vm.patch_client_data(json!({"subscription":{"4":{"basic":bad}}})).unwrap();
+        run_to_completion(&mut vm,"task.wait(); assert(not pcall(status) and updates==1)");
+    }
+}
+
+#[test]
 fn provider_replacement_notifies_only_visible_subscription_changes() {
     let mut initial = snapshot();
     initial["client_api"]["subscription"]=json!({"4":{"masked":null}});

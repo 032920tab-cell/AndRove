@@ -344,6 +344,15 @@ pub(super) fn reader(lua: &Lua, ctx: &WorldRef) -> Result<Function> {
                     ctx.borrow().snapshot.client_api_revision() as i64
                 ));
             }
+            if topic == "subscription" {
+                let (Some(user), Some(plan)) = (a.as_deref(), b.as_deref()) else { return Ok(Value::Nil) };
+                let Some((active, renewing)) = super::super::client_data::read_subscription(lua, &ctx, user, plan)
+                    else { return Ok(Value::Nil) };
+                let row = lua.create_table_with_capacity(0, 2)?;
+                row.raw_set("IsSubscribed", active)?;
+                row.raw_set("IsRenewing", renewing)?;
+                return Ok(Value::Table(row));
+            }
             let local_subscription_query = topic == "localRobloxSubscription";
             let topic = if local_subscription_query { "robloxSubscription".to_owned() } else { topic };
             let value = {
@@ -369,11 +378,6 @@ pub(super) fn reader(lua: &Lua, ctx: &WorldRef) -> Result<Function> {
             }) else {
                 return Ok(Value::Nil);
             };
-            if topic == "subscription" && value["IsSubscribed"].is_boolean() && value["IsRenewing"].is_boolean() {
-                if let (Some(user), Some(plan)) = (a.as_deref(), b.as_deref()) {
-                    super::super::client_data::note_subscription(lua, &ctx, user, plan);
-                }
-            }
             values::from_json(lua, &value)
         },
     )

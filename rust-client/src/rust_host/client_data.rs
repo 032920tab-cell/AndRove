@@ -128,10 +128,17 @@ fn notify_properties(
 const SUBSCRIPTION_EVENT: &str = "UserSubscriptionStatusChanged";
 
 fn subscription_status(
-    provider: Option<&dyn Provider>, data: &Value, user: i64, key: &str, plan: &str,
+    provider: Option<&dyn Provider>, data: Option<&Value>, user: i64, key: &str, plan: &str,
 ) -> Option<(bool, bool)> {
+    let saved = match data {
+        Some(topic) => match topic.as_object()?.get(key) {
+            Some(owner) => owner.as_object()?.get(plan),
+            None => None,
+        },
+        None => None,
+    };
     let provided;
-    let row = if let Some(row) = data[key].get(plan) {
+    let row = if let Some(row) = saved {
         row
     } else {
         provided = provider?.lookup(Query { topic: "subscription", key: Some(key), subkey: Some(plan) })?;
@@ -142,7 +149,26 @@ fn subscription_status(
     {
         return None;
     }
-    Some((row["IsSubscribed"].as_bool()?, row["IsRenewing"].as_bool()?))
+    let flag = |key: &str, alias: &str| {
+        let value = row.get(key).or_else(|| row.get(alias))?.as_bool()?;
+        row.get(alias).is_none_or(|v| v.as_bool() == Some(value)).then_some(value)
+    };
+    Some((flag("IsSubscribed","isSubscribed")?, flag("IsRenewing","isRenewing")?))
+}
+
+pub(super) fn read_subscription(
+    lua: &Lua, ctx: &world::WorldRef, key: &str, plan: &str,
+) -> Option<(bool, bool)> {
+    let user = key.parse::<i64>().ok()?;
+    if user <= 0 || plan.is_empty() || plan.len() > 512 { return None; }
+    let result = {
+        let world = ctx.borrow();
+        let installed = lua.app_data_ref::<Installed>();
+        subscription_status(installed.as_ref().map(|p| p.0.as_ref()),
+            world.snapshot["client_api"].get("subscription"), user, key, plan)?
+    };
+    note_subscription(lua, ctx, user, plan);
+    Some(result)
 }
 
 // Key-only providers cannot enumerate plans. Remember successful queries
@@ -153,9 +179,7 @@ struct ReadPlans {
     plans: std::collections::BTreeSet<(i64, String)>,
 }
 
-pub(super) fn note_subscription(lua: &Lua, ctx: &world::WorldRef, user: &str, plan: &str) {
-    let Ok(user) = user.parse::<i64>() else { return };
-    if user <= 0 || plan.is_empty() || plan.len() > 512 { return; }
+fn note_subscription(lua: &Lua, ctx: &world::WorldRef, user: i64, plan: &str) {
     let world = ctx.borrow().uid;
     if lua.app_data_ref::<ReadPlans>().is_none_or(|s| s.world != world) {
         lua.set_app_data(ReadPlans { world, ..Default::default() });
@@ -174,13 +198,18 @@ fn subscription_changes(
     let observed = signals::observed_ids(lua, ctx, &[SUBSCRIPTION_EVENT]);
     let Some(ids) = observed.get(SUBSCRIPTION_EVENT) else { return changes };
     let w = ctx.borrow();
-    let old = &w.snapshot["client_api"]["subscription"];
+    let old = w.snapshot["client_api"].get("subscription");
     let installed = lua.app_data_ref::<Installed>();
     let provider = installed.as_ref().map(|p| p.0.as_ref());
     // Installing the first provider or dropping the last one cannot
     // supply two confirmed statuses for an unmasked plan.
     if patch.is_none() && (provider.is_none() || replacement.is_none()) { return changes; }
-    let next = patch.unwrap_or(old);
+    // A null patch removes the topic; a null snapshot or owner masks it.
+    let next = match patch {
+        Some(Value::Null) => None,
+        Some(value) => Some(value),
+        None => old,
+    };
     let after_provider = if patch.is_some() { provider } else { replacement };
     let seen = lua.app_data_ref::<ReadPlans>().filter(|s| s.world == w.uid);
     for players in ids {
@@ -192,12 +221,16 @@ fn subscription_changes(
             let key = user.to_string();
             let mut plans = std::collections::BTreeSet::new();
             if patch.is_some() {
-                for data in [old, next] {
+                for data in [old, next].into_iter().flatten() {
                     if let Some(rows) = data[&key].as_object() {
                         plans.extend(rows.keys().filter(|id| !id.is_empty() && id.len() <= 512).cloned());
                     }
                 }
             } else {
+                let saved = old.and_then(|v| v.get(&key));
+                if old.is_some_and(|v| !v.is_object()) || saved.is_some_and(|v| !v.is_object()) {
+                    continue;
+                }
                 if let Some(seen) = &seen {
                     plans.extend(seen.plans.range((user, String::new())..)
                         .take_while(|(uid,_)| *uid == user).map(|(_,id)| id.clone()));
@@ -210,7 +243,7 @@ fn subscription_changes(
                             .filter(|id| !id.is_empty() && id.len() <= 512));
                     }
                 }
-                plans.retain(|plan| old[&key].get(plan).is_none());
+                plans.retain(|plan| saved.is_none_or(|v| v.get(plan).is_none()));
             }
             for plan in plans {
                 let Some(before) = subscription_status(provider, old, user, &key, &plan) else { continue };
@@ -236,7 +269,8 @@ fn notify_subscriptions(lua: &Lua, world: &world::WorldRef, changes: Vec<(String
 
 pub trait Provider: 'static {
     /// `subscription` maps decimal user ID and subscription ID to
-    /// {IsSubscribed, IsRenewing}. Patches with two confirmed states
+    /// {IsSubscribed, IsRenewing} (also camelCase). Null owner or plan
+    /// records mask provider data. Patches with two confirmed states
     /// notify Players.UserSubscriptionStatusChanged after the update.
     /// With no subkey, optionally return a map keyed by subscription ID
     /// to discover unqueried plans when replacing a provider.
