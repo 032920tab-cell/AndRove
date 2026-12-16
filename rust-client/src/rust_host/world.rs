@@ -5634,16 +5634,16 @@ pub(crate) fn revisions_to_json(revisions: &super::small_map::SmallMap<u64>) -> 
 
 pub fn get_property_revision(ctx: &WorldRef, id: &str, key: &str) -> Option<u64> {
     let world = ctx.borrow();
-    let node = world.nodes.get(id)?;
-    if let Some(revision) = super::movement::received_joint_revision(node, key) {
+    let entry = world.nodes.entry(id)?;
+    let data = entry_local_data(entry);
+    if let Some(revision) = data.and_then(|node| {
+        super::movement::received_joint_revision(node, key)
+            .or_else(|| node.revisions.get(key).copied())
+    }) {
         return Some(revision);
     }
-    if let Some(revision) = node.revisions.get(key).copied() {
-        return Some(revision);
-    }
-    let wire_key = super::world_aliases::wire_key(&node.class_name, key);
-    node.projected
-        .as_ref()
+    let wire_key = super::world_aliases::wire_key(entry.class_name(), key);
+    entry.projected()
         .and_then(|projected| {
             projected
                 .revision(key)
@@ -5660,7 +5660,7 @@ pub fn get_property_revision(ctx: &WorldRef, id: &str, key: &str) -> Option<u64>
                     })
                 })
         })
-        .or_else(|| wire_key.and_then(|wire| node.revisions.get(wire).copied()))
+        .or_else(|| wire_key.and_then(|wire| data?.revisions.get(wire).copied()))
 }
 
 fn property_origin(ctx: &WorldRef, id: &str, key: &str) -> mlua::Result<String> {
@@ -10620,7 +10620,12 @@ mod nodemap_fast_path_tests {
             {"id":"game","class_name":"DataModel","name":"game","parent":null},
             {"id":"ws","class_name":"Workspace","name":"Workspace","parent":"game","properties":{"Gravity":196.2}},
             {"id":"folder","class_name":"Folder","name":"Group","parent":"ws","attributes":{},"collection_tags":[]},
+            {"id":"otherWeld","class_name":"WeldConstraint","name":"Unrelated","parent":"ws",
+             "properties":{"Enabled":false,"Part0":null,"Part1":null}},
             {"id":"p1","class_name":"Part","name":"Wall1","parent":"folder","properties":{
+                "AssemblyLinearVelocity":{"$vector3":[1,2,3]},
+                "AssemblyAngularVelocity":{"$vector3":[0,0,2]},
+                "AssemblyCenterOfMass":{"$vector3":[10,20,30]},
                 "Anchored":true,"Transparency":0.25,"Material":"SmoothPlastic","ZIndex":7,
                 "Size":{"$vector3":[4,1,2]},
                 "Position":{"$vector3":[10,20,30]},
@@ -10711,6 +10716,11 @@ mod nodemap_fast_path_tests {
             baseline_materialized,
             "Luau property/ancestry/attribute reads must not materialize projected stubs"
         );
+
+        let velocity = super::super::geometry::velocity_at_point(&world, "p1", [12.,20.,30.]).unwrap();
+        assert_eq!(velocity, [1.,6.,3.]);
+        assert_eq!(world.borrow().nodes.materialized_count(), baseline_materialized,
+            "point velocity should not expand the received part or its ancestors");
 
         // Live `create`, `set`, and `remove` deltas on untouched projected nodes keep stubs compact!
         let create_and_set = json!({"version":1,"delta":true,"sequence":3,"actions":[

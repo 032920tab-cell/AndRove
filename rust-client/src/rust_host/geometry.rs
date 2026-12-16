@@ -5027,8 +5027,9 @@ fn get_mass(_lua: &Lua, ctx: &WorldRef, id: &str, _args: MultiValue) -> mlua::Re
 fn mass_center_report_current(ctx: &WorldRef, id: &str) -> bool {
     let received = {
         let w = ctx.borrow();
-        w.nodes.get(id).is_some_and(|n| n.server_owned
-            && !["Size", "Shape"].iter().any(|key| n.local_overrides.contains_key(*key)))
+        w.nodes.server_owned(id) == Some(true)
+            && !world::local_fields(&w, id).is_some_and(|fields|
+                fields.contains_key("Size") || fields.contains_key("Shape"))
     };
     let revision = world::get_property_revision(ctx, id, "CenterOfMass").unwrap_or(0);
     received && ["Size", "Shape"].iter()
@@ -5189,16 +5190,12 @@ fn mass_world_center(ctx: &WorldRef, id: &str) -> mlua::Result<[f64; 3]> {
 }
 
 fn mass_assembly_authored(ctx: &WorldRef, id: &str, members: &[String], center: bool) -> bool {
-    let component = members
-        .iter()
-        .cloned()
-        .chain(std::iter::once(id.to_owned()))
-        .collect::<std::collections::HashSet<_>>();
+    let parts = || members.iter().map(String::as_str).chain(std::iter::once(id));
     let world = ctx.borrow();
-    if component.iter().any(|part| {
-        world.nodes.get(part).is_some_and(|node| {
-            !node.server_owned
-                || [
+    if parts().any(|part| {
+        world.nodes.server_owned(part) == Some(false)
+            || world::local_fields(&world, part).is_some_and(|fields| {
+                [
                     "Size",
                     "Shape",
                     "Material",
@@ -5210,42 +5207,43 @@ fn mass_assembly_authored(ctx: &WorldRef, id: &str, members: &[String], center: 
                     "Name",
                 ]
                 .iter()
-                .any(|key| node.local_overrides.contains_key(*key))
-                || (center && node.local_overrides.contains_key("CFrame"))
-        })
+                .any(|key| fields.contains_key(*key))
+                || (center && fields.contains_key("CFrame"))
+            })
     }) {
         return true;
     }
     let has_parent_change = |start: &str, world: &std::cell::Ref<world::World>| {
-        let mut current = Some(start.to_owned());
-        let mut seen = std::collections::HashSet::new();
-        while let Some(node_id) = current {
-            if !seen.insert(node_id.clone()) {
+        let mut current = std::borrow::Cow::Borrowed(start);
+        for _ in 0..=world.nodes.len() {
+            if world::local_fields(world, &current).is_some_and(|fields| fields.contains_key("Parent")) {
                 return true;
             }
-            let Some(node) = world.nodes.get(&node_id) else {
+            let Some(parent) = world.nodes.parent_str(&current).flatten() else {
                 return false;
             };
-            if node.local_overrides.contains_key("Parent") {
-                return true;
-            }
-            current = node.parent.clone();
+            current = parent;
         }
-        false
+        true // cyclic ancestry
     };
-    if component.iter().any(|part| has_parent_change(part, &world)) {
+    if parts().any(|part| has_parent_change(part, &world)) {
         return true;
     }
-    for node in world.nodes.matching_class(|class| {
-        super::joint_graph::rigid_class(class) && !super::joint_graph::socket_joint(class)
-    }) {
-        if node.destroyed && world.assembly_history.received_removed(&node.id) { continue; }
-        let touched = !node.server_owned
-            || node.destroyed
+    // Reuse the graph's candidate list rather than expanding every received
+    // joint or scanning unrelated world records on each mass/velocity read.
+    let component = std::cell::OnceCell::new();
+    for joint in super::joint_graph::candidate_ids(&world, super::joint_graph::Scope::Rigid).iter() {
+        let Some(class) = world.nodes.class_name(joint) else { continue };
+        if super::joint_graph::socket_joint(class) { continue; }
+        let destroyed = !world.nodes.is_live(joint);
+        if destroyed && world.assembly_history.received_removed(joint) { continue; }
+        let data = world::local_data(&world, joint);
+        let touched = world.nodes.server_owned(joint) == Some(false)
+            || destroyed
             || ["Part0", "Part1", "Enabled", "Parent"]
                 .iter()
-                .any(|key| node.local_overrides.contains_key(*key))
-            || has_parent_change(&node.id, &world);
+                .any(|key| data.is_some_and(|node| node.local_overrides.contains_key(*key)))
+            || has_parent_change(joint, &world);
         if !touched {
             continue;
         }
@@ -5253,15 +5251,17 @@ fn mass_assembly_authored(ctx: &WorldRef, id: &str, members: &[String], center: 
             value
                 .and_then(|value| value.get("$ref"))
                 .and_then(Json::as_str)
-                .is_some_and(|target| component.contains(target))
+                .is_some_and(|target| target == id || (!members.is_empty() && component
+                    .get_or_init(|| members.iter().map(String::as_str).collect::<std::collections::HashSet<_>>())
+                    .contains(target)))
         };
         for key in ["Part0", "Part1"] {
             // Check both current local endpoints and the received endpoints.
             // Retargeting a joint also invalidates the assembly it detached from.
-            let received = node.projected.as_ref()
+            let received = world.nodes.projected(joint)
                 .and_then(|p| p.property(key).ok().flatten())
-                .or_else(|| node.properties.get(key).cloned());
-            if ref_hits(node.local_overrides.get(key)) || ref_hits(received.as_ref()) {
+                .or_else(|| data?.properties.get(key).cloned());
+            if ref_hits(data.and_then(|node| node.local_overrides.get(key))) || ref_hits(received.as_ref()) {
                 return true;
             }
         }

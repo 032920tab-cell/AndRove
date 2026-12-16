@@ -35,12 +35,12 @@ impl Observation {
         }
         let (class, received, local) = {
             let w = ctx.borrow();
-            let n = w.nodes.get(id).unwrap();
+            let (class, data) = world::live_class_and_data(&w, id).unwrap();
             (
-                n.class_name.clone(),
-                n.server_owned,
+                class.to_owned(),
+                w.nodes.server_owned(id) == Some(true),
                 KEYS.iter().enumerate().fold(0, |mask, (i, key)| {
-                    mask | if n.local_overrides.contains_key(*key) {
+                    mask | if data.is_some_and(|n| n.local_overrides.contains_key(*key)) {
                         1 << i
                     } else {
                         0

@@ -918,27 +918,25 @@ fn velocity_at(ctx: &WorldRef, id: &str, position: [f64; 3]) -> mlua::Result<Val
 pub(crate) fn velocity_at_point(ctx: &WorldRef, id: &str, position: [f64; 3]) -> mlua::Result<[f64; 3]> {
     // Received members carry their assembly observations. Locally created rigid
     // members use the same root selection as the existing assembly mass APIs.
-    let received = ctx
-        .borrow()
-        .nodes
-        .get(id)
-        .is_some_and(|node| node.server_owned);
+    let received = ctx.borrow().nodes.server_owned(id) == Some(true);
+    let root;
     let source = if received {
-        id.to_owned()
+        id
     } else {
-        mass_assembly_root(ctx, &mass_assembly_members(ctx, id)?, id)?
+        root = mass_assembly_root(ctx, &mass_assembly_members(ctx, id)?, id)?;
+        &root
     };
     let mut linear = motion_vector(
-        &world::get_property(ctx, &source, "AssemblyLinearVelocity")?,
+        &world::get_property(ctx, source, "AssemblyLinearVelocity")?,
         "AssemblyLinearVelocity",
     )?;
     let angular = motion_vector(
-        &world::get_property(ctx, &source, "AssemblyAngularVelocity")?,
+        &world::get_property(ctx, source, "AssemblyAngularVelocity")?,
         "AssemblyAngularVelocity",
     )?;
     if angular.iter().any(|v| *v != 0.) {
         let center = motion_vector(
-            &mass_assembly_value(ctx, &source, "AssemblyCenterOfMass")?,
+            &mass_assembly_value(ctx, source, "AssemblyCenterOfMass")?,
             "AssemblyCenterOfMass",
         )?;
         linear = point_velocity(linear, angular, sub3(position, center));
