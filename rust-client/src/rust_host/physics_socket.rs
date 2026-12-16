@@ -257,6 +257,10 @@ impl Socket {
         b.finish([0.;3]);
     }
 
+    pub(crate) fn pin_only() -> Self {
+        Self {universal:false,cone:None,twist:None,restitution:0.,friction:0.}
+    }
+
     pub(super) fn hinge(drive:&HingeSpin) -> Self {
         Self {universal:false,cone:Some(0.),twist:drive.limits.map(|(lo,hi,_)|(lo,hi)),
             restitution:drive.limits.map_or(0.,|l|l.2),friction:0.}

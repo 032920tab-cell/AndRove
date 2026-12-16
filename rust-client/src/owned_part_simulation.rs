@@ -1441,11 +1441,21 @@ mod scene_cache_tests {
 
     #[test]
     fn owned_socket_chain_settles_shared_pivots_and_preserves_momentum() {
-        let parents = HashMap::from([("Part".into(),"BasePart".into()),
+        for (class,length) in [("BallSocketConstraint",0.),("RodConstraint",3.),("RopeConstraint",3.),
+            ("SpringConstraint",3.),("RopeConstraint",10.),("SpringConstraint",10.),
+            ("RodConstraint",0.),("RopeConstraint",0.),("SpringConstraint",0.)] {
+            check_socket_chain(class,length);
+        }
+    }
+
+    fn check_socket_chain(class:&str,length:f64) {
+        let mut parents = HashMap::from([("Part".into(),"BasePart".into()),
             ("BallSocketConstraint".into(),"Constraint".into())]);
+        parents.insert(class.into(),"Constraint".into());
+        let gravity = if length==0. {120.} else {0.};
         for fixed in [false,true] {
             for reverse in [false,true] {
-                let mut nodes = vec![json!({"id":"ws","class_name":"Workspace","properties":{"Gravity":120.}})];
+                let mut nodes = vec![json!({"id":"ws","class_name":"Workspace","properties":{"Gravity":gravity}})];
                 for i in 0..3 {
                     let id = format!("1:{}",i+1);
                     nodes.push(json!({"id":id,"class_name":"Part","parent":"ws","received_creation_complete":true,
@@ -1456,8 +1466,11 @@ mod scene_cache_tests {
                 }
                 for i in 0..2 {
                     let (a,b) = if reverse {(i+1,i)} else {(i,i+1)};
-                    nodes.push(json!({"id":format!("joint{i}"),"class_name":"BallSocketConstraint","parent":"ws",
+                    let kind = if i==0 {"BallSocketConstraint"} else {class};
+                    nodes.push(json!({"id":format!("joint{i}"),"class_name":kind,"parent":"ws",
                         "received_creation_complete":true,"properties":{"Enabled":true,
+                            "Length":length,"LimitsEnabled":kind=="SpringConstraint","MinLength":0.,
+                            "MaxLength":length,"Stiffness":0.,"Damping":0.,
                             "Attachment0":{"$ref":format!("a{a}")},"Attachment1":{"$ref":format!("a{b}")}}}));
                 }
                 let store = created(Value::Array(nodes));
@@ -1472,10 +1485,17 @@ mod scene_cache_tests {
                 owner.advance(&view,&parents,9,true,0.);
                 let step = owner.advance(&view,&parents,9,true,1./240.);
                 assert_eq!(step.parts.len(),3-usize::from(fixed),"{}",owner.report());
-                for p in &step.parts {
-                    let (x,vy) = if fixed {(0.,0.)} else {(3.,-0.5)};
-                    assert!((p.position[0]-x).abs()<1e-6 && (p.linear[1]-vy).abs()<1e-6,
-                        "fixed={fixed} reverse={reverse} {p:?}");
+                for (i,p) in step.parts.iter().enumerate() {
+                    let last = i+1==step.parts.len();
+                    let x = if length>6. {
+                        if last {6.} else if fixed {0.} else {1.5}
+                    } else {
+                        let pivot = if fixed {0.} else {3.-length/3.};
+                        pivot+if last {length} else {0.}
+                    };
+                    let vy = if fixed {0.} else {-gravity/240.};
+                    assert!((p.position[0]-x).abs()<1e-6 && (p.linear[1]-vy).abs()<1e-6 && p.linear[0].abs()<1e-6,
+                        "{class} fixed={fixed} reverse={reverse} {p:?}");
                 }
             }
         }

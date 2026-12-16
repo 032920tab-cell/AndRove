@@ -777,6 +777,16 @@ fn distance_drive(view:&WorldView,id:&str,(offset,axes):crate::character_contact
         (Some(DistanceDrive::Spring { stiffness:number("Stiffness",0.)?,
             damping:number("Damping",0.)?,rest:number("FreeLength",1.)?,limits }),number("MaxForce",f64::INFINITY)?)
     };
+    // At zero length there is no radial direction. Pin the two sockets
+    // without imposing any angular restriction or launching offset bodies.
+    if (distance.is_none() && stops.is_none()) ||
+        matches!(distance,Some(DistanceDrive::Spring {limits:Some((_,0.)),..})) {
+        stops = Some(Box::new(JointStops::Socket {axes,other_axes,reversed,socket:Socket::pin_only()}));
+        return Some(crate::rust_host::frame_phases::local_physics::OwnedPosition {
+            offset,target,support:[0.;3],pivot:None,centered:false,axes:None,
+            gain:f64::INFINITY,speed:f64::INFINITY,force:f64::INFINITY,distance:None,stops,
+        });
+    }
     Some(crate::rust_host::frame_phases::local_physics::OwnedPosition {
         offset:if centered {[0.;3]} else {offset},target,support:[0.;3],pivot:None,centered,axes:None,
         gain:f64::INFINITY,speed:f64::INFINITY,force,distance,stops,

@@ -44,6 +44,24 @@ impl OwnedPosition {
         self.stops.is_some() || matches!(self.distance,Some(DistanceDrive::Plane {..}))
     }
 
+    fn span(&self) -> Option<(f64,f64)> {
+        match self.distance? {
+            DistanceDrive::Rod {length} => Some((length,length)),
+            DistanceDrive::Rope {length,..} => Some((0.,length)),
+            DistanceDrive::Spring {limits,..} => limits,
+            _ => None,
+        }
+    }
+
+    pub(crate) fn chain_stop(&self) -> bool {
+        self.has_stops() || self.span().is_some()
+    }
+
+    pub(crate) fn settle_link(&self,a:&mut crate::owned_part_poses::PartFrame,mass:f64,
+        inverse:[f64;3],other:Option<(&mut crate::owned_part_poses::PartFrame,f64,[f64;3])>,time:f64) {
+        self.project_joint(a,mass,inverse,other,time,0.,false);
+    }
+
     pub(crate) fn project_stops(&self, a:&mut crate::owned_part_poses::PartFrame, mass:f64,
         inverse:[f64;3], other:Option<(&mut crate::owned_part_poses::PartFrame,f64,[f64;3])>, time:f64, h:f64) {
         if !self.has_stops() { return; }
@@ -60,7 +78,7 @@ impl OwnedPosition {
     fn project_joint(&self,a:&mut crate::owned_part_poses::PartFrame,mass:f64,
         inverse:[f64;3],mut other:Option<(&mut crate::owned_part_poses::PartFrame,f64,[f64;3])>,time:f64,h:f64,before:bool) {
         let mut p = add3(a.position,mul_mat_vec(&a.rotation,self.offset));
-        let (q,turn,w,u) = if let Some((b,_,_)) = &other {
+        let (mut q,turn,w,u) = if let Some((b,_,_)) = &other {
             (add3(b.position,mul_mat_vec(&b.rotation,self.target)),b.rotation,b.angular,b.linear)
         } else if let Some((center,w)) = self.pivot {
             let rate = len3(w);
@@ -68,6 +86,35 @@ impl OwnedPosition {
             let r = mul_mat_vec(&turn,sub3(self.target,center));
             (add3(add3(center,scale3(self.support,time)),r),turn,w,add3(self.support,cross3(w,r)))
         } else { (add3(self.target,scale3(self.support,time)),rove_client_core::physics::IDENTITY_ROTATION,[0.;3],self.support) };
+        // A neighboring link can displace a previously satisfied endpoint.
+        // Settle only hard bounds; never spend spring or winch force again.
+        if h==0. {
+            if let Some((lo,hi)) = self.span() {
+                let delta = sub3(q,p);
+                let length = len3(delta);
+                let lower = lo>0. && length<=lo+1e-12;
+                let upper = length>=hi-1e-12;
+                if !lower && !upper { return; }
+                let axis = if length>1e-10 {scale3(delta,length.recip())} else {[0.,1.,0.]};
+                let ib = other.as_ref().map_or(0.,|(_,m,_)|m.recip());
+                let j = (length-length.clamp(lo,hi))/(mass.recip()+ib);
+                let da = scale3(axis,j/mass);
+                p = add3(p,da);
+                a.position = add3(a.position,da);
+                let va = add3(a.linear,cross3(a.angular,sub3(p,a.position)));
+                let vb = if let Some((b,_,_)) = &mut other {
+                    let db = scale3(axis,j*ib);
+                    q = sub3(q,db);
+                    b.position = sub3(b.position,db);
+                    add3(b.linear,cross3(b.angular,sub3(q,b.position)))
+                } else {u};
+                let speed = dot3(sub3(vb,va),axis);
+                if (lower && speed<0.) || (upper && speed>0.) {
+                    // p and q differ only along the impulse axis.
+                    Self::stop_rate(a,mass,inverse,&mut other,p,axis,speed);
+                }
+            }
+        }
         if let Some(DistanceDrive::Plane {normal,reversed}) = self.distance {
             let n = mul_mat_vec(if reversed {&turn} else {&a.rotation},normal);
             let ib = other.as_ref().map_or(0.,|(_,m,_)|m.recip());

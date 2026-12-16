@@ -420,7 +420,7 @@ fn solve(
             degree[i][1] += 1;
             degree[j][1] += usize::from(reacts);
         }
-        if matches!(&row.alignment,Some(scene::Alignment::Position(d)) if d.has_stops()) {
+        if matches!(&row.alignment,Some(scene::Alignment::Position(d)) if d.chain_stop()) {
             degree[i][2] += 1;
             degree[j][2] += 1;
         }
@@ -432,7 +432,7 @@ fn solve(
         for (i,m) in members.iter().enumerate() {
             if degree[i][2]==0 { continue; }
             for (k,d) in m.solved.loads.positions.iter().enumerate() {
-                if d.has_stops() {
+                if d.chain_stop() {
                     anchors.push((i,k));
                     degree[i][2] += 1;
                 }
@@ -441,7 +441,7 @@ fn solve(
         for &(row,i,j,_) in &drives {
             if degree[i][2]<=1 && degree[j][2]<=1 { continue; }
             if let Some(scene::Alignment::Position(d)) = &row.alignment {
-                if d.has_stops() { linked.push((d,i,j)); }
+                if d.chain_stop() { linked.push((d,i,j)); }
             }
         }
     }
@@ -653,15 +653,15 @@ fn solve(
                 for &(d,i,j) in &linked {
                     let [a,b] = members.get_disjoint_mut([i,j]).expect("distinct joint ends");
                     let (p,q) = (a.solved.frame.clone(),b.solved.frame.clone());
-                    d.project_stops(&mut a.solved.frame,a.mass,a.inverse,
-                        Some((&mut b.solved.frame,b.mass,b.inverse)),0.,0.);
+                    d.settle_link(&mut a.solved.frame,a.mass,a.inverse,
+                        Some((&mut b.solved.frame,b.mass,b.inverse)),0.);
                     changed |= moved(&p,&a.solved.frame) || moved(&q,&b.solved.frame);
                 }
                 for &(i,k) in &anchors {
                     let m = &mut members[i];
                     let p = m.solved.frame.clone();
-                    m.solved.loads.positions[k].project_stops(&mut m.solved.frame,m.mass,m.inverse,
-                        None,duration-dt+h,0.);
+                    m.solved.loads.positions[k].settle_link(&mut m.solved.frame,m.mass,m.inverse,
+                        None,duration-dt+h);
                     changed |= moved(&p,&m.solved.frame);
                 }
                 if !changed { break; }
