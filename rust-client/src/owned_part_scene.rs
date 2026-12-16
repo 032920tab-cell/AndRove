@@ -1250,18 +1250,35 @@ impl Scene {
     }
 
     pub fn body_mass(view: &WorldView,id: &str,size: [f64;3]) -> Result<f64,&'static str> {
-        // Same mass admission as Python: a received mass, or a complete
-        // default-material block's measured constructor mass scaled by volume.
-        let mass = if let Some(mass) = view
-            .get_property(id, "Mass")
-            .and_then(|v| v.as_f64())
-            .filter(|v| v.is_finite() && *v > 0.)
-        {
-            mass
+        use crate::rust_host::geometry::part_mass_properties::canonical_physical;
+        let missing = "body_velocity_mass_unavailable";
+        let node = view.read_only_node(id).ok_or(missing)?;
+        let created = node.created_sequence().unwrap_or(0);
+        let revision = |key| node.metadata_field("property_revisions",key)
+            .and_then(|v| v.as_u64()).unwrap_or(created);
+        let material = ["Material","MaterialVariant","MaterialVariantSerialized","CustomPhysicalProperties"]
+            .into_iter().map(revision).max().unwrap_or(created);
+        let current = revision("CurrentPhysicalProperties");
+        if let Some(mass) = view.get_property(id,"Mass").filter(|v| !v.is_null()) {
+            let report = revision("Mass");
+            if report >= material.max(current) && ["Size","size","Shape","shape"]
+                .into_iter().all(|key| revision(key) <= report) {
+                return mass.as_f64().filter(|m| m.is_finite() && *m > 0.).ok_or(missing);
+            }
+        }
+        // Box volume changes do not invalidate the density report. Custom
+        // properties take precedence over any inherited material snapshot.
+        let physical = view.get_property(id,"CustomPhysicalProperties").filter(|v| !v.is_null())
+            .or_else(|| (current >= material).then(|| view.get_property(id,"CurrentPhysicalProperties"))
+                .flatten().filter(|v| !v.is_null()));
+        let mass = if let Some(value) = physical {
+            let density = canonical_physical(&value).map_err(|_| missing)?[0];
+            density * size.into_iter().product::<f64>()
         } else {
             if !received::constructor_known(view, id)
                 || view.get_property(id, "Material").is_some()
                 || view.get_property(id, "MaterialVariant").is_some()
+                || view.get_property(id, "MaterialVariantSerialized").is_some()
                 || field(view, id, "CustomPhysicalProperties") != Some(Value::Null)
             {
                 return Err("body_velocity_mass_unavailable");
@@ -1274,7 +1291,7 @@ impl Scene {
                 vec3_ref(&p["Size"]["value"]).ok_or("constructor_mass_unavailable")?;
             mass * size.into_iter().product::<f64>() / dimensions.into_iter().product::<f64>()
         };
-        Ok(mass)
+        if mass.is_finite() && mass > 0. { Ok(mass) } else { Err(missing) }
     }
 
     fn read_linear(view: &WorldView, id: &str, basis: [f64;9], relative: i64, support: [f64;3])

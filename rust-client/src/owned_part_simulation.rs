@@ -937,9 +937,11 @@ mod scene_cache_tests {
             let mut store = created(json!([
                 {"id":"ws","class_name":"Workspace","properties":{"Gravity":0.}},
                 {"id":a,"class_name":"Part","parent":"ws","received_creation_complete":true,
-                    "properties":{"Mass":2.,"Size":{"$vector3":[2,2,2]},"NetworkOwnerV3":9,"CanCollide":false}},
+                    "properties":{"CustomPhysicalProperties":{"$physical_properties":[0.25,0,0,1,1]},
+                        "Size":{"$vector3":[2,2,2]},"NetworkOwnerV3":9,"CanCollide":false}},
                 {"id":b,"class_name":"Part","parent":"ws","received_creation_complete":true,
-                    "properties":{"Mass":4.,"Size":{"$vector3":[2,2,2]},"NetworkOwnerV3":9,"CanCollide":false}},
+                    "properties":{"CurrentPhysicalProperties":{"$physical_properties":[0.5,0,0,1,1,0]},
+                        "Size":{"$vector3":[2,2,2]},"NetworkOwnerV3":9,"CanCollide":false}},
                 {"id":"a","class_name":"Attachment","parent":a,"received_creation_complete":true,"properties":{}},
                 {"id":"b","class_name":"Attachment","parent":b,"received_creation_complete":true,"properties":{}},
                 {"id":"push","class_name":"LinearVelocity","parent":"ws","received_creation_complete":true,
@@ -1002,6 +1004,31 @@ mod scene_cache_tests {
             assert_eq!(owner.simulation.bodies[a].frame.position,before.position);
             assert_eq!(owner.simulation.bodies[a].frame.linear,before.linear);
         }
+    }
+
+    #[test]
+    fn owned_box_mass_tracks_density_and_size_revisions() {
+        let mut store = created(json!([
+            {"id":"p","class_name":"Part","received_creation_complete":true,"properties":{
+                "Mass":9.,"Size":{"$vector3":[2,2,2]},"CustomPhysicalProperties":{"$physical_properties":[2,0,0,1,1]}}},
+            {"id":"q","class_name":"Part","received_creation_complete":true,"properties":{
+                "MaterialVariant":"Dense","CurrentPhysicalProperties":{"$physical_properties":[3,0,0,1,1,0]}}},
+            {"id":"bad","class_name":"Part","received_creation_complete":true,"properties":{
+                "CustomPhysicalProperties":{"$physical_properties":[-1,0,0,1,1]}}}
+        ]));
+        assert_eq!(Scene::body_mass(&store.view(),"p",[2.;3]),Ok(9.));
+        assert_eq!(Scene::body_mass(&store.view(),"q",[2.;3]),Ok(24.));
+        assert!(Scene::body_mass(&store.view(),"bad",[2.;3]).is_err());
+        store.apply_delta(&json!({"version":1,"delta":true,"sequence":5,"actions":[
+            {"kind":"set","sequence":4,"id":"p","fields":{"Size":{"$vector3":[3,2,2]}}},
+            {"kind":"set","sequence":5,"id":"q","fields":{"MaterialVariant":"Other"}}
+        ]})).unwrap();
+        assert_eq!(Scene::body_mass(&store.view(),"p",[3.,2.,2.]),Ok(24.));
+        assert!(Scene::body_mass(&store.view(),"q",[2.;3]).is_err());
+        store.apply_delta(&json!({"version":1,"delta":true,"sequence":6,"actions":[
+            {"kind":"set","sequence":6,"id":"p","fields":{"CustomPhysicalProperties":{"$physical_properties":[0.5,0,0,1,1,0]}}}
+        ]})).unwrap();
+        assert_eq!(Scene::body_mass(&store.view(),"p",[3.,2.,2.]),Ok(6.));
     }
 
     #[test]

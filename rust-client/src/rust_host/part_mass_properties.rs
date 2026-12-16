@@ -426,7 +426,7 @@ pub(in crate::rust_host) fn shape(ctx: &WorldRef, id: &str) -> mlua::Result<i64>
     read_shape(&class, world::get_property(ctx, id, "Shape").ok().as_ref())
 }
 /// Received fields must be valid observations; do not clamp corrupt snapshots.
-fn canonical_physical(value: &Json) -> mlua::Result<[f64; 6]> {
+pub(crate) fn canonical_physical(value: &Json) -> mlua::Result<[f64; 6]> {
     let values = value
         .get("$physical_properties")
         .unwrap_or(value)
