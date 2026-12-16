@@ -2544,7 +2544,7 @@ pub fn apply_engine_owned_parts(ctx: &WorldRef, batch: &Json, scope: u32) -> Res
             return Ok(json!({"status":"stale_authority","frames_applied":0}));
         }
         let connected = world.nodes.matching_class(|class| class.ends_with("Constraint") || class.starts_with("Body")
-            || matches!(class, "Motor6D" | "Weld" | "ManualWeld" | "Snap" | "Glue" | "Rotate" | "RotateP" | "RotateV")).any(|other| {
+            || matches!(class, "Motor6D" | "Weld" | "ManualWeld" | "Snap" | "Glue" | "ManualGlue" | "Rotate" | "RotateP" | "RotateV")).any(|other| {
             if other.destroyed {
                 return false;
             }
@@ -2561,6 +2561,7 @@ pub fn apply_engine_owned_parts(ctx: &WorldRef, batch: &Json, scope: u32) -> Res
                     | "ManualWeld"
                     | "Snap"
                     | "Glue"
+                    | "ManualGlue"
                     | "Rotate"
                     | "RotateP"
                     | "RotateV"

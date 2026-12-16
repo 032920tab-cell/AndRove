@@ -2110,7 +2110,7 @@ fn received_surfaces_memo(
             }
             return;
         }
-        if matches!(node.class_name(), "WeldConstraint" | "Weld" | "ManualWeld" | "Snap") {
+        if matches!(node.class_name(), "WeldConstraint" | "Weld" | "ManualWeld" | "Snap" | "Glue" | "ManualGlue") {
             // A weld's offset comes from its own properties only: re-read it
             // when its record changed.
             let entry = memo_welds.entry(node.shared_id()).or_insert_with(|| WeldMemo {
@@ -5890,6 +5890,12 @@ mod tests {
     /// CFrame moves its assembly.
     #[test]
     fn welded_parts_follow_their_anchored_root_in_the_colliders() {
+        for class in ["Weld", "Glue", "ManualGlue"] {
+            check_anchored_handle(class);
+        }
+    }
+
+    fn check_anchored_handle(class: &str) {
         let mut source = received_world(7.0).to_snapshot();
         source["nodes"].as_array_mut().unwrap().extend([
             serde_json::json!({"id":"1:300","class_name":"Part","parent":"1:4","properties":{
@@ -5904,7 +5910,7 @@ mod tests {
             serde_json::json!({"id":"1:303","class_name":"Part","parent":"1:4","properties":{
                 "Anchored":false,"CanCollide":true,"Size":{"$vector3":[0.5,1,1]},
                 "CFrame":{"position":[24.5,4,0.5],"rotation_id":2}}}),
-            serde_json::json!({"id":"1:304","class_name":"Weld","parent":"1:303","properties":{
+            serde_json::json!({"id":"1:304","class_name":class,"parent":"1:303","properties":{
                 "Part0":{"$ref":"1:301"},"Part1":{"$ref":"1:303"},"Enabled":true,
                 "C0":{"position":[2,0,0.5],"rotation_id":2},"C1":{"position":[0,0,0],"rotation_id":2}}}),
         ]);

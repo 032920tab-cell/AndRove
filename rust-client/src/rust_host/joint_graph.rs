@@ -24,7 +24,7 @@ pub(crate) enum Scope {
     Rigid,
 }
 pub(crate) const RIGID_CLASSES: &[&str] = &[
-    "Weld", "Snap", "Glue", "ManualWeld", "Motor", "Motor6D", "WeldConstraint",
+    "Weld", "Snap", "Glue", "ManualGlue", "ManualWeld", "Motor", "Motor6D", "WeldConstraint",
     "AnimationConstraint", "RigidConstraint",
 ];
 pub(crate) fn rigid_class(class: &str) -> bool {
@@ -2959,7 +2959,7 @@ mod incremental_tests {
     }
 
     const JOINTS: &[&str] = &[
-        "Weld", "Motor6D", "WeldConstraint", "Snap", "ManualWeld", "NoCollisionConstraint",
+        "Weld", "Motor6D", "WeldConstraint", "Snap", "ManualWeld", "NoCollisionConstraint", "Glue", "ManualGlue",
         "BallSocketConstraint", "RopeConstraint", "AlignPosition", "VectorForce", "RigidConstraint",
     ];
 

@@ -7798,6 +7798,37 @@ fn plane_supports_socket_payload_without_resisting_slide() {
 }
 
 #[test]
+fn glue_and_manual_glue_share_assembly_motion_and_release() {
+    for class in ["Glue", "ManualGlue"] {
+        run(&format!(r#"
+            local q=body(4)
+            p.RootPriority=100
+            local joint=Instance.new("{class}",p)
+            joint.C0=CFrame.new(4,0,0)
+            joint.Part0,joint.Part1=p,q
+            assert(q.AssemblyRootPart==p,"{class}: assembly root")
+            assert(math.abs(q.AssemblyMass-16)<.001,"{class}: mass")
+            assert(table.find(p:GetConnectedParts(true),q))
+            q:ApplyImpulse(v(0,96,0))
+            step()
+            near(q.Position,p.Position+v(4,0,0))
+            near(p.AssemblyLinearVelocity,v(0,6,0))
+            near(q.AssemblyLinearVelocity,v(0,6,0))
+            joint.Enabled=false
+            assert(q.AssemblyRootPart==q and math.abs(q.AssemblyMass-8)<.001)
+            q:ApplyImpulse(v(0,48,0))
+            step()
+            near(q.AssemblyLinearVelocity,v(0,12,0))
+            near(p.AssemblyLinearVelocity,v(0,6,0))
+            joint.Enabled=true
+            assert(q.AssemblyRootPart==p)
+            q:BreakJoints()
+            assert(q.AssemblyRootPart==q and not table.find(p:GetConnectedParts(true),q))
+        "#));
+    }
+}
+
+#[test]
 fn skateboard_specific_impulse_adds_world_velocity_without_mass_scaling() {
     run(r##"
         local board=Instance.new("SkateboardPlatform",workspace)

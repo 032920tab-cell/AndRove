@@ -5191,13 +5191,9 @@ fn mass_assembly_authored(ctx: &WorldRef, id: &str, members: &[String], center: 
     if component.iter().any(|part| has_parent_change(part, &world)) {
         return true;
     }
-    for node in world.nodes.matching_class(|class| matches!(class, "Weld" | "Snap" | "ManualWeld" | "Motor" | "Motor6D" | "WeldConstraint")) {
-        if !matches!(
-            node.class_name.as_str(),
-            "Weld" | "Snap" | "ManualWeld" | "Motor" | "Motor6D" | "WeldConstraint"
-        ) {
-            continue;
-        }
+    for node in world.nodes.matching_class(|class| {
+        super::joint_graph::rigid_class(class) && !super::joint_graph::socket_joint(class)
+    }) {
         if node.destroyed && world.assembly_history.received_removed(&node.id) { continue; }
         let touched = !node.server_owned
             || node.destroyed
