@@ -338,6 +338,103 @@ impl Parser {
     }
 }
 
+// Balanced spatial partition, stored in the point array. Each median
+// splits on the widest axis of its subtree, so flat levels and vertical
+// stacks don't degenerate into a full scan. Small leaves stay unsorted.
+struct RadiusIndex {
+    points: Vec<[f64; 3]>,
+    axes: Vec<u8>,
+}
+
+impl RadiusIndex {
+    const LEAF: usize = 12;
+
+    fn new(mut points: Vec<[f64; 3]>) -> Self {
+        let mut axes = vec![0; points.len()];
+        Self::partition(&mut points, &mut axes);
+        Self { points, axes }
+    }
+
+    fn partition(points: &mut [[f64; 3]], axes: &mut [u8]) {
+        if points.len() <= Self::LEAF {
+            return;
+        }
+        let mut lo = points[0];
+        let mut hi = lo;
+        for p in &points[1..] {
+            for i in 0..3 {
+                lo[i] = lo[i].min(p[i]);
+                hi[i] = hi[i].max(p[i]);
+            }
+        }
+        let mut axis = 0;
+        for i in 1..3 {
+            if hi[i] - lo[i] > hi[axis] - lo[axis] {
+                axis = i;
+            }
+        }
+        let mid = points.len() / 2;
+        let (left, _, right) = points.select_nth_unstable_by(mid, |a, b| a[axis].total_cmp(&b[axis]));
+        axes[mid] = axis as u8;
+        Self::partition(left, &mut axes[..mid]);
+        Self::partition(right, &mut axes[mid + 1..]);
+    }
+
+    fn search(
+        points: &[[f64; 3]], axes: &[u8], p: [f64; 3], squared: f64, work: &mut usize,
+    ) -> Result<bool, String> {
+        let mut inside = |q: &[f64; 3]| {
+            *work += 1;
+            if *work > 2_000_000 {
+                return Err("selector work limit exceeded".to_owned());
+            }
+            Ok((0..3).map(|i| (p[i] - q[i]).powi(2)).sum::<f64>() <= squared)
+        };
+        if points.len() <= Self::LEAF {
+            for q in points {
+                if inside(q)? {
+                    return Ok(true);
+                }
+            }
+            return Ok(false);
+        }
+        let mid = points.len() / 2;
+        if inside(&points[mid])? {
+            return Ok(true);
+        }
+        let axis = axes[mid] as usize;
+        let delta = p[axis] - points[mid][axis];
+        let left = (&points[..mid], &axes[..mid]);
+        let right = (&points[mid + 1..], &axes[mid + 1..]);
+        let (near, far) = if delta < 0.0 { (left, right) } else { (right, left) };
+        Ok(Self::search(near.0, near.1, p, squared, work)?
+            || delta * delta <= squared && Self::search(far.0, far.1, p, squared, work)?)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn radius_index_matches_exhaustive_search() {
+    let points: Vec<_> = (0..513).map(|i| [
+        (i % 19) as f64 - 9.0,
+        (i * 11 % 37) as f64 - 18.0,
+        (i * 13 % 17) as f64 - 8.0,
+    ]).collect();
+    for sample in [vec![], vec![[0.0; 3]; 64], points] {
+        let index = RadiusIndex::new(sample.clone());
+        for i in 0..128 {
+            let p = [(i % 15) as f64 - 7.0, (i % 31) as f64 - 15.0, (i % 13) as f64 - 6.0];
+            for squared in [0.0, 0.25, 1.0, 2.0, 9.0, 25.0] {
+                let expected = sample.iter().any(|q| {
+                    (0..3).map(|j| (p[j] - q[j]).powi(2)).sum::<f64>() <= squared
+                });
+                let found = RadiusIndex::search(&index.points, &index.axes, p, squared, &mut 0).unwrap();
+                assert_eq!(found, expected, "{p:?}, squared={squared}");
+            }
+        }
+    }
+}
+
 /// Selector evaluation over the live hierarchy. Relations are read from the
 /// world's child index as they are needed, instead of copying the parent and
 /// children of every node in the world into maps for each query.
@@ -348,7 +445,7 @@ struct Eval<'a> {
     live: bool,
     work: usize,
     matches: std::collections::HashMap<(String, String, usize, usize), bool>,
-    nearby: std::collections::HashMap<(String, usize), Vec<[f64; 3]>>,
+    nearby: std::collections::HashMap<(String, usize), RadiusIndex>,
 }
 impl Eval<'_> {
     fn tick(&mut self) -> Result<(), String> {
@@ -422,24 +519,10 @@ impl Eval<'_> {
                     }
                 }
             }
-            points.sort_unstable_by(|a, b| a[0].total_cmp(&b[0]));
-            self.nearby.insert(key.clone(), points);
+            self.nearby.insert(key.clone(), RadiusIndex::new(points));
         }
-        let points = &self.nearby[&key];
-        let start = points.partition_point(|q| q[0] < p[0] - radius);
-        for q in &points[start..] {
-            if q[0] > p[0] + radius {
-                break;
-            }
-            self.work += 1;
-            if self.work > 2_000_000 {
-                return Err("selector work limit exceeded".into());
-            }
-            if (0..3).map(|i| (p[i] - q[i]).powi(2)).sum::<f64>() <= radius * radius {
-                return Ok(true);
-            }
-        }
-        Ok(false)
+        let index = &self.nearby[&key];
+        RadiusIndex::search(&index.points, &index.axes, p, radius * radius, &mut self.work)
     }
     fn match_filter(&mut self, id: &str, f: &Filter, scope: &str) -> Result<bool, String> {
         self.tick()?;

@@ -224,6 +224,45 @@ fn a_disabled_collection_does_not_leave_partially_bound_members_on_reentry() -> 
 }
 
 #[test]
+fn radius_queries_handle_stacked_targets_and_weld_motion() -> Result<()> {
+    let (lua, _world, _queue) = setup()?;
+    lua.load(r#"
+        local root=Instance.new("Part",folder)
+        local beacon=Instance.new("Part",folder)
+        beacon.Name="Beacon"
+        root.CFrame=CFrame.new(0,-8,0)
+        beacon.CFrame=CFrame.new(0,-4,0)
+        local weld=Instance.new("WeldConstraint",root)
+        weld.Part0=root; weld.Part1=beacon
+        local target=Instance.new("Part",folder)
+        target.Name="Target"
+        target.CFrame=CFrame.new(0,0,0)
+        local q="Part#Target:in-radius(1,#Beacon)"
+        local nearby=cs:CreateCollection(q,folder)
+        local events=""
+        function nearby.OnAdded() events ..= "+" end
+        function nearby.OnRemoved() events ..= "-" end
+        root.CFrame=CFrame.new(0,-5,0)
+        assert(beacon.Position.Y==-1 and events=="+","weld in")
+        root.CFrame=CFrame.new(0,-8,0)
+        assert(beacon.Position.Y==-4 and events=="+-","weld out")
+        nearby:Destroy()
+        for i=1,1500 do
+            local b=Instance.new("Part",folder)
+            b.Name="Beacon"
+            b.CFrame=CFrame.new(0,i*4,0)
+            local t=Instance.new("Part",folder)
+            t.Name="Target"
+            t.CFrame=CFrame.new(0,i*4+2,0)
+        end
+        assert(#folder:QueryDescendants(q)==0)
+        local live=cs:CreateCollection(q,folder)
+        target.CFrame=CFrame.new(0,6001,0)
+        assert(live:GetCount()==1 and folder:QueryDescendants(q)[1]==target)
+    "#).exec()
+}
+
+#[test]
 fn radius_motion_callbacks_and_disabled_frame_delivery() -> Result<()> {
     let (lua, world, queue) = setup()?;
     lua.load(
