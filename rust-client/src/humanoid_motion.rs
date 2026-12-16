@@ -560,7 +560,7 @@ impl Motion {
                     (((hit.position[1] - start[1]) / rise).clamp(0., 1.), hit)
                 })
             };
-            if let Some((fraction, hit)) = impact {
+            let descent = if let Some((fraction, hit)) = impact {
                 let mut velocity = v;
                 if let Some(initial) = airborne_vy {
                     velocity[1] = initial + (v[1] - initial) * fraction;
@@ -573,20 +573,36 @@ impl Motion {
                 }));
                 p[1] = position[1].max(self.position[1]);
                 v[1] = 0.;
-                // Horizontal travel already covers the whole step. Restart
-                // only the vertical integrator from rest at the underside.
+                Some((fraction, position, (-gravity * dt * (1. - fraction)).max(-TERMINAL_SPEED)))
+            } else if let Some(initial) = airborne_vy.filter(|&vy| vy > 0. && v[1] < 0.) {
+                // A short jump can cross its own takeoff height again in
+                // this step. Split the speed-limited arc at zero velocity
+                // so the downward sweep cannot pick the takeoff contact.
+                let fraction = initial / (initial - v[1]);
+                let mut apex = self.position;
+                for axis in [0, 2] {
+                    apex[axis] += (p[axis] - apex[axis]) * fraction;
+                }
+                apex[1] += initial * dt * fraction * 0.5;
+                Some((fraction, apex, v[1]))
+            } else {
+                None
+            };
+            if let Some((fraction, position, end)) = descent {
                 let remaining = dt * (1. - fraction);
-                if airborne_vy.is_some() && gravity > 0. && remaining > 0. {
-                    let end = (-gravity * remaining).max(-TERMINAL_SPEED);
+                if airborne_vy.is_some() && end < 0. && remaining > 0. {
+                    v[1] = 0.;
                     let drop = -0.5 * end * remaining;
                     let feet = position[1] - dims.root_half[1] - dims.leg;
+                    // The normal landing probe includes snap tolerance.
+                    // A split arc needs a real crossing within this step.
                     let support = floor_along(position, v, end, remaining, drop, dims.leg + drop, true, scratch)
-                        .filter(|f| f.height <= feet + 1e-7);
+                        .filter(|f| f.height <= feet + 1e-7 && f.height >= feet - drop - 1e-7);
                     if let Some(surface) = support {
                         let mut contact = surface.touchdown(position, dims, v, end, remaining);
                         contact.fraction = fraction + (1. - fraction) * contact.fraction;
                         if can_ride {
-                            // Replace takeoff transport at the second impact. The
+                            // Replace takeoff transport at touchdown. The
                             // support callback samples at the original root pose.
                             let mut relative = incoming;
                             relative[1] = 0.;
@@ -602,7 +618,7 @@ impl Motion {
                             self.set_state(LANDED);
                         }
                     } else {
-                        p[1] -= drop;
+                        p[1] = position[1] - drop;
                         v[1] = end;
                         if !forced {
                             self.set_state(FREEFALL);

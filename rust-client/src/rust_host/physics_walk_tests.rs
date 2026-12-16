@@ -1653,6 +1653,48 @@ fn fixed_floor_summary_tracks_ballistic_touchdown_on_a_corner_probe() {
 }
 
 #[test]
+fn short_jump_returns_to_floor_at_the_descending_crossing_within_one_step() {
+    run(r#"
+        workspace.Gravity=1800
+        block(0,19.5,0,8,1,8)
+        root.CFrame=CFrame.new(0,23,0)
+        walk()
+        h.JumpPower=16
+        h.UseJumpPower=true
+        h.Jump=true
+        steps(1)
+        -- Past the apex but not back at the floor until the next frame.
+        assert(math.abs(root.Position.Y-(23+1/60))<.0001,tostring(root.Position))
+        assert(math.abs(root.AssemblyLinearVelocity.Y+14)<.001,tostring(root.AssemblyLinearVelocity))
+        assert(h.FloorMaterial==Enum.Material.Air)
+        steps(1)
+        assert(math.abs(root.Position.Y-23)<.0001,tostring(root.Position))
+    "#);
+    run_after(r#"
+        workspace.Gravity=1800
+        local deck=block(0,19.5,0,8,1,8)
+        deck.Material=Enum.Material.Slate
+        root.CFrame=CFrame.new(0,23,0)
+        root:BindToCollisionSummaries(function(rows)
+            for _,p in rows do if p.Part1==deck then landed=landed or p end end
+        end)
+        walk()
+        h.JumpPower=12
+        h.UseJumpPower=true
+        h.Jump=true
+        steps(1)
+        assert(math.abs(root.Position.Y-23)<.0001,tostring(root.Position))
+        assert(math.abs(root.AssemblyLinearVelocity.Y)<.001,tostring(root.AssemblyLinearVelocity))
+        assert(h.FloorMaterial==Enum.Material.Slate,tostring(h.FloorMaterial))
+    "#,r#"
+        local t=24/1800
+        assert(landed and math.abs(landed.Time-t)<1e-6,"missing return contact")
+        assert(math.abs(landed.Point.X-16*t)<1e-5,tostring(landed.Point))
+        assert(math.abs(landed.RelativeVelocity.Y-12)<.001,tostring(landed.RelativeVelocity))
+    "#);
+}
+
+#[test]
 fn ceiling_return_lands_on_new_belt_and_carries_only_after_contact() {
     run_after(r#"
         workspace.Gravity=1800
