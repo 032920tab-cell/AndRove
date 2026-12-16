@@ -1185,7 +1185,7 @@ struct TrackState {
     animator: String,
     animation: String,
     reference: String,
-    graph_source: Option<Rc<str>>,
+    graph_source: Option<Rc<animation_parameters::GraphSource>>,
     position: f64,
     length: Option<f64>,
     playing: bool,
@@ -1205,7 +1205,7 @@ struct TrackState {
 
 impl TrackState {
     fn timeline(&self) -> &str {
-        self.graph_source.as_deref().unwrap_or(&self.reference)
+        self.graph_source.as_ref().map_or(&self.reference, |source| &source.id)
     }
 }
 
@@ -2910,16 +2910,16 @@ fn animator_load(
         return Err(err("animation track limit exceeded"));
     }
     let graph = store.local_graphs.get(&reference).cloned();
-    // A direct output shares the source timeline, not its track settings.
+    // Single-clip graphs share the source timeline, not its track settings.
     // Keep the graph reference for parameter defaults and provider fetches.
-    let graph_source: Option<Rc<str>> = if let Some(g) = graph.as_ref().filter(|g| !g.nodes.is_empty()) {
-        let source = g.direct_clip().ok_or_else(|| err("unsupported animation graph output"))?;
-        if source.len() > 512 || store.local_graphs.contains_key(source) {
+    let graph_source = if let Some(g) = graph.as_ref().filter(|g| !g.nodes.is_empty()) {
+        let source = g.source().ok_or_else(|| err("unsupported animation graph output"))?;
+        if source.id.len() > 512 || store.local_graphs.contains_key(&source.id) {
             return Err(err("invalid animation graph clip source"));
         }
-        Some(Rc::from(source))
+        Some(Rc::new(source))
     } else { None };
-    let timeline = graph_source.as_deref().unwrap_or(&reference);
+    let timeline = graph_source.as_ref().map_or(&reference, |source| &source.id);
     let clip = store.animation_clips.get(timeline).cloned();
     let requested = !timeline.is_empty() && request_animation(&mut store, ctx, timeline);
     // A counter, not the live count: ids must stay unique after pruning,
@@ -3737,7 +3737,8 @@ fn advance_tracks(
             }
             continue;
         }
-        if t.speed == 0. {
+        let rate = t.speed * t.graph_source.as_ref().map_or(1., |source| source.rate);
+        if rate == 0. {
             continue;
         }
         let Some(clip) = clips.get(t.timeline()) else {
@@ -3758,8 +3759,8 @@ fn advance_tracks(
             playback_event(lua, ctx, &t.id, "Ended", vec![])?;
             continue;
         }
-        let mut remaining = elapsed * t.speed.abs();
-        let forward = t.speed > 0.;
+        let mut remaining = elapsed * rate.abs();
+        let forward = rate > 0.;
         if !remaining.is_finite() || remaining / length > 256. {
             t.playing = false;
             t.active = false;

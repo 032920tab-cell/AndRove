@@ -22,20 +22,44 @@ pub(super) struct PoseLink {
     pub attributes: serde_json::Map<String, Json>,
 }
 
+pub(super) struct GraphSource {
+    pub id: String,
+    pub rate: f64,
+}
+
 impl LocalGraph {
-    pub fn direct_clip(&self) -> Option<&str> {
+    pub fn source(&self) -> Option<GraphSource> {
         let kind = |node: &GraphNode| {
             node.pins.as_ref()?;
             enums::catalog_name("AnimationNodeType", node.properties.get("NodeType")?["$enum"]["value"].as_i64()?)
         };
-        let outputs = self.nodes.iter().position(|n| kind(n) == Some("GraphOutput"))?;
-        if self.nodes[outputs+1..].iter().any(|n| kind(n) == Some("GraphOutput")) { return None; }
-        let mut inputs = self.links.iter().filter(|l| l.target == outputs && l.name == "Pose");
-        let source = inputs.next()?.source?;
-        if inputs.next().is_some() { return None; }
-        let node = self.nodes.get(source)?;
-        if kind(node) != Some("ClipNode") { return None; }
-        node.attributes.get("AnimationId")?.as_str().filter(|s| !s.is_empty())
+        let mut outputs = self.nodes.iter().enumerate().filter(|(_, n)| kind(n) == Some("GraphOutput"));
+        let (mut current, _) = outputs.next()?;
+        if outputs.next().is_some() { return None; }
+        // Registration stores links in target order. Bound the traversal
+        // by node count so cycles cannot hang or recurse during loading.
+        let mut rate = 1.;
+        for _ in 0..self.nodes.len() {
+            let first = self.links.partition_point(|l| l.target < current);
+            let mut inputs = self.links[first..].iter().take_while(|l| l.target == current)
+                .filter(|l| l.name == "Pose");
+            let source = inputs.next()?.source?;
+            if inputs.next().is_some() { return None; }
+            let node = self.nodes.get(source)?;
+            if let Some(speed) = node.attributes.get("Speed") {
+                rate *= speed.as_f64()?;
+                if !rate.is_finite() { return None; }
+            }
+            match kind(node)? {
+                "SpeedNode" => current = source,
+                "ClipNode" => {
+                    let id = node.attributes.get("AnimationId")?.as_str().filter(|s| !s.is_empty())?;
+                    return Some(GraphSource { id: id.to_owned(), rate });
+                }
+                _ => return None,
+            }
+        }
+        None
     }
 }
 

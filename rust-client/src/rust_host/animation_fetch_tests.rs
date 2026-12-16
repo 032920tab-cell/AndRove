@@ -61,6 +61,60 @@ fn complete(lua: &Lua, clip: Json) {
 }
 
 #[test]
+fn graph_speed_chain_scales_clip_time_without_overwriting_track_speed() {
+    let (lua, ctx, scheduler) = setup();
+    start(&lua, &scheduler, r#"
+        local provider=game:GetService("AnimationClipProvider")
+        local seq=Instance.new("KeyframeSequence")
+        for i=0,2 do
+            local frame=Instance.new("Keyframe",seq)
+            frame.Time=i*.5
+            Instance.new("Pose",frame).Name="Root"
+            if i==1 then Instance.new("KeyframeMarker",frame).Name="Beat" end
+        end
+        local graph=Instance.new("AnimationGraphDefinition")
+        local function node(kind,source)
+            local n=Instance.new("AnimationNodeDefinition",graph)
+            n.NodeType=kind
+            if source then
+                local link=Instance.new("ObjectValue",n)
+                link.Name,link.Value="Pose",source
+            end
+            return n
+        end
+        local types=Enum.AnimationNodeType
+        local clip=node(types.ClipNode)
+        clip:SetAttribute("AnimationId",provider:RegisterAnimationClip(seq))
+        clip:SetAttribute("Speed",.5)
+        local slow=node(types.SpeedNode,clip)
+        slow:SetAttribute("Speed",.5)
+        local fast=node(types.SpeedNode,slow)
+        fast:SetAttribute("Speed",8)
+        node(types.GraphOutput,fast)
+        local animator=Instance.new("Animator",Instance.new("AnimationController",workspace))
+        local function load()
+            local a=Instance.new("Animation")
+            a.AnimationId=provider:RegisterAnimationClip(graph)
+            return animator:LoadAnimation(a)
+        end
+        track=load()
+        hits=0
+        track:GetMarkerReachedSignal("Beat"):Connect(function() hits+=1 end)
+        track:Play(0,1,.5)
+        slow:SetAttribute("Speed",0)
+        paused=load()
+        paused:Play(0)
+        slow.Pose.Value=fast
+        assert(not pcall(load),"cycle must not play")
+    "#);
+    super::super::step(&lua, &ctx, 0.25).unwrap();
+    lua.load("assert(track.TimePosition==.25 and track.Speed==.5);track:AdjustSpeed(1)").exec().unwrap();
+    super::super::step(&lua, &ctx, 0.25).unwrap();
+    run(&lua,&scheduler);
+    lua.load("assert(track.TimePosition==.75 and hits==1 and paused.TimePosition==0 and paused.IsPlaying)").exec().unwrap();
+}
+
+#[test]
 fn graph_loads_source_asynchronously_without_overwriting_graph_settings() {
     let (lua, ctx, _) = setup();
     lua.load(r#"
