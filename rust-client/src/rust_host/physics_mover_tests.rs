@@ -4506,6 +4506,66 @@ fn welded_supports_wake_free_animation_and_distance_loads_in_both_orders() {
 }
 
 #[test]
+fn torque_loads_ignore_unused_sockets_and_clear_on_reference_changes() {
+    run(r#"
+        local q,b=body(10)
+        local torque=Instance.new("Torque",p)
+        torque.Attachment0=a
+        torque.RelativeTo=Enum.ActuatorRelativeTo.World
+        torque.Torque=v(0,0,16)
+        step()
+        torque.Attachment1=b
+        near(torque:GetDebugAppliedTorque(0),v(0,0,16),"unused reference")
+        torque.RelativeTo=Enum.ActuatorRelativeTo.Attachment1
+        near(torque:GetDebugAppliedTorque(0),Vector3.zero,"new reference")
+        step()
+        near(torque:GetDebugAppliedTorque(0),v(0,0,16),"rebound torque")
+        torque.RelativeTo=Enum.ActuatorRelativeTo.Attachment0
+        near(torque:GetDebugAppliedTorque(0),Vector3.zero,"detached reference")
+        torque.Enabled=false
+        b.CFrame=CFrame.Angles(0,0,math.pi/2)
+        local drive=Instance.new("AlignOrientation",p)
+        drive.Attachment0,drive.Attachment1=a,b
+        drive.ReactionTorqueEnabled=true
+        drive.MaxTorque=32
+        step()
+        near(drive:GetDebugAppliedTorque(1),v(0,0,-32),"alignment reaction")
+        drive.Mode=Enum.OrientationAlignmentMode.OneAttachment
+        near(drive:GetDebugAppliedTorque(1),Vector3.zero,"old reaction")
+        near(drive:GetDebugAppliedTorque(0),Vector3.zero,"old torque")
+    "#);
+}
+
+#[test]
+fn loads_follow_active_endpoint_modes_not_just_socket_ids() {
+    run(r#"
+        local q,b=body(10)
+        local f=Instance.new("VectorForce",p)
+        f.Attachment0,f.Attachment1=a,b
+        f.RelativeTo=Enum.ActuatorRelativeTo.World
+        f.Force=v(8,0,0)
+        step()
+        near(f:GetDebugAppliedForce(0),v(8,0,0))
+        f.RelativeTo=Enum.ActuatorRelativeTo.Attachment1
+        near(f:GetDebugAppliedForce(0),Vector3.zero,"new reference")
+        step()
+        near(f:GetDebugAppliedForce(0),v(8,0,0))
+        f.RelativeTo=Enum.ActuatorRelativeTo.World
+        near(f:GetDebugAppliedForce(0),Vector3.zero,"removed reference")
+        f.Enabled=false
+        local align=Instance.new("AlignPosition",p)
+        align.Attachment0,align.Attachment1=a,b
+        align.ReactionForceEnabled=true
+        align.MaxForce=40
+        step()
+        near(align:GetDebugAppliedForce(1),v(-40,0,0),"target reaction")
+        align.Mode=Enum.PositionAlignmentMode.OneAttachment
+        near(align:GetDebugAppliedForce(1),Vector3.zero,"no target")
+        near(align:GetDebugAppliedForce(0),Vector3.zero,"old alignment")
+    "#);
+}
+
+#[test]
 fn loads_do_not_transfer_between_sockets_on_the_same_body() {
     run(r#"
         local q,b=body(10)

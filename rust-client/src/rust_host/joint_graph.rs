@@ -336,7 +336,7 @@ fn enum_number(ctx: &world::World, id: &str, key: &str, kind: &str, max: i64) ->
         .map(|n| n as i64)
         .ok_or_else(|| err("constraint mode is unavailable or invalid"))
 }
-fn single_endpoint(ctx: &world::World, id: &str, class: &str) -> mlua::Result<bool> {
+pub(super) fn single_endpoint(ctx: &world::World, id: &str, class: &str) -> mlua::Result<bool> {
     match class {
         "VectorForce" | "Torque" | "LinearVelocity" | "AngularVelocity" => {
             Ok(enum_number(ctx, id, "RelativeTo", "ActuatorRelativeTo", 2)? != 1)

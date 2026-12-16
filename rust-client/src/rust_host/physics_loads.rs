@@ -24,6 +24,15 @@ pub(super) struct Reading {
 impl Reading {
     fn matches(&self, ctx: &world::WorldRef, id: &str) -> bool {
         let w = ctx.borrow();
+        // Switching modes can change the participating bodies without
+        // changing either socket property. A load belongs to the binding
+        // that produced it, not to the newly selected reference.
+        let Some(class) = w.nodes.class_name(id) else { return false };
+        if joint_graph::single_endpoint(&w, id, class)
+            .is_ok_and(|single| single != self.second.is_none())
+        {
+            return false;
+        }
         let bound = |key, part: &str, socket: Option<&str>| {
             read_ref(ctx, id, key).is_some_and(|att| {
                 socket == Some(att.as_str())
