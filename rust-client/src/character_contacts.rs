@@ -106,17 +106,11 @@ pub(crate) fn character_parts(
         .map_or_else(Vec::new, |s| s.pose(root_pose))
 }
 
-/// What `character_parts` reads from the world: everything but the root's pose.
+/// Root-relative poses are fixed until a received rig record changes.
 #[derive(Debug)]
 struct Structure {
-    root: String,
-    /// (part a, part b, pose of b relative to a)
-    edges: Vec<(String, String, Frame)>,
-    parts: HashSet<String>,
-    /// Parts no joint reaches, with their received offset from the root, in order.
-    rest: Vec<(String, Frame)>,
-    /// Each part's generation, size and shape; None when it cannot touch.
-    touch: HashMap<String, Option<(u64, [f64; 3], i64)>>,
+    offsets: Vec<(String, Frame)>,
+    touch: Vec<CharacterPart>,
 }
 
 /// Reads the character's joints and parts. `visit` sees every node walked, in order.
@@ -128,6 +122,7 @@ fn structure(
     mut visit: impl FnMut(&rove_client_core::world::ReadOnlyNode),
 ) -> Option<Structure> {
     let mut edges: Vec<(String, String, Frame)> = Vec::new();
+    let mut disabled = HashSet::new();
     let mut parts = HashSet::new();
     let mut stack = vec![character.to_owned()];
     let mut seen = 0usize;
@@ -145,8 +140,12 @@ fn structure(
             let p0 = reference(node.property("Part0"));
             let p1 = reference(node.property("Part1"));
             if let (Some(p0), Some(p1)) = (p0, p1) {
-                if node.property("Enabled") == Some(json!(false)) || p0 == p1 {
-                    // A disabled joint does not hold its parts together.
+                if p0 == p1 {
+                    // No link.
+                } else if node.property("Enabled") == Some(json!(false)) {
+                    if class == "WeldConstraint" || isa(class, "JointInstance", parents) {
+                        disabled.extend([p0,p1]);
+                    }
                 } else if isa(class, "JointInstance", parents) {
                     let c0 = node.property("C0").and_then(|v| parse_frame(&v));
                     let c1 = node.property("C1").and_then(|v| parse_frame(&v));
@@ -167,17 +166,32 @@ fn structure(
     if !parts.contains(root) {
         return None;
     }
-    let mut structure = Structure {
-        root: root.to_owned(),
-        edges,
-        parts,
-        rest: Vec::new(),
-        touch: HashMap::new(),
-    };
     // Which parts the joints reach does not depend on the root's pose.
-    let known = structure.joined(([0.; 3], [1., 0., 0., 0., 1., 0., 0., 0., 1.]));
-    let joined: HashSet<&str> = known.iter().map(|(id, _)| id.as_str()).collect();
-    let mut count = known.len();
+    let identity = ([0.; 3], [1., 0., 0., 0., 1., 0., 0., 0., 1.]);
+    let mut offsets = vec![(root.to_owned(), identity)];
+    parts.remove(root);
+    let mut at = 0;
+    while at < offsets.len() && offsets.len() < MAX_PARTS {
+        let (id, frame) = offsets[at].clone();
+        at += 1;
+        for (a,b,rel) in &edges {
+            if a == &id && parts.remove(b) {
+                offsets.push((b.clone(),mul(&frame,rel)));
+            } else if b == &id && parts.remove(a) {
+                offsets.push((a.clone(),mul(&frame,&inverse(rel))));
+            }
+            if offsets.len() == MAX_PARTS { break; }
+        }
+    }
+    // Only still-unreachable endpoints are detached. Propagate through
+    // their active welds without crossing an alternate path to the root.
+    let mut stack: Vec<_> = disabled.into_iter().filter(|id| parts.remove(id)).collect();
+    while let Some(id) = stack.pop() {
+        for (a,b,_) in &edges {
+            if a == &id && parts.remove(b) { stack.push(b.clone()); }
+            if b == &id && parts.remove(a) { stack.push(a.clone()); }
+        }
+    }
     // Parts no received joint reaches (some places' characters arrive without
     // their Motor6Ds) keep the offset from the root that the server last sent
     // for both, when the limb's pose is at least as new as the root's: a
@@ -186,10 +200,10 @@ fn structure(
         (received_frame(view, root), pose_revision(view, root))
     {
         let to_root = inverse(&root_frame);
-        let mut rest: Vec<_> = structure.parts.iter().filter(|id| !joined.contains(id.as_str())).collect();
+        let mut rest: Vec<_> = parts.iter().collect();
         rest.sort();
         for id in rest {
-            if count >= MAX_PARTS {
+            if offsets.len() >= MAX_PARTS {
                 break;
             }
             let (Some(frame), Some(revision)) = (received_frame(view, id), pose_revision(view, id))
@@ -202,74 +216,32 @@ fn structure(
             {
                 continue;
             }
-            structure.rest.push((id.clone(), rel));
-            count += 1;
+            offsets.push((id.clone(), rel));
         }
     }
-    let posed: Vec<String> = known
-        .into_iter()
-        .map(|(id, _)| id)
-        .chain(structure.rest.iter().map(|(id, _)| id.clone()))
-        .collect();
-    for id in posed {
-        let touch = (|| {
-            if scene::field(view, &id, "CanTouch") == Some(json!(false)) {
-                return None;
-            }
-            // Characters are blocks and meshes; a Part whose Shape
-            // was never received is the Block default.
-            Some((
-                view.read_only_node(&id)?.created_sequence()?,
-                scene::size(view, &id)?,
-                scene::touch_shape(view, &id).unwrap_or(1),
-            ))
-        })();
-        structure.touch.insert(id, touch);
-    }
-    Some(structure)
+    let touch = offsets.iter().filter_map(|(id, frame)| {
+        let (position,rotation) = *frame;
+        if scene::field(view, id, "CanTouch") == Some(json!(false)) { return None; }
+        Some(CharacterPart {
+            id: id.clone(),
+            generation: view.read_only_node(id)?.created_sequence()?,
+            pose: PosedPrimitive {
+                position, rotation, size: scene::size(view, id)?,
+                shape: scene::touch_shape(view, id).unwrap_or(1),
+            },
+        })
+    }).collect();
+    Some(Structure { offsets, touch })
 }
 
 impl Structure {
-    /// The parts the joints reach from the root, posed from `root_pose`, in order.
-    fn joined(&self, root_pose: Frame) -> Vec<(String, Frame)> {
-        let mut posed: Vec<(String, Frame)> = vec![(self.root.clone(), root_pose)];
-        let mut known: HashMap<String, Frame> = HashMap::from([(self.root.clone(), root_pose)]);
-        let mut at = 0;
-        while at < posed.len() && posed.len() < MAX_PARTS {
-            let (id, frame) = posed[at].clone();
-            at += 1;
-            for (a, b, rel) in &self.edges {
-                let next = if a == &id && !known.contains_key(b) {
-                    (b, mul(&frame, rel))
-                } else if b == &id && !known.contains_key(a) {
-                    (a, mul(&frame, &inverse(rel)))
-                } else {
-                    continue;
-                };
-                if !self.parts.contains(next.0) {
-                    continue;
-                }
-                known.insert(next.0.clone(), next.1);
-                posed.push((next.0.clone(), next.1));
-            }
-        }
-        posed
-    }
-
     fn pose(&self, root_pose: Frame) -> Vec<CharacterPart> {
-        let mut posed = self.joined(root_pose);
-        posed.extend(self.rest.iter().map(|(id, rel)| (id.clone(), mul(&root_pose, rel))));
-        posed
-            .into_iter()
-            .filter_map(|(id, (position, rotation))| {
-                let (generation, size, shape) = (*self.touch.get(&id)?)?;
-                Some(CharacterPart {
-                    generation,
-                    pose: PosedPrimitive { position, rotation, size, shape },
-                    id,
-                })
-            })
-            .collect()
+        let mut parts = self.touch.clone();
+        for part in &mut parts {
+            let pose = &mut part.pose;
+            (pose.position, pose.rotation) = mul(&root_pose, &(pose.position, pose.rotation));
+        }
+        parts
     }
 }
 
@@ -283,7 +255,6 @@ pub(crate) struct CharacterPartsCache {
     records: Vec<rove_client_core::world::ReadOnlyNode>,
     structure: Option<Structure>,
     pub(crate) rebuilds: u64,
-    limb_offset: Option<(String, Frame)>,
 }
 
 impl CharacterPartsCache {
@@ -303,23 +274,13 @@ impl CharacterPartsCache {
     pub(crate) fn limb_offset(&mut self, view: &WorldView, parents: &HashMap<String, String>,
         character: &str, root: &str, limb: &str) -> Option<Frame> {
         self.refresh(view, parents, character, root);
-        if let Some((id, frame)) = &self.limb_offset {
-            if id == limb { return Some(*frame); }
-        }
-        let rig = self.structure.as_ref()?;
-        let identity = ([0.; 3], [1., 0., 0., 0., 1., 0., 0., 0., 1.]);
-        let offset = rig.joined(identity).into_iter().chain(rig.rest.iter().cloned())
-            .find(|(id, _)| id == limb)?;
-        let frame = offset.1;
-        self.limb_offset = Some(offset);
-        Some(frame)
+        self.structure.as_ref()?.offsets.iter().find(|(id, _)| id == limb).map(|(_,frame)| *frame)
     }
 
     fn refresh(&mut self, view: &WorldView, parents: &HashMap<String, String>, character: &str, root: &str) {
         let schema = parents as *const _ as usize;
         let same = self.key.as_ref().is_some_and(|(c, r, p)| c == character && r == root && *p == schema);
         if !same || !self.unchanged(view, character) {
-            self.limb_offset = None;
             let mut records = Vec::new();
             self.structure = structure(view, parents, character, root, |node| records.push(node.clone()));
             self.records = records;
@@ -523,6 +484,21 @@ mod tests {
         let ids: Vec<_> = cache.character_parts(&store.view(), &parents, "1:2", "1:3", pose)
             .into_iter().map(|p| p.id).collect();
         assert!(ids.contains(&"1:21".to_owned()), "{ids:?}");
+        // A disabled motor detaches the whole welded branch, even when
+        // every limb is close enough for the missing-joint fallback.
+        for (sequence,enabled) in [(25,false),(26,true)] {
+            store.apply_delta(&json!({"version":1,"delta":true,"sequence":sequence,"actions":[
+                {"kind":"set","sequence":sequence,"id":"1:5","fields":{"Enabled":enabled}}]})).unwrap();
+            let view = store.view();
+            let parts = cache.character_parts(&view,&parents,"1:2","1:3",pose);
+            for id in ["1:4","1:7"] {
+                assert_eq!(parts.iter().any(|p| p.id == id),enabled,"{id}");
+                assert_eq!(cache.limb_offset(&view,&parents,"1:2","1:3",id).is_some(),enabled);
+            }
+            for id in ["1:3","1:11","1:21"] {
+                assert!(parts.iter().any(|p| p.id == id),"{id}");
+            }
+        }
         // Another root binding is another key.
         let before = cache.rebuilds;
         let view = store.view();
