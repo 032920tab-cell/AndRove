@@ -18,18 +18,20 @@ struct Member {
     solved: Solved,
 }
 
-// In an entirely free scene, gravity and initial velocity bound every
-// center path exactly. If even one pair could meet, retain the full solver:
+// Without applied forces, gravity and initial velocity bound every center
+// path exactly. If even one pair could meet, retain the full solver:
 // a chain of impacts can reach outside the initial free-flight bounds.
 fn disjoint_flight(
     scene:&Scene, bodies:&BTreeMap<String,Body>, view:&WorldView, now:f64,
     active:impl Fn(&str)->bool,
 ) -> bool {
-    if scene.overflow || scene.colliders.len()!=bodies.len() || !scene.forces.is_empty()
+    if scene.overflow || scene.colliders.len()<bodies.len() || !scene.forces.is_empty()
         || !scene.unsupported_forces.is_empty() || !scene.listeners.is_empty() { return false; }
     let mut envelopes = Vec::with_capacity(bodies.len());
-    for item in &scene.colliders {
-        if item.anchored || !item.has_collision_group() || !active(&item.id) { return false; }
+    let mut low = [f64::INFINITY;3];
+    let mut high = [f64::NEG_INFINITY;3];
+    for item in scene.colliders.iter().filter(|item| !item.anchored) {
+        if !item.has_collision_group() || !active(&item.id) { return false; }
         let body = &bodies[&item.id];
         let Some(size) = scene::size(view,&item.id) else { return false };
         if scene::moving_shape(view,&item.id).is_none() || scene.body_mass(view,&item.id,size).is_err() {
@@ -41,14 +43,32 @@ fn disjoint_flight(
         let (mut lo,mut hi) = dynamics::motion_bounds(body.frame.position,body.frame.linear,
             dt,g,&dynamics::Loads::default());
         let radius = 0.5*size[0].hypot(size[1]).hypot(size[2])+1e-5;
-        for k in 0..3 { lo[k]-=radius; hi[k]+=radius; }
+        for k in 0..3 {
+            lo[k]-=radius;
+            hi[k]+=radius;
+            low[k] = low[k].min(lo[k]);
+            high[k] = high[k].max(hi[k]);
+        }
         envelopes.push((lo,hi));
     }
+    if envelopes.len()!=bodies.len() { return false; }
     envelopes.sort_unstable_by(|a,b| a.0[0].total_cmp(&b.0[0]));
     for (i,(lo,hi)) in envelopes.iter().enumerate() {
         for (other,end) in &envelopes[i+1..] {
             if other[0]>hi[0] { break; }
             if (1..3).all(|k| other[k]<=hi[k] && end[k]>=lo[k]) { return false; }
+        }
+    }
+    // Test anchored geometry once against the whole swept region, then
+    // against individual envelopes only for tiles inside that region.
+    // Missing bounds cannot prove clearance, so defer to the regular scan.
+    for item in scene.colliders.iter().filter(|item| item.anchored) {
+        let Some(bounds) = &item.bounds else { return false };
+        let extent = scene::Item::world_extent(bounds);
+        let overlaps = |lo:&[f64;3],hi:&[f64;3]| (0..3).all(|k|
+            bounds.center[k]+extent[k]>=lo[k] && bounds.center[k]-extent[k]<=hi[k]);
+        if overlaps(&low,&high) && envelopes.iter().any(|(lo,hi)| overlaps(lo,hi)) {
+            return false;
         }
     }
     true

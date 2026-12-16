@@ -445,6 +445,10 @@ pub(crate) struct Item {
     pub hulls: Option<Arc<crate::physical_config::Hulls>>,
 }
 impl Item {
+    pub(crate) fn world_extent(b:&OrientedBox) -> [f64;3] {
+        std::array::from_fn(|i| (0..3)
+            .map(|j| b.rotation[i*3+j].abs()*b.half_size[j]).sum())
+    }
     pub(crate) fn has_collision_group(&self) -> bool { self.group.is_some() }
     /// Whether `source` shares volume with this listener's real solid.
     pub fn overlaps(&self, source: &PosedPrimitive) -> bool {
@@ -953,11 +957,7 @@ impl Scene {
             let local = if item.anchored || self.unresolved.is_empty() { None }
                 else { self.unresolved.get(item.id.as_str()).copied() };
             let b = local.or(item.bounds).ok_or("collision_geometry_unavailable")?;
-            let extent: [f64; 3] = std::array::from_fn(|i| {
-                (0..3)
-                    .map(|j| b.rotation[i * 3 + j].abs() * b.half_size[j])
-                    .sum()
-            });
+            let extent = Item::world_extent(&b);
             if (0..3).any(|i| {
                 b.center[i] + extent[i] < low[i] - radius
                     || b.center[i] - extent[i] > high[i] + radius

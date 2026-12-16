@@ -1804,6 +1804,14 @@ mod scene_cache_tests {
         let parents = HashMap::from([("Part".into(),"BasePart".into())]);
         let mut nodes = vec![json!({"id":"ws","class_name":"Workspace","received_creation_complete":true,
             "properties":{"Gravity":120.}})];
+        nodes.push(json!({"id":"floor","class_name":"Part","parent":"ws","received_creation_complete":true,
+            "properties":{"Anchored":true,"CanCollide":true,"Size":{"$vector3":[2000,2,100]},
+                "CFrame":{"position":[0,-5,0],"rotation_id":2}}}));
+        for i in 1..=64 {
+            nodes.push(json!({"id":format!("wall{i}"),"class_name":"Part","parent":"ws",
+                "received_creation_complete":true,"properties":{"CanCollide":true,"Anchored":true,
+                    "Size":{"$vector3":[8,40,1]},"CFrame":{"position":[i*12,0,12],"rotation_id":2}}}));
+        }
         for i in 1..=64 {
             nodes.push(json!({"id":format!("1:{i}"),"class_name":"Part","parent":"ws",
                 "received_creation_complete":true,"properties":{"CanCollide":true,"Shape":1,"NetworkOwnerV3":9,
@@ -1837,7 +1845,12 @@ mod scene_cache_tests {
             assert_eq!(step.parts.len(),64,"{:?}",owner.simulation.skipped);
             assert!(step.parts.iter().all(|p| (p.position[1]+60.*t*t).abs()<1e-7));
         }
-        eprintln!("64 separated bodies {:?}/step",start.elapsed()/8);
+        eprintln!("64 separated bodies above floor {:?}/step",start.elapsed()/8);
+        // Recheck the fast path every step: the same bodies must now
+        // hit the floor at y=-3 and rebound instead of falling through.
+        let step = owner.advance(&view,&parents,9,true,0.24);
+        assert_eq!(step.parts.len(),64,"{:?}",owner.simulation.skipped);
+        for p in step.parts { assert!(p.position[1]>=-3.00001 && p.linear[1]>0.,"{p:?}"); }
     }
 
     #[test]
