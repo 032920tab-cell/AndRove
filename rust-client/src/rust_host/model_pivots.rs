@@ -653,7 +653,7 @@ struct Cache {
     id: String,
     pivot: Frame,
     expected: Vec<Record>,
-    offsets: Vec<Frame>,
+    offsets: Rc<Vec<Frame>>,
 }
 impl Cache {
     fn bytes(&self) -> usize {
@@ -675,7 +675,7 @@ fn cached_offsets(
     id: &str,
     source: Frame,
     current: &[Record],
-) -> Option<Vec<Frame>> {
+) -> Option<Rc<Vec<Frame>>> {
     let caches = lua.app_data_ref::<RefCell<Caches>>()?;
     let mut caches = caches.borrow_mut();
     caches.0.retain(|c| {
@@ -693,6 +693,10 @@ fn cached_offsets(
     result
 }
 fn save_cache(lua: &Lua, cache: Cache) {
+    let bytes = cache.bytes();
+    if bytes > MAX_CACHE_BYTES && lua.app_data_ref::<RefCell<Caches>>().is_none() {
+        return;
+    }
     if lua.app_data_ref::<RefCell<Caches>>().is_none() {
         lua.set_app_data(RefCell::new(Caches::default()));
     }
@@ -701,8 +705,13 @@ fn save_cache(lua: &Lua, cache: Cache) {
     stored
         .0
         .retain(|c| !(c.id == cache.id && Weak::ptr_eq(&c.world, &cache.world)));
+    // An oversized pose is still a valid move. Drop only its stale entry;
+    // evicting unrelated models cannot make this one fit.
+    if bytes > MAX_CACHE_BYTES {
+        return;
+    }
     while stored.0.len() >= 64
-        || stored.0.iter().map(Cache::bytes).sum::<usize>() + cache.bytes() > MAX_CACHE_BYTES
+        || stored.0.iter().map(Cache::bytes).sum::<usize>() + bytes > MAX_CACHE_BYTES
     {
         stored.0.pop_front();
     }
@@ -858,13 +867,13 @@ fn pivot_to(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Resu
         // Subtract in world space before rotating. Rotating two large
         // positions independently can lose the entire local displacement.
         let inverse_rotation = Frame { p: [0.; 3], ..source }.inv();
-        current
+        Rc::new(current
             .iter()
             .map(|r| inverse_rotation.mul(r.frame.relative_to(source.p)))
-            .collect::<mlua::Result<Vec<_>>>()?
+            .collect::<mlua::Result<Vec<_>>>()?)
     };
     let mut next = current;
-    for (record, offset) in next.iter_mut().zip(&offsets) {
+    for (record, offset) in next.iter_mut().zip(offsets.iter()) {
         record.frame = target.mul(*offset)?;
     }
     // Preserve the requested pivot exactly for an unprimaried model.
@@ -873,16 +882,6 @@ fn pivot_to(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Resu
             r.frame = target;
         }
     }
-    let cache = Cache {
-        world: Rc::downgrade(ctx),
-        id: id.into(),
-        pivot: target,
-        expected: next.clone(),
-        offsets,
-    };
-    if cache.bytes() > MAX_CACHE_BYTES {
-        return Err(err("model pivot cache budget exceeded"));
-    }
     let intent = prepare_character_pivot(lua, ctx, id, &next)?;
     let changes = world::apply_pose_batch(ctx, writes(&next), true)?;
     if let Some(intent) = intent {
@@ -890,12 +889,14 @@ fn pivot_to(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Resu
     }
     // Read the effective post-move pivot: primary offsets may add a last-bit
     // rounding difference, which must not invalidate an otherwise stable cache.
-    let cache = Cache {
-        pivot: pivot(ctx, id, None)?,
-        ..cache
-    };
     if model(ctx, id) {
-        save_cache(lua, cache);
+        save_cache(lua, Cache {
+            world: Rc::downgrade(ctx),
+            id: id.into(),
+            pivot: pivot(ctx, id, None)?,
+            expected: next,
+            offsets,
+        });
     }
     world::pose_events(lua, ctx, changes)?;
     Ok(MultiValue::new())

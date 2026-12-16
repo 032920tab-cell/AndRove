@@ -325,6 +325,33 @@ fn nested_automatic_pivots_fold_bounds_without_quadratic_world_scans() {
 }
 
 #[test]
+fn oversized_pivot_cache_does_not_reject_an_otherwise_valid_move() {
+    // Parent IDs count toward the cache, but folders produce no pose writes.
+    // Keep the mutation journal small while exceeding the 4 MiB cache.
+    let folder = "f".repeat(4096);
+    let mut nodes = vec![
+        json!({"id":"workspace","class_name":"Workspace","name":"Workspace","properties":{}}),
+        json!({"id":"m","class_name":"Model","name":"Mover","parent":"workspace","properties":{
+            "WorldPivot":{"$cframe":{"position":[0,0,0],"rotation":[1,0,0,0,1,0,0,0,1]}}}}),
+        json!({"id":folder,"class_name":"Folder","name":"Parts","parent":"m","properties":{}}),
+    ];
+    for i in 0..1024 {
+        nodes.push(json!({"id":format!("p{i}"),"class_name":"Part","name":format!("P{i}"),
+            "parent":folder,"properties":{"CFrame":{"$cframe":{"position":[i,0,0],
+            "rotation":[1,0,0,0,1,0,0,0,1]}}}}));
+    }
+    let mut r = Runtime::new(json!({"version":1,"sequence":1,
+        "services":{"Workspace":"workspace"},"nodes":nodes}),32).unwrap();
+    execute(&mut r,r#"
+        local m=workspace.Mover
+        m:PivotTo(CFrame.new(20,0,0))
+        assert(m.Parts.P0.Position.X==20 and m.Parts.P1023.Position.X==1043)
+        m:PivotTo(CFrame.new())
+        assert(m.Parts.P0.Position.X==0 and m.Parts.P1023.Position.X==1023)
+    "#);
+}
+
+#[test]
 fn invalid_received_descendant_rejects_a_move_before_any_field_changes() {
     let mut r=Runtime::new(json!({"version":1,"sequence":1,"services":{"Workspace":"workspace"},"nodes":[
         {"id":"workspace","class_name":"Workspace","name":"Workspace","parent":null,"properties":{}},
