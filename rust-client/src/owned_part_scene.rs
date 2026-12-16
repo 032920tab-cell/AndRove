@@ -73,13 +73,17 @@ fn workspace_within(view: &WorldView, id: &str, hops: usize) -> Option<Arc<str>>
     if hops == 0 {
         return None;
     }
-    if view.class_name(id) == Some("Workspace") {
-        return view.read_only_node(id).map(|n| n.shared_id());
+    match view.class_name(id) {
+        Some("Workspace") => return view.read_only_node(id).map(|n| n.shared_id()),
+        Some("WorldModel") => return None,
+        _ => {}
     }
     let mut cursor = view.parent(id)?;
     for _ in 1..hops {
-        if view.class_name(cursor) == Some("Workspace") {
-            return view.read_only_node(cursor).map(|n| n.shared_id());
+        match view.class_name(cursor) {
+            Some("Workspace") => return view.read_only_node(cursor).map(|n| n.shared_id()),
+            Some("WorldModel") => return None,
+            _ => {}
         }
         cursor = view.parent(cursor)?;
     }
@@ -627,8 +631,30 @@ pub(crate) struct Scene {
     pub unsupported_forces: HashSet<Arc<str>>,
     pub overflow: bool,
     groups: HashMap<Arc<str>, ReceivedGroups>,
+    pair_rules: HashSet<Arc<str>>,
+    exclusions: HashMap<Arc<str>, HashSet<Arc<str>>>,
 }
 impl Scene {
+    pub fn is_pair_rule(&self, id: &str) -> bool {
+        self.pair_rules.contains(id)
+    }
+
+    fn add_pair_rule(&mut self, view: &WorldView, node: &ReadOnlyNode) {
+        self.pair_rules.insert(node.shared_id());
+        if node.property_bool("Enabled") == Some(false) { return; }
+        let Some(root) = node_workspace(view, node) else { return };
+        let endpoint = |key: &str| {
+            let value = node.property(key)?;
+            let part = view.read_only_node(value.get("$ref")?.as_str()?)?;
+            (node_workspace(view, &part)? == root).then(|| part.shared_id())
+        };
+        let (Some(a), Some(b)) = (endpoint("Part0"), endpoint("Part1")) else { return };
+        if a != b {
+            self.exclusions.entry(a.clone()).or_default().insert(b.clone());
+            self.exclusions.entry(b).or_default().insert(a);
+        }
+    }
+
     // Pose receipts do not change membership or collision policy. Refresh the
     // existing entries from this revision instead of rescanning the world.
     pub fn refresh_poses(&mut self, view: &WorldView, changed: &HashSet<String>) {
@@ -662,16 +688,11 @@ impl Scene {
             if n.class_name() == "Workspace" {
                 roots.push(n.shared_id());
             }
-            if n.class_name() == "NoCollisionConstraint"
-                && n.property("Enabled") != Some(json!(false))
-            {
-                for key in ["Part0", "Part1"] {
-                    if let Some(v) = n.property(key) {
-                        if let Some(id) = v.get("$ref").and_then(Value::as_str) {
-                            out.unsupported_forces.insert(shared_node_id(view, id));
-                        }
-                    }
-                }
+            if n.class_name() == "NoCollisionConstraint" {
+                // This changes pair eligibility; it exerts no force on
+                // either endpoint or on the object parenting the rule.
+                out.add_pair_rule(view, &n);
+                return;
             }
             if n.class_name() == "TouchTransmitter" {
                 if let ReadOnlyField::Value(p) = n.parent() {
@@ -779,6 +800,7 @@ impl Scene {
         let group = view.read_only_node(id).and_then(|node| table.body_id(view, &node))
             .ok_or("collision_group_unsupported")?;
         let allowed = table.allowed(group);
+        let excluded = self.exclusions.get(id);
         let radius = size.into_iter().fold(0., f64::max) * 0.5
             + size.into_iter().fold(f64::INFINITY, f64::min).max(1.);
         let end = std::array::from_fn::<_, 3, _>(|i| {
@@ -789,7 +811,8 @@ impl Scene {
             if item.id == id || item.workspace.as_ref() != root {
                 continue;
             }
-            if item.group.is_some_and(|other| allowed & (1 << other) == 0) {
+            if excluded.is_some_and(|ids| ids.contains(item.id.as_str()))
+                || item.group.is_some_and(|other| allowed & (1 << other) == 0) {
                 continue;
             }
             let b = item.bounds.ok_or("collision_geometry_unavailable")?;

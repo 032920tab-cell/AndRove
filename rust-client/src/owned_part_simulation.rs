@@ -244,6 +244,11 @@ impl Simulation {
                         "Parent" | "Anchored" | "CanCollide" | "CanTouch" | "Size" | "size"
                         | "Shape" | "shape" | "CollisionGroup" | "CollisionGroupId"
                         | "CollisionGroupReplicate" | "CollisionGroupData" | "CollisionGroups" => self.dirty = true,
+                        "Enabled" | "Part0" | "Part1"
+                            if action["id"].as_str().is_some_and(|id| self.scene.is_pair_rule(id)) =>
+                        {
+                            self.dirty = true;
+                        }
                         _ => {}
                     }
                 }
@@ -794,6 +799,42 @@ fn parse_guid(id: &str) -> Option<(u32, u32)> {
 mod scene_cache_tests {
     use super::*;
     use rove_client_core::world::WorldStore;
+
+    #[test]
+    fn owned_no_collision_filters_only_the_linked_pair_and_tracks_rewiring() {
+        let mut store = created(json!([
+            {"id":"ws","class_name":"Workspace","received_creation_complete":true,"properties":{}},
+            {"id":"box","class_name":"Part","parent":"ws","received_creation_complete":true,
+                "properties":{"Anchored":false,"CanCollide":true}},
+            {"id":"floor","class_name":"Part","parent":"ws","received_creation_complete":true,
+                "properties":{"Anchored":true,"CanCollide":true,"CFrame":{"position":[0,-1,0],"rotation_id":2}}},
+            {"id":"wall","class_name":"Part","parent":"ws","received_creation_complete":true,
+                "properties":{"Anchored":true,"CanCollide":true,"CFrame":{"position":[1,0,0],"rotation_id":2}}},
+            {"id":"rule","class_name":"NoCollisionConstraint","parent":"box",
+                "properties":{"Part0":{"$ref":"wall"},"Part1":{"$ref":"box"}}},
+            {"id":"preview","class_name":"WorldModel","parent":"ws","properties":{}},
+            {"id":"other","class_name":"NoCollisionConstraint","parent":"preview",
+                "properties":{"Part0":{"$ref":"box"},"Part1":{"$ref":"floor"}}}
+        ]));
+        let parents = HashMap::from([("Part".into(),"BasePart".into()),
+            ("NoCollisionConstraint".into(),"Constraint".into())]);
+        let mut sim = Simulation::default();
+        for (seq, fields, expected) in [
+            (8,json!({"Enabled":true}),vec!["floor"]),
+            (9,json!({"Enabled":false}),vec!["floor","wall"]),
+            (10,json!({"Enabled":true,"Part0":{"$ref":"box"},"Part1":{"$ref":"floor"}}),vec!["wall"]),
+            (11,json!({"Part1":{"$ref":"missing"}}),vec!["floor","wall"]),
+        ] {
+            let rows = vec![json!({"kind":"set","sequence":seq,"id":"rule","fields":fields})];
+            store.apply_delta(&json!({"version":1,"delta":true,"sequence":seq,"actions":rows})).unwrap();
+            sim.observe_scene_actions(&rows);
+            let view = store.view();
+            sim.refresh_scene(&view, &parents);
+            assert!(sim.scene.servo(&view, "box", [2.;3]).unwrap().is_none());
+            let hits = sim.scene.motion_geometry(&view,"box","ws",[0.;3],[0.;3],[2.;3],0.02,196.2).unwrap();
+            assert_eq!(hits.iter().map(|h| h.node_id.as_str()).collect::<Vec<_>>(), expected, "seq {seq}");
+        }
+    }
 
     #[test]
     fn pose_refresh_matches_rebuild_and_membership_changes_invalidate() {
