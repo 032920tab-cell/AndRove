@@ -448,20 +448,63 @@ fn isa<'a>(mut class: &'a str, target: &str, parents: &'a HashMap<String, String
     }
     false
 }
-// Normalized to the parent box's half extents. Retain only the six
-// coordinates per piece, independent of pose and current part size.
-struct BoxPiece {
+// Relative to the parent half extents. Signed one-based axis indices
+// preserve the slope after a nonuniform resize or parent pose update.
+struct MeshPiece {
     center:[f64;3],
     half:[f64;3],
+    primitive:Option<(u8,[i8;3])>,
 }
 
-impl BoxPiece {
+impl MeshPiece {
+    fn classify(mask:u8,points:&[[f64;3]],lo:[f64;3],hi:[f64;3])->Option<(u8,[i8;3])> {
+        if mask==255 {return Some((1,[1,2,3]));}
+        let (shape,corners):(u8,&[usize])=match mask.count_ones() {
+            6=>(3,&[0,1,4,5,6,7]),
+            5=>(4,&[0,1,3,4,5]),
+            _=>return None,
+        };
+        // Try all 24 proper cube rotations. Matching the extreme corners
+        // is necessary but an extra vertex may protrude above a slope.
+        for x in 0..3 {
+            for y in 0..3 {
+                if x==y {continue;}
+                let z=3-x-y;
+                let parity=if (x+1)%3==y {1i8} else {-1};
+                for sx in [-1i8,1] {for sy in [-1i8,1] {
+                    let sign=[sx,sy,sx*sy*parity];
+                    let axes=[x,y,z];
+                    let mut rotated=0u8;
+                    for &corner in corners {
+                        let mut index=0;
+                        for i in 0..3 {
+                            if (corner&(1<<i)!=0) != (sign[i]<0) {index|=1usize<<axes[i];}
+                        }
+                        rotated|=1<<index;
+                    }
+                    if rotated!=mask {continue;}
+                    if points.iter().all(|p|{
+                        let [u,v,w]=std::array::from_fn(|i|{
+                            let k=axes[i];
+                            let t=(p[k]-lo[k])/(hi[k]-lo[k]);
+                            if sign[i]<0 {1.-t} else {t}
+                        });
+                        if shape==3 {v<=w} else {v<=u && v<=1.-w}
+                    }) {
+                        return Some((shape,std::array::from_fn(|i|sign[i]*(axes[i] as i8+1))));
+                    }
+                }}
+            }
+        }
+        None
+    }
+
     fn decode(node:&ReadOnlyNode)->Option<Vec<Self>> {
         let hulls=crate::physical_config::hulls(&node.property("PhysicalConfigData")?)?;
         let extent:[f64;3]=std::array::from_fn(|i|hulls.max[i]-hulls.min[i]);
         if extent.iter().any(|&v|v<=1e-9) {return None;}
         hulls.hulls.iter().map(|points|{
-            if points.len()<8 {return None;}
+            if points.len()<4 {return None;}
             let mut lo=hulls.max;
             let mut hi=hulls.min;
             for p in points {
@@ -471,17 +514,16 @@ impl BoxPiece {
                     hi[i]=hi[i].max(p[i]);
                 }
             }
-            // A convex hull equals its bounding box iff all eight corners
-            // are present. Extra face or interior vertices do not matter.
+            if (0..3).any(|i|hi[i]<=lo[i]) {return None;}
             let mut mask=0u8;
             for p in points {
                 if (0..3).all(|i|p[i]==lo[i] || p[i]==hi[i]) {
-                    let corner=(0..3).fold(0usize,|v,i|v*2+usize::from(p[i]==hi[i]));
+                    let corner=(0..3).fold(0usize,|v,i|v|(usize::from(p[i]==hi[i])<<i));
                     mask|=1<<corner;
                 }
             }
-            if mask!=255 {return None;}
             Some(Self{
+                primitive:Self::classify(mask,points,lo,hi),
                 center:std::array::from_fn(|i|((lo[i]-hulls.min[i])+(hi[i]-hulls.max[i]))/extent[i]),
                 half:std::array::from_fn(|i|(hi[i]-lo[i])/extent[i]),
             })
@@ -491,8 +533,11 @@ impl BoxPiece {
     fn placed(&self,parent:OrientedBox)->Option<OrientedBox> {
         let center=std::array::from_fn(|i|parent.center[i]+(0..3)
             .map(|j|parent.rotation[3*i+j]*parent.half_size[j]*self.center[j]).sum::<f64>());
-        let half=std::array::from_fn(|i|parent.half_size[i]*self.half[i]);
-        OrientedBox::new(center,half,parent.rotation).ok()
+        let (_,axes)=self.primitive.unwrap_or((1,[1,2,3]));
+        let indices=axes.map(|a|a.unsigned_abs() as usize-1);
+        let half=indices.map(|i|parent.half_size[i]*self.half[i]);
+        let rotation=std::array::from_fn(|i|parent.rotation[i/3*3+indices[i%3]]*f64::from(axes[i%3].signum()));
+        OrientedBox::new(center,half,rotation).ok()
     }
 }
 
@@ -1020,7 +1065,7 @@ pub(crate) struct Scene {
     material_service: Option<Arc<str>>,
     variants: Vec<Arc<str>>,
     pub colliders: Vec<Item>,
-    mesh_pieces: HashMap<Arc<str>,OnceLock<Option<Vec<BoxPiece>>>>,
+    mesh_pieces: HashMap<Arc<str>,OnceLock<Option<Vec<MeshPiece>>>>,
     pub listeners: Vec<Item>,
     pub forces: HashMap<Arc<str>, Vec<Arc<str>>>,
     pub unsupported_forces: HashSet<Arc<str>>,
@@ -1264,8 +1309,15 @@ impl Scene {
         self.geometry_in(view,id,root,size,bounds,&loads.peers)
     }
 
+    #[cfg(test)]
     pub fn geometry_in(&self, view: &WorldView, id: &str, root: &str, size: [f64;3],
-        (low,high): ([f64;3],[f64;3]), peers: &[Arc<str>]) -> Result<Vec<OrientedSurface>, &'static str> {
+        bounds:([f64;3],[f64;3]), peers:&[Arc<str>]) -> Result<Vec<OrientedSurface>, &'static str> {
+        self.sweep_geometry(view,id,root,size,bounds,peers,&mut Vec::new())
+    }
+
+    pub fn sweep_geometry(&self, view: &WorldView, id: &str, root: &str, size: [f64;3],
+        (low,high): ([f64;3],[f64;3]), peers: &[Arc<str>], piece_shapes:&mut Vec<(usize,u8)>) -> Result<Vec<OrientedSurface>, &'static str> {
+        piece_shapes.clear();
         if self.overflow {
             return Err("scene_geometry_budget");
         }
@@ -1307,7 +1359,7 @@ impl Scene {
             if !item.supported {
                 let unsupported="nearby_collision_geometry_unsupported";
                 let cache=self.mesh_pieces.get(item.id.as_str()).ok_or(unsupported)?;
-                let pieces=cache.get_or_init(||BoxPiece::decode(&view.read_only_node(&item.id)?))
+                let pieces=cache.get_or_init(||MeshPiece::decode(&view.read_only_node(&item.id)?))
                     .as_ref().ok_or(unsupported)?;
                 for piece in pieces {
                     let bounds=piece.placed(b).ok_or(unsupported)?;
@@ -1315,6 +1367,8 @@ impl Scene {
                     if (0..3).any(|i|bounds.center[i]+span[i]<low[i]-radius ||
                         bounds.center[i]-span[i]>high[i]+radius) {continue;}
                     if output.len()>=65536 {return Err("scene_geometry_budget");}
+                    let (shape,_)=piece.primitive.ok_or(unsupported)?;
+                    if shape!=1 {piece_shapes.push((output.len(),shape));}
                     output.push(OrientedSurface{node_id:item.id.clone(),bounds});
                 }
                 continue;
@@ -2057,6 +2111,32 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn owned_mesh_corner_masks_require_the_complete_solid() {
+        let mut totals=[0;5];
+        for mask in 0..=255u8 {
+            let mut points:Vec<_>=(0..8).filter(|i|mask&(1<<i)!=0)
+                .map(|i|[0,1,2].map(|k|((i>>k)&1) as f64)).collect();
+            let Some((shape,axes))=MeshPiece::classify(mask,&points,[0.;3],[1.;3]) else {continue};
+            totals[shape as usize]+=1;
+            let local=|p:[f64;3]|axes.map(|axis|{
+                let v=p[axis.unsigned_abs() as usize-1];
+                if axis<0 {1.-v} else {v}
+            });
+            for &p in &points {
+                let [x,y,z]=local(p);
+                assert!(match shape {1=>true,3=>y<=z,4=>y<=x && y+z<=1.,_=>false});
+            }
+            if shape!=1 {
+                let mut extra=[0.5;3];
+                extra[axes[1].unsigned_abs() as usize-1]=if axes[1]>0 {0.9} else {0.1};
+                points.push(extra);
+                assert!(MeshPiece::classify(mask,&points,[0.;3],[1.;3]).is_none());
+            }
+        }
+        assert_eq!(totals,[0,1,0,12,24]);
+    }
+
     #[test]
     fn owned_geometry_distinguishes_block_subclasses_and_non_block_enum_shapes() {
         for class in ["Part","Seat","SpawnLocation","SkateboardPlatform","VehicleSeat","TrussPart"] {

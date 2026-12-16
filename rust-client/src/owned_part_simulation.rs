@@ -26,7 +26,8 @@ fn step_in_scene(scene: &Scene, view: &WorldView, id: &str, root: &str,
     frame: &PartFrame, size: [f64;3], dt: f64, gravity: f64, loads: &mut dynamics::Loads,
     path: &mut reactions::Path, trace: bool, start_time:f64) -> Result<PartFrame,&'static str> {
     let (mut low,mut high) = dynamics::motion_bounds(frame.position,frame.linear,dt,gravity,loads);
-    let mut geometry = scene.geometry_in(view,id,root,size,(low,high),&loads.peers)?;
+    let mut piece_shapes=Vec::new();
+    let mut geometry = scene.sweep_geometry(view,id,root,size,(low,high),&loads.peers,&mut piece_shapes)?;
     // Isolated ballistic paths have no collision or drive that can
     // redirect them into water outside the predicted envelope.
     if loads.water.is_some() && geometry.is_empty() && loads.peers.is_empty()
@@ -41,6 +42,10 @@ fn step_in_scene(scene: &Scene, view: &WorldView, id: &str, root: &str,
     for _ in 0..8 {
         path.truncate(start_len);
         scene.contacts(view,id,&geometry,loads);
+        for &(index,shape) in &piece_shapes {
+            if loads.shapes.len()<=index {loads.shapes.resize(index+1,1);}
+            loads.shapes[index]=shape;
+        }
         loads.floor_patches.clear();
         loads.ceiling_patches.clear();
         loads.wall_patches.clear();
@@ -88,7 +93,7 @@ fn step_in_scene(scene: &Scene, view: &WorldView, id: &str, root: &str,
             low[i] = min[i].min(result.position[i]);
             high[i] = max[i].max(result.position[i]);
         }
-        let expanded = scene.geometry_in(view,id,root,size,(low,high),&loads.peers)?;
+        let expanded = scene.sweep_geometry(view,id,root,size,(low,high),&loads.peers,&mut piece_shapes)?;
         if expanded.len()==geometry.len() { return Ok(result); }
         geometry = expanded;
     }
@@ -4284,15 +4289,26 @@ mod scene_cache_tests {
 
     #[test]
     fn owned_mesh_pieces_preserve_the_gap_between_platforms() {
-        // Version 8 explicit vertex tables for a pair of separate boxes.
-        let mut words=vec![3u32,0,0,0,3,0,24,48];
+        check_mesh_platforms(false);
+    }
+
+    #[test]
+    fn owned_mesh_pieces_preserve_a_ramp_beside_a_box() {
+        check_mesh_platforms(true);
+    }
+
+    fn check_mesh_platforms(ramp:bool) {
+        // Version 8 explicit vertex tables for two separate platforms.
+        let count=if ramp {14} else {16};
+        let mut words=vec![3u32,0,0,0,3,0,24,count*3];
         for x in [-3f32,1.] {
             for i in 0..8 {
+                if ramp && x>0. && i&6==2 {continue;}
                 let p=[x+2.*(i&1) as f32,((i>>1)&1) as f32,2.*((i>>2)&1) as f32];
                 words.extend(p.map(f32::to_bits));
             }
         }
-        let mut data=vec![0u32,16,0,8,0,words.len() as u32*4,0,0,0];
+        let mut data=vec![0u32,count,0,8,0,words.len() as u32*4,0,0,0];
         data.extend([-3f32,0.,0.,3.,1.,2.].map(f32::to_bits));
         data.extend(words);
         let mut raw=b"CSGPHS\x08\0\0\0\x02\0".to_vec();
@@ -4314,16 +4330,20 @@ mod scene_cache_tests {
                     "CustomPhysicalProperties":{"$physical_properties":[1,0,0,1,1]}}}
         ]));
         let view=store.view();
-        for z in [-8,0,8] {
+        for (x,z) in [(-2.5,-8),(2.5,-8),(0.,0),(0.,8)] {
             let mut owner=OwnedPartPoses::default();
             owner.observe(&[json!({"kind":"OwnedPartCFrame","instance_id":"1:1","received_sequence":view.sequence(),
                 "created_sequence":view.read_only_node("1:1").unwrap().created_sequence(),"received_owner":9,
-                "cframe":{"$cframe":{"position":[0,2,z],"rotation":[1,0,0,0,1,0,0,0,1]}}})]);
+                "cframe":{"$cframe":{"position":[x,2,z],"rotation":[1,0,0,0,1,0,0,0,1]}}})]);
             owner.advance(&view,&parents,9,true,0.);
-            let step=owner.advance(&view,&parents,9,true,0.2);
+            let step=owner.advance(&view,&parents,9,true,0.18);
             assert_eq!(step.parts.len(),1,"{z} {:?}",owner.simulation.skipped);
             let p=&step.parts[0];
-            let (y,v)=if z==0 {(-0.4,-24.)} else {(1.,0.)};
+            if ramp && z==-8 && x>0. {
+                assert!(p.linear[0]< -0.1 && p.position[1]>0.3,"{p:?}");
+                continue;
+            }
+            let (y,v)=if z==0 || (ramp && z==-8) {(0.056,-21.6)} else {(1.,0.)};
             assert!((p.position[1]-y).abs()<1e-6 && (p.linear[1]-v).abs()<1e-6,"{z} {p:?}");
         }
         let mut sim=Simulation::default();
@@ -4338,6 +4358,7 @@ mod scene_cache_tests {
             sim.observe_scene_actions(&rows);
             let current=store.view();
             sim.refresh_scene(&current,&parents);
+            assert_eq!(current.get_property("floor","CFrame"),view.get_property("floor","CFrame"));
             if fields.get("CollisionFidelity").is_some() {
                 assert_eq!(query(&sim,&current).unwrap().len(),1);
             } else {
