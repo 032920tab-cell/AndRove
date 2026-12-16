@@ -1679,6 +1679,45 @@ mod scene_cache_tests {
     }
 
     #[test]
+    fn owned_moving_pairs_stack_transmits_support_but_falls_freely() {
+        let parents = HashMap::from([("Part".into(),"BasePart".into())]);
+        for grounded in [true,false] {
+            let mut nodes = vec![json!({"id":"ws","class_name":"Workspace","received_creation_complete":true,
+                "properties":{"Gravity":120.}})];
+            if grounded {
+                nodes.push(json!({"id":"floor","class_name":"Part","parent":"ws","received_creation_complete":true,
+                    "properties":{"Anchored":true,"CanCollide":true,"Size":{"$vector3":[40,2,40]},
+                        "CFrame":{"position":[0,-1,0],"rotation_id":2}}}));
+            }
+            let parts = [("1:1",5.),("1:2",3.),("1:3",1.)];
+            for (id,_) in parts {
+                nodes.push(json!({"id":id,"class_name":"Part","parent":"ws","received_creation_complete":true,
+                    "properties":{"Mass":1.,"Shape":1,"Size":{"$vector3":[2,2,2]},"NetworkOwnerV3":9,
+                        "CanCollide":true,"CustomPhysicalProperties":{"$physical_properties":[1,0,0,1,1]}}}));
+            }
+            let store = created(json!(nodes));
+            let view = store.view();
+            let mut owner = OwnedPartPoses::default();
+            for (id,y) in parts {
+                owner.observe(&[json!({"kind":"OwnedPartCFrame","instance_id":id,"received_sequence":3,
+                    "created_sequence":view.read_only_node(id).unwrap().created_sequence(),"received_owner":9,
+                    "cframe":{"$cframe":{"position":[0,y,0],"rotation":[1,0,0,0,1,0,0,0,1]}}})]);
+            }
+            owner.advance(&view,&parents,9,true,0.);
+            for frame in 1..=6 {
+                let t = frame as f64/60.;
+                let step = owner.advance(&view,&parents,9,true,t);
+                assert_eq!(step.parts.len(),3,"{grounded} {:?}",owner.simulation.skipped);
+                let fall = if grounded {0.} else {t};
+                for (p,(_,y)) in step.parts.iter().zip(parts) {
+                    assert!((p.position[1]-y+60.*fall*fall).abs()<1e-6
+                        && (p.linear[1]+120.*fall).abs()<1e-6,"{grounded} {frame} {p:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn owned_moving_pairs_correct_overlap_without_launching() {
         for distance in [1.7,1.98] {
             unequal_pairs(distance,[0.;2],1./60.,|first,second,p,q| {

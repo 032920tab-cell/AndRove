@@ -142,13 +142,48 @@ pub(super) fn prepare(
     output
 }
 
+fn pose(m:&Member) -> PosedPrimitive {
+    PosedPrimitive {
+        position:m.solved.frame.position, rotation:m.solved.frame.rotation,
+        shape:m.solved.loads.primitive.unwrap_or(1), size:m.size,
+    }
+}
+
+// Propagate support from a body whose own scene step already resisted
+// gravity. Never infer support from zero initial velocity alone: a whole
+// stack can be in free fall. Keep lateral motion and rotation in the sweep.
+fn resting_support(members:&[Member], pairs:&[(usize,usize,(f64,f64))],
+    predicted:&[(usize,PartFrame)], supported:&mut [bool]) {
+    for (i,m) in members.iter().enumerate() {
+        let start = &m.solved.frame;
+        let end = &predicted[i].1;
+        supported[i] = start.linear[1].abs()<1e-9 && end.linear[1].abs()<1e-9
+            && (end.position[1]-start.position[1]).abs()<1e-10;
+    }
+    if !supported.contains(&true) { return; }
+    loop {
+        let mut changed = false;
+        for &(i,j,_) in pairs {
+            if supported[i]==supported[j] { continue; }
+            let (top,base) = if supported[i] {(j,i)} else {(i,j)};
+            let (a,b) = (&members[top],&members[base]);
+            let start = &a.solved.frame;
+            if a.gravity<=0. || start.linear[1].abs()>1e-9 || predicted[top].1.linear[1]>=0.
+                || start.position[1]<=b.solved.frame.position[1]
+                || start.angular!=[0.;3] || b.solved.frame.angular!=[0.;3] { continue; }
+            let Some((n,_)) = crate::rust_host::frame_phases::local_physics::owned_overlap(&pose(a),&pose(b))
+                else { continue };
+            if n[1]<1.-1e-9 { continue; }
+            supported[top] = true;
+            changed = true;
+        }
+        if !changed { break; }
+    }
+}
+
 // Correct position independently of velocity. Freeze the initial penetration
 // targets so iterating shared contacts doesn't multiply the recovery rate.
 fn separate(members:&mut [Member], pairs:&[(usize,usize,(f64,f64))], dt:f64) {
-    let pose = |m:&Member| PosedPrimitive {
-        position:m.solved.frame.position, rotation:m.solved.frame.rotation,
-        shape:m.solved.loads.primitive.unwrap_or(1), size:m.size,
-    };
     let mut rows = Vec::new();
     for &(i,j,_) in pairs {
         let (a,b) = (pose(&members[i]),pose(&members[j]));
@@ -215,6 +250,7 @@ fn solve(
     separate(members,&pairs,dt);
     let mut predicted = Vec::with_capacity(members.len());
     let mut hits = Vec::new();
+    let mut supported = vec![false;members.len()];
     while dt > 1e-12 {
         let h = dt.min(1. / 240.);
         old.fill([0.; 3]);
@@ -318,6 +354,18 @@ fn solve(
                 predicted.push((path.len(),step_in_scene(scene,view,&m.id,&m.root,frame,m.size,
                     remaining,m.gravity,loads,path,!loads.peers.is_empty() || !scene.listeners.is_empty())?));
             }
+            resting_support(members,&pairs,&predicted,&mut supported);
+            // Reintegrate with the weight balanced by the support force,
+            // preserving lateral contacts, drives and the actual traced path.
+            for (i,m) in members.iter_mut().enumerate() {
+                supported[i] &= predicted[i].1.linear[1] < -1e-9;
+                if !supported[i] { continue; }
+                *failed = i;
+                let (checkpoint,end) = &mut predicted[i];
+                let Solved { frame,path,loads } = &mut m.solved;
+                path.truncate(*checkpoint);
+                *end = step_in_scene(scene,view,&m.id,&m.root,frame,m.size,remaining,0.,loads,path,true)?;
+            }
             let sweep = |i:usize| {
                 let m = &members[i];
                 (&m.solved.path[predicted[i].0..],m.size,m.solved.loads.primitive.unwrap_or(1))
@@ -340,8 +388,9 @@ fn solve(
                 } else {
                     path.truncate(checkpoint);
                     if elapsed>1e-12 {
+                        let gravity = if supported[index] { 0. } else { m.gravity };
                         *frame = step_in_scene(scene,view,&m.id,&m.root,frame,m.size,elapsed,
-                            m.gravity,loads,path,!scene.listeners.is_empty())?;
+                            gravity,loads,path,!scene.listeners.is_empty())?;
                     }
                 }
             }
