@@ -196,22 +196,56 @@ pub(crate) fn received(grid:&crate::save_game::terrain::Liquid, shape:u8, center
     let body=box_cut::Bounds {shape,center,axes,half};
     let ext:[f64;3]=std::array::from_fn(|i| (0..3).map(|k|axes[k][i].abs()*half[k]).sum());
     let Some((lo,hi))=aabb_cell_bounds(sub3(center,ext),add3(center,ext)) else { return Immersion::default() };
-    let count=(0..3).fold(1i64,|n,i|n.saturating_mul(i64::from(hi[i])-i64::from(lo[i])+1));
-    if count>512 { return Immersion::default(); }
     let mut ball=sphere::Cut::default();
     let mut drum=CylinderCut::default();
     let mut poly=box_cut::Cut::default();
-    for y in lo[1]..=hi[1] { for z in lo[2]..=hi[2] { for x in lo[0]..=hi[0] {
-        let Some([base,top])=grid.cell([x,y,z]) else {continue};
-        let [x,y,z]=[x,y,z].map(|v|f64::from(v)*CELL_SIZE);
-        let a=[x,y+f64::from(base)*CELL_SIZE/255.,z];
-        let b=[x+CELL_SIZE,y+f64::from(top)*CELL_SIZE/255.,z+CELL_SIZE];
+    let mut add=|a,b| {
         match shape {
             0=>ball.add(center,half[0],a,b,1.),
             2=>tilted::add(&mut drum,body,a,b,1.),
             _=>poly.add(body,a,b,1.),
         }
-    }}}
+    };
+    let exact=grid.visit(lo,hi,|start,end,[base,top]| {
+        let mut a=start.map(|v|f64::from(v)*CELL_SIZE);
+        let mut b=end.map(|v|(f64::from(v)+1.)*CELL_SIZE);
+        a[1]+=f64::from(base)*CELL_SIZE/255.;
+        b[1]-=f64::from(255-top)*CELL_SIZE/255.;
+        add(a,b);
+    });
+    if !exact {
+        // Replace, never append to, the incomplete integral. Keep exact
+        // vertical slab boundaries for thin platforms spanning many cells.
+        ball=Default::default();
+        drum=Default::default();
+        poly=Default::default();
+        let min=sub3(center,ext);
+        let max=add3(center,ext);
+        let span=scale3(ext,2./N as f64);
+        let layers=i64::from(hi[1])-i64::from(lo[1])+1;
+        for ix in 0..N { for iz in 0..N { for iy in 0..N.min(layers as usize) {
+            let mut a=add3(min,[ix as f64*span[0],iy as f64*span[1],iz as f64*span[2]]);
+            let mut b=add3(a,span);
+            if layers<=N as i64 {
+                a[1]=((f64::from(lo[1])+iy as f64)*CELL_SIZE).max(min[1]);
+                b[1]=((f64::from(lo[1])+iy as f64+1.)*CELL_SIZE).min(max[1]);
+            }
+            let mid=scale3(add3(a,b),0.5);
+            let cell=mid.map(|v|(v/CELL_SIZE).floor() as i32);
+            let Some([base,top])=grid.cell(cell) else {continue};
+            let level=|v:u8| (f64::from(cell[1])+f64::from(v)/255.)*CELL_SIZE;
+            if layers<=N as i64 {
+                a[1]=a[1].max(level(base));
+                b[1]=b[1].min(level(top));
+                if a[1]>=b[1] {continue;}
+            } else if mid[1]<level(base) || mid[1]>=level(top) {continue;}
+            match shape {
+                0=>ball.add(center,half[0],a,b,1.),
+                2=>tilted::add(&mut drum,body,a,b,1.),
+                _=>poly.add(body,a,b,1.),
+            }
+        }}}
+    }
     match shape {
         0=>ball.finish(center,half[0]),
         2=>drum.finish(center),

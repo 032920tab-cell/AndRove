@@ -621,6 +621,68 @@ pub(crate) struct Liquid {
 enum Layer { Uniform([u8;2]), Cells(Box<[[u8;2];512]>) }
 impl Liquid {
     pub(crate) fn empty(&self)->bool { self.tiles.is_empty() }
+    // Visit only occupied tiles. A full tile is one solid block of
+    // water; partial occupancy repeats vertically with a gap per layer.
+    // Return false if the caller should retry at bounded resolution.
+    pub(crate) fn visit(&self,lo:[i32;3],hi:[i32;3],
+        mut add:impl FnMut([i32;3],[i32;3],[u8;2])) -> bool {
+        let first=lo.map(|x|x.div_euclid(8));
+        let last=hi.map(|x|x.div_euclid(8));
+        let mut budget=512usize;
+        let mut tile=|key:[i32;3], layer:&Layer| {
+            let start:[i32;3]=std::array::from_fn(|i|lo[i].max(key[i]*8));
+            let end:[i32;3]=std::array::from_fn(|i|hi[i].min(key[i]*8+7));
+            if let Layer::Uniform([0,255])=layer {
+                if budget==0 {return false;}
+                budget-=1;
+                add(start,end,[0,255]);
+            } else {
+                for y in start[1]..=end[1] {
+                    match layer {
+                        Layer::Uniform(pair)=>{
+                            if budget==0 {return false;}
+                            budget-=1;
+                            add([start[0],y,start[2]],[end[0],y,end[2]],*pair);
+                        }
+                        Layer::Cells(cells)=>{
+                            // Merge equal adjacent slabs across a row. A
+                            // small edit must not force 511 separate cuts.
+                            for z in start[2]..=end[2] {
+                                let mut x=start[0];
+                                while x<=end[0] {
+                                    let p=[x,y,z];
+                                    let i=Self::key(p).1;
+                                    let pair=cells[i];
+                                    while x<end[0] && cells[i+(x-p[0]) as usize+1]==pair {x+=1;}
+                                    if pair[1]>pair[0] {
+                                        if budget==0 {return false;}
+                                        budget-=1;
+                                        add(p,[x,y,z],pair);
+                                    }
+                                    x+=1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            true
+        };
+        let count=(0..3).fold(1i64,|n,i|n.saturating_mul(i64::from(last[i]-first[i])+1));
+        if count>4096 {
+            for (&key,layer) in &self.tiles {
+                if (0..3).all(|i|key[i]>=first[i] && key[i]<=last[i]) && !tile(key,layer) {return false;}
+            }
+        } else {
+            for y in first[1]..=last[1] { for z in first[2]..=last[2] { for x in first[0]..=last[0] {
+                let key=[x,y,z];
+                if let Some(layer)=self.tiles.get(&key) {
+                    if !tile(key,layer) {return false;}
+                }
+            }}}
+        }
+        true
+    }
     fn key(p:[i32;3])->([i32;3],usize) {
         let [x,y,z]=p.map(|v|v.rem_euclid(8) as usize);
         (p.map(|v|v.div_euclid(8)),x+8*z+64*y)
@@ -726,6 +788,40 @@ mod tests {
         out.extend((raw.len() as u32).to_le_bytes());
         out.extend(frame);
         out
+    }
+
+    #[test]
+    fn large_received_water_shapes_keep_displacement_and_shoreline_moments() {
+        use crate::rust_host::geometry::terrain_voxels::water::received;
+        let rot=rove_client_core::physics::IDENTITY_ROTATION;
+        let mut lake=Liquid::default();
+        let mut raw=vec![5,255,0,0,0];
+        for _ in 0..128 {raw.extend([129,255]);}
+        raw.push(0);
+        lake.receive(&packet(&raw));
+        for shape in 0..=4 {
+            let wet=received(&lake,shape,[-64.,64.,64.],&rot,[96.;3]);
+            assert!((wet.fraction-1.).abs()<1e-6,"{shape} {wet:?}");
+        }
+        let wet=received(&lake,1,[0.,128.,64.],&rot,[128.,2.,128.]);
+        assert!((wet.fraction-0.25).abs()<1e-8 && (wet.gradient-0.25).abs()<1e-8,"{wet:?}");
+        for (v,want) in wet.center.into_iter().zip([-32.,127.5,64.]) {
+            assert!((v-want).abs()<1e-7,"{wet:?}");
+        }
+        // Stream out a small corner of an otherwise uniform lake.
+        lake.receive(&packet(&[1,255,0,0,1,0]));
+        let wet=received(&lake,1,[-64.,64.,64.],&rot,[128.;3]);
+        assert!((wet.fraction-(1.-1./4096.)).abs()<1e-8,"{wet:?}");
+        // More than 512 separate slabs: the bounded sampler should
+        // still see the correct waterline and not count any slab twice.
+        let mut raw=vec![6,255,0,0,0];
+        for _ in 0..1024 {raw.extend([193,128,255]);}
+        raw.push(0);
+        lake.receive(&packet(&raw));
+        raw[1]=0;
+        lake.receive(&packet(&raw));
+        let wet=received(&lake,1,[0.,16.,128.],&rot,[512.,32.,256.]);
+        assert!((wet.fraction-128./255.).abs()<1e-7,"{wet:?}");
     }
 
     #[test]
