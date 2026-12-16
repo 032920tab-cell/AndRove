@@ -186,6 +186,27 @@ impl Collider {
     /// `half` must come from a collider `new` made).
     pub(crate) fn from_half(kind: ShapeKind, center: Vec3, rotation: [f64; 9], half: Vec3, climbable: bool) -> Self {
         // Bound the physical shape, not the enclosing rotated Size box.
+        if matches!(kind, ShapeKind::Wedge | ShapeKind::CornerWedge) {
+            // Project the rectangular base and the upper edge (wedge)
+            // or single upper vertex (corner wedge) onto each world axis.
+            // Their union need not be symmetric about the part's pivot.
+            let mut minimum = center;
+            let mut maximum = center;
+            for i in 0..3 {
+                let x = rotation[3 * i] * half[0];
+                let y = rotation[3 * i + 1] * half[1];
+                let z = rotation[3 * i + 2] * half[2];
+                let base = x.abs() + z.abs();
+                let (top_min, top_max) = if kind == ShapeKind::Wedge {
+                    (y + z - x.abs(), y + z + x.abs())
+                } else {
+                    (x + y - z, x + y - z)
+                };
+                minimum[i] += (-y - base).min(top_min);
+                maximum[i] += (-y + base).max(top_max);
+            }
+            return Self { kind, center, rotation, half, minimum, maximum, climbable };
+        }
         // A cylinder projects to its axial segment plus the projected disk.
         let extent: Vec3 = match kind {
             ShapeKind::Ball => [half[0].min(half[1]).min(half[2]); 3],
@@ -1392,6 +1413,47 @@ mod tests {
         let inside = world.raycast([10., 0., 10.], dir, 1500., &mut scratch).unwrap();
         assert_eq!(inside.collider, 65);
         assert!(scratch.capacity() <= 256, "scratch capacity {}", scratch.capacity());
+    }
+
+    #[test]
+    fn tilted_wedge_bounds_match_transformed_vertices_and_keep_the_pivot() {
+        let rotation = [0.8, -0.48, 0.36, 0.6, 0.64, -0.48, 0., 0.6, 0.8];
+        let center = [-16., 7., 32.];
+        for kind in [ShapeKind::Wedge, ShapeKind::CornerWedge] {
+            let c = Collider::new(kind, center, rotation, [8., 24., 18.], false).unwrap();
+            assert_eq!(c.center, center);
+            let mut min = [f64::INFINITY; 3];
+            let mut max = [f64::NEG_INFINITY; 3];
+            for x in [-4., 4.] {
+                for y in [-12., 12.] {
+                    for z in [-9., 9.] {
+                        if y > 0. && match kind {
+                            ShapeKind::Wedge => z < 0.,
+                            _ => x < 0. || z > 0.,
+                        } { continue; }
+                        let delta = c.dir_to_world([x, y, z]);
+                        for i in 0..3 {
+                            min[i] = min[i].min(center[i] + delta[i]);
+                            max[i] = max[i].max(center[i] + delta[i]);
+                        }
+                    }
+                }
+            }
+            for i in 0..3 {
+                assert!((c.minimum[i] - min[i]).abs() < 1e-12);
+                assert!((c.maximum[i] - max[i]).abs() < 1e-12);
+            }
+            let world = CollisionWorld::new(vec![c]);
+            let mut scratch = Vec::new();
+            for x in -18..=18 {
+                for z in -18..=18 {
+                    let origin = [center[0] + x as f64, 40., center[2] + z as f64];
+                    let dir = [0., -1., 0.];
+                    assert_eq!(world.raycast(origin, dir, 80., &mut scratch),
+                        world.nearest(origin, dir, 80., 0..1, None));
+                }
+            }
+        }
     }
 
     #[test]
