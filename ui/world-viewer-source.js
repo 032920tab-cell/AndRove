@@ -10,6 +10,7 @@ export {GuiEffects} from './gui-effects.ts';
 export {TouchScroll} from './touch-scroll.ts';
 export {GuiHover} from './gui-hover.ts';
 import {clothingFaces} from './world-clothing.js';
+import {compositeScreenCapture} from './screen-capture.js';
 import {finite,clamp,vector,enumValue,materialName,partOpacity,partShape,primitiveGeometries,materialTexture,makeMaterial,decalMaterial,transformOf,PoseTrack} from './world-appearance.js';
 
 const OWN_POSE_BLEND_MS=100;
@@ -26,7 +27,7 @@ export function mount(container,{forceSoftware=false,onBackendChange=()=>{},onPr
     const geometry=primitiveGeometries();geometry.decal=new T.PlaneGeometry(1,1);
     const batches=new Map(),tracks=new Map(),textures=new Map(),matrix=new T.Matrix4(),color=new T.Color(),offset=new T.Vector3(),size=new T.Vector3(),rotation=new T.Quaternion();
     let destroyed=false,mode='follow',lastFocus=null,focusTrack=null,ready=false,lastFrame=null,dirty=false,lightingKey='',sky=null,pmrem=null,environment=null;
-    let last=performance.now(),frames=0,fps=0,clock=14,shadowEnabled=true,meshBounds=0,skinnedMeshes=0;
+    let last=performance.now(),frames=0,fps=0,clock=14,shadowEnabled=true,meshBounds=0,skinnedMeshes=0,renderStats=null;
     // Request a draw only for new data, input, layout, or unfinished motion.
     // The software path keeps its 24 fps limit even under continuous input.
     let pending=null,previous=-Infinity,needsPoses=false;
@@ -38,7 +39,7 @@ export function mount(container,{forceSoftware=false,onBackendChange=()=>{},onPr
     const editable=new EditableAssets(changed);
     const effects=new WorldEffects(scene);
     const lamps=new LocalLights(scene);
-    const stats=()=>({...assets.stats,meshBounds,skinnedMeshes});
+    const stats=()=>({...assets.stats,meshBounds,skinnedMeshes,render:renderStats});
     function setupRenderer(){
         renderer.setPixelRatio(Math.min(devicePixelRatio,2));renderer.outputColorSpace=T.SRGBColorSpace;
         if(renderer.roveBackend==='webgl'){renderer.shadowMap.enabled=shadowEnabled;renderer.shadowMap.type=T.PCFShadowMap;renderer.toneMapping=T.ACESFilmicToneMapping;renderer.toneMappingExposure=1;pmrem=new T.PMREMGenerator(renderer);}
@@ -222,14 +223,15 @@ export function mount(container,{forceSoftware=false,onBackendChange=()=>{},onPr
         sun.target.position.copy(center);
         sun.position.copy(center).addScaledVector(scene.userData.sunDirection,140);
         effects.update(camera);
-        try{renderer.render(scene,camera);}catch(error){if(renderer.roveBackend==='webgl')return useSoftware();throw error;}
+        const renderStarted=performance.now();
+        try{renderer.render(scene,camera);const info=renderer.info?.render;renderStats={backend:renderer.roveBackend,cpuFrameMs:performance.now()-renderStarted,...(info?{drawCalls:info.calls,triangles:info.triangles}:{})};}catch(error){if(renderer.roveBackend==='webgl')return useSoftware();throw error;}
         onPresent?.(renderer.domElement);
         frames++;if(now-last>1000){fps=Math.round(frames*1000/(now-last));frames=0;last=now;}
     }
     const gpuCanvas=renderer.roveBackend==='webgl'?renderer.domElement:null,lost=event=>{event.preventDefault();useSoftware();};gpuCanvas?.addEventListener('webglcontextlost',lost);
     controls.addEventListener('change',request);
     document.addEventListener('visibilitychange',request);
-    return {frame,setMode(value){mode=value;controls.enabled=mode!=='script';lastFocus=null;ready=false;changed();},direction(x,z){const forward=new T.Vector3();camera.getWorldDirection(forward);forward.y=0;forward.normalize();const right=new T.Vector3().crossVectors(forward,camera.up).normalize(),v=right.multiplyScalar(x).addScaledVector(forward,-z);if(v.length()>1)v.normalize();return [v.x,0,v.z];},
+    return {frame,async capture(guiRoot,fontCss=''){if(pending!==null)cancelAnimationFrame(pending);pending=null;previous=-Infinity;draw(performance.now());const url=await compositeScreenCapture({worldCanvas:renderer.domElement,guiRoot,fontCss}),prefix='data:image/png;base64,';if(!url.startsWith(prefix)||url.length===prefix.length)throw new Error('The renderer did not produce a PNG');return url.slice(prefix.length);},setMode(value){mode=value;controls.enabled=mode!=='script';lastFocus=null;ready=false;changed();},direction(x,z){const forward=new T.Vector3();camera.getWorldDirection(forward);forward.y=0;forward.normalize();const right=new T.Vector3().crossVectors(forward,camera.up).normalize(),v=right.multiplyScalar(x).addScaledVector(forward,-z);if(v.length()>1)v.normalize();return [v.x,0,v.z];},
         get fps(){return fps;},get backend(){return renderer.roveBackend;},get reducedDetail(){return renderer.truncated===true;},get stats(){return stats();},
         dispose(){
             if(destroyed)return;

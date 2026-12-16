@@ -3,6 +3,7 @@ import { memo } from "react";
 import { AreaChart, Sparkline } from "../components/Charts";
 import { Avatar, StatusPill } from "../components/Controls";
 import { Icon } from "../components/Icon";
+import { JoinPill, joinState, useJoining } from "../components/JoinPill";
 import { Odometer } from "../components/Odometer";
 import { ParticleR } from "../components/ParticleR";
 import { duration, mb, shortJob, tagColor } from "../lib/format";
@@ -10,6 +11,7 @@ import { ramSeries, Ticking } from "../lib/hooks";
 import { accountLabel, live, useStore } from "../lib/store";
 import type { Instance } from "../lib/types";
 import { fullscreenStage, useTour } from "../tour/state";
+import { CardButtons, CardPanels } from "../plugins/CardSlot";
 
 export function Home() {
   const instances = useStore((s) => s.instances);
@@ -136,6 +138,8 @@ const ClientCard = memo(function ClientCard({ inst, account }: { inst: Instance;
   const name = inst.sandbox ? "Local sandbox" : inst.display_name ?? inst.label;
   const ended = !!inst.ended_at;
   const since = inst.connected_at ?? inst.started_at;
+  const joining = useJoining(inst);
+  const join = joinState(inst);
   return (
     <motion.article layout className={`card client ${ended ? "ended" : ""}`} initial={{ opacity: 0, y: 14 }} animate={{ opacity: 1, y: 0 }}
       exit={{ opacity: 0, scale: 0.97 }} transition={{ type: "spring", stiffness: 380, damping: 34 }}>
@@ -154,12 +158,19 @@ const ClientCard = memo(function ClientCard({ inst, account }: { inst: Instance;
         <span className="ellipsis">{inst.game_name ?? (inst.place_id ? `Place ${inst.place_id}` : inst.private ? "Private server" : "—")}</span>
         {inst.place_id && <span className="mono faint" style={{ fontSize: 11 }}>{inst.place_id}</span>}
       </div>
-      <div className="client-metrics">
+      {joining && !ended && (
+        <div className="client-join">
+          <JoinPill state={join} size="md" />
+          <span className="client-join-sub mono">{joinNote(inst, join)}</span>
+        </div>
+      )}
+      <div className="client-metrics" hidden={joining && !ended}>
         <div className="metric"><span className="label">memory</span><span className="metric-v"><b className="num">{ended ? "—" : mb(inst.rss)}</b>{!ended && <small>MB</small>}</span></div>
         <div className="metric"><span className="label">ping</span><span className="metric-v"><b className="num">{inst.rtt_ms != null && !ended ? Math.round(inst.rtt_ms) : "—"}</b>{inst.rtt_ms != null && !ended && <small>ms</small>}</span></div>
         <div className="metric"><span className="label">{ended ? "ran" : "uptime"}</span><span className="metric-v"><b className="num">{ended ? duration(inst.ended_at! - since) : <Ticking render={(now) => duration(now - since)} />}</b></span></div>
         <div className="spark"><Sparkline values={inst.ram.slice(-60)} width={112} height={34} color={tagColor(inst.id)} /></div>
       </div>
+      {!joining && <CardPanels inst={inst} />}
       {ended && inst.end_reason && <div className={`client-reason ${inst.failed ? "bad" : ""}`}>{inst.end_reason}</div>}
       {inst.rejoin_at && <div className="client-reason">Rejoining in <Ticking render={(now) => String(Math.max(0, Math.ceil((inst.rejoin_at! - now) / 1000)))} /> s</div>}
       <div className="client-actions">
@@ -169,6 +180,7 @@ const ClientCard = memo(function ClientCard({ inst, account }: { inst: Instance;
         <button className="btn sm ghost" onClick={() => { useStore.getState().setConsoleFilter(inst.id); go("execute"); }}>
           <Icon name="terminal" size={14} /> output
         </button>
+        <CardButtons inst={inst} />
         <span className="grow" />
         {!ended ? (
           <button className="btn sm ghost danger" onClick={() => stop([inst.id])}><Icon name="logout" size={14} /> leave</button>
@@ -179,6 +191,18 @@ const ClientCard = memo(function ClientCard({ inst, account }: { inst: Instance;
     </motion.article>
   );
 }, (a, b) => a.account === b.account && sameCard(a.inst, b.inst));
+
+function joinNote(inst: Instance, j: ReturnType<typeof joinState>): string {
+  switch (j.stage) {
+    case "thinking": return inst.rejoin_at ? `trying again in ${Math.max(0, Math.ceil((inst.rejoin_at - Date.now()) / 1000))} s` : "checking the Roblox session";
+    case "locating": return inst.place_id ? `asking Roblox for a server · place ${inst.place_id}` : "asking Roblox for a server";
+    case "connecting": return "QUIC handshake · login packets";
+    case "replicating": return `the world streaming in · ${mb(inst.rss)} MB so far`;
+    case "scripts": return "official Luau VM";
+    case "joined": return inst.job_id ? `in game · server ${shortJob(inst.job_id)}` : "in game";
+    default: return "";
+  }
+}
 
 function HomeEmpty() {
   const go = useStore((s) => s.go);

@@ -1,16 +1,20 @@
 import { motion } from "motion/react";
-import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
-import { cachedSource, dropModel, Editor } from "../components/Editor";
-import { Check, Segmented, StatusDot } from "../components/Controls";
+import { useEffect, useState } from "react";
+import { cachedSource, dropModel, Editor, snapshot } from "../components/Editor";
+import { Check, StatusDot } from "../components/Controls";
+import { LogConsole } from "../components/LogConsole";
 import { Icon } from "../components/Icon";
 import { Window } from "../components/Window";
-import { clock, mb, tagColor } from "../lib/format";
+import { mb, tagColor } from "../lib/format";
+import { COMPACT, useMedia } from "../lib/hooks";
 import { call, errorText, inApp, inWeb } from "../lib/ipc";
 import { live, useStore } from "../lib/store";
-import type { LogLine, ScriptMeta } from "../lib/types";
+import type { ScriptMeta } from "../lib/types";
 import { modKey } from "../lib/platform";
 
-type Level = "all" | "output" | "errors";
+/** Phones and tablets show one pane at a time. */
+type Pane = "editor" | "output" | "clients" | "scripts";
+const PANE_OF: Record<string, Pane> = { ".w-editor": "editor", ".w-console": "output", ".w-targets": "clients", ".w-scripts": "scripts" };
 
 function loadTabs(): { open: string[]; active: string | null } {
   try {
@@ -18,6 +22,58 @@ function loadTabs(): { open: string[]; active: string | null } {
   } catch {
     return { open: [], active: null };
   }
+}
+
+function Targets() {
+  const instances = useStore((s) => s.instances);
+  const targets = useStore((s) => s.targets);
+  const setTargets = useStore((s) => s.setTargets);
+  const toggleTarget = useStore((s) => s.toggleTarget);
+  const go = useStore((s) => s.go);
+  const running = instances.filter(live);
+  const chosen = targets.filter((id) => running.some((i) => i.id === id));
+  const totalRam = running.filter((i) => chosen.includes(i.id)).reduce((n, i) => n + i.rss, 0);
+  return (
+    <Window className="w-targets" title={<><b>clients</b> · {chosen.length}/{running.length}</>}
+      actions={running.length > 0 && (
+        <button className="link-btn" onClick={() => setTargets(chosen.length === running.length ? [] : running.map((i) => i.id))}>
+          {chosen.length === running.length ? "none" : "all"}
+        </button>
+      )}>
+      <div className="targets">
+        {running.length === 0 ? (
+          <div className="targets-empty">
+            <p>No clients are running.</p>
+            <button className="btn sm" onClick={() => go("play")}><Icon name="play" size={12} /> launch</button>
+          </div>
+        ) : (
+          running.map((i) => {
+            const on = chosen.includes(i.id);
+            return (
+              <button key={i.id} className={`target ${on ? "on" : ""}`} onClick={() => toggleTarget(i.id)}>
+                <Check on={on} />
+                <span className="target-color" style={{ background: tagColor(i.id) }} />
+                <span className="grow" style={{ minWidth: 0, textAlign: "left" }}>
+                  <span className="target-name ellipsis">{i.sandbox ? i.label : i.display_name ?? i.label}</span>
+                  <span className="target-meta ellipsis">{i.luau_ready ? i.game_name ?? "" : i.status}{i.pending ? ` · ${i.pending} queued` : ""}</span>
+                </span>
+                <span className="col" style={{ alignItems: "flex-end", gap: 3 }}>
+                  <span className="mono" style={{ fontSize: 11.5 }}>{mb(i.rss)}<span className="faint"> MB</span></span>
+                  <StatusDot status={i.status} />
+                </span>
+              </button>
+            );
+          })
+        )}
+      </div>
+      {running.length > 0 && (
+        <div className="targets-foot mono">
+          <span>{chosen.length} selected</span>
+          <span>{mb(totalRam)} MB</span>
+        </div>
+      )}
+    </Window>
+  );
 }
 
 export function Execute() {
@@ -34,8 +90,19 @@ export function Execute() {
   const [renaming, setRenaming] = useState<string | null>(null);
   const [filter, setFilter] = useState("");
   const [flash, setFlash] = useState(0);
-  const liveIds = useMemo(() => (liveKey ? liveKey.split(",").map(Number) : []), [liveKey]);
-  const chosen = targets.filter((id) => liveIds.includes(id));
+  const [pane, setPane] = useState<Pane>("editor");
+  const compact = useMedia(COMPACT);
+  const running = liveKey ? liveKey.split(",").map(Number) : [];
+  // The tour points at a pane: show it.
+  useEffect(() => {
+    const reveal = (e: Event) => {
+      const want = PANE_OF[(e as CustomEvent<string>).detail];
+      if (want) setPane(want);
+    };
+    window.addEventListener("rove:reveal", reveal);
+    return () => window.removeEventListener("rove:reveal", reveal);
+  }, []);
+  const chosen = targets.filter((id) => running.includes(id));
 
   useEffect(() => {
     localStorage.setItem("rove:tabs", JSON.stringify(tabs));
@@ -51,7 +118,10 @@ export function Execute() {
     });
   }, [scripts]);
 
-  const openScript = (id: string) => setTabs((t) => ({ open: t.open.includes(id) ? t.open : [...t.open, id], active: id }));
+  const openScript = (id: string) => {
+    setTabs((t) => ({ open: t.open.includes(id) ? t.open : [...t.open, id], active: id }));
+    setPane("editor");
+  };
   const closeTab = (id: string) =>
     setTabs((t) => {
       const index = t.open.indexOf(id);
@@ -111,11 +181,15 @@ export function Execute() {
     if (!source.trim()) return;
     setFlash((f) => f + 1);
     void execute(source, chosen);
+    // One pane at a time: show what the script printed.
+    if (compact && chosen.length) setPane("output");
   };
   const runActive = () => {
     if (!tabs.active) return;
     const source = cachedSource(tabs.active);
-    if (source != null) run(source);
+    if (source == null) return;
+    snapshot(tabs.active, "run");
+    run(source);
   };
   useEffect(() => {
     const key = (e: KeyboardEvent) => {
@@ -134,10 +208,10 @@ export function Execute() {
       <div className="exec-head">
         <div>
           <h1 className="page-title">execute<span className="accent">.</span></h1>
-          <div className="page-sub">Write Luau once and run it in any of your clients. <span className="mono faint">⌘↵ run · ⌘S save · ⌘N new</span></div>
+          <div className="page-sub">Write Luau once and run it in any of your clients. <span className="mono faint">⌘↵ run · ⌘⇧↵ run selection · ⌘S save · ⌘N new</span></div>
         </div>
         <div className="row">
-          <button className="btn" onClick={openFile}><Icon name="upload" size={15} /> open file</button>
+          <button className="btn exec-open" onClick={openFile} aria-label="Open a file"><Icon name="upload" size={15} /> <span>open file</span></button>
           <motion.button key={flash} className="btn primary run-btn" disabled={!chosen.length} onClick={runActive}
             animate={flash ? { scale: [1, 0.96, 1] } : undefined} transition={{ duration: 0.25 }}>
             <Icon name="play" size={13} /> execute on {chosen.length || "—"} <span className="k">⌘↵</span>
@@ -145,7 +219,17 @@ export function Execute() {
         </div>
       </div>
 
-      <div className="exec">
+      <div className="exec-panes seg" role="tablist" aria-label="Panes">
+        {(["editor", "output", "clients", "scripts"] as Pane[]).map((p) => (
+          <button key={p} role="tab" aria-selected={pane === p} onClick={() => setPane(p)}>
+            {pane === p && <motion.span layoutId="exec-pane" className="seg-pill" transition={{ type: "spring", stiffness: 520, damping: 40 }} />}
+            {p}
+            {p === "clients" && <span className="exec-pane-n mono">{chosen.length}/{running.length}</span>}
+          </button>
+        ))}
+      </div>
+
+      <div className="exec" data-pane={pane}>
         <Window className="w-scripts" title={<><b>scripts</b> · {scripts.length}</>}
           actions={<button className="iconbtn" title="New script (⌘N)" onClick={() => newScript()}><Icon name="plus" size={15} /></button>}>
           <div className="scripts">
@@ -200,175 +284,18 @@ export function Execute() {
                 );
               })}
             </div>
-          }
-          actions={<CursorReadout />}>
+          }>
           <Editor scriptId={active?.id ?? null} onRun={(src) => run(src)}
             onDirty={(id) => setDirty((d) => (d.includes(id) ? d : [...d, id]))}
             onSaved={(id) => setDirty((d) => d.filter((x) => x !== id))}
-            onCursor={setCursor} />
+            tabs={tabs.open.flatMap((id) => scripts.filter((s) => s.id === id).map((s) => ({ id, name: s.name })))}
+            onOpen={(id) => setTabs((t) => ({ ...t, active: id }))} />
         </Window>
 
         <Targets />
 
-        <Console />
+        <LogConsole />
       </div>
     </div>
   );
 }
-
-// The editor's line and column: typing updates only this, not the whole page.
-let cursorPos = "Ln 1, Col 1";
-const cursorSubs = new Set<() => void>();
-function setCursor(line: number, col: number) {
-  cursorPos = `Ln ${line}, Col ${col}`;
-  cursorSubs.forEach((f) => f());
-}
-function CursorReadout() {
-  const text = useSyncExternalStore((f) => {
-    cursorSubs.add(f);
-    return () => void cursorSubs.delete(f);
-  }, () => cursorPos);
-  return <span className="mono faint" style={{ fontSize: 11.5, paddingRight: 8 }}>{text} · Luau</span>;
-}
-
-function Targets() {
-  const instances = useStore((s) => s.instances);
-  const targets = useStore((s) => s.targets);
-  const setTargets = useStore((s) => s.setTargets);
-  const toggleTarget = useStore((s) => s.toggleTarget);
-  const go = useStore((s) => s.go);
-  const running = instances.filter(live);
-  const chosen = targets.filter((id) => running.some((i) => i.id === id));
-  const totalRam = running.filter((i) => chosen.includes(i.id)).reduce((n, i) => n + i.rss, 0);
-  return (
-    <Window className="w-targets" title={<><b>clients</b> · {chosen.length}/{running.length}</>}
-      actions={running.length > 0 && (
-        <button className="link-btn" onClick={() => setTargets(chosen.length === running.length ? [] : running.map((i) => i.id))}>
-          {chosen.length === running.length ? "none" : "all"}
-        </button>
-      )}>
-      <div className="targets">
-        {running.length === 0 ? (
-          <div className="targets-empty">
-            <p>No clients are running.</p>
-            <button className="btn sm" onClick={() => go("play")}><Icon name="play" size={12} /> launch</button>
-          </div>
-        ) : (
-          running.map((i) => {
-            const on = chosen.includes(i.id);
-            return (
-              <button key={i.id} className={`target ${on ? "on" : ""}`} onClick={() => toggleTarget(i.id)}>
-                <Check on={on} />
-                <span className="target-color" style={{ background: tagColor(i.id) }} />
-                <span className="grow" style={{ minWidth: 0, textAlign: "left" }}>
-                  <span className="target-name ellipsis">{i.sandbox ? i.label : i.display_name ?? i.label}</span>
-                  <span className="target-meta ellipsis">{i.luau_ready ? i.game_name ?? "" : i.status}{i.pending ? ` · ${i.pending} queued` : ""}</span>
-                </span>
-                <span className="col" style={{ alignItems: "flex-end", gap: 3 }}>
-                  <span className="mono" style={{ fontSize: 11.5 }}>{mb(i.rss)}<span className="faint"> MB</span></span>
-                  <StatusDot status={i.status} />
-                </span>
-              </button>
-            );
-          })
-        )}
-      </div>
-      {running.length > 0 && (
-        <div className="targets-foot mono">
-          <span>{chosen.length} selected</span>
-          <span>{mb(totalRam)} MB</span>
-        </div>
-      )}
-    </Window>
-  );
-}
-
-// No props: Execute's own re-renders (typing, tabs) pass it by.
-const Console = memo(function Console() {
-  const logs = useStore((s) => s.logs);
-  // Client names as one string: it changes when a client comes or goes, not
-  // on every memory update.
-  const nameKey = useStore((s) => s.instances.map((i) => `${i.id}\t${i.sandbox ? i.label : i.display_name ?? i.label}`).join("\n"));
-  const clearLogs = useStore((s) => s.clearLogs);
-  const consoleFilter = useStore((s) => s.consoleFilter);
-  const setConsoleFilter = useStore((s) => s.setConsoleFilter);
-  const [level, setLevel] = useState<Level>("all");
-  const box = useRef<HTMLDivElement>(null);
-  const stick = useRef(true);
-  const names = useMemo(() => new Map(nameKey ? nameKey.split("\n").map((row) => {
-    const tab = row.indexOf("\t");
-    return [Number(row.slice(0, tab)), row.slice(tab + 1)] as const;
-  }) : []), [nameKey]);
-  const lines = useMemo(() => {
-    const out: LogLine[] = [];
-    for (const l of logs) {
-      if (l.level === "debug") continue;
-      if (consoleFilter != null && l.instance !== consoleFilter) continue;
-      if (level === "output" && !["print", "warn", "result", "error", "input"].includes(l.level)) continue;
-      if (level === "errors" && !["error", "warn"].includes(l.level)) continue;
-      out.push(l);
-    }
-    return out.slice(-400);
-  }, [logs, consoleFilter, level]);
-  // New rows slide in when a few arrive (a script's output), not when a
-  // client floods the console or the page opens on hundreds of old lines:
-  // an entrance animation per row tripled the console's cost under load.
-  const seen = useRef<number | null>(null);
-  const fresh = useMemo(() => {
-    const after = seen.current;
-    if (after == null) return NONE;
-    const added = lines.filter((l) => l.seq > after);
-    return added.length <= 24 ? new Set(added.map((l) => l.seq)) : NONE;
-  }, [lines]); // eslint-disable-line react-hooks/exhaustive-deps
-  useEffect(() => {
-    seen.current = lines.length ? lines[lines.length - 1].seq : seen.current ?? 0;
-  }, [lines]);
-  useLayoutEffect(() => {
-    if (stick.current && box.current) box.current.scrollTop = box.current.scrollHeight;
-  }, [lines]);
-  const errors = useMemo(() => logs.reduce((n, l) => n + (l.level === "error" ? 1 : 0), 0), [logs]);
-  return (
-    <Window className="w-console" title={<b>output</b>}
-      bar={
-        <div className="row" style={{ gap: 8, marginLeft: 6 }}>
-          <Segmented<Level> value={level} onChange={setLevel} options={[
-            { value: "all", label: "all" }, { value: "output", label: "output" },
-            { value: "errors", label: <>errors{errors > 0 && <span className="count">{errors}</span>}</> },
-          ]} />
-          <select className="mini-select" value={consoleFilter ?? ""} onChange={(e) => setConsoleFilter(e.target.value ? Number(e.target.value) : null)}>
-            <option value="">every client</option>
-            {[...names].map(([id, name]) => <option key={id} value={id}>{name} #{id}</option>)}
-          </select>
-        </div>
-      }
-      actions={<>
-        <button className="iconbtn" title="Copy output" onClick={() => void navigator.clipboard.writeText(lines.map((l) => `${clock(l.ts)} [${names.get(l.instance) ?? l.instance}] ${l.text}`).join("\n"))}><Icon name="copy" size={14} /></button>
-        <button className="iconbtn" title="Clear" onClick={clearLogs}><Icon name="trash" size={14} /></button>
-      </>}>
-      <div className="console selectable" ref={box} onScroll={(e) => {
-        const el = e.currentTarget;
-        stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 40;
-      }}>
-        {lines.length === 0 && <div className="console-empty">Output from your clients appears here: prints, warnings, errors and returned values.</div>}
-        {/* Plain rows with a CSS fade: hundreds of animated components per batch froze the app. */}
-        {lines.map((l) => <ConsoleLine key={l.seq} line={l} name={names.get(l.instance)} fresh={fresh.has(l.seq)} />)}
-      </div>
-    </Window>
-  );
-});
-
-// Memoised: a new batch only renders its new rows, not every row again.
-const NONE = new Set<number>();
-
-const ConsoleLine = memo(function ConsoleLine({ line: l, name, fresh }: { line: LogLine; name: string | undefined; fresh: boolean }) {
-  return (
-    <div className={`cl lv-${l.level}${fresh ? " fresh" : ""}`}>
-      <span className="cl-time">{clock(l.ts)}</span>
-      <span className="cl-tag" style={{ color: tagColor(l.instance) }}>{name ?? `#${l.instance}`}</span>
-      <span className="cl-glyph">{GLYPH[l.level] ?? "·"}</span>
-      <span className="cl-text">{l.text}</span>
-    </div>
-  );
-});
-
-const GLYPH: Record<string, string> = { input: "›", print: " ", warn: "!", error: "×", result: "=", notice: "·", job: "·" };

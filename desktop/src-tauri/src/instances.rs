@@ -21,8 +21,6 @@ use tokio::sync::oneshot;
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
 pub type Emit = Arc<dyn Fn(&'static str, Value) + Send + Sync>;
 
-const MAX_LOGS: usize = 2000;
-const OUTBOX_PER_TICK: usize = 250;
 const RAM_POINTS: usize = 900;
 const SPARK_POINTS: usize = 90;
 /// Longest stdout line read from a worker. UI preview replies carry render
@@ -32,6 +30,9 @@ const MAX_FRAME: usize = 8 * 1024 * 1024 + 1;
 /// UI preview requests one client may have waiting for a reply at once.
 const UI_MAX_IN_FLIGHT: usize = 24;
 const UI_UNSUPPORTED: &str = "This client's Rove worker has no UI preview; update Rove and relaunch the client";
+const NET_UNSUPPORTED: &str = "This client's Rove worker has no network tools; update Rove and relaunch the client";
+/// What the network inspector, spy and controls answer (`net_request`).
+const NET_ACTIONS: [&str; 6] = ["stats", "log", "spy", "set", "clear", "control"];
 const REJOIN_WINDOW_MS: u64 = 10 * 60 * 1000;
 const REJOIN_LIMIT: usize = 3;
 
@@ -68,14 +69,8 @@ pub struct LaunchSpec {
     pub options: LaunchOptions,
 }
 
-#[derive(Clone, Serialize)]
-pub struct LogLine {
-    pub seq: u64,
-    pub instance: u32,
-    pub ts: u64,
-    pub level: String,
-    pub text: String,
-}
+pub use crate::logbook::LogLine;
+use crate::logbook::{self, ClientFeed, History, SearchPage, SearchQuery, SessionBudget};
 
 #[derive(Serialize)]
 pub struct InstanceView {
@@ -138,7 +133,8 @@ struct Instance {
     handoff: Option<PathBuf>,
     ram: VecDeque<(u64, u64)>,
     last_ram: u64,
-    logs: VecDeque<LogLine>,
+    /// Its output: recent lines, rate caps and what the app has been sent.
+    feed: ClientFeed,
     autoexec_sent: bool,
     pending: Vec<String>,
     rejoin_at: Option<u64>,
@@ -220,6 +216,8 @@ impl Instance {
 struct UiWaiter {
     instance: u32,
     generation: u32,
+    /// A network tools request (`net_reply`) rather than a UI preview one.
+    net: bool,
     reply: oneshot::Sender<Result<Value, String>>,
 }
 
@@ -230,8 +228,10 @@ struct UiWaiter {
 pub enum UiRequest {
     /// `/api/runtime/render` with `{after?}`: the newest GUI frame, or
     /// `{unchanged:true}` when it is still sample `after`. `parts: false`
-    /// leaves out the 3D parts (the preview draws only GUI).
+    /// leaves out the 3D parts for GUI-only tools.
     Render { after: Option<u64>, parts: bool },
+    /// `/api/runtime/capture`: rendered PNG bytes or a renderer failure.
+    Capture(Value),
     /// `/api/runtime/gui`: a click, pointer, text or wheel action.
     Gui(Value),
     /// `/api/runtime/render-asset`: an image, mesh or font the frame uses.
@@ -244,6 +244,7 @@ impl UiRequest {
     fn kind(&self) -> &'static str {
         match self {
             Self::Render { .. } => "ui_render",
+            Self::Capture(_) => "ui_capture",
             Self::Gui(_) => "ui_gui",
             Self::Asset(_) => "ui_asset",
             Self::Display(_) => "ui_display",
@@ -258,6 +259,7 @@ impl UiRequest {
         }
         match self {
             Self::Asset(_) => Duration::from_secs(20),
+            Self::Capture(_) => Duration::from_secs(30),
             _ => Duration::from_secs(10),
         }
     }
@@ -271,6 +273,7 @@ impl UiRequest {
                 };
             }
             Self::Gui(v) => (v, 16 * 1024, "GUI action"),
+            Self::Capture(v) => (v, 16 * 1024 * 1024 + 4096, "screenshot capture"),
             Self::Asset(v) => (v, 2048, "asset request"),
             Self::Display(v) => (v, 1024, "display profile"),
         };
@@ -296,6 +299,7 @@ impl UiRequest {
                 }
                 frame
             }
+            Self::Capture(capture) => json!({"op": kind, "id": id, "capture": capture}),
             Self::Gui(action) => json!({"op": kind, "id": id, "action": action}),
             Self::Asset(request) => json!({"op": kind, "id": id, "request": request}),
             Self::Display(display) => json!({"op": kind, "id": id, "display": display}),
@@ -309,37 +313,44 @@ struct Inner {
     instances: Vec<Instance>,
     /// UI preview requests waiting for their reply, by request id.
     ui_waiters: std::collections::HashMap<u64, UiWaiter>,
-    outbox: Vec<LogLine>,
-    /// Lines per client that didn't fit in this tick's outbox (still kept in the client's own log).
-    skipped: std::collections::BTreeMap<u32, u64>,
+    /// Lines for clients no longer in the list (sent with the next batch).
+    orphans: Vec<LogLine>,
+    /// Output caps every client shares.
+    budget: SessionBudget,
+    /// Every client's full output, on disk, for search.
+    history: History,
 }
 
 impl Inner {
-    fn log(&mut self, id: u32, level: &str, text: impl Into<String>) {
-        let mut text: String = text.into();
-        if text.len() > 16 * 1024 {
-            let mut cut = 16 * 1024;
-            while !text.is_char_boundary(cut) {
-                cut -= 1;
+    /// One line of a client's output (see logbook.rs for what happens to it).
+    fn log(&mut self, id: u32, level: &str, text: impl AsRef<str>) {
+        let text = text.as_ref();
+        let ts = util::now_ms();
+        let Inner { instances, next_seq, budget, history, orphans, .. } = self;
+        match instances.iter_mut().find(|i| i.id == id) {
+            Some(inst) => {
+                let took = inst.feed.push(budget, next_seq, id, ts, level, text, std::time::Instant::now());
+                history.record(id, &took, ts, level, text);
             }
-            text.truncate(cut);
-            text.push_str(" …");
-        }
-        let line = LogLine { seq: self.next_seq, instance: id, ts: util::now_ms(), level: level.into(), text };
-        self.next_seq += 1;
-        if let Some(inst) = self.instances.iter_mut().find(|i| i.id == id) {
-            if inst.logs.len() >= MAX_LOGS {
-                inst.logs.pop_front();
+            None => {
+                if orphans.len() < 200 {
+                    orphans.push(LogLine::new(*next_seq, id, ts, level, logbook::cap_text(text).into_owned()));
+                    *next_seq += 1;
+                }
             }
-            inst.logs.push_back(line.clone());
         }
-        // At most OUTBOX_PER_TICK lines reach the window every 250 ms. A client
-        // spamming warnings would otherwise flood the UI until it stops responding.
-        if self.outbox.len() < OUTBOX_PER_TICK {
-            self.outbox.push(line);
-        } else {
-            *self.skipped.entry(id).or_default() += 1;
+    }
+
+    /// The batch for the app: every client's new lines, oldest first.
+    fn flush_logs(&mut self, now: u64) -> Vec<LogLine> {
+        let Inner { instances, next_seq, orphans, history, .. } = self;
+        let mut out = std::mem::take(orphans);
+        for inst in instances.iter_mut() {
+            inst.feed.flush(next_seq, inst.id, now, &mut out);
         }
+        history.flush();
+        out.sort_by_key(|l| l.seq);
+        out
     }
 }
 
@@ -354,6 +365,9 @@ pub struct Manager {
     /// Folder backing writefile/readfile for this manager's clients
     /// (ROVE_WORKSPACE_DIR), sandboxes included.
     workspace: Mutex<Option<PathBuf>>,
+    /// Folder where clients keep the in-game chat they see, per account and
+    /// place (ROVE_CHAT_HISTORY_DIR; read back by chat_history.rs).
+    chat_history: Mutex<Option<PathBuf>>,
     /// (user identifier, fingerprint/HWID) for the UNC `request` headers.
     /// A None lets the client derive that value from this machine's ID.
     identity: Mutex<(Option<String>, Option<String>)>,
@@ -363,12 +377,55 @@ pub struct Manager {
     clipboard_to_app: AtomicBool,
     clipboard_also_system: AtomicBool,
     ui_next: AtomicU64,
+    /// One log search at a time.
+    search_gate: Mutex<()>,
 }
 
 fn send(stdin: &mut ChildStdin, value: &Value) -> std::io::Result<()> {
     serde_json::to_writer(&mut *stdin, value)?;
     stdin.write_all(b"\n")?;
     stdin.flush()
+}
+
+/// The start of a Rove API run's result line (rove-web's api_jobs.rs prints
+/// it at the end of every script run through /api/v1/execute).
+pub const API_MARK: &str = "@@rove-api@@ ";
+
+/// A worker reply without its Rove API result lines, and those lines. None
+/// when there are none (the usual case, no copy made).
+fn take_api_marks(reply: &Value) -> (Option<Value>, Vec<String>) {
+    let event_text = |e: &Value| e["text"].as_str().or(e["message"].as_str()).map(str::to_owned);
+    let in_output = reply["output"].as_str().is_some_and(|o| o.contains(API_MARK));
+    let in_events = reply["console_events"]
+        .as_array()
+        .is_some_and(|list| list.iter().any(|e| event_text(e).is_some_and(|t| t.starts_with(API_MARK))));
+    if !in_output && !in_events {
+        return (None, Vec::new());
+    }
+    let mut marks: Vec<String> = Vec::new();
+    let mut cleaned = reply.clone();
+    if let Some(output) = reply["output"].as_str().filter(|_| in_output) {
+        let mut kept = Vec::new();
+        for line in output.lines() {
+            match line.starts_with(API_MARK) {
+                true => marks.push(line.to_owned()),
+                false => kept.push(line),
+            }
+        }
+        cleaned["output"] = json!(kept.join("\n"));
+    }
+    if let Some(list) = cleaned["console_events"].as_array_mut().filter(|_| in_events) {
+        list.retain(|e| match event_text(e).filter(|t| t.starts_with(API_MARK)) {
+            Some(text) => {
+                if !marks.contains(&text) {
+                    marks.push(text);
+                }
+                false
+            }
+            None => true,
+        });
+    }
+    (Some(cleaned), marks)
 }
 
 fn format_value(v: &Value) -> String {
@@ -397,8 +454,9 @@ impl Manager {
                 next_seq: 1,
                 instances: Vec::new(),
                 ui_waiters: Default::default(),
-                outbox: Vec::new(),
-                skipped: Default::default(),
+                orphans: Vec::new(),
+                budget: SessionBudget::default(),
+                history: History::default(),
             }),
             worker,
             handoff_dir,
@@ -407,10 +465,12 @@ impl Manager {
             autoexec_enabled: AtomicBool::new(true),
             shutting_down: AtomicBool::new(false),
             workspace: Mutex::new(None),
+            chat_history: Mutex::new(None),
             identity: Mutex::new((None, None)),
             clipboard_to_app: AtomicBool::new(false),
             clipboard_also_system: AtomicBool::new(false),
             ui_next: AtomicU64::new(1),
+            search_gate: Mutex::new(()),
         });
         let ticker = manager.clone();
         thread::Builder::new()
@@ -469,7 +529,7 @@ impl Manager {
                 handoff: None,
                 ram: VecDeque::new(),
                 last_ram: 0,
-                logs: VecDeque::new(),
+                feed: ClientFeed::default(),
                 autoexec_sent: false,
                 pending: Vec::new(),
                 rejoin_at: None,
@@ -513,6 +573,11 @@ impl Manager {
         *self.workspace.lock().unwrap() = dir;
     }
 
+    /// Clients started from now on keep their chat history in this folder.
+    pub fn set_chat_history(&self, dir: Option<PathBuf>) {
+        *self.chat_history.lock().unwrap() = dir;
+    }
+
     fn start_process(self: &Arc<Self>, id: u32) -> Result<(), String> {
         let mut inner = self.inner.lock().unwrap();
         let worker = self.worker.clone();
@@ -527,6 +592,10 @@ impl Manager {
         command.env_remove("ROVE_WORKSPACE_DIR");
         if let Some(dir) = self.workspace.lock().unwrap().as_ref() {
             command.env("ROVE_WORKSPACE_DIR", dir);
+        }
+        command.env_remove("ROVE_CHAT_HISTORY_DIR");
+        if let Some(dir) = self.chat_history.lock().unwrap().as_ref() {
+            command.env("ROVE_CHAT_HISTORY_DIR", dir);
         }
         command.env_remove("ROVE_USER_IDENTIFIER").env_remove("ROVE_FINGERPRINT").env_remove("ROVE_CLIPBOARD_TO_HOST");
         if self.clipboard_to_app.load(Ordering::Relaxed) {
@@ -659,7 +728,7 @@ impl Manager {
                         Ok(_) => {
                             let line = line.trim_end();
                             if !line.is_empty() {
-                                manager.with_current(id, generation, |inner| inner.log(id, "debug", line.to_owned()));
+                                manager.with_current(id, generation, |inner| inner.log(id, "debug", line));
                             }
                         }
                     }
@@ -753,9 +822,10 @@ impl Manager {
                     inner.log(id, "notice", message.trim().to_owned());
                 }
             }
-            "ui_reply" => {
+            "ui_reply" | "net_reply" => {
                 let Some(request) = frame["id"].as_u64() else { return };
-                let mine = inner.ui_waiters.get(&request).is_some_and(|w| w.instance == id && w.generation == generation);
+                let net = kind == "net_reply";
+                let mine = inner.ui_waiters.get(&request).is_some_and(|w| w.instance == id && w.generation == generation && w.net == net);
                 if let Some(waiter) = mine.then(|| inner.ui_waiters.remove(&request)).flatten() {
                     drop(inner);
                     let result = if frame["ok"] == false || frame["error"].is_string() {
@@ -769,15 +839,28 @@ impl Manager {
             }
             "error" => {
                 let message = frame["message"].as_str().unwrap_or("The client reported an error").to_owned();
+                // A worker from before the network tools refuses their
+                // requests the same way: fail those, not the UI preview.
+                if message == "Unknown console request" {
+                    let net: Vec<u64> = inner.ui_waiters.iter().filter(|(_, w)| w.instance == id && w.net).map(|(k, _)| *k).collect();
+                    if !net.is_empty() {
+                        for key in net {
+                            if let Some(w) = inner.ui_waiters.remove(&key) {
+                                let _ = w.reply.send(Err(NET_UNSUPPORTED.into()));
+                            }
+                        }
+                        return;
+                    }
+                }
                 // A worker from before UI preview refuses its requests with
                 // this (and no request id): fail them now, and from now on.
-                let waiting = inner.ui_waiters.values().any(|w| w.instance == id);
+                let waiting = inner.ui_waiters.values().any(|w| w.instance == id && !w.net);
                 if message == "Unknown console request" && (waiting || inner.instances[index].ui_unsupported) {
                     if !inner.instances[index].ui_unsupported {
                         inner.instances[index].ui_unsupported = true;
                         inner.log(id, "notice", UI_UNSUPPORTED);
                     }
-                    let ids: Vec<u64> = inner.ui_waiters.iter().filter(|(_, w)| w.instance == id).map(|(k, _)| *k).collect();
+                    let ids: Vec<u64> = inner.ui_waiters.iter().filter(|(_, w)| w.instance == id && !w.net).map(|(k, _)| *k).collect();
                     for key in ids {
                         if let Some(w) = inner.ui_waiters.remove(&key) {
                             let _ = w.reply.send(Err(UI_UNSUPPORTED.into()));
@@ -886,12 +969,18 @@ impl Manager {
     }
 
     fn runtime(&self, inner: &mut Inner, id: u32, reply: &Value) {
+        // A Rove API run (rove-web's /api/v1/execute) ends with one tagged
+        // line. It isn't console output: it goes out as rove://api-mark,
+        // after the lines that came before it.
+        let (cleaned, marks) = take_api_marks(reply);
+        let reply = cleaned.as_ref().unwrap_or(reply);
+
         if let Some(output) = reply["output"].as_str() {
             for line in output.lines().filter(|l| !l.is_empty()) {
                 if let Some(rest) = line.strip_prefix("WARN: ") {
-                    inner.log(id, "warn", rest.to_owned());
+                    inner.log(id, "warn", rest);
                 } else {
-                    inner.log(id, "print", line.to_owned());
+                    inner.log(id, "print", line);
                 }
             }
         }
@@ -922,6 +1011,12 @@ impl Manager {
         }
         if reply["output_truncated"] == true || reply["details_omitted"] == true {
             inner.log(id, "warn", "Some large script output was omitted");
+        }
+
+        for text in marks {
+            // `seq`: the last line logged so far, so the API knows when it
+            // has every line the run printed before this.
+            (self.emit)("rove://api-mark", json!({"id": id, "text": text, "seq": inner.next_seq.saturating_sub(1)}));
         }
     }
 
@@ -1062,11 +1157,11 @@ impl Manager {
                 return Err("That client is still loading".into());
             }
             let generation = inst.generation;
-            if inner.ui_waiters.values().filter(|w| w.instance == instance).count() >= UI_MAX_IN_FLIGHT {
+            if inner.ui_waiters.values().filter(|w| w.instance == instance && !w.net).count() >= UI_MAX_IN_FLIGHT {
                 return Err("Too many UI requests are waiting on this client".into());
             }
             let (tx, rx) = oneshot::channel();
-            inner.ui_waiters.insert(key, UiWaiter { instance, generation, reply: tx });
+            inner.ui_waiters.insert(key, UiWaiter { instance, generation, net: false, reply: tx });
             let frame = request.frame(key);
             let sent = inner.instances[index].stdin.as_mut().map(|stdin| send(stdin, &frame));
             if !matches!(sent, Some(Ok(()))) {
@@ -1094,6 +1189,66 @@ impl Manager {
         }
     }
 
+    /// One network inspector, remote spy or packet controls request (`action`
+    /// is stats, log, spy, set, clear or control; `args` its fields) for a
+    /// running client's worker, answered from the worker's input thread
+    /// without waiting on its Luau engine. Works from the moment the worker
+    /// runs, before the client is in the game.
+    pub async fn net_request(&self, instance: u32, action: &str, args: Value) -> Result<Value, String> {
+        if !NET_ACTIONS.contains(&action) {
+            return Err(format!("Unknown network request: {action}"));
+        }
+        let Value::Object(mut frame) = args else {
+            return Err("Invalid network request".into());
+        };
+        if serde_json::to_vec(&frame).map_or(usize::MAX, |b| b.len()) > 4096 {
+            return Err("The network request is too large".into());
+        }
+        let key = self.ui_next.fetch_add(1, Ordering::Relaxed);
+        frame.remove("instance");
+        frame.insert("op".into(), json!("net"));
+        frame.insert("id".into(), json!(key));
+        frame.insert("action".into(), json!(action));
+        let rx = {
+            let mut inner = self.inner.lock().unwrap();
+            let index = inner.instances.iter().position(|i| i.id == instance).ok_or("That client is gone")?;
+            let inst = &inner.instances[index];
+            if !inst.alive() || inst.stopping.is_some() {
+                return Err("That client isn't running".into());
+            }
+            if inst.spec.sandbox {
+                return Err("A sandbox has no network connection".into());
+            }
+            let generation = inst.generation;
+            if inner.ui_waiters.values().filter(|w| w.instance == instance && w.net).count() >= UI_MAX_IN_FLIGHT {
+                return Err("Too many network requests are waiting on this client".into());
+            }
+            let (tx, rx) = oneshot::channel();
+            inner.ui_waiters.insert(key, UiWaiter { instance, generation, net: true, reply: tx });
+            let sent = inner.instances[index].stdin.as_mut().map(|stdin| send(stdin, &Value::Object(frame)));
+            if !matches!(sent, Some(Ok(()))) {
+                inner.ui_waiters.remove(&key);
+                return Err("Could not reach this client".into());
+            }
+            rx
+        };
+        struct Forget<'a>(&'a Manager, u64);
+        impl Drop for Forget<'_> {
+            fn drop(&mut self) {
+                if let Ok(mut inner) = self.0.inner.lock() {
+                    inner.ui_waiters.remove(&self.1);
+                }
+            }
+        }
+        let _forget = Forget(self, key);
+        let timeout = if cfg!(test) { Duration::from_secs(2) } else { Duration::from_secs(8) };
+        match tokio::time::timeout(timeout, rx).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(_)) => Err("The client exited".into()),
+            Err(_) => Err("The client didn't answer in time".into()),
+        }
+    }
+
     pub fn views(&self) -> Vec<InstanceView> {
         self.inner.lock().unwrap().instances.iter().map(Instance::view).collect()
     }
@@ -1104,11 +1259,54 @@ impl Manager {
             .instances
             .iter()
             .filter(|i| instance.is_none_or(|id| id == i.id))
-            .flat_map(|i| i.logs.iter().cloned())
+            .flat_map(|i| i.feed.ring.iter().cloned())
             .collect();
         lines.sort_by_key(|l| l.seq);
         let skip = lines.len().saturating_sub(limit);
         lines.split_off(skip)
+    }
+
+    /// Keep every client's full output in `dir` (emptied first), for search.
+    /// Without one, search covers only the recent lines in memory.
+    pub fn set_log_dir(&self, dir: Option<PathBuf>) {
+        let history = History::open(dir);
+        self.inner.lock().unwrap().history = history;
+    }
+
+    /// Searches every line the clients printed (the history on disk), newest
+    /// first, a page at a time. Runs one search at a time; call it off the
+    /// async runtime (it reads files).
+    pub fn search_logs(&self, query: &SearchQuery) -> Result<SearchPage, String> {
+        let _one = self.search_gate.lock().unwrap();
+        let started = std::time::Instant::now();
+        let matcher = logbook::Matcher::new(query)?;
+        let limit = logbook::clamp_limit(query.limit);
+        let before = query.before_seq.unwrap_or(u64::MAX);
+        let mut inner = self.inner.lock().unwrap();
+        if inner.history.enabled() {
+            let files = inner.history.snapshot(query.instance);
+            drop(inner);
+            let hits = logbook::search_files(&matcher, &files, before, limit);
+            return Ok(logbook::page(hits, limit, started, true));
+        }
+        let lines = inner.instances.iter().filter(|i| query.instance.is_none_or(|id| id == i.id)).flat_map(|i| i.feed.ring.iter());
+        let hits = logbook::search_lines(&matcher, lines, before, limit);
+        Ok(logbook::page(hits, limit, started, false))
+    }
+
+    /// A client's lines around `seq`: `before` lines, that line, `after` lines.
+    pub fn logs_around(&self, instance: u32, seq: u64, before: usize, after: usize) -> Vec<LogLine> {
+        let (before, after) = (before.min(500), after.min(500));
+        let mut inner = self.inner.lock().unwrap();
+        if inner.history.enabled() {
+            let files = inner.history.snapshot(Some(instance));
+            drop(inner);
+            return files.first().map(|(_, segments)| logbook::around_files(instance, segments, seq, before, after)).unwrap_or_default();
+        }
+        let Some(inst) = inner.instances.iter().find(|i| i.id == instance) else { return Vec::new() };
+        let ring = &inst.feed.ring;
+        let index = ring.iter().position(|l| l.seq >= seq).unwrap_or(ring.len());
+        ring.iter().skip(index.saturating_sub(before)).take(before.min(index) + after + 1).cloned().collect()
     }
 
     pub fn history(&self, id: u32) -> Vec<(u64, u64)> {
@@ -1134,7 +1332,9 @@ impl Manager {
         let mut last_cpu = 0u64;
         let mut last_emit = 0u64;
         loop {
-            thread::sleep(Duration::from_millis(250));
+            // Output goes to the app every FLUSH_MS; everything else here
+            // keeps its own pace (see the times below).
+            thread::sleep(Duration::from_millis(logbook::FLUSH_MS));
             if self.shutting_down.load(Ordering::Relaxed) {
                 return;
             }
@@ -1202,18 +1402,7 @@ impl Manager {
                     }
                 }
                 let any_alive = inner.instances.iter().any(|i| i.alive() || i.rejoin_at.is_some());
-                let mut logs = std::mem::take(&mut inner.outbox);
-                for (id, count) in std::mem::take(&mut inner.skipped) {
-                    let seq = inner.next_seq;
-                    inner.next_seq += 1;
-                    logs.push(LogLine {
-                        seq,
-                        instance: id,
-                        ts: now,
-                        level: "notice".into(),
-                        text: format!("… {count} more line{} hidden (too much output at once)", if count == 1 { "" } else { "s" }),
-                    });
-                }
+                let logs = inner.flush_logs(now);
                 // Client cards refresh twice a second, not on every batch of log lines.
                 let views = if now.saturating_sub(last_emit) >= 500 {
                     Some(inner.instances.iter().map(Instance::view).collect::<Vec<_>>())
@@ -1336,6 +1525,22 @@ fn find_key<'a>(value: &'a Value, key: &str) -> Option<&'a Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn api_result_lines_leave_the_console() {
+        // Ordinary replies are left alone (and not copied).
+        let plain = json!({"output": "hello\nWARN: careful", "console_events": [{"text": "x"}]});
+        assert!(take_api_marks(&plain).0.is_none());
+        let reply = json!({"output": "hello\n@@rove-api@@ j1 ok number:1\nbye",
+            "console_events": [{"text": "@@rove-api@@ j1 ok number:1"}, {"text": "kept"}]});
+        let (cleaned, marks) = take_api_marks(&reply);
+        let cleaned = cleaned.unwrap();
+        assert_eq!(cleaned["output"], "hello\nbye");
+        assert_eq!(cleaned["console_events"], json!([{"text": "kept"}]));
+        assert_eq!(marks, vec!["@@rove-api@@ j1 ok number:1".to_owned()], "the same line twice is one result");
+        // Only at the start of a line.
+        assert!(take_api_marks(&json!({"output": "say @@rove-api@@ x"})).1.is_empty());
+    }
 
     #[test]
     fn game_kicks_stop_auto_rejoin_but_drops_and_shutdowns_do_not() {
@@ -1464,6 +1669,59 @@ done
             );
         });
         assert!(manager.inner.lock().unwrap().ui_waiters.is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Network tools requests reach the worker as `{"op":"net",...}` with
+    /// their fields, are matched to `net_reply` by id, and an old worker's
+    /// refusal fails them without turning off the UI preview.
+    #[test]
+    fn net_requests_match_replies_and_old_workers_fail_cleanly() {
+        let dir = std::env::temp_dir().join(format!("rove-net-test-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("fake-worker");
+        std::fs::write(
+            &script,
+            r#"#!/bin/sh
+echo '{"kind":"telemetry","data":{"phase":"connecting","luau_ready":false}}'
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"op":"leave"'*) exit 0 ;;
+    *'"action":"stats"'*) echo '{"kind":"net_reply","id":'$id',"ok":true,"data":{"connected":true}}' ;;
+    *'"action":"control"'*'"freeze":true'*) echo '{"kind":"net_reply","id":'$id',"ok":true,"data":{"freeze":true}}' ;;
+    *'"action":"set"'*) echo '{"kind":"net_reply","id":'$id',"ok":false,"error":"bad field"}' ;;
+    *'"action":"log"'*) echo '{"kind":"error","message":"Unknown console request"}' ;;
+  esac
+done
+"#,
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let manager = Manager::new(Arc::new(|_, _| {}), script, dir.join("handoff"));
+        let options = LaunchOptions { lightweight: false, physics: true, lua_memory_mib: 32, minutes: 1, auto_rejoin: false, endless: false };
+        let spec = LaunchSpec { account_id: None, label: "fake".into(), sandbox: false, place_id: Some(1), job_id: None,
+            private_link: None, game_name: None, options };
+        let id = manager.spawn(spec, Some("cookie".into())).unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        runtime.block_on(async {
+            // Before Luau is ready: the network tools already answer.
+            assert_eq!(manager.net_request(id, "stats", json!({"instance": id})).await.unwrap()["connected"], true);
+            assert_eq!(manager.net_request(id, "control", json!({"freeze": true})).await.unwrap()["freeze"], true);
+            assert_eq!(manager.net_request(id, "set", json!({"log": 1})).await.unwrap_err(), "bad field");
+            assert!(manager.net_request(id, "raw_send", json!({})).await.unwrap_err().contains("Unknown network request"));
+            assert!(manager.net_request(id, "stats", json!("x")).await.is_err());
+            assert!(manager.net_request(id, "log", json!({"text": "a".repeat(5000)})).await.unwrap_err().contains("too large"));
+            assert_eq!(manager.net_request(999, "stats", json!({})).await.unwrap_err(), "That client is gone");
+            assert_eq!(manager.net_request(id, "log", json!({})).await.unwrap_err(), NET_UNSUPPORTED);
+            assert!(!manager.inner.lock().unwrap().instances[0].ui_unsupported);
+        });
+        assert!(manager.inner.lock().unwrap().ui_waiters.is_empty());
+        manager.stop(&[id]);
         let _ = std::fs::remove_dir_all(dir);
     }
 

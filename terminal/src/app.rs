@@ -1212,7 +1212,7 @@ mod tests {
             assert_eq!(app.telemetry["ram_budget_scope"], "client_and_dashboard");
             assert_eq!(app.telemetry["ram_budget_is_soft"], true);
         }
-        assert_eq!(app.options.memory_mib, 32, "the Luau cap is separate");
+        assert_eq!(app.options.memory_mib, 512, "the Luau cap is separate");
     }
 
     #[test]

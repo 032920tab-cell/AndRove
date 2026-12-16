@@ -122,7 +122,10 @@ fn parse(data: &[u8]) -> Result<Module> {
     let version = r.byte()?;
     require((3..=14).contains(&version), "unsupported-bytecode-version")?;
     let types = if version >= 4 { r.byte()? } else { 0 };
-    require(version < 4 || (1..=3).contains(&types), "unsupported-bytecode-version")?;
+    require(
+        version < 4 || (1..=3).contains(&types),
+        "unsupported-bytecode-version",
+    )?;
     let strings = r.count(1)?;
     for _ in 0..strings {
         let length = r.index()?;
@@ -553,7 +556,10 @@ pub fn encode_original(normalized: &[u8], multiplier: u8) -> Result<Vec<u8>> {
         return Ok(normalized.to_vec());
     }
     // The inverse of an odd number modulo 256 always exists.
-    let inverse = (1..=255u8).step_by(2).find(|i| i.wrapping_mul(multiplier) == 1).ok_or(FormatError("invalid-opcode-multiplier"))?;
+    let inverse = (1..=255u8)
+        .step_by(2)
+        .find(|i| i.wrapping_mul(multiplier) == 1)
+        .ok_or(FormatError("invalid-opcode-multiplier"))?;
     let module = parse(normalized)?;
     let mut bytes = normalized.to_vec();
     for (offset, opcode) in decode(&module, 1)? {
@@ -606,7 +612,7 @@ mod tests {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
             .unwrap()
-            .join("vendor/roblox-player-scripts-745");
+            .join("vendor/roblox-player-scripts-751");
         let manifest: Value =
             serde_json::from_slice(&std::fs::read(root.join("bytecode-v6-manifest.json")).unwrap())
                 .unwrap();
@@ -633,8 +639,13 @@ mod tests {
             }
             encoded.extend([0x5a; 16]);
             let normalized = normalize(&encoded, None).unwrap();
-            let multiplier = normalized.metadata["opcode_decode_multiplier"].as_u64().unwrap() as u8;
-            assert_eq!(encode_original(&normalized.bytes, multiplier).unwrap(), encoded);
+            let multiplier = normalized.metadata["opcode_decode_multiplier"]
+                .as_u64()
+                .unwrap() as u8;
+            assert_eq!(
+                encode_original(&normalized.bytes, multiplier).unwrap(),
+                encoded
+            );
             assert_eq!(encode_original(input, 1).unwrap(), input);
         }
         assert!(encode_original(TINY, 2).is_err());
@@ -712,10 +723,13 @@ mod tests {
     #[test]
     fn every_compiler_output_round_trips_plain_and_encoded() {
         use mlua::chunk::Compiler;
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().to_path_buf();
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .to_path_buf();
         let mut sources: Vec<(String, String)> = Vec::new();
         let mut stack = vec![
-            root.join("vendor/roblox-player-scripts-745"),
+            root.join("vendor/roblox-player-scripts-751"),
             root.join("examples"),
             root.join("tests"),
         ];
@@ -733,16 +747,25 @@ mod tests {
         }
         // Generated stress programs for encodings real scripts can hit.
         let many_strings: String = (0..70_000).map(|i| format!("t.k{i} = 's{i}'\n")).collect();
-        sources.push(("many-constants".into(), format!("local t = {{}}\n{many_strings}return t")));
+        sources.push((
+            "many-constants".into(),
+            format!("local t = {{}}\n{many_strings}return t"),
+        ));
         let long_jump: String = (0..12_000).map(|i| format!("  x = x + {i}\n")).collect();
         sources.push(("long-jump".into(), format!("local x = 0\nif x == 0 then\n{long_jump}end\nwhile x < 10 do\n{long_jump}end\nreturn x")));
-        sources.push(("closures".into(), r#"
+        sources.push((
+            "closures".into(),
+            r#"
             local a, b, c = 1, 2, 3
             local function f(...) local d = select('#', ...)
                 return function() a += 1; return a + b + c + d end, function() return f end end
             for i = 1, 3 do local j = i; task = function() return i + j end end
-            return f(1, 2, 3)"#.into()));
-        sources.push(("features".into(), r#"
+            return f(1, 2, 3)"#
+                .into(),
+        ));
+        sources.push((
+            "features".into(),
+            r#"
             local v = Vector3.new(1, 2, 3)
             local t = {x = 1, y = 2, z = "s", [1] = true}
             local s = `a{v}b{t.x}c`
@@ -754,8 +777,17 @@ mod tests {
             local function typed(a: number, b: Vector3): number return a end
             local y = 2^0.5 - 1/3 % 2
             return m, ok, typed(1, v), y, t.x == nil, t.y ~= 2, s == "a"
-        "#.into()));
-        let options = [(0u8, 0u8, 0u8, 0u8), (1, 1, 0, 0), (2, 0, 0, 0), (2, 2, 1, 0), (1, 2, 1, 2), (2, 1, 0, 1)];
+        "#
+            .into(),
+        ));
+        let options = [
+            (0u8, 0u8, 0u8, 0u8),
+            (1, 1, 0, 0),
+            (2, 0, 0, 0),
+            (2, 2, 1, 0),
+            (1, 2, 1, 2),
+            (2, 1, 0, 1),
+        ];
         let mut checked = 0;
         let mut failures = std::collections::BTreeMap::<String, Vec<String>>::new();
         for (name, text) in &sources {
@@ -768,12 +800,20 @@ mod tests {
                     .set_vector_ctor("Vector3.new")
                     .set_vector_type("Vector3")
                     .set_userdata_types(["Instance", "CFrame", "Vector3"]);
-                let Ok(plain) = compiler.compile(text) else { continue };
+                let Ok(plain) = compiler.compile(text) else {
+                    continue;
+                };
                 if plain.first() == Some(&0) {
                     continue; // a compile error message, not bytecode
                 }
                 let mut record = |stage: &str, error: String| {
-                    failures.entry(format!("{stage}: {error}")).or_default().push(format!("{name} O{optimize}g{debug}t{types}c{coverage} ({} B)", plain.len()));
+                    failures
+                        .entry(format!("{stage}: {error}"))
+                        .or_default()
+                        .push(format!(
+                            "{name} O{optimize}g{debug}t{types}c{coverage} ({} B)",
+                            plain.len()
+                        ));
                 };
                 checked += 1;
                 match normalize(&plain, None) {
@@ -782,7 +822,9 @@ mod tests {
                     Err(e) => record("plain", e.to_string()),
                 }
                 let Ok(module) = parse(&plain) else { continue };
-                let Ok(patches) = decode(&module, 1) else { continue };
+                let Ok(patches) = decode(&module, 1) else {
+                    continue;
+                };
                 let mut encoded = plain.clone();
                 for (at, op) in patches {
                     encoded[at] = op.wrapping_mul(227);
@@ -790,14 +832,24 @@ mod tests {
                 for requested in [None, Some(203)] {
                     match normalize(&encoded, requested) {
                         Ok(n) if n.bytes == plain => {}
-                        Ok(_) => record(if requested.is_some() { "x203" } else { "auto" }, "bytes-changed".into()),
-                        Err(e) => record(if requested.is_some() { "x203" } else { "auto" }, e.to_string()),
+                        Ok(_) => record(
+                            if requested.is_some() { "x203" } else { "auto" },
+                            "bytes-changed".into(),
+                        ),
+                        Err(e) => record(
+                            if requested.is_some() { "x203" } else { "auto" },
+                            e.to_string(),
+                        ),
                     }
                 }
             }
         }
         for (error, cases) in &failures {
-            eprintln!("{error}: {} cases, e.g. {:?}", cases.len(), &cases[..cases.len().min(3)]);
+            eprintln!(
+                "{error}: {} cases, e.g. {:?}",
+                cases.len(),
+                &cases[..cases.len().min(3)]
+            );
         }
         eprintln!("checked {checked} programs from {} sources", sources.len());
         assert!(checked > 200, "corpus too small: {checked}");
@@ -813,12 +865,13 @@ mod tests {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
             .unwrap()
-            .join("vendor/roblox-player-scripts-745");
+            .join("vendor/roblox-player-scripts-751");
         let manifest: Value =
             serde_json::from_slice(&std::fs::read(root.join("bytecode-v6-manifest.json")).unwrap())
                 .unwrap();
         for entry in manifest["files"].as_array().unwrap() {
-            let original = std::fs::read(root.join(entry["bytecode_path"].as_str().unwrap())).unwrap();
+            let original =
+                std::fs::read(root.join(entry["bytecode_path"].as_str().unwrap())).unwrap();
             for version in [6u8, 7, 8, 9, 10] {
                 let mut plain = original.clone();
                 plain[0] = version;
@@ -828,7 +881,11 @@ mod tests {
                 for (at, op) in decode(&module, 1).unwrap() {
                     encoded[at] = op.wrapping_mul(227);
                 }
-                assert_eq!(normalize(&encoded, None).unwrap().bytes, plain, "v{version} encoded");
+                assert_eq!(
+                    normalize(&encoded, None).unwrap().bytes,
+                    plain,
+                    "v{version} encoded"
+                );
             }
         }
     }

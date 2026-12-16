@@ -18,17 +18,27 @@ pub(crate) mod arg_cast;
 pub(crate) mod method_params;
 mod loggers;
 pub(crate) mod attribute_events;
-pub(crate) mod property_events;
+mod audio_attenuation;
+mod authored_budget;
 pub mod bindables;
 mod custom_events;
+mod callback_members;
+mod encoding_service;
+pub(crate) mod property_events;
 pub mod camera;
 pub mod capture_host;
 pub mod client_data;
 pub mod cframe;
-pub(crate) mod collection_events;
-mod core_scripts;
-pub(crate) mod curves;
+pub(crate) mod client_0751;
+pub(crate) mod client_replication;
 pub mod closures;
+pub(crate) mod collection_events;
+mod color3_ctors;
+mod compat_members;
+mod core_scripts;
+pub(crate) mod ctor_args;
+pub(crate) mod curves;
+mod decompile_binding;
 pub mod drawing;
 mod editable;
 mod visual_effects;
@@ -37,26 +47,26 @@ pub mod errors;
 pub(crate) mod frame_phases;
 pub mod geometry;
 pub mod gui;
-pub mod host_io_bindings;
 pub(crate) mod hierarchy_events;
+pub mod host_io_bindings;
 pub(crate) mod humanoid_health;
 pub(crate) mod humanoid_state;
 mod seats;
 mod engine_methods;
-pub(crate) mod client_replication;
 pub mod idle;
 pub mod input;
+pub mod input_actions;
 pub mod instance_cache;
 pub mod instance_helpers;
 pub mod integrity;
 pub mod interactions;
 pub(crate) mod joint_graph;
 pub mod lifecycle;
+mod material_history;
+mod material_service;
+mod method_security;
 pub mod misc_values;
 mod scoped_user;
-pub(crate) mod ctor_args;
-mod color3_ctors;
-mod compat_members;
 pub mod movement;
 pub mod numeric;
 pub mod pathfinding;
@@ -65,7 +75,6 @@ pub mod playback;
 pub(crate) mod player_lifecycle;
 pub(crate) mod program_context;
 pub mod remotes;
-pub mod input_actions;
 pub mod render_steps;
 pub mod scheduler;
 pub mod script_threads;
@@ -74,9 +83,7 @@ mod signal_lib;
 pub mod service_requests;
 pub mod text_chat;
 pub mod services;
-mod material_service;
 pub(crate) use material_service::fields::{override_default, override_field};
-mod material_history;
 mod assembly_history;
 pub mod session;
 pub(crate) mod gc_pacing;
@@ -85,17 +92,11 @@ pub mod signals;
 pub mod source_helpers;
 mod runtime_identity;
 mod script_bytes;
-mod decompile_binding;
 mod reflected_signals;
 mod reflection;
-mod callback_members;
-mod method_security;
-mod encoding_service;
 mod saved_properties;
 mod emotes;
-mod audio_attenuation;
 mod audio_wiring;
-mod authored_budget;
 pub mod standalone;
 pub(crate) mod styling;
 pub mod temporal;
@@ -109,6 +110,7 @@ pub mod override_map;
 pub mod world;
 pub(crate) mod web_lookup;
 pub(crate) mod world_aliases;
+mod wrap_preview;
 
 pub fn install_bindings(lua: &mlua::Lua, ctx: &world::WorldRef) -> mlua::Result<()> {
     gc_pacing::configure(lua);
@@ -145,6 +147,7 @@ pub fn install_bindings(lua: &mlua::Lua, ctx: &world::WorldRef) -> mlua::Result<
     playback::install(lua, ctx)?;
     services::install(lua, ctx)?;
     editable::install(ctx);
+    client_0751::install(lua, ctx)?;
     compat_members::install(ctx);
     pathfinding::install(lua, ctx)?;
     service_requests::install(lua, ctx)?;
@@ -176,11 +179,18 @@ pub fn install_bindings(lua: &mlua::Lua, ctx: &world::WorldRef) -> mlua::Result<
     // Workspace, Wait, Delay, Spawn, ypcall, elapsedTime and ElapsedTime.
     // The API dump tables behind Roblox's member and type checks load once
     // per process; do it here rather than inside a script's time budget.
-    let _ = (enums::api_known(), enums::api_property_type("Part", "Size"), enums::api_class_is_service("Workspace"));
+    let _ = (
+        enums::api_known(),
+        enums::api_property_type("Part", "Size"),
+        enums::api_class_is_service("Workspace"),
+    );
     install_legacy_globals(lua)?;
     // Roblox locks the string metatable: getmetatable("") is
     // "The metatable is locked" (indexing strings still works).
-    if let Ok(Some(mt)) = lua.load("return getmetatable('')").eval::<Option<mlua::Table>>() {
+    if let Ok(Some(mt)) = lua
+        .load("return getmetatable('')")
+        .eval::<Option<mlua::Table>>()
+    {
         let readonly = mt.is_readonly();
         mt.set_readonly(false);
         mt.raw_set("__metatable", "The metatable is locked")?;
@@ -216,9 +226,24 @@ pub fn install_bindings(lua: &mlua::Lua, ctx: &world::WorldRef) -> mlua::Result<
     // Built-ins report their names to debug.info / debug.getinfo, as in
     // Roblox (obfuscators check that print, Vector3.new ... look native).
     // Canonical names first, where one function sits under several keys.
-    let debug: mlua::Table = globals.get::<Option<mlua::Table>>("debug")?.unwrap_or(lua.create_table()?);
+    let debug: mlua::Table = globals
+        .get::<Option<mlua::Table>>("debug")?
+        .unwrap_or(lua.create_table()?);
     let canonical = lua.create_table()?;
-    for key in ["getinfo", "getupvalue", "getupvalues", "setupvalue", "getmetatable", "setmetatable", "getregistry", "setstack", "validlevel", "getconstants", "getprotos", "getstack"] {
+    for key in [
+        "getinfo",
+        "getupvalue",
+        "getupvalues",
+        "setupvalue",
+        "getmetatable",
+        "setmetatable",
+        "getregistry",
+        "setstack",
+        "validlevel",
+        "getconstants",
+        "getprotos",
+        "getstack",
+    ] {
         if let Ok(v) = debug.raw_get::<mlua::Value>(key) {
             canonical.raw_set(key, v)?;
         }
@@ -226,17 +251,21 @@ pub fn install_bindings(lua: &mlua::Lua, ctx: &world::WorldRef) -> mlua::Result<
     closures::name_unnamed(lua, canonical)?;
     // Globals Roblox registers twice (stats / Stats, version / Version) are
     // separate functions there, each reporting its own key as its name.
-    for pair in [["stats", "Stats"], ["version", "Version"]] {
-        for key in pair {
-            if let Ok(mlua::Value::Function(f)) = globals.raw_get::<mlua::Value>(key) {
-                let one = lua.create_table()?;
-                one.raw_set(key, f)?;
-                closures::name_aliases(lua, one.clone())?;
-                globals.raw_set(key, one.raw_get::<mlua::Value>(key)?)?;
+    // The same in the table game scripts read their globals from, which has
+    // its own Stats, Version, elapsedTime and ElapsedTime.
+    for table in &tables {
+        for pair in [["stats", "Stats"], ["version", "Version"]] {
+            for key in pair {
+                if let Ok(mlua::Value::Function(f)) = table.raw_get::<mlua::Value>(key) {
+                    let one = lua.create_table()?;
+                    one.raw_set(key, f)?;
+                    closures::name_aliases(lua, one.clone())?;
+                    table.raw_set(key, one.raw_get::<mlua::Value>(key)?)?;
+                }
             }
         }
+        closures::name_unnamed(lua, table.clone())?;
     }
-    closures::name_unnamed(lua, globals.clone())?;
     // Roblox's built-in libraries are read-only ("attempt to modify a
     // readonly table"); obfuscators such as Luraph test it. _G, shared and
     // the script environment stay writable.
@@ -268,12 +297,6 @@ pub fn install_bindings(lua: &mlua::Lua, ctx: &world::WorldRef) -> mlua::Result<
 }
 
 #[cfg(test)]
-#[path = "input_actions_tests.rs"]
-mod input_actions_tests;
-#[cfg(test)]
-#[path = "size_probe_tests.rs"]
-mod size_probe_tests;
-#[cfg(test)]
 #[path = "api_probe_tests.rs"]
 mod api_probe_tests;
 #[cfg(test)]
@@ -284,13 +307,16 @@ mod bindables_tests;
 #[cfg(test)]
 mod closures_tests;
 #[cfg(test)]
-mod errors_tests;
-#[cfg(test)]
 mod env_fidelity_tests;
+#[cfg(test)]
+mod errors_tests;
 #[cfg(test)]
 mod host_io_tests;
 #[cfg(test)]
 mod host_tests;
+#[cfg(test)]
+#[path = "input_actions_tests.rs"]
+mod input_actions_tests;
 #[cfg(test)]
 mod instance_helpers_tests;
 #[cfg(test)]
@@ -305,6 +331,9 @@ mod editable_tests;
 mod visual_effects_tests;
 #[cfg(test)]
 mod signals_tests;
+#[cfg(test)]
+#[path = "size_probe_tests.rs"]
+mod size_probe_tests;
 #[cfg(test)]
 mod world_tests;
 
@@ -382,7 +411,11 @@ fn install_legacy_globals(lua: &mlua::Lua) -> mlua::Result<()> {
     }
     let started = std::time::Instant::now();
     for env in &envs {
-        for (alias, name) in [("Game", "game"), ("Workspace", "workspace"), ("ypcall", "pcall")] {
+        for (alias, name) in [
+            ("Game", "game"),
+            ("Workspace", "workspace"),
+            ("ypcall", "pcall"),
+        ] {
             if env.raw_get::<mlua::Value>(alias)?.is_nil() {
                 let value = env.raw_get::<mlua::Value>(name)?;
                 if !value.is_nil() {
@@ -393,14 +426,21 @@ fn install_legacy_globals(lua: &mlua::Lua) -> mlua::Result<()> {
         for (alias, name) in [("Wait", "wait"), ("Delay", "delay"), ("Spawn", "spawn")] {
             if env.raw_get::<mlua::Value>(alias)?.is_nil() {
                 if let mlua::Value::Function(f) = env.raw_get::<mlua::Value>(name)? {
-                    let copy = if f.info().what == "C" { f } else { closures::wrap_builtin(lua, f, alias)? };
+                    let copy = if f.info().what == "C" {
+                        f
+                    } else {
+                        closures::wrap_builtin(lua, f, alias)?
+                    };
                     env.raw_set(alias, copy)?;
                 }
             }
         }
         for name in ["elapsedTime", "ElapsedTime"] {
             if env.raw_get::<mlua::Value>(name)?.is_nil() {
-                env.raw_set(name, lua.create_function(move |_, ()| Ok(started.elapsed().as_secs_f64()))?)?;
+                env.raw_set(
+                    name,
+                    lua.create_function(move |_, ()| Ok(started.elapsed().as_secs_f64()))?,
+                )?;
             }
         }
     }

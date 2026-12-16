@@ -74,6 +74,25 @@ async function post(path: string, body: unknown, sid?: string): Promise<Response
   });
 }
 
+/** The Discord sign-in this browser keeps (lib/discord.ts), if any. */
+function discordSignIn(): string {
+  const saved = load<{ token?: unknown } | null>("rove:discord", null);
+  return typeof saved?.token === "string" ? saved.token : "";
+}
+
+/** Lets Rove's Discord bot control this session for the Discord account
+ *  signed in here (only that account, and only this session). Called when a
+ *  session starts and when the person signs in or out of Discord. */
+export async function webLinkDiscord(on = true, token = discordSignIn()): Promise<void> {
+  const sid = session;
+  if (!sid || !token) return;
+  try {
+    await post("/api/rpc/discord_link", { token, on }, sid);
+  } catch {
+    /* the bot just can't reach this session until the next try */
+  }
+}
+
 /** A fresh server session, with this browser's saved accounts put back. */
 async function startSession(): Promise<string> {
   starting ??= (async () => {
@@ -101,6 +120,7 @@ async function startSession(): Promise<string> {
         const back = (await r?.json().catch(() => null)) as Reply | null;
         if (back?.ok) store(COOKIES_KEY, null);
       }
+      void webLinkDiscord();
       return sid;
     }
     if (cookies.length) {
@@ -115,6 +135,7 @@ async function startSession(): Promise<string> {
         store(COOKIES_KEY, keep);
       }
     }
+    void webLinkDiscord();
     return sid;
   })().finally(() => {
     starting = null;
@@ -164,10 +185,29 @@ export async function webCall<T>(cmd: string, args: Record<string, unknown>, ret
     await startSession();
     return webCall<T>(cmd, args, true);
   }
+  if (!reply.ok && !retried && typeof reply.error === "string" && /^Unknown command\b/.test(reply.error) && await nothingRunning(sid)) {
+    // This session began before a server update and is still on the older copy of Rove's
+    // server. With no client running, nothing is lost by starting a new session, which the
+    // updated server takes; the saved accounts come along.
+    session = null;
+    await startSession();
+    return webCall<T>(cmd, args, true);
+  }
   if (!reply.ok) throw reply.error || "Something went wrong";
   if (ttl) cachePut(cacheKey, reply.data);
   remember(cmd, args, reply.data);
   return reply.data as T;
+}
+
+/** True when the session has no client still running (ended ones don't count). */
+async function nothingRunning(sid: string): Promise<boolean> {
+  try {
+    const r = await post("/api/rpc/instances_list", {}, sid);
+    const reply = (await r.json()) as Reply;
+    return reply.ok && Array.isArray(reply.data) && (reply.data as { ended_at?: number | null }[]).every((i) => i.ended_at != null);
+  } catch {
+    return false;
+  }
 }
 
 /** Keep the browser's copy of sign-ins in step with the account list. */
@@ -195,6 +235,7 @@ type Listener = (payload: unknown) => void;
 const listeners = new Map<string, Set<Listener>>();
 let socket: WebSocket | null = null;
 let backoff = 800;
+let connectedBefore = false;
 
 function connect() {
   if (socket || !api()) return;
@@ -204,6 +245,9 @@ function connect() {
     try {
       ws.send(JSON.stringify({ session: await ensureSession() }));
       backoff = 800;
+      // Events sent while the socket was down are gone: let listeners catch up.
+      if (connectedBefore) listeners.get("rove://reconnected")?.forEach((cb) => cb(null));
+      connectedBefore = true;
     } catch {
       ws.close();
     }

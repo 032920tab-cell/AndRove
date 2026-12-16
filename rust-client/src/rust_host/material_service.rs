@@ -569,6 +569,68 @@ mod tests {
         .is_err());
         assert!(ctx.borrow().effects.get("mutations").is_none());
     }
+    #[test]
+    fn omitted_override_uses_material_name_and_malformed_values_are_rejected() {
+        let incomplete = Rc::new(RefCell::new(
+            world::World::from_snapshot(
+                &json!({"version":1,"sequence":0,"services":{"MaterialService":"service"},"nodes":[
+                    {"id":"service","class_name":"MaterialService","name":"MaterialService"}
+                ]}),
+                None,
+            )
+            .unwrap(),
+        ));
+        assert_eq!(received_physical(&incomplete, 256, "").unwrap(), None);
+        assert_eq!(override_name(&incomplete, "service", 256).unwrap(), "Plastic");
+
+        let complete_node = Rc::new(RefCell::new(
+            world::World::from_snapshot(
+                &json!({"version":1,"sequence":0,"services":{"MaterialService":"service"},"nodes":[
+                    {"id":"service","class_name":"MaterialService","name":"MaterialService","received_creation_complete":true}
+                ]}),
+                None,
+            )
+            .unwrap(),
+        ));
+        assert_eq!(received_physical(&complete_node, 256, "").unwrap(), None);
+        assert_eq!(override_name(&complete_node, "service", 256).unwrap(), "Plastic");
+
+        let complete_world = Rc::new(RefCell::new(
+            world::World::from_snapshot(
+                &json!({"version":1,"sequence":0,"initial_replication_complete":true,"services":{"MaterialService":"service"},"nodes":[
+                    {"id":"service","class_name":"MaterialService","name":"MaterialService"}
+                ]}),
+                None,
+            )
+            .unwrap(),
+        ));
+        assert_eq!(received_physical(&complete_world, 256, "").unwrap(), None);
+        assert_eq!(override_name(&complete_world, "service", 256).unwrap(), "Plastic");
+
+        let synthesized = Rc::new(RefCell::new(
+            world::World::from_snapshot(
+                &json!({"version":1,"sequence":0,"initial_replication_complete":true,"services":{"MaterialService":"service"},"nodes":[
+                    {"id":"service","class_name":"MaterialService","name":"MaterialService","server_owned":false}
+                ]}),
+                None,
+            )
+            .unwrap(),
+        ));
+        assert_eq!(received_physical(&synthesized, 256, "").unwrap(), None);
+        assert_eq!(override_name(&synthesized, "service", 256).unwrap(), "Plastic");
+
+        let non_string = Rc::new(RefCell::new(
+            world::World::from_snapshot(
+                &json!({"version":1,"sequence":0,"initial_replication_complete":true,"services":{"MaterialService":"service"},"nodes":[
+                    {"id":"service","class_name":"MaterialService","name":"MaterialService","received_creation_complete":true,"properties":{"PlasticName":42}}
+                ]}),
+                None,
+            )
+            .unwrap(),
+        ));
+        assert!(received_physical(&non_string, 256, "").is_err());
+        assert!(override_name(&non_string, "service", 256).is_err());
+    }
 }
 
 pub(super) fn named_variant(ctx: &WorldRef, material: i64, name: &str) -> mlua::Result<Option<String>> {

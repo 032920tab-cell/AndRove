@@ -42,7 +42,12 @@ pub fn default_settings() -> Value {
         "launch": {
             "lightweight": false,
             "physics": true,
-            "lua_memory_mib": 64,
+            // Script-heavy games (e.g. Brookhaven: ~2400 scripts, ~10 MB of
+            // bytecode) exhaust a smaller Luau heap within seconds and the VM
+            // raises "not enough memory", ending the session ~7 s in. 512 MiB
+            // (the clamp max) holds them; the cap is a soft allocator ceiling,
+            // so lighter games never reserve it.
+            "lua_memory_mib": 512,
             "minutes": 60,
             "stagger_seconds": 6,
             "auto_rejoin": true,
@@ -50,7 +55,7 @@ pub fn default_settings() -> Value {
             "server_mode": "any"
         },
         "execution": { "autoexec": true, "clear_on_run": false },
-        "appearance": { "accent": "lavender", "cursor": true, "grain": true, "reduced_motion": false, "sounds": true },
+        "appearance": { "accent": "amber", "cursor": true, "grain": true, "reduced_motion": false, "sounds": true },
         "onboarding": { "completed": false, "skipped": false },
         // The HWID clients send as Rove-Fingerprint (UNC request headers).
         // Empty until Rove picks one; then it stays until the user changes it.

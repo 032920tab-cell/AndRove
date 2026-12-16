@@ -2384,6 +2384,14 @@ impl World {
                 super::lifecycle::apply_catalog_update(&mut self.script_catalog, value).map_err(|e| e.to_string())?;
                 continue;
             }
+            if key == "session_stats" && value.get("render_observed").is_none() {
+                if let Some(render) = self.snapshot.get(key).and_then(|s| s.get("render_observed")).cloned() {
+                    let mut stats = value.as_object().cloned().unwrap_or_default();
+                    stats.insert("render_observed".into(), render);
+                    self.snapshot.insert(key.clone(), Json::Object(stats));
+                    continue;
+                }
+            }
             self.snapshot.insert(key.clone(), value.clone());
         }
         if services_might_change && !self.services.is_empty() {
@@ -4740,6 +4748,21 @@ fn read_entry_property(
 fn session_property(world: &World, class_name: &str, key: &str) -> Option<Json> {
     match (class_name, key) {
         ("Stats", key) => {
+            let render_field = match key {
+                "RenderCPUFrameTime" => Some("cpuFrameMs"),
+                "RenderGPUFrameTime" => Some("gpuFrameMs"),
+                "SceneDrawcallCount" => Some("drawCalls"),
+                "SceneTriangleCount" => Some("triangles"),
+                _ => None,
+            };
+            if let Some(field) = render_field {
+                let observed = world.snapshot.get("session_stats")?.get("render_observed")?.get(field)?;
+                return if matches!(field, "drawCalls" | "triangles") {
+                    observed.as_u64().map(Json::from)
+                } else {
+                    observed.as_f64().filter(|x| x.is_finite() && *x >= 0.).map(Json::from)
+                };
+            }
             let field = match key {
                 "DataReceiveKbps" => "data_receive_kbps",
                 "DataSendKbps" => "data_send_kbps",
@@ -6523,7 +6546,7 @@ pub fn bump_local_revision(ctx: &WorldRef, id: &str) -> mlua::Result<u64> {
 fn class_parents() -> &'static HashMap<String, Vec<String>> {
     static PARENTS: OnceLock<HashMap<String, Vec<String>>> = OnceLock::new();
     PARENTS.get_or_init(|| {
-        let bytes = include_str!("../../../runtime/class-parents-745.json");
+        let bytes = include_str!("../../../runtime/class-parents-751.json");
         let mut parents = serde_json::from_str::<Json>(bytes)
             .ok()
             .and_then(|v| v.get("parents").cloned())
@@ -6901,6 +6924,21 @@ pub(super) fn create_with_tags(
     tags: &[String],
 ) -> mlua::Result<Value> {
     let description = creatable_description(lua, class)?;
+    create_described(lua, ctx, class, parent, initial, attributes, tags, description)
+}
+
+pub(crate) fn create_internal_instance(lua: &Lua, ctx: &WorldRef, class: &str, parent: Option<&str>) -> mlua::Result<Value> {
+    if !super::enums::api_class_exists(class) {
+        return Err(mlua::Error::RuntimeError(format!("Unknown internal class {class}")));
+    }
+    create_described(lua, ctx, class, parent, None, None, &[], constructor_class(class).unwrap_or(&Json::Null))
+}
+
+fn create_described(
+    lua: &Lua, ctx: &WorldRef, class: &str, parent: Option<&str>,
+    initial: Option<(&str, JsonMap<String, Json>)>,
+    attributes: Option<&JsonMap<String, Json>>, tags: &[String], description: &'static Json,
+) -> mlua::Result<Value> {
     let parent = parent.map(ToOwned::to_owned);
     // Roblox accepts a destroyed parent here (Instance.new("Folder", gone)
     // parents the new instance to it); only an unknown instance is an error.
@@ -7156,6 +7194,10 @@ fn local_service_supported(class: &str) -> bool {
             | "JointsService"
             | "EncodingService"
             | "ReflectionService"
+            | "NavigationService"
+            | "RbxAnalyticsService"
+            | "EventIngestService"
+            | "TelemetryService"
             | "PathfindingService"
             | "CorePackages"
             | "SharedTableRegistry"

@@ -25,12 +25,23 @@ pub(super) fn last_frame(lua: &Lua, ctx: &world::WorldRef) -> Option<FrameStats>
 
 pub(crate) fn install_world(ctx: &world::WorldRef) {
     local_physics::install_world(ctx);
-    for key in ["FrameTime", "HeartbeatTime", "HeartbeatTimeMs", "PhysicsStepTime", "PhysicsStepTimeMs"] {
+    for key in [
+        "FrameTime",
+        "HeartbeatTime",
+        "HeartbeatTimeMs",
+        "PhysicsStepTime",
+        "PhysicsStepTimeMs",
+    ] {
         world::register_keyed_getter(ctx, key, frame_stat);
     }
 }
 
-fn frame_stat(lua: &Lua, ctx: &world::WorldRef, id: &str, key: &str) -> mlua::Result<Option<Value>> {
+fn frame_stat(
+    lua: &Lua,
+    ctx: &world::WorldRef,
+    id: &str,
+    key: &str,
+) -> mlua::Result<Option<Value>> {
     if ctx.borrow().nodes.class_name(id) != Some("Stats") {
         return Ok(None);
     }
@@ -138,11 +149,19 @@ fn enforced_interval(lua: &Lua) -> Option<f64> {
 #[derive(Default)]
 struct Timings(std::collections::BTreeMap<&'static str, crate::stage_timing::StageTiming>);
 fn observe(lua: &Lua, name: &'static str, started: Instant) {
-    if lua.app_data_ref::<Timings>().is_none() { lua.set_app_data(Timings::default()); }
-    lua.app_data_mut::<Timings>().unwrap().0.entry(name).or_default().observe(started);
+    if lua.app_data_ref::<Timings>().is_none() {
+        lua.set_app_data(Timings::default());
+    }
+    lua.app_data_mut::<Timings>()
+        .unwrap()
+        .0
+        .entry(name)
+        .or_default()
+        .observe(started);
 }
 pub(crate) fn timings(lua: &Lua) -> serde_json::Value {
-    lua.app_data_ref::<Timings>().map_or(serde_json::Value::Null, |v| serde_json::json!(v.0))
+    lua.app_data_ref::<Timings>()
+        .map_or(serde_json::Value::Null, |v| serde_json::json!(v.0))
 }
 
 #[derive(Default)]
@@ -193,7 +212,8 @@ pub(crate) fn step(
         scheduler::frame_callback_unfinished(scheduler, thread, *yields)
     });
     if !admission.callbacks.is_empty()
-        || enforced_interval(lua).is_some_and(|min_dt| admission.credit < min_dt - cap_tolerance(min_dt))
+        || enforced_interval(lua)
+            .is_some_and(|min_dt| admission.credit < min_dt - cap_tolerance(min_dt))
     {
         // VM preemption is not a script yield. Finish the already admitted
         // frame (or wait for the configured FPS interval) before producing
@@ -325,7 +345,11 @@ pub(crate) fn step(
         scripts: result.execution_time.as_secs_f64(),
         render,
     });
-    lua.set_app_data(FrameAdmission { callbacks: callbacks.into_inner(), elapsed: 0.0, credit });
+    lua.set_app_data(FrameAdmission {
+        callbacks: callbacks.into_inner(),
+        elapsed: 0.0,
+        credit,
+    });
     Ok(result)
 }
 
@@ -338,17 +362,31 @@ mod tests {
         let lua = Lua::new();
         let scheduler = Rc::new(RefCell::new(scheduler::Scheduler::new()));
         scheduler::install(&lua, &scheduler).unwrap();
-        let ctx = Rc::new(RefCell::new(world::World::from_snapshot(&serde_json::json!({
+        let ctx = Rc::new(RefCell::new(
+            world::World::from_snapshot(
+                &serde_json::json!({
             "version":1,"sequence":0,"services":{"RunService":"run"},"nodes":[
                 {"id":"game","class_name":"DataModel","name":"game"},
                 {"id":"run","class_name":"RunService","name":"RunService","parent":"game"}
             ]
-        }), None).unwrap()));
+                }),
+                None,
+            )
+            .unwrap(),
+        ));
         super::super::install_bindings(&lua, &ctx).unwrap();
-        lua.globals().set("native_work", lua.create_function(|_, ()| {
-            std::thread::sleep(Duration::from_millis(3)); Ok(())
-        }).unwrap()).unwrap();
-        lua.load(r#"
+        lua.globals()
+            .set(
+                "native_work",
+                lua.create_function(|_, ()| {
+                    std::thread::sleep(Duration::from_millis(3));
+                    Ok(())
+                })
+                .unwrap(),
+            )
+            .unwrap();
+        lua.load(
+            r#"
             counts={}; ordinary=0
             for i=1,8 do
                 counts[i]=0
@@ -357,13 +395,26 @@ mod tests {
                 end)
             end
             task.spawn(function() ordinary=ordinary+1 end)
-        "#).exec().unwrap();
+        "#,
+        )
+        .exec()
+        .unwrap();
         for _ in 0..50 {
-            let report = step(&lua,&ctx,&scheduler,Instant::now(),0.01,Duration::from_millis(2)).unwrap();
+            let report = step(
+                &lua,
+                &ctx,
+                &scheduler,
+                Instant::now(),
+                0.01,
+                Duration::from_millis(2),
+            )
+            .unwrap();
             assert!(report.errors.is_empty(), "{:?}", report.errors);
             assert!(scheduler::snapshot(&scheduler).active_tasks <= 9);
         }
-        lua.load("assert(ordinary==1); for _,n in counts do assert(n>=3) end").exec().unwrap();
+        lua.load("assert(ordinary==1); for _,n in counts do assert(n>=3) end")
+            .exec()
+            .unwrap();
     }
 
     #[test]
@@ -423,33 +474,59 @@ mod tests {
         let lua = Lua::new();
         let scheduler = Rc::new(RefCell::new(scheduler::Scheduler::new()));
         scheduler::install(&lua, &scheduler).unwrap();
-        let ctx = Rc::new(RefCell::new(world::World::from_snapshot(&serde_json::json!({
+        let ctx = Rc::new(RefCell::new(
+            world::World::from_snapshot(
+                &serde_json::json!({
             "version":1,"sequence":0,"services":{"RunService":"run"},"nodes":[
                 {"id":"game","class_name":"DataModel","name":"game"},
                 {"id":"run","class_name":"RunService","name":"RunService","parent":"game"}
             ]
-        }), None).unwrap()));
+                }),
+                None,
+            )
+            .unwrap(),
+        ));
         super::super::install_bindings(&lua, &ctx).unwrap();
-        lua.globals().set("native_overrun", lua.create_function(|_, ()| {
+        lua.globals()
+            .set(
+                "native_overrun",
+                lua.create_function(|_, ()| {
             // A native engine call cannot be interrupted mid-call. Deliberately
             // exceed the whole frame slice to exercise the starvation case.
             std::thread::sleep(Duration::from_millis(20));
             Ok(())
-        }).unwrap()).unwrap();
-        lua.load(r#"
+                })
+                .unwrap(),
+            )
+            .unwrap();
+        lua.load(
+            r#"
             ordinary_count=0; simulation_count=0; heartbeat_count=0
             local run=game:GetService('RunService')
             run.PreAnimation:Connect(native_overrun)
             run.PreSimulation:Connect(function() simulation_count+=1 end)
             run.Heartbeat:Connect(function() heartbeat_count+=1 end)
             task.spawn(function() ordinary_count+=1 end)
-        "#).exec().unwrap();
-        let report = step(&lua, &ctx, &scheduler, Instant::now(), 1.0/60.0,
-            Duration::from_millis(6)).unwrap();
+        "#,
+        )
+        .exec()
+        .unwrap();
+        let report = step(
+            &lua,
+            &ctx,
+            &scheduler,
+            Instant::now(),
+            1.0 / 60.0,
+            Duration::from_millis(6),
+        )
+        .unwrap();
         assert!(report.errors.is_empty(), "{:?}", report.errors);
         assert!(report.execution_time >= Duration::from_millis(20));
-        lua.load("assert(ordinary_count==1); assert(simulation_count==1); assert(heartbeat_count==1)")
-            .exec().unwrap();
+        lua.load(
+            "assert(ordinary_count==1); assert(simulation_count==1); assert(heartbeat_count==1)",
+        )
+        .exec()
+        .unwrap();
     }
 
     #[test]
@@ -580,23 +657,59 @@ mod tests {
             .exec()
             .unwrap();
         // 20 ms + 20 ms < 50 ms (20 FPS): ordinary tasks advance immediately, frame waits.
-        step(&lua, &ctx, &scheduler, started, 0.02, Duration::from_millis(20)).unwrap();
-        lua.load("assert(spawned == 1 and frames == 0)").exec().unwrap();
-        step(&lua, &ctx, &scheduler, started, 0.02, Duration::from_millis(20)).unwrap();
+        step(
+            &lua,
+            &ctx,
+            &scheduler,
+            started,
+            0.02,
+            Duration::from_millis(20),
+        )
+        .unwrap();
+        lua.load("assert(spawned == 1 and frames == 0)")
+            .exec()
+            .unwrap();
+        step(
+            &lua,
+            &ctx,
+            &scheduler,
+            started,
+            0.02,
+            Duration::from_millis(20),
+        )
+        .unwrap();
         lua.load("assert(frames == 0)").exec().unwrap();
         // Crossing 50 ms admits the frame with the accumulated delta.
-        step(&lua, &ctx, &scheduler, started, 0.015, Duration::from_millis(20)).unwrap();
+        step(
+            &lua,
+            &ctx,
+            &scheduler,
+            started,
+            0.015,
+            Duration::from_millis(20),
+        )
+        .unwrap();
         lua.load("assert(frames == 1 and math.abs(last_dt - 0.055) < 1e-6)")
             .exec()
             .unwrap();
 
         // Uncapping (`0`) removes the interval gate immediately.
-        lua.load("setfpscap(0); assert(getfpscap() == 0)").exec().unwrap();
+        lua.load("setfpscap(0); assert(getfpscap() == 0)")
+            .exec()
+            .unwrap();
         assert_eq!(
             f64::from_bits(fps_cap_handle(&lua).unwrap().load(Ordering::Acquire)),
             0.0
         );
-        step(&lua, &ctx, &scheduler, started, 0.001, Duration::from_millis(20)).unwrap();
+        step(
+            &lua,
+            &ctx,
+            &scheduler,
+            started,
+            0.001,
+            Duration::from_millis(20),
+        )
+        .unwrap();
         lua.load("assert(frames == 2)").exec().unwrap();
     }
 }

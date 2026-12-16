@@ -611,17 +611,34 @@ pub(crate) fn image_info(raw: &[u8]) -> Result<(&'static str, Option<u32>, Optio
     }
 }
 
-struct DecodedMesh {
-    positions: Box<[f64]>,
-    normals: Box<[f64]>,
-    uv: Box<[f64]>,
-    indices: Box<[u32]>,
-    version: Box<str>,
-    skinned: bool,
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct MeshBone {
+    pub name: Box<str>,
+    pub parent: Option<u16>,
+    pub rotation: [f32; 9],
+    pub position: [f32; 3],
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct MeshInfluence {
+    pub bones: [u16; 4],
+    pub weights: [f32; 4],
+}
+
+#[derive(Clone)]
+pub(crate) struct DecodedMesh {
+    pub positions: Box<[f64]>,
+    pub normals: Box<[f64]>,
+    pub uv: Box<[f64]>,
+    pub indices: Box<[u32]>,
+    pub version: Box<str>,
+    pub skinned: bool,
+    pub bones: Box<[MeshBone]>,
+    pub influences: Box<[MeshInfluence]>,
 }
 
 impl DecodedMesh {
-    fn mesh_value(&self) -> Value {
+    pub(crate) fn mesh_value(&self) -> Value {
         let f64_vec = |slice: &[f64]| -> Value {
             let mut out = Vec::with_capacity(slice.len());
             for &n in slice {
@@ -651,7 +668,7 @@ impl DecodedMesh {
     }
 }
 
-fn decode_mesh(raw: &[u8]) -> Result<DecodedMesh, RenderAssetError> {
+pub(crate) fn decode_mesh(raw: &[u8]) -> Result<DecodedMesh, RenderAssetError> {
     if raw.is_empty() || raw.len() > MAX_MESH_BYTES {
         return Err(RenderAssetError::TooLarge);
     }
@@ -740,7 +757,7 @@ fn decode_mesh_v1(version: &str, body: &[u8]) -> Result<DecodedMesh, RenderAsset
 
     let vertex_count = (face_count * 3) as u32;
     let indices: Vec<u32> = (0..vertex_count).collect();
-    finish_mesh(version, positions, normals, uv, indices, false)
+    finish_mesh(version, positions, normals, uv, indices, false, Vec::new(), Vec::new())
 }
 
 #[inline]
@@ -780,14 +797,14 @@ fn decode_mesh_v2(body: &[u8], version: &str) -> Result<DecodedMesh, RenderAsset
     if header != 12 || !matches!(stride, 36 | 40) || face_stride != 12 {
         return Err(RenderAssetError::InvalidAsset("invalid v2 mesh header"));
     }
-    decode_mesh_records(version, body, header, stride, vertices, faces, 0, false, 0)
+    decode_mesh_records(version, body, header, stride, vertices, faces, 0, false, 0, 0, 0, 0)
 }
 
 fn decode_mesh_binary(version: &str, body: &[u8]) -> Result<DecodedMesh, RenderAssetError> {
     if version == "version 2.00" {
         return decode_mesh_v2(body, version);
     }
-    let (header, stride, vertices, faces, lods, tail, skinned) = match version {
+    let (header, stride, vertices, faces, lods, tail, skinned, bones, names, subsets) = match version {
         "version 3.00" | "version 3.01" => {
             if body.len() < 16 {
                 return Err(RenderAssetError::InvalidAsset("truncated v3 mesh header"));
@@ -808,6 +825,9 @@ fn decode_mesh_binary(version: &str, body: &[u8]) -> Result<DecodedMesh, RenderA
                 lods,
                 0,
                 false,
+                0,
+                0,
+                0,
             )
         }
         "version 4.00" | "version 4.01" | "version 5.00" => {
@@ -837,7 +857,7 @@ fn decode_mesh_binary(version: &str, body: &[u8]) -> Result<DecodedMesh, RenderA
                     .checked_add(le_u32(body, 28)? as usize)
                     .ok_or(RenderAssetError::TooLarge)?;
             }
-            (header, 40, vertices, faces, lods, tail, bones > 0)
+            (header, 40, vertices, faces, lods, tail, bones > 0, bones, names, subsets)
         }
         _ => return Err(RenderAssetError::InvalidAsset("unsupported mesh version")),
     };
@@ -845,8 +865,32 @@ fn decode_mesh_binary(version: &str, body: &[u8]) -> Result<DecodedMesh, RenderA
         return Err(RenderAssetError::InvalidAsset("mesh LOD budget exceeded"));
     }
     decode_mesh_records(
-        version, body, header, stride, vertices, faces, lods, skinned, tail,
+        version, body, header, stride, vertices, faces, lods, skinned, tail, bones, names, subsets,
     )
+}
+
+struct MeshSubset {
+    vertices: std::ops::Range<u32>,
+    bones: Vec<u16>,
+}
+
+fn resolve_influence(vertex: u32, slots: [u8; 4], weights: [u8; 4], subsets: &[MeshSubset], bone_count: usize) -> MeshInfluence {
+    let mut influence = MeshInfluence::default();
+    let subset = subsets.iter().find(|subset| subset.vertices.contains(&vertex));
+    for index in 0..4 {
+        if weights[index] == 0 {
+            continue;
+        }
+        let bone = match subset {
+            Some(subset) => subset.bones.get(slots[index] as usize).copied(),
+            None => Some(slots[index] as u16),
+        };
+        if let Some(bone) = bone.filter(|bone| *bone != u16::MAX && (*bone as usize) < bone_count) {
+            influence.bones[index] = bone;
+            influence.weights[index] = weights[index] as f32 / 255.0;
+        }
+    }
+    influence
 }
 
 fn decode_mesh_records(
@@ -859,6 +903,9 @@ fn decode_mesh_records(
     lods: usize,
     skinned: bool,
     tail: usize,
+    bone_count: usize,
+    names_size: usize,
+    subset_count: usize,
 ) -> Result<DecodedMesh, RenderAssetError> {
     if vertices == 0 || vertices > MAX_VERTICES || faces == 0 || faces > MAX_FACES {
         return Err(RenderAssetError::InvalidAsset(
@@ -936,7 +983,63 @@ fn decode_mesh_records(
             indices.push(index);
         }
     }
-    finish_mesh(version, positions, normals, uv, indices, skinned)
+    let mut bones = Vec::new();
+    let mut influences = vec![MeshInfluence::default(); vertices];
+    if skinned {
+        let envelope_start = header.checked_add(vertices.checked_mul(stride).ok_or(RenderAssetError::TooLarge)?)
+            .ok_or(RenderAssetError::TooLarge)?;
+        let bone_start = lod_start.checked_add(lods.checked_mul(4).ok_or(RenderAssetError::TooLarge)?)
+            .ok_or(RenderAssetError::TooLarge)?;
+        let names_start = bone_start.checked_add(bone_count.checked_mul(60).ok_or(RenderAssetError::TooLarge)?)
+            .ok_or(RenderAssetError::TooLarge)?;
+        let subset_start = names_start.checked_add(names_size).ok_or(RenderAssetError::TooLarge)?;
+        let names = body.get(names_start..names_start.checked_add(names_size).ok_or(RenderAssetError::TooLarge)?)
+            .ok_or(RenderAssetError::InvalidAsset("truncated bone names"))?;
+        bones.reserve(bone_count);
+        for index in 0..bone_count {
+            let offset = bone_start + index * 60;
+            let name_offset = le_u32(body, offset)? as usize;
+            let tail = names.get(name_offset..).unwrap_or_default();
+            let end = tail.iter().position(|byte| *byte == 0).unwrap_or(tail.len());
+            let parent = match le_u16(body, offset + 4)? {
+                u16::MAX => None,
+                parent => Some(parent),
+            };
+            let mut rotation = [0.0; 9];
+            for (component, slot) in rotation.iter_mut().enumerate() {
+                *slot = f32_at(body, offset + 12 + component * 4)? as f32;
+            }
+            let mut position = [0.0; 3];
+            for (component, slot) in position.iter_mut().enumerate() {
+                *slot = f32_at(body, offset + 48 + component * 4)? as f32;
+            }
+            bones.push(MeshBone {
+                name: String::from_utf8_lossy(&tail[..end]).into_owned().into_boxed_str(),
+                parent,
+                rotation,
+                position,
+            });
+        }
+        let mut subsets = Vec::with_capacity(subset_count);
+        for index in 0..subset_count {
+            let offset = subset_start + index * 72;
+            let vertex_start = le_u32(body, offset + 8)?;
+            let vertex_end = vertex_start.saturating_add(le_u32(body, offset + 12)?);
+            let declared = (le_u32(body, offset + 16)? as usize).min(26);
+            let mut subset_bones = Vec::with_capacity(declared);
+            for bone in 0..declared {
+                subset_bones.push(le_u16(body, offset + 20 + bone * 2)?);
+            }
+            subsets.push(MeshSubset { vertices: vertex_start..vertex_end, bones: subset_bones });
+        }
+        for (vertex, influence) in influences.iter_mut().enumerate() {
+            let offset = envelope_start + vertex * 8;
+            let slots = std::array::from_fn(|index| body[offset + index]);
+            let weights = std::array::from_fn(|index| body[offset + 4 + index]);
+            *influence = resolve_influence(vertex as u32, slots, weights, &subsets, bone_count);
+        }
+    }
+    finish_mesh(version, positions, normals, uv, indices, skinned, bones, influences)
 }
 
 fn finish_mesh(
@@ -946,6 +1049,8 @@ fn finish_mesh(
     uv: Vec<f64>,
     indices: Vec<u32>,
     skinned: bool,
+    bones: Vec<MeshBone>,
+    influences: Vec<MeshInfluence>,
 ) -> Result<DecodedMesh, RenderAssetError> {
     if indices.is_empty()
         || positions
@@ -963,6 +1068,8 @@ fn finish_mesh(
         indices: indices.into_boxed_slice(),
         version: version.into(),
         skinned,
+        bones: bones.into_boxed_slice(),
+        influences: influences.into_boxed_slice(),
     })
 }
 fn le_u16(raw: &[u8], i: usize) -> Result<u16, RenderAssetError> {
@@ -1185,6 +1292,92 @@ mod tests {
         v5.extend_from_slice(&0u32.to_le_bytes());
         v5.extend(vertex_block(40));
         assert_eq!(&*decode_mesh(&v5).unwrap().version, "version 5.00");
+    }
+
+    #[test]
+    fn decodes_skinning_bones_and_subset_weights() {
+        let mut bytes = b"version 4.00\n".to_vec();
+        bytes.extend_from_slice(&24u16.to_le_bytes());
+        bytes.extend_from_slice(&0u16.to_le_bytes());
+        bytes.extend_from_slice(&4u32.to_le_bytes());
+        bytes.extend_from_slice(&2u32.to_le_bytes());
+        bytes.extend_from_slice(&0u16.to_le_bytes());
+        bytes.extend_from_slice(&2u16.to_le_bytes());
+        bytes.extend_from_slice(&11u32.to_le_bytes());
+        bytes.extend_from_slice(&2u16.to_le_bytes());
+        bytes.extend_from_slice(&[0, 0]);
+        for vertex in 0..4 {
+            for component in 0..8 {
+                let value = if component == 0 { vertex as f32 } else if component == 4 { 1.0 } else { 0.0 };
+                bytes.extend_from_slice(&value.to_le_bytes());
+            }
+            bytes.extend_from_slice(&[0; 8]);
+        }
+        for (slots, weights) in [
+            ([0, 0, 0, 0], [255, 0, 0, 0]),
+            ([0, 1, 0, 0], [128, 127, 0, 0]),
+            ([0, 1, 0, 0], [51, 204, 0, 0]),
+            ([9, 0, 0, 0], [255, 0, 0, 0]),
+        ] {
+            bytes.extend_from_slice(&slots);
+            bytes.extend_from_slice(&weights);
+        }
+        for _ in 0..2 {
+            for index in [0u32, 1, 2] {
+                bytes.extend_from_slice(&index.to_le_bytes());
+            }
+        }
+        let mut bone_records = Vec::new();
+        let mut names = Vec::new();
+        for (index, (name, parent)) in [(b"Root\0".as_slice(), u16::MAX), (b"Child\0".as_slice(), 0)].into_iter().enumerate() {
+            bone_records.extend_from_slice(&(names.len() as u32).to_le_bytes());
+            names.extend_from_slice(name);
+            bone_records.extend_from_slice(&parent.to_le_bytes());
+            bone_records.extend_from_slice(&parent.to_le_bytes());
+            bone_records.extend_from_slice(&0f32.to_le_bytes());
+            for component in 0..9 {
+                bone_records.extend_from_slice(&(if component % 4 == 0 { 1.0f32 } else { 0.0 }).to_le_bytes());
+            }
+            bone_records.extend_from_slice(&(index as f32).to_le_bytes());
+            bone_records.extend_from_slice(&1f32.to_le_bytes());
+            bone_records.extend_from_slice(&0f32.to_le_bytes());
+        }
+        bytes.extend_from_slice(&bone_records);
+        bytes.extend_from_slice(&names);
+        for subset in 0..2u32 {
+            bytes.extend_from_slice(&(subset as u32).to_le_bytes());
+            bytes.extend_from_slice(&1u32.to_le_bytes());
+            bytes.extend_from_slice(&(subset * 2).to_le_bytes());
+            bytes.extend_from_slice(&2u32.to_le_bytes());
+            bytes.extend_from_slice(&2u32.to_le_bytes());
+            for slot in 0..26 {
+                let bone = match (subset, slot) {
+                    (0, 0) => 0,
+                    (0, 1) => 1,
+                    (1, 0) => 1,
+                    (1, 1) => 0,
+                    _ => u16::MAX,
+                };
+                bytes.extend_from_slice(&bone.to_le_bytes());
+            }
+        }
+        let mesh = decode_mesh(&bytes).unwrap();
+        assert_eq!(mesh.bones.len(), 2);
+        assert_eq!(&*mesh.bones[0].name, "Root");
+        assert_eq!(&*mesh.bones[1].name, "Child");
+        assert_eq!(mesh.bones[1].parent, Some(0));
+        assert_eq!(mesh.bones[1].position, [1.0, 1.0, 0.0]);
+        assert_eq!(mesh.influences.len(), 4);
+        assert_eq!(mesh.influences[0].bones[0], 0);
+        assert_eq!(mesh.influences[0].weights[0], 1.0);
+        assert_eq!(mesh.influences[1].bones, [0, 1, 0, 0]);
+        assert_eq!(mesh.influences[2].bones, [1, 0, 0, 0]);
+        assert!((mesh.influences[2].weights[0] - 0.2).abs() < 0.001);
+        assert!((mesh.influences[2].weights[1] - 0.8).abs() < 0.001);
+        assert_eq!(mesh.influences[3], MeshInfluence::default());
+        let direct = resolve_influence(0, [1, 0, 0, 0], [255, 0, 0, 0], &[], 2);
+        assert_eq!(direct.bones[0], 1);
+        assert_eq!(direct.weights[0], 1.0);
     }
 
     #[test]

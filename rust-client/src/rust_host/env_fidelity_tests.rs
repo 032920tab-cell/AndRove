@@ -48,7 +48,8 @@ fn run(lua: &Lua, sched: &scheduler::SchedulerRef, source: &str) {
     lua.globals().set("__done", false).unwrap();
     let source = format!("{source}\n__done = true");
     let f = lua.load(&source).into_function().unwrap();
-    scheduler::enqueue_with_policy(lua, f, MultiValue::new(), scheduler::TaskPolicy::default()).unwrap();
+    scheduler::enqueue_with_policy(lua, f, MultiValue::new(), scheduler::TaskPolicy::default())
+        .unwrap();
     for _ in 0..20 {
         let report = scheduler::step(lua, sched, Instant::now(), Duration::from_millis(50));
         assert!(report.errors.is_empty(), "{:?}", report.errors);
@@ -62,7 +63,10 @@ fn run(lua: &Lua, sched: &scheduler::SchedulerRef, source: &str) {
 #[test]
 fn collectgarbage_accepts_only_count_and_answers_whole_kilobytes() {
     let (lua, _ctx, sched) = setup();
-    run(&lua, &sched, r#"
+    run(
+        &lua,
+        &sched,
+        r#"
         local c = collectgarbage("count")
         assert(c == math.floor(c) and c > 0, "whole KB")
         local function msg(...) local ok, e = pcall(collectgarbage, ...) assert(not ok) return tostring(e) end
@@ -72,7 +76,8 @@ fn collectgarbage_accepts_only_count_and_answers_whole_kilobytes() {
         assert(msg(nil) == "invalid argument #1 to 'collectgarbage' (string expected, got nil)")
         assert(msg({}) == "invalid argument #1 to 'collectgarbage' (string expected, got table)")
         assert(collectgarbage("count", 5) > 0)
-    "#);
+    "#,
+    );
 }
 
 #[test]
@@ -110,7 +115,10 @@ fn feature_sessions_recheck_capability_on_each_read() {
 #[test]
 fn game_scripts_lack_plugin_and_internal_test_capabilities() {
     let (lua, _ctx, sched) = setup();
-    run(&lua, &sched, r#"
+    run(
+        &lua,
+        &sched,
+        r#"
         setthreadidentity(2)
         local run = game:GetService("RunService")
         local function msg(f) local ok, e = pcall(f) assert(not ok) return tostring(e) end
@@ -124,13 +132,17 @@ fn game_scripts_lack_plugin_and_internal_test_capabilities() {
         assert(msg(function() return Instance.new("VideoFrame").MaximumResolution end) == "The current thread cannot read 'MaximumResolution' (lacking capability InternalTest)")
         setthreadidentity(8)
         assert(settings().ClassName == "GlobalSettings")
-    "#);
+    "#,
+    );
 }
 
 #[test]
 fn bind_to_render_step_casts_arguments_like_reflection() {
     let (lua, _ctx, sched) = setup();
-    run(&lua, &sched, r#"
+    run(
+        &lua,
+        &sched,
+        r#"
         local run = game:GetService("RunService")
         local f = function() end
         local function msg(...) local ok, e = pcall(run.BindToRenderStep, run, ...) assert(not ok) return tostring(e) end
@@ -152,7 +164,8 @@ fn bind_to_render_step_casts_arguments_like_reflection() {
         assert(not ok and tostring(e) == "Argument 1 missing or nil")
         assert(pcall(run.UnbindFromRenderStep, run, 1))
         assert(pcall(run.UnbindFromRenderStep, run, "nope"))
-    "#);
+    "#,
+    );
 }
 
 #[test]
@@ -221,7 +234,10 @@ fn memory_tags_track_owned_storage_instead_of_fixed_rss_shares() {
 #[test]
 fn stats_count_instances_and_workspace_parts_and_cast_memory_tags() {
     let (lua, _ctx, sched) = setup();
-    run(&lua, &sched, r#"
+    run(
+        &lua,
+        &sched,
+        r#"
         local stats = game:GetService("Stats")
         assert(stats.InstanceCount >= 13, stats.InstanceCount)
         local before = stats.InstanceCount
@@ -241,7 +257,20 @@ fn stats_count_instances_and_workspace_parts_and_cast_memory_tags() {
         for _, v in { Enum.DeveloperMemoryTag.Gui, "Gui", 2.5, 5 } do
             assert(type(stats:GetMemoryUsageMbForTag(v)) == "number")
         end
-    "#);
+        local total = stats:GetTotalMemoryUsageMb()
+        assert(total > 0 and total < math.huge, total)
+        assert(stats:GetMemoryUsageMbForTag("LuaHeap") > 0)
+        assert(stats:GetMemoryUsageMbForTag("Instances") > 0)
+        for _, tag in ipairs(Enum.DeveloperMemoryTag:GetEnumItems()) do
+            local mb = stats:GetMemoryUsageMbForTag(tag)
+            assert(mb >= 0 and mb <= total, tag.Name .. "=" .. mb)
+        end
+        -- This fixture has no renderer. A live frame is covered by services_tests.
+        assert(stats.RenderCPUFrameTime == 0 and stats.RenderGPUFrameTime == 0)
+        assert(stats.SceneDrawcallCount == 0 and stats.SceneTriangleCount == 0)
+        assert(stats.UI2DDrawcallCount == 0 and stats.UI2DTriangleCount == 0)
+    "#,
+    );
 }
 
 #[test]
@@ -273,7 +302,10 @@ fn camera_settings_reflect_local_writes_and_repeated_camera_setup() {
 #[test]
 fn client_settings_and_menus_answer_like_a_desktop_client() {
     let (lua, _ctx, sched) = setup();
-    run(&lua, &sched, r#"
+    run(
+        &lua,
+        &sched,
+        r#"
         local gs = UserSettings():GetService("UserGameSettings")
         -- CameraInput multiplies vertical rotation by this; 0 froze it.
         assert(gs:GetCameraYInvertValue() == 1 and gs:GetCameraYInvertValue(1) == 1)
@@ -305,7 +337,8 @@ fn client_settings_and_menus_answer_like_a_desktop_client() {
         assert(game:GetService("UserInputService"):IsGamepadButtonDown(Enum.UserInputType.Gamepad1, Enum.KeyCode.ButtonA) == false)
         local vr = game:GetService("VRService")
         assert(vr.GuiInputUserCFrame == Enum.UserCFrame.Head and vr.ThirdPersonFollowCamEnabled == true)
-    "#);
+    "#,
+    );
 }
 
 /// Roblox (checked on a server): a camera outside the Workspace stays current; after
@@ -314,7 +347,10 @@ fn client_settings_and_menus_answer_like_a_desktop_client() {
 #[test]
 fn current_camera_is_replaced_a_frame_after_nil_or_destroy() {
     let (lua, ctx, sched) = setup();
-    run(&lua, &sched, r#"
+    run(
+        &lua,
+        &sched,
+        r#"
         local first = workspace.CurrentCamera
         assert(first and first.Parent == workspace)
         local loose = Instance.new("Camera")
@@ -322,25 +358,38 @@ fn current_camera_is_replaced_a_frame_after_nil_or_destroy() {
         assert(workspace.CurrentCamera == loose and loose.Parent == nil)
         workspace.CurrentCamera = nil
         assert(workspace.CurrentCamera == nil)
-    "#);
+    "#,
+    );
     super::camera::ensure_current_camera(&lua, &ctx).unwrap();
-    run(&lua, &sched, r#"
+    run(
+        &lua,
+        &sched,
+        r#"
         local second = workspace.CurrentCamera
         assert(second ~= nil and second:IsA("Camera") and second.Parent == workspace)
         assert(second.CameraType == Enum.CameraType.Custom)
         second:Destroy()
         assert(workspace.CurrentCamera == second)
         __destroyed = second
-    "#);
+    "#,
+    );
     super::camera::ensure_current_camera(&lua, &ctx).unwrap();
-    run(&lua, &sched, r#"
+    run(
+        &lua,
+        &sched,
+        r#"
         local third = workspace.CurrentCamera
         assert(third ~= nil and third ~= __destroyed and third.Parent == workspace)
         local loose = Instance.new("Camera")
         workspace.CurrentCamera = loose
-    "#);
+    "#,
+    );
     super::camera::ensure_current_camera(&lua, &ctx).unwrap();
-    run(&lua, &sched, r#"assert(workspace.CurrentCamera.Parent == nil)"#);
+    run(
+        &lua,
+        &sched,
+        r#"assert(workspace.CurrentCamera.Parent == nil)"#,
+    );
 }
 
 #[test]
@@ -379,17 +428,29 @@ fn physics_rate_and_jobs_follow_completed_frames_not_scheduler_polls() {
 fn stats_frame_times_are_measured_each_frame() {
     let (lua, ctx, sched) = setup();
     for elapsed in [0.02, 0.015] {
-        let report = super::frame_phases::step(&lua, &ctx, &sched, Instant::now(), elapsed, Duration::from_millis(20)).unwrap();
+        let report = super::frame_phases::step(
+            &lua,
+            &ctx,
+            &sched,
+            Instant::now(),
+            elapsed,
+            Duration::from_millis(20),
+        )
+        .unwrap();
         assert!(report.errors.is_empty(), "{:?}", report.errors);
     }
-    run(&lua, &sched, r#"
+    run(
+        &lua,
+        &sched,
+        r#"
         local stats = game:GetService("Stats")
         assert(stats.FrameTime == 0.015, stats.FrameTime)
         assert(stats.HeartbeatTime > 0 and stats.HeartbeatTime < 1)
         assert(math.abs(stats.HeartbeatTimeMs - stats.HeartbeatTime * 1000) < 1e-9)
         assert(stats.PhysicsStepTime >= 0 and stats.PhysicsStepTimeMs >= 0)
         assert(stats.HeartbeatTimeMs ~= 16.6)
-    "#);
+    "#,
+    );
 }
 
 #[test]
@@ -397,7 +458,10 @@ fn audio_attenuation_curves_follow_roblox() {
     // Each line was checked on a real server with oc-luau (Brookhaven calls
     // AudioEmitter:SetDistanceAttenuation).
     let (lua, _ctx, sched) = setup();
-    run(&lua, &sched, r#"
+    run(
+        &lua,
+        &sched,
+        r#"
         local function dump(t)
             local keys = {}
             for k, v in pairs(t) do table.insert(keys, string.format("%.9g=%.9g", k, v)) end
@@ -435,7 +499,8 @@ fn audio_attenuation_curves_follow_roblox() {
         assert(msg == "AudioListener:SetDistanceAttenuation: numeric key expected.", msg)
         l:SetDistanceAttenuation({[3]=0.5})
         assert(dump(l:GetDistanceAttenuation()) == "3=0.5")
-    "#);
+    "#,
+    );
 }
 
 #[test]
@@ -443,7 +508,10 @@ fn get_core_answers_the_friending_events_core_scripts_register() {
     // CoreScripts' FriendingUtility registers PlayerFriendedEvent and
     // PlayerUnfriendedEvent (BindableEvents) on every client; Brookhaven reads one.
     let (lua, _ctx, sched) = setup();
-    run(&lua, &sched, r#"
+    run(
+        &lua,
+        &sched,
+        r#"
         local sg = game:GetService("StarterGui")
         local friended = sg:GetCore("PlayerFriendedEvent")
         assert(typeof(friended) == "Instance" and friended.ClassName == "BindableEvent")
@@ -454,7 +522,8 @@ fn get_core_answers_the_friending_events_core_scripts_register() {
         assert(type(sg:GetCore("GetBlockedUserIds")) == "table")
         local ok, msg = pcall(function() return sg:GetCore("NotACoreThing") end)
         assert(not ok and msg:find("has not been registered by the CoreScripts", 1, true))
-    "#);
+    "#,
+    );
 }
 
 #[test]
@@ -462,7 +531,10 @@ fn children_named_like_undeclared_signals_are_found_and_require_rejects_non_inst
     // Pet Simulator 99 keeps a ModuleScript named "RenderStepped" and requires
     // folder.RenderStepped: on Roblox a class without that event finds the child.
     let (lua, _ctx, sched) = setup();
-    run(&lua, &sched, r#"
+    run(
+        &lua,
+        &sched,
+        r#"
         local folder = Instance.new("Folder")
         local m = Instance.new("ModuleScript")
         m.Name = "RenderStepped"
@@ -487,7 +559,8 @@ fn children_named_like_undeclared_signals_are_found_and_require_rejects_non_inst
             local ok, msg = pcall(require, v)
             assert(not ok and msg == invalid, tostring(msg))
         end
-    "#);
+    "#,
+    );
 }
 
 #[test]
@@ -496,7 +569,8 @@ fn queued_resumes_of_finished_threads_do_nothing() {
     // closed before the scheduler got to it is skipped without an error; Rove used to
     // report "coroutine is non-resumable" (Steal An Egg).
     let (lua, _ctx, sched) = setup();
-    lua.load(r#"
+    lua.load(
+        r#"
         local a = coroutine.create(function() coroutine.yield() end)
         coroutine.resume(a)
         task.defer(a)
@@ -506,12 +580,18 @@ fn queued_resumes_of_finished_threads_do_nothing() {
         task.delay(0, b)
         coroutine.close(b)
         __statuses = coroutine.status(a) .. "," .. coroutine.status(b)
-    "#).exec().unwrap();
+    "#,
+    )
+    .exec()
+    .unwrap();
     for _ in 0..5 {
         let report = scheduler::step(&lua, &sched, Instant::now(), Duration::from_millis(50));
         assert!(report.errors.is_empty(), "{:?}", report.errors);
     }
-    assert_eq!(lua.globals().get::<String>("__statuses").unwrap(), "dead,dead");
+    assert_eq!(
+        lua.globals().get::<String>("__statuses").unwrap(),
+        "dead,dead"
+    );
 }
 
 #[test]
@@ -520,7 +600,10 @@ fn wait_for_child_timeouts_follow_roblox() {
     // math.huge and a non-number timeOut wait without a limit. Pet Simulator 99 passes
     // math.huge.
     let (lua, _ctx, sched) = setup();
-    run(&lua, &sched, r#"
+    run(
+        &lua,
+        &sched,
+        r#"
         local f = Instance.new("Folder")
         local y = Instance.new("Folder")
         y.Name = "Y"
@@ -532,7 +615,8 @@ fn wait_for_child_timeouts_follow_roblox() {
         assert(f:WaitForChild("Y", math.huge) == y)
         assert(f:WaitForChild("Y", "0.1") == y)
         assert(f:WaitForChild("Y", 1e300) == y)
-    "#);
+    "#,
+    );
 }
 
 #[test]
@@ -540,12 +624,16 @@ fn enum_legacy_names_answer_the_current_item() {
     // Roblox (checked on a server): Enum.Font.GothamSemibold is Enum.Font.GothamMedium
     // (value 18), from the API dump's LegacyNames; Pet Simulator 99 uses it.
     let (lua, _ctx, sched) = setup();
-    run(&lua, &sched, r#"
+    run(
+        &lua,
+        &sched,
+        r#"
         assert(Enum.Font.GothamSemibold == Enum.Font.GothamMedium)
         assert(Enum.Font.GothamSemibold.Value == 18)
         assert(Enum.RaycastFilterType.Blacklist == Enum.RaycastFilterType.Exclude)
         assert(Enum.KeyCode.Unknown == Enum.KeyCode.None)
-    "#);
+    "#,
+    );
 }
 
 #[test]
@@ -553,25 +641,291 @@ fn gamepad_cursor_methods_answer_like_a_client_without_a_gamepad() {
     // Roblox (checked on a server): both succeed and the cursor stays off; a value that
     // is no Instance fails the cast. Pet Simulator 99's TabController calls them.
     let (lua, _ctx, sched) = setup();
-    run(&lua, &sched, r#"
+    run(
+        &lua,
+        &sched,
+        r#"
         local g = game:GetService("GamepadService")
         g:DisableGamepadCursor()
         g:EnableGamepadCursor(nil)
         g:EnableGamepadCursor(Instance.new("Frame"))
         local ok, msg = pcall(function() g:EnableGamepadCursor("x") end)
         assert(not ok and msg == "Unable to cast value to Object", tostring(msg))
-    "#);
+    "#,
+    );
 }
 
 #[test]
 fn enum_types_have_no_name_member() {
     // Roblox (checked on a server): Enum.SortOrder.Name is the EnumItem named Name.
     let (lua, _ctx, sched) = setup();
-    run(&lua, &sched, r#"
+    run(
+        &lua,
+        &sched,
+        r#"
         assert(typeof(Enum.SortOrder.Name) == "EnumItem" and Enum.SortOrder.Name.Value == 0)
         local ok, msg = pcall(function() return Enum.KeyCode.Name end)
         assert(not ok and msg == 'Name is not a valid member of "Enum.KeyCode"', tostring(msg))
-    "#);
+    "#,
+    );
+}
+
+#[test]
+fn debug_getupvalues_and_setupvalue_accept_live_stack_levels_and_reject_c_frames() {
+    let (lua, _ctx, sched) = setup();
+    run(
+        &lua,
+        &sched,
+        r#"
+        local function make(outer_secret, outer_count)
+            local function target()
+                local function run_inner(inner_tag)
+                    if false then inner_tag = "" end
+                    local function nested()
+                        local before = debug.getupvalues(3)
+                        assert(before[1] == "initial" and before[2] == 10, "level 3 getupvalues mismatch")
+                        assert(getupvalues(3)[1] == "initial")
+                        assert(debug.setupvalue(3, 1, "updated") == true)
+                        assert(setupvalue(3, 2, 42) == true)
+                        -- Level 1 is nested itself, which captures inner_tag from run_inner.
+                        assert(debug.getupvalues(1)[1] == "inner")
+                        assert(debug.setupvalue(1, 1, "changed") == true)
+                        assert(inner_tag == "changed")
+                    end
+                    nested()
+                    assert(inner_tag == "changed")
+                end
+                run_inner("inner")
+                return outer_secret, outer_count
+            end
+            return target()
+        end
+        local got_secret, got_count = make("initial", 10)
+        assert(got_secret == "updated" and got_count == 42)
+
+        -- C frames (level 0 is debug.*, level 1 inside pcall is pcall) and C closures must be rejected.
+        assert(not pcall(debug.getupvalues, 0))
+        assert(not pcall(debug.setupvalue, 0, 1, 1))
+        assert(not pcall(debug.getupvalues, 1))
+        assert(not pcall(debug.setupvalue, 1, 1, 1))
+        assert(not pcall(debug.getupvalues, print))
+        assert(not pcall(debug.setupvalue, print, 1, 1))
+
+        -- Out-of-range, negative, fractional, and non-integer levels and invalid upvalue slots error cleanly.
+        assert(not pcall(function() return debug.getupvalues(-1) end))
+        assert(not pcall(function() return debug.getupvalues(9999) end))
+        assert(not pcall(function() return debug.getupvalues(1.5) end))
+        assert(not pcall(function() return debug.getupvalues("bad") end))
+        assert(not pcall(function() return debug.setupvalue(-1, 1, 1) end))
+        assert(not pcall(function() return debug.setupvalue(9999, 1, 1) end))
+        assert(not pcall(function() return debug.setupvalue(1.5, 1, 1) end))
+        assert(not pcall(function() return debug.setupvalue("bad", 1, 1) end))
+        local function make_one(captured)
+            local function with_one()
+                -- Inside pcall(fn): level 1 = fn, level 2 = pcall (C), level 3 = with_one.
+                local ok_get, upvals = pcall(function() return debug.getupvalues(3) end)
+                assert(ok_get and upvals[1] == 5)
+                local ok_zero, err_zero = pcall(function() return debug.setupvalue(3, 0, 1) end)
+                assert(not ok_zero and tostring(err_zero):find("start at 1", 1, true))
+                local ok_oob, err_oob = pcall(function() return debug.setupvalue(3, 99, 1) end)
+                assert(not ok_oob and tostring(err_oob):find("out of range", 1, true))
+                return captured
+            end
+            return with_one()
+        end
+        assert(make_one(5) == 5)
+    "#,
+    );
+}
+
+// Luraph's built-in check (Steal An Egg's ReplicatedFirst scripts) walks the
+// globals it knows and spins forever when one is not a native function.
+// Checked on a Roblox server: every one is "[C]", -1, its own name, and
+// setfenv on it fails.
+#[test]
+fn every_function_global_of_a_game_script_is_native() {
+    let (lua, _ctx, sched) = setup();
+    run(
+        &lua,
+        &sched,
+        r#"
+        local renv = getrenv()
+        for _, name in {"loadstring", "PluginManager", "elapsedTime", "ElapsedTime", "stats", "Stats", "version",
+            "Version", "settings", "UserSettings", "require", "wait", "Wait", "spawn", "Spawn", "delay", "Delay",
+            "tick", "time", "print", "warn", "printidentity", "newproxy", "gcinfo", "collectgarbage"} do
+            local f = renv[name]
+            assert(type(f) == "function", name)
+            local s, l, n, a, v = debug.info(f, "slna")
+            assert(s == "[C]" and l == -1 and n == name and a == 0 and v == true,
+                `{name}: {s} {l} {n} {a} {v}`)
+            local ok, e = pcall(setfenv, f, {})
+            assert(not ok and e == "'setfenv' cannot change environment of given object", name)
+        end
+        for name, value in renv do
+            if type(value) == "function" then
+                assert(debug.info(value, "s") == "[C]" and debug.info(value, "l") == -1, name)
+            end
+        end
+        for _, name in {"PluginDrag", "CellId"} do
+            local datatype = renv[name]
+            assert(table.isfrozen(datatype), name)
+            local s, l, n = debug.info(datatype.new, "sln")
+            assert(s == "[C]" and l == -1 and n == "new", name)
+            assert(not pcall(setfenv, datatype.new, {}), name)
+            assert(tostring(datatype.new()) ~= "", name)
+        end
+        setthreadidentity(2)
+        local ok, e = pcall(renv.loadstring, "return 1")
+        assert(not ok and e == "loadstring() is not available", tostring(e))
+        ok, e = pcall(renv.loadstring)
+        assert(not ok and e == "loadstring() is not available", tostring(e))
+        ok, e = pcall(renv.PluginManager)
+        assert(not ok and e == "The current thread cannot call 'PluginManager' (lacking capability Plugin)", tostring(e))
+    "#,
+    );
+}
+
+/// Like `run`, with a chunk name a game script has. `run`'s chunks are named
+/// after this Rust file, which is how the VM recognises the host's own Luau
+/// helpers (their calls cost no C-call depth at the limit).
+fn run_as_game_script(lua: &Lua, sched: &scheduler::SchedulerRef, source: &str) {
+    lua.globals().set("__done", false).unwrap();
+    let source = format!("{source}\n__done = true");
+    let f = lua
+        .load(&source)
+        .set_name("=Workspace.LocalScript")
+        .into_function()
+        .unwrap();
+    scheduler::enqueue_with_policy(lua, f, MultiValue::new(), scheduler::TaskPolicy::default())
+        .unwrap();
+    for _ in 0..20 {
+        let report = scheduler::step(lua, sched, Instant::now(), Duration::from_millis(50));
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        if lua.globals().get::<bool>("__done").unwrap() {
+            return;
+        }
+    }
+    panic!("task did not finish");
+}
+
+// Checked on a Roblox server: a coroutine.wrap call costs one C-call level
+// and the one at the limit fails with "C stack overflow", each level adding
+// its position to the message. Luraph counts exactly this (and calls
+// game:GetService on the last levels). After getfenv(), which Luraph calls
+// first, pcall costs a level too: 198 nested wraps under a pcall call
+// through and 199 don't (199 and 200 before getfenv).
+#[test]
+fn nested_coroutine_wrap_overflows_the_c_stack_at_200() {
+    let (lua, _ctx, sched) = setup();
+    run_as_game_script(
+        &lua,
+        &sched,
+        r#"
+        getfenv()
+        local function chain(n, f, ...)
+            for _ = 1, n do f = coroutine.wrap(f) end
+            return pcall(f, ...)
+        end
+        assert(chain(198, function() return 7 end))
+        local ok, e = chain(199, function() return 7 end)
+        assert(not ok and e == "C stack overflow", tostring(e))
+        ok, e = chain(260, math.abs, -1)
+        assert(not ok and e == "C stack overflow", tostring(e))
+
+        local count = 0
+        local function o()
+            count += 1
+            if count > 195 then game:GetService("RunService") end
+            coroutine.wrap(o)()
+        end
+        local ok2, message = pcall(o)
+        local positions = 0
+        for _ in string.gmatch(message, ":%d+: ") do positions += 1 end
+        assert(not ok2 and count == 200 and positions == 200, `{count} {positions}`)
+        assert(string.sub(message, -18) == ": C stack overflow")
+    "#,
+    );
+}
+
+// Checked on a Roblox server (after getfenv(), 198 nested coroutine.wrap
+// calls under a pcall put a function at the C-call limit): built-ins are leaf
+// native functions and still run there, while a metamethod the script calls
+// itself overflows one level before the limit and, by Luau's exact
+// comparison, not at it.
+#[test]
+fn host_functions_cost_no_c_call_depth_at_the_limit() {
+    let (lua, _ctx, sched) = setup();
+    run_as_game_script(
+        &lua,
+        &sched,
+        r#"
+        getfenv()
+        local function at(n, f)
+            for _ = 1, n do f = coroutine.wrap(f) end
+            return pcall(f)
+        end
+        local folder, gui, frame = Instance.new("Folder"), Instance.new("ScreenGui"), Instance.new("Frame")
+        local path = Instance.new("Path2D")
+        local v = Vector3.new(1, 2, 3)
+        local free = {
+            GetService = function() return game:GetService("RunService") ~= nil end,
+            InstanceNew = function() return Instance.new("Folder") ~= nil end,
+            IsA = function() return folder:IsA("Folder") end,
+            GetFullName = function() return folder:GetFullName() ~= nil end,
+            GetChildren = function() return #gui:GetChildren() == 0 end,
+            FindFirstChild = function() return gui:FindFirstChild("zz") == nil end,
+            Clone = function() return folder:Clone() ~= nil end,
+            Destroy = function() Instance.new("Folder"):Destroy() return true end,
+            GetControlPoints = function() return #path:GetControlPoints() == 0 end,
+            Dot = function() return v:Dot(v) == 14 end,
+            Vector3New = function() return Vector3.new(1, 2, 3).X == 1 end,
+            TaskSpawn = function() local ran = false task.spawn(function() ran = true end) return ran end,
+            TaskDefer = function() task.defer(function() end) return true end,
+            TaskWait = function() task.wait() return true end,
+            Typeof = function() return typeof(folder) == "Instance" end,
+            UndefinedGlobal = function() return undefined_global_zz == nil end,
+        }
+        for name, f in free do
+            for _, n in {150, 195, 196, 197, 198} do
+                local ok, result = at(n, f)
+                assert(ok and (result == true or name == "TaskWait"), `{name} at {n}: {result}`)
+            end
+        end
+        path:SetControlPoints({Path2DControlPoint.new(UDim2.new(0, 1, 0, 2)), Path2DControlPoint.new(UDim2.new(0, 5, 0, 9))})
+        for _, n in {196, 197, 198} do
+            local ok, e = at(n, function() return path:GetLength() end)
+            assert(not ok and e == "Attempting to use Path2D with invalid parent", `{n}: {e}`)
+        end
+
+        local proxy = setmetatable({}, {__index = function() return 1 end, __newindex = function() end})
+        local signal, item = folder.Changed, Enum.KeyCode.A
+        local counted = {
+            function() return folder.Name end,
+            function() folder.Name = "x" return 1 end,
+            function() frame.Parent = gui return 1 end,
+            function() return proxy.x end,
+            function() proxy.x = 1 return 1 end,
+            function() return (string.gsub("a", "a", function() return "b" end)) end,
+            function() return signal:Connect(function() end) end,
+            function() return item:IsA("KeyCode") end,
+        }
+        for index, f in counted do
+            assert(at(196, f), index)
+            local ok, e = at(197, f)
+            assert(not ok and string.find(e, "C stack overflow", 1, true), `{index}: {e}`)
+            assert(at(198, f), index)
+        end
+
+        -- An executor C closure under 198 nested wraps (Myriad's overflow case).
+        local c = newcclosure(function(...) task.wait() return select('#', ...), ... end, "MYR1AD")
+        for _ = 1, 198 do c = coroutine.wrap(c) end
+        assert(coroutine.resume(coroutine.create(c)))
+    "#,
+    );
+    // Let the waits started above finish.
+    for _ in 0..5 {
+        scheduler::step(&lua, &sched, Instant::now(), Duration::from_millis(50));
+    }
 }
 
 #[test]

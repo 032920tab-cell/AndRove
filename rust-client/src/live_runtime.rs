@@ -17,7 +17,10 @@ use std::{
     fs::File,
     io::Read,
     path::Path,
-    sync::{atomic::{AtomicU64, Ordering}, Arc, Condvar, Mutex},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Condvar, Mutex,
+    },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
@@ -395,23 +398,36 @@ impl Mailbox {
 
     fn wait_for_large_update(&self) -> Result<(), String> {
         let mut state = self.state.lock().map_err(|_| "VM queue poisoned")?;
-        while !state.closed && !state.failed && (state.large_shared_inflight
-            || state.records.iter().any(|record| record.frame.shared() && record.charge >= LARGE_SHARED_BYTES)) {
+        while !state.closed
+            && !state.failed
+            && (state.large_shared_inflight
+                || state
+                    .records
+                    .iter()
+                    .any(|record| record.frame.shared() && record.charge >= LARGE_SHARED_BYTES))
+        {
             state = self.changed.wait(state).map_err(|_| "VM queue poisoned")?;
         }
-        if state.closed || state.failed { return Err("VM owner stopped".into()); }
+        if state.closed || state.failed {
+            return Err("VM owner stopped".into());
+        }
         Ok(())
     }
     /// True while the next update would wait for the VM: a large shared frame is
     /// still being applied, or the queue is at its record or byte bound. The world
     /// owner polls this so a busy VM does not also stall the character's physics.
     fn update_would_wait(&self) -> bool {
-        let Ok(state) = self.state.lock() else { return false };
+        let Ok(state) = self.state.lock() else {
+            return false;
+        };
         if state.closed || state.failed {
             return false;
         }
         if state.large_shared_inflight
-            || state.records.iter().any(|record| record.frame.shared() && record.charge >= LARGE_SHARED_BYTES)
+            || state
+                .records
+                .iter()
+                .any(|record| record.frame.shared() && record.charge >= LARGE_SHARED_BYTES)
         {
             return true;
         }
@@ -760,7 +776,9 @@ fn delta_has_server_event(delta: &Value) -> bool {
 
 struct BatchCompletion<'a>(&'a Mailbox);
 impl Drop for BatchCompletion<'_> {
-    fn drop(&mut self) { self.0.release_batch(); }
+    fn drop(&mut self) {
+        self.0.release_batch();
+    }
 }
 
 fn estimated_bytes(value: &Value) -> usize {
@@ -890,7 +908,8 @@ fn batchable(left: &Frame, right: &Frame) -> bool {
     if cfg!(feature = "rust-host") {
         if let (Frame::SharedDelta(a, _), Frame::SharedDelta(b, _)) = (left, right) {
             // Never combine identity/load barriers or a large packed receipt.
-            return a.get("local_player").is_none() && b.get("local_player").is_none()
+            return a.get("local_player").is_none()
+                && b.get("local_player").is_none()
                 && same_load_barriers(a, b);
         }
     }
@@ -999,7 +1018,10 @@ pub fn shared_startup_snapshot(
         !cfg!(feature = "rust-host"),
         |node, service_root| {
             let object = node.as_object_mut().ok_or("VM node must be an object")?;
-            let id = object.get("id").and_then(Value::as_str).ok_or("VM node id missing")?;
+            let id = object
+                .get("id")
+                .and_then(Value::as_str)
+                .ok_or("VM node id missing")?;
             if world.read_only_node(id).is_none() {
                 return Ok(true);
             }
@@ -1222,18 +1244,23 @@ struct PhysicsFeedbackQueue {
 impl PhysicsFeedbackQueue {
     fn push(&mut self, sequence: u64, mut feedback: Value) -> Result<(), String> {
         if let Some(result) = feedback.get("move_to_result") {
-            let command = result["sequence"].as_u64().filter(|n| *n > 0)
+            let command = result["sequence"]
+                .as_u64()
+                .filter(|n| *n > 0)
                 .ok_or("Invalid physics MoveTo result sequence")?;
             if !result["reached"].is_boolean() {
                 return Err("Invalid physics MoveTo result".into());
             }
-            let humanoid = feedback["humanoid_id"].as_str().filter(|id| id.len() <= 1024)
+            let humanoid = feedback["humanoid_id"]
+                .as_str()
+                .filter(|id| id.len() <= 1024)
                 .ok_or("Invalid physics MoveTo Humanoid")?;
             if command > self.move_to_cursor {
                 if self.move_to_events.len() >= 256 {
                     return Err("Physics completion event queue limit exceeded".into());
                 }
-                self.move_to_events.push_back((sequence, humanoid.into(), result.clone()));
+                self.move_to_events
+                    .push_back((sequence, humanoid.into(), result.clone()));
                 self.move_to_cursor = command;
             }
             feedback.as_object_mut().unwrap().remove("move_to_result");
@@ -1241,7 +1268,10 @@ impl PhysicsFeedbackQueue {
         self.submitted += 1;
         if self.next.is_none() {
             self.next = Some((sequence, feedback));
-        } else if self.next.as_ref().is_some_and(|(minimum, _)| *minimum == sequence)
+        } else if self
+            .next
+            .as_ref()
+            .is_some_and(|(minimum, _)| *minimum == sequence)
             && self.latest.is_none()
         {
             self.next = Some((sequence, feedback));
@@ -1253,11 +1283,19 @@ impl PhysicsFeedbackQueue {
         Ok(())
     }
     fn take_ready(&mut self, sequence: u64) -> Option<Value> {
-        let item = if self.latest.as_ref().is_some_and(|(minimum, _)| *minimum <= sequence) {
+        let item = if self
+            .latest
+            .as_ref()
+            .is_some_and(|(minimum, _)| *minimum <= sequence)
+        {
             // Both updates are visible; only the newest full pose is needed.
             self.coalesced += u64::from(self.next.take().is_some());
             self.latest.take()
-        } else if self.next.as_ref().is_some_and(|(minimum, _)| *minimum <= sequence) {
+        } else if self
+            .next
+            .as_ref()
+            .is_some_and(|(minimum, _)| *minimum <= sequence)
+        {
             let item = self.next.take();
             self.next = self.latest.take();
             item
@@ -1267,7 +1305,11 @@ impl PhysicsFeedbackQueue {
         };
         let (revision, mut feedback) = item?;
         let mut events = Vec::new();
-        while self.move_to_events.front().is_some_and(|(minimum, _, _)| *minimum <= revision) {
+        while self
+            .move_to_events
+            .front()
+            .is_some_and(|(minimum, _, _)| *minimum <= revision)
+        {
             let (_, humanoid, result) = self.move_to_events.pop_front().unwrap();
             // A replaced character must not receive its predecessor's event.
             if feedback["humanoid_id"].as_str() == Some(humanoid.as_str()) {
@@ -1354,7 +1396,8 @@ impl SessionRtt {
     }
     fn statistics(&self) -> Option<Value> {
         let read = |slot: usize| {
-            Some(f64::from_bits(self.0[slot].load(Ordering::Relaxed))).filter(|value| value.is_finite())
+            Some(f64::from_bits(self.0[slot].load(Ordering::Relaxed)))
+                .filter(|value| value.is_finite())
         };
         let mut stats = serde_json::Map::new();
         if let Some(millis) = read(0) {
@@ -1632,7 +1675,10 @@ impl LiveRuntime {
 
     /// The VM's newest replicated InputAction states (server-authority places).
     pub fn latest_input_actions(&self) -> Option<Value> {
-        self.input_actions.lock().ok().and_then(|state| state.clone())
+        self.input_actions
+            .lock()
+            .ok()
+            .and_then(|state| state.clone())
     }
     pub fn take_movement_intents(&mut self) -> Result<Vec<Value>, String> {
         self.movement_intents
@@ -1752,14 +1798,19 @@ impl LiveRuntime {
                     record,
                     ready,
                 )?;
-            self.stage_timings.entry("normalize").or_default().observe(stage);
+            self.stage_timings
+                .entry("normalize")
+                .or_default()
+                .observe(stage);
             // The delta and post-view own everything the VM needs. Release
             // the old root before compaction or a bounded mailbox wait.
             drop(previous);
             let mut delta = normalized.worker_delta;
             let stats_changed = session_stats != self.last_session_stats;
             if stats_changed {
-                if let Some(stats) = &session_stats { delta["session_stats"] = stats.clone(); }
+                if let Some(stats) = &session_stats {
+                    delta["session_stats"] = stats.clone();
+                }
             }
             if self.local_player != local_player {
                 delta["local_player"] = json!(local_player);
@@ -1794,7 +1845,10 @@ impl LiveRuntime {
                 .ok_or("VM delta sequence missing")?;
             let stage = Instant::now();
             self.mailbox.push(Frame::SharedDelta(delta, view))?;
-            self.stage_timings.entry("mailbox_push").or_default().observe(stage);
+            self.stage_timings
+                .entry("mailbox_push")
+                .or_default()
+                .observe(stage);
             self.last_submitted_sequence = sequence;
         }
         self.local_player = local_player;
@@ -1972,7 +2026,9 @@ fn forward_remote_io(
     remotes += forward_remote_server_events(vm, remote_server_events)?;
     let (moves, other_intents) = forward_movement_intents(vm, movement_intents)?;
     if let Some(actions) = vm.take_input_actions() {
-        *input_actions.lock().map_err(|_| "Input action state poisoned")? = Some(actions);
+        *input_actions
+            .lock()
+            .map_err(|_| "Input action state poisoned")? = Some(actions);
     }
     remotes += forward_remote_server_calls(vm, remote_server)?;
     Ok(Forwarded { remotes, moves, other_intents })
@@ -2176,9 +2232,7 @@ mod remote_pose_apply {
         _: Option<&crate::engine_world_projection::ProjectedNode>,
     ) -> bool {
         data.local_overrides.contains_key("WorldPivot")
-            || data
-                .local_overrides
-                .contains_key(world::EXPLICIT_PIVOT)
+            || data.local_overrides.contains_key(world::EXPLICIT_PIVOT)
     }
 
     fn needs_pin_inspection(
@@ -2201,7 +2255,8 @@ mod remote_pose_apply {
             let w = ctx.borrow();
             if let Some(parent) = w.nodes.live_parent(id) {
                 if w.nodes.class_name(&parent) == Some("Model")
-                    && w.nodes.local_data_matches(&parent, model_has_explicit_pivot)
+                    && w.nodes
+                        .local_data_matches(&parent, model_has_explicit_pivot)
                 {
                     return true;
                 }
@@ -2238,10 +2293,7 @@ mod remote_pose_apply {
     fn is_live_server_basepart(ctx: &WorldRef, id: &str) -> bool {
         let live_and_server = {
             let w = ctx.borrow();
-            w.nodes.is_live(id)
-                && w.nodes
-                    .with_node(id, |n| n.server_owned)
-                    .unwrap_or(false)
+            w.nodes.is_live(id) && w.nodes.with_node(id, |n| n.server_owned).unwrap_or(false)
         };
         live_and_server && world::is_a(ctx, id, "BasePart") && !world::is_a(ctx, id, "Terrain")
     }
@@ -2328,7 +2380,10 @@ mod remote_pose_apply {
     ) -> Result<(), String> {
         let rev = ctx.borrow().nodes.local_revision(id).unwrap_or(0);
         let fields = [
-            ("CFrame", json!({"$cframe": {"position": pos, "rotation": rot}})),
+            (
+                "CFrame",
+                json!({"$cframe": {"position": pos, "rotation": rot}}),
+            ),
             ("Position", json!({"$vector3": pos})),
             ("Orientation", json!({"$vector3": euler_angles(rot, true)})),
             ("Rotation", json!({"$vector3": euler_angles(rot, false)})),
@@ -2480,9 +2535,7 @@ mod remote_pose_apply {
                         let vals = SYNC_KEYS
                             .iter()
                             .filter_map(|key| {
-                                world::get_property(ctx, id, key)
-                                    .ok()
-                                    .map(|v| (*key, v))
+                                world::get_property(ctx, id, key).ok().map(|v| (*key, v))
                             })
                             .collect::<Vec<_>>();
                         (id.as_str(), vals)
@@ -2601,8 +2654,15 @@ fn deliver_physics_feedback(
     }
     let response = vm.call(command)?;
     successful(&response)?;
-    if response["engine_pose_result"]["status"] == "stale_character" {
-        pending.lock().map_err(|_| "Physics feedback queue poisoned")?.stale_character += 1;
+    if response["engine_pose_result"]["status"]
+        .as_str()
+        .is_some_and(|s| s != "applied")
+        || response["feedback_status"] == "stale_character"
+    {
+        pending
+            .lock()
+            .map_err(|_| "Physics feedback queue poisoned")?
+            .stale_character += 1;
         return Ok(false);
     }
     Ok(true)
@@ -2624,7 +2684,10 @@ fn vm_loop(
     // otherwise terminates legitimate work such as cloning a live Instance.
     // This VM thread remains separate from the network receive owner.
     const VM_SLICE_MS: u32 = 50;
-    let mut dashboard = config.dashboard.clone().map(crate::dashboard::DashboardPump::new);
+    let mut dashboard = config
+        .dashboard
+        .clone()
+        .map(crate::dashboard::DashboardPump::new);
     let source_hash = format!("{:x}", Sha256::digest(config.source.as_bytes()));
     let mut source = Some(std::mem::take(&mut config.source));
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
@@ -2642,7 +2705,8 @@ fn vm_loop(
     let mut remote_physics_poses_applied = 0u64;
     let mut sequence = 0u64;
     let mut shared_drain = SharedDrainBudget::default();
-    let mut stage_timings = std::collections::BTreeMap::<&'static str, crate::stage_timing::StageTiming>::new();
+    let mut stage_timings =
+        std::collections::BTreeMap::<&'static str, crate::stage_timing::StageTiming>::new();
     let mut milestones = crate::stage_timing::Milestones::default();
     let mut pacing = FramePacing::new();
     let mut afk = AfkPacing::new(afk_frame_interval());
@@ -2983,7 +3047,8 @@ fn vm_loop(
         report["physics_feedback_deferred"] = json!(queue.deferred);
         report["physics_feedback_stale_character"] = json!(queue.stale_character);
         report["physics_move_to_events_pending"] = json!(queue.move_to_events.len());
-        report["physics_feedback_pending"] = json!(usize::from(queue.next.is_some()) + usize::from(queue.latest.is_some()));
+        report["physics_feedback_pending"] =
+            json!(usize::from(queue.next.is_some()) + usize::from(queue.latest.is_some()));
         report["remote_physics_poses_submitted"] = json!(queue.remote_poses_submitted);
         report["remote_physics_poses_coalesced"] = json!(queue.remote_poses_coalesced);
         report["remote_physics_poses_pending"] = json!(queue.remote_poses.len());
@@ -3629,18 +3694,29 @@ mod tests {
         sample.observe(f64::NAN);
         sample.observe(-1.0);
         assert!(sample.statistics().is_none());
-        let mut vm = Runtime::new(json!({"version":1,"sequence":0,"nodes":[],"services":{}}),32).unwrap();
+        let mut vm = Runtime::new(
+            json!({"version":1,"sequence":0,"nodes":[],"services":{}}),
+            32,
+        )
+        .unwrap();
         let initial = vm.execute_control("local s=stats(); ping=s.Network.ServerStatsItem['Data Ping']; assert(s.Network==s.Network); assert(ping:IsA('StatsItem')); assert(#s:GetChildren()==1); assert(not pcall(Instance.new,'StatsItem')); return pcall(function() return ping:GetValue() end)".into(),100).unwrap();
-        assert_eq!(initial["values"][0],false);
+        assert_eq!(initial["values"][0], false);
         for millis in [28.375, 41.25] {
             sample.observe(millis);
             let delta = json!({"version":1,"delta":true,"sequence":0,"actions":[],"session_stats":sample.statistics().unwrap()});
-            successful(&vm.call(json!({"op":"update","timeout_ms":100,"delta":delta})).unwrap()).unwrap();
+            successful(
+                &vm.call(json!({"op":"update","timeout_ms":100,"delta":delta}))
+                    .unwrap(),
+            )
+            .unwrap();
             let result = vm.execute_control("return ping:GetValue(),ping:GetValueString(),#stats().Network.ServerStatsItem:GetChildren()".into(),100).unwrap();
-            assert_eq!(result["values"],json!([millis,format!("{millis:.3} ms"),1.]));
+            assert_eq!(
+                result["values"],
+                json!([millis, format!("{millis:.3} ms"), 1.])
+            );
         }
         assert!(other_session.statistics().is_none());
-        assert_eq!(sample.clone().statistics(),sample.statistics());
+        assert_eq!(sample.clone().statistics(), sample.statistics());
     }
 
     #[test]
@@ -3668,16 +3744,34 @@ mod tests {
         let mut meter = DataRateMeter::default();
         assert_eq!(meter.sample(start, 1_000, 500), None);
         // Under a second: no new window yet.
-        assert_eq!(meter.sample(start + Duration::from_millis(400), 30_000, 900), None);
+        assert_eq!(
+            meter.sample(start + Duration::from_millis(400), 30_000, 900),
+            None
+        );
         // First window: 100 kB received and 2 kB sent in 1 s.
-        assert_eq!(meter.sample(start + Duration::from_secs(1), 101_000, 2_500), Some((100.0, 2.0)));
+        assert_eq!(
+            meter.sample(start + Duration::from_secs(1), 101_000, 2_500),
+            Some((100.0, 2.0))
+        );
         // Next window 50 kB/s and 4 kB/s: the readout moves half way.
-        assert_eq!(meter.sample(start + Duration::from_secs(2), 151_000, 6_500), Some((75.0, 3.0)));
+        assert_eq!(
+            meter.sample(start + Duration::from_secs(2), 151_000, 6_500),
+            Some((75.0, 3.0))
+        );
         let rtt = SessionRtt::default();
         rtt.observe_data_rates(75.0, 3.0);
-        assert_eq!(rtt.statistics(), Some(json!({"data_receive_kbps":75.0,"data_send_kbps":3.0})));
+        assert_eq!(
+            rtt.statistics(),
+            Some(json!({"data_receive_kbps":75.0,"data_send_kbps":3.0}))
+        );
         rtt.observe(40.0);
         assert_eq!(rtt.statistics().unwrap()["network_rtt_ms"], json!(40.0));
+        rtt.observe_physics_rates(42.0, 4.0);
+        assert_eq!(
+            rtt.statistics().unwrap()["physics_receive_kbps"],
+            json!(42.0)
+        );
+        assert_eq!(rtt.statistics().unwrap()["physics_send_kbps"], json!(4.0));
     }
 
     #[test]
@@ -3686,7 +3780,9 @@ mod tests {
         let now = Instant::now();
         let mut budget = SharedDrainBudget::default();
         assert!(budget.permits(now));
-        for _ in 0..31 { budget.observe(true, now); }
+        for _ in 0..31 {
+            budget.observe(true, now);
+        }
         assert!(!budget.permits(now));
         budget.observe(false, now);
         budget.observe(true, now);
@@ -3760,19 +3856,46 @@ mod tests {
         let queue = Mailbox::default();
         // An ordinary/non-shared record cannot continue a shared drain.
         queue.push(Frame::Delta(json!({"sequence":2}))).unwrap();
-        assert!(!queue.next_shared_compatible(&json!({"sequence":1})).unwrap());
-        assert!(!queue.next_shared_compatible(&json!({"local_player":"1:2"})).unwrap());
+        assert!(!queue
+            .next_shared_compatible(&json!({"sequence":1}))
+            .unwrap());
+        assert!(!queue
+            .next_shared_compatible(&json!({"local_player":"1:2"}))
+            .unwrap());
         queue.next().unwrap();
         let view = fixture_shared_view(&json!({"version":1,"sequence":0,"nodes":[]}));
-        queue.push(Frame::SharedDelta(json!({"sequence":2,"actions":[]}),view.clone())).unwrap();
-        assert!(queue.next_shared_compatible(&json!({"sequence":1})).unwrap());
-        assert!(!queue.next_shared_compatible(&json!({"sequence":1,"initial_replication_complete":true})).unwrap());
+        queue
+            .push(Frame::SharedDelta(
+                json!({"sequence":2,"actions":[]}),
+                view.clone(),
+            ))
+            .unwrap();
+        assert!(queue
+            .next_shared_compatible(&json!({"sequence":1}))
+            .unwrap());
+        assert!(!queue
+            .next_shared_compatible(&json!({"sequence":1,"initial_replication_complete":true}))
+            .unwrap());
         queue.next().unwrap();
-        queue.push(Frame::SharedDelta(json!({"sequence":3,"local_player":"1:2"}),view.clone())).unwrap();
-        assert!(!queue.next_shared_compatible(&json!({"sequence":2})).unwrap());
+        queue
+            .push(Frame::SharedDelta(
+                json!({"sequence":3,"local_player":"1:2"}),
+                view.clone(),
+            ))
+            .unwrap();
+        assert!(!queue
+            .next_shared_compatible(&json!({"sequence":2}))
+            .unwrap());
         queue.next().unwrap();
-        queue.push(Frame::SharedDelta(json!({"sequence":4,"large":"x".repeat(LARGE_SHARED_BYTES)}),view)).unwrap();
-        assert!(!queue.next_shared_compatible(&json!({"sequence":3})).unwrap());
+        queue
+            .push(Frame::SharedDelta(
+                json!({"sequence":4,"large":"x".repeat(LARGE_SHARED_BYTES)}),
+                view,
+            ))
+            .unwrap();
+        assert!(!queue
+            .next_shared_compatible(&json!({"sequence":3}))
+            .unwrap());
     }
 
     use super::*;
@@ -3990,19 +4113,22 @@ mod tests {
     #[test]
     fn movement_backpressure_preserves_commands_until_physics_drains_them() {
         let snapshot = json!({"version":1,"sequence":0,
-            "services":{"Workspace":"workspace"},"nodes":[
-                {"id":"game","class_name":"DataModel","name":"Game","properties":{}},
-                {"id":"workspace","class_name":"Workspace","name":"Workspace","parent":"game","properties":{}},
-                {"id":"hum","class_name":"Humanoid","name":"Humanoid","parent":"workspace","properties":{}}
-            ]});
+        "services":{"Workspace":"workspace"},"nodes":[
+            {"id":"game","class_name":"DataModel","name":"Game","properties":{}},
+            {"id":"workspace","class_name":"Workspace","name":"Workspace","parent":"game","properties":{}},
+            {"id":"hum","class_name":"Humanoid","name":"Humanoid","parent":"workspace","properties":{}}
+        ]});
         let view = fixture_shared_view(&snapshot);
         let mut vm = Runtime::new_with_shared_world(snapshot, 32, &view).unwrap();
         let queue = Arc::new(Mutex::new(Vec::new()));
         for _ in 0..3 {
-            let result = vm.execute_control(
-                "local h=workspace.Humanoid; for i=1,200 do h:Move(Vector3.new(1,0,0)) end".into(),
-                100,
-            ).unwrap();
+            let result = vm
+                .execute_control(
+                    "local h=workspace.Humanoid; for i=1,200 do h:Move(Vector3.new(1,0,0)) end"
+                        .into(),
+                    100,
+                )
+                .unwrap();
             successful(&result).unwrap();
             forward_movement_intents(&mut vm, &queue).unwrap();
         }
@@ -4035,7 +4161,9 @@ mod tests {
         let config = RuntimeConfig::interactive(32, control.clone()).unwrap();
         let engine = LiveRuntime::new(config, "dashboard-fixture".into()).unwrap();
         let mut snapshot: Value = serde_json::from_str(include_str!(
-            "../../tools/fixtures/rust-rewrite/compact/snapshot.json")).unwrap();
+            "../../tools/fixtures/rust-rewrite/compact/snapshot.json"
+        ))
+        .unwrap();
         snapshot["initial_replication_complete"] = json!(true);
         engine.mailbox.push(Frame::Init(snapshot)).unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -4043,11 +4171,15 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert!(control.ready(), "live VM did not accept dashboard commands");
-        control.execute("return 6*7, game:GetService('Players').LocalPlayer ~= nil".into()).unwrap();
+        control
+            .execute("return 6*7, game:GetService('Players').LocalPlayer ~= nil".into())
+            .unwrap();
         let mut observed = false;
         while !observed && Instant::now() < deadline {
-            observed = control.drain_events().iter().any(|event|
-                event["reply"]["values"] == json!([42.0, true]));
+            observed = control
+                .drain_events()
+                .iter()
+                .any(|event| event["reply"]["values"] == json!([42.0, true]));
             std::thread::sleep(Duration::from_millis(5));
         }
         let report = engine.finish();
@@ -4168,7 +4300,14 @@ mod tests {
         });
         assert!(done_rx.recv_timeout(Duration::from_millis(20)).is_err());
         let applied = queue.next().unwrap().unwrap().len();
-        assert_eq!(applied, if cfg!(feature="rust-host") { SHARED_QUEUE_RECORDS } else {1});
+        assert_eq!(
+            applied,
+            if cfg!(feature = "rust-host") {
+                SHARED_QUEUE_RECORDS
+            } else {
+                1
+            }
+        );
         done_rx
             .recv_timeout(Duration::from_secs(1))
             .unwrap()
@@ -4187,39 +4326,62 @@ mod tests {
             "text":"héllo\n\u{0000}".repeat(LARGE_SHARED_BYTES / 4),
             "values":[-0.0,1.2345678901234567,u64::MAX,null,{"nested":[true,false]}]});
         for initialization in [false, true] {
-            let frame = if initialization { Frame::SharedInit(value.clone(),view.clone()) }
-                else { Frame::SharedDelta(value.clone(),view.clone()) };
+            let frame = if initialization {
+                Frame::SharedInit(value.clone(), view.clone())
+            } else {
+                Frame::SharedDelta(value.clone(), view.clone())
+            };
             let charge = frame.charge();
             let packed = frame.pack(charge).unwrap();
             assert!(matches!(&packed, Frame::PackedShared { .. }));
-            assert_eq!(packed.charge(), charge, "packing must preserve conservative queue accounting");
+            assert_eq!(
+                packed.charge(),
+                charge,
+                "packing must preserve conservative queue accounting"
+            );
             let (initial, decoded, pinned) = packed.into_parts().unwrap();
-            assert_eq!(initial,initialization);
-            assert_eq!(decoded,value);
-            assert_eq!(decoded["values"][0].as_f64().unwrap().to_bits(),(-0.0f64).to_bits());
-            assert_eq!(pinned.unwrap().sequence(),1);
+            assert_eq!(initial, initialization);
+            assert_eq!(decoded, value);
+            assert_eq!(
+                decoded["values"][0].as_f64().unwrap().to_bits(),
+                (-0.0f64).to_bits()
+            );
+            assert_eq!(pinned.unwrap().sequence(), 1);
         }
         let queue = Arc::new(Mailbox::default());
-        queue.push(Frame::SharedDelta(value.clone(),view.clone())).unwrap();
+        queue
+            .push(Frame::SharedDelta(value.clone(), view.clone()))
+            .unwrap();
         let waiter = queue.clone();
-        let (tx,rx) = std::sync::mpsc::channel();
-        let worker = thread::spawn(move || { tx.send(waiter.wait_for_large_update()).unwrap(); });
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = thread::spawn(move || {
+            tx.send(waiter.wait_for_large_update()).unwrap();
+        });
         assert!(rx.recv_timeout(Duration::from_millis(20)).is_err());
         let mut batch = queue.next().unwrap().unwrap();
-        assert!(rx.recv_timeout(Duration::from_millis(20)).is_err(), "popping a frame must not release the in-flight budget");
-        assert_eq!(batch.pop().unwrap().into_parts().unwrap().1,value);
+        assert!(
+            rx.recv_timeout(Duration::from_millis(20)).is_err(),
+            "popping a frame must not release the in-flight budget"
+        );
+        assert_eq!(batch.pop().unwrap().into_parts().unwrap().1, value);
         drop(BatchCompletion(&queue));
         rx.recv_timeout(Duration::from_secs(1)).unwrap().unwrap();
         worker.join().unwrap();
-        queue.push(Frame::SharedDelta(value,view)).unwrap();
+        queue.push(Frame::SharedDelta(value, view)).unwrap();
         let waiter = queue.clone();
-        let (tx,rx) = std::sync::mpsc::channel();
-        let worker = thread::spawn(move || { tx.send(waiter.wait_for_large_update()).unwrap(); });
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = thread::spawn(move || {
+            tx.send(waiter.wait_for_large_update()).unwrap();
+        });
         assert!(rx.recv_timeout(Duration::from_millis(20)).is_err());
         queue.close();
         assert!(rx.recv_timeout(Duration::from_secs(1)).unwrap().is_err());
         worker.join().unwrap();
-        assert_eq!(queue.next().unwrap().unwrap().len(),1,"close must preserve accepted frames");
+        assert_eq!(
+            queue.next().unwrap().unwrap().len(),
+            1,
+            "close must preserve accepted frames"
+        );
     }
 
     fn delta(sequence: u64) -> Frame {
@@ -4293,7 +4455,12 @@ mod tests {
         let view = fixture_shared_view(&json!({"version":1,"sequence":0,"nodes":[]}));
         for n in 0..SHARED_QUEUE_RECORDS {
             assert!(!queue.update_would_wait(), "room for shared record {n}");
-            queue.push(Frame::SharedDelta(json!({"sequence":n+1,"actions":[]}), view.clone())).unwrap();
+            queue
+                .push(Frame::SharedDelta(
+                    json!({"sequence":n+1,"actions":[]}),
+                    view.clone(),
+                ))
+                .unwrap();
         }
         // The shared bound is reached: the world owner must keep simulating instead.
         assert!(queue.update_would_wait());
@@ -4301,7 +4468,12 @@ mod tests {
         assert!(!queue.update_would_wait());
         while queue.next().unwrap().is_some_and(|batch| !batch.is_empty()) {}
         // A large shared frame in flight blocks the next update until released.
-        queue.push(Frame::SharedDelta(json!({"large":"x".repeat(LARGE_SHARED_BYTES)}), view)).unwrap();
+        queue
+            .push(Frame::SharedDelta(
+                json!({"large":"x".repeat(LARGE_SHARED_BYTES)}),
+                view,
+            ))
+            .unwrap();
         assert!(queue.update_would_wait());
         queue.next().unwrap();
         assert!(queue.update_would_wait());
@@ -4313,7 +4485,10 @@ mod tests {
         }
         assert!(!queue.update_would_wait());
         queue.close();
-        assert!(!queue.update_would_wait(), "a closed queue reports through push");
+        assert!(
+            !queue.update_would_wait(),
+            "a closed queue reports through push"
+        );
     }
     #[test]
     fn bounded_queue_closure_wakes_producers_and_preserves_queued_data() {
@@ -4442,20 +4617,41 @@ mod tests {
         pending.lock().unwrap().push(1, prediction.feedback().unwrap()).unwrap();
         assert!(deliver_physics_feedback(&mut vm, &pending, 1, &mut MotionWatch::default()).unwrap());
         successful(&vm.poll_with_budget(100).unwrap()).unwrap();
-        let result = vm.execute_control("return table.concat(results,','),waited".into(),100).unwrap();
-        assert_eq!(result["values"], json!(["true",true]));
-        successful(&vm.execute_control("h:MoveTo(Vector3.new(1000,2,0))".into(),100).unwrap()).unwrap();
-        prediction.advance(&world.view(), &parents, "1:2", 42, 7, true,
-            &vm.take_movement_intents(), 2.).unwrap().unwrap();
-        prediction.advance(&world.view(), &parents, "1:2", 42, 7, true,
-            &[], 10.).unwrap().unwrap();
+        let result = vm
+            .execute_control("return table.concat(results,','),waited".into(), 100)
+            .unwrap();
+        assert_eq!(result["values"], json!(["true", true]));
+        successful(
+            &vm.execute_control("h:MoveTo(Vector3.new(1000,2,0))".into(), 100)
+                .unwrap(),
+        )
+        .unwrap();
+        prediction
+            .advance(
+                &world.view(),
+                &parents,
+                "1:2",
+                42,
+                7,
+                true,
+                &vm.take_movement_intents(),
+                2.,
+            )
+            .unwrap()
+            .unwrap();
+        prediction
+            .advance(&world.view(), &parents, "1:2", 42, 7, true, &[], 10.)
+            .unwrap()
+            .unwrap();
         let feedback = prediction.feedback().unwrap();
         assert_eq!(feedback["move_to_result"]["reached"], false);
         pending.lock().unwrap().push(1, feedback.clone()).unwrap();
         pending.lock().unwrap().push(1, feedback).unwrap();
         assert!(deliver_physics_feedback(&mut vm, &pending, 1, &mut MotionWatch::default()).unwrap());
         successful(&vm.poll_with_budget(100).unwrap()).unwrap();
-        let result = vm.execute_control("return table.concat(results,',')".into(),100).unwrap();
+        let result = vm
+            .execute_control("return table.concat(results,',')".into(), 100)
+            .unwrap();
         assert_eq!(result["values"], json!(["true,false"]));
         assert_eq!(prediction.report()["completed_move_to"], 1);
         assert_eq!(prediction.report()["expired_move_to"], 1);
@@ -4487,33 +4683,48 @@ mod tests {
     #[test]
     fn move_to_events_survive_pose_coalescing_and_respect_revision_and_character() {
         let mut queue = PhysicsFeedbackQueue::default();
-        let observation = |humanoid: &str, sequence, reached| json!({
-            "humanoid_id":humanoid,"move_to_result":{"sequence":sequence,"reached":reached}
-        });
+        let observation = |humanoid: &str, sequence, reached| {
+            json!({
+                "humanoid_id":humanoid,"move_to_result":{"sequence":sequence,"reached":reached}
+            })
+        };
         queue.push(10, observation("old", 1, true)).unwrap();
         queue.push(11, observation("old", 2, false)).unwrap();
         queue.push(12, observation("old", 3, true)).unwrap();
         assert!(queue.take_ready(9).is_none());
-        assert_eq!(queue.take_ready(10).unwrap()["move_to_finished"],
-            json!([{"sequence":1,"reached":true}]));
+        assert_eq!(
+            queue.take_ready(10).unwrap()["move_to_finished"],
+            json!([{"sequence":1,"reached":true}])
+        );
         assert!(queue.take_ready(11).is_none());
-        assert_eq!(queue.take_ready(12).unwrap()["move_to_finished"],
-            json!([{"sequence":2,"reached":false},{"sequence":3,"reached":true}]));
+        assert_eq!(
+            queue.take_ready(12).unwrap()["move_to_finished"],
+            json!([{"sequence":2,"reached":false},{"sequence":3,"reached":true}])
+        );
         queue.push(12, observation("old", 3, true)).unwrap();
-        assert!(queue.take_ready(12).unwrap().get("move_to_finished").is_none());
+        assert!(queue
+            .take_ready(12)
+            .unwrap()
+            .get("move_to_finished")
+            .is_none());
         queue.push(13, observation("old", 4, true)).unwrap();
         queue.push(14, observation("new", 5, false)).unwrap();
         let feedback = queue.take_ready(14).unwrap();
         assert_eq!(feedback["humanoid_id"], "new");
-        assert_eq!(feedback["move_to_finished"], json!([{"sequence":5,"reached":false}]));
+        assert_eq!(
+            feedback["move_to_finished"],
+            json!([{"sequence":5,"reached":false}])
+        );
         assert!(queue.move_to_events.is_empty());
     }
 
     #[test]
     fn move_to_event_backlog_is_bounded_and_overflow_preserves_accepted_results() {
         let mut queue = PhysicsFeedbackQueue::default();
-        let observation = |sequence| json!({"humanoid_id":"h",
-            "move_to_result":{"sequence":sequence,"reached":true}});
+        let observation = |sequence| {
+            json!({"humanoid_id":"h",
+            "move_to_result":{"sequence":sequence,"reached":true}})
+        };
         for sequence in 1..=256 {
             queue.push(1, observation(sequence)).unwrap();
         }
@@ -4526,8 +4737,10 @@ mod tests {
             assert_eq!(event["sequence"], index + 1);
         }
         queue.push(1, observation(257)).unwrap();
-        assert_eq!(queue.take_ready(1).unwrap()["move_to_finished"],
-            json!([{"sequence":257,"reached":true}]));
+        assert_eq!(
+            queue.take_ready(1).unwrap()["move_to_finished"],
+            json!([{"sequence":257,"reached":true}])
+        );
     }
 
     #[test]
@@ -4536,7 +4749,10 @@ mod tests {
         queue.push(10, json!({"x":10})).unwrap();
         for sequence in 11..100 {
             queue.push(sequence, json!({"x":sequence})).unwrap();
-            assert_eq!(queue.take_ready(sequence - 1), Some(json!({"x":sequence - 1})));
+            assert_eq!(
+                queue.take_ready(sequence - 1),
+                Some(json!({"x":sequence - 1}))
+            );
         }
         assert_eq!(queue.take_ready(99), Some(json!({"x":99})));
         assert!(queue.next.is_none() && queue.latest.is_none());
@@ -4588,6 +4804,84 @@ mod tests {
         assert!(!deliver_physics_feedback(&mut vm, &pending, 10, &mut MotionWatch::default()).unwrap());
         let result=vm.execute_control("local c=game:GetService('Players').LocalPlayer.Character; local v=c.HumanoidRootPart.AssemblyLinearVelocity; return c.Humanoid:GetState().Name,v.X,v.Y,v.Z,c.HumanoidRootPart.Position.Y".into(),50).unwrap();
         assert_eq!(result["values"], json!(["Freefall", 3., -4., 4., 6.]));
+    }
+
+    #[test]
+    fn deliver_physics_feedback_counts_stale_character_and_foreign_root_as_non_fatal() {
+        let mut snapshot = json!({"version":1,"sequence":10,"local_player":"player",
+        "services":{"Players":"players","Workspace":"workspace"},
+        "nodes":[
+            {"id":"players","class_name":"Players","properties":{}},
+            {"id":"workspace","class_name":"Workspace","properties":{}},
+            {"id":"player","class_name":"Player","parent":"players","properties":{"Character":{"$ref":"char_new"}}},
+            {"id":"char_new","class_name":"Model","parent":"workspace","properties":{"PrimaryPart":{"$ref":"root_new"}}},
+            {"id":"hum_new","class_name":"Humanoid","name":"Humanoid","parent":"char_new","properties":{}},
+            {"id":"root_new","class_name":"Part","name":"HumanoidRootPart","parent":"char_new","properties":{}},
+            {"id":"char_old","class_name":"Model","parent":"workspace","properties":{"PrimaryPart":{"$ref":"root_old"}}},
+            {"id":"hum_old","class_name":"Humanoid","name":"Humanoid","parent":"char_old","properties":{}},
+            {"id":"root_old","class_name":"Part","name":"HumanoidRootPart","parent":"char_old","properties":{}}
+        ]});
+        for node in snapshot["nodes"].as_array_mut().unwrap() {
+            if node.get("name").is_none() {
+                node["name"] = node["class_name"].clone();
+            }
+        }
+        let mut vm = Runtime::new(snapshot, 32).unwrap();
+        let pending = Arc::new(Mutex::new(PhysicsFeedbackQueue::default()));
+
+        // feedback_status == "stale_character" (old Humanoid no longer under LocalPlayer.Character)
+        pending
+            .lock()
+            .unwrap()
+            .push(
+                10,
+                json!({
+                    "humanoid_id": "hum_old",
+                    "running_speed": 8.0,
+                    "motion": {"root_id": "root_old", "linear_velocity": [1, 0, 0]}
+                }),
+            )
+            .unwrap();
+        assert!(!deliver_physics_feedback(&mut vm, &pending, 10, &mut MotionWatch::default()).unwrap());
+        assert_eq!(pending.lock().unwrap().stale_character, 1);
+
+        // engine_pose_result.status == "stale_character" (valid current Humanoid, old character in engine_poses)
+        pending.lock().unwrap().push(
+            10,
+            json!({
+                "humanoid_id": "hum_new",
+                "running_speed": 8.0,
+                "engine_poses": {
+                    "character_id": "char_old",
+                    "root_id": "root_old",
+                    "frames": [{
+                        "id": "root_old",
+                        "cframe": {"$cframe": {"position": [1, 2, 3], "rotation": [1,0,0,0,1,0,0,0,1]}}
+                    }]
+                }
+            }),
+        ).unwrap();
+        assert!(!deliver_physics_feedback(&mut vm, &pending, 10, &mut MotionWatch::default()).unwrap());
+        assert_eq!(pending.lock().unwrap().stale_character, 2);
+
+        // engine_pose_result.status == "foreign_root" (current Character matches, root belongs to another model)
+        pending.lock().unwrap().push(
+            10,
+            json!({
+                "humanoid_id": "hum_new",
+                "running_speed": 8.0,
+                "engine_poses": {
+                    "character_id": "char_new",
+                    "root_id": "root_old",
+                    "frames": [{
+                        "id": "root_old",
+                        "cframe": {"$cframe": {"position": [4, 5, 6], "rotation": [1,0,0,0,1,0,0,0,1]}}
+                    }]
+                }
+            }),
+        ).unwrap();
+        assert!(!deliver_physics_feedback(&mut vm, &pending, 10, &mut MotionWatch::default()).unwrap());
+        assert_eq!(pending.lock().unwrap().stale_character, 3);
     }
 
     #[test]
@@ -4687,7 +4981,13 @@ mod tests {
         assert_eq!(second_batch.len(), 1);
         assert!(matches!(&second_batch[0], Frame::PackedShared { .. }));
         assert_eq!(
-            second_batch.into_iter().next().unwrap().into_parts().unwrap().1,
+            second_batch
+                .into_iter()
+                .next()
+                .unwrap()
+                .into_parts()
+                .unwrap()
+                .1,
             large_delta
         );
     }
@@ -4715,15 +5015,13 @@ mod tests {
             128 + match value {
                 Value::String(v) => v.len(),
                 Value::Array(v) => v.iter().map(recursive_ref).sum(),
-                Value::Object(v) => v
-                    .iter()
-                    .map(|(k, v)| k.len() + 64 + recursive_ref(v))
-                    .sum(),
+                Value::Object(v) => v.iter().map(|(k, v)| k.len() + 64 + recursive_ref(v)).sum(),
                 _ => 0,
             }
         }
 
-        let mut deep = json!({"leaf": "payload", "nums": [1, 2, 3], "empty_arr": [], "empty_obj": {}});
+        let mut deep =
+            json!({"leaf": "payload", "nums": [1, 2, 3], "empty_arr": [], "empty_obj": {}});
         for level in 0..24 {
             deep = json!({ format!("lvl_{level}"): [deep, null, true, "ok"] });
         }
@@ -4823,8 +5121,9 @@ mod tests {
         assert_eq!(pending.lock().unwrap().remote_poses_coalesced, 1);
         assert_eq!(deliver_remote_physics_poses(&mut vm, &pending).unwrap(), 2);
 
-        let res = vm.execute_control(
-            r#"
+        let res = vm
+            .execute_control(
+                r#"
             local Players = game:GetService("Players")
             local me = Players.LocalPlayer
             local other = Players.Other
@@ -4840,20 +5139,27 @@ mod tests {
                    vel.X,
                    workspace.Crate.Position.X
             "#
-            .into(),
-            100,
-        ).unwrap();
-        assert_eq!(res["values"], json!([120.0, -40.0, 120.0, 11.5, 16.0, 30.0]));
+                .into(),
+                100,
+            )
+            .unwrap();
+        assert_eq!(
+            res["values"],
+            json!([120.0, -40.0, 120.0, 11.5, 16.0, 30.0])
+        );
 
         // Second live update continues advancing untouched remote player at 60Hz:
-        pending.lock().unwrap().push_remote_poses(vec![RemotePhysicsPoseUpdate {
-            id: "1:13".into(),
-            position: [140.0, 10.0, -50.0],
-            rotation: identity,
-            linear_velocity: [16.0, 0.0, -8.0],
-            angular_velocity: [0.0, 0.0, 0.0],
-            reference_id: None,
-        }]);
+        pending
+            .lock()
+            .unwrap()
+            .push_remote_poses(vec![RemotePhysicsPoseUpdate {
+                id: "1:13".into(),
+                position: [140.0, 10.0, -50.0],
+                rotation: identity,
+                linear_velocity: [16.0, 0.0, -8.0],
+                angular_velocity: [0.0, 0.0, 0.0],
+                reference_id: None,
+            }]);
         assert_eq!(deliver_remote_physics_poses(&mut vm, &pending).unwrap(), 1);
         let res2 = vm
             .execute_control(
@@ -4873,14 +5179,17 @@ mod tests {
         )
         .unwrap();
         // Subsequent server ID_PHYSICS must NOT overwrite the brought character:
-        pending.lock().unwrap().push_remote_poses(vec![RemotePhysicsPoseUpdate {
-            id: "1:13".into(),
-            position: [300.0, 10.0, -90.0],
-            rotation: identity,
-            linear_velocity: [16.0, 0.0, 0.0],
-            angular_velocity: [0.0, 0.0, 0.0],
-            reference_id: None,
-        }]);
+        pending
+            .lock()
+            .unwrap()
+            .push_remote_poses(vec![RemotePhysicsPoseUpdate {
+                id: "1:13".into(),
+                position: [300.0, 10.0, -90.0],
+                rotation: identity,
+                linear_velocity: [16.0, 0.0, 0.0],
+                angular_velocity: [0.0, 0.0, 0.0],
+                reference_id: None,
+            }]);
         assert_eq!(deliver_remote_physics_poses(&mut vm, &pending).unwrap(), 0);
         let res3 = vm
             .execute_control(

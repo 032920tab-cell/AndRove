@@ -1,0 +1,17 @@
+export interface WorldRenderer {
+  frame(frame: unknown): void;
+  capture(guiRoot?: HTMLElement, fontCss?: string): Promise<string>;
+  setMode(mode: string): void;
+  direction(x: number, z: number): [number, number, number];
+  dispose(): void;
+  readonly backend: string;
+}
+
+export function mount(
+  container: HTMLElement,
+  options?: {
+    forceSoftware?: boolean;
+    onBackendChange?: (backend: string) => void;
+    loadAsset?: ((kind: string, reference: string) => Promise<unknown>) | null;
+  },
+): WorldRenderer;

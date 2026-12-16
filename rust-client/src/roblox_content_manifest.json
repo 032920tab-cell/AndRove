@@ -3,9 +3,9 @@
   "repository": "MaximumADHD/Roblox-Client-Tracker",
   "sets": {
     "core-scripts": {
-      "folder": "core-scripts/0.745.0.7451137",
-      "client_version": "0.745.0.7451137",
-      "commit": "de521910e9616a0a3add5fad22bef66a9e406e41",
+      "folder": "core-scripts/0.751.0.7511587",
+      "client_version": "0.751.0.7511587",
+      "commit": "c35bde6d52887c25fa3f041d18dcf9dfb70428fe",
       "repository_root": "scripts/CoreScripts",
       "scope": "scripts/CoreScripts/Modules/Common, the modules a client has at CoreGui.RobloxGui.Modules.Common; the *.test.lua specs are left out.",
       "files": [
@@ -28,22 +28,40 @@
           "git_blob_sha1": "8a4d8cccf28d757590ebf54b805a960b40771c94"
         },
         {
+          "path": "Modules/Common/Flags/FFlagEmoteSkinningDisableCleanupCharacterConnections.lua",
+          "bytes": 85,
+          "sha256": "29b3b00ecac7250f5439c576b4a5142f80bb1aab0814dd171bedcc53046053ef",
+          "git_blob_sha1": "3ed351060bc49fdf34faf13fba63bdf5c7b2c9c0"
+        },
+        {
+          "path": "Modules/Common/Flags/FFlagEmoteSkinningDisableUseClassLookup.lua",
+          "bytes": 72,
+          "sha256": "1f7563621d253c83496359d32cee30bc009734b6bb4e81a0955380cffbcd34de",
+          "git_blob_sha1": "d8aee9e985d236cb37d81b7c58010ef5d1740836"
+        },
+        {
           "path": "Modules/Common/Flags/FFlagInExperienceRequestProfileSettings.lua",
           "bytes": 71,
           "sha256": "25e93fc848b558f45be4f96d435cc3e80efce943fdb5a7b49eafca64b2e398d6",
           "git_blob_sha1": "26e5684c9b230e27c4240562e6de9ce2c64df93d"
         },
         {
-          "path": "Modules/Common/Flags/FFlagInExperienceUserProfileSettingsEnabled.lua",
-          "bytes": 79,
-          "sha256": "be38b61d6ccbc671def48dd311b1ea051691a1bc78fc605a037478f7801aa249",
-          "git_blob_sha1": "0cdf4121b9f46833476cb99669965a47638bece0"
+          "path": "Modules/Common/Flags/FFlagRoCaptchaReturnToServerInstance.lua",
+          "bytes": 164,
+          "sha256": "ddd0404fa92d9c69fb1de2b651c199e99d460f837026433b588b871a1e5c56e1",
+          "git_blob_sha1": "e7fad1556630ca0346e10b1b977df7d5ee008cea"
         },
         {
           "path": "Modules/Common/Flags/FFlagWhisperEmoteOnAvatarContextMenuWithExpChat.lua",
           "bytes": 80,
           "sha256": "e5ebb4cf2ae0d3c43f744d0ad869f0bc4de96ece2b0a5e6f60144ef51d9f5450",
           "git_blob_sha1": "2d47d4ad597f9fc0593d8bc67b051e58f2d58917"
+        },
+        {
+          "path": "Modules/Common/Flags/FIntUGCEmoteSkinningDisableTranslationThresholdMillistuds.lua",
+          "bytes": 88,
+          "sha256": "1f171e82185c156791a6ce8d965738cd761055da84a4033c10b9fdcd33bbf762",
+          "git_blob_sha1": "683b3f17c3cc7f204138582b6634d53f8a6ec542"
         },
         {
           "path": "Modules/Common/Flags/FStringRccInExperienceNameEnabledAllowList.lua",
@@ -149,9 +167,9 @@
         },
         {
           "path": "Modules/Common/ReactSchedulingTracker.lua",
-          "bytes": 42592,
-          "sha256": "f5ca54a798848183b6897511f487a4797e6d4884c1e9107320074351fc233ac4",
-          "git_blob_sha1": "da99d7e075670697ade10bf99d6d12778d30b544"
+          "bytes": 38165,
+          "sha256": "448c1b886a378a879601883367684492d102334659e32654037f4086a84631fd",
+          "git_blob_sha1": "0c5bec3b9251c5990dc3a03aeb11bd8c66e88c18"
         },
         {
           "path": "Modules/Common/httpRequest.lua",
@@ -186,17 +204,17 @@
       ]
     },
     "avatar-scripts": {
-      "folder": "avatar-scripts/0.745.0.7451137",
-      "client_version": "0.745.0.7451137",
-      "commit": "de521910e9616a0a3add5fad22bef66a9e406e41",
+      "folder": "avatar-scripts/0.751.0.7511587",
+      "client_version": "0.751.0.7511587",
+      "commit": "c35bde6d52887c25fa3f041d18dcf9dfb70428fe",
       "repository_root": "avatar/scripts",
       "scope": "The Animate LocalScript a Roblox server gives an R15 character.",
       "files": [
         {
           "path": "humanoidAnimateR15.lua",
-          "bytes": 32209,
-          "sha256": "1c925850c1726e89ef451305a4b8ce1e06acc9010a6598a4070dc0cd177d3242",
-          "git_blob_sha1": "0ee3d8ed6d030bb0bdfbcac857822a9ec43d49b1"
+          "bytes": 35945,
+          "sha256": "09361299c0e3eff2aee0007ea0361bbaf7a0c014ea4644ebdd41ed6e5bd6bdd7",
+          "git_blob_sha1": "2fca7f9bd751a5abfe29565c22957fbba960ce85"
         }
       ]
     }

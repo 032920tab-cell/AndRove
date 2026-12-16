@@ -1,4 +1,5 @@
 local fire, set, _, internal, object = ...
+local runSync = select(12, ...)
 local M={}
 local function result(class,t)
     t.ClassName=class
@@ -59,6 +60,7 @@ local function register(o,suite,name,fn,opts)
         r.failed+=1
         if #r.failures<64 then
             local details={Line=line or 0,Matcher="equal",Message=bounded(message or "Check failed"),StackTrace=debug.traceback()}
+            details.message=details.Message
             function details:GetActual() return actual end
             function details:GetExpected() return expected end
             function details:GetSource() return source end
@@ -67,7 +69,11 @@ local function register(o,suite,name,fn,opts)
         end
         if fatal then error(STOP,0) end
     end
-    function fields:Check(a,b,msg) check(a==b,a,b,msg,false) end
+    function fields:Check(a,b,msg)
+        if type(a)=="boolean" and type(b)=="string" and msg==nil then
+            check(a,a,true,b,false)
+        else check(a==b,a,b,msg,false) end
+    end
     function fields:Require(a,b,msg) check(a==b,a,b,msg,true) end
     function fields:Assert(c,msg,src,line) check(c,c,true,msg,false,src,line) end
     fields.AssertLegacy=fields.Assert
@@ -126,11 +132,13 @@ local function selected(filter)
             assert(#tags>0,"Empty IncludeTags")
             f[k]=tags
         else
-            assert((k=="TestId" or k=="Suite" or k=="NamePattern") and type(v)=="string" and (k=="NamePattern" or #v>0),"Bad test filter")
+            if k=="SuiteName" then k="Suite" end
+            assert((k=="TestId" or k=="Suite" or k=="TestName" or k=="NamePattern") and type(v)=="string" and (k=="NamePattern" or #v>0),"Bad test filter")
             f[k]=v
         end
     end
     return function(t)
+        if f.TestName and f.TestName~=t.case.TestName then return false end
         if f.TestId and f.TestId~=t.case.TestId or f.Suite and f.Suite~=t.case.SuiteName or f.NamePattern and not t.case.TestName:find(f.NamePattern,1,true) then return false end
         if f.IncludeTags then
             for _,tag in f.IncludeTags do if table.find(t.tags,tag) then return true end end
@@ -163,6 +171,8 @@ local function runOne(e)
         local thread=task.spawn(invoke)
         while not complete and not expired() do task.wait() end
         if not complete then timed=true; pcall(task.cancel,thread) end
+    elseif task and runSync and t.TimeoutSec>0 then
+        timed=runSync(invoke,t.TimeoutSec)
     else
         invoke()
     end
@@ -186,7 +196,7 @@ function M.RunTestsAsync(o,filter)
     local results={}
     local start=os.clock()
     s.running=true
-    local r={Total=0,Passed=0,Failed=0,Skipped=0}
+    local r={Total=0,Passed=0,Failed=0,Skipped=0,TimedOut=0}
     local ok,why=pcall(function()
         for _,e in entries do
             if pick(e) then
@@ -195,6 +205,7 @@ function M.RunTestsAsync(o,filter)
                 r.Total+=1
                 if res.Status==Enum.TestCaseStatus.Pass then r.Passed+=1
                 elseif res.Status==Enum.TestCaseStatus.Skipped then r.Skipped+=1
+                elseif res.Status==Enum.TestCaseStatus.TimedOut then r.TimedOut+=1
                 else r.Failed+=1 end
             end
         end
@@ -205,9 +216,9 @@ function M.RunTestsAsync(o,filter)
         error(why,0)
     end
     local status=Enum.TestRunStatus
-    r.Status=if r.Total==0 then status.NoTests elseif r.Failed>0 then status.Fail elseif r.Skipped==r.Total then status.Skipped else status.Pass
+    r.Status=if r.Total==0 then status.NoTests elseif r.Failed+r.TimedOut>0 then status.Fail elseif r.Skipped==r.Total then status.Skipped else status.Pass
     r.Duration=os.clock()-start
-    r.Summary=string.format("%d tests: %d passed, %d failed, %d skipped",r.Total,r.Passed,r.Failed,r.Skipped)
+    r.Summary=string.format("%d tests: %d passed, %d failed, %d timed out, %d skipped",r.Total,r.Passed,r.Failed,r.TimedOut,r.Skipped)
     function r:GetTests() return table.clone(results) end
     o:Message(r.Summary)
     return result("TestRunResult",r)

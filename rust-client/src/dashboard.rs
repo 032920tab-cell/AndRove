@@ -67,7 +67,7 @@ impl DashboardControl {
     pub fn status(&self, job: u64) -> Result<(), String> {
         self.enqueue(Command::Status(job))
     }
-    /// Answer UI preview requests (ui_render, ui_gui, ui_asset, ui_display)
+    /// Answer UI preview requests (render, GUI, assets, display, screenshots)
     /// through `ui`'s reply sink.
     pub fn attach_ui(&self, ui: Arc<crate::ui_preview::UiPreview>) {
         let _ = self.0.ui.set(ui);

@@ -646,6 +646,7 @@ fn world_key(ctx: &WorldRef) -> usize {
 /// Pump delayed local Debris destruction from the host's world tick.
 pub fn tick(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
     teleport_feedback::deliver(lua, ctx)?;
+    super::client_0751::tick(lua, ctx)?;
     let _ = ensure_log_listener(lua, ctx);
     let Some(queues) = lua.app_data_ref::<DebrisQueues>().map(|queues| queues.clone()) else {
         return Ok(());
@@ -9518,7 +9519,7 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
                 "version takes no arguments".into(),
             ));
         }
-        // Roblox's version() is the client build ("0.748.0.7481526").
+        // Roblox's version() is the client build ("0.751.0.7511587").
         Ok(crate::client_version::current_version())
     })?;
     lua.globals().set("version", runtime_version.clone())?;

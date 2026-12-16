@@ -11,18 +11,33 @@ use serde_json::{json, Value as Json};
 use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
 
 fn dump() -> Json {
-    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../vendor/roblox-player-scripts-745/API-Dump.json");
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../vendor/roblox-player-scripts-751/API-Dump.json"
+    );
     serde_json::from_str(&std::fs::read_to_string(path).expect("API dump")).expect("API dump json")
 }
 
 fn scriptable(member: &Json) -> bool {
-    let tags: Vec<&str> = member["Tags"].as_array().map(|t| t.iter().filter_map(Json::as_str).collect()).unwrap_or_default();
-    if tags.iter().any(|t| matches!(*t, "Deprecated" | "Hidden" | "NotScriptable" | "NotBrowsable")) {
+    let tags: Vec<&str> = member["Tags"]
+        .as_array()
+        .map(|t| t.iter().filter_map(Json::as_str).collect())
+        .unwrap_or_default();
+    if tags.iter().any(|t| {
+        matches!(
+            *t,
+            "Deprecated" | "Hidden" | "NotScriptable" | "NotBrowsable"
+        )
+    }) {
         return false;
     }
     let security = match &member["Security"] {
         Json::String(s) => s.clone(),
-        Json::Object(o) => o.get("Read").and_then(Json::as_str).unwrap_or("None").to_owned(),
+        Json::Object(o) => o
+            .get("Read")
+            .and_then(Json::as_str)
+            .unwrap_or("None")
+            .to_owned(),
         _ => "None".into(),
     };
     security == "None"
@@ -30,11 +45,18 @@ fn scriptable(member: &Json) -> bool {
 
 /// Classes and their scriptable members, inherited ones included.
 fn plan(dump: &Json) -> Vec<(String, bool, Vec<(String, String)>)> {
-    let classes: BTreeMap<String, &Json> =
-        dump["Classes"].as_array().unwrap().iter().map(|c| (c["Name"].as_str().unwrap().to_owned(), c)).collect();
+    let classes: BTreeMap<String, &Json> = dump["Classes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| (c["Name"].as_str().unwrap().to_owned(), c))
+        .collect();
     let mut out = Vec::new();
     for (name, class) in &classes {
-        let tags: Vec<&str> = class["Tags"].as_array().map(|t| t.iter().filter_map(Json::as_str).collect()).unwrap_or_default();
+        let tags: Vec<&str> = class["Tags"]
+            .as_array()
+            .map(|t| t.iter().filter_map(Json::as_str).collect())
+            .unwrap_or_default();
         let service = tags.contains(&"Service");
         if tags.contains(&"Deprecated") || (tags.contains(&"NotCreatable") && !service) {
             continue;
@@ -54,7 +76,10 @@ fn plan(dump: &Json) -> Vec<(String, bool, Vec<(String, String)>)> {
                     members.push((member, m["MemberType"].as_str().unwrap().to_owned()));
                 }
             }
-            cursor = class["Superclass"].as_str().filter(|s| *s != "<<<ROOT>>>").map(str::to_owned);
+            cursor = class["Superclass"]
+                .as_str()
+                .filter(|s| *s != "<<<ROOT>>>")
+                .map(str::to_owned);
         }
         out.push((name.clone(), service, members));
     }
@@ -98,7 +123,9 @@ fn setup() -> (mlua::Lua, super::world::WorldRef, mlua::Function, mlua::Function
         {"id":"players","class_name":"Players","name":"Players","parent":"game","properties":{},"server_owned":true},
         {"id":"player","class_name":"Player","name":"Tester","parent":"players","received_creation_complete":true,"properties":{"UserId":1},"server_owned":true}
     ]});
-    let world = Rc::new(RefCell::new(super::world::World::from_snapshot(&snapshot, None).unwrap()));
+    let world = Rc::new(RefCell::new(
+        super::world::World::from_snapshot(&snapshot, None).unwrap(),
+    ));
     let lua = mlua::Lua::new();
     let sched = Rc::new(RefCell::new(super::scheduler::Scheduler::new()));
     super::scheduler::install(&lua, &sched).unwrap();
@@ -188,4 +215,20 @@ fn api_probe() {
     let out = std::env::var("ROVE_PROBE_OUT").unwrap_or_else(|_| format!("{}/artifacts/api-probe.json", std::env::var("HOME").unwrap()));
     std::fs::write(&out, serde_json::to_string_pretty(&json!({"summary":summary,"failures":report})).unwrap()).unwrap();
     println!("API PROBE {summary}\nreport: {out}");
+}
+
+#[test]
+fn metadata_0751_enum_additions_are_exposed() {
+    let lua = mlua::Lua::new();
+    super::enums::install(&lua).unwrap();
+    for (chunk, expected) in [
+        ("return Enum.AccountLinkAvailability.Available.Value", 0),
+        ("return Enum.AnimationNodeType.CompositeNode.Value", 15),
+        ("return Enum.ConnectionError.ServerOutOfMemory.Value", 289),
+        ("return Enum.NavigationPathStatus.Complete.Value", 0),
+        ("return Enum.TestCaseStatus.Unsupported.Value", 5),
+        ("return Enum.TextInputType.AlphanumericCode.Value", 11),
+    ] {
+        assert_eq!(lua.load(chunk).eval::<i32>().unwrap(), expected, "{chunk}");
+    }
 }

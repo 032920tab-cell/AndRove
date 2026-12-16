@@ -36,7 +36,7 @@ come from `reflection.tsv`.
 
 ## Regenerating
 
-    python3 tools/gen-instance-defaults.py probe vendor/roblox-player-scripts-745/API-Dump.json OUT 60
+    python3 tools/gen-instance-defaults.py probe vendor/roblox-player-scripts-751/API-Dump.json OUT 60
     # run each OUT/chunkNN.lua with ~/bin/oc-luau, saving the output as OUT/chunkNN.raw
     python3 tools/gen-instance-defaults.py table OUT/chunk*.raw > rust-client/src/rust_host/instance_new_defaults.rs
     python3 tools/gen-instance-defaults.py catalog runtime/class-constructors-745.json OUT/chunk*.raw

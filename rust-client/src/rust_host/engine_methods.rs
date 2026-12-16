@@ -933,7 +933,14 @@ fn library(lua: &Lua, ctx: &WorldRef, slot: &str, source: &str) -> Result<Table>
                 super::editable::snapshot(lua, &w, ui, limit, uri)
             }
         })?,
-        if slot == "Rove.Captures" {
+        if slot == "Rove.Testing" {
+            Some(lua.create_function(|lua, (invoke, seconds): (Function, f64)| {
+                let outcome = super::scheduler::callback_with_timeout(
+                    lua, invoke, MultiValue::new(), std::time::Duration::from_secs_f64(seconds),
+                )?;
+                Ok(!matches!(outcome, super::scheduler::TaskOutcome::Completed(_)))
+            })?)
+        } else if slot == "Rove.Captures" {
             Some(super::capture_host::binding(lua, ctx)?)
         } else if slot == "Rove.AvatarRules" {
             Some(super::avatar_collision::binding(lua,ctx)?)

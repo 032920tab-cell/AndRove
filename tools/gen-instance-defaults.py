@@ -3,7 +3,7 @@
 measurement into Rove's default table.
 
     # 1. Luau probes, one per chunk of classes (each fits oc-luau's 5-minute limit)
-    python3 tools/gen-instance-defaults.py probe vendor/roblox-player-scripts-745/API-Dump.json OUTDIR [classes-per-chunk]
+    python3 tools/gen-instance-defaults.py probe vendor/roblox-player-scripts-751/API-Dump.json OUTDIR [classes-per-chunk]
     # 2. run OUTDIR/chunkNN.lua on a real server (~/bin/oc-luau) and save each result
     #    (the returned string) as OUTDIR/chunkNN.rb.txt
     # 3. regenerate the table, and bring the constructor catalog's values and names in line
@@ -341,7 +341,7 @@ ENUMS = {}
 
 
 def load_enums():
-    path = __import__("pathlib").Path(__file__).resolve().parent.parent / "vendor/roblox-player-scripts-745/API-Dump.json"
+    path = __import__("pathlib").Path(__file__).resolve().parent.parent / "vendor/roblox-player-scripts-751/API-Dump.json"
     for e in json.load(open(path))["Enums"]:
         ENUMS[e["Name"]] = {i["Name"]: i["Value"] for i in e["Items"]}
 
@@ -366,7 +366,7 @@ if __name__ == "__main__":
         table(sys.argv[2:])
     elif mode == "catalog":
         dump = load_dump(str(__import__("pathlib").Path(__file__).resolve().parent.parent
-                             / "vendor/roblox-player-scripts-745/API-Dump.json"))
+                             / "vendor/roblox-player-scripts-751/API-Dump.json"))
         SUPERCLASS.update({n: c.get("Superclass") for n, c in dump.items()})
         load_enums()
         catalog(sys.argv[2], sys.argv[3:])

@@ -76,6 +76,7 @@ mod input_sender;
 mod isr_clock;
 mod received_world_ready;
 pub mod ping_responder;
+mod platform_content;
 pub mod program_check;
 pub mod render_assets;
 pub mod render_projection;

@@ -11,14 +11,21 @@
 //! and the whole session, cookies included, is erased. The browser keeps its
 //! own copy and re-sends it when the visitor comes back.
 
+#[path = "../../src-tauri/src/chat_history.rs"]
+mod chat_history;
 #[path = "../../src-tauri/src/files.rs"]
 mod files;
 mod owner;
 mod owner_check;
 mod owner_rpc;
 mod reports;
+mod bot;
+/// The public API (/api/v1): personal keys for people's own code and bots.
+mod api;
 #[path = "../../src-tauri/src/instances.rs"]
 mod instances;
+#[path = "../../src-tauri/src/logbook.rs"]
+mod logbook;
 #[path = "../../src-tauri/src/library.rs"]
 mod library;
 #[path = "../../src-tauri/src/roblox.rs"]
@@ -27,6 +34,12 @@ mod roblox;
 mod util;
 #[path = "../../src-tauri/src/vault.rs"]
 mod vault;
+/// Load tests of a creator's own experience (shared with the desktop app).
+#[path = "../../src-tauri/src/loadtest.rs"]
+mod loadtest;
+#[path = "../../src-tauri/src/loadtest_owner.rs"]
+mod loadtest_owner;
+mod loadtest_web;
 
 use axum::{
     extract::{
@@ -69,6 +82,11 @@ struct Config {
     worker: PathBuf,
     data_root: PathBuf,
     profile_root: PathBuf,
+    /// ROVE_WEB_LOGS: each session's full client output, for the console's
+    /// search (on disk, not under /run: it can reach 100 MB a client). Each
+    /// rove-web process uses its own folder in it; a session's folder goes
+    /// when the session ends.
+    log_root: PathBuf,
     idle: Duration,
     max_clients: usize,
     max_clients_per_session: usize,
@@ -106,6 +124,7 @@ impl Config {
             profile_root: std::env::var_os("ROVE_WEB_PROFILES")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| "/home/rove/rove-web/profiles".into()),
+            log_root: std::env::var_os("ROVE_WEB_LOGS").map(PathBuf::from).unwrap_or_else(|| "/home/rove/rove-web/session-logs".into()),
             idle: Duration::from_secs(env_num("ROVE_IDLE_MINUTES", 10) as u64 * 60),
             max_clients: env_num("ROVE_MAX_CLIENTS", 20),
             max_clients_per_session: env_num("ROVE_MAX_CLIENTS_PER_SESSION", 3),
@@ -152,6 +171,8 @@ struct Session {
     /// The profile's workspace (writefile/readfile), shared by its clients.
     workspace: files::Workspace,
     seen_saved: Mutex<Instant>,
+    /// The clients' full output (logbook.rs); erased when the session ends.
+    log_dir: PathBuf,
     /// Owner mode: the on-disk vault replaces `vault`.
     owner: Option<Arc<owner::OwnerVault>>,
 }
@@ -227,6 +248,8 @@ impl Session {
         }
         vault.accounts.clear();
         let _ = std::fs::remove_dir_all(&self.dir);
+        self.manager.set_log_dir(None);
+        let _ = std::fs::remove_dir_all(&self.log_dir);
     }
 }
 
@@ -353,11 +376,15 @@ struct App {
     sessions: Mutex<HashMap<String, Arc<Session>>>,
     created: Mutex<HashMap<IpAddr, Vec<Instant>>>,
     reports: reports::Reports,
+    /// The Discord bot's own state (bot.rs), beside the reports.
+    bot: bot::Bot,
     /// Per-client-IP limit on /api/roblox/public (cache hits are free).
     public_limit: PublicLimit,
     /// Owner mode: the vault, and the one session every tab shares.
     owner: Option<Arc<owner::OwnerVault>>,
     owner_session: Mutex<Option<Arc<Session>>>,
+    /// The public API's keys, limits, runs and webhooks (api.rs).
+    api: api::Api,
 }
 
 impl App {
@@ -380,23 +407,43 @@ impl App {
             return self.owner_session(ip, key, hwid_hint);
         }
         {
-            let sessions = self.sessions.lock().unwrap();
-            if sessions.len() >= self.cfg.max_sessions {
-                return Err("Rove is full right now. Try again in a few minutes.".into());
-            }
-            if sessions.values().filter(|s| s.ip == ip).count() >= self.cfg.max_sessions_per_ip {
-                return Err("Too many open Rove tabs from your network. Close one and try again.".into());
-            }
-        }
-        {
-            // At most 10 new sessions per address per 10 minutes.
+            // At most 20 new sessions per address per 10 minutes.
             let mut created = self.created.lock().unwrap();
             let list = created.entry(ip).or_default();
             list.retain(|t| t.elapsed() < Duration::from_secs(600));
-            if list.len() >= 10 {
+            if list.len() >= 20 {
                 return Err("Slow down: too many new sessions from your network.".into());
             }
             list.push(Instant::now());
+        }
+        let evicted = {
+            let mut sessions = self.sessions.lock().unwrap();
+            if sessions.len() >= self.cfg.max_sessions {
+                return Err("Rove is full right now. Try again in a few minutes.".into());
+            }
+            let mut evicted = None;
+            if sessions.values().filter(|s| s.ip == ip).count() >= self.cfg.max_sessions_per_ip {
+                // Every Rove page (the site, the docs, the web app, each on its
+                // own address) keeps its own session, and an unused one lives
+                // for the idle time. Rather than refuse the visitor, end this
+                // network's least recently used session that runs no client
+                // and has no page connected, or that runs no client and has
+                // been quiet for two minutes.
+                let spare = sessions
+                    .values()
+                    .filter(|s| s.ip == ip && s.owner.is_none() && s.active_clients() == 0)
+                    .filter(|s| *s.sockets.lock().unwrap() == 0 || s.last_seen.lock().unwrap().elapsed() > Duration::from_secs(120))
+                    .max_by_key(|s| s.last_seen.lock().unwrap().elapsed())
+                    .map(|s| s.id.clone());
+                match spare {
+                    Some(id) => evicted = sessions.remove(&id),
+                    None => return Err("Too many open Rove tabs from your network. Close one and try again.".into()),
+                }
+            }
+            evicted
+        };
+        if let Some(old) = evicted {
+            old.end();
         }
         // The visitor's saved profile: keyed by a hash of their secret key, so
         // the key itself is never stored here.
@@ -453,14 +500,23 @@ impl App {
         let dir = util::private_dir(&dir)?;
         let _ = std::fs::write(profile.join(".seen"), util::now_ms().to_string());
         let library = Library::open(profile.clone())?;
-        let (tx, _) = broadcast::channel(512);
+        // Bounded: about 25 s of events (log batches every 100 ms, client
+        // cards twice a second). A socket that falls further behind skips
+        // ahead and is told so (see event_stream), instead of the server
+        // keeping everything for it.
+        let (tx, _) = broadcast::channel(EVENT_BACKLOG);
         let events = tx.clone();
         let emit: instances::Emit = Arc::new(move |event, payload| {
             let _ = events.send((event.to_owned(), payload));
         });
         let manager = Manager::new(emit, self.cfg.worker.clone(), dir.join("handoff"));
+        // This session's full client output, for search; erased with the session.
+        let log_dir = session_log_dir(&self.cfg.log_root, &id);
+        manager.set_log_dir(Some(log_dir.clone()));
         let workspace = files::Workspace::open(profile.join("workspace"))?;
         manager.set_workspace(Some(workspace.root().to_path_buf()));
+        // The visitor's in-game chat history lives in their own profile.
+        manager.set_chat_history(Some(profile.join("chat")));
         // Clients run here; the visitor's browser copies what scripts copy.
         manager.set_clipboard_to_app(true);
         // UNC request headers. Every visitor shares this machine's hardware,
@@ -499,6 +555,7 @@ impl App {
             ui_limits: Mutex::new(UiLimits::default()),
             workspace,
             seen_saved: Mutex::new(Instant::now()),
+            log_dir,
             owner,
         });
         // "Stay until I leave" still ends with the session: when the visitor
@@ -638,7 +695,7 @@ async fn file_upload(AxState(app): AxState<Arc<App>>, headers: HeaderMap, Query(
 
 /// POST /api/tickets {tickets: [{id, key}]}: the sender's view of their own reports.
 async fn tickets_get(AxState(app): AxState<Arc<App>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
-    match app.reports.tickets(client_ip(&headers, peer), &body["tickets"]) {
+    match app.reports.tickets(client_ip(&headers, peer), &body["tickets"], body["discord"].as_str().unwrap_or("")) {
         Ok(v) => ok(v),
         Err(e) => fail(StatusCode::TOO_MANY_REQUESTS, e),
     }
@@ -646,7 +703,7 @@ async fn tickets_get(AxState(app): AxState<Arc<App>>, ConnectInfo(peer): Connect
 
 /// POST /api/ticket/message {id, key, text}: the sender adds a message.
 async fn ticket_message(AxState(app): AxState<Arc<App>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
-    match app.reports.ticket_message(client_ip(&headers, peer), body["id"].as_str().unwrap_or(""), body["key"].as_str().unwrap_or(""), body["text"].as_str().unwrap_or("")) {
+    match app.reports.ticket_message(client_ip(&headers, peer), body["id"].as_str().unwrap_or(""), body["key"].as_str().unwrap_or(""), body["discord"].as_str().unwrap_or(""), body["text"].as_str().unwrap_or("")) {
         Ok(v) => ok(v),
         Err(e) => fail(StatusCode::OK, e),
     }
@@ -654,10 +711,342 @@ async fn ticket_message(AxState(app): AxState<Arc<App>>, ConnectInfo(peer): Conn
 
 /// POST /api/ticket/priority {id, key, priority}: the sender says how urgent it is.
 async fn ticket_priority(AxState(app): AxState<Arc<App>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
-    match app.reports.ticket_priority(client_ip(&headers, peer), body["id"].as_str().unwrap_or(""), body["key"].as_str().unwrap_or(""), &body["priority"]) {
+    match app.reports.ticket_priority(client_ip(&headers, peer), body["id"].as_str().unwrap_or(""), body["key"].as_str().unwrap_or(""), body["discord"].as_str().unwrap_or(""), &body["priority"]) {
         Ok(v) => ok(v),
         Err(e) => fail(StatusCode::OK, e),
     }
+}
+
+// ---------- Discord sign-in for reports ----------
+
+/// This server's address as browsers reach it: ROVE_PUBLIC_URL, or the host
+/// the request came to. Discord only accepts the callback address registered
+/// on the application, so a made-up host gets nowhere.
+fn public_base(headers: &HeaderMap) -> String {
+    if let Some(url) = std::env::var("ROVE_PUBLIC_URL").ok().filter(|v| !v.is_empty()) {
+        return url.trim_end_matches('/').to_owned();
+    }
+    let host = ["x-forwarded-host", "host"]
+        .iter()
+        .find_map(|name| headers.get(*name).and_then(|v| v.to_str().ok()))
+        .filter(|host| !host.is_empty() && host.len() <= 255 && host.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':' | b'[' | b']')))
+        .unwrap_or("localhost");
+    let local = host.starts_with("127.0.0.1") || host.starts_with("localhost") || host.starts_with("[::1]");
+    format!("{}://{host}", if local { "http" } else { "https" })
+}
+
+fn discord_callback(headers: &HeaderMap) -> String {
+    format!("{}/api/discord/callback", public_base(headers))
+}
+
+/// A page for the browser tab that went to Discord. Never framed or cached.
+fn discord_page(status: StatusCode, title: &str, body: &str) -> Response {
+    (
+        status,
+        [
+            ("content-type", "text/html; charset=utf-8"),
+            ("cache-control", "no-store"),
+            ("x-frame-options", "DENY"),
+            ("referrer-policy", "no-referrer"),
+            ("content-security-policy", "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'"),
+        ],
+        reports::discord::page(title, body),
+    )
+        .into_response()
+}
+
+fn discord_redirect(to: &str) -> Response {
+    match HeaderValue::from_str(to) {
+        Ok(location) => (StatusCode::FOUND, [(axum::http::header::LOCATION, location), (axum::http::header::CACHE_CONTROL, HeaderValue::from_static("no-store"))]).into_response(),
+        Err(_) => discord_page(StatusCode::BAD_REQUEST, "That didn't work", "<p>Go back to Rove and try again.</p>"),
+    }
+}
+
+/// GET /api/discord/config: whether Discord sign-in exists and is required.
+async fn discord_config(AxState(app): AxState<Arc<App>>) -> Response {
+    ok(app.reports.discord_config())
+}
+
+/// GET /api/discord/start: sends the browser to Discord.
+/// `?return=<page of the web app>&n=<its random value>` (web) or
+/// `?poll=<id>&code=<what the app shows>` (desktop app).
+async fn discord_start(AxState(app): AxState<Arc<App>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: HeaderMap, Query(q): Query<HashMap<String, String>>) -> Response {
+    let sorry = |why: String| discord_page(StatusCode::BAD_REQUEST, "Discord sign-in", &format!("<p>{why}.</p><p>Go back to Rove and try again.</p>"));
+    let after = if let Some(page) = q.get("return") {
+        // Only pages of the web app itself, without query or fragment.
+        let Some(url) = url::Url::parse(page).ok().filter(|u| app.cfg.origins.iter().any(|o| *o == u.origin().ascii_serialization())) else {
+            return sorry("That page isn't part of Rove".into());
+        };
+        reports::discord::After::Return { url: format!("{}{}", url.origin().ascii_serialization(), url.path()), nonce: q.get("n").cloned().unwrap_or_default() }
+    } else {
+        reports::discord::After::Poll { id: q.get("poll").cloned().unwrap_or_default(), code: q.get("code").cloned().unwrap_or_default() }
+    };
+    match app.reports.discord_login_url(client_ip(&headers, peer), &discord_callback(&headers), after) {
+        Ok(url) => discord_redirect(&url),
+        Err(e) => sorry(e),
+    }
+}
+
+/// GET /api/discord/callback?code&state: Discord sends the browser back here.
+async fn discord_callback_get(AxState(app): AxState<Arc<App>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: HeaderMap, Query(q): Query<HashMap<String, String>>) -> Response {
+    let sorry = |why: &str| discord_page(StatusCode::BAD_REQUEST, "Discord sign-in didn't finish", &format!("<p>{why}</p><p>Go back to Rove and try again.</p>"));
+    let Some(state) = q.get("state").and_then(|s| app.reports.discord_state(s)) else {
+        return sorry("That sign-in expired.");
+    };
+    let back = state["r"].as_str().map(str::to_owned);
+    let Some(code) = q.get("code").filter(|c| !c.is_empty() && c.len() <= 512) else {
+        // The person pressed cancel at Discord: the web app just gets them back.
+        return match back {
+            Some(page) => discord_redirect(&page),
+            None => sorry("Discord didn't sign you in."),
+        };
+    };
+    if let Err(e) = app.reports.discord_attempt(client_ip(&headers, peer)) {
+        return sorry(&e);
+    }
+    let user = match reports::discord::fetch_user(&app.reports.settings(), code, state["cb"].as_str().unwrap_or("")).await {
+        Ok(user) => user,
+        Err(e) => return sorry(&e),
+    };
+    match back {
+        Some(page) => discord_redirect(&format!("{page}#discord={}&n={}", app.reports.discord_session(&user, "web"), state["n"].as_str().unwrap_or(""))),
+        None => discord_page(StatusCode::OK, "Sign in to the Rove app?", &app.reports.discord_confirm_body(&state, &user)),
+    }
+}
+
+/// POST /api/discord/confirm (the form on the page above): the person agreed
+/// that the app showing that code is theirs.
+async fn discord_confirm(AxState(app): AxState<Arc<App>>, axum::Form(form): axum::Form<HashMap<String, String>>) -> Response {
+    match app.reports.discord_confirm(form.get("ticket").map(String::as_str).unwrap_or("")) {
+        Ok(()) => discord_page(StatusCode::OK, "You're signed in", "<p>Go back to the Rove app. You can close this tab.</p>"),
+        Err(e) => discord_page(StatusCode::BAD_REQUEST, "Discord sign-in didn't finish", &format!("<p>{e}</p>")),
+    }
+}
+
+/// POST /api/discord/poll {poll}: the desktop app asks whether its sign-in finished.
+async fn discord_poll(AxState(app): AxState<Arc<App>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
+    match app.reports.discord_poll(client_ip(&headers, peer), body["poll"].as_str().unwrap_or("")) {
+        Ok(v) => ok(v),
+        Err(e) => fail(StatusCode::TOO_MANY_REQUESTS, e),
+    }
+}
+
+/// POST /api/discord/me {token}: who a sign-in belongs to, if it still stands.
+async fn discord_me(AxState(app): AxState<Arc<App>>, Json(body): Json<Value>) -> Response {
+    match app.reports.discord_me(body["token"].as_str().unwrap_or("")) {
+        Ok(v) => ok(v),
+        Err(e) => fail(StatusCode::OK, e),
+    }
+}
+
+/// POST /api/reports/login-discord {token}: the reports page, for Discord
+/// accounts listed as admins.
+async fn reports_login_discord(AxState(app): AxState<Arc<App>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
+    if let Err(e) = app.reports.discord_attempt(client_ip(&headers, peer)) {
+        return fail(StatusCode::TOO_MANY_REQUESTS, e);
+    }
+    match app.reports.login_discord(body["token"].as_str().unwrap_or("")) {
+        Ok(v) => ok(v),
+        Err(e) => fail(StatusCode::UNAUTHORIZED, e),
+    }
+}
+
+/// GET /api/reports/settings (signed in): the Discord settings, without the secret.
+async fn reports_settings_get(AxState(app): AxState<Arc<App>>, headers: HeaderMap) -> Response {
+    if !app.reports.token_ok(reports_token(&headers)) {
+        return fail(StatusCode::UNAUTHORIZED, "signed-out");
+    }
+    let mut view = app.reports.settings_view(&discord_callback(&headers));
+    view["can_edit"] = json!(app.reports.password_token_ok(reports_token(&headers)));
+    bot_view(&app, &mut view);
+    ok(view)
+}
+
+/// POST /api/reports/settings (signed in with the password): saves them.
+async fn reports_settings_post(AxState(app): AxState<Arc<App>>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
+    if !app.reports.token_ok(reports_token(&headers)) {
+        return fail(StatusCode::UNAUTHORIZED, "signed-out");
+    }
+    if !app.reports.password_token_ok(reports_token(&headers)) {
+        return fail(StatusCode::OK, "Sign in with the password to change these settings");
+    }
+    match app.reports.settings_save(&body) {
+        Ok(()) => {
+            let mut view = app.reports.settings_view(&discord_callback(&headers));
+            view["can_edit"] = json!(true);
+            ok(view)
+        }
+        Err(e) => fail(StatusCode::OK, e),
+    }
+}
+
+/// POST /api/reports/bot (signed in with the password): saves the bot's token
+/// and channel and sets the bot up at Discord. `{bot_token?, feed_channel?,
+/// again?, bot_clear?}`; the reply is the settings plus `notes`, things left
+/// to do by hand.
+async fn reports_bot(AxState(app): AxState<Arc<App>>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
+    if !app.reports.token_ok(reports_token(&headers)) {
+        return fail(StatusCode::UNAUTHORIZED, "signed-out");
+    }
+    if !app.reports.password_token_ok(reports_token(&headers)) {
+        return fail(StatusCode::OK, "Sign in with the password to change these settings");
+    }
+    match app.reports.bot_save(&body, &public_base(&headers)).await {
+        Ok(notes) => {
+            let mut view = app.reports.settings_view(&discord_callback(&headers));
+            view["can_edit"] = json!(true);
+            view["notes"] = json!(notes);
+            bot_view(&app, &mut view);
+            ok(view)
+        }
+        Err(e) => fail(StatusCode::OK, e),
+    }
+}
+
+/// What the reports page shows about the bot beyond its token: the features
+/// and their switches, the gateway, and counts (never who).
+fn bot_view(app: &App, view: &mut Value) {
+    view["bot"]["features"] = app.bot.features().json();
+    view["bot"]["feature_names"] = json!(bot::FEATURE_NAMES.iter().map(|(k, l)| json!({"key": k, "label": l})).collect::<Vec<_>>());
+    view["bot"]["gateway"] = app.bot.gateway.lock().unwrap()["state"].clone();
+    view["bot"]["linked"] = json!(app.bot.all("links").len());
+    view["bot"]["schedules"] = json!(app.bot.all("schedules").len());
+}
+
+/// POST /api/reports/bot/features {name, on} (signed in: the password or a
+/// Discord admin): switches one of the bot's features for everyone.
+async fn reports_bot_features(AxState(app): AxState<Arc<App>>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
+    if !app.reports.token_ok(reports_token(&headers)) {
+        return fail(StatusCode::UNAUTHORIZED, "signed-out");
+    }
+    match app.bot.set_feature(body["name"].as_str().unwrap_or(""), body["on"] == true) {
+        Ok(f) => ok(f.json()),
+        Err(e) => fail(StatusCode::OK, e),
+    }
+}
+
+/// POST /api/discord/interactions: Discord calls this for every slash
+/// command, button and form of the bot. The body is checked against the
+/// application's public key before it is read; anything else gets 401.
+async fn discord_interactions(AxState(app): AxState<Arc<App>>, headers: HeaderMap, body: axum::body::Bytes) -> Response {
+    let header = |name: &str| headers.get(name).and_then(|v| v.to_str().ok()).unwrap_or("");
+    match app.reports.interaction(header("x-signature-ed25519"), header("x-signature-timestamp"), &body) {
+        None => (StatusCode::UNAUTHORIZED, "invalid request signature").into_response(),
+        Some(reports::bot::Outcome::Reply(value)) => Json(value).into_response(),
+        Some(reports::bot::Outcome::Bot(i, user)) => Json(bot::commands::handle(&app, i, user).await).into_response(),
+        Some(reports::bot::Outcome::Run(run)) => {
+            // Like the examples on the site: sandboxes for show never take the
+            // last slots, which are kept for people running real clients.
+            if app.total_clients() + BOT_RESERVED_SLOTS >= app.cfg.max_clients || BOT_WAITING.load(Ordering::Relaxed) >= 4 {
+                return Json(reports::bot::busy_reply()).into_response();
+            }
+            let ack = run.ack();
+            BOT_WAITING.fetch_add(1, Ordering::Relaxed);
+            tokio::spawn(async move {
+                let started = Instant::now();
+                let result = bot_run(&app, &run.code).await;
+                BOT_WAITING.fetch_sub(1, Ordering::Relaxed);
+                let message = match &result {
+                    Ok(lines) => reports::bot::run_card(&run, lines, None, started.elapsed()),
+                    Err(why) => reports::bot::run_card(&run, &[], Some(why), started.elapsed()),
+                };
+                reports::bot::run_finish(&run, &message).await;
+            });
+            Json(ack).into_response()
+        }
+    }
+}
+
+const BOT_RESERVED_SLOTS: usize = 6;
+/// Runs asked for through the bot that have not finished.
+static BOT_WAITING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// One run at a time.
+static BOT_TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// The session the bot's sandboxes run in (made when first needed, and again
+/// after it was idle long enough to be closed).
+static BOT_SESSION: Mutex<Option<String>> = Mutex::new(None);
+
+fn bot_session(app: &Arc<App>) -> Res<Arc<Session>> {
+    let mut id = BOT_SESSION.lock().unwrap();
+    if let Some(session) = id.as_ref().and_then(|id| app.sessions.lock().unwrap().get(id).cloned()) {
+        return Ok(session);
+    }
+    // An address of its own, so the bot never counts against a visitor's network.
+    let (session, _) = app.create_session("fd00::b07".parse().unwrap(), None, None)?;
+    *id = Some(session.id.clone());
+    Ok(session)
+}
+
+/// Runs `code` in a sandbox client started for it and stopped afterwards:
+/// nothing one person runs is left for the next. Returns what it printed,
+/// `(level, text)`, from the first few seconds.
+async fn bot_run(app: &Arc<App>, code: &str) -> Result<Vec<(String, String)>, String> {
+    let _turn = BOT_TURN.lock().await;
+    let session = bot_session(app)?;
+    session.touch();
+    let sandboxes = |s: &Session| s.manager.views().into_iter().filter(|v| v.sandbox).collect::<Vec<_>>();
+    let tidy = |s: &Session| {
+        let ids: Vec<u32> = sandboxes(s).iter().map(|v| v.id).collect();
+        s.manager.stop(&ids);
+        s.manager.clear(&ids);
+    };
+    tidy(&session);
+    // A sandbox still stopping from the run before is not this run's.
+    let before: Vec<u32> = sandboxes(&session).iter().map(|v| v.id).collect();
+    let request = json!({
+        "accounts": [], "sandbox": 1, "target": {}, "server_mode": "any", "stagger_seconds": 0,
+        "options": {"lightweight": true, "physics": false, "lua_memory_mib": 64, "minutes": 2, "auto_rejoin": false, "endless": false},
+    });
+    dispatch(app, &session, "launch", json!({"request": request})).await?;
+    let deadline = Instant::now() + Duration::from_secs(12);
+    let id = loop {
+        let list: Vec<_> = sandboxes(&session).into_iter().filter(|v| !before.contains(&v.id)).collect();
+        match list.iter().find(|v| v.status != "ended" && v.status != "error") {
+            Some(view) if view.luau_ready => break view.id,
+            Some(_) => {}
+            None => {
+                if let Some(failed) = list.iter().find(|v| v.status == "error") {
+                    let why = failed.end_reason.clone().unwrap_or_else(|| "The sandbox couldn't start.".into());
+                    tidy(&session);
+                    return Err(why);
+                }
+            }
+        }
+        if Instant::now() > deadline {
+            tidy(&session);
+            return Err("The sandbox didn't start in time. Try again.".into());
+        }
+        tokio::time::sleep(Duration::from_millis(60)).await;
+    };
+    let mut seen = session.manager.logs(Some(id), 5000).last().map(|l| l.seq).unwrap_or(0);
+    session.manager.execute(&[id], code);
+    // Output is taken until it has been quiet for a second, for at most
+    // eight seconds; a script that prints nothing gets four.
+    let started = Instant::now();
+    let mut last = Instant::now();
+    let mut lines: Vec<(String, String)> = Vec::new();
+    loop {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        for line in session.manager.logs(Some(id), 5000).into_iter().filter(|l| l.seq > seen).collect::<Vec<_>>() {
+            seen = line.seq;
+            if matches!(line.level.as_str(), "input" | "debug") {
+                continue;
+            }
+            last = Instant::now();
+            let entry = (line.level, line.text);
+            // An error is logged by the script and again by the client.
+            if lines.last() != Some(&entry) && lines.len() < 400 {
+                lines.push(entry);
+            }
+        }
+        let waited = started.elapsed();
+        let over = if lines.is_empty() { waited > Duration::from_secs(4) } else { last.elapsed() > Duration::from_secs(1) || waited > Duration::from_secs(8) };
+        if over {
+            break;
+        }
+    }
+    tidy(&session);
+    Ok(lines)
 }
 
 /// POST /api/reports/reply {id, text} (signed in): the owner answers a ticket.
@@ -724,6 +1113,18 @@ async fn reports_delete(AxState(app): AxState<Arc<App>>, headers: HeaderMap, Jso
     }
 }
 
+/// POST /api/reports/status {id, state} (signed in): seen, working, fixed,
+/// wontfix, question or new. The sender sees it; Claude's note stays.
+async fn reports_status(AxState(app): AxState<Arc<App>>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
+    if !app.reports.token_ok(reports_token(&headers)) {
+        return fail(StatusCode::UNAUTHORIZED, "signed-out");
+    }
+    match app.reports.set_state(body["id"].as_str().unwrap_or(""), body["state"].as_str().unwrap_or("")) {
+        Ok(v) => ok(v),
+        Err(e) => fail(StatusCode::BAD_REQUEST, e),
+    }
+}
+
 /// GET /api/reports/list: every report and its status (signed in).
 async fn reports_list(AxState(app): AxState<Arc<App>>, headers: HeaderMap) -> Response {
     if !app.reports.token_ok(reports_token(&headers)) {
@@ -733,7 +1134,17 @@ async fn reports_list(AxState(app): AxState<Arc<App>>, headers: HeaderMap) -> Re
 }
 
 async fn status(AxState(app): AxState<Arc<App>>, Query(q): Query<HashMap<String, String>>) -> Response {
-    let sessions = app.sessions.lock().unwrap().len();
+    // How many visitors (networks) have clients running and the most one has:
+    // counts only, never who they are, where from or what they play.
+    let (sessions, mut people, mut most) = {
+        let all = app.sessions.lock().unwrap();
+        let mut per: HashMap<IpAddr, usize> = HashMap::new();
+        for s in all.values() {
+            let n = s.active_clients();
+            if n > 0 { *per.entry(s.ip).or_default() += n; }
+        }
+        (all.len(), per.len(), per.values().copied().max().unwrap_or(0))
+    };
     let (mut clients, mut sessions) = (app.total_clients(), sessions);
     // During a rolling deploy, count the older versions' visitors too
     // (only theirs: `own` keeps them from adding their own peers again).
@@ -742,10 +1153,13 @@ async fn status(AxState(app): AxState<Arc<App>>, Query(q): Query<HashMap<String,
             if let Ok(v) = r.json::<Value>().await {
                 clients += v["data"]["clients"].as_u64().unwrap_or(0) as usize;
                 sessions += v["data"]["sessions"].as_u64().unwrap_or(0) as usize;
+                people += v["data"]["people"].as_u64().unwrap_or(0) as usize;
+                most = most.max(v["data"]["most_clients_one_person"].as_u64().unwrap_or(0) as usize);
             }
         }
     }
-    ok(json!({"clients": clients, "max_clients": app.cfg.max_clients, "sessions": sessions}))
+    ok(json!({"clients": clients, "max_clients": app.cfg.max_clients, "sessions": sessions,
+        "people": people, "most_clients_one_person": most}))
 }
 
 const MAX_HOPS: u32 = 2;
@@ -828,7 +1242,12 @@ async fn rpc(
     if session.owner.is_none() && !allowed {
         return fail(StatusCode::TOO_MANY_REQUESTS, "Slow down a little");
     }
-    session.touch();
+    // The bot's alerts watcher reads the client list without counting as a
+    // visit, so watching never keeps an abandoned session alive.
+    let quiet = cmd == "instances_list" && headers.get("x-rove-quiet").is_some();
+    if !quiet {
+        session.touch();
+    }
     let _ = util::private_dir(&session.dir);
     let args = snake_keys(body.map(|b| b.0).unwrap_or(Value::Null));
     let result = dispatch(&app, &session, &cmd, args).await;
@@ -866,6 +1285,32 @@ fn snake_keys(v: Value) -> Value {
 
 fn arg<T: serde::de::DeserializeOwned>(args: &Value, key: &str) -> Res<T> {
     serde_json::from_value(args.get(key).cloned().unwrap_or(Value::Null)).map_err(|e| format!("bad argument {key}: {e}"))
+}
+
+/// A session's history folder: `<log root>/pid-<this process>/<session>`.
+fn session_log_dir(root: &std::path::Path, session: &str) -> PathBuf {
+    root.join(format!("pid-{}", std::process::id())).join(&session[..16])
+}
+
+/// At startup: drop the history folders of rove-web processes that are gone
+/// (an older one still running during a rolling deploy keeps its own).
+fn prune_log_root(root: &std::path::Path) {
+    let _ = util::private_dir(root);
+    let Ok(entries) = std::fs::read_dir(root) else { return };
+    for e in entries.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let pid = name.strip_prefix("pid-").and_then(|p| p.parse::<u32>().ok());
+        let alive = pid.is_some_and(|p| p != std::process::id() && std::path::Path::new(&format!("/proc/{p}")).exists());
+        if !alive {
+            let _ = std::fs::remove_dir_all(e.path());
+        }
+    }
+}
+
+/// A log search, off the async runtime (it reads the history files).
+async fn search_logs(manager: &Arc<Manager>, q: logbook::SearchQuery) -> Res<logbook::SearchPage> {
+    let manager = manager.clone();
+    tokio::task::spawn_blocking(move || manager.search_logs(&q)).await.map_err(|e| e.to_string())?
 }
 
 fn to_value<T: serde::Serialize>(v: T) -> Res<Value> {
@@ -1196,8 +1641,32 @@ async fn run(app: &Arc<App>, s: &Arc<Session>, cmd: &str, args: Value) -> Res<Va
         "instance_history" => to_value(s.manager.history(arg(&args, "id")?)),
         "logs_get" => {
             let instance: Option<u32> = arg(&args, "instance")?;
-            let limit: Option<usize> = arg(&args, "limit")?;
-            to_value(s.manager.logs(instance, limit.unwrap_or(1500).min(5000)))
+            let limit = arg::<Option<usize>>(&args, "limit")?.unwrap_or(1500).min(5000);
+            // With a query: the newest matching lines from the whole history, oldest first.
+            match arg::<Option<String>>(&args, "query")?.filter(|q| !q.is_empty()) {
+                Some(query) => {
+                    let q = logbook::SearchQuery { query, instance, limit: Some(limit), ..Default::default() };
+                    let page = search_logs(&s.manager, q).await?;
+                    to_value(page.hits.into_iter().rev().map(|h| {
+                        let mut line = instances::LogLine::new(h.seq, h.instance, h.ts, &h.level, h.text);
+                        line.repeat = h.repeat;
+                        line
+                    }).collect::<Vec<_>>())
+                }
+                None => to_value(s.manager.logs(instance, limit)),
+            }
+        }
+        // Every line this session's clients printed (the history on disk).
+        "logs_search" => {
+            let q: logbook::SearchQuery = serde_json::from_value(args.clone()).map_err(|_| "Invalid search".to_owned())?;
+            to_value(search_logs(&s.manager, q).await?)
+        }
+        "logs_around" => {
+            let (instance, seq): (u32, u64) = (arg(&args, "instance")?, arg(&args, "seq")?);
+            let before = arg::<Option<usize>>(&args, "before")?.unwrap_or(40);
+            let after = arg::<Option<usize>>(&args, "after")?.unwrap_or(40);
+            let manager = s.manager.clone();
+            to_value(tokio::task::spawn_blocking(move || manager.logs_around(instance, seq, before, after)).await.map_err(|e| e.to_string())?)
         }
         // UI preview. `s.manager` holds only this visitor's clients, so an
         // instance number from anyone else's session is simply not found.
@@ -1205,6 +1674,17 @@ async fn run(app: &Arc<App>, s: &Arc<Session>, cmd: &str, args: Value) -> Res<Va
         "ui_gui" => s.manager.ui_request(arg(&args, "instance")?, UiRequest::Gui(arg(&args, "action")?)).await,
         "ui_asset" => s.manager.ui_request(arg(&args, "instance")?, UiRequest::Asset(arg(&args, "request")?)).await,
         "ui_display" => s.manager.ui_request(arg(&args, "instance")?, UiRequest::Display(arg(&args, "display")?)).await,
+        // Network inspector, remote spy and packet controls. Like the UI
+        // preview, only this visitor's own clients are found.
+        "net_stats" | "net_log" | "net_spy" | "net_set" | "net_clear" | "net_control" => {
+            let instance: u32 = arg(&args, "instance")?;
+            let mut fields = match args {
+                Value::Object(map) => map,
+                _ => Default::default(),
+            };
+            fields.remove("instance");
+            s.manager.net_request(instance, &cmd[4..], Value::Object(fields)).await
+        }
         "execute" => {
             let ids: Vec<u32> = arg(&args, "ids")?;
             let source: String = arg(&args, "source")?;
@@ -1260,6 +1740,13 @@ async fn run(app: &Arc<App>, s: &Arc<Session>, cmd: &str, args: Value) -> Res<Va
             Ok(Value::Null)
         }
         // ----- workspace files -----
+        "chat_history" => Ok(chat_history::read(
+            &s.profile.join("chat"),
+            arg(&args, "user_id")?,
+            arg(&args, "place_id")?,
+            arg(&args, "since")?,
+            arg::<Option<usize>>(&args, "limit")?.unwrap_or(500),
+        )),
         "files_list" => Ok(s.workspace.list()),
         "file_read" => s.workspace.read(&arg::<String>(&args, "path")?),
         "file_write" => {
@@ -1274,9 +1761,14 @@ async fn run(app: &Arc<App>, s: &Arc<Session>, cmd: &str, args: Value) -> Res<Va
             };
             s.workspace.write(&path, &bytes)
         }
+        // The web app, signed in with Discord, lets that account control
+        // this session from Discord (bot.rs).
+        "discord_link" => bot::link_rpc(app, s, &args),
         "folder_make" => s.workspace.mkdir(&arg::<String>(&args, "path")?),
         "file_rename" => s.workspace.rename(&arg::<String>(&args, "from")?, &arg::<String>(&args, "to")?),
         "file_delete" => s.workspace.delete(&arg::<String>(&args, "path")?),
+        // Load testing is switched off for everyone (the code stays for later).
+        c if c.starts_with("loadtest_") => Err("Load testing has been turned off.".to_string()),
         _ => Err(format!("Unknown command {cmd}")),
     }
 }
@@ -1715,6 +2207,11 @@ async fn events(AxState(app): AxState<Arc<App>>, headers: HeaderMap, ws: WebSock
     ws.max_message_size(64 * 1024).on_upgrade(move |socket| event_stream(app, socket, hops))
 }
 
+/// Events a session keeps for sockets that fall behind (see `Session::events`).
+const EVENT_BACKLOG: usize = 256;
+/// Longest one event may take to reach a browser before its socket is dropped.
+const SEND_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// First message: {"session": id}. Then server -> browser: {"event", "payload"}.
 /// While a tab holds this socket open, its session never expires.
 async fn event_stream(app: Arc<App>, mut socket: WebSocket, hops: u32) {
@@ -1757,20 +2254,27 @@ async fn event_stream(app: Arc<App>, mut socket: WebSocket, hops: u32) {
     let mut ping = tokio::time::interval(Duration::from_secs(20));
     loop {
         tokio::select! {
-            event = rx.recv() => match event {
-                Ok((name, payload)) => {
-                    let text = json!({"event": name, "payload": payload}).to_string();
-                    if socket.send(Message::Text(text)).await.is_err() { break; }
+            event = rx.recv() => {
+                let text = match event {
+                    Ok((name, payload)) => json!({"event": name, "payload": payload}).to_string(),
+                    // This browser fell behind: what it missed is gone. Tell
+                    // it (the console shows a marker) and carry on from now.
+                    Err(broadcast::error::RecvError::Lagged(missed)) => json!({"event": "rove://logs-gap", "payload": {"events": missed}}).to_string(),
+                    Err(_) => break,
+                };
+                // A connection that takes this long for one message is stuck:
+                // drop it (the page reconnects) rather than hold the relay.
+                match tokio::time::timeout(SEND_TIMEOUT, socket.send(Message::Text(text))).await {
+                    Ok(Ok(())) => {}
+                    _ => break,
                 }
-                Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                Err(_) => break,
-            },
+            }
             incoming = socket.recv() => match incoming {
                 Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
                 Some(Ok(_)) => session.touch(),
             },
             _ = ping.tick() => {
-                if socket.send(Message::Ping(Vec::new())).await.is_err() { break; }
+                if !matches!(tokio::time::timeout(SEND_TIMEOUT, socket.send(Message::Ping(Vec::new()))).await, Ok(Ok(()))) { break; }
                 session.touch();
             }
         }
@@ -1956,6 +2460,7 @@ async fn main() {
     let cfg = Config::from_env();
     let _ = std::fs::remove_dir_all(&cfg.data_root);
     util::private_dir(&cfg.data_root).expect("data directory");
+    prune_log_root(&cfg.log_root);
     util::private_dir(&cfg.profile_root).expect("profile directory");
     let port: u16 = std::env::var("PORT").ok().and_then(|v| v.parse().ok()).unwrap_or(8790);
     let origins: Vec<HeaderValue> = cfg.origins.iter().filter_map(|o| o.parse().ok()).collect();
@@ -1978,6 +2483,9 @@ async fn main() {
         );
         Arc::new(v)
     });
+    let reports = reports::Reports::from_env();
+    let bot = bot::Bot::new(reports.dir());
+    let api = api::Api::new(reports.dir());
     let app = Arc::new(App {
         owner,
         owner_session: Mutex::new(None),
@@ -1985,11 +2493,39 @@ async fn main() {
         rbx: Arc::new(Rbx::for_server()),
         sessions: Mutex::new(HashMap::new()),
         created: Mutex::new(HashMap::new()),
-        reports: reports::Reports::from_env(),
+        reports,
+        bot,
         cache: Mutex::new(HashMap::new()),
         pending: tokio::sync::Mutex::new(HashMap::new()),
         public_limit: PublicLimit::new(env_num("ROVE_ROBLOX_PUBLIC_RPM", 100)),
+        api,
     });
+
+    // The bot's own messages (new reports to the admins' channel, replies to
+    // their senders). Does nothing until the owner has set a bot up.
+    let bot = app.clone();
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(15));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tick.tick().await;
+            bot.reports.bot_tick().await;
+        }
+    });
+
+    // Alerts, scheduled tasks and server status cards (leader only), and the
+    // gateway connection that brings mentions and DMs (leader only).
+    let watcher = app.clone();
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(15));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tick.tick().await;
+            bot::watch::tick(&watcher).await;
+        }
+    });
+    tokio::spawn(bot::gateway::run(app.clone()));
+    tokio::spawn(api::background(app.clone()));
 
     let reaper = app.clone();
     tokio::spawn(async move {
@@ -2026,9 +2562,22 @@ async fn main() {
         .route("/api/reports/priority", post(reports_priority))
         .route("/api/reports/delete", post(reports_delete))
         .route("/api/reports/reply", post(reports_reply))
+        .route("/api/reports/status", post(reports_status))
+        .route("/api/reports/login-discord", post(reports_login_discord))
+        .route("/api/reports/settings", get(reports_settings_get).post(reports_settings_post))
+        .route("/api/discord/config", get(discord_config).post(discord_config))
+        .route("/api/discord/start", get(discord_start))
+        .route("/api/discord/callback", get(discord_callback_get))
+        .route("/api/discord/confirm", post(discord_confirm))
+        .route("/api/discord/poll", post(discord_poll))
+        .route("/api/discord/me", post(discord_me))
+        .route("/api/discord/interactions", post(discord_interactions))
+        .route("/api/reports/bot", post(reports_bot))
+        .route("/api/reports/bot/features", post(reports_bot_features))
         .route("/api/tickets", post(tickets_get))
         .route("/api/ticket/message", post(ticket_message))
         .route("/api/ticket/priority", post(ticket_priority))
+        .merge(api::routes())
         .layer(RequestBodyLimitLayer::new(2 * 1024 * 1024))
         .route("/api/vault/export", get(owner_rpc::export))
         .merge(

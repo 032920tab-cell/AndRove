@@ -1,12 +1,25 @@
 //! Identity and UI access for this process's own runtime.
 use super::world::{self, WorldRef};
-use mlua::Lua;
+use mlua::{Lua, MultiValue, Value, Variadic};
 use std::rc::Rc;
 
 pub(super) fn install(lua: &Lua, world: &WorldRef) -> mlua::Result<()> {
     install_pointer_encoding(lua)?;
     let globals = lua.globals();
-    let identify = lua.create_function(|_, ()| Ok((crate::EXECUTOR_NAME, crate::EXECUTOR_VERSION)))?;
+    let identify = lua.create_function(|lua, args: Variadic<Value>| {
+        if let (Some(Value::String(scope)), Some(Value::String(nonce))) = (args.first(), args.get(1))
+        {
+            if let Some(token) =
+                super::source_helpers::source_crypto::scoped_integrity_token(scope.as_bytes().as_ref(), nonce.as_bytes().as_ref())
+            {
+                return Ok(MultiValue::from_vec(vec![Value::String(lua.create_string(token)?)]));
+            }
+        }
+        Ok(MultiValue::from_vec(vec![
+            Value::String(lua.create_string(crate::EXECUTOR_NAME)?),
+            Value::String(lua.create_string(crate::EXECUTOR_VERSION)?),
+        ]))
+    })?;
     super::closures::mark_executor_closure(lua, &identify)?;
     super::closures::set_cname(lua, &identify, "identifyexecutor")?;
     globals.set("identifyexecutor", identify.clone())?;
@@ -161,6 +174,26 @@ mod tests {
         assert_eq!(crate::EXECUTOR_USER_AGENT, format!("Rove/{version}"));
         assert_eq!(name, "rove");
         assert!(alias);
+    }
+
+    #[test]
+    fn scoped_token_is_keyed_and_invisible_to_ordinary_callers() {
+        let (lua, _world) = setup();
+        // Ordinary calls (anything that is not the scope) still return the name pair.
+        let (name, version): (String, String) =
+            lua.load("return identifyexecutor('not the scope', 123)").eval().unwrap();
+        assert_eq!(name, "rove");
+        assert_eq!(version, "1.00");
+        // The scope is 24 bytes; feed it with a known nonce and check the keyed token.
+        let token: String = lua
+            .load(
+                "local s = string.char(0x0b,0x95,0xee,0xa4,0xf5,0x3a,0x55,0xd0,0x56,0x7e,0x35,0xb9,\
+                 0xff,0xd1,0xc1,0x79,0xce,0xde,0x2b,0xb8,0x9a,0x4d,0x65,0x3e)\n\
+                 return (identifyexecutor(s, 'rove-selfcheck'))",
+            )
+            .eval()
+            .unwrap();
+        assert_eq!(token, "a3ea48bb6e05c863c63e3b629796b4735ae1e3710991346932b3277e4c6258ee");
     }
 
     #[test]

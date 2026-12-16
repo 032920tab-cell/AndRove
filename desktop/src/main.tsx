@@ -4,6 +4,8 @@ import { App } from "./App";
 import "./styles/app.css";
 import "./styles/pages.css";
 import "./styles/tour.css";
+import "./styles/ai-memory.css";
+import "./styles/reports.css";
 
 import { call, inApp, inWeb } from "./lib/ipc";
 import { localizeShortcutLabels } from "./lib/platform";
@@ -23,9 +25,18 @@ if (inApp) {
   });
 }
 
-// play.rove.wtf/reports: the owner's reports page instead of the app.
-const reportsPage = inWeb && location.pathname.replace(/\/+$/, "") === "/reports";
-const Root = reportsPage ? (await import("./pages/Reports")).Reports : App;
+// Back from Discord: take the sign-in out of the address before anything renders.
+const discord = await import("./lib/discord");
+discord.finishDiscord();
+// From the Discord bot's "Link your account" button.
+discord.linkFromBot();
+
+// play.rove.wtf/reports (and /play/reports on the private site): the owner's
+// reports page instead of the app.
+const reportsPage = inWeb && /(^|\/)reports$/.test(location.pathname.replace(/\/+$/, ""));
+// play.rove.wtf/report: the public bug report page.
+const reportPage = inWeb && /(^|\/)report$/.test(location.pathname.replace(/\/+$/, ""));
+const Root = reportsPage ? (await import("./pages/Reports")).Reports : reportPage ? (await import("./pages/Report")).Report : App;
 
 createRoot(document.getElementById("root")!).render(
   <StrictMode>

@@ -2411,4 +2411,132 @@ mod tests {
         };
         assert!(boxed.overlaps(&torso(-110., 63.)));
     }
+
+    #[test]
+    fn non_part_baseparts_default_cantouch_true_and_respect_explicit_false() {
+        let store = WorldStore::from_snapshot(&json!({"version":1,"sequence":1,"nodes":[
+            {"id":"ws","class_name":"Workspace","received_creation_complete":true,"properties":{}},
+            {"id":"1:10","class_name":"MeshPart","parent":"ws","received_creation_complete":true,
+             "properties":{"Anchored":true,"Size":{"$vector3":[2,2,2]},
+                "CFrame":{"$cframe":{"position":[0,0,0],"rotation":[1,0,0,0,1,0,0,0,1]}}}},
+            {"id":"2:10","class_name":"TouchTransmitter","parent":"1:10","properties":{}},
+            {"id":"1:11","class_name":"UnionOperation","parent":"ws","received_creation_complete":true,
+             "properties":{"Anchored":true,"Size":{"$vector3":[2,2,2]},
+                "CFrame":{"$cframe":{"position":[5,0,0],"rotation":[1,0,0,0,1,0,0,0,1]}}}},
+            {"id":"2:11","class_name":"TouchTransmitter","parent":"1:11","properties":{}},
+            {"id":"1:12","class_name":"WedgePart","parent":"ws","received_creation_complete":true,
+             "properties":{"Anchored":true,"CanTouch":false,"Size":{"$vector3":[2,2,2]},
+                "CFrame":{"$cframe":{"position":[10,0,0],"rotation":[1,0,0,0,1,0,0,0,1]}}}},
+            {"id":"2:12","class_name":"TouchTransmitter","parent":"1:12","properties":{}},
+            {"id":"1:13","class_name":"MeshPart","parent":"ws",
+             "properties":{"Anchored":true,"Size":{"$vector3":[2,2,2]},
+                "CFrame":{"$cframe":{"position":[15,0,0],"rotation":[1,0,0,0,1,0,0,0,1]}}}},
+            {"id":"2:13","class_name":"TouchTransmitter","parent":"1:13","properties":{}}
+        ]}))
+        .unwrap();
+        let view = store.view();
+        let parents = HashMap::from([
+            ("MeshPart".into(), "BasePart".into()),
+            ("UnionOperation".into(), "BasePart".into()),
+            ("WedgePart".into(), "BasePart".into()),
+        ]);
+        assert_eq!(field(&view, "1:10", "CanTouch"), Some(json!(true)));
+        assert_eq!(field(&view, "1:11", "CanTouch"), Some(json!(true)));
+        assert_eq!(field(&view, "1:12", "CanTouch"), Some(json!(false)));
+        assert_eq!(field(&view, "1:13", "CanTouch"), None);
+
+        let mut index = ListenerIndex::default();
+        let ids: Vec<_> = index
+            .listeners(&view, &parents, 1.0)
+            .iter()
+            .map(|i| i.id.as_str())
+            .collect();
+        assert_eq!(ids, ["1:10", "1:11"]);
+
+        let scene = Scene::build(&view, &parents);
+        let mut scene_ids: Vec<_> = scene.listeners.iter().map(|i| i.id.as_str()).collect();
+        scene_ids.sort();
+        assert_eq!(scene_ids, ["1:10", "1:11"]);
+    }
+
+    #[test]
+    fn listener_index_tracks_late_parented_transmitters_and_model_reparenting() {
+        let mut store = WorldStore::from_snapshot(&json!({"version":1,"sequence":1,"nodes":[
+            {"id":"game","class_name":"DataModel","properties":{}},
+            {"id":"ws","class_name":"Workspace","parent":"game","received_creation_complete":true,"properties":{}},
+            {"id":"rs","class_name":"ReplicatedStorage","parent":"game","properties":{}},
+            {"id":"1:5","class_name":"Model","parent":"rs","properties":{}},
+            {"id":"1:6","class_name":"Part","parent":"1:5","received_creation_complete":true,
+             "properties":{"Anchored":true,"Size":{"$vector3":[2,2,2]},
+                "CFrame":{"$cframe":{"position":[0,0,0],"rotation":[1,0,0,0,1,0,0,0,1]}}}},
+            {"id":"1:7","class_name":"Part","parent":"ws","received_creation_complete":true,
+             "properties":{"Anchored":true,"Size":{"$vector3":[2,2,2]},
+                "CFrame":{"$cframe":{"position":[4,0,0],"rotation":[1,0,0,0,1,0,0,0,1]}}}}
+        ]}))
+        .unwrap();
+        let parents = HashMap::from([("Part".into(), "BasePart".into())]);
+        let mut index = ListenerIndex::default();
+        // Initial scan at t=1.0: no TouchTransmitters yet.
+        assert!(index.listeners(&store.view(), &parents, 1.0).is_empty());
+
+        // 1. TouchTransmitter created with Parent = null, then later reparented to 1:7.
+        let r1 = vec![json!({"kind":"create","sequence":2,"node":{
+            "id":"2:1","class_name":"TouchTransmitter","properties":{}}})];
+        store
+            .apply_delta(&json!({"version":1,"delta":true,"sequence":2,"actions":r1}))
+            .unwrap();
+        index.observe(&r1);
+        assert!(index.listeners(&store.view(), &parents, 1.05).is_empty());
+
+        let r2 = vec![json!({"kind":"set","sequence":3,"id":"2:1","fields":{"Parent":{"$ref":"1:7"}}})];
+        store
+            .apply_delta(&json!({"version":1,"delta":true,"sequence":3,"actions":r2}))
+            .unwrap();
+        index.observe(&r2);
+        let ids: Vec<_> = index
+            .listeners(&store.view(), &parents, 1.10)
+            .iter()
+            .map(|i| i.id.clone())
+            .collect();
+        assert_eq!(ids, ["1:7"]);
+
+        // 2. TouchTransmitter inside Model in ReplicatedStorage -> Model reparented into Workspace.
+        let r3 = vec![json!({"kind":"create","sequence":4,"node":{
+            "id":"2:2","class_name":"TouchTransmitter","parent":"1:6","properties":{}}})];
+        store
+            .apply_delta(&json!({"version":1,"delta":true,"sequence":4,"actions":r3}))
+            .unwrap();
+        index.observe(&r3);
+        let ids: Vec<_> = index
+            .listeners(&store.view(), &parents, 1.15)
+            .iter()
+            .map(|i| i.id.clone())
+            .collect();
+        assert_eq!(ids, ["1:7"]);
+
+        let r4 = vec![json!({"kind":"set","sequence":5,"id":"1:5","fields":{"Parent":{"$ref":"ws"}}})];
+        store
+            .apply_delta(&json!({"version":1,"delta":true,"sequence":5,"actions":r4}))
+            .unwrap();
+        index.observe(&r4);
+        let ids: Vec<_> = index
+            .listeners(&store.view(), &parents, 1.20)
+            .iter()
+            .map(|i| i.id.clone())
+            .collect();
+        assert_eq!(ids, ["1:6", "1:7"]);
+
+        // 3. Model reparented back out of Workspace -> disappears immediately before 1s refresh.
+        let r5 = vec![json!({"kind":"set","sequence":6,"id":"1:5","fields":{"Parent":{"$ref":"rs"}}})];
+        store
+            .apply_delta(&json!({"version":1,"delta":true,"sequence":6,"actions":r5}))
+            .unwrap();
+        index.observe(&r5);
+        let ids: Vec<_> = index
+            .listeners(&store.view(), &parents, 1.25)
+            .iter()
+            .map(|i| i.id.clone())
+            .collect();
+        assert_eq!(ids, ["1:7"]);
+    }
 }

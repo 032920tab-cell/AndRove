@@ -15,6 +15,7 @@ use std::{
 
 const MAX_COOKIE: usize = 32 * 1024;
 const MAX_REQUEST: usize = 1024 * 1024;
+const MAX_BINARY_REQUEST: usize = 64 * 1024 * 1024;
 const MAX_RESPONSE: usize = 2 * 1024 * 1024;
 const MAX_CSRF_TOKEN: usize = 8 * 1024;
 const MAX_CERT_PINS: usize = 16;
@@ -65,7 +66,7 @@ impl fmt::Display for SessionError {
 impl std::error::Error for SessionError {}
 
 #[derive(Clone)]
-struct WireResponse {
+pub(crate) struct WireResponse {
     status: u16,
     csrf: Option<String>,
     challenge: bool,
@@ -117,6 +118,7 @@ impl HttpTransport for UreqTransport {
         let mut request = match method {
             "GET" => self.0.get(url.as_str()),
             "POST" => self.0.post(url.as_str()),
+            "PUT" => self.0.put(url.as_str()),
             "DELETE" => self.0.delete(url.as_str()),
             _ => return Err(SessionError::new("Unsupported method")),
         };
@@ -345,6 +347,59 @@ impl RobloxSession {
                 if let Some(token) = wire.csrf.as_ref().filter(|v| valid_csrf_token(v)) {
                     self.csrf.lock().unwrap_or_else(|e| e.into_inner())
                         .insert(host.to_owned(), Secret(token.clone()));
+                    continue;
+                }
+            }
+            let data = serde_json::from_slice(&wire.body).ok();
+            return Ok(HttpReply {
+                http_status: wire.status,
+                challenge_present: wire.challenge,
+                content_type: wire.content_type,
+                data,
+            });
+        }
+        Err(SessionError::new("Request retry was exhausted"))
+    }
+
+    pub(crate) fn request_bytes(
+        &mut self,
+        host: &str,
+        path: &str,
+        method: &str,
+        content_type: &str,
+        body: &[u8],
+    ) -> Result<HttpReply, SessionError> {
+        if !ALLOWED_HOSTS.contains(&host)
+            || !matches!(method, "POST" | "PUT")
+            || !valid_path(path)
+            || body.len() > MAX_BINARY_REQUEST
+            || content_type.is_empty()
+            || content_type.len() > 256
+            || content_type.contains(['\r', '\n'])
+        {
+            return Err(SessionError::new("Asset upload request is not allowed"));
+        }
+        for attempt in 0..2 {
+            let mut headers = vec![
+                ("Cookie".into(), format!(".ROBLOSECURITY={}", self.cookie.expose())),
+                ("Accept".into(), "application/json".into()),
+                ("User-Agent".into(), crate::client_version::user_agent()),
+                ("Origin".into(), "https://www.roblox.com".into()),
+                ("Referer".into(), "https://www.roblox.com/".into()),
+                ("Accept-Language".into(), "en-US,en;q=0.9".into()),
+                ("Roblox-Browser-Asset-Request".into(), "false".into()),
+                ("Content-Type".into(), content_type.to_owned()),
+            ];
+            if let Some(token) = self.csrf.get_mut().unwrap_or_else(|e| e.into_inner()).get(host) {
+                headers.push(("X-CSRF-TOKEN".into(), token.expose().to_owned()));
+            }
+            let wire = self.transport.send(host, method, path, &headers, Some(body))?;
+            if wire.body.len() > MAX_RESPONSE {
+                return Err(SessionError::new("Response exceeded the size limit"));
+            }
+            if wire.status == 403 && attempt == 0 && !wire.challenge {
+                if let Some(token) = wire.csrf.as_ref().filter(|value| valid_csrf_token(value)) {
+                    self.csrf.get_mut().unwrap_or_else(|e| e.into_inner()).insert(host.to_owned(), Secret(token.clone()));
                     continue;
                 }
             }
@@ -1316,10 +1371,10 @@ pub fn new_join_attempt_id() -> Result<String, SessionError> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::sync::Mutex;
-    struct Mock {
+    pub(crate) struct Mock {
         replies: Mutex<Vec<WireResponse>>,
         requests: Mutex<Vec<(String, String, String, Vec<(String, String)>)>>,
         bodies: Mutex<Vec<Option<Vec<u8>>>>,
@@ -1344,7 +1399,7 @@ mod tests {
             Ok(self.replies.lock().unwrap().remove(0))
         }
     }
-    fn wire(status: u16, csrf: Option<&str>, challenge: bool, body: &str) -> WireResponse {
+    pub(crate) fn wire(status: u16, csrf: Option<&str>, challenge: bool, body: &str) -> WireResponse {
         WireResponse {
             status,
             csrf: csrf.map(str::to_owned),
@@ -1364,7 +1419,7 @@ mod tests {
             job_id: None,
         }
     }
-    fn mock_session(responses: Vec<WireResponse>) -> (RobloxSession, std::sync::Arc<Mock>) {
+    pub(crate) fn mock_session(responses: Vec<WireResponse>) -> (RobloxSession, std::sync::Arc<Mock>) {
         let m = std::sync::Arc::new(Mock {
             replies: Mutex::new(responses),
             requests: Mutex::new(vec![]),
@@ -1389,6 +1444,12 @@ mod tests {
             self.0.send(h, m, p, heads, b)
         }
     }
+    pub(crate) fn captured_request(mock: &Mock, index: usize) -> (String, String, String, Vec<(String, String)>, Option<Vec<u8>>) {
+        let request = mock.requests.lock().unwrap()[index].clone();
+        let body = mock.bodies.lock().unwrap()[index].clone();
+        (request.0, request.1, request.2, request.3, body)
+    }
+
     #[test]
     fn asset_place_is_sent_to_asset_delivery_only_and_survives_a_fork() {
         let (session, mock) = mock_session(vec![wire(200, None, false, "{}"), wire(200, None, false, "{}")]);

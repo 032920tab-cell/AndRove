@@ -16,7 +16,7 @@ use std::{
 use super::world::WorldRef;
 
 #[path = "source_crypto.rs"]
-mod source_crypto;
+pub(super) mod source_crypto;
 #[path = "studio_schema.rs"]
 mod studio_schema;
 

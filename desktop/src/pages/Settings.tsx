@@ -1,5 +1,6 @@
 import { motion } from "motion/react";
 import { useState, type ReactNode } from "react";
+import { ApiKeys } from "../components/ApiKeys";
 import { Modal, Range, Segmented, Switch } from "../components/Controls";
 import { Icon, type IconName } from "../components/Icon";
 import { ParticleR } from "../components/ParticleR";
@@ -9,17 +10,18 @@ import { useStore } from "../lib/store";
 import type { Accent, ServerMode } from "../lib/types";
 import { startTour } from "../tour/state";
 
-type Section = "launch" | "execution" | "appearance" | "security" | "about";
+type Section = "launch" | "execution" | "appearance" | "security" | "api" | "about";
 const SECTIONS: { id: Section; label: string; icon: IconName }[] = [
   { id: "launch", label: "Launching", icon: "play" },
   { id: "execution", label: "Execution", icon: "code" },
   { id: "appearance", label: "Appearance", icon: "sparkles" },
   { id: "security", label: "Security & data", icon: "shield" },
+  // Rove on the web only: keys act on the web session.
+  ...(inWeb ? [{ id: "api" as const, label: "API keys", icon: "key" as const }] : []),
   { id: "about", label: "About", icon: "eye" },
 ];
 const ACCENTS: { id: Accent; color: string }[] = [
-  { id: "lavender", color: "#bca0ff" }, { id: "teal", color: "#85d5cb" }, { id: "rose", color: "#f6a5c0" },
-  { id: "amber", color: "#eec98f" }, { id: "ice", color: "#a9c8ff" },
+  { id: "amber", color: "#ff9d2e" }, { id: "teal", color: "#85d5cb" }, { id: "rose", color: "#f6a5c0" }, { id: "ice", color: "#a9c8ff" },
 ];
 
 export function Settings() {
@@ -67,18 +69,18 @@ export function Settings() {
                 <Switch on={l.lightweight} onChange={(v) => save({ launch: { lightweight: v } })} />
               </Row>
               <Row title={<>Luau memory <b className="mono accent">{l.lua_memory_mib} MB</b></>} desc="The script allocator's cap per client (process memory is separate).">
-                <div style={{ width: 220 }}><Range value={l.lua_memory_mib} min={8} max={512} step={8} onChange={(v) => save({ launch: { lua_memory_mib: v } })} /></div>
+                <div className="set-range"><Range value={l.lua_memory_mib} min={8} max={512} step={8} onChange={(v) => save({ launch: { lua_memory_mib: v } })} /></div>
               </Row>
               <Row title="Stay until I leave" desc="Clients have no session timer and stay in game until you press leave. With auto-rejoin on, a dropped client comes back by itself.">
                 <Switch on={l.endless} onChange={(v) => save({ launch: { endless: v } })} />
               </Row>
               {!l.endless && (
                 <Row title={<>Session length <b className="mono accent">{l.minutes} min</b></>} desc="Clients leave on their own after this long.">
-                  <div style={{ width: 220 }}><Range value={l.minutes} min={1} max={60} onChange={(v) => save({ launch: { minutes: v } })} /></div>
+                  <div className="set-range"><Range value={l.minutes} min={1} max={60} onChange={(v) => save({ launch: { minutes: v } })} /></div>
                 </Row>
               )}
               <Row title={<>Stagger <b className="mono accent">{l.stagger_seconds} s</b></>} desc="Pause between accounts in a batch launch.">
-                <div style={{ width: 220 }}><Range value={l.stagger_seconds} min={0} max={30} onChange={(v) => save({ launch: { stagger_seconds: v } })} /></div>
+                <div className="set-range"><Range value={l.stagger_seconds} min={0} max={30} onChange={(v) => save({ launch: { stagger_seconds: v } })} /></div>
               </Row>
             </Group>
           )}
@@ -97,7 +99,7 @@ export function Settings() {
               <Row title="Accent" desc="Used for highlights, charts and the R.">
                 <div className="row" style={{ gap: 10 }}>
                   {ACCENTS.map((c) => (
-                    <button key={c.id} className={`swatch big ${a.accent === c.id ? "on" : ""}`} style={{ background: c.color }} title={c.id}
+                    <button key={c.id} className={`swatch big ${(a.accent === "lavender" ? "amber" : a.accent) === c.id ? "on" : ""}`} style={{ background: c.color }} title={c.id}
                       onClick={() => save({ appearance: { accent: c.id } })} />
                   ))}
                 </div>
@@ -154,6 +156,7 @@ export function Settings() {
               </Group>
             </>
           )}
+          {section === "api" && inWeb && <ApiKeys />}
           {section === "about" && (
             <div className="about">
               <ParticleR size={200} />

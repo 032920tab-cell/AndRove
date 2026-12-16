@@ -2,6 +2,7 @@
 // (page errors, error toasts, client error lines) so a report can include
 // them; reports go to rove-web, where the Claude on rove-build picks them up.
 import { create } from "zustand";
+import { discordToken, onDiscordChange, useDiscord } from "./discord";
 
 export const REPORTS_API = (import.meta.env.VITE_ROVE_API as string | undefined)?.replace(/\/$/, "") ?? "";
 
@@ -29,6 +30,29 @@ export function recentErrors(): SeenError[] {
 if (typeof window !== "undefined") {
   window.addEventListener("error", (e) => noteError("page", `${e.message}${e.filename ? ` (${e.filename.split("/").pop()}:${e.lineno})` : ""}`));
   window.addEventListener("unhandledrejection", (e) => noteError("page", `unhandled: ${String((e.reason as Error)?.message ?? e.reason)}`));
+}
+
+/** A Roblox sign-in cookie pasted into a report by mistake. Reports are read
+ *  by people: one of these must never be in them. */
+export function looksLikeCookie(text: string): boolean {
+  return /_\|WARNING:-DO-NOT-SHARE-THIS|\.ROBLOSECURITY\s*[=:]/i.test(text);
+}
+
+/** Reports from play.rove.wtf/report start with what they are about, e.g.
+ *  "[joining a game · Blox Fruits] …": that part is shown as a label. */
+export function splitTopic(text: string): { topic: string; body: string } {
+  const m = /^\[([^\]\n]{1,160})\]\s*/.exec(text);
+  return m ? { topic: m[1], body: text.slice(m[0].length) } : { topic: "", body: text };
+}
+
+/** "just now", "5 min ago", "3 h ago", then a date. */
+export function ago(at: number): string {
+  const s = Math.max(0, Math.round((Date.now() - at) / 1000));
+  if (s < 60) return "just now";
+  if (s < 3600) return `${Math.floor(s / 60)} min ago`;
+  if (s < 86400) return `${Math.floor(s / 3600)} h ago`;
+  if (s < 7 * 86400) return `${Math.floor(s / 86400)} d ago`;
+  return new Date(at).toLocaleDateString(undefined, { month: "short", day: "numeric" });
 }
 
 export type Priority = "low" | "medium" | "high";
@@ -84,7 +108,9 @@ async function reportsCall<T>(command: string, path: string, body: Record<string
 }
 
 // The reports this browser sent: id + the key only it holds. `seen` is the
-// newest reply or status change the person has looked at.
+// newest reply or status change the person has looked at. Reports the
+// signed-in Discord account sent elsewhere are kept with an empty key: the
+// server lets that account in.
 interface Held { id: string; key: string; at: number; seen: number }
 const HELD_KEY = "rove:tickets";
 const MAX_HELD = 40;
@@ -129,13 +155,20 @@ export const useTickets = create<{
   loaded: false,
   error: "",
   refresh: async (quiet = false) => {
-    const mine = held();
-    if (!mine.length) return set({ tickets: [], unread: [], loaded: true, error: "" });
+    let mine = held();
+    const discord = discordToken();
+    if (!mine.length && !discord) return set({ tickets: [], unread: [], loaded: true, error: "" });
     try {
-      const rows = await reportsCall<Ticket[]>("tickets_get", "/api/tickets", { tickets: mine.map(({ id, key }) => ({ id, key })) });
+      const rows = await reportsCall<Ticket[]>("tickets_get", "/api/tickets", { tickets: mine.map(({ id, key }) => ({ id, key })), discord });
       const gone = new Set(rows.filter((t) => t.gone).map((t) => t.id));
-      if (gone.size) saveHeld(mine.filter((h) => !gone.has(h.id)));
       const tickets = rows.filter((t) => !t.gone).sort((a, b) => b.at - a.at);
+      // Reports this account sent from another device join the list.
+      const known = new Set(mine.map((h) => h.id));
+      const elsewhere = tickets.filter((t) => !known.has(t.id)).map((t) => ({ id: t.id, key: "", at: t.at, seen: 0 }));
+      if (gone.size || elsewhere.length) {
+        mine = [...mine.filter((h) => !gone.has(h.id)), ...elsewhere].sort((a, b) => a.at - b.at);
+        saveHeld(mine);
+      }
       const before = new Set(get().unread);
       const unread = tickets.filter((t) => roveActivity(t) > (mine.find((h) => h.id === t.id)?.seen ?? 0)).map((t) => t.id);
       set({ tickets, unread, loaded: true, error: "" });
@@ -169,20 +202,22 @@ export function watchTickets() {
   if (polling || typeof window === "undefined") return;
   polling = true;
   const check = () => {
-    if (document.visibilityState !== "visible" || !held().length) return;
+    if (document.visibilityState !== "visible" || (!held().length && !discordToken())) return;
     const { tickets, loaded } = useTickets.getState();
     // Closed tickets are checked far less often: someone may still write back.
     if (loaded && tickets.length && !tickets.some(TICKET_OPEN) && Math.random() > 0.1) return;
     void useTickets.getState().refresh(true);
   };
   setTimeout(check, 3000);
+  setTimeout(() => void useDiscord.getState().load(), 1500);
+  onDiscordChange(() => void useTickets.getState().refresh());
   setInterval(check, 60_000);
   document.addEventListener("visibilitychange", () => document.visibilityState === "visible" && check());
 }
 
 /** Sends a report and keeps its ticket. */
 export async function sendReport(text: string, errors: SeenError[], context: Record<string, unknown>, priority: Priority = "low"): Promise<string> {
-  const data = await reportsCall<{ id: string; key?: string | null; at?: number }>("report_send", "/api/report", { text, errors, context, priority });
+  const data = await reportsCall<{ id: string; key?: string | null; at?: number }>("report_send", "/api/report", { text, errors, context, priority, discord: discordToken() });
   if (data.key) {
     const at = data.at ?? Date.now();
     saveHeld([...held(), { id: data.id, key: data.key, at, seen: at }]);
@@ -196,11 +231,11 @@ function keyOf(id: string): string {
 }
 
 export async function ticketMessage(id: string, text: string): Promise<void> {
-  useTickets.getState().put(await reportsCall<Ticket>("ticket_message", "/api/ticket/message", { id, key: keyOf(id), text }));
+  useTickets.getState().put(await reportsCall<Ticket>("ticket_message", "/api/ticket/message", { id, key: keyOf(id), text, discord: discordToken() }));
 }
 
 export async function ticketPriority(id: string, priority: Priority): Promise<void> {
-  useTickets.getState().put(await reportsCall<Ticket>("ticket_priority", "/api/ticket/priority", { id, key: keyOf(id), priority }));
+  useTickets.getState().put(await reportsCall<Ticket>("ticket_priority", "/api/ticket/priority", { id, key: keyOf(id), priority, discord: discordToken() }));
 }
 
 /** Everything the app knows that could help fix a problem: clients (game,
@@ -213,11 +248,12 @@ export function buildReportContext(): Record<string, unknown> {
   const s = (window as unknown as { __roveStore?: () => Record<string, any> }).__roveStore?.() ?? {};
   const instances = (s.instances ?? []) as Record<string, any>[];
   const accounts = (s.accounts ?? []) as Record<string, any>[];
-  const logs = ((s.logs ?? []) as { instance: number; ts: number; level: string; text: string }[]).map((l) => ({
+  const logs = ((s.logs ?? []) as { instance: number; ts: number; level: string; text: string; repeat?: number }[]).map((l) => ({
     client: l.instance,
     at: new Date(l.ts).toISOString(),
     level: l.level,
     text: l.text.length > 2000 ? `${l.text.slice(0, 2000)}…` : l.text,
+    ...((l.repeat ?? 1) > 1 ? { repeat: l.repeat } : {}),
   }));
   const clients = instances.map((i) => {
     const account = accounts.find((a) => a.id === i.account_id);

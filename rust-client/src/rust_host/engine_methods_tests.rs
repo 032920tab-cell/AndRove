@@ -388,7 +388,7 @@ fn test_runner_allows_yielding_and_stops_waiters() -> Result<()> {
     }
     lua.load(
         r#"
-        assert(asyncResult and asyncResult.Passed==1 and asyncResult.Failed==1)
+        assert(asyncResult and asyncResult.Passed==1 and asyncResult.Failed==0 and asyncResult.TimedOut==1)
         assert(asyncResult:GetTests()[2].Status==Enum.TestCaseStatus.TimedOut and not stuck)
     "#,
     )

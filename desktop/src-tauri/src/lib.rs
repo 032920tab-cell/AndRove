@@ -1,5 +1,7 @@
+mod chat_history;
 mod files;
 mod instances;
+mod logbook;
 #[cfg(target_os = "macos")]
 mod recorder;
 mod library;
@@ -8,6 +10,10 @@ mod util;
 #[cfg(windows)]
 mod windows_private;
 mod vault;
+/// Load tests of a creator's own experience.
+mod loadtest;
+mod loadtest_desktop;
+mod loadtest_owner;
 
 use instances::{LaunchOptions, LaunchSpec, Manager};
 use library::{GameRef, Library};
@@ -137,24 +143,56 @@ async fn reports_post(path: &str, body: Value) -> Res<Value> {
 /// "Report a problem" from the desktop app. The reply is the report's
 /// ticket: its id and the key that lets this app follow it.
 #[tauri::command]
-async fn report_send(text: String, errors: Value, context: Value, priority: Option<String>) -> Res<Value> {
-    reports_post("/api/report", json!({ "text": text, "errors": errors, "context": context, "priority": priority })).await
+async fn report_send(text: String, errors: Value, context: Value, priority: Option<String>, discord: Option<String>) -> Res<Value> {
+    reports_post("/api/report", json!({ "text": text, "errors": errors, "context": context, "priority": priority, "discord": discord })).await
+}
+
+/// Discord sign-in for reports: whether it is set up, who is signed in, and
+/// whether the sign-in started in the browser has finished.
+#[tauri::command]
+async fn discord_call(path: String, body: Value) -> Res<Value> {
+    if !["/api/discord/config", "/api/discord/me", "/api/discord/poll"].contains(&path.as_str()) {
+        return Err("Unknown call".into());
+    }
+    reports_post(&path, body).await
+}
+
+/// Opens Rove's Discord sign-in in the system browser. `poll` is what this
+/// app will ask about; `code` is what it shows for the person to compare.
+#[tauri::command]
+fn discord_open(poll: String, code: String) -> Res<()> {
+    let plain = |text: &str, max: usize| !text.is_empty() && text.len() <= max && text.bytes().all(|b| b.is_ascii_alphanumeric());
+    if !plain(&poll, 64) || !plain(&code, 8) {
+        return Err("Bad sign-in request".into());
+    }
+    let url = format!("https://149-28-67-232.sslip.io/api/discord/start?poll={poll}&code={code}");
+    let mut command = if cfg!(target_os = "macos") {
+        std::process::Command::new("open")
+    } else if cfg!(windows) {
+        // rundll32 takes the address as one argument; nothing is run through a shell.
+        let mut command = std::process::Command::new("rundll32");
+        command.arg("url.dll,FileProtocolHandler");
+        command
+    } else {
+        std::process::Command::new("xdg-open")
+    };
+    command.arg(&url).spawn().map(|_| ()).map_err(|e| format!("Couldn't open the browser: {e}"))
 }
 
 /// This app's own reports: status, priority and replies.
 #[tauri::command]
-async fn tickets_get(tickets: Value) -> Res<Value> {
-    reports_post("/api/tickets", json!({ "tickets": tickets })).await
+async fn tickets_get(tickets: Value, discord: Option<String>) -> Res<Value> {
+    reports_post("/api/tickets", json!({ "tickets": tickets, "discord": discord })).await
 }
 
 #[tauri::command]
-async fn ticket_message(id: String, key: String, text: String) -> Res<Value> {
-    reports_post("/api/ticket/message", json!({ "id": id, "key": key, "text": text })).await
+async fn ticket_message(id: String, key: String, text: String, discord: Option<String>) -> Res<Value> {
+    reports_post("/api/ticket/message", json!({ "id": id, "key": key, "text": text, "discord": discord })).await
 }
 
 #[tauri::command]
-async fn ticket_priority(id: String, key: String, priority: String) -> Res<Value> {
-    reports_post("/api/ticket/priority", json!({ "id": id, "key": key, "priority": priority })).await
+async fn ticket_priority(id: String, key: String, priority: String, discord: Option<String>) -> Res<Value> {
+    reports_post("/api/ticket/priority", json!({ "id": id, "key": key, "priority": priority, "discord": discord })).await
 }
 
 #[tauri::command]
@@ -685,6 +723,12 @@ fn workspace(state: &AppState) -> Res<files::Workspace> {
     files::Workspace::open(state.data_dir.join("workspace"))
 }
 
+/// The chat history kept for an account (and place), and what places have one.
+#[tauri::command]
+fn chat_history(state: State<'_, AppState>, user_id: Option<i64>, place_id: Option<i64>, since: Option<f64>, limit: Option<usize>) -> Value {
+    chat_history::read(&state.data_dir.join("chat"), user_id, place_id, since, limit.unwrap_or(500))
+}
+
 #[tauri::command]
 fn files_list(state: State<'_, AppState>) -> Res<Value> {
     Ok(workspace(&state)?.list())
@@ -757,8 +801,47 @@ fn instance_history(state: State<'_, AppState>, id: u32) -> Vec<(u64, u64)> {
 }
 
 #[tauri::command]
-fn logs_get(state: State<'_, AppState>, instance: Option<u32>, limit: Option<usize>) -> Vec<instances::LogLine> {
-    state.manager.logs(instance, limit.unwrap_or(1500).min(5000))
+async fn logs_get(state: State<'_, AppState>, instance: Option<u32>, limit: Option<usize>, query: Option<String>) -> Res<Vec<instances::LogLine>> {
+    let limit = limit.unwrap_or(1500).min(5000);
+    // With a query: the newest matching lines from the whole history, oldest first.
+    if let Some(query) = query.filter(|q| !q.is_empty()) {
+        let manager = state.manager.clone();
+        let q = logbook::SearchQuery { query, instance, limit: Some(limit), ..Default::default() };
+        let page = tauri::async_runtime::spawn_blocking(move || manager.search_logs(&q)).await.map_err(|e| e.to_string())??;
+        return Ok(page.hits.into_iter().rev().map(|h| {
+            let mut line = instances::LogLine::new(h.seq, h.instance, h.ts, &h.level, h.text);
+            line.repeat = h.repeat;
+            line
+        }).collect());
+    }
+    Ok(state.manager.logs(instance, limit))
+}
+
+/// Searches every line the clients printed this run (see logbook.rs).
+#[tauri::command(rename_all = "snake_case")]
+#[allow(clippy::too_many_arguments)]
+async fn logs_search(
+    state: State<'_, AppState>,
+    query: String,
+    instance: Option<u32>,
+    level: Option<Value>,
+    regex: Option<bool>,
+    case: Option<bool>,
+    limit: Option<usize>,
+    before_seq: Option<u64>,
+) -> Res<logbook::SearchPage> {
+    let manager = state.manager.clone();
+    let q = logbook::SearchQuery { query, instance, level, regex: regex.unwrap_or(false), case: case.unwrap_or(false), limit, before_seq };
+    tauri::async_runtime::spawn_blocking(move || manager.search_logs(&q)).await.map_err(|e| e.to_string())?
+}
+
+/// A client's lines around one line (a search result opened).
+#[tauri::command]
+async fn logs_around(state: State<'_, AppState>, instance: u32, seq: u64, before: Option<usize>, after: Option<usize>) -> Res<Vec<instances::LogLine>> {
+    let manager = state.manager.clone();
+    tauri::async_runtime::spawn_blocking(move || manager.logs_around(instance, seq, before.unwrap_or(40), after.unwrap_or(40)))
+        .await
+        .map_err(|e| e.to_string())
 }
 
 // ---------- UI preview: a running client's GUI, drawn and driven by the app ----------
@@ -770,6 +853,13 @@ fn logs_get(state: State<'_, AppState>, instance: Option<u32>, limit: Option<usi
 async fn ui_render(state: State<'_, AppState>, instance: u32, after: Option<u64>, parts: Option<bool>) -> Res<Value> {
     let manager = state.manager.clone();
     manager.ui_request(instance, instances::UiRequest::Render { after, parts: parts.unwrap_or(false) }).await
+}
+
+/// Complete a requested screenshot with the renderer's PNG bytes or failure.
+#[tauri::command]
+async fn ui_capture(state: State<'_, AppState>, instance: u32, capture: Value) -> Res<Value> {
+    let manager = state.manager.clone();
+    manager.ui_request(instance, instances::UiRequest::Capture(capture)).await
 }
 
 /// A click, pointer, text or wheel action on one of the frame's GUI objects.
@@ -791,6 +881,93 @@ async fn ui_asset(state: State<'_, AppState>, instance: u32, request: Value) -> 
 async fn ui_display(state: State<'_, AppState>, instance: u32, display: Value) -> Res<Value> {
     let manager = state.manager.clone();
     manager.ui_request(instance, instances::UiRequest::Display(display)).await
+}
+
+// ---------- network inspector, remote spy and packet controls (per client) ----------
+// Arguments keep the app's snake_case names (block_remote, hold_seconds, ...).
+
+/// Strip the unset fields, so the worker sees only what was asked.
+fn net_args(fields: Vec<(&str, Option<Value>)>) -> Value {
+    Value::Object(fields.into_iter().filter_map(|(k, v)| v.map(|v| (k.to_owned(), v))).collect())
+}
+
+/// Counters, rates, per-type totals and the controls in force.
+#[tauri::command(rename_all = "snake_case")]
+async fn net_stats(state: State<'_, AppState>, instance: u32) -> Res<Value> {
+    let manager = state.manager.clone();
+    manager.net_request(instance, "stats", json!({})).await
+}
+
+/// The detail log's packets after `after`, filtered.
+#[tauri::command(rename_all = "snake_case")]
+async fn net_log(
+    state: State<'_, AppState>,
+    instance: u32,
+    after: Option<u64>,
+    limit: Option<u64>,
+    dir: Option<String>,
+    category: Option<String>,
+    text: Option<String>,
+) -> Res<Value> {
+    let manager = state.manager.clone();
+    let args = net_args(vec![
+        ("after", after.map(Value::from)),
+        ("limit", limit.map(Value::from)),
+        ("dir", dir.map(Value::from)),
+        ("category", category.map(Value::from)),
+        ("text", text.map(Value::from)),
+    ]);
+    manager.net_request(instance, "log", args).await
+}
+
+/// The remote spy's calls after `after`.
+#[tauri::command(rename_all = "snake_case")]
+async fn net_spy(state: State<'_, AppState>, instance: u32, after: Option<u64>, limit: Option<u64>, text: Option<String>) -> Res<Value> {
+    let manager = state.manager.clone();
+    let args = net_args(vec![("after", after.map(Value::from)), ("limit", limit.map(Value::from)), ("text", text.map(Value::from))]);
+    manager.net_request(instance, "spy", args).await
+}
+
+/// Turn the detail log and the remote spy on or off.
+#[tauri::command(rename_all = "snake_case")]
+async fn net_set(state: State<'_, AppState>, instance: u32, log: Option<bool>, spy: Option<bool>) -> Res<Value> {
+    let manager = state.manager.clone();
+    manager.net_request(instance, "set", net_args(vec![("log", log.map(Value::from)), ("spy", spy.map(Value::from))])).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+async fn net_clear(state: State<'_, AppState>, instance: u32) -> Res<Value> {
+    let manager = state.manager.clone();
+    manager.net_request(instance, "clear", json!({})).await
+}
+
+/// Freeze, block, hold, delay or ignore; every field optional.
+#[tauri::command(rename_all = "snake_case")]
+#[allow(clippy::too_many_arguments)]
+async fn net_control(
+    state: State<'_, AppState>,
+    instance: u32,
+    freeze: Option<bool>,
+    block: Option<Value>,
+    block_remote: Option<String>,
+    unblock_remote: Option<String>,
+    hold_seconds: Option<f64>,
+    delay_ms: Option<f64>,
+    ignore: Option<Value>,
+    reset: Option<bool>,
+) -> Res<Value> {
+    let manager = state.manager.clone();
+    let args = net_args(vec![
+        ("freeze", freeze.map(Value::from)),
+        ("block", block),
+        ("block_remote", block_remote.map(Value::from)),
+        ("unblock_remote", unblock_remote.map(Value::from)),
+        ("hold_seconds", hold_seconds.map(Value::from)),
+        ("delay_ms", delay_ms.map(Value::from)),
+        ("ignore", ignore),
+        ("reset", reset.map(Value::from)),
+    ]);
+    manager.net_request(instance, "control", args).await
 }
 
 #[tauri::command]
@@ -936,7 +1113,7 @@ pub fn run() {
             if std::env::var_os("ROVE_DATA_ROOT").is_none() {
                 if let Ok(resources) = app.path().resource_dir() {
                     let data = resources.join("data");
-                    if data.join("vendor/roblox-player-scripts-745").is_dir() {
+                    if data.join("vendor/roblox-player-scripts-751").is_dir() {
                         std::env::set_var("ROVE_DATA_ROOT", data);
                     }
                 }
@@ -950,13 +1127,19 @@ pub fn run() {
                 Err(e) => (None, Some(e)),
             };
             let handle = app.handle().clone();
+            loadtest_desktop::init(&data_dir);
             let emit: instances::Emit = Arc::new(move |event, payload| {
+                loadtest_desktop::on_event(event, &payload);
                 let _ = handle.emit(event, payload);
             });
             let manager = Manager::new(emit, worker_path(), data_dir.join("handoff"));
             // writefile/readfile persist here, like a classic executor's
             // workspace folder; the Files page edits it.
             manager.set_workspace(Some(data_dir.join("workspace")));
+            // Every client's full output this run, for the console's search.
+            manager.set_log_dir(Some(data_dir.join("logs")));
+            // The in-game chat clients see, kept per account and place.
+            manager.set_chat_history(Some(data_dir.join("chat")));
             // Scripts' setclipboard goes to this computer's clipboard and is
             // also listed in the app's clipboard history.
             manager.set_clipboard_to_app(true);
@@ -979,10 +1162,13 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             report_send,
+            discord_call,
+            discord_open,
             tickets_get,
             ticket_message,
             ticket_priority,
             files_list,
+            chat_history,
             file_read,
             file_write,
             folder_make,
@@ -1020,11 +1206,20 @@ pub fn run() {
             instances_clear,
             instance_history,
             logs_get,
+            logs_search,
+            logs_around,
             execute,
             ui_render,
+            ui_capture,
             ui_gui,
             ui_asset,
             ui_display,
+            net_stats,
+            net_log,
+            net_spy,
+            net_set,
+            net_clear,
+            net_control,
             scripts_list,
             script_read,
             script_create,
@@ -1038,12 +1233,14 @@ pub fn run() {
             demo_report,
             demo_record,
             selftest_report,
+            loadtest_desktop::loadtest,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Rove")
         .run(|app, event| {
             if let tauri::RunEvent::Exit = event {
                 if let Some(state) = app.try_state::<AppState>() {
+                    loadtest_desktop::stop();
                     state.manager.kill_all();
                 }
             }

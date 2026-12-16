@@ -33,6 +33,7 @@ pub enum UiOperation {
     Jump,
     Leave,
     RenderAsset,
+    Screenshot,
 }
 
 /// One request for the session owner. `payload` is validated by this module;
@@ -254,13 +255,7 @@ impl RequestHead {
     }
 }
 
-fn serve(
-    stream: TcpStream,
-    owner: Owner,
-    assets: &Path,
-    key: &str,
-    port: u16,
-) -> io::Result<()> {
+fn serve(stream: TcpStream, owner: Owner, assets: &Path, key: &str, port: u16) -> io::Result<()> {
     // Accepted sockets can inherit the listener's nonblocking mode.
     stream.set_nonblocking(false)?;
     stream.set_read_timeout(Some(Duration::from_secs(10)))?;
@@ -372,8 +367,12 @@ fn serve(
         );
     }
     // Only allocate and read the request body after authenticating the caller.
-    let body = match read_request_body(&mut reader, &request.target, request.content_length, deadline)
-    {
+    let body = match read_request_body(
+        &mut reader,
+        &request.target,
+        request.content_length,
+        deadline,
+    ) {
         Ok(body) => body,
         Err(e) => {
             let mut stream = reader.into_inner();
@@ -492,6 +491,7 @@ fn read_request_body(
         "/api/runtime/input" => 16 * 1024,
         "/api/runtime/render-asset" => 2048,
         "/api/runtime/gui" => 16 * 1024,
+        "/api/runtime/capture" => 16 * 1024 * 1024 + 4096,
         _ => 64 * 1024,
     };
     if length > limit {
@@ -521,15 +521,49 @@ fn route(
 ) -> Result<(UiOperation, Value, Duration), HttpError> {
     let command = match path {
         "/api/runtime/render" => {
+            let valid_metrics = data.get("metrics").is_none_or(|value| {
+                value.as_object().is_some_and(|metrics| {
+                    metrics.keys().all(|key| {
+                        matches!(key.as_str(), "backend" | "cpuFrameMs" | "gpuFrameMs" | "drawCalls" | "triangles")
+                    })
+                        && metrics.get("backend").is_none_or(|value| matches!(value.as_str(), Some("webgl" | "software")))
+                        && ["cpuFrameMs", "gpuFrameMs"].into_iter().all(|key| {
+                            metrics.get(key).is_none_or(|value| value.as_f64().is_some_and(|value| value.is_finite() && (0.0..=1000.0).contains(&value)))
+                        })
+                        && ["drawCalls", "triangles"].into_iter().all(|key| {
+                            metrics.get(key).is_none_or(|value| value.as_u64().is_some_and(|value| value <= 1_000_000_000))
+                        })
+                })
+            });
             if !data.is_object()
-                || data.as_object().unwrap().keys().any(|k| k != "after")
+                || data.as_object().unwrap().keys().any(|k| k != "after" && k != "metrics")
                 || data
                     .get("after")
                     .is_some_and(|v| !v.as_u64().is_some_and(|n| n > 0 && n < (1u64 << 53)))
             {
                 return Err(HttpError::bad_request("Invalid render sample"));
             }
+            if !valid_metrics {
+                return Err(HttpError::bad_request("Invalid render metrics"));
+            }
             (UiOperation::Render, data, Duration::from_secs(30))
+        }
+        "/api/runtime/capture" => {
+            let obj = object(data, "Invalid screenshot capture")?;
+            if !matches!(obj.len(), 2)
+                || obj.keys().any(|key| !matches!(key.as_str(), "id" | "data" | "error"))
+                || !obj.get("id").and_then(Value::as_i64).is_some_and(|id| id > 0)
+            {
+                return Err(HttpError::bad_request("Invalid screenshot capture"));
+            }
+            let valid_data = obj.get("data").and_then(Value::as_str)
+                .is_some_and(|data| !data.is_empty() && data.len() <= 16 * 1024 * 1024);
+            let valid_error = obj.get("error").and_then(Value::as_str)
+                .is_some_and(|error| !error.is_empty() && error.len() <= 256);
+            if valid_data == valid_error {
+                return Err(HttpError::bad_request("Invalid screenshot capture"));
+            }
+            (UiOperation::Screenshot, Value::Object(obj), COMMAND_WAIT)
         }
         "/api/runtime/execute" => {
             let obj = object(data, "Invalid script request")?;
@@ -1186,6 +1220,10 @@ mod tests {
     fn route_schema_rejects_invalid_payloads_without_owner_calls() {
         for (path, value) in [
             ("/api/runtime/render", json!({"after":true})),
+            ("/api/runtime/render", json!({"metrics":{"cpuFrameMs":-1}})),
+            ("/api/runtime/render", json!({"metrics":{"drawCalls":1.5}})),
+            ("/api/runtime/render", json!({"metrics":{"backend":"custom"}})),
+            ("/api/runtime/render", json!({"metrics":{"extra":1}})),
             (
                 "/api/runtime/move",
                 json!({"client":"x","sequence":1,"direction":[0,1,0]}),
@@ -1201,6 +1239,7 @@ mod tests {
         ] {
             assert!(route(path, "", value).is_err(), "{path}");
         }
+        assert!(route("/api/runtime/render", "", json!({"metrics":{"backend":"software","cpuFrameMs":2.5,"drawCalls":3,"triangles":12}})).is_ok());
         assert!(route("/api/runtime/execute", "", json!({"source":"return 42"})).is_ok());
     }
 

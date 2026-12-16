@@ -156,6 +156,18 @@ pub trait AnimationBackend: Send + Sync {
     fn content_bytes(&self, _reference: &str) -> Result<Vec<u8>, AssetError> {
         Err(AssetError::LocalUnavailable)
     }
+    fn platform_content_session(&self) -> Option<std::sync::Arc<Mutex<RobloxSession>>> {
+        None
+    }
+    fn platform_image_bytes(&self, _reference: &str) -> Result<Vec<u8>, AssetError> {
+        Err(AssetError::LocalUnavailable)
+    }
+    fn platform_audio_bytes(&self, _reference: &str) -> Result<Vec<u8>, AssetError> {
+        Err(AssetError::LocalUnavailable)
+    }
+    fn platform_mesh_bytes(&self, _reference: &str) -> Result<Vec<u8>, AssetError> {
+        Err(AssetError::LocalUnavailable)
+    }
 }
 
 pub fn default_backend() -> std::sync::Arc<dyn AnimationBackend> {
@@ -497,6 +509,28 @@ fn cdn_url(raw: &str) -> Result<url::Url, AssetError> {
 }
 impl AnimationBackend for AnimationAssetBackend {
     fn content_bytes(&self, reference: &str) -> Result<Vec<u8>, AssetError> {
+        self.platform_audio_bytes(reference)
+    }
+
+    fn platform_content_session(&self) -> Option<std::sync::Arc<Mutex<RobloxSession>>> {
+        self.account.as_ref()?.fork().ok().map(|s| std::sync::Arc::new(Mutex::new(s)))
+    }
+
+    fn platform_image_bytes(&self, reference: &str) -> Result<Vec<u8>, AssetError> {
+        match Reference::parse(reference)? {
+            Reference::Local(path) => self.local_bytes(&path),
+            Reference::Roblox(id) => self.image_bytes(id),
+        }
+    }
+
+    fn platform_audio_bytes(&self, reference: &str) -> Result<Vec<u8>, AssetError> {
+        match Reference::parse(reference)? {
+            Reference::Local(path) => self.local_bytes(&path),
+            Reference::Roblox(id) => self.remote_bytes(id),
+        }
+    }
+
+    fn platform_mesh_bytes(&self, reference: &str) -> Result<Vec<u8>, AssetError> {
         match Reference::parse(reference)? {
             Reference::Local(path) => self.local_bytes(&path),
             Reference::Roblox(id) => self.remote_bytes(id),

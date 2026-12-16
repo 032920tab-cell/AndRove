@@ -1,5 +1,7 @@
+import { CodeBlock } from "../components/CodeBlock";
 import { AnimatePresence, motion } from "motion/react";
 import { useEffect, useMemo, useRef, useState } from "react";
+import { DotMatrix, MatrixPill } from "../components/DotMatrix";
 import { Icon } from "../components/Icon";
 import { WizardSprite, parseRich, type Pose } from "../tour/Wizard";
 import { MODES, useWizard, type Item } from "./agent";
@@ -19,6 +21,8 @@ const FRIENDLY: Record<string, string> = {
   read_logs: "Read console", list_scripts: "List scripts", read_script: "Read a script", get_settings: "Read settings", open_page: "Open a page",
   join_game: "Join a game", run_script: "Run a script", leave_clients: "Leave clients", save_script: "Save a script", change_settings: "Change settings",
   leave_all: "Leave everything", remove_accounts: "Remove accounts", delete_script: "Delete a script",
+  packet_log: "Capture packets", spy_remotes: "Spy on remotes", packet_stats: "Network stats", freeze_character: "Freeze character",
+  block_traffic: "Block traffic", unblock_traffic: "Unblock traffic", fire_remote: "Fire a remote",
 };
 const RISK_LABEL = { read: "looks", act: "acts", danger: "risky" } as const;
 
@@ -29,7 +33,7 @@ function Rich({ text }: { text: string }) {
     <>
       {parts.map((part, i) =>
         i % 2 ? (
-          <pre key={i} className="wz-code">{part.trimEnd()}</pre>
+          <CodeBlock key={i} code={part.trimEnd()} className="wz-code" />
         ) : (
           part.split(/\n{2,}/).filter((p) => p.trim()).map((para, j) => (
             <p key={`${i}-${j}`}>
@@ -44,6 +48,26 @@ function Rich({ text }: { text: string }) {
   );
 }
 
+/** "12 s", "4 min 05 s", "1 h 02 min". */
+export function elapsedText(ms: number): string {
+  const s = Math.max(0, Math.floor(ms / 1000));
+  if (s < 60) return `${s} s`;
+  if (s < 3600) return `${Math.floor(s / 60)} min ${String(s % 60).padStart(2, "0")} s`;
+  return `${Math.floor(s / 3600)} h ${String(Math.floor((s % 3600) / 60)).padStart(2, "0")} min`;
+}
+
+/** How long a running tool has been going, ticking once a second (shown after 3 s, or at once for wait_for). */
+function Elapsed({ since, waiting }: { since: number; waiting: boolean }) {
+  const [now, setNow] = useState(Date.now());
+  useEffect(() => {
+    const t = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(t);
+  }, []);
+  const ms = now - since;
+  if (!waiting && ms < 3000) return <>working</>;
+  return <>{waiting ? "waiting" : "working"} {elapsedText(ms)}</>;
+}
+
 function ToolCard({ item }: { item: Extract<Item, { kind: "tool" }> }) {
   const decide = useWizard((s) => s.decide);
   const [open, setOpen] = useState(false);
@@ -51,9 +75,9 @@ function ToolCard({ item }: { item: Extract<Item, { kind: "tool" }> }) {
   return (
     <motion.div layout className={`wz-tool ${item.status} risk-${item.risk}`} initial={{ opacity: 0, y: 6, scale: 0.98 }} animate={{ opacity: 1, y: 0, scale: 1 }} transition={{ duration: 0.28, ease: [0.16, 1, 0.3, 1] }}>
       <button className="wz-tool-head" onClick={() => setOpen(!open)} aria-expanded={open}>
-        <span className="wz-tool-icon">{item.status === "running" ? <span className="wz-spin" /> : <Icon name={icon} size={13} />}</span>
+        <span className="wz-tool-icon">{item.status === "running" ? <DotMatrix pattern="searching" size={14} /> : <Icon name={icon} size={13} />}</span>
         <span className="wz-tool-label">{item.label}</span>
-        <span className="wz-tool-state">{item.status === "approval" ? "needs your OK" : item.status === "denied" ? "skipped" : item.status === "failed" ? "failed" : item.status === "running" ? "working" : item.status === "done" ? "done" : ""}</span>
+        <span className="wz-tool-state">{item.status === "approval" ? "needs your OK" : item.status === "denied" ? "skipped" : item.status === "failed" ? "failed" : item.status === "running" ? (item.started ? <Elapsed since={item.started} waiting={item.name === "wait_for"} /> : "working") : item.status === "done" ? (item.name === "wait_for" && item.started && item.ended ? `done after ${elapsedText(item.ended - item.started)}` : "done") : ""}</span>
         <Icon name={open ? "chevronDown" : "chevronRight"} size={12} />
       </button>
       {item.status === "approval" && (
@@ -204,7 +228,7 @@ export function WizardPanel() {
                   ),
                 )}
                 {busy && !items.some((i) => i.kind === "tool" && (i.status === "approval" || i.status === "running")) && (
-                  <div className="wz-thinking"><i /><i /><i /><span>casting…</span></div>
+                  <div className="wz-thinking"><MatrixPill pattern="thinking" label="Casting" /></div>
                 )}
               </div>
 

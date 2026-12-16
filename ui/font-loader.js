@@ -31,6 +31,16 @@ window.RoveFonts=(()=>{
             element.dataset.fontStatus=entry?.status||'limited';
             if(entry?.status==='ready')element.style.fontFamily='"'+entry.name+'", Arial, sans-serif';
         }
+        async captureCss(){
+            const css=[];
+            for(const entry of this.entries.values()){
+                if(entry.status!=='ready')continue;
+                const response=await this.load('font',entry.font.family,entry.font.weight,entry.font.style);
+                if(!response?.ok||!['font/ttf','font/otf'].includes(response.mime)||typeof response.data!=='string'||response.data.length>12*1024*1024)throw Error('Invalid font response');
+                css.push('@font-face{font-family:"'+entry.name+'";font-weight:'+entry.font.weight+';font-style:'+(entry.font.style?'italic':'normal')+';src:url("data:'+response.mime+';base64,'+response.data+'") format("truetype");}');
+            }
+            return css.join('\n');
+        }
         pump(){
             while(!this.disposed&&this.active<2&&this.queue.length){
                 const task=this.queue.shift();if(task.epoch!==this.epoch||this.entries.get(task.id)!==task.entry)continue;

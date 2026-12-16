@@ -175,7 +175,7 @@ AnimationNodePhaseSync|Synced=0,Unsynced=1
 AnimationNodePlayMode|Loop=0,PingPong=1,OnceAndHold=2,OnceAndReset=3
 AnimationNodeTransitionType|CrossFade=0,InertialBlend=1,DeadBlend=2
 AnimationNodeTransitionWhen|Finished=0,BeforeFinished=1
-AnimationNodeType|InvalidNode=0,AddNode=1,OverNode=2,Blend1DNode=3,Blend2DNode=4,ClipNode=5,GraphOutput=6,MaskNode=7,PrioritySelectNode=8,RandomSequenceNode=9,SelectNode=10,SequenceNode=11,SpeedNode=12,SubtractNode=13,OneShotNode=14,StateMachineNode=16
+AnimationNodeType|InvalidNode=0,AddNode=1,OverNode=2,Blend1DNode=3,Blend2DNode=4,ClipNode=5,GraphOutput=6,MaskNode=7,PrioritySelectNode=8,RandomSequenceNode=9,SelectNode=10,SequenceNode=11,SpeedNode=12,SubtractNode=13,OneShotNode=14,StateMachineNode=16,CompositeNode=15
 AnimationNodeWaitFor|Finished=0,Trigger=1
 AnimationValueNodeType|Invalid=0,Expression=1,FeatureMatching=2
 AnimatorRetargetingMode|Default=0,Disabled=1,Enabled=2
@@ -270,7 +270,7 @@ CompletionItemTag|Deprecated=1,IncorrectIndexType=2,PluginPermissions=3,CommandL
 CompletionTriggerKind|Invoked=1,TriggerCharacter=2,TriggerForIncompleteCompletions=3
 CompositeValueCurveType|ColorRGB=0,ColorHSV=1,NumberRange=2,Rect=3,UDim=4,UDim2=5,Vector2=6,Vector3=7
 ConfigSnapshotErrorState|None=0,LoadFailed=1
-ConnectionError|OK=0,Unknown=1,ConnectErrors=2,AlreadyConnected=3,NoFreeIncomingConnections=4,ConnectionBanned=5,InvalidPassword=6,IncompatibleProtocolVersion=7,IPRecentlyConnected=8,OurSystemRequiresSecurity=9,SecurityKeyMismatch=10,DisconnectErrors=256,DisconnectBadhash=257,DisconnectSecurityKeyMismatch=258,DisconnectProtocolMismatch=259,DisconnectReceivePacketError=260,DisconnectReceivePacketStreamError=261,DisconnectSendPacketError=262,DisconnectIllegalTeleport=263,DisconnectDuplicatePlayer=264,DisconnectDuplicateTicket=265,DisconnectTimeout=266,DisconnectLuaKick=267,DisconnectOnRemoteSysStats=268,DisconnectHashTimeout=269,DisconnectCloudEditKick=270,DisconnectPlayerless=271,DisconnectNewSecurityKeyMismatch=272,DisconnectEvicted=273,DisconnectDevMaintenance=274,DisconnectRobloxMaintenance=275,DisconnectRejoin=276,DisconnectConnectionLost=277,DisconnectIdle=278,DisconnectRaknetErrors=279,DisconnectWrongVersion=280,DisconnectBySecurityPolicy=281,DisconnectBlockedIP=282,DisconnectClientFailure=284,DisconnectClientRequest=285,DisconnectPrivateServerKickout=286,DisconnectModeratedGame=287,ServerShutdown=288,ReplicatorTimeout=290,PlayerRemoved=291,DisconnectOutOfMemoryKeepPlayingLeave=292,DisconnectRomarkEndOfTest=293,DisconnectCollaboratorPermissionRevoked=294,DisconnectCollaboratorUnderage=295,NetworkInternal=296,NetworkSend=297,NetworkTimeout=298,NetworkMisbehavior=299,NetworkSecurity=300,ReplacementReady=301,ServerEmpty=302,PhantomFreeze=303,AndroidAnticheatKick=304,AndroidEmulatorKick=305,AndroidRootedKick=306,ScreentimeLockoutKick=307,DisconnectionNotification=308,DisconnectVerboselyModeratedGame=309,DisconnectCollaboratorNotAgeVerified=310,DisconnectCollaboratorTrustedConnectionsRequired=311,DisconnectCollaboratorOwnerActionRequired=312,DisconnectCollaboratorTooManyCollaborators=313,DisconnectCollaboratorUnknownError=314,DisconnectCollaboratorRequestedEviction=315,DisconnectCollaboratorTrustedConnectionsRequiredPC=316,DisconnectRemoteAttestationUnsupported=317,DisconnectRemoteAttestationGeneralFailure=318,DisconnectRemoteAttestationTimeout=319,DisconnectRemoteAttestationOSOutOfDate=320,DisconnectRemoteAttestationBootValidationFailure=321,PlacelaunchErrors=512,PlacelaunchDisabled=515,PlacelaunchError=516,PlacelaunchGameEnded=517,PlacelaunchGameFull=518,PlacelaunchUserLeft=522,PlacelaunchRestricted=523,PlacelaunchUnauthorized=524,PlacelaunchFlooded=525,PlacelaunchHashExpired=526,PlacelaunchHashException=527,PlacelaunchPartyCannotFit=528,PlacelaunchHttpError=529,PlacelaunchUserPrivacyUnauthorized=533,PlacelaunchVipOwnerNotPresent=541,PlacelaunchAgeVerificationRequired=542,PlacelaunchParentalApprovalRequired=543,PlacelaunchCoreGated=544,PlacelaunchCollaborationCoreGated=545,PlacelaunchCreatorBan=600,PlacelaunchDeviceBlock=601,PlacelaunchCustomMessage=610,PlacelaunchOtherError=611,TeleportErrors=768,TeleportFailure=769,TeleportGameNotFound=770,TeleportGameEnded=771,TeleportGameFull=772,TeleportUnauthorized=773,TeleportFlooded=774,TeleportIsTeleporting=775,TransportErrors=1024,DisconnectTransportIoError=1025,DisconnectTransportIoInternetError=1026,DisconnectTransportProtocolError=1027,DisconnectTransportNgtcp2Error=1028,DisconnectTransportQuicError=1029,DisconnectTransportRnaError=1030
+ConnectionError|OK=0,Unknown=1,ConnectErrors=2,AlreadyConnected=3,NoFreeIncomingConnections=4,ConnectionBanned=5,InvalidPassword=6,IncompatibleProtocolVersion=7,IPRecentlyConnected=8,OurSystemRequiresSecurity=9,SecurityKeyMismatch=10,DisconnectErrors=256,DisconnectBadhash=257,DisconnectSecurityKeyMismatch=258,DisconnectProtocolMismatch=259,DisconnectReceivePacketError=260,DisconnectReceivePacketStreamError=261,DisconnectSendPacketError=262,DisconnectIllegalTeleport=263,DisconnectDuplicatePlayer=264,DisconnectDuplicateTicket=265,DisconnectTimeout=266,DisconnectLuaKick=267,DisconnectOnRemoteSysStats=268,DisconnectHashTimeout=269,DisconnectCloudEditKick=270,DisconnectPlayerless=271,DisconnectNewSecurityKeyMismatch=272,DisconnectEvicted=273,DisconnectDevMaintenance=274,DisconnectRobloxMaintenance=275,DisconnectRejoin=276,DisconnectConnectionLost=277,DisconnectIdle=278,DisconnectRaknetErrors=279,DisconnectWrongVersion=280,DisconnectBySecurityPolicy=281,DisconnectBlockedIP=282,DisconnectClientFailure=284,DisconnectClientRequest=285,DisconnectPrivateServerKickout=286,DisconnectModeratedGame=287,ServerShutdown=288,ReplicatorTimeout=290,PlayerRemoved=291,DisconnectOutOfMemoryKeepPlayingLeave=292,DisconnectRomarkEndOfTest=293,DisconnectCollaboratorPermissionRevoked=294,DisconnectCollaboratorUnderage=295,NetworkInternal=296,NetworkSend=297,NetworkTimeout=298,NetworkMisbehavior=299,NetworkSecurity=300,ReplacementReady=301,ServerEmpty=302,PhantomFreeze=303,AndroidAnticheatKick=304,AndroidEmulatorKick=305,AndroidRootedKick=306,ScreentimeLockoutKick=307,DisconnectionNotification=308,DisconnectVerboselyModeratedGame=309,DisconnectCollaboratorNotAgeVerified=310,DisconnectCollaboratorTrustedConnectionsRequired=311,DisconnectCollaboratorOwnerActionRequired=312,DisconnectCollaboratorTooManyCollaborators=313,DisconnectCollaboratorUnknownError=314,DisconnectCollaboratorRequestedEviction=315,DisconnectCollaboratorTrustedConnectionsRequiredPC=316,DisconnectRemoteAttestationUnsupported=317,DisconnectRemoteAttestationGeneralFailure=318,DisconnectRemoteAttestationTimeout=319,DisconnectRemoteAttestationOSOutOfDate=320,DisconnectRemoteAttestationBootValidationFailure=321,PlacelaunchErrors=512,PlacelaunchDisabled=515,PlacelaunchError=516,PlacelaunchGameEnded=517,PlacelaunchGameFull=518,PlacelaunchUserLeft=522,PlacelaunchRestricted=523,PlacelaunchUnauthorized=524,PlacelaunchFlooded=525,PlacelaunchHashExpired=526,PlacelaunchHashException=527,PlacelaunchPartyCannotFit=528,PlacelaunchHttpError=529,PlacelaunchUserPrivacyUnauthorized=533,PlacelaunchVipOwnerNotPresent=541,PlacelaunchAgeVerificationRequired=542,PlacelaunchParentalApprovalRequired=543,PlacelaunchCoreGated=544,PlacelaunchCollaborationCoreGated=545,PlacelaunchCreatorBan=600,PlacelaunchDeviceBlock=601,PlacelaunchCustomMessage=610,PlacelaunchOtherError=611,TeleportErrors=768,TeleportFailure=769,TeleportGameNotFound=770,TeleportGameEnded=771,TeleportGameFull=772,TeleportUnauthorized=773,TeleportFlooded=774,TeleportIsTeleporting=775,TransportErrors=1024,DisconnectTransportIoError=1025,DisconnectTransportIoInternetError=1026,DisconnectTransportProtocolError=1027,DisconnectTransportNgtcp2Error=1028,DisconnectTransportQuicError=1029,DisconnectTransportRnaError=1030,ServerOutOfMemory=289
 ConnectionState|Connected=0,Disconnected=1
 CoreGuiType|PlayerList=0,Health=1,Backpack=2,Chat=3,All=4,EmotesMenu=5,SelfView=6,Captures=7,AvatarSwitcher=8,ExperienceShop=9
 CreateAssetResult|Success=1,PermissionDenied=2,UploadFailed=3,Unknown=4
@@ -420,7 +420,7 @@ MatchmakingType|Default=1,XboxOnly=2,PlayStationOnly=3
 MaterialPattern|Regular=0,Organic=1
 MembershipType|None=0,BuildersClub=1,TurboBuildersClub=2,OutrageousBuildersClub=3,Premium=4
 MergeResolution|None=0,UseSource=1,UseTarget=2,Manual=3
-MergeStatus|None=0,Loading=1,Merging=2
+MergeStatus|None=0,Loading=1,Merging=2,Recovering=3
 MeshAttribute|Vertex=0,Normal=1,Color=2,UV=3,Face=4
 MeshPartDetailLevel|DistanceBased=0,Level00=1,Level01=2,Level02=3,Level03=4,Level04=5,Level05=6,Level06=7,Level07=8,Level08=9,Level09=10
 MeshPartHeadsAndAccessories|Default=0,Disabled=1,Enabled=2
@@ -606,11 +606,11 @@ TerrainAcquisitionMethod|None=0,Legacy=1,Template=2,Generate=3,Import=4,Convert=
 TerrainFace|Top=0,Side=1,Bottom=2
 TerrainLiquidMergeOperation|None=0,Source=1,Union=2,Difference=3,Intersect=4
 TerrainSolidMergeOperation|None=0,Paint=1,Source=2,Union=3,Dig=4,Difference=5,Intersect=6,Cut=7,Place=8
-TestCaseStatus|Pass=0,Fail=1,TimedOut=2,Skipped=3
+TestCaseStatus|Pass=0,Fail=1,TimedOut=2,Skipped=3,Cancelled=4,Unsupported=5
 TestRunStatus|Pass=0,Fail=1,NoTests=2,Skipped=3
 TextChannelDisplayMode|AllTextChannels=0,DefaultTextChannels=1
 TextFilterContext|PublicChat=1,PrivateChat=2
-TextInputType|Default=0,NoSuggestions=1,Number=2,Email=3,Phone=4,Password=5,PasswordShown=6,Username=7,OneTimePassword=8,NewPassword=9,NewPasswordShown=10
+TextInputType|Default=0,NoSuggestions=1,Number=2,Email=3,Phone=4,Password=5,PasswordShown=6,Username=7,OneTimePassword=8,NewPassword=9,NewPasswordShown=10,AlphanumericCode=11
 TextureMode|Stretch=0,Wrap=1,Static=2
 TextureQueryType|NonHumanoid=0,NonHumanoidOrphaned=1,Humanoid=2,HumanoidOrphaned=3
 ThreadPoolConfig|Auto=0,Threads1=1,Threads2=2,Threads3=3,Threads4=4,Threads8=8,Threads16=16,PerCore1=101,PerCore2=102,PerCore3=103,PerCore4=104
@@ -703,6 +703,22 @@ IntentReplicability|
 TextChatCommandMatchMode|StartsWith=0,Exact=1,WholeWord=2
 UIInteractionMode|AllowUserChoice=0,FocusSelection=1,VirtualCursor=2
 WindowFullscreenMethod|OsWindowControl=0,KeyboardShortcut=1,InGameMenu=2,TitleBar=3,Programmatic=4
+AccountLinkAvailability|Available=0,DeviceIneligible=1,PlayerIneligible=2
+CameraRotateCursorLock|Never=0,FpsOnly=1,BothModes=2
+ContentExportFormat|Gltf=0,Obj=1
+ContentExportIssue|PermissionNotGranted=0,GeometryUnavailable=1,TextureUnavailable=2,BonesCollapsed=3,SkinningUnavailable=4,InvalidSkinningData=5
+MemoryPressure|Normal=0,Critical=1,Severe=2
+MergeConflictType|DivergedProperty=0,RemovedModifiedInstance=1,Cycle=2,DanglingParent=3,DanglingReference=4,PropertyConsistency=5
+NavigationGenerationScope|All=0,Include=1,Agent=2
+NavigationModifierMode|Obstacle=0,Ignored=1,Excluded=2
+NavigationPathFollowerStatus|Ready=0,Waiting=1,TraversingPath=2,TraversingLink=3,Arrived=4,Failed=5
+NavigationPathStatus|Complete=0,Partial=1,InvalidStart=2,Canceled=3
+PlayerPresence|Loading=0,Connected=1
+PromptAccountLinkResult|ExternalFlowStarted=0,InExperienceFlowClosed=1,DeviceIneligible=2,PlayerIneligible=3,ExperienceIneligible=4,Failed=5
+SlimEligibilityProblemType|Unknown=0,PartNotAnchored=1,HasHumanoid=2,CsgMissingAssetId=3,AncestorIsSlimEnabled=4
+StudioCameraMode|Adaptive=0,FirstPerson=1,Orbit=2
+SyncConflictResolution|Abort=0,KeepStudio=1,KeepDisk=2
+VirtualFileAccessMode|Read=0,ReadWrite=1
 "#;
 
 /// Iterate the static catalog without allocating a Vec and a String for
@@ -1055,7 +1071,12 @@ fn enum_self(lua: &Lua, method: &str, args: &MultiValue) -> Result<&'static str>
     }
 }
 
-fn enum_arg2<'a>(lua: &Lua, method: &str, args: &'a MultiValue, expected: &str) -> Result<&'a Value> {
+fn enum_arg2<'a>(
+    lua: &Lua,
+    method: &str,
+    args: &'a MultiValue,
+    expected: &str,
+) -> Result<&'a Value> {
     match args.get(1) {
         None => Err(mlua::Error::RuntimeError(format!(
             "missing argument #2 to '{method}' ({expected} expected)"
@@ -1080,13 +1101,16 @@ fn enum_arg2<'a>(lua: &Lua, method: &str, args: &'a MultiValue, expected: &str) 
 /// Builds Enum's GetEnumItems / FromName / FromValue.
 fn enum_method(lua: &Lua, _name: &'static str, key_str: &str) -> Result<Value> {
     if key_str == "GetEnumItems" {
-        return Ok(Value::Function(lua.create_function(move |lua, args: MultiValue| {
+        return Ok(Value::Function(lua.create_function(
+            move |lua, args: MultiValue| {
             let name = enum_self(lua, "GetEnumItems", &args)?;
             enum_items(lua, name)
-        })?));
+            },
+        )?));
     }
     if key_str == "FromName" {
-        return Ok(Value::Function(lua.create_function(move |lua, args: MultiValue| {
+        return Ok(Value::Function(lua.create_function(
+            move |lua, args: MultiValue| {
             let name = enum_self(lua, "FromName", &args)?;
             let Value::String(value) = enum_arg2(lua, "FromName", &args, "string")? else {
                 unreachable!()
@@ -1096,10 +1120,12 @@ fn enum_method(lua: &Lua, _name: &'static str, key_str: &str) -> Result<Value> {
                 Some(v) => Ok(Value::UserData(v)),
                 None => Ok(Value::Nil),
             }
-        })?));
+            },
+        )?));
     }
     if key_str == "FromValue" {
-        return Ok(Value::Function(lua.create_function(move |lua, args: MultiValue| {
+        return Ok(Value::Function(lua.create_function(
+            move |lua, args: MultiValue| {
             let name = enum_self(lua, "FromValue", &args)?;
             let value = match enum_arg2(lua, "FromValue", &args, "number")? {
                 Value::Integer(i) => *i as f64,
@@ -1113,7 +1139,8 @@ fn enum_method(lua: &Lua, _name: &'static str, key_str: &str) -> Result<Value> {
                 return Ok(Value::Nil);
             };
             Ok(Value::UserData(get_or_create_enum_item(lua, name, item)?))
-        })?));
+            },
+        )?));
     }
     Ok(Value::Nil)
 }
@@ -1137,7 +1164,9 @@ impl UserData for EnumType {
                 // the same function comes back on every access.
                 if matches!(key_str, "GetEnumItems" | "FromName" | "FromValue") {
                     let cache_key = format!("{name}.{key_str}");
-                    let cache: mlua::Table = match lua.named_registry_value::<Option<mlua::Table>>("Rove.EnumMethods")? {
+                    let cache: mlua::Table = match lua
+                        .named_registry_value::<Option<mlua::Table>>("Rove.EnumMethods")?
+                    {
                         Some(t) => t,
                         None => {
                             let t = lua.create_table()?;
@@ -1201,7 +1230,11 @@ const ENUM_LEGACY_NAMES: &[(&str, &str, &str)] = &[
     ("BinType", "Rocket", "Script"),
     ("BinType", "Slingshot", "Script"),
     ("CatalogSortType", "RecentlyUpdated", "RecentlyCreated"),
-    ("ConnectionError", "DisconnectNoResponse", "DisconnectRaknetErrors"),
+    (
+        "ConnectionError",
+        "DisconnectNoResponse",
+        "DisconnectRaknetErrors",
+    ),
     ("ContextActionPriority", "Default", "Medium"),
     ("ControlMode", "Mouse Lock Switch", "MouseLockSwitch"),
     ("DeveloperMemoryTag", "PhysicsParts", "BaseParts"),
@@ -1385,8 +1418,14 @@ pub fn enum_item(lua: &Lua, enum_name: &str, item_name: &str) -> Result<AnyUserD
 
 /// Roblox's argument cast to an enum: an item of that enum, its number
 /// value, or its name; nil is "Argument N missing or nil".
-pub fn cast_enum_arg(lua: &Lua, enum_name: &str, value: Option<&Value>, position: usize) -> Result<i32> {
-    let fail = |from: String| mlua::Error::RuntimeError(format!("Unable to cast {from} to {enum_name}"));
+pub fn cast_enum_arg(
+    lua: &Lua,
+    enum_name: &str,
+    value: Option<&Value>,
+    position: usize,
+) -> Result<i32> {
+    let fail =
+        |from: String| mlua::Error::RuntimeError(format!("Unable to cast {from} to {enum_name}"));
     let items = catalog().get(enum_name);
     match value {
         None | Some(Value::Nil) => Err(mlua::Error::RuntimeError(format!(
@@ -1394,7 +1433,10 @@ pub fn cast_enum_arg(lua: &Lua, enum_name: &str, value: Option<&Value>, position
         ))),
         Some(Value::UserData(ud)) => match ud.borrow::<EnumItem>() {
             Ok(item) if item.enum_name == enum_name => Ok(item.value),
-            _ => Err(fail(super::arg_cast::cast_source_name(lua, &Value::UserData(ud.clone())))),
+            _ => Err(fail(super::arg_cast::cast_source_name(
+                lua,
+                &Value::UserData(ud.clone()),
+            ))),
         },
         Some(Value::Integer(i)) => {
             let v = *i as f64;
@@ -1505,7 +1547,9 @@ pub(crate) fn assign_enum_property(
             let text = text.to_string_lossy();
             match cached_enum_item_opt(lua, canonical, &text)? {
                 Some(item) => Ok(Some(item)),
-                None => Err(fail(format!("Invalid value \"{text}\" for enum {canonical}"))),
+                None => Err(fail(format!(
+                    "Invalid value \"{text}\" for enum {canonical}"
+                ))),
             }
         }
         other => Err(fail(format!(
@@ -1524,6 +1568,29 @@ pub(crate) fn roblox_int32(number: f64) -> i32 {
     } else {
         i32::MIN
     }
+}
+
+/// The EnumItem already made for `Enum.<enum_name>.<name>`, when it is
+/// exactly that item with this value: what indexing `Enum` by those two
+/// names returns (the same userdata), found without the two member lookups.
+pub(crate) fn made_enum_item(
+    lua: &Lua,
+    enum_name: &str,
+    name: &str,
+    value: i64,
+) -> Result<Option<AnyUserData>> {
+    let Value::Table(items) =
+        items_cache(lua)?.raw_get_existing_str::<Value>(enum_name.as_bytes())?
+    else {
+        return Ok(None);
+    };
+    let Value::UserData(item) = items.raw_get_existing_str::<Value>(name.as_bytes())? else {
+        return Ok(None);
+    };
+    let exact = item.borrow::<EnumItem>().is_ok_and(|made| {
+        made.enum_name == enum_name && made.name == name && made.value as i64 == value
+    });
+    Ok(exact.then_some(item))
 }
 
 pub fn enum_item_value(item: &AnyUserData) -> Result<i32> {
@@ -1606,17 +1673,24 @@ impl mlua::UserData for EnumsRoot {
                     Value::String(s) => s.to_string_lossy().to_string(),
                     other => other.type_name().to_owned(),
                 };
-                return Err(mlua::Error::RuntimeError(format!("{name} is not a valid member of \"Enum\"")));
+                return Err(mlua::Error::RuntimeError(format!(
+                    "{name} is not a valid member of \"Enum\""
+                )));
             }
             Ok(value)
         });
-        methods.add_meta_method(mlua::MetaMethod::NewIndex, |_, _, (key, _): (Value, Value)| -> Result<()> {
+        methods.add_meta_method(
+            mlua::MetaMethod::NewIndex,
+            |_, _, (key, _): (Value, Value)| -> Result<()> {
             let name = match &key {
                 Value::String(s) => s.to_string_lossy().to_string(),
                 other => other.type_name().to_owned(),
             };
-            Err(mlua::Error::RuntimeError(format!("{name} cannot be assigned to")))
-        });
+                Err(mlua::Error::RuntimeError(format!(
+                    "{name} cannot be assigned to"
+                )))
+            },
+        );
     }
 }
 
@@ -1762,7 +1836,10 @@ pub fn install(lua: &Lua) -> Result<()> {
     // Enums never change, so every answer is remembered (see `cache_index`).
     // Installed when the first enum type or item is made, so a VM that never
     // touches Enum pays nothing.
-    lua.set_app_data(EnumIndexCaches { root: Some(root), ..Default::default() });
+    lua.set_app_data(EnumIndexCaches {
+        root: Some(root),
+        ..Default::default()
+    });
     super::values::register_codec(
         lua,
         super::values::Codec {

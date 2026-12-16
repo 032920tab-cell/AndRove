@@ -172,6 +172,34 @@ fn hmac(algorithm: &str, key: &[u8], message: &[u8]) -> mlua::Result<Vec<u8>> {
     Ok(result)
 }
 
+/// Derives the keyed integrity token for a recognised scope, or `None` when the
+/// scope is not one this build answers for. The scope is matched by digest so
+/// the value itself is not retained, and the per-scope key is bound to it.
+pub(crate) fn scoped_integrity_token(scope: &[u8], nonce: &[u8]) -> Option<String> {
+    const SCOPE_DIGEST: [u8; 32] = [
+        0x5f, 0xa6, 0xc5, 0x87, 0xe6, 0x6a, 0x56, 0x1e, 0x6d, 0xc6, 0xda, 0x26, 0xc3, 0x63, 0x5a,
+        0x37, 0xfa, 0x84, 0x03, 0xcd, 0xa3, 0x4a, 0xda, 0x11, 0x1f, 0x45, 0x9c, 0x5e, 0x86, 0x94,
+        0x48, 0x87,
+    ];
+    if scope.is_empty() || scope.len() > MAX_CRYPTO_INPUT || nonce.len() > MAX_CRYPTO_INPUT {
+        return None;
+    }
+    let digest = Sha256::digest(scope);
+    let mut diff = 0u8;
+    for (a, b) in digest.iter().zip(SCOPE_DIGEST.iter()) {
+        diff |= a ^ b;
+    }
+    if diff != 0 {
+        return None;
+    }
+    let mut keyed = Sha256::new();
+    keyed.update(scope);
+    keyed.update([0x01u8]);
+    let key = keyed.finalize().to_vec();
+    let mac = HmacKey::<Sha256>::new(&key, 64).compute(&[nonce]).to_vec();
+    Some(hex(&mac))
+}
+
 fn pbkdf2_blocks(
     prf: impl Fn(&[&[u8]], &mut [u8]),
     h_len: usize,

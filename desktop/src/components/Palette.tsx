@@ -5,7 +5,6 @@ import type { Page } from "../lib/types";
 import { Icon, type IconName } from "./Icon";
 import { NAV } from "./TopBar";
 import { startTour } from "../tour/state";
-import { useWizard } from "../wizard-ai/agent";
 
 interface Item {
   id: string;
@@ -17,7 +16,7 @@ interface Item {
 }
 
 const PAGE_ICONS: Record<Page, IconName> = {
-  home: "home", accounts: "users", play: "play", servers: "servers", execute: "code", files: "folder", monitor: "activity", uipreview: "eye", settings: "settings",
+  ai: "sparkles", home: "home", accounts: "users", play: "play", servers: "servers", execute: "code", files: "folder", monitor: "activity", uipreview: "eye", network: "wifi", settings: "settings", plugins: "puzzle", plugin: "puzzle",
 };
 
 export function Palette() {
@@ -56,7 +55,7 @@ export function Palette() {
         },
       },
       { id: "add-account", group: "Actions", label: "Add accounts", icon: "plus", run: () => { go("accounts"); window.dispatchEvent(new CustomEvent("rove:add-account")); } },
-      { id: "wizard", group: "Actions", label: "Ask the wizard", icon: "sparkles", run: () => { setPalette(false); useWizard.getState().setOpen(true); } },
+      { id: "wizard", group: "Actions", label: "Ask Rove AI", icon: "sparkles", run: () => { setPalette(false); go("ai"); } },
       { id: "tour", group: "Actions", label: "Start the setup tour", icon: "sparkles", run: () => startTour() },
       { id: "new-script", group: "Actions", label: "New script", icon: "file", run: () => { go("execute"); window.dispatchEvent(new CustomEvent("rove:new-script")); } },
     ];

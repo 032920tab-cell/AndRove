@@ -10,7 +10,7 @@ window.addEventListener("rove:workspace", () => {
     let runtimeIdentity=null;
     const held=new Set(),nodes=new Map();
     async function post(path,data,keepalive=false) {
-        const timeout=path==='/api/runtime/move'?1000:path==='/api/runtime/render-asset'?20000:12000;
+        const timeout=path==='/api/runtime/move'?1000:path==='/api/runtime/render-asset'?20000:path==='/api/runtime/capture'?30000:12000;
         const response=await fetch(path,{method:'POST',headers:{'Content-Type':'application/json','X-Console-Key':key},body:JSON.stringify(data),signal:AbortSignal.timeout(timeout),keepalive});
         const result=await response.json();if(!response.ok||!result.ok)throw new Error(result.error||'Session request failed');return result;
     }
@@ -529,6 +529,20 @@ window.addEventListener("rove:workspace", () => {
         $('statistics').textContent=(renderer.backend==='software'?'Software · ':'GPU · ')+renderer.fps+' fps · '+frame.parts.length+' parts · '+frame.gui.length+' UI';
         const a=renderer.stats;$('render-details').textContent=(renderer.backend==='software'?'Software rendering at reduced resolution; GPU shadows are unavailable. ':'')+(renderer.reducedDetail?'Geometry budget reached; some geometry is omitted. ':'')+a.ready+' loaded assets · '+a.pending+' loading · '+a.failed+' unavailable · '+a.meshBounds+' mesh bounds · '+frame.skippedParts+' omitted parts. '+(a.skinnedMeshes?a.skinnedMeshes+' meshes use their bind pose; bone deformation is not supported. ':'')+(frame.terrainUnsupported?'Terrain voxels are not rendered. ':'')+(frame.omittedEffects?frame.omittedEffects+' effects limited. ':'')+(frame.omittedLights?frame.omittedLights+' extra lights omitted. ':'')+(frame.lights?.length?'Local light shadows are not supported. ':'')+'R15 clothing composition, layered clothing deformation, and some GUI layouts remain unsupported.';
     }
+    async function completeScreenshotRequests(requests) {
+        for(const request of requests||[]) {
+            let completion;
+            try {
+                completion={
+                    id:request.id,
+                    data:await renderer.capture($('game-gui'),await fonts.captureCss())
+                };
+            }
+            catch(error){completion={id:request.id,error:String(error?.message||error).slice(0,256)};}
+            try{await post('/api/runtime/capture',completion);}
+            catch(error){$('action-state').textContent=error.message;}
+        }
+    }
     async function tick() {
         if(stopped)return;
         const started=performance.now();
@@ -540,9 +554,12 @@ window.addEventListener("rove:workspace", () => {
                     connected=state.connected===true;if(!connected)lastSize='';$('leave').disabled=!connected;controls.setConnected(connected);lastTick=Date.now();}
                 if(!connected)throw new Error('Start a game from the launcher or terminal. This window attaches without rejoining.');
                 void syncSize();
-                const result=await post('/api/runtime/render',lastSample==null?{}:{after:lastSample});if(stopped)return;
+                const metrics=renderer.stats.render;
+                const request=lastSample==null?{}:{after:lastSample};if(metrics)request.metrics=metrics;
+                const result=await post('/api/runtime/render',request);if(stopped)return;
                 if(moving||moveBusy||(!hasFrame&&result.pending))frameInterval=50;
                 if(result.frame&&(result.sample==null||result.sample!==lastSample))presentFrame(result.frame,result.sample);
+                await completeScreenshotRequests(result.screenshotRequests);
                 const delayed=!!result.message||(result.age_ms||0)>2000;
                 $('waiting').hidden=hasFrame;
                 $('waiting-text').textContent=result.message||'Preparing your game view. The client is still responding…';

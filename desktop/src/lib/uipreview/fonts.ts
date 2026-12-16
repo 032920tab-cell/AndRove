@@ -79,6 +79,23 @@ export class FontCache {
     if (entry?.status === "ready") element.style.fontFamily = `"${entry.name}", Arial, sans-serif`;
   }
 
+  async captureCss() {
+    const css: string[] = [];
+    for (const entry of this.entries.values()) {
+      if (entry.status !== "ready") continue;
+      const response = await this.load(entry.font.family, entry.font.weight, entry.font.style);
+      const weight = response?.weight ?? entry.font.weight;
+      const style = response?.style ?? entry.font.style;
+      if (response?.ok === false || !["font/ttf", "font/otf"].includes(response?.mime ?? "") ||
+        typeof response.data !== "string" || response.data.length > 12 * 1024 * 1024 ||
+        !Number.isInteger(weight) || weight < 100 || weight > 900 || weight % 100 || ![0, 1].includes(style)) {
+        throw Error("Invalid font response");
+      }
+      css.push(`@font-face{font-family:"${entry.name}";font-weight:${weight};font-style:${style ? "italic" : "normal"};src:url("data:${response.mime};base64,${response.data}") format("truetype");}`);
+    }
+    return css.join("\n");
+  }
+
   private pump() {
     while (!this.disposed && this.active < 2 && this.queue.length) {
       const task = this.queue.shift()!;

@@ -64,11 +64,7 @@ pub(crate) fn received_frame(view: &WorldView, id: &str) -> Option<Frame> {
 /// The newest receipt that set the part's pose.
 fn pose_revision(view: &WorldView, id: &str) -> Option<u64> {
     let node = view.read_only_node(id)?;
-    let revision = |key| {
-        node.metadata_field("property_revisions", key)
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0)
-    };
+    let revision = |key| node.metadata_u64("property_revisions", key).unwrap_or(0);
     Some(revision("CFrame").max(revision("ReplicationPV")))
 }
 
@@ -589,5 +585,65 @@ mod tests {
         assert_eq!(show(&cache.character_parts(&view, &parents, "1:2", "1:4", pose)),
             show(&character_parts(&view, &parents, "1:2", "1:4", pose)));
         assert_eq!(cache.rebuilds, before + 1);
+    }
+
+    #[test]
+    fn received_frame_uses_newer_property_revision_and_joints_default_identity_cframes() {
+        let mut store = created(json!([
+            {"id":"1:1","class_name":"Workspace","properties":{}},
+            {"id":"1:2","class_name":"Model","parent":"1:1","properties":{}},
+            {"id":"1:3","class_name":"Part","parent":"1:2","received_creation_complete":true,
+             "properties":{"Size":{"$vector3":[2,2,1]},"CFrame":cf([0,3,0])}},
+            {"id":"1:4","class_name":"MeshPart","parent":"1:2",
+             "properties":{"Size":{"$vector3":[1,1,1]},"CFrame":cf([0,5,0])}},
+            // Omitted C0 and C1 -> both default to identity, so 1:4 sits at root_pose.
+            {"id":"1:5","class_name":"Motor6D","parent":"1:4",
+             "properties":{"Part0":{"$ref":"1:3"},"Part1":{"$ref":"1:4"}}},
+            // Omitted C1 only, valid C0 = (0, 2, 0).
+            {"id":"1:6","class_name":"MeshPart","parent":"1:2",
+             "properties":{"Size":{"$vector3":[1,1,1]},"CFrame":cf([0,0,0])}},
+            {"id":"1:7","class_name":"Weld","parent":"1:6",
+             "properties":{"Part0":{"$ref":"1:3"},"Part1":{"$ref":"1:6"},"C0":cf([0,2,0])}},
+            // Malformed C0 must still reject the joint edge.
+            {"id":"1:8","class_name":"MeshPart","parent":"1:2",
+             "properties":{"Size":{"$vector3":[1,1,1]},"CFrame":cf([0,99,0])}},
+            {"id":"1:9","class_name":"Weld","parent":"1:8",
+             "properties":{"Part0":{"$ref":"1:3"},"Part1":{"$ref":"1:8"},"C0":"not_a_cframe"}},
+            // WeldConstraint limb: initially CFrame=[0,4,0], later ReplicationPV=[0,6,0] at higher rev.
+            {"id":"1:10","class_name":"MeshPart","parent":"1:2",
+             "properties":{"Size":{"$vector3":[1,1,1]},"CFrame":cf([0,4,0])}},
+            {"id":"1:11","class_name":"WeldConstraint","parent":"1:10",
+             "properties":{"Part0":{"$ref":"1:3"},"Part1":{"$ref":"1:10"}}}
+        ]));
+        store
+            .apply_delta(&json!({"version":1,"delta":true,"sequence":50,"actions":[
+                {"kind":"set","sequence":50,"id":"1:10","fields":{"ReplicationPV":cf([0,6,0])}}
+            ]}))
+            .unwrap();
+        let parents = HashMap::from([
+            ("Part".into(), "BasePart".into()),
+            ("MeshPart".into(), "BasePart".into()),
+            ("Motor6D".into(), "JointInstance".into()),
+            ("Weld".into(), "JointInstance".into()),
+        ]);
+        let id_rot = [1., 0., 0., 0., 1., 0., 0., 0., 1.];
+        let parts = character_parts(&store.view(), &parents, "1:2", "1:3", ([10., 20., 0.], id_rot));
+        let by_id: HashMap<_, _> = parts.iter().map(|p| (p.id.as_str(), p.pose.position)).collect();
+        assert!(!by_id.contains_key("1:8"), "malformed C0 joint must not attach 1:8");
+        assert_eq!(by_id.get("1:4").copied(), Some([10., 20., 0.]));
+        assert_eq!(by_id.get("1:6").copied(), Some([10., 22., 0.]));
+        // 1:10's ReplicationPV (y=6) is newer than CFrame (y=4), so offset from root (y=3) is +3.
+        assert_eq!(by_id.get("1:10").copied(), Some([10., 23., 0.]));
+
+        // Now set CFrame at an even newer sequence (60) -> CFrame supersedes ReplicationPV.
+        store
+            .apply_delta(&json!({"version":1,"delta":true,"sequence":60,"actions":[
+                {"kind":"set","sequence":60,"id":"1:10","fields":{"CFrame":cf([0,1,0])}}
+            ]}))
+            .unwrap();
+        let parts = character_parts(&store.view(), &parents, "1:2", "1:3", ([10., 20., 0.], id_rot));
+        let by_id: HashMap<_, _> = parts.iter().map(|p| (p.id.as_str(), p.pose.position)).collect();
+        // 1:10's CFrame (y=1) is newer than ReplicationPV (y=6), so offset from root (y=3) is -2.
+        assert_eq!(by_id.get("1:10").copied(), Some([10., 18., 0.]));
     }
 }

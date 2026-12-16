@@ -17,7 +17,7 @@ class Element {
   setAttribute(){} append(...items){this.children.push(...items);}
   remove(){} replaceChildren(...items){this.children=items;} querySelector(){return new Element();}
 }
-const elements=new Map(),events=new Map(),documentEvents=new Map(),timers=[],frames=[],requests=[],moves=[],renderRequests=[];
+const elements=new Map(),events=new Map(),documentEvents=new Map(),timers=[],frames=[],requests=[],moves=[],renderRequests=[],captures=[],completedCaptures=[];
 const get=id=>{if(!elements.has(id))elements.set(id,new Element());return elements.get(id);};
 let now=10000,online=true;
 const layer=(id,z,paintOrder)=>({id,name:id,class:'ImageButton',box:[0,0,80,40,0],displayOrder:1,z,paintOrder,
@@ -26,7 +26,7 @@ const guiActions=[];
 let delayedPress;
 const frame={parts:[{id:'part'}],gui:[layer('nested',2000,0),layer('modal',2,1)],players:[],skippedParts:0};
 const timeout=Object.assign(new Error('signal timed out'),{name:'TimeoutError'});
-const replies=[{ok:true,pending:true},{ok:true,frame,sample:1},timeout,
+const replies=[{ok:true,pending:true},{ok:true,frame,sample:1,screenshotRequests:[{id:41}]},timeout,
                {ok:true,frame:{...frame,parts:[{id:'new-part'}],
                  gui:[layer('nested',2000,1),layer('modal',2,0),layer('old-frame',5)]},sample:2}];
 const context=vm.createContext({
@@ -37,12 +37,13 @@ const context=vm.createContext({
   performance:{now:()=>now},Date:{now:()=>now},
   setTimeout:(fn,delay)=>{timers.push({fn,delay});return timers.length;},setInterval(){},
   createKeyboardControls:()=>({setConnected(){},destroy(){}}),createChatControls(){},
-  RoveWorld:{mount:()=>({frame:f=>frames.push(f),setMode(){},dispose(){},direction:(x,z)=>[x,0,z],backend:'webgl',fps:60,
+  RoveWorld:{mount:()=>({frame:f=>frames.push(f),capture:()=>{captures.push(41);return 'actual-png-bytes';},setMode(){},dispose(){},direction:(x,z)=>[x,0,z],backend:'webgl',fps:60,
     stats:{ready:0,pending:0,failed:0,meshBounds:0}})},
   fetch:async (url,options)=>{
     requests.push(url);
     if(url==='/api/runtime/status')return {ok:true,json:async()=>({connected:online,session:online?'one':null})};
     if(url==='/api/runtime/display')return new Promise(()=>{});
+    if(url==='/api/runtime/capture'){completedCaptures.push(JSON.parse(options.body));return {ok:true,json:async()=>({ok:true})};}
     if(url==='/api/runtime/gui'){
       guiActions.push(JSON.parse(options.body));
       if(guiActions.at(-1).kind==='pointer_cancel')assert.equal(options.keepalive,true);
@@ -89,6 +90,8 @@ const key=(name,code,repeat=false)=>documentEvents.get(name)({code,repeat,isTrus
   assert.equal(timers[0].delay,50,'Check for frames sooner while a move is in flight');
   assert.equal(get('game-waiting').hidden,true);
   assert.equal(frames.at(-1).parts[0].id,'part');
+  assert.deepEqual(captures,[41]);
+  assert.deepEqual(completedCaptures,[{id:41,data:'actual-png-bytes'}]);
   const [nested,modal]=get('game-game-gui').children;
   assert.equal(nested.style.zIndex,'0','respect a zero paint order even on a high-ZIndex child');
   assert.equal(modal.style.zIndex,'1');
