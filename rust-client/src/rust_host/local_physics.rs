@@ -3996,7 +3996,7 @@ fn run_simulation(
             let walking = matches!(cur_state, 3 | 4 | 5 | 7 | 8 | 12)
                 && combined_movers.is_empty()
                 && settings.enabled && !settings.stopped;
-            let can_swim = walking && water.is_some() && read_humanoid_state_enabled(ctx, &hid, 4);
+            let can_swim = walking && water.is_some() && settings.enabled_states & (1 << 4) != 0;
             let move_finished: Option<(u64, bool)>;
             let jumped;
             {
@@ -4094,8 +4094,9 @@ fn run_simulation(
                 if let Some(vel) = walk_vel.filter(|_| walking) {
                     let state = if jump_v.is_some() { 3 } else { cur_state };
                     let mut gait = physics_walk::Walk::new(
-                        settings.params, vel, state, ctrl.sliding && jump_v.is_none(), settings.climbing,
+                        settings.params, vel, state, ctrl.sliding && jump_v.is_none(), settings.enabled_states & (1 << 12) != 0,
                     );
+                    gait.motion.state_enabled = settings.enabled_states;
                     if state == 12 { gait.grip = ctrl.grip; }
                     gait.base = ctrl.floor_velocity;
                     if let Some(goal) = ctrl.move_to.as_ref() {
@@ -7048,7 +7049,7 @@ fn prepare_humanoid_controls(
         walk_vel = Some([input[0] * walk_speed, input[2] * walk_speed]);
     }
 
-    let jump_v = if settings.jump && grounded && read_humanoid_state_enabled(ctx, hid, 3) {
+    let jump_v = if settings.jump && grounded && settings.enabled_states & (1 << 3) != 0 {
         let use_power = read_bool(ctx, hid, "UseJumpPower").unwrap_or(true);
         let speed = if use_power {
             read_number(ctx, hid, "JumpPower")

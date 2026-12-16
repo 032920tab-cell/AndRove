@@ -440,7 +440,7 @@ pub(super) struct Settings {
     pub stopped: bool,
     pub jump: bool,
     pub rotate: bool,
-    pub climbing: bool,
+    pub enabled_states: u32,
 }
 
 impl Settings {
@@ -464,13 +464,30 @@ impl Settings {
             .unwrap_or(DEFAULT_WALK_SPEED)
             .clamp(0., 10_000.);
         let angle = number("MaxSlopeAngle").unwrap_or(motion::DEFAULT_MAX_SLOPE_ANGLE);
+        // Snapshot the same local flags used by GetStateEnabled. Filtering
+        // emitted signals alone still lets a disabled gait affect substeps.
+        let mut enabled_states = u32::MAX;
+        if let Some(humanoid) = w.nodes.peek(hid) {
+            for (state, key) in [
+                (motion::JUMPING, "__HumanoidStateEnabled_3"),
+                (motion::SWIMMING, "__HumanoidStateEnabled_4"),
+                (motion::FREEFALL, "__HumanoidStateEnabled_5"),
+                (motion::LANDED, "__HumanoidStateEnabled_7"),
+                (motion::RUNNING, "__HumanoidStateEnabled_8"),
+                (motion::CLIMBING, "__HumanoidStateEnabled_12"),
+            ] {
+                if humanoid.local_overrides.get(key).and_then(Json::as_bool) == Some(false) {
+                    enabled_states &= !(1 << state);
+                }
+            }
+        }
         Self {
             params: Params::new(speed, gravity, angle),
             enabled: state != 16 && number("Health").unwrap_or(100.) > 0.,
             stopped: flag("Sit") == Some(true) || flag("PlatformStand") == Some(true),
             jump: flag("Jump") == Some(true),
             rotate: flag("AutoRotate") != Some(false),
-            climbing: read_humanoid_state_enabled(ctx, hid, 12),
+            enabled_states,
         }
     }
 }

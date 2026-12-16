@@ -817,6 +817,33 @@ fn conveyor_passing_beside_a_goal_does_not_finish_the_walk() {
 }
 
 #[test]
+fn explicit_step_respects_disabled_jump_and_landing_states() {
+    let (lua, ctx, sched) = tests::hero_world();
+    lua.load(r#"
+        local h, root = workspace.Hero.Humanoid, workspace.Hero.HumanoidRootPart
+        local states = Enum.HumanoidStateType
+        changes = {}
+        h.StateChanged:Connect(function(_,new) table.insert(changes,new.Name) end)
+        h:SetStateEnabled(states.Jumping,false)
+        h.Jump = true
+        workspace:StepPhysics(.05)
+        assert(math.abs(root.Position.Y - 3) < .001, root.Position.Y)
+        assert(h:GetState() == states.Running)
+        h:SetStateEnabled(states.Jumping,true)
+        h:SetStateEnabled(states.Landed,false)
+        h.JumpPower = 30
+        h.Jump = true
+        workspace:StepPhysics(.45)
+        assert(h:GetState() == states.Running, h:GetState().Name)
+    "#).exec().unwrap();
+    tests::pump_frames(&lua, &ctx, &sched, 1, 1./60.);
+    lua.load(r#"
+        local log = table.concat(changes,",")
+        assert(log=="Jumping,Freefall,Running",log)
+    "#).exec().unwrap();
+}
+
+#[test]
 fn complete_jump_in_one_step_preserves_landing_events() {
     let (lua, ctx, sched) = tests::hero_world();
     lua.load(r#"
