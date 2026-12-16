@@ -418,6 +418,7 @@ pub struct LivePhysicsSimulator {
     walk_speed: f64,
     /// Collision geometry (oriented primitive shapes in a spatial grid).
     surfaces: Arc<CollisionWorld>,
+    floor_motion: Arc<HashMap<u32, SurfaceMotion>>,
     /// The Humanoid controller's state machine and floor contact.
     motion: humanoid_motion::Motion,
     /// Hip height below the root (HipHeight; R6 adds its leg length).
@@ -492,6 +493,7 @@ impl LivePhysicsSimulator {
             gravity,
             walk_speed,
             surfaces,
+            floor_motion: Arc::default(),
             motion,
             leg_height: 0.0,
             max_slope_angle: humanoid_motion::DEFAULT_MAX_SLOPE_ANGLE,
@@ -513,6 +515,7 @@ impl LivePhysicsSimulator {
     fn set_surfaces(&mut self, surfaces: Arc<CollisionWorld>) {
         if !Arc::ptr_eq(&self.surfaces, &surfaces) {
             self.surfaces = surfaces;
+            if !self.floor_motion.is_empty() { self.floor_motion = Arc::default(); }
         }
     }
 
@@ -572,8 +575,15 @@ impl LivePhysicsSimulator {
         input: &humanoid_motion::Input) {
         let climb = self.motion.allows_state(humanoid_motion::CLIMBING);
         let [x, z] = self.seat_launch;
+        let [px, _, pz] = self.motion.position;
+        let moving = &self.floor_motion;
         self.motion.step_with_contacts(&self.surfaces, dims, params, input, self.stepper.step_seconds,
             &mut self.scratch, climb, false, |floor| {
+                if let Some(f) = floor {
+                    if let Some(m) = moving.get(&f.collider) {
+                        return (m.at([px, f.height, pz]), m.spin[1], [0.; 2]);
+                    }
+                }
                 let base = if floor.is_none() { [x, 0., z] } else { [0.; 3] };
                 (base, 0., [0.; 2])
             }, |_, _| {});
@@ -1727,6 +1737,7 @@ pub(crate) struct ColliderMemo {
     // New links aren't in the last collider snapshot. Resolve their compact
     // receipt IDs against the committed view only if a rider needs a mount.
     pending_links: Vec<String>,
+    floor_motion: Arc<HashMap<u32, SurfaceMotion>>,
     class_is_part: HashMap<Box<str>, bool, foldhash::fast::RandomState>,
     stamp: u32,
     /// The last build's surface and unanchored counts, to size this one.
@@ -1747,7 +1758,30 @@ struct SeatBase {
 
 impl SeatBase {
     fn rider_velocity(&self, view: &WorldView, position: [f64; 3]) -> [f64; 3] {
-        let node = &self.source;
+        SurfaceMotion::read(view, &self.source, self.origin).at(position)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct SurfaceMotion {
+    linear: [f64; 3],
+    spin: [f64; 3],
+    center: [f64; 3],
+}
+
+impl SurfaceMotion {
+    fn collect(out: &mut HashMap<u32, Self>, index: usize, view: &WorldView, node: &ReadOnlyNode, origin: [f64; 3]) {
+        if !node.has_property("AssemblyLinearVelocity") && !node.has_property("AssemblyAngularVelocity")
+            && !node.has_property("ReplicationPV") { return; }
+        let motion = Self::read(view, node, origin);
+        if (motion.linear != [0.; 3] || motion.spin != [0.; 3])
+            && motion.spin.iter().chain(&motion.linear).all(|v| v.is_finite() && v.abs() <= 1e6)
+        {
+            out.insert(index as u32, motion);
+        }
+    }
+
+    fn read(view: &WorldView, node: &ReadOnlyNode, origin: [f64; 3]) -> Self {
         let revision = |key: &str| node.metadata_u64("property_revisions", key).unwrap_or(0);
         let pv = node.has_property("ReplicationPV")
             .then(|| crate::owned_part_poses::velocities(view, node).ok()).flatten();
@@ -1759,7 +1793,12 @@ impl SeatBase {
         };
         let linear = component("AssemblyLinearVelocity", pv.map(|v| v.0));
         let spin = component("AssemblyAngularVelocity", pv.map(|v| v.1));
-        let center = received_vector(node.property("AssemblyCenterOfMass")).unwrap_or(self.origin);
+        let center = received_vector(node.property("AssemblyCenterOfMass")).unwrap_or(origin);
+        Self { linear, spin, center }
+    }
+
+    fn at(self, position: [f64; 3]) -> [f64; 3] {
+        let Self { linear, spin, center } = self;
         let result = std::array::from_fn(|i| {
             let j = (i + 1) % 3;
             let k = (i + 2) % 3;
@@ -2241,6 +2280,12 @@ fn received_surfaces_memo(
     memo.stamp = memo.stamp.wrapping_add(1);
     memo.seat_mount = None;
     memo.pending_links.clear();
+    // Simulator restarts can reuse the same geometry. Keep its sparse
+    // motion table alive alongside it, never cloning the previous entries.
+    if !memo.floor_motion.is_empty() {
+        memo.floor_motion = Arc::default();
+    }
+    let floor_motion = Arc::make_mut(&mut memo.floor_motion);
     let stamp = memo.stamp;
     let parts = &mut memo.parts;
     let memo_welds = &mut memo.welds;
@@ -2387,6 +2432,7 @@ fn received_surfaces_memo(
             let in_workspace = workspace.is_none_or(|ws| is_descendant_memo(view, node.id(), ws, &mut in_workspace_known));
             if !in_character && in_workspace && surfaces.len() + unanchored.len() < 65_536 {
                 if anchored {
+                    SurfaceMotion::collect(floor_motion, surfaces.len(), view, &node, bounds.center);
                     surfaces.push(bounds);
                 } else {
                     unanchored.push((bounds, node.shared_id()));
@@ -2417,6 +2463,9 @@ fn received_surfaces_memo(
             current = view.parent(parent);
         }
         if !character {
+            if let Some(node) = view.read_only_node(id) {
+                SurfaceMotion::collect(floor_motion, surfaces.len(), view, &node, bounds.center);
+            }
             surfaces.push(bounds);
         }
     }
@@ -3559,6 +3608,11 @@ impl LocalPrediction {
         self.last_received_pose = Some(received_pose);
         self.last_received_velocity = Some(received_velocity);
         let simulator = self.simulator.as_mut().unwrap();
+        if !self.collider_memo.floor_motion.is_empty()
+            && !Arc::ptr_eq(&simulator.floor_motion, &self.collider_memo.floor_motion)
+        {
+            simulator.floor_motion = Arc::clone(&self.collider_memo.floor_motion);
+        }
         simulator.motion.state_enabled = self.enabled_states;
         // Rebuilding a body is not a Humanoid transition. Keep the last
         // accepted state if the constructor's default cannot be entered.
@@ -4010,11 +4064,16 @@ impl LocalPrediction {
             humanoid_state_name(u64::from(code)).unwrap_or("Running"),
             i32::from(code),
         );
+        let base = self.simulator.as_ref().and_then(|sim| {
+            let floor = sim.motion.floor.filter(|_| frame.grounded)?;
+            let m = sim.floor_motion.get(&floor.collider)?;
+            Some(m.at([frame.position[0], floor.height, frame.position[2]]))
+        }).unwrap_or([0.; 3]);
         let mut feedback = serde_json::json!({
             "humanoid_id":humanoid,
             "state":{"name":state_name,"value":state_val},
             "state_transitions":self.state_log.iter().map(|(sequence, state)| serde_json::json!([sequence, state])).collect::<Vec<_>>(),
-            "running_speed":if self.seated_on.is_some() { 0. } else { frame.velocity[0].hypot(frame.velocity[2]) },
+            "running_speed":if self.seated_on.is_some() { 0. } else { (frame.velocity[0]-base[0]).hypot(frame.velocity[2]-base[2]) },
             "move_input":crate::movement_math::horizontal_input(self.intent.direction),
             "move_sequence":self.cursor,
             "motion":{"root_id":root,"linear_velocity":frame.velocity},
@@ -4267,6 +4326,54 @@ mod tests {
             ]
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn live_prediction_rides_conveyors_and_turntables_relative_to_the_floor() {
+        use serde_json::json;
+        for spinning in [false, true] {
+            let mut world = received_world(7.);
+            let fields = if spinning {
+                json!({"AssemblyAngularVelocity":{"$vector3":[0,2,0]},
+                    "AssemblyCenterOfMass":{"$vector3":[-3,0,0]}})
+            } else {
+                json!({"AssemblyLinearVelocity":{"$vector3":[6,0,0]}})
+            };
+            world.apply_delta(&json!({"version":1,"delta":true,"sequence":11,"actions":[
+                {"kind":"set","sequence":11,"id":"1:7","fields":fields}
+            ]})).unwrap();
+            let mut p = LocalPrediction::default();
+            let parents = test_parents();
+            let tick = |p: &mut LocalPrediction, time| {
+                p.advance(&world.view(), &parents, "1:2", 42, 7, true, &[], time).unwrap().unwrap()
+            };
+            let start = tick(&mut p, 1.);
+            let end = tick(&mut p, 1.1);
+            assert!(end.grounded);
+            if spinning {
+                assert!(end.position[2] < start.position[2] - 0.4, "{end:?}");
+                assert!(((end.position[0]+3.).hypot(end.position[2])-3.).abs() < 1e-6);
+                assert!((end.velocity[0]-2.*end.position[2]).abs() < 1e-6);
+            } else {
+                assert!(end.position[0] > start.position[0] + 0.4, "{end:?}");
+                assert_eq!(end.velocity[0], 6.);
+            }
+            assert!(p.feedback().unwrap()["running_speed"].as_f64().unwrap() < 1e-6);
+            p.simulator = None;
+            tick(&mut p, 1.2);
+            let resumed = tick(&mut p, 1.3);
+            assert_eq!(p.collider_builds, 1);
+            assert!((resumed.velocity[0].hypot(resumed.velocity[2]) - 6.).abs() < 1e-6);
+            world.apply_delta(&json!({"version":1,"delta":true,"sequence":12,"actions":[
+                {"kind":"set","sequence":12,"id":"1:7","fields":{
+                    "AssemblyLinearVelocity":{"$vector3":[0,0,0]},
+                    "AssemblyAngularVelocity":{"$vector3":[0,0,0]}}}
+            ]})).unwrap();
+            let stopped = p.advance(&world.view(), &parents, "1:2", 42, 7, true, &[], 3.)
+                .unwrap().unwrap();
+            assert_eq!(stopped.velocity, [0.; 3]);
+            assert_eq!(p.collider_builds, 2);
+        }
     }
 
     #[test]
