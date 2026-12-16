@@ -749,13 +749,47 @@ impl Motion {
             // airborne pose to the end of the grounded stride. Split even with
             // no summary listeners, using the solver's actual touchdown.
             let (mut start, mut offset) = (self.position, 0.);
-            if let Some((at, fraction)) = carry_start {
-                let mut flight = incoming.map(|speed| speed.clamp(-speed_limit, speed_limit));
-                let mut clipped = at;
-                let speeds = (incoming_y <= 0.).then_some((incoming_y, incoming_y + (end_vy - incoming_y) * fraction));
+            let mut flight = incoming.map(|speed| speed.clamp(-speed_limit, speed_limit));
+            let mut remaining_arc = ballistic;
+            if let Some((fraction, peak, up, down)) = turnaround {
+                // A single chord across the apex cuts through low obstacles.
+                // Carry any lateral clipping on the rise into the descent.
+                let mut clipped = peak;
+                let before = flight;
                 sweep_body_sides(world, start, &mut clipped, &mut flight, dims, scratch, &mut |id, hit| {
-                    let mut hit = correct_side(id, hit, speeds, fraction);
+                    let mut hit = correct_side(id, hit, Some((incoming_y, up)), fraction);
                     if let Some(c) = &mut hit { c.fraction *= fraction; }
+                    touch(id, hit);
+                });
+                let until = carry_start.map_or(1., |(_, t)| t);
+                for axis in [0, 2] {
+                    let shift = clipped[axis] - peak[axis]
+                        + (flight[axis] - before[axis]) * dt * (until - fraction);
+                    p[axis] += shift;
+                    if let Some((at, _)) = &mut carry_start {
+                        at[axis] += shift;
+                    } else {
+                        v[axis] = flight[axis];
+                    }
+                    if let Some(c) = &mut landing {
+                        c.point[axis] += shift;
+                    }
+                }
+                start = clipped;
+                offset = fraction;
+                remaining_arc = Some((0., down));
+            }
+            if let Some((at, fraction)) = carry_start {
+                let mut clipped = at;
+                let duration = fraction - offset;
+                let speeds = if let Some((_, _, _, down)) = turnaround {
+                    (offset < 1.).then(|| (0., down * duration / (1. - offset)))
+                } else {
+                    Some((incoming_y, incoming_y + (end_vy - incoming_y) * fraction))
+                };
+                sweep_body_sides(world, start, &mut clipped, &mut flight, dims, scratch, &mut |id, hit| {
+                    let mut hit = correct_side(id, hit, speeds, duration);
+                    if let Some(c) = &mut hit { c.fraction = offset + duration * c.fraction; }
                     touch(id, hit);
                 });
                 for axis in [0, 2] {
@@ -770,9 +804,10 @@ impl Motion {
                 }
                 start = clipped;
                 offset = fraction;
+                remaining_arc = None;
             }
             sweep_body_sides(world, start, &mut p, &mut v, dims, scratch, &mut |id, hit| {
-                let mut hit = correct_side(id, hit, ballistic, 1.);
+                let mut hit = correct_side(id, hit, remaining_arc, 1. - offset);
                 if let Some(c) = &mut hit { c.fraction = offset + (1. - offset) * c.fraction; }
                 touch(id, hit);
             });
@@ -1320,6 +1355,30 @@ mod tests {
         assert!((landing.position[0] - 1.25).abs() < 1e-5);
         assert_eq!(landing.velocity, [0., -240., 0.]);
         assert!((m.position[0] + 0.75).abs() < 1e-5, "{m:?}");
+    }
+
+    #[test]
+    fn fast_ceiling_return_clears_low_rail_and_hits_wall_while_falling() {
+        let roof = block([0., 7.25, 0.], [20., 0.5, 10.]);
+        let rail = block([4.05, 3.6, 0.], [0.1, 0.2, 10.]);
+        let wall = block([6.05, 3., 0.], [0.1, 6., 10.]);
+        let world = floor_world(vec![roof, rail, wall]);
+        let fast = Params::new(360., 180., DEFAULT_MAX_SLOPE_ANGLE);
+        for watched in [false, true] {
+            let mut m = Motion::new([0., 3., 0.], [360., 360., 0.], false);
+            let mut hits = Vec::new();
+            m.step_with_contacts(&world, &r15(), &fast, &input([1., 0., 0.]), 1./60.,
+                &mut vec![], false, watched, |_| ([0.; 3], 0., [0.; 2]),
+                |id, hit| if let Some(c) = hit { hits.push((id, c)); });
+            assert!((m.position[0] - 5.25).abs() < 1e-5, "{m:?}");
+            assert_eq!(hits.len(), 2);
+            assert_eq!((hits[0].0, hits[1].0), (1, 3));
+            let wall = &hits[1].1;
+            let fall = (0.875 - hits[0].1.fraction) / 60.;
+            assert!((wall.fraction - 0.875).abs() < 1e-6);
+            assert!((wall.velocity[1] + 180. * fall).abs() < 1e-5);
+            assert!((wall.position[1] - (5. - 90. * fall * fall)).abs() < 1e-5);
+        }
     }
 
     #[test]
