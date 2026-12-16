@@ -89,6 +89,42 @@ fn moving_between_worlds_discards_the_last_conveyor_sample() {
 }
 
 #[test]
+fn sampled_rider_rechecks_hip_clearance_and_slope_before_next_step() {
+    run(r#"
+        workspace.Gravity=0
+        local ramp=block(0,0,0,12,1,12)
+        ramp.CFrame=CFrame.new(0,20,0)*CFrame.Angles(0,0,math.rad(15))*CFrame.new(0,-.5,0)
+        root.CFrame=CFrame.new(0,23,0)
+        ramp.Material=Enum.Material.Brick
+        ramp.AssemblyLinearVelocity=v(0,0,4)
+        h.MaxSlopeAngle=40
+        h:Move(Vector3.zero,false)
+        steps(3)
+        local function check(on,why)
+            local m=h.FloorMaterial
+            assert(m==(on and Enum.Material.Brick or Enum.Material.Air),why..": "..tostring(m))
+            local rel=h:GetRelativeVelocityAtFloor()
+            assert(math.abs(rel.Z-(on and 0 or 4))<.001,why..": "..tostring(rel))
+        end
+        check(true,"initial")
+        h.HipHeight=1
+        check(false,"shorter")
+        h.HipHeight=2
+        check(true,"restored")
+        steps(1)
+        h.MaxSlopeAngle=5
+        check(false,"steep")
+        h.MaxSlopeAngle=40
+        check(true,"walkable")
+        h.HipHeight=1
+        h.Jump=true
+        steps(1)
+        assert(h.FloorMaterial==Enum.Material.Air)
+        assert(math.abs(root.AssemblyLinearVelocity.Y)<.001,tostring(root.AssemblyLinearVelocity))
+    "#);
+}
+
+#[test]
 fn unsampled_floor_reads_follow_slope_limit_changes() {
     run(r#"
         local scene=Instance.new("WorldModel",workspace)
@@ -300,6 +336,7 @@ fn changing_hip_height_resettles_a_sleeping_rig() {
     lua.load("h.HipHeight=4").exec().unwrap();
     step(30);
     lua.load("assert(math.abs(root.Position.Y-5)<.01,tostring(root.Position)); h.HipHeight=1").exec().unwrap();
+    lua.load("assert(h.FloorMaterial==Enum.Material.Air,tostring(h.FloorMaterial))").exec().unwrap();
     step(30);
     lua.load("assert(math.abs(root.Position.Y-2)<.01,tostring(root.Position))").exec().unwrap();
 }

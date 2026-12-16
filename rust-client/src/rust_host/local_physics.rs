@@ -206,6 +206,8 @@ struct HumanoidController {
     sampled_floor: bool,
     // Compare at published CFrame precision, not solver precision.
     sample_position: [f32; 3],
+    sample_clearance: f32,
+    sample_slope_cos: f32,
     fixed_support: Option<Arc<str>>,
     support_cursor: (u64, u64),
     last_speed: f64,
@@ -3841,6 +3843,9 @@ fn run_simulation(
                 let ctrl = st.active_humanoids.entry(hid.clone()).or_default();
                 if ctrl.floor_world.as_deref() != Some(world_root_id)
                     || (ctrl.sampled_floor && ctrl.sample_position != root_pos.map(|x| x as f32))
+                    || (ctrl.sampled_floor && ctrl.grounded
+                        && (ctrl.sample_clearance != foot_clearance as f32
+                            || ctrl.sample_slope_cos != settings.params.max_slope_cos as f32))
                 {
                     ctrl.floor_world = ctx.borrow().nodes.shared_id(world_root_id);
                     ctrl.initialized = false;
@@ -6674,6 +6679,8 @@ fn finalize_humanoid_step(
                 ctrl.support_cursor = ctx.borrow().nodes.sync_cursor();
             }
             if let Some(walk) = &asm.walk {
+                ctrl.sample_clearance = asm.foot_clearance as f32;
+                ctrl.sample_slope_cos = walk.params.max_slope_cos as f32;
                 ctrl.floor_velocity = walk.base;
             } else if asm.grounded {
                 ctrl.floor_velocity = [0.; 3];
@@ -6891,15 +6898,28 @@ fn stale_floor_sample(st: &LocalPhysicsState, ctx: &world::WorldRef, id: &str, r
         return false;
     };
     let mut edited = !w.nodes.is_live(support);
+    let mut humanoid_changed = false;
     // Collision rules can remove a contact without moving either part.
     // Skip unrelated motion writes, including the rider's own velocity.
     let known = w.nodes.changes_with_pose_since(cursor, |part, pose_only| {
         if edited { return; }
+        humanoid_changed |= part == id;
         edited = part == support || (part == root && (sleeping || !pose_only))
             || (!pose_only && matches!(w.nodes.class_name(part),
                 Some("NoCollisionConstraint" | "Workspace" | "WorldModel") | None));
     });
-    edited || !known
+    if edited || !known { return true; }
+    // State feedback and movement commands also write the Humanoid.
+    // Only sensor settings should invalidate an otherwise current contact.
+    if humanoid_changed {
+        let Some(ctrl) = st.active_humanoids.get(id).filter(|c| c.sampled_floor) else { return true };
+        let Some(character) = w.nodes.live_parent(id) else { return true };
+        let angle = read_number(ctx, id, "MaxSlopeAngle")
+            .unwrap_or(crate::humanoid_motion::DEFAULT_MAX_SLOPE_ANGLE);
+        return ctrl.sample_clearance != compute_humanoid_foot_clearance(ctx, id, &character) as f32
+            || ctrl.sample_slope_cos != crate::humanoid_motion::Params::new(0., 0., angle).max_slope_cos as f32;
+    }
+    false
 }
 
 /// For simulated characters, reuse the floor chosen by the solver, even
