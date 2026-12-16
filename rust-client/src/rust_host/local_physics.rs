@@ -8817,40 +8817,11 @@ fn parse_cframe_json(v: &Json) -> Option<([f64; 3], [f64; 9])> {
         }
         return Some((pos, rot));
     }
-    if let Some(rot_id) = raw.get("rotation_id").and_then(Json::as_u64) {
-        if let Ok(id_u8) = u8::try_from(rot_id) {
-            if let Some(rot) = orient_id_matrix(id_u8) {
-                return Some((pos, rot));
-            }
-        }
-        return Some((pos, IDENTITY_ROT));
-    }
-    Some((pos, IDENTITY_ROT))
-}
-
-fn orient_id_matrix(selector: u8) -> Option<[f64; 9]> {
-    if !(1..=36).contains(&selector) {
-        return None;
-    }
-    let code = usize::from(selector - 1);
-    let axes: [[f64; 3]; 6] = [
-        [1.0, 0.0, 0.0],
-        [0.0, 1.0, 0.0],
-        [0.0, 0.0, 1.0],
-        [-1.0, 0.0, 0.0],
-        [0.0, -1.0, 0.0],
-        [0.0, 0.0, -1.0],
-    ];
-    let first = axes[code / 6];
-    let second = axes[code % 6];
-    if dot3(first, second) != 0.0 {
-        return None;
-    }
-    let third = cross3(first, second);
-    Some([
-        first[0], second[0], third[0], first[1], second[1], third[1], first[2], second[2],
-        third[2],
-    ])
+    // Match ray queries and camera geometry, including optional CFrames
+    // whose rotation is a compact selector or packed quaternion.
+    let rot = raw.as_object().and_then(crate::rust_host::cframe::wire_rotation)
+        .unwrap_or(IDENTITY_ROT);
+    Some((pos, rot))
 }
 
 // --- Linear Algebra & Pose Serialization ---
@@ -9100,6 +9071,33 @@ mod tests {
             wake_mutated_parts(&w, &rows, None, &mut active);
             assert_eq!(active.len(), 2);
             assert!(active.contains("moving") && active.contains("rotating"));
+        }
+    }
+
+    #[test]
+    fn compact_part_frames_rotate_physics_attachment_offsets() {
+        let (lua, ctx, _sched) = setup_world(vec![
+            json!({"id":"body","class_name":"Part","parent":"ws","name":"Body",
+                "properties":{"Anchored":true,"Size":{"$vector3":[2,8,2]}}}),
+            json!({"id":"socket","class_name":"Attachment","parent":"body","name":"Socket",
+                "properties":{"CFrame":{"$cframe":{"position":[0,3,0],"rotation_id":2}}}}),
+        ]);
+        for (raw, expected) in [
+            (json!({"position":[1,50,2],"rotation":3}), [1.,50.,5.]),
+            (json!({"position":[1,50,2],"rotation_id":3}), [1.,50.,5.]),
+            // Omitted X with zero Y, Z and W: half turn around X.
+            (json!({"position":[1,50,2],"rotation_id":0,"packed_rotation":"000000000000"}), [1.,47.,2.]),
+            (json!({"position":[1,50,2],"rotation":"000000000000"}), [1.,47.,2.]),
+        ] {
+            world::set_engine_property(&ctx, "body", "CFrame", json!({"$cframe":raw}), None).unwrap();
+            let (position, _) = read_attachment_world_frame(&ctx, "socket").unwrap();
+            assert_eq!(position, expected, "{raw}");
+            assert_eq!(parse_cframe_json(&raw), read_part_frame(&ctx, "body"));
+            lua.load(r#"
+                local body = workspace.Body
+                local expected = Vector3.new(...)
+                assert((body.Socket.WorldPosition - expected).Magnitude < .001)
+            "#).call::<()>((expected[0],expected[1],expected[2])).unwrap();
         }
     }
 
