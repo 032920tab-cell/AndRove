@@ -82,17 +82,16 @@ fn placement_follows_terrain_edits_under_a_secondary_part() {
     "#, vec![json!({"id":"terrain","class_name":"Terrain","name":"Terrain","parent":"workspace","properties":{}})]);
 }
 
-#[test]
-fn placement_distinguishes_closed_mesh_interiors_from_gaps_between_shells() {
+fn cube_shells(centers: impl IntoIterator<Item = [i32; 2]>) -> serde_json::Value {
     let mut vertices = Vec::new();
     let mut triangles = Vec::new();
-    for y in [-6, 6] {
+    for [cx, y] in centers {
         let offset = vertices.len();
         for [x, dy, z] in [
             [-3,-3,-3],[3,-3,-3],[3,3,-3],[-3,3,-3],
             [-3,-3,3],[3,-3,3],[3,3,3],[-3,3,3],
         ] {
-            vertices.push([x, y + dy, z]);
+            vertices.push([cx + x, y + dy, z]);
         }
         for face in [
             [0,2,1],[0,3,2],[4,5,6],[4,6,7],[0,1,5],[0,5,4],
@@ -101,6 +100,11 @@ fn placement_distinguishes_closed_mesh_interiors_from_gaps_between_shells() {
             triangles.push(face.map(|i: usize| i + offset));
         }
     }
+    json!({"kind":"triangle_mesh","vertices":vertices,"triangles":triangles})
+}
+
+#[test]
+fn placement_distinguishes_closed_mesh_interiors_from_gaps_between_shells() {
     run_with_nodes(r#"
         local root=part(nil,CFrame.new(-20,0,0))
         m.PrimaryPart=root
@@ -121,7 +125,26 @@ fn placement_distinguishes_closed_mesh_interiors_from_gaps_between_shells() {
     "#, vec![json!({"id":"mesh","class_name":"MeshPart","name":"Shelves","parent":"workspace",
         "properties":{"CanCollide":true,"Anchored":true,"Size":{"$vector3":[6,18,6]},
         "CFrame":{"$cframe":{"position":[0,0,0],"rotation":[1,0,0,0,1,0,0,0,1]}},
-        "CollisionGeometry":{"kind":"triangle_mesh","vertices":vertices,"triangles":triangles}}})]);
+        "CollisionGeometry":cube_shells([[0,-6],[0,6]])}})]);
+}
+
+#[test]
+fn placement_distinguishes_sparse_mesh_pairs_above_the_face_pair_limit() {
+    // 144 faces per rack, but only corresponding cubes can touch when aligned.
+    let geometry = cube_shells((0..12).map(|i| [16 * i - 88, 0]));
+    let rack = |name: &str| json!({"id":name,"class_name":"MeshPart","name":name,"parent":"workspace",
+        "properties":{"CanCollide":true,"Anchored":true,"Size":{"$vector3":[182,6,6]},
+        "CFrame":{"$cframe":{"position":[0,0,0],"rotation":[1,0,0,0,1,0,0,0,1]}},
+        "CollisionGeometry":geometry}});
+    run_with_nodes(r#"
+        local mesh=workspace.MovingRack
+        mesh.Parent=m
+        m.PrimaryPart=mesh
+        m:MoveTo(Vector3.new(8,0,0))
+        same(mesh.CFrame,CFrame.new(8,0,0))
+        m:MoveTo(Vector3.zero)
+        same(mesh.CFrame,CFrame.new(0,6,0))
+    "#, vec![rack("MovingRack"), rack("FixedRack")]);
 }
 
 #[test]

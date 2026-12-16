@@ -955,13 +955,24 @@ impl FixedGeometry {
         let forward = Motion { center:part.position, direction, length, gradient:0., margin:0. };
         let reverse = Motion { center:end, direction:scale3(direction,-1.), ..forward };
         let mut work = 0;
-        if a.piece_count().saturating_mul(fixed.piece_count()) > 16384 { return None; }
+        // A sparse mesh pair can have many more face pairs than potential
+        // contacts. Bound the cheap scans separately from the exact sweeps.
+        const MAX_PAIRS: usize = 16384;
+        let mut candidates = 0;
+        let large = a.piece_count().saturating_mul(fixed.piece_count()) > MAX_PAIRS;
+        if large { charge(&mut work, a.piece_count()).ok()?; }
         for i in 0..a.piece_count() {
             let moving = a.piece(i);
             let swept = moving.bounds().swept_to(part.position,direction,length,length,0.,0.);
+            if large {
+                if !swept.overlaps(fixed.bounds, CONTACT_EPS) { continue; }
+                charge(&mut work, fixed.piece_count()).ok()?;
+            }
             for j in 0..fixed.piece_count() {
                 let piece = fixed.piece(j);
                 if !swept.overlaps(piece.bounds(),CONTACT_EPS) { continue; }
+                candidates += 1;
+                if candidates > MAX_PAIRS { return None; }
                 let Some(entry) = sweep_pair(moving,piece,forward,length,&mut work).ok()? else { continue };
                 let exit = length - sweep_pair(b.piece(i),piece,reverse,length,&mut work).ok()??.distance;
                 if exit + CONTACT_EPS < entry.distance { return None; }
