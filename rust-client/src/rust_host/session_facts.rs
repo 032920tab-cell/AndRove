@@ -34,18 +34,22 @@ pub(super) fn output(lua: &Lua, ctx: &WorldRef) -> Result<Function> {
         {
             return Err(mlua::Error::runtime("Client event too large"));
         }
-        if ctx
-            .borrow()
-            .effects
-            .get(key)
-            .and_then(Json::as_array)
-            .is_some_and(|items| items.len() >= 64)
-        {
-            return Ok(false);
-        }
-        world::emit(&ctx, key, row);
-        Ok(true)
+        Ok(emit_bounded(&ctx, key, row))
     })
+}
+
+fn emit_bounded(ctx: &WorldRef, key: &str, row: Json) -> bool {
+    if ctx.borrow().effects.get(key).and_then(Json::as_array).is_some_and(|items| items.len() >= 64) {
+        return false;
+    }
+    world::emit(ctx, key, row);
+    true
+}
+
+pub(super) fn dismiss(ctx: &WorldRef, action: &str, id: Option<&str>) {
+    let mut row = json!({"action":action,"status":"dismissed"});
+    if let Some(id) = id { row["id"] = json!(id); }
+    emit_bounded(ctx, "client_ui", row);
 }
 
 fn field<'a>(row: &'a Json, names: &[&str]) -> Option<&'a Json> {

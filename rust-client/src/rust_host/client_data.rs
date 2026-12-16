@@ -286,6 +286,8 @@ pub trait Provider: 'static {
     /// PascalCase or camelCase. Explicit null catalogs, experience entries
     /// or products suppress fallback to older records. `commerceEligibility`
     /// takes the local user ID and returns a boolean, never purchase rights.
+    /// `commerceBrowserUrls` takes the experience ID and returns at most
+    /// 128 exact HTTPS URLs. Headless prompts only record local dismissal.
     /// Unkeyed `upcomingEvents` accepts full event records, string IDs or
     /// {Id} / {EventId} references. `experienceEvent` takes a string ID and
     /// returns a matching event record. `rsvp` takes the same event ID.
@@ -587,6 +589,7 @@ pub(super) fn lookup(
         | "productInfo"
         | "commerceProducts"
         | "commerceEligibility"
+        | "commerceBrowserUrls"
         | "friendsWhoPlayed"
         | "partyId"
         | "party"

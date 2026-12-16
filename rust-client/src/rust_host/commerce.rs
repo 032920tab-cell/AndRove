@@ -1,4 +1,5 @@
-//! Host-supplied public display data only. No checkout or entitlement changes.
+//! Host-supplied display data and local headless prompt dismissal.
+//! No checkout, external navigation or entitlement changes.
 use super::*;
 use crate::rust_host::{client_data, scoped_user, services};
 use serde_json::Value as Json;
@@ -69,6 +70,10 @@ fn product(lua: &Lua, ctx: &WorldRef, _: &str, args: MultiValue) -> Result<Multi
         .ok_or_else(unavailable)?;
     let text = text.to_str()?;
     let id = product_id(&text).ok_or_else(unavailable)?;
+    Ok(MultiValue::from_vec(vec![Value::Table(product_info(lua, ctx, id)?)]))
+}
+
+fn product_info(lua: &Lua, ctx: &WorldRef, id: &str) -> Result<Table> {
     let game = scoped_user::experience(ctx);
     if game <= 0 {
         return Err(unavailable());
@@ -125,10 +130,68 @@ fn product(lua: &Lua, ctx: &WorldRef, _: &str, args: MultiValue) -> Result<Multi
         }
     }
     result.raw_set("Benefits", benefits)?;
-    Ok(MultiValue::from_vec(vec![Value::Table(result)]))
+    Ok(result)
+}
+
+fn eligible(lua: &Lua, ctx: &WorldRef, player: &str) -> bool {
+    let id = services::player_user_id(ctx, player);
+    id > 0 && client_data::keyed_record(lua, ctx, "commerceEligibility", &id.to_string())
+        == Some(Json::Bool(true))
+}
+
+fn prompt_player(ctx: &WorldRef, args: &MultiValue) -> Result<String> {
+    args.front().and_then(|v| world::instance_id_in(v, ctx))
+        .filter(|id| services::live_local_player(&ctx.borrow()) == Some(id.as_str()))
+        .ok_or_else(|| mlua::Error::runtime("Expected local player"))
+}
+
+fn prompt_product(lua: &Lua, ctx: &WorldRef, service: &str, args: MultiValue) -> Result<MultiValue> {
+    let player = prompt_player(ctx, &args)?;
+    let raw = lua.coerce_string(args.get(1).cloned().unwrap_or(Value::Nil))?
+        .ok_or_else(unavailable)?;
+    let text = raw.to_str()?;
+    let id = product_id(&text).ok_or_else(unavailable)?;
+    if !eligible(lua, ctx, &player) { return Ok(MultiValue::new()); }
+    let info = product_info(lua, ctx, id)?;
+    if !info.raw_get::<bool>("IsForSale")?
+        || info.raw_get::<Table>("Item")?.raw_get::<Option<bool>>("IsPurchasable")? == Some(false)
+    {
+        return Ok(MultiValue::new());
+    }
+    // Closing the local UI is not a receipt. Never call the marketplace
+    // transaction handler or send the finished event over replication.
+    facts::dismiss(ctx, "commerceProduct", Some(&text));
+    services::fire_service_signal(lua, ctx, service, "PromptCommerceProductPurchaseFinished",
+        MultiValue::from_vec(vec![world::instance(lua, ctx, &player)?, Value::String(raw.clone())]))?;
+    Ok(MultiValue::new())
+}
+
+fn prompt_browser(lua: &Lua, ctx: &WorldRef, _: &str, args: MultiValue) -> Result<MultiValue> {
+    let player = prompt_player(ctx, &args)?;
+    let Some(Value::String(raw)) = args.get(1) else {
+        return Err(mlua::Error::runtime("Expected commerce URL"));
+    };
+    let text = raw.to_str()?;
+    let game = scoped_user::experience(ctx);
+    if game > 0 && text.len() <= 2048 && text.starts_with("https://")
+        && !text.contains(['@', '#', '\\']) && !text.chars().any(|c| c.is_control() || c.is_whitespace())
+        && url::Url::parse(&text).is_ok_and(|url| url.domain().is_some() && url.port().is_none())
+        && eligible(lua, ctx, &player)
+    {
+        // The URL never becomes a provider key, log entry or navigation request.
+        let urls = client_data::keyed_record(lua, ctx, "commerceBrowserUrls", &game.to_string());
+        if urls.as_ref().and_then(Json::as_array).is_some_and(|list|
+            list.len() <= 128 && list.iter().any(|url| url.as_str() == Some(&text)))
+        {
+            facts::dismiss(ctx, "commerceBrowser", None);
+        }
+    }
+    Ok(MultiValue::new())
 }
 
 pub(super) fn install(ctx: &WorldRef) {
+    world::register_method(ctx, "CommerceService", "PromptCommerceProductPurchase", prompt_product);
+    world::register_method(ctx, "CommerceService", "PromptRealWorldCommerceBrowser", prompt_browser);
     world::register_method(
         ctx,
         "CommerceService",
@@ -141,14 +204,7 @@ pub(super) fn install(ctx: &WorldRef) {
         "UserEligibleForRealWorldCommerceAsync",
         |lua, ctx, _, _| {
             let player = services::live_local_player(&ctx.borrow()).map(str::to_owned);
-            let eligible = player
-                .map(|p| services::player_user_id(ctx, &p))
-                .filter(|id| *id > 0)
-                .and_then(|id| {
-                    client_data::keyed_record(lua, ctx, "commerceEligibility", &id.to_string())
-                })
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
+            let eligible = player.is_some_and(|p| eligible(lua, ctx, &p));
             Ok(MultiValue::from_vec(vec![Value::Boolean(eligible)]))
         },
     );

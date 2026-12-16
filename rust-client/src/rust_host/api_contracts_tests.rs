@@ -750,6 +750,64 @@ fn legacy_game_pass_uses_scoped_asset_records_and_typed_inventory() -> Result<()
 }
 
 #[test]
+fn commerce_prompts_close_locally_and_recheck_host_decisions() -> Result<()> {
+    let (lua, w) = setup()?;
+    let s = scheduler_for(&lua)?;
+    let game = w.borrow().nodes.first_live_id_of_class("DataModel").unwrap();
+    world::set_engine_property(&w, &game, "GameId", json!(12), None)?;
+    world::set_engine_property(&w, "player", "UserId", json!(7), None)?;
+    w.borrow_mut().snapshot["client_api"] = json!({
+        "commerceEligibility":{"7":true},
+        "commerceBrowserUrls":{"12":["https://shop.example/item"],"13":["https://shop.example/other"]},
+        "commerceProducts":{"12":{
+            "123":{"IsForSale":true,"Item":{"IsPurchasable":true}},
+            "124":{"IsForSale":false,"Item":{}},
+            "125":{"IsForSale":true,"Item":{"IsPurchasable":false}}
+        }}
+    });
+    lua.load(r#"
+        store=game:GetService("CommerceService")
+        me=game.Players.LocalPlayer
+        closed={}
+        store.PromptCommerceProductPurchaseFinished:Connect(function(...)
+            table.insert(closed,table.pack(...))
+        end)
+        local other=Instance.new("Player")
+        assert(not pcall(store.PromptCommerceProductPurchase,store,other,"123"))
+        assert(not pcall(store.PromptRealWorldCommerceBrowser,store,other,"https://shop.example/item"))
+        assert(not pcall(store.PromptCommerceProductPurchase,store,me,"COM-0"))
+        for _,url in {"https://shop.example/other","https://shop.example/item?private=x",
+                      "https://shop.example.evil/item","http://shop.example/item"} do
+            store:PromptRealWorldCommerceBrowser(me,url)
+        end
+        store:PromptRealWorldCommerceBrowser(me,"https://shop.example/item")
+        store:PromptCommerceProductPurchase(me,"124")
+        store:PromptCommerceProductPurchase(me,"125")
+        assert(select('#',store:PromptCommerceProductPurchase(me,"COM-123"))==0)
+        store:PromptCommerceProductPurchase(me,"123")
+    "#).exec()?;
+    tick(&lua, &s);
+    w.borrow_mut().snapshot["client_api"]["commerceEligibility"]["7"] = json!(false);
+    lua.load(r#"
+        store:PromptCommerceProductPurchase(me,"123")
+        store:PromptRealWorldCommerceBrowser(me,"https://shop.example/item")
+    "#).exec()?;
+    tick(&lua, &s);
+    lua.load(r#"
+        assert(#closed==2,#closed)
+        for i,id in {"COM-123","123"} do
+            assert(closed[i].n==2 and closed[i][1]==me and closed[i][2]==id)
+        end
+    "#).exec()?;
+    let w = w.borrow();
+    let rows = w.effects["client_ui"].as_array().unwrap();
+    assert_eq!(rows.len(),3);
+    assert!(rows.iter().all(|r| r["status"]=="dismissed" && !r.to_string().contains("shop.example")));
+    assert!(!w.effects.contains_key("remote_server_events"));
+    Ok(())
+}
+
+#[test]
 fn commerce_status_is_separate_from_local_prompts() -> Result<()> {
     let (lua, w) = setup()?;
     let s = scheduler_for(&lua)?;
