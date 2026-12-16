@@ -268,6 +268,8 @@ pub trait Provider: 'static {
     /// emblem URLs and emblem IDs resolve from matching local `groupInfo`
     /// records. Only assigned role IDs may reference that group's role
     /// directory for missing names and ranks. Primary status is per user.
+    /// Membership, group and role fields accept PascalCase or camelCase;
+    /// duplicate aliases must agree.
     /// `badges` takes user ID and
     /// badge ID as key/subkey. Return a bool for ownership only, Unix
     /// seconds, an ISO date or a {badgeId, awardedDate} award record.
@@ -610,6 +612,47 @@ pub(super) fn check_membership(row: &Value, user: i64) -> mlua::Result<()> {
     Ok(())
 }
 
+// Normalize session data only. Keep the common wire-shaped row borrowed,
+// and move aliased arrays rather than copying them again during renaming.
+fn membership_fields(row: &Value) -> mlua::Result<std::borrow::Cow<'_, Value>> {
+    const TOP: &[(&str, &str)] = &[
+        ("Group", "group"), ("Roles", "roles"), ("Role", "role"),
+        ("IsMember", "isMember"), ("IsPrimary", "isPrimary"), ("IsPrimaryGroup", "isPrimaryGroup"),
+    ];
+    const GROUP: &[(&str, &str)] = &[
+        ("Id", "id"), ("Name", "name"), ("EmblemUrl", "emblemUrl"), ("EmblemId", "emblemId"),
+    ];
+    const ROLE: &[(&str, &str)] = &[("Id", "id"), ("Name", "name"), ("Rank", "rank")];
+    fn has_alias(v: &Value, fields: &[(&str, &str)]) -> bool {
+        fields.iter().any(|&(alias, _)| v.get(alias).is_some())
+    }
+    fn rename(v: &mut Value, fields: &[(&str, &str)]) -> mlua::Result<()> {
+        let Some(map) = v.as_object_mut() else { return Ok(()) };
+        for &(alias, key) in fields {
+            let Some(value) = map.remove(alias) else { continue };
+            if map.get(key).is_some_and(|old| *old != value) {
+                return Err(mlua::Error::runtime(format!("Conflicting membership field {key}")));
+            }
+            map.insert(key.to_owned(), value);
+        }
+        Ok(())
+    }
+    if !has_alias(row, TOP) && !has_alias(&row["group"], GROUP)
+        && !has_alias(&row["role"], ROLE)
+        && !row["roles"].as_array().is_some_and(|roles| roles.iter().any(|r| has_alias(r, ROLE)))
+    {
+        return Ok(std::borrow::Cow::Borrowed(row));
+    }
+    let mut out = row.clone();
+    rename(&mut out, TOP)?;
+    if let Some(group) = out.get_mut("group") { rename(group, GROUP)?; }
+    if let Some(role) = out.get_mut("role") { rename(role, ROLE)?; }
+    if let Some(roles) = out.get_mut("roles").and_then(Value::as_array_mut) {
+        for role in roles { rename(role, ROLE)?; }
+    }
+    Ok(std::borrow::Cow::Owned(out))
+}
+
 // Expand only sparse assignments. Never infer membership from a directory
 // or replace an explicit value (including null) in a membership record.
 fn resolve_role_refs<'a>(row: &Value, detail: impl FnOnce() -> Option<&'a Value>) -> Option<Value> {
@@ -672,6 +715,8 @@ pub(super) fn visit_groups(
     mut visit: impl FnMut(&Value, Option<&GroupDetail<'_>>) -> mlua::Result<bool>,
 ) -> mlua::Result<bool> {
     visit_list(lua, ctx, user, "groupRoles", |row| {
+        let normalized = membership_fields(row)?;
+        let row = normalized.as_ref();
         check_membership(row, user)?;
         if target.is_some_and(|id| row["group"]["id"].as_i64() != Some(id)) { return Ok(true); }
         let load = || {

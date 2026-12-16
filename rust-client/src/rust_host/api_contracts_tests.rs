@@ -1934,6 +1934,42 @@ fn friend_pages_request_only_absent_public_profiles_and_recheck_host_masks() -> 
 }
 
 #[test]
+fn session_group_field_aliases_preserve_visibility_membership_and_order() -> Result<()> {
+    let (lua, w) = setup()?;
+    world::set_engine_property(&w, "player", "UserId", json!(4), None)?;
+    w.borrow_mut().snapshot["client_api"] = json!({
+        "groupRoles":{"4":{"UserId":4,"data":[
+            {"Group":{"Id":2,"Name":"Studio"},"IsPrimary":true,"Roles":[
+                {"Id":5,"Name":"Private","Rank":200,"IsPublic":false},
+                {"Id":6,"Name":"Artist","Rank":11},{"Id":7}
+            ],"Role":{"Id":5,"Name":"Private","Rank":200}},
+            {"group":{"id":3},"IsMember":false,"role":{"name":"Not assigned","rank":20}},
+            {"group":{"Id":4},"role":{"id":8,"Name":"Tester","Rank":3}}
+        ]}},
+        "groupInfo":{"2":{"Roles":[{"Id":7,"Name":"Builder","Rank":12}]}}
+    });
+    lua.load(r#"
+        g,p=game:GetService("GroupService"),game.Players.LocalPlayer
+        local groups=g:GetGroupsAsync(4)
+        assert(#groups==2 and groups[1].Name=="Studio" and groups[1].IsPrimary)
+        assert(groups[1].Role=="Artist" and groups[2].Role=="Tester")
+        local r=g:GetRolesInGroupAsync(4,2)
+        assert(r.IsMember and #r.Roles==2 and r.Roles[1].Id==6 and r.Roles[2].Name=="Builder")
+        assert(p:GetRankInGroupAsync(2)==11 and p:GetRoleInGroup(4)=="Tester")
+        assert(not p:IsInGroupAsync(3) and not g:GetRolesInGroupAsync(4,3).IsMember)
+    "#).exec()?;
+    for invalid in [
+        json!({"group":{"id":2,"Id":3}}),
+        json!({"group":{"id":2},"isMember":true,"IsMember":false}),
+        json!({"group":{"id":2},"Roles":[{"id":5,"Id":6,"Name":"Conflict","Rank":8}]}),
+    ] {
+        w.borrow_mut().snapshot["client_api"]["groupRoles"]["4"]["data"][0] = invalid;
+        lua.load("assert(not pcall(g.GetGroupsAsync,g,4))").exec()?;
+    }
+    Ok(())
+}
+
+#[test]
 fn membership_role_references_resolve_only_public_assigned_roles() -> Result<()> {
     let (lua, w) = setup()?;
     world::set_engine_property(&w, "player", "UserId", json!(4), None)?;
