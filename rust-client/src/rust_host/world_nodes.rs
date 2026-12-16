@@ -2425,9 +2425,11 @@ impl NodeMap {
         let parents = &index.as_ref()?.parents;
         // Queue entries: (child position, parent position), ROOT for `root`.
         const ROOT: u32 = u32::MAX;
-        let mut queue: Vec<(u32, u32)> = parents
-            .get(root)
-            .map_or_else(Vec::new, |positions| positions.iter().map(|&position| (position, ROOT)).collect());
+        let Some(positions) = parents.get(root) else {
+            return Some(Vec::new());
+        };
+        let mut queue: Vec<(u32, u32)> = positions.iter()
+            .map(|&position| (position, ROOT)).collect();
         // A cycle guard only (the index is a tree); the fast hasher and a
         // presized set were a third of GetDescendants with SipHash growth.
         let mut seen = std::collections::HashSet::<&str, foldhash::fast::RandomState>::with_capacity_and_hasher(

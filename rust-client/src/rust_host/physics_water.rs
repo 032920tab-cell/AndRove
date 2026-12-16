@@ -607,19 +607,38 @@ pub(super) fn wake(
             state.active_roots.insert(id.to_owned());
         }
     };
-    let moved_container = watch.header.is_some_and(|mark| {
+    // Any Instance can carry a part into Workspace. A reparent only
+    // journals the parent, so also test its children, independently of
+    // flood bounds. Bound repeated walks on large hierarchy edits and
+    // fall back to one world scan if the index or journal is incomplete.
+    let mut remaining = 256;
+    let rescan = watch.header.is_some_and(|mark| {
         w.nodes.header_changes_since(mark, |id| {
-            matches!(
-                w.nodes.class_name(id),
-                Some("Model" | "Folder" | "WorldModel" | "Terrain")
-            )
+            if !w.nodes.is_live(id) {
+                return false;
+            }
+            if remaining == 0 || w.nodes.class_name(id) == Some("Terrain") {
+                return true;
+            }
+            remaining -= 1;
+            let Some(children) = world::indexed_subtree(&w, id, remaining) else {
+                return true;
+            };
+            if children.len() > remaining {
+                return true;
+            }
+            remaining -= children.len();
+            for child in children {
+                consider(&child, &[]);
+            }
+            false
         }) != Some(false)
     });
     // Changed parts may have moved into unchanged water in the same
     // frame. Only restrict the extra flood scan, never those direct edits.
     let mut regions = Vec::new();
     let mut general = false;
-    let known = !moved_container && watch.cursor.is_some_and(|cursor| {
+    let known = !rescan && watch.cursor.is_some_and(|cursor| {
         w.nodes.physics_changes_since(cursor, |id, bounds| {
             if id == tid {
                 if let Some(cells) = bounds {

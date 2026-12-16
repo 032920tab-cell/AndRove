@@ -1065,6 +1065,38 @@ fn replacement_world_does_not_inherit_water_at_the_same_address() {
 }
 
 #[test]
+fn moving_mixed_containers_into_water_wakes_nested_parts() {
+    for class in ["Configuration", "Tool", "Part", "Model"] {
+        let (lua, ctx, sched) = tests::setup_world(vec![]);
+        lua.load(format!(r#"{SETUP}
+            fill()
+            holder = Instance.new("{class}")
+            if holder:IsA("BasePart") then
+                holder.Anchored = true
+                holder.Position = v(100,25,0)
+            end
+            local inner = Instance.new("Folder",holder)
+            if holder.ClassName=="Model" then
+                for i=1,300 do Instance.new("NumberValue",inner) end
+            end
+            buoy, gauge = part(0,25,.5)
+            buoy.Parent = inner
+        "#)).exec().unwrap();
+        tests::pump_frames(&lua, &ctx, &sched, 4, 1. / 60.);
+        lua.load(r#"
+            assert(buoy.Position.Y == 25)
+            holder.Parent = workspace
+            if holder.ClassName=="Tool" or holder.ClassName=="Model" then
+                workspace.Terrain:FillBlock(CFrame.new(256,24,0), Vector3.one*8, Enum.Material.Water)
+            end
+        "#).exec().unwrap();
+        tests::pump_frames(&lua, &ctx, &sched, 4, 1. / 60.);
+        lua.load("assert(gauge.FullySubmerged and buoy.Position.Y > 25, holder.ClassName)")
+            .exec().unwrap();
+    }
+}
+
+#[test]
 fn moving_a_folder_into_a_pond_wakes_its_local_parts_only() {
     let (lua, ctx, sched) = tests::setup_world(vec![]);
     lua.load(format!(
