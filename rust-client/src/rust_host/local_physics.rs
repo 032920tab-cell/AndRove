@@ -22,6 +22,7 @@ use std::{
 
 #[path = "physics_angular.rs"]
 mod physics_angular;
+pub(crate) use physics_angular::{AngularDrive, AngularTarget};
 #[path = "physics_animation.rs"]
 mod animation;
 #[path = "physics_position.rs"]

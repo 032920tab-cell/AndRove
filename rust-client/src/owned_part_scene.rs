@@ -1,5 +1,5 @@
 //! Small physics view of the received scene. Does not retain a world snapshot.
-use super::{owned_part_dynamics::{Loads, Servo}, physics_properties as received};
+use super::{owned_part_dynamics::{AngularDrive, AngularTarget, Loads, Servo}, physics_properties as received};
 pub(crate) use crate::rust_host::geometry::{primitives_overlap, PosedPrimitive};
 use rove_client_core::{
     physics::{received_rotation, OrientedBox, OrientedSurface},
@@ -724,7 +724,8 @@ impl Scene {
             {
                 if let ReadOnlyField::Value(p) = n.parent() {
                     let parent_id = shared_node_id(view, p);
-                    if matches!(n.class_name(), "BodyVelocity" | "BodyPosition" | "BodyForce" | "BodyThrust") {
+                    if matches!(n.class_name(), "BodyVelocity" | "BodyPosition" | "BodyForce"
+                        | "BodyThrust" | "BodyAngularVelocity" | "BodyGyro") {
                         out.forces.entry(parent_id).or_default().push(n.shared_id());
                     } else {
                         out.unsupported_forces.insert(parent_id);
@@ -870,11 +871,17 @@ impl Scene {
             return Ok(Loads::default());
         };
         let mut motor = None;
+        let mut angular_motor = None;
         let mut total = [0.; 3];
         let mut thrust = [0.; 3];
         let mut torque = [0.; 3];
         for force in forces {
             match view.class_name(force) {
+                Some("BodyAngularVelocity" | "BodyGyro") => {
+                    if angular_motor.replace(force.as_ref()).is_some() {
+                        return Err("multiple_angular_drives_unsupported");
+                    }
+                }
                 Some("BodyThrust") => {
                     let vector = |name| field(view, force, name).as_ref()
                         .and_then(vec3_ref).ok_or("body_thrust_unavailable");
@@ -901,7 +908,8 @@ impl Scene {
                 _ => return Err("force_class_unsupported"),
             }
         }
-        if motor.is_none() && total == [0.; 3] && thrust == [0.; 3] && torque == [0.; 3] {
+        if motor.is_none() && angular_motor.is_none()
+            && total == [0.; 3] && thrust == [0.; 3] && torque == [0.; 3] {
             return Ok(Loads::default());
         }
         // Same mass admission as Python: a received mass, or a complete
@@ -939,7 +947,35 @@ impl Scene {
             return Err("invalid_body_force");
         }
         let servo = motor.map(|force| Self::read_servo(view, force, mass)).transpose()?;
-        Ok(Loads { acceleration, servo, local_linear, local_angular })
+        let angular = angular_motor.map(|id| Self::read_angular(view, id, size, mass)).transpose()?;
+        Ok(Loads { acceleration, servo, local_linear, local_angular, angular })
+    }
+
+    fn read_angular(view: &WorldView, id: &str, size: [f64;3], mass: f64)
+        -> Result<AngularDrive, &'static str> {
+        let invalid = "invalid_angular_drive";
+        let vector = |name| field(view, id, name).as_ref().and_then(vec3_ref).ok_or(invalid);
+        let number = |name| field(view, id, name).and_then(|v| v.as_f64())
+            .filter(|v| (0.0..=1e12).contains(v)).ok_or(invalid);
+        let limits = vector("MaxTorque")?;
+        let inverse_moments = std::array::from_fn(|i| {
+            12. / (mass * (size[(i+1)%3].powi(2) + size[(i+2)%3].powi(2)))
+        });
+        if limits.iter().any(|x| !(0.0..=1e20).contains(x))
+            || inverse_moments.iter().any(|x| !x.is_finite() || *x <= 0.) {
+            return Err(invalid);
+        }
+        let target = if view.class_name(id) == Some("BodyGyro") {
+            let value = field(view, id, "CFrame").ok_or(invalid)?;
+            let rot = received_rotation(value.get("$cframe").unwrap_or(&value))
+                .filter(|r| super::physics_sender::validate_rotation(*r)).ok_or(invalid)?;
+            AngularTarget::Orientation(rot, number("D")?)
+        } else {
+            let speed = vector("AngularVelocity")?;
+            if speed.iter().any(|v| v.abs() >= 1e9) { return Err(invalid); }
+            AngularTarget::Speed(speed)
+        };
+        Ok(AngularDrive { target, gain: number("P")?, limits, inverse_moments })
     }
 
     fn read_servo(view: &WorldView, force: &str, mass: f64) -> Result<Servo, &'static str> {

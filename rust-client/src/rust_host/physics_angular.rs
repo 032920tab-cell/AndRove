@@ -3,6 +3,44 @@
 use super::*;
 use geometry::assembly_inertia;
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum AngularTarget {
+    Speed([f64; 3]),
+    Orientation([f64; 9], f64),
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct AngularDrive {
+    pub target: AngularTarget,
+    pub gain: f64,
+    pub limits: [f64; 3],
+    pub inverse_moments: [f64; 3],
+}
+
+impl AngularDrive {
+    pub(crate) fn local_acceleration(
+        self, rot: &[f64; 9], speed: [f64; 3], external: [f64; 3], h: f64,
+    ) -> Result<[f64; 3], &'static str> {
+        let spec = match self.target {
+            AngularTarget::Speed(ang_vel) => MoverSpec::BodyAngularVelocity {
+                ang_vel, p: self.gain, max_torque: self.limits,
+            },
+            AngularTarget::Orientation(target_rot, d) => MoverSpec::BodyGyro {
+                target_rot, d, p: self.gain, max_torque: self.limits,
+            },
+        };
+        let motor = LegacyMotor::from_mover(rot, &spec, h);
+        let free = add3(speed, scale3(mul_mat_vec(rot, external), h));
+        // Rotate the diagonal inverse inertia into world axes for torque caps.
+        let inverse = std::array::from_fn(|i| std::array::from_fn(|j| {
+            (0..3).map(|k| rot[3*i+k] * self.inverse_moments[k] * rot[3*j+k]).sum()
+        }));
+        let impulse = motor.solve_free(free, inverse).ok_or("angular_drive_unresolved")?;
+        let local = mul_mat_vec(&transpose_mat(rot), impulse);
+        Ok(std::array::from_fn(|i| external[i] + local[i]*self.inverse_moments[i]/h))
+    }
+}
+
 pub(super) struct LegacyMotor {
     drive: [f64; 3],
     damping: f64,
@@ -27,13 +65,17 @@ impl LegacyMotor {
         // Remove only this motor's old impulse. Other drives and external
         // torques remain in the free angular velocity for implicit damping.
         let free = sub3(body.ang_vel, assembly_inertia::multiply(inverse, previous));
+        let impulse = self.solve_free(free, inverse).unwrap_or_default();
+        add3(previous, scale3(sub3(impulse, previous), relaxation))
+    }
+
+    fn solve_free(&self, free: [f64; 3], inverse: [[f64; 3]; 3]) -> Option<[f64; 3]> {
         let rhs = sub3(self.drive, scale3(free, self.damping));
         let mut matrix = inverse.map(|axis| scale3(axis, self.damping));
         for (i, row) in matrix.iter_mut().enumerate() {
             row[i] += 1.;
         }
-        let impulse = align::bounded_impulse(matrix, rhs, self.limits).unwrap_or_default();
-        add3(previous, scale3(sub3(impulse, previous), relaxation))
+        align::bounded_impulse(matrix, rhs, self.limits)
     }
 }
 
@@ -275,9 +317,15 @@ impl SimulatedAssembly {
     }
 
     pub(super) fn legacy_motor(&self, mover: &MoverSpec, h: f64) -> LegacyMotor {
+        LegacyMotor::from_mover(&self.rot, mover, h)
+    }
+}
+
+impl LegacyMotor {
+    fn from_mover(rotation: &[f64; 9], mover: &MoverSpec, h: f64) -> Self {
         let (drive, damping, limits) = match mover {
             MoverSpec::BodyGyro { target_rot, max_torque, p, d } => {
-                let error = slider::rotation_error(&self.rot, target_rot)
+                let error = slider::rotation_error(rotation, target_rot)
                     .map_or([0.; 3], |(axis, angle)| scale3(axis, angle));
                 (scale3(error, *p), d + p * h, *max_torque)
             }
@@ -293,6 +341,9 @@ impl SimulatedAssembly {
         }
     }
 
+}
+
+impl SimulatedAssembly {
     pub(super) fn ensure_inertia(&mut self, ctx: &world::WorldRef) {
         if self.inertia.is_some() || !self.members.is_empty() {
             return;

@@ -654,6 +654,8 @@ impl Simulation {
                             "local_owned_part_body_position_model"
                         } else if loads.servo.is_some() {
                             "local_owned_part_body_velocity_model"
+                        } else if loads.angular.is_some() {
+                            "local_owned_part_angular_drive_model"
                         } else if loads.local_linear != [0.;3] || loads.local_angular != [0.;3] {
                             "local_owned_part_body_thrust_model"
                         } else if loads.acceleration != [0.; 3] {
@@ -841,6 +843,35 @@ fn parse_guid(id: &str) -> Option<(u32, u32)> {
 mod scene_cache_tests {
     use super::*;
     use rove_client_core::world::WorldStore;
+
+    #[test]
+    fn owned_angular_drives_respect_world_caps_inertia_and_gyro_half_turn() {
+        let parents = HashMap::from([("Part".into(),"BasePart".into()),
+            ("BodyAngularVelocity".into(),"BodyMover".into()), ("BodyGyro".into(),"BodyMover".into())]);
+        let advance = |class: &str, properties: Value, size, rotation| {
+            let store = created(json!([
+                {"id":"box","class_name":"Part","properties":{"Mass":2.}},
+                {"id":"motor","class_name":class,"parent":"box",
+                    "received_creation_complete":true,"properties":properties}
+            ]));
+            let view = store.view();
+            let loads = Scene::build(&view,&parents).loads(&view,"box",size).unwrap();
+            let frame = PartFrame { id:1, position:[0.;3], rotation, linear:[0.;3], angular:[0.;3] };
+            dynamics::step_traced(&frame,size,1./240.,0.,loads,&[],&mut |_,_,_| {}).unwrap()
+        };
+        let quarter = [0.,-1.,0.,1.,0.,0.,0.,0.,1.];
+        // Local Y aligns with world X. Its inertia is 2*(4²+2²)/12.
+        let spin = advance("BodyAngularVelocity",json!({"AngularVelocity":{"$vector3":[5.,6.,7.]},
+            "MaxTorque":{"$vector3":[80.,0.,0.]}}),[4.,2.,2.],quarter);
+        assert!((spin.angular[0]-0.1).abs()<1e-9 && spin.angular[1]==0., "{spin:?}");
+        let default_spin = advance("BodyAngularVelocity",json!({"P":320.}),[2.;3],quarter);
+        assert!((default_spin.angular[1]-1.).abs()<1e-9, "{default_spin:?}");
+        let gyro = advance("BodyGyro",json!({"MaxTorque":{"$vector3":[0.,0.,64.]}}),
+            [2.;3],[-1.,0.,0.,0.,-1.,0.,0.,0.,1.]);
+        assert!((gyro.angular[2].abs()-0.2).abs()<1e-9, "{gyro:?}");
+        let disabled = advance("BodyGyro",json!({"P":0.}),[2.;3],quarter);
+        assert_eq!(disabled.angular,[0.;3]);
+    }
 
     #[test]
     fn owned_thrust_rotates_with_box_and_opposed_pair_applies_pure_torque() {

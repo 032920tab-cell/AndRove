@@ -1,10 +1,12 @@
 //! Bounded isolated-box dynamics, ported from scripts/owned_part_dynamics.py.
 //! Inelastic static contacts, world-space BodyForces and one capped velocity or position drive.
 use super::owned_part_poses::PartFrame;
+pub(crate) use crate::rust_host::frame_phases::local_physics::{AngularDrive, AngularTarget};
 use rove_client_core::physics::{sweep_aabb_oriented_records, OrientedBox, OrientedSurface};
 
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Loads {
+    pub angular: Option<AngularDrive>,
     pub local_linear: [f64; 3],
     pub local_angular: [f64; 3],
     pub acceleration: [f64;3],
@@ -241,7 +243,7 @@ pub(crate) fn step_traced(
         s.validated()?;
     }
     let (half, basis) = box_basis(size, frame.rotation)?;
-    if frame.angular != [0.; 3] || loads.local_angular != [0.; 3] {
+    if frame.angular != [0.; 3] || loads.local_angular != [0.; 3] || loads.angular.is_some() {
         let mut result = frame.clone();
         let mut remaining = dt;
         let mut stalled = 0;
@@ -249,17 +251,21 @@ pub(crate) fn step_traced(
         while remaining > 1e-12 {
             let h = remaining.min(1. / 240.);
             let mut current = loads;
+            if let Some(drive) = loads.angular {
+                current.local_angular = drive.local_acceleration(
+                    &result.rotation, result.angular, loads.local_angular, h)?;
+            }
             let mut start = result.clone();
             for i in 0..3 {
                 let axis = &result.rotation[3*i..3*i+3];
                 for j in 0..3 {
                     current.acceleration[i] += axis[j] * loads.local_linear[j];
-                    start.angular[i] += 0.5 * h * axis[j] * loads.local_angular[j];
+                    start.angular[i] += 0.5 * h * axis[j] * current.local_angular[j];
                 }
             }
             let accel = acceleration(result.position, result.linear, current, h, gravity, &[]);
             let elapsed = crate::rust_host::frame_phases::local_physics::owned_box_flight(
-                &mut result, size, accel, loads.local_angular, h, surfaces)?;
+                &mut result, size, accel, current.local_angular, h, surfaces)?;
             if elapsed > 0. { trace(&start, result.position, elapsed); }
             // Sustained edge contact can advance in short, positive
             // intervals. Bound total work separately from zero-time hits.
