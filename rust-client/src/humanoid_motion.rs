@@ -108,18 +108,23 @@ pub(crate) struct Floor {
 }
 
 impl Floor {
-    fn touchdown(self, origin: Vec3, dims: &Dimensions, mut velocity: Vec3, end_vy: f64, dt: f64) -> BodyContact {
+    fn touchdown_time(self, height: f64, dims: &Dimensions, vy: f64, end_vy: f64, dt: f64) -> f64 {
         // Invert the trapezoidal fall, including the controller's speed cap.
         let y = self.height + dims.leg + dims.root_half[1];
-        let distance = (origin[1] - y).max(0.);
-        let down = -velocity[1];
-        let accel = (velocity[1] - end_vy) / dt;
+        let distance = (height - y).max(0.);
+        let down = -vy;
+        let accel = (vy - end_vy) / dt;
         let speed = (down * down + 2. * accel * distance).max(0.).sqrt();
-        let elapsed = if distance == 0. { 0. } else if down + speed > 0. {
+        if distance == 0. { 0. } else if down + speed > 0. {
             (2. * distance / (down + speed)).min(dt)
         } else {
             dt // Within landing tolerance without a downward crossing.
-        };
+        }
+    }
+
+    fn touchdown(self, origin: Vec3, dims: &Dimensions, mut velocity: Vec3, end_vy: f64, dt: f64) -> BodyContact {
+        let y = self.height + dims.leg + dims.root_half[1];
+        let elapsed = self.touchdown_time(origin[1], dims, velocity[1], end_vy, dt);
         let fraction = elapsed / dt;
         velocity[1] += (end_vy - velocity[1]) * fraction;
         let (dx, dz) = match self.probe {
@@ -311,6 +316,7 @@ impl Motion {
 
         // Climbing down onto a floor ends the climb.
         let mut landing = None;
+        let incoming_y = v[1];
         let climb = climb.filter(|n| !(grounded && -(input.move_dir[0] * n[0] + input.move_dir[2] * n[2]) <= 0.0));
         if let Some(climb_normal) = climb {
             // Up the truss at 0.7 WalkSpeed while pushing toward it, down while
@@ -363,10 +369,29 @@ impl Motion {
         // vertical velocity of the belt.
         let mut yaw = 0.;
         let mut drift = [0.; 2];
+        let mut start = self.position;
+        let mut carry_dt = dt;
         if climb.is_none() && input.mover_velocity.is_none() && !input.keep_velocity && !self.sliding {
-            let (base, spin, translation) = support_velocity(if grounded { floor } else { None });
+            let (mut base, spin, translation) = support_velocity(if grounded { floor } else { None });
+            // The rider walks in air until contact. Sample a rotating
+            // belt's velocity field at that point, not the takeoff pose.
+            if grounded && !was_grounded && dt > 0. && (spin != 0. || base[0] != 0. || base[2] != 0.) {
+                if let Some(surface) = floor {
+                    let elapsed = landing.as_ref().map_or_else(
+                        || surface.touchdown_time(start[1], dims, incoming_y, end_vy, dt),
+                        |hit| hit.fraction * dt,
+                    );
+                    let dx = v[0].clamp(-speed_limit, speed_limit) * elapsed;
+                    let dz = v[2].clamp(-speed_limit, speed_limit) * elapsed;
+                    start[0] += dx;
+                    start[2] += dz;
+                    base[0] += spin * dz;
+                    base[2] -= spin * dx;
+                    carry_dt -= elapsed;
+                }
+            }
             drift = translation;
-            yaw = spin * dt;
+            yaw = spin * carry_dt;
             v[0] += base[0];
             v[2] += base[2];
         }
@@ -376,7 +401,7 @@ impl Motion {
 
         // Move.
         let vy_move = airborne_vy.map_or(v[1], |vy0| (vy0 + v[1]) * 0.5);
-        let mut p = [self.position[0] + v[0] * dt, self.position[1] + vy_move * dt, self.position[2] + v[2] * dt];
+        let mut p = [start[0] + v[0] * carry_dt, start[1] + vy_move * dt, start[2] + v[2] * carry_dt];
         if yaw.abs() > 1e-8 && yaw.is_finite() {
             // With constant walking input and a fixed floor velocity field,
             // horizontal velocity rotates at the floor's yaw rate. Integrate
@@ -388,8 +413,8 @@ impl Motion {
             // the velocity relative to that center follows the arc.
             let x = v[0] - drift[0];
             let z = v[2] - drift[1];
-            p[0] = self.position[0] + (drift[0] + along * x + across * z) * dt;
-            p[2] = self.position[2] + (drift[1] + along * z - across * x) * dt;
+            p[0] = start[0] + (drift[0] + along * x + across * z) * carry_dt;
+            p[2] = start[2] + (drift[1] + along * z - across * x) * carry_dt;
             v[0] = drift[0] + cos * x + sin * z;
             v[2] = drift[1] + cos * z - sin * x;
             // Opposing translation and spin can cancel at the initial

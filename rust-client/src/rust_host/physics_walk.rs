@@ -682,11 +682,14 @@ impl Nearby<'_> {
         // of prospective floor surfaces before choosing the step count.
         // The common shared floor is already cached for the body solver.
         let [px, py, pz] = asm.pos;
-        let feet = py - dims.root_half[1] - dims.leg;
+        // Include belts reached during the fall, not just those already
+        // within ground-snap range. Their speed determines both the wall
+        // query bounds and the maximum horizontal stride after touchdown.
+        let lowest_support = area.min[1]; // Includes GROUND_SNAP above.
         let prospective = if swimming_only { &[][..] } else { self.indices.as_slice() };
         for &index in prospective {
             let b = &cols.get(index).bounds;
-            if b.min[1] > py || b.max[1] < feet - motion::GROUND_SNAP {
+            if b.min[1] > py || b.max[1] < lowest_support {
                 continue;
             }
             let surface = surface_motion(&mut self.velocity, ctx, cols, index);

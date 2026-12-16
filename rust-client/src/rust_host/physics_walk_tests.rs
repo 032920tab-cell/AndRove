@@ -1463,6 +1463,53 @@ fn moving_welded_platform_reports_the_deck_instead_of_the_chassis() {
 }
 
 #[test]
+fn fast_fall_onto_a_belt_includes_walls_beyond_the_initial_walk_range() {
+    run(r#"
+        workspace.Gravity=0
+        local belt=block(0,19.5,0,40,1,40)
+        belt.AssemblyLinearVelocity=v(600,0,0)
+        block(3,23,0,.1,6,10)
+        root.CFrame=CFrame.new(0,26,0)
+        root.AssemblyLinearVelocity=v(0,-360,0)
+        h:Move(Vector3.zero,false)
+        steps(1)
+        assert(math.abs(root.Position.X-2.2)<.01,tostring(root.Position))
+        assert(math.abs(root.AssemblyLinearVelocity.X)<.001,tostring(root.AssemblyLinearVelocity))
+    "#);
+}
+
+#[test]
+fn conveyor_and_turntable_only_carry_for_the_grounded_part_of_a_landing() {
+    run(r#"
+        workspace.Gravity=0
+        local belt=block(0,19.5,0,40,1,40)
+        belt.AssemblyLinearVelocity=v(12,0,0)
+        root.CFrame=CFrame.new(0,24,0)
+        root.AssemblyLinearVelocity=v(0,-120,0)
+        walk()
+        steps(1)
+        assert(math.abs(root.Position.X-(16/60+12/120))<.0001,tostring(root.Position))
+        assert(math.abs(root.AssemblyLinearVelocity.X-28)<.001,tostring(root.AssemblyLinearVelocity))
+        steps(1)
+        assert(math.abs(root.Position.X-(16/60+12/120+28/60))<.0001,tostring(root.Position))
+    "#);
+    run(r#"
+        workspace.Gravity=0
+        local turn=block(0,19.5,0,40,1,40)
+        turn.AssemblyAngularVelocity=v(0,6,0)
+        root.CFrame=CFrame.new(2,24,0)
+        root.AssemblyLinearVelocity=v(0,-120,0)
+        walk()
+        steps(1)
+        local angle=6/120
+        local x=2+16/120
+        local expected=v(x*math.cos(angle)+16*math.sin(angle)/6,23,-x*math.sin(angle)-16*(1-math.cos(angle))/6)
+        assert((root.Position-expected).Magnitude<.0001,tostring(root.Position))
+        assert((root.AssemblyLinearVelocity-v(16+6*expected.Z,0,-6*expected.X)).Magnitude<.001,tostring(root.AssemblyLinearVelocity))
+    "#);
+}
+
+#[test]
 fn fixed_floor_summary_tracks_ballistic_touchdown_on_a_corner_probe() {
     run_after(r#"
         workspace.Gravity=180
