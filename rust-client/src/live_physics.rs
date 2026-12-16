@@ -1726,8 +1726,8 @@ pub(crate) struct ColliderMemo {
     seat_mount: Option<SeatMount>,
     class_is_part: HashMap<Box<str>, bool, foldhash::fast::RandomState>,
     stamp: u32,
-    /// The last build's surface, unanchored and weld counts, to size this one.
-    counts: [usize; 3],
+    /// The last build's surface and unanchored counts, to size this one.
+    counts: [usize; 2],
 }
 
 struct WeldMemo {
@@ -1951,7 +1951,6 @@ fn part_collider(view: &WorldView, node: &rove_client_core::world::ReadOnlyNode)
 }
 
 /// A rigid weld as received: `part1 = part0 * offset`.
-#[derive(Clone)]
 struct WeldOffset {
     part0: String,
     part1: String,
@@ -2082,16 +2081,21 @@ fn pose_revision(view: &WorldView, id: &str) -> Option<u64> {
 /// part's CFrame moves its whole assembly, so a client places the rest from
 /// the welds. weird strict dad opens a door by turning its anchored hinge,
 /// and the leaf's collider stayed across the doorway.
-fn welded_part_frames(view: &WorldView, welds: &[WeldOffset], loose: &[(Collider, Arc<str>)]) -> HashMap<String, ([f64; 3], [f64; 9])> {
-    let mut placed: HashMap<String, ([f64; 3], [f64; 9])> = HashMap::new();
-    if welds.is_empty() {
+fn welded_part_frames<'a>(
+    view: &WorldView,
+    welds: impl Iterator<Item = &'a WeldOffset>,
+    loose: &'a [(Collider, Arc<str>)],
+) -> HashMap<&'a str, ([f64; 3], [f64; 9])> {
+    let mut placed = HashMap::new();
+    if loose.is_empty() {
         return placed;
     }
-    let mut incident: HashMap<&str, Vec<usize>> = HashMap::new();
-    for (index, weld) in welds.iter().enumerate() {
-        incident.entry(weld.part0.as_str()).or_default().push(index);
-        incident.entry(weld.part1.as_str()).or_default().push(index);
+    let mut incident: HashMap<&str, Vec<&WeldOffset>> = HashMap::new();
+    for weld in welds {
+        incident.entry(&weld.part0).or_default().push(weld);
+        incident.entry(&weld.part1).or_default().push(weld);
     }
+    if incident.is_empty() { return placed; }
     let anchored = |id: &str| -> bool {
         view.read_only_node(id)
             .is_some_and(|node| read_node_bool_with_default(view, &node, "Anchored") == Some(true))
@@ -2107,16 +2111,15 @@ fn welded_part_frames(view: &WorldView, welds: &[WeldOffset], loose: &[(Collider
         if anchored(id) {
             if let Some(frame) = pose(id) {
                 roots.insert(id, frame);
-                queue.push_back(id.to_owned());
+                queue.push_back(id);
             }
         }
     }
     while let Some(parent) = queue.pop_front() {
-        let Some(parent_frame) = roots.get(parent.as_str()).copied().or_else(|| placed.get(&parent).copied()) else {
+        let Some(parent_frame) = roots.get(parent).copied().or_else(|| placed.get(parent).copied()) else {
             continue;
         };
-        for &index in incident.get(parent.as_str()).into_iter().flatten() {
-            let weld = &welds[index];
+        for &weld in &incident[parent] {
             let (child, offset) = if weld.part0 == parent {
                 (weld.part1.as_str(), (weld.position, weld.rotation))
             } else {
@@ -2125,14 +2128,16 @@ fn welded_part_frames(view: &WorldView, welds: &[WeldOffset], loose: &[(Collider
             if roots.contains_key(child) || placed.contains_key(child) || placed.len() >= 65_536 {
                 continue;
             }
-            placed.insert(child.to_owned(), frame_mul(parent_frame, offset));
-            queue.push_back(child.to_owned());
+            placed.insert(child, frame_mul(parent_frame, offset));
+            queue.push_back(child);
         }
     }
     // A free assembly can receive just its root's pose. Index each requested
     // component once in relative coordinates, so following a reported root
     // never crosses disconnected links or requires a walk per collider.
     let mut relative = HashMap::new();
+    // Cache the component-to-world transform only for this snapshot.
+    let mut world_frames = HashMap::new();
     let mut pending = std::collections::VecDeque::new();
     for (_, id) in loose {
         let id = id.as_ref();
@@ -2147,8 +2152,7 @@ fn welded_part_frames(view: &WorldView, welds: &[WeldOffset], loose: &[(Collider
                 pending.push_back(id);
                 while let Some(parent) = pending.pop_front() {
                     let (_, base) = relative[parent];
-                    for &index in &incident[parent] {
-                        let w = &welds[index];
+                    for &w in &incident[parent] {
                         let (child, offset) = if w.part0 == parent {
                             (w.part1.as_str(), (w.position, w.rotation))
                         } else {
@@ -2161,11 +2165,14 @@ fn welded_part_frames(view: &WorldView, welds: &[WeldOffset], loose: &[(Collider
                 }
             }
             let (component, member) = relative[id];
-            let Some(&(owner, origin)) = relative.get(root.as_str()) else { continue };
+            let Some((&root, &(owner, origin))) = relative.get_key_value(root.as_str()) else { continue };
             if component != owner { continue; }
-            if pose_revision(view, &root) < pose_revision(view, id) { break; }
-            let Some(base) = pose(&root) else { continue };
-            placed.insert(id.to_owned(), frame_mul(base, frame_mul(frame_inverse(origin), member)));
+            let (revision, base) = *world_frames.entry(root).or_insert_with(|| {
+                (pose_revision(view, root), pose(root).map(|p| frame_mul(p, frame_inverse(origin))))
+            });
+            if revision < pose_revision(view, id) { break; }
+            let Some(base) = base else { continue };
+            placed.insert(id, frame_mul(base, member));
             break;
         }
     }
@@ -2208,8 +2215,6 @@ fn received_surfaces_memo(
     // unanchored), except those of characters: a Model holding a Humanoid.
     let mut humanoid_models = std::collections::HashSet::<Arc<str>, foldhash::fast::RandomState>::default();
     let mut unanchored: Vec<(Collider, Arc<str>)> = Vec::with_capacity(memo.counts[1]);
-    // Welds holding an unanchored part to another (see `welded_part_frames`).
-    let mut welds: Vec<WeldOffset> = Vec::with_capacity(memo.counts[2]);
     view.for_each_node(|node| {
         if node.class_name() == "Humanoid" {
             if let rove_client_core::world::ReadOnlyField::Value(parent) = node.parent() {
@@ -2258,9 +2263,6 @@ fn received_surfaces_memo(
                 {
                     seat_welds.push(node.shared_id());
                 }
-            }
-            if let Some(weld) = &entry.offset {
-                welds.push(weld.clone());
             }
             return;
         }
@@ -2353,9 +2355,11 @@ fn received_surfaces_memo(
             }
         }
     });
-    let welded = welded_part_frames(view, &welds, &unanchored);
-    memo.counts = [surfaces.len() + unanchored.len(), unanchored.len(), welds.len()];
-    for (mut bounds, id) in unanchored {
+    memo_welds.retain(|_, entry| entry.stamp == stamp);
+    let welds = memo_welds.values().filter_map(|entry| entry.offset.as_ref());
+    let welded = welded_part_frames(view, welds, &unanchored);
+    memo.counts = [surfaces.len() + unanchored.len(), unanchored.len()];
+    for &(mut bounds, ref id) in &unanchored {
         if let Some((position, rotation)) = welded.get(id.as_ref()) {
             // The same part at its welded pose: its shape, size and flags are
             // the ones just read from its record.
@@ -2379,7 +2383,6 @@ fn received_surfaces_memo(
     }
     // Parts that are gone (or no longer parts) were not visited this build.
     memo.parts.retain(|_, entry| entry.stamp == stamp);
-    memo.welds.retain(|_, entry| entry.stamp == stamp);
     (surfaces, terrain_owner)
 }
 
@@ -6108,7 +6111,8 @@ mod tests {
                 json!({"id":"1:300","class_name":"Part","parent":"1:4","properties":{
                     "Anchored":false,"CanCollide":false,"CFrame":frame(20)}}),
                 json!({"id":"1:301","class_name":"Part","parent":"1:4","properties":{
-                    "Anchored":false,"CanCollide":false,"CFrame":frame(10)}}),
+                    "Anchored":false,"CanCollide":true,"Size":{"$vector3":[1,1,1]},
+                    "CFrame":frame(10),(key):{"$ref":"1:300"}}}),
                 json!({"id":"1:302","class_name":"Part","parent":"1:4","properties":{
                     "Anchored":false,"CanCollide":true,"Size":{"$vector3":[2,1,1]},
                     "CFrame":frame(40),(key):{"$ref":"1:300"}}}),
@@ -6132,6 +6136,14 @@ mod tests {
                 ]})).unwrap();
                 let surfaces = received_surfaces_memo(&world.view(), &test_parents(), Some("1:3"), Some("1:6"), None, &mut memo).0;
                 assert!(surfaces.iter().any(|c| c.center==expected), "{key} at {seq}: {surfaces:?}");
+                // The intermediate part shares the cached root but has its own
+                // revision and stays attached when only the leaf changes root.
+                let middle = match seq {
+                    11 | 12 => [25.,3.,8.],
+                    14 => [10.,0.,0.],
+                    _ => [32.,0.,0.],
+                };
+                assert!(surfaces.iter().any(|c| c.center == middle), "{key} middle at {seq}: {surfaces:?}");
             }
         }
     }
