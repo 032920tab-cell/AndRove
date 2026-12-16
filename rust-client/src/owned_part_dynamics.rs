@@ -508,12 +508,21 @@ fn step_interval(frame:&PartFrame, size:[f64;3], dt:f64, gravity:f64, loads:&Loa
         let mut remaining = dt;
         let mut stalled = 0;
         let mut motor_scratch = Vec::new();
+        let rotate_extra = loads.extra_angular.iter().any(AngularDrive::rotating_reference);
+        let mut rotated = Vec::new();
         let mut impulses = Vec::new();
         let mut corrections = Vec::new();
         let mut pushes = vec![[0.;3];loads.positions.len()];
         let mut steps = 0;
         while remaining > 1e-12 {
             let h = remaining.min(1. / 240.);
+            let end = start_time+dt-remaining+h;
+            let primary = loads.angular.map(|d| d.at_time(end));
+            let extra = if rotate_extra {
+                rotated.clear();
+                rotated.extend(loads.extra_angular.iter().map(|d| d.at_time(end)));
+                &rotated
+            } else { &loads.extra_angular };
             let mut external = loads.acceleration;
             let torque_accel = loads.moments_at(&result.rotation,start_time+dt-remaining,h,&mut external);
             corrections.clear();
@@ -531,12 +540,12 @@ fn step_interval(frame:&PartFrame, size:[f64;3], dt:f64, gravity:f64, loads:&Loa
                     (0..3).map(|j| result.rotation[3*i+j]*torque_accel[j]).sum::<f64>());
                 result.angular = crate::rust_host::frame_phases::local_physics::aligned_spin(
                     &result.rotation,free,loads.inverse_moments,h,&corrections,
-                    loads.angular.as_ref(),&loads.extra_angular,&mut impulses)?;
+                    primary.as_ref(),extra,&mut impulses)?;
                 [0.;3]
-            } else if let Some(drive) = loads.angular {
+            } else if let Some(drive) = primary {
                 drive.local_acceleration(
                     &result.rotation, result.angular, torque_accel, h,
-                    &loads.extra_angular, &mut motor_scratch, &mut impulses)?
+                    extra, &mut motor_scratch, &mut impulses)?
             } else { torque_accel };
             if angular.iter().any(|v| !v.is_finite() || v.abs() > 1e20) {
                 return Err("invalid_body_torque");
@@ -569,7 +578,7 @@ fn step_interval(frame:&PartFrame, size:[f64;3], dt:f64, gravity:f64, loads:&Loa
                     if !corrections.is_empty() || loads.angular.is_some() {
                         pose.angular = crate::rust_host::frame_phases::local_physics::aligned_spin(
                             &result.rotation,pose.angular,loads.inverse_moments,h,&corrections,
-                            loads.angular.as_ref(),&loads.extra_angular,&mut impulses)?;
+                            primary.as_ref(),extra,&mut impulses)?;
                     }
                     if pass == 96 { break; }
                     let mut largest = 0_f64;

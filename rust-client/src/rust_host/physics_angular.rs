@@ -46,7 +46,7 @@ pub(crate) fn aligned_spin(
                 let j = i-corrections.len();
                 let d = if j == 0 { first.ok_or("missing_angular_drive")? } else { &others[j-1] };
                 match d.target {
-                    AngularTarget::Constraint { target,local,max_torque } => {
+                    AngularTarget::Constraint { target,local,max_torque,.. } => {
                         let goal = if local { mul_mat_vec(rot,target) } else { target };
                         let error = mul_mat_vec(&transpose_mat(rot),sub3(goal,current));
                         let change = mul_mat_vec(rot,std::array::from_fn(|k| error[k]/inverse_moments[k]));
@@ -73,7 +73,7 @@ pub(crate) fn aligned_spin(
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum AngularTarget {
-    Constraint { target: [f64;3], local: bool, max_torque: f64 },
+    Constraint { target: [f64;3], local: bool, max_torque: f64, reference_spin: [f64;3] },
     Speed([f64; 3]),
     Orientation([f64; 9], f64),
 }
@@ -87,6 +87,24 @@ pub(crate) struct AngularDrive {
 }
 
 impl AngularDrive {
+    pub(crate) fn rotating_reference(&self) -> bool {
+        matches!(self.target, AngularTarget::Constraint { reference_spin, .. } if reference_spin != [0.;3])
+    }
+
+    // Resolve once per substep, outside the coupled impulse iterations.
+    // The absolute target includes the reference spin, which is unchanged
+    // by a rotation about its own axis.
+    pub(crate) fn at_time(mut self, end:f64) -> Self {
+        if let AngularTarget::Constraint { ref mut target, reference_spin, .. } = self.target {
+            let rate = len3(reference_spin);
+            if rate > 1e-12 {
+                let turn = axis_angle_matrix(scale3(reference_spin,rate.recip()),rate*end);
+                *target = mul_mat_vec(&turn,*target);
+            }
+        }
+        self
+    }
+
     fn motor(&self, rot: &[f64; 9], h: f64) -> LegacyMotor {
         let spec = match self.target {
             AngularTarget::Constraint { .. } => unreachable!("magnitude-limited drive"),
@@ -105,7 +123,7 @@ impl AngularDrive {
         others: &[Self], scratch: &mut Vec<LegacyMotor>, impulses: &mut Vec<[f64;3]>,
     ) -> Result<[f64; 3], &'static str> {
         let free = add3(speed, scale3(mul_mat_vec(rot, external), h));
-        if let AngularTarget::Constraint { target, local, max_torque } = self.target {
+        if let AngularTarget::Constraint { target, local, max_torque, .. } = self.target {
             let target = if local { mul_mat_vec(rot,target) } else { target };
             let transpose = transpose_mat(rot);
             let momentum = |delta| {

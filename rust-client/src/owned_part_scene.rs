@@ -1208,7 +1208,7 @@ impl Scene {
                             if target.iter().any(|x| !x.is_finite() || x.abs() >= 1e9) {
                                 return Err("invalid_angular_drive");
                             }
-                            spin_targets.push(AngularTarget::Constraint { target, local, max_torque });
+                            spin_targets.push(AngularTarget::Constraint { target, local, max_torque, reference_spin:support });
                         }
                         continue;
                     }

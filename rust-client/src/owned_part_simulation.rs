@@ -1583,6 +1583,28 @@ mod scene_cache_tests {
             linear:[0.;3], angular:[0.;3] };
         let opposed = dynamics::step_traced(&frame,[2.;3],1./240.,0.,&loads,&[],&mut |_,_,_| {}).unwrap();
         assert_eq!(opposed.angular,[0.;3]);
+
+        // The reference spins around Z, taking its local X direction
+        // to world Y. Its own angular velocity remains additive.
+        let rate = std::f64::consts::TAU;
+        store.apply_delta(&json!({"version":1,"delta":true,"sequence":14,"actions":[
+            {"kind":"set","sequence":13,"id":"opposed","fields":{"Enabled":false}},
+            {"kind":"set","sequence":14,"id":"base","fields":{"AssemblyAngularVelocity":{"$vector3":[0,0,rate]}}}
+        ]})).unwrap();
+        edit(&mut store,15,json!({"RelativeTo":1,"ReactionTorqueEnabled":false,
+            "AngularVelocity":{"$vector3":[2,0,0]},"MaxTorque":1e6}));
+        let run = |view:&WorldView| {
+            let loads = Scene::build(view,&parents).loads(view,"box",[2.;3]).unwrap();
+            dynamics::step_traced(&frame,[2.;3],0.25,0.,&loads,&[],&mut |_,_,_| {}).unwrap().angular
+        };
+        let turned = run(&store.view());
+        for (got,want) in turned.into_iter().zip([0.,2.,rate]) {
+            assert!((got-want).abs()<1e-3,"{turned:?}");
+        }
+        edit(&mut store,16,json!({"MaxTorque":4.}));
+        let limited = run(&store.view());
+        let speed = limited.iter().map(|v|v*v).sum::<f64>().sqrt();
+        assert!(speed<=0.750001 && limited[1]>0.1,"{limited:?}");
     }
 
     #[test]
