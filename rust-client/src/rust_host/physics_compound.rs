@@ -139,16 +139,17 @@ impl BodyHit {
             rider.lin_vel = add3(rider.lin_vel, scale3(response, -speed / effective));
             object.lin_vel = add3(object.lin_vel, scale3(push, -speed / effective));
             if remaining > 0. {
-                if split || object.walk_target || object.can_touch {
-                    // Newly acquired spin must not rotate the incoming path.
-                    // Close its straight segment before recording the arc.
-                    let start = substep - remaining;
-                    let endpoint = object.pos;
-                    object.pos = sub3(endpoint, scale3(object.lin_vel, remaining));
-                    if !split { spin::waypoint(object, start); }
-                    spin::record(object, start, remaining, false);
-                    object.pos = endpoint;
+                let start = substep - remaining;
+                let endpoint = object.pos;
+                object.pos = sub3(endpoint, scale3(object.lin_vel, remaining));
+                if !split {
+                    // Later walkers need both the straight approach and
+                    // the new arc, even with CanTouch disabled.
+                    object.walk_target = true;
+                    spin::waypoint(object, start);
                 }
+                spin::record(object, start, remaining, false);
+                object.pos = endpoint;
                 integrate_rotation(object, remaining);
                 object.step_extents = world_extents(&object.rot, object.collision_half());
             }

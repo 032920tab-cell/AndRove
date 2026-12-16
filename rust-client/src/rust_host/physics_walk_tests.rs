@@ -2248,6 +2248,46 @@ fn moving_thin_rail_hits_between_torso_samples_at_the_actual_contact_height() {
 }
 
 #[test]
+fn walker_induced_spin_hits_second_character_on_outgoing_arc() {
+    for touch in [false, true] {
+        run_after(&format!(r#"
+            workspace.Gravity=0
+            local panel=block(-4,3.1,2,.2,1,6)
+            panel.CanTouch={touch}
+            panel.Anchored=false
+            panel.AssemblyLinearVelocity=v(240,0,0)
+            local second=rig:Clone()
+            second.Parent=workspace
+            local other=second.HumanoidRootPart
+            other.CFrame=CFrame.new(.95,3.2,4.4)
+            second.Humanoid:Move(Vector3.zero,false)
+            h:Move(Vector3.zero,false)
+            panel:BindToCollisionSummaries(function(rows)
+                for _,hit in rows do
+                    if hit.Part1==root then first=first or hit end
+                    if hit.Part1==other then nextHit=nextHit or hit end
+                end
+            end)
+            steps(1)
+            pushed=other.AssemblyLinearVelocity.X
+            local impulse=root.AssemblyLinearVelocity.X*root.AssemblyMass
+            turn=2*impulse/(panel.AssemblyMass*(36+.04)/12)
+            travel=240-impulse/panel.AssemblyMass
+        "#),r#"
+            assert(first and nextHit,"missing second character impact")
+            assert(nextHit.Time>first.Time and nextHit.Time<1/60,tostring(nextHit.Time))
+            assert(nextHit.Normal.Z>.01,tostring(nextHit.Normal))
+            local dt=nextHit.Time-first.Time
+            local angle=turn*dt
+            assert(math.abs(nextHit.Normal.Z-math.sin(angle))<.001,tostring(nextHit.Normal.Z).." expected "..math.sin(angle))
+            local gap=(1.8-travel*dt)*math.cos(angle)-2.4*math.sin(angle)
+            assert(math.abs(gap-.85)<.001,tostring(gap))
+            assert(pushed>0,tostring(pushed))
+        "#);
+    }
+}
+
+#[test]
 fn walker_induced_spin_does_not_rotate_the_incoming_sensor_path() {
     run_after(r#"
         workspace.Gravity=0
