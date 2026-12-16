@@ -615,6 +615,7 @@ impl Motion {
         // Sweep even a short rise: penetration at the final pose cannot
         // recover the time of impact or a roof grazed at the jump apex.
         let rise = p[1] - self.position[1];
+        let mut turnaround = None;
         if !grounded && (rise > 0. || airborne_vy.is_some_and(|vy| vy > 0.)) {
             let start = center(self.position);
             let impact = if let Some(initial) = airborne_vy.filter(|&vy| vy > 0. && vy != v[1]) {
@@ -654,6 +655,9 @@ impl Motion {
                 None
             };
             if let Some((fraction, position, end)) = descent {
+                if let Some(initial) = airborne_vy {
+                    turnaround = Some((fraction, position, initial + (end_vy - initial) * fraction, end));
+                }
                 let remaining = dt * (1. - fraction);
                 if airborne_vy.is_some() && end < 0. && remaining > 0. {
                     v[1] = 0.;
@@ -695,19 +699,19 @@ impl Motion {
         // A fast body can cross the center of a thin wall in one step.
         // Ordinary strides stay on the inexpensive penetration path.
         let stride_sq = (p[0] - self.position[0]).powi(2) + (p[2] - self.position[2]).powi(2);
-        let ballistic = airborne_vy.filter(|_| !grounded && v[1] == end_vy);
-        let correct_side = |id, mut hit: Option<BodyContact>, initial: Option<f64>, duration: f64| {
-            if let (Some(vy), Some(c)) = (initial, &mut hit) {
+        let ballistic = airborne_vy.filter(|_| !grounded && v[1] == end_vy).map(|vy| (vy, end_vy));
+        let correct_side = |id, mut hit: Option<BodyContact>, speeds: Option<(f64, f64)>, duration: f64| {
+            if let (Some((vy, last)), Some(c)) = (speeds, &mut hit) {
                 // The side sweep follows the chord. Restore the height
                 // and incoming speed on the free-flight arc at impact.
                 let t = c.fraction;
-                let lift = 0.5 * (vy - end_vy) * dt * duration * duration * t * (1. - t);
+                let lift = 0.5 * (vy - last) * dt * duration * t * (1. - t);
                 c.position[1] += lift;
                 if c.normal[1] == 0. {
                     let shape = world.collider(id);
                     c.point[1] = (c.point[1] + lift).clamp(shape.minimum[1], shape.maximum[1]);
                 }
-                c.velocity[1] = vy + (end_vy - vy) * duration * t;
+                c.velocity[1] = vy + (last - vy) * t;
             }
             hit
         };
@@ -735,15 +739,25 @@ impl Motion {
                         }
                     });
                 };
-                // A belt only contributes after touchdown. Casting one
-                // chord across the tick can report a hit before landing.
-                if let Some(floor) = landing.as_ref().filter(|c| c.fraction > 0. && c.fraction < 1.) {
-                    if incoming_y <= 0. {
-                        segment(self.position, floor.position, floor.velocity, 0., floor.fraction, Some(incoming_y));
+                // Split at the roof or apex, then at touchdown. A ceiling
+                // cancels upward speed and a belt only acts after landing.
+                let floor = landing.as_ref().filter(|c| c.fraction > 0.);
+                if let Some((at, peak, up, down)) = turnaround {
+                    let (end, until, last) = floor.map_or((p, 1., down), |c| (c.position, c.fraction, c.velocity[1]));
+                    let flight = floor.map_or(incoming, |c| c.velocity);
+                    if at > 0. {
+                        segment(self.position, peak, flight, 0., at, Some((incoming_y, up)));
                     }
-                    segment(floor.position, p, incoming, floor.fraction, 1. - floor.fraction, None);
+                    if until > at {
+                        segment(peak, end, flight, at, until - at, Some((0., last)));
+                    }
+                } else if let Some(c) = floor {
+                    segment(self.position, c.position, c.velocity, 0., c.fraction, Some((incoming_y, c.velocity[1])));
                 } else {
                     segment(self.position, p, incoming, 0., 1., ballistic);
+                }
+                if let Some(c) = floor.filter(|c| c.fraction < 1.) {
+                    segment(c.position, p, incoming, c.fraction, 1. - c.fraction, None);
                 }
             }
             if let Some(rows) = &mut impacts {

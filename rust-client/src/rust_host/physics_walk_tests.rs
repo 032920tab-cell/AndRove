@@ -2004,6 +2004,61 @@ fn ceiling_hit_integrates_remaining_fall_and_can_land_in_the_same_step() {
 }
 
 #[test]
+fn wall_during_ceiling_return_does_not_inherit_the_landing_belt() {
+    run_after(r#"
+        workspace.Gravity=1800
+        block(0,19.5,0,8,1,8)
+        block(0,25.375,0,8,.5,8)
+        local roof=.25/(120+math.sqrt(120^2-450))
+        local landing=roof+math.sqrt(.125/1800)
+        local belt=block(16*landing,20,0,.09,.125,.2)
+        belt.AssemblyLinearVelocity=v(10,0,0)
+        local wall=block(1,23,0,.25,8,8)
+        root.CFrame=CFrame.new(0,23,0)
+        root:BindToCollisionSummaries(function(rows)
+            for _,p in rows do if p.Part1==wall then hit=hit or p end end
+        end)
+        walk()
+        h.UseJumpPower=true
+        h.JumpPower=120
+        h.Jump=true
+        steps(1)
+    "#,r#"
+        local t=.125/16
+        local roof=.25/(120+math.sqrt(120^2-450))
+        assert(hit and math.abs(hit.Time-t)<1e-6,tostring(hit and hit.Time))
+        assert((hit.RelativeVelocity-Vector3.new(-16,1800*(t-roof),0)).Magnitude<.001,tostring(hit.RelativeVelocity))
+    "#);
+}
+
+#[test]
+fn wall_contacts_follow_both_sides_of_a_ceiling_strike() {
+    for gap in [0.0625, 0.1875] {
+        run_after(&format!(r#"
+            workspace.Gravity=180
+            block(0,6.25,0,8,.5,8)
+            local wall=block(.875+{gap},4,0,.25,8,8)
+            root:BindToCollisionSummaries(function(rows)
+                for _,p in rows do if p.Part1==wall then hit=hit or p end end
+            end)
+            walk()
+            h.UseJumpPower=true
+            h.JumpPower=180
+            h.Jump=true
+            steps(1)
+        "#), &format!(r#"
+            local t={gap}/16
+            local roof=2/(180+math.sqrt(180^2-360))
+            local vy=t<roof and 180-180*t or -180*(t-roof)
+            local y=t<roof and 3.5+180*t-90*t*t or 4.5-90*(t-roof)^2
+            assert(hit and math.abs(hit.Time-t)<1e-6,tostring(hit and hit.Time))
+            assert(math.abs(hit.RelativeVelocity.Y+vy)<.001,tostring(hit.RelativeVelocity))
+            assert(math.abs(hit.Point.Y-y)<.0001,tostring(hit.Point))
+        "#));
+    }
+}
+
+#[test]
 fn wall_before_landing_reports_the_fall_without_belt_velocity() {
     run_after(r#"
         workspace.Gravity=180
