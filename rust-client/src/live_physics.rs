@@ -3593,6 +3593,7 @@ fn seat_pose(
         if view.class_name(weld) != Some("Weld")
             || !received::name_is(view, weld, "SeatWeld")
             || released == Some(weld.as_str())
+            || view.get_property(weld, "Enabled").and_then(|v| v.as_bool()) == Some(false)
         {
             continue;
         }
@@ -5680,6 +5681,28 @@ mod tests {
             .expect("owned now");
         assert!((frame.position[0] - 5.0).abs() < 1e-6 && (frame.position[2] - 6.0).abs() < 1e-6, "{:?}", frame.position);
         assert_eq!(prediction.report()["accepted_pivots"], 1);
+    }
+
+    #[test]
+    fn disabled_seat_weld_releases_the_root_and_can_reattach() {
+        let mut world = head_primary_world(7, true);
+        let mut p = LocalPrediction::default();
+        p.note_weld("1:31");
+        let parents = test_parents();
+        p.advance(&world.view(), &parents, "1:2", 42, 7, true, &[], 1.).unwrap();
+        assert_eq!(p.seated_on.as_deref(), Some("1:30"));
+        for (sequence, enabled) in [(6, false), (7, true)] {
+            world.apply_delta(&serde_json::json!({"version":1,"delta":true,"sequence":sequence,"actions":[
+                {"kind":"set","sequence":sequence,"id":"1:31","fields":{"Enabled":enabled}}
+            ]})).unwrap();
+            let frame = p.advance(&world.view(), &parents, "1:2", 42, 7, true, &[],
+                1. + (sequence - 5) as f64 * 0.05).unwrap().unwrap();
+            assert_eq!(p.seated_on.is_some(), enabled);
+            assert_eq!(frame.humanoid_state == humanoid_motion::SEATED, enabled);
+            if enabled {
+                assert_eq!(frame.position, [10., 3., 10.]);
+            }
+        }
     }
 
     #[test]
