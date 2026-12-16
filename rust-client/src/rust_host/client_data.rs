@@ -579,6 +579,16 @@ pub(super) fn lookup(
     host.0.lookup(Query { topic, key, subkey })
 }
 
+// Missing topics and missing keys in partial maps allow provider fallback.
+// A present non-map is a mask, not a missing key. A null patch removes the
+// topic before reads reach this point, restoring fallback.
+fn snapshot_entry<'a>(api: &'a Value, topic: &str, key: &str) -> Option<&'a Value> {
+    match api.get(topic)? {
+        Value::Object(rows) => rows.get(key),
+        _ => Some(&Value::Null),
+    }
+}
+
 // Public display records only. Host keys are decimal IDs and ASCII-lowercase
 // usernames. Never deserialize an arbitrary host table into the script.
 pub(super) fn keyed_record(
@@ -587,10 +597,7 @@ pub(super) fn keyed_record(
     topic: &str,
     key: &str,
 ) -> Option<Value> {
-    let supplied = ctx.borrow().snapshot["client_api"]
-        .get(topic)
-        .and_then(|rows| rows.get(key))
-        .cloned();
+    let supplied = snapshot_entry(&ctx.borrow().snapshot["client_api"], topic, key).cloned();
     supplied.or_else(|| lookup(lua, topic, Some(key), None))
 }
 
@@ -782,7 +789,7 @@ fn visit_list_inner(
     let world = ctx.borrow();
     let api = &world.snapshot["client_api"];
     let mut host;
-    let mut page = if let Some(row) = api[topic].get(&key) {
+    let mut page = if let Some(row) = snapshot_entry(api, topic, &key) {
         row
     } else {
         let Some(first) = lookup(lua, topic, Some(&key), None) else {

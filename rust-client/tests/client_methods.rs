@@ -523,6 +523,42 @@ fn policy_uses_only_typed_host_fields_for_the_live_local_player() {
 }
 
 #[test]
+fn masked_topics_suppress_stale_provider_records_until_removed() {
+    let provider = json!({
+        "playerPolicy":{"4":policy_record()},
+        "commerceEligibility":{"4":true},
+        "groupInfo":{"9":{"id":9,"name":"Provider"}},
+        "groupRoles":{"4":{"data":[{"group":{"id":9}}]}}
+    });
+    for mask in [json!(null),json!([]),json!(false)] {
+        let mut initial=snapshot();
+        for topic in provider.as_object().unwrap().keys() {
+            initial["client_api"][topic] = mask.clone();
+        }
+        let mut vm=Runtime::new(initial,32).unwrap();
+        vm.set_client_data_provider(Some(Box::new(LocalCatalog(provider.clone())))).unwrap();
+        run_to_completion(&mut vm, r#"
+            local p=game.Players.LocalPlayer
+            local policy=game:GetService("PolicyService")
+            local groups=game:GetService("GroupService")
+            assert(not pcall(policy.GetPolicyInfoForPlayerAsync,policy,p))
+            assert(not game:GetService("CommerceService"):UserEligibleForRealWorldCommerceAsync())
+            assert(not pcall(groups.GetGroupInfoAsync,groups,9))
+            assert(not pcall(groups.GetGroupsAsync,groups,4))
+        "#);
+        vm.patch_client_data(json!({
+            "playerPolicy":null,"commerceEligibility":null,"groupInfo":null,"groupRoles":null
+        })).unwrap();
+        run_to_completion(&mut vm,r#"
+            local p=game.Players.LocalPlayer
+            assert(game:GetService("PolicyService"):GetPolicyInfoForPlayerAsync(p).AreAdsAllowed)
+            assert(game:GetService("CommerceService"):UserEligibleForRealWorldCommerceAsync())
+            assert(game:GetService("GroupService"):GetGroupsAsync(4)[1].Name=="Provider")
+        "#);
+    }
+}
+
+#[test]
 fn policy_rejects_missing_malformed_or_foreign_records() {
     let mut malformed = policy_record();
     malformed["AreAdsAllowed"] = json!("yes");
