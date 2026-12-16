@@ -696,10 +696,27 @@ fn solve(
     let mut water_lift=if water.is_empty() {Vec::new()} else {vec![0.;members.len()]};
     let air: Vec<_> = members.iter_mut().enumerate().filter_map(|(index,m)|
         m.solved.loads.air.take().map(|(field,start)|(index,field,start,m.solved.loads.acceleration[1],coupled(index)))).collect();
-    let mut stacked = if air.is_empty() { Vec::new() } else { vec![false;members.len()] };
+    let mut stacked = if (air.is_empty() && water.is_empty()) || pairs.is_empty() {
+        Vec::new()
+    } else { vec![false;members.len()] };
     let duration = dt;
     while dt > 1e-12 {
         let h = dt.min(1. / 240.);
+        // A resting stack shares vertical motion through contact pressure.
+        // Detect it before either fluid predicts independent body motion.
+        if !stacked.is_empty() {
+            stacked.fill(false);
+            for &(i,j,_) in &pairs {
+                let (a,b) = (&members[i],&members[j]);
+                let (p,q) = (&a.solved.frame,&b.solved.frame);
+                if (p.linear[1]-q.linear[1]).abs()>1e-9 ||
+                    [p,q].iter().any(|f| f.angular[0].hypot(f.angular[2])>1e-9) {continue;}
+                if pressure_normal(&pose(a),&pose(b)).is_some_and(|n| n[1].abs()>1.-1e-9) {
+                    stacked[i] = true;
+                    stacked[j] = true;
+                }
+            }
+        }
         // Clear the previous slice's continuous forces before composing
         // water and air again. Neither should overwrite the other's lift.
         for &(index,_,_,baseline,_) in &air {
@@ -709,7 +726,8 @@ fn solve(
             let m=&mut members[*index];
             m.solved.loads.acceleration[1]=*baseline;
             let before=m.solved.frame.linear[1];
-            m.solved.loads.water_step(grid,&mut m.solved.frame,m.size,m.gravity,h,*jointed);
+            let shared=*jointed || (!stacked.is_empty() && stacked[*index]);
+            m.solved.loads.water_step(grid,&mut m.solved.frame,m.size,m.gravity,h,shared);
             *lift=m.solved.frame.linear[1]-before;
             water_lift[*index]=*lift;
             m.solved.frame.linear[1]=before;
@@ -726,20 +744,6 @@ fn solve(
                 frame.angular[i] += h * (0..3).map(|j|frame.rotation[3*i+j]*angular[j]).sum::<f64>();
             }
         }
-        // Broad-phase peers may be far apart. Keep the usual free-flight
-        // wind impulse unless two resting boxes actually share a face.
-        if !air.is_empty() {
-            stacked.fill(false);
-            for &(i,j,_) in &pairs {
-                let (a,b) = (&members[i],&members[j]);
-                if (a.solved.frame.linear[1]-b.solved.frame.linear[1]).abs()>1e-9 { continue; }
-                let (a,b) = (pose(a),pose(b));
-                if pressure_normal(&a,&b).is_some_and(|n| n[1].abs()>1.-1e-9) {
-                    stacked[i] = true;
-                    stacked[j] = true;
-                }
-            }
-        }
         for &(index,field,start,_,coupled) in &air {
             let m = &mut members[index];
             let shape = m.solved.loads.primitive.unwrap_or(1) as u8;
@@ -748,7 +752,7 @@ fn solve(
                 m.solved.loads.joint_inertia(m.inverse),h,start+(duration-dt));
             // Apply pressure continuously through co-moving faces, even
             // when it exceeds gravity. Joint drives still need the impulse.
-            if stacked[index] && !coupled {
+            if !stacked.is_empty() && stacked[index] && !coupled {
                 m.solved.loads.acceleration[1] += (m.solved.frame.linear[1]-vertical)/h;
                 m.solved.frame.linear[1] = vertical;
             }

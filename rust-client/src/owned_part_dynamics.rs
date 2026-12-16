@@ -73,7 +73,7 @@ fn mean_rotated(v:[f64;3], spin:[f64;3], time:f64, h:f64) -> [f64;3] {
 
 impl Loads {
     pub(crate) fn water_step(&self, grid:&crate::save_game::terrain::Liquid,
-        p:&mut PartFrame,size:[f64;3],gravity:f64,h:f64,jointed:bool) -> bool {
+        p:&mut PartFrame,size:[f64;3],gravity:f64,h:f64,shared_vertical:bool) -> bool {
         use crate::rust_host::geometry::{part_mass_properties,terrain_voxels::water};
         let shape=self.primitive.unwrap_or(1);
         let wet=water::received(grid,shape as u8,p.position,&p.rotation,size);
@@ -84,16 +84,15 @@ impl Loads {
         // Gravity is integrated later by the motion solver. Evaluate the
         // implicit water drag after gravity, then remove that advance.
         let mut velocity=p.linear;
-        // For a jointed body the free buoyancy advance is not actual
-        // motion: another member can exactly balance it. Dampen only
-        // existing velocity until the joint has shared the impulse.
+        // A joint or resting contact can balance buoyancy. Dampen only
+        // existing velocity until the solver shares the impulse.
         let advance=gravity*h*(ratio-1.);
-        if !jointed {velocity[1]+=advance;}
+        if !shared_vertical {velocity[1]+=advance;}
         let drag=h*ratio*(10.+0.3*dot(velocity,velocity).sqrt().min(60.));
         let stiffness=gravity*h*h*volume*wet.gradient/self.mass;
         p.linear=velocity.map(|v|v/(1.+drag));
         p.linear[1]=velocity[1]/(1.+drag+stiffness)+gravity*h;
-        if jointed {p.linear[1]+=advance;}
+        if shared_vertical {p.linear[1]+=advance;}
         let rotate=|v:[f64;3]| -> [f64;3] {
             std::array::from_fn(|i|(0..3).map(|j|p.rotation[3*i+j]*v[j]).sum())
         };
