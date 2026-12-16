@@ -1518,12 +1518,14 @@ impl CollisionWorld {
         let mut best = None;
         for &i in scratch.iter() {
             let shape = &self.colliders[i as usize];
-            if radius == 0. && matches!(shape.kind, ShapeKind::Block | ShapeKind::Wedge | ShapeKind::CornerWedge) {
+            if radius == 0. && shape.kind != ShapeKind::Ball {
                 // A foot is a point, not a rounded probe. Intersect the
                 // parabola with each walkable face so a simultaneous side
                 // and floor crossing cannot replace the floor normal.
                 let (planes, count) = shape.planes();
-                let planes = &planes[..count];
+                // Only the two local X planes are real cylinder faces.
+                let cylinder = shape.kind == ShapeKind::Cylinder;
+                let planes = &planes[..if cylinder { 2 } else { count }];
                 let origin = shape.to_local(start);
                 for (index, &(local, distance)) in planes.iter().enumerate() {
                     // The bounding box also has planes that touch the
@@ -1547,11 +1549,18 @@ impl CollisionWorld {
                     if t < 0. || t > limit { continue; }
                     let position = at(t);
                     let point = shape.to_local(position);
-                    if planes.iter().any(|&(n, d)| dot(n, point) > d + 1e-10) { continue; }
+                    if cylinder {
+                        let r = shape.half[1].min(shape.half[2]);
+                        if point[1].hypot(point[2]) > r + 1e-10 { continue; }
+                    } else if planes.iter().any(|&(n, d)| dot(n, point) > d + 1e-10) {
+                        continue;
+                    }
                     limit = t;
                     best = Some((t, RayHit { position, normal, collider: i, distance: length(sub(position, start)) }));
                 }
-                continue;
+                // A tilted cylinder can also have a walkable curved side.
+                // Keep the cap as the upper time bound for that search.
+                if !cylinder || shape.upright_cylinder() { continue; }
             }
             if linear[0] == 0. && linear[2] == 0. && radius > 0. {
                 // Gravity changes the timing but not the path of a
@@ -2208,6 +2217,55 @@ mod tests {
             let (t, hit) = fall(0.4).unwrap();
             assert!((t - 0.5).abs() < 1e-12);
             assert!(length(sub(hit.normal, normalize(expected))) < 1e-10);
+        }
+    }
+
+    #[test]
+    fn tilted_cylinder_landings_respect_cap_and_side_slopes() {
+        let rotation = [0.6, -0.8, 0., 0.8, 0.6, 0., 0., 0., 1.];
+        let part = Collider::new(ShapeKind::Cylinder, [0.; 3], rotation, [2., 2., 4.], false).unwrap();
+        let world = CollisionWorld::new(vec![part]);
+        // Cap normal is [0.6, 0.8, 0]; the highest side normal has y=0.6.
+        // The cap plane and curved side meet at t=0.5 on the rightmost rim.
+        let rim = |slope| world.falling_foot([3.9, 1.7, 0.], [-5., -2., 0.], -2., slope, &mut vec![]);
+        let (t, hit) = rim(0.75).unwrap();
+        assert!((t - 0.5).abs() < 1e-12);
+        assert!(length(sub(hit.normal, [0.6, 0.8, 0.])) < 1e-10);
+        assert!(rim(0.85).is_none());
+        let side = |slope| world.falling_foot([-0.8, 2.1, 0.], [0., -2., 0.], -2., slope, &mut vec![]);
+        let (t, hit) = side(0.5).unwrap();
+        assert!((t - 0.5).abs() < 1e-12);
+        assert!(length(sub(hit.normal, [-0.8, 0.6, 0.])) < 1e-10);
+        assert!(side(0.7).is_none());
+    }
+
+    #[test]
+    fn landing_on_a_cylinder_rim_uses_the_walkable_cap() {
+        for sign in [-1., 1.] {
+            let rotation = [0., -sign, 0., sign, 0., 0., 0., 0., 1.];
+            let part = Collider::new(ShapeKind::Cylinder, [0.; 3], rotation, [2., 2., 4.], false).unwrap();
+            let world = CollisionWorld::new(vec![part]);
+            let fall = |x| world.falling_foot([x, 3., 0.], [-4., -3., 0.], -2., 0.8, &mut vec![]);
+            assert!(fall(3.00000001).is_none());
+            for x in [3., 2.99999999] {
+                let (t, hit) = fall(x).unwrap();
+                assert!((t - 0.5).abs() < 1e-12 && hit.normal == [0., 1., 0.]);
+            }
+        }
+    }
+
+    #[test]
+    fn missing_a_disk_rim_leaves_the_lower_floor_in_range() {
+        let rotation = [0., -1., 0., 1., 0., 0., 0., 0., 1.];
+        let disk = Collider::new(ShapeKind::Cylinder, [0.; 3], rotation, [2., 2., 4.], false).unwrap();
+        let floor = Collider::new(ShapeKind::Block, [0., -2., 0.], I, [10., 2., 10.], false).unwrap();
+        for parts in [[disk, floor], [floor, disk]] {
+            let world = CollisionWorld::new(parts.to_vec());
+            for (x, expected) in [(3., 1.), (3.00000001, -1.)] {
+                let (_, hit) = world.falling_foot([x, 3., 0.], [-4., -3., 0.], -2., 0.8, &mut vec![]).unwrap();
+                assert!((hit.position[1] - expected).abs() < 1e-10);
+                assert_eq!(world.collider(hit.collider).maximum[1], expected);
+            }
         }
     }
 
