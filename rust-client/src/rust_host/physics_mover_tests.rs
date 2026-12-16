@@ -5220,6 +5220,54 @@ fn opposing_legacy_velocity_drives_cancel_in_either_order() {
 }
 
 #[test]
+fn reaction_motor_balances_stiff_damping_on_both_moving_bodies() {
+    run(r#"
+        local q,b=body(10)
+        local function damp(part,rate)
+            local s=Instance.new("BodyPosition",part)
+            s.P,s.D=0,rate
+            s.MaxForce=v(2e6,0,0)
+            return s
+        end
+        local first,second=damp(p,999520),damp(q,499520)
+        local motor=linear()
+        motor.Attachment1=b
+        motor.ReactionForceEnabled=true
+        motor.RelativeTo=Enum.ActuatorRelativeTo.Attachment1
+        motor.VectorVelocity=v(3,0,0)
+        for _,limited in {false,true} do
+            motor.ForceLimitsEnabled=limited
+            motor.MaxForce=500000
+            p.AssemblyLinearVelocity,q.AssemblyLinearVelocity=Vector3.zero,Vector3.zero
+            step()
+            local scale=if limited then .5 else 1
+            near(p.AssemblyLinearVelocity,v(scale,0,0),"driver speed")
+            near(q.AssemblyLinearVelocity,v(-2*scale,0,0),"reaction speed")
+            near(motor:GetDebugAppliedForce(0),v(1e6*scale,0,0),"motor load")
+            near(motor:GetDebugAppliedForce(1),v(-1e6*scale,0,0),"reaction load")
+            near((first:GetLastForce()+second:GetLastForce())/60,
+                (p.AssemblyLinearVelocity+q.AssemblyLinearVelocity)*8,"external impulse")
+        end
+        motor.Attachment0,motor.Attachment1=b,a
+        motor.VectorVelocity=v(-3,0,0)
+        motor.ForceLimitsEnabled=false
+        p.AssemblyLinearVelocity,q.AssemblyLinearVelocity=Vector3.zero,Vector3.zero
+        step()
+        near(p.AssemblyLinearVelocity,v(1,0,0),"reverse receiver")
+        near(q.AssemblyLinearVelocity,v(-2,0,0),"reverse driver")
+        near(motor:GetDebugAppliedForce(0),v(-1e6,0,0),"reverse load")
+        -- Only the receiver has a servo. Its row must not be treated
+        -- as a second control belonging to the driver.
+        second:Destroy()
+        p.AssemblyLinearVelocity,q.AssemblyLinearVelocity=Vector3.zero,Vector3.zero
+        step()
+        local speed=3*480/(1e6+480)
+        near(p.AssemblyLinearVelocity,v(speed,0,0),"single damper")
+        near(q.AssemblyLinearVelocity,v(speed-3,0,0),"undamped driver")
+    "#);
+}
+
+#[test]
 fn rotated_axis_caps_preserve_speed_along_the_unlimited_tangent() {
     run(r#"
         for _,axis in {Vector3.xAxis,Vector3.yAxis} do

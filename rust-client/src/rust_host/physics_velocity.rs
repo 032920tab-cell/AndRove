@@ -634,9 +634,16 @@ impl Coupled {
                 degree[i].count[1] == 0 && degree[i].servos + 1 == n
                     && matches!(&bodies[i].movers[k], MoverSpec::LinearVelocity(_))
             };
-            if isolated && !mixed && reference.is_none() {
+            // A reaction pair can also be solved in isolation if the
+            // only other linear loads on either end are position servos.
+            let paired = !angular && reaction.is_some_and(|j| {
+                matches!(bodies[i].movers[k], MoverSpec::LinearVelocity(_))
+                    && [i,j].into_iter().all(|b| degree[b].count[1] == 0
+                        && degree[b].servos + 1 == count(b))
+            });
+            if paired || (isolated && !mixed && reference.is_none()) {
                 let start = group.rows.partition_point(|row| row.body < i);
-                group.isolated.push(start..start + n);
+                group.isolated.push(start..start + count(i));
             }
             let block_size = if angular {
                 n
@@ -881,40 +888,43 @@ impl Coupled {
         solve(hi, error)
     }
 
-    // Solve the free directions of a line or plane drive. The force
-    // required to impose a full velocity must vanish on those directions.
-    // Within each servo's limits the derivative is mass + h * damping;
-    // saturated axes contribute a constant impulse instead.
+    // Linearize the servo impulses at a proposed speed. Saturated axes
+    // contribute a constant impulse but no additional effective mass.
+    fn servo_response(body: &SimulatedAssembly, rows: &[Row], speed: [f64;3], h: f64)
+        -> ([f64;3], [f64;3])
+    {
+        let mut mass = [body.mass; 3];
+        let mut rhs = scale3(body.lin_vel, body.mass);
+        for row in rows {
+            if let MoverSpec::BodyPosition(s) = &body.movers[row.mover] {
+                let impulse = s.at_speed(body, speed, h);
+                let damping = h * (s.d + s.p * h);
+                for i in 0..3 {
+                    let slope = if impulse[i].abs() < s.limits[i] * h { damping } else { 0. };
+                    mass[i] += slope;
+                    rhs[i] += impulse[i] + slope * speed[i];
+                }
+            }
+        }
+        (std::array::from_fn(|i| rhs[i] / mass[i]), mass.map(|m| 1. / m))
+    }
+
     fn balanced_speed(
         body: &SimulatedAssembly,
         rows: &[Row],
+        other: Option<(&SimulatedAssembly, &[Row])>,
         drive: &Drive,
         basis: &[f64; 9],
         h: f64,
-    ) -> [f64; 3] {
+    ) -> ([f64; 3], [f64; 3]) {
         let local = transpose_mat(basis);
-        let reference = drive.frame.support_velocity();
+        let mut reference = other.map_or_else(|| drive.frame.support_velocity(), |(b,_)| b.lin_vel);
         let mut speed = body.lin_vel;
         for _ in 0..8 {
-            let mut mass = [body.mass; 3];
-            let mut rhs = scale3(body.lin_vel, body.mass);
-            for row in rows {
-                if let MoverSpec::BodyPosition(s) = &body.movers[row.mover] {
-                    let impulse = s.at_speed(body, speed, h);
-                    let damping = h * (s.d + s.p * h);
-                    for i in 0..3 {
-                        let slope = if impulse[i].abs() < s.limits[i] * h {
-                            damping
-                        } else {
-                            0.
-                        };
-                        mass[i] += slope;
-                        rhs[i] += impulse[i] + slope * speed[i];
-                    }
-                }
-            }
-            let free = std::array::from_fn(|i| rhs[i] / mass[i]);
-            let current = mul_mat_vec(&local, sub3(free, reference));
+            let (free, inv) = Self::servo_response(body, rows, speed, h);
+            let (base, inv2) = other.map_or((reference, [0.;3]), |(b,r)|
+                Self::servo_response(b, r, reference, h));
+            let current = mul_mat_vec(&local, sub3(free, base));
             let mut error = sub3(drive.target, current);
             let mut response = [[0.; 3]; 3];
             for i in 0..3 {
@@ -925,7 +935,7 @@ impl Coupled {
                 }
                 for j in 0..drive.dimensions {
                     for k in 0..3 {
-                        response[i][j] += basis[3 * k + i] * basis[3 * k + j] / mass[k];
+                        response[i][j] += basis[3 * k + i] * basis[3 * k + j] * (inv[k] + inv2[k]);
                     }
                 }
             }
@@ -933,14 +943,17 @@ impl Coupled {
                 break;
             };
             let world = mul_mat_vec(basis, load);
-            let next = std::array::from_fn(|i| free[i] + world[i] / mass[i]);
+            let next = std::array::from_fn(|i| free[i] + world[i] * inv[i]);
+            let next_ref = std::array::from_fn(|i| base[i] - world[i] * inv2[i]);
+            let change_ref = sub3(next_ref, reference);
+            reference = next_ref;
             let change = sub3(next, speed);
             speed = next;
-            if dot3(change, change) < 1e-22 {
+            if dot3(change, change) + dot3(change_ref, change_ref) < 1e-22 {
                 break;
             }
         }
-        speed
+        (speed, reference)
     }
 
     // Start stiff position servos at the commanded speed. Starting from
@@ -948,8 +961,9 @@ impl Coupled {
     // large opposing loads even when the net acceleration is tiny.
     fn seed_linear(&mut self, bodies: &mut [SimulatedAssembly], h: f64) {
         for range in &self.isolated {
-            let rows = &mut self.rows[range.clone()];
-            let body = &mut bodies[rows[0].body];
+            let rows = &self.rows[range.clone()];
+            let i = rows[0].body;
+            let body = &bodies[i];
             let Some((index, drive)) =
                 rows.iter()
                     .enumerate()
@@ -961,14 +975,22 @@ impl Coupled {
                 continue;
             };
             let basis = rows[index].basis;
-            let target = if drive.dimensions < 3 || !matches!(drive.limit, Limit::Magnitude(f) if f.is_infinite()) {
-                Self::balanced_speed(body, rows, drive, &basis, h)
+            let pair = rows[index].reaction.map(|j| {
+                let start = self.rows.partition_point(|r| r.body < j);
+                let end = self.rows.partition_point(|r| r.body <= j);
+                (j, start..end)
+            });
+            let (target, other_target) = if pair.is_some() || drive.dimensions < 3
+                || !matches!(drive.limit, Limit::Magnitude(f) if f.is_infinite()) {
+                let other = pair.as_ref().map(|(j,r)| (&bodies[*j], &self.rows[r.clone()]));
+                Self::balanced_speed(body, rows, other, drive, &basis, h)
             } else {
-                add3(
+                (add3(
                     mul_mat_vec(&basis, drive.target),
                     drive.frame.support_velocity(),
-                )
+                ), [0.; 3])
             };
+            let rows = &mut self.rows[range.clone()];
             let mut required = scale3(sub3(target, body.lin_vel), body.mass);
             for row in rows.iter_mut() {
                 if let MoverSpec::BodyPosition(s) = &body.movers[row.mover] {
@@ -989,8 +1011,19 @@ impl Coupled {
             );
             // Retain the balanced load on unconstrained axes. Only the
             // missing impulse changes the velocity from its target.
-            body.lin_vel = add3(target, scale3(sub3(limited, required), 1. / body.mass));
+            bodies[i].lin_vel = add3(target, scale3(sub3(limited, required), 1. / body.mass));
             rows[index].impulse = limited;
+            if let Some((j, range)) = pair {
+                let other = &mut bodies[j];
+                let mut net = scale3(limited, -1.);
+                for row in &mut self.rows[range] {
+                    if let MoverSpec::BodyPosition(s) = &other.movers[row.mover] {
+                        row.impulse = s.at_speed(other, other_target, h);
+                        net = add3(net, row.impulse);
+                    }
+                }
+                other.lin_vel = add3(other.lin_vel, scale3(net, 1. / other.mass));
+            }
         }
     }
 
