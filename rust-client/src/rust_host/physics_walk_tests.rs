@@ -2248,6 +2248,39 @@ fn moving_thin_rail_hits_between_torso_samples_at_the_actual_contact_height() {
 }
 
 #[test]
+fn opposite_panels_hit_a_single_walker_on_successive_flights() {
+    run_after(r#"
+        workspace.Gravity=0
+        root.CFrame=CFrame.new(0,53,0)
+        local early=block(-2,53.5,0,.2,1,4)
+        local late=block(4,53,0,.2,1,4)
+        early.Anchored=false
+        late.Anchored=false
+        local skip=Instance.new("NoCollisionConstraint",early)
+        skip.Part0,skip.Part1=early,late
+        early.AssemblyLinearVelocity=v(240,0,0)
+        late.AssemblyLinearVelocity=v(-240,0,0)
+        h:Move(Vector3.zero,false)
+        carried=240*early.AssemblyMass/(early.AssemblyMass+root.AssemblyMass)
+        root:BindToCollisionSummaries(function(rows)
+            for _,hit in rows do
+                if hit.Part1==early then first=first or hit end
+                if hit.Part1==late then second=second or hit end
+            end
+        end)
+        steps(1)
+    "#,r#"
+        assert(first and second,"missing panel contact")
+        local t=1.15/240
+        local dt=2/(240+carried)
+        assert(math.abs(first.Time-t)<.00001,tostring(first.Time))
+        assert(math.abs(second.Time-t-dt)<.00001,tostring(second.Time))
+        assert(math.abs(second.Point.X-(.75+carried*dt))<.001,tostring(second.Point))
+        assert(math.abs(second.RelativeVelocity.X+240+carried)<.001,tostring(second.RelativeVelocity))
+    "#);
+}
+
+#[test]
 fn independent_walker_impacts_keep_identical_motion_across_contact_blocks() {
     run(r#"
         workspace.Gravity=0

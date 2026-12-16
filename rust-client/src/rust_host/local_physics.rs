@@ -5502,7 +5502,7 @@ fn solve_dynamic_collisions(
     // walker and reach another whose initial straight cast was a miss.
     // Recast after each hit; leave support and resting pairs to the stack pass.
     let mut resolved_walkers = Vec::new();
-    if order.iter().filter(|&&i| assemblies[i].walk.is_some()).take(2).count() == 2 {
+    if order.len() > 2 && order.iter().any(|&i| assemblies[i].walk.is_some()) {
         // Cache one candidate per walker, not every possible pair. A
         // changed flight can invalidate an old winner or create a new hit.
         let mut walkers = std::mem::take(&mut blocks.walkers);
@@ -5511,6 +5511,7 @@ fn solve_dynamic_collisions(
             let rider = &assemblies[r];
             if rider.walk.is_some() {
                 walkers.push(contact_blocks::WalkerCandidate {
+                    since: 0., origin: rider.step_start,
                     rank, path: spin::walker_bounds(rider, blocks.shapes.bounds(r, rider)),
                     dirty: true, next: None,
                 });
@@ -5522,6 +5523,8 @@ fn solve_dynamic_collisions(
                 row.dirty = false;
                 row.next = None;
                 let r = order[row.rank];
+                let saved = assemblies[r].step_start;
+                assemblies[r].step_start = row.origin;
                 let rider = &assemblies[r];
                 let path = row.path;
                 for (deck_rank, &d) in blocks.nearby_from(order, path, 0) {
@@ -5532,24 +5535,37 @@ fn solve_dynamic_collisions(
                         || blocks.shapes.landing(rider, deck, d, no_collide).is_some() {
                         continue;
                     }
-                    let Some(hit) = blocks.shapes.moving_body_hit(rider, deck, d, no_collide) else { continue };
+                    let Some(hit) = blocks.shapes.body_hit_since(rider, deck, d, no_collide, row.since) else { continue };
                     if hit.time >= elapsed && hit.time < 1.
                         && row.next.is_none_or(|(_, old)| hit.time < old.time) {
                         row.next = Some((deck_rank, hit));
                     }
                 }
+                assemblies[r].step_start = saved;
             }
-            let Some((rank, deck_rank, hit)) = walkers.iter()
-                .filter_map(|row| row.next.map(|(deck, hit)| (row.rank, deck, hit)))
+            let Some((row, deck_rank, hit)) = walkers.iter_mut()
+                .filter_map(|row| row.next.map(|(deck, hit)| (row, deck, hit)))
                 .min_by(|a, b| a.2.time.total_cmp(&b.2.time)) else { break };
+            let rank = row.rank;
             let (r, d) = (order[rank], order[deck_rank]);
             let [rider, object] = assemblies.get_disjoint_mut([r,d]).unwrap();
             elapsed = hit.time;
+            let saved = rider.step_start;
+            rider.step_start = row.origin;
+            let before = rider.pos;
             hit.resolve(rider, object, r, substep_contacts, limits.map(|(c,f)| (ctx,c,f)),
                 blocks.summaries.as_deref_mut(), blocks.substep);
+            rider.step_start = saved;
+            // Express the outgoing segment in whole-step coordinates so
+            // summaries and rotating casts keep their original time base.
+            row.origin = sub3(row.origin, scale3(sub3(rider.pos, before), elapsed / (1. - elapsed)));
+            row.since = elapsed;
             blocks.shapes.refresh(d, object);
             let changed = spin::walker_bounds(object, blocks.shapes.bounds(d, object));
-            let moved = spin::walker_bounds(rider, blocks.shapes.bounds(r, rider));
+            // Keep all visited positions in the broad phase, but never
+            // include the extrapolated origin of the outgoing segment.
+            let mut moved = spin::walker_bounds(rider, blocks.shapes.bounds(r, rider));
+            moved.include(row.path);
             blocks.include_path(rank, moved);
             blocks.include_path(deck_rank, changed);
             for row in &mut walkers {

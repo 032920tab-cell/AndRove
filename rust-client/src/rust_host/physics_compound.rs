@@ -362,11 +362,18 @@ impl Shapes {
         &self, rider: &SimulatedAssembly, object: &SimulatedAssembly,
         object_index: usize, ignore: &CollisionFilter,
     ) -> Option<BodyHit> {
+        self.body_hit_since(rider, object, object_index, ignore, 0.)
+    }
+
+    pub(super) fn body_hit_since(
+        &self, rider: &SimulatedAssembly, object: &SimulatedAssembly,
+        object_index: usize, ignore: &CollisionFilter, since: f64,
+    ) -> Option<BodyHit> {
         use crate::collision_world::{Collider, ShapeKind};
         let (center, radius) = physics_walk::head_sphere(rider);
         // Trace the head relative to the object's final frame. A thin panel
         // may have crossed the entire sphere before the endpoint check.
-        let relative = sub3(sub3(rider.pos, rider.step_start), sub3(object.pos, object.step_start));
+        let relative = scale3(sub3(sub3(rider.pos, rider.step_start), sub3(object.pos, object.step_start)), 1. - since);
         let sideways = relative[0].abs().max(relative[2].abs()) > TOUCH_MARGIN;
         let sweep = relative[1] > 1e-7 || sideways;
         let mut area = Aabb3::from_center_extents(center, [radius; 3]);
@@ -382,7 +389,7 @@ impl Shapes {
             for (index, m) in object.parts().enumerate() {
                 if !m.can_collide || assembly_ignores_part(rider, m.id, ignore)
                     || !spin::sensor_bounds(object, m).is_some_and(|a| a.overlaps(&path, 0.)) { continue; }
-                if let Some(hit) = spin::walker_impact(object, m, rider, radius, height) {
+                if let Some(hit) = spin::walker_impact(object, m, rider, radius, height, since) {
                     if earliest.is_none_or(|old: BodyHit| hit.fraction < old.time) {
                         earliest = Some(BodyHit {
                             time: hit.fraction, normal: hit.normal, depth: hit.depth,
@@ -410,7 +417,7 @@ impl Shapes {
                 let height = (center[1] - bottom).max(0.);
                 if let Some((distance, normal, y)) = c.capsule_impact(start, height, dir, radius, travel) {
                     if normal[1].abs() <= 1e-6 {
-                        let time = distance / travel;
+                        let time = since + (1. - since) * (distance / travel);
                         let depth = (travel - distance).max(0.) * -dot3(dir, normal);
                         if best.is_none_or(|old: BodyHit| time < old.time) {
                             // swept_pair expects the endpoint frame, before it
@@ -424,7 +431,7 @@ impl Shapes {
             let swept = if sweep {
                 let dir = scale3(relative, 1. / travel);
                 c.head_impact(sub3(center, relative), dir, radius, travel)
-                    .map(|(distance, normal)| (distance / travel, normal, (travel - distance).max(0.) * -dot3(dir, normal)))
+                    .map(|(distance, normal)| (since + (1. - since) * (distance / travel), normal, (travel - distance).max(0.) * -dot3(dir, normal)))
             } else { None };
             let Some((time, normal, depth)) = swept.or_else(||
                 c.sphere_contact(center, radius).map(|(n,d)| (1.,n,d))) else { continue };

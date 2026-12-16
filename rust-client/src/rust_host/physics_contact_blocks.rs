@@ -19,6 +19,8 @@ pub(super) struct ContactBlocks {
 
 pub(super) struct WalkerCandidate {
     pub rank: usize,
+    pub since: f64,
+    pub origin: [f64; 3],
     pub path: Aabb3,
     pub dirty: bool,
     pub next: Option<(usize, super::compound::BodyHit)>,

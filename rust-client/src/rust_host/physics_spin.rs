@@ -236,7 +236,7 @@ pub(super) struct WalkerImpact {
 /// Advance by the gap divided by a bound on closing speed. Unlike a chord
 /// cast this also finds a beam that swings through and exits in one step.
 pub(super) fn walker_impact(body: &SimulatedAssembly, member: MemberView<'_>, rider: &SimulatedAssembly,
-    radius: f64, height: f64) -> Option<WalkerImpact> {
+    radius: f64, height: f64, since: f64) -> Option<WalkerImpact> {
     use crate::collision_world::{Collider, ShapeKind};
     let path = body.arcs.as_ref()?;
     let last = path.last()?;
@@ -250,7 +250,8 @@ pub(super) fn walker_impact(body: &SimulatedAssembly, member: MemberView<'_>, ri
         let speed = flight.speed_bound() + len3(sub3(velocity, flight.linear));
         if speed < 1e-9 { continue; }
         let mut cursor = SpinCursor::default();
-        let mut t = 0.;
+        let mut t = (since * duration - step.start).max(0.);
+        if t >= step.duration { continue; }
         for _ in 0..64 {
             let (pose, angular) = flight.sample(t, &mut cursor);
             let shape = Collider::new(ShapeKind::of("Part", Some(pose.shape)), pose.position,
