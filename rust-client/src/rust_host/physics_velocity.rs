@@ -798,11 +798,50 @@ impl Coupled {
         }
     }
 
+    // With a spherical impulse limit the remaining velocity error must
+    // be parallel to the motor impulse. Solve (response + lambda I) p
+    // = error, choosing lambda so |p| hits the cap. Merely rescaling the
+    // unrestricted impulse changes its direction under unequal damping.
+    fn motor_load(response: [[f64; 3]; 3], error: [f64; 3], limit: Limit, h: f64) -> Option<[f64; 3]> {
+        let solve = |lambda: f64, rhs| {
+            let mut matrix = response;
+            for (i, row) in matrix.iter_mut().enumerate() {
+                row[i] += lambda;
+            }
+            geometry::assembly_inertia::solve(matrix, rhs).ok()
+        };
+        let mut load = solve(0., error)?;
+        let Limit::Magnitude(max) = limit else { return Some(load) };
+        let cap = max * h;
+        let mut size = len3(load);
+        if size <= cap { return Some(load); }
+        if cap <= 0. { return Some([0.; 3]); }
+        if len3(cross3(load, error)) <= size * len3(error) * 1e-13 {
+            return Some(scale3(load, cap / size));
+        }
+        // Positive definite response bounds the norm by |error| / lambda.
+        let mut lo = 0.;
+        let mut hi = len3(error) / cap;
+        let mut lambda = 0.;
+        for _ in 0..44 {
+            // Newton on 1/|p| reaches the solution in one iteration for
+            // equal axis response and usually a few for unequal damping.
+            let derivative = solve(lambda, load)?;
+            let next = lambda + (size / cap - 1.) * size * size / dot3(load, derivative);
+            lambda = if next > lo && next < hi { next } else { (lo + hi) * 0.5 };
+            load = solve(lambda, error)?;
+            size = len3(load);
+            if (size - cap).abs() <= cap * 1e-12 { return Some(load); }
+            if size > cap { lo = lambda; } else { hi = lambda; }
+        }
+        solve(hi, error)
+    }
+
     // Solve the free directions of a line or plane drive. The force
     // required to impose a full velocity must vanish on those directions.
     // Within each servo's limits the derivative is mass + h * damping;
     // saturated axes contribute a constant impulse instead.
-    fn partial_speed(
+    fn balanced_speed(
         body: &SimulatedAssembly,
         rows: &[Row],
         drive: &Drive,
@@ -846,7 +885,7 @@ impl Coupled {
                     }
                 }
             }
-            let Ok(load) = geometry::assembly_inertia::solve(response, error) else {
+            let Some(load) = Self::motor_load(response, error, drive.limit, h) else {
                 break;
             };
             let world = mul_mat_vec(basis, load);
@@ -878,8 +917,8 @@ impl Coupled {
                 continue;
             };
             let basis = rows[index].basis;
-            let target = if drive.dimensions < 3 {
-                Self::partial_speed(body, rows, drive, &basis, h)
+            let target = if drive.dimensions < 3 || matches!(drive.limit, Limit::Magnitude(f) if f.is_finite()) {
+                Self::balanced_speed(body, rows, drive, &basis, h)
             } else {
                 add3(
                     mul_mat_vec(&basis, drive.target),

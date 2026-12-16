@@ -5220,6 +5220,41 @@ fn opposing_legacy_velocity_drives_cancel_in_either_order() {
 }
 
 #[test]
+fn magnitude_limited_motor_balances_unequal_stiff_damping_axes() {
+    run(r#"
+        local function damp(axis,rate)
+            local s=Instance.new("BodyPosition",p)
+            s.P,s.D=0,rate
+            s.MaxForce=axis*2e9
+            return s
+        end
+        local x=damp(Vector3.xAxis,1000000)
+        local y=damp(Vector3.yAxis,100000)
+        local motor=linear()
+        motor.ForceLimitsEnabled=true
+        -- Required force equals damping plus mass * delta-v / dt.
+        -- At the force cap it points along the remaining speed error.
+        local speed=v(1,1,0)
+        local force=v(1000480,100480,0)
+        motor.VectorVelocity=speed+force/1000000
+        motor.MaxForce=force.Magnitude
+        step()
+        near(p.AssemblyLinearVelocity,speed,"limited speed")
+        near(motor:GetDebugAppliedForce(0)/1000,force/1000,"motor direction")
+        near(x:GetLastForce()/1000,v(-1000,0,0),"x damping")
+        near(y:GetLastForce()/1000,v(0,-100,0),"y damping")
+        motor.VelocityConstraintMode=Enum.VelocityConstraintMode.Plane
+        motor.PrimaryTangentAxis=Vector3.xAxis
+        motor.SecondaryTangentAxis=Vector3.yAxis
+        motor.PlaneVelocity=Vector2.new(motor.VectorVelocity.X,motor.VectorVelocity.Y)
+        p.AssemblyLinearVelocity=v(0,0,3)
+        step()
+        near(p.AssemblyLinearVelocity,v(1,1,3),"free plane normal")
+        near(motor:GetDebugAppliedForce(0)/1000,force/1000,"plane direction")
+    "#);
+}
+
+#[test]
 fn capped_position_servos_settle_between_opposite_saturation_limits() {
     run(r#"
         for _,sign in {-1,1} do
