@@ -5,6 +5,8 @@ use rove_client_core::physics::{sweep_aabb_oriented_records, OrientedBox, Orient
 
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Loads {
+    pub local_linear: [f64; 3],
+    pub local_angular: [f64; 3],
     pub acceleration: [f64;3],
     pub servo: Option<Servo>,
 }
@@ -168,6 +170,18 @@ pub(crate) fn motion_bounds(
     mut p: [f64;3], mut v: [f64;3], mut dt: f64, gravity: f64, loads: Loads,
 ) -> ([f64;3], [f64;3]) {
     let (mut low, mut high) = (p, p);
+    if loads.local_linear != [0.; 3] {
+        // Rotation can redirect the entire thrust along any world axis.
+        let thrust = dot(loads.local_linear, loads.local_linear).sqrt();
+        for i in 0..3 {
+            let drive = loads.servo.map_or(0., |s| s.max_force[i] / s.mass);
+            let external = loads.acceleration[i] - if i == 1 { gravity } else { 0. };
+            let reach = v[i].abs()*dt + 0.5*(external.abs()+thrust+drive)*dt*dt;
+            low[i] -= reach;
+            high[i] += reach;
+        }
+        return (low, high);
+    }
     // Constant acceleration gives one parabola. A servo can reach its target or
     // reverse on any substep; integrate exactly the same capped impulses.
     while dt > 1e-12 {
@@ -227,17 +241,25 @@ pub(crate) fn step_traced(
         s.validated()?;
     }
     let (half, basis) = box_basis(size, frame.rotation)?;
-    if frame.angular != [0.; 3] {
+    if frame.angular != [0.; 3] || loads.local_angular != [0.; 3] {
         let mut result = frame.clone();
         let mut remaining = dt;
         let mut stalled = 0;
         let mut steps = 0;
         while remaining > 1e-12 {
             let h = remaining.min(1. / 240.);
-            let accel = acceleration(result.position, result.linear, loads, h, gravity, &[]);
-            let start = result.clone();
+            let mut current = loads;
+            let mut start = result.clone();
+            for i in 0..3 {
+                let axis = &result.rotation[3*i..3*i+3];
+                for j in 0..3 {
+                    current.acceleration[i] += axis[j] * loads.local_linear[j];
+                    start.angular[i] += 0.5 * h * axis[j] * loads.local_angular[j];
+                }
+            }
+            let accel = acceleration(result.position, result.linear, current, h, gravity, &[]);
             let elapsed = crate::rust_host::frame_phases::local_physics::owned_box_flight(
-                &mut result, size, accel, h, surfaces)?;
+                &mut result, size, accel, loads.local_angular, h, surfaces)?;
             if elapsed > 0. { trace(&start, result.position, elapsed); }
             // Sustained edge contact can advance in short, positive
             // intervals. Bound total work separately from zero-time hits.
@@ -263,6 +285,17 @@ pub(crate) fn step_traced(
         std::array::from_fn(|i| (0..3).map(|j| basis[3*i+j] * v[j]).sum())
     } else { v };
     let originals = surfaces;
+    let original_loads = loads;
+    let mut loads = loads;
+    if loads.local_linear != [0.; 3] {
+        // box_basis folds quarter turns into extents; forces still use
+        // the original orientation, not the optimized collision basis.
+        for i in 0..3 {
+            for j in 0..3 {
+                loads.acceleration[i] += frame.rotation[3*i+j] * loads.local_linear[j];
+            }
+        }
+    }
     let transformed;
     let surfaces = if tilted {
         let inverse = crate::character_contacts::inverse(&([0.;3], basis));
@@ -406,7 +439,7 @@ pub(crate) fn step_traced(
             ) {
                 let remaining = total + (left - elapsed);
                 if remaining <= 1e-12 { break; }
-                return step_traced(&result, size, remaining, gravity, loads, originals, trace);
+                return step_traced(&result, size, remaining, gravity, original_loads, originals, trace);
             }
             result.linear = outward(velocity, &[n]);
             let fresh = !normals.iter().any(|old| dot(*old, n) > 1. - 1e-8);

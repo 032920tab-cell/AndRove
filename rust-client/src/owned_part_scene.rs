@@ -724,7 +724,7 @@ impl Scene {
             {
                 if let ReadOnlyField::Value(p) = n.parent() {
                     let parent_id = shared_node_id(view, p);
-                    if matches!(n.class_name(), "BodyVelocity" | "BodyPosition" | "BodyForce") {
+                    if matches!(n.class_name(), "BodyVelocity" | "BodyPosition" | "BodyForce" | "BodyThrust") {
                         out.forces.entry(parent_id).or_default().push(n.shared_id());
                     } else {
                         out.unsupported_forces.insert(parent_id);
@@ -871,8 +871,21 @@ impl Scene {
         };
         let mut motor = None;
         let mut total = [0.; 3];
+        let mut thrust = [0.; 3];
+        let mut torque = [0.; 3];
         for force in forces {
             match view.class_name(force) {
+                Some("BodyThrust") => {
+                    let vector = |name| field(view, force, name).as_ref()
+                        .and_then(vec3_ref).ok_or("body_thrust_unavailable");
+                    let f = vector("Force")?;
+                    let r = vector("Location")?;
+                    for i in 0..3 {
+                        let (j, k) = ((i + 1) % 3, (i + 2) % 3);
+                        thrust[i] += f[i];
+                        torque[i] += r[j] * f[k] - r[k] * f[j];
+                    }
+                }
                 Some("BodyForce") => {
                     let value = field(view, force, "Force").as_ref()
                         .and_then(vec3_ref).ok_or("body_force_unavailable")?;
@@ -888,7 +901,7 @@ impl Scene {
                 _ => return Err("force_class_unsupported"),
             }
         }
-        if motor.is_none() && total == [0.; 3] {
+        if motor.is_none() && total == [0.; 3] && thrust == [0.; 3] && torque == [0.; 3] {
             return Ok(Loads::default());
         }
         // Same mass admission as Python: a received mass, or a complete
@@ -916,11 +929,17 @@ impl Scene {
             mass * size.into_iter().product::<f64>() / dimensions.into_iter().product::<f64>()
         };
         let acceleration = total.map(|v| v / mass);
-        if acceleration.iter().any(|v| !v.is_finite() || v.abs() > 1e20) {
+        let local_linear = thrust.map(|f| f / mass);
+        let local_angular = std::array::from_fn(|i| {
+            let moment = mass * (size[(i+1)%3].powi(2) + size[(i+2)%3].powi(2)) / 12.;
+            torque[i] / moment
+        });
+        if acceleration.iter().chain(&local_linear).chain(&local_angular)
+            .any(|v| !v.is_finite() || v.abs() > 1e20) {
             return Err("invalid_body_force");
         }
         let servo = motor.map(|force| Self::read_servo(view, force, mass)).transpose()?;
-        Ok(Loads { acceleration, servo })
+        Ok(Loads { acceleration, servo, local_linear, local_angular })
     }
 
     fn read_servo(view: &WorldView, force: &str, mass: f64) -> Result<Servo, &'static str> {

@@ -654,6 +654,8 @@ impl Simulation {
                             "local_owned_part_body_position_model"
                         } else if loads.servo.is_some() {
                             "local_owned_part_body_velocity_model"
+                        } else if loads.local_linear != [0.;3] || loads.local_angular != [0.;3] {
+                            "local_owned_part_body_thrust_model"
                         } else if loads.acceleration != [0.; 3] {
                             "local_owned_part_body_force_model"
                         } else {
@@ -839,6 +841,37 @@ fn parse_guid(id: &str) -> Option<(u32, u32)> {
 mod scene_cache_tests {
     use super::*;
     use rove_client_core::world::WorldStore;
+
+    #[test]
+    fn owned_thrust_rotates_with_box_and_opposed_pair_applies_pure_torque() {
+        let parents = HashMap::from([("Part".into(),"BasePart".into()),
+            ("BodyThrust".into(),"BodyMover".into())]);
+        let mut store = created(json!([
+            {"id":"box","class_name":"Part","properties":{"Mass":2.}},
+            {"id":"a","class_name":"BodyThrust","parent":"box",
+                "received_creation_complete":true,"properties":{"Force":{"$vector3":[8.,0.,0.]}}}
+        ]));
+        let size = [2.;3];
+        let frame = PartFrame { id:1, position:[0.;3], rotation:[0.,-1.,0.,1.,0.,0.,0.,0.,1.],
+            linear:[0.;3], angular:[0.;3] };
+        let advance = |view: &WorldView| {
+            let loads = Scene::build(view,&parents).loads(view,"box",size).unwrap();
+            dynamics::step_traced(&frame,size,0.2,0.,loads,&[],&mut |_,_,_| {}).unwrap()
+        };
+        let centered = advance(&store.view());
+        assert!((centered.linear[1]-0.8).abs()<1e-9 && centered.linear[0].abs()<1e-9);
+        assert_eq!(centered.angular,[0.;3]);
+        store.apply_delta(&json!({"version":1,"delta":true,"sequence":4,"actions":[
+            {"kind":"set","sequence":3,"id":"a","fields":{"Location":{"$vector3":[0.,1.,0.]}}},
+            {"kind":"create","sequence":4,"node":{"id":"b","parent":"box","class_name":"BodyThrust",
+                "properties":{"Force":{"$vector3":[-8.,0.,0.]},"Location":{"$vector3":[0.,-1.,0.]}}}}
+        ]})).unwrap();
+        let pair = advance(&store.view());
+        assert_eq!(pair.linear,[0.;3]);
+        // Torque -16, inertia 4/3: -12 rad/s² over 0.2 seconds.
+        assert!((pair.angular[2]+2.4).abs()<1e-8, "{pair:?}");
+        assert!((pair.rotation[0]-0.24_f64.sin()).abs()<1e-6, "{pair:?}");
+    }
 
     #[test]
     fn owned_position_tracks_target_with_damping_force_limits_and_gravity() {

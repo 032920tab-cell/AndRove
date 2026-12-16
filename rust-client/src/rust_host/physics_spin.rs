@@ -684,6 +684,7 @@ pub(crate) fn owned_box_flight(
     frame: &mut crate::owned_part_poses::PartFrame,
     size: [f64; 3],
     mut acceleration: [f64; 3],
+    local_angular_accel: [f64; 3],
     dt: f64,
     surfaces: &[rove_client_core::physics::OrientedSurface],
 ) -> Result<f64, &'static str> {
@@ -691,6 +692,9 @@ pub(crate) fn owned_box_flight(
         (size[(i+1)%3].powi(2) + size[(i+2)%3].powi(2)) / 12.);
     let tensor = std::array::from_fn(|i| std::array::from_fn(|j| if i == j { moments[i] } else { 0. }));
     let part = Solid { position: frame.position, rotation: frame.rotation, size, shape: 1 };
+    // Match the midpoint angular velocity used by the swept sensor path.
+    let kick = mul_mat_vec(&frame.rotation, local_angular_accel);
+    let mid = add3(frame.angular, scale3(kick, 0.5 * dt));
     let obstacle = |b: rove_client_core::physics::OrientedBox| Solid {
         position: b.center, rotation: b.rotation, size: scale3(b.half_size, 2.), shape: 1,
     };
@@ -703,7 +707,7 @@ pub(crate) fn owned_box_flight(
         let Some((face, depth)) = round::member_contact(&part, &fixed, frame.linear) else { continue };
         let n = face.normal;
         if face.area <= 0. || depth > 0.05 || dot3(frame.linear, n).abs() > 1e-8
-            || len3(cross3(frame.angular, n)) > 1e-8 { continue; }
+            || len3(cross3(mid, n)) > 1e-8 { continue; }
         let local = mul_mat_vec(&transpose_mat(&part.rotation), n);
         let Some(axis) = local.iter().position(|v| v.abs() >= 1. - 1e-10) else { continue };
         let foot = sub3(part.position, scale3(n, size[axis] * 0.5));
@@ -715,10 +719,10 @@ pub(crate) fn owned_box_flight(
     }
     let body = Flight {
         part,
-        tumble: FreeSpin::from_tensor(frame.rotation, frame.angular, tensor, len3(frame.angular)),
+        tumble: FreeSpin::from_tensor(frame.rotation, mid, tensor, len3(mid)),
         center: frame.position, offset: 0.,
         linear: add3(frame.linear, scale3(acceleration, 0.5 * dt)),
-        angular: frame.angular,
+        angular: mid,
     };
     let mut elapsed = dt;
     let mut contact = None;
@@ -772,6 +776,8 @@ pub(crate) fn owned_box_flight(
     let (pose, spin) = body.sample(elapsed, &mut SpinCursor::default());
     frame.position = pose.position;
     frame.rotation = orthonormalize(pose.rotation);
+    // Remove the unused portion of the midpoint kick on early impact.
+    let spin = add3(spin, scale3(mul_mat_vec(&frame.rotation, local_angular_accel), elapsed - 0.5 * dt));
     frame.angular = spin;
     frame.linear = add3(frame.linear, scale3(acceleration, elapsed));
     if let Some((face, fixed)) = contact {
