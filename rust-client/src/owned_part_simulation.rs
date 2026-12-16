@@ -426,7 +426,6 @@ impl Simulation {
             return packets;
         }
         c.checks += 1;
-        let skip = |c: &mut CharacterContacts, reason| *c.skipped.entry(reason).or_default() += 1;
         // CanTouch remains independent of the collision matrix by default.
         let group_filtered =
             scene::field(view, root_workspace, "TouchesUseCollisionGroups") == Some(json!(true));
@@ -447,6 +446,9 @@ impl Simulation {
         });
         let kept = guid_pairs(&c.active);
         c.reports.forget(|pair| kept.contains(pair));
+        // Most listeners never touch this rig. Look up old contacts once
+        // per distant target, not once per limb with two cloned strings.
+        let active_targets: HashSet<&str> = c.active.keys().map(|(_,id)| id.as_str()).collect();
         let root = parts[0].pose.position;
         let end = path.last().copied().unwrap_or(root);
         let mut low = root;
@@ -462,7 +464,9 @@ impl Simulation {
             .iter()
             .map(|p| {
                 let d: f64 = (0..3).map(|i| (p.pose.position[i] - root[i]).powi(2)).sum();
-                d.sqrt() + p.pose.size.iter().map(|v| v * v).sum::<f64>().sqrt() / 2.
+                // The narrow phase pads all three local half-axes. A single
+                // scalar margin on the diagonal misses corner contacts.
+                d.sqrt() + p.pose.size.iter().map(|v| (v*0.5+COLLIDE_CONTACT_MARGIN).powi(2)).sum::<f64>().sqrt()
             })
             .fold(0., f64::max);
         let groups = group_filtered.then(|| scene::ReceivedGroups::read(view, root_workspace)).flatten();
@@ -476,23 +480,24 @@ impl Simulation {
         let mut updated = BTreeMap::new();
         let mut transitions = Vec::new();
         for target in listeners {
-            if target.workspace.as_ref() != root_workspace || current.contains_key(target.id.as_str())
-            {
-                continue;
-            }
             let Some(bounds) = target.bounds else { continue };
             let d: f64 = (0..3).map(|i| {
                 let p = bounds.center[i];
                 (p-p.clamp(low[i],high[i])).powi(2)
             }).sum();
             let half: f64 = bounds.half_size.iter().map(|v| v * v).sum();
-            if d.sqrt() > reach + half.sqrt() + COLLIDE_CONTACT_MARGIN {
+            let distant = d > (reach+half.sqrt()).powi(2);
+            if distant && !active_targets.contains(target.id.as_str()) { continue; }
+            if target.workspace.as_ref()!=root_workspace || current.contains_key(target.id.as_str()) {
+                continue;
+            }
+            if distant {
                 // Out of reach: a pair that was touching has separated
                 // (TouchEnded), however far the character moved in one step.
                 if let Some(other) = parse_guid(&target.id) {
                     for part in parts {
-                        if c.active.contains_key(&(part.id.clone(), target.id.clone())) {
-                            if let Some(first) = parse_guid(&part.id) {
+                        if let Some(first) = parse_guid(&part.id) {
+                            if kept.contains(&(first,other)) {
                                 transitions.push((first, other, false, 1));
                             }
                         }
@@ -506,7 +511,7 @@ impl Simulation {
                 continue;
             };
             if !target.supported {
-                skip(c, "listener_shape_unknown");
+                *c.skipped.entry("listener_shape_unknown").or_default() += 1;
                 continue;
             }
             let seat = view.class_name(&target.id).is_some_and(scene::is_seat);
@@ -516,7 +521,7 @@ impl Simulation {
                 let pair = (part.id.clone(), target.id.clone());
                 if let Some(ids) = &limbs {
                     let (Some(id), Some(mask)) = (ids[index], allowed) else {
-                        skip(c, "touch_collision_group_unsupported");
+                        *c.skipped.entry("touch_collision_group_unsupported").or_default() += 1;
                         continue;
                     };
                     if mask & (1 << id) == 0 {
@@ -2552,6 +2557,57 @@ mod scene_cache_tests {
         // server's part is never sent.
         assert_eq!(sent.iter().take_while(|n| **n == 1).count(), 16, "{sent:?}");
         assert!(sent[16..].iter().all(|n| *n == 0), "{sent:?}");
+    }
+
+    #[test]
+    fn character_touch_includes_padded_solid_corners() {
+        let store = created(json!([
+            {"id":"1:1","class_name":"Workspace","received_creation_complete":true,"properties":{}},
+            {"id":"1:8","class_name":"Part","parent":"1:1","received_creation_complete":true,
+             "properties":{"Anchored":true,"CanTouch":true,"CanCollide":true,"Shape":1,"Size":{"$vector3":[1,1,1]},
+                "CFrame":{"position":[0,0,0],"rotation_id":2}}},
+            {"id":"1:9","class_name":"TouchTransmitter","parent":"1:8","properties":{}}
+        ]));
+        let parents = HashMap::from([("Part".into(),"BasePart".into())]);
+        let limb = |x| CharacterPart { id:"2:5".into(),generation:4,
+            pose:PosedPrimitive {position:[x;3],rotation:[1.,0.,0.,0.,1.,0.,0.,0.,1.],size:[1.;3],shape:1} };
+        let mut sim = Simulation::default();
+        for (t,x,active) in [(1.,1.25,1),(2.,1.31,0)] {
+            sim.character_contacts(&store.view(),&parents,"1:1",&[limb(x)],t);
+            assert_eq!(sim.character.active.len(),active);
+        }
+    }
+
+    #[test]
+    fn character_touch_distant_listeners_preserve_active_exits() {
+        let mut nodes = vec![json!({"id":"1:1","class_name":"Workspace","received_creation_complete":true,"properties":{}})];
+        for i in 1..=512 {
+            nodes.push(json!({"id":format!("2:{i}"),"class_name":"Part","parent":"1:1",
+                "received_creation_complete":true,"properties":{"Anchored":true,"CanTouch":true,
+                "CanCollide":false,"Size":{"$vector3":[1,1,1]},
+                "CFrame":{"position":[i*20,0,0],"rotation_id":2}}}));
+            nodes.push(json!({"id":format!("3:{i}"),"class_name":"TouchTransmitter",
+                "parent":format!("2:{i}"),"properties":{}}));
+        }
+        let store = created(json!(nodes));
+        let parents = HashMap::from([("Part".into(),"BasePart".into())]);
+        let view = store.view();
+        let mut sim = Simulation::default();
+        let mut limbs:Vec<_> = (1..=16).map(|i| CharacterPart {
+            id:format!("4:{i}"),generation:i,pose:PosedPrimitive {
+                position:[20.,0.,0.],rotation:[1.,0.,0.,0.,1.,0.,0.,0.,1.],size:[0.5;3],shape:1,
+            }
+        }).collect();
+        sim.character_contacts(&view,&parents,"1:1",&limbs,0.);
+        assert_eq!(sim.character.active.len(),16);
+        let start = std::time::Instant::now();
+        for i in 1..=20 {
+            sim.character_contacts(&view,&parents,"1:1",&limbs,i as f64/120.);
+        }
+        eprintln!("16 limbs, 512 sensors {:?}/step",start.elapsed()/20);
+        for limb in &mut limbs { limb.pose.position[0] = -500.; }
+        sim.character_contacts(&view,&parents,"1:1",&limbs,0.3);
+        assert_eq!((sim.character.begins,sim.character.ends,sim.character.active.len()),(16,16,0));
     }
 
     #[test]
