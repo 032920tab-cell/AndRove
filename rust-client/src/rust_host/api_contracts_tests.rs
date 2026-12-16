@@ -2190,6 +2190,68 @@ fn catalog_queries_recheck_session_records_after_yielding() -> Result<()> {
 }
 
 #[test]
+fn catalog_cursors_reject_replays_across_advances_and_keep_retry_position() -> Result<()> {
+    let (lua,w)=setup()?;
+    lua.globals().set("catalog",super::super::library(&lua,&w,"Rove.Catalog",include_str!("catalog.luau"))?)?;
+    lua.load(r#"
+        local repaired=false
+        local bundles=catalog.reader("GetBundlesByAssetIdAsync",function(_,_,_,cursor)
+            if not cursor then return {{Id=1}},"a" end
+            if cursor=="a" then return {{Id=2}},"b" end
+            if not repaired then return {{Id=3}},"a" end
+            return {{Id=4}},nil
+        end)
+        local page=bundles(nil,1,10)
+        page:AdvanceToNextPageAsync()
+        assert(not pcall(page.AdvanceToNextPageAsync,page),"bundle cursor loop")
+        assert(not page.IsFinished and page:GetCurrentPage()[1].Id==2)
+        repaired=true
+        page:AdvanceToNextPageAsync()
+        assert(page.IsFinished and page:GetCurrentPage()[1].Id==4)
+
+        local retry=false
+        local audio=catalog.reader("SearchAudioAsync",function(_,_,cursor)
+            if not cursor then return {},"hidden" end
+            if cursor=="hidden" then return {{Id=7}},"next" end
+            if cursor=="next" then return {},"pending" end
+            if not retry then return {{Id=8}},"hidden" end
+            return {{Id=9}},nil
+        end)
+        local p=Instance.new("AudioSearchParams")
+        p.MaxPageSize=1
+        local songs=audio(assets,p)
+        assert(songs:GetCurrentPage()[1].Id==7)
+        assert(not pcall(songs.AdvanceToNextPageAsync,songs),"filtered audio cursor loop")
+        assert(not songs.IsFinished and songs:GetCurrentPage()[1].Id==7)
+        retry=true
+        songs:AdvanceToNextPageAsync()
+        assert(songs.IsFinished and songs:GetCurrentPage()[1].Id==9)
+
+        local slow=true
+        local concurrent=catalog.reader("GetBundlesByAssetIdAsync",function(_,_,_,cursor)
+            if not cursor then return {{Id=10}},"start" end
+            if cursor=="start" and slow then
+                slow=false
+                coroutine.yield()
+                return {{Id=99}},"later"
+            end
+            if cursor=="start" then return {{Id=11}},"middle" end
+            if cursor=="middle" then return {{Id=12}},"later" end
+            return {{Id=13}},nil
+        end)(nil,1,10)
+        local worker=coroutine.create(function() concurrent:AdvanceToNextPageAsync() end)
+        assert(coroutine.resume(worker) and coroutine.status(worker)=="suspended")
+        concurrent:AdvanceToNextPageAsync()
+        assert(coroutine.resume(worker) and coroutine.status(worker)=="dead")
+        assert(concurrent:GetCurrentPage()[1].Id==11)
+        concurrent:AdvanceToNextPageAsync()
+        assert(concurrent:GetCurrentPage()[1].Id==12)
+        concurrent:AdvanceToNextPageAsync()
+        assert(concurrent.IsFinished and concurrent:GetCurrentPage()[1].Id==13)
+    "#).exec()
+}
+
+#[test]
 fn public_catalog_decodes_typed_fields_and_unblocks_all_waiters() -> Result<()> {
     use crate::rust_host::web_lookup::{set_fetch, Fetch, Request};
     use std::sync::{Arc, Mutex};

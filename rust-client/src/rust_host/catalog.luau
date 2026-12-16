@@ -12,11 +12,17 @@ local function copy(value)
     for k,v in value do out[k]=copy(v) end
     return out
 end
-local function pages(name,items,limit,fetch,cursor,checkAccess)
+local function pages(name,items,limit,fetch,cursor,checkAccess,history)
     limit=limit or 50
     assert(limit%1==0 and limit>=1 and (limit<=100 or (name=="CatalogPages" and limit==120)),"Invalid page size")
     local page={Name=name,ClassName=name,IsFinished=#items<=limit and not cursor}
     local index,result=1
+    -- Only opaque string cursors need history. Inventory continuations
+    -- own their own history and may retain a large list behind a table.
+    if type(cursor)=="string" then
+        history=history or {}
+        history[cursor]=true
+    end
     function page.IsA(self,class)
         assert(self==result,"Invalid receiver")
         return class==name or class=="Pages" or class=="Instance" or class=="Object"
@@ -38,9 +44,22 @@ local function pages(name,items,limit,fetch,cursor,checkAccess)
             -- Fetch lazily and replace only after success. A failed fetch can
             -- be retried; concurrent advances cannot skip over a page.
             local here=cursor
-            local nextItems,nextCursor=fetch(here)
+            local nextItems,nextCursor,pending=fetch(here,history)
             if cursor~=here then return end
             assert(not nextCursor or nextCursor~=here,"Catalog cursor did not advance")
+            if history then
+                assert(not nextCursor or not history[nextCursor],"Repeated catalog cursor")
+                -- Commit filtered intermediate tokens only for the winning
+                -- advance. A failed fetch must be able to retrace its path.
+                if nextCursor then
+                    if pending then
+                        for token in pending do history[token]=true end
+                    end
+                    history[nextCursor]=true
+                else
+                    history=nil
+                end
+            end
             items,index,cursor=nextItems,1,nextCursor
         end
         page.IsFinished=index+limit>#items and not cursor
@@ -578,7 +597,7 @@ local function audioSearch(fetch,o,params)
     if query=="" then
         for _,k in {"Title","Artist","Album","Tag"} do if p[k]~="" then query=p[k];break end end
     end
-    local function collect(cursor)
+    local function collect(cursor,history)
         local rows,used={},{}
         for attempt=1,4 do
             local batch,after,localOnly=fetch(o,query,cursor)
@@ -595,7 +614,8 @@ local function audioSearch(fetch,o,params)
                     table.insert(rows,row)
                 end
             end
-            assert(not after or (after~=cursor and not used[after]),"Search cursor did not advance")
+            assert(not after or (after~=cursor and not used[after] and not (history and history[after])),
+                "Search cursor did not advance")
             cursor=after
             if #rows>=limit or not after then break end
             used[after]=true
@@ -610,10 +630,10 @@ local function audioSearch(fetch,o,params)
                 return (a[key] or 0)>(b[key] or 0)
             end) end
         end
-        return rows,cursor
+        return rows,cursor,used
     end
-    local rows,cursor=collect(nil)
-    return pages("AudioPages",rows,limit,collect,cursor)
+    local rows,cursor,used=collect(nil)
+    return pages("AudioPages",rows,limit,collect,cursor,nil,if cursor then used else nil)
 end
 -- The batch POST is not reliably available to anonymous clients. Validate
 -- and snapshot the full input first. Process public items in order with at
