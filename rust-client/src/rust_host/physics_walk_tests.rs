@@ -1653,6 +1653,37 @@ fn fixed_floor_summary_tracks_ballistic_touchdown_on_a_corner_probe() {
 }
 
 #[test]
+fn ceiling_return_lands_on_new_belt_and_carries_only_after_contact() {
+    run_after(r#"
+        workspace.Gravity=1800
+        block(0,19.5,0,8,1,8)
+        block(0,25.375,0,8,.5,8)
+        local roofTime=.25/(120+math.sqrt(120^2-450))
+        landingTime=roofTime+math.sqrt(.125/1800)
+        local belt=block(16*landingTime,20,0,.09,.125,.2)
+        belt.AssemblyLinearVelocity=v(10,0,0)
+        belt.Material=Enum.Material.Slate
+        root.CFrame=CFrame.new(0,23,0)
+        root:BindToCollisionSummaries(function(rows)
+            for _,p in rows do if p.Part1==belt then landed=landed or p end end
+        end)
+        walk()
+        h.JumpPower=120
+        h.UseJumpPower=true
+        h.Jump=true
+        steps(1)
+        local expected=v(16/60+10*(1/60-landingTime),23.0625,0)
+        assert((root.Position-expected).Magnitude<.0001,tostring(root.Position))
+        assert(math.abs(root.AssemblyLinearVelocity.X-26)<.001,tostring(root.AssemblyLinearVelocity))
+        assert(h.FloorMaterial==Enum.Material.Slate)
+        assert(math.abs(h:GetRelativeVelocityAtFloor().X-16)<.001)
+    "#,r#"
+        assert(landed and math.abs(landed.Time-landingTime)<1e-6,"missing belt impact")
+        assert(math.abs(landed.Point.X-16*landingTime)<.0001,tostring(landed.Point))
+    "#);
+}
+
+#[test]
 fn ceiling_hit_integrates_remaining_fall_and_can_land_in_the_same_step() {
     run(r#"
         workspace.Gravity=180

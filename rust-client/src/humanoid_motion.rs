@@ -242,7 +242,7 @@ impl Motion {
     pub(crate) fn step_with_contacts(
         &mut self, world: &CollisionWorld, dims: &Dimensions, params: &Params,
         input: &Input, dt: f64, scratch: &mut Vec<u32>, can_climb: bool, report_landing: bool,
-        support_velocity: impl FnOnce(Option<Floor>) -> (Vec3, f64, [f64; 2]), mut touch: impl FnMut(u32, Option<BodyContact>),
+        mut support_velocity: impl FnMut(Option<Floor>) -> (Vec3, f64, [f64; 2]), mut touch: impl FnMut(u32, Option<BodyContact>),
     ) -> Option<BodyContact> {
         if let Some(state) = input.forced {
             self.set_state(state);
@@ -298,75 +298,81 @@ impl Motion {
             }
         }
 
-        let feet = bottom - dims.leg;
-        let falling = !was_grounded && !rising && fall > 0.;
-        let diagonal = falling && (v[0] != 0. || v[2] != 0.);
-        // Skip the footprint rays entirely when falling through empty air.
-        let empty = if diagonal && input.floor_hint.is_none() {
-            let [x, y, z] = self.position;
-            let dx = v[0].clamp(-speed_limit, speed_limit) * dt;
-            let dz = v[2].clamp(-speed_limit, speed_limit) * dt;
-            world.query([x + dx.min(0.) - dims.root_half[0], feet - fall - LAND_TOLERANCE, z + dz.min(0.) - dims.root_half[2]],
-                        [x + dx.max(0.) + dims.root_half[0], y, z + dz.max(0.) + dims.root_half[2]], scratch);
-            scratch.is_empty()
-        } else { false };
-        let mut floor = if rising || empty { None } else { support_at(self.position, reach, scratch) };
-        if falling && !empty && floor.is_none_or(|f| f.height < feet)
-            && (diagonal || floor.is_some_and(|f| f.probe == 0 && (world.len() > 1 || input.floor_hint.is_some()))) {
-            let dx = v[0].clamp(-speed_limit, speed_limit) * dt;
-            let dz = v[2].clamp(-speed_limit, speed_limit) * dt;
-            let [x, y, z] = self.position;
-            let linear = [dx, v[1] * dt, dz];
-            let bend = (end_vy - v[1]) * dt * 0.5;
-            let cast = |ox: f64, oz: f64, probe: u8, scratch: &mut Vec<u32>| {
-                world.falling_foot([x + ox, feet, z + oz], linear, bend, params.max_slope_cos, scratch)
-                    .map(|(_, hit)| Floor { height: hit.position[1], normal: hit.normal, collider: hit.collider, probe })
-            };
-            if diagonal {
-                floor = cast(0., 0., 0, scratch);
-            }
-            // The center remains authoritative on a single continuous
-            // slope. A separate raised lip can intercept a corner sooner.
-            let center = floor;
-            let check_corners = center.is_none_or(|f| {
-                if world.len() == 1 && f.collider != u32::MAX { return false; }
-                let (hx, hz) = floor_corners(dims.root_half)[0];
-                world.query(
-                    [x + dx.min(0.) - hx, f.height, z + dz.min(0.) - hz],
-                    [x + dx.max(0.) + hx, feet, z + dz.max(0.) + hz],
-                    scratch,
-                );
-                scratch.iter().any(|&i| i != f.collider && world.collider(i).maximum[1] > f.height + 1e-7)
-            });
-            if check_corners {
-                for (i, (ox, oz)) in floor_corners(dims.root_half).into_iter().enumerate() {
-                    if let Some(hit) = cast(ox, oz, i as u8 + 1, scratch) {
-                        if center.is_some_and(|f| f.collider == hit.collider)
-                            || floor.is_some_and(|f| hit.height <= f.height + 1e-7) {
-                            continue;
-                        }
-                        let t = hit.touchdown_time(y, dims, v[1], end_vy, dt) / dt;
-                        if !world.point_inside([x + dx*t + ox, y + hit.height - feet, z + dz*t + oz], scratch) {
-                            floor = Some(hit);
+        let floor_along = |origin: Vec3, v: Vec3, end_vy: f64, dt: f64, fall: f64, reach: f64,
+                           falling: bool, scratch: &mut Vec<u32>| {
+            let feet = origin[1] - dims.root_half[1] - dims.leg;
+            let diagonal = falling && (v[0] != 0. || v[2] != 0.);
+            // Skip the footprint rays entirely when falling through empty air.
+            let empty = if diagonal && input.floor_hint.is_none() {
+                let [x, y, z] = origin;
+                let dx = v[0].clamp(-speed_limit, speed_limit) * dt;
+                let dz = v[2].clamp(-speed_limit, speed_limit) * dt;
+                world.query([x + dx.min(0.) - dims.root_half[0], feet - fall - LAND_TOLERANCE, z + dz.min(0.) - dims.root_half[2]],
+                            [x + dx.max(0.) + dims.root_half[0], y, z + dz.max(0.) + dims.root_half[2]], scratch);
+                scratch.is_empty()
+            } else { false };
+            let mut floor = if empty { None } else { support_at(origin, reach, scratch) };
+            if falling && !empty && floor.is_none_or(|f| f.height < feet)
+                && (diagonal || floor.is_some_and(|f| f.probe == 0 && (world.len() > 1 || input.floor_hint.is_some()))) {
+                let dx = v[0].clamp(-speed_limit, speed_limit) * dt;
+                let dz = v[2].clamp(-speed_limit, speed_limit) * dt;
+                let [x, y, z] = origin;
+                let linear = [dx, v[1] * dt, dz];
+                let bend = (end_vy - v[1]) * dt * 0.5;
+                let cast = |ox: f64, oz: f64, probe: u8, scratch: &mut Vec<u32>| {
+                    world.falling_foot([x + ox, feet, z + oz], linear, bend, params.max_slope_cos, scratch)
+                        .map(|(_, hit)| Floor { height: hit.position[1], normal: hit.normal, collider: hit.collider, probe })
+                };
+                if diagonal {
+                    floor = cast(0., 0., 0, scratch);
+                }
+                // The center remains authoritative on a single continuous
+                // slope. A separate raised lip can intercept a corner sooner.
+                let center = floor;
+                let check_corners = center.is_none_or(|f| {
+                    if world.len() == 1 && f.collider != u32::MAX { return false; }
+                    let (hx, hz) = floor_corners(dims.root_half)[0];
+                    world.query(
+                        [x + dx.min(0.) - hx, f.height, z + dz.min(0.) - hz],
+                        [x + dx.max(0.) + hx, feet, z + dz.max(0.) + hz],
+                        scratch,
+                    );
+                    scratch.iter().any(|&i| i != f.collider && world.collider(i).maximum[1] > f.height + 1e-7)
+                });
+                if check_corners {
+                    for (i, (ox, oz)) in floor_corners(dims.root_half).into_iter().enumerate() {
+                        if let Some(hit) = cast(ox, oz, i as u8 + 1, scratch) {
+                            if center.is_some_and(|f| f.collider == hit.collider)
+                                || floor.is_some_and(|f| hit.height <= f.height + 1e-7) {
+                                continue;
+                            }
+                            let t = hit.touchdown_time(y, dims, v[1], end_vy, dt) / dt;
+                            if !world.point_inside([x + dx*t + ox, y + hit.height - feet, z + dz*t + oz], scratch) {
+                                floor = Some(hit);
+                            }
                         }
                     }
                 }
-            }
-            // A hinted floor has no collider. Check it at its own crossing.
-            if let Some((height, center, half)) = input.floor_hint {
-                let hint = Floor { height, normal: [0.,1.,0.], collider: u32::MAX, probe: 0 };
-                if height <= feet && height >= feet - fall - LAND_TOLERANCE && floor.is_none_or(|f| height > f.height) {
-                    let t = hint.touchdown_time(y, dims, v[1], end_vy, dt) / dt;
-                    if (x + dx*t - center[0]).abs() <= half && (z + dz*t - center[1]).abs() <= half {
-                        floor = Some(hint);
+                // A hinted floor has no collider. Check it at its own crossing.
+                if let Some((height, center, half)) = input.floor_hint {
+                    let hint = Floor { height, normal: [0.,1.,0.], collider: u32::MAX, probe: 0 };
+                    if height <= feet && height >= feet - fall - LAND_TOLERANCE && floor.is_none_or(|f| height > f.height) {
+                        let t = hint.touchdown_time(y, dims, v[1], end_vy, dt) / dt;
+                        if (x + dx*t - center[0]).abs() <= half && (z + dz*t - center[1]).abs() <= half {
+                            floor = Some(hint);
+                        }
                     }
                 }
+                if floor.is_none() {
+                    floor = support_at([x + dx, y - fall, z + dz], dims.leg + LAND_TOLERANCE, scratch)
+                        .filter(|f| f.height <= feet - fall + 1e-7);
+                }
             }
-            if floor.is_none() {
-                floor = support_at([x + dx, y - fall, z + dz], dims.leg + LAND_TOLERANCE, scratch)
-                    .filter(|f| f.height <= feet - fall + 1e-7);
-            }
-        }
+            floor
+        };
+        let mut floor = if rising { None } else {
+            floor_along(self.position, v, end_vy, dt, fall, reach, !was_grounded && fall > 0., scratch)
+        };
         let mut grounded = false;
         let mut target_y = None;
         // Vertical speed at the start of an airborne step (exact ballistic move).
@@ -435,66 +441,70 @@ impl Motion {
         // before resolving walls, so a belt cannot carry a body through
         // one. Height still follows the supporting surface, not the
         // vertical velocity of the belt.
-        let mut yaw = 0.;
-        let mut drift = [0.; 2];
-        let mut start = self.position;
-        let mut carry_dt = dt;
-        if climb.is_none() && input.mover_velocity.is_none() && !input.keep_velocity && !self.sliding {
-            let (mut base, spin, translation) = support_velocity(if grounded { floor } else { None });
-            // The rider walks in air until contact. Sample a rotating
-            // belt's velocity field at that point, not the takeoff pose.
-            if grounded && !was_grounded && dt > 0. && (spin != 0. || base[0] != 0. || base[2] != 0.) {
-                if let Some(surface) = floor {
-                    let elapsed = landing.as_ref().map_or_else(
-                        || surface.touchdown_time(start[1], dims, incoming_y, end_vy, dt),
-                        |hit| hit.fraction * dt,
-                    );
-                    let dx = v[0].clamp(-speed_limit, speed_limit) * elapsed;
-                    let dz = v[2].clamp(-speed_limit, speed_limit) * elapsed;
+        let can_ride = climb.is_none() && input.mover_velocity.is_none() && !input.keep_velocity && !self.sliding;
+        let mut horizontal = |mut v: Vec3, surface: Option<Floor>, impact: Option<&BodyContact>| {
+            let mut yaw = 0.;
+            let mut drift = [0.; 2];
+            let mut start = self.position;
+            let mut carry_dt = dt;
+            if can_ride {
+                let (mut base, spin, translation) = support_velocity(surface);
+                if let Some(f) = surface.filter(|_| !was_grounded && dt > 0. && (spin != 0. || base[0] != 0. || base[2] != 0. || impact.is_some())) {
+                    let (elapsed, dx, dz) = if let Some(hit) = impact {
+                        (hit.fraction * dt, hit.position[0] - start[0], hit.position[2] - start[2])
+                    } else {
+                        let t = f.touchdown_time(start[1], dims, incoming_y, end_vy, dt);
+                        (t, v[0].clamp(-speed_limit, speed_limit) * t, v[2].clamp(-speed_limit, speed_limit) * t)
+                    };
                     start[0] += dx;
                     start[2] += dz;
                     base[0] += spin * dz;
                     base[2] -= spin * dx;
                     carry_dt -= elapsed;
                 }
+                drift = translation;
+                yaw = spin * carry_dt;
+                v[0] += base[0];
+                v[2] += base[2];
             }
-            drift = translation;
-            yaw = spin * carry_dt;
-            v[0] += base[0];
-            v[2] += base[2];
-        }
-        for c in &mut v {
-            *c = c.clamp(-speed_limit, speed_limit);
-        }
+            for c in &mut v {
+                *c = c.clamp(-speed_limit, speed_limit);
+            }
 
-        // Move.
-        let vy_move = airborne_vy.map_or(v[1], |vy0| (vy0 + v[1]) * 0.5);
-        let mut p = [start[0] + v[0] * carry_dt, start[1] + vy_move * dt, start[2] + v[2] * carry_dt];
-        if yaw.abs() > 1e-8 && yaw.is_finite() {
-            // With constant walking input and a fixed floor velocity field,
-            // horizontal velocity rotates at the floor's yaw rate. Integrate
-            // the arc, then clip its final tangent against contact normals.
-            let (sin, cos) = yaw.sin_cos();
-            let along = sin / yaw;
-            let across = (1. - cos) / yaw;
-            // A moving platform translates its rotation center. Only
-            // the velocity relative to that center follows the arc.
-            let x = v[0] - drift[0];
-            let z = v[2] - drift[1];
-            p[0] = start[0] + (drift[0] + along * x + across * z) * carry_dt;
-            p[2] = start[2] + (drift[1] + along * z - across * x) * carry_dt;
-            v[0] = drift[0] + cos * x + sin * z;
-            v[2] = drift[1] + cos * z - sin * x;
-            // Opposing translation and spin can cancel at the initial
-            // point but exceed the movement sweep budget later in the arc.
-            if drift != [0.; 2] {
-                for axis in [0, 2] {
-                    let limit = speed_limit * dt;
-                    p[axis] = p[axis].clamp(self.position[axis] - limit, self.position[axis] + limit);
-                    v[axis] = v[axis].clamp(-speed_limit, speed_limit);
+            // Move.
+            let mut p = [start[0] + v[0] * carry_dt, start[1], start[2] + v[2] * carry_dt];
+            if yaw.abs() > 1e-8 && yaw.is_finite() {
+                // With constant walking input and a fixed floor velocity field,
+                // horizontal velocity rotates at the floor's yaw rate. Integrate
+                // the arc, then clip its final tangent against contact normals.
+                let (sin, cos) = yaw.sin_cos();
+                let along = sin / yaw;
+                let across = (1. - cos) / yaw;
+                // A moving platform translates its rotation center. Only
+                // the velocity relative to that center follows the arc.
+                let x = v[0] - drift[0];
+                let z = v[2] - drift[1];
+                p[0] = start[0] + (drift[0] + along * x + across * z) * carry_dt;
+                p[2] = start[2] + (drift[1] + along * z - across * x) * carry_dt;
+                v[0] = drift[0] + cos * x + sin * z;
+                v[2] = drift[1] + cos * z - sin * x;
+                // Opposing translation and spin can cancel at the initial
+                // point but exceed the movement sweep budget later in the arc.
+                if drift != [0.; 2] {
+                    for axis in [0, 2] {
+                        let limit = speed_limit * dt;
+                        p[axis] = p[axis].clamp(self.position[axis] - limit, self.position[axis] + limit);
+                        v[axis] = v[axis].clamp(-speed_limit, speed_limit);
+                    }
                 }
             }
-        }
+            (p,v)
+        };
+        let surface = if grounded { floor } else { None };
+        let incoming = v;
+        let (mut p, mut v) = horizontal(v, surface, None);
+        let vy_move = airborne_vy.map_or(v[1], |vy0| (vy0 + v[1]) * 0.5);
+        p[1] += vy_move * dt;
         if let Some(y) = target_y {
             if self.position[1] <= y || !was_grounded {
                 // Touchdown, step up or standing: the root sits at hip height.
@@ -570,12 +580,19 @@ impl Motion {
                     let end = (-gravity * remaining).max(-TERMINAL_SPEED);
                     let drop = -0.5 * end * remaining;
                     let feet = position[1] - dims.root_half[1] - dims.leg;
-                    let support = support_at(position, dims.leg + drop, scratch)
+                    let support = floor_along(position, v, end, remaining, drop, dims.leg + drop, true, scratch)
                         .filter(|f| f.height <= feet + 1e-7);
                     if let Some(surface) = support {
+                        let mut contact = surface.touchdown(position, dims, v, end, remaining);
+                        contact.fraction = fraction + (1. - fraction) * contact.fraction;
+                        if can_ride {
+                            // Replace takeoff transport at the second impact. The
+                            // support callback samples at the original root pose.
+                            let mut relative = incoming;
+                            relative[1] = 0.;
+                            (p, v) = horizontal(relative, Some(surface), Some(&contact));
+                        }
                         if report_landing {
-                            let mut contact = surface.touchdown(position, dims, v, end, remaining);
-                            contact.fraction = fraction + (1. - fraction) * contact.fraction;
                             landing = Some(contact);
                         }
                         floor = Some(surface);
