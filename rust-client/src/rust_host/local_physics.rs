@@ -5052,9 +5052,12 @@ fn swept_trigger_contacts(
                         for target in targets {
                             let bounds=spin::sensor_bounds(other,target).unwrap_or_else(||
                                 swept_member_bounds(other,target).swept(sub3(other.pos,other.step_start)));
+                            let mut info=(0,false,false);
                             if area.overlaps(&bounds,TOUCH_MARGIN)
-                                && spin::sensor_pair(ctx,body,member,other,target,h) {
-                                insert_ordered_pair(contacts,member.id,target.id);
+                                && spin::sensor_pair(ctx,body,member,other,target,h,runs.as_ref().map(|_|&mut info)) {
+                                if let Some(map)=runs.as_deref_mut().filter(|_|info.0>0) {
+                                    record_visits(map,contacts,member.id,target.id,info);
+                                } else {insert_ordered_pair(contacts,member.id,target.id);}
                             }
                         }
                         continue;
@@ -5088,6 +5091,14 @@ fn swept_trigger_contacts(
                 if rotating && col.shape & precise::MESH != 0 {
                     if !col.can_touch || !area.overlaps(&col.bounds,TOUCH_MARGIN) { return; }
                     if let Some(mesh) = scene.mesh(ctx,col) {
+                        if let Some(map)=runs.as_deref_mut() {
+                            let post=geometry::PosedPrimitive {position:[0.;3],rotation:IDENTITY_ROT,
+                                size:sub3(col.bounds.max,col.bounds.min),shape:1};
+                            if let Some(info)=spin::sensor_visits(ctx,body,member,post,Some(&mesh)) {
+                                record_visits(map,contacts,member.id,&col.id,info);
+                                return;
+                            }
+                        }
                         if spin::sensor_mesh(body,member,&mesh,None,body.local_geometry(ctx,member.id).map(|(_,m)|m)) {
                             insert_ordered_pair(contacts,member.id,&col.id);
                         }
@@ -5095,9 +5106,15 @@ fn swept_trigger_contacts(
                     }
                 }
                 if rotating && col.shape & precise::MESH == 0 {
-                    if col.can_touch && area.overlaps(&col.bounds,TOUCH_MARGIN)
-                        && precise::posed(ctx,&col.id,col.shape,col.bounds)
-                            .is_some_and(|p|spin::sensor_fixed(ctx,body,member,p)) {
+                    if !col.can_touch || !area.overlaps(&col.bounds,TOUCH_MARGIN) {return;}
+                    let Some(p)=precise::posed(ctx,&col.id,col.shape,col.bounds) else {return};
+                    if let Some(map)=runs.as_deref_mut().filter(|_|ctx.borrow().nodes.class_name(&col.id)!=Some("Terrain")) {
+                        if let Some(info)=spin::sensor_visits(ctx,body,member,p,None) {
+                            record_visits(map,contacts,member.id,&col.id,info);
+                            return;
+                        }
+                    }
+                    if spin::sensor_fixed(ctx,body,member,p) {
                         insert_ordered_pair(contacts,member.id,&col.id);
                     }
                     return;
@@ -7443,12 +7460,17 @@ fn record_mesh_visits(
     if source.is_none() && target.is_none() { return false; }
     let Some(info) = geometry::FixedGeometry::translation_visits(
         &part,source,add3(part.position,delta),&post,target) else {return false};
+    record_visits(runs,contacts,a,b,info);
+    true
+}
+
+fn record_visits(runs:&mut HashMap<TouchPair,(usize,bool,bool)>,contacts:&mut BTreeSet<TouchPair>,
+    a:&str,b:&str,info:(usize,bool,bool)) {
     if info.0 != 0 && contacts.len() < MAX_ACTIVE_TOUCHES {
         let pair = if a<b {(a.to_owned(),b.to_owned())} else {(b.to_owned(),a.to_owned())};
         contacts.insert(pair.clone());
         runs.insert(pair,info);
     }
-    true
 }
 
 // A swept hit spanning adjacent substeps is one visit. A later sweep
@@ -14848,6 +14870,36 @@ mod tests {
                 assert(table.concat(list,",")=="fixed,moving",i..": "..table.concat(list,","))
             end
         "#).exec().unwrap();
+    }
+
+    #[test]
+    fn sensor_reports_repeated_rotating_beam_passes_in_one_lua_step() {
+        for fixed in [true,false] {
+            let (lua,_ctx,sched)=setup_world(Vec::new());
+            lua.globals().set("fixed",fixed).unwrap();
+            lua.load(r#"
+                workspace.Gravity=0
+                local beam=Instance.new("Part",workspace)
+                beam.CanCollide=false
+                beam.Position=Vector3.yAxis*40
+                beam.Size=Vector3.new(12,.1,.1)
+                local probe=Instance.new("Part",workspace)
+                probe.Anchored=fixed
+                probe.Size=Vector3.one*.1
+                probe.Position=beam.Position+Vector3.new(4,1,0)
+                if not fixed then probe.AssemblyLinearVelocity=Vector3.yAxis end
+                events={}
+                beam.Touched:Connect(function(p) if p==probe then table.insert(events,"+") end end)
+                beam.TouchEnded:Connect(function(p) if p==probe then table.insert(events,"-") end end)
+                beam.AssemblyAngularVelocity=Vector3.zAxis*950
+                workspace:StepPhysics(.004,if fixed then {beam} else {beam,probe})
+                assert(#beam:GetTouchingParts()==0)
+            "#).exec().unwrap();
+            let result=scheduler::step(&lua,&sched,Instant::now(),Duration::from_millis(50));
+            assert!(result.errors.is_empty());
+            let events:String=lua.load("return table.concat(events)").eval().unwrap();
+            assert_eq!(events,"+-+-","fixed={fixed}");
+        }
     }
 
     #[test]

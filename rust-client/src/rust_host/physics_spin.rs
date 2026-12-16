@@ -410,6 +410,94 @@ pub(super) fn sensor_fixed(
     })
 }
 
+// Keep the actual time offsets of both bodies. A pair of paths may
+// cross in space without touching at the same instant.
+#[derive(Default)]
+struct VisitTrace {
+    runs: usize,
+    starts: Option<bool>,
+    held: bool,
+    work: usize,
+}
+
+impl VisitTrace {
+    fn segment(&mut self, a:Flight, b:Flight, dt:f64, left:Option<&geometry::FixedGeometry>,
+        right:Option<&geometry::FixedGeometry>) -> Option<()> {
+        let rate = |f:Flight| f.tumble.as_ref().map_or_else(||len3(f.angular),|s|s.angular_bounds().0);
+        let speed = a.speed_bound()+b.speed_bound()+len3(sub3(a.linear,b.linear));
+        let mut steps = ((rate(a)+rate(b))*dt/(std::f64::consts::PI/16.)).ceil();
+        if left.is_some() || right.is_some() {
+            let width=a.part.size.into_iter().chain(b.part.size).fold(f64::INFINITY,f64::min);
+            steps=steps.max((speed*dt/width).ceil());
+        }
+        let count=steps.clamp(1.,128.) as usize;
+        let h=dt/count as f64;
+        let sample=|f:Flight,t|f.sample(t,&mut SpinCursor::default()).0;
+        let within=|t,margin,work:&mut usize| {
+            let (p,q)=(sample(a,t),sample(b,t));
+            match (left,right) {
+                (Some(x),Some(y))=>y.mesh_within(&x.at_pose(&precise::relative_to(&q,&p)),margin,work),
+                (Some(x),None)=>x.within_motion(&precise::relative_to(&p,&q),margin,work),
+                (None,Some(y))=>y.within_motion(&precise::relative_to(&q,&p),margin,work),
+                (None,None)=>geometry::FixedGeometry::primitives_within(&p,&q,margin),
+            }
+        };
+        let mut hit=within(0.,0.,&mut self.work)?;
+        self.starts.get_or_insert(hit);
+        self.runs+=usize::from(hit && !self.held);
+        let mut budget=256;
+        for i in 0..count {
+            let t=h*i as f64;
+            let next=within(t+h,0.,&mut self.work)?;
+            if !hit && next {
+                self.runs+=1;
+            } else if !hit {
+                if left.is_none() && right.is_none() {
+                    let advance=|f:Flight| Flight {offset:f.offset+t,..f};
+                    self.runs+=usize::from(sensor_crosses(advance(a),advance(b),h));
+                } else {
+                    // The maximum distance either surface can close over
+                    // half this interval bounds a missed short visit.
+                    let mut pending=[(0.,0.);40];
+                    pending[0]=(t,t+h);
+                    let mut n=1;
+                    while n>0 {
+                        if budget==0 {return None;}
+                        budget-=1;
+                        n-=1;
+                        let (lo,hi)=pending[n];
+                        let mid=(lo+hi)*0.5;
+                        let margin=speed*(hi-lo)*0.5;
+                        if !within(mid,margin,&mut self.work)? {continue;}
+                        if margin<=1e-7 || within(mid,0.,&mut self.work)? {
+                            self.runs+=1;
+                            break;
+                        }
+                        if n+2>pending.len() {return None;}
+                        pending[n]=(mid,hi);
+                        pending[n+1]=(lo,mid);
+                        n+=2;
+                    }
+                }
+            }
+            hit=next;
+        }
+        self.held=hit;
+        Some(())
+    }
+}
+
+pub(super) fn sensor_visits(ctx:&world::WorldRef, body:&SimulatedAssembly, member:MemberView<'_>,
+    fixed:Solid, target:Option<&geometry::FixedGeometry>)->Option<(usize,bool,bool)> {
+    let mut trace=VisitTrace::default();
+    let source=body.local_geometry(ctx,member.id).map(|(_,m)|m);
+    let post=Flight {part:fixed,center:fixed.position,linear:[0.;3],angular:[0.;3],offset:0.,tumble:None};
+    for step in body.arcs.as_ref()?.iter() {
+        trace.segment(step.flight(member),post,step.duration,source,target)?;
+    }
+    Some((trace.runs,trace.starts?,trace.held))
+}
+
 pub(super) fn sensor_pair(
     ctx: &world::WorldRef,
     a: &SimulatedAssembly,
@@ -417,7 +505,9 @@ pub(super) fn sensor_pair(
     b: &SimulatedAssembly,
     n: MemberView<'_>,
     h: f64,
+    mut visits: Option<&mut (usize,bool,bool)>,
 ) -> bool {
+    let mut trace=VisitTrace::default();
     // Intersect time intervals, not just spatial paths.
     let straight = |body: &SimulatedAssembly, member: MemberView<'_>| {
         let part = precise::sensor(body, member);
@@ -453,6 +543,15 @@ pub(super) fn sensor_pair(
                 Flight { offset: t, ..f }
             };
             let (p, q) = (at(x, a, m), at(y, b, n));
+            if visits.is_some() {
+                if trace.segment(p,q,dt,first,second).is_some() {
+                    if end_x <= end_y {i+=1;}
+                    if end_y <= end_x {j+=1;}
+                    continue;
+                }
+                visits=None;
+                if trace.runs>0 {return true;}
+            }
             let hit = if let Some((mesh, flip, source)) = mesh {
                 let (moving, other) = if flip { (q, p) } else { (p, q) };
                 let relative = sub3(other.linear, moving.linear);
@@ -484,7 +583,10 @@ pub(super) fn sensor_pair(
             j += 1;
         }
     }
-    false
+    if let Some(out)=visits {
+        *out=(trace.runs,trace.starts.unwrap_or(false),trace.held);
+    }
+    trace.runs>0
 }
 
 fn owned_inertia(part:&Solid,offset:[f64;3]) -> ([f64;3],[[f64;3];3]) {
