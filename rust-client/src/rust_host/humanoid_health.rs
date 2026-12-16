@@ -270,23 +270,29 @@ pub(super) fn neck_before(
     if !hierarchy {
         return None;
     }
-    let mut part = std::borrow::Cow::Borrowed(id);
-    if matches!(class, "Attachment" | "Bone") {
-        for _ in 0..256 {
-            part = w.nodes.live_parent_str(&part)?;
-            if !matches!(w.nodes.live_class_name(&part)?, "Attachment" | "Bone") {
-                break;
-            }
-        }
+    let nested_neck = |root: &str, h: &str| {
+        world::world_descendants(&w, root).into_iter()
+            .filter(|j| w.nodes.name_matches(j, "Neck"))
+            .find_map(|j| capture(&j).filter(|(_, humanoid)| humanoid == h))
+    };
+    // A container can carry the joint out of the rig even though the
+    // endpoints stay put. Ignore containers outside a character.
+    if matches!(class, "Folder" | "Model") {
+        let h = world::live_attachment_path(&w, id).skip(1)
+            .filter(|p| w.nodes.live_class_name(p) == Some("Model"))
+            .find_map(|p| w.first_child_of_class(p, "Humanoid"))?;
+        return nested_neck(id, &h);
     }
+    let part = world::live_attachment_path(&w, id)
+        .find(|p| !matches!(w.nodes.live_class_name(p), Some("Attachment" | "Bone")))?;
     if !matches!(
-        w.nodes.header_name(&part)?.as_ref(),
+        w.nodes.header_name(part)?.as_ref(),
         "Head" | "Torso" | "UpperTorso"
     ) {
         return None;
     }
-    let model = w.nodes.live_parent_str(&part)?;
-    w.first_child_of_class(&model, "Humanoid")?;
+    let model = w.nodes.live_parent_str(part)?;
+    let h = w.first_child_of_class(&model, "Humanoid")?;
     // A neck may live on either endpoint, or directly on the character.
     if let Some(neck) = w
         .first_child_named(&model, "Neck")
@@ -305,7 +311,9 @@ pub(super) fn neck_before(
             return Some(neck);
         }
     }
-    None
+    // A sibling with the same name can hide the actual joint, which
+    // may also be nested inside a folder rather than a direct child.
+    nested_neck(&model, &h)
 }
 
 pub(super) fn check_neck(

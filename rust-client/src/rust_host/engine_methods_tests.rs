@@ -1378,6 +1378,47 @@ fn single_collider_separates_physics_from_avatar_queries() -> Result<()> {
 }
 
 #[test]
+fn avatar_requires_neck_follows_deep_sockets_and_shadowed_joints() -> Result<()> {
+    let (lua, _ctx) = setup()?;
+    lua.load(r#"
+        local function rig()
+            local m = game.Players:CreateHumanoidModelFromDescriptionAsync(
+                Instance.new("HumanoidDescription"), Enum.HumanoidRigType.R15)
+            m.Parent = workspace
+            m.Humanoid.BreakJointsOnDeath = false
+            return m.Humanoid, m:FindFirstChild("Neck", true)
+        end
+        local h, neck = rig()
+        local parent = h.Parent.Head
+        for i = 1,270 do parent = Instance.new("Attachment", parent) end
+        neck.Attachment1.Parent = parent
+        assert(h.Health > 0, "connected deep socket")
+        neck.Attachment1.Parent = nil
+        assert(h.Health == 0, "detached deep socket")
+        local other, link = rig()
+        local holder = Instance.new("Folder", other.Parent.Head)
+        link.Parent = holder
+        assert(other.Health > 0, "joint still inside character")
+        holder.Parent = nil
+        assert(other.Health == 0, "joint left with its folder")
+        local shadowed, joint = rig()
+        local folder = Instance.new("Folder", shadowed.Parent)
+        local decoy = Instance.new("StringValue", joint.Parent)
+        decoy.Name = "Neck"
+        joint.Parent = folder
+        assert(shadowed.Health > 0, "joint moved within character")
+        joint.Attachment1.Parent = nil
+        assert(shadowed.Health == 0, "hidden joint lost its socket")
+        local optional, loose = rig()
+        optional.RequiresNeck = false
+        local group = Instance.new("Model", optional.Parent)
+        loose.Parent = group
+        group.Parent = nil
+        assert(optional.Health > 0, "optional joint removed with model")
+    "#).exec()
+}
+
+#[test]
 fn avatar_requires_neck_observes_transient_disconnects_and_opt_out() -> Result<()> {
     let (lua, _ctx) = setup()?;
     lua.load(r#"
