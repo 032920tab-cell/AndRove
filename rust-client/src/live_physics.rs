@@ -431,6 +431,7 @@ pub struct LivePhysicsSimulator {
     job_scheduler: PhysicsJobScheduler,
     last_call_at: Option<f64>,
     last_frame_at: Option<f64>,
+    contact_path: Vec<[f64;3]>,
     invalidated: bool,
 }
 
@@ -504,6 +505,7 @@ impl LivePhysicsSimulator {
             job_scheduler: PhysicsJobScheduler::default(),
             last_call_at: None,
             last_frame_at: None,
+            contact_path: Vec::new(),
             invalidated: false,
         })
     }
@@ -749,6 +751,8 @@ impl LivePhysicsSimulator {
         let params = self.motion_params();
         self.sync_motion_from_body();
         self.motion.contacts = 0;
+        self.contact_path.clear();
+        self.contact_path.push(self.motion.position);
         for step in 0..clock.fixed_steps {
             if cutoff == Some(step) {
                 if let Some(window) = walk.as_mut() {
@@ -757,6 +761,9 @@ impl LivePhysicsSimulator {
                 input.move_dir = [0.; 3];
             }
             self.step_motion(&dims, &params, &input);
+            if self.contact_path.last()!=Some(&self.motion.position) {
+                self.contact_path.push(self.motion.position);
+            }
         }
         if self.flying {
             self.motion.grounded = false;
@@ -4317,6 +4324,16 @@ impl LocalPrediction {
     /// The newest predicted root pose, sent or not.
     pub fn last_frame(&self) -> Option<&PredictionFrame> {
         self.frame.as_ref()
+    }
+
+    // Use only physical movement from this tick, never a chord between
+    // received poses or across a script pivot, seat weld or rewind.
+    pub(crate) fn contact_path(&self) -> &[[f64;3]] {
+        if self.server_authority || self.seated_on.is_some() { return &[]; }
+        let Some(frame) = self.frame.as_ref().filter(|f| !f.pivoted && f.fixed_steps>0) else { return &[] };
+        let Some(sim) = self.simulator.as_ref() else { return &[] };
+        if sim.contact_path.last()!=Some(&frame.position) { return &[]; }
+        &sim.contact_path
     }
 
     /// The own character is in a `Workspace.AuthorityMode = Server` place:

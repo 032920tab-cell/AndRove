@@ -374,10 +374,11 @@ impl OwnedPartPoses {
         parents: &HashMap<String, String>,
         root_workspace: &str,
         parts: &[crate::character_contacts::CharacterPart],
+        path: &[[f64;3]],
         now: f64,
     ) -> Vec<Vec<u8>> {
         self.simulation
-            .character_contacts(view, parents, root_workspace, parts, now)
+            .character_contacts_along(view, parents, root_workspace, parts, path, now)
     }
     /// The seats the own character touches now.
     pub fn seat_contacts(&self, view: &WorldView) -> Vec<String> {

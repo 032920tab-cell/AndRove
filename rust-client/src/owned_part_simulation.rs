@@ -401,6 +401,7 @@ impl Simulation {
     /// reliable channel 7 contact packet a real client sends for the parts it
     /// simulates. `parts` empty (no character, not owned) forgets every
     /// contact without inventing ends, like a stream-out.
+    #[cfg(test)]
     pub fn character_contacts(
         &mut self,
         view: &WorldView,
@@ -408,6 +409,13 @@ impl Simulation {
         root_workspace: &str,
         parts: &[CharacterPart],
         now: f64,
+    ) -> Vec<Vec<u8>> {
+        self.character_contacts_along(view,parents,root_workspace,parts,&[],now)
+    }
+
+    pub fn character_contacts_along(
+        &mut self, view:&WorldView, parents:&HashMap<String,String>, root_workspace:&str,
+        parts:&[CharacterPart], path:&[[f64;3]], now:f64,
     ) -> Vec<Vec<u8>> {
         let c = &mut self.character;
         c.parts = parts.len();
@@ -440,6 +448,16 @@ impl Simulation {
         let kept = guid_pairs(&c.active);
         c.reports.forget(|pair| kept.contains(pair));
         let root = parts[0].pose.position;
+        let end = path.last().copied().unwrap_or(root);
+        let mut low = root;
+        let mut high = root;
+        for point in path {
+            for k in 0..3 {
+                let p = root[k]+(point[k]-end[k]);
+                low[k] = low[k].min(p);
+                high[k] = high[k].max(p);
+            }
+        }
         let reach = parts
             .iter()
             .map(|p| {
@@ -463,7 +481,10 @@ impl Simulation {
                 continue;
             }
             let Some(bounds) = target.bounds else { continue };
-            let d: f64 = (0..3).map(|i| (bounds.center[i] - root[i]).powi(2)).sum();
+            let d: f64 = (0..3).map(|i| {
+                let p = bounds.center[i];
+                (p-p.clamp(low[i],high[i])).powi(2)
+            }).sum();
             let half: f64 = bounds.half_size.iter().map(|v| v * v).sum();
             if d.sqrt() > reach + half.sqrt() + COLLIDE_CONTACT_MARGIN {
                 // Out of reach: a pair that was touching has separated
@@ -524,7 +545,23 @@ impl Simulation {
                 if overlap {
                     updated.insert(pair.clone(), (part.generation, target_generation));
                 }
-                if overlap != c.active.contains_key(&pair) {
+                let active = c.active.contains_key(&pair);
+                if !active && !overlap && !solid && !seat && path.len()>1 {
+                    let position = |p:[f64;3]| std::array::from_fn(|k| part.pose.position[k]+(p[k]-end[k]));
+                    let crossed = path.windows(2).any(|segment| {
+                        let start = PartFrame { id:0, position:position(segment[0]),rotation:part.pose.rotation,
+                            linear:[0.;3],angular:[0.;3] };
+                        target.overlaps(&PosedPrimitive {position:start.position,..part.pose}) ||
+                            crate::rust_host::frame_phases::local_physics::owned_sensor_crosses(
+                                &start,position(segment[1]),part.pose.size,1.,target,part.pose.shape)
+                    });
+                    if crossed {
+                        if let Some(first) = parse_guid(&part.id) {
+                            transitions.extend([(first,other,true),(first,other,false)]);
+                        }
+                    }
+                }
+                if overlap != active {
                     let Some(first) = parse_guid(&part.id) else { continue };
                     transitions.push((first, other, overlap));
                     if c.samples.len() < 8 {
@@ -2501,6 +2538,34 @@ mod scene_cache_tests {
         // server's part is never sent.
         assert_eq!(sent.iter().take_while(|n| **n == 1).count(), 16, "{sent:?}");
         assert!(sent[16..].iter().all(|n| *n == 0), "{sent:?}");
+    }
+
+    #[test]
+    fn character_touch_uses_physics_segments_not_teleport_chords() {
+        let store = created(json!([
+            {"id":"1:1","class_name":"Workspace","received_creation_complete":true,"properties":{}},
+            {"id":"1:8","class_name":"Part","parent":"1:1","received_creation_complete":true,
+             "properties":{"Anchored":true,"CanTouch":true,"CanCollide":false,"Shape":1,"Size":{"$vector3":[0.1,1,1]},
+                "CFrame":{"position":[0,2,0],"rotation_id":2}}},
+            {"id":"1:9","class_name":"TouchTransmitter","parent":"1:8","properties":{}},
+            {"id":"2:5","class_name":"Part","parent":"1:1","properties":{}}
+        ]));
+        let parents = HashMap::from([("Part".into(),"BasePart".into())]);
+        let limb = |x| CharacterPart { id:"2:5".into(),generation:4,
+            pose:PosedPrimitive {position:[x,2.,0.],rotation:[1.,0.,0.,0.,1.,0.,0.,0.,1.],size:[0.5;3],shape:1} };
+        let mut sim = Simulation::default();
+        let view = store.view();
+        for (time,x,path) in [
+            (1.,-4.,vec![]),(2.,4.,vec![]),
+            (3.,-4.,vec![[4.,0.,0.],[4.,0.,3.],[-4.,0.,3.],[-4.,0.,0.]])
+        ] {
+            assert!(sim.character_contacts_along(&view,&parents,"1:1",&[limb(x)],&path,time).is_empty());
+        }
+        let packets = sim.character_contacts_along(&view,&parents,"1:1",&[limb(4.)],
+            &[[-4.,0.,0.],[4.,0.,0.]],4.);
+        assert_eq!(packets,vec![rove_client_core::replication_out::contact_state_batch(
+            &[((2,5),(1,8),4)]).unwrap()]);
+        assert_eq!((sim.character.begins,sim.character.ends,sim.character.active.len()),(1,1,0));
     }
 
     #[test]

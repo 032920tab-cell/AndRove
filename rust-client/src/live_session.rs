@@ -2140,7 +2140,7 @@ impl ReceivedWorld {
             .or_default()
             .observe(stage);
         let stage = Instant::now();
-        self.prepare_character_contacts(&view, &player, local_owner);
+        self.prepare_character_contacts(&view, &player, local_owner, frame.is_some());
         self.stage_timings
             .entry("character_contacts")
             .or_default()
@@ -2172,6 +2172,7 @@ impl ReceivedWorld {
         view: &rove_client_core::world::WorldView,
         player: &str,
         local_owner: u64,
+        advanced: bool,
     ) {
         let guid = |id: u64| format!("{}:{}", id >> 32, id as u32);
         let posed = (local_owner != u64::MAX && !self.prediction.server_authority())
@@ -2198,6 +2199,7 @@ impl ReceivedWorld {
         for packet in
             self.owned_parts
                 .character_contacts(view, &self.rpc_class_parents, &workspace, &parts,
+                    if advanced { self.prediction.contact_path() } else { &[] },
                     self.prediction_started.elapsed().as_secs_f64())
         {
             if self.ready_character_contacts.len() < 1024 {
