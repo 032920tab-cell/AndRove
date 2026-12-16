@@ -849,6 +849,29 @@ fn sweep_body_sides(
         let mut best = None;
         for &id in scratch.iter() {
             let shape = world.collider(id);
+            // Sweeping a vertical capsule against a yawed box is equivalent
+            // to sweeping one sphere against the box extended by the capsule
+            // axis. This closes gaps between samples on thin rails and avoids
+            // repeating the same cast up a tall wall.
+            if shape.kind == crate::collision_world::ShapeKind::Block
+                && shape.rotation[1] == 0. && shape.rotation[7] == 0.
+            {
+                let half_axis = 0.5 * (ys[count - 1] - ys[0]);
+                let mut extended = *shape;
+                extended.half[1] += half_axis;
+                let mut center = [start[0], ys[0] + half_axis, start[2]];
+                if let Some((t, n)) = extended.sphere_impact(center, dir, radius, limit) {
+                    if n[1].abs() < 0.3 && dir[0] * n[0] + dir[2] * n[2] < -1e-9 {
+                        // Map the hit on the extended face back to the actual
+                        // collider so contact forces use the correct lever arm.
+                        let y = center[1] + dir[1] * t - radius * n[1];
+                        center[1] += y.clamp(shape.minimum[1], shape.maximum[1]) - y;
+                        limit = t;
+                        best = Some((id, center, n));
+                    }
+                }
+                continue;
+            }
             for &y in &ys[..count] {
                 let center = [start[0], y, start[2]];
                 if let Some((t, n)) = shape.sphere_impact(center, dir, radius, limit) {
@@ -1045,12 +1068,43 @@ mod tests {
     }
 
     #[test]
+    fn fast_mover_hits_rotated_rails_between_body_samples_but_clears_a_door() {
+        let c = std::f64::consts::FRAC_1_SQRT_2;
+        let rot = [c, 0., -c, 0., 1., 0., c, 0., c];
+        let rail = Collider::new(ShapeKind::Block, [2.05 * c, 3.125, 2.05 * c],
+            rot, [0.1, 0.05, 16.], false).unwrap();
+        let mut cmd = input([0.; 3]);
+        cmd.mover_velocity = Some([1200. * c, 0., 1200. * c]);
+        let mut m = Motion::new([0., 3., 0.], [0.; 3], true);
+        let mut rail_hit = None;
+        m.step_with_contacts(&floor_world(vec![rail]), &r15(), &params(), &cmd, DT, &mut vec![],
+            false, false, |_| ([0.; 3], 0., [0.; 2]), |id, hit| {
+                if id == 1 { rail_hit = hit; }
+            });
+        let hit = rail_hit.unwrap();
+        assert!((3.1 - 1e-8..=3.15 + 1e-8).contains(&hit.point[1]));
+        assert!((hit.fraction - 0.25).abs() < 1e-6);
+        assert!((m.position[0] - 1.25 * c).abs() < 1e-5, "{m:?}");
+        assert!((m.position[2] - 1.25 * c).abs() < 1e-5);
+
+        let door = floor_world(vec![
+            block([2., 3., -1.26], [0.1, 6., 1.]),
+            block([2., 3., 1.26], [0.1, 6., 1.]),
+            block([2., 5.51, 0.], [0.1, 1., 2.]),
+        ]);
+        cmd.mover_velocity = Some([1200., 0., 0.]);
+        let mut m = Motion::new([0., 3., 0.], [0.; 3], true);
+        m.step(&door, &r15(), &params(), &cmd, DT, &mut vec![]);
+        assert_eq!(m.position, [5., 3., 0.]);
+    }
+
+    #[test]
     fn fast_mover_slides_along_thin_walls_and_stops_in_a_corner() {
         let wall = block([2.05, 4., 0.], [0.1, 8., 20.]);
         let mut cmd = input([0.; 3]);
         cmd.mover_velocity = Some([1200., 0., 960.]);
         for corner in [false, true] {
-            let mut obstacles = vec![wall.clone()];
+            let mut obstacles = vec![wall];
             if corner {
                 obstacles.push(block([0., 4., 3.05], [20., 8., 0.1]));
             }
