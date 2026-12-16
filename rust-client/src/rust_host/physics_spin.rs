@@ -199,6 +199,31 @@ pub(super) fn walker_bounds(body: &SimulatedAssembly, bounds: Aabb3) -> Aabb3 {
     area
 }
 
+/// Split the last recorded flight at a character impact. Leave the center
+/// at its translated endpoint: the impulse correction adds the change in
+/// linear travel separately. Never rewind through a later solved collision.
+pub(super) fn split_walker_flight(body: &mut SimulatedAssembly, time: f64, duration: f64) -> bool {
+    let Some(step) = body.arcs.as_ref().and_then(|path| path.last()) else { return false };
+    if time < step.start || time >= duration || (step.start + step.duration - duration).abs() > 1e-8 {
+        return false;
+    }
+    let flight = Flight {
+        tumble: step.tumble.as_deref().copied(), offset: 0.,
+        part: Solid { position: step.pos, rotation: step.rot, size: [0.; 3], shape: 1 },
+        center: step.center, linear: step.linear, angular: step.angular,
+    };
+    let elapsed = time - step.start;
+    let (pose, angular) = flight.sample(elapsed, &mut SpinCursor::default());
+    let before = body.rot;
+    body.rot = pose.rotation;
+    body.ang_vel = angular;
+    body.keep_center(before);
+    if let Some(step) = body.arcs.as_mut().and_then(|path| path.last_mut()) {
+        step.duration = elapsed;
+    }
+    true
+}
+
 pub(super) struct WalkerImpact {
     pub fraction: f64,
     pub normal: [f64; 3],

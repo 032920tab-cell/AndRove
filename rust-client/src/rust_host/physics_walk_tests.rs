@@ -2205,12 +2205,22 @@ fn spinning_beam_hits_a_stationary_torso_between_clear_endpoints() {
         end)
         steps(1)
         pushed=root.AssemblyLinearVelocity.Z
+        carried=root.Position.Z
+        finalSpin=beam.AssemblyAngularVelocity.Y
+        finalRight=beam.CFrame.RightVector
+        beamDelta=beam.Position-v(4,3.125,0)
+        beamSpeed=beam.AssemblyLinearVelocity
     "#,r#"
         assert(contact,"spinning beam missed stationary character")
         local expected=(math.pi/4-math.asin(.8/4))/(30*math.pi)
         assert(math.abs(contact.Time-expected)<.00001,tostring(contact.Time))
         assert(contact.Normal.Z>.95,tostring(contact.Normal))
         assert(pushed>0,tostring(pushed))
+        local remaining=1/60-contact.Time
+        assert(math.abs(carried-pushed*remaining)<.001,tostring(carried))
+        assert((beamDelta-beamSpeed*remaining).Magnitude<.001,tostring(beamDelta))
+        local angle=-math.pi/4+30*math.pi*contact.Time+finalSpin*remaining
+        assert(math.abs(finalRight.Z+math.sin(angle))<.001,tostring(finalRight))
     "#);
 }
 

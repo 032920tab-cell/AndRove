@@ -106,16 +106,24 @@ impl BodyHit {
         if speed < 0. && dot3(torque, torque) > 1e-16 {
             if let Some((ctx, _, _)) = limits { object.ensure_inertia(ctx); }
         }
+        let split = rotating.is_some() && speed < 0. && time < 1.
+            && spin::split_walker_flight(object, time * substep, substep);
         let spin = object.spin(torque);
         let effective = inverse + dot3(torque, spin).max(0.);
         // A straight flight was integrated through the contact. Only the
         // remaining interval picks up the new linear and angular velocities.
         // Keep any initial penetration correction independent of the impulse.
-        let remaining = if rotating.is_none() && object.ang_vel == [0.; 3]
+        let remaining = if split {
+            substep * (1. - time)
+        } else if rotating.is_none() && object.ang_vel == [0.; 3]
             && speed < 0. && effective > inverse {
             (substep * (1. - time)).min(depth / -speed)
         } else { 0. };
-        let separation = (depth + speed * remaining) / inverse - speed * remaining / effective;
+        let separation = if split {
+            -speed * remaining / effective
+        } else {
+            (depth + speed * remaining) / inverse - speed * remaining / effective
+        };
         let mut blocked = 0.;
         if normal[1].abs() < 1e-6 {
             if let Some((ctx, cols, filter)) = limits {
@@ -131,6 +139,14 @@ impl BodyHit {
             rider.lin_vel = add3(rider.lin_vel, scale3(response, -speed / effective));
             object.lin_vel = add3(object.lin_vel, scale3(push, -speed / effective));
             if remaining > 0. {
+                if split {
+                    // Sensors and moving walk targets must see the new arc,
+                    // starting at the impact rather than the end of the step.
+                    let endpoint = object.pos;
+                    object.pos = sub3(endpoint, scale3(object.lin_vel, remaining));
+                    spin::record(object, time * substep, remaining, false);
+                    object.pos = endpoint;
+                }
                 integrate_rotation(object, remaining);
                 object.step_extents = world_extents(&object.rot, object.collision_half());
             }
