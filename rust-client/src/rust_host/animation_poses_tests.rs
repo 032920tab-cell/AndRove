@@ -148,8 +148,24 @@ fn blend_graph_samples_adjacent_motion_and_clamps_position() {
         movement:Play(0)
     "#).exec().unwrap();
     for (name,x) in [("Idle",0.),("Walk",4.),("Run",12.)] {
-        complete(&lua,name,clip(x));
+        let mut data = clip(x);
+        if name == "Run" {
+            for key in data["keyframes"].as_array_mut().unwrap() {
+                key["poses"].as_array_mut().unwrap().push(pose(&["Root","Arm","Toe"],0.));
+            }
+        }
+        complete(&lua,name,data);
     }
+    lua.load(r#"
+        local toe=Instance.new("Bone",arm)
+        toe.Name="Toe"
+        assert(table.concat(movement:GetTargetNames(),",")=="Arm,Bone,Toe")
+        assert(movement:GetTargetInstance("Toe")==toe)
+        movement:SetTargetInstance("Toe",bone)
+        assert(movement:GetTargetInstance("Toe")==bone)
+        movement:SetTargetInstance("Toe",nil)
+        assert(movement:GetTargetInstance("Toe")==toe)
+    "#).exec().unwrap();
     step(&lua,&ctx,1.);
     lua.load("assert(math.abs(joint.Transform.X-1)<.001);movement:AdjustSpeed(0)").exec().unwrap();
     for (position,x) in [(0.75,4.),(-1.,0.),(2.,6.),(0.5,2.)] {

@@ -1207,6 +1207,13 @@ impl TrackState {
     fn timeline(&self) -> &str {
         self.graph_source.as_ref().map_or(&self.reference, |source| &source.id)
     }
+
+    fn clip_ids(&self) -> impl Iterator<Item = &str> {
+        let blend = self.graph_source.as_ref().and_then(|g| g.blend.as_ref());
+        std::iter::once(self.timeline()).chain(
+            blend.into_iter().flat_map(|b| b.stops.iter().skip(1).map(|(_, id)| id.as_str()))
+        )
+    }
 }
 
 fn prune_sounds(sounds: &mut Vec<SoundState>, reclaim_idle: bool) {

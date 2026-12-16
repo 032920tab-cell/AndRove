@@ -79,11 +79,22 @@ fn names(poses: &animation_clip::PoseData) -> impl Iterator<Item = (&str, Kind)>
             _ => None,
         }))
 }
-fn clip(lua: &Lua, t: &TrackState) -> Option<Rc<animation_clip::Clip>> {
-    lua.app_data_ref::<Store>()?
-        .animation_clips
-        .get(t.timeline())
-        .cloned()
+fn target_kind(store: &Store, t: &TrackState, name: &str) -> mlua::Result<Option<Kind>> {
+    let mut found = None;
+    let mut loaded = false;
+    for clip in t.clip_ids().filter_map(|id| store.animation_clips.get(id)) {
+        loaded = true;
+        let poses = clip.poses();
+        for (key, kind) in names(&poses) {
+            if key != name { continue; }
+            if found.is_some_and(|previous| previous != kind) {
+                return Err(err("Ambiguous animation target"));
+            }
+            found = Some(kind);
+        }
+    }
+    if !loaded { return Err(err("Animation is not loaded")); }
+    Ok(found)
 }
 
 fn track_rig(lua: &Lua, t: &TrackState) -> mlua::Result<Option<Rc<Rig>>> {
@@ -98,48 +109,49 @@ fn track_rig(lua: &Lua, t: &TrackState) -> mlua::Result<Option<Rc<Rig>>> {
 // A single Instance cannot describe two different bindings. The default
 // player can still animate all matches; don't return an arbitrary one.
 fn current(lua: &Lua, t: &TrackState, name: &str) -> mlua::Result<Option<Rc<str>>> {
-    let Some(clip) = clip(lua, t) else {
-        return Ok(None);
-    };
-    let poses = clip.poses();
-    let Some(kind) = names(&poses)
-        .find(|(key, _)| *key == name)
-        .map(|(_, kind)| kind)
-    else {
-        return Ok(None);
-    };
+    let Some(store) = lua.app_data_ref::<Store>() else { return Ok(None) };
+    let Ok(Some(kind)) = target_kind(&store, t, name) else { return Ok(None) };
     let Some(rig) = track_rig(lua, t)? else {
         return Ok(None);
     };
     if let Some(id) = t.targets.as_ref().and_then(|m| m.get(name)) {
         return Ok(resolve(&t.world, &rig, id, kind).map(|_| id.clone()));
     }
-    let mut matches = poses
-        .channels
-        .iter()
-        .filter(|c| c.path.last().is_some_and(|n| n == name))
-        .filter_map(|c| joints(&t.world, &rig, t, &c.path))
-        .chain(
-            poses
-                .numbers
-                .iter()
-                .filter(|c| matches!(&*c.path,[..,_,n,_] if n.as_ref()==name))
-                .filter_map(|c| faces(&t.world, &rig, t, &c.path)),
-        )
-        .flatten();
-    let Some(first) = matches.next() else {
-        return Ok(None);
-    };
-    Ok(matches.all(|id| id == first).then(|| first.clone()))
+    let mut result: Option<Rc<str>> = None;
+    for clip in t.clip_ids().filter_map(|id| store.animation_clips.get(id)) {
+        let poses = clip.poses();
+        let matches = poses
+            .channels
+            .iter()
+            .filter(|c| c.path.last().is_some_and(|n| n == name))
+            .filter_map(|c| joints(&t.world, &rig, t, &c.path))
+            .chain(
+                poses
+                    .numbers
+                    .iter()
+                    .filter(|c| matches!(&*c.path,[..,_,n,_] if n.as_ref()==name))
+                    .filter_map(|c| faces(&t.world, &rig, t, &c.path)),
+            )
+            .flatten();
+        for id in matches {
+            if result.as_ref().is_some_and(|first| first != id) { return Ok(None); }
+            result.get_or_insert_with(|| id.clone());
+        }
+    }
+    Ok(result)
 }
 
 pub(in crate::rust_host::playback) fn add_methods<M: UserDataMethods<TrackHandle>>(m: &mut M) {
     m.add_method("GetTargetNames", |lua, track, ()| {
-        let Some(clip) = clip(lua, &track.state.borrow()) else {
-            return lua.create_table();
-        };
-        let poses = clip.poses();
-        let unique = names(&poses).map(|(s, _)| s).collect::<BTreeSet<_>>();
+        let t = track.state.borrow();
+        let Some(store) = lua.app_data_ref::<Store>() else { return lua.create_table() };
+        let mut unique = BTreeSet::new();
+        for clip in t.clip_ids().filter_map(|id| store.animation_clips.get(id)) {
+            let poses = clip.poses();
+            for (name, _) in names(&poses) {
+                if !unique.contains(name) { unique.insert(name.to_owned()); }
+            }
+        }
         lua.create_sequence_from(unique)
     });
     m.add_method("GetTargetInstance", |lua, track, name: String| {
@@ -167,15 +179,9 @@ pub(in crate::rust_host::playback) fn add_methods<M: UserDataMethods<TrackHandle
             let id = world::instance_id(&target)
                 .filter(|_| world::instance_belongs_to(&target, &t.world))
                 .ok_or_else(|| err("Expected an Instance in this world"))?;
-            let clip = clip(lua, &t).ok_or_else(|| err("Animation is not loaded"))?;
-            let poses = clip.poses();
-            let mut matches = names(&poses).filter(|(key, _)| *key == name);
-            let (_, kind) = matches
-                .next()
-                .ok_or_else(|| err("Unknown animation target"))?;
-            if matches.any(|(_, other)| other != kind) {
-                return Err(err("Ambiguous animation target"));
-            }
+            let store = lua.app_data_ref::<Store>().ok_or_else(|| err("Animation is not loaded"))?;
+            let kind = target_kind(&store, &t, &name)?.ok_or_else(|| err("Unknown animation target"))?;
+            drop(store);
             let rig = track_rig(lua, &t)?.ok_or_else(|| err("Animator has no active rig"))?;
             if resolve(&t.world, &rig, &id, kind).is_none() {
                 return Err(err(

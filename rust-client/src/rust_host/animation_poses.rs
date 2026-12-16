@@ -680,6 +680,9 @@ fn plan(ctx: &WorldRef, store: &Store) -> mlua::Result<Plan> {
             let Some(clip) = store.animation_clips.get(source) else {
                 continue;
             };
+            if blend.is_some() {
+                clip.touch(store.clock);
+            }
             let time = match (blend, t.length) {
                 (Some(_), Some(length)) if length > 0. =>
                     t.position / length * clip["length"].as_f64().unwrap_or(length),
