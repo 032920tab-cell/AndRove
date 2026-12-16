@@ -1731,10 +1731,16 @@ impl RayCache {
         low: [f64; 3],
         high: [f64; 3],
     ) -> impl Iterator<Item = &str> {
+        self.navigation_from(0,low,high).map(|(_,id)| id)
+    }
+
+    pub(super) fn navigation_from(
+        &self, start: usize, low: [f64; 3], high: [f64; 3],
+    ) -> impl Iterator<Item = (usize, &str)> {
         let bounds = WorldAabb { low, high };
-        self.parts.iter().filter_map(move |part| {
+        self.parts.iter().enumerate().skip(start).filter_map(move |(index,part)| {
             (part.flags & PREP_POSE == 0 || bounds.overlaps_center_extents(part.pos, part.ext))
-                .then_some(part.id.as_ref())
+                .then_some((index,part.id.as_ref()))
         })
     }
 

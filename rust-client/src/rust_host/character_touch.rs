@@ -313,31 +313,38 @@ fn sample(lua: &Lua, ctx: &world::WorldRef, listeners: &BTreeSet<&str>, prune: b
         // A listener on a limb or owned mover needs passive scenery too.
         // Scan the shared broad phase once for the listening bodies only;
         // CanQuery and CanCollide are independent of touch eligibility.
-        let mut nearby = Vec::new();
-        let mut terrain = Vec::new();
         let mut watched = Vec::new();
         for (index,(id, shape, _)) in parts.iter().enumerate() {
             if listeners.contains(id.as_str()) { watched.push((index,*shape)); }
         }
-        if !watched.is_empty() {
+        let region = (!watched.is_empty()).then(|| {
             let low = std::array::from_fn(|i| watched.iter().map(|(_,s)| s.center[i]-s.extents[i])
                 .fold(f64::INFINITY, f64::min) - CONTACT_MARGIN);
             let high = std::array::from_fn(|i| watched.iter().map(|(_,s)| s.center[i]+s.extents[i])
                 .fold(f64::NEG_INFINITY, f64::max) + CONTACT_MARGIN);
+            (low, high)
+        });
+        // Release the world and ray cache before evaluating detailed
+        // contacts. Resume at the next row, not the next matching ID.
+        let mut batch = std::collections::VecDeque::new();
+        let mut cursor = Some(0);
+        let nearby = std::iter::from_fn(|| loop {
+            if let Some(id) = batch.pop_front() { return Some((std::borrow::Cow::Owned(id),true)); }
+            let (low,high) = region?;
+            let start = cursor.take()?;
             let w = ctx.borrow();
             let rows = geometry::RayCache::navigation_rows(&w);
-            for id in rows.navigation_candidates(low, high) {
-                if listeners.contains(id) { continue; }
-                if w.nodes.class_name(id) == Some("Terrain") {
-                    terrain.push(id.to_owned());
+            for (index,id) in rows.navigation_from(start,low,high) {
+                if listeners.contains(id) || !can_touch(ctx,id) && w.nodes.class_name(id) != Some("Terrain") {
                     continue;
                 }
-                let Some(shape) = Box3::of(ctx, id) else { continue };
-                if !watched.iter().any(|(_, s)| shape.overlaps(s)) { continue; }
-                nearby.push((id.to_owned(),shape));
-                if nearby.len() == MAX_LISTENERS { break; }
+                batch.push_back(id.to_owned());
+                if batch.len() == 128 {
+                    cursor = Some(index+1);
+                    break;
+                }
             }
-        }
+        });
         let mut groups = None;
         let mut excluded = |a: &str, b: &str| {
             groups.get_or_insert_with(|| {
@@ -346,21 +353,6 @@ fn sample(lua: &Lua, ctx: &world::WorldRef, listeners: &BTreeSet<&str>, prune: b
                 } else { None }
             }).as_ref().is_some_and(|g| g.excludes(a,b))
         };
-        // Terrain is one contact per body, even across multiple solid cells.
-        for ground in terrain.iter().map(String::as_str).chain(listeners.iter().copied()
-            .filter(|id| ctx.borrow().nodes.class_name(id) == Some("Terrain"))) {
-            if !in_workspace(ctx,ground,&workspace)
-                || local_physics::read_bool(ctx,ground,"CanTouch") == Some(false) { continue; }
-            let direct = listeners.contains(ground);
-            for (id, bounds, cached) in &mut parts {
-                if current.len() >= MAX_PAIRS { break; }
-                if !direct && !listeners.contains(id.as_str()) { continue; }
-                if !excluded(id,ground) && on_terrain(ctx,ground,id,bounds,cached) {
-                    current.insert(if ground < id.as_str() { (ground.to_owned(), id.clone()) }
-                        else { (id.clone(), ground.to_owned()) });
-                }
-            }
-        }
         // A rigid assembly cannot touch itself, even through intermediate
         // parts without CanTouch. Only label components for overlapping pairs.
         let graph = std::cell::OnceCell::new();
@@ -391,24 +383,38 @@ fn sample(lua: &Lua, ctx: &world::WorldRef, listeners: &BTreeSet<&str>, prune: b
                 .collect::<Vec<_>>()
         });
         let direct = listeners.iter().copied().take_while(|_| candidates.is_none())
-            .chain(candidates.iter().flatten().copied()).map(|id| (id,None));
-        for (listener, passive) in direct.chain(nearby.iter().map(|(id,s)| (id.as_str(),Some(*s)))) {
+            .chain(candidates.iter().flatten().copied()).map(|id| (std::borrow::Cow::Borrowed(id),false));
+        for (candidate, passive) in direct.chain(nearby) {
             if current.len() >= MAX_PAIRS { break; }
+            let listener = candidate.as_ref();
+            if ctx.borrow().nodes.class_name(listener) == Some("Terrain") {
+                if !in_workspace(ctx,listener,&workspace)
+                    || local_physics::read_bool(ctx,listener,"CanTouch") == Some(false) { continue; }
+                for (id, bounds, cached) in &mut parts {
+                    if current.len() >= MAX_PAIRS { break; }
+                    if passive && !listeners.contains(id.as_str()) { continue; }
+                    if !excluded(id,listener) && on_terrain(ctx,listener,id,bounds,cached) {
+                        current.insert(if listener < id.as_str() { (listener.to_owned(), id.clone()) }
+                            else { (id.clone(), listener.to_owned()) });
+                    }
+                }
+                continue;
+            }
             if !ctx.borrow().nodes.is_live(listener)
-                || !can_touch(ctx, listener)
+                || (!passive && !can_touch(ctx, listener))
                 || !in_workspace(ctx, listener, &workspace)
             {
                 continue;
             }
-            let Some(shape) = passive.or_else(|| Box3::of(ctx, listener)) else { continue };
+            let Some(shape) = Box3::of(ctx, listener) else { continue };
             if !shape.bounds_overlap(min, max) {
                 continue;
             }
             let mut detail = None;
             let own_limb = parts[..character_count].iter().any(|(id,_,_)| id == listener);
-            let count = if passive.is_some() { watched.len() } else { parts.len() };
+            let count = if passive { watched.len() } else { parts.len() };
             for i in 0..count {
-                let index = if passive.is_some() { watched[i].0 } else { i };
+                let index = if passive { watched[i].0 } else { i };
                 let (id, part_shape, cached) = &mut parts[index];
                 let part = &*id;
                 if part == listener || (own_limb && index < character_count) {

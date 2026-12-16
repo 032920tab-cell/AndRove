@@ -329,6 +329,48 @@ fn polling_contacts_needs_no_connections_and_does_not_consume_events() {
 }
 
 #[test]
+fn passive_batches_resume_after_empty_sphere_corners() {
+    let extra = (0..400).map(|i| {
+        let mut node = part(&format!("ball{i}"),"Ball","ws",true,[2.;3],[1.8,4.5,1.3]);
+        node["properties"]["Shape"] = json!(0);
+        node
+    }).collect();
+    let (lua,ctx,_sched) = setup_with(true,extra);
+    let last = {
+        let w = ctx.borrow();
+        let rows = geometry::RayCache::navigation_rows(&w);
+        rows.navigation_candidates([-1.,4.,-1.],[1.,5.,1.])
+            .filter(|id| id.starts_with("ball")).last().unwrap().to_owned()
+    };
+    lua.globals().set("target",world::instance(&lua,&ctx,&last).unwrap()).unwrap();
+    lua.load("target.Position=Vector3.new(1.6,4.5,1.1)").exec().unwrap();
+    let mut hits = Vec::new();
+    append_contacts(&lua,&ctx,"head",&mut hits);
+    assert_eq!(hits,[last]);
+}
+
+#[test]
+fn passive_scenery_cannot_hide_a_later_touch_from_a_limb() {
+    let extra = (0..=MAX_LISTENERS).map(|i| {
+        let mut node = part(&format!("prop{i}"),"Prop","ws",true,[0.5;3],[0.,4.5,0.]);
+        node["properties"]["CanTouch"] = json!(false);
+        node
+    }).collect();
+    let (lua,ctx,_sched) = setup_with(true,extra);
+    // Pick the last candidate in actual cache order, independent of hash order.
+    let last = {
+        let w = ctx.borrow();
+        let rows = geometry::RayCache::navigation_rows(&w);
+        rows.navigation_candidates([-1.,4.,-1.],[1.,5.,1.])
+            .filter(|id| id.starts_with("prop")).last().unwrap().to_owned()
+    };
+    world::set_engine_property(&ctx,&last,"CanTouch",json!(true),None).unwrap();
+    let mut hits = Vec::new();
+    append_contacts(&lua,&ctx,"head",&mut hits);
+    assert_eq!(hits,[last]);
+}
+
+#[test]
 fn distant_listeners_do_not_starve_nearby_character_contacts() {
     let mut extra: Vec<_> = (0..MAX_LISTENERS).map(|i|
         part(&format!("away{i}"),"Far","ws",true,[1.;3],[500.,500.,500.])).collect();
