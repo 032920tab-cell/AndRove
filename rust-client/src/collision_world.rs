@@ -185,7 +185,21 @@ impl Collider {
     /// The collider `new` makes for a size of twice `half` (no validation:
     /// `half` must come from a collider `new` made).
     pub(crate) fn from_half(kind: ShapeKind, center: Vec3, rotation: [f64; 9], half: Vec3, climbable: bool) -> Self {
-        let extent: Vec3 = std::array::from_fn(|i| (0..3).map(|j| rotation[i * 3 + j].abs() * half[j]).sum());
+        // Bound the physical shape, not the enclosing rotated Size box.
+        // A cylinder projects to its axial segment plus the projected disk.
+        let extent: Vec3 = match kind {
+            ShapeKind::Ball => [half[0].min(half[1]).min(half[2]); 3],
+            ShapeKind::Cylinder => {
+                let radius = half[1].min(half[2]);
+                std::array::from_fn(|i| {
+                    let row = i * 3;
+                    let y = rotation[row + 1];
+                    let z = rotation[row + 2];
+                    rotation[row].abs() * half[0] + radius * (y * y + z * z).sqrt()
+                })
+            }
+            _ => std::array::from_fn(|i| (0..3).map(|j| rotation[i * 3 + j].abs() * half[j]).sum()),
+        };
         Self {
             kind,
             center,
@@ -1378,6 +1392,31 @@ mod tests {
         let inside = world.raycast([10., 0., 10.], dir, 1500., &mut scratch).unwrap();
         assert_eq!(inside.collider, 65);
         assert!(scratch.capacity() <= 256, "scratch capacity {}", scratch.capacity());
+    }
+
+    #[test]
+    fn curved_grid_bounds_follow_physical_radius_and_rotated_axis() {
+        let rot = [0.8, 0., 0.6, 0., 1., 0., -0.6, 0., 0.8];
+        let ball = Collider::new(ShapeKind::Ball, [8.; 3], rot, [512., 4., 512.], false).unwrap();
+        assert_eq!(ball.minimum, [6.; 3]);
+        assert_eq!(ball.maximum, [10.; 3]);
+        let cylinder = Collider::new(ShapeKind::Cylinder, [0.; 3], rot, [10., 4., 512.], false).unwrap();
+        for (axis, extent) in [5.2, 2., 4.6].into_iter().enumerate() {
+            assert!((cylinder.maximum[axis] - extent).abs() < 1e-12);
+            assert!((cylinder.minimum[axis] + extent).abs() < 1e-12);
+        }
+        let world = CollisionWorld::new(vec![ball, cylinder]);
+        assert!(world.large.is_empty());
+        assert_eq!(world.cell_items.len(), 5);
+        let mut scratch = Vec::new();
+        for x in -12..=20 {
+            for z in -12..=20 {
+                let origin = [x as f64 * 0.5, 20., z as f64 * 0.5];
+                let direction = [0., -1., 0.];
+                let expected = world.nearest(origin, direction, 30., 0..2, None);
+                assert_eq!(world.raycast(origin, direction, 30., &mut scratch), expected);
+            }
+        }
     }
 
     #[test]
