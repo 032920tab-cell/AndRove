@@ -561,35 +561,9 @@ impl Motion {
         // vertical velocity of the belt.
         let can_ride = climb.is_none() && input.mover_velocity.is_none() && !input.keep_velocity && !self.sliding;
         let mut carry_start = None;
-        let mut horizontal = |mut v: Vec3, surface: Option<Floor>, impact: Option<&BodyContact>| {
-            let mut yaw = 0.;
-            let mut drift = [0.; 2];
-            let mut start = self.position;
-            let mut carry_dt = dt;
-            if can_ride {
-                let (mut base, spin, translation) = support_velocity(surface);
-                if let Some(f) = surface.filter(|_| !was_grounded && dt > 0. && (spin != 0. || base[0] != 0. || base[2] != 0. || impact.is_some())) {
-                    let (elapsed, dx, dz) = if let Some(hit) = impact {
-                        (hit.fraction * dt, hit.position[0] - start[0], hit.position[2] - start[2])
-                    } else {
-                        let t = f.touchdown_time(start[1], dims, incoming_y, end_vy, dt);
-                        (t, v[0].clamp(-speed_limit, speed_limit) * t, v[2].clamp(-speed_limit, speed_limit) * t)
-                    };
-                    start[0] += dx;
-                    start[2] += dz;
-                    if elapsed > 0. {
-                        let y = f.height + dims.root_half[1] + dims.leg;
-                        carry_start = Some(([start[0], y, start[2]], elapsed / dt));
-                    }
-                    base[0] += spin * dz;
-                    base[2] -= spin * dx;
-                    carry_dt -= elapsed;
-                }
-                drift = translation;
-                yaw = spin * carry_dt;
-                v[0] += base[0];
-                v[2] += base[2];
-            }
+        let mut rotating_landing = None;
+        let frame_origin = self.position;
+        let integrate = |start: Vec3, mut v: Vec3, carry_dt: f64, yaw: f64, drift: [f64; 2]| {
             for c in &mut v {
                 *c = c.clamp(-speed_limit, speed_limit);
             }
@@ -615,11 +589,46 @@ impl Motion {
                 // axis. Keep both the arc endpoint and tangent in budget.
                 let limit = speed_limit * dt;
                 for axis in [0, 2] {
-                    p[axis] = p[axis].clamp(self.position[axis] - limit, self.position[axis] + limit);
+                    p[axis] = p[axis].clamp(frame_origin[axis] - limit, frame_origin[axis] + limit);
                     v[axis] = v[axis].clamp(-speed_limit, speed_limit);
                 }
             }
             (p,v)
+        };
+        let mut horizontal = |mut v: Vec3, surface: Option<Floor>, impact: Option<&BodyContact>| {
+            let mut yaw = 0.;
+            let mut drift = [0.; 2];
+            let mut start = self.position;
+            let mut carry_dt = dt;
+            if can_ride {
+                let (mut base, spin, translation) = support_velocity(surface);
+                rotating_landing = None;
+                if let Some(f) = surface.filter(|_| !was_grounded && dt > 0. && (spin != 0. || base[0] != 0. || base[2] != 0. || impact.is_some())) {
+                    let (elapsed, dx, dz) = if let Some(hit) = impact {
+                        (hit.fraction * dt, hit.position[0] - start[0], hit.position[2] - start[2])
+                    } else {
+                        let t = f.touchdown_time(start[1], dims, incoming_y, end_vy, dt);
+                        (t, v[0].clamp(-speed_limit, speed_limit) * t, v[2].clamp(-speed_limit, speed_limit) * t)
+                    };
+                    start[0] += dx;
+                    start[2] += dz;
+                    if elapsed > 0. {
+                        let y = f.height + dims.root_half[1] + dims.leg;
+                        carry_start = Some(([start[0], y, start[2]], elapsed / dt));
+                        if spin != 0. {
+                            rotating_landing = Some((start, [v[0] + base[0], v[2] + base[2]], spin, translation));
+                        }
+                    }
+                    base[0] += spin * dz;
+                    base[2] -= spin * dx;
+                    carry_dt -= elapsed;
+                }
+                drift = translation;
+                yaw = spin * carry_dt;
+                v[0] += base[0];
+                v[2] += base[2];
+            }
+            integrate(start, v, carry_dt, yaw, drift)
         };
         let surface = if grounded { floor } else { None };
         let incoming = v;
@@ -850,12 +859,27 @@ impl Motion {
                 // through the rest of this frame. Walking and commanded
                 // movers can drive into the wall again after touchdown.
                 let passive = input.mover_velocity.is_none() && (input.keep_velocity || self.sliding);
-                for axis in [0, 2] {
-                    if passive {
-                        v[axis] = flight[axis];
-                        p[axis] = clipped[axis] + flight[axis] * dt * (1. - fraction);
-                    } else {
-                        p[axis] += clipped[axis] - at[axis];
+                if let Some((_, base, spin, drift)) = rotating_landing
+                    .filter(|(q, ..)| q[0] != clipped[0] || q[2] != clipped[2])
+                {
+                    // A wall changed the landing radius. Sample the same
+                    // velocity field at the actual impact, then re-integrate
+                    // the remaining rotation without querying the host again.
+                    let remaining = dt * (1. - fraction);
+                    let velocity = [
+                        base[0] + spin * (clipped[2] - self.position[2]),
+                        v[1],
+                        base[1] - spin * (clipped[0] - self.position[0]),
+                    ];
+                    (p, v) = integrate(clipped, velocity, remaining, spin * remaining, drift);
+                } else {
+                    for axis in [0, 2] {
+                        if passive {
+                            v[axis] = flight[axis];
+                            p[axis] = clipped[axis] + flight[axis] * dt * (1. - fraction);
+                        } else {
+                            p[axis] += clipped[axis] - at[axis];
+                        }
                     }
                 }
                 if let Some(c) = &mut landing {
@@ -1621,6 +1645,59 @@ mod tests {
             m.step(&world, &r15(), &fast, &cmd, 1./30., &mut vec![]);
             assert!(m.grounded && (m.position[0] - 3.25).abs() < 1e-5);
             assert_eq!(m.velocity[0], 240.);
+        }
+    }
+
+    #[test]
+    fn translating_spinner_matches_two_steps_when_a_wall_shortens_the_fall() {
+        let world = floor_world(vec![block([2.05, 9., 0.], [0.1, 2., 10.])]);
+        let fast = Params::new(240., 0., DEFAULT_MAX_SLOPE_ANGLE);
+        let mut whole = Motion::new([0., 9., 0.], [240., -240., 0.], false);
+        let mut split = whole.clone();
+        let step = |m: &mut Motion, dt: f64| {
+            let [x, _, z] = m.position;
+            let mut samples = 0;
+            m.step_with_contacts(&world, &r15(), &fast, &input([1., 0., 0.]), dt,
+                &mut vec![], false, false, |_| {
+                    samples += 1;
+                    ([10. + 24.*z, 0., -15. - 24.*x], 24., [10., -15.])
+                }, |_, _| {});
+            assert_eq!(samples, 1);
+        };
+        step(&mut whole, 1./30.);
+        step(&mut split, 1./40.);
+        step(&mut split, 1./120.);
+        for i in [0, 2] {
+            assert!((whole.position[i] - split.position[i]).abs() < 1e-8);
+            assert!((whole.velocity[i] - split.velocity[i]).abs() < 1e-8);
+        }
+    }
+
+    #[test]
+    fn spinning_floor_uses_the_wall_clipped_landing_point() {
+        let world = floor_world(vec![block([2.05, 9., 0.], [0.1, 2., 10.])]);
+        let fast = Params::new(240., 0., DEFAULT_MAX_SLOPE_ANGLE);
+        for spin in [-24., 24.] {
+            for report in [false, true] {
+                let mut m = Motion::new([0., 9., 0.], [240., -240., 0.], false);
+                let hit = m.step_with_contacts(&world, &r15(), &fast, &input([1., 0., 0.]), 1./30.,
+                    &mut vec![], false, report, |_| ([0.; 3], spin, [0.; 2]), |_, _| {});
+                // The fall lasts 1/40 s; a rail shortens the flight from
+                // six studs to 1.25. Only the last 1/120 s is on the floor.
+                let x = 1.25 - 1e-6;
+                let (s, c) = (spin / 120.).sin_cos();
+                let expected = [x*c + 240.*s/spin, 3., -x*s - 240.*(1.-c)/spin];
+                let velocity = [240.*c - x*spin*s, 0., -240.*s - x*spin*c];
+                for i in [0, 2] {
+                    assert!((m.position[i] - expected[i]).abs() < 1e-7, "{m:?}");
+                    assert!((m.velocity[i] - velocity[i]).abs() < 1e-7);
+                }
+                assert_eq!(hit.is_some(), report);
+                if let Some(hit) = hit {
+                    assert!((hit.position[0] - x).abs() < 1e-8);
+                    assert_eq!(hit.velocity, [0., -240., 0.]);
+                }
+            }
         }
     }
 
