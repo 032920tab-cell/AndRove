@@ -2517,6 +2517,10 @@ pub struct LocalPrediction {
     accepted_pivots: u64,
     camera_relative_intents: u64,
     received_state_dirty: bool,
+    /// Script state permissions belong to the Humanoid, even while its
+    /// root is not eligible for local simulation.
+    enabled_states: u32,
+    controller_owner: Option<(u64, u64, u64)>,
     accepted_velocities: u64,
     accepted_state_changes: u64,
     accepted_walk_speed_writes: u64,
@@ -2626,6 +2630,14 @@ impl LocalPrediction {
         self.move_to = None;
         self.move_to_result = None;
         self.state_log.clear();
+        self.enabled_states = u32::MAX;
+        self.controller_owner = None;
+        self.rewind.reset();
+        if let Some(sim) = self.simulator.as_mut() {
+            sim.motion = humanoid_motion::Motion::new(sim.state.center, sim.state.velocity, sim.state.grounded);
+            sim.motion.clear_floor_after_pivot();
+            sim.sync_motion_from_body();
+        }
         self.received_state_dirty = true;
         self.facing = prediction_facing::Facing::default();
         self.walk_speed_override = None;
@@ -2655,6 +2667,8 @@ impl Default for LocalPrediction {
             accepted_pivots: 0,
             camera_relative_intents: 0,
             received_state_dirty: true,
+            enabled_states: u32::MAX,
+            controller_owner: None,
             accepted_velocities: 0,
             accepted_state_changes: 0,
             accepted_walk_speed_writes: 0,
@@ -2900,13 +2914,11 @@ impl LocalPrediction {
             self.accept_gravity_without_body(view, intents, client_scope)?;
             return Ok(None);
         };
-        let changed_character = self.simulator.as_ref().is_some_and(|s| {
-            let binding = s.binding();
-            binding.world_generation != client_scope || binding.user_id != user_id
-                || character.as_deref() != Some(StackInstanceKey::new(binding.character_id).as_str())
-        });
-        if changed_character || self.humanoid.as_deref() != Some(humanoid.as_str()) {
+        let owner = character.as_deref().and_then(received_instance_key)
+            .map(|id| (client_scope, user_id, id));
+        if self.controller_owner != owner || self.humanoid.as_deref() != Some(humanoid.as_str()) {
             self.reset_controller();
+            self.controller_owner = owner;
             self.humanoid = Some(humanoid.clone());
         }
         self.observed_world_revision = view.sequence();
@@ -3169,6 +3181,7 @@ impl LocalPrediction {
             computed
         };
         let Some(mut snapshot) = resolved else {
+            self.remember_state_settings(&controls)?;
             self.simulator = None;
             self.frame = None;
             self.last_received_pose = None;
@@ -3188,6 +3201,7 @@ impl LocalPrediction {
             self.geometry = Arc::clone(&snapshot.surfaces);
         }
         if !snapshot.evidence.eligible() {
+            self.remember_state_settings(&controls)?;
             self.refused_evidence = Some(snapshot.evidence);
             *self.resets.entry("ineligible").or_default() += 1;
             self.simulator = None;
@@ -3243,6 +3257,7 @@ impl LocalPrediction {
         // Server authority: a received pose is the server's state at its
         // step, reconciled by `rewind` instead of replacing the prediction.
         let mut server_pose = None;
+        let rebuilding = self.simulator.as_ref().is_none_or(|s| s.binding() != snapshot.evidence.binding);
         match self.simulator.as_mut() {
             Some(simulator) if server_authority && simulator.binding() == snapshot.evidence.binding => {
                 if self.last_received_pose != Some(received_pose)
@@ -3322,6 +3337,16 @@ impl LocalPrediction {
         self.last_received_pose = Some(received_pose);
         self.last_received_velocity = Some(received_velocity);
         let simulator = self.simulator.as_mut().unwrap();
+        simulator.motion.state_enabled = self.enabled_states;
+        // Rebuilding a body is not a Humanoid transition. Keep the last
+        // accepted state if the constructor's default cannot be entered.
+        if rebuilding && !simulator.motion.allows_state(simulator.motion.state) {
+            if let Some(&(_, prior)) = self.state_log.back() {
+                if simulator.motion.allows_state(prior) {
+                    simulator.motion.state = prior;
+                }
+            }
+        }
         simulator.set_humanoid_shape(snapshot.leg_height, snapshot.max_slope_angle);
         if let Some(speed) = self.walk_speed_override { simulator.walk_speed = speed; }
         if let Some(gravity) = local_gravity {
@@ -3421,7 +3446,14 @@ impl LocalPrediction {
                     }
                     self.accepted_velocities += 1;
                 }
-                Some("ChangeState" | "SetStateEnabled") => {
+                Some("SetStateEnabled") => {
+                    self.enabled_states = updated_state_mask(self.enabled_states, control)?;
+                    simulator.motion.state_enabled = self.enabled_states;
+                    if !simulator.motion.allows_state(humanoid_motion::JUMPING) {
+                        self.jump_hold = None;
+                    }
+                }
+                Some("ChangeState") => {
                     let state = control["state_value"]
                         .as_u64()
                         .filter(|v| *v <= 18)
@@ -3431,19 +3463,7 @@ impl LocalPrediction {
                         return Err(LivePhysicsError::InvalidIntent);
                     }
                     let mask = 1u32 << state;
-                    if control["kind"] == "SetStateEnabled" {
-                        let enabled = control["enabled"]
-                            .as_bool()
-                            .ok_or(LivePhysicsError::InvalidIntent)?;
-                        if enabled {
-                            simulator.motion.state_enabled |= mask;
-                        } else {
-                            simulator.motion.state_enabled &= !mask;
-                            if state == u64::from(humanoid_motion::JUMPING) {
-                                self.jump_hold = None;
-                            }
-                        }
-                    } else if simulator.motion.state_enabled & mask != 0 {
+                    if simulator.motion.state_enabled & mask != 0 {
                         simulator.apply_humanoid_state(state);
                         if state == 3
                             && simulator.mover_velocity.is_none()
@@ -3676,6 +3696,16 @@ impl LocalPrediction {
         Ok(self.frame)
     }
 
+    fn remember_state_settings(&mut self, controls: &[&serde_json::Value]) -> Result<(), LivePhysicsError> {
+        for control in controls {
+            if control["kind"] == "SetStateEnabled" {
+                self.enabled_states = updated_state_mask(self.enabled_states, control)?;
+            }
+        }
+        self.jump_hold = None;
+        Ok(())
+    }
+
     fn accept_gravity_without_body(&mut self, view: &WorldView,
         intents: &[serde_json::Value], scope: u64) -> Result<(), LivePhysicsError> {
         for intent in intents.iter().filter(|intent| intent["kind"] == "Gravity") {
@@ -3792,6 +3822,18 @@ impl LocalPrediction {
             "streaming_region":e.streaming_region_confirmed})));
         report
     }
+}
+
+fn updated_state_mask(current: u32, control: &serde_json::Value) -> Result<u32, LivePhysicsError> {
+    let state = control["state_value"].as_u64().filter(|v| *v <= 18)
+        .ok_or(LivePhysicsError::InvalidIntent)?;
+    let name = humanoid_state_name(state).ok_or(LivePhysicsError::InvalidIntent)?;
+    if control["state"].as_str() != Some(name) {
+        return Err(LivePhysicsError::InvalidIntent);
+    }
+    let enabled = control["enabled"].as_bool().ok_or(LivePhysicsError::InvalidIntent)?;
+    let mask = 1u32 << state;
+    Ok(if enabled { current | mask } else { current & !mask })
 }
 
 /// Solve the weld in either direction, then undo any root-to-limb
@@ -3961,6 +4003,53 @@ mod tests {
         p.advance(&world.view(), &parents, "1:2", 42, 7, true, &[], 13.).unwrap().unwrap();
         assert_eq!(p.geometry.len(), 1);
         assert!(p.bodiless_since.is_none());
+    }
+
+    #[test]
+    fn recovering_a_grounded_body_does_not_enter_disabled_running() {
+        let world = received_world(7.);
+        let parents = test_parents();
+        let mut p = LocalPrediction::default();
+        p.advance(&world.view(), &parents, "1:2", 42, 7, true, &[], 1.).unwrap();
+        let inputs = [
+            serde_json::json!({"sequence":1,"kind":"SetStateEnabled","instance_id":"1:5",
+                "state":"Running","state_value":8,"enabled":false}),
+            serde_json::json!({"sequence":2,"kind":"Jump","instance_id":"1:5","jump_settings":{"JumpPower":50}}),
+        ];
+        for tick in 1..=20 {
+            p.advance(&world.view(), &parents, "1:2", 42, 7, true,
+                if tick == 1 { &inputs } else { &[] }, 1. + tick as f64 * 0.05).unwrap();
+        }
+        assert_eq!(p.last_frame().unwrap().humanoid_state, humanoid_motion::LANDED);
+        p.advance(&world.view(), &parents, "1:2", 42, 7, false, &[], 2.1).unwrap();
+        let restored = p.advance(&world.view(), &parents, "1:2", 42, 7, true, &[], 2.2).unwrap().unwrap();
+        assert_eq!(restored.humanoid_state, humanoid_motion::LANDED);
+    }
+
+    #[test]
+    fn state_permissions_follow_the_humanoid_not_the_physics_binding() {
+        let mut world = received_world(7.);
+        let parents = test_parents();
+        let disable = |sequence, name, value| serde_json::json!({
+            "sequence":sequence,"kind":"SetStateEnabled","instance_id":"1:5",
+            "state":name,"state_value":value,"enabled":false
+        });
+        let mut p = LocalPrediction::default();
+        p.advance(&world.view(), &parents, "1:2", 42, 7, true, &[disable(1, "Jumping", 3)], 1.).unwrap();
+        assert!(p.advance(&world.view(), &parents, "1:2", 42, 7, false,
+            &[disable(2, "Climbing", 12)], 1.1).unwrap().is_none());
+        assert!(p.advance(&world.view(), &parents, "1:2", 42, 7, false, &[], 1.15).unwrap().is_none());
+        p.advance(&world.view(), &parents, "1:2", 42, 7, true, &[], 1.2).unwrap();
+        let motion = &p.simulator.as_ref().unwrap().motion;
+        assert!(!motion.allows_state(3) && !motion.allows_state(12));
+        world.apply_delta(&serde_json::json!({"version":1,"delta":true,"sequence":12,"actions":[
+            {"kind":"remove","sequence":11,"id":"1:5"},
+            {"kind":"create","sequence":12,"node":{"id":"1:8","class_name":"Humanoid",
+                "parent":"1:3","properties":{"WalkSpeed":12.0}}}
+        ]})).unwrap();
+        p.advance(&world.view(), &parents, "1:2", 42, 7, true, &[], 1.3).unwrap();
+        let motion = &p.simulator.as_ref().unwrap().motion;
+        assert!(motion.allows_state(3) && motion.allows_state(12));
     }
 
     #[test]
