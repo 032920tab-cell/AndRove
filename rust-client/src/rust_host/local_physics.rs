@@ -4666,6 +4666,9 @@ fn run_simulation(
         }
         pivots.solve(&mech_constraints, &mut assemblies, joint_loads, h, gravity);
         physics_socket::settle(&mech_constraints, &linked_stops, &mut assemblies, joint_loads, h);
+        for ((binding, sample), joint) in joint_loads.iter_mut().zip(&mech_constraints) {
+            sample.finish_support(ctx, joint, binding, &scan.parts, elapsed - h);
+        }
         for (index, _, drive) in &mut bound_controllers {
             drive.finish_arc(&mut assemblies[*index]);
         }

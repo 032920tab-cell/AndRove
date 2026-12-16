@@ -4532,6 +4532,34 @@ fn anchored_alignment_reports_the_support_lever_not_the_driver_lever() {
 }
 
 #[test]
+fn line_reports_anchored_torque_about_assembly_center_in_either_order() {
+    run(r#"
+        local q,b=body(10)
+        q.Anchored=true
+        local line=Instance.new("LineForce",workspace)
+        line.Magnitude=48
+        line.ReactionForceEnabled=true
+        a.Position,b.Position=v(0,1,0),v(0,1,0)
+        for _,side in {1,0} do
+            p.CFrame=CFrame.new(0,50,0)
+            p.AssemblyAngularVelocity,p.AssemblyLinearVelocity=Vector3.zero,Vector3.zero
+            line.Attachment0,line.Attachment1=if side==1 then a else b,if side==1 then b else a
+            workspace:StepPhysics(1/240)
+            near(line:GetDebugAppliedForce(side),v(-48,0,0),"anchor force")
+            near(line:GetDebugAppliedTorque(side),v(0,0,48),"anchor torque")
+        end
+        q.AssemblyLinearVelocity=v(0,6,0)
+        q.AssemblyAngularVelocity=v(0,0,4)
+        workspace:StepPhysics(.1)
+        local arm=CFrame.Angles(0,0,4*(.1-1/60))*b.Position
+        near(line:GetDebugAppliedTorque(0),arm:Cross(line:GetDebugAppliedForce(0)),"moving anchor")
+        line.ApplyAtCenterOfMass=true
+        workspace:StepPhysics(.1)
+        near(line:GetDebugAppliedTorque(0),Vector3.zero,"centered line")
+    "#);
+}
+
+#[test]
 fn filtered_line_reports_only_the_selected_end_in_either_order() {
     run(r#"
         local q,b=body(10)

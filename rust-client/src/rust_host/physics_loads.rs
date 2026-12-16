@@ -61,6 +61,33 @@ pub(super) struct Sample {
 }
 
 impl Sample {
+    // Solver passes balance fixed reactions at the socket. Shift their
+    // sum to the assembly center once, matching dynamic momentum readings.
+    pub fn finish_support(&mut self, ctx: &world::WorldRef, joint: &MechanicalConstraintSpec,
+                          binding: &Binding, parts: &[Arc<str>], time: f64) {
+        if !self.reaction || matches!(joint.kind, ConstraintKind::Line(line) if line.centered) {
+            return;
+        }
+        for (side, ep) in [&joint.ep0, &joint.ep1].into_iter().enumerate() {
+            let ConstraintEndpoint::Static { world_pos, .. } = ep else { continue };
+            if self.excluded[side] { continue; }
+            let (index, force, torque) = if side == 0 {
+                (binding.first, self.force, &mut self.torque)
+            } else {
+                let Some(index) = binding.second else { continue };
+                (index, self.other_force, &mut self.other_torque)
+            };
+            if force == [0.; 3] { continue; }
+            let part = &parts[index];
+            let Some(mut center) = geometry::assembly_center_for_motion(ctx, part) else { continue };
+            if time > 0. && ctx.borrow().nodes.class_name(part) != Some("Terrain") {
+                let linear = read_vec3_prop(ctx, part, "AssemblyLinearVelocity").unwrap_or_default();
+                center = add3(center, scale3(linear, time));
+            }
+            *torque = add3(*torque, cross3(sub3(*world_pos, center), force));
+        }
+    }
+
     pub fn record(&mut self, force: [f64; 3], torque: [f64; 3], reaction: bool) {
         self.applied = true;
         self.force = force;
