@@ -98,6 +98,28 @@ fn distant_rotated_root_preserves_child_offset_when_placing_model() {
 }
 
 #[test]
+fn placement_stops_at_the_first_gap_below_overhead_floors() {
+    run(r#"
+        local root=part(nil,CFrame.new(-100,1,0))
+        m.PrimaryPart=root
+        local last
+        for i=1,1000 do
+            last=part(nil,CFrame.new(-100,1+i*8,0))
+            part(workspace,CFrame.new(0,9000+i*8,0))
+        end
+        -- The first lift reaches the upper part's obstacles. Stop when
+        -- the top face just touches the underside of the next floor.
+        part(workspace,CFrame.new(0,8011,0))
+        part(workspace,CFrame.new(0,8007,0))
+        part(workspace,CFrame.new(0,8004,0))
+        part(workspace,CFrame.new(0,1,0))
+        m:MoveTo(Vector3.new(0,1,0))
+        same(root.CFrame,CFrame.new(0,9,0))
+        same(last.CFrame,CFrame.new(0,8009,0))
+    "#);
+}
+
+#[test]
 fn stacked_placement_skips_floors_already_below_the_model() {
     run(r#"
         local root=part(nil,CFrame.new(-100,1,0))

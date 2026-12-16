@@ -186,10 +186,13 @@ fn lift(ctx: &WorldRef, id: &str, ids: &[String], next: &[Record]) -> mlua::Resu
     let mut tree = Vec::new();
     index_parts(&mut moving, 0, &mut tree);
     let excluded: HashSet<&str> = ids.iter().map(String::as_str).collect();
+    // Only test overhead obstacles once a lower collision can reach them.
+    // A rotated box's projected bottom is a lower bound, not proof of contact.
+    let mut overhead = Vec::new();
     let mut intervals = Vec::new();
     let mut pairs = 0usize;
     let mut branches = 0usize;
-    let mut visit = |obstacle: BoxPose| -> mlua::Result<()> {
+    let mut test = |obstacle: BoxPose, intervals: &mut Vec<(f64, f64)>| -> mlua::Result<()> {
         let area = obstacle.footprint();
         let mut index = 0;
         while index < tree.len() {
@@ -219,6 +222,21 @@ fn lift(ctx: &WorldRef, id: &str, ids: &[String], next: &[Record]) -> mlua::Resu
             }
         }
         Ok(())
+    };
+    let span = tree[0].bounds;
+    let mut visit = |obstacle: BoxPose| -> mlua::Result<()> {
+        let area = obstacle.footprint();
+        if !span.can_reach(area) {
+            return Ok(());
+        }
+        if area.bottom > span.top {
+            if overhead.len() >= MAX_PAIRS {
+                return Err(err("MoveTo overhead query budget exceeded"));
+            }
+            overhead.push((area.bottom - span.top, obstacle));
+            return Ok(());
+        }
+        test(obstacle, &mut intervals)
     };
     for candidate in descendants(ctx, &root)? {
         let terrain = world::is_a(ctx, &candidate, "Terrain");
@@ -260,15 +278,37 @@ fn lift(ctx: &WorldRef, id: &str, ids: &[String], next: &[Record]) -> mlua::Resu
             visit(obstacle)?;
         }
     }
-    intervals.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+    // Extend only the connected interval containing zero. An obstacle can
+    // produce disjoint intervals for different parts of a tall model.
+    use std::cmp::Reverse;
+    use std::collections::BinaryHeap;
+    let mut pending = BinaryHeap::new();
     let mut height = 0.;
-    for (low, high) in intervals {
-        if low >= height - 1e-8 {
+    if !intervals.iter().any(|v| v.0 < -1e-8) {
+        return Ok(0.);
+    }
+    overhead.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
+    loop {
+        for (low, high) in intervals.drain(..) {
+            if low < height - 1e-8 {
+                height = height.max(high);
+            } else {
+                // Nonnegative IEEE doubles sort by their unsigned bits.
+                pending.push(Reverse((low.max(0.).to_bits(), high.to_bits())));
+            }
+        }
+        while let Some(&Reverse((low, high))) = pending.peek() {
+            if f64::from_bits(low) >= height - 1e-8 {
+                break;
+            }
+            pending.pop();
+            height = height.max(f64::from_bits(high));
+        }
+        let Some((low, obstacle)) = overhead.pop() else { break };
+        if low > height {
             break;
         }
-        if high > height {
-            height = high;
-        }
+        test(obstacle, &mut intervals)?;
     }
     Ok(height)
 }
