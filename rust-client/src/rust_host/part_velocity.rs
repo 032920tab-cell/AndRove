@@ -163,15 +163,32 @@ pub(crate) fn current_motion_or_zero(ctx: &WorldRef, id: &str, key: &str) -> mlu
 }
 
 fn apply_impulse(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Result<MultiValue> {
-    if args.len() != 1 {
-        return Err(err("ApplyImpulse expects one Vector3"));
+    linear_impulse(lua, ctx, id, args, false)
+}
+
+fn apply_specific_impulse(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Result<MultiValue> {
+    if !world::is_a(ctx, id, "SkateboardPlatform") {
+        return Err(err("ApplySpecificImpulse requires a SkateboardPlatform"));
     }
-    let impulse = finite_vector_arg(args.front(), "ApplyImpulse")?;
-    let (source, _members, anchored) = resolve_impulse_assembly(ctx, id, "ApplyImpulse")?;
+    linear_impulse(lua, ctx, id, args, true)
+}
+
+fn linear_impulse(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue, specific: bool) -> mlua::Result<MultiValue> {
+    let method = if specific { "ApplySpecificImpulse" } else { "ApplyImpulse" };
+    if args.len() != 1 {
+        return Err(err(format!("{method} expects one Vector3")));
+    }
+    let impulse = finite_vector_arg(args.front(), method)?;
+    let (source, _members, anchored) = resolve_impulse_assembly(ctx, id, method)?;
     if anchored {
         return Ok(MultiValue::new());
     }
-    let Some(mass) = effective_assembly_mass(ctx, &source) else {
+    // Specific impulse is already a world-space velocity increment.
+    let mass = if specific {
+        1.0
+    } else if let Some(mass) = effective_assembly_mass(ctx, &source) {
+        mass
+    } else {
         return Ok(MultiValue::new());
     };
     let current = current_motion_or_zero(ctx, &source, "AssemblyLinearVelocity")?;
@@ -181,7 +198,7 @@ fn apply_impulse(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua:
         current[2] + impulse[2] / mass,
     ];
     if next.iter().any(|v| !v.is_finite() || v.abs() > 1.0e6) {
-        return Err(err("ApplyImpulse resulting velocity exceeds supported range"));
+        return Err(err(format!("{method} resulting velocity exceeds supported range")));
     }
     crate::rust_host::movement::set_linear_velocity_vec(lua, ctx, &source, next)?;
     Ok(MultiValue::new())
@@ -975,6 +992,7 @@ pub(super) fn install(ctx: &WorldRef) {
     }
     world::register_method(ctx, "BasePart", "GetVelocityAtPosition", at_position);
     world::register_method(ctx, "BasePart", "ApplyImpulse", apply_impulse);
+    world::register_method(ctx, "SkateboardPlatform", "ApplySpecificImpulse", apply_specific_impulse);
     world::register_method(ctx, "BasePart", "ApplyAngularImpulse", apply_angular_impulse);
     world::register_method(
         ctx,

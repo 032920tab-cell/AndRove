@@ -7798,6 +7798,40 @@ fn plane_supports_socket_payload_without_resisting_slide() {
 }
 
 #[test]
+fn skateboard_specific_impulse_adds_world_velocity_without_mass_scaling() {
+    run(r##"
+        local board=Instance.new("SkateboardPlatform",workspace)
+        board.CanCollide=false
+        board.CFrame=CFrame.new(4,50,0)*CFrame.Angles(0,math.pi/2,0)
+        board.Size=v(4,1,2)
+        for _,density in {1,10} do
+            board.CustomPhysicalProperties=PhysicalProperties.new(density,0,0)
+            board.AssemblyLinearVelocity=v(1,2,3)
+            local start=board.Position
+            assert(select("#",board:ApplySpecificImpulse(v(5,-2,9)))==0)
+            near(board.Velocity,v(6,0,12))
+            step()
+            near(board.Position,start+v(6,0,12)/60)
+        end
+        p.RootPriority=100
+        local weld=Instance.new("WeldConstraint",p)
+        weld.Part0,weld.Part1=p,board
+        p.AssemblyLinearVelocity=v(2,3,4)
+        p.AssemblyAngularVelocity=v(0,2,0)
+        local before=board.Velocity
+        board:ApplySpecificImpulse(v(3,1,-1))
+        near(board.Velocity,before+v(3,1,-1))
+        near(p.AssemblyLinearVelocity,v(5,4,3))
+        near(p.AssemblyAngularVelocity,v(0,2,0))
+        for _,bad in {"bad",v(math.huge,0,0),v(0,0/0,0)} do
+            assert(not pcall(board.ApplySpecificImpulse,board,bad))
+        end
+        assert(not pcall(board.ApplySpecificImpulse,p,Vector3.one))
+        near(p.AssemblyLinearVelocity,v(5,4,3))
+    "##);
+}
+
+#[test]
 fn plane_subclass_uses_attachment_axis_and_publishes_reaction() {
     run(r#"
         workspace.Gravity=60
