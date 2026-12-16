@@ -1402,6 +1402,11 @@ fn get_humanoid_floor_material(
     if ctx.borrow().nodes.parent(id) == Some(None) || !super::humanoid_state::evaluates(ctx, id) {
         return Ok(Some(Value::UserData(super::enums::enum_item(lua, "Material", "Air")?)));
     }
+    if let Some(code) = super::frame_phases::local_physics::relocated_floor_material(lua, ctx, id) {
+        if let Some(item) = super::enums::enum_item_by_value(lua, "Material", code)? {
+            return Ok(Some(Value::UserData(item)));
+        }
+    }
     let observed_state = super::humanoid_state::observed(ctx, id)?.or_else(|| {
         ctx.borrow()
             .effects

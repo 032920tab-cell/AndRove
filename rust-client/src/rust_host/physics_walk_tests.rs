@@ -2398,6 +2398,36 @@ fn immediate_jump_inherits_the_actual_support() {
 }
 
 #[test]
+fn moving_a_rider_clear_of_a_belt_discards_old_support_without_a_world_change() {
+    run(r#"
+        workspace.Gravity=0
+        local belt=block(0,19.5,0,14,1,12)
+        belt.Material=Enum.Material.Slate
+        belt.AssemblyLinearVelocity=v(12,0,0)
+        root.CFrame=CFrame.new(0,23,0)
+        h:Move(Vector3.zero,false)
+        steps(2)
+        assert(h.FloorMaterial==Enum.Material.Slate)
+        root.CFrame=CFrame.new(0,23.1,0)
+        root.AssemblyLinearVelocity=Vector3.zero
+        assert(h:GetRelativeVelocityAtFloor().Magnitude<.001,tostring(h:GetRelativeVelocityAtFloor()))
+        assert(h.FloorMaterial==Enum.Material.Air,tostring(h.FloorMaterial))
+        steps(2)
+        assert(h.FloorMaterial==Enum.Material.Air,tostring(h.FloorMaterial))
+        assert((root.Position-v(0,23.1,0)).Magnitude<.001,tostring(root.Position))
+        local other=block(30,19.5,0,12,1,12)
+        other.Material=Enum.Material.Grass
+        other.AssemblyLinearVelocity=v(-7,0,0)
+        root.CFrame=CFrame.new(30,23,0)
+        assert(math.abs(h:GetRelativeVelocityAtFloor().X-7)<.001,tostring(h:GetRelativeVelocityAtFloor()))
+        assert(h.FloorMaterial==Enum.Material.Grass,tostring(h.FloorMaterial))
+        steps(1)
+        assert(h.FloorMaterial==Enum.Material.Grass)
+        assert(math.abs(root.Position.X-(30-7/60))<.001,tostring(root.Position))
+    "#);
+}
+
+#[test]
 fn moving_floor_carries_a_stationary_character_and_is_cached_in_air() {
     run(r#"
         local belt=block(0,1,0,80,2,12)

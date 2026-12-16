@@ -204,6 +204,8 @@ struct HumanoidController {
     floor_world: Option<Arc<str>>,
     loose_support: Option<Arc<str>>,
     sampled_floor: bool,
+    // Compare at published CFrame precision, not solver precision.
+    sample_position: [f32; 3],
     last_speed: f64,
 }
 
@@ -3835,12 +3837,15 @@ fn run_simulation(
                 let mut st = state_rc.borrow_mut();
                 st.local_owned_humanoids.insert(hid.clone());
                 let ctrl = st.active_humanoids.entry(hid.clone()).or_default();
-                if ctrl.floor_world.as_deref() != Some(world_root_id) {
+                if ctrl.floor_world.as_deref() != Some(world_root_id)
+                    || (ctrl.sampled_floor && ctrl.sample_position != root_pos.map(|x| x as f32))
+                {
                     ctrl.floor_world = ctx.borrow().nodes.shared_id(world_root_id);
                     ctrl.initialized = false;
                     ctrl.sampled_floor = false;
                     ctrl.floor_velocity = [0.; 3];
                     ctrl.loose_support = None;
+                    ctrl.loose_turn = Default::default();
                     ctrl.grip = None;
                     ctrl.sliding = false;
                 }
@@ -6659,6 +6664,7 @@ fn finalize_humanoid_step(
             ctrl.loose_support = loose_support.cloned();
             ctrl.loose_turn = asm.walk.as_ref().map(|walk| walk.turn).unwrap_or_default();
             ctrl.sampled_floor = asm.walk.is_some();
+            ctrl.sample_position = asm.pos.map(|x| x as f32);
             if let Some(walk) = &asm.walk {
                 ctrl.floor_velocity = walk.base;
             } else if asm.grounded {
@@ -6879,6 +6885,12 @@ pub(crate) fn relative_velocity(lua: &Lua, ctx: &world::WorldRef, id: &str) -> O
     let base = if let Some(ctrl) = st.active_humanoids.get(id).filter(|c| c.sampled_floor) {
         if !in_world_root(&ctx.borrow(), &root, ctrl.floor_world.as_deref()?) {
             return None;
+        }
+        if ctrl.sample_position != read_part_frame(ctx, &root)?.0.map(|x| x as f32) {
+            drop(st);
+            let character = ctx.borrow().nodes.live_parent(id)?;
+            let velocity = read_vec3_prop(ctx, &root, "AssemblyLinearVelocity").unwrap_or_default();
+            return probed_relative_velocity(ctx, id, character, &root, velocity, false).ok();
         }
         ctrl.floor_velocity
     } else if st.sleeping.get(&root).is_some_and(|body| {
@@ -7612,7 +7624,13 @@ pub(crate) fn unsampled_relative_velocity(
         return Ok(velocity);
     }
     let published = material.as_ref().is_some_and(|v| !v.is_null());
-    let Some((hit, point)) = floor_probe(ctx, hid, character, &part, published)? else { return Ok(velocity) };
+    probed_relative_velocity(ctx, hid, character, &part, velocity, published)
+}
+
+fn probed_relative_velocity(
+    ctx: &world::WorldRef, hid: &str, character: String, part: &str, velocity: [f64; 3], published: bool,
+) -> mlua::Result<[f64; 3]> {
+    let Some((hit, point)) = floor_probe(ctx, hid, character, part, published)? else { return Ok(velocity) };
     let base = geometry::velocity_at_point(ctx, &hit.id, point).unwrap_or_else(|_| {
         // Partial snapshots may lack assembly mass or angular velocity.
         let linear = read_vec3_prop(ctx, &hit.id, "AssemblyLinearVelocity").unwrap_or_default();
@@ -7671,6 +7689,24 @@ fn floor_probe(
         let point = sub3(origin, [0., hit.distance, 0.]);
         (hit, point)
     }))
+}
+
+// A scripted move can precede the next step's state and material updates.
+pub(crate) fn relocated_floor_material(lua: &Lua, ctx: &world::WorldRef, hid: &str) -> Option<i32> {
+    let state = lua.app_data_ref::<LocalPhysicsRef>()?;
+    let st = state.0.try_borrow().ok()?;
+    if st.world_uid != ctx.borrow().uid || !st.local_owned_humanoids.contains(hid) {
+        return None;
+    }
+    let ctrl = st.active_humanoids.get(hid).filter(|c| c.sampled_floor)?;
+    let part = read_ref(ctx, hid, "RootPart")?;
+    if ctrl.sample_position == read_part_frame(ctx, &part)?.0.map(|x| x as f32)
+        && in_world_root(&ctx.borrow(), &part, ctrl.floor_world.as_deref()?)
+    {
+        return None;
+    }
+    drop(st);
+    unsampled_floor_material(ctx, hid)
 }
 
 pub(crate) fn unsampled_floor_material(ctx: &world::WorldRef, hid: &str) -> Option<i32> {
