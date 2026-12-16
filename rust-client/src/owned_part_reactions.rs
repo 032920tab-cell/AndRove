@@ -18,6 +18,42 @@ struct Member {
     solved: Solved,
 }
 
+// In an entirely free scene, gravity and initial velocity bound every
+// center path exactly. If even one pair could meet, retain the full solver:
+// a chain of impacts can reach outside the initial free-flight bounds.
+fn disjoint_flight(
+    scene:&Scene, bodies:&BTreeMap<String,Body>, view:&WorldView, now:f64,
+    active:impl Fn(&str)->bool,
+) -> bool {
+    if scene.overflow || scene.colliders.len()!=bodies.len() || !scene.forces.is_empty()
+        || !scene.unsupported_forces.is_empty() || !scene.listeners.is_empty() { return false; }
+    let mut envelopes = Vec::with_capacity(bodies.len());
+    for item in &scene.colliders {
+        if item.anchored || !item.has_collision_group() || !active(&item.id) { return false; }
+        let body = &bodies[&item.id];
+        let Some(size) = scene::size(view,&item.id) else { return false };
+        if scene::moving_shape(view,&item.id).is_none() || scene.body_mass(view,&item.id,size).is_err() {
+            return false;
+        }
+        let Some(g) = view.get_property(&item.workspace,"Gravity").and_then(|v| v.as_f64())
+            .filter(|v| (0.0..=1000.).contains(v)) else { return false };
+        let dt = (now-body.at).min(0.25);
+        let (mut lo,mut hi) = dynamics::motion_bounds(body.frame.position,body.frame.linear,
+            dt,g,&dynamics::Loads::default());
+        let radius = 0.5*size[0].hypot(size[1]).hypot(size[2])+1e-5;
+        for k in 0..3 { lo[k]-=radius; hi[k]+=radius; }
+        envelopes.push((lo,hi));
+    }
+    envelopes.sort_unstable_by(|a,b| a.0[0].total_cmp(&b.0[0]));
+    for (i,(lo,hi)) in envelopes.iter().enumerate() {
+        for (other,end) in &envelopes[i+1..] {
+            if other[0]>hi[0] { break; }
+            if (1..3).all(|k| other[k]<=hi[k] && end[k]>=lo[k]) { return false; }
+        }
+    }
+    true
+}
+
 pub(super) fn prepare(
     scene: &mut Scene,
     bodies: &BTreeMap<String, Body>,
@@ -29,8 +65,13 @@ pub(super) fn prepare(
 ) -> HashMap<Arc<str>, Result<Solved, &'static str>> {
     let mut pending = scene.reactions(view, bodies.keys(), |id| bodies.contains_key(id));
     if bodies.len()>1 {
-        scene.moving_contacts(view, |id| bodies.get(id).is_some_and(|b| b.at < now
-            && owner.frame(view, parents, scope, id, &b.intent).is_ok()), &mut pending);
+        let active = |id:&str| bodies.get(id).is_some_and(|b| b.at < now
+            && owner.frame(view, parents, scope, id, &b.intent).is_ok());
+        if pending.is_empty() && disjoint_flight(scene,bodies,view,now,active) {
+            scene.disjoint_flight = true;
+            return HashMap::new();
+        }
+        scene.moving_contacts(view,active,&mut pending);
     }
     let mut output = HashMap::new();
     while let Some(first) = pending.pop() {

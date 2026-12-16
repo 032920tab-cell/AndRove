@@ -445,6 +445,7 @@ pub(crate) struct Item {
     pub hulls: Option<Arc<crate::physical_config::Hulls>>,
 }
 impl Item {
+    pub(crate) fn has_collision_group(&self) -> bool { self.group.is_some() }
     /// Whether `source` shares volume with this listener's real solid.
     pub fn overlaps(&self, source: &PosedPrimitive) -> bool {
         let (Some(bounds), Some(shape)) = (self.bounds, self.shape) else {
@@ -702,6 +703,7 @@ pub(crate) struct ReactionDrive {
 
 #[derive(Default)]
 pub(crate) struct Scene {
+    pub disjoint_flight: bool,
     // Only populated for the current physical step. Unresolved local
     // bodies still block nearby sweeps at their last authoritative pose.
     pub unresolved: HashMap<Arc<str>,OrientedBox>,
@@ -934,6 +936,7 @@ impl Scene {
             .ok_or("collision_group_unsupported")?;
         let allowed = table.allowed(group);
         let excluded = self.exclusions.get(id);
+        if self.disjoint_flight { return Ok(Vec::new()); }
         // A tilted corner can extend farther than the longest half-axis.
         let radius = size[0].hypot(size[1]).hypot(size[2]) * 0.5
             + size.into_iter().fold(f64::INFINITY, f64::min).max(1.);

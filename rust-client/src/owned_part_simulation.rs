@@ -857,6 +857,7 @@ impl Simulation {
             self.bodies.insert(id, body);
         }
         self.scene.unresolved.clear();
+        self.scene.disjoint_flight = false;
         if transitions.len() > 64 {
             self.skip("contact_transition_budget");
         } else {
@@ -1805,7 +1806,7 @@ mod scene_cache_tests {
             "properties":{"Gravity":120.}})];
         for i in 1..=64 {
             nodes.push(json!({"id":format!("1:{i}"),"class_name":"Part","parent":"ws",
-                "received_creation_complete":true,"properties":{"CanCollide":true,"Shape":1,
+                "received_creation_complete":true,"properties":{"CanCollide":true,"Shape":1,"NetworkOwnerV3":9,
                     "Size":{"$vector3":[2,2,2]},"CustomPhysicalProperties":{"$physical_properties":[1,0.4,0.3,1,1]}}}));
         }
         let store = created(json!(nodes));
@@ -1821,6 +1822,22 @@ mod scene_cache_tests {
                 (mu-0.4).abs()<1e-6 && (e-0.3).abs()<1e-6)));
         }
         eprintln!("pair setup {:?}/step, {} bytes per row",start.elapsed()/8,std::mem::size_of::<scene::Reaction>());
+        let mut owner = OwnedPartPoses::default();
+        for i in 1..=64 {
+            let id = format!("1:{i}");
+            owner.observe(&[json!({"kind":"OwnedPartCFrame","instance_id":id,"received_sequence":3,
+                "created_sequence":view.read_only_node(&id).unwrap().created_sequence(),"received_owner":9,
+                "cframe":{"$cframe":{"position":[i*12,0,0],"rotation":[1,0,0,0,1,0,0,0,1]}}})]);
+        }
+        owner.advance(&view,&parents,9,true,0.);
+        let start = std::time::Instant::now();
+        for frame in 1..=8 {
+            let t = frame as f64/60.;
+            let step = owner.advance(&view,&parents,9,true,t);
+            assert_eq!(step.parts.len(),64,"{:?}",owner.simulation.skipped);
+            assert!(step.parts.iter().all(|p| (p.position[1]+60.*t*t).abs()<1e-7));
+        }
+        eprintln!("64 separated bodies {:?}/step",start.elapsed()/8);
     }
 
     #[test]
