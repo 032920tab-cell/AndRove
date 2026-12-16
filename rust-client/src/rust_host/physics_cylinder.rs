@@ -30,7 +30,7 @@ pub(super) fn world_axis(
 
 #[derive(Debug,Clone)]
 pub(crate) struct Spin {
-    incline: Frame,
+    pub(super) incline: Frame,
     mode: i64,
     torque: f64,
     acceleration: f64,
@@ -133,8 +133,16 @@ impl Spin {
     }
 
     pub(crate) fn received_hinge(mode:i64,field:impl Fn(&str)->Option<serde_json::Value>) -> Self {
-        let limits = field("LimitsEnabled").and_then(|v|v.as_bool())==Some(true);
-        Self::from_fields(true,mode,limits,IDENTITY_ROT,|key| {
+        Self::received(true,mode,field)
+    }
+
+    pub(super) fn received(hinge:bool,mode:i64,field:impl Fn(&str)->Option<serde_json::Value>) -> Self {
+        let limits = field(if hinge {"LimitsEnabled"} else {"AngularLimitsEnabled"}).and_then(|v|v.as_bool())==Some(true);
+        let incline = if hinge {IDENTITY_ROT} else {
+            let angle = field("InclinationAngle").and_then(|v|v.as_f64()).unwrap_or(0.);
+            axis_angle_matrix([0.,0.,1.],angle.to_radians())
+        };
+        Self::from_fields(hinge,mode,limits,incline,|key| {
             let v = field(key)?;
             if v["$number"]=="inf" { Some(f64::INFINITY) } else { v.as_f64() }
         })

@@ -57,6 +57,114 @@ impl<'a> End<'a> {
     }
 }
 
+impl Rail {
+    pub(super) fn solve(&self,mut a:End,mut b:End,h:f64,before:bool) {
+        let ConstraintKind::Prismatic {ref spin,limits_enabled,lower_limit,upper_limit,restitution,..} = self.0
+            else { return };
+        let inclined = |frame| spin.as_ref().map_or(frame,|s|mul_mat(&frame,&s.incline));
+        let ra = inclined(a.frame());
+        let rb = b.frame();
+        let correction = if spin.is_some() { Some(swing(&ra,&rb)) } else { slider::rotation_error(&ra,&rb) };
+        let rotate = |a:&mut End,b:&mut End,n,error:f64| {
+            let ia = dot3(n,a.response(n));
+            let ib = dot3(n,b.response(n));
+            if ia+ib>0. {
+                a.turn(n,error*ia/(ia+ib));
+                b.turn(n,-error*ib/(ia+ib));
+            }
+        };
+        if let Some((n,error)) = correction { rotate(&mut a,&mut b,n,error); }
+        let mut twist_stop = None;
+        if let Some(s) = spin {
+            if let Some((lo,hi,bounce)) = s.limits {
+                let angle = s.angle(&a.frame(),&b.frame());
+                if let Some(side) = AngularStop::at(angle,lo,hi) {
+                    let n = col0(&b.frame());
+                    rotate(&mut a,&mut b,n,angle-angle.clamp(lo,hi));
+                    twist_stop = Some((side,bounce));
+                }
+            }
+        }
+        let (fa,fb) = (a.frame(),b.frame());
+        let rail = col0(&fa);
+        let offset = sub3(b.point(),a.point());
+        let raw = dot3(offset,rail);
+        let (lo,hi) = (lower_limit.min(upper_limit),lower_limit.max(upper_limit));
+        let (station,stop) = if limits_enabled {(raw.clamp(lo,hi),slider::Stop::at(raw,lo,hi))}
+            else {(raw,slider::Stop::Free)};
+        let travel = scale3(rail,station);
+        // Evaluate both velocities at the carriage, not the base of the rail.
+        let (r,t) = (add3(a.arm(),travel),b.arm());
+        let v = sub3(add3(b.linear,cross3(b.spin,t)),add3(a.linear,cross3(a.spin,r)));
+        let w = sub3(b.spin,a.spin);
+        let sum = a.inv_mass+b.inv_mass;
+        let axes = [rail,col1(&fa),cross3(rail,col1(&fa)),col0(&fb),col1(&fb),cross3(col0(&fb),col1(&fb))];
+        let speed = dot3(v,rail);
+        let rate = dot3(w,axes[3]);
+        let mut rhs:[f64;6] = std::array::from_fn(|i|-dot3(axes[i],if i<3 {v} else {w}));
+        let mut caps = [f64::INFINITY;6];
+        if let Some(target) = stop.target(speed,restitution) {
+            rhs[0] = target-speed;
+        } else if let Some(motor) = before.then(||slider::drive_limits(&self.0,station,h)).flatten() {
+            rhs[0] = motor.change(speed);
+            caps[0] = motor.max_impulse;
+        } else { caps[0] = 0.; }
+        if let Some(s) = spin {
+            if let Some((side,bounce)) = twist_stop.filter(|(side,_)|side.blocks(rate)) {
+                rhs[3] = -rate*if matches!(side,AngularStop::Locked) {1.} else {1.+bounce};
+            } else if before {
+                (rhs[3],caps[3]) = s.request(rate,h,&fa,&fb);
+            } else { caps[3] = 0.; }
+        }
+        // Solve the six impulse rows together: even a pure slide motor
+        // produces torque if either socket is off-center.
+        let mut matrix = [[0.;6];6];
+        for (j,n) in axes.into_iter().enumerate() {
+            let (push,turn) = if j<3 {(n,[0.;3])} else {([0.;3],n)};
+            let wa = a.response(add3(turn,cross3(r,push)));
+            let wb = b.response(add3(turn,cross3(t,push)));
+            let dv = add3(scale3(push,sum),add3(cross3(wa,r),cross3(wb,t)));
+            for i in 0..6 {
+                matrix[i][j] = dot3(axes[i],if i<3 {dv} else {add3(wa,wb)});
+            }
+        }
+        let Some(j) = rail_impulse(matrix,rhs,caps) else { return };
+        let combine = |i:usize|add3(scale3(axes[i],j[i]),add3(scale3(axes[i+1],j[i+1]),scale3(axes[i+2],j[i+2])));
+        let (push,turn) = (combine(0),combine(3));
+        a.linear = sub3(a.linear,scale3(push,a.inv_mass));
+        b.linear = add3(b.linear,scale3(push,b.inv_mass));
+        a.spin = sub3(a.spin,a.response(add3(turn,cross3(r,push))));
+        b.spin = add3(b.spin,b.response(add3(turn,cross3(t,push))));
+        let shift = scale3(sub3(offset,travel),sum.recip());
+        a.finish(shift);
+        b.finish(scale3(shift,-1.));
+    }
+}
+
+// Eliminate the four locked directions first. The remaining 2x2
+// slide/twist system can use the existing bounded motor solver.
+fn rail_impulse(mut m:[[f64;6];6],mut rhs:[f64;6],caps:[f64;6]) -> Option<[f64;6]> {
+    let locked = [1,2,4,5];
+    for k in locked {
+        let pivot = m[k][k];
+        if !(pivot>0.) { return None; }
+        for x in &mut m[k] { *x /= pivot; }
+        rhs[k] /= pivot;
+        for i in 0..6 {
+            if i==k { continue; }
+            let factor = m[i][k];
+            for j in 0..6 { m[i][j] -= factor*m[k][j]; }
+            rhs[i] -= factor*rhs[k];
+        }
+    }
+    let [x,y,_] = align::bounded_impulse([[m[0][0],m[0][3],0.],[m[3][0],m[3][3],0.],[0.,0.,1.]],
+        [rhs[0],rhs[3],0.],[caps[0],caps[3],0.])?;
+    rhs[0] = x;
+    rhs[3] = y;
+    for i in locked { rhs[i] -= m[i][0]*x+m[i][3]*y; }
+    rhs.iter().all(|v|v.is_finite()).then_some(rhs)
+}
+
 impl Socket {
     pub(super) fn torsion_stop(mut a:End,mut b:End,spring:torsion::Spring) {
         let Some(limit) = spring.limit else { return };

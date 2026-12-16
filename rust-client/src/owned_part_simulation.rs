@@ -1019,6 +1019,52 @@ mod scene_cache_tests {
     }
 
     #[test]
+    fn owned_rail_travel_stops_and_motors() {
+        for class in ["PrismaticConstraint","CylindricalConstraint"] {
+            let cylinder = class=="CylindricalConstraint";
+            for (a,b,sign) in [("b","a",1.),("a","b",-1.)] {
+                let parents = HashMap::from([("Part".into(),"BasePart".into()),(class.into(),"Constraint".into())]);
+                for (mut settings,x,v,expected) in [
+                    (json!({}),2.,3.,3.),
+                    (json!({"ActuatorType":1,"Velocity":8.,"MotorMaxForce":240.}),0.,0.,0.5),
+                    (json!({"ActuatorType":1,"Velocity":8.,"MotorMaxForce":10000.,"MotorMaxAcceleration":60.}),0.,0.,0.25),
+                    (json!({"ActuatorType":2,"TargetPosition":6.,"ServoMaxForce":10000.,"Speed":3.}),0.,0.,3.),
+                    (json!({"LimitsEnabled":true,"UpperLimit":2.,"Restitution":0.5}),1.99,6.,-3.),
+                    (json!({"LimitsEnabled":true,"LowerLimit":1.,"UpperLimit":1.}),2.,6.,0.),
+                    (json!({"AngularActuatorType":1,"MotorMaxTorque":160.,"AngularVelocity":10.,
+                        "ActuatorType":1,"Velocity":8.,"MotorMaxForce":240.}),0.,0.,0.5),
+                ] {
+                    settings["Enabled"] = json!(true);
+                    settings["Attachment0"] = json!({"$ref":a});
+                    settings["Attachment1"] = json!({"$ref":b});
+                    let store = created(json!([
+                        {"id":"ws","class_name":"Workspace","properties":{}},
+                        {"id":"bob","class_name":"Part","parent":"ws","properties":{"Mass":2.}},
+                        {"id":"base","class_name":"Part","parent":"ws","properties":{"Anchored":true,
+                            "CFrame":{"position":[0,0,0],"rotation_id":2}}},
+                        {"id":"a","class_name":"Attachment","parent":"bob","received_creation_complete":true,"properties":{}},
+                        {"id":"b","class_name":"Attachment","parent":"base","received_creation_complete":true,"properties":{}},
+                        {"id":"joint","class_name":class,"parent":"ws","received_creation_complete":true,"properties":settings}
+                    ]));
+                    let view = store.view();
+                    let scene = Scene::build(&view,&parents);
+                    let loads = scene.loads(&view,"bob",[2.;3]).unwrap();
+                    let start = PartFrame {id:1,position:[sign*x,1.,0.],rotation:rove_client_core::physics::IDENTITY_ROTATION,
+                        linear:[sign*v,2.,0.],angular:[3.,1.,0.]};
+                    let out = dynamics::step_traced(&start,[2.;3],1./240.,0.,&loads,&[],&mut |_,_,_| {}).unwrap();
+                    let goal = settings["UpperLimit"].as_f64().unwrap_or(x+expected/240.);
+                    assert!((out.position[0]-sign*goal).abs()<1e-7 && out.position[1].abs()<1e-7,"{class} {settings} {out:?}");
+                    assert!((out.linear[0]-sign*expected).abs()<1e-7 && out.linear[1].abs()<1e-7,"{settings} {out:?}");
+                    let spin = if !cylinder {0.} else if settings.get("AngularActuatorType").is_some() {
+                        3.+sign*0.5
+                    } else {3.};
+                    assert!((out.angular[0]-spin).abs()<1e-7 && out.angular[1].abs()<1e-7,"{out:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn owned_socket_limits_and_free_axes() {
         for (class,props,spin,expected) in [
             ("BallSocketConstraint",json!({}),[3.,0.,0.],[3.,0.,0.]),
@@ -1076,7 +1122,8 @@ mod scene_cache_tests {
 
     #[test]
     fn owned_joints_react_by_mass_and_inertia() {
-        for (class,a,b) in ["PlaneConstraint","BallSocketConstraint","TorsionSpringConstraint","HingeConstraint"].into_iter()
+        for (class,a,b) in ["PlaneConstraint","BallSocketConstraint","TorsionSpringConstraint","HingeConstraint",
+            "PrismaticConstraint","CylindricalConstraint"].into_iter()
             .flat_map(|c|[(c,"a","b"),(c,"b","a")]) {
             let torsion = class=="TorsionSpringConstraint";
             let frame = if torsion {json!({"position":[0,1,0],"rotation":[0,-1,0,1,0,0,0,0,1]})}
@@ -1096,7 +1143,7 @@ mod scene_cache_tests {
                 {"id":"joint","class_name":class,"parent":"ws","received_creation_complete":true,
                     "properties":{"Enabled":true,"Attachment0":{"$ref":a},"Attachment1":{"$ref":b},
                         "MaxTorque":160.,"Stiffness":1000.,"ActuatorType":1,
-                        "MotorMaxTorque":160.,"AngularVelocity":5.}}
+                        "MotorMaxTorque":160.,"AngularVelocity":5.,"MotorMaxForce":240.,"Velocity":7.}}
             ]));
             let view = store.view();
             let mut owner = OwnedPartPoses::default();
@@ -1109,6 +1156,13 @@ mod scene_cache_tests {
             let step = owner.advance(&view,&parents,9,true,1./240.);
             assert_eq!(step.parts.len(),2,"{}",owner.report());
             for (i,part) in step.parts.iter().enumerate() {
+                if matches!(class,"PrismaticConstraint"|"CylindricalConstraint") {
+                    let rate = [-0.5,0.25][i] * if a=="a" {1.} else {-1.};
+                    assert!((part.linear[0]-rate).abs()<1e-7,"{class} {part:?}");
+                    assert!((part.position[0]-4.*i as f64-rate/240.).abs()<1e-7,"{part:?}");
+                    assert!(part.angular.iter().all(|x|x.abs()<1e-7),"{part:?}");
+                    continue;
+                }
                 let x = if torsion {4.*i as f64} else {8./3.};
                 let spin = if torsion {[0.5,-0.25][i]} else {0.};
                 assert!((part.position[0]-x).abs()<1e-6,"{part:?}");

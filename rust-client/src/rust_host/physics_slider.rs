@@ -2,6 +2,31 @@
 //! permits relative spin around the second attachment's axis.
 use super::*;
 
+#[derive(Clone)]
+pub(crate) struct Rail(pub(super) ConstraintKind);
+
+impl std::fmt::Debug for Rail {
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("Rail") }
+}
+
+impl Rail {
+    pub(crate) fn received(mode:i64,angular:Option<i64>,field:impl Fn(&str)->Option<serde_json::Value>) -> Self {
+        let n = |key,d|field(key).and_then(|v|v.as_f64()).unwrap_or(d);
+        let cap = |key,d|field(key).map_or(d,|v|if v["$number"]=="inf" {f64::INFINITY}
+            else {v.as_f64().unwrap_or(d).max(0.)});
+        Self(ConstraintKind::Prismatic {
+            spin:angular.map(|m|Box::new(cylinder::Spin::received(false,m,&field))),
+            actuator_type:mode,velocity:n("Velocity",0.),speed:cap("Speed",0.),
+            motor_max_force:cap("MotorMaxForce",0.),motor_max_accel:cap("MotorMaxAcceleration",f64::INFINITY),
+            servo_max_force:cap("ServoMaxForce",0.),target_position:n("TargetPosition",0.),
+            responsiveness:n("LinearResponsiveness",18.).max(0.),
+            limits_enabled:field("LimitsEnabled").and_then(|v|v.as_bool())==Some(true),
+            lower_limit:n("LowerLimit",0.),upper_limit:n("UpperLimit",5.),
+            restitution:n("Restitution",0.).clamp(0.,1.),
+        })
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum Stop {
     Free,

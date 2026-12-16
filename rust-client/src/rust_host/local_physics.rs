@@ -48,6 +48,7 @@ mod cylinder;
 pub(crate) use cylinder::Spin as HingeSpin;
 #[path = "physics_slider.rs"]
 mod slider;
+pub(crate) use slider::Rail;
 #[path = "physics_rod.rs"]
 mod rod;
 #[path = "physics_chain.rs"]

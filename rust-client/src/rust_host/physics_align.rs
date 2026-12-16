@@ -13,6 +13,7 @@ pub(crate) enum DistanceDrive {
 
 #[derive(Debug)]
 pub(crate) enum JointStops {
+    Rail { axes:[f64;9], other_axes:[f64;9], reversed:bool, rail:Rail },
     Hinge { axes:[f64;9], other_axes:[f64;9], reversed:bool, drive:HingeSpin },
     Torsion { axes:[f64;9], other_axes:[f64;9], spring:TorsionSpring },
     Rod([f64;9],[f64;9],[f64;2]),
@@ -49,9 +50,9 @@ impl OwnedPosition {
         self.project_joint(a,mass,inverse,other,time,h,false);
     }
 
-    pub(crate) fn drive_hinge(&self,a:&mut crate::owned_part_poses::PartFrame,mass:f64,
+    pub(crate) fn drive_joint(&self,a:&mut crate::owned_part_poses::PartFrame,mass:f64,
         inverse:[f64;3],other:Option<(&mut crate::owned_part_poses::PartFrame,f64,[f64;3])>,time:f64,h:f64) {
-        if matches!(self.stops.as_deref(),Some(JointStops::Hinge {..})) {
+        if matches!(self.stops.as_deref(),Some(JointStops::Hinge {..}|JointStops::Rail {..})) {
             self.project_joint(a,mass,inverse,other,time,h,true);
         }
     }
@@ -82,6 +83,17 @@ impl OwnedPosition {
             let vb = other.as_ref().map_or_else(||add3(u,cross3(w,sub3(at,q))),
                 |(b,_,_)|add3(b.linear,cross3(b.angular,sub3(at,b.position))));
             Self::stop_rate(a,mass,inverse,&mut other,at,n,dot3(sub3(vb,va),n));
+            return;
+        }
+        if let Some(&JointStops::Rail {axes,other_axes,reversed,ref rail}) = self.stops.as_deref() {
+            use physics_socket::End;
+            let first = End::moving(a,mass,inverse,self.offset,axes);
+            let second = match other {
+                Some((b,m,inv)) => End::moving(b,m,inv,self.target,other_axes),
+                None => End::fixed(q,mul_mat(&turn,&other_axes),u,w),
+            };
+            if reversed { rail.solve(second,first,h,before); }
+            else { rail.solve(first,second,h,before); }
             return;
         }
         if let Some(&JointStops::Torsion {axes,other_axes,spring}) = self.stops.as_deref() {
@@ -195,7 +207,8 @@ impl OwnedPosition {
         mass: f64, inverse: [f64;3], h: f64, elapsed: f64, old: [f64;3], relax: f64,
         other: Option<(&crate::owned_part_poses::PartFrame,f64,[f64;3])>, reference_axes: bool)
         -> Result<([f64;3],[f64;3],[f64;3]), &'static str> {
-        if matches!(self.distance,Some(DistanceDrive::Plane {..})) {
+        if matches!(self.distance,Some(DistanceDrive::Plane {..})) ||
+            matches!(self.stops.as_deref(),Some(JointStops::Rail {..})) {
             return Ok(([0.;3],[0.;3],[0.;3]));
         }
         let rot = &pose.rotation;

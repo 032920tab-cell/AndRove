@@ -516,7 +516,7 @@ fn solve(
         for &(row,i,j,_) in &drives {
             if let Some(scene::Alignment::Position(d)) = &row.alignment {
                 let [a,b] = members.get_disjoint_mut([i,j]).expect("distinct hinge ends");
-                d.drive_hinge(&mut a.solved.frame,a.mass,a.inverse,
+                d.drive_joint(&mut a.solved.frame,a.mass,a.inverse,
                     Some((&mut b.solved.frame,b.mass,b.inverse)),0.,h);
             }
         }

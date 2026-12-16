@@ -683,7 +683,8 @@ fn attachment_pose(view: &WorldView, id: &str, part: &str) -> Option<crate::char
 
 pub(crate) fn two_end_drive(class:&str) -> bool {
     matches!(class,"SpringConstraint"|"RopeConstraint"|"RodConstraint"|"LineForce"|"PlaneConstraint"|
-        "BallSocketConstraint"|"UniversalConstraint"|"TorsionSpringConstraint"|"HingeConstraint")
+        "BallSocketConstraint"|"UniversalConstraint"|"TorsionSpringConstraint"|"HingeConstraint"|
+        "PrismaticConstraint"|"CylindricalConstraint")
 }
 
 pub(crate) fn hinge_ready(view:&WorldView,id:&str) -> bool {
@@ -721,6 +722,12 @@ fn distance_drive(view:&WorldView,id:&str,(offset,axes):crate::character_contact
     let (distance,force) = if let Some(class @ ("BallSocketConstraint"|"UniversalConstraint")) = view.class_name(id) {
         let socket = Socket::received(class,|key|field(view,id,key));
         stops = Some(Box::new(JointStops::Socket {axes,other_axes,reversed,socket}));
+        (None,f64::INFINITY)
+    } else if let Some(class @ ("PrismaticConstraint"|"CylindricalConstraint")) = view.class_name(id) {
+        use crate::rust_host::frame_phases::local_physics::Rail;
+        let angular = if class=="CylindricalConstraint" {Some(enum_field(view,id,"AngularActuatorType",0)?)} else {None};
+        let rail = Rail::received(enum_field(view,id,"ActuatorType",0)?,angular,|key|field(view,id,key));
+        stops = Some(Box::new(JointStops::Rail {axes,other_axes,reversed,rail}));
         (None,f64::INFINITY)
     } else if view.class_name(id)==Some("HingeConstraint") {
         use crate::rust_host::frame_phases::local_physics::HingeSpin;
