@@ -1545,10 +1545,6 @@ pub(super) fn derived_value(ctx: &WorldRef, id: &str, key: &str, work: &mut usiz
     observed_with_work(ctx, &graph, id, key, work)
 }
 
-fn observed_value(ctx: &WorldRef, graph: &Graph, id: &str, key: &str) -> mlua::Result<Json> {
-    observed_with_work(ctx, graph, id, key, &mut 0)
-}
-
 fn observed_with_work(
     ctx: &WorldRef, graph: &Graph, id: &str, key: &str, work: &mut usize,
 ) -> mlua::Result<Json> {
