@@ -9880,34 +9880,25 @@ impl UserData for InstanceHandle {
                     mlua::Error::RuntimeError("instance is not in this world".into())
                 })?;
                 let base_local_revision = node.local_revision;
-                let mut attributes = crate::engine_attributes::AttributeStore::from_snapshot(
-                    Json::Object(node.attributes.to_map()),
-                    node.attributes_known,
-                )
-                .map_err(|error| mlua::Error::RuntimeError(error.to_string()))?;
-                let changed = attributes
-                    .set(
-                        &name,
-                        if matches!(value, Value::Nil) {
-                            None
-                        } else {
-                            Some(json.clone())
-                        },
-                    )
-                    .map_err(|error| mlua::Error::RuntimeError(error.to_string()))?;
-                if changed || node.attributes_known != attributes.is_known() {
-                    let next_attrs = attributes
-                        .snapshot()
-                        .as_object()
-                        .cloned()
-                        .unwrap_or_default();
-                    if !next_attrs.is_empty()
-                        || node.data.is_some()
-                        || projected_has_non_empty_metadata(node.projected.as_ref())
-                    {
-                        node.attributes = next_attrs.into();
+                // Update only this key. Unknown snapshots keep an explicit
+                // nil tombstone to distinguish a clear from missing data.
+                let next = (!matches!(value, Value::Nil)).then_some(&json);
+                let old = node.attributes.get(&name);
+                crate::engine_attributes::validate_local_write(
+                    &name, next, old.is_some(), node.attributes_known, node.attributes.len(),
+                ).map_err(|error| mlua::Error::RuntimeError(error.to_string()))?;
+                let changed = match (old, next) {
+                    (Some(old), Some(next)) => !super::property_events::property_equal("Value", old, next),
+                    (None, Some(_)) => true,
+                    (Some(old), None) => !old.is_null(),
+                    (None, None) => !node.attributes_known,
+                };
+                if next.is_none() && node.attributes_known {
+                    if old.is_some() {
+                        node.attributes.remove(&name);
                     }
-                    node.attributes_known = attributes.is_known();
+                } else if changed {
+                    node.attributes.insert(name.clone(), json.clone());
                 }
                 if changed {
                     world.local_revision = world.local_revision.wrapping_add(1).max(1);

@@ -59,7 +59,7 @@ impl State {
 }
 fn equal(a: Option<&Json>, b: Option<&Json>) -> bool {
     match (a, b) {
-        (Some(a), Some(b)) => world::attribute_value_eq(a, b),
+        (Some(a), Some(b)) => super::property_events::property_equal("Value", a, b),
         (None, None) => true,
         _ => false,
     }
@@ -180,6 +180,22 @@ mod tests {
     use rove_client_core::{schema::Schema, world::WorldStore};
     use serde_json::json;
     use std::{cell::RefCell, rc::Rc};
+    #[test]
+    fn snapshots_and_deltas_compare_public_attribute_values() {
+        let mut state = State { values: Map::new(), known: true };
+        assert!(state.update("pose", Some(&json!({"$cframe":{"position":[1,0,0],"rotation_id":2}}))));
+        assert!(state.update("v", Some(&json!({"$vector3":[1.00000001,0,0]}))));
+        assert!(state.update("n", Some(&json!(1.00000001))));
+        let snapshot = json!({
+            "pose":{"$cframe":{"position":[1,0,0],"rotation":[1,0,0,0,1,0,0,0,1]}},
+            "v":{"$vector3":[1,0,0]}, "n":1
+        });
+        assert_eq!(state.replace(snapshot.as_object().unwrap().clone(), true), ["n"]);
+        assert!(!state.update("pose", Some(&json!({"$cframe":{"position":[1,0,0],"rotation":2}}))));
+        assert!(state.update("pose", Some(&Json::Null)));
+        assert!(!state.update("pose", Some(&Json::Null)));
+    }
+
     #[test]
     fn attribute_planning_only_materializes_the_touched_attribute_record() {
         let mut nodes = vec![

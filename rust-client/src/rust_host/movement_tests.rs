@@ -656,6 +656,86 @@ fn tool_lifecycle_signals_local_mouse_cas_and_grip_basis_sync() {
 }
 
 #[test]
+fn attribute_capacity_and_unknown_removals_are_transactional() {
+    let (lua, ctx) = runtime();
+    lua.load("target = Instance.new('Folder', workspace)").exec().unwrap();
+    let id = ctx.borrow().first_child_of_class("ws", "Folder").unwrap();
+    let limit = crate::engine_attributes::MAX_ATTRIBUTES;
+    {
+        let mut w = ctx.borrow_mut();
+        let node = w.nodes.get_mut(&id).unwrap();
+        node.attributes_known = false;
+        for i in 0..limit-1 {
+            node.attributes.insert(format!("Key{i}"), json!(i));
+        }
+    }
+    lua.load("target:SetAttribute('Missing', nil)").exec().unwrap();
+    let revision = ctx.borrow().nodes[&id].local_revision;
+    lua.load(r#"
+        target:SetAttribute("Missing", nil)
+        assert(not pcall(function() target:SetAttribute("Overflow", 1) end))
+        assert(not pcall(function() target:SetAttribute("Overflow", nil) end))
+    "#).exec().unwrap();
+    {
+        let mut w = ctx.borrow_mut();
+        let node = w.nodes.get_mut(&id).unwrap();
+        assert_eq!(node.local_revision, revision);
+        assert_eq!(node.attributes.len(), limit);
+        assert_eq!(node.attributes.get("Missing"), Some(&serde_json::Value::Null));
+        assert!(node.attributes.get("Overflow").is_none());
+        node.attributes_known = true;
+    }
+    lua.load(r#"
+        target:SetAttribute("Key0", 42)
+        target:SetAttribute("Overflow", nil)
+        target:SetAttribute("Missing", nil)
+        target:SetAttribute("Overflow", 9)
+        assert(target:GetAttribute("Overflow") == 9 and target:GetAttribute("Key0") == 42)
+    "#).exec().unwrap();
+    assert_eq!(ctx.borrow().nodes[&id].attributes.len(), limit);
+}
+
+#[test]
+fn attribute_writes_preserve_unrelated_storage_and_notify_visible_changes() {
+    let (lua, ctx) = runtime();
+    lua.load(r#"
+        target = Instance.new("Folder", workspace)
+        target:SetAttribute("Payload", string.rep("a", 8192))
+        target:SetAttribute("Counter", 0)
+    "#).exec().unwrap();
+    let id = ctx.borrow().first_child_of_class("ws", "Folder").unwrap();
+    let payload = || ctx.borrow().nodes[&id].attributes.get("Payload").unwrap().as_str().unwrap().as_ptr();
+    let before = payload();
+    lua.load("target:SetAttribute('Counter', 1)").exec().unwrap();
+    assert_eq!(payload(), before, "unrelated payload copied");
+    {
+        let mut w = ctx.borrow_mut();
+        let node = w.nodes.get_mut(&id).unwrap();
+        node.attributes.insert("Pose".into(), json!({"$cframe":{"position":[8,0,0],"rotation_id":2}}));
+        node.attributes.insert("Offset".into(), json!({"$vector3":[8.00000001,0,0]}));
+    }
+    lua.load(r#"
+        names, poses = {}, 0
+        target.AttributeChanged:Connect(function(key) table.insert(names,key) end)
+        target:GetAttributeChangedSignal("Pose"):Connect(function() poses+=1 end)
+        target:SetAttribute("Pose", CFrame.new(8,0,0))
+        target:SetAttribute("Offset", Vector3.new(8,0,0))
+        target:SetAttribute("Pose", CFrame.new(9,0,0))
+        target:SetAttribute("Offset", nil)
+        target:SetAttribute("Offset", nil)
+        target:SetAttribute("Counter", 1.00000001)
+    "#).exec().unwrap();
+    let sched = lua.app_data_ref::<super::super::scheduler::SchedulerRef>().unwrap().clone();
+    let report = super::super::scheduler::step(&lua, &sched, std::time::Instant::now(), std::time::Duration::from_secs(1));
+    assert!(report.errors.is_empty(), "{report:?}");
+    lua.load(r#"
+        assert(table.concat(names,",") == "Pose,Offset,Counter", table.concat(names,","))
+        assert(poses == 1 and target:GetAttribute("Offset") == nil)
+        assert(target:GetAttribute("Pose") == CFrame.new(9,0,0))
+    "#).exec().unwrap();
+}
+
+#[test]
 fn value_objects_notify_only_for_luau_visible_changes() {
     let (lua, ctx) = runtime();
     lua.load(r#"
