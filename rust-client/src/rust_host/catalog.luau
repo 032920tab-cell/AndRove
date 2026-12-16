@@ -268,25 +268,44 @@ function M.GetAnimationsAsync(_,user)
     return pages("InventoryPages",{})
 end
 
-function M.GetAssetIdsForPackageAsync(_,id)
-    local record=read("packages",positive(id))
+local packageKinds={"ItemType","itemType","Type","type"}
+local function appendPackage(ids,record,id)
     assert(type(record)=="table","Package not available in this session")
     assert((record.PackageId==nil or record.PackageId==id)
         and (record.packageId==nil or record.packageId==id),"Mismatched package id")
     local items=record.AssetIds or record.assetIds or record.Items or record.items or record.data or record
     assert(type(items)=="table","Invalid package contents")
-    local ids={}
+    local base=#ids
+    assert(base+#items<=1000000,"Package too large")
     for index,item in items do
         assert(type(index)=="number" and index%1==0 and index>=1 and index<=#items,"Invalid package list")
         if type(item)=="table" then
-            local kind=item.ItemType or item.itemType or item.Type or item.type
-            assert(kind==nil or kind=="Asset","Expected package asset")
-            item=item.AssetId or item.assetId or item.Id or item.id
+            for _,field in packageKinds do
+                assert(item[field]==nil or item[field]=="Asset","Expected package asset")
+            end
+            assert(item.BundleId==nil and item.bundleId==nil,"Expected package asset")
+            local a,b=item.AssetId,item.assetId
+            if a==nil and b==nil then a,b=item.Id,item.id end
+            assert(a==nil or b==nil or a==b,"Conflicting asset IDs")
+            item=if a~=nil then a else b
         end
-        ids[index]=positive(item)
+        ids[base+index]=positive(item)
     end
-    for i=1,#items do assert(ids[i],"Incomplete package list") end
-    return ids
+    for i=1,#items do assert(ids[base+i],"Incomplete package list") end
+    return record.nextPageCursor
+end
+
+function M.GetAssetIdsForPackageAsync(_,id)
+    local record=read("packages",positive(id))
+    local ids,seen={},{}
+    for chunk=1,1024 do
+        local cursor=appendPackage(ids,record,id)
+        if cursor==nil or cursor=="" then return ids end
+        assert(type(cursor)=="string" and #cursor<=512 and not seen[cursor],"Invalid package cursor")
+        assert(chunk<1024,"Too many package chunks")
+        seen[cursor]=true
+        record=read("packagePages",id,cursor)
+    end
 end
 
 function M.bundleReader(getPage)

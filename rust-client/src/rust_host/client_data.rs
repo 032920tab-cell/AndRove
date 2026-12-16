@@ -280,6 +280,8 @@ pub trait Provider: 'static {
     /// referencing productInfo.Asset. These lists grant no asset access.
     /// `packages` takes a decimal package ID and returns an ordered array
     /// of asset IDs or asset rows, optionally under AssetIds, Items or data.
+    /// For chunked lists supply nextPageCursor and key `packagePages` by
+    /// package ID and cursor. Preserve asset order and duplicate references.
     /// `assetVersions` takes an asset ID and returns its latest version ID
     /// or {AssetId, AssetVersionId, VersionNumber}. Only VersionNumber can
     /// supply a version query when no explicit latestVersionUri is present.
@@ -437,6 +439,7 @@ pub(super) fn lookup(
         | "animations"
         | "animationPages"
         | "packages"
+        | "packagePages"
         | "baseSets"
         | "baseCategories"
         | "userSets"

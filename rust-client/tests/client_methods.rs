@@ -1747,6 +1747,39 @@ fn editable_image_uri_resolves_independent_bounded_host_pixels() {
 }
 
 #[test]
+fn package_membership_follows_scoped_chunks_and_rejects_partial_lists() {
+    let mut vm = Runtime::new(snapshot(),32).unwrap();
+    vm.set_client_data_provider(Some(Box::new(LocalCatalog(json!({
+        "packages":{
+            "7":{"data":[3],"nextPageCursor":"more"},
+            "8":{"items":[11],"nextPageCursor":"more"},
+            "9":{"data":[1],"nextPageCursor":"missing"},
+            "10":{"data":[2],"nextPageCursor":"a"},
+            "11":{"data":[3],"nextPageCursor":"bad"},
+            "12":[{"AssetId":2,"assetId":3}],
+            "13":[{"ItemType":"Asset","type":"Bundle","Id":2}]
+        },
+        "packagePages":{
+            "7":{"more":{"PackageId":7,"data":[],"nextPageCursor":"end"},
+                 "end":{"packageId":7,"Items":[{"assetId":5},3]}},
+            "8":{"more":{"AssetIds":[12],"nextPageCursor":""}},
+            "10":{"a":{"data":[3],"nextPageCursor":"b"},"b":{"data":[4],"nextPageCursor":"a"}},
+            "11":{"bad":{"PackageId":11,"packageId":12,"data":[5]}}
+        }
+    }))))).unwrap();
+    run_to_completion(&mut vm,r#"
+        local svc=game:GetService("AssetService")
+        assert(table.concat(svc:GetAssetIdsForPackageAsync(7),",")=="3,5,3")
+        assert(table.concat(svc:GetAssetIdsForPackage(8),",")=="11,12")
+        for id=9,13 do assert(not pcall(svc.GetAssetIdsForPackageAsync,svc,id),tostring(id)) end
+    "#);
+    vm.patch_client_data(json!({"packagePages":{"9":{"missing":{"data":[7]}}}})).unwrap();
+    run_to_completion(&mut vm,r#"
+        assert(table.concat(game:GetService("AssetService"):GetAssetIdsForPackageAsync(9),",")=="1,7")
+    "#);
+}
+
+#[test]
 fn package_and_version_records_project_only_matching_asset_fields() {
     let mut vm = Runtime::new(snapshot(), 32).unwrap();
     vm.set_client_data_provider(Some(Box::new(LocalCatalog(json!({
@@ -1948,11 +1981,12 @@ fn inventory_pages_resolve_one_matching_row_ahead_and_recheck_access() {
     vm.patch_client_data(json!({"inventoryAccess":false})).unwrap();
     run(&mut vm,r#"
         assert(not pcall(_G.bag.AdvanceToNextPageAsync,_G.bag))
-        assert(_G.bag:GetCurrentPage()[1].Id==2)
+        assert(not pcall(_G.bag.GetCurrentPage,_G.bag))
     "#);
     assert_eq!(count.get(),102);
     vm.patch_client_data(json!({"inventoryAccess":true})).unwrap();
     run(&mut vm,r#"
+        assert(_G.bag:GetCurrentPage()[1].Id==2)
         _G.bag:AdvanceToNextPageAsync()
         assert(_G.bag:GetCurrentPage()[1].Id==102 and not _G.bag.IsFinished)
         _G.bag:AdvanceToNextPageAsync()
