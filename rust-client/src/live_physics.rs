@@ -2538,6 +2538,7 @@ pub struct LocalPrediction {
     completed_move_to: u64,
     expired_move_to: u64,
     move_to_result: Option<(u64, bool)>,
+    move_to_expired_this_tick: bool,
     facing: prediction_facing::Facing,
     humanoid: Option<String>,
     last_received_pose: Option<([f64; 3], Option<[f64; 9]>, u64)>,
@@ -2683,6 +2684,7 @@ impl Default for LocalPrediction {
             completed_move_to: 0,
             expired_move_to: 0,
             move_to_result: None,
+            move_to_expired_this_tick: false,
             facing: prediction_facing::Facing::default(),
             humanoid: None,
             last_received_pose: None,
@@ -2813,6 +2815,7 @@ impl LocalPrediction {
                 .ok_or(LivePhysicsError::InvalidIntent)?;
         }
         self.cursor = cursor;
+        self.move_to_expired_this_tick = false;
         let can_cache = view.overlay_len() == 0;
         let player_shared_id = can_cache
             .then(|| view.read_only_node(player_id).map(|n| n.shared_id()))
@@ -3082,6 +3085,15 @@ impl LocalPrediction {
                 .saturating_add(u64::from(relative_to_camera));
             self.intent = MovementIntent { direction };
         }
+        // The walk deadline belongs to the Humanoid, not the availability
+        // of a physics frame. Process cancellations and replacements first.
+        if let Some(target) = self.move_to.as_ref().filter(|t| now_monotonic - t.started_at >= 8.) {
+            self.move_to_result = Some((target.sequence, false));
+            self.move_to_expired_this_tick = true;
+            self.expired_move_to = self.expired_move_to.saturating_add(1);
+            self.move_to = None;
+            self.intent = MovementIntent { direction: [0.; 3] };
+        }
         let char_children = character
             .as_deref()
             .and_then(|id| self.character_children.get(view, id));
@@ -3199,7 +3211,6 @@ impl LocalPrediction {
             self.frame = None;
             self.last_received_pose = None;
             self.intent = MovementIntent { direction: [0.; 3] };
-            self.move_to = None;
             self.received_state_dirty = true;
             self.last_reason = "waiting_for_received_physics_properties";
             *self.resets.entry("no_physics_properties").or_default() += 1;
@@ -3221,7 +3232,6 @@ impl LocalPrediction {
             self.frame = None;
             self.last_received_pose = None;
             self.intent = MovementIntent { direction: [0.; 3] };
-            self.move_to = None;
             self.received_state_dirty = true;
             self.last_reason = if snapshot.evidence.anchored.is_none() {
                 "anchored_unknown"
@@ -3525,14 +3535,7 @@ impl LocalPrediction {
         let mut walk_remaining = None;
         if let Some(target) = self.move_to.as_ref() {
             let sequence = target.sequence;
-            if now_monotonic - target.started_at >= 8.0 {
-                self.move_to = None;
-                self.intent = MovementIntent {
-                    direction: [0.0; 3],
-                };
-                self.expired_move_to = self.expired_move_to.saturating_add(1);
-                self.move_to_result = Some((sequence, false));
-            } else if let Some(goal) = target.resolve(view, class_parents, workspace) {
+            if let Some(goal) = target.resolve(view, class_parents, workspace) {
                 let position = simulator.position();
                 let direction = [
                     goal[0] - position[0],
@@ -3727,8 +3730,15 @@ impl LocalPrediction {
     }
 
     pub fn feedback(&self) -> Option<serde_json::Value> {
-        let frame = self.frame?;
         let humanoid = self.humanoid.as_ref()?;
+        let Some(frame) = self.frame else {
+            if !self.move_to_expired_this_tick { return None; }
+            let (sequence, reached) = self.move_to_result?;
+            return Some(serde_json::json!({
+                "humanoid_id":humanoid,
+                "move_to_result":{"sequence":sequence,"reached":reached}
+            }));
+        };
         let root = format!(
             "{}:{}",
             frame.binding.root_part_id >> 32,
@@ -4288,6 +4298,24 @@ mod tests {
         run(&mut prediction, vec![serde_json::json!({"kind":"Facing","instance_id":"1:9","player_id":"1:2",
             "character_id":"1:3","facing":facing(serde_json::json!({"auto_rotate":false}))})], 1.0 / 120.0);
         assert_eq!(prediction.report()["rejected_intents"].as_u64().unwrap(), before + 1);
+    }
+
+    #[test]
+    fn interrupted_walk_resumes_on_recovery_and_accepts_cancellation_while_waiting() {
+        let world = received_world(7.);
+        let parents = test_parents();
+        let mut p = LocalPrediction::default();
+        let walk = serde_json::json!({"sequence":1,"kind":"MoveTo","instance_id":"1:5","vector":[6,0,0]});
+        p.advance(&world.view(), &parents, "1:2", 42, 7, false, &[walk], 1.).unwrap();
+        assert!(p.feedback().is_none());
+        p.advance(&world.view(), &parents, "1:2", 42, 7, true, &[], 2.).unwrap();
+        let frame = p.advance(&world.view(), &parents, "1:2", 42, 7, true, &[], 2.1).unwrap().unwrap();
+        assert!(frame.position[0] > 1.);
+        let cancel = serde_json::json!({"sequence":2,"kind":"Move","instance_id":"1:5",
+            "vector":[-1,0,0],"relative_to_camera":false});
+        p.advance(&world.view(), &parents, "1:2", 42, 7, false, &[cancel], 3.).unwrap();
+        p.advance(&world.view(), &parents, "1:2", 42, 7, true, &[], 10.).unwrap();
+        assert!(p.move_to.is_none() && p.move_to_result.is_none());
     }
 
     #[test]

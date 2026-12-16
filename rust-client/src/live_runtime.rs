@@ -2562,7 +2562,8 @@ fn feedback_shows_motion(feedback: &Value, watch: &mut MotionWatch) -> bool {
     let input = feedback["move_input"]
         .as_array()
         .map_or(0.0, |v| v.iter().filter_map(Value::as_f64).map(f64::abs).fold(0.0, f64::max));
-    speed > STILL || input > 0.0 || state_changed || feedback.get("move_to_result").is_some()
+    speed > STILL || input > 0.0 || state_changed
+        || feedback.get("move_to_result").is_some() || feedback.get("move_to_finished").is_some()
 }
 
 fn deliver_physics_feedback(
@@ -4433,6 +4434,29 @@ mod tests {
         assert_eq!(result["values"], json!(["true,false"]));
         assert_eq!(prediction.report()["completed_move_to"], 1);
         assert_eq!(prediction.report()["expired_move_to"], 1);
+        successful(&vm.execute_control("h:MoveTo(Vector3.new(1000,2,0))".into(),100).unwrap()).unwrap();
+        prediction.advance(&world.view(), &parents, "1:2", 42, 7, true,
+            &vm.take_movement_intents(), 11.).unwrap().unwrap();
+        assert!(prediction.advance(&world.view(), &parents, "1:2", 42, 7, false,
+            &[], 18.99).unwrap().is_none());
+        assert!(prediction.feedback().is_none());
+        assert!(prediction.advance(&world.view(), &parents, "1:2", 42, 7, false,
+            &[], 19.).unwrap().is_none());
+        let timeout = prediction.feedback().expect("timeout without a simulated body");
+        assert!(timeout.get("engine_poses").is_none() && timeout.get("motion").is_none());
+        pending.lock().unwrap().push(1, timeout).unwrap();
+        let mut watch = MotionWatch::default();
+        assert!(deliver_physics_feedback(&mut vm, &pending, 1, &mut watch).unwrap());
+        assert!(watch.moving, "timeout must wake the VM even with no pose");
+        prediction.advance(&world.view(), &parents, "1:2", 42, 7, false, &[], 19.1).unwrap();
+        assert!(prediction.feedback().is_none());
+        prediction.advance(&world.view(), &parents, "1:2", 42, 7, true, &[], 19.2).unwrap().unwrap();
+        pending.lock().unwrap().push(1, prediction.feedback().unwrap()).unwrap();
+        assert!(deliver_physics_feedback(&mut vm, &pending, 1, &mut watch).unwrap());
+        successful(&vm.poll_with_budget(100).unwrap()).unwrap();
+        let result = vm.execute_control("return table.concat(results,',')".into(),100).unwrap();
+        assert_eq!(result["values"], json!(["true,false,false"]));
+        assert_eq!(prediction.report()["expired_move_to"], 2);
     }
 
     #[test]
