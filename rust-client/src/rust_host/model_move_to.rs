@@ -1,5 +1,6 @@
 //! Model placement, separate from Humanoid walking and pivot-offset placement.
 use super::*;
+use crate::rust_host::geometry::{self, FixedGeometry, PosedPrimitive};
 
 const MAX_PAIRS: usize = 1_000_000;
 
@@ -29,6 +30,12 @@ struct BoxPose {
     frame: Frame,
     half: [f64; 3],
     shape: u8,
+    mesh: Option<Box<MeshRef>>,
+}
+
+struct MeshRef {
+    id: String,
+    local: std::cell::OnceCell<Option<FixedGeometry>>,
 }
 
 // Moving upward cannot change a box's horizontal projection. Group nearby
@@ -118,8 +125,53 @@ fn optional_box_pose(ctx: &WorldRef, id: &str, frame: Frame) -> mlua::Result<Opt
             .ok_or_else(|| err("MoveTo requires a finite, non-negative part Size"))?;
         *out = size * 0.5;
     }
-    let shape = crate::rust_host::geometry::simulation_shape(&ctx.borrow(), id);
-    Ok(Some(BoxPose { frame, half, shape }))
+    let w = ctx.borrow();
+    let shape = geometry::simulation_shape(&w, id);
+    let mesh = geometry::moving_mesh(&w, id).then(|| Box::new(MeshRef {
+        id: id.to_owned(),
+        local: Default::default(),
+    }));
+    Ok(Some(BoxPose { frame, half, shape, mesh }))
+}
+
+impl BoxPose {
+    fn local_geometry(&self, ctx: &WorldRef) -> Option<&FixedGeometry> {
+        let mesh = self.mesh.as_ref()?;
+        mesh.local.get_or_init(|| FixedGeometry::local(ctx, &mesh.id)).as_ref()
+    }
+
+    fn primitive(&self, position: [f64; 3]) -> PosedPrimitive {
+        PosedPrimitive {
+            position, rotation: self.frame.r, size: self.half.map(|h| 2. * h), shape: self.shape.into(),
+        }
+    }
+}
+
+// Each convex piece can block a different range of heights. Keep the gaps
+// between them, including the case where both models have multiple pieces.
+fn mesh_heights(
+    ctx: &WorldRef, a: &BoxPose, b: &BoxPose, range: (f64, f64),
+    scratch: &mut Vec<(f64, f64)>,
+) -> bool {
+    let source = a.local_geometry(ctx);
+    let target = b.local_geometry(ctx);
+    if source.is_none() && target.is_none() { return false; }
+    let (low, high) = range;
+    let [x, y, z] = a.frame.relative_to(b.frame.p).p;
+    let start = a.primitive([x, y + low, z]);
+    let end = [x, y + high, z];
+    scratch.clear();
+    if FixedGeometry::translation_intervals(
+        &start, source, end, &b.primitive([0.; 3]), target, scratch,
+    ).is_none() {
+        return false;
+    }
+    for (entry, exit) in scratch.iter_mut() {
+        *entry += low;
+        *exit += low;
+    }
+    scratch.retain(|&(entry, exit)| exit > 0. && exit > entry + 1e-8);
+    true
 }
 
 // Sweep the sphere center along world Y in box space. Between crossings
@@ -250,12 +302,9 @@ fn blocked_heights(a: &BoxPose, b: &BoxPose) -> Option<(f64, f64)> {
     // A convex pair has a single contact interval along the vertical.
     // Sweep inward from both ends of its box interval to find the actual
     // entry and exit. Work relative to b to avoid large world coordinates.
-    let primitive = |p: &BoxPose, position| crate::rust_host::geometry::PosedPrimitive {
-        position, rotation: p.frame.r, size: p.half.map(|h| 2. * h), shape: p.shape.into(),
-    };
-    let fixed = primitive(b, [0.; 3]);
+    let fixed = b.primitive([0.; 3]);
     let sweep = |from: f64, to: f64| {
-        let moving = primitive(a, [delta[0], delta[1] + from, delta[2]]);
+        let moving = a.primitive([delta[0], delta[1] + from, delta[2]]);
         match moving.sweep_against(&fixed, 1, to - from) {
             Ok(Some((d, _, _))) => Some(from + d),
             Ok(None) => None,
@@ -291,6 +340,7 @@ fn lift(ctx: &WorldRef, id: &str, ids: &[String], next: &[Record]) -> mlua::Resu
     let mut overhead = Vec::new();
     let mut intervals = Vec::new();
     let mut pairs = 0usize;
+    let mut scratch = Vec::new();
     let mut branches = 0usize;
     let mut test = |obstacle: BoxPose, intervals: &mut Vec<(f64, f64)>| -> mlua::Result<()> {
         let area = obstacle.footprint();
@@ -317,7 +367,17 @@ fn lift(ctx: &WorldRef, id: &str, ids: &[String], next: &[Record]) -> mlua::Resu
                     return Err(err("MoveTo collision query budget exceeded"));
                 }
                 if let Some(interval) = blocked_heights(part, &obstacle) {
-                    intervals.push(interval);
+                    if (part.mesh.is_some() || obstacle.mesh.is_some())
+                        && mesh_heights(ctx, part, &obstacle, interval, &mut scratch)
+                    {
+                        pairs += scratch.len().saturating_sub(1);
+                        if pairs > MAX_PAIRS {
+                            return Err(err("MoveTo collision query budget exceeded"));
+                        }
+                        intervals.append(&mut scratch);
+                    } else {
+                        intervals.push(interval);
+                    }
                 }
             }
         }
@@ -362,6 +422,7 @@ fn lift(ctx: &WorldRef, id: &str, ids: &[String], next: &[Record]) -> mlua::Resu
                 [area.max[0], f64::MAX, area.max[1]],
                 |low, high| {
                     result = visit(BoxPose {
+                        mesh: None,
                         shape: 1,
                         frame: Frame {
                             p: std::array::from_fn(|i| (low[i] + high[i]) * 0.5),
@@ -479,12 +540,14 @@ fn sphere_box_intervals_match_point_distances_along_rotated_sweeps() {
         let (u, v) = (i as f64 * 0.31).sin_cos();
         let r = [c, -s*v, s*u, s, c*v, -c*u, 0., u, v];
         let block = BoxPose {
+            mesh: None,
             frame: Frame { p: [0.; 3], r },
             half: [1., 2., 3.],
             shape: 1,
         };
         for x in -5..=5 {
             let ball = BoxPose {
+                mesh: None,
                 frame: Frame { p: [x as f64, -8., 1.5], ..Frame::identity() },
                 half: [1.25; 3],
                 shape: 0,

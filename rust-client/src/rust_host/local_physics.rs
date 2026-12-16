@@ -13815,6 +13815,38 @@ mod tests {
     }
 
     #[test]
+    fn model_move_to_respects_union_openings_in_either_order() {
+        let (lua, _, _) = setup_world(vec![json!({
+            "id":"union","class_name":"UnionOperation","name":"Union","parent":"ws",
+            "properties":{"Anchored":true,"CanCollide":true,
+                "Size":{"$vector3":[69.13855743408203,25.416210174560547,58.92287063598633]},
+                "CFrame":{"$cframe":{"position":[0,40,0],"rotation":[1,0,0,0,1,0,0,0,1]}},
+                "PhysicalConfigData":{"$bytes_hex":crate::physical_config::tests::HOUSE_HITBOX}}
+        })]);
+        lua.load(r#"
+            local model=Instance.new("Model",workspace)
+            local house=workspace.Union
+            local post=Instance.new("Part",model)
+            post.Anchored=true
+            post.Size=Vector3.one
+            model.PrimaryPart=post
+            model:MoveTo(Vector3.new(25,31,20))
+            assert(post.Position.Y==31,"garage opening blocked")
+            model:MoveTo(Vector3.new(25,31,4))
+            assert(post.Position.Y>31,"solid wall missed")
+            post.Parent=workspace
+            house.Parent=model
+            model.PrimaryPart=house
+            post.Position=Vector3.new(25,31,20)
+            model:MoveTo(Vector3.new(0,40,0))
+            assert(house.Position.Y==40,"moving garage opening blocked")
+            post.Position=Vector3.new(25,31,4)
+            model:MoveTo(Vector3.new(0,40,0))
+            assert(house.Position.Y>40,"moving wall missed")
+        "#).exec().unwrap();
+    }
+
+    #[test]
     fn moving_union_passes_over_fixed_parts_in_its_opening() {
         for (z,speed,sensor) in [(20,600,false),(20,60,false),(4,600,false),(20,600,true),(4,600,true)] {
             let (lua,ctx,sched)=setup_world(vec![json!({
