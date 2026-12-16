@@ -97,15 +97,39 @@ impl BodyHit {
             x += weight * nx * closing;
             z += weight * nz * closing;
         }
-        let det = xx * zz - xz * xz;
-        if det <= 0. { return false; }
-        let delta = [(x * zz - z * xz) / det, 0., (z * xx - x * xz) / det];
-        let velocity = add3(bodies[r].lin_vel, delta);
-        for (&(rank, hit), j) in hits.iter().zip(impulses) {
-            *j *= dot3(sub3(bodies[order[rank]].lin_vel, velocity), hit.normal);
-            if !j.is_finite() || *j <= 0. { return false; }
+        // Panels can push but not pull. Keep inactive weights negative in
+        // scratch storage so a later change can bring a panel back into
+        // contact. Bound retries for ill-conditioned or cycling sets.
+        for _ in 0..=hits.len().min(16) {
+            let det = xx * zz - xz * xz;
+            if det <= 0. { return false; }
+            let delta = [(x * zz - z * xz) / det, 0., (z * xx - x * xz) / det];
+            let mut changed = false;
+            for (&(rank, hit), weight) in hits.iter().zip(impulses.iter_mut()) {
+                let relative = sub3(bodies[order[rank]].lin_vel, bodies[r].lin_vel);
+                let closing = dot3(relative, hit.normal);
+                let residual = closing - dot3(delta, hit.normal);
+                if !residual.is_finite() { return false; }
+                if (*weight > 0. && residual < 0.) || (*weight < 0. && residual > 1e-10) {
+                    changed = true;
+                    *weight = -*weight;
+                    let [nx, _, nz] = hit.normal;
+                    xx += *weight * nx * nx;
+                    zz += *weight * nz * nz;
+                    xz += *weight * nx * nz;
+                    x += *weight * nx * closing;
+                    z += *weight * nz * closing;
+                }
+            }
+            if changed { continue; }
+            for (&(rank, hit), j) in hits.iter().zip(impulses.iter_mut()) {
+                let relative = sub3(bodies[order[rank]].lin_vel, bodies[r].lin_vel);
+                *j = j.max(0.) * dot3(sub3(relative, delta), hit.normal).max(0.);
+                if !j.is_finite() { return false; }
+            }
+            return true;
         }
-        true
+        false
     }
 
     pub(super) fn resolve(
@@ -127,6 +151,7 @@ impl BodyHit {
             }, rotating.map(|(_, velocity)| velocity));
         }
         if touch && rider.can_touch { insert_ordered_pair(contacts, &rider.root_id, id); }
+        if coupled == Some(0.) { return; }
         // A translating part can acquire spin on its first side impact. Rewind
         // both centers before separation changes the lever arm.
         let (arm, surface) = rotating.unwrap_or_else(|| {

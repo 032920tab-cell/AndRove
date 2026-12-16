@@ -2248,6 +2248,48 @@ fn moving_thin_rail_hits_between_torso_samples_at_the_actual_contact_height() {
 }
 
 #[test]
+fn slower_panel_releases_when_a_simultaneous_hit_pushes_the_walker_ahead() {
+    for offset in [-0.25, 0.25] {
+        run_after(&format!(r#"
+            workspace.Gravity=0
+            root.CFrame=CFrame.new(0,53,0)
+            local slow=block(-1.25,53+({offset}),0,.2,.25,4)
+            local fast=block(-5.25,53-({offset}),0,.2,.25,12)
+            slow.Anchored=false
+            fast.Anchored=false
+            slow.AssemblyLinearVelocity=v(32,0,0)
+            fast.AssemblyLinearVelocity=v(352,0,0)
+            h:Move(Vector3.zero,false)
+            expected=352*fast.AssemblyMass/(root.AssemblyMass+fast.AssemblyMass)
+            assert(expected>32)
+            contacts={{}}
+            root:BindToCollisionSummaries(function(rows)
+                for _,hit in rows do
+                    if hit.Part1==slow or hit.Part1==fast then
+                        local speed=hit.Part1==slow and 32 or 352
+                        contacts[speed]=contacts[speed] or hit
+                    end
+                end
+            end)
+            steps(1)
+            slowX=slow.AssemblyLinearVelocity.X
+            fastX=fast.AssemblyLinearVelocity.X
+            walkerX=root.AssemblyLinearVelocity.X
+            position=root.Position.X
+        "#),r#"
+            assert(math.abs(slowX-32)<.001,tostring(slowX))
+            assert(math.abs(fastX-expected)<.001,tostring(fastX))
+            assert(math.abs(walkerX-expected)<.001,tostring(walkerX))
+            assert(math.abs(position-expected*(1/60-.0125))<.001,tostring(position))
+            for _,speed in {32,352} do
+                assert(math.abs(contacts[speed].Time-.0125)<.00001,tostring(contacts[speed].Time))
+                assert(math.abs(contacts[speed].RelativeVelocity.X)==speed)
+            end
+        "#);
+    }
+}
+
+#[test]
 fn simultaneous_panels_share_one_walker_response_across_contact_heights() {
     for flip in [-1, 1] {
         run_after(&format!(r#"
