@@ -90,6 +90,7 @@ mod physics_pose;
 mod physics_walk;
 #[path = "physics_velocity.rs"]
 mod velocity;
+pub(crate) use velocity::OwnedLinear;
 #[path = "physics_buoyancy_sensor.rs"]
 mod buoyancy_sensor;
 #[path = "physics_part_sensor.rs"]

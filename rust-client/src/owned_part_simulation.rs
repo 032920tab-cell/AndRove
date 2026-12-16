@@ -650,7 +650,9 @@ impl Simulation {
                     self.seconds += dt;
                     *owner
                         .velocity_sources
-                        .entry(if !loads.extra_linear.is_empty() {
+                        .entry(if !loads.velocity_drives.is_empty() {
+                            "local_owned_part_linear_velocity_model"
+                        } else if !loads.extra_linear.is_empty() {
                             "local_owned_part_combined_linear_model"
                         } else if loads.servo.is_some_and(|s| s.position_damping.is_some()) {
                             "local_owned_part_body_position_model"
@@ -847,6 +849,69 @@ fn parse_guid(id: &str) -> Option<(u32, u32)> {
 mod scene_cache_tests {
     use super::*;
     use rove_client_core::world::WorldStore;
+
+    #[test]
+    fn owned_linear_velocity_oblique_lines_share_load_without_stopping_free_axis() {
+        let parents = HashMap::from([("Part".into(),"BasePart".into()),
+            ("LinearVelocity".into(),"Constraint".into())]);
+        let store = created(json!([
+            {"id":"ws","class_name":"Workspace","properties":{}},
+            {"id":"box","class_name":"Part","parent":"ws","properties":{"Mass":2.}},
+            {"id":"a","class_name":"Attachment","parent":"box","received_creation_complete":true,"properties":{}},
+            {"id":"axial","class_name":"LinearVelocity","parent":"ws","received_creation_complete":true,
+                "properties":{"Attachment0":{"$ref":"a"},"VelocityConstraintMode":0,"ForceLimitsEnabled":false,
+                    "LineVelocity":2.}},
+            {"id":"diag","class_name":"LinearVelocity","parent":"ws","received_creation_complete":true,
+                "properties":{"Attachment0":{"$ref":"a"},"VelocityConstraintMode":0,"ForceLimitsEnabled":false,
+                    "LineDirection":{"$vector3":[1,1,0]},"LineVelocity":3.5355339059327378}}
+        ]));
+        let view = store.view();
+        let size = [2.;3];
+        let loads = Scene::build(&view,&parents).loads(&view,"box",size).unwrap();
+        let frame = PartFrame { id:1, position:[0.;3], rotation:rove_client_core::physics::IDENTITY_ROTATION,
+            linear:[0.,0.,7.], angular:[0.;3] };
+        let out = dynamics::step_traced(&frame,size,1./240.,0.,&loads,&[],&mut |_,_,_| {}).unwrap();
+        for (v,want) in out.linear.into_iter().zip([2.,3.,7.]) {
+            assert!((v-want).abs()<1e-6,"{out:?}");
+        }
+    }
+
+    #[test]
+    fn owned_linear_velocity_limits_axes_and_preserves_free_dimensions() {
+        let parents = HashMap::from([("Part".into(),"BasePart".into()),
+            ("LinearVelocity".into(),"Constraint".into())]);
+        let mut store = created(json!([
+            {"id":"ws","class_name":"Workspace","properties":{}},
+            {"id":"box","class_name":"Part","parent":"ws","properties":{"Mass":2.}},
+            {"id":"a","class_name":"Attachment","parent":"box","properties":{"CFrame":{
+                "position":[0,0,0],"rotation":[0,-1,0,1,0,0,0,0,1]}}},
+            {"id":"drive","class_name":"LinearVelocity","parent":"ws","received_creation_complete":true,
+                "properties":{"Attachment0":{"$ref":"a"},"MaxForce":480.,"VectorVelocity":{"$vector3":[3.,4.,0.]}}}
+        ]));
+        let scene = Scene::build(&store.view(),&parents);
+        let advance = |view: &WorldView, linear, gravity, expected: [f64;3]| {
+            let size = [2.;3];
+            let loads = scene.loads(view,"box",size).unwrap();
+            let frame = PartFrame { id:1, position:[0.;3], rotation:rove_client_core::physics::IDENTITY_ROTATION,
+                linear, angular:[0.;3] };
+            let out = dynamics::step_traced(&frame,size,1./240.,gravity,&loads,&[],&mut |_,_,_| {}).unwrap();
+            for i in 0..3 { assert!((out.linear[i]-expected[i]).abs()<1e-8,"{out:?} vs {expected:?}"); }
+        };
+        let edit = |store: &mut WorldStore, seq, fields: Value| {
+            store.apply_delta(&json!({"version":1,"delta":true,"sequence":seq,"actions":[
+                {"kind":"set","sequence":seq,"id":"drive","fields":fields}
+            ]})).unwrap();
+        };
+        advance(&store.view(),[0.;3],0.,[0.6,0.8,0.]);
+        edit(&mut store,5,json!({"RelativeTo":0,"ForceLimitMode":1,"MaxAxesForce":{"$vector3":[240.,480.,0.]}}));
+        advance(&store.view(),[0.,0.,7.],0.,[-1.,0.5,7.]);
+        edit(&mut store,6,json!({"VelocityConstraintMode":0,"LineVelocity":5.,"ForceLimitsEnabled":false}));
+        advance(&store.view(),[3.,0.,7.],120.,[3.,5.,7.]);
+        edit(&mut store,7,json!({"VelocityConstraintMode":{"$enum":{"value":1}},"RelativeTo":2,
+            "PlaneVelocity":{"$vector2":[5.,-8.]},"SecondaryTangentAxis":{"$vector3":[1.,0.,1.]},
+            "MaxPlanarAxesForce":{"$vector2":[480.,960.]},"ForceLimitsEnabled":true}));
+        advance(&store.view(),[0.,3.,0.],120.,[1.,2.5,-2.]);
+    }
 
     #[test]
     fn owned_angular_velocity_caps_total_torque_and_tracks_reference_spin() {

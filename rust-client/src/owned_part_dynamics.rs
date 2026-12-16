@@ -6,6 +6,8 @@ use rove_client_core::physics::{sweep_aabb_oriented_records, OrientedBox, Orient
 
 #[derive(Debug, Default)]
 pub(crate) struct Loads {
+    pub velocity_drives: Vec<crate::rust_host::frame_phases::local_physics::OwnedLinear>,
+    pub mass: f64,
     pub world_moments: Vec<WorldMoment>,
     pub inverse_moments: [f64; 3],
     pub extra_linear: Vec<Servo>,
@@ -213,6 +215,8 @@ fn acceleration(
     position: [f64; 3],
     v: [f64; 3],
     loads: &Loads,
+    rotation: &[f64;9],
+    scratch: &mut Vec<[f64;3]>,
     mut external: [f64; 3],
     dt: f64,
     gravity: f64,
@@ -220,6 +224,39 @@ fn acceleration(
 ) -> [f64; 3] {
     external[1] -= gravity;
     let external = outward(external, normals);
+    if !loads.velocity_drives.is_empty() {
+        let free = std::array::from_fn(|i| v[i]+external[i]*dt);
+        let scale = dt/loads.mass;
+        let drives = &loads.velocity_drives;
+        if drives.len()==1 && loads.servo.is_none() {
+            let delta = drives[0].project(rotation,free,scale,[0.;3],1.);
+            return outward(std::array::from_fn(|i| external[i]+delta[i]/dt),normals);
+        }
+        scratch.clear();
+        scratch.resize(drives.len(),[0.;3]);
+        let relax = 1./drives.len() as f64;
+        let mut sum = [0.;3];
+        let mut end = free;
+        for _ in 0..96 {
+            end = std::array::from_fn(|i| {
+                let base = free[i]+sum[i];
+                if loads.servo.is_some() { combined_speed(loads,i,position[i],base,1./scale) }
+                else { base }
+            });
+            let mut largest = 0_f64;
+            for (drive,old) in drives.iter().zip(scratch.iter_mut()) {
+                let next = drive.project(rotation,end,scale,*old,relax);
+                for i in 0..3 {
+                    let change = next[i]-old[i];
+                    largest = largest.max(change.abs());
+                    sum[i] += change;
+                }
+                *old = next;
+            }
+            if largest < 1e-11 { break; }
+        }
+        return outward(std::array::from_fn(|i| (end[i]-v[i])/dt),normals);
+    }
     let Some(s) = loads.servo else {
         return external;
     };
@@ -267,14 +304,19 @@ pub(crate) fn motion_bounds(
     mut p: [f64;3], mut v: [f64;3], mut dt: f64, gravity: f64, loads: &Loads,
 ) -> ([f64;3], [f64;3]) {
     let (mut low, mut high) = (p, p);
-    if loads.local_linear != [0.; 3] {
+    if loads.local_linear != [0.; 3] || !loads.velocity_drives.is_empty() {
         // Rotation can redirect the entire thrust along any world axis.
         let thrust = dot(loads.local_linear, loads.local_linear).sqrt();
+        let velocity_reach = if loads.velocity_drives.is_empty() { 0. } else {
+            let targets: f64 = loads.velocity_drives.iter().map(|d| d.speed_bound()).sum();
+            let force = dot(loads.acceleration,loads.acceleration).sqrt()+gravity;
+            dt*(dot(v,v).sqrt()+targets+dt*force)
+        };
         for i in 0..3 {
             let drive: f64 = loads.servo.iter().chain(&loads.extra_linear)
                 .map(|s| s.max_force[i] / s.mass).sum();
             let external = loads.acceleration[i] - if i == 1 { gravity } else { 0. };
-            let reach = v[i].abs()*dt + 0.5*(external.abs()+thrust+drive)*dt*dt;
+            let reach = velocity_reach + v[i].abs()*dt + 0.5*(external.abs()+thrust+drive)*dt*dt;
             low[i] -= reach;
             high[i] += reach;
         }
@@ -284,7 +326,8 @@ pub(crate) fn motion_bounds(
     // reverse on any substep; integrate exactly the same capped impulses.
     while dt > 1e-12 {
         let h = if loads.servo.is_some() { dt.min(1./240.) } else { dt };
-        let a = acceleration(p, v, loads, loads.acceleration, h, gravity, &[]);
+        let a = acceleration(p, v, loads, &rove_client_core::physics::IDENTITY_ROTATION,
+            &mut Vec::new(), loads.acceleration, h, gravity, &[]);
         for i in 0..3 {
             let end = v[i] + a[i]*h;
             if (v[i] < 0. && end > 0.) || (v[i] > 0. && end < 0.) {
@@ -339,6 +382,7 @@ pub(crate) fn step_traced(
         s.validated()?;
     }
     let (half, basis) = box_basis(size, frame.rotation)?;
+    let mut linear_scratch = Vec::new();
     if frame.angular != [0.; 3] || loads.local_angular != [0.; 3] || loads.angular.is_some()
         || !loads.world_moments.is_empty() {
         let mut result = frame.clone();
@@ -367,7 +411,8 @@ pub(crate) fn step_traced(
                     start.angular[i] += 0.5 * h * axis[j] * angular[j];
                 }
             }
-            let accel = acceleration(result.position, result.linear, loads, external, h, gravity, &[]);
+            let accel = acceleration(result.position, result.linear, loads, &result.rotation,
+                &mut linear_scratch, external, h, gravity, &[]);
             let elapsed = crate::rust_host::frame_phases::local_physics::owned_box_flight(
                 &mut result, size, accel, angular, h, surfaces)?;
             if elapsed > 0. { trace(&start, result.position, elapsed); }
@@ -491,7 +536,8 @@ pub(crate) fn step_traced(
         total -= left;
         let mut normals = resting_normals.clone();
         for index in 0..=4 {
-            let accel = acceleration(result.position, result.linear, loads, external, left, gravity, &normals);
+            let accel = acceleration(result.position, result.linear, loads, &result.rotation,
+                &mut linear_scratch, external, left, gravity, &normals);
             let end = std::array::from_fn(|i| result.linear[i] + accel[i] * left);
             let delta = std::array::from_fn(|i| (result.linear[i] + end[i]) * 0.5 * left);
             if dot(delta, delta) <= 1e-28 {
@@ -522,7 +568,8 @@ pub(crate) fn step_traced(
                 n,
             );
             let a = if elapsed > 0. {
-                acceleration(result.position, result.linear, loads, external, elapsed, gravity, &normals)
+                acceleration(result.position, result.linear, loads, &result.rotation,
+                    &mut linear_scratch, external, elapsed, gravity, &normals)
             } else {
                 accel
             };

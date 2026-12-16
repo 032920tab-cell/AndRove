@@ -2,7 +2,7 @@
 //! constrained degree of freedom and a plane has two, never three.
 use super::*;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum Limit {
     Magnitude(f64),
     Axes([f64; 3]),
@@ -180,6 +180,47 @@ fn pair(ctx: &world::WorldRef, id: &str, name: &str) -> Option<[f64; 2]> {
 
 fn axes(x: [f64; 3], y: [f64; 3], z: [f64; 3]) -> [f64; 9] {
     [x[0], y[0], z[0], x[1], y[1], z[1], x[2], y[2], z[2]]
+}
+
+pub(crate) struct OwnedLinear {
+    drive: Drive,
+    support: [f64;3],
+}
+
+impl std::fmt::Debug for OwnedLinear {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OwnedLinear").field("target",&self.drive.target)
+            .field("limit",&self.drive.limit).finish()
+    }
+}
+
+impl OwnedLinear {
+    pub(crate) fn new(
+        basis: [f64;9], local: bool, support: [f64;3], dimensions: usize,
+        target: [f64;3], directions: Option<[[f64;3];2]>, cap: f64, caps: Option<[f64;3]>,
+    ) -> Option<Self> {
+        let mut frame = Frame::simple(local);
+        frame.axes = if let Some([x,y]) = directions {
+            let primary = normalize3(x);
+            if primary == [0.;3] { return None; }
+            let normal = normalize3(cross3(primary,y));
+            if dimensions == 2 && normal == [0.;3] { return None; }
+            mul_mat(&basis,&axes(primary,cross3(normal,primary),normal))
+        } else { basis };
+        let limit = caps.map_or(Limit::Magnitude(cap), Limit::Axes);
+        Some(Self { drive: Drive { frame, dimensions, target, limit }, support })
+    }
+
+    pub(crate) fn project(&self, rotation: &[f64;9], velocity: [f64;3], scale: f64,
+        previous: [f64;3], relaxation: f64) -> [f64;3] {
+        let basis = self.drive.frame.basis(rotation);
+        let old = mul_mat_vec(&transpose_mat(&basis),previous);
+        self.drive.project(&basis,sub3(velocity,self.support),scale,old,relaxation).0
+    }
+
+    pub(crate) fn speed_bound(&self) -> f64 {
+        len3(self.drive.target) + len3(self.support)
+    }
 }
 
 impl Drive {

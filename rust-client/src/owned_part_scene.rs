@@ -748,7 +748,7 @@ impl Scene {
                     listeners.insert(shared_node_id(view, p));
                 }
             }
-            if matches!(n.class_name(), "VectorForce" | "Torque" | "AngularVelocity") {
+            if matches!(n.class_name(), "VectorForce" | "Torque" | "AngularVelocity" | "LinearVelocity") {
                 let Some(root) = node_workspace(view, &n) else { return };
                 let Some(reference) = n.property("Attachment0") else { return };
                 let Some(part) = reference["$ref"].as_str().and_then(|a| attachment_part(view,a)) else { return };
@@ -917,9 +917,10 @@ impl Scene {
         let mut torque = [0.; 3];
         let mut world_moments = Vec::new();
         let mut spin_targets = Vec::new();
+        let mut velocity_drives = Vec::new();
         for force in forces {
             match view.class_name(force) {
-                Some(class @ ("VectorForce" | "Torque" | "AngularVelocity")) => {
+                Some(class @ ("VectorForce" | "Torque" | "AngularVelocity" | "LinearVelocity")) => {
                     let missing = "attachment_force_unavailable";
                     if !field(view,force,"Enabled").and_then(|v| v.as_bool()).ok_or(missing)? {
                         continue;
@@ -933,13 +934,11 @@ impl Scene {
                         arm = [0.;3];
                     }
                     let spin = class == "AngularVelocity";
-                    let raw = field(view,force,if is_force { "Force" } else { class })
-                        .as_ref().and_then(vec3_ref).ok_or(missing)?;
-                    if raw == [0.;3] && !spin { continue; }
+                    let linear = class == "LinearVelocity";
                     let mut support = [0.;3];
                     let relative = match view.get_property(force,"RelativeTo") {
                         Some(v) => v.as_i64().or_else(|| v["$enum"]["value"].as_i64()).ok_or(missing)?,
-                        None if received::constructor_known(view,force) => if spin { 2 } else { 0 },
+                        None if received::constructor_known(view,force) => if spin || linear { 2 } else { 0 },
                         None => return Err(missing),
                     };
                     let (basis,local) = match relative {
@@ -950,17 +949,21 @@ impl Scene {
                             let Some(part) = attachment_part(view,b) else { continue };
                             if workspace(view,part) != workspace(view,id) { continue; }
                             let (_,axes) = attachment_pose(view,b,part).ok_or(missing)?;
-                            if spin {
+                            if spin || linear {
                                 if part == id { continue; }
                                 let anchored = field(view,part,"Anchored") == Some(json!(true));
-                                if !anchored && field(view,force,"ReactionTorqueEnabled")
+                                let reaction = if spin { "ReactionTorqueEnabled" } else { "ReactionForceEnabled" };
+                                if !anchored && field(view,force,reaction)
                                     .and_then(|v| v.as_bool()).ok_or(missing)? {
-                                    return Err("angular_reaction_requires_coupled_body");
+                                    return Err(if spin { "angular_reaction_requires_coupled_body" }
+                                        else { "linear_reaction_requires_coupled_body" });
                                 }
-                                support = if let Some(v) = view.get_property(part,"AssemblyAngularVelocity") {
+                                let velocity = if spin { "AssemblyAngularVelocity" } else { "AssemblyLinearVelocity" };
+                                support = if let Some(v) = view.get_property(part,velocity) {
                                     vec3_ref(&v).ok_or(missing)?
                                 } else if anchored { [0.;3] } else {
-                                    super::owned_part_poses::velocities(view,&view.read_only_node(part).ok_or(missing)?)?.1
+                                    let (v,w,_) = super::owned_part_poses::velocities(view,&view.read_only_node(part).ok_or(missing)?)?;
+                                    if spin { w } else { v }
                                 };
                             }
                             if part == id { (axes,true) } else {
@@ -975,6 +978,15 @@ impl Scene {
                         || arm.iter().any(|x| !x.is_finite() || x.abs() >= 1e9) {
                         return Err(missing);
                     }
+                    if linear {
+                        if let Some(drive) = Self::read_linear(view,force,basis,relative,support)? {
+                            velocity_drives.push(drive);
+                        }
+                        continue;
+                    }
+                    let raw = field(view,force,if is_force { "Force" } else { class })
+                        .as_ref().and_then(vec3_ref).ok_or(missing)?;
+                    if raw == [0.;3] && !spin { continue; }
                     let v: [f64;3] = std::array::from_fn(|i| (0..3).map(|j| basis[3*i+j]*raw[j]).sum());
                     if spin {
                         let max_torque = field(view,force,"MaxTorque").and_then(|v| v.as_f64())
@@ -1038,6 +1050,7 @@ impl Scene {
             }
         }
         if motor.is_none() && angular_motor.is_none() && world_moments.is_empty() && spin_targets.is_empty()
+            && velocity_drives.is_empty()
             && total == [0.; 3] && thrust == [0.; 3] && torque == [0.; 3] {
             return Ok(Loads::default());
         }
@@ -1087,7 +1100,49 @@ impl Scene {
             if let Some(old) = angular.replace(drive) { extra_angular.push(old); }
         }
         Ok(Loads { acceleration, servo, extra_linear, local_linear, local_angular, angular,
-            extra_angular, inverse_moments, world_moments })
+            extra_angular, inverse_moments, world_moments, velocity_drives, mass })
+    }
+
+    fn read_linear(view: &WorldView, id: &str, basis: [f64;9], relative: i64, support: [f64;3])
+        -> Result<Option<crate::rust_host::frame_phases::local_physics::OwnedLinear>, &'static str> {
+        let missing = "linear_drive_property_unavailable";
+        let vector = |key| field(view,id,key).as_ref().and_then(vec3_ref).ok_or(missing);
+        let number = |key| field(view,id,key).and_then(|v| v.as_f64()).ok_or(missing);
+        let mode = |key,default| match view.get_property(id,key) {
+            Some(v) => v.as_i64().or_else(|| v["$enum"]["value"].as_i64()).ok_or(missing),
+            None => received::constructor_known(view,id).then_some(default).ok_or(missing),
+        };
+        let pair = |key,default| {
+            let Some(v) = view.get_property(id,key) else {
+                return received::constructor_known(view,id).then_some([default,default,0.]).ok_or(missing);
+            };
+            let [x,y] = v.get("$vector2").unwrap_or(&v).as_array().ok_or(missing)?.as_slice()
+                else { return Err(missing) };
+            Ok([x.as_f64().ok_or(missing)?,y.as_f64().ok_or(missing)?,0.])
+        };
+        let (dimensions,target,directions) = match mode("VelocityConstraintMode",2)? {
+            0 => (1,[number("LineVelocity")?,0.,0.],Some([vector("LineDirection")?,[0.;3]])),
+            1 => (2,pair("PlaneVelocity",0.)?, if relative == 2 {
+                Some([vector("PrimaryTangentAxis")?,vector("SecondaryTangentAxis")?])
+            } else { None }),
+            2 => (3,vector("VectorVelocity")?,None),
+            _ => return Err(missing),
+        };
+        let mut cap = f64::INFINITY;
+        let mut caps = None;
+        if field(view,id,"ForceLimitsEnabled").and_then(|v| v.as_bool()).ok_or(missing)? {
+            if dimensions > 1 && mode("ForceLimitMode",0)? == 1 {
+                let limits = if dimensions == 2 { pair("MaxPlanarAxesForce",1000.)? }
+                    else { vector("MaxAxesForce")? };
+                if limits.iter().all(|x| *x <= 0.) { return Ok(None); }
+                caps = Some(limits.map(|x| x.max(0.)));
+            } else {
+                cap = number("MaxForce")?;
+                if cap <= 0. { return Ok(None); }
+            }
+        }
+        Ok(crate::rust_host::frame_phases::local_physics::OwnedLinear::new(
+            basis,relative==0,support,dimensions,target,directions,cap,caps))
     }
 
     fn read_angular(view: &WorldView, id: &str, size: [f64;3], mass: f64)
