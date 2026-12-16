@@ -777,13 +777,23 @@ impl LivePhysicsSimulator {
         let mut jumped = false;
         if let Some(speed) = jump.filter(|s| s.is_finite() && *s > 0.0 && *s <= 100_000.0) {
             if self.state.grounded
-                && self.state.velocity[1] <= 0.0
                 && !self.free_motion
                 && self.mover_velocity.is_none()
                 && self.facing.may_walk(self.active_state)
             {
-                self.motion.jump(speed);
-                jumped = true;
+                // Running uphill gives positive vertical speed even though
+                // the previous step ended on the ground. Check contact instead.
+                let foot = self.state.center[1] - self.state.half_size[1];
+                if prediction_rewind::Rewind::matches_floor(floor, self.state.center, foot)
+                    || self.motion.has_takeoff_support(&self.surfaces, &self.dimensions(),
+                        &self.motion_params(), &mut self.scratch)
+                {
+                    self.motion.jump(speed);
+                    jumped = true;
+                } else {
+                    self.motion.grounded = false;
+                    self.motion.floor = None;
+                }
             }
         }
         let floor = floor.filter(|(top, xz)| top.is_finite() && xz.iter().all(|v| v.is_finite()));
@@ -4788,6 +4798,32 @@ mod tests {
         rewind.record_input(2, target, StepInput { direction: [-1.0, 0.0, 0.0], jump: None });
         rewind.advance(&mut sim, target + 24, None, 1.0 / 60.0).unwrap();
         assert!(sim.state.center[0] < 0.5 - 20.0 * speed);
+    }
+
+    #[test]
+    fn predicted_takeoff_works_while_running_up_and_down_a_ramp() {
+        use prediction_rewind::{Rewind, StepInput};
+        for x in [1., -1.] {
+            let rot = [0., 0., 1., 0., 1., 0., -1., 0., 0.];
+            let wedge = Collider::new(ShapeKind::Wedge, [10., 5., 0.], rot, [10., 10., 20.], false).unwrap();
+            let mut body = snapshot();
+            body.body.center = [10., 8., 0.];
+            body.body.half_size = [1., 3., 0.5];
+            body.body.grounded = true;
+            body.walk_speed = 24.;
+            let mut sim = LivePhysicsSimulator::from_received(body).unwrap();
+            sim.set_humanoid_shape(2., 45.);
+            sim.set_surfaces(Arc::new(CollisionWorld::new(vec![wedge])));
+            let mut rewind = Rewind::default();
+            let direction = [x, 0., 0.];
+            rewind.record_input(1, 100, StepInput { direction, jump: None });
+            rewind.advance(&mut sim, 100, Some(server_pose(96, [10., 8., 0.], 0.)), 0.).unwrap();
+            rewind.advance(&mut sim, 115, None, 0.).unwrap();
+            assert!(sim.state.grounded && sim.state.velocity[1] * x > 0., "{:?}", sim.state);
+            rewind.record_input(2, 116, StepInput { direction, jump: Some(50.) });
+            rewind.advance(&mut sim, 116, None, 0.).unwrap();
+            assert!(rewind.jumped && !sim.state.grounded && sim.state.velocity[1] > 45., "{:?}", sim.state);
+        }
     }
 
     #[test]

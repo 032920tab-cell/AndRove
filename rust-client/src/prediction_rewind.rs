@@ -264,14 +264,6 @@ impl Rewind {
     fn simulate(&mut self, simulator: &mut LivePhysicsSimulator, step: u32) -> Result<bool, LivePhysicsError> {
         let input = self.input_at(step);
         let hint = if self.mapped_floor { None } else { self.floor };
-        // Grounded belongs to the preceding step. A streamed platform can
-        // disappear before takeoff, including when replaying an old input.
-        if input.jump.is_some() && simulator.state.grounded {
-            let center = simulator.state.center;
-            let foot = center[1] - simulator.state.half_size[1];
-            simulator.state.grounded = Self::matches_floor(hint, center, foot)
-                || Self::has_support(simulator, center, foot);
-        }
         let jumped = simulator.step_once(input.direction, input.jump, hint)?;
         self.apply_block(simulator, &input);
         if jumped {
@@ -380,7 +372,7 @@ impl Rewind {
             else { std::sync::Arc::downgrade(&simulator.surfaces) };
     }
 
-    fn matches_floor(floor: Option<(f64, [f64; 2])>, position: [f64; 3], foot: f64) -> bool {
+    pub(super) fn matches_floor(floor: Option<(f64, [f64; 2])>, position: [f64; 3], foot: f64) -> bool {
         floor.is_some_and(|(top, center)| {
             (foot - top).abs() < FLOOR_SNAP
                 && crate::humanoid_motion::inside_floor_hint(
@@ -399,6 +391,7 @@ impl Rewind {
     /// Put the simulator in the server's state.
     fn adopt(&mut self, simulator: &mut LivePhysicsSimulator, pose: &ServerPose, grounded: bool, fallback_rotation: [f64; 9]) {
         simulator.state.center = pose.center;
+        simulator.motion.clear_floor_after_pivot();
         simulator.state.velocity = pose.velocity;
         simulator.state.grounded = grounded;
         if grounded {
