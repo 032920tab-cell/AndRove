@@ -1570,6 +1570,44 @@ fn welded_floor_seam_keeps_each_moving_panel_until_the_rider_leaves() {
 }
 
 #[test]
+fn jump_uses_remaining_welded_panel_when_primary_contact_is_filtered() {
+    run(r#"
+        local chassis=block(0,.5,0,24,1,12)
+        local left=block(-6,1.5,0,12,1,12)
+        local right=block(6,1.5,0,12,1,12)
+        left.Material=Enum.Material.Brick
+        right.Material=Enum.Material.Slate
+        chassis.RootPriority=100
+        for _,p in {chassis,left,right} do
+            p.CustomPhysicalProperties=PhysicalProperties.new(5,0,0)
+            p.Anchored=false
+            if p~=chassis then
+                local weld=Instance.new("WeldConstraint",chassis)
+                weld.Part0,weld.Part1=chassis,p
+            end
+        end
+        chassis.AssemblyLinearVelocity=v(4,0,0)
+        root.CFrame=CFrame.new(0,5,0)
+        h:Move(Vector3.zero,false)
+        steps(5)
+        local primary=if h.FloorMaterial==left.Material then left else right
+        local remaining=if primary==left then right else left
+        assert(h.FloorMaterial==primary.Material)
+        chassis.AssemblyLinearVelocity=v(-6,0,0)
+        local relative=h:GetRelativeVelocityAtFloor()
+        assert(math.abs(relative.X-10)<.05,tostring(relative))
+        local skip=Instance.new("NoCollisionConstraint",workspace)
+        skip.Part0,skip.Part1=root,primary
+        assert(h.FloorMaterial==remaining.Material,tostring(h.FloorMaterial))
+        h.Jump=true
+        steps(1)
+        local velocity=root.AssemblyLinearVelocity
+        assert(velocity.Y>30 and math.abs(velocity.X+6)<.05,tostring(velocity))
+        assert(h.FloorMaterial==Enum.Material.Air)
+    "#);
+}
+
+#[test]
 fn moving_welded_platform_reports_the_deck_instead_of_the_chassis() {
     run(r#"
         local chassis = block(0,.5,0,24,1,12)

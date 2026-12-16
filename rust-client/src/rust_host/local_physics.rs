@@ -3877,12 +3877,20 @@ fn run_simulation(
                     // The pair solver runs after takeoff. A platform may have
                     // changed motion, rotated out from under the feet, or
                     // disappeared since the previous pair was solved.
-                    let loose = if settings.jump && ctrl.loose_support.is_some() {
-                        floor_probe(ctx, &hid, cid.clone(), root_part, false)?
-                            .filter(|(hit, point)| ctrl.loose_support.as_deref() == Some(hit.id.as_ref())
-                                && point[1] - (root_pos[1] - root_half[1] - foot_clearance) <= 0.25)
-                            .map(|(hit, point)| support_velocity(ctx, &hit.id, point))
-                    } else { None };
+                    let mut loose = None;
+                    if let Some(previous) = ctrl.loose_support.as_deref().filter(|_| settings.jump) {
+                        if let Some((hit, point)) = floor_probe(ctx, &hid, cid.clone(), root_part, false)? {
+                            // A seam can change the supporting member without
+                            // changing the rigid assembly carrying the rider.
+                            let contact: &str = hit.id.as_ref();
+                            let feet = root_pos[1] - root_half[1] - foot_clearance;
+                            if point[1] - feet <= 0.25 && (previous == contact
+                                || graph.connected_ids(previous, &mut HashSet::default())?.contains(&contact))
+                            {
+                                loose = Some(support_velocity(ctx, contact, point));
+                            }
+                        }
+                    }
                     if let Some(base) = loose.or(floor) {
                         ctrl.floor_velocity = base;
                     }
