@@ -457,6 +457,7 @@ impl Motion {
 
         // Climbing down onto a floor ends the climb.
         let mut landing = None;
+        let mut return_fraction = None;
         let incoming_y = v[1];
         let climb = climb.filter(|n| !(grounded && -(input.move_dir[0] * n[0] + input.move_dir[2] * n[2]) <= 0.0));
         if let Some(climb_normal) = climb {
@@ -675,6 +676,7 @@ impl Motion {
                     if let Some(surface) = support {
                         let mut contact = surface.touchdown(position, dims, v, end, remaining);
                         contact.fraction = fraction + (1. - fraction) * contact.fraction;
+                        return_fraction = Some(contact.fraction);
                         if can_ride {
                             // Replace takeoff transport at touchdown. The
                             // support callback samples at the original root pose.
@@ -704,6 +706,23 @@ impl Motion {
         // A fast body can cross the center of a thin wall in one step.
         // Ordinary strides stay on the inexpensive penetration path.
         let stride_sq = (p[0] - self.position[0]).powi(2) + (p[2] - self.position[2]).powi(2);
+        // Even without belt transport the path bends at touchdown.
+        // Use the clamped displacement so retained velocity and mover
+        // commands follow the same sweep as ordinary walking.
+        if carry_start.is_none() && stride_sq >= radius * radius && grounded && !was_grounded && dt > 0. {
+            if let Some(surface) = floor {
+                let fraction = return_fraction.unwrap_or_else(|| {
+                    surface.touchdown_time(self.position[1], dims, incoming_y, end_vy, dt) / dt
+                });
+                if fraction > 0. {
+                    let mut at = p;
+                    for axis in [0, 2] {
+                        at[axis] = self.position[axis] + (p[axis] - self.position[axis]) * fraction;
+                    }
+                    carry_start = Some((at, fraction));
+                }
+            }
+        }
         let ballistic = airborne_vy.filter(|_| !grounded && v[1] == end_vy).map(|vy| (vy, end_vy));
         let correct_side = |id, mut hit: Option<BodyContact>, speeds: Option<(f64, f64)>, duration: f64| {
             if let (Some((vy, last)), Some(c)) = (speeds, &mut hit) {
@@ -727,11 +746,11 @@ impl Motion {
         });
         if fast {
             // A falling body does not travel along the chord from its
-            // airborne pose to the end of the belt ride. Split even with
+            // airborne pose to the end of the grounded stride. Split even with
             // no summary listeners, using the solver's actual touchdown.
             let (mut start, mut offset) = (self.position, 0.);
             if let Some((at, fraction)) = carry_start {
-                let mut flight = incoming;
+                let mut flight = incoming.map(|speed| speed.clamp(-speed_limit, speed_limit));
                 let mut clipped = at;
                 let speeds = (incoming_y <= 0.).then_some((incoming_y, incoming_y + (end_vy - incoming_y) * fraction));
                 sweep_body_sides(world, start, &mut clipped, &mut flight, dims, scratch, &mut |id, hit| {
@@ -1301,6 +1320,28 @@ mod tests {
         assert!((landing.position[0] - 1.25).abs() < 1e-5);
         assert_eq!(landing.velocity, [0., -240., 0.]);
         assert!((m.position[0] + 0.75).abs() < 1e-5, "{m:?}");
+    }
+
+    #[test]
+    fn fast_fall_clears_overhead_rail_after_touchdown_on_fixed_floor() {
+        let rail = block([4.05, 5.3, 0.], [0.1, 0.2, 10.]);
+        let wall = block([6.05, 3., 0.], [0.1, 6., 10.]);
+        let world = floor_world(vec![rail, wall]);
+        let fast = Params::new(360., 0., DEFAULT_MAX_SLOPE_ANGLE);
+        for watched in [false, true] {
+            for preserve in [false, true] {
+                let mut m = Motion::new([0., 5., 0.], [360., -480., 0.], false);
+                let mut cmd = input([1., 0., 0.]);
+                cmd.keep_velocity = preserve;
+                let mut hits = Vec::new();
+                m.step_with_contacts(&world, &r15(), &fast, &cmd, 1./60., &mut vec![], false, watched,
+                    |_| ([0.; 3], 0., [0.; 2]), |id, hit| if let Some(c) = hit { hits.push((id, c.fraction)); });
+                assert!((m.position[0] - 5.25).abs() < 1e-5, "{m:?} {hits:?}");
+                assert_eq!(hits.len(), 1);
+                assert_eq!(hits[0].0, 2);
+                assert!((hits[0].1 - 0.875).abs() < 1e-6);
+            }
+        }
     }
 
     #[test]
