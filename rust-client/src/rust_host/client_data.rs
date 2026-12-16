@@ -291,8 +291,10 @@ pub trait Provider: 'static {
     /// pinned asset. Supply its template in modelVersions or imageVersions.
     /// `featureTables` takes a decimal asset ID. Return only session-admitted
     /// {AssetId, Schema, RawFeatures, Offset, Scale, MetadataColumns?} records.
-    /// Use $buffer_hex for little-endian float32 rows and per-dimension
-    /// transforms. Schema has Name, Channels[{Name, Dimensions}], TagColumns?.
+    /// Use $buffer_hex for packed little-endian rows in channel order.
+    /// Channel.Encoding is "Float32" (default) or "Float16". Transforms,
+    /// query and returned row buffers remain float32 per dimension.
+    /// Schema has Name, Channels[{Name, Dimensions}], TagColumns?.
     /// Channel.Normalization may be "None", "StandardScore" (default), or
     /// "UnitL2" (normalize each row and query channel, leaving zero unchanged).
     /// Optional Normalizations maps canonical nonzero signed decimal keys

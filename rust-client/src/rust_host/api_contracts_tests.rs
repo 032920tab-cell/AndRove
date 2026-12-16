@@ -117,6 +117,10 @@ fn feature_load_async_yields_for_objects_and_admitted_host_buffers() -> Result<(
             "RawFeatures":{"$buffer_hex":"0000803f00000040"},"Offset":{"$buffer_hex":"00000000"},
             "Scale":{"$buffer_hex":"0000803f"},"MetadataColumns":{"Label":["slow","fast"]}},
         "43":{"AssetId":42},
+        "48":{"AssetId":48,"Schema":{"Name":"Packed","Channels":[
+            {"Name":"Speed","Dimensions":1,"Encoding":"Float16"}]},
+            "RawFeatures":{"$buffer_hex":"003c0040"},"Offset":{"$buffer_hex":"00000000"},
+            "Scale":{"$buffer_hex":"00000040"},"MetadataColumns":{"Label":["slow","fast"]}},
         "46":{"AssetId":46,"Schema":{"Name":"Direction","Channels":[
             {"Name":"Facing","Dimensions":2,"Normalization":"UnitL2"},
             {"Name":"Height","Dimensions":1,"Normalization":"None"}]},
@@ -135,6 +139,7 @@ fn feature_load_async_yields_for_objects_and_admitted_host_buffers() -> Result<(
         task.spawn(function() own=svc:LoadAsync(Content.fromObject(t)) end)
         task.spawn(function() host=svc:LoadAsync(Content.fromAssetId(42)) end)
         task.spawn(function() direction=svc:LoadAsync(Content.fromAssetId(46)) end)
+        task.spawn(function() packed=svc:LoadAsync(Content.fromAssetId(48)) end)
         assert(not own and not host)
         t:Destroy()
     "#).exec()?;
@@ -144,6 +149,11 @@ fn feature_load_async_yields_for_objects_and_admitted_host_buffers() -> Result<(
         assert(host:GetSchemaName()=="Velocity" and host:GetRowCount()==2)
         assert(host:GetMetadataRow(1).Label=="fast")
         assert(host:Search(host:GetFeatureRow(1)).Results[1].Row==1)
+        assert(packed:GetRowCount()==2 and packed:GetMetadataRow(1).Label=="fast")
+        assert(packed:GetChannels()[1].Encoding==Enum.FeatureChannelEncoding.Float16)
+        local packedHit=packed:Search(host:GetFeatureRow(1)).Results[1]
+        assert(packedHit.Row==1 and packedHit.Distance==0)
+        assert(buffer.readf32(packed:StandardizeQuery(packed:GetFeatureRow(1)),0)==1)
         local q=buffer.create(12)
         buffer.writef32(q,0,1)
         buffer.writef32(q,8,3)
@@ -155,6 +165,53 @@ fn feature_load_async_yields_for_objects_and_admitted_host_buffers() -> Result<(
         assert(not pcall(svc.LoadAsync,svc,Content.fromObject(workspace)))
         assert(not pcall(svc.LoadAsync,svc,Content.fromUri("rbxassetid://42?invalid")))
         assert(not pcall(svc.LoadAsync,svc,{Uri="rbxassetid://42"}))
+    "#).exec()
+}
+
+#[test]
+fn feature_packed_rows_decode_mixed_widths_and_search_without_mutating_storage() -> Result<()> {
+    let (lua,_w)=setup()?;
+    lua.load(r#"
+        local svc=game:GetService("FeatureMatchingService")
+        local enc=Enum.FeatureChannelEncoding
+        local schema={Name="Mixed",Channels={
+            {Name="A",Dimensions=1,Encoding=enc.Float16},
+            {Name="B",Dimensions=1,Encoding=enc.Float32},
+            {Name="C",Dimensions=2,Encoding=enc.Float16,Normalization=Enum.FeatureNormalization.UnitL2}
+        }}
+        local raw=buffer.create(20)
+        local function row(i,a,b,c,d)
+            buffer.writeu16(raw,i,a)
+            buffer.writef32(raw,i+2,b)
+            buffer.writeu16(raw,i+6,c)
+            buffer.writeu16(raw,i+8,d)
+        end
+        row(0,0xc000,5.5,0x4200,0x4400)
+        row(10,1,-3,0x7bff,0x8000)
+        local offset,scale=buffer.create(16),buffer.create(16)
+        for i=0,12,4 do buffer.writef32(scale,i,1) end
+        local t=svc:CreateTable(schema,raw,offset,scale)
+        buffer.fill(raw,0,0)
+        local s=svc:Load(t:Clone())
+        assert(s:GetRowCount()==2 and s:GetDimensionCount()==4)
+        assert(s:GetChannels()[1].Encoding==enc.Float16)
+        local rows=s:GetFeatureRows({1,0})
+        assert(buffer.len(rows[1])==16 and buffer.readf32(rows[1],0)==2^-24)
+        assert(buffer.readf32(rows[1],4)==-3 and buffer.readf32(rows[1],8)==65504)
+        assert(1/buffer.readf32(rows[1],12)==-math.huge)
+        assert(buffer.readf32(rows[2],0)==-2 and buffer.readf32(rows[2],4)==5.5)
+        buffer.writef32(rows[2],8,30)
+        buffer.writef32(rows[2],12,40)
+        local batch=s:SearchBatch(rows)
+        assert(batch[1].Results[1].Row==1 and batch[2].Results[1].Row==0)
+        assert(batch[2].Results[1].Distance==0 and buffer.readf32(s:GetFeatureRow(0),8)==3)
+        assert(not pcall(svc.CreateTable,svc,schema,buffer.create(19),offset,scale))
+        buffer.writeu16(raw,0,0x7c00)
+        local bad=svc:Load(svc:CreateTable(schema,raw,offset,scale))
+        assert(not pcall(bad.Search,bad,rows[1]))
+        assert(not pcall(bad.GetFeatureRow,bad,0))
+        schema.Channels[1].Encoding=Enum.FeatureNormalization.None
+        assert(not pcall(svc.CreateTable,svc,schema,raw,offset,scale))
     "#).exec()
 }
 

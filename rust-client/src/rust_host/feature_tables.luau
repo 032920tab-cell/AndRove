@@ -11,7 +11,7 @@ end
 local function snapshot(source)
     local entries,bytes=0,0
     local function copy(v,depth)
-        if typeof(v)=="EnumItem" and v.EnumType==Enum.FeatureNormalization then return v end
+        if typeof(v)=="EnumItem" and (v.EnumType==Enum.FeatureNormalization or v.EnumType==Enum.FeatureChannelEncoding) then return v end
         if type(v)=="buffer" then
             bytes+=buffer.len(v)
             assert(bytes<=maxBytes,"Feature data too large")
@@ -45,14 +45,30 @@ local function length(a)
     return n
 end
 
--- Local authoring layout: contiguous float32 rows, one offset and scale per dimension.
+-- Packed little-endian binary16. Keep the backing rows compact; queries,
+-- transforms and exported rows always use float32 coordinates.
+local function half(b,i)
+    local bits=buffer.readu16(b,i)
+    local exponent=bit32.extract(bits,10,5)
+    local fraction=bit32.band(bits,1023)
+    assert(exponent~=31,"Nonfinite feature value")
+    local value=if exponent==0 then fraction*2^-24 else (1024+fraction)*2^(exponent-25)
+    return if bits>=32768 then -value else value
+end
+
 local function featureData(schema,raw,offset,scale,columns,hostOwned)
     local data=snapshot({schema=schema,columns=columns or {}})
     schema=data.schema
     assert(type(schema.Name)=="string" and length(schema.Channels)>0,"Invalid feature schema")
     if schema.TagColumns then length(schema.TagColumns) end
-    local dims=0
+    local dims,packed=0,0
     for _,channel in schema.Channels do
+        local encoding=channel.Encoding
+        if encoding~=nil then
+            if type(encoding)=="string" then encoding=Enum.FeatureChannelEncoding[encoding] end
+            assert(typeof(encoding)=="EnumItem" and encoding.EnumType==Enum.FeatureChannelEncoding,"Invalid feature encoding")
+            channel.Encoding=encoding
+        end
         local mode=channel.Normalization
         if mode~=nil then
             if type(mode)=="string" then mode=Enum.FeatureNormalization[mode] end
@@ -62,12 +78,14 @@ local function featureData(schema,raw,offset,scale,columns,hostOwned)
         local n=channel.Dimensions
         assert(type(n)=="number" and n>0 and n%1==0,"Invalid channel dimensions")
         dims+=n
+        packed+=n*(if encoding==Enum.FeatureChannelEncoding.Float16 then 2 else 4)
     end
     local stride=dims*4
     assert(buffer.len(offset)==stride and buffer.len(scale)==stride,"Invalid feature transform")
     local size=buffer.len(raw)
-    assert(size%stride==0 and size+2*stride<=maxBytes,"Invalid feature buffer size")
-    local count=size/stride
+    assert(size%packed==0 and size+2*stride<=maxBytes,"Invalid feature buffer size")
+    local count=size/packed
+    data.packed=packed
     for key,values in data.columns do
         assert(type(key)=="string" and length(values)==count,"Invalid metadata column")
     end
@@ -103,10 +121,11 @@ local function finite(x)
     return x
 end
 
-local function norm(b,start,stop)
+local function norm(b,start,stop,width)
     local sum=0
-    for i=start,stop-4,4 do
-        local v=buffer.readf32(b,i)
+    width=width or 4
+    for i=start,stop-width,width do
+        local v=if width==2 then half(b,i) else buffer.readf32(b,i)
         sum+=v*v
     end
     return if sum==0 then 1 else math.sqrt(finite(sum))
@@ -184,13 +203,15 @@ local function prepare(data,p)
     assert(transform,"Unknown feature normalization key")
     local weights=p:GetChannelWeights()
     local channels={}
-    local start=0
+    local start,packed=0,0
     for i,c in data.schema.Channels do
         local weight=weights[c.Name] or 1
         assert(weight>=0,"Invalid channel weight")
         local stop=start+4*c.Dimensions
-        channels[i]={name=c.Name,start=start,stop=stop,weight=weight,
+        local width=if c.Encoding==Enum.FeatureChannelEncoding.Float16 then 2 else 4
+        channels[i]={name=c.Name,start=start,stop=stop,weight=weight,packed=packed,width=width,
             score=c.Normalization==nil or c.Normalization==Enum.FeatureNormalization.StandardScore}
+        packed+=width*c.Dimensions
         start=stop
     end
     local filters={}
@@ -223,14 +244,16 @@ local function search(data,query,plan)
     local hits={}
     local function distance(row,parts)
         local total=0
-        local base=row*data.stride
+        local base=row*data.packed
         for _,c in plan.channels do
             local sum=0
-            local divisor=c.divisor and norm(data.raw,base+c.start,base+c.stop)
+            local pos,width=base+c.packed,c.width
+            local divisor=c.divisor and norm(data.raw,pos,pos+(c.stop-c.start)*width/4,width)
             for i=c.start,c.stop-4,4 do
                 -- The offset cancels. Subtract before scaling so identical
                 -- inputs stay exact even when the quotient rounds in float32.
-                local x=buffer.readf32(data.raw,base+i)
+                local x=if width==2 then half(data.raw,pos) else buffer.readf32(data.raw,pos)
+                pos+=width
                 local q=buffer.readf32(query,i)
                 local delta=if divisor then x/divisor-q/c.divisor
                     elseif c.score then (x-q)/buffer.readf32(scale,i) else x-q
@@ -303,7 +326,25 @@ local function makeSession(svc,data)
     end
     local function read(row)
         validate(row)
-        return slice(data.raw,row*data.stride,data.stride)
+        local pos=row*data.packed
+        if data.packed==data.stride then return slice(data.raw,pos,data.stride) end
+        local result=buffer.create(data.stride)
+        local dest=0
+        for _,c in data.schema.Channels do
+            if c.Encoding==Enum.FeatureChannelEncoding.Float16 then
+                for i=1,c.Dimensions do
+                    buffer.writef32(result,dest,half(data.raw,pos))
+                    dest+=4
+                    pos+=2
+                end
+            else
+                local bytes=c.Dimensions*4
+                buffer.copy(result,dest,data.raw,pos,bytes)
+                pos+=bytes
+                dest+=bytes
+            end
+        end
+        return result
     end
     bind("GetSchemaName",function() return data.schema.Name end)
     bind("GetChannels",function() return snapshot(data.schema.Channels) end)
