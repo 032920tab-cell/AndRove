@@ -1543,8 +1543,10 @@ fn refresh_sleepers(ctx: &world::WorldRef, state: &mut LocalPhysicsState, worksp
                         ctx, Some(id), low, high, |_, _, _, _| true,
                     ))
             })
+            // Reparenting a folder can remove any section of a split
+            // floor without changing the supported parts' own headers.
             && (same_hierarchy || (in_world_root(&w, root, workspace)
-                && in_world_root(&w, &body.support, workspace)))
+                && body.supports().all(|id| in_world_root(&w, id, workspace))))
         {
             continue;
         }
@@ -10000,6 +10002,57 @@ mod tests {
         "#).exec().unwrap();
         pump_frames(&lua,&ctx,&sched,2,1./60.);
         lua.load("assert(workspace:GetNumAwakeParts()==2, 'assembly did not wake')").exec().unwrap();
+    }
+
+    #[test]
+    fn sleeping_box_releases_secondary_support_moved_with_its_folder() {
+        let (lua,ctx,sched)=setup_world(vec![]);
+        lua.load(r#"
+            preview = Instance.new("WorldModel", workspace)
+            local function floor(name, x)
+                local folder = Instance.new("Folder", workspace)
+                local part = Instance.new("Part", folder)
+                part.Name = name
+                part.Anchored = true
+                part.CanTouch = false
+                part.Size = Vector3.new(20,2,20)
+                part.Position = Vector3.new(x,39,0)
+                return part
+            end
+            left, right = floor("Left",-10), floor("Right",10)
+            box = Instance.new("Part",workspace)
+            box.Size = Vector3.new(4,2,4)
+            box.CustomPhysicalProperties = PhysicalProperties.new(1,.5,0)
+            box.Position = Vector3.yAxis*43
+            box.AssemblyLinearVelocity = -Vector3.yAxis
+        "#).exec().unwrap();
+        pump_frames(&lua,&ctx,&sched,45,1./60.);
+        let state = ensure_state(&lua);
+        let primary = {
+            let st = state.borrow();
+            let body = st.sleeping.values().next().unwrap();
+            assert_eq!(body.supports().count(), 2);
+            ctx.borrow().nodes.header_name(&body.support).unwrap().into_owned()
+        };
+        lua.globals().set("primary", primary).unwrap();
+        lua.load(r#"
+            kept = if primary == "Left" then left else right
+            removed = if kept == left then right else left
+            removed.Parent.Parent = preview
+        "#).exec().unwrap();
+        pump_frames(&lua,&ctx,&sched,10,1./60.);
+        {
+            let st = state.borrow();
+            let body = st.sleeping.values().next().unwrap();
+            assert_eq!(body.supports().count(), 1, "stale secondary support");
+        }
+        let before = state.borrow().runs;
+        lua.load("removed.AssemblyLinearVelocity = Vector3.xAxis*10").exec().unwrap();
+        pump_frames(&lua,&ctx,&sched,2,1./60.);
+        assert_eq!(state.borrow().runs, before, "preview edits woke workspace");
+        lua.load("kept.Parent.Parent = preview").exec().unwrap();
+        pump_frames(&lua,&ctx,&sched,6,1./60.);
+        lua.load("assert(box.Position.Y < 40.5, 'box stayed asleep without a floor')").exec().unwrap();
     }
 
     #[test]
