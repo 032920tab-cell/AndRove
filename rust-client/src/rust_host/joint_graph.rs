@@ -265,6 +265,16 @@ fn endpoint_value(
     attachment_part(ctx, id, |parent| deps.push(parent.to_owned()))
 }
 
+/// After checking for a BasePart, stop at the first independent frame.
+/// Folders pass through, but a model pivot or camera owns its own pose.
+pub(crate) fn attachment_boundary(class: &str) -> bool {
+    match class {
+        "Attachment" | "Bone" | "Folder" => false,
+        "Camera" | "PVInstance" | "WorldRoot" => true,
+        _ => world::class_chain(class).iter().any(|c| c == "PVInstance" || c == "WorldRoot"),
+    }
+}
+
 pub(super) fn attachment_part(
     ctx: &world::World,
     mut id: String,
@@ -286,7 +296,7 @@ pub(super) fn attachment_part(
         if is_a_in(ctx, &id, "BasePart") {
             return Ok(Some(id));
         }
-        if is_a_in(ctx, &id, "WorldRoot") {
+        if ctx.nodes.class_name(&id).is_some_and(attachment_boundary) {
             return Ok(None);
         }
         if !seen.insert(id.clone()) || seen.len() >= 100_000 {
@@ -1444,7 +1454,9 @@ impl Graph {
                     continue;
                 };
                 for node in world::live_attachment_path(&w, &id) {
-                    if edge.a.as_deref() == Some(node) || edge.b.as_deref() == Some(node) {
+                    if edge.a.as_deref() == Some(node) || edge.b.as_deref() == Some(node)
+                        || w.nodes.class_name(node).is_some_and(attachment_boundary)
+                    {
                         break;
                     }
                     if sockets.contains(node) {

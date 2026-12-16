@@ -4398,6 +4398,47 @@ fn rigid_constraint_joins_rotated_sockets_and_releases_on_disable() {
 }
 
 #[test]
+fn rigid_socket_stops_at_independent_spatial_ancestors() {
+    let (lua, ctx, sched) = tests::setup_world(Vec::new());
+    lua.load(r#"
+        workspace.Gravity = 0
+        root = Instance.new("Part", workspace)
+        root.Anchored = true
+        root.Position = Vector3.yAxis*50
+        tip = Instance.new("Part", workspace)
+        tip.CanCollide = false
+        carrier = Instance.new("Folder", root)
+        socket = Instance.new("Attachment", carrier)
+        joint = Instance.new("RigidConstraint", workspace)
+        joint.Attachment0 = socket
+        joint.Attachment1 = Instance.new("Attachment", tip)
+    "#).exec().unwrap();
+    for class in ["Model", "Camera"] {
+        lua.globals().set("kind", class).unwrap();
+        lua.load(r#"
+            assert(joint.Active)
+            local barrier = Instance.new(kind, root)
+            local pose = CFrame.new(1, 25, 3)
+            if kind == "Model" then barrier.WorldPivot = pose else barrier.CFrame = pose end
+            carrier.Parent = barrier
+            assert((socket.WorldPosition-pose.Position).Magnitude < .001, kind)
+            assert(not joint.Active, kind.." should isolate the attachment")
+            assert(tip.AssemblyRootPart == tip)
+            tip.Position = Vector3.yAxis*12
+        "#).exec().unwrap();
+        tests::pump_frames(&lua, &ctx, &sched, 2, 1./60.);
+        lua.load(r#"
+            assert(math.abs(tip.Position.Y-12)<.001)
+            carrier.Parent = root
+            assert(joint.Active)
+            assert((socket.WorldPosition-root.Position).Magnitude < .001)
+        "#).exec().unwrap();
+        tests::pump_frames(&lua, &ctx, &sched, 2, 1./60.);
+        lua.load("assert(math.abs(tip.Position.Y-50)<.001)").exec().unwrap();
+    }
+}
+
+#[test]
 fn deep_rigid_socket_tracks_ancestor_edits_and_reparenting() {
     let (lua, ctx, sched) = tests::setup_world(Vec::new());
     lua.load(r#"

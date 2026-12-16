@@ -3001,7 +3001,7 @@ fn attachment_owner<'a>(
         }
         if world::class_is_a_pub(class, "Attachment") {
             visit_parent(&id);
-        } else if class == "Camera" || world::class_is_a_pub(class, "PVInstance") {
+        } else if crate::rust_host::joint_graph::attachment_boundary(class) {
             return None;
         }
         id = parent?;

@@ -185,6 +185,9 @@ fn socket_frame(ctx: &WorldRef, id: &str, slot: usize, inputs: &mut Inputs) -> m
         if world::is_a(ctx, parent, "BasePart") {
             return Ok(result);
         }
+        if w.nodes.class_name(parent).is_some_and(crate::rust_host::joint_graph::attachment_boundary) {
+            break;
+        }
         if world::is_a(ctx, parent, "Attachment") {
             let (mut offset, _) = inputs.offset(ctx, parent)?;
             if world::is_a(ctx, parent, "Bone") {

@@ -784,6 +784,9 @@ impl ParentMotion {
                     parts.insert(p.to_owned());
                     break;
                 }
+                if w.nodes.class_name(p).is_some_and(joint_graph::attachment_boundary) {
+                    break;
+                }
             }
         }
         Self::sample(ctx, parts)
