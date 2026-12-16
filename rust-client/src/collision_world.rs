@@ -578,6 +578,19 @@ impl Collider {
         if height == 0. {
             return self.sphere_impact(bottom, dir, radius, limit).map(|(t, n)| (t, n, bottom[1]));
         }
+        if self.kind == ShapeKind::Block && radius > 0.
+            && self.rotation[1] == 0. && self.rotation[7] == 0.
+        {
+            // A vertical face may touch a whole interval of the capsule.
+            // Choose the point nearest the box center, not the first edge:
+            // the lever arm determines spin on moving panels.
+            let mut extended = *self;
+            extended.half[1] += 0.5 * height;
+            let center = [bottom[0], bottom[1] + 0.5 * height, bottom[2]];
+            let (t, normal) = extended.box_impact(center, dir, radius, limit)?;
+            let y = (self.center[1] - dir[1] * t).clamp(bottom[1], bottom[1] + height);
+            return Some((t, normal, y));
+        }
         if self.kind != ShapeKind::Cylinder && radius > 0. {
             return self.polytope_impact(bottom, height, dir, radius, limit);
         }
@@ -2112,6 +2125,20 @@ mod tests {
             let (t, n) = cast(3.25, 1.5, 5.51).unwrap();
             assert!((t - 5.5).abs() < 1e-10);
             assert!(length(sub(n, c.dir_to_world([-2./3., 1./3., 2./3.]))) < 1e-10);
+        }
+    }
+
+    #[test]
+    fn upright_panel_contact_uses_center_height_clamped_to_the_body() {
+        for rotation in [I, [0.8,0.,-0.6,0.,1.,0.,0.6,0.,0.8]] {
+            for (height, y) in [(0.1, 3.125), (5., 3.), (5., 2.), (5., 5.)] {
+                let part = Collider::new(ShapeKind::Block, [0., y, 0.], rotation, [0.1, height, 6.], false).unwrap();
+                let dir = part.dir_to_world([-1., 0., 0.]);
+                let start = [-4.*dir[0], 2.75, -4.*dir[2]];
+                let (t, normal, axis) = part.capsule_impact(start, 1.5, dir, 0.75, 8.).unwrap();
+                assert!((t - 3.2).abs() < 1e-10 && dot(normal, dir) < -0.99999);
+                assert_eq!(axis, y.clamp(2.75, 4.25));
+            }
         }
     }
 
