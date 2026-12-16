@@ -1699,6 +1699,50 @@ fn topology_nodes(actor: bool, chain: bool) -> Vec<Value> {
     nodes
 }
 #[test]
+fn socket_reports_follow_endpoint_and_kinematic_changes() {
+    for shared in [false, true] {
+        for class in ["RigidConstraint", "AnimationConstraint"] {
+            for local in [false, true] {
+                let mut nodes = topology_nodes(false, false);
+                let joint = nodes.iter_mut().find(|n| n["id"] == "joint").unwrap();
+                joint["class_name"] = json!(class);
+                joint["properties"] = json!({"Attachment0":{"$ref":"a"},"Attachment1":{"$ref":"b"},
+                    "IsKinematic":true,"Enabled":true});
+                for (socket, parent, offset) in [("a","p",0.), ("b","q",-6.), ("c","r",-12.)] {
+                    nodes.push(json!({"id":socket,"name":socket,"class_name":"Attachment","parent":parent,
+                        "properties":{"CFrame":frame(offset)}}));
+                }
+                let mut h = Harness::new(shared, nodes);
+                let sample = "return workspace.p.AssemblyMass,workspace.q.AssemblyMass,workspace.r.AssemblyMass,workspace.p.AssemblyCenterOfMass.X,workspace.p:GetVelocityAtPosition(Vector3.zero).Y";
+                assert_eq!(h.run(sample), json!([24.,24.,8.,2.,-4.]));
+                if local {
+                    h.run("workspace.Joint.Attachment1=workspace.r.c");
+                } else {
+                    h.update("joint", json!({"Attachment1":{"$ref":"c"}}));
+                }
+                assert_eq!(h.run(sample), json!([24.,8.,24.,4.,-8.]), "{class} local={local} shared={shared}");
+                let key = if class == "AnimationConstraint" { "IsKinematic" } else { "Enabled" };
+                if local {
+                    h.run(&format!("workspace.Joint.{key}=false"));
+                } else {
+                    h.update("joint", json!({(key):false}));
+                }
+                assert_eq!(h.run(sample), json!([16.,8.,8.,0.,0.]));
+                if !local {
+                    h.update("p", json!({"AssemblyMass":91}));
+                    assert_eq!(h.run("return workspace.p.AssemblyMass"), json!([91.]));
+                    h.update("joint", json!({(key):true}));
+                    assert_eq!(h.run(sample), json!([24.,8.,24.,4.,-8.]));
+                    h.update("r", json!({"AssemblyMass":63}));
+                    h.update("c", json!({"Parent":{"$ref":"q"},"CFrame":frame(-6.)}));
+                    assert_eq!(h.run(sample), json!([24.,24.,8.,2.,-4.]));
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn received_joint_retarget_refreshes_both_former_and_current_assemblies() {
     for shared in [false, true] {
         let mut h = Harness::new(shared, topology_nodes(true, false));

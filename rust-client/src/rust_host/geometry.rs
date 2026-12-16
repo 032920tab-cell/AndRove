@@ -5234,37 +5234,42 @@ fn mass_assembly_authored(ctx: &WorldRef, id: &str, members: &[String], center: 
     let component = std::cell::OnceCell::new();
     for joint in super::joint_graph::candidate_ids(&world, super::joint_graph::Scope::Rigid).iter() {
         let Some(class) = world.nodes.class_name(joint) else { continue };
-        if super::joint_graph::socket_joint(class) { continue; }
+        let socket = super::joint_graph::socket_joint(class);
         let destroyed = !world.nodes.is_live(joint);
         if destroyed && world.assembly_history.received_removed(joint) { continue; }
         let data = world::local_data(&world, joint);
         let touched = world.nodes.server_owned(joint) == Some(false)
             || destroyed
-            || ["Part0", "Part1", "Enabled", "Parent"]
+            || ["Part0", "Part1", "Attachment0", "Attachment1", "IsKinematic", "Enabled", "Parent"]
                 .iter()
                 .any(|key| data.is_some_and(|node| node.local_overrides.contains_key(*key)))
             || has_parent_change(joint, &world);
-        if !touched {
+        if !touched && !socket {
             continue;
         }
-        let ref_hits = |value: Option<&Json>| {
-            value
-                .and_then(|value| value.get("$ref"))
-                .and_then(Json::as_str)
-                .is_some_and(|target| target == id || (!members.is_empty() && component
+        let hits = |target: &str| target == id || (!members.is_empty() && component
                     .get_or_init(|| members.iter().map(String::as_str).collect::<std::collections::HashSet<_>>())
-                    .contains(target)))
-        };
-        for key in ["Part0", "Part1"] {
+                    .contains(target));
+        let mut affected = false;
+        let mut moved = false;
+        for key in if socket { ["Attachment0", "Attachment1"] } else { ["Part0", "Part1"] } {
             // Check both current local endpoints and the received endpoints.
             // Retargeting a joint also invalidates the assembly it detached from.
             let received = world.nodes.projected(joint)
                 .and_then(|p| p.property(key).ok().flatten())
                 .or_else(|| data?.properties.get(key).cloned());
-            if ref_hits(data.and_then(|node| node.local_overrides.get(key))) || ref_hits(received.as_ref()) {
-                return true;
+            for value in [data.and_then(|node| node.local_overrides.get(key)), received.as_ref()].into_iter().flatten() {
+                let Some(target) = value["$ref"].as_str() else { continue };
+                if socket {
+                    moved |= has_parent_change(target, &world);
+                    affected |= super::joint_graph::attachment_part(&world, target.to_owned(), |_| {})
+                        .ok().flatten().is_some_and(|part| hits(&part));
+                } else if hits(target) {
+                    return true;
+                }
             }
         }
+        if affected && (touched || moved) { return true; }
     }
     false
 }

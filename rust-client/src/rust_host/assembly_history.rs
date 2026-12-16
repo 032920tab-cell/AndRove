@@ -44,10 +44,10 @@ struct Cause {
     all: u64,
     fields: HashMap<String, u64>,
 }
-/// History records Part0/Part1, not attachment-based endpoints.
 pub(crate) fn history_joint(class: &str) -> bool {
-    joint_graph::rigid_class(class) && !joint_graph::socket_joint(class)
+    joint_graph::rigid_class(class)
 }
+const JOINT_FIELDS: &[&str] = &["Part0", "Part1", "Attachment0", "Attachment1", "IsKinematic", "Enabled"];
 fn is_assembly_create_class(class: &str) -> bool {
     history_joint(class)
         || matches!(
@@ -161,7 +161,7 @@ impl Causes {
                 )
                 .any(|key| {
                     matches!(key, "Parent" | "Anchored")
-                        || (matches!(key, "Part0" | "Part1" | "Enabled")
+                        || (JOINT_FIELDS.contains(&key)
                             && w.nodes.class_name(id).is_some_and(history_joint))
                 })
         };
@@ -196,7 +196,7 @@ impl Causes {
             } else if super::property_events::relevant(row) {
                 if let Some(id) = row["id"].as_str() {
                     for (key, _) in super::property_events::fields(row) {
-                        if matches!(key, "Part0" | "Part1" | "Enabled" | "Anchored" | "Parent") {
+                        if matches!(key, "Anchored" | "Parent") || JOINT_FIELDS.contains(&key) {
                             let stamp = causes
                                 .entry(id.into())
                                 .or_default()
@@ -335,7 +335,8 @@ pub(crate) fn capture(w: &World, causes: &Causes) -> Snapshot {
     let mut identity_bytes = 0usize;
     for id in &ids {
         identity_bytes = identity_bytes.saturating_add(id.len());
-        for key in ["Part0", "Part1"] {
+        let socket = w.nodes.class_name(id).is_some_and(joint_graph::socket_joint);
+        for key in if socket { ["Attachment0", "Attachment1"] } else { ["Part0", "Part1"] } {
             if let Ok(v) = joint_graph::property_in_world(w, id, key) {
                 identity_bytes =
                     identity_bytes.saturating_add(v["$ref"].as_str().map_or(0, str::len));
@@ -355,7 +356,27 @@ pub(crate) fn capture(w: &World, causes: &Causes) -> Snapshot {
     }
     let mut adjacency = BTreeMap::<Arc<str>, Neighbors>::new();
     for id in ids {
-        let (original, retired) = if let Some(node) = w.nodes.peek(id) {
+        let socket = w.nodes.class_name(id).is_some_and(joint_graph::socket_joint);
+        let (mut sequence, mut local) = ancestry(w, id, causes, JOINT_FIELDS);
+        let (original, retired) = if socket {
+            let data = world::local_data(w, id);
+            let original = ["Attachment0", "Attachment1"].map(|key| {
+                let stored = w.nodes.projected(id).and_then(|p| p.property(key).ok().flatten())
+                    .or_else(|| data?.properties.get(key).cloned());
+                // A socket can move to another part while the constraint
+                // itself stays unchanged. Include both attachment chains.
+                for value in [stored.as_ref(), data.and_then(|d| d.local_overrides.get(key))].into_iter().flatten() {
+                    if let Some(target) = value["$ref"].as_str() {
+                        let (seq, authored) = ancestry(w, target, causes, &[]);
+                        sequence = sequence.max(seq);
+                        local |= authored;
+                    }
+                }
+                let target = stored?["$ref"].as_str()?.to_owned();
+                joint_graph::attachment_part(w, target, |_| {}).ok().flatten().map(|p| shared(w, &p))
+            });
+            (original, !w.nodes.is_live(id) && local && !w.assembly_history.received_removed(id))
+        } else if let Some(node) = w.nodes.peek(id) {
             let original = std::array::from_fn(|i| {
                 let key = if i == 0 { "Part0" } else { "Part1" };
                 node.projected
@@ -400,7 +421,7 @@ pub(crate) fn capture(w: &World, causes: &Causes) -> Snapshot {
                     e.a.as_deref().map(|id| shared(w, id)),
                     e.b.as_deref().map(|id| shared(w, id)),
                 ],
-                e.active,
+                e.active && e.rigid,
                 e.error.is_some(),
             )
         } else if retired {
@@ -408,7 +429,6 @@ pub(crate) fn capture(w: &World, causes: &Causes) -> Snapshot {
         } else {
             continue;
         };
-        let (mut sequence, mut local) = ancestry(w, id, causes, &["Part0", "Part1", "Enabled"]);
         for part in ends.iter().chain(original.iter()).flatten() {
             let (seq, l) = adjacency.entry(part.clone()).or_insert_with(|| Neighbors {
                 links: Vec::new(),
@@ -646,7 +666,7 @@ mod tests {
         ]})
     }
     #[test]
-    fn animated_rigs_affect_only_later_welds_in_history() {
+    fn animated_rigs_and_welds_share_one_history_component() {
         let mut data = snapshot();
         let nodes = data["nodes"].as_array_mut().unwrap();
         let weld = nodes.pop().unwrap();
@@ -662,13 +682,14 @@ mod tests {
             let w = World::from_snapshot(data, None).unwrap();
             capture(&w, &causes).0.unwrap()
         };
-        let empty = read(&data);
-        assert!(empty.edges.is_empty() && empty.parts.is_empty() && empty.groups.is_empty());
+        let animated = read(&data);
+        assert!(animated.edges["animation"].state.active);
+        assert_eq!(animated.groups.len(), 1);
         data["nodes"].as_array_mut().unwrap().push(weld);
         let late = read(&data);
-        assert_eq!(late.edges.len(), 1);
+        assert_eq!(late.edges.len(), 2);
         assert!(!late.edges["j"].state.active);
-        assert_eq!(late.groups.len(), 2);
+        assert_eq!(late.groups.len(), 1);
         data["nodes"].as_array_mut().unwrap().swap(6, 7);
         let early = read(&data);
         assert!(early.edges["j"].state.active);
