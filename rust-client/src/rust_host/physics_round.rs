@@ -2837,6 +2837,52 @@ fn support_patch_impulse(
     Some(restitution)
 }
 
+// Resolve the loaded endpoint of a cylinder line. All impulses and
+// moments are per unit mass. A transverse push rolls the cylinder and
+// also yaws it because the endpoint is displaced along the axle.
+pub(super) fn axle_tip(axle:[f64;3], n:[f64;3], tangent:[f64;3], radius:f64,
+    moment:f64, axial_moment:f64, lo:f64, hi:f64, load:f64, mu:f64)
+    -> Option<([f64;3],[f64;3])> {
+    let speed = -dot3(tangent,axle);
+    let width = if speed>0. {-lo} else {hi};
+    if width<0. || load<=0. || radius*speed.abs().min(mu*load)<=width*load { return None; }
+    let dir = scale3(axle,speed.signum());
+    let across = cross3(dir,n);
+    let side = -dot3(tangent,across);
+    let (drag,tilt,roll) = if side.abs()<1e-10 {
+        let (drag,tilt) = pressure_edge(radius,width,moment,speed.abs(),load,mu)?;
+        (drag,tilt,0.)
+    } else {
+        let pivot = moment+width*width;
+        let response = radius*radius/axial_moment+width*width/moment;
+        // With f=1 the contact sticks. Smaller f leaves residual slip
+        // parallel to the push. Find the friction boundary, accounting
+        // for the extra normal force needed to lift the center.
+        let solve = |f:f64| {
+            let tilt = (radius*speed.abs()*f-width*load)/(pivot+radius*radius*f);
+            let drag = f*(speed.abs()-radius*tilt);
+            let roll = f*side/(1.+response*f);
+            (drag,tilt,roll)
+        };
+        let fits = |(drag,tilt,roll):(f64,f64,f64)| drag.hypot(roll)<=mu*(load+width*tilt);
+        let stick = solve(1.);
+        if fits(stick) { stick } else {
+            let mut low = width*load/(radius*speed.abs());
+            if !fits(solve(low)) { return None; }
+            let mut high = 1.;
+            for _ in 0..48 {
+                let mid = (low+high)*0.5;
+                if fits(solve(mid)) { low=mid; } else { high=mid; }
+                if high-low<=1e-11*low { break; }
+            }
+            solve(low)
+        }
+    };
+    let push = add3(scale3(dir,drag),scale3(across,roll));
+    let turn = add3(scale3(dir,-radius*roll/axial_moment),scale3(n,width*roll/moment));
+    Some((add3(push,scale3(n,width*tilt)),add3(turn,scale3(across,tilt))))
+}
+
 // A supported cylinder can shift normal pressure along its axle, or
 // across its entire end cap. Only transverse slip rolls a drum. Return
 // the usual point response to the caller when pressure would leave the rim.
@@ -2868,14 +2914,13 @@ fn cylinder_traction(
     let request = add3(balanced,rolling);
     let scale = (budget/len3(request).max(1e-12)).min(1.);
     if height*len3(balanced)*scale > extent*impulse {
-        if !cap && len3(rolling)<1e-8*body.mass {
-            let direction = normalize3(balanced);
-            let tilt = cross3(direction,n);
-            let moment = 1./(body.mass*dot3(tilt,body.spin(tilt)));
-            let (drag,rate) = pressure_edge(height,extent,moment,len3(tangent),
+        if !cap {
+            let moment = 1./(body.mass*dot3(n,body.spin(n)));
+            let axial = 1./(body.mass*dot3(axle,body.spin(axle)));
+            let (push,turn) = axle_tip(axle,n,tangent,height,moment,axial,-extent,extent,
                 impulse/body.mass,budget/impulse)?;
-            let push = add3(scale3(direction,drag),scale3(n,extent*rate));
-            return Some((scale3(push,body.mass),scale3(tilt,moment*rate*body.mass)));
+            let torque = add3(scale3(turn,moment),scale3(axle,dot3(turn,axle)*(axial-moment)));
+            return Some((scale3(push,body.mass),scale3(torque,body.mass)));
         }
         return None;
     }

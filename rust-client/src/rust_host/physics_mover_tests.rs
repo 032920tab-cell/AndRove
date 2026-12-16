@@ -2022,6 +2022,18 @@ fn cylinder_conveyor_balances_axial_force_and_rolls_across_the_axle() {
         local rate=.125/(19/12-.25^2)
         near(drum.AssemblyAngularVelocity,v(0,0,rate),"pivot about loaded edge")
         near(drum.AssemblyLinearVelocity,v(.5*(.5+.25*rate),.25*rate,0),"edge lift and drag")
+        drum:Destroy()
+        floor.AssemblyLinearVelocity=v(.18,0,.15)
+        local angled=body(0)
+        angled.Shape=Enum.PartType.Cylinder
+        angled.Size=v(4,2,2)
+        angled.CustomPhysicalProperties=props
+        angled.CanCollide=true
+        workspace:StepPhysics(1/240,{angled})
+        local tilt=(.18-.125)/(19/12+.25^2+1)
+        local roll=.15/(3+.25^2*12/19)
+        near(angled.AssemblyAngularVelocity,v(-2*roll,.25*roll*12/19,tilt),"diagonal edge torque")
+        near(angled.AssemblyLinearVelocity,v(.18-tilt,.25*tilt,roll),"diagonal edge traction")
     "#)
 }
 

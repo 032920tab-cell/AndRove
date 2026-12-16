@@ -1285,6 +1285,52 @@ mod tests {
     }
 
     #[test]
+    fn owned_diagonal_belt_balances_edge_lift_roll_and_yaw() {
+        let rotation = rove_client_core::physics::IDENTITY_ROTATION;
+        let floor = OrientedSurface {node_id:"belt".into(),
+            bounds:OrientedBox::new([0.,-1.,0.],[0.25,1.,10.],rotation).unwrap()};
+        for speed in [0.18,2.] {
+            for side in [-0.15,0.15] {
+                for falling in [false,true] {
+                    let belt = Belt {index:0,center:floor.bounds.center,
+                        linear:[speed,0.,side],angular:[0.;3]};
+                    let loads = Loads {primitive:Some(2),contacts:vec![(0.5,0.)],belts:vec![belt],..Default::default()};
+                    let mut p = PartFrame {id:1,position:[0.,if falling {1.001} else {1.},0.],
+                        rotation,linear:[0.,if falling {-0.5} else {0.},0.],angular:[0.;3]};
+                    let gravity = if falling {0.} else {-120.};
+                    crate::rust_host::frame_phases::local_physics::owned_box_flight(
+                        &mut p,[4.,2.,2.],[0.,gravity,0.],[0.;3],None,1./240.,
+                        std::slice::from_ref(&floor),&loads).unwrap();
+                    let [x,lift,z] = p.linear;
+                    let normal = 0.5+lift;
+                    // Resting traction is split into two half-kicks with
+                    // torque-free rotation between them. Undo the final
+                    // kick and recover the first from world momentum.
+                    let [roll,yaw,tilt] = if falling { p.angular } else {
+                        let k = 19./12.;
+                        let kick = [-2.*z,0.25*z/k,(x-0.25*normal)/k];
+                        let w = std::array::from_fn(|i|p.angular[i]-0.5*kick[i]);
+                        let axis = [p.rotation[0],p.rotation[3],p.rotation[6]];
+                        let momentum:[f64;3] = std::array::from_fn(|i|
+                            k*w[i]+(0.5-k)*dot(axis,w)*axis[i]);
+                        [4.*momentum[0],2.*momentum[1]/k,2.*momentum[2]/k]
+                    };
+                    assert!(tilt>0. && (lift-0.25*tilt).abs()<1e-6,"{falling} {p:?}");
+                    assert!((19./12.*tilt-x+0.25*normal).abs()<1e-6);
+                    assert!((19./12.*yaw-0.25*z).abs()<1e-6 && (roll+2.*z).abs()<1e-6,"{falling} {p:?}");
+                    let sx = speed-x-tilt;
+                    let sz = side-z+roll-0.25*yaw;
+                    if speed<1. { assert!(sx.hypot(sz)<1e-6); }
+                    else {
+                        assert!((x.hypot(z)-0.5*normal).abs()<1e-6);
+                        assert!((sx*z-sz*x).abs()<1e-6 && sx*x+sz*z>0.);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn owned_cylinder_tips_about_loaded_conveyor_edge_in_either_direction() {
         let rotation = rove_client_core::physics::IDENTITY_ROTATION;
         for sign in [-1.,1.] {

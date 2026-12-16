@@ -960,16 +960,6 @@ fn spans_center(part: &Solid, n: [f64;3], tiles: impl Iterator<Item=Solid>) -> b
     hull.len() >= 4 && hull.windows(2).all(|p| cross3(p[0],p[1])[1] <= 1e-10)
 }
 
-fn axle_tip(axle:[f64;3], n:[f64;3], tangent:[f64;3], radius:f64, moment:f64,
-    lo:f64, hi:f64, load:f64, mu:f64) -> Option<([f64;3],[f64;3])> {
-    let speed = -dot3(tangent,axle);
-    if speed.abs()<1e-10 || dot3(tangent,cross3(axle,n)).abs()>1e-8 { return None; }
-    let width = if speed>0. {-lo} else {hi};
-    let (drag,rate) = round::pressure_edge(radius,width,moment,speed.abs(),load,mu)?;
-    let dir = scale3(axle,speed.signum());
-    Some((add3(scale3(dir,drag),scale3(n,width*rate)),scale3(cross3(dir,n),rate)))
-}
-
 // A rigid surface split into tiles still has one friction footprint.
 // Compare velocities at a common point (not each tile's center) and
 // their in-plane rotation, which together determine the full slip field.
@@ -1117,7 +1107,7 @@ pub(crate) fn owned_box_flight(
             let mu = loads.contacts.get(index).map_or(0.,|p| p.0);
             let limit = mu*load;
             if shared {
-                if let Some((push,tilt)) = axle_tip(axle,n,scale3(tangent,1./dt),radius,moments[1],lo,hi,load,mu) {
+                if let Some((push,tilt)) = round::axle_tip(axle,n,scale3(tangent,1./dt),radius,moments[1],moments[0],lo,hi,load,mu) {
                     acceleration = add3(acceleration,scale3(push,share));
                     traction = add3(traction,scale3(tilt,share));
                     continue;
@@ -1288,7 +1278,7 @@ pub(crate) fn owned_box_flight(
                         let slip = sub3(add3(frame.linear,cross3(spin,arm)),loads.belt(i,point,n));
                         let tangent = sub3(slip,scale3(n,dot3(slip,n)));
                         if shared && side {
-                            if let Some((push,tilt)) = axle_tip(axle,n,tangent,radius,moments[1],lo,hi,normal,mu) {
+                            if let Some((push,tilt)) = round::axle_tip(axle,n,tangent,radius,moments[1],moments[0],lo,hi,normal,mu) {
                                 frame.linear = add3(frame.linear,add3(scale3(n,normal),push));
                                 frame.angular = add3(spin,tilt);
                                 return Ok(elapsed);
@@ -1343,7 +1333,7 @@ pub(crate) fn owned_box_flight(
                 let tangent = sub3(slip,scale3(n,dot3(slip,n)));
                 if side {
                     let offset = dot3(sub3(face.point,foot),axle);
-                    if let Some((push,tilt)) = axle_tip(axle,n,tangent,radius,moments[1],
+                    if let Some((push,tilt)) = round::axle_tip(axle,n,tangent,radius,moments[1],moments[0],
                         offset-face.length*0.5,offset+face.length*0.5,normal,mu) {
                         frame.linear = add3(frame.linear,add3(scale3(n,normal),push));
                         frame.angular = add3(spin,tilt);
