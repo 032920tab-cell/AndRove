@@ -862,6 +862,7 @@ impl LivePhysicsSimulator {
         self.rotation=rotation;
         self.stepper=humanoid_motion::Stepper::new(self.gravity);
         self.sync_motion_from_body();
+        self.motion.clear_floor_after_pivot();
         self.last_frame_at=Some(now);
         Ok(())
     }
@@ -4335,6 +4336,30 @@ mod tests {
                 .unwrap_err(),
             LivePhysicsError::InvalidIntent
         );
+    }
+
+    #[test]
+    fn spawn_reach_ends_after_pivot_or_first_step_but_actual_contact_still_counts() {
+        let mut spawn = LivePhysicsSimulator::from_received(snapshot()).unwrap();
+        assert_eq!(spawn.apply_jump(50.), Ok(true));
+        let mut moved = LivePhysicsSimulator::from_received(snapshot()).unwrap();
+        moved.apply_pivot([1., 1., 0.], moved.rotation, 1.).unwrap();
+        assert_eq!(moved.apply_jump(50.), Ok(false));
+        moved.apply_pivot([1., 0.5, 0.], moved.rotation, 1.).unwrap();
+        assert_eq!(moved.apply_jump(50.), Ok(true));
+        let mut falling = LivePhysicsSimulator::from_received(snapshot()).unwrap();
+        falling.step_once([0.; 3], None, None).unwrap();
+        assert_eq!(falling.apply_jump(50.), Ok(false));
+    }
+
+    #[test]
+    fn moving_a_running_character_into_open_air_does_not_grant_a_jump() {
+        let mut initial = snapshot();
+        initial.body.grounded = true;
+        let mut simulator = LivePhysicsSimulator::from_received(initial).unwrap();
+        simulator.apply_pivot([0., 40., 0.], simulator.rotation, 1.).unwrap();
+        assert_eq!(simulator.apply_jump(50.), Ok(false));
+        assert_eq!(simulator.state.velocity[1], 0.);
     }
 
     #[test]

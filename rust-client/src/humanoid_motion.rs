@@ -154,6 +154,9 @@ pub(crate) struct Motion {
     /// The body is sliding on a surface too steep to stand on: the Humanoid's
     /// walk control does not hold it there.
     pub(crate) sliding: bool,
+    // Only the first received pose can be waiting for its initial floor
+    // sample. Ordinary freefall must not get the same extra reach.
+    settling: bool,
 }
 
 const MAX_TRANSITIONS: usize = 64;
@@ -177,6 +180,7 @@ impl Motion {
             contacts: 0,
             transitions: Vec::new(),
             sliding: false,
+            settling: !grounded,
         }
     }
 
@@ -207,14 +211,16 @@ impl Motion {
     }
 
     /// Jump at `speed` if the Humanoid can (standing, landed, climbing, seated,
-    /// or settling onto a floor within 2.5 studs after a spawn or a short drop):
+    /// or settling onto a floor within 2.5 studs at spawn):
     /// the take-off velocity applies at once and the state becomes Jumping.
     pub(crate) fn request_jump(&mut self, world: &CollisionWorld, dims: &Dimensions, params: &Params, speed: f64, scratch: &mut Vec<u32>) -> bool {
         let can = match self.state {
-            RUNNING | LANDED | CLIMBING | SEATED | SWIMMING => true,
-            FREEFALL => {
-                self.velocity[1] <= 0.0
-                    && probe_floor(world, self.position, dims, params, dims.leg + 2.5, scratch).is_some()
+            CLIMBING | SEATED | SWIMMING => true,
+            RUNNING | LANDED | FREEFALL => {
+                let gap = if self.settling { 2.5 } else { LAND_TOLERANCE };
+                self.grounded || (self.velocity[1] <= 0.0
+                    && probe_floor(world, self.position, dims, params, dims.leg + gap, scratch)
+                        .is_some_and(|f| f.height - (self.position[1] - dims.root_half[1] - dims.leg) <= 0.25))
             }
             _ => false,
         };
@@ -226,10 +232,18 @@ impl Motion {
 
     /// Take off at `speed` now (the caller decided the Humanoid may jump).
     pub(crate) fn jump(&mut self, speed: f64) {
+        self.settling = false;
         self.velocity[1] = speed;
         self.grounded = false;
         self.floor = None;
         self.set_state(JUMPING);
+    }
+
+    pub(crate) fn clear_floor_after_pivot(&mut self) {
+        self.settling = false;
+        self.floor = None;
+        self.grounded = false;
+        self.sliding = false;
     }
 
     /// One fixed step of `dt` seconds.
@@ -248,6 +262,7 @@ impl Motion {
         if let Some(state) = input.forced {
             self.set_state(state);
         }
+        self.settling = false;
         let forced = input.forced.is_some();
         let gravity = if input.no_gravity || input.mover_velocity.is_some() { 0.0 } else { params.gravity };
         let was_grounded = self.grounded && !input.mover_velocity.is_some_and(|mv| mv[1] > 1e-6);
@@ -975,6 +990,23 @@ mod tests {
         assert!(m.request_jump(&world, &r15(), &params(), 50.0, &mut s));
         run(&world, &mut m, input([0.0; 3]), 0.1);
         assert!(!m.request_jump(&world, &r15(), &params(), 50.0, &mut s));
+    }
+
+    #[test]
+    fn descending_jump_cannot_restart_inside_spawn_settling_range() {
+        let world = floor_world(vec![]);
+        let mut m = Motion::new([0., 3., 0.], [0.; 3], true);
+        let mut scratch = Vec::new();
+        assert!(m.request_jump(&world, &r15(), &params(), 50., &mut scratch));
+        run(&world, &mut m, input([0.; 3]), 0.48);
+        assert_eq!(m.state, FREEFALL);
+        assert!((3.01..5.5).contains(&m.position[1]) && m.velocity[1] < 0.);
+        let before = m.velocity;
+        assert!(!m.request_jump(&world, &r15(), &params(), 50., &mut scratch));
+        assert_eq!(m.velocity, before);
+        run(&world, &mut m, input([0.; 3]), 0.1);
+        assert!(m.grounded);
+        assert!(m.request_jump(&world, &r15(), &params(), 50., &mut scratch));
     }
 
     #[test]
