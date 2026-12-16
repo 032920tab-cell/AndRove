@@ -3063,7 +3063,7 @@ mod scene_cache_tests {
         let parents = HashMap::from([("Part".into(),"BasePart".into()),
             ("BodyForce".into(),"BodyMover".into()),("BodyThrust".into(),"BodyMover".into()),
             ("VectorForce".into(),"Constraint".into())]);
-        for (gravity,wind_y) in [(0.,-10.),(120.,-10.),(120.,10.)] {
+        for (gravity,wind_y) in [(0.,-10.),(120.,-10.),(120.,10.),(60.,10.),(40.,10.),(20.,10.)] {
             for exposed in ["1:1","1:2","1:3"] {
                 let mut nodes = json!([
                     {"id":"ws","class_name":"Workspace","properties":{"Gravity":gravity,
@@ -3110,11 +3110,15 @@ mod scene_cache_tests {
                 assert_eq!(step.parts.len(),3,"{force:?} {gravity} {exposed} {:?}",owner.simulation.skipped);
                 let y = stack.iter().find(|p|p.0==exposed).unwrap().1;
                 let pressure = -10.*wind_y*if force.is_some() {1.} else {(-20f64.ln()*y/100000.).exp()};
-                let speed = 0.25*(3.*gravity+pressure)*dt;
+                let lifted = stack.iter().position(|p|p.0==exposed).unwrap()+1;
+                let rise = (-pressure/lifted as f64-gravity).max(0.);
+                let speed = 0.25*(3.*gravity+pressure+rise*lifted as f64)*dt;
                 assert!((step.parts[2].linear[0]-speed).abs()<1e-7,
                     "{force:?} {gravity} {exposed} expected {speed}: {:?}",step.parts);
-                for (part,(_,y)) in step.parts.iter().zip(stack) {
-                    assert!((part.position[1]-y).abs()<1e-8 && part.linear[1].abs()<1e-8,"{part:?}");
+                for (i,(part,(_,y))) in step.parts.iter().zip(stack).enumerate() {
+                    let a = if i<lifted {rise} else {0.};
+                    assert!((part.position[1]-y-0.5*a*dt*dt).abs()<1e-8 && (part.linear[1]-a*dt).abs()<1e-8,
+                        "{force:?} {gravity} {exposed} expected acceleration {a}: {part:?}");
                 }
             }
         }

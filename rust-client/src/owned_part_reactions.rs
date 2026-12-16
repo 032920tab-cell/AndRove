@@ -265,13 +265,19 @@ fn stack_drag(members:&[Member], pairs:&[(usize,usize,(f64,f64))], predicted:&[(
     supported:&[bool], dt:f64, drag:&mut [[f64;3]], pressure:&mut [f64]) {
     drag.fill([0.;3]);
     pressure.fill(0.);
-    if !pairs.iter().any(|&(i,j,_)| supported[i] && supported[j]) { return; }
+    let lifting = members.iter().enumerate().any(|(i,m)|
+        predicted[i].1.linear[1] > m.solved.frame.linear[1]+1e-9);
+    if !lifting && !pairs.iter().any(|&(i,j,_)| supported[i] && supported[j]) { return; }
     let mut rows = Vec::new();
     for &(i,j,(mu,_)) in pairs {
-        if !supported[i] || !supported[j] { continue; }
+        if !supported[i] || !supported[j] {
+            let (a,b) = (&members[i].solved.frame,&members[j].solved.frame);
+            if !lifting || (a.linear[1]-b.linear[1]).abs()>1e-9 ||
+                [a,b].iter().any(|p|p.angular[0].hypot(p.angular[2])>1e-9) { continue; }
+        }
         let (i,j) = if members[i].solved.frame.position[1]>members[j].solved.frame.position[1] {(i,j)} else {(j,i)};
         let (a,b) = (pose(&members[i]),pose(&members[j]));
-        if a.shape!=1 || b.shape!=1 || predicted[i].1.linear[1]>0. { continue; }
+        if a.shape!=1 || b.shape!=1 { continue; }
         let Some((n,_)) = crate::rust_host::frame_phases::local_physics::owned_overlap(&a,&b)
             else { continue };
         if n[1]>1.-1e-9 { rows.push((i,j,mu,[0.;3])); }
@@ -282,18 +288,58 @@ fn stack_drag(members:&[Member], pairs:&[(usize,usize,(f64,f64))], predicted:&[(
         m.mass*(-predicted[i].1.linear[1]).max(0.)).collect();
     let mut count = vec![0;members.len()];
     for &(i,_,_,_) in &rows { count[i]+=1; }
-    for &mut (i,j,ref mut limit,_) in &mut rows {
-        let share = load[i]/count[i] as f64;
-        load[j] += share;
-        *limit *= share;
+    if lifting {
+        // A lifting base can carry several boxes or stay pinned beneath
+        // their combined weight. Solve nonnegative normal impulses before
+        // friction; separating faces cannot pull the lower body along.
+        let mut velocity:Vec<_> = predicted.iter().map(|p|p.1.linear[1]).collect();
+        let mut impulses = vec![0_f64;rows.len()];
+        let mut floor_delta = vec![0_f64;members.len()];
+        for _ in 0..128 {
+            let mut change = 0_f64;
+            for (&(i,j,_,_),impulse) in rows.iter().zip(&mut impulses) {
+                let inv = members[i].mass.recip()+members[j].mass.recip();
+                let delta = ((velocity[j]-velocity[i])/inv).max(-*impulse);
+                *impulse += delta;
+                velocity[i] += delta/members[i].mass;
+                velocity[j] -= delta/members[j].mass;
+                if !members[j].solved.loads.floor_patches.is_empty() {
+                    // Release provisional floor support if a later pass
+                    // reduces the load transmitted from above.
+                    let correction = (-velocity[j]).max(-floor_delta[j]);
+                    floor_delta[j] += correction;
+                    velocity[j] += correction;
+                    change = change.max(correction.abs());
+                }
+                change = change.max(delta.abs()*inv);
+            }
+            if change<1e-13 { break; }
+        }
+        load.fill(0.);
+        for (&mut (i,j,ref mut limit,_),impulse) in rows.iter_mut().zip(impulses) {
+            *limit *= impulse;
+            load[j] = floor_delta[j]*members[j].mass;
+            for k in [i,j] {
+                drag[k][1] = velocity[k]-predicted[k].1.linear[1];
+            }
+        }
+    } else {
+        for &mut (i,j,ref mut limit,_) in &mut rows {
+            let share = load[i]/count[i] as f64;
+            load[j] += share;
+            *limit *= share;
+        }
     }
     // A floor under a stack bears the transmitted load even when the
     // inter-box friction is zero. Include the floor as a fixed velocity
     // constraint so the stack can come to rest together without overshoot.
     let mut floors = Vec::new();
     for (i,m) in members.iter().enumerate() {
-        if count[i]!=0 || load[i]<=0. || !supported[i] { continue; }
+        if count[i]!=0 || load[i]<=0. { continue; }
         let loads = &m.solved.loads;
+        if !supported[i] && loads.floor_patches.is_empty() { continue; }
+        // Only the part of the downward impulse not already spent
+        // opposing upward motion remains available for floor traction.
         pressure[i] = load[i]/(dt*m.mass);
         let area:f64 = loads.floor_patches.iter().map(|p| p.0).sum();
         if area<=0. || !loads.floor_patches.iter().any(|p| p.1>0.) { continue; }
@@ -303,8 +349,8 @@ fn stack_drag(members:&[Member], pairs:&[(usize,usize,(f64,f64))], predicted:&[(
         for k in [0,2] {
             undo[k] = start.linear[k]+dt*external[k]-predicted[i].1.linear[k];
         }
-        drag[i] = undo;
-        floors.push((i,(m.gravity-external[1]+pressure[i]).max(0.)*dt,undo,area,[0.;3]));
+        for k in [0,2] { drag[i][k] = undo[k]; }
+        floors.push((i,((m.gravity-external[1]).max(0.)+pressure[i])*dt,undo,area,[0.;3]));
     }
     for _ in 0..64 {
         let mut largest = 0_f64;
@@ -469,7 +515,7 @@ fn solve(
             std::mem::take(&mut loads.world_moments)));
     }
     let air: Vec<_> = members.iter_mut().enumerate().filter_map(|(index,m)|
-        m.solved.loads.air.take().map(|(field,start)|(index,field,start,m.gravity,coupled(index)))).collect();
+        m.solved.loads.air.take().map(|(field,start)|(index,field,start,m.solved.loads.acceleration[1],coupled(index)))).collect();
     let mut stacked = if air.is_empty() { Vec::new() } else { vec![false;members.len()] };
     let duration = dt;
     while dt > 1e-12 {
@@ -489,7 +535,7 @@ fn solve(
             stacked.fill(false);
             for &(i,j,_) in &pairs {
                 let (a,b) = (&members[i],&members[j]);
-                if a.solved.frame.linear[1].abs()>1e-9 || b.solved.frame.linear[1].abs()>1e-9 { continue; }
+                if (a.solved.frame.linear[1]-b.solved.frame.linear[1]).abs()>1e-9 { continue; }
                 let (a,b) = (pose(a),pose(b));
                 if a.shape==1 && b.shape==1 &&
                     crate::rust_host::frame_phases::local_physics::owned_overlap(&a,&b)
@@ -499,21 +545,17 @@ fn solve(
                 }
             }
         }
-        for &(index,field,start,gravity,coupled) in &air {
+        for &(index,field,start,baseline,coupled) in &air {
             let m = &mut members[index];
-            m.gravity = gravity;
+            m.solved.loads.acceleration[1] = baseline;
             let shape = m.solved.loads.primitive.unwrap_or(1) as u8;
             let vertical = m.solved.frame.linear[1];
             field.apply_owned(&mut m.solved.frame,m.size,shape,m.mass,m.inverse,h,start+(duration-dt));
-            // A resting face carries net normal pressure, not an impact on
-            // every substep. Let the stack solver balance it with gravity.
-            // Leave lift-off, moving bodies and coupled motors impulsive.
+            // Apply pressure continuously through co-moving faces, even
+            // when it exceeds gravity. Joint drives still need the impulse.
             if stacked[index] && !coupled {
-                let load = gravity-(m.solved.frame.linear[1]-vertical)/h;
-                if load>=0. {
-                    m.gravity = load;
-                    m.solved.frame.linear[1] = vertical;
-                }
+                m.solved.loads.acceleration[1] += (m.solved.frame.linear[1]-vertical)/h;
+                m.solved.frame.linear[1] = vertical;
             }
         }
         old.fill([0.; 3]);
@@ -634,7 +676,7 @@ fn solve(
             for (i,m) in members.iter_mut().enumerate() {
                 // Balance the predicted normal impulse, including local
                 // thrust and world forces, for both full and partial replays.
-                if supported[i] && predicted[i].1.linear[1] < -1e-9 {
+                if supported[i] && drag[i][1]==0. && predicted[i].1.linear[1] < -1e-9 {
                     drag[i][1] = -predicted[i].1.linear[1]/remaining;
                 }
                 if drag[i]==[0.;3] && pressure[i]==0. { continue; }
