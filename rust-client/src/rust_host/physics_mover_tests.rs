@@ -2019,7 +2019,9 @@ fn cylinder_conveyor_balances_axial_force_and_rolls_across_the_axle() {
         drum.CustomPhysicalProperties=props
         drum.CanCollide=true
         workspace:StepPhysics(1/240,{drum})
-        assert(drum.AssemblyAngularVelocity.Z>0,"short support must allow tipping")
+        local rate=.125/(19/12-.25^2)
+        near(drum.AssemblyAngularVelocity,v(0,0,rate),"pivot about loaded edge")
+        near(drum.AssemblyLinearVelocity,v(.5*(.5+.25*rate),.25*rate,0),"edge lift and drag")
     "#)
 }
 

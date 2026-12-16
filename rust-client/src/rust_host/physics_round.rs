@@ -2506,10 +2506,25 @@ pub(super) fn edge_tip(
     }
     let (height, width) = (half[normal], half[axis]);
     let speed = slip[axis].abs();
+    let moment = (height * height + width * width) / 3.;
+    let (drag,rate) = pressure_edge(height,width,moment,speed,load,mu)?;
+    let sign = slip[axis].signum();
+    let mut push = [0.; 3];
+    let mut tilt = [0.; 3];
+    push[axis] = sign * drag;
+    tilt[axis] = sign * rate;
+    Some((push, width * rate, tilt))
+}
+
+// Moment is per unit mass; width is the distance to the loaded edge,
+// which can be much shorter than the solid's own half-width.
+pub(super) fn pressure_edge(height:f64, width:f64, moment:f64, speed:f64, load:f64, mu:f64)
+    -> Option<(f64,f64)> {
+    if width < 0. || load <= 0. { return None; }
     if height * speed.min(mu * load) <= width * load { return None; }
     // I*w = height*drag - width*N, N = load + width*w.
     // Stick if drag + height*w = speed, else slide with drag = mu*N.
-    let pivot = (height * height + width * width) / 3. + width * width;
+    let pivot = moment + width * width;
     let stick = (height * speed - width * load) / (pivot + height * height);
     let slope = mu * height - width;
     let denom = pivot - width * mu * height;
@@ -2518,12 +2533,7 @@ pub(super) fn edge_tip(
     if denom <= 1e-10 * pivot { return None; }
     let rate = stick.min(load * slope / denom);
     let drag = (speed - height * rate).min(mu * (load + width * rate));
-    let sign = slip[axis].signum();
-    let mut push = [0.; 3];
-    let mut tilt = [0.; 3];
-    push[axis] = sign * drag;
-    tilt[axis] = sign * rate;
-    Some((push, width * rate, tilt))
+    Some((drag,rate))
 }
 
 fn diagonal_tip(
@@ -2857,7 +2867,18 @@ fn cylinder_traction(
     };
     let request = add3(balanced,rolling);
     let scale = (budget/len3(request).max(1e-12)).min(1.);
-    if height*len3(balanced)*scale > extent*impulse { return None; }
+    if height*len3(balanced)*scale > extent*impulse {
+        if !cap && len3(rolling)<1e-8*body.mass {
+            let direction = normalize3(balanced);
+            let tilt = cross3(direction,n);
+            let moment = 1./(body.mass*dot3(tilt,body.spin(tilt)));
+            let (drag,rate) = pressure_edge(height,extent,moment,len3(tangent),
+                impulse/body.mass,budget/impulse)?;
+            let push = add3(scale3(direction,drag),scale3(n,extent*rate));
+            return Some((scale3(push,body.mass),scale3(tilt,moment*rate*body.mass)));
+        }
+        return None;
+    }
     Some((scale3(request,scale),cross3(local.arm,scale3(rolling,scale))))
 }
 
@@ -3002,6 +3023,14 @@ pub(super) fn fixed_impulse(
             cylinder_traction(body,face,&local,tangent,impulse,budget)
         } else { None };
         if let Some((push,turn)) = cylinder {
+            if dot3(push,n)>1e-8*body.mass {
+                body.grounded = false;
+                body.floor_index = None;
+                body.other_supports = None;
+                body.lin_vel = add3(body.lin_vel,scale3(push,arm.inverse));
+                body.ang_vel = add3(body.ang_vel,body.spin(turn));
+                return restitution;
+            }
             drag = len3(push);
             linear = add3(linear,push);
             angular = add3(angular,turn);

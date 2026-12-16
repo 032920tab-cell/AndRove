@@ -1285,6 +1285,34 @@ mod tests {
     }
 
     #[test]
+    fn owned_cylinder_tips_about_loaded_conveyor_edge_in_either_direction() {
+        let rotation = rove_client_core::physics::IDENTITY_ROTATION;
+        for sign in [-1.,1.] {
+            for speed in [0.15,2.] {
+                for falling in [false,true] {
+                    let floor = OrientedSurface {node_id:"belt".into(),
+                        bounds:OrientedBox::new([0.,-1.,0.],[0.25,1.,10.],rotation).unwrap()};
+                    let belt = Belt { index:0,center:floor.bounds.center,
+                        linear:[sign*speed,0.,0.],angular:[0.;3] };
+                    let loads = Loads {primitive:Some(2),contacts:vec![(0.5,0.)],belts:vec![belt],..Default::default()};
+                    let mut p = PartFrame {id:1,position:[0.,if falling {1.001} else {1.},0.],
+                        rotation,linear:[0.,if falling {-0.5} else {0.},0.],angular:[0.;3]};
+                    let gravity = if falling {0.} else {-120.};
+                    crate::rust_host::frame_phases::local_physics::owned_box_flight(
+                        &mut p,[4.,2.,2.],[0.,gravity,0.],[0.;3],None,1./240.,
+                        std::slice::from_ref(&floor),&loads).unwrap();
+                    let rate = sign*p.angular[2];
+                    let drag = sign*p.linear[0];
+                    let normal = 0.5+p.linear[1];
+                    assert!(rate>0. && (p.linear[1]-0.25*rate).abs()<1e-6,"{falling} {p:?}");
+                    assert!((19./12.*rate-drag+0.25*normal).abs()<1e-6,"{p:?}");
+                    assert!((drag-(speed-rate).min(0.5*normal)).abs()<1e-6,"{p:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn rolling_cylinder_matches_single_and_tiled_conveyors_and_turntables() {
         let rotation = rove_client_core::physics::IDENTITY_ROTATION;
         for falling in [false,true] {
