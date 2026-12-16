@@ -705,7 +705,13 @@ fn distance_drive(view:&WorldView,id:&str,offset:[f64;3],target:[f64;3])
         Some(v) => Some(v.as_f64()?.max(0.)),
         None => received::constructor_known(view,id).then_some(default),
     };
-    let (distance,force) = if view.class_name(id)==Some("RopeConstraint") {
+    let (distance,force) = if view.class_name(id)==Some("RodConstraint") {
+        let length = number("Length",5.)?;
+        if length>0. && field(view,id,"LimitsEnabled")==Some(json!(true)) {
+            return None;
+        }
+        ((length>0.).then_some(DistanceDrive::Rod {length}),f64::INFINITY)
+    } else if view.class_name(id)==Some("RopeConstraint") {
         let length = number("Length",5.)?;
         let restitution = number("Restitution",0.)?.min(1.);
         let winch = if field(view,id,"WinchEnabled")==Some(json!(true)) {
@@ -868,7 +874,7 @@ impl Scene {
                     listeners.insert(shared_node_id(view, p));
                 }
             }
-            if matches!(n.class_name(),"SpringConstraint"|"RopeConstraint") {
+            if matches!(n.class_name(),"SpringConstraint"|"RopeConstraint"|"RodConstraint") {
                 let Some(root) = node_workspace(view,&n) else { return };
                 for key in ["Attachment0","Attachment1"] {
                     let Some(reference) = n.property(key) else { continue };
@@ -1072,7 +1078,7 @@ impl Scene {
             .flat_map(|(first,drives)| drives.iter().map(move |drive| (first,drive)));
         for (first,drive) in candidates {
             let class = view.class_name(drive);
-            if matches!(class,Some("SpringConstraint"|"RopeConstraint")) {
+            if matches!(class,Some("SpringConstraint"|"RopeConstraint"|"RodConstraint")) {
                 let Some((a,b)) = distance_ends(view,drive) else { continue };
                 if first.as_ref()!=a.0 || !active(&b.0) { continue; }
                 let Some(d) = distance_drive(view,drive,a.1,b.1) else { continue };
@@ -1159,7 +1165,7 @@ impl Scene {
         for force in forces {
             if coupled.iter().any(|r| r.drive.as_ref().is_some_and(|d| d.id == *force)) { continue; }
             match view.class_name(force) {
-                Some("SpringConstraint"|"RopeConstraint") => {
+                Some("SpringConstraint"|"RopeConstraint"|"RodConstraint") => {
                     let Some((mut a,mut b)) = distance_ends(view,force) else { continue };
                     if a.0!=id { std::mem::swap(&mut a,&mut b); }
                     if field(view,&b.0,"Anchored")!=Some(json!(true)) {

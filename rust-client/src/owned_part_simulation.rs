@@ -976,6 +976,36 @@ mod scene_cache_tests {
     use rove_client_core::world::WorldStore;
 
     #[test]
+    fn owned_rod_holds_length_during_swing_stretch_and_compression() {
+        let parents = HashMap::from([("Part".into(),"BasePart".into()),
+            ("RodConstraint".into(),"Constraint".into())]);
+        for reverse in [false,true] {
+            let (a,b) = if reverse {("b","a")} else {("a","b")};
+            let store = created(json!([
+                {"id":"ws","class_name":"Workspace","properties":{}},
+                {"id":"bob","class_name":"Part","parent":"ws","properties":{"Mass":2.}},
+                {"id":"base","class_name":"Part","parent":"ws","properties":{"Anchored":true,
+                    "CFrame":{"position":[0,0,0],"rotation_id":2}}},
+                {"id":"a","class_name":"Attachment","parent":"bob","received_creation_complete":true,"properties":{}},
+                {"id":"b","class_name":"Attachment","parent":"base","received_creation_complete":true,"properties":{}},
+                {"id":"rod","class_name":"RodConstraint","parent":"ws","received_creation_complete":true,
+                    "properties":{"Enabled":true,"Attachment0":{"$ref":a},"Attachment1":{"$ref":b},"Length":4.}}
+            ]));
+            let view = store.view();
+            let loads = Scene::build(&view,&parents).loads(&view,"bob",[2.;3]).unwrap();
+            for (x,vy) in [(3.,0.),(5.,0.),(4.,16.)] {
+                let start = PartFrame { id:1, position:[x,0.,0.], rotation:rove_client_core::physics::IDENTITY_ROTATION,
+                    linear:[0.,vy,0.], angular:[0.;3] };
+                let out = dynamics::step_traced(&start,[2.;3],0.25,0.,&loads,&[],&mut |_,_,_| {}).unwrap();
+                let [px,py,_] = out.position;
+                assert!((px.hypot(py)-4.).abs()<1e-7,"{out:?}");
+                assert!((px*out.linear[1]-py*out.linear[0]-x*vy).abs()<1e-6,"{out:?}");
+                if vy>0. { assert!(py>3.3 && px>2.1,"{out:?}"); }
+            }
+        }
+    }
+
+    #[test]
     fn owned_rope_slack_bounce_and_motor_caps() {
         let parents = HashMap::from([("Part".into(),"BasePart".into()),
             ("RopeConstraint".into(),"Constraint".into())]);
@@ -1016,16 +1046,19 @@ mod scene_cache_tests {
     }
 
     #[test]
-    fn owned_spring_and_rope_constraints_react_and_limit_in_both_orders() {
+    fn owned_spring_rope_and_rod_constraints_react_and_limit_in_both_orders() {
         let parents = HashMap::from([("Part".into(),"BasePart".into()),
+            ("RodConstraint".into(),"Constraint".into()),
             ("SpringConstraint".into(),"Constraint".into()),("RopeConstraint".into(),"Constraint".into())]);
         for reverse in [false,true] {
             let springs = [(false,2.,false,48.,0.),(true,6.,false,48.,0.),
                 (false,2.,false,1e6,0.),(false,4.,true,0.,0.),(true,4.,true,0.,0.),
                 (false,2.,false,1e6,1.),(true,2.,false,1e6,1.)];
             let ropes = [(false,2.,false,48.,1.),(false,2.,false,1e6,0.),(false,4.,true,0.,0.)];
-            for (rope,(fixed,free,limit,cap,arm)) in springs.into_iter().map(|s|(false,s))
-                .chain(ropes.into_iter().map(|r|(true,r))) {
+            let rods = [(false,3.,false,0.,0.),(false,5.,false,0.,0.),(false,3.,false,0.,1.)];
+            for (class,(fixed,free,limit,cap,arm)) in springs.into_iter().map(|s|("SpringConstraint",s))
+                .chain(ropes.into_iter().map(|r|("RopeConstraint",r)))
+                .chain(rods.into_iter().map(|r|("RodConstraint",r))) {
                 let (a,b) = if reverse {("b","a")} else {("a","b")};
                 let store = created(json!([
                     {"id":"ws","class_name":"Workspace","properties":{"Gravity":0.}},
@@ -1038,9 +1071,10 @@ mod scene_cache_tests {
                         "CFrame":{"position":[0,arm,0],"rotation_id":2}}},
                     {"id":"b","class_name":"Attachment","parent":"1:2","properties":{
                         "CFrame":{"position":[0,arm,0],"rotation_id":2}}},
-                    {"id":"drive","class_name":if rope {"RopeConstraint"} else {"SpringConstraint"},"parent":"ws","received_creation_complete":true,
+                    {"id":"drive","class_name":class,"parent":"ws","received_creation_complete":true,
                         "properties":{"Enabled":true,"Attachment0":{"$ref":a},"Attachment1":{"$ref":b},
-                            "Length":if limit {3.} else {6.},"WinchEnabled":true,"WinchForce":cap,"WinchTarget":free,
+                            "Length":if class=="RodConstraint" {free} else if limit {3.} else {6.},
+                            "WinchEnabled":true,"WinchForce":cap,"WinchTarget":free,
                             "WinchSpeed":3.,"WinchResponsiveness":45.,"Restitution":0.,
                             "Stiffness":120.,"Damping":12.,"FreeLength":free,"MaxForce":cap,
                             "LimitsEnabled":limit,"MinLength":1.,"MaxLength":3.}}
@@ -1059,7 +1093,8 @@ mod scene_cache_tests {
                 assert_eq!(step.parts.len(),if fixed {1} else {2},"{}",owner.report());
                 let v = step.parts[0].linear[0];
                 let inv = (if fixed {0.5} else {0.75})*(1.+1.5*arm*arm);
-                let impulse = if limit {1./(h*inv)} else if rope {(3_f64/inv).min(cap*h)} else {
+                let impulse = if class=="RodConstraint" {(4.-free)/(h*inv)}
+                else if limit {1./(h*inv)} else if class=="RopeConstraint" {(3_f64/inv).min(cap*h)} else {
                     (120.*(4.-free)/(1.+h*(12.+120.*h)*inv)).clamp(-cap,cap)*h
                 };
                 assert!((v-impulse/2.).abs()<1e-7,"{reverse} {fixed} {v} {impulse}");

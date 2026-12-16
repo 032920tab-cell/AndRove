@@ -4,6 +4,7 @@ use super::*;
 
 #[derive(Debug,Clone,Copy)]
 pub(crate) enum DistanceDrive {
+    Rod { length:f64 },
     Spring { stiffness:f64, damping:f64, rest:f64, limits:Option<(f64,f64)> },
     Rope { length:f64, restitution:f64, winch:Option<physics_winch::Winch> },
 }
@@ -28,7 +29,7 @@ impl OwnedPosition {
             len3(cross3(spin,sub3(self.target,center))));
         let extension = match self.distance {
             Some(DistanceDrive::Spring {rest,limits,..}) => rest.max(limits.map_or(0.,|l| l.0)),
-            Some(DistanceDrive::Rope {length,..}) => length,
+            Some(DistanceDrive::Rope {length,..} | DistanceDrive::Rod {length}) => length,
             None => 0.,
         };
         (len3(sub3(self.target,p)) + len3(self.offset) + extension).min(self.speed*dt)
@@ -86,9 +87,15 @@ impl OwnedPosition {
             let inverse = dot3(axis,response(axis));
             // Recover the rate before this row's accumulated impulse.
             // Implicit damping includes compliance at both attachment arms.
-            let rate = dot3(axis,add3(sub3(support,current),response(old)));
+            let relative = add3(sub3(support,current),response(old));
+            let rate = dot3(axis,relative);
+            let radial = |target:f64| {
+                let tangent = sub3(relative,scale3(axis,rate));
+                rod::radial_rate(target,length,tangent,h).unwrap_or((target-length)/h)
+            };
             if !(inverse>0.) { return Err("distance_response_invalid"); }
             let impulse = match distance {
+                DistanceDrive::Rod {length:target} => (rate-radial(target))/inverse,
                 DistanceDrive::Spring {stiffness,damping,rest,limits} => {
                     let drag = damping + stiffness*h;
                     let force = (stiffness*(length-rest)+drag*rate)/(1.+h*drag*inverse);
@@ -108,7 +115,7 @@ impl OwnedPosition {
                     // The unilateral stop can pull harder than the winch,
                     // but never pushes a slack rope apart.
                     let outward = rate-inverse*motor;
-                    let mut allowed = (max-length)/h;
+                    let mut allowed = radial(max);
                     if length+1e-12>=max && outward>BOUNCE_VELOCITY_THRESHOLD {
                         allowed = allowed.min(-restitution*outward);
                     }

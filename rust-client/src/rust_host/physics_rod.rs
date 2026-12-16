@@ -14,6 +14,14 @@ pub(super) fn passive(mc: &MechanicalConstraintSpec, bodies: &[SimulatedAssembly
     })
 }
 
+pub(super) fn radial_rate(length:f64, distance:f64, tangent:[f64;3], h:f64) -> Option<f64> {
+    let travel2 = dot3(tangent,tangent)*h*h;
+    if travel2 >= length*length { return None; }
+    // Rationalize sqrt(L² - travel²) - L for short steps.
+    let inward = travel2 / (length + (length*length-travel2).sqrt());
+    Some((length-distance-inward)/h)
+}
+
 // RATTLE position impulse in the relative frame of two centered ends.
 // Preserve the tangential half-step velocity. The radial component must
 // put the end of the straight drift on the sphere, not on its tangent.
@@ -49,11 +57,7 @@ pub(super) fn drift(
         return;
     }
     let tangent = sub3(relative, scale3(axis, radial));
-    let travel2 = dot3(tangent, tangent) * h * h;
-    if travel2 >= length * length { return; }
-    // Rationalize sqrt(L² - travel²) - L for short steps.
-    let inward = travel2 / (length + (length * length - travel2).sqrt());
-    let target = (length - distance - inward) / h;
+    let Some(target) = radial_rate(length,distance,tangent,h) else { return };
     if rope && radial <= target { return; }
     let impulse = (target - radial) / (ma + mb);
     for (ep, weight) in [(&mc.ep0, -ma), (&mc.ep1, mb)] {
