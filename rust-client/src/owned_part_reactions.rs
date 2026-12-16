@@ -47,6 +47,7 @@ pub(super) fn prepare(
             }
             rows.push(row);
         }
+        let mut failed = 0;
         let group = (|| {
             let at = bodies[ids[0].as_ref()].at;
             let dt = (now - at).min(0.25);
@@ -54,7 +55,8 @@ pub(super) fn prepare(
                 return Err("awaiting_physical_step");
             }
             let mut members = Vec::with_capacity(ids.len());
-            for id in &ids {
+            for (index, id) in ids.iter().enumerate() {
+                failed = index;
                 let body = &bodies[id.as_ref()];
                 owner.frame(view, parents, scope, id, &body.intent)?;
                 if body.at != at {
@@ -98,7 +100,7 @@ pub(super) fn prepare(
                     )
                 })
                 .collect();
-            solve(scene, view, &mut members, &rows, &links, dt)?;
+            solve(scene, view, &mut members, &rows, &links, dt, &mut failed)?;
             Ok(members)
         })();
         match group {
@@ -108,9 +110,30 @@ pub(super) fn prepare(
                 }
             }
             Err(reason) => {
-                for id in ids {
-                    output.insert(id, Err(reason));
+                // Discard the scratch solution. Only followers depend on a
+                // one-way reference, whereas two-way endpoints fail together.
+                // Retry unaffected links from the original frames; isolated
+                // survivors fall through to normal independent integration.
+                output.insert(ids[failed].clone(), Err(reason));
+                loop {
+                    let mut changed = false;
+                    for row in &rows {
+                        if output.contains_key(&row.second) {
+                            changed |= output.insert(row.first.clone(), Err(reason)).is_none();
+                        } else if row.reacts && output.contains_key(&row.first) {
+                            output.insert(row.second.clone(), Err(reason));
+                            changed = true;
+                        }
+                    }
+                    if !changed {
+                        break;
+                    }
                 }
+                pending.extend(
+                    rows.into_iter()
+                        .rev()
+                        .filter(|row| !output.contains_key(&row.first)),
+                );
             }
         }
     }
@@ -124,6 +147,7 @@ fn solve(
     rows: &[scene::Reaction],
     links: &[(usize, usize)],
     mut dt: f64,
+    failed: &mut usize,
 ) -> Result<(), &'static str> {
     let mut old = vec![[0.; 3]; rows.len()];
     let mut changes = vec![[[0.; 3]; 2]; members.len()];
@@ -147,6 +171,7 @@ fn solve(
             let mut largest = 0_f64;
             changes.fill([[0.; 3]; 2]);
             for ((row, &(i, j)), previous) in rows.iter().zip(links).zip(&mut old) {
+                *failed = i;
                 let (a, b) = (&members[i], &members[j]);
                 let (p, q) = (&a.solved.frame, &b.solved.frame);
                 // A one-way drive follows the live reference pose and velocity,
@@ -230,7 +255,8 @@ fn solve(
                 break;
             }
         }
-        for m in members.iter_mut() {
+        for (index, m) in members.iter_mut().enumerate() {
+            *failed = index;
             let Solved { frame, path, loads } = &mut m.solved;
             let geometry = scene.motion_geometry(
                 view,

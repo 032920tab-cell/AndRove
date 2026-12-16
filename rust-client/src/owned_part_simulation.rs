@@ -979,8 +979,19 @@ mod scene_cache_tests {
                 assert!((p.linear[0]+2.*q.linear[0]).abs()<1e-8);
                 assert!((p.angular[0]+2.*q.angular[0]).abs()<1e-8);
             }
-            if !react { continue; }
             drop(view);
+            if !react {
+                // Losing the follower must not cost the reference a frame.
+                let before = owner.simulation.bodies[b].frame.position[0];
+                store.apply_delta(&json!({"version":1,"delta":true,"sequence":8,"actions":[
+                    {"kind":"set","sequence":8,"id":a,"fields":{"NetworkOwnerV3":10}}
+                ]})).unwrap();
+                let continued = owner.advance(&store.view(),&parents,9,true,4./240.);
+                assert_eq!(continued.parts.len(),1,"{:?}",owner.simulation.skipped);
+                assert!(!owner.simulation.bodies.contains_key(a));
+                assert!((continued.parts[0].position[0]-before-1./240.).abs()<1e-9);
+                continue;
+            }
             let before = owner.simulation.bodies[a].frame.clone();
             store.apply_delta(&json!({"version":1,"delta":true,"sequence":8,"actions":[
                 {"kind":"set","sequence":8,"id":b,"fields":{"NetworkOwnerV3":10}}
@@ -991,6 +1002,45 @@ mod scene_cache_tests {
             assert_eq!(owner.simulation.bodies[a].frame.position,before.position);
             assert_eq!(owner.simulation.bodies[a].frame.linear,before.linear);
         }
+    }
+
+    #[test]
+    fn losing_one_follower_preserves_other_live_drives() {
+        let parents = HashMap::from([("Part".into(),"BasePart".into()),
+            ("LinearVelocity".into(),"Constraint".into())]);
+        let mut nodes = vec![json!({"id":"ws","class_name":"Workspace","properties":{"Gravity":0.}})];
+        for i in 1..=3 {
+            let id = format!("1:{i}");
+            let attachment = format!("a{i}");
+            nodes.push(json!({"id":id,"class_name":"Part","parent":"ws","received_creation_complete":true,
+                "properties":{"Mass":2.,"Size":{"$vector3":[2,2,2]},"NetworkOwnerV3":9,"CanCollide":false}}));
+            nodes.push(json!({"id":attachment,"class_name":"Attachment","parent":id,
+                "received_creation_complete":true,"properties":{}}));
+            if i != 3 {
+                nodes.push(json!({"id":format!("push{i}"),"class_name":"LinearVelocity","parent":"ws",
+                    "received_creation_complete":true,"properties":{"Attachment0":{"$ref":attachment},
+                    "Attachment1":{"$ref":"a3"},"RelativeTo":1,"VectorVelocity":{"$vector3":[3,0,0]},
+                    "MaxForce":480.,"ReactionForceEnabled":false}}));
+            }
+        }
+        let mut store = created(json!(nodes));
+        let view = store.view();
+        let mut owner = OwnedPartPoses::default();
+        for id in ["1:1","1:2","1:3"] {
+            owner.observe(&[json!({"kind":"OwnedPartCFrame","instance_id":id,"received_sequence":9,
+                "created_sequence":view.read_only_node(id).unwrap().created_sequence(),"received_owner":9,
+                "cframe":{"$cframe":{"position":[0,0,0],"rotation":[1,0,0,0,1,0,0,0,1]}}})]);
+        }
+        owner.advance(&view,&parents,9,true,0.);
+        assert_eq!(owner.advance(&view,&parents,9,true,1./240.).parts.len(),3);
+        drop(view);
+        store.apply_delta(&json!({"version":1,"delta":true,"sequence":10,"actions":[
+            {"kind":"set","sequence":10,"id":"1:1","fields":{"NetworkOwnerV3":10}}
+        ]})).unwrap();
+        let step = owner.advance(&store.view(),&parents,9,true,2./240.);
+        assert_eq!(step.parts.len(),2,"{:?}",owner.simulation.skipped);
+        assert!((owner.simulation.bodies["1:2"].frame.linear[0]-2.).abs()<1e-9);
+        assert_eq!(owner.simulation.bodies["1:3"].frame.linear,[0.;3]);
     }
 
     #[test]
