@@ -2004,6 +2004,53 @@ fn ceiling_hit_integrates_remaining_fall_and_can_land_in_the_same_step() {
 }
 
 #[test]
+fn wall_before_landing_reports_the_fall_without_belt_velocity() {
+    run_after(r#"
+        workspace.Gravity=180
+        local belt=block(0,19.5,0,40,1,40)
+        belt.AssemblyLinearVelocity=v(12,0,0)
+        local wall=block(.9375,23,0,.25,8,8)
+        root.CFrame=CFrame.new(0,24,0)
+        root.AssemblyLinearVelocity=v(0,-120,0)
+        root:BindToCollisionSummaries(function(rows)
+            for _,p in rows do if p.Part1==wall then hit=hit or p end end
+        end)
+        walk()
+        steps(1)
+    "#,r#"
+        local t=.0625/16
+        assert(hit and math.abs(hit.Time-t)<1e-6,tostring(hit and hit.Time))
+        assert(math.abs(hit.Point.Y-(24.5-120*t-90*t*t))<.0001,tostring(hit.Point))
+        assert((hit.RelativeVelocity-Vector3.new(-16,120+180*t,0)).Magnitude<.001,tostring(hit.RelativeVelocity))
+    "#);
+}
+
+#[test]
+fn wall_after_landing_uses_only_the_grounded_interval_for_belt_motion() {
+    for speed in [0, 16] {
+        run_after(&format!(r#"
+            workspace.Gravity=0
+            local belt=block(0,19.5,0,40,1,40)
+            belt.AssemblyLinearVelocity=v(12,0,0)
+            local wall=block(.875+{speed}/120+.05,23,0,.25,8,8)
+            root.CFrame=CFrame.new(0,24,0)
+            root.AssemblyLinearVelocity=v(0,-120,0)
+            root:BindToCollisionSummaries(function(rows)
+                for _,p in rows do if p.Part1==wall then hit=hit or p end end
+            end)
+            h.WalkSpeed={speed}
+            walk()
+            steps(1)
+        "#), &format!(r#"
+            local t=1/120+.05/({speed}+12)
+            assert(hit and math.abs(hit.Time-t)<1e-6,tostring(hit and hit.Time))
+            assert(math.abs(hit.Point.Y-23.5)<.001,tostring(hit.Point))
+            assert((hit.RelativeVelocity-Vector3.new(-{speed}-12,0,0)).Magnitude<.001,tostring(hit.RelativeVelocity))
+        "#));
+    }
+}
+
+#[test]
 fn short_stride_corner_reports_both_impacts_in_time_order() {
     run_after(r#"
         local side=block(.9375,5,0,.25,10,8)

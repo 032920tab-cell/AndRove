@@ -696,24 +696,24 @@ impl Motion {
         // Ordinary strides stay on the inexpensive penetration path.
         let stride_sq = (p[0] - self.position[0]).powi(2) + (p[2] - self.position[2]).powi(2);
         let ballistic = airborne_vy.filter(|_| !grounded && v[1] == end_vy);
-        let correct_side = |id, mut hit: Option<BodyContact>| {
-            if let (Some(vy), Some(c)) = (ballistic, &mut hit) {
+        let correct_side = |id, mut hit: Option<BodyContact>, initial: Option<f64>, duration: f64| {
+            if let (Some(vy), Some(c)) = (initial, &mut hit) {
                 // The side sweep follows the chord. Restore the height
                 // and incoming speed on the free-flight arc at impact.
                 let t = c.fraction;
-                let lift = 0.5 * (vy - end_vy) * dt * t * (1. - t);
+                let lift = 0.5 * (vy - end_vy) * dt * duration * duration * t * (1. - t);
                 c.position[1] += lift;
                 if c.normal[1] == 0. {
                     let shape = world.collider(id);
                     c.point[1] = (c.point[1] + lift).clamp(shape.minimum[1], shape.maximum[1]);
                 }
-                c.velocity[1] = vy + (end_vy - vy) * t;
+                c.velocity[1] = vy + (end_vy - vy) * duration * t;
             }
             hit
         };
         if stride_sq >= radius * radius {
             sweep_body_sides(world, self.position, &mut p, &mut v, dims, scratch, &mut |id, hit| {
-                touch(id, correct_side(id, hit));
+                touch(id, correct_side(id, hit, ballistic, 1.));
             });
         }
         // Resolution visits the deepest overlap first, not necessarily
@@ -724,18 +724,31 @@ impl Motion {
         let (resolved, landed_on_body, steep) = resolve_body(world, p, &mut v, dims, params, grounded, scratch, |id, hit, scratch| {
             if replay && hit.as_ref().is_some_and(|c| c.normal[1].abs() < 0.3) {
                 replay = false;
-                let (mut end, mut velocity) = (p, incoming);
                 let rows = impacts.insert([const { None }; MAX_SIDE_HITS]);
                 let mut slots = rows.iter_mut();
-                sweep_body_sides(world, self.position, &mut end, &mut velocity, dims, scratch, &mut |other, contact| {
-                    if let (Some(slot), Some(c)) = (slots.next(), contact) {
-                        *slot = Some((other, c));
+                let mut segment = |start, mut end, mut velocity, offset: f64, duration: f64, initial| {
+                    sweep_body_sides(world, start, &mut end, &mut velocity, dims, scratch, &mut |other, contact| {
+                        let contact = correct_side(other, contact, initial, duration);
+                        if let (Some(slot), Some(mut c)) = (slots.next(), contact) {
+                            c.fraction = offset + duration * c.fraction;
+                            *slot = Some((other, c));
+                        }
+                    });
+                };
+                // A belt only contributes after touchdown. Casting one
+                // chord across the tick can report a hit before landing.
+                if let Some(floor) = landing.as_ref().filter(|c| c.fraction > 0. && c.fraction < 1.) {
+                    if incoming_y <= 0. {
+                        segment(self.position, floor.position, floor.velocity, 0., floor.fraction, Some(incoming_y));
                     }
-                });
+                    segment(floor.position, p, incoming, floor.fraction, 1. - floor.fraction, None);
+                } else {
+                    segment(self.position, p, incoming, 0., 1., ballistic);
+                }
             }
             if let Some(rows) = &mut impacts {
                 if let Some((_, c)) = rows.iter_mut().find_map(|row| row.take_if(|(other, _)| *other == id)) {
-                    touch(id, correct_side(id, Some(c)));
+                    touch(id, Some(c));
                     return;
                 }
             }
