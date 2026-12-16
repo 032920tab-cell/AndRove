@@ -36,6 +36,7 @@ pub(crate) struct Loads {
     pub mass: f64,
     pub world_moments: Vec<WorldMoment>,
     pub inverse_moments: [f64; 3],
+    pub inverse_tensor: Option<Box<[[f64;3];3]>>,
     pub extra_linear: Vec<Servo>,
     pub extra_angular: Vec<AngularDrive>,
     pub angular: Option<AngularDrive>,
@@ -109,13 +110,16 @@ impl Loads {
             };
             let local: [f64;3] = std::array::from_fn(|i|
                 (0..3).map(|j| rotation[3*j+i] * world[j]).sum());
-            for i in 0..3 {
+            let torque = std::array::from_fn(|i| {
                 let (j,k) = ((i+1)%3,(i+2)%3);
-                let torque = match arm {
+                match arm {
                     None => local[i],
                     Some(r) => r[j]*local[k] - r[k]*local[j],
-                };
-                a[i] += torque * self.inverse_moments[i];
+                }
+            });
+            for i in 0..3 {
+                a[i] += self.inverse_tensor.as_ref().map_or_else(
+                    || torque[i]*self.inverse_moments[i], |tensor|dot(tensor[i],torque));
             }
         }
         a

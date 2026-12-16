@@ -3754,6 +3754,55 @@ mod scene_cache_tests {
     }
 
     #[test]
+    fn owned_wedges_use_mass_center_and_full_tensor_for_forces() {
+        let parents = HashMap::from([("WedgePart".into(),"BasePart".into()),("CornerWedgePart".into(),"BasePart".into()),
+            ("BodyThrust".into(),"BodyMover".into()),("VectorForce".into(),"Constraint".into()),
+            ("Torque".into(),"Constraint".into())]);
+        for (part,center) in [("WedgePart",[0.,-1.,1.]),("CornerWedgePart",[0.75,-1.5,-0.75])] {
+            for (class,relative) in [("BodyThrust",0),("VectorForce",0),("VectorForce",2),("Torque",0),("Torque",2)] {
+                for (point,at_center) in [([0.;3],false),(center,false),([0.;3],true)] {
+                    if at_center && class!="VectorForce" { continue; }
+                    let store = created(json!([
+                        {"id":"ws","class_name":"Workspace","properties":{"Gravity":0.}},
+                        {"id":"ramp","class_name":part,"parent":"ws","received_creation_complete":true,
+                            "properties":{"Mass":2.,"Size":{"$vector3":[6,6,6]}}},
+                        {"id":"at","class_name":"Attachment","parent":"ramp","received_creation_complete":true,
+                            "properties":{"CFrame":{"position":point,"rotation_id":2}}},
+                        {"id":"force","class_name":class,"parent":"ramp","received_creation_complete":true,
+                            "properties":{"Attachment0":{"$ref":"at"},"RelativeTo":relative,"Location":{"$vector3":point},
+                                "ApplyAtCenterOfMass":at_center,"Force":{"$vector3":[6,0,0]},"Torque":{"$vector3":[0,10,-2]}}}
+                    ]));
+                    let view = store.view();
+                    let loads = Scene::build(&view,&parents).loads(&view,"ramp",[6.;3]).unwrap();
+                    // Independent mass-two tensors for the six-stud triangular
+                    // prism and square pyramid, including products of inertia.
+                    let tensor = if part=="WedgePart" {[[8.,0.,0.],[0.,10.,-2.],[0.,-2.,10.]]}
+                        else {[[6.975,-1.35,0.675],[-1.35,8.55,1.35],[0.675,1.35,6.975]]};
+                    for rotation in [rove_client_core::physics::IDENTITY_ROTATION,[0.,-1.,0.,1.,0.,0.,0.,0.,1.]] {
+                        let start = PartFrame { id:1,position:[0.;3],rotation,linear:[0.;3],angular:[0.;3] };
+                        let dt = 1./240.;
+                        let out = dynamics::step_traced(&start,[6.;3],dt,0.,&loads,&[],&mut |_,_,_|{}).unwrap();
+                        let local = |v:[f64;3]| -> [f64;3] {
+                            std::array::from_fn(|i|(0..3).map(|j|rotation[3*j+i]*v[j]).sum())
+                        };
+                        let alpha = local(out.angular.map(|w|w/dt));
+                        let applied = |v| if relative==2 {local(v)} else {v};
+                        let f = applied([6.,0.,0.]);
+                        let r:[f64;3] = std::array::from_fn(|i|point[i]-center[i]);
+                        let torque = if class=="Torque" {applied([0.,10.,-2.])} else if at_center {[0.;3]}
+                            else {[-r[2]*f[1],r[2]*f[0],r[0]*f[1]-r[1]*f[0]]};
+                        for i in 0..3 {
+                            let actual:f64 = (0..3).map(|j|tensor[i][j]*alpha[j]).sum();
+                            // The second half-kick samples the rotated body.
+                            assert!((actual-torque[i]).abs()<0.001,"{part} {class} {relative} {point:?} {alpha:?} {torque:?}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn owned_wedges_exchange_momentum_through_sloped_faces() {
         let parents = HashMap::from([("Part".into(),"BasePart".into()),("WedgePart".into(),"BasePart".into()),
             ("CornerWedgePart".into(),"BasePart".into())]);

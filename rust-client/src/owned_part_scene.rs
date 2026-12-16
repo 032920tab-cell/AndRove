@@ -1363,6 +1363,11 @@ impl Scene {
         if air.is_none() && forces.is_empty() {
             return Ok(Loads { primitive, ..Default::default() });
         }
+        let wedge = if matches!(shape,3|4) {
+            Some(crate::rust_host::frame_phases::local_physics::unit_primitive(size,shape)
+                .ok_or("invalid_wedge_inertia")?)
+        } else { None };
+        let center = wedge.map_or([0.;3],|p|p.0);
         let mut motor = None;
         let mut other_linear = Vec::new();
         let mut angular_motor = None;
@@ -1443,6 +1448,8 @@ impl Scene {
                     if is_force && field(view,force,"ApplyAtCenterOfMass")
                         .and_then(|v| v.as_bool()).ok_or(missing)? {
                         arm = [0.;3];
+                    } else if is_force {
+                        for i in 0..3 { arm[i] -= center[i]; }
                     }
                     let (basis,local) = match relative {
                         0 => (axes,true),
@@ -1566,7 +1573,8 @@ impl Scene {
                     let vector = |name| field(view, force, name).as_ref()
                         .and_then(vec3_ref).ok_or("body_thrust_unavailable");
                     let f = vector("Force")?;
-                    let r = vector("Location")?;
+                    let mut r = vector("Location")?;
+                    for i in 0..3 { r[i] -= center[i]; }
                     for i in 0..3 {
                         let (j, k) = ((i + 1) % 3, (i + 2) % 3);
                         thrust[i] += f[i];
@@ -1598,7 +1606,11 @@ impl Scene {
         let acceleration = total.map(|v| v / mass);
         let local_linear = thrust.map(|f| f / mass);
         let inverse_moments = moments(size,shape).map(|m| 1./(mass*m));
-        let local_angular = std::array::from_fn(|i| torque[i] * inverse_moments[i]);
+        let inverse_tensor = wedge.map(|(_,tensor)|
+            crate::rust_host::frame_phases::local_physics::inverse_wedge_tensor(tensor,mass)
+                .map(Box::new)).transpose()?;
+        let local_angular = std::array::from_fn(|i| inverse_tensor.as_ref().map_or_else(
+            || torque[i]*inverse_moments[i], |tensor|(0..3).map(|j|tensor[i][j]*torque[j]).sum()));
         if acceleration.iter().chain(&local_linear).chain(&local_angular)
             .any(|v| !v.is_finite() || v.abs() > 1e20) {
             return Err("invalid_body_force");
@@ -1614,7 +1626,7 @@ impl Scene {
             if let Some(old) = angular.replace(drive) { extra_angular.push(old); }
         }
         Ok(Loads { primitive, floor_patches:Vec::new(), ceiling_patches:Vec::new(), wall_patches:Vec::new(), stack_pressure:0., peers:Vec::new(), shapes: Vec::new(), belts: Vec::new(), contacts: Vec::new(), acceleration, servo, extra_linear, local_linear, local_angular, angular,
-            air, extra_angular, inverse_moments, world_moments, velocity_drives, mass, orientations, positions })
+            air, extra_angular, inverse_moments, inverse_tensor, world_moments, velocity_drives, mass, orientations, positions })
     }
 
     fn read_alignment(view: &WorldView, force: &str, position: bool, arm: [f64;3],
