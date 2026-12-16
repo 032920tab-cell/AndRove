@@ -2326,6 +2326,37 @@ fn simultaneous_panels_share_one_walker_response_across_contact_heights() {
 }
 
 #[test]
+fn simultaneous_panel_pushes_check_head_room_after_combining_impulses() {
+    for ratio in [1, 2, 4] {
+        run(&format!(r#"
+            workspace.Gravity=0
+            root.CFrame=CFrame.new(0,53,0)
+            -- The head has .05 studs of clearance to the right.
+            block(.90,54.25,0,.2,.25,4)
+            local a=block(-3,53,0,.2,1,4*{ratio})
+            local b=block(3,53,0,.2,1,4)
+            a.Anchored=false
+            b.Anchored=false
+            a.AssemblyLinearVelocity=v(150,0,0)
+            b.AssemblyLinearVelocity=v(-150,0,0)
+            h:Move(Vector3.zero,false)
+            local speed=150*(a.AssemblyMass-b.AssemblyMass)/(root.AssemblyMass+a.AssemblyMass+b.AssemblyMass)
+            local x=math.min(.05,speed*.35/150)
+            steps(1)
+            for _,part in {{root,a,b}} do
+                local offset=part==a and -.85 or part==b and .85 or 0
+                -- The leading panel can coast away when the head stops.
+                local stopped=x==.05 and part~=b
+                local target=offset+(stopped and x or speed*.35/150)
+                assert(math.abs(part.Position.X-target)<.001,tostring(part.Position.X).." expected "..target)
+                local expected=stopped and 0 or speed
+                assert(math.abs(part.AssemblyLinearVelocity.X-expected)<.001,tostring(part.AssemblyLinearVelocity.X))
+            end
+        "#))
+    }
+}
+
+#[test]
 fn simultaneous_side_hits_share_the_preimpact_walker_velocity() {
     for ratio in [1, 2] {
         run_after(&format!(r#"

@@ -132,13 +132,32 @@ impl BodyHit {
         false
     }
 
+    // Opposing pushes may cancel before the walker reaches a wall. Cast
+    // once along the net displacement, not along each panel's contribution.
+    pub(super) fn blocked_push(
+        hits: &[(usize, Self)], impulses: &[f64], rider: &mut SimulatedAssembly,
+        limits: Option<(&world::WorldRef, Colliders<'_>, &CollisionFilter)>,
+        contacts: &mut BTreeSet<(String, String)>, substep: f64,
+    ) -> ([f64; 3], f64) {
+        let Some((ctx, cols, filter)) = limits else { return ([0.; 3], 0.) };
+        let push = hits.iter().zip(impulses).fold([0.; 3], |sum, ((_, hit), j)| {
+            add3(sum, scale3(hit.normal, j * substep * (1. - hit.time) / rider.mass))
+        });
+        let distance = dot3(push, push).sqrt();
+        if distance <= 1e-7 { return ([0.; 3], 0.); }
+        let dir = scale3(push, 1. / distance);
+        let room = round::clearance(ctx, rider, dir, distance, cols, filter);
+        let room = physics_walk::head_clearance(ctx, rider, cols, filter, dir, room, contacts);
+        (dir, distance - room)
+    }
+
     pub(super) fn resolve(
         self, rider: &mut SimulatedAssembly, object: &mut SimulatedAssembly,
         rider_index: usize, contacts: &mut BTreeSet<(String, String)>,
         limits: Option<(&world::WorldRef, Colliders<'_>, &CollisionFilter)>,
         frame: Option<&mut summaries::Frame>,
         substep: f64,
-        coupled: Option<f64>,
+        coupled: Option<(f64, ([f64; 3], f64))>,
     ) {
         let Self { normal, depth, member, time, sphere_y, rotating } = self;
         let (id, touch) = object.contact_id(member);
@@ -151,7 +170,7 @@ impl BodyHit {
             }, rotating.map(|(_, velocity)| velocity));
         }
         if touch && rider.can_touch { insert_ordered_pair(contacts, &rider.root_id, id); }
-        if coupled == Some(0.) { return; }
+        if matches!(coupled, Some((0., _))) { return; }
         // A translating part can acquire spin on its first side impact. Rewind
         // both centers before separation changes the lever arm.
         let (arm, surface) = rotating.unwrap_or_else(|| {
@@ -188,7 +207,7 @@ impl BodyHit {
             && speed < 0. && effective > inverse {
             (substep * (1. - time)).min(depth / -speed)
         } else { 0. };
-        let impulse = coupled.unwrap_or(-speed / effective);
+        let impulse = coupled.map_or(-speed / effective, |(j, _)| j);
         let separation = if coupled.is_some() {
             impulse * substep * (1. - time)
         } else if split {
@@ -197,14 +216,18 @@ impl BodyHit {
             (depth + speed * remaining) / inverse - speed * remaining / effective
         };
         let mut blocked = 0.;
-        if normal[1].abs() < 1e-6 {
+        if let Some((_, (dir, amount))) = coupled {
+            // Only trailing panels are blocked. Leading panels separate.
+            blocked = amount * dot3(normal, dir).max(0.);
+        } else if normal[1].abs() < 1e-6 {
             if let Some((ctx, cols, filter)) = limits {
                 let distance = separation / rider.mass;
                 let room = round::clearance(ctx, rider, normal, distance, cols, filter);
                 blocked = distance - physics_walk::head_clearance(ctx, rider, cols, filter, normal, room, contacts);
             }
         }
-        rider.pos = add3(rider.pos, sub3(scale3(response, separation), scale3(normal, blocked)));
+        let rider_block = if coupled.is_some() { 0. } else { blocked };
+        rider.pos = add3(rider.pos, sub3(scale3(response, separation), scale3(normal, rider_block)));
         object.pos = add3(object.pos, sub3(scale3(push, separation), scale3(normal, blocked)));
         if speed < 0. {
             object.ang_vel = sub3(object.ang_vel, scale3(spin, impulse));
@@ -227,9 +250,9 @@ impl BodyHit {
             }
         }
         if blocked > 1e-7 {
-            for v in [&mut rider.lin_vel, &mut object.lin_vel] {
-                *v = sub3(*v, scale3(normal, dot3(*v, normal).max(0.)));
-            }
+            let stop = |v| sub3(v, scale3(normal, dot3(v, normal).max(0.)));
+            object.lin_vel = stop(object.lin_vel);
+            if coupled.is_none() { rider.lin_vel = stop(rider.lin_vel); }
         }
         if rider.grounded && normal[1] < -0.9999 {
             object.grounded = true;

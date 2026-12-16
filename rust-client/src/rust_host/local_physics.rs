@@ -5568,13 +5568,16 @@ fn solve_dynamic_collisions(
                 row.simultaneous.push((deck_rank, hit));
                 compound::BodyHit::coupled_side_impulses(&row.simultaneous, order, assemblies, r, ctx, &mut impulses)
             };
+            let mut obstruction = ([0.; 3], 0.);
             if coupled {
+                obstruction = compound::BodyHit::blocked_push(&row.simultaneous, &impulses,
+                    &mut assemblies[r], limits.map(|(c,f)| (ctx,c,f)), substep_contacts, blocks.substep);
                 row.simultaneous.pop();
                 for (&(rank2, second), &impulse) in row.simultaneous.iter().zip(&impulses) {
                     let d2 = order[rank2];
                     let [rider, b] = assemblies.get_disjoint_mut([r,d2]).unwrap();
                     second.resolve(rider, b, r, substep_contacts, limits.map(|(c,f)| (ctx,c,f)),
-                        blocks.summaries.as_deref_mut(), blocks.substep, Some(impulse));
+                        blocks.summaries.as_deref_mut(), blocks.substep, Some((impulse, obstruction)));
                     dp = add3(dp, sub3(rider.pos, before));
                     dv = add3(dv, sub3(rider.lin_vel, velocity));
                     rider.pos = before;
@@ -5588,9 +5591,14 @@ fn solve_dynamic_collisions(
             }
             let [rider, object] = assemblies.get_disjoint_mut([r,d]).unwrap();
             hit.resolve(rider, object, r, substep_contacts, limits.map(|(c,f)| (ctx,c,f)),
-                blocks.summaries.as_deref_mut(), blocks.substep, coupled.then(|| *impulses.last().unwrap()));
+                blocks.summaries.as_deref_mut(), blocks.substep, coupled.then(|| (*impulses.last().unwrap(), obstruction)));
             rider.pos = add3(rider.pos, dp);
             rider.lin_vel = add3(rider.lin_vel, dv);
+            let (dir, blocked) = obstruction;
+            if blocked > 1e-7 {
+                rider.pos = sub3(rider.pos, scale3(dir, blocked));
+                rider.lin_vel = sub3(rider.lin_vel, scale3(dir, dot3(rider.lin_vel, dir).max(0.)));
+            }
             rider.step_start = saved;
             // Express the outgoing segment in whole-step coordinates so
             // summaries and rotating casts keep their original time base.
