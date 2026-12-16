@@ -568,6 +568,17 @@ impl LivePhysicsSimulator {
         humanoid_motion::Params::new(self.walk_speed, self.stepper.gravity, self.max_slope_angle)
     }
 
+    fn allows_state(&self, state: u8) -> bool {
+        self.state_enabled & (1 << state) != 0
+    }
+
+    fn step_motion(&mut self, dims: &humanoid_motion::Dimensions, params: &humanoid_motion::Params,
+        input: &humanoid_motion::Input) {
+        let climb = self.allows_state(humanoid_motion::CLIMBING);
+        self.motion.step_with_contacts(&self.surfaces, dims, params, input, self.stepper.step_seconds,
+            &mut self.scratch, climb, false, |_| ([0.; 3], 0., [0.; 2]), |_, _| {});
+    }
+
     /// The Humanoid state the controller is in.
     pub(crate) fn humanoid_state(&self) -> u8 {
         self.motion.state
@@ -719,7 +730,7 @@ impl LivePhysicsSimulator {
         self.sync_motion_from_body();
         self.motion.contacts = 0;
         for _ in 0..clock.fixed_steps {
-            self.motion.step(&self.surfaces, &dims, &params, &input, self.stepper.step_seconds, &mut self.scratch);
+            self.step_motion(&dims, &params, &input);
         }
         if self.flying {
             self.motion.grounded = false;
@@ -772,11 +783,11 @@ impl LivePhysicsSimulator {
         if !direction.iter().all(|v| v.is_finite() && v.abs() < 1.0e9) {
             return Err(LivePhysicsError::InvalidIntent);
         }
-        let dt = self.stepper.step_seconds;
         self.sync_motion_from_body();
         let mut jumped = false;
         if let Some(speed) = jump.filter(|s| s.is_finite() && *s > 0.0 && *s <= 100_000.0) {
             if self.state.grounded
+                && self.allows_state(humanoid_motion::JUMPING)
                 && !self.free_motion
                 && self.mover_velocity.is_none()
                 && self.facing.may_walk(self.active_state)
@@ -816,11 +827,11 @@ impl LivePhysicsSimulator {
         let input = self.motion_input(direction, floor.map(|(top, xz)| (top, xz, FLOOR_HALF_EXTENT)));
         let dims = self.dimensions();
         let params = self.motion_params();
-        self.motion.step(&self.surfaces, &dims, &params, &input, dt, &mut self.scratch);
+        self.step_motion(&dims, &params, &input);
         self.state.center = self.motion.position;
         self.state.velocity = self.motion.velocity;
         self.state.grounded = self.motion.grounded && !self.flying;
-        self.rotation = self.facing.turn(self.rotation, direction, dt,
+        self.rotation = self.facing.turn(self.rotation, direction, self.stepper.step_seconds,
             self.active_state.or(Some(self.motion.state)), self.free_motion);
         self.velocity_pending = false;
         Ok(jumped)
@@ -842,6 +853,9 @@ impl LivePhysicsSimulator {
         }
         if !speed.is_finite() || speed <= 0.0 || speed > 100_000.0 {
             return Err(LivePhysicsError::InvalidIntent);
+        }
+        if !self.allows_state(humanoid_motion::JUMPING) {
+            return Ok(false);
         }
         self.sync_motion_from_body();
         let dims = self.dimensions();
@@ -3237,6 +3251,9 @@ impl LocalPrediction {
                             simulator.state_enabled |= mask;
                         } else {
                             simulator.state_enabled &= !mask;
+                            if state == u64::from(humanoid_motion::JUMPING) {
+                                self.jump_hold = None;
+                            }
                         }
                     } else if simulator.state_enabled & mask != 0 {
                         simulator.apply_humanoid_state(state);
@@ -3252,6 +3269,10 @@ impl LocalPrediction {
                     }
                 }
                 Some("Jump") => {
+                    if !simulator.allows_state(humanoid_motion::JUMPING) {
+                        self.rejected_jumps += 1;
+                        continue;
+                    }
                     let empty=serde_json::json!({});
                     let settings=control.get("jump_settings").unwrap_or(&empty);
                     let accepted=match jump_speed(settings,simulator.gravity) {
@@ -4398,6 +4419,56 @@ mod tests {
         simulator.apply_pivot([0., 40., 0.], simulator.rotation, 1.).unwrap();
         assert_eq!(simulator.apply_jump(50.), Ok(false));
         assert_eq!(simulator.state.velocity[1], 0.);
+    }
+
+    #[test]
+    fn disabled_jumping_rejects_requests_and_cancels_pending_takeoff() {
+        let world = received_world(7.);
+        let mut prediction = LocalPrediction::default();
+        let toggle = |sequence, enabled| serde_json::json!({
+            "sequence":sequence,"kind":"SetStateEnabled","instance_id":"1:5",
+            "state":"Jumping","state_value":3,"enabled":enabled
+        });
+        let jump = |sequence| serde_json::json!({
+            "sequence":sequence,"kind":"Jump","instance_id":"1:5","jump_settings":{"JumpPower":50}
+        });
+        prediction.jump_hold = Some((50., 2));
+        prediction.advance(&world.view(), &test_parents(), "1:2", 42, 7, true,
+            &[toggle(1, false), jump(2)], 1.).unwrap();
+        assert_eq!(prediction.rejected_jumps, 1);
+        assert!(prediction.jump_hold.is_none());
+        let sim = prediction.simulator.as_mut().unwrap();
+        assert_eq!(sim.apply_jump(50.), Ok(false));
+        assert!(!sim.step_once([0.; 3], Some(50.), None).unwrap());
+        prediction.advance(&world.view(), &test_parents(), "1:2", 42, 7, true,
+            &[toggle(3, true), jump(4)], 1.02).unwrap();
+        assert_eq!(prediction.accepted_jumps, 1);
+    }
+
+    #[test]
+    fn disabled_climbing_blocks_trusses_in_both_prediction_modes() {
+        for server in [false, true] {
+            let mut body = snapshot();
+            body.body.center = [0., 3., 0.5];
+            body.body.half_size = [1., 3., 0.5];
+            body.body.grounded = true;
+            let mut sim = LivePhysicsSimulator::from_received(body).unwrap();
+            sim.set_humanoid_shape(2., 45.);
+            let truss = Collider::new(ShapeKind::Block, [0., 10., -2.], sim.rotation, [2., 20., 2.], true).unwrap();
+            let floor = Collider::from_aabb(snapshot().surfaces[0]).unwrap();
+            sim.set_surfaces(Arc::new(CollisionWorld::new(vec![floor, truss])));
+            let direction = [0., 0., -1.];
+            sim.advance(1., idle()).unwrap();
+            for tick in 1..=2 {
+                sim.state_enabled = if tick == 1 { !(1 << humanoid_motion::CLIMBING) } else { u32::MAX };
+                if server {
+                    sim.step_once(direction, None, None).unwrap();
+                } else {
+                    sim.advance(1. + tick as f64 * 0.02, MovementIntent { direction }).unwrap();
+                }
+                assert_eq!(sim.humanoid_state() == humanoid_motion::CLIMBING, tick == 2, "server={server}");
+            }
+        }
     }
 
     #[test]

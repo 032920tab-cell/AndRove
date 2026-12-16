@@ -276,6 +276,7 @@ impl Motion {
     }
 
     /// One fixed step of `dt` seconds.
+    #[cfg(test)]
     pub(crate) fn step(&mut self, world: &CollisionWorld, dims: &Dimensions, params: &Params, input: &Input, dt: f64, scratch: &mut Vec<u32>) {
         let _ = self.step_with_contacts(world, dims, params, input, dt, scratch, true, false, |_| ([0.; 3], 0., [0.; 2]), |_,_| {});
     }
