@@ -977,6 +977,40 @@ fn recorder_capture_and_media_pin_contracts() -> Result<()> {
 }
 
 #[test]
+fn avatar_and_outfit_emotes_keep_alternates_sparse_slots_and_unequipped_names() -> Result<()> {
+    let (lua,w)=setup()?;
+    w.borrow_mut().snapshot["client_api"]=json!({
+        "appearance":{
+            "71":{"assets":[],"emotes":{"Wave":[101,102],"Idle":[103],"Hello":[104]},
+                "equippedEmotes":[{"Name":"Hello","Slot":7},{"Name":"Wave","Slot":2}]},
+            "72":{"assets":[],"Emotes":[{"Name":"Wave","Slot":3,"AssetId":105}]},
+            "73":{"assets":[],"emotes":{"Wave":[101]},"equippedEmotes":["Missing"]},
+            "74":{"assets":[],"emotes":{"Wave":[101],"Hi":[102]},
+                "equippedEmotes":[{"Name":"Wave","Slot":1},{"Name":"Hi","Slot":1}]}
+        },
+        "outfitAvatar":{"81":{"Assets":[],"Emotes":{"Wave":[101,102],"Idle":[103],"Hello":[104]},
+            "EquippedEmotes":[{"Name":"Hello","Slot":7},{"Name":"Wave","Slot":2}]}}
+    });
+    lua.load(r#"
+        local p=game.Players
+        local function check(d)
+            local e,s=d:GetEmotes(),d:GetEquippedEmotes()
+            assert(e.Wave and #e.Wave==2 and e.Wave[2]==102 and e.Idle[1]==103)
+            assert(#s==2 and s[1].Name=="Wave" and s[1].Slot==2 and s[2].Name=="Hello" and s[2].Slot==7)
+            e.Wave[1]=0
+            assert(d:Clone():GetEmotes().Wave[1]==101)
+        end
+        check(p:GetHumanoidDescriptionFromUserIdAsync(71))
+        check(p:GetHumanoidDescriptionFromOutfitIdAsync(81))
+        local rows=p:GetCharacterAppearanceInfoAsync(71).emotes
+        assert(#rows==2 and rows[1].slot==2 and rows[1].assetId==101 and rows[2].name=="Hello")
+        local d=p:GetHumanoidDescriptionFromUserIdAsync(72)
+        assert(d:GetEmotes().Wave[1]==105 and d:GetEquippedEmotes()[1].Slot==3)
+        for _,id in {73,74} do assert(not pcall(p.GetHumanoidDescriptionFromUserIdAsync,p,id)) end
+    "#).exec()
+}
+
+#[test]
 fn outfit_description_and_details_share_validated_session_and_public_records() -> Result<()> {
     use crate::rust_host::web_lookup::{set_fetch, Fetch, Request};
     use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};

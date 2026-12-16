@@ -68,6 +68,7 @@ pub(super) fn normalize_avatar(mut row: Json, id: i64) -> std::result::Result<Js
     }
     if fields.get("scales").is_some_and(|v| !v.is_object()) { return Err("Invalid avatar scales"); }
     normalize_assets(&mut row)?;
+    crate::rust_host::emotes::normalize_avatar(&mut row)?;
     Ok(row)
 }
 
@@ -122,13 +123,20 @@ pub(super) fn appearance(lua: &Lua, ctx: &WorldRef, _: &str, args: MultiValue) -
                 "bodyColor3s",
                 "defaultPantsApplied",
                 "defaultShirtApplied",
-                "emotes",
                 "playerAvatarType",
                 "scales",
             ] {
                 if let Some(value) = json.get(key) {
                     row.raw_set(key, lua.to_value(value)?)?;
                 }
+            }
+            if let Some(emotes) = json.get("emotes") {
+                let equipped;
+                let rows = if emotes.is_object() {
+                    equipped = crate::rust_host::emotes::equipped_rows(json);
+                    &equipped
+                } else { emotes };
+                row.raw_set("emotes", lua.to_value(rows)?)?;
             }
             if let Some(colors) = json.get("bodyColor3s").and_then(Json::as_object) {
                 let palette = lua.create_table()?;

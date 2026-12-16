@@ -114,9 +114,79 @@ fn store(lua: &Lua, ctx: &WorldRef, id: &str, key: &str, data: Json) -> Result<M
     Ok(MultiValue::new())
 }
 
+// Saved descriptions hold every animation separately from their hotbar.
+// Keep that dictionary intact; only the appearance API needs one ID per slot.
+pub(super) fn normalize_avatar(row: &mut Json) -> std::result::Result<(), &'static str> {
+    fn alias(row: &mut Json, key: &str, alt: &str) -> std::result::Result<(), &'static str> {
+        let obj = row.as_object_mut().ok_or("Invalid emote record")?;
+        if let Some(value) = obj.remove(alt) {
+            if obj.get(key).is_some_and(|v| v != &value) { return Err("Conflicting emote fields"); }
+            obj.insert(key.to_owned(), value);
+        }
+        Ok(())
+    }
+    alias(row, "emotes", "Emotes")?;
+    alias(row, "equippedEmotes", "EquippedEmotes")?;
+    if let Some(rows) = row.get_mut("emotes").and_then(Json::as_array_mut) {
+        for item in rows {
+            alias(item, "name", "Name")?;
+            alias(item, "slot", "Slot")?;
+            alias(item, "assetId", "AssetId")?;
+        }
+        return Ok(());
+    }
+    let Some(names) = row.get("emotes").and_then(Json::as_object) else {
+        return if row.get("equippedEmotes").is_some() { Err("Missing emote dictionary") } else { Ok(()) };
+    };
+    for (key, ids) in names {
+        if key.is_empty() || !ids.as_array().is_some_and(|ids| !ids.is_empty()
+            && ids.iter().all(|id| id.as_i64().is_some_and(|n| (1..(1 << 53)).contains(&n)))) {
+            return Err("Invalid emote dictionary");
+        }
+    }
+    let Some(input) = row.get("equippedEmotes") else { return Ok(()) };
+    let input = input.as_array().filter(|v| v.len() <= 8).ok_or("Invalid equipped emotes")?;
+    let mut slots = std::collections::BTreeMap::new();
+    for (i, item) in input.iter().enumerate() {
+        let (name, slot) = if let Some(name) = item.as_str() {
+            (name, i as u64 + 1)
+        } else {
+            let name = item.get("Name").or_else(|| item.get("name")).and_then(Json::as_str)
+                .ok_or("Missing emote name")?;
+            let slot = item.get("Slot").or_else(|| item.get("slot")).and_then(Json::as_u64)
+                .filter(|n| (1..=8).contains(n)).ok_or("Invalid emote slot")?;
+            if item.get("name").is_some_and(|v| v != name) || item.get("slot").is_some_and(|v| v != slot) {
+                return Err("Conflicting equipped emote fields");
+            }
+            (name, slot)
+        };
+        if !names.contains_key(name) || slots.insert(slot, name).is_some() {
+            return Err("Unknown emote or duplicate slot");
+        }
+    }
+    row["equippedEmotes"] = Json::Array(slots.into_iter()
+        .map(|(slot,name)| json!({"Name":name,"Slot":slot})).collect());
+    Ok(())
+}
+
+pub(super) fn equipped_rows(row: &Json) -> Json {
+    Json::Array(row["equippedEmotes"].as_array().into_iter().flatten().map(|item| {
+        let name = item["Name"].as_str().unwrap_or_default();
+        json!({"name":name,"slot":item["Slot"],"assetId":row["emotes"][name][0]})
+    }).collect())
+}
+
 // The avatar response lists equipped assets, whereas HumanoidDescription
 // stores a name-to-assets dictionary and a separate ordered slot list.
-pub(super) fn load_avatar(ctx: &WorldRef, id: &str, rows: &[Json]) -> Result<()> {
+pub(super) fn load_avatar(ctx: &WorldRef, id: &str, row: &Json) -> Result<()> {
+    if row["emotes"].is_object() {
+        world::set_engine_property(ctx, id, EMOTES, row["emotes"].clone(), None)?;
+        if let Some(slots) = row.get("equippedEmotes") {
+            world::set_engine_property(ctx, id, EQUIPPED, slots.clone(), None)?;
+        }
+        return Ok(());
+    }
+    let Some(rows) = row["emotes"].as_array() else { return Ok(()) };
     let mut slots = std::collections::BTreeMap::new();
     for row in rows {
         let (Some(slot), Some(name), Some(asset)) = (

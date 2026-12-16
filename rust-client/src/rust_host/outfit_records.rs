@@ -35,6 +35,7 @@ pub(super) fn record(lua: &Lua, ctx: &WorldRef, id: i64) -> Result<Option<Json>>
         }
     }
     check_scales(&row)?;
+    crate::rust_host::emotes::normalize_avatar(&mut row).map_err(err)?;
     Ok(Some(row))
 }
 
@@ -86,6 +87,7 @@ pub(super) fn normalize_record(row: &mut Json, id: i64, public: bool) -> Result<
             "bodyColors",
             "bodyColor3s",
             "emotes",
+            "equippedEmotes",
         ],
     )?;
     row["id"] = id.into();
@@ -151,10 +153,8 @@ pub(super) fn normalize_record(row: &mut Json, id: i64, public: bool) -> Result<
         }
     }
     normalize_assets(row).map_err(err)?;
-    if let Some(emotes) = row.get_mut("emotes").and_then(Json::as_array_mut) {
-        for emote in emotes {
-            normalize(emote, &["name", "assetId", "slot"])?;
-        }
+    if public {
+        crate::rust_host::emotes::normalize_avatar(row).map_err(err)?;
     }
     Ok(())
 }

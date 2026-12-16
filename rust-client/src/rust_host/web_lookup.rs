@@ -1466,9 +1466,7 @@ fn humanoid_description(lua: &Lua, ctx: &WorldRef, json: &Json) -> mlua::Result<
         set(&child_id, "Scale", vector3_json(meta.and_then(|m| m.get("scale")), 1.0))?;
         set(&child_id, "Parent", serde_json::json!({"$ref": id}))?;
     }
-    if let Some(rows) = json.get("emotes").and_then(Json::as_array) {
-        super::emotes::load_avatar(ctx, &id, rows)?;
-    }
+    super::emotes::load_avatar(ctx, &id, json)?;
     Ok(description)
 }
 

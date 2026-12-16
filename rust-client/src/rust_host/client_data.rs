@@ -317,6 +317,9 @@ pub trait Provider: 'static {
     /// `appearance` takes a user ID and returns an avatar record;
     /// `outfitAvatar` takes an outfit ID and accepts a record or outfitModel wrapper.
     /// `outfitDetails` uses the same key and accepts PascalCase outfit records.
+    /// Avatar and outfit emotes may be equipped {name,assetId,slot} rows
+    /// or a name-to-IDs dictionary with separate equippedEmotes names or
+    /// {Name,Slot} entries. Only equipped names appear in appearance info.
     /// `assetOwnership`, `bundleOwnership`, and `passOwnership` take decimal
     /// user and item IDs as key/subkey. Return a session-visible {IsOwned: bool}
     /// record. Explicit false or null prevents fallback. Public item metadata
