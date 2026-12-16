@@ -519,6 +519,8 @@ pub(crate) struct CollisionWorld {
     base: (i32, i32),
     /// Nonzero for a row-major rectangle indexed directly by (x, z).
     depth: usize,
+    /// Inclusive bounds of indexed parts only. Large parts are tested separately.
+    grid_bounds: [i32; 4],
     /// Run boundaries, or just the end sentinel when every cell has one item.
     cell_starts: Vec<u32>,
     cell_items: Vec<u32>,
@@ -565,6 +567,7 @@ impl CollisionWorld {
             return world;
         }
         let area = (right - left + 1).saturating_mul(front - back + 1);
+        world.grid_bounds = [left as i32, right as i32, back as i32, front as i32];
         // A compact scene can count directly into the final offsets.
         // Never allocate the bounding rectangle of a sparse world.
         world.large.shrink_to_fit();
@@ -795,6 +798,11 @@ impl CollisionWorld {
     /// Colliders whose bounds overlap the world box `[lo, hi]`, each once.
     pub(crate) fn query(&self, lo: Vec3, hi: Vec3, out: &mut Vec<u32>) {
         out.clear();
+        // Unbounded axes are valid. Reject NaNs and inverted boxes
+        // before computing cell counts (zero rows can mask a huge span).
+        if !(lo[0] <= hi[0] && lo[1] <= hi[1] && lo[2] <= hi[2]) {
+            return;
+        }
         let overlaps = |c: &Collider| (0..3).all(|i| c.maximum[i] >= lo[i] && c.minimum[i] <= hi[i]);
         // An indexed world always has a trailing start offset, even if
         // every collider was large. Only local sets omit this sentinel.
@@ -811,12 +819,20 @@ impl CollisionWorld {
                 out.push(i);
             }
         }
-        if !lo.iter().chain(hi.iter()).all(|v| v.is_finite()) {
-            return;
-        }
-        let (x0, x1, z0, z1) = (cell_of(lo[0]), cell_of(hi[0]), cell_of(lo[2]), cell_of(hi[2]));
+        let (mut x0, mut x1, mut z0, mut z1) = (cell_of(lo[0]), cell_of(hi[0]), cell_of(lo[2]), cell_of(hi[2]));
         let cells = (x1 - x0 + 1).saturating_mul(z1 - z0 + 1);
-        if cells > 4096 || cells > self.colliders.len() as i64 {
+        let limit = 4096.min(self.colliders.len() as i64);
+        if cells > limit {
+            // A long ray leaving the scene may visit very few occupied
+            // cells. Clip only oversized queries before falling back.
+            let [left, right, back, front] = self.grid_bounds;
+            x0 = x0.max(left as i64);
+            x1 = x1.min(right as i64);
+            z0 = z0.max(back as i64);
+            z1 = z1.min(front as i64);
+            if x0 > x1 || z0 > z1 || self.cell_items.is_empty() { return; }
+        }
+        if cells > limit && (x1 - x0 + 1).saturating_mul(z1 - z0 + 1) > limit {
             // Both lists are in insertion order. Skip the already emitted
             // large parts in a single pass, preserving tie-breaking order.
             let mut large = self.large.iter().copied().peekable();
@@ -828,9 +844,7 @@ impl CollisionWorld {
             return;
         }
         let first_cell = out.len();
-        // Cells beyond i32 hold nothing (such colliders are in `large`).
-        let clamp = |v: i64| v.clamp(i32::MIN as i64, i32::MAX as i64) as i32;
-        let (z0c, z1c) = (clamp(z0), clamp(z1));
+        let (z0c, z1c) = (z0 as i32, z1 as i32);
         // Keep the two column loops specialized. Only emit a part in
         // the first cell shared by its bounds and the query rectangle.
         if self.depth != 0 {
@@ -1205,6 +1219,21 @@ mod tests {
                 .collect();
             assert_eq!(got, expected, "query {q}");
         }
+    }
+
+    #[test]
+    fn queries_beyond_grid_edges_include_large_parts_and_unbounded_axes() {
+        let part = |x, size| Collider::new(ShapeKind::Block, [x, 0., 0.], I, [size, 2., size], false).unwrap();
+        let world = CollisionWorld::new(vec![part(-32., 4.), part(0., 4000.), part(32., 4.)]);
+        let mut hits = Vec::new();
+        world.query([100., -1., 0.], [1e12, 1., 0.], &mut hits);
+        assert_eq!(hits, [1]);
+        world.query([32., f64::NEG_INFINITY, 0.], [f64::INFINITY, f64::INFINITY, 0.], &mut hits);
+        assert_eq!(hits, [1, 2]);
+        world.query([f64::NEG_INFINITY; 3], [f64::INFINITY; 3], &mut hits);
+        assert_eq!(hits, [1, 0, 2]);
+        world.query([-1e12, 0., 1.], [1e12, 0., -1.], &mut hits);
+        assert!(hits.is_empty());
     }
 
     #[test]
