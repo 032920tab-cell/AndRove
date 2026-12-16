@@ -3048,6 +3048,52 @@ mod scene_cache_tests {
     }
 
     #[test]
+    fn owned_stack_transmits_wind_pressure_to_conveyor_without_sinking() {
+        let parents = HashMap::from([("Part".into(),"BasePart".into())]);
+        for (gravity,wind_y) in [(0.,-10.),(120.,-10.),(120.,10.)] {
+            for exposed in ["1:1","1:2","1:3"] {
+                let store = created(json!([
+                    {"id":"ws","class_name":"Workspace","properties":{"Gravity":gravity,
+                        "FluidForces":1,"AirDensity":0.5,"GlobalWind":{"$vector3":[0,wind_y,0]}}},
+                    {"id":"floor","class_name":"Part","parent":"ws","received_creation_complete":true,
+                        "properties":{"Anchored":true,"Size":{"$vector3":[40,2,40]},
+                            "CustomPhysicalProperties":{"$physical_properties":[1,0.25,0,1,1]},
+                            "AssemblyLinearVelocity":{"$vector3":[20,0,0]},
+                            "CFrame":{"position":[0,-1,0],"rotation_id":2}}},
+                    {"id":"1:1","class_name":"Part","parent":"ws","received_creation_complete":true,
+                        "properties":{"Mass":1.,"Size":{"$vector3":[2,2,2]},"NetworkOwnerV3":9,
+                            "EnableFluidForces":exposed=="1:1","CustomPhysicalProperties":{"$physical_properties":[1,0,0,1,1]}}},
+                    {"id":"1:2","class_name":"Part","parent":"ws","received_creation_complete":true,
+                        "properties":{"Mass":1.,"Size":{"$vector3":[2,2,2]},"NetworkOwnerV3":9,
+                            "EnableFluidForces":exposed=="1:2","CustomPhysicalProperties":{"$physical_properties":[1,0,0,1,1]}}},
+                    {"id":"1:3","class_name":"Part","parent":"ws","received_creation_complete":true,
+                        "properties":{"Mass":1.,"Size":{"$vector3":[2,2,2]},"NetworkOwnerV3":9,
+                            "EnableFluidForces":exposed=="1:3","CustomPhysicalProperties":{"$physical_properties":[1,0,0,0,1]}}}
+                ]));
+                let view = store.view();
+                let mut owner = OwnedPartPoses::default();
+                let stack = [("1:1",5.),("1:2",3.),("1:3",1.)];
+                for (id,y) in stack {
+                    owner.observe(&[json!({"kind":"OwnedPartCFrame","instance_id":id,"received_sequence":4,
+                        "created_sequence":view.read_only_node(id).unwrap().created_sequence(),"received_owner":9,
+                        "cframe":{"$cframe":{"position":[0,y,0],"rotation":[1,0,0,0,1,0,0,0,1]}}})]);
+                }
+                owner.advance(&view,&parents,9,true,0.);
+                let step = owner.advance(&view,&parents,9,true,1./240.);
+                assert_eq!(step.parts.len(),3,"{:?}",owner.simulation.skipped);
+                let y = stack.iter().find(|p|p.0==exposed).unwrap().1;
+                let wind = -10.*wind_y*(-20f64.ln()*y/100000.).exp();
+                let speed = 0.25*(3.*gravity+wind)/240.;
+                assert!((step.parts[2].linear[0]-speed).abs()<1e-7,
+                    "{gravity} {exposed} expected {speed}: {:?}",step.parts);
+                for (part,(_,y)) in step.parts.iter().zip(stack) {
+                    assert!((part.position[1]-y).abs()<1e-8 && part.linear[1].abs()<1e-8,"{part:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn owned_moving_pairs_stack_transmits_support_but_falls_freely() {
         for grounded in [true,false] { check_stack(grounded,0.,0.,Default::default(),[0.;3],|_,_| {}); }
     }

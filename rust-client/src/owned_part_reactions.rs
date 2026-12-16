@@ -225,7 +225,8 @@ fn resting_support(members:&[Member], pairs:&[(usize,usize,(f64,f64))],
     for (i,m) in members.iter().enumerate() {
         let start = &m.solved.frame;
         let end = &predicted[i].1;
-        supported[i] = start.linear[1].abs()<1e-9 && end.linear[1].abs()<1e-9
+        supported[i] = (m.gravity>0. || !m.solved.loads.floor_patches.is_empty())
+            && start.linear[1].abs()<1e-9 && end.linear[1].abs()<1e-9
             && (end.position[1]-start.position[1]).abs()<1e-10;
     }
     if !supported.contains(&true) { return; }
@@ -236,7 +237,8 @@ fn resting_support(members:&[Member], pairs:&[(usize,usize,(f64,f64))],
             let (top,base) = if supported[i] {(j,i)} else {(i,j)};
             let (a,b) = (&members[top],&members[base]);
             let start = &a.solved.frame;
-            if a.gravity<=0. || start.linear[1].abs()>1e-9 || predicted[top].1.linear[1]>=0.
+            // A weightless middle box still transmits a load from above.
+            if start.linear[1].abs()>1e-9 || predicted[top].1.linear[1]>0.
                 || start.position[1]<=b.solved.frame.position[1]
                 || [start,&b.solved.frame].iter().any(|p| p.angular[0].hypot(p.angular[2])>1e-9) { continue; }
             let Some((n,_)) = crate::rust_host::frame_phases::local_physics::owned_overlap(&pose(a),&pose(b))
@@ -262,7 +264,7 @@ fn stack_drag(members:&[Member], pairs:&[(usize,usize,(f64,f64))], predicted:&[(
         if !supported[i] || !supported[j] { continue; }
         let (i,j) = if members[i].solved.frame.position[1]>members[j].solved.frame.position[1] {(i,j)} else {(j,i)};
         let (a,b) = (pose(&members[i]),pose(&members[j]));
-        if a.shape!=1 || b.shape!=1 || predicted[i].1.linear[1]>=-1e-9 { continue; }
+        if a.shape!=1 || b.shape!=1 || predicted[i].1.linear[1]>0. { continue; }
         let Some((n,_)) = crate::rust_host::frame_phases::local_physics::owned_overlap(&a,&b)
             else { continue };
         if n[1]>1.-1e-9 { rows.push((i,j,mu,[0.;3])); }
@@ -446,19 +448,21 @@ fn solve(
     // enforcing relative velocities. Remove them from per-body flights
     // so collision prediction and partial replays cannot spend them again.
     // Leave contact-only bodies on the continuous acceleration sweep.
+    let coupled = |index:usize| degree[index][0]!=0 || degree[index][1]!=0 ||
+        drives.iter().any(|&(_,_,j,reacts)| !reacts && j==index);
     let mut scripted = Vec::new();
     for (index,m) in members.iter_mut().enumerate() {
         let loads = &mut m.solved.loads;
         if loads.acceleration==[0.;3] && loads.local_linear==[0.;3] &&
             loads.local_angular==[0.;3] && loads.world_moments.is_empty() { continue; }
-        if degree[index][0]==0 && degree[index][1]==0 &&
-            !drives.iter().any(|&(_,_,j,reacts)| !reacts && j==index) { continue; }
+        if !coupled(index) { continue; }
         scripted.push((index,std::mem::take(&mut loads.acceleration),
             std::mem::take(&mut loads.local_linear),std::mem::take(&mut loads.local_angular),
             std::mem::take(&mut loads.world_moments)));
     }
     let air: Vec<_> = members.iter_mut().enumerate().filter_map(|(index,m)|
-        m.solved.loads.air.take().map(|(field,start)|(index,field,start))).collect();
+        m.solved.loads.air.take().map(|(field,start)|(index,field,start,m.gravity,coupled(index)))).collect();
+    let mut stacked = if air.is_empty() { Vec::new() } else { vec![false;members.len()] };
     let duration = dt;
     while dt > 1e-12 {
         let h = dt.min(1. / 240.);
@@ -471,10 +475,38 @@ fn solve(
                 frame.angular[i] += h * (0..3).map(|j|frame.rotation[3*i+j]*angular[j]).sum::<f64>();
             }
         }
-        for &(index,field,start) in &air {
+        // Broad-phase peers may be far apart. Keep the usual free-flight
+        // wind impulse unless two resting boxes actually share a face.
+        if !air.is_empty() {
+            stacked.fill(false);
+            for &(i,j,_) in &pairs {
+                let (a,b) = (&members[i],&members[j]);
+                if a.solved.frame.linear[1].abs()>1e-9 || b.solved.frame.linear[1].abs()>1e-9 { continue; }
+                let (a,b) = (pose(a),pose(b));
+                if a.shape==1 && b.shape==1 &&
+                    crate::rust_host::frame_phases::local_physics::owned_overlap(&a,&b)
+                        .is_some_and(|(n,_)| n[1].abs()>1.-1e-9) {
+                    stacked[i] = true;
+                    stacked[j] = true;
+                }
+            }
+        }
+        for &(index,field,start,gravity,coupled) in &air {
             let m = &mut members[index];
+            m.gravity = gravity;
             let shape = m.solved.loads.primitive.unwrap_or(1) as u8;
+            let vertical = m.solved.frame.linear[1];
             field.apply_owned(&mut m.solved.frame,m.size,shape,m.mass,m.inverse,h,start+(duration-dt));
+            // A resting face carries net normal pressure, not an impact on
+            // every substep. Let the stack solver balance it with gravity.
+            // Leave lift-off, moving bodies and coupled motors impulsive.
+            if stacked[index] && !coupled {
+                let load = gravity-(m.solved.frame.linear[1]-vertical)/h;
+                if load>=0. {
+                    m.gravity = load;
+                    m.solved.frame.linear[1] = vertical;
+                }
+            }
         }
         old.fill([0.; 3]);
         for _ in 0..96 {
