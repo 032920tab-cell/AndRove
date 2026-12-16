@@ -872,13 +872,11 @@ fn sweep_body_sides(
                 }
                 continue;
             }
-            for &y in &ys[..count] {
-                let center = [start[0], y, start[2]];
-                if let Some((t, n)) = shape.sphere_impact(center, dir, radius, limit) {
-                    if n[1].abs() < 0.3 && dir[0] * n[0] + dir[2] * n[2] < -1e-9 {
-                        limit = t;
-                        best = Some((id, center, n));
-                    }
+            let bottom = [start[0], ys[0], start[2]];
+            if let Some((t, n, y)) = shape.capsule_impact(bottom, ys[count - 1] - ys[0], dir, radius, limit) {
+                if n[1].abs() < 0.3 && dir[0] * n[0] + dir[2] * n[2] < -1e-9 {
+                    limit = t;
+                    best = Some((id, [start[0], y, start[2]], n));
                 }
             }
         }
@@ -1065,6 +1063,27 @@ mod tests {
             states.extend(m.take_transitions());
         }
         states
+    }
+
+    #[test]
+    fn fast_capsule_hits_round_and_tilted_obstacles_between_samples() {
+        let c = std::f64::consts::FRAC_1_SQRT_2;
+        let tilt = [1., 0., 0., 0., c, -c, 0., c, c];
+        let cross = [0., 0., -1., 0., 1., 0., 1., 0., 0.];
+        for (kind, rot, size) in [
+            (ShapeKind::Ball, I, [0.1; 3]),
+            (ShapeKind::Cylinder, cross, [6., 0.1, 0.1]),
+            (ShapeKind::Block, tilt, [0.1, 0.05, 0.05]),
+        ] {
+            let part = Collider::new(kind, [2.05, 3.125, 0.], rot, size, false).unwrap();
+            let world = floor_world(vec![part]);
+            let mut cmd = input([0.; 3]);
+            cmd.mover_velocity = Some([1200., 0., 0.]);
+            let mut m = Motion::new([0., 3., 0.], [0.; 3], true);
+            m.step(&world, &r15(), &params(), &cmd, DT, &mut vec![]);
+            assert!((m.position[0] - 1.25).abs() < 1e-5, "{kind:?}: {m:?}");
+            assert!(m.velocity[0].abs() < 1e-5);
+        }
     }
 
     #[test]

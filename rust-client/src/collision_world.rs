@@ -126,6 +126,47 @@ impl Collider {
         None
     }
 
+    /// Cast a vertical capsule against a convex primitive. Return travel,
+    /// outward normal and the initial height of the contacting axis point.
+    pub(crate) fn capsule_impact(&self, bottom: Vec3, height: f64, dir: Vec3, radius: f64, limit: f64)
+        -> Option<(f64, Vec3, f64)>
+    {
+        let mut t = 0.;
+        for _ in 0..20 {
+            let mut p: Vec3 = std::array::from_fn(|i| bottom[i] + t * dir[i]);
+            let base = p[1];
+            let (mut lo, mut hi) = (base, base + height);
+            // Distance to a convex solid is convex along the capsule axis.
+            // The vertical normal gives its derivative. A ball's closest
+            // axis point is known directly; a flat face often takes one probe.
+            p[1] = self.center[1].clamp(lo, hi);
+            let probe = radius + (limit - t) + height + 1e-6;
+            let mut contact = self.sphere_contact(p, probe)?;
+            for iteration in 0..32 {
+                let ny = contact.0[1];
+                if ny.abs() < 1e-10 || self.kind == ShapeKind::Ball { break; }
+                if ny > 0. { hi = p[1]; } else { lo = p[1]; }
+                if hi - lo < 1e-9 { break; }
+                p[1] = if iteration == 0 {
+                    if ny > 0. { lo } else { hi }
+                } else {
+                    0.5 * (lo + hi)
+                };
+                contact = self.sphere_contact(p, probe)?;
+            }
+            let (normal, depth) = contact;
+            let approach = -dot(dir, normal);
+            if approach <= EPS { return None; }
+            let gap = probe - depth - radius;
+            if gap <= 1e-7 {
+                return (t > 0. || gap >= -1e-6).then_some((t, normal, p[1] - t * dir[1]));
+            }
+            t += gap / approach;
+            if t > limit { break; }
+        }
+        None
+    }
+
     pub(crate) fn new(kind: ShapeKind, center: Vec3, rotation: [f64; 9], size: Vec3, climbable: bool) -> Option<Self> {
         if !center.iter().chain(rotation.iter()).chain(size.iter()).all(|v| v.is_finite())
             || size.iter().any(|v| *v <= 0.0)
@@ -794,6 +835,19 @@ mod tests {
         assert!(hit.normal[1] > 0.0 && hit.normal[2] < 0.0);
         let hit = wedge.raycast([0.0, 500.4, 50.0], [0.0, 0.0, -1.0], 100.0, &mut s).unwrap();
         assert!((hit.position[2] - 3.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn capsule_finds_off_center_edge_of_a_tilted_box_during_vertical_motion() {
+        let c = std::f64::consts::FRAC_1_SQRT_2;
+        let rotation = [c, -c, 0., c, c, 0., 0., 0., 1.];
+        let part = Collider::new(ShapeKind::Block, [3., 2., 0.], rotation, [0.2, 1., 2.], false).unwrap();
+        // The leftmost edge is the local (-0.1, 0.5) corner.
+        let (t, normal, y) = part.capsule_impact([0., 0., 0.], 2., [0.8, 0.6, 0.], 0.75, 5.).unwrap();
+        assert!((0.8 * t + 0.75 - (3. - 0.6 * c)).abs() < 1e-6);
+        assert!((y + 0.6 * t - (2. + 0.4 * c)).abs() < 1e-6);
+        assert!((normal[0] + 1.).abs() < 1e-6);
+        assert!(part.capsule_impact([0., 0., 1.76], 2., [0.8, 0.6, 0.], 0.75, 5.).is_none());
     }
 
     #[test]
