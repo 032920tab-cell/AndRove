@@ -786,13 +786,16 @@ impl LivePhysicsSimulator {
             }
         }
         let floor = floor.filter(|(top, xz)| top.is_finite() && xz.iter().all(|v| v.is_finite()));
-        if let Some((top, _)) = floor {
+        if let Some((top, center)) = floor {
             // A pose taken from the server can sit a hair under its floor's top.
             let foot = self.motion.position[1] - self.state.half_size[1];
             if !self.motion.grounded
                 && !jumped
                 && (-4.0..=0.0).contains(&self.motion.velocity[1])
                 && (top - FLOOR_SNAP..top).contains(&foot)
+                && humanoid_motion::inside_floor_hint(
+                    self.motion.position[0], self.motion.position[2], center, FLOOR_HALF_EXTENT,
+                )
             {
                 self.motion.position[1] = top + self.state.half_size[1];
                 self.motion.velocity[1] = 0.0;
@@ -4613,6 +4616,52 @@ mod tests {
 
     fn server_pose(step: u32, center: [f64; 3], vy: f64) -> prediction_rewind::ServerPose {
         prediction_rewind::ServerPose { step: Some(step), center, velocity: [0.0, vy, 0.0], rotation: None }
+    }
+
+    #[test]
+    fn floor_snap_only_corrects_poses_inside_the_reported_footprint() {
+        for (x,z,inside) in [(256.,-256.,true),(256.01,0.,false),(0.,-256.01,false)] {
+            let mut body = snapshot();
+            body.surfaces.clear();
+            body.body.center = [x, 0.4, z];
+            body.body.velocity[1] = -2.;
+            let mut sim = LivePhysicsSimulator::from_received(body).unwrap();
+            sim.step_once([0.;3], None, Some((0., [0.;2]))).unwrap();
+            if inside {
+                assert!(sim.state.grounded && sim.state.center[1] == 0.5);
+            } else {
+                assert!(sim.state.center[1] < 0.4 && sim.state.velocity[1] < -2., "{:?}", sim.state);
+            }
+        }
+    }
+
+    #[test]
+    fn hinted_floor_does_not_pull_a_falling_body_back_up_from_below() {
+        for (height, vy) in [(0.15, -1.), (0.4, -12.)] {
+            let mut body = snapshot();
+            body.surfaces.clear();
+            body.body.center = [0., height, 0.];
+            body.body.velocity[1] = vy;
+            let mut sim = LivePhysicsSimulator::from_received(body).unwrap();
+            sim.step_once([0.; 3], None, Some((0., [0.; 2]))).unwrap();
+            assert!(!sim.state.grounded && sim.state.center[1] < height, "{:?}", sim.state);
+        }
+    }
+
+    #[test]
+    fn server_ahead_grounded_reset_moves_the_predicted_floor_to_the_new_pose() {
+        let mut body = snapshot();
+        body.surfaces.clear();
+        body.body.center = [0., 0.5, 0.];
+        body.body.grounded = true;
+        let mut sim = LivePhysicsSimulator::from_received(body).unwrap();
+        let mut rewind = prediction_rewind::Rewind::default();
+        rewind.advance(&mut sim, 100, Some(server_pose(99, [0.,0.5,0.],0.)), 0.).unwrap();
+        rewind.advance(&mut sim, 110, Some(server_pose(110, [0.,10.5,0.],0.)), 0.).unwrap();
+        rewind.advance(&mut sim, 120, Some(server_pose(120, [0.,10.5,0.],0.)), 0.).unwrap();
+        assert!(sim.state.grounded);
+        rewind.advance(&mut sim, 128, None, 0.).unwrap();
+        assert!(sim.state.grounded && sim.state.center[1] == 10.5, "{:?}",sim.state);
     }
 
     #[test]

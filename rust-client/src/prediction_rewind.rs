@@ -349,8 +349,11 @@ impl Rewind {
     /// A pose resting on the server's floor: a settling body bounces by a
     /// few studs/s (seen live after landings), which is not a fall.
     fn on_floor(&self, pose: &ServerPose, half_height: f64) -> bool {
-        self.floor.is_some_and(|(top, _)| {
+        self.floor.is_some_and(|(top, center)| {
             (pose.center[1] - half_height - top).abs() < FLOOR_SNAP && pose.velocity[1].abs() < SETTLE_SPEED
+                && crate::humanoid_motion::inside_floor_hint(
+                    pose.center[0], pose.center[2], center, super::FLOOR_HALF_EXTENT,
+                )
         })
     }
 
@@ -432,6 +435,10 @@ impl Rewind {
                 // The server is ahead of the prediction (a lead shorter than
                 // the round trip): take its state as the present.
                 let grounded = self.server_grounded(server_step, &pose);
+                if grounded {
+                    let foot = pose.center[1] - simulator.state.half_size[1];
+                    self.floor = Some((foot, [pose.center[0], pose.center[2]]));
+                }
                 self.last_server = Some((server_step, pose.center, pose.velocity[1]));
                 let rotation = simulator.rotation;
                 self.adopt(simulator, &pose, grounded, rotation);

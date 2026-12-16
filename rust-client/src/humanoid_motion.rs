@@ -99,6 +99,10 @@ pub(crate) struct Input {
     pub floor_hint: Option<(f64, [f64; 2], f64)>,
 }
 
+pub(crate) fn inside_floor_hint(x: f64, z: f64, center: [f64; 2], half: f64) -> bool {
+    (x - center[0]).abs() <= half && (z - center[1]).abs() <= half
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Floor {
     pub height: f64,
@@ -285,8 +289,11 @@ impl Motion {
         let support_at = |pos: Vec3, reach: f64, scratch: &mut Vec<u32>| {
             let floor = probe_floor(world, pos, dims, params, reach, scratch);
             if let Some((top, xz, half)) = input.floor_hint {
-                let inside = (pos[0] - xz[0]).abs() <= half && (pos[2] - xz[1]).abs() <= half;
-                let reachable = top <= pos[1] && pos[1] - dims.root_half[1] - top <= reach;
+                let inside = inside_floor_hint(pos[0], pos[2], xz, half);
+                // This is a one-sided prediction surface, not solid geometry.
+                // A small server pose correction is handled before integration.
+                let bottom = pos[1] - dims.root_half[1];
+                let reachable = top <= bottom - dims.leg + LAND_TOLERANCE && bottom - top <= reach;
                 if top.is_finite() && inside && reachable && floor.is_none_or(|f| top > f.height) {
                     return Some(Floor { height: top, normal: [0., 1., 0.], collider: u32::MAX, probe: 0 });
                 }
@@ -374,7 +381,7 @@ impl Motion {
                     let hint = Floor { height, normal: [0.,1.,0.], collider: u32::MAX, probe: 0 };
                     if height <= feet && height >= feet - fall - LAND_TOLERANCE && floor.is_none_or(|f| height > f.height) {
                         let t = hint.touchdown_time(y, dims, v[1], end_vy, dt) / dt;
-                        if (x + dx*t - center[0]).abs() <= half && (z + dz*t - center[1]).abs() <= half {
+                        if inside_floor_hint(x + dx*t, z + dz*t, center, half) {
                             floor = Some(hint);
                         }
                     }
