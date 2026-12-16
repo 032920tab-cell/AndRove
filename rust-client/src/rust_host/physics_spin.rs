@@ -989,6 +989,18 @@ impl OwnedTwist {
         area: f64, budget: f64, drag: f64, moment: f64) {
         if drag >= budget*(1.-1e-12) { return; }
         let cap = round::twist_limit(area,budget,drag)/moment;
+        self.accumulate(loads,index,n,cap);
+    }
+
+    fn line(&mut self, loads:&crate::owned_part_dynamics::Loads, index:usize, n:[f64;3],
+        length:f64, budget:f64, drag:f64, moment:f64) {
+        if drag >= budget*(1.-1e-12) { return; }
+        // Mean absolute distance from the midpoint under uniform line pressure.
+        let cap = length*0.25*((budget-drag)*(budget+drag)).sqrt()/moment;
+        self.accumulate(loads,index,n,cap);
+    }
+
+    fn accumulate(&mut self, loads:&crate::owned_part_dynamics::Loads, index:usize, n:[f64;3], cap:f64) {
         let speed = loads.belts.iter().find(|b| b.index==index).map_or(0.,|b| dot3(b.angular,n));
         self.cap += cap;
         self.weighted_speed += cap*speed;
@@ -1076,17 +1088,22 @@ pub(crate) fn owned_box_flight(
         acceleration = add3(acceleration,scale3(n,load));
         let free_spin = add3(frame.angular,scale3(add3(kick,traction),dt));
         let free = add3(frame.linear,scale3(acceleration,dt));
+        let foot = sub3(part.position,scale3(n,size[1].min(size[2])*0.5));
+        let shared = rolling && (total==face.length ||
+            shared_footprint(loads,foot,n,plane().map(|p|p.0),false));
+        let mut twist = OwnedTwist::default();
         for &(index,face) in plane() {
             resting.push(index);
             if load<=0. { continue; }
             let share = if rolling { face.length/total } else { 1./total };
-            let offset = if rolling && share<1. { dot3(sub3(face.point,part.position),axle) } else { 0. };
+            let offset = if rolling && !shared { dot3(sub3(face.point,part.position),axle) } else { 0. };
             let radius = if rolling { size[1].min(size[2])*0.5 }
                 else { size.into_iter().fold(f64::INFINITY,f64::min)*0.5 };
             let arm = add3(scale3(n,-radius),scale3(axle,offset));
             // Along the cylinder axle the pressure center can shift to
             // balance pitch. Only transverse slip drives axial rotation.
-            let slip = sub3(add3(free,cross3(free_spin,arm)),loads.belt(index,face.point,n));
+            let point = if shared {foot} else {face.point};
+            let slip = sub3(add3(free,cross3(free_spin,arm)),loads.belt(index,point,n));
             let tangent = sub3(slip,scale3(n,dot3(slip,n)));
             let mu = loads.contacts.get(index).map_or(0.,|p| p.0);
             let limit = mu*load;
@@ -1095,12 +1112,14 @@ pub(crate) fn owned_box_flight(
             let request = add3(axial,scale3(sub3(tangent,axial),1./response));
             let drag = scale3(request,-share*(limit/len3(request).max(1e-12)).min(1./dt));
             acceleration = add3(acceleration,drag);
+            if shared { twist.line(loads,index,n,total,share*limit,len3(drag),moments[1]); }
             let torque = cross3(arm,drag);
             let turn = if rolling {
                 add3(scale3(axle,dot3(torque,axle)/moments[0]),scale3(n,dot3(torque,n)/moments[1]))
             } else { scale3(torque,1./moments[0]) };
             traction = add3(traction,turn);
         }
+        if shared { traction = add3(traction,scale3(n,twist.correction(dot3(free_spin,n),dt))); }
     }
     for &(index,face,foot,inertia,centered) in &patches {
         if resting.contains(&index) { continue; }
@@ -1243,7 +1262,7 @@ pub(crate) fn owned_box_flight(
                     let mut dv = [0.;3];
                     let mut dw = [0.;3];
                     let mut twist = OwnedTwist::default();
-                    let shared = cap && shared_footprint(loads,foot,n,hits.iter().map(|p|p.0),true);
+                    let shared = (cap || side) && shared_footprint(loads,foot,n,hits.iter().map(|p|p.0),true);
                     for &(i,p,weight) in &hits {
                         let share = weight/total;
                         let (mu,e) = loads.contacts.get(i).copied().unwrap_or_default();
@@ -1265,6 +1284,7 @@ pub(crate) fn owned_box_flight(
                             twist.add(loads,i,n,if shared {total} else {p.area},mu*normal*share,len3(drag),moments[0]);
                             dw = add3(dw,scale3(n,dot3(torque,n)/moments[0]));
                         } else if side {
+                            if shared { twist.line(loads,i,n,total,mu*normal*share,len3(drag),moments[1]); }
                             dw = add3(dw,add3(scale3(axle,dot3(torque,axle)/moments[0]),
                                 scale3(n,dot3(torque,n)/moments[1])));
                         } else { dw = add3(dw,scale3(torque,1./moments[0])); }
@@ -1315,14 +1335,15 @@ pub(crate) fn owned_box_flight(
                 };
                 if supported {
                     frame.linear = add3(frame.linear,add3(scale3(n,normal),drag));
+                    let mut twist = OwnedTwist::default();
                     if cap {
-                        let mut twist = OwnedTwist::default();
                         twist.add(loads,index,n,face.area,mu*normal,len3(drag),moments[0]);
-                        frame.angular = add3(spin,scale3(n,twist.correction(dot3(spin,n),1.)));
                     } else {
+                        twist.line(loads,index,n,face.length,mu*normal,len3(drag),moments[1]);
                         let torque = cross3(scale3(n,-radius),drag);
                         frame.angular = add3(spin,scale3(axle,dot3(torque,axle)/moments[0]));
                     }
+                    frame.angular = add3(frame.angular,scale3(n,twist.correction(dot3(spin,n),1.)));
                     return Ok(elapsed);
                 }
             }

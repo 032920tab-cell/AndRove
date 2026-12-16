@@ -1285,6 +1285,38 @@ mod tests {
     }
 
     #[test]
+    fn rolling_cylinder_matches_single_and_tiled_conveyors_and_turntables() {
+        let rotation = rove_client_core::physics::IDENTITY_ROTATION;
+        for falling in [false,true] {
+            for (speed,yaw) in [(0.3,0.),(0.,0.05),(0.,10.),(0.3,-0.05)] {
+                for tiles in [&[0.][..],&[-10.,10.],&[10.,-10.]] {
+                    let mut floors = Vec::new();
+                    let mut loads = Loads {primitive:Some(2),..Default::default()};
+                    for &x in tiles {
+                        let center = [x,-1.,0.];
+                        loads.belts.push(Belt {index:floors.len(),center,
+                            linear:[0.,0.,speed+yaw*(0.5-x)],angular:[0.,yaw,0.]});
+                        loads.contacts.push((0.5,0.5));
+                        floors.push(OrientedSurface {node_id:format!("tile{x}"),
+                            bounds:OrientedBox::new(center,[10.,1.,10.],rotation).unwrap()});
+                    }
+                    let mut p = PartFrame {id:1,position:[0.5,if falling {1.05} else {1.},0.],
+                        rotation,linear:[0.,if falling {-24.} else {0.},0.],angular:[0.;3]};
+                    let accel = if falling {0.} else {-120.};
+                    crate::rust_host::frame_phases::local_physics::owned_box_flight(
+                        &mut p,[4.,2.,2.],[0.,accel,0.],[0.;3],None,1./240.,&floors,&loads).unwrap();
+                    let drag = speed/3.;
+                    let budget:f64 = if falling {18.} else {0.25};
+                    let cap = (budget*budget-drag*drag).sqrt()/(19./12.);
+                    assert!((p.linear[2]-drag).abs()<1e-6 && (p.angular[0]+2.*drag).abs()<1e-6,
+                        "{tiles:?} {falling} {p:?}");
+                    assert!((p.angular[1]-yaw.clamp(-cap,cap)).abs()<1e-6,"{tiles:?} {falling} {p:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn tiled_turntable_matches_continuous_surface_for_offset_centers() {
         let rotation = rove_client_core::physics::IDENTITY_ROTATION;
         for (shape,x,z) in [(1,0.,0.),(2,0.,0.),(3,0.,1.),(4,0.75,-0.75)] {
