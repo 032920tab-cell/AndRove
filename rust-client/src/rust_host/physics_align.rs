@@ -20,6 +20,9 @@ pub(crate) enum JointStops {
     Socket { axes:[f64;9], other_axes:[f64;9], reversed:bool, socket:Socket },
 }
 
+#[derive(Debug,Clone,Copy)]
+pub(crate) enum ForceFrame { Body, Reference, World }
+
 #[derive(Debug)]
 pub(crate) struct OwnedPosition {
     pub stops: Option<Box<JointStops>>,
@@ -32,7 +35,7 @@ pub(crate) struct OwnedPosition {
     pub gain: f64,
     pub speed: f64,
     pub force: f64,
-    pub axes: Option<([f64;3], [f64;9], bool)>,
+    pub axes: Option<([f64;3], [f64;9], ForceFrame)>,
 }
 
 impl OwnedPosition {
@@ -245,14 +248,14 @@ impl OwnedPosition {
     pub(crate) fn project(&self, pose: &crate::owned_part_poses::PartFrame,
         mass: f64, inverse: [f64;3], h: f64, elapsed: f64, old: [f64;3], relax: f64)
         -> Result<([f64;3],[f64;3],[f64;3]), &'static str> {
-        let (next,spin,_) = self.solve_point(pose,mass,inverse,h,elapsed,old,relax,None,false)?;
+        let (next,spin,_) = self.solve_point(pose,mass,inverse,h,elapsed,old,relax,None)?;
         let linear = if self.torque_only() {[0.;3]} else {scale3(sub3(next,old),1./mass)};
         Ok((next,linear,spin))
     }
 
     pub(crate) fn solve_point(&self, pose: &crate::owned_part_poses::PartFrame,
         mass: f64, inverse: [f64;3], h: f64, elapsed: f64, old: [f64;3], relax: f64,
-        other: Option<(&crate::owned_part_poses::PartFrame,f64,[f64;3])>, reference_axes: bool)
+        other: Option<(&crate::owned_part_poses::PartFrame,f64,[f64;3])>)
         -> Result<([f64;3],[f64;3],[f64;3]), &'static str> {
         if matches!(self.distance,Some(DistanceDrive::Plane {..})) ||
             matches!(self.stops.as_deref(),Some(JointStops::Rail {..})) {
@@ -363,10 +366,18 @@ impl OwnedPosition {
                 }
             };
             add3(old,scale3(sub3(scale3(axis,impulse),old),relax))
-        } else if let Some((limits,axes,local)) = self.axes {
-            let basis = if local { mul_mat(rot,&axes) } else if reference_axes {
-                mul_mat(&other.ok_or("alignment_reference_missing")?.0.rotation,&axes)
-            } else { axes };
+        } else if let Some((limits,axes,frame)) = self.axes {
+            let basis = match frame {
+                ForceFrame::Body => mul_mat(rot,&axes),
+                ForceFrame::World => axes,
+                ForceFrame::Reference => if let Some((b,_,_)) = other {
+                    mul_mat(&b.rotation,&axes)
+                } else if let Some((_,spin)) = self.pivot {
+                    // Uncoupled axes are already in world space at receipt time.
+                    let rate = len3(spin);
+                    mul_mat(&axis_angle_matrix(scale3(spin,rate.recip()),rate*elapsed),&axes)
+                } else { axes },
+            };
             let inv = transpose_mat(&basis);
             let matrix = unit.map(|axis| mul_mat_vec(&inv,response(mul_mat_vec(&basis,axis))));
             let rhs = mul_mat_vec(&inv,add3(response(old),scale3(delta,relax)));

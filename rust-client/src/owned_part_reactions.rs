@@ -484,7 +484,6 @@ fn solve(
                         *previous,
                         relax,
                         Some((q, mass_b, inv_b)),
-                        row.reference_axes,
                     )?;
                     for k in 0..3 {
                         changes[i][1][k] += wa[k];

@@ -827,7 +827,6 @@ pub(crate) struct Reaction {
 // alignment and velocity data only on the constraint edges that use it.
 pub(crate) struct ReactionDrive {
     pub alignment: Option<Alignment>,
-    pub reference_axes: bool,
     pub id: Arc<str>,
     pub linear: Option<crate::rust_host::frame_phases::local_physics::OwnedLinear>,
     pub angular: Option<([f64;3],f64)>,
@@ -1155,7 +1154,7 @@ impl Scene {
                 if d.centered { d.target = [0.;3]; }
                 let reacts = class!=Some("LineForce") || field(view,drive,"ReactionForceEnabled")==Some(json!(true));
                 let row = ReactionDrive { id:drive.clone(),linear:None,angular:None,
-                    alignment:Some(Alignment::Position(d)),reference_axes:false };
+                    alignment:Some(Alignment::Position(d)) };
                 rows.push(Reaction { contact:None,reacts,first:first.clone(),
                     second:shared_node_id(view,&b.0),drive:Some(Box::new(row)) });
                 continue;
@@ -1175,7 +1174,7 @@ impl Scene {
                 || field(view,second,"Anchored") != Some(json!(false)) { continue; }
             let Some((offset,basis)) = attachment_pose(view,b,second) else { continue };
             if !super::physics_sender::validate_rotation(basis) { continue; }
-            let mut row = ReactionDrive { id:drive.clone(), linear:None, angular:None, alignment:None, reference_axes:false };
+            let mut row = ReactionDrive { id:drive.clone(), linear:None, angular:None, alignment:None };
             if align {
                 let Some(reference) = view.get_property(drive,"Attachment0") else { continue };
                 let Some(a) = reference["$ref"].as_str() else { continue };
@@ -1183,7 +1182,6 @@ impl Scene {
                 if !super::physics_sender::validate_rotation(axes) { continue; }
                 let Ok(alignment) = Self::read_alignment(view,drive,!spin,arm,axes,basis,
                     Some(offset),[0.;3],1) else { continue };
-                row.reference_axes = !spin && enum_field(view,drive,"ForceRelativeTo",2)==Some(1);
                 row.alignment = alignment;
             } else if spin {
                 let Some(v) = field(view,drive,"AngularVelocity").as_ref().and_then(vec3_ref) else { continue };
@@ -1492,13 +1490,14 @@ impl Scene {
                 let f = field(view,force,"MaxAxesForce").as_ref().and_then(vec3_ref)
                     .ok_or(missing)?.map(|x| x.max(0.));
                 if f == [0.;3] { return Ok(None); }
-                let (r,local) = match enum_field(view,force,"ForceRelativeTo",2).ok_or(missing)? {
-                    0 => (axes,true),
-                    1 => (basis,false),
-                    2 => (rove_client_core::physics::IDENTITY_ROTATION,false),
+                use crate::rust_host::frame_phases::local_physics::ForceFrame;
+                let (r,frame) = match enum_field(view,force,"ForceRelativeTo",2).ok_or(missing)? {
+                    0 => (axes,ForceFrame::Body),
+                    1 => (basis,ForceFrame::Reference),
+                    2 => (rove_client_core::physics::IDENTITY_ROTATION,ForceFrame::World),
                     _ => return Err(missing),
                 };
-                Some((f,r,local))
+                Some((f,r,frame))
             } else { None };
             let max = if rigid || limits.is_some() { f64::INFINITY } else { number("MaxForce")? };
             if max > 0. {

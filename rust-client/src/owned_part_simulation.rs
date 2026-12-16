@@ -1949,6 +1949,37 @@ mod scene_cache_tests {
     }
 
     #[test]
+    fn owned_align_position_rotates_only_reference_force_limits_with_support() {
+        let parents = HashMap::from([("Part".into(),"BasePart".into()),
+            ("AlignPosition".into(),"Constraint".into())]);
+        for relative in [0,1,2] {
+            let store = created(json!([
+                {"id":"ws","class_name":"Workspace","properties":{}},
+                {"id":"box","class_name":"Part","parent":"ws","properties":{"Mass":2.}},
+                {"id":"a","class_name":"Attachment","parent":"box","received_creation_complete":true,"properties":{}},
+                {"id":"base","class_name":"Part","parent":"ws","properties":{"Anchored":true,
+                    "CFrame":{"position":[100,100,0],"rotation_id":2},
+                    "AssemblyAngularVelocity":{"$vector3":[0,0,std::f64::consts::TAU]}}},
+                {"id":"b","class_name":"Attachment","parent":"base","received_creation_complete":true,"properties":{}},
+                {"id":"drive","class_name":"AlignPosition","parent":"ws","received_creation_complete":true,
+                    "properties":{"Attachment0":{"$ref":"a"},"Attachment1":{"$ref":"b"},"Mode":1,
+                        "ApplyAtCenterOfMass":true,"ForceLimitMode":1,"ForceRelativeTo":relative,
+                        "MaxAxesForce":{"$vector3":[8,0,0]}}}
+            ]));
+            let view = store.view();
+            let loads = Scene::build(&view,&parents).loads(&view,"box",[2.;3]).unwrap();
+            let frame = PartFrame { id:1, position:[0.;3], rotation:rove_client_core::physics::IDENTITY_ROTATION,
+                linear:[0.;3], angular:[0.;3] };
+            let out = dynamics::step_traced(&frame,[2.;3],0.25,0.,&loads,&[],&mut |_,_,_| {}).unwrap();
+            // Quarter turn: integrate a 4 stud/s² acceleration along the turning X axis.
+            let expected = if relative == 1 { [2./std::f64::consts::PI;2] } else { [1.,0.] };
+            for i in 0..2 {
+                assert!((out.linear[i]-expected[i]).abs()<0.02,"relative={relative}: {out:?}");
+            }
+        }
+    }
+
+    #[test]
     fn owned_align_position_follows_turning_support_about_assembly_center() {
         let parents = HashMap::from([("Part".into(),"BasePart".into()),
             ("AlignPosition".into(),"Constraint".into())]);
