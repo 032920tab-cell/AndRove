@@ -224,6 +224,17 @@ fn external_acceleration(m:&Member) -> [f64;3] {
         (0..3).map(|j| rotation[3*i+j]*loads.local_linear[j]).sum::<f64>())
 }
 
+// A cylinder cap has a finite pressure patch, unlike a rolling side or
+// rim. Use the same contact geometry as static support for mixed faces.
+fn pressure_normal(a:&PosedPrimitive,b:&PosedPrimitive) -> Option<[f64;3]> {
+    use crate::rust_host::frame_phases::local_physics::{owned_overlap,owned_support_patch};
+    match (a.shape,b.shape) {
+        (1,1) => owned_overlap(a,b).map(|p|p.0),
+        (1|2,1|2) => owned_support_patch(a,b).map(|p|p.0),
+        _ => None,
+    }
+}
+
 // Propagate support from a body whose own scene step already resisted
 // gravity. Never infer support from zero initial velocity alone: a whole
 // stack can be in free fall. Keep lateral motion and rotation in the sweep.
@@ -283,9 +294,7 @@ fn stack_drag(members:&[Member], pairs:&[(usize,usize,(f64,f64))], predicted:&[(
         }
         let (i,j) = if members[i].solved.frame.position[1]>members[j].solved.frame.position[1] {(i,j)} else {(j,i)};
         let (a,b) = (pose(&members[i]),pose(&members[j]));
-        if a.shape!=1 || b.shape!=1 { continue; }
-        let Some((n,_)) = crate::rust_host::frame_phases::local_physics::owned_overlap(&a,&b)
-            else { continue };
+        let Some(n) = pressure_normal(&a,&b) else { continue };
         if n[1]>1.-1e-9 { rows.push((i,j,mu,[0.;3])); }
     }
     if rows.is_empty() { return; }
@@ -449,11 +458,10 @@ fn side_pressure(members:&[Member], pairs:&[(usize,usize,(f64,f64))],
         predicted[i].1.linear[k]-predicted[j].1.linear[k]+dt*(d[i][k]-d[j][k]));
     for &(i,j,(mu,_)) in pairs {
         let (a,b) = (&members[i],&members[j]);
-        if [a,b].iter().any(|m| m.solved.loads.primitive.unwrap_or(1)!=1 ||
+        if [a,b].iter().any(|m| !matches!(m.solved.loads.primitive.unwrap_or(1),1|2) ||
             m.solved.frame.angular.iter().any(|w|w.abs()>1e-9)) { continue; }
         let (pa,pb) = (pose(a),pose(b));
-        let Some((n,_)) = crate::rust_host::frame_phases::local_physics::owned_overlap(&pa,&pb)
-            else { continue };
+        let Some(n) = pressure_normal(&pa,&pb) else { continue };
         if n[1].abs()>1e-9 || dot(n,std::array::from_fn(|k|
             a.solved.frame.linear[k]-b.solved.frame.linear[k])).abs()>1e-9 { continue; }
         closing |= dot(n,relative(i,j,drag)) < -1e-10;
@@ -697,9 +705,7 @@ fn solve(
                 let (a,b) = (&members[i],&members[j]);
                 if (a.solved.frame.linear[1]-b.solved.frame.linear[1]).abs()>1e-9 { continue; }
                 let (a,b) = (pose(a),pose(b));
-                if a.shape==1 && b.shape==1 &&
-                    crate::rust_host::frame_phases::local_physics::owned_overlap(&a,&b)
-                        .is_some_and(|(n,_)| n[1].abs()>1.-1e-9) {
+                if pressure_normal(&a,&b).is_some_and(|n| n[1].abs()>1.-1e-9) {
                     stacked[i] = true;
                     stacked[j] = true;
                 }

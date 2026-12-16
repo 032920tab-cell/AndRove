@@ -28,8 +28,9 @@ fn step_in_scene(scene: &Scene, view: &WorldView, id: &str, root: &str,
         loads.floor_patches.clear();
         loads.ceiling_patches.clear();
         loads.wall_patches.clear();
-        if !loads.peers.is_empty() && loads.primitive.unwrap_or(1)==1 {
-            let body = PosedPrimitive { position:frame.position,rotation:frame.rotation,size,shape:1 };
+        let shape = loads.primitive.unwrap_or(1);
+        if !loads.peers.is_empty() && matches!(shape,1|2) {
+            let body = PosedPrimitive { position:frame.position,rotation:frame.rotation,size,shape };
             for (i,surface) in geometry.iter().enumerate() {
                 let b = surface.bounds;
                 let floor = PosedPrimitive { position:b.center,rotation:b.rotation,
@@ -3057,24 +3058,33 @@ mod scene_cache_tests {
 
     #[test]
     fn owned_stack_transmits_wind_pressure_to_conveyor_without_sinking() {
-        stack_pressure_cases(None,false);
+        stack_pressure_cases(None,false,0);
     }
 
     #[test]
     fn owned_stack_transmits_scripted_pressure_to_conveyor_without_sinking() {
         for class in ["BodyForce","BodyThrust","VectorForce"] {
-            stack_pressure_cases(Some(class),false);
+            stack_pressure_cases(Some(class),false,0);
         }
     }
 
     #[test]
     fn owned_stack_transmits_ceiling_pressure_and_releases() {
         for force in [None,Some("BodyForce"),Some("BodyThrust"),Some("VectorForce")] {
-            stack_pressure_cases(force,true);
+            stack_pressure_cases(force,true,0);
         }
     }
 
-    fn stack_pressure_cases(force:Option<&str>,ceiling:bool) {
+    #[test]
+    fn owned_stack_transmits_pressure_through_cylinder_caps() {
+        for mask in 1..=7 {
+            for ceiling in [false,true] {
+                stack_pressure_cases(Some("BodyForce"),ceiling,mask);
+            }
+        }
+    }
+
+    fn stack_pressure_cases(force:Option<&str>,ceiling:bool,cylinders:u8) {
         let parents = HashMap::from([("Part".into(),"BasePart".into()),
             ("BodyForce".into(),"BodyMover".into()),("BodyThrust".into(),"BodyMover".into()),
             ("VectorForce".into(),"Constraint".into())]);
@@ -3116,12 +3126,15 @@ mod scene_cache_tests {
                                 "Attachment0":{"$ref":"at"},"RelativeTo":2,"ApplyAtCenterOfMass":true}})
                     ]);
                 }
+                for i in 0..3 {
+                    if cylinders & (1<<i)!=0 { nodes[2+i]["properties"]["Shape"] = json!(2); }
+                }
                 let mut store = created(nodes);
                 let view = store.view();
                 let mut owner = OwnedPartPoses::default();
                 let stack = [("1:1",5.),("1:2",3.),("1:3",1.)];
-                for (id,y) in stack {
-                    let rotation = if id==exposed && force==Some("BodyThrust") {
+                for (i,(id,y)) in stack.into_iter().enumerate() {
+                    let rotation = if cylinders & (1<<i)!=0 || (id==exposed && force==Some("BodyThrust")) {
                         [0,-1,0,1,0,0,0,0,1]
                     } else { [1,0,0,0,1,0,0,0,1] };
                     owner.observe(&[json!({"kind":"OwnedPartCFrame","instance_id":id,"received_sequence":4,
@@ -3165,16 +3178,23 @@ mod scene_cache_tests {
 
     #[test]
     fn owned_airborne_stack_shares_compression_but_not_tension() {
-        check_compression_axis(1,0);
+        check_compression_axis(1,0,0);
     }
 
     #[test]
     fn owned_moving_pairs_share_side_pressure_without_stalling() {
-        check_compression_axis(0,2);
-        check_compression_axis(2,0);
+        check_compression_axis(0,2,0);
+        check_compression_axis(2,0,0);
     }
 
-    fn check_compression_axis(axis:usize,slide:usize) {
+    #[test]
+    fn owned_moving_pairs_share_cap_friction_in_free_flight() {
+        for mask in [1,2,4,7] {
+            check_compression_axis(0,2,mask);
+        }
+    }
+
+    fn check_compression_axis(axis:usize,slide:usize,cylinders:u8) {
         let parents = HashMap::from([("Part".into(),"BasePart".into()),("BodyForce".into(),"BodyMover".into())]);
         let stack = [("1:1",5.,1.),("1:2",3.,2.),("1:3",1.,3.)];
         for (k,(source,_,_)) in stack.iter().enumerate() {
@@ -3186,9 +3206,10 @@ mod scene_cache_tests {
                     json!({"id":"push","class_name":"BodyForce","parent":source,"received_creation_complete":true,
                         "properties":{"Force":{"$vector3":push}}})
                 ];
-                for (id,_,mass) in stack {
+                for (i,(id,_,mass)) in stack.into_iter().enumerate() {
+                    let shape = if cylinders & (1<<i)!=0 {2} else {1};
                     nodes.push(json!({"id":id,"class_name":"Part","parent":"ws","received_creation_complete":true,
-                        "properties":{"Mass":mass,"Size":{"$vector3":[2,2,2]},"NetworkOwnerV3":9,
+                        "properties":{"Shape":shape,"Mass":mass,"Size":{"$vector3":[2,2,2]},"NetworkOwnerV3":9,
                             "CustomPhysicalProperties":{"$physical_properties":[1,0.5,0,1,1]}}}));
                 }
                 let store = created(json!(nodes));
