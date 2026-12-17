@@ -2800,6 +2800,60 @@ mod scene_cache_tests {
     }
 
     #[test]
+    fn powerless_drives_do_not_wait_for_poses_or_couple_moving_parts() {
+        for (class,fields) in [
+            ("AlignPosition",json!({"MaxForce":0})),
+            ("AlignPosition",json!({"ForceLimitMode":1,"MaxAxesForce":{"$vector3":[0,-1,0]}})),
+            ("AlignOrientation",json!({"MaxTorque":0})),
+            ("AngularVelocity",json!({"MaxTorque":{"$number":"-inf"}})),
+            ("LinearVelocity",json!({"ForceLimitsEnabled":true,"MaxForce":0})),
+            ("LinearVelocity",json!({"ForceLimitsEnabled":true,"ForceLimitMode":1,
+                "VelocityConstraintMode":1,"MaxPlanarAxesForce":{"$vector2":[0,-1]}})),
+            ("LinearVelocity",json!({"ForceLimitsEnabled":true,"ForceLimitMode":1,
+                "VelocityConstraintMode":2,"MaxAxesForce":{"$vector3":[0,0,0]}})),
+        ] {
+            let parents = HashMap::from([("Part".into(),"BasePart".into()),(class.into(),"Constraint".into())]);
+            let mut props = json!({"Attachment0":{"$ref":"a"},"Attachment1":{"$ref":"b"},
+                "Enabled":true,"Mode":1,"RelativeTo":1,"RigidityEnabled":false,
+                "ReactionForceEnabled":true,"ReactionTorqueEnabled":true});
+            props.as_object_mut().unwrap().extend(fields.as_object().unwrap().clone());
+            for complete in [false,true] {
+                let mut store = created(json!([
+                    {"id":"ws","class_name":"Workspace","properties":{}},
+                    {"id":"box","class_name":"Part","parent":"ws","properties":{"Mass":2.}},
+                    {"id":"base","class_name":"Part","parent":"ws","properties":{"Anchored":false,
+                        "CFrame":{"position":[3,0,0],"rotation_id":2}}},
+                    {"id":"a","class_name":"Attachment","parent":"box","received_creation_complete":complete,"properties":{}},
+                    {"id":"b","class_name":"Attachment","parent":"base","received_creation_complete":true,"properties":{}},
+                    {"id":"drive","class_name":class,"parent":"ws","received_creation_complete":true,"properties":props}
+                ]));
+                let view = store.view();
+                let scene = Scene::build(&view,&parents);
+                let ids = ["box".to_owned(),"base".to_owned()];
+                assert!(scene.reactions(&view,ids.iter(),|_|true,|_|0.).is_empty(),"{class} {fields}");
+                let loads = scene.loads(&view,"box",[2.;3]).unwrap_or_else(|e|panic!("{class} {fields}: {e}"));
+                assert!(loads.angular.is_none() && loads.velocity_drives.is_empty()
+                    && loads.positions.is_empty() && loads.orientations.is_empty());
+                let restored = match class {
+                    "LinearVelocity" => json!({"ForceLimitsEnabled":false}),
+                    "AngularVelocity" => json!({"MaxTorque":10}),
+                    _ => json!({"RigidityEnabled":true}),
+                };
+                store.apply_delta(&json!({"version":1,"delta":true,"sequence":7,"actions":[
+                    {"kind":"set","sequence":7,"id":"drive","fields":restored}
+                ]})).unwrap();
+                let view = store.view();
+                if complete {
+                    assert_eq!(scene.reactions(&view,ids.iter(),|_|true,|_|0.).len(),1,"{class} {fields}");
+                } else {
+                    assert_eq!(scene.loads(&view,"box",[2.;3]).err(),Some("attachment_force_unavailable"),
+                        "{class} {fields}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn inactive_velocity_drives_and_alignment_ignore_pending_attachment_frames() {
         for class in ["AlignPosition","AlignOrientation","LinearVelocity","AngularVelocity","VectorForce","Torque"] {
             let parents = HashMap::from([("Part".into(),"BasePart".into()),(class.into(),"Constraint".into())]);

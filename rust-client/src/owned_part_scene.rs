@@ -92,6 +92,37 @@ fn drive_limits(v: &Value) -> Option<[f64;3]> {
     Some([drive_limit(x)?,drive_limit(y)?,drive_limit(z)?])
 }
 
+// Only a known zero actuator budget makes the pose irrelevant. A zero
+// velocity target can still brake, and rigid drives ignore their caps.
+fn powerless_drive(view:&WorldView,id:&str,class:&str) -> bool {
+    let Some(node) = view.read_only_node(id) else { return false };
+    let zero = |key| node.property(key).as_ref().and_then(drive_limit).is_some_and(|v|v<=0.);
+    let axes = || node.property("MaxAxesForce").as_ref().and_then(drive_limits)
+        .is_some_and(|v|v.iter().all(|x|*x<=0.));
+    let flexible = || field(view,id,"RigidityEnabled")==Some(json!(false));
+    match class {
+        "AngularVelocity" => zero("MaxTorque"),
+        "AlignOrientation" => zero("MaxTorque") && flexible(),
+        "AlignPosition" => match enum_field(view,id,"ForceLimitMode",0) {
+            Some(0) => zero("MaxForce") && flexible(),
+            Some(1) => axes() && flexible(),
+            _ => false,
+        },
+        "LinearVelocity" => {
+            if field(view,id,"ForceLimitsEnabled")!=Some(json!(true)) { return false; }
+            match (enum_field(view,id,"VelocityConstraintMode",2),enum_field(view,id,"ForceLimitMode",0)) {
+                (Some(0),_) | (Some(1|2),Some(0)) => zero("MaxForce"),
+                (Some(2),Some(1)) => axes(),
+                (Some(1),Some(1)) => node.property("MaxPlanarAxesForce").is_some_and(|v|
+                    v.get("$vector2").unwrap_or(&v).as_array().is_some_and(|a|
+                        a.len()==2 && a.iter().all(|x|drive_limit(x).is_some_and(|n|n<=0.)))),
+                _ => false,
+            }
+        }
+        _ => false,
+    }
+}
+
 fn vec3_ref(value: &Value) -> Option<[f64; 3]> {
     let values = value.get("$vector3").unwrap_or(value).as_array()?;
     if values.len() != 3 {
@@ -1541,7 +1572,7 @@ impl Scene {
             let mode = if align { enum_field(view,drive,"Mode",1) } else { enum_field(view,drive,"RelativeTo",2) };
             if !(align || matches!(class,Some("AngularVelocity"|"LinearVelocity")))
                 || field(view,drive,"Enabled") != Some(json!(true))
-                || mode != Some(1) { continue; }
+                || mode != Some(1) || class.is_some_and(|c|powerless_drive(view,drive,c)) { continue; }
             let spin = matches!(class,Some("AngularVelocity"|"AlignOrientation"));
             let key = if spin { "ReactionTorqueEnabled" } else { "ReactionForceEnabled" };
             let Some(reacts) = field(view,drive,key).and_then(|v| v.as_bool()) else { continue };
@@ -1676,6 +1707,7 @@ impl Scene {
                     if !field(view,force,"Enabled").and_then(|v| v.as_bool()).ok_or(missing)? {
                         continue;
                     }
+                    if powerless_drive(view,force,class) { continue; }
                     let reference = view.get_property(force,"Attachment0").ok_or(missing)?;
                     let a = reference["$ref"].as_str().ok_or(missing)?;
                     let is_force = class == "VectorForce";
