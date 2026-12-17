@@ -2766,8 +2766,16 @@ fn teleport_service_auto_provisions_records_bounded_requests_options_settings_gu
 
 #[test]
 fn queued_character_resumes_waiter_when_model_streams_in() -> mlua::Result<()> {
+    use crate::{engine_world_projection::ProjectionContext, engine_world_view::SharedWorldView};
+    use rove_client_core::{schema::Schema, world::WorldStore};
     use std::time::{Duration, Instant};
-    for same_batch in [false, true] {
+    let schema = Schema {
+        version: 3, flags: 0, enums: vec![], classes: vec![], properties: vec![],
+        events: vec![], strings: vec![], names: vec![], lr_types: vec![],
+        parent_property_id: 0, decoded_bytes: 0,
+    };
+    let projection = ProjectionContext::new(&schema, Default::default()).unwrap();
+    for (same_batch, projected) in [(false, false), (true, false), (false, true), (true, true)] {
         let snapshot = json!({"version":1,"sequence":0,"services":{"Players":"players"},"nodes":[
             {"id":"game","class_name":"DataModel","name":"game"},
             {"id":"players","class_name":"Players","name":"Players","parent":"game"}
@@ -2788,6 +2796,9 @@ fn queued_character_resumes_waiter_when_model_streams_in() -> mlua::Result<()> {
         let create = json!({"kind":"create","sequence":2,"node":{
             "id":"p","class_name":"Player","name":"Tester","parent":"players","properties":{}
         }});
+        let mut store = WorldStore::from_snapshot(&snapshot).unwrap();
+        store.apply_delta(&json!({"version":1,"delta":true,"sequence":2,"actions":[create]})).unwrap();
+        let view = SharedWorldView::projected(store.view(), projection.clone());
         let actions = if same_batch { vec![early, create] } else {
             world::apply_delta_with_lua(&lua, &ctx, &json!({
                 "version":1,"delta":true,"sequence":1,"actions":[early]
@@ -2796,7 +2807,7 @@ fn queued_character_resumes_waiter_when_model_streams_in() -> mlua::Result<()> {
         };
         world::apply_delta_with_lua(&lua, &ctx, &json!({
             "version":1,"delta":true,"sequence":2,"local_player":"p","actions":actions
-        }), None)?;
+        }), projected.then_some(&view))?;
         lua.load(r#"
             local p = game.Players.LocalPlayer
             assert(not p:HasAppearanceLoaded())
@@ -2819,6 +2830,20 @@ fn queued_character_resumes_waiter_when_model_streams_in() -> mlua::Result<()> {
         }
         assert_eq!(lua.load("return count, arrived == game.Avatar, game.Players.LocalPlayer:HasAppearanceLoaded()")
             .eval::<(i32, bool, bool)>()?, (1, true, true));
+        let clear = json!({"version":1,"delta":true,"sequence":5,"actions":[
+            {"kind":"set","sequence":5,"id":"p","fields":{"Character":null}}
+        ]});
+        store.apply_delta(&clear).unwrap();
+        let cleared = SharedWorldView::projected(store.view(), projection.clone());
+        world::apply_delta_with_lua(&lua, &ctx, &clear, projected.then_some(&cleared))?;
+        step();
+        lua.load(r#"
+            local p = game.Players.LocalPlayer
+            assert(p.Character == nil and not p:HasAppearanceLoaded() and count == 1)
+        "#).exec()?;
+        if projected {
+            assert!(ctx.borrow().nodes["p"].properties.local("Character").is_none());
+        }
     }
     Ok(())
 }

@@ -378,7 +378,9 @@ pub(super) fn prepare(
             return Some(value.clone());
         }
         if let Some(projected) = shared.and_then(|view| view.lookup_node(node["id"].as_str()?)) {
-            return projected.property(key).ok().flatten();
+            if projected.has_property(key) {
+                return projected.property(key).ok().flatten();
+            }
         }
         early.players.get(&index)?.get(key).cloned()
     };

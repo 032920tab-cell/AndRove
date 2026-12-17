@@ -1957,15 +1957,23 @@ impl World {
                         }
                     }
                     staged.remove(id_str);
+                    let early_name = early.remove("Name");
+                    let early_parent = early.remove("Parent");
                     let name_str = record
                         .get("name")
                         .and_then(Json::as_str)
-                        .or_else(|| early.get("Name")?.1.as_str())
+                        .or_else(|| early_name.as_ref()?.1.as_str())
                         .unwrap_or(class_str);
                     let parent_str = record.get("parent")
-                        .or_else(|| early.get("Parent").map(|(_, value)| value))
+                        .or_else(|| early_parent.as_ref().map(|(_, value)| value))
                         .and_then(|v| v.as_str().or_else(|| v["$ref"].as_str()));
                     let projected = shared.and_then(|v| v.lookup_node(id_str));
+                    // A projected create can omit fields sent before its record
+                    // existed. Keep only those gaps, never shadow explicit nil.
+                    early.retain(|key, _| {
+                        a["node"]["properties"].get(key).is_none()
+                            && !projected.as_ref().is_some_and(|p| p.has_property(key))
+                    });
                     let attributes_known = create_attributes_known(&a["node"], projected.as_ref())
                         .unwrap_or(false);
                     let collection_tags_known = create_tags_known(&a["node"], projected.as_ref());
@@ -1989,6 +1997,7 @@ impl World {
 
                     if let Some(projected_node) = projected.as_ref().filter(|p| {
                         attrs_empty
+                            && early.is_empty()
                             && !cleared_attributes
                             && revs_empty
                             && tags_empty
@@ -2022,13 +2031,11 @@ impl World {
                             .unwrap_or_default()
                     };
                     let mut revisions = revisions_from_json(record.get("property_revisions"));
+                    for (key, (seq, value)) in early {
+                        revisions.insert(key.clone(), seq);
+                        properties.insert(key, value);
+                    }
                     if projected.is_none() {
-                        for (key, (seq, value)) in early {
-                            if !matches!(key.as_str(), "Name" | "Parent") && !properties.contains_key(&key) {
-                                revisions.insert(key.clone(), seq);
-                                properties.insert(key, value);
-                            }
-                        }
                         received_complete_create_defaults(record, &class_name, &mut properties);
                     }
                     let collection_tags = create_tags(&a["node"], projected.as_ref());
@@ -2216,6 +2223,9 @@ impl World {
                         }
                         if projected.is_some() {
                             if node.data.is_some() {
+                                if node.revisions.contains_key(key) {
+                                    node.properties.remove(key);
+                                }
                                 node.revisions.remove(key);
                             }
                             compact_node_data(node);
@@ -2649,7 +2659,9 @@ pub(crate) fn node_property(node: &Node, key: &str) -> Option<Json> {
         _ => {}
     }
     if let Some(projected) = &node.projected {
-        return projected.property(key).ok().flatten();
+        return projected.property(key).ok().flatten().or_else(|| {
+            (!projected.has_property(key)).then(|| node.properties.local(key).cloned()).flatten()
+        });
     }
     node.properties.get(key).cloned()
 }
@@ -4821,6 +4833,7 @@ fn read_entry_property(
     }
     if key == "Character"
         && class_name == "Player"
+        && !projected.has_property(key)
         && overlay.is_none_or(|d| {
             d.properties.get("Character").is_none() && d.local_overrides.get("Character").is_none()
         })
@@ -4999,6 +5012,7 @@ fn get_property_from_node(world: &World, id: &str, key: &str, node: &Node) -> ml
     // prediction pipeline see the character as soon as it exists.
     if key == "Character"
         && node.class_name == "Player"
+        && !node.projected.as_ref().is_some_and(|p| p.has_property(key))
         && node.properties.get("Character").is_none()
         && node.local_overrides.get("Character").is_none()
     {
@@ -5370,6 +5384,11 @@ fn get_property_from_projected(
     key: &str,
 ) -> mlua::Result<Json> {
     let received = projected.property(key).map_err(mlua::Error::RuntimeError)?;
+    if received.is_none() && !projected.has_property(key) {
+        if let Some(value) = local_properties.and_then(|props| props.local(key)) {
+            return Ok(value.clone());
+        }
+    }
     let received = received
         .filter(|value| !value.is_null() || value_object_default(class_name, key).is_none());
     if let Some(value) = received {
