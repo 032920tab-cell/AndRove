@@ -26,6 +26,43 @@ fn run(scenario: &str) {
 }
 
 #[test]
+fn dense_snapshot_mesh_respects_drained_and_restored_cells() {
+    let (lua,_,_)=tests::setup_world(vec![json!({
+        "id":"lake","class_name":"Terrain","name":"Terrain","parent":"ws","server_owned":true,
+        "properties":{"CanCollide":true,"CollisionGeometry":{
+            "kind":"voxel_grid","origin":[-24,40,-40],"cell_size":[4,4,4],
+            "dimensions":[12,12,20],"occupancy":vec![true;2880],
+            "material":{"$enum":{"type":"Material","value":2048}}
+        }}
+    }),json!({
+        "id":"bars","class_name":"MeshPart","name":"Bars","parent":"ws",
+        "received_creation_complete":true,"properties":{
+            "Size":{"$vector3":[48,40,80]},"InitialSize":{"$vector3":[48,40,80]},
+            "UnscaledVolume":102400,"Anchored":false,"Massless":false,
+            "CFrame":{"$cframe":{"position":[0,60,0],"rotation":[1,0,0,0,1,0,0,0,1]}},
+            "PhysicalConfigData":{"$bytes_hex":crate::physical_config::tests::platform_hex(1)}
+        }
+    })]);
+    lua.load(format!("{SETUP}\n{}",r#"
+        local p=workspace.Bars
+        local probe=Instance.new("BuoyancySensor",p)
+        local s=Instance.new("FluidForceSensor",p)
+        assert(probe.FullySubmerged)
+        t:FillBlock(cf(-16,64,0),v(16,48,80),Enum.Material.Rock)
+        near(s.BuoyancyForce.Y/workspace.Gravity,51200,.1)
+        near(s.BuoyancyTorque.Z/workspace.Gravity,819200,1)
+        t:FillBlock(cf(16,64,0),v(16,48,80),Enum.Material.Rock)
+        near(s.BuoyancyForce.Y,0)
+        assert(not probe.FullySubmerged)
+        t:FillBlock(cf(0,64,0),v(24,48,80),Enum.Material.Rock)
+        assert(not probe.TouchingSurface)
+        t:FillBlock(cf(14,62,2),v(4,4,4),Enum.Material.Water)
+        assert(probe.TouchingSurface)
+        near(s.BuoyancyForce.Y/workspace.Gravity,64,.01)
+    "#)).exec().unwrap();
+}
+
+#[test]
 fn received_hull_gaps_exclude_water_from_touch_lift_and_overhead() {
     let (lua,_,_)=tests::setup_world(vec![json!({
         "id":"bars","class_name":"MeshPart","name":"Bars","parent":"ws",

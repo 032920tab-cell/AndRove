@@ -625,6 +625,12 @@ pub(crate) fn sample_bounds(
         });
         let tanks = tanks.as_deref().unwrap_or_default();
         cost += tanks.len() as u64;
+        // Aligned snapshots and local terrain use identical cell keys. Skip
+        // replaced water at the source: subtracting it after a merge would
+        // leave false mesh contacts in the dry portion of a larger slab.
+        let aligned = mesh.is_some() && lake.as_ref().is_some_and(|(l,_)|
+            l.grid.cell_size == [CELL_SIZE;3]
+                && l.grid.origin.iter().all(|v| v % CELL_SIZE == 0.));
         let raw_visit = |add: &mut dyn FnMut([f64; 3], [f64; 3], f64)| {
             for &(a,b) in tanks {
                 if (0..3).any(|i| b[i] < low[i] || a[i] > high[i]) { continue; }
@@ -641,13 +647,19 @@ pub(crate) fn sample_bounds(
                 }
             }
             if let Some((l, ranges)) = &lake {
-                l.visit(ranges.clone(), |a, b| add(a, b, 1.));
+                l.visit(ranges.clone(), |a, b| {
+                    if aligned && grid.is_some_and(|g|
+                        g.cells.contains_key(&a.map(|v| (v/CELL_SIZE) as i32))) {
+                        return;
+                    }
+                    add(a,b,1.);
+                });
             }
             if let Some(grid) = grid {
                 for_each_cell_in_grid_aabb(grid, low, high, |cell, voxel| {
                     let [x, y, z] = cell.map(|n| f64::from(n) * CELL_SIZE);
                     // A local cell replaces the snapshot within its footprint.
-                    if let Some((l, _)) = &lake {
+                    if let Some((l, _)) = lake.as_ref().filter(|_| !aligned) {
                         let start = std::array::from_fn(|i| low[i].max([x, y, z][i]));
                         let end = std::array::from_fn(|i| high[i].min([x, y, z][i] + CELL_SIZE));
                         l.visit(l.range(start, end), |a, b| {
@@ -675,8 +687,11 @@ pub(crate) fn sample_bounds(
         let mut compact = None;
         // Small force queries already compact only when their triangle
         // budget requires it. Avoid sorting those cells every physics step.
-        if mesh.is_some() && (sensor || cost > 512) && (2..=4096).contains(&cost)
-            && lake.is_none() && tanks.is_empty()
+        // Count both sources in the work bound, even when every local cell
+        // replaces a snapshot cell. Keep mixed-resolution subtraction signed.
+        let limit = if aligned && grid.is_some() {8192} else {4096};
+        if mesh.is_some() && (sensor || cost > 512) && (2..=limit).contains(&cost)
+            && (lake.is_none() || aligned || grid.is_none()) && tanks.is_empty()
         {
             let mut slabs = Vec::with_capacity(cost as usize);
             raw_visit(&mut |a,b,sign| slabs.push((a,b,sign)));
