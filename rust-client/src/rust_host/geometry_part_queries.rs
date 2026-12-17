@@ -1186,6 +1186,30 @@ fn compound_correction_does_not_sweep_a_free_member_through_a_wall() {
 }
 
 #[test]
+fn thin_beams_distinguish_flush_contact_from_penetration() {
+    let prism = |center: V3, half: V3| (0..8).map(|i| {
+        std::array::from_fn(|j| center[j] + if i & (1<<j) == 0 { -half[j] } else { half[j] })
+    }).collect::<Vec<V3>>();
+    let moving = FixedGeometry::from_hulls(vec![
+        prism([1.,0.5,0.],[1.;3]), prism([1.,0.5,100.],[0.025,0.2,60.]),
+    ]);
+    for (x,y,axis) in [(1.05,0.5,1),(0.95,0.5,0),(3.,0.9,0),(3.,0.8999,1)] {
+        let target = FixedGeometry::from_hulls(vec![
+            prism([0.;3],[4.;3]), prism([x,y,100.],[0.025,0.2,60.]),
+        ]);
+        for rotation in [IDENTITY_ROT,[0.8,0.,-0.6,0.,1.,0.,0.6,0.,0.8]] {
+            let pose = PosedPrimitive { position:[200.,-72.,-300.], rotation, size:[1.;3], shape:1 };
+            let (left,right) = (moving.at_pose(&pose),target.at_pose(&pose));
+            for (a,b,sign) in [(&left,&right,1.),(&right,&left,-1.)] {
+                let (_,normal,_) = a.hull_exit(b).expect("missing thin beam correction");
+                let expected = [rotation[axis],rotation[axis+3],rotation[axis+6]];
+                assert!(length3(sub3(normal,scale3(expected,sign)))<1e-6,"({x},{y}): {normal:?}");
+            }
+        }
+    }
+}
+
+#[test]
 fn deep_compound_exit_rechecks_blockers_beyond_initial_margin() {
     let cube = |x: f64, y: f64, z: f64, r: f64| (0..8).map(|i| [
         x + if i & 1 == 0 { -r } else { r },
@@ -1788,7 +1812,9 @@ impl FixedGeometry {
                         if depth > 1e-6 && (moving.len() > 1 || fixed.len() > 1) {
                             let center = scale3(src.iter().copied().fold([0.;3],add3),
                                 1. / src.len() as f64);
-                            let inset = (1e-6 / length3(sub3(bounds.high,bounds.low))).min(0.01);
+                            // A relative inset preserves a resolvable gap on
+                            // narrow faces even when the long axis is tilted.
+                            let inset = 1e-6;
                             let penetrates = |swept: bool, work: &mut usize| {
                                 cast_distance(|axis| {
                                     let p = Piece::Hull(src).support(axis);
