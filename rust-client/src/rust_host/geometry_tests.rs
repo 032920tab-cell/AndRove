@@ -2999,6 +2999,43 @@ fn navigation_culls_remote_mesh_faces_before_budgeting_local_walls() -> mlua::Re
 }
 
 #[test]
+fn camera_dense_terrain_keeps_nearest_surface_for_each_ray() -> mlua::Result<()> {
+    let mut vertices = Vec::new();
+    let mut faces = Vec::new();
+    // Store the farther sheet first: only the near sheet hides the wall.
+    for z in [4., 0.] {
+        for i in 0..=1024 {
+            let x = -8. + i as f64 / 64.;
+            let j = vertices.len();
+            vertices.extend([[x,-1.,z], [x,1.,z]]);
+            if i > 0 {
+                faces.extend([[j-2,j-1,j], [j,j-1,j+1]]);
+            }
+        }
+    }
+    let mut terrain = mesh_part("terrain", "Terrain", &vertices, &faces);
+    terrain["class_name"] = json!("Terrain");
+    let (lua, _) = spatial_test_world(vec![terrain]);
+    lua.load(r#"
+        local cam = Instance.new("Camera", workspace)
+        cam.CFrame = CFrame.new(0,0,-6)
+        local wall = Instance.new("Part", workspace)
+        wall.Anchored = true
+        wall.Size = Vector3.new(16,2,1)
+        wall.CFrame = CFrame.new(0,0,2)
+        local targets = {}
+        for i=1,320 do targets[i] = Vector3.new(i/20-8,0,6) end
+        assert(#cam:GetPartsObscuringTarget(targets, {}) == 0)
+        assert(cam:GetPartsObscuringTarget(targets, {workspace.Terrain})[1] == wall)
+        wall.CFrame = CFrame.new(0,0,-1)
+        local center = {Vector3.new(1,0.5,6), Vector3.new(2,0.5,6)}
+        assert(cam:GetPartsObscuringTarget(center, {})[1] == wall)
+        workspace.Terrain:FillBlock(CFrame.new(2,2,-2), Vector3.new(4,4,4), Enum.Material.Rock)
+        assert(#cam:GetPartsObscuringTarget(center, {}) == 0, "nearer sparse cell")
+    "#).exec()
+}
+
+#[test]
 fn camera_obscuring_clips_each_target_at_solid_terrain() -> mlua::Result<()> {
     let (lua, _) = spatial_test_world(vec![json!({
         "id":"terrain","class_name":"Terrain","name":"Terrain","parent":"ws",

@@ -1553,37 +1553,8 @@ impl FixedGeometry {
             let Geometry::Mesh(mesh) = &self.0.geometry else {
                 return Ok(self.camera_distance(origin,direction,limit,work)?.is_some());
             };
-            let bounds = self.0.bounds;
-            let (mut near,mut far) = (0.0_f64,limit);
-            for i in 0..3 {
-                let low = bounds.low[i]-CONTACT_EPS-origin[i];
-                let high = bounds.high[i]+CONTACT_EPS-origin[i];
-                if direction[i] == 0. {
-                    if low > 0. || high < 0. { return Ok(false); }
-                    continue;
-                }
-                let a = low/direction[i];
-                let b = high/direction[i];
-                near = near.max(a.min(b));
-                far = far.min(a.max(b));
-                if near > far { return Ok(false); }
-            }
-            let start = add3(origin,scale3(direction,near));
-            let end = add3(origin,scale3(direction,far));
-            // Occlusion is boolean: order and equal-distance ties do
-            // not matter, so scan spans without allocating sorted hits.
-            let axis = index.axis;
-            let low = start[axis].min(end[axis]);
-            let high = start[axis].max(end[axis]);
-            let range = if index.spans.is_empty() { 0..mesh.faces.len() } else {
-                index.spans.partition_point(|s| s.1+CONTACT_EPS < low)
-                    ..index.spans.partition_point(|s| s.0 <= high+CONTACT_EPS)
-            };
-            for row in range {
-                charge(work,1)?;
-                let id = index.spans.get(row).map_or(row,|s| s.2);
-                let [a,b,c] = mesh.faces[id].map(|i|mesh.vertices[i]);
-                if ray_triangle(origin,direction,a,b,c,limit).is_some() { return Ok(true); }
+            if Self::camera_faces(mesh, self.0.bounds, &index, origin, direction, limit, true, work)?.is_some() {
+                return Ok(true);
             }
             if !attempted && count >= 32 {
                 attempted = true;
@@ -1591,6 +1562,70 @@ impl FixedGeometry {
             }
             Ok(false)
         }
+    }
+
+    pub(super) fn terrain_rays(ctx: &WorldRef, id: &str, data: &Json, origin: V3,
+        count: usize, work: &mut usize)
+        -> mlua::Result<impl Fn(V3, f64, &mut usize) -> mlua::Result<Option<f64>> + use<>> {
+        let raw = data["vertices"].as_array().filter(|a| !a.is_empty() && a.len() <= 65536)
+            .ok_or_else(|| err("decoded collision mesh size is invalid"))?;
+        let triangles = data["triangles"].as_array().filter(|a| !a.is_empty() && a.len() <= 131072)
+            .ok_or_else(|| err("decoded collision mesh size is invalid"))?;
+        charge(work, raw.len() + triangles.len())?;
+        let (vertices, pose) = mesh_query_points(ctx, id, raw, data["local_scaled"] == true)?;
+        let origin = pose.as_ref().map_or(origin, |cf| mul_t(cf.rotation, sub3(origin, cf.position)));
+        let faces = triangles.iter().map(|face| checked_triangle(&vertices, face, [1.;3]))
+            .collect::<mlua::Result<Vec<_>>>()?;
+        // Double-sided surface rays don't require a closed-shell edge map.
+        let bounds = vertex_bounds(&vertices);
+        let mesh = Mesh { vertices, faces: std::sync::Arc::new(faces), closed: false };
+        let body = Body { center: [0.;3], bounds, geometry: Geometry::Mesh(mesh) };
+        let index = PieceIndex::for_queries(count, &body, work)?;
+        let Geometry::Mesh(mesh) = body.geometry else { unreachable!() };
+        Ok(move |direction: V3, limit, work: &mut usize| {
+            let d = pose.as_ref().map_or(direction, |cf| mul_t(cf.rotation, direction));
+            Self::camera_faces(&mesh, bounds, &index, origin, d, limit, false, work)
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn camera_faces(mesh: &Mesh, bounds: Bounds, index: &PieceIndex, origin: V3,
+        direction: V3, limit: f64, any_hit: bool, work: &mut usize) -> mlua::Result<Option<f64>> {
+        let (mut near,mut far) = (0.0_f64,limit);
+        for i in 0..3 {
+            let low = bounds.low[i]-CONTACT_EPS-origin[i];
+            let high = bounds.high[i]+CONTACT_EPS-origin[i];
+            if direction[i] == 0. {
+                if low > 0. || high < 0. { return Ok(None); }
+                continue;
+            }
+            let a = low/direction[i];
+            let b = high/direction[i];
+            near = near.max(a.min(b));
+            far = far.min(a.max(b));
+            if near > far { return Ok(None); }
+        }
+        let start = add3(origin,scale3(direction,near));
+        let end = add3(origin,scale3(direction,far));
+        // Only distance matters, so equal-distance ties need no sorting.
+        let mut best = None;
+        let axis = index.axis;
+        let low = start[axis].min(end[axis]);
+        let high = start[axis].max(end[axis]);
+        let range = if index.spans.is_empty() { 0..mesh.faces.len() } else {
+            index.spans.partition_point(|s| s.1+CONTACT_EPS < low)
+                ..index.spans.partition_point(|s| s.0 <= high+CONTACT_EPS)
+        };
+        for row in range {
+            charge(work,1)?;
+            let id = index.spans.get(row).map_or(row,|s| s.2);
+            let [a,b,c] = mesh.faces[id].map(|i|mesh.vertices[i]);
+            if let Some((t, _)) = ray_triangle(origin,direction,a,b,c,best.unwrap_or(limit)) {
+                if any_hit { return Ok(Some(t)); }
+                best = Some(t);
+            }
+        }
+        Ok(best)
     }
 
     pub(in crate::rust_host) fn camera_distance(&self, origin: V3, direction: V3,

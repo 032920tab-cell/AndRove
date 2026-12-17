@@ -2452,7 +2452,9 @@ fn get_parts_obscuring_target(
             {
                 continue;
             }
-            let Some(trace) = super::geometry::camera_terrain(ctx, &w, &terrain, cam_pos) else {
+            let Some(trace) = super::geometry::camera_terrain(
+                ctx, &w, &terrain, cam_pos, segments.len(), &mut mesh_work,
+            )? else {
                 continue;
             };
             for seg in &mut segments {
@@ -2671,7 +2673,7 @@ fn get_largest_cutoff_distance(
             }
         }
         for id in terrain {
-            let Some(trace) = super::geometry::camera_terrain(ctx, &w, id, origin) else {
+            let Some(trace) = super::geometry::camera_terrain(ctx, &w, id, origin, 1, &mut mesh_work)? else {
                 continue;
             };
             if let Some(t) = trace(unit_dir, cur_limit, &mut mesh_work)? {

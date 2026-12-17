@@ -3163,15 +3163,23 @@ fn cast_ray_selected(
 // Resolve projected collision data once per batch, not once per cast point.
 pub(super) fn camera_terrain<'a>(
     ctx: &'a WorldRef, world: &'a world::World, id: &'a str, origin: [f64; 3],
-) -> Option<impl Fn([f64; 3], f64, &mut usize) -> mlua::Result<Option<f64>> + 'a> {
+    count: usize, work: &mut usize,
+) -> mlua::Result<Option<impl Fn([f64; 3], f64, &mut usize) -> mlua::Result<Option<f64>> + 'a>> {
     let data = terrain_geometry(world, id).ok();
     if data.is_none() && !terrain_voxels::terrain_has_sparse_voxels(ctx, id) {
-        return None;
+        return Ok(None);
     }
-    Some(move |direction, limit, work: &mut usize| {
-        ray_terrain(ctx, world, id, data.as_deref(), origin, direction, limit, true, None, work)
-            .map(|hit| hit.map(|(distance, _, _)| distance))
-    })
+    let mesh = data.as_deref().filter(|d| count > 1 && d["kind"] == "triangle_mesh")
+        .map(|d| FixedGeometry::terrain_rays(ctx, id, d, origin, count, work)).transpose()?;
+    Ok(Some(move |direction, limit, work: &mut usize| {
+        let snapshot = if mesh.is_some() { None } else { data.as_deref() };
+        let distance = ray_terrain(ctx, world, id, snapshot, origin, direction, limit, true, None, work)?
+            .map(|(distance, _, _)| distance);
+        if let Some(trace) = &mesh {
+            return Ok(trace(direction, distance.unwrap_or(limit), work)?.or(distance));
+        }
+        Ok(distance)
+    }))
 }
 
 #[allow(clippy::too_many_arguments)]
