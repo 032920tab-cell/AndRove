@@ -239,6 +239,31 @@ fn extrapolated_blend_uses_nearest_pair_for_velocity_and_player_pose() {
 }
 
 #[test]
+fn preload_registered_blend_waits_for_unique_inputs_without_starting_playback() {
+    for shared in [false, true] {
+        let (lua, ctx) = setup();
+        lua.globals().set("sharedWindows", shared).unwrap();
+        lua.globals().set("preloadOnly", true).unwrap();
+        start_blend_for(&lua, false);
+        let sched = lua.app_data_ref::<scheduler::SchedulerRef>().unwrap().clone();
+        let pump = || {
+            let report = scheduler::step(&lua, &sched, std::time::Instant::now(), std::time::Duration::from_millis(100));
+            assert!(report.errors.is_empty(), "{:?}", report.errors);
+        };
+        pump();
+        let inputs: &[&str] = if shared { &["Shared"] } else { &["Idle","Walk","Run"] };
+        assert_eq!(ctx.borrow().effects.get("animation_requests").and_then(Json::as_array).map(Vec::len), Some(inputs.len()));
+        for &name in inputs {
+            lua.load("assert(not finished)").exec().unwrap();
+            complete(&lua, name, clip(4.));
+            pump();
+            assert_eq!(lua.globals().get::<mlua::Table>("seen").unwrap().get::<usize>(name).unwrap(), 1);
+        }
+        lua.load("assert(finished and not movement.IsPlaying and seen[graphId] == 1)").exec().unwrap();
+    }
+}
+
+#[test]
 fn blend_admission_counts_unique_sources_and_never_queues_a_partial_graph() {
     for player in [false, true] {
         for shared in [false, true] {
@@ -410,6 +435,20 @@ fn start_blend_expression(lua: &Lua, player: bool, expression: &str) {
             if removedPin==pair[1] then blend:RemoveInputPin(pair[1]) end
         end
         local id=game:GetService("AnimationClipProvider"):RegisterAnimationClip(g)
+        if preloadOnly then
+            movement=Instance.new("AnimationPlayer",rig)
+            movement.AutoPlay=false
+            movement.AnimationContent=Content.fromUri(id)
+            graphId=id
+            seen={}
+            task.spawn(function()
+                game:GetService("ContentProvider"):PreloadAsync({id,movement},function(uri,status)
+                    if status==Enum.AssetFetchStatus.Success then seen[uri]=(seen[uri] or 0)+1 end
+                end)
+                finished=true
+            end)
+            return
+        end
         if usePlayer then
             movement=Instance.new("AnimationPlayer",rig)
             movement.AnimationContent=Content.fromUri(id)

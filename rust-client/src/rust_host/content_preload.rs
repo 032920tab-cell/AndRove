@@ -40,6 +40,29 @@ impl Batch {
         Ok(())
     }
 
+    fn include_graph_inputs(&mut self, lua: &Lua) -> mlua::Result<()> {
+        let Some(store) = lua.app_data_ref::<Store>() else { return Ok(()) };
+        if store.local_graphs.is_empty() { return Ok(()); }
+        // Registered graphs are already resident, but their source clips
+        // need not be. Follow the same connected inputs as playback. The
+        // batch URI index bounds traversal and deduplicates shared windows.
+        let mut cursor = 0;
+        while cursor < self.rows.len() {
+            let (uri, kind) = &self.rows[cursor];
+            cursor += 1;
+            if !matches!(kind, Source::Animation | Source::Unknown) { continue; }
+            let Some(graph) = store.local_graphs.get(uri) else { continue };
+            let Some(source) = graph.source() else { continue };
+            self.add(source.id, Source::Animation)?;
+            if let Some(blend) = source.blend {
+                for (_, id, _) in blend.stops.into_iter().skip(1) {
+                    self.add(id, Source::Animation)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn node(&mut self, ctx: &WorldRef, id: &str) -> mlua::Result<()> {
         use crate::rust_host::reflection;
         let w = ctx.borrow();
@@ -184,6 +207,7 @@ pub(crate) fn getter(lua: &Lua, ctx: &WorldRef, _: &str, key: &str) -> mlua::Res
             for item in items.sequence_values::<Value>() {
                 batch.collect(&ctx, item?)?;
             }
+            batch.include_graph_inputs(lua)?;
             let list = lua.create_table_with_capacity(batch.rows.len(), 0)?;
             // A later item or reentrant callback can evict an earlier result.
             // Keep terminal statuses with this batch until its first pass.
