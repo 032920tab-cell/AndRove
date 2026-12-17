@@ -5,6 +5,36 @@
 use super::*;
 
 #[test]
+fn crossed_mesh_edges_separate_along_their_common_normal() {
+    let bar = geometry::FixedGeometry::from_hulls(vec![(0..8).map(|i| [
+        if i & 1 == 0 { -4. } else { 4. },
+        if i & 2 == 0 { -0.5 } else { 0.5 },
+        if i & 4 == 0 { -0.5 } else { 0.5 },
+    ]).collect()]);
+    let fixed = geometry::PosedPrimitive {
+        position:[0.;3], rotation:IDENTITY_ROT, size:[8.,1.,1.], shape:1,
+    };
+    let n = [0.,-0.6,0.8];
+    // Both bars project to a half-width of 0.7 on the edge cross product.
+    for offset in [1.2,1.4,1.5] {
+        let tilted = geometry::PosedPrimitive {
+            position:scale3(n,offset), rotation:[0.,0.8,0.6,0.8,-0.36,0.48,0.6,0.48,-0.64], ..fixed
+        };
+        for (a,b,sign) in [(&tilted,&fixed,1.),(&fixed,&tilted,-1.)] {
+            let hit = mesh_pair_contact(a,b,&bar,&bar);
+            if offset >= 1.4 {
+                assert!(hit.is_none_or(|(_,depth)| depth <= 1e-7));
+                continue;
+            }
+            let (face,depth) = hit.expect("missing edge contact");
+            assert!((depth-0.2).abs()<1e-6, "wrong edge separation {depth}");
+            assert!(len3(sub3(face.normal,scale3(n,sign)))<1e-6);
+            assert!(len3(sub3(face.point,[-0.1,-0.44,0.42]))<1e-5, "{:?}", face.point);
+        }
+    }
+}
+
+#[test]
 fn moving_mesh_pair_uses_shorter_rotated_face_in_either_order() {
     let cube = || geometry::FixedGeometry::from_hulls(vec![(0..8).map(|i| [
         if i & 1 == 0 { -1. } else { 1. },

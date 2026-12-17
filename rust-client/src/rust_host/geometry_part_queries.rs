@@ -1093,6 +1093,22 @@ fn geometry_overlap_checks_each_disconnected_surface_for_containment() {
 }
 
 #[test]
+fn compound_edge_search_stops_at_shared_work_limit() {
+    let bars = FixedGeometry::from_hulls((0..32).map(|i| {
+        let (s,c) = (i as f64 * 0.07).sin_cos();
+        (0..8).map(|j| {
+            let x = if j & 1 == 0 { -2. } else { 2. };
+            let y = if j & 2 == 0 { -0.5 } else { 0.5 };
+            [x*c-y*s, x*s+y*c, 3.*i as f64 + if j & 4 == 0 { -0.5 } else { 0.5 }]
+        }).collect()
+    }).collect());
+    assert!(bars.water_faces().is_some());
+    let mut work = 0;
+    assert!(bars.exit_along_edges(&bars,f64::INFINITY,&mut work).is_none());
+    assert!(work > WORK_LIMIT);
+}
+
+#[test]
 fn embedded_ball_uses_nearest_hull_plane_and_respects_other_pieces() {
     let cube = |x: f64| (0..8).map(|i| [
         x + if i & 1 == 0 { -1. } else { 1. },
@@ -1506,22 +1522,72 @@ impl FixedGeometry {
         // the translation also moves the witness back onto the fixed hull.
         let reverse = target.exit_along_faces(self, limit, &mut work)
             .map(|(point,n,depth)| (sub3(point,scale3(n,depth)), scale3(n,-1.), depth));
-        reverse.or(direct).filter(|(_,_,depth)| *depth > 1e-7)
+        let face = reverse.or(direct);
+        let limit = face.map_or(f64::INFINITY, |(_,_,depth)| depth);
+        if limit <= 1e-7 { return None; }
+        self.exit_along_edges(target, limit, &mut work)
+            .or(face).filter(|(_,_,depth)| *depth > 1e-7)
     }
 
-    fn exit_along_faces(&self, target: &Self, mut limit: f64, work: &mut usize)
+    fn exit_along_edges(&self, target: &Self, limit: f64, work: &mut usize)
         -> Option<(V3,V3,f64)>
+    {
+        // Opposite directions represent the same edge. Keep the list
+        // bounded by the shared query budget, including deduplication.
+        let directions = |faces: &[[V3;3]], work: &mut usize| -> Option<Vec<V3>> {
+            let mut dirs = Vec::new();
+            for &[a,b,c] in faces {
+                for edge in [sub3(b,a),sub3(c,b),sub3(a,c)] {
+                    charge(work,dirs.len()+1).ok()?;
+                    let len = length3(edge);
+                    if len <= 1e-12 { continue; }
+                    let unit = scale3(edge,1./len);
+                    if !dirs.iter().any(|&d| length3(cross(d,unit)) < 1e-10) {
+                        dirs.push(unit);
+                    }
+                }
+            }
+            Some(dirs)
+        };
+        let left = directions(self.water_faces()?,work)?;
+        let right = directions(target.water_faces()?,work)?;
+        let Geometry::Hulls(fixed) = &target.0.geometry else { return None };
+        let vertices: usize = fixed.iter().map(Vec::len).sum();
+        let axes = left.iter().flat_map(|&a| right.iter().map(move |&b| cross(a,b)))
+            .filter_map(|axis| {
+                let len = length3(axis);
+                (len > 1e-10).then(|| scale3(axis,1./len))
+            }).flat_map(|n| [n,scale3(n,-1.)]);
+        // Each target piece provides its own support plane. An edge
+        // direction from a triangle diagonal still has to pass the
+        // geometric contact and clearance checks below.
+        let planes = axes.flat_map(|n| fixed.iter().map(move |h|
+            (Piece::Hull(h).support(n), n)));
+        charge(work,left.len().saturating_mul(right.len())
+            .saturating_mul(vertices.saturating_mul(2))).ok()?;
+        self.exit_along_planes(target,limit,work,planes)
+    }
+
+    fn exit_along_faces(&self, target: &Self, limit: f64, work: &mut usize)
+        -> Option<(V3,V3,f64)>
+    {
+        let faces = target.water_faces()?;
+        charge(work, faces.len()).ok()?;
+        let planes = faces.iter().filter_map(|&[a,b,c]| {
+            let axis = cross(sub3(b,a),sub3(c,a));
+            let len = length3(axis);
+            (len > 1e-12).then(|| (a,scale3(axis,1./len)))
+        });
+        self.exit_along_planes(target,limit,work,planes)
+    }
+
+    fn exit_along_planes(&self, target: &Self, mut limit: f64, work: &mut usize,
+        planes: impl Iterator<Item=(V3,V3)>) -> Option<(V3,V3,f64)>
     {
         let Geometry::Hulls(moving) = &self.0.geometry else { return None };
         let Geometry::Hulls(fixed) = &target.0.geometry else { return None };
-        let faces = target.water_faces()?;
-        charge(work, faces.len()).ok()?;
         let mut best = None;
-        for &[a,b,c] in faces {
-            let axis = cross(sub3(b,a),sub3(c,a));
-            let len = length3(axis);
-            if len <= 1e-12 { continue; }
-            let n = scale3(axis,1./len);
+        for (a,n) in planes {
             for hull in moving {
                 charge(work,hull.len()).ok()?;
                 let low = Piece::Hull(hull).support(scale3(n,-1.));
