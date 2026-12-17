@@ -305,6 +305,49 @@ fn parse_agent_parameters(value: Option<Value>) -> mlua::Result<AgentParameters>
 }
 
 #[test]
+fn object_value_keeps_computed_path_alive_until_last_reference_is_removed() -> mlua::Result<()> {
+    let (lua, ctx, _sched) = super::pathfinding_tests::setup();
+    lua.load(r#"
+        service=game:GetService("PathfindingService")
+        workspace.Terrain:FillBlock(CFrame.new(0,-2,0),Vector3.new(64,4,16),Enum.Material.Grass)
+        local path=service:CreatePath()
+        path:ComputeAsync(Vector3.new(-20,1,0),Vector3.new(20,1,0))
+        assert(path.Status==Enum.PathStatus.Success)
+        count=#path:GetWaypoints()
+        first=Instance.new("ObjectValue",workspace)
+        first.Value=path
+        second=first:Clone()
+        function churn()
+            for i=1,64 do service:CreatePath() end
+        end
+    "#).exec()?;
+    let collect = || -> mlua::Result<()> {
+        lua.gc_collect()?;
+        lua.gc_collect()?;
+        lua.load("churn()").exec()
+    };
+    collect()?;
+    lua.load(r#"
+        assert(first.Value and first.Value==second.Value,"lost referenced path")
+        assert(#first.Value:GetWaypoints()==count)
+        first.Value=nil
+    "#).exec()?;
+    collect()?;
+    lua.load(r#"
+        assert(second.Value and second.Value.Status==Enum.PathStatus.Success)
+        assert(second.Value:CheckOcclusionAsync(1)==-1)
+        second.Value=service:CreatePath()
+    "#).exec()?;
+    let replacement = registry(&lua)?.borrow().next_id;
+    collect()?;
+    assert!(!ctx.borrow().nodes.is_live("__path_1"));
+    lua.load("assert(second.Value.Status==Enum.PathStatus.NoPath); second:Destroy()").exec()?;
+    collect()?;
+    assert!(!ctx.borrow().nodes.is_live(&format!("__path_{replacement}")));
+    Ok(())
+}
+
+#[test]
 fn held_path_bursts_bound_handle_probes_and_recover_after_gc() -> mlua::Result<()> {
     let (lua, ctx, _sched) = super::pathfinding_tests::setup();
     lua.gc_stop();
@@ -402,6 +445,23 @@ fn prune_paths(lua: &Lua, ctx: &WorldRef, reg: &PathRegistry) -> mlua::Result<()
                 || signals::has_listeners(lua, ctx, &id, "property:Status")?;
             if !has_listeners && ctx.borrow().live_children(&id).is_empty() {
                 removable.push(id);
+            }
+        }
+        // ObjectValue holds an instance ID, not a Lua handle. Check the
+        // indexed holders once per sweep, only if we might delete a path.
+        if !removable.is_empty() {
+            let world = ctx.borrow();
+            let mut protected = HashSet::new();
+            for holder in world.nodes.class_ids_unordered(&["ObjectValue"]) {
+                if !world.nodes.is_live(&holder) { continue; }
+                let Some(value) = read_prop_non_materializing(&world,&holder,"ObjectValue","Value")
+                    else { continue };
+                let Some(id) = value.as_str().or_else(|| value.get("$ref")?.as_str())
+                    else { continue };
+                if id.starts_with("__path_") { protected.insert(id.to_owned()); }
+            }
+            if !protected.is_empty() {
+                removable.retain(|id| !protected.contains(id));
             }
         }
         if !removable.is_empty() {
