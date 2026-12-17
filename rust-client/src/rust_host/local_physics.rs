@@ -3975,7 +3975,9 @@ fn run_simulation(
     let mut nearby = physics_walk::Nearby::default();
     nearby.water = water.as_ref().map(|w| w.terrain);
     let surface_rows = state_rc.borrow().surfaces.rows.clone();
-    let mut visited_members = HashSet::<String>::new();
+    let mut visited_members = HashSet::<&str, foldhash::fast::RandomState>::default();
+    let mut connected = Vec::new();
+    let mut seen = HashSet::default();
     let mut goal_parts = Vec::new();
     let mut deadlines = Vec::new();
     let mut passive_positions = position::Observers::new();
@@ -3992,13 +3994,14 @@ fn run_simulation(
         if assemblies.len() >= assembly_limit {
             break;
         }
-        let mut connected = graph.connected(cand_id, true).unwrap_or_default();
-        connected.retain(|m| root_set.contains_key(m.as_str()));
-        for m in &connected {
-            visited_members.insert(m.clone());
-        }
+        seen.clear();
+        // An incomplete joint leaves the output empty. Never treat the
+        // traversal's partial visited set as solved members.
+        let _ = graph.connected_into(cand_id, &mut seen, &mut connected);
+        connected.retain(|m| root_set.contains_key(*m));
+        visited_members.extend(connected.iter().copied());
         let count = connected.len() + 1;
-        let component = || std::iter::once(cand_id).chain(connected.iter().map(String::as_str));
+        let component = || std::iter::once(cand_id).chain(connected.iter().copied());
         // A loose candidate already passed the filter and Anchored check
         // in the current sample. A Humanoid callback may have edited it.
         if (count > 1 || ctx.borrow().nodes.epoch() != sampled_epoch)
@@ -4402,6 +4405,8 @@ fn run_simulation(
         });
     }
 
+    drop(connected);
+    drop(seen);
     // Filtered steps select whole rigid assemblies. Expand fixed
     // components lazily, once for both mechanical joints and drives.
     let mut selected_pins = None;
@@ -8473,14 +8478,14 @@ fn in_world_root_except(w: &world::World, start: &str, ancestor: &str, exclude: 
     false
 }
 
-fn choose_assembly_root(ctx: &world::WorldRef, first: &str, members: &[String]) -> String {
+fn choose_assembly_root(ctx: &world::WorldRef, first: &str, members: &[&str]) -> String {
     if let Ok(root) = geometry::mass_assembly_root(ctx, members, first) {
         return root;
     }
     // A partial snapshot can lack RootPriority or Massless.
     let mut best_id = first.to_owned();
     let mut best_score = (i64::MIN, -1.0f64);
-    for id in std::iter::once(first).chain(members.iter().map(String::as_str)) {
+    for id in std::iter::once(first).chain(members.iter().copied()) {
         let prio = read_number(ctx, id, "RootPriority").unwrap_or(0.0) as i64;
         let vol = read_part_size(ctx, id)
             .map(|s| s[0] * s[1] * s[2])

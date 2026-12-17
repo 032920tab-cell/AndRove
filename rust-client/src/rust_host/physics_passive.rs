@@ -39,7 +39,7 @@ impl PassiveIndex {
         ctx: &world::WorldRef,
         scan: &'a WorkspaceScan,
         parts: &[&DynamicPart],
-        welded: &HashSet<String>,
+        welded: &HashSet<&str, foldhash::fast::RandomState>,
     ) -> Passives<'a> {
         if parts.is_empty() {
             return Passives::default();
@@ -191,9 +191,9 @@ mod tests {
             }
             let scene = sample_scene(&ctx, &scan, &mut state.borrow_mut());
             let passive: Vec<_> = scene.dynamic.iter().take(n).collect();
-            let mut welded = HashSet::new();
+            let mut welded = HashSet::default();
             if iteration % 3 == 2 {
-                welded.insert(scan.parts[scene.dynamic[30].index].to_string());
+                welded.insert(scan.parts[scene.dynamic[30].index].as_ref());
             }
             let index = PassiveIndex::prepare(&scene, &ctx, &scan, &passive, &welded);
             let rows: Vec<_> = passive

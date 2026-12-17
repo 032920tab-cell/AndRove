@@ -7,7 +7,7 @@ use mlua::{Lua, MultiValue, Value};
 use serde_json::{json, Value as Json};
 use std::{
     cell::RefCell,
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashMap, HashSet},
     rc::{Rc, Weak},
 };
 
@@ -1364,13 +1364,17 @@ impl Graph {
     }
 
     pub fn connected(&self, id: &str, recursive: bool) -> mlua::Result<Vec<String>> {
-        self.collect_connected(id, recursive, &mut HashSet::default(), str::to_owned, None)
+        let mut parts = Vec::new();
+        self.collect_connected(id, recursive, &mut HashSet::default(), &mut parts, None)?;
+        Ok(parts.into_iter().map(str::to_owned).collect())
     }
 
     /// Predict the fragment left by removing one joint, including redundant
     /// links that would become active when the spanning tree changes.
     pub(crate) fn without_joint(&self, id: &str, joint: &str) -> mlua::Result<Vec<String>> {
-        self.collect_connected(id, true, &mut HashSet::default(), str::to_owned, Some(joint))
+        let mut parts = Vec::new();
+        self.collect_connected(id, true, &mut HashSet::default(), &mut parts, Some(joint))?;
+        Ok(parts.into_iter().map(str::to_owned).collect())
     }
 
     /// Components of the same rigid graph are disjoint. The solver keeps
@@ -1380,23 +1384,36 @@ impl Graph {
         id: &'a str,
         covered: &mut HashSet<&'a str, foldhash::fast::RandomState>,
     ) -> mlua::Result<Vec<&'a str>> {
-        self.collect_connected(id, true, covered, |id| id, None)
+        let mut parts = Vec::new();
+        self.connected_into(id, covered, &mut parts)?;
+        Ok(parts)
     }
 
-    fn collect_connected<'a, T>(
+    pub(crate) fn connected_into<'a>(
+        &'a self,
+        id: &'a str,
+        covered: &mut HashSet<&'a str, foldhash::fast::RandomState>,
+        parts: &mut Vec<&'a str>,
+    ) -> mlua::Result<()> {
+        self.collect_connected(id, true, covered, parts, None)
+    }
+
+    fn collect_connected<'a>(
         &'a self,
         id: &'a str,
         recursive: bool,
         seen: &mut HashSet<&'a str, foldhash::fast::RandomState>,
-        save: impl Fn(&'a str) -> T,
+        result: &mut Vec<&'a str>,
         omit: Option<&str>,
-    ) -> mlua::Result<Vec<T>> {
+    ) -> mlua::Result<()> {
+        result.clear();
         if !self.incident.contains_key(id) || !seen.insert(id) {
-            return Ok(Vec::new());
+            return Ok(());
         }
-        let mut result = Vec::new();
-        let mut queue = VecDeque::from([id]);
-        while let Some(next) = queue.pop_front() {
+        // Discovery order is BFS order. Consume the output as the queue.
+        let mut next = id;
+        let mut cursor = 0;
+        loop {
             for index in self.incident.get(next).into_iter().flatten() {
                 let e = &self.edges[*index];
                 if !e.rigid || omit == Some(e.id.as_str()) {
@@ -1406,9 +1423,10 @@ impl Graph {
                 // like an inactive joint in Roblox. Unknown joint state (no
                 // Enabled received) still fails rather than being guessed.
                 if let Some(error) = &e.error {
-                    if error.to_string().contains("joint endpoint is unresolved") {
+                    if error.contains("joint endpoint is unresolved") {
                         continue;
                     }
+                    result.clear();
                     return Err(err(format!("connected parts unavailable: {error}")));
                 }
                 if !e.active && !(omit.is_some() && e.connected) {
@@ -1421,15 +1439,15 @@ impl Graph {
                 };
                 if let Some(other) = other {
                     if seen.insert(other) {
-                        result.push(save(other));
-                        if recursive {
-                            queue.push_back(other);
-                        }
+                        result.push(other);
                     }
                 }
             }
+            if !recursive || cursor == result.len() { break; }
+            next = result[cursor];
+            cursor += 1;
         }
-        Ok(result)
+        Ok(())
     }
     pub(crate) fn edge(&self, id: &str) -> Option<&Edge> {
         self.by_id.get(id).map(|slot| &self.edges[*slot])
@@ -2288,6 +2306,33 @@ mod graph_cache_tests {
             World::from_snapshot(&json!({"version":1,"sequence":7,"nodes":[]}), None)
                 .unwrap(),
         ))
+    }
+
+    #[test]
+    fn reusable_walk_discards_partial_chain_and_preserves_breadth_first_order() {
+        let mut graph = Graph::build_in_world(&empty_world().borrow(), Scope::Rigid).unwrap();
+        for (a, b) in [("a","b"), ("b","c"), ("x","y"), ("y","z"), ("x","w")] {
+            let slot = graph.edges.len();
+            add_incident(&mut graph.incident, a, slot);
+            add_incident(&mut graph.incident, b, slot);
+            graph.edges.push(Edge {
+                a: Some(a.into()), b: Some(b.into()), active: true, rigid: true,
+                ..blank_edge()
+            });
+        }
+        graph.edges[1].error = Some("joint Enabled state is unavailable".into());
+        let mut seen = HashSet::default();
+        let mut parts = Vec::with_capacity(8);
+        let storage = parts.as_ptr();
+        assert!(graph.connected_into("a", &mut seen, &mut parts).is_err());
+        assert!(parts.is_empty());
+        seen.clear();
+        graph.connected_into("x", &mut seen, &mut parts).unwrap();
+        assert_eq!(parts, ["y", "w", "z"]);
+        assert_eq!(parts.as_ptr(), storage);
+        assert_eq!(graph.connected("x", false).unwrap(), ["y", "w"]);
+        graph.connected_into("z", &mut seen, &mut parts).unwrap();
+        assert!(parts.is_empty());
     }
 
     fn actor_topology_world() -> World {

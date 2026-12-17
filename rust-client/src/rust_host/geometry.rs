@@ -5128,13 +5128,13 @@ pub(crate) fn root_score(ctx: &WorldRef, candidate: &str) -> mlua::Result<RootSc
     Ok((anchored, !massless, priority, area))
 }
 
-pub(crate) fn mass_assembly_root(ctx: &WorldRef, members: &[String], id: &str) -> mlua::Result<String> {
+pub(crate) fn mass_assembly_root(ctx: &WorldRef, members: &[impl AsRef<str>], id: &str) -> mlua::Result<String> {
     choose_root(ctx, members, id, |part| root_score(ctx, part)).or_else(|error| {
         // Partial snapshots may lack tie-breakers such as priority or size.
         // Only resolve a winner if the higher-ranking fields prove it.
         let mut winner = None;
         let mut tied = false;
-        for part in members.iter().map(String::as_str).chain(std::iter::once(id)) {
+        for part in members.iter().map(AsRef::as_ref).chain(std::iter::once(id)) {
             let anchored = part_mass_properties::anchored(ctx, part)?;
             let massive = !world::get_property(ctx, part, "Massless")?
                 .as_bool().ok_or_else(|| err("assembly Massless state is unavailable"))?;
