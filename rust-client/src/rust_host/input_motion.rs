@@ -102,49 +102,6 @@ pub(super) fn recalibrate(
     Ok(MultiValue::new())
 }
 
-fn key(ctx: &WorldRef, id: &str, field: &str) -> Option<&'static str> {
-    let v = world::stored_property(ctx, id, field)?;
-    let item = &v["$enum"];
-    if let Some(n) = item["value"].as_i64().or_else(|| v.as_i64()) {
-        return enums::catalog_name("KeyCode", n);
-    }
-    let name = item["name"].as_str().or_else(|| v.as_str())?;
-    enums::catalog_iter("KeyCode")?
-        .find(|(k, _)| *k == name)
-        .map(|(k, _)| k)
-}
-
-fn scaled<const N: usize>(
-    ctx: &WorldRef,
-    id: &str,
-    mut v: [f64; N],
-    scale: f64,
-    composite: bool,
-) -> Option<[f64; N]> {
-    if composite && world::stored_property(ctx, id, "ClampMagnitudeToOne") != Some(json!(false)) {
-        let norm = v.iter().fold(0_f64, |a, b| a.hypot(*b)).max(1.);
-        for n in &mut v {
-            *n /= norm;
-        }
-    }
-    let (field, tag) = if N == 2 {
-        ("Vector2Scale", "$vector2")
-    } else {
-        ("Vector3Scale", "$vector3")
-    };
-    let factors = world::stored_property(ctx, id, field);
-    for (i, n) in v.iter_mut().enumerate() {
-        *n *= scale
-            * factors
-                .as_ref()
-                .and_then(|f| f[tag][i].as_f64())
-                .unwrap_or(1.);
-        if !(*n as f32).is_finite() {
-            return None;
-        }
-    }
-    Some(v)
-}
 
 fn value(ctx: &WorldRef, id: &str, kind: i64, s: &Sample, zero: Neutral) -> Option<Json> {
     let axis = |field: &str| {

@@ -7,6 +7,7 @@ use mlua::Result;
 #[derive(Default)]
 pub(super) struct Pad {
     pub inputs: BTreeMap<i32, String>,
+    pub sticks: [[f64;2];2],
     stick: Option<&'static str>,
 }
 
@@ -55,15 +56,23 @@ pub(super) fn code(lua: &Lua, key: &str) -> Result<i32> {
 
 pub(super) fn disconnect_all(lua: &Lua, ctx: &WorldRef, service: &str) -> Result<()> {
     let data = state(lua)?;
-    let cancels = data
+    let mut cancels = data
         .borrow()
         .contacts
         .values()
         .filter(|c| slot(&c.input_type).is_some())
         .map(|c| json!({"input_type":c.input_type, "key_code":c.key, "phase":"cancel"}))
         .collect::<Vec<_>>();
-    if !cancels.is_empty() {
-        action_with_origin(lua, ctx, &Json::Array(cancels), true)?;
+    for (slot,pad) in &data.borrow().gamepads {
+        for (i,xy) in pad.sticks.iter().enumerate() {
+            if *xy != [0.;2] {
+                cancels.push(json!({"input_type":format!("Gamepad{}",slot+1),
+                    "key_code":format!("Thumbstick{}",i+1),"phase":"cancel","position":[0,0,0]}));
+            }
+        }
+    }
+    for chunk in cancels.chunks(MAX_BATCH) {
+        action_with_origin(lua, ctx, &Json::Array(chunk.to_vec()), true)?;
     }
     let (disconnected, preferred_changed) = {
         let mut state = data.borrow_mut();

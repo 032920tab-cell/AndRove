@@ -37,6 +37,62 @@ fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<SchedulerRef> {
 }
 
 #[test]
+fn directional_actions_follow_held_keys_modifiers_and_thumbstick_disconnect() -> mlua::Result<()> {
+    let lua = Lua::new();
+    let ctx = fixture();
+    crate::rust_host::install_bindings(&lua,&ctx)?;
+    lua.load(r#"
+        local c=Instance.new("InputContext",game)
+        local function bind(kind)
+            local a=Instance.new("InputAction",c)
+            a.Type=kind
+            return a,Instance.new("InputBinding",a)
+        end
+        local t,k=Enum.InputActionType,Enum.KeyCode
+        fly,b=bind(t.Direction3D)
+        b.Up,b.Forward,b.Backward=k.E,k.W,k.S
+        b.ClampMagnitudeToOne=false
+        b.Vector3Scale=Vector3.new(1,2,3)
+        throttle,b=bind(t.Direction1D)
+        b.Up,b.Down,b.Scale=k.W,k.S,2
+        boost,b=bind(t.Bool)
+        b.KeyCode,b.PrimaryModifier,b.SecondaryModifier=k.E,k.W,k.S
+        Instance.new("InputBinding",boost).KeyCode=k.F
+        aim,b=bind(t.Direction2D)
+        b.KeyCode=k.Thumbstick1
+        b.Deadzone=NumberRange.new(0.25,1)
+        b.ResponseCurve=2
+    "#).exec()?;
+    let key=|code:&str,phase:&str|input::action(&lua,&ctx,&json!([{
+        "input_type":"Keyboard","key_code":code,"phase":phase
+    }]));
+    key("E","begin")?;
+    key("W","begin")?;
+    lua.load("assert(not boost:GetState() and throttle:GetState()==2 and fly:GetState()==Vector3.new(0,2,-3))").exec()?;
+    key("S","begin")?;
+    lua.load("assert(boost:GetState() and throttle:GetState()==0 and fly:GetState().Z==0)").exec()?;
+    key("F","begin")?;
+    key("W","end")?;
+    lua.load("assert(boost:GetState() and throttle:GetState()==-2 and fly:GetState().Z==3)").exec()?;
+    key("F","end")?;
+    lua.load("assert(not boost:GetState())").exec()?;
+    input::update_capabilities(&lua,&json!({"GamepadEnabled":true}))?;
+    let stick=|pad:&str,x:f64|input::action(&lua,&ctx,&json!([{
+        "input_type":pad,"key_code":"Thumbstick1","phase":"change","position":[x,0,0]
+    }]));
+    stick("Gamepad1",0.2)?;
+    lua.load("assert(aim:GetState().Magnitude==0)").exec()?;
+    stick("Gamepad1",0.625)?;
+    lua.load("assert(aim:GetState().X==0.25)").exec()?;
+    stick("Gamepad2",-1.)?;
+    lua.load("assert(aim:GetState().X==-1)").exec()?;
+    stick("Gamepad2",0.)?;
+    lua.load("assert(aim:GetState().X==0.25)").exec()?;
+    input::update_capabilities(&lua,&json!({"GamepadEnabled":false}))?;
+    lua.load("assert(aim:GetState().Magnitude==0 and throttle:GetState()==-2)").exec()
+}
+
+#[test]
 fn gamepad_navigation_permissions_are_local_and_do_not_connect_devices() -> mlua::Result<()> {
     for _ in 0..2 {
         let lua = Lua::new();

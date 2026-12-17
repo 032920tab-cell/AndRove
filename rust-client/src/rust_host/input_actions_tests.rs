@@ -263,7 +263,8 @@ fn direction2d_composite_binding_sums_held_directions() -> mlua::Result<()> {
     let fired = input_actions::dispatch_key(&ctx, "W", true, false, &|k| k == "W");
     assert_eq!(fired, vec![("move".to_string(), json!({"$vector2":[0.0, 1.0]}))]);
     let fired = input_actions::dispatch_key(&ctx, "D", true, false, &|k| k == "W" || k == "D");
-    assert_eq!(fired, vec![("move".to_string(), json!({"$vector2":[1.0, 1.0]}))]);
+    let diagonal = 1. / 2_f64.sqrt();
+    assert_eq!(fired, vec![("move".to_string(), json!({"$vector2":[diagonal, diagonal]}))]);
     let fired = input_actions::dispatch_key(&ctx, "W", false, false, &|k| k == "D");
     assert_eq!(fired, vec![("move".to_string(), json!({"$vector2":[1.0, 0.0]}))]);
     let fired = input_actions::dispatch_key(&ctx, "D", false, false, &|_| false);

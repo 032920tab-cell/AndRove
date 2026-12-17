@@ -179,13 +179,54 @@ fn context_actions(lua: &Lua, ctx: &WorldRef, id: &str, _args: MultiValue) -> ml
     Ok(out)
 }
 
-fn key_name(value: &Json) -> Option<String> {
-    value
-        .get("$enum")
-        .and_then(|e| e.get("name"))
-        .and_then(Json::as_str)
-        .map(str::to_owned)
+fn key(ctx: &WorldRef, id: &str, field: &str) -> Option<&'static str> {
+    let v = world::stored_property(ctx, id, field)?;
+    let item = &v["$enum"];
+    if let Some(n) = item["value"].as_i64().or_else(|| v.as_i64()) {
+        return enums::catalog_name("KeyCode", n);
+    }
+    let name = item["name"].as_str().or_else(|| v.as_str())?;
+    enums::catalog_iter("KeyCode")?
+        .find(|(k, _)| *k == name)
+        .map(|(k, _)| k)
 }
+
+fn scaled<const N: usize>(
+    ctx: &WorldRef,
+    id: &str,
+    mut v: [f64; N],
+    scale: f64,
+    composite: bool,
+) -> Option<[f64; N]> {
+    if composite && world::stored_property(ctx, id, "ClampMagnitudeToOne") != Some(json!(false)) {
+        let norm = v.iter().fold(0_f64, |a, b| a.hypot(*b)).max(1.);
+        for n in &mut v {
+            *n /= norm;
+        }
+    }
+    let (field, tag) = if N == 2 {
+        ("Vector2Scale", "$vector2")
+    } else {
+        ("Vector3Scale", "$vector3")
+    };
+    let factors = world::stored_property(ctx, id, field);
+    for (i, n) in v.iter_mut().enumerate() {
+        *n *= scale
+            * factors
+                .as_ref()
+                .and_then(|f| f[tag][i].as_f64())
+                .unwrap_or(1.);
+        if !(*n as f32).is_finite() {
+            return None;
+        }
+    }
+    Some(v)
+}
+
+#[path = "input_direction.rs"]
+mod direction;
+pub(super) use direction::dispatch;
+
 
 fn action_name(name: &str) -> &str {
     name
@@ -199,6 +240,7 @@ const DIRECTIONS: [(&str, [f64; 2]); 4] = [
     ("Right", [1., 0.]),
 ];
 
+#[cfg(test)]
 /// Drive every enabled InputAction whose bindings cover `key` in `ctx`. Called
 /// from the input bridge for real and synthetic key events, after the key's
 /// own contact was recorded, so `held` reports every key currently down.
@@ -206,78 +248,11 @@ const DIRECTIONS: [(&str, [f64; 2]); 4] = [
 pub fn dispatch_key(
     ctx: &WorldRef,
     key: &str,
-    down: bool,
+    _down: bool,
     repeat: bool,
     held: &dyn Fn(&str) -> bool,
 ) -> Vec<(String, Json)> {
-    let ids = world::ordered_matching_ids(ctx, |class| class == "InputAction");
-    let mut fired = Vec::new();
-    for id in ids {
-        if ctx.borrow().nodes.get(&id).is_none_or(|n| n.destroyed) {
-            continue;
-        }
-        let enabled = world::get_property(ctx, &id, "Enabled")
-            .ok()
-            .and_then(|v| v.as_bool())
-            .unwrap_or(true);
-        if !enabled {
-            continue;
-        }
-        let key_of = |binding: &str, prop: &str| {
-            world::get_property(ctx, binding, prop)
-                .ok()
-                .and_then(|v| key_name(&v))
-        };
-        let kind = action_type(ctx, &id).unwrap_or(0);
-        let action_bindings = bindings(ctx, &id);
-        if kind == 2 {
-            // A Direction2D action with composite key bindings takes the sum
-            // of its held directions (W+D is (1, 1)).
-            let covers = action_bindings.iter().any(|b| {
-                DIRECTIONS
-                    .iter()
-                    .any(|(prop, _)| key_of(b, prop).is_some_and(|k| k == key))
-            });
-            if !covers {
-                continue;
-            }
-            let mut vector = [0f64; 2];
-            for (prop, unit) in DIRECTIONS {
-                let pressed = action_bindings
-                    .iter()
-                    .any(|b| key_of(b, prop).is_some_and(|k| held(&k)));
-                if pressed {
-                    vector[0] += unit[0];
-                    vector[1] += unit[1];
-                }
-            }
-            let value = json!({"$vector2": vector});
-            let previous = read_state(ctx, &id).ok();
-            if previous.as_ref() == Some(&value) && !repeat {
-                continue;
-            }
-            if write_state(ctx, &id, 2, value.clone()).is_ok() {
-                fired.push((id, value));
-            }
-            continue;
-        }
-        if kind != 0 {
-            continue;
-        }
-        let matched = action_bindings
-            .iter()
-            .any(|b| key_of(b, "KeyCode").is_some_and(|k| k == key));
-        if !matched {
-            continue;
-        }
-        let pressed = read_state(ctx, &id).ok().and_then(|v| v.as_bool()).unwrap_or(false);
-        if pressed == down && !repeat {
-            continue;
-        }
-        let _ = write_state(ctx, &id, 0, json!(down));
-        fired.push((id, json!(down)));
-    }
-    fired
+    dispatch(ctx,key,repeat,held,&|_| [0.;2])
 }
 
 #[path = "input_motion.rs"]

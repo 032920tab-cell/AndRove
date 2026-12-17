@@ -743,6 +743,13 @@ fn action_with_origin(
             if let Some((slot, code)) = controller {
                 let pad = s.gamepads.entry(slot).or_default();
                 pad.inputs.entry(code).or_insert_with(|| id.clone());
+                if stick {
+                    pad.sticks[(code-1016) as usize] = if matches!(state_name.as_str(),"End"|"Cancel") {
+                        [0.;2]
+                    } else {
+                        [0,1].map(|i| event["position"][i].as_f64().unwrap_or(0.))
+                    };
+                }
                 if code == 1016 {
                     stick_direction = pad.direction(&event, &state_name);
                 }
@@ -892,22 +899,21 @@ fn action_with_origin(
         } else if input_type == "Keyboard" && ready && matches!(key.as_str(), "BackSlash" | "Up" | "Down" | "Left" | "Right") {
             gui::navigate_gamepad(lua, ctx, u8::MAX, &key, &state_name, &id)?;
         }
-        if input_type == "Keyboard" || (controller.is_some() && state_name != "Change") {
+        if input_type == "Keyboard" || controller.is_some() {
             // Drive the new InputAction API (Pressed/Released/StateChanged).
-            let held_keys: std::collections::HashSet<String> = state(lua)?
-                .borrow()
-                .contacts
-                .values()
-                .filter(|c| c.input_type == input_type)
-                .map(|c| c.key.clone())
-                .collect();
-            for (action, value) in super::input_actions::dispatch_key(
-                ctx,
-                &key,
-                state_name == "Begin",
-                false,
-                &|k| held_keys.contains(k),
-            ) {
+            let changes = {
+                let state=state(lua)?;
+                let state=state.borrow();
+                let analog=|k:&str| {
+                    let i=usize::from(k=="Thumbstick2");
+                    let norm=|v:&[f64;2]| v[0]*v[0]+v[1]*v[1];
+                    state.gamepads.values().map(|pad|pad.sticks[i])
+                        .max_by(|a,b|norm(a).total_cmp(&norm(b))).unwrap_or_default()
+                };
+                super::input_actions::dispatch(ctx,&key,false,
+                    &|k|state.contacts.values().any(|c| c.key==k), &analog)
+            };
+            for (action, value) in changes {
                 if let Some(pressed) = value.as_bool() {
                     super::signals::fire(
                         lua,
