@@ -371,6 +371,40 @@ fn actor_mass_queries_follow_received_and_actor_authored_size_changes() {
     }
 }
 #[test]
+fn inherited_part_shapes_drive_mass_and_inertia_after_receipts() {
+    for shared in [false, true] {
+        for class in ["Part","Seat","SpawnLocation","Platform","SkateboardPlatform","FlagStand"] {
+            let mut p = part("p", 0.);
+            p["class_name"] = json!(class);
+            let mut h = Harness::new(shared, vec![p]);
+            h.run("count=0;workspace.p:GetPropertyChangedSignal('Mass'):Connect(function() count+=1 end)");
+            h.update("p", json!({"shape":0}));
+            let sample = r#"
+                local p=workspace.p
+                local t=p:AngularAccelerationToTorque(Vector3.one)
+                return p.Shape.Value,p:GetMass(),p.AssemblyMass,t.X,count
+            "#;
+            let v = h.run(sample);
+            let mass = 4. * std::f64::consts::PI / 3.;
+            for (i, expected) in [0.,mass,mass,0.4*mass,1.].into_iter().enumerate() {
+                assert!((v[i].as_f64().unwrap()-expected).abs()<1e-5, "{class} shared={shared} index={i} {v}");
+            }
+            h.update("p", json!({"Shape":{"$enum":{"type":"PartType","value":1}}}));
+            let v = h.run(sample);
+            assert_eq!(v[1], json!(8.), "{class} shared={shared} {v}");
+            assert_eq!(v[4], json!(2.), "{class} shared={shared} {v}");
+            h.updates("p", vec![json!({"Shape":0}), json!({"Shape":0}), json!({"Shape":1})]);
+            let v = h.run(sample);
+            assert_eq!(v[4], json!(4.), "numeric shape events: {class} shared={shared} {v}");
+            h.update("p", json!({"Shape":2}));
+            let v = h.run(sample);
+            assert!((v[1].as_f64().unwrap() - 2. * std::f64::consts::PI).abs() < 1e-5);
+            assert_eq!(v[4], json!(5.), "{class} shared={shared} {v}");
+        }
+    }
+}
+
+#[test]
 fn primitive_mass_and_centers_use_shape_geometry() {
     for (class, shape, size, expected, center) in [
         (
