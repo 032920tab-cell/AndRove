@@ -2999,6 +2999,40 @@ fn navigation_culls_remote_mesh_faces_before_budgeting_local_walls() -> mlua::Re
 }
 
 #[test]
+fn camera_obscuring_clips_each_target_at_solid_terrain() -> mlua::Result<()> {
+    let (lua, _) = spatial_test_world(vec![json!({
+        "id":"terrain","class_name":"Terrain","name":"Terrain","parent":"ws",
+        "properties":{"CollisionGeometry":{
+            "kind":"voxel_grid","origin":[0,0,0],"cell_size":[4,4,4],
+            "dimensions":[1,1,1],"occupancy":[true],"materials":[896]
+        }}
+    })]);
+    lua.load(r#"
+        local cam = Instance.new("Camera", workspace)
+        cam.CFrame = CFrame.new(2,2,-8)
+        local t, v = workspace.Terrain, Vector3.new
+        local function wall(x,z)
+            local p = Instance.new("Part", workspace)
+            p.Anchored = true
+            p.Size = v(2,2,2)
+            p.CFrame = CFrame.new(x,2,z)
+            return p
+        end
+        local front, back, side = wall(2,-4), wall(2,8), wall(18,8)
+        local a,b = v(2,2,12), v(22,2,12)
+        local hits = cam:GetPartsObscuringTarget({a,b,a}, {})
+        assert(table.find(hits, front) and table.find(hits, side))
+        assert(not table.find(hits, back), "behind terrain")
+        hits = cam:GetPartsObscuringTarget({a}, {t})
+        assert(#hits == 2 and table.find(hits, back))
+        t:FillBlock(CFrame.new(2,2,2), v(4,4,4), Enum.Material.Air)
+        assert(#cam:GetPartsObscuringTarget({a}, {}) == 2)
+        t:FillBlock(CFrame.new(2,2,2), v(4,4,4), Enum.Material.Rock)
+        assert(not table.find(cam:GetPartsObscuringTarget({a}, {}), back))
+    "#).exec()
+}
+
+#[test]
 fn camera_cutoff_tracks_solid_terrain_edits_water_and_nearer_parts() -> mlua::Result<()> {
     let (lua, _) = spatial_test_world(vec![json!({
         "id":"terrain","class_name":"Terrain","name":"Terrain","parent":"ws",

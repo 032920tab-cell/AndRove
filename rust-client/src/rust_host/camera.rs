@@ -2444,6 +2444,26 @@ fn get_parts_obscuring_target(
         let mut hits = Vec::new();
         let mut mesh_work = 0;
 
+        // Terrain clips line of sight, but is not itself a returned part.
+        for terrain in w.nodes.class_ids_unordered(&["Terrain"]) {
+            if !w.nodes.is_live(&terrain)
+                || !in_root_fast(&w, &terrain, &root, &mut membership)
+                || is_ignored_fast(&w, &terrain, &ignore)
+            {
+                continue;
+            }
+            let Some(trace) = super::geometry::camera_terrain(ctx, &w, &terrain, cam_pos) else {
+                continue;
+            };
+            for seg in &mut segments {
+                if let Some(t) = trace(seg.unit_dir, seg.dist, &mut mesh_work)? {
+                    seg.dist = t;
+                    let end = std::array::from_fn(|i| cam_pos[i] + seg.unit_dir[i] * t);
+                    seg.aabb = CamAabb::from_segment(cam_pos, end);
+                }
+            }
+        }
+
         for part_id in w.nodes.ids() {
             if part_id == root || !w.nodes.is_live(part_id) {
                 continue;
@@ -2651,9 +2671,10 @@ fn get_largest_cutoff_distance(
             }
         }
         for id in terrain {
-            if let Some((t, _, _)) = super::geometry::ray_terrain(
-                ctx, &w, id, origin, unit_dir, cur_limit, true, None, &mut mesh_work,
-            )? {
+            let Some(trace) = super::geometry::camera_terrain(ctx, &w, id, origin) else {
+                continue;
+            };
+            if let Some(t) = trace(unit_dir, cur_limit, &mut mesh_work)? {
                 cur_limit = t;
                 hit_dist = Some(t);
             }

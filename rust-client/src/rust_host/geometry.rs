@@ -3160,11 +3160,26 @@ fn cast_ray_selected(
     }
 }
 
+// Resolve projected collision data once per batch, not once per cast point.
+pub(super) fn camera_terrain<'a>(
+    ctx: &'a WorldRef, world: &'a world::World, id: &'a str, origin: [f64; 3],
+) -> Option<impl Fn([f64; 3], f64, &mut usize) -> mlua::Result<Option<f64>> + 'a> {
+    let data = terrain_geometry(world, id).ok();
+    if data.is_none() && !terrain_voxels::terrain_has_sparse_voxels(ctx, id) {
+        return None;
+    }
+    Some(move |direction, limit, work: &mut usize| {
+        ray_terrain(ctx, world, id, data.as_deref(), origin, direction, limit, true, None, work)
+            .map(|hit| hit.map(|(distance, _, _)| distance))
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
-pub(super) fn ray_terrain(
+fn ray_terrain(
     ctx: &WorldRef,
     world: &world::World,
     id: &str,
+    data: Option<&Json>,
     origin: [f64; 3],
     direction: [f64; 3],
     cur_limit: f64,
@@ -3182,11 +3197,10 @@ pub(super) fn ray_terrain(
         work,
     )?;
     let snap_limit = sparse_hit.as_ref().map_or(cur_limit, |(t, _, _)| *t);
-    let snap_hit = match terrain_geometry(world, id)
-    {
-        Ok(data) => match data.get("kind").and_then(Json::as_str) {
+    let snap_hit = match data {
+        Some(data) => match data.get("kind").and_then(Json::as_str) {
             Some("voxel_grid") => ray_snapshot_with_edits(
-                &data,
+                data,
                 origin,
                 direction,
                 snap_limit,
@@ -3204,7 +3218,7 @@ pub(super) fn ray_terrain(
                 (t, n, material)
             }),
             Some("triangle_mesh") => {
-                let hit = ray_mesh(ctx, id, &data, origin, direction, snap_limit, false,
+                let hit = ray_mesh(ctx, id, data, origin, direction, snap_limit, false,
                     blocked_origin, work)?;
                 hit.map(
                     |(t, n)| {
@@ -3218,7 +3232,7 @@ pub(super) fn ray_terrain(
                 ))
             }
         },
-        Err(_) => None,
+        None => None,
     };
     Ok(match (sparse_hit, snap_hit) {
         (Some(a), Some(b)) => Some(if b.0 < a.0 { b } else { a }),
@@ -3383,7 +3397,8 @@ fn cast_ray_rows<'a>(
                     }
                     let mut blocked = false;
                     let hit = ray_terrain(
-                        ctx, world, id, origin, direction, cur_limit, cf.ignore_water,
+                        ctx, world, id, terrain_geometry(world, id).ok().as_deref(),
+                        origin, direction, cur_limit, cf.ignore_water,
                         cf.require_clear_origin.then_some(&mut blocked), work,
                     )?;
                     if blocked { return Ok(RayScan::Blocked); }
