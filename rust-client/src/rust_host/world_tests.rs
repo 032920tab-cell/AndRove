@@ -2587,6 +2587,66 @@ fn root_globals_follow_replacement_removal_and_restore_after_property_updates() 
 }
 
 #[test]
+fn early_replicated_first_listeners_survive_received_service_handoff() -> mlua::Result<()> {
+    for mapped in [false,true] {
+        check_replicated_first_handoff(mapped)?;
+    }
+    Ok(())
+}
+
+fn check_replicated_first_handoff(mapped: bool) -> mlua::Result<()> {
+    let root = fixture();
+    let setup = |ctx: &WorldRef| -> mlua::Result<_> {
+        let lua = Lua::new();
+        let q = Rc::new(RefCell::new(super::scheduler::Scheduler::new()));
+        super::scheduler::install(&lua, &q)?;
+        super::install_bindings(&lua, ctx)?;
+        let early = super::world::ensure_client_service(&lua, ctx, "ReplicatedFirst")?;
+        let id = instance_id(&early).unwrap();
+        lua.globals().set("first", super::signals::signal(&lua, ctx, &id, "FinishedReplicating")?)?;
+        lua.globals().set("gone", super::signals::signal(&lua, ctx, &id, "DefaultLoadingGuiRemoved")?)?;
+        lua.load(r#"
+            earlyCount, removed, lateCount, resumed = 0, 0, 0, 0
+            task.spawn(function() first:Wait(); resumed += 1 end)
+            first:Connect(function() earlyCount += 1 end)
+            gone:Connect(function() removed += 1 end)
+        "#).exec()?;
+        super::scheduler::step(&lua,&q,std::time::Instant::now(),std::time::Duration::from_millis(100));
+        Ok((lua,q))
+    };
+    let (lua, q) = setup(&root)?;
+    let actor = Rc::new(RefCell::new(root.borrow().fork_for_actor("worker")));
+    let (peer, pq) = setup(&actor)?;
+    let create = json!({"kind":"create","sequence":4,"node":{
+        "id":"received","class_name":"ReplicatedFirst","name":"ReplicatedFirst",
+        "parent":"game","server_owned":true}});
+    let mut delta = json!({"version":1,"delta":true,"sequence":4,"actions":[create]});
+    if mapped {
+        delta["services"] = json!({"ReplicatedFirst":"received"});
+    }
+    super::world::apply_delta_with_lua(&lua,&root,&delta,None)?;
+    super::world::sync_actor_fork_with_lua(&peer,&actor,&root,&[create])?;
+    for (vm,ctx) in [(&lua,&root),(&peer,&actor)] {
+        let received = vm.load("return game:GetService('ReplicatedFirst')").eval::<Value>()?;
+        assert_eq!(instance_id(&received).as_deref(),Some("received"));
+        vm.globals().set("late",super::signals::signal(vm,ctx,"received","FinishedReplicating")?)?;
+        vm.load("late:Connect(function() lateCount += 1 end)").exec()?;
+    }
+    for sequence in [5,6] {
+        super::world::apply_delta_with_lua(&lua,&root,&json!({"version":1,"delta":true,
+            "sequence":sequence,"actions":[],"replicated_first_complete":true}),None)?;
+        super::world::sync_actor_fork_with_lua(&peer,&actor,&root,&[])?;
+        lua.load("game:GetService('ReplicatedFirst'):RemoveDefaultLoadingScreen()").exec()?;
+        for (vm,ctx,queue) in [(&lua,&root,&q),(&peer,&actor,&pq)] {
+            super::services::tick(vm,ctx)?;
+            super::scheduler::step(vm,queue,std::time::Instant::now(),std::time::Duration::from_millis(100));
+            assert_eq!(vm.load("return earlyCount,lateCount,removed,resumed").eval::<(i32,i32,i32,i32)>()?,(1,1,1,1));
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn replicated_first_load_and_dismissal_reach_each_vm_once() -> mlua::Result<()> {
     let snapshot = json!({"version":1,"sequence":0,"initial_replication_complete":false,
         "services":{"ReplicatedFirst":"rf"},"nodes":[

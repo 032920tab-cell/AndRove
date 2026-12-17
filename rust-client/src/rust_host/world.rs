@@ -3413,15 +3413,8 @@ fn clear_received_property_override(node: &mut Node, key: &str) {
 }
 
 fn fire_replicated_first(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
-    let id = {
-        let world = ctx.borrow();
-        if !super::lifecycle::replicated_first_ready(&world) {
-            return Ok(());
-        }
-        world.services.get("ReplicatedFirst").cloned()
-    };
-    if let Some(id) = id {
-        super::signals::fire(lua, ctx, &id, "FinishedReplicating", MultiValue::new())?;
+    if super::lifecycle::replicated_first_ready(&ctx.borrow()) {
+        super::services::fire_loading_event(lua, ctx, "FinishedReplicating")?;
     }
     Ok(())
 }

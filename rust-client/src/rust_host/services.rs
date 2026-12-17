@@ -651,6 +651,24 @@ pub(super) struct LoadingScreen {
     seen: u8,
 }
 
+// Early loading scripts may still be waiting on the local service that
+// GetService returned before the server's container was available.
+pub(super) fn fire_loading_event(lua: &Lua, ctx: &WorldRef, event: &str) -> mlua::Result<()> {
+    let ids = {
+        let world = ctx.borrow();
+        let current = world.services.get("ReplicatedFirst");
+        let received = world::replicated_service_id(&world, "ReplicatedFirst");
+        let mut ids = world.nodes.class_ids("ReplicatedFirst");
+        ids.retain(|id| world.nodes.is_live(id) &&
+            (Some(id) == current || Some(id) == received.as_ref() || world.nodes.server_owned(id) == Some(false)));
+        ids
+    };
+    for id in ids {
+        super::signals::fire(lua, ctx, &id, event, MultiValue::new())?;
+    }
+    Ok(())
+}
+
 impl LoadingScreen {
     const REQUESTED: u8 = 1;
     const REMOVED: u8 = 2;
@@ -668,17 +686,11 @@ impl LoadingScreen {
         if pending == 0 {
             return Ok(());
         }
-        let id = {
-            let mut world = ctx.borrow_mut();
-            world.loading_screen.seen |= pending;
-            world.services.get("ReplicatedFirst").cloned()
-        };
-        if let Some(id) = id {
-            for (flag, event) in [(Self::REQUESTED, "RemoveDefaultLoadingGuiSignal"),
-                                  (Self::REMOVED, "DefaultLoadingGuiRemoved")] {
-                if pending & flag != 0 {
-                    super::signals::fire(lua, ctx, &id, event, MultiValue::new())?;
-                }
+        ctx.borrow_mut().loading_screen.seen |= pending;
+        for (flag, event) in [(Self::REQUESTED, "RemoveDefaultLoadingGuiSignal"),
+                              (Self::REMOVED, "DefaultLoadingGuiRemoved")] {
+            if pending & flag != 0 {
+                fire_loading_event(lua, ctx, event)?;
             }
         }
         Ok(())
