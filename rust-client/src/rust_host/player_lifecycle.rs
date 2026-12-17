@@ -78,7 +78,10 @@ fn state(lua: &Lua, ctx: &WorldRef) -> StateRef {
             .filter_map(|id| {
                 world.nodes.get(id).filter(|n| !n.destroyed).map(|node| {
                     let character = character(node);
-                    let announced = character.as_ref().filter(|id| model(ctx, id)).cloned();
+                    let announced = character.as_ref().filter(|id| model(ctx, id)).cloned()
+                        .or_else(|| if character.is_none() {
+                            visible_rig(&world, id)
+                        } else { None });
                     (
                         id.to_owned(),
                         Player {
@@ -196,7 +199,13 @@ fn change_character(
     available: bool,
     events: &mut Vec<Event>,
 ) {
-    if player.character == new {
+    if player.character == new && !(new.is_none() && player.announced.is_some()) {
+        return;
+    }
+    // A matching Workspace model can be visible before its explicit
+    // reference arrives. Confirming that same rig isn't a second spawn.
+    if available && player.announced == new {
+        player.character = new;
         return;
     }
     if player.announced.is_some() || available {
@@ -273,14 +282,53 @@ pub(super) struct Receipt {
     next: Option<HashMap<String, Player>>,
     events: HashMap<usize, Vec<Event>>,
     consumed: HashSet<u64>,
+    refresh_at: Option<usize>,
 }
+
+fn visible_rig(world: &World, id: &str) -> Option<String> {
+    let value = world::get_property_from_world(world, id, "Character").ok()?;
+    let rig = reference_str(&value)?;
+    (world.nodes.is_live(rig) && world.nodes.class_name(rig) == Some("Model"))
+        .then(|| rig.to_owned())
+}
+
 impl Receipt {
-    pub(super) fn commit(&mut self) {
+    pub(super) fn commit(&mut self, ctx: &WorldRef, actions: &[Json]) {
         let mut state = self.state.borrow_mut();
         if let Some(next) = self.next.take() {
             state.players = next;
         }
         state.consumed = std::mem::take(&mut self.consumed);
+        let Some(at) = self.refresh_at else { return };
+        // Resolve against the committed child index, including projected
+        // names and parents. Explicit null suppresses the fallback getter.
+        let world = ctx.borrow();
+        let mut changed = Vec::new();
+        for (id, player) in &mut state.players {
+            if player.character.is_some() { continue; }
+            let next = visible_rig(&world, id);
+            if player.announced == next { continue; }
+            let old = std::mem::replace(&mut player.announced, next.clone());
+            player.appearance_loaded = false;
+            player.retired = false;
+            changed.push((id.clone(), old, next));
+        }
+        changed.sort_unstable_by(|a,b| a.0.cmp(&b.0));
+        for (id, old, next) in changed {
+            let events = self.events.entry(at).or_default();
+            events.push(Event::new(&id, "property:Character", None));
+            for (name, target) in [("CharacterRemoving", old), ("CharacterAdded", next)] {
+                let Some(target) = target else { continue };
+                if let Some(row) = actions.iter().find(|row| row["kind"] == "event"
+                    && row["id"] == id && row["name"] == name
+                    && reference_str(&row["arguments"][0]) == Some(target.as_str())) {
+                    if let Some(seq) = row["sequence"].as_u64() {
+                        state.consumed.insert(seq);
+                    }
+                }
+                events.push(Event::new(&id, name, Some(target)));
+            }
+        }
     }
     pub(super) fn publish(&mut self, lua: &Lua, ctx: &WorldRef, index: usize) -> mlua::Result<()> {
         for event in self.events.remove(&index).unwrap_or_default() {
@@ -344,6 +392,7 @@ pub(super) fn prepare(
         next: None,
         events: HashMap::new(),
         consumed: HashSet::new(),
+        refresh_at: None,
     };
     let fresh = |row: &Json| {
         previous.is_none_or(|previous| row["sequence"].as_u64().unwrap_or(0) > previous)
@@ -354,22 +403,36 @@ pub(super) fn prepare(
         .values()
         .any(|p| p.character.is_some() && p.announced.is_none());
     // Movement-only receipts must not copy the player registry or scan the world.
-    let interested = actions
-        .iter()
-        .filter(|a| fresh(a))
-        .any(|a| match a["kind"].as_str() {
-            Some("create") => pending || a["node"]["class_name"] == "Player",
-            Some("remove" | "destroy") => true,
+    let mut interested = false;
+    for (index, a) in actions.iter().enumerate().filter(|(_, a)| fresh(a)) {
+        interested |= match a["kind"].as_str() {
+            Some("create") => {
+                let class = a["node"]["class_name"].as_str();
+                if matches!(class, Some("Model" | "Player" | "Workspace")) {
+                    receipt.refresh_at = Some(index);
+                }
+                pending || class == Some("Player")
+            }
+            Some("remove" | "destroy") => {
+                receipt.refresh_at = Some(index);
+                true
+            }
             Some("event") => a["name"] == "CharacterAppearanceLoaded",
             Some("set" | "set_property") => {
-                (field(a, "Character").is_some() || field(a, "Parent").is_some()
+                let parent = field(a, "Parent").is_some();
+                let id = a["id"].as_str();
+                if (parent || field(a, "Name").is_some())
+                    && id.is_some_and(|id| matches!(ctx.borrow().nodes.class_name(id), Some("Model" | "Player")))
+                {
+                    receipt.refresh_at = Some(index);
+                }
+                (parent || field(a, "Character").is_some()
                     || APPEARANCE_FLAGS.iter().any(|key| field(a, key).is_some()))
-                    && a["id"]
-                        .as_str()
-                        .is_some_and(|id| state.borrow().players.contains_key(id))
+                    && id.is_some_and(|id| state.borrow().players.contains_key(id))
             }
             _ => false,
-        });
+        };
+    }
     if !interested {
         return receipt;
     }
@@ -431,7 +494,7 @@ pub(super) fn prepare(
     let mut available = HashMap::new();
     for id in players
         .values()
-        .filter_map(|p| p.character.as_ref())
+        .filter_map(|p| p.character.as_ref().or(p.announced.as_ref()))
         .cloned()
         .chain(
             actions

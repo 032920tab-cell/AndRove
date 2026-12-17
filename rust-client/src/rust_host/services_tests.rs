@@ -40,6 +40,56 @@ fn setup() -> (Lua, WorldRef) {
 }
 
 #[test]
+fn streamed_named_rig_resumes_waiter_once_before_reference_arrives() -> mlua::Result<()> {
+    let snapshot = json!({"version":1,"sequence":0,"services":{"Players":"ps","Workspace":"ws"},
+        "local_player":"p","nodes":[
+            {"id":"game","class_name":"DataModel","name":"game"},
+            {"id":"ws","class_name":"Workspace","name":"Workspace","parent":"game"},
+            {"id":"ps","class_name":"Players","name":"Players","parent":"game"},
+            {"id":"p","class_name":"Player","name":"Tester","parent":"ps"}
+        ]});
+    let ctx = Rc::new(RefCell::new(World::from_snapshot(&snapshot,None).unwrap()));
+    let lua = Lua::new();
+    let sched = Rc::new(RefCell::new(super::scheduler::Scheduler::new()));
+    super::scheduler::install(&lua, &sched)?;
+    crate::rust_host::install_bindings(&lua, &ctx)?;
+    lua.load(r#"
+        p = game.Players.LocalPlayer
+        events = ""
+        p.CharacterAdded:Connect(function() events ..= "+" end)
+        p.CharacterRemoving:Connect(function() events ..= "-" end)
+        p:GetPropertyChangedSignal("Character"):Connect(function() events ..= "C" end)
+        task.spawn(function() arrived = p.CharacterAdded:Wait() end)
+    "#).exec()?;
+    let step = || {
+        let report = super::scheduler::step(&lua, &sched, std::time::Instant::now(), std::time::Duration::from_millis(100));
+        assert!(report.errors.is_empty(), "{:?}",report.errors);
+    };
+    step();
+    for (index, (mut action, expected)) in [
+        (json!({"kind":"create","node":{"id":"rig","class_name":"Model","name":"Tester","parent":"ws"}}),"C+"),
+        (json!({"kind":"set","id":"rig","fields":{"Name":"Other"}}),"C+C-"),
+        (json!({"kind":"set","id":"rig","fields":{"Name":"Tester"}}),"C+C-C+"),
+        (json!({"kind":"remove","id":"rig"}),"C+C-C+C-"),
+        (json!({"kind":"create","node":{"id":"new","class_name":"Model","name":"Tester","parent":"ws"}}),"C+C-C+C-C+"),
+        (json!({"kind":"set","id":"p","fields":{"Character":{"$ref":"new"}}}),"C+C-C+C-C+"),
+        (json!({"kind":"set","id":"p","fields":{"Character":null}}),"C+C-C+C-C+C-"),
+        (json!({"kind":"set","id":"new","fields":{"Name":"Tester"}}),"C+C-C+C-C+C-"),
+    ].into_iter().enumerate() {
+        action["sequence"] = json!(index+1);
+        world::apply_delta_with_lua(&lua,&ctx,&json!({
+            "version":1,"delta":true,"sequence":index+1,"actions":[action]
+        }),None)?;
+        step();
+        if index == 0 {
+            lua.load("assert(p.Character == workspace.Tester); assert(arrived == p.Character, 'waiter missed rig')").exec()?;
+        }
+        assert_eq!(lua.globals().get::<String>("events")?,expected,"step {index}");
+    }
+    Ok(())
+}
+
+#[test]
 fn streamed_character_lookup_tracks_local_changes_between_receipts() {
     let snapshot = json!({"version":1,"sequence":1,"services":{"Players":"players","Workspace":"ws"},
         "nodes":[

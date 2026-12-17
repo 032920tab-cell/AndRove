@@ -2990,7 +2990,7 @@ pub fn apply_delta_with_lua(
     if let Some(receipt) = collision {
         receipt.commit(lua,ctx,&mut property_events)?;
     }
-    player_events.commit();
+    player_events.commit(ctx, actions);
     live_collections::refresh(lua, ctx)?;
     super::geometry::mass_events::synchronize(lua, ctx, &property_events)?;
     super::curves::cleanup_received(ctx);
@@ -3529,7 +3529,7 @@ pub fn sync_actor_fork_with_lua(
     } else if !topology_ids.is_empty() {
         super::joint_graph::note_topology_ids(&mut actor_world.borrow_mut(), topology_ids);
     }
-    player_events.commit();
+    player_events.commit(actor_world, journal);
     super::geometry::mass_events::synchronize(lua, actor_world, &property_events)?;
     resolve_instance_handle_waiters(lua, actor_world)?;
     super::camera::refresh_after_actor_sync(lua, actor_world, camera_before, journal)?;
