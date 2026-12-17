@@ -1174,17 +1174,12 @@ fn read_node_vec3_with_default(
     node: &ReadOnlyNode,
     key: &str,
 ) -> Option<[f64; 3]> {
+    let key = if key == "Size" { received::latest_key(node,key,"size") } else { key };
     if let Some(v) = node.property_vec3(key).filter(|v| v.iter().all(|n| n.is_finite())) {
         return Some(v);
     }
     if node.has_property(key) {
         return received_vector(node.property(key));
-    }
-    if let Some(v) = node.property_vec3("size").filter(|v| v.iter().all(|n| n.is_finite())) {
-        return Some(v);
-    }
-    if node.has_property("size") {
-        return received_vector(node.property("size"));
     }
     received_vector(received::property(view, node.id(), key))
 }
@@ -1540,10 +1535,8 @@ fn resolve_snapshot_parts(
                 if view.parent(id) == Some(character.as_str())
                     && received::name_is(view, id, "Left Leg")
                 {
-                    r6_leg = received_vector(
-                        view.get_property(id, "Size")
-                            .or_else(|| view.get_property(id, "size")),
-                    )
+                    r6_leg = received_vector(view.read_only_node(id).and_then(|node|
+                        node.property(received::latest_key(&node,"Size","size"))))
                     .map(|v| v[1]);
                 }
             };
@@ -2187,7 +2180,7 @@ fn part_collider(view: &WorldView, node: &rove_client_core::world::ReadOnlyNode)
     let class = node.class_name();
     let part_type = (class == "Part")
         .then(|| {
-            let value = node.property("Shape").or_else(|| node.property("shape"))
+            let value = node.property(received::latest_key(node,"Shape","shape"))
                 .or_else(|| received::property(view, node.id(), "Shape"))?;
             value.as_i64().or_else(|| value["$enum"].as_i64()).or_else(|| value["$enum"]["value"].as_i64())
         })
@@ -3317,7 +3310,7 @@ impl LocalPrediction {
                             }
                             if let (Some(floor), Some(id)) = (support, action["id"].as_str()) {
                                 if self.cached_colliders.is_some() && memo.affects_support(id, floor)
-                                    && ["CFrame", "ReplicationPV", "Size", "Shape", "shape", "CanCollide",
+                                    && ["CFrame", "ReplicationPV", "Size", "size", "Shape", "shape", "CanCollide",
                                         "Parent", "Anchored", "AssemblyRootPart", "PhysicsRepRootPart",
                                         "Enabled", "Part0", "Part1", "Part0Internal", "Part1Internal",
                                         "Attachment0", "Attachment1", "IsKinematic", "C0", "C1", "CFrame0",

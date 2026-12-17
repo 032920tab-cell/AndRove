@@ -43,25 +43,17 @@ pub(crate) fn gravity(view:&WorldView, root:&str) -> Option<f64> {
 }
 
 pub(crate) fn field(view: &WorldView, id: &str, name: &str) -> Option<Value> {
-    // Both spellings can survive in a snapshot after a delta. Resolve
-    // friction before falling back to a complete creation's zero default.
-    if name == "MaxFrictionTorque" {
-        let node = view.read_only_node(id)?;
-        if let Some(wire) = crate::rust_host::world_aliases::wire_key(node.class_name(), name) {
-            if node.has_property(wire) {
-                let revision = |key| node.metadata_field("property_revisions",key)
-                    .and_then(|v| v.as_u64()).unwrap_or_else(|| node.created_sequence().unwrap_or(0));
-                if !node.has_property(name) || revision(wire) > revision(name) {
-                    return view.get_property(id,wire);
-                }
-            }
-        }
-    }
-    if let Some(v) = view.get_property(id, name).or_else(|| match name {
-        "Size" => view.get_property(id, "size"),
-        "Shape" => view.get_property(id, "shape"),
+    let wire = match name {
+        "Size" => Some("size"),
+        "Shape" => Some("shape"),
+        "MaxFrictionTorque" => crate::rust_host::world_aliases::wire_key(view.class_name(id)?, name),
         _ => None,
-    }) {
+    };
+    let key = match wire {
+        Some(alias) => received::latest_key(&view.read_only_node(id)?, name, alias),
+        None => name,
+    };
+    if let Some(v) = view.get_property(id, key) {
         return Some(v);
     }
     if let Some(v) = received::property(view, id, name) {
@@ -221,7 +213,7 @@ fn node_workspace(view: &WorldView, node: &ReadOnlyNode) -> Option<Arc<str>> {
 }
 
 fn size_node(view: &WorldView, node: &ReadOnlyNode) -> Option<[f64; 3]> {
-    let raw = if let Some(v) = node.property("Size").or_else(|| node.property("size")) {
+    let raw = if let Some(v) = node.property(received::latest_key(node,"Size","size")) {
         vec3_ref(&v)
     } else if node.class_name() == "Part" && received::constructor_known(view, node.id()) {
         constructors()["classes"]["Part"]["properties"]["Size"]
@@ -322,7 +314,7 @@ fn touch_shape_node(view: &WorldView, node: &ReadOnlyNode) -> Option<i64> {
     match node.class_name() {
         "WedgePart" => Some(3),
         "CornerWedgePart" => Some(4),
-        "Part" | "Seat" | "SpawnLocation" | "SkateboardPlatform" => match node.property("Shape").or_else(|| node.property("shape")) {
+        "Part" | "Seat" | "SpawnLocation" | "SkateboardPlatform" => match node.property(received::latest_key(node,"Shape","shape")) {
             Some(v) => v.as_i64().or_else(|| v["$enum"].as_i64())
                 .or_else(|| v["$enum"]["value"].as_i64()).filter(|v| (0..=4).contains(v)),
             None => received::constructor_known(view, node.id()).then_some(1),
@@ -2427,6 +2419,28 @@ mod tests {
             );
         }
     }
+    #[test]
+    fn newer_geometry_aliases_drive_contacts_and_mass() {
+        let mut store = WorldStore::from_snapshot(&json!({"version":1,"nodes":[
+            {"id":"p","class_name":"Part","received_creation_complete":true,
+                "properties":{"Size":[2,2,2],"Shape":1,"CustomPhysicalProperties":{"$physical_properties":[1,0,0,1,1]}}}
+        ]})).unwrap();
+        for (seq,fields,side,shape,mass) in [
+            (1,json!({"size":[4,4,4],"shape":0}),4.,0,32.*std::f64::consts::PI/3.),
+            (2,json!({"Size":[2,2,2],"Shape":1}),2.,1,8.),
+        ] {
+            store.apply_delta(&json!({"version":1,"delta":true,"sequence":seq,"actions":[
+                {"kind":"set","id":"p","sequence":seq,"fields":fields}
+            ]})).unwrap();
+            let view = store.view();
+            assert_eq!(size(&view,"p"),Some([side;3]));
+            assert_eq!(field(&view,"p","Shape"),Some(json!(shape)));
+            assert_eq!(touch_shape(&view,"p"),Some(shape));
+            let actual = Scene::default().body_mass(&view,"p",[side;3]).unwrap();
+            assert!((actual-mass).abs()<1e-6,"{actual} vs {mass}");
+        }
+    }
+
     #[test]
     fn owned_scene_defaults_require_a_complete_creation_and_keep_aliases() {
         let store=WorldStore::from_snapshot(&json!({"version":1,"nodes":[

@@ -2,9 +2,19 @@
 //! Defaults require a fully decoded creation record (ordinary or streamed),
 //! or an identified global service. They never establish network ownership.
 
-use rove_client_core::world::WorldView;
+use rove_client_core::world::{ReadOnlyNode, WorldView};
 use serde_json::Value;
 use std::sync::OnceLock;
+
+// Deltas can switch spellings without deleting the previous entry.
+// Only decode revision metadata when both spellings are present.
+pub(crate) fn latest_key<'a>(node: &ReadOnlyNode, public: &'a str, wire: &'a str) -> &'a str {
+    if !node.has_property(wire) { return public; }
+    if !node.has_property(public) { return wire; }
+    let revision = |key| node.metadata_field("property_revisions", key)
+        .and_then(|v| v.as_u64()).unwrap_or_else(|| node.created_sequence().unwrap_or(0));
+    if revision(wire) > revision(public) { wire } else { public }
+}
 
 fn constructors() -> &'static Value {
     static VALUES: OnceLock<Value> = OnceLock::new();
