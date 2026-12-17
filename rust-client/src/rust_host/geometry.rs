@@ -2013,6 +2013,32 @@ impl RayCache {
             && window.get_or_insert_with(Default::default).select(parts, bounds, strict)
     }
 
+    // Bounds queries ignore Shape. Mesh rows with collision geometry do
+    // not store a ray pose, so recover their box via the original reader.
+    fn bounds_cull(
+        world: &world::World, row: &CachedPart, bounds: WorldAabb,
+        check_default_group: bool, force_fallback: bool,
+    ) -> FastCull {
+        if force_fallback {
+            return FastCull::Fallback;
+        }
+        if row.flags & PREP_POSE == 0 {
+            let Some(class) = world.nodes.class_name(&row.id) else { return FastCull::Culled };
+            return fast_cull_part(world, &row.id, class, row.part_class(), bounds,
+                ShapeMode::Ignore, true, true, false, check_default_group);
+        }
+        if check_default_group && row.flags & PREP_DEFAULT_GROUP == 0 {
+            return FastCull::Fallback;
+        }
+        if !bounds.overlaps_center_extents(row.pos, row.ext) {
+            return FastCull::Culled;
+        }
+        FastCull::Candidate(PartPose {
+            pos: row.pos, rot: row.rotation(), is_identity: row.flags & PREP_IDENTITY != 0,
+            size: row.size, ext: row.ext, shape: 1,
+        })
+    }
+
     fn candidates(&self, windowed: bool) -> impl Iterator<Item = &CachedPart> {
         let rows = windowed.then(|| self.window.as_ref().unwrap().rows.as_slice());
         let count = rows.map_or(self.parts.len(), |r| r.len());
@@ -4656,6 +4682,8 @@ fn overlap_query(
             let mut root_work = 0usize;
             let mut matched: Vec<&str> = Vec::new();
 
+            RayCache::refresh(&world);
+            let cache;
             if let Some(r) = radius {
                 let eff_r = r + tolerance;
                 let eff_r_sq = eff_r * eff_r;
@@ -4664,33 +4692,18 @@ fn overlap_query(
                     low: [center[0] - eff_r, center[1] - eff_r, center[2] - eff_r],
                     high: [center[0] + eff_r, center[1] + eff_r, center[2] + eff_r],
                 };
-                for id in world.nodes.ids() {
-                    if id == root || !world.nodes.is_live(id) {
-                        continue;
-                    }
-                    let Some(class_name) = world.nodes.class_name(id) else {
-                        continue;
-                    };
-                    let part_class = part_class_info(class_name);
-                    if part_class == PartClass::NotPart {
-                        continue;
-                    }
-                    let cull = if force_fallback_for_group {
-                        FastCull::Fallback
-                    } else {
-                        fast_cull_part(
-                            &world,
-                            id,
-                            class_name,
-                            part_class,
-                            query_aabb,
-                            ShapeMode::Ignore,
-                            true,
-                            true,
-                            false,
-                            check_default_group,
-                        )
-                    };
+                let windowed = !force_fallback_for_group
+                    && RayCache::select_window(&world, query_aabb, false);
+                cache = world.ray_cache.borrow();
+                for row in cache.candidates(windowed) {
+                    let id = row.id.as_ref();
+                    if id == root { continue; }
+                    let cull = RayCache::bounds_cull(
+                        &world, row, query_aabb, check_default_group, force_fallback_for_group,
+                    );
+                    if matches!(cull, FastCull::Culled) { continue; }
+                    let Some(class_name) = world.nodes.class_name(id) else { continue };
+                    let part_class = row.part_class();
                     match cull {
                         FastCull::Culled => continue,
                         FastCull::Candidate(pose) => {
@@ -4765,33 +4778,18 @@ fn overlap_query(
                     ],
                 };
                 let shape_axes = axes(&shape);
-                for id in world.nodes.ids() {
-                    if id == root || !world.nodes.is_live(id) {
-                        continue;
-                    }
-                    let Some(class_name) = world.nodes.class_name(id) else {
-                        continue;
-                    };
-                    let part_class = part_class_info(class_name);
-                    if part_class == PartClass::NotPart {
-                        continue;
-                    }
-                    let cull = if force_fallback_for_group {
-                        FastCull::Fallback
-                    } else {
-                        fast_cull_part(
-                            &world,
-                            id,
-                            class_name,
-                            part_class,
-                            query_aabb,
-                            ShapeMode::Ignore,
-                            true,
-                            true,
-                            false,
-                            check_default_group,
-                        )
-                    };
+                let windowed = !force_fallback_for_group
+                    && RayCache::select_window(&world, query_aabb, false);
+                cache = world.ray_cache.borrow();
+                for row in cache.candidates(windowed) {
+                    let id = row.id.as_ref();
+                    if id == root { continue; }
+                    let cull = RayCache::bounds_cull(
+                        &world, row, query_aabb, check_default_group, force_fallback_for_group,
+                    );
+                    if matches!(cull, FastCull::Culled) { continue; }
+                    let Some(class_name) = world.nodes.class_name(id) else { continue };
+                    let part_class = row.part_class();
                     match cull {
                         FastCull::Culled => continue,
                         FastCull::Candidate(pose) => {
@@ -4988,33 +4986,19 @@ fn region_query(
             let mut root_work = 0usize;
             let mut matched: Vec<&str> = Vec::new();
 
-            for id in world.nodes.ids() {
-                if id == root || !world.nodes.is_live(id) {
-                    continue;
-                }
-                let Some(class_name) = world.nodes.class_name(id) else {
-                    continue;
-                };
-                let part_class = part_class_info(class_name);
-                if part_class == PartClass::NotPart {
-                    continue;
-                }
-                let cull = if force_fallback_for_group {
-                    FastCull::Fallback
-                } else {
-                    fast_cull_part(
-                        &world,
-                        id,
-                        class_name,
-                        part_class,
-                        query_aabb,
-                        ShapeMode::Ignore,
-                        true,
-                        true,
-                        false,
-                        check_default_group,
-                    )
-                };
+            RayCache::refresh(&world);
+            let windowed = !force_fallback_for_group
+                && RayCache::select_window(&world, query_aabb, false);
+            let cache = world.ray_cache.borrow();
+            for row in cache.candidates(windowed) {
+                let id = row.id.as_ref();
+                if id == root { continue; }
+                let cull = RayCache::bounds_cull(
+                    &world, row, query_aabb, check_default_group, force_fallback_for_group,
+                );
+                if matches!(cull, FastCull::Culled) { continue; }
+                let Some(class_name) = world.nodes.class_name(id) else { continue };
+                let part_class = row.part_class();
                 match cull {
                     FastCull::Culled => continue,
                     FastCull::Candidate(_) => {

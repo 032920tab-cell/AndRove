@@ -2331,6 +2331,53 @@ fn raycast_sweeps_and_part_bounds_queries_hit_sparse_terrain_and_respect_ignore_
 }
 
 #[test]
+fn cached_bounds_queries_follow_moves_limits_and_deletion() -> mlua::Result<()> {
+    let (lua, ctx) = spatial_test_world(vec![]);
+    lua.load(r#"
+        local v = Vector3.new
+        local function part(x)
+            local p=Instance.new("Part", workspace)
+            p.Anchored=true
+            p.Size=v(2,2,2)
+            p.Position=v(x,0,0)
+            return p
+        end
+        for i=1,540 do part(500+i*10) end
+        a,b=part(0),part(200)
+        local params=OverlapParams.new()
+        local region=Region3.new(v(-5,-5,-5),v(5,5,5))
+        function checkBounds(expected, limit)
+            params.MaxParts=limit or 0
+            local box=workspace:GetPartBoundsInBox(CFrame.new(),v(10,10,10),params)
+            local sphere=workspace:GetPartBoundsInRadius(Vector3.zero,5,params)
+            local hits=workspace:FindPartsInRegion3(region,nil,limit or 10)
+            assert(#box==#expected and #sphere==#expected and #hits==#expected)
+            for i,p in ipairs(expected) do
+                assert(box[i]==p and sphere[i]==p and hits[i]==p)
+            end
+            assert(workspace:IsRegion3Empty(region)==(#expected==0))
+        end
+        checkBounds({a})
+    "#).exec()?;
+    {
+        let w = ctx.borrow();
+        let cache = w.ray_cache.borrow();
+        let window = cache.window.as_ref().unwrap();
+        assert!(window.populated);
+        assert_eq!(window.rows.len(), 1);
+    }
+    lua.load(r#"
+        b.Position=Vector3.new(3,0,0)
+        checkBounds({a,b})
+        checkBounds({a},1)
+        a:Destroy()
+        checkBounds({b})
+        b.Position=Vector3.new(200,0,0)
+        checkBounds({})
+    "#).exec()
+}
+
+#[test]
 fn nearby_shape_casts_skip_distant_rows_and_follow_moves() -> mlua::Result<()> {
     let parts = (0..640).map(|i| {
         let name = format!("block{i}");
@@ -3902,6 +3949,12 @@ fn cached_strict_cull_gives_fast_cull_parts_answer_before_and_after_changes() {
                         RayCache::strict_cull(&cache.parts[i], query, group)));
                     assert_eq!(cached, expected, "{id} {:?}-{:?} group={group}", query.low, query.high);
                     candidates += usize::from(expected.len() > 8);
+                    let expected_bounds = show(fast_cull_part(
+                        world, id, class_name, part_class, query, ShapeMode::Ignore, true, true, false, group,
+                    ));
+                    let cached_bounds = show(cache.find(id).map_or(FastCull::Culled, |i|
+                        RayCache::bounds_cull(world, &cache.parts[i], query, group, false)));
+                    assert_eq!(cached_bounds, expected_bounds, "bounds {id} {:?}-{:?} group={group}", query.low, query.high);
                 }
             }
         }
