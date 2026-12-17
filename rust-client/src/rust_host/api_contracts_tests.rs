@@ -647,6 +647,52 @@ fn client_catalogs_respect_user_choices_and_missing_items() -> Result<()> {
 }
 
 #[test]
+fn experience_rating_requires_host_outcome() -> Result<()> {
+    use crate::rust_host::{rating_host as host, scheduler};
+    use std::time::{Duration, Instant};
+    let (lua, _w) = setup()?;
+    let s = scheduler_for(&lua)?;
+    lua.load(r#"
+        social=game:GetService("SocialService")
+        rating=Enum.ExperienceRatingResult
+        assert(social:PromptRateExperienceAsync()==rating.NotAllowed)
+        assert(not pcall(social.PromptRateExperienceAsync,workspace))
+        function ask()
+            result=nil
+            task.spawn(function() result=social:PromptRateExperienceAsync() end)
+        end
+    "#).exec()?;
+    host::configure(&lua, true);
+    for (i, expected) in ["Completed","Dismissed","Failed","Failed"].into_iter().enumerate() {
+        lua.load("ask()").exec()?;
+        tick(&lua, &s);
+        let request = host::take(&lua).expect("pending prompt");
+        assert!(host::take(&lua).is_none());
+        lua.load(r#"
+            duplicate=nil
+            task.spawn(function() duplicate=social:PromptRateExperienceAsync() end)
+        "#).exec()?;
+        tick(&lua, &s);
+        lua.load("assert(duplicate==rating.NotAllowed)").exec()?;
+        assert!(host::take(&lua).is_none());
+        lua.load("assert(result==nil)").exec()?;
+        match i {
+            0 => assert!(request.complete(host::Outcome::Completed)),
+            1 => assert!(request.complete(host::Outcome::Dismissed)),
+            2 => drop(request),
+            _ => {
+                host::configure(&lua, false);
+                assert!(!request.complete(host::Outcome::Completed));
+            }
+        }
+        let report = scheduler::step(&lua, &s, Instant::now()+Duration::from_secs(1), Duration::from_millis(60));
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        lua.load(format!("assert(result==rating.{expected}, tostring(result))")).exec()?;
+    }
+    Ok(())
+}
+
+#[test]
 fn notifications_and_offline_consent_have_terminal_events() -> Result<()> {
     let (lua, w) = setup()?;
     let s = scheduler_for(&lua)?;

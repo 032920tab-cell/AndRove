@@ -570,6 +570,10 @@ pub(super) fn install(ctx: &WorldRef) {
             ),
         ],
     );
+    world::register_class_keyed_getter(ctx, "SocialService", "PromptRateExperienceAsync", |lua, ctx, _, key| {
+        yielding(lua, ctx, "SocialService", key,
+            library(lua, ctx, "Rove.Interactions", include_str!("service_interactions.luau"))?)
+    });
     // These methods can wait for session friend IDs. Calling them through
     // local_methods would put a non-yieldable Rust frame under the lookup.
     for name in [
@@ -975,6 +979,8 @@ fn library(lua: &Lua, ctx: &WorldRef, slot: &str, source: &str) -> Result<Table>
                     .ok_or_else(|| mlua::Error::runtime("Expected AnimationClipProvider"))?;
                 signals::signal(lua, &ctx, &id, &key)
             })?)
+        } else if slot == "Rove.Interactions" {
+            Some(super::rating_host::binding(lua)?)
         } else if slot == "Rove.Captures" {
             Some(super::capture_host::binding(lua, ctx)?)
         } else if slot == "Rove.AvatarRules" {

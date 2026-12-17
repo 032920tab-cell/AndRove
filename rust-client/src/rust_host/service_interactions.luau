@@ -1,6 +1,6 @@
 -- Headless service interactions. Only the local host can present UI. Never
 -- treat recording a request as consent, an ad view, or a successful purchase.
-local fire,_,_,state,_,read,emit=...
+local fire,_,_,state,_,read,emit,_,_,_,_,requestRating=...
 local M={}
 local function requireClass(o,c)
     assert(typeof(o)=="Instance" and o:IsA(c),"Expected "..c)
@@ -81,6 +81,16 @@ function M.PromptPhoneBook(o,p,tag)
     fire(o,"PhoneBookPromptClosed",p)
 end
 function M.PromptFeedbackSubmissionAsync() prompt("feedback") end
+function M.PromptRateExperienceAsync()
+    if not coroutine.isyieldable() then return Enum.ExperienceRatingResult.NotAllowed end
+    local poll=requestRating()
+    if not poll then return Enum.ExperienceRatingResult.NotAllowed end
+    repeat
+        task.wait()
+        local result=poll()
+        if result then return Enum.ExperienceRatingResult[result] end
+    until false
+end
 function M.PromptLinkSharingAsync(o,p,opts)
     me(p)
     prompt("shareLink")

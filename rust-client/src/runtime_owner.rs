@@ -224,6 +224,21 @@ impl Runtime {
         })?.ok_or_else(|| "Client closed".to_owned())
     }
 
+    /// Enable host review of rating prompts. Reconfiguration cancels open prompts.
+    #[cfg(feature = "rust-host")]
+    pub fn set_rating_prompt(&mut self, enabled: bool) -> Result<(), String> {
+        self.with_host_world(|lua, _| {
+            crate::rust_host::rating_host::configure(lua, enabled);
+            Ok(())
+        })?.ok_or_else(|| "Client closed".to_owned())
+    }
+
+    #[cfg(feature = "rust-host")]
+    pub fn take_rating_prompt(&mut self) -> Result<Option<crate::rust_host::rating_host::Request>, String> {
+        self.with_host_world(|lua, _| Ok(crate::rust_host::rating_host::take(lua)))?
+            .ok_or_else(|| "Client closed".to_owned())
+    }
+
     pub fn call_with_shared_world(
         &mut self,
         command: Value,
