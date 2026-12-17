@@ -28,6 +28,7 @@ struct State {
 }
 #[derive(Default)]
 struct Shared {
+    generation: AtomicU64,
     leave: AtomicBool,
     ready: AtomicBool,
     state: Mutex<State>,
@@ -78,7 +79,9 @@ impl DashboardControl {
     /// Submit one UI preview request; it is always answered through the sink.
     pub fn ui_request(&self, op: &str, request: Value) -> Result<(), String> {
         let ui = self.ui().ok_or("UI preview is unavailable")?;
-        ui.submit(op, request, self.ready() && !self.leave_requested());
+        let generation = self.0.generation.load(Ordering::Acquire);
+        ui.submit_checked(op, request, || self.ready() && !self.leave_requested()
+            && self.0.generation.load(Ordering::Acquire) == generation);
         // A render sample only reads the current state; input acts on the game.
         if matches!(op, "ui_gui" | "ui_display") {
             self.note_activity();
@@ -104,6 +107,7 @@ impl DashboardControl {
         }
     }
     fn enqueue(&self, command: Command) -> Result<(), String> {
+        let generation = self.0.generation.load(Ordering::Acquire);
         if self.leave_requested() {
             return Err("Session is leaving".into());
         }
@@ -115,6 +119,11 @@ impl DashboardControl {
             .state
             .lock()
             .map_err(|_| "Console queue unavailable")?;
+        if !self.ready() || self.leave_requested()
+            || self.0.generation.load(Ordering::Acquire) != generation
+        {
+            return Err("Session changed before the command was queued".into());
+        }
         // Only four source buffers may wait behind a busy script.
         if state.commands.len() >= 4 {
             return Err("Console queue is full; wait for the current scripts".into());
@@ -262,6 +271,16 @@ impl DashboardPump {
 impl Drop for DashboardPump {
     fn drop(&mut self) {
         self.control.0.ready.store(false, Ordering::Release);
+        self.control.0.generation.fetch_add(1, Ordering::AcqRel);
+        if let Ok(mut state) = self.control.0.state.lock() {
+            state.commands.clear();
+            for key in ["load_stage", "active_jobs", "pending_tasks", "vm_requests"] {
+                state.telemetry.remove(key);
+            }
+        }
+        if let Some(ui) = self.control.ui() {
+            ui.end_session();
+        }
     }
 }
 
@@ -282,6 +301,33 @@ mod tests {
         assert!(c.execute("return 2".into()).is_err());
         c.request_leave();
         assert!(c.status(1).is_err());
+    }
+    #[test]
+    fn dropping_owner_rejects_pending_work_and_resets_load_state() {
+        let c = DashboardControl::new();
+        let replies = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let output = replies.clone();
+        c.attach_ui(crate::ui_preview::UiPreview::new(Box::new(move |line| {
+            output.lock().unwrap().push(serde_json::from_slice(line).unwrap());
+        }), None));
+        let pump = DashboardPump::new(c.clone());
+        c.0.ready.store(true, Ordering::Release);
+        c.update(json!({"load_stage":"runtime","connected_seconds":30,"active_jobs":2,"pending_tasks":3}));
+        c.status(1).unwrap();
+        c.ui_request("ui_render", json!({"id":7})).unwrap();
+        assert!(replies.lock().unwrap().is_empty());
+        drop(pump);
+        assert!(!c.ready());
+        let rows = replies.lock().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["id"], 7);
+        assert_eq!(rows[0]["ok"], false);
+        assert!(c.0.state.lock().unwrap().commands.is_empty());
+        let data = c.telemetry();
+        for key in ["load_stage", "active_jobs", "pending_tasks"] {
+            assert!(data.get(key).is_none(), "{key}");
+        }
+        assert_eq!(data["connected_seconds"], 30);
     }
     #[test]
     fn dashboard_reports_output_loss_and_retains_bounded_events() {

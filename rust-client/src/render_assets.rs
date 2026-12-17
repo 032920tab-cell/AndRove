@@ -235,6 +235,12 @@ impl RenderAssetStore {
         Ok(())
     }
 
+    pub(crate) fn end_session(&self) {
+        if let Ok(mut state) = self.state.lock() {
+            *state = State::default();
+        }
+    }
+
     /// Clear all cached decoded assets and release excess map/queue capacity.
     pub fn clear_cache(&self) -> Result<(), RenderAssetError> {
         let mut state = self
