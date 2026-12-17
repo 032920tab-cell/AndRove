@@ -4,6 +4,7 @@ use super::*;
 mod sphere;
 mod box_cut;
 mod tilted;
+mod large;
 
 // Reuse the same cell intersections for terrain painting and displacement.
 // Brush centers are relative to the voxel's lower corner.
@@ -348,9 +349,13 @@ pub(super) fn mesh_overlaps(ctx: &WorldRef, id: &str, min: [i32;3], max: [i32;3]
 }
 
 pub(super) fn prepare_edit(
-    ctx: &WorldRef, id: &str, edits: impl ExactSizeIterator<Item = ([i32; 3], Voxel)>,
+    ctx: &WorldRef, id: &str, edits: impl ExactSizeIterator<Item = ([i32; 3], Voxel)> + Clone,
 ) -> mlua::Result<()> {
-    if let Some(data) = editable_pool(ctx, id, edits)? {
+    let data = match editable_pool(ctx, id, edits.clone())? {
+        Some(data) => Some(data),
+        None => large::subtract(ctx, id, edits)?,
+    };
+    if let Some(data) = data {
         world::set_engine_property(ctx, id, "CollisionGeometry", data, None)?;
         ctx.borrow_mut().nodes.note_terrain_edit(id);
     }

@@ -8015,6 +8015,30 @@ pub(crate) mod terrain_voxels {
         if water::mesh_present(ctx,id) {
             if matches(MATERIAL_WATER) && water::mesh_overlaps(ctx,id,c_min,c_max_excl) {
                 water::prepare_edit(ctx,id,std::iter::empty())?;
+                if water::mesh_present(ctx,id) {
+                    // The lake is too large to expand. Stage just the cells
+                    // being replaced, including any previous sparse edits.
+                    let mut edits = Vec::new();
+                    with_grid(ctx,id,|grid| {
+                        let mut stage = |pos, old| {
+                            if let Some(next) = transform(old) {
+                                if next != old { edits.push((pos,next)); }
+                            }
+                            Ok(())
+                        };
+                        water::visit_pools(ctx,id,grid,c_min,c_max_excl,&mut stage)?;
+                        if let Some(grid) = grid {
+                            for (&pos,&v) in &grid.cells {
+                                if (0..3).all(|i| pos[i]>=c_min[i] && pos[i]<c_max_excl[i]) {
+                                    stage(pos,v)?;
+                                }
+                            }
+                        }
+                        Ok::<_,mlua::Error>(())
+                    })?;
+                    channels::commit_edits(ctx,id,edits.iter().copied())?;
+                    return Ok(MultiValue::new());
+                }
             } else if !terrain_has_sparse_voxels(ctx,id) {
                 return Ok(MultiValue::new());
             }

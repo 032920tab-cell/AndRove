@@ -637,6 +637,48 @@ fn pool_geometry(centers: [i32; 2]) -> Json {
 }
 
 #[test]
+fn closed_terrain_water_mesh_large_lake_edits() {
+    let mut mesh = pool_geometry([-8,8]);
+    for v in mesh["vertices"].as_array_mut().unwrap() {
+        for i in [0,2] { v[i] = json!(v[i].as_i64().unwrap()*64); }
+    }
+    let (lua, _ctx, _) = tests::setup_world(vec![json!({
+        "id":"pond","class_name":"Terrain","name":"Terrain","parent":"ws","server_owned":true,
+        "properties":{"CanCollide":true,"CollisionGeometry":mesh}
+    })]);
+    lua.load(format!("{SETUP}\n{}",r#"
+        local function level(x)
+            return workspace:Raycast(v(x,30,2),v(0,-32,0)).Position.Y
+        end
+        local r=Region3.new(v(-512,20,0),v(-508,24,4))
+        near(level(-510),24)
+        t:FillRegion(r,4,Enum.Material.Air)
+        near(level(-510),20)
+        near(level(-514),24)
+        near(level(510),24)
+        local m=t:ReadVoxels(r,4)
+        assert(m[1][1][1]==Enum.Material.Air)
+        t:FillRegion(r,4,Enum.Material.Water)
+        near(level(-510),24)
+        local s=Region3.new(v(508,20,0),v(512,24,4))
+        t:ReplaceMaterial(s,4,Enum.Material.Water,Enum.Material.Air)
+        near(level(510),20)
+        near(level(-510),24)
+        local tooBig=Region3.new(v(-768,8,-256),v(768,24,256))
+        local ok,why=pcall(function()
+            t:ReplaceMaterial(tooBig,4,Enum.Material.Water,Enum.Material.Ice)
+        end)
+        assert(not ok and string.find(why,"65536"),tostring(why))
+        near(level(510),20)
+        near(level(-510),24)
+        local whole=Region3.new(v(-768,8,-256),v(-256,24,256))
+        t:ReplaceMaterial(whole,4,Enum.Material.Water,Enum.Material.Air)
+        assert(workspace:Raycast(v(-510,30,2),v(0,-32,0))==nil)
+        near(level(510),20)
+    "#)).exec().unwrap();
+}
+
+#[test]
 fn closed_terrain_water_mesh_reads_distant_pools_and_partial_shores() {
     let (lua, ctx, _) = tests::setup_world(vec![json!({
         "id":"pond","class_name":"Terrain","name":"Terrain","parent":"ws","server_owned":true,
