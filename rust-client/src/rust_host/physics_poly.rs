@@ -281,8 +281,17 @@ pub(super) fn mesh_planes(
 // Split each edge at the circle. Inside pieces contribute triangles;
 // outside pieces contribute sectors. Either winding gives the same centroid.
 pub(in crate::rust_host) fn disc_patch(center: V, r: f64, n: V, face: &[V]) -> Option<(V, f64)> {
+    disc_integral(center, r, n, face, None).map(|(p,a,_)| (p,a))
+}
+
+// With angular velocity supplied, integrate the load about the origin
+// as well. The circle center lies along the cylinder axis.
+pub(in crate::rust_host) fn disc_integral(
+    center: V, r: f64, n: V, face: &[V], omega: Option<V>,
+) -> Option<(V, f64, V)> {
     let mut area = 0.;
     let mut moment = [0.; 3];
+    let mut load = [0.; 3];
     let mut a = sub3(*face.last()?, center);
     for &vertex in face {
         let b = sub3(vertex, center);
@@ -303,16 +312,40 @@ pub(in crate::rust_host) fn disc_patch(center: V, r: f64, n: V, face: &[V]) -> O
             if dot3(sum, sum) <= 4. * r * r {
                 area += cross * 0.5;
                 moment = add3(moment, scale3(sum, cross / 6.));
+                if let Some(w) = omega {
+                    let angular = |v| cross3(v, cross3(w, v));
+                    let term = add3(angular(sum), add3(angular(p), angular(q)));
+                    load = add3(load, scale3(term, cross / 24.));
+                }
             } else {
-                area += r * r * cross.atan2(dot3(p, q)) * 0.5;
-                let chord = sub3(normalize3(q), normalize3(p));
+                let angle = cross.atan2(dot3(p, q));
+                area += r * r * angle * 0.5;
+                let (u,v) = (normalize3(p), normalize3(q));
+                let chord = sub3(v, u);
                 moment = add3(moment, scale3(cross3(chord, n), r * r * r / 3.));
+                if let Some(w) = omega {
+                    // Sector second moment: isotropic part plus endpoint
+                    // correction from differentiating the radial dyad.
+                    let endpoint = |dir| {
+                        let t = cross3(n, dir);
+                        add3(scale3(t, dot3(w, dir)), scale3(dir, dot3(w, t)))
+                    };
+                    let base = scale3(add3(w, scale3(n, dot3(w,n))), angle * 0.5);
+                    let edge = scale3(sub3(endpoint(v), endpoint(u)), 0.25);
+                    load = add3(load, scale3(add3(base, edge), r.powi(4) / 4.));
+                }
             }
             p = q;
         }
         a = b;
     }
-    (area.abs() > 1e-10 * r * r).then(|| (add3(center, scale3(moment, 1. / area)), area.abs()))
+    if let Some(w) = omega {
+        let shifted = add3(moment, scale3(center, area));
+        load = add3(load, add3(cross3(center, cross3(w, shifted)),
+                               cross3(moment, cross3(w, center))));
+    }
+    (area.abs() > 1e-10 * r * r).then(|| (
+        add3(center, scale3(moment, 1. / area)), area.abs(), scale3(load, area.signum())))
 }
 
 #[test]
@@ -324,6 +357,8 @@ fn cap_centroid_handles_corners_and_tangencies() {
         let (quarter, area) = disc_patch([0.; 3], 1., n, &face).unwrap();
         assert!((area - std::f64::consts::FRAC_PI_4).abs() < 1e-10);
         assert!(len3(sub3(quarter, [offset, offset, 0.])) < 1e-10);
+        let (_, _, load) = disc_integral([0.; 3], 1., n, &face, Some([1., 0., 0.])).unwrap();
+        assert!(len3(sub3(load, [area / 4., -0.125, 0.])) < 1e-10);
         assert!(disc_patch([-1., 1., 0.], 1., n, &face).is_none());
         assert!(disc_patch([-0.8, -0.8, 0.], 1., n, &face).is_none());
         let (full, area) = disc_patch([1., 1., 0.], 5., n, &face).unwrap();

@@ -517,12 +517,14 @@ pub(crate) fn sample_bounds(
                 }
                 if let Some(axis) = cylinder_axis {
                     let mut cut = CylinderCut::default();
+                    cut.omega = omega;
                     visit(&mut |a, b, sign| cut.add(axis, p, size, a, b, sign));
                     return Some(cut.finish(p));
                 }
                 if let Some(body) = oriented {
                     if body.shape == 2 {
                         let mut cut = CylinderCut::default();
+                        cut.omega = omega;
                         visit(&mut |a,b,sign| tilted::add(&mut cut, body, a, b, sign));
                         return Some(cut.finish(body.center));
                     }
@@ -581,6 +583,7 @@ pub(crate) fn sample_bounds(
                 if let Some((center, r)) = sphere {
                     if !sphere::plane(&mut wet, center, r) {
                         let mut cut = sphere::Cut::default();
+                        cut.omega = omega;
                         visit(&mut |a,b,sign| cut.add(center, r, a, b, sign));
                         return cut.finish(center, r);
                     }
@@ -600,8 +603,21 @@ pub(crate) fn sample_bounds(
 
 // For a world-aligned cylinder each voxel clips a constant disk over
 // an axial interval. Accumulate fractional moments about the body center.
+type Vector = [f64; 3];
+
+fn disk_load([a,b,c]: Vector, [xx,yy,zz,xy,xz,yz]: [f64; 6]) -> Vector {
+    [(yy+zz)*a-xy*b-xz*c, (xx+zz)*b-xy*a-yz*c, (xx+yy)*c-xz*a-yz*b]
+}
+
+fn center_load(w: Vector, load: Vector, moment: Vector, volume: f64) -> Vector {
+    let [x,y,z] = scale3(moment, volume.recip());
+    sub3(scale3(load, volume.recip()), disk_load(w, [x*x,y*y,z*z,x*y,x*z,y*z]))
+}
+
 #[derive(Default)]
 struct CylinderCut {
+    omega: Option<Vector>,
+    load: Vector,
     fraction: f64,
     moment: [f64; 3],
     slope: f64,
@@ -621,9 +637,18 @@ impl CylinderCut {
         let lo = local(a);
         let hi = local(b);
         if (0..3).any(|i| hi[i] <= lo[i]) { return; }
-        let [area, x, z] = sphere::disk_slice(lo, hi, 1.);
+        let [area, x, z, xx, zz, xz] = sphere::disk_slice(lo, hi, 1., self.omega.is_some());
         if area <= 0. { return; }
         let weight = sign * std::f64::consts::FRAC_1_PI * (hi[1] - lo[1]);
+        if let Some(w) = self.omega {
+            let y = size[axis] * (lo[1] + hi[1]) * 0.5;
+            let yy = y*y + (size[axis]*(hi[1]-lo[1])).powi(2)/12.;
+            let load = disk_load([w[u],w[axis],w[v]],
+                [xx*r*r, area*yy, zz*r*r, x*r*y, xz*r*r, z*r*y]);
+            for (i, value) in [u,axis,v].into_iter().zip(load) {
+                self.load[i] += weight*value;
+            }
+        }
         self.fraction += weight * area;
         self.moment[u] += weight * x * r;
         self.moment[v] += weight * z * r;
@@ -644,7 +669,7 @@ impl CylinderCut {
     fn finish(self, p: [f64; 3]) -> Immersion {
         if self.fraction <= 1e-12 { return Immersion::default(); }
         Immersion {
-            spin_load: None,
+            spin_load: self.omega.map(|w| center_load(w, self.load, self.moment, self.fraction)),
             clip_plane: None,
             shape_clipped: true,
             fraction: self.fraction.min(1.),
@@ -653,6 +678,31 @@ impl CylinderCut {
             touches: true,
             submerged: false,
         }
+    }
+}
+
+#[test]
+fn quarter_cylinder_spin_includes_correlated_radial_offsets() {
+    let w = [0.3, -0.8, 1.2];
+    for axis in 0..3 {
+        let u = (axis + 1) % 3;
+        let v = (axis + 2) % 3;
+        let mut size = [4.; 3];
+        size[axis] = 6.;
+        let mut low = [0.; 3];
+        low[axis] = -3.;
+        let mut cut = CylinderCut { omega: Some(w), ..Default::default() };
+        cut.add(axis, [0.; 3], size, low, [3.; 3], 1.);
+        let wet = cut.finish([0.; 3]);
+        let mid = 8. / (3. * std::f64::consts::PI);
+        let radial = 1. - mid*mid;
+        let covariance = 2. / std::f64::consts::PI - mid*mid;
+        let mut expected = [0.; 3];
+        expected[axis] = 2.*radial*w[axis];
+        expected[u] = (3.+radial)*w[u] - covariance*w[v];
+        expected[v] = (3.+radial)*w[v] - covariance*w[u];
+        assert!((wet.fraction - 0.25).abs() < 1e-12);
+        assert!(length3(sub3(wet.spin_load.unwrap(), expected)) < 1e-12);
     }
 }
 

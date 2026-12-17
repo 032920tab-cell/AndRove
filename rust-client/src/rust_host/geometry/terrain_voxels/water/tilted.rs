@@ -1,6 +1,6 @@
 //! Integrate circular sections normal to a tilted cylinder's axis.
 use super::*;
-use crate::rust_host::frame_phases::local_physics::disc_patch;
+use crate::rust_host::frame_phases::local_physics::{disc_integral, disc_patch};
 type V = [f64; 3];
 
 // In plan view the cylinder is an ellipse swept along the projected axis.
@@ -72,7 +72,7 @@ pub(super) fn overhead(
     total > 0. && covered >= total * (1. - 1e-9)
 }
 
-fn section(body: box_cut::Bounds, lo: V, hi: V, t: f64) -> Option<(V, f64, f64)> {
+fn section(body: box_cut::Bounds, lo: V, hi: V, t: f64, omega: Option<V>) -> Option<(V, f64, f64, V)> {
     let [axis, u, v] = body.axes;
     let r = body.half[1];
     let center = scale3(axis, t);
@@ -129,8 +129,8 @@ fn section(body: box_cut::Bounds, lo: V, hi: V, t: f64) -> Option<(V, f64, f64)>
             }
         }
     }
-    let (centroid, area) = disc_patch(center, r, axis, &poly[..n])?;
-    Some((centroid, area, slope))
+    let (centroid, area, load) = disc_integral(center, r, axis, &poly[..n], omega)?;
+    Some((centroid, area, slope, load))
 }
 
 pub(super) fn add(cut: &mut CylinderCut, body: box_cut::Bounds, a: V, b: V, sign: f64) {
@@ -213,7 +213,10 @@ pub(super) fn add(cut: &mut CylinderCut, body: box_cut::Bounds, a: V, b: V, sign
         ] {
             let weight = w * half * scale;
             for t in [mid - half * node, mid + half * node] {
-                if let Some((p, area, slope)) = section(body, lo, hi, t) {
+                if let Some((p, area, slope, load)) = section(body, lo, hi, t, cut.omega) {
+                    if cut.omega.is_some() {
+                        cut.load = add3(cut.load, scale3(load, weight));
+                    }
                     cut.fraction += weight * area;
                     cut.moment = add3(cut.moment, scale3(p, weight * area));
                     cut.slope += weight * slope;
@@ -264,6 +267,8 @@ fn partition_of_inclined_cylinder_preserves_volume_and_center() {
             shape: 2,
         };
         let mut cut = CylinderCut::default();
+        let w = [-0.7, 1.2, 0.3];
+        cut.omega = Some(w);
         for k in 0..8 {
             let a = std::array::from_fn(|i| if k & (1 << i) == 0 { -3. } else { 0. });
             add(&mut cut, body, a, a.map(|x| x + 3.), 1.);
@@ -271,5 +276,10 @@ fn partition_of_inclined_cylinder_preserves_volume_and_center() {
         assert!((cut.fraction - 1.).abs() < 1e-4, "{i}: {}", cut.fraction);
         assert!(length3(cut.moment) < 1e-4, "{i}: {:?}", cut.moment);
         assert!(cut.slope.abs() < 0.005, "{i}: {}", cut.slope);
+        let side = body.half[0].powi(2)/3. + body.half[1].powi(2)/4.;
+        let axial = body.half[1].powi(2)/2.;
+        let axis = body.axes[0];
+        let expected = add3(scale3(w, side), scale3(axis, (axial-side)*dot3(axis,w)));
+        assert!(length3(sub3(cut.load, expected)) < 0.0003, "{i}: {:?} vs {expected:?}", cut.load);
     }
 }

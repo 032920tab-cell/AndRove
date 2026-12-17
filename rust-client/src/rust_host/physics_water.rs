@@ -45,6 +45,7 @@ pub(super) fn immersion(
 }
 
 struct MeshSpin {
+    world: [f64; 3],
     omega: [f64; 3],
     load: Option<[f64; 3]>,
 }
@@ -80,7 +81,7 @@ fn sample_part(
         .then_some((id, pos, *rot, half));
     let mut wet = water::sample_bounds(ctx, terrain, bounds.min, bounds.max, sensor,
         sphere.then_some((pos, half[0])), cylinder_axis, oriented, mesh,
-        spin.as_ref().map(|s| mul_mat_vec(rot, s.omega)));
+        spin.as_ref().map(|s| s.world));
     if sensor || wet.fraction <= 0. || sphere || wet.shape_clipped { return wet; }
     if wet.fraction >= 1. || flat_surface(&wet, pos, ext[1]) {
         plane_cut(ctx, id, shape, &mut wet, pos, rot, half, ext[1], spin);
@@ -567,7 +568,8 @@ impl<'a> Water<'a> {
                 } else {
                     compose_frame(body.pos, body.rot, *part.rel_pos, *part.rel_rot)
                 };
-                let mut spin = (spinning && matches!(part.shape, 1 | 3 | 4)).then(|| MeshSpin {
+                let mut spin = spinning.then(|| MeshSpin {
+                    world: body.ang_vel,
                     omega: mul_mat_vec(&transpose_mat(&rot), body.ang_vel), load: None,
                 });
                 let wet = sample_part(ctx, self.terrain, part.id, part.shape, pos, &rot,
