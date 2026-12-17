@@ -4,6 +4,7 @@ use super::*;
 
 const INTERVAL: f64 = 0.1;
 const CHECKS_PER_FRAME: usize = 2;
+const MAX_SHARED_SCANS: usize = 8;
 type PathKey = (usize, String);
 
 /// Consecutive blocked samples. A wide wall is one blockage; a later
@@ -63,6 +64,68 @@ impl Block {
 }
 
 #[test]
+fn interleaved_routes_share_scans_without_mixing_material_costs() -> mlua::Result<()> {
+    use crate::rust_host::scheduler;
+    use std::time::{Duration,Instant};
+    let (lua, ctx, sched) = crate::rust_host::pathfinding_tests::setup();
+    let batch = || -> mlua::Result<usize> {
+        for _ in 0..4 {
+            refresh(&lua,&ctx,0.12)?;
+            let report = scheduler::step(&lua,&sched,Instant::now(),Duration::from_millis(50));
+            assert!(report.errors.is_empty(),"{:?}",report.errors);
+        }
+        let scans = registry(&lua)?.borrow().monitor.route_scans;
+        Ok(scans)
+    };
+    lua.load(r#"
+        local v=Vector3.new
+        floor=Instance.new("Part",workspace)
+        floor.Anchored=true
+        floor.Size=v(80,1,24)
+        floor.Position=v(0,-.5,0)
+        strip=Instance.new("Part",workspace)
+        strip.Anchored=true
+        strip.Size=v(.06,1,40)
+        strip.Position=v(.37,-.5,0)
+        paths,events={},{}
+        for i=1,8 do
+            local p=game:GetService("PathfindingService"):CreatePath({
+                AgentCanJump=false, WaypointSpacing=math.huge,
+                Costs={Ice=i%2==0 and math.huge or 1}
+            })
+            p:ComputeAsync(v(-20,2,0),v(20,2,0))
+            assert(#p:GetWaypoints()==2)
+            p.Blocked:Connect(function(k) events[i]=k end)
+            p.Unblocked:Connect(function(k) events[i]=-k end)
+            paths[i]=p
+        end
+    "#).exec()?;
+    assert_eq!(batch()?,2);
+    lua.load("strip.Material=Enum.Material.Ice").exec()?;
+    assert_eq!(batch()?,4);
+    lua.load(r#"
+        for i=1,8 do assert(events[i]==(i%2==0 and 2 or nil)) end
+        strip.Material=Enum.Material.Plastic
+    "#).exec()?;
+    assert_eq!(batch()?,6);
+    lua.load(r#"
+        for i=1,8 do assert(events[i]==(i%2==0 and -2 or nil)) end
+        events={}
+        for i,p in ipairs(paths) do
+            local z=i%4<2 and -6 or 6
+            p:ComputeAsync(Vector3.new(-20,2,z),Vector3.new(20,2,z))
+            assert(#p:GetWaypoints()==2)
+        end
+        local wall=Instance.new("Part",workspace)
+        wall.Anchored=true
+        wall.Size=Vector3.new(1,10,4)
+        wall.Position=Vector3.new(0,5,6)
+    "#).exec()?;
+    assert_eq!(batch()?,10);
+    lua.load("for i=1,8 do assert(events[i]==(i%4>=2 and 2 or nil),tostring(i)) end").exec()
+}
+
+#[test]
 fn remote_terrain_edits_do_not_queue_unaffected_routes() -> mlua::Result<()> {
     use crate::rust_host::scheduler;
     use std::time::{Duration,Instant};
@@ -119,7 +182,7 @@ fn remote_terrain_edits_do_not_queue_unaffected_routes() -> mlua::Result<()> {
     assert_eq!(tick()?,2);
     assert_eq!(tick()?,0);
     assert_eq!(registry(&lua)?.borrow().monitor.route_scans,5);
-    assert!(registry(&lua)?.borrow().monitor.last_scan.is_none());
+    assert!(registry(&lua)?.borrow().monitor.scans.is_empty());
     for _ in 0..3 { tick()?; }
     lua.load("assert(clears==8 and hits==8)").exec()
 }
@@ -285,7 +348,8 @@ pub(super) struct Monitor {
     #[cfg(test)]
     route_scans: usize,
     pending: std::collections::VecDeque<PathKey>,
-    last_scan: Option<(u64,PathKey)>,
+    scan_epoch: u64,
+    scans: std::collections::VecDeque<PathKey>,
 }
 
 // Character geometry is absent from NavWorld, but a link may still
@@ -365,6 +429,8 @@ impl Monitor {
     pub(super) fn storage_bytes(&self, owner: usize) -> usize {
         if self.world != owner { return 0; }
         self.rigs.as_ref().map_or(0, |rigs| rigs.storage_bytes())
+            + self.scans.capacity() * std::mem::size_of::<PathKey>()
+            + self.scans.iter().map(|(_,id)| id.capacity()).sum::<usize>()
     }
 
     // Consult the shared, non-consuming world change log. A hierarchy edit
@@ -513,7 +579,7 @@ pub(in crate::rust_host) fn refresh(lua: &Lua, ctx: &WorldRef, elapsed: f64) -> 
         check_route(lua, ctx, &key, 1, true)?;
     }
     let mut state = reg.borrow_mut();
-    if state.monitor.pending.is_empty() { state.monitor.last_scan = None; }
+    if state.monitor.pending.is_empty() { state.monitor.scans.clear(); }
     Ok(())
 }
 
@@ -529,7 +595,7 @@ fn check_route(lua: &Lua, ctx: &WorldRef, key: &PathKey, start: usize, batch: bo
         let revision = monitor.revision;
         // Explicit scans can update only a suffix of the source route.
         // Never reuse their result as a full batch observation.
-        if !batch { monitor.last_scan = None; }
+        if !batch { monitor.scans.retain(|previous| previous != key); }
         let Some(record) = paths.get(key) else {
             return Err(err("Path state is unavailable"));
         };
@@ -539,17 +605,22 @@ fn check_route(lua: &Lua, ctx: &WorldRef, key: &PathKey, start: usize, batch: bo
         if start > record.waypoints.len() {
             return Err(err("startIndex exceeds the number of waypoints"));
         }
-        // Keep only an ID, not a second copy of a potentially long route.
+        // Keep only IDs, not second copies of potentially long routes.
         // World writes between frames (including signal callbacks) invalidate
         // reuse even before the next scheduled monitor sample.
         let epoch = ctx.borrow().nodes.epoch();
-        let shared = monitor.last_scan.as_ref().and_then(|(stamp, previous)| {
-            if *stamp != epoch { return None; }
-            let prior = paths.get(previous)?;
-            (prior.checked == revision && prior.status == PathStatusKind::Success
-                && prior.params == record.params && prior.waypoints == record.waypoints)
-                .then(|| prior.occluded.clone())
-        });
+        if monitor.scan_epoch != epoch {
+            monitor.scans.clear();
+            monitor.scan_epoch = epoch;
+        }
+        let shared = if batch {
+            monitor.scans.iter().rev().find_map(|previous| {
+                let prior = paths.get(previous)?;
+                (prior.checked == revision && prior.status == PathStatusKind::Success
+                    && prior.params == record.params && prior.waypoints == record.waypoints)
+                    .then(|| prior.occluded.clone())
+            })
+        } else { None };
         let shared_result = shared.is_some();
         let Some(now) = shared.or_else(|| {
             #[cfg(test)]
@@ -560,7 +631,8 @@ fn check_route(lua: &Lua, ctx: &WorldRef, key: &PathKey, start: usize, batch: bo
         };
         let record = paths.get_mut(key).unwrap();
         if batch && !monitor.pending.is_empty() && !shared_result {
-            monitor.last_scan = Some((epoch,key.clone()));
+            if monitor.scans.len() == MAX_SHARED_SCANS { monitor.scans.pop_front(); }
+            monitor.scans.push_back(key.clone());
         }
         if start == 1 {
             record.checked = revision;
