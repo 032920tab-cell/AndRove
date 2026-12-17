@@ -1214,6 +1214,36 @@ fn geometry_secondary_rejections_still_consume_scan_budget() {
 }
 
 #[test]
+fn terrain_faces_index_matches_scan_with_contact_margin() {
+    let mut vertices = Vec::new();
+    let mut faces = Vec::new();
+    for i in 0..512 {
+        let n = vertices.len();
+        let x = (i % 32) as f64;
+        let z = (i / 32) as f64;
+        vertices.extend([[x,0.,z], [x+0.75,0.,z], [x,1.,z+0.75]]);
+        faces.push([n,n+1,n+2]);
+    }
+    let mut mesh = FixedGeometry::test_triangles(vertices, faces);
+    let query = |mesh: &FixedGeometry| {
+        let mut ids = Vec::new();
+        mesh.terrain_faces([4.8,0.,5.8], [6.,1.,7.], 0.06, |[a,_,_]| {
+            ids.push((a[0] as usize, a[2] as usize));
+        });
+        ids.sort_unstable();
+        ids
+    };
+    let size = mesh.bytes();
+    mesh.index_terrain(size);
+    assert_eq!(mesh.bytes(), size);
+    let expected = query(&mesh);
+    assert_eq!(expected.len(), 9);
+    mesh.index_terrain(size*2);
+    assert!(mesh.bytes() > size && mesh.bytes() <= size*2);
+    assert_eq!(query(&mesh), expected);
+}
+
+#[test]
 fn geometry_piece_index_prunes_tile_rows_and_preserves_edge_contacts() {
     for vertical in 0..3 {
         let mut hulls = Vec::new();
@@ -1555,7 +1585,7 @@ fn owned_compound_mesh_translation_merges_simultaneous_piece_hits() {
 
 /// Immutable world-space geometry for a single fixed part. The stepper
 /// loads these only after a broad-phase hit and drops them on part edits.
-pub(crate) struct FixedGeometry(Body, std::sync::OnceLock<Option<Box<[[V3;3]]>>>);
+pub(crate) struct FixedGeometry(Body, std::sync::OnceLock<Option<Box<[[V3;3]]>>>, Option<Box<PieceIndex>>);
 impl std::fmt::Debug for FixedGeometry {
     fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result {
         f.debug_struct("FixedGeometry").field("pieces",&self.0.piece_count()).finish()
@@ -1700,7 +1730,7 @@ impl FixedGeometry {
         -> mlua::Result<Option<Self>> {
         if !moving_mesh(&ctx.borrow(), id) { return Ok(None); }
         let body = Body::load(ctx, id, pose, None, work)?;
-        Ok((!matches!(body.geometry, Geometry::Primitive(_))).then_some(Self(body, Default::default())))
+        Ok((!matches!(body.geometry, Geometry::Primitive(_))).then_some(Self(body, Default::default(), None)))
     }
 
     pub(in crate::rust_host) fn closed_shell(&self) -> bool {
@@ -1882,7 +1912,7 @@ impl FixedGeometry {
     #[cfg(test)]
     pub(in crate::rust_host) fn test_triangles(vertices: Vec<V3>, faces: Vec<[usize;3]>) -> Self {
         let data = serde_json::json!({"triangles":faces});
-        Self(Body::mesh(vertices,&data,[0.;3],&mut 0).unwrap(),Default::default())
+        Self(Body::mesh(vertices,&data,[0.;3],&mut 0).unwrap(),Default::default(), None)
     }
 
     pub(crate) fn from_hulls(hulls: Vec<Vec<V3>>) -> Self {
@@ -1891,7 +1921,7 @@ impl FixedGeometry {
             center: [0.; 3],
             bounds,
             geometry: Geometry::Hulls(hulls),
-        }, Default::default())
+        }, Default::default(), None)
     }
     pub(in crate::rust_host) fn supports_point(&self,p:V3,tolerance:f64)->bool {
         self.nearest_delta(p,&mut 0).is_ok_and(|(_,d)|d<=tolerance)
@@ -1899,11 +1929,43 @@ impl FixedGeometry {
     pub(in crate::rust_host) fn local(ctx: &WorldRef, id: &str) -> Option<Self> {
         let frame = CFrameValue::new([0.;3], [1.,0.,0.,0.,1.,0.,0.,0.,1.]);
         let body = Body::load(ctx, id, Some(frame), None, &mut 0).ok()?;
-        (!matches!(body.geometry, Geometry::Primitive(_))).then_some(Self(body, Default::default()))
+        (!matches!(body.geometry, Geometry::Primitive(_))).then_some(Self(body, Default::default(), None))
     }
 
     pub(in crate::rust_host) fn from_terrain(ctx: &WorldRef, id: &str, data: &Json) -> Option<Self> {
-        Some(Self(Body::terrain_mesh(ctx, id, data, &mut 0).ok()?, Default::default()))
+        let body = Body::terrain_mesh(ctx, id, data, &mut 0).ok()?;
+        Some(Self(body, Default::default(), None))
+    }
+
+    // Build once for repeated controller sweeps, only when the scene can
+    // retain both the mesh and its index. Never evict geometry for an index.
+    pub(in crate::rust_host) fn index_terrain(&mut self, budget: usize) {
+        let extra = std::mem::size_of::<PieceIndex>()
+            + self.0.piece_count() * std::mem::size_of::<(f64,f64,FaceSpan)>();
+        if self.bytes() + extra > budget { return; }
+        if let Ok(index) = PieceIndex::for_queries(128, &self.0, &mut 0) {
+            if !index.spans.is_empty() { self.2 = Some(Box::new(index)); }
+        }
+    }
+
+    pub(in crate::rust_host) fn terrain_faces(&self, low: V3, high: V3, margin: f64,
+        mut emit: impl FnMut([V3;3])) {
+        let bounds = Bounds { low, high };
+        let mut visit = |i| {
+            let piece = self.0.piece(i);
+            if piece.bounds().overlaps(bounds, margin) {
+                if let Piece::Triangle(face) = piece { emit(face); }
+            }
+        };
+        let count = self.0.piece_count();
+        if let Some(index) = &self.2 {
+            if let Ok(ids) = PieceIndex::candidates(&index.spans, index.split, index.axis,
+                index.secondary, bounds, margin, count, &mut 0) {
+                ids.for_each(visit);
+                return;
+            }
+        }
+        (0..count).for_each(&mut visit);
     }
 
     pub(in crate::rust_host) fn load(ctx:&WorldRef,id:&str)->Option<Self>{
@@ -1915,10 +1977,12 @@ impl FixedGeometry {
         }
         let target=Body::load(ctx,id,None,None,&mut 0).ok()?;
         if matches!(target.geometry,Geometry::Primitive(_)){return None}
-        Some(Self(target, Default::default()))
+        Some(Self(target, Default::default(), None))
     }
     pub(in crate::rust_host) fn bytes(&self)->usize {
-        std::mem::size_of::<Self>()+match &self.0.geometry {
+        let index = self.2.as_ref().map_or(0, |i| std::mem::size_of::<PieceIndex>()
+            + i.spans.capacity() * std::mem::size_of::<(f64,f64,FaceSpan)>());
+        std::mem::size_of::<Self>()+index+match &self.0.geometry {
             Geometry::Primitive(_)=>0,
             Geometry::Hulls(h)=>h.capacity()*std::mem::size_of::<Vec<V3>>()+
                 h.iter().map(|v|v.capacity()*std::mem::size_of::<V3>()).sum::<usize>(),
@@ -1953,7 +2017,7 @@ impl FixedGeometry {
             }
             Geometry::Primitive(_) => unreachable!("mesh geometry required"),
         };
-        Self(Body { geometry, bounds, center: transform(self.0.center) }, Default::default())
+        Self(Body { geometry, bounds, center: transform(self.0.center) }, Default::default(), None)
     }
 
     pub(in crate::rust_host) fn mesh_gap(
@@ -2446,7 +2510,7 @@ impl FixedGeometry {
         let mut work = 0;
         let body = Body::load(ctx,id,None,None,&mut work)?;
         if matches!(body.geometry, Geometry::Primitive(_)) { return Ok(None); }
-        let (delta, signed) = Self(body, Default::default()).nearest_delta(center,&mut work)?;
+        let (delta, signed) = Self(body, Default::default(), None).nearest_delta(center,&mut work)?;
         Ok(Some(if signed <= CONTACT_EPS { center } else { sub3(center,delta) }))
     }
 

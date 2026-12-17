@@ -76,6 +76,56 @@ pub(super) fn ride(rider: &mut SimulatedAssembly, platform: &SimulatedAssembly, 
     .at(point);
 }
 
+// Split on the longest edge so the altitude lands inside the edge.
+// Each half is a wedge in local YZ, with its right angle at (-Y,+Z).
+// A tiny thickness keeps opposing clip planes stable at shared edges.
+fn triangle([mut a, mut b, mut c]: [[f64; 3]; 3], mut emit: impl FnMut(Collider)) {
+    let sq = |p, q| { let d = sub3(p, q); dot3(d, d) };
+    if sq(a,c) > sq(a,b) { std::mem::swap(&mut b, &mut c); }
+    if sq(b,c) > sq(a,b) { std::mem::swap(&mut a, &mut c); }
+    let edge = sub3(b, a);
+    let length = len3(edge);
+    if length <= 1e-9 { return; }
+    let axis = scale3(edge, length.recip());
+    let split = dot3(sub3(c,a), axis).clamp(0., length);
+    let altitude = sub3(sub3(c,a), scale3(axis, split));
+    let height = len3(altitude);
+    if height <= 1e-9 { return; }
+    let y = scale3(altitude, height.recip());
+    for (end, run, z) in [(a, split, axis), (b, length - split, scale3(axis,-1.))] {
+        if run <= 1e-9 { continue; }
+        let x = cross3(y,z);
+        let rot = [x[0],y[0],z[0], x[1],y[1],z[1], x[2],y[2],z[2]];
+        emit(Collider::from_half(ShapeKind::Wedge, scale3(add3(c,end),0.5), rot,
+            [1e-8, height*0.5, run*0.5], false));
+    }
+}
+
+#[test]
+fn terrain_triangle_keeps_slopes_and_clips_outside_edges() {
+    let face = [[0.,0.,0.], [4.,2.,0.], [0.,0.,4.]];
+    for order in [face, [face[2],face[1],face[0]]] {
+        let mut pieces = Vec::new();
+        triangle(order, |c| pieces.push(c));
+        assert_eq!(pieces.len(), 2);
+        for (x,z) in [(1.,1.), (2.,0.5), (0.5,2.)] {
+            let (t,n) = pieces.iter().find_map(|c| c.raycast([x,5.,z], [0.,-1.,0.], 10.)).unwrap();
+            assert!((t - (5.-x*0.5)).abs() < 1e-6);
+            assert!(n[1] > 0.89 && n[0] < -0.44);
+        }
+        assert!(pieces.iter().all(|c| c.raycast([3.,5.,3.], [0.,-1.,0.], 10.).is_none()));
+    }
+}
+
+fn visit_shapes(ctx: &world::WorldRef, cols: Colliders<'_>, col: &StaticCollider,
+    area: Aabb3, mut emit: impl FnMut(Collider)) {
+    if col.shape & precise::MESH != 0 && ctx.borrow().nodes.class_name(&col.id) == Some("Terrain") {
+        if let Some(mesh) = cols.scene.mesh(ctx, col) {
+            mesh.terrain_faces(area.min, area.max, TOUCH_MARGIN, |face| triangle(face, &mut emit));
+        }
+    } else if let Some(c) = shape(ctx, col) { emit(c); }
+}
+
 fn shape(ctx: &world::WorldRef, part: &StaticCollider) -> Option<Collider> {
     let id = &part.id;
     let w = ctx.borrow();
@@ -137,11 +187,13 @@ pub(super) fn head_clearance(
             || (rider.character_id.is_some() && rider.character_id == col.character_ancestor)
             || assembly_ignores_part(rider, &col.id, ignore)
         { continue; }
-        if let Some((hit, normal)) = shape(ctx, col).and_then(|c| c.sphere_impact(center, dir, radius, distance)) {
-            distance = hit;
-            nearest = Some((col, normal));
-            if hit <= 1e-7 { break; }
-        }
+        visit_shapes(ctx, cols, col, area, |c| {
+            if let Some((hit, normal)) = c.sphere_impact(center, dir, radius, distance) {
+                distance = hit;
+                nearest = Some((col, normal));
+            }
+        });
+        if distance <= 1e-7 { break; }
     }
     if let Some((col, normal)) = nearest {
         round::remember_support(rider, &col.id);
@@ -215,7 +267,11 @@ impl ControllerContact {
         let character = scan.characters.get(model.as_str()).copied();
         if cols.nearby(area).any(|(_, col)| col.id == self.surface && col.can_touch && col.can_collide
             && col.character_ancestor != character && col.bounds.overlaps(&area, 0.)
-            && shape(ctx, col).is_some_and(touching))
+            && {
+                let mut found = false;
+                visit_shapes(ctx, cols, col, area, |c| found = found || touching(c));
+                found
+            })
         { return true; }
         ctx.borrow().nodes.class_name(surface) == Some("Terrain")
             && joint_graph::world_root(ctx, surface).as_deref() == Some(&*scan.root)
@@ -301,11 +357,14 @@ pub(super) fn controller_contacts(
         {
             continue;
         }
-        let Some(c) = shape(ctx, col) else { continue };
-        if at_head && head_contact(c, center, probe) && record(&col.id, false) { break; }
-        if at_feet && rider.walk.as_ref().is_some_and(|w|
-            touches_feet(c, rider.pos, half, rider.foot_clearance, &w.params))
-            && record(&col.id, true) { break; }
+        let (mut ceiling, mut floor) = (false, false);
+        visit_shapes(ctx, cols, col, area, |c| {
+            ceiling = ceiling || (at_head && head_contact(c, center, probe));
+            floor = floor || (at_feet && rider.walk.as_ref().is_some_and(|w|
+                touches_feet(c, rider.pos, half, rider.foot_clearance, &w.params)));
+        });
+        if ceiling && record(&col.id, false) { break; }
+        if floor && record(&col.id, true) { break; }
     }
 }
 
@@ -346,6 +405,13 @@ impl Nearby<'_> {
                 || (character.is_some() && character == col.character_ancestor)
                 || ignore(&col.id)
             {
+                continue;
+            }
+            if col.shape & precise::MESH != 0 {
+                visit_shapes(ctx, cols, col, area, |c| {
+                    shapes.push(c);
+                    self.indices.push(index);
+                });
                 continue;
             }
             let cached = self.last.as_ref().filter(|(old, _)| *old == index);

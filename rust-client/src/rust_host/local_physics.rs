@@ -691,8 +691,9 @@ fn build_scene(ctx: &world::WorldRef, scan: &WorkspaceScan, surfaces: &mut Surfa
                         scene.trigger(scene.fixed.len(), true);
                     }
                     let mut col = StaticCollider::voxel(id, Aabb3 { min, max }, surface, can_touch, can_collide);
-                    if let Some(mesh) = mesh {
+                    if let Some(mut mesh) = mesh {
                         col.shape |= precise::MESH;
+                        mesh.index_terrain(precise::MeshCache::BUDGET);
                         precise::MeshCache::remember(&scene.meshes, &col, Some(Rc::new(mesh)));
                     }
                     scene.fixed.push(col);
@@ -9748,7 +9749,11 @@ mod tests {
     }
 
     pub(super) fn hero_world() -> (Lua, world::WorldRef, scheduler::SchedulerRef) {
-        setup_world(vec![
+        hero_with_map(Vec::new())
+    }
+
+    fn hero_with_map(mut map: Vec<serde_json::Value>) -> (Lua, world::WorldRef, scheduler::SchedulerRef) {
+        map.extend([
             json!({"id":"char","class_name":"Model","name":"Hero","parent":"ws","properties":{"PrimaryPart":{"$ref":"hrp"}}}),
             json!({
                 "id":"hum","class_name":"Humanoid","name":"Humanoid","parent":"char",
@@ -9763,7 +9768,8 @@ mod tests {
                     "AssemblyLinearVelocity":{"$vector3":[0.0,0.0,0.0]}
                 }
             }),
-        ])
+        ]);
+        setup_world(map)
     }
 
     #[test]
@@ -17729,10 +17735,8 @@ mod tests {
         "#).exec().unwrap();
     }
 
-    #[test]
-    fn terrain_mesh_platforms_support_bodies_without_filling_the_gap() {
-        for material in [896, 2048, 1792] {
-            let (lua, _ctx, _sched) = setup_world(vec![json!({
+    fn terrain_platforms(material: i32) -> serde_json::Value {
+        json!({
                 "id":"land","class_name":"Terrain","name":"Terrain","parent":"ws","server_owned":true,
                 "properties":{"CanCollide":true,"CollisionGeometry":{
                     "kind":"triangle_mesh","material":material,
@@ -17740,7 +17744,34 @@ mod tests {
                                 [4,18,-4],[4,18,4],[12,18,4],[12,18,-4]],
                     "triangles":[[0,1,2],[0,2,3],[4,5,6],[4,6,7]]
                 }}
-            })]);
+        })
+    }
+
+    #[test]
+    fn humanoid_terrain_mesh_lands_on_faces_and_falls_through_gap() {
+        for (x, floor) in [(-8, 20), (8, 18), (0, 0)] {
+            let (lua, ctx, sched) = hero_with_map(vec![terrain_platforms(896)]);
+            lua.globals().set("x", x).unwrap();
+            lua.globals().set("floor", floor).unwrap();
+            lua.load(r#"
+                root = workspace.Hero.HumanoidRootPart
+                root.CFrame = CFrame.new(x, 28, 0)
+                workspace.Hero.Humanoid:Move(Vector3.new(0, 0, .05))
+                workspace.Hero.Humanoid.WalkSpeed = 1
+            "#).exec().unwrap();
+            pump_frames(&lua, &ctx, &sched, 40, 1./60.);
+            lua.load(r#"
+                local y = root.Position.Y
+                if floor == 0 then assert(y < 15, y)
+                else assert(math.abs(y - floor - 3) < .02, y) end
+            "#).exec().unwrap();
+        }
+    }
+
+    #[test]
+    fn terrain_mesh_platforms_support_bodies_without_filling_the_gap() {
+        for material in [896, 2048, 1792] {
+            let (lua, _ctx, _sched) = setup_world(vec![terrain_platforms(material)]);
             lua.globals().set("solid", material == 896).unwrap();
             lua.load(r#"
                 workspace.Gravity=100

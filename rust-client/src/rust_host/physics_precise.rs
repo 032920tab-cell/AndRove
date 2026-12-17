@@ -62,15 +62,16 @@ impl MeshCache {
         item
     }
 
+    pub(super) const BUDGET: usize = 2 * 1024 * 1024;
+
     pub(super) fn remember(meshes: &RefCell<Self>, col: &StaticCollider,
         item: Option<Rc<geometry::FixedGeometry>>) {
-        const BUDGET: usize = 2 * 1024 * 1024;
         let bytes = item.as_ref().map_or(0, |m| m.bytes());
-        if bytes > BUDGET {
+        if bytes > Self::BUDGET {
             return;
         }
         let mut cache = meshes.borrow_mut();
-        if cache.entries.len() >= 256 || cache.bytes + bytes > BUDGET {
+        if cache.entries.len() >= 256 || cache.bytes + bytes > Self::BUDGET {
             cache.entries.clear();
             cache.bytes = 0;
         }
