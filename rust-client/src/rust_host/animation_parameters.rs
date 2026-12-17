@@ -59,10 +59,25 @@ impl Blend {
 }
 
 impl GraphSource {
-    pub fn rate(&self, params: Option<&mlua::Table>) -> f64 {
+    pub fn rate(&self, params: Option<&mlua::Table>, clips: &HashMap<String,Rc<animation_clip::Clip>>) -> f64 {
         let mut speed = self.rate;
         for factor in &self.factors {
             speed *= factor.evaluate(params).unwrap_or(0.);
+        }
+        // The stored clock is in the first clip's seconds. Advance it by
+        // the same fraction of a cycle as the current virtual blend clock.
+        // Changing weights therefore changes cadence without seeking.
+        if let Some(blend) = &self.blend {
+            let duration = |id: &str| clips.get(id)?.get("length")?.as_f64();
+            if let Some(base) = duration(&self.id) {
+                let mut cycle = 0.;
+                for (id, weight) in blend.samples(params) {
+                    if weight > 0. {
+                        cycle += duration(id).unwrap_or(base) * weight;
+                    }
+                }
+                if cycle > 0. { speed *= base / cycle; }
+            }
         }
         if speed.is_finite() { speed } else { 0. }
     }

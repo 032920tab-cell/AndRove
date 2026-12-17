@@ -355,7 +355,31 @@ fn conditional_blend_tracks_live_parameters_and_resets() {
 }
 
 #[test]
-fn graph_markers_follow_active_inputs_in_normalized_time_order() {
+fn synced_graph_duration_tracks_weights_without_phase_jumps() {
+    for player in [false,true] {
+        let (lua,ctx)=setup();
+        start_blend_for(&lua,player);
+        step(&lua,&ctx,0.);
+        for (name,x,length) in [("Idle",0.,2.),("Walk",4.,2.),("Run",12.,4.)] {
+            let mut data=clip(x);
+            data["length"]=json!(length);
+            data["keyframes"][1]["time"]=json!(length);
+            complete(&lua,name,data);
+        }
+        lua.load("movement:SetParameter('Travel',.75)").exec().unwrap();
+        // Equal weights give a three-second cycle. At quarter phase
+        // the blended translation is (4 + 12) / 2 / 4.
+        step(&lua,&ctx,0.75);
+        lua.load("assert(math.abs(joint.Transform.X-2)<.001,tostring(joint.Transform.X)); movement:SetParameter('Travel',1)").exec().unwrap();
+        step(&lua,&ctx,0.);
+        lua.load("assert(math.abs(joint.Transform.X-3)<.001)").exec().unwrap();
+        step(&lua,&ctx,1.);
+        lua.load("assert(math.abs(joint.Transform.X-6)<.001)").exec().unwrap();
+    }
+}
+
+#[test]
+fn graph_markers_follow_dominant_input_at_normalized_phase() {
     let (lua,ctx)=setup();
     start_blend_for(&lua,false);
     for (name,length,at) in [("Idle",2.,0.125),("Walk",2.,0.75),("Run",4.,1.)] {
@@ -368,7 +392,7 @@ fn graph_markers_follow_active_inputs_in_normalized_time_order() {
         complete(&lua,name,data);
     }
     lua.load(r#"
-        movement:SetParameter("Travel",.75)
+        movement:SetParameter("Travel",.875)
         marks={}
         movement:GetMarkerReachedSignal("Step"):Connect(function(v) table.insert(marks,v) end)
     "#).exec().unwrap();
@@ -378,15 +402,15 @@ fn graph_markers_follow_active_inputs_in_normalized_time_order() {
         let report=scheduler::step(&lua,&sched,std::time::Instant::now(),std::time::Duration::from_secs(1));
         assert!(report.errors.is_empty(),"{report:?}");
     };
-    advance(1.);
+    advance(1.5);
     lua.load(r#"
-        assert(table.concat(marks,",")=="Run,Walk",table.concat(marks,","))
+        assert(table.concat(marks,",")=="Run",table.concat(marks,","))
         marks={}
         movement:AdjustSpeed(-1)
     "#).exec().unwrap();
-    advance(0.75);
+    advance(1.25);
     lua.load(r#"
-        assert(table.concat(marks,",")=="Walk,Run")
+        assert(table.concat(marks,",")=="Run")
         marks={}
         movement:SetParameter("Travel",.5)
         movement:AdjustSpeed(1)
@@ -397,12 +421,12 @@ fn graph_markers_follow_active_inputs_in_normalized_time_order() {
         marks={}
         movement.Looped=true
         movement.TimePosition=1.875
-        movement:SetParameter("Travel",.75)
+        movement:SetParameter("Travel",.875)
     "#).exec().unwrap();
-    advance(0.625);
+    advance(1.09375);
     lua.load("assert(table.concat(marks,',')=='Run')").exec().unwrap();
-    advance(0.25);
-    lua.load("assert(table.concat(marks,',')=='Run,Walk')").exec().unwrap();
+    advance(0.5);
+    lua.load("assert(table.concat(marks,',')=='Run')").exec().unwrap();
 }
 
 #[test]
@@ -428,9 +452,9 @@ fn separated_joint_velocities_match_blend_weights_and_graph_speed() {
         end
         check(2)
         movement:SetParameter("Travel",.75)
-        check(8)
+        check(16/3)
         movement:AdjustSpeed(-.5)
-        check(-4)
+        check(-8/3)
         movement:SetParameter("Tempo",0)
         check(0)
     "#).exec().unwrap();

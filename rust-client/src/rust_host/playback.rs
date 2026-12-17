@@ -2366,25 +2366,13 @@ fn fire_animation_frames(
         }
         return Ok(());
     };
-    let sources = blend.samples(t.parameters.as_deref());
-    // Merge the two sorted event streams without collecting a frame list.
-    // The blend uses normalized phase, just like joint and facial sampling.
-    let [mut left, mut right] = sources.map(|(id, weight)| {
-        let clip = (weight > 0.).then(|| clips.get(id)).flatten();
-        let duration = clip.and_then(|c| c["length"].as_f64()).unwrap_or(length);
-        let local = |time| if duration == length { time } else { time / length * duration };
-        let frames = clip.filter(|_| duration > 0.).map_or(&[][..], |c| c.keyframes());
-        crossed_frames(frames, local(from), local(to), forward, include_start)
-            .map(move |frame| (frame.time / duration, frame)).peekable()
-    });
-    loop {
-        let take_left = match (left.peek(), right.peek()) {
-            (Some((a,_)), Some((b,_))) => if forward { a <= b } else { a >= b },
-            (Some(_), None) => true,
-            (None, Some(_)) => false,
-            (None, None) => break,
-        };
-        let (_, frame) = if take_left { left.next() } else { right.next() }.unwrap();
+    // Only the dominant input emits events. Prefer the lower stop on ties.
+    let [left, right] = blend.samples(t.parameters.as_deref());
+    let (id, _) = if right.1 > left.1 { right } else { left };
+    let Some(clip) = clips.get(id) else { return Ok(()) };
+    let Some(duration) = clip["length"].as_f64().filter(|v| *v > 0.) else { return Ok(()) };
+    let local = |time| if duration == length { time } else { time / length * duration };
+    for frame in crossed_frames(clip.keyframes(), local(from), local(to), forward, include_start) {
         fire_animation_frame(lua, ctx, t, frame, work)?;
     }
     Ok(())
@@ -3816,7 +3804,7 @@ fn advance_tracks(
             }
             continue;
         }
-        let rate = t.speed * t.graph_source.as_ref().map_or(1., |source| source.rate(t.parameters.as_deref()));
+        let rate = t.speed * t.graph_source.as_ref().map_or(1., |source| source.rate(t.parameters.as_deref(), clips));
         if rate == 0. {
             continue;
         }

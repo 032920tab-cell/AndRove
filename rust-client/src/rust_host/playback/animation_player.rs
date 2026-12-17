@@ -385,7 +385,7 @@ pub(super) fn step(lua: &Lua, ctx: &WorldRef, elapsed: f64) -> mlua::Result<()> 
                 let rate = p
                     .graph
                     .as_ref()
-                    .map_or(1., |g| g.rate(store.player_parameters.get(&id)));
+                    .map_or(1., |g| g.rate(store.player_parameters.get(&id), &store.animation_clips));
                 let delta = elapsed * number(ctx, &id, "Speed", 1.) * rate;
                 let next = position + delta;
                 if next.is_finite() && delta != 0. {

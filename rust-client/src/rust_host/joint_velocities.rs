@@ -70,11 +70,11 @@ fn assembly(
     Ok(Some(root))
 }
 
-fn rate(t: &TrackState) -> f64 {
+fn rate(t: &TrackState, store: &Store) -> f64 {
     t.speed
         * t.graph_source
             .as_ref()
-            .map_or(1., |g| g.rate(t.parameters.as_deref()))
+            .map_or(1., |g| g.rate(t.parameters.as_deref(), &store.animation_clips))
 }
 
 // The requested joints may already be unparented. Walk backwards from
@@ -145,7 +145,7 @@ fn sample(
     for track in &store.tracks {
         let t = track.borrow();
         if t.animator == animator && t.active && t.playing && t.weight > 0. {
-            dt = dt.min(1. / (1024. * rate(&t).abs().max(1.)));
+            dt = dt.min(1. / (1024. * rate(&t, &store).abs().max(1.)));
         }
     }
     let mut by_path = HashMap::<String, HashMap<String, Vec<usize>>>::new();
@@ -177,7 +177,7 @@ fn sample(
             continue;
         }
         let end = t.length.unwrap_or(t.position).max(0.);
-        let span = if t.playing { dt * rate(&t) } else { 0. };
+        let span = if t.playing { dt * rate(&t, &store) } else { 0. };
         let start = (t.position + span.min(0.)).clamp(0., (end - span.abs()).max(0.));
         let stop = (start + span.abs()).min(end);
         let times = if span < 0. {
