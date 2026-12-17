@@ -40,6 +40,22 @@ struct Contact {
     key: String,
     pressure: f64,
     order: u64,
+    touch_slot: Option<usize>,
+}
+
+fn button_key(input_type:&str)->Option<&'static str>{
+    match input_type {
+        "MouseButton1"=>Some("MouseLeftButton"),
+        "MouseButton2"=>Some("MouseRightButton"),
+        "MouseButton3"=>Some("MouseMiddleButton"),
+        _=>None,
+    }
+}
+
+impl Contact {
+    fn action_key(&self)->&str {
+        button_key(&self.input_type).unwrap_or(&self.key)
+    }
 }
 
 #[derive(Default)]
@@ -649,6 +665,7 @@ fn action_with_origin(
         let (old_type, old_preferred);
         let mut connected = false;
         let mut stick_direction = None;
+        let mut touch_slot = None;
         {
             let state = state(lua)?;
             let mut s = state.borrow_mut();
@@ -681,6 +698,11 @@ fn action_with_origin(
                 return Err(mlua::Error::RuntimeError(
                     "input must begin before change or end".into(),
                 ));
+            }
+            if input_type=="Touch" {
+                touch_slot=s.contacts.get(&identity).and_then(|c|c.touch_slot).or_else(|| {
+                    (0..MAX_HELD).find(|i| !s.contacts.values().any(|c|c.touch_slot==Some(*i)))
+                });
             }
             let existing = if let Some((slot, code)) = controller {
                 connected = !s.gamepads.contains_key(&slot);
@@ -777,6 +799,7 @@ fn action_with_origin(
                 s.contacts.insert(
                     identity,
                     Contact {
+                        touch_slot,
                         order,
                         pressure,
                         id: id.clone(),
@@ -913,7 +936,7 @@ fn action_with_origin(
         } else if input_type == "Keyboard" && ready && matches!(key.as_str(), "BackSlash" | "Up" | "Down" | "Left" | "Right") {
             gui::navigate_gamepad(lua, ctx, u8::MAX, &key, &state_name, &id)?;
         }
-        if input_type == "Keyboard" || controller.is_some() {
+        if input_type == "Keyboard" || controller.is_some() || button_key(&input_type).is_some() {
             // Drive the new InputAction API (Pressed/Released/StateChanged).
             let changes = {
                 let state=state(lua)?;
@@ -925,10 +948,10 @@ fn action_with_origin(
                         .max_by(|a,b|norm(a).total_cmp(&norm(b))).unwrap_or_default()
                 };
                 let contact = |k:&str| state.contacts.values()
-                    .filter(|c| c.key==k)
+                    .filter(|c| c.action_key()==k)
                     .max_by(|a,b|a.pressure.total_cmp(&b.pressure).then(a.order.cmp(&b.order)))
                     .map(|c|(c.pressure,c.order));
-                super::input_actions::dispatch(ctx,&key,false,&contact,&analog)
+                super::input_actions::dispatch(ctx,button_key(&input_type).unwrap_or(&key),false,&contact,&analog)
             };
             for (action, value) in changes {
                 if let Some(pressed) = value.as_bool() {
@@ -949,6 +972,11 @@ fn action_with_origin(
                     MultiValue::from_vec(vec![state_value]),
                 )?;
             }
+        }
+        if matches!(input_type.as_str(),"MouseMovement"|"MouseWheel"|"Touch") {
+            let state=state(lua)?;
+            super::input_actions::pointer::dispatch(lua,ctx,&event,touch_slot,|key|
+                state.borrow().contacts.values().any(|c|c.action_key()==key))?;
         }
         dispatch_context_actions(
             lua,
@@ -2198,8 +2226,9 @@ fn start_playback(lua: &Lua, ctx: &WorldRef, content: &str) -> mlua::Result<()> 
 /// due events are dispatched in one tick so a malformed/large recording cannot
 /// monopolize a frame.
 pub fn step(lua: &Lua, ctx: &WorldRef, now: Instant, _vm_started: Instant) -> mlua::Result<()> {
+    super::input_actions::pointer::reset(lua,ctx)?;
     super::input_actions::motion::step(lua, ctx, |key| {
-        state(lua).is_ok_and(|s| s.borrow().contacts.values().any(|c| c.key == key))
+        state(lua).is_ok_and(|s| s.borrow().contacts.values().any(|c| c.action_key() == key))
     })?;
     let (due, finish) = {
         let state = state(lua)?;

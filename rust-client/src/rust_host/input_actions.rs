@@ -83,6 +83,7 @@ fn write_state(ctx: &WorldRef, id: &str, kind: i64, value: Json) -> mlua::Result
     let node = world.nodes.get_mut(id).ok_or_else(|| error("action unavailable"))?;
     node.local_overrides.insert(state_key(kind).into(), value.clone());
     world.motion_actions.remove(id);
+    world.pointer_impulses.remove(id);
     Ok(value)
 }
 
@@ -301,6 +302,8 @@ pub fn dispatch_key(
 
 #[path = "input_motion.rs"]
 pub(super) mod motion;
+#[path = "input_pointer.rs"]
+pub(super) mod pointer;
 
 /// `InputBinding:Fire(state)` forwards the value to the parent InputAction.
 fn binding_fire(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Result<MultiValue> {

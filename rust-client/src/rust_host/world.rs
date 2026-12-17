@@ -509,6 +509,7 @@ pub struct World {
     pub(super) fingers: super::playback::finger_controls::State,
     pub(super) animated_frames: HashMap<String, String>,
     pub(super) motion_actions: HashMap<String, i64>,
+    pub(super) pointer_impulses: HashMap<String, i64>,
     pub(super) pressed_triggers: std::collections::HashSet<String>,
     /// Per-world only. An Actor fork can have a different receipt order.
     pub(super) preview_parts: RefCell<Option<Box<super::gui::PartOrder>>>,
@@ -846,6 +847,7 @@ impl World {
             fingers: self.fingers.clone(),
             animated_frames: self.animated_frames.clone(),
             motion_actions: self.motion_actions.clone(),
+            pointer_impulses: self.pointer_impulses.clone(),
             pressed_triggers: self.pressed_triggers.clone(),
             preview_parts: Default::default(),
             styling: self.styling.clone(),
@@ -1335,6 +1337,7 @@ impl World {
             fingers: Default::default(),
             animated_frames: Default::default(),
             motion_actions: Default::default(),
+            pointer_impulses: Default::default(),
             pressed_triggers: Default::default(),
             preview_parts: Default::default(),
             styling: Default::default(),
@@ -5894,7 +5897,7 @@ fn input_binding_default(key: &str) -> Option<Json> {
         "ReleasedThreshold" => json!(0.20000000298023224),
         "ResponseCurve" => json!(1),
         "Scale" => json!(1),
-        "PointerIndex" => json!(1),
+        "PointerIndex" => json!(0),
         "ClampMagnitudeToOne" => json!(true),
         "DisplayName" => json!(""),
         "Type" => json!({"$enum":{"type":"InputBindingType","name":"Automatic","value":0}}),
@@ -6340,6 +6343,7 @@ fn cleanup_destroyed_bindings(lua: &Lua, ctx: &WorldRef, id: &str) {
         ctx.borrow_mut().pressed_triggers.remove(id);
     } else if ctx.borrow().nodes.class_name(id) == Some("InputAction") {
         ctx.borrow_mut().motion_actions.remove(id);
+        ctx.borrow_mut().pointer_impulses.remove(id);
     }
     let _ = super::signals::cleanup_instance(lua, ctx, id);
 }

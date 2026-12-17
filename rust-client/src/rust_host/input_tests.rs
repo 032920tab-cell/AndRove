@@ -37,6 +37,64 @@ fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<SchedulerRef> {
 }
 
 #[test]
+fn pointer_actions_keep_touch_slots_and_reset_only_frame_deltas() -> mlua::Result<()> {
+    let lua=Lua::new();
+    let ctx=fixture();
+    crate::rust_host::install_bindings(&lua,&ctx)?;
+    input::update_capabilities(&lua,&json!({"TouchEnabled":true}))?;
+    lua.load(r#"
+        local c=Instance.new("InputContext",game)
+        local function bind(kind,key,index)
+            local a=Instance.new("InputAction",c)
+            a.Type=kind
+            local b=Instance.new("InputBinding",a)
+            b.KeyCode=key
+            if index then b.PointerIndex=index end
+            return a,b
+        end
+        local t,k=Enum.InputActionType,Enum.KeyCode
+        click=bind(t.Bool,k.MouseLeftButton)
+        cursor=bind(t.ViewportPosition,k.MousePosition)
+        move,b=bind(t.Direction2D,k.MouseDelta)
+        b.Vector2Scale=Vector2.new(2,-1)
+        wheel=bind(t.Direction1D,k.MouseWheel)
+        first=bind(t.ViewportPosition,k.TouchPosition)
+        second=bind(t.ViewportPosition,k.TouchPosition,1)
+        drag=bind(t.Direction2D,k.TouchDelta,1)
+    "#).exec()?;
+    input::action(&lua,&ctx,&json!([
+        {"phase":"begin","input_type":"MouseButton1"},
+        {"phase":"change","input_type":"MouseMovement","mouse_location":[10,20],"delta":[2,3,0]},
+        {"phase":"change","input_type":"MouseMovement","mouse_location":[15,22],"delta":[5,2,0]},
+        {"phase":"change","input_type":"MouseWheel","position":[15,22,-1]},
+        {"phase":"begin","input_type":"Touch","input_id":"a","position":[10,30,0]},
+        {"phase":"begin","input_type":"Touch","input_id":"b","position":[12,42,0]}
+    ]))?;
+    lua.load(r#"
+        assert(click:GetState() and cursor:GetState()==Vector2.new(15,22))
+        assert(move:GetState()==Vector2.new(14,-5) and wheel:GetState()==-1)
+        assert(first:GetState()==Vector2.new(10,30) and second:GetState()==Vector2.new(12,42))
+    "#).exec()?;
+    input::action(&lua,&ctx,&json!([
+        {"phase":"end","input_type":"MouseButton1"},
+        {"phase":"cancel","input_type":"Touch","input_id":"a"},
+        {"phase":"change","input_type":"Touch","input_id":"b","position":[16,49,0],"delta":[4,7,0]}
+    ]))?;
+    lua.load(r#"
+        assert(not click:GetState() and first:GetState().Magnitude==0)
+        assert(drag:GetState()==Vector2.new(4,7))
+        wheel:Fire(5)
+    "#).exec()?;
+    let now=Instant::now();
+    input::step(&lua,&ctx,now,now)?;
+    lua.load(r#"
+        assert(move:GetState().Magnitude==0 and drag:GetState().Magnitude==0)
+        assert(cursor:GetState()==Vector2.new(15,22) and wheel:GetState()==5)
+        assert(second:GetState()==Vector2.new(16,49))
+    "#).exec()
+}
+
+#[test]
 fn trigger_pressure_latches_per_binding_and_releases_on_disconnect() -> mlua::Result<()> {
     let lua = Lua::new();
     let ctx = fixture();

@@ -121,7 +121,7 @@ pub(crate) fn dispatch(
                     (0 | 1, _)
                         if !matches!(
                             k,
-                            "PitchRate" | "YawRate" | "RollRate" | "PitchTilt" | "RollTilt"
+                            "PitchRate" | "YawRate" | "RollRate" | "PitchTilt" | "RollTilt" | "MouseWheel"
                         ) =>
                     {
                         let p = if active { pressure(k) } else { 0. };
