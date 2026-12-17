@@ -1826,6 +1826,8 @@ pub(crate) struct ColliderMemo {
     floor_members: HashMap<Arc<str>, Vec<(u32, Arc<str>)>>,
     // Sorted by collider index. Only welded floors need component lookup.
     floor_components: Vec<(u32, u32)>,
+    // Attachment and bone ancestors that contribute to rigid socket offsets.
+    socket_owners: HashMap<Arc<str>, Arc<str>, foldhash::fast::RandomState>,
     changed_floors: std::collections::HashSet<Arc<str>>,
     class_is_part: HashMap<Box<str>, bool, foldhash::fast::RandomState>,
     stamp: u32,
@@ -1943,7 +1945,9 @@ impl ColliderMemo {
     }
 
     fn affects_support(&self, id: &str, floor: u32) -> bool {
-        self.supports(id, floor) || self.welds.get(id).and_then(|entry| entry.offset.as_ref())
+        self.supports(id, floor)
+            || self.socket_owners.get(id).is_some_and(|owner| self.supports(owner, floor))
+            || self.welds.get(id).and_then(|entry| entry.offset.as_ref())
             .is_some_and(|link| self.supports(&link.part0, floor) || self.supports(&link.part1, floor))
     }
 
@@ -2490,6 +2494,7 @@ fn received_surfaces_memo(
     let mut terrain_index = None;
     memo.floor_members.clear();
     memo.floor_components.clear();
+    memo.socket_owners.clear();
     memo.changed_floors.clear();
     // Simulator restarts can reuse the same geometry. Keep its sparse
     // motion table alive alongside it, never cloning the previous entries.
@@ -2558,6 +2563,23 @@ fn received_surfaces_memo(
                 }
             }
             entry.stamp = stamp;
+            if socket_link(node.class_name()) {
+                if let Some(link) = &entry.offset {
+                    for (key, part) in [("Attachment0", &link.part0), ("Attachment1", &link.part1)] {
+                        let Some(endpoint) = received_reference(node.property(key)) else { continue };
+                        let Some(owner) = view.read_only_node(part) else { continue };
+                        let mut current = endpoint.as_str();
+                        // Shared ancestor paths have already been indexed.
+                        for _ in 0..256 {
+                            if current == part || memo.socket_owners.contains_key(current) { break; }
+                            let Some(ancestor) = view.read_only_node(current) else { break };
+                            memo.socket_owners.insert(ancestor.shared_id(), owner.shared_id());
+                            let Some(parent) = view.parent(current) else { break };
+                            current = parent;
+                        }
+                    }
+                }
+            }
             if let (Some(character), "Weld", rove_client_core::world::ReadOnlyField::Value(seat)) =
                 (exclude_character, node.class_name(), node.parent())
             {
@@ -5027,6 +5049,50 @@ mod tests {
                 });
                 p.advance(&world.view(), &parents, "1:2", 42, 7, true, &[], 1. + seq as f64 * 0.01).unwrap();
                 assert_eq!(p.report()["ground_collider_count"], expected, "{key} at {seq}");
+            }
+        }
+    }
+
+    #[test]
+    fn socket_floor_rechecks_nested_attachment_motion_before_jump() {
+        use serde_json::json;
+        for class in ["RigidConstraint","AnimationConstraint"] {
+            for (id,fields) in [
+                ("bone",json!({"Transform":{"position":[100,0,0],"rotation_id":2}})),
+                ("socket",json!({"CFrame":{"position":[100,0,0],"rotation_id":2}})),
+                ("deck_socket",json!({"Parent":{"$ref":"1:4"}})),
+            ] {
+                let mut source = received_world(7.).to_snapshot();
+                let nodes = source["nodes"].as_array_mut().unwrap();
+                let deck = nodes.iter_mut().find(|n| n["id"]=="1:7").unwrap();
+                deck["properties"]["Anchored"] = json!(false);
+                deck["properties"]["CFrame"]["position"] = json!([100,-0.5,0]);
+                nodes.extend([
+                    json!({"id":"hub","class_name":"Part","parent":"1:4","properties":{
+                        "Anchored":true,"CanCollide":false,"CFrame":{"position":[0,-0.5,0],"rotation_id":2}}}),
+                    json!({"id":"bone","class_name":"Bone","parent":"hub","properties":{}}),
+                    json!({"id":"socket","class_name":"Attachment","parent":"bone","properties":{}}),
+                    json!({"id":"deck_socket","class_name":"Attachment","parent":"1:7","properties":{}}),
+                    json!({"id":"link","class_name":class,"parent":"hub","properties":{
+                        "IsKinematic":true,"Attachment0":{"$ref":"socket"},"Attachment1":{"$ref":"deck_socket"}}}),
+                ]);
+                let mut world = rove_client_core::world::WorldStore::from_snapshot(&source).unwrap();
+                let mut p = LocalPrediction::default();
+                let parents = test_parents();
+                for time in [1.,1.02] {
+                    assert!(p.advance(&world.view(),&parents,"1:2",42,7,true,&[],time).unwrap().unwrap().grounded);
+                }
+                let delta = json!({"version":1,"delta":true,"sequence":11,"actions":[
+                    {"kind":"set","sequence":11,"id":id,"fields":fields}
+                ]});
+                world.apply_delta(&delta).unwrap();
+                p.observe_replication(&SessionRecord {
+                    packet_kind:131,world_sequence:11,world_delta:delta.into(),
+                    events:vec![],pings:vec![],tags:vec![],regions:vec![],metadata:vec![],property_changes:vec![],
+                });
+                let jump = json!({"sequence":1,"kind":"Jump","instance_id":"1:5","jump_settings":{"JumpPower":50}});
+                let frame = p.advance(&world.view(),&parents,"1:2",42,7,true,&[jump],1.04).unwrap().unwrap();
+                assert!(!frame.grounded && frame.velocity[1]<0., "{class} {id}: {frame:?}");
             }
         }
     }
