@@ -7121,6 +7121,92 @@ fn cylindrical_pair_linear_and_angular_motors_share_their_budgets() {
 }
 
 #[test]
+fn rocket_flight_tracks_world_offset_and_obeys_abort_and_force_caps() {
+    run(r#"
+        local target=body(10)
+        target.Anchored=true
+        target.CFrame=CFrame.new(10,50,-10)*CFrame.Angles(0,1,0)
+        local rocket=Instance.new("RocketPropulsion",p)
+        rocket.Target,rocket.TargetOffset=target,v(0,0,10)
+        rocket.MaxThrust=192
+        rocket.CartoonFactor=0
+        workspace:StepPhysics(1/240)
+        near(p.AssemblyLinearVelocity,v(0,0,0),"dormant")
+        rocket:Fire()
+        workspace:StepPhysics(1/240)
+        near(p.AssemblyLinearVelocity,v(.1,0,0),"bounded force")
+        near(p.AssemblyAngularVelocity,v(0,0,0),"no turning")
+        rocket:Abort()
+        step()
+        near(p.AssemblyLinearVelocity,v(.1,0,0),"coast")
+        rocket.Target=nil
+        rocket.TargetOffset=v(100,50,0)
+        rocket.MaxSpeed,rocket.MaxThrust=3,1e6
+        rocket.CartoonFactor=1
+        rocket:Fire()
+        step()
+        near(p.AssemblyLinearVelocity,v(3,0,0),"speed limit")
+        assert(p.CFrame.LookVector.X>0,"steering")
+    "#);
+}
+
+#[test]
+fn rocket_follows_a_moving_part_within_one_physics_step() {
+    run(r#"
+        local target=body(0)
+        target.AssemblyLinearVelocity=v(20,0,0)
+        local r=Instance.new("RocketPropulsion",p)
+        r.Target=target
+        r.CartoonFactor=0
+        r.MaxThrust=1e6
+        r.MaxSpeed=40
+        r.ThrustP=100
+        r:Fire()
+        workspace:StepPhysics(1/30)
+        assert(p.Position.X>0 and p.Position.X<target.Position.X,tostring(p.Position))
+        near(target.AssemblyLinearVelocity,v(20,0,0),"target is not pushed")
+        r:Abort()
+        local coast=p.AssemblyLinearVelocity
+        workspace:StepPhysics(1/30)
+        near(p.AssemblyLinearVelocity,coast,"aborted moving target")
+    "#);
+}
+
+#[test]
+fn rocket_arrival_is_swept_and_rearmed_by_fire() {
+    use crate::rust_host::scheduler;
+    let (lua,_ctx,sched)=tests::setup_world(vec![]);
+    lua.load(r#"
+        workspace.Gravity=0
+        p=Instance.new("Part",workspace)
+        p.CanCollide=false
+        p.Position=Vector3.new(0,50,0)
+        p.AssemblyLinearVelocity=Vector3.new(240,0,0)
+        r=Instance.new("RocketPropulsion",p)
+        r.MaxThrust,r.CartoonFactor=0,0
+        r.TargetOffset=Vector3.new(.5,50,0)
+        r.TargetRadius=.01
+        arrived=0
+        r.ReachedTarget:Connect(function() arrived+=1 end)
+        r:Fire()
+        workspace:StepPhysics(1/240)
+        workspace:StepPhysics(1/240)
+    "#).exec().unwrap();
+    scheduler::step(&lua,&sched,std::time::Instant::now(),std::time::Duration::from_millis(50));
+    lua.load(r#"
+        assert(arrived==1,arrived)
+        r:Abort()
+        p.AssemblyLinearVelocity=Vector3.zero
+        p.Position=r.TargetOffset
+        r:Fire()
+        workspace:StepPhysics(1/240)
+        workspace:StepPhysics(1/240)
+    "#).exec().unwrap();
+    scheduler::step(&lua,&sched,std::time::Instant::now(),std::time::Duration::from_millis(50));
+    lua.load("assert(arrived==2,arrived)").exec().unwrap();
+}
+
+#[test]
 fn sparse_slider_servo_matches_constructor_and_respects_explicit_gain() {
     for class in ["PrismaticConstraint", "CylindricalConstraint"] {
         let (lua, ctx, _) = tests::setup_world(vec![json!({

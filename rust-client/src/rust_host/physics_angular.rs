@@ -655,6 +655,7 @@ impl MoverSpec {
             } | Self::Torque { .. }
                 | Self::AngularVelocity(_)
                 | Self::BodyGyro { .. }
+                | Self::Rocket(_)
                 | Self::BodyAngularVelocity { .. }
                 | Self::AlignPosition(_)
                 | Self::AlignOrientation(_)
@@ -664,6 +665,7 @@ impl MoverSpec {
     pub(super) fn rebase(&mut self, p: [f64; 3], r: [f64; 9]) {
         let position = |v: &mut [f64; 3]| *v = add3(p, mul_mat_vec(&r, *v));
         match self {
+            Self::Rocket(d) => {d.offset=p; d.rotation=r;}
             Self::BodyGyro { target_rot, .. } => {
                 *target_rot = mul_mat(target_rot, &transpose_mat(&r));
             }

@@ -1294,6 +1294,7 @@ pub(super) fn solve(
         for k in 0..bodies[i].movers.len() {
             let body = &bodies[i];
             let (d, angular) = match &body.movers[k] {
+                MoverSpec::Rocket(_) => continue,
                 MoverSpec::BodyVelocity { .. } | MoverSpec::BodyPosition(_)
                 | MoverSpec::AlignPosition(_) | MoverSpec::LinearVelocity(_)
                     if pending.next_if(|row| (row.body, row.mover) == (i, k)).is_some() =>

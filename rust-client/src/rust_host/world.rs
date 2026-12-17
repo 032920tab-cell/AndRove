@@ -509,6 +509,7 @@ pub struct World {
     pub(super) fingers: super::playback::finger_controls::State,
     pub(super) animated_frames: HashMap<String, String>,
     pub(super) motion_actions: HashMap<String, i64>,
+    pub(super) rocket_arrivals: std::collections::HashSet<String>,
     pub(super) pointer_impulses: HashMap<String, (i64,bool)>,
     pub(super) pressed_triggers: std::collections::HashSet<String>,
     /// Per-world only. An Actor fork can have a different receipt order.
@@ -847,6 +848,7 @@ impl World {
             fingers: self.fingers.clone(),
             animated_frames: self.animated_frames.clone(),
             motion_actions: self.motion_actions.clone(),
+            rocket_arrivals: self.rocket_arrivals.clone(),
             pointer_impulses: self.pointer_impulses.clone(),
             pressed_triggers: self.pressed_triggers.clone(),
             preview_parts: Default::default(),
@@ -1337,6 +1339,7 @@ impl World {
             fingers: Default::default(),
             animated_frames: Default::default(),
             motion_actions: Default::default(),
+            rocket_arrivals: Default::default(),
             pointer_impulses: Default::default(),
             pressed_triggers: Default::default(),
             preview_parts: Default::default(),
@@ -6338,6 +6341,8 @@ fn cleanup_destroyed_bindings(lua: &Lua, ctx: &WorldRef, id: &str) {
     } else if ctx.borrow().nodes.class_name(id) == Some("AnimationPlayer") {
         super::playback::forget_player(lua, id);
         ctx.borrow_mut().animated_frames.remove(id);
+    } else if ctx.borrow().nodes.class_name(id) == Some("RocketPropulsion") {
+        ctx.borrow_mut().rocket_arrivals.remove(id);
     } else if ctx.borrow().nodes.class_name(id) == Some("InputBinding") {
         super::input_actions::motion::forget(lua, id);
         ctx.borrow_mut().pressed_triggers.remove(id);
@@ -6368,6 +6373,9 @@ pub fn set_property(
         _ => None,
     };
     set_property_value(lua, ctx, id, key, value)?;
+    if matches!(key,"Target"|"TargetOffset"|"Active") && ctx.borrow().nodes.class_name(id)==Some("RocketPropulsion") {
+        ctx.borrow_mut().rocket_arrivals.remove(id);
+    }
     if key == "Enabled" && matches!(ctx.borrow().nodes.class_name(id), Some("InputAction" | "InputContext")) {
         super::input_actions::reset_disabled(lua,ctx,id)?;
     }

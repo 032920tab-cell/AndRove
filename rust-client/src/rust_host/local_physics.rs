@@ -28,6 +28,8 @@ mod animation;
 pub(crate) use animation::Spring as AnimationSpring;
 #[path = "physics_position.rs"]
 mod position;
+#[path = "physics_rocket.rs"]
+mod rocket;
 #[path = "physics_loads.rs"]
 mod loads;
 #[path = "physics_align.rs"]
@@ -211,6 +213,7 @@ pub(crate) fn contact_restitution(approach: f64, elasticity: f64) -> f64 {
 const IDENTITY_ROT: [f64; 9] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
 
 const MOVER_CLASSES: &[&str] = &[
+    "RocketPropulsion",
     "BodyVelocity",
     "BodyPosition",
     "BodyGyro",
@@ -1088,6 +1091,7 @@ pub(crate) fn install_world(ctx: &world::WorldRef) {
         part_sensor::install(ctx);
         controller::install(ctx);
         position::install(ctx);
+        rocket::install(ctx);
         loads::install(ctx);
         air::install(ctx);
         world::register_class_keyed_getter(ctx, "CylindricalConstraint", "WorldRotationAxis", cylinder::world_axis);
@@ -2316,7 +2320,7 @@ fn active_mover_target_part(
     if server_mover && mover_local_rev == 0 {
         return None;
     }
-    let part_id = if class.starts_with("Body") {
+    let part_id = if class.starts_with("Body") || class=="RocketPropulsion" {
         let parent = ctx.borrow().nodes.live_parent(mover_id)?;
         if !world::is_a(ctx, &parent, "BasePart") || world::is_a(ctx, &parent, "Terrain") {
             return None;
@@ -3260,6 +3264,7 @@ struct TouchCandidate<'a> {
 
 #[derive(Clone)]
 enum MoverSpec {
+    Rocket(Box<rocket::Drive>),
     BodyVelocity {
         velocity: [f64; 3],
         max_force: [f64; 3],
@@ -3566,6 +3571,7 @@ fn run_simulation(
     let mut no_collide = CollisionFilter::read(ctx, world_root_id);
     let mut mech_woken_parts = HashSet::<String>::new();
     let mut has_positions = false;
+    let mut has_rockets = false;
     let mut readings = Vec::new();
 
     for (id, cls) in &scan.controls {
@@ -3604,6 +3610,7 @@ fn run_simulation(
                     }
                 }
                 has_positions |= matches!(spec, MoverSpec::BodyPosition(_));
+                has_rockets |= matches!(spec, MoverSpec::Rocket(_));
                 drive_count += usize::from(matches!(spec, MoverSpec::BodyVelocity { .. }
                     | MoverSpec::BodyGyro { .. } | MoverSpec::BodyAngularVelocity { .. }
                     | MoverSpec::BodyPosition(_)
@@ -4352,7 +4359,7 @@ fn run_simulation(
     let mut moving_pins = Vec::new();
     let may_substep = dt > MAX_SUBSTEP_DT || !deadlines.is_empty();
     let mut member_lookup = MemberLookup::default();
-    if !joints.is_empty() || drive_references > 3 || !goal_parts.is_empty() || !controllers.is_empty() {
+    if has_rockets || !joints.is_empty() || drive_references > 3 || !goal_parts.is_empty() || !controllers.is_empty() {
         member_lookup.reserve(assemblies.len());
         for (asm_idx, asm) in assemblies.iter().enumerate() {
             for (index, member) in asm.parts().enumerate() {
@@ -4420,6 +4427,7 @@ fn run_simulation(
             }
         }
     }
+    let rockets = if has_rockets {rocket::bind(&assemblies,&member_lookup)} else {Vec::new()};
     let mut moving_goals = Vec::with_capacity(goal_parts.len());
     for (walker, part, point) in goal_parts {
         let Some(&(target, index)) = member_lookup.get(part) else { continue };
@@ -4609,6 +4617,7 @@ fn run_simulation(
         if let Some(water) = &mut water {
             water.step(ctx, &mut assemblies, gravity, h);
         }
+        for drive in &rockets {drive.apply(&mut assemblies,h);}
         if let Some(scene) = sensor_scene.as_mut().filter(|_| substep != 0) {
             let lookup = controller_lookup.as_ref().unwrap();
             controller::Drive::sample_poses(scene, &assemblies);
@@ -4816,6 +4825,7 @@ fn run_simulation(
         if has_positions {
             position::observe(&assemblies);
         }
+        for drive in &rockets {drive.observe(&assemblies);}
         let swept = if track_visits { &mut visits.current } else { &mut substep_contacts };
         swept_trigger_contacts(
             ctx, &assemblies, colliders, &passive, swept, &mut blocks, h, moving_sensor, touch_groups,
@@ -5116,6 +5126,7 @@ fn run_simulation(
             }
         }
     }
+    for drive in &rockets {drive.publish(lua,ctx,&assemblies)?;}
     if let Some(frame) = blocks.summaries.take() {
         frame.flush(lua)?;
     }
@@ -5403,6 +5414,7 @@ fn accumulate_forces(ctx: &world::WorldRef, asm: &mut SimulatedAssembly, gravity
     // 2. Apply Legacy BodyMovers & Modern Constraints.
     for mover in &asm.movers {
         match mover {
+            MoverSpec::Rocket(_) => has_horiz_mover=true,
             MoverSpec::BodyVelocity { max_force, .. } => {
                 has_horiz_mover |= max_force[0] > 0. || max_force[2] > 0.;
             }
@@ -7979,7 +7991,7 @@ fn build_mover_spec(
     cls: &str,
     in_scope: impl Fn(&str) -> bool,
 ) -> Option<(String, MoverSpec, [Option<String>; 2])> {
-    if cls.starts_with("Body") {
+    if cls.starts_with("Body") || cls=="RocketPropulsion" {
         let part_id = ctx.borrow().nodes.live_parent(id)?;
         if !in_scope(&part_id)
             || !world::is_a(ctx, &part_id, "BasePart")
@@ -7988,6 +8000,7 @@ fn build_mover_spec(
             return None;
         }
         let spec = match cls {
+            "RocketPropulsion" => MoverSpec::Rocket(Box::new(rocket::Drive::read(ctx,id)?)),
             "BodyVelocity" => {
                 let velocity = read_vec3_prop(ctx, id, "Velocity").unwrap_or([0.0, 2.0, 0.0]);
                 let max_force =
