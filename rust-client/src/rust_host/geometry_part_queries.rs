@@ -2650,6 +2650,9 @@ impl FixedGeometry {
             }
             let mut normal = scale3(closest.delta, 1. / closest.distance);
             let mut gap = dot3(normal, support(scale3(normal, -1.)).delta).max(0.);
+            // At close range preserve the rotating-plane witness, including
+            // the exact face used to resolve an impact across adjacent tiles.
+            // Its refined gap is already speed * time; never project it again.
             if let Some((pivot, linear, omega, speed, (w, alpha))) =
                 spin.filter(|_| gap < margin && gap < 0.05)
             {
@@ -2696,8 +2699,9 @@ impl FixedGeometry {
                         dt *= 0.5;
                     }
                 }
+            } else if let Some(budget) = travel {
+                gap = budget(gap, normal);
             }
-            let gap = travel.map_or(gap,|budget| budget(gap,normal));
             if gap <= margin {
                 margin = gap;
                 best = Some((gap, closest.distance, closest.target, normal));

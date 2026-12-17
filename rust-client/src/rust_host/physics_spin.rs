@@ -2101,6 +2101,21 @@ fn moving_mesh_glancing_contacts_choose_the_first_closing_piece() {
         center[k]+if i & (1<<k)==0 { -size[k]*0.5 } else { size[k]*0.5 })).collect::<Vec<_>>();
     let platform = flight([0.;3],[20.,1.,8.],[-500.,2.,0.],[0.;3]);
     let body = geometry::FixedGeometry::from_hulls(vec![block([0.;3],[1.;3])]);
+    let wide = geometry::FixedGeometry::from_hulls(vec![block([0.;3],[100.,1.,8.])]);
+    for spin in [0.,30.] {
+        for sign in [-1.,1.] {
+            let slider = flight([-20.,1.08,0.],[1.;3],[12000.,sign*32.,0.],[0.,spin,0.]);
+            let hit = cast_mesh(slider,&wide,h,None,None)
+                .unwrap_or_else(|_| panic!("unresolved fixed mesh spin={spin} sign={sign}"));
+            if sign > 0. {
+                assert!(hit.is_none());
+            } else {
+                let (time,face) = hit.expect("fixed floor impact");
+                assert!((time-0.0025).abs()<1e-7);
+                assert!(face.normal[1]>0.999);
+            }
+        }
+    }
     for side in [false,true] {
         let mut pieces = vec![block([0.;3],platform.part.size)];
         // The much farther vertical face is reached before the floor.
@@ -2131,9 +2146,11 @@ fn moving_mesh_glancing_contacts_choose_the_first_closing_piece() {
                 assert!(dot3(rot_face.normal,mul_mat_vec(&turn,face.normal))>0.999);
             }
             let relative = Flight {linear:sub3(slider.linear,platform.linear),..slider};
-            let (time,face) = cast_mesh(relative,&mesh,h,None,Some(&body)).unwrap().expect("fixed mesh impact");
-            assert!((time-expected).abs()<1e-7);
-            assert!(if side {face.normal[0]< -0.999} else {face.normal[1]>0.999});
+            for source in [None,Some(&body)] {
+                let (time,face) = cast_mesh(relative,&mesh,h,None,source).unwrap().expect("fixed mesh impact");
+                assert!((time-expected).abs()<1e-7);
+                assert!(if side {face.normal[0]< -0.999} else {face.normal[1]>0.999});
+            }
         }
         let away = flight([-2.,1.01,0.],[1.;3],[-1700.,6.,0.],[0.,30.,0.]);
         assert!(cast_mesh(platform,&mesh,h,Some(away),Some(&body)).unwrap().is_none());
@@ -2211,7 +2228,7 @@ fn cast_mesh(
             // Stop just shy of contact to preserve the incoming normal.
             ((gap-5e-8)*bound/closing).max(gap)
         };
-        let budget = (other.is_some() || source.is_some()).then_some(&travel as &dyn Fn(f64,[f64;3])->f64);
+        let budget = Some(&travel as &dyn Fn(f64,[f64;3])->f64);
         let query = match source {
             Some(m) => mesh.mesh_gap(&m.at_pose(&part), reach, &mut work, budget),
             None => mesh.motion_gap(&part, reach, &mut work, spin, budget),
