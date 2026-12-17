@@ -322,6 +322,32 @@ fn animation_players_publish_one_loading_transition_per_shared_clip() -> mlua::R
 }
 
 #[test]
+fn preload_discovers_inherited_and_content_only_dependencies() -> mlua::Result<()> {
+    let (lua, ctx) = animation_content_test_world("", "");
+    lua.load(r#"
+        local folder = Instance.new("Folder")
+        local scroll = Instance.new("ScrollingFrame", folder)
+        scroll.TopImageContent = Content.fromUri("rbxassetid://21")
+        scroll.MidImage = "rbxassetid://22"
+        scroll.BottomImage = scroll.TopImage
+        local texture = Instance.new("Texture", folder)
+        texture.TextureContent = Content.fromUri("rbxassetid://23")
+        local player = Instance.new("AnimationPlayer", folder)
+        player.AutoPlay = false
+        player.AnimationContent = Content.fromUri("rbxassetid://24")
+        local provider = game:GetService("ContentProvider")
+        provider:Preload(folder)
+        for _,n in {21,22,23} do
+            assert(provider:GetAssetFetchStatus("rbxassetid://"..n) == Enum.AssetFetchStatus.Failure, tostring(n))
+        end
+        assert(provider:GetAssetFetchStatus("rbxassetid://24") == Enum.AssetFetchStatus.Loading)
+        assert(not player.IsPlaying)
+    "#).exec()?;
+    assert_eq!(ctx.borrow().effects["animation_requests"],json!([{"reference":"rbxassetid://24"}]));
+    Ok(())
+}
+
+#[test]
 fn preload_images_validate_host_pixels_and_share_cached_status() -> mlua::Result<()> {
     let (lua, ctx) = animation_content_test_world("", "");
     ctx.borrow_mut().snapshot["client_api"] = json!({"imageAssets":{

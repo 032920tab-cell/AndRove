@@ -347,6 +347,48 @@ fn lineage(name: &str) -> impl Iterator<Item = Class> {
     })
 }
 
+/// Public asset fields used by client preloading, including inherited fields.
+/// Resolve an address pair through the text field when available. Numeric
+/// CharacterMesh IDs use their Content twin to preserve the URI.
+pub(super) fn preload_fields(name: &str) -> &'static [&'static str] {
+    static FIELDS: OnceLock<Fast<&'static str, Vec<&'static str>>> = OnceLock::new();
+    FIELDS.get_or_init(|| {
+        let mut fields = Fast::default();
+        for (index, class) in classes().iter().enumerate() {
+            if matches!(class.name, "SurfaceAppearance" | "MaterialVariant" | "PackageLink") {
+                continue;
+            }
+            let mut keys = Vec::new();
+            let mut next = Some(index);
+            while let Some(owner) = next {
+                next = parent_index(owner);
+                if !classes()[owner].members.contains("|DContent") {
+                    continue;
+                }
+                for p in own_properties(owner) {
+                    if !matches!(p.type_name, "Content" | "ContentId")
+                        || p.read != 0 || !p.scriptable()
+                        || matches!(p.name, "LinkedSource" | "ExplorerIconContent")
+                    {
+                        continue;
+                    }
+                    if p.type_name == "Content" && p.twin.is_some_and(|key| {
+                        own_properties(owner).iter().any(|t| t.name == key && t.type_name == "ContentId"
+                            && t.read == 0 && t.scriptable())
+                    }) {
+                        continue;
+                    }
+                    keys.push(p.name);
+                }
+            }
+            if !keys.is_empty() {
+                fields.insert(class.name, keys);
+            }
+        }
+        fields
+    }).get(name).map_or(&[], Vec::as_slice)
+}
+
 /// The property `key` of `class_name`, with the class that declares it.
 pub(super) fn property(class_name: &str, key: &str) -> Option<(Class, Property)> {
     let &(class, slot) = inherited_properties(class_index(class_name)?).get(key)?;

@@ -39,51 +39,36 @@ impl Batch {
     }
 
     fn node(&mut self, ctx: &WorldRef, id: &str) -> mlua::Result<()> {
-        let text = |name| {
-            world::get_property(ctx, id, name)
-                .ok()
-                .and_then(|v| v.as_str().map(str::to_owned))
-                .unwrap_or_default()
-        };
+        use crate::rust_host::reflection;
         let w = ctx.borrow();
-        let images: &[&str] = match w.nodes.class_name(id).unwrap_or("") {
-            "Animation" => {
-                return self.add(animation_content_reference(ctx, id)?, Source::Animation)
-            }
-            "AudioPlayer" => {
-                return self.add(modern_audio::reference(ctx, id), Source::Audio(id.into()))
-            }
-            "Sound" => return self.add(text("SoundId"), Source::Sound(id.into())),
-            "ImageLabel" => &["Image"],
-            "ImageButton" => &["Image", "HoverImage", "PressedImage"],
-            "MeshPart" => {
-                self.add(text("MeshId"), Source::Mesh)?;
-                &["TextureID"]
-            }
-            "SpecialMesh" | "FileMesh" => {
-                self.add(text("MeshId"), Source::Mesh)?;
-                &["TextureId"]
-            }
-            "Decal" | "Texture" | "ParticleEmitter" | "Beam" | "Trail" => &["Texture"],
-            "Sky" => &[
-                "SkyboxBk",
-                "SkyboxDn",
-                "SkyboxFt",
-                "SkyboxLf",
-                "SkyboxRt",
-                "SkyboxUp",
-                "MoonTextureId",
-                "SunTextureId",
-            ],
-            "Shirt" => &["ShirtTemplate"],
-            "Pants" => &["PantsTemplate"],
-            "ShirtGraphic" => &["Graphic"],
-            "Tool" => &["TextureId"],
-            "VideoFrame" => return self.add(text("Video"), Source::Unknown),
-            _ => return Ok(()),
+        let Some(class) = w.nodes.class_name(id) else {
+            return Ok(());
         };
-        for name in images {
-            self.add(text(name), Source::Image)?;
+        if class == "AudioPlayer" {
+            return self.add(modern_audio::reference(ctx, id), Source::Audio(id.into()));
+        }
+        for &name in reflection::preload_fields(class) {
+            let Ok(value) = world::get_property_from_world(&w, id, name) else {
+                continue;
+            };
+            let Json::String(uri) = reflection::as_address(value) else {
+                continue;
+            };
+            if uri.is_empty() {
+                continue;
+            }
+            let source = match name {
+                "AnimationContent" | "AnimationId" => Source::Animation,
+                "SoundId" => Source::Sound(id.to_owned()),
+                "MeshId"
+                | "MeshContent"
+                | "ReferenceMeshId"
+                | "CageMeshId"
+                | "ReferenceCageMeshContent" => Source::Mesh,
+                "Video" | "VideoContent" | "TextContent" => Source::Unknown,
+                _ => Source::Image,
+            };
+            self.add(uri, source)?;
         }
         Ok(())
     }
