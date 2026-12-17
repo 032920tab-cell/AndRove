@@ -70,7 +70,73 @@ fn assembly(
     Ok(Some(root))
 }
 
-fn sample(lua: &Lua, ctx: &WorldRef, animator: &str, joints: &mut [Joint]) -> mlua::Result<f64> {
+fn rate(t: &TrackState) -> f64 {
+    t.speed
+        * t.graph_source
+            .as_ref()
+            .map_or(1., |g| g.rate(t.parameters.as_deref()))
+}
+
+// The requested joints may already be unparented. Walk backwards from
+// Part0 using both the supplied motors and links still on the assembly.
+fn ancestry(ctx: &WorldRef, graph: &joint_graph::Graph, joints: &[Joint]) -> Vec<Vec<String>> {
+    let mut incoming = HashMap::new();
+    for j in joints {
+        incoming
+            .entry(j.child.as_str())
+            .and_modify(|parent| {
+                if *parent != Some(j.parent.as_str()) {
+                    *parent = None;
+                }
+            })
+            .or_insert(Some(j.parent.as_str()));
+    }
+    let w = ctx.borrow();
+    joints
+        .iter()
+        .map(|j| {
+            let mut names = Vec::new();
+            let mut part = j.parent.as_str();
+            let mut seen = HashSet::new();
+            while names.len() < 62 && seen.insert(part) {
+                let mut parent = incoming.get(part).copied().unwrap_or(None);
+                if incoming.get(part) == Some(&None) {
+                    break;
+                }
+                for &slot in graph.incident.get(part).into_iter().flatten() {
+                    let edge = &graph.edges[slot];
+                    if edge.class != "Motor6D" || edge.b.as_deref() != Some(part) {
+                        continue;
+                    }
+                    let Some(a) = edge.a.as_deref() else { continue };
+                    if parent.is_some_and(|p| p != a) {
+                        parent = None;
+                        break;
+                    }
+                    parent = Some(a);
+                }
+                let Some(next) = parent else { break };
+                if seen.contains(next) {
+                    break;
+                }
+                let Some(name) = w.nodes.header_name(next) else {
+                    break;
+                };
+                names.push(name.into_owned());
+                part = next;
+            }
+            names
+        })
+        .collect()
+}
+
+fn sample(
+    lua: &Lua,
+    ctx: &WorldRef,
+    animator: &str,
+    joints: &mut [Joint],
+    graph: &joint_graph::Graph,
+) -> mlua::Result<f64> {
     // Never difference across a loop seam. Use a one-sided derivative at
     // the end of the clip, and bound the interval at high playback speeds.
     let store = ensure_store(lua);
@@ -79,7 +145,7 @@ fn sample(lua: &Lua, ctx: &WorldRef, animator: &str, joints: &mut [Joint]) -> ml
     for track in &store.tracks {
         let t = track.borrow();
         if t.animator == animator && t.active && t.playing && t.weight > 0. {
-            dt = dt.min(1. / (1024. * t.speed.abs().max(1.)));
+            dt = dt.min(1. / (1024. * rate(&t).abs().max(1.)));
         }
     }
     let mut by_path = HashMap::<String, HashMap<String, Vec<usize>>>::new();
@@ -102,6 +168,7 @@ fn sample(lua: &Lua, ctx: &WorldRef, animator: &str, joints: &mut [Joint]) -> ml
         }
     }
     let mut work = 0usize;
+    let ancestors = std::cell::OnceCell::new();
     let mut samples: Vec<[Vec<Contribution>; 2]> =
         (0..joints.len()).map(|_| Default::default()).collect();
     for track in &store.tracks {
@@ -109,11 +176,8 @@ fn sample(lua: &Lua, ctx: &WorldRef, animator: &str, joints: &mut [Joint]) -> ml
         if t.animator != animator || !t.active || t.weight <= 0. {
             continue;
         }
-        let Some(clip) = store.animation_clips.get(&t.reference) else {
-            continue;
-        };
         let end = t.length.unwrap_or(t.position).max(0.);
-        let span = if t.playing { dt * t.speed } else { 0. };
+        let span = if t.playing { dt * rate(&t) } else { 0. };
         let start = (t.position + span.min(0.)).clamp(0., (end - span.abs()).max(0.));
         let stop = (start + span.abs()).min(end);
         let times = if span < 0. {
@@ -121,35 +185,72 @@ fn sample(lua: &Lua, ctx: &WorldRef, animator: &str, joints: &mut [Joint]) -> ml
         } else {
             [start, stop]
         };
-        for channel in &clip.poses().channels {
-            work += 1;
-            if work > 65536 {
-                return Err(err("ApplyJointVelocities exceeds channel limit"));
+        let blend = t.graph_source.as_ref().and_then(|g| g.blend.as_ref());
+        let sources = blend.map_or_else(
+            || [(t.timeline(), 1.), ("", 0.)],
+            |b| b.samples(t.parameters.as_deref()),
+        );
+        for (source, influence) in sources {
+            if influence <= 0. {
+                continue;
             }
-            let [.., a, b] = channel.path.as_slice() else {
+            let Some(clip) = store.animation_clips.get(source) else {
                 continue;
             };
-            let targets = if let Some(id) = t.targets.as_ref().and_then(|m| m.get(b)) {
-                by_id.get(id.as_ref())
+            let times = if blend.is_some() && end > 0. {
+                times.map(|time| time / end * clip["length"].as_f64().unwrap_or(end))
             } else {
-                by_path.get(a).and_then(|v| v.get(b))
+                times
             };
-            let Some(targets) = targets else { continue };
-            work += targets.len();
-            if work > 65536 {
-                return Err(err("ApplyJointVelocities exceeds channel limit"));
-            }
-            for (k, time) in times.into_iter().enumerate() {
-                let (mut pose, weight) = channel.sample(time)?;
-                if scale != 1. {
-                    pose = CFrameValue::new(pose.position.map(|v| v * scale), pose.rotation);
+            for channel in &clip.poses().channels {
+                work += 1;
+                if work > 65536 {
+                    return Err(err("ApplyJointVelocities exceeds channel limit"));
                 }
+                let [.., a, b] = channel.path.as_slice() else {
+                    continue;
+                };
+                let explicit = t.targets.as_ref().and_then(|m| m.get(b));
+                let targets = if let Some(id) = explicit {
+                    by_id.get(id.as_ref())
+                } else {
+                    by_path.get(a).and_then(|v| v.get(b))
+                };
+                let Some(targets) = targets else { continue };
+                work += targets.len();
+                if work > 65536 {
+                    return Err(err("ApplyJointVelocities exceeds channel limit"));
+                }
+                let mut poses = [None, None];
                 for &index in targets {
-                    samples[index][k].push(Contribution {
-                        priority: if t.priority == 1000 { -1 } else { t.priority },
-                        weight: weight * t.weight,
-                        frame: pose.clone(),
-                    });
+                    if explicit.is_none() && channel.path.len() > 2 {
+                        let paths = ancestors.get_or_init(|| ancestry(ctx, graph, joints));
+                        if paths[index]
+                            .iter()
+                            .zip(channel.path.iter().rev().skip(2))
+                            .any(|(actual, requested)| actual != requested)
+                        {
+                            continue;
+                        }
+                    }
+                    for (k, time) in times.into_iter().enumerate() {
+                        if poses[k].is_none() {
+                            let (mut pose, weight) = channel.sample(time)?;
+                            if scale != 1. {
+                                pose = CFrameValue::new(
+                                    pose.position.map(|v| v * scale),
+                                    pose.rotation,
+                                );
+                            }
+                            poses[k] = Some((pose, weight));
+                        }
+                        let (pose, weight) = poses[k].as_ref().unwrap();
+                        samples[index][k].push(Contribution {
+                            priority: if t.priority == 1000 { -1 } else { t.priority },
+                            weight: weight * t.weight * influence,
+                            frame: pose.clone(),
+                        });
+                    }
                 }
             }
         }
@@ -241,7 +342,8 @@ pub(crate) fn apply(
                 t.animator == animator
                     && t.active
                     && t.weight > 0.
-                    && store.animation_clips.contains_key(&t.reference)
+                    && t.clip_ids()
+                        .any(|id| store.animation_clips.contains_key(id))
             })
         })
     {
@@ -283,9 +385,9 @@ pub(crate) fn apply(
         });
     }
     drop(roots);
-    drop(graph);
     if !joints.is_empty() {
-        let dt = sample(lua, ctx, animator, &mut joints)?;
+        let dt = sample(lua, ctx, animator, &mut joints, &graph)?;
+        drop(graph);
         for j in joints {
             transfer(lua, ctx, j, dt)?;
         }

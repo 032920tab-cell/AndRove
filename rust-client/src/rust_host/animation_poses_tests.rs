@@ -288,6 +288,74 @@ fn start_blend_for(lua: &Lua, player: bool) {
 }
 
 #[test]
+fn separated_joint_velocities_match_blend_weights_and_graph_speed() {
+    let (lua,ctx)=setup();
+    start_blend_for(&lua,false);
+    for (name,x) in [("Idle",0.),("Walk",4.),("Run",12.)] {
+        let mut data=clip(x);
+        if name=="Run" {
+            data["length"]=json!(4.);
+            data["keyframes"][1]["time"]=json!(4.);
+        }
+        complete(&lua,name,data);
+    }
+    lua.load("movement:SetParameter('Tempo',2)").exec().unwrap();
+    step(&lua,&ctx,0.25);
+    lua.load(r#"
+        joint.Enabled=false
+        local function check(expected)
+            arm.AssemblyLinearVelocity=Vector3.zero
+            animator:ApplyJointVelocities({joint})
+            assert(math.abs(arm.AssemblyLinearVelocity.X-expected)<.01,tostring(arm.AssemblyLinearVelocity))
+        end
+        check(2)
+        movement:SetParameter("Travel",.75)
+        check(8)
+        movement:AdjustSpeed(-.5)
+        check(-4)
+        movement:SetParameter("Tempo",0)
+        check(0)
+    "#).exec().unwrap();
+}
+
+#[test]
+fn separated_motors_match_specific_ancestor_paths() {
+    let (lua,ctx)=setup();
+    let mut data=clip(2.);
+    for (i,frame) in data["keyframes"].as_array_mut().unwrap().iter_mut().enumerate() {
+        frame["poses"]=json!([pose(&["Left","Arm","Hand"],4.*i as f64),
+                              pose(&["Right","Arm","Hand"],-2.*i as f64)]);
+    }
+    complete(&lua,"test",data);
+    lua.load(r#"
+        local function branch(name)
+            local side=Instance.new("Part",rig)
+            side.Name=name
+            local limb=Instance.new("Part",rig)
+            limb.Name="Arm"
+            local elbow=Instance.new("Motor6D",rig)
+            elbow.Part0,elbow.Part1=side,limb
+            local hand=Instance.new("Part",rig)
+            hand.Name="Hand"
+            local wrist=Instance.new("Motor6D")
+            wrist.Part0,wrist.Part1=limb,hand
+            return wrist,hand
+        end
+        l,a=branch("Left")
+        r,b=branch("Right")
+        track:Play(0)
+    "#).exec().unwrap();
+    step(&lua,&ctx,0.5);
+    lua.load(r#"
+        animator:ApplyJointVelocities({r,l})
+        assert(math.abs(a.AssemblyLinearVelocity.X-2)<.01,tostring(a.AssemblyLinearVelocity))
+        assert(math.abs(b.AssemblyLinearVelocity.X+1)<.01)
+        animator:ApplyJointVelocities({l})
+        assert(math.abs(a.AssemblyLinearVelocity.X-2)<.01)
+    "#).exec().unwrap();
+}
+
+#[test]
 fn failed_blend_input_releases_player_pose_and_does_not_poison_new_content() {
     let (lua, ctx) = setup();
     start_blend_for(&lua, true);
