@@ -759,6 +759,35 @@ fn solve(
             }
         }
     }
+    // Rocket flight uses the post-gravity velocity for the whole substep.
+    // Match that timing on connected drives, including one-way followers,
+    // but leave unrelated collision peers on their usual parabolic flight.
+    let mut impulse_gravity = Vec::new();
+    if !powered.is_empty() || previews.iter().any(|&(i,_,_)| !members[i].solved.loads.rockets.is_empty()) {
+        let mut marked = vec![false;members.len()];
+        for &(i,_,_) in &powered { marked[i] = true; }
+        for &(i,_,_) in &previews {
+            marked[i] = !members[i].solved.loads.rockets.is_empty();
+        }
+        loop {
+            let mut changed = false;
+            for &(_,i,j,reacts) in &drives {
+                if marked[j] && !marked[i] {
+                    marked[i] = true;
+                    changed = true;
+                } else if reacts && marked[i] && !marked[j] {
+                    marked[j] = true;
+                    changed = true;
+                }
+            }
+            if !changed { break; }
+        }
+        for (i,m) in members.iter().enumerate() {
+            if marked[i] && coupled(i) && m.gravity != 0. {
+                impulse_gravity.push((i,m.gravity));
+            }
+        }
+    }
     while dt > 1e-12 {
         let h = dt.min(1. / 240.);
         // Read all targets before advancing any body, including mutual pursuit.
@@ -969,6 +998,12 @@ fn solve(
                 m.solved.loads.acceleration[1]+=lift/h;
             }
         }
+        // The solve used velocities relative to free fall. Restore that
+        // common velocity now, and don't integrate gravity again on replays.
+        for &(i,g) in &impulse_gravity {
+            members[i].solved.frame.linear[1] -= g*h;
+            members[i].gravity = 0.;
+        }
         let mut remaining = h;
         for _ in 0..32 {
             use crate::rust_host::frame_phases::local_physics::{owned_pair_hit,owned_pair_impulse,PairImpulse};
@@ -1061,6 +1096,7 @@ fn solve(
             }
         }
         if remaining>1e-12 { return Err("moving_contact_budget"); }
+        for &(i,g) in &impulse_gravity { members[i].gravity = g; }
         for &(row,i,j,_) in &drives {
             if let Some(scene::Alignment::Position(d)) = &row.alignment {
                 let [a,b] = members.get_disjoint_mut([i,j]).expect("distinct constraint ends");

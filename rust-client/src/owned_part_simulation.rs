@@ -1455,6 +1455,43 @@ mod scene_cache_tests {
     }
 
     #[test]
+    fn coupled_rockets_hover_without_gravity_drift() {
+        let parents = HashMap::from([("Part".into(),"BasePart".into()),
+            ("RocketPropulsion".into(),"BodyMover".into()),("LinearVelocity".into(),"Constraint".into())]);
+        for reacts in [true,false] {
+            let store = created(json!([
+                {"id":"ws","class_name":"Workspace","properties":{"Gravity":120.}},
+                {"id":"1:1","class_name":"Part","parent":"ws","received_creation_complete":true,
+                    "properties":{"Mass":2.,"Size":{"$vector3":[2,2,2]},"NetworkOwnerV3":9,"CanCollide":false}},
+                {"id":"1:2","class_name":"Part","parent":"ws","received_creation_complete":true,
+                    "properties":{"Mass":4.,"Size":{"$vector3":[2,2,2]},"NetworkOwnerV3":9,"CanCollide":false}},
+                {"id":"a","class_name":"Attachment","parent":"1:1","received_creation_complete":true,"properties":{}},
+                {"id":"b","class_name":"Attachment","parent":"1:2","received_creation_complete":true,"properties":{}},
+                {"id":"linear","class_name":"LinearVelocity","parent":"ws","received_creation_complete":true,
+                    "properties":{"Attachment0":{"$ref":"a"},"Attachment1":{"$ref":"b"},"RelativeTo":1,
+                        "ForceLimitsEnabled":false,"ReactionForceEnabled":reacts,"VectorVelocity":{"$vector3":[0,0,0]}}},
+                {"id":"r1","class_name":"RocketPropulsion","parent":"1:1","properties":{"Active":reacts,"MaxSpeed":0}},
+                {"id":"r2","class_name":"RocketPropulsion","parent":"1:2","properties":{"Active":true,"MaxSpeed":0}}
+            ]));
+            let view = store.view();
+            let mut owner = OwnedPartPoses::default();
+            for (id,x) in [("1:1",0.),("1:2",10.)] {
+                owner.observe(&[json!({"kind":"OwnedPartCFrame","instance_id":id,"received_sequence":view.sequence(),
+                    "created_sequence":view.read_only_node(id).unwrap().created_sequence(),"received_owner":9,
+                    "cframe":{"$cframe":{"position":[x,0,0],"rotation":[1,0,0,0,1,0,0,0,1]}}})]);
+            }
+            owner.advance(&view,&parents,9,true,0.);
+            let mut sim=std::mem::take(&mut owner.simulation);
+            let solved=reactions::prepare(&mut sim.scene,&sim.bodies,&owner,&view,&parents,9,0.1);
+            assert_eq!(solved.len(),2);
+            for body in solved.into_values() {
+                let p=body.unwrap().frame;
+                assert!(p.linear[1].abs()<1e-9 && p.position[1].abs()<1e-9,"reacts={reacts}: {p:?}");
+            }
+        }
+    }
+
+    #[test]
     fn owned_coupled_drives_share_scripted_force_and_torque_on_first_step() {
         let parents = HashMap::from([("Part".into(),"BasePart".into()),
             ("RocketPropulsion".into(),"BodyMover".into()),
