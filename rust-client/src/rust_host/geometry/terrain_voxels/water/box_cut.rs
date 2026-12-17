@@ -465,25 +465,71 @@ pub(super) fn mesh(
     integrate(center,rotated(skin.faces.as_deref()?,rotation),omega,visit)
 }
 
+// Visit a bounded number of raw slabs before charging the more expensive
+// tetrahedron intersections. Preserve signed snapshot edits and dry gaps.
+pub(super) fn slab_budget(faces: usize) -> usize {
+    (16384 / faces.max(1)).max(512)
+}
+
+type Slab = (V,V,f64);
+fn merge_slabs(slabs: &mut Vec<Slab>, limit: usize) {
+    for axis in 0..3 {
+        if slabs.len() <= limit { break; }
+        let u = (axis+1)%3;
+        let v = (axis+2)%3;
+        let section = |&(lo,hi,sign): &Slab| [sign,lo[u],hi[u],lo[v],hi[v]];
+        slabs.sort_unstable_by(|a,b| section(a).partial_cmp(&section(b))
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.0[axis].total_cmp(&b.0[axis])));
+        slabs.dedup_by(|next,prev| {
+            if prev.1[axis] != next.0[axis] || section(prev) != section(next) {
+                return false;
+            }
+            prev.1[axis] = next.1[axis];
+            true
+        });
+    }
+}
+
 pub(super) fn integrate(
     center: V,
     triangles: impl ExactSizeIterator<Item=Option<[V;3]>>,
     omega: Option<V>,
     visit: impl FnOnce(&mut dyn FnMut(V, V, f64)),
 ) -> Option<Immersion> {
+    let mut slabs = Vec::new();
+    let mut first = None;
     let mut cells = Vec::new();
+    let prepare = |a,b,sign| {
+        let cell = Bounds::cell(sub3(a, center), sub3(b, center));
+        let corners = cell.corners();
+        (corners, cell.planes(&corners), sign)
+    };
     // Bound work for dense meshes and large snapshot/local edit overlaps.
     let limit = 16384 / triangles.len().max(1);
+    let budget = slab_budget(triangles.len());
     visit(&mut |a, b, sign| {
-        if cells.len() <= limit && (0..3).all(|i| b[i] > a[i]) {
-            let cell = Bounds::cell(sub3(a, center), sub3(b, center));
-            let corners = cell.corners();
-            cells.push((corners, cell.planes(&corners), sign));
+        if (0..3).all(|i| b[i] > a[i]) {
+            // Small surfaces already accept the whole visit budget. Avoid
+            // a second buffer there, and on the common single-slab path.
+            if budget == limit {
+                if cells.len() <= limit { cells.push(prepare(a,b,sign)); }
+            } else if first.is_none() && slabs.is_empty() {
+                first = Some((a,b,sign));
+            } else if slabs.len() <= budget {
+                slabs.extend(first.take());
+                slabs.push((a,b,sign));
+            }
         }
     });
-    if cells.len() > limit {
+    if slabs.len() > budget { return None; }
+    merge_slabs(&mut slabs,limit);
+    if slabs.len() > limit {
         return None;
     }
+    if let Some((a,b,sign)) = first { cells.push(prepare(a,b,sign)); }
+    cells.extend(slabs.into_iter().map(|(a,b,sign)| prepare(a,b,sign)));
+    if cells.len() > limit { return None; }
     if cells.is_empty() {
         return Some(Immersion::default());
     }
@@ -536,6 +582,40 @@ pub(super) fn integrate(
     cut.moment = scale3(cut.moment, total.signum());
     cut.slope *= total.signum();
     Some(cut.result(center, total.abs()))
+}
+
+#[test]
+fn fragmented_water_preserves_mesh_displacement_and_spin() {
+    let parts=(0..128).map(|i| {
+        (0..8).map(|j| [
+            4.*(i as f64-63.5)+if j&1==0 {-1.} else {1.},
+            if j&2==0 {-1.} else {1.}, if j&4==0 {-1.} else {1.}
+        ]).collect()
+    }).collect();
+    let mesh=crate::rust_host::geometry::FixedGeometry::from_hulls(parts);
+    let faces=mesh.water_faces().unwrap();
+    let sample=|split:bool| integrate([0.;3],faces.iter().copied().map(Some),Some([1.,2.,3.]),|add| {
+        if split {
+            for z in [-1.,0.] {
+                for x in (0..64).rev() {
+                    let x=x as f64*4.;
+                    for y in [-1.,0.] {
+                        add([x,y,z],[x+4.,y+1.,z+1.],1.);
+                    }
+                }
+            }
+        } else {
+            add([0.,-1.,-1.],[256.,1.,1.],1.);
+        }
+        // A local edit removes a block from the positive snapshot.
+        add([0.,-1.,-1.],[4.,1.,1.],-1.);
+    }).unwrap();
+    let reference=sample(false);
+    let wet=sample(true);
+    assert!((wet.fraction-63./128.).abs()<1e-9,"{wet:?}");
+    assert!(length3(sub3(wet.center,reference.center))<1e-8);
+    assert!(length3(sub3(wet.spin_load.unwrap(),reference.spin_load.unwrap()))<1e-7);
+    assert!((wet.gradient-reference.gradient).abs()<1e-9);
 }
 
 #[test]

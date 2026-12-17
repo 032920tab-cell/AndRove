@@ -458,7 +458,7 @@ pub(crate) fn received_mesh(grid:&crate::save_game::terrain::Liquid,
     let rotate=|v:[f64;3]|std::array::from_fn(|i|(0..3).map(|k|axes[k][i]*v[k]).sum());
     let mut exact=false;
     let result=box_cut::integrate(center,faces.iter().map(|t|Some(t.map(rotate))),omega,|add| {
-        exact=grid.visit(lo,hi,16384/faces.len().max(1),|start,end,levels| {
+        exact=grid.visit(lo,hi,box_cut::slab_budget(faces.len()),|start,end,levels| {
             let (a,b)=slab(start,end,levels);
             add(a,b,1.);
         });
