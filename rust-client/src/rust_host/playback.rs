@@ -2379,11 +2379,13 @@ fn fire_animation_frames(
     if let Some(blend) = &graph.blend {
         // Only the dominant input emits events. Prefer the lower stop on ties.
         let [first, second, third] = blend.samples(t.parameters.as_deref());
-        if blend.overlay || blend.selects() {
+        if blend.overlay || blend.selects() || blend.layers.is_some() {
             // The layers have independent rates and loop points. Merge on
             // elapsed parent seconds, preserving base-first ties.
             let mut pending = Vec::new();
-            for (index,(id, weight, window)) in [first, second].into_iter().enumerate() {
+            let layers = blend.layers.iter().flat_map(|layers| layers.iter().zip(&blend.stops)
+                .map(|(layer,(_,id,w))| (id.as_str(),layer.weight(t.parameters.as_deref()),*w)));
+            for (index,(id, weight, window)) in [first, second].into_iter().chain(layers).enumerate() {
                 let audible = if window.shot {
                     blend.shot_events().0
                 } else { weight != 0. || blend.arithmetic || (blend.selects() && !id.is_empty()) };

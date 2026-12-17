@@ -195,7 +195,27 @@ mod shot;
 #[path = "animation_select.rs"]
 mod select;
 
+pub(super) struct Layer {
+    rank: usize,
+    pub sign: i8,
+    weight: f64,
+    extend: bool,
+    driver: Option<expression::Formula>,
+    extrapolate: Option<expression::Formula>,
+}
+
+impl Layer {
+    pub fn weight(&self, params: Option<&mlua::Table>) -> f64 {
+        let w = self.driver.as_ref().and_then(|f| f.evaluate(params))
+            .filter(|v| v.is_finite()).unwrap_or(self.weight);
+        if self.extrapolate.as_ref().and_then(|f| f.boolean(params)).unwrap_or(self.extend) {
+            w
+        } else { w.clamp(0.,1.) }
+    }
+}
+
 pub(super) struct Blend {
+    pub layers: Option<Box<[Layer]>>,
     moving: Option<Box<std::cell::RefCell<MovingPins>>>,
     selector: Option<Box<select::Selector>>,
     shot: Option<Box<shot::Shot>>,
@@ -225,7 +245,12 @@ impl Blend {
         self.shot.as_ref().is_some_and(|s| s.audible_at(age))
     }
 
+    pub fn composite_inputs(&self) -> impl Iterator<Item=(&str,f64,ClipWindow)> {
+        self.layers.iter().flat_map(|_| self.stops.iter().map(|(_,id,w)| (id.as_str(),1.,*w)))
+    }
+
     pub fn samples(&self, params: Option<&mlua::Table>) -> [(&str, f64, ClipWindow); 3] {
+        if self.layers.is_some() { return [("",0.,ClipWindow::default());3]; }
         if let Some(s)=&self.selector { return s.samples(self); }
         let x = self.driver.as_ref().and_then(|f| f.evaluate(params)).unwrap_or(self.position);
         if self.overlay {
@@ -529,7 +554,8 @@ impl LocalGraph {
                     let id = node.attributes.get("AnimationId")?.as_str().filter(|s| !s.is_empty())?;
                     return Some(GraphSource { id: id.to_owned(), rate, factors, masks, root_mask, blend: None, window: ClipWindow::parse(node)?, offset: Default::default() });
                 }
-                ty @ ("Blend1DNode" | "Blend2DNode" | "OverNode" | "AddNode" | "SubtractNode" | "OneShotNode" | "SelectNode" | "PrioritySelectNode" | "SequenceNode" | "RandomSequenceNode") => {
+                ty @ ("Blend1DNode" | "Blend2DNode" | "OverNode" | "AddNode" | "SubtractNode" | "OneShotNode" | "SelectNode" | "PrioritySelectNode" | "SequenceNode" | "RandomSequenceNode" | "CompositeNode") => {
+                    let mut layers = (ty == "CompositeNode").then(Vec::new);
                     let priority=ty=="PrioritySelectNode";
                     let random=ty=="RandomSequenceNode";
                     let sequence=ty=="SequenceNode" || random;
@@ -632,7 +658,38 @@ impl LocalGraph {
                             let start = self.links.partition_point(|l| l.target<target);
                             self.links[start..].iter().take_while(move |l| l.target==target)
                         };
-                        let x = if let Some(s)=&mut selector {
+                        let x = if let Some(layers) = &mut layers {
+                            let base = link.name == "Base";
+                            let rank = if base { 0 } else {
+                                1 + node.pins.as_ref()?.iter().position(|p| *p == link.name)?
+                            };
+                            let mode = link.attributes.get("BlendMode");
+                            let sign = if base { 0 } else {
+                                match mode.and_then(|v| v.as_str().or_else(|| enums::catalog_name(
+                                    "AnimationNodeBlendMode",v.as_i64().or_else(|| v["$enum"]["value"].as_i64())?))) {
+                                    Some("Add") => 1,
+                                    Some("Subtract") => -1,
+                                    _ => 0,
+                                }
+                            };
+                            let mut layer = Layer {
+                                rank, sign, driver: None, extrapolate: None,
+                                weight: if base { 1. } else { link.attributes.get("Weight").map_or(Some(1.),Json::as_f64)? },
+                                extend: link.attributes.get("Extrapolate").and_then(Json::as_bool).unwrap_or(false),
+                            };
+                            for wire in pin_wires() {
+                                formula_budget = formula_budget.checked_sub(1)?;
+                                let slot = match wire.name.as_str() {
+                                    "Weight" if !base => &mut layer.driver,
+                                    "Extrapolate" if !base => &mut layer.extrapolate,
+                                    _ => return None,
+                                };
+                                if slot.is_some() { return None; }
+                                *slot = Some(self.formula(wire)?);
+                            }
+                            layers.push(layer);
+                            rank as f64
+                        } else if let Some(s)=&mut selector {
                             let index=s.add(link)?;
                             if priority || sequence {
                                 s.condition(self,node,link,pin_wires())?;
@@ -705,11 +762,15 @@ impl LocalGraph {
                     let position = if selector.is_some() { 0. } else {
                         node.attributes.get(axis).map_or(Some(if overlay { 1. } else { 0. }),Json::as_f64)?
                     };
-                    let independent = selector.is_some() || overlay || node.attributes.get("PhaseSync").is_some_and(|v| {
+                    let layers = layers.map(|mut layers| {
+                        layers.sort_unstable_by_key(|l| l.rank);
+                        layers.into_boxed_slice()
+                    });
+                    let independent = layers.is_some() || selector.is_some() || overlay || node.attributes.get("PhaseSync").is_some_and(|v| {
                         v.as_str() == Some("Unsynced") || v.as_i64() == Some(1)
                             || v["$enum"]["value"].as_i64() == Some(1)
                     });
-                    let blend = Some(Box::new(Blend { moving, stops, position, driver, independent, speeds, second, overlay, arithmetic, subtract, shot, selector }));
+                    let blend = Some(Box::new(Blend { layers, moving, stops, position, driver, independent, speeds, second, overlay, arithmetic, subtract, shot, selector }));
                     return Some(GraphSource { id, rate, factors, masks, root_mask, blend, window, offset: Default::default() });
                 }
                 _ => return None,

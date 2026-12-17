@@ -193,7 +193,12 @@ fn sample(
             |b| b.samples(t.parameters.as_deref()),
         );
         let overlay = Overlay::new(&store,t.graph_source.as_deref(),sources[1],end);
-        for (layer,(source, influence, window)) in sources.into_iter().enumerate() {
+        let mut folded = if let Some(g) = t.graph_source.as_ref().filter(|_| blend.is_some_and(|b| b.layers.is_some())) {
+            let mut sample = |k| composite::Fold::sample(&store,g,t.parameters.as_deref(),t.position,end,&mut work,Some((span,k)));
+            Some([sample(0)?,sample(1)?])
+        } else { None };
+        let inputs = sources.into_iter().chain(blend.into_iter().flat_map(|b| b.composite_inputs()));
+        for (layer,(source, influence, window)) in inputs.enumerate() {
             let above = overlay.as_ref().filter(|_| layer==0);
             let base = overlay.as_ref().filter(|_| layer==1).and_then(|o| o.base);
             let parent_times = times;
@@ -238,7 +243,7 @@ fn sample(
                 let [.., a, b] = channel.path.as_slice() else {
                     continue;
                 };
-                let mask = t.graph_source.as_ref().map_or(1., |g| if above.is_some() {
+                let mask = t.graph_source.as_ref().map_or(1., |g| if above.is_some() || folded.is_some() {
                     g.output_mask(b)
                 } else { g.mask_weight(window,b) });
                 if base.is_some_and(|clip| clip.poses().channels.binary_search_by(|c| c.path.cmp(&channel.path)).is_ok()) {
@@ -257,6 +262,14 @@ fn sample(
                     return Err(err("ApplyJointVelocities exceeds channel limit"));
                 }
                 let mut poses = [None, None];
+                if let Some(f) = &mut folded {
+                    let pair = f.each_mut().map(|sample| sample.joints.remove(&channel.path));
+                    if pair.iter().all(Option::is_none) { continue; }
+                    poses = pair.map(|p| {
+                        let frame = p.unwrap_or_else(identity);
+                        Some((CFrameValue::new(frame.position.map(|x| x*scale),frame.rotation),1.))
+                    });
+                }
                 for &index in targets {
                     if explicit.is_none() && channel.path.len() > 2 {
                         let paths = ancestors.get_or_init(|| ancestry(ctx, graph, joints));

@@ -1064,6 +1064,99 @@ fn arithmetic_layers_apply_signed_motion_and_keep_events_at_zero_gain() {
 }
 
 #[test]
+fn composite_folds_layers_in_pin_order_with_live_weights_and_event_filtering() {
+    for (player,rest) in [(false,false),(true,false),(false,true),(true,true)] {
+        let (lua,ctx)=setup();
+        lua.globals().set("player",player).unwrap();
+        lua.globals().set("rest",rest).unwrap();
+        lua.load(r#"
+            local head=Instance.new("MeshPart",rig)
+            head.Name="Head"
+            face=Instance.new("FaceControls",head)
+            local g=Instance.new("AnimationGraphDefinition")
+            g:SetAttribute("Mix",.5)
+            g:SetAttribute("Extend",false)
+            local function node(kind)
+                local n=Instance.new("AnimationNodeDefinition",g)
+                n.NodeType=Enum.AnimationNodeType[kind]
+                return n
+            end
+            local function wire(n,key,v)
+                local w=Instance.new("ObjectValue",n)
+                w.Name,w.Value=key,v
+                return w
+            end
+            local c=node("CompositeNode")
+            for _,name in {"Raise","Cover","Lower","Silent"} do c:AddInputPin(name) end
+            for _,name in {"Silent","Lower","Cover","Base","Raise"} do
+                if rest and name=="Base" then continue end
+                local n=node("ClipNode")
+                n:SetAttribute("AnimationId",name)
+                local pin=wire(c,name,n)
+                if name=="Raise" then pin:SetAttribute("BlendMode",Enum.AnimationNodeBlendMode.Add)
+                elseif name=="Lower" then pin:SetAttribute("BlendMode",Enum.AnimationNodeBlendMode.Subtract)
+                elseif name=="Silent" then pin:SetAttribute("Weight",-1)
+                elseif name=="Cover" then
+                    for key,expr in {Weight="Mix",Extrapolate="Extend"} do
+                        local v=Instance.new("AnimationValueNodeDefinition",g)
+                        v.NodeType=Enum.AnimationValueNodeType.Expression
+                        v:SetAttribute("Expression",expr)
+                        wire(pin,key,Instance.new("AnimationValueOutputDefinition",v))
+                    end
+                end
+            end
+            wire(node("GraphOutput"),"Pose",c)
+            local id=game:GetService("AnimationClipProvider"):RegisterAnimationClip(g)
+            if player then
+                m=Instance.new("AnimationPlayer",rig)
+                m.AnimationContent=Content.fromUri(id)
+                m:Play()
+            else
+                m=load(id)
+                marks={}
+                m:GetMarkerReachedSignal("Step"):Connect(function(v) table.insert(marks,v) end)
+                m:Play(0)
+            end
+        "#).exec().unwrap();
+        step(&lua,&ctx,0.);
+        for (name,x) in [("Base",4.),("Raise",6.),("Cover",16.),("Lower",2.),("Silent",100.)] {
+            if rest && name=="Base" { continue; }
+            let mut data=clip(x);
+            for frame in data["keyframes"].as_array_mut().unwrap() {
+                frame["number_poses"]=json!([{
+                    "path":["Head","FaceControls","JawDrop"],"value":x/32.,"weight":1.
+                }]);
+            }
+            data["keyframes"].as_array_mut().unwrap().insert(1,json!({
+                "time":0.5,"name":name,"poses":[],"markers":[{"name":"Step","value":name}]
+            }));
+            complete(&lua,name,data);
+        }
+        step(&lua,&ctx,1.);
+        let sched=lua.app_data_ref::<scheduler::SchedulerRef>().unwrap().clone();
+        scheduler::step(&lua,&sched,std::time::Instant::now(),std::time::Duration::from_secs(1));
+        lua.load(r#"
+            local expected=if rest then 4.5 else 5.5
+            assert(math.abs(joint.Transform.X-expected)<.001,tostring(joint.Transform.X))
+            assert(math.abs(face.JawDrop-expected/16)<.001,tostring(face.JawDrop))
+            if not player then
+                local order=if rest then "Raise,Cover,Lower" else "Base,Raise,Cover,Lower"
+                assert(table.concat(marks,",")==order,table.concat(marks,","))
+                joint.Enabled=false
+                animator:ApplyJointVelocities({joint})
+                assert(math.abs(arm.AssemblyLinearVelocity.X-expected)<.01)
+                joint.Enabled=true
+            end
+            m:SetParameter("Mix",2)
+        "#).exec().unwrap();
+        step(&lua,&ctx,0.);
+        lua.load("assert(math.abs(joint.Transform.X-7)<.001);m:SetParameter('Extend',true)").exec().unwrap();
+        step(&lua,&ctx,0.);
+        lua.load("assert(math.abs(joint.Transform.X-(if rest then 12 else 10))<.001)").exec().unwrap();
+    }
+}
+
+#[test]
 fn over_node_preserves_masked_and_missing_channels_and_both_marker_sources() {
     let (lua,ctx)=layer_graph("OverNode");
     let sched=lua.app_data_ref::<scheduler::SchedulerRef>().unwrap().clone();

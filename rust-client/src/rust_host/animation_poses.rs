@@ -12,6 +12,8 @@ pub(super) mod ik;
 pub(super) mod targets;
 #[path = "joint_velocities.rs"]
 pub(super) mod velocities;
+#[path = "animation_composite.rs"]
+mod composite;
 
 #[derive(Default)]
 pub(super) struct State {
@@ -761,7 +763,11 @@ fn plan(ctx: &WorldRef, store: &Store) -> mlua::Result<Plan> {
         let samples = blend.map_or_else(|| [(timeline, 1., graph.map(|g| g.window).unwrap_or_default()),
             ("", 0., Default::default()), ("", 0., Default::default())], |b| b.samples(params));
         let overlay = Overlay::new(&store,graph,samples[1],length.unwrap_or_default());
-        for (index,(source, influence, window)) in samples.into_iter().enumerate() {
+        let mut folded = if let Some(g) = graph.filter(|_| blend.is_some_and(|b| b.layers.is_some())) {
+            Some(composite::Fold::sample(&store,g,params,position,length.unwrap_or_default(),&mut work,None)?)
+        } else { None };
+        let inputs = samples.into_iter().chain(blend.into_iter().flat_map(|b| b.composite_inputs()));
+        for (index,(source, influence, window)) in inputs.enumerate() {
             let above = overlay.as_ref().filter(|_| index==0);
             let base = overlay.as_ref().filter(|_| index==1).and_then(|o| o.base);
             if influence == 0. { continue; }
@@ -801,7 +807,7 @@ fn plan(ctx: &WorldRef, store: &Store) -> mlua::Result<Plan> {
                     continue;
                 }
                 let name = &path[path.len()-1];
-                let mask = graph.map_or(1., |g| if above.is_some() { g.output_mask(name) } else { g.mask_weight(window,name) });
+                let mask = graph.map_or(1., |g| if above.is_some() || folded.is_some() { g.output_mask(name) } else { g.mask_weight(window,name) });
                 if mask == 0. { continue; }
                 let Some(targets) = targets::joints(ctx, rig, track, path) else {
                     continue;
@@ -816,7 +822,10 @@ fn plan(ctx: &WorldRef, store: &Store) -> mlua::Result<Plan> {
                     rig.scale.set(Some((now, value)));
                     value
                 });
-                let (mut frame, weight) = channel.sample(time)?;
+                let (mut frame, weight) = if let Some(f) = &mut folded {
+                    let Some(frame) = f.joints.remove(path) else { continue };
+                    (frame,1.)
+                } else { channel.sample(time)? };
                 let influence = if let Some(base) = base {
                     if base.poses().channels.binary_search_by(|c| c.path.cmp(path)).is_ok() { continue; }
                     let extra = std::mem::replace(&mut frame,identity());
@@ -865,9 +874,12 @@ fn plan(ctx: &WorldRef, store: &Store) -> mlua::Result<Plan> {
                 }
                 let property = channel.path.last().unwrap();
                 let name = &channel.path[channel.path.len()-3];
-                let mask = graph.map_or(1., |g| if above.is_some() { g.output_mask(name) } else { g.mask_weight(window,name) });
+                let mask = graph.map_or(1., |g| if above.is_some() || folded.is_some() { g.output_mask(name) } else { g.mask_weight(window,name) });
                 if mask == 0. { continue; }
-                let (mut value, weight) = channel.sample(time)?;
+                let (mut value, weight) = if let Some(f) = &mut folded {
+                    let Some(value) = f.numbers.remove(&channel.path) else { continue };
+                    (value,1.)
+                } else { channel.sample(time)? };
                 let influence = if let Some(base) = base {
                     if base.poses().numbers.binary_search_by(|c| c.path.cmp(&channel.path)).is_ok() { continue; }
                     value *= influence;
