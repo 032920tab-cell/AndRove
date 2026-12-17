@@ -14,6 +14,7 @@ pub(super) struct Player {
     published_position: f64,
     failed: bool,
     images: Option<mlua::Table>,
+    image_revision: u64,
 }
 
 impl Player {
@@ -101,10 +102,11 @@ fn number(ctx: &WorldRef, id: &str, key: &str, default: f64) -> f64 {
 
 fn sync(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<()> {
     let content = world::stored_property(ctx, id, "AnimationContent").unwrap_or_default();
+    let revision = ctx.borrow().snapshot.asset_revision(world::world_snapshot_meta::AssetKind::AnimatedImage);
     if ensure_store(lua)
         .players
         .get(id)
-        .is_some_and(|p| p.content == content)
+        .is_some_and(|p| p.content == content && p.image_revision == revision)
     {
         return Ok(());
     }
@@ -130,7 +132,23 @@ fn sync(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<()> {
             Err(error) => return Err(error),
         };
     let mut store = ensure_store(lua);
+    if images.is_none() && !invalid_image {
+        if let Some(p) = store.players.get_mut(id).filter(|p| p.content == content && p.images.is_none() && !p.failed) {
+            p.image_revision = revision;
+            return Ok(());
+        }
+    }
     let graph = store.local_graphs.get(&reference).and_then(|g| g.source());
+    let resume_image = store.players.get(id)
+        .filter(|old| old.content == content && old.images.is_some() && images.is_some())
+        .map(|old| old.playing);
+    if let (Some(image), Some(params)) = (&images, store.player_parameters.get(id)) {
+        if let Some(selected) = params.raw_get::<Option<mlua::LuaString>>("Clip")? {
+            if !image.raw_get::<mlua::Table>("clips")?.contains_key(selected)? {
+                params.raw_set("Clip", Value::Nil)?;
+            }
+        }
+    }
     let priority = store
         .local_graphs
         .get(&reference)
@@ -143,6 +161,7 @@ fn sync(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<()> {
         graph,
         priority,
         images,
+        image_revision: revision,
         ..Player::default()
     };
     let failed = player.images.is_none()
@@ -151,8 +170,8 @@ fn sync(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<()> {
             .any(|s| store.animation_errors.contains_key(s));
     player.failed = invalid_image || failed;
     player.pending = !player.failed && player.images.is_none();
-    player.playing =
-        !player.failed && !player.timeline.is_empty() && flag(ctx, id, "AutoPlay", true);
+    player.playing = !player.failed && !player.timeline.is_empty()
+        && resume_image.unwrap_or_else(|| flag(ctx, id, "AutoPlay", true));
     player.posing = player.playing && player.images.is_none();
     let replaced = store.players.insert(id.to_owned(), player).is_some();
     drop(store);

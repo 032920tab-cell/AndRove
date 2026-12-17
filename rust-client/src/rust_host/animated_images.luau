@@ -50,6 +50,12 @@ local function put(image,name,clip)
 end
 local function resolve(provider,id,data)
     local cache=state(provider)
+    local revision=read("animatedImages.revision")
+    if cache.imageRevision~=revision then
+        cache.images={}
+        cache.imageRevision=revision
+    end
+    cache=cache.images
     if cache[id] then return cache[id] end
     data=data or read("animatedImages",id)
     assert(type(data)=="table" and type(data.Frames)=="table","Animated image unavailable")

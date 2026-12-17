@@ -432,6 +432,57 @@ fn preload_discovers_inherited_and_content_only_dependencies() -> mlua::Result<(
 }
 
 #[test]
+fn preload_animated_images_resolves_frame_assets_and_refreshes_metadata() -> mlua::Result<()> {
+    let (lua, ctx) = animation_content_test_world("", "");
+    ctx.borrow_mut().snapshot["client_api"] = json!({
+        "animatedImages":{
+            "42":{"Frames":["A","B"],"Clips":{"Idle":[{"FrameName":"A","Duration":1}]},
+                  "FrameImages":{"A":"rbxassetid://101","B":"rbxassetid://101"}},
+            "43":{"Frames":["A"],"Clips":{"Walk":[{"FrameName":"missing","Duration":1}]}}
+        },
+        "imageAssets":{"101":{"Width":1,"Height":1,"RgbaBase64":"AAAA/w=="}}
+    });
+    lua.load(r#"
+        cp=game:GetService("ContentProvider")
+        states=Enum.AssetFetchStatus
+        p=Instance.new("AnimationPlayer",workspace)
+        p.AutoPlay=false
+        p.AnimationContent=Content.fromAssetId(42)
+        local bad=Instance.new("AnimationPlayer",workspace)
+        bad.AutoPlay=false
+        bad.AnimationContent=Content.fromAssetId(43)
+        seen={}
+        cp:PreloadAsync({p.AnimationContent.Uri,p,bad},function(uri,status)
+            seen[uri]=(seen[uri] or 0)+1
+        end)
+    "#).exec()?;
+    assert!(!ctx.borrow().effects.contains_key("animation_requests"));
+    lua.load(r#"
+        for _,n in {42,43,101} do
+            local uri="rbxassetid://"..n
+            assert(seen[uri]==1,uri)
+            assert(cp:GetAssetFetchStatus(uri)==(if n==43 then states.Failure else states.Success))
+        end
+        assert(not p.IsPlaying and cp.RequestQueueSize==0)
+        p:SetParameter("Clip","Idle")
+        p:Play()
+    "#).exec()?;
+    step(&lua, &ctx, 0.25)?;
+    let patch = json!({"animatedImages":{"42":{"Frames":["C"],"Clips":{"New":[{"FrameName":"C","Duration":0.5}]},
+        "FrameImages":{"C":"rbxassetid://102"}}}});
+    ctx.borrow_mut().snapshot.patch_client_data(patch.as_object().unwrap().clone());
+    lua.load(r#"
+        assert(cp:GetAssetFetchStatus(p.AnimationContent.Uri)==states.None)
+        cp:Preload(p)
+        assert(cp:GetAssetFetchStatus("rbxassetid://102")==states.Failure)
+        assert(cp:GetAssetFetchStatus("rbxassetid://101")==states.Success)
+        assert(p:GetParameter("Clip")=="New")
+    "#).exec()?;
+    step(&lua, &ctx, 0.75)?;
+    lua.load("assert(p.IsPlaying and p.TimePosition==0.25)").exec()
+}
+
+#[test]
 fn preload_documents_match_readable_text_and_reject_unrelated_assets() -> mlua::Result<()> {
     let (lua, ctx) = animation_content_test_world("", "");
     ctx.borrow_mut().snapshot["client_api"] = json!({

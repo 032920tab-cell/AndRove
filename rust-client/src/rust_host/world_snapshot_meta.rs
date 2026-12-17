@@ -64,6 +64,7 @@ pub(crate) enum AssetKind {
     Image,
     Mesh,
     Video,
+    AnimatedImage,
     Any,
     Independent,
 }
@@ -80,7 +81,7 @@ pub struct SnapshotMeta {
     generation: u64,
     // Host media caches must ignore ordinary delta/sequence updates.
     client_api_revision: u64,
-    asset_revisions: [u64; 4],
+    asset_revisions: [u64; 5],
     // Unlike the media revision, this includes non-media topic patches.
     pub(crate) lookup_revision: u64,
     pub(crate) profile_index: Rc<crate::rust_host::client_data::ProfileIndex>,
@@ -234,6 +235,7 @@ impl SnapshotMeta {
             versions || patch.contains_key("imageAssets") || patch.contains_key("imageVersions"),
             versions || patch.contains_key("meshParts") || patch.contains_key("modelVersions"),
             patch.contains_key("video"),
+            patch.contains_key("animatedImages"),
         ];
         let old_assets = self.asset_revisions;
         if let Some(sample) = patch.get("serverTime") {

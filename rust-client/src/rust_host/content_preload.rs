@@ -5,6 +5,8 @@ use crate::rust_host::{editable, engine_methods};
 
 enum Source {
     Animation,
+    Player,
+    AnimatedImage(bool),
     Sound(String),
     Audio(String),
     Image,
@@ -83,6 +85,7 @@ impl Batch {
                 continue;
             }
             let source = match name {
+                "AnimationContent" if class == "AnimationPlayer" => Source::Player,
                 "AnimationContent" | "AnimationId" => Source::Animation,
                 "SoundId" => Source::Sound(id.to_owned()),
                 "MeshId"
@@ -95,6 +98,28 @@ impl Batch {
                 _ => Source::Image,
             };
             self.add(uri, source)?;
+        }
+        Ok(())
+    }
+
+    fn include_frame_images(&mut self, lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
+        for index in 0..self.rows.len() {
+            let (uri, source) = &mut self.rows[index];
+            if !matches!(source, Source::Player | Source::Unknown) { continue; }
+            match engine_methods::animated_image_clips(lua, ctx, uri) {
+                Ok(Some(image)) => {
+                    *source = Source::AnimatedImage(true);
+                    let frames = image.raw_get::<mlua::Table>("images")?;
+                    for pair in frames.pairs::<String, String>() {
+                        self.add(pair?.1, Source::Image)?;
+                    }
+                }
+                Ok(None) => {
+                    if matches!(source, Source::Player) { *source = Source::Animation; }
+                }
+                Err(mlua::Error::RuntimeError(_)) => *source = Source::AnimatedImage(false),
+                Err(error) => return Err(error),
+            }
         }
         Ok(())
     }
@@ -130,6 +155,7 @@ fn start(lua: &Lua, ctx: &WorldRef, uri: &str, source: Source) -> mlua::Result<(
     use world::world_snapshot_meta::AssetKind;
     let kind = match source {
         Source::Image => AssetKind::Image,
+        Source::AnimatedImage(_) => AssetKind::AnimatedImage,
         Source::Document => AssetKind::Document,
         Source::Video => AssetKind::Video,
         Source::Mesh => AssetKind::Mesh,
@@ -138,7 +164,8 @@ fn start(lua: &Lua, ctx: &WorldRef, uri: &str, source: Source) -> mlua::Result<(
     };
     let revision = ctx.borrow().snapshot.asset_revision(kind);
     let ok = match source {
-        Source::Animation => {
+        Source::AnimatedImage(valid) => valid,
+        Source::Animation | Source::Player => {
             if request_animation(&mut ensure_store(lua), ctx, uri) {
                 status::publish(lua, ctx, uri, Status::Loading)?;
                 return Ok(());
@@ -207,6 +234,7 @@ pub(crate) fn getter(lua: &Lua, ctx: &WorldRef, _: &str, key: &str) -> mlua::Res
             for item in items.sequence_values::<Value>() {
                 batch.collect(&ctx, item?)?;
             }
+            batch.include_frame_images(lua, &ctx)?;
             batch.include_graph_inputs(lua)?;
             let list = lua.create_table_with_capacity(batch.rows.len(), 0)?;
             // A later item or reentrant callback can evict an earlier result.
