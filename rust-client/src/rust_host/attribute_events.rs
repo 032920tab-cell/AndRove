@@ -83,37 +83,77 @@ pub(super) fn prepare(ctx: &WorldRef, actions: &[Json], previous: Option<u64>) -
     let world = ctx.borrow();
     // A replacement snapshot must also compare keys absent from the new
     // map. For ordinary deltas only the named keys can generate events.
-    let mut touched = HashMap::<&str, Option<Vec<&str>>>::new();
+    let mut touched = HashMap::<&str, Option<BTreeSet<&str>>>::new();
     for action in actions.iter().filter(|a| fresh(a) && relevant(a)) {
         let Some(id) = action["id"].as_str() else { continue };
-        let keys = touched.entry(id).or_insert_with(|| Some(Vec::new()));
+        let keys = touched.entry(id).or_insert_with(|| Some(BTreeSet::new()));
         if action["kind"] != "attribute" {
             *keys = None;
         } else if let Some(keys) = keys {
             if let Some(name) = action.get("attribute_update").unwrap_or(action)["name"].as_str() {
-                keys.push(name);
+                keys.insert(name);
             }
         }
     }
     let mut states = HashMap::<&str, State>::new();
+    let queue_early = previous.is_some() && world.tolerate_unknown_sets;
+    let mut pending = HashMap::<&str, HashMap<&str, &Json>>::new();
+    let mut consumed = std::collections::HashSet::new();
     for (index, action) in actions.iter().enumerate().filter(|(_, a)| fresh(a)) {
+        if queue_early && matches!(action["kind"].as_str(), Some("remove" | "destroy")) {
+            for id in action["id"].as_str().into_iter()
+                .chain(action["ids"].as_array().into_iter().flatten().filter_map(Json::as_str))
+                .filter(|id| touched.contains_key(id))
+            {
+                pending.remove(id);
+                consumed.insert(id);
+            }
+            continue;
+        }
         if action["kind"] == "create" {
             if let Some(id) = action["node"]["id"]
                 .as_str()
                 .filter(|id| touched.contains_key(id))
             {
-                states.insert(
-                    id,
-                    State {
-                        values: action["node"]["attributes"]
-                            .as_object()
-                            .cloned()
-                            .unwrap_or_default(),
-                        known: action["node"]["attributes_known"]
-                            .as_bool()
-                            .unwrap_or(false),
-                    },
-                );
+                let known = action["node"]["attributes_known"].as_bool().unwrap_or(false);
+                let names = touched[id].as_ref();
+                let mut values = Map::new();
+                if let Some(attrs) = action["node"]["attributes"].as_object() {
+                    if let Some(names) = names {
+                        for &name in names {
+                            if let Some(value) = attrs.get(name) {
+                                values.insert(name.to_owned(), value.clone());
+                            }
+                        }
+                    } else {
+                        values = attrs.clone();
+                    }
+                }
+                if queue_early {
+                    let first = consumed.insert(id);
+                    let mut updates = pending.remove(id).unwrap_or_default();
+                    if !known {
+                        if first {
+                            if let Some(names) = names {
+                                for &name in names {
+                                    if let Some(update) = world.queued_attribute(id, name) {
+                                        updates.entry(name).or_insert(update);
+                                    }
+                                }
+                            } else {
+                                for (name, update) in world.queued_attributes(id) {
+                                    updates.entry(name).or_insert(update);
+                                }
+                            }
+                        }
+                        for (name, update) in updates {
+                            if update["known"] == true && !values.contains_key(name) {
+                                values.insert(name.to_owned(), update["value"].clone());
+                            }
+                        }
+                    }
+                }
+                states.insert(id, State { values, known });
             }
             continue;
         }
@@ -125,11 +165,15 @@ pub(super) fn prepare(ctx: &WorldRef, actions: &[Json], previous: Option<u64>) -
         };
         if !states.contains_key(id) {
             let Some(known) = world.nodes.attributes_known(id) else {
+                if queue_early && action["kind"] == "attribute" {
+                    let update = &action["attribute_update"];
+                    if let Some(name) = update["name"].as_str() {
+                        pending.entry(id).or_default().insert(name, update);
+                    }
+                }
                 continue;
             };
-            let values = if let Some(names) = touched.get_mut(id).and_then(Option::as_mut) {
-                names.sort_unstable();
-                names.dedup();
+            let values = if let Some(names) = touched.get(id).and_then(Option::as_ref) {
                 names.iter().filter_map(|&name| {
                     world.nodes.attribute(id, name).map(|v| (name.to_owned(), v))
                 }).collect()
@@ -262,6 +306,37 @@ mod tests {
             vec![("p0".to_owned(), "Score".to_owned())]
         );
         assert_eq!(ctx.borrow().nodes.materialized_count(), before);
+    }
+
+    #[test]
+    fn early_attribute_values_are_the_baseline_not_changes() {
+        for split in [false, true] {
+            let mut world = World::from_snapshot(&json!({"version":1,"sequence":0,"nodes":[]}), None).unwrap();
+            world.tolerate_unknown_sets = true;
+            let updates = json!([
+                {"kind":"attribute","sequence":1,"id":"late","attribute_update":{"name":"Score","known":true,"value":7}},
+                {"kind":"attribute","sequence":2,"id":"late","attribute_update":{"name":"Label","known":true,"value":"old"}}
+            ]);
+            if split {
+                world.apply_delta(&json!({"version":1,"delta":true,"sequence":2,"actions":updates}), None).unwrap();
+            }
+            let ctx = Rc::new(RefCell::new(world));
+            let mut actions = updates.as_array().unwrap().clone();
+            actions.extend([
+                json!({"kind":"create","sequence":3,"node":{"id":"late","class_name":"Folder"}}),
+                json!({"kind":"attribute","sequence":4,"id":"late","attribute_update":{"name":"Score","known":true,"value":7}}),
+                json!({"kind":"attribute","sequence":5,"id":"late","attribute_update":{"name":"Score","known":true,"value":8}}),
+                json!({"kind":"set","sequence":6,"id":"late","attribute_snapshot":{"attributes_known":true,"attributes":{"Score":8}}}),
+            ]);
+            let previous = Some(if split { 2 } else { 0 });
+            let single = prepare(&ctx, &actions[..5], previous);
+            assert_eq!(single.0, HashMap::from([(4, vec![("late".into(), "Score".into())])]));
+            let receipt = prepare(&ctx, &actions, previous);
+            assert_eq!(receipt.0, HashMap::from([
+                (4, vec![("late".into(), "Score".into())]),
+                (5, vec![("late".into(), "Label".into())]),
+            ]));
+        }
     }
 
     #[test]

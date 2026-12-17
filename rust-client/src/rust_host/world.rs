@@ -2671,6 +2671,15 @@ impl World {
     pub(super) fn queued_tags(&self, id: &str) -> Option<&Json> {
         Some(self.pending_tags.by_id.get(id)?.get("")?.value.as_ref())
     }
+
+    pub(super) fn queued_attribute(&self, id: &str, key: &str) -> Option<&Json> {
+        Some(self.pending_attributes.by_id.get(id)?.get(key)?.value.as_ref())
+    }
+
+    pub(super) fn queued_attributes(&self, id: &str) -> impl Iterator<Item = (&str, &Json)> {
+        self.pending_attributes.by_id.get(id).into_iter().flatten()
+            .map(|(name, update)| (name.as_ref(), update.value.as_ref()))
+    }
 }
 
 fn remember_node(
