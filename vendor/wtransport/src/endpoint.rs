@@ -430,12 +430,15 @@ impl Endpoint<endpoint_side::Client> {
             ));
         };
 
+        // A rejected CONNECT need not include negotiation headers.
+        if (capability_offer.is_some() || expected_capabilities.is_some())
+            && session_response.code() != wtransport_proto::ids::StatusCode::OK
+        {
+            quic_connection.close(varint_w2q(ErrorCode::RequestRejected.to_code()), b"");
+            return Err(ConnectingError::SessionRejected);
+        }
         let capability_negotiation = if let Some(client_offer) = capability_offer {
-            let server_mask = if session_response.code() == wtransport_proto::ids::StatusCode::OK {
-                parse_capability_mask(session_response.headers().get("x-rbx-capabilities"))
-            } else {
-                None
-            };
+            let server_mask = parse_capability_mask(session_response.headers().get("x-rbx-capabilities"));
             let Some(server_mask) = server_mask else {
                 quic_connection.close(
                     varint_w2q(ErrorCode::RequestRejected.to_code()),
@@ -445,12 +448,7 @@ impl Endpoint<endpoint_side::Client> {
             };
             Some(CapabilityNegotiation::new(client_offer, server_mask))
         } else if let Some(expected) = expected_capabilities.as_deref() {
-            if session_response.code() != wtransport_proto::ids::StatusCode::OK
-                || !capabilities_match(
-                    session_response.headers().get("x-rbx-capabilities"),
-                    expected,
-                )
-            {
+            if !capabilities_match(session_response.headers().get("x-rbx-capabilities"), expected) {
                 quic_connection.close(
                     varint_w2q(ErrorCode::RequestRejected.to_code()),
                     b"server capabilities mismatch",

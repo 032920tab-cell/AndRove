@@ -1313,7 +1313,14 @@ mod tests {
         server_task.await.unwrap();
     }
 
-    async fn rejection_fixture(bad_pin: bool) -> Result<(), TransportError> {
+    enum Rejection {
+        BadPin,
+        Forbidden,
+        Malformed,
+    }
+
+    async fn rejection_fixture(case: Rejection) -> Result<(), TransportError> {
+        let bad_pin = matches!(case, Rejection::BadPin);
         use sha2::Digest;
         use std::net::Ipv4Addr;
         use tokio::net::UdpSocket;
@@ -1362,6 +1369,11 @@ mod tests {
                 Err(_) => assert!(bad_pin),
                 Ok(request) => {
                     assert!(!bad_pin);
+                    if matches!(case, Rejection::Forbidden) {
+                        request.forbidden().await;
+                        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                        return;
+                    }
                     let connection = request
                         .accept_with_headers([("x-rbx-capabilities", "000000000010000g")])
                         .await
@@ -1387,15 +1399,23 @@ mod tests {
     #[tokio::test]
     async fn loopback_rejects_malformed_server_capabilities() {
         assert!(matches!(
-            rejection_fixture(false).await,
+            rejection_fixture(Rejection::Malformed).await,
             Err(TransportError::InvalidServerCapabilities)
         ));
     }
 
     #[tokio::test]
+    async fn loopback_http_rejection_is_not_a_capability_error() {
+        assert_eq!(
+            rejection_fixture(Rejection::Forbidden).await,
+            Err(TransportError::SessionRejected)
+        );
+    }
+
+    #[tokio::test]
     async fn loopback_rejects_bad_certificate_pin() {
         assert!(matches!(
-            rejection_fixture(true).await,
+            rejection_fixture(Rejection::BadPin).await,
             Err(TransportError::InvalidCertificatePins)
         ));
     }
