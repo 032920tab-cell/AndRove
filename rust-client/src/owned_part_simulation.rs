@@ -2033,6 +2033,7 @@ mod scene_cache_tests {
         for (fixed,react,centered,inverse,magnitude,cap,force) in [
             (false,false,false,false,48.,1.,48.),
             (false,true,false,true,-960.,24.,-24.),
+            (false,true,false,true,-960.,f64::NEG_INFINITY,0.),
             (false,true,true,true,768.,90.,48.),
             (true,false,false,true,768.,90.,48.),
             (true,true,true,false,-48.,1.,-48.),
@@ -2050,7 +2051,8 @@ mod scene_cache_tests {
                     "CFrame":{"position":[0,1,0],"rotation_id":2}}},
                 {"id":"line","class_name":"LineForce","parent":"ws","received_creation_complete":true,
                     "properties":{"Enabled":true,"Attachment0":{"$ref":"a"},"Attachment1":{"$ref":"b"},
-                        "Magnitude":magnitude,"InverseSquareLaw":inverse,"MaxForce":cap,
+                        "Magnitude":magnitude,"InverseSquareLaw":inverse,
+                        "MaxForce":if cap.is_infinite() {json!({"$number":"-inf"})} else {json!(cap)},
                         "ReactionForceEnabled":react,"ApplyAtCenterOfMass":centered}}
             ]));
             let view = store.view();
@@ -2156,6 +2158,8 @@ mod scene_cache_tests {
                 (11,json!({"WinchForce":10000.}),0.,3.),
                 (12,json!({"WinchTarget":5.}),0.,-3.),
                 (13,json!({"WinchEnabled":false}),0.,0.),
+                (14,json!({"WinchEnabled":true,"Length":4.,"WinchForce":{"$number":"-inf"}}),-4.,2.),
+                (15,json!({"Length":6.,"WinchForce":{"$number":"inf"}}),0.,-3.),
             ] {
                 store.apply_delta(&json!({"version":1,"delta":true,"sequence":seq,"actions":[
                     {"kind":"set","sequence":seq,"id":"rope","fields":fields}
@@ -2199,9 +2203,10 @@ mod scene_cache_tests {
                     {"id":"drive","class_name":class,"parent":"ws","received_creation_complete":true,
                         "properties":{"Enabled":true,"Attachment0":{"$ref":a},"Attachment1":{"$ref":b},
                             "Length":if class=="RodConstraint" {free} else if limit {3.} else {6.},
-                            "WinchEnabled":true,"WinchForce":cap,"WinchTarget":free,
+                            "WinchEnabled":true,"WinchForce":if limit && reverse {json!({"$number":"-inf"})} else {json!(cap)},"WinchTarget":free,
                             "WinchSpeed":3.,"WinchResponsiveness":45.,"Restitution":0.,
-                            "Stiffness":120.,"Damping":12.,"FreeLength":free,"MaxForce":cap,
+                            "Stiffness":120.,"Damping":12.,"FreeLength":free,
+                            "MaxForce":if limit && reverse {json!({"$number":"-inf"})} else {json!(cap)},
                             "LimitsEnabled":limit,"MinLength":1.,"MaxLength":3.,
                             "LimitAngle0":30.,"LimitAngle1":60.}}
                 ]));
@@ -2964,6 +2969,12 @@ mod scene_cache_tests {
         advance(&store.view(),[0.,0.,7.],0.,[3.,4.,0.]);
         edit(&mut store,11,json!({"VectorVelocity":{"$vector3":[{"$number":"inf"},0.,0.]}}));
         assert_eq!(scene.loads(&store.view(),"box",[2.;3]).err(),Some("linear_drive_property_unavailable"));
+        edit(&mut store,12,json!({"ForceLimitMode":1,"VectorVelocity":{"$vector3":[3.,4.,0.]},
+            "MaxAxesForce":{"$vector3":[480.,{"$number":"-inf"},0.]}}));
+        advance(&store.view(),[0.,0.,7.],0.,[1.,0.,7.]);
+        edit(&mut store,13,json!({"VelocityConstraintMode":1,
+            "MaxPlanarAxesForce":{"$vector2":[{"$number":"-inf"},960.]}}));
+        advance(&store.view(),[0.,3.,0.],120.,[0.,2.5,-2.]);
     }
 
     #[test]

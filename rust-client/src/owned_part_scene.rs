@@ -77,9 +77,14 @@ fn enum_field(view: &WorldView, id: &str, key: &str, default: i64) -> Option<i64
         None => received::constructor_known(view,id).then_some(default),
     }
 }
-// Positive infinity removes a drive limit, but is never a velocity or pose.
+// Signed infinity is valid for caps only. A negative cap disables its
+// drive, not the passive stops or the other axes of the assembly.
 fn drive_limit(v: &Value) -> Option<f64> {
-    if v["$number"] == "inf" { Some(f64::INFINITY) } else { v.as_f64() }
+    match v.get("$number").and_then(Value::as_str) {
+        Some("inf") => Some(f64::INFINITY),
+        Some("-inf") => Some(0.),
+        _ => v.as_f64(),
+    }
 }
 
 fn drive_limits(v: &Value) -> Option<[f64;3]> {
@@ -972,7 +977,7 @@ fn distance_drive(view:&WorldView,id:&str,(offset,axes):crate::character_contact
     -> Option<crate::rust_host::frame_phases::local_physics::OwnedPosition> {
     use crate::rust_host::frame_phases::local_physics::{DistanceDrive,Winch,JointStops,Socket,TorsionSpring};
     let number = |key,default:f64| match field(view,id,key) {
-        Some(v) if matches!(key,"MaxForce"|"WinchForce") && v["$number"]=="inf" => Some(f64::INFINITY),
+        Some(v) if matches!(key,"MaxForce"|"WinchForce") => Some(drive_limit(&v)?.max(0.)),
         Some(v) => Some(v.as_f64()?.max(0.)),
         None => received::constructor_known(view,id).then_some(default),
     };
@@ -1836,9 +1841,7 @@ impl Scene {
         relative: i64) -> Result<Option<Alignment>, &'static str> {
         let missing = "attachment_force_unavailable";
         let flag = |key| field(view,force,key).and_then(|v| v.as_bool()).ok_or(missing);
-        let number = |key| field(view,force,key).and_then(|v| {
-            if v["$number"] == "inf" { Some(f64::INFINITY) } else { v.as_f64() }
-        }).ok_or(missing);
+        let number = |key| field(view,force,key).as_ref().and_then(drive_limit).ok_or(missing);
         let rigid = flag("RigidityEnabled")?;
         if position {
             let target = match reference_point {
