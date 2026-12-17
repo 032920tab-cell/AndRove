@@ -400,6 +400,15 @@ fn method_keydown(
     input_method(lua, ctx, id, args, "IsKeyDown")
 }
 
+pub(super) fn skateboard_axes(lua: &Lua) -> [i32; 2] {
+    let Ok(input) = state(lua) else { return [0; 2] };
+    let input = input.borrow();
+    let down = |key: &str| i32::from(input.contacts.values().any(|c| {
+        c.input_type == "Keyboard" && c.key == key
+    }));
+    [down("W") - down("S"), down("D") - down("A")]
+}
+
 fn modifier_down(lua: &Lua, _: &WorldRef, _: &str, args: MultiValue) -> mlua::Result<MultiValue> {
     let modifier = super::enums::cast_enum_arg(lua, "ModifierKey", args.front(), 1)?;
     let keys: &[&str] = match modifier {

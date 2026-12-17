@@ -97,6 +97,83 @@ fn set(lua: &Lua, ctx: &WorldRef, id: &str, key: &str, value: Json) -> mlua::Res
     Ok(())
 }
 
+// A board motor joins the board to the rider, unlike SeatWeld it does
+// not put the humanoid into the seated state.
+pub(super) fn boards(
+    lua: &Lua, ctx: &WorldRef, root: &str, filter: Option<&std::collections::HashSet<String>>,
+) -> mlua::Result<()> {
+    if ctx.borrow().nodes.static_class_count(&["SkateboardPlatform"]) == 0 {
+        return Ok(());
+    }
+    let boards = ctx.borrow().nodes.class_ids("SkateboardPlatform");
+    for board in boards {
+        if filter.is_some_and(|parts| !parts.contains(&board))
+            || super::joint_graph::world_root(ctx, &board).as_deref() != Some(root)
+        {
+            continue;
+        }
+        let read = |id: &str, key| reference(world::get_property(ctx, id, key).ok());
+        let rider = world::children(ctx, &board).into_iter().find_map(|motor| {
+            if !world::is_a(ctx, &motor, "Motor6D")
+                || world::get_property(ctx, &motor, "Enabled").ok() == Some(json!(false))
+            {
+                return None;
+            }
+            let a = read(&motor, "Part0")?;
+            let b = read(&motor, "Part1")?;
+            let part = if a == board { b } else if b == board { a } else { return None };
+            if super::joint_graph::world_root(ctx, &part).as_deref() != Some(root) {
+                return None;
+            }
+            humanoid_of(ctx, &part, &mut Vec::new())
+        });
+        let previous = read(&board, "ControllingHumanoid");
+        let mut controller = read(&board, "Controller").filter(|id| ctx.borrow().nodes.is_live(id));
+        if previous != rider || rider.is_some() != controller.is_some() {
+            if let Some(old) = previous.filter(|id| ctx.borrow().nodes.is_live(id)) {
+                let args = MultiValue::from_vec(vec![world::instance(lua, ctx, &old)?]);
+                for event in ["Unequipped", "unequipped"] {
+                    signals::fire(lua, ctx, &board, event, args.clone())?;
+                }
+            }
+            if let Some(old) = controller.take() {
+                if world::is_a(ctx, &old, "SkateboardController")
+                    && ctx.borrow().nodes.live_parent(&old).as_deref() == Some(&board)
+                    && ctx.borrow().nodes.server_owned(&old) == Some(false)
+                {
+                    world::destroy_instance(lua, ctx, &old)?;
+                }
+            }
+            if rider.is_some() {
+                let c = world::create_internal_instance(lua, ctx, "SkateboardController", Some(&board))?;
+                controller = world::instance_id(&c);
+            }
+            let link = |id: &Option<String>| id.as_ref().map_or(Json::Null, |id| json!({"$ref":id}));
+            set(lua, ctx, &board, "Controller", link(&controller))?;
+            set(lua, ctx, &board, "ControllingHumanoid", link(&rider))?;
+            if let (Some(h), Some(c)) = (&rider, &controller) {
+                let args = MultiValue::from_vec(vec![
+                    world::instance(lua, ctx, h)?, world::instance(lua, ctx, c)?,
+                ]);
+                for event in ["Equipped", "equipped"] {
+                    signals::fire(lua, ctx, &board, event, args.clone())?;
+                }
+            }
+        }
+        if let (Some(h), Some(c)) = (rider, controller) {
+            if !local_humanoid(ctx, &h) { continue; }
+            for (key, axis) in ["Throttle", "Steer"].into_iter().zip(super::input::skateboard_axes(lua)) {
+                if world::get_property(ctx, &c, key)?.as_f64() != Some(axis as f64) {
+                    set(lua, ctx, &c, key, json!(axis))?;
+                    let args = MultiValue::from_vec(vec![Value::String(lua.create_string(key)?)]);
+                    signals::fire(lua, ctx, &c, "AxisChanged", args)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 struct SeatWatch {
     targets: Vec<String>,
     // A successful humanoid_of ends the path with the rider. Keep it

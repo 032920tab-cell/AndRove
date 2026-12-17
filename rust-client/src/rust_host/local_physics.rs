@@ -3471,6 +3471,7 @@ fn run_simulation(
     filter_parts: Option<&HashSet<String>>,
 ) -> mlua::Result<()> {
     let gravity = read_gravity(ctx, world_root_id);
+    super::super::seats::boards(lua, ctx, world_root_id, filter_parts)?;
     let start_time = if ctx.borrow().nodes.class_name(world_root_id) == Some("Workspace") {
         let mut state = state_rc.borrow_mut();
         let start = state.workspace_time;

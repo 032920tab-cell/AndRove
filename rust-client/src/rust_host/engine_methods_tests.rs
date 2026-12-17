@@ -20,6 +20,109 @@ fn tick(lua: &mlua::Lua, s: &scheduler::SchedulerRef) {
 }
 
 #[test]
+fn skateboard_axes_follow_local_input_and_release() -> Result<()> {
+    let (lua, _w) = setup()?;
+    let sched = scheduler_for(&lua)?;
+    lua.load(r#"
+        local model=Instance.new("Model",workspace)
+        local h=Instance.new("Humanoid",model)
+        local root=Instance.new("Part",model)
+        root.Name="HumanoidRootPart"
+        game:GetService("Players").LocalPlayer.Character=model
+        local board=Instance.new("SkateboardPlatform",workspace)
+        board.Anchored=true
+        local motor=Instance.new("Motor6D",board)
+        motor.Part0,motor.Part1=board,root
+        local function step() workspace:StepPhysics(1/60) end
+        step()
+        local c=board.Controller
+        axes={}
+        c.AxisChanged:Connect(function(k) table.insert(axes,k) end)
+        local vim=game:GetService("VirtualInputManager")
+        local function key(name,pressed)
+            vim:SendKeyEvent(pressed,Enum.KeyCode[name],false,nil)
+            step()
+        end
+        key("W",true)
+        key("A",true)
+        step()
+        assert(c.Throttle==1 and c.Steer==-1)
+        key("S",true)
+        assert(c.Throttle==0)
+        key("W",false)
+        assert(c.Throttle==-1)
+        key("S",false)
+        key("A",false)
+        assert(c.Throttle==0 and c.Steer==0)
+        motor:Destroy()
+        step()
+        assert(board.Controller==nil and c.Parent==nil)
+    "#).exec()?;
+    tick(&lua, &sched);
+    lua.load(r#"
+        assert(table.concat(axes)=="ThrottleSteerThrottleThrottleThrottleSteer",table.concat(axes))
+    "#).exec()
+}
+
+#[test]
+fn skateboard_rider_and_controller_transitions() -> Result<()> {
+    let (lua, _w) = setup()?;
+    let sched = scheduler_for(&lua)?;
+    lua.load(r#"
+        local board=Instance.new("SkateboardPlatform",workspace)
+        local function character(name)
+            local model=Instance.new("Model",workspace)
+            local h=Instance.new("Humanoid",model)
+            h.Name=name
+            local root=Instance.new("Part",model)
+            root.Name="HumanoidRootPart"
+            return h,root
+        end
+        local a,p=character("A")
+        local b,q=character("B")
+        board.Anchored=true
+        local motor=Instance.new("Motor6D",board)
+        local function step() workspace:StepPhysics(1/60) end
+        events,legacy={},{}
+        local controllers={}
+        board.Equipped:Connect(function(h,ctrl)
+            assert(ctrl==controllers[h.Name])
+            table.insert(events,"+"..h.Name)
+        end)
+        board.Unequipped:Connect(function(h) table.insert(events,"-"..h.Name) end)
+        board.equipped:Connect(function(h,ctrl)
+            assert(ctrl==controllers[h.Name])
+            table.insert(legacy,"+"..h.Name)
+        end)
+        board.unequipped:Connect(function(h) table.insert(legacy,"-"..h.Name) end)
+        assert(not pcall(function() board.ControllingHumanoid=a end))
+        motor.Part0,motor.Part1=board,p
+        step()
+        local c=board.Controller
+        controllers.A=c
+        assert(c:IsA("SkateboardController") and board.ControllingHumanoid==a and not a.Sit)
+        assert(not pcall(function() c.Steer=1 end))
+        step()
+        assert(board.Controller==c)
+        motor.Part0,motor.Part1=q,board
+        step()
+        assert(c.Parent==nil and board.ControllingHumanoid==b)
+        controllers.B=board.Controller
+        motor.Enabled=false
+        step()
+        assert(board.Controller==nil and board.ControllingHumanoid==nil)
+        motor:Destroy()
+        step()
+    "#).exec()?;
+    tick(&lua, &sched);
+    lua.load(r#"
+        for _,list in {events,legacy} do
+            assert(table.concat(list)=="+A-A+B-B",table.concat(list))
+        end
+    "#).exec()
+}
+
+#[test]
 fn vehicle_seat_tracks_legacy_hinges_across_rigid_chassis_only() -> Result<()> {
     let (lua, _w) = setup()?;
     let sched = scheduler_for(&lua)?;
