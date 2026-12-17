@@ -3281,6 +3281,18 @@ struct MechanicalConstraintSpec {
     kind: ConstraintKind,
 }
 
+impl MechanicalConstraintSpec {
+    fn reacts(&self) -> bool {
+        !matches!(self.kind, ConstraintKind::Line(line) if !line.reaction)
+    }
+
+    // A one-way LineForce samples its second endpoint every substep, but
+    // cannot change that body's controller, integrator or sleep state.
+    fn recipients(&self) -> impl Iterator<Item = usize> {
+        [self.ep0.body(), self.ep1.body().filter(|_| self.reacts())].into_iter().flatten()
+    }
+}
+
 #[derive(Clone)]
 struct TouchCandidate<'a> {
     shape: u8,
@@ -4510,9 +4522,12 @@ fn run_simulation(
     let mut pendulums = Vec::new();
     for (index, mc) in mech_constraints.iter().enumerate() {
         // Constraint impulses must not be overwritten by walking input.
-        for i in [mc.ep0.body(), mc.ep1.body()].into_iter().flatten() {
+        for i in mc.recipients() {
             assemblies[i].walk = None;
             assemblies[i].joint_count = assemblies[i].joint_count.saturating_add(1);
+            if !matches!(mc.kind, ConstraintKind::Line(line) if line.centered) {
+                assemblies[i].ensure_inertia(ctx);
+            }
         }
         if gravity != 0. && matches!(mc.kind, ConstraintKind::Plane) {
             plane_steps.push(index);
@@ -4521,20 +4536,6 @@ fn run_simulation(
                 body.split_gravity = body.movers.is_empty() && body.humanoid_id.is_none()
                     && !body.controller_driven && !body.humanoid_flying;
             }
-        }
-        let both = match mc.kind {
-            ConstraintKind::Animation(_) | ConstraintKind::Prismatic { .. } | ConstraintKind::Rod { .. }
-            | ConstraintKind::Hinge(_) => true,
-            ConstraintKind::Plane | ConstraintKind::Socket(_) | ConstraintKind::Torsion(_)
-            | ConstraintKind::Rope { .. } | ConstraintKind::Spring { .. } => true,
-            ConstraintKind::Line(line) if !line.centered => line.reaction,
-            _ => continue,
-        };
-        for i in [mc.ep0.body(), mc.ep1.body().filter(|_| both)]
-            .into_iter()
-            .flatten()
-        {
-            assemblies[i].ensure_inertia(ctx);
         }
         if matches!(mc.kind, ConstraintKind::Rod { limits: None, .. }
             | ConstraintKind::Rope { winch: None, .. }) {
@@ -4547,7 +4548,7 @@ fn run_simulation(
     if !plane_steps.is_empty() {
         for mc in &mech_constraints {
             if matches!(mc.kind, ConstraintKind::Plane) { continue; }
-            for i in [mc.ep0.body(), mc.ep1.body()].into_iter().flatten() {
+            for i in mc.recipients() {
                 assemblies[i].split_gravity = false;
             }
         }
@@ -4998,14 +4999,7 @@ fn run_simulation(
         if ctx.borrow().nodes.is_live(&mc.id)
             && mechanical_constraint_wants_wake(ctx, &mc.id, &mc.class, &mc.att0_id, &mc.att1_id)
         {
-            if let ConstraintEndpoint::Assembly { asm_idx, .. } = mc.ep0 {
-                constraint_awake_asm.insert(asm_idx);
-            }
-            if !matches!(mc.kind, ConstraintKind::Line(line) if !line.reaction) {
-                if let ConstraintEndpoint::Assembly { asm_idx, .. } = mc.ep1 {
-                    constraint_awake_asm.insert(asm_idx);
-                }
-            }
+            constraint_awake_asm.extend(mc.recipients());
         }
     }
 
@@ -9749,6 +9743,34 @@ mod tests {
             assert((root.Position - Vector3.new(4.5,3,6)).Magnitude < 0.01)
             assert(workspace.Hero.Humanoid.MoveDirection.Magnitude == 0)
         "#).exec().unwrap();
+    }
+
+    #[test]
+    fn one_way_line_reference_keeps_character_collision_radius() {
+        for centered in [false,true] {
+            let (lua,_,_) = hero_world();
+            lua.globals().set("centered",centered).unwrap();
+            lua.load(r#"
+                local r = workspace.Hero.HumanoidRootPart
+                local wall = Instance.new("Part",workspace)
+                wall.Anchored = true
+                wall.Size = Vector3.new(1,12,10)
+                wall.Position = Vector3.new(5,5,0)
+                local box = Instance.new("Part",workspace)
+                box.CanCollide = false
+                box.Position = Vector3.new(-10,3,0)
+                local pull = Instance.new("LineForce",workspace)
+                pull.Attachment0 = Instance.new("Attachment",box)
+                pull.Attachment1 = Instance.new("Attachment",r)
+                pull.Magnitude = 100
+                pull.ApplyAtCenterOfMass = centered
+                pull.ReactionForceEnabled = false
+                workspace.Hero.Humanoid:Move(Vector3.xAxis)
+                workspace:StepPhysics(.25)
+                assert(box.AssemblyLinearVelocity.X > 0, "pull was lost")
+                assert(math.abs(r.Position.X-3.75)<.01, tostring(r.Position))
+            "#).exec().unwrap();
+        }
     }
 
     #[test]

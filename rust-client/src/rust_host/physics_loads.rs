@@ -127,7 +127,7 @@ pub(super) fn solve<T>(
             torques[n] = scale3(b.momentum(sub3(b.ang_vel, w)), 1. / h);
         }
     }
-    let reaction = !matches!(&joint.kind, ConstraintKind::Line(line) if !line.reaction);
+    let reaction = joint.reacts();
     if reaction {
         // A fixed endpoint receives no velocity update. Balance the dynamic
         // body's wrench about the fixed attachment, including its lever arm.
