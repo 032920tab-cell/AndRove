@@ -1159,6 +1159,28 @@ fn remote_hulls_do_not_hide_a_crossed_edge_or_allow_a_blocked_exit() {
 }
 
 #[test]
+fn compound_correction_does_not_sweep_a_free_member_through_a_wall() {
+    let block = |x: f64, y: f64, z: f64, r: f64| (0..8).map(|i| [
+        x + if i & 1 == 0 { -r } else { r },
+        y + if i & 2 == 0 { -r } else { r },
+        z + if i & 4 == 0 { -r } else { r },
+    ]).collect::<Vec<_>>();
+    let moving = FixedGeometry::from_hulls(vec![
+        block(1.,0.5,0.,1.), block(1.,0.5,10.,0.2),
+    ]);
+    for (wall_y,axis,expected) in [(0.5,1,4.5),(1.5,0,4.)] {
+        let target = FixedGeometry::from_hulls(vec![
+            block(0.,0.,0.,4.), block(3.,wall_y,10.,0.1),
+        ]);
+        for (a,b,sign) in [(&moving,&target,1.),(&target,&moving,-1.)] {
+            let (_,n,depth) = a.hull_exit(b).expect("missing unblocked exit");
+            assert!((n[axis]-sign).abs()<1e-6, "wall_y={wall_y}: {n:?}");
+            assert!((depth-expected).abs()<1e-6, "{depth}");
+        }
+    }
+}
+
+#[test]
 fn deep_compound_exit_rechecks_blockers_beyond_initial_margin() {
     let cube = |x: f64, y: f64, z: f64, r: f64| (0..8).map(|i| [
         x + if i & 1 == 0 { -r } else { r },
@@ -1749,9 +1771,25 @@ impl FixedGeometry {
                     let bounds = vertex_bounds(src);
                     let shift = scale3(n,depth);
                     let moved = Bounds { low:add3(bounds.low,shift), high:add3(bounds.high,shift) };
+                    let path = bounds.swept_to([0.;3],n,depth,depth,0.,0.);
                     for dst in fixed {
                         charge(work,src.len()+dst.len()).ok()?;
-                        if !moved.overlaps(vertex_bounds(dst),1e-6) { continue; }
+                        let obstacle = vertex_bounds(dst);
+                        if !path.overlaps(obstacle,1e-6) { continue; }
+                        // A different member can cross a thin obstacle and
+                        // finish clear. Only a pair already intersecting at
+                        // the start is allowed to pass out of that overlap.
+                        if depth > 1e-6 && (moving.len() > 1 || fixed.len() > 1) {
+                            let motion = Motion { center:[0.;3], direction:n, length:depth,
+                                gradient:0., margin:0. };
+                            let hit = sweep_pair(Piece::Hull(src), Piece::Hull(dst),
+                                motion, depth, work).ok()?;
+                            if hit.is_some_and(|h| h.distance > 0. && h.distance < depth - 1e-6) {
+                                blocked = true;
+                                break 'pairs;
+                            }
+                        }
+                        if !moved.overlaps(obstacle,1e-6) { continue; }
                         let witness = |offset: f64, work: &mut usize| {
                             let delta = scale3(n,depth+offset);
                             cast_distance(|axis| {
