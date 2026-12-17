@@ -1722,6 +1722,15 @@ impl World {
         delta: &Json,
         shared: Option<&SharedProjectedWorldView>,
     ) -> Result<(), String> {
+        self.apply_delta_tracking_goals(delta, shared, None)
+    }
+
+    fn apply_delta_tracking_goals<'a>(
+        &mut self,
+        delta: &'a Json,
+        shared: Option<&SharedProjectedWorldView>,
+        position_goals: Option<&mut Vec<(&'a str, &'a Json)>>,
+    ) -> Result<(), String> {
         // Keep one before-image per modified node. Cloning the complete graph
         // for every receipt doubled its storage even for a one-property update.
         // Callbacks run only after this transaction has successfully committed.
@@ -1796,7 +1805,7 @@ impl World {
             }
         }
         if let Err(error) =
-            self.apply_delta_in_place(delta, shared, &mut before_nodes, &mut before_services)
+            self.apply_delta_in_place(delta, shared, &mut before_nodes, &mut before_services, position_goals)
         {
             for (id, saved) in before_nodes {
                 self.nodes.restore_entry(&id, saved);
@@ -1936,12 +1945,13 @@ impl World {
         own.is_some_and(|own| own >= 4 && peer(id) == Some(own))
     }
 
-    fn apply_delta_in_place(
+    fn apply_delta_in_place<'a>(
         &mut self,
-        delta: &Json,
+        delta: &'a Json,
         shared: Option<&SharedProjectedWorldView>,
         before_nodes: &mut HashMap<String, world_nodes::SavedEntry>,
         before_services: &mut Option<HashMap<String, String>>,
+        mut position_goals: Option<&mut Vec<(&'a str, &'a Json)>>,
     ) -> Result<(), String> {
         let root = delta.as_object().ok_or("world delta must be an object")?;
         let display = super::camera::display_update(root)?;
@@ -2373,9 +2383,28 @@ impl World {
                     )?;
                     super::movement::remember_received_motor(node, fields, action_sequence);
                     if node.class_name == "RocketPropulsion" && self.rocket_arrivals.contains(&id)
-                        && fields.keys().any(|key| rocket_rearm_key(key))
+                        && fields.iter().any(|(key,value)| rocket_rearm_key(key)
+                            && !node_property(node,key).map_or_else(
+                                || match key.as_str() {
+                                    "Target" => value.is_null(),
+                                    "TargetOffset" => attribute_value_eq(value,&json!({"$vector3":[0,0,0]})),
+                                    _ => value.as_bool() == Some(false),
+                                },
+                                |old| attribute_value_eq(&old,value)))
                     {
                         rearm_rockets.push(a["id"].as_str().unwrap());
+                    } else if node.class_name == "BodyPosition" {
+                        if let Some(goals) = position_goals.as_deref_mut() {
+                            // The explicit key overrides the field map above.
+                            let goal = if single_key == Some("Position") {
+                                single_val
+                            } else {
+                                set_fields.and_then(|map| map.get("Position"))
+                            };
+                            if let Some(value) = goal {
+                                goals.push((a["id"].as_str().unwrap(),value));
+                            }
+                        }
                     }
                     if let Some(ref projected) = projected {
                         node.projected = Some(projected.clone());
@@ -2995,10 +3024,13 @@ pub fn apply_delta_with_lua(
     let mut custom = super::custom_events::Replay::prepare(lua, ctx, actions, starting_sequence);
     let mut destroyed_nodes = Vec::new();
     let collision = super::avatar_collision::prepare(lua,ctx,actions,starting_sequence);
+    let mut position_goals = Vec::new();
     ctx.borrow_mut()
-        .apply_delta(delta, shared)
+        .apply_delta_tracking_goals(delta, shared, Some(&mut position_goals))
         .map_err(mlua::Error::RuntimeError)?;
-    super::frame_phases::local_physics::received_position_goals(lua,ctx,actions,starting_sequence);
+    if !position_goals.is_empty() {
+        super::frame_phases::local_physics::received_position_goals(lua,ctx,&position_goals);
+    }
     if let Some(receipt) = collision {
         receipt.commit(lua,ctx,&mut property_events)?;
     }

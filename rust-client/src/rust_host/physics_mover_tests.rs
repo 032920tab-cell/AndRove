@@ -5977,6 +5977,12 @@ fn replicated_body_position_rearms_between_physics_steps() {
     check(2);
     apply(6,vec![away,same(6)]);
     check(2);
+    apply(7,vec![json!({"kind":"set","sequence":7,"id":"servo",
+        "fields":{"Position":{"$vector3":[8,50,0]}},"property":"Position","value":{"$vector3":[0,50,0]}})]);
+    check(2);
+    apply(9,vec![json!({"kind":"set","sequence":8,"id":"servo",
+        "fields":{"Position":{"$vector3":[0,50,0]}},"property":"Position","value":{"$vector3":[8,50,0]}}),same(9)]);
+    check(3);
 }
 
 #[test]
@@ -7453,6 +7459,13 @@ fn replicated_rocket_retargets_rearm_arrival_once() {
     check(3);
     apply(8,json!({"kind":"set_property","sequence":8,"id":"motor","key":"Active","value":true}));
     check(4);
+    apply(9,json!({"kind":"set","sequence":9,"id":"motor","fields":{
+        "Active":true,"TargetOffset":{"$vector3":[0.0,50.0,0.0]}}}));
+    check(4);
+    apply(10,json!({"kind":"set","sequence":10,"id":"motor","property":"Target","value":null}));
+    check(4);
+    lua.load("launcher.Motor:Fire()").exec().unwrap();
+    check(5);
 }
 
 #[test]
