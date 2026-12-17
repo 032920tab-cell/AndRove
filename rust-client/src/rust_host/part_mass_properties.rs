@@ -363,7 +363,7 @@ pub(super) fn anchored(ctx: &WorldRef, id: &str) -> mlua::Result<bool> {
         .as_bool()
         .ok_or_else(|| err("assembly Anchored state is unavailable"))
 }
-fn is_triangle_mesh(class: &str) -> bool {
+pub(super) fn is_triangle_mesh(class: &str) -> bool {
     world::class_chain(class).iter().any(|c| c == "TriangleMeshPart")
 }
 /// A MeshPart's or union's mass geometry. Roblox (checked with real meshes, 6 Dec

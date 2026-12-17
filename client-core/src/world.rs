@@ -2185,6 +2185,7 @@ fn is_revision_tracked_property(key: &str) -> bool {
             | "Mass"
             | "InitialSize"
             | "UnscaledVolume"
+            | "UnscaledCofm"
             | "Size"
             | "size"
             | "Shape"

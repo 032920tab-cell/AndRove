@@ -5313,16 +5313,25 @@ fn get_mass(_lua: &Lua, ctx: &WorldRef, id: &str, _args: MultiValue) -> mlua::Re
     // Roblox (checked) reports masses as float32.
     Ok(MultiValue::from_vec(vec![Value::Number(part_mass_properties::read(ctx, id)? as f32 as f64)]))
 }
+// Centroid-only changes affect point velocity, but must not expire Mass.
+fn mesh_center_inputs_current(ctx: &WorldRef, id: &str, revision: u64) -> bool {
+    !ctx.borrow().nodes.class_name(id).is_some_and(part_mass_properties::is_triangle_mesh)
+        || ["InitialSize", "UnscaledVolume", "UnscaledCofm"].iter()
+            .all(|key| world::get_property_revision(ctx, id, key).unwrap_or(0) <= revision)
+}
+
 fn mass_center_report_current(ctx: &WorldRef, id: &str) -> bool {
     let received = {
         let w = ctx.borrow();
         w.nodes.server_owned(id) == Some(true)
             && !world::local_fields(&w, id).is_some_and(|fields|
-                fields.contains_key("Size") || fields.contains_key("Shape"))
+                ["Size", "Shape", "InitialSize", "UnscaledVolume", "UnscaledCofm"]
+                    .iter().any(|key| fields.contains_key(*key)))
     };
     let revision = world::get_property_revision(ctx, id, "CenterOfMass").unwrap_or(0);
     received && ["Size", "Shape"].iter()
         .all(|key| world::get_property_revision(ctx, id, key).unwrap_or(0) <= revision)
+        && mesh_center_inputs_current(ctx, id, revision)
 }
 
 fn mass_assembly_members(ctx: &WorldRef, id: &str) -> mlua::Result<Vec<String>> {
@@ -5487,6 +5496,8 @@ fn mass_assembly_authored(ctx: &WorldRef, id: &str, members: &[String], center: 
                 [
                     "Size",
                     "Shape",
+                    "InitialSize",
+                    "UnscaledVolume",
                     "Material",
                     "MaterialVariant",
                     "CustomPhysicalProperties",
@@ -5497,7 +5508,7 @@ fn mass_assembly_authored(ctx: &WorldRef, id: &str, members: &[String], center: 
                 ]
                 .iter()
                 .any(|key| fields.contains_key(*key))
-                || (center && fields.contains_key("CFrame"))
+                || (center && (fields.contains_key("CFrame") || fields.contains_key("UnscaledCofm")))
             })
     }) {
         return true;
@@ -5574,8 +5585,9 @@ fn mass_assembly_report_current(ctx: &WorldRef, id: &str, members: &[String], ke
             .any(|field| world::get_property_revision(ctx, part, field).unwrap_or(0) > revision) {
             return Ok(false);
         }
-        if key == "AssemblyCenterOfMass" && ["CenterOfMass", "CFrame", "Position", "Orientation", "Rotation", "ReplicationPV"].iter()
-            .any(|field| world::get_property_revision(ctx, part, field).unwrap_or(0) > revision) {
+        if key == "AssemblyCenterOfMass" && (!mesh_center_inputs_current(ctx, part, revision)
+            || ["CenterOfMass", "CFrame", "Position", "Orientation", "Rotation", "ReplicationPV"].iter()
+                .any(|field| world::get_property_revision(ctx, part, field).unwrap_or(0) > revision)) {
             return Ok(false);
         }
     }

@@ -203,6 +203,51 @@ fn received_primitives_derive_mass_and_follow_received_size_and_density() {
     }
 }
 #[test]
+fn applying_mesh_expires_received_mass_and_pivot() {
+    for shared in [false, true] {
+        let mut p = part("p", 4.);
+        p["class_name"] = json!("MeshPart");
+        p["properties"]["AssemblyMass"] = json!(8.);
+        p["properties"]["CenterOfMass"] = json!({"$vector3":[0,0,0]});
+        p["properties"]["AssemblyCenterOfMass"] = json!({"$vector3":[4,0,0]});
+        let mut q = part("q", 0.);
+        q["class_name"] = json!("MeshPart");
+        q["properties"]["InitialSize"] = json!({"$vector3":[2,2,2]});
+        q["properties"]["UnscaledVolume"] = json!(4.);
+        q["properties"]["UnscaledCofm"] = json!({"$vector3":[0.5,0,0]});
+        let mut h = Harness::new(shared, vec![p, q]);
+        assert_eq!(h.run("local p=workspace.p;p:ApplyMesh(workspace.q);return p.Mass,p.AssemblyMass,p.CenterOfMass.X,p.AssemblyCenterOfMass.X"),
+            json!([4.,4.,0.5,4.5]));
+    }
+}
+
+#[test]
+fn late_mesh_centroid_updates_local_and_welded_point_velocity() {
+    for shared in [false, true] {
+        let mut p = part("p", 0.);
+        p["properties"]["RootPriority"] = json!(10);
+        p["properties"]["AssemblyAngularVelocity"] = json!({"$vector3":[0,0,2]});
+        p["properties"]["AssemblyLinearVelocity"] = json!({"$vector3":[0,0,0]});
+        p["properties"]["AssemblyCenterOfMass"] = json!({"$vector3":[2,0,0]});
+        let mut mesh = part("q", 4.);
+        mesh["class_name"] = json!("MeshPart");
+        mesh["properties"]["InitialSize"] = json!({"$vector3":[2,2,2]});
+        mesh["properties"]["UnscaledVolume"] = json!(8.);
+        mesh["properties"]["CenterOfMass"] = json!({"$vector3":[0,0,0]});
+        let mut h = Harness::new(shared, vec![
+            p, mesh,
+            json!({"id":"j","class_name":"WeldConstraint","name":"j","parent":"ws","properties":{"Enabled":true,"Part0":{"$ref":"p"},"Part1":{"$ref":"q"}}}),
+        ]);
+        let sample = "local p=workspace.p;return workspace.q.CenterOfMass.X,p.AssemblyCenterOfMass.X,p:GetVelocityAtPosition(Vector3.zero).Y";
+        assert_eq!(h.run(sample), json!([0.,2.,-4.]));
+        h.update("q", json!({"UnscaledCofm":{"$vector3":[0.5,0,0]}}));
+        assert_eq!(h.run(sample), json!([0.5,2.25,-4.5]));
+        h.update("q", json!({"CenterOfMass":{"$vector3":[0.25,0,0]}}));
+        assert_eq!(h.run(sample), json!([0.25,2.125,-4.25]));
+    }
+}
+
+#[test]
 fn mesh_centroid_offsets_shift_welded_inertia_and_impulses() {
     for shared in [false, true] {
         let mut mesh = part("q", 4.);
