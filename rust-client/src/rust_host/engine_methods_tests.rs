@@ -1280,6 +1280,45 @@ fn explicit_asset_pins_round_trip_without_relabeling_older_versions() -> Result<
 }
 
 #[test]
+fn animated_image_player_uses_live_clip_durations_and_frame_boundaries() -> Result<()> {
+    let (lua, w) = setup()?;
+    w.borrow_mut().snapshot["client_api"] = serde_json::json!({"animatedImages":{"42":{
+        "Frames":["A","B"],"Clips":{"Walk":[{"FrameName":"A","Duration":0.25},{"FrameName":"B","Duration":0.5}]}
+    }}});
+    lua.load(r#"
+        image=Content.fromAssetId(42)
+        p=Instance.new("AnimationPlayer", workspace)
+        p.AnimationContent=image
+        p:SetParameter("Clip","Walk")
+        p:Play()
+    "#).exec()?;
+    let id=super::world::instance_id(&lua.globals().get::<mlua::Value>("p")?).unwrap();
+    let frame=|| super::world::stored_property(&w,&id,"CurrentFrame").and_then(|v| v.as_u64());
+    crate::rust_host::playback::step(&lua,&w,0.25)?;
+    assert_eq!(frame(),Some(2));
+    assert!(w.borrow().effects.get("animation_requests").is_none());
+    crate::rust_host::playback::step(&lua,&w,0.5)?;
+    assert_eq!(frame(),Some(1));
+    lua.load(r#"
+        assert(p.TimePosition==0)
+        local provider=game:GetService("AnimationClipProvider")
+        provider:AddAnimatedImageClipAsync(image,"Walk",{{FrameName="B",Duration=.125}})
+        p.Loop=false
+    "#).exec()?;
+    crate::rust_host::playback::step(&lua,&w,0.25)?;
+    lua.load("assert(p.TimePosition==.125 and not p.IsPlaying); p:Play()").exec()?;
+    crate::rust_host::playback::step(&lua,&w,0.0625)?;
+    lua.load("assert(p.TimePosition==.0625 and p.IsPlaying); p.AnimationContent=Content.fromAssetId(43)").exec()?;
+    w.borrow_mut().snapshot["client_api"]["animatedImages"]["43"] = serde_json::json!({
+        "Frames":["A"],"Clips":{"Walk":[{"FrameName":"missing","Duration":1}]}
+    });
+    crate::rust_host::playback::step(&lua,&w,0.25)?;
+    assert_eq!(frame(),Some(0));
+    assert!(w.borrow().effects.get("animation_requests").is_none());
+    lua.load("assert(not p.IsPlaying)").exec()
+}
+
+#[test]
 fn animated_image_clips_are_session_local_timed_and_observable() -> Result<()> {
     let (lua, w) = setup()?;
     w.borrow_mut().snapshot["client_api"] = serde_json::json!({"animatedImages":{"42":{

@@ -171,6 +171,23 @@ pub(super) fn catalog_search(lua: &Lua, ctx: &WorldRef, params: Value) -> Result
         .call((params, rows))
 }
 
+pub(super) fn animated_image_clips(lua: &Lua, ctx: &WorldRef, uri: &str) -> Result<Option<Table>> {
+    let Some(digits) = uri.strip_prefix("rbxassetid://")
+        .or_else(|| uri.strip_prefix("https://www.roblox.com/asset/?id="))
+        .filter(|s| s.bytes().all(|c| c.is_ascii_digit())) else { return Ok(None) };
+    let Some(asset) = digits.parse::<u64>().ok().filter(|id| (1..1<<53).contains(id)) else {
+        return Ok(None);
+    };
+    let id = asset.to_string();
+    let Some(data) = super::client_data::keyed_record(lua, ctx, "animatedImages", &id) else {
+        return Ok(None);
+    };
+    if !data.is_object() { return Ok(None); }
+    let provider = world::ensure_client_service(lua, ctx, "AnimationClipProvider")?;
+    let module = library(lua, ctx, "Rove.AnimatedImages", include_str!("animated_images.luau"))?;
+    module.get::<Function>("playerClips")?.call((provider, id, values::from_json(lua, &data)?)).map(Some)
+}
+
 pub(super) fn image_content(lua: &Lua, ctx: &WorldRef, uri: &str) -> Result<Value> {
     library(lua, ctx, "Rove.AssetOperations", include_str!("asset_operations.luau"))?
         .raw_get::<Function>("imageContent")?

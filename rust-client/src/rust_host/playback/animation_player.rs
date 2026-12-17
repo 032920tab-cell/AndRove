@@ -12,9 +12,23 @@ pub(super) struct Player {
     playing: bool,
     ended: bool,
     failed: bool,
+    images: Option<mlua::Table>,
 }
 
 impl Player {
+    fn image_frames(&self, params: Option<&mlua::Table>) -> mlua::Result<Option<mlua::Table>> {
+        let (Some(clips), Some(params)) = (&self.images, params) else {
+            return Ok(None);
+        };
+        let Value::String(name) = params.raw_get::<Value>("Clip")? else {
+            return Ok(None);
+        };
+        let Some(clip) = clips.raw_get::<Option<mlua::Table>>(name)? else {
+            return Ok(None);
+        };
+        clip.raw_get("ends")
+    }
+
     fn sources(&self) -> impl Iterator<Item = &String> {
         std::iter::once(&self.timeline).chain(
             self.graph
@@ -37,7 +51,10 @@ pub(super) fn failed_inputs(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
     } = &mut *store;
     let mut stopped = Vec::new();
     for (id, player) in players {
-        if player.failed || !player.sources().any(|s| animation_errors.contains_key(s)) {
+        if player.images.is_some()
+            || player.failed
+            || !player.sources().any(|s| animation_errors.contains_key(s))
+        {
             continue;
         }
         player.failed = true;
@@ -94,6 +111,17 @@ fn sync(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<()> {
     } else {
         String::new()
     };
+    // A bad host record must not abort the frame pump or turn an image
+    // into a request to the skeletal clip loader.
+    let (images, invalid_image) =
+        match crate::rust_host::engine_methods::animated_image_clips(lua, ctx, &reference) {
+            Ok(images) => (images, false),
+            Err(mlua::Error::RuntimeError(message)) => {
+                crate::rust_host::source_helpers::engine_warning(lua, ctx, &message)?;
+                (None, true)
+            }
+            Err(error) => return Err(error),
+        };
     let mut store = ensure_store(lua);
     let graph = store.local_graphs.get(&reference).and_then(|g| g.source());
     let priority = store
@@ -107,17 +135,24 @@ fn sync(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<()> {
         timeline,
         graph,
         priority,
+        images,
         ..Player::default()
     };
-    let failed = player
-        .sources()
-        .any(|s| store.animation_errors.contains_key(s));
-    player.failed = failed;
-    player.pending = !failed;
-    player.playing = !failed && !player.timeline.is_empty() && flag(ctx, id, "AutoPlay", true);
-    player.posing = player.playing;
+    let failed = player.images.is_none()
+        && player
+            .sources()
+            .any(|s| store.animation_errors.contains_key(s));
+    player.failed = invalid_image || failed;
+    player.pending = !player.failed && player.images.is_none();
+    player.playing =
+        !player.failed && !player.timeline.is_empty() && flag(ctx, id, "AutoPlay", true);
+    player.posing = player.playing && player.images.is_none();
     let replaced = store.players.insert(id.to_owned(), player).is_some();
     drop(store);
+    if replaced && number(ctx, id, "CurrentFrame", 0.) != 0. {
+        world::set_engine_property(ctx, id, "CurrentFrame", json!(0), None)?;
+        world::emit_property_changed(lua, ctx, id, "CurrentFrame")?;
+    }
     if replaced && number(ctx, id, "TimePosition", 0.) != 0. {
         world::set_engine_property(ctx, id, "TimePosition", json!(0.), None)?;
         world::emit_property_changed(lua, ctx, id, "TimePosition")?;
@@ -157,11 +192,17 @@ pub(super) fn install(ctx: &WorldRef) {
             };
             let stopped = method == "Stop" && !p.ended && (p.playing || position != 0.);
             if method == "Play" && p.ended {
-                if let Some(length) = store
-                    .animation_clips
-                    .get(&p.timeline)
-                    .and_then(|clip| clip.get("length").and_then(Json::as_f64))
-                {
+                let frames = p.image_frames(store.player_parameters.get(id))?;
+                let duration = frames
+                    .as_ref()
+                    .map(|t| t.raw_get::<f64>(t.raw_len()))
+                    .transpose()?;
+                if let Some(length) = duration.or_else(|| {
+                    store
+                        .animation_clips
+                        .get(&p.timeline)
+                        .and_then(|clip| clip.get("length").and_then(Json::as_f64))
+                }) {
                     let speed = number(ctx, id, "Speed", 1.);
                     if speed > 0. && position >= length {
                         position = 0.;
@@ -177,7 +218,7 @@ pub(super) fn install(ctx: &WorldRef) {
             }
             p.playing = method == "Play" && !p.failed;
             if method != "Pause" {
-                p.posing = p.playing;
+                p.posing = p.playing && p.images.is_none();
             }
             let active = p.playing && flag(ctx, id, "Enabled", true);
             drop(store);
@@ -239,35 +280,40 @@ pub(super) fn step(lua: &Lua, ctx: &WorldRef, elapsed: f64) -> mlua::Result<()> 
         let p = &store.players[&id];
         let mut position = number(ctx, &id, "TimePosition", 0.);
         let mut ended = false;
+        let frames = p.image_frames(store.player_parameters.get(&id))?;
         if active && !p.timeline.is_empty() {
-            if let Some(clip) = store.animation_clips.get(&p.timeline) {
-                clip.touch(store.clock);
-                if let Some(length) = clip
-                    .get("length")
-                    .and_then(Json::as_f64)
-                    .filter(|n| *n > 0.)
-                {
-                    let rate = p
-                        .graph
-                        .as_ref()
-                        .map_or(1., |g| g.rate(store.player_parameters.get(&id)));
-                    let delta = elapsed * number(ctx, &id, "Speed", 1.) * rate;
-                    let next = position + delta;
-                    if next.is_finite() && delta != 0. {
-                        if flag(ctx, &id, "Loop", true) {
-                            position = next.rem_euclid(length);
+            let length = if let Some(ends) = &frames {
+                Some(ends.raw_get::<f64>(ends.raw_len())?)
+            } else if p.images.is_some() {
+                None
+            } else {
+                store.animation_clips.get(&p.timeline).and_then(|clip| {
+                    clip.touch(store.clock);
+                    clip.get("length").and_then(Json::as_f64)
+                })
+            };
+            if let Some(length) = length.filter(|n| *n > 0.) {
+                let rate = p
+                    .graph
+                    .as_ref()
+                    .map_or(1., |g| g.rate(store.player_parameters.get(&id)));
+                let delta = elapsed * number(ctx, &id, "Speed", 1.) * rate;
+                let next = position + delta;
+                if next.is_finite() && delta != 0. {
+                    if flag(ctx, &id, "Loop", true) {
+                        position = next.rem_euclid(length);
+                    } else {
+                        ended = if delta > 0. {
+                            next >= length
                         } else {
-                            ended = if delta > 0. {
-                                next >= length
-                            } else {
-                                next <= 0.
-                            };
-                            position = next.clamp(0., length);
-                        }
+                            next <= 0.
+                        };
+                        position = next.clamp(0., length);
                     }
                 }
             }
         }
+        let image = p.images.is_some();
         if ended {
             let p = store.players.get_mut(&id).unwrap();
             p.playing = false;
@@ -275,6 +321,25 @@ pub(super) fn step(lua: &Lua, ctx: &WorldRef, elapsed: f64) -> mlua::Result<()> 
             p.posing = false;
         }
         drop(store);
+        if image {
+            let mut index = 0;
+            if let Some(ends) = frames {
+                index = 1;
+                let mut hi = ends.raw_len();
+                while index < hi {
+                    let mid = (index + hi) / 2;
+                    if position < ends.raw_get::<f64>(mid)? {
+                        hi = mid;
+                    } else {
+                        index = mid + 1;
+                    }
+                }
+            }
+            if number(ctx, &id, "CurrentFrame", 0.) != index as f64 {
+                world::set_engine_property(ctx, &id, "CurrentFrame", json!(index), None)?;
+                world::emit_property_changed(lua, ctx, &id, "CurrentFrame")?;
+            }
+        }
         for source in requested {
             content_status::publish(lua, ctx, &source, content_status::Status::Loading)?;
         }

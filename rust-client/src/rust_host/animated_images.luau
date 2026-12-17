@@ -47,11 +47,10 @@ local function put(image,name,clip)
     image.count=count
     image.clips[name]=clip
 end
-local function load(provider,id)
-    if task and coroutine.isyieldable() then task.wait() end
+local function resolve(provider,id,data)
     local cache=state(provider)
     if cache[id] then return cache[id] end
-    local data=read("animatedImages",id)
+    data=data or read("animatedImages",id)
     assert(type(data)=="table" and type(data.Frames)=="table","Animated image unavailable")
     assert((cache.count or 0)<128 and #data.Frames<=4096,"Animated image budget exceeded")
     local image={frames={},clips={},count=0}
@@ -61,6 +60,14 @@ local function load(provider,id)
     cache.count=(cache.count or 0)+1
     fire(provider,"animated_image:"..id,names(image))
     return image
+end
+local function load(provider,id)
+    if task and coroutine.isyieldable() then task.wait() end
+    return resolve(provider,id)
+end
+-- Internal only: keep one live clip map so overrides reach active players.
+function M.playerClips(provider,id,data)
+    return resolve(provider,id,data).clips
 end
 function M.GetAnimatedImageClipsChangedSignal(provider,content)
     return signal(provider,"animated_image:"..asset(content))
