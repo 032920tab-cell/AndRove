@@ -271,6 +271,7 @@ fn start_blend_expression(lua: &Lua, player: bool, expression: &str) {
         end
         local types=Enum.AnimationNodeType
         local blend=node(types.Blend1DNode)
+        if unsynced then blend:SetAttribute("PhaseSync",Enum.AnimationNodePhaseSync.Unsynced) end
         wire(node(types.GraphOutput),"Pose",blend)
         local expr=Instance.new("AnimationValueNodeDefinition",g)
         expr.NodeType=Enum.AnimationValueNodeType.Expression
@@ -351,6 +352,79 @@ fn conditional_blend_tracks_live_parameters_and_resets() {
         lua.load("assert(joint.Transform.X==0); movement:SetParameter('Grounded',nil); movement:SetParameter('Mode',nil)").exec().unwrap();
         step(&lua,&ctx,0.);
         lua.load("assert(joint.Transform.X==1)").exec().unwrap();
+    }
+}
+
+#[test]
+fn unsynced_blend_keeps_independent_clocks_across_loops_and_seeks() {
+    for player in [false,true] {
+        let (lua,ctx)=setup();
+        lua.globals().set("unsynced",true).unwrap();
+        start_blend_for(&lua,player);
+        step(&lua,&ctx,0.);
+        for (name,x,length) in [("Idle",0.,2.),("Walk",4.,2.),("Run",12.,4.)] {
+            let mut data=clip(x);
+            data["length"]=json!(length);
+            data["keyframes"][1]["time"]=json!(length);
+            complete(&lua,name,data);
+        }
+        lua.load("movement:SetParameter('Travel',.75); if usePlayer then movement.Loop=true else movement.Looped=true end").exec().unwrap();
+        step(&lua,&ctx,1.);
+        lua.load("assert(math.abs(joint.Transform.X-2.5)<.001,tostring(joint.Transform.X))").exec().unwrap();
+        step(&lua,&ctx,1.5);
+        lua.load("assert(math.abs(joint.Transform.X-4.25)<.001,tostring(joint.Transform.X)); movement.TimePosition=1").exec().unwrap();
+        step(&lua,&ctx,0.);
+        lua.load("assert(math.abs(joint.Transform.X-2.5)<.001,tostring(joint.Transform.X))").exec().unwrap();
+    }
+}
+
+#[test]
+fn unsynced_blend_velocity_does_not_spike_at_child_loop() {
+    let (lua,ctx)=setup();
+    lua.globals().set("unsynced",true).unwrap();
+    start_blend_for(&lua,false);
+    for (name,length) in [("Idle",2.),("Walk",2.),("Run",1.)] {
+        let mut data=clip(4.);
+        data["length"]=json!(length);
+        data["keyframes"][1]["time"]=json!(length);
+        complete(&lua,name,data);
+    }
+    lua.load("movement:SetParameter('Travel',1)").exec().unwrap();
+    step(&lua,&ctx,0.9999);
+    lua.load(r#"
+        joint.Enabled=false
+        animator:ApplyJointVelocities({joint})
+        assert(math.abs(arm.AssemblyLinearVelocity.X-4)<.01,tostring(arm.AssemblyLinearVelocity))
+    "#).exec().unwrap();
+}
+
+#[test]
+fn unsynced_blend_child_loops_emit_markers_in_both_directions() {
+    let (lua,ctx)=setup();
+    lua.globals().set("unsynced",true).unwrap();
+    start_blend_for(&lua,false);
+    for (name,length) in [("Idle",2.),("Walk",2.),("Run",0.75)] {
+        let mut data=clip(4.);
+        data["length"]=json!(length);
+        data["keyframes"][1]["time"]=json!(length);
+        data["keyframes"].as_array_mut().unwrap().insert(1,json!({
+            "time":0.25,"name":name,"poses":[],"markers":[{"name":"Step","value":name}]
+        }));
+        complete(&lua,name,data);
+    }
+    lua.load(r#"
+        movement.Looped=true
+        movement:SetParameter("Travel",1)
+        marks={}
+        movement:GetMarkerReachedSignal("Step"):Connect(function(v) table.insert(marks,v) end)
+    "#).exec().unwrap();
+    let sched=lua.app_data_ref::<scheduler::SchedulerRef>().unwrap().clone();
+    for speed in [1,-1] {
+        lua.load(format!("movement:AdjustSpeed({speed})")).exec().unwrap();
+        step(&lua,&ctx,2.625);
+        let report=scheduler::step(&lua,&sched,std::time::Instant::now(),std::time::Duration::from_secs(1));
+        assert!(report.errors.is_empty(),"{report:?}");
+        lua.load("assert(table.concat(marks,',')=='Run,Run,Run,Run',table.concat(marks,',')); marks={}").exec().unwrap();
     }
 }
 

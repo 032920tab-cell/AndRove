@@ -687,8 +687,8 @@ fn plan(ctx: &WorldRef, store: &Store) -> mlua::Result<Plan> {
                 clip.touch(store.clock);
             }
             let time = match (blend, length) {
-                (Some(_), Some(length)) if length > 0. =>
-                    position / length * clip["length"].as_f64().unwrap_or(length),
+                (Some(b), Some(length)) if length > 0. =>
+                    b.sample_time(position, length, clip["length"].as_f64().unwrap_or(length)),
                 _ => position,
             };
             let poses = clip.poses();

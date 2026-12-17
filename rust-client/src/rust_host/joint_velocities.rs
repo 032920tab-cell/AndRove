@@ -197,8 +197,18 @@ fn sample(
             let Some(clip) = store.animation_clips.get(source) else {
                 continue;
             };
-            let times = if blend.is_some() && end > 0. {
-                times.map(|time| time / end * clip["length"].as_f64().unwrap_or(end))
+            let times = if let Some(b) = blend.filter(|_| end > 0.) {
+                let duration = clip["length"].as_f64().unwrap_or(end);
+                if b.independent.is_some() && duration > 0. {
+                    // Different inputs can reach a seam at different moments.
+                    // Estimate velocity on one side, never across the pose reset.
+                    let position = b.sample_time(t.position, end, duration);
+                    let a = (position + span.min(0.)).clamp(0., (duration - span.abs()).max(0.));
+                    let z = (a + span.abs()).min(duration);
+                    if span < 0. { [z, a] } else { [a, z] }
+                } else {
+                    times.map(|time| b.sample_time(time, end, duration))
+                }
             } else {
                 times
             };

@@ -11,6 +11,7 @@ pub(super) struct Player {
     pending: bool,
     playing: bool,
     ended: bool,
+    published_position: f64,
     failed: bool,
     images: Option<mlua::Table>,
 }
@@ -302,6 +303,11 @@ pub(super) fn install(ctx: &WorldRef) {
                 }
             }
             let p = store.players.get_mut(id).unwrap();
+            if method == "Stop" || (method == "Play" && p.ended) {
+                if let Some(offset) = p.graph.as_ref().and_then(|g| g.independent_offset()) {
+                    offset.set(0.);
+                }
+            }
             if method != "Pause" {
                 p.ended = false;
             }
@@ -368,6 +374,10 @@ pub(super) fn step(lua: &Lua, ctx: &WorldRef, elapsed: f64) -> mlua::Result<()> 
         }
         let p = &store.players[&id];
         let mut position = number(ctx, &id, "TimePosition", 0.);
+        let offset = p.graph.as_ref().and_then(|g| g.independent_offset());
+        if position != p.published_position {
+            if let Some(offset) = offset { offset.set(0.); }
+        }
         let mut ended = false;
         let frames = p.image_frames(store.player_parameters.get(&id))?;
         if active && !p.timeline.is_empty() {
@@ -391,6 +401,9 @@ pub(super) fn step(lua: &Lua, ctx: &WorldRef, elapsed: f64) -> mlua::Result<()> 
                 if next.is_finite() && delta != 0. {
                     if flag(ctx, &id, "Loop", true) {
                         position = next.rem_euclid(length);
+                        if let Some(offset) = offset {
+                            offset.set(offset.get() + (next - position));
+                        }
                     } else {
                         ended = if delta > 0. {
                             next >= length
@@ -404,6 +417,7 @@ pub(super) fn step(lua: &Lua, ctx: &WorldRef, elapsed: f64) -> mlua::Result<()> 
         }
         let image = p.images.clone();
         let clip = p.image_clip(store.player_parameters.get(&id))?;
+        store.players.get_mut(&id).unwrap().published_position = position;
         if ended {
             let p = store.players.get_mut(&id).unwrap();
             p.playing = false;

@@ -2371,6 +2371,28 @@ fn fire_animation_frames(
     let (id, _) = if right.1 > left.1 { right } else { left };
     let Some(clip) = clips.get(id) else { return Ok(()) };
     let Some(duration) = clip["length"].as_f64().filter(|v| *v > 0.) else { return Ok(()) };
+    if blend.independent.is_some() {
+        let mut start = blend.sample_time(from, length, duration);
+        if !forward && start == 0. { start = duration; }
+        let mut remaining = (to - from).abs();
+        if remaining / duration > 256. {
+            return Err(err("animation input loop budget exceeded"));
+        }
+        let mut include = include_start;
+        loop {
+            let distance = if forward { duration - start } else { start };
+            let limit = if forward { duration } else { 0. };
+            let end = if remaining >= distance { limit }
+                else if forward { start + remaining } else { start - remaining };
+            for frame in crossed_frames(clip.keyframes(), start, end, forward, include) {
+                fire_animation_frame(lua, ctx, t, frame, work)?;
+            }
+            if remaining < distance { return Ok(()); }
+            remaining -= distance;
+            start = if forward { 0. } else { duration };
+            include = true;
+        }
+    }
     let local = |time| if duration == length { time } else { time / length * duration };
     for frame in crossed_frames(clip.keyframes(), local(from), local(to), forward, include_start) {
         fire_animation_frame(lua, ctx, t, frame, work)?;
@@ -2569,6 +2591,9 @@ impl UserData for TrackHandle {
             }
             let before = t.position;
             t.position = t.length.map_or(value, |length| value.min(length));
+            if let Some(offset) = t.graph_source.as_ref().and_then(|g| g.independent_offset()) {
+                offset.set(0.);
+            }
             t.start_pending = false;
             let snapshot = t.clone();
             drop(t);
@@ -2647,6 +2672,9 @@ impl UserData for TrackHandle {
                 t.playing = true;
                 t.active = true;
                 t.position = 0.;
+                if let Some(offset) = t.graph_source.as_ref().and_then(|g| g.independent_offset()) {
+                    offset.set(0.);
+                }
                 t.start_pending = true;
                 t.weight = 0.;
                 t.fade_from = t.weight;
@@ -3886,7 +3914,12 @@ fn advance_tracks(
             }
             playback_event(lua, ctx, &t.id, "DidLoop", vec![])?;
             t.position = if forward { 0. } else { length };
-            t.start_pending = true;
+            if let Some(offset) = t.graph_source.as_ref().and_then(|g| g.independent_offset()) {
+                offset.set(offset.get() + if forward { length } else { -length });
+                t.start_pending = false;
+            } else {
+                t.start_pending = true;
+            }
             if remaining <= 0. {
                 break;
             }

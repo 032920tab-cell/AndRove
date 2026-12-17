@@ -42,12 +42,21 @@ pub(super) struct GraphSource {
 }
 
 pub(super) struct Blend {
+    // Seconds in completed timeline cycles, per playback instance.
+    pub independent: Option<std::cell::Cell<f64>>,
     pub stops: Vec<(f64, String)>,
     position: f64,
     driver: Option<expression::Formula>,
 }
 
 impl Blend {
+    pub fn sample_time(&self, position: f64, length: f64, duration: f64) -> f64 {
+        match &self.independent {
+            Some(offset) if duration > 0. => (position + offset.get()).rem_euclid(duration),
+            _ => position / length * duration,
+        }
+    }
+
     pub fn samples(&self, params: Option<&mlua::Table>) -> [(&str, f64); 2] {
         let x = self.driver.as_ref().and_then(|f| f.evaluate(params)).unwrap_or(self.position);
         let i = self.stops.partition_point(|(p,_)| *p <= x);
@@ -59,6 +68,10 @@ impl Blend {
 }
 
 impl GraphSource {
+    pub fn independent_offset(&self) -> Option<&std::cell::Cell<f64>> {
+        self.blend.as_ref()?.independent.as_ref()
+    }
+
     pub fn rate(&self, params: Option<&mlua::Table>, clips: &HashMap<String,Rc<animation_clip::Clip>>) -> f64 {
         let mut speed = self.rate;
         for factor in &self.factors {
@@ -67,7 +80,7 @@ impl GraphSource {
         // The stored clock is in the first clip's seconds. Advance it by
         // the same fraction of a cycle as the current virtual blend clock.
         // Changing weights therefore changes cadence without seeking.
-        if let Some(blend) = &self.blend {
+        if let Some(blend) = self.blend.as_ref().filter(|b| b.independent.is_none()) {
             let duration = |id: &str| clips.get(id)?.get("length")?.as_f64();
             if let Some(base) = duration(&self.id) {
                 let mut cycle = 0.;
@@ -149,7 +162,11 @@ impl LocalGraph {
                     if stops.windows(2).any(|w| w[0].0 == w[1].0) { return None; }
                     let id = stops.first()?.1.clone();
                     let position = node.attributes.get("Position").map_or(Some(0.),Json::as_f64)?;
-                    let blend = Some(Box::new(Blend { stops, position, driver }));
+                    let independent = node.attributes.get("PhaseSync").filter(|v| {
+                        v.as_str() == Some("Unsynced") || v.as_i64() == Some(1)
+                            || v["$enum"]["value"].as_i64() == Some(1)
+                    }).map(|_| std::cell::Cell::new(0.));
+                    let blend = Some(Box::new(Blend { stops, position, driver, independent }));
                     return Some(GraphSource { id, rate, factors, blend });
                 }
                 _ => return None,
