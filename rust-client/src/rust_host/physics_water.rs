@@ -79,7 +79,8 @@ fn sample_part(
     let mesh = (shape == 1 && oriented.is_none() && geometry::assembly_inertia::is_mesh(ctx, id))
         .then_some((id, pos, *rot, half));
     let mut wet = water::sample_bounds(ctx, terrain, bounds.min, bounds.max, sensor,
-        sphere.then_some((pos, half[0])), cylinder_axis, oriented, mesh);
+        sphere.then_some((pos, half[0])), cylinder_axis, oriented, mesh,
+        spin.as_ref().map(|s| mul_mat_vec(rot, s.omega)));
     if sensor || wet.fraction <= 0. || sphere || wet.shape_clipped { return wet; }
     if wet.fraction >= 1. || flat_surface(&wet, pos, ext[1]) {
         plane_cut(ctx, id, shape, &mut wet, pos, rot, half, ext[1], spin);
@@ -566,7 +567,7 @@ impl<'a> Water<'a> {
                 } else {
                     compose_frame(body.pos, body.rot, *part.rel_pos, *part.rel_rot)
                 };
-                let mut spin = (spinning && part.shape == 1).then(|| MeshSpin {
+                let mut spin = (spinning && matches!(part.shape, 1 | 3 | 4)).then(|| MeshSpin {
                     omega: mul_mat_vec(&transpose_mat(&rot), body.ang_vel), load: None,
                 });
                 let wet = sample_part(ctx, self.terrain, part.id, part.shape, pos, &rot,
@@ -586,11 +587,14 @@ impl<'a> Water<'a> {
                 gradient += self.volumes[index] * wet.gradient;
                 let arm = sub3(wet.center, center);
                 if spinning && volume > 0. {
-                    let intrinsic = spin.as_ref().and_then(|s| s.load).unwrap_or_else(|| {
-                        let local = spin.map_or_else(|| mul_mat_vec(&transpose_mat(&rot), body.ang_vel), |s| s.omega);
-                        wet_spin(part.shape, part.half_size, &rot, pos, &wet, local)
+                    let load = wet.spin_load.unwrap_or_else(|| {
+                        let intrinsic = spin.as_ref().and_then(|s| s.load).unwrap_or_else(|| {
+                            let local = spin.map_or_else(|| mul_mat_vec(&transpose_mat(&rot), body.ang_vel), |s| s.omega);
+                            wet_spin(part.shape, part.half_size, &rot, pos, &wet, local)
+                        });
+                        mul_mat_vec(&rot, intrinsic)
                     });
-                    spin_load = add3(spin_load, scale3(mul_mat_vec(&rot, intrinsic), volume));
+                    spin_load = add3(spin_load, scale3(load, volume));
                 }
                 if spinning && displaced > 0. && volume > 0. {
                     // Parallel-axis update about the wet centroid. Accumulate

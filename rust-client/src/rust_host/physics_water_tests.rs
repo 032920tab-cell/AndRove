@@ -1049,7 +1049,8 @@ fn spinning_mesh_matches_equivalent_wedge_in_water() {
         local wedge=Instance.new("WedgePart",workspace)
         for _,frame in ipairs({cf(0,24,0),cf(0,40,0),
             cf(0,39,0)*CFrame.Angles(.35,-.25,.1),
-            cf(0,24,-16)*CFrame.Angles(.15,.4,-.25)}) do
+            cf(0,24,-16)*CFrame.Angles(.15,.4,-.25),
+            cf(0,40,-16)*CFrame.Angles(.15,.4,-.25)}) do
             for i,p in ipairs({mesh,wedge}) do
                 p.Size=v(4,6,8)
                 p.CustomPhysicalProperties=PhysicalProperties.new(1,0,0)
@@ -1087,11 +1088,13 @@ fn spinning_hull_drag_is_independent_of_weld_subdivision() {
             root.AssemblyAngularVelocity=v(0,4,0)
             return root
         end
-        for _,y in ipairs({24,40}) do
+        -- At y=16 only the outer two studs of each end touch water.
+        t:FillBlock(cf(0,16,0),v(8,8,32),Enum.Material.Air)
+        for _,y in ipairs({24,40,16}) do
             local solid=hull(-10,y,1)
             local halves=hull(0,y,2)
             local blocks=hull(10,y,6)
-            workspace:StepPhysics(1/60)
+            workspace:StepPhysics(y==16 and 1/240 or 1/60)
             local expected=solid.AssemblyAngularVelocity.Y
             near(halves.AssemblyAngularVelocity.Y,expected)
             near(blocks.AssemblyAngularVelocity.Y,expected)

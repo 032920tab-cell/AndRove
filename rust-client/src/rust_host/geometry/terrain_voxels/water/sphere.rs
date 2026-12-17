@@ -148,6 +148,7 @@ impl Cut {
         let scale = 0.75 / PI;
         Immersion {
             clip_plane: None,
+            spin_load: None,
             shape_clipped: false,
             fraction: (self.volume * scale).min(1.),
             gradient: self.slope.max(0.) * scale / r,

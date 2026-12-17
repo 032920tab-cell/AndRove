@@ -171,22 +171,35 @@ pub(super) struct Cut {
     volume: f64,
     moment: V,
     slope: f64,
+    omega: Option<V>,
+    load: V,
 }
 
 impl Cut {
+    pub(super) fn with_spin(omega: Option<V>) -> Self {
+        Self { omega, ..Self::default() }
+    }
+
     // Intersect world-aligned boxes directly. Accumulate relative to the
     // body center just like the general polyhedron integrator.
-    pub(super) fn add_aligned(&mut self, center: V, ext: V, a: V, b: V) {
+    pub(super) fn add_aligned(&mut self, center: V, ext: V, a: V, b: V, sign: f64) {
         let low: V = std::array::from_fn(|i| (a[i] - center[i]).max(-ext[i]));
         let high: V = std::array::from_fn(|i| (b[i] - center[i]).min(ext[i]));
         let [dx, dy, dz] = sub3(high, low);
         if dx <= 0. || dy <= 0. || dz <= 0. {
             return;
         }
-        let area = dx * dz;
+        let area = sign * dx * dz;
         let volume = area * dy;
         self.volume += volume;
         self.moment = add3(self.moment, scale3(add3(low, high), volume * 0.5));
+        if let Some(w) = self.omega {
+            let mid = scale3(add3(low, high), 0.5);
+            let [x,y,z] = [dx,dy,dz].map(|d| d*d / 12.);
+            let intrinsic = [(y+z)*w[0], (x+z)*w[1], (x+y)*w[2]];
+            let shift = cross(mid, cross(w, mid));
+            self.load = add3(self.load, scale3(add3(intrinsic, shift), volume));
+        }
         if low[1] == -ext[1] {
             self.slope += area;
         }
@@ -287,16 +300,18 @@ impl Cut {
         for pair in poly[1..n].windows(2) {
             let a = sub3(pair[0], poly[0]);
             let b = sub3(pair[1], poly[0]);
-            let cross = [
-                a[1] * b[2] - a[2] * b[1],
-                a[2] * b[0] - a[0] * b[2],
-                a[0] * b[1] - a[1] * b[0],
-            ];
-            let area = sign * dot3(cross, normal).abs() * 0.5;
+            let area = sign * dot3(cross(a, b), normal).abs() * 0.5;
             let dv = area * h / 3.;
             self.volume += dv;
             let sum = add3(poly[0], add3(pair[0], pair[1]));
             self.moment = add3(self.moment, scale3(sum, dv * 0.25));
+            if let Some(w) = self.omega {
+                // Signed tetrahedron with fourth vertex at the part origin.
+                let angular = |r| cross(r, cross(w, r));
+                let load = add3(add3(angular(poly[0]), angular(sum)),
+                                add3(angular(pair[0]), angular(pair[1])));
+                self.load = add3(self.load, scale3(load, dv / 20.));
+            }
             if water {
                 self.slope += area * normal[1];
             }
@@ -317,10 +332,16 @@ impl Cut {
         if self.volume <= total * 1e-12 {
             return Immersion::default();
         }
+        let offset = scale3(self.moment, self.volume.recip());
+        let spin_load = self.omega.and_then(|w| {
+            let load = sub3(scale3(self.load, self.volume.recip()), cross(offset, cross(w, offset)));
+            (dot3(w, load) >= 0. && load.iter().all(|v| v.is_finite())).then_some(load)
+        });
         Immersion {
+            spin_load,
             clip_plane: None,
             fraction: (self.volume / total).min(1.),
-            center: add3(center, scale3(self.moment, self.volume.recip())),
+            center: add3(center, offset),
             gradient: self.slope.max(0.) / total,
             touches: true,
             submerged: false,
@@ -433,15 +454,17 @@ pub(super) fn mesh(
     center: V,
     rotation: [f64; 9],
     half: V,
+    omega: Option<V>,
     visit: impl FnOnce(&mut dyn FnMut(V, V, f64)),
 ) -> Option<Immersion> {
     let surface = Surface::new(w, id, rotation, half)?;
-    integrate(center, surface.triangles.iter().map(|tri|surface.triangle(tri)), visit)
+    integrate(center, surface.triangles.iter().map(|tri|surface.triangle(tri)), omega, visit)
 }
 
 pub(super) fn integrate(
     center: V,
     triangles: impl ExactSizeIterator<Item=Option<[V;3]>>,
+    omega: Option<V>,
     visit: impl FnOnce(&mut dyn FnMut(V, V, f64)),
 ) -> Option<Immersion> {
     let mut cells = Vec::new();
@@ -461,11 +484,15 @@ pub(super) fn integrate(
         return Some(Immersion::default());
     }
     let mut total = 0.;
-    let mut cut = Cut::default();
+    let mut cut = Cut::with_spin(omega);
     for tri in triangles {
         let [a, b, c] = tri?;
         let dv = dot3(a, cross(b, c)) / 6.;
-        if dv == 0. {
+        // Faces through the origin have zero signed volume. Rotation
+        // roundoff can leave a tiny triple product even if two vertices
+        // are exactly opposite, making a side normal undefined.
+        let scale = length3(a) * length3(b) * length3(c);
+        if dv.abs() <= 8. * f64::EPSILON * scale {
             continue;
         }
         total += dv;
@@ -496,10 +523,12 @@ pub(super) fn integrate(
             }
         }
     }
-    if total == 0. || !total.is_finite() {
+    if total == 0. || !total.is_finite() || !cut.volume.is_finite()
+        || !cut.moment.iter().all(|v| v.is_finite()) || !cut.slope.is_finite() {
         return None;
     }
     cut.volume *= total.signum();
+    cut.load = scale3(cut.load, total.signum());
     cut.moment = scale3(cut.moment, total.signum());
     cut.slope *= total.signum();
     Some(cut.result(center, total.abs()))
@@ -521,7 +550,8 @@ fn voxel_partition_conserves_tilted_volume_and_moments() {
                 center: [0.27, -0.32, 0.15],
                 half: [1.1, 0.85, 0.62],
             };
-            let mut total = Cut::default();
+            let omega = [0.6, -0.9, 1.3];
+            let mut total = Cut::with_spin(Some(omega));
             for k in 0..8 {
                 let low = std::array::from_fn(|i| if k & (1 << i) == 0 { -3. } else { 0. });
                 let high = low.map(|x| x + 3.);
@@ -534,6 +564,12 @@ fn voxel_partition_conserves_tilted_volume_and_moments() {
             let center = (0..3).fold([0.; 3], |p, j| add3(p, scale3(body.axes[j], offset[j])));
             assert!(length3(sub3(total.moment, scale3(center, total.volume))) < 1e-9);
             assert!(total.slope.abs() < 1e-9);
+            let local = body.axes.map(|axis| dot3(axis, omega));
+            let (_, tensor) = crate::rust_host::geometry::assembly_inertia::unit_primitive(
+                scale3(body.half, 2.), shape.into()).unwrap();
+            let expected = tensor.map(|row| dot3(row, local));
+            let load = total.finish(body).spin_load.unwrap();
+            assert!(length3(sub3(body.axes.map(|axis| dot3(axis, load)), expected)) < 1e-9);
         }
     }
 }

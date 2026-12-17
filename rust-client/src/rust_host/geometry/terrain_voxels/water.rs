@@ -154,6 +154,8 @@ pub(crate) fn only_water(ctx: &WorldRef, id: &str) -> bool {
 
 #[derive(Default, Debug)]
 pub(crate) struct Immersion {
+    /// World-space angular momentum per unit wet volume about the wet center.
+    pub spin_load: Option<[f64; 3]>,
     pub clip_plane: Option<([f64; 3], f64)>,
     pub shape_clipped: bool,
     pub fraction: f64,
@@ -185,7 +187,7 @@ pub(crate) fn sample(
     max: [f64; 3],
     sensor: bool,
 ) -> Immersion {
-    sample_bounds(ctx, id, min, max, sensor, None, None, None, None)
+    sample_bounds(ctx, id, min, max, sensor, None, None, None, None, None)
 }
 
 fn slab(start:[i32;3],end:[i32;3],[base,top]:[u8;2])->([f64;3],[f64;3]) {
@@ -208,7 +210,7 @@ pub(crate) fn received_mesh(grid:&crate::save_game::terrain::Liquid,
     let faces=mesh.water_faces()?;
     let rotate=|v:[f64;3]|std::array::from_fn(|i|(0..3).map(|k|axes[k][i]*v[k]).sum());
     let mut exact=false;
-    let result=box_cut::integrate(center,faces.iter().map(|t|Some(t.map(rotate))),|add| {
+    let result=box_cut::integrate(center,faces.iter().map(|t|Some(t.map(rotate))),None,|add| {
         exact=grid.visit(lo,hi,16384/faces.len().max(1),|start,end,levels| {
             let (a,b)=slab(start,end,levels);
             add(a,b,1.);
@@ -253,7 +255,7 @@ pub(crate) fn received_with_budget(grid:&crate::save_game::terrain::Liquid, shap
     let add=|ball:&mut sphere::Cut,drum:&mut CylinderCut,poly:&mut box_cut::Cut,a,b| {
         match shape {
             0=>ball.add(center,half[0],a,b,1.),
-            1 if aligned=>poly.add_aligned(center,ext,a,b),
+            1 if aligned=>poly.add_aligned(center,ext,a,b,1.),
             2=>if let Some((axis,span))=disk {
                 drum.add(axis,center,span,a,b,1.);
             } else {tilted::add(drum,body,a,b,1.)},
@@ -330,6 +332,7 @@ pub(crate) fn sample_bounds(
     cylinder_axis: Option<usize>,
     oriented: Option<([f64; 3], [f64; 9], [f64; 3], u8)>,
     mesh: Option<(&str, [f64; 3], [f64; 9], [f64; 3])>,
+    omega: Option<[f64; 3]>,
 ) -> Immersion {
     with_grid(ctx, id, |grid| {
         let w = ctx.borrow();
@@ -508,7 +511,7 @@ pub(crate) fn sample_bounds(
             let shaped = cylinder_axis.is_some() || oriented.is_some() || mesh.is_some();
             let clip_cells = || {
                 if let Some((part, center, rotation, half)) = mesh {
-                    if let Some(cut) = box_cut::mesh(&w, part, center, rotation, half, visit) {
+                    if let Some(cut) = box_cut::mesh(&w, part, center, rotation, half, omega, visit) {
                         return Some(cut);
                     }
                 }
@@ -523,9 +526,17 @@ pub(crate) fn sample_bounds(
                         visit(&mut |a,b,sign| tilted::add(&mut cut, body, a, b, sign));
                         return Some(cut.finish(body.center));
                     }
-                    let mut cut = box_cut::Cut::default();
+                    let mut cut = box_cut::Cut::with_spin(omega);
                     visit(&mut |a,b,sign| cut.add(body,a,b,sign));
                     return Some(cut.finish(body));
+                }
+                if omega.is_some() && mesh.is_none() {
+                    let half = scale3(size, 0.5);
+                    let mut cut = box_cut::Cut::with_spin(omega);
+                    visit(&mut |a,b,sign| cut.add_aligned(p,half,a,b,sign));
+                    return Some(cut.finish(box_cut::Bounds {
+                        center: p, half, axes: [[1.,0.,0.],[0.,1.,0.],[0.,0.,1.]], shape: 1,
+                    }));
                 }
                 None
             };
@@ -573,7 +584,7 @@ pub(crate) fn sample_bounds(
                         visit(&mut |a,b,sign| cut.add(center, r, a, b, sign));
                         return cut.finish(center, r);
                     }
-                } else if shaped {
+                } else if shaped || omega.is_some() {
                     // A single planar shore has a cheaper analytic solution.
                     let planar = (0..3).any(|i| {
                         let offset = (wet.center[i] - p[i]).abs();
@@ -633,6 +644,7 @@ impl CylinderCut {
     fn finish(self, p: [f64; 3]) -> Immersion {
         if self.fraction <= 1e-12 { return Immersion::default(); }
         Immersion {
+            spin_load: None,
             clip_plane: None,
             shape_clipped: true,
             fraction: self.fraction.min(1.),
@@ -782,6 +794,7 @@ fn stratified(
     }
     let scale = 1. / (size[1] * (N * N) as f64);
     Immersion {
+        spin_load: None,
         clip_plane: None,
         shape_clipped: false,
         fraction: (depth * scale).min(1.),
