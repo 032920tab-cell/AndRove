@@ -547,6 +547,9 @@ fn waveform(lua: &Lua, ctx: &WorldRef, _: &str) -> mlua::Result<Option<Value>> {
 
 pub(super) fn install(ctx: &WorldRef) {
     recording::install(ctx);
+    for key in ["Rate", "Mix", "Depth"] {
+        world::register_keyed_setter(ctx, key, echo::set_modulation);
+    }
     for key in ["DelayTime", "RampTime", "Feedback", "DryLevel", "WetLevel"] {
         world::register_keyed_setter(ctx, key, echo::setter);
     }

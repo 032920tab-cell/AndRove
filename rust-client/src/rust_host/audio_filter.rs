@@ -8,6 +8,7 @@ pub(super) enum Stage {
     Tremolo(Tremolo),
     Distortion(f64),
     Echo(echo::Echo),
+    Modulation(echo::Modulation),
     Compressor {
         threshold: f64,
         exponent: f64,
@@ -333,7 +334,9 @@ impl History {
         detector: Option<&[f64]>,
     ) -> mlua::Result<()> {
         if self.source != source || self.filters != filters {
-            if self.source != source || !matches!(filters.last(), Some(Stage::Echo(_))) {
+            if self.source != source
+                || !matches!(filters.last(), Some(Stage::Echo(_) | Stage::Modulation(_)))
+            {
                 self.delay = None;
             }
             source.clone_into(&mut self.source);
@@ -344,7 +347,10 @@ impl History {
                     Stage::Section(section) => section.count,
                     Stage::Compressor { .. } => 2,
                     Stage::Limiter { .. } | Stage::Gate { .. } => 1,
-                    Stage::Tremolo(_) | Stage::Distortion(_) | Stage::Echo(_) => 0,
+                    Stage::Tremolo(_)
+                    | Stage::Distortion(_)
+                    | Stage::Echo(_)
+                    | Stage::Modulation(_) => 0,
                 })
                 .sum();
             self.state = vec![[0.; 2]; count];
@@ -353,6 +359,12 @@ impl History {
         for stage in filters.iter().rev() {
             let filter = match stage {
                 Stage::Section(filter) => filter,
+                Stage::Modulation(settings) => {
+                    self.delay
+                        .get_or_insert_with(Default::default)
+                        .modulate(settings, first, samples)?;
+                    continue;
+                }
                 Stage::Echo(settings) => {
                     self.delay
                         .get_or_insert_with(Default::default)

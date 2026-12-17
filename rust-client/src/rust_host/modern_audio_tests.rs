@@ -173,6 +173,50 @@ fn idle_audio_drops_samples_and_the_last_destroyed_player_releases_the_cache() {
 }
 
 #[test]
+fn chorus_and_flanger_record_the_same_modulation_as_analyzer() {
+    for class in ["AudioChorus", "AudioFlanger"] {
+        let (lua, ctx, _) = setup();
+        lua.globals().set("effectClass", class).unwrap();
+        lua.load(r#"
+            e=Instance.new(effectClass,audio)
+            a=Instance.new("AudioAnalyzer",audio)
+            rec=Instance.new("AudioRecorder",audio)
+            local function wire(s,t)
+                local w=Instance.new("Wire",audio)
+                w.SourceInstance=s;w.TargetInstance=t
+                assert(w.Connected)
+            end
+            wire(p,e);wire(e,a);wire(e,rec)
+            e.Depth=-1;e.Mix=2;e.Rate=50
+            assert(math.abs(e.Depth-(effectClass=="AudioFlanger" and .01 or 0))<.00001)
+            assert(e.Mix==1 and e.Rate==20)
+            e.Depth=1;e.Mix=.5;e.Rate=7
+            p:Play()
+            rec:RecordAsync()
+        "#).exec().unwrap();
+        for dt in [0.071, 0.048, 0.081] {
+            super::super::step(&lua, &ctx, dt).unwrap();
+        }
+        let rms = lua.load(r#"
+            rec:Stop()
+            local wet=a.RmsLevel
+            e.Mix=0
+            assert(math.abs(a.RmsLevel-.5/math.sqrt(2))<.002)
+            assert(math.abs(wet-a.RmsLevel)>.01)
+            e.Mix=1;e.Bypass=true
+            assert(math.abs(a.RmsLevel-.5/math.sqrt(2))<.002)
+            return wet
+        "#).eval::<f64>().unwrap();
+        let mut recorded = None;
+        recording::visit_samples(&lua, |pcm| {
+            let tail = &pcm.samples[pcm.samples.len()-1024..];
+            recorded = Some((tail.iter().map(|s| (*s as f64 / 32768.).powi(2)).sum::<f64>() / 1024.).sqrt());
+        });
+        assert!((recorded.unwrap()-rms).abs()<0.0001, "{class}: {recorded:?} vs {rms}");
+    }
+}
+
+#[test]
 fn echo_repeats_after_stop_and_releases_recording_history() {
     let (lua, ctx, _) = setup();
     lua.load(r#"
