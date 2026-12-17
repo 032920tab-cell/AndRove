@@ -138,7 +138,17 @@ impl ChildSpeed {
     }
 }
 
+#[path = "animation_plane.rs"]
+mod plane;
+
+struct SecondAxis {
+    plane: plane::Plane,
+    position: f64,
+    driver: Option<expression::Formula>,
+}
+
 pub(super) struct Blend {
+    second: Option<Box<SecondAxis>>,
     speeds: Vec<ChildSpeed>,
     pub independent: bool,
     pub stops: Vec<(f64, String, ClipWindow)>,
@@ -147,10 +157,25 @@ pub(super) struct Blend {
 }
 
 impl Blend {
-    pub fn samples(&self, params: Option<&mlua::Table>) -> [(&str, f64, ClipWindow); 2] {
+    pub fn samples(&self, params: Option<&mlua::Table>) -> [(&str, f64, ClipWindow); 3] {
         let x = self.driver.as_ref().and_then(|f| f.evaluate(params)).unwrap_or(self.position);
+        if let Some(axis) = &self.second {
+            let y = axis.driver.as_ref().and_then(|f| f.evaluate(params)).unwrap_or(axis.position);
+            let mut weights = axis.plane.weights([x,y]);
+            // Periodic copies in polar mode can reference the same input.
+            for i in 1..3 {
+                for j in 0..i {
+                    if weights[i].0 == weights[j].0 {
+                        weights[j].1 += weights[i].1;
+                        weights[i].1 = 0.;
+                        break;
+                    }
+                }
+            }
+            return weights.map(|(i,w)| (self.stops[i].1.as_str(),w,self.stops[i].2));
+        }
         if let [(_, id, w)] = self.stops.as_slice() {
-            return [(id, 1., *w), (id, 0., *w)];
+            return [(id, 1., *w), (id, 0., *w), (id,0.,*w)];
         }
         // Outside the axis retain both nearest stops. Signed weights
         // extrapolate the pose and still sum to a full track contribution.
@@ -163,7 +188,7 @@ impl Blend {
         let mix = if !mix.is_finite() || (1.-mix)+mix <= 0. {
             if x >= *b { 1. } else { 0. }
         } else { mix };
-        [(left, 1.-mix, *l), (right, mix, *r)]
+        [(left, 1.-mix, *l), (right, mix, *r), ("",0.,*r)]
     }
 }
 
@@ -311,7 +336,11 @@ impl LocalGraph {
                     let id = node.attributes.get("AnimationId")?.as_str().filter(|s| !s.is_empty())?;
                     return Some(GraphSource { id: id.to_owned(), rate, factors, blend: None, window: ClipWindow::parse(node)?, offset: Default::default() });
                 }
-                "Blend1DNode" => {
+                ty @ ("Blend1DNode" | "Blend2DNode") => {
+                    let planar = ty == "Blend2DNode";
+                    let axis = if planar { "X" } else { "Position" };
+                    let mut points = Vec::new();
+                    let mut y_driver = None;
                     let mut stops = Vec::new();
                     let mut speeds = Vec::new();
                     let mut formula_budget = 256usize;
@@ -327,7 +356,11 @@ impl LocalGraph {
                         if index >= self.nodes.len() {
                             // Speed was already compiled into the graph rate above.
                             if link.name == "Speed" { continue; }
-                            if link.name != "Position" || driver.is_some() { return None; }
+                            if planar && link.name == "Y" && y_driver.is_none() {
+                                y_driver = Some(self.formula(link)?);
+                                continue;
+                            }
+                            if link.name != axis || driver.is_some() { return None; }
                             driver = Some(self.formula(link)?);
                             continue;
                         }
@@ -376,19 +409,33 @@ impl LocalGraph {
                                 _ => return None,
                             }
                         };
-                        stops.push((link.attributes.get("Position")?.as_f64()?, id, window));
+                        let x = link.attributes.get(axis)?.as_f64()?;
+                        if planar { points.push([x,link.attributes.get("Y")?.as_f64()?]); }
+                        stops.push((x, id, window));
                     }
-                    stops.sort_by(|a,b| a.0.total_cmp(&b.0));
-                    if stops.windows(2).any(|w| w[0].0 == w[1].0) { return None; }
+                    let second = if planar {
+                        let polar = node.attributes.get("InputMode").is_some_and(|v|
+                            v.as_str() == Some("Polar") || v.as_i64() == Some(1)
+                            || v["$enum"]["value"].as_i64() == Some(1));
+                        Some(Box::new(SecondAxis {
+                            plane: plane::Plane::new(points, polar)?,
+                            position: node.attributes.get("Y").map_or(Some(0.),Json::as_f64)?,
+                            driver: y_driver,
+                        }))
+                    } else {
+                        stops.sort_by(|a,b| a.0.total_cmp(&b.0));
+                        if stops.windows(2).any(|w| w[0].0 == w[1].0) { return None; }
+                        None
+                    };
                     let id = stops.first()?.1.clone();
                     // Keep the public clock in unscaled first-clip seconds.
                     let window = ClipWindow { speed: 1., driver: None, ..stops[0].2 };
-                    let position = node.attributes.get("Position").map_or(Some(0.),Json::as_f64)?;
+                    let position = node.attributes.get(axis).map_or(Some(0.),Json::as_f64)?;
                     let independent = node.attributes.get("PhaseSync").is_some_and(|v| {
                         v.as_str() == Some("Unsynced") || v.as_i64() == Some(1)
                             || v["$enum"]["value"].as_i64() == Some(1)
                     });
-                    let blend = Some(Box::new(Blend { stops, position, driver, independent, speeds }));
+                    let blend = Some(Box::new(Blend { stops, position, driver, independent, speeds, second }));
                     return Some(GraphSource { id, rate, factors, blend, window, offset: Default::default() });
                 }
                 _ => return None,

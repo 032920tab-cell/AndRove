@@ -188,7 +188,7 @@ fn sample(
         let blend = t.graph_source.as_ref().and_then(|g| g.blend.as_ref());
         let sources = blend.map_or_else(
             || [(t.timeline(), 1., t.graph_source.as_ref().map(|g| g.window).unwrap_or_default()),
-                ("", 0., Default::default())],
+                ("", 0., Default::default()), ("", 0., Default::default())],
             |b| b.samples(t.parameters.as_deref()),
         );
         for (source, influence, window) in sources {

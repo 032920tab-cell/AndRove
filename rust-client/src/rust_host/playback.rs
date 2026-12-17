@@ -2374,8 +2374,9 @@ fn fire_animation_frames(
     };
     let (clip, window) = if let Some(blend) = &graph.blend {
         // Only the dominant input emits events. Prefer the lower stop on ties.
-        let [left, right] = blend.samples(t.parameters.as_deref());
-        let (id, _, window) = if right.1 > left.1 { right } else { left };
+        let [first, second, third] = blend.samples(t.parameters.as_deref());
+        let strongest = if second.1 > first.1 { second } else { first };
+        let (id, _, window) = if third.1 > strongest.1 { third } else { strongest };
         let Some(clip) = clips.get(id) else { return Ok(()) };
         (clip.as_ref(), window)
     } else { (timeline, graph.window) };

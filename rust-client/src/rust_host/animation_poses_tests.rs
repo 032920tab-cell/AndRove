@@ -293,13 +293,20 @@ fn start_blend_expression(lua: &Lua, player: bool, expression: &str) {
             return w
         end
         local types=Enum.AnimationNodeType
-        local blend=node(types.Blend1DNode)
+        local blend=node(if planar then types.Blend2DNode else types.Blend1DNode)
+        if polar then blend:SetAttribute("InputMode",Enum.AnimationNodeBlend2DInputMode.Polar) end
         if unsynced then blend:SetAttribute("PhaseSync",Enum.AnimationNodePhaseSync.Unsynced) end
         wire(node(types.GraphOutput),"Pose",blend)
         local expr=Instance.new("AnimationValueNodeDefinition",g)
         expr.NodeType=Enum.AnimationValueNodeType.Expression
         expr:SetAttribute("Expression",positionExpression)
-        wire(blend,"Position",Instance.new("AnimationValueOutputDefinition",expr))
+        wire(blend,if planar then "X" else "Position",Instance.new("AnimationValueOutputDefinition",expr))
+        if planar then
+            local y=Instance.new("AnimationValueNodeDefinition",g)
+            y.NodeType=Enum.AnimationValueNodeType.Expression
+            y:SetAttribute("Expression","Stick.Y")
+            wire(blend,"Y",Instance.new("AnimationValueOutputDefinition",y))
+        end
         local speed=Instance.new("AnimationValueNodeDefinition",g)
         speed.NodeType=Enum.AnimationValueNodeType.Expression
         speed:SetAttribute("Expression","Tempo")
@@ -343,7 +350,12 @@ fn start_blend_expression(lua: &Lua, player: bool, expression: &str) {
                 end
             end
             blend:AddInputPin(pair[1])
-            wire(blend,pair[1],n):SetAttribute("Position",pair[2])
+            local pin=wire(blend,pair[1],n)
+            if planar then
+                local xy=planar[pair[1]]
+                pin:SetAttribute("X",xy[1])
+                pin:SetAttribute("Y",xy[2])
+            else pin:SetAttribute("Position",pair[2]) end
             if removedPin==pair[1] then blend:RemoveInputPin(pair[1]) end
         end
         local id=game:GetService("AnimationClipProvider"):RegisterAnimationClip(g)
@@ -411,6 +423,48 @@ fn conditional_blend_tracks_live_parameters_and_resets() {
         lua.load("assert(joint.Transform.X==0); movement:SetParameter('Grounded',nil); movement:SetParameter('Mode',nil)").exec().unwrap();
         step(&lua,&ctx,0.);
         lua.load("assert(joint.Transform.X==1)").exec().unwrap();
+    }
+}
+
+#[test]
+fn blend2d_drives_pose_velocity_and_dominant_events() {
+    for player in [false,true] {
+        let (lua,ctx)=setup();
+        lua.load("planar={Idle={0,0},Walk={1,0},Run={0,1}}").exec().unwrap();
+        start_blend_for(&lua,player);
+        step(&lua,&ctx,0.);
+        for (name,x) in [("Idle",0.),("Walk",4.),("Run",12.)] {
+            let mut data=clip(x);
+            data["keyframes"].as_array_mut().unwrap().insert(1,json!({
+                "time":0.5,"name":name,"poses":[],
+                "markers":[{"name":"Step","value":name}]
+            }));
+            complete(&lua,name,data);
+        }
+        lua.load(r#"
+            movement:SetParameter("Stick",Vector2.new(0,.5))
+            if not usePlayer then
+                marks={}
+                movement:GetMarkerReachedSignal("Step"):Connect(function(v) table.insert(marks,v) end)
+            end
+        "#).exec().unwrap();
+        step(&lua,&ctx,1.);
+        let sched=lua.app_data_ref::<scheduler::SchedulerRef>().unwrap().clone();
+        scheduler::step(&lua,&sched,std::time::Instant::now(),std::time::Duration::from_secs(1));
+        lua.load(r#"
+            assert(math.abs(joint.Transform.X-3.5)<.001,tostring(joint.Transform.X))
+            if not usePlayer then
+                assert(table.concat(marks,",")=="Run")
+                joint.Enabled=false
+                animator:ApplyJointVelocities({joint})
+                assert(math.abs(arm.AssemblyLinearVelocity.X-3.5)<.01)
+                joint.Enabled=true
+            end
+            movement:SetParameter("Travel",1)
+            movement:SetParameter("Stick",Vector2.zero)
+        "#).exec().unwrap();
+        step(&lua,&ctx,0.);
+        lua.load("assert(math.abs(joint.Transform.X-2)<.001)").exec().unwrap();
     }
 }
 

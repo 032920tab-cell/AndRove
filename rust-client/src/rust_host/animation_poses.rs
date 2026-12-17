@@ -678,7 +678,7 @@ fn plan(ctx: &WorldRef, store: &Store) -> mlua::Result<Plan> {
                         params: Option<&mlua::Table>, track: Option<&TrackState>| -> mlua::Result<()> {
         let blend = graph.and_then(|g| g.blend.as_ref());
         let samples = blend.map_or_else(|| [(timeline, 1., graph.map(|g| g.window).unwrap_or_default()),
-            ("", 0., Default::default())], |b| b.samples(params));
+            ("", 0., Default::default()), ("", 0., Default::default())], |b| b.samples(params));
         for (source, influence, window) in samples {
             if influence == 0. { continue; }
             let Some(clip) = store.animation_clips.get(source) else {
