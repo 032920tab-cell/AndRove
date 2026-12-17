@@ -1766,7 +1766,6 @@ fn is_descendant_memo<'v>(
     distance.is_some_and(|d| d <= BOUND)
 }
 
-#[cfg(test)]
 fn is_descendant_of(view: &WorldView, id: &str, ancestor: &str) -> bool {
     if id == ancestor {
         return true;
@@ -1821,6 +1820,7 @@ pub(crate) struct ColliderMemo {
     // Resolve newly created and edited links against the committed view,
     // after all endpoint updates in the batch have arrived.
     pending_links: std::collections::HashSet<Arc<str>, foldhash::fast::RandomState>,
+    pending_parts: std::collections::HashSet<Arc<str>, foldhash::fast::RandomState>,
     pair_rules: std::collections::HashSet<Arc<str>>,
     terrain_ids: Vec<Arc<str>>,
     terrain_window: Option<([f64;3],f64)>,
@@ -1985,14 +1985,9 @@ impl ColliderMemo {
             .is_some_and(|link| self.supports(&link.part0, floor) || self.supports(&link.part1, floor))
     }
 
-    // The support check only covers the current floor. During a fall, a
-    // different part can enter or leave the path before the next full scan.
-    fn changes_path(&self, id: &str, sim: &LivePhysicsSimulator, fields: Option<&serde_json::Value>) -> bool {
-        let Some(entry) = self.parts.get(id) else { return false };
-        let hub = self.floor_members.get(id);
-        if entry.floor_index == u32::MAX && hub.is_none() { return false; }
+    fn near_path(sim: &LivePhysicsSimulator, (center,rotation):crate::character_contacts::Frame, half:[f64;3]) -> bool {
         let t = COLLIDER_REUSE_SECONDS;
-        let near = |(center,rotation):crate::character_contacts::Frame, half:[f64;3]| (0..3).all(|i| {
+        (0..3).all(|i| {
             let extent = rotation[3*i].abs()*half[0] + rotation[3*i+1].abs()*half[1]
                 + rotation[3*i+2].abs()*half[2];
             let delta = center[i]-sim.state.center[i];
@@ -2003,7 +1998,38 @@ impl ColliderMemo {
             } else {
                 delta.abs() <= reach + travel.abs().max(sim.walk_speed*t)
             }
-        });
+        })
+    }
+
+    fn queue_part(&mut self, id:&str) -> bool {
+        if self.pending_parts.len() >= 4096 { return false; }
+        self.pending_parts.insert(Arc::from(id));
+        true
+    }
+
+    // Compact receipts can omit initial properties. Read the committed
+    // part once after all creates and sets in this tick have landed.
+    fn streamed_into_path(&mut self, sim:&LivePhysicsSimulator, view:&WorldView,
+        parents:&HashMap<String,String>, character:Option<&str>) -> bool {
+        if self.pending_parts.is_empty() { return false; }
+        let workspace = character.and_then(|id| received_workspace_id(view,id));
+        self.pending_parts.drain().any(|id| {
+            let Some(node) = view.read_only_node(&id) else { return false };
+            if !is_base_part_class(parents,node.class_name()) { return false; }
+            let Some((c,_)) = part_collider(view,&node) else { return false };
+            Self::near_path(sim,(c.center,c.rotation),c.half)
+                && received_workspace_id(view,&id) == workspace
+                && !character.is_some_and(|ch| is_descendant_of(view,&id,ch))
+        })
+    }
+
+    // The support check only covers the current floor. During a fall, a
+    // different part can enter or leave the path before the next full scan.
+    fn changes_path(&self, id: &str, sim: &LivePhysicsSimulator, fields: Option<&serde_json::Value>) -> bool {
+        let Some(entry) = self.parts.get(id) else { return false };
+        let hub = self.floor_members.get(id);
+        if entry.floor_index == u32::MAX && hub.is_none() { return false; }
+        let near = |pose,half| Self::near_path(sim,pose,half);
         let welded_pose = |index:u32| {
             if let Some(&rotation) = self.welded_rotations.get(&index) {
                 Some((self.mesh_floors[&index].center,rotation))
@@ -2755,6 +2781,7 @@ fn received_surfaces_near(
     memo.stamp = memo.stamp.wrapping_add(1);
     memo.seat_mount = None;
     memo.pending_links.clear();
+    memo.pending_parts.clear();
     memo.pair_rules.clear();
     let mut blocked = std::collections::HashSet::new();
     memo.terrain_ids.clear();
@@ -3707,6 +3734,7 @@ impl LocalPrediction {
         // rebuild schedule, and keep velocity-only changes on the fast path.
         let support = self.simulator.as_ref().and_then(|sim| sim.motion.floor)
             .map(|f| f.collider).filter(|&index| index != u32::MAX);
+        let own_root = self.simulator.as_ref().map(|sim| StackInstanceKey::new(sim.binding().root_part_id));
         if let Some(actions) = record.world_delta.lifecycle_actions() {
             for action in actions {
                 let memo = &mut self.collider_memo;
@@ -3726,9 +3754,12 @@ impl LocalPrediction {
                                 memo.seat_mount = None;
                             }
                         }
-                        Some("create") if !memo.socket_links.is_empty() => {
+                        Some("create") => {
                             if let Some(id) = action["node"]["id"].as_str() {
                                 if !memo.queue_socket_links(id) { self.cached_colliders = None; }
+                                let class = action["node"]["class_name"].as_str().unwrap_or_default();
+                                if self.cached_colliders.is_some() && memo.class_is_part.get(class) != Some(&false)
+                                    && !memo.queue_part(id) { self.cached_colliders = None; }
                             }
                         }
                         Some("remove") => {
@@ -3751,6 +3782,16 @@ impl LocalPrediction {
                         }
                         Some("set") => {
                             let fields = &action["fields"];
+                            // A streamed part can get its first usable pose or
+                            // size in a later packet, before the normal scan.
+                            if self.cached_colliders.is_some() && ["CFrame","ReplicationPV","Size","size","CanCollide","Parent"]
+                                .iter().any(|key| fields.get(*key).is_some()) {
+                                if let Some(id) = action["id"].as_str() {
+                                    if !own_root.as_ref().is_some_and(|root| root.as_str()==id)
+                                        && memo.parts.get(id).is_none_or(|entry| entry.collider.is_none())
+                                        && !memo.queue_part(id) { self.cached_colliders = None; }
+                                }
+                            }
                             if !memo.socket_links.is_empty() && self.cached_colliders.is_some() {
                                 if let Some(id) = action["id"].as_str() {
                                     // A new parent can change the dependency path
@@ -4228,7 +4269,9 @@ impl LocalPrediction {
         });
         let links_changed = self.cached_colliders.is_some()
             && self.collider_memo.receive_links(view,class_parents);
-        if recenter || links_changed { self.cached_colliders = None; }
+        let streamed = self.cached_colliders.is_some() && self.simulator.as_ref().is_some_and(|sim|
+            self.collider_memo.streamed_into_path(sim,view,class_parents,character.as_deref()));
+        if recenter || links_changed || streamed { self.cached_colliders = None; }
         let collider_throttle_expired = self.cached_colliders.as_ref().is_none_or(|entry| {
             let age = now_monotonic - entry.built_at;
             !((0.0..COLLIDER_REUSE_SECONDS).contains(&age)
@@ -4236,7 +4279,7 @@ impl LocalPrediction {
                     || (0.0..COLLIDER_REBUILD_MIN_SECONDS).contains(&age)))
         });
         let cached_ready = self.cached_world.as_ref().is_some_and(|cached| {
-            !recenter && !links_changed && cached.snapshot_computed && (!cached.colliders_throttled || !collider_throttle_expired)
+            !recenter && !links_changed && !streamed && cached.snapshot_computed && (!cached.colliders_throttled || !collider_throttle_expired)
         });
         let resolved = if cached_ready {
             self.cached_world
@@ -8404,6 +8447,49 @@ mod tests {
             assert_eq!(p.collider_builds,seq-9-u64::from(seq>=18),"seq={seq}");
         }
         assert!(p.advance(&world.view(),&parents,"1:2",42,7,true,&[],1.14).unwrap().unwrap().grounded);
+    }
+
+    #[test]
+    fn streamed_landing_checks_committed_nearby_parts_before_the_throttle_expires() {
+        use serde_json::json;
+        for (split,initial) in [(false,false),(true,false),(true,true)] {
+            let mut source = received_world(7.).to_snapshot();
+            let nodes = source["nodes"].as_array_mut().unwrap();
+            nodes.iter_mut().find(|n| n["id"]=="1:6").unwrap()["properties"]["CFrame"]["$cframe"]["position"] = json!([0,2.1,0]);
+            nodes.iter_mut().find(|n| n["id"]=="1:7").unwrap()["properties"]["CanCollide"] = json!(false);
+            nodes.push(json!({"id":"preview","class_name":"WorldModel","parent":"1:4","properties":{}}));
+            if initial {
+                nodes.push(json!({"id":"deck","class_name":"Part","parent":"1:4",
+                    "properties":{"CanCollide":true,"Anchored":true,"Size":[20,1,20]}}));
+            }
+            let mut world = rove_client_core::world::WorldStore::from_snapshot(&source).unwrap();
+            let mut p = LocalPrediction::default();
+            let parents = test_parents();
+            p.advance(&world.view(),&parents,"1:2",42,7,true,&[],1.).unwrap();
+            let platform = |id:&str,parent:&str,x:i32,solid:bool| json!({"kind":"create","node":{
+                "id":id,"class_name":"Part","parent":parent,"properties":{
+                    "Anchored":true,"CanCollide":solid,"Size":[20,1,20],
+                    "CFrame":{"position":[x,-0.5,0],"rotation_id":2}}}});
+            let mut deck = platform("deck","1:4",0,true);
+            let frame = deck["node"]["properties"]["CFrame"].take();
+            if !split { deck["node"]["properties"]["CFrame"] = frame.clone(); }
+            for (i,mut action) in [
+                platform("far","1:4",400,true),platform("ghost","1:4",0,false),
+                platform("decoy","preview",0,true),platform("limb","1:3",0,true),
+                deck,json!({"kind":"set","id":"deck","fields":{"CFrame":frame}}),
+            ].into_iter().enumerate() {
+                if !split && i==5 { break; }
+                if initial && i==4 { continue; }
+                let seq = i as u64+11;
+                action["sequence"] = json!(seq);
+                let actions = json!([action]);
+                world.apply_delta(&json!({"version":1,"delta":true,"sequence":seq,"actions":actions})).unwrap();
+                p.observe_replication(&make_session_record(131,seq,actions));
+                p.advance(&world.view(),&parents,"1:2",42,7,true,&[],1.+(i+1) as f64*0.004).unwrap();
+                assert_eq!(p.collider_builds,if i==4+usize::from(split) {2} else {1},"split={split} seq={seq}");
+            }
+            assert!(p.advance(&world.view(),&parents,"1:2",42,7,true,&[],1.048).unwrap().unwrap().grounded);
+        }
     }
 
     #[test]
