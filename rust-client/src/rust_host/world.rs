@@ -1901,7 +1901,8 @@ impl World {
         let display = super::camera::display_update(root)?;
         // Stage changes until even the service references have been validated.
         let mut staged = HashMap::<&str, HashMap<&str, (u64, &Json)>>::new();
-        let mut staged_tags = HashMap::<&str, (u64, &Json)>::new();
+        // None cancels a prior queued tag list without declaring an empty known list.
+        let mut staged_tags = HashMap::<&str, Option<(u64, &Json)>>::new();
         let mut staged_attrs = HashMap::<&str, HashMap<&str, (u64, &Json)>>::new();
         let mut consumed = std::collections::HashSet::<String>::new();
         if !super::session::json_fits(delta, 32 * 1024 * 1024) {
@@ -2020,13 +2021,14 @@ impl World {
                             }
                         }
                     }
-                    let queued_tags = staged_tags.remove(id_str).map(|(_, v)| v)
-                        .or_else(|| (!consumed.contains(id_str)).then(|| self.queued_tags(id_str)).flatten());
+                    let saved_tags = self.queued_tags(id_str).filter(|_| !consumed.contains(id_str));
+                    let queued_tags = staged_tags.remove(id_str)
+                        .map(|update| update.map(|(_, v)| v)).unwrap_or(saved_tags);
                     let inherit_tags = queued_tags.is_some() && !record.contains_key("collection_tags")
                         && record.get("collection_tags_known").and_then(Json::as_bool) != Some(false);
                     let prior = self.pending_sets.by_id.get(id_str)
                         .filter(|_| !consumed.contains(id_str));
-                    if prior.is_some() || queued_tags.is_some() || !pending_attrs.is_empty() {
+                    if prior.is_some() || saved_tags.is_some() || !pending_attrs.is_empty() {
                         consumed.insert(id_str.to_owned());
                     }
                     if let Some(fields) = prior {
@@ -2188,7 +2190,12 @@ impl World {
 
                     if !self.nodes.contains_key(&id) {
                         if self.tolerate_unknown_sets {
-                            let fields = staged.entry(a["id"].as_str().unwrap()).or_default();
+                            let target_id = a["id"].as_str().unwrap();
+                            if let Some(snapshot) = a.get("tag_snapshot") {
+                                let (known, _) = validate_tag_snapshot(snapshot)?;
+                                staged_tags.insert(target_id, known.then_some((action_sequence, &snapshot["collection_tags"])));
+                            }
+                            let fields = staged.entry(target_id).or_default();
                             if let Some(map) = set_fields {
                                 for (key, value) in map {
                                     fields.insert(key, (action_sequence, value));
@@ -2367,15 +2374,7 @@ impl World {
                         node.attributes_known = known;
                     }
                     if let Some(snapshot) = a.get("tag_snapshot") {
-                        let tags = snapshot
-                            .get("collection_tags")
-                            .and_then(Json::as_array)
-                            .ok_or("collection tag snapshot values must be an array")?;
-                        let known = snapshot
-                            .get("collection_tags_known")
-                            .and_then(Json::as_bool)
-                            .unwrap_or(true);
-                        let validated = validate_tags(tags, known)?;
+                        let (known, validated) = validate_tag_snapshot(snapshot)?;
                         if !validated.is_empty()
                             || node.data.is_some()
                             || projected_has_non_empty_metadata(node.projected.as_ref())
@@ -2476,7 +2475,7 @@ impl World {
                     let validated = validate_tags(tags, true)?;
                     if !self.nodes.contains_key(&id) {
                         if self.tolerate_unknown_sets {
-                            staged_tags.insert(a["id"].as_str().unwrap(), (action_sequence, &a["tags"]));
+                            staged_tags.insert(a["id"].as_str().unwrap(), Some((action_sequence, &a["tags"])));
                         }
                         continue;
                     }
@@ -2653,9 +2652,11 @@ impl World {
             self.pending_tags.remove(&id);
             self.pending_attributes.remove(&id);
         }
-        for (id, (seq, tags)) in staged_tags {
+        for (id, update) in staged_tags {
             self.pending_tags.remove(id);
-            self.pending_tags.insert_new(id, "", seq, tags);
+            if let Some((seq, tags)) = update {
+                self.pending_tags.insert_new(id, "", seq, tags);
+            }
         }
         self.pending_sets.replace_fields(staged);
         self.pending_attributes.replace_fields(staged_attrs);
@@ -2745,6 +2746,13 @@ pub(super) fn ref_id(value: &Json) -> Option<String> {
             .and_then(Json::as_str)
             .map(ToOwned::to_owned)
     })
+}
+
+fn validate_tag_snapshot(snapshot: &Json) -> Result<(bool, Vec<String>), String> {
+    let tags = snapshot.get("collection_tags").and_then(Json::as_array)
+        .ok_or("collection tag snapshot values must be an array")?;
+    let known = snapshot.get("collection_tags_known").and_then(Json::as_bool).unwrap_or(true);
+    Ok((known, validate_tags(tags, known)?))
 }
 
 fn validate_tags(values: &[Json], known: bool) -> Result<Vec<String>, String> {

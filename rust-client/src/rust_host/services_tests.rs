@@ -608,10 +608,18 @@ fn collection_membership_follows_local_subtrees_and_destruction() {
 
 #[test]
 fn collection_membership_queues_tags_until_the_instance_arrives() {
-    for same_batch in [false, true] {
+    for early in [
+        json!({"kind":"set_tags","sequence":2,"id":"late","tags":["watch"]}),
+        json!({"kind":"set_property","sequence":2,"id":"late","fields":{"Parent":"game"},
+            "tag_snapshot":{"collection_tags":["watch"]}}),
+    ] {
+        for same_batch in [false, true] {
+            check_queued_membership(early.clone(), same_batch);
+        }
+    }
+    fn check_queued_membership(early: serde_json::Value, same_batch: bool) {
         let (lua, ctx, sched) = collection_runtime();
         ctx.borrow_mut().tolerate_unknown_sets = true;
-        let early = json!({"kind":"set_tags","sequence":2,"id":"late","tags":["watch"]});
         let create = json!({"kind":"create","sequence":3,"node":{
             "id":"late","class_name":"Folder","name":"late","parent":"game"
         }});
@@ -630,6 +638,30 @@ fn collection_membership_queues_tags_until_the_instance_arrives() {
         assert_eq!(lua.load("return table.concat(events, ',')").eval::<String>().unwrap(), "+late");
         lua.load("assert(collection:GetTagged('watch')[1] == game.late)").exec().unwrap();
     }
+}
+
+#[test]
+fn collection_membership_pending_snapshot_replaces_only_tags() {
+    let (lua, ctx, sched) = collection_runtime();
+    ctx.borrow_mut().tolerate_unknown_sets = true;
+    let apply = |sequence, actions| world::apply_delta_with_lua(&lua, &ctx, &json!({
+        "version":1,"delta":true,"sequence":sequence,"actions":actions
+    }), None);
+    apply(3, json!([
+        {"kind":"set","sequence":2,"id":"late","fields":{"Name":"saved","Parent":"game"}},
+        {"kind":"set_tags","sequence":3,"id":"late","tags":["watch"]}
+    ])).unwrap();
+    assert!(apply(4, json!([
+        {"kind":"set","sequence":4,"id":"late","tag_snapshot":{"collection_tags":["duplicate","duplicate"]}}
+    ])).is_err());
+    assert!(ctx.borrow().queued_tags("late").is_some());
+    apply(5, json!([
+        {"kind":"set","sequence":4,"id":"late","tag_snapshot":{"collection_tags_known":false,"collection_tags":[]}},
+        {"kind":"create","sequence":5,"node":{"id":"late","class_name":"Folder"}}
+    ])).unwrap();
+    collection_pump(&lua, &sched);
+    assert!(ctx.borrow().queued_tags("late").is_none());
+    lua.load("assert(game.saved and #events == 0 and #collection:GetTagged('watch') == 0)").exec().unwrap();
 }
 
 #[test]

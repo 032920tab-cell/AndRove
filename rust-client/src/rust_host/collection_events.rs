@@ -275,7 +275,7 @@ pub(super) fn prepare_shared(
     let orphan_parents = ctx.borrow().nodes.orphan_parents();
     let tolerate = previous.is_some() && ctx.borrow().tolerate_unknown_sets;
     let mut pending_tags = HashMap::new();
-    let mut created = HashSet::new();
+    let mut existence = HashMap::new();
     // A shared view reflects the end of the batch. Never announce a later
     // tag edit at creation time. Build this index only for projected tags.
     let mut last_write = None;
@@ -290,6 +290,20 @@ pub(super) fn prepare_shared(
             .unwrap_or_default()
             .to_owned();
         let kind = action["kind"].as_str();
+        // A pending parent is applied at creation. Publishing a tag before
+        // that point would pass nil to the added-signal callback.
+        if tolerate && matches!(kind, Some("set" | "set_property" | "set_tags"))
+            && !existence.get(id.as_str()).copied().unwrap_or_else(|| ctx.borrow().nodes.contains_key(&id))
+        {
+            let key = action["id"].as_str().unwrap_or_default();
+            if kind == Some("set_tags") {
+                pending_tags.insert(key, Some(tags(&action["tags"])));
+            } else if let Some(snapshot) = action.get("tag_snapshot") {
+                pending_tags.insert(key, snapshot["collection_tags_known"].as_bool().unwrap_or(true)
+                    .then(|| tags(&snapshot["collection_tags"])));
+            }
+            continue;
+        }
         let reparents = matches!(kind, Some("set" | "set_property")) && parent_field(action).is_some();
         let needs_full = matches!(kind, Some("remove" | "destroy"))
             || reparents
@@ -353,7 +367,7 @@ pub(super) fn prepare_shared(
                 parents.insert(id.clone(), parent);
                 let record = &action["node"];
                 let earlier = if tolerate {
-                    created.insert(record["id"].as_str().unwrap_or_default());
+                    existence.insert(record["id"].as_str().unwrap_or_default(), true);
                     let pending = pending_tags.remove(id.as_str());
                     let saved = ctx.borrow().queued_tags(&id).map(tags);
                     if saved.is_some() {
@@ -429,10 +443,6 @@ pub(super) fn prepare_shared(
                 }
             }
             Some("set_tags") => {
-                if tolerate && !created.contains(id.as_str()) && !ctx.borrow().nodes.contains_key(&id) {
-                    pending_tags.insert(action["id"].as_str().unwrap_or_default(), Some(tags(&action["tags"])));
-                    continue;
-                }
                 note(&mut candidates, &mut befores, &mut prior, id.clone());
                 let values = tags(&action["tags"]);
                 let tagged_now = !values.is_empty();
@@ -468,6 +478,7 @@ pub(super) fn prepare_shared(
                         .chain(action["ids"].as_array().into_iter().flatten().filter_map(Json::as_str))
                     {
                         pending_tags.insert(removed, None);
+                        existence.insert(removed, false);
                     }
                 }
                 for removed in roots {
