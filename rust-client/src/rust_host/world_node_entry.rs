@@ -501,6 +501,19 @@ impl NodeEntry {
         let data = self.node.overlay().map(|data| Box::new(data.clone()));
         read(&self.build_node(data, self.node.flags()))
     }
+    /// A received attribute delta can refresh a stub's shared record
+    /// without creating a local map. Seed the first private copy from it.
+    pub(in crate::rust_host::world) fn projected_attributes(&self) -> crate::rust_host::small_map::SmallMap {
+        if let Some(projected) = &self.projected {
+            if let ReadOnlyField::Value(serde_json::Value::Object(map)) =
+                projected.raw().metadata_section("attributes")
+            {
+                return map.into();
+            }
+        }
+        Default::default()
+    }
+
     fn build_node(&self, overlay: Option<Box<NodeData>>, flags: u8) -> Box<Node> {
         let projected = self.projected.as_ref().unwrap();
         Box::new(Node {
@@ -527,16 +540,14 @@ impl NodeEntry {
             attributes_known: flags & 4 != 0,
             collection_tags_known: flags & 8 != 0,
             projected: Some(projected.clone()),
-            data: if overlay.is_some() {
-                overlay
-            } else if flags & PARENT_DETACHED != 0 {
+            data: overlay.or_else(|| {
                 let mut data = NodeData::default();
-                data.local_overrides
-                    .insert("Parent".into(), serde_json::Value::Null);
-                Some(Box::new(data))
-            } else {
-                None
-            },
+                data.attributes = self.projected_attributes();
+                if flags & PARENT_DETACHED != 0 {
+                    data.local_overrides.insert("Parent".into(), serde_json::Value::Null);
+                }
+                data.pack()
+            }),
         })
     }
     pub fn node_mut(&mut self) -> &mut Node {
@@ -552,7 +563,9 @@ impl NodeEntry {
     pub fn data_mut(&mut self) -> &mut NodeData {
         let flags = self.node.flags();
         if self.node.is_empty() && self.projected.is_some() && flags & PARENT_DETACHED == 0 {
-            self.node.set_overlay(NodeData::default(), flags);
+            let mut data = NodeData::default();
+            data.attributes = self.projected_attributes();
+            self.node.set_overlay(data, flags);
         }
         if self.node.is_overlay() {
             return self.node.overlay_mut().unwrap();

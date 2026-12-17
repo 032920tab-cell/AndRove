@@ -2245,7 +2245,16 @@ impl World {
                         {
                             return Err("attribute count limit exceeded".into());
                         }
-                        node.attributes.insert(key, value);
+                        if value.is_null() && node.attributes_known {
+                            // A complete map represents nil by absence. Only
+                            // partial maps need an explicit known-nil entry.
+                            if node.attributes.contains_key(&key) {
+                                node.attributes.remove(&key);
+                                compact_node_data(node);
+                            }
+                        } else {
+                            node.attributes.insert(key, value);
+                        }
                     } else {
                         if node.data.is_some() {
                             node.attributes.remove(&key);
@@ -9779,17 +9788,14 @@ impl UserData for InstanceHandle {
                     )));
                 }
                 if let Some(node) = entry.full_node() {
-                    Some(node.attributes.clone())
+                    node.attributes.clone()
                 } else if let Some(data) = entry.overlay_data() {
-                    Some(data.attributes.clone())
+                    data.attributes.clone()
                 } else {
-                    None
+                    entry.projected_attributes()
                 }
             };
-            let Some(attributes) = attributes else {
-                return lua.create_table();
-            };
-            let table = lua.create_table_with_capacity(attributes.len(), 0)?;
+            let table = lua.create_table_with_capacity(0, attributes.len())?;
             for (key, value) in &attributes {
                 table.set(key.as_str(), value_from_json(lua, &ctx, value)?)?;
             }
@@ -10755,8 +10761,21 @@ mod nodemap_fast_path_tests {
         assert!(!world.borrow().nodes.is_materialized("p1"));
         assert!(!world.borrow().nodes.is_materialized("p2"));
 
-        let remove_delta = json!({"version":1,"delta":true,"sequence":4,"actions":[
-            {"kind":"remove","sequence":4,"id":"p2"}
+        let attr_delta = json!({"version":1,"delta":true,"sequence":4,"actions":[
+            {"kind":"attribute","sequence":4,"id":"p1","attribute_update":{"name":"Score","known":true,"value":42}}
+        ]});
+        store.apply_delta(&attr_delta).unwrap();
+        let attr_view = SharedWorldView::projected(store.view(), context.clone());
+        apply_delta_with_lua(&lua, &world, &attr_delta, Some(&attr_view)).unwrap();
+        lua.load(r#"
+            local p = workspace.Group.Wall1
+            assert(p:GetAttribute("Score") == 42, "single")
+            assert(p:GetAttributes().Score == 42, "all")
+        "#).exec().unwrap();
+        assert!(!world.borrow().nodes.is_materialized("p1"));
+
+        let remove_delta = json!({"version":1,"delta":true,"sequence":5,"actions":[
+            {"kind":"remove","sequence":5,"id":"p2"}
         ]});
         store.apply_delta(&remove_delta).unwrap();
         let view3 = SharedWorldView::projected(store.view(), context);
@@ -10764,6 +10783,11 @@ mod nodemap_fast_path_tests {
         assert!(!world.borrow().nodes.is_materialized("p1"));
         assert!(!world.borrow().nodes.is_materialized("p2"));
         assert!(!world.borrow().nodes.is_live("p2"));
+        lua.load(r#"
+            local p = workspace.Group.Wall1
+            p:SetAttribute("Extra", true)
+            assert(p:GetAttribute("Score") == 42 and p:GetAttributes().Extra, "local edit")
+        "#).exec().unwrap();
 
         let updated: f64 = lua
             .load("return workspace.Group.Wall1.Transparency")
