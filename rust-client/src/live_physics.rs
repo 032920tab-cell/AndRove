@@ -1820,7 +1820,7 @@ pub(crate) struct ColliderMemo {
     seat_mount: Option<SeatMount>,
     // Resolve newly created and edited links against the committed view,
     // after all endpoint updates in the batch have arrived.
-    pending_links: Vec<String>,
+    pending_links: std::collections::HashSet<Arc<str>, foldhash::fast::RandomState>,
     pair_rules: std::collections::HashSet<Arc<str>>,
     terrain_ids: Vec<Arc<str>>,
     terrain_window: Option<([f64;3],f64)>,
@@ -1853,7 +1853,7 @@ pub(crate) struct ColliderMemo {
     #[cfg(test)]
     mesh_reuses: usize,
     // Attachment and bone ancestors that contribute to rigid socket offsets.
-    socket_owners: HashMap<Arc<str>, Arc<str>, foldhash::fast::RandomState>,
+    socket_links: HashMap<Arc<str>, Vec<Arc<str>>, foldhash::fast::RandomState>,
     changed_floors: std::collections::HashSet<Arc<str>>,
     class_is_part: HashMap<Box<str>, bool, foldhash::fast::RandomState>,
     stamp: u32,
@@ -1981,7 +1981,6 @@ impl ColliderMemo {
 
     fn affects_support(&self, id: &str, floor: u32) -> bool {
         self.supports(id, floor)
-            || self.socket_owners.get(id).is_some_and(|owner| self.supports(owner, floor))
             || self.welds.get(id).and_then(|entry| entry.offset.as_ref())
             .is_some_and(|link| self.supports(&link.part0, floor) || self.supports(&link.part1, floor))
     }
@@ -2106,6 +2105,13 @@ impl ColliderMemo {
         }
     }
 
+    fn queue_socket_links(&mut self, id: &str) -> bool {
+        let Some(links) = self.socket_links.get(id) else { return true };
+        if self.pending_links.len() + links.len() > 4096 { return false; }
+        self.pending_links.extend(links.iter().cloned());
+        true
+    }
+
     fn link_moves_floor(&self, link: &WeldOffset) -> bool {
         [&link.part0,&link.part1].into_iter().any(|id| {
             self.parts.get(id.as_str()).is_some_and(|part| {
@@ -2120,12 +2126,16 @@ impl ColliderMemo {
         if self.pending_links.is_empty() { return false; }
         let mut pending = std::mem::take(&mut self.pending_links);
         let mut changed = false;
-        for id in pending.drain(..) {
+        for id in pending.drain() {
             let Some(node) = view.read_only_node(&id) else { continue };
             if !mount_link(node.class_name()) { continue; }
             let offset = weld_offset(view, parents, &node);
-            let old = self.welds.get(id.as_str()).and_then(|w| w.offset.as_ref());
-            if !changed && old != offset.as_ref() {
+            let previous = self.welds.get(id.as_ref());
+            let old = previous.and_then(|w| w.offset.as_ref());
+            // Swapping equal-pose sockets changes the ancestor index even
+            // though neither the owning parts nor the offset changed.
+            let reindex = socket_link(node.class_name()) && previous.is_none_or(|w| !w.record.is(&node));
+            if !changed && (old != offset.as_ref() || reindex) {
                 changed = old.into_iter().chain(offset.as_ref()).any(|link| self.link_moves_floor(link));
             }
             self.welds.insert(node.shared_id(), WeldMemo {
@@ -2728,7 +2738,7 @@ fn received_surfaces_near(
     memo.floor_members.clear();
     memo.floor_components.clear();
     memo.floor_groups.clear();
-    memo.socket_owners.clear();
+    memo.socket_links.clear();
     memo.changed_floors.clear();
     // Simulator restarts can reuse the same geometry. Keep its sparse
     // motion table alive alongside it, never cloning the previous entries.
@@ -2798,19 +2808,20 @@ fn received_surfaces_near(
             }
             entry.stamp = stamp;
             if socket_link(node.class_name()) {
-                if let Some(link) = &entry.offset {
-                    for (key, part) in [("Attachment0", &link.part0), ("Attachment1", &link.part1)] {
-                        let Some(endpoint) = received_reference(node.property(key)) else { continue };
-                        let Some(owner) = view.read_only_node(part) else { continue };
-                        let mut current = endpoint.as_str();
-                        // Shared ancestor paths have already been indexed.
-                        for _ in 0..256 {
-                            if current == part || memo.socket_owners.contains_key(current) { break; }
-                            let Some(ancestor) = view.read_only_node(current) else { break };
-                            memo.socket_owners.insert(ancestor.shared_id(), owner.shared_id());
-                            let Some(parent) = view.parent(current) else { break };
-                            current = parent;
-                        }
+                // A shared bone may drive several decks. Keep the path even
+                // while detached so a later reparent can restore the link.
+                for key in ["Attachment0","Attachment1"] {
+                    let Some(endpoint) = received_reference(node.property(key)) else { continue };
+                    let mut current = endpoint.as_str();
+                    for _ in 0..256 {
+                        let Some(ancestor) = view.read_only_node(current) else { break };
+                        if matches!(ancestor.class_name(),"Workspace"|"WorldModel")
+                            || is_base_part_class(parents,ancestor.class_name()) { break; }
+                        let links = memo.socket_links.entry(ancestor.shared_id()).or_default();
+                        if links.last().is_some_and(|id| id.as_ref()==node.id()) { break; }
+                        links.push(node.shared_id());
+                        let Some(parent) = view.parent(current) else { break };
+                        current = parent;
                     }
                 }
             }
@@ -3697,7 +3708,7 @@ impl LocalPrediction {
                         Some("create") if action["node"]["class_name"].as_str().is_some_and(mount_link) => {
                             if let Some(id) = action["node"]["id"].as_str() {
                                 if memo.pending_links.len() < 4096 {
-                                    memo.pending_links.push(id.to_owned());
+                                    memo.pending_links.insert(Arc::from(id));
                                 } else {
                                     self.cached_colliders = None;
                                 }
@@ -3707,6 +3718,7 @@ impl LocalPrediction {
                         Some("remove") => {
                             if let Some(id) = action["id"].as_str() {
                                 if memo.pair_rules.contains(id) || memo.collider_parents.contains(id)
+                                    || !memo.queue_socket_links(id)
                                     || memo.welds.get(id).and_then(|w| w.offset.as_ref())
                                         .is_some_and(|link| memo.link_moves_floor(link))
                                     || memo.terrain_ids.iter().any(|t| t.as_ref()==id)
@@ -3723,12 +3735,23 @@ impl LocalPrediction {
                         }
                         Some("set") => {
                             let fields = &action["fields"];
-                            if let Some(id) = action["id"].as_str().filter(|id| memo.welds.contains_key(*id)) {
+                            if !memo.socket_links.is_empty() && self.cached_colliders.is_some() {
+                                if let Some(id) = action["id"].as_str() {
+                                    // A new parent can change the dependency path
+                                    // even when both transforms happen to match.
+                                    if (fields.get("Parent").is_some() && memo.socket_links.contains_key(id))
+                                        || ((fields.get("Transform").is_some() || fields.get("CFrame").is_some())
+                                            && !memo.queue_socket_links(id)) {
+                                        self.cached_colliders = None;
+                                    }
+                                }
+                            }
+                            if let Some((id,_)) = action["id"].as_str().and_then(|id| memo.welds.get_key_value(id)) {
                                 if ["Enabled","Part0","Part1","Part0Internal","Part1Internal","Attachment0",
                                     "Attachment1","IsKinematic","C0","C1","CFrame0","Transform","CurrentAngle"]
                                     .iter().any(|key| fields.get(*key).is_some()) {
                                     if memo.pending_links.len() < 4096 {
-                                        memo.pending_links.push(id.to_owned());
+                                        memo.pending_links.insert(id.clone());
                                     } else {
                                         self.cached_colliders = None;
                                     }
@@ -5532,6 +5555,60 @@ mod tests {
                 assert_eq!(p.collider_builds,1);
             } else {
                 assert!(frame.velocity[1]<0., "{target}: {frame:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn airborne_socket_edits_refresh_shared_bones_and_detached_endpoints() {
+        use serde_json::json;
+        for class in ["RigidConstraint","AnimationConstraint"] {
+            let mut source = received_world(7.).to_snapshot();
+            let nodes = source["nodes"].as_array_mut().unwrap();
+            nodes.iter_mut().find(|n| n["id"]=="1:6").unwrap()["properties"]["CFrame"]["$cframe"]["position"] = json!([0,3,0]);
+            let deck = nodes.iter_mut().find(|n| n["id"]=="1:7").unwrap();
+            deck["properties"]["Anchored"] = json!(false);
+            deck["properties"]["CFrame"]["position"] = json!([100,-0.5,0]);
+            nodes.extend([
+                json!({"id":"hub","class_name":"Part","parent":"1:4","properties":{
+                    "Anchored":true,"CanCollide":false,"CFrame":{"position":[0,-0.5,0],"rotation_id":2}}}),
+                json!({"id":"bone","class_name":"Bone","parent":"hub","properties":{}}),
+                json!({"id":"socket","class_name":"Attachment","parent":"bone","properties":{}}),
+                json!({"id":"deck_socket","class_name":"Attachment","parent":"1:7","properties":{}}),
+                json!({"id":"link","class_name":class,"parent":"hub","properties":{
+                    "IsKinematic":true,"Attachment0":{"$ref":"socket"},"Attachment1":{"$ref":"deck_socket"}}}),
+                json!({"id":"second","class_name":"Part","parent":"1:4","properties":{
+                    "Anchored":false,"CanCollide":true,"Size":[8,1,8],"CFrame":{"position":[150,-0.5,0],"rotation_id":2}}}),
+                json!({"id":"replacement","class_name":"Attachment","parent":"hub","properties":{}}),
+                json!({"id":"other","class_name":"Attachment","parent":"second","properties":{
+                    "CFrame":{"position":[-40,0,0],"rotation_id":2}}}),
+                json!({"id":"another","class_name":class,"parent":"hub","properties":{
+                    "IsKinematic":true,"Attachment0":{"$ref":"socket"},"Attachment1":{"$ref":"other"}}}),
+            ]);
+            let mut world = rove_client_core::world::WorldStore::from_snapshot(&source).unwrap();
+            let mut p = LocalPrediction::default();
+            let parents = test_parents();
+            p.advance(&world.view(),&parents,"1:2",42,7,true,&[],1.).unwrap();
+            for (seq,mut action,first,second,builds) in [
+                (11,json!({"kind":"set","id":"bone","fields":{"Transform":{"position":[80,0,0],"rotation_id":2}}}),false,false,2),
+                (12,json!({"kind":"set","id":"socket","fields":{"CFrame":{"position":[-80,0,0],"rotation_id":2}}}),true,true,3),
+                (13,json!({"kind":"set","id":"deck_socket","fields":{"Parent":{"$ref":"1:4"}}}),false,true,4),
+                (14,json!({"kind":"set","id":"deck_socket","fields":{"Parent":{"$ref":"1:7"}}}),true,true,5),
+                (15,json!({"kind":"set","id":"bone","fields":{"Transform":{"position":[80,0,0],"rotation_id":2}}}),true,true,5),
+                (16,json!({"kind":"set","id":"link","fields":{"Attachment0":{"$ref":"replacement"}}}),true,true,6),
+                (17,json!({"kind":"set","id":"replacement","fields":{"CFrame":{"position":[80,0,0],"rotation_id":2}}}),false,true,7),
+                (18,json!({"kind":"remove","id":"socket"}),false,false,8),
+            ] {
+                action["sequence"] = json!(seq);
+                let actions = json!([action]);
+                world.apply_delta(&json!({"version":1,"delta":true,"sequence":seq,"actions":actions})).unwrap();
+                p.observe_replication(&make_session_record(131,seq,actions));
+                p.advance(&world.view(),&parents,"1:2",42,7,true,&[],1.+(seq-10) as f64*0.01).unwrap();
+                for (x,solid) in [(0.,first),(40.,second)] {
+                    let hit = p.geometry.raycast([x,4.,0.],[0.,-1.,0.],10.,&mut Vec::new());
+                    assert_eq!(hit.is_some(),solid,"{class} seq={seq} x={x}");
+                }
+                assert_eq!(p.collider_builds,builds,"{class} seq={seq}");
             }
         }
     }
