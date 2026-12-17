@@ -338,7 +338,7 @@ fn conditional_blend_tracks_live_parameters_and_resets() {
     for player in [false,true] {
         let (lua,ctx)=setup();
         start_blend_expression(&lua,player,
-            "if not Grounded then return 0 end\nlocal sprint = Mode == 'run'\nreturn if sprint then 1 else Travel");
+            "if not Grounded then return 0 end\nlocal sprint = 'state_'..Mode == 'state_run'\nreturn if sprint then math.log(2,2) else Travel");
         step(&lua,&ctx,0.);
         for (name,x) in [("Idle",0.),("Walk",4.),("Run",12.)] {
             complete(&lua,name,clip(x));

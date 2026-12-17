@@ -186,6 +186,36 @@ fn numeric_graph_formulas_reject_invalid_inputs_and_bound_work() {
 }
 
 #[test]
+fn graph_text_combines_defaults_and_runtime_strings_with_bounded_growth() {
+    let lua = Lua::new();
+    let defaults = serde_json::Map::from_iter([
+        ("Mode".into(), json!("walk")),
+        ("Suffix".into(), json!("!")),
+    ]);
+    let text="local state = 'state_'..Mode..Suffix\nreturn if state == 'state_walk!' then 1 elseif state == 'state_run!' then 2 else 0";
+    let f = Formula::parse(text, &defaults).unwrap();
+    assert_eq!(f.evaluate(None), Some(1.));
+    let params = lua.create_table().unwrap();
+    params.set("Mode", "run").unwrap();
+    assert_eq!(f.evaluate(Some(&params)), Some(2.));
+    params.set("Suffix", "?").unwrap();
+    assert_eq!(f.evaluate(Some(&params)), Some(0.));
+    let doubled = format!(
+        "local s='a' {} return if s=='a' then 1 else 0",
+        "local s=s..s;".repeat(20)
+    );
+    assert!(Formula::parse(&doubled, &defaults)
+        .unwrap()
+        .evaluate(None)
+        .is_none());
+    for bad in ["Mode..", "Mode...Suffix", "Mode..false"] {
+        assert!(Formula::parse(bad, &defaults)
+            .and_then(|f| f.evaluate(None))
+            .is_none());
+    }
+}
+
+#[test]
 fn graph_math_matches_luau() {
     let lua = Lua::new();
     let defaults = serde_json::Map::new();
@@ -204,6 +234,10 @@ fn graph_math_matches_luau() {
         "math.sin(math.pi/2) + math.cos(0)",
         "math.deg(math.atan2(1, 1))",
         "math.pow(3, 2) + math.rad(90)",
+        "math.log(8,2)+math.log10(100)+math.log(math.exp(2))",
+        "math.sinh(.25)+math.cosh(.25)+math.tanh(.25)",
+        "math.fmod(-7,3)+math.ldexp(1.25,-3)",
+        "(math.modf(-2.75))",
     ] {
         let expected = lua
             .load(format!("return {expression}"))
@@ -249,6 +283,7 @@ enum Op {
     Bool(bool),
     Nil,
     Text(String),
+    Concat,
     Not,
     Compare(&'static str),
     Jump(usize),
@@ -497,6 +532,26 @@ impl Parser<'_> {
             return self.eat(")").then_some(());
         }
         let (arity, op) = match name {
+            "log" if self.eat(",") => {
+                self.expr(0, depth + 1)?;
+                (
+                    1,
+                    Op::BinaryMath(|x, base| match base {
+                        2. => x.log2(),
+                        10. => x.log10(),
+                        _ => x.log(base),
+                    }),
+                )
+            }
+            "log" => (1, Op::UnaryMath(f64::ln)),
+            "log10" => (1, Op::UnaryMath(f64::log10)),
+            "exp" => (1, Op::UnaryMath(f64::exp)),
+            "sinh" => (1, Op::UnaryMath(f64::sinh)),
+            "cosh" => (1, Op::UnaryMath(f64::cosh)),
+            "tanh" => (1, Op::UnaryMath(f64::tanh)),
+            "modf" => (1, Op::UnaryMath(f64::trunc)),
+            "fmod" => (2, Op::BinaryMath(|a, b| a % b)),
+            "ldexp" => (2, Op::BinaryMath(scale_exponent)),
             "abs" => (1, Op::UnaryMath(f64::abs)),
             "sqrt" => (1, Op::UnaryMath(f64::sqrt)),
             "round" => (1, Op::UnaryMath(f64::round)),
@@ -535,7 +590,7 @@ impl Parser<'_> {
         if self.keyword("if") {
             self.conditional(depth)?;
         } else if self.keyword("not") {
-            self.expr(6, depth + 1)?;
+            self.expr(7, depth + 1)?;
             self.code.push(Op::Not);
         } else if self.keyword("true") {
             self.code.push(Op::Bool(true));
@@ -567,7 +622,7 @@ impl Parser<'_> {
             self.rest = chars.as_str();
             self.code.push(Op::Text(text));
         } else if self.eat("-") {
-            self.expr(6, depth + 1)?;
+            self.expr(7, depth + 1)?;
             self.code.push(Op::Neg);
         } else if self.eat("(") {
             self.expr(0, depth + 1)?;
@@ -636,7 +691,7 @@ impl Parser<'_> {
                 Op::Param(token.to_owned(), default.clone())
             });
         }
-        while self.eat(".") {
+        while !self.rest.trim_start().starts_with("..") && self.eat(".") {
             let member = [
                 "X",
                 "Y",
@@ -682,13 +737,18 @@ impl Parser<'_> {
                     continue;
                 }
             }
+            if min <= 4 && self.eat("..") {
+                self.expr(4, depth + 1)?;
+                self.code.push(Op::Concat);
+                continue;
+            }
             let Some(&op) = self.rest.as_bytes().first() else {
                 break;
             };
             let priority = match op {
-                b'+' | b'-' => 4,
-                b'*' | b'/' | b'%' => 5,
-                b'^' => 7,
+                b'+' | b'-' => 5,
+                b'*' | b'/' | b'%' => 6,
+                b'^' => 8,
                 _ => break,
             };
             if priority < min {
@@ -705,6 +765,21 @@ impl Parser<'_> {
         }
         Some(())
     }
+}
+
+// Split large powers into normal factors so a tiny input can still be
+// scaled up, or a large input down, without overflowing the factor itself.
+fn scale_exponent(mut x: f64, exponent: f64) -> f64 {
+    let mut n = (exponent as i32).clamp(-2200, 2200);
+    while n > 1023 {
+        x *= 2f64.powi(1023);
+        n -= 1023;
+    }
+    while n < -1022 {
+        x *= 2f64.powi(-969);
+        n += 969;
+    }
+    x * 2f64.powi(n)
 }
 
 impl Formula {
@@ -746,6 +821,7 @@ impl Formula {
         let mut stack = [const { Nil }; 64];
         let mut n: usize = 0;
         let mut pc = 0;
+        let mut text_budget = 16_384usize;
         while let Some(op) = self.0.get(pc) {
             pc += 1;
             let value = match op {
@@ -817,6 +893,17 @@ impl Formula {
                 Op::Bool(v) => Bool(*v),
                 Op::Nil => Nil,
                 Op::Text(v) => Text(v.as_bytes()),
+                Op::Concat => {
+                    n -= 2;
+                    let a = &stack[n];
+                    let b = &stack[n + 1];
+                    let length = a.text_len()?.checked_add(b.text_len()?)?;
+                    text_budget = text_budget.checked_sub(length)?;
+                    let mut bytes = Vec::with_capacity(length);
+                    a.append_to(&mut bytes);
+                    b.append_to(&mut bytes);
+                    Joined(Rc::new(bytes))
+                }
                 Op::Param(key, default) => {
                     let param = match params {
                         Some(p) => p.raw_get::<Value>(key.as_str()).ok()?,
@@ -1145,8 +1232,25 @@ enum Scalar<'a> {
     Num(f64),
     Text(&'a [u8]),
     RuntimeText(mlua::LuaString),
+    Joined(Rc<Vec<u8>>),
 }
 impl Scalar<'_> {
+    fn text_len(&self) -> Option<usize> {
+        match self {
+            Self::Text(v) => Some(v.len()),
+            Self::RuntimeText(v) => Some(v.as_bytes().len()),
+            Self::Joined(v) => Some(v.len()),
+            _ => None,
+        }
+    }
+    fn append_to(&self, out: &mut Vec<u8>) {
+        match self {
+            Self::Text(v) => out.extend_from_slice(v),
+            Self::RuntimeText(v) => out.extend_from_slice(&v.as_bytes()),
+            Self::Joined(v) => out.extend_from_slice(v),
+            _ => unreachable!(),
+        }
+    }
     fn number(&self) -> Option<f64> {
         if let Self::Num(n) = self {
             Some(*n)
@@ -1166,6 +1270,11 @@ impl Scalar<'_> {
             (Bool(a), Bool(b)) => a == b,
             (Num(a), Num(b)) => a == b,
             (Text(a), Text(b)) => a == b,
+            (Joined(a), Joined(b)) => a == b,
+            (Joined(a), Text(b)) | (Text(b), Joined(a)) => a.as_slice() == *b,
+            (Joined(a), RuntimeText(b)) | (RuntimeText(b), Joined(a)) => {
+                a.as_slice() == b.as_bytes().as_ref()
+            }
             (RuntimeText(a), RuntimeText(b)) => a == b,
             (Text(a), RuntimeText(b)) | (RuntimeText(b), Text(a)) => *a == b.as_bytes().as_ref(),
             _ => false,
