@@ -3160,12 +3160,25 @@ fn cast_ray_selected(
     }
 }
 
+// Filter only the received mesh. Sparse edits on the same Terrain may
+// contain solid surfaces, and voxel snapshots have per-cell materials.
+fn skip_terrain_mesh(data: &Json, ignore_water: bool) -> bool {
+    if data.get("kind").and_then(Json::as_str) != Some("triangle_mesh") {
+        return false;
+    }
+    match data.get("material").and_then(|v| material_value(v).ok()) {
+        Some(1792) => true,
+        Some(2048) => ignore_water,
+        _ => false,
+    }
+}
+
 // Resolve projected collision data once per batch, not once per cast point.
 pub(super) fn camera_terrain<'a>(
     ctx: &'a WorldRef, world: &'a world::World, id: &'a str, origin: [f64; 3],
     count: usize, work: &mut usize,
 ) -> mlua::Result<Option<impl Fn([f64; 3], f64, &mut usize) -> mlua::Result<Option<f64>> + 'a>> {
-    let data = terrain_geometry(world, id).ok();
+    let data = terrain_geometry(world, id).ok().filter(|data| !skip_terrain_mesh(data, true));
     if data.is_none() && !terrain_voxels::terrain_has_sparse_voxels(ctx, id) {
         return Ok(None);
     }
@@ -3205,7 +3218,7 @@ fn ray_terrain(
         work,
     )?;
     let snap_limit = sparse_hit.as_ref().map_or(cur_limit, |(t, _, _)| *t);
-    let snap_hit = match data {
+    let snap_hit = match data.filter(|d| !skip_terrain_mesh(d, ignore_water)) {
         Some(data) => match data.get("kind").and_then(Json::as_str) {
             Some("voxel_grid") => ray_snapshot_with_edits(
                 data,
@@ -3228,11 +3241,14 @@ fn ray_terrain(
             Some("triangle_mesh") => {
                 let hit = ray_mesh(ctx, id, data, origin, direction, snap_limit, false,
                     blocked_origin, work)?;
-                hit.map(
-                    |(t, n)| {
-                        (t, n, data.get("material").cloned().unwrap_or(Json::Null))
-                    },
-                )
+                hit.map(|(t, n)| {
+                    let material = match data.get("material") {
+                        Some(code) if code.is_i64() => json!({"$enum":{"type":"Material","value":code}}),
+                        Some(value) => value.clone(),
+                        None => Json::Null,
+                    };
+                    (t, n, material)
+                })
             }
             _ => {
                 return Err(err(

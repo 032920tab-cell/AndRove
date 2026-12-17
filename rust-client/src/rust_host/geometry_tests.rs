@@ -2999,6 +2999,61 @@ fn navigation_culls_remote_mesh_faces_before_budgeting_local_walls() -> mlua::Re
 }
 
 #[test]
+fn terrain_air_mesh_does_not_block_rays_or_sweeps() -> mlua::Result<()> {
+    let (lua, _) = spatial_test_world(vec![json!({
+        "id":"terrain","class_name":"Terrain","name":"Terrain","parent":"ws",
+        "properties":{"CollisionGeometry":{
+            "kind":"triangle_mesh","vertices":[[-8,-8,0],[12,-8,0],[2,12,0]],
+            "triangles":[[0,1,2]],"material":1792
+        }}
+    })]);
+    lua.load(r#"
+        local p, d = Vector3.new(2,2,-6), Vector3.new(0,0,16)
+        assert(workspace:Raycast(p,d) == nil)
+        assert(workspace:Spherecast(p,0.5,d) == nil)
+    "#).exec()
+}
+
+#[test]
+fn terrain_water_mesh_filters_preserve_solid_edits_behind_it() -> mlua::Result<()> {
+    for material in [json!({"$enum":{"type":"Material","value":2048}}), json!(2048)] {
+        let (lua, _) = spatial_test_world(vec![json!({
+            "id":"terrain","class_name":"Terrain","name":"Terrain","parent":"ws",
+            "properties":{"CollisionGeometry":{
+                "kind":"triangle_mesh","vertices":[[-8,-8,0],[12,-8,0],[2,12,0]],
+                "triangles":[[0,1,2]],"material":material
+            }}
+        })]);
+        lua.load(r#"
+            local cam = Instance.new("Camera", workspace)
+            cam.CFrame = CFrame.new(2,2,-6)
+            cam.Focus = CFrame.new(2,2,10)
+            local origin, target = cam.CFrame.Position, cam.Focus.Position
+            local params = RaycastParams.new()
+            local function cast() return workspace:Raycast(origin, target-origin, params) end
+            assert(cast().Material == Enum.Material.Water, "water material")
+            params.IgnoreWater = true
+            assert(cast() == nil, "ignored water")
+            assert(workspace:Spherecast(origin,0.5,target-origin,params) == nil)
+            assert(cam:GetLargestCutoffDistance({}) == 0)
+            local wall = Instance.new("Part", workspace)
+            wall.Anchored = true
+            wall.Size = Vector3.new(2,2,1)
+            wall.CFrame = CFrame.new(2,2,8)
+            assert(cam:GetPartsObscuringTarget({target,target}, {})[1] == wall)
+            workspace.Terrain:FillBlock(CFrame.new(2,2,6), Vector3.new(4,4,4), Enum.Material.Rock)
+            local hit = cast()
+            assert(hit.Material == Enum.Material.Rock and hit.Distance == 10)
+            assert(workspace:Spherecast(origin,0.5,target-origin,params).Material == Enum.Material.Rock)
+            assert(#cam:GetPartsObscuringTarget({target,target}, {}) == 0)
+            params.IgnoreWater = false
+            assert(cast().Material == Enum.Material.Water)
+        "#).exec()?;
+    }
+    Ok(())
+}
+
+#[test]
 fn camera_dense_terrain_keeps_nearest_surface_for_each_ray() -> mlua::Result<()> {
     let mut vertices = Vec::new();
     let mut faces = Vec::new();

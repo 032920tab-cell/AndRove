@@ -3333,7 +3333,7 @@ fn sweep_world(
                                         .ok_or_else(|| {
                                             err("Terrain hit material is unavailable")
                                         })?;
-                                    if cf.ignore_water && material_value(&material)? == 2048 {
+                                    if skip_terrain_mesh(&data, cf.ignore_water) {
                                         continue;
                                     }
                                     let raw = data
