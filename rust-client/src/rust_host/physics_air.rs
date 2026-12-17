@@ -42,7 +42,7 @@ impl Load {
             let world = ctx.borrow();
             if let Some(surface) = geometry::fluid_surface::Surface::new(&world, id, rot, half) {
                 if let Some(load) = Self::mesh(
-                    surface,
+                    surface.triangles.iter().map(|tri| surface.triangle(tri)),
                     air.density,
                     offset,
                     add3(flow, cross3(w, offset)),
@@ -129,7 +129,7 @@ impl Load {
     }
 
     fn mesh(
-        surface: geometry::fluid_surface::Surface<'_>,
+        triangles: impl ExactSizeIterator<Item=Option<[V;3]>>,
         density: f64,
         offset: V,
         flow: V,
@@ -137,13 +137,13 @@ impl Load {
     ) -> Option<Self> {
         // Bound per-substep work. Invalid or oversized surfaces fall back to
         // the box model without mixing a partial mesh load into the assembly.
-        if surface.triangles.len() > 2048 {
+        if triangles.len() > 2048 {
             return None;
         }
         let mut volume = 0.;
         let mut loads = [Self::default(), Self::default()];
-        for tri in surface.triangles {
-            let points = surface.triangle(tri)?;
+        for tri in triangles {
+            let points = tri?;
             let [a, b, c] = points;
             let cross = cross3(sub3(b, a), sub3(c, a));
             let area = len3(cross);
@@ -376,15 +376,26 @@ impl Air {
         self
     }
     pub(crate) fn apply_owned(&self,body:&mut crate::owned_part_poses::PartFrame,
-        size:V,shape:u8,mass:f64,inertia:crate::owned_part_dynamics::JointInertia<'_>,h:f64,t:f64) {
+        size:V,shape:u8,mass:f64,inertia:crate::owned_part_dynamics::JointInertia<'_>,
+        mesh:Option<&geometry::FixedGeometry>,h:f64,t:f64) {
         let air = self.at(body.position,t);
         let flow = sub3(body.linear,air.wind);
         if flow==ZERO && body.angular==ZERO { return; }
-        let mut load = Load::default();
         // Faces are defined about the part origin, but their velocities
         // and torque arms are measured from the moving center of mass.
         let offset = inertia.wedge.map_or(ZERO,|w|scale3(mul_mat_vec(&body.rotation,w.0),-1.));
-        load.primitive(air.density,shape,scale3(size,0.5),body.rotation,offset,flow,body.angular);
+        // Borrow the same local-space hull triangles as buoyancy. Transform
+        // one face at a time so a rotating mesh needs no per-step allocation.
+        let load = mesh.and_then(|geometry| {
+            let triangles = geometry.water_faces()?.iter().map(|face| {
+                Some(face.map(|point| mul_mat_vec(&body.rotation,point)))
+            });
+            Load::mesh(triangles,air.density,offset,add3(flow,cross3(body.angular,offset)),body.angular)
+        }).unwrap_or_else(|| {
+            let mut load = Load::default();
+            load.primitive(air.density,shape,scale3(size,0.5),body.rotation,offset,flow,body.angular);
+            load
+        });
         if !(load.weight>0. && load.weight.is_finite()) { return; }
         let dv = scale3(load.force,h/mass);
         let dw = inertia.response(&body.rotation,scale3(load.torque,h));

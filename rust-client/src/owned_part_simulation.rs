@@ -1354,6 +1354,33 @@ mod scene_cache_tests {
     }
 
     #[test]
+    fn owned_mesh_wind_excludes_gaps_and_respects_mass_offset() {
+        use crate::rust_host::frame_phases::local_physics::OwnedAir;
+        let blocks = [-2.,2.].into_iter().map(|x| {
+            (0..8).map(|i| [x+if i&1==0 {-1.} else {1.},
+                if i&2==0 {-1.} else {1.},if i&4==0 {-1.} else {1.}]).collect()
+        }).collect();
+        let mesh=Arc::new(crate::rust_host::geometry::FixedGeometry::from_hulls(blocks));
+        let h=1./240.;
+        for rotation in [rove_client_core::physics::IDENTITY_ROTATION,[0.,0.,1.,0.,1.,0.,-1.,0.,0.]] {
+            let axis=[rotation[2],rotation[5],rotation[8]];
+            let loads=crate::owned_part_dynamics::Loads {
+                mass:8.,moving_mesh:Some(mesh.clone()),
+                air:Some((OwnedAir::new(axis.map(|v|20.*v),0.01,0.),0.)),
+                wedge:Some(Box::new(([0.5,0.,0.],[[0.1,0.,0.],[0.,0.1,0.],[0.,0.,0.1]]))),
+                ..Default::default()
+            };
+            let start=PartFrame{id:1,position:[0.;3],rotation,linear:[0.;3],angular:[0.;3]};
+            let p=dynamics::step_traced(&start,[6.,2.,2.],h,0.,&loads,&[],&mut |_,_,_|{}).unwrap();
+            // Two 2x2 faces at pressure 2, acting half a stud left of the pivot.
+            for i in 0..3 {
+                assert!((p.linear[i]-axis[i]*2.*h).abs()<1e-9,"{p:?}");
+            }
+            assert!((p.angular[1]-0.8*h).abs()<1e-9,"{p:?}");
+        }
+    }
+
+    #[test]
     fn owned_wedges_air_pressure_turns_about_mass_center() {
         let parents = HashMap::from([("WedgePart".into(),"BasePart".into()),("CornerWedgePart".into(),"BasePart".into())]);
         for (class,wind,force,torque) in [
