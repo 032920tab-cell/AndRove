@@ -626,6 +626,39 @@ fn dropped_paths_are_pruned_below_the_old_threshold() -> mlua::Result<()> {
 }
 
 #[test]
+fn path_clones_have_independent_routes_and_keep_agent_costs() -> mlua::Result<()> {
+    let (lua, _world, _sched) = setup();
+    lua.load(r#"
+        local v=Vector3.new
+        local floor=Instance.new("Part",workspace)
+        floor.Anchored=true
+        floor.Size=v(80,1,24)
+        floor.Position=v(0,-.5,0)
+        local p=game:GetService("PathfindingService"):CreatePath({
+            AgentCanJump=false,Costs={Ice=math.huge},WaypointSpacing=math.huge
+        })
+        p:ComputeAsync(v(-20,2,0),v(20,2,0))
+        assert(p.Status==Enum.PathStatus.Success)
+        local copy=p:Clone()
+        assert(copy~=p)
+        assert(copy.Status==p.Status and #copy:GetWaypoints()==#p:GetWaypoints())
+        copy:ComputeAsync(v(-10,2,0),v(10,2,0))
+        assert(copy.Status==Enum.PathStatus.Success)
+        assert(#copy:GetWaypoints()==2)
+        assert(copy:GetWaypoints()[1].Position.X==-10)
+        assert(p:GetWaypoints()[1].Position.X==-20)
+        local folder=Instance.new("Folder")
+        copy.Parent=folder
+        local nested=folder:Clone():FindFirstChildOfClass("Path")
+        folder:Destroy()
+        floor.Material=Enum.Material.Ice
+        nested:ComputeAsync(v(-10,2,0),v(10,2,0))
+        assert(nested.Status==Enum.PathStatus.NoPath)
+        assert(p.Status==Enum.PathStatus.Success)
+    "#).exec()
+}
+
+#[test]
 fn material_costs_and_unreferenced_path_pruning_stay_bounded() -> mlua::Result<()> {
     let (lua, world, _sched) = setup();
     lua.load(

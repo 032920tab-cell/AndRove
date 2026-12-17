@@ -8501,6 +8501,7 @@ pub fn clone_instance_tree(
         }
     }
     let mut clones = Vec::with_capacity(selected.len());
+    let mut path_copies = Vec::new();
     for source_id in &selected {
         // A copy of the source, without expanding an untouched received
         // template into a cached full node: templates (StarterGui,
@@ -8574,6 +8575,9 @@ pub fn clone_instance_tree(
                 .and_then(|parent| id_map.get(parent))
                 .cloned()
         };
+        if original.class_name == "Path" {
+            path_copies.push((source_id.as_str(),id_map[source_id].as_str()));
+        }
         let clone_id = id_map[source_id].clone();
         let collection_tags = original
             .data
@@ -8623,6 +8627,7 @@ pub fn clone_instance_tree(
     let scale_state = super::movement::clone_scale_state(ctx, &id_map)?;
     let curve_state = super::curves::clone_state(ctx, &id_map)?;
     world_model_scale::check_actor_clone_journal(ctx, &clones, &scale_state, &curve_state)?;
+    super::pathfinding::clone_paths(lua,ctx,&path_copies)?;
     // Journal creation must see the pre-style state. Share each inserted
     // entry until export, so only entries changed during registration
     // need a second Node (via the map's existing copy-on-write path).

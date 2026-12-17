@@ -348,6 +348,37 @@ fn object_value_keeps_computed_path_alive_until_last_reference_is_removed() -> m
 }
 
 #[test]
+fn cloned_paths_survive_object_references_and_obey_subtree_limits() -> mlua::Result<()> {
+    let (lua, ctx, _sched) = super::pathfinding_tests::setup();
+    lua.load(r#"
+        service=game:GetService("PathfindingService")
+        holder=Instance.new("ObjectValue",workspace)
+        holder.Value=service:CreatePath():Clone()
+    "#).exec()?;
+    lua.gc_collect()?;
+    lua.gc_collect()?;
+    lua.load(r#"
+        kept={}
+        for i=1,510 do kept[i]=service:CreatePath() end
+        assert(holder.Value and #holder.Value:GetWaypoints()==0)
+        folder=Instance.new("Folder")
+        kept[1].Parent=folder
+        kept[2].Parent=folder
+        local ok,reason=pcall(function() folder:Clone() end)
+        assert(not ok and string.find(reason,"Path instance limit exceeded"))
+    "#).exec()?;
+    assert_eq!(registry(&lua)?.borrow().paths.len(),511);
+    assert_eq!(ctx.borrow().nodes.class_ids("Path").len(),511);
+    lua.load(r#"
+        kept[3]:Destroy()
+        local copy=folder:Clone()
+        assert(#copy:GetChildren()==2)
+        assert(not pcall(function() service:CreatePath() end))
+    "#).exec()?;
+    Ok(())
+}
+
+#[test]
 fn held_path_bursts_bound_handle_probes_and_recover_after_gc() -> mlua::Result<()> {
     let (lua, ctx, _sched) = super::pathfinding_tests::setup();
     lua.gc_stop();
@@ -381,15 +412,18 @@ fn held_path_bursts_bound_handle_probes_and_recover_after_gc() -> mlua::Result<(
     Ok(())
 }
 
-fn prune_paths(lua: &Lua, ctx: &WorldRef, reg: &PathRegistry) -> mlua::Result<()> {
+fn prune_paths(lua: &Lua, ctx: &WorldRef, reg: &PathRegistry, incoming: usize) -> mlua::Result<()> {
+    if incoming > MAX_LIVE_PATHS { return Err(err("Path instance limit exceeded")); }
     let wkey = world_key(ctx);
     // The registry length bounds every world's count. Only pay for an
     // exact count when sweeping or when a world might be at its limit.
     let marker = {
         let state = reg.borrow();
-        if state.paths.len() < PRUNE_THRESHOLD_PATHS { return Ok(()); }
+        if state.paths.len() < PRUNE_THRESHOLD_PATHS && state.paths.len()+incoming <= MAX_LIVE_PATHS {
+            return Ok(());
+        }
         if let Some((owner,last,table)) = &state.prune_marker {
-            if *owner == wkey && state.paths.len() < MAX_LIVE_PATHS
+            if *owner == wkey && state.paths.len()+incoming <= MAX_LIVE_PATHS
                 && state.next_id.saturating_sub(*last) < PRUNE_THRESHOLD_PATHS as u64
                 && !table.raw_get::<Value>(1)?.is_nil()
             {
@@ -425,7 +459,7 @@ fn prune_paths(lua: &Lua, ctx: &WorldRef, reg: &PathRegistry) -> mlua::Result<()
     }
 
     let mut world_count = candidate_ids.len();
-    if world_count >= PRUNE_THRESHOLD_PATHS {
+    if world_count >= PRUNE_THRESHOLD_PATHS || world_count+incoming > MAX_LIVE_PATHS {
         let mut removable = Vec::new();
         #[cfg(test)]
         { reg.borrow_mut().handle_probes += candidate_ids.len(); }
@@ -458,7 +492,7 @@ fn prune_paths(lua: &Lua, ctx: &WorldRef, reg: &PathRegistry) -> mlua::Result<()
                     else { continue };
                 let Some(id) = value.as_str().or_else(|| value.get("$ref")?.as_str())
                     else { continue };
-                if id.starts_with("__path_") { protected.insert(id.to_owned()); }
+                if world.nodes.live_class_name(id) == Some("Path") { protected.insert(id.to_owned()); }
             }
             if !protected.is_empty() {
                 removable.retain(|id| !protected.contains(id));
@@ -479,9 +513,33 @@ fn prune_paths(lua: &Lua, ctx: &WorldRef, reg: &PathRegistry) -> mlua::Result<()
     }
     let mut state = reg.borrow_mut();
     state.prune_marker = Some((wkey,state.next_id,marker));
-    if world_count >= MAX_LIVE_PATHS {
+    if world_count+incoming > MAX_LIVE_PATHS {
         return Err(err("Path instance limit exceeded"));
     }
+    Ok(())
+}
+
+// Install the entire subtree's path state after clone validation, before
+// publishing any nodes. Never share subscriptions or previous block events.
+pub(super) fn clone_paths(lua: &Lua, ctx: &WorldRef, copies: &[(&str,&str)]) -> mlua::Result<()> {
+    if copies.is_empty() { return Ok(()); }
+    let reg = registry(lua)?;
+    prune_paths(lua,ctx,&reg,copies.len())?;
+    let owner = world_key(ctx);
+    let mut state = reg.borrow_mut();
+    for &(source,destination) in copies {
+        let original = state.paths.get(&(owner,source.to_owned()));
+        let copy = PathRecord {
+            world: Rc::downgrade(ctx),
+            params: original.map(|r| r.params.clone()).unwrap_or_default(),
+            status: original.map_or(PathStatusKind::NoPath,|r| r.status),
+            waypoints: original.map(|r| r.waypoints.clone()).unwrap_or_default(),
+            occluded: Vec::new(),
+            checked: 0,
+        };
+        state.paths.insert((owner,destination.to_owned()),copy);
+    }
+    state.next_id = state.next_id.saturating_add(copies.len() as u64);
     Ok(())
 }
 
@@ -491,7 +549,7 @@ fn create_path_instance(
     params: AgentParameters,
 ) -> mlua::Result<(String, Value)> {
     let reg = registry(lua)?;
-    prune_paths(lua, ctx, &reg)?;
+    prune_paths(lua, ctx, &reg, 1)?;
     let wkey = world_key(ctx);
 
     let id = {
