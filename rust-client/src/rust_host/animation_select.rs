@@ -1,4 +1,5 @@
 use super::*;
+use crate::rust_host::temporal::RandomValue;
 use std::cell::Cell;
 
 #[derive(Clone, Copy, Default)]
@@ -23,6 +24,7 @@ struct Gate {
 }
 
 struct Wait {
+    weight: f64,
     rank: usize,
     trigger: bool,
     before: bool,
@@ -31,9 +33,50 @@ struct Wait {
 }
 
 struct Sequence {
+    random: Option<Box<RandomSequence>>,
     waits: Vec<Wait>,
     order: Vec<usize>,
     loops: u32,
+}
+
+struct RandomSequence {
+    initial: RandomValue,
+    rng: Cell<RandomValue>,
+    count: u32,
+}
+
+impl Sequence {
+    fn pick(&self, params: Option<&mlua::Table>) -> Option<usize> {
+        let random = self.random.as_ref()?;
+        // Weighted reservoir sampling in authored pin order. Evaluate
+        // each expression once per draw, never once per rendered frame.
+        let mut rng = random.rng.get();
+        let mut selected = None;
+        let mut scale = 0_f64;
+        let mut total = 0.;
+        for &i in &self.order {
+            let input = &self.waits[i];
+            let weight = input
+                .wire
+                .as_ref()
+                .and_then(|f| f.evaluate(params))
+                .unwrap_or(input.weight);
+            if weight <= 0. || !weight.is_finite() {
+                continue;
+            }
+            if weight > scale {
+                total *= scale / weight;
+                scale = weight;
+            }
+            let w = weight / scale;
+            total += w;
+            if selected.is_none() || rng.fraction() * total < w {
+                selected = Some(i);
+            }
+        }
+        random.rng.set(rng);
+        selected
+    }
 }
 
 pub(super) struct Selector {
@@ -52,6 +95,7 @@ impl Selector {
     pub fn new(node: &GraphNode, priority: bool, sequence: bool) -> Self {
         Self {
             sequence: sequence.then(|| Sequence {
+                random: None,
                 waits: Vec::new(),
                 order: Vec::new(),
                 loops: node
@@ -80,6 +124,23 @@ impl Selector {
                 == Some("CubicV2"),
             state: Cell::default(),
         }
+    }
+    pub fn randomize(&mut self, node: &GraphNode) -> Option<()> {
+        let seed = node
+            .attributes
+            .get("Seed")
+            .map_or(Some(-1.), Json::as_f64)?;
+        let initial = RandomValue::from_seed(seed).ok()?;
+        let count = node
+            .attributes
+            .get("PlayCount")
+            .map_or(Some(0.), Json::as_f64)? as u32;
+        self.sequence.as_mut()?.random = Some(Box::new(RandomSequence {
+            initial,
+            rng: Cell::new(initial),
+            count,
+        }));
+        Some(())
     }
     pub fn add(&mut self, link: &PoseLink) -> Option<u16> {
         let i = self.transitions.len();
@@ -123,8 +184,14 @@ impl Selector {
                     })
             };
             let mut wait = Wait {
+                weight: link
+                    .attributes
+                    .get("Weight")
+                    .and_then(Json::as_f64)
+                    .unwrap_or(1.),
                 rank: node.pins.as_ref()?.iter().position(|k| k == &link.name)?,
-                trigger: option("TransitionOverrideWaitFor", "DefaultWaitFor", "Trigger"),
+                trigger: seq.random.is_none()
+                    && option("TransitionOverrideWaitFor", "DefaultWaitFor", "Trigger"),
                 before: option(
                     "TransitionOverrideWhen",
                     "DefaultTransitionWhen",
@@ -138,7 +205,12 @@ impl Selector {
                 wire: None,
             };
             for wire in wires {
-                if wire.name != "WaitForTrigger" || wait.wire.is_some() {
+                let key = if seq.random.is_some() {
+                    "Weight"
+                } else {
+                    "WaitForTrigger"
+                };
+                if wire.name != key || wait.wire.is_some() {
                     return None;
                 }
                 wait.wire = Some(graph.formula(wire)?);
@@ -193,6 +265,9 @@ impl Selector {
     }
 
     pub fn reset(&self) {
+        if let Some(r) = self.sequence.as_ref().and_then(|s| s.random.as_ref()) {
+            r.rng.set(r.initial);
+        }
         self.state.set(State::default());
     }
     pub fn origin(&self, i: u16) -> f64 {
@@ -211,10 +286,23 @@ impl Selector {
         let mut consumed = delta;
         let mut restart = false;
         let next = if let Some(seq) = &self.sequence {
-            let mut i = s.current.unwrap_or(seq.order[0]);
+            let mut i = match s.current {
+                Some(i) => i,
+                None if seq.random.is_some() => match seq.pick(params) {
+                    Some(i) => i,
+                    None => return delta,
+                },
+                None => seq.order[0],
+            };
             let mut at = seq.order.iter().position(|j| *j == i).unwrap();
             let can_leave = |at: usize, cycles: u32| {
-                at + 1 < seq.order.len() || seq.loops == 0 || cycles + 1 < seq.loops
+                if let Some(r) = &seq.random {
+                    r.count == 0 || cycles.saturating_add(1) < r.count
+                } else {
+                    at + 1 < seq.order.len()
+                        || seq.loops == 0
+                        || cycles.saturating_add(1) < seq.loops
+                }
             };
             let wait = &seq.waits[i];
             let triggered = wait.trigger
@@ -225,12 +313,21 @@ impl Selector {
                     .unwrap_or(wait.value);
             if s.current.is_some() && can_leave(at, s.cycles) && (s.boundary || triggered) {
                 let outgoing = i;
-                at += 1;
-                if at == seq.order.len() {
-                    at = 0;
+                if seq.random.is_some() {
+                    let Some(choice) = seq.pick(params) else {
+                        self.state.set(State::default());
+                        return delta;
+                    };
+                    i = choice;
                     s.cycles = s.cycles.saturating_add(1);
+                } else {
+                    at += 1;
+                    if at == seq.order.len() {
+                        at = 0;
+                        s.cycles = s.cycles.saturating_add(1);
+                    }
+                    i = seq.order[at];
                 }
-                i = seq.order[at];
                 restart = true;
                 s.fade = Some(
                     self.transitions[if wait.before && !wait.trigger {

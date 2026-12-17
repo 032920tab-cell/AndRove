@@ -554,7 +554,12 @@ fn start_shot(player:bool) -> (Lua,WorldRef) {
 }
 
 fn sequence_graph(player:bool,gated:bool) -> (Lua,WorldRef) {
+    sequence_setup(player,gated,None)
+}
+
+fn sequence_setup(player:bool,gated:bool,seed:Option<i32>) -> (Lua,WorldRef) {
             let (lua,ctx)=setup();
+            lua.globals().set("randomSeed",seed).unwrap();
             lua.globals().set("gated",gated).unwrap();
             lua.globals().set("player",player).unwrap();
             lua.load(r#"
@@ -570,15 +575,19 @@ fn sequence_graph(player:bool,gated:bool) -> (Lua,WorldRef) {
                     w.Name,w.Value=key,v
                     return w
                 end
-                local s=node("SequenceNode")
+                local s=node(if randomSeed then "RandomSequenceNode" else "SequenceNode")
                 s:SetAttribute("DefaultTransitionDuration",0)
-                s:SetAttribute("LoopCount",1)
+                if randomSeed then
+                    s:SetAttribute("Seed",randomSeed)
+                    s:SetAttribute("PlayCount",8)
+                else s:SetAttribute("LoopCount",1) end
                 s:SetOrderedInputPinNames({"A","B","C"})
                 for _,key in {"C","A","B"} do
                     local n=node("ClipNode")
                     n:SetAttribute("AnimationId",key)
-                    if key=="C" then n:SetAttribute("PlayMode",Enum.AnimationNodePlayMode.OnceAndHold) end
+                    if randomSeed or key=="C" then n:SetAttribute("PlayMode",Enum.AnimationNodePlayMode.OnceAndHold) end
                     local input=wire(s,key,n)
+                    if randomSeed then input:SetAttribute("Weight",if key=="B" then 0 else 1) end
                     if gated and key=="A" then
                         input:SetAttribute("TransitionOverrideWaitFor",Enum.AnimationNodeWaitFor.Trigger)
                         local v=Instance.new("AnimationValueNodeDefinition",g)
@@ -617,6 +626,30 @@ fn sequence_graph(player:bool,gated:bool) -> (Lua,WorldRef) {
                 complete(&lua,name,data);
             }
             (lua,ctx)
+}
+
+#[test]
+fn random_sequence_seed_play_count_and_weight_filter_survive_frame_splits() {
+    let run=|seed,small| {
+        let (lua,ctx)=sequence_setup(false,false,Some(seed));
+        let sched=lua.app_data_ref::<scheduler::SchedulerRef>().unwrap().clone();
+        let play=|| {
+            if small { for _ in 0..144 { step(&lua,&ctx,0.125); } }
+            else { step(&lua,&ctx,18.); }
+            scheduler::step(&lua,&sched,std::time::Instant::now(),std::time::Duration::from_secs(1));
+            let events=lua.load("return table.concat(marks,'')").eval::<String>().unwrap();
+            assert_eq!(events.len(),8,"{events}");
+            assert!(!events.contains('B'));
+            events
+        };
+        let events=play();
+        lua.load("marks={};m:Play(0)").exec().unwrap();
+        assert_eq!(play(),events);
+        events
+    };
+    let first=run(42,false);
+    assert_eq!(first,run(42,true));
+    assert_ne!(first,run(17,false));
 }
 
 #[test]

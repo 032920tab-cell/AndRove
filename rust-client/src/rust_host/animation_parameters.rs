@@ -469,10 +469,12 @@ impl LocalGraph {
                     let id = node.attributes.get("AnimationId")?.as_str().filter(|s| !s.is_empty())?;
                     return Some(GraphSource { id: id.to_owned(), rate, factors, masks, root_mask, blend: None, window: ClipWindow::parse(node)?, offset: Default::default() });
                 }
-                ty @ ("Blend1DNode" | "Blend2DNode" | "OverNode" | "AddNode" | "SubtractNode" | "OneShotNode" | "SelectNode" | "PrioritySelectNode" | "SequenceNode") => {
+                ty @ ("Blend1DNode" | "Blend2DNode" | "OverNode" | "AddNode" | "SubtractNode" | "OneShotNode" | "SelectNode" | "PrioritySelectNode" | "SequenceNode" | "RandomSequenceNode") => {
                     let priority=ty=="PrioritySelectNode";
-                    let sequence=ty=="SequenceNode";
+                    let random=ty=="RandomSequenceNode";
+                    let sequence=ty=="SequenceNode" || random;
                     let mut selector=(ty=="SelectNode" || priority || sequence).then(||Box::new(select::Selector::new(node,priority,sequence)));
+                    if random { selector.as_mut()?.randomize(node)?; }
                     let planar = ty == "Blend2DNode";
                     let mut shot = (ty=="OneShotNode").then(||Box::new(shot::Shot::new(node)));
                     let mode = shot.as_ref().and_then(|_| shot::choice(node,"BlendMode","AnimationNodeBlendMode"));
