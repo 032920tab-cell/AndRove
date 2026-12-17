@@ -844,6 +844,12 @@ fn ray_snapshot_with_edits(
 // Projected nodes may still require the ordinary property decoder.
 fn terrain_geometry<'a>(w: &'a world::World, id: &str) -> mlua::Result<std::borrow::Cow<'a, Json>> {
     use std::borrow::Cow;
+    if !w.nodes.is_materialized(id) {
+        return w.nodes.projected(id)
+            .and_then(|p| p.raw().property("CollisionGeometry"))
+            .map(Cow::Owned)
+            .ok_or_else(|| err("Terrain collision geometry is unavailable"));
+    }
     if let Some(data) = w.nodes.get(id).and_then(|n| {
         n.local_overrides.get("CollisionGeometry").or_else(|| n.properties.get("CollisionGeometry"))
     }) {
@@ -3155,6 +3161,74 @@ fn cast_ray_selected(
 }
 
 #[allow(clippy::too_many_arguments)]
+pub(super) fn ray_terrain(
+    ctx: &WorldRef,
+    world: &world::World,
+    id: &str,
+    origin: [f64; 3],
+    direction: [f64; 3],
+    cur_limit: f64,
+    ignore_water: bool,
+    blocked_origin: Option<&mut bool>,
+    work: &mut usize,
+) -> mlua::Result<Option<(f64, [f64; 3], Json)>> {
+    let sparse_hit = terrain_voxels::raycast_terrain_grid(
+        ctx,
+        id,
+        origin,
+        direction,
+        cur_limit,
+        ignore_water,
+        work,
+    )?;
+    let snap_limit = sparse_hit.as_ref().map_or(cur_limit, |(t, _, _)| *t);
+    let snap_hit = match terrain_geometry(world, id)
+    {
+        Ok(data) => match data.get("kind").and_then(Json::as_str) {
+            Some("voxel_grid") => ray_snapshot_with_edits(
+                &data,
+                origin,
+                direction,
+                snap_limit,
+                ignore_water,
+                work,
+                |point, normal| terrain_voxels::edited_ray_class(
+                    ctx, id, point, normal, ignore_water,
+                ),
+            )?.map(|(t, n, mat)| {
+                let code = mat["$enum"]["value"].as_i64().unwrap_or(256);
+                let resolved = terrain_materials::QuerySlots::read(world, id).snapshot_code(code);
+                let material = if resolved == code { mat } else {
+                    json!({"$enum":{"type":"Material","value":resolved}})
+                };
+                (t, n, material)
+            }),
+            Some("triangle_mesh") => {
+                let hit = ray_mesh(ctx, id, &data, origin, direction, snap_limit, false,
+                    blocked_origin, work)?;
+                hit.map(
+                    |(t, n)| {
+                        (t, n, data.get("material").cloned().unwrap_or(Json::Null))
+                    },
+                )
+            }
+            _ => {
+                return Err(err(
+                    "ray query Terrain collision geometry is unavailable",
+                ))
+            }
+        },
+        Err(_) => None,
+    };
+    Ok(match (sparse_hit, snap_hit) {
+        (Some(a), Some(b)) => Some(if b.0 < a.0 { b } else { a }),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
 fn cast_ray_rows<'a>(
     ctx: &WorldRef,
     world: &world::World,
@@ -3307,62 +3381,12 @@ fn cast_ray_rows<'a>(
                     if cf.require_clear_origin && terrain_voxels::solid_at(ctx, world, id, origin) {
                         return Ok(RayScan::Blocked);
                     }
-                    let sparse_hit = terrain_voxels::raycast_terrain_grid(
-                        ctx,
-                        id,
-                        origin,
-                        direction,
-                        cur_limit,
-                        cf.ignore_water,
-                        work,
+                    let mut blocked = false;
+                    let hit = ray_terrain(
+                        ctx, world, id, origin, direction, cur_limit, cf.ignore_water,
+                        cf.require_clear_origin.then_some(&mut blocked), work,
                     )?;
-                    let snap_limit = sparse_hit.as_ref().map_or(cur_limit, |(t, _, _)| *t);
-                    let snap_hit = match terrain_geometry(world, id)
-                    {
-                        Ok(data) => match data.get("kind").and_then(Json::as_str) {
-                            Some("voxel_grid") => ray_snapshot_with_edits(
-                                &data,
-                                origin,
-                                direction,
-                                snap_limit,
-                                cf.ignore_water,
-                                work,
-                                |point, normal| terrain_voxels::edited_ray_class(
-                                    ctx, id, point, normal, cf.ignore_water,
-                                ),
-                            )?.map(|(t, n, mat)| {
-                                let code = mat["$enum"]["value"].as_i64().unwrap_or(256);
-                                let resolved = terrain_materials::QuerySlots::read(world, id).snapshot_code(code);
-                                let material = if resolved == code { mat } else {
-                                    json!({"$enum":{"type":"Material","value":resolved}})
-                                };
-                                (t, n, material)
-                            }),
-                            Some("triangle_mesh") => {
-                                let mut blocked = false;
-                                let hit = ray_mesh(ctx, id, &data, origin, direction, snap_limit, false,
-                                    cf.require_clear_origin.then_some(&mut blocked), work)?;
-                                if blocked { return Ok(RayScan::Blocked); }
-                                hit.map(
-                                    |(t, n)| {
-                                        (t, n, data.get("material").cloned().unwrap_or(Json::Null))
-                                    },
-                                )
-                            }
-                            _ => {
-                                return Err(err(
-                                    "ray query Terrain collision geometry is unavailable",
-                                ))
-                            }
-                        },
-                        Err(_) => None,
-                    };
-                    let hit = match (sparse_hit, snap_hit) {
-                        (Some(a), Some(b)) => Some(if b.0 < a.0 { b } else { a }),
-                        (Some(a), None) => Some(a),
-                        (None, Some(b)) => Some(b),
-                        (None, None) => None,
-                    };
+                    if blocked { return Ok(RayScan::Blocked); }
                     if let Some((distance, normal, material)) = hit {
                         if better(distance, id, &best) {
                             let material = if material.is_null() { plastic_material() } else { material };

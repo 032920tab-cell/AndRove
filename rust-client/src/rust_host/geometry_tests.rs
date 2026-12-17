@@ -2999,6 +2999,42 @@ fn navigation_culls_remote_mesh_faces_before_budgeting_local_walls() -> mlua::Re
 }
 
 #[test]
+fn camera_cutoff_tracks_solid_terrain_edits_water_and_nearer_parts() -> mlua::Result<()> {
+    let (lua, _) = spatial_test_world(vec![json!({
+        "id":"terrain","class_name":"Terrain","name":"Terrain","parent":"ws",
+        "properties":{"CollisionGeometry":{
+            "kind":"voxel_grid","origin":[0,0,0],"cell_size":[4,4,4],
+            "dimensions":[1,1,1],"occupancy":[true],"materials":[896]
+        }}
+    })]);
+    lua.load(r#"
+        local cam = Instance.new("Camera", workspace)
+        cam.Focus = CFrame.new(2,2,-8)
+        cam.CFrame = CFrame.new(2,2,12)
+        local t, m = workspace.Terrain, Enum.Material
+        local function check(expected, ignore)
+            local d = cam:GetLargestCutoffDistance(ignore or {})
+            assert(math.abs(d-expected)<.001, "expected "..expected.." got "..d)
+        end
+        check(12)
+        check(0, {t})
+        t:FillBlock(CFrame.new(2,2,-2), Vector3.new(4,4,4), m.Water)
+        check(12)
+        t:FillBlock(CFrame.new(2,2,2), Vector3.new(4,4,4), m.Air)
+        check(0)
+        t:FillBlock(CFrame.new(2,2,6), Vector3.new(4,4,4), m.Rock)
+        check(8)
+        local p = Instance.new("Part", workspace)
+        p.Anchored = true
+        p.Size = Vector3.new(2,2,2)
+        p.CFrame = CFrame.new(2,2,0)
+        check(13)
+        check(8, {p})
+        check(0, {workspace})
+    "#).exec()
+}
+
+#[test]
 fn camera_round_parts_match_physical_raycast_radii() -> mlua::Result<()> {
     let (lua, _) = spatial_test_world(vec![]);
     lua.load(r#"

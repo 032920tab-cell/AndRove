@@ -2573,6 +2573,7 @@ fn get_largest_cutoff_distance(
         let mut ray_aabb = CamAabb::from_segment(origin, target);
         let mut hit_dist: Option<f64> = None;
         let mut mesh_work = 0;
+        let mut terrain = Vec::new();
 
         for part_id in w.nodes.ids() {
             if part_id == root || !w.nodes.is_live(part_id) {
@@ -2581,6 +2582,16 @@ fn get_largest_cutoff_distance(
             let Some(class_name) = w.nodes.class_name(part_id) else {
                 continue;
             };
+            // Terrain has no part pose. Limit voxel traversal to the segment
+            // left over after finding the nearest ordinary part.
+            if class_name == "Terrain" {
+                if in_root_fast(&w, part_id, &root, &mut membership)
+                    && !is_ignored_fast(&w, part_id, &ignore)
+                {
+                    terrain.push(part_id);
+                }
+                continue;
+            }
             let kind = cam_part_kind(class_name);
             if kind == CamPartKind::NotCandidate {
                 continue;
@@ -2637,6 +2648,14 @@ fn get_largest_cutoff_distance(
                     ray_aabb = CamAabb::from_segment(origin, end);
                     hit_dist = Some(t);
                 }
+            }
+        }
+        for id in terrain {
+            if let Some((t, _, _)) = super::geometry::ray_terrain(
+                ctx, &w, id, origin, unit_dir, cur_limit, true, None, &mut mesh_work,
+            )? {
+                cur_limit = t;
+                hit_dist = Some(t);
             }
         }
         hit_dist
