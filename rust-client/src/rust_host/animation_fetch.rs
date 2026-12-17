@@ -136,7 +136,13 @@ fn getter(lua: &Lua, ctx: &WorldRef, id: &str, class: &str, evaluator: bool) -> 
             if let Some(failure) = store.animation_errors.get(&reference) {
                 return Err(err(failure));
             }
-            request_animation(&mut store, &ctx, &reference)
+            let requested = request_animation(&mut store, &ctx, &reference);
+            // Existing requests and cached clips still work at capacity.
+            // A rejected request has no producer to wake a parked coroutine.
+            if !requested && !store.animation_requested.contains(&reference) {
+                return Err(err("animation asset request limit exceeded"));
+            }
+            requested
         };
         if requested {
             content_status::publish(lua, &ctx, &reference, content_status::Status::Loading)?;
@@ -206,15 +212,7 @@ pub(super) fn step(lua: &Lua) -> mlua::Result<()> {
         return Ok(());
     };
     let mut queue = std::mem::take(&mut state.borrow_mut().pending);
-    if let Some(pending) = queue.front() {
-        world::expand_frame_poses(&pending.world);
-    }
-    let mut bytes = queue
-        .front()
-        .map(|p| serde_json::to_vec(&p.world.borrow().effects).map(|v| v.len()))
-        .transpose()
-        .map_err(mlua::Error::external)?
-        .unwrap_or(0);
+    let mut measured = None;
     let mut waiting = 0;
     let outcome = (|| {
         for _ in 0..NODES_PER_FRAME {
@@ -271,7 +269,15 @@ pub(super) fn step(lua: &Lua) -> mlua::Result<()> {
             };
             // Deadlines and cancellation above still run when unrelated effects
             // fill the frame. Only construction and cleanup consume this budget.
-            if bytes + 72 * 1024 > BYTES_PER_FRAME {
+            // Keep idle frames compact. Only builders append mutations, so
+            // measure the frame once, when the first builder becomes ready.
+            if measured.is_none() {
+                world::expand_frame_poses(&pending.world);
+                measured = Some(crate::json_bounds::serialized_len(&pending.world.borrow().effects)
+                    .map_err(mlua::Error::external)?);
+            }
+            let bytes = measured.as_mut().unwrap();
+            if *bytes + 72 * 1024 > BYTES_PER_FRAME {
                 queue.push_back(pending);
                 waiting += 1;
                 if waiting >= queue.len() {
@@ -309,9 +315,7 @@ pub(super) fn step(lua: &Lua) -> mlua::Result<()> {
                 .and_then(Json::as_array)
                 .and_then(|rows| rows.last())
             {
-                bytes += serde_json::to_vec(row)
-                    .map_err(mlua::Error::external)?
-                    .len();
+                *bytes += crate::json_bounds::encoded_len(row) + 1;
             }
             if !done {
                 queue.push_back(pending);

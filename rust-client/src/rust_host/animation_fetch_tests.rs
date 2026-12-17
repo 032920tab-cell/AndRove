@@ -650,6 +650,41 @@ fn failures_and_timeouts_are_catchable_and_late_results_do_not_resume_twice() {
         .unwrap();
 }
 #[test]
+fn saturated_registry_rejects_new_fetch_without_parking_or_blocking_an_existing_clip() {
+    let (lua, ctx, scheduler) = setup();
+    start(&lua, &scheduler, r#"
+        provider = game:GetService("AnimationClipProvider")
+        first = provider:GetAnimationClipAsync("asset")
+    "#);
+    ensure_store(&lua).animation_requested.extend((1..4096).map(|i| i.to_string()));
+    start(&lua, &scheduler, r#"
+        ok,reason = pcall(provider.GetAnimationClipAsync, provider, "overflow")
+    "#);
+    lua.load("assert(ok == false and string.find(tostring(reason),'request limit'))").exec().unwrap();
+    assert_eq!(state(&lua).borrow().pending.len(), 1);
+    complete(&lua, fixture());
+    finish(&lua, &ctx, &scheduler);
+    start(&lua, &scheduler, "second = provider:GetAnimationClipAsync('asset')");
+    finish(&lua, &ctx, &scheduler);
+    lua.load("assert(first and second and first ~= second)").exec().unwrap();
+}
+
+#[test]
+fn waiting_for_clip_does_not_expand_frame_journal_until_building() {
+    let (lua, ctx, scheduler) = setup();
+    start(&lua, &scheduler, r#"result=game:GetService("AnimationClipProvider"):GetAnimationClipAsync("asset")"#);
+    world::internal_frame(&ctx, || {
+        step(&lua).unwrap();
+        assert!(ctx.borrow().numeric_poses());
+        complete(&lua, fixture());
+        step(&lua).unwrap();
+        assert!(!ctx.borrow().numeric_poses());
+    });
+    finish(&lua, &ctx, &scheduler);
+    lua.load("assert(result)").exec().unwrap();
+}
+
+#[test]
 fn concurrent_waiters_share_a_request_and_enforce_the_pending_limit() {
     let (lua, ctx, scheduler) = setup();
     for _ in 0..32 {
