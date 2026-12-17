@@ -1,6 +1,7 @@
 //! Teleport feedback. Keep only local retry metadata, never server access codes.
 use super::*;
 use crate::{
+    live_runtime::TeleportPayload,
     runtime_owner::Runtime,
     rust_host::{enums, signals},
 };
@@ -91,21 +92,32 @@ pub(super) fn track(
 }
 
 impl Runtime {
-    pub(crate) fn export_teleport_settings(&mut self) -> Result<Option<Json>, String> {
+    pub(crate) fn export_teleport_settings(&mut self) -> Result<Option<TeleportPayload>, String> {
         self.with_host_world(|lua, ctx| {
-            Ok(with_teleport_service_state(lua, ctx, |state| {
-                (!state.settings.is_empty()).then(|| Json::Object(state.settings.iter()
-                    .map(|(key, value)| (key.clone(), value.as_ref().clone())).collect()))
-            }))
-        }).map(Option::flatten)
+            let (settings, gui) = with_teleport_service_state(lua, ctx, |state| {
+                (state.settings.clone(), state.teleport_gui.clone())
+            });
+            let screen = gui.as_deref().and_then(|id| teleport_screen::capture(ctx, id));
+            // An empty handoff still represents an arrival, unlike a fresh join.
+            Ok(TeleportPayload {
+                screen,
+                settings: settings.iter()
+                    .map(|(key, value)| (key.clone(), value.as_ref().clone())).collect(),
+            })
+        })
     }
 
-    pub(crate) fn import_teleport_settings(&mut self, settings: Json) -> Result<(), String> {
-        let Json::Object(settings) = settings else { return Ok(()) };
+    pub(crate) fn import_teleport_settings(&mut self, payload: TeleportPayload) -> Result<(), String> {
         self.with_host_world(|lua, ctx| {
             with_teleport_service_state(lua, ctx, |state| {
+                state.arrival_data.get_or_insert(Json::Null);
+                if state.arriving_gui.is_none() && state.arriving_screen.is_none() {
+                    if let Some(bytes) = payload.screen {
+                        state.arriving_screen = serde_json::from_slice(&bytes).ok();
+                    }
+                }
                 let target = Rc::make_mut(&mut state.settings);
-                for (key, value) in settings {
+                for (key, value) in payload.settings {
                     if target.len() >= MAX_TELEPORT_SETTINGS { break; }
                     target.entry(key).or_insert_with(|| Rc::new(value));
                 }

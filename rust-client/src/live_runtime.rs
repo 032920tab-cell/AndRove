@@ -58,7 +58,12 @@ impl crate::rust_host::client_data::BadgeAwardReader for SessionAwards {
 
 /// Owned by one launch, never by the process or a public session report.
 #[derive(Clone, Default)]
-pub struct TeleportSettings(Arc<Mutex<Option<(u64, i64, Value)>>>);
+pub struct TeleportSettings(Arc<Mutex<Option<(u64, i64, TeleportPayload)>>>);
+
+pub(crate) struct TeleportPayload {
+    pub settings: serde_json::Map<String, Value>,
+    pub screen: Option<Box<[u8]>>,
+}
 
 #[derive(Clone)]
 pub struct RuntimeConfig {
@@ -4274,7 +4279,13 @@ mod tests {
         source.bind_teleport_scope(7, 123);
         let mut vm = create(&source);
         let reply = vm.call(json!({"op":"execute","timeout_ms":500,"source":r#"
-            game:GetService("TeleportService"):SetTeleportSetting("route",{level=4})
+            local ts = game:GetService("TeleportService")
+            ts:SetTeleportSetting("route",{level=4})
+            local screen = Instance.new("ScreenGui")
+            screen.Name = "Handoff"
+            Instance.new("TextLabel", screen).Text = "Arriving"
+            Instance.new("ObjectValue", screen)
+            ts:SetTeleportGui(screen)
         "#})).unwrap();
         successful(&reply).unwrap();
         for (user, universe, expected) in [(7,123,4), (7,124,0), (8,123,0), (7,0,0)] {
@@ -4283,12 +4294,54 @@ mod tests {
             target.bind_teleport_scope(user, universe);
             let mut next = create(&target);
             let reply = next.call(json!({"op":"execute","timeout_ms":500,"source":r#"
-                local route=game:GetService("TeleportService"):GetTeleportSetting("route")
-                return route and route.level or 0
+                local ts = game:GetService("TeleportService")
+                local route = ts:GetTeleportSetting("route")
+                local screen = ts:GetArrivingTeleportGui()
+                assert(ts:GetTeleportGui() == nil)
+                if screen then
+                    assert(screen.Name == "Handoff" and screen.Parent == nil)
+                    assert(#screen:GetChildren() == 1 and screen.TextLabel.Text == "Arriving")
+                    assert(ts:GetArrivingTeleportGui() == screen)
+                end
+                return route and route.level or 0, screen ~= nil
             "#})).unwrap();
             successful(&reply).unwrap();
             assert_eq!(reply["values"][0].as_f64(), Some(expected as f64));
-            assert!(create(&source).export_teleport_settings().unwrap().is_none());
+            assert_eq!(reply["values"][1], expected != 0);
+            // An arriving screen isn't automatically the next outgoing one.
+            if let Some(payload) = next.export_teleport_settings().unwrap() {
+                assert!(payload.screen.is_none());
+            }
+            let empty = create(&source).export_teleport_settings().unwrap().unwrap();
+            assert!(empty.settings.is_empty() && empty.screen.is_none());
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "rust-host")]
+    fn teleport_settings_are_scoped_even_for_empty_arrivals() {
+        let mut config = RuntimeConfig::owned_fixture("").with_teleport_settings(TeleportSettings::default());
+        config.bind_teleport_scope(7, 123);
+        let mut snapshot: Value = serde_json::from_str(include_str!(
+            "../../tools/fixtures/rust-rewrite/compact/snapshot.json"
+        )).unwrap();
+        snapshot["initial_replication_complete"] = json!(true);
+        let mut source = config.create_vm(snapshot.clone(), None).unwrap();
+        config.save_teleport_settings(&mut source);
+        for expected in [1., 0.] {
+            let mut next = config.create_vm(snapshot.clone(), None).unwrap();
+            let reply = next.call(json!({"op":"execute","timeout_ms":500,"source":r#"
+                _G.arrivals = 0
+                game:GetService("TeleportService").LocalPlayerArrivedFromTeleport:Connect(function(gui,data)
+                    assert(gui == nil and data == nil)
+                    _G.arrivals += 1
+                end)
+            "#})).unwrap();
+            successful(&reply).unwrap();
+            for _ in 0..3 { next.step_frame().unwrap(); }
+            let reply = next.call(json!({"op":"execute","timeout_ms":500,"source":"return _G.arrivals"})).unwrap();
+            successful(&reply).unwrap();
+            assert_eq!(reply["values"][0].as_f64(), Some(expected));
         }
     }
 
