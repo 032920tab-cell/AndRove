@@ -212,6 +212,11 @@ impl OwnedLinear {
             if dimensions == 2 && normal == [0.;3] { return None; }
             mul_mat(&basis,&axes(primary,cross3(normal,primary),normal))
         } else { basis };
+        // Projection uses the transpose as the inverse. Remove packed
+        // attachment scale drift once, before accumulating any impulses.
+        if frame.axes != IDENTITY_ROT {
+            frame.axes = orthonormalize(frame.axes);
+        }
         let limit = caps.map_or(Limit::Magnitude(cap), Limit::Axes);
         Some(Self { drive: Drive { frame, dimensions, target, limit }, support, reference_spin:[0.;3] })
     }
