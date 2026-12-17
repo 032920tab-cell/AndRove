@@ -166,6 +166,50 @@ fn path_monitor_ignores_rig_motion_but_tracks_links_and_reparenting() -> mlua::R
 }
 
 #[test]
+fn path_monitor_skips_ui_churn_but_not_obstacle_subtrees() -> mlua::Result<()> {
+    let (lua, ctx, _) = crate::rust_host::pathfinding_tests::setup();
+    let mut monitor = Monitor::default();
+    monitor.sample(&ctx.borrow());
+    let initial = monitor.revision;
+    lua.load(r#"
+        hud=Instance.new("ScreenGui",workspace)
+        label=Instance.new("TextLabel",hud)
+        label.Text="score"
+    "#).exec()?;
+    monitor.sample(&ctx.borrow());
+    assert_eq!(monitor.revision,initial,"HUD creation");
+    lua.load("label:Destroy(); hud.Parent=nil").exec()?;
+    monitor.sample(&ctx.borrow());
+    assert_eq!(monitor.revision,initial,"HUD removal");
+    lua.load(r#"
+        group=Instance.new("Folder",hud)
+        wall=Instance.new("Part",group)
+        wall.Anchored=true
+    "#).exec()?;
+    monitor.sample(&ctx.borrow());
+    let detached = monitor.revision;
+    lua.load("hud.Parent=workspace").exec()?;
+    monitor.sample(&ctx.borrow());
+    assert_eq!(monitor.revision,detached+1,"nested wall added");
+    lua.load("hud.Parent=nil").exec()?;
+    monitor.sample(&ctx.borrow());
+    assert_eq!(monitor.revision,detached+2,"nested wall removed");
+    lua.load("hud.Parent=workspace").exec()?;
+    monitor.sample(&ctx.borrow());
+    let active = monitor.revision;
+    lua.load("Instance.new('TextLabel',hud); wall.Position=Vector3.xAxis*12").exec()?;
+    monitor.sample(&ctx.borrow());
+    assert_eq!(monitor.revision,active+1,"UI insertion masked a wall move");
+    lua.load("group.Parent=nil").exec()?;
+    monitor.sample(&ctx.borrow());
+    let empty = monitor.revision;
+    lua.load("hud.Parent=nil").exec()?;
+    monitor.sample(&ctx.borrow());
+    assert_eq!(monitor.revision,empty,"former obstacle container still marked dirty");
+    Ok(())
+}
+
+#[test]
 fn path_monitor_skips_recoloring_but_not_motion_or_collision_changes() {
     let (lua, ctx, _sched) = crate::rust_host::pathfinding_tests::setup();
     lua.load("wall=Instance.new('Part',workspace); wall.Anchored=true").exec().unwrap();
@@ -217,7 +261,7 @@ pub(super) struct Monitor {
     elapsed: f64,
     world: usize,
     cursor: Option<world::SyncCursor>,
-    header: u64,
+    header: Option<world::HeaderMark>,
     revision: u64,
     rigs: Option<Box<RigFilter>>,
     #[cfg(test)]
@@ -277,6 +321,28 @@ impl RigFilter {
 }
 
 impl Monitor {
+    // A container move only journals the container. Inspect its descendants
+    // before dismissing a cosmetic edit. Fall back to rechecking routes on
+    // large changes, missing records, or an expired header journal.
+    fn hierarchy_changed(world: &World, mark: world::HeaderMark) -> bool {
+        let nodes = &world.nodes;
+        let relevant = |id: &str| nodes.class_name(id).is_none_or(|class| {
+            matches!(class, "Workspace" | "WorldModel" | "Terrain" | "Humanoid"
+                | "PathfindingLink" | "PathfindingModifier")
+                || world::class_is_a_pub(class,"BasePart")
+                || world::class_is_a_pub(class,"Attachment")
+        });
+        let mut remaining = 256;
+        nodes.header_changes_since(mark, |id| {
+            if remaining == 0 || relevant(id) { return true; }
+            remaining -= 1;
+            let Some(children) = world::indexed_subtree(world,id,remaining) else { return true };
+            if children.len() > remaining { return true; }
+            remaining -= children.len();
+            children.iter().any(|child| relevant(child))
+        }) != Some(false)
+    }
+
     pub(super) fn storage_bytes(&self, owner: usize) -> usize {
         if self.world != owner { return 0; }
         self.rigs.as_ref().map_or(0, |rigs| rigs.storage_bytes())
@@ -289,8 +355,8 @@ impl Monitor {
         // thousands of brushes between samples. None means no spatial proof.
         let mut edits: Option<Bounds> = None;
         let nodes = &world.nodes;
-        let header = nodes.header_epoch();
-        let mut dirty = header != self.header;
+        let header = nodes.header_mark();
+        let mut dirty = self.header.is_none_or(|mark| mark != header && Self::hierarchy_changed(world,mark));
         let mut reset_rigs = dirty;
         let prior_entries = self.rigs.as_ref().map(|rigs| rigs.ancestry.len());
         if !dirty {
@@ -348,7 +414,7 @@ impl Monitor {
         if dirty || edits.is_some() {
             self.revision = self.revision.wrapping_add(1).max(1);
         }
-        self.header = header;
+        self.header = Some(header);
         self.cursor = Some(nodes.sync_cursor());
         if dirty { None } else { edits }
     }
