@@ -206,11 +206,9 @@ fn read_block(
     region.check_work(ctx, id)?;
     with_grid(ctx, id, |grid| {
         let w = ctx.borrow();
-        let pool = water::editable_pool(ctx, id);
-        let source = snapshot::Snapshot::read(&w, id)
-            .or_else(|| pool.as_ref().and_then(snapshot::Snapshot::decode));
+        let read = water::reader(ctx, &w, id, grid);
         channel_tables(lua, region.size, requested, |x, y, z| {
-            Cell::from_voxel(snapshot::lookup(grid, source.as_ref(), region.at(x, y, z)).as_ref())
+            Cell::from_voxel(read(region.at(x, y, z)).as_ref())
         })
     })
 }

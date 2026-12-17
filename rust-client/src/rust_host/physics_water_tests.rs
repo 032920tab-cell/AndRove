@@ -619,11 +619,10 @@ fn welded_force_sensors_follow_terrain_collision_switch() {
     }
 }
 
-#[test]
-fn closed_terrain_water_mesh_displaces_only_inside_the_shell() {
+fn pool_geometry(centers: [i32; 2]) -> Json {
     let mut vertices = Vec::new();
     let mut triangles = Vec::new();
-    for x in [-8, 8] {
+    for x in centers {
         let base = vertices.len();
         for [dx,y,z] in [[-4,8,-4],[4,8,-4],[4,24,-4],[-4,24,-4],
                          [-4,8,4],[4,8,4],[4,24,4],[-4,24,4]] {
@@ -634,8 +633,32 @@ fn closed_terrain_water_mesh_displaces_only_inside_the_shell() {
             triangles.push(face.map(|i| i+base));
         }
     }
-    let mut data = json!({"kind":"triangle_mesh","material":2048,
-        "vertices":vertices,"triangles":triangles});
+    json!({"kind":"triangle_mesh","material":2048,"vertices":vertices,"triangles":triangles})
+}
+
+#[test]
+fn closed_terrain_water_mesh_reads_distant_pools_and_partial_shores() {
+    let (lua, ctx, _) = tests::setup_world(vec![json!({
+        "id":"pond","class_name":"Terrain","name":"Terrain","parent":"ws","server_owned":true,
+        "properties":{"CanCollide":true,"CollisionGeometry":pool_geometry([-8, 100002])}
+    })]);
+    lua.load(format!("{SETUP}\n{}",r#"
+        local r=Region3.new(v(99996,12,-4),v(100012,16,0))
+        local m,o=t:ReadVoxels(r,4)
+        local c=t:ReadVoxelChannels(r,4,{"LiquidOccupancy"})
+        for x,value in ipairs({.5,1,.5,0}) do
+            assert(m[x][1][1]==(value>0 and Enum.Material.Water or Enum.Material.Air))
+            near(o[x][1][1],value,.003)
+            near(c.LiquidOccupancy[x][1][1],value,.003)
+        end
+        assert(t:CountCells()==40,t:CountCells())
+    "#)).exec().unwrap();
+    assert_eq!(geometry::terrain_geometry(&ctx.borrow(),"pond").unwrap()["kind"], "triangle_mesh");
+}
+
+#[test]
+fn closed_terrain_water_mesh_displaces_only_inside_the_shell() {
+    let mut data = pool_geometry([-8, 8]);
     let (lua, ctx, _) = tests::setup_world(vec![json!({
         "id":"pond","class_name":"Terrain","name":"Terrain","parent":"ws","server_owned":true,
         "properties":{"CanCollide":true,"CollisionGeometry":data}

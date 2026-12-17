@@ -7318,11 +7318,9 @@ pub(crate) mod terrain_voxels {
         let base = world_to_cell_coords(pos)?;
         Ok(with_grid(ctx, terrain_id, |opt_grid| {
             let w = ctx.borrow();
-            let pool = water::editable_pool(ctx, terrain_id);
-            let source = snapshot::Snapshot::read(&w, terrain_id)
-                .or_else(|| pool.as_ref().and_then(snapshot::Snapshot::decode));
+            let read = water::reader(ctx, &w, terrain_id, opt_grid);
             let matches_pref = |c: [i32; 3]| {
-                let voxel = snapshot::lookup(opt_grid, source.as_ref(), c);
+                let voxel = read(c);
                 if prefer_solid {
                     voxel.is_some_and(|v| v.material != MATERIAL_WATER)
                 } else {
@@ -8043,9 +8041,7 @@ pub(crate) mod terrain_voxels {
 
         with_grid(ctx, id, |opt_grid| -> mlua::Result<()> {
             let w=ctx.borrow();
-            let pool = water::editable_pool(ctx, id);
-            let source = snapshot::Snapshot::read(&w,id)
-                .or_else(|| pool.as_ref().and_then(snapshot::Snapshot::decode));
+            let read = water::reader(ctx, &w, id, opt_grid);
             for ix in 0..nx {
                 let mat_x = lua.create_table_with_capacity(ny, 0)?;
                 let occ_x = lua.create_table_with_capacity(ny, 0)?;
@@ -8058,7 +8054,7 @@ pub(crate) mod terrain_voxels {
                             c_min[1] + iy as i32,
                             c_min[2] + iz as i32,
                         ];
-                        if let Some(v) = snapshot::lookup(opt_grid,source.as_ref(),cell) {
+                        if let Some(v) = read(cell) {
                             let mv = if let Some((_, cached)) =
                                 mat_cache.iter().find(|(code, _)| *code == v.material)
                             {

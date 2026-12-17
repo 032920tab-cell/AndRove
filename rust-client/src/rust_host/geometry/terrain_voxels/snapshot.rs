@@ -209,10 +209,6 @@ impl<'a> Snapshot<'a> {
             .local_overrides
             .get("CollisionGeometry")
             .or_else(|| node.properties.get("CollisionGeometry"))?;
-        Self::decode(data)
-    }
-
-    pub(super) fn decode(data: &'a Json) -> Option<Self> {
         if data["kind"] != "voxel_grid" {
             return None;
         }
@@ -458,9 +454,8 @@ pub(super) fn visit_unedited(
     mut emit: impl FnMut([i32; 3], Voxel) -> mlua::Result<()>,
 ) -> mlua::Result<()> {
     let w = ctx.borrow();
-    let pool = water::editable_pool(ctx, id);
-    let Some(source) = Snapshot::read(&w, id).or_else(|| pool.as_ref().and_then(Snapshot::decode)) else {
-        return Ok(());
+    let Some(source) = Snapshot::read(&w, id) else {
+        return water::visit_pools(ctx, id, grid, min, max, emit);
     };
     let Some([xs, ys, zs]) = checked_ranges(&source, min, max)? else {
         return Ok(());

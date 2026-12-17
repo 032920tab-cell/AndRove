@@ -176,7 +176,7 @@ fn tanks(ctx: &WorldRef, id: &str) -> Option<std::rc::Rc<[Tank]>> {
 
 // Represent exactly grid-aligned pools as native snapshots for voxel edits.
 // Never round a shoreline or allocate a dense grid across an unbounded gap.
-pub(super) fn editable_pool(ctx: &WorldRef, id: &str) -> Option<Json> {
+fn editable_pool(ctx: &WorldRef, id: &str) -> Option<Json> {
     let boxes = tanks(ctx, id)?;
     let (mut low, mut high) = *boxes.first()?;
     for &(a,b) in boxes.iter() {
@@ -205,6 +205,73 @@ pub(super) fn editable_pool(ctx: &WorldRef, id: &str) -> Option<Json> {
         "dimensions":dims,"material":MATERIAL_WATER});
     data["occupancy"] = Json::Array(occupied);
     Some(data)
+}
+
+fn overlap((a,b): Tank, cell: [i32;3]) -> f64 {
+    let mut volume = 1.;
+    for i in 0..3 {
+        let low = f64::from(cell[i])*CELL_SIZE;
+        let span = b[i].min(low+CELL_SIZE) - a[i].max(low);
+        if span <= 0. { return 0.; }
+        volume *= span;
+    }
+    volume
+}
+
+fn water_cell(volume: f64) -> Option<Voxel> {
+    let amount = (volume * 255. / CELL_SIZE.powi(3)).round() as u8;
+    (amount > 0).then(|| Voxel::new(MATERIAL_WATER, amount))
+}
+
+// Resolve the source once per read. Sparse edits override the mesh, and
+// disjoint portions of a shoreline can occupy the same four-stud cell.
+pub(super) fn reader<'a>(
+    ctx: &WorldRef, w: &'a world::World, id: &str, grid: Option<&'a TerrainGrid>,
+) -> impl Fn([i32;3]) -> Option<Voxel> + 'a {
+    let source = Snapshot::read(w, id);
+    let pools = if source.is_none() { tanks(ctx,id) } else { None };
+    move |cell| snapshot::lookup(grid,source.as_ref(),cell).or_else(|| {
+        water_cell(pools.as_ref()?.iter().map(|&tank| overlap(tank,cell)).sum())
+    })
+}
+
+pub(super) fn visit_pools(
+    ctx: &WorldRef, id: &str, grid: Option<&TerrainGrid>, min: [i32;3], max: [i32;3],
+    mut emit: impl FnMut([i32;3],Voxel) -> mlua::Result<()>,
+) -> mlua::Result<()> {
+    let Some(pools) = tanks(ctx,id) else { return Ok(()) };
+    let mut partial = HashMap::new();
+    let mut budget = snapshot::MAX_INTERSECTIONS;
+    for &(a,b) in pools.iter() {
+        let ranges = [0,1,2].map(|i| {
+            min[i].max((a[i]/CELL_SIZE).floor() as i32)..max[i].min((b[i]/CELL_SIZE).ceil() as i32)
+        });
+        if ranges.iter().any(|r| r.is_empty()) { continue; }
+        let work = ranges.iter().fold(1u64, |n,r| n.saturating_mul((i64::from(r.end)-i64::from(r.start)) as u64));
+        budget = budget.checked_sub(work).ok_or_else(||err("Terrain snapshot expansion limit exceeded"))?;
+        let [xs,ys,zs] = ranges;
+        for x in xs {
+            for y in ys.clone() {
+                for z in zs.clone() {
+                    let pos = [x,y,z];
+                    if grid.is_some_and(|g| g.cells.contains_key(&pos)) { continue; }
+                    let volume = overlap((a,b),pos);
+                    if volume == CELL_SIZE.powi(3) {
+                        emit(pos,Voxel::new(MATERIAL_WATER,255))?;
+                    } else {
+                        *partial.entry(pos).or_insert(0.) += volume;
+                        if partial.len() > MAX_EDIT_SCAN_CELLS as usize {
+                            return Err(err("Terrain shoreline expansion limit exceeded"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for (pos,volume) in partial {
+        if let Some(voxel) = water_cell(volume) { emit(pos,voxel)?; }
+    }
+    Ok(())
 }
 
 pub(super) fn prepare_edit(ctx: &WorldRef, id: &str) -> mlua::Result<()> {
