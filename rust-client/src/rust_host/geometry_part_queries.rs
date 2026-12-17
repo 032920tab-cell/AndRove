@@ -1569,6 +1569,10 @@ impl FixedGeometry {
         let motion = Motion { center:origin, direction, length:limit, gradient:0., margin:0. };
         Ok(sweep(&point,&body,motion,limit,work)?.map(|h|(h.distance,h.normal)))
     }
+    pub(in crate::rust_host) fn contact_piece_count(&self) -> usize {
+        self.0.piece_count()
+    }
+
     pub(in crate::rust_host) fn compound_hulls(&self) -> bool {
         matches!(&self.0.geometry, Geometry::Hulls(parts) if parts.len() > 1)
     }

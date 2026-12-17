@@ -218,23 +218,41 @@ pub(super) fn translated_mesh_pair_face(
     let fallback=summaries::Face{point,normal,area:0.,length:0.};
     let mut fixed=Vec::new();
     let footprint = source.translated_bounds(translation);
-    for tri in support_triangles(target,point,normal,footprint) {
-        // Discard side walls before the storage and clipping limits.
-        // The same triangle may otherwise be tested once per source face.
-        let local = tri.map(|p|sub3(p,point));
-        if local.iter().any(|&p|dot3(p,normal).abs()>2e-6) {continue;}
-        if fixed.len()>=4096 {return fallback;}
-        fixed.push(local);
+    let start_point = sub3(point,translation);
+    let start_region = target.translated_bounds(scale3(translation,-1.));
+    // Both sides are measured from the same impact point in their
+    // respective poses. Swap only the clipping roles, never the output
+    // normal or origin. Stream the larger mesh instead of buffering it.
+    let a = (source,start_point,scale3(normal,-1.),start_region);
+    let b = (target,point,normal,footprint);
+    let (mut indexed,mut streamed) = if target.contact_piece_count() > source.contact_piece_count() {
+        (a,b)
+    } else { (b,a) };
+    // Raw piece counts can overestimate the number of coplanar triangles
+    // in a small footprint. Try the other side once if that estimate fails.
+    'attempts: for attempt in 0..2 {
+        let (mesh,origin,axis,region) = indexed;
+        fixed.clear();
+        for tri in support_triangles(mesh,origin,axis,region) {
+            let local = tri.map(|p|sub3(p,origin));
+            if local.iter().any(|&p|dot3(p,normal).abs()>2e-6) {continue;}
+            if fixed.len()==4096 {
+                if attempt==1 {return fallback;}
+                std::mem::swap(&mut indexed,&mut streamed);
+                continue 'attempts;
+            }
+            fixed.push(local);
+        }
+        break;
     }
     if fixed.is_empty() {return fallback;}
     let index = SupportIndex::new(&fixed);
     let mut budget=65536usize;
     let mut area=0.;
     let mut moment=[0.;3];
-    let start_point = sub3(point,translation);
-    let start_region = target.translated_bounds(scale3(translation,-1.));
-    for tri in support_triangles(source,start_point,scale3(normal,-1.),start_region) {
-        let tri=tri.map(|p|sub3(p,start_point));
+    let (mesh,origin,axis,region) = streamed;
+    for tri in support_triangles(mesh,origin,axis,region) {
+        let tri=tri.map(|p|sub3(p,origin));
         if tri.iter().any(|&p|dot3(p,normal).abs()>2e-6) {continue;}
         for i in index.candidates(&tri,fixed.len()) {
             if budget==0 {return fallback;}
@@ -374,6 +392,51 @@ fn support_index_keeps_long_triangles_and_filters_distant_tiles() {
     let hits: Vec<_> = index.candidates(&tris[54],tris.len()).collect();
     assert!(hits.contains(&30) && hits.contains(&54));
     assert!(!hits.contains(&0) && !hits.contains(&63));
+}
+
+#[test]
+fn dense_floor_contact_streams_larger_side_in_either_order() {
+    let mut vertices = Vec::new();
+    let mut faces = Vec::new();
+    for i in 0..=2500 {
+        let x = i as f64 / 1250. - 1.;
+        vertices.extend([[x,0.,-1.],[x,0.,1.]]);
+        let j = 2*i;
+        if i>0 { faces.extend([[j-2,j-1,j],[j,j-1,j+1]]); }
+    }
+    let floor = geometry::FixedGeometry::test_triangles(vertices,faces);
+    // More triangles than the floor overall, but only two within the
+    // footprint. The first estimate chooses the floor and must retry.
+    let mut verts = vec![[-1.,0.,-1.],[-1.,0.,1.],[1.,0.,1.],[1.,0.,-1.]];
+    let mut indices = vec![[0,1,2],[0,2,3]];
+    for i in 0..5000 {
+        let x = 10.+i as f64;
+        let j = verts.len();
+        verts.extend([[x,0.,0.],[x,0.,1.],[x+0.5,0.,0.]]);
+        indices.push([j,j+1,j+2]);
+    }
+    let sparse = geometry::FixedGeometry::test_triangles(verts,indices);
+    let retried = mesh_pair_face(&sparse,&floor,[0.;3],[0.,1.,0.]);
+    assert!((retried.area-4.).abs()<1e-7 && len3(retried.point)<1e-7);
+    let pad = geometry::FixedGeometry::from_hulls(vec![(0..8).map(|i| [
+        if i&1==0 {-1.} else {1.},
+        if i&2==0 {0.} else {1.},
+        if i&4==0 {-1.} else {1.},
+    ]).collect()]);
+    let n = [0.,1.,0.];
+    let shift = [0.25,-3.,0.];
+    let raised = pad.at_pose(&geometry::PosedPrimitive {
+        position:[0.,3.,0.],rotation:IDENTITY_ROT,size:[2.;3],shape:1,
+    });
+    for (a,b,axis,delta,point,center) in [
+        (&raised,&floor,n,shift,[0.5,0.,0.],[0.125,0.,0.]),
+        (&floor,&raised,scale3(n,-1.),scale3(shift,-1.),[0.25,3.,0.],[-0.125,3.,0.]),
+    ] {
+        let face = translated_mesh_pair_face(a,b,point,axis,delta);
+        assert!((face.area-3.5).abs()<1e-7,"area {}",face.area);
+        assert!(len3(sub3(face.point,center))<1e-7,"{:?}",face.point);
+        assert_eq!(face.normal,axis);
+    }
 }
 
 #[test]
