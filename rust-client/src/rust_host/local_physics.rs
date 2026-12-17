@@ -4427,7 +4427,12 @@ fn run_simulation(
             }
         }
     }
-    let rockets = if has_rockets {rocket::bind(&assemblies,&member_lookup)} else {Vec::new()};
+    let mut rockets = if has_rockets {
+        rocket::bind(&mut assemblies, &member_lookup)
+    } else {
+        Vec::new()
+    };
+    let mut rocket_paths = rocket::Paths::default();
     let mut moving_goals = Vec::with_capacity(goal_parts.len());
     for (walker, part, point) in goal_parts {
         let Some(&(target, index)) = member_lookup.get(part) else { continue };
@@ -4825,7 +4830,9 @@ fn run_simulation(
         if has_positions {
             position::observe(&assemblies);
         }
-        for drive in &rockets {drive.observe(&assemblies);}
+        for drive in &mut rockets {
+            drive.observe(&assemblies, h, &mut rocket_paths);
+        }
         let swept = if track_visits { &mut visits.current } else { &mut substep_contacts };
         swept_trigger_contacts(
             ctx, &assemblies, colliders, &passive, swept, &mut blocks, h, moving_sensor, touch_groups,

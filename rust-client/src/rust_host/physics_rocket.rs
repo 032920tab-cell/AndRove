@@ -14,6 +14,7 @@ pub(super) fn install(ctx: &world::WorldRef) {
 #[derive(Clone)]
 pub(super) struct Drive {
     id: String,
+    arrived: bool,
     pub offset: [f64; 3],
     pub rotation: [f64; 9],
     target: Option<String>,
@@ -44,6 +45,7 @@ impl Drive {
         let factor = n("CartoonFactor", 0.7).min(1.);
         Some(Self {
             id: id.into(),
+            arrived: ctx.borrow().rocket_arrivals.contains(id),
             offset: [0.; 3],
             rotation: IDENTITY_ROT,
             target,
@@ -67,11 +69,11 @@ pub(super) struct Bound {
     body: usize,
     mover: usize,
     target: Option<(usize, [f64; 3])>,
-    previous: Cell<[f64; 3]>,
-    reached: Cell<bool>,
+    previous: [[f64; 3]; 2],
+    reached: bool,
 }
 
-pub(super) fn bind(bodies: &[SimulatedAssembly], lookup: &MemberLookup<'_>) -> Vec<Bound> {
+pub(super) fn bind(bodies: &mut [SimulatedAssembly], lookup: &MemberLookup<'_>) -> Vec<Bound> {
     let mut list = Vec::new();
     for (body, b) in bodies.iter().enumerate() {
         for (mover, spec) in b.movers.iter().enumerate() {
@@ -81,18 +83,79 @@ pub(super) fn bind(bodies: &[SimulatedAssembly], lookup: &MemberLookup<'_>) -> V
                 .as_deref()
                 .and_then(|id| lookup.get(id))
                 .map(|&(i, k)| (i, bodies[i].members.get(k).map_or([0.; 3], |m| m.rel_pos)));
-            let bound = Bound {
+            let mut bound = Bound {
                 body,
                 mover,
                 target,
-                previous: Cell::default(),
-                reached: Cell::default(),
+                previous: [[0.; 3]; 2],
+                reached: false,
             };
-            bound.previous.set(bound.error(bodies, d));
+            bound.previous = bound.points(bodies, d);
             list.push(bound);
         }
     }
+    for bound in &list {
+        if bound.drive(bodies).arrived {
+            continue;
+        }
+        bodies[bound.body].walk_target = true;
+        if let Some((target, _)) = bound.target {
+            bodies[target].walk_target = true;
+        }
+    }
     list
+}
+
+// Reuse the two breakpoint buffers across every rocket and substep.
+#[derive(Default)]
+pub(super) struct Paths {
+    source: Vec<(f64, [f64; 3])>,
+    target: Vec<(f64, [f64; 3])>,
+}
+
+fn crosses(from: [f64; 3], to: [f64; 3], radius: f64) -> bool {
+    let delta = sub3(to, from);
+    let t = (-dot3(from, delta) / dot3(delta, delta).max(1e-24)).clamp(0., 1.);
+    let closest = add3(from, scale3(delta, t));
+    dot3(closest, closest) <= radius * radius
+}
+
+// Each path stores deviations from its own straight chord. Sample both
+// at the union of their breakpoints so motion stays synchronized.
+fn swept(from: [f64; 3], to: [f64; 3], paths: &Paths, radius: f64) -> bool {
+    let mut paths = [paths.source.as_slice(), paths.target.as_slice()];
+    let mut last = [(0., [0.; 3]); 2];
+    let mut previous = from;
+    loop {
+        let t = paths
+            .iter()
+            .filter_map(|p| p.first().map(|p| p.0))
+            .fold(1., f64::min);
+        if t >= 1. {
+            return crosses(previous, to, radius);
+        }
+        let mut point = add3(from, scale3(sub3(to, from), t));
+        for i in 0..2 {
+            let (time, bend) = paths[i].first().copied().unwrap_or((1., [0.; 3]));
+            let offset = if time <= t {
+                last[i] = (time, bend);
+                paths[i] = &paths[i][1..];
+                bend
+            } else {
+                let (start, base) = last[i];
+                add3(base, scale3(sub3(bend, base), (t - start) / (time - start)))
+            };
+            point = if i == 0 {
+                sub3(point, offset)
+            } else {
+                add3(point, offset)
+            };
+        }
+        if crosses(previous, point, radius) {
+            return true;
+        }
+        previous = point;
+    }
 }
 
 impl Bound {
@@ -102,7 +165,7 @@ impl Bound {
         };
         d
     }
-    fn error(&self, bodies: &[SimulatedAssembly], d: &Drive) -> [f64; 3] {
+    fn points(&self, bodies: &[SimulatedAssembly], d: &Drive) -> [[f64; 3]; 2] {
         let goal = self.target.map_or(d.goal, |(i, offset)| {
             let target = &bodies[i];
             add3(
@@ -111,14 +174,17 @@ impl Bound {
             )
         });
         let b = &bodies[self.body];
-        sub3(goal, add3(b.pos, mul_mat_vec(&b.rot, d.offset)))
+        [add3(b.pos, mul_mat_vec(&b.rot, d.offset)), goal]
     }
     pub fn apply(&self, bodies: &mut [SimulatedAssembly], h: f64) {
         let d = self.drive(bodies);
         let b = &bodies[self.body];
-        let error = self.error(bodies, d);
+        let [source, goal] = self.points(bodies, d);
+        let error = sub3(goal, source);
         let desired = align::cap(scale3(error, d.p.min(1. / h)), d.speed);
-        let change = sub3(desired, scale3(b.lin_vel, 1. + d.d * h));
+        // Implicit drag keeps high damping from reversing velocity under gravity.
+        let point_velocity = add3(b.lin_vel, cross3(b.ang_vel, sub3(source, b.center())));
+        let change = sub3(scale3(desired, 1. / (1. + d.d * h)), point_velocity);
         let velocity = add3(b.lin_vel, align::cap(change, d.thrust * h / b.mass));
         if d.turn > 0. && len3(error) > 1e-9 {
             let rot = mul_mat(&b.rot, &d.rotation);
@@ -146,17 +212,35 @@ impl Bound {
         }
         bodies[self.body].lin_vel = velocity;
     }
-    pub fn observe(&self, bodies: &[SimulatedAssembly]) {
-        if self.reached.get() {
+    pub fn observe(&mut self, bodies: &[SimulatedAssembly], h: f64, paths: &mut Paths) {
+        if self.reached || self.drive(bodies).arrived {
             return;
         }
         let d = self.drive(bodies);
-        let now = self.error(bodies, d);
-        let before = self.previous.replace(now);
-        let delta = sub3(now, before);
-        let t = (-dot3(before, delta) / dot3(delta, delta).max(1e-24)).clamp(0., 1.);
-        self.reached
-            .set(len3(add3(before, scale3(delta, t))) <= d.radius);
+        let [source, goal] = self.points(bodies, d);
+        let [start, old_goal] = self.previous;
+        spin::goal_breakpoints(
+            &bodies[self.body],
+            d.offset,
+            start,
+            source,
+            h,
+            &mut paths.source,
+        );
+        if let Some((i, offset)) = self.target {
+            spin::goal_breakpoints(
+                &bodies[i],
+                offset,
+                sub3(old_goal, d.target_offset),
+                sub3(goal, d.target_offset),
+                h,
+                &mut paths.target,
+            );
+        } else {
+            paths.target.clear();
+        }
+        self.reached = swept(sub3(old_goal, start), sub3(goal, source), paths, d.radius);
+        self.previous = [source, goal];
     }
     pub fn publish(
         &self,
@@ -165,7 +249,7 @@ impl Bound {
         bodies: &[SimulatedAssembly],
     ) -> mlua::Result<()> {
         let id = &self.drive(bodies).id;
-        if self.reached.get() && ctx.borrow_mut().rocket_arrivals.insert(id.clone()) {
+        if self.reached && ctx.borrow_mut().rocket_arrivals.insert(id.clone()) {
             signals::fire(lua, ctx, id, "ReachedTarget", MultiValue::new())?;
         }
         Ok(())

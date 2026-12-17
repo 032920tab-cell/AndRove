@@ -7121,6 +7121,69 @@ fn cylindrical_pair_linear_and_angular_motors_share_their_budgets() {
 }
 
 #[test]
+fn rocket_supports_welded_mass_within_thrust_budget() {
+    run(r#"
+        workspace.Gravity=120
+        local r=Instance.new("RocketPropulsion",p)
+        r.MaxThrust,r.CartoonFactor,r.ThrustD=960,0,600
+        r.TargetOffset=p.Position
+        r:Fire()
+        step()
+        near(p.AssemblyLinearVelocity,Vector3.zero,"hold")
+        local q=body(4)
+        local w=Instance.new("WeldConstraint",p)
+        w.Part0,w.Part1=p,q
+        step()
+        near(p.AssemblyLinearVelocity,v(0,-1,0),"double mass")
+        r.MaxThrust=1920
+        p.AssemblyLinearVelocity=Vector3.zero
+        r.TargetOffset=p.Position
+        step()
+        near(p.AssemblyLinearVelocity,Vector3.zero,"hold welded load")
+    "#);
+}
+
+#[test]
+fn rocket_arrival_tracks_spinning_source_and_target() {
+    let (lua, _ctx, sched) = tests::setup_world(Vec::new());
+    lua.load(r#"
+        workspace.Gravity=0
+        local v=Vector3.new
+        local function body(x,z)
+            local p=Instance.new("Part",workspace)
+            p.CanCollide,p.CanTouch=false,false
+            p.Size=v(2,2,2)
+            p.Position=v(x,50,z)
+            return p
+        end
+        local a,b,c=body(-10,0),body(10,0),body(0,-10)
+        local w=Instance.new("WeldConstraint",a)
+        w.Part0,w.Part1=a,b
+        a.AssemblyAngularVelocity=v(0,60*math.pi,0)
+        hits={}
+        local function watch(name,source,offset,target)
+            local r=Instance.new("RocketPropulsion",source)
+            r.MaxThrust,r.CartoonFactor,r.TargetRadius=0,0,.1
+            r.TargetOffset,r.Target=offset,target
+            r.ReachedTarget:Connect(function() hits[name]=true end)
+            r:Fire()
+        end
+        watch("center",b,v(0,50,0))
+        watch("source",b,c.Position)
+        watch("target",c,Vector3.zero,b)
+        workspace:StepPhysics(1/60)
+    "#).exec().unwrap();
+    crate::rust_host::scheduler::step(
+        &lua, &sched, std::time::Instant::now(), std::time::Duration::from_millis(50),
+    );
+    lua.load(r#"
+        assert(not hits.center,"chord false positive")
+        assert(hits.source,"missed rotating source")
+        assert(hits.target,"missed rotating target")
+    "#).exec().unwrap();
+}
+
+#[test]
 fn rocket_flight_tracks_world_offset_and_obeys_abort_and_force_caps() {
     run(r#"
         local target=body(10)
