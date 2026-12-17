@@ -657,6 +657,48 @@ fn closed_terrain_water_mesh_reads_distant_pools_and_partial_shores() {
 }
 
 #[test]
+fn closed_terrain_water_mesh_rejects_invalid_writes_without_converting() {
+    for centers in [[-10,10],[-8,100000]] {
+        let (lua, ctx, _) = tests::setup_world(vec![json!({
+            "id":"pond","class_name":"Terrain","name":"Terrain","parent":"ws","server_owned":true,
+            "properties":{"CanCollide":true,"CollisionGeometry":pool_geometry(centers)}
+        })]);
+        let epoch = ctx.borrow().nodes.terrain_epoch();
+        lua.load(format!("{SETUP}\n{}",r#"
+            local r=Region3.new(v(-12,12,-4),v(-4,16,0))
+            local m,o=t:ReadVoxels(r,4)
+            local c=t:ReadVoxelChannels(r,4,{"LiquidOccupancy"})
+            t:WriteVoxels(r,4,m,o)
+            t:WriteVoxelChannels(r,4,c)
+            local p=Vector3int16.new(-3,3,-1)
+            local copy=t:CopyRegion(Region3int16.new(p,Vector3int16.new(-1,4,0)))
+            t:PasteRegion(copy,p,false)
+            t:PasteRegion(copy,p,true)
+            o[1][1][1]=0
+            o[2][1][1]="bad"
+            assert(not pcall(function() t:WriteVoxels(r,4,m,o) end))
+            c.LiquidOccupancy[1][1][1]=0
+            c.LiquidOccupancy[2][1][1]="bad"
+            assert(not pcall(function() t:WriteVoxelChannels(r,4,c) end))
+            local after=t:ReadVoxels(r,4)
+            assert(after[1][1][1]==Enum.Material.Water)
+        "#)).exec().unwrap();
+        assert_eq!(geometry::terrain_geometry(&ctx.borrow(),"pond").unwrap()["kind"], "triangle_mesh");
+        assert_eq!(ctx.borrow().nodes.terrain_epoch(),epoch);
+        assert!(!geometry::terrain_has_sparse_voxels(&ctx,"pond"));
+        lua.load(format!("{SETUP}\n{}",r#"
+            local r=Region3.new(v(-12,12,-4),v(-4,16,0))
+            local c=t:ReadVoxelChannels(r,4,{"LiquidOccupancy"})
+            c.LiquidOccupancy[1][1][1]=0
+            t:WriteVoxelChannels(r,4,c)
+            local m=t:ReadVoxels(r,4)
+            assert(m[1][1][1]==Enum.Material.Air and m[2][1][1]==Enum.Material.Water)
+        "#)).exec().unwrap();
+        assert_ne!(ctx.borrow().nodes.terrain_epoch(),epoch);
+    }
+}
+
+#[test]
 fn closed_terrain_water_mesh_edits_preserve_partial_shorelines() {
     let (lua, ctx, _) = tests::setup_world(vec![json!({
         "id":"pond","class_name":"Terrain","name":"Terrain","parent":"ws","server_owned":true,

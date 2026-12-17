@@ -8120,11 +8120,10 @@ pub(crate) mod terrain_voxels {
 
         // Compare complete voxels, including any liquid and custom slot
         // that a legacy write would discard. Stage only actual changes.
-        water::prepare_edit(ctx, id)?;
         let mut parsed = Vec::new();
         with_grid(ctx, id, |grid| -> mlua::Result<()> {
             let w = ctx.borrow();
-            let source = snapshot::Snapshot::read(&w, id);
+            let read = water::reader(ctx, &w, id, grid);
             for ix in 0..nx {
                 let Value::Table(mx) = mats_tbl.raw_get::<Value>(ix + 1)? else {
                     return Err(err("WriteVoxels materials dimension mismatch"));
@@ -8151,7 +8150,7 @@ pub(crate) mod terrain_voxels {
                         };
                         let pos = [c_min[0]+ix as i32, c_min[1]+iy as i32, c_min[2]+iz as i32];
                         let next = Voxel::new(mat, occ);
-                        let changed = match snapshot::lookup(grid, source.as_ref(), pos) {
+                        let changed = match read(pos) {
                             Some(old) => old != next,
                             None => occ != 0,
                         };

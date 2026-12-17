@@ -125,7 +125,6 @@ pub(super) fn paste(
             return Err(invalid());
         }
     }
-    water::prepare_edit(ctx, id)?;
     with_grid(ctx, id, |grid| -> mlua::Result<()> {
         if replace_empty {
             // Visit each occupied destination once. A matching received
@@ -155,6 +154,7 @@ pub(super) fn paste(
             // actually present in the incoming region.
             let w = ctx.borrow();
             let source = snapshot::Snapshot::read(&w, id);
+            let read = water::reader(ctx, &w, id, grid);
             let mut budget = snapshot::MAX_INTERSECTIONS;
             let mut exceeded = false;
             edits.retain(|&pos, next| {
@@ -165,7 +165,7 @@ pub(super) fn paste(
                     return old != next;
                 }
                 let Some(source) = source.as_ref() else {
-                    return true;
+                    return read(pos) != Some(*next);
                 };
                 let low = world_point(pos);
                 let n = source
