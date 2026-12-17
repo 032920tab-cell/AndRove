@@ -24,6 +24,7 @@ use super::super::{geometry::{self, FixedGeometry, PosedPrimitive}, joint_graph,
 use super::local_physics;
 use mlua::{Lua, MultiValue};
 use std::collections::BTreeSet;
+use std::rc::Rc;
 use std::sync::Arc;
 
 /// Above this threshold, cull direct listeners with cached world bounds.
@@ -149,8 +150,41 @@ impl ContactShape {
     }
 }
 
+// One terrain per workspace. Keep the decoded surface independent of the
+// moving limbs, but invalidate on edits, replacement or a lost journal.
+struct TouchTerrain {
+    world: u64,
+    id: String,
+    cursor: (u64,u64),
+    mesh: Rc<FixedGeometry>,
+}
+
+fn terrain_surface(lua: &Lua, ctx: &world::WorldRef, id: &str) -> Option<Rc<FixedGeometry>> {
+    let w = ctx.borrow();
+    if let Some(mut entry) = lua.app_data_mut::<TouchTerrain>() {
+        let mut changed = false;
+        if entry.world == w.uid && entry.id == id
+            && w.nodes.physics_changes_with_pose_since(entry.cursor, |part,_| changed |= part == id)
+            && !changed {
+            entry.cursor = w.nodes.sync_cursor();
+            return Some(entry.mesh.clone());
+        }
+    }
+    lua.remove_app_data::<TouchTerrain>();
+    const BUDGET: usize = 2 * 1024 * 1024;
+    let mut mesh = FixedGeometry::load(ctx, id)?;
+    mesh.index_terrain(BUDGET);
+    let mesh = Rc::new(mesh);
+    if mesh.bytes() <= BUDGET {
+        lua.set_app_data(TouchTerrain {
+            world: w.uid, id: id.to_owned(), cursor: w.nodes.sync_cursor(), mesh: mesh.clone(),
+        });
+    }
+    Some(mesh)
+}
+
 fn on_terrain(ctx: &world::WorldRef, terrain: &str, id: &str, bounds: &Box3,
-    cached: &mut Option<ContactShape>) -> bool {
+    cached: &mut Option<ContactShape>, mesh: Option<&FixedGeometry>) -> bool {
     let low = std::array::from_fn(|i| bounds.center[i] - bounds.extents[i] - CONTACT_MARGIN);
     let high = std::array::from_fn(|i| bounds.center[i] + bounds.extents[i] + CONTACT_MARGIN);
     geometry::terrain_voxels::touches_solid(ctx, terrain, low, high, |min,max| {
@@ -162,6 +196,13 @@ fn on_terrain(ctx: &world::WorldRef, terrain: &str, id: &str, bounds: &Box3,
         };
         cell.overlaps(bounds) && cached.get_or_insert_with(|| ContactShape::load(ctx,id))
             .touches(bounds, &ContactShape::Block, &cell)
+    }) || mesh.is_some_and(|surface| {
+        let (min, max) = surface.translated_bounds([0.;3]);
+        if (0..3).any(|i| high[i] < min[i] || low[i] > max[i]) { return false; }
+        match cached.get_or_insert_with(|| ContactShape::load(ctx,id)) {
+            ContactShape::Mesh(body) => body.mesh_within(surface, CONTACT_MARGIN, &mut 0),
+            shape => surface.within_motion(&shape.posed(bounds), CONTACT_MARGIN, &mut 0),
+        }.unwrap_or(false)
     })
 }
 
@@ -490,9 +531,10 @@ fn sample_into(lua: &Lua, ctx: &world::WorldRef, listeners: &BTreeSet<&str>,
             if ctx.borrow().nodes.class_name(listener) == Some("Terrain") {
                 if !in_workspace(ctx,listener,&workspace)
                     || local_physics::read_bool(ctx,listener,"CanTouch") == Some(false) { continue; }
+                let mesh = terrain_surface(lua,ctx,listener);
                 for (id, bounds, cached) in &mut parts {
                     if passive && !listeners.contains(id.as_ref()) { continue; }
-                    if !excluded(id,listener) && on_terrain(ctx,listener,id,bounds,cached) {
+                    if !excluded(id,listener) && on_terrain(ctx,listener,id,bounds,cached,mesh.as_deref()) {
                         current.record(ctx,listener,id);
                     }
                 }

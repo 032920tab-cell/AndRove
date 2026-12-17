@@ -893,14 +893,26 @@ pub(super) fn terrain_mesh_overlap(
 }
 
 fn overlap(a: &Body, b: &Body, tolerance: f64, work: &mut usize) -> mlua::Result<bool> {
+    overlap_indexed(a, b, tolerance, work, None)
+}
+
+fn overlap_indexed(a: &Body, b: &Body, tolerance: f64, work: &mut usize,
+    cached: Option<&PieceIndex>) -> mlua::Result<bool> {
     if !a.bounds.overlaps(b.bounds, tolerance + CONTACT_EPS) {
         return Ok(false);
     }
-    let mut index = PieceIndex::new(a, b, work)?;
+    let built;
+    let index = if let Some(index) = cached { index } else {
+        built = PieceIndex::new(a, b, work)?;
+        &built
+    };
     for i in 0..a.piece_count() {
         let ap = a.piece(i);
         let ab = ap.bounds();
-        for j in index.query(ab, tolerance + CONTACT_EPS, b.piece_count(), work)? {
+        // Boolean contacts need no distance tie-break, so stream candidates
+        // directly from the immutable index without a sorted scratch vector.
+        for j in PieceIndex::candidates(&index.spans, index.split, index.axis, index.secondary,
+            ab, tolerance + CONTACT_EPS, b.piece_count(), work)? {
             charge(work, 1)?;
             let bp = b.piece(j);
             if !ab.overlaps(bp.bounds(), tolerance + CONTACT_EPS) {
@@ -917,9 +929,11 @@ fn overlap(a: &Body, b: &Body, tolerance: f64, work: &mut usize) -> mlua::Result
         if !matches!(&target.geometry, Geometry::Mesh(m) if m.closed) {
             continue;
         }
-        if reverse {
-            index = PieceIndex::new(source, target, work)?;
-        }
+        let reversed;
+        let index = if reverse {
+            reversed = PieceIndex::new(source, target, work)?;
+            &reversed
+        } else { index };
         match &source.geometry {
             Geometry::Primitive(_) => {
                 if target.contains(source.center, work)? {
@@ -927,14 +941,14 @@ fn overlap(a: &Body, b: &Body, tolerance: f64, work: &mut usize) -> mlua::Result
                 }
             }
             Geometry::Mesh(m) => {
-                if mesh_inside_target(m, target, work, &index)? {
+                if mesh_inside_target(m, target, work, index)? {
                     return Ok(true);
                 }
             }
             Geometry::Hulls(hulls) => {
                 for p in hulls.iter().filter_map(|h| h.first()) {
                     charge(work, 1)?;
-                    if target.contains_indexed(*p, work, &index)? {
+                    if target.contains_indexed(*p, work, index)? {
                         return Ok(true);
                     }
                 }
@@ -1238,9 +1252,16 @@ fn terrain_faces_index_matches_scan_with_contact_margin() {
     assert_eq!(mesh.bytes(), size);
     let expected = query(&mesh);
     assert_eq!(expected.len(), 9);
+    let probe = PosedPrimitive { position:[31.1,0.1,15.1], rotation:IDENTITY_ROT,
+        size:[0.3;3], shape:1 };
+    let mut scan_work = 0;
+    assert_eq!(mesh.within_motion(&probe, 0.001, &mut scan_work), Some(true));
     mesh.index_terrain(size*2);
     assert!(mesh.bytes() > size && mesh.bytes() <= size*2);
     assert_eq!(query(&mesh), expected);
+    let mut indexed_work = 0;
+    assert_eq!(mesh.within_motion(&probe, 0.001, &mut indexed_work), Some(true));
+    assert!(indexed_work < scan_work / 2, "{indexed_work} vs {scan_work}");
 }
 
 #[test]
@@ -2054,7 +2075,7 @@ impl FixedGeometry {
     }
 
     pub(in crate::rust_host) fn mesh_within(&self, other:&Self, margin:f64, work:&mut usize) -> Option<bool> {
-        overlap(&self.0,&other.0,margin,work).ok()
+        overlap_indexed(&self.0,&other.0,margin,work,other.2.as_deref()).ok()
     }
 
     pub(in crate::rust_host) fn intersects_mesh(&self, other: &Self) -> Option<bool> {
@@ -2661,7 +2682,7 @@ impl FixedGeometry {
     pub(in crate::rust_host) fn within_motion(
         &self, part: &PosedPrimitive, margin: f64, work: &mut usize,
     ) -> Option<bool> {
-        overlap(&Self::source(part), &self.0, margin, work).ok()
+        overlap_indexed(&Self::source(part), &self.0, margin, work, self.2.as_deref()).ok()
     }
     /// Unlike Shapecast, a physics sweep must report an initial surface
     /// contact. The caller distinguishes a resting hit from grazing.

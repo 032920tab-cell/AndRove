@@ -585,6 +585,40 @@ fn terrain_only_listener_tracks_live_character_without_limb_listeners() {
 }
 
 #[test]
+fn character_mesh_terrain_contacts_track_seams_gaps_and_replacements() {
+    let platform = |material| json!({
+        "kind":"triangle_mesh","material":material,
+        "vertices":[[-4,2,-4],[-4,2,4],[4,2,4],[4,2,-4],
+                    [12,2,-4],[12,2,4],[20,2,4],[20,2,-4]],
+        "triangles":[[0,1,2],[0,2,3],[4,5,6],[4,6,7]]
+    });
+    let (lua,ctx,sched) = setup_with(true,vec![json!({
+        "id":"ground","class_name":"Terrain","name":"Terrain","parent":"ws",
+        "properties":{"CanTouch":true,"CollisionGeometry":platform(896)}
+    })]);
+    lua.load(r#"
+        ground, root, events = workspace.Terrain, workspace.Tester.HumanoidRootPart, {}
+        root.Touched:Connect(function(p) if p == ground then table.insert(events,"+") end end)
+        root.TouchEnded:Connect(function(p) if p == ground then table.insert(events,"-") end end)
+        function check(expected)
+            assert((table.find(root:GetTouchingParts(),ground) ~= nil) == expected)
+            assert((table.find(ground:GetTouchingParts(),root) ~= nil) == expected)
+        end
+    "#).exec().unwrap();
+    for (x, touching) in [(0,true),(3,true),(8,false),(16,true)] {
+        lua.load(format!("root.CFrame=CFrame.new({x},3,0)")).exec().unwrap();
+        pump(&lua,&ctx,&sched,2);
+        lua.load(format!("check({touching})")).exec().unwrap();
+    }
+    for material in [2048,1792,896] {
+        world::set_engine_property(&ctx,"ground","CollisionGeometry",platform(material),None).unwrap();
+        pump(&lua,&ctx,&sched,2);
+        lua.load(format!("check({})",material == 896)).exec().unwrap();
+    }
+    assert_eq!(eval::<String>(&lua,"return table.concat(events)"),"+-+-+");
+}
+
+#[test]
 fn live_terrain_contacts_follow_received_ground_and_voxel_edits() {
     let (lua,ctx,sched) = setup_with(true,vec![json!({
         "id":"ground","class_name":"Terrain","name":"Terrain","parent":"ws",
