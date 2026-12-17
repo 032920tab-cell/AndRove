@@ -370,7 +370,7 @@ fn cross(a: V, b: V) -> V {
     })
 }
 
-use crate::rust_host::geometry::fluid_surface::Surface;
+use crate::rust_host::geometry::fluid_surface::{Surface,received_skin,rotated};
 
 pub(super) struct MeshProbe {
     center: V,
@@ -386,15 +386,16 @@ impl MeshProbe {
         half: V,
         cost: u64,
     ) -> Option<Self> {
-        let surface = Surface::new(w, id, rotation, half)?;
-        if cost.max(1).saturating_mul(surface.triangles.len() as u64) > 16384 {
-            return None;
-        }
-        let triangles = surface
-            .triangles
-            .iter()
-            .map(|tri| surface.triangle(tri))
-            .collect::<Option<_>>()?;
+        let fits=|count:usize| cost.max(1).saturating_mul(count as u64)<=16384;
+        let triangles = if let Some(surface)=Surface::new(w,id,rotation,half) {
+            if !fits(surface.triangles.len()) {return None;}
+            surface.triangles.iter().map(|tri| surface.triangle(tri)).collect::<Option<_>>()?
+        } else {
+            let skin=received_skin(w,id,scale3(half,2.))?;
+            let faces=skin.faces.as_deref()?;
+            if !fits(faces.len()) {return None;}
+            rotated(faces,rotation).collect::<Option<_>>()?
+        };
         Some(Self { center, triangles })
     }
 
@@ -457,8 +458,11 @@ pub(super) fn mesh(
     omega: Option<V>,
     visit: impl FnOnce(&mut dyn FnMut(V, V, f64)),
 ) -> Option<Immersion> {
-    let surface = Surface::new(w, id, rotation, half)?;
-    integrate(center, surface.triangles.iter().map(|tri|surface.triangle(tri)), omega, visit)
+    if let Some(surface)=Surface::new(w,id,rotation,half) {
+        return integrate(center, surface.triangles.iter().map(|tri|surface.triangle(tri)), omega, visit);
+    }
+    let skin=received_skin(w,id,scale3(half,2.))?;
+    integrate(center,rotated(skin.faces.as_deref()?,rotation),omega,visit)
 }
 
 pub(super) fn integrate(

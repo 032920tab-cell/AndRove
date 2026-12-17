@@ -5,48 +5,7 @@ use crate::rust_host::values;
 type V = [f64; 3];
 const ZERO: V = [0.; 3];
 
-// Key by the decoded asset, not the part ID: clones can share one surface,
-// and replacing the asset or changing fidelity cannot reuse stale geometry.
-struct ReceivedSkin {
-    hulls: std::sync::Weak<crate::physical_config::Hulls>,
-    size: V,
-    faces: Option<Box<[[V;3]]>>,
-}
-impl ReceivedSkin {
-    fn bytes(&self) -> usize {
-        std::mem::size_of::<Self>() + self.faces.as_deref().map_or(0,std::mem::size_of_val)
-    }
-}
-thread_local! {
-    static SKINS: RefCell<Vec<Rc<ReceivedSkin>>> = const { RefCell::new(Vec::new()) };
-}
-
-fn received_skin(ctx:&world::WorldRef,id:&str,size:V) -> Option<Rc<ReceivedSkin>> {
-    let config=world::stored_property(ctx,id,"PhysicalConfigData")?;
-    let mode=world::stored_property(ctx,id,"CollisionFidelity")
-        .as_ref().and_then(crate::physical_config::fidelity);
-    let asset=crate::physical_config::collision_hulls(&config,mode)?;
-    let hulls=std::sync::Arc::downgrade(&asset);
-    SKINS.with(|cache| {
-        let mut cache=cache.borrow_mut();
-        if let Some(i)=cache.iter().rposition(|s| s.size==size && s.hulls.ptr_eq(&hulls)) {
-            let skin=cache.remove(i);
-            cache.push(skin.clone());
-            return Some(skin);
-        }
-        let geometry=geometry::FixedGeometry::from_hulls(asset.scaled_to(size));
-        let skin=Rc::new(ReceivedSkin{hulls,size,faces:geometry.into_fluid_faces()});
-        let bytes=skin.bytes();
-        if bytes<=precise::MeshCache::BUDGET {
-            let mut used=cache.iter().map(|s|s.bytes()).sum::<usize>();
-            while cache.len()>=64 || used+bytes>precise::MeshCache::BUDGET {
-                used-=cache.remove(0).bytes();
-            }
-            cache.push(skin.clone());
-        }
-        Some(skin)
-    })
-}
+use geometry::fluid_surface::received_skin;
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct Air {
     wind: V,
@@ -91,7 +50,7 @@ impl Load {
                     w,
                 )
             } else {
-                received_skin(ctx,id,scale3(half,2.)).and_then(|skin|
+                received_skin(&ctx.borrow(),id,scale3(half,2.)).and_then(|skin|
                     Self::owned_surface(skin.faces.as_deref()?,air.density,&rot,offset,flow,w))
             };
             if let Some(load) = load {
@@ -1407,9 +1366,10 @@ mod checks {
             p.Size=Vector3.new(12,2,2)
             check(2)
         "#).exec().unwrap();
-        let skin=received_skin(&ctx,"bars",[12.,2.,2.]).unwrap();
-        assert!(Rc::ptr_eq(&skin,&received_skin(&ctx,"bars",[12.,2.,2.]).unwrap()));
-        assert!(!Rc::ptr_eq(&skin,&received_skin(&ctx,"bars",[6.,2.,2.]).unwrap()));
+        let w=ctx.borrow();
+        let skin=received_skin(&w,"bars",[12.,2.,2.]).unwrap();
+        assert!(Rc::ptr_eq(&skin,&received_skin(&w,"bars",[12.,2.,2.]).unwrap()));
+        assert!(!Rc::ptr_eq(&skin,&received_skin(&w,"bars",[6.,2.,2.]).unwrap()));
     }
 
     #[test]

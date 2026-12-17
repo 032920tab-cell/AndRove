@@ -859,7 +859,11 @@ pub(crate) fn sample_bounds(
                         let offset = (wet.center[i] - p[i]).abs();
                         (offset - size[i] * 0.5 * (1. - wet.fraction)).abs() <= size[i] * 5e-9
                     });
-                    if !planar { return clip_cells().unwrap_or(wet); }
+                    // Only baked meshes have an analytic plane solver. Received
+                    // convex pieces must be clipped even for a flat shoreline.
+                    let received = mesh.is_some_and(|(part,_,rot,half)|
+                        crate::rust_host::geometry::fluid_surface::Surface::new(&w,part,rot,half).is_none());
+                    if !planar || received { return clip_cells().unwrap_or(wet); }
                 }
             }
         }

@@ -26,6 +26,35 @@ fn run(scenario: &str) {
 }
 
 #[test]
+fn received_hull_gaps_exclude_water_from_touch_lift_and_overhead() {
+    let (lua,_,_)=tests::setup_world(vec![json!({
+        "id":"bars","class_name":"MeshPart","name":"Bars","parent":"ws",
+        "received_creation_complete":true,"properties":{
+            "Size":{"$vector3":[48,4,4]},"InitialSize":{"$vector3":[48,4,4]},
+            "UnscaledVolume":512,"Anchored":false,"Massless":false,
+            "CFrame":{"$cframe":{"position":[0,22,2],"rotation":[1,0,0,0,1,0,0,0,1]}},
+            "PhysicalConfigData":{"$bytes_hex":crate::physical_config::tests::platform_hex(1)}
+        }
+    })]);
+    lua.load(format!("{SETUP}\n{}",r#"
+        local p=workspace.Bars
+        local probe=Instance.new("BuoyancySensor",p)
+        local s=Instance.new("FluidForceSensor",p)
+        t:FillBlock(cf(0,22,2),v(8,4,4),Enum.Material.Water)
+        assert(not probe.TouchingSurface,"water only in gap")
+        near(s.BuoyancyForce.Y,0)
+        t:Clear()
+        t:FillBlock(cf(-20,22,2),v(8,4,4),Enum.Material.Water)
+        near(s.BuoyancyForce.Y/workspace.Gravity,128)
+        near(s.BuoyancyTorque.Z/workspace.Gravity,-2560)
+        for _,x in {-16,16} do
+            t:FillBlock(cf(x,24,2),v(16,8,4),Enum.Material.Water)
+        end
+        assert(probe.FullySubmerged,"no overhead water needed above gap")
+    "#)).exec().unwrap();
+}
+
+#[test]
 fn underwater_channel_subtracts_displacement_on_the_cut_side_only() {
     run(r#"
         fill()
