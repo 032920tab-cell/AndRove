@@ -1829,7 +1829,7 @@ pub(crate) struct ColliderMemo {
     floor_motion: Arc<HashMap<u32, SurfaceMotion>>,
     // Only welded roots need a one-to-many lookup. Direct indices fit
     // alongside the build stamp in the existing part memo.
-    floor_members: HashMap<Arc<str>, Vec<(u32, Arc<str>)>>,
+    floor_members: HashMap<Arc<str>, FloorHub>,
     // Sorted by collider index. Only welded floors need component lookup.
     floor_components: Vec<(u32, u32)>,
     // Preserve base indices during filtering and welding. Extra mesh
@@ -1973,7 +1973,7 @@ impl ColliderMemo {
             || self.mesh_floors.get(&part.floor_index).is_some_and(|m| m.extra.contains(&floor))
             || (part.component != 0 && self.floor_components.binary_search_by_key(&floor, |p| p.0)
                 .is_ok_and(|i| self.floor_components[i].1 == part.component)))
-            || self.floor_members.get(id).is_some_and(|indices| indices.binary_search_by_key(&floor, |p| p.0).is_ok())
+            || self.floor_members.get(id).is_some_and(|hub| hub.members.binary_search_by_key(&floor, |p| p.0).is_ok())
     }
 
     fn affects_support(&self, id: &str, floor: u32) -> bool {
@@ -1987,12 +1987,12 @@ impl ColliderMemo {
     // different part can enter or leave the path before the next full scan.
     fn changes_path(&self, id: &str, sim: &LivePhysicsSimulator, fields: Option<&serde_json::Value>) -> bool {
         let Some(entry) = self.parts.get(id) else { return false };
-        if entry.floor_index == u32::MAX { return false; }
-        let Some(old) = entry.collider.as_deref() else { return false };
+        let hub = self.floor_members.get(id);
+        if entry.floor_index == u32::MAX && hub.is_none() { return false; }
         let t = COLLIDER_REUSE_SECONDS;
-        let near = |center:[f64;3], rotation:[f64;9]| (0..3).all(|i| {
-            let extent = rotation[3*i].abs()*old.half[0] + rotation[3*i+1].abs()*old.half[1]
-                + rotation[3*i+2].abs()*old.half[2];
+        let near = |(center,rotation):crate::character_contacts::Frame, half:[f64;3]| (0..3).all(|i| {
+            let extent = rotation[3*i].abs()*half[0] + rotation[3*i+1].abs()*half[1]
+                + rotation[3*i+2].abs()*half[2];
             let delta = center[i]-sim.state.center[i];
             let reach = extent + sim.state.half_size[i] + 0.5;
             let travel = sim.state.velocity[i]*t;
@@ -2002,27 +2002,49 @@ impl ColliderMemo {
                 delta.abs() <= reach + travel.abs().max(sim.walk_speed*t)
             }
         });
+        let welded_pose = |index:u32| {
+            if let Some(&rotation) = self.welded_rotations.get(&index) {
+                Some((self.mesh_floors[&index].center,rotation))
+            } else if (index as usize) < sim.surfaces.len() {
+                let c = sim.surfaces.collider(index);
+                Some((c.center,c.rotation))
+            } else { None }
+        };
+        let decode = |value:&serde_json::Value| {
+            let frame = value.get("$cframe").unwrap_or(value);
+            Some((received_vector_ref(frame.get("position"))?,parse_frame_rotation(frame)?))
+        };
+        if let Some(hub) = hub {
+            // Apply the root delta to each resolved deck, not its stale
+            // replicated CFrame. A hub need not have a collider of its own.
+            let affects = |delta:Option<crate::character_contacts::Frame>| hub.members.iter().any(|(i,id)| {
+                let Some(pose) = welded_pose(*i) else { return true };
+                let Some(deck) = self.parts.get(id).and_then(|p|p.collider.as_ref()) else { return true };
+                near(pose,deck.half) || near((deck.center,deck.rotation),deck.half) && delta.is_none()
+                    || delta.is_some_and(|d| near(frame_mul(d,pose),deck.half))
+            });
+            let Some(fields) = fields else { return affects(None) || entry.floor_index != u32::MAX };
+            if fields.get("Parent").is_some() && affects(None) { return true; }
+            for value in ["CFrame","ReplicationPV"].iter().filter_map(|key| fields.get(*key)) {
+                let Some(next) = decode(value) else { return true };
+                if next != hub.pose && affects(Some(frame_mul(next,frame_inverse(hub.pose)))) { return true; }
+            }
+        }
+        if entry.floor_index == u32::MAX { return false; }
+        let Some(old) = entry.collider.as_deref() else { return false };
         let previous = || {
-            let rotation = self.welded_rotations.get(&entry.floor_index).copied();
-            if let Some(rotation) = rotation {
-                near(self.mesh_floors[&entry.floor_index].center,rotation)
-            } else if entry.welded_floor {
-                // The simulator can still have the prior scene during a rebind.
-                if entry.floor_index as usize >= sim.surfaces.len() { return true; }
-                let c = sim.surfaces.collider(entry.floor_index);
-                near(c.center,c.rotation)
+            if entry.welded_floor {
+                welded_pose(entry.floor_index).is_none_or(|pose| near(pose,old.half))
             } else {
-                near(old.center,old.rotation)
+                near((old.center,old.rotation),old.half)
             }
         };
         let Some(fields) = fields else { return previous() };
         if fields.get("Parent").is_some() && previous() { return true; }
         if entry.welded_floor { return false; }
         ["CFrame","ReplicationPV"].iter().filter_map(|key| fields.get(*key)).any(|value| {
-            let frame = value.get("$cframe").unwrap_or(value);
-            let Some(center) = received_vector_ref(frame.get("position")) else { return previous() };
-            let Some(rotation) = parse_frame_rotation(frame) else { return previous() };
-            (center != old.center || rotation != old.rotation) && (previous() || near(center,rotation))
+            let Some(next) = decode(value) else { return previous() };
+            next != (old.center,old.rotation) && (previous() || near(next,old.half))
         })
     }
 
@@ -2063,7 +2085,8 @@ impl ColliderMemo {
             if !entry.inherits_motion && entry.floor_index != u32::MAX {
                 update(entry.floor_index,motion);
             }
-            for &(index, ref member) in self.floor_members.get(&id).into_iter().flatten() {
+            let Some(hub) = self.floor_members.get(&id) else { continue };
+            for &(index, ref member) in &hub.members {
                 // A hub's first velocity (even zero) supersedes any deck
                 // fallback, regardless of the order of this batch.
                 if let Some(deck) = self.parts.get_mut(member) {
@@ -2211,6 +2234,11 @@ impl ColliderMemo {
         }
         direct(seat)
     }
+}
+
+struct FloorHub {
+    pose: crate::character_contacts::Frame,
+    members: Vec<(u32, Arc<str>)>,
 }
 
 struct MemoEntry {
@@ -3024,18 +3052,22 @@ fn received_surfaces_near(
             current = view.parent(parent);
         }
         if !character {
-            if let Some(&(root, _)) = placement {
-                if let Some((key, _)) = parts.get_key_value(root) {
-                    memo.floor_members.entry(key.clone()).or_default().push((surfaces.len() as u32,id.clone()));
-                }
-            }
             let inherited = placement.and_then(|&(root, _)| {
                 *hub_motion.entry(root).or_insert_with(|| {
                     let node = view.read_only_node(root)?;
-                    let origin = received_vector_ref(read_node_frame(&node)?.get("position"))?;
+                    let frame = read_node_frame(&node)?;
+                    let origin = received_vector_ref(frame.get("position"))?;
+                    if let Some((key, _)) = parts.get_key_value(root) {
+                        memo.floor_members.insert(key.clone(),FloorHub {
+                            pose:(origin,parse_frame_rotation(&frame)?),members:Vec::new(),
+                        });
+                    }
                     SurfaceMotion::received(view, &node, origin)
                 })
             });
+            if let Some(hub) = placement.and_then(|&(root,_)| memo.floor_members.get_mut(root)) {
+                hub.members.push((surfaces.len() as u32,id.clone()));
+            }
             if let Some(part) = parts.get_mut(id) {
                 part.inherits_motion = inherited.is_some();
                 part.welded_floor = placement.is_some();
@@ -8115,6 +8147,52 @@ mod tests {
             assert_eq!(gap(&p),open,"{fields}");
             let frame = p.advance(&world.view(),&parents,"1:2",42,7,true,&[],1.14).unwrap().unwrap();
             assert_eq!(frame.grounded,!open,"{fields}: {frame:?}");
+        }
+    }
+
+    #[test]
+    fn airborne_prediction_tracks_welded_platforms_through_noncolliding_hubs() {
+        use serde_json::json;
+        let mut parents = test_parents();
+        parents.insert("MeshPart".into(),"BasePart".into());
+        for mesh in [false,true] {
+            let mut source = received_world(7.).to_snapshot();
+            let nodes = source["nodes"].as_array_mut().unwrap();
+            nodes.iter_mut().find(|n| n["id"]=="1:6").unwrap()["properties"]["CFrame"]["$cframe"]["position"] = json!([0,3,0]);
+            let deck = nodes.iter_mut().find(|n| n["id"]=="1:7").unwrap();
+            deck["properties"]["Anchored"] = json!(false);
+            deck["properties"]["Size"] = json!([24,2,4]);
+            deck["properties"]["CFrame"]["position"] = json!([200,-1,0]);
+            if mesh {
+                deck["class_name"] = json!("MeshPart");
+                deck["properties"]["PhysicalConfigData"] = json!({"$bytes_hex":crate::physical_config::tests::platform_hex(1)});
+            }
+            nodes.extend([
+                json!({"id":"1:8","class_name":"Part","parent":"1:4","properties":{
+                    "CanCollide":false,"Anchored":true,"CFrame":{"position":[100,-1,0],"rotation_id":2}}}),
+                json!({"id":"1:9","class_name":"WeldConstraint","parent":"1:4","properties":{
+                    "Part0Internal":{"$ref":"1:8"},"Part1Internal":{"$ref":"1:7"},
+                    "CFrame0":{"position":[32,0,0],"rotation_id":2}}}),
+            ]);
+            let mut world = rove_client_core::world::WorldStore::from_snapshot(&source).unwrap();
+            let mut p = LocalPrediction::default();
+            p.advance(&world.view(),&parents,"1:2",42,7,true,&[],1.).unwrap();
+            for (seq,position,rot,solid,builds) in [
+                (11,[120,-1,0],2,false,1),
+                (12,[-24,-1,0],2,true,2),
+                (13,[-24,-1,0],32,false,3),
+                (14,[0,-1,24],32,true,4),
+            ] {
+                let actions = json!([{"kind":"set","id":"1:8","sequence":seq,
+                    "fields":{"ReplicationPV":{"position":position,"rotation_id":rot}}}]);
+                world.apply_delta(&json!({"version":1,"delta":true,"sequence":seq,"actions":actions})).unwrap();
+                p.observe_replication(&make_session_record(131,seq,actions));
+                p.advance(&world.view(),&parents,"1:2",42,7,true,&[],1.+(seq-10) as f64*0.01).unwrap();
+                assert_eq!(p.collider_builds,builds,"mesh={mesh} seq={seq}");
+                let hit = p.geometry.raycast([0.,4.,0.],[0.,-1.,0.],10.,&mut Vec::new());
+                assert_eq!(hit.is_some(),solid,"mesh={mesh} seq={seq}");
+            }
+            assert!(p.advance(&world.view(),&parents,"1:2",42,7,true,&[],1.14).unwrap().unwrap().grounded);
         }
     }
 
