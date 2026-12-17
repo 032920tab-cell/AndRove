@@ -1031,6 +1031,38 @@ fn displacement_off_center_rolls_a_welded_pair_without_splitting_it() {
 }
 
 #[test]
+fn separated_submerged_pontoons_damp_yaw_by_span_not_root_order() {
+    run(r#"
+        workspace.Gravity=0
+        fill()
+        local function pair(z,r,density,reverse,axis)
+            local a,b=part(-r,24,density),part(r,24,density)
+            a.CFrame,b.CFrame=cf(-r,24,z),cf(r,24,z)
+            local root=reverse and b or a
+            root.RootPriority=100
+            local joint=Instance.new("WeldConstraint",root)
+            joint.Part0,joint.Part1=a,b
+            root.AssemblyAngularVelocity=axis*4
+            return root
+        end
+        local narrow=pair(-12,2,1,false,Vector3.yAxis)
+        local wide=pair(-6,8,1,false,Vector3.yAxis)
+        local reversed=pair(0,8,1,true,Vector3.yAxis)
+        local axial=pair(6,8,1,false,Vector3.xAxis)
+        local light=pair(12,8,.01,false,Vector3.yAxis)
+        workspace:StepPhysics(1/60)
+        local function spin(p) return p.AssemblyAngularVelocity.Magnitude end
+        assert(spin(wide)+.05<spin(narrow),"faster wet tips should resist yaw more")
+        assert(spin(narrow)<spin(axial),"rolling along the beam should have no tip drag")
+        near(spin(wide),spin(reversed))
+        assert(light.AssemblyAngularVelocity.Y>=0 and spin(light)<spin(wide))
+        for _,p in ipairs({narrow,wide,reversed,axial,light}) do
+            near(p.AssemblyLinearVelocity.Magnitude,0)
+        end
+    "#)
+}
+
+#[test]
 fn submerged_offset_resists_vertical_drift_and_roll_at_the_wet_end() {
     run(r#"
         workspace.Gravity=0

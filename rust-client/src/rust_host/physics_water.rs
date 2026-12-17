@@ -455,6 +455,8 @@ impl<'a> Water<'a> {
             let mut displaced = 0.;
             let mut gradient = 0.;
             let mut moment = [0.; 3];
+            let mut spin_load = [0.; 3];
+            let spinning = !body.members.is_empty() && body.ang_vel != [0.; 3];
             let center = body.center();
             for part in body.parts() {
                 let index = i;
@@ -478,8 +480,17 @@ impl<'a> Water<'a> {
                 }
                 let volume = self.volumes[index] * wet.fraction;
                 gradient += self.volumes[index] * wet.gradient;
+                let arm = sub3(wet.center, center);
+                if spinning && displaced > 0. && volume > 0. {
+                    // Parallel-axis update about the wet centroid. Accumulate
+                    // J_water * omega directly, without a tensor or second pass.
+                    let delta = sub3(arm, scale3(moment, 1. / displaced));
+                    let weight = volume * (displaced / (displaced + volume));
+                    let tangent = cross3(body.ang_vel, delta);
+                    spin_load = add3(spin_load, scale3(cross3(delta, tangent), weight));
+                }
                 displaced += volume;
-                moment = add3(moment, scale3(sub3(wet.center, center), volume));
+                moment = add3(moment, scale3(arm, volume));
             }
             if displaced > 0. && displaced.is_finite() {
                 // A stationary wedge or mesh can lack an inertia tensor. Shift
@@ -488,6 +499,9 @@ impl<'a> Water<'a> {
                     || geometry::assembly_inertia::is_mesh(ctx, &body.root_id)) {
                     body.ensure_inertia(ctx);
                     moment = add3(moment, scale3(sub3(center, body.center()), displaced));
+                }
+                if spinning {
+                    damp_span(body, spin_load, displaced, h);
                 }
                 respond(ctx, body, gravity, h, displaced, moment, gradient);
                 // A turning point at the top of a bob is not equilibrium.
@@ -500,6 +514,26 @@ impl<'a> Water<'a> {
             }
         }
     }
+}
+
+// The centroid handles bulk motion; this additional term accounts for
+// opposite local velocities that cancel in the volume-weighted mean.
+fn damp_span(body: &mut SimulatedAssembly, load: [f64; 3], displaced: f64, h: f64) {
+    let power = dot3(body.ang_vel, load);
+    if power <= 1.0e-18 || !power.is_finite() {
+        return;
+    }
+    let response = body.spin(load);
+    let resistance = dot3(load, response);
+    if resistance <= 0. || !resistance.is_finite() {
+        return;
+    }
+    // The base angular damping below already covers slow viscous drag.
+    // Use the RMS speed of the wet members for the speed-dependent part.
+    // Bound the impulse by the minimum-energy step along this torque.
+    let drag = 0.3 * h * (power / displaced).sqrt().min(60.);
+    let impulse = drag / (1. + drag * resistance / power);
+    body.ang_vel = sub3(body.ang_vel, scale3(response, impulse));
 }
 
 fn respond(
