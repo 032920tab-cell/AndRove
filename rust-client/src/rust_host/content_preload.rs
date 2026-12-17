@@ -132,10 +132,17 @@ fn start(lua: &Lua, ctx: &WorldRef, uri: &str, source: Source) -> mlua::Result<(
     let result = if ok { Status::Success } else { Status::Failure };
     {
         let mut store = ensure_store(lua);
-        if store.preloaded.len() >= 4096 {
-            store.preloaded.clear();
+        if let Some(current) = store.preloaded.get_mut(uri) {
+            *current = result;
+        } else {
+            if store.preloaded.len() >= 4096 {
+                let oldest = store.preload_order.pop_front().unwrap();
+                store.preloaded.remove(&oldest);
+            }
+            let key: Rc<str> = uri.into();
+            store.preload_order.push_back(key.clone());
+            store.preloaded.insert(key, result);
         }
-        store.preloaded.insert(uri.to_owned(), result);
     }
     status::publish(lua, ctx, uri, result)
 }
@@ -153,11 +160,18 @@ pub(crate) fn getter(lua: &Lua, ctx: &WorldRef, _: &str, key: &str) -> mlua::Res
                 batch.collect(&ctx, item?)?;
             }
             let list = lua.create_table_with_capacity(batch.rows.len(), 0)?;
+            // A later item or reentrant callback can evict an earlier result.
+            // Keep terminal statuses with this batch until its first pass.
+            let completed = lua.create_table()?;
             for (i, (uri, source)) in batch.rows.into_iter().enumerate() {
                 start(lua, &ctx, &uri, source)?;
+                let result = status::get(lua, &ctx, &uri);
+                if result != Status::Loading {
+                    completed.raw_set(i + 1, result.value(lua)?)?;
+                }
                 list.raw_set(i + 1, uri)?;
             }
-            Ok(list)
+            Ok((list, completed))
         })?;
         let t = lua.load(r#"
             local begin = ...
@@ -165,14 +179,14 @@ pub(crate) fn getter(lua: &Lua, ctx: &WorldRef, _: &str, key: &str) -> mlua::Res
                 Preload = function(_, item) begin({item}) end,
                 PreloadAsync = function(self, items, callback)
                     if callback ~= nil and type(callback) ~= "function" then error("expected callback function",2) end
-                    local pending = begin(items)
+                    local pending, completed = begin(items)
                     local deadline = os.clock() + 60
                     local states = Enum.AssetFetchStatus
                     while #pending > 0 do
                         local kept = 0
                         for i=1,#pending do
                             local uri = pending[i]
-                            local status = self:GetAssetFetchStatus(uri)
+                            local status = (completed and completed[i]) or self:GetAssetFetchStatus(uri)
                             if status == states.Loading and os.clock() < deadline then
                                 kept += 1
                                 pending[kept] = uri
@@ -186,6 +200,7 @@ pub(crate) fn getter(lua: &Lua, ctx: &WorldRef, _: &str, key: &str) -> mlua::Res
                                 end
                             end
                         end
+                        completed = nil
                         for i=#pending,kept+1,-1 do pending[i]=nil end
                         if kept > 0 then task.wait() end
                     end

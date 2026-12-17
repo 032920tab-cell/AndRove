@@ -398,6 +398,35 @@ fn preload_images_validate_host_pixels_and_share_cached_status() -> mlua::Result
 }
 
 #[test]
+fn preload_cache_rollover_preserves_batch_results_and_recent_statuses() -> mlua::Result<()> {
+    let (lua, ctx) = animation_content_test_world("", "");
+    {
+        let mut store = ensure_store(&lua);
+        for id in 1..=4096 {
+            let key: Rc<str> = format!("rbxassetid://{id}").into();
+            store.preload_order.push_back(key.clone());
+            store.preloaded.insert(key, content_status::Status::Success);
+        }
+    }
+    lua.load(r#"
+        local provider = game:GetService("ContentProvider")
+        local states = Enum.AssetFetchStatus
+        local oldest, recent, missing = "rbxassetid://1", "rbxassetid://4096", "rbxassetid://4097"
+        local results = {}
+        provider:PreloadAsync({oldest,missing},function(uri,state) results[uri] = state end)
+        assert(results[oldest] == states.Success and results[missing] == states.Failure)
+        assert(provider:GetAssetFetchStatus(oldest) == states.None)
+        assert(provider:GetAssetFetchStatus(recent) == states.Success)
+        provider:Preload(missing)
+        assert(provider:GetAssetFetchStatus("rbxassetid://2") == states.Success)
+    "#).exec()?;
+    let store = ensure_store(&lua);
+    assert_eq!(store.preload_order.len(), 4096);
+    assert_eq!(store.preloaded.len(), 4096);
+    Ok(())
+}
+
+#[test]
 fn preload_batch_waits_for_shared_assets_and_reports_terminal_states() -> mlua::Result<()> {
     let (lua, ctx) = animation_content_test_world("rbxassetid://12345", "");
     let scheduler = Rc::new(RefCell::new(super::super::scheduler::Scheduler::new()));

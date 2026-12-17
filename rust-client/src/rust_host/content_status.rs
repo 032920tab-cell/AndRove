@@ -12,7 +12,7 @@ pub(super) enum Status {
 }
 
 impl Status {
-    fn value(self, lua: &Lua) -> mlua::Result<Value> {
+    pub(super) fn value(self, lua: &Lua) -> mlua::Result<Value> {
         let name = match self {
             Self::None => "None",
             Self::Loading => "Loading",
