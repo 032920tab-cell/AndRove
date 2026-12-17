@@ -2758,6 +2758,9 @@ impl UserData for TrackHandle {
                 let failure = lua
                     .app_data_ref::<Store>()
                     .and_then(|store| {
+                        if !store.can_queue(t.clip_ids()) {
+                            return Some("animation asset request limit exceeded".to_owned());
+                        }
                         if store.animation_errors.is_empty() { return None; }
                         t.clip_ids().find_map(|id| store.animation_errors.get(id).cloned())
                     });
@@ -2971,7 +2974,23 @@ impl UserData for TrackHandle {
         });
     }
 }
+const MAX_ANIMATION_REFERENCES: usize = 4096;
+
 impl Store {
+    fn can_queue<'a>(&self, sources: impl Iterator<Item = &'a str>) -> bool {
+        let room = MAX_ANIMATION_REFERENCES.saturating_sub(self.animation_count());
+        if sources.size_hint().1.is_some_and(|n| n <= room) {
+            return true;
+        }
+        let mut needed = HashSet::new();
+        for id in sources {
+            if !id.is_empty() && !self.knows_animation(id) && needed.insert(id) && needed.len() > room {
+                return false;
+            }
+        }
+        true
+    }
+
     fn animation_count(&self) -> usize {
         self.animation_requested.len() + self.animation_clips.len()
             + self.animation_errors.len() + self.local_graphs.len()
@@ -2990,7 +3009,7 @@ fn request_animation(store: &mut Store, ctx: &WorldRef, reference: &str) -> bool
     // Roblox has no cap on animations loading at once (Brookhaven preloads
     // hundreds): the bounds here only protect memory, and a request that does
     // not fit is left for a later call rather than failing the script.
-    if store.animation_count() >= 4096 { return false; }
+    if store.animation_count() >= MAX_ANIMATION_REFERENCES { return false; }
     store.animation_requested.insert(reference.to_owned());
     if !store.deferred_animations.is_empty() || animation_slots(ctx) == 0 {
         store.deferred_animations.push_back(reference.to_owned());
@@ -3151,9 +3170,12 @@ fn animator_load(
     } else { None };
     let timeline = graph_source.as_ref().map_or(&reference, |source| &source.id);
     let clip = store.animation_clips.get(timeline).cloned();
-    let requested = !timeline.is_empty() && request_animation(&mut store, ctx, timeline);
+    let blend = graph_source.as_ref().and_then(|g| g.blend.as_ref());
+    let fits = blend.is_none_or(|b| store.can_queue(std::iter::once(timeline.as_str())
+        .chain(b.stops.iter().skip(1).map(|(_, id, _)| id.as_str()))));
+    let requested = fits && !timeline.is_empty() && request_animation(&mut store, ctx, timeline);
     let mut requested_inputs = Vec::new();
-    if let Some(blend) = graph_source.as_ref().and_then(|g| g.blend.as_ref()) {
+    if let Some(blend) = blend.filter(|_| fits) {
         for (_, id, _) in blend.stops.iter().skip(1) {
             if request_animation(&mut store, ctx, id) { requested_inputs.push(id); }
         }

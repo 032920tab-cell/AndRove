@@ -322,6 +322,46 @@ fn animation_players_publish_one_loading_transition_per_shared_clip() -> mlua::R
 }
 
 #[test]
+fn full_animation_cache_stops_unqueued_playback_but_keeps_admitted_sources() -> mlua::Result<()> {
+    let (lua, ctx) = animation_content_test_world("rbxassetid://42", "");
+    let scheduler = Rc::new(RefCell::new(super::super::scheduler::Scheduler::new()));
+    super::super::scheduler::install(&lua, &scheduler)?;
+    lua.load(r#"
+        local seq = Instance.new("KeyframeSequence")
+        Instance.new("Keyframe",seq).Time = 1
+        cached = game:GetService("AnimationClipProvider"):RegisterAnimationClip(seq)
+    "#).exec()?;
+    ensure_store(&lua).animation_requested.extend((1..4096).map(|n| format!("pending{n}")));
+    lua.load(r#"
+        blocked = animator:LoadAnimation(workspace.IncomingAnimation)
+        blocked:Play()
+        p = Instance.new("AnimationPlayer", workspace)
+        p.AnimationContent = Content.fromAssetId(42)
+        stops = 0
+        p.Stopped:Connect(function() stops += 1 end)
+        p:Play()
+    "#).exec()?;
+    for _ in 0..3 {
+        step(&lua, &ctx, 0.1)?;
+        super::super::scheduler::step(&lua, &scheduler, Instant::now(), Duration::from_millis(50));
+    }
+    lua.load(r#"
+        assert(not blocked.IsPlaying, "track waiting without a queued request")
+        assert(not p.IsPlaying and stops == 1, "player retried an impossible request")
+        p.AnimationContent = Content.fromUri(cached)
+        p:Play()
+        local a = Instance.new("Animation")
+        a.AnimationId = cached
+        good = animator:LoadAnimation(a)
+        good:Play()
+    "#).exec()?;
+    step(&lua, &ctx, 0.25)?;
+    lua.load("assert(good.IsPlaying and p.IsPlaying and p.TimePosition == 0.25)").exec()?;
+    assert!(!ctx.borrow().effects.contains_key("animation_requests"));
+    Ok(())
+}
+
+#[test]
 fn completed_animations_leave_the_pending_index_but_stay_deduplicated() -> mlua::Result<()> {
     let (lua, ctx) = animation_content_test_world("", "");
     for i in 0..128 {

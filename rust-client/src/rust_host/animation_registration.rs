@@ -305,7 +305,7 @@ fn register_graph(lua: &Lua, ctx: &WorldRef, id: &str, active: bool) -> mlua::Re
     let mut store = ensure_store(lua);
     let inserted = !store.local_graphs.contains_key(&reference);
     if inserted {
-        if (!store.knows_animation(&reference) && store.animation_count() >= 4096)
+        if (!store.knows_animation(&reference) && store.animation_count() >= MAX_ANIMATION_REFERENCES)
             || bytes.len() > ANIMATION_CLIP_BUDGET.saturating_sub(store.animation_clip_bytes)
         {
             return Err(err("animation graph cache limit exceeded"));
@@ -350,7 +350,7 @@ fn register(lua: &Lua, ctx: &WorldRef, provider: &str, args: MultiValue, active:
                 lua.create_string(&reference)?,
             )]));
         }
-        if !store.knows_animation(&reference) && store.animation_count() >= 4096 {
+        if !store.knows_animation(&reference) && store.animation_count() >= MAX_ANIMATION_REFERENCES {
             return Err(err("animation asset request limit exceeded"));
         }
         (store.animation_requested.insert(reference.clone()), store.animation_errors.remove(&reference))

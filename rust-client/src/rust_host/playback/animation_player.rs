@@ -358,17 +358,21 @@ pub(super) fn step(lua: &Lua, ctx: &WorldRef, elapsed: f64) -> mlua::Result<()> 
                 })
                 .cloned()
                 .collect::<Vec<_>>();
-            let mut retry = false;
-            // Keep only newly queued sources. Multiple graph inputs or
-            // players can share a clip, and full queues retry next tick.
-            requested.retain(|source| {
-                if request_animation(&mut store, ctx, source) {
-                    return true;
-                }
-                retry |= !store.knows_animation(source);
-                false
-            });
-            store.players.get_mut(&id).unwrap().pending = retry;
+            // Frame limits defer work, but the registry is session-long.
+            // Don't partially enqueue a graph or retry it on every tick.
+            if !store.can_queue(requested.iter().map(String::as_str)) {
+                let player = store.players.get_mut(&id).unwrap();
+                player.pending = false;
+                player.failed = true;
+                player.playing = false;
+                player.posing = false;
+                drop(store);
+                publish(lua, ctx, &id, false, 0.)?;
+                playback_event(lua, ctx, &id, "Stopped", vec![])?;
+                continue;
+            }
+            requested.retain(|source| request_animation(&mut store, ctx, source));
+            store.players.get_mut(&id).unwrap().pending = false;
         }
         let p = &store.players[&id];
         let mut position = number(ctx, &id, "TimePosition", 0.);

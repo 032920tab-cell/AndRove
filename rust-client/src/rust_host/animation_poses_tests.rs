@@ -239,6 +239,30 @@ fn extrapolated_blend_uses_nearest_pair_for_velocity_and_player_pose() {
 }
 
 #[test]
+fn blend_admission_counts_unique_sources_and_never_queues_a_partial_graph() {
+    for player in [false, true] {
+        for shared in [false, true] {
+            let (lua, ctx) = setup();
+            // Leave one slot for the graph itself and one for a source.
+            let fill = MAX_ANIMATION_REFERENCES - 2 - ensure_store(&lua).animation_count();
+            ensure_store(&lua).animation_requested.extend((0..fill).map(|n| format!("pending{n}")));
+            lua.globals().set("sharedWindows", shared).unwrap();
+            start_blend_for(&lua, player);
+            step(&lua, &ctx, 0.);
+            let w = ctx.borrow();
+            let rows = w.effects.get("animation_requests").and_then(Json::as_array);
+            if shared {
+                assert_eq!(rows.unwrap(), &[json!({"reference":"Shared"})]);
+            } else {
+                assert!(rows.is_none_or(Vec::is_empty));
+            }
+            drop(w);
+            assert_eq!(lua.load("return movement.IsPlaying").eval::<bool>().unwrap(), shared);
+        }
+    }
+}
+
+#[test]
 fn animation_player_loads_and_blends_graph_inputs_without_an_active_track() {
     let (lua, ctx) = setup();
     start_blend_for(&lua, true);
