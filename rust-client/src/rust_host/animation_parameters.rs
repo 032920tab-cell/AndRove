@@ -52,6 +52,8 @@ pub(super) struct ClipWindow {
     end: f64,
     pub reverse: bool,
     mode: PlayMode,
+    // Only child paths use this multiplier. Root speed is applied by rate().
+    pub speed: f64,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -59,7 +61,7 @@ enum PlayMode { Loop, PingPong, Hold, Reset }
 
 impl Default for ClipWindow {
     fn default() -> Self {
-        Self { start: 0., end: f64::INFINITY, reverse: false, mode: PlayMode::Loop }
+        Self { start: 0., end: f64::INFINITY, reverse: false, mode: PlayMode::Loop, speed: 1. }
     }
 }
 
@@ -98,12 +100,16 @@ impl ClipWindow {
 
     pub fn duration(self, full: f64) -> f64 {
         let span = (full.min(self.end) - self.start).max(0.);
-        if self.ping_pong() { 2. * span } else { span }
+        let cycle = if self.ping_pong() { 2. * span } else { span };
+        if self.speed == 0. { return 0.; }
+        let scaled = cycle / self.speed;
+        if scaled.is_finite() { scaled } else { 0. }
     }
 
     pub fn time(self, position: f64, full: f64) -> f64 {
         let lo = self.start.min(full);
         let hi = self.end.min(full);
+        let position = position * self.speed;
         let position = if self.ping_pong() && position > hi - lo {
             2. * (hi - lo) - position
         } else { position };
@@ -176,6 +182,7 @@ impl GraphSource {
                 let mut cycle = 0.;
                 for (id, weight, window) in blend.samples(params) {
                     if weight > 0. {
+                        if window.speed == 0. { return 0.; }
                         cycle += duration(id).map(|d| window.duration(d)).unwrap_or(base) * weight;
                     }
                 }
@@ -251,16 +258,45 @@ impl LocalGraph {
                             driver = Some(self.formula(link)?);
                             continue;
                         }
-                        let input = &self.nodes[index];
-                        if kind(input)? != "ClipNode" || input.attributes.get("Speed").is_some_and(|s| s.as_f64()!=Some(1.))
-                            || self.links.binary_search_by_key(&index, |l| l.target).is_ok() { return None; }
-                        let id = input.attributes.get("AnimationId")?.as_str().filter(|s| !s.is_empty())?;
-                        stops.push((link.attributes.get("Position")?.as_f64()?, id.to_owned(), ClipWindow::parse(input)?));
+                        // Fold constant SpeedNode paths once at registration.
+                        // Bound the walk even when a graph contains cycles.
+                        let mut child = index;
+                        let mut speed = 1.;
+                        let mut depth = 0;
+                        let (id, window) = loop {
+                            depth += 1;
+                            if depth > self.nodes.len() { return None; }
+                            let input = self.nodes.get(child)?;
+                            speed *= input.attributes.get("Speed").map_or(Some(1.),Json::as_f64)?;
+                            if !speed.is_finite() { return None; }
+                            let start = self.links.partition_point(|l| l.target < child);
+                            let mut links = self.links[start..].iter().take_while(|l| l.target == child);
+                            match kind(input)? {
+                                "SpeedNode" => {
+                                    let pose = links.next()?;
+                                    if pose.name != "Pose" || links.next().is_some()
+                                        || !input.pins.as_ref()?.iter().any(|p| p == "Pose") {
+                                        return None;
+                                    }
+                                    child = pose.source?;
+                                }
+                                "ClipNode" if links.next().is_none() => {
+                                    let id = input.attributes.get("AnimationId")?.as_str().filter(|s| !s.is_empty())?;
+                                    let mut window = ClipWindow::parse(input)?;
+                                    window.speed = speed.abs();
+                                    window.reverse ^= speed < 0.;
+                                    break (id.to_owned(), window);
+                                }
+                                _ => return None,
+                            }
+                        };
+                        stops.push((link.attributes.get("Position")?.as_f64()?, id, window));
                     }
                     stops.sort_by(|a,b| a.0.total_cmp(&b.0));
                     if stops.windows(2).any(|w| w[0].0 == w[1].0) { return None; }
                     let id = stops.first()?.1.clone();
-                    let window = stops[0].2;
+                    // Keep the public clock in unscaled first-clip seconds.
+                    let window = ClipWindow { speed: 1., ..stops[0].2 };
                     let position = node.attributes.get("Position").map_or(Some(0.),Json::as_f64)?;
                     let independent = node.attributes.get("PhaseSync").is_some_and(|v| {
                         v.as_str() == Some("Unsynced") || v.as_i64() == Some(1)

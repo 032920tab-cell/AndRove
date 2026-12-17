@@ -284,6 +284,15 @@ fn start_blend_expression(lua: &Lua, player: bool, expression: &str) {
         for _,pair in {{"Run",1},{"Idle",0},{"Walk",.5}} do
             local n=node(types.ClipNode)
             n:SetAttribute("AnimationId",pair[1])
+            if childSpeed and pair[1]=="Run" then
+                n:SetAttribute("Speed",childSpeed)
+                if wrapperSpeed then
+                    local wrapper=node(types.SpeedNode)
+                    wrapper:SetAttribute("Speed",wrapperSpeed)
+                    wire(wrapper,"Pose",n)
+                    n=wrapper
+                end
+            end
             if bounceRun and pair[1]=="Run" then
                 n:SetAttribute("PlayMode",Enum.AnimationNodePlayMode.PingPong)
             end
@@ -369,6 +378,76 @@ fn conditional_blend_tracks_live_parameters_and_resets() {
         step(&lua,&ctx,0.);
         lua.load("assert(joint.Transform.X==1)").exec().unwrap();
     }
+}
+
+#[test]
+fn blend_scales_child_clips_and_speed_nodes() {
+    for independent in [false,true] {
+        for player in [false,true] {
+            let (lua,ctx)=setup();
+            lua.globals().set("childSpeed",4.).unwrap();
+            lua.globals().set("wrapperSpeed",0.5).unwrap();
+            lua.globals().set("unsynced",independent).unwrap();
+            start_blend_for(&lua,player);
+            step(&lua,&ctx,0.);
+            for (name,x) in [("Idle",0.),("Walk",4.),("Run",12.)] {
+                complete(&lua,name,clip(x));
+            }
+            lua.load("movement:SetParameter('Travel',.75)").exec().unwrap();
+            step(&lua,&ctx,0.75);
+            // Durations are 2 and 1 seconds: phase .5 when synchronized,
+            // otherwise each clip advances .75 seconds at its own rate.
+            lua.load(r#"
+                local x=if unsynced then 5.25 else 4
+                assert(math.abs(joint.Transform.X-x)<.001,tostring(joint.Transform.X))
+                if not usePlayer then
+                    joint.Enabled=false
+                    animator:ApplyJointVelocities({joint})
+                    local v=if unsynced then 7 else 16/3
+                    assert(math.abs(arm.AssemblyLinearVelocity.X-v)<.01)
+                end
+            "#).exec().unwrap();
+        }
+    }
+}
+
+#[test]
+fn independent_child_can_pause_or_reverse_without_stopping_its_neighbor() {
+    for (speed,expected) in [(0.,0.5),(-2.,3.5)] {
+        let (lua,ctx)=setup();
+        lua.globals().set("childSpeed",speed).unwrap();
+        lua.globals().set("unsynced",true).unwrap();
+        start_blend(&lua);
+        for (name,x) in [("Idle",0.),("Walk",4.),("Run",12.)] {
+            complete(&lua,name,clip(x));
+        }
+        lua.load("movement:SetParameter('Travel',.75)").exec().unwrap();
+        step(&lua,&ctx,0.5);
+        lua.globals().set("expected",expected).unwrap();
+        lua.load("assert(math.abs(joint.Transform.X-expected)<.001,tostring(joint.Transform.X))").exec().unwrap();
+    }
+}
+
+#[test]
+fn independent_fast_clip_markers_follow_local_cycles() {
+    let (lua,ctx)=setup();
+    lua.globals().set("childSpeed",4.).unwrap();
+    lua.globals().set("unsynced",true).unwrap();
+    start_blend(&lua);
+    for name in ["Idle","Walk","Run"] {
+        let mut data=clip(4.);
+        data["keyframes"][1]["markers"]=json!([{"name":"Step","value":name}]);
+        complete(&lua,name,data);
+    }
+    lua.load(r#"
+        movement:SetParameter("Travel",1)
+        marks={}
+        movement:GetMarkerReachedSignal("Step"):Connect(function(v) table.insert(marks,v) end)
+    "#).exec().unwrap();
+    step(&lua,&ctx,1.625);
+    let sched=lua.app_data_ref::<scheduler::SchedulerRef>().unwrap().clone();
+    scheduler::step(&lua,&sched,std::time::Instant::now(),std::time::Duration::from_secs(1));
+    lua.load("assert(table.concat(marks,',')=='Run,Run,Run');assert(math.abs(joint.Transform.X-1)<.001)").exec().unwrap();
 }
 
 #[test]
