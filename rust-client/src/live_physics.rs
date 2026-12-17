@@ -1867,6 +1867,8 @@ pub(crate) struct SurfaceMotion {
 
 impl SurfaceMotion {
     pub(crate) fn received(view: &WorldView, node: &ReadOnlyNode, origin: [f64; 3]) -> Option<Self> {
+        // Unlike an anchored conveyor, Terrain defines the fixed world frame.
+        if node.class_name() == "Terrain" { return None; }
         if !node.has_property("AssemblyLinearVelocity") && !node.has_property("AssemblyAngularVelocity")
             && !node.has_property("Velocity") && !node.has_property("RotVelocity")
             && !node.has_property("ReplicationPV") { return None; }

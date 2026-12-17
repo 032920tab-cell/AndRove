@@ -1633,7 +1633,11 @@ impl Scene {
                     let motion = crate::live_physics::SurfaceMotion::received(view,&node,base.0);
                     for mut d in drives.into_iter().flatten() {
                         if d.centered {
-                            d.target = node.property("AssemblyCenterOfMass").as_ref().and_then(vec3_ref).unwrap_or(base.0);
+                            d.target = if node.class_name() == "Terrain" {
+                                base.0
+                            } else {
+                                node.property("AssemblyCenterOfMass").as_ref().and_then(vec3_ref).unwrap_or(base.0)
+                            };
                         }
                         if let Some(m) = &motion {
                             d.support = m.linear;

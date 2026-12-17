@@ -1842,7 +1842,7 @@ mod scene_cache_tests {
     fn received_terrain_is_a_static_attachment_frame_for_joints_and_movers() {
         let parents = HashMap::from([("Part".into(),"BasePart".into()),
             ("Terrain".into(),"BasePart".into())]);
-        let store = created(json!([
+        let mut store = created(json!([
             {"id":"ws","class_name":"Workspace","properties":{}},
             {"id":"bob","class_name":"Part","parent":"ws","properties":{"Mass":2.}},
             {"id":"ground","class_name":"Terrain","parent":"ws","properties":{}},
@@ -1862,6 +1862,29 @@ mod scene_cache_tests {
             linear:[-4.,0.,0.], angular:[0.;3] };
         let out = dynamics::step_traced(&frame,[2.;3],1./240.,0.,&loads,&[],&mut |_,_,_| {}).unwrap();
         assert!(out.linear[0].abs()<1e-5 && (out.linear[1]-4./240.).abs()<1e-6,"{out:?}");
+        store.apply_delta(&json!({"version":1,"delta":true,"sequence":8,"actions":[
+            {"kind":"set","sequence":8,"id":"ground","fields":{
+                "AssemblyLinearVelocity":{"$vector3":[10,0,0]},
+                "AssemblyAngularVelocity":{"$vector3":[0,0,3]},
+                "AssemblyCenterOfMass":{"$vector3":[1,2,3]}}}
+        ]})).unwrap();
+        let updated = scene.loads(&store.view(),"bob",[2.;3]).unwrap();
+        assert_eq!(updated.positions[0].support,[0.;3]);
+        assert!(updated.positions[0].pivot.is_none());
+        let next = dynamics::step_traced(&frame,[2.;3],1./240.,0.,&updated,&[],&mut |_,_,_| {}).unwrap();
+        assert_eq!(next.linear,out.linear);
+        assert_eq!(next.angular,out.angular);
+        store.apply_delta(&json!({"version":1,"delta":true,"sequence":10,"actions":[
+            {"kind":"set","sequence":9,"id":"rope","fields":{"Enabled":false}},
+            {"kind":"create","sequence":10,"node":{"id":"line","class_name":"LineForce",
+                "parent":"ws","received_creation_complete":true,"properties":{"Enabled":true,
+                "Attachment0":{"$ref":"a"},"Attachment1":{"$ref":"b"},
+                "ApplyAtCenterOfMass":true,"Magnitude":8.}}}
+        ]})).unwrap();
+        let scene = Scene::build(&store.view(),&parents);
+        let centered = scene.loads(&store.view(),"bob",[2.;3]).unwrap();
+        assert_eq!(centered.positions[0].target,[0.;3]);
+        assert!(centered.positions[0].pivot.is_none());
     }
 
     #[test]
