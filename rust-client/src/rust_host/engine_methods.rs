@@ -730,7 +730,6 @@ pub(super) fn install(ctx: &WorldRef) {
                 &["SetTouchpadMode", "GetTouchpadMode", "RequestNavigation"],
             ),
             ("Chat", &["RegisterChatCallback", "InvokeChatCallback"]),
-            ("Controller", &["BindButton", "UnbindButton", "GetButton"]),
         ],
     );
     local_methods(

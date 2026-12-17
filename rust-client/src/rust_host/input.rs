@@ -74,6 +74,7 @@ impl Contact {
 
 #[derive(Default)]
 struct InputState {
+    controller_buttons: BTreeMap<String, BTreeMap<i32, Box<[u8]>>>,
     capabilities: BTreeMap<String, bool>,
     navigation_gamepads: u8,
     gamepads: BTreeMap<u8, gamepads::Pad>,
@@ -400,6 +401,58 @@ fn method_keydown(
     input_method(lua, ctx, id, args, "IsKeyDown")
 }
 
+const JUMP: i32 = 32;
+const DISMOUNT: i32 = 8;
+
+fn controller_button(device: &str, key: &str) -> Option<i32> {
+    match (device, key) {
+        ("Keyboard", "Space") | ("Gamepad1", "ButtonA") => Some(JUMP),
+        ("Keyboard", "Backspace") => Some(DISMOUNT),
+        _ => None,
+    }
+}
+
+fn button_down(input: &InputState, button: i32) -> bool {
+    input.contacts.values().any(|c| controller_button(&c.input_type, &c.key) == Some(button))
+}
+
+pub(super) fn forget_controller(lua: &Lua, id: &str) {
+    if let Ok(input) = state(lua) {
+        input.borrow_mut().controller_buttons.remove(id);
+    }
+}
+
+fn controller_method(lua: &Lua, id: &str, args: MultiValue, method: &str) -> mlua::Result<MultiValue> {
+    let button = super::enums::cast_enum_arg(lua, "Button", args.front(), 1)?;
+    let input = state(lua)?;
+    match method {
+        "GetButton" | "getButton" => {
+            let s = input.borrow();
+            let held = s.controller_buttons.get(id).is_some_and(|b| b.contains_key(&button))
+                && button_down(&s, button);
+            return Ok(MultiValue::from_vec(vec![Value::Boolean(held)]));
+        }
+        "UnbindButton" => {
+            let mut s = input.borrow_mut();
+            if let Some(bindings) = s.controller_buttons.get_mut(id) {
+                bindings.remove(&button);
+                if bindings.is_empty() {
+                    s.controller_buttons.remove(id);
+                }
+            }
+        }
+        _ => {
+            let caption = super::arg_cast::check_string(lua, &args, 1, method)?;
+            if caption.as_bytes().len() > 1024 {
+                return Err(mlua::Error::RuntimeError("Caption too long".into()));
+            }
+            input.borrow_mut().controller_buttons.entry(id.to_owned()).or_default()
+                .insert(button, caption.as_bytes().to_vec().into_boxed_slice());
+        }
+    }
+    Ok(MultiValue::new())
+}
+
 pub(super) fn skateboard_axes(lua: &Lua) -> [i32; 2] {
     let Ok(input) = state(lua) else { return [0; 2] };
     let input = input.borrow();
@@ -703,9 +756,13 @@ fn dispatch_batch(lua:&Lua,ctx:&WorldRef,action:&Json,synthetic:bool,record:bool
         let mut connected = false;
         let mut stick_direction = None;
         let mut touch_slot = None;
+        let button_before;
         {
             let state = state(lua)?;
             let mut s = state.borrow_mut();
+            button_before = controller_button(&input_type, &key)
+                .filter(|_| !s.controller_buttons.is_empty())
+                .map(|button| (button, button_down(&s, button)));
             old_type = s.last_type.clone();
             old_preferred = s.preferred.clone();
             let identity = if input_type == "Keyboard" {
@@ -938,6 +995,27 @@ fn dispatch_batch(lua:&Lua,ctx:&WorldRef,action:&Json,synthetic:bool,record:bool
             _ => "InputEnded",
         };
         super::signals::fire(lua, ctx, &sid, signal, args)?;
+        if let Some((button, before)) = button_before {
+            // Merge physical sources: a second press or partial release
+            // must not toggle a logical button. Include focus cancellation.
+            let input = state(lua)?;
+            let targets = {
+                let s = input.borrow();
+                if before == button_down(&s, button) {
+                    Vec::new()
+                } else {
+                    s.controller_buttons.iter().filter(|(_, b)| b.contains_key(&button))
+                        .map(|(id, _)| id.clone()).collect::<Vec<_>>()
+                }
+            };
+            for target in targets {
+                if ctx.borrow().nodes.is_live(&target) {
+                    let item = super::enums::enum_item(lua, "Button", if button == JUMP { "Jump" } else { "Dismount" })?;
+                    super::signals::fire(lua, ctx, &target, "ButtonChanged",
+                        MultiValue::from_vec(vec![Value::UserData(item)]))?;
+                }
+            }
+        }
         if input_type == "Keyboard" && key == "Escape" && state_name == "Begin"
             && ctx.borrow().nodes.static_class_count(&["SkateboardPlatform"]) != 0
         {
@@ -3939,6 +4017,11 @@ fn mouse_property(lua: &Lua, c: &WorldRef, i: &str, k: &str) -> mlua::Result<Opt
 }
 
 pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
+    for method in ["BindButton", "bindButton", "GetButton", "getButton", "UnbindButton"] {
+        world::register_method_closure(ctx, "Controller", method, move |lua, _, id, args| {
+            controller_method(lua, id, args, method)
+        });
+    }
     for (key,kind) in [("GetDeviceAcceleration","Accelerometer"),("GetDeviceGravity","Accelerometer"),("GetDeviceRotation","Gyro")] {
         world::register_method_closure(ctx,"UserInputService",key,move |lua,ctx,_,_| sensor(lua,ctx,key,kind));
     }

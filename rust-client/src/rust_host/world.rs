@@ -6341,6 +6341,8 @@ fn cleanup_destroyed_bindings(lua: &Lua, ctx: &WorldRef, id: &str) {
     } else if ctx.borrow().nodes.class_name(id) == Some("AnimationPlayer") {
         super::playback::forget_player(lua, id);
         ctx.borrow_mut().animated_frames.remove(id);
+    } else if matches!(ctx.borrow().nodes.class_name(id), Some("HumanoidController" | "SkateboardController" | "VehicleController")) {
+        super::input::forget_controller(lua, id);
     } else if ctx.borrow().nodes.class_name(id) == Some("RocketPropulsion") {
         ctx.borrow_mut().rocket_arrivals.remove(id);
     } else if ctx.borrow().nodes.class_name(id) == Some("InputBinding") {

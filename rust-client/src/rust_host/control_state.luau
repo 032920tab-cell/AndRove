@@ -133,32 +133,4 @@ end
 function M.RequestNavigation(o,cf,source)
     fire(o,"NavigationRequested",cf,source)
 end
-function M.GetButton(o,button)
-    local s=state(o)
-    if not s[button.Name] then return false end
-    local input=game:GetService("UserInputService")
-    return input:IsKeyDown(Enum.KeyCode.Space) or input:IsGamepadButtonDown(Enum.UserInputType.Gamepad1,Enum.KeyCode.ButtonA)
-end
-function M.UnbindButton(o,button)
-    local s=state(o)
-    if s[button.Name] then
-        for _,c in s[button.Name].listeners do c:Disconnect() end
-        s[button.Name]=nil
-    end
-end
-function M.BindButton(o,button,text)
-    assert(#text<=1024,"Caption too long")
-    M.UnbindButton(o,button)
-    local input=game:GetService("UserInputService")
-    local function changed(event)
-        if event.KeyCode==Enum.KeyCode.Space or event.KeyCode==Enum.KeyCode.ButtonA then
-            fire(o,"ButtonChanged",button)
-        end
-    end
-    local connections={input.InputBegan:Connect(changed),input.InputEnded:Connect(changed)}
-    table.insert(connections,o.Destroying:Connect(function()
-        for _,c in connections do c:Disconnect() end
-    end))
-    state(o)[button.Name]={caption=text,listeners=connections}
-end
 return M

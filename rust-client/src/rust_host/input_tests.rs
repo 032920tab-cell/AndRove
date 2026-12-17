@@ -37,6 +37,49 @@ fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<SchedulerRef> {
 }
 
 #[test]
+fn controller_buttons_merge_devices_and_keep_dismount_separate() -> mlua::Result<()> {
+    let lua = Lua::new();
+    let ctx = fixture();
+    let sched = Rc::new(RefCell::new(Scheduler::new()));
+    scheduler::install(&lua, &sched)?;
+    crate::rust_host::install_bindings(&lua, &ctx)?;
+    input::update_capabilities(&lua, &json!({"GamepadEnabled":true}))?;
+    lua.load(r#"
+        jump,leave=Enum.Button.Jump,Enum.Button.Dismount
+        c=Instance.new("HumanoidController")
+        c:bindButton(leave,"Exit")
+        c:BindButton(jump,"Jump")
+        c:BindButton(jump,"Hop")
+        assert(not pcall(function() c:BindButton(jump,string.rep("x",1025)) end))
+        changes={}
+        c.ButtonChanged:Connect(function(button) table.insert(changes,button.Name) end)
+        other=Instance.new("VehicleController")
+        other:BindButton(jump,"Jump")
+        other:UnbindButton(jump)
+        other.ButtonChanged:Connect(function() table.insert(changes,"unexpected") end)
+    "#).exec()?;
+    let key = |device, code, phase| input::action(&lua, &ctx, &json!([{
+        "input_type":device,"key_code":code,"phase":phase
+    }]));
+    key("Keyboard","Backspace","begin")?;
+    lua.load("assert(c:getButton(leave) and not c:GetButton(jump))").exec()?;
+    key("Keyboard","Space","begin")?;
+    key("Gamepad1","ButtonA","begin")?;
+    key("Keyboard","Space","end")?;
+    lua.load("assert(c:GetButton(jump) and c:GetButton(leave) and not other:GetButton(jump))").exec()?;
+    key("Keyboard","Backspace","end")?;
+    input::action(&lua,&ctx,&json!([{"phase":"end","input_type":"Focus"}]))?;
+    scheduler::step(&lua,&sched,Instant::now(),Duration::from_millis(100));
+    lua.load(r#"
+        assert(not c:GetButton(jump) and not c:GetButton(leave))
+        assert(table.concat(changes,",")=="Dismount,Jump,Dismount,Jump",table.concat(changes,","))
+        c:Destroy()
+    "#).exec()?;
+    assert!(input::state(&lua)?.borrow().controller_buttons.is_empty());
+    Ok(())
+}
+
+#[test]
 fn device_disable_is_selective_and_focus_loss_releases_remaining_controls() -> mlua::Result<()> {
     let lua=Lua::new();
     let ctx=fixture();
