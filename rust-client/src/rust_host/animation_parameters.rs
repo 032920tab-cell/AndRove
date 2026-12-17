@@ -196,6 +196,7 @@ mod shot;
 mod select;
 
 pub(super) struct Layer {
+    pub pass_events: bool,
     rank: usize,
     pub sign: i8,
     weight: f64,
@@ -510,6 +511,59 @@ impl LocalGraph {
         expression::Formula::parse(producer.attributes.get("Expression")?.as_str()?, &self.defaults)
     }
 
+    // Flatten the left spine only: (A + B) over C is an ordered fold,
+    // while A + (B over C) would require a separate intermediate pose.
+    fn layer_chain(&self, root: usize) -> Option<Vec<(&PoseLink,Layer)>> {
+        let mut current = root;
+        let mut result = Vec::new();
+        let mut bottom = None;
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..self.nodes.len() {
+            if !seen.insert(current) { return None; }
+            let node = self.nodes.get(current)?;
+            let ty = enums::catalog_name("AnimationNodeType",node.properties.get("NodeType")?["$enum"]["value"].as_i64()?)?;
+            let (base,top,sign) = match ty {
+                "AddNode" => ("Base","Additive",1),
+                "OverNode" => ("Base","Over",0),
+                "SubtractNode" => ("A","B",-1),
+                _ => {
+                    if result.len() < 2 { return None; }
+                    result.push((bottom?,Layer {
+                        rank: 0, pass_events: true, sign: 0, weight: 1., extend: true,
+                        driver: None, extrapolate: None,
+                    }));
+                    result.reverse();
+                    return Some(result);
+                }
+            };
+            let pins = node.pins.as_ref()?;
+            if ![base,top].iter().all(|key| pins.iter().any(|p| p == key)) { return None; }
+            let start = self.links.partition_point(|l| l.target < current);
+            let mut lower = None;
+            let mut upper = None;
+            let mut driver = None;
+            for link in self.links[start..].iter().take_while(|l| l.target == current) {
+                match link.name.as_str() {
+                    key if key == base && lower.is_none() => lower = Some(link),
+                    key if key == top && upper.is_none() => upper = Some(link),
+                    "Weight" if driver.is_none() => driver = Some(self.formula(link)?),
+                    "Speed" if current == root => (),
+                    _ => return None,
+                }
+            }
+            if current != root && node.attributes.get("Speed").is_some_and(|v| v.as_f64()!=Some(1.)) {
+                return None;
+            }
+            result.push((upper?,Layer {
+                rank: 0, pass_events: sign != 0, sign, driver, extend: true, extrapolate: None,
+                weight: node.attributes.get("Weight").map_or(Some(1.),Json::as_f64)?,
+            }));
+            bottom = lower;
+            current = lower?.source?;
+        }
+        None
+    }
+
     pub fn source(&self) -> Option<GraphSource> {
         let kind = |node: &GraphNode| {
             node.pins.as_ref()?;
@@ -566,7 +620,10 @@ impl LocalGraph {
                     let mode = shot.as_ref().and_then(|_| shot::choice(node,"BlendMode","AnimationNodeBlendMode"));
                     let subtract = ty == "SubtractNode" || mode.as_deref()==Some("Subtract");
                     let arithmetic = subtract || ty == "AddNode" || mode.as_deref()==Some("Add");
-                    let overlay = arithmetic || ty == "OverNode" || shot.is_some();
+                    let chain = if matches!(ty,"AddNode"|"SubtractNode"|"OverNode") {
+                        self.layer_chain(source)
+                    } else { None };
+                    let overlay = chain.is_none() && (arithmetic || ty == "OverNode" || shot.is_some());
                     let axis = if selector.is_some() { "Selection" } else if planar { "X" } else if overlay { "Weight" } else { "Position" };
                     let mut points = Vec::new();
                     let mut pin_drivers = Vec::new();
@@ -575,15 +632,18 @@ impl LocalGraph {
                     let mut speeds = Vec::new();
                     let mut formula_budget = 256usize;
                     let mut driver = None;
-                    for (ordinal,link) in self.links[first..].iter().take_while(|l| l.target == source).enumerate() {
+                    let ordinary = self.links[first..].iter().take_while(|l| chain.is_none() && l.target == source);
+                    let nested = chain.iter().flatten().map(|(link,_)| *link);
+                    for (ordinal,link) in ordinary.chain(nested).enumerate() {
                         // A removed pose pin can leave its ObjectValue behind.
                         // Expression outputs are value wires, not pose pins.
-                        if !link.source.is_some_and(|i| i >= self.nodes.len())
+                        if chain.is_none() && !link.source.is_some_and(|i| i >= self.nodes.len())
                             && !node.pins.as_ref()?.contains(&link.name) {
                             continue;
                         }
                         let index = link.source?;
                         if index >= self.nodes.len() {
+                            if chain.is_some() { return None; }
                             // Speed was already compiled into the graph rate above.
                             if link.name == "Speed" { continue; }
                             if let Some(s)=&mut shot {
@@ -653,6 +713,10 @@ impl LocalGraph {
                                 _ => return None,
                             }
                         };
+                        if chain.is_some() {
+                            stops.push((ordinal as f64,id,window));
+                            continue;
+                        }
                         let pin_wires = || {
                             let target = self.nodes.len()+self.outputs.len()+first+ordinal;
                             let start = self.links.partition_point(|l| l.target<target);
@@ -673,7 +737,7 @@ impl LocalGraph {
                                 }
                             };
                             let mut layer = Layer {
-                                rank, sign, driver: None, extrapolate: None,
+                                rank, sign, pass_events: false, driver: None, extrapolate: None,
                                 weight: if base { 1. } else { link.attributes.get("Weight").map_or(Some(1.),Json::as_f64)? },
                                 extend: link.attributes.get("Extrapolate").and_then(Json::as_bool).unwrap_or(false),
                             };
@@ -762,10 +826,12 @@ impl LocalGraph {
                     let position = if selector.is_some() { 0. } else {
                         node.attributes.get(axis).map_or(Some(if overlay { 1. } else { 0. }),Json::as_f64)?
                     };
-                    let layers = layers.map(|mut layers| {
+                    let layers = if let Some(chain) = chain {
+                        Some(chain.into_iter().map(|(_,layer)| layer).collect::<Box<[_]>>())
+                    } else { layers.map(|mut layers| {
                         layers.sort_unstable_by_key(|l| l.rank);
                         layers.into_boxed_slice()
-                    });
+                    }) };
                     let independent = layers.is_some() || selector.is_some() || overlay || node.attributes.get("PhaseSync").is_some_and(|v| {
                         v.as_str() == Some("Unsynced") || v.as_i64() == Some(1)
                             || v["$enum"]["value"].as_i64() == Some(1)

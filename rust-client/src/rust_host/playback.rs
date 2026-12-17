@@ -2384,11 +2384,11 @@ fn fire_animation_frames(
             // elapsed parent seconds, preserving base-first ties.
             let mut pending = Vec::new();
             let layers = blend.layers.iter().flat_map(|layers| layers.iter().zip(&blend.stops)
-                .map(|(layer,(_,id,w))| (id.as_str(),layer.weight(t.parameters.as_deref()),*w)));
+                .map(|(layer,(_,id,w))| (id.as_str(),if layer.pass_events {1.} else {layer.weight(t.parameters.as_deref())},*w)));
             for (index,(id, weight, window)) in [first, second].into_iter().chain(layers).enumerate() {
                 let audible = if window.shot {
                     blend.shot_events().0
-                } else { weight != 0. || blend.arithmetic || (blend.selects() && !id.is_empty()) };
+                } else { weight != 0. || (blend.overlay && blend.arithmetic) || (blend.selects() && !id.is_empty()) };
                 if audible {
                     if let Some(clip) = clips.get(id) {
                         let include = if blend.selects() { index==0 && blend.selection_started() } else { include_start };

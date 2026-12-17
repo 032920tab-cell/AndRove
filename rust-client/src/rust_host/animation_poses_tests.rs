@@ -1064,6 +1064,85 @@ fn arithmetic_layers_apply_signed_motion_and_keep_events_at_zero_gain() {
 }
 
 #[test]
+fn nested_layer_bases_keep_order_weights_and_zero_gain_arithmetic_events() {
+    for player in [false,true] {
+        let (lua,ctx)=setup();
+        lua.globals().set("player",player).unwrap();
+        lua.load(r#"
+            local g=Instance.new("AnimationGraphDefinition")
+            g:SetAttribute("Power",.5)
+            g:SetAttribute("Opacity",.25)
+            local function node(kind)
+                local n=Instance.new("AnimationNodeDefinition",g)
+                n.NodeType=Enum.AnimationNodeType[kind]
+                return n
+            end
+            local function clip(id)
+                local n=node("ClipNode")
+                n:SetAttribute("AnimationId",id)
+                return n
+            end
+            local function wire(n,key,v)
+                local w=Instance.new("ObjectValue",n)
+                w.Name,w.Value=key,v
+                return w
+            end
+            local sub=node("SubtractNode")
+            local over=node("OverNode")
+            local add=node("AddNode")
+            wire(node("GraphOutput"),"Pose",sub)
+            wire(sub,"B",clip("Lower"))
+            wire(sub,"A",over)
+            wire(over,"Over",clip("Cover"))
+            wire(over,"Base",add)
+            local opacity=Instance.new("AnimationValueNodeDefinition",g)
+            opacity.NodeType=Enum.AnimationValueNodeType.Expression
+            opacity:SetAttribute("Expression","Opacity")
+            wire(over,"Weight",Instance.new("AnimationValueOutputDefinition",opacity))
+            wire(add,"Additive",clip("Raise"))
+            wire(add,"Base",clip("Walk"))
+            local v=Instance.new("AnimationValueNodeDefinition",g)
+            v.NodeType=Enum.AnimationValueNodeType.Expression
+            v:SetAttribute("Expression","Power")
+            wire(add,"Weight",Instance.new("AnimationValueOutputDefinition",v))
+            local id=game:GetService("AnimationClipProvider"):RegisterAnimationClip(g)
+            if player then
+                m=Instance.new("AnimationPlayer",rig)
+                m.AnimationContent=Content.fromUri(id)
+                m:Play()
+            else
+                m=load(id)
+                marks={}
+                m:GetMarkerReachedSignal("Step"):Connect(function(v) table.insert(marks,v) end)
+                m:Play(0)
+            end
+        "#).exec().unwrap();
+        step(&lua,&ctx,0.);
+        for (name,x) in [("Walk",4.),("Raise",8.),("Cover",16.),("Lower",2.)] {
+            let mut data=clip(x);
+            data["keyframes"].as_array_mut().unwrap().insert(1,json!({
+                "time":1.25,"name":name,"poses":[],"markers":[{"name":"Step","value":name}]
+            }));
+            complete(&lua,name,data);
+        }
+        step(&lua,&ctx,1.);
+        lua.load("assert(math.abs(joint.Transform.X-4)<.001);m:SetParameter('Power',0);m:SetParameter('Opacity',0)").exec().unwrap();
+        step(&lua,&ctx,0.5);
+        let sched=lua.app_data_ref::<scheduler::SchedulerRef>().unwrap().clone();
+        scheduler::step(&lua,&sched,std::time::Instant::now(),std::time::Duration::from_secs(1));
+        lua.load(r#"
+            assert(math.abs(joint.Transform.X-1.5)<.001,tostring(joint.Transform.X))
+            if not player then
+                assert(table.concat(marks,",")=="Walk,Raise,Lower",table.concat(marks,","))
+                joint.Enabled=false
+                animator:ApplyJointVelocities({joint})
+                assert(math.abs(arm.AssemblyLinearVelocity.X-1)<.01)
+            end
+        "#).exec().unwrap();
+    }
+}
+
+#[test]
 fn composite_folds_layers_in_pin_order_with_live_weights_and_event_filtering() {
     for (player,rest) in [(false,false),(true,false),(false,true),(true,true)] {
         let (lua,ctx)=setup();
