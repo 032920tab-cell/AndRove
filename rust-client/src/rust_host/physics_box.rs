@@ -3,6 +3,7 @@
 use super::*;
 type V = [f64; 3];
 
+#[derive(Clone, Copy)]
 struct BoxPose {
     center: V,
     axes: [V; 3],
@@ -488,6 +489,49 @@ pub(super) fn contact(
         return Some((face, depth));
     }
     oriented_contact(BoxPose::new(left), BoxPose::new(right))
+}
+
+#[test]
+fn rotated_box_hull_patch_uses_local_center_and_rejects_missing_corner() {
+    let vertices = |offset: f64| (0..8).map(|i| [
+        offset + if i & 1 == 0 { -0.5 } else { 0.5 },
+        if i & 2 == 0 { -0.5 } else { 0.5 },
+        if i & 4 == 0 { -0.5 } else { 0.5 },
+    ]).collect::<Vec<_>>();
+    let pose = geometry::PosedPrimitive {
+        position:[0.,-1.25,0.], rotation:[0.,-1.,0.,1.,0.,0.,0.,0.,1.],
+        size:[6.;3], shape:1,
+    };
+    let target = geometry::FixedGeometry::from_hulls(vec![vertices(0.)]);
+    let source = geometry::FixedGeometry::from_hulls(vec![vertices(2.)]);
+    let (face,depth) = mesh_boxes(&pose,&source,&target).unwrap();
+    assert!((depth-0.25).abs()<1e-8);
+    assert!((face.area-1.).abs()<1e-8);
+    assert!(len3(sub3(face.point,[0.,0.5,0.]))<1e-8);
+    let mut missing = vertices(2.);
+    missing[7] = missing[0];
+    let partial = geometry::FixedGeometry::from_hulls(vec![missing]);
+    assert!(mesh_boxes(&pose,&partial,&target).is_none());
+}
+
+// Local mesh vertices can form an exact box even when the instance is
+// rotated. Use the actual hull center, not the part pivot or visual size.
+pub(super) fn mesh_boxes(
+    pose: &geometry::PosedPrimitive,
+    source: &geometry::FixedGeometry,
+    target: &geometry::FixedGeometry,
+) -> Option<(summaries::Face, f64)> {
+    let local = source.box_hull()?;
+    let fixed = target.box_hull()?;
+    let center = add3(pose.position,mul_mat_vec(&pose.rotation,local.position));
+    let mut a = BoxPose::from_frame(center,pose.rotation,scale3(local.size,0.5));
+    let b = BoxPose::from_frame(fixed.position,fixed.rotation,scale3(fixed.size,0.5));
+    let (face,depth) = oriented_contact(a,b)?;
+    // Measure the patch after separation: clipping the penetrating
+    // pose can give a broad face where only an edge will remain.
+    a.center = add3(a.center,scale3(face.normal,depth));
+    let (corrected,_) = oriented_contact(a,b)?;
+    Some((corrected,depth))
 }
 
 fn oriented_contact(a: BoxPose, b: BoxPose) -> Option<(summaries::Face, f64)> {

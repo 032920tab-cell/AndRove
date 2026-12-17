@@ -1738,9 +1738,7 @@ impl FixedGeometry {
             .filter(|(_,_,depth)| *depth > 1e-7)
     }
 
-    fn hull_exit_candidate(&self, target: &Self, work: &mut usize)
-        -> Option<(V3,V3,f64)>
-    {
+    pub(in crate::rust_host) fn box_hull(&self) -> Option<PosedPrimitive> {
         // A single convex hull containing every corner of its AABB
         // fills that box exactly. Never assume this for a compound,
         // a tilted box or an incomplete set of corners.
@@ -1758,7 +1756,19 @@ impl FixedGeometry {
             }
             corners == u8::MAX
         };
-        if is_box(&self.0) && is_box(&target.0) {
+        let bounds = self.0.bounds;
+        is_box(&self.0).then(|| PosedPrimitive {
+            position: scale3(add3(bounds.low,bounds.high),0.5),
+            size: sub3(bounds.high,bounds.low),
+            rotation: IDENTITY_ROT,
+            shape: 1,
+        })
+    }
+
+    fn hull_exit_candidate(&self, target: &Self, work: &mut usize)
+        -> Option<(V3,V3,f64)>
+    {
+        if self.box_hull().is_some() && target.box_hull().is_some() {
             charge(work,16).ok()?;
             let (a,b) = (self.0.bounds,target.0.bounds);
             let mut depth = f64::INFINITY;

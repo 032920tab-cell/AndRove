@@ -1241,6 +1241,9 @@ impl OwnedTwist {
 
 pub(super) fn mesh_pair_contact(p:&Solid,source:&geometry::FixedGeometry,target:&geometry::FixedGeometry)
     ->Option<(summaries::Face,f64)> {
+    if let Some(hit) = box_contact::mesh_boxes(p,source,target) {
+        return Some(hit);
+    }
     let axis=target.surface_from(p.position,&mut 0).map_or([0.,1.,0.],|v|v.0);
     for retreat in [1e-4,0.05] {
         let probe=Solid{position:add3(p.position,scale3(axis,retreat)),..*p};

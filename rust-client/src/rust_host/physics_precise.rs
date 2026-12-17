@@ -455,6 +455,11 @@ pub(super) fn mesh_cast(
     dir: [f64; 3],
     distance: f64,
 ) -> Option<(f64, summaries::Face, f64)> {
+    if let Some((face,depth)) = box_contact::mesh_boxes(pose,local,target) {
+        if depth > 1e-7 || dot3(face.normal,dir) < -1e-8 {
+            return Some((0.,face,depth.max(0.)));
+        }
+    }
     for retreat in [0., 1e-3, 0.05, 0.35] {
         let mut start = *pose;
         start.position = sub3(start.position, scale3(dir, retreat));
