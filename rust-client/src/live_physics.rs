@@ -3623,6 +3623,11 @@ impl LocalPrediction {
                         Some("set") => {
                             let fields = &action["fields"];
                             if action["id"].as_str().is_some_and(|id| memo.pair_rules.contains(id)
+                                // A mesh can fill or open a gap before the character
+                                // touches it. Include box fallbacks awaiting hull data.
+                                || ((fields.get("PhysicalConfigData").is_some()
+                                    || fields.get("CollisionFidelity").is_some())
+                                    && memo.parts.get(id).is_some_and(|part| part.floor_index != u32::MAX))
                                 || (memo.terrain_ids.iter().any(|t| t.as_ref()==id)
                                     && ["Parent","CanCollide","CollisionGeometry","Size","size","CFrame","NetworkOwnerV3"]
                                         .iter().any(|key| fields.get(*key).is_some()))
@@ -3640,7 +3645,6 @@ impl LocalPrediction {
                                 if self.cached_colliders.is_some() && memo.affects_support(id, floor)
                                     && ["CFrame", "ReplicationPV", "Size", "size", "Shape", "shape", "CanCollide",
                                         "Parent", "Anchored", "AssemblyRootPart", "PhysicsRepRootPart",
-                                        "PhysicalConfigData", "CollisionFidelity",
                                         "Enabled", "Part0", "Part1", "Part0Internal", "Part1Internal",
                                         "Attachment0", "Attachment1", "IsKinematic", "C0", "C1", "CFrame0",
                                         "Transform", "CurrentAngle"].iter().any(|key| fields.get(*key).is_some())
@@ -8004,6 +8008,43 @@ mod tests {
         let simplified = build(&mut memo,&world);
         assert_eq!(simplified.len(),1);
         assert_eq!(memo.mesh_reuses,2);
+    }
+
+    #[test]
+    fn airborne_prediction_refreshes_mesh_openings_before_landing() {
+        use serde_json::json;
+        let mut parents = test_parents();
+        parents.insert("MeshPart".into(),"BasePart".into());
+        let data = json!({"$bytes_hex":crate::physical_config::tests::platform_hex(5)});
+        for (initial,fields,open) in [
+            (json!({"PhysicalConfigData":data}),json!({"CollisionFidelity":2}),false),
+            (json!({"PhysicalConfigData":data,"CollisionFidelity":2}),json!({"CollisionFidelity":0}),true),
+            (json!({}),json!({"PhysicalConfigData":data}),true),
+        ] {
+            let mut source = received_world(7.).to_snapshot();
+            let nodes = source["nodes"].as_array_mut().unwrap();
+            let root = nodes.iter_mut().find(|n| n["id"]=="1:6").unwrap();
+            root["properties"]["CFrame"]["$cframe"]["position"] = json!([0,3,0]);
+            let deck = nodes.iter_mut().find(|n| n["id"]=="1:7").unwrap();
+            deck["class_name"] = json!("MeshPart");
+            deck["properties"]["Size"] = json!([24,2,4]);
+            deck["properties"]["CFrame"]["position"] = json!([0,-1,0]);
+            deck["properties"].as_object_mut().unwrap().extend(initial.as_object().unwrap().clone());
+            let mut world = rove_client_core::world::WorldStore::from_snapshot(&source).unwrap();
+            let mut p = LocalPrediction::default();
+            let gap = |p:&LocalPrediction| p.simulator.as_ref().unwrap().surfaces
+                .raycast([0.,4.,0.],[0.,-1.,0.],10.,&mut Vec::new()).is_none();
+            p.advance(&world.view(),&parents,"1:2",42,7,true,&[],1.).unwrap();
+            assert!(p.simulator.as_ref().unwrap().motion.floor.is_none());
+            assert_eq!(gap(&p),!open);
+            let actions = json!([{"kind":"set","sequence":11,"id":"1:7","fields":fields}]);
+            world.apply_delta(&json!({"version":1,"delta":true,"sequence":11,"actions":actions})).unwrap();
+            p.observe_replication(&make_session_record(131,11,actions));
+            p.advance(&world.view(),&parents,"1:2",42,7,true,&[],1.02).unwrap();
+            assert_eq!(gap(&p),open,"{fields}");
+            let frame = p.advance(&world.view(),&parents,"1:2",42,7,true,&[],1.14).unwrap().unwrap();
+            assert_eq!(frame.grounded,!open,"{fields}: {frame:?}");
+        }
     }
 
     #[test]
