@@ -1041,14 +1041,15 @@ pub(crate) fn normalize_node_values_with_flags<T: PropertyTypeLookup>(
         (has_cframe_key, has_pv_key, has_size_lower, has_size_upper)
     };
 
-    if has_pv_key {
-        let properties = node.get("properties").and_then(Value::as_object).unwrap();
-        if let Some(pv) = properties.get("ReplicationPV") {
-            for key in ["AssemblyLinearVelocity", "AssemblyAngularVelocity"] {
-                received_velocity(pv, key)?;
-            }
-        }
-    }
+    let motion = if has_pv_key {
+        let pv = &node["properties"]["ReplicationPV"];
+        [
+            received_velocity(pv, "AssemblyLinearVelocity")?,
+            received_velocity(pv, "AssemblyAngularVelocity")?,
+        ]
+    } else {
+        [None, None]
+    };
 
     let derived_size = if has_size_lower
         && (class_flags & CLASS_HAS_LOWER_SIZE != 0)
@@ -1152,46 +1153,17 @@ pub(crate) fn normalize_node_values_with_flags<T: PropertyTypeLookup>(
         }
     }
 
-    let velocity_updates = if has_pv_key {
-        if let Some(pv) = node
-            .get("properties")
-            .and_then(Value::as_object)
-            .and_then(|p| p.get("ReplicationPV"))
-        {
-            let inner = pv.get("$cframe").unwrap_or(pv);
-            if let Some(velocities) = inner.get("decoded_velocities").filter(|v| !v.is_null()) {
-                let values = velocities
-                    .as_array()
-                    .filter(|v| v.len() == 2)
-                    .ok_or("received PV velocities must contain two vectors")?;
-                validate_vector3(&values[0], "received PV velocity")?;
-                validate_vector3(&values[1], "received PV velocity")?;
-                let revision = node_revision(node, "ReplicationPV")?;
-                let properties = node.get("properties").and_then(Value::as_object).unwrap();
-                let mut updates: [Option<(&'static str, Value)>; 4] = [None, None, None, None];
-                for (slot, (key, idx)) in updates.iter_mut().zip([
-                    ("AssemblyLinearVelocity", 0usize),
-                    ("Velocity", 0usize),
-                    ("AssemblyAngularVelocity", 1usize),
-                    ("RotVelocity", 1usize),
-                ]) {
-                    if !properties.contains_key(key) || node_revision(node, key)? < revision {
-                        *slot = Some((key, wrap_vector3(values[idx].clone())));
-                    }
-                }
-                Some((revision, updates))
-            } else {
-                None
+    for (value, keys) in motion.into_iter().zip([
+        ["AssemblyLinearVelocity", "Velocity"],
+        ["AssemblyAngularVelocity", "RotVelocity"],
+    ]) {
+        let Some(value) = value else { continue };
+        let revision = node_revision(node, "ReplicationPV")?;
+        for key in keys {
+            if node["properties"].get(key).is_some() && node_revision(node, key)? >= revision {
+                continue;
             }
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-    if let Some((revision, updates)) = velocity_updates {
-        for (key, value) in updates.into_iter().flatten() {
-            node["properties"][key] = value;
+            node["properties"][key] = value.clone();
             set_node_metadata(
                 node,
                 "origins",
@@ -1211,7 +1183,15 @@ pub(crate) fn received_velocity(pv: &Value, key: &str) -> Result<Option<Value>, 
         _ => return Ok(None),
     };
     let pv = pv.get("$cframe").unwrap_or(pv);
-    let Some(velocities) = pv.get("decoded_velocities").filter(|v| !v.is_null()) else { return Ok(None); };
+    let Some(velocities) = pv.get("decoded_velocities").filter(|v| !v.is_null()) else {
+        if pv.get("velocity_mode").is_some_and(|mode| mode != "compact") {
+            return Ok(None);
+        }
+        let Some(pair) = pv.get("packed_velocities").and_then(Value::as_array)
+            .filter(|pair| pair.len() == 2) else { return Ok(None) };
+        return Ok(crate::physics::compact_velocity(&pair[index])
+            .map(|v| wrap_vector3(Value::Array(v.into_iter().map(Value::from).collect()))));
+    };
     let values = velocities.as_array().filter(|v| v.len() == 2)
         .ok_or("received PV velocities must contain two vectors")?;
     validate_vector3(&values[index], "received PV velocity")?;

@@ -43,6 +43,28 @@ fn reject(world: &WorldStore, command: Value, reason: &str) {
 }
 
 #[test]
+fn motion_components_follow_independent_receipts() {
+    let mut store = world();
+    for (seq, fields, speed, spin) in [
+        (11, json!({"AssemblyLinearVelocity":[2,0,0]}), 2., 0.),
+        (12, json!({"ReplicationPV":{"decoded_velocities":[[4,0,0],[0,5,0]]}}), 4., 5.),
+        (13, json!({"AssemblyAngularVelocity":{"$vector3":[0,6,0]}}), 4., 6.),
+        (14, json!({"AssemblyLinearVelocity":[7,0,0]}), 7., 6.),
+        (15, json!({"ReplicationPV":{"packed_velocities":[null,[16,0x80100]]},
+            "AssemblyLinearVelocity":[8,0,0]}), 8., -1.),
+    ] {
+        store.apply_delta(&json!({"version":1,"delta":true,"sequence":seq,"actions":[
+            {"kind":"set","sequence":seq,"id":"1:7","fields":fields}
+        ]})).unwrap();
+        let view = store.view();
+        let node = view.read_only_node("1:7").unwrap();
+        let (linear, angular, _) = velocities(&view, &node).unwrap();
+        assert_eq!(linear, [speed,0.,0.], "{seq}");
+        assert_eq!(angular, [0.,spin,0.], "{seq}");
+    }
+}
+
+#[test]
 fn owned_part_frames_preserve_local_pose_and_received_world() {
     let store = world();
     let before = store.to_snapshot();

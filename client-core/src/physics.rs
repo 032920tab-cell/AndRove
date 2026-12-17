@@ -9,6 +9,39 @@ use std::fmt;
 
 pub type Vec3 = [f64; 3];
 
+/// Decode one legacy movement component. A null entry encodes zero.
+pub fn compact_velocity(value: &serde_json::Value) -> Option<[f64; 3]> {
+    if value.is_null() {
+        return Some([0.; 3]);
+    }
+    let pair = value.as_array().filter(|v| v.len() == 2)?;
+    let header = u8::try_from(pair[0].as_u64()?).ok()?;
+    let word = u32::try_from(pair[1].as_u64()?).ok()?;
+    if header == 0 {
+        return (word == 0).then_some([0.; 3]);
+    }
+    let exponent = i32::from(header >> 4) - 1;
+    if !(0..=14).contains(&exponent) {
+        return None;
+    }
+    let signed = |v: u32| {
+        if v & 0x800 != 0 {
+            v as i32 - 4096
+        } else {
+            v as i32
+        }
+    };
+    let q = [
+        signed(word >> 20),
+        signed((word >> 8) & 4095),
+        signed(((word & 255) << 4) | u32::from(header & 15)),
+    ];
+    if q.contains(&-2048) {
+        return None;
+    }
+    Some(q.map(|v| v as f64 * 2_f64.powi(exponent) / 2047.))
+}
+
 /// Decode Roblox ReplicationPV compact rotation selector (`1..=24`, where `1` is identity).
 pub fn pv_selector_matrix(selector: u64) -> Option<[f64; 9]> {
     const PAIRS: [usize; 25] = [

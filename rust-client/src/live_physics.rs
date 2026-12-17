@@ -1469,7 +1469,14 @@ fn resolve_snapshot_parts(
     }
     // A newer motion update supersedes the creation velocity. Never copy
     // a discarded movement packet's speed onto a reliable teleport.
-    let packet_velocity = || received_vector_ref(frame.get("decoded_velocities")?.get(0));
+    let packet_velocity = || {
+        if let Some(decoded) = frame.get("decoded_velocities").filter(|v| !v.is_null()) {
+            return received_vector_ref(decoded.get(0));
+        }
+        if frame.get("velocity_mode").is_some_and(|mode| mode != "compact") { return None; }
+        let pair = frame.get("packed_velocities")?.as_array().filter(|v| v.len() == 2)?;
+        rove_client_core::physics::compact_velocity(&pair[0])
+    };
     let explicit_velocity = || read_node_assembly_linear_velocity(&root_node);
     let velocity = if !cframe_won
         && root_node.latest_key("AssemblyLinearVelocity", "ReplicationPV") == "ReplicationPV"
@@ -1834,7 +1841,7 @@ impl SurfaceMotion {
         let created = node.created_sequence().unwrap_or(0);
         let revision = |key: &str| node.metadata_u64("property_revisions", key).unwrap_or(created);
         let pv = node.has_property("ReplicationPV")
-            .then(|| crate::owned_part_poses::velocities(view, node).ok()).flatten();
+            .then(|| crate::owned_part_poses::base_velocities(view, node).ok()).flatten();
         // Select each component independently: changing spin must not
         // restore an older linear velocity from the same physics packet.
         let component = |modern, legacy, decoded: Option<[f64; 3]>| {
@@ -6693,6 +6700,8 @@ mod tests {
             (14, json!({"CFrame":{"position":[5,2,0],"rotation_id":2},
                 "ReplicationPV":{"position":[9,2,0],"rotation":1,"decoded_velocities":[[6,0,0],[0,0,0]]},
                 "AssemblyLinearVelocity":[7,0,0]}), 5., 7.),
+            (15, json!({"ReplicationPV":{"position":[6,2,0],"rotation":1,
+                "packed_velocities":[[32,0x7ff00000u32],null]}}), 6., 2.),
         ] {
             world.apply_delta(&json!({"version":1,"delta":true,"sequence":seq,"actions":[
                 {"kind":"set","sequence":seq,"id":"1:6","fields":fields}

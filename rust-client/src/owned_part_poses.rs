@@ -494,39 +494,35 @@ impl OwnedPartPoses {
     }
 }
 
-fn compact_velocity(value: &Value) -> Option<[f64; 3]> {
-    if value.is_null() {
-        return Some([0.; 3]);
-    }
-    let pair = value.as_array().filter(|v| v.len() == 2)?;
-    let header = u8::try_from(pair[0].as_u64()?).ok()?;
-    let word = u32::try_from(pair[1].as_u64()?).ok()?;
-    if header == 0 {
-        return (word == 0).then_some([0.; 3]);
-    }
-    let exponent = i32::from(header >> 4) - 1;
-    if !(0..=14).contains(&exponent) {
-        return None;
-    }
-    let signed = |v: u32| {
-        if v & 0x800 != 0 {
-            v as i32 - 4096
-        } else {
-            v as i32
-        }
-    };
-    let q = [
-        signed(word >> 20),
-        signed((word >> 8) & 4095),
-        signed(((word & 255) << 4) | u32::from(header & 15)),
-    ];
-    if q.contains(&-2048) {
-        return None;
-    }
-    Some(q.map(|v| v as f64 * 2_f64.powi(exponent) / 2047.))
-}
+use rove_client_core::physics::compact_velocity;
 
 pub(crate) fn velocities(
+    view: &WorldView,
+    node: &rove_client_core::world::ReadOnlyNode,
+) -> Result<([f64; 3], [f64; 3], &'static str), &'static str> {
+    // This path handles isolated parts. Select spin and translation separately:
+    // a later angular edit must not resurrect stale linear motion.
+    let component = |modern, legacy| {
+        let key = node.latest_key(modern, legacy);
+        if !node.has_property(key) || node.latest_key(key, "ReplicationPV") != key {
+            return Ok(None);
+        }
+        node.property_vec3(key)
+            .filter(|v| v.iter().all(|n| n.is_finite() && n.abs() < 1e9))
+            .or_else(|| vector(&node.property(key)?))
+            .map(Some).ok_or("received_velocity_invalid")
+    };
+    let linear = component("AssemblyLinearVelocity", "Velocity")?;
+    let angular = component("AssemblyAngularVelocity", "RotVelocity")?;
+    if let (Some(linear), Some(angular)) = (linear, angular) {
+        return Ok((linear, angular, "received_velocity_properties"));
+    }
+    let (base_linear, base_angular, source) = base_velocities(view, node)?;
+    Ok((linear.unwrap_or(base_linear), angular.unwrap_or(base_angular),
+        if linear.is_some() || angular.is_some() { "mixed_velocity_sources" } else { source }))
+}
+
+pub(crate) fn base_velocities(
     view: &WorldView,
     node: &rove_client_core::world::ReadOnlyNode,
 ) -> Result<([f64; 3], [f64; 3], &'static str), &'static str> {

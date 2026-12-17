@@ -693,6 +693,40 @@ mod tests {
     }
 
     #[test]
+    fn packed_motion_matches_export_with_partial_or_overridden_components() {
+        let schema = schema();
+        let context = ProjectionContext::new(&schema, HashMap::new()).unwrap();
+        for (pair, speed) in [
+            (json!([[32,0x7ff00000u32],null]), Some(2.)),
+            (json!([null,[0,0]]), Some(0.)),
+            (json!([[0,12],[0,0]]), None),
+        ] {
+            let raw = json!({"version":1,"sequence":3,"nodes":[{
+                "id":"p","class_name":"Part","properties":{
+                    "ReplicationPV":{"position":[4,5,6],"rotation":1,"packed_velocities":pair},
+                    "AssemblyAngularVelocity":{"$vector3":[0,9,0]}
+                },"property_revisions":{"ReplicationPV":2,"AssemblyAngularVelocity":3}
+            }]});
+            let store = WorldStore::from_snapshot(&raw).unwrap();
+            let view = SharedWorldView::projected(store.view(), context.clone());
+            let node = view.lookup_node("p").unwrap();
+            let export = build_runtime_snapshot(&schema, &raw, &RuntimeSnapshotMetadata::default()).unwrap();
+            let part = &export["nodes"][0];
+            for key in ["AssemblyLinearVelocity","Velocity","AssemblyAngularVelocity","RotVelocity"] {
+                let expected = match key {
+                    "AssemblyAngularVelocity" => Some(json!({"$vector3":[0,9,0]})),
+                    "RotVelocity" => Some(json!({"$vector3":[0.,0.,0.]})),
+                    _ => speed.map(|x| json!({"$vector3":[x,0.,0.]})),
+                };
+                assert_eq!(node.property(key).unwrap(), expected, "{key}");
+                assert_eq!(part["properties"].get(key), expected.as_ref(), "{key}");
+                assert_eq!(node.revision(key).unwrap(), part["property_revisions"].get(key).cloned());
+                assert_eq!(node.origin(key).unwrap(), part["origins"].get(key).cloned());
+            }
+        }
+    }
+
+    #[test]
     fn projected_pv_matches_physics_for_all_compact_rotations() {
         let schema = schema();
         let context = ProjectionContext::new(&schema, HashMap::new()).unwrap();

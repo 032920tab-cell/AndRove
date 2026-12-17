@@ -1580,6 +1580,20 @@ mod tests {
     }
 
     #[test]
+    fn compact_movement_velocities_reach_all_four_properties() {
+        let types = HashMap::from([("ReplicationPV".into(), 57)]);
+        let mut action = json!({"kind":"set","fields":{"ReplicationPV":{
+            "position":[0,0,0],"rotation":1,"packed_velocities":[[32,0x7ff00000u32],[16,0x80100]]
+        },"AssemblyAngularVelocity":{"$vector3":[0,3,0]}}});
+        normalize_set_fields(&mut action, Some(&types)).unwrap();
+        let fields = &action["fields"];
+        assert_eq!(fields["AssemblyLinearVelocity"], json!({"$vector3":[2.,0.,0.]}));
+        assert_eq!(fields["Velocity"], fields["AssemblyLinearVelocity"]);
+        assert_eq!(fields["AssemblyAngularVelocity"], json!({"$vector3":[0,3,0]}));
+        assert_eq!(fields["RotVelocity"], json!({"$vector3":[0.,-1.,0.]}));
+    }
+
+    #[test]
     fn movement_selector_two_is_not_cframe_identity() {
         let types = HashMap::from([("ReplicationPV".into(), 57)]);
         let mut action = json!({"kind":"set","fields":{"ReplicationPV":{
