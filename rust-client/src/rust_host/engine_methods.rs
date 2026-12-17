@@ -171,19 +171,38 @@ pub(super) fn catalog_search(lua: &Lua, ctx: &WorldRef, params: Value) -> Result
         .call((params, rows))
 }
 
-pub(super) fn asset_uri_key(uri: &str) -> Option<String> {
+pub(super) fn asset_uri_id(uri: &str) -> Option<u64> {
     let digits = uri.strip_prefix("rbxassetid://")
         .or_else(|| uri.strip_prefix("https://www.roblox.com/asset/?id="))
         .filter(|s| s.bytes().all(|c| c.is_ascii_digit()))?;
-    digits.parse::<u64>().ok().filter(|id| (1..1<<53).contains(id)).map(|id| id.to_string())
+    digits.parse::<u64>().ok().filter(|id| (1..1<<53).contains(id))
 }
 
+// An asset ID identifies a single type even while its frame data is absent.
+// Retain only numeric identities, not discarded images or their host records.
+#[derive(Default)]
+struct ImageIds(std::collections::HashSet<u64>);
+
 pub(super) fn animated_image_clips(lua: &Lua, ctx: &WorldRef, uri: &str) -> Result<Option<Table>> {
-    let Some(id) = asset_uri_key(uri) else { return Ok(None) };
-    let Some(data) = super::client_data::keyed_record(lua, ctx, "animatedImages", &id) else {
+    let Some(key) = asset_uri_id(uri) else { return Ok(None) };
+    let id = key.to_string();
+    let data = super::client_data::keyed_record(lua, ctx, "animatedImages", &id);
+    let Some(data) = data.filter(|row| row.is_object()) else {
+        if lua.app_data_ref::<ImageIds>().is_some_and(|ids| ids.0.contains(&key)) {
+            return Err(mlua::Error::runtime("Animated image unavailable"));
+        }
         return Ok(None);
     };
-    if !data.is_object() { return Ok(None); }
+    if lua.app_data_ref::<ImageIds>().is_none() {
+        lua.set_app_data(ImageIds::default());
+    }
+    {
+        let mut ids = lua.app_data_mut::<ImageIds>().unwrap();
+        if ids.0.len() >= 4096 && !ids.0.contains(&key) {
+            return Err(mlua::Error::runtime("Animated image identity budget exceeded"));
+        }
+        ids.0.insert(key);
+    }
     let provider = world::ensure_client_service(lua, ctx, "AnimationClipProvider")?;
     let module = library(lua, ctx, "Rove.AnimatedImages", include_str!("animated_images.luau"))?;
     module.get::<Function>("playerClips")?.call((provider, id, values::from_json(lua, &data)?)).map(Some)

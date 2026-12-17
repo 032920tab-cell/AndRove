@@ -432,6 +432,47 @@ fn preload_discovers_inherited_and_content_only_dependencies() -> mlua::Result<(
 }
 
 #[test]
+fn removed_image_stops_and_recovers_without_skeletal_requests() -> mlua::Result<()> {
+    let (lua, ctx) = animation_content_test_world("", "");
+    let images = json!({"42":{"Frames":["A"],"Clips":{"Idle":[{"FrameName":"A","Duration":1}]},
+        "FrameImages":{"A":"rbxassetid://101"}}});
+    ctx.borrow_mut().snapshot["client_api"] = json!({"animatedImages":images});
+    lua.load(r#"
+        cp=game:GetService("ContentProvider")
+        p=Instance.new("AnimationPlayer",workspace)
+        p.AnimationContent=Content.fromAssetId(42)
+        cp:Preload(p)
+        p:Play()
+    "#).exec()?;
+    step(&lua, &ctx, 0.25)?;
+    assert_eq!(ctx.borrow().animated_frames.len(), 1);
+    for replacement in [Json::Null, json!({"42":false}), json!({})] {
+        ctx.borrow_mut().snapshot["client_api"]["animatedImages"] = replacement;
+        lua.load("cp:Preload(p); p:Play()").exec()?;
+        step(&lua, &ctx, 0.25)?;
+        assert!(!ctx.borrow().effects.contains_key("animation_requests"));
+        assert!(ctx.borrow().animated_frames.is_empty());
+        lua.load(r#"
+            assert(not p.IsPlaying and p.TimePosition==0)
+            assert(cp:GetAssetFetchStatus(p.AnimationContent.Uri)==Enum.AssetFetchStatus.Failure)
+        "#).exec()?;
+    }
+    ctx.borrow_mut().snapshot["client_api"]["animatedImages"] = images;
+    lua.load("cp:Preload(p); p:Play()").exec()?;
+    step(&lua, &ctx, 0.25)?;
+    assert_eq!(ctx.borrow().animated_frames.len(), 1);
+    lua.load(r#"
+        assert(p.IsPlaying and p.TimePosition==0.25)
+        assert(cp:GetAssetFetchStatus(p.AnimationContent.Uri)==Enum.AssetFetchStatus.Success)
+        p.AnimationContent=Content.fromAssetId(99)
+        p:Play()
+    "#).exec()?;
+    step(&lua, &ctx, 0.25)?;
+    assert_eq!(ctx.borrow().effects["animation_requests"], json!([{"reference":"rbxassetid://99"}]));
+    Ok(())
+}
+
+#[test]
 fn preload_animated_images_resolves_frame_assets_and_refreshes_metadata() -> mlua::Result<()> {
     let (lua, ctx) = animation_content_test_world("", "");
     ctx.borrow_mut().snapshot["client_api"] = json!({

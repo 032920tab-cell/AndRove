@@ -682,7 +682,8 @@ fn snapshot_entry<'a>(api: &'a Value, topic: &str, key: &str) -> Option<&'a Valu
 }
 
 pub(super) fn document_available(lua: &Lua, ctx: &super::world::WorldRef, uri: &str) -> bool {
-    let Some(key) = super::engine_methods::asset_uri_key(uri) else { return false };
+    let Some(id) = super::engine_methods::asset_uri_id(uri) else { return false };
+    let key = id.to_string();
     // Preloading only needs the type. Don't copy potentially large document bodies.
     if let Some(row) = snapshot_entry(&ctx.borrow().snapshot["client_api"], "textDocuments", &key) {
         return row.is_string();
