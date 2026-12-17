@@ -1062,6 +1062,59 @@ fn collision_filters_still_exclude_solids_and_sensors() {
 }
 
 #[test]
+fn move_to_welded_marker_on_an_anchored_deck_is_not_a_flyby() {
+    let (lua, ctx, sched) = tests::hero_world();
+    lua.load(r#"
+        local v = Vector3.new
+        local deck=Instance.new("Part",workspace)
+        deck.Anchored=true
+        deck.Position=v(0,19,0)
+        local marker=Instance.new("Part",workspace)
+        marker.CanCollide=false
+        marker.Position=v(0,20,0)
+        local weld=Instance.new("WeldConstraint",deck)
+        weld.Part0,weld.Part1=deck,marker
+        local h=workspace.Hero.Humanoid
+        results={}
+        h.MoveToFinished:Connect(function(ok) table.insert(results,ok) end)
+        h:MoveTo(marker.Position,marker)
+    "#).exec().unwrap();
+    tests::pump_frames(&lua,&ctx,&sched,4,1./60.);
+    lua.load("assert(#results==0,'arrived underneath welded marker')").exec().unwrap();
+}
+
+#[test]
+fn anchored_move_to_tracks_the_floor_after_platform_relocation() {
+    for duration in [1./60., 0.5] {
+        let (lua, ctx, sched) = tests::hero_world();
+        lua.globals().set("duration", duration).unwrap();
+        lua.load(r#"
+            local v = Vector3.new
+            deck = Instance.new("Part",workspace)
+            deck.Anchored = true
+            deck.Size = v(16,2,16)
+            deck.CFrame = CFrame.new(6,19,0)
+            h = workspace.Hero.Humanoid
+            root = workspace.Hero.HumanoidRootPart
+            results = {}
+            h.MoveToFinished:Connect(function(ok) table.insert(results,ok) end)
+            h:MoveTo(v(4,20,0),deck)
+            workspace:StepPhysics(duration)
+        "#).exec().unwrap();
+        tests::pump_frames(&lua,&ctx,&sched,24,1./60.);
+        lua.load(r#"
+            assert(#results==0,"arrived underneath deck at "..tostring(root.Position))
+            deck.CFrame = CFrame.new(12,-1,0)*CFrame.Angles(0,math.pi/2,0)
+        "#).exec().unwrap();
+        tests::pump_frames(&lua,&ctx,&sched,45,1./60.);
+        lua.load(r#"
+            assert(#results==1 and results[1]==true,tostring(results[1]))
+            assert((root.Position-Vector3.new(12,3,2)).Magnitude<=1.51,tostring(root.Position))
+        "#).exec().unwrap();
+    }
+}
+
+#[test]
 fn coarse_move_to_finishes_on_landing_before_belt_carries_rider_away() {
     run_after(r#"
         workspace.Gravity=120

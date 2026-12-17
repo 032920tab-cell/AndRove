@@ -4328,12 +4328,21 @@ fn run_simulation(
                 });
                 let remaining = ctrl.move_to.as_ref().map_or(dt, |goal|
                     (MOVE_TO_TIMEOUT_SECONDS - goal.elapsed).clamp(0., dt));
+                // Resolve once per frame: scripts may move or re-anchor a
+                // platform between steps. Only simulated targets use the
+                // relative-motion crossing test instead of a fixed waypoint.
+                let moving_marker = ctrl.move_to.as_ref()
+                    .and_then(|goal| goal.part_id.as_deref())
+                    .and_then(|id| root_set.get_key_value(id))
+                    .filter(|(_, slot)| scene.moving_slot(**slot).is_some())
+                    .map(|(key, _)| key.as_ref());
                 let (walk_vel, jump_v, finished) = prepare_humanoid_controls(
                     ctx,
                     &hid,
                     ctrl,
                     root_pos,
                     root_half[1] + foot_clearance,
+                    moving_marker.is_some(),
                     gravity,
                     dt,
                     initially_grounded || cur_state == 12,
@@ -4367,12 +4376,8 @@ fn run_simulation(
                         gait.goal_swimming = swim_goal;
                         gait.climbing_goal = goal.climbing;
                         gait.destination = resolve_move_to_goal(ctx, &hid, goal);
-                        if let Some(part) = goal.part_id.as_deref().filter(|part|
-                            gait.destination.is_some() && read_bool(ctx, part, "Anchored") != Some(true))
-                        {
-                            if let Some((id, _)) = root_set.get_key_value(part) {
-                                goal_parts.push((assemblies.len(), id.as_ref(), goal.point));
-                            }
+                        if let Some(part) = moving_marker.filter(|_| gait.destination.is_some()) {
+                            goal_parts.push((assemblies.len(), part, goal.point));
                         }
                     }
                     gait.loose = ctrl.loose_support.is_some() && was_grounded;
@@ -7255,6 +7260,7 @@ fn prepare_humanoid_controls(
     ctrl: &mut HumanoidController,
     root_pos: [f64; 3],
     goal_feet: f64,
+    moving_marker: bool,
     gravity: f64,
     dt: f64,
     grounded: bool,
@@ -7294,8 +7300,8 @@ fn prepare_humanoid_controls(
             let dz = target[2] - root_pos[2];
             let dy = if swim_goal { target[1] - root_pos[1] } else { 0. };
             let dist = if swim_goal { dx.hypot(dz).hypot(dy) } else { dx.hypot(dz) };
-            // Part-relative markers retain planar tracking and swimmers use 3D distance.
-            let pending = !swim_goal && goal.part_id.is_none()
+            // Moving markers retain planar tracking and swimmers use 3D distance.
+            let pending = !swim_goal && !moving_marker
                 && walk_goal_pending(target[1]-root_pos[1], goal_feet, climbing || goal.climbing, grounded && !climbing);
             if dist <= MOVE_TO_ARRIVAL_RADIUS && !pending {
                 finished = Some((goal.sequence, true));
@@ -7389,7 +7395,8 @@ fn finalize_humanoid_step(
                 let reached = result.or_else(|| {
                     let target = asm.walk.as_ref().and_then(|w| w.destination.or(w.moving_point))
                         .or_else(|| resolve_move_to_goal(ctx, hid, goal))?;
-                    if !swimming && goal.part_id.is_none()
+                    let fixed = goal.part_id.is_none() || asm.walk.as_ref().is_some_and(|w| w.destination.is_some());
+                    if !swimming && fixed
                         && walk_goal_pending(target[1]-asm.pos[1], asm.collision_half()[1] + asm.foot_clearance,
                             goal.climbing, asm.grounded) {
                         return None;
