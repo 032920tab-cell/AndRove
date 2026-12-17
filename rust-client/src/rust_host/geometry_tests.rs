@@ -3057,6 +3057,21 @@ fn apply_mesh_transfers_geometry_and_mass_without_changing_target_pose() -> mlua
 }
 
 #[test]
+fn split_edge_mesh_closure_does_not_fill_cracks_or_missing_faces() {
+    let a = [0.,0.,0.];
+    let b = [2.,0.,0.];
+    let c = [0.,2.,0.];
+    let d = [0.,0.,2.];
+    let mid = [1.,0.,0.];
+    let mut tris = [[a,mid,c],[mid,b,c],[a,b,d],[a,c,d],[b,c,d]];
+    assert!(super::mesh_is_closed(&tris));
+    assert!(!super::mesh_is_closed(&tris[..4]));
+    tris[0][1][1] = 1e-6;
+    tris[1][0][1] = 1e-6;
+    assert!(!super::mesh_is_closed(&tris));
+}
+
+#[test]
 fn corner_rays_respect_native_terrain_and_excavation() -> mlua::Result<()> {
     let (lua, ctx) = spatial_test_world(vec![json!({
         "id":"terrain","class_name":"Terrain","name":"Terrain","parent":"ws",

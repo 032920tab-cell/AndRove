@@ -592,8 +592,56 @@ fn ray_mesh(
     }
     Ok(None)
 }
-/// Every edge shared by exactly two triangles (by vertex position), the same
-/// closed-manifold rule the part queries use for containment.
+type MeshPointKey = [u64; 3];
+type MeshEdges = std::collections::HashMap<(MeshPointKey, MeshPointKey), usize>;
+
+// Boolean cuts can split only one side of a shared edge. Resolve those
+// T-junctions without welding nearby but distinct vertices. Bound the
+// fallback work for open or malformed meshes.
+fn closed_edges(edges: &MeshEdges) -> bool {
+    if edges.values().all(|&n| n == 2) { return true; }
+    if edges.values().any(|&n| n > 2) { return false; }
+    let mut points = Vec::new();
+    let mut unmatched = Vec::new();
+    for (&edge, &count) in edges {
+        if count == 1 {
+            unmatched.push(edge);
+            if unmatched.len() > 1024 { return false; }
+            points.extend([edge.0, edge.1]);
+        }
+    }
+    points.sort_unstable();
+    points.dedup();
+    if points.len() * unmatched.len() > 262144 { return false; }
+    let mut pieces = MeshEdges::default();
+    let mut cuts = Vec::new();
+    for (a, b) in unmatched {
+        let start = a.map(f64::from_bits);
+        let delta = sub3(b.map(f64::from_bits), start);
+        let length2 = dot3(delta, delta);
+        if length2 == 0. { return false; }
+        cuts.clear();
+        cuts.push((0., a));
+        cuts.push((length2, b));
+        for &key in &points {
+            if key == a || key == b { continue; }
+            let offset = sub3(key.map(f64::from_bits), start);
+            let t = dot3(offset, delta);
+            if t <= 0. || t >= length2 { continue; }
+            let error = sub3(offset, scale3(delta, t / length2));
+            if dot3(error, error) <= length2 * 1e-24 { cuts.push((t, key)); }
+        }
+        cuts.sort_unstable_by(|a,b| a.0.total_cmp(&b.0));
+        for pair in cuts.windows(2) {
+            let (x,y) = (pair[0].1, pair[1].1);
+            let edge = (x.min(y), x.max(y));
+            if edges.get(&edge) == Some(&2) { return false; }
+            *pieces.entry(edge).or_default() += 1;
+        }
+    }
+    pieces.values().all(|&n| n == 2)
+}
+
 fn mesh_is_closed(tris: &[[[f64; 3]; 3]]) -> bool {
     let key = |v: [f64; 3]| v.map(|x| if x == 0. { 0 } else { x.to_bits() });
     let mut edges: std::collections::HashMap<([u64; 3], [u64; 3]), usize> =
@@ -605,7 +653,7 @@ fn mesh_is_closed(tris: &[[[f64; 3]; 3]]) -> bool {
             *edges.entry(if a < b { (a, b) } else { (b, a) }).or_default() += 1;
         }
     }
-    edges.values().all(|n| *n == 2)
+    closed_edges(&edges)
 }
 /// Odd/even containment along three skewed axes, majority vote (as in
 /// geometry_part_queries), so an axis that grazes an edge is outvoted.

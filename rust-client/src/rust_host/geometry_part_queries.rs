@@ -509,7 +509,7 @@ impl Body {
             }
             faces.push(indices);
         }
-        let closed = edges.values().all(|n| *n == 2);
+        let closed = closed_edges(&edges);
         // Unreferenced vertices do not occupy space or establish containment.
         let mut remap = vec![0; vertices.len()];
         let mut next_index = 0;

@@ -646,6 +646,9 @@ fn activity(lua: &Lua, ctx: &world::WorldRef, id: &str, root: &str) -> bool {
     let pos = read_vec3_prop(ctx, id, "Position").unwrap_or_default();
     let size = read_vec3_prop(ctx, id, "Size").unwrap_or_default();
     let bounds = Aabb3::from_center_extents(pos, scale3(size.map(f64::abs), 0.5));
+    let region = geometry::PosedPrimitive {
+        position: pos, rotation: IDENTITY_ROT, size: size.map(f64::abs), shape: 1,
+    };
     let Some(state) = lua.app_data_ref::<LocalPhysicsRef>() else {
         return false;
     };
@@ -664,10 +667,33 @@ fn activity(lua: &Lua, ctx: &world::WorldRef, id: &str, root: &str) -> bool {
             && ["AssemblyLinearVelocity", "AssemblyAngularVelocity"]
                 .iter()
                 .any(|key| read_vec3_prop(ctx, p, key).is_some_and(non_zero_vec3))
-            && part_world_aabb(ctx, p).is_some_and(|b| bounds.overlaps(&b, 0.))
-            && pins.free(ctx, p)
+            && activity_overlap(ctx, p, &bounds, &region, &mut pins)
     })
 }
+
+fn activity_overlap(ctx: &world::WorldRef, id: &str, bounds: &Aabb3,
+    region: &geometry::PosedPrimitive, pins: &mut WakePins) -> bool {
+    let Some((position, rotation)) = read_part_frame(ctx, id) else { return false };
+    let Some(size) = read_part_size(ctx, id) else { return false };
+    let extent = world_extents(&rotation, scale3(size, 0.5));
+    if !bounds.overlaps(&Aabb3::from_center_extents(position, extent), 0.) || !pins.free(ctx, id) {
+        return false;
+    }
+    // Preserve conservative bounds for degenerate regions or unavailable
+    // collision geometry. Common axis-aligned boxes need no second test.
+    if region.size.contains(&0.) { return true; }
+    let w = ctx.borrow();
+    if geometry::moving_mesh(&w, id) {
+        return geometry::FixedGeometry::load(ctx, id)
+            .and_then(|mesh| mesh.overlaps(region)).unwrap_or(true);
+    }
+    let shape = geometry::simulation_shape(&w, id);
+    if precise::oriented(shape, &rotation) == 1 { return true; }
+    geometry::primitives_overlap(region, &geometry::PosedPrimitive {
+        position, rotation, size, shape: shape.into(),
+    }).unwrap_or(true)
+}
+
 fn update(lua: &Lua, ctx: &world::WorldRef, id: &str) -> mlua::Result<()> {
     let at = time(lua);
     if SensorHistory::<f64>::get(lua, ctx, id) == Some(at) {
@@ -856,6 +882,48 @@ mod checks {
             assert(f.BuoyancyForce.Y==0)
         "#).exec().unwrap();
     }
+    #[test]
+    fn activity_distinguishes_moving_solids_from_empty_bounds() {
+        let (lua, _, _) = tests::setup_world(vec![]);
+        lua.load(r#"
+            local v=Vector3.new
+            local s=Instance.new("PhysicsActivitySensor",workspace)
+            s.Size=Vector3.one*.5
+            local p=Instance.new("Part",workspace)
+            p.Size=Vector3.one*10
+            p.Shape=Enum.PartType.Ball
+            p.Position=v(0,30,0)
+            p.AssemblyLinearVelocity=v(1,0,0)
+            s.Position=v(4,34,4)
+            assert(not s.Active,"empty ball corner")
+            s.Position=v(4,30,0)
+            assert(s.Active,"ball interior")
+            p.Shape=Enum.PartType.Block
+            p.Size=v(16,1,1)
+            p.CFrame=CFrame.new(0,30,0)*CFrame.Angles(0,math.pi/4,0)
+            p.AssemblyAngularVelocity=v(0,1,0)
+            s.Position=v(4,30,4)
+            assert(not s.Active,"outside diagonal beam")
+            s.Position=v(4,30,-4)
+            assert(s.Active,"inside diagonal beam")
+            p.CFrame=CFrame.new(0,30,0)
+            p.Size=v(16,8,16)
+            local tool=Instance.new("Part",workspace)
+            tool.Size=v(8,12,8)
+            tool.Position=p.Position
+            local ring=game:GetService("GeometryService"):SubtractAsync(p,{tool})[1]
+            p:Destroy()
+            tool:Destroy()
+            ring.Parent=workspace
+            ring.Anchored=false
+            ring.AssemblyAngularVelocity=v(0,3,0)
+            s.Position=v(0,30,0)
+            assert(not s.Active,"open channel")
+            s.Position=v(6,30,0)
+            assert(s.Active,"solid rim")
+        "#).exec().unwrap();
+    }
+
     #[test]
     fn activity_tracks_welded_anchors_outside_sensor_bounds() {
         let (lua, _, _) = tests::setup_world(vec![]);
