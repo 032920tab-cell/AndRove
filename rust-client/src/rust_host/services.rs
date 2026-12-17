@@ -643,8 +643,51 @@ fn world_key(ctx: &WorldRef) -> usize {
     Rc::as_ptr(ctx) as usize
 }
 
-/// Pump delayed local Debris destruction from the host's world tick.
+/// Session-wide dismissal with a per-VM notification cursor. A VM created
+/// after dismissal inherits the state without replaying old events.
+#[derive(Default)]
+pub(super) struct LoadingScreen {
+    state: std::rc::Rc<std::cell::Cell<u8>>,
+    seen: u8,
+}
+
+impl LoadingScreen {
+    const REQUESTED: u8 = 1;
+    const REMOVED: u8 = 2;
+
+    pub(super) fn fork(&self) -> Self {
+        Self { state: self.state.clone(), seen: self.state.get() }
+    }
+
+    fn publish(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
+        let pending = {
+            let world = ctx.borrow();
+            let screen = &world.loading_screen;
+            screen.state.get() & !screen.seen
+        };
+        if pending == 0 {
+            return Ok(());
+        }
+        let id = {
+            let mut world = ctx.borrow_mut();
+            world.loading_screen.seen |= pending;
+            world.services.get("ReplicatedFirst").cloned()
+        };
+        if let Some(id) = id {
+            for (flag, event) in [(Self::REQUESTED, "RemoveDefaultLoadingGuiSignal"),
+                                  (Self::REMOVED, "DefaultLoadingGuiRemoved")] {
+                if pending & flag != 0 {
+                    super::signals::fire(lua, ctx, &id, event, MultiValue::new())?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Pump service events and delayed Debris destruction from the world tick.
 pub fn tick(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
+    LoadingScreen::publish(lua, ctx)?;
     teleport_feedback::deliver(lua, ctx)?;
     super::client_0751::tick(lua, ctx)?;
     let _ = ensure_log_listener(lua, ctx);
@@ -5595,16 +5638,27 @@ fn misc_service(lua: &Lua, ctx: &WorldRef, id: &str, method: &str, args: MultiVa
             out.push_back(Value::Table(table));
         }
         ("Teams", "RebalanceTeams") => {}
-        ("ReplicatedFirst", "IsDefaultLoadingGuiRemoved") => out.push_back(Value::Boolean(false)),
+        ("ReplicatedFirst", "IsDefaultLoadingGuiRemoved") => {
+            out.push_back(Value::Boolean(ctx.borrow().loading_screen.state.get() & LoadingScreen::REMOVED != 0));
+        }
         ("ReplicatedFirst", "IsFinishedReplicating") => {
             // Replication tag 12 (or the whole initial world, which follows it).
             let world = ctx.borrow();
-            let finished = ["replicated_first_complete", "initial_replication_complete"]
-                .iter()
-                .any(|key| world.snapshot.get(*key).and_then(Json::as_bool) == Some(true));
+            let finished = super::lifecycle::replicated_first_ready(&world);
             out.push_back(Value::Boolean(finished))
         }
-        ("ReplicatedFirst", "RemoveDefaultLoadingScreen" | "SetDefaultLoadingGuiRemoved") => {}
+        ("ReplicatedFirst", "RemoveDefaultLoadingScreen" | "SetDefaultLoadingGuiRemoved") => {
+            {
+                let world = ctx.borrow();
+                let state = &world.loading_screen.state;
+                if state.get() & LoadingScreen::REMOVED == 0 {
+                    // The headless host has no separate loading GUI thread.
+                    let request = if method == "RemoveDefaultLoadingScreen" { LoadingScreen::REQUESTED } else { 0 };
+                    state.set(request | LoadingScreen::REMOVED);
+                }
+            }
+            LoadingScreen::publish(lua, ctx)?;
+        }
         ("ContentProvider", "Preload" | "PreloadAsync") => {}
         ("ContentProvider", "ListEncryptedAssets") => {
             let table = lua.create_table()?;

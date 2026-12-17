@@ -2587,6 +2587,59 @@ fn root_globals_follow_replacement_removal_and_restore_after_property_updates() 
 }
 
 #[test]
+fn replicated_first_load_and_dismissal_reach_each_vm_once() -> mlua::Result<()> {
+    let snapshot = json!({"version":1,"sequence":0,"initial_replication_complete":false,
+        "services":{"ReplicatedFirst":"rf"},"nodes":[
+            {"id":"game","class_name":"DataModel","name":"game"},
+            {"id":"rf","parent":"game","class_name":"ReplicatedFirst","name":"ReplicatedFirst"}
+        ]});
+    let root = Rc::new(RefCell::new(World::from_snapshot(&snapshot, None).unwrap()));
+    let actor = Rc::new(RefCell::new(root.borrow().fork_for_actor("worker")));
+    let setup = |ctx: &WorldRef| -> mlua::Result<_> {
+        let lua = Lua::new();
+        let queue = Rc::new(RefCell::new(super::scheduler::Scheduler::new()));
+        super::scheduler::install(&lua, &queue)?;
+        super::world::install(&lua, ctx)?;
+        super::signals::install(&lua, ctx)?;
+        super::services::install(&lua, ctx)?;
+        for key in ["FinishedReplicating","RemoveDefaultLoadingGuiSignal","DefaultLoadingGuiRemoved"] {
+            lua.globals().set(key, super::signals::signal(&lua, ctx, "rf", key)?)?;
+        }
+        lua.load(r#"
+            events = ""
+            FinishedReplicating:Connect(function() events ..= "F" end)
+            RemoveDefaultLoadingGuiSignal:Connect(function() events ..= "R" end)
+            DefaultLoadingGuiRemoved:Connect(function() events ..= "D" end)
+            game.Loaded:Connect(function() events ..= "L" end)
+        "#).exec()?;
+        Ok((lua, queue))
+    };
+    let (lua, queue) = setup(&root)?;
+    let (peer, peer_queue) = setup(&actor)?;
+    for seq in 1..=4 {
+        let delta = json!({"version":1,"sequence":seq,"delta":true,"actions":[],
+            "replicated_first_complete":true,"initial_replication_complete":seq >= 3});
+        super::world::apply_delta_with_lua(&lua,&root,&delta,None)?;
+        super::world::sync_actor_fork_with_lua(&peer,&actor,&root,&[])?;
+        if seq <= 2 {
+            peer.load("game:GetService('ReplicatedFirst'):RemoveDefaultLoadingScreen()").exec()?;
+        }
+        for (vm,ctx,q) in [(&lua,&root,&queue),(&peer,&actor,&peer_queue)] {
+            super::services::tick(vm,ctx)?;
+            super::scheduler::step(vm, q, std::time::Instant::now(), std::time::Duration::from_millis(100));
+            assert_eq!(vm.globals().get::<String>("events")?, if seq < 3 { "FRD" } else { "FRDL" });
+        }
+    }
+    let late = Rc::new(RefCell::new(root.borrow().fork_for_actor("late")));
+    let (vm, q) = setup(&late)?;
+    vm.load("game:GetService('ReplicatedFirst'):RemoveDefaultLoadingScreen()").exec()?;
+    super::services::tick(&vm, &late)?;
+    super::scheduler::step(&vm, &q, std::time::Instant::now(), std::time::Duration::from_millis(100));
+    assert_eq!(vm.globals().get::<String>("events")?, "");
+    Ok(())
+}
+
+#[test]
 fn loaded_resumes_waiters_registered_before_the_received_datamodel() -> mlua::Result<()> {
     use std::time::{Duration, Instant};
     for same_batch in [false, true] {

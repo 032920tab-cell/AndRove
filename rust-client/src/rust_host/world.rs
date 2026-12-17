@@ -497,6 +497,7 @@ pub struct World {
     pub services: HashMap<String, String>,
     /// Snapshot metadata; large catalogs are shared with Actor forks.
     pub snapshot: SnapshotMeta,
+    pub(super) loading_screen: super::services::LoadingScreen,
     pub(crate) camera_state: super::camera::CameraState,
     pub(crate) scale_state: super::movement::ScaleState,
     pub(crate) material_history: super::material_history::MaterialHistory,
@@ -836,6 +837,7 @@ impl World {
             pending_attribute_maps: self.pending_attribute_maps.clone(),
             services: self.services.clone(),
             snapshot: self.snapshot.clone(),
+            loading_screen: self.loading_screen.fork(),
             camera_state: self.camera_state.fork_for_vm(),
             scale_state: self.scale_state.clone(),
             material_history: self.material_history.clone(),
@@ -1327,6 +1329,7 @@ impl World {
             pending_attribute_maps: PendingSets::default(),
             services: HashMap::new(),
             snapshot: SnapshotMeta::default(),
+            loading_screen: Default::default(),
             camera_state: super::camera::CameraState::default(),
             scale_state: super::movement::ScaleState::default(),
             material_history: super::material_history::MaterialHistory::default(),
@@ -2944,7 +2947,7 @@ pub fn apply_delta_with_lua(
         .ok_or_else(|| mlua::Error::RuntimeError("world delta actions must be an array".into()))?;
     let starting_sequence = ctx.borrow().sequence;
     let camera_before = super::camera::observe_delta(ctx, delta);
-    let (previous_player, previously_loaded) = {
+    let (previous_player, previously_loaded, first_ready) = {
         let world = ctx.borrow();
         (
             world
@@ -2955,6 +2958,7 @@ pub fn apply_delta_with_lua(
             world.snapshot["initial_replication_complete"]
                 .as_bool()
                 .unwrap_or(false),
+            super::lifecycle::replicated_first_ready(&world),
         )
     };
     let joint_registration =
@@ -3020,6 +3024,9 @@ pub fn apply_delta_with_lua(
         if let Some(id) = players_service {
             emit_property_changed_direct(lua, ctx, &id, "LocalPlayer")?;
         }
+    }
+    if !first_ready {
+        fire_replicated_first(lua, ctx)?;
     }
     if loaded && !previously_loaded {
         if let Some(id) = game {
@@ -3400,6 +3407,20 @@ fn clear_received_property_override(node: &mut Node, key: &str) {
     compact_node_data(node);
 }
 
+fn fire_replicated_first(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
+    let id = {
+        let world = ctx.borrow();
+        if !super::lifecycle::replicated_first_ready(&world) {
+            return Ok(());
+        }
+        world.services.get("ReplicatedFirst").cloned()
+    };
+    if let Some(id) = id {
+        super::signals::fire(lua, ctx, &id, "FinishedReplicating", MultiValue::new())?;
+    }
+    Ok(())
+}
+
 fn fire_loaded(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<()> {
     super::signals::fire(lua, ctx, id, "Loaded", MultiValue::new())?;
     // Early scripts can wait on the provisional game before the received
@@ -3440,12 +3461,14 @@ pub fn sync_actor_fork_with_lua(
     let mut property_events =
         super::property_events::prepare_for_actor(lua, actor_world, journal, &listened);
     let loaded;
+    let first_ready;
     let player_changed;
     {
         let root = root_world.borrow();
         let mut actor = actor_world.borrow_mut();
         loaded = actor.snapshot["initial_replication_complete"] != true
             && root.snapshot["initial_replication_complete"] == true;
+        first_ready = super::lifecycle::replicated_first_ready(&actor);
         player_changed = actor.snapshot["local_player"] != root.snapshot["local_player"];
         // Prepare notifications against the old values above, then discard only
         // overlays superseded by accepted receipts. Local journals have no
@@ -3514,6 +3537,9 @@ pub fn sync_actor_fork_with_lua(
         if let Some(id) = players {
             emit_property_changed_direct(lua, actor_world, &id, "LocalPlayer")?;
         }
+    }
+    if !first_ready {
+        fire_replicated_first(lua, actor_world)?;
     }
     if loaded {
         if let Some(id) = world_globals::refresh(lua, actor_world, None, true)? {
