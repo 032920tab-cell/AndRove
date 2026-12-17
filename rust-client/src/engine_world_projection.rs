@@ -328,18 +328,20 @@ impl ProjectedNode {
         self.node.metadata_u64(section, key)
     }
 
-    /// Zero-JSON projected `Size` (`Vector3`), resolving lowercase wire `size`
-    /// (schema type 22) when `Size` itself is absent.
+    pub(crate) fn size_key(&self) -> Result<Option<&'static str>, String> {
+        rove_client_core::runtime_snapshot::projected_size_key(
+            &self.node,
+            self.context.property_types.get(self.class_name()),
+        )
+    }
+
+    /// Read the newest size without materializing the property map.
     #[inline]
     pub fn projected_size_vec3(&self) -> Option<[f64; 3]> {
         if matches!(self.class_property_type("Size"), Some(27 | 51 | 57)) {
             return None;
         }
-        let v = self.node.property_vec3("Size").or_else(|| {
-            (!self.node.has_property("Size") && self.class_property_type("size") == Some(22))
-                .then(|| self.node.property_vec3("size"))
-                .flatten()
-        })?;
+        let v = self.node.property_vec3(self.size_key().ok()??)?;
         v.iter()
             .all(|x| x.is_finite() && x.abs() <= f32::MAX as f64)
             .then_some(v)
@@ -687,6 +689,33 @@ mod tests {
             lr_types: vec![],
             parent_property_id: 3,
             decoded_bytes: 0,
+        }
+    }
+
+    #[test]
+    fn projected_size_uses_newest_vector_and_preserves_ties() {
+        let schema = schema();
+        for (upper, lower, width) in [(1, 2, 8), (2, 2, 4), (3, 2, 4)] {
+            let raw = json!({"version":1,"sequence":3,"nodes":[{"id":"p","class_name":"Part",
+                "properties":{"Size":{"$vector3":[4,2,2]}, "size":{"$vector3":[8,2,2]}},
+                "origins":{"Size":"received","size":"received"},
+                "property_revisions":{"Size":upper,"size":lower}
+            }]});
+            let store = WorldStore::from_snapshot(&raw).unwrap();
+            let context = ProjectionContext::new(&schema, HashMap::new()).unwrap();
+            let view = SharedWorldView::projected(store.view(), context);
+            let node = view.lookup_node("p").unwrap();
+            let expected = json!({"$vector3":[width,2,2]});
+            assert_eq!(node.projected_size_vec3(), Some([width as f64,2.,2.]));
+            assert_eq!(node.property("Size").unwrap(), Some(expected.clone()));
+            assert_eq!(node.revision("Size").unwrap(), Some(json!(upper.max(lower))));
+            let origin = if lower > upper { "derived_received" } else { "received" };
+            assert_eq!(node.origin("Size").unwrap(), Some(json!(origin)));
+            let snapshot = build_runtime_snapshot(&schema, &raw, &RuntimeSnapshotMetadata::default()).unwrap();
+            let exported = &snapshot["nodes"][0];
+            assert_eq!(exported["properties"]["Size"], expected);
+            assert_eq!(exported["origins"]["Size"], origin);
+            assert_eq!(exported["property_revisions"]["Size"], upper.max(lower));
         }
     }
 

@@ -1051,9 +1051,9 @@ pub(crate) fn normalize_node_values_with_flags<T: PropertyTypeLookup>(
     }
 
     let derived_size = if has_size_lower
-        && !has_size_upper
         && (class_flags & CLASS_HAS_LOWER_SIZE != 0)
         && property_types.and_then(|types| types.get_type("size")) == Some(22)
+        && (!has_size_upper || node_revision(node, "size")? > node_revision(node, "Size")?)
     {
         node.get("properties")
             .and_then(Value::as_object)
@@ -1365,10 +1365,7 @@ pub fn project_node_property(
 ) -> Result<Option<Value>, String> {
     if let Some((value, _)) = projected_velocity(node, key)? { return Ok(Some(value)); }
     let raw = |name: &str| node.property(name);
-    if key == "Size"
-        && raw("Size").is_none()
-        && property_types.and_then(|types| types.get("size")) == Some(&22)
-    {
+    if key == "Size" && projected_size_key(node, property_types)? == Some("size") {
         return Ok(raw("size"));
     }
     if key != "Position" && key != "CFrame" {
@@ -1458,11 +1455,7 @@ pub fn project_node_origin(
     if projected_velocity(node, key)?.is_some() {
         return Ok(Some(Value::String("derived_received".into())));
     }
-    if key == "Size"
-        && node.property("Size").is_none()
-        && property_types.and_then(|types| types.get("size")) == Some(&22)
-        && node.property("size").is_some()
-    {
+    if key == "Size" && projected_size_key(node, property_types)? == Some("size") {
         return Ok(Some(Value::String("derived_received".into())));
     }
     if key == "CFrame" || key == "Position" {
@@ -1496,11 +1489,7 @@ pub fn project_node_revision(
     if let Some((_, revision)) = projected_velocity(node, key)? {
         return Ok(Some(Value::from(revision)));
     }
-    if key == "Size"
-        && node.property("Size").is_none()
-        && property_types.and_then(|types| types.get("size")) == Some(&22)
-        && node.property("size").is_some()
-    {
+    if key == "Size" && projected_size_key(node, property_types)? == Some("size") {
         return Ok(Some(Value::from(projected_revision_known(
             node, "size", true,
         )?)));
@@ -1549,6 +1538,23 @@ pub fn projected_frame_winner(node: &ReadOnlyNode) -> Result<Option<&'static str
         (false, true) => Some("ReplicationPV"),
         _ => None,
     })
+}
+
+/// Only a schema-confirmed Vector3 can supply the lowercase alias.
+/// Equal revisions keep the explicit public value, including explicit null.
+pub fn projected_size_key(
+    node: &ReadOnlyNode,
+    property_types: Option<&HashMap<String, u8>>,
+) -> Result<Option<&'static str>, String> {
+    let public = node.has_property("Size");
+    if node.has_property("size")
+        && property_types.and_then(|types| types.get("size")) == Some(&22)
+        && (!public || projected_revision_known(node, "size", true)?
+            > projected_revision_known(node, "Size", true)?)
+    {
+        return Ok(Some("size"));
+    }
+    Ok(public.then_some("Size"))
 }
 
 fn projected_revision(node: &ReadOnlyNode, key: &str) -> Result<u64, String> {

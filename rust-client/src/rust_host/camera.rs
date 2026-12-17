@@ -1901,10 +1901,8 @@ fn read_projected_part_pose(
         })
     };
 
-    let size = if raw.has_property("Size") {
-        raw.property_vec3("Size").and_then(check_size)?
-    } else if proj.class_property_type("size") == Some(22) && raw.has_property("size") {
-        raw.property_vec3("size").and_then(check_size)?
+    let size = if let Some(key) = proj.size_key().ok()? {
+        raw.property_vec3(key).and_then(check_size)?
     } else if is_complete() || world.tolerate_unknown_sets || !server_owned {
         world::constructor_default(class_name, "Size")
             .ok()
