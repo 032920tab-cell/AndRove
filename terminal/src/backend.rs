@@ -618,6 +618,7 @@ fn join_session(
             // Why the Luau engine stopped, when it did: the session's own error
             // only says that updates could no longer be delivered to it.
             public["engine_runtime_error"] = runtime_error(&report["engine_runtime"]);
+            add_join_outcome(&report, &mut public);
             public["script_catalog"] = report["engine_runtime"]["script_catalog"].clone();
             public["delivery_stage_timings"] = report["engine_runtime"]["delivery_stage_timings"].clone();
             for key in ["frame_stage_timings", "actor_stage_timings"] { public[key] = report["engine_runtime"]["runtime"]["diagnostics"][key].clone(); }
@@ -649,6 +650,43 @@ fn join_session(
         JoinOutcome::PendingExhausted { status: 22, .. } => Err("Still queued for that server after 3 minutes; try another server".into()),
         JoinOutcome::PendingExhausted { .. } => Err("Roblox kept the join pending; try again shortly".into()),
     }
+}
+
+#[cfg(any(feature = "embedded-worker", test))]
+fn add_join_outcome(report: &Value, public: &mut Value) {
+    let notice = &report["server_disconnect_notification"];
+    if notice.is_object() {
+        // Do not forward the optional opaque payload, only display fields.
+        public["server_disconnect_notification"] = json!({
+            "kind": notice["kind"].as_str(),
+            "reason_code": notice["reason_code"].as_i64(),
+            "reason": notice["reason"].as_str().map(|s| s.chars().take(600).collect::<String>()),
+        });
+    }
+    if let Some(message) = report["kick_message"].as_str() {
+        public["kick_message"] = json!(message.chars().take(600).collect::<String>());
+    }
+    let vm = &report["engine_runtime"];
+    let Some(ready) = vm["dashboard_ready_seen"].as_bool() else { return };
+    public["join_ready_seen"] = json!(ready);
+    if ready || report["ok"] != true || report["stopped_by_user"] == true
+        || report["stage"] != "receive_duration_complete" || report["error"].is_string()
+    {
+        return;
+    }
+    let (stage, message) = if report["globals_received"] != true {
+        ("globals", "Session ended before the first world data arrived.")
+    } else if report["initial_world_tag_received"] != true {
+        ("world", "Session ended before initial world replication finished.")
+    } else if vm["local_player_bound"] != true {
+        ("local_player", "World received, but the local player was not bound before the session ended.")
+    } else {
+        ("runtime", "World and player received, but Luau did not become ready before the session ended.")
+    };
+    public["ok"] = json!(false);
+    public["stage"] = json!("join_incomplete");
+    public["load_stage"] = json!(stage);
+    public["error"] = json!(message);
 }
 
 #[cfg(any(feature = "embedded-worker", test))]
@@ -698,6 +736,51 @@ fn runtime_error(engine: &Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn duration_alone_does_not_prove_a_join() {
+        let mut report = json!({"ok":true,"stage":"receive_duration_complete",
+            "engine_runtime":{"dashboard_ready_seen":false}});
+        for (stage, globals, world, player) in [
+            ("globals",false,false,false), ("world",true,false,true),
+            ("local_player",true,true,false), ("runtime",true,true,true)
+        ] {
+            report["globals_received"] = json!(globals);
+            report["initial_world_tag_received"] = json!(world);
+            report["engine_runtime"]["local_player_bound"] = json!(player);
+            let mut public = report.clone();
+            add_join_outcome(&report, &mut public);
+            assert_eq!(public["ok"], false);
+            assert_eq!(public["load_stage"], stage);
+            assert_eq!(public["stage"], "join_incomplete");
+            assert!(public["error"].is_string());
+        }
+        for (stage, ready) in [("teleport_requested",false), ("user_left",false), ("receive_duration_complete",true)] {
+            report["stage"] = json!(stage);
+            report["engine_runtime"]["dashboard_ready_seen"] = json!(ready);
+            let mut public = report.clone();
+            add_join_outcome(&report, &mut public);
+            assert_eq!(public["ok"], true);
+            assert_eq!(public["join_ready_seen"], ready);
+            assert_eq!(public["stage"], stage);
+        }
+    }
+
+    #[test]
+    fn preserves_failure_and_only_forwards_bounded_disconnect_fields() {
+        let report = json!({"ok":false,"error":"connection closed",
+            "engine_runtime":{"dashboard_ready_seen":false},
+            "server_disconnect_notification":{"kind":"server_kick","reason_code":267,
+                "reason":"é".repeat(700),"extra":"private"}});
+        let mut public = json!({"ok":false,"error":"connection closed"});
+        add_join_outcome(&report, &mut public);
+        let notice = &public["server_disconnect_notification"];
+        assert_eq!(notice["kind"], "server_kick");
+        assert_eq!(notice["reason_code"], 267);
+        assert_eq!(notice["reason"], "é".repeat(600));
+        assert!(notice.get("extra").is_none());
+        assert_eq!(public["error"], "connection closed");
+    }
+
     #[test]
     fn slow_load_notices_follow_stage_changes_and_reset_on_teleport() {
         let mut loading = LoadNotice::default();

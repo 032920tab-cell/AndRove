@@ -2724,6 +2724,7 @@ fn vm_loop(
     let mut submission_error = None;
     let mut ready = false;
     let mut bound = false;
+    let mut dashboard_ready_seen = false;
     let mut packets_applied = 0;
     let mut batches = 0;
     let mut initializations = 0;
@@ -2770,6 +2771,7 @@ fn vm_loop(
                 }
                 if let Some(dashboard) = dashboard.as_mut() {
                     dashboard.poll(vm, ready && bound)?;
+                    dashboard_ready_seen |= config.dashboard.as_ref().is_some_and(|c| c.ready());
                 }
                 if let Some(response) =
                     deliver_remote_server_results(vm, remote_server, VM_SLICE_MS)?
@@ -3056,6 +3058,11 @@ fn vm_loop(
         "update_batches":batches,"last_applied_sequence":sequence,"initial_replication_complete":ready,
         "local_player_bound":bound,"engine_logic_still_native":!cfg!(feature = "rust-host"),
         "engine_host":if cfg!(feature = "rust-host") { "rust" } else { "legacy_cpp" }});
+    if dashboard.is_some() {
+        // Final bindings alone cannot tell whether an interactive session
+        // ever opened: the player may disappear again before shutdown.
+        report["dashboard_ready_seen"] = json!(dashboard_ready_seen);
+    }
     report["script_catalog"] = script_catalog.report();
     report["vm_stage_timings"] = json!(stage_timings);
     report["join_milestones_unix_ms"] = json!(milestones);
@@ -4183,6 +4190,17 @@ mod tests {
     }
 
     #[test]
+    fn dashboard_closing_before_globals_never_published_ready() {
+        let control = crate::dashboard::DashboardControl::new();
+        let config = RuntimeConfig::interactive(32, control).unwrap();
+        let engine = LiveRuntime::new(config, "no-world".into()).unwrap();
+        let report = engine.finish();
+        assert_eq!(report["ok"], true);
+        assert_eq!(report["dashboard_ready_seen"], false);
+        assert_eq!(report["initialized"], false);
+    }
+
+    #[test]
     fn dashboard_commands_reach_the_live_vm_owner() {
         let control = crate::dashboard::DashboardControl::new();
         let config = RuntimeConfig::interactive(32, control.clone()).unwrap();
@@ -4211,6 +4229,7 @@ mod tests {
         }
         let report = engine.finish();
         assert!(observed, "dashboard job never completed: {report}");
+        assert_eq!(report["dashboard_ready_seen"], true);
         assert_eq!(report["ok"], true, "{report}");
         assert!(!control.ready());
     }

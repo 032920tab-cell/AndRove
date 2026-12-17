@@ -7425,6 +7425,7 @@ mod runtime_tests {
             assert_eq!(dashboard.telemetry()["load_stage"], "ready");
             let report = world.finish_engine().unwrap();
             assert_eq!(report["ok"], true);
+            assert_eq!(report["dashboard_ready_seen"], true);
             assert_eq!(report["local_player_bound"], true);
             assert_eq!(report["initial_replication_complete"], true);
             assert!(!dashboard.ready());
