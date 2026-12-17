@@ -667,14 +667,11 @@ fn plan(ctx: &WorldRef, store: &Store) -> mlua::Result<Plan> {
     let mut face_count = 0;
     let mut used_rigs: Vec<Rc<Rig>> = Vec::new();
     let mut work = 0usize;
-    for track in &store.tracks {
-        let t = track.borrow();
-        if !t.active || t.weight <= 0. {
-            continue;
-        }
-        let blend = t.graph_source.as_ref().and_then(|g| g.blend.as_ref());
-        let samples = blend.map_or_else(|| [(t.timeline(), 1.), ("", 0.)],
-            |b| b.samples(t.parameters.as_deref()));
+    let mut evaluate = |animator: &str, timeline: &str, position: f64, length: Option<f64>,
+                        priority: i32, gain: f64, graph: Option<&animation_parameters::GraphSource>,
+                        params: Option<&mlua::Table>, track: Option<&TrackState>| -> mlua::Result<()> {
+        let blend = graph.and_then(|g| g.blend.as_ref());
+        let samples = blend.map_or_else(|| [(timeline, 1.), ("", 0.)], |b| b.samples(params));
         for (source, influence) in samples {
             if influence <= 0. { continue; }
             let Some(clip) = store.animation_clips.get(source) else {
@@ -683,22 +680,22 @@ fn plan(ctx: &WorldRef, store: &Store) -> mlua::Result<Plan> {
             if blend.is_some() {
                 clip.touch(store.clock);
             }
-            let time = match (blend, t.length) {
+            let time = match (blend, length) {
                 (Some(_), Some(length)) if length > 0. =>
-                    t.position / length * clip["length"].as_f64().unwrap_or(length),
-                _ => t.position,
+                    position / length * clip["length"].as_f64().unwrap_or(length),
+                _ => position,
             };
             let poses = clip.poses();
             if poses.channels.is_empty() && poses.numbers.is_empty() {
                 continue;
             }
-            if !rigs.contains_key(t.animator.as_str()) {
-                let hold = cache.get(t.animator.as_str()).is_some_and(refs_hold);
-                let rig = cached_rig(ctx, &mut cache, &t.animator, hold, now)?;
+            if !rigs.contains_key(animator) {
+                let hold = cache.get(animator).is_some_and(refs_hold);
+                let rig = cached_rig(ctx, &mut cache, animator, hold, now)?;
                 used_rigs.extend(rig.clone());
-                rigs.insert(t.animator.clone(), (rig, Default::default()));
+                rigs.insert(animator.to_owned(), (rig, Default::default()));
             }
-            let Some((Some(rig), scale)) = rigs.get(t.animator.as_str()) else {
+            let Some((Some(rig), scale)) = rigs.get(animator) else {
                 continue;
             };
             for channel in &poses.channels {
@@ -710,7 +707,7 @@ fn plan(ctx: &WorldRef, store: &Store) -> mlua::Result<Plan> {
                 if path.len() < 2 {
                     continue;
                 }
-                let Some(targets) = targets::joints(ctx, rig, &t, path) else {
+                let Some(targets) = targets::joints(ctx, rig, track, path) else {
                     continue;
                 };
                 // A face clip can contain a Head pose but no bound joints.
@@ -739,9 +736,9 @@ fn plan(ctx: &WorldRef, store: &Store) -> mlua::Result<Plan> {
                         .entry(id.clone())
                         .or_insert_with(|| Vec::with_capacity(1))
                         .push(Contribution {
-                            priority: if t.priority == 1000 { -1 } else { t.priority },
+                            priority: if priority == 1000 { -1 } else { priority },
                             frame: frame.clone(),
-                            weight: weight * t.weight * influence,
+                            weight: weight * gain * influence,
                         });
                 }
             }
@@ -749,7 +746,7 @@ fn plan(ctx: &WorldRef, store: &Store) -> mlua::Result<Plan> {
             // Head/FaceControls/property. Prefix and property are not used to
             // bind the face, including when this track has an explicit target.
             let Some(first) = poses.numbers.first() else { continue };
-            let faces = targets::faces(ctx, rig, &t, &first.path).unwrap_or_default();
+            let faces = targets::faces(ctx, rig, track, &first.path).unwrap_or_default();
             let mut single = if let [id] = faces {
                 Some(face_groups.remove(id).unwrap_or_default())
             } else {
@@ -766,9 +763,9 @@ fn plan(ctx: &WorldRef, store: &Store) -> mlua::Result<Plan> {
                 let property = channel.path.last().unwrap();
                 let (value, weight) = channel.sample(time)?;
                 let sample = NumberContribution {
-                    priority: if t.priority == 1000 { -1 } else { t.priority },
+                    priority: if priority == 1000 { -1 } else { priority },
                     value,
-                    weight: weight * t.weight * influence,
+                    weight: weight * gain * influence,
                 };
                 let mut add = |group: &mut FaceGroup| -> mlua::Result<()> {
                     group.add(property, sample, &mut face_count)?;
@@ -790,6 +787,25 @@ fn plan(ctx: &WorldRef, store: &Store) -> mlua::Result<Plan> {
                 face_groups.insert(faces[0].clone(), group);
             }
         }
+        Ok(())
+    };
+    for track in &store.tracks {
+        let t = track.borrow();
+        if t.active && t.weight > 0. {
+            evaluate(&t.animator, t.timeline(), t.position, t.length, t.priority, t.weight,
+                t.graph_source.as_deref(), t.parameters.as_deref(), Some(&t))?;
+        }
+    }
+    // Stable accumulation order even when several players share a rig.
+    let mut players: Vec<_> = store.players.iter().filter(|(_, p)| p.posing).collect();
+    players.sort_unstable_by_key(|(id, _)| *id);
+    for (id, p) in players {
+        if !ctx.borrow().nodes.is_live(id) || world::stored_property(ctx, id, "Enabled") == Some(Json::Bool(false)) { continue; }
+        let Some(clip) = store.animation_clips.get(&p.timeline) else { continue };
+        let position = world::stored_property(ctx, id, "TimePosition").and_then(|v| v.as_f64()).unwrap_or(0.);
+        let priority = p.priority.or_else(|| clip.get("priority")?.as_i64()?.try_into().ok()).unwrap_or(1000);
+        evaluate(id, &p.timeline, position, clip.get("length").and_then(Json::as_f64), priority, 1.,
+            p.graph.as_ref(), store.player_parameters.get(id), None)?;
     }
     // Blend in id order, as before (the first error must be the same one).
     let mut contributions = contributions.into_iter().collect::<Vec<_>>();

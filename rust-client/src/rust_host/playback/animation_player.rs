@@ -4,8 +4,11 @@ use super::*;
 #[derive(Default)]
 pub(super) struct Player {
     content: Json,
-    timeline: String,
-    graph: Option<animation_parameters::GraphSource>,
+    pub(super) timeline: String,
+    pub(super) graph: Option<animation_parameters::GraphSource>,
+    pub(super) priority: Option<i32>,
+    pub(super) posing: bool,
+    pending: bool,
     playing: bool,
     ended: bool,
 }
@@ -44,6 +47,11 @@ fn sync(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<()> {
     };
     let mut store = ensure_store(lua);
     let graph = store.local_graphs.get(&reference).and_then(|g| g.source());
+    let priority = store
+        .local_graphs
+        .get(&reference)
+        .and_then(|g| g.properties.get("Priority")?["$enum"]["value"].as_i64())
+        .and_then(|v| i32::try_from(v).ok());
     let timeline = graph.as_ref().map_or(reference, |g| g.id.clone());
     let playing = !timeline.is_empty() && flag(ctx, id, "AutoPlay", true);
     let replaced = store
@@ -54,6 +62,9 @@ fn sync(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<()> {
                 content,
                 timeline,
                 graph,
+                priority,
+                posing: playing,
+                pending: true,
                 playing,
                 ended: false,
             },
@@ -118,6 +129,9 @@ pub(super) fn install(ctx: &WorldRef) {
                 p.ended = false;
             }
             p.playing = method == "Play";
+            if method != "Pause" {
+                p.posing = p.playing;
+            }
             let active = p.playing && flag(ctx, id, "Enabled", true);
             drop(store);
             publish(
@@ -150,6 +164,35 @@ pub(super) fn step(lua: &Lua, ctx: &WorldRef, elapsed: f64) -> mlua::Result<()> 
             continue;
         };
         let active = p.playing && flag(ctx, &id, "Enabled", true);
+        if active && p.pending {
+            let inputs = std::iter::once(&p.timeline)
+                .chain(
+                    p.graph
+                        .as_ref()
+                        .and_then(|g| g.blend.as_ref())
+                        .into_iter()
+                        .flat_map(|b| b.stops.iter().skip(1).map(|(_, s)| s)),
+                )
+                .filter(|s| {
+                    !s.is_empty()
+                        && s.len() <= 512
+                        && !store.animation_requested.contains(*s)
+                        && !store.animation_clips.contains_key(*s)
+                        && !store.local_graphs.contains_key(*s)
+                })
+                .cloned()
+                .collect::<Vec<_>>();
+            let mut retry = false;
+            for source in inputs {
+                if !request_animation(&mut store, ctx, &source)
+                    && !store.animation_requested.contains(&source)
+                {
+                    retry = true;
+                }
+            }
+            store.players.get_mut(&id).unwrap().pending = retry;
+        }
+        let p = &store.players[&id];
         let mut position = number(ctx, &id, "TimePosition", 0.);
         let mut ended = false;
         if active && !p.timeline.is_empty() {
@@ -179,15 +222,13 @@ pub(super) fn step(lua: &Lua, ctx: &WorldRef, elapsed: f64) -> mlua::Result<()> 
                         }
                     }
                 }
-            } else if p.timeline.len() <= 512 && !store.animation_requested.contains(&p.timeline) {
-                let timeline = p.timeline.clone();
-                request_animation(&mut store, ctx, &timeline);
             }
         }
         if ended {
             let p = store.players.get_mut(&id).unwrap();
             p.playing = false;
             p.ended = true;
+            p.posing = false;
         }
         drop(store);
         publish(lua, ctx, &id, active && !ended, position)?;

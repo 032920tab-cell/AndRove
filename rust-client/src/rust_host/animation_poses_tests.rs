@@ -116,6 +116,29 @@ fn complete(lua: &Lua, reference: &str, value: Json) {
 }
 
 #[test]
+fn animation_player_drives_and_releases_joint_and_bone_poses() {
+    let (lua, ctx) = setup();
+    complete(&lua, "test", clip(4.));
+    lua.load(r#"
+        player=Instance.new("AnimationPlayer",rig)
+        player.AnimationContent=Content.fromUri("test")
+        player:Play()
+    "#).exec().unwrap();
+    step(&lua, &ctx, 1.);
+    lua.load(r#"
+        assert(player.TimePosition==1)
+        assert(joint.Transform.X==2 and bone.Transform.X==1, tostring(joint.Transform))
+        player:Pause()
+    "#).exec().unwrap();
+    step(&lua, &ctx, 0.25);
+    lua.load("assert(joint.Transform.X==2 and bone.Transform.X==1); player:Play()").exec().unwrap();
+    step(&lua, &ctx, 0.5);
+    lua.load("assert(joint.Transform.X==3 and bone.Transform.X==1.5); player:Stop()").exec().unwrap();
+    step(&lua, &ctx, 0.);
+    lua.load("assert(joint.Transform==CFrame.identity and bone.Transform==CFrame.identity)").exec().unwrap();
+}
+
+#[test]
 fn blend_graph_samples_adjacent_motion_and_clamps_position() {
     let (lua,ctx)=setup();
     start_blend(&lua);
@@ -123,6 +146,37 @@ fn blend_graph_samples_adjacent_motion_and_clamps_position() {
 }
 
 fn start_blend(lua: &Lua) {
+    start_blend_for(lua, false);
+}
+
+#[test]
+fn animation_player_loads_and_blends_graph_inputs_without_an_active_track() {
+    let (lua, ctx) = setup();
+    start_blend_for(&lua, true);
+    step(&lua, &ctx, 0.);
+    for (name, x) in [("Idle", 0.), ("Walk", 4.), ("Run", 12.)] {
+        assert!(ctx.borrow().effects["animation_requests"].as_array().unwrap()
+            .iter().any(|r| r["reference"] == name), "missing {name}");
+        complete(&lua, name, clip(x));
+    }
+    step(&lua, &ctx, 1.);
+    lua.load(r#"
+        assert(math.abs(joint.Transform.X-1)<.001, tostring(joint.Transform))
+        movement:SetParameter("Tempo",0)
+        movement:SetParameter("Travel",.75)
+    "#).exec().unwrap();
+    step(&lua, &ctx, 0.25);
+    lua.load(r#"
+        assert(movement.TimePosition==1)
+        assert(math.abs(joint.Transform.X-4)<.001 and math.abs(bone.Transform.X-2)<.001)
+        movement:Destroy()
+    "#).exec().unwrap();
+    step(&lua, &ctx, 0.);
+    lua.load("assert(joint.Transform.X==0 and bone.Transform.X==0)").exec().unwrap();
+}
+
+fn start_blend_for(lua: &Lua, player: bool) {
+    lua.globals().set("usePlayer", player).unwrap();
     lua.load(r#"
         local g=Instance.new("AnimationGraphDefinition")
         g:SetAttribute("Travel",.25)
@@ -154,8 +208,15 @@ fn start_blend(lua: &Lua) {
             blend:AddInputPin(pair[1])
             wire(blend,pair[1],n):SetAttribute("Position",pair[2])
         end
-        movement=load(game:GetService("AnimationClipProvider"):RegisterAnimationClip(g))
-        movement:Play(0)
+        local id=game:GetService("AnimationClipProvider"):RegisterAnimationClip(g)
+        if usePlayer then
+            movement=Instance.new("AnimationPlayer",rig)
+            movement.AnimationContent=Content.fromUri(id)
+            movement:Play()
+        else
+            movement=load(id)
+            movement:Play(0)
+        end
     "#).exec().unwrap();
 }
 

@@ -39,13 +39,13 @@ fn resolve<'a>(ctx: &WorldRef, rig: &'a Rig, id: &str, kind: Kind) -> Option<&'a
 pub(super) fn joints<'a>(
     ctx: &WorldRef,
     rig: &'a Rig,
-    t: &TrackState,
+    t: Option<&TrackState>,
     path: &[String],
 ) -> Option<&'a [Rc<str>]> {
     let [.., parent, name] = path else {
         return None;
     };
-    if let Some(id) = t.targets.as_ref().and_then(|m| m.get(name)) {
+    if let Some(id) = t.and_then(|t| t.targets.as_ref()).and_then(|m| m.get(name)) {
         return resolve(ctx, rig, id, Kind::Joint).map(std::slice::from_ref);
     }
     Some(rig.bindings.get(parent)?.get(name)?.as_slice())
@@ -54,13 +54,13 @@ pub(super) fn joints<'a>(
 pub(super) fn faces<'a>(
     ctx: &WorldRef,
     rig: &'a Rig,
-    t: &TrackState,
+    t: Option<&TrackState>,
     path: &[Rc<str>],
 ) -> Option<&'a [Rc<str>]> {
     let [.., parent, name, _] = path else {
         return None;
     };
-    if let Some(id) = t.targets.as_ref().and_then(|m| m.get(name.as_ref())) {
+    if let Some(id) = t.and_then(|t| t.targets.as_ref()).and_then(|m| m.get(name.as_ref())) {
         return resolve(ctx, rig, id, Kind::Face).map(std::slice::from_ref);
     }
     Some(rig.face_controls.get(parent.as_ref())?.as_slice())
@@ -124,13 +124,13 @@ fn current(lua: &Lua, t: &TrackState, name: &str) -> mlua::Result<Option<Rc<str>
             .channels
             .iter()
             .filter(|c| c.path.last().is_some_and(|n| n == name))
-            .filter_map(|c| joints(&t.world, &rig, t, &c.path))
+            .filter_map(|c| joints(&t.world, &rig, Some(t), &c.path))
             .chain(
                 poses
                     .numbers
                     .iter()
                     .filter(|c| matches!(&*c.path,[..,_,n,_] if n.as_ref()==name))
-                    .filter_map(|c| faces(&t.world, &rig, t, &c.path)),
+                    .filter_map(|c| faces(&t.world, &rig, Some(t), &c.path)),
             )
             .flatten();
         for id in matches {
