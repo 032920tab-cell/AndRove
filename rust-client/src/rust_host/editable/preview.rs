@@ -18,7 +18,8 @@ pub(super) enum Cache {
 
 impl Assets {
     fn bound(&self, id: &str, key: &str) -> Option<&Object> {
-        self.bindings.get(id)?.get(key)
+        self.compositions.get(id).and_then(|stack| stack.output(key))
+            .or_else(|| self.bindings.get(id)?.get(key))
     }
     pub(in crate::rust_host) fn has_image(&self, id: &str) -> bool {
         self.active()

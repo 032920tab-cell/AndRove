@@ -938,6 +938,38 @@ fn dense_mesh_at_limits_releases_all_rows_and_updates_reverse_lookups() -> Resul
 }
 
 #[test]
+fn composed_clone_owns_sources_and_rendered_pixels_until_map_write() -> Result<()> {
+    let (lua, world) = setup()?;
+    world.borrow_mut().snapshot["client_api"] = json!({"pluginTest":true});
+    lua.load(r#"
+        local block=Instance.new("Part",workspace)
+        block.Anchored=true
+        local d=Instance.new("Decal")
+        local im=assets:CreateEditableImage({Size=v(2,1)})
+        im:WritePixelsBuffer(v(0,0),v(2,1),buffer.fromstring(string.rep(string.char(1,2,3,255),2)))
+        assets:ComposeDecalAsync(d,{{ColorMap=Content.fromObject(im)}})
+        copy=d:Clone()
+        copy.Parent=block
+        d:Destroy()
+    "#).exec()?;
+    lua.gc_collect()?;
+    lua.gc_collect()?;
+    assert_eq!(world.borrow().assets.texture_bytes(), 16);
+    let frame = super::gui::render(&world)?;
+    let key = frame["parts"][0]["decals"][0]["localTexture"].as_str().unwrap();
+    assert!(frame["localImages"][key].is_string());
+    lua.load(r#"
+        assert(assets:GetComposedDecalLayers(copy)[1].ColorMap.Object.Size==v(2,1))
+        copy.NormalMapContent=Content.none
+        assert(#assets:GetComposedDecalLayers(copy)==0)
+    "#).exec()?;
+    lua.gc_collect()?;
+    lua.gc_collect()?;
+    assert_eq!(world.borrow().assets.texture_bytes(), 0);
+    Ok(())
+}
+
+#[test]
 fn local_surface_maps_and_decals_reuse_images_and_survive_cloning() -> Result<()> {
     let (lua, world) = setup()?;
     lua.load(r#"

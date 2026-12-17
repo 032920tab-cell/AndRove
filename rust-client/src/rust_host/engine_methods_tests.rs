@@ -1042,7 +1042,9 @@ fn appearance_lookup_builds_a_rig_and_preserves_multiple_roles() -> Result<()> {
 
 #[test]
 fn layers_blend_with_color_coverage_and_opaque_contents_are_snapshots() -> Result<()> {
-    let (lua, _w) = setup()?;
+    let (lua, w) = setup()?;
+    lua.load("assert(not pcall(assets.GetComposedDecalLayers,assets,Instance.new('Decal')))").exec()?;
+    w.borrow_mut().snapshot["client_api"] = serde_json::json!({"pluginTest":true});
     lua.load(r#"
         local function image(r,g,b,a)
             local x=assets:CreateEditableImage({Size=v(1,1)})
@@ -1055,14 +1057,29 @@ fn layers_blend_with_color_coverage_and_opaque_contents_are_snapshots() -> Resul
         assert(d.ColorMapContent==red and d.MetalnessMapContent==red)
         assert(assets:CreateTextureAsync({NormalMap=blue}):IsA("Texture"))
         assert(not pcall(assets.CreateDecalAsync,assets,{ColorMap=Content.fromAssetId(2)}))
-        assets:ComposeDecalAsync(d,{first,{ColorMap=blue,MetalnessMap=image(0,255,0,0)}})
+        assert(#assets:GetComposedDecalLayers(d)==0)
+        assert(not pcall(assets.GetComposedDecalLayers,assets,nil))
+        assert(not pcall(assets.GetComposedDecalLayers,assets,Instance.new("Part")))
+        assets:ComposeDecalAsync(d,{first,{ColorMap=blue,MetalnessMap=image(0,255,0,0),UVScale=v(2,1)}})
         local function bytes(x)
             return buffer.tostring(x:ReadPixelsBuffer(v(0,0),v(1,1)))
         end
-        assert(bytes(d.ColorMapContent.Object)==string.char(127,0,128,255))
-        assert(bytes(d.MetalnessMapContent.Object)==string.char(127,128,0,255))
-        local last=d.ColorMapContent
-        assert(not pcall(assets.ComposeDecalAsync,assets,d,{first,{}}) and d.ColorMapContent==last)
+        assert(d.ColorMapContent==Content.none and d.MetalnessMapContent==Content.none)
+        local rows=assets:GetComposedDecalLayers(d)
+        assert(#rows==2 and rows[1].ColorMap==red and rows[2].ColorMap==blue)
+        assert(rows[1].UVScale==nil and rows[1].NormalMap==nil)
+        assert(rows[2].UVScale==v(2,1) and rows[2].UVOffset==v(0,0))
+        assert(bytes(rows[2].MetalnessMap.Object)==string.char(0,255,0,0))
+        local other=Instance.new("Decal")
+        assets:ComposeDecalAsync(other,rows)
+        rows[1].ColorMap=nil
+        assert(not pcall(assets.ComposeDecalAsync,assets,d,{first,{}}))
+        assert(not pcall(assets.ComposeDecalAsync,assets,d,table.create(9,first)))
+        assert(assets:GetComposedDecalLayers(d)[1].ColorMap==red)
+        local clone=d:Clone()
+        assert(#assets:GetComposedDecalLayers(clone)==2)
+        clone.Texture="rbxassetid://42"
+        assert(#assets:GetComposedDecalLayers(clone)==0 and #assets:GetComposedDecalLayers(d)==2)
         local status,saved=assets:CreateDataModelContentAsync(red)
         assert(status==Enum.CreateContentResult.Success and saved.SourceType==Enum.ContentSourceType.Opaque)
         assert(saved.Object==nil and saved.Uri==nil)
@@ -1071,6 +1088,7 @@ fn layers_blend_with_color_coverage_and_opaque_contents_are_snapshots() -> Resul
         assert(bytes(copy)==string.char(255,0,0,255))
         d.ColorMapContent=saved
         assert(d.ColorMapContent==saved)
+        assert(#assets:GetComposedDecalLayers(d)==0)
         local code=assets:CreateAssetAsync(copy,Enum.AssetType.Image)
         assert(code==Enum.CreateAssetResult.PermissionDenied)
     "#).exec()
@@ -2054,7 +2072,7 @@ fn native_asset_jobs_capture_options_and_commit_after_resume() -> Result<()> {
         assert(not copy.FixedSize and part.CollisionFidelity==Enum.CollisionFidelity.Box)
         assert(surface.ColorMapContent==pixel and image~=pixel.Object and image.Size==v(1,1))
         assert(status==Enum.CreateContentResult.Success and saved.SourceType==Enum.ContentSourceType.Opaque)
-        assert(composed==0 and decal.ColorMapContent.Object.Size==v(1,1))
+        assert(composed==0 and decal.ColorMapContent==Content.none)
     "#).exec()
 }
 

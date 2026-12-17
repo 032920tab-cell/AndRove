@@ -67,6 +67,7 @@ pub(super) struct Assets {
     // Actor forks normally see the same bindings as their root. Share the
     // map until either VM changes a Content property.
     bindings: Rc<HashMap<String, super::small_map::SmallMap<Object>>>,
+    compositions: Rc<HashMap<String, Rc<image::Composition>>>,
 }
 impl Assets {
     pub(super) fn texture_bytes(&self) -> usize {
@@ -117,24 +118,28 @@ impl Assets {
         }
     }
     pub(super) fn remove(&mut self, id: &str) {
+        self.clear_composition(id);
         if self.bindings.contains_key(id) {
             Rc::make_mut(&mut self.bindings).remove(id);
         }
     }
     pub(super) fn copy_bindings(&mut self, src: &str, dst: &str) {
+        if let Some(stack) = self.compositions.get(src).cloned() {
+            Rc::make_mut(&mut self.compositions).insert(dst.into(), stack);
+        }
         if let Some(bindings) = self.bindings.get(src).cloned() {
             Rc::make_mut(&mut self.bindings).insert(dst.into(), bindings);
         }
     }
     pub(super) fn active(&self) -> bool {
-        !self.bindings.is_empty()
+        !self.bindings.is_empty() || !self.compositions.is_empty()
     }
     pub(super) fn reconcile(world: &mut World, id: &str) {
-        if !world.assets.bindings.contains_key(id) {
-            return;
-        }
         if !world.nodes.is_live(id) {
             world.assets.remove(id);
+            return;
+        }
+        if !world.assets.bindings.contains_key(id) {
             return;
         }
         let matches = |key: &String, asset: &Object| {
@@ -162,20 +167,24 @@ impl Assets {
         }
     }
     pub(super) fn sync(&mut self, root: &Self, namespace: &str) {
-        if Rc::ptr_eq(&self.bindings, &root.bindings) {
+        Self::sync_map(&mut self.compositions, &root.compositions, namespace);
+        Self::sync_map(&mut self.bindings, &root.bindings, namespace);
+    }
+    fn sync_map<T: Clone>(local: &mut Rc<HashMap<String,T>>, root: &Rc<HashMap<String,T>>, namespace: &str) {
+        if Rc::ptr_eq(local, root) {
             return;
         }
-        let mut merged = root.bindings.clone();
-        for (id, bindings) in self.bindings.iter() {
+        let mut merged = root.clone();
+        for (id, bindings) in local.iter() {
             if id
                 .strip_prefix(namespace)
                 .is_some_and(|suffix| suffix.starts_with(':'))
-                && !root.bindings.contains_key(id)
+                && !root.contains_key(id)
             {
                 Rc::make_mut(&mut merged).insert(id.clone(), bindings.clone());
             }
         }
-        self.bindings = merged;
+        *local = merged;
     }
     #[cfg(test)]
     pub(super) fn usage(&self) -> (usize, usize, usize) {
@@ -596,6 +605,7 @@ pub(super) fn install(ctx: &WorldRef) {
     mesh::wrap::install(ctx);
     async_asset!(ctx, "AssetService", "CreateDataModelContentAsync", data_model_content);
     async_asset!(ctx, "AssetService", "ComposeDecalAsync", image::compose);
+    world::register_method(ctx, "AssetService", "GetComposedDecalLayers", image::get_layers);
     mesh::solids::install(ctx);
     async_asset!(ctx, "AssetService", "CreateSurfaceAppearanceAsync", make_surface);
     async_asset!(ctx, "AssetService", "CreateMeshPartAsync", mesh::make_part);

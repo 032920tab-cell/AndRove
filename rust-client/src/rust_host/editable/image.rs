@@ -8,7 +8,7 @@ pub(super) mod wireframe;
 pub(in crate::rust_host) use viewport::{copy_frame, retain_frame, snapshot};
 mod transfer;
 pub(super) use transfer::transfer;
-pub(super) use layers::compose;
+pub(super) use layers::{compose, get_layers, Composition};
 
 pub(super) struct Image(pub(super) Object);
 impl Handle for Image {

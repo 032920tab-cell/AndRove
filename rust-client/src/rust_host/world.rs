@@ -6355,6 +6355,11 @@ pub fn set_property(
         _ => None,
     };
     set_property_value(lua, ctx, id, key, value)?;
+    if matches!(key, "Texture" | "TextureContent" | "ColorMap" | "ColorMapContent"
+        | "NormalMap" | "NormalMapContent" | "RoughnessMap" | "RoughnessMapContent"
+        | "MetalnessMap" | "MetalnessMapContent" | "EmissiveMaskContent") {
+        ctx.borrow_mut().assets.clear_composition(id);
+    }
     super::humanoid_health::check_neck(lua, ctx, neck)?;
     release_address_twin(ctx, id, key);
     if previous_load.is_some_and(|was| ctx.borrow().assets.image_loaded(id) != was) {
