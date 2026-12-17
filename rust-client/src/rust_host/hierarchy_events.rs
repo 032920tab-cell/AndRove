@@ -381,6 +381,16 @@ pub(super) fn prepare(
     actions: &[Json],
     previous: Option<u64>,
 ) -> mlua::Result<Receipt> {
+    prepare_received(lua, ctx, actions, previous, &HashMap::new())
+}
+
+pub(super) fn prepare_received(
+    lua: &Lua,
+    ctx: &WorldRef,
+    actions: &[Json],
+    previous: Option<u64>,
+    early: &HashMap<usize, String>,
+) -> mlua::Result<Receipt> {
     let fresh = |a: &Json| previous.is_none_or(|seq| a["sequence"].as_u64().unwrap_or(0) > seq);
     let mut receipt = Receipt::default();
     if !actions.iter().any(|a| fresh(a) && relevant(a)) {
@@ -406,8 +416,8 @@ pub(super) fn prepare(
                 }
                 graph.created.insert(id.to_owned());
                 graph.dead.remove(id);
-                if let Some(change) =
-                    graph.move_node(&observed, id, reference(&action["node"]["parent"]), false)?
+                let parent = reference(&action["node"]["parent"]).or_else(|| early.get(&index).cloned());
+                if let Some(change) = graph.move_node(&observed, id, parent, false)?
                 {
                     changes.push(change);
                 }

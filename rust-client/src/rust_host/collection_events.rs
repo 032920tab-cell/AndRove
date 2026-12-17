@@ -237,7 +237,7 @@ impl Index {
 /// replaces an instance or adopts waiting orphans); creating new instances, most of
 /// what a streaming game sends, needs only the instances created in the same batch.
 pub(super) fn prepare(ctx: &WorldRef, actions: &[Json], previous: Option<u64>) -> Receipt {
-    prepare_shared(ctx, actions, previous, None)
+    prepare_shared(ctx, actions, previous, None, &HashMap::new())
 }
 
 pub(super) fn prepare_shared(
@@ -245,6 +245,7 @@ pub(super) fn prepare_shared(
     actions: &[Json],
     previous: Option<u64>,
     shared: Option<&crate::engine_world_view::SharedProjectedWorldView>,
+    early: &HashMap<usize, String>,
 ) -> Receipt {
     let fresh = |row: &Json| previous.is_none_or(|seq| row["sequence"].as_u64().unwrap_or(0) > seq);
     let mut receipt = Receipt::default();
@@ -344,7 +345,9 @@ pub(super) fn prepare_shared(
                 for candidate in under_set(&mut index, &mut lazy, &mut full_index, &parents, &overrides, &id) {
                     note(&mut candidates, &mut befores, &mut prior, candidate);
                 }
-                parents.insert(id.clone(), reference(&action["node"]["parent"]));
+                let parent = reference(&action["node"]["parent"])
+                    .or_else(|| early.get(&index_in_batch).cloned());
+                parents.insert(id.clone(), parent);
                 let record = &action["node"];
                 let values = if record["collection_tags_known"].as_bool() == Some(false) {
                     Vec::new()

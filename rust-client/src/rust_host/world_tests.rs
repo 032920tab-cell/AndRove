@@ -2032,6 +2032,55 @@ fn transaction_state(world: &WorldRef) -> Json {
 }
 
 #[test]
+fn early_parent_notifies_waiters_and_hierarchy_together() -> mlua::Result<()> {
+    use std::time::{Duration, Instant};
+    for same_batch in [false, true] {
+        let ctx = fixture();
+        ctx.borrow_mut().tolerate_unknown_sets = true;
+        let lua = Lua::new();
+        let sched = Rc::new(RefCell::new(super::scheduler::Scheduler::new()));
+        super::scheduler::install(&lua, &sched)?;
+        super::world::install(&lua, &ctx)?;
+        lua.load(r#"
+            child, descendant, woke = 0, 0, 0
+            workspace.Part.ChildAdded:Connect(function(item)
+                assert(item.Name == "Late")
+                child += 1
+            end)
+            workspace.Part.DescendantAdded:Connect(function(item)
+                assert(item == workspace.Part.Late)
+                descendant += 1
+            end)
+            task.spawn(function()
+                assert(workspace.Part:WaitForChild("Late") == workspace.Part.Late)
+                woke += 1
+            end)
+        "#).exec()?;
+        let step = || {
+            let report = super::scheduler::step(&lua, &sched, Instant::now(), Duration::from_millis(100));
+            assert!(report.errors.is_empty(), "{:?}", report.errors);
+        };
+        step();
+        let early = json!({"kind":"set","sequence":4,"id":"late","fields":{"Name":"Late","Parent":{"$ref":"p"}}});
+        let create = json!({"kind":"create","sequence":5,"node":{"id":"late","class_name":"Folder"}});
+        let actions = if same_batch { vec![early, create] } else {
+            super::world::apply_delta_with_lua(&lua, &ctx, &json!({
+                "version":1,"delta":true,"sequence":4,"actions":[early]
+            }), None)?;
+            step();
+            assert_eq!(lua.load("return child + descendant + woke").eval::<i32>()?, 0);
+            vec![create]
+        };
+        super::world::apply_delta_with_lua(&lua, &ctx, &json!({
+            "version":1,"delta":true,"sequence":5,"actions":actions
+        }), None)?;
+        step();
+        assert_eq!(lua.load("return child, descendant, woke").eval::<(i32,i32,i32)>()?, (1,1,1));
+    }
+    Ok(())
+}
+
+#[test]
 fn early_properties_are_visible_at_creation_and_never_overwrite_newer_values() {
     let ctx = fixture();
     let mut w = ctx.borrow_mut();

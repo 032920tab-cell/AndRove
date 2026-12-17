@@ -1340,7 +1340,7 @@ fn collection_service_projected_stubs_stay_unmaterialized_across_tag_queries() {
         worker_delta["actions"][0].clone(),
         json!({"kind":"set_tags","sequence":3,"id":"tagged_stub","tags":["quest","loot"]}),
     ];
-    let mut receipt = super::collection_events::prepare_shared(&world, &actions, Some(1), Some(&view2));
+    let mut receipt = super::collection_events::prepare_shared(&world, &actions, Some(1), Some(&view2), &HashMap::new());
     receipt.publish(&lua, &world, 0).unwrap();
     collection_pump(&lua, &sched);
     lua.load("assert(#added == 0)").exec().unwrap();

@@ -332,6 +332,7 @@ pub(super) fn prepare(
     actions: &[Json],
     previous: Option<u64>,
     shared: Option<&crate::engine_world_view::SharedProjectedWorldView>,
+    early: &HashMap<usize, String>,
 ) -> Receipt {
     let state = state(lua, ctx);
     let mut receipt = Receipt {
@@ -412,7 +413,8 @@ pub(super) fn prepare(
         match action["kind"].as_str() {
             Some("create") => {
                 let class = action["node"]["class_name"].as_str().unwrap_or_default();
-                let parent = action["node"]["parent"].as_str().map(str::to_owned);
+                let parent = world::ref_id(&action["node"]["parent"])
+                    .or_else(|| early.get(&index).cloned());
                 parents.insert(id.to_owned(), parent.clone());
                 if available.contains_key(id) {
                     let is_model = world::class_chain(class).iter().any(|base| base == "Model");
