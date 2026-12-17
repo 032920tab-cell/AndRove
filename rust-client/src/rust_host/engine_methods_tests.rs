@@ -20,6 +20,89 @@ fn tick(lua: &mlua::Lua, s: &scheduler::SchedulerRef) {
 }
 
 #[test]
+fn skateboard_ground_drive_brakes_and_leaves_the_floor() -> Result<()> {
+    let (lua, _w) = setup()?;
+    let sched = scheduler_for(&lua)?;
+    lua.load(r#"
+        local floor=Instance.new("Part",workspace)
+        floor.Anchored=true
+        floor.Size=Vector3.new(100,2,100)
+        floor.Position=Vector3.new(0,48,0)
+        local board=Instance.new("SkateboardPlatform",workspace)
+        board.Size=Vector3.new(2,2,4)
+        board.Position=Vector3.new(0,50,0)
+        board.CustomPhysicalProperties=PhysicalProperties.new(1,.5,0,1,100)
+        local model=Instance.new("Model",workspace)
+        local h=Instance.new("Humanoid",model)
+        h.EvaluateStateMachine=false
+        local root=Instance.new("Part",model)
+        root.Name="HumanoidRootPart"
+        root.Position=board.Position
+        root.CanCollide=false
+        local motor=Instance.new("Motor6D",board)
+        motor.Part0,motor.Part1=board,root
+        local function step() workspace:StepPhysics(1/60) end
+        states={}
+        board.MoveStateChanged:Connect(function(new,old)
+            table.insert(states,old.Name..">"..new.Name)
+        end)
+        for i=1,10 do board.Throttle=1 step() end
+        assert(board.Throttle==0)
+        local speed=-board.AssemblyLinearVelocity.Z
+        assert(speed>1 and board.Position.Z<0,tostring(board.AssemblyLinearVelocity))
+        board.StickyWheels=false
+        board.Throttle=0
+        step()
+        local coast=-board.AssemblyLinearVelocity.Z
+        assert(coast>0 and coast<speed,coast)
+        board.StickyWheels=true
+        for i=1,10 do step() end
+        assert(math.abs(board.AssemblyLinearVelocity.Z)<.001,"brake")
+        floor:Destroy()
+        board.Throttle=1
+        board.Steer=1
+        step()
+        assert(board.AssemblyLinearVelocity.Y<0 and math.abs(board.AssemblyLinearVelocity.Z)<.001)
+        assert(board.Steer==0 and math.abs(board.AssemblyAngularVelocity.Y)<.001)
+    "#).exec()?;
+    tick(&lua, &sched);
+    lua.load(r#"
+        local actual=table.concat(states,",")
+        assert(actual=="Stopped>Pushing,Pushing>Coasting,Coasting>Stopping,Stopping>Stopped,Stopped>AirFree",actual)
+    "#).exec()
+}
+
+#[test]
+fn skateboard_steering_reverses_when_backing_up() -> Result<()> {
+    let (lua, _w) = setup()?;
+    lua.load(r#"
+        local floor=Instance.new("Part",workspace)
+        floor.Anchored=true
+        floor.Size=Vector3.new(100,2,100)
+        floor.Position=Vector3.new(0,48,0)
+        for _,direction in {1,-1} do
+            local board=Instance.new("SkateboardPlatform",workspace)
+            board.Size=Vector3.new(2,2,4)
+            board.Position=Vector3.new(direction*10,50,0)
+            local model=Instance.new("Model",workspace)
+            local h=Instance.new("Humanoid",model)
+            h.EvaluateStateMachine=false
+            local root=Instance.new("Part",model)
+            root.Name="HumanoidRootPart"
+            root.Position=board.Position
+            root.CanCollide=false
+            local motor=Instance.new("Motor6D",board)
+            motor.Part0,motor.Part1=board,root
+            board.Throttle,board.Steer=direction,1
+            workspace:StepPhysics(1/15)
+            assert(-direction*board.AssemblyLinearVelocity.Z>1)
+            assert(-direction*board.AssemblyAngularVelocity.Y>0)
+            assert(board.Throttle==0 and board.Steer==0)
+        end
+    "#).exec()
+}
+
+#[test]
 fn skateboard_axes_follow_local_input_and_release() -> Result<()> {
     let (lua, _w) = setup()?;
     let sched = scheduler_for(&lua)?;

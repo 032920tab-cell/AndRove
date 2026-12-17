@@ -1,0 +1,169 @@
+//! Local wheel model for a motor-mounted skateboard. Use the solved
+//! contact rather than a second raycast that could hit the rider.
+use super::*;
+use crate::rust_host::enums;
+
+pub(super) struct Drive {
+    pub body: usize,
+    board: String,
+    controller: String,
+    rotation: [f64; 9],
+    throttle: f64,
+    steer: f64,
+    scripted: [f64; 2],
+    sticky: bool,
+    state: i32,
+    transitions: Vec<(i32, i32)>,
+}
+
+const STATE: &str = "__BoardMoveState";
+
+pub(super) fn bind(
+    ctx: &world::WorldRef,
+    boards: Vec<String>,
+    bodies: &mut [SimulatedAssembly],
+    lookup: &MemberLookup<'_>,
+) -> Vec<Drive> {
+    let mut drives = Vec::new();
+    for board in boards {
+        let Some(&(body, member)) = lookup.get(board.as_str()) else {
+            continue;
+        };
+        let Some(controller) = read_ref(ctx, &board, "Controller") else {
+            continue;
+        };
+        let b = &mut bodies[body];
+        b.controller_driven = true;
+        b.walk = None;
+        b.humanoid_walk_vel = None;
+        let scripted =
+            ["Throttle", "Steer"].map(|key| read_number(ctx, &board, key).unwrap_or_default());
+        let axis = |key, script: f64| {
+            let value = if script != 0. {
+                script
+            } else {
+                read_number(ctx, &controller, key).unwrap_or_default()
+            };
+            value.clamp(-1., 1.)
+        };
+        let state = ctx
+            .borrow()
+            .nodes
+            .peek(&controller)
+            .and_then(|n| n.local_overrides.get(STATE)?.as_i64())
+            .unwrap_or(0) as i32;
+        drives.push(Drive {
+            body,
+            rotation: b.members.get(member).map_or(IDENTITY_ROT, |m| m.rel_rot),
+            throttle: axis("Throttle", scripted[0]),
+            steer: axis("Steer", scripted[1]),
+            scripted,
+            sticky: read_bool(ctx, &board, "StickyWheels") != Some(false),
+            state,
+            transitions: Vec::new(),
+            board,
+            controller,
+        });
+    }
+    drives
+}
+
+impl Drive {
+    fn transition(&mut self, next: i32) {
+        if self.state != next {
+            self.transitions.push((next, self.state));
+            self.state = next;
+        }
+    }
+
+    pub fn step(
+        &mut self,
+        ctx: &world::WorldRef,
+        bodies: &mut [SimulatedAssembly],
+        cols: Colliders<'_>,
+        h: f64,
+    ) {
+        let b = &bodies[self.body];
+        if !b.grounded {
+            self.transition(4);
+            return;
+        }
+        let base = if let Some((i, _)) = b.resting_on {
+            let floor = &bodies[i];
+            add3(
+                floor.lin_vel,
+                cross3(floor.ang_vel, sub3(b.pos, floor.center())),
+            )
+        } else if let Some(index) = b.floor_index {
+            support_velocity(ctx, &cols.get(index).id, b.pos)
+        } else {
+            [0.; 3]
+        };
+        let b = &mut bodies[self.body];
+        let rot = mul_mat(&b.rot, &self.rotation);
+        let forward = [-rot[2], 0., -rot[8]];
+        if len3(forward) < 1e-6 || rot[4] <= 0. {
+            return;
+        }
+        let forward = normalize3(forward);
+        let right = [-forward[2], 0., forward[0]];
+        let relative = sub3(b.lin_vel, base);
+        let speed = dot3(relative, forward);
+        let slip = dot3(relative, right);
+        // Bounded acceleration in studs/s². Never reverse a moving board
+        // in the same substep as braking it to a stop.
+        let braking = speed * self.throttle < 0. || (self.sticky && self.throttle == 0.);
+        let (target, rate) = if braking {
+            (0., 48.)
+        } else if self.throttle != 0. {
+            (32. * self.throttle, 24.)
+        } else {
+            (0., 1.5)
+        };
+        let delta = (target - speed).clamp(-rate * h, rate * h);
+        let grip = (-slip).clamp(-60. * h, 60. * h);
+        b.lin_vel = add3(b.lin_vel, add3(scale3(forward, delta), scale3(right, grip)));
+        let yaw = -self.steer * ((speed + delta) / 8.).clamp(-2.5, 2.5);
+        b.ang_vel[1] += (yaw - b.ang_vel[1]).clamp(-12. * h, 12. * h);
+        self.transition(
+            if (speed + delta).abs() < 1e-5 && (slip + grip).abs() < 1e-5 {
+                0
+            } else if braking {
+                3
+            } else if self.throttle != 0. {
+                2
+            } else {
+                1
+            },
+        );
+    }
+
+    pub fn publish(self, lua: &Lua, ctx: &world::WorldRef) -> mlua::Result<()> {
+        if !ctx.borrow().nodes.is_live(&self.controller) || !ctx.borrow().nodes.is_live(&self.board)
+        {
+            return Ok(());
+        }
+        // Script input lasts for one outer step, not one solver substep.
+        for (key, value) in ["Throttle", "Steer"].into_iter().zip(self.scripted) {
+            if value != 0. && read_number(ctx, &self.board, key) == Some(value) {
+                world::set_engine_property(ctx, &self.board, key, json!(0), None)?;
+                world::emit_property_changed(lua, ctx, &self.board, key)?;
+            }
+        }
+        if self.transitions.is_empty() {
+            return Ok(());
+        }
+        world::set_engine_property(ctx, &self.controller, STATE, json!(self.state), None)?;
+        if signals::has_receivers(lua, ctx, &self.board, "MoveStateChanged")? {
+            for (new, old) in self.transitions {
+                let item = |n| {
+                    enums::enum_item_by_value(lua, "MoveState", n)
+                        .map(|v| v.map_or(Value::Nil, Value::UserData))
+                };
+                let args = MultiValue::from_vec(vec![item(new)?, item(old)?]);
+                signals::fire(lua, ctx, &self.board, "MoveStateChanged", args)?;
+            }
+        }
+        Ok(())
+    }
+}

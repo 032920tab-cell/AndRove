@@ -30,6 +30,8 @@ pub(crate) use animation::Spring as AnimationSpring;
 mod position;
 #[path = "physics_rocket.rs"]
 mod rocket;
+#[path = "physics_board.rs"]
+mod board;
 #[path = "physics_loads.rs"]
 mod loads;
 #[path = "physics_align.rs"]
@@ -3471,7 +3473,7 @@ fn run_simulation(
     filter_parts: Option<&HashSet<String>>,
 ) -> mlua::Result<()> {
     let gravity = read_gravity(ctx, world_root_id);
-    super::super::seats::boards(lua, ctx, world_root_id, filter_parts)?;
+    let boards = super::super::seats::boards(lua, ctx, world_root_id, filter_parts)?;
     let start_time = if ctx.borrow().nodes.class_name(world_root_id) == Some("Workspace") {
         let mut state = state_rc.borrow_mut();
         let start = state.workspace_time;
@@ -3571,6 +3573,7 @@ fn run_simulation(
     let mut joints = Vec::new();
     let mut no_collide = CollisionFilter::read(ctx, world_root_id);
     let mut mech_woken_parts = HashSet::<String>::new();
+    mech_woken_parts.extend(boards.iter().cloned());
     let mut has_positions = false;
     let mut has_rockets = false;
     let mut readings = Vec::new();
@@ -4360,7 +4363,7 @@ fn run_simulation(
     let mut moving_pins = Vec::new();
     let may_substep = dt > MAX_SUBSTEP_DT || !deadlines.is_empty();
     let mut member_lookup = MemberLookup::default();
-    if has_rockets || !joints.is_empty() || drive_references > 3 || !goal_parts.is_empty() || !controllers.is_empty() {
+    if has_rockets || !boards.is_empty() || !joints.is_empty() || drive_references > 3 || !goal_parts.is_empty() || !controllers.is_empty() {
         member_lookup.reserve(assemblies.len());
         for (asm_idx, asm) in assemblies.iter().enumerate() {
             for (index, member) in asm.parts().enumerate() {
@@ -4448,6 +4451,7 @@ fn run_simulation(
         }
     }
     let mut bound_controllers = Vec::with_capacity(controllers.len());
+    let mut board_drives = board::bind(ctx, boards, &mut assemblies, &member_lookup);
     for drive in controllers {
         if let Some(&(index, member)) = member_lookup.get(drive.root.as_str()) {
             let body = &mut assemblies[index];
@@ -4624,6 +4628,9 @@ fn run_simulation(
             water.step(ctx, &mut assemblies, gravity, h);
         }
         for drive in &rockets {drive.apply(&mut assemblies,h);}
+        for drive in &board_drives {
+            assemblies[drive.body].horizontal_drive = true;
+        }
         if let Some(scene) = sensor_scene.as_mut().filter(|_| substep != 0) {
             let lookup = controller_lookup.as_ref().unwrap();
             controller::Drive::sample_poses(scene, &assemblies);
@@ -4833,6 +4840,9 @@ fn run_simulation(
         }
         for drive in &mut rockets {
             drive.observe(&assemblies, h, &mut rocket_paths);
+        }
+        for drive in &mut board_drives {
+            drive.step(ctx, &mut assemblies, colliders, h);
         }
         let swept = if track_visits { &mut visits.current } else { &mut substep_contacts };
         swept_trigger_contacts(
@@ -5135,6 +5145,9 @@ fn run_simulation(
         }
     }
     for drive in &rockets {drive.publish(lua,ctx,&assemblies)?;}
+    for drive in board_drives {
+        drive.publish(lua, ctx)?;
+    }
     if let Some(frame) = blocks.summaries.take() {
         frame.flush(lua)?;
     }

@@ -101,9 +101,10 @@ fn set(lua: &Lua, ctx: &WorldRef, id: &str, key: &str, value: Json) -> mlua::Res
 // not put the humanoid into the seated state.
 pub(super) fn boards(
     lua: &Lua, ctx: &WorldRef, root: &str, filter: Option<&std::collections::HashSet<String>>,
-) -> mlua::Result<()> {
+) -> mlua::Result<Vec<String>> {
+    let mut equipped = Vec::new();
     if ctx.borrow().nodes.static_class_count(&["SkateboardPlatform"]) == 0 {
-        return Ok(());
+        return Ok(equipped);
     }
     let boards = ctx.borrow().nodes.class_ids("SkateboardPlatform");
     for board in boards {
@@ -161,6 +162,7 @@ pub(super) fn boards(
             }
         }
         if let (Some(h), Some(c)) = (rider, controller) {
+            equipped.push(board);
             if !local_humanoid(ctx, &h) { continue; }
             for (key, axis) in ["Throttle", "Steer"].into_iter().zip(super::input::skateboard_axes(lua)) {
                 if world::get_property(ctx, &c, key)?.as_f64() != Some(axis as f64) {
@@ -171,7 +173,7 @@ pub(super) fn boards(
             }
         }
     }
-    Ok(())
+    Ok(equipped)
 }
 
 struct SeatWatch {
