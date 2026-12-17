@@ -657,6 +657,31 @@ fn closed_terrain_water_mesh_reads_distant_pools_and_partial_shores() {
 }
 
 #[test]
+fn closed_terrain_water_mesh_edits_do_not_expand_dry_gaps() {
+    let (lua, ctx, _) = tests::setup_world(vec![json!({
+        "id":"pond","class_name":"Terrain","name":"Terrain","parent":"ws","server_owned":true,
+        "properties":{"CanCollide":true,"CollisionGeometry":pool_geometry([-8, 100000])}
+    })]);
+    lua.load(format!("{SETUP}\n{}",r#"
+        local r=Region3.new(v(99996,8,-4),v(100004,24,4))
+        local _,far=part(100000,16,1)
+        local _,close=part(-8,16,1)
+        assert(t:CountCells()==32 and far.FullySubmerged and close.FullySubmerged)
+        t:FillRegion(r,4,Enum.Material.Air)
+        assert(t:CountCells()==16,"distant pool was not drained")
+        assert(not far.TouchingSurface and close.FullySubmerged)
+        assert(not workspace:Raycast(v(100002,30,0),v(0,-10,0)))
+        t:FillRegion(r,4,Enum.Material.Water)
+        assert(t:CountCells()==32 and far.FullySubmerged)
+        t:ReplaceMaterial(r,4,Enum.Material.Water,Enum.Material.Rock)
+        assert(not far.TouchingSurface and close.FullySubmerged)
+        local hit=workspace:Raycast(v(100002,30,0),v(0,-10,0))
+        assert(hit and hit.Material==Enum.Material.Rock)
+    "#)).exec().unwrap();
+    assert!(geometry::terrain_voxels::storage_bytes(&ctx) < 65536);
+}
+
+#[test]
 fn closed_terrain_water_mesh_displaces_only_inside_the_shell() {
     let mut data = pool_geometry([-8, 8]);
     let (lua, ctx, _) = tests::setup_world(vec![json!({

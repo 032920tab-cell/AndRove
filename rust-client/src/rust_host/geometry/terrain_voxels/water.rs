@@ -176,20 +176,59 @@ fn tanks(ctx: &WorldRef, id: &str) -> Option<std::rc::Rc<[Tank]>> {
 
 // Represent exactly grid-aligned pools as native snapshots for voxel edits.
 // Never round a shoreline or allocate a dense grid across an unbounded gap.
-fn editable_pool(ctx: &WorldRef, id: &str) -> Option<Json> {
-    let boxes = tanks(ctx, id)?;
-    let (mut low, mut high) = *boxes.first()?;
+fn editable_pool(ctx: &WorldRef, id: &str) -> mlua::Result<Option<Json>> {
+    let Some(boxes) = tanks(ctx, id) else { return Ok(None) };
+    let Some(&(mut low, mut high)) = boxes.first() else { return Ok(None) };
+    let mut filled = 0usize;
     for &(a,b) in boxes.iter() {
+        let mut volume = 1usize;
         for i in 0..3 {
-            if a[i] % CELL_SIZE != 0. || b[i] % CELL_SIZE != 0. { return None; }
+            if a[i] % CELL_SIZE != 0. || b[i] % CELL_SIZE != 0. { return Ok(None); }
+            volume = volume.saturating_mul(((b[i]-a[i])/CELL_SIZE) as usize);
             low[i] = low[i].min(a[i]);
             high[i] = high[i].max(b[i]);
         }
+        filled = filled.saturating_add(volume);
     }
     let indices = |p: [f64;3]| [0,1,2].map(|i| ((p[i]-low[i])/CELL_SIZE) as usize);
     let dims = indices(high);
-    let count = dims.iter().try_fold(1usize, |n, &size| n.checked_mul(size))?;
-    if count == 0 || count > MAX_TERRAIN_CELLS { return None; }
+    let count = dims.into_iter().fold(1usize,usize::saturating_mul);
+    if count == 0 || filled > MAX_TERRAIN_CELLS { return Ok(None); }
+    if count > MAX_TERRAIN_CELLS || count > filled.saturating_mul(4) {
+        // Distant pools need storage only for wet cells. Validate the full
+        // conversion before replacing the mesh; keep prior sparse overrides.
+        if (0..3).any(|i| low[i] < -1e9*CELL_SIZE || high[i] > 1e9*CELL_SIZE) {
+            return Ok(None);
+        }
+        let fits = with_grid(ctx, id, |grid| {
+            let Some(grid) = grid else { return true; };
+            let free = MAX_TERRAIN_CELLS - grid.len();
+            if filled <= free { return true; }
+            let shared = grid.cells.keys().filter(|&&pos| {
+                boxes.iter().any(|&tank| overlap(tank, pos) > 0.)
+            }).take(filled - free).count();
+            filled <= free + shared
+        });
+        if !fits { return Err(err("Terrain sparse voxel cell limit (65536) exceeded")); }
+        mutate_grid(ctx,id,true,|grid| {
+            for &(a,b) in boxes.iter() {
+                let [xs,ys,zs] = [0,1,2].map(|i| (a[i]/CELL_SIZE) as i32..(b[i]/CELL_SIZE) as i32);
+                for x in xs {
+                    for y in ys.clone() {
+                        for z in zs.clone() {
+                            let pos = [x,y,z];
+                            if !grid.cells.contains_key(&pos) {
+                                grid.set_voxel(pos,MATERIAL_WATER,255)?;
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(())
+        })?;
+        return Ok(Some(json!({"kind":"voxel_grid","origin":[0,0,0],"cell_size":[4,4,4],
+            "dimensions":[1,1,1],"occupancy":[false]})));
+    }
     let mut occupied = vec![Json::Bool(false); count];
     for &(a,b) in boxes.iter() {
         let start = indices(a);
@@ -204,7 +243,7 @@ fn editable_pool(ctx: &WorldRef, id: &str) -> Option<Json> {
     let mut data = json!({"kind":"voxel_grid","origin":low,"cell_size":([CELL_SIZE; 3]),
         "dimensions":dims,"material":MATERIAL_WATER});
     data["occupancy"] = Json::Array(occupied);
-    Some(data)
+    Ok(Some(data))
 }
 
 fn overlap((a,b): Tank, cell: [i32;3]) -> f64 {
@@ -275,7 +314,7 @@ pub(super) fn visit_pools(
 }
 
 pub(super) fn prepare_edit(ctx: &WorldRef, id: &str) -> mlua::Result<()> {
-    if let Some(data) = editable_pool(ctx, id) {
+    if let Some(data) = editable_pool(ctx, id)? {
         world::set_engine_property(ctx, id, "CollisionGeometry", data, None)?;
         ctx.borrow_mut().nodes.note_terrain_edit(id);
     }
