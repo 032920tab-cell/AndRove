@@ -7270,6 +7270,41 @@ fn rocket_arrival_is_swept_and_rearmed_by_fire() {
 }
 
 #[test]
+fn received_socket_clamps_signed_cone_angles_instead_of_using_defaults() {
+    for (angle, wake) in [("-inf", true), ("inf", false)] {
+        let socket = physics_socket::Socket::received("BallSocketConstraint", |key| match key {
+            "LimitsEnabled" => Some(json!(true)),
+            "UpperAngle" => Some(json!({"$number":angle})),
+            _ => None,
+        });
+        let tilted = axis_angle_matrix([0.,0.,1.], 0.25);
+        assert_eq!(socket.wants_wake(&IDENTITY_ROT, &tilted), wake);
+    }
+}
+
+#[test]
+fn received_angular_motor_honors_signed_acceleration_caps() {
+    for hinge in [true, false] {
+        let cap = if hinge { "MotorMaxAcceleration" } else { "MotorMaxAngularAcceleration" };
+        for (value, expected) in [
+            (json!({"$number":"-inf"}), false),
+            (json!(-1.), false),
+            (json!(0.), false),
+            (json!(10.), true),
+            (json!({"$number":"inf"}), true),
+        ] {
+            let drive = cylinder::Spin::received(hinge, 1, |key| match key {
+                "AngularVelocity" => Some(json!(2.)),
+                "MotorMaxTorque" => Some(json!(100.)),
+                k if k == cap => Some(value.clone()),
+                _ => None,
+            });
+            assert_eq!(drive.wake(&IDENTITY_ROT, &IDENTITY_ROT), expected, "{cap}={value}");
+        }
+    }
+}
+
+#[test]
 fn sparse_slider_servo_matches_constructor_and_respects_explicit_gain() {
     for class in ["PrismaticConstraint", "CylindricalConstraint"] {
         let (lua, ctx, _) = tests::setup_world(vec![json!({

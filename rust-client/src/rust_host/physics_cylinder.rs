@@ -174,10 +174,7 @@ impl Spin {
             let angle = field("InclinationAngle").and_then(|v|v.as_f64()).unwrap_or(0.);
             axis_angle_matrix([0.,0.,1.],angle.to_radians())
         };
-        Self::from_fields(hinge,mode,limits,incline,|key| {
-            let v = field(key)?;
-            if v["$number"]=="inf" { Some(f64::INFINITY) } else { v.as_f64() }
-        })
+        Self::from_fields(hinge, mode, limits, incline, |key| parse_number_json(&field(key)?))
     }
 
     fn from_fields(hinge:bool,mode:i64,limits:bool,incline:Frame,number:impl Fn(&str)->Option<f64>) -> Self {

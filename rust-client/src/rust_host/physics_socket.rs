@@ -413,10 +413,8 @@ impl Socket {
     }
 
     pub(crate) fn received(class:&str, field:impl Fn(&str)->Option<serde_json::Value>) -> Self {
-        Self::settings(class, |key| field(key).and_then(|v|v.as_bool())==Some(true), |key| {
-            let value = field(key)?;
-            if value["$number"]=="inf" { Some(f64::INFINITY) } else { value.as_f64() }
-        })
+        Self::settings(class, |key| field(key).and_then(|v|v.as_bool())==Some(true),
+            |key| parse_number_json(&field(key)?))
     }
 
     fn settings(class:&str, enabled:impl Fn(&str)->bool, number:impl Fn(&str)->Option<f64>) -> Self {
