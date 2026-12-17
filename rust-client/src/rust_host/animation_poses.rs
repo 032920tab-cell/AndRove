@@ -340,7 +340,7 @@ fn rig(
             .or_default()
             .push(target);
     }
-    let branches = targets::branches(ctx, &bindings, endpoints);
+    let branches = targets::branches(ctx, &bindings, &face_controls, endpoints);
     Ok(Some(Rig {
         branches,
         ik_links: Default::default(),
@@ -748,9 +748,8 @@ fn plan(ctx: &WorldRef, store: &Store) -> mlua::Result<Plan> {
                         });
                 }
             }
-            // Clip compilation requires every numeric path to end in
-            // Head/FaceControls/property. Prefix and property are not used to
-            // bind the face, including when this track has an explicit target.
+            // Numeric paths share Head/FaceControls/property. Resolve once
+            // for a single head or override; only duplicates need the prefix.
             let Some(first) = poses.numbers.first() else { continue };
             let faces = targets::faces(ctx, rig, track, &first.path).unwrap_or_default();
             let mut single = if let [id] = faces {
@@ -784,7 +783,7 @@ fn plan(ctx: &WorldRef, store: &Store) -> mlua::Result<Plan> {
                 if let Some(group) = &mut single {
                     add(group)?;
                 } else {
-                    for id in faces {
+                    for id in targets::matching(rig, faces, &channel.path[..channel.path.len()-3]) {
                         add(face_groups.entry(id.clone()).or_default())?;
                     }
                 }

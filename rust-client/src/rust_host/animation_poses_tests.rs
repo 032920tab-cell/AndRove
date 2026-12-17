@@ -630,6 +630,63 @@ fn face_diff_orders_releases_after_writes_and_skips_only_untouched_values() {
 }
 
 #[test]
+fn facial_channels_resolve_each_authored_head_branch() {
+    let (lua,ctx) = setup();
+    let mut data = clip(2.);
+    for frame in data["keyframes"].as_array_mut().unwrap() {
+        frame["number_poses"] = json!([
+            {"path":["Left","Head","FaceControls","JawDrop"],"value":0.75,"weight":1.},
+            {"path":["Right","Head","FaceControls","JawDrop"],"value":0.25,"weight":1.},
+            {"path":["Left","Head","FaceControls","JawLeft"],"value":0.5,"weight":1.}
+        ]);
+    }
+    complete(&lua,"test",data);
+    lua.load(r#"
+        local function branch(name)
+            local side=Instance.new("Part",rig)
+            side.Name=name
+            local head=Instance.new("MeshPart",rig)
+            head.Name="Head"
+            local neck=Instance.new("Motor6D",rig)
+            neck.Part0,neck.Part1=side,head
+            return side,Instance.new("FaceControls",head)
+        end
+        left,a=branch("Left")
+        right,b=branch("Right")
+        track:Play(0,1,0)
+    "#).exec().unwrap();
+    step(&lua,&ctx,0.);
+    lua.load(r#"
+        assert(a.JawDrop==.75 and b.JawDrop==.25,tostring(a.JawDrop)..":"..b.JawDrop)
+        assert(a.JawLeft==.5 and b.JawLeft==0)
+        assert(track:GetTargetInstance("FaceControls")==nil)
+        left.Name,right.Name="Right","Left"
+    "#).exec().unwrap();
+    step(&lua,&ctx,0.);
+    lua.load(r#"
+        assert(a.JawDrop==.25 and b.JawDrop==.75)
+        assert(a.JawLeft==0 and b.JawLeft==.5)
+        track:SetTargetInstance("FaceControls",a)
+    "#).exec().unwrap();
+    step(&lua,&ctx,0.);
+    lua.load("assert(a.JawDrop==.5 and b.JawDrop==0 and b.JawLeft==0)").exec().unwrap();
+    let mut single = clip(2.);
+    for frame in single["keyframes"].as_array_mut().unwrap() {
+        frame["number_poses"] = json!([
+            {"path":["Left","Head","FaceControls","JawDrop"],"value":0.625,"weight":1.}
+        ]);
+    }
+    lua.load("track:Stop(0); single=load('oneHead')").exec().unwrap();
+    complete(&lua,"oneHead",single);
+    lua.load(r#"
+        assert(single:GetTargetInstance("FaceControls")==b)
+        single:Play(0,1,0)
+    "#).exec().unwrap();
+    step(&lua,&ctx,0.);
+    lua.load("assert(a.JawDrop==0 and b.JawDrop==.625)").exec().unwrap();
+}
+
+#[test]
 fn multiple_face_channels_notify_once_and_preserve_priority_with_repeated_paths() {
     let (lua, ctx) = setup();
     let mut value = clip(2.);
