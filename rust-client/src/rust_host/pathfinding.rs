@@ -1589,7 +1589,7 @@ impl NavWorld {
         let mut solid_buckets = vec![Vec::new(); nx * nz];
         let mut zone_buckets = vec![Vec::new(); nx * nz];
 
-        let pad = params.radius + 0.5;
+        let pad = params.radius + if params.can_climb { 0.75 } else { 0.5 };
         for (idx, obs) in solids.iter().enumerate() {
             let Ok(idx16) = u16::try_from(idx) else { break };
             let bx0 = (((obs.bounds.low[0] - pad - origin_x) / BUCKET_SIZE).floor().max(0.0) as usize)
@@ -2033,19 +2033,47 @@ impl NavWorld {
         false
     }
 
-    fn touches_truss(&self, x: f64, z: f64, radius: f64, y_lo: f64, y_hi: f64) -> Option<Bounds> {
-        let bidx = self.bucket_index(x, z)?;
+    fn truss_reaches(&self, x: f64, z: f64, radius: f64, bottom: f64, top: f64) -> bool {
+        let Some(bidx) = self.bucket_index(x, z) else { return false };
+        let mut spans = Vec::new();
         for &obs_idx in &self.solid_buckets[bidx] {
             let obs = &self.solids[obs_idx as usize];
-            if obs.is_truss
-                && obs.bounds.high[1] >= y_lo
-                && obs.bounds.low[1] <= y_hi
-                && obs.geom.intersects_cylinder(x, z, radius + 0.75, y_lo, y_hi)
-            {
-                return Some(obs.bounds);
+            let lo = obs.bounds.low[1];
+            let hi = obs.bounds.high[1];
+            if !obs.is_truss || !obs.cost_mult.is_finite() || hi < bottom || lo > top {
+                continue;
             }
+            // A tilted truss may pass near the agent only at one end.
+            // Clip its vertical extent to the portion within reach.
+            let near = |a,b| obs.geom.intersects_cylinder(x,z,radius+0.75,a,b);
+            if !near(lo,hi) { continue; }
+            let (lo,hi) = if matches!(obs.geom, ShapeGeometry::AxisAlignedYBox { .. }) {
+                (lo,hi)
+            } else {
+                let edge = |lower| {
+                    let (mut a,mut b) = (lo,hi);
+                    for _ in 0..24 {
+                        let m = (a+b)*0.5;
+                        let move_left = if lower { near(lo,m) } else { !near(m,hi) };
+                        if move_left { b=m; } else { a=m; }
+                    }
+                    if lower { b } else { a }
+                };
+                (edge(true),edge(false))
+            };
+            if lo <= bottom+2. && hi >= top-1.5 { return true; }
+            spans.push((lo,hi));
         }
-        None
+        // Sort only segmented climbs. Mount and dismount tolerances must
+        // not be reused at each joint to bridge missing ladder sections.
+        spans.sort_unstable_by(|a,b| a.0.total_cmp(&b.0));
+        let mut reach = bottom + 2.;
+        for (lo,hi) in spans {
+            if lo > reach + 0.05 { break; }
+            reach = reach.max(hi);
+            if hi >= top-1.5 { return true; }
+        }
+        false
     }
 
     /// Gather distinct walkable floors, sorted ascending by Y.
@@ -2583,10 +2611,18 @@ fn check_climb_step(
     if dy <= STEP_CLIMB || dy > 36.0 || dist_xz > params.radius * 2.0 + 3.0 {
         return false;
     }
-    let Some(truss_bounds) = nav.touches_truss(p1[0], p1[2], params.radius, p1[1], p1[1] + params.height) else {
+    if !nav.truss_reaches(p1[0], p1[2], params.radius, p1[1], p2[1]) { return false; }
+    // Sweep up the approach column, then across the lip to the landing.
+    let head = p2[1] + params.height - 0.02;
+    if !nav.cylinder_air_clear(p1[0], p1[2], params.radius, p1[1]+0.08, head) {
         return false;
-    };
-    truss_bounds.low[1] <= p1[1] + 2.0 && truss_bounds.high[1] >= p2[1] - 1.5
+    }
+    let steps = (dist_xz / params.radius.clamp(0.25,1.)).ceil() as usize;
+    (1..steps).all(|i| {
+        let t = i as f64 / steps as f64;
+        nav.cylinder_air_clear(p1[0]+(p2[0]-p1[0])*t, p1[2]+(p2[2]-p1[2])*t,
+            params.radius, p2[1]+0.08, head)
+    })
 }
 
 #[inline]

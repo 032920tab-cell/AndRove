@@ -394,6 +394,48 @@ fn jumps_over_low_wall_and_gap_when_allowed_vs_nopath_when_disabled() -> mlua::R
 }
 
 #[test]
+fn stacked_trusses_require_continuous_support_and_clear_headroom() -> mlua::Result<()> {
+    let (lua, _world, _sched) = setup();
+    lua.load(r#"
+        local v = Vector3.new
+        local function part(class,size,pos)
+            local p = Instance.new(class,workspace)
+            p.Anchored,p.Size,p.Position = true,size,pos
+            return p
+        end
+        part("Part",v(16,2,24),v(0,-1,-8))
+        part("Part",v(16,16,16),v(0,8,12))
+        local lower = part("TrussPart",v(2,8,2),v(0,4,3))
+        local upper = part("TrussPart",v(2,8,2),v(0,12,3))
+        local function route(expected)
+            local p = game:GetService("PathfindingService"):CreatePath({
+                AgentCanClimb=true,AgentCanJump=false
+            })
+            p:ComputeAsync(v(0,2,-8),v(0,18,12))
+            assert(p.Status == (if expected then Enum.PathStatus.Success else Enum.PathStatus.NoPath),
+                tostring(p.Status).." expected success="..tostring(expected))
+            return p
+        end
+        local p = route(true)
+        assert(p:CheckOcclusionAsync(1)==-1)
+        upper.Position = v(20,12,3)
+        assert(p:CheckOcclusionAsync(1)>1)
+        route(false)
+        upper.Position = v(0,13,3)
+        assert(p:CheckOcclusionAsync(1)>1,"bridged missing ladder section")
+        route(false)
+        upper.Position = v(0,12,3)
+        assert(p:CheckOcclusionAsync(1)==-1)
+        local beam = part("Part",v(24,1,12),v(0,10,-4))
+        assert(p:CheckOcclusionAsync(1)>1,"climbed through beam")
+        route(false)
+        beam:Destroy()
+        assert(p:CheckOcclusionAsync(1)==-1)
+        route(true)
+    "#).exec()
+}
+
+#[test]
 fn climbs_stairs_and_wedges_and_drops_down_safe_ledges() -> mlua::Result<()> {
     let (lua, _world, _sched) = setup();
     lua.load(
