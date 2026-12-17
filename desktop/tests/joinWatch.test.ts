@@ -2,6 +2,38 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { joinWatch } from "../src/lib/joinWatch.ts";
 
+test("a reconnect recovers a missed final push and invalidates the old socket read", async () => {
+  let now = 0, reads = 0;
+  const stale = Promise.withResolvers<string[]>();
+  const received: string[][] = [];
+  const watch = joinWatch(async () => ++reads === 1 ? stale.promise : ["ready"],
+    rows => received.push(rows), () => false, () => now);
+  watch.reconnected();
+  const first = watch.check();
+  watch.reconnected();
+  stale.resolve(["replicating"]);
+  await first;
+  assert.equal(watch.revision(), 0, "a reconnect alone is not a newer snapshot");
+  await watch.check();
+  assert.equal(watch.revision(), 1, "a recovered list supersedes a pending startup snapshot");
+  now += 8000;
+  await watch.check();
+  assert.equal(reads, 2);
+  assert.deepEqual(received, [["ready"]]);
+});
+
+test("a hidden reconnect waits for visibility and a newer push cancels recovery", async () => {
+  let visible = false, now = 0;
+  const watch = joinWatch(async () => assert.fail("unexpected read"),
+    () => assert.fail("unexpected snapshot"), () => false, () => now, () => visible);
+  watch.reconnected();
+  await watch.check();
+  watch.pushed();
+  visible = true;
+  now += 8000;
+  await watch.check();
+});
+
 test("returning after a background launch recovers a missed first update", async () => {
   let now = 0, visible = false, reads = 0;
   const received: string[][] = [];

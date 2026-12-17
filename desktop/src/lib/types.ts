@@ -52,6 +52,12 @@ export interface Instance {
   game_name: string | null;
   phase: string;
   load_stage?: "globals" | "world" | "local_player" | "runtime" | null;
+  load_progress?: {
+    schema_received: boolean;
+    world_nodes: number;
+    world_packets_committed: number;
+    world_packets_rejected: number;
+  };
   status: string;
   luau_ready: boolean;
   rss: number;

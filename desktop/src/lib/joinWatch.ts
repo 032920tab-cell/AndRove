@@ -9,7 +9,7 @@ export function joinWatch<T>(
 ) {
   let last = now();
   let revision = 0;
-  let launches = 0;
+  let epoch = 0;
   let reading = false;
   let launchUntil = 0;
   // Background tabs may not run a single timer before the deadline.
@@ -22,12 +22,20 @@ export function joinWatch<T>(
       launchUntil = now() + 30_000;
       recoveryReads = 2;
       last = now();
-      launches++;
+      epoch++;
     },
     pushed() {
       recoveryReads = 0;
       last = now();
       revision++;
+    },
+    reconnected() {
+      // The last push (including a finished join) may have been lost.
+      // Invalidate reads started on the old socket and recover even if
+      // the local list is empty or all its entries appear ready.
+      epoch++;
+      recoveryReads = 2;
+      last = now() - 4000;
     },
     revision: () => revision,
     async check() {
@@ -35,21 +43,25 @@ export function joinWatch<T>(
       const recovering = recoveryReads > 0 || now() < launchUntil;
       if (!recovering && !waiting()) return;
       const before = revision;
-      const launch = launches;
+      const started = epoch;
       reading = true;
       try {
         const rows = await read();
-        if (revision !== before || launch !== launches || !visible()) return;
+        if (revision !== before || started !== epoch || !visible()) return;
         if (rows && (recovering || waiting())) {
+          revision++;
+          last = now();
           recoveryReads = 0;
           apply(rows);
         }
       } catch {
         // A failed snapshot says nothing about the worker. Keep the last list.
       } finally {
-        if (launch === launches && visible() && recoveryReads > 0) recoveryReads--;
-        last = now();
         reading = false;
+        if (started === epoch && revision === before) {
+          if (visible() && recoveryReads > 0) recoveryReads--;
+          last = now();
+        }
       }
     },
   };

@@ -244,7 +244,11 @@ export const useStore = create<State>((set, get) => ({
     // The server dropped events this browser was too slow to take (rove-web),
     // or the event socket reconnected: fetch what was missed.
     await on<{ events: number }>("rove://logs-gap", () => void catchUp(true));
-    await on<null>("rove://reconnected", () => void catchUp(false));
+    await on<null>("rove://reconnected", () => {
+      void catchUp(false);
+      watch.reconnected();
+      void watch.check();
+    });
     await on<Batch>("rove://batch", (batch) => {
       set({ batch });
       if (batch.done) {

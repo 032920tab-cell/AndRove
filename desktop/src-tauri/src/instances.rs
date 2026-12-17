@@ -74,6 +74,14 @@ pub struct LaunchSpec {
 pub use crate::logbook::LogLine;
 use crate::logbook::{self, ClientFeed, History, SearchPage, SearchQuery, SessionBudget};
 
+#[derive(Clone, Copy, Serialize, Deserialize)]
+pub struct LoadProgress {
+    schema_received: bool,
+    world_packets_committed: u64,
+    world_packets_rejected: u64,
+    world_nodes: u64,
+}
+
 #[derive(Serialize)]
 pub struct InstanceView {
     pub id: u32,
@@ -89,6 +97,8 @@ pub struct InstanceView {
     pub game_name: Option<String>,
     pub phase: String,
     pub load_stage: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub load_progress: Option<LoadProgress>,
     pub status: String,
     pub luau_ready: bool,
     pub rss: u64,
@@ -118,6 +128,7 @@ struct Instance {
     job_id: Option<String>,
     phase: String,
     load_stage: Option<&'static str>,
+    load_progress: Option<LoadProgress>,
     luau_ready: bool,
     readiness: JoinReadiness,
     rss: u64,
@@ -197,6 +208,7 @@ impl Instance {
             game_name: self.spec.game_name.clone(),
             phase: self.phase.clone(),
             load_stage: self.load_stage,
+            load_progress: self.load_stage.and(self.load_progress),
             status: self.status().into(),
             luau_ready: self.luau_ready,
             rss: self.rss,
@@ -520,6 +532,7 @@ impl Manager {
                 job_id: None,
                 phase: String::new(),
                 load_stage: None,
+                load_progress: None,
                 luau_ready: false,
                 readiness: JoinReadiness::default(),
                 rss: 0,
@@ -674,6 +687,7 @@ impl Manager {
         inst.handoff = handoff;
         inst.phase.clear();
         inst.load_stage = None;
+        inst.load_progress = None;
         inst.luau_ready = false;
         inst.readiness = JoinReadiness::default();
         inst.ended_at = None;
@@ -808,6 +822,9 @@ impl Manager {
                     } else {
                         None
                     };
+                    inst.load_progress = inst.load_stage.and_then(|_| {
+                        LoadProgress::deserialize(&data["load_progress"]).ok()
+                    });
                     if let Some(rss) = data["rss_bytes"].as_u64() {
                         inst.rss = rss;
                     }
@@ -977,6 +994,7 @@ impl Manager {
                 let inst = &mut inner.instances[index];
                 inst.report_seen = true;
                 inst.load_stage = None;
+                inst.load_progress = None;
                 inst.ended_at.get_or_insert_with(util::now_ms);
                 inst.luau_ready = false;
                 inst.stdin = None;
@@ -1506,6 +1524,7 @@ impl Manager {
             let inst = &mut inner.instances[index];
             inst.child = None;
             inst.load_stage = None;
+            inst.load_progress = None;
             inst.stdin = None;
             inst.pid = None;
             inst.luau_ready = false;
@@ -1840,9 +1859,24 @@ echo '{"kind":"finished","report":{"ok":true,"stopped_by_user":true}}'
             ("connected", "unknown", false, None),
         ] {
             manager.on_frame(id, generation, json!({"kind":"telemetry","data":{
-                "phase":phase,"load_stage":stage,"luau_ready":ready
+                "phase":phase,"load_stage":stage,"luau_ready":ready,
+                "load_progress":{"schema_received":true,"world_nodes":47,
+                    "world_packets_committed":9,"world_packets_rejected":2,"unknown":123}
             }}));
             assert_eq!(manager.views()[0].load_stage, expected);
+            let view = json!(&manager.views()[0]);
+            if expected.is_some() {
+                assert_eq!(view["load_progress"], json!({"schema_received":true,"world_nodes":47,
+                    "world_packets_committed":9,"world_packets_rejected":2}));
+            } else {
+                assert!(view.get("load_progress").is_none());
+            }
+        }
+        for progress in [Value::Null, json!({"world_nodes":-1})] {
+            manager.on_frame(id, generation, json!({"kind":"telemetry","data":{
+                "phase":"connected","load_stage":"world","load_progress":progress
+            }}));
+            assert!(manager.views()[0].load_progress.is_none());
         }
         manager.kill_all();
         std::fs::remove_dir_all(dir).unwrap();
