@@ -63,6 +63,52 @@ impl Block {
 }
 
 #[test]
+fn remote_terrain_edits_do_not_queue_unaffected_routes() -> mlua::Result<()> {
+    use crate::rust_host::scheduler;
+    use std::time::{Duration,Instant};
+    let (lua, ctx, sched) = crate::rust_host::pathfinding_tests::setup();
+    let tick = || -> mlua::Result<usize> {
+        refresh(&lua,&ctx,0.12)?;
+        let report = scheduler::step(&lua,&sched,Instant::now(),Duration::from_millis(50));
+        assert!(report.errors.is_empty(),"{:?}",report.errors);
+        let pending = registry(&lua)?.borrow().monitor.pending.len();
+        Ok(pending)
+    };
+    lua.load(r#"
+        t=workspace.Terrain
+        t:FillBlock(CFrame.new(0,-2,0),Vector3.new(64,4,16),Enum.Material.Grass)
+        routes={}
+        hits,clears=0,0
+        for i=1,6 do
+            local p=game:GetService("PathfindingService"):CreatePath({AgentCanJump=false})
+            p:ComputeAsync(Vector3.new(-24,1,0),Vector3.new(24,1,0))
+            assert(p.Status==Enum.PathStatus.Success)
+            p.Blocked:Connect(function() hits+=1 end)
+            p.Unblocked:Connect(function() clears+=1 end)
+            routes[i]=p
+        end
+    "#).exec()?;
+    assert_eq!(tick()?,4);
+    assert_eq!(tick()?,2);
+    assert_eq!(tick()?,0);
+    lua.load("t:FillBlock(CFrame.new(512,2,0),Vector3.one*8,Enum.Material.Rock)").exec()?;
+    assert_eq!(tick()?,0,"distant terrain queued NPCs");
+    lua.load("t:FillBlock(CFrame.new(0,-2,0),Vector3.new(16,4,16),Enum.Material.Air)").exec()?;
+    assert_eq!(tick()?,4);
+    tick()?;
+    tick()?;
+    lua.load(r#"
+        assert(hits==6,tostring(hits))
+        t:FillBlock(CFrame.new(0,-2,0),Vector3.new(16,4,16),Enum.Material.Grass)
+        t:FillBlock(CFrame.new(-512,2,0),Vector3.one*8,Enum.Material.Rock)
+    "#).exec()?;
+    assert_eq!(tick()?,4);
+    tick()?;
+    tick()?;
+    lua.load("assert(clears==6 and hits==6)").exec()
+}
+
+#[test]
 fn path_monitor_skips_recoloring_but_not_motion_or_collision_changes() {
     let (lua, ctx, _sched) = crate::rust_host::pathfinding_tests::setup();
     lua.load("wall=Instance.new('Part',workspace); wall.Anchored=true").exec().unwrap();
@@ -122,14 +168,30 @@ pub(super) struct Monitor {
 impl Monitor {
     // Consult the shared, non-consuming world change log. A hierarchy edit
     // can move a whole model; a dropped history must also force a new scan.
-    fn sample(&mut self, world: &World) {
+    fn sample(&mut self, world: &World) -> Option<Bounds> {
+        // A single conservative union keeps storage constant even for
+        // thousands of brushes between samples. None means no spatial proof.
+        let mut edits: Option<Bounds> = None;
         let nodes = &world.nodes;
         let header = nodes.header_epoch();
         let mut dirty = header != self.header;
         if !dirty {
             let known = self.cursor.is_some_and(|cursor| {
-                nodes.physics_changes_with_pose_since(cursor, |id, _| {
+                nodes.physics_changes_since(cursor, |id, region| {
                     if dirty {
+                        return;
+                    }
+                    if let Some([lo,hi]) = region {
+                        let scale = super::super::geometry::terrain_voxels::CELL_SIZE;
+                        let bounds = Bounds {
+                            low: lo.map(|v| f64::from(v)*scale),
+                            high: hi.map(|v| (f64::from(v)+1.)*scale),
+                        };
+                        let union = edits.get_or_insert(bounds);
+                        for k in 0..3 {
+                            union.low[k] = union.low[k].min(bounds.low[k]);
+                            union.high[k] = union.high[k].max(bounds.high[k]);
+                        }
                         return;
                     }
                     dirty = match nodes.class_name(id) {
@@ -146,11 +208,12 @@ impl Monitor {
             });
             dirty |= !known;
         }
-        if dirty {
+        if dirty || edits.is_some() {
             self.revision = self.revision.wrapping_add(1).max(1);
         }
         self.header = header;
         self.cursor = Some(nodes.sync_cursor());
+        if dirty { None } else { edits }
     }
 }
 
@@ -184,14 +247,27 @@ pub(in crate::rust_host) fn refresh(lua: &Lua, ctx: &WorldRef, elapsed: f64) -> 
                 return Ok(());
             }
             let world = ctx.borrow();
-            monitor.sample(&world);
-            for (key, record) in paths.iter() {
+            let previous = monitor.revision;
+            let edits = monitor.sample(&world);
+            for (key, record) in paths.iter_mut() {
                 if key.0 == owner
                     && record.status == PathStatusKind::Success
                     && record.checked != monitor.revision
                     && world.nodes.is_live(&key.1)
                     && ids.values().any(|set| set.contains(&key.1))
                 {
+                    // Only a fully checked route can inherit the previous
+                    // revision. New and resubscribed routes may have missed
+                    // older changes outside the current edit region.
+                    if let Some(region) = edits.filter(|_| previous != 0
+                        && record.checked == previous && !record.waypoints.is_empty())
+                    {
+                        let bounds = occlusion_bounds(&record.params, &record.waypoints);
+                        if !bounds.navigation_region(&record.params).overlaps(&region) {
+                            record.checked = monitor.revision;
+                            continue;
+                        }
+                    }
                     monitor.pending.push_back(key.clone());
                 }
             }

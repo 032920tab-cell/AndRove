@@ -476,6 +476,14 @@ struct Bounds {
 }
 
 impl Bounds {
+    fn navigation_region(self, params: &AgentParameters) -> Self {
+        let pad = params.radius + 2.;
+        Self {
+            low: [self.low[0]-pad,self.low[1]-16.,self.low[2]-pad],
+            high: [self.high[0]+pad,self.high[1]+params.height+16.,self.high[2]+pad],
+        }
+    }
+
     fn overlaps(&self, other: &Self) -> bool {
         (0..3).all(|i| self.low[i] <= other.high[i] && other.low[i] <= self.high[i])
     }
@@ -1368,18 +1376,7 @@ impl NavWorld {
             }
         }
 
-        let expanded_bounds = Bounds {
-            low: [
-                query_bounds.low[0] - params.radius - 2.0,
-                query_bounds.low[1] - 16.0,
-                query_bounds.low[2] - params.radius - 2.0,
-            ],
-            high: [
-                query_bounds.high[0] + params.radius + 2.0,
-                query_bounds.high[1] + params.height + 16.0,
-                query_bounds.high[2] + params.radius + 2.0,
-            ],
-        };
+        let expanded_bounds = query_bounds.navigation_region(params);
 
         let mut solids = Vec::new();
         let mut zones = Vec::new();
@@ -3669,14 +3666,7 @@ fn path_check_occlusion_async(
     Ok(MultiValue::from_vec(vec![Value::Integer(result)]))
 }
 
-fn blocked_indices(
-    ctx: &WorldRef,
-    params: &AgentParameters,
-    waypoints: &[ComputedWaypoint],
-    start_index: usize,
-) -> Option<Vec<monitor::Block>> {
-    // Build tightly bounded NavWorld around the checked slice `[start_index - 1 ..]`.
-    let slice = &waypoints[(start_index - 1)..];
+fn occlusion_bounds(params: &AgentParameters, slice: &[ComputedWaypoint]) -> Bounds {
     let mut low = slice[0].position;
     let mut high = slice[0].position;
     for wp in &slice[1..] {
@@ -3685,7 +3675,7 @@ fn blocked_indices(
             high[k] = high[k].max(wp.position[k]);
         }
     }
-    let bounds = Bounds {
+    Bounds {
         low: [
             low[0] - params.radius - 4.0,
             low[1] - MAX_SAFE_DROP - 4.0,
@@ -3696,8 +3686,16 @@ fn blocked_indices(
             high[1] + MAX_JUMP_HEIGHT + params.height + 4.0,
             high[2] + params.radius + 4.0,
         ],
-    };
+    }
+}
 
+fn blocked_indices(
+    ctx: &WorldRef,
+    params: &AgentParameters,
+    waypoints: &[ComputedWaypoint],
+    start_index: usize,
+) -> Option<Vec<monitor::Block>> {
+    let bounds = occlusion_bounds(params, &waypoints[(start_index - 1)..]);
     let Some(nav) = NavWorld::build(ctx, params, bounds) else {
         return None;
     };
