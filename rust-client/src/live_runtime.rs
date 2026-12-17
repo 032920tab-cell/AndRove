@@ -1480,6 +1480,7 @@ pub struct LiveRuntime {
     remote_server: Arc<Mutex<RemoteServerState>>,
     integrity: Arc<Mutex<Option<SessionIntegrityObserver>>>,
     session_rtt: SessionRtt,
+    pub(crate) teleport_failures: std::sync::mpsc::SyncSender<crate::session_control::TeleportFailure>,
     last_session_stats: Option<Value>,
     private_server: Option<Value>,
     pub(crate) session_place: Option<Value>,
@@ -1569,6 +1570,7 @@ impl LiveRuntime {
         let remote_server = Arc::new(Mutex::new(RemoteServerState::default()));
         let server_for_vm = remote_server.clone();
         let load_dashboard = config.dashboard.clone();
+        let (teleport_failures, teleport_rx) = std::sync::mpsc::sync_channel(8);
         if let Some(control) = &load_dashboard {
             control.update(json!({"load_stage":"globals"}));
         }
@@ -1586,6 +1588,7 @@ impl LiveRuntime {
                         &input_actions_for_vm,
                         &physics_for_vm,
                         &server_for_vm,
+                        teleport_rx,
                     )
                 }))
                 .unwrap_or_else(|_| json!({"ok":false,"error":"VM owner panicked"}));
@@ -1622,6 +1625,7 @@ impl LiveRuntime {
             remote_server,
             integrity,
             session_rtt: SessionRtt::default(),
+            teleport_failures,
             last_session_stats: None,
             private_server: None,
             session_place: None,
@@ -2708,6 +2712,7 @@ fn vm_loop(
     input_actions: &Arc<Mutex<Option<Value>>>,
     physics_feedback: &Arc<Mutex<PhysicsFeedbackQueue>>,
     remote_server: &Arc<Mutex<RemoteServerState>>,
+    teleport_rx: std::sync::mpsc::Receiver<crate::session_control::TeleportFailure>,
 ) -> Value {
     // A yielded authored job resumes inside update/poll requests. Keep its
     // execution slice consistent with submission; a 5 ms maintenance request
@@ -2770,6 +2775,13 @@ fn vm_loop(
                             afk.activity = activity;
                             afk.wake("input", now, &mut pacing, normal);
                         }
+                    }
+                }
+                #[cfg(feature = "rust-host")]
+                if ready && bound {
+                    while let Ok(failure) = teleport_rx.try_recv() {
+                        vm.report_server_teleport_failure(failure)?;
+                        afk.wake("teleport_failed", Instant::now(), &mut pacing, vm.idle_poll_interval());
                     }
                 }
                 if let Some(dashboard) = dashboard.as_mut() {
@@ -4201,6 +4213,55 @@ mod tests {
         assert_eq!(report["ok"], true);
         assert_eq!(report["dashboard_ready_seen"], false);
         assert_eq!(report["initialized"], false);
+    }
+
+    #[test]
+    #[cfg(feature = "rust-host")]
+    fn dashboard_server_teleport_refusal_reaches_both_signals_once() {
+        let control = crate::dashboard::DashboardControl::new();
+        let config = RuntimeConfig::interactive(32, control.clone()).unwrap();
+        let engine = LiveRuntime::new(config, "refusal-fixture".into()).unwrap();
+        let mut snapshot: Value = serde_json::from_str(include_str!(
+            "../../tools/fixtures/rust-rewrite/compact/snapshot.json"
+        )).unwrap();
+        snapshot["initial_replication_complete"] = json!(true);
+        engine.mailbox.push(Frame::Init(snapshot)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let wait = |stage: &str, done: &dyn Fn() -> bool| {
+            while !done() {
+                assert!(Instant::now() < deadline, "timed out waiting for {stage}");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        wait("VM", &|| control.ready());
+        control.execute(r#"
+            local p = game:GetService("Players").LocalPlayer
+            local ts = game:GetService("TeleportService")
+            local counts = {0,0}
+            p.OnTeleport:Connect(function(state, place)
+                if state == Enum.TeleportState.Failed and place == 42 then counts[1] += 1 end
+            end)
+            ts.TeleportInitFailed:Connect(function(player, result, msg, place, options)
+                if player == p and result == Enum.TeleportResult.GameFull and msg == "full"
+                    and place == 42 and options:IsA("TeleportOptions") then counts[2] += 1 end
+            end)
+            _G.readRefusal = function() return counts[1], counts[2] end
+            return "listening"
+        "#.into()).unwrap();
+        let observed = |values: Value| control.drain_events().iter().any(|e| {
+            assert_ne!(e["reply"]["ok"], false, "fixture error: {}", e["reply"]["error"]);
+            e["reply"]["values"] == values
+                || e["reply"]["completed_jobs"].as_array().is_some_and(|jobs|
+                    jobs.iter().any(|job| job["ok"] == true && job["values"] == values))
+        });
+        wait("listeners", &|| observed(json!(["listening"])));
+        engine.teleport_failures.try_send(crate::session_control::TeleportFailure {
+            place: 42, result: "GameFull", message: "full".into(),
+        }).unwrap();
+        control.execute("task.wait(); task.wait(); return _G.readRefusal()".into()).unwrap();
+        wait("signals", &|| observed(json!([1.0,1.0])));
+        assert!(control.ready());
+        assert_eq!(engine.finish()["ok"], true);
     }
 
     #[test]

@@ -4734,6 +4734,7 @@ pub fn run_with_options(
         })
         .transpose()?;
         let runtime_rtt = engine.as_ref().map(LiveRuntime::session_rtt);
+        let teleport_tx = engine.as_ref().map(|runtime| runtime.teleport_failures.clone());
         let negotiated=caps.negotiated();
         let server_capabilities=caps.server_advertised();
         let accepted_at=Instant::now();
@@ -4872,9 +4873,15 @@ pub fn run_with_options(
                             let since=*teleport_seen.get_or_insert_with(Instant::now);
                             match crate::session_control::teleport_step() {
                                 crate::session_control::TeleportStep::Leave => { teleporting=true; return Ok(()); }
-                                crate::session_control::TeleportStep::Stay(why) => {
+                                crate::session_control::TeleportStep::Stay(failure) => {
                                     teleport_seen=None;
-                                    if teleport_failures.len()<8 { teleport_failures.push(why); }
+                                    if let Some(control) = &dashboard {
+                                        control.emit(json!({"kind":"notice","message":failure.message}));
+                                    }
+                                    if teleport_failures.len()<8 { teleport_failures.push(failure.message.clone()); }
+                                    if let Some(tx) = &teleport_tx {
+                                        let _ = tx.try_send(failure);
+                                    }
                                 }
                                 crate::session_control::TeleportStep::Wait if since.elapsed()>Duration::from_secs(60) => {
                                     teleporting=true; return Ok(());

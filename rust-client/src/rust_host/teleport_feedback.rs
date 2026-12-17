@@ -1,4 +1,4 @@
-//! Offline host feedback. Keep only local retry metadata, never server access codes.
+//! Teleport feedback. Keep only local retry metadata, never server access codes.
 use super::*;
 use crate::{
     runtime_owner::Runtime,
@@ -28,7 +28,16 @@ struct Pending {
 
 #[derive(Default)]
 pub(super) struct Feedback(VecDeque<Pending>);
-struct Failure(Pending, String, String);
+struct Failure {
+    player: String,
+    user: i64,
+    place: i64,
+    spawn: String,
+    instance: Option<String>,
+    data: Option<Json>,
+    result: String,
+    message: String,
+}
 #[derive(Default)]
 struct Reports(VecDeque<Failure>);
 
@@ -167,11 +176,37 @@ impl Runtime {
             let mut reports = lua.remove_app_data::<Reports>().unwrap_or_default();
             reports
                 .0
-                .push_back(Failure(item, result.into(), message.into()));
+                .push_back(Failure {
+                    player: item.player, user: item.user, place: item.place,
+                    spawn: item.spawn, instance: item.instance, data: item.data,
+                    result: result.into(), message: message.into(),
+                });
             lua.set_app_data(reports);
             Ok(true)
         })?
         .ok_or_else(|| "Client closed".into())
+    }
+}
+
+impl Runtime {
+    pub(crate) fn report_server_teleport_failure(
+        &mut self, failure: crate::session_control::TeleportFailure,
+    ) -> Result<(), String> {
+        self.with_host_world(|lua, ctx| {
+            let Some(player) = resolve_teleport_local_player_id(ctx) else { return Ok(()) };
+            let Ok(place) = i64::try_from(failure.place) else { return Ok(()) };
+            let mut reports = lua.remove_app_data::<Reports>().unwrap_or_default();
+            if reports.0.len() < MAX_TELEPORT_REQUESTS {
+                reports.0.push_back(Failure {
+                    user: player_user_id(ctx, &player), player, place,
+                    spawn: String::new(), instance: None, data: None,
+                    result: failure.result.into(), message: failure.message,
+                });
+            }
+            lua.set_app_data(reports);
+            Ok(())
+        })?;
+        Ok(())
     }
 }
 
@@ -182,10 +217,8 @@ pub(super) fn deliver(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
     let Some(player) = resolve_teleport_local_player_id(ctx) else {
         return Ok(());
     };
-    let Some(service) = ctx.borrow().services.get("TeleportService").cloned() else {
-        return Ok(());
-    };
-    for Failure(item, result, message) in reports.0 {
+    let service = ctx.borrow().services.get("TeleportService").cloned();
+    for item in reports.0 {
         if item.player != player || player_user_id(ctx, &player) != item.user {
             continue;
         }
@@ -204,7 +237,8 @@ pub(super) fn deliver(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
             )?;
         }
         const EVENT: &str = "TeleportInitFailed";
-        if !signals::has_receivers(lua, ctx, &service, EVENT)? {
+        let Some(service) = service.as_deref() else { continue };
+        if !signals::has_receivers(lua, ctx, service, EVENT)? {
             continue;
         }
         let options = world::create_instance(lua, ctx, "TeleportOptions", None)?;
@@ -224,16 +258,16 @@ pub(super) fn deliver(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
                 }
             });
         }
-        let result = enums::enum_item(lua, "TeleportResult", &result)?;
+        let result = enums::enum_item(lua, "TeleportResult", &item.result)?;
         signals::fire(
             lua,
             ctx,
-            &service,
+            service,
             EVENT,
             MultiValue::from_vec(vec![
                 world::instance(lua, ctx, &player)?,
                 Value::UserData(result),
-                Value::String(lua.create_string(message)?),
+                Value::String(lua.create_string(item.message)?),
                 Value::Integer(item.place),
                 options,
             ]),

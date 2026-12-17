@@ -394,7 +394,14 @@ pub enum TeleportStep {
     Leave,
     /// The join was refused: stay in this server, as a Roblox client does
     /// when a teleport fails. Carries why (no credentials).
-    Stay(String),
+    Stay(TeleportFailure),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct TeleportFailure {
+    pub place: u64,
+    pub result: &'static str,
+    pub message: String,
 }
 
 pub fn teleport_step() -> TeleportStep {
@@ -406,13 +413,19 @@ pub fn teleport_step() -> TeleportStep {
         None => TeleportStep::Wait,
         Some(Ok(crate::join_coordinator::JoinOutcome::Ready { .. })) => TeleportStep::Leave,
         Some(_) => {
-            let Some((_, Some(answer))) = slot.take() else { return TeleportStep::Wait };
+            let Some((request, Some(answer))) = slot.take() else { return TeleportStep::Wait };
             TELEPORT_PENDING.store(false, std::sync::atomic::Ordering::SeqCst);
             drop(slot);
             let report = crate::join_coordinator::teleport_destination(answer, false).err();
             let reason = report.as_ref().and_then(|r| r["error"].as_str())
                 .unwrap_or("Teleport cancelled.");
-            TeleportStep::Stay(reason.to_owned())
+            let result = match report.as_ref().and_then(|r| r["teleport_reason"].as_str()) {
+                Some("server_full") => "GameFull",
+                _ => "Failure",
+            };
+            TeleportStep::Stay(TeleportFailure {
+                place: request.place_id, result, message: reason.to_owned(),
+            })
         }
     }
 }
