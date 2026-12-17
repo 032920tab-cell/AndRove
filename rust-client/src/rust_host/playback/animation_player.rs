@@ -173,16 +173,27 @@ fn sync(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<()> {
     player.playing = !player.failed && !player.timeline.is_empty()
         && resume_image.unwrap_or_else(|| flag(ctx, id, "AutoPlay", true));
     player.posing = player.playing && player.images.is_none();
+    let interrupted = invalid_image && store.players.get(id).is_some_and(|old| {
+        old.content == player.content && old.images.is_some() && old.playing
+    });
     let replaced = store.players.insert(id.to_owned(), player).is_some();
     drop(store);
     if replaced {
         ctx.borrow_mut().animated_frames.remove(id);
     }
-    if replaced && number(ctx, id, "CurrentFrame", 0.) != 0. {
+    let reset_frame = replaced && number(ctx, id, "CurrentFrame", 0.) != 0.;
+    if reset_frame {
         world::set_engine_property(ctx, id, "CurrentFrame", json!(0), None)?;
+    }
+    if interrupted {
+        publish(lua, ctx, id, false, 0.)?;
+    }
+    if reset_frame {
         world::emit_property_changed(lua, ctx, id, "CurrentFrame")?;
     }
-    if replaced && number(ctx, id, "TimePosition", 0.) != 0. {
+    if interrupted {
+        playback_event(lua, ctx, id, "Stopped", vec![])?;
+    } else if replaced && number(ctx, id, "TimePosition", 0.) != 0. {
         world::set_engine_property(ctx, id, "TimePosition", json!(0.), None)?;
         world::emit_property_changed(lua, ctx, id, "TimePosition")?;
     }
@@ -403,7 +414,8 @@ pub(super) fn step(lua: &Lua, ctx: &WorldRef, elapsed: f64) -> mlua::Result<()> 
             }
         }
         let mut ended = false;
-        let frames = p.image_frames(store.player_parameters.get(&id))?;
+        let clip = p.image_clip(store.player_parameters.get(&id))?;
+        let frames = clip.as_ref().map(|clip| clip.raw_get::<mlua::Table>("ends")).transpose()?;
         if active && !p.timeline.is_empty() {
             let length = if let Some(ends) = &frames {
                 Some(ends.raw_get::<f64>(ends.raw_len())?)
@@ -456,7 +468,6 @@ pub(super) fn step(lua: &Lua, ctx: &WorldRef, elapsed: f64) -> mlua::Result<()> 
             }
         }
         let image = p.images.clone();
-        let clip = p.image_clip(store.player_parameters.get(&id))?;
         store.players.get_mut(&id).unwrap().published_position = position;
         if ended {
             let p = store.players.get_mut(&id).unwrap();
@@ -476,12 +487,16 @@ pub(super) fn step(lua: &Lua, ctx: &WorldRef, elapsed: f64) -> mlua::Result<()> 
                     .raw_get::<mlua::Table>(index)?;
                 image
                     .raw_get::<mlua::Table>("images")?
-                    .raw_get::<Option<String>>(row.raw_get::<mlua::LuaString>("FrameName")?)?
+                    .raw_get::<Option<mlua::LuaString>>(row.raw_get::<mlua::LuaString>("FrameName")?)?
             } else {
                 None
             };
             if let Some(uri) = uri {
-                ctx.borrow_mut().animated_frames.insert(id.clone(), uri);
+                let uri = uri.to_str()?;
+                let mut w = ctx.borrow_mut();
+                if w.animated_frames.get(&id).is_none_or(|old| old != uri.as_ref()) {
+                    w.animated_frames.insert(id.clone(), uri.to_owned());
+                }
             } else {
                 ctx.borrow_mut().animated_frames.remove(&id);
             }

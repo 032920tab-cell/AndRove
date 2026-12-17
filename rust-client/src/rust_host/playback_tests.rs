@@ -434,6 +434,12 @@ fn preload_discovers_inherited_and_content_only_dependencies() -> mlua::Result<(
 #[test]
 fn removed_image_stops_and_recovers_without_skeletal_requests() -> mlua::Result<()> {
     let (lua, ctx) = animation_content_test_world("", "");
+    let scheduler = Rc::new(RefCell::new(super::super::scheduler::Scheduler::new()));
+    super::super::scheduler::install(&lua, &scheduler)?;
+    let pump = || {
+        let report = super::super::scheduler::step(&lua, &scheduler, Instant::now(), Duration::from_millis(100));
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+    };
     let images = json!({"42":{"Frames":["A"],"Clips":{"Idle":[{"FrameName":"A","Duration":1}]},
         "FrameImages":{"A":"rbxassetid://101"}}});
     ctx.borrow_mut().snapshot["client_api"] = json!({"animatedImages":images});
@@ -446,13 +452,25 @@ fn removed_image_stops_and_recovers_without_skeletal_requests() -> mlua::Result<
     "#).exec()?;
     step(&lua, &ctx, 0.25)?;
     assert_eq!(ctx.borrow().animated_frames.len(), 1);
+    lua.load(r#"
+        stops,ends=0,0
+        p.Stopped:Connect(function() stops+=1 end)
+        p.Ended:Connect(function() ends+=1 end)
+        task.spawn(function()
+            p.Stopped:Wait()
+            woke=not p.IsPlaying and p.TimePosition==0
+        end)
+    "#).exec()?;
+    pump();
     for replacement in [Json::Null, json!({"42":false}), json!({})] {
         ctx.borrow_mut().snapshot["client_api"]["animatedImages"] = replacement;
         lua.load("cp:Preload(p); p:Play()").exec()?;
         step(&lua, &ctx, 0.25)?;
         assert!(!ctx.borrow().effects.contains_key("animation_requests"));
         assert!(ctx.borrow().animated_frames.is_empty());
+        pump();
         lua.load(r#"
+            assert(woke and stops==1 and ends==0, "missing or repeated stop")
             assert(not p.IsPlaying and p.TimePosition==0)
             assert(cp:GetAssetFetchStatus(p.AnimationContent.Uri)==Enum.AssetFetchStatus.Failure)
         "#).exec()?;
