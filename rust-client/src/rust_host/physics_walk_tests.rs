@@ -3414,6 +3414,74 @@ fn moving_a_rider_clear_of_a_belt_discards_old_support_without_a_world_change() 
 }
 
 #[test]
+fn sleeping_rider_loses_floor_when_its_folder_enters_a_world_model() {
+    run(r#"
+        local room=Instance.new("WorldModel",workspace)
+        local folder=Instance.new("Folder",workspace)
+        local deck=block(0,19.5,0,40,1,12)
+        deck.Parent=folder
+        deck.Material=Enum.Material.Slate
+        root.CFrame=CFrame.new(0,23,0)
+        h:Move(Vector3.zero,false)
+        steps(90)
+        assert(h.FloorMaterial==Enum.Material.Slate)
+        folder.Parent=room
+        assert(h.FloorMaterial==Enum.Material.Air,tostring(h.FloorMaterial))
+        folder.Parent=workspace
+        assert(h.FloorMaterial==Enum.Material.Slate)
+    "#);
+}
+
+#[test]
+fn sampled_floor_follows_support_folder_out_of_workspace_between_steps() {
+    run(r#"
+        local folder=Instance.new("Folder",workspace)
+        local belt=block(0,19.5,0,40,1,12)
+        belt.Parent=folder
+        belt.Material=Enum.Material.Slate
+        belt.AssemblyLinearVelocity=v(9,0,0)
+        root.CFrame=CFrame.new(0,23,0)
+        h:Move(Vector3.zero,false)
+        steps(3)
+        assert(h.FloorMaterial==Enum.Material.Slate)
+        folder.Parent=nil
+        assert(h.FloorMaterial==Enum.Material.Air,"stale floor: "..tostring(h.FloorMaterial))
+        local rel=h:GetRelativeVelocityAtFloor()
+        assert((rel-root.AssemblyLinearVelocity).Magnitude<.001,tostring(rel))
+        folder.Parent=workspace
+        assert(h.FloorMaterial==Enum.Material.Slate)
+        assert(h:GetRelativeVelocityAtFloor().Magnitude<.001)
+    "#);
+}
+
+#[test]
+fn sampled_floor_tracks_welded_collision_exclusions_between_steps() {
+    run(r#"
+        local belt=block(0,19.5,0,40,1,12)
+        belt.Material=Enum.Material.Slate
+        belt.AssemblyLinearVelocity=v(9,0,0)
+        root.CFrame=CFrame.new(0,23,0)
+        h:Move(Vector3.zero,false)
+        local extra=block(0,25,0,1,1,1)
+        extra.Anchored=false
+        extra.CanCollide=false
+        local link=Instance.new("WeldConstraint",workspace)
+        link.Enabled=false
+        link.Part0,link.Part1=root,extra
+        local rule=Instance.new("NoCollisionConstraint",workspace)
+        rule.Part0,rule.Part1=extra,belt
+        steps(3)
+        assert(h.FloorMaterial==Enum.Material.Slate)
+        link.Enabled=true
+        assert(h.FloorMaterial==Enum.Material.Air,"stale floor: "..tostring(h.FloorMaterial))
+        local rel=h:GetRelativeVelocityAtFloor()
+        assert((rel-root.AssemblyLinearVelocity).Magnitude<.001,tostring(rel))
+        link.Enabled=false
+        assert(h.FloorMaterial==Enum.Material.Slate)
+    "#);
+}
+
+#[test]
 fn sampled_floor_tracks_collision_rules_between_steps() {
     run(r#"
         local physics=game:GetService("PhysicsService")

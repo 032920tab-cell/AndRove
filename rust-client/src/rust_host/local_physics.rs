@@ -278,6 +278,7 @@ struct HumanoidController {
     sample_slope_cos: f32,
     fixed_support: Option<Arc<str>>,
     support_cursor: (u64, u64),
+    support_header_epoch: u64,
     last_speed: f64,
 }
 
@@ -7163,7 +7164,9 @@ fn finalize_humanoid_step(
             ctrl.sample_position = asm.pos.map(|x| x as f32);
             ctrl.fixed_support = fixed_support.cloned();
             if ctrl.sampled_floor && asm.grounded {
-                ctrl.support_cursor = ctx.borrow().nodes.sync_cursor();
+                let world = ctx.borrow();
+                ctrl.support_cursor = world.nodes.sync_cursor();
+                ctrl.support_header_epoch = world.nodes.header_epoch();
             }
             if let Some(walk) = &asm.walk {
                 ctrl.sample_clearance = asm.foot_clearance as f32;
@@ -7377,9 +7380,20 @@ fn stale_floor_sample(st: &LocalPhysicsState, ctx: &world::WorldRef, id: &str, r
         }
         if !ctrl.grounded { return false; }
         let Some(support) = ctrl.loose_support.as_deref().or(ctrl.fixed_support.as_deref()) else { return false };
+        // Reparenting an ancestor can move a conveyor out of this simulation
+        // without a single write to the supporting part itself.
+        if ctrl.support_header_epoch != w.nodes.header_epoch()
+            && !ctrl.floor_world.as_deref().is_some_and(|scene| in_world_root(&w, support, scene))
+        {
+            return true;
+        }
         (support, ctrl.support_cursor, false)
     } else if let Some(body) = st.sleeping.get(root).filter(|b| b.humanoid_id() == Some(id)) {
         let Some(cursor) = st.sleep_cursor else { return true };
+        if st.sleep_headers != Some(w.nodes.header_mark()) {
+            let Some(scene) = joint_graph::world_root(ctx, root) else { return true };
+            if !in_world_root(&w, &body.support, &scene) { return true; }
+        }
         (body.support.as_ref(), cursor, true)
     } else {
         return false;
