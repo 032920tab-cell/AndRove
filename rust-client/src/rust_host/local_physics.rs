@@ -8085,20 +8085,18 @@ fn build_mover_spec(
                 arrived: Cell::default(),
             })),
             "BodyGyro" => {
-                let (_, target_rot) =
-                    read_cframe_prop(ctx, id, "CFrame").unwrap_or(([0.0; 3], IDENTITY_ROT));
+                let p = read_number(ctx, id, "P").unwrap_or(3_000.0).max(0.);
+                let d = read_number(ctx, id, "D").unwrap_or(500.).max(0.);
+                if p == 0. && d == 0. { return None; }
                 let max_torque = read_vec3_allow_inf(ctx, id, "MaxTorque")
                     .unwrap_or([400_000.0, 0.0, 400_000.0]);
                 if max_torque.iter().all(|t| *t <= 0.0) {
                     return None;
                 }
-                let p = read_number(ctx, id, "P").unwrap_or(3_000.0);
-                MoverSpec::BodyGyro {
-                    target_rot,
-                    max_torque,
-                    p: p.max(0.),
-                    d: read_number(ctx, id, "D").unwrap_or(500.).max(0.),
-                }
+                let target_rot = if p == 0. { IDENTITY_ROT } else {
+                    read_cframe_prop(ctx, id, "CFrame").map_or(IDENTITY_ROT, |frame| frame.1)
+                };
+                MoverSpec::BodyGyro { target_rot, max_torque, p, d }
             }
             "BodyForce" | "BodyThrust" => {
                 let force = read_vec3_prop(ctx, id, "Force").unwrap_or([0.0, 1.0, 0.0]);
@@ -8114,17 +8112,15 @@ fn build_mover_spec(
                 }
             }
             "BodyAngularVelocity" => {
-                let ang_vel = read_vec3_prop(ctx, id, "AngularVelocity").unwrap_or([0.0, 2.0, 0.0]);
+                let p = read_number(ctx, id, "P").unwrap_or(1250.).max(0.);
+                if p == 0. { return None; }
                 let max_torque =
                     read_vec3_allow_inf(ctx, id, "MaxTorque").unwrap_or([4000.0, 4000.0, 4000.0]);
                 if max_torque.iter().all(|t| *t <= 0.0) {
                     return None;
                 }
-                MoverSpec::BodyAngularVelocity {
-                    ang_vel,
-                    max_torque,
-                    p: read_number(ctx, id, "P").unwrap_or(1250.).max(0.),
-                }
+                let ang_vel = read_vec3_prop(ctx, id, "AngularVelocity").unwrap_or([0.0, 2.0, 0.0]);
+                MoverSpec::BodyAngularVelocity { ang_vel, max_torque, p }
             }
             _ => return None,
         };
@@ -13482,6 +13478,38 @@ mod tests {
         lua.load("assert(hrp.Position.X == 0); hrp.Anchored = false").exec().unwrap();
         step_auto(&lua, &ctx, 1./60.).unwrap();
         lua.load("assert(hrp.Position.X > 0)").exec().unwrap();
+    }
+
+    #[test]
+    fn idle_angular_motors_allow_sleep_and_wake_on_gain_changes() {
+        for class in ["BodyAngularVelocity","BodyGyro"] {
+            let (lua,ctx,_) = setup_world(Vec::new());
+            lua.globals().set("motorClass",class).unwrap();
+            lua.load(r#"
+                box = Instance.new("Part",workspace)
+                box.Size = Vector3.one*2
+                box.CFrame = CFrame.new(0,4,0)
+                motor = Instance.new(motorClass,box)
+                motor.P = 0
+                motor.MaxTorque = Vector3.one*4000
+                if motorClass=="BodyGyro" then
+                    motor.D = 0
+                    motor.CFrame = CFrame.Angles(0,1,0)
+                else
+                    motor.AngularVelocity = Vector3.yAxis*5
+                end
+                workspace:StepPhysics(.5)
+            "#).exec().unwrap();
+            let state = ensure_state(&lua);
+            for _ in 0..4 { step_auto(&lua,&ctx,1./60.).unwrap(); }
+            let before = state.borrow().runs;
+            for _ in 0..12 { step_auto(&lua,&ctx,1./60.).unwrap(); }
+            assert_eq!(state.borrow().runs,before,"{class} kept a resting box awake");
+            lua.load("motor.P = 2000").exec().unwrap();
+            step_auto(&lua,&ctx,1./60.).unwrap();
+            assert!(state.borrow().runs>before,"{class} failed to wake");
+            lua.load("assert(math.abs(box.AssemblyAngularVelocity.Y) > .01, motorClass)").exec().unwrap();
+        }
     }
 
     #[test]
