@@ -138,7 +138,9 @@ pub(super) fn prepare(ctx: &WorldRef, actions: &[Json], previous: Option<u64>) -
                     let snapshot = snapshots.remove(id);
                     let mut updates = pending.remove(id).unwrap_or_default();
                     if !known {
-                        if first && snapshot.is_none() {
+                        let saved = first && snapshot.is_none();
+                        let snapshot = snapshot.or_else(|| saved.then(|| world.queued_attribute_map(id)).flatten());
+                        if saved {
                             if let Some(names) = names {
                                 for &name in names {
                                     if let Some(update) = world.queued_attribute(id, name) {
@@ -151,8 +153,32 @@ pub(super) fn prepare(ctx: &WorldRef, actions: &[Json], previous: Option<u64>) -
                                 }
                             }
                         }
-                        let snapshot = snapshot.or_else(|| first.then(|| world.queued_attribute_map(id)).flatten());
-                        known = world::merge_early_attributes(&mut values, flag, snapshot, updates.into_iter());
+                        if let Some(names) = names {
+                            // Only these keys can fire, but an unavailable edit to
+                            // any other key can make the entire baseline partial.
+                            let attrs = action["node"]["attributes"].as_object();
+                            known = flag.unwrap_or_else(|| snapshot.is_some_and(|s| s["attributes_known"] == true));
+                            if known {
+                                let unavailable = |key: &str, edit: &Json| edit["known"] != true
+                                    && !attrs.is_some_and(|map| map.contains_key(key));
+                                known = !updates.iter().any(|(key, edit)| unavailable(key, edit))
+                                    && !(saved && world.queued_attributes(id).any(|(key, edit)|
+                                        !updates.contains_key(key) && unavailable(key, edit)));
+                            }
+                            for &key in names {
+                                if values.contains_key(key) { continue; }
+                                let value = match updates.get(key) {
+                                    Some(edit) if edit["known"] == true => edit.get("value"),
+                                    Some(_) => None,
+                                    None => snapshot.and_then(|s| s["attributes"].get(key)),
+                                };
+                                if let Some(value) = value {
+                                    values.insert(key.to_owned(), value.clone());
+                                }
+                            }
+                        } else {
+                            known = world::merge_early_attributes(&mut values, flag, snapshot, updates.into_iter());
+                        }
                     }
                 }
                 states.insert(id, State { values, known });
@@ -313,6 +339,52 @@ mod tests {
             vec![("p0".to_owned(), "Score".to_owned())]
         );
         assert_eq!(ctx.borrow().nodes.materialized_count(), before);
+    }
+
+    #[test]
+    fn later_value_overrides_an_unavailable_key_before_creation() {
+        for via_create in [false, true] {
+            let mut world = World::from_snapshot(&json!({"version":1,"sequence":0,"nodes":[]}), None).unwrap();
+            world.tolerate_unknown_sets = true;
+            world.apply_delta(&json!({"version":1,"delta":true,"sequence":2,"actions":[
+                {"kind":"set","sequence":1,"id":"late","attribute_snapshot":{"attributes_known":true,"attributes":{"A":1}}},
+                {"kind":"attribute","sequence":2,"id":"late","attribute_update":{"name":"A","known":false}}
+            ]}), None).unwrap();
+            let mut rows = vec![];
+            if !via_create {
+                rows.push(json!({"kind":"attribute","sequence":3,"id":"late","attribute_update":{"name":"A","known":true,"value":2}}));
+            }
+            let attrs = if via_create { json!({"A":2}) } else { json!({}) };
+            rows.push(json!({"kind":"create","sequence":4,"node":{"id":"late","class_name":"Folder","attributes":attrs}}));
+            rows.push(json!({"kind":"attribute","sequence":5,"id":"late","attribute_update":{"name":"B","known":true,"value":null}}));
+            let ctx = Rc::new(RefCell::new(world));
+            assert!(prepare(&ctx, &rows, Some(2)).0.is_empty());
+            ctx.borrow_mut().apply_delta(&json!({"version":1,"delta":true,"sequence":5,"actions":rows}), None).unwrap();
+            assert_eq!(ctx.borrow().nodes.attributes_known("late"), Some(true));
+            assert_eq!(ctx.borrow().nodes.attribute("late", "A"), Some(json!(2)));
+        }
+    }
+
+    #[test]
+    fn unrelated_unknown_edit_changes_missing_key_observability_across_batches() {
+        let actions = json!([
+            {"kind":"set","sequence":1,"id":"late","attribute_snapshot":{"attributes_known":true,"attributes":{"A":1}}},
+            {"kind":"attribute","sequence":2,"id":"late","attribute_update":{"name":"A","known":false}},
+            {"kind":"create","sequence":3,"node":{"id":"late","class_name":"Folder"}},
+            {"kind":"attribute","sequence":4,"id":"late","attribute_update":{"name":"B","known":true,"value":null}},
+            {"kind":"attribute","sequence":5,"id":"late","attribute_update":{"name":"B","known":true,"value":null}}
+        ]);
+        let rows = actions.as_array().unwrap();
+        for split in 0..=3 {
+            let mut world = World::from_snapshot(&json!({"version":1,"sequence":0,"nodes":[]}), None).unwrap();
+            world.tolerate_unknown_sets = true;
+            if split > 0 {
+                world.apply_delta(&json!({"version":1,"delta":true,"sequence":split,"actions":&rows[..split]}), None).unwrap();
+            }
+            let ctx = Rc::new(RefCell::new(world));
+            let receipt = prepare(&ctx, rows, Some(split as u64));
+            assert_eq!(receipt.0, HashMap::from([(3, vec![("late".into(), "B".into())])]), "split {split}");
+        }
     }
 
     #[test]
