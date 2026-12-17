@@ -101,12 +101,18 @@ fn streamed_character_lookup_tracks_local_changes_between_receipts() {
         ]});
     let ctx = Rc::new(RefCell::new(World::from_snapshot(&snapshot, None).unwrap()));
     let lua = Lua::new();
+    let sched = Rc::new(RefCell::new(super::scheduler::Scheduler::new()));
+    super::scheduler::install(&lua, &sched).unwrap();
     crate::rust_host::install_bindings(&lua, &ctx).unwrap();
     lua.load(r#"
         local players=game.Players
         local p=players.Tester
         local early=Instance.new("Model",workspace)
         local rig=Instance.new("Model",workspace)
+        events = ""
+        p:GetPropertyChangedSignal("Character"):Connect(function() events ..= "C" end)
+        p.CharacterAdded:Connect(function(model) events ..= model == rig and "+R" or "+E" end)
+        p.CharacterRemoving:Connect(function(model) events ..= model == rig and "-R" or "-E" end)
         assert(players:GetPlayerFromCharacter(rig)==nil)
         rig.Name="Tester"
         assert(players:GetPlayerFromCharacter(rig)==p,"miss cached across rename")
@@ -119,9 +125,16 @@ fn streamed_character_lookup_tracks_local_changes_between_receipts() {
         assert(players:GetPlayerFromCharacter(rig)==nil)
         rig.Parent=workspace
         assert(p.Character==rig and players:GetPlayerFromCharacter(rig)==p)
+        p.Name="Other"
+        p.Name="Tester"
         p.Character=nil
         assert(p.Character==nil and players:GetPlayerFromCharacter(rig)==nil)
+        rig.Parent=nil
+        rig.Parent=workspace
     "#).exec().unwrap();
+    let report = super::scheduler::step(&lua, &sched, std::time::Instant::now(), std::time::Duration::from_millis(100));
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert_eq!(lua.globals().get::<String>("events").unwrap(), "C+RC-R+EC-E+RC-RC+RC-RC+RC-R");
 }
 
 #[test]

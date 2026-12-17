@@ -6853,6 +6853,12 @@ fn set_property_value_watched(
     if character_property {
         super::player_lifecycle::local_character(lua, ctx, id, old_value.as_ref(), &value)?;
     } else if changed && key != "Parent" {
+        if key == "Name" && (class.as_deref() == Some("Player")
+            || (class.as_deref() == Some("Model") && ctx.borrow().nodes.parent(id).flatten()
+                .is_some_and(|parent| ctx.borrow().nodes.class_name(&parent) == Some("Workspace"))))
+        {
+            super::player_lifecycle::local_named(lua, ctx)?;
+        }
         if key == "NodeType" && class.as_deref() == Some("AnimationNodeDefinition") {
             super::engine_methods::reset_animation_pins(lua, ctx, id, old_value.as_ref())?;
         }
@@ -8804,6 +8810,9 @@ pub(super) fn destroy_with_journal(lua: &Lua, ctx: &WorldRef, root_id: &str, jou
     for id in &selected {
         cleanup_destroyed_bindings(lua, ctx, id);
         ctx.borrow_mut().nodes.destroy_by_script(id);
+    }
+    if removes_model {
+        super::player_lifecycle::local_named(lua, ctx)?;
     }
     super::gc_pacing::note_removed(lua, selected.len());
     super::seats::sync_changed(lua, ctx, seats)?;

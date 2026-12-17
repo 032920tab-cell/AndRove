@@ -231,7 +231,9 @@ fn retire_characters(
     events: &mut Vec<Event>,
 ) {
     let mut affected: Vec<_> = players.iter_mut()
-        .filter(|(_, p)| p.announced.as_deref().is_some_and(&removed))
+        // Name matches need the final child index: another sibling may
+        // replace this one without an intermediate nil Character.
+        .filter(|(_, p)| p.character.is_some() && p.announced.as_deref().is_some_and(&removed))
         .collect();
     affected.sort_unstable_by_key(|(id, _)| *id);
     for (id, player) in affected {
@@ -283,6 +285,7 @@ pub(super) struct Receipt {
     events: HashMap<usize, Vec<Event>>,
     consumed: HashSet<u64>,
     refresh_at: Option<usize>,
+    previous: Option<u64>,
 }
 
 fn visible_rig(world: &World, id: &str) -> Option<String> {
@@ -290,6 +293,39 @@ fn visible_rig(world: &World, id: &str) -> Option<String> {
     let rig = reference_str(&value)?;
     (world.nodes.is_live(rig) && world.nodes.class_name(rig) == Some("Model"))
         .then(|| rig.to_owned())
+}
+
+fn named_events(world: &World, players: &mut HashMap<String, Player>) -> Vec<Event> {
+    let mut changed = Vec::new();
+    for (id, player) in players {
+        if player.character.is_some() { continue; }
+        let next = visible_rig(world, id);
+        if player.announced == next { continue; }
+        let old = std::mem::replace(&mut player.announced, next.clone());
+        player.appearance_loaded = false;
+        player.retired = false;
+        changed.push((id, old, next));
+    }
+    changed.sort_unstable_by_key(|(id, _, _)| *id);
+    let mut events = Vec::new();
+    for (id, old, next) in changed {
+        events.push(Event::new(id, "property:Character", None));
+        if old.is_some() {
+            events.push(Event::new(id, "CharacterRemoving", old));
+        }
+        if next.is_some() {
+            events.push(Event::new(id, "CharacterAdded", next));
+        }
+    }
+    events
+}
+
+pub(super) fn local_named(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
+    let events = named_events(&ctx.borrow(), &mut state(lua, ctx).borrow_mut().players);
+    for event in events {
+        event.publish(lua, ctx)?;
+    }
+    Ok(())
 }
 
 impl Receipt {
@@ -302,32 +338,20 @@ impl Receipt {
         let Some(at) = self.refresh_at else { return };
         // Resolve against the committed child index, including projected
         // names and parents. Explicit null suppresses the fallback getter.
-        let world = ctx.borrow();
-        let mut changed = Vec::new();
-        for (id, player) in &mut state.players {
-            if player.character.is_some() { continue; }
-            let next = visible_rig(&world, id);
-            if player.announced == next { continue; }
-            let old = std::mem::replace(&mut player.announced, next.clone());
-            player.appearance_loaded = false;
-            player.retired = false;
-            changed.push((id.clone(), old, next));
-        }
-        changed.sort_unstable_by(|a,b| a.0.cmp(&b.0));
-        for (id, old, next) in changed {
-            let events = self.events.entry(at).or_default();
-            events.push(Event::new(&id, "property:Character", None));
-            for (name, target) in [("CharacterRemoving", old), ("CharacterAdded", next)] {
-                let Some(target) = target else { continue };
+        for event in named_events(&ctx.borrow(), &mut state.players) {
+            if let Some(target) = &event.target {
                 if let Some(row) = actions.iter().find(|row| row["kind"] == "event"
-                    && row["id"] == id && row["name"] == name
+                    && row["sequence"].as_u64().is_some_and(|seq| {
+                        self.previous.is_none_or(|prev| seq > prev) && !state.consumed.contains(&seq)
+                    })
+                    && row["id"] == event.source && row["name"] == event.name
                     && reference_str(&row["arguments"][0]) == Some(target.as_str())) {
                     if let Some(seq) = row["sequence"].as_u64() {
                         state.consumed.insert(seq);
                     }
                 }
-                events.push(Event::new(&id, name, Some(target)));
             }
+            self.events.entry(at).or_default().push(event);
         }
     }
     pub(super) fn publish(&mut self, lua: &Lua, ctx: &WorldRef, index: usize) -> mlua::Result<()> {
@@ -393,6 +417,7 @@ pub(super) fn prepare(
         events: HashMap::new(),
         consumed: HashSet::new(),
         refresh_at: None,
+        previous,
     };
     let fresh = |row: &Json| {
         previous.is_none_or(|previous| row["sequence"].as_u64().unwrap_or(0) > previous)
@@ -730,6 +755,15 @@ pub(super) fn local_parent(
     old: Option<String>,
     new: Option<String>,
 ) -> mlua::Result<()> {
+    let touches_workspace = {
+        let world = ctx.borrow();
+        world.nodes.class_name(id) == Some("Model")
+            && [old.as_deref(), new.as_deref()].into_iter().flatten()
+                .any(|parent| world.nodes.class_name(parent) == Some("Workspace"))
+    };
+    if touches_workspace {
+        return local_named(lua, ctx);
+    }
     if ctx.borrow().nodes.class_name(id) != Some("Player") {
         return Ok(());
     }
@@ -760,6 +794,32 @@ mod tests {
     use crate::{engine_world_projection::ProjectionContext, engine_world_view::SharedWorldView};
     use rove_client_core::{schema::Schema, world::WorldStore};
     use serde_json::json;
+
+    #[test]
+    fn named_spawn_pairs_only_with_fresh_reflection() {
+        let snapshot = json!({"version":1,"sequence":1,"services":{"Workspace":"ws"},"nodes":[
+            {"id":"game","class_name":"DataModel","name":"game"},
+            {"id":"ws","class_name":"Workspace","name":"Workspace","parent":"game"},
+            {"id":"p","class_name":"Player","name":"Tester","parent":"game"},
+            {"id":"rig","class_name":"Model","name":"Other","parent":"ws"}
+        ]});
+        let actions = json!([
+            {"kind":"event","sequence":1,"id":"p","name":"CharacterAdded","arguments":[{"$ref":"rig"}]},
+            {"kind":"set","sequence":2,"id":"rig","fields":{"Name":"Tester"}},
+            {"kind":"event","sequence":3,"id":"p","name":"CharacterAdded","arguments":[{"$ref":"rig"}]}
+        ]);
+        let ctx = Rc::new(RefCell::new(World::from_snapshot(&snapshot, None).unwrap()));
+        let lua = Lua::new();
+        crate::rust_host::install_bindings(&lua, &ctx).unwrap();
+        let rows = actions.as_array().unwrap();
+        let mut receipt = prepare(&lua, &ctx, rows, Some(1), None, &world::EarlyFields::default(), None);
+        let mut committed = snapshot;
+        committed["nodes"][3]["name"] = json!("Tester");
+        *ctx.borrow_mut() = World::from_snapshot(&committed, None).unwrap();
+        receipt.commit(&ctx, rows);
+        assert_eq!(receipt.state.borrow().consumed, HashSet::from([3]));
+        assert_eq!(receipt.events[&1][1].name, "CharacterAdded");
+    }
 
     #[test]
     fn repeated_player_removals_pair_with_distinct_exit_reasons_in_order() {
