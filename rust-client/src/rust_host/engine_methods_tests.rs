@@ -20,6 +20,60 @@ fn tick(lua: &mlua::Lua, s: &scheduler::SchedulerRef) {
 }
 
 #[test]
+fn skateboard_auto_wakes_from_rest_tracks_keys_and_releases_pinned_rider() -> Result<()> {
+    use crate::rust_host::frame_phases::local_physics::step_auto;
+    let (lua, world) = setup()?;
+    let _sched = scheduler_for(&lua)?;
+    lua.load(r#"
+        local floor=Instance.new("Part",workspace)
+        floor.Anchored=true
+        floor.Size=Vector3.new(100,2,100)
+        floor.Position=Vector3.new(0,48,0)
+        board=Instance.new("SkateboardPlatform",workspace)
+        board.Size=Vector3.new(2,2,4)
+        board.Position=Vector3.new(0,50,0)
+        board.Anchored=true
+        local model=Instance.new("Model",workspace)
+        rider=Instance.new("Humanoid",model)
+        rider.EvaluateStateMachine=false
+        local root=Instance.new("Part",model)
+        root.Name="HumanoidRootPart"
+        root.Position=board.Position
+        root.CanCollide=false
+        game:GetService("Players").LocalPlayer.Character=model
+        motor=Instance.new("Motor6D",board)
+        motor.Part0,motor.Part1=board,root
+        local vim=game:GetService("VirtualInputManager")
+        function push(down)
+            vim:SendKeyEvent(down,Enum.KeyCode.W,false,nil)
+        end
+    "#).exec()?;
+    let frame = || step_auto(&lua, &world, 1./60.);
+    frame()?;
+    lua.load("assert(board.ControllingHumanoid==rider,'idle mount'); ctrl=board.Controller").exec()?;
+    frame()?;
+    frame()?;
+    lua.load("push(true)").exec()?;
+    frame()?;
+    lua.load("assert(ctrl.Throttle==1,'idle key'); board.Anchored=false").exec()?;
+    for _ in 0..8 { frame()?; }
+    lua.load("assert(board.Position.Z<0,'no drive'); push(false)").exec()?;
+    for _ in 0..12 { frame()?; }
+    lua.load("assert(ctrl.Throttle==0 and math.abs(board.AssemblyLinearVelocity.Z)<.001,'no brake')").exec()?;
+    for _ in 0..4 { frame()?; }
+    let before = crate::rust_host::frame_phases::local_physics::simulation_runs(&lua);
+    for _ in 0..10 { frame()?; }
+    assert_eq!(crate::rust_host::frame_phases::local_physics::simulation_runs(&lua), before);
+    lua.load("push(true)").exec()?;
+    frame()?;
+    lua.load("assert(board.AssemblyLinearVelocity.Z<0,'sleeping board did not wake'); board.Anchored=true").exec()?;
+    frame()?;
+    lua.load("motor.Enabled=false").exec()?;
+    frame()?;
+    lua.load("assert(ctrl.Parent==nil and board.ControllingHumanoid==nil,'pinned release')").exec()
+}
+
+#[test]
 fn skateboard_ground_drive_brakes_and_leaves_the_floor() -> Result<()> {
     let (lua, _w) = setup()?;
     let sched = scheduler_for(&lua)?;

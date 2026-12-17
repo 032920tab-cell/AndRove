@@ -33,7 +33,6 @@ pub(super) fn bind(
             continue;
         };
         let b = &mut bodies[body];
-        b.controller_driven = true;
         b.walk = None;
         b.humanoid_walk_vel = None;
         let scripted =
@@ -52,10 +51,13 @@ pub(super) fn bind(
             .peek(&controller)
             .and_then(|n| n.local_overrides.get(STATE)?.as_i64())
             .unwrap_or(0) as i32;
+        // Neutral boards can sleep. The frame hook watches for input.
+        let throttle = axis("Throttle", scripted[0]);
+        b.controller_driven |= throttle != 0.;
         drives.push(Drive {
             body,
             rotation: b.members.get(member).map_or(IDENTITY_ROT, |m| m.rel_rot),
-            throttle: axis("Throttle", scripted[0]),
+            throttle,
             steer: axis("Steer", scripted[1]),
             scripted,
             sticky: read_bool(ctx, &board, "StickyWheels") != Some(false),

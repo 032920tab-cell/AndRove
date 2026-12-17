@@ -302,6 +302,7 @@ struct LocalPhysicsState {
     idle_topology_revision: u64,
     idle_header_epoch: u64,
     idle_record_epoch: u64,
+    idle_board_axes: Option<[i32; 2]>,
     idle_node_count: usize,
     // A slack joint may engage at a later sample if the frame length changes.
     idle_support_dt: Option<f64>,
@@ -1005,6 +1006,7 @@ impl LocalPhysicsState {
         self.idle_topology_revision = u64::MAX;
         self.idle_header_epoch = u64::MAX;
         self.idle_record_epoch = u64::MAX;
+        self.idle_board_axes = None;
         self.idle_node_count = usize::MAX;
         self.last_mutations_stamp = (0, 0);
         self.last_intent_sequence = 0;
@@ -1284,6 +1286,7 @@ fn step_physics_method(
         fire_pair_touch(lua, ctx, &a, &b, "TouchEnded")?;
     }
     if !ctx.borrow().nodes.is_live(root_id) { return Ok(MultiValue::new()); }
+    let boards = super::super::seats::boards(lua, ctx, root_id, filter_parts.as_ref())?;
     run_simulation(
         lua,
         ctx,
@@ -1292,6 +1295,7 @@ fn step_physics_method(
         dt,
         true,
         filter_parts.as_ref(),
+        boards,
     )?;
     controller::publish(lua, ctx, root_id, true)?;
     Ok(MultiValue::new())
@@ -1316,6 +1320,11 @@ pub(crate) fn position_goal_changed(lua: &Lua, ctx: &world::WorldRef, id: &str) 
             }
         }
     }
+}
+
+#[cfg(test)]
+pub(crate) fn simulation_runs(lua: &Lua) -> usize {
+    ensure_state(lua).borrow().runs as usize
 }
 
 fn ensure_state(lua: &Lua) -> Rc<RefCell<LocalPhysicsState>> {
@@ -1662,6 +1671,9 @@ pub(crate) fn step_auto(lua: &Lua, ctx: &world::WorldRef, elapsed: f64) -> mlua:
     // O(1) zero-allocation fast exit when nothing has changed and nothing is awake.
     if !st.full_gravity_enabled
         && st.initial_scan_done
+        && st.idle_board_axes.is_none_or(|axes| {
+            st.idle_record_epoch == record_epoch && axes == super::super::input::skateboard_axes(lua)
+        })
         && st.water.idle(&ctx.borrow(), st.idle_record_epoch)
         && (!st.wind.present() || st.idle_record_epoch == record_epoch)
         && (st.paused_activity || (st.active_roots.is_empty() && st.active_humanoids.is_empty()))
@@ -1705,6 +1717,13 @@ pub(crate) fn step_auto(lua: &Lua, ctx: &world::WorldRef, elapsed: f64) -> mlua:
         return Ok(());
     };
 
+    // Mounts and held keys can change while every assembly is pinned.
+    // Resolve them before the wake decision, outside the state borrow.
+    let mut boards = super::super::seats::boards(lua, ctx, &workspace_id, None)?;
+    boards.retain(|id| ctx.borrow().nodes.server_owned(id) == Some(false));
+    state_rc.borrow_mut().idle_board_axes =
+        (ctx.borrow().nodes.static_class_count(&["SkateboardPlatform"]) != 0)
+            .then(|| super::super::input::skateboard_axes(lua));
     let live_excluded_char = live_detached_character_root(ctx, &state_rc.borrow());
     physics_water::wake(ctx, &mut state_rc.borrow_mut(), &workspace_id,
         live_excluded_char.as_ref().and_then(|e| e.root_id.as_deref()));
@@ -1745,6 +1764,7 @@ pub(crate) fn step_auto(lua: &Lua, ctx: &world::WorldRef, elapsed: f64) -> mlua:
         }
         let run = st.full_gravity_enabled
             || check_contacts
+            || boards.iter().any(|id| pins.free(ctx, id))
             || st.active_roots.iter().any(|id| {
                 live_excluded_char.as_ref().and_then(|c| c.root_id.as_ref()) != Some(id)
                     && in_world_root(&w, id, &workspace_id)
@@ -1783,6 +1803,7 @@ pub(crate) fn step_auto(lua: &Lua, ctx: &world::WorldRef, elapsed: f64) -> mlua:
         elapsed.min(MAX_AUTO_DT),
         false,
         None,
+        boards,
     )?;
     controller::publish(lua, ctx, &workspace_id, false)
 }
@@ -3471,9 +3492,9 @@ fn run_simulation(
     dt: f64,
     explicit_call: bool,
     filter_parts: Option<&HashSet<String>>,
+    boards: Vec<String>,
 ) -> mlua::Result<()> {
     let gravity = read_gravity(ctx, world_root_id);
-    let boards = super::super::seats::boards(lua, ctx, world_root_id, filter_parts)?;
     let start_time = if ctx.borrow().nodes.class_name(world_root_id) == Some("Workspace") {
         let mut state = state_rc.borrow_mut();
         let start = state.workspace_time;
