@@ -1167,12 +1167,12 @@ impl AncestorMemo {
 
 /// ReplicatedFirst has finished replicating (replication tag 12), or the whole
 /// initial world has (tag 13 comes after it).
-fn replicated_first_ready(world: &world::World) -> bool {
+pub(super) fn replicated_first_ready(world: &world::World) -> bool {
     world.snapshot.get("replicated_first_complete").and_then(Json::as_bool) == Some(true)
         || world.snapshot.get("initial_replication_complete").and_then(Json::as_bool) == Some(true)
 }
 
-fn in_replicated_first(world: &world::World, id: &str) -> bool {
+pub(super) fn in_replicated_first(world: &world::World, id: &str) -> bool {
     let mut cursor = world.nodes.parent(id).flatten();
     let mut steps = 0usize;
     while let Some(current) = cursor {

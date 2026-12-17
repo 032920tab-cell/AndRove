@@ -3023,16 +3023,7 @@ pub fn apply_delta_with_lua(
     }
     if loaded && !previously_loaded {
         if let Some(id) = game {
-            super::signals::fire(lua, ctx, &id, "Loaded", MultiValue::new())?;
-            // Early scripts can be parked on the provisional game for several
-            // updates before the received DataModel becomes the global root.
-            // Loading is a world transition shared by both handles.
-            let fallback = world_globals::SNAPSHOT_ROOT;
-            if id != fallback && ctx.borrow().nodes.is_live(fallback)
-                && ctx.borrow().nodes.class_name(fallback) == Some("DataModel")
-            {
-                super::signals::fire(lua, ctx, fallback, "Loaded", MultiValue::new())?;
-            }
+            fire_loaded(lua, ctx, &id)?;
         }
     }
 
@@ -3409,6 +3400,19 @@ fn clear_received_property_override(node: &mut Node, key: &str) {
     compact_node_data(node);
 }
 
+fn fire_loaded(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<()> {
+    super::signals::fire(lua, ctx, id, "Loaded", MultiValue::new())?;
+    // Early scripts can wait on the provisional game before the received
+    // DataModel becomes the global root. Both handles share this transition.
+    let fallback = world_globals::SNAPSHOT_ROOT;
+    if id != fallback && ctx.borrow().nodes.is_live(fallback)
+        && ctx.borrow().nodes.class_name(fallback) == Some("DataModel")
+    {
+        super::signals::fire(lua, ctx, fallback, "Loaded", MultiValue::new())?;
+    }
+    Ok(())
+}
+
 /// Refresh an Actor fork from the root after another VM committed local state,
 /// publishing the corresponding instance signals in the receiving VM.
 pub fn sync_actor_fork_with_lua(
@@ -3435,9 +3439,14 @@ pub fn sync_actor_fork_with_lua(
     let mut health_events = super::humanoid_health::prepare(actor_world, journal, None, &Default::default(), &Default::default());
     let mut property_events =
         super::property_events::prepare_for_actor(lua, actor_world, journal, &listened);
+    let loaded;
+    let player_changed;
     {
         let root = root_world.borrow();
         let mut actor = actor_world.borrow_mut();
+        loaded = actor.snapshot["initial_replication_complete"] != true
+            && root.snapshot["initial_replication_complete"] == true;
+        player_changed = actor.snapshot["local_player"] != root.snapshot["local_player"];
         // Prepare notifications against the old values above, then discard only
         // overlays superseded by accepted receipts. Local journals have no
         // sequence; stale receipts must not undo subsequent script writes.
@@ -3500,6 +3509,17 @@ pub fn sync_actor_fork_with_lua(
     super::geometry::mass_events::synchronize(lua, actor_world, &property_events)?;
     resolve_instance_handle_waiters(lua, actor_world)?;
     super::camera::refresh_after_actor_sync(lua, actor_world, camera_before, journal)?;
+    if player_changed {
+        let players = actor_world.borrow().services.get("Players").cloned();
+        if let Some(id) = players {
+            emit_property_changed_direct(lua, actor_world, &id, "LocalPlayer")?;
+        }
+    }
+    if loaded {
+        if let Some(id) = world_globals::refresh(lua, actor_world, None, true)? {
+            fire_loaded(lua, actor_world, &id)?;
+        }
+    }
     for (row_index, row) in journal.iter().enumerate() {
         player_events.publish(lua, actor_world, row_index)?;
         collection_events.publish(lua, actor_world, row_index)?;

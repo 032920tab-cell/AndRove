@@ -1204,11 +1204,12 @@ fn cached_runnable_actor_ids<'a>(
 }
 
 fn runnable_actor_ids_in(world: &world::World) -> HashSet<String> {
-    if world
+    let loading = world
         .snapshot
         .get("initial_replication_complete")
         .and_then(Json::as_bool)
-        == Some(false)
+        == Some(false);
+    if (loading && !super::lifecycle::replicated_first_ready(world))
         || world.nodes.first_live_id_of_class("Actor").is_none()
     {
         return HashSet::new();
@@ -1293,6 +1294,15 @@ fn runnable_actor_ids_in(world: &world::World) -> HashSet<String> {
             cursor = world.nodes.parent(&parent_id).flatten();
         }
         if let Some(actor_id) = nearest_actor {
+            // Match lifecycle::eligible_in: ReplicatedFirst LocalScripts
+            // belong to the main VM, client-context Scripts to their Actor.
+            let local = world.nodes.class_name(&script_id) == Some("LocalScript");
+            if loading || local {
+                let early = super::lifecycle::in_replicated_first(world, &script_id);
+                if (loading && !early) || (local && early) {
+                    continue;
+                }
+            }
             runnable.insert(actor_id);
         }
     }
@@ -2785,6 +2795,63 @@ mod fast_path_tests {
         assert!(runtime_ref(&root).unwrap().borrow().actors.is_empty());
         assert!(world::in_data_model(&world.borrow(), "workspace"));
         assert!(!world::in_data_model(&world.borrow(), "loose_ls"));
+    }
+
+    #[test]
+    fn replicated_first_actor_starts_only_its_client_script_before_world_load() {
+        let snapshot = json!({
+            "version":1,"sequence":1,"initial_replication_complete":false,
+            "services":{"Workspace":"ws","ReplicatedFirst":"rf","Players":"players"},
+            "nodes":[
+                {"id":"game","class_name":"DataModel","name":"game"},
+                {"id":"players","class_name":"Players","name":"Players","parent":"game"},
+                {"id":"user","class_name":"Player","name":"Player","parent":"players"},
+                {"id":"ws","class_name":"Workspace","name":"Workspace","parent":"game","attributes_known":true,"attributes":{}},
+                {"id":"rf","class_name":"ReplicatedFirst","name":"ReplicatedFirst","parent":"game"},
+                {"id":"early","class_name":"Actor","parent":"rf","name":"Early"},
+                {"id":"main","class_name":"Actor","parent":"rf","name":"Main"},
+                {"id":"late","class_name":"Actor","parent":"ws","name":"Late"},
+                {"id":"early_script","class_name":"Script","parent":"early","name":"Client",
+                 "properties":{"RunContext":2,"Source":r#"
+                    workspace:SetAttribute('Early',not game:IsLoaded())
+                    local players=game:GetService('Players')
+                    players:GetPropertyChangedSignal('LocalPlayer'):Connect(function()
+                        workspace:SetAttribute('Bound',players.LocalPlayer ~= nil)
+                    end)
+                    game.Loaded:Wait()
+                    workspace:SetAttribute('Resumed',true)
+                 "#}},
+                {"id":"local","class_name":"LocalScript","parent":"main","name":"Local",
+                 "properties":{"Source":"return 1"}},
+                {"id":"late_script","class_name":"Script","parent":"late","name":"Client",
+                 "properties":{"RunContext":2,"Source":"workspace:SetAttribute('Late',game:IsLoaded())"}}
+            ]
+        });
+        let world = Rc::new(RefCell::new(world::World::from_snapshot(&snapshot, None).unwrap()));
+        let root = Lua::new();
+        scheduler::install(&root, &Rc::new(RefCell::new(scheduler::Scheduler::new()))).unwrap();
+        super::super::install_bindings(&root, &world).unwrap();
+        let pool = SharedTableRegistry::default();
+        shared_tables::install(&root, &world, pool.clone()).unwrap();
+        install(&root, &world, pool.clone()).unwrap();
+        let receive = |seq, key: &str| {
+            let mut delta = json!({"version":1,"sequence":seq,"delta":true,"actions":[]});
+            delta[key] = json!(true);
+            if seq == 3 {
+                delta["local_player"] = json!("user");
+            }
+            world::apply_delta_with_lua(&root, &world, &delta, None).unwrap();
+            for _ in 0..3 {
+                step(&root, &world, &pool, Duration::from_millis(30)).unwrap();
+            }
+        };
+        assert!(!has_planned_vm(&root, &world));
+        receive(2, "replicated_first_complete");
+        assert_eq!(runnable_actor_ids_in(&world.borrow()), HashSet::from(["early".to_owned()]));
+        root.load("assert(workspace:GetAttribute('Early') and not workspace:GetAttribute('Late'))").exec().unwrap();
+        receive(3, "initial_replication_complete");
+        assert_eq!(runnable_actor_ids_in(&world.borrow()), HashSet::from(["early".to_owned(), "late".to_owned()]));
+        root.load("assert(workspace:GetAttribute('Late'),'late'); assert(workspace:GetAttribute('Resumed'),'resume'); assert(workspace:GetAttribute('Bound'),'player')").exec().unwrap();
     }
 
     #[test]
