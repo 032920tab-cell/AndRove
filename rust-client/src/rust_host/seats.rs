@@ -30,14 +30,17 @@ fn is_seat(ctx: &WorldRef, id: &str) -> bool {
 
 /// The Humanoid of the character `part` belongs to (its model, or the
 /// model above an accessory).
-fn humanoid_of(ctx: &WorldRef, part: &str) -> Option<String> {
+fn humanoid_of(ctx: &WorldRef, part: &str, watched: &mut Vec<String>) -> Option<String> {
+    watched.push(part.to_owned());
     let mut model = ctx.borrow().nodes.live_parent(part);
     for _ in 0..2 {
         let current = model?;
+        watched.push(current.clone());
         if let Some(humanoid) = world::children(ctx, &current)
             .into_iter()
             .find(|child| world::is_a(ctx, child, "Humanoid"))
         {
+            watched.push(humanoid.clone());
             return Some(humanoid);
         }
         model = ctx.borrow().nodes.live_parent(&current);
@@ -47,7 +50,7 @@ fn humanoid_of(ctx: &WorldRef, part: &str) -> Option<String> {
 
 /// The Humanoid the seat's SeatWeld holds: the character of the weld's part
 /// that is not the seat.
-fn welded_humanoid(ctx: &WorldRef, seat: &str) -> Option<String> {
+fn welded_humanoid(ctx: &WorldRef, seat: &str, watched: &mut Vec<String>) -> Option<String> {
     world::children(ctx, seat).into_iter().find_map(|child| {
         if !world::is_a(ctx, &child, "Weld") || !ctx.borrow().nodes.name_matches(&child, SEAT_WELD) {
             return None;
@@ -59,7 +62,7 @@ fn welded_humanoid(ctx: &WorldRef, seat: &str) -> Option<String> {
             (Some(p0), Some(p1)) if p1 == seat => Some(p0.to_owned()),
             _ => None,
         }?;
-        humanoid_of(ctx, &other)
+        humanoid_of(ctx, &other, watched)
     })
 }
 
@@ -93,6 +96,41 @@ fn set(lua: &Lua, ctx: &WorldRef, id: &str, key: &str, value: Json) -> mlua::Res
 /// with its vehicle (no weld row of its own) still lets its occupant go.
 #[derive(Default)]
 struct Occupied(HashMap<usize, HashMap<String, String>>);
+
+#[derive(Default)]
+struct WeldLinks {
+    by_seat: HashMap<String, Vec<String>>,
+    by_target: HashMap<String, BTreeSet<String>>,
+}
+
+#[derive(Default)]
+struct SeatLinks(HashMap<usize, WeldLinks>);
+
+fn update_links(lua: &Lua, ctx: &WorldRef, seat: &str, watched: Vec<String>) {
+    let key = std::rc::Rc::as_ptr(ctx) as usize;
+    if watched.is_empty() && !lua.app_data_ref::<SeatLinks>()
+        .is_some_and(|all| all.0.get(&key).is_some_and(|links| links.by_seat.contains_key(seat))) {
+        return;
+    }
+    let mut all = lua.remove_app_data::<SeatLinks>().unwrap_or_default();
+    let links = all.0.entry(key).or_default();
+    if let Some(old) = links.by_seat.remove(seat) {
+        for id in old {
+            if let Some(set) = links.by_target.get_mut(&id) {
+                set.remove(seat);
+                if set.is_empty() { links.by_target.remove(&id); }
+            }
+        }
+    }
+    if !watched.is_empty() {
+        for id in &watched {
+            links.by_target.entry(id.clone()).or_default().insert(seat.to_owned());
+        }
+        links.by_seat.insert(seat.to_owned(), watched);
+    }
+    if links.by_seat.is_empty() { all.0.remove(&key); }
+    lua.set_app_data(all);
+}
 
 fn occupied(lua: &Lua, ctx: &WorldRef, seat: &str, humanoid: Option<&str>) {
     let key = std::rc::Rc::as_ptr(ctx) as usize;
@@ -133,7 +171,9 @@ pub(super) fn sync(lua: &Lua, ctx: &WorldRef, seat: &str) -> mlua::Result<()> {
     } else {
         recorded_occupant(lua, ctx, seat)
     };
-    let occupant = if live { welded_humanoid(ctx, seat) } else { None };
+    let mut watched = Vec::new();
+    let occupant = if live { welded_humanoid(ctx, seat, &mut watched) } else { None };
+    update_links(lua, ctx, seat, watched);
     if previous == occupant {
         return Ok(());
     }
@@ -349,7 +389,7 @@ fn action_id(action: &Json) -> Option<&str> {
 /// Whether a set action changes one of `keys`.
 fn sets_any(action: &Json, keys: &[&str]) -> bool {
     if let Some(key) = action.get("property").or_else(|| action.get("key")).and_then(Json::as_str) {
-        return keys.contains(&key);
+        if keys.contains(&key) { return true; }
     }
     action["fields"].as_object().is_some_and(|fields| keys.iter().any(|key| fields.contains_key(*key)))
 }
@@ -367,14 +407,24 @@ fn weld_seat(ctx: &WorldRef, weld: &str) -> Option<String> {
 
 /// Before a received delta applies: the seats whose SeatWeld it may move or
 /// remove (their old parent is gone afterwards).
-pub(super) fn prepare(ctx: &WorldRef, actions: &[Json], previous: u64) -> Vec<String> {
+pub(super) fn prepare(lua: &Lua, ctx: &WorldRef, actions: &[Json], previous: u64,
+    hierarchy: &super::hierarchy_events::Receipt) -> Vec<String> {
     let mut seats = Vec::new();
-    for action in actions {
+    let key = std::rc::Rc::as_ptr(ctx) as usize;
+    let all = lua.app_data_ref::<SeatLinks>();
+    let links = all.as_ref().and_then(|all| all.0.get(&key));
+    for (index, action) in actions.iter().enumerate() {
         if action["sequence"].as_u64().unwrap_or(0) <= previous {
             continue;
         }
         match action["kind"].as_str() {
             Some("remove" | "destroy") => {
+                if let Some(links) = links {
+                    for id in hierarchy.removed(index) {
+                        seats.extend(links.by_target.get(id).into_iter().flatten().cloned());
+                        if links.by_seat.contains_key(id) { seats.push(id.to_owned()); }
+                    }
+                }
                 let ids = action["ids"].as_array().into_iter().flatten().filter_map(Json::as_str);
                 for id in action["id"].as_str().into_iter().chain(ids) {
                     seats.extend(weld_seat(ctx, id));
@@ -398,33 +448,42 @@ pub(super) fn after_delta(
     previous: u64,
     mut seats: Vec<String>,
 ) -> mlua::Result<()> {
-    let mut removals = false;
+    let key = std::rc::Rc::as_ptr(ctx) as usize;
+    let all = lua.app_data_ref::<SeatLinks>();
+    let links = all.as_ref().and_then(|all| all.0.get(&key));
     for action in actions {
         if action["sequence"].as_u64().unwrap_or(0) <= previous {
             continue;
         }
-        match action["kind"].as_str() {
+        let kind = action["kind"].as_str();
+        if let Some(links) = links {
+            if kind == Some("create") || (matches!(kind, Some("set" | "set_property")) && sets_any(action, &["Parent"])) {
+                if let Some(id) = action_id(action) {
+                    seats.extend(links.by_target.get(id).into_iter().flatten().cloned());
+                    let w = ctx.borrow();
+                    if w.nodes.live_class_name(id) == Some("Humanoid") {
+                        if let Some(parent) = w.nodes.live_parent_str(id) {
+                            seats.extend(links.by_target.get(parent.as_ref()).into_iter().flatten().cloned());
+                        }
+                    }
+                }
+            }
+        }
+        match kind {
             Some("create") => {
-                if action["node"]["class_name"].as_str() == Some("Weld") {
+                if matches!(action["node"]["class_name"].as_str(), Some("Seat" | "VehicleSeat")) {
+                    seats.extend(action_id(action).map(str::to_owned));
+                } else if action["node"]["class_name"].as_str() == Some("Weld") {
                     seats.extend(action_id(action).and_then(|id| weld_seat(ctx, id)));
                 }
             }
             Some("set" | "set_property") if sets_any(action, &["Parent", "Part0", "Part1", "Name"]) => {
                 seats.extend(action_id(action).and_then(|id| weld_seat(ctx, id)));
             }
-            Some("remove" | "destroy") => removals = true,
             _ => {}
         }
     }
-    if removals {
-        let key = std::rc::Rc::as_ptr(ctx) as usize;
-        if let Some(map) = lua.app_data_ref::<Occupied>() {
-            if let Some(set) = map.0.get(&key) {
-                let world = ctx.borrow();
-                seats.extend(set.keys().filter(|seat| !world.nodes.is_live(seat)).cloned());
-            }
-        }
-    }
+    drop(all);
     if seats.is_empty() {
         return Ok(());
     }
@@ -597,6 +656,33 @@ mod tests {
         super::sync_all(&lua, &world).unwrap();
         delta(&lua, &world, 2, json!([{"kind": "destroy", "sequence": 2, "id": "chair"}]));
         assert!(lua.load("return workspace.Dad.Humanoid.SeatPart == nil").eval::<bool>().unwrap());
+    }
+
+    #[test]
+    fn occupancy_follows_late_rider_and_detached_root_without_weld_edits() {
+        let (lua, world) = live_world(false);
+        super::sync_all(&lua, &world).unwrap();
+        delta(&lua, &world, 2, json!([{"kind":"create","sequence":2,"node":{
+            "id":"link","class_name":"Weld","name":"SeatWeld","parent":"chair",
+            "properties":{"Part0":{"$ref":"chair"},"Part1":{"$ref":"lateroot"}}
+        }}]));
+        delta(&lua, &world, 3, json!([{"kind":"create","sequence":3,"node":{
+            "id":"lateroot","class_name":"Part","parent":"dad"
+        }}]));
+        lua.load("assert(workspace.Seat.Occupant == workspace.Dad.Humanoid)").exec().unwrap();
+        delta(&lua, &world, 4, json!([{"kind":"set","sequence":4,"id":"lateroot","property":"Parent","value":null}]));
+        lua.load("assert(not workspace.Seat.Occupant and not workspace.Dad.Humanoid.SeatPart)").exec().unwrap();
+        delta(&lua, &world, 5, json!([{"kind":"set","sequence":5,"id":"lateroot","property":"Parent","value":"dad"}]));
+        lua.load("assert(workspace.Dad.Humanoid.SeatPart == workspace.Seat)").exec().unwrap();
+        delta(&lua, &world, 6, json!([{"kind":"destroy","sequence":6,"id":"dadhum"}]));
+        lua.load("assert(not workspace.Seat.Occupant)").exec().unwrap();
+        delta(&lua, &world, 7, json!([{"kind":"create","sequence":7,"node":{
+            "id":"newhum","name":"Humanoid","class_name":"Humanoid","parent":"dad"
+        }}]));
+        lua.load("assert(workspace.Seat.Occupant == workspace.Dad.Humanoid)").exec().unwrap();
+        delta(&lua, &world, 8, json!([{"kind":"destroy","sequence":8,"id":"link"}]));
+        lua.load("assert(not workspace.Seat.Occupant and not workspace.Dad.Humanoid.SeatPart)").exec().unwrap();
+        assert!(lua.app_data_ref::<super::SeatLinks>().unwrap().0.is_empty());
     }
 
     #[test]

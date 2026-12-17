@@ -2958,7 +2958,7 @@ pub fn apply_delta_with_lua(
     let mut attribute_events =
         super::attribute_events::prepare_received(ctx, actions, Some(starting_sequence), &hierarchy_events);
     drop(early);
-    let seats = super::seats::prepare(ctx, actions, starting_sequence);
+    let seats = super::seats::prepare(lua, ctx, actions, starting_sequence, &hierarchy_events);
     let wiring = super::audio_wiring::before_delta(lua, ctx, actions, starting_sequence);
     let mut custom = super::custom_events::Replay::prepare(lua, ctx, actions, starting_sequence);
     let mut destroyed_nodes = Vec::new();
