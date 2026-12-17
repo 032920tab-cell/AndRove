@@ -1738,6 +1738,7 @@ impl Scene {
         let mut velocity_drives = Vec::new();
         let mut orientations = Vec::new();
         let mut positions = Vec::new();
+        let mut rockets = Vec::new();
         for force in forces {
             if coupled.iter().any(|r| r.drive.as_ref().is_some_and(|d| d.id == *force)) { continue; }
             match view.class_name(force) {
@@ -1945,7 +1946,7 @@ impl Scene {
                                 || n.property_vec3("MaxTorque") == Some([0.;3]))) {
                         continue;
                     }
-                    return Err("force_class_unsupported");
+                    rockets.push(Self::read_rocket(view,force,id)?);
                 }
                 Some("BodyThrust") => {
                     let vector = |name| field(view, force, name).as_ref()
@@ -1978,7 +1979,7 @@ impl Scene {
             }
         }
         if offset==[0.;3] && water.is_none() && air.is_none() && motor.is_none() && angular_motor.is_none() && world_moments.is_empty() && spin_targets.is_empty()
-            && velocity_drives.is_empty() && orientations.is_empty() && positions.is_empty()
+            && velocity_drives.is_empty() && orientations.is_empty() && positions.is_empty() && rockets.is_empty()
             && total == [0.; 3] && thrust == [0.; 3] && torque == [0.; 3] {
             return Ok(Loads { primitive, moving_mesh, ..Default::default() });
         }
@@ -2007,7 +2008,53 @@ impl Scene {
         }
         Ok(Loads { primitive, floor_patches:Vec::new(), ceiling_patches:Vec::new(), wall_patches:Vec::new(), stack_pressure:0., peers:Vec::new(), shapes: Vec::new(), hulls:Vec::new(), belts: Vec::new(), contacts: Vec::new(), acceleration, servo, extra_linear, local_linear, local_angular, angular,
             moving_mesh,mesh_volume:water.as_ref().and_then(|_|mesh_volume(view,id,size)),
-            water, air, extra_angular, inverse_moments, wedge, world_moments, velocity_drives, mass, orientations, positions })
+            water, air, extra_angular, inverse_moments, wedge, world_moments, velocity_drives, mass, orientations, positions, rockets })
+    }
+
+    fn read_rocket(view: &WorldView, force: &str, body: &str)
+        -> Result<crate::rust_host::frame_phases::local_physics::OwnedRocket, &'static str> {
+        let invalid = "invalid_rocket_drive";
+        let node = view.read_only_node(force).ok_or(invalid)?;
+        if node.property_bool("Active") != Some(true) { return Err(invalid); }
+        let num = |key, default| match node.property(key) {
+            None => Ok(default),
+            Some(v) => v.as_f64().filter(|x| x.abs() <= 1e12).map(|x| x.max(0.)).ok_or(invalid),
+        };
+        let factor = num("CartoonFactor",0.7)?.min(1.);
+        let thrust = match node.property("MaxThrust") {
+            None => 4000.,
+            Some(v) => drive_limit(&v).ok_or(invalid)?.max(0.),
+        };
+        let torque = match node.property("MaxTorque") {
+            None => [400000.,400000.,0.],
+            Some(v) => drive_limits(&v).ok_or(invalid)?.map(|x| x.max(0.)),
+        };
+        let mut goal = match node.property("TargetOffset") {
+            None => [0.;3],
+            Some(v) => vec3_ref(&v).ok_or(invalid)?,
+        };
+        let mut motion = [0.;3];
+        let mut self_target = false;
+        if let Some(target) = node.property("Target").filter(|v| !v.is_null()) {
+            let missing = "rocket_target_unavailable";
+            let part = target["$ref"].as_str().ok_or(missing)?;
+            self_target = part == body;
+            if !self_target {
+                let origin = support_frame(view,part).ok_or(missing)?.0;
+                for i in 0..3 { goal[i] += origin[i]; }
+                if !fixed_support(view,part) {
+                    let target = view.read_only_node(part).ok_or(missing)?;
+                    if let Some(m) = crate::live_physics::SurfaceMotion::received(view,&target,origin) {
+                        motion = m.linear;
+                    }
+                }
+            }
+        }
+        Ok(crate::rust_host::frame_phases::local_physics::OwnedRocket {
+            goal, motion, self_target, thrust, torque, speed:num("MaxSpeed",30.)?,
+            p:num("ThrustP",5.)?, d:num("ThrustD",0.001)?,
+            turn:factor*num("TurnP",3000.)?, damping:factor*num("TurnD",500.)?,
+        })
     }
 
     fn read_alignment(view: &WorldView, force: &str, position: bool, arm: [f64;3],

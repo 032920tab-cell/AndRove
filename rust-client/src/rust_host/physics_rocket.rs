@@ -158,6 +158,58 @@ fn swept(from: [f64; 3], to: [f64; 3], paths: &Paths, radius: f64) -> bool {
     }
 }
 
+fn steering(rot: &[f64;9], error: [f64;3]) -> [f64;9] {
+    let forward = [-rot[2], -rot[5], -rot[8]];
+    let wanted = normalize3(error);
+    let axis = cross3(forward, wanted);
+    let angle = len3(axis).atan2(dot3(forward, wanted));
+    let axis = if len3(axis) < 1e-10 {
+        [rot[1], rot[4], rot[7]]
+    } else {
+        normalize3(axis)
+    };
+    axis_angle_matrix(axis, angle)
+}
+
+fn desired_velocity(error: [f64;3], p: f64, d: f64, speed: f64, h: f64) -> [f64;3] {
+    scale3(align::cap(scale3(error, p.min(1. / h)), speed), 1. / (1. + d * h))
+}
+
+#[derive(Debug)]
+pub(crate) struct OwnedRocket {
+    pub goal: [f64;3],
+    pub motion: [f64;3],
+    pub self_target: bool,
+    pub speed: f64,
+    pub thrust: f64,
+    pub p: f64,
+    pub d: f64,
+    pub turn: f64,
+    pub damping: f64,
+    pub torque: [f64;3],
+}
+
+impl OwnedRocket {
+    pub(crate) fn apply(&self, frame: &mut crate::owned_part_poses::PartFrame,
+        mass: f64, inertia: super::physics_angular::SpinInertia<'_>, t: f64, h: f64,
+        impulses: &mut Vec<[f64;3]>) -> Result<(), &'static str> {
+        let error = if self.self_target { self.goal } else {
+            sub3(add3(self.goal, scale3(self.motion,t)), frame.position)
+        };
+        let desired = desired_velocity(error,self.p,self.d,self.speed,h);
+        frame.linear = add3(frame.linear,align::cap(sub3(desired,frame.linear),self.thrust*h/mass));
+        if self.turn > 0. && self.torque != [0.;3] && len3(error) > 1e-9 {
+            let rot = &frame.rotation;
+            let drive = AngularDrive {
+                target: AngularTarget::Orientation(mul_mat(&steering(rot,error),rot),self.damping),
+                gain: self.turn, limits: self.torque, inverse_moments: inertia.0,
+            };
+            frame.angular = aligned_spin(rot,frame.angular,inertia.0,inertia.1,h,&[],Some(&drive),&[],impulses)?;
+        }
+        Ok(())
+    }
+}
+
 impl Bound {
     fn drive<'a>(&self, bodies: &'a [SimulatedAssembly]) -> &'a Drive {
         let MoverSpec::Rocket(d) = &bodies[self.body].movers[self.mover] else {
@@ -181,25 +233,16 @@ impl Bound {
         let b = &bodies[self.body];
         let [source, goal] = self.points(bodies, d);
         let error = sub3(goal, source);
-        let desired = align::cap(scale3(error, d.p.min(1. / h)), d.speed);
+        let desired = desired_velocity(error,d.p,d.d,d.speed,h);
         // Implicit drag keeps high damping from reversing velocity under gravity.
         let point_velocity = add3(b.lin_vel, cross3(b.ang_vel, sub3(source, b.center())));
-        let change = sub3(scale3(desired, 1. / (1. + d.d * h)), point_velocity);
+        let change = sub3(desired, point_velocity);
         let velocity = add3(b.lin_vel, align::cap(change, d.thrust * h / b.mass));
         if d.turn > 0. && len3(error) > 1e-9 {
             let rot = mul_mat(&b.rot, &d.rotation);
-            let forward = [-rot[2], -rot[5], -rot[8]];
-            let wanted = normalize3(error);
-            let axis = cross3(forward, wanted);
-            let angle = len3(axis).atan2(dot3(forward, wanted));
-            let axis = if len3(axis) < 1e-10 {
-                [rot[1], rot[4], rot[7]]
-            } else {
-                normalize3(axis)
-            };
             let motor = b.legacy_motor(
                 &MoverSpec::BodyGyro {
-                    target_rot: mul_mat(&axis_angle_matrix(axis, angle), &b.rot),
+                    target_rot: mul_mat(&steering(&rot,error), &b.rot),
                     p: d.turn,
                     d: d.damping,
                     max_torque: d.torque,

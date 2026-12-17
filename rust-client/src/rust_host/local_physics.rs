@@ -30,6 +30,7 @@ pub(crate) use animation::Spring as AnimationSpring;
 mod position;
 #[path = "physics_rocket.rs"]
 mod rocket;
+pub(crate) use rocket::OwnedRocket;
 #[path = "physics_board.rs"]
 mod board;
 #[path = "physics_loads.rs"]

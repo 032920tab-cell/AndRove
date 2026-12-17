@@ -90,7 +90,7 @@ fn step_in_scene(scene: &Scene, view: &WorldView, id: &str, root: &str,
         // Even with no initial contacts, a motor can leave the predicted
         // bounds and return before the end of the frame.
         let track_bounds = !geometry.is_empty() || (!scene.disjoint_flight &&
-            (loads.water.is_some() || loads.air.is_some() || !loads.positions.is_empty() || loads.servo.iter().chain(&loads.extra_linear)
+            (loads.water.is_some() || loads.air.is_some() || !loads.rockets.is_empty() || !loads.positions.is_empty() || loads.servo.iter().chain(&loads.extra_linear)
                 .any(|s| s.max_force.contains(&f64::INFINITY))));
         let result = dynamics::step_interval(frame,size,dt,gravity,loads,&geometry,&mut |start,end,duration| {
             if track_bounds {
@@ -3622,7 +3622,8 @@ mod scene_cache_tests {
         let mut store = created(json!([
             {"id":"box","class_name":"Part","properties":{"Mass":2.}},
             {"id":"rocket","parent":"box","class_name":"RocketPropulsion",
-                "properties":{"Active":false,"MaxThrust":0,"MaxTorque":{"$vector3":[100,100,0]}}},
+                "properties":{"Active":false,"MaxThrust":0,"TargetOffset":{"$vector3":[20,0,0]},
+                    "MaxTorque":{"$vector3":[100,100,0]}}},
             {"id":"lift","parent":"box","class_name":"BodyForce","properties":{"Force":{"$vector3":[0,240,0]}}}
         ]));
         let scene = Scene::build(&store.view(),&parents);
@@ -3633,13 +3634,40 @@ mod scene_cache_tests {
                 {"kind":"set","sequence":seq,"id":"rocket","fields":{"Active":active}}
             ]})).unwrap();
             let loads = scene.loads(&store.view(),"box",[2.;3]);
-            if active {
-                assert_eq!(loads.err(),Some("force_class_unsupported"));
-                continue;
-            }
             let out = dynamics::step_traced(&frame,[2.;3],1./240.,120.,&loads.unwrap(),&[],&mut |_,_,_| {}).unwrap();
             assert_eq!(out.linear,[0.;3]);
+            if active {
+                assert!(out.angular[1] < 0. && out.angular[1] >= -0.312501, "{out:?}");
+            } else {
+                assert_eq!(out.angular,[0.;3]);
+            }
         }
+    }
+
+    #[test]
+    fn rocket_tracks_moving_target_with_world_offset_and_limited_thrust() {
+        let parents = HashMap::from([("Part".into(),"BasePart".into()),
+            ("RocketPropulsion".into(),"BodyMover".into())]);
+        let store = created(json!([
+            {"id":"box","class_name":"Part","properties":{"Mass":2.}},
+            {"id":"goal","class_name":"Part","properties":{"Anchored":false,
+                "CFrame":{"$cframe":{"position":[5,0,0],"rotation":[0,0,1,0,1,0,-1,0,0]}},
+                "AssemblyLinearVelocity":{"$vector3":[0,100,0]}}},
+            {"id":"rocket","parent":"box","class_name":"RocketPropulsion","properties":{
+                "Active":true,"Target":{"$ref":"goal"},"TargetOffset":{"$vector3":[5,0,0]},
+                "MaxThrust":480,"MaxSpeed":12,"ThrustD":0,"CartoonFactor":0}}
+        ]));
+        let scene = Scene::build(&store.view(),&parents);
+        let loads = scene.loads(&store.view(),"box",[2.;3]).unwrap();
+        let frame = PartFrame { id:1, position:[0.;3], rotation:rove_client_core::physics::IDENTITY_ROTATION,
+            linear:[0.;3], angular:[0.;3] };
+        let step = |dt| dynamics::step_traced(&frame,[2.;3],dt,0.,&loads,&[],&mut |_,_,_| {}).unwrap();
+        let first = step(1./240.);
+        assert_eq!(first.linear,[1.,0.,0.]);
+        let later = step(0.1);
+        assert!(later.linear[0]>7. && later.linear[1]>7. && later.linear[2]==0.,"{later:?}");
+        assert!((later.linear[0].hypot(later.linear[1])-12.).abs()<1e-7);
+        assert_eq!(later.angular,[0.;3]);
     }
 
     #[test]
