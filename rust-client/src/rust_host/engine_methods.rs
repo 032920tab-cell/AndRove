@@ -871,6 +871,24 @@ pub(super) fn restore_rig(lua: &Lua, id: &str, rows: &serde_json::Value) -> Resu
     objects.raw_set(id, state)
 }
 
+pub(super) fn reset_animation_pins(
+    lua: &Lua, ctx: &WorldRef, id: &str, previous: Option<&serde_json::Value>,
+) -> Result<()> {
+    // Untouched nodes derive defaults lazily. Avoid loading the authoring
+    // module or allocating per-node state when there is nothing to reset.
+    if !signals::has_receivers(lua, ctx, id, "InputPinsChanged")? {
+        if let Some(objects) = lua.named_registry_value::<Option<Table>>(STATE)? {
+            if let Some(state) = objects.raw_get::<Option<Table>>(id)? {
+                state.raw_set("pins", Value::Nil)?;
+            }
+        }
+        return Ok(());
+    }
+    let module = library(lua, ctx, "Rove.Authoring", include_str!("authoring.luau"))?;
+    let old = previous.map(|v| world::value_from_json(lua, ctx, v)).transpose()?;
+    module.raw_get::<Function>("resetPins")?.call((world::instance(lua, ctx, id)?, old))
+}
+
 fn state_objects(lua: &Lua) -> Result<Table> {
     Ok(match lua.named_registry_value::<Option<Table>>(STATE)? {
         Some(t) => t,

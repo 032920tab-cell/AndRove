@@ -152,7 +152,26 @@ for _,name in {"GetNames","GetParents","GetPreTransforms","GetPostTransforms","G
     M[name]=function(d) local rig=internal(d).rig; return if rig then table.clone(rig[name]) else {} end
 end
 
-local defaults={GraphOutput={"Pose"},SpeedNode={"Pose"},MaskNode={"Pose"},OverNode={"Base","Overlay"},AddNode={"Base","Additive"},SubtractNode={"Base","Subtractive"}}
+local defaults={
+    GraphOutput={"Pose"},SpeedNode={"Pose"},MaskNode={"Pose"},
+    OverNode={"Base","Over"},AddNode={"Base","Additive"},SubtractNode={"A","B"},
+    OneShotNode={"Base","OneShot"},CompositeNode={"Base"},
+}
+function M.resetPins(node,previous)
+    local s=internal(node)
+    local old=if s.pins then s.pins.names else (previous and defaults[previous.Name]) or {}
+    local kind=node.NodeType
+    local names=defaults[kind.Name] or {}
+    s.pins={kind=kind,names=names}
+    if #old==#names then
+        local same=true
+        for i,name in names do
+            if old[i]~=name then same=false; break end
+        end
+        if same then return end
+    end
+    fire(node,"InputPinsChanged")
+end
 local function pins(node)
     local s=internal(node)
     local kind=node.NodeType

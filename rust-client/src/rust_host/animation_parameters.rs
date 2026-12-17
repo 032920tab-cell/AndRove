@@ -118,6 +118,9 @@ impl LocalGraph {
         let mut rate = 1.;
         let mut factors = Vec::new();
         for _ in 0..self.nodes.len() {
+            if !self.nodes[current].pins.as_ref()?.iter().any(|name| name == "Pose") {
+                return None;
+            }
             let first = self.links.partition_point(|l| l.target < current);
             let mut inputs = self.links[first..].iter().take_while(|l| l.target == current)
                 .filter(|l| l.name == "Pose");
@@ -144,6 +147,12 @@ impl LocalGraph {
                     let mut stops = Vec::new();
                     let mut driver = None;
                     for link in self.links[first..].iter().take_while(|l| l.target == source) {
+                        // A removed pose pin can leave its ObjectValue behind.
+                        // Expression outputs are value wires, not pose pins.
+                        if !link.source.is_some_and(|i| i >= self.nodes.len())
+                            && !node.pins.as_ref()?.contains(&link.name) {
+                            continue;
+                        }
                         let index = link.source?;
                         if index >= self.nodes.len() {
                             // Speed was already compiled into the graph rate above.

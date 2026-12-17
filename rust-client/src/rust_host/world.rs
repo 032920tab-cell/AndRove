@@ -6804,6 +6804,9 @@ fn set_property_value_watched(
     if character_property {
         super::player_lifecycle::local_character(lua, ctx, id, old_value.as_ref(), &value)?;
     } else if changed && key != "Parent" {
+        if key == "NodeType" && class.as_deref() == Some("AnimationNodeDefinition") {
+            super::engine_methods::reset_animation_pins(lua, ctx, id, old_value.as_ref())?;
+        }
         if (key == "Value" && class.as_deref() == Some("NumberValue"))
             || (key == "AutomaticScalingEnabled" && class.as_deref() == Some("Humanoid") && value == true)
         {

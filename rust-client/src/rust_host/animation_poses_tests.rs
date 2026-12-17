@@ -286,6 +286,7 @@ fn start_blend_expression(lua: &Lua, player: bool, expression: &str) {
             n:SetAttribute("AnimationId",pair[1])
             blend:AddInputPin(pair[1])
             wire(blend,pair[1],n):SetAttribute("Position",pair[2])
+            if removedPin==pair[1] then blend:RemoveInputPin(pair[1]) end
         end
         local id=game:GetService("AnimationClipProvider"):RegisterAnimationClip(g)
         if usePlayer then
@@ -353,6 +354,19 @@ fn conditional_blend_tracks_live_parameters_and_resets() {
         step(&lua,&ctx,0.);
         lua.load("assert(joint.Transform.X==1)").exec().unwrap();
     }
+}
+
+#[test]
+fn removed_blend_pin_excludes_stale_wire_but_keeps_value_inputs() {
+    let (lua,ctx)=setup();
+    lua.globals().set("removedPin","Walk").unwrap();
+    start_blend(&lua);
+    for (name,x) in [("Idle",0.),("Run",12.)] {
+        complete(&lua,name,clip(x));
+    }
+    lua.load("movement:SetParameter('Travel',.5)").exec().unwrap();
+    step(&lua,&ctx,1.);
+    lua.load("assert(math.abs(joint.Transform.X-3)<.001,tostring(joint.Transform.X))").exec().unwrap();
 }
 
 #[test]

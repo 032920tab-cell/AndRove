@@ -624,6 +624,50 @@ fn mixed_rig_preserves_socket_offsets_and_bone_hierarchy() -> Result<()> {
 }
 
 #[test]
+fn animation_pin_events_only_fire_for_changed_lists() -> Result<()> {
+    let (lua, _world) = setup()?;
+    let s = scheduler_for(&lua)?;
+    lua.load(r#"
+        local t=Enum.AnimationNodeType
+        pinNode=Instance.new("AnimationNodeDefinition")
+        pinNode.NodeType=t.GraphOutput
+        changes=0
+        pinNode.InputPinsChanged:Connect(function() changes+=1 end)
+        pinNode.NodeType=t.SpeedNode
+        pinNode.NodeType=t.AddNode
+        pinNode.NodeType=t.AddNode
+        pinNode:AddInputPin("Extra")
+        pinNode.NodeType=t.OverNode
+    "#).exec()?;
+    tick(&lua,&s);
+    lua.load("assert(changes==3,tostring(changes))").exec()
+}
+
+#[test]
+fn animation_pins_reset_on_each_type_change() -> Result<()> {
+    let (lua, _world) = setup()?;
+    lua.load(r#"
+        local n=Instance.new("AnimationNodeDefinition")
+        local t=Enum.AnimationNodeType
+        n.NodeType=t.Blend1DNode
+        n:AddInputPin("Walk")
+        local copy=n:Clone()
+        n.NodeType=t.ClipNode
+        n.NodeType=t.Blend1DNode
+        assert(#n:GetOrderedInputPinNames()==0)
+        assert(copy:GetOrderedInputPinNames()[1]=="Walk")
+        copy.NodeType=t.Blend1DNode
+        assert(copy:GetOrderedInputPinNames()[1]=="Walk")
+        for kind,pins in {OverNode="Base,Over",SubtractNode="A,B",CompositeNode="Base",
+            OneShotNode="Base,OneShot",AddNode="Base,Additive",SpeedNode="Pose",
+            MaskNode="Pose",GraphOutput="Pose"} do
+            n.NodeType=t[kind]
+            assert(table.concat(n:GetOrderedInputPinNames(),",")==pins,kind)
+        end
+    "#).exec()
+}
+
+#[test]
 fn authors_rigs_and_orders_pins() -> Result<()> {
     let (lua, _world) = setup()?;
     lua.load(
