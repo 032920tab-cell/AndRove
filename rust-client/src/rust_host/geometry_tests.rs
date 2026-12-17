@@ -944,6 +944,38 @@ fn triangle_validation_distinguishes_small_faces_from_collapsed_edges() {
 }
 
 #[test]
+fn primitive_rays_and_camera_agree_at_oblique_endpoints() -> mlua::Result<()> {
+    let (lua, _) = spatial_test_world(vec![]);
+    lua.load(r#"
+        local p = Instance.new("Part", workspace)
+        local cam = Instance.new("Camera", workspace)
+        local v = Vector3.new
+        p.Anchored = true
+        for _,shape in {Enum.PartType.Block, Enum.PartType.Wedge, Enum.PartType.CornerWedge,
+                        Enum.PartType.Ball, Enum.PartType.Cylinder} do
+            p.Shape = shape
+            p.Size = v(2,2,2)
+            local sign = if shape == Enum.PartType.CornerWedge then -1 else 1
+            for i=1,96 do
+                local target = v(if sign < 0 and i%2 == 0 then .5 else 0,0,sign)
+                local delta = v(i%13+1,i%17+1,(i+12)*sign)
+                local origin = target+delta
+                local hit = workspace:Raycast(origin,-delta)
+                assert(hit and hit.Instance == p, tostring(shape).." endpoint "..i)
+                assert((hit.Position-target).Magnitude < .00001)
+                assert(hit.Normal:Dot(delta) > 0)
+                if sign > 0 or i%2 == 0 then assert(hit.Normal:Dot(target) > .999) end
+                local short = -delta * .999999
+                assert(workspace:Raycast(origin,short) == nil)
+                cam.CFrame = CFrame.new(origin)
+                assert(cam:GetPartsObscuringTarget({target},{})[1] == p, tostring(shape).." camera "..i)
+                assert(#cam:GetPartsObscuringTarget({origin+short},{}) == 0)
+            end
+        end
+    "#).exec()
+}
+
+#[test]
 fn mesh_rays_keep_exact_endpoint_hits_but_not_short_segments() -> mlua::Result<()> {
     let (vertices, faces) = mesh_box([0.,0.,-1.], 1., 0, false);
     for triangles in [&faces[2..4], &faces[..]] {

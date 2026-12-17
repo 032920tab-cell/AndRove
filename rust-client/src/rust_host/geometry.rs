@@ -301,7 +301,7 @@ fn mul_t(r: [f64; 9], v: [f64; 3]) -> [f64; 3] {
 // Normalizing a segment and reconstructing its intersection distance can
 // round a hit a few ulps past the endpoint. Never extend the returned ray.
 #[inline]
-fn mesh_segment_distance(t: f64, limit: f64) -> Option<f64> {
+pub(super) fn segment_distance(t: f64, limit: f64) -> Option<f64> {
     if !t.is_finite() || t < 0. || t - limit > 16. * f64::EPSILON * limit {
         None
     } else {
@@ -348,7 +348,7 @@ fn ray_triangle(
     let det = wa + wb + wc;
     if det == 0. { return None; }
     let t = (wa*u[2] + wb*v[2] + wc*w[2]) / (det*d[z]);
-    let t = mesh_segment_distance(t, limit)?;
+    let t = segment_distance(t, limit)?;
     let mut n = cross(sub(b, a), sub(c, a));
     if dot(n, d) == 0. { return None; }
     let len = n[0].hypot(n[1]).hypot(n[2]);
@@ -590,7 +590,7 @@ fn ray_mesh_points(
         .iter()
         .filter_map(|t| ray_triangle(o, d, t[0], t[1], t[2], f64::MAX))
         .collect();
-    if !hits.iter().any(|h| mesh_segment_distance(h.0, limit).is_some()) {
+    if !hits.iter().any(|h| segment_distance(h.0, limit).is_some()) {
         return Ok(None);
     }
     hits.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -608,7 +608,7 @@ fn ray_mesh_points(
         false // Starts on the surface and leaves through it.
     };
     for (k, (t, normal)) in hits.into_iter().enumerate() {
-        let Some(distance) = mesh_segment_distance(t, limit) else { break };
+        let Some(distance) = segment_distance(t, limit) else { break };
         if inside_after_first == (k % 2 == 0) {
             return Ok(Some((distance, normal)));
         }
@@ -1087,14 +1087,12 @@ fn ray_box(
             far = b;
             ex = nb
         }
-        if near > far {
+        if near > far && segment_distance(near, far).is_none() {
             return None;
         }
     }
     let (t, n) = if near >= 0. { (near, en) } else { (far, ex) };
-    if !t.is_finite() || t < 0. || t > limit {
-        return None;
-    }
+    let t = segment_distance(t, limit)?;
     let world_n = [
         frame.rotation[0] * n[0] + frame.rotation[1] * n[1] + frame.rotation[2] * n[2],
         frame.rotation[3] * n[0] + frame.rotation[4] * n[1] + frame.rotation[5] * n[2],
@@ -1124,7 +1122,7 @@ pub(super) fn collision_half(half: [f64; 3], shape: i64) -> [f64; 3] {
     }
 }
 
-fn ray_primitive(
+pub(super) fn ray_primitive(
     o: [f64; 3],
     d: [f64; 3],
     half: [f64; 3],
@@ -1152,11 +1150,8 @@ fn ray_primitive(
         let b = dot3(p, v);
         let mut best: Option<(f64, [f64; 3])> = None;
         let mut add = |t: f64, n: [f64; 3]| {
-            if t.is_finite()
-                && t >= 0.
-                && t <= limit
-                && best.as_ref().is_none_or(|(old, _)| t < *old)
-            {
+            let Some(t) = segment_distance(t, limit) else { return };
+            if best.as_ref().is_none_or(|(old, _)| t < *old) {
                 let length = n[0].hypot(n[1]).hypot(n[2]);
                 if length > 0. {
                     best = Some((t, [n[0] / length, n[1] / length, n[2] / length]))
@@ -1234,7 +1229,9 @@ fn ray_primitive(
             far = t;
             exit = n
         }
-        if near > far {
+        // At a shared edge the entering and leaving planes can round
+        // the same crossing in opposite directions.
+        if near > far && segment_distance(near, far).is_none() {
             return None;
         }
     }
@@ -1243,9 +1240,7 @@ fn ray_primitive(
     } else {
         (far, exit)
     };
-    if !t.is_finite() || t < 0. || t > limit {
-        return None;
-    }
+    let t = segment_distance(t, limit)?;
     let l = n[0].hypot(n[1]).hypot(n[2]);
     if l == 0. {
         None

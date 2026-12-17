@@ -2218,93 +2218,15 @@ fn ray_primitive_dist(
             }
             near = near.max(a);
             far = far.min(b);
-            if near > far {
+            if near > far && super::geometry::segment_distance(near, far).is_none() {
                 return None;
             }
         }
         let t = if near >= 0. { near } else { far };
-        return (t.is_finite() && t >= 0. && t <= limit).then_some(t);
+        return super::geometry::segment_distance(t, limit);
     }
-    if shape == 0 || shape == 2 {
-        let half = super::geometry::collision_half(half, shape);
-        let first = if shape == 2 { 1 } else { 0 };
-        let mut a = 0.;
-        let mut b = 0.;
-        let mut c = -1.;
-        for i in first..3 {
-            let p = o[i] / half[i];
-            let v = d[i] / half[i];
-            a += v * v;
-            b += 2. * p * v;
-            c += p * p;
-        }
-        let mut best: Option<f64> = None;
-        let mut add = |t: f64| {
-            if t.is_finite() && t >= 0. && t <= limit && best.is_none_or(|old| t < old) {
-                best = Some(t);
-            }
-        };
-        let disc = b * b - 4. * a * c;
-        if a > 0. && disc >= 0. {
-            let root = disc.sqrt();
-            for t in [(-b - root) / (2. * a), (-b + root) / (2. * a)] {
-                if shape != 2 || (o[0] + t * d[0]).abs() <= half[0] {
-                    add(t);
-                }
-            }
-        }
-        if shape == 2 && d[0] != 0. {
-            for sign in [-1., 1.] {
-                let t = (sign * half[0] - o[0]) / d[0];
-                let y = (o[1] + t * d[1]) / half[1];
-                let z = (o[2] + t * d[2]) / half[2];
-                if y * y + z * z <= 1. {
-                    add(t);
-                }
-            }
-        }
-        return best;
-    }
-    let mut planes = [([0.; 3], 0.); 8];
-    planes[0] = ([1., 0., 0.], half[0]);
-    planes[1] = ([-1., 0., 0.], half[0]);
-    planes[2] = ([0., 1., 0.], half[1]);
-    planes[3] = ([0., -1., 0.], half[1]);
-    planes[4] = ([0., 0., 1.], half[2]);
-    planes[5] = ([0., 0., -1.], half[2]);
-    let plane_len = if shape == 3 {
-        planes[6] = ([0., 1. / half[1], -1. / half[2]], 0.);
-        7
-    } else if shape == 4 {
-        planes[6] = ([-1. / half[0], 1. / half[1], 0.], 0.);
-        planes[7] = ([0., 1. / half[1], 1. / half[2]], 0.);
-        8
-    } else {
-        return None;
-    };
-    let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
-    let (mut near, mut far) = (f64::NEG_INFINITY, f64::INFINITY);
-    for &(n, e) in &planes[..plane_len] {
-        let den = dot(n, d);
-        let gap = e - dot(n, o);
-        if den == 0. {
-            if gap < 0. {
-                return None;
-            }
-            continue;
-        }
-        let t = gap / den;
-        if den < 0. {
-            near = near.max(t);
-        } else {
-            far = far.min(t);
-        }
-        if near > far {
-            return None;
-        }
-    }
-    let t = if near >= 0. { near } else { far };
-    (t.is_finite() && t >= 0. && t <= limit).then_some(t)
+    let half = super::geometry::collision_half(half, shape);
+    super::geometry::ray_primitive(o, d, half, shape, limit).map(|hit| hit.0)
 }
 
 fn parse_ignore_list(
