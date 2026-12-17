@@ -2560,6 +2560,7 @@ impl<'a> IdSet<'a> {
 }
 
 struct CompiledFilter<'a> {
+    require_clear_origin: bool,
     exact_exclude: bool,
     exclude: IdSet<'a>,
     include: IdSet<'a>,
@@ -2615,6 +2616,7 @@ impl<'a> CompiledFilter<'a> {
 
         Ok(Self {
             exact_exclude: false,
+            require_clear_origin: false,
             exclude,
             include,
             include_active: f.include_active,
@@ -3152,6 +3154,9 @@ fn cast_ray_rows<'a>(
                 } else {
                     (mul_t(pose.rot, delta), mul_t(pose.rot, direction))
                 };
+                if cf.require_clear_origin && contains_probe(origin, pose.pos, pose.rot, pose.half(), pose.shape) {
+                    return Ok(None);
+                }
                 let Some((distance, local_normal)) =
                     ray_primitive(local_o, local_d, collision_half(pose.half(), pose.shape), pose.shape, cur_limit)
                 else {
@@ -3296,6 +3301,9 @@ fn cast_ray_rows<'a>(
                 let local_d = mul_t(frame.rotation, direction);
                 let shape = read_part_shape_fast(world, id, part_class, ShapeMode::Lenient)
                     .unwrap_or(1);
+                if cf.require_clear_origin && contains_probe(origin, frame.position, frame.rotation, half, shape) {
+                    return Ok(None);
+                }
                 let Some((distance, local_normal)) =
                     ray_primitive(local_o, local_d, collision_half(half, shape), shape, cur_limit)
                 else {
@@ -3520,19 +3528,27 @@ impl SensorFilter {
     }
 }
 
+// Footprint corners can reach into walls beyond the character capsule.
+// Match the controller's containment test after ray and collision filtering.
+fn contains_probe(origin: [f64; 3], center: [f64; 3], rotation: [f64; 9], half: [f64; 3], shape: i64) -> bool {
+    use crate::collision_world::{Collider, ShapeKind};
+    Collider::from_half(ShapeKind::of("Part", Some(shape)), center, rotation, half, false).contains(origin)
+}
+
 /// Share the compiled filter and geometry budget across a sensor's full
 /// footprint or vertical ladder scan.
 pub(crate) fn sensor_rays<'a>(
     ctx: &'a WorldRef, root: &'a str, query: &'a SensorFilter, length: f64,
     moving: Option<(&'a SensorScene<'a>, usize)>,
-) -> mlua::Result<impl FnMut([f64; 3], [f64; 3]) -> mlua::Result<Option<RayPick<i64>>> + 'a> {
+) -> mlua::Result<impl FnMut([f64; 3], [f64; 3], bool) -> mlua::Result<Option<RayPick<i64>>> + 'a> {
     let world = ctx.borrow();
     let mut cf = CompiledFilter::new(&query.filter, Some(&query.groups))?;
     // Assembly membership and collision pairs name individual parts.
     // Only a character exclusion should extend to descendants.
     cf.exact_exclude = true;
     let mut work = 0;
-    Ok(move |origin, direction| {
+    Ok(move |origin, direction, corner| {
+        cf.require_clear_origin = corner;
         let mut hit = cast_ray_selected(ctx, &world, root, origin, direction, length.min(MAX_DISTANCE),
             &cf, &mut work, |p| moving.is_none_or(|(scene, _)| !scene.displaced.contains(p.id.as_ref())))?;
         if let Some((scene, owner)) = moving.filter(|_| !cf.impossible) {

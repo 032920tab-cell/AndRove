@@ -8576,14 +8576,14 @@ fn floor_probe(
     filter.exclude_character(character);
     let mut cast = geometry::sensor_rays(ctx, &scene, &filter, reach, None)?;
     let down = [0., -1., 0.];
-    let center = cast(origin, down)?.filter(|hit| hit.normal[1] >= slope);
+    let center = cast(origin, down, false)?.filter(|hit| hit.normal[1] >= slope);
     let mut corner: Option<geometry::RayPick<i64>> = None;
     let mut probe_origin = origin;
     // Match the controller's center-first probe, including a raised
     // ledge supporting a corner above a lower center hit.
     if center.as_ref().is_none_or(|hit| hit.distance > feet + 1e-6) {
         for (dx, dz) in motion::floor_corners(half) {
-            let Some(hit) = cast(add3(origin, [dx, 0., dz]), down)? else { continue };
+            let Some(hit) = cast(add3(origin, [dx, 0., dz]), down, true)? else { continue };
             if hit.normal[1] < slope || hit.distance < half[1] - motion::CORNER_FLOOR_SLACK {
                 continue;
             }

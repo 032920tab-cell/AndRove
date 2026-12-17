@@ -106,7 +106,7 @@ pub(super) fn probe_at(
     };
     let mut ray = geometry::sensor_rays(ctx, root, filter, reach, moving)?;
     let mut cast = |origin, dir| -> mlua::Result<Option<Hit>> {
-        Ok(ray(origin, dir)?.map(|hit| {
+        Ok(ray(origin, dir, false)?.map(|hit| {
             let pos = add3(origin, scale3(dir, hit.distance));
             (hit, pos)
         }))

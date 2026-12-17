@@ -144,6 +144,36 @@ fn unsampled_floor_reads_follow_slope_limit_changes() {
 }
 
 #[test]
+fn embedded_corner_cannot_sense_a_hidden_ledge() {
+    run(r#"
+        root.CFrame=CFrame.new(0,23,0)
+        local lip=block(.9,19.9,.45,.18,.2,.18)
+        lip.Material=Enum.Material.Slate
+        lip.AssemblyLinearVelocity=v(7,0,0)
+        local wall=block(.9,23,.45,.2,12,.2)
+        local function check(visible)
+            local material=if visible then Enum.Material.Slate else Enum.Material.Air
+            assert(h.FloorMaterial==material,tostring(h.FloorMaterial))
+            local relative=h:GetRelativeVelocityAtFloor()
+            assert(math.abs(relative.X+(if visible then 7 else 0))<.001,tostring(relative))
+        end
+        check(false)
+        wall.CanCollide=false
+        check(true)
+        wall.CanCollide=true
+        local skip=Instance.new("NoCollisionConstraint",workspace)
+        skip.Part0,skip.Part1=root,wall
+        check(true)
+        skip:Destroy()
+        wall.Shape=Enum.PartType.Ball
+        wall.Size=v(.2,.2,.2)
+        check(false)
+        wall.Position=v(.98,23,.53)
+        check(true)
+    "#);
+}
+
+#[test]
 fn unsampled_ledge_support_drives_material_and_relative_velocity_together() {
     run(r#"
         local scene=Instance.new("WorldModel",workspace)
