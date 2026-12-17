@@ -456,7 +456,7 @@ impl<'a> Water<'a> {
             let mut gradient = 0.;
             let mut moment = [0.; 3];
             let mut spin_load = [0.; 3];
-            let spinning = !body.members.is_empty() && body.ang_vel != [0.; 3];
+            let spinning = body.ang_vel != [0.; 3];
             let center = body.center();
             for part in body.parts() {
                 let index = i;
@@ -481,6 +481,11 @@ impl<'a> Water<'a> {
                 let volume = self.volumes[index] * wet.fraction;
                 gradient += self.volumes[index] * wet.gradient;
                 let arm = sub3(wet.center, center);
+                if spinning && volume > 0. {
+                    let local = mul_mat_vec(&transpose_mat(&rot), body.ang_vel);
+                    let intrinsic = wet_spin(part.shape, part.half_size, &rot, pos, &wet, local);
+                    spin_load = add3(spin_load, scale3(mul_mat_vec(&rot, intrinsic), volume));
+                }
                 if spinning && displaced > 0. && volume > 0. {
                     // Parallel-axis update about the wet centroid. Accumulate
                     // J_water * omega directly, without a tensor or second pass.
@@ -501,6 +506,7 @@ impl<'a> Water<'a> {
                     moment = add3(moment, scale3(sub3(center, body.center()), displaced));
                 }
                 if spinning {
+                    body.ensure_inertia(ctx);
                     damp_span(body, spin_load, displaced, h);
                 }
                 respond(ctx, body, gravity, h, displaced, moment, gradient);
@@ -514,6 +520,32 @@ impl<'a> Water<'a> {
             }
         }
     }
+}
+
+// Angular momentum per unit displaced volume about a member's own wet
+// center. Without this term a solid hull has no span until split by welds.
+fn wet_spin(
+    shape: u8, half: [f64; 3], rot: &[f64; 9], pos: [f64; 3],
+    wet: &water::Immersion, omega: [f64; 3],
+) -> [f64; 3] {
+    if shape == 1 {
+        // An axis-aligned cut at any local face shortens just that axis.
+        // Its centroid has the maximum possible offset for this fraction.
+        // For irregular cuts use a box fitted to the wet centroid.
+        let offset = mul_mat_vec(&transpose_mat(rot), sub3(wet.center, pos));
+        let variance: [f64; 3] = std::array::from_fn(|i| {
+            let span = (half[i] - offset[i].abs()).max(half[i] * wet.fraction);
+            span * span / 3.
+        });
+        let [x, y, z] = variance;
+        return [(y+z)*omega[0], (x+z)*omega[1], (x+y)*omega[2]];
+    }
+    // Retain the primitive's axis ratios for curved and sloped members;
+    // their partial immersion is approximated by an equal-volume scaling.
+    let Some((_, tensor)) = geometry::assembly_inertia::unit_primitive(scale3(half, 2.), shape as i64)
+        else { return [0.; 3] };
+    let load = geometry::assembly_inertia::multiply(tensor, omega);
+    if wet.fraction >= 1. { load } else { scale3(load, wet.fraction.cbrt().powi(2)) }
 }
 
 // The centroid handles bulk motion; this additional term accounts for

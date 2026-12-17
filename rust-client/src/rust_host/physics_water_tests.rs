@@ -1031,6 +1031,44 @@ fn displacement_off_center_rolls_a_welded_pair_without_splitting_it() {
 }
 
 #[test]
+fn spinning_hull_drag_is_independent_of_weld_subdivision() {
+    run(r#"
+        workspace.Gravity=0
+        fill()
+        local function hull(z,y,count)
+            local root
+            for i=1,count do
+                local p=part(0,y,1)
+                p.Size=v(12/count,2,2)
+                p.CFrame=cf(-6+(i-.5)*12/count,y,z)
+                if not root then
+                    root=p
+                    p.RootPriority=100
+                else
+                    local joint=Instance.new("WeldConstraint",root)
+                    joint.Part0,joint.Part1=root,p
+                end
+            end
+            root.AssemblyAngularVelocity=v(0,4,0)
+            return root
+        end
+        for _,y in ipairs({24,40}) do
+            local solid=hull(-10,y,1)
+            local halves=hull(0,y,2)
+            local blocks=hull(10,y,6)
+            workspace:StepPhysics(1/60)
+            local expected=solid.AssemblyAngularVelocity.Y
+            near(halves.AssemblyAngularVelocity.Y,expected)
+            near(blocks.AssemblyAngularVelocity.Y,expected)
+            assert(expected>0 and expected<4)
+            for _,p in ipairs({solid,halves,blocks}) do
+                near(p.AssemblyLinearVelocity.Magnitude,0)
+            end
+        end
+    "#)
+}
+
+#[test]
 fn separated_submerged_pontoons_damp_yaw_by_span_not_root_order() {
     run(r#"
         workspace.Gravity=0
