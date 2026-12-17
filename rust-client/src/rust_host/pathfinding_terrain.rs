@@ -129,7 +129,7 @@ mod tests {
         .unwrap();
         let mut solids = Vec::new();
         NavWorld::collect_terrain(
-            &ctx.borrow(),
+            &ctx,
             &id,
             &HashMap::from([("Ice".into(), 9.)]),
             &Bounds {

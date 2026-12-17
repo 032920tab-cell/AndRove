@@ -1456,6 +1456,51 @@ fn dense_snapshot_floor_keeps_material_seams_and_air_gaps() -> mlua::Result<()> 
 }
 
 #[test]
+fn terrain_mesh_routes_follow_world_pose_gaps_and_material() -> mlua::Result<()> {
+    for (material, gap, scaled) in [(1792,false,false), (896,false,true), (896,true,true), (2048,false,true)] {
+        let triangles = if gap { json!([[0,1,2],[0,2,3],[4,5,6],[4,6,7]]) }
+            else { json!([[0,1,6],[0,6,7]]) };
+        let snapshot = json!({
+            "version":1,"sequence":1,"services":{"Workspace":"ws"},
+            "nodes":[
+                {"id":"game","class_name":"DataModel","name":"game","parent":null},
+                {"id":"ws","class_name":"Workspace","name":"Workspace","parent":"game"},
+                {"id":"land","class_name":"Terrain","name":"Terrain","parent":"ws",
+                 "server_owned":true,"properties":{
+                    "CFrame":{"$cframe":{"position":[100,10,0],"rotation":[0,0,1,0,1,0,-1,0,0]}},
+                    "Size":{"$vector3":[80,1,24]},
+                    "CollisionGeometry":{
+                        "kind":"triangle_mesh","local_scaled":scaled,"material":material,
+                        "vertices":if scaled { json!([[-0.5,0,-0.5],[-0.5,0,0.5],[-0.1,0,0.5],[-0.1,0,-0.5],
+                            [0.1,0,-0.5],[0.1,0,0.5],[0.5,0,0.5],[0.5,0,-0.5]]) }
+                            else { json!([[88,10,40],[112,10,40],[0,0,0],[0,0,0],[0,0,0],[0,0,0],[112,10,-40],[88,10,-40]]) },
+                        "triangles":triangles
+                    }
+                 }}
+            ]
+        });
+        let world = Rc::new(RefCell::new(World::from_snapshot(&snapshot,None).unwrap()));
+        let lua = Lua::new();
+        install_bindings(&lua,&world)?;
+        lua.globals().set("canCross", !gap && material != 1792)?;
+        lua.globals().set("dry", material != 2048)?;
+        lua.load(r#"
+            for _,cost in {1,math.huge} do
+                local p = game:GetService("PathfindingService"):CreatePath({
+                    AgentCanJump=false, Costs={Water=cost}
+                })
+                p:ComputeAsync(Vector3.new(100,12,26),Vector3.new(100,12,-26))
+                local ok = canCross and (dry or cost == 1)
+                assert(p.Status == (if ok then Enum.PathStatus.Success else Enum.PathStatus.NoPath),
+                    tostring(p.Status).." expected success="..tostring(ok))
+                for _,wp in p:GetWaypoints() do assert(math.abs(wp.Position.Y-10)<.01) end
+            end
+        "#).exec()?;
+    }
+    Ok(())
+}
+
+#[test]
 fn reports_honest_failure_statuses_and_supports_terrain_voxels() -> mlua::Result<()> {
     // Build a snapshot containing Terrain with a real voxel_grid floor
     let mut occ = Vec::new();

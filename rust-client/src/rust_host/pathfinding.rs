@@ -1412,7 +1412,7 @@ impl NavWorld {
                 }
                 terrain::collect(ctx, id, &params.costs, expanded_bounds, &mut solids)?;
                 Self::collect_terrain(
-                    &world,
+                    ctx,
                     id,
                     &params.costs,
                     &expanded_bounds,
@@ -1631,13 +1631,14 @@ impl NavWorld {
     }
 
     fn collect_terrain(
-        world: &World,
+        ctx: &WorldRef,
         id: &str,
         costs: &HashMap<String, f64>,
         expanded_bounds: &Bounds,
         solids: &mut Vec<SolidObstacle>,
     ) -> Option<()> {
-        let Some(data) = read_prop_non_materializing(world, id, "Terrain", "CollisionGeometry")
+        let world = ctx.borrow();
+        let Ok(data) = super::geometry::terrain_geometry(&world, id)
         else {
             return Some(());
         };
@@ -1687,7 +1688,7 @@ impl NavWorld {
                     return Some(());
                 };
                 let materials = data.get("materials").and_then(Json::as_array);
-                let slots = super::geometry::terrain_materials::QuerySlots::read(world, id);
+                let slots = super::geometry::terrain_materials::QuerySlots::read(&world, id);
                 let cost = |value: &Json| {
                     let code = value["$enum"]["value"].as_i64().or_else(|| value.as_i64());
                     let name = code.and_then(|n| material_names().get(&slots.snapshot_code(n)))
@@ -1731,6 +1732,10 @@ impl NavWorld {
                 )?;
             }
             Some("triangle_mesh") => {
+                // Water remains navigable subject to the agent's material cost.
+                if super::geometry::skip_terrain_mesh(&data, false) { return Some(()); }
+                let mat_name = data.get("material").and_then(material_name_from_json);
+                if mat_name.as_deref() == Some("Air") { return Some(()); }
                 let Some(verts_json) = data
                     .get("vertices")
                     .and_then(Json::as_array)
@@ -1746,21 +1751,11 @@ impl NavWorld {
                 else {
                     return Some(());
                 };
-                let mut verts = Vec::with_capacity(verts_json.len());
-                for v in verts_json {
-                    let Some(a) = v.as_array().filter(|a| a.len() == 3) else {
-                        return Some(());
-                    };
-                    let (Some(x), Some(y), Some(z)) =
-                        (a[0].as_f64(), a[1].as_f64(), a[2].as_f64())
-                    else {
-                        return Some(());
-                    };
-                    verts.push([x, y, z]);
-                }
-                let mat_name = data.get("material").and_then(material_name_from_json);
-                let cost_mult = resolve_cost(costs, "", mat_name.as_deref());
                 if faces_json.len() > MAX_TERRAIN_TRIANGLES { return None; }
+                let Ok(verts) = super::geometry::mesh_world_points(
+                    ctx, id, verts_json, data["local_scaled"] == true,
+                ) else { return Some(()); };
+                let cost_mult = resolve_cost(costs, "", mat_name.as_deref());
                 for face in faces_json {
                     let Some(f) = face.as_array().filter(|f| f.len() == 3) else {
                         continue;

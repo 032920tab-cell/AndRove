@@ -480,7 +480,7 @@ fn mesh_query_points(ctx: &WorldRef, id: &str, vertices: &[Json], local_scaled: 
     Ok((points, Some(after)))
 }
 
-fn mesh_world_points(ctx: &WorldRef, id: &str, vertices: &[Json], local_scaled: bool) -> mlua::Result<Vec<[f64; 3]>> {
+pub(super) fn mesh_world_points(ctx: &WorldRef, id: &str, vertices: &[Json], local_scaled: bool) -> mlua::Result<Vec<[f64; 3]>> {
     let (mut points, pose) = mesh_query_points(ctx, id, vertices, local_scaled)?;
     let Some(after) = pose else { return Ok(points) };
     for p in &mut points {
@@ -840,7 +840,7 @@ fn ray_snapshot_with_edits(
 }
 // Avoid deep-copying the occupancy and material arrays per query.
 // Projected nodes may still require the ordinary property decoder.
-fn terrain_geometry<'a>(w: &'a world::World, id: &str) -> mlua::Result<std::borrow::Cow<'a, Json>> {
+pub(super) fn terrain_geometry<'a>(w: &'a world::World, id: &str) -> mlua::Result<std::borrow::Cow<'a, Json>> {
     use std::borrow::Cow;
     if !w.nodes.is_materialized(id) {
         return w.nodes.projected(id)
@@ -3183,7 +3183,7 @@ fn cast_ray_selected(
 
 // Filter only the received mesh. Sparse edits on the same Terrain may
 // contain solid surfaces, and voxel snapshots have per-cell materials.
-fn skip_terrain_mesh(data: &Json, ignore_water: bool) -> bool {
+pub(super) fn skip_terrain_mesh(data: &Json, ignore_water: bool) -> bool {
     if data.get("kind").and_then(Json::as_str) != Some("triangle_mesh") {
         return false;
     }
