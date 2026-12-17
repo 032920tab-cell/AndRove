@@ -1975,7 +1975,7 @@ impl FixedGeometry {
 
     // Return false only when no usable surface could be decoded. A valid
     // mesh with zero nearby faces is an opening, not a fallback box.
-    pub(in crate::rust_host) fn walk_faces(&self, low: V3, high: V3, margin: f64,
+    pub(crate) fn walk_faces(&self, low: V3, high: V3, margin: f64,
         mut emit: impl FnMut([V3;3])) -> bool {
         let bounds = Bounds { low, high };
         if !matches!(self.0.geometry, Geometry::Mesh(_)) {

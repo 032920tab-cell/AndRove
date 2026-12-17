@@ -10,8 +10,8 @@
 //!   `y/hy <= x/hx` and `y/hy <= -z/hz`.
 //! - Cylinder: axis along local X, radius min(Y, Z)/2, length X.
 //! - Ball: radius min(X, Y, Z)/2.
-//! MeshPart, UnionOperation and other solid-model parts collide with their
-//! oriented bounding box: Rove has no collision hull for them.
+//! Received mesh hulls expand to primitives or triangular faces; missing
+//! or unsupported data falls back to the oriented bounding box.
 //!
 //! The colliders live in a uniform XZ grid so a query only looks at nearby parts.
 
@@ -784,7 +784,9 @@ impl Collider {
                     let denom = dot(pn, d);
                     let dist = pd - dot(pn, o);
                     if denom.abs() < EPS {
-                        if dist < 0.0 {
+                        // A ray on a shared triangle edge can round a few
+                        // ulps outside both adjacent wedge clip planes.
+                        if dist < 0. && dist < -16. * f64::EPSILON * (pd.abs() + length(o)).min(1e5) {
                             return None;
                         }
                         continue;

@@ -563,7 +563,7 @@ fn isa<'a>(mut class: &'a str, target: &str, parents: &'a HashMap<String, String
 }
 // Relative to the parent half extents. Signed one-based axis indices
 // preserve the slope after a nonuniform resize or parent pose update.
-struct MeshPiece {
+pub(crate) struct MeshPiece {
     center:[f64;3],
     half:[f64;3],
     primitive:Option<(u8,[i8;3])>,
@@ -613,7 +613,8 @@ impl MeshPiece {
         None
     }
 
-    fn decode(node:&ReadOnlyNode)->Option<Vec<Self>> {
+    pub(crate) fn decode(node:&ReadOnlyNode)->Option<Vec<Self>> {
+        if !mesh_class(node.class_name()) { return None; }
         let hulls=collision_hulls(node)?;
         let extent:[f64;3]=std::array::from_fn(|i|hulls.max[i]-hulls.min[i]);
         if extent.iter().any(|&v|v<=1e-9) {return None;}
@@ -647,6 +648,25 @@ impl MeshPiece {
                 half:std::array::from_fn(|i|(hi[i]-lo[i])/extent[i]),
             })
         }).collect()
+    }
+
+    pub(crate) fn walk(&self, parent: &crate::collision_world::Collider,
+        mut emit: impl FnMut(crate::collision_world::Collider)) -> Option<()> {
+        use crate::collision_world::{Collider,ShapeKind};
+        let frame = OrientedBox::new(parent.center,parent.half,parent.rotation).ok()?;
+        if let Some((shape,_)) = self.primitive {
+            let b = self.placed(frame)?;
+            emit(Collider::from_half(ShapeKind::of("Part", Some(shape.into())),
+                b.center,b.rotation,b.half_size,false));
+        } else {
+            let points = self.vertices.iter().map(|p| std::array::from_fn(|i|
+                frame.center[i]+(0..3).map(|j|frame.rotation[3*i+j]*frame.half_size[j]*p[j]).sum::<f64>()
+            )).collect();
+            let hull = crate::rust_host::geometry::FixedGeometry::from_hulls(vec![points]);
+            hull.walk_faces(parent.minimum,parent.maximum,1e-6,|face|
+                crate::rust_host::frame_phases::local_physics::walk_triangle(face,&mut emit)).then_some(())?;
+        }
+        Some(())
     }
 
     fn placed(&self,parent:OrientedBox)->Option<OrientedBox> {

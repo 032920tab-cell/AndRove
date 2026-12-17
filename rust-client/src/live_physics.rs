@@ -1832,6 +1832,9 @@ pub(crate) struct ColliderMemo {
     floor_members: HashMap<Arc<str>, Vec<(u32, Arc<str>)>>,
     // Sorted by collider index. Only welded floors need component lookup.
     floor_components: Vec<(u32, u32)>,
+    // Preserve base indices during filtering and welding. Extra mesh
+    // colliders are appended after all ordinary parts have been placed.
+    mesh_floors: HashMap<u32, ([f64;3], std::ops::Range<u32>)>,
     // Attachment and bone ancestors that contribute to rigid socket offsets.
     socket_owners: HashMap<Arc<str>, Arc<str>, foldhash::fast::RandomState>,
     changed_floors: std::collections::HashSet<Arc<str>>,
@@ -1945,6 +1948,7 @@ struct SeatMount {
 impl ColliderMemo {
     fn supports(&self, id: &str, floor: u32) -> bool {
         self.parts.get(id).is_some_and(|part| part.floor_index == floor
+            || self.mesh_floors.get(&part.floor_index).is_some_and(|(_,extra)| extra.contains(&floor))
             || (part.component != 0 && self.floor_components.binary_search_by_key(&floor, |p| p.0)
                 .is_ok_and(|i| self.floor_components[i].1 == part.component)))
             || self.floor_members.get(id).is_some_and(|indices| indices.binary_search_by_key(&floor, |p| p.0).is_ok())
@@ -1973,20 +1977,26 @@ impl ColliderMemo {
             simulator.floor_motion = Arc::default();
         }
         let motions = Arc::make_mut(&mut self.floor_motion);
+        let mut update = |index, motion| {
+            let extra = self.mesh_floors.get(&index).map_or(0..0, |m| m.1.clone());
+            for i in std::iter::once(index).chain(extra) {
+                motions.remove(&i);
+                SurfaceMotion::collect(motions, i as usize, motion);
+            }
+        };
         for id in self.changed_floors.drain() {
             let Some(entry) = self.parts.get(&id) else { continue };
             let motion = view.read_only_node(&id).and_then(|node| {
                 let origin = if entry.welded_floor && entry.floor_index != u32::MAX {
-                    simulator.surfaces.collider(entry.floor_index).center
+                    self.mesh_floors.get(&entry.floor_index).map(|m| m.0)
+                        .unwrap_or_else(|| simulator.surfaces.collider(entry.floor_index).center)
                 } else {
                     received_vector_ref(read_node_frame(&node)?.get("position"))?
                 };
                 SurfaceMotion::received(view, &node, origin)
             });
             if !entry.inherits_motion && entry.floor_index != u32::MAX {
-                let index = entry.floor_index;
-                motions.remove(&index);
-                SurfaceMotion::collect(motions, index as usize, motion);
+                update(entry.floor_index,motion);
             }
             for &(index, ref member) in self.floor_members.get(&id).into_iter().flatten() {
                 // A hub's first velocity (even zero) supersedes any deck
@@ -1996,10 +2006,11 @@ impl ColliderMemo {
                 }
                 let motion = motion.or_else(|| {
                     let node = view.read_only_node(member)?;
-                    SurfaceMotion::received(view, &node, simulator.surfaces.collider(index).center)
+                    let center = self.mesh_floors.get(&index).map(|m| m.0)
+                        .unwrap_or_else(|| simulator.surfaces.collider(index).center);
+                    SurfaceMotion::received(view, &node, center)
                 });
-                motions.remove(&index);
-                SurfaceMotion::collect(motions, index as usize, motion);
+                update(index,motion);
             }
         }
     }
@@ -2194,7 +2205,7 @@ fn is_base_part_class<'a>(parents: &'a HashMap<String, String>, mut class: &'a s
 
 /// The collider a collidable part contributes, from its own record: its real
 /// primitive shape (Block, Wedge, CornerWedge, Cylinder, Ball) at its CFrame.
-/// Mesh and union parts use their oriented bounding box. The flag is Anchored.
+/// Mesh and union boxes expand to hulls after weld placement. The flag is Anchored.
 fn part_collider(view: &WorldView, node: &rove_client_core::world::ReadOnlyNode) -> Option<(Collider, bool)> {
     if read_node_bool_with_default(view, node, "CanCollide") != Some(true) {
         return None;
@@ -2508,8 +2519,10 @@ fn received_surfaces_near(
     let mut blocked = std::collections::HashSet::new();
     memo.terrain_ids.clear();
     let mut terrain_ranges = Vec::new();
+    let mut mesh_parts = Vec::new();
     memo.floor_members.clear();
     memo.floor_components.clear();
+    memo.mesh_floors.clear();
     memo.socket_owners.clear();
     memo.changed_floors.clear();
     // Simulator restarts can reuse the same geometry. Keep its sparse
@@ -2751,6 +2764,7 @@ fn received_surfaces_near(
             });
             let in_workspace = workspace.is_none_or(|ws| is_descendant_memo(view, node.id(), ws, &mut in_workspace_known));
             if !in_character && in_workspace && surfaces.len() + unanchored.len() < 65_536 {
+                if node.has_property("PhysicalConfigData") { mesh_parts.push(node.shared_id()); }
                 if anchored {
                     parts.get_mut(node.id()).unwrap().floor_index = surfaces.len() as u32;
                     SurfaceMotion::collect(floor_motion, surfaces.len(),
@@ -2860,6 +2874,34 @@ fn received_surfaces_near(
             }));
             surfaces.push(bounds);
         }
+    }
+    for id in mesh_parts {
+        let Some(part) = parts.get(&id) else { continue };
+        let index = part.floor_index;
+        if index == u32::MAX { continue; }
+        let Some(node) = view.read_only_node(&id) else { continue };
+        let Some(pieces) = crate::owned_part_scene::MeshPiece::decode(&node) else { continue };
+        let parent = surfaces[index as usize];
+        let start = surfaces.len();
+        let mut first = None;
+        let mut overflow = false;
+        let valid = pieces.iter().all(|piece| piece.walk(&parent,|c| {
+            if first.is_none() { first = Some(c); }
+            else if surfaces.len() < 65_536 { surfaces.push(c); }
+            else { overflow = true; }
+        }).is_some() && !overflow);
+        if !valid { surfaces.truncate(start); continue; }
+        let Some(first) = first else { continue };
+        surfaces[index as usize] = first;
+        let extra = start as u32..surfaces.len() as u32;
+        let motion = floor_motion.get(&index).copied();
+        for i in extra.clone() {
+            if part.welded_floor && part.component != 0 {
+                memo.floor_components.push((i,part.component));
+            }
+            SurfaceMotion::collect(floor_motion,i as usize,motion);
+        }
+        memo.mesh_floors.insert(index,(parent.center,extra));
     }
     // Parts that are gone (or no longer parts) were not visited this build.
     memo.parts.retain(|_, entry| entry.stamp == stamp);
@@ -3430,6 +3472,7 @@ impl LocalPrediction {
                                 if self.cached_colliders.is_some() && memo.affects_support(id, floor)
                                     && ["CFrame", "ReplicationPV", "Size", "size", "Shape", "shape", "CanCollide",
                                         "Parent", "Anchored", "AssemblyRootPart", "PhysicsRepRootPart",
+                                        "PhysicalConfigData", "CollisionFidelity",
                                         "Enabled", "Part0", "Part1", "Part0Internal", "Part1Internal",
                                         "Attachment0", "Attachment1", "IsKinematic", "C0", "C1", "CFrame0",
                                         "Transform", "CurrentAngle"].iter().any(|key| fields.get(*key).is_some())
@@ -7546,6 +7589,59 @@ mod tests {
                 {"kind":"set","sequence":12,"id":"1:302","fields":{"Enabled":false}}
             ]})).unwrap();
             check(&world, [30.,4.,0.], [2.,0.5,0.5]);
+        }
+    }
+
+    #[test]
+    fn predicted_mesh_platforms_keep_gaps_slopes_and_motion() {
+        use serde_json::json;
+        let mut parents = test_parents();
+        for class in ["MeshPart","UnionOperation"] {
+            parents.insert(class.into(),"BasePart".into());
+            for kind in [1,3,5] {
+                let mut source = received_world(7.).to_snapshot();
+                let deck = source["nodes"].as_array_mut().unwrap().iter_mut().find(|n| n["id"]=="1:7").unwrap();
+                deck["class_name"] = json!(class);
+                deck["properties"]["Size"] = json!([24,2,4]);
+                deck["properties"]["CFrame"]["position"] = json!([0,-1,0]);
+                deck["properties"]["PhysicalConfigData"] = json!({"$bytes_hex":crate::physical_config::tests::platform_hex(kind)});
+                let mut world = rove_client_core::world::WorldStore::from_snapshot(&source).unwrap();
+                let mut p = LocalPrediction::default();
+                p.advance(&world.view(),&parents,"1:2",42,7,true,&[],1.).unwrap();
+                let sim = p.simulator.as_ref().unwrap();
+                let ray = |x| sim.surfaces.raycast([x,4.,0.],[0.,-1.,0.],10.,&mut Vec::new());
+                assert!(ray(0.).is_none(),"{class} {kind}");
+                assert!(ray(-8.).unwrap().position[1].abs()<1e-6);
+                let right = ray(8.).unwrap_or_else(|| panic!("{class} {kind}, surfaces {}",sim.surfaces.len()));
+                let y = if kind==3 {-1.} else {0.};
+                assert!((right.position[1]-y).abs()<1e-6,"{right:?}");
+                let delta = json!({"version":1,"delta":true,"sequence":11,"actions":[
+                    {"kind":"set","sequence":11,"id":"1:7","fields":{"AssemblyLinearVelocity":[4,0,0]}}
+                ]});
+                world.apply_delta(&delta).unwrap();
+                p.observe_replication(&SessionRecord {
+                    packet_kind:131,world_sequence:11,world_delta:delta.into(),
+                    events:vec![],pings:vec![],tags:vec![],regions:vec![],metadata:vec![],property_changes:vec![],
+                });
+                p.advance(&world.view(),&parents,"1:2",42,7,true,&[],1.02).unwrap();
+                let sim = p.simulator.as_ref().unwrap();
+                assert_eq!(sim.floor_motion[&right.collider].linear,[4.,0.,0.]);
+                assert!(p.collider_memo.supports("1:7",right.collider));
+                assert_eq!(p.collider_builds,1);
+                let delta = json!({"version":1,"delta":true,"sequence":12,"actions":[
+                    {"kind":"create","sequence":12,"node":{"id":"1:8","class_name":"NoCollisionConstraint",
+                        "parent":"1:4","properties":{"Part0":{"$ref":"1:6"},"Part1":{"$ref":"1:7"}}}}
+                ]});
+                world.apply_delta(&delta).unwrap();
+                p.observe_replication(&SessionRecord {
+                    packet_kind:131,world_sequence:12,world_delta:delta.into(),
+                    events:vec![],pings:vec![],tags:vec![],regions:vec![],metadata:vec![],property_changes:vec![],
+                });
+                p.advance(&world.view(),&parents,"1:2",42,7,true,&[],1.04).unwrap();
+                let sim = p.simulator.as_ref().unwrap();
+                assert_eq!(sim.surfaces.len(),0);
+                assert!(sim.floor_motion.is_empty());
+            }
         }
     }
 
