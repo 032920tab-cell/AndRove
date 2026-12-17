@@ -1887,10 +1887,7 @@ impl World {
                         .get("attributes_known")
                         .and_then(Json::as_bool)
                         .unwrap_or(false);
-                    let collection_tags_known = record
-                        .get("collection_tags_known")
-                        .and_then(Json::as_bool)
-                        .unwrap_or(false);
+                    let collection_tags_known = create_tags_known(&a["node"], projected.as_ref());
                     let attrs_empty = record
                         .get("attributes")
                         .and_then(Json::as_object)
@@ -1903,6 +1900,12 @@ impl World {
                         .get("collection_tags")
                         .and_then(Json::as_array)
                         .is_none_or(Vec::is_empty);
+                    let cleared_shared_tags = tags_empty
+                        && record.contains_key("collection_tags")
+                        && projected.as_ref().is_some_and(|p| matches!(
+                            p.raw().metadata_section("collection_tags"),
+                            ReadOnlyField::Value(Json::Array(items)) if !items.is_empty()
+                        ));
 
                     let is_new = !self.nodes.contains_key(id_str);
                     remember_node(&self.nodes, before_nodes, id_str);
@@ -1911,6 +1914,7 @@ impl World {
                         attrs_empty
                             && revs_empty
                             && tags_empty
+                            && !cleared_shared_tags
                             && p.id() == id_str
                             && p.class_name() == class_str
                             && world_nodes::projected_name_matches(p, name_str)
@@ -1943,16 +1947,7 @@ impl World {
                         received_complete_create_defaults(record, &class_name, &mut properties);
                     }
                     let revisions = revisions_from_json(record.get("property_revisions"));
-                    let collection_tags = record
-                        .get("collection_tags")
-                        .and_then(Json::as_array)
-                        .map(|v| {
-                            v.iter()
-                                .filter_map(Json::as_str)
-                                .map(ToOwned::to_owned)
-                                .collect()
-                        })
-                        .unwrap_or_default();
+                    let collection_tags = create_tags(&a["node"], projected.as_ref());
                     let node = Node {
                         id: id.clone(),
                         class_name,
@@ -1979,7 +1974,8 @@ impl World {
                             local_revision: 0,
                             collection_tags,
                         }
-                        .pack(),
+                        .pack()
+                        .or_else(|| cleared_shared_tags.then(Box::default)),
                     };
                     self.nodes.insert(id, node);
                     if is_new {
@@ -2620,7 +2616,7 @@ pub fn apply_delta_with_lua(
     let mut player_events =
         super::player_lifecycle::prepare(lua, ctx, actions, Some(starting_sequence), shared);
     let mut collection_events =
-        super::collection_events::prepare(ctx, actions, Some(starting_sequence));
+        super::collection_events::prepare_shared(ctx, actions, Some(starting_sequence), shared);
     let mut attribute_events =
         super::attribute_events::prepare(ctx, actions, Some(starting_sequence));
     let mut hierarchy_events =
@@ -2914,6 +2910,28 @@ fn joint_topology_property(key: &str) -> bool {
         "Parent" | "Anchored" | "Enabled" | "Part0" | "Part1" | "Attachment0"
             | "Attachment1" | "Mode" | "RelativeTo" | "IsKinematic"
     )
+}
+
+pub(super) fn create_tags_known(record: &Json, projected: Option<&ProjectedNode>) -> bool {
+    record["collection_tags_known"].as_bool().or_else(|| {
+        projected?.raw().record_field("collection_tags_known").and_then(|v| v.as_bool())
+    }).unwrap_or(false)
+}
+
+pub(super) fn create_tags(record: &Json, projected: Option<&ProjectedNode>) -> Vec<String> {
+    if let Some(tags) = record.get("collection_tags") {
+        return tags.as_array().into_iter().flatten().filter_map(Json::as_str).map(str::to_owned).collect();
+    }
+    if !create_tags_known(record, projected) {
+        return Vec::new();
+    }
+    match projected.map(|p| p.raw().metadata_section("collection_tags")) {
+        Some(ReadOnlyField::Value(Json::Array(items))) => items.into_iter().filter_map(|v| match v {
+            Json::String(tag) => Some(tag),
+            _ => None,
+        }).collect(),
+        _ => Vec::new(),
+    }
 }
 
 fn projected_has_non_empty_metadata(projected: Option<&ProjectedNode>) -> bool {

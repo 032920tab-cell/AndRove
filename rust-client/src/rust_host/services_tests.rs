@@ -1226,6 +1226,15 @@ fn collection_service_projected_stubs_stay_unmaterialized_across_tag_queries() {
     signals::install(&lua, &world).unwrap();
     services::install(&lua, &world).unwrap();
 
+    let sched = Rc::new(RefCell::new(super::scheduler::Scheduler::new()));
+    super::scheduler::install(&lua, &sched).unwrap();
+    lua.load(r#"
+        added = {}
+        game:GetService("CollectionService"):GetInstanceAddedSignal("quest"):Connect(function(item)
+            table.insert(added, item)
+        end)
+    "#).exec().unwrap();
+
     // Add a tagged workspace stub and a tagged detached stub via delta where
     // the worker delta omits `collection_tags` so both remain unmaterialized stubs.
     store
@@ -1295,7 +1304,19 @@ fn collection_service_projected_stubs_stay_unmaterialized_across_tag_queries() {
             }
         ]
     });
+    // A final projection must not leak a later set_tags into the create receipt.
+    let actions = [
+        worker_delta["actions"][0].clone(),
+        json!({"kind":"set_tags","sequence":3,"id":"tagged_stub","tags":["quest","loot"]}),
+    ];
+    let mut receipt = super::collection_events::prepare_shared(&world, &actions, Some(1), Some(&view2));
+    receipt.publish(&lua, &world, 0).unwrap();
+    collection_pump(&lua, &sched);
+    lua.load("assert(#added == 0)").exec().unwrap();
+
     world::apply_delta_with_lua(&lua, &world, &worker_delta, Some(&view2)).unwrap();
+    collection_pump(&lua, &sched);
+    lua.load("assert(#added == 1 and added[1] == workspace.TaggedStub, #added)").exec().unwrap();
 
     {
         let state = world.borrow();

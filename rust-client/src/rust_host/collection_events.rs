@@ -176,10 +176,7 @@ fn lazy_under(
 }
 
 fn root(ctx: &WorldRef) -> Option<String> {
-    ctx.borrow()
-        .nodes
-        .first_live_of_class("DataModel")
-        .map(|node| node.id.clone())
+    ctx.borrow().nodes.first_live_id_of_class("DataModel")
 }
 /// The ids from `id` up to the top of its ancestry (itself first), with the overlay.
 fn chain(ctx: &WorldRef, parents: &HashMap<String, Option<String>>, id: &str) -> Vec<String> {
@@ -240,6 +237,15 @@ impl Index {
 /// replaces an instance or adopts waiting orphans); creating new instances, most of
 /// what a streaming game sends, needs only the instances created in the same batch.
 pub(super) fn prepare(ctx: &WorldRef, actions: &[Json], previous: Option<u64>) -> Receipt {
+    prepare_shared(ctx, actions, previous, None)
+}
+
+pub(super) fn prepare_shared(
+    ctx: &WorldRef,
+    actions: &[Json],
+    previous: Option<u64>,
+    shared: Option<&crate::engine_world_view::SharedProjectedWorldView>,
+) -> Receipt {
     let fresh = |row: &Json| previous.is_none_or(|seq| row["sequence"].as_u64().unwrap_or(0) > seq);
     let mut receipt = Receipt::default();
     if !ctx.borrow().services.contains_key("CollectionService")
@@ -266,6 +272,9 @@ pub(super) fn prepare(ctx: &WorldRef, actions: &[Json], previous: Option<u64>) -
     // touched by this batch; any other instance still has its world state.
     let mut prior: HashMap<String, Vec<String>> = HashMap::new();
     let orphan_parents = ctx.borrow().nodes.orphan_parents();
+    // A shared view reflects the end of the batch. Never announce a later
+    // tag edit at creation time. Build this index only for projected tags.
+    let mut last_write = None;
     for (index_in_batch, action) in actions
         .iter()
         .enumerate()
@@ -336,8 +345,34 @@ pub(super) fn prepare(ctx: &WorldRef, actions: &[Json], previous: Option<u64>) -
                     note(&mut candidates, &mut befores, &mut prior, candidate);
                 }
                 parents.insert(id.clone(), reference(&action["node"]["parent"]));
-                let values = if action["node"]["collection_tags_known"].as_bool() == Some(true) {
-                    tags(&action["node"]["collection_tags"])
+                let record = &action["node"];
+                let values = if record["collection_tags_known"].as_bool() == Some(false) {
+                    Vec::new()
+                } else if record.get("collection_tags").is_none() && shared.is_some() {
+                    let projected = shared.and_then(|view| view.lookup_node(&id));
+                    let values = world::create_tags(record, projected.as_ref());
+                    if values.is_empty() {
+                        values
+                    } else {
+                        let writes = last_write.get_or_insert_with(|| {
+                            let mut writes = HashMap::new();
+                            for (i, row) in actions.iter().enumerate().filter(|(_, a)| fresh(a)) {
+                                let target = match row["kind"].as_str() {
+                                    Some("create") => row["node"]["id"].as_str(),
+                                    Some("set_tags") => row["id"].as_str(),
+                                    Some("set" | "set_property") if row.get("tag_snapshot").is_some() => row["id"].as_str(),
+                                    _ => None,
+                                };
+                                if let Some(target) = target {
+                                    writes.insert(target, i);
+                                }
+                            }
+                            writes
+                        });
+                        if writes.get(id.as_str()) == Some(&index_in_batch) { values } else { Vec::new() }
+                    }
+                } else if world::create_tags_known(record, shared.and_then(|v| v.lookup_node(&id)).as_ref()) {
+                    tags(&record["collection_tags"])
                 } else {
                     Vec::new()
                 };
