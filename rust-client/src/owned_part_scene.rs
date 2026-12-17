@@ -1409,7 +1409,7 @@ impl Scene {
                 if let ReadOnlyField::Value(p) = n.parent() {
                     let parent_id = shared_node_id(view, p);
                     if matches!(n.class_name(), "BodyVelocity" | "BodyPosition" | "BodyForce"
-                        | "BodyThrust" | "BodyAngularVelocity" | "BodyGyro")
+                        | "BodyThrust" | "BodyAngularVelocity" | "BodyGyro" | "RocketPropulsion")
                         || isa(n.class_name(),"Constraint",parents) {
                         out.forces.entry(parent_id).or_default().push(n.shared_id());
                     } else {
@@ -1933,6 +1933,19 @@ impl Scene {
                     if let Some(previous) = angular_motor.replace(force.as_ref()) {
                         others.push(previous);
                     }
+                }
+                Some("RocketPropulsion") => {
+                    // Fire/Abort can change Active without rebuilding the scene.
+                    // Zero thrust alone still allows steering torque.
+                    let n = view.read_only_node(force).ok_or("force_class_unsupported")?;
+                    if n.property_bool("Active") == Some(false) || !n.has_property("Active")
+                        || (n.property_f64("MaxThrust") == Some(0.)
+                            && (n.property_f64("CartoonFactor") == Some(0.)
+                                || n.property_f64("TurnP") == Some(0.)
+                                || n.property_vec3("MaxTorque") == Some([0.;3]))) {
+                        continue;
+                    }
+                    return Err("force_class_unsupported");
                 }
                 Some("BodyThrust") => {
                     let vector = |name| field(view, force, name).as_ref()

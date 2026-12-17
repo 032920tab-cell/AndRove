@@ -3591,6 +3591,10 @@ mod scene_cache_tests {
         let frame = PartFrame { id:1, position:[0.;3], rotation:rove_client_core::physics::IDENTITY_ROTATION,
             linear:[1.,2.,0.], angular:[0.,0.,1.] };
         for (class,props) in [
+            ("RocketPropulsion",json!({})),
+            ("RocketPropulsion",json!({"Active":false,"Target":{"$ref":"missing"}})),
+            ("RocketPropulsion",json!({"Active":true,"MaxThrust":0,"CartoonFactor":0})),
+            ("RocketPropulsion",json!({"Active":true,"MaxThrust":0,"MaxTorque":{"$vector3":[0,0,0]}})),
             ("BodyVelocity",json!({"P":0,"Velocity":{"$vector3":[20,20,20]},"MaxForce":{"$vector3":[500,500,500]}})),
             ("BodyVelocity",json!({"MaxForce":{"$vector3":[0,0,0]}})),
             ("BodyPosition",json!({"P":0,"D":0})),
@@ -3608,6 +3612,33 @@ mod scene_cache_tests {
             let out = dynamics::step_traced(&frame,[2.;3],1./240.,120.,&loads,&[],&mut |_,_,_| {}).unwrap();
             assert_eq!(out.linear,[1.,1.5,0.],"{class}");
             assert!(loads.servo.is_none() && loads.angular.is_none(),"{class}");
+        }
+    }
+
+    #[test]
+    fn rocket_abort_restores_other_forces_in_a_cached_scene() {
+        let parents = HashMap::from([("Part".into(),"BasePart".into()),
+            ("RocketPropulsion".into(),"BodyMover".into()),("BodyForce".into(),"BodyMover".into())]);
+        let mut store = created(json!([
+            {"id":"box","class_name":"Part","properties":{"Mass":2.}},
+            {"id":"rocket","parent":"box","class_name":"RocketPropulsion",
+                "properties":{"Active":false,"MaxThrust":0,"MaxTorque":{"$vector3":[100,100,0]}}},
+            {"id":"lift","parent":"box","class_name":"BodyForce","properties":{"Force":{"$vector3":[0,240,0]}}}
+        ]));
+        let scene = Scene::build(&store.view(),&parents);
+        let frame = PartFrame { id:1, position:[0.;3], rotation:rove_client_core::physics::IDENTITY_ROTATION,
+            linear:[0.;3], angular:[0.;3] };
+        for (seq,active) in [(4,false),(5,true),(6,false)] {
+            store.apply_delta(&json!({"version":1,"delta":true,"sequence":seq,"actions":[
+                {"kind":"set","sequence":seq,"id":"rocket","fields":{"Active":active}}
+            ]})).unwrap();
+            let loads = scene.loads(&store.view(),"box",[2.;3]);
+            if active {
+                assert_eq!(loads.err(),Some("force_class_unsupported"));
+                continue;
+            }
+            let out = dynamics::step_traced(&frame,[2.;3],1./240.,120.,&loads.unwrap(),&[],&mut |_,_,_| {}).unwrap();
+            assert_eq!(out.linear,[0.;3]);
         }
     }
 
