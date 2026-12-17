@@ -165,6 +165,15 @@ pub(super) fn receive(lua: &Lua, ctx: &WorldRef, seat: &str, _created: bool) -> 
 /// Make Occupant, SeatPart and the occupant's Seated follow the seat's
 /// current SeatWeld.
 pub(super) fn sync(lua: &Lua, ctx: &WorldRef, seat: &str) -> mlua::Result<()> {
+    if let Some(humanoid) = release_changed(lua, ctx, seat)? {
+        enter(lua, ctx, seat, &humanoid)?;
+    }
+    Ok(())
+}
+
+// Return the incoming rider only for a changed assignment. During a swap,
+// leave() needs the rider's old SeatPart until both seats have released.
+fn release_changed(lua: &Lua, ctx: &WorldRef, seat: &str) -> mlua::Result<Option<String>> {
     let live = ctx.borrow().nodes.is_live(seat);
     let previous = if live {
         reference(world::get_property(ctx, seat, "Occupant").ok())
@@ -175,30 +184,32 @@ pub(super) fn sync(lua: &Lua, ctx: &WorldRef, seat: &str) -> mlua::Result<()> {
     let occupant = if live { welded_humanoid(ctx, seat, &mut watched) } else { None };
     update_links(lua, ctx, seat, watched);
     if previous == occupant {
-        return Ok(());
+        return Ok(None);
     }
     if let Some(old) = previous.as_deref() {
         leave(lua, ctx, seat, old)?;
     }
-    occupied(lua, ctx, seat, occupant.as_deref());
-    let Some(humanoid) = occupant else {
-        if live {
-            set(lua, ctx, seat, "Occupant", Json::Null)?;
-        }
-        return Ok(());
-    };
+    if occupant.is_none() {
+        occupied(lua, ctx, seat, None);
+        if live { set(lua, ctx, seat, "Occupant", Json::Null)?; }
+    }
+    Ok(occupant)
+}
+
+fn enter(lua: &Lua, ctx: &WorldRef, seat: &str, humanoid: &str) -> mlua::Result<()> {
+    occupied(lua, ctx, seat, Some(humanoid));
     set(lua, ctx, seat, "Occupant", json!({"$ref": humanoid}))?;
-    set(lua, ctx, &humanoid, "SeatPart", json!({"$ref": seat}))?;
-    if local_humanoid(ctx, &humanoid) {
-        super::movement::set_sit(lua, ctx, &humanoid, true)?;
-        let old = humanoid_state::observed(ctx, &humanoid)?;
-        if old != Some(13) && flag(ctx, &humanoid, "__HumanoidStateEnabled_13") != Some(false) {
-            world::set_engine_property(ctx, &humanoid, "__HumanoidStateFeedback", json!(13), None)?;
-            humanoid_state::emit(lua, ctx, &humanoid, old.or(Some(8)), 13)?;
+    set(lua, ctx, humanoid, "SeatPart", json!({"$ref": seat}))?;
+    if local_humanoid(ctx, humanoid) {
+        super::movement::set_sit(lua, ctx, humanoid, true)?;
+        let old = humanoid_state::observed(ctx, humanoid)?;
+        if old != Some(13) && flag(ctx, humanoid, "__HumanoidStateEnabled_13") != Some(false) {
+            world::set_engine_property(ctx, humanoid, "__HumanoidStateFeedback", json!(13), None)?;
+            humanoid_state::emit(lua, ctx, humanoid, old.or(Some(8)), 13)?;
         }
     } else {
         let seat_value = world::instance(lua, ctx, seat)?;
-        signals::fire(lua, ctx, &humanoid, "Seated", MultiValue::from_vec(vec![Value::Boolean(true), seat_value]))?;
+        signals::fire(lua, ctx, humanoid, "Seated", MultiValue::from_vec(vec![Value::Boolean(true), seat_value]))?;
     }
     Ok(())
 }
@@ -489,8 +500,15 @@ pub(super) fn after_delta(
     }
     seats.sort();
     seats.dedup();
+    if seats.len() == 1 { return sync(lua, ctx, &seats[0]); }
+    let mut incoming = Vec::new();
     for seat in seats {
-        sync(lua, ctx, &seat)?;
+        if let Some(humanoid) = release_changed(lua, ctx, &seat)? {
+            incoming.push((seat, humanoid));
+        }
+    }
+    for (seat, humanoid) in incoming {
+        enter(lua, ctx, &seat, &humanoid)?;
     }
     Ok(())
 }
@@ -656,6 +674,53 @@ mod tests {
         super::sync_all(&lua, &world).unwrap();
         delta(&lua, &world, 2, json!([{"kind": "destroy", "sequence": 2, "id": "chair"}]));
         assert!(lua.load("return workspace.Dad.Humanoid.SeatPart == nil").eval::<bool>().unwrap());
+    }
+
+    #[test]
+    fn seat_swap_releases_both_riders_before_reseating() {
+        let (lua, world) = live_world(true);
+        super::sync_all(&lua, &world).unwrap();
+        delta(&lua, &world, 2, json!([{"kind":"create","sequence":2,"node":{
+            "id":"myweld","class_name":"Weld","name":"SeatWeld","parent":"bench",
+            "properties":{"Part0":{"$ref":"bench"},"Part1":{"$ref":"root"}}
+        }}]));
+        let sched = lua.app_data_ref::<scheduler::SchedulerRef>().unwrap().clone();
+        let pump = || {
+            let report = scheduler::step(&lua, &sched, std::time::Instant::now(), std::time::Duration::from_millis(100));
+            assert!(report.errors.is_empty(), "{:?}", report.errors);
+        };
+        pump();
+        lua.load(r#"
+            events = {}
+            for _, model in {workspace.Dad, workspace.Me} do
+                local name = model.Name
+                model.Humanoid.Seated:Connect(function(active, part)
+                    table.insert(events, name .. ":" .. (active and part.Name or "off"))
+                end)
+            end
+        "#).exec().unwrap();
+        delta(&lua, &world, 4, json!([
+            {"kind":"set","sequence":3,"id":"dadweld","property":"Part1","value":{"$ref":"root"}},
+            {"kind":"set","sequence":4,"id":"myweld","property":"Part1","value":{"$ref":"dadroot"}}
+        ]));
+        pump();
+        lua.load(r#"
+            local me, dad = workspace.Me.Humanoid, workspace.Dad.Humanoid
+            assert(me.SeatPart == workspace.Seat and workspace.Seat.Occupant == me)
+            assert(dad.SeatPart == workspace.Bench and workspace.Bench.Occupant == dad)
+            assert(me.Sit and me:GetState().Name == "Seated")
+        "#).exec().unwrap();
+        let events = lua.load("return table.concat(events, ',')").eval::<String>().unwrap();
+        assert_eq!(events, "Me:off,Dad:off,Dad:Bench,Me:Seat");
+        lua.load("events = {}").exec().unwrap();
+        delta(&lua, &world, 6, json!([
+            {"kind":"set","sequence":5,"id":"myweld","property":"Part1","value":{"$ref":"root"}},
+            {"kind":"set","sequence":6,"id":"dadweld","property":"Part1","value":{"$ref":"dadroot"}}
+        ]));
+        pump();
+        let events = lua.load("return table.concat(events, ',')").eval::<String>().unwrap();
+        assert_eq!(events, "Dad:off,Me:off,Me:Bench,Dad:Seat");
+        lua.load("assert(workspace.Me.Humanoid.Sit and workspace.Me.Humanoid.SeatPart == workspace.Bench)").exec().unwrap();
     }
 
     #[test]
