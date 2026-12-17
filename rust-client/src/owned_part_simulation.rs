@@ -1124,6 +1124,7 @@ mod scene_cache_tests {
         for (a,b) in [("a","b"),("b","a")] {
             for (limit,cap,spin,expected) in [
                 (180_f64,160.,[0.;3],0.5),
+                (180.,f64::NEG_INFINITY,[0.;3],0.),
                 (45.,0.,[0.,0.,-2.],1.),
                 (0.,0.,[0.,0.,-2.],0.),
             ] {
@@ -1137,7 +1138,8 @@ mod scene_cache_tests {
                         "CFrame":{"position":[0,0,0],"rotation":[0,-1,0,1,0,0,0,0,1]}}},
                     {"id":"joint","class_name":"TorsionSpringConstraint","parent":"ws","received_creation_complete":true,
                         "properties":{"Enabled":true,"Attachment0":{"$ref":a},"Attachment1":{"$ref":b},
-                            "Stiffness":1000.,"Damping":0.,"MaxTorque":cap,"LimitsEnabled":true,
+                            "Stiffness":1000.,"Damping":0.,
+                            "MaxTorque":if cap.is_infinite() {json!({"$number":"-inf"})} else {json!(cap)},"LimitsEnabled":true,
                             "MaxAngle":limit,"Restitution":0.5}}
                 ]));
                 let view = store.view();
@@ -1919,6 +1921,55 @@ mod scene_cache_tests {
     }
 
     #[test]
+    fn inactive_force_rows_wait_for_power_but_keep_passive_stops() {
+        for (class,off,on) in [
+            ("SpringConstraint",json!({"Stiffness":0,"Damping":0}),json!({"Damping":1})),
+            ("SpringConstraint",json!({"Stiffness":20,"MaxForce":0}),json!({"LimitsEnabled":true})),
+            ("TorsionSpringConstraint",json!({"MaxTorque":{"$number":"-inf"}}),json!({"LimitEnabled":true})),
+            ("TorsionSpringConstraint",json!({"Stiffness":0,"Damping":0}),json!({"LimitsEnabled":true})),
+            ("LineForce",json!({"Magnitude":0}),json!({"Magnitude":-10})),
+            ("LineForce",json!({"MaxForce":0,"InverseSquareLaw":true}),json!({"InverseSquareLaw":false})),
+            ("VectorForce",json!({"Force":{"$vector3":[0,0,0]}}),json!({"Force":{"$vector3":[2,0,0]}})),
+            ("Torque",json!({"Torque":{"$vector3":[0,0,0]}}),json!({"Torque":{"$vector3":[2,0,0]}})),
+        ] {
+            let parents = HashMap::from([("Part".into(),"BasePart".into()),(class.into(),"Constraint".into())]);
+            let mut props = json!({"Enabled":true,"Attachment0":{"$ref":"a"},"Attachment1":{"$ref":"b"},
+                "RelativeTo":1,"ReactionForceEnabled":true});
+            props.as_object_mut().unwrap().extend(off.as_object().unwrap().clone());
+            let mut store = created(json!([
+                {"id":"ws","class_name":"Workspace","properties":{}},
+                {"id":"bob","class_name":"Part","parent":"ws","properties":{"Mass":2.}},
+                {"id":"base","class_name":"Part","parent":"ws","properties":{"Anchored":false}},
+                {"id":"a","class_name":"Attachment","parent":"bob","received_creation_complete":true,"properties":{}},
+                {"id":"b","class_name":"Attachment","parent":"base","properties":{}},
+                {"id":"joint","class_name":class,"parent":"ws","received_creation_complete":true,"properties":props}
+            ]));
+            let scene = Scene::build(&store.view(),&parents);
+            let ids = ["bob".to_owned(),"base".to_owned()];
+            for (seq,id,fields) in [
+                (7,"joint",off),
+                (8,"b",json!({"CFrame":{"position":[0,0,0],"rotation_id":2}})),
+                (9,"joint",on),
+            ] {
+                store.apply_delta(&json!({"version":1,"delta":true,"sequence":seq,"actions":[
+                    {"kind":"set","sequence":seq,"id":id,"fields":fields}
+                ]})).unwrap();
+                let view = store.view();
+                let rows = scene.reactions(&view,ids.iter(),|_|true,|_|0.);
+                let loads = scene.loads(&view,"bob",[2.;3]);
+                if seq<9 {
+                    assert!(rows.is_empty() && loads.is_ok(),"{class} {seq}: {loads:?}");
+                } else if matches!(class,"Torque"|"VectorForce") {
+                    assert_eq!(loads.err(),Some("attachment_force_unavailable"));
+                } else {
+                    assert_eq!(rows.len(),1,"{class}");
+                    assert_eq!(loads.err(),Some("distance_requires_coupled_body"));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn owned_joint_waits_for_late_pose_but_ignores_inactive_links() {
         for class in ["RodConstraint","RopeConstraint","SpringConstraint","PlaneConstraint",
             "BallSocketConstraint","UniversalConstraint","TorsionSpringConstraint",
@@ -1934,7 +1985,7 @@ mod scene_cache_tests {
                     "position":[0,0,0],"rotation_id":2},"Transform":{}}},
                 {"id":"b","class_name":"Attachment","parent":"bone","received_creation_complete":true,"properties":{}},
                 {"id":"joint","class_name":class,"parent":"ws","received_creation_complete":true,
-                    "properties":{"Enabled":true,"Attachment0":{"$ref":"a"},"Attachment1":{"$ref":"b"}}}
+                    "properties":{"Enabled":true,"Attachment0":{"$ref":"a"},"Attachment1":{"$ref":"b"},"Stiffness":10.}}
             ]));
             let scene = Scene::build(&store.view(),&parents);
             assert!(matches!(scene.loads(&store.view(),"bob",[2.;3]),Err("distance_reference_unavailable")),"{class}");
@@ -2869,7 +2920,7 @@ mod scene_cache_tests {
                         {"id":"b","class_name":"Attachment","parent":target,"received_creation_complete":pending!="b","properties":{}},
                         {"id":"drive","class_name":class,"parent":"ws","received_creation_complete":true,
                             "properties":{"Attachment0":{"$ref":"a"},"Attachment1":{"$ref":"b"},
-                                "Mode":1,"RelativeTo":1,"Enabled":true}}
+                                "Mode":1,"RelativeTo":1,"Enabled":true,"Torque":{"$vector3":[1,0,0]}}}
                     ]));
                     let view = store.view();
                     let scene = Scene::build(&view,&parents);

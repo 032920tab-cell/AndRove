@@ -79,7 +79,7 @@ fn enum_field(view: &WorldView, id: &str, key: &str, default: i64) -> Option<i64
 }
 // Signed infinity is valid for caps only. A negative cap disables its
 // drive, not the passive stops or the other axes of the assembly.
-fn drive_limit(v: &Value) -> Option<f64> {
+pub(crate) fn drive_limit(v: &Value) -> Option<f64> {
     match v.get("$number").and_then(Value::as_str) {
         Some("inf") => Some(f64::INFINITY),
         Some("-inf") => Some(0.),
@@ -101,6 +101,25 @@ fn powerless_drive(view:&WorldView,id:&str,class:&str) -> bool {
         .is_some_and(|v|v.iter().all(|x|*x<=0.));
     let flexible = || field(view,id,"RigidityEnabled")==Some(json!(false));
     match class {
+        "VectorForce"|"Torque" => field(view,id,if class=="VectorForce" {"Force"} else {"Torque"})
+            .as_ref().and_then(vec3_ref)==Some([0.;3]),
+        "LineForce" => node.property("Magnitude").and_then(|v|v.as_f64())==Some(0.)
+            || (zero("MaxForce") && node.property_bool("InverseSquareLaw")==Some(true)),
+        "SpringConstraint"|"TorsionSpringConstraint" => {
+            let torsion = class=="TorsionSpringConstraint";
+            // The owned-physics constructor catalog omits both spring classes.
+            let off = |key| match node.property(key) {
+                Some(v) => v.as_f64().is_some_and(|n|n<=0.),
+                None => !torsion && received::constructor_known(view,id),
+            };
+            let disabled = |key| match node.property(key) {
+                Some(v) => v.as_bool()==Some(false),
+                None => received::constructor_known(view,id),
+            };
+            // Limit stops can supply impulses even with no spring torque or force.
+            (zero(if torsion {"MaxTorque"} else {"MaxForce"}) || (off("Stiffness") && off("Damping")))
+                && disabled("LimitsEnabled") && (!torsion || disabled("LimitEnabled"))
+        }
         "AngularVelocity" => zero("MaxTorque"),
         "AlignOrientation" => zero("MaxTorque") && flexible(),
         "AlignPosition" => match enum_field(view,id,"ForceLimitMode",0) {
@@ -991,6 +1010,9 @@ fn animation_settings(view:&WorldView,id:&str) -> Option<AnimationSettings> {
 fn distance_ends(view:&WorldView,id:&str,first_only:Option<&str>)
     -> Option<Result<(DistanceEnd,DistanceEnd,Option<AnimationSettings>),&'static str>> {
     if field(view,id,"Enabled")==Some(json!(false)) { return None; }
+    if let Some(class @ ("LineForce"|"SpringConstraint"|"TorsionSpringConstraint")) = view.class_name(id) {
+        if powerless_drive(view,id,class) { return None; }
+    }
     let animation = view.class_name(id)==Some("AnimationConstraint");
     if animation && kinematic(view,id) { return None; }
     if view.class_name(id).is_some_and(legacy_axis) {

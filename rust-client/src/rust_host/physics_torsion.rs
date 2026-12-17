@@ -36,7 +36,8 @@ impl Spring {
         let number = |key,default|field(key).and_then(|v|v.as_f64()).unwrap_or(default).max(0.);
         Self {
             stiffness:number("Stiffness",100.), damping:number("Damping",0.01),
-            cap:number("MaxTorque",f64::INFINITY),
+            cap:field("MaxTorque").as_ref().and_then(crate::owned_part_scene::drive_limit)
+                .unwrap_or(f64::INFINITY).max(0.),
             limit:(enabled("LimitsEnabled") || enabled("LimitEnabled"))
                 .then(||number("MaxAngle",45.).min(180.).to_radians()),
             restitution:number("Restitution",0.).min(1.),
