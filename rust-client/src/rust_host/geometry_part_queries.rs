@@ -1902,7 +1902,17 @@ impl FixedGeometry {
         (!matches!(body.geometry, Geometry::Primitive(_))).then_some(Self(body, Default::default()))
     }
 
+    pub(in crate::rust_host) fn from_terrain(ctx: &WorldRef, id: &str, data: &Json) -> Option<Self> {
+        Some(Self(Body::terrain_mesh(ctx, id, data, &mut 0).ok()?, Default::default()))
+    }
+
     pub(in crate::rust_host) fn load(ctx:&WorldRef,id:&str)->Option<Self>{
+        if ctx.borrow().nodes.class_name(id) == Some("Terrain") {
+            let world = ctx.borrow();
+            let data = terrain_geometry(&world, id).ok()?;
+            if data["kind"] != "triangle_mesh" || skip_terrain_mesh(&data, true) { return None; }
+            return Self::from_terrain(ctx, id, &data);
+        }
         let target=Body::load(ctx,id,None,None,&mut 0).ok()?;
         if matches!(target.geometry,Geometry::Primitive(_)){return None}
         Some(Self(target, Default::default()))

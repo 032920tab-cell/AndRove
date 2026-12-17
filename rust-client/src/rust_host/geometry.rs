@@ -918,11 +918,21 @@ fn snapshot_grid(data: &Json) -> mlua::Result<SnapshotGrid<'_>> {
     Ok(SnapshotGrid { origin, cell_size, shape, occupancy, materials })
 }
 
-pub(super) fn terrain_snapshot_boxes(
+pub(super) fn terrain_snapshot_colliders(
     ctx: &WorldRef, id: &str, limit: usize,
-    mut emit: impl FnMut([f64;3], [f64;3], i32),
+    mut emit: impl FnMut([f64;3], [f64;3], i32, Option<FixedGeometry>),
 ) -> bool {
-    let Ok(data) = world::get_property(ctx,id,"CollisionGeometry") else { return false };
+    let world = ctx.borrow();
+    let Ok(data) = terrain_geometry(&world, id) else { return false };
+    if data["kind"] == "triangle_mesh" {
+        if skip_terrain_mesh(&data, true) { return true; }
+        let Some(mesh) = FixedGeometry::from_terrain(ctx, id, &data) else { return false };
+        let (min, max) = mesh.translated_bounds([0.;3]);
+        let material = data.get("material").and_then(|v| material_value(v).ok())
+            .and_then(|v| i32::try_from(v).ok()).unwrap_or(256);
+        emit(min, max, material, Some(mesh));
+        return true;
+    }
     if data["kind"] != "voxel_grid" { return false; }
     let Ok(SnapshotGrid { origin, cell_size, shape, occupancy, materials }) = snapshot_grid(&data)
         else { return false };
@@ -934,7 +944,7 @@ pub(super) fn terrain_snapshot_boxes(
             let mat = materials.and_then(|v|material_value(&v[i]).ok()).unwrap_or(common);
             let mat = i32::try_from(mat).unwrap_or(256);
             (!matches!(mat, terrain_voxels::MATERIAL_AIR | terrain_voxels::MATERIAL_WATER)).then_some(mat)
-        }, limit, &mut emit).is_some()
+        }, limit, |min,max,mat| emit(min,max,mat,None)).is_some()
 }
 
 // Closed bounds: a cast exactly on a grid plane can touch either neighbor.

@@ -685,14 +685,19 @@ fn build_scene(ctx: &world::WorldRef, scan: &WorkspaceScan, surfaces: &mut Surfa
                     || geometry::terrain_voxels::water::present(ctx, id) {
                     scene.sparse.push(id.clone());
                 }
-                let grid = geometry::terrain_snapshot_boxes(ctx,id,MAX_TERRAIN_CELLS,|min,max,mat| {
+                let decoded = geometry::terrain_snapshot_colliders(ctx,id,MAX_TERRAIN_CELLS,|min,max,mat,mesh| {
                     let surface = terrain_surface(&scene.terrain_slots, id, mat, 0);
                     if !can_collide {
                         scene.trigger(scene.fixed.len(), true);
                     }
-                    scene.fixed.push(StaticCollider::voxel(id, Aabb3 { min, max }, surface, can_touch, can_collide));
+                    let mut col = StaticCollider::voxel(id, Aabb3 { min, max }, surface, can_touch, can_collide);
+                    if let Some(mesh) = mesh {
+                        col.shape |= precise::MESH;
+                        precise::MeshCache::remember(&scene.meshes, &col, Some(Rc::new(mesh)));
+                    }
+                    scene.fixed.push(col);
                 });
-                if !grid && can_collide {
+                if !decoded && can_collide {
                     if let Some(bounds) = read_terrain_bounds(ctx, id) {
                         scene.fixed.push(StaticCollider::terrain(id, bounds));
                     }
@@ -17722,6 +17727,41 @@ mod tests {
             local updated=slide()
             for _,speed in updated do assert(math.abs(speed-s[2])<.01,"stale material") end
         "#).exec().unwrap();
+    }
+
+    #[test]
+    fn terrain_mesh_platforms_support_bodies_without_filling_the_gap() {
+        for material in [896, 2048, 1792] {
+            let (lua, _ctx, _sched) = setup_world(vec![json!({
+                "id":"land","class_name":"Terrain","name":"Terrain","parent":"ws","server_owned":true,
+                "properties":{"CanCollide":true,"CollisionGeometry":{
+                    "kind":"triangle_mesh","material":material,
+                    "vertices":[[-12,20,-4],[-12,20,4],[-4,20,4],[-4,20,-4],
+                                [4,18,-4],[4,18,4],[12,18,4],[12,18,-4]],
+                    "triangles":[[0,1,2],[0,2,3],[4,5,6],[4,6,7]]
+                }}
+            })]);
+            lua.globals().set("solid", material == 896).unwrap();
+            lua.load(r#"
+                workspace.Gravity=100
+                local bodies={}
+                for i,x in {-8,0,8} do
+                    local p=Instance.new("Part",workspace)
+                    p.Size=Vector3.one*2
+                    p.Position=Vector3.new(x,28,0)
+                    p.CustomPhysicalProperties=PhysicalProperties.new(10,0,0,100,100)
+                    bodies[i]=p
+                end
+                workspace:StepPhysics(.65,bodies)
+                for i,p in bodies do
+                    if solid and i~=2 then
+                        assert(math.abs(p.Position.Y-(i==1 and 21 or 19))<.02,tostring(p.Position))
+                    else
+                        assert(p.Position.Y<15,tostring(p.Position))
+                    end
+                end
+            "#).exec().unwrap();
+        }
     }
 
     #[test]

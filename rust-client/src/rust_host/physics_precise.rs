@@ -57,11 +57,17 @@ impl MeshCache {
         if let Some(found) = meshes.borrow().entries.get(&col.id) {
             return found.clone();
         }
-        const BUDGET: usize = 2 * 1024 * 1024;
         let item = geometry::FixedGeometry::load(ctx, &col.id).map(Rc::new);
+        Self::remember(meshes, col, item.clone());
+        item
+    }
+
+    pub(super) fn remember(meshes: &RefCell<Self>, col: &StaticCollider,
+        item: Option<Rc<geometry::FixedGeometry>>) {
+        const BUDGET: usize = 2 * 1024 * 1024;
         let bytes = item.as_ref().map_or(0, |m| m.bytes());
         if bytes > BUDGET {
-            return item;
+            return;
         }
         let mut cache = meshes.borrow_mut();
         if cache.entries.len() >= 256 || cache.bytes + bytes > BUDGET {
@@ -69,8 +75,7 @@ impl MeshCache {
             cache.bytes = 0;
         }
         cache.bytes += bytes;
-        cache.entries.insert(col.id.clone(), item.clone());
-        item
+        cache.entries.insert(col.id.clone(), item);
     }
 }
 
