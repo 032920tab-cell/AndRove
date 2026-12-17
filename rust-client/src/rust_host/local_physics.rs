@@ -6305,7 +6305,14 @@ fn build_mechanical_constraint_spec(
 
     let kind = match cls {
         "AnimationConstraint" => ConstraintKind::Animation(Box::new(animation::Drive::read(ctx, id)?)),
-        "TorsionSpringConstraint" => ConstraintKind::Torsion(torsion::Spring::read(ctx, id)),
+        "TorsionSpringConstraint" => {
+            let spring = torsion::Spring::read(ctx, id);
+            if spring.limit.is_none() && (spring.cap == 0. ||
+                (spring.stiffness == 0. && spring.damping == 0.)) {
+                return None;
+            }
+            ConstraintKind::Torsion(spring)
+        }
         "PlaneConstraint" => ConstraintKind::Plane,
         "BallSocketConstraint" | "UniversalConstraint" =>
             ConstraintKind::Socket(physics_socket::Socket::read(ctx, id, cls)),
@@ -6337,6 +6344,11 @@ fn build_mechanical_constraint_spec(
                 .unwrap_or(f64::INFINITY)
                 .max(0.0);
             let limits_enabled = read_bool(ctx, id, "LimitsEnabled").unwrap_or(false);
+            // A solver row takes over the walking controller even if its
+            // impulse is zero. Keep passive stops, but omit inert springs.
+            if !limits_enabled && (max_force == 0. || (stiffness == 0. && damping == 0.)) {
+                return None;
+            }
             let min_length = read_number(ctx, id, "MinLength").unwrap_or(0.0).max(0.0);
             let max_length = read_number(ctx, id, "MaxLength")
                 .unwrap_or(5.0)
@@ -9737,6 +9749,46 @@ mod tests {
             assert((root.Position - Vector3.new(4.5,3,6)).Magnitude < 0.01)
             assert(workspace.Hero.Humanoid.MoveDirection.Magnitude == 0)
         "#).exec().unwrap();
+    }
+
+    #[test]
+    fn inert_springs_preserve_walking_and_attachment_readings() {
+        for class in ["None","SpringConstraint","TorsionSpringConstraint"] {
+            let (lua,_,_) = hero_world();
+            lua.globals().set("springClass",class).unwrap();
+            lua.load(r#"
+                local h = workspace.Hero.Humanoid
+                local r = workspace.Hero.HumanoidRootPart
+                local anchor = Instance.new("Part",workspace)
+                anchor.Anchored = true
+                anchor.Position = r.Position + Vector3.xAxis*10
+                local spring = Instance.new(if springClass=="None" then "SpringConstraint" else springClass,workspace)
+                spring.Enabled = springClass ~= "None"
+                spring.Attachment0 = Instance.new("Attachment",r)
+                spring.Attachment1 = Instance.new("Attachment",anchor)
+                spring.Stiffness, spring.Damping = 0,0
+                spring.LimitsEnabled = false
+                h:MoveTo(Vector3.new(10,3,0))
+                workspace:StepPhysics(.1,{r})
+                assert(math.abs(r.Position.X-2)<.01, springClass.." "..tostring(r.Position))
+                if springClass~="TorsionSpringConstraint" then
+                    assert(math.abs(spring.CurrentLength-8)<.01, spring.CurrentLength)
+                    spring.MaxForce = 0
+                else
+                    spring.MaxTorque = 0
+                end
+                spring.Stiffness = 5000
+                workspace:StepPhysics(.1,{r})
+                assert(math.abs(r.Position.X-4)<.01, springClass.." "..tostring(r.Position))
+                local wall = Instance.new("Part",workspace)
+                wall.Anchored = true
+                wall.Size = Vector3.new(1,12,10)
+                wall.Position = Vector3.new(7,5,0)
+                h:Move(Vector3.xAxis)
+                workspace:StepPhysics(.25)
+                assert(math.abs(r.Position.X-5.75)<.01, springClass.." wall "..tostring(r.Position))
+            "#).exec().unwrap();
+        }
     }
 
     #[test]
