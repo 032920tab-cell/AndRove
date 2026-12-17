@@ -247,6 +247,14 @@ pub(super) fn prepare_shared(
     shared: Option<&crate::engine_world_view::SharedProjectedWorldView>,
     early: &HashMap<usize, String>,
 ) -> Receipt {
+    prepare_received(ctx, actions, previous, shared, early, &Default::default())
+}
+
+pub(super) fn prepare_received(
+    ctx: &WorldRef, actions: &[Json], previous: Option<u64>,
+    shared: Option<&crate::engine_world_view::SharedProjectedWorldView>,
+    early: &HashMap<usize, String>, hierarchy: &super::hierarchy_events::Receipt,
+) -> Receipt {
     let fresh = |row: &Json| previous.is_none_or(|seq| row["sequence"].as_u64().unwrap_or(0) > seq);
     let mut receipt = Receipt::default();
     if !ctx.borrow().services.contains_key("CollectionService")
@@ -293,7 +301,7 @@ pub(super) fn prepare_shared(
         // A pending parent is applied at creation. Publishing a tag before
         // that point would pass nil to the added-signal callback.
         if tolerate && matches!(kind, Some("set" | "set_property" | "set_tags"))
-            && !existence.get(id.as_str()).copied().unwrap_or_else(|| ctx.borrow().nodes.contains_key(&id))
+            && !existence.get(id.as_str()).copied().unwrap_or_else(|| ctx.borrow().nodes.is_live(&id))
         {
             let key = action["id"].as_str().unwrap_or_default();
             if kind == Some("set_tags") {
@@ -476,6 +484,7 @@ pub(super) fn prepare_shared(
                 if tolerate {
                     for removed in action["id"].as_str().into_iter()
                         .chain(action["ids"].as_array().into_iter().flatten().filter_map(Json::as_str))
+                        .chain(hierarchy.removed(index_in_batch))
                     {
                         pending_tags.insert(removed, None);
                         existence.insert(removed, false);

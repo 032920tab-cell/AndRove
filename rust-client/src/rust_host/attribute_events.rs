@@ -75,6 +75,11 @@ pub(super) fn relevant(action: &Json) -> bool {
 /// Prepare before validation; publish only after the transaction commits.
 /// Actor journals use top-level name/value, received updates attribute_update.
 pub(super) fn prepare(ctx: &WorldRef, actions: &[Json], previous: Option<u64>) -> Receipt {
+    prepare_received(ctx, actions, previous, &Default::default())
+}
+
+pub(super) fn prepare_received(ctx: &WorldRef, actions: &[Json], previous: Option<u64>,
+    hierarchy: &super::hierarchy_events::Receipt) -> Receipt {
     let fresh = |a: &Json| previous.is_none_or(|seq| a["sequence"].as_u64().unwrap_or(0) > seq);
     let mut receipt = Receipt::default();
     if !actions.iter().any(|a| fresh(a) && relevant(a)) {
@@ -104,6 +109,7 @@ pub(super) fn prepare(ctx: &WorldRef, actions: &[Json], previous: Option<u64>) -
         if queue_early && matches!(action["kind"].as_str(), Some("remove" | "destroy")) {
             for id in action["id"].as_str().into_iter()
                 .chain(action["ids"].as_array().into_iter().flatten().filter_map(Json::as_str))
+                .chain(hierarchy.removed(index))
                 .filter(|id| touched.contains_key(id))
             {
                 pending.remove(id);
@@ -192,7 +198,8 @@ pub(super) fn prepare(ctx: &WorldRef, actions: &[Json], previous: Option<u64>) -
             continue;
         };
         if !states.contains_key(id) {
-            let Some(known) = world.nodes.attributes_known(id).filter(|_| !consumed.contains(id)) else {
+            let Some(known) = world.nodes.attributes_known(id).filter(|_| !queue_early ||
+                (!consumed.contains(id) && world.nodes.is_live(id))) else {
                 if queue_early && action["kind"] == "attribute" {
                     let update = &action["attribute_update"];
                     if let Some(name) = update["name"].as_str() {

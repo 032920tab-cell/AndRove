@@ -22,6 +22,10 @@ fn listens(observed: &Observed, event: &str, id: &str) -> bool {
 #[derive(Default)]
 pub(super) struct Receipt(HashMap<usize, Vec<Change>>);
 impl Receipt {
+    pub(super) fn removed(&self, index: usize) -> impl Iterator<Item = &str> {
+        self.0.get(&index).into_iter().flatten()
+            .filter(|change| change.destroy).map(|change| change.id.as_str())
+    }
     pub(super) fn publish(
         &mut self,
         lua: &Lua,
@@ -397,7 +401,7 @@ pub(super) fn prepare(
     actions: &[Json],
     previous: Option<u64>,
 ) -> mlua::Result<Receipt> {
-    prepare_received(lua, ctx, actions, previous, &HashMap::new())
+    prepare_received(lua, ctx, actions, previous, &mut Default::default())
 }
 
 pub(super) fn prepare_received(
@@ -405,7 +409,7 @@ pub(super) fn prepare_received(
     ctx: &WorldRef,
     actions: &[Json],
     previous: Option<u64>,
-    early: &HashMap<usize, String>,
+    early: &mut world::EarlyFields,
 ) -> mlua::Result<Receipt> {
     let fresh = |a: &Json| previous.is_none_or(|seq| a["sequence"].as_u64().unwrap_or(0) > seq);
     let mut receipt = Receipt::default();
@@ -415,11 +419,16 @@ pub(super) fn prepare_received(
     let observed = signals::observed_ids(lua, ctx, NAMES);
     let world = ctx.borrow();
     let mut graph = Graph::new(&world);
+    let mut planner = world::EarlyPlanner::default();
+    let track = previous.is_some() && world.tolerate_unknown_sets && actions.iter().any(|a|
+        a["kind"] == "create" && (a["node"].get("parent").is_none() || a["node"]["class_name"] == "Player"));
     for (index, action) in actions
         .iter()
         .enumerate()
-        .filter(|(_, a)| fresh(a) && relevant(a))
+        .filter(|(_, a)| fresh(a))
     {
+        if track { planner.observe(&world, index, action, |id| graph.live(id), early); }
+        if !relevant(action) { continue; }
         let id = action["id"]
             .as_str()
             .or_else(|| action["node"]["id"].as_str())
@@ -432,7 +441,7 @@ pub(super) fn prepare_received(
                 }
                 graph.created.insert(id.to_owned());
                 graph.dead.remove(id);
-                let parent = reference(&action["node"]["parent"]).or_else(|| early.get(&index).cloned());
+                let parent = reference(&action["node"]["parent"]).or_else(|| early.parents.get(&index).cloned());
                 if let Some(change) = graph.move_node(&observed, id, parent, false)?
                 {
                     changes.push(change);

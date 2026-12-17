@@ -400,30 +400,27 @@ pub(super) struct EarlyFields {
 
 /// Only the latest write to each of these four fields can affect events.
 /// Borrow the values until creation, including explicitly supplied nil.
-fn early_fields(ctx: &WorldRef, actions: &[Json], previous: u64) -> EarlyFields {
-    let mut result = EarlyFields::default();
-    let world = ctx.borrow();
-    if !world.tolerate_unknown_sets || !actions.iter().any(|a| {
-        a["kind"] == "create" && (a["node"].get("parent").is_none() || a["node"]["class_name"] == "Player")
-    }) {
-        return result;
-    }
-    const FIELDS: [&str; 4] = ["Parent", "Character", "InternalCharacterAppearanceLoaded", "AppearanceDidLoad"];
-    let mut pending = HashMap::<&str, [Option<&Json>; 4]>::new();
-    let mut consumed = std::collections::HashSet::new();
-    let mut created = std::collections::HashSet::new();
-    for (i, row) in actions.iter().enumerate() {
-        if row["sequence"].as_u64().unwrap_or(0) <= previous { continue; }
+#[derive(Default)]
+pub(super) struct EarlyPlanner<'a> {
+    pending: HashMap<&'a str, [Option<&'a Json>; 4]>,
+    consumed: std::collections::HashSet<String>,
+}
+
+impl<'a> EarlyPlanner<'a> {
+    pub(super) fn observe(&mut self, world: &World, i: usize, row: &'a Json,
+        live: impl Fn(&str) -> bool, result: &mut EarlyFields) {
+        const FIELDS: [&str; 4] = ["Parent", "Character", "InternalCharacterAppearanceLoaded", "AppearanceDidLoad"];
+        let Self { pending, consumed } = self;
         match row["kind"].as_str() {
             Some("set" | "set_property") => {
-                let Some(id) = row["id"].as_str() else { continue };
+                let Some(id) = row["id"].as_str() else { return };
                 let fields = row["fields"].as_object().into_iter().flatten()
                     .map(|(key, value)| (key.as_str(), value));
                 let single = row["property"].as_str().or_else(|| row["key"].as_str())
                     .map(|key| (key, &row["value"]));
                 for (key, value) in fields.chain(single) {
                     let Some(slot) = FIELDS.iter().position(|&name| name == key) else { continue };
-                    if world.nodes.contains_key(id) || created.contains(id) { break; }
+                    if live(id) { break; }
                     pending.entry(id).or_default()[slot] = Some(value);
                 }
             }
@@ -432,16 +429,17 @@ fn early_fields(ctx: &WorldRef, actions: &[Json], previous: u64) -> EarlyFields 
                     .chain(row["ids"].as_array().into_iter().flatten().filter_map(Json::as_str))
                 {
                     pending.remove(id);
-                    consumed.insert(id);
+                    consumed.insert(id.to_owned());
                 }
             }
             Some("create") => {
                 let node = &row["node"];
-                let Some(id) = node["id"].as_str() else { continue };
-                if !created.insert(id) { continue; }
+                let Some(id) = node["id"].as_str() else { return };
+                if live(id) { return; }
                 let current = pending.remove(id);
                 let prior = world.pending_sets.by_id.get(id).filter(|_| !consumed.contains(id));
-                if prior.is_none() && current.is_none() { continue; }
+                if prior.is_some() { consumed.insert(id.to_owned()); }
+                if prior.is_none() && current.is_none() { return; }
                 let lookup = |slot: usize| {
                     current.as_ref().and_then(|values| values[slot])
                         .or_else(|| Some(prior?.get(FIELDS[slot])?.value.as_ref()))
@@ -463,6 +461,19 @@ fn early_fields(ctx: &WorldRef, actions: &[Json], previous: u64) -> EarlyFields 
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+fn early_fields(ctx: &WorldRef, actions: &[Json], previous: u64) -> EarlyFields {
+    let mut result = EarlyFields::default();
+    let mut planner = EarlyPlanner::default();
+    let world = ctx.borrow();
+    let mut created = std::collections::HashSet::new();
+    for (i, row) in actions.iter().enumerate() {
+        if row["sequence"].as_u64().unwrap_or(0) <= previous { continue; }
+        planner.observe(&world, i, row, |id| created.contains(id) || world.nodes.is_live(id), &mut result);
+        if let Some(id) = row["node"]["id"].as_str() { created.insert(id); }
     }
     result
 }
@@ -2189,7 +2200,7 @@ impl World {
                     };
                     let set_fields = a.get("fields").and_then(Json::as_object);
 
-                    if !self.nodes.contains_key(&id) {
+                    if !self.received_update_target(&id) {
                         if self.tolerate_unknown_sets {
                             let target_id = a["id"].as_str().unwrap();
                             if let Some(snapshot) = a.get("attribute_snapshot") {
@@ -2388,7 +2399,7 @@ impl World {
                         .and_then(Json::as_object)
                         .ok_or("attribute update is missing")?;
                     let key = required_string(update.get("name"), "attribute name")?;
-                    if !self.nodes.contains_key(&id) {
+                    if !self.received_update_target(&id) {
                         if self.tolerate_unknown_sets {
                             if update.get("known").and_then(Json::as_bool) == Some(true)
                                 && !update.contains_key("value")
@@ -2469,7 +2480,7 @@ impl World {
                         .and_then(Json::as_array)
                         .ok_or("tag update list is missing")?;
                     let validated = validate_tags(tags, true)?;
-                    if !self.nodes.contains_key(&id) {
+                    if !self.received_update_target(&id) {
                         if self.tolerate_unknown_sets {
                             staged_tags.insert(a["id"].as_str().unwrap(), Some((action_sequence, &a["tags"])));
                         }
@@ -2672,6 +2683,12 @@ impl World {
                 .min_by_key(|q| q.order.first().unwrap().0).unwrap().evict_oldest();
         }
         Ok(())
+    }
+
+    // Streaming retains tombstones for outstanding handles. An update for
+    // a removed ID must not mutate that record or depend on GC timing.
+    fn received_update_target(&self, id: &str) -> bool {
+        if self.tolerate_unknown_sets { self.nodes.is_live(id) } else { self.nodes.contains_key(id) }
     }
 
     pub(super) fn queued_tags(&self, id: &str) -> Option<&Json> {
@@ -2920,15 +2937,15 @@ pub fn apply_delta_with_lua(
         super::property_events::prepare(lua, ctx, actions, Some(starting_sequence));
     let joint_registration =
         super::movement::before_received_joint_poses(lua, ctx, actions, starting_sequence)?;
-    let early = early_fields(ctx, actions, starting_sequence);
+    let mut early = EarlyFields::default();
+    let mut hierarchy_events =
+        super::hierarchy_events::prepare_received(lua, ctx, actions, Some(starting_sequence), &mut early)?;
     let mut player_events =
         super::player_lifecycle::prepare(lua, ctx, actions, Some(starting_sequence), shared, &early);
     let mut collection_events =
-        super::collection_events::prepare_shared(ctx, actions, Some(starting_sequence), shared, &early.parents);
+        super::collection_events::prepare_received(ctx, actions, Some(starting_sequence), shared, &early.parents, &hierarchy_events);
     let mut attribute_events =
-        super::attribute_events::prepare(ctx, actions, Some(starting_sequence));
-    let mut hierarchy_events =
-        super::hierarchy_events::prepare_received(lua, ctx, actions, Some(starting_sequence), &early.parents)?;
+        super::attribute_events::prepare_received(ctx, actions, Some(starting_sequence), &hierarchy_events);
     drop(early);
     let seats = super::seats::prepare(ctx, actions, starting_sequence);
     let wiring = super::audio_wiring::before_delta(lua, ctx, actions, starting_sequence);

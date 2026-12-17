@@ -641,6 +641,44 @@ fn collection_membership_queues_tags_until_the_instance_arrives() {
 }
 
 #[test]
+fn collection_membership_recreated_id_uses_updates_after_removal() {
+    for removed in ["late", "outer"] {
+        for split in [0, 1, 2] {
+            check_recreation(removed, split);
+        }
+    }
+    fn check_recreation(removed: &str, split: usize) {
+        let (lua, ctx, sched) = collection_runtime();
+        ctx.borrow_mut().tolerate_unknown_sets = true;
+        let apply = |sequence, actions| world::apply_delta_with_lua(&lua, &ctx, &json!({
+            "version":1,"delta":true,"sequence":sequence,"actions":actions
+        }), None);
+        apply(3, json!([
+            {"kind":"create","sequence":2,"node":{"id":"outer","class_name":"Folder","parent":"game"}},
+            {"kind":"create","sequence":3,"node":{"id":"late","name":"old","class_name":"Folder","parent":"outer"}}
+        ])).unwrap();
+        lua.load("game.ChildAdded:Connect(function(item) table.insert(events, 'child:'..item.Name) end)").exec().unwrap();
+        let rows = json!([
+            {"kind":"remove","sequence":4,"id":removed},
+            {"kind":"set","sequence":5,"id":"late","fields":{"Parent":"game","Name":"fresh"},
+                "tag_snapshot":{"collection_tags":["watch"]},
+                "attribute_snapshot":{"attributes_known":true,"attributes":{"Score":42}}},
+            {"kind":"create","sequence":6,"node":{"id":"late","class_name":"Folder"}}
+        ]);
+        let rows = rows.as_array().unwrap();
+        if split > 0 {
+            apply(3 + split, json!(&rows[..split])).unwrap();
+            collection_pump(&lua, &sched);
+            lua.load("assert(#events == 0)").exec().unwrap();
+        }
+        apply(6, json!(&rows[split..])).unwrap();
+        collection_pump(&lua, &sched);
+        assert_eq!(lua.load("return table.concat(events, ',')").eval::<String>().unwrap(), "+fresh,child:fresh", "split {split}");
+        lua.load("assert(game.fresh:GetAttribute('Score') == 42 and collection:GetTagged('watch')[1] == game.fresh)").exec().unwrap();
+    }
+}
+
+#[test]
 fn collection_membership_pending_snapshot_replaces_only_tags() {
     let (lua, ctx, sched) = collection_runtime();
     ctx.borrow_mut().tolerate_unknown_sets = true;
