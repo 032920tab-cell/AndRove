@@ -5845,7 +5845,7 @@ fn solve_dynamic_collisions(
                     if deck.humanoid_id.is_some()
                         || !spin::walker_bounds(deck, blocks.shapes.bounds(d, deck)).overlaps(&path, 0.)
                         || resolved_walkers.contains(&(d, r))
-                        || blocks.shapes.landing(rider, deck, d, no_collide).is_some() {
+                        || blocks.shapes.landing(rider, deck, d, no_collide, blocks.substep).is_some() {
                         continue;
                     }
                     let Some(hit) = blocks.shapes.body_hit_since(rider, deck, d, no_collide, row.since) else { continue };
@@ -5957,12 +5957,12 @@ fn solve_dynamic_collisions(
             if let Some((r, d)) = walker {
                 if resolved_walkers.binary_search(&(d,r)).is_ok() { continue; }
                 let rider = &assemblies[r];
-                if let Some(hit) = blocks.shapes.landing(rider, &assemblies[d], d, no_collide) {
+                if let Some(hit) = blocks.shapes.landing(rider, &assemblies[d], d, no_collide, blocks.substep) {
                     if hit.time > 1e-7 && order.len() > 2 {
                         let path = rider.contact_bounds().swept(sub3(rider.step_start, rider.pos));
                         let earlier = blocks.nearby_from(order, path, 0).any(|(_, &k)| {
                             k != d && assemblies[k].humanoid_id.is_none()
-                                && blocks.shapes.landing(rider, &assemblies[k], k, no_collide)
+                                && blocks.shapes.landing(rider, &assemblies[k], k, no_collide, blocks.substep)
                                     .is_some_and(|other| other.time + 1e-7 < hit.time)
                         });
                         if earlier { continue; }
@@ -6089,7 +6089,7 @@ fn solve_dynamic_collisions(
                     let mut shift = scale3(sub3(sub3(b.step_start,b.pos), sub3(a.step_start,a.pos)), 1.-time);
                     shift[1] -= b.walk.as_ref().map_or(0., |w| w.arc_bend) * time * (1.-time);
                     let other = Aabb3 { min: add3(bb.min,shift), max: add3(bb.max,shift) };
-                    let face = if hit.normal[1] < 1. - 1e-10 {
+                    let mut face = if hit.normal[1] < 1. - 1e-10 {
                         // A tilted/curved surface touches the foot probe at a
                         // point, not across the entire overlapping AABB face.
                         summaries::Face {
@@ -6101,7 +6101,14 @@ fn solve_dynamic_collisions(
                     } else {
                         summaries::Face::between(ba, other, axis, -sign)
                     };
-                    frame.swept_pair(a,b,a.contact_id(ma).0,b.contact_id(mb).0,time,face,None,false);
+                    if hit.shared_fall {
+                        // Use the foot's chord for either body order. The
+                        // common curvature is added once in swept_pair.
+                        face.point[1] = if sign < 0. { ba.min[1] } else {
+                            bb.min[1] + (b.step_start[1] - b.pos[1] - (a.step_start[1] - a.pos[1])) * (1.-time)
+                        };
+                    }
+                    frame.swept_pair(a,b,a.contact_id(ma).0,b.contact_id(mb).0,time,face,None,hit.shared_fall);
                 }
             } else if !linked {
                 if let Some(frame) = blocks.summaries.as_deref_mut() {

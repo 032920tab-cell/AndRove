@@ -2392,6 +2392,40 @@ fn landing_summary_catches_a_deck_after_relative_motion_reverses() {
 }
 
 #[test]
+fn landing_summary_preserves_relative_speed_under_shared_gravity() {
+    // A third body forces height sorting. The faster fall puts the
+    // rider's root below the deck at frame end, reversing pair order.
+    for speed in [180, 360] {
+        run_after(&format!(r#"
+        workspace.Gravity=3600
+        block(50,10,0,2,2,2).Anchored=false
+        local deck=block(0,20,0,20,.2,10)
+        deck.Anchored=false
+        deck.AssemblyLinearVelocity=v(0,-30,0)
+        root.CFrame=CFrame.new(0,25,0)
+        closing={speed}
+        root.AssemblyLinearVelocity=v(0,-30-closing,0)
+        h:Move(Vector3.zero,false)
+        deck:BindToCollisionSummaries(function(rows)
+            for _,p in rows do if p.Part1==root then landing=landing or p end end
+        end)
+        root:BindToCollisionSummaries(function(rows)
+            for _,p in rows do if p.Part1==deck then reaction=reaction or p end end
+        end)
+        steps(1)
+    "#),r#"
+        assert(landing and reaction,"missing landing")
+        local t=1.9/closing
+        assert(math.abs(landing.RelativeVelocity.Y+closing)<.001,tostring(landing.RelativeVelocity))
+        assert(math.abs(landing.Time-t)<.000001,tostring(landing.Time))
+        assert(math.abs(landing.Point.Y-(20.1-30*t-1800*t*t))<.001,tostring(landing.Point))
+        assert(landing.Point==reaction.Point and landing.Time==reaction.Time)
+        assert(landing.RelativeVelocity==-reaction.RelativeVelocity)
+    "#);
+    }
+}
+
+#[test]
 fn landing_summary_samples_accelerating_rider_at_touchdown() {
     run_after(r#"
         workspace.Gravity=360

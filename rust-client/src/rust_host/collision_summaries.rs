@@ -242,13 +242,14 @@ impl Frame {
             }
             motion.translated(offset)
         };
-        let ma = rewind(a);
+        let mut ma = rewind(a);
         let mut mb = rewind(b);
         if shared_fall && self.substep > 0. {
-            let bend = a.walk.as_ref().map_or(0., |walk| walk.arc_bend);
+            let (walker, other) = if a.walk.is_some() { (a, &mut mb) } else { (b, &mut ma) };
+            let bend = walker.walk.as_ref().map_or(0., |walk| walk.arc_bend);
             face.point[1] -= bend * fraction * remaining;
-            mb.center[1] -= bend * fraction * remaining;
-            mb.linear[1] -= 2. * bend * remaining / self.substep;
+            other.center[1] -= bend * fraction * remaining;
+            other.linear[1] -= 2. * bend * remaining / self.substep;
         }
         // Face points are expressed relative to A's straight sweep, even
         // when its actual center follows an arc.

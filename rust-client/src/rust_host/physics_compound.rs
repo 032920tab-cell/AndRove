@@ -48,6 +48,7 @@ pub(super) struct Shapes {
 
 #[derive(Clone, Copy)]
 pub(super) struct Landing {
+    pub shared_fall: bool,
     pub bounds: Aabb3,
     pub member: usize,
     pub depth: f64,
@@ -493,25 +494,34 @@ impl Shapes {
     // Cast the same footprint as the floor probe in the deck's frame.
     pub(super) fn landing(
         &self, rider: &SimulatedAssembly, deck: &SimulatedAssembly, index: usize,
-        ignore: &CollisionFilter,
+        ignore: &CollisionFilter, substep: f64,
     ) -> Option<Landing> {
         use crate::collision_world::{Collider, ShapeKind};
-        let dy = rider.pos[1] - rider.step_start[1] - (deck.pos[1] - deck.step_start[1]);
-        if dy >= -TOUCH_MARGIN { return None; }
+        let walk = rider.walk.as_ref()?;
+        let shared_fall = walk.arc_bend < 0. && shared_fall(deck) && substep > 0.;
         let half = rider.collision_half();
         let mut end = rider.pos;
         end[1] -= half[1] + rider.foot_clearance;
         // Back up along the relative trajectory, not just vertically. A
         // vertical-only margin skews the ray when the deck moves sideways.
         let travel = sub3(sub3(rider.pos, rider.step_start), sub3(deck.pos, deck.step_start));
-        let delta = scale3(travel, 1. + TOUCH_MARGIN / -dy);
-        let start = sub3(end, delta);
+        // Rigid bodies advance using the end velocity, whereas a walker
+        // integrates the parabola. For shared gravity, cast from the real
+        // initial gap at constant relative velocity. Keep the actual final
+        // gap for penetration correction, not the extrapolated one.
+        let mut relative = travel;
+        if shared_fall { relative[1] = (rider.lin_vel[1] - deck.lin_vel[1]) * substep; }
+        let dy = relative[1];
+        if dy >= -TOUCH_MARGIN { return None; }
+        let margin = scale3(relative, TOUCH_MARGIN / -dy);
+        let delta = add3(relative, margin);
+        let start = sub3(sub3(end, travel), margin);
         let path = Aabb3::from_center_extents(start, [half[0], 0., half[2]]).swept(delta);
         if !path.overlaps(&self.bounds(index, deck), TOUCH_MARGIN) { return None; }
         let length = len3(delta);
         let dir = scale3(delta, 1. / length);
-        let slope = rider.walk.as_ref()?.params.max_slope_cos;
-        let bend = rider.walk.as_ref()?.arc_bend;
+        let slope = walk.params.max_slope_cos;
+        let bend = if shared_fall { 0. } else { walk.arc_bend };
         let mut linear = travel;
         linear[1] -= bend;
         let mut best = None;
@@ -543,14 +553,15 @@ impl Shapes {
                 if n[1] < slope { continue; }
                 // The contact must still be under the rider at the endpoint.
                 let origin = [end[0]+x, start[1], end[2]+z];
-                let Some((t, normal)) = c.raycast(origin, [0.,-1.,0.], -delta[1]) else { continue };
-                let depth = -delta[1] - t;
+                let probe = TOUCH_MARGIN - travel[1];
+                let Some((t, normal)) = c.raycast(origin, [0.,-1.,0.], probe) else { continue };
+                let depth = probe - t;
                 if normal[1] < slope || depth <= 0. { continue; }
                 if best.is_none_or(|old: Landing|
                     time < old.time || (time == old.time && depth > old.depth)) {
                     let mut bounds = p.bounds;
                     bounds.max[1] = end[1] + depth;
-                    best = Some(Landing { bounds, member: p.index, depth, time, point, normal: n });
+                    best = Some(Landing { bounds, member: p.index, depth, time, point, normal: n, shared_fall });
                 }
                 // A valid center support takes precedence on this piece.
                 // Otherwise the first corner in probe order may be downhill
