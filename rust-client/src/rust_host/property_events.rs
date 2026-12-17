@@ -137,8 +137,7 @@ fn stored(ctx: &WorldRef, id: &str, key: &str, created: Option<&Json>) -> Option
     }
 }
 struct Alias<'a> {
-    // Match public reads: a local public override wins, followed by an explicit
-    // stored public property, followed by the decoded received wire property.
+    // Keep the explicit public value for aliases that prefer it across receipts.
     base: Option<Cow<'a, Json>>,
     current: Option<Cow<'a, Json>>,
     brick: Option<Json>,
@@ -197,6 +196,10 @@ impl<'a> Alias<'a> {
         if received {
             if let Some(value) = explicit {
                 self.base = Some(Cow::Borrowed(value));
+            } else if incoming.is_some() && world::part_wire_alias(public, class) == Some(wire) {
+                // These part aliases prefer the latest receipt. An explicit
+                // public key only wins a tie within the same update.
+                self.base = None;
             }
         }
         let next = if received && incoming.is_some() {

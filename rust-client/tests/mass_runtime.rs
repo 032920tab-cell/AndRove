@@ -1055,6 +1055,33 @@ fn local_material_physics_follow_override_priority_and_catalog_edits() {
 }
 
 #[test]
+fn material_variant_switches_between_public_and_serialized_receipts() {
+    for shared in [false, true] {
+        let mut nodes = material_world_nodes(false);
+        let p = &mut nodes[0];
+        p["server_owned"] = json!(true);
+        p["properties"].as_object_mut().unwrap().remove("CurrentPhysicalProperties");
+        p["properties"]["MaterialVariant"] = json!("Dense");
+        nodes.push(json!({"id":"light","class_name":"MaterialVariant","name":"Light","parent":"materials","properties":{"BaseMaterial":{"$enum":{"type":"Material","value":512}},"CustomPhysicalProperties":{"$physical_properties":[1,0.5,0.2,1,1,0]}}}));
+        let mut h = Harness::new(shared, nodes);
+        h.run(r#"
+            p=workspace.p
+            count,variants=0,0
+            p:GetPropertyChangedSignal('Mass'):Connect(function() count+=1 end)
+            p:GetPropertyChangedSignal('MaterialVariant'):Connect(function() variants+=1 end)
+            assert(p.Mass==16)
+        "#);
+        let sample = "local c=p:Clone();return p.MaterialVariant,p.CurrentPhysicalProperties.Density,p.Mass,c.MaterialVariant,c.Mass,count,variants";
+        h.update("p", json!({"MaterialVariantSerialized":"Light"}));
+        assert_eq!(h.run(sample), json!(["Light",1.,8.,"Light",8.,1.,1.]));
+        h.update("p", json!({"MaterialVariant":"Dense"}));
+        assert_eq!(h.run(sample), json!(["Dense",2.,16.,"Dense",16.,2.,2.]));
+        h.update("p", json!({"MaterialVariantSerialized":"Dense"}));
+        assert_eq!(h.run(sample), json!(["Dense",2.,16.,"Dense",16.,2.,2.]));
+    }
+}
+
+#[test]
 fn authored_parts_observe_received_material_dependency_updates() {
     for shared in [false, true] {
         let mut h = Harness::new(

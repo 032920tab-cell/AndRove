@@ -6192,9 +6192,10 @@ pub(crate) fn revisions_to_json(revisions: &super::small_map::SmallMap<u64>) -> 
     )
 }
 
-fn part_wire_alias(key: &str, class: &str) -> Option<&'static str> {
+pub(super) fn part_wire_alias(key: &str, class: &str) -> Option<&'static str> {
     match key {
         "CollisionGroup" if class_is_a(class, "BasePart") => Some("CollisionGroupReplicate"),
+        "MaterialVariant" if class_is_a(class, "BasePart") => Some("MaterialVariantSerialized"),
         "Shape" if class_is_a(class, "Part") => Some("shape"),
         _ => None,
     }
@@ -8644,7 +8645,7 @@ pub fn clone_instance_tree(
             None => original.properties.shared().cloned(),
         };
         properties.extend(original.local_overrides.snapshots());
-        for key in ["CollisionGroup", "Shape"] {
+        for key in ["CollisionGroup", "Shape", "MaterialVariant"] {
             if part_wire_alias(key, &original.class_name)
                 .is_some_and(|wire| newer_wire(&original, key, wire))
             {
