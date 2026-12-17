@@ -987,6 +987,14 @@ impl Flight {
         }
         len3(self.angular) * (len3(offset) + len3(self.part.size) * 0.5)
     }
+    // Along a fixed separating axis n, a point's rotational velocity
+    // projects to (n x omega) dot r. Only use this tighter bound when
+    // the angular axis stays fixed for the entire flight.
+    fn projected_tip_bound(&self, axis: [f64;3]) -> f64 {
+        if self.tumble.is_some() { return self.speed_bound(); }
+        let radius = len3(sub3(self.part.position,self.center)) + 0.5*len3(self.part.size);
+        len3(cross3(axis,self.angular))*radius
+    }
     fn pivot(&self, time: f64) -> [f64; 3] {
         add3(self.center, scale3(self.linear, time + self.offset))
     }
@@ -1807,6 +1815,31 @@ pub(crate) fn owned_box_flight(
 }
 
 #[test]
+fn spinning_glancing_pairs_keep_axial_roll_and_closing_corners_distinct() {
+    let h = 1./240.;
+    let flight = |position,size,linear,angular| Flight {
+        part:Solid {position,size,shape:1,rotation:IDENTITY_ROT},
+        center:position,linear,angular,offset:0.,tumble:None,
+    };
+    let platform = flight([0.;3],[20.,1.,8.],[-500.,2.,0.],[0.;3]);
+    for (axis,vertical) in [([0.,150.,0.],-4.),([0.,150.,0.],4.),([0.,0.,10.],0.)] {
+        let slider = flight([-2.,1.01,0.],[1.;3],[700.,2.+vertical,0.],axis);
+        for (a,b,up) in [(slider,platform,1.),(platform,slider,-1.)] {
+            let hit = cast_contact(a,b,h,true,true)
+                .unwrap_or_else(|_| panic!("unresolved spin={axis:?} vertical={vertical} order={up}"));
+            if vertical>0. { assert!(hit.is_none()); continue; }
+            let (time,face) = hit.expect("expected contact");
+            // The lowest corner drops by (sin(theta)+cos(theta)-1)/2.
+            let expected = if vertical==0. {
+                (std::f64::consts::FRAC_PI_4 - (1.02_f64/std::f64::consts::SQRT_2).acos())/10.
+            } else { 0.0025 };
+            assert!((time-expected).abs()<1e-7,"{axis:?}: {time} vs {expected}");
+            assert!((face.normal[1]-up).abs()<1e-6);
+        }
+    }
+}
+
+#[test]
 fn glancing_pair_cast_uses_closing_speed_in_both_orders() {
     // At 1200 studs/s of relative lateral motion, advancing by gap / total
     // speed cannot reach the top face within the iteration budget.
@@ -1845,10 +1878,12 @@ fn cast_contact(a: Flight, b: Flight, limit: f64, check_edges: bool, resolve_edg
     let mut release = 1e-6 / bound;
     let mut ca = SpinCursor::default();
     let mut cb = SpinCursor::default();
+    let mut started_clear = false;
     for _ in 0..96 {
         let (p, wa) = a.sample(time, &mut ca);
         let (q, wb) = b.sample(time, &mut cb);
         let (gap,axis) = p.separating_plane(&q).ok_or(())?;
+        if time == 0. { started_clear = gap >= 1e-6; }
         if gap < 1e-6 {
             if let Some((face, _)) = round::member_contact(&p, &q, [0.; 3]) {
                 let relative = sub3(
@@ -1909,11 +1944,17 @@ fn cast_contact(a: Flight, b: Flight, limit: f64, check_edges: bool, resolve_edg
             }
         }
         // A glancing approach can exhaust the cast budget on lateral
-        // travel alone. For pure translation, the support points along
-        // this axis cannot change relative to their centers. Keep the
-        // full tip-speed bound for rotating bodies and post-impact spin.
+        // travel alone. Keep the original release path for rotating
+        // contacts that began inside tolerance after a rebound.
+        let glancing = started_clear && angular > 0. && dot3(translation,axis).abs() < 0.5*bound;
+        let (gap,axis) = if glancing { p.refine_box_gap(&q,(gap,axis)) } else { (gap,axis) };
         let closing = if gap > 1e-7 && angular == 0. {
             (-dot3(translation,axis)).max(0.)
+        } else if gap > 1e-8 && glancing {
+            // For head-on impacts keep the same approach on adjacent
+            // faces so rounding at the step boundary cannot split a seam.
+            (a.projected_tip_bound(axis) + b.projected_tip_bound(axis)
+                - dot3(translation,axis)).max(0.)
         } else { bound };
         if time >= limit || gap > closing * (limit - time) + 1e-7 || closing == 0. {
             return Ok(None);

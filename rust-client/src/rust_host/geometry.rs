@@ -4572,11 +4572,32 @@ impl PosedPrimitive {
             CastVertex { delta: sub3(self.world_support(a, axis), target), target }
         };
         let closest = cast_distance(support, &mut 0).ok()?;
-        if closest.distance <= 1e-8 {
-            return Some((0.,[0.;3]));
-        }
+        if closest.distance <= 1e-8 { return Some((0.,[0.;3])); }
         let n = scale3(closest.delta, 1. / closest.distance);
         Some((dot3(support(scale3(n, -1.)).delta, n).max(0.),n))
+    }
+
+    pub(super) fn refine_box_gap(&self, other:&Self, mut plane:(f64,[f64;3])) -> (f64,[f64;3]) {
+        // A near-zero witness can tilt enough to lose the entire gap on
+        // a wide face. Reproject onto the actual box axes, retaining only
+        // verified lower bounds (never the simplex's upper distance).
+        if plane.0 < 1e-6 && plane.1 != [0.;3] {
+            for part in [self,other] {
+                if part.shape != 1 { continue; }
+                let r = part.rotation;
+                for i in 0..3 {
+                    let axis = [r[i],r[i+3],r[i+6]];
+                    let alignment = dot3(axis,plane.1);
+                    if alignment.abs() < 0.999999 { continue; }
+                    let n = scale3(axis,alignment.signum()/length3(axis));
+                    let a = self.world_support(self.support_half(),scale3(n,-1.));
+                    let b = other.world_support(other.support_half(),n);
+                    let gap = dot3(sub3(a,b),n);
+                    if gap > plane.0 { plane = (gap,n); }
+                }
+            }
+        }
+        plane
     }
 
     /// Swept sensor tests use the complete relative translation, not the
