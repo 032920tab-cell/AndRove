@@ -615,6 +615,14 @@ fn separate(members:&mut [Member], pairs:&[(usize,usize,(f64,f64))], dt:f64) {
     }
 }
 
+fn apply_drive_load(frame:&mut PartFrame, h:f64, linear:[f64;3], thrust:[f64;3], angular:[f64;3]) {
+    for i in 0..3 {
+        let axis = &frame.rotation[3*i..3*i+3];
+        frame.linear[i] += h*(linear[i]+(0..3).map(|j|axis[j]*thrust[j]).sum::<f64>());
+        frame.angular[i] += h*(0..3).map(|j|axis[j]*angular[j]).sum::<f64>();
+    }
+}
+
 fn solve(
     scene: &Scene,
     view: &WorldView,
@@ -685,14 +693,28 @@ fn solve(
     // enforcing relative velocities. Remove them from per-body flights
     // so collision prediction and partial replays cannot spend them again.
     // Leave contact-only bodies on the continuous acceleration sweep.
-    let coupled = |index:usize| degree[index][0]!=0 || degree[index][1]!=0 ||
-        drives.iter().any(|&(_,_,j,reacts)| !reacts && j==index);
+    let coupled = |index:usize| degree[index][0]!=0 || degree[index][1]!=0;
     let mut scripted = Vec::new();
+    let mut previews = Vec::new();
     for (index,m) in members.iter_mut().enumerate() {
         let loads = &mut m.solved.loads;
-        if loads.acceleration==[0.;3] && loads.local_linear==[0.;3] &&
-            loads.local_angular==[0.;3] && loads.world_moments.is_empty() { continue; }
-        if !coupled(index) { continue; }
+        let scripted_load = loads.acceleration!=[0.;3] || loads.local_linear!=[0.;3] ||
+            loads.local_angular!=[0.;3] || !loads.world_moments.is_empty();
+        if !coupled(index) {
+            // Read-only followers need the upcoming velocity, but the
+            // reference still integrates its own forces continuously.
+            if !scripted_load && loads.water.is_none() && loads.air.is_none() { continue; }
+            if drives.iter().any(|&(row,_,j,reacts)| {
+                use crate::rust_host::frame_phases::local_physics::DistanceDrive;
+                // LineForce samples separation only, never relative velocity.
+                !reacts && j==index && !matches!(&row.alignment,Some(scene::Alignment::Position(d))
+                    if matches!(d.distance,Some(DistanceDrive::Line {..})))
+            }) {
+                previews.push((index,[0.;3],[0.;3]));
+            }
+            continue;
+        }
+        if !scripted_load { continue; }
         scripted.push((index,std::mem::take(&mut loads.acceleration),
             std::mem::take(&mut loads.local_linear),std::mem::take(&mut loads.local_angular),
             std::mem::take(&mut loads.world_moments)));
@@ -745,10 +767,7 @@ fn solve(
             let Solved { frame,loads,.. } = &mut members[*index].solved;
             let mut linear = *world;
             let angular = loads.resolve_moments(moments,*torque,&frame.rotation,duration-dt,h,&mut linear);
-            for i in 0..3 {
-                frame.linear[i] += h * (linear[i]+(0..3).map(|j|frame.rotation[3*i+j]*thrust[j]).sum::<f64>());
-                frame.angular[i] += h * (0..3).map(|j|frame.rotation[3*i+j]*angular[j]).sum::<f64>();
-            }
+            apply_drive_load(frame,h,linear,*thrust,angular);
         }
         for &(index,field,start,_,coupled) in &air {
             let m = &mut members[index];
@@ -767,6 +786,14 @@ fn solve(
         // change that lets joints react to differential buoyancy.
         for &(index,_,_,jointed,lift) in &water {
             if jointed { members[index].solved.frame.linear[1]+=lift; }
+        }
+        for (index,linear,angular) in &mut previews {
+            let Solved {frame,loads,..} = &mut members[*index].solved;
+            *linear = frame.linear;
+            *angular = frame.angular;
+            let mut a = loads.acceleration;
+            let spin = loads.moments_at(&frame.rotation,duration-dt,h,&mut a);
+            apply_drive_load(frame,h,a,loads.local_linear,spin);
         }
         old.fill([0.; 3]);
         for _ in 0..96 {
@@ -867,6 +894,11 @@ fn solve(
                 d.drive_joint(&mut a.solved.frame,a.mass,a.solved.loads.joint_inertia(a.inverse),
                     Some((&mut b.solved.frame,b.mass,b.solved.loads.joint_inertia(b.inverse))),duration-dt,h);
             }
+        }
+        for &(index,linear,angular) in &previews {
+            let frame = &mut members[index].solved.frame;
+            frame.linear = linear;
+            frame.angular = angular;
         }
         // Joints saw the full water impulse. Trade that impulse for the
         // equivalent acceleration during flight, preserving their reactions.

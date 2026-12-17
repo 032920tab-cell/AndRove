@@ -2506,6 +2506,55 @@ mod scene_cache_tests {
     }
 
     #[test]
+    fn one_way_followers_sample_thrust_without_changing_reference_flight() {
+        for class in ["LineForce","LinearVelocity","AngularVelocity"] {
+            let parents = HashMap::from([("Part".into(),"BasePart".into()),
+                ("BodyThrust".into(),"BodyMover".into()),(class.into(),"Constraint".into())]);
+            let run = |enabled| {
+                let store = created(json!([
+                    {"id":"ws","class_name":"Workspace","properties":{"Gravity":0.}},
+                    {"id":"1:1","class_name":"Part","parent":"ws","received_creation_complete":true,
+                        "properties":{"Mass":2.,"Size":{"$vector3":[2,2,2]},"NetworkOwnerV3":9,"CanCollide":false}},
+                    {"id":"1:2","class_name":"Part","parent":"ws","received_creation_complete":true,
+                        "properties":{"Mass":4.,"Size":{"$vector3":[2,2,2]},"NetworkOwnerV3":9,"CanCollide":false}},
+                    {"id":"a","class_name":"Attachment","parent":"1:1","received_creation_complete":true,"properties":{}},
+                    {"id":"b","class_name":"Attachment","parent":"1:2","received_creation_complete":true,"properties":{}},
+                    {"id":"push","class_name":"BodyThrust","parent":"1:2",
+                        "properties":{"Force":{"$vector3":[960,0,0]},"Location":{"$vector3":[0,1,0]}}},
+                    {"id":"follow","class_name":class,"parent":"ws","received_creation_complete":true,
+                        "properties":{"Attachment0":{"$ref":"a"},"Attachment1":{"$ref":"b"},"Enabled":enabled,
+                            "RelativeTo":1,"ReactionForceEnabled":false,"ReactionTorqueEnabled":false,
+                            "ForceLimitsEnabled":false,"VectorVelocity":{"$vector3":[0,0,0]},"Magnitude":480.,
+                            "AngularVelocity":{"$vector3":[0,0,0]},"MaxTorque":10000.}}
+                ]));
+                let view = store.view();
+                let mut owner = OwnedPartPoses::default();
+                for (id,x) in [("1:1",0.),("1:2",10.)] {
+                    owner.observe(&[json!({"kind":"OwnedPartCFrame","instance_id":id,"received_sequence":7,
+                        "created_sequence":view.read_only_node(id).unwrap().created_sequence(),"received_owner":9,
+                        "cframe":{"$cframe":{"position":[x,0,0],"rotation":[1,0,0,0,1,0,0,0,1]}}})]);
+                }
+                owner.advance(&view,&parents,9,true,0.);
+                let step = owner.advance(&view,&parents,9,true,1./240.);
+                assert_eq!(step.parts.len(),2,"{:?}",owner.simulation.skipped);
+                step.parts
+            };
+            let free = run(false);
+            let followed = run(true);
+            let (a,b) = (&followed[0],&followed[1]);
+            assert_eq!(b.position,free[1].position,"{class}");
+            assert_eq!(b.rotation,free[1].rotation,"{class}");
+            assert_eq!(b.linear,free[1].linear,"{class}");
+            assert_eq!(b.angular,free[1].angular,"{class}");
+            if class=="AngularVelocity" {
+                assert!((a.angular[2]+1.5).abs()<1e-8,"{a:?}");
+            } else {
+                assert!((a.linear[0]-1.).abs()<1e-8,"{class} {a:?}");
+            }
+        }
+    }
+
+    #[test]
     fn owned_pair_substeps_keep_moving_reference_time() {
         let parents = HashMap::from([("Part".into(),"BasePart".into()),
             ("LineForce".into(),"Constraint".into()),("AlignPosition".into(),"Constraint".into()),
