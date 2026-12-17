@@ -1711,6 +1711,7 @@ mod scene_cache_tests {
         for (class,props,spin,expected) in [
             ("BallSocketConstraint",json!({}),[3.,0.,0.],[3.,0.,0.]),
             ("BallSocketConstraint",json!({"MaxFrictionTorque":160.}),[3.,0.,0.],[2.5,0.,0.]),
+            ("BallSocketConstraint",json!({"MaxFrictionTorqueXml":160.}),[3.,0.,0.],[2.5,0.,0.]),
             ("BallSocketConstraint",json!({"LimitsEnabled":true,"UpperAngle":0.}),[0.,3.,0.],[0.;3]),
             ("BallSocketConstraint",json!({"LimitsEnabled":true,"UpperAngle":1.,"Restitution":0.5}),[0.,0.,6.],[0.,0.,-3.]),
             ("BallSocketConstraint",json!({"TwistLimitsEnabled":true,"TwistLowerAngle":-1.,"TwistUpperAngle":1.}),[6.,0.,0.],[0.;3]),
@@ -1733,7 +1734,7 @@ mod scene_cache_tests {
                 settings["Enabled"] = json!(true);
                 settings["Attachment0"] = json!({"$ref":a});
                 settings["Attachment1"] = json!({"$ref":b});
-                let store = created(json!([
+                let mut store = created(json!([
                     {"id":"ws","class_name":"Workspace","properties":{}},
                     {"id":"bob","class_name":"Part","parent":"ws","properties":{"Mass":2.}},
                     {"id":"base","class_name":"Part","parent":"ws","properties":{"Anchored":true,
@@ -1758,6 +1759,17 @@ mod scene_cache_tests {
                     assert!((out.angular[i]-expected[i]).abs()<1e-6,"{settings} {out:?}");
                 }
                 if class=="UniversalConstraint" { assert!(out.rotation[4].abs()<1e-7); }
+                if settings.get("MaxFrictionTorqueXml").is_some() {
+                    for (seq,fields,speed) in [(10,json!({"MaxFrictionTorque":0.}),3.),
+                                               (11,json!({"MaxFrictionTorqueXml":320.}),2.)] {
+                        store.apply_delta(&json!({"version":1,"delta":true,"sequence":seq,"actions":[
+                            {"kind":"set","sequence":seq,"id":"joint","fields":fields}
+                        ]})).unwrap();
+                        let loads = scene.loads(&store.view(),"bob",[2.;3]).unwrap();
+                        let out = dynamics::step_traced(&start,[2.;3],1./240.,0.,&loads,&[],&mut |_,_,_| {}).unwrap();
+                        assert!((out.angular[0]-speed).abs()<1e-6,"{fields} {out:?}");
+                    }
+                }
             }
         }
     }

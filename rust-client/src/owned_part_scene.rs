@@ -43,6 +43,20 @@ pub(crate) fn gravity(view:&WorldView, root:&str) -> Option<f64> {
 }
 
 pub(crate) fn field(view: &WorldView, id: &str, name: &str) -> Option<Value> {
+    // Both spellings can survive in a snapshot after a delta. Resolve
+    // friction before falling back to a complete creation's zero default.
+    if name == "MaxFrictionTorque" {
+        let node = view.read_only_node(id)?;
+        if let Some(wire) = crate::rust_host::world_aliases::wire_key(node.class_name(), name) {
+            if node.has_property(wire) {
+                let revision = |key| node.metadata_field("property_revisions",key)
+                    .and_then(|v| v.as_u64()).unwrap_or_else(|| node.created_sequence().unwrap_or(0));
+                if !node.has_property(name) || revision(wire) > revision(name) {
+                    return view.get_property(id,wire);
+                }
+            }
+        }
+    }
     if let Some(v) = view.get_property(id, name).or_else(|| match name {
         "Size" => view.get_property(id, "size"),
         "Shape" => view.get_property(id, "shape"),

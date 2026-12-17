@@ -2192,6 +2192,8 @@ fn is_revision_tracked_property(key: &str) -> bool {
             | "Material"
             | "MaterialVariant"
             | "MaterialVariantSerialized"
+            | "MaxFrictionTorque"
+            | "MaxFrictionTorqueXml"
             | "BaseMaterial"
             | "CustomPhysicalProperties"
             | "CurrentPhysicalProperties"
