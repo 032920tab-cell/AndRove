@@ -217,6 +217,7 @@ struct Store {
     animation_errors: HashMap<String, String>,
     animation_clips: HashMap<String, Rc<animation_clip::Clip>>,
     local_graphs: HashMap<String, Rc<animation_parameters::LocalGraph>>,
+    player_parameters: HashMap<String, mlua::Table>,
     animation_poses: animation_poses::State,
     evaluation_callbacks: Vec<String>,
     animation_clip_bytes: usize,
@@ -3345,6 +3346,12 @@ fn complete_animation_entries(lua: &Lua, entries: &[Json], loaded: bool) -> mlua
     Ok(())
 }
 
+pub(super) fn forget_player(lua: &Lua, id: &str) {
+    if let Some(mut store) = lua.app_data_mut::<Store>() {
+        store.player_parameters.remove(id);
+    }
+}
+
 fn ensure_store(lua: &Lua) -> mlua::AppDataRefMut<'_, Store> {
     if lua.app_data_ref::<Store>().is_none() {
         lua.set_app_data(Store::default());
@@ -3448,6 +3455,7 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
     }
     world::register_getter(ctx, "AnimationPlayed", animation_played_getter);
     animation_registration::install(ctx);
+    animation_parameters::install(ctx);
     animation_fetch::install(ctx);
     animation_evaluation::install(ctx);
     ensure_store(lua);

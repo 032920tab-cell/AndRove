@@ -415,6 +415,30 @@ fn animation_load_accepts_an_empty_reference_as_an_empty_track() {
 }
 
 #[test]
+fn animation_player_parameters_are_typed_isolated_and_released() -> mlua::Result<()> {
+    let (lua, _) = animation_content_test_world("", "");
+    lua.load(r#"
+        local p = Instance.new("AnimationPlayer", workspace)
+        local q = Instance.new("AnimationPlayer", workspace)
+        p:SetAttribute("Speed", 4)
+        for _, v in {false, 0, "Run", Vector3.new(1,2,3), CFrame.new(4,5,6), Enum.Material.Wood} do
+            p:SetParameter("Speed", v)
+            assert(p:GetParameter("Speed") == v and q:GetParameter("Speed") == nil)
+        end
+        assert(p:GetAttribute("Speed") == 4)
+        assert(not pcall(function() p:SetParameter("Speed", workspace) end))
+        assert(p:GetParameter("Speed") == Enum.Material.Wood)
+        p:SetParameter("Speed", nil)
+        assert(p:GetParameter("Speed") == nil)
+        q:SetParameter("Weight", 0/0)
+        assert(q:GetParameter("Weight") == 0)
+        q:Destroy()
+    "#).exec()?;
+    assert!(ensure_store(&lua).player_parameters.is_empty());
+    Ok(())
+}
+
+#[test]
 fn animation_track_parameters_are_per_track_and_independent_from_attributes() -> mlua::Result<()> {
     let (lua, ctx) = animation_content_test_world("", "");
     lua.load(

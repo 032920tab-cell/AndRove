@@ -153,6 +153,70 @@ pub(super) struct GraphNode {
     pub pins: Option<Vec<String>>,
 }
 
+fn checked_value(lua: &Lua, world: &WorldRef, key: &mlua::LuaString, mut value: Value) -> mlua::Result<Value> {
+    if matches!(value, Value::Number(n) if !n.is_finite()) {
+        super::super::source_helpers::engine_warning(
+            lua,
+            world,
+            &format!(
+                "Non-finite animation parameter '{}' was set to 0",
+                key.to_string_lossy()
+            ),
+        )?;
+        value = Value::Number(0.);
+    }
+    // Attribute-like values only. Never keep closures, threads or track
+    // handles in a table owned by the playback store.
+    match &value {
+        Value::Nil
+        | Value::Boolean(_)
+        | Value::Number(_)
+        | Value::Integer(_)
+        | Value::String(_)
+        | Value::Vector(_) => {}
+        Value::UserData(_)
+            if matches!(
+                world::luau_typeof(lua, &value).as_str(),
+                "Vector2" | "Color3" | "CFrame" | "EnumItem"
+            ) => {}
+        _ => return Err(err("Unsupported animation parameter type")),
+    }
+    Ok(value)
+}
+
+pub(super) fn install(ctx: &WorldRef) {
+    use crate::rust_host::arg_cast::check_string;
+    world::register_method(ctx, "AnimationPlayer", "GetParameter", |lua, _, id, args| {
+        let name = check_string(lua, &args, 0, "GetParameter")?;
+        let params = lua.app_data_ref::<Store>().and_then(|s| s.player_parameters.get(id).cloned());
+        let value = match params {
+            Some(table) => table.raw_get(name)?,
+            None => Value::Nil,
+        };
+        Ok(MultiValue::from_vec(vec![value]))
+    });
+    world::register_method(ctx, "AnimationPlayer", "SetParameter", |lua, ctx, id, args| {
+        let name = check_string(lua, &args, 0, "SetParameter")?;
+        let value = checked_value(lua, ctx, &name, args.get(1).cloned().unwrap_or(Value::Nil))?;
+        if !ctx.borrow().nodes.is_live(id) { return Ok(MultiValue::new()); }
+        let params = ensure_store(lua).player_parameters.get(id).cloned();
+        match params {
+            Some(table) => {
+                let clear = value.is_nil();
+                table.raw_set(name, value)?;
+                if clear && table.is_empty() { forget_player(lua, id); }
+            }
+            None if !value.is_nil() => {
+                let table = lua.create_table()?;
+                table.raw_set(name, value)?;
+                ensure_store(lua).player_parameters.insert(id.to_owned(), table);
+            }
+            None => {}
+        }
+        Ok(MultiValue::new())
+    });
+}
+
 pub(super) fn add_methods<M: UserDataMethods<TrackHandle>>(m: &mut M) {
     m.add_method("GetParameter", |_, track, key: mlua::LuaString| {
         let parameters = track.state.borrow().parameters.clone();
@@ -163,35 +227,9 @@ pub(super) fn add_methods<M: UserDataMethods<TrackHandle>>(m: &mut M) {
     });
     m.add_method(
         "SetParameter",
-        |lua, track, (key, mut value): (mlua::LuaString, Value)| {
-            if matches!(value, Value::Number(n) if !n.is_finite()) {
-                let world = track.state.borrow().world.clone();
-                super::super::source_helpers::engine_warning(
-                    lua,
-                    &world,
-                    &format!(
-                        "Non-finite animation parameter '{}' was set to 0",
-                        key.to_string_lossy()
-                    ),
-                )?;
-                value = Value::Number(0.);
-            }
-            // Attribute-like values only. Never keep closures, threads or track
-            // handles in a table owned by the playback store.
-            match &value {
-                Value::Nil
-                | Value::Boolean(_)
-                | Value::Number(_)
-                | Value::Integer(_)
-                | Value::String(_)
-                | Value::Vector(_) => {}
-                Value::UserData(_)
-                    if matches!(
-                        world::luau_typeof(lua, &value).as_str(),
-                        "Vector2" | "Color3" | "CFrame" | "EnumItem"
-                    ) => {}
-                _ => return Err(err("Unsupported animation parameter type")),
-            }
+        |lua, track, (key, value): (mlua::LuaString, Value)| {
+            let world = track.state.borrow().world.clone();
+            let value = checked_value(lua, &world, &key, value)?;
             let existing = track.state.borrow().parameters.clone();
             let params = match existing {
                 Some(t) => t,
