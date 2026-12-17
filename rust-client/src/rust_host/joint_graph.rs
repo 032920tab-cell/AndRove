@@ -428,6 +428,9 @@ pub(crate) struct Graph {
     pub edges: Vec<Edge>,
     pub incident: FastMap<String, Vec<usize>>,
     by_id: FastMap<String, usize>,
+    // Only queried components need labels. An active rigid edge belongs
+    // to exactly one component; use its slot instead of retaining part IDs.
+    rigid_labels: RefCell<FastMap<usize, usize>>,
 }
 
 struct CachedGraph {
@@ -858,6 +861,7 @@ impl Incremental {
             edges: Vec::new(),
             incident: FastMap::default(),
             by_id: FastMap::default(),
+            rigid_labels: RefCell::default(),
         };
         let mut slots = Vec::new();
         state.scan(ctx, scope, &mut graph, &mut slots, &mut Vec::new());
@@ -917,6 +921,9 @@ impl Incremental {
         }
         slots.sort_unstable();
         slots.dedup();
+        if !slots.is_empty() {
+            *graph.rigid_labels.get_mut() = FastMap::default();
+        }
         let mut containers = Containers::default();
         let mut touched = Vec::new();
         for &slot in &slots {
@@ -1191,6 +1198,7 @@ impl Graph {
             edges: Vec::with_capacity(ids.len()),
             incident: FastMap::default(),
             by_id: FastMap::default(),
+            rigid_labels: RefCell::default(),
         };
         let mut dsu = Dsu::default();
         let mut containers = Containers::default();
@@ -1325,6 +1333,36 @@ impl Graph {
         }
         Ok(graph)
     }
+    fn rigid_slot(&self, id: &str) -> Option<usize> {
+        self.incident.get(id)?.iter().copied().find(|&slot| {
+            let edge = &self.edges[slot];
+            edge.rigid && edge.active && edge.error.is_none()
+        })
+    }
+
+    pub(crate) fn same_body(&self, a: &str, b: &str) -> bool {
+        if a == b { return true; }
+        let (Some(left), Some(right)) = (self.rigid_slot(a), self.rigid_slot(b)) else {
+            return false;
+        };
+        let mut labels = self.rigid_labels.borrow_mut();
+        if let Some(&label) = labels.get(&left) {
+            return labels.get(&right) == Some(&label);
+        }
+        if labels.contains_key(&right) { return false; }
+        // Publish only after a successful traversal. A partially received
+        // joint can make connectivity unknown anywhere along the chain.
+        let Ok(parts) = self.connected_ids(a, &mut HashSet::default()) else { return false };
+        labels.reserve(parts.len() + 1);
+        labels.insert(left, left);
+        for part in parts {
+            if let Some(slot) = self.rigid_slot(part) {
+                labels.insert(slot, left);
+            }
+        }
+        labels.get(&right) == Some(&left)
+    }
+
     pub fn connected(&self, id: &str, recursive: bool) -> mlua::Result<Vec<String>> {
         self.collect_connected(id, recursive, &mut HashSet::default(), str::to_owned, None)
     }
@@ -2943,6 +2981,13 @@ mod incremental_tests {
             let mut covered = HashSet::default();
             for part in full.incident.keys() {
                 let expected = full.connected(part, true).ok();
+                for other in full.incident.keys().take(12) {
+                    assert_eq!(
+                        incremental.same_body(part, other),
+                        part == other || expected.as_ref().is_some_and(|ids| ids.contains(other)),
+                        "{context}: rigid membership {part} vs {other}"
+                    );
+                }
                 assert_eq!(
                     incremental.connected(part, true).ok(),
                     expected,

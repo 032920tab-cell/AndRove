@@ -2421,7 +2421,7 @@ struct WakePins {
     vehicles: std::cell::OnceCell<vehicle::Vehicles>,
     cached: Option<(Rc<WorkspaceScan>, Rc<Scene>)>,
     graph: std::cell::OnceCell<Option<Rc<joint_graph::Graph>>>,
-    components: HashMap<String, (bool,usize), foldhash::fast::RandomState>,
+    components: HashMap<Arc<str>, bool, foldhash::fast::RandomState>,
 }
 
 impl WakePins {
@@ -2466,30 +2466,28 @@ impl WakePins {
                 return scene.pinned.binary_search(index).is_err();
             }
         }
-        self.component(ctx,id).is_none_or(|(free,_)|free)
+        self.component_free(ctx, id).unwrap_or(true)
     }
 
     fn same_body(&mut self,ctx:&world::WorldRef,a:&str,b:&str) -> bool {
         if a==b { return true; }
         let graph = self.graph.get_or_init(||joint_graph::Graph::build(ctx,joint_graph::Scope::Rigid).ok());
-        if !graph.as_ref().is_some_and(|g|g.incident.contains_key(b)) { return false; }
-        self.component(ctx,a).is_some_and(|(_,label)|
-            self.components.get(b).is_some_and(|&(_,other)|other==label))
+        graph.as_ref().is_some_and(|g| g.same_body(a, b))
     }
 
-    fn component(&mut self,ctx:&world::WorldRef,id:&str) -> Option<(bool,usize)> {
+    fn component_free(&mut self, ctx: &world::WorldRef, id: &str) -> Option<bool> {
         if let Some(&entry) = self.components.get(id) { return Some(entry); }
         let graph = self.graph.get_or_init(|| {
             joint_graph::Graph::build(ctx, joint_graph::Scope::Rigid).ok()
         }).as_ref()?;
         if !graph.incident.contains_key(id) { return None; }
-        let members = graph.connected(id, true).ok()?;
-        let fixed = read_bool(ctx,id,"Anchored")==Some(true) ||
-            members.iter().any(|part| read_bool(ctx, part, "Anchored") == Some(true));
-        let entry = (!fixed,self.components.len());
-        self.components.insert(id.to_owned(),entry);
-        self.components.extend(members.into_iter().map(|part| (part,entry)));
-        Some(entry)
+        // free() already checked the starting part's anchor.
+        let members = graph.connected_ids(id, &mut HashSet::default()).ok()?;
+        let free = !members.iter().any(|part| read_bool(ctx, part, "Anchored") == Some(true));
+        let w = ctx.borrow();
+        self.components.extend(std::iter::once(id).chain(members)
+            .filter_map(|part| w.nodes.shared_id(part).map(|part| (part, free))));
+        Some(free)
     }
 }
 
