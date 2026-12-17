@@ -9,11 +9,7 @@ use std::sync::OnceLock;
 // Deltas can switch spellings without deleting the previous entry.
 // Only decode revision metadata when both spellings are present.
 pub(crate) fn latest_key<'a>(node: &ReadOnlyNode, public: &'a str, wire: &'a str) -> &'a str {
-    if !node.has_property(wire) { return public; }
-    if !node.has_property(public) { return wire; }
-    let revision = |key| node.metadata_field("property_revisions", key)
-        .and_then(|v| v.as_u64()).unwrap_or_else(|| node.created_sequence().unwrap_or(0));
-    if revision(wire) > revision(public) { wire } else { public }
+    node.latest_key(public, wire)
 }
 
 // Preserve internal endpoint precedence on ties. Select the key before

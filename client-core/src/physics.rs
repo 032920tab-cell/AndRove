@@ -628,16 +628,6 @@ fn received_vec3(value: Option<serde_json::Value>) -> Option<Vec3> {
     Some(result)
 }
 
-fn identity_frame(frame: &serde_json::Value) -> bool {
-    if let Some(rotation) = frame.get("rotation").and_then(serde_json::Value::as_array) {
-        return rotation.len() == 9
-            && rotation.iter().enumerate().all(|(index, value)| {
-                value.as_f64() == Some(if index % 4 == 0 { 1.0 } else { 0.0 })
-            });
-    }
-    frame.get("rotation_id").and_then(serde_json::Value::as_u64) == Some(2)
-}
-
 fn class_is_a(
     class: &str,
     target: &str,
@@ -788,48 +778,54 @@ fn oriented_surface_records(
     anchored: Option<bool>,
     required_property: &str,
 ) -> Result<Vec<OrientedSurface>, PhysicsError> {
+    collect_surfaces(view, included, anchored, required_property, |id, position, half, rotation| {
+        let bounds = OrientedBox::new(position, half, rotation)?;
+        Ok(Some(OrientedSurface { node_id: id.to_owned(), bounds }))
+    })
+}
+
+fn collect_surfaces<T>(
+    view: &WorldView,
+    included: impl Fn(&crate::world::ReadOnlyNode) -> bool,
+    anchored: Option<bool>,
+    required_property: &str,
+    build: impl Fn(&str, Vec3, Vec3, [f64; 9]) -> Result<Option<T>, PhysicsError>,
+) -> Result<Vec<T>, PhysicsError> {
     let mut surfaces = Vec::new();
     let mut failure = None;
     view.for_each_node(|node| {
         if failure.is_some()
             || !included(&node)
-            || anchored.is_some_and(|required| {
-                node.property("Anchored").and_then(|value| value.as_bool()) != Some(required)
-            })
-            || node
-                .property(required_property)
-                .and_then(|value| value.as_bool())
-                != Some(true)
+            || anchored.is_some_and(|required| node.property_bool("Anchored") != Some(required))
+            || node.property_bool(required_property) != Some(true)
         {
             return;
         }
-        let geometry = (|| {
-            let frame = node.property("CFrame")?;
-            let frame = frame.get("$cframe").unwrap_or(&frame);
-            let position = received_vec3(frame.get("position").cloned())?;
-            let rotation = received_rotation(frame)?;
-            let size = received_vec3(node.property("Size").or_else(|| node.property("size")))?;
-            Some(OrientedBox::new(
-                position,
-                size.map(|value| value / 2.0),
-                rotation,
-            ))
-        })();
-        match geometry {
-            Some(Ok(bounds)) if surfaces.len() < 65_536 => surfaces.push(OrientedSurface {
-                node_id: node.id().to_owned(),
-                bounds,
-            }),
-            Some(Ok(_)) => failure = Some(PhysicsError::InvalidBounds),
-            Some(Err(error)) => failure = Some(error),
-            None => {}
+        let mut frame_key = node.latest_key("CFrame", "ReplicationPV");
+        let frame = node.property_cframe_with_axes(frame_key).or_else(|| {
+            // A cleared movement record has no position. Match the snapshot
+            // projection's fallback to the other frame, not a stale rotation.
+            let winner = crate::runtime_snapshot::projected_frame_winner(&node).ok()??;
+            if winner == frame_key { return None; }
+            frame_key = winner;
+            node.property_cframe_with_axes(winner)
+        });
+        let Some((position, rotation)) = frame else { return };
+        let Some(rotation) = rotation.or_else(|| {
+            let frame = node.property(frame_key)?;
+            received_rotation(frame.get("$cframe").unwrap_or(&frame))
+        }) else { return };
+        let size_key = node.latest_key("Size", "size");
+        let Some(size) = node.property_vec3(size_key)
+            .or_else(|| received_vec3(node.property(size_key))) else { return };
+        match build(node.id(), position, size.map(|v| v / 2.), rotation) {
+            Ok(Some(surface)) if surfaces.len() < 65_536 => surfaces.push(surface),
+            Ok(Some(_)) => failure = Some(PhysicsError::InvalidBounds),
+            Ok(None) => {}
+            Err(error) => failure = Some(error),
         }
     });
-    if let Some(error) = failure {
-        Err(error)
-    } else {
-        Ok(surfaces)
-    }
+    failure.map_or(Ok(surfaces), Err)
 }
 
 pub fn received_rotation(frame: &serde_json::Value) -> Option<[f64; 9]> {
@@ -858,54 +854,16 @@ fn surface_records(
     anchored: Option<bool>,
     required_property: &str,
 ) -> Result<Vec<StaticSurface>, PhysicsError> {
-    let mut surfaces = Vec::new();
-    let mut failure = None;
-    view.for_each_node(|node| {
-        if failure.is_some()
-            || !included(&node)
-            || anchored.is_some_and(|required| {
-                node.property("Anchored").and_then(|value| value.as_bool()) != Some(required)
-            })
-            || node
-                .property(required_property)
-                .and_then(|value| value.as_bool())
-                != Some(true)
-        {
-            return;
+    collect_surfaces(view, included, anchored, required_property, |id, position, half, rotation| {
+        if rotation != IDENTITY_ROTATION {
+            return Ok(None);
         }
-        let geometry = (|| {
-            let frame = node.property("CFrame")?;
-            let frame = frame.get("$cframe").unwrap_or(&frame);
-            if !identity_frame(frame) {
-                return None;
-            }
-            let position = received_vec3(frame.get("position").cloned())?;
-            let size = received_vec3(node.property("Size").or_else(|| node.property("size")))?;
-            Some((position, size.map(|value| value / 2.0)))
-        })();
-        let result = match geometry {
-            Some((position, half)) => Aabb::new(
-                std::array::from_fn(|axis| position[axis] - half[axis]),
-                std::array::from_fn(|axis| position[axis] + half[axis]),
-            )
-            .map(Some),
-            None => Ok(None),
-        };
-        match result {
-            Ok(Some(bounds)) if surfaces.len() < 65_536 => surfaces.push(StaticSurface {
-                node_id: node.id().to_owned(),
-                bounds,
-            }),
-            Ok(Some(_)) => failure = Some(PhysicsError::InvalidBounds),
-            Ok(None) => {}
-            Err(error) => failure = Some(error),
-        }
-    });
-    if let Some(error) = failure {
-        Err(error)
-    } else {
-        Ok(surfaces)
-    }
+        let bounds = Aabb::new(
+            std::array::from_fn(|axis| position[axis] - half[axis]),
+            std::array::from_fn(|axis| position[axis] + half[axis]),
+        )?;
+        Ok(Some(StaticSurface { node_id: id.to_owned(), bounds }))
+    })
 }
 
 /// Point ray against one AABB, returning world distance and the outward face normal.
@@ -2136,6 +2094,49 @@ mod tests {
         assert_eq!(report.remaining, [1., 0., 0.]);
         assert_eq!(report.contacts[0].hit.normal, [0.; 3]);
         assert!(move_aabb_oriented_records([0.; 3], [0.; 3], [0.; 3], &[], "character").is_err());
+    }
+
+    #[test]
+    fn surface_readers_track_movement_resize_and_rotation_updates() {
+        use serde_json::json;
+        let mut world = crate::world::WorldStore::from_snapshot(&json!({
+            "version":1,"sequence":0,"nodes":[
+                {"id":"p","class_name":"Part","properties":{
+                    "Anchored":true,"CanQuery":true,"CanCollide":true,"CanTouch":true,
+                    "Size":{"$vector3":[2,2,2]},"CFrame":{"position":[0,0,0],"rotation_id":2}
+                }},
+                {"id":"t","class_name":"TouchTransmitter","parent":"p","properties":{}}
+            ]
+        })).unwrap();
+        let parents = std::collections::HashMap::from([("Part".into(),"BasePart".into())]);
+        for (seq, fields, x, width, rotated) in [
+            (1, json!({"ReplicationPV":{"position":[10,0,0],"rotation":1},"size":[8,2,4]}), 10., 8., false),
+            (2, json!({"ReplicationPV":{"position":[20,0,0],"rotation":2}}), 20., 8., true),
+            (3, json!({"CFrame":{"position":[30,0,0],"rotation_id":2},"Size":{"$vector3":[6,2,4]}}), 30., 6., false),
+            (4, json!({"CFrame":{"position":[40,0,0],"rotation_id":2},"ReplicationPV":{"position":[60,0,0],"rotation":2},
+                "Size":[4,2,4],"size":[12,2,4]}), 40., 4., false),
+            (5, json!({"ReplicationPV":null}), 40., 4., false),
+            (6, json!({"ReplicationPV":{"position":[50,0,0],"rotation":"0000000000c0"}}), 50., 4., false),
+        ] {
+            world.apply_delta(&json!({"version":1,"delta":true,"sequence":seq,"actions":[
+                {"kind":"set","id":"p","sequence":seq,"fields":fields}
+            ]})).unwrap();
+            let view = world.view();
+            let flat = base_part_query_surface_records(&view, &parents).unwrap();
+            assert_eq!(flat, static_base_part_surface_records(&view, &parents).unwrap());
+            assert_eq!(flat, touch_listener_surface_records(&view).unwrap());
+            if rotated {
+                assert!(flat.is_empty());
+            } else {
+                assert_eq!(flat[0].bounds, bounds([x-width/2.,-1.,-2.], [x+width/2.,1.,2.]));
+            }
+            let oriented = base_part_query_oriented_records(&view, &parents).unwrap();
+            assert_eq!(oriented, static_base_part_oriented_records(&view, &parents).unwrap());
+            assert_eq!(oriented, touch_listener_oriented_records(&view).unwrap());
+            let hit = raycast_oriented_records([x,5.,0.], [0.,-1.,0.], 10., &oriented).unwrap().unwrap();
+            assert_eq!(hit.hit.position, [x, if rotated { 2. } else { 1. }, 0.]);
+            assert_eq!(oriented[0].bounds.half_size[0], width / 2.);
+        }
     }
 
     #[test]

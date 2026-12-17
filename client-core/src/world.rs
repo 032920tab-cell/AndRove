@@ -2781,6 +2781,16 @@ impl ReadOnlyNode {
         self.0.properties.contains_key(key)
     }
 
+    /// Deltas can switch spellings without removing the old field. Prefer the
+    /// primary key on ties, and select before decoding so null stays explicit.
+    pub fn latest_key<'a>(&self, primary: &'a str, alternate: &'a str) -> &'a str {
+        if !self.has_property(alternate) { return primary; }
+        if !self.has_property(primary) { return alternate; }
+        let revision = |key| self.metadata_u64("property_revisions", key)
+            .unwrap_or_else(|| self.created_sequence().unwrap_or(0));
+        if revision(alternate) > revision(primary) { alternate } else { primary }
+    }
+
     /// Decode a boolean property directly from packed binary storage with zero
     /// `serde_json::Value` or `Map` allocations on packed nodes.
     pub fn property_bool(&self, key: &str) -> Option<bool> {
