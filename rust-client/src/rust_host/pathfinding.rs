@@ -157,12 +157,12 @@ struct PathRegistryState {
 
 type PathRegistry = Rc<RefCell<PathRegistryState>>;
 
-// Count per-route buffers, not shared registry slots or temporary search grids.
+// Count retained route and monitor buffers, not temporary search grids.
 pub(super) fn storage_bytes(lua: &Lua, ctx: &WorldRef) -> usize {
     use std::mem::size_of;
     let Some(reg) = lua.app_data_ref::<PathRegistry>() else { return 0 };
     let Ok(state) = reg.try_borrow() else { return 0 };
-    state.paths.iter().filter(|((owner, _), route)| {
+    state.monitor.storage_bytes(world_key(ctx)) + state.paths.iter().filter(|((owner, _), route)| {
         *owner == world_key(ctx) && std::ptr::eq(route.world.as_ptr(), Rc::as_ptr(ctx))
     }).map(|(_, route)| {
         let costs = &route.params.costs;
@@ -171,7 +171,7 @@ pub(super) fn storage_bytes(lua: &Lua, ctx: &WorldRef) -> usize {
             + route.waypoints.capacity() * size_of::<ComputedWaypoint>()
             + route.waypoints.iter().map(|p| p.label.capacity()).sum::<usize>()
             + route.occluded.capacity() * size_of::<monitor::Block>()
-    }).sum()
+    }).sum::<usize>()
 }
 
 pub(super) fn forget(lua: &Lua, ctx: &WorldRef, id: &str) {

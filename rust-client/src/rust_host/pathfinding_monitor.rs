@@ -125,6 +125,12 @@ fn path_monitor_ignores_rig_motion_but_tracks_links_and_reparenting() -> mlua::R
     lua.load("limb.Position=Vector3.xAxis*20; socket.Position=Vector3.yAxis").exec()?;
     monitor.sample(&ctx.borrow());
     assert_eq!(monitor.revision, initial);
+    for i in 1..=12 {
+        lua.load(format!("limb.Position=Vector3.xAxis*{i}")).exec()?;
+        monitor.sample(&ctx.borrow());
+    }
+    assert_eq!(monitor.revision, initial);
+    assert_eq!(monitor.rig_builds, 1);
     lua.load(r#"
         link=Instance.new("PathfindingLink",workspace)
         link.Attachment0=socket
@@ -138,13 +144,17 @@ fn path_monitor_ignores_rig_motion_but_tracks_links_and_reparenting() -> mlua::R
     lua.load("socket.Position=Vector3.yAxis*2").exec()?;
     monitor.sample(&ctx.borrow());
     assert_eq!(monitor.revision, linked+2);
-    lua.load("link.Attachment0=other").exec()?;
+    lua.load("stop.Position=Vector3.zAxis*10; link.Attachment0=other").exec()?;
     monitor.sample(&ctx.borrow());
     let detached = monitor.revision;
     assert!(detached > linked+2);
     lua.load("limb.Position=Vector3.xAxis*35").exec()?;
     monitor.sample(&ctx.borrow());
     assert_eq!(monitor.revision, detached);
+    assert!(monitor.storage_bytes(monitor.world)>0);
+    monitor.cursor = None;
+    monitor.sample(&ctx.borrow());
+    assert_eq!(monitor.storage_bytes(monitor.world),0);
     lua.load("link:Destroy(); limb.Parent=workspace").exec()?;
     monitor.sample(&ctx.borrow());
     let moved = monitor.revision;
@@ -209,6 +219,9 @@ pub(super) struct Monitor {
     cursor: Option<world::SyncCursor>,
     header: u64,
     revision: u64,
+    rigs: Option<Box<RigFilter>>,
+    #[cfg(test)]
+    rig_builds: usize,
     pending: std::collections::VecDeque<PathKey>,
 }
 
@@ -223,6 +236,15 @@ struct RigFilter {
 }
 
 impl RigFilter {
+    fn storage_bytes(&self) -> usize {
+        use std::mem::size_of;
+        size_of::<Self>()
+            + (self.roots.capacity()+self.endpoints.capacity()) * size_of::<String>()
+            + self.ancestry.capacity() * size_of::<(String,bool)>()
+            + self.roots.iter().chain(&self.endpoints).chain(self.ancestry.keys())
+                .map(String::capacity).sum::<usize>()
+    }
+
     fn new(world: &World) -> Self {
         if world.nodes.class_count(&["Humanoid"]) == 0 { return Self::default(); }
         let Some(workspace) = world.services.get("Workspace")
@@ -255,19 +277,32 @@ impl RigFilter {
 }
 
 impl Monitor {
+    pub(super) fn storage_bytes(&self, owner: usize) -> usize {
+        if self.world != owner { return 0; }
+        self.rigs.as_ref().map_or(0, |rigs| rigs.storage_bytes())
+    }
+
     // Consult the shared, non-consuming world change log. A hierarchy edit
     // can move a whole model; a dropped history must also force a new scan.
     fn sample(&mut self, world: &World) -> Option<Bounds> {
         // A single conservative union keeps storage constant even for
         // thousands of brushes between samples. None means no spatial proof.
         let mut edits: Option<Bounds> = None;
-        let mut rigs = None;
         let nodes = &world.nodes;
         let header = nodes.header_epoch();
         let mut dirty = header != self.header;
+        let mut reset_rigs = dirty;
+        let prior_entries = self.rigs.as_ref().map(|rigs| rigs.ancestry.len());
         if !dirty {
             let known = self.cursor.is_some_and(|cursor| {
                 nodes.physics_changes_since(cursor, |id, region| {
+                    // A link retarget can follow an unrelated obstacle edit
+                    // in the same batch. Never retain stale endpoint ancestry.
+                    if dirty && (reset_rigs || self.rigs.is_none()) { return; }
+                    let class = nodes.class_name(id);
+                    if class == Some("PathfindingLink") {
+                        reset_rigs = true;
+                    }
                     if dirty {
                         return;
                     }
@@ -284,7 +319,7 @@ impl Monitor {
                         }
                         return;
                     }
-                    dirty = match nodes.class_name(id) {
+                    dirty = match class {
                         None
                         | Some("Terrain" | "PathfindingLink" | "PathfindingModifier" | "Model") => {
                             true
@@ -292,12 +327,23 @@ impl Monitor {
                         Some(class) => {
                             (world::class_is_a_pub(class, "BasePart")
                                 || world::class_is_a_pub(class, "Attachment"))
-                                && !rigs.get_or_insert_with(|| RigFilter::new(world)).ignores(world,id)
+                                && !self.rigs.get_or_insert_with(|| {
+                                    #[cfg(test)]
+                                    { self.rig_builds += 1; }
+                                    Box::new(RigFilter::new(world))
+                                }).ignores(world,id)
                         }
                     };
                 })
             });
             dirty |= !known;
+            reset_rigs |= !known;
+        }
+        // Retain only small filters. Count strings only when the cache grew.
+        if reset_rigs || self.rigs.as_ref().is_some_and(|rigs|
+            prior_entries != Some(rigs.ancestry.len()) && rigs.storage_bytes() > 64*1024)
+        {
+            self.rigs = None;
         }
         if dirty || edits.is_some() {
             self.revision = self.revision.wrapping_add(1).max(1);
@@ -335,6 +381,7 @@ pub(in crate::rust_host) fn refresh(lua: &Lua, ctx: &WorldRef, elapsed: f64) -> 
             let ids = signals::observed_ids(lua, ctx, &["Blocked", "Unblocked"]);
             if ids.is_empty() {
                 monitor.cursor = None;
+                monitor.rigs = None;
                 return Ok(());
             }
             let world = ctx.borrow();
