@@ -2373,7 +2373,7 @@ fn fire_animation_frames(
         return Ok(());
     };
     let mut fire_input = |clip: &animation_clip::Clip, window: animation_parameters::ClipWindow| -> mlua::Result<()> {
-        visit_graph_input(t,graph,clip,window,length,from,to,forward,include_start,
+        visit_graph_input(t,graph,clip,window,length,from,to,forward,include_start,false,
             |_,frame| fire_animation_frame(lua,ctx,t,frame,work))
     };
     if let Some(blend) = &graph.blend {
@@ -2391,6 +2391,7 @@ fn fire_animation_frames(
                     if let Some(clip) = clips.get(id) {
                         let include = if blend.selects() { index==0 && blend.selection_started() } else { include_start };
                         visit_graph_input(t,graph,clip,window,length,from,to,forward,include,
+                            index == 0 && blend.pending_selection(),
                             |at,frame| {
                                 if !blend.selection_audible(index,at) { return Ok(()); }
                                 if pending.len() + *work >= 100_000 {
@@ -2417,6 +2418,7 @@ fn visit_graph_input<'a>(
     t: &TrackState, graph: &animation_parameters::GraphSource,
     clip: &'a animation_clip::Clip, window: animation_parameters::ClipWindow,
     length: f64, from: f64, to: f64, forward: bool, include_start: bool,
+    handing_off: bool,
     mut visit: impl FnMut(f64,&'a animation_clip::KeyframeMeta) -> mlua::Result<()>,
 ) -> mlua::Result<()> {
     let Some(full) = clip["length"].as_f64() else { return Ok(()) };
@@ -2457,10 +2459,10 @@ fn visit_graph_input<'a>(
         if a.min(b) > duration || a.max(b) < 0. { return Ok(()); }
         let include = if window.shot {
             graph.blend.as_ref().is_some_and(|v| v.shot_events().1)
-        } else { include_start && !t.wrapped };
+        } else { include_start && (!t.wrapped || graph.independent()) };
         return emit(a.clamp(0.,duration), b.clamp(0.,duration), include);
     }
-    let include_start = include_start && !(window.ping_pong() && t.wrapped);
+    let include_start = include_start && !(window.ping_pong() && t.wrapped && !graph.independent());
     if graph.independent() {
         let rate = graph.child_rate(window);
         let forward = forward != (rate < 0.);
@@ -2478,6 +2480,11 @@ fn visit_graph_input<'a>(
                 else if forward { start + remaining } else { start - remaining };
             emit(start, end, include)?;
             if remaining < distance { return Ok(()); }
+            // The next selector input owns the restart marker, not the
+            // outgoing clip's hypothetical next loop.
+            if remaining == distance && handing_off {
+                return Ok(());
+            }
             remaining -= distance;
             start = if forward { 0. } else { duration };
             include = !window.ping_pong();
@@ -4016,8 +4023,11 @@ fn advance_tracks(
             t.start_pending = false;
             t.position = end;
             remaining -= amount;
+            // At an exact boundary, run a zero-time segment to start the
+            // incoming input now, before the pose is sampled for this frame.
+            let pending = t.graph_source.as_ref().is_some_and(|g| g.pending_selection());
             if amount < distance {
-                if remaining > 0. { continue; }
+                if remaining > 0. || pending { continue; }
                 break;
             }
             if once && forward {
@@ -4043,7 +4053,7 @@ fn advance_tracks(
             } else {
                 t.start_pending = true;
             }
-            if remaining <= 0. {
+            if remaining <= 0. && !pending {
                 break;
             }
         }

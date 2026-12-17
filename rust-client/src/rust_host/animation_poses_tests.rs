@@ -655,6 +655,8 @@ fn sequence_setup(player:bool,gated:bool,seed:Option<i32>) -> (Lua,WorldRef) {
                     m=load(id)
                     m.Looped=true
                     marks={}
+                    edges={}
+                    m:GetMarkerReachedSignal("Edge"):Connect(function(v) table.insert(edges,v) end)
                     m:GetMarkerReachedSignal("Step"):Connect(function(v) table.insert(marks,v) end)
                     m:Play(0)
                 end
@@ -664,6 +666,8 @@ fn sequence_setup(player:bool,gated:bool,seed:Option<i32>) -> (Lua,WorldRef) {
                 let mut data=clip(x);
                 data["length"]=json!(length);
                 data["keyframes"][1]["time"]=json!(length);
+                data["keyframes"][0]["markers"]=json!([{"name":"Edge","value":format!("{name}+")}]);
+                data["keyframes"][1]["markers"]=json!([{"name":"Edge","value":format!("{name}-")}]);
                 data["keyframes"].as_array_mut().unwrap().insert(1,json!({
                     "time":0.125,"name":name,"poses":[],
                     "markers":[{"name":"Step","value":name}]
@@ -671,6 +675,26 @@ fn sequence_setup(player:bool,gated:bool,seed:Option<i32>) -> (Lua,WorldRef) {
                 complete(&lua,name,data);
             }
             (lua,ctx)
+}
+
+#[test]
+fn sequence_hands_off_start_markers_at_the_exact_boundary() {
+    for split in [false,true] {
+        let (lua,ctx)=sequence_graph(false,false);
+        let sched=lua.app_data_ref::<scheduler::SchedulerRef>().unwrap().clone();
+        let check=|dt,expected:&str| {
+            step(&lua,&ctx,dt);
+            scheduler::step(&lua,&sched,std::time::Instant::now(),std::time::Duration::from_secs(1));
+            assert_eq!(lua.load("return table.concat(edges,',')").eval::<String>().unwrap(),expected);
+        };
+        if split {
+            check(0.5,"A+,A-,B+");
+            check(1.,"A+,A-,B+,B-,C+");
+        } else {
+            check(1.5,"A+,A-,B+,B-,C+");
+        }
+        check(0.125,"A+,A-,B+,B-,C+");
+    }
 }
 
 #[test]
@@ -732,9 +756,10 @@ fn sequence_node_crosses_clips_in_pin_order_and_holds_last_input() {
 
 #[test]
 fn priority_select_uses_pin_order_and_interrupt_gates() {
-    for gate in ["Always","Trigger","Finished"] {
+    for (gate,split,fast) in [("Always",false,false),("Trigger",false,false),("Finished",true,false),("Finished",false,false),("Finished",false,true)] {
         let (lua,ctx)=setup();
         lua.globals().set("gate",gate).unwrap();
+        lua.globals().set("fast",fast).unwrap();
         lua.load(r#"
             local g=Instance.new("AnimationGraphDefinition")
             g:SetAttribute("Jumping",false)
@@ -760,6 +785,7 @@ fn priority_select_uses_pin_order_and_interrupt_gates() {
             s:SetOrderedInputPinNames({"Jump","Walk"})
             local walk,jump=node("ClipNode"),node("ClipNode")
             walk:SetAttribute("AnimationId","walk")
+            if fast then walk:SetAttribute("Speed",2) end
             jump:SetAttribute("AnimationId","jump")
             local fallback=wire(s,"Walk",walk)
             fallback:SetAttribute("Trigger",true)
@@ -778,14 +804,14 @@ fn priority_select_uses_pin_order_and_interrupt_gates() {
             lua.globals().set("expected",x).unwrap();
             lua.load("assert(math.abs(joint.Transform.X-expected)<.001,gate..':'..tostring(joint.Transform.X))").exec().unwrap();
         };
-        check(0.5,1.);
+        check(if fast {0.25} else {0.5},1.);
         lua.load("m:SetParameter('Jumping',true)").exec().unwrap();
-        if gate!="Always" { check(0.5,2.); }
-        if gate=="Finished" { check(1.,0.); }
+        if gate!="Always" { check(if fast {0.25} else {0.5},2.); }
+        if gate=="Finished" && split { check(1.,0.); }
         lua.load("m:SetParameter('Free',true)").exec().unwrap();
-        check(0.5,3.);
+        check(if fast {1.} else if gate=="Finished" && !split {1.5} else {0.5},3.);
         lua.load("m:SetParameter('Jumping',false)").exec().unwrap();
-        check(0.25,0.5);
+        check(if fast {0.125} else {0.25},0.5);
     }
 }
 

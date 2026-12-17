@@ -368,6 +368,8 @@ impl Selector {
             }
             Some(i)
         } else if let Some(gates) = &self.gates {
+            let finished = s.boundary;
+            s.boundary = false;
             let mut selected = None;
             let mut best = usize::MAX;
             for (i, gate) in gates.iter().enumerate() {
@@ -393,6 +395,7 @@ impl Selector {
                         .as_ref()
                         .and_then(|f| f.boolean(params))
                         .unwrap_or(gate.release),
+                    "Finished" if finished => true,
                     "Finished" => {
                         let (_, id, w) = &b.stops[i];
                         let (rate, bias) = g.clock(*w);
@@ -400,7 +403,20 @@ impl Selector {
                         clips
                             .get(id)
                             .and_then(|c| c["length"].as_f64())
-                            .is_some_and(|full| elapsed >= w.duration(full))
+                            .is_some_and(|full| {
+                                let left = w.duration(full) - elapsed;
+                                if left <= 0. {
+                                    return true;
+                                }
+                                if rate != 0. && delta > 0. {
+                                    let until = left / rate.abs();
+                                    if until > 0. && until <= delta {
+                                        consumed = until;
+                                        s.boundary = true;
+                                    }
+                                }
+                                false
+                            })
                     }
                     _ => true,
                 };
@@ -465,6 +481,9 @@ impl Selector {
     }
     pub fn started(&self) -> bool {
         self.state.get().started
+    }
+    pub fn pending(&self) -> bool {
+        self.state.get().boundary
     }
     pub fn samples<'a>(&self, b: &'a Blend) -> [(&'a str, f64, ClipWindow); 3] {
         let mut out = [("", 0., ClipWindow::default()); 3];

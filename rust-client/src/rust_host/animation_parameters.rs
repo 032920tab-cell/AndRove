@@ -213,6 +213,7 @@ pub(super) struct Blend {
 impl Blend {
     pub fn selects(&self) -> bool { self.selector.is_some() }
     pub fn selection_started(&self) -> bool { self.selector.as_ref().is_some_and(|s| s.started()) }
+    pub fn pending_selection(&self) -> bool { self.selector.as_ref().is_some_and(|s| s.pending()) }
     pub fn selection_audible(&self,index:usize,at:f64) -> bool {
         self.selector.as_ref().is_none_or(|s| s.audible(index,at))
     }
@@ -334,6 +335,10 @@ impl GraphSource {
             if let Some(s) = &b.selector { s.reset(); }
             for speed in &b.speeds { speed.clock.set((1., 0.)); }
         }
+    }
+
+    pub fn pending_selection(&self) -> bool {
+        self.blend.as_ref().is_some_and(|b| b.pending_selection())
     }
 
     pub fn step_nodes(&self, position:f64, delta:f64, params:Option<&mlua::Table>,

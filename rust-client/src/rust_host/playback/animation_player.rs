@@ -410,7 +410,7 @@ pub(super) fn step(lua: &Lua, ctx: &WorldRef, elapsed: f64) -> mlua::Result<()> 
                         for _ in 0..1024 {
                             let left=delta-consumed;
                             let part=g.step_nodes(position+consumed,left,store.player_parameters.get(&id),&store.animation_clips);
-                            if part==left { break; }
+                            if part==left && !g.pending_selection() { break; }
                             consumed+=part;
                         }
                     }
