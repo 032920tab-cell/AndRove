@@ -1324,7 +1324,7 @@ const LADDER_RAY_SPACING: f64 = 0.25;
 /// Disaster Survival (2 Dec 2026) climbed ladders of 1x1 rungs with 1-stud gaps
 /// (and some 2-stud gaps); a single missed ray (0.25) is a seam, not a gap.
 pub(crate) const LADDER_MAX_GAP: f64 = 2.0;
-const LADDER_MIN_GAP: f64 = 0.3;
+pub(crate) const LADDER_MIN_GAP: f64 = 0.3;
 
 /// What is in front of the body, from forward rays from the feet to the head:
 /// a TrussPart's normal, the first surface's normal, and the smallest gap

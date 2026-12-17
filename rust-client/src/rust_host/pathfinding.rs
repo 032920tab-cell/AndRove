@@ -2033,6 +2033,61 @@ impl NavWorld {
         false
     }
 
+    // Match the controller's forward ladder probe. Only count rungs on
+    // the approach side, never unrelated surfaces behind the agent.
+    fn rung_ladder_reaches(&self, from: [f64;3], to: [f64;3], radius: f64) -> bool {
+        use crate::humanoid_motion::{LADDER_MAX_GAP, LADDER_MIN_GAP};
+        let Some(bucket) = self.bucket_index(from[0],from[2]) else { return false };
+        let dx = to[0]-from[0];
+        let dz = to[2]-from[2];
+        let length = dx.hypot(dz);
+        if length < 1e-6 { return false; }
+        let mut spans = Vec::new();
+        for &id in &self.solid_buckets[bucket] {
+            let obs = &self.solids[id as usize];
+            let lo = obs.bounds.low[1];
+            let hi = obs.bounds.high[1];
+            if obs.is_truss || hi <= from[1]+0.08 || lo >= to[1] {
+                continue;
+            }
+            let ShapeGeometry::AxisAlignedYBox {center, rot_xz:r, half} = &obs.geom else { continue };
+            let x = from[0]-center[0];
+            let z = from[2]-center[2];
+            let mut near = 0.0_f64;
+            let mut far = radius+0.75;
+            for (a,b,h) in [(r[0],r[2],half[0]),(r[1],r[3],half[2])] {
+                let origin = a*x+b*z;
+                let dir = (a*dx+b*dz)/length;
+                if dir.abs() < 1e-9 {
+                    if origin.abs() > h { far = -1.; break; }
+                } else {
+                    let t0 = (-h-origin)/dir;
+                    let t1 = (h-origin)/dir;
+                    near = near.max(t0.min(t1));
+                    far = far.min(t0.max(t1));
+                }
+            }
+            if near <= far {
+                if !obs.cost_mult.is_finite() { return false; }
+                // A continuous backing surface fills the gaps in the
+                // controller's ray profile; it isn't a ladder.
+                if hi-lo > STEP_CLIMB { return false; }
+                spans.push((lo,hi));
+            }
+        }
+        spans.sort_unstable_by(|a,b| a.0.total_cmp(&b.0));
+        let mut reach = from[1];
+        let mut seen_gap = false;
+        for (lo,hi) in spans {
+            let gap = lo-reach;
+            if gap > LADDER_MAX_GAP + 1e-9 { break; }
+            if reach > from[1] && gap > LADDER_MIN_GAP { seen_gap = true; }
+            reach = reach.max(hi);
+            if seen_gap && reach >= to[1]-1.5 { return true; }
+        }
+        false
+    }
+
     fn truss_reaches(&self, x: f64, z: f64, radius: f64, bottom: f64, top: f64) -> bool {
         let Some(bidx) = self.bucket_index(x, z) else { return false };
         let mut spans = Vec::new();
@@ -2611,7 +2666,8 @@ fn check_climb_step(
     if dy <= STEP_CLIMB || dy > 36.0 || dist_xz > params.radius * 2.0 + 3.0 {
         return false;
     }
-    if !nav.truss_reaches(p1[0], p1[2], params.radius, p1[1], p2[1]) { return false; }
+    if !nav.truss_reaches(p1[0], p1[2], params.radius, p1[1], p2[1])
+        && !nav.rung_ladder_reaches(p1,p2,params.radius) { return false; }
     // Sweep up the approach column, then across the lip to the landing.
     let head = p2[1] + params.height - 0.02;
     if !nav.cylinder_air_clear(p1[0], p1[2], params.radius, p1[1]+0.08, head) {

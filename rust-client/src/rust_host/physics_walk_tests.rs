@@ -1062,6 +1062,25 @@ fn collision_filters_still_exclude_solids_and_sensors() {
 }
 
 #[test]
+fn character_climbs_stacked_trusses_and_regular_rungs_to_the_deck() {
+    for ladder in [
+        r#"block(3,4,0,2,8,2,"TrussPart")
+           block(3,12,0,2,8,2,"TrussPart")"#,
+        r#"for y=1,15,2 do block(2.5,y+.5,0,1,1,4) end"#,
+    ] {
+        run(&format!(r#"
+            block(12,8,0,16,16,16)
+            {ladder}
+            walk()
+            steps(55)
+            assert(h:GetState()==Enum.HumanoidStateType.Climbing,tostring(root.Position))
+            steps(60)
+            assert(root.Position.Y>18.9 and root.Position.X>4,tostring(root.Position))
+        "#));
+    }
+}
+
+#[test]
 fn climbing_trusses_respects_state_enablement() {
     run(r#"
         block(4,12,0,2,24,2,"TrussPart")

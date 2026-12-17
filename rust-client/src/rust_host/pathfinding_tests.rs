@@ -394,6 +394,48 @@ fn jumps_over_low_wall_and_gap_when_allowed_vs_nopath_when_disabled() -> mlua::R
 }
 
 #[test]
+fn pathfinding_climbs_regular_rungs_but_not_a_wall_or_broken_ladder() -> mlua::Result<()> {
+    let (lua, _world, _sched) = setup();
+    lua.load(r#"
+        local v=Vector3.new
+        local function block(size,pos)
+            local p=Instance.new("Part",workspace)
+            p.Anchored,p.Size,p.Position=true,size,pos
+            return p
+        end
+        block(v(24,2,16),v(-8,-1,0))
+        block(v(16,16,16),v(12,8,0))
+        local function route(enabled,expected)
+            local p=game:GetService("PathfindingService"):CreatePath({
+                AgentCanClimb=enabled, AgentCanJump=false
+            })
+            p:ComputeAsync(v(-8,2,0),v(12,18,0))
+            assert(p.Status==(if expected then Enum.PathStatus.Success else Enum.PathStatus.NoPath),
+                tostring(p.Status).." expected success="..tostring(expected))
+            return p
+        end
+        local wall=block(v(1,16,4),v(2.5,8,0))
+        route(true,false)
+        wall:Destroy()
+        local rungs={}
+        for y=1,15,2 do rungs[y]=block(v(1,1,4),v(2.5,y+.5,0)) end
+        route(false,false)
+        local p=route(true,true)
+        assert(p:CheckOcclusionAsync(1)==-1)
+        rungs[7].CanCollide=false
+        assert(p:CheckOcclusionAsync(1)>1)
+        route(true,false)
+        rungs[7].CanCollide=true
+        assert(p:CheckOcclusionAsync(1)==-1)
+        local cover=block(v(.1,16,4),v(2.05,8,0))
+        assert(p:CheckOcclusionAsync(1)>1,"solid face hid the rung gaps")
+        route(true,false)
+        cover:Destroy()
+        assert(p:CheckOcclusionAsync(1)==-1)
+    "#).exec()
+}
+
+#[test]
 fn stacked_trusses_require_continuous_support_and_clear_headroom() -> mlua::Result<()> {
     let (lua, _world, _sched) = setup();
     lua.load(r#"
