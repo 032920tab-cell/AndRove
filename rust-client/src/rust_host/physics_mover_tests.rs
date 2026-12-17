@@ -10404,6 +10404,51 @@ fn torsion_spring_damps_external_torque_in_the_same_substep() {
 }
 
 #[test]
+fn tiny_spring_preserves_compression_axis() {
+    run(r#"
+        p.Anchored=true
+        for count=1,2 do
+            local q,b=body(5e-7)
+            for i=1,count do
+                local s=Instance.new("SpringConstraint",q)
+                s.Attachment0,s.Attachment1=a,b
+                s.FreeLength,s.Stiffness,s.MaxForce=3,1000,48
+            end
+            step()
+            near(q.AssemblyLinearVelocity,v(.1*count,0,0),"compressed springs "..count)
+        end
+    "#);
+}
+
+#[test]
+fn tiny_spring_coincident_damping_follows_relative_motion() {
+    run(r#"
+        p.Anchored=true
+        local q,b=body(0)
+        q.AssemblyLinearVelocity=v(-3,0,4)
+        local s=Instance.new("SpringConstraint",q)
+        s.Attachment0,s.Attachment1=a,b
+        s.FreeLength,s.Stiffness,s.Damping,s.MaxForce=0,0,100,48
+        step()
+        near(q.AssemblyLinearVelocity,v(-2.94,0,3.92))
+    "#);
+}
+
+#[test]
+fn tiny_spring_minimum_length_separates_along_displacement() {
+    run(r#"
+        p.Anchored=true
+        local q,b=body(-5e-7)
+        local s=Instance.new("SpringConstraint",q)
+        s.Attachment0,s.Attachment1=a,b
+        s.Stiffness,s.Damping=0,0
+        s.LimitsEnabled,s.MaxLength,s.MinLength=true,4,2
+        step()
+        near(q.Position-p.Position,v(-2,0,0))
+    "#);
+}
+
+#[test]
 fn spring_offset_applies_capped_opposite_impulses_and_torques() {
     run(r#"
         local q,b = body(10)

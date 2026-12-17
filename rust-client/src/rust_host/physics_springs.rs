@@ -140,11 +140,8 @@ impl System {
             let (q, _, v, ..) = eval_endpoint(&mc.ep1, bodies);
             let d = sub3(q, p);
             let length = len3(d);
-            let axis = if length > 1e-6 {
-                scale3(d, 1. / length)
-            } else {
-                [0., 1., 0.]
-            };
+            let relative = sub3(v, u);
+            let axis = separation_axis(d, length, relative);
             let compliance = 1. / (damping + h * stiffness);
             *row = Row {
                 index: row.index,
@@ -153,7 +150,7 @@ impl System {
                 compliance,
                 cap: max_force,
                 residual: -(stiffness * compliance * (length - free_length)
-                    + dot3(axis, sub3(v, u))),
+                    + dot3(axis, relative)),
                 ..Row::default()
             };
         }

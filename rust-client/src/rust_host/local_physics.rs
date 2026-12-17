@@ -2774,9 +2774,9 @@ fn moving_support_load(
                     continue;
                 }
                 let dist = len3(offset);
-                let rate = if dist > 1e-6 {
+                let rate = if dist > 0. {
                     -dot3(speed, offset) / dist
-                } else if reversed { speed[1] } else { -speed[1] };
+                } else { len3(speed) };
                 if (hi == 0. && non_zero_vec3(speed))
                     || (step > 0 && (dist < lo - 1e-6 || dist > hi + 1e-6))
                     || (dist <= lo && lo > 0. && rate < -1e-6)
@@ -6487,6 +6487,20 @@ fn eval_endpoint(
     }
 }
 
+// At coincidence the forward direction of separation is the relative
+// point velocity. Only stationary, coincident points need a default axis.
+fn separation_axis(delta: [f64; 3], distance: f64, relative: [f64; 3]) -> [f64; 3] {
+    if distance > 0. {
+        return scale3(delta, distance.recip());
+    }
+    let speed = len3(relative);
+    if speed > 0. {
+        scale3(relative, speed.recip())
+    } else {
+        [0., 1., 0.]
+    }
+}
+
 fn apply_constraint_actuators(
     mc: &MechanicalConstraintSpec,
     assemblies: &mut [SimulatedAssembly],
@@ -6520,12 +6534,9 @@ fn apply_constraint_actuators(
             }
             let delta = sub3(p1, p0);
             let dist = len3(delta);
-            let dir = if dist > 1.0e-6 {
-                scale3(delta, 1.0 / dist)
-            } else {
-                [0.0, 1.0, 0.0]
-            };
-            let rel_v = dot3(sub3(v1, v0), dir);
+            let relative = sub3(v1, v0);
+            let dir = separation_axis(delta, dist, relative);
+            let rel_v = dot3(relative, dir);
             // Solve force against the next extension and point velocity.
             // Both lever arms affect effective mass, even on a light spring.
             let inverse = mc.ep0.response(assemblies, p0, dir) + mc.ep1.response(assemblies, p1, dir);
@@ -6625,11 +6636,8 @@ fn project_distance_constraint(
     if only_when_less && (target_len == 0. || dist > target_len) {
         return false;
     }
-    let dir = if dist > 1.0e-6 {
-        scale3(delta, 1.0 / dist)
-    } else {
-        [0.0, 1.0, 0.0]
-    };
+    let relative = sub3(v1, v0);
+    let dir = separation_axis(delta, dist, relative);
     let err = dist - target_len;
     if let ConstraintEndpoint::Assembly { asm_idx, .. } = *ep0 {
         let corr = scale3(dir, err * (inv_m0 / inv_sum));
@@ -6646,7 +6654,7 @@ fn project_distance_constraint(
         }
     }
 
-    let vn = dot3(sub3(v1, v0), dir);
+    let vn = dot3(relative, dir);
     let violates_vel = if only_when_greater {
         vn > 0.0
     } else if only_when_less {
