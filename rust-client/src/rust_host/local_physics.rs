@@ -15050,13 +15050,16 @@ mod tests {
     }
 
     #[test]
-    fn moving_baked_channel_hits_fixed_part_while_sliding() {
+    fn moving_baked_channel_hits_fixed_and_moving_parts_while_sliding() {
         let (lua, _world, sched) = setup_world(vec![]);
         lua.load(r#"
             workspace.Gravity=0
             local g=game:GetService("GeometryService")
             reports={}
-            for i,angle in {0,math.pi/2,.47} do
+            local angles={0,math.pi/2,.47}
+            for i=1,12 do
+                local angle=angles[(i-1)%3+1]
+                local fixed=i<=3
                 local model=Instance.new("Model")
                 local function tile(x,y,w,h)
                     local p=Instance.new("Part",model)
@@ -15072,9 +15075,15 @@ mod tests {
                 channel.Anchored=false
                 channel.Parent=workspace
                 channel.CustomPhysicalProperties=PhysicalProperties.new(1,0,1)
-                local stop=Instance.new("Part",workspace)
+                local stop=Instance.new("Part")
                 stop.Size=Vector3.one
-                stop.Anchored=true
+                if i>6 then
+                    local cube=Instance.new("Model")
+                    stop.Parent=cube
+                    stop=g:BakeToMeshAsync(cube)
+                end
+                stop.Parent=workspace
+                stop.Anchored=fixed
                 stop.CFrame=frame*CFrame.new(-2.5,0,0)
                 stop.CustomPhysicalProperties=channel.CustomPhysicalProperties
                 channel:BindToCollisionSummaries(function(rows)
@@ -15085,18 +15094,28 @@ mod tests {
                     end
                 end)
                 local start=channel.Position
-                channel.AssemblyLinearVelocity=-frame.RightVector*1200
-                workspace:StepPhysics(1/240,{channel})
+                local approach=fixed and 1200 or 400
+                channel.AssemblyLinearVelocity=-frame.RightVector*approach
+                if not fixed then stop.AssemblyLinearVelocity=frame.RightVector*800 end
+                local fraction=fixed and 1 or stop.AssemblyMass/(stop.AssemblyMass+channel.AssemblyMass)
+                local expected=2400*fraction-approach
+                local parts=fixed and {channel} or (i>9 and {stop,channel} or {channel,stop})
+                workspace:StepPhysics(1/240,parts)
                 local v=frame:VectorToObjectSpace(channel.AssemblyLinearVelocity)
                 local delta=frame:VectorToObjectSpace(channel.Position-start)
-                assert((v-Vector3.xAxis*1200).Magnitude<.1,i..": velocity "..tostring(v))
-                assert((delta-Vector3.xAxis).Magnitude<.001,i..": travel "..tostring(delta))
+                assert((v-Vector3.xAxis*expected).Magnitude<.1,i..": velocity "..tostring(v).." expected "..expected)
+                assert((delta-Vector3.xAxis*(expected/400-approach/600)).Magnitude<.001,i..": travel "..tostring(delta))
+                if not fixed then
+                    local relative=frame:VectorToObjectSpace(channel.AssemblyLinearVelocity-stop.AssemblyLinearVelocity)
+                    assert((relative-Vector3.xAxis*1200).Magnitude<.1,i..": relative "..tostring(relative))
+                    assert(stop.AssemblyAngularVelocity.Magnitude<.1)
+                end
                 assert(channel.AssemblyAngularVelocity.Magnitude<.1)
             end
         "#).exec().unwrap();
         let result = scheduler::step(&lua, &sched, Instant::now(), Duration::from_millis(50));
         assert!(result.errors.is_empty());
-        lua.load("for i=1,3 do assert(reports[i] and math.abs(reports[i]-1)<.001,i..': '..tostring(reports[i])) end").exec().unwrap();
+        lua.load("for i=1,12 do assert(reports[i] and math.abs(reports[i]-1)<.001,i..': '..tostring(reports[i])) end").exec().unwrap();
     }
 
     #[test]

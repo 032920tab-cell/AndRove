@@ -501,6 +501,12 @@ fn mesh_cast_recovers_deep_hull_overlap_at_rest_and_in_motion() {
     assert!((d-0.6).abs()<1e-6 && depth==0.);
 }
 
+// Relative motion transformed into mesh space can carry float rounding
+// across a tangent seam. Only suppress it below the full sweep tolerance.
+fn local_slide_direction(dir: [f64;3], distance: f64) -> [f64;3] {
+    dir.map(|v| if v.abs() < 1e-7 && v.abs()*distance < 1e-6 { 0. } else { v })
+}
+
 pub(super) fn mesh_cast(
     local: &geometry::FixedGeometry,
     pose: &Solid,
@@ -533,7 +539,8 @@ pub(super) fn mesh_cast(
                 if let Some(hit) = recovery() {
                     return Some(hit);
                 }
-                if let Ok(hit) = spin::sliding_mesh(pose,target,Some(local),dir,distance) {
+                let slide = local_slide_direction(dir,distance);
+                if let Ok(hit) = spin::sliding_mesh(pose,target,Some(local),slide,distance) {
                     return hit;
                 }
             }
@@ -717,12 +724,7 @@ pub(super) fn fixed_cast(
                         return Some(world_hit(travel, face, (-travel).max(0.) * closing));
                     }
                     Ok(Some(_)) if retreat == 0. => {
-                        // Transforming float velocities back into mesh space
-                        // leaves a small transverse component. Ignore it only
-                        // when the entire drift stays below contact tolerance.
-                        let slide = reverse.map(|v| if v.abs() < 1e-7 && v.abs()*distance < 1e-6 {
-                            0.
-                        } else { v });
+                        let slide = local_slide_direction(reverse,distance);
                         if let Ok(hit) = spin::sliding_mesh(&source,local,None,slide,distance) {
                             return hit.map(|(d,face,depth)| world_hit(d,face,depth));
                         }
