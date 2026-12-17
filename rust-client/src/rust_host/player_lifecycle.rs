@@ -289,7 +289,7 @@ impl Receipt {
     }
 }
 
-pub(super) fn field<'a>(action: &'a Json, key: &str) -> Option<&'a Json> {
+fn field<'a>(action: &'a Json, key: &str) -> Option<&'a Json> {
     if action
         .get("property")
         .or_else(|| action.get("key"))

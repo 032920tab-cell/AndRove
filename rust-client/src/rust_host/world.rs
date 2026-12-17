@@ -394,8 +394,8 @@ pub(super) struct EarlyFields {
     pub players: HashMap<usize, JsonMap<String, Json>>,
 }
 
-/// Only retain indices for sets that can affect a later create. Read each
-/// field newest-first so explicit nil supersedes a queued reference.
+/// Only the latest write to each of these four fields can affect events.
+/// Borrow the values until creation, including explicitly supplied nil.
 fn early_fields(ctx: &WorldRef, actions: &[Json], previous: u64) -> EarlyFields {
     let mut result = EarlyFields::default();
     let world = ctx.borrow();
@@ -404,7 +404,8 @@ fn early_fields(ctx: &WorldRef, actions: &[Json], previous: u64) -> EarlyFields 
     }) {
         return result;
     }
-    let mut pending = HashMap::<&str, Vec<&Json>>::new();
+    const FIELDS: [&str; 4] = ["Parent", "Character", "InternalCharacterAppearanceLoaded", "AppearanceDidLoad"];
+    let mut pending = HashMap::<&str, [Option<&Json>; 4]>::new();
     let mut consumed = std::collections::HashSet::new();
     let mut created = std::collections::HashSet::new();
     for (i, row) in actions.iter().enumerate() {
@@ -412,8 +413,14 @@ fn early_fields(ctx: &WorldRef, actions: &[Json], previous: u64) -> EarlyFields 
         match row["kind"].as_str() {
             Some("set" | "set_property") => {
                 let Some(id) = row["id"].as_str() else { continue };
-                if !world.nodes.contains_key(id) && !created.contains(id) {
-                    pending.entry(id).or_default().push(row);
+                let fields = row["fields"].as_object().into_iter().flatten()
+                    .map(|(key, value)| (key.as_str(), value));
+                let single = row["property"].as_str().or_else(|| row["key"].as_str())
+                    .map(|key| (key, &row["value"]));
+                for (key, value) in fields.chain(single) {
+                    let Some(slot) = FIELDS.iter().position(|&name| name == key) else { continue };
+                    if world.nodes.contains_key(id) || created.contains(id) { break; }
+                    pending.entry(id).or_default()[slot] = Some(value);
                 }
             }
             Some("remove" | "destroy") => {
@@ -428,23 +435,22 @@ fn early_fields(ctx: &WorldRef, actions: &[Json], previous: u64) -> EarlyFields 
                 let node = &row["node"];
                 let Some(id) = node["id"].as_str() else { continue };
                 if !created.insert(id) { continue; }
-                let current = pending.remove(id).unwrap_or_default();
+                let current = pending.remove(id);
                 let prior = world.pending_sets.by_id.get(id).filter(|_| !consumed.contains(id));
-                if prior.is_none() && current.is_empty() { continue; }
-                let lookup = |key: &str| {
-                    current.iter().rev().copied()
-                        .find_map(|set| super::player_lifecycle::field(set, key))
-                        .or_else(|| Some(prior?.get(key)?.value.as_ref()))
+                if prior.is_none() && current.is_none() { continue; }
+                let lookup = |slot: usize| {
+                    current.as_ref().and_then(|values| values[slot])
+                        .or_else(|| Some(prior?.get(FIELDS[slot])?.value.as_ref()))
                 };
                 if node.get("parent").is_none() {
-                    if let Some(parent) = lookup("Parent").and_then(ref_id) {
+                    if let Some(parent) = lookup(0).and_then(ref_id) {
                         result.parents.insert(i, parent);
                     }
                 }
                 if node["class_name"] == "Player" {
-                    for key in ["Character", "InternalCharacterAppearanceLoaded", "AppearanceDidLoad"] {
+                    for (slot, key) in FIELDS.into_iter().enumerate().skip(1) {
                         if node["properties"].get(key).is_none() {
-                            if let Some(value) = lookup(key) {
+                            if let Some(value) = lookup(slot) {
                                 result.players.entry(i).or_default().insert(key.into(), value.clone());
                             }
                         }
@@ -1991,7 +1997,7 @@ impl World {
                         .get("class_name")
                         .and_then(Json::as_str)
                         .ok_or_else(|| "node class_name must be a string".to_owned())?;
-                    let mut early = HashMap::new();
+                    let mut early = staged.remove(id_str).unwrap_or_default();
                     let prior = self.pending_sets.by_id.get(id_str)
                         .filter(|_| !consumed.contains(id_str));
                     if prior.is_some() {
@@ -1999,12 +2005,7 @@ impl World {
                     }
                     if let Some(fields) = prior {
                         for (key, saved) in fields {
-                            early.insert(key.to_string(), (saved.sequence, saved.value.as_ref().clone()));
-                        }
-                    }
-                    if let Some(fields) = staged.remove(id_str) {
-                        for (key, (seq, value)) in fields {
-                            early.insert(key.to_owned(), (seq, value.clone()));
+                            early.entry(key.as_ref()).or_insert((saved.sequence, saved.value.as_ref()));
                         }
                     }
                     let early_name = early.remove("Name");
@@ -2015,13 +2016,13 @@ impl World {
                         .or_else(|| early_name.as_ref()?.1.as_str())
                         .unwrap_or(class_str);
                     let parent_str = record.get("parent")
-                        .or_else(|| early_parent.as_ref().map(|(_, value)| value))
+                        .or_else(|| early_parent.map(|(_, value)| value))
                         .and_then(|v| v.as_str().or_else(|| v["$ref"].as_str()));
                     let projected = shared.and_then(|v| v.lookup_node(id_str));
                     // A projected create can omit fields sent before its record
                     // existed. Keep only those gaps, never shadow explicit nil.
                     early.retain(|key, _| {
-                        a["node"]["properties"].get(key).is_none()
+                        a["node"]["properties"].get(*key).is_none()
                             && !projected.as_ref().is_some_and(|p| p.has_property(key))
                     });
                     let attributes_known = create_attributes_known(&a["node"], projected.as_ref())
@@ -2082,8 +2083,8 @@ impl World {
                     };
                     let mut revisions = revisions_from_json(record.get("property_revisions"));
                     for (key, (seq, value)) in early {
-                        revisions.insert(key.clone(), seq);
-                        properties.insert(key, value);
+                        revisions.insert(key.to_owned(), seq);
+                        properties.insert(key.to_owned(), value.clone());
                     }
                     if projected.is_none() {
                         received_complete_create_defaults(record, &class_name, &mut properties);
@@ -10813,6 +10814,47 @@ mod nodemap_fast_path_tests {
     use super::*;
     use crate::{engine_world_projection::ProjectionContext, engine_world_view::SharedWorldView};
     use rove_client_core::{schema::Schema, world::WorldStore};
+
+    #[test]
+    fn early_fields_obey_nil_remove_and_duplicate_create_boundaries() {
+        let mut w = World::from_snapshot(&json!({"version":1,"sequence":0,"nodes":[]}), None).unwrap();
+        w.tolerate_unknown_sets = true;
+        w.apply_delta(&json!({"version":1,"delta":true,"sequence":2,"actions":[
+            {"kind":"set","id":"p","sequence":1,"fields":{"Character":"old","Parent":"old"}},
+            {"kind":"set","id":"q","sequence":2,"fields":{"Character":"old","Parent":"old"}}
+        ]}), None).unwrap();
+        let ctx = Rc::new(RefCell::new(w));
+        let rows = json!([
+            {"kind":"set","id":"p","sequence":3,"fields":{"Character":"stale","Parent":"new"},"key":"Character","value":null},
+            {"kind":"remove","ids":["q"],"sequence":4},
+            {"kind":"set_property","id":"q","sequence":5,"property":"Character","value":"new"},
+            {"kind":"create","sequence":6,"node":{"id":"p","class_name":"Player"}},
+            {"kind":"create","sequence":7,"node":{"id":"q","class_name":"Player"}},
+            {"kind":"create","sequence":8,"node":{"id":"p","class_name":"Player"}}
+        ]);
+        let fields = early_fields(&ctx, rows.as_array().unwrap(), 2);
+        assert_eq!(fields.parents, HashMap::from([(3, "new".to_owned())]));
+        assert_eq!(fields.players[&3].get("Character"), Some(&Json::Null));
+        assert_eq!(fields.players[&4]["Character"], "new");
+        assert_eq!(fields.players.len(), 2);
+    }
+
+    #[test]
+    #[ignore = "manual event planning benchmark"]
+    fn bench_early_fields() {
+        let mut w = World::from_snapshot(&json!({"version":1,"sequence":0,"nodes":[]}), None).unwrap();
+        w.tolerate_unknown_sets = true;
+        let ctx = Rc::new(RefCell::new(w));
+        let mut rows = (1..=10000).map(|seq| json!({
+            "kind":"set","sequence":seq,"id":"p","fields":{"Transparency":0.5}
+        })).collect::<Vec<_>>();
+        rows.push(json!({"kind":"create","sequence":10001,"node":{"id":"p","class_name":"Player"}}));
+        let start = Instant::now();
+        for _ in 0..25 {
+            std::hint::black_box(early_fields(&ctx, &rows, 0));
+        }
+        eprintln!("25 batches of 10000 updates: {:?}", start.elapsed());
+    }
 
     #[test]
     fn pending_sets_budget_evicts_oldest_and_releases_on_remove() {
