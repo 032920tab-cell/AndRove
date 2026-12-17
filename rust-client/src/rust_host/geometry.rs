@@ -394,8 +394,26 @@ fn mesh_local_points(
     ctx: &WorldRef, id: &str, vertices: &[Json], local_scaled: bool,
     current: &CFrameValue, size: [f64; 3],
 ) -> mlua::Result<Vec<[f64; 3]>> {
+    let (mut points, scale) = mesh_source_points(ctx, id, vertices, local_scaled, current, size, size)?;
+    for p in &mut points {
+        for i in 0..3 {
+            p[i] *= scale[i];
+            if !p[i].is_finite() || p[i].abs() > f32::MAX as f64 {
+                return Err(err("decoded mesh vertex exceeds finite Vector3 range"));
+            }
+        }
+    }
+    Ok(points)
+}
+
+// Keep the received geometry separate from the requested scale so topology
+// checks don't depend on a transient part size or a flattened cast override.
+fn mesh_source_points(
+    ctx: &WorldRef, id: &str, vertices: &[Json], local_scaled: bool,
+    current: &CFrameValue, current_size: [f64; 3], requested_size: [f64; 3],
+) -> mlua::Result<(Vec<[f64; 3]>, [f64; 3])> {
     let mut points = decode_mesh_points(vertices)?;
-    let mut scale = size;
+    let mut scale = requested_size;
     if !local_scaled {
         let w = ctx.borrow();
         let n = w.nodes.get(id)
@@ -411,11 +429,12 @@ fn mesh_local_points(
         for p in &mut points {
             *p = mul_t(before.rotation, sub3(*p, before.position));
         }
-        if !n.local_overrides.contains_key("Size") {
-            return Ok(points);
-        }
-        let old = point(&original_property(ctx, id, "Size")
-            .ok_or_else(|| err("decoded geometry source Size is unavailable"))?)?;
+        let old = if n.local_overrides.contains_key("Size") {
+            point(&original_property(ctx, id, "Size")
+                .ok_or_else(|| err("decoded geometry source Size is unavailable"))?)?
+        } else {
+            current_size
+        };
         for i in 0..3 {
             if old[i] <= 0. {
                 return Err(err("decoded geometry source Size is invalid"));
@@ -423,15 +442,7 @@ fn mesh_local_points(
             scale[i] /= old[i];
         }
     }
-    for p in &mut points {
-        for i in 0..3 {
-            p[i] *= scale[i];
-            if !p[i].is_finite() || p[i].abs() > f32::MAX as f64 {
-                return Err(err("decoded mesh vertex exceeds finite Vector3 range"));
-            }
-        }
-    }
-    Ok(points)
+    Ok((points, scale))
 }
 
 // Untouched received meshes already use world space. For edited or

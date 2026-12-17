@@ -377,8 +377,8 @@ impl Body {
                 .filter(|v| !v.is_empty() && v.len() <= 65_536)
                 .ok_or_else(|| err("decoded collision mesh vertex count is invalid"))?;
             charge(work, raw.len())?;
-            let points = mesh_local_points(
-                ctx, id, raw, data["local_scaled"] == true, &frame, original_size,
+            let (points, scale) = mesh_source_points(
+                ctx, id, raw, data["local_scaled"] == true, &frame, original_size, actual_size,
             )?;
             let mut body = Self::mesh(points, &data, actual_frame.position, work)?;
             let Geometry::Mesh(mesh) = &mut body.geometry else {
@@ -387,7 +387,7 @@ impl Body {
             for p in &mut mesh.vertices {
                 let mut local = *p;
                 for i in 0..3 {
-                    local[i] *= actual_size[i] / original_size[i];
+                    local[i] *= scale[i];
                 }
                 *p = add3(
                     actual_frame.position,

@@ -930,6 +930,43 @@ fn blockcast_sweeps_oriented_boxes_against_primitives_meshes_and_terrain() -> ml
 }
 
 #[test]
+fn shapecast_mesh_overrides_use_requested_size_without_mutating_source() -> mlua::Result<()> {
+    let (mut vertices, mut faces) = mesh_box([0.; 3], 0.5, 0, false);
+    // A small detail is valid at receipt scale but has area below the
+    // triangle threshold at the temporary, pre-override part size.
+    let i = vertices.len();
+    vertices.extend([[0.,0.,0.], [0.0001,0.,0.], [0.,0.0001,0.]]);
+    faces.push([i,i+1,i+2]);
+    for normalized in [true, false] {
+        let mut probe = mesh_part("probe", "probe", &vertices, &faces);
+        probe["properties"]["CollisionGeometry"]["local_scaled"] = json!(normalized);
+        probe["properties"]["Size"] = json!({"$vector3":[1,1,1]});
+        let (lua, _) = spatial_test_world(vec![probe]);
+        lua.load(r#"
+        local v, cf = Vector3.new, CFrame.new
+        local probe = workspace.probe
+        local wall = Instance.new("Part", workspace)
+        wall.Anchored = true
+        wall.Size = v(2,10,10)
+        wall.CFrame = cf(9,0,0)
+        probe.CFrame = cf(4,0,0)
+        local start = cf(0,0,0)*CFrame.Angles(0,math.pi/2,0)
+        for _,original in {probe.Size,v(4,4,4),v(.001,.001,.001)} do
+            if original ~= probe.Size then probe.Size = original end
+            local saved = probe.Size
+            for _,size in {v(2,4,6), v(0,4,6), v(0,0,6), v(0,0,0)} do
+                local hit = workspace:Shapecast(probe,v(12,0,0),nil,start,size)
+                assert(hit and hit.Instance == wall, tostring(size))
+                assert(math.abs(hit.Distance-(8-size.Z/2)) < .001, tostring(hit.Distance))
+                assert(probe.Position == v(4,0,0) and probe.Size == saved)
+            end
+        end
+        "#).exec()?;
+    }
+    Ok(())
+}
+
+#[test]
 fn shapecast_handles_empty_terrain_before_and_after_edits() -> mlua::Result<()> {
     let (lua, _) = spatial_test_world(vec![json!({
         "id":"terrain","class_name":"Terrain","name":"Terrain","parent":"ws","properties":{}
