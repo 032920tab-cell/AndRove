@@ -1573,6 +1573,12 @@ impl FixedGeometry {
         matches!(&self.0.geometry, Geometry::Hulls(parts) if parts.len() > 1)
     }
 
+    #[cfg(test)]
+    pub(in crate::rust_host) fn test_triangles(vertices: Vec<V3>, faces: Vec<[usize;3]>) -> Self {
+        let data = serde_json::json!({"triangles":faces});
+        Self(Body::mesh(vertices,&data,[0.;3],&mut 0).unwrap(),Default::default())
+    }
+
     pub(crate) fn from_hulls(hulls: Vec<Vec<V3>>) -> Self {
         let bounds=vertex_bounds(hulls.iter().flatten());
         Self(Body {

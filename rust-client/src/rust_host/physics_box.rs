@@ -219,8 +219,12 @@ pub(super) fn translated_mesh_pair_face(
     let mut fixed=Vec::new();
     let footprint = source.translated_bounds(translation);
     for tri in support_triangles(target,point,normal,footprint) {
+        // Discard side walls before the storage and clipping limits.
+        // The same triangle may otherwise be tested once per source face.
+        let local = tri.map(|p|sub3(p,point));
+        if local.iter().any(|&p|dot3(p,normal).abs()>2e-6) {continue;}
         if fixed.len()>=4096 {return fallback;}
-        fixed.push(tri.map(|p|sub3(p,point)));
+        fixed.push(local);
     }
     if fixed.is_empty() {return fallback;}
     let index = SupportIndex::new(&fixed);
@@ -236,7 +240,6 @@ pub(super) fn translated_mesh_pair_face(
             if budget==0 {return fallback;}
             budget-=1;
             let clipper = &fixed[i];
-            if clipper.iter().any(|&p|dot3(p,normal).abs()>2e-6) {continue;}
             let mut poly=[[0.;3];10];
             poly[..3].copy_from_slice(&tri);
             let mut count=3;
@@ -371,6 +374,35 @@ fn support_index_keeps_long_triangles_and_filters_distant_tiles() {
     let hits: Vec<_> = index.candidates(&tris[54],tris.len()).collect();
     assert!(hits.contains(&30) && hits.contains(&54));
     assert!(!hits.contains(&0) && !hits.contains(&63));
+}
+
+#[test]
+fn mesh_patch_ignores_dense_vertical_walls_before_triangle_limit() {
+    // The foot's outer bounds span the slot between its two pads.
+    // Side walls inside the slot must not crowd out the actual floor.
+    let pad = |x:f64| (0..8).map(|i| [
+        x + if i&1==0 {-0.5} else {0.5},
+        if i&2==0 {0.} else {1.},
+        if i&4==0 {-0.5} else {0.5},
+    ]).collect::<Vec<_>>();
+    let foot = geometry::FixedGeometry::from_hulls(vec![pad(-2.),pad(2.)]);
+    let mut vertices = Vec::new();
+    let mut faces = Vec::new();
+    for i in 0..=2048 {
+        let y = i as f64 / 2048.;
+        vertices.extend([[0.,y,-0.5],[0.,y,0.5]]);
+        let j = 2*i;
+        if i>0 { faces.extend([[j-2,j-1,j],[j,j-1,j+1]]); }
+    }
+    let j = vertices.len();
+    vertices.extend([[-3.,0.,-1.],[-3.,0.,1.],[3.,0.,1.],[3.,0.,-1.]]);
+    faces.extend([[j,j+1,j+2],[j,j+2,j+3]]);
+    let deck = geometry::FixedGeometry::test_triangles(vertices,faces);
+    for (a,b,n) in [(&foot,&deck,[0.,1.,0.]),(&deck,&foot,[0.,-1.,0.])] {
+        let face = mesh_pair_face(a,b,[2.,0.,0.],n);
+        assert!((face.area-2.).abs()<1e-7,"area {}",face.area);
+        assert!(len3(face.point)<1e-7);
+    }
 }
 
 #[test]
