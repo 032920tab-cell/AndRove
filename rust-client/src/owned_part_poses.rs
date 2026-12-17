@@ -255,15 +255,9 @@ impl OwnedPartPoses {
                 }
                 parts.map(|part|part.map(|id|shared_node_id(view,id)))
             } else {
-                // Use the same endpoint precedence as the received weld solver.
-                [("Part0","Part0Internal"),("Part1","Part1Internal")].map(|(name,internal)| {
-                    let endpoint = |key| {
-                        let v = node.property(key)?;
-                        Some(shared_node_id(view, v.get("$ref")?.as_str()?))
-                    };
-                    if node.class_name() == "WeldConstraint" {
-                        endpoint(internal).or_else(|| endpoint(name))
-                    } else { endpoint(name) }
+                received::joint_keys(&node).map(|key| {
+                    let v = node.property(key)?;
+                    Some(shared_node_id(view, v.get("$ref")?.as_str()?))
                 })
             };
             if !inactive_link(view,node.id(),&parts,legacy) {

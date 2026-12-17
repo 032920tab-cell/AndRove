@@ -2270,9 +2270,10 @@ fn weld_offset(view: &WorldView, parents: &HashMap<String, String>, node: &ReadO
         }
         (a, b, frame_mul(first, frame_inverse(second)))
     } else if node.class_name() == "WeldConstraint" {
+        let [first, second] = received::joint_keys(node);
         (
-            reference("Part0Internal").or_else(|| reference("Part0"))?,
-            reference("Part1Internal").or_else(|| reference("Part1"))?,
+            reference(first)?,
+            reference(second)?,
             weld_frame(node.property("CFrame0")?)?,
         )
     } else {
@@ -7935,6 +7936,12 @@ mod tests {
             (12,json!({"Part0Internal":{"$ref":"1:30"},"Part1Internal":{"$ref":"1:42"}}),33.),
             (13,json!({"Enabled":false}),10.),
             (14,json!({"Enabled":true}),33.),
+            (15,json!({"Part1":{"$ref":"1:40"}}),18.),
+            (16,json!({"Part1":null}),10.),
+            (17,json!({"Part1Internal":{"$ref":"1:42"}}),33.),
+            (18,json!({"Part0":null}),10.),
+            (19,json!({"Part0":{"$ref":"1:30"}}),33.),
+            (20,json!({"Part0Internal":null}),10.),
         ] {
             world.apply_delta(&json!({"version":1,"delta":true,"sequence":seq,"actions":[
                 {"kind":"set","sequence":seq,"id":"1:41","fields":fields}

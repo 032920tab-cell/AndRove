@@ -2266,7 +2266,9 @@ fn apply_set_to_record<'a>(
     let mut revision_keys = Vec::new();
     for key in fields.keys() {
         let material_override = changed.class_name.as_ref() == "MaterialService" && key.ends_with("Name");
-        if !crate::lightweight::omitted(key) && (is_revision_tracked_property(key) || material_override) {
+        let weld_endpoint = changed.class_name.as_ref() == "WeldConstraint"
+            && matches!(key.as_str(), "Part0" | "Part1" | "Part0Internal" | "Part1Internal");
+        if !crate::lightweight::omitted(key) && (is_revision_tracked_property(key) || material_override || weld_endpoint) {
             revision_keys.push(key);
         }
     }

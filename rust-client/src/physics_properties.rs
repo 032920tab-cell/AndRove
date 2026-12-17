@@ -16,6 +16,16 @@ pub(crate) fn latest_key<'a>(node: &ReadOnlyNode, public: &'a str, wire: &'a str
     if revision(wire) > revision(public) { wire } else { public }
 }
 
+// Preserve internal endpoint precedence on ties. Select the key before
+// decoding the reference: an explicit null disconnects the old endpoint.
+pub(crate) fn joint_keys(node: &ReadOnlyNode) -> [&'static str; 2] {
+    if node.class_name() == "WeldConstraint" {
+        [latest_key(node, "Part0Internal", "Part0"), latest_key(node, "Part1Internal", "Part1")]
+    } else {
+        ["Part0", "Part1"]
+    }
+}
+
 fn constructors() -> &'static Value {
     static VALUES: OnceLock<Value> = OnceLock::new();
     VALUES.get_or_init(|| {

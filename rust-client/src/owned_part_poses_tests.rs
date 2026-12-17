@@ -495,6 +495,10 @@ fn nested_constraint_and_internal_weld_endpoints_follow_rebinding() {
         (17,"weld",json!({"Part0Internal":{"$ref":"1:7"}}),vec!["1:7","1:8"]),
         (18,"weld",json!({"Part0Internal":null}),vec!["1:8"]),
         (19,"weld",json!({"Part1Internal":{"$ref":"1:7"}}),vec!["1:7","1:8"]),
+        (20,"weld",json!({"Part1":null}),vec!["1:8"]),
+        (21,"weld",json!({"Part0":{"$ref":"1:7"}}),vec!["1:7","1:8"]),
+        (22,"weld",json!({"Part0Internal":null}),vec!["1:8"]),
+        (23,"weld",json!({"Part1Internal":{"$ref":"1:7"}}),vec!["1:7","1:8"]),
     ] {
         let delta = json!({"version":1,"delta":true,"sequence":seq,"actions":[
             {"kind":"set","sequence":seq,"id":id,"fields":fields}
