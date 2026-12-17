@@ -4286,6 +4286,16 @@ fn gui_service_select(
     Ok(mlua::MultiValue::new())
 }
 
+pub(super) fn touch_hits_gui(ctx:&WorldRef,point:[f64;2])->bool {
+    let roots=display_roots(ctx);
+    if roots.is_empty() {return false;}
+    let display=DisplayInfo::from_world(&ctx.borrow());
+    with_layout_scratch(|scratch|{
+        collect_layers(ctx,&roots,display,Some(point),scratch);
+        !scratch.hits.is_empty()
+    })
+}
+
 /// Overlapping GUI objects at a screen point, topmost first (by display order,
 /// ZIndexBehavior, and creation/layout order).
 fn gui_objects_at_position(

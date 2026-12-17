@@ -17,6 +17,8 @@ mod tests;
 mod gamepads;
 #[path = "input_pinch.rs"]
 mod pinch;
+#[path = "input_gestures.rs"]
+mod gestures;
 #[path = "drag_detector.rs"]
 mod drag;
 #[cfg(test)]
@@ -75,6 +77,7 @@ struct InputState {
     pointer_dt: Option<f64>,
     pinch: pinch::Tracker,
     pan: Option<Box<pinch::Pan>>,
+    gesture: Option<Box<gestures::Gesture>>,
     next_id: u64,
     next_press: u64,
     properties: BTreeMap<String, Json>,
@@ -983,6 +986,7 @@ fn action_with_origin(
             let state=state(lua)?;
             let dt=state.borrow().pointer_dt.unwrap_or(1./60.);
             if let Some(slot)=touch_slot {
+                gestures::update(lua,ctx,&sid,&state,slot,&event)?;
                 if super::signals::has_listeners(lua,ctx,&sid,"TouchPan")? {
                     let pan=state.borrow_mut().pan.get_or_insert_with(Default::default)
                         .update(slot,&event,dt);
@@ -2247,6 +2251,7 @@ fn start_playback(lua: &Lua, ctx: &WorldRef, content: &str) -> mlua::Result<()> 
 /// due events are dispatched in one tick so a malformed/large recording cannot
 /// monopolize a frame.
 pub fn step(lua: &Lua, ctx: &WorldRef, now: Instant, _vm_started: Instant) -> mlua::Result<()> {
+    gestures::tick(lua,ctx,now)?;
     {
         let state=state(lua)?;
         let mut s=state.borrow_mut();

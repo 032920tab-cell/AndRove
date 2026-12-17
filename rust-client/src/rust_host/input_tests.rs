@@ -37,6 +37,55 @@ fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<SchedulerRef> {
 }
 
 #[test]
+fn touch_gestures_distinguish_taps_swipes_holds_and_cancel() -> mlua::Result<()> {
+    let lua=Lua::new();
+    let ctx=fixture();
+    let sched=Rc::new(RefCell::new(Scheduler::new()));
+    scheduler::install(&lua,&sched)?;
+    crate::rust_host::install_bindings(&lua,&ctx)?;
+    input::update_capabilities(&lua,&json!({"TouchEnabled":true}))?;
+    lua.load(r#"
+        data={}
+        for _,name in {"TouchTap","TouchTapInWorld","TouchDrag","TouchSwipe","TouchLongPress"} do
+            data[name]={}
+            game:GetService("UserInputService")[name]:Connect(function(...)
+                table.insert(data[name],{...})
+            end)
+        end
+    "#).exec()?;
+    let touch=|id:&str,phase:&str,x:i32,processed:bool|input::action(&lua,&ctx,&json!([{
+        "input_type":"Touch","phase":phase,"input_id":id,"position":[x,40,0],"processed":processed
+    }]));
+    for processed in [false,true] {
+        touch("a","begin",20,processed)?;
+        touch("a","end",21,false)?;
+    }
+    touch("a","begin",20,false)?;
+    touch("a","change",80,false)?;
+    touch("a","end",90,false)?;
+    for (id,x) in [("a",120),("b",100)] {touch(id,"begin",x,false)?;}
+    for (id,x) in [("a",40),("b",20)] {touch(id,"change",x,false)?;}
+    for (id,x) in [("a",40),("b",20)] {touch(id,"end",x,false)?;}
+    touch("a","begin",20,false)?;
+    touch("a","cancel",20,false)?;
+    touch("a","begin",35,false)?;
+    let now=Instant::now();
+    input::step(&lua,&ctx,now+Duration::from_secs(1),now)?;
+    input::step(&lua,&ctx,now+Duration::from_secs(2),now)?;
+    touch("a","end",35,false)?;
+    scheduler::step(&lua,&sched,Instant::now(),Duration::from_millis(100));
+    lua.load(r#"
+        assert(#data.TouchTap==2 and data.TouchTap[2][2])
+        assert(#data.TouchTapInWorld==1 and data.TouchTapInWorld[1][1]==Vector2.new(21,40))
+        assert(#data.TouchDrag==1 and data.TouchDrag[1][1]==Enum.SwipeDirection.Right)
+        assert(#data.TouchSwipe==2 and data.TouchSwipe[2][2]==2)
+        assert(data.TouchSwipe[2][1]==Enum.SwipeDirection.Left)
+        assert(#data.TouchLongPress==2 and data.TouchLongPress[1][2]==Enum.UserInputState.Begin)
+        assert(data.TouchLongPress[2][2]==Enum.UserInputState.End)
+    "#).exec()
+}
+
+#[test]
 fn touch_rotation_wraps_and_pan_rebases_when_contacts_change() -> mlua::Result<()> {
     let lua=Lua::new();
     let ctx=fixture();

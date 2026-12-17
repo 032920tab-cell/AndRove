@@ -20,6 +20,16 @@ fn snapshot() -> WorldRef {
 }
 
 #[test]
+fn touch_world_hit_excludes_visible_panels_only() {
+    let ctx=snapshot();
+    assert!(touch_hits_gui(&ctx,[400.,310.]));
+    assert!(!touch_hits_gui(&ctx,[40.,60.]));
+    ctx.borrow_mut().nodes.get_mut("frame").unwrap().local_overrides
+        .insert("Visible".into(),json!(false));
+    assert!(!touch_hits_gui(&ctx,[400.,310.]));
+}
+
+#[test]
 fn terrain_and_player_projection_follow_topology_and_missing_services() {
     let ctx = snapshot();
     let first = render(&ctx).unwrap();
