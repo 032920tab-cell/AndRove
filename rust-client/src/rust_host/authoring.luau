@@ -44,33 +44,37 @@ function M.Sit(seat,h)
     weld.C1=CFrame.new(0,-root.Size.Y/2,0)
     weld.Part0,weld.Part1=seat,root
     weld.Parent=seat
-    set(seat,"Occupant",h)
-    set(h,"SeatPart",seat)
-    set(h,"Sit",true)
+    -- Parenting the weld synchronizes both references and emits Seated.
     local listeners={}
-    local function release()
+    local function disconnect()
         if not table.isfrozen(listeners) then
             table.freeze(listeners)
             for _,c in listeners do c:Disconnect() end
-            if weld.Parent then weld:Destroy() end
-            pcall(function()
-                if seat.Occupant==h then set(seat,"Occupant",nil) end
-            end)
-            pcall(function()
-                if h.SeatPart==seat then
-                    set(h,"SeatPart",nil)
-                    set(h,"Sit",false)
-                    fire(h,"Seated",false,nil)
-                end
-            end)
         end
     end
-    table.insert(listeners,weld.Destroying:Connect(release))
-    table.insert(listeners,h.Destroying:Connect(release))
+    local function originalWeld()
+        return weld.Parent==seat and weld.Name=="SeatWeld" and weld.Part0==seat and weld.Part1==root
+    end
+    local function stillAssigned()
+        return originalWeld() and seat.Occupant==h
+    end
+    local function release()
+        if table.isfrozen(listeners) then return end
+        disconnect()
+        if stillAssigned() then weld:Destroy() end
+    end
+    table.insert(listeners,weld.Destroying:Connect(disconnect))
+    table.insert(listeners,weld.Changed:Connect(function(key)
+        if (key=="Parent" or key=="Name" or key=="Part0" or key=="Part1") and not stillAssigned() then disconnect() end
+    end))
+    table.insert(listeners,h.Destroying:Connect(function()
+        if table.isfrozen(listeners) then return end
+        disconnect()
+        if originalWeld() and not seat.Occupant then weld:Destroy() end
+    end))
     table.insert(listeners,h:GetPropertyChangedSignal("Sit"):Connect(function() if not h.Sit then release() end end))
     table.insert(listeners,h:GetPropertyChangedSignal("Jump"):Connect(function() if h.Jump then release() end end))
     table.insert(listeners,seat:GetPropertyChangedSignal("Disabled"):Connect(function() if seat.Disabled then release() end end))
-    fire(h,"Seated",true,seat)
 end
 
 local function label(d,l)

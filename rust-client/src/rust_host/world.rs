@@ -6309,6 +6309,7 @@ fn hierarchy_changed(
     super::player_lifecycle::local_parent(lua, ctx, id, old.clone(), new.clone())?;
     super::collection_events::parent_changed(lua, ctx, id, old.clone(), new.clone())?;
     super::styling::parent_changed(lua, ctx, id, old.as_deref(), new.as_deref())?;
+    super::seats::local_edit(lua, ctx, id, old.as_deref())?;
     super::hierarchy_events::local_parent(lua, ctx, id, old, new)
 }
 
@@ -6790,6 +6791,9 @@ fn set_property_value_watched(
         derived_changed(lua, true)?;
         if key == "Source" && class.as_deref() == Some("CustomEventReceiver") {
             super::custom_events::changed(lua, ctx, id, old_value.as_ref(), &value)?;
+        }
+        if class.as_deref() == Some("Weld") && matches!(key, "Part0" | "Part1" | "Name") {
+            super::seats::local_edit(lua, ctx, id, None)?;
         }
         emit_property_changed(lua, ctx, id, key)?;
         derived_changed(lua, false)?;
@@ -8583,6 +8587,7 @@ pub(super) fn destroy_with_journal(lua: &Lua, ctx: &WorldRef, root_id: &str, jou
     super::custom_events::destroying(lua, ctx, &seen)?;
     let character_candidates = removes_model.then_some(seen);
     let wiring = super::audio_wiring::before_destroy(lua, ctx, &selected);
+    let seats = super::seats::before_destroy(lua, ctx, &selected);
     let actor_internal_revision = journal && uses_actor_namespace(ctx);
     let base_revisions = if actor_internal_revision {
         let world = ctx.borrow();
@@ -8696,6 +8701,7 @@ pub(super) fn destroy_with_journal(lua: &Lua, ctx: &WorldRef, root_id: &str, jou
         ctx.borrow_mut().nodes.destroy_by_script(id);
     }
     super::gc_pacing::note_removed(lua, selected.len());
+    super::seats::sync_changed(lua, ctx, seats)?;
     {
         // Only a subtree holding a script or an Actor changes which scripts run (games
         // that create and destroy parts every frame made every runnable cache rescan).

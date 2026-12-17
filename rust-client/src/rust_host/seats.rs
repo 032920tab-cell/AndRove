@@ -51,7 +51,9 @@ fn humanoid_of(ctx: &WorldRef, part: &str, watched: &mut Vec<String>) -> Option<
 /// The Humanoid the seat's SeatWeld holds: the character of the weld's part
 /// that is not the seat.
 fn welded_humanoid(ctx: &WorldRef, seat: &str, watched: &mut Vec<String>) -> Option<String> {
+    let local = ctx.borrow().nodes.server_owned(seat) == Some(false);
     world::children(ctx, seat).into_iter().find_map(|child| {
+        if ctx.borrow().nodes.server_owned(&child) != Some(!local) { return None; }
         if !world::is_a(ctx, &child, "Weld") || !ctx.borrow().nodes.name_matches(&child, SEAT_WELD) {
             return None;
         }
@@ -62,7 +64,8 @@ fn welded_humanoid(ctx: &WorldRef, seat: &str, watched: &mut Vec<String>) -> Opt
             (Some(p0), Some(p1)) if p1 == seat => Some(p0.to_owned()),
             _ => None,
         }?;
-        humanoid_of(ctx, &other, watched)
+        watched.push(child);
+        humanoid_of(ctx, &other, watched).filter(|id| !local || ctx.borrow().nodes.server_owned(id) == Some(false))
     })
 }
 
@@ -201,6 +204,9 @@ fn enter(lua: &Lua, ctx: &WorldRef, seat: &str, humanoid: &str) -> mlua::Result<
             humanoid_state::emit(lua, ctx, humanoid, old.or(Some(8)), 13)?;
         }
     } else {
+        if ctx.borrow().nodes.server_owned(humanoid) == Some(false) {
+            set(lua, ctx, humanoid, "Sit", Json::Bool(true))?;
+        }
         let seat_value = world::instance(lua, ctx, seat)?;
         signals::fire(lua, ctx, humanoid, "Seated", MultiValue::from_vec(vec![Value::Boolean(true), seat_value]))?;
     }
@@ -236,6 +242,9 @@ fn leave(lua: &Lua, ctx: &WorldRef, seat: &str, humanoid: &str) -> mlua::Result<
             super::movement::end_sit(lua, ctx, humanoid)?;
         } else {
             set(lua, ctx, humanoid, "SeatPart", Json::Null)?;
+            if ctx.borrow().nodes.server_owned(humanoid) == Some(false) {
+                set(lua, ctx, humanoid, "Sit", Json::Bool(false))?;
+            }
             signals::fire(lua, ctx, humanoid, "Seated", MultiValue::from_vec(vec![Value::Boolean(false), Value::Nil]))?;
         }
     }
@@ -409,6 +418,49 @@ fn weld_seat(ctx: &WorldRef, weld: &str) -> Option<String> {
     is_seat(ctx, &parent).then_some(parent)
 }
 
+// A script-created weld may only assign a locally constructed seat.
+pub(super) fn local_edit(lua: &Lua, ctx: &WorldRef, id: &str, old: Option<&str>) -> mlua::Result<()> {
+    let mut seats = Vec::new();
+    {
+        let w = ctx.borrow();
+        let class = w.nodes.live_class_name(id);
+        if class != Some("Weld") && lua.app_data_ref::<SeatLinks>().is_none() { return Ok(()); }
+        if w.nodes.server_owned(id) != Some(false) { return Ok(()); }
+        if class == Some("Weld") {
+            let current = w.nodes.live_parent_str(id);
+            for parent in old.into_iter().chain(current.as_deref()) {
+                if w.nodes.server_owned(parent) == Some(false) && is_seat(ctx, parent) {
+                    seats.push(parent.to_owned());
+                }
+            }
+        }
+        let key = std::rc::Rc::as_ptr(ctx) as usize;
+        if let Some(all) = lua.app_data_ref::<SeatLinks>() {
+            if let Some(links) = all.0.get(&key) {
+                seats.extend(links.by_target.get(id).into_iter().flatten().cloned());
+                if class == Some("Humanoid") {
+                    if let Some(parent) = w.nodes.live_parent_str(id) {
+                        seats.extend(links.by_target.get(parent.as_ref()).into_iter().flatten().cloned());
+                    }
+                }
+            }
+        }
+    }
+    sync_changed(lua, ctx, seats)
+}
+
+pub(super) fn before_destroy(lua: &Lua, ctx: &WorldRef, ids: &[String]) -> Vec<String> {
+    let key = std::rc::Rc::as_ptr(ctx) as usize;
+    let Some(all) = lua.app_data_ref::<SeatLinks>() else { return Vec::new() };
+    let Some(links) = all.0.get(&key) else { return Vec::new() };
+    let mut seats = Vec::new();
+    for id in ids {
+        if links.by_seat.contains_key(id) { seats.push(id.clone()); }
+        seats.extend(links.by_target.get(id).into_iter().flatten().cloned());
+    }
+    seats
+}
+
 /// Before a received delta applies: the seats whose SeatWeld it may move or
 /// remove (their old parent is gone afterwards).
 pub(super) fn prepare(lua: &Lua, ctx: &WorldRef, actions: &[Json], previous: u64,
@@ -488,6 +540,10 @@ pub(super) fn after_delta(
         }
     }
     drop(all);
+    sync_changed(lua, ctx, seats)
+}
+
+pub(super) fn sync_changed(lua: &Lua, ctx: &WorldRef, mut seats: Vec<String>) -> mlua::Result<()> {
     if seats.is_empty() {
         return Ok(());
     }

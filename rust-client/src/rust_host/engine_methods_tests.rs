@@ -163,6 +163,82 @@ fn query_layer_and_route_video() -> Result<()> {
 }
 
 #[test]
+fn script_built_seat_weld_tracks_its_endpoints_and_parent() -> Result<()> {
+    let (lua, _world) = setup()?;
+    lua.load(r#"
+        local seat=Instance.new("Seat",workspace)
+        local second=Instance.new("VehicleSeat",workspace)
+        local m=Instance.new("Model",workspace)
+        local h=Instance.new("Humanoid",m)
+        local root=Instance.new("Part",m)
+        root.Name="HumanoidRootPart"
+        local weld=Instance.new("Weld",seat)
+        weld.Name="SeatWeld"
+        weld.Part0=seat
+        assert(not seat.Occupant)
+        weld.Part1=root
+        assert(seat.Occupant==h and h.SeatPart==seat and h.Sit, "late endpoint")
+        weld.Name="Other"
+        assert(not seat.Occupant and not h.SeatPart and not h.Sit)
+        weld.Name="SeatWeld"
+        assert(seat.Occupant==h)
+        weld.Parent=second
+        assert(not seat.Occupant and not second.Occupant and not h.SeatPart)
+        weld.Part0=second
+        assert(second.Occupant==h and h.SeatPart==second)
+        weld:Destroy()
+        assert(not h.Sit and not second.Occupant and not h.SeatPart)
+    "#).exec()
+}
+
+#[test]
+fn reassigned_sit_weld_survives_the_previous_rider_standing() -> Result<()> {
+    let (lua, _world) = setup()?;
+    let s = scheduler_for(&lua)?;
+    lua.load(r#"
+        local function rider()
+            local m=Instance.new("Model",workspace)
+            local h=Instance.new("Humanoid",m)
+            local root=Instance.new("Part",m)
+            root.Name="HumanoidRootPart"
+            return h,root
+        end
+        seat=Instance.new("Seat",workspace)
+        old=rider()
+        new,root=rider()
+        events={}
+        old.Seated:Connect(function(active) table.insert(events,tostring(active)) end)
+        seat:Sit(old)
+        seat.SeatWeld.Part1=root
+        old.Jump=true
+    "#).exec()?;
+    tick(&lua, &s);
+    lua.load(r#"
+        assert(table.concat(events,",")=="true,false",table.concat(events,","))
+        assert(seat.SeatWeld.Part1==root and seat.Occupant==new and new.SeatPart==seat)
+        assert(not old.Sit and not old.SeatPart)
+    "#).exec()
+}
+
+#[test]
+fn destroying_local_rider_removes_generated_weld() -> Result<()> {
+    let (lua, _world) = setup()?;
+    let s = scheduler_for(&lua)?;
+    lua.load(r#"
+        seat=Instance.new("Seat",workspace)
+        local m=Instance.new("Model",workspace)
+        local h=Instance.new("Humanoid",m)
+        Instance.new("Part",m).Name="HumanoidRootPart"
+        seat:Sit(h)
+        assert(seat.Occupant==h)
+        h:Destroy()
+        assert(not seat.Occupant)
+    "#).exec()?;
+    tick(&lua, &s);
+    lua.load("assert(not seat:FindFirstChild('SeatWeld'))").exec()
+}
+
+#[test]
 fn local_seating_creates_a_real_weld() -> Result<()> {
     let (lua, _world) = setup()?;
     let s = scheduler_for(&lua)?;
