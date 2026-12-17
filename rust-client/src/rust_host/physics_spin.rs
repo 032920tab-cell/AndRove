@@ -2136,6 +2136,26 @@ fn moving_mesh_glancing_contacts_choose_the_first_closing_piece() {
         if side { pieces.push(block([1.,1.,0.],[1.,1.,4.])); }
         let mesh = geometry::FixedGeometry::from_hulls(pieces);
         let expected = if side {2./1200.} else {0.0025};
+        // Remaining exactly tangent to the floor must not mask the wall.
+        for source in [None,Some(&body)] {
+            let slider = flight([-2.,1.,0.],[1.;3],[1200.,0.,0.],[0.;3]);
+            let hit = cast_mesh(slider,&mesh,h,None,source).expect("tangent floor");
+            let moving = Flight {linear:add3(slider.linear,platform.linear),..slider};
+            let relative = cast_mesh(platform,&mesh,h,Some(moving),source).expect("moving tangent floor");
+            if side {
+                let (t,face) = hit.expect("wall after floor");
+                assert!((t-expected).abs()<1e-7 && face.normal[0]< -0.999);
+                let (t,face) = relative.expect("moving wall after floor");
+                assert!((t-expected).abs()<1e-7 && face.normal[0]>0.999);
+                let touching = flight([0.,1.,0.],[1.;3],slider.linear,[0.;3]);
+                let (t,face) = cast_mesh(touching,&mesh,h,None,source)
+                    .expect("tangent floor at wall").expect("immediate wall impact");
+                assert_eq!(t,0.);
+                assert!(face.normal[0]< -0.999);
+            } else {
+                assert!(hit.is_none() && relative.is_none());
+            }
+        }
         for spin in [0.,30.] {
             if side && spin!=0. { continue; }
             let slider = flight([-2.,1.01,0.],[1.;3],[700.,-2.,0.],[0.,spin,0.]);
@@ -2228,17 +2248,19 @@ fn cast_mesh(
         // Each piece has its own separating plane. Compare safe times
         // (expressed in units of bound * time) before picking a witness:
         // a farther piece can close much faster than the nearest one.
-        let travel = |gap:f64, normal:[f64;3]| {
-            if gap <= 1e-7 { return gap; }
+        let closing_speed = |normal:[f64;3]| {
             let (axis,linear,tip) = if let Some(b) = other {
                 let axis = mul_mat_vec(&pose.rotation,normal);
                 (axis,sub3(flight.linear,b.linear),b.projected_tip_bound(axis))
             } else {
                 (scale3(normal,-1.),flight.linear,0.)
             };
-            let closing = dot3(linear,axis) + flight.projected_tip_bound(axis) + tip;
-            if closing >= bound*0.5 { return gap; }
+            dot3(linear,axis) + flight.projected_tip_bound(axis) + tip
+        };
+        let travel = |gap:f64, normal:[f64;3]| {
+            let closing = closing_speed(normal);
             if closing <= 0. { return f64::INFINITY; }
+            if gap <= 1e-7 || closing >= bound*0.5 { return gap; }
             // Stop just shy of contact to preserve the incoming normal.
             ((gap-5e-8)*bound/closing).max(gap)
         };
@@ -2280,9 +2302,14 @@ fn cast_mesh(
                     }
                     _ => before,
                 };
+                // Recover the nearest incoming face in distance units. A
+                // tangent support must not hide it during the reverse probe.
+                let incoming = |gap:f64, normal:[f64;3]| {
+                    if closing_speed(normal) <= 0. { f64::INFINITY } else { gap }
+                };
                 let query = match source {
-                    Some(m) => mesh.mesh_gap(&m.at_pose(&before), 2. * bound * probe, &mut work, None),
-                    None => mesh.motion_gap(&before, 2. * bound * probe, &mut work, None, None),
+                    Some(m) => mesh.mesh_gap(&m.at_pose(&before), 2. * bound * probe, &mut work, Some(&incoming)),
+                    None => mesh.motion_gap(&before, 2. * bound * probe, &mut work, None, Some(&incoming)),
                 };
                 if let Some((_, _, point, normal)) = query.map_err(|_| ())? {
                     if normal != [0.; 3] {

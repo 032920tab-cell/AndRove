@@ -98,6 +98,25 @@ struct Bounds {
     high: V3,
 }
 impl Bounds {
+    // A zero-distance simplex has no reliable normal. An interval boundary
+    // can still certify a supporting plane. Ignore that pair only when the
+    // motion bound rules out approach for the entire remaining sweep.
+    fn stays_separated(self, other: Self, travel: Option<&dyn Fn(f64,V3)->f64>) -> bool {
+        let Some(budget) = travel else { return false };
+        for i in 0..3 {
+            let mut axis = [0.;3];
+            axis[i] = if self.low[i] >= other.high[i] && self.high[i] > other.low[i] {
+                1.
+            } else if self.high[i] <= other.low[i] && self.low[i] < other.high[i] {
+                -1.
+            } else {
+                continue;
+            };
+            if budget(0.,axis) == f64::INFINITY { return true; }
+        }
+        false
+    }
+
     fn from_support(support: impl Fn(V3) -> V3) -> Self {
         let mut result = Self {
             low: [0.; 3],
@@ -2078,12 +2097,14 @@ impl FixedGeometry {
             for j in index.query(bounds, margin, self.0.piece_count(), work)? {
                 charge(work, 1)?;
                 let piece = self.0.piece(j);
-                if !bounds.overlaps(piece.bounds(), margin) { continue; }
+                let fixed = piece.bounds();
+                if !bounds.overlaps(fixed, margin) { continue; }
                 let support = |axis| {
                     let target = piece.support(scale3(axis, -1.));
                     CastVertex { delta: sub3(moving.support(axis), target), target }
                 };
                 let closest = cast_distance(support, work)?;
+                if closest.distance <= 1e-7 && bounds.stays_separated(fixed, travel) { continue; }
                 if closest.distance <= CONTACT_EPS {
                     return Ok(Some((0., closest.distance, closest.target, [0.; 3])));
                 }
@@ -2637,7 +2658,8 @@ impl FixedGeometry {
         for index in 0..self.0.piece_count() {
             charge(work, 1)?;
             let piece = self.0.piece(index);
-            if !body.bounds.overlaps(piece.bounds(), margin) {
+            let fixed = piece.bounds();
+            if !body.bounds.overlaps(fixed, margin) {
                 continue;
             }
             let support = |axis| {
@@ -2645,6 +2667,7 @@ impl FixedGeometry {
                 CastVertex { delta: sub3(moving.support(axis), target), target }
             };
             let closest = cast_distance(support, work)?;
+            if closest.distance <= 1e-7 && body.bounds.stays_separated(fixed, travel) { continue; }
             if closest.distance <= CONTACT_EPS {
                 return Ok(Some((0., closest.distance, closest.target, [0.; 3])));
             }
