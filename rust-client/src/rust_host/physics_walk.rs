@@ -660,15 +660,29 @@ impl Walk {
         [direction[0], 0., direction[2]]
     }
 
-    pub(super) fn check_moving_goal(&mut self, from: [f64; 3], to: [f64; 3], arc: &[(f64, [f64; 3])]) {
-        // Preserve planar flyby detection on curved paths and rebounds.
-        // A straight descent or a resting target still needs height overlap.
-        let flyby = arc.iter().any(|(_, [x, _, z])| x.abs() > 1e-6 || z.abs() > 1e-6);
+    pub(super) fn check_moving_goal(
+        &mut self, from: [f64; 3], to: [f64; 3], arc: &[(f64, [f64; 3])], split: bool,
+    ) {
+        // Preserve planar flybys for impact-driven changes of direction,
+        // not for ordinary subdivisions of a rotating offset.
+        let flyby = split && arc.iter().any(|(_, [x, _, z])| x.abs() > 1e-6 || z.abs() > 1e-6);
         let mut last = from;
         for &(t, bend) in arc {
             let point = add3(add3(from, scale3(sub3(to, from), t)), bend);
             self.check_goal(last, point, flyby);
             if self.outcome.is_some() {
+                return;
+            }
+            // At a reversal the closest point can be the shared endpoint,
+            // outside the interior projections of both neighboring segments.
+            let reached = if self.motion.state == motion::SWIMMING {
+                dot3(point, point) <= MOVE_TO_ARRIVAL_RADIUS * MOVE_TO_ARRIVAL_RADIUS
+            } else {
+                !walk_goal_pending(point[1], self.goal_feet, self.climbing_goal, self.motion.grounded)
+                    && point[0].hypot(point[2]) <= MOVE_TO_ARRIVAL_RADIUS
+            };
+            if reached {
+                self.finish_goal(true);
                 return;
             }
             last = point;

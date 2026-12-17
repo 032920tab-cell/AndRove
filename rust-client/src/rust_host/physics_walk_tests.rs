@@ -719,6 +719,41 @@ fn moving_goal_follows_wall_rebound_even_without_touch_events() {
 }
 
 #[test]
+fn moving_goal_orbit_checks_height_at_the_crossing() {
+    for height in [3, 20] {
+        run(&format!(r#"
+            workspace.Gravity=0
+            local target=block(0,{height},10,1,1,1)
+            target.CanCollide=false
+            target.CanTouch=false
+            target.Anchored=false
+            target.AssemblyAngularVelocity=v(0,120*math.pi,0)
+            h:MoveTo(v(10,{height},10),target)
+            workspace:StepPhysics(1/60)
+            assert((h.MoveDirection==Vector3.zero)==({height}==3),"wrong orbit height")
+        "#));
+    }
+}
+
+#[test]
+fn moving_goal_turns_around_inside_the_arrival_radius() {
+    run(r#"
+        workspace.Gravity=0
+        local target=block(4,3,5,1,1,1)
+        target.Anchored=false
+        target.CanTouch=false
+        local wall=block(0,3,5,1,6,2)
+        wall.CustomPhysicalProperties=PhysicalProperties.new(1,0,1)
+        target.CustomPhysicalProperties=wall.CustomPhysicalProperties
+        target.AssemblyLinearVelocity=v(-360,0,0)
+        h:MoveTo(v(4,3,0),target)
+        workspace:StepPhysics(1/60)
+        assert(math.abs(target.Position.X-4)<.01,tostring(target.Position))
+        assert(h.MoveDirection==Vector3.zero,"missed closest approach at impact")
+    "#);
+}
+
+#[test]
 fn moving_goal_checks_the_rotated_offset_not_the_chord() {
     run(r#"
         workspace.Gravity=0

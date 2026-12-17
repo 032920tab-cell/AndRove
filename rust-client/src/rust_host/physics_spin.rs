@@ -90,6 +90,13 @@ pub(super) fn waypoint(b: &mut SimulatedAssembly, time: f64) {
         .push(step);
 }
 
+// Intermediate solver endpoints split the physical flight. Samples used
+// only to approximate a rotating offset do not count as impacts.
+pub(super) fn split_flight(body: &SimulatedAssembly, h: f64) -> bool {
+    body.arcs.as_ref().and_then(|path| path.first())
+        .is_some_and(|step| step.start + step.duration < h * (1. - 1e-12))
+}
+
 // Replay the solver's individual flights. A contact can change both
 // translation and spin, including on a sphere with no rotating geometry.
 pub(super) fn goal_breakpoints(

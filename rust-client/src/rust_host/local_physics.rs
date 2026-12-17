@@ -4987,10 +4987,11 @@ fn run_simulation(
             let body = &assemblies[*target];
             let current = add3(body.pos, mul_mat_vec(&body.rot, *offset));
             spin::goal_breakpoints(body, *offset, *previous, current, h, arc);
+            let split = spin::split_flight(body, h);
             let rider = &mut assemblies[*walker];
             if let Some(walk) = &mut rider.walk {
                 if walk.outcome.is_none() {
-                    walk.check_moving_goal(sub3(*previous, rider.step_start), sub3(current, rider.pos), arc);
+                    walk.check_moving_goal(sub3(*previous, rider.step_start), sub3(current, rider.pos), arc, split);
                     walk.moving_point = Some(current);
                 }
             }
