@@ -28,9 +28,17 @@ struct State {
 }
 type Shared = Rc<RefCell<State>>;
 pub(super) fn visit_samples(lua: &Lua, mut visit: impl FnMut(&Rc<Pcm>)) {
-    let Some(shared) = lua.app_data_ref::<Shared>() else { return };
-    let Ok(state) = shared.try_borrow() else { return };
-    for pcm in state.takes.values().filter_map(|take| take.samples.as_ref()) {
+    let Some(shared) = lua.app_data_ref::<Shared>() else {
+        return;
+    };
+    let Ok(state) = shared.try_borrow() else {
+        return;
+    };
+    for pcm in state
+        .takes
+        .values()
+        .filter_map(|take| take.samples.as_ref())
+    {
         visit(pcm);
     }
     for (_, pcm) in &state.playback {
@@ -296,7 +304,10 @@ pub(in crate::rust_host::playback) fn record(
             continue;
         };
         let count = frames.min(LIMIT - take.len());
-        let cost = inputs.iter().map(|(_, _, filters)| 1 + 4 * filters.len()).sum::<usize>();
+        let cost = inputs
+            .iter()
+            .map(|(_, _, filters)| 1 + 4 * filters.len())
+            .sum::<usize>();
         work = work.saturating_add(count * cost.max(1));
         if work > 16 * 1024 * 1024 {
             drop(data);
@@ -316,34 +327,43 @@ pub(in crate::rust_host::playback) fn record(
                 inputs
                     .iter()
                     .enumerate()
-                    .filter_map(move |(i, (id, gain, _))| Input::new(m, id, *gain).map(|src| (i, src)))
+                    .filter_map(move |(i, (id, gain, _))| {
+                        Input::new(m, id, *gain).map(|src| (i, src))
+                    })
             })
             .collect();
         for offset in (0..count).step_by(CHUNK) {
             let n = (count - offset).min(CHUNK);
             let mut mix = [0.; CHUNK];
-            let mut scratch = [0.; CHUNK];
-            let mut players = sources.iter_mut().peekable();
-            let mut speech = speech_inputs.iter().peekable();
-            for (i, (id, _, filters)) in inputs.iter().enumerate() {
-                let dest = if filters.is_empty() {
-                    if filtered {
-                        histories[i] = filter::History::default();
-                    }
-                    &mut mix[..n]
-                } else {
-                    scratch[..n].fill(0.);
-                    &mut scratch[..n]
-                };
-                if let Some((_, src)) = players.next_if(|(index, _)| *index == i) {
-                    src.mix(dest, start, offset);
-                } else if let Some((_, src)) = speech.next_if(|(index, _)| *index == i) {
-                    src.mix(dest, offset as isize);
+            if !filtered {
+                for (_, src) in &mut sources {
+                    src.mix(&mut mix[..n], start, offset);
                 }
-                if !filters.is_empty() {
-                    histories[i].apply(id, filters, &mut scratch[..n]);
-                    for j in 0..n {
-                        mix[j] += scratch[j];
+                for (_, src) in &speech_inputs {
+                    src.mix(&mut mix[..n], offset as isize);
+                }
+            } else {
+                let mut scratch = [0.; CHUNK];
+                let mut players = sources.iter_mut().peekable();
+                let mut speech = speech_inputs.iter().peekable();
+                for (i, (id, _, filters)) in inputs.iter().enumerate() {
+                    let dest = if filters.is_empty() {
+                        histories[i] = filter::History::default();
+                        &mut mix[..n]
+                    } else {
+                        scratch[..n].fill(0.);
+                        &mut scratch[..n]
+                    };
+                    if let Some((_, src)) = players.next_if(|(index, _)| *index == i) {
+                        src.mix(dest, start, offset);
+                    } else if let Some((_, src)) = speech.next_if(|(index, _)| *index == i) {
+                        src.mix(dest, offset as isize);
+                    }
+                    if !filters.is_empty() {
+                        histories[i].apply(id, filters, &mut scratch[..n]);
+                        for j in 0..n {
+                            mix[j] += scratch[j];
+                        }
                     }
                 }
             }

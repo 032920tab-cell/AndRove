@@ -173,6 +173,66 @@ fn idle_audio_drops_samples_and_the_last_destroyed_player_releases_the_cache() {
 }
 
 #[test]
+fn equalizer_routes_tone_between_bands_and_records_relative_gain() {
+    let (lua, ctx, _) = setup();
+    lua.load(r#"
+        eq=Instance.new("AudioEqualizer",audio)
+        a=Instance.new("AudioAnalyzer",audio)
+        rec=Instance.new("AudioRecorder",audio)
+        local function wire(s,t)
+            local w=Instance.new("Wire",audio)
+            w.SourceInstance=s;w.TargetInstance=t
+            assert(w.Connected)
+        end
+        wire(p,eq);wire(eq,a);wire(eq,rec)
+        p:Play()
+    "#).exec().unwrap();
+    super::super::step(&lua, &ctx, 0.1).unwrap();
+    lua.load(r#"
+        local dry=a.RmsLevel
+        assert(math.abs(dry-.5/math.sqrt(2))<.002)
+        local function check(db)
+            local measured=20*math.log10(a.RmsLevel/dry)
+            assert(math.abs(measured-db)<.12,tostring(measured))
+        end
+        eq.MidRange=NumberRange.new(0,25000)
+        assert(eq.MidRange==NumberRange.new(200,20000))
+        eq.LowGain=-90
+        eq.HighGain=11
+        assert(eq.LowGain==-80 and eq.HighGain==10)
+        assert(not pcall(function() eq.MidRange=500 end))
+        assert(not pcall(function() eq.MidGain=0/0 end))
+        eq.LowGain,eq.HighGain=0,0
+        eq.MidRange=NumberRange.new(200,12000)
+        eq.MidGain=-6
+        check(-6)
+        eq.MidRange=NumberRange.new(6000,12000)
+        eq.LowGain=3
+        check(3)
+        eq.MidRange=NumberRange.new(200,300)
+        eq.HighGain=-12
+        check(-12)
+        eq.Bypass=true
+        check(0)
+        eq.Bypass=false
+        eq.LowGain=-6
+        eq.HighGain=-6
+        check(-6)
+        eq.LowGain=0
+        eq.HighGain=0
+        eq.MidRange=NumberRange.new(200,12000)
+        rec:RecordAsync()
+    "#).exec().unwrap();
+    super::super::step(&lua, &ctx, 0.125).unwrap();
+    lua.load("rec:Stop()").exec().unwrap();
+    let mut peak = 0;
+    recording::visit_samples(&lua, |pcm| {
+        peak = pcm.samples[4096..].iter().map(|s| s.unsigned_abs()).max().unwrap();
+    });
+    assert!((8100..8300).contains(&peak), "{peak}");
+}
+
+#[test]
 fn filter_response_reaches_analyzer_and_continuous_recording() {
     let (lua, ctx, _) = setup();
     lua.load(r#"

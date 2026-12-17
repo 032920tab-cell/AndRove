@@ -47,6 +47,11 @@ pub(super) fn upstream(lua: &Lua, ctx: &WorldRef, analyzer: &str) -> Option<Vec<
                     chain.extend(filter::Filter::read(ctx, src));
                     stack.push((src, gain, chain));
                 }
+                Some("AudioEqualizer") => {
+                    let mut chain = filters.clone();
+                    let scale = filter::Filter::equalizer(ctx, src, &mut chain);
+                    stack.push((src, (gain * scale).min(1024.), chain));
+                }
                 Some("AudioFader") => {
                     let scale = if flag(ctx, src, "Bypass", false) {
                         1.

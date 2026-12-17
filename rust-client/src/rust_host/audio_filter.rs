@@ -2,6 +2,28 @@
 //! Coefficients are computed once per pull, never inside the sample loop.
 use super::*;
 
+pub(super) fn set_equalizer(
+    lua: &Lua,
+    ctx: &WorldRef,
+    id: &str,
+    key: &str,
+    value: Value,
+) -> mlua::Result<bool> {
+    if ctx.borrow().nodes.class_name(id) != Some("AudioEqualizer") {
+        return Ok(false);
+    }
+    let raw = if key == "MidRange" {
+        let range = values::to_json(lua, &value)?;
+        let bounds = parse_number_range_payload(&range["$number_range"])
+            .ok_or_else(|| err("AudioEqualizer.MidRange requires a NumberRange"))?;
+        json!({"$number_range": bounds.map(|hz| hz.clamp(200., 20000.))})
+    } else {
+        json!(number_value(&value)?.clamp(-80., 10.))
+    };
+    world::set_property(lua, ctx, id, key, raw)?;
+    Ok(true)
+}
+
 #[derive(Clone, PartialEq)]
 pub(super) struct Filter {
     id: String,
@@ -19,6 +41,30 @@ impl Filter {
         let center = num(ctx, id, "Frequency", 2000.).clamp(1., RATE / 2. - 1.);
         let q = num(ctx, id, "Q", 0.707).clamp(0.001, 100.);
         let gain = num(ctx, id, "Gain", 0.).clamp(-100., 100.);
+        Self::section(id, kind, center, q, gain)
+    }
+
+    // A flat mid-band gain plus two relative shelves gives unity at
+    // default settings and needs no filter state for uniform gain.
+    pub(super) fn equalizer(ctx: &WorldRef, id: &str, chain: &mut Vec<Self>) -> f64 {
+        if flag(ctx, id, "Bypass", false) {
+            return 1.;
+        }
+        let db = |key| num(ctx, id, key, 0.).clamp(-80., 10.);
+        let (low, mid, high) = (db("LowGain"), db("MidGain"), db("HighGain"));
+        if low != mid || high != mid {
+            let [lo, hi] = world::get_property(ctx, id, "MidRange")
+                .ok()
+                .and_then(|v| parse_number_range_payload(&v["$number_range"]))
+                .unwrap_or([400., 4000.]);
+            let q = std::f64::consts::FRAC_1_SQRT_2;
+            chain.extend(Self::section(id, 1, lo.clamp(200., 20000.), q, low - mid));
+            chain.extend(Self::section(id, 2, hi.clamp(200., 20000.), q, high - mid));
+        }
+        10f64.powf(mid / 20.)
+    }
+
+    fn section(id: &str, kind: i64, center: f64, q: f64, gain: f64) -> Option<Self> {
         if kind <= 2 && gain == 0. {
             return None;
         }

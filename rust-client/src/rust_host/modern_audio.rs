@@ -543,6 +543,9 @@ fn waveform(lua: &Lua, ctx: &WorldRef, _: &str) -> mlua::Result<Option<Value>> {
 
 pub(super) fn install(ctx: &WorldRef) {
     recording::install(ctx);
+    for key in ["LowGain", "MidGain", "HighGain", "MidRange"] {
+        world::register_keyed_setter(ctx, key, filter::set_equalizer);
+    }
     world::register_method(ctx, "SoundService", "GetMixerTime", |lua, _, _, _| {
         one(Value::Number(clock(ensure_store(lua).clock)))
     });
