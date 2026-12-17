@@ -162,32 +162,14 @@ pub(super) fn probe_at(
     Ok(best)
 }
 
-// The outputs live on each sensor. Remember only which sensors already
-// sampled this world revision, with bounded storage per Lua VM.
-#[derive(Default)]
-struct Recent {
-    stamp: (u64, u64),
-    ids: [Option<Arc<str>>; 4],
-    next: usize,
-}
-
-type Last = RefCell<Recent>;
-
 #[cfg(test)]
 thread_local! {
     static PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 pub(super) fn update(lua: &Lua, ctx: &world::WorldRef, id: &str) -> mlua::Result<()> {
-    {
-        let w = ctx.borrow();
-        if lua.app_data_ref::<Last>().is_some_and(|last| {
-            let recent = last.borrow();
-            recent.stamp == (w.uid, w.nodes.epoch())
-                && recent.ids.iter().any(|key| key.as_deref() == Some(id))
-        }) {
-            return Ok(());
-        }
+    if SensorHistory::<()>::get(lua, ctx, id).is_some() {
+        return Ok(());
     }
     if read_enum_val(ctx, id, "UpdateType") == Some(1) {
         return Ok(());
@@ -222,17 +204,7 @@ pub(super) fn update(lua: &Lua, ctx: &world::WorldRef, id: &str) -> mlua::Result
         let value = json!({"$enum":{"type":"Material","value":material}});
         world::set_engine_property(ctx, id, "SensedMaterial", value, None)?;
     }
-    if let Some(last) = lua.app_data_ref::<Last>() {
-        let w = ctx.borrow();
-        let stamp = (w.uid, w.nodes.epoch());
-        let mut recent = last.borrow_mut();
-        if recent.stamp != stamp {
-            *recent = Recent { stamp, ..Recent::default() };
-        }
-        let slot = recent.next;
-        recent.ids[slot] = w.nodes.shared_id(id);
-        recent.next = (slot + 1) % recent.ids.len();
-    }
+    SensorHistory::record(lua, ctx, id, ());
     for (key, dirty) in KEYS.into_iter().zip(changed) {
         if dirty && ctx.borrow().nodes.is_live(id) {
             world::emit_property_changed_direct(lua, ctx, id, key)?;
@@ -282,10 +254,6 @@ pub(super) fn install(ctx: &world::WorldRef) {
         update(lua, ctx, id)?;
         Ok(MultiValue::new())
     });
-}
-
-pub(super) fn init(lua: &Lua) {
-    lua.set_app_data(Last::default());
 }
 
 #[cfg(test)]

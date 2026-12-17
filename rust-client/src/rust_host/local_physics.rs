@@ -1041,9 +1041,48 @@ fn err(msg: impl Into<String>) -> mlua::Error {
     mlua::Error::RuntimeError(msg.into())
 }
 
+// Bounded per-VM history shared by sensors with the same output type.
+// Air samples include simulation time because wind changes without edits.
+struct SensorHistory<T> {
+    stamp: (u64, u64),
+    entries: [Option<(Arc<str>, T)>; 4],
+    next: usize,
+}
+
+impl<T: Copy + 'static> SensorHistory<T> {
+    fn get(lua: &Lua, ctx: &world::WorldRef, id: &str) -> Option<T> {
+        let cache = lua.app_data_ref::<Self>()?;
+        let w = ctx.borrow();
+        if cache.stamp != (w.uid, w.nodes.epoch()) { return None; }
+        cache.entries.iter().flatten().find(|(key, _)| key.as_ref() == id).map(|(_, v)| *v)
+    }
+
+    fn record(lua: &Lua, ctx: &world::WorldRef, id: &str, value: T) {
+        let w = ctx.borrow();
+        let stamp = (w.uid, w.nodes.epoch());
+        let Some(key) = w.nodes.shared_id(id) else { return };
+        let mut cache = lua.app_data_mut::<Self>();
+        if let Some(cache) = cache.as_mut() {
+            if cache.stamp != stamp {
+                cache.entries.fill(None);
+                cache.stamp = stamp;
+                cache.next = 0;
+            }
+            let slot = cache.entries.iter().position(|entry| entry.as_ref()
+                .is_some_and(|(k, _)| k == &key)).unwrap_or_else(|| {
+                    let next = cache.next;
+                    cache.next = (next + 1) % cache.entries.len();
+                    next
+                });
+            cache.entries[slot] = Some((key, value));
+        } else {
+            drop(cache);
+            lua.set_app_data(Self { stamp, entries: [Some((key, value)), None, None, None], next: 1 });
+        }
+    }
+}
+
 pub(crate) fn install(lua: &Lua) -> mlua::Result<()> {
-    buoyancy_sensor::init(lua);
-    part_sensor::init(lua);
     let state = Rc::new(RefCell::new(LocalPhysicsState::default()));
     lua.set_app_data(LocalPhysicsRef(state.clone()));
     let globals = lua.globals();

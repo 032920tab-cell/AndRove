@@ -658,29 +658,16 @@ fn activity(lua: &Lua, ctx: &world::WorldRef, id: &str, root: &str) -> bool {
             && part_world_aabb(ctx, p).is_some_and(|b| bounds.overlaps(&b, 0.))
     })
 }
-// One entry per VM: reading all five fields of one sensor only samples
-// the assembly once. Include the clock because wind can change without edits.
-struct LastSample {
-    uid: u64,
-    epoch: u64,
-    at: f64,
-    id: Arc<str>,
-}
 fn update(lua: &Lua, ctx: &world::WorldRef, id: &str) -> mlua::Result<()> {
     let at = time(lua);
-    if let Some(last) = lua.app_data_ref::<LastSample>() {
-        let w = ctx.borrow();
-        if last.uid == w.uid
-            && last.epoch == w.nodes.epoch()
-            && last.at == at
-            && last.id.as_ref() == id
-        {
-            return Ok(());
-        }
+    if SensorHistory::<f64>::get(lua, ctx, id) == Some(at) {
+        return Ok(());
     }
     if read_enum_val(ctx, id, "UpdateType") == Some(1) {
         return Ok(());
     }
+    #[cfg(test)]
+    SAMPLES.with(|n| n.set(n.get()+1));
     let class = ctx
         .borrow()
         .nodes
@@ -798,17 +785,7 @@ fn update(lua: &Lua, ctx: &world::WorldRef, id: &str) -> mlua::Result<()> {
             changed.push(key);
         }
     }
-    {
-        let w = ctx.borrow();
-        if let Some(id) = w.nodes.shared_id(id) {
-            lua.set_app_data(LastSample {
-                uid: w.uid,
-                epoch: w.nodes.epoch(),
-                at,
-                id,
-            });
-        }
-    }
+    SensorHistory::record(lua, ctx, id, at);
     if !changed.is_empty() {
         for key in changed {
             if !ctx.borrow().nodes.is_live(id) {
@@ -824,8 +801,51 @@ fn update(lua: &Lua, ctx: &world::WorldRef, id: &str) -> mlua::Result<()> {
 }
 
 #[cfg(test)]
+thread_local! {
+    static SAMPLES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
 mod checks {
     use super::*;
+    #[test]
+    fn alternating_environment_sensors_keep_time_and_terrain_current() {
+        let (lua, _, _) = tests::setup_world(Vec::new());
+        lua.load(r#"
+            local p=Instance.new("Part",workspace)
+            p.Anchored=true
+            p.Position=Vector3.new(2,22,2)
+            workspace.AirTurbulenceIntensity=.8
+            a=Instance.new("AtmosphereSensor",p)
+            f=Instance.new("FluidForceSensor",p)
+            s=Instance.new("PhysicsActivitySensor",workspace)
+            b=Instance.new("BuoyancySensor",p)
+            c=Instance.new("BuoyancySensor",p)
+            function read()
+                local wind=a.RelativeWindVelocity
+                local force=f.BuoyancyForce
+                local active=s.Active
+                assert(not b.FullySubmerged and not c.FullySubmerged)
+                return wind
+            end
+            read()
+            wind=read()
+        "#).exec().unwrap();
+        SAMPLES.with(|n| n.set(0));
+        buoyancy_sensor::PROBES.with(|n| n.set(0));
+        lua.load("for i=1,32 do assert(read()==wind) end").exec().unwrap();
+        assert_eq!((SAMPLES.with(|n| n.get()), buoyancy_sensor::PROBES.with(|n| n.get())), (0,0));
+        ensure_state(&lua).borrow_mut().workspace_time += 1.;
+        lua.load(r#"
+            assert(a.RelativeWindVelocity~=wind,"stale wind")
+            workspace.Terrain:FillBlock(CFrame.new(2,22,2),Vector3.new(12,12,12),Enum.Material.Water)
+            assert(b.FullySubmerged and c.FullySubmerged)
+            assert(f.BuoyancyForce.Y>0)
+            workspace.Terrain:Clear()
+            assert(not b.FullySubmerged and not c.FullySubmerged)
+            assert(f.BuoyancyForce.Y==0)
+        "#).exec().unwrap();
+    }
     #[test]
     fn disabled_fall_height_and_activity_changes() {
         let (lua, ctx, sched) = tests::setup_world(vec![]);
