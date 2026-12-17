@@ -41,6 +41,19 @@ pub(super) fn immersion(
     half: [f64; 3],
     sensor: bool,
 ) -> water::Immersion {
+    sample_part(ctx, terrain, id, shape, pos, rot, half, sensor, None)
+}
+
+struct MeshSpin {
+    omega: [f64; 3],
+    load: Option<[f64; 3]>,
+}
+
+fn sample_part(
+    ctx: &world::WorldRef, terrain: &str, id: &str, shape: u8,
+    pos: [f64; 3], rot: &[f64; 9], half: [f64; 3], sensor: bool,
+    spin: Option<&mut MeshSpin>,
+) -> water::Immersion {
     let half = physical_half(shape, half);
     // A Luau quarter turn can retain a tiny cosine after conversion to
     // f32. Snap only cardinal frames, before computing either bounds or
@@ -69,7 +82,7 @@ pub(super) fn immersion(
         sphere.then_some((pos, half[0])), cylinder_axis, oriented, mesh);
     if sensor || wet.fraction <= 0. || sphere || wet.shape_clipped { return wet; }
     if wet.fraction >= 1. || flat_surface(&wet, pos, ext[1]) {
-        plane_cut(ctx, id, shape, &mut wet, pos, rot, half, ext[1]);
+        plane_cut(ctx, id, shape, &mut wet, pos, rot, half, ext[1], spin);
         return wet;
     }
     // A slab against any bounding face has the extremal first moment
@@ -89,7 +102,7 @@ pub(super) fn immersion(
         origin[1] *= sign;
         wet.center.swap(axis, 1);
         wet.center[1] *= sign;
-        plane_cut(ctx, id, shape, &mut wet, origin, &basis, half, ext[axis]);
+        plane_cut(ctx, id, shape, &mut wet, origin, &basis, half, ext[axis], spin);
         wet.center[1] *= sign;
         wet.center.swap(axis, 1);
         // Sliding vertically along a bank doesn't change the displaced volume.
@@ -103,9 +116,10 @@ pub(super) fn immersion(
 fn plane_cut(
     ctx: &world::WorldRef, id: &str, shape: u8, wet: &mut water::Immersion,
     pos: [f64; 3], rot: &[f64; 9], half: [f64; 3], extent: f64,
+    spin: Option<&mut MeshSpin>,
 ) {
     if shape == 1 && geometry::assembly_inertia::is_mesh(ctx, id)
-        && wedge::mesh(ctx, id, wet, pos, rot, half, extent).is_some() {
+        && wedge::mesh(ctx, id, wet, pos, rot, half, extent, spin).is_some() {
         return;
     }
     if matches!(shape, 3 | 4) {
@@ -552,7 +566,11 @@ impl<'a> Water<'a> {
                 } else {
                     compose_frame(body.pos, body.rot, *part.rel_pos, *part.rel_rot)
                 };
-                let wet = immersion(ctx, self.terrain, part.id, part.shape, pos, &rot, part.half_size, false);
+                let mut spin = (spinning && part.shape == 1).then(|| MeshSpin {
+                    omega: mul_mat_vec(&transpose_mat(&rot), body.ang_vel), load: None,
+                });
+                let wet = sample_part(ctx, self.terrain, part.id, part.shape, pos, &rot,
+                    part.half_size, false, spin.as_mut());
                 if wet.fraction <= 0. {
                     continue;
                 }
@@ -568,8 +586,10 @@ impl<'a> Water<'a> {
                 gradient += self.volumes[index] * wet.gradient;
                 let arm = sub3(wet.center, center);
                 if spinning && volume > 0. {
-                    let local = mul_mat_vec(&transpose_mat(&rot), body.ang_vel);
-                    let intrinsic = wet_spin(part.shape, part.half_size, &rot, pos, &wet, local);
+                    let intrinsic = spin.as_ref().and_then(|s| s.load).unwrap_or_else(|| {
+                        let local = spin.map_or_else(|| mul_mat_vec(&transpose_mat(&rot), body.ang_vel), |s| s.omega);
+                        wet_spin(part.shape, part.half_size, &rot, pos, &wet, local)
+                    });
                     spin_load = add3(spin_load, scale3(mul_mat_vec(&rot, intrinsic), volume));
                 }
                 if spinning && displaced > 0. && volume > 0. {

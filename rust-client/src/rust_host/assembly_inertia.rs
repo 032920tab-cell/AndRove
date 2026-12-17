@@ -79,6 +79,18 @@ pub(crate) fn unit_primitive(size:[f64;3], shape:i64) -> Option<([f64;3], Matrix
     Some((center,inertia.tensor))
 }
 
+fn mesh_covariance(ctx: &WorldRef, id: &str, size: [f64; 3]) -> Option<Matrix> {
+    let raw = world::stored_property(ctx, id, "__MeshCovariance")?;
+    let [xx, yy, zz, xy, xz, yz] = serde_json::from_value::<[f64; 6]>(raw).ok()?;
+    let unit = [[xx, xy, xz], [xy, yy, yz], [xz, yz, zz]];
+    Some(std::array::from_fn(|i| std::array::from_fn(|j| unit[i][j]*size[i]*size[j])))
+}
+
+pub(crate) fn unit_mesh(ctx: &WorldRef, id: &str, size: [f64; 3]) -> Option<Matrix> {
+    let covariance = mesh_covariance(ctx, id, size)?;
+    Some(Accumulator { mass: 1., center: [0.; 3], covariance }.finish().ok()?.tensor)
+}
+
 fn rotate(c: Matrix, r: [f64; 9]) -> Matrix {
     std::array::from_fn(|i| {
         std::array::from_fn(|j| {
@@ -182,11 +194,8 @@ impl Accumulator {
         let (mut local, mut c) = primitive(size, shape)?;
         if shape == 1 && is_mesh(ctx, id) {
             local = mass_local_center(ctx, id)?;
-            if let Some(raw) = world::stored_property(ctx, id, "__MeshCovariance") {
-                if let Ok([xx, yy, zz, xy, xz, yz]) = serde_json::from_value::<[f64; 6]>(raw) {
-                    let unit = [[xx, xy, xz], [xy, yy, yz], [xz, yz, zz]];
-                    c = std::array::from_fn(|i| std::array::from_fn(|j| unit[i][j]*size[i]*size[j]));
-                }
+            if let Some(mesh) = mesh_covariance(ctx, id, size) {
+                c = mesh;
             }
         }
         let position = add3(pos, transform(rot, local));

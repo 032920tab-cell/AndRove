@@ -1031,6 +1031,41 @@ fn displacement_off_center_rolls_a_welded_pair_without_splitting_it() {
 }
 
 #[test]
+fn spinning_mesh_matches_equivalent_wedge_in_water() {
+    run(r#"
+        workspace.Gravity=0
+        fill()
+        local assets=game:GetService("AssetService")
+        local m=assets:CreateEditableMesh()
+        local a,b,c,d,e,f= m:AddVertex(v(-1,-1,-1)),m:AddVertex(v(1,-1,-1)),
+            m:AddVertex(v(1,-1,1)),m:AddVertex(v(-1,-1,1)),
+            m:AddVertex(v(-1,1,1)),m:AddVertex(v(1,1,1))
+        m:AddTriangle(a,b,c);m:AddTriangle(a,c,d)
+        m:AddTriangle(a,d,e);m:AddTriangle(b,f,c)
+        m:AddTriangle(d,c,f);m:AddTriangle(d,f,e)
+        m:AddTriangle(a,e,f);m:AddTriangle(a,f,b)
+        local mesh=assets:CreateMeshPartAsync(Content.fromObject(m))
+        mesh.Parent=workspace
+        local wedge=Instance.new("WedgePart",workspace)
+        for _,frame in ipairs({cf(0,24,0),cf(0,40,0),
+            cf(0,39,0)*CFrame.Angles(.35,-.25,.1),
+            cf(0,24,-16)*CFrame.Angles(.15,.4,-.25)}) do
+            for i,p in ipairs({mesh,wedge}) do
+                p.Size=v(4,6,8)
+                p.CustomPhysicalProperties=PhysicalProperties.new(1,0,0)
+                p.CFrame=cf(i*12-18,0,0)*frame
+                p.AssemblyLinearVelocity=Vector3.zero
+                p.AssemblyAngularVelocity=v(8,0,0)
+            end
+            near(mesh.Mass,wedge.Mass)
+            workspace:StepPhysics(1/240,{mesh,wedge})
+            near((mesh.AssemblyAngularVelocity-wedge.AssemblyAngularVelocity).Magnitude,0,.0001)
+            near((mesh.AssemblyLinearVelocity-wedge.AssemblyLinearVelocity).Magnitude,0,.0001)
+        end
+    "#)
+}
+
+#[test]
 fn spinning_hull_drag_is_independent_of_weld_subdivision() {
     run(r#"
         workspace.Gravity=0

@@ -79,6 +79,18 @@ impl Cut {
 
 // Integrate r × (omega × r) about the wet centroid. For uniform
 // tetrahedral barycentric weights E[w_i w_j] = (1 + delta_ij) / 20.
+fn tetra_spin(points: [V; 4], center: V, omega: V) -> V {
+    let angular = |r| cross3(r, cross3(omega, r));
+    let mut sum = [0.; 3];
+    let mut load = [0.; 3];
+    for p in points {
+        let r = sub3(p, center);
+        sum = add3(sum, r);
+        load = add3(load, angular(r));
+    }
+    scale3(add3(load, angular(sum)), 0.05)
+}
+
 pub(super) fn clipped_spin(
     shape: u8, [x, y, z]: V, normal: V, level: f64, center: V, omega: V,
 ) -> Option<V> {
@@ -86,17 +98,9 @@ pub(super) fn clipped_spin(
     let [e,f,g,h] = [[-x,y,-z], [x,y,-z], [x,y,z], [-x,y,z]];
     let mut cut = Cut::default();
     let mut spin = [0.; 3];
-    let angular = |r| cross3(r, cross3(omega, r));
     let mut piece = |vertices| {
         cut.clip_plane(vertices, |p| dot3(normal, p) - level, |points, volume| {
-            let mut sum = [0.; 3];
-            let mut load = [0.; 3];
-            for p in points {
-                let r = sub3(p, center);
-                sum = add3(sum, r);
-                load = add3(load, angular(r));
-            }
-            spin = add3(spin, scale3(add3(load, angular(sum)), volume / 20.));
+            spin = add3(spin, scale3(tetra_spin(points, center, omega), volume));
         });
     };
     match shape {
@@ -124,10 +128,15 @@ pub(super) fn clipped_spin(
 pub(super) fn mesh(
     ctx: &world::WorldRef, id: &str, wet: &mut water::Immersion,
     pos: V, rot: &[f64; 9], half: V, extent: f64,
+    spin: Option<&mut MeshSpin>,
 ) -> Option<()> {
     if wet.fraction >= 1. {
         let center = geometry::part_mass_properties::mesh_center(ctx, id)?;
         wet.center = add3(pos, mul_mat_vec(rot, center));
+        if let Some(s) = spin {
+            s.load = geometry::assembly_inertia::unit_mesh(ctx, id, scale3(half, 2.))
+                .map(|tensor| geometry::assembly_inertia::multiply(tensor, s.omega));
+        }
         return Some(());
     }
     let w = ctx.borrow();
@@ -149,14 +158,23 @@ pub(super) fn mesh(
     let level = (2. * wet.fraction - 1.) * extent;
     let mut total = 0.;
     let mut cut = Cut::default();
+    let omega = spin.as_ref().map(|s| mul_mat_vec(rot, s.omega));
+    let mut load = [0.; 3];
     for tri in triangles {
         let (a,b,c) = (vertex(&tri[0])?, vertex(&tri[1])?, vertex(&tri[2])?);
         let dv = dot3(a, cross3(b,c)) / 6.;
         if dv == 0. { continue; }
         total += dv;
         let mut piece = Cut::default();
-        piece.clip([[0.;3], a,b,c], level);
         let sign = dv.signum();
+        let points = [[0.;3], a,b,c];
+        if let Some(omega) = omega {
+            piece.clip_plane(points, |p| p[1] - level, |tetra, volume| {
+                load = add3(load, scale3(tetra_spin(tetra, [0.; 3], omega), sign * volume));
+            });
+        } else {
+            piece.clip(points, level);
+        }
         cut.volume += sign * piece.volume;
         cut.area += sign * piece.area;
         cut.moment = add3(cut.moment, scale3(piece.moment, sign));
@@ -166,7 +184,16 @@ pub(super) fn mesh(
     wet.fraction = if fraction < 1e-12 { 0. } else { fraction.min(1.) };
     wet.gradient = (cut.area / total).max(0.);
     if wet.fraction > 0. {
-        wet.center = add3(pos, scale3(cut.moment, cut.volume.recip()));
+        let center = scale3(cut.moment, cut.volume.recip());
+        wet.center = add3(pos, center);
+        // Shift the signed second moment from part origin to wet centroid.
+        if let (Some(s), Some(omega)) = (spin, omega) {
+            let shift = cross3(center, cross3(omega, center));
+            let centered = sub3(scale3(load, cut.volume.recip()), shift);
+            if dot3(centered, omega) >= 0. && centered.iter().all(|x| x.is_finite()) {
+                s.load = Some(mul_mat_vec(&transpose_mat(rot), centered));
+            }
+        }
     }
     Some(())
 }
