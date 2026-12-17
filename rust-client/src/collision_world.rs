@@ -1533,6 +1533,20 @@ impl CollisionWorld {
     }
 
     pub(crate) fn moving_foot(shape: &Collider, start: Vec3, linear: Vec3, bend: f64, slope: f64) -> Option<(f64, RayHit)> {
+        // A descending platform can initially outpace the rider. Start at
+        // maximum separation so the curved-surface search stays monotone
+        // and a foot initially touching the deck can land on it again.
+        if linear[1] > 0. {
+            if bend >= 0. { return None; }
+            let peak = -linear[1] / (2. * bend);
+            if peak >= 1. { return None; }
+            let mut top = std::array::from_fn(|i| start[i] + linear[i] * peak);
+            top[1] += bend * peak * peak;
+            let horizontal = [linear[0], 0., linear[2]];
+            return Self::arc_hits(top, horizontal, bend, 0., 1. - peak,
+                |n| n[1] >= slope, std::iter::once((0, shape)))
+                .map(|(t, hit)| (peak + t, hit));
+        }
         Self::arc_hits(start, linear, bend, 0., 1., |n| n[1] >= slope, std::iter::once((0, shape)))
     }
 
@@ -2307,6 +2321,16 @@ mod tests {
                 assert!((hit.position[1] - expected).abs() < 1e-10);
                 assert_eq!(world.collider(hit.collider).maximum[1], expected);
             }
+        }
+    }
+
+    #[test]
+    fn moving_foot_recontacts_after_separation_on_flat_and_curved_surfaces() {
+        for kind in [ShapeKind::Block, ShapeKind::Ball, ShapeKind::Cylinder] {
+            let part = Collider::new(kind, [0.; 3], I, [2.; 3], false).unwrap();
+            let (t, hit) = CollisionWorld::moving_foot(&part, [0., 1., 0.], [0., 1., 0.], -2., 0.8).unwrap();
+            assert!((t - 0.5).abs() < 1e-9 && (hit.position[1] - 1.).abs() < 1e-9);
+            assert!(CollisionWorld::moving_foot(&part, [0., 1., 0.], [0., 1., 0.], -0.4, 0.8).is_none());
         }
     }
 

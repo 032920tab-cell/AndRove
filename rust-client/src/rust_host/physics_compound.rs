@@ -513,7 +513,7 @@ impl Shapes {
             let Some(c) = Collider::new(kind, pose.position, pose.rotation, pose.size, false) else { continue };
             for (x,z) in std::iter::once((0.,0.)).chain(crate::humanoid_motion::floor_corners(half)) {
                 let offset = [x,0.,z];
-                let (time, point, n) = if bend < 0. && linear[1] <= 0. {
+                let (time, point, n) = if bend < 0. {
                     let origin = add3(sub3(end, travel), offset);
                     if let Some((time, hit)) = crate::collision_world::CollisionWorld::moving_foot(
                         &c, origin, linear, bend, slope,
