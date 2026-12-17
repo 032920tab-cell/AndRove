@@ -27,7 +27,12 @@ pub(super) fn checked_triangle(vertices: &[V3], face: &Json, scale: V3) -> mlua:
             .ok_or_else(|| err("collision triangle index out of range"))? as usize;
     }
     let [a, b, c] = indices.map(|i| [0, 1, 2].map(|j| vertices[i][j] * scale[j]));
-    if length3(cross(sub3(b, a), sub3(c, a))) <= 1e-12 {
+    let ab = sub3(b, a);
+    let ac = sub3(c, a);
+    let area = length3(cross(ab, ac));
+    // Uniform resizing changes area quadratically but not the angle
+    // between edges. Reject collapsed edges and collinear vertices.
+    if !area.is_finite() || area <= 16. * f64::EPSILON * length3(ab) * length3(ac) {
         return Err(err("decoded mesh has a degenerate triangle"));
     }
     Ok(indices)

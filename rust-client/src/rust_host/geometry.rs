@@ -319,7 +319,10 @@ fn ray_triangle(
     let ac = sub(c, a);
     let p = cross(d, ac);
     let det = dot(ab, p);
-    if det.abs() < 1e-12 {
+    // The determinant scales with both edges and the ray direction.
+    // Compare against the products that formed it, not a world-space area.
+    let det_scale = (ab[0]*p[0]).abs() + (ab[1]*p[1]).abs() + (ab[2]*p[2]).abs();
+    if det.abs() <= 16. * f64::EPSILON * det_scale {
         return None;
     }
     let inv = 1. / det;
@@ -339,7 +342,7 @@ fn ray_triangle(
     }
     let mut n = cross(ab, ac);
     let len = n[0].hypot(n[1]).hypot(n[2]);
-    if !len.is_finite() || len <= 1e-12 {
+    if !len.is_finite() || len == 0. {
         return None;
     }
     for x in &mut n {
@@ -538,38 +541,8 @@ fn ray_mesh_points(
 ) -> mlua::Result<Option<(f64, [f64; 3])>> {
     let mut tris = Vec::with_capacity(triangles.len());
     for triangle in triangles {
-        let a = triangle
-            .as_array()
-            .filter(|a| a.len() == 3)
-            .ok_or_else(|| err("collision triangle requires three indices"))?;
-        let mut idx = [0usize; 3];
-        for i in 0..3 {
-            idx[i] = a[i]
-                .as_u64()
-                .filter(|n| *n < points.len() as u64)
-                .ok_or_else(|| err("collision triangle index out of range"))?
-                as usize
-        }
-        let u = [
-            points[idx[1]][0] - points[idx[0]][0],
-            points[idx[1]][1] - points[idx[0]][1],
-            points[idx[1]][2] - points[idx[0]][2],
-        ];
-        let v = [
-            points[idx[2]][0] - points[idx[0]][0],
-            points[idx[2]][1] - points[idx[0]][1],
-            points[idx[2]][2] - points[idx[0]][2],
-        ];
-        let cross = [
-            u[1] * v[2] - u[2] * v[1],
-            u[2] * v[0] - u[0] * v[2],
-            u[0] * v[1] - u[1] * v[0],
-        ];
-        let area = cross[0].hypot(cross[1]).hypot(cross[2]);
-        if !area.is_finite() || area <= 1e-12 {
-            return Err(err("ray query decoded mesh has a degenerate triangle"));
-        }
-        tris.push([points[idx[0]], points[idx[1]], points[idx[2]]]);
+        let indices = part_queries::checked_triangle(points, triangle, [1.; 3])?;
+        tris.push(indices.map(|i| points[i]));
     }
     let nearest = |tris: &[[[f64; 3]; 3]]| {
         let mut best = None;

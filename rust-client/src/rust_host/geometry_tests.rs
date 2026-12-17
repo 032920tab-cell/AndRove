@@ -930,6 +930,52 @@ fn blockcast_sweeps_oriented_boxes_against_primitives_meshes_and_terrain() -> ml
 }
 
 #[test]
+fn triangle_validation_distinguishes_small_faces_from_collapsed_edges() {
+    let face = json!([0, 1, 2]);
+    for s in [1e-9, 1., 1e9] {
+        let scale = [s; 3];
+        for end in [[0.; 3], [2., 4., 6.], [1., 2., 3.]] {
+            let vertices = [[0.; 3], [1., 2., 3.], end];
+            assert!(super::part_queries::checked_triangle(&vertices, &face, scale).is_err());
+        }
+        let vertices = [[0.; 3], [1., 2., 3.], [2., 4., 6.001]];
+        assert!(super::part_queries::checked_triangle(&vertices, &face, scale).is_ok());
+    }
+}
+
+#[test]
+fn raycast_and_camera_keep_small_mesh_faces_after_resize() -> mlua::Result<()> {
+    let vertices = [[-0.0001,-0.0001,0.], [0.0001,-0.0001,0.], [0.,0.0001,0.]];
+    for normalized in [true, false] {
+        let mut panel = mesh_part("panel", "panel", &vertices, &[[0,1,2]]);
+        panel["properties"]["CollisionGeometry"]["local_scaled"] = json!(normalized);
+        panel["properties"]["Size"] = json!({"$vector3":[1,1,1]});
+        let (lua, _) = spatial_test_world(vec![panel]);
+        lua.load(r#"
+            local panel = workspace.panel
+            local cam = Instance.new("Camera", workspace)
+            local v = Vector3.new
+            for _,s in {1, .001, 3} do
+                panel.Size = v(s,s,s)
+                for _,side in {-1,1} do
+                    local origin = v(0,0,side)
+                    local hit = workspace:Raycast(origin, -2*origin)
+                    assert(hit and hit.Instance == panel, "missing face "..s)
+                    assert(math.abs(hit.Distance - 1) < .00001)
+                    assert(hit.Position.Magnitude < .00001 and hit.Normal:Dot(origin) > .999)
+                    cam.CFrame = CFrame.new(origin)
+                    cam.Focus = CFrame.new(-origin)
+                    assert(cam:GetPartsObscuringTarget({-origin}, {})[1] == panel)
+                    assert(math.abs(cam:GetLargestCutoffDistance({}) - 1) < .00001)
+                    assert(workspace:Raycast(origin + v(.0002*s,0,0), -2*origin) == nil)
+                end
+            end
+        "#).exec()?;
+    }
+    Ok(())
+}
+
+#[test]
 fn shapecast_mesh_overrides_use_requested_size_without_mutating_source() -> mlua::Result<()> {
     let (mut vertices, mut faces) = mesh_box([0.; 3], 0.5, 0, false);
     // A small detail is valid at receipt scale but has area below the
