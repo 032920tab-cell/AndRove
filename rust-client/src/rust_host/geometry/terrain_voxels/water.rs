@@ -321,6 +321,16 @@ pub(super) fn visit_pools(
     Ok(())
 }
 
+pub(super) fn mesh_present(ctx: &WorldRef, id: &str) -> bool {
+    tanks(ctx, id).is_some()
+}
+
+pub(super) fn mesh_overlaps(ctx: &WorldRef, id: &str, min: [i32;3], max: [i32;3]) -> bool {
+    tanks(ctx,id).is_some_and(|boxes| boxes.iter().any(|(low,high)| {
+        (0..3).all(|i| low[i] < f64::from(max[i])*CELL_SIZE && high[i] > f64::from(min[i])*CELL_SIZE)
+    }))
+}
+
 pub(super) fn prepare_edit(ctx: &WorldRef, id: &str) -> mlua::Result<()> {
     if let Some(data) = editable_pool(ctx, id)? {
         world::set_engine_property(ctx, id, "CollisionGeometry", data, None)?;

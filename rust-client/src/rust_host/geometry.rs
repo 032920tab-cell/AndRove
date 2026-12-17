@@ -7574,10 +7574,9 @@ pub(crate) mod terrain_voxels {
         ctx: &WorldRef, id: &str, lo: [i32;3], hi: [i32;3],
         visit: impl FnOnce(&mut dyn FnMut([i32;3], &dyn Fn(Voxel) -> Voxel) -> mlua::Result<()>) -> mlua::Result<()>,
     ) -> mlua::Result<()> {
-        water::prepare_edit(ctx, id)?;
         snapshot::check_work(ctx, id, lo, hi.map(|v| v+1))?;
         let volume = (0..3).map(|i| (hi[i]-lo[i]+1) as usize).product::<usize>();
-        let stage = with_grid(ctx,id,|grid| {
+        let stage = water::mesh_present(ctx,id) || with_grid(ctx,id,|grid| {
             volume > MAX_TERRAIN_CELLS - grid.map_or(0,TerrainGrid::len)
                 && snapshot::Snapshot::read(&ctx.borrow(),id).is_some()
         });
@@ -7585,9 +7584,9 @@ pub(crate) mod terrain_voxels {
             let mut edits = Vec::new();
             with_grid(ctx,id,|grid| {
                 let w = ctx.borrow();
-                let source = snapshot::Snapshot::read(&w,id);
+                let read = water::reader(ctx,&w,id,grid);
                 visit(&mut |cell,cut| {
-                    if let Some(old) = snapshot::lookup(grid,source.as_ref(),cell) {
+                    if let Some(old) = read(cell) {
                         let next = cut(old);
                         if old != next { edits.push((cell,next)); }
                     }
@@ -7623,7 +7622,27 @@ pub(crate) mod terrain_voxels {
                 visit(&mut |cell,occ,coverage| emit(cell,&|old| coverage.paint(old,mat,occ)))
             });
         }
-        water::prepare_edit(ctx, id)?;
+        if water::mesh_present(ctx,id) {
+            // Use the same staged commit as cuts. Do not run expensive
+            // geometric brush coverage twice or convert untouched pools.
+            let mut edits = Vec::new();
+            with_grid(ctx,id,|grid| {
+                let w = ctx.borrow();
+                let read = water::reader(ctx,&w,id,grid);
+                visit(&mut |cell,occ,coverage| {
+                    let old = read(cell).unwrap_or_else(|| Voxel::new(MATERIAL_AIR,0));
+                    let next = coverage.paint(old,mat,occ);
+                    if next != old {
+                        if edits.len() == MAX_TERRAIN_CELLS {
+                            return Err(err("Terrain sparse voxel cell limit (65536) exceeded"));
+                        }
+                        edits.push((cell,next));
+                    }
+                    Ok(())
+                })
+            })?;
+            return channels::commit_edits(ctx,id,edits.iter().copied());
+        }
         snapshot::check_work(ctx, id, lo, hi.map(|v| v+1))?;
         {
             let volume = (0..3).map(|i| (hi[i]-lo[i]+1) as usize).product::<usize>();
@@ -7918,7 +7937,28 @@ pub(crate) mod terrain_voxels {
             c_min[2] + dims[2] as i32,
         ];
         if src_mat == MATERIAL_AIR {
-            water::prepare_edit(ctx, id)?;
+            if water::mesh_present(ctx,id) {
+                let mut edits = Vec::new();
+                with_grid(ctx,id,|grid| -> mlua::Result<()> {
+                    let w = ctx.borrow();
+                    let read = water::reader(ctx,&w,id,grid);
+                    let free = MAX_TERRAIN_CELLS - grid.map_or(0,TerrainGrid::len);
+                    for x in c_min[0]..c_max_excl[0] {
+                        for y in c_min[1]..c_max_excl[1] {
+                            for z in c_min[2]..c_max_excl[2] {
+                                if read([x,y,z]).is_some() { continue; }
+                                if edits.len() == free {
+                                    return Err(err("Terrain sparse voxel cell limit (65536) exceeded"));
+                                }
+                                edits.push(([x,y,z],Voxel::new(dst_mat,255)));
+                            }
+                        }
+                    }
+                    Ok(())
+                })?;
+                channels::commit_edits(ctx,id,edits.iter().copied())?;
+                return Ok(MultiValue::new());
+            }
             snapshot::check_work(ctx, id, c_min, c_max_excl)?;
             // Existing received solids do not consume a sparse slot when
             // replacing air. Count holes against the merged view.
@@ -7972,7 +8012,13 @@ pub(crate) mod terrain_voxels {
         ctx: &WorldRef, id: &str, c_min: [i32;3], c_max_excl: [i32;3],
         matches: impl Fn(i32) -> bool, target: i32, transform: impl Fn(Voxel) -> Option<Voxel>,
     ) -> mlua::Result<MultiValue> {
-        water::prepare_edit(ctx, id)?;
+        if water::mesh_present(ctx,id) {
+            if matches(MATERIAL_WATER) && water::mesh_overlaps(ctx,id,c_min,c_max_excl) {
+                water::prepare_edit(ctx,id)?;
+            } else if !terrain_has_sparse_voxels(ctx,id) {
+                return Ok(MultiValue::new());
+            }
+        }
         if let Some(cuts) = snapshot::Cuts::new(ctx, id) {
             cuts.replace(ctx, id, c_min, c_max_excl, matches, target);
         }

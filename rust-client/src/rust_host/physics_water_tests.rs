@@ -657,6 +657,31 @@ fn closed_terrain_water_mesh_reads_distant_pools_and_partial_shores() {
 }
 
 #[test]
+fn closed_terrain_water_mesh_noop_brushes_keep_the_original_shell() {
+    for centers in [[-10,10],[-8,100000]] {
+        let (lua, ctx, _) = tests::setup_world(vec![json!({
+            "id":"pond","class_name":"Terrain","name":"Terrain","parent":"ws","server_owned":true,
+            "properties":{"CanCollide":true,"CollisionGeometry":pool_geometry(centers)}
+        })]);
+        let epoch = ctx.borrow().nodes.terrain_epoch();
+        lua.load(format!("{SETUP}\n{}",r#"
+            local wet=Region3.new(v(-12,12,-4),v(-8,16,0))
+            local gap=Region3.new(v(0,12,-4),v(4,16,0))
+            local m=Enum.Material
+            t:FillBall(v(2,14,-2),1,m.Air)
+            t:FillRegion(wet,4,m.Water)
+            t:ReplaceMaterial(wet,4,m.Air,m.Rock)
+            t:ReplaceMaterial(wet,4,m.Rock,m.Ice)
+            t:ReplaceMaterial(gap,4,m.Water,m.Ice)
+            t:ClearVoxelsAsync_beta(gap,{"LiquidOccupancy"})
+        "#)).exec().unwrap();
+        assert_eq!(geometry::terrain_geometry(&ctx.borrow(),"pond").unwrap()["kind"], "triangle_mesh");
+        assert_eq!(ctx.borrow().nodes.terrain_epoch(),epoch);
+        assert!(!geometry::terrain_has_sparse_voxels(&ctx,"pond"));
+    }
+}
+
+#[test]
 fn closed_terrain_water_mesh_rejects_invalid_writes_without_converting() {
     for centers in [[-10,10],[-8,100000]] {
         let (lua, ctx, _) = tests::setup_world(vec![json!({
