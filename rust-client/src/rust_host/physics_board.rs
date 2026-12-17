@@ -46,14 +46,17 @@ pub(super) fn mount(
     root: &str,
     contacts: Vec<(String, String)>,
 ) -> mlua::Result<()> {
-    let released = seats::released_board(lua, ctx, |id| {
+    let released = seats::released_board(lua, ctx, |id, rider| {
         joint_graph::world_root(ctx, id).as_deref() != Some(root)
-            || contacts.iter().any(|(b, _)| b == id)
+            || contacts.iter().any(|(b, h)| b == id && h == rider)
     });
     for (board, h) in contacts {
-        if released.as_ref() == Some(&board)
+        if released
+            .as_ref()
+            .is_some_and(|(b, r)| b == &board && r == &h)
             || read_bool(ctx, &h, "Sit") == Some(true)
             || read_number(ctx, &h, "Health").is_some_and(|hp| hp <= 0.)
+            || humanoid_state::observed(ctx, &h)? == Some(15)
             || read_ref(ctx, &board, "ControllingHumanoid").is_some()
             || ctx
                 .borrow()
@@ -110,7 +113,17 @@ pub(super) fn mount(
             None,
         )?;
         if let Some(id) = world::instance_id(&motor) {
-            seats::board_mount(lua, ctx, board.clone(), id, part);
+            seats::board_mount(
+                lua,
+                ctx,
+                seats::Mount {
+                    board: board.clone(),
+                    motor: id,
+                    part,
+                    rider: h,
+                    root: root.to_owned(),
+                },
+            );
             seats::boards(lua, ctx, root, Some(&HashSet::from([board])))?;
         }
         break;

@@ -20,6 +20,62 @@ fn tick(lua: &mlua::Lua, s: &scheduler::SchedulerRef) {
 }
 
 #[test]
+fn skateboard_generated_mount_retires_with_rider_or_board() -> Result<()> {
+    for change in [
+        "rider.Health=0",
+        "motor.Enabled=false",
+        "motor:Destroy()",
+        "model.Parent=nil",
+        "board.Parent=nil",
+        "player.Character=Instance.new('Model',workspace)",
+        "rider:Destroy()",
+        "root:Destroy()",
+    ] {
+        let (lua, _w) = setup()?;
+        let sched = scheduler_for(&lua)?;
+        lua.load(r#"
+            board=Instance.new("SkateboardPlatform",workspace)
+            board.Anchored=true
+            board.Size=Vector3.new(4,1,8)
+            board.Position=Vector3.new(0,50,0)
+            player=game:GetService("Players").LocalPlayer
+            function mount()
+                model=Instance.new("Model",workspace)
+                rider=Instance.new("Humanoid",model)
+                rider.EvaluateStateMachine=false
+                rider.BreakJointsOnDeath=false
+                root=Instance.new("Part",model)
+                root.Name="HumanoidRootPart"
+                root.Size=Vector3.new(2,2,2)
+                root.Position=Vector3.new(0,51.5,0)
+                player.Character=model
+                workspace:StepPhysics(1/60)
+                assert(board.ControllingHumanoid==rider,"mount failed")
+            end
+            mount()
+            motor=board:FindFirstChildOfClass("Motor6D")
+            ctrl=board.Controller
+            leaves=0
+            board.Unequipped:Connect(function() leaves+=1 end)
+        "#).exec()?;
+        lua.load(change).exec()?;
+        lua.load(r#"
+            workspace:StepPhysics(1/60)
+            workspace:StepPhysics(1/60)
+            assert(motor.Parent==nil,"stale motor")
+            assert(ctrl.Parent==nil and board.Controller==nil,"stale controller")
+            assert(board.ControllingHumanoid==nil,"stale rider")
+        "#).set_name(change).exec()?;
+        tick(&lua, &sched);
+        if change != "rider:Destroy()" {
+            lua.load("assert(leaves==1,leaves)").set_name(change).exec()?;
+        }
+        lua.load("model:Destroy(); board.Parent=workspace; mount()").set_name(change).exec()?;
+    }
+    Ok(())
+}
+
+#[test]
 fn skateboard_contact_mount_and_escape_require_new_contact_to_remount() -> Result<()> {
     let (lua, _w) = setup()?;
     let sched = scheduler_for(&lua)?;

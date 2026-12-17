@@ -106,11 +106,12 @@ pub(super) fn boards(
     if ctx.borrow().nodes.static_class_count(&["SkateboardPlatform"]) == 0 {
         return Ok(equipped);
     }
+    let detached = retire_mount(lua, ctx, root, filter)?;
     let boards = ctx.borrow().nodes.class_ids("SkateboardPlatform");
     for board in boards {
-        if filter.is_some_and(|parts| !parts.contains(&board))
+        if detached.as_ref() != Some(&board) && (filter.is_some_and(|parts| !parts.contains(&board))
             || super::joint_graph::world_root(ctx, &board).as_deref() != Some(root)
-        {
+        ) {
             continue;
         }
         let read = |id: &str, key| reference(world::get_property(ctx, id, key).ok());
@@ -136,8 +137,8 @@ pub(super) fn boards(
                 // left behind when the two assemblies separate.
                 if local_humanoid(ctx, &old) && rider.is_none() {
                     with_seating(lua, ctx, |s| {
-                        s.released_board = Some(board.clone());
-                        if s.board_mount.as_ref().is_some_and(|(id, _, _)| id == &board) {
+                        s.released_board = Some((board.clone(), old.clone()));
+                        if s.board_mount.as_ref().is_some_and(|m| m.board == board) {
                             s.board_mount = None;
                         }
                     });
@@ -361,9 +362,9 @@ fn leave(lua: &Lua, ctx: &WorldRef, seat: &str, humanoid: &str) -> mlua::Result<
 /// The local character's seat contacts and requests (main VM only).
 #[derive(Default)]
 struct LocalSeating {
-    board_mount: Option<(String, String, String)>,
-    released_board: Option<String>,
-    world: usize,
+    board_mount: Option<Mount>,
+    released_board: Option<(String, String)>,
+    world: u64,
     touching: BTreeSet<String>,
     /// When this client last asked each seat to seat it (Roblox: once per 2 s).
     asked: HashMap<String, Instant>,
@@ -379,28 +380,68 @@ const RESEAT_DELAY: Duration = Duration::from_secs(3);
 const SEATED: i32 = 13;
 const DEAD: i32 = 15;
 
-pub(super) fn board_mount(lua: &Lua, ctx: &WorldRef, board: String, motor: String, rider: String) {
-    with_seating(lua, ctx, |s| s.board_mount = Some((board, motor, rider)));
+pub(super) struct Mount {
+    pub board: String,
+    pub motor: String,
+    pub part: String,
+    pub rider: String,
+    pub root: String,
+}
+
+pub(super) fn board_mount(lua: &Lua, ctx: &WorldRef, mount: Mount) {
+    with_seating(lua, ctx, |s| s.board_mount = Some(mount));
+}
+
+fn retire_mount(
+    lua: &Lua, ctx: &WorldRef, root: &str, filter: Option<&std::collections::HashSet<String>>,
+) -> mlua::Result<Option<String>> {
+    let stale = {
+        let Some(state) = lua.app_data_ref::<LocalSeating>() else { return Ok(None) };
+        let Some(m) = state.board_mount.as_ref() else { return Ok(None) };
+        if state.world != ctx.borrow().uid || m.root != root
+            || filter.is_some_and(|parts| !parts.contains(&m.board) && !parts.contains(&m.part))
+        {
+            return Ok(None);
+        }
+        let w = ctx.borrow();
+        let valid = w.nodes.is_live(&m.rider) && w.nodes.is_live(&m.part)
+            && w.nodes.live_parent(&m.motor).as_ref() == Some(&m.board)
+            && flag(ctx, &m.motor, "Enabled") != Some(false)
+            && reference(world::get_property(ctx, &m.motor, "Part0").ok()).as_ref() == Some(&m.board)
+            && reference(world::get_property(ctx, &m.motor, "Part1").ok()).as_ref() == Some(&m.part)
+            && w.nodes.live_parent(&m.part) == w.nodes.live_parent(&m.rider)
+            && local_humanoid(ctx, &m.rider)
+            && super::joint_graph::world_root(ctx, &m.board).as_deref() == Some(root)
+            && super::joint_graph::world_root(ctx, &m.part).as_deref() == Some(root)
+            && flag(ctx, &m.rider, "Sit") != Some(true)
+            && world::get_property(ctx, &m.rider, "Health").ok().and_then(|v| v.as_f64()).is_none_or(|n| n > 0.)
+            && humanoid_state::observed(ctx, &m.rider)? != Some(DEAD);
+        if valid { return Ok(None); }
+        m.board.clone()
+    };
+    release_board(lua, ctx)?;
+    Ok(Some(stale))
 }
 
 pub(super) fn release_board(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
-    let Some((board, motor, rider)) = with_seating(lua, ctx, |s| s.board_mount.take()) else {
+    let Some(Mount { board, motor, part, rider, .. }) = with_seating(lua, ctx, |s| s.board_mount.take()) else {
         return Ok(());
     };
     if ctx.borrow().nodes.live_parent(&motor).as_ref() == Some(&board)
         && ctx.borrow().nodes.server_owned(&motor) == Some(false)
         && reference(world::get_property(ctx, &motor, "Part0").ok()).as_ref() == Some(&board)
-        && reference(world::get_property(ctx, &motor, "Part1").ok()).as_ref() == Some(&rider)
+        && (reference(world::get_property(ctx, &motor, "Part1").ok()).as_ref() == Some(&part)
+            || (!ctx.borrow().nodes.is_live(&part) && reference(world::get_property(ctx, &motor, "Part1").ok()).is_none()))
     {
-        with_seating(lua, ctx, |s| s.released_board = Some(board));
+        with_seating(lua, ctx, |s| s.released_board = Some((board, rider)));
         world::destroy_instance(lua, ctx, &motor)?;
     }
     Ok(())
 }
 
-pub(super) fn released_board(lua: &Lua, ctx: &WorldRef, touching: impl FnOnce(&str) -> bool) -> Option<String> {
+pub(super) fn released_board(lua: &Lua, ctx: &WorldRef, touching: impl FnOnce(&str, &str) -> bool) -> Option<(String, String)> {
     with_seating(lua, ctx, |s| {
-        if s.released_board.as_deref().is_some_and(|id| !touching(id)) {
+        if s.released_board.as_ref().is_some_and(|(id, h)| !touching(id, h)) {
             s.released_board = None;
         }
         s.released_board.clone()
@@ -408,7 +449,7 @@ pub(super) fn released_board(lua: &Lua, ctx: &WorldRef, touching: impl FnOnce(&s
 }
 
 fn with_seating<R>(lua: &Lua, ctx: &WorldRef, f: impl FnOnce(&mut LocalSeating) -> R) -> R {
-    let key = std::rc::Rc::as_ptr(ctx) as usize;
+    let key = ctx.borrow().uid;
     let mut seating = lua
         .remove_app_data::<LocalSeating>()
         .filter(|s| s.world == key)
