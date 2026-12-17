@@ -109,7 +109,7 @@ impl PathStatusKind {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct AgentParameters {
     radius: f64,
     height: f64,
@@ -132,7 +132,7 @@ impl Default for AgentParameters {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 struct ComputedWaypoint {
     position: [f64; 3],
     action: i32,
