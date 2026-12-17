@@ -720,14 +720,33 @@ impl PieceIndex {
         if n < 32 || queries < 32 || queries.saturating_mul(n) <= 16384 {
             return Ok(index);
         }
-        let widths = sub3(b.bounds.high, b.bounds.low);
-        let axis = (0..3).max_by(|&i, &j| widths[i].total_cmp(&widths[j])).unwrap();
         let levels = n.ilog2() as usize + 1;
-        let cost = (queries + n) * levels;
+        let sample = n.min(64);
+        let cost = (queries + n) * levels + sample;
         if cost > WORK_LIMIT.saturating_sub(*work) {
             return Ok(index);
         }
         charge(work, cost)?;
+        // A strip can span the longest axis on every face. Prefer an axis
+        // with many distinct face positions and narrow projected spans.
+        // Counting occupied bins also discounts stacks of coplanar faces.
+        let widths = sub3(b.bounds.high, b.bounds.low);
+        let mut bins = [0u64; 3];
+        let mut coverage = [0.; 3];
+        for row in 0..sample {
+            let bounds = b.piece(row * n / sample).bounds();
+            for i in 0..3 {
+                if widths[i] <= CONTACT_EPS { continue; }
+                let mid = (bounds.low[i] + bounds.high[i]) * 0.5;
+                let bin = ((mid - b.bounds.low[i]) * 64. / widths[i]) as usize;
+                bins[i] |= 1u64 << bin.min(63);
+                coverage[i] += (bounds.high[i] - bounds.low[i]) / widths[i];
+            }
+        }
+        let score = |i: usize| bins[i].count_ones() as f64 * (sample as f64 - coverage[i]).max(0.);
+        let axis = (0..3).max_by(|&i, &j| {
+            score(i).total_cmp(&score(j)).then_with(|| widths[i].total_cmp(&widths[j]))
+        }).unwrap();
         index.axis = axis;
         index.spans = (0..n).map(|i| {
             let bounds = b.piece(i).bounds();
@@ -1054,6 +1073,27 @@ fn geometry_indexed_containment_matches_full_rays_on_each_axis() {
             }
         }
         assert!(indexed < full / 2, "{indexed} vs {full}");
+    }
+}
+
+#[test]
+fn geometry_piece_index_prunes_long_strips_along_each_axis() {
+    for axis in 0..3 {
+        let long = (axis + 1) % 3;
+        let hulls = (0..512).map(|i| {
+            let mut low = [0.; 3];
+            low[axis] = i as f64;
+            let mut high = add3(low, [1.; 3]);
+            high[long] = 4096.;
+            vec![low, high]
+        }).collect();
+        let body = FixedGeometry::from_hulls(hulls).0;
+        let mut index = PieceIndex::new(&body, &body, &mut 0).unwrap();
+        for i in [0, 255, 511] {
+            let bounds = body.piece(i).bounds();
+            let candidates: Vec<_> = index.query(bounds, CONTACT_EPS, body.piece_count()).collect();
+            assert_eq!(candidates, (i.saturating_sub(1)..=(i+1).min(511)).collect::<Vec<_>>());
+        }
     }
 }
 

@@ -3007,7 +3007,8 @@ fn camera_dense_terrain_keeps_nearest_surface_for_each_ray() -> mlua::Result<()>
         for i in 0..=1024 {
             let x = -8. + i as f64 / 64.;
             let j = vertices.len();
-            vertices.extend([[x,-1.,z], [x,1.,z]]);
+            // Y is longest but every triangle spans its entire range.
+            vertices.extend([[x,-16.,z], [x,16.,z]]);
             if i > 0 {
                 faces.extend([[j-2,j-1,j], [j,j-1,j+1]]);
             }
