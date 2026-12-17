@@ -229,36 +229,32 @@ impl OwnedPartPoses {
             if node.class_name()=="AnimationConstraint" && !crate::owned_part_scene::kinematic(view,node.id()) {
                 return;
             }
-            // Keep incomplete replicated hinges guarded until both endpoints
-            // are available. Complete hinges are solved as independent bodies.
-            if node.class_name()=="HingeConstraint" {
+            let legacy = is_a(node.class_name(),"JointInstance",parents);
+            let parts = if node.class_name() != "WeldConstraint" && !legacy {
                 use crate::owned_part_scene::{attachment_owner,attachment_frame_ready,workspace};
-                let Some(root) = workspace(view,node.id()) else { return };
                 let refs = [node.property("Attachment0"),node.property("Attachment1")];
                 let sockets = refs.each_ref().map(|v|v.as_ref()?.get("$ref")?.as_str());
                 let owners = sockets.map(|s|s.and_then(|id|attachment_owner(view,id, |_| {})));
+                // A known non-part boundary disables the whole link. Missing
+                // ancestry still guards the known end while the other streams in.
                 if owners.contains(&Some(None)) { return; }
                 let parts = owners.map(Option::flatten);
-                // A same-body hinge has no relative motion. Cross-world
-                // references are inactive, not a partially loaded assembly.
-                if parts[0].is_some() && parts[0]==parts[1] { return; }
-                if parts.iter().flatten().any(|p|workspace(view,p).as_ref()!=Some(&root)) { return; }
-                let mut ready = parts.iter().all(Option::is_some);
-                for socket in sockets.into_iter().flatten() {
-                    attachment_owner(view, socket, |id| {
-                        ready &= *hinge_frames.entry(shared_node_id(view,id))
-                            .or_insert_with(||attachment_frame_ready(view,id));
-                    });
-                }
-                if !ready {
-                    for part in parts.into_iter().flatten() {
-                        connected.insert(shared_node_id(view,part));
+                if node.class_name()=="HingeConstraint" {
+                    let Some(root) = workspace(view,node.id()) else { return };
+                    if parts[0].is_some() && parts[0]==parts[1] { return; }
+                    if parts.iter().flatten().any(|p|workspace(view,p).as_ref()!=Some(&root)) { return; }
+                    // Complete hinges are solved as independent bodies.
+                    let mut ready = parts.iter().all(Option::is_some);
+                    for socket in sockets.into_iter().flatten() {
+                        attachment_owner(view, socket, |id| {
+                            ready &= *hinge_frames.entry(shared_node_id(view,id))
+                                .or_insert_with(||attachment_frame_ready(view,id));
+                        });
                     }
+                    if ready { return; }
                 }
-                return;
-            }
-            let legacy = is_a(node.class_name(),"JointInstance",parents);
-            let parts = if node.class_name() == "WeldConstraint" || legacy {
+                parts.map(|part|part.map(|id|shared_node_id(view,id)))
+            } else {
                 // Use the same endpoint precedence as the received weld solver.
                 [("Part0","Part0Internal"),("Part1","Part1Internal")].map(|(name,internal)| {
                     let endpoint = |key| {
@@ -268,12 +264,6 @@ impl OwnedPartPoses {
                     if node.class_name() == "WeldConstraint" {
                         endpoint(internal).or_else(|| endpoint(name))
                     } else { endpoint(name) }
-                })
-            } else {
-                ["Attachment0","Attachment1"].map(|key| {
-                    let reference = node.property(key)?;
-                    let part = crate::owned_part_scene::attachment_part(view,reference["$ref"].as_str()?)?;
-                    Some(shared_node_id(view,part))
                 })
             };
             if !inactive_link(view,node.id(),&parts,legacy) {

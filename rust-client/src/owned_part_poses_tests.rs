@@ -362,6 +362,44 @@ fn rigid_links_follow_container_membership_and_ignore_self_connections() {
 }
 
 #[test]
+fn rigid_attachment_links_distinguish_missing_ancestry_from_inactive_endpoints() {
+    let mut schema = parents();
+    schema.insert("RigidConstraint".into(),"Constraint".into());
+    for class in ["RigidConstraint","AnimationConstraint"] {
+        let mut store = world();
+        store.apply_delta(&json!({"version":1,"delta":true,"sequence":15,"actions":[
+            {"sequence":11,"kind":"create","node":{"id":"1:8","class_name":"Part","parent":"workspace"}},
+            {"sequence":12,"kind":"create","node":{"id":"model","class_name":"Model","parent":"1:8"}},
+            {"sequence":13,"kind":"create","node":{"id":"a","class_name":"Attachment","parent":"1:7"}},
+            {"sequence":14,"kind":"create","node":{"id":"folder","class_name":"Folder","parent":"model"}},
+            {"sequence":15,"kind":"create","node":{"id":"joint","class_name":class,"parent":"workspace",
+                "properties":{"Attachment0":{"$ref":"a"},"Attachment1":{"$ref":"b"}}}}
+        ]})).unwrap();
+        let mut model = OwnedPartPoses::default();
+        model.ensure_topology(&store.view(),&schema);
+        assert!(model.topology.borrow().connected.contains("1:7"),"{class}: missing attachment");
+        for (seq,action,count) in [
+            (16,json!({"kind":"create","node":{"id":"b","class_name":"Bone","parent":"folder"}}),0),
+            (17,json!({"kind":"set","id":"folder","fields":{"Parent":{"$ref":"1:8"}}}),2),
+            (18,json!({"kind":"set","id":"folder","fields":{"Parent":{"$ref":"model"}}}),0),
+            (19,json!({"kind":"set","id":"joint","fields":{"Attachment1":{"$ref":"folder"}}}),0),
+            (20,json!({"kind":"set","id":"joint","fields":{"Attachment1":{"$ref":"late"}}}),1),
+        ] {
+            let mut action = action;
+            action["sequence"] = json!(seq);
+            let delta = json!({"version":1,"delta":true,"sequence":seq,"actions":[action]});
+            store.apply_delta(&delta).unwrap();
+            model.observe_replication(&SessionRecord {
+                packet_kind:131,world_sequence:seq,world_delta:delta.into(),events:vec![],
+                pings:vec![],tags:vec![],regions:vec![],metadata:vec![],property_changes:vec![],
+            });
+            model.ensure_topology(&store.view(),&schema);
+            assert_eq!(model.topology.borrow().connected.len(),count,"{class} {seq}");
+        }
+    }
+}
+
+#[test]
 fn inactive_hinges_do_not_freeze_independent_parts() {
     for (parent,other) in [("workspace","bone"),("workspace","other_world_part"),("other_world","1:8"),
         ("workspace","model"),("workspace","camera")] {
