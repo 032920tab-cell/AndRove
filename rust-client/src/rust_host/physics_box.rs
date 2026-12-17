@@ -73,6 +73,7 @@ pub(super) fn clip(poly: &mut [V; 10], count: usize, normal: V, limit: f64) -> u
 struct SupportIndex<'a> {
     triangles: &'a [[V;3]],
     axis: usize,
+    projection: Option<V>,
     secondary: usize,
     spans: Vec<(f64,f64,usize)>,
 }
@@ -80,7 +81,7 @@ struct SupportIndex<'a> {
 impl<'a> SupportIndex<'a> {
     fn new(tris: &'a [[V;3]]) -> Self {
         if tris.len()<32 {
-            return Self { triangles:tris, axis:0, secondary:1, spans:Vec::new() };
+            return Self { triangles:tris, axis:0, projection:None, secondary:1, spans:Vec::new() };
         }
         let mut low = [f64::INFINITY;3];
         let mut high = [f64::NEG_INFINITY;3];
@@ -96,8 +97,12 @@ impl<'a> SupportIndex<'a> {
         let axis = (0..3).max_by(|&a,&b| width[a].total_cmp(&width[b])).unwrap();
         let secondary = (0..3).filter(|&i| i!=axis)
             .max_by(|&a,&b| width[a].total_cmp(&width[b])).unwrap();
+        // Narrow strips can overlap along every world axis after rotation.
+        // Try the in-plane perpendicular to a long edge, but only use it
+        // if it narrows the spans relative to the overall spread.
+        let projection = Self::strip_axis(tris,axis,width[axis]);
         let mut spans: Vec<_> = tris.iter().enumerate().map(|(i,t)| {
-            let (lo,hi) = Self::span(t,axis);
+            let (lo,hi) = Self::primary(t,axis,projection);
             (lo,hi,i)
         }).collect();
         spans.sort_unstable_by(|a,b| a.0.total_cmp(&b.0).then(a.2.cmp(&b.2)));
@@ -106,7 +111,40 @@ impl<'a> SupportIndex<'a> {
             end = end.max(span.1);
             span.1 = end;
         }
-        Self { triangles:tris, axis,secondary,spans }
+        Self { triangles:tris, axis,projection,secondary,spans }
+    }
+
+    fn strip_axis(tris: &[[V;3]], axis:usize, spread:f64) -> Option<V> {
+        let [a,b,c] = tris[tris.len()/2];
+        let ab = sub3(b,a);
+        let ac = sub3(c,a);
+        let normal = cross3(ab,ac);
+        let mut edges = [ab,ac,sub3(c,b)];
+        edges.sort_unstable_by(|&p,&q| dot3(p,p).total_cmp(&dot3(q,q)));
+        let edge = edges[1];
+        if len3(normal)*8. >= dot3(edge,edge) { return None; }
+        let v = cross3(normal,edge);
+        let len = len3(v);
+        if len <= 1e-18 { return None; }
+        let dir = scale3(v,1./len);
+        let mut old = 0.;
+        let mut new = 0.;
+        let (mut low,mut high) = (f64::INFINITY,f64::NEG_INFINITY);
+        for t in tris.iter().step_by((tris.len()/32).max(1)) {
+            let (a,b) = Self::span(t,axis);
+            old += b-a;
+            let (a,b) = Self::primary(t,axis,Some(dir));
+            new += b-a;
+            low = low.min(a+b);
+            high = high.max(a+b);
+        }
+        (new*spread*2. < old*(high-low)*0.5).then_some(dir)
+    }
+
+    fn primary(t: &[V;3], axis:usize, projection:Option<V>) -> (f64,f64) {
+        let Some(dir) = projection else { return Self::span(t,axis) };
+        let [a,b,c] = t.map(|p| dot3(p,dir));
+        (a.min(b).min(c),a.max(b).max(c))
     }
 
     fn span(t: &[V;3], k:usize) -> (f64,f64) {
@@ -115,7 +153,7 @@ impl<'a> SupportIndex<'a> {
 
     fn candidates(&self, tri: &[V;3], count:usize) -> impl Iterator<Item=usize> + '_ {
         let range = if self.spans.is_empty() { 0..count } else {
-            let (lo,hi) = Self::span(tri,self.axis);
+            let (lo,hi) = Self::primary(tri,self.axis,self.projection);
             let start = self.spans.partition_point(|s| s.1+4e-6 < lo);
             let end = self.spans.partition_point(|s| s.0 <= hi+4e-6);
             start..end
@@ -421,10 +459,21 @@ fn dense_floor_contact_streams_larger_side_in_either_order() {
     let floor = geometry::FixedGeometry::test_triangles(vertices.clone(),faces.clone());
     faces.reverse();
     let other = geometry::FixedGeometry::test_triangles(vertices,faces);
+    let pose = geometry::PosedPrimitive {
+        position:[1000.,-200.,300.],
+        rotation:[0.64,-0.6,0.48,0.48,0.8,0.36,-0.6,0.,0.8],
+        size:[2.;3],shape:1,
+    };
+    let (tilted,reverse) = (floor.at_pose(&pose),other.at_pose(&pose));
     for dx in [-0.125,0.,0.125] {
         let patch = translated_mesh_pair_face(&floor,&other,[0.;3],[0.,1.,0.],[dx,0.,0.]);
         assert!((patch.area-2.*(2.-dx.abs())).abs()<1e-7,"area {}",patch.area);
         assert!(len3(sub3(patch.point,[dx*0.5,0.,0.]))<1e-7);
+        let offset = scale3(col0(&pose.rotation),dx);
+        let rotated = translated_mesh_pair_face(&tilted,&reverse,pose.position,
+            col1(&pose.rotation),offset);
+        assert!((rotated.area-patch.area).abs()<1e-7,"tilted area {}",rotated.area);
+        assert!(len3(sub3(rotated.point,add3(pose.position,scale3(offset,0.5))))<1e-7);
     }
     // More triangles than the floor overall, but only two within the
     // footprint. The first estimate chooses the floor and must retry.
