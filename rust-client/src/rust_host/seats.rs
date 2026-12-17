@@ -92,21 +92,23 @@ fn set(lua: &Lua, ctx: &WorldRef, id: &str, key: &str, value: Json) -> mlua::Res
     Ok(())
 }
 
-/// Seats with an occupant (seat -> Humanoid), per world, so a seat removed
-/// with its vehicle (no weld row of its own) still lets its occupant go.
-#[derive(Default)]
-struct Occupied(HashMap<usize, HashMap<String, String>>);
+struct SeatWatch {
+    targets: Vec<String>,
+    // A successful humanoid_of ends the path with the rider. Keep it
+    // available even after the seat is destroyed or its ID is reused.
+    resolved: bool,
+}
 
 #[derive(Default)]
 struct WeldLinks {
-    by_seat: HashMap<String, Vec<String>>,
+    by_seat: HashMap<String, SeatWatch>,
     by_target: HashMap<String, BTreeSet<String>>,
 }
 
 #[derive(Default)]
 struct SeatLinks(HashMap<usize, WeldLinks>);
 
-fn update_links(lua: &Lua, ctx: &WorldRef, seat: &str, watched: Vec<String>) {
+fn update_links(lua: &Lua, ctx: &WorldRef, seat: &str, watched: Vec<String>, resolved: bool) {
     let key = std::rc::Rc::as_ptr(ctx) as usize;
     if watched.is_empty() && !lua.app_data_ref::<SeatLinks>()
         .is_some_and(|all| all.0.get(&key).is_some_and(|links| links.by_seat.contains_key(seat))) {
@@ -115,7 +117,7 @@ fn update_links(lua: &Lua, ctx: &WorldRef, seat: &str, watched: Vec<String>) {
     let mut all = lua.remove_app_data::<SeatLinks>().unwrap_or_default();
     let links = all.0.entry(key).or_default();
     if let Some(old) = links.by_seat.remove(seat) {
-        for id in old {
+        for id in old.targets {
             if let Some(set) = links.by_target.get_mut(&id) {
                 set.remove(seat);
                 if set.is_empty() { links.by_target.remove(&id); }
@@ -126,33 +128,17 @@ fn update_links(lua: &Lua, ctx: &WorldRef, seat: &str, watched: Vec<String>) {
         for id in &watched {
             links.by_target.entry(id.clone()).or_default().insert(seat.to_owned());
         }
-        links.by_seat.insert(seat.to_owned(), watched);
+        links.by_seat.insert(seat.to_owned(), SeatWatch { targets: watched, resolved });
     }
     if links.by_seat.is_empty() { all.0.remove(&key); }
     lua.set_app_data(all);
 }
 
-fn occupied(lua: &Lua, ctx: &WorldRef, seat: &str, humanoid: Option<&str>) {
-    let key = std::rc::Rc::as_ptr(ctx) as usize;
-    let mut map = lua.remove_app_data::<Occupied>().unwrap_or_default();
-    let seats = map.0.entry(key).or_default();
-    match humanoid {
-        Some(humanoid) => {
-            seats.insert(seat.to_owned(), humanoid.to_owned());
-        }
-        None => {
-            seats.remove(seat);
-            if seats.is_empty() {
-                map.0.remove(&key);
-            }
-        }
-    }
-    lua.set_app_data(map);
-}
-
 fn recorded_occupant(lua: &Lua, ctx: &WorldRef, seat: &str) -> Option<String> {
     let key = std::rc::Rc::as_ptr(ctx) as usize;
-    lua.app_data_ref::<Occupied>()?.0.get(&key)?.get(seat).cloned()
+    let all = lua.app_data_ref::<SeatLinks>()?;
+    let watch = all.0.get(&key)?.by_seat.get(seat)?;
+    watch.targets.last().filter(|_| watch.resolved).cloned()
 }
 
 /// `RemoteCreateSeatWeld` / `RemoteDestroySeatWeld` received on `seat`: the
@@ -174,30 +160,37 @@ pub(super) fn sync(lua: &Lua, ctx: &WorldRef, seat: &str) -> mlua::Result<()> {
 // Return the incoming rider only for a changed assignment. During a swap,
 // leave() needs the rider's old SeatPart until both seats have released.
 fn release_changed(lua: &Lua, ctx: &WorldRef, seat: &str) -> mlua::Result<Option<String>> {
-    let live = ctx.borrow().nodes.is_live(seat);
-    let previous = if live {
+    let live = matches!(ctx.borrow().nodes.live_class_name(seat), Some("Seat" | "VehicleSeat"));
+    let current = if live {
         reference(world::get_property(ctx, seat, "Occupant").ok())
     } else {
-        recorded_occupant(lua, ctx, seat)
+        None
     };
+    let previous = recorded_occupant(lua, ctx, seat).or_else(|| current.clone());
     let mut watched = Vec::new();
     let occupant = if live { welded_humanoid(ctx, seat, &mut watched) } else { None };
-    update_links(lua, ctx, seat, watched);
+    update_links(lua, ctx, seat, watched, occupant.is_some());
     if previous == occupant {
+        if let Some(rider) = occupant.as_deref() {
+            // A new Humanoid can have the same ID without its predecessor's SeatPart.
+            if reference(world::get_property(ctx, rider, "SeatPart").ok()).as_deref() != Some(seat) {
+                return Ok(occupant);
+            }
+            if current != occupant {
+                set(lua, ctx, seat, "Occupant", json!({"$ref": rider}))?;
+            }
+        }
         return Ok(None);
-    }
-    if let Some(old) = previous.as_deref() {
+    } else if let Some(old) = previous.as_deref() {
         leave(lua, ctx, seat, old)?;
     }
     if occupant.is_none() {
-        occupied(lua, ctx, seat, None);
         if live { set(lua, ctx, seat, "Occupant", Json::Null)?; }
     }
     Ok(occupant)
 }
 
 fn enter(lua: &Lua, ctx: &WorldRef, seat: &str, humanoid: &str) -> mlua::Result<()> {
-    occupied(lua, ctx, seat, Some(humanoid));
     set(lua, ctx, seat, "Occupant", json!({"$ref": humanoid}))?;
     set(lua, ctx, humanoid, "SeatPart", json!({"$ref": seat}))?;
     if local_humanoid(ctx, humanoid) {
@@ -674,6 +667,38 @@ mod tests {
         super::sync_all(&lua, &world).unwrap();
         delta(&lua, &world, 2, json!([{"kind": "destroy", "sequence": 2, "id": "chair"}]));
         assert!(lua.load("return workspace.Dad.Humanoid.SeatPart == nil").eval::<bool>().unwrap());
+    }
+
+    #[test]
+    fn replacing_a_seated_humanoid_restores_the_back_reference() {
+        let (lua, world) = live_world(true);
+        super::sync_all(&lua, &world).unwrap();
+        delta(&lua, &world, 3, json!([
+            {"kind":"destroy","sequence":2,"id":"dadhum"},
+            {"kind":"create","sequence":3,"node":{"id":"dadhum","class_name":"Humanoid",
+                "name":"Replacement","parent":"dad","properties":{"Sit":true}}}
+        ]));
+        lua.load(r#"
+            local h = workspace.Dad.Replacement
+            assert(workspace.Seat.Occupant == h)
+            assert(h.SeatPart == workspace.Seat, "missing SeatPart on replacement")
+        "#).exec().unwrap();
+    }
+
+    #[test]
+    fn replacing_a_seat_without_its_weld_releases_the_old_rider() {
+        let (lua, world) = live_world(true);
+        super::sync_all(&lua, &world).unwrap();
+        delta(&lua, &world, 3, json!([
+            {"kind":"destroy","sequence":2,"id":"chair"},
+            {"kind":"create","sequence":3,"node":{"id":"chair","class_name":"VehicleSeat",
+                "name":"Replacement","parent":"ws","properties":{"Occupant":null}}}
+        ]));
+        lua.load(r#"
+            assert(not workspace.Replacement.Occupant)
+            assert(not workspace.Dad.Humanoid.SeatPart, "rider still references replacement")
+        "#).exec().unwrap();
+        assert!(super::recorded_occupant(&lua, &world, "chair").is_none());
     }
 
     #[test]
