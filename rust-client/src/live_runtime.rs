@@ -1721,6 +1721,9 @@ impl LiveRuntime {
         state.results.extend(results);
         Ok(())
     }
+    pub(crate) fn loading_control(&self) -> Option<crate::dashboard::DashboardControl> {
+        self.load_dashboard.clone()
+    }
     pub fn active_remote_server_requests(&mut self) -> Result<HashSet<u64>, String> {
         self.remote_server
             .lock()

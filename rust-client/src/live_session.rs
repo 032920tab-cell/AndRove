@@ -1319,6 +1319,16 @@ impl ReceivedWorld {
     fn ingest_received(&mut self, message: &Incoming) -> Result<Vec<Vec<u8>>, &'static str> {
         self.ingest_received_payload(&message.payload)
     }
+    fn publish_load_progress(&self, dashboard: &crate::dashboard::DashboardControl) {
+        dashboard.update(json!({"load_progress": {
+            "schema_received": self.core.schema_installed(),
+            "globals_received": self.core.scope().is_some(),
+            "initial_world_tag_received": self.initial_tag,
+            "world_packets_committed": self.core.committed_packets(),
+            "world_packets_rejected": self.core.rejected_packets(),
+            "world_nodes": self.core.world_view().map_or(0, |view| view.node_count()),
+        }}));
+    }
     fn ingest_received_payload(&mut self, payload: &[u8]) -> Result<Vec<Vec<u8>>, &'static str> {
         // Receive timestamps describe separate network queues, not the order
         // in which this world owner processes them. Python samples its local
@@ -3827,6 +3837,8 @@ fn worker(
         }
     };
     world.milestones.mark("worker_started");
+    let mut loading = engine.as_ref().and_then(LiveRuntime::loading_control);
+    let mut next_progress = Instant::now();
     world.engine = engine;
     world.physics_enabled = physics_enabled;
     let mut next_physics = Instant::now();
@@ -3856,6 +3868,16 @@ fn worker(
                 }
             }
             break;
+        }
+        // Sample independently of successful commits: a rejected first
+        // world packet must be visible even when no VM delta can be sent.
+        if let Some(control) = &loading {
+            if control.ready() {
+                loading = None;
+            } else if Instant::now() >= next_progress {
+                world.publish_load_progress(control);
+                next_progress = Instant::now() + Duration::from_millis(500);
+            }
         }
         if physics_enabled && !stop.load(Ordering::Acquire) && Instant::now() >= next_physics {
             let physics_started = Instant::now();
@@ -7399,6 +7421,29 @@ mod runtime_tests {
         );
         let report = world.finish_engine().unwrap();
         assert_eq!(report["ok"], true, "{report}");
+    }
+
+    #[test]
+    fn dashboard_load_progress_counts_rejections_before_first_commit() {
+        let dashboard = crate::dashboard::DashboardControl::new();
+        let mut world = engine_world();
+        world.skip_decode_errors = true;
+        world.ingest(&[129]).unwrap();
+        world.publish_load_progress(&dashboard);
+        let before = dashboard.telemetry();
+        let p = &before["load_progress"];
+        assert_eq!(p["schema_received"], true);
+        assert_eq!(p["globals_received"], false);
+        assert_eq!(p["world_packets_rejected"], 1);
+        assert_eq!(p["world_packets_committed"], 0);
+        world.ingest(&fixture_globals()).unwrap();
+        world.publish_load_progress(&dashboard);
+        let after = dashboard.telemetry();
+        let p = &after["load_progress"];
+        assert_eq!(p["globals_received"], true);
+        assert_eq!(p["world_packets_committed"], 1);
+        assert_eq!(p["world_nodes"], 2);
+        assert_eq!(p["initial_world_tag_received"], false);
     }
 
     #[test]

@@ -730,8 +730,16 @@ impl LoadNotice {
         if seconds < 10. || self.was_ready {
             return None;
         }
+        let progress = &sample["load_progress"];
+        let rejected = progress["world_packets_rejected"].as_u64().unwrap_or(0) > 0;
         let message = match sample["load_stage"].as_str()? {
+            "globals" if progress["schema_received"] == false =>
+                "Connected. Waiting for the world schema.",
+            "globals" if rejected && progress["globals_received"] == false =>
+                "Connected. World packets were rejected before the first world data loaded.",
             "globals" => "Connected. Waiting for the first world data.",
+            "world" if rejected && progress["initial_world_tag_received"] == false =>
+                "Still replicating. Some world packets were rejected before loading finished.",
             "world" => "Connected. Waiting for initial world replication to finish.",
             "local_player" => "World received. Waiting for the local player.",
             "runtime" => "World and local player received. Waiting for Luau to start.",
@@ -813,6 +821,23 @@ mod tests {
         assert_eq!(notice["reason"], "é".repeat(600));
         assert!(notice.get("extra").is_none());
         assert_eq!(public["error"], "connection closed");
+    }
+
+    #[test]
+    fn slow_load_reports_missing_schema_and_rejections_once() {
+        let mut loading = LoadNotice::default();
+        let mut sample = json!({"phase":"connected","connected_seconds":12,"luau_ready":false,
+            "load_stage":"globals","load_progress":{"schema_received":false,
+            "globals_received":false,"world_packets_rejected":1}});
+        assert!(loading.observe(&sample).unwrap().contains("schema"));
+        sample["load_progress"]["schema_received"] = json!(true);
+        assert!(loading.observe(&sample).unwrap().contains("rejected"));
+        sample["load_progress"]["world_packets_rejected"] = json!(2);
+        assert!(loading.observe(&sample).is_none());
+        sample["load_stage"] = json!("world");
+        sample["load_progress"]["initial_world_tag_received"] = json!(false);
+        assert!(loading.observe(&sample).unwrap().contains("rejected"));
+        assert!(loading.observe(&sample).is_none());
     }
 
     #[test]

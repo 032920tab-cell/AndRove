@@ -157,13 +157,20 @@ impl DashboardControl {
         }
     }
     pub fn telemetry(&self) -> Value {
+        let ready = self.ready();
         let mut result = self
             .0
             .state
             .lock()
-            .map(|s| Value::Object(s.telemetry.clone()))
+            .map(|mut s| {
+                // Discard the loading-only counters before cloning telemetry
+                // so long-running sessions don't copy them on every sample.
+                if ready {
+                    s.telemetry.remove("load_progress");
+                }
+                Value::Object(s.telemetry.clone())
+            })
             .unwrap_or_else(|_| json!({}));
-        let ready = self.ready();
         result["luau_ready"] = json!(ready);
         if ready {
             if let Some(stage) = result.get_mut("load_stage") {
@@ -274,7 +281,7 @@ impl Drop for DashboardPump {
         self.control.0.generation.fetch_add(1, Ordering::AcqRel);
         if let Ok(mut state) = self.control.0.state.lock() {
             state.commands.clear();
-            for key in ["load_stage", "active_jobs", "pending_tasks", "vm_requests"] {
+            for key in ["load_stage", "load_progress", "active_jobs", "pending_tasks", "vm_requests"] {
                 state.telemetry.remove(key);
             }
         }
@@ -312,7 +319,10 @@ mod tests {
         }), None));
         let pump = DashboardPump::new(c.clone());
         c.0.ready.store(true, Ordering::Release);
-        c.update(json!({"load_stage":"runtime","connected_seconds":30,"active_jobs":2,"pending_tasks":3}));
+        c.update(json!({"load_stage":"runtime","connected_seconds":30,"active_jobs":2,
+            "pending_tasks":3,"load_progress":{"world_nodes":10}}));
+        assert!(c.telemetry().get("load_progress").is_none());
+        c.update(json!({"load_progress":{"world_nodes":11}}));
         c.status(1).unwrap();
         c.ui_request("ui_render", json!({"id":7})).unwrap();
         assert!(replies.lock().unwrap().is_empty());
@@ -324,7 +334,7 @@ mod tests {
         assert_eq!(rows[0]["ok"], false);
         assert!(c.0.state.lock().unwrap().commands.is_empty());
         let data = c.telemetry();
-        for key in ["load_stage", "active_jobs", "pending_tasks"] {
+        for key in ["load_stage", "load_progress", "active_jobs", "pending_tasks"] {
             assert!(data.get(key).is_none(), "{key}");
         }
         assert_eq!(data["connected_seconds"], 30);
