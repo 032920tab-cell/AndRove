@@ -203,6 +203,31 @@ fn received_primitives_derive_mass_and_follow_received_size_and_density() {
     }
 }
 #[test]
+fn received_mesh_inertia_scales_before_torque_and_impulse() {
+    for shared in [false, true] {
+        let mut p = part("p", 0.);
+        p["class_name"] = json!("MeshPart");
+        p["properties"]["Size"] = json!({"$vector3":[4,2,2]});
+        p["properties"]["InitialSize"] = json!({"$vector3":[2,2,2]});
+        p["properties"]["UnscaledVolume"] = json!(4.);
+        p["properties"]["UnscaledVolInertiaDiags"] = json!({"$vector3":[1.6,1.6,1.6]});
+        p["properties"]["UnscaledVolInertiaOffDiags"] = json!({"$vector3":[0,0,0]});
+        p["properties"]["AssemblyAngularVelocity"] = json!({"$vector3":[0,0,0]});
+        let mut h = Harness::new(shared, vec![p]);
+        let sample = "local t=workspace.p:AngularAccelerationToTorque(Vector3.one);return math.round(t.X*10),math.round(t.Y*10),math.round(t.Z*10)";
+        assert_eq!(h.run(sample), json!([32.,80.,80.]));
+        h.update("p", json!({"UnscaledVolInertiaOffDiags":{"$vector3":[0.1,0.1,0.1]}}));
+        assert_eq!(h.run(sample), json!([40.,86.,86.]));
+        h.update("p", json!({"UnscaledVolInertiaDiags":{"$vector3":[1,1,10]}}));
+        assert_eq!(h.run(sample), json!([53.,133.,133.]));
+        // Apply the impulse last: subsequent updates can advance the orientation.
+        h.update("p", json!({"UnscaledVolInertiaDiags":{"$vector3":[1.6,1.6,1.6]},
+            "UnscaledVolInertiaOffDiags":{"$vector3":[0,0,0]}}));
+        assert_eq!(h.run("local p=workspace.p;p:ApplyAngularImpulse(Vector3.new(0,8,0));return math.round(p.AssemblyAngularVelocity.Y*100)"),json!([100.]));
+    }
+}
+
+#[test]
 fn applying_mesh_expires_received_mass_and_pivot() {
     for shared in [false, true] {
         let mut p = part("p", 4.);

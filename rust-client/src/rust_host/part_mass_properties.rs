@@ -384,6 +384,32 @@ fn mesh_geometry(
     scaled_mesh_geometry(size,initial,unscaled)
 }
 
+/// Convert volume inertia into unit-mass covariance before nonuniform scaling.
+/// I = trace(C) Id - C, so C = trace(I)/2 Id - I. Off-diagonal components
+/// are assumed to be XY, XZ, YZ, matching the local mesh packing convention.
+pub(crate) fn received_mesh_covariance(
+    size: [f64; 3], get: impl Fn(&str) -> Option<Json>,
+) -> Option<[[f64; 3]; 3]> {
+    let diagonal = vector3(&get("UnscaledVolInertiaDiags")?)?;
+    let [xy, xz, yz] = vector3(&get("UnscaledVolInertiaOffDiags")?)?;
+    let volume = get("UnscaledVolume")?;
+    let (scale, _) = scaled_mesh_geometry(size, get("InitialSize").as_ref(), Some(&volume))?;
+    let half_trace = diagonal.iter().sum::<f64>() * 0.5;
+    let [x, y, z] = diagonal.map(|v| half_trace - v);
+    // Reject impossible second moments and singular tensors before inversion.
+    let minor = x*y - xy*xy;
+    let det = minor*z - x*yz*yz - y*xz*xz - 2.*xy*xz*yz;
+    if !(x > 0. && minor > 0. && det > 0. && det.is_finite()) {
+        return None;
+    }
+    let c = [[x,-xy,-xz],[-xy,y,-yz],[-xz,-yz,z]];
+    let volume = volume.as_f64()?;
+    let scaled = std::array::from_fn(|i| std::array::from_fn(|j| {
+        c[i][j] / volume * f64::from(scale[i]) * f64::from(scale[j])
+    }));
+    Some(scaled)
+}
+
 pub(crate) fn scaled_mesh_geometry(
     size: [f64;3], initial: Option<&Json>, unscaled: Option<&Json>,
 ) -> Option<([f32;3],f32)> {

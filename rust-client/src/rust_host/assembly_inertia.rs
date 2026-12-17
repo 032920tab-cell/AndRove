@@ -88,7 +88,9 @@ pub(crate) fn unit_primitive(size:[f64;3], shape:i64) -> Option<([f64;3], Matrix
 }
 
 fn mesh_covariance(ctx: &WorldRef, id: &str, size: [f64; 3]) -> Option<Matrix> {
-    let raw = world::stored_property(ctx, id, "__MeshCovariance")?;
+    let Some(raw) = world::stored_property(ctx, id, "__MeshCovariance").filter(|v| !v.is_null()) else {
+        return part_mass_properties::received_mesh_covariance(size, |key| world::get_property(ctx,id,key).ok());
+    };
     let [xx, yy, zz, xy, xz, yz] = serde_json::from_value::<[f64; 6]>(raw).ok()?;
     let unit = [[xx, xy, xz], [xy, yy, yz], [xz, yz, zz]];
     Some(std::array::from_fn(|i| std::array::from_fn(|j| unit[i][j]*size[i]*size[j])))
@@ -96,6 +98,10 @@ fn mesh_covariance(ctx: &WorldRef, id: &str, size: [f64; 3]) -> Option<Matrix> {
 
 pub(crate) fn unit_mesh(ctx: &WorldRef, id: &str, size: [f64; 3]) -> Option<Matrix> {
     let covariance = mesh_covariance(ctx, id, size)?;
+    unit_tensor(covariance)
+}
+
+pub(crate) fn unit_tensor(covariance: Matrix) -> Option<Matrix> {
     Some(Accumulator { mass: 1., center: [0.; 3], covariance }.finish().ok()?.tensor)
 }
 

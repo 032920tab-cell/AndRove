@@ -1735,10 +1735,17 @@ impl Scene {
         let forces = self.forces.get(id).map(Vec::as_slice).unwrap_or_default();
         let water=self.water.as_ref().filter(|w|!self.disjoint_flight && !w.empty()).cloned();
         let offset=mesh_offset(view,id,size);
-        if offset==[0.;3] && water.is_none() && air.is_none() && forces.is_empty() {
+        let mesh_tensor = view.class_name(id).filter(|class| mesh_class(class)).and_then(|_| {
+            crate::rust_host::geometry::part_mass_properties::received_mesh_covariance(
+                size, |key| view.get_property(id,key),
+            ).and_then(crate::rust_host::frame_phases::local_physics::unit_tensor)
+        });
+        if mesh_tensor.is_none() && offset==[0.;3] && water.is_none() && air.is_none() && forces.is_empty() {
             return Ok(Loads { primitive, moving_mesh, ..Default::default() });
         }
-        let wedge = if offset!=[0.;3] {
+        let wedge = if let Some(tensor) = mesh_tensor {
+            Some((offset, tensor))
+        } else if offset!=[0.;3] {
             let (_,tensor)=crate::rust_host::frame_phases::local_physics::unit_primitive(size,1)
                 .ok_or("invalid_mesh_inertia")?;
             Some((offset,tensor))
@@ -1993,7 +2000,7 @@ impl Scene {
                 _ => return Err("force_class_unsupported"),
             }
         }
-        if offset==[0.;3] && water.is_none() && air.is_none() && motor.is_none() && angular_motor.is_none() && world_moments.is_empty() && spin_targets.is_empty()
+        if mesh_tensor.is_none() && offset==[0.;3] && water.is_none() && air.is_none() && motor.is_none() && angular_motor.is_none() && world_moments.is_empty() && spin_targets.is_empty()
             && velocity_drives.is_empty() && orientations.is_empty() && positions.is_empty() && rockets.is_empty()
             && total == [0.; 3] && thrust == [0.; 3] && torque == [0.; 3] {
             return Ok(Loads { primitive, moving_mesh, ..Default::default() });
@@ -2001,7 +2008,8 @@ impl Scene {
         let mass = self.body_mass(view,id,size)?;
         let acceleration = total.map(|v| v / mass);
         let local_linear = thrust.map(|f| f / mass);
-        let inverse_moments = moments(size,shape).map(|m| 1./(mass*m));
+        let inverse_moments = mesh_tensor.map_or_else(|| moments(size,shape),
+            |tensor| std::array::from_fn(|i| tensor[i][i])).map(|m| 1./(mass*m));
         let wedge = wedge.map(|(center,tensor)|
             crate::rust_host::frame_phases::local_physics::inverse_wedge_tensor(tensor,mass)
                 .map(|inverse|Box::new((center,inverse)))).transpose()?;

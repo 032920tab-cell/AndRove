@@ -5095,6 +5095,25 @@ mod scene_cache_tests {
     }
 
     #[test]
+    fn owned_mesh_uses_scaled_received_inertia_even_with_zero_offset() {
+        let store=created(json!([
+            {"id":"ws","class_name":"Workspace"},
+            {"id":"m","class_name":"MeshPart","parent":"ws","received_creation_complete":true,
+                "properties":{"CollisionFidelity":2,"Size":{"$vector3":[4,2,2]},
+                    "InitialSize":{"$vector3":[2,2,2]},"UnscaledVolume":4.,
+                    "UnscaledVolInertiaDiags":{"$vector3":[1.6,1.6,1.6]},
+                    "UnscaledVolInertiaOffDiags":{"$vector3":[0,0,0]},
+                    "CustomPhysicalProperties":{"$physical_properties":[1,0,0,1,1]}}}
+        ]));
+        let loads=Scene::default().loads(&store.view(),"m",[4.,2.,2.]).unwrap();
+        let (center,inverse)=*loads.wedge.unwrap();
+        assert_eq!(center,[0.;3]);
+        for (i,moment) in [3.2,8.,8.].into_iter().enumerate() {
+            assert!((inverse[i][i]*moment-1.).abs()<1e-6);
+        }
+    }
+
+    #[test]
     fn owned_mesh_mass_revisions_and_water_use_scaled_volume() {
         let mut store=created(json!([
             {"id":"ws","class_name":"Workspace","properties":{"Gravity":120.}},
