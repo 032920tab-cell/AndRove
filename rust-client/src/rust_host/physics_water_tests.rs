@@ -36,13 +36,28 @@ fn mixed_resolution_snapshot_mesh_respects_drained_and_restored_cells() {
 }
 
 fn check_snapshot_mesh(pitch:[usize;3], dimensions:[usize;3]) {
-    let (lua,_,_)=tests::setup_world(vec![json!({
-        "id":"lake","class_name":"Terrain","name":"Terrain","parent":"ws","server_owned":true,
-        "properties":{"CanCollide":true,"CollisionGeometry":{
+    check_mesh_edits(json!({
             "kind":"voxel_grid","origin":[-24,40,-40],"cell_size":pitch,
             "dimensions":dimensions,"occupancy":vec![true;dimensions.iter().product::<usize>()],
             "material":{"$enum":{"type":"Material","value":2048}}
-        }}
+    }));
+}
+
+#[test]
+fn distant_water_pools_mesh_respects_drained_and_restored_cells() {
+    let mut mesh = pool_geometry([0, 100000]);
+    for v in mesh["vertices"].as_array_mut().unwrap() {
+        v[0] = json!(v[0].as_i64().unwrap() * 6);
+        v[1] = json!(v[1].as_i64().unwrap() * 3 + 16);
+        v[2] = json!(v[2].as_i64().unwrap() * 10);
+    }
+    check_mesh_edits(mesh);
+}
+
+fn check_mesh_edits(geometry: Json) {
+    let (lua,_,_)=tests::setup_world(vec![json!({
+        "id":"lake","class_name":"Terrain","name":"Terrain","parent":"ws","server_owned":true,
+        "properties":{"CanCollide":true,"CollisionGeometry":geometry}
     }),json!({
         "id":"bars","class_name":"MeshPart","name":"Bars","parent":"ws",
         "received_creation_complete":true,"properties":{
