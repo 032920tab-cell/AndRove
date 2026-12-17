@@ -125,6 +125,7 @@ pub(super) fn paste(
             return Err(invalid());
         }
     }
+    water::prepare_edit(ctx, id)?;
     with_grid(ctx, id, |grid| -> mlua::Result<()> {
         if replace_empty {
             // Visit each occupied destination once. A matching received

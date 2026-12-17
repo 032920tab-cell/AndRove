@@ -7318,7 +7318,9 @@ pub(crate) mod terrain_voxels {
         let base = world_to_cell_coords(pos)?;
         Ok(with_grid(ctx, terrain_id, |opt_grid| {
             let w = ctx.borrow();
-            let source = snapshot::Snapshot::read(&w, terrain_id);
+            let pool = water::editable_pool(ctx, terrain_id);
+            let source = snapshot::Snapshot::read(&w, terrain_id)
+                .or_else(|| pool.as_ref().and_then(snapshot::Snapshot::decode));
             let matches_pref = |c: [i32; 3]| {
                 let voxel = snapshot::lookup(opt_grid, source.as_ref(), c);
                 if prefer_solid {
@@ -7574,6 +7576,7 @@ pub(crate) mod terrain_voxels {
         ctx: &WorldRef, id: &str, lo: [i32;3], hi: [i32;3],
         visit: impl FnOnce(&mut dyn FnMut([i32;3], &dyn Fn(Voxel) -> Voxel) -> mlua::Result<()>) -> mlua::Result<()>,
     ) -> mlua::Result<()> {
+        water::prepare_edit(ctx, id)?;
         snapshot::check_work(ctx, id, lo, hi.map(|v| v+1))?;
         let volume = (0..3).map(|i| (hi[i]-lo[i]+1) as usize).product::<usize>();
         let stage = with_grid(ctx,id,|grid| {
@@ -7622,6 +7625,7 @@ pub(crate) mod terrain_voxels {
                 visit(&mut |cell,occ,coverage| emit(cell,&|old| coverage.paint(old,mat,occ)))
             });
         }
+        water::prepare_edit(ctx, id)?;
         snapshot::check_work(ctx, id, lo, hi.map(|v| v+1))?;
         {
             let volume = (0..3).map(|i| (hi[i]-lo[i]+1) as usize).product::<usize>();
@@ -7916,6 +7920,7 @@ pub(crate) mod terrain_voxels {
             c_min[2] + dims[2] as i32,
         ];
         if src_mat == MATERIAL_AIR {
+            water::prepare_edit(ctx, id)?;
             snapshot::check_work(ctx, id, c_min, c_max_excl)?;
             // Existing received solids do not consume a sparse slot when
             // replacing air. Count holes against the merged view.
@@ -7969,6 +7974,7 @@ pub(crate) mod terrain_voxels {
         ctx: &WorldRef, id: &str, c_min: [i32;3], c_max_excl: [i32;3],
         matches: impl Fn(i32) -> bool, target: i32, transform: impl Fn(Voxel) -> Option<Voxel>,
     ) -> mlua::Result<MultiValue> {
+        water::prepare_edit(ctx, id)?;
         if let Some(cuts) = snapshot::Cuts::new(ctx, id) {
             cuts.replace(ctx, id, c_min, c_max_excl, matches, target);
         }
@@ -8037,7 +8043,9 @@ pub(crate) mod terrain_voxels {
 
         with_grid(ctx, id, |opt_grid| -> mlua::Result<()> {
             let w=ctx.borrow();
-            let source=snapshot::Snapshot::read(&w,id);
+            let pool = water::editable_pool(ctx, id);
+            let source = snapshot::Snapshot::read(&w,id)
+                .or_else(|| pool.as_ref().and_then(snapshot::Snapshot::decode));
             for ix in 0..nx {
                 let mat_x = lua.create_table_with_capacity(ny, 0)?;
                 let occ_x = lua.create_table_with_capacity(ny, 0)?;
@@ -8116,6 +8124,7 @@ pub(crate) mod terrain_voxels {
 
         // Compare complete voxels, including any liquid and custom slot
         // that a legacy write would discard. Stage only actual changes.
+        water::prepare_edit(ctx, id)?;
         let mut parsed = Vec::new();
         with_grid(ctx, id, |grid| -> mlua::Result<()> {
             let w = ctx.borrow();
@@ -8172,7 +8181,8 @@ pub(crate) mod terrain_voxels {
         if !args.is_empty() {
             return Err(err("Clear expects no arguments"));
         }
-        if snapshot::Snapshot::read(&ctx.borrow(), id).is_some() {
+        if snapshot::Snapshot::read(&ctx.borrow(), id).is_some()
+            || terrain_geometry(&ctx.borrow(), id).is_ok_and(|data| data["kind"] == "triangle_mesh") {
             // Mask the received geometry locally. Keep an explicit empty
             // grid so physics cannot fall back to the terrain's Size box.
             world::set_engine_property(ctx, id, "CollisionGeometry", json!({

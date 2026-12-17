@@ -75,8 +75,11 @@ fn read(ctx: &WorldRef, id: &str, args: &MultiValue) -> mlua::Result<Voxel> {
     ensure_terrain_receiver(ctx, id)?;
     let cell = coordinates(args)?;
     let w = ctx.borrow();
+    let pool = water::editable_pool(ctx, id);
+    let source = snapshot::Snapshot::read(&w, id)
+        .or_else(|| pool.as_ref().and_then(snapshot::Snapshot::decode));
     Ok(with_grid(ctx, id, |grid| {
-        snapshot::lookup(grid, snapshot::Snapshot::read(&w, id).as_ref(), cell)
+        snapshot::lookup(grid, source.as_ref(), cell)
             .unwrap_or_else(|| Voxel::new(MATERIAL_AIR, 0))
     }))
 }

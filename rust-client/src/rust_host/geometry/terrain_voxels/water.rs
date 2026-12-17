@@ -174,6 +174,47 @@ fn tanks(ctx: &WorldRef, id: &str) -> Option<std::rc::Rc<[Tank]>> {
     })
 }
 
+// Represent exactly grid-aligned pools as native snapshots for voxel edits.
+// Never round a shoreline or allocate a dense grid across an unbounded gap.
+pub(super) fn editable_pool(ctx: &WorldRef, id: &str) -> Option<Json> {
+    let boxes = tanks(ctx, id)?;
+    let (mut low, mut high) = *boxes.first()?;
+    for &(a,b) in boxes.iter() {
+        for i in 0..3 {
+            if a[i] % CELL_SIZE != 0. || b[i] % CELL_SIZE != 0. { return None; }
+            low[i] = low[i].min(a[i]);
+            high[i] = high[i].max(b[i]);
+        }
+    }
+    let indices = |p: [f64;3]| [0,1,2].map(|i| ((p[i]-low[i])/CELL_SIZE) as usize);
+    let dims = indices(high);
+    let count = dims.iter().try_fold(1usize, |n, &size| n.checked_mul(size))?;
+    if count == 0 || count > MAX_TERRAIN_CELLS { return None; }
+    let mut occupied = vec![Json::Bool(false); count];
+    for &(a,b) in boxes.iter() {
+        let start = indices(a);
+        let end = indices(b);
+        for x in start[0]..end[0] {
+            for y in start[1]..end[1] {
+                let row = (x*dims[1]+y)*dims[2];
+                occupied[row+start[2]..row+end[2]].fill(Json::Bool(true));
+            }
+        }
+    }
+    let mut data = json!({"kind":"voxel_grid","origin":low,"cell_size":([CELL_SIZE; 3]),
+        "dimensions":dims,"material":MATERIAL_WATER});
+    data["occupancy"] = Json::Array(occupied);
+    Some(data)
+}
+
+pub(super) fn prepare_edit(ctx: &WorldRef, id: &str) -> mlua::Result<()> {
+    if let Some(data) = editable_pool(ctx, id) {
+        world::set_engine_property(ctx, id, "CollisionGeometry", data, None)?;
+        ctx.borrow_mut().nodes.note_terrain_edit(id);
+    }
+    Ok(())
+}
+
 pub(crate) fn present(ctx: &WorldRef, id: &str) -> bool {
     if with_grid(ctx, id, |grid| grid.is_some_and(|g| g.water.liquid > 0)) {
         return true;

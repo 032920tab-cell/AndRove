@@ -206,7 +206,9 @@ fn read_block(
     region.check_work(ctx, id)?;
     with_grid(ctx, id, |grid| {
         let w = ctx.borrow();
-        let source = snapshot::Snapshot::read(&w, id);
+        let pool = water::editable_pool(ctx, id);
+        let source = snapshot::Snapshot::read(&w, id)
+            .or_else(|| pool.as_ref().and_then(snapshot::Snapshot::decode));
         channel_tables(lua, region.size, requested, |x, y, z| {
             Cell::from_voxel(snapshot::lookup(grid, source.as_ref(), region.at(x, y, z)).as_ref())
         })
@@ -305,6 +307,7 @@ fn write_block(
     input: &Table,
     allowed: Option<&[Channel]>,
 ) -> Result<MultiValue> {
+    water::prepare_edit(ctx, id)?;
     region.check_work(ctx, id)?;
     let [nx, ny, nz] = region.size;
     let mut channels = Vec::with_capacity(4);

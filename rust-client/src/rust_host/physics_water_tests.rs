@@ -643,6 +643,18 @@ fn closed_terrain_water_mesh_displaces_only_inside_the_shell() {
     let wet = || geometry::terrain_voxels::water::present(&ctx,"pond");
     assert!(wet());
     lua.load(format!("{SETUP}\n{}",r#"
+        assert(t:CountCells()==32)
+        local r=Region3.new(v(-12,12,-4),v(12,16,0))
+        local m=t:ReadVoxels(r,4)
+        local c=t:ReadVoxelChannels(r,4,{"LiquidOccupancy"})
+        for x=1,6 do
+            local pool=x<=2 or x>=5
+            assert(m[x][1][1]==(pool and Enum.Material.Water or Enum.Material.Air))
+            assert(c.LiquidOccupancy[x][1][1]==(pool and 1 or 0))
+        end
+    "#)).exec().unwrap();
+    assert_eq!(geometry::terrain_geometry(&ctx.borrow(),"pond").unwrap()["kind"], "triangle_mesh");
+    lua.load(format!("{SETUP}\n{}",r#"
         local p,s=part(-8,16,.5)
         local _,other=part(8,16,1)
         local _,gap=part(0,16,1)
@@ -657,6 +669,21 @@ fn closed_terrain_water_mesh_displaces_only_inside_the_shell() {
         assert(not other.TouchingSurface,"solid edit did not displace water")
         assert(s.FullySubmerged,"unrelated pool changed")
     "#)).exec().unwrap();
+    lua.load(format!("{SETUP}\n{}",r#"
+        local _,s=part(-8,16,1)
+        local _,other=part(8,16,1)
+        t:FillBlock(cf(8,16,0),v(8,8,8),Enum.Material.Air)
+        assert(not other.TouchingSurface,"draining rock restored the original water")
+        local r=Region3.new(v(-12,12,-4),v(-4,20,4))
+        local m=t:ReadVoxels(r,4)
+        assert(m[1][1][1]==Enum.Material.Water,"missing unedited water")
+        t:FillRegion(r,4,Enum.Material.Air)
+        assert(not s.TouchingSurface,"water remained in drained volume")
+        assert(t:CountCells()==16,t:CountCells())
+        t:Clear()
+        assert(t:CountCells()==0)
+    "#)).exec().unwrap();
+    assert!(!wet());
     data["triangles"].as_array_mut().unwrap().pop();
     world::set_engine_property(&ctx,"pond","CollisionGeometry",data,None).unwrap();
     assert!(!wet(), "an open mesh has no defined volume");
