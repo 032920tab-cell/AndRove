@@ -50,6 +50,7 @@ pub struct Runtime {
     started: Instant,
     original_input_devices: [bool; 2],
     pub(crate) original_gamepad: bool,
+    pub(crate) original_touch: bool,
 }
 impl Runtime {
     pub fn new(snapshot: Value, memory: u32) -> Result<Self, String> {
@@ -166,6 +167,8 @@ impl Runtime {
             }),
             original_gamepad: snapshot.get("input_capabilities")
                 .and_then(|v| v.get("GamepadEnabled")).and_then(Value::as_bool).unwrap_or(false),
+            original_touch: snapshot.get("input_capabilities")
+                .and_then(|v| v.get("TouchEnabled")).and_then(Value::as_bool).unwrap_or(false),
         };
         #[cfg(feature = "rust-host")]
         if let Some(account) = driver.animation_backend.platform_content_session() {

@@ -1,4 +1,4 @@
-/* Focused keyboard, mouse and standard gamepad input for the local editor. */
+/* Focused keyboard, mouse, touch and standard gamepad input for the local editor. */
 (function (global) {
     'use strict';
     global.createKeyboardControls = function ({surface, label, key, onResult = () => {}, codes = null}) {
@@ -8,6 +8,9 @@
         let mapping = codes, disposed = false;
         const held = new Map(), buttons = new Map(), queue = [], listeners = [];
         const pads = new Map();
+        const touches = new Map();
+        const previousTouchAction = surface.style?.touchAction;
+        if (surface.style) surface.style.touchAction = 'none';
         let padTimer = null;
         const padButtons = ['ButtonA', 'ButtonB', 'ButtonX', 'ButtonY', 'ButtonL1', 'ButtonR1',
             'ButtonL2', 'ButtonR2', 'ButtonSelect', 'ButtonStart', 'ButtonL3', 'ButtonR3',
@@ -86,6 +89,7 @@
             if (token) void post('detach', {}, token).catch(() => {});
         }
         function failed(error) {
+            touches.clear();
             stopPads();
             const previous = lease;
             desired = false; lease = null; attach = release = detach = heartbeat = false;
@@ -98,7 +102,8 @@
             // Keep a press and its release in separate native deliveries. Both
             // events retain the same InputObject without collapsing its state.
             const batch = [], keys = new Set();
-            const identity = item => item.key_code ? (item.input_type || 'Keyboard') + ':' + item.key_code : item.input_type;
+            const identity = item => item.input_type === 'Touch' ? 'Touch:' + item.pointer_id :
+                item.key_code ? (item.input_type || 'Keyboard') + ':' + item.key_code : item.input_type;
             while (queue.length && batch.length < 64 && !keys.has(identity(queue[0]))) {
                 const item = queue.shift(); keys.add(identity(item)); batch.push(item);
             }
@@ -144,6 +149,7 @@
             finally { sending = false; }
         }
         function relinquish({disconnect = false} = {}) {
+            touches.clear();
             stopPads();
             desired = false; held.clear(); buttons.clear(); mousePosition = null; queue.length = 0; attach = false;
             const disconnectRequested = disconnect || detach;
@@ -166,6 +172,14 @@
             return Number.isFinite(x) && Number.isFinite(y) ? [x, y] : null;
         }
         function enqueue(item) {
+            if (item.input_type === 'Touch' && item.phase === 'change') {
+                for (let i = queue.length - 1; i >= 0; i--) {
+                    const pending = queue[i];
+                    if (pending.input_type !== 'Touch' || pending.pointer_id !== item.pointer_id) continue;
+                    if (pending.phase === 'change') { queue[i] = item; return; }
+                    break;
+                }
+            }
             if (item.phase === 'change' && item.input_type?.startsWith('Gamepad')) {
                 for (let i = queue.length - 1; i >= 0; i--) {
                     const pending = queue[i];
@@ -187,6 +201,27 @@
         function pointerItem(type, phase, point, delta = [0, 0, 0], z = 0) {
             return {input_type: type, phase, position: [...point, z], delta, mouse_location: [...point]};
         }
+        function finger(event, phase) {
+            if (!event.isTrusted || event.pointerType !== 'touch' || !connected) return;
+            const pointer_id = event.pointerId;
+            if (!Number.isInteger(pointer_id) || pointer_id < 0 || pointer_id > 0xffffffff) return;
+            const previous = touches.get(pointer_id);
+            if (phase === 'begin') {
+                if (!desired || !focused()) { surface.focus(); begin(); return; }
+                if (previous || touches.size >= 10) return;
+            } else if (!previous) return;
+            const position = phase === 'cancel' ? previous : coordinates(event) || previous;
+            if (!position) return;
+            event.preventDefault();
+            if (phase === 'end' || phase === 'cancel') touches.delete(pointer_id);
+            else touches.set(pointer_id, position);
+            enqueue({input_type: 'Touch', pointer_id, phase, position});
+        }
+        listen(surface, 'pointerdown', e => finger(e, 'begin'));
+        listen(document, 'pointermove', e => finger(e, 'change'));
+        listen(document, 'pointerup', e => finger(e, 'end'));
+        listen(document, 'pointercancel', e => finger(e, 'cancel'));
+        listen(surface, 'lostpointercapture', e => finger(e, 'cancel'));
         listen(surface, 'pointerdown', event => {
             if (!mouseEvent(event) || !connected || !mouseButtons[event.button]) return;
             const wasFocused = desired && focused();
@@ -264,6 +299,7 @@
             }
         });
         listen(window, 'pagehide', () => {
+            touches.clear();
             stopPads();
             const token = lease; desired = false; lease = null; held.clear(); buttons.clear(); mousePosition = null; queue.length = 0;
             attach = release = detach = heartbeat = false;
@@ -285,6 +321,7 @@
                 if (connected === value) return;
                 connected = value;
                 if (!value) {
+                    touches.clear();
                     stopPads();
                     const token = lease; lease = null; desired = false; held.clear(); buttons.clear(); mousePosition = null; queue.length = 0;
                     attach = release = detach = heartbeat = false; bestEffortDetach(token);
@@ -293,6 +330,8 @@
                 idle();
             },
             destroy() {
+                touches.clear();
+                if (surface.style) surface.style.touchAction = previousTouchAction;
                 stopPads();
                 const token = lease; disposed = true; desired = false; lease = null; held.clear(); buttons.clear(); mousePosition = null; queue.length = 0;
                 clearInterval(interval);

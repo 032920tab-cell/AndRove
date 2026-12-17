@@ -5,7 +5,7 @@
 //! It never treats local input as server movement.
 
 use serde_json::{json, Map, Value};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
 const KEY_CODES: &str = include_str!("../../ui/keyboard-codes.json");
@@ -54,6 +54,9 @@ pub struct InputBridge {
     original_keyboard: bool,
     original_mouse: bool,
     original_gamepad: bool,
+    original_touch: bool,
+    touch_enabled: bool,
+    touches: BTreeMap<u32, [f64; 2]>,
     // None is disconnected; a connected pad owns one bit per held button.
     pads: [Option<u16>; 8],
     move_client: Option<String>,
@@ -69,6 +72,11 @@ impl Default for InputBridge {
 }
 
 impl InputBridge {
+    pub(crate) fn with_touch(mut self, enabled: bool) -> Self {
+        self.original_touch = enabled;
+        self
+    }
+
     pub(crate) fn with_gamepad(mut self, enabled: bool) -> Self {
         self.original_gamepad = enabled;
         self
@@ -90,6 +98,9 @@ impl InputBridge {
             original_keyboard: keyboard_enabled,
             original_mouse: mouse_enabled,
             original_gamepad: false,
+            original_touch: false,
+            touch_enabled: false,
+            touches: BTreeMap::new(),
             pads: [None; 8],
             move_client: None,
             move_sequence: 0,
@@ -173,6 +184,15 @@ impl InputBridge {
                         }
                         let had_pad = next.pads.iter().any(Option::is_some);
                         let events = next.plan_events(&request["events"])?;
+                        if !next.touch_enabled && events.iter().any(|e| e["input_type"] == "Touch")
+                        {
+                            next.touch_enabled = true;
+                            if !next.original_touch {
+                                actions.push(OwnerAction::InputCapabilities(
+                                    json!({"TouchEnabled":true}),
+                                ));
+                            }
+                        }
                         let has_pad = next.pads.iter().any(Option::is_some);
                         let uses_pad = events.iter().any(|e| pad_slot(e).is_some());
                         if uses_pad && !had_pad && !next.original_gamepad {
@@ -370,7 +390,26 @@ impl InputBridge {
             .as_array()
             .ok_or_else(|| InputError("Invalid input events".into()))?
         {
-            if let Some(slot) = pad_slot(event) {
+            if event["input_type"] == "Touch" {
+                let (id, pos) = touch_point(event)?;
+                let previous = match event["phase"].as_str() {
+                    Some("begin") if self.touches.len() < 10 && !self.touches.contains_key(&id) => {
+                        self.touches.insert(id, pos);
+                        pos
+                    }
+                    Some("change") if self.touches.contains_key(&id) => {
+                        self.touches.insert(id, pos).unwrap()
+                    }
+                    Some("end" | "cancel") => self
+                        .touches
+                        .remove(&id)
+                        .ok_or_else(|| InputError("Touch is not active".into()))?,
+                    _ => return Err(InputError("Invalid touch transition".into())),
+                };
+                out.push(json!({"phase":event["phase"],"input_type":"Touch",
+                    "input_id":format!("browser-{id}"),"position":[pos[0],pos[1],0],
+                    "delta":[pos[0]-previous[0],pos[1]-previous[1],0],"processed":false}));
+            } else if let Some(slot) = pad_slot(event) {
                 pad_transition(&mut self.pads[slot], event)?;
                 out.push(event.clone());
             } else if event.get("input_type").is_some() {
@@ -404,6 +443,7 @@ impl InputBridge {
                 out.push(Value::Object(e));
             }
             if self.held.len()
+                + self.touches.len()
                 + self.mouse_held.len()
                 + self
                     .pads
@@ -430,6 +470,12 @@ impl InputBridge {
             events.push(json!({"phase":"cancel","input_type":button,"position":[self.mouse_location[0],self.mouse_location[1],0],"delta":[0,0,0],"mouse_location":self.mouse_location,"processed":false}));
         }
         let mut had_pad = false;
+        for (id, [x, y]) in std::mem::take(&mut self.touches) {
+            events.push(
+                json!({"input_type":"Touch","input_id":format!("browser-{id}"),
+                "phase":"cancel","position":[x,y,0],"delta":[0,0,0],"processed":false}),
+            );
+        }
         for (slot, pad) in self.pads.iter_mut().enumerate() {
             if pad.take().is_some() {
                 had_pad = true;
@@ -453,6 +499,11 @@ impl InputBridge {
             return;
         }
         self.cancel_inputs(actions);
+        if std::mem::take(&mut self.touch_enabled) && !self.original_touch {
+            actions.push(OwnerAction::InputCapabilities(
+                json!({"TouchEnabled":false}),
+            ));
+        }
         actions.push(OwnerAction::InputCapabilities(
             json!({"KeyboardEnabled":self.original_keyboard,"MouseEnabled":self.original_mouse}),
         ));
@@ -617,11 +668,41 @@ fn pad_transition(pad: &mut Option<u16>, event: &Value) -> Result<(), InputError
     Ok(())
 }
 
+fn touch_point(event: &Value) -> Result<(u32, [f64; 2]), InputError> {
+    let invalid = || InputError("Invalid touch event".into());
+    let id = event["pointer_id"]
+        .as_u64()
+        .and_then(|v| u32::try_from(v).ok())
+        .ok_or_else(invalid)?;
+    let point = event["position"]
+        .as_array()
+        .filter(|v| v.len() == 2)
+        .ok_or_else(invalid)?;
+    let coord = |n: usize| {
+        point[n]
+            .as_f64()
+            .filter(|x| x.is_finite() && x.abs() <= 32768.)
+            .ok_or_else(invalid)
+    };
+    Ok((id, [coord(0)?, coord(1)?]))
+}
+
 fn validate_event(event: &Value) -> Result<(), InputError> {
     let obj = event
         .as_object()
         .ok_or_else(|| InputError("Invalid input event".into()))?;
     if let Some(kind) = obj.get("input_type").and_then(Value::as_str) {
+        if kind == "Touch" {
+            if obj.len() != 4
+                || !matches!(
+                    event["phase"].as_str(),
+                    Some("begin" | "change" | "end" | "cancel")
+                )
+            {
+                return Err(InputError("Invalid touch fields".into()));
+            }
+            return touch_point(event).map(|_| ());
+        }
         if pad_slot(event).is_some() {
             let phase = event["phase"].as_str().unwrap_or_default();
             if matches!(phase, "connect" | "disconnect") && obj.len() == 2 {
@@ -835,6 +916,61 @@ mod tests {
             plan.response
         );
     }
+    #[test]
+    fn touch_tracks_each_finger_and_cancels_at_last_position() {
+        for original in [true, false] {
+            let now = Instant::now();
+            let mut b = InputBridge::default().with_touch(original);
+            b.commit(b.plan_keyboard(&attach(), now).unwrap());
+            let lease = b.lease.clone().unwrap();
+            let req = |sequence, events: Value| json!({"action":"events","client_id":"browser_client_12345","lease":lease,"sequence":sequence,"events":events});
+            let t = |id, phase, x| json!({"input_type":"Touch","pointer_id":id,"phase":phase,"position":[x,30]});
+            for bad in [
+                json!([t(3, "change", 1)]),
+                json!([t(3, "begin", 5), t(3, "begin", 7)]),
+                json!([t(3, "begin", 99999)]),
+                json!([t(-1, "begin", 0)]),
+            ] {
+                assert!(b.plan_keyboard(&req(2, bad), now).is_err());
+            }
+            let p = b
+                .plan_keyboard(
+                    &req(
+                        2,
+                        json!([
+                            t(3, "begin", 5),
+                            t(7, "begin", 12),
+                            t(3, "change", 9),
+                            t(7, "end", 10)
+                        ]),
+                    ),
+                    now,
+                )
+                .unwrap();
+            assert_eq!(p.actions.len(), if original { 1 } else { 2 });
+            let Some(OwnerAction::InputEvents(e)) = p.actions.last() else {
+                panic!()
+            };
+            assert_eq!(e[2]["delta"][0], 4.);
+            assert_eq!(e[3]["delta"][0], -2.);
+            assert_eq!(e[0]["input_id"], e[2]["input_id"]);
+            b.commit(p);
+            let expiry = b.plan_keyboard_expiry(now + Duration::from_secs(4));
+            let OwnerAction::InputEvents(e) = &expiry.actions[0] else {
+                panic!()
+            };
+            assert_eq!(e.len(), 1);
+            assert_eq!(e[0]["phase"], "cancel");
+            assert_eq!(e[0]["position"][0], 9.);
+            assert_eq!(
+                expiry.actions.contains(&OwnerAction::InputCapabilities(
+                    json!({"TouchEnabled":false})
+                )),
+                !original
+            );
+        }
+    }
+
     #[test]
     fn gamepad_batches_are_transactional_and_expire_with_focus() {
         for original in [false, true] {

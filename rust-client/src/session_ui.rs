@@ -20,7 +20,8 @@ impl SessionUi {
     pub fn new(runtime: Runtime) -> Result<Self, String> {
         let [keyboard, mouse] = runtime.original_input_devices();
         let input = InputBridge::new(Duration::from_secs(2), keyboard, mouse)
-            .with_gamepad(runtime.original_gamepad);
+            .with_gamepad(runtime.original_gamepad)
+            .with_touch(runtime.original_touch);
         Ok(Self {
             runtime,
             input,
