@@ -570,7 +570,10 @@ const CANCEL_POLL: Duration = Duration::from_millis(50);
 
 /// Cloneable cancellation shared between the session owner and UI commands.
 #[derive(Clone, Debug, Default)]
-pub struct CancellationToken(Arc<AtomicBool>);
+pub struct CancellationToken {
+    cancelled: Arc<AtomicBool>,
+    deadline: Option<Instant>,
+}
 
 impl CancellationToken {
     pub fn new() -> Self {
@@ -578,11 +581,61 @@ impl CancellationToken {
     }
 
     pub fn cancel(&self) {
-        self.0.store(true, Ordering::Release);
+        self.cancelled.store(true, Ordering::Release);
     }
 
     pub fn is_cancelled(&self) -> bool {
-        self.0.load(Ordering::Acquire)
+        self.cancelled.load(Ordering::Acquire)
+            || self.deadline.is_some_and(|end| Instant::now() >= end)
+    }
+}
+
+/// One session clock across the lobby, destination requests and all hops.
+/// A deadline stops allocation retries without marking a user cancellation.
+pub struct TeleportBudget {
+    started: Instant,
+    duration: Duration,
+}
+
+impl TeleportBudget {
+    pub fn new(seconds: u64) -> Self {
+        Self { started: Instant::now(), duration: Duration::from_secs(seconds) }
+    }
+
+    pub fn token(&self, owner: &CancellationToken) -> CancellationToken {
+        CancellationToken {
+            cancelled: owner.cancelled.clone(),
+            deadline: self.started.checked_add(self.duration),
+        }
+    }
+
+    pub fn resolve(
+        &self,
+        hops: usize,
+        owner: &CancellationToken,
+        request: impl FnOnce(&CancellationToken) -> Result<JoinOutcome, String>,
+    ) -> Result<(IssuedJoinAllocation, u8, u64), Value> {
+        self.check(self.started.elapsed(), hops, owner.is_cancelled())?;
+        let result = request(&self.token(owner));
+        let left = self.check(self.started.elapsed(), hops, owner.is_cancelled())?;
+        teleport_destination(result, owner.is_cancelled()).map(|(next, attempts)| (next, attempts, left))
+    }
+
+    fn check(&self, elapsed: Duration, hops: usize, cancelled: bool) -> Result<u64, Value> {
+        if cancelled {
+            return Err(json!({"ok":true,"stopped_by_user":true,"stage":"user_left"}));
+        }
+        let left = self.duration.saturating_sub(elapsed).as_secs();
+        if left < 10 {
+            return Err(json!({"ok":true,"stage":"session_time_used",
+                "teleport_reason":"session_time_used","join_ready_seen":false,"player_spawned":false}));
+        }
+        if hops >= 4 {
+            return Err(json!({"ok":false,"stage":"teleport_failed","teleport_reason":"hop_limit",
+                "join_ready_seen":false,"player_spawned":false,
+                "error":"The session reached its limit of four teleports."}));
+        }
+        Ok(left)
     }
 }
 
@@ -906,6 +959,29 @@ fn sleep_cancellable(delay: Duration, cancellation: &CancellationToken) -> bool 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn teleport_budget_includes_allocation_time_and_separates_cancellation() {
+        let budget = TeleportBudget::new(60);
+        assert_eq!(budget.check(Duration::from_secs(15), 3, false).unwrap(), 45);
+        assert_eq!(budget.check(Duration::from_secs(50), 3, false).unwrap(), 10);
+        for ms in [50001, 60000, 90000] {
+            let report = budget.check(Duration::from_millis(ms), 3, false).unwrap_err();
+            assert_eq!(report["stage"], "session_time_used");
+            assert_eq!(report["join_ready_seen"], false);
+            assert!(report.get("stopped_by_user").is_none());
+        }
+        assert_eq!(budget.check(Duration::ZERO, 4, false).unwrap_err()["teleport_reason"], "hop_limit");
+        assert_eq!(budget.check(Duration::MAX, 4, true).unwrap_err()["stage"], "user_left");
+        let owner = CancellationToken::new();
+        assert!(TeleportBudget::new(0).token(&owner).is_cancelled());
+        assert!(!owner.is_cancelled());
+        let skipped = budget.resolve(4, &owner, |_| panic!("unexpected request")).err().unwrap();
+        assert_eq!(skipped["teleport_reason"], "hop_limit");
+        let token = budget.token(&owner);
+        owner.cancel();
+        assert!(token.is_cancelled());
+    }
 
     #[test]
     fn teleport_destination_never_carries_source_success_or_raw_messages() {

@@ -319,9 +319,9 @@ pub fn run(args: &[String]) -> Result<Value, String> {
                         let runtime_config = runtime_config.map(|config| config.with_session_assets(user_id,
                             std::sync::Arc::new(crate::animation_assets::AnimationAssetBackend::authenticated(
                                 crate::engine_services::local_text::default_content_root(), asset_session.with_asset_place(allocation.place_id)))));
-                        let started = std::time::Instant::now();
+                        let budget = crate::join_coordinator::TeleportBudget::new(seconds);
                         let resolver = crate::join_coordinator::TeleportResolver::spawn(
-                            session.fork().map_err(safe_session_error)?, user_id, cancellation.clone());
+                            session.fork().map_err(safe_session_error)?, user_id, budget.token(&cancellation));
                         // ROVE_PURCHASES: this client may buy developer products within the policy.
                         let purchases = crate::purchases::PurchasePolicy::from_env()?;
                         crate::purchases::configure(purchases.clone(), session.fork().map_err(safe_session_error)?,
@@ -339,23 +339,17 @@ pub fn run(args: &[String]) -> Result<Value, String> {
                         let mut from_place = allocation.place_id;
                         let mut destination_end = None;
                         while let Some(request) = crate::session_control::take_teleport() {
-                            let left = seconds.saturating_sub(started.elapsed().as_secs());
-                            if hops.len() >= 4 || left < 10 {
-                                hops.push(json!({"teleport": request.summary(), "followed": false,
-                                    "reason": if left < 10 {"session_time_used"} else {"hop_limit"}}));
-                                break;
-                            }
                             let mut hop = json!({"teleport": request.summary(),
                                 "from_place": from_place, "previous_stage": live["stage"].clone()});
                             // Requested while the session was still in the source
                             // server; only without that answer is it asked now.
-                            let outcome = match crate::session_control::take_teleport_outcome() {
-                                Some(outcome) => outcome,
-                                None => crate::join_coordinator::request_teleport_until_ready(
-                                    &mut session, &request, user_id, &cancellation).map_err(safe_session_error),
-                            };
-                            match crate::join_coordinator::teleport_destination(outcome, cancellation.is_cancelled()) {
-                                Ok((next, attempts)) => {
+                            let cached = crate::session_control::take_teleport_outcome();
+                            let outcome = budget.resolve(hops.len(), &cancellation, |token| {
+                                cached.unwrap_or_else(|| crate::join_coordinator::request_teleport_until_ready(
+                                    &mut session, &request, user_id, token).map_err(safe_session_error))
+                            });
+                            match outcome {
+                                Ok((next, attempts, left)) => {
                                     from_place = next.place_id;
                                     hop["followed"] = json!(true);
                                     hop["allocation_attempts"] = json!(attempts);
@@ -365,7 +359,7 @@ pub fn run(args: &[String]) -> Result<Value, String> {
                                         std::sync::Arc::new(crate::animation_assets::AnimationAssetBackend::authenticated(
                                             crate::engine_services::local_text::default_content_root(), asset_session.with_asset_place(next.place_id)))));
                                     let resolver = crate::join_coordinator::TeleportResolver::spawn(
-                                        session.fork().map_err(safe_session_error)?, user_id, cancellation.clone());
+                                        session.fork().map_err(safe_session_error)?, user_id, budget.token(&cancellation));
                                     crate::purchases::configure(purchases.clone(), session.fork().map_err(safe_session_error)?,
                                         user_id, next.place_id, None, None);
                                     let previous = std::mem::replace(&mut live,
@@ -377,6 +371,7 @@ pub fn run(args: &[String]) -> Result<Value, String> {
                                 Err(destination) => {
                                     hop["followed"] = json!(false);
                                     hop["outcome"] = destination["stage"].clone();
+                                    hop["reason"] = destination["teleport_reason"].clone();
                                     hop["previous_session_ok"] = live["ok"].clone();
                                     destination_end = Some(destination);
                                     hops.push(hop);

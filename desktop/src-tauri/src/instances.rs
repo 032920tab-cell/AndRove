@@ -1045,6 +1045,11 @@ impl Manager {
                 inst.kicked = kicked;
                 inst.failed = !ok || kicked;
                 inst.end_reason = Some(reason.clone());
+                // A fresh worker would reset the hop/session budget and
+                // turn a bounded teleport chain into another lobby join.
+                if matches!(report["teleport_reason"].as_str(), Some("hop_limit" | "session_time_used")) {
+                    inst.spec.options.auto_rejoin = false;
+                }
                 if stopped && inst.stopping.is_none() {
                     inst.stopping = Some(util::now_ms());
                 }
@@ -1885,6 +1890,34 @@ echo '{"kind":"finished","report":{"ok":true,"stopped_by_user":true}}'
             assert_eq!(manager.views()[0].failed, failed, "ready={ready}, teleport={teleport}");
             manager.kill_all();
             std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn teleport_limits_do_not_restart_the_lobby() {
+        for (reason, ok, retry) in [
+            ("session_time_used", true, false),
+            ("hop_limit", false, false),
+            ("request_failed", false, true),
+        ] {
+            let (manager, dir, id) = test_worker("IFS= read -r line");
+            let generation = manager.views()[0].generation;
+            {
+                let mut inner = manager.inner.lock().unwrap();
+                inner.instances[0].spec.sandbox = false;
+                inner.instances[0].spec.options.auto_rejoin = true;
+            }
+            manager.on_frame(id, generation, json!({"kind":"finished","report":{
+                "ok":ok,"stage":if ok {"session_time_used"} else {"teleport_failed"},
+                "teleport_reason":reason
+            }}));
+            wait("worker exit", || manager.inner.lock().unwrap().instances[0].child.is_none());
+            let view = manager.views().remove(0);
+            manager.kill_all();
+            std::fs::remove_dir_all(dir).unwrap();
+            assert_eq!(view.rejoin_at.is_some(), retry, "{reason}");
+            assert_eq!(view.failed, !ok);
         }
     }
 

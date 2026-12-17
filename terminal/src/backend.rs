@@ -566,7 +566,8 @@ fn join_session(
             if saving {
                 crate::save_game::joined(&allocation, &account, control, cancel);
             }
-            let started = std::time::Instant::now();
+            let budget = join_coordinator::TeleportBudget::new(options.seconds);
+            let mut left = options.seconds;
             let mut allocation = allocation;
             let mut teleports = Vec::new();
             let report = loop {
@@ -575,8 +576,7 @@ fn join_session(
                     ui.set_image_backend(assets.clone());
                 }
                 let config = RuntimeConfig::interactive(options.memory_mib, control.clone())?.with_session_assets(user_id, assets);
-                let left = options.seconds.saturating_sub(started.elapsed().as_secs()).max(1);
-                let resolver = join_coordinator::TeleportResolver::spawn(account.fork().map_err(|e| e.to_string())?, user_id, cancel.clone());
+                let resolver = join_coordinator::TeleportResolver::spawn(account.fork().map_err(|e| e.to_string())?, user_id, budget.token(cancel));
                 headless_luau::purchases::configure(purchases.clone(), account.fork().map_err(|e| e.to_string())?, user_id, allocation.place_id, None, Some(control.clone()));
                 let report = headless_luau::live_session::run_with_options(&allocation, left, Some(config), options.physics);
                 headless_luau::purchases::clear();
@@ -587,18 +587,20 @@ fn join_session(
                 // destination, as Roblox does, while the session time lasts.
                 let Some(request) = headless_luau::session_control::take_teleport() else { break report };
                 // A save stays with the server it saved.
-                if saving || teleports.len() >= 4 || cancel.is_cancelled() || started.elapsed().as_secs() + 10 > options.seconds {
+                let cached = headless_luau::session_control::take_teleport_outcome();
+                if saving {
                     break report;
                 }
-                control.emit(json!({"kind":"notice","message":format!("The game is teleporting you to place {}…", request.place_id)}));
                 let allocation_seq = teleports.len() as u64 + 1;
-                control.begin_teleport(request.place_id, allocation_seq);
-                let outcome = match headless_luau::session_control::take_teleport_outcome() {
-                    Some(outcome) => outcome,
-                    None => join_coordinator::request_teleport_until_ready(&mut account, &request, user_id, cancel).map_err(|e| e.to_string()),
-                };
-                match join_coordinator::teleport_destination(outcome, cancel.is_cancelled()) {
-                    Ok((next, _)) => {
+                let outcome = budget.resolve(teleports.len(), cancel, |token| {
+                    control.emit(json!({"kind":"notice","message":format!("The game is teleporting you to place {}…", request.place_id)}));
+                    control.begin_teleport(request.place_id, allocation_seq);
+                    cached.unwrap_or_else(|| join_coordinator::request_teleport_until_ready(
+                        &mut account, &request, user_id, token).map_err(|e| e.to_string()))
+                });
+                match outcome {
+                    Ok((next, _, remaining)) => {
+                        left = remaining;
                         teleports.push(json!({"from_place":allocation.place_id,"to_place":next.place_id,"job_id":next.game_id}));
                         control.emit(json!({"kind":"joined","place_id":next.place_id,"job_id":next.game_id,
                             "user_id":next.user_id,"user_name":next.user_name,"display_name":next.display_name,
