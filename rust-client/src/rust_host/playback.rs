@@ -217,6 +217,8 @@ struct Store {
     tracks: Vec<Rc<RefCell<TrackState>>>,
     retired_signals: RetiredSignals,
     animation_requested: HashSet<String>,
+    #[cfg(test)]
+    status_queries: std::cell::Cell<usize>,
     deferred_animations: std::collections::VecDeque<String>,
     preloaded: HashMap<Rc<str>, content_status::Status>,
     preload_order: std::collections::VecDeque<Rc<str>>,

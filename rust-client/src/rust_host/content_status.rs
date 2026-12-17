@@ -119,6 +119,10 @@ pub(crate) fn query(
     _: &str,
     args: MultiValue,
 ) -> mlua::Result<MultiValue> {
+    #[cfg(test)]
+    if let Some(store) = lua.app_data_ref::<Store>() {
+        store.status_queries.set(store.status_queries.get() + 1);
+    }
     let status = get(lua, ctx, &reference(&args)?);
     Ok(MultiValue::from_vec(vec![status.value(lua)?]))
 }

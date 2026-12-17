@@ -153,6 +153,13 @@ pub(crate) fn getter(lua: &Lua, ctx: &WorldRef, _: &str, key: &str) -> mlua::Res
         t
     } else {
         let weak = Rc::downgrade(ctx);
+        // Animation results are append-only for this VM. Each waiting batch
+        // keeps its own cursor, so a shared completion wakes every consumer.
+        let revision = lua.create_function(|lua, ()| {
+            Ok(lua.app_data_ref::<Store>().map_or(0, |store| {
+                store.animation_clips.len() + store.animation_errors.len() + store.local_graphs.len()
+            }))
+        })?;
         let begin = lua.create_function(move |lua, items: mlua::Table| {
             let ctx = weak.upgrade().ok_or_else(|| err("world released"))?;
             let mut batch = Batch::default();
@@ -163,26 +170,34 @@ pub(crate) fn getter(lua: &Lua, ctx: &WorldRef, _: &str, key: &str) -> mlua::Res
             // A later item or reentrant callback can evict an earlier result.
             // Keep terminal statuses with this batch until its first pass.
             let completed = lua.create_table()?;
+            let mut only_animations = true;
             for (i, (uri, source)) in batch.rows.into_iter().enumerate() {
                 start(lua, &ctx, &uri, source)?;
                 let result = status::get(lua, &ctx, &uri);
                 if result != Status::Loading {
                     completed.raw_set(i + 1, result.value(lua)?)?;
+                } else {
+                    // Sound instances can be destroyed or rebound mid-decode;
+                    // keep polling batches that depend on those transitions.
+                    only_animations &= lua.app_data_ref::<Store>()
+                        .is_some_and(|s| s.animation_requested.contains(&uri));
                 }
                 list.raw_set(i + 1, uri)?;
             }
-            Ok((list, completed))
+            Ok((list, completed, only_animations))
         })?;
         let t = lua.load(r#"
-            local begin = ...
+            local begin, revision = ...
             return {
                 Preload = function(_, item) begin({item}) end,
                 PreloadAsync = function(self, items, callback)
                     if callback ~= nil and type(callback) ~= "function" then error("expected callback function",2) end
-                    local pending, completed = begin(items)
+                    local pending, completed, onlyAnimations = begin(items)
                     local deadline = os.clock() + 60
                     local states = Enum.AssetFetchStatus
                     while #pending > 0 do
+                        -- Snapshot before callbacks, which can yield or reenter.
+                        local cursor = onlyAnimations and revision()
                         local kept = 0
                         for i=1,#pending do
                             local uri = pending[i]
@@ -202,11 +217,14 @@ pub(crate) fn getter(lua: &Lua, ctx: &WorldRef, _: &str, key: &str) -> mlua::Res
                         end
                         completed = nil
                         for i=#pending,kept+1,-1 do pending[i]=nil end
-                        if kept > 0 then task.wait() end
+                        if kept > 0 then
+                            repeat task.wait()
+                            until not onlyAnimations or revision() ~= cursor or os.clock() >= deadline
+                        end
                     end
                 end
             }
-        "#).set_name(slot).call::<mlua::Table>(begin)?;
+        "#).set_name(slot).call::<mlua::Table>((begin, revision))?;
         lua.set_named_registry_value(slot, t.clone())?;
         t
     };

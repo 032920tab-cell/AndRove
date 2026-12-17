@@ -427,6 +427,46 @@ fn preload_cache_rollover_preserves_batch_results_and_recent_statuses() -> mlua:
 }
 
 #[test]
+fn idle_preloads_skip_status_scans_and_wake_independent_batches() -> mlua::Result<()> {
+    let (lua, _ctx) = animation_content_test_world("", "");
+    let scheduler = Rc::new(RefCell::new(super::super::scheduler::Scheduler::new()));
+    super::super::scheduler::install(&lua, &scheduler)?;
+    lua.load(r#"
+        local provider = game:GetService("ContentProvider")
+        local shared = Instance.new("Animation")
+        shared.AnimationId = "rbxassetid://101"
+        local extra = Instance.new("Animation")
+        extra.AnimationId = "rbxassetid://102"
+        calls, done = 0, 0
+        for _, batch in {{shared}, {shared, extra}} do
+            task.spawn(function()
+                provider:PreloadAsync(batch, function() calls += 1 end)
+                done += 1
+            end)
+        end
+    "#).exec()?;
+    let pump = || {
+        let report = super::super::scheduler::step(&lua, &scheduler, Instant::now(), Duration::from_millis(100));
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+    };
+    pump();
+    let idle = || {
+        ensure_store(&lua).status_queries.set(0);
+        for _ in 0..8 { pump(); }
+        assert_eq!(ensure_store(&lua).status_queries.get(), 0);
+    };
+    idle();
+    lua.load("assert(calls == 0 and done == 0)").exec()?;
+    complete_animation_requests(&lua, &json!([{"reference":"rbxassetid://101","error":"timeout"}]))?;
+    pump();
+    lua.load("assert(calls == 2 and done == 1)").exec()?;
+    idle();
+    complete_animation_requests(&lua, &json!([{"reference":"rbxassetid://102","error":"unavailable"}]))?;
+    pump();
+    lua.load("assert(calls == 3 and done == 2)").exec()
+}
+
+#[test]
 fn preload_batch_waits_for_shared_assets_and_reports_terminal_states() -> mlua::Result<()> {
     let (lua, ctx) = animation_content_test_world("rbxassetid://12345", "");
     let scheduler = Rc::new(RefCell::new(super::super::scheduler::Scheduler::new()));
