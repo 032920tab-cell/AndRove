@@ -119,6 +119,7 @@ struct Instance {
     phase: String,
     load_stage: Option<&'static str>,
     luau_ready: bool,
+    readiness: JoinReadiness,
     rss: u64,
     peak: u64,
     cpu: f32,
@@ -520,6 +521,7 @@ impl Manager {
                 phase: String::new(),
                 load_stage: None,
                 luau_ready: false,
+                readiness: JoinReadiness::default(),
                 rss: 0,
                 peak: 0,
                 cpu: 0.0,
@@ -673,6 +675,7 @@ impl Manager {
         inst.phase.clear();
         inst.load_stage = None;
         inst.luau_ready = false;
+        inst.readiness = JoinReadiness::default();
         inst.ended_at = None;
         inst.end_reason = None;
         inst.failed = false;
@@ -796,6 +799,7 @@ impl Manager {
                         inst.phase = phase.to_owned();
                     }
                     let ready = data["luau_ready"].as_bool().unwrap_or(false);
+                    inst.readiness.observe(data);
                     became_ready = ready && !inst.luau_ready;
                     inst.luau_ready = ready;
                     inst.load_stage = if inst.phase == "connected" && !ready {
@@ -835,13 +839,14 @@ impl Manager {
             }
             "joined" => {
                 let inst = &mut inner.instances[index];
+                inst.readiness = JoinReadiness::default();
                 inst.place_id = frame["place_id"].as_u64().or(inst.place_id);
                 inst.job_id = frame["job_id"].as_str().map(str::to_owned).or(inst.job_id.take());
                 inst.user_id = frame["user_id"].as_u64();
                 inst.user_name = frame["user_name"].as_str().map(str::to_owned).or(inst.user_name.take());
                 inst.display_name = frame["display_name"].as_str().map(str::to_owned);
                 let text = format!(
-                    "Joined {} as {}{}",
+                    "Server assigned for {} as {}{}",
                     inst.spec.game_name.clone().unwrap_or_else(|| format!("place {}", inst.place_id.unwrap_or(0))),
                     inst.display_name.clone().unwrap_or_default(),
                     inst.job_id.as_ref().map(|j| format!(" · server {}", &j[..j.len().min(8)])).unwrap_or_default()
@@ -906,7 +911,7 @@ impl Manager {
                 let mut frame = frame;
                 if !inner.instances[index].spec.sandbox {
                     if let Some(report) = frame.get_mut("report") {
-                        check_legacy_join(report);
+                        check_legacy_join(report, &inner.instances[index].readiness);
                     }
                 }
                 let report = &frame["report"];
@@ -1556,17 +1561,48 @@ impl Manager {
     }
 }
 
-// Older workers report successful transport duration even when no world
-// arrived. A missing character alone isn't evidence: games can disable spawn.
-fn check_legacy_join(report: &mut Value) {
+// Teardown can emit a final connected sample with Luau already shut down.
+// Keep positive evidence for this allocation and require sustained negative
+// evidence before interpreting a legacy session with no world counters.
+#[derive(Default)]
+struct JoinReadiness {
+    seen: bool,
+    first_wait: Option<f64>,
+    sustained_wait: bool,
+}
+
+impl JoinReadiness {
+    fn observe(&mut self, data: &Value) {
+        if data["phase"] != "connected" {
+            return;
+        }
+        if data["luau_ready"] == true {
+            self.seen = true;
+        } else if data["luau_ready"] == false && !self.seen {
+            if let Some(at) = data["connected_seconds"].as_f64() {
+                let start = *self.first_wait.get_or_insert(at);
+                self.sustained_wait |= at - start >= 10.;
+            }
+        }
+    }
+}
+
+// A missing character alone isn't evidence: games can disable spawn.
+fn check_legacy_join(report: &mut Value, readiness: &JoinReadiness) {
+    let empty = report["world_nodes"].as_u64() == Some(0);
+    let waiting = report["world_nodes"].is_null() && readiness.sustained_wait;
     if report["ok"] == true && report["stage"] == "receive_duration_complete"
         && report["stopped_by_user"] != true && report["join_ready_seen"] != true
-        && report["world_nodes"].as_u64() == Some(0) && report["player_spawned"] == false
+        && !readiness.seen && (empty || waiting) && report["player_spawned"] == false
         && report["error"].is_null() && report["transport_error"].is_null()
     {
         report["ok"] = json!(false);
         report["stage"] = json!("join_incomplete");
-        report["error"] = json!("Connected, but the session ended without loading any world objects.");
+        report["error"] = json!(if empty {
+            "Connected, but the session ended without loading any world objects."
+        } else {
+            "Connected, but the worker never reported Luau ready before the session ended."
+        });
     }
 }
 
@@ -1605,7 +1641,7 @@ mod tests {
         let trace = json!({"ok":true,"stage":"receive_duration_complete","connected_seconds":25,
             "application_messages_received":1607,"world_nodes":0,"player_spawned":false});
         let mut report = trace.clone();
-        check_legacy_join(&mut report);
+        check_legacy_join(&mut report, &JoinReadiness::default());
         assert_eq!(report["ok"], false);
         assert_eq!(report["stage"], "join_incomplete");
         for (key, value) in [
@@ -1616,7 +1652,7 @@ mod tests {
             let mut other = trace.clone();
             other[key] = value;
             let original = other.clone();
-            check_legacy_join(&mut other);
+            check_legacy_join(&mut other, &JoinReadiness::default());
             assert_eq!(other, original);
         }
     }
@@ -1761,6 +1797,32 @@ echo '{"kind":"finished","report":{"ok":true,"stopped_by_user":true}}'
     #[test]
     fn finished_worker_leave_during_drain_prevents_rejoin() {
         buffered_exit(true, true);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn legacy_worker_readiness_is_per_allocation_and_survives_teardown() {
+        for (ready, teleport, failed) in [(true, false, false), (true, true, true), (false, false, true)] {
+            let (manager, dir, id) = test_worker("IFS= read -r line");
+            let generation = manager.views()[0].generation;
+            manager.inner.lock().unwrap().instances[0].spec.sandbox = false;
+            let sample = |time, ready| manager.on_frame(id, generation, json!({
+                "kind":"telemetry","data":{"phase":"connected","connected_seconds":time,"luau_ready":ready}
+            }));
+            sample(0., false);
+            sample(1.02, ready);
+            if teleport {
+                manager.on_frame(id, generation, json!({"kind":"joined","place_id":2}));
+                sample(0., false);
+            }
+            sample(24.98, false);
+            manager.on_frame(id, generation, json!({"kind":"finished","report":{
+                "ok":true,"stage":"receive_duration_complete","player_spawned":false,"connected_seconds":25
+            }}));
+            assert_eq!(manager.views()[0].failed, failed, "ready={ready}, teleport={teleport}");
+            manager.kill_all();
+            std::fs::remove_dir_all(dir).unwrap();
+        }
     }
 
     #[cfg(unix)]
