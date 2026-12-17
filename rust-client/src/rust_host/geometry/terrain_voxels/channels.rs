@@ -425,7 +425,7 @@ pub(super) fn commit_edits(
     // Mesh conversion changes collision geometry. Only do it once all
     // inputs have been validated and a real difference has been staged.
     if edits.len() == 0 { return Ok(()); }
-    water::prepare_edit(ctx, id)?;
+    water::prepare_edit(ctx, id, edits.clone())?;
     let occupied = |v: Voxel| v.material != MATERIAL_AIR && v.occupancy != 0;
     let create = edits.clone().any(|(_, v)| occupied(v));
     mutate_grid(ctx, id, create, |grid| {

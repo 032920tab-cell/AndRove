@@ -8014,7 +8014,7 @@ pub(crate) mod terrain_voxels {
     ) -> mlua::Result<MultiValue> {
         if water::mesh_present(ctx,id) {
             if matches(MATERIAL_WATER) && water::mesh_overlaps(ctx,id,c_min,c_max_excl) {
-                water::prepare_edit(ctx,id)?;
+                water::prepare_edit(ctx,id,std::iter::empty())?;
             } else if !terrain_has_sparse_voxels(ctx,id) {
                 return Ok(MultiValue::new());
             }

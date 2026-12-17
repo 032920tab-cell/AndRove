@@ -176,7 +176,10 @@ fn tanks(ctx: &WorldRef, id: &str) -> Option<std::rc::Rc<[Tank]>> {
 
 // Refine only axes with partial shores. A binary subdivision preserves
 // both the original face coordinates and every four-stud edit boundary.
-fn editable_pool(ctx: &WorldRef, id: &str) -> mlua::Result<Option<Json>> {
+fn editable_pool(
+    ctx: &WorldRef, id: &str,
+    edits: impl ExactSizeIterator<Item = ([i32; 3], Voxel)>,
+) -> mlua::Result<Option<Json>> {
     let Some(boxes) = tanks(ctx, id) else { return Ok(None) };
     let Some(&(mut low, mut high)) = boxes.first() else { return Ok(None) };
     let mut pitch = [CELL_SIZE; 3];
@@ -200,7 +203,8 @@ fn editable_pool(ctx: &WorldRef, id: &str) -> mlua::Result<Option<Json>> {
         n.saturating_add(span.into_iter().fold(1usize,usize::saturating_mul))
     });
     if filled > MAX_TERRAIN_CELLS { return Ok(None); }
-    if count > MAX_TERRAIN_CELLS || (aligned && count > filled.saturating_mul(4)) {
+    let sparse = count > MAX_TERRAIN_CELLS || (aligned && count > filled.saturating_mul(4));
+    if sparse {
         // Sparse liquid cells model depth only, not lateral offsets.
         if !aligned { return Ok(None); }
         // Distant pools need storage only for wet cells. Validate the full
@@ -208,16 +212,28 @@ fn editable_pool(ctx: &WorldRef, id: &str) -> mlua::Result<Option<Json>> {
         if (0..3).any(|i| low[i] < -1e9*CELL_SIZE || high[i] > 1e9*CELL_SIZE) {
             return Ok(None);
         }
-        let fits = with_grid(ctx, id, |grid| {
-            let Some(grid) = grid else { return true; };
-            let free = MAX_TERRAIN_CELLS - grid.len();
-            if filled <= free { return true; }
-            let shared = grid.cells.keys().filter(|&&pos| {
-                boxes.iter().any(|&tank| overlap(tank, pos) > 0.)
-            }).take(filled - free).count();
-            filled <= free + shared
-        });
-        if !fits { return Err(err("Terrain sparse voxel cell limit (65536) exceeded")); }
+    }
+    // Both the intermediate conversion and the final edit must fit before
+    // publishing either. Dense snapshot water consumes no sparse slots.
+    let fits = with_grid(ctx, id, |grid| {
+        let existing = grid.map_or(0,TerrainGrid::len);
+        let extra = if sparse { filled } else { 0 };
+        if existing + extra + edits.len() <= MAX_TERRAIN_CELLS { return true; }
+        let in_pool = |pos| sparse && boxes.iter().any(|&tank| overlap(tank,pos) > 0.);
+        let shared = if sparse {
+            grid.map_or(0, |g| g.cells.keys().filter(|&&pos| in_pool(pos)).count())
+        } else { 0 };
+        let mut len = existing + extra - shared;
+        if len > MAX_TERRAIN_CELLS { return false; }
+        for (pos, v) in edits {
+            let present = grid.is_some_and(|g| g.cells.contains_key(&pos)) || in_pool(pos);
+            len -= usize::from(present);
+            len += usize::from(v.material != MATERIAL_AIR && v.occupancy != 0);
+        }
+        len <= MAX_TERRAIN_CELLS
+    });
+    if !fits { return Err(err("Terrain sparse voxel cell limit (65536) exceeded")); }
+    if sparse {
         mutate_grid(ctx,id,true,|grid| {
             for &(a,b) in boxes.iter() {
                 let [xs,ys,zs] = [0,1,2].map(|i| (a[i]/CELL_SIZE) as i32..(b[i]/CELL_SIZE) as i32);
@@ -331,8 +347,10 @@ pub(super) fn mesh_overlaps(ctx: &WorldRef, id: &str, min: [i32;3], max: [i32;3]
     }))
 }
 
-pub(super) fn prepare_edit(ctx: &WorldRef, id: &str) -> mlua::Result<()> {
-    if let Some(data) = editable_pool(ctx, id)? {
+pub(super) fn prepare_edit(
+    ctx: &WorldRef, id: &str, edits: impl ExactSizeIterator<Item = ([i32; 3], Voxel)>,
+) -> mlua::Result<()> {
+    if let Some(data) = editable_pool(ctx, id, edits)? {
         world::set_engine_property(ctx, id, "CollisionGeometry", data, None)?;
         ctx.borrow_mut().nodes.note_terrain_edit(id);
     }

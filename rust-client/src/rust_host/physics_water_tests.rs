@@ -657,6 +657,33 @@ fn closed_terrain_water_mesh_reads_distant_pools_and_partial_shores() {
 }
 
 #[test]
+fn closed_terrain_water_mesh_capacity_failure_is_atomic() {
+    let (lua, ctx, _) = tests::setup_world(vec![json!({
+        "id":"pond","class_name":"Terrain","name":"Terrain","parent":"ws","server_owned":true,
+        "properties":{"CanCollide":true,"CollisionGeometry":pool_geometry([-8,100000])}
+    })]);
+    let epoch = ctx.borrow().nodes.terrain_epoch();
+    let bytes = geometry::terrain_voxels::storage_bytes(&ctx);
+    lua.load(format!("{SETUP}\n{}",r#"
+        local r=Region3.new(v(0,32,0),v(128,288,128))
+        local ok,why=pcall(function() t:FillRegion(r,4,Enum.Material.Rock) end)
+        assert(not ok and string.find(why,"65536"),tostring(why))
+        assert(t:CountCells()==32,t:CountCells())
+    "#)).exec().unwrap();
+    assert_eq!(ctx.borrow().nodes.terrain_epoch(),epoch);
+    assert_eq!(geometry::terrain_voxels::storage_bytes(&ctx),bytes);
+    assert_eq!(geometry::terrain_geometry(&ctx.borrow(),"pond").unwrap()["kind"],"triangle_mesh");
+    // 32 existing wet cells plus 32 * 2047 new cells fit exactly.
+    lua.load(format!("{SETUP}\n{}",r#"
+        local r=Region3.new(v(0,32,0),v(128,8220,4))
+        t:FillRegion(r,4,Enum.Material.Rock)
+        assert(t:CountCells()==65536,t:CountCells())
+        local m=t:ReadVoxels(Region3.new(v(-12,8,-4),v(-8,12,0)),4)
+        assert(m[1][1][1]==Enum.Material.Water)
+    "#)).exec().unwrap();
+}
+
+#[test]
 fn closed_terrain_water_mesh_noop_brushes_keep_the_original_shell() {
     for centers in [[-10,10],[-8,100000]] {
         let (lua, ctx, _) = tests::setup_world(vec![json!({
