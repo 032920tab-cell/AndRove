@@ -238,6 +238,8 @@ impl Layer {
 }
 
 struct NestedBlend {
+    time: std::cell::Cell<f64>,
+    rate: std::cell::Cell<f64>,
     source: GraphSource,
     parent: Option<u16>,
     scale: f64,
@@ -260,6 +262,15 @@ pub(super) struct Blend {
 }
 
 impl Blend {
+    // For a layered selector the window stores the first layer index;
+    // its clock driver identifies the individual input within that group.
+    pub fn nested_event(&self,w:ClipWindow,at:f64) -> Option<(bool,bool)> {
+        let start = w.selection? as usize;
+        let nested = self.layers.as_ref()?.get(start)?.nested.as_ref()?;
+        let selector = nested.source.blend.as_ref()?.selector.as_ref()?;
+        let input = w.driver?.checked_sub(self.stops[start].2.driver?)?;
+        selector.event(input as usize,at*nested.rate.get().abs())
+    }
     pub fn selects(&self) -> bool { self.selector.is_some() }
     pub fn selection_started(&self) -> bool { self.selector.as_ref().is_some_and(|s| s.started()) }
     pub fn pending_selection(&self) -> bool { self.selector.as_ref().is_some_and(|s| s.pending()) }
@@ -396,6 +407,10 @@ impl GraphSource {
             if let Some(s) = &b.shot { s.reset(); }
             for layer in b.layers.iter().flatten() {
                 if let Some(s) = &layer.gesture { s.reset(); }
+                if let Some(n) = &layer.nested {
+                    n.time.set(0.);
+                    n.source.reset_clock();
+                }
             }
             if let Some(s) = &b.selector { s.reset(); }
             for speed in &b.speeds { speed.clock.set((1., 0.)); }
@@ -426,6 +441,16 @@ impl GraphSource {
                 let child = source.blend.as_ref().unwrap();
                 let parent = nested.parent.map_or(1.,|i| b.speeds[i as usize].clock.get().0);
                 let rate = nested.scale * parent * source.rate(params,clips);
+                let rate = if rate.is_finite() { rate } else { 0. };
+                if let Some(selector) = &child.selector {
+                    let local = nested.time.get();
+                    let span = delta * rate;
+                    if !(local + span).is_finite() { continue; }
+                    source.prepare_clock(local,params);
+                    selector.step(source,child,params,local,span,clips);
+                    nested.time.set(local+span);
+                    nested.rate.set(rate);
+                }
                 let base = clips.get(&source.id).and_then(|c| c["length"].as_f64())
                     .map(|full| source.window.duration(full)).unwrap_or_default();
                 let samples = child.samples(params);
@@ -433,7 +458,19 @@ impl GraphSource {
                 for (i,(_,id,w)) in child.stops.iter().enumerate() {
                     let weight = samples.iter().filter(|s| s.2.selection==Some(i as u16))
                         .map(|s| s.1).sum::<f64>();
-                    layers[start+i].sample.as_ref().unwrap().set((weight,dominant==Some(i as u16)));
+                    let audible = child.selector.as_ref().map_or(dominant==Some(i as u16),
+                        |s| s.event(i,0.).is_some());
+                    layers[start+i].sample.as_ref().unwrap().set((weight,audible));
+                    if let Some(selector) = &child.selector {
+                        let (factor,bias) = source.clock(*w);
+                        let next = rate*factor;
+                        let end = nested.time.get()*factor+bias-selector.origin(i as u16);
+                        let shift = end-(t+delta)*next;
+                        if shift.is_finite() {
+                            b.speeds[b.stops[start+i].2.driver.unwrap() as usize].clock.set((next,shift));
+                        }
+                        continue;
+                    }
                     let factor = if child.independent {
                         w.driver.map_or(1.,|j| child.speeds[j as usize].evaluate(params))
                     } else if base > 0. {
@@ -709,7 +746,7 @@ impl LocalGraph {
                     };
                     ("Base","OneShot",sign)
                 }
-                "Blend1DNode" | "Blend2DNode" => {
+                "Blend1DNode" | "Blend2DNode" | "SelectNode" => {
                     composite = true;
                     let mut source = self.compile_source(current,true)?;
                     let blend = source.blend.as_mut()?;
@@ -729,7 +766,7 @@ impl LocalGraph {
                     }
                     let start = result.len()-size;
                     let first = &mut result[start].1;
-                    first.nested = Some(Box::new(NestedBlend {source,parent,scale}));
+                    first.nested = Some(Box::new(NestedBlend {source,parent,scale,time:Default::default(),rate:Default::default()}));
                     first.group = Some(Box::new((size,operation)));
                     continue;
                 }
@@ -875,7 +912,7 @@ impl LocalGraph {
                         if let Some(group) = chain.as_ref().and_then(|c| c[ordinal].1.nested.as_ref()) {
                             for (_,id,w) in &group.source.blend.as_ref()?.stops {
                                 let mut window = *w;
-                                window.selection = None;
+                                window.selection = group.source.blend.as_ref()?.selects().then_some(ordinal as u16);
                                 window.driver = Some(speeds.len().try_into().ok()?);
                                 speeds.push(ChildSpeed { parent:None, factors:vec![], clock:std::cell::Cell::new((1.,0.)) });
                                 stops.push((stops.len() as f64,id.clone(),window));

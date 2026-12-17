@@ -2403,11 +2403,13 @@ fn fire_animation_frames(
                 } else { weight != 0. || (blend.overlay && blend.arithmetic) || (blend.selects() && !id.is_empty()) };
                 if audible {
                     if let Some(clip) = clips.get(id) {
-                        let include = if blend.selects() { index==0 && blend.selection_started() } else { include_start };
+                        let include = if blend.selects() { index==0 && blend.selection_started() }
+                            else { blend.nested_event(window,0.).map_or(include_start,|e| e.0) };
                         visit_graph_input(t,graph,clip,window,length,from,to,forward,include,
                             index == 0 && blend.pending_selection(),
                             |at,frame| {
                                 if !blend.selection_audible(index,at) { return Ok(()); }
+                                if blend.nested_event(window,at).is_some_and(|e| !e.1) { return Ok(()); }
                                 if pending.len() + *work >= 100_000 {
                                     return Err(err("animation timeline event budget exceeded"));
                                 }

@@ -482,6 +482,16 @@ impl Selector {
     pub fn started(&self) -> bool {
         self.state.get().started
     }
+    pub fn event(&self, input:usize, at:f64) -> Option<(bool,bool)> {
+        let s = self.state.get();
+        if s.current == Some(input) {
+            Some((s.started,self.audible(0,at)))
+        } else if s.previous == Some(input) {
+            Some((false,self.audible(1,at)))
+        } else {
+            None
+        }
+    }
     pub fn pending(&self) -> bool {
         self.state.get().boundary
     }

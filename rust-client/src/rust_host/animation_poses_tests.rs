@@ -860,9 +860,10 @@ fn priority_select_uses_pin_order_and_interrupt_gates() {
 
 #[test]
 fn select_node_switches_named_inputs_with_destination_fades() {
-    for player in [false,true] {
+    for (player,layered) in [(false,false),(true,false),(false,true),(true,true)] {
         let (lua,ctx)=setup();
         lua.globals().set("player",player).unwrap();
+        lua.globals().set("layered",layered).unwrap();
         lua.load(r#"
             local g=Instance.new("AnimationGraphDefinition")
             g:SetAttribute("Mode","walk")
@@ -889,6 +890,14 @@ fn select_node_switches_named_inputs_with_destination_fades() {
             expr.NodeType=Enum.AnimationValueNodeType.Expression
             expr:SetAttribute("Expression","'pose_'..Mode")
             wire(s,"Selection",Instance.new("AnimationValueOutputDefinition",expr))
+            if layered then
+                local add=node("AddNode")
+                local gesture=node("ClipNode")
+                gesture:SetAttribute("AnimationId","gesture")
+                wire(add,"Base",s)
+                wire(add,"Additive",gesture)
+                s=add
+            end
             wire(node("GraphOutput"),"Pose",s)
             local id=game:GetService("AnimationClipProvider"):RegisterAnimationClip(g)
             if player then
@@ -905,17 +914,26 @@ fn select_node_switches_named_inputs_with_destination_fades() {
             end
         "#).exec().unwrap();
         step(&lua,&ctx,0.);
+        if layered { complete(&lua,"gesture",clip(2.)); }
         for (name,x) in [("idle",0.),("walk",4.),("run",12.)] {
             let mut data=clip(x);
+            for (time,label) in [(1.5,"end"),(0.875,"mid")] {
+                data["keyframes"].as_array_mut().unwrap().insert(1,json!({
+                    "time":time,"name":name,"poses":[],
+                    "markers":[{"name":"Step","value":format!("{name}-{label}")}]
+                }));
+            }
             data["keyframes"].as_array_mut().unwrap().insert(1,json!({
                 "time":0.25,"name":name,"poses":[],
                 "markers":[{"name":"Step","value":name}]
             }));
             complete(&lua,name,data);
         }
-        let advance=|dt,x:f64| {
+        let mut time=0.;
+        let mut advance=|dt,x:f64| {
             step(&lua,&ctx,dt);
-            lua.globals().set("expected",x).unwrap();
+            time+=dt;
+            lua.globals().set("expected",x+if layered {time%2.} else {0.}).unwrap();
             lua.load("assert(math.abs(joint.Transform.X-expected)<.001,tostring(joint.Transform.X)..' expected '..expected)").exec().unwrap();
         };
         advance(0.5,1.);
@@ -930,7 +948,14 @@ fn select_node_switches_named_inputs_with_destination_fades() {
         if !player {
             let sched=lua.app_data_ref::<scheduler::SchedulerRef>().unwrap().clone();
             scheduler::step(&lua,&sched,std::time::Instant::now(),std::time::Duration::from_secs(1));
-            lua.load("assert(table.concat(marks,',')=='walk,run,idle,walk',table.concat(marks,','))").exec().unwrap();
+            // The outgoing walk is still audible at .875, but its 1.5
+            // marker lands exactly at the end of the crossfade.
+            // Idle exits at age 1.0, after the returning walk has started.
+            lua.load("assert(table.concat(marks,',')=='walk,run,walk-mid,run-mid,idle,walk,idle-mid',table.concat(marks,','))").exec().unwrap();
+            lua.load("marks={};m:Play(0)").exec().unwrap();
+            step(&lua,&ctx,0.25);
+            scheduler::step(&lua,&sched,std::time::Instant::now(),std::time::Duration::from_secs(1));
+            lua.load("assert(table.concat(marks,',')=='walk',table.concat(marks,','))").exec().unwrap();
         }
     }
 }
