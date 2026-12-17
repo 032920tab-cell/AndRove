@@ -171,14 +171,15 @@ pub(super) fn catalog_search(lua: &Lua, ctx: &WorldRef, params: Value) -> Result
         .call((params, rows))
 }
 
-pub(super) fn animated_image_clips(lua: &Lua, ctx: &WorldRef, uri: &str) -> Result<Option<Table>> {
-    let Some(digits) = uri.strip_prefix("rbxassetid://")
+pub(super) fn asset_uri_key(uri: &str) -> Option<String> {
+    let digits = uri.strip_prefix("rbxassetid://")
         .or_else(|| uri.strip_prefix("https://www.roblox.com/asset/?id="))
-        .filter(|s| s.bytes().all(|c| c.is_ascii_digit())) else { return Ok(None) };
-    let Some(asset) = digits.parse::<u64>().ok().filter(|id| (1..1<<53).contains(id)) else {
-        return Ok(None);
-    };
-    let id = asset.to_string();
+        .filter(|s| s.bytes().all(|c| c.is_ascii_digit()))?;
+    digits.parse::<u64>().ok().filter(|id| (1..1<<53).contains(id)).map(|id| id.to_string())
+}
+
+pub(super) fn animated_image_clips(lua: &Lua, ctx: &WorldRef, uri: &str) -> Result<Option<Table>> {
+    let Some(id) = asset_uri_key(uri) else { return Ok(None) };
     let Some(data) = super::client_data::keyed_record(lua, ctx, "animatedImages", &id) else {
         return Ok(None);
     };

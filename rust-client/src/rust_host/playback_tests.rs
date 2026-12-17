@@ -370,6 +370,39 @@ fn preload_discovers_inherited_and_content_only_dependencies() -> mlua::Result<(
 }
 
 #[test]
+fn preload_documents_match_readable_text_and_reject_unrelated_assets() -> mlua::Result<()> {
+    let (lua, ctx) = animation_content_test_world("", "");
+    ctx.borrow_mut().snapshot["client_api"] = json!({
+        "textDocuments":{"42":"Hello 🌍","43":"","44":42,"45":false,"46":"raw URI"},
+        "imageAssets":{"47":{"Width":1,"Height":1,"RgbaBase64":"AAAA/w=="}}
+    });
+    lua.load(r#"
+        local provider = game:GetService("ContentProvider")
+        local states = Enum.AssetFetchStatus
+        local folder = Instance.new("Folder")
+        local good = "rbxassetid://42"
+        local empty = "https://www.roblox.com/asset/?id=0043"
+        local raw = "rbxassetid://46"
+        local expected = {[good]=states.Success,[empty]=states.Success,[raw]=states.Success}
+        for _,uri in {good,empty,"rbxassetid://44","rbxassetid://45","rbxassetid://47",
+                      "rbxassetid://48","https://example.invalid/?id=42","rbxassetid://+42"} do
+            local doc = Instance.new("TextDocument", folder)
+            doc.TextContent = Content.fromUri(uri)
+        end
+        local seen = {}
+        provider:PreloadAsync({good,folder,raw},function(uri,status)
+            seen[uri] = (seen[uri] or 0)+1
+        end)
+        for _,doc in folder:GetChildren() do
+            local uri = doc.TextContent.Uri
+            assert(seen[uri] == 1, uri)
+            assert(provider:GetAssetFetchStatus(uri) == (expected[uri] or states.Failure), uri)
+        end
+        assert(seen[raw] == 1 and provider:GetAssetFetchStatus(raw) == states.Success)
+    "#).exec()
+}
+
+#[test]
 fn preload_images_validate_host_pixels_and_share_cached_status() -> mlua::Result<()> {
     let (lua, ctx) = animation_content_test_world("", "");
     ctx.borrow_mut().snapshot["client_api"] = json!({"imageAssets":{

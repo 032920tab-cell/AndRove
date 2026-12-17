@@ -9,6 +9,7 @@ enum Source {
     Audio(String),
     Image,
     Video,
+    Document,
     Mesh,
     Unknown,
 }
@@ -67,7 +68,7 @@ impl Batch {
                 | "CageMeshId"
                 | "ReferenceCageMeshContent" => Source::Mesh,
                 "Video" | "VideoContent" => Source::Video,
-                "TextContent" => Source::Unknown,
+                "TextContent" => Source::Document,
                 _ => Source::Image,
             };
             self.add(uri, source)?;
@@ -121,10 +122,12 @@ fn start(lua: &Lua, ctx: &WorldRef, uri: &str, source: Source) -> mlua::Result<(
         Source::Mesh => engine_methods::mesh_content(lua, ctx, lua.create_string(uri)?).is_ok(),
         Source::Image => editable::preload_image(lua, ctx, uri),
         Source::Video => engine_methods::video_available(lua, ctx, uri).unwrap_or(false),
+        Source::Document => crate::rust_host::client_data::document_available(lua, ctx, uri),
         Source::Unknown => {
             editable::preload_image(lua, ctx, uri)
                 || engine_methods::mesh_content(lua, ctx, lua.create_string(uri)?).is_ok()
                 || engine_methods::video_available(lua, ctx, uri).unwrap_or(false)
+                || crate::rust_host::client_data::document_available(lua, ctx, uri)
         }
     };
     if matches!(

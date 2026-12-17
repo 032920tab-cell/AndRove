@@ -681,6 +681,15 @@ fn snapshot_entry<'a>(api: &'a Value, topic: &str, key: &str) -> Option<&'a Valu
     }
 }
 
+pub(super) fn document_available(lua: &Lua, ctx: &super::world::WorldRef, uri: &str) -> bool {
+    let Some(key) = super::engine_methods::asset_uri_key(uri) else { return false };
+    // Preloading only needs the type. Don't copy potentially large document bodies.
+    if let Some(row) = snapshot_entry(&ctx.borrow().snapshot["client_api"], "textDocuments", &key) {
+        return row.is_string();
+    }
+    lookup(lua, "textDocuments", Some(&key), None).is_some_and(|row| row.is_string())
+}
+
 // Public display records only. Host keys are decimal IDs and ASCII-lowercase
 // usernames. Never deserialize an arbitrary host table into the script.
 pub(super) fn keyed_record(
