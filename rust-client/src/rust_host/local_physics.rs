@@ -4342,7 +4342,6 @@ fn run_simulation(
                     ctrl,
                     root_pos,
                     root_half[1] + foot_clearance,
-                    moving_marker.is_some(),
                     gravity,
                     dt,
                     initially_grounded || cur_state == 12,
@@ -4632,7 +4631,15 @@ fn run_simulation(
         let offset = body.members.get(index).map_or(point, |m|
             add3(m.rel_pos, mul_mat_vec(&m.rel_rot, point)));
         let start = add3(body.pos, mul_mat_vec(&body.rot, offset));
+        let separation = sub3(start, assemblies[walker].pos);
         if let Some(walk) = &mut assemblies[walker].walk {
+            // Only a target in the solved assembly set uses planar
+            // relative-motion tracking. Filtered and deferred parts keep
+            // their fixed destination, including its height.
+            if !walk.goal_swimming && separation[0].hypot(separation[2]) <= MOVE_TO_ARRIVAL_RADIUS {
+                walk.finish_goal(true);
+                continue;
+            }
             walk.destination = None;
             assemblies[target].walk_target = true;
             moving_goals.push((walker, target, offset, start, Vec::new()));
@@ -7260,7 +7267,6 @@ fn prepare_humanoid_controls(
     ctrl: &mut HumanoidController,
     root_pos: [f64; 3],
     goal_feet: f64,
-    moving_marker: bool,
     gravity: f64,
     dt: f64,
     grounded: bool,
@@ -7300,8 +7306,8 @@ fn prepare_humanoid_controls(
             let dz = target[2] - root_pos[2];
             let dy = if swim_goal { target[1] - root_pos[1] } else { 0. };
             let dist = if swim_goal { dx.hypot(dz).hypot(dy) } else { dx.hypot(dz) };
-            // Moving markers retain planar tracking and swimmers use 3D distance.
-            let pending = !swim_goal && !moving_marker
+            // Defer any height exception until moving assemblies are bound.
+            let pending = !swim_goal
                 && walk_goal_pending(target[1]-root_pos[1], goal_feet, climbing || goal.climbing, grounded && !climbing);
             if dist <= MOVE_TO_ARRIVAL_RADIUS && !pending {
                 finished = Some((goal.sequence, true));
@@ -7395,7 +7401,7 @@ fn finalize_humanoid_step(
                 let reached = result.or_else(|| {
                     let target = asm.walk.as_ref().and_then(|w| w.destination.or(w.moving_point))
                         .or_else(|| resolve_move_to_goal(ctx, hid, goal))?;
-                    let fixed = goal.part_id.is_none() || asm.walk.as_ref().is_some_and(|w| w.destination.is_some());
+                    let fixed = asm.walk.as_ref().is_none_or(|w| w.moving_point.is_none());
                     if !swimming && fixed
                         && walk_goal_pending(target[1]-asm.pos[1], asm.collision_half()[1] + asm.foot_clearance,
                             goal.climbing, asm.grounded) {

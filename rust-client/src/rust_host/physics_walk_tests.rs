@@ -1062,6 +1062,38 @@ fn collision_filters_still_exclude_solids_and_sensors() {
 }
 
 #[test]
+fn filtered_move_to_does_not_count_a_frozen_marker_as_a_flyby() {
+    for collide in [false,true] {
+        let (lua,ctx,sched) = tests::hero_world();
+        lua.globals().set("collide",collide).unwrap();
+        lua.load(r#"
+            workspace.Gravity=0
+            root=workspace.Hero.HumanoidRootPart
+            h=workspace.Hero.Humanoid
+            target=Instance.new("Part",workspace)
+            target.CanCollide=collide
+            target.Position=Vector3.new(1,20,0)
+            target.AssemblyLinearVelocity=Vector3.new(300,0,0)
+            results={}
+            h.MoveToFinished:Connect(function(ok) table.insert(results,ok) end)
+            h:MoveTo(target.Position,target)
+            workspace:StepPhysics(.1,{root})
+            assert(target.Position.X==1)
+            assert(root.Position.X>.8,"finished below excluded marker: "..tostring(root.Position))
+            target.Anchored=true
+            target.CanCollide=false
+        "#).exec().unwrap();
+        tests::pump_frames(&lua,&ctx,&sched,2,1./60.);
+        lua.load(r#"
+            assert(#results==0,"premature arrival")
+            target.Position=Vector3.new(1,3,0)
+        "#).exec().unwrap();
+        tests::pump_frames(&lua,&ctx,&sched,2,1./60.);
+        lua.load("assert(#results==1 and results[1]==true)").exec().unwrap();
+    }
+}
+
+#[test]
 fn move_to_welded_marker_on_an_anchored_deck_is_not_a_flyby() {
     let (lua, ctx, sched) = tests::hero_world();
     lua.load(r#"
