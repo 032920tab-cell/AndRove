@@ -7,6 +7,7 @@ struct State {
     active: bool,
     age: f64,
     segment_start: f64,
+    segment_rate: f64,
     times: [f64; 2],
     origin: f64,
     fade: Option<(f64, f64)>,
@@ -16,6 +17,10 @@ struct State {
 }
 
 pub(super) struct Shot {
+    // Snapshot the node's own clock path, excluding any additional speed
+    // controls between its OneShot pin and the gesture clip.
+    pub(super) scale: f64,
+    pub(super) parent: Option<u16>,
     trigger: bool,
     cancel: bool,
     interrupt: bool,
@@ -39,6 +44,8 @@ impl Shot {
     pub fn new(node: &GraphNode) -> Self {
         let flag = |k: &str, d| node.attributes.get(k).and_then(Json::as_bool).unwrap_or(d);
         Self {
+            scale: 1.,
+            parent: None,
             trigger: flag("Trigger", false),
             cancel: flag("Cancel", false),
             interrupt: flag("Interruptible", true),
@@ -58,9 +65,15 @@ impl Shot {
         }
     }
     pub fn wire(&mut self, key: &str, f: expression::Formula) -> Option<()> {
-        let i = ["Trigger", "Cancel", "Interruptible", "TransitionInDuration", "TransitionOutDuration"]
-            .iter()
-            .position(|k| *k == key)?;
+        let i = [
+            "Trigger",
+            "Cancel",
+            "Interruptible",
+            "TransitionInDuration",
+            "TransitionOutDuration",
+        ]
+        .iter()
+        .position(|k| *k == key)?;
         if self.wires[i].is_some() {
             return None;
         }
@@ -82,7 +95,7 @@ impl Shot {
     }
     pub fn audible_at(&self, offset: f64) -> bool {
         let s = self.state.get();
-        let age = s.segment_start + offset;
+        let age = s.segment_start + offset * s.segment_rate;
         match s.fade {
             Some((at, gain)) if age >= at => gain > 0. && age < at + s.times[1],
             _ => self.curve(0, age, s.times[0]) > 0.,
@@ -100,9 +113,18 @@ impl Shot {
             x
         }
     }
-    pub fn step(&self, params: Option<&mlua::Table>, start: f64, delta: f64, rate: f64, duration: f64) {
+    pub fn step(
+        &self,
+        params: Option<&mlua::Table>,
+        start: f64,
+        delta: f64,
+        rate: f64,
+        duration: f64,
+        node_rate: f64,
+    ) {
         let time = |i: usize| {
-            self.wires[i + 3].as_ref()
+            self.wires[i + 3]
+                .as_ref()
                 .and_then(|f| f.evaluate(params))
                 .filter(|v| v.is_finite())
                 .unwrap_or(self.durations[i])
@@ -137,16 +159,17 @@ impl Shot {
             }
             let old = s.age;
             s.segment_start = old;
-            s.age += delta.abs();
+            s.segment_rate = node_rate.abs();
+            s.age += delta.abs() * s.segment_rate;
             // Fade durations use the node clock. Only the distance to the
             // clip end depends on the child clock and its current speed.
             let elapsed = (start - s.origin).abs();
             let remaining = if elapsed >= duration {
                 0.
-            } else if rate == 0. {
+            } else if rate == 0. || s.segment_rate == 0. {
                 f64::INFINITY
             } else {
-                (duration - elapsed) / rate.abs()
+                (duration - elapsed) * s.segment_rate / rate.abs()
             };
             let lead = if self.before { s.times[1] } else { 0. };
             let out = old + (remaining - lead).max(0.);
@@ -159,9 +182,8 @@ impl Shot {
             };
             s.emit = elapsed < duration
                 && (s.weight > 0.
-                    || s.fade.is_some_and(|(at, gain)| {
-                        gain > 0. && (at > old || s.times[1] > 0.)
-                    }));
+                    || s.fade
+                        .is_some_and(|(at, gain)| gain > 0. && (at > old || s.times[1] > 0.)));
             if s.fade.is_some() && s.weight <= 0. {
                 s.active = false;
             }

@@ -937,7 +937,17 @@ fn select_node_switches_named_inputs_with_destination_fades() {
 
 #[test]
 fn stacked_gestures_keep_independent_clocks_and_replay_edges() {
+    stacked_gestures(false);
+}
+
+#[test]
+fn nested_gesture_fades_follow_branch_clock_and_marker_cutoff() {
+    stacked_gestures(true);
+}
+
+fn stacked_gestures(scaled:bool) {
     let (lua,ctx)=setup();
+    lua.globals().set("scaled",scaled).unwrap();
     lua.load(r#"
         local graph=Instance.new("AnimationGraphDefinition")
         local function node(kind)
@@ -968,14 +978,41 @@ fn stacked_gestures_keep_independent_clocks_and_replay_edges() {
             wire(n,"Trigger",Instance.new("AnimationValueOutputDefinition",v))
             return n
         end
-        wire(node("GraphOutput"),"Pose",gesture(gesture(clip("Idle"),"Wave"),"Lift"))
+        local wave=gesture(clip("Idle"),"Wave")
+        if scaled then
+            graph:SetAttribute("Tempo",1)
+            graph:SetAttribute("Abort",false)
+            wave:SetAttribute("TransitionInDuration",.5)
+            wave:SetAttribute("TransitionOutDuration",.5)
+            for key,expr in {Speed="Tempo",Cancel="Abort"} do
+                local v=Instance.new("AnimationValueNodeDefinition",graph)
+                v.NodeType=Enum.AnimationValueNodeType.Expression
+                v:SetAttribute("Expression",expr)
+                wire(wave,key,Instance.new("AnimationValueOutputDefinition",v))
+            end
+            local wrapper=node("SpeedNode")
+            wrapper:SetAttribute("Speed",.5)
+            wire(wrapper,"Pose",wave)
+            wave=wrapper
+        end
+        wire(node("GraphOutput"),"Pose",gesture(wave,"Lift"))
         m=load(game:GetService("AnimationClipProvider"):RegisterAnimationClip(graph))
+        marks={}
+        m:GetMarkerReachedSignal("Step"):Connect(function(v) table.insert(marks,v) end)
         m.Looped=true
         m:Play(0)
     "#).exec().unwrap();
     step(&lua,&ctx,0.);
     for (id,x) in [("Idle",0.),("Wave",4.),("Lift",8.)] {
-        complete(&lua,id,clip(x));
+        let mut data=clip(x);
+        if scaled && id=="Wave" {
+            for (time,label) in [(1.,"end"),(0.875,"late"),(0.25,"early")] {
+                data["keyframes"].as_array_mut().unwrap().insert(1,json!({
+                    "time":time,"name":label,"poses":[],"markers":[{"name":"Step","value":label}]
+                }));
+            }
+        }
+        complete(&lua,id,data);
     }
     let check=|dt,expected:f64| {
         step(&lua,&ctx,dt);
@@ -983,6 +1020,20 @@ fn stacked_gestures_keep_independent_clocks_and_replay_edges() {
         assert!((x-expected).abs()<0.001,"{x} != {expected}");
     };
     lua.load("m:SetParameter('Wave',true)").exec().unwrap();
+    if scaled {
+        check(0.5,0.25);
+        lua.load("m:SetParameter('Tempo',0)").exec().unwrap();
+        check(0.5,0.25);
+        lua.load("m:SetParameter('Tempo',4)").exec().unwrap();
+        check(0.125,1.);
+        lua.load("m:SetParameter('Abort',true);m:SetParameter('Tempo',1)").exec().unwrap();
+        check(0.5,0.75);
+        check(0.5,0.);
+        let sched=lua.app_data_ref::<scheduler::SchedulerRef>().unwrap().clone();
+        scheduler::step(&lua,&sched,std::time::Instant::now(),std::time::Duration::from_secs(1));
+        lua.load("assert(table.concat(marks,',')=='early,late',table.concat(marks,','))").exec().unwrap();
+        return;
+    }
     check(0.5,1.);
     lua.load("m:SetParameter('Lift',true)").exec().unwrap();
     check(0.5,4.);

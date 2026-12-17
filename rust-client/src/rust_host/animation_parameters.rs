@@ -416,7 +416,9 @@ impl GraphSource {
                     let (_,id,w) = &b.stops[start];
                     if let Some(full) = clips.get(id).and_then(|c| c["length"].as_f64()) {
                         let (rate,bias) = self.clock(*w);
-                        s.step(params,t*rate+bias,delta,rate,w.duration(full));
+                        let node_rate = s.scale * s.parent.map_or(1., |i| b.speeds[i as usize].clock.get().0);
+                        let node_rate = if node_rate.is_finite() { node_rate } else { 0. };
+                        s.step(params,t*rate+bias,delta,rate,w.duration(full),node_rate);
                     }
                 }
                 let Some(nested) = &layer.nested else { continue };
@@ -453,7 +455,7 @@ impl GraphSource {
         let (_,id,w)=&b.stops[1];
         let Some(full)=clips.get(id).and_then(|c| c["length"].as_f64()) else { return delta };
         let (rate,bias)=self.clock(*w);
-        s.step(params,(self.offset.get()+position)*rate+bias,delta,rate,w.duration(full));
+        s.step(params,(self.offset.get()+position)*rate+bias,delta,rate,w.duration(full),1.);
         delta
     }
 
@@ -696,7 +698,10 @@ impl LocalGraph {
             let mut gesture = None;
             let (base,top,sign) = match ty {
                 "OneShotNode" => {
-                    gesture = Some(Box::new(shot::Shot::new(node)));
+                    let mut shot = Box::new(shot::Shot::new(node));
+                    shot.scale = scale;
+                    shot.parent = parent;
+                    gesture = Some(shot);
                     let sign = match shot::choice(node,"BlendMode","AnimationNodeBlendMode").as_deref() {
                         Some("Add") => 1,
                         Some("Subtract") => -1,
