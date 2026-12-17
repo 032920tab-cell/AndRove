@@ -131,6 +131,7 @@ struct Instance {
     load_progress: Option<LoadProgress>,
     luau_ready: bool,
     readiness: JoinReadiness,
+    allocation_seq: Option<u64>,
     rss: u64,
     peak: u64,
     cpu: f32,
@@ -167,6 +168,31 @@ struct Instance {
 }
 
 impl Instance {
+    fn reset_connection(&mut self) {
+        self.job_id = None;
+        self.phase.clear();
+        self.load_stage = None;
+        self.load_progress = None;
+        self.luau_ready = false;
+        self.readiness = JoinReadiness::default();
+        self.rtt_ms = None;
+        self.active_jobs = 0;
+    }
+
+    // Telemetry and assignment notices arrive on separate queues. A
+    // destination can reuse the same job ID or have no job ID at all.
+    fn accept_allocation(&mut self, data: &Value) -> bool {
+        let seq = data["allocation_seq"].as_u64();
+        if seq < self.allocation_seq {
+            return false;
+        }
+        if seq > self.allocation_seq {
+            self.reset_connection();
+            self.allocation_seq = seq;
+        }
+        true
+    }
+
     fn status(&self) -> &'static str {
         if self.rejoin_at.is_some() {
             return "rejoining";
@@ -535,6 +561,7 @@ impl Manager {
                 load_progress: None,
                 luau_ready: false,
                 readiness: JoinReadiness::default(),
+                allocation_seq: None,
                 rss: 0,
                 peak: 0,
                 cpu: 0.0,
@@ -685,11 +712,8 @@ impl Manager {
         let stderr = child.stderr.take();
         inst.child = Some(child);
         inst.handoff = handoff;
-        inst.phase.clear();
-        inst.load_stage = None;
-        inst.load_progress = None;
-        inst.luau_ready = false;
-        inst.readiness = JoinReadiness::default();
+        inst.reset_connection();
+        inst.allocation_seq = None;
         inst.ended_at = None;
         inst.end_reason = None;
         inst.failed = false;
@@ -806,13 +830,13 @@ impl Manager {
                 let became_ready;
                 {
                     let inst = &mut inner.instances[index];
-                    if let Some(job) = data["job_id"].as_str() {
-                        if inst.job_id.as_deref().is_some_and(|old| old != job) {
-                            inst.readiness = JoinReadiness::default();
-                            inst.luau_ready = false;
-                            inst.rtt_ms = None;
-                            inst.active_jobs = 0;
-                        }
+                    if !inst.accept_allocation(data) {
+                        return;
+                    }
+                    if inst.allocation_seq.is_none() && (data["phase"] == "teleporting"
+                        || matches!((inst.job_id.as_deref(), data["job_id"].as_str()),
+                            (Some(old), Some(new)) if old != new)) {
+                        inst.reset_connection();
                     }
                     if let Some(phase) = data["phase"].as_str() {
                         if phase == "connected" && inst.connected_at.is_none() {
@@ -854,7 +878,7 @@ impl Manager {
                     if let Some(place) = data["place_id"].as_u64() {
                         inst.place_id = Some(place);
                     }
-                    if let Some(job) = data["job_id"].as_str() {
+                    if let Some(job) = data["job_id"].as_str().filter(|_| inst.phase != "teleporting") {
                         inst.job_id = Some(job.to_owned());
                     }
                 }
@@ -864,20 +888,18 @@ impl Manager {
             }
             "joined" => {
                 let inst = &mut inner.instances[index];
+                if !inst.accept_allocation(&frame) {
+                    return;
+                }
                 // A fast teleport may skip the teleporting sample entirely.
                 // Conversely, a new server's first telemetry can beat its
                 // queued assignment event. Do not erase that fresh state.
                 let already_connected = inst.phase == "connected"
-                    && inst.job_id.is_some()
-                    && inst.job_id.as_deref() == frame["job_id"].as_str();
+                    && (inst.allocation_seq.is_some() || (inst.job_id.is_some()
+                        && inst.job_id.as_deref() == frame["job_id"].as_str()));
                 if !already_connected {
-                    inst.readiness = JoinReadiness::default();
+                    inst.reset_connection();
                     inst.phase = "connecting".into();
-                    inst.luau_ready = false;
-                    inst.load_stage = None;
-                    inst.load_progress = None;
-                    inst.rtt_ms = None;
-                    inst.active_jobs = 0;
                 }
                 inst.place_id = frame["place_id"].as_u64().or(inst.place_id);
                 inst.job_id = frame["job_id"].as_str().map(str::to_owned).or(inst.job_id.take());
@@ -1864,6 +1886,34 @@ echo '{"kind":"finished","report":{"ok":true,"stopped_by_user":true}}'
             manager.kill_all();
             std::fs::remove_dir_all(dir).unwrap();
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn teleport_sequence_orders_reused_and_missing_job_ids() {
+        let (manager, dir, id) = test_worker("IFS= read -r line");
+        let generation = manager.views()[0].generation;
+        let sample = |seq, job: Option<&str>, ready| manager.on_frame(id, generation, json!({
+            "kind":"telemetry","data":{"phase":"connected","job_id":job,
+                "allocation_seq":seq,"luau_ready":ready,"rtt_ms":32}
+        }));
+        let assign = |seq, job: Option<&str>| manager.on_frame(id, generation, json!({
+            "kind":"joined","allocation_seq":seq,"job_id":job
+        }));
+        sample(0, Some("same"), true);
+        assign(1, Some("same"));
+        sample(0, Some("same"), true);
+        let view = &manager.views()[0];
+        assert!(!view.luau_ready && view.rtt_ms.is_none());
+        assert_eq!(view.phase, "connecting");
+        sample(2, None, true);
+        assign(1, Some("same"));
+        assign(2, None);
+        let view = &manager.views()[0];
+        assert!(view.luau_ready && view.job_id.is_none());
+        assert_eq!(view.phase, "connected");
+        manager.kill_all();
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[cfg(unix)]

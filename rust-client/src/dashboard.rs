@@ -133,6 +133,20 @@ impl DashboardControl {
         self.note_activity();
         Ok(())
     }
+    /// Called after the old runtime stops, before the destination is assigned.
+    /// Keep the worker identity and queued events, not the old connection.
+    pub fn begin_teleport(&self, place_id: u64, allocation_seq: u64) {
+        if let Ok(mut state) = self.0.state.lock() {
+            let account = state.telemetry.remove("account");
+            state.telemetry.clear();
+            if let Some(account) = account {
+                state.telemetry.insert("account".into(), account);
+            }
+            state.telemetry.insert("phase".into(), json!("teleporting"));
+            state.telemetry.insert("place_id".into(), place_id.into());
+            state.telemetry.insert("allocation_seq".into(), allocation_seq.into());
+        }
+    }
     pub fn update(&self, fields: Value) {
         if let (Value::Object(fields), Ok(mut state)) = (fields, self.0.state.lock()) {
             state.telemetry.extend(fields);
@@ -308,6 +322,20 @@ mod tests {
         assert!(c.execute("return 2".into()).is_err());
         c.request_leave();
         assert!(c.status(1).is_err());
+    }
+    #[test]
+    fn dashboard_teleport_discards_previous_server_measurements() {
+        let c = DashboardControl::new();
+        c.update(json!({"phase":"connected","job_id":"old","account":"fixture",
+            "place_id":1,"rtt_ms":42,"connected_seconds":23,"messages_received":130,
+            "load_progress":{"world_nodes":20},"active_jobs":3}));
+        c.emit(json!({"kind":"notice"}));
+        c.begin_teleport(2, 1);
+        assert_eq!(c.telemetry(), json!({"phase":"teleporting","place_id":2,
+            "account":"fixture","allocation_seq":1,"luau_ready":false}));
+        assert_eq!(c.drain_events().len(), 1);
+        c.update(json!({"phase":"connecting","job_id":null}));
+        assert_eq!(c.telemetry()["allocation_seq"], 1);
     }
     #[test]
     fn dropping_owner_rejects_pending_work_and_resets_load_state() {

@@ -561,8 +561,8 @@ fn join_session(
             // Which server this session was actually given (for "same server" launches).
             control.emit(json!({"kind":"joined","place_id":allocation.place_id,"job_id":allocation.game_id,
                 "user_id":allocation.user_id,"user_name":allocation.user_name,"display_name":allocation.display_name,
-                "private":invite.is_some()}));
-            control.update(json!({"phase":"connecting","place_id":allocation.place_id,"job_id":allocation.game_id}));
+                "private":invite.is_some(),"allocation_seq":0}));
+            control.update(json!({"phase":"connecting","place_id":allocation.place_id,"job_id":allocation.game_id,"allocation_seq":0}));
             if saving {
                 crate::save_game::joined(&allocation, &account, control, cancel);
             }
@@ -591,7 +591,8 @@ fn join_session(
                     break report;
                 }
                 control.emit(json!({"kind":"notice","message":format!("The game is teleporting you to place {}…", request.place_id)}));
-                control.update(json!({"phase":"teleporting","place_id":request.place_id}));
+                let allocation_seq = teleports.len() as u64 + 1;
+                control.begin_teleport(request.place_id, allocation_seq);
                 let outcome = match headless_luau::session_control::take_teleport_outcome() {
                     Some(outcome) => outcome?,
                     None => join_coordinator::request_teleport_until_ready(&mut account, &request, user_id, cancel).map_err(|e| e.to_string())?,
@@ -601,7 +602,7 @@ fn join_session(
                         teleports.push(json!({"from_place":allocation.place_id,"to_place":next.place_id,"job_id":next.game_id}));
                         control.emit(json!({"kind":"joined","place_id":next.place_id,"job_id":next.game_id,
                             "user_id":next.user_id,"user_name":next.user_name,"display_name":next.display_name,
-                            "private":true,"teleported":true}));
+                            "private":true,"teleported":true,"allocation_seq":allocation_seq}));
                         control.update(json!({"phase":"connecting","place_id":next.place_id,"job_id":next.game_id}));
                         allocation = next;
                     }
@@ -708,6 +709,7 @@ fn add_join_outcome(report: &Value, public: &mut Value) {
 #[cfg(any(feature = "embedded-worker", test))]
 #[derive(Default)]
 struct LoadNotice {
+    allocation_seq: Option<u64>,
     last: Option<&'static str>,
     elapsed: f64,
     was_ready: bool,
@@ -722,9 +724,11 @@ impl LoadNotice {
         }
         let seconds = sample["connected_seconds"].as_f64()?;
         // Short teleports can skip the intermediate phase between samples.
-        if seconds < self.elapsed {
+        let allocation_seq = sample["allocation_seq"].as_u64();
+        if seconds < self.elapsed || self.allocation_seq != allocation_seq {
             *self = Self::default();
         }
+        self.allocation_seq = allocation_seq;
         self.elapsed = seconds;
         self.was_ready |= sample["luau_ready"] == true;
         if seconds < 10. || self.was_ready {
@@ -837,6 +841,19 @@ mod tests {
         sample["load_stage"] = json!("world");
         sample["load_progress"]["initial_world_tag_received"] = json!(false);
         assert!(loading.observe(&sample).unwrap().contains("rejected"));
+        assert!(loading.observe(&sample).is_none());
+    }
+
+    #[test]
+    fn slow_load_notices_reset_even_if_teleport_skips_clock_rollback() {
+        let mut loading = LoadNotice::default();
+        let mut sample = json!({"phase":"connected","connected_seconds":11,"allocation_seq":0,
+            "load_stage":"ready","luau_ready":true});
+        assert!(loading.observe(&sample).is_none());
+        sample["allocation_seq"] = json!(1);
+        sample["load_stage"] = json!("world");
+        sample["luau_ready"] = json!(false);
+        assert!(loading.observe(&sample).is_some());
         assert!(loading.observe(&sample).is_none());
     }
 
