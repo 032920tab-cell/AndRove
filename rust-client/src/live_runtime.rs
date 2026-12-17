@@ -56,8 +56,14 @@ impl crate::rust_host::client_data::BadgeAwardReader for SessionAwards {
     }
 }
 
+/// Owned by one launch, never by the process or a public session report.
+#[derive(Clone, Default)]
+pub struct TeleportSettings(Arc<Mutex<Option<(u64, i64, Value)>>>);
+
 #[derive(Clone)]
 pub struct RuntimeConfig {
+    teleport_settings: Option<TeleportSettings>,
+    teleport_scope: Option<(u64, i64)>,
     source: String,
     memory: u32,
     pub(crate) pinned_session_code: bool,
@@ -67,9 +73,38 @@ pub struct RuntimeConfig {
     pub(crate) dashboard: Option<crate::dashboard::DashboardControl>,
 }
 impl RuntimeConfig {
+    pub fn with_teleport_settings(mut self, settings: TeleportSettings) -> Self {
+        self.teleport_settings = Some(settings);
+        self
+    }
+
+    pub(crate) fn bind_teleport_scope(&mut self, user: u64, universe: i64) {
+        self.teleport_scope = (user > 0 && universe > 0).then_some((user, universe));
+    }
+
+    #[cfg(feature = "rust-host")]
+    fn save_teleport_settings(&self, vm: &mut Runtime) {
+        let (Some(store), Some((user, universe))) = (&self.teleport_settings, self.teleport_scope) else {
+            return;
+        };
+        let settings = vm.export_teleport_settings().ok().flatten();
+        if let Ok(mut slot) = store.0.lock() {
+            *slot = settings.map(|data| (user, universe, data));
+        }
+    }
+
     fn create_vm(&self, snapshot: Value, view: Option<&SharedProjectedWorldView>) -> Result<Runtime, String> {
         let mut vm = Runtime::with_animation_backend(snapshot, self.memory,
             self.animation_backend.clone().unwrap_or_else(crate::animation_assets::default_backend), view)?;
+        #[cfg(feature = "rust-host")]
+        if let Some(store) = &self.teleport_settings {
+            let saved = store.0.lock().ok().and_then(|mut slot| slot.take());
+            if let Some((user, universe, settings)) = saved {
+                if self.teleport_scope == Some((user, universe)) {
+                    vm.import_teleport_settings(settings)?;
+                }
+            }
+        }
         #[cfg(feature = "rust-host")]
         if let Some(reader) = &self.awards {
             vm.set_badge_award_reader(Some(reader.clone()))?;
@@ -89,6 +124,7 @@ impl RuntimeConfig {
     pub(crate) fn owned_fixture(source: &str) -> Self {
         Self {
             source: source.into(),
+            teleport_settings: None, teleport_scope: None,
             pinned_session_code: false,
             memory: 32,
             animation_backend: None,
@@ -115,12 +151,14 @@ impl RuntimeConfig {
         }
         let source = String::from_utf8(bytes).map_err(|_| "script must be UTF-8")?;
         Ok(Self { source, memory, pinned_session_code: false, animation_backend: None, dashboard: None,
+            teleport_settings: None, teleport_scope: None,
             #[cfg(feature = "rust-host")]
             awards: None })
     }
     pub fn interactive(memory: u32, dashboard: crate::dashboard::DashboardControl) -> Result<Self, String> {
         if !(8..=1536).contains(&memory) { return Err("Lua memory limit must be 8..512 MiB".into()); }
         Ok(Self { source: String::new(), memory, pinned_session_code: false, animation_backend: None, dashboard: Some(dashboard),
+            teleport_settings: None, teleport_scope: None,
             #[cfg(feature = "rust-host")]
             awards: None })
     }
@@ -3066,6 +3104,12 @@ fn vm_loop(
         }
         Ok(())
     })();
+    #[cfg(feature = "rust-host")]
+    if result.is_ok() && crate::session_control::teleport_pending() {
+        if let Some(vm) = vm.as_mut() {
+            config.save_teleport_settings(vm);
+        }
+    }
     let mut report = json!({"ok":result.is_ok(),"initialized":vm.is_some(),"source_sha256":source_hash,
         "source_completed_successfully":false,
         "source_submitted":job.is_some(),"snapshot_initializations":initializations,"updates_applied":packets_applied,
@@ -4213,6 +4257,39 @@ mod tests {
         assert_eq!(report["ok"], true);
         assert_eq!(report["dashboard_ready_seen"], false);
         assert_eq!(report["initialized"], false);
+    }
+
+    #[test]
+    #[cfg(feature = "rust-host")]
+    fn teleport_settings_are_scoped_and_consumed_between_live_vms() {
+        let config = RuntimeConfig::owned_fixture("").with_teleport_settings(TeleportSettings::default());
+        let create = |config: &RuntimeConfig| {
+            let mut snapshot: Value = serde_json::from_str(include_str!(
+                "../../tools/fixtures/rust-rewrite/compact/snapshot.json"
+            )).unwrap();
+            snapshot["initial_replication_complete"] = json!(true);
+            config.create_vm(snapshot, None).unwrap()
+        };
+        let mut source = config.clone();
+        source.bind_teleport_scope(7, 123);
+        let mut vm = create(&source);
+        let reply = vm.call(json!({"op":"execute","timeout_ms":500,"source":r#"
+            game:GetService("TeleportService"):SetTeleportSetting("route",{level=4})
+        "#})).unwrap();
+        successful(&reply).unwrap();
+        for (user, universe, expected) in [(7,123,4), (7,124,0), (8,123,0), (7,0,0)] {
+            source.save_teleport_settings(&mut vm);
+            let mut target = config.clone();
+            target.bind_teleport_scope(user, universe);
+            let mut next = create(&target);
+            let reply = next.call(json!({"op":"execute","timeout_ms":500,"source":r#"
+                local route=game:GetService("TeleportService"):GetTeleportSetting("route")
+                return route and route.level or 0
+            "#})).unwrap();
+            successful(&reply).unwrap();
+            assert_eq!(reply["values"][0].as_f64(), Some(expected as f64));
+            assert!(create(&source).export_teleport_settings().unwrap().is_none());
+        }
     }
 
     #[test]

@@ -314,6 +314,8 @@ pub fn run(args: &[String]) -> Result<Value, String> {
                         ready["transport"] = probe;
                     }
                     if let Some(seconds) = session_seconds {
+                        let runtime_config = runtime_config.map(|config| config.with_teleport_settings(
+                            crate::live_runtime::TeleportSettings::default()));
                         let base_config = runtime_config.clone();
                         let asset_session = session.fork().map_err(safe_session_error)?;
                         let runtime_config = runtime_config.map(|config| config.with_session_assets(user_id,

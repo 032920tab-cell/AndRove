@@ -4654,13 +4654,6 @@ pub fn run_with_options(
             .unwrap_or_default();
         keys.sort();
         eprintln!("JOIN_KEYS {}", serde_json::json!(keys));
-        if let Some(obj) = issued.game_join_fields.as_object() {
-            for key in &keys {
-                let value = &obj[*key];
-                let text = value.to_string();
-                eprintln!("JOIN_FIELD {key} len={} {}", text.len(), text);
-            }
-        }
     }
     // A teleport left over from an earlier session in this process is stale.
     let _ = crate::session_control::take_teleport();
@@ -4718,6 +4711,7 @@ pub fn run_with_options(
     let engine = config
         .map(|mut config| {
             config.pinned_session_code = true;
+            config.bind_teleport_scope(issued.user_id, session_place.map_or(0, |(_, universe)| universe));
             let mut engine = LiveRuntime::new_with_integrity(
                 config,
                 issued.game_id.clone().ok_or("issued-job-id-missing")?,

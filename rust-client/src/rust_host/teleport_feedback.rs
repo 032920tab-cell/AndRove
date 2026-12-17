@@ -91,6 +91,30 @@ pub(super) fn track(
 }
 
 impl Runtime {
+    pub(crate) fn export_teleport_settings(&mut self) -> Result<Option<Json>, String> {
+        self.with_host_world(|lua, ctx| {
+            Ok(with_teleport_service_state(lua, ctx, |state| {
+                (!state.settings.is_empty()).then(|| Json::Object(state.settings.iter()
+                    .map(|(key, value)| (key.clone(), value.as_ref().clone())).collect()))
+            }))
+        }).map(Option::flatten)
+    }
+
+    pub(crate) fn import_teleport_settings(&mut self, settings: Json) -> Result<(), String> {
+        let Json::Object(settings) = settings else { return Ok(()) };
+        self.with_host_world(|lua, ctx| {
+            with_teleport_service_state(lua, ctx, |state| {
+                let target = Rc::make_mut(&mut state.settings);
+                for (key, value) in settings {
+                    if target.len() >= MAX_TELEPORT_SETTINGS { break; }
+                    target.entry(key).or_insert_with(|| Rc::new(value));
+                }
+            });
+            Ok(())
+        })?;
+        Ok(())
+    }
+
     /// Consume an accepted local request. Pass the returned record to the
     /// destination's client_api.teleportArrival before initializing its VM.
     /// The owner supplies the destination's actual GameId and local UserId.

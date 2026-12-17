@@ -570,12 +570,14 @@ fn join_session(
             let mut left = options.seconds;
             let mut allocation = allocation;
             let mut teleports = Vec::new();
+            let settings = headless_luau::live_runtime::TeleportSettings::default();
             let report = loop {
                 let assets = Arc::new(headless_luau::animation_assets::AnimationAssetBackend::authenticated(headless_luau::engine_services::local_text::default_content_root(), account.fork().map_err(|e| e.to_string())?.with_asset_place(allocation.place_id)));
                 if let Some(ui) = control.ui() {
                     ui.set_image_backend(assets.clone());
                 }
-                let config = RuntimeConfig::interactive(options.memory_mib, control.clone())?.with_session_assets(user_id, assets);
+                let config = RuntimeConfig::interactive(options.memory_mib, control.clone())?
+                    .with_teleport_settings(settings.clone()).with_session_assets(user_id, assets);
                 let resolver = join_coordinator::TeleportResolver::spawn(account.fork().map_err(|e| e.to_string())?, user_id, budget.token(cancel));
                 headless_luau::purchases::configure(purchases.clone(), account.fork().map_err(|e| e.to_string())?, user_id, allocation.place_id, None, Some(control.clone()));
                 let report = headless_luau::live_session::run_with_options(&allocation, left, Some(config), options.physics);
