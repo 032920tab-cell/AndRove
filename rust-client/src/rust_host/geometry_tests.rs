@@ -930,6 +930,44 @@ fn blockcast_sweeps_oriented_boxes_against_primitives_meshes_and_terrain() -> ml
 }
 
 #[test]
+fn shapecast_handles_empty_terrain_before_and_after_edits() -> mlua::Result<()> {
+    let (lua, _) = spatial_test_world(vec![json!({
+        "id":"terrain","class_name":"Terrain","name":"Terrain","parent":"ws","properties":{}
+    })]);
+    lua.load(r#"
+        local v, cf = Vector3.new, CFrame.new
+        local terrain = workspace.Terrain
+        local probe = Instance.new("Part", workspace)
+        probe.Anchored = true
+        probe.Size = v(2,2,2)
+        probe.CFrame = cf(2,12,2)
+        local d = v(0,-20,0)
+        local params = RaycastParams.new()
+        params.Margin = .5
+        local function cast() return workspace:Shapecast(probe, d, params) end
+        assert(cast() == nil)
+        local floor = Instance.new("Part", workspace)
+        floor.Anchored = true
+        floor.Size = v(8,2,8)
+        floor.CFrame = cf(2,-3,2)
+        assert(cast().Instance == floor)
+        terrain:FillBlock(cf(2,2,2), v(4,4,4), Enum.Material.Rock)
+        for _,g in {1, 0, -.5, -1} do
+            params.SizeGradient = g
+            local hit = cast()
+            assert(hit.Instance == terrain and hit.Material == Enum.Material.Rock)
+            assert(math.abs(hit.Distance - 6.5/(1 + g/20)) < .001, tostring(hit.Distance))
+            local block = workspace:Blockcast(probe.CFrame, probe.Size, d, params)
+            assert(math.abs(block.Distance - hit.Distance) < .001)
+        end
+        terrain:Clear()
+        assert(cast().Instance == floor)
+        floor:Destroy()
+        assert(cast() == nil)
+    "#).exec()
+}
+
+#[test]
 fn raycast_margin_sweeps_a_sphere_and_preserves_filtering() -> mlua::Result<()> {
     let (lua, _) = spatial_test_world(vec![]);
     lua.load(r#"

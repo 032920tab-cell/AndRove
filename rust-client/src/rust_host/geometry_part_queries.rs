@@ -3100,7 +3100,6 @@ fn sweep_world(
     direction: V3,
     length: f64,
     filter: &Filter,
-    require_terrain_geometry: bool,
     mut work: usize,
 ) -> mlua::Result<MultiValue> {
     if length == 0. {
@@ -3252,19 +3251,10 @@ fn sweep_world(
                                     }
                                 }
                             }
-                            let data = match terrain_geometry(&world, candidate) {
-                                Ok(data) => data,
-                                Err(_)
-                                    if !require_terrain_geometry
-                                        || terrain_voxels::terrain_has_sparse_voxels(
-                                            ctx, candidate,
-                                        ) =>
-                                {
-                                    continue
-                                }
-                                Err(_) => {
-                                    return Err(err("Terrain collision geometry is unavailable"))
-                                }
+                            // Empty and locally edited Terrain may have no received
+                            // snapshot. Sparse cells were already tested above.
+                            let Ok(data) = terrain_geometry(&world, candidate) else {
+                                continue;
                             };
                             match data.get("kind").and_then(Json::as_str) {
                                 Some("voxel_grid") => {
@@ -3480,7 +3470,6 @@ fn shapecast(lua: &Lua, ctx: &WorldRef, root: &str, args: MultiValue) -> mlua::R
         direction,
         length,
         &filter,
-        true,
         work,
     )
 }
@@ -3538,7 +3527,6 @@ fn blockcast(lua: &Lua, ctx: &WorldRef, root: &str, args: MultiValue) -> mlua::R
         direction,
         length,
         &filter,
-        false,
         0,
     )
 }
@@ -3611,7 +3599,6 @@ pub(super) fn sweep_sphere(
         direction,
         length,
         &filter,
-        false,
         0,
     )
 }
