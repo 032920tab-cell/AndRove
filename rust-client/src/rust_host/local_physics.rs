@@ -2105,7 +2105,8 @@ fn harvest_activity(
         pins.cached = Some((scan.clone(), scene.clone()));
     }
     for mover_id in mover_ids {
-        if let Some(part_id) = active_mover_target_part(ctx, &mover_id, workspace_id, &mut pins) {
+        if let Some(part_id) = active_mover_target_part(ctx, &mover_id, workspace_id, &mut pins,
+            state.positions.get(&mover_id).filter(|record|record.root.as_ref()==workspace_id)) {
             if excluded_root != Some(part_id.as_str()) {
                 state.active_roots.insert(part_id);
             }
@@ -2328,6 +2329,7 @@ fn active_mover_target_part(
     mover_id: &str,
     world_root_id: &str,
     pins: &mut WakePins,
+    position_record: Option<&position::Record>,
 ) -> Option<String> {
     let (class, server_mover, mover_local_rev) = {
         let w = ctx.borrow();
@@ -2363,9 +2365,12 @@ fn active_mover_target_part(
     if !pins.free(ctx, &part_id) {
         return None;
     }
-    build_mover_spec(ctx, mover_id, &class, |part| {
+    let (_,spec,_) = build_mover_spec(ctx, mover_id, &class, |part| {
         part == part_id || in_world_root(&ctx.borrow(), part, world_root_id)
     })?;
+    if let MoverSpec::BodyPosition(s) = spec {
+        if !s.needs_sample(ctx,position_record) { return None; }
+    }
     Some(part_id)
 }
 
@@ -3636,9 +3641,9 @@ fn run_simulation(
                 }
                 has_positions |= matches!(spec, MoverSpec::BodyPosition(_));
                 has_rockets |= matches!(spec, MoverSpec::Rocket(_));
-                drive_count += usize::from(matches!(spec, MoverSpec::BodyVelocity { .. }
+                drive_count += usize::from(matches!(&spec,MoverSpec::BodyPosition(s) if s.powered())
+                    || matches!(spec, MoverSpec::BodyVelocity { .. }
                     | MoverSpec::BodyGyro { .. } | MoverSpec::BodyAngularVelocity { .. }
-                    | MoverSpec::BodyPosition(_)
                     | MoverSpec::LinearVelocity(_) | MoverSpec::AngularVelocity(_)
                     | MoverSpec::AlignPosition(_) | MoverSpec::AlignOrientation(_)));
                 if let Some(drive) = spec.frame() {
@@ -3683,7 +3688,8 @@ fn run_simulation(
         let wants_step = filter_parts.is_none_or(|filter| filter.contains(id))
             && (full_gravity
                 || state_rc.borrow().active_roots.contains(id)
-                || movers_by_part.contains_key(id)
+                || movers_by_part.get(id).is_some_and(|movers| movers.iter().any(|m|
+                    !matches!(m,MoverSpec::BodyPosition(s) if !s.powered())))
                 || mech_woken_parts.contains(id)
                 || humanoid_by_root.contains_key(id)
                 || part.moving(ctx, id));
@@ -3893,6 +3899,7 @@ fn run_simulation(
     let mut visited_members = HashSet::<String>::new();
     let mut goal_parts = Vec::new();
     let mut deadlines = Vec::new();
+    let mut passive_positions = position::Observers::new();
     let mut assemblies = if graph.incident.is_empty() {
         Vec::with_capacity(unanchored_candidates.len().min(assembly_limit))
     } else {
@@ -4061,6 +4068,16 @@ fn run_simulation(
                         can_touch,
                         can_collide,
                     });
+                }
+            }
+        }
+        // Preserve the rebased attachment point for arrival events, but
+        // don't let an observer override walking or keep a body awake.
+        if has_positions {
+            for observer in combined_movers.extract_if(.., |m|
+                matches!(m,MoverSpec::BodyPosition(s) if !s.powered())) {
+                if let MoverSpec::BodyPosition(s) = observer {
+                    passive_positions.push((assemblies.len(),s));
                 }
             }
         }
@@ -4857,7 +4874,7 @@ fn run_simulation(
             }
         }
         if has_positions {
-            position::observe(&assemblies);
+            position::observe(&assemblies,&passive_positions);
         }
         for drive in &mut rockets {
             drive.observe(&assemblies, h, &mut rocket_paths);
@@ -5161,7 +5178,7 @@ fn run_simulation(
                     })));
             }
             if has_positions || !state_rc.borrow().positions.is_empty() {
-                position::publish(lua, ctx, state_rc, &assemblies, &root)?;
+                position::publish(lua, ctx, state_rc, &assemblies, &passive_positions, &root)?;
             }
         }
     }
@@ -13478,6 +13495,56 @@ mod tests {
         lua.load("assert(hrp.Position.X == 0); hrp.Anchored = false").exec().unwrap();
         step_auto(&lua, &ctx, 1./60.).unwrap();
         lua.load("assert(hrp.Position.X > 0)").exec().unwrap();
+    }
+
+    #[test]
+    fn passive_position_observers_sleep_rearm_and_restore_force() {
+        let (lua,ctx,sched) = setup_world(Vec::new());
+        lua.load(r#"
+            box = Instance.new("Part",workspace)
+            box.Size = Vector3.one*2
+            box.CFrame = CFrame.new(0,4,0)
+            monitor = Instance.new("BodyPosition",box)
+            monitor.MaxForce = Vector3.zero
+            monitor.Position = Vector3.new(0,20,0)
+            arrivals = 0
+            monitor.ReachedTarget:Connect(function() arrivals += 1 end)
+            workspace:StepPhysics(.5)
+        "#).exec().unwrap();
+        let state = ensure_state(&lua);
+        let idle = || {
+            pump_frames(&lua,&ctx,&sched,4,1./60.);
+            let before = state.borrow().runs;
+            for i in 0..12 {
+                lua.globals().set("tickNumber",i).unwrap();
+                lua.load("workspace:SetAttribute('tickNumber', tickNumber)").exec().unwrap();
+                step_auto(&lua,&ctx,1./60.).unwrap();
+            }
+            assert_eq!(state.borrow().runs,before,"passive servo woke a resting box");
+        };
+        idle();
+        lua.load("assert(arrivals==0); monitor.Position=box.Position").exec().unwrap();
+        idle();
+        lua.load(r#"
+            assert(arrivals==1,arrivals)
+            monitor.P, monitor.D = 0, 0
+            monitor.MaxForce = Vector3.one*40000
+            monitor.Position = box.Position + Vector3.yAxis*10
+        "#).exec().unwrap();
+        idle();
+        lua.load("monitor.Position = box.Position").exec().unwrap();
+        idle();
+        lua.load(r#"
+            assert(arrivals==2,arrivals)
+            assert(monitor:GetLastForce()==Vector3.zero)
+            monitor.Position = box.Position + Vector3.yAxis*10
+            monitor.P = 10000
+        "#).exec().unwrap();
+        step_auto(&lua,&ctx,1./60.).unwrap();
+        lua.load("assert(monitor:GetLastForce().Y>0 and box.AssemblyLinearVelocity.Y>0)").exec().unwrap();
+        lua.load("monitor.MaxForce = Vector3.zero").exec().unwrap();
+        step_auto(&lua,&ctx,1./60.).unwrap();
+        lua.load("assert(monitor:GetLastForce()==Vector3.zero)").exec().unwrap();
     }
 
     #[test]

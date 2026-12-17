@@ -22,6 +22,24 @@ pub(super) struct Record {
 }
 
 impl Servo {
+    pub(super) fn powered(&self) -> bool {
+        (self.p > 0. || self.d > 0.) && self.limits.iter().any(|&v| v > 0.)
+    }
+
+    pub(super) fn needs_sample(&self, ctx: &world::WorldRef, record: Option<&Record>) -> bool {
+        if self.powered() {
+            return true;
+        }
+        let Some(r) = record.filter(|r| r.part == self.part && r.force == [0.; 3]) else {
+            return true;
+        };
+        // A passive servo cannot move a resting assembly. Only sample a
+        // newly reached goal; moving bodies are observed on every substep.
+        r.goal != Some(self.goal)
+            && read_part_frame(ctx, &self.part)
+                .is_some_and(|(p, _)| len3(sub3(self.goal, p)) <= 0.1)
+    }
+
     fn error(&self, body: &SimulatedAssembly) -> [f64; 3] {
         sub3(
             self.goal,
@@ -41,7 +59,10 @@ impl Servo {
             sub3(body.center(), body.pos),
         );
         let speed = add3(velocity, cross3(body.ang_vel, arm));
-        sub3(scale3(self.error(body), self.p), scale3(speed, self.d + self.p * h))
+        sub3(
+            scale3(self.error(body), self.p),
+            scale3(speed, self.d + self.p * h),
+        )
     }
 
     pub(super) fn at_speed(
@@ -79,14 +100,27 @@ impl Servo {
     }
 }
 
-pub(super) fn observe(bodies: &[SimulatedAssembly]) {
-    for body in bodies {
-        for mover in &body.movers {
-            if let MoverSpec::BodyPosition(s) = mover {
-                if !s.arrived.get() && len3(s.error(body)) <= 0.1 {
-                    s.arrived.set(true);
-                }
-            }
+pub(super) type Observers = Vec<(usize, Box<Servo>)>;
+
+fn servos<'a>(
+    bodies: &'a [SimulatedAssembly],
+    passive: &'a Observers,
+) -> impl Iterator<Item = (&'a SimulatedAssembly, &'a Servo)> {
+    bodies
+        .iter()
+        .flat_map(|body| {
+            body.movers.iter().filter_map(move |m| match m {
+                MoverSpec::BodyPosition(s) => Some((body, s.as_ref())),
+                _ => None,
+            })
+        })
+        .chain(passive.iter().map(|(i, s)| (&bodies[*i], s.as_ref())))
+}
+
+pub(super) fn observe(bodies: &[SimulatedAssembly], passive: &Observers) {
+    for (body, s) in servos(bodies, passive) {
+        if !s.arrived.get() && len3(s.error(body)) <= 0.1 {
+            s.arrived.set(true);
         }
     }
 }
@@ -96,40 +130,39 @@ pub(super) fn publish(
     ctx: &world::WorldRef,
     state: &Rc<RefCell<LocalPhysicsState>>,
     bodies: &[SimulatedAssembly],
+    passive: &Observers,
     root: &Arc<str>,
 ) -> mlua::Result<()> {
     let mut events = Vec::new();
     {
         let mut st = state.borrow_mut();
         let w = ctx.borrow();
-        for body in bodies {
-            for mover in &body.movers {
-                let MoverSpec::BodyPosition(s) = mover else {
-                    continue;
-                };
-                if !w.nodes.is_live(&s.id) {
-                    continue;
-                }
-                let record = match st.positions.get_mut(&s.id) {
-                    Some(r) => r,
-                    None => st.positions.entry(s.id.clone()).or_insert_with(|| Record {
-                        root: root.clone(), part: s.part.clone(), goal: None, force: [0.; 3],
-                    }),
-                };
-                if record.root != *root {
-                    record.root = root.clone();
-                }
-                if record.part != s.part {
-                    record.part = s.part.clone();
-                    record.goal = None;
-                }
-                record.force = s.force.get();
-                if record.goal != Some(s.goal) {
-                    record.goal = None;
-                    if s.arrived.get() {
-                        record.goal = Some(s.goal);
-                        events.push(&s.id);
-                    }
+        for (_, s) in servos(bodies, passive) {
+            if !w.nodes.is_live(&s.id) {
+                continue;
+            }
+            let record = match st.positions.get_mut(&s.id) {
+                Some(r) => r,
+                None => st.positions.entry(s.id.clone()).or_insert_with(|| Record {
+                    root: root.clone(),
+                    part: s.part.clone(),
+                    goal: None,
+                    force: [0.; 3],
+                }),
+            };
+            if record.root != *root {
+                record.root = root.clone();
+            }
+            if record.part != s.part {
+                record.part = s.part.clone();
+                record.goal = None;
+            }
+            record.force = s.force.get();
+            if record.goal != Some(s.goal) {
+                record.goal = None;
+                if s.arrived.get() {
+                    record.goal = Some(s.goal);
+                    events.push(&s.id);
                 }
             }
         }
@@ -150,7 +183,8 @@ pub(super) fn install(ctx: &world::WorldRef) {
                 .get(id)
                 .filter(|r| {
                     let w = ctx.borrow();
-                    st.world_uid == w.uid && w.nodes.live_parent_str(id).as_deref() == Some(r.part.as_ref())
+                    st.world_uid == w.uid
+                        && w.nodes.live_parent_str(id).as_deref() == Some(r.part.as_ref())
                         && in_world_root(&w, id, &r.root)
                 })
                 .map_or([0.; 3], |r| r.force);
