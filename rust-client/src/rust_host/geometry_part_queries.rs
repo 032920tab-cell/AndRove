@@ -101,7 +101,8 @@ impl Bounds {
     // A zero-distance simplex has no reliable normal. An interval boundary
     // can still certify a supporting plane. Ignore that pair only when the
     // motion bound rules out approach for the entire remaining sweep.
-    fn stays_separated(self, other: Self, travel: Option<&dyn Fn(f64,V3)->f64>) -> bool {
+    fn stays_separated(self, other: Self, travel: Option<&dyn Fn(f64,V3)->f64>,
+        moving: Piece<'_>, fixed: Piece<'_>, rotation: [f64;9]) -> bool {
         let Some(budget) = travel else { return false };
         for i in 0..3 {
             let mut axis = [0.;3];
@@ -113,6 +114,24 @@ impl Bounds {
                 continue;
             };
             if budget(0.,axis) == f64::INFINITY { return true; }
+        }
+        // On ramps the world intervals overlap. Try the posed body's
+        // axes (also available for faceless hulls) and triangle/shape
+        // normals, verifying each against the actual pair of supports.
+        let (a,na) = piece_normals(moving);
+        let (b,nb) = piece_normals(fixed);
+        let pose_axes = (0..3).filter(|_| matches!(moving, Piece::Hull(_)))
+            .map(|i| [rotation[i],rotation[i+3],rotation[i+6]]);
+        for n in a[..na].iter().chain(&b[..nb]).copied().chain(pose_axes) {
+            for axis in [n,scale3(n,-1.)] {
+                if budget(0.,axis) != f64::INFINITY { continue; }
+                let delta = sub3(moving.support(scale3(axis,-1.)),fixed.support(axis));
+                if dot3(axis,delta) < -1e-12 { continue; }
+                // Coplanar sheets support either sign. Without a distinct
+                // side, leave the incoming normal to the reverse probe.
+                let opposite = sub3(moving.support(axis),fixed.support(scale3(axis,-1.)));
+                if dot3(axis,opposite) > 1e-12 { return true; }
+            }
         }
         false
     }
@@ -2084,7 +2103,7 @@ impl FixedGeometry {
     }
 
     pub(in crate::rust_host) fn mesh_gap(
-        &self, other: &Self, reach: f64, work: &mut usize,
+        &self, other: &Self, rotation: [f64;9], reach: f64, work: &mut usize,
         travel: Option<&dyn Fn(f64,V3)->f64>,
     ) -> mlua::Result<Option<(f64, f64, V3, V3)>> {
         let mut best = None;
@@ -2104,7 +2123,7 @@ impl FixedGeometry {
                     CastVertex { delta: sub3(moving.support(axis), target), target }
                 };
                 let closest = cast_distance(support, work)?;
-                if closest.distance <= 1e-7 && bounds.stays_separated(fixed, travel) { continue; }
+                if closest.distance <= 1e-7 && bounds.stays_separated(fixed, travel, moving, piece, rotation) { continue; }
                 if closest.distance <= CONTACT_EPS {
                     return Ok(Some((0., closest.distance, closest.target, [0.; 3])));
                 }
@@ -2667,7 +2686,7 @@ impl FixedGeometry {
                 CastVertex { delta: sub3(moving.support(axis), target), target }
             };
             let closest = cast_distance(support, work)?;
-            if closest.distance <= 1e-7 && body.bounds.stays_separated(fixed, travel) { continue; }
+            if closest.distance <= 1e-7 && body.bounds.stays_separated(fixed, travel, moving, piece, part.rotation) { continue; }
             if closest.distance <= CONTACT_EPS {
                 return Ok(Some((0., closest.distance, closest.target, [0.; 3])));
             }

@@ -2102,6 +2102,17 @@ fn moving_mesh_glancing_contacts_choose_the_first_closing_piece() {
     let platform = flight([0.;3],[20.,1.,8.],[-500.,2.,0.],[0.;3]);
     let body = geometry::FixedGeometry::from_hulls(vec![block([0.;3],[1.;3])]);
     let wide = geometry::FixedGeometry::from_hulls(vec![block([0.;3],[100.,1.,8.])]);
+    // Two coincident sheets have no unique outward side. The incoming
+    // direction must still be recovered by the reverse probe.
+    let sheet = geometry::FixedGeometry::test_triangles(
+        vec![[-1.,0.,-1.],[1.,0.,-1.],[0.,0.,1.]],vec![[0,1,2]]);
+    for vy in [-10.,10.] {
+        let falling = flight([0.;3],[2.,0.01,2.],[0.,vy,0.],[0.;3]);
+        let (time,face) = cast_mesh(falling,&sheet,h,None,Some(&sheet))
+            .unwrap().expect("incoming sheet");
+        assert_eq!(time,0.);
+        assert!(face.normal[1]*vy < -9.99);
+    }
     // A rapid turn around the floor normal leaves the vertical extent
     // unchanged, even when the initial gap is very small.
     for vy in [0.,-0.4] {
@@ -2140,6 +2151,23 @@ fn moving_mesh_glancing_contacts_choose_the_first_closing_piece() {
         for source in [None,Some(&body)] {
             let slider = flight([-2.,1.,0.],[1.;3],[1200.,0.,0.],[0.;3]);
             let hit = cast_mesh(slider,&mesh,h,None,source).expect("tangent floor");
+            let tilt = axis_angle_matrix([0.,0.,1.],0.47);
+            let mut ramp = platform.part;
+            ramp.rotation = tilt;
+            let uphill = Flight {
+                part: Solid {rotation:tilt,position:mul_mat_vec(&tilt,slider.part.position),..slider.part},
+                center:mul_mat_vec(&tilt,slider.center),
+                linear:mul_mat_vec(&tilt,slider.linear),..slider
+            };
+            let inclined = cast_mesh(uphill,&mesh.at_pose(&ramp),h,None,source)
+                .unwrap_or_else(|_| panic!("unresolved ramp mesh={}",source.is_some()));
+            if side {
+                let (t,face) = inclined.expect("wall on ramp");
+                assert!((t-expected).abs()<1e-7);
+                assert!(dot3(face.normal,mul_mat_vec(&tilt,[-1.,0.,0.]))>0.999);
+            } else {
+                assert!(inclined.is_none());
+            }
             let moving = Flight {linear:add3(slider.linear,platform.linear),..slider};
             let relative = cast_mesh(platform,&mesh,h,Some(moving),source).expect("moving tangent floor");
             if side {
@@ -2259,14 +2287,14 @@ fn cast_mesh(
         };
         let travel = |gap:f64, normal:[f64;3]| {
             let closing = closing_speed(normal);
-            if closing <= 0. { return f64::INFINITY; }
+            if closing <= 0. || (gap == 0. && closing <= 1e-9) { return f64::INFINITY; }
             if gap <= 1e-7 || closing >= bound*0.5 { return gap; }
             // Stop just shy of contact to preserve the incoming normal.
             ((gap-5e-8)*bound/closing).max(gap)
         };
         let budget = Some(&travel as &dyn Fn(f64,[f64;3])->f64);
         let query = match source {
-            Some(m) => mesh.mesh_gap(&m.at_pose(&part), reach, &mut work, budget),
+            Some(m) => mesh.mesh_gap(&m.at_pose(&part), part.rotation, reach, &mut work, budget),
             None => mesh.motion_gap(&part, reach, &mut work, spin, budget),
         };
         let Some((gap, distance, point, normal)) = query.map_err(|_| ())? else {
@@ -2305,10 +2333,10 @@ fn cast_mesh(
                 // Recover the nearest incoming face in distance units. A
                 // tangent support must not hide it during the reverse probe.
                 let incoming = |gap:f64, normal:[f64;3]| {
-                    if closing_speed(normal) <= 0. { f64::INFINITY } else { gap }
+                    if closing_speed(normal) <= 1e-9 { f64::INFINITY } else { gap }
                 };
                 let query = match source {
-                    Some(m) => mesh.mesh_gap(&m.at_pose(&before), 2. * bound * probe, &mut work, Some(&incoming)),
+                    Some(m) => mesh.mesh_gap(&m.at_pose(&before), before.rotation, 2. * bound * probe, &mut work, Some(&incoming)),
                     None => mesh.motion_gap(&before, 2. * bound * probe, &mut work, None, Some(&incoming)),
                 };
                 if let Some((_, _, point, normal)) = query.map_err(|_| ())? {
