@@ -640,8 +640,8 @@ impl Walk {
         self.base = [0.; 3];
     }
 
-    /// Re-aim at a moving part using its most recent solved pose. The
-    /// command is limited by this substep, not the whole outer frame.
+    /// Re-aim using the most recent solved pose. The command is
+    /// limited by this substep, not the whole outer frame.
     pub(super) fn steer(&mut self, mut delta: [f64; 3], dt: f64) -> [f64; 3] {
         let swimming = self.input.forced == Some(motion::SWIMMING);
         if !swimming {
@@ -728,7 +728,18 @@ impl Nearby<'_> {
             root_half: asm.collision_half(),
             leg: asm.foot_clearance,
         };
-        let walk = asm.walk.as_ref().unwrap();
+        // A short horizontal approach can precede a long fall or ascent.
+        // Spreading it across the whole frame delays takeoff and reduces
+        // the forward input that controls climbing speed. Re-aim before
+        // computing swept bounds so they cover the faster approach.
+        let walk = asm.walk.as_mut().unwrap();
+        if let Some(target) = walk.destination.filter(|_| !walk.goal_swimming) {
+            let delta = sub3(target, asm.pos);
+            if walk.climbing_goal || walk_goal_pending(delta[1], walk.goal_feet, false, asm.grounded) {
+                walk.steer(delta, h);
+                walk.redirected = true;
+            }
+        }
         let speed = walk.params.walk_speed;
         let r = dims.root_half[0].max(dims.root_half[2]).max(0.25) + 1.0;
         // A diagonal wall can be crossed even when neither coordinate
@@ -900,6 +911,7 @@ impl Nearby<'_> {
             }
             let m = &mut walk.motion;
             let previous = m.state;
+            let was_grounded = m.grounded;
             let [px, py, pz] = m.position;
             let mut rotating = None;
             let landing = m.step_with_contacts(
@@ -964,8 +976,18 @@ impl Nearby<'_> {
             }
             if let Some(target) = walk.destination {
                 walk.climbing_goal |= m.state == motion::CLIMBING;
-                let end = m.position;
-                walk.check_goal(sub3(target, [px, py, pz]), sub3(target, end));
+                let remaining = sub3(target, m.position);
+                // A fall can finish with no horizontal crossing at all.
+                // Latch arrival before the next substep transports the
+                // rider off the destination on a moving floor.
+                if !was_grounded && m.grounded && m.state != motion::SWIMMING
+                    && remaining[0].hypot(remaining[2]) <= MOVE_TO_ARRIVAL_RADIUS
+                    && !walk_goal_pending(remaining[1], walk.goal_feet, walk.climbing_goal, true)
+                {
+                    walk.finish_goal(true);
+                } else {
+                    walk.check_goal(sub3(target, [px, py, pz]), remaining);
+                }
             }
         }
         let m = &walk.motion;

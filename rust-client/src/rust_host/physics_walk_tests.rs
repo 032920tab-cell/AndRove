@@ -1062,6 +1062,53 @@ fn collision_filters_still_exclude_solids_and_sensors() {
 }
 
 #[test]
+fn coarse_move_to_finishes_on_landing_before_belt_carries_rider_away() {
+    run_after(r#"
+        workspace.Gravity=120
+        workspace.Baseplate.AssemblyLinearVelocity=v(24,0,0)
+        block(-8,19,0,16,2,12)
+        root.CFrame=CFrame.new(-2,23,0)
+        results={}
+        h.MoveToFinished:Connect(function(ok) table.insert(results,ok) end)
+        h:MoveTo(v(4,0,0))
+        workspace:StepPhysics(1)
+        assert(root.Position.X>7,tostring(root.Position))
+        assert(h.MoveDirection==Vector3.zero,tostring(h.MoveDirection))
+    "#, "assert(#results==1 and results[1]==true,tostring(results[1]))");
+}
+
+#[test]
+fn coarse_move_to_keeps_full_speed_during_drops_and_climbs() {
+    for coarse in [true,false] {
+        let step = if coarse { "workspace:StepPhysics(1)" } else { "steps(60)" };
+        run_after(&format!(r#"
+            workspace.Gravity=80
+            block(-8,19,0,16,2,12)
+            root.CFrame=CFrame.new(-2,23,0)
+            results={{}}
+            h.MoveToFinished:Connect(function(ok) table.insert(results,ok) end)
+            h:MoveTo(v(4,0,0))
+            {step}
+            assert(math.abs(root.Position.Y-3)<.02,tostring(root.Position))
+            assert(math.abs(root.Position.X-4)<1.5,tostring(root.Position))
+        "#), "assert(#results==1 and results[1]==true,tostring(results[1]))");
+        run_after(&format!(r#"
+            block(3,4,0,2,8,2,"TrussPart")
+            block(3,12,0,2,8,2,"TrussPart")
+            block(12,8,0,16,16,16)
+            results={{}}
+            h.MoveToFinished:Connect(function(ok) table.insert(results,ok) end)
+            h:MoveTo(v(2,16,0))
+            {step}
+            assert(root.Position.Y>12,tostring(root.Position))
+            {step}
+            assert(math.abs(root.Position.Y-19)<.02,tostring(root.Position))
+            assert(math.abs(root.Position.X-2)<1.5,tostring(root.Position))
+        "#), "assert(#results==1 and results[1]==true,tostring(results[1]))");
+    }
+}
+
+#[test]
 fn move_to_drop_waits_for_lower_floor_and_times_out_over_a_void() {
     for (gravity, reached) in [(50, true), (0, false)] {
         let (lua, ctx, sched) = tests::hero_world();
