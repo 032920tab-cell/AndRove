@@ -3057,6 +3057,35 @@ fn apply_mesh_transfers_geometry_and_mass_without_changing_target_pose() -> mlua
 }
 
 #[test]
+fn long_split_mesh_seam_keeps_solid_containment() -> mlua::Result<()> {
+    // One tetrahedron face has a long row of subdivisions opposite
+    // a single shared edge. Vertex order is irrelevant to ray parity.
+    let mut vertices = vec![[0.,0.,0.], [2.,0.,0.], [0.,2.,0.], [0.,0.,2.]];
+    let mut faces = vec![[0,1,3],[0,2,3],[1,2,3]];
+    let mut prev = 0;
+    for i in 1..=2048 {
+        let next = if i == 2048 { 1 } else {
+            vertices.push([i as f64 / 1024., 0., 0.]);
+            vertices.len()-1
+        };
+        faces.push([prev,next,2]);
+        prev = next;
+    }
+    let triangles: Vec<_> = faces.iter().map(|f| f.map(|i| vertices[i])).collect();
+    assert!(super::mesh_is_closed(&triangles));
+    let (lua, _) = spatial_test_world(vec![mesh_part("tetra", "Tetra", &vertices, &faces)]);
+    lua.load(r#"
+        local p=Instance.new("Part",workspace)
+        p.Anchored=true
+        p.Size=Vector3.one*.1
+        p.Position=Vector3.one*.25
+        assert(table.find(workspace:GetPartsInPart(p),workspace.Tetra),"lost interior")
+        p:Destroy()
+        assert(workspace:Raycast(Vector3.one*.25,Vector3.new(0,-2,0))==nil,"exit face")
+    "#).exec()
+}
+
+#[test]
 fn split_edge_mesh_closure_does_not_fill_cracks_or_missing_faces() {
     let a = [0.,0.,0.];
     let b = [2.,0.,0.];
