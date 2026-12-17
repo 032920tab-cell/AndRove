@@ -2506,6 +2506,43 @@ mod scene_cache_tests {
     }
 
     #[test]
+    fn stacked_line_forces_deliver_full_impulse_with_fixed_and_moving_supports() {
+        let parents = HashMap::from([("Part".into(),"BasePart".into()),
+            ("LineForce".into(),"Constraint".into())]);
+        for fixed in [false,true] {
+            let mut nodes = json!([
+                {"id":"ws","class_name":"Workspace","properties":{"Gravity":0.}},
+                {"id":"1:1","class_name":"Part","parent":"ws","received_creation_complete":true,
+                    "properties":{"Mass":2.,"Size":{"$vector3":[2,2,2]},"NetworkOwnerV3":9,"CanCollide":false}},
+                {"id":"1:2","class_name":"Part","parent":"ws","received_creation_complete":true,
+                    "properties":{"Mass":4.,"Size":{"$vector3":[2,2,2]},"NetworkOwnerV3":9,"CanCollide":false,
+                        "Anchored":fixed,"CFrame":{"position":[10,0,0],"rotation_id":2}}},
+                {"id":"a","class_name":"Attachment","parent":"1:1","received_creation_complete":true,"properties":{}},
+                {"id":"b","class_name":"Attachment","parent":"1:2","received_creation_complete":true,"properties":{}}
+            ]);
+            for i in 0..32 {
+                nodes.as_array_mut().unwrap().push(json!({"id":format!("line{i}"),"class_name":"LineForce",
+                    "parent":"ws","received_creation_complete":true,"properties":{"Attachment0":{"$ref":"a"},
+                        "Attachment1":{"$ref":"b"},"ReactionForceEnabled":true,"Magnitude":15.}}));
+            }
+            let store = created(nodes);
+            let view = store.view();
+            let mut owner = OwnedPartPoses::default();
+            for (id,x) in [("1:1",0.),("1:2",10.)] {
+                if fixed && x>0. { continue; }
+                owner.observe(&[json!({"kind":"OwnedPartCFrame","instance_id":id,"received_sequence":37,
+                    "created_sequence":view.read_only_node(id).unwrap().created_sequence(),"received_owner":9,
+                    "cframe":{"$cframe":{"position":[x,0,0],"rotation":[1,0,0,0,1,0,0,0,1]}}})]);
+            }
+            owner.advance(&view,&parents,9,true,0.);
+            let step = owner.advance(&view,&parents,9,true,1./240.);
+            assert_eq!(step.parts.len(),if fixed {1} else {2},"{}",owner.report());
+            assert!((step.parts[0].linear[0]-1.).abs()<1e-9,"fixed={fixed}: {:?}",step.parts);
+            if !fixed { assert!((step.parts[1].linear[0]+0.5).abs()<1e-9); }
+        }
+    }
+
+    #[test]
     fn one_way_followers_sample_thrust_without_changing_reference_flight() {
         for class in ["LineForce","LinearVelocity","AngularVelocity"] {
             let parents = HashMap::from([("Part".into(),"BasePart".into()),
@@ -2535,17 +2572,22 @@ mod scene_cache_tests {
                         "cframe":{"$cframe":{"position":[x,0,0],"rotation":[1,0,0,0,1,0,0,0,1]}}})]);
                 }
                 owner.advance(&view,&parents,9,true,0.);
-                let step = owner.advance(&view,&parents,9,true,1./240.);
-                assert_eq!(step.parts.len(),2,"{:?}",owner.simulation.skipped);
-                step.parts
+                [1.,5.,17.].map(|tick| {
+                    let step = owner.advance(&view,&parents,9,true,tick/240.);
+                    assert_eq!(step.parts.len(),2,"{:?}",owner.simulation.skipped);
+                    step.parts
+                })
             };
             let free = run(false);
             let followed = run(true);
-            let (a,b) = (&followed[0],&followed[1]);
-            assert_eq!(b.position,free[1].position,"{class}");
-            assert_eq!(b.rotation,free[1].rotation,"{class}");
-            assert_eq!(b.linear,free[1].linear,"{class}");
-            assert_eq!(b.angular,free[1].angular,"{class}");
+            for (step,(baseline,pair)) in free.iter().zip(&followed).enumerate() {
+                let (b,expected) = (&pair[1],&baseline[1]);
+                for (x,y) in b.position.iter().chain(&b.rotation).chain(&b.linear).chain(&b.angular)
+                    .zip(expected.position.iter().chain(&expected.rotation).chain(&expected.linear).chain(&expected.angular)) {
+                    assert!((x-y).abs()<1e-9,"{class} step={step}: {b:?} vs {expected:?}");
+                }
+            }
+            let a = &followed[0][0];
             if class=="AngularVelocity" {
                 assert!((a.angular[2]+1.5).abs()<1e-8,"{a:?}");
             } else {
@@ -2574,7 +2616,7 @@ mod scene_cache_tests {
                 {"id":"c","class_name":"Attachment","parent":"base","received_creation_complete":true,"properties":{}},
                 {"id":"line","class_name":"LineForce","parent":"ws","received_creation_complete":true,
                     "properties":{"Attachment0":{"$ref":"a"},"Attachment1":{"$ref":"b"},"Enabled":coupled,
-                        "Magnitude":0.,"ReactionForceEnabled":true}},
+                        "Magnitude":240.,"ReactionForceEnabled":true}},
                 {"id":"pull","class_name":"AlignPosition","parent":"ws","received_creation_complete":true,
                     "properties":{"Attachment0":{"$ref":"a"},"Attachment1":{"$ref":"c"},"RigidityEnabled":true}},
                 {"id":"turn","class_name":"AlignOrientation","parent":"ws","received_creation_complete":true,
@@ -2591,6 +2633,9 @@ mod scene_cache_tests {
             let step = owner.advance(&view,&parents,9,true,1./60.);
             assert_eq!(step.parts.len(),2,"{}",owner.report());
             let p = &step.parts[0];
+            // A real reaction must reach the second body. A zero magnitude
+            // would silently exercise independent integration in both cases.
+            assert!((step.parts[1].linear[0] + if coupled {1.} else {0.}).abs()<1e-7);
             assert!((p.position[0]-0.2).abs()<1e-7,"coupled={coupled} {p:?}");
             assert!((p.rotation[3]-0.05_f64.sin()).abs()<1e-7,"coupled={coupled} {p:?}");
             assert!((p.linear[0]-12.).abs()<1e-7 && (p.angular[2]-3.).abs()<1e-7,"{p:?}");

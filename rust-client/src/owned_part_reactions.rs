@@ -634,8 +634,8 @@ fn solve(
 ) -> Result<(), &'static str> {
     let mut drives = Vec::new();
     let mut changes = vec![[[0.; 3]; 2]; members.len()];
-    // Linear drives, angular drives, and joint projections per member.
-    let mut degree = vec![[0usize; 3]; members.len()];
+    // Linear drives, angular drives, joint projections and prescribed loads.
+    let mut degree = vec![[0usize; 4]; members.len()];
     let mut pairs = Vec::new();
     for (row, &(i, j)) in rows.iter().zip(links) {
         if let Some(contact) = row.contact {
@@ -647,6 +647,11 @@ fn solve(
         let reacts = row.reacts;
         let row = row.drive.as_deref().expect("drive edge");
         drives.push((row,i,j,reacts));
+        if matches!(&row.alignment,Some(scene::Alignment::Position(d)) if d.prescribed_force()) {
+            degree[i][3] += 1;
+            degree[j][3] += usize::from(reacts);
+            continue;
+        }
         let axis = usize::from(
             row.angular.is_some()
                 || matches!(row.alignment, Some(scene::Alignment::Orientation(_))),
@@ -693,7 +698,7 @@ fn solve(
     // enforcing relative velocities. Remove them from per-body flights
     // so collision prediction and partial replays cannot spend them again.
     // Leave contact-only bodies on the continuous acceleration sweep.
-    let coupled = |index:usize| degree[index][0]!=0 || degree[index][1]!=0;
+    let coupled = |index:usize| degree[index][0]!=0 || degree[index][1]!=0 || degree[index][3]!=0;
     let mut scripted = Vec::new();
     let mut previews = Vec::new();
     for (index,m) in members.iter_mut().enumerate() {
@@ -705,10 +710,9 @@ fn solve(
             // reference still integrates its own forces continuously.
             if !scripted_load && loads.water.is_none() && loads.air.is_none() { continue; }
             if drives.iter().any(|&(row,_,j,reacts)| {
-                use crate::rust_host::frame_phases::local_physics::DistanceDrive;
                 // LineForce samples separation only, never relative velocity.
                 !reacts && j==index && !matches!(&row.alignment,Some(scene::Alignment::Position(d))
-                    if matches!(d.distance,Some(DistanceDrive::Line {..})))
+                    if d.prescribed_force())
             }) {
                 previews.push((index,[0.;3],[0.;3]));
             }
@@ -796,11 +800,13 @@ fn solve(
             apply_drive_load(frame,h,a,loads.local_linear,spin);
         }
         old.fill([0.; 3]);
-        for _ in 0..96 {
+        for pass in 0..96 {
             if drives.is_empty() { break; }
             let mut largest = 0_f64;
             changes.fill([[0.; 3]; 2]);
             for (&(row,i,j,reacts), previous) in drives.iter().zip(&mut old) {
+                if pass != 0 && matches!(&row.alignment,Some(scene::Alignment::Position(d))
+                    if d.prescribed_force()) { continue; }
                 *failed = i;
                 let (a, b) = (&members[i], &members[j]);
                 let (p, q) = (&a.solved.frame, &b.solved.frame);
@@ -815,14 +821,15 @@ fn solve(
                     row.angular.is_some()
                         || matches!(row.alignment, Some(scene::Alignment::Orientation(_))),
                 );
-                let relax = 1. / degree[i][axis].max(degree[j][axis]) as f64;
+                let shared = |k:usize| degree[i][k].max(if reacts { degree[j][k] } else { 0 }).max(1);
+                let relax = 1. / shared(axis) as f64;
                 let spin_a = (a.inverse,a.solved.loads.inverse_tensor());
                 let spin_b = (inv_b,if reacts {b.solved.loads.inverse_tensor()} else {None});
                 let (next, da, db) = if let Some(scene::Alignment::Position(d)) = &row.alignment {
                     let relax = if d.centered {
                         relax
                     } else {
-                        relax.min(1. / degree[i][1].max(degree[j][1]) as f64)
+                        relax.min(1. / shared(1) as f64)
                     };
                     let (next, wa, wb) = d.solve_point(
                         p,

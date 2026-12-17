@@ -644,6 +644,8 @@ pub(crate) fn step_interval(frame:&PartFrame, size:[f64;3], dt:f64, gravity:f64,
         let mut impulses = Vec::new();
         let mut corrections = Vec::new();
         let mut pushes = vec![[0.;3];loads.positions.len()];
+        let position_relax = 1. / loads.positions.iter()
+            .filter(|d| !d.prescribed_force()).count().max(1) as f64;
         let shared_stops = loads.positions.iter().filter(|d|d.chain_stop()).nth(1).is_some();
         let mut impulse_window = 0_f64;
         let mut steps = 0;
@@ -728,7 +730,6 @@ pub(crate) fn step_interval(frame:&PartFrame, size:[f64;3], dt:f64, gravity:f64,
                 let mut dv = [0.;3];
                 let mut dw = [0.;3];
                 let mut pose = result.clone();
-                let relax = 1./loads.positions.len() as f64;
                 for pass in 0..=96 {
                     let linear = std::array::from_fn(|i| result.linear[i]+dv[i]);
                     let a = acceleration(result.position,linear,loads,&result.rotation,
@@ -744,9 +745,10 @@ pub(crate) fn step_interval(frame:&PartFrame, size:[f64;3], dt:f64, gravity:f64,
                     if pass == 96 { break; }
                     let mut largest = 0_f64;
                     for (drive,old) in loads.positions.iter().zip(&mut pushes) {
+                        if pass != 0 && drive.prescribed_force() { continue; }
                         let (next,change,spin) = drive.project(&pose,loads.mass,
                             (loads.inverse_moments,loads.inverse_tensor()),loads.center_offset(),
-                            h,start_time+dt-remaining,*old,relax)?;
+                            h,start_time+dt-remaining,*old,position_relax)?;
                         *old = next;
                         largest = largest.max(dot(change,change)).max(dot(spin,spin));
                         for i in 0..3 { dv[i] += change[i]; dw[i] += spin[i]; }

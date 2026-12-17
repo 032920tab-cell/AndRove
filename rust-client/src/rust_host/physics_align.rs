@@ -53,6 +53,10 @@ impl JointInertia<'_> {
 }
 
 impl OwnedPosition {
+    pub(crate) fn prescribed_force(&self) -> bool {
+        matches!(self.distance,Some(DistanceDrive::Line {..}))
+    }
+
     pub(crate) fn torque_only(&self) -> bool {
         matches!(self.stops.as_deref(),Some(JointStops::Torsion {..}|JointStops::AnimationAngular {..}))
     }
@@ -360,11 +364,10 @@ impl OwnedPosition {
                 .map_err(|_|"animation_response_invalid")?;
             add3(old,scale3(sub3(cap(impulse,spring.limit*h),old),relax))
         } else if let Some(DistanceDrive::Line {magnitude,inverse_cap}) = self.distance {
-            // A prescribed force, not a positional correction. Accumulate
-            // only one substep's impulse across all solver iterations.
-            let impulse = physics_line::Line::impulse(sub3(goal,point),magnitude,inverse_cap,h)
-                .unwrap_or([0.;3]);
-            add3(old,scale3(sub3(impulse,old),relax))
+            // The impulse depends on geometry alone. Relaxing it like a
+            // velocity correction would weaken groups of parallel forces.
+            physics_line::Line::impulse(sub3(goal,point),magnitude,inverse_cap,h)
+                .unwrap_or([0.;3])
         } else if let Some(distance) = self.distance {
             let separation = sub3(goal,point);
             let length = len3(separation);
