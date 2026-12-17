@@ -210,14 +210,28 @@ fn register_graph(lua: &Lua, ctx: &WorldRef, id: &str, active: bool) -> mlua::Re
                 return Err(err("unsupported animation graph connection"));
             }
             let value = world::get_property(ctx, &input, "Value")?;
+            let wire_name = name(ctx, &input)?;
+            let mut attributes = ctx.borrow().nodes.get(&input).filter(|n| n.attributes_known)
+                .ok_or_else(|| err("animation link attributes are unavailable"))?.attributes.to_map();
             let source = if value.is_null() { None } else {
                 let key = value.as_str().or_else(|| value.get("$ref")?.as_str())
                     .ok_or_else(|| err("invalid pose connection"))?;
-                Some(*indices.get(key).ok_or_else(|| err("pose connection outside graph"))?)
+                if wire_name == "Mask" && world::is_a(ctx,&children[target],"AnimationNodeDefinition")
+                    && world::get_property(ctx,&children[target],"NodeType")?["$enum"]["value"].as_i64()
+                        .and_then(|v| crate::rust_host::enums::catalog_name("AnimationNodeType",v)) == Some("MaskNode") {
+                    // Shared masks are data, not graph edges. Capture numeric
+                    // weights only, within the normal serialized graph budget.
+                    attributes = ctx.borrow().nodes.get(key)
+                        .filter(|n| !n.destroyed && n.attributes_known)
+                        .ok_or_else(|| err("animation mask attributes unavailable"))?
+                        .attributes.to_map();
+                    attributes.retain(|_,v| v.is_number());
+                    None
+                } else {
+                    Some(*indices.get(key).ok_or_else(|| err("pose connection outside graph"))?)
+                }
             };
-            let attributes = ctx.borrow().nodes.get(&input).filter(|n| n.attributes_known)
-                .ok_or_else(|| err("animation link attributes are unavailable"))?.attributes.to_map();
-            let link = animation_parameters::PoseLink { target, source, name: name(ctx,&input)?, attributes };
+            let link = animation_parameters::PoseLink { target, source, name: wire_name, attributes };
             remaining = remaining.checked_sub(serde_json::to_vec(&link).map_err(mlua::Error::external)?.len())
                 .ok_or_else(|| err("animation graph exceeds local preview limits"))?;
             links.push(link);

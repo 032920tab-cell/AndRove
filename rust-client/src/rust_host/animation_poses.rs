@@ -677,6 +677,7 @@ fn plan(ctx: &WorldRef, store: &Store) -> mlua::Result<Plan> {
                         priority: i32, gain: f64, graph: Option<&animation_parameters::GraphSource>,
                         params: Option<&mlua::Table>, track: Option<&TrackState>| -> mlua::Result<()> {
         let blend = graph.and_then(|g| g.blend.as_ref());
+        if let Some(g) = graph { g.prepare_masks(params); }
         let samples = blend.map_or_else(|| [(timeline, 1., graph.map(|g| g.window).unwrap_or_default()),
             ("", 0., Default::default()), ("", 0., Default::default())], |b| b.samples(params));
         for (source, influence, window) in samples {
@@ -716,6 +717,8 @@ fn plan(ctx: &WorldRef, store: &Store) -> mlua::Result<Plan> {
                 if path.len() < 2 {
                     continue;
                 }
+                let mask = graph.map_or(1., |g| g.mask_weight(window, &path[path.len()-1]));
+                if mask == 0. { continue; }
                 let Some(targets) = targets::joints(ctx, rig, track, path) else {
                     continue;
                 };
@@ -747,7 +750,7 @@ fn plan(ctx: &WorldRef, store: &Store) -> mlua::Result<Plan> {
                         .push(Contribution {
                             priority: if priority == 1000 { -1 } else { priority },
                             frame: frame.clone(),
-                            weight: weight * gain * influence,
+                            weight: weight * gain * influence * mask,
                         });
                 }
             }
@@ -769,11 +772,13 @@ fn plan(ctx: &WorldRef, store: &Store) -> mlua::Result<Plan> {
                     continue;
                 }
                 let property = channel.path.last().unwrap();
+                let mask = graph.map_or(1., |g| g.mask_weight(window, &channel.path[channel.path.len()-3]));
+                if mask == 0. { continue; }
                 let (value, weight) = channel.sample(time)?;
                 let sample = NumberContribution {
                     priority: if priority == 1000 { -1 } else { priority },
                     value,
-                    weight: weight * gain * influence,
+                    weight: weight * gain * influence * mask,
                 };
                 let mut add = |group: &mut FaceGroup| -> mlua::Result<()> {
                     group.add(property, sample, &mut face_count)?;

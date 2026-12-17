@@ -186,6 +186,7 @@ fn sample(
             [start, stop]
         };
         let blend = t.graph_source.as_ref().and_then(|g| g.blend.as_ref());
+        if let Some(g) = &t.graph_source { g.prepare_masks(t.parameters.as_deref()); }
         let sources = blend.map_or_else(
             || [(t.timeline(), 1., t.graph_source.as_ref().map(|g| g.window).unwrap_or_default()),
                 ("", 0., Default::default()), ("", 0., Default::default())],
@@ -233,6 +234,8 @@ fn sample(
                 let [.., a, b] = channel.path.as_slice() else {
                     continue;
                 };
+                let mask = t.graph_source.as_ref().map_or(1., |g| g.mask_weight(window,b));
+                if mask == 0. { continue; }
                 let explicit = t.targets.as_ref().and_then(|m| m.get(b));
                 let targets = if let Some(id) = explicit {
                     by_id.get(id.as_ref())
@@ -270,7 +273,7 @@ fn sample(
                         let (pose, weight) = poses[k].as_ref().unwrap();
                         samples[index][k].push(Contribution {
                             priority: if t.priority == 1000 { -1 } else { t.priority },
-                            weight: weight * t.weight * influence,
+                            weight: weight * t.weight * influence * mask,
                             frame: pose.clone(),
                         });
                     }

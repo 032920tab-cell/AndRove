@@ -35,6 +35,8 @@ pub(super) struct ValueOutput {
 mod expression;
 
 pub(super) struct GraphSource {
+    masks: Vec<Mask>,
+    root_mask: Option<u16>,
     // Public clocks wrap, but one-shot inputs must see elapsed time.
     pub offset: std::cell::Cell<f64>,
     pub window: ClipWindow,
@@ -55,6 +57,7 @@ pub(super) struct ClipWindow {
     // Only child paths use this multiplier. Root speed is applied by rate().
     pub speed: f64,
     driver: Option<u16>,
+    mask: Option<u16>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -62,7 +65,7 @@ enum PlayMode { Loop, PingPong, Hold, Reset }
 
 impl Default for ClipWindow {
     fn default() -> Self {
-        Self { start: 0., end: f64::INFINITY, reverse: false, mode: PlayMode::Loop, speed: 1., driver: None }
+        Self { start: 0., end: f64::INFINITY, reverse: false, mode: PlayMode::Loop, speed: 1., driver: None, mask: None }
     }
 }
 
@@ -192,7 +195,39 @@ impl Blend {
     }
 }
 
+struct Mask {
+    parent: Option<u16>,
+    weights: HashMap<String,f64>,
+    invert: bool,
+    gain: f64,
+    invert_driver: Option<expression::Formula>,
+    gain_driver: Option<expression::Formula>,
+    current: std::cell::Cell<(bool,f64)>,
+}
+
 impl GraphSource {
+    pub fn prepare_masks(&self, params: Option<&mlua::Table>) {
+        for mask in &self.masks {
+            let invert = mask.invert_driver.as_ref().and_then(|f| f.boolean(params)).unwrap_or(mask.invert);
+            let gain = mask.gain_driver.as_ref().and_then(|f| f.evaluate(params)).unwrap_or(mask.gain);
+            mask.current.set((invert, gain.clamp(0.,1.)));
+        }
+    }
+
+    pub fn mask_weight(&self, window: ClipWindow, name: &str) -> f64 {
+        let mut result = 1.;
+        let mut next = window.mask.or(self.root_mask);
+        while let Some(i) = next {
+            let mask = &self.masks[i as usize];
+            let (invert,gain) = mask.current.get();
+            let value = mask.weights.get(name).copied().unwrap_or(0.);
+            result *= gain * if invert { 1.-value } else { value };
+            if result == 0. { break; }
+            next = mask.parent;
+        }
+        result
+    }
+
     pub fn reset_clock(&self) {
         self.offset.set(0.);
         if let Some(b) = &self.blend {
@@ -290,6 +325,33 @@ impl GraphSource {
 }
 
 impl LocalGraph {
+    fn add_mask(&self, index: usize, masks: &mut Vec<Mask>, parent: Option<u16>) -> Option<u16> {
+        if masks.len() >= 256 { return None; }
+        let node = &self.nodes[index];
+        let first = self.links.partition_point(|l| l.target < index);
+        let mut weights = None;
+        let mut invert_driver = None;
+        let mut gain_driver = None;
+        for link in self.links[first..].iter().take_while(|l| l.target == index) {
+            match link.name.as_str() {
+                "Pose" => (),
+                "Mask" if weights.is_none() => {
+                    weights = Some(link.attributes.iter().filter_map(|(name,v)|
+                        Some((name.clone(), v.as_f64()?.clamp(0.,1.)))).collect());
+                }
+                "Weight" if gain_driver.is_none() => gain_driver = Some(self.formula(link)?),
+                "Invert" if invert_driver.is_none() => invert_driver = Some(self.formula(link)?),
+                _ => return None,
+            }
+        }
+        let gain = node.attributes.get("Weight").map_or(Some(1.),Json::as_f64)?;
+        let invert = node.attributes.get("Invert").map_or(Some(false),Json::as_bool)?;
+        let id = masks.len() as u16;
+        masks.push(Mask { parent, weights: weights?, gain, invert, gain_driver, invert_driver,
+            current: std::cell::Cell::new((invert,gain.clamp(0.,1.))) });
+        Some(id)
+    }
+
     fn formula(&self, wire: &PoseLink) -> Option<expression::Formula> {
         let output = self.outputs.get(wire.source?.checked_sub(self.nodes.len())?)?;
         let producer = self.nodes.get(output.parent)?;
@@ -310,6 +372,8 @@ impl LocalGraph {
         // by node count so cycles cannot hang or recurse during loading.
         let mut rate = 1.;
         let mut factors = Vec::new();
+        let mut masks = Vec::new();
+        let mut root_mask = None;
         for _ in 0..self.nodes.len() {
             if !self.nodes[current].pins.as_ref()?.iter().any(|name| name == "Pose") {
                 return None;
@@ -331,10 +395,14 @@ impl LocalGraph {
                 if !rate.is_finite() { return None; }
             }
             match kind(node)? {
+                "MaskNode" => {
+                    root_mask = Some(self.add_mask(source,&mut masks,root_mask)?);
+                    current = source;
+                }
                 "SpeedNode" => current = source,
                 "ClipNode" => {
                     let id = node.attributes.get("AnimationId")?.as_str().filter(|s| !s.is_empty())?;
-                    return Some(GraphSource { id: id.to_owned(), rate, factors, blend: None, window: ClipWindow::parse(node)?, offset: Default::default() });
+                    return Some(GraphSource { id: id.to_owned(), rate, factors, masks, root_mask, blend: None, window: ClipWindow::parse(node)?, offset: Default::default() });
                 }
                 ty @ ("Blend1DNode" | "Blend2DNode") => {
                     let planar = ty == "Blend2DNode";
@@ -367,6 +435,7 @@ impl LocalGraph {
                         // Fold constant SpeedNode paths once at registration.
                         // Bound the walk even when a graph contains cycles.
                         let mut child = index;
+                        let mut mask = root_mask;
                         let mut drivers = Vec::new();
                         let mut speed = 1.;
                         let mut depth = 0;
@@ -375,7 +444,15 @@ impl LocalGraph {
                             if depth > self.nodes.len() { return None; }
                             let input = self.nodes.get(child)?;
                             let start = self.links.partition_point(|l| l.target < child);
-                            let links = self.links[start..].iter().take_while(|l| l.target == child);
+                            let links = self.links[start..].iter().take_while(move |l| l.target == child);
+                            if kind(input)? == "MaskNode" {
+                                if !input.pins.as_ref()?.iter().any(|p| p == "Pose") { return None; }
+                                mask = Some(self.add_mask(child,&mut masks,mask)?);
+                                let mut poses = links.filter(|l| l.name == "Pose");
+                                child = poses.next()?.source?;
+                                if poses.next().is_some() { return None; }
+                                continue;
+                            }
                             let mut values = links.clone().filter(|l| l.name == "Speed");
                             if let Some(wire) = values.next() {
                                 if values.next().is_some() || drivers.len() >= 32 { return None; }
@@ -398,6 +475,7 @@ impl LocalGraph {
                                 "ClipNode" if links.next().is_none() => {
                                     let id = input.attributes.get("AnimationId")?.as_str().filter(|s| !s.is_empty())?;
                                     let mut window = ClipWindow::parse(input)?;
+                                    window.mask = mask;
                                     if !drivers.is_empty() {
                                         window.driver = Some(speeds.len().try_into().ok()?);
                                         speeds.push(ChildSpeed { factors: drivers, clock: std::cell::Cell::new((1.,0.)) });
@@ -436,7 +514,7 @@ impl LocalGraph {
                             || v["$enum"]["value"].as_i64() == Some(1)
                     });
                     let blend = Some(Box::new(Blend { stops, position, driver, independent, speeds, second }));
-                    return Some(GraphSource { id, rate, factors, blend, window, offset: Default::default() });
+                    return Some(GraphSource { id, rate, factors, masks, root_mask, blend, window, offset: Default::default() });
                 }
                 _ => return None,
             }

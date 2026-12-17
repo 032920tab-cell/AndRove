@@ -350,6 +350,16 @@ fn start_blend_expression(lua: &Lua, player: bool, expression: &str) {
                 end
             end
             blend:AddInputPin(pair[1])
+            if maskRun and pair[1]=="Run" then
+                for _,amount in {.5,.25} do
+                    local m=node(types.MaskNode)
+                    wire(m,"Pose",n)
+                    local mask=wire(m,"Mask",nil)
+                    mask:SetAttribute("Arm",amount)
+                    mask:SetAttribute("Bone",1)
+                    n=m
+                end
+            end
             local pin=wire(blend,pair[1],n)
             if planar then
                 local xy=planar[pair[1]]
@@ -423,6 +433,96 @@ fn conditional_blend_tracks_live_parameters_and_resets() {
         lua.load("assert(joint.Transform.X==0); movement:SetParameter('Grounded',nil); movement:SetParameter('Mode',nil)").exec().unwrap();
         step(&lua,&ctx,0.);
         lua.load("assert(joint.Transform.X==1)").exec().unwrap();
+    }
+}
+
+#[test]
+fn nested_masks_affect_only_their_blend_input() {
+    let (lua,ctx)=setup();
+    lua.globals().set("maskRun",true).unwrap();
+    start_blend_for(&lua,true);
+    step(&lua,&ctx,0.);
+    for (name,x) in [("Idle",0.),("Walk",4.),("Run",12.)] {
+        complete(&lua,name,clip(x));
+    }
+    lua.load("movement:SetParameter('Travel',.75)").exec().unwrap();
+    step(&lua,&ctx,1.);
+    lua.load(r#"
+        assert(math.abs(joint.Transform.X-1.375)<.001,tostring(joint.Transform.X))
+        assert(math.abs(bone.Transform.X-2)<.001,tostring(bone.Transform.X))
+    "#).exec().unwrap();
+}
+
+#[test]
+fn mask_graph_filters_joints_not_markers_and_snapshots_shared_weights() {
+    for shared in [false,true] {
+        let (lua,ctx)=setup();
+        lua.globals().set("shared",shared).unwrap();
+        lua.load(r#"
+            local g=Instance.new("AnimationGraphDefinition")
+            g:SetAttribute("Strength",.5)
+            g:SetAttribute("Flipped",true)
+            local function node(kind)
+                local n=Instance.new("AnimationNodeDefinition",g)
+                n.NodeType=Enum.AnimationNodeType[kind]
+                return n
+            end
+            local function wire(n,key,v)
+                local link=Instance.new("ObjectValue",n)
+                link.Name,link.Value=key,v
+                return link
+            end
+            local n=node("ClipNode")
+            n:SetAttribute("AnimationId","Masked")
+            local m=node("MaskNode")
+            m:SetAttribute("Invert",true)
+            wire(m,"Pose",n)
+            local weights=if shared then Instance.new("Folder") else nil
+            local mask=wire(m,"Mask",weights)
+            weights=weights or mask
+            weights:SetAttribute("Arm",.25)
+            weights:SetAttribute("Bone",1)
+            local expr=Instance.new("AnimationValueNodeDefinition",g)
+            expr.NodeType=Enum.AnimationValueNodeType.Expression
+            expr:SetAttribute("Expression","Strength")
+            wire(m,"Weight",Instance.new("AnimationValueOutputDefinition",expr))
+            local invert=Instance.new("AnimationValueNodeDefinition",g)
+            invert.NodeType=Enum.AnimationValueNodeType.Expression
+            invert:SetAttribute("Expression","Flipped")
+            wire(m,"Invert",Instance.new("AnimationValueOutputDefinition",invert))
+            wire(node("GraphOutput"),"Pose",m)
+            local id=game:GetService("AnimationClipProvider"):RegisterAnimationClip(g)
+            weights:SetAttribute("Arm",1)
+            movement=load(id)
+            hits=0
+            movement:GetMarkerReachedSignal("Step"):Connect(function() hits+=1 end)
+            movement:Play(0)
+        "#).exec().unwrap();
+        let mut data=clip(8.);
+        data["keyframes"][0]["markers"]=json!([{"name":"Step","value":"event"}]);
+        complete(&lua,"Masked",data);
+        step(&lua,&ctx,1.);
+        let sched=lua.app_data_ref::<scheduler::SchedulerRef>().unwrap().clone();
+        scheduler::step(&lua,&sched,std::time::Instant::now(),std::time::Duration::from_secs(1));
+        lua.load(r#"
+            assert(hits==1 and bone.Transform==CFrame.identity)
+            assert(math.abs(joint.Transform.X-1.5)<.001,tostring(joint.Transform.X))
+            movement:SetParameter("Strength",2)
+        "#).exec().unwrap();
+        step(&lua,&ctx,0.);
+        lua.load(r#"
+            assert(math.abs(joint.Transform.X-3)<.001)
+            joint.Enabled=false
+            animator:ApplyJointVelocities({joint})
+            assert(math.abs(arm.AssemblyLinearVelocity.X-3)<.01)
+            joint.Enabled=true
+            movement:SetParameter("Flipped",false)
+        "#).exec().unwrap();
+        step(&lua,&ctx,0.);
+        lua.load(r#"
+            assert(math.abs(joint.Transform.X-1)<.001,tostring(joint.Transform.X))
+            assert(math.abs(bone.Transform.X-2)<.001,tostring(bone.Transform.X))
+        "#).exec().unwrap();
     }
 }
 

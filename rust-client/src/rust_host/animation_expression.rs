@@ -812,11 +812,15 @@ impl Formula {
                     },
                 }
             }
-            _ => self.run(params),
+            _ => self.run(params,false),
         }
     }
 
-    fn run(&self, params: Option<&mlua::Table>) -> Option<f64> {
+    pub(super) fn boolean(&self, params: Option<&mlua::Table>) -> Option<bool> {
+        self.run(params,true).map(|x| x != 0.)
+    }
+
+    fn run(&self, params: Option<&mlua::Table>, boolean: bool) -> Option<f64> {
         use Scalar::*;
         let mut stack = [const { Nil }; 64];
         let mut n: usize = 0;
@@ -1031,6 +1035,12 @@ impl Formula {
             }
             *stack.get_mut(n)? = value;
             n += 1;
+        }
+        if boolean {
+            return match &stack[n-1] {
+                Bool(v) => Some(if *v { 1. } else { 0. }),
+                _ => None,
+            };
         }
         stack[n - 1].number()
     }
