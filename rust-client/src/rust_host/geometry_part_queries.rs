@@ -1093,6 +1093,40 @@ fn geometry_overlap_checks_each_disconnected_surface_for_containment() {
 }
 
 #[test]
+fn remote_hulls_do_not_hide_a_crossed_edge_or_allow_a_blocked_exit() {
+    let bar = |i: usize| {
+        let (s,c) = (i as f64 * 0.07).sin_cos();
+        (0..8).map(|j| {
+            let x = if j & 1 == 0 { -4. } else { 4. };
+            let y = if j & 2 == 0 { -0.5 } else { 0.5 };
+            [x*c-y*s, x*s+y*c, 20.*i as f64 + if j & 4 == 0 { -0.5 } else { 0.5 }]
+        }).collect::<Vec<_>>()
+    };
+    let moving = FixedGeometry::from_hulls(vec![bar(0)]).at_pose(&PosedPrimitive {
+        position:[0.,-0.72,0.96], rotation:[0.,0.8,0.6,0.8,-0.36,0.48,0.6,0.48,-0.64],
+        shape:1, size:[8.,1.,1.],
+    });
+    let target = FixedGeometry::from_hulls((0..96).map(bar).rev().collect());
+    for (a,b,sign) in [(&moving,&target,1.),(&target,&moving,-1.)] {
+        let (_,n,depth) = a.hull_exit(b).expect("remote hulls exhausted the search");
+        assert!((depth-0.2).abs()<1e-6,"{depth}");
+        assert!(length3(sub3(n,scale3([0.,-0.6,0.8],sign))) < 1e-6);
+    }
+    // The second cube starts clear but blocks the shortest (+X) exit.
+    let cube = |x: f64, y: f64, r: f64| (0..8).map(|i| [
+        x + if i & 1 == 0 { -r } else { r },
+        y + if i & 2 == 0 { -r } else { r },
+        if i & 4 == 0 { -r } else { r },
+    ]).collect::<Vec<_>>();
+    let part = FixedGeometry::from_hulls(vec![cube(0.85,0.3,0.4)]);
+    let mut pieces: Vec<_> = (1..96).map(bar).collect();
+    pieces.extend([cube(0.,0.,1.),cube(2.5,0.,1.)]);
+    let blocked = FixedGeometry::from_hulls(pieces);
+    let (_,n,depth) = part.hull_exit(&blocked).unwrap();
+    assert!(length3(sub3(n,[0.,1.,0.]))<1e-6 && (depth-1.1).abs()<1e-6);
+}
+
+#[test]
 fn compound_edge_search_stops_at_shared_work_limit() {
     let bars = FixedGeometry::from_hulls((0..32).map(|i| {
         let (s,c) = (i as f64 * 0.07).sin_cos();
@@ -1516,17 +1550,50 @@ impl FixedGeometry {
             (Geometry::Hulls(_), Geometry::Hulls(_))) { return None; }
         let mut work = 0;
         if !overlap(&self.0,&target.0,0.,&mut work).ok()? { return None; }
-        let direct = self.exit_along_faces(target, f64::INFINITY, &mut work);
-        let limit = direct.map_or(f64::INFINITY, |(_,_,depth)| depth);
+        // A short translation cannot bring a distant piece into contact.
+        // Include the clearance probe as well as every possible blocker.
+        // If no short exit exists, retry the full geometry on the same budget.
+        const REACH: f64 = 2.;
+        let near = |body: &Self, other: &Self, work: &mut usize| {
+            let Geometry::Hulls(hulls) = &body.0.geometry else { return None };
+            if hulls.len() < 8 { return None; }
+            let mut kept = Vec::new();
+            for hull in hulls {
+                charge(work,hull.len()).ok()?;
+                if vertex_bounds(hull).overlaps(other.0.bounds,REACH + 2e-6) {
+                    kept.push(hull);
+                    if kept.len() > hulls.len()/2 { return None; }
+                }
+            }
+            if kept.is_empty() { return None; }
+            Some(Self::from_hulls(kept.into_iter().cloned().collect()))
+        };
+        let left = near(self,target,&mut work);
+        let right = near(target,self,&mut work);
+        if left.is_some() || right.is_some() {
+            let a = left.as_ref().unwrap_or(self);
+            let b = right.as_ref().unwrap_or(target);
+            if let Some(hit) = a.hull_exit_within(b, REACH, &mut work) {
+                return (hit.2 > 1e-7).then_some(hit);
+            }
+        }
+        self.hull_exit_within(target, f64::INFINITY, &mut work)
+            .filter(|(_,_,depth)| *depth > 1e-7)
+    }
+
+    fn hull_exit_within(&self, target: &Self, reach: f64, work: &mut usize)
+        -> Option<(V3,V3,f64)>
+    {
+        let direct = self.exit_along_faces(target, reach, work);
+        let limit = direct.map_or(reach, |(_,_,depth)| depth);
         // The moving hull may carry the shorter separating axis. Reversing
         // the translation also moves the witness back onto the fixed hull.
-        let reverse = target.exit_along_faces(self, limit, &mut work)
+        let reverse = target.exit_along_faces(self, limit, work)
             .map(|(point,n,depth)| (sub3(point,scale3(n,depth)), scale3(n,-1.), depth));
         let face = reverse.or(direct);
-        let limit = face.map_or(f64::INFINITY, |(_,_,depth)| depth);
-        if limit <= 1e-7 { return None; }
-        self.exit_along_edges(target, limit, &mut work)
-            .or(face).filter(|(_,_,depth)| *depth > 1e-7)
+        let limit = face.map_or(reach, |(_,_,depth)| depth);
+        if limit <= 1e-7 { return face; }
+        self.exit_along_edges(target, limit, work).or(face)
     }
 
     fn exit_along_edges(&self, target: &Self, limit: f64, work: &mut usize)
