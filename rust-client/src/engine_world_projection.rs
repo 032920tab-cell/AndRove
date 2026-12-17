@@ -320,7 +320,7 @@ impl ProjectedNode {
 
     #[inline]
     pub fn property_cframe(&self, key: &str) -> Option<([f64; 3], Option<[f64; 9]>)> {
-        self.node.property_cframe(key)
+        self.node.property_cframe_with_axes(key)
     }
 
     #[inline]
@@ -422,7 +422,7 @@ impl ProjectedNode {
     /// `CFrame` vs `ReplicationPV` revision precedence.
     #[inline]
     pub fn projected_cframe(&self) -> Option<([f64; 3], [f64; 9])> {
-        let cf = self.node.property_cframe("CFrame");
+        let cf = self.property_cframe("CFrame");
         if cf.is_none() && self.node.has_property("CFrame") {
             return None;
         }
@@ -689,6 +689,24 @@ mod tests {
             lr_types: vec![],
             parent_property_id: 3,
             decoded_bytes: 0,
+        }
+    }
+
+    #[test]
+    fn projected_compact_axes_match_received_rotation_decoder() {
+        let schema = schema();
+        let context = ProjectionContext::new(&schema, HashMap::new()).unwrap();
+        for id in 0..=37 {
+            let raw = json!({"version":1,"sequence":1,"nodes":[
+                {"id":"raw","class_name":"Part","properties":{"CFrame":{"position":[1,2,3],"rotation_id":id}}},
+                {"id":"wrapped","class_name":"Part","properties":{"CFrame":{"$cframe":{"position":[1,2,3],"rotation_id":id,"packed_rotation":null}}}}
+            ]});
+            let store = WorldStore::from_snapshot(&raw).unwrap();
+            let view = SharedWorldView::projected(store.view(), context.clone());
+            let expected = rove_client_core::physics::axis_aligned_rotation(id).map(|r| ([1.,2.,3.], r));
+            for key in ["raw", "wrapped"] {
+                assert_eq!(view.lookup_node(key).unwrap().projected_cframe(), expected, "{key} {id}");
+            }
         }
     }
 

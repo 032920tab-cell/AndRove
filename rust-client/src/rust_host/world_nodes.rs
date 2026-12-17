@@ -3651,14 +3651,13 @@ fn is_prunable_part(node: &super::Node) -> bool {
     if !node.attributes.is_empty() || !node.local_overrides.is_empty() {
         return false;
     }
-    let has = |key: &str| {
-        node.properties.contains_key(key)
-            || node
-                .projected
-                .as_ref()
-                .is_some_and(|p| p.property(key).ok().flatten().is_some())
-    };
-    has("Size") && has("CFrame")
+    let projected = node.projected.as_ref().unwrap();
+    // Presence checks must not rebuild every candidate's vectors and matrices.
+    // A PV-only record still needs normalization to establish a usable frame.
+    (node.properties.contains_key("Size") || projected.size_key().ok().flatten().is_some())
+        && (node.properties.contains_key("CFrame")
+            || projected.raw().has_property("CFrame")
+            || projected.property("CFrame").ok().flatten().is_some())
 }
 
 /// Pristine server-owned decorative/constraint leaf instances whose parent part
@@ -3711,7 +3710,7 @@ fn node_position(node: &super::Node) -> Option<[f64; 3]> {
         ]);
     }
     let projected = node.projected.as_ref()?;
-    if let Some((pos, _)) = projected.raw().property_cframe("CFrame") {
+    if let Some(pos) = projected.projected_position_vec3() {
         return Some(pos);
     }
     let cframe = projected.property("CFrame").ok().flatten()?;

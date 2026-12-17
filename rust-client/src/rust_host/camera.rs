@@ -1914,7 +1914,7 @@ fn read_projected_part_pose(
 
     let (pos, rot, is_identity) = if !raw.has_property("ReplicationPV") {
         if raw.has_property("CFrame") {
-            if let Some((pos, opt_rot)) = raw.property_cframe("CFrame") {
+            if let Some((pos, opt_rot)) = proj.property_cframe("CFrame") {
                 if !pos.iter().all(|x| x.is_finite()) {
                     return None;
                 }

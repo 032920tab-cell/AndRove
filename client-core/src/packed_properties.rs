@@ -4256,8 +4256,24 @@ impl PackedProperties {
     }
 
     pub fn get_cframe(&self, key: &str) -> Option<([f64; 3], Option<[f64; 9]>)> {
+        self.get_cframe_with_axes(key, |_| None)
+    }
+
+    pub(crate) fn get_cframe_with_axes(
+        &self, key: &str, resolve: impl FnOnce(u8) -> Option<[f64; 9]>,
+    ) -> Option<([f64; 3], Option<[f64; 9]>)> {
         if let Some(slice) = self.typed_slice(key) {
-            return decode_typed_cframe(slice);
+            let (position, rotation) = decode_typed_cframe(slice)?;
+            // Only rotation_id encodings use this selector space. Optional
+            // frames and ReplicationPV use a different representation.
+            let rotation = match slice[0] {
+                TAG_RAW_CF_IDENTITY_ZERO => resolve(2),
+                TAG_RAW_CF_AXIS | TAG_RAW_CF2_AXIS | TAG_CF_ROT_ID | TAG_CF_ROT_ID_NULL =>
+                    resolve(slice[14]),
+                TAG_CF_F64_ROT_ID | TAG_CF_F64_ROT_ID_NULL => resolve(slice[25]),
+                _ => rotation,
+            };
+            return Some((position, rotation));
         }
         self.overflow.as_ref()?;
         json_cframe(&self.get_overflow_path(key, &[])?)

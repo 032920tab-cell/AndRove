@@ -9,6 +9,29 @@ use std::fmt;
 
 pub type Vec3 = [f64; 3];
 
+/// The rotation Roblox's wire format names by a small id instead of nine numbers: one of
+/// the 24 axis-aligned rotations, `id = 6 * right + up + 1`, where `right` and `up` are the
+/// faces (Right, Top, Back, Left, Bottom, Front) its first two columns point at.
+pub fn axis_aligned_rotation(id: u64) -> Option<[f64; 9]> {
+    const FACES: [[f64; 3]; 6] = [
+        [1., 0., 0.],
+        [0., 1., 0.],
+        [0., 0., 1.],
+        [-1., 0., 0.],
+        [0., -1., 0.],
+        [0., 0., -1.],
+    ];
+    let index = id.checked_sub(1)?;
+    let (right, up) = ((index / 6) as usize, (index % 6) as usize);
+    if right >= 6 || right % 3 == up % 3 {
+        return None;
+    }
+    let (x, y) = (FACES[right], FACES[up]);
+    let z = [x[1] * y[2] - x[2] * y[1], x[2] * y[0] - x[0] * y[2], x[0] * y[1] - x[1] * y[0]];
+    // Row-major, with x, y and z as the columns.
+    Some([x[0], y[0], z[0], x[1], y[1], z[1], x[2], y[2], z[2]])
+}
+
 const MAX_STEP_SECONDS: f64 = 0.25;
 const MAX_FRAME_SECONDS: f64 = 5.0;
 const MAX_CATCH_UP_STEPS: usize = 256;

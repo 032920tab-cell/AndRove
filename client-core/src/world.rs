@@ -2832,6 +2832,13 @@ impl ReadOnlyNode {
         self.0.properties.get_cframe(key)
     }
 
+    /// Resolve compact axis IDs without expanding the received property map.
+    pub fn property_cframe_with_axes(&self, key: &str) -> Option<([f64; 3], Option<[f64; 9]>)> {
+        self.0.properties.get_cframe_with_axes(key, |id| {
+            crate::physics::axis_aligned_rotation(id.into())
+        })
+    }
+
     /// Read an unsigned 64-bit integer from an object-valued metadata section
     /// (such as `property_revisions`) without allocating `serde_json::Value`.
     pub fn metadata_u64(&self, section: &str, key: &str) -> Option<u64> {

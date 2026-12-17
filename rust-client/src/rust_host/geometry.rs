@@ -2341,7 +2341,7 @@ fn read_projected_size_and_frame(
 
     let (pos, rot, is_identity) = if !raw.has_property("ReplicationPV") {
         if raw.has_property("CFrame") {
-            if let Some((pos, opt_rot)) = raw.property_cframe("CFrame") {
+            if let Some((pos, opt_rot)) = proj.property_cframe("CFrame") {
                 if !pos.iter().all(|x| x.is_finite()) {
                     return None;
                 }
@@ -2372,6 +2372,8 @@ fn read_projected_size_and_frame(
                 return None;
             }
         }
+    } else if let Some((pos, rot)) = proj.projected_cframe() {
+        (pos, rot, validate_rotation(&rot).ok()?)
     } else if let Some(norm) = proj.property("CFrame").ok().flatten() {
         parse_frame_ref(&norm, false)?
     } else if class_name == "Terrain"
