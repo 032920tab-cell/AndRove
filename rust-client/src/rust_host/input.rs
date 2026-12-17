@@ -15,6 +15,8 @@ use super::{
 mod tests;
 #[path = "gamepads.rs"]
 mod gamepads;
+#[path = "input_pinch.rs"]
+mod pinch;
 #[path = "drag_detector.rs"]
 mod drag;
 #[cfg(test)]
@@ -69,6 +71,9 @@ struct InputState {
     preferred: String,
     mouse: [f32; 2],
     frame_delta: [f32; 2],
+    pointer_clock: Option<Instant>,
+    pointer_dt: Option<f64>,
+    pinch: pinch::Tracker,
     next_id: u64,
     next_press: u64,
     properties: BTreeMap<String, Json>,
@@ -975,7 +980,13 @@ fn action_with_origin(
         }
         if matches!(input_type.as_str(),"MouseMovement"|"MouseWheel"|"Touch") {
             let state=state(lua)?;
-            super::input_actions::pointer::dispatch(lua,ctx,&event,touch_slot,|key|
+            let dt=state.borrow().pointer_dt.unwrap_or(1./60.);
+            let gesture=touch_slot.and_then(|slot|
+                state.borrow_mut().pinch.update(slot,&event,dt));
+            if let Some(sample)=&gesture {
+                sample.emit(lua,ctx,&sid)?;
+            }
+            super::input_actions::pointer::dispatch(lua,ctx,&event,touch_slot,dt,gesture.map(|g|g.velocity),|key|
                 state.borrow().contacts.values().any(|c|c.action_key()==key))?;
         }
         dispatch_context_actions(
@@ -2226,6 +2237,14 @@ fn start_playback(lua: &Lua, ctx: &WorldRef, content: &str) -> mlua::Result<()> 
 /// due events are dispatched in one tick so a malformed/large recording cannot
 /// monopolize a frame.
 pub fn step(lua: &Lua, ctx: &WorldRef, now: Instant, _vm_started: Instant) -> mlua::Result<()> {
+    {
+        let state=state(lua)?;
+        let mut s=state.borrow_mut();
+        if let Some(previous)=s.pointer_clock.replace(now) {
+            let dt=now.saturating_duration_since(previous).as_secs_f64();
+            if dt>0. {s.pointer_dt=Some(dt);}
+        }
+    }
     super::input_actions::pointer::reset(lua,ctx)?;
     super::input_actions::motion::step(lua, ctx, |key| {
         state(lua).is_ok_and(|s| s.borrow().contacts.values().any(|c| c.action_key() == key))
@@ -4381,8 +4400,14 @@ pub fn update_capabilities(lua: &Lua, patch: &Json) -> mlua::Result<()> {
     }
     let disconnect = object.get("GamepadEnabled") == Some(&Json::Bool(false))
         && !current.gamepads.is_empty();
+    let mut cancelled=Vec::new();
+    if object.get("TouchEnabled")==Some(&Json::Bool(false)) {
+        for id in current.contacts.keys().filter_map(|s|s.strip_prefix("Touch:")) {
+            cancelled.push(json!({"input_type":"Touch","input_id":id,"phase":"cancel"}));
+        }
+    }
     drop(current);
-    if changed.is_empty() && !disconnect {
+    if changed.is_empty() && !disconnect && cancelled.is_empty() {
         return Ok(());
     }
     let Some(ctx) = lua.app_data_ref::<std::rc::Weak<RefCell<world::World>>>()
@@ -4394,6 +4419,9 @@ pub fn update_capabilities(lua: &Lua, patch: &Json) -> mlua::Result<()> {
     };
     if disconnect {
         gamepads::disconnect_all(lua, &ctx, &service)?;
+    }
+    if !cancelled.is_empty() {
+        action_with_origin(lua,&ctx,&Json::Array(cancelled),true)?;
     }
     for key in changed {
         world::emit_property_changed_direct(lua, &ctx, &service, key)?;

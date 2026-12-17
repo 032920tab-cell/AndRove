@@ -10,6 +10,11 @@ fn publish(
     impulse: bool,
 ) -> mlua::Result<()> {
     if read_state(ctx, id)? == next {
+        if impulse && next != empty_state(kind) {
+            ctx.borrow_mut()
+                .pointer_impulses
+                .insert(id.to_owned(), (kind, true));
+        }
         return Ok(());
     }
     let encoded = crate::rust_host::values::from_json(lua, &next)?;
@@ -17,7 +22,7 @@ fn publish(
     if impulse {
         ctx.borrow_mut()
             .pointer_impulses
-            .insert(id.to_owned(), kind);
+            .insert(id.to_owned(), (kind, true));
     }
     signals::fire(
         lua,
@@ -32,7 +37,19 @@ pub(crate) fn reset(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
     if ctx.borrow().pointer_impulses.is_empty() {
         return Ok(());
     }
-    let pending = std::mem::take(&mut ctx.borrow_mut().pointer_impulses);
+    // Input arrives before the frame pump. Keep fresh values visible to
+    // callbacks during that pump, but don't add them to the next sample.
+    let mut pending = Vec::new();
+    ctx.borrow_mut()
+        .pointer_impulses
+        .retain(|id, (kind, fresh)| {
+            if std::mem::take(fresh) {
+                true
+            } else {
+                pending.push((id.clone(), *kind));
+                false
+            }
+        });
     for (id, kind) in pending {
         if !ctx.borrow().nodes.is_live(&id) {
             continue;
@@ -51,6 +68,8 @@ pub(crate) fn dispatch(
     ctx: &WorldRef,
     event: &Json,
     slot: Option<usize>,
+    dt: f64,
+    pinch: Option<f64>,
     held: impl Fn(&str) -> bool,
 ) -> mlua::Result<()> {
     let touch = slot.is_some();
@@ -70,6 +89,7 @@ pub(crate) fn dispatch(
         let kind = action_type(ctx, &id)?;
         let code = match (kind, touch, wheel) {
             (1, false, true) => "MouseWheel",
+            (1, true, _) if pinch.is_some() => "TouchPinch",
             (2, true, _) => "TouchDelta",
             (2, false, false) => "MouseDelta",
             (4, true, _) => "TouchPosition",
@@ -83,7 +103,7 @@ pub(crate) fn dispatch(
             if action_type(ctx, &b)? != 0 || key(ctx, &b, "KeyCode") != Some(code) {
                 continue;
             }
-            if let Some(index) = slot {
+            if let Some(index) = slot.filter(|_| kind != 1) {
                 let expected = world::stored_property(ctx, &b, "PointerIndex")
                     .and_then(|n| n.as_f64())
                     .unwrap_or(0.);
@@ -102,7 +122,7 @@ pub(crate) fn dispatch(
             let scale = world::stored_property(ctx, &b, "Scale")
                 .and_then(|x| x.as_f64())
                 .unwrap_or(1.);
-            let pending = ctx.borrow().pointer_impulses.get(&id) == Some(&kind);
+            let pending = ctx.borrow().pointer_impulses.get(&id) == Some(&(kind, true));
             let previous = if pending {
                 read_state(ctx, &id)?
             } else {
@@ -110,6 +130,8 @@ pub(crate) fn dispatch(
             };
             let next = if ended {
                 empty_state(kind)
+            } else if code == "TouchPinch" {
+                json!(pinch.unwrap_or_default() * scale + previous.as_f64().unwrap_or(0.))
             } else if wheel {
                 let Some(z) = event["position"][2].as_f64() else {
                     continue;
@@ -134,7 +156,8 @@ pub(crate) fn dispatch(
                     let Some(delta) = scaled(ctx, &b, v, scale, false) else {
                         continue;
                     };
-                    v = [0, 1].map(|i| delta[i] + previous["$vector2"][i].as_f64().unwrap_or(0.));
+                    v = [0, 1]
+                        .map(|i| delta[i] / dt + previous["$vector2"][i].as_f64().unwrap_or(0.));
                 }
                 json!({"$vector2":v})
             };

@@ -37,6 +37,43 @@ fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<SchedulerRef> {
 }
 
 #[test]
+fn pinch_reports_distance_ratio_velocity_and_device_cancellation() -> mlua::Result<()> {
+    let lua=Lua::new();
+    let ctx=fixture();
+    let sched=Rc::new(RefCell::new(Scheduler::new()));
+    scheduler::install(&lua,&sched)?;
+    crate::rust_host::install_bindings(&lua,&ctx)?;
+    input::update_capabilities(&lua,&json!({"TouchEnabled":true}))?;
+    let now=Instant::now();
+    input::step(&lua,&ctx,now,now)?;
+    input::step(&lua,&ctx,now+Duration::from_millis(20),now)?;
+    lua.load(r#"
+        zoom=Instance.new("InputAction",game)
+        zoom.Type=Enum.InputActionType.Direction1D
+        Instance.new("InputBinding",zoom).KeyCode=Enum.KeyCode.TouchPinch
+        samples={}
+        game:GetService("UserInputService").TouchPinch:Connect(function(points,scale,speed,state,processed)
+            table.insert(samples,{points,scale,speed,state,processed})
+        end)
+    "#).exec()?;
+    input::action(&lua,&ctx,&json!([
+        {"phase":"begin","input_type":"Touch","input_id":"a","position":[0,0,0]},
+        {"phase":"begin","input_type":"Touch","input_id":"b","position":[10,0,0],"processed":true},
+        {"phase":"change","input_type":"Touch","input_id":"b","position":[15,0,0]}
+    ]))?;
+    lua.load("assert(zoom:GetState()==250)").exec()?;
+    input::update_capabilities(&lua,&json!({"TouchEnabled":false}))?;
+    scheduler::step(&lua,&sched,Instant::now(),Duration::from_millis(100));
+    lua.load(r#"
+        assert(zoom:GetState()==0)
+        assert(#samples==3 and samples[1][4]==Enum.UserInputState.Begin)
+        assert(samples[2][1][2]==Vector2.new(15,0) and samples[2][2]==1.5)
+        assert(samples[2][3]==250 and samples[2][5])
+        assert(samples[3][4]==Enum.UserInputState.Cancel)
+    "#).exec()
+}
+
+#[test]
 fn pointer_actions_keep_touch_slots_and_reset_only_frame_deltas() -> mlua::Result<()> {
     let lua=Lua::new();
     let ctx=fixture();
@@ -72,7 +109,7 @@ fn pointer_actions_keep_touch_slots_and_reset_only_frame_deltas() -> mlua::Resul
     ]))?;
     lua.load(r#"
         assert(click:GetState() and cursor:GetState()==Vector2.new(15,22))
-        assert(move:GetState()==Vector2.new(14,-5) and wheel:GetState()==-1)
+        assert(move:GetState()==Vector2.new(840,-300) and wheel:GetState()==-1)
         assert(first:GetState()==Vector2.new(10,30) and second:GetState()==Vector2.new(12,42))
     "#).exec()?;
     input::action(&lua,&ctx,&json!([
@@ -82,11 +119,13 @@ fn pointer_actions_keep_touch_slots_and_reset_only_frame_deltas() -> mlua::Resul
     ]))?;
     lua.load(r#"
         assert(not click:GetState() and first:GetState().Magnitude==0)
-        assert(drag:GetState()==Vector2.new(4,7))
+        assert(drag:GetState()==Vector2.new(240,420))
         wheel:Fire(5)
     "#).exec()?;
     let now=Instant::now();
     input::step(&lua,&ctx,now,now)?;
+    lua.load("assert(move:GetState()==Vector2.new(840,-300) and drag:GetState()==Vector2.new(240,420))").exec()?;
+    input::step(&lua,&ctx,now+Duration::from_millis(20),now)?;
     lua.load(r#"
         assert(move:GetState().Magnitude==0 and drag:GetState().Magnitude==0)
         assert(cursor:GetState()==Vector2.new(15,22) and wheel:GetState()==5)
