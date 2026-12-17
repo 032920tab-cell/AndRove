@@ -12,31 +12,42 @@ export function joinWatch<T>(
   let launches = 0;
   let reading = false;
   let launchUntil = 0;
-  const needed = () => visible() && (now() < launchUntil || waiting());
+  // Background tabs may not run a single timer before the deadline.
+  // Reserve a first visible read and one retry until an update arrives.
+  let recoveryReads = 0;
   return {
     launched() {
       // A batch is accepted before the worker appears. Allow a short
       // recovery window even when the first instance event is lost.
       launchUntil = now() + 30_000;
+      recoveryReads = 2;
       last = now();
       launches++;
     },
     pushed() {
+      recoveryReads = 0;
       last = now();
       revision++;
     },
     revision: () => revision,
     async check() {
-      if (reading || now() - last < 4000 || !needed()) return;
+      if (reading || now() - last < 4000 || !visible()) return;
+      const recovering = recoveryReads > 0 || now() < launchUntil;
+      if (!recovering && !waiting()) return;
       const before = revision;
       const launch = launches;
       reading = true;
       try {
         const rows = await read();
-        if (rows && revision === before && launch === launches && needed()) apply(rows);
+        if (revision !== before || launch !== launches || !visible()) return;
+        if (rows && (recovering || waiting())) {
+          recoveryReads = 0;
+          apply(rows);
+        }
       } catch {
         // A failed snapshot says nothing about the worker. Keep the last list.
       } finally {
+        if (launch === launches && visible() && recoveryReads > 0) recoveryReads--;
         last = now();
         reading = false;
       }

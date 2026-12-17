@@ -2,6 +2,55 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { joinWatch } from "../src/lib/joinWatch.ts";
 
+test("returning after a background launch recovers a missed first update", async () => {
+  let now = 0, visible = false, reads = 0;
+  const received: string[][] = [];
+  const watch = joinWatch(async () => {
+    if (++reads === 1) throw new Error("resuming network");
+    return ["ready"];
+  }, rows => received.push(rows), () => false, () => now, () => visible);
+  watch.launched();
+  now = 90000;
+  await watch.check();
+  assert.equal(reads, 0);
+  visible = true;
+  await watch.check();
+  now += 4000;
+  await watch.check();
+  assert.deepEqual(received, [["ready"]]);
+  now += 4000;
+  await watch.check();
+  assert.equal(reads, 2);
+});
+
+test("background recovery stops on a push or after two failed attempts", async () => {
+  for (const pushed of [false, true]) {
+    let now = 0, reads = 0;
+    const watch = joinWatch(async () => {
+      reads++;
+      return null;
+    }, () => assert.fail("unexpected snapshot"), () => false, () => now);
+    watch.launched();
+    if (pushed) watch.pushed();
+    for (now of [60000, 64000, 68000, 72000]) await watch.check();
+    assert.equal(reads, pushed ? 0 : 2);
+  }
+});
+
+test("a snapshot started before the launch deadline can finish after it", async () => {
+  let now = 0;
+  const pending = Promise.withResolvers<string[]>();
+  const received: string[][] = [];
+  const watch = joinWatch(() => pending.promise, rows => received.push(rows), () => false, () => now);
+  watch.launched();
+  now = 29000;
+  const result = watch.check();
+  now = 31000;
+  pending.resolve(["joined"]);
+  await result;
+  assert.deepEqual(received, [["joined"]]);
+});
+
 test("a launch with no initial event recovers, never polls hidden tabs and expires", async () => {
   let now = 0, visible = false;
   const received: string[][] = [];
