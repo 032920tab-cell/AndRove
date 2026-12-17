@@ -156,6 +156,7 @@ use physics_passive::{PassiveIndex, Passives};
 mod physics_pose;
 #[path = "physics_walk.rs"]
 mod physics_walk;
+pub(crate) use physics_walk::triangle as walk_triangle;
 #[path = "physics_velocity.rs"]
 mod velocity;
 pub(crate) use velocity::OwnedLinear;

@@ -936,6 +936,31 @@ pub(super) fn terrain_snapshot_colliders(
     terrain_grid_colliders(&data, limit, |min,max,mat| emit(min,max,mat,None))
 }
 
+// Prediction receives world vertices directly, or normalized vertices
+// with a part pose and scale. Leave rollback to the caller on bad faces.
+pub(crate) fn received_terrain_faces(
+    data: &Json, pose: Option<([f64;3],[f64;9],[f64;3])>,
+    mut emit: impl FnMut([[f64;3];3]) -> Option<()>,
+) -> Option<()> {
+    if skip_terrain_mesh(data,true) { return Some(()); }
+    let vertices = data["vertices"].as_array().filter(|v| v.len() <= 65_536)?;
+    let triangles = data["triangles"].as_array().filter(|v| v.len() <= 131_072)?;
+    let mut points = decode_mesh_points(vertices).ok()?;
+    if data["local_scaled"] == true {
+        let (origin,rotation,size) = pose?;
+        for point in &mut points {
+            let local = [0,1,2].map(|i| point[i]*size[i]);
+            *point = [0,1,2].map(|i| origin[i]+(0..3).map(|j| rotation[3*i+j]*local[j]).sum::<f64>());
+            if point.iter().any(|x| !x.is_finite() || x.abs()>f32::MAX as f64) { return None; }
+        }
+    }
+    for face in triangles {
+        let ids = part_queries::checked_triangle(&points,face,[1.;3]).ok()?;
+        emit(ids.map(|i| points[i]))?;
+    }
+    Some(())
+}
+
 pub(crate) fn terrain_grid_colliders(
     data: &Json, limit: usize, emit: impl FnMut([f64;3], [f64;3], i32),
 ) -> bool {

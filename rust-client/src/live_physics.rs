@@ -2617,9 +2617,23 @@ fn received_surfaces_memo(
             if node.property_bool("CanCollide") == Some(false) { return; }
             // A native grid supersedes the extent, even when entirely empty.
             // Never fill holes with an extent box if the grid exceeds budget.
-            if let Some(data) = node.property("CollisionGeometry").filter(|v| v["kind"] == "voxel_grid") {
+            let geometry = node.property("CollisionGeometry");
+            if let Some(data) = geometry.as_ref().filter(|v| v["kind"] == "triangle_mesh") {
                 let start = surfaces.len();
-                crate::rust_host::geometry::terrain_grid_colliders(&data, 65_536-start, |lo,hi,_| {
+                let pose = read_node_cframe(&node).and_then(|(origin,rotation)| {
+                    Some((origin,rotation?,read_node_vec3_with_default(view,&node,"Size")?))
+                });
+                let decoded = crate::rust_host::geometry::received_terrain_faces(data,pose,|face| {
+                    crate::rust_host::frame_phases::local_physics::walk_triangle(face,|c| surfaces.push(c));
+                    (surfaces.len() <= 65_536).then_some(())
+                });
+                if decoded.is_none() { surfaces.truncate(start); }
+                terrain_ranges.push((node.shared_id(),start..surfaces.len()));
+                return;
+            }
+            if let Some(data) = geometry.as_ref().filter(|v| v["kind"] == "voxel_grid") {
+                let start = surfaces.len();
+                crate::rust_host::geometry::terrain_grid_colliders(data, 65_536-start, |lo,hi,_| {
                     if let Some(bounds) = Aabb::new(lo,hi).ok().and_then(Collider::from_aabb) {
                         surfaces.push(bounds);
                     }
@@ -3369,7 +3383,7 @@ impl LocalPrediction {
                             let fields = &action["fields"];
                             if action["id"].as_str().is_some_and(|id| memo.pair_rules.contains(id)
                                 || (memo.terrain_ids.iter().any(|t| t.as_ref()==id)
-                                    && ["Parent","CanCollide","CollisionGeometry","Size","size","NetworkOwnerV3"]
+                                    && ["Parent","CanCollide","CollisionGeometry","Size","size","CFrame","NetworkOwnerV3"]
                                         .iter().any(|key| fields.get(*key).is_some()))
                                 || (fields.get("Parent").is_some() && memo.collider_parents.contains(id))) {
                                 self.cached_colliders = None;
@@ -7484,6 +7498,39 @@ mod tests {
                 {"kind":"set","sequence":12,"id":"1:302","fields":{"Enabled":false}}
             ]})).unwrap();
             check(&world, [30.,4.,0.], [2.,0.5,0.5]);
+        }
+    }
+
+    #[test]
+    fn predicted_terrain_mesh_preserves_slope_and_open_edges() {
+        use serde_json::json;
+        for scaled in [false,true] {
+            for material in [256,1792,2048] {
+                let mut source = received_world(7.).to_snapshot();
+                let nodes = source["nodes"].as_array_mut().unwrap();
+                nodes.retain(|n| n["id"]!="1:7");
+                let vertices = if scaled { json!([[0,0,0],[1,1,0],[0,0,1]]) }
+                    else { json!([[2,1,0],[6,3,0],[2,1,4]]) };
+                nodes.push(json!({"id":"1:99","class_name":"Terrain","parent":"1:4",
+                    "properties":{"Size":[4,2,4],"CFrame":{"position":[2,1,0],"rotation_id":2},
+                        "CollisionGeometry":{"kind":"triangle_mesh","local_scaled":scaled,
+                            "vertices":vertices,"material":material,
+                            "triangles":(if scaled {[[2,1,0]]} else {[[0,1,2]]})}}}));
+                let world = rove_client_core::world::WorldStore::from_snapshot(&source).unwrap();
+                let (surfaces,_) = received_surfaces_excluding_and_terrain(&world.view(),&test_parents(),None,None,Some(50.));
+                if material != 256 {
+                    assert!(surfaces.is_empty());
+                    continue;
+                }
+                let collision = CollisionWorld::new(surfaces);
+                let mut scratch = Vec::new();
+                for x in [2.5,3.,4.] {
+                    let hit = collision.raycast([x,6.,1.],[0.,-1.,0.],10.,&mut scratch).unwrap();
+                    assert!((hit.position[1]-x*0.5).abs()<1e-6);
+                    assert!(hit.normal[1] > 0.89 && hit.normal[0] < -0.44);
+                }
+                assert!(collision.raycast([5.,6.,3.],[0.,-1.,0.],10.,&mut scratch).is_none());
+            }
         }
     }
 

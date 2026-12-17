@@ -79,7 +79,7 @@ pub(super) fn ride(rider: &mut SimulatedAssembly, platform: &SimulatedAssembly, 
 // Split on the longest edge so the altitude lands inside the edge.
 // Each half is a wedge in local YZ, with its right angle at (-Y,+Z).
 // A tiny thickness keeps opposing clip planes stable at shared edges.
-fn triangle([mut a, mut b, mut c]: [[f64; 3]; 3], mut emit: impl FnMut(Collider)) {
+pub(crate) fn triangle([mut a, mut b, mut c]: [[f64; 3]; 3], mut emit: impl FnMut(Collider)) {
     let sq = |p, q| { let d = sub3(p, q); dot3(d, d) };
     if sq(a,c) > sq(a,b) { std::mem::swap(&mut b, &mut c); }
     if sq(b,c) > sq(a,b) { std::mem::swap(&mut a, &mut c); }
