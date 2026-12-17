@@ -1947,6 +1947,7 @@ impl World {
         let display = super::camera::display_update(root)?;
         // Stage changes until even the service references have been validated.
         let mut staged = HashMap::<&str, HashMap<&str, (u64, &Json)>>::new();
+        let mut rearm_rockets = Vec::new();
         // None cancels a prior queued tag list without declaring an empty known list.
         let mut staged_tags = HashMap::<&str, Option<(u64, &Json)>>::new();
         let mut staged_attrs = HashMap::<&str, HashMap<&str, (u64, &Json)>>::new();
@@ -2371,6 +2372,11 @@ impl World {
                         action_sequence,
                     )?;
                     super::movement::remember_received_motor(node, fields, action_sequence);
+                    if node.class_name == "RocketPropulsion" && self.rocket_arrivals.contains(&id)
+                        && fields.keys().any(|key| rocket_rearm_key(key))
+                    {
+                        rearm_rockets.push(a["id"].as_str().unwrap());
+                    }
                     if let Some(ref projected) = projected {
                         node.projected = Some(projected.clone());
                     }
@@ -2714,6 +2720,8 @@ impl World {
             queues.iter_mut().filter(|q| !q.order.is_empty())
                 .min_by_key(|q| q.order.first().unwrap().0).unwrap().evict_oldest();
         }
+        // A rejected batch must not rearm an already delivered arrival.
+        for id in rearm_rockets { self.rocket_arrivals.remove(id); }
         Ok(())
     }
 
@@ -6407,6 +6415,10 @@ fn cleanup_destroyed_bindings(lua: &Lua, ctx: &WorldRef, id: &str) {
     let _ = super::signals::cleanup_instance(lua, ctx, id);
 }
 
+fn rocket_rearm_key(key: &str) -> bool {
+    matches!(key, "Target" | "TargetOffset" | "Active")
+}
+
 pub fn set_property(
     lua: &Lua,
     ctx: &WorldRef,
@@ -6427,7 +6439,7 @@ pub fn set_property(
         _ => None,
     };
     set_property_value(lua, ctx, id, key, value)?;
-    if matches!(key,"Target"|"TargetOffset"|"Active") && ctx.borrow().nodes.class_name(id)==Some("RocketPropulsion") {
+    if rocket_rearm_key(key) && ctx.borrow().nodes.class_name(id)==Some("RocketPropulsion") {
         ctx.borrow_mut().rocket_arrivals.remove(id);
     }
     if key == "Enabled" && matches!(ctx.borrow().nodes.class_name(id), Some("InputAction" | "InputContext")) {

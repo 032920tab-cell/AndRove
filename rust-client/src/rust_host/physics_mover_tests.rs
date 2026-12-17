@@ -7373,6 +7373,54 @@ fn rocket_follows_a_moving_part_within_one_physics_step() {
 }
 
 #[test]
+fn replicated_rocket_retargets_rearm_arrival_once() {
+    let (lua,ctx,sched)=tests::setup_world(Vec::new());
+    let apply=|seq:u64,action:Json|world::apply_delta_with_lua(&lua,&ctx,&json!({
+        "version":1,"delta":true,"sequence":seq,"initial_replication_complete":true,
+        "actions":[action]}),None).unwrap();
+    apply(2,json!({"kind":"create","sequence":2,"node":{
+        "id":"launcher","class_name":"Part","name":"Launcher","parent":"ws",
+        "received_creation_complete":true,"properties":{"CanCollide":false}}}));
+    apply(3,json!({"kind":"create","sequence":3,"node":{
+        "id":"motor","class_name":"RocketPropulsion","name":"Motor","parent":"launcher",
+        "received_creation_complete":true,"properties":{"Active":true,"MaxThrust":0,
+        "CartoonFactor":0,"TargetRadius":0.1,"TargetOffset":{"$vector3":[0,50,0]}}}}));
+    lua.load(r#"
+        workspace.Gravity=0
+        launcher=workspace.Launcher
+        launcher.Position=Vector3.new(0,50,0)
+        hits=0
+        launcher.Motor.ReachedTarget:Connect(function() hits+=1 end)
+    "#).exec().unwrap();
+    let check=|count:i32| {
+        lua.load("workspace:StepPhysics(1/240); workspace:StepPhysics(1/240)").exec().unwrap();
+        crate::rust_host::scheduler::step(&lua,&sched,std::time::Instant::now(),std::time::Duration::from_millis(50));
+        assert_eq!(lua.globals().get::<i32>("hits").unwrap(),count);
+    };
+    check(1);
+    apply(4,json!({"kind":"set","sequence":4,"id":"motor","property":"MaxSpeed","value":10}));
+    check(1);
+    assert!(ctx.borrow_mut().apply_delta(&json!({
+        "version":1,"delta":true,"sequence":6,"actions":[
+            {"kind":"set","sequence":5,"id":"motor","fields":{"Active":false}},
+            {"kind":"set","sequence":6,"id":"motor","property":"Active"}
+        ]
+    }),None).is_err());
+    check(1);
+    apply(5,json!({"kind":"set","sequence":5,"id":"motor","property":"TargetOffset","value":{"$vector3":[10,50,0]}}));
+    check(1);
+    lua.load("launcher.Position=Vector3.new(10,50,0)").exec().unwrap();
+    check(2);
+    apply(6,json!({"kind":"set","sequence":6,"id":"motor","fields":{"TargetOffset":{"$vector3":[0,50,0]}}}));
+    lua.load("launcher.Position=Vector3.new(0,50,0)").exec().unwrap();
+    check(3);
+    apply(7,json!({"kind":"set","sequence":7,"id":"motor","fields":{"Active":false}}));
+    check(3);
+    apply(8,json!({"kind":"set_property","sequence":8,"id":"motor","key":"Active","value":true}));
+    check(4);
+}
+
+#[test]
 fn rocket_arrival_is_swept_and_rearmed_by_fire() {
     use crate::rust_host::scheduler;
     let (lua,_ctx,sched)=tests::setup_world(vec![]);
