@@ -109,6 +109,53 @@ fn remote_terrain_edits_do_not_queue_unaffected_routes() -> mlua::Result<()> {
 }
 
 #[test]
+fn path_monitor_ignores_rig_motion_but_tracks_links_and_reparenting() -> mlua::Result<()> {
+    let (lua, ctx, _) = crate::rust_host::pathfinding_tests::setup();
+    lua.load(r#"
+        rig=Instance.new("Model",workspace)
+        humanoid=Instance.new("Humanoid",rig)
+        limb=Instance.new("Part",Instance.new("Folder",rig))
+        socket=Instance.new("Attachment",limb)
+        stop=Instance.new("Part",workspace)
+        other=Instance.new("Attachment",stop)
+    "#).exec()?;
+    let mut monitor = Monitor::default();
+    monitor.sample(&ctx.borrow());
+    let initial = monitor.revision;
+    lua.load("limb.Position=Vector3.xAxis*20; socket.Position=Vector3.yAxis").exec()?;
+    monitor.sample(&ctx.borrow());
+    assert_eq!(monitor.revision, initial);
+    lua.load(r#"
+        link=Instance.new("PathfindingLink",workspace)
+        link.Attachment0=socket
+        link.Attachment1=other
+    "#).exec()?;
+    monitor.sample(&ctx.borrow());
+    let linked = monitor.revision;
+    lua.load("limb.Position=Vector3.xAxis*30").exec()?;
+    monitor.sample(&ctx.borrow());
+    assert_eq!(monitor.revision, linked+1);
+    lua.load("socket.Position=Vector3.yAxis*2").exec()?;
+    monitor.sample(&ctx.borrow());
+    assert_eq!(monitor.revision, linked+2);
+    lua.load("link.Attachment0=other").exec()?;
+    monitor.sample(&ctx.borrow());
+    let detached = monitor.revision;
+    assert!(detached > linked+2);
+    lua.load("limb.Position=Vector3.xAxis*35").exec()?;
+    monitor.sample(&ctx.borrow());
+    assert_eq!(monitor.revision, detached);
+    lua.load("link:Destroy(); limb.Parent=workspace").exec()?;
+    monitor.sample(&ctx.borrow());
+    let moved = monitor.revision;
+    assert!(moved > detached);
+    lua.load("limb.Position=Vector3.xAxis*40").exec()?;
+    monitor.sample(&ctx.borrow());
+    assert_eq!(monitor.revision, moved+1);
+    Ok(())
+}
+
+#[test]
 fn path_monitor_skips_recoloring_but_not_motion_or_collision_changes() {
     let (lua, ctx, _sched) = crate::rust_host::pathfinding_tests::setup();
     lua.load("wall=Instance.new('Part',workspace); wall.Anchored=true").exec().unwrap();
@@ -165,6 +212,48 @@ pub(super) struct Monitor {
     pending: std::collections::VecDeque<PathKey>,
 }
 
+// Character geometry is absent from NavWorld, but a link may still
+// reference a socket on a limb. Track the whole endpoint ancestry so
+// movement of an intermediate attachment also invalidates the route.
+#[derive(Default)]
+struct RigFilter {
+    roots: HashSet<String>,
+    ancestry: HashMap<String,bool>,
+    endpoints: HashSet<String>,
+}
+
+impl RigFilter {
+    fn new(world: &World) -> Self {
+        if world.nodes.class_count(&["Humanoid"]) == 0 { return Self::default(); }
+        let Some(workspace) = world.services.get("Workspace")
+            .filter(|id| world.nodes.is_live(id)).cloned()
+            .or_else(|| world.nodes.first_live_id_of_class("Workspace"))
+        else { return Self::default() };
+        let mut filter = Self { roots: character_roots(world,&workspace), ..Self::default() };
+        if filter.roots.is_empty() { return filter; }
+        for link in world.nodes.class_ids_unordered(&["PathfindingLink"]) {
+            if !world.nodes.is_live(&link) { continue; }
+            for key in ["Attachment0","Attachment1"] {
+                let Some(mut id) = read_prop_non_materializing(world,&link,"PathfindingLink",key)
+                    .and_then(|v| world::ref_id(&v)) else { continue };
+                for _ in 0..4096 {
+                    if id == workspace || filter.endpoints.contains(&id) { break; }
+                    let parent = world.nodes.live_parent(&id);
+                    filter.endpoints.insert(id);
+                    let Some(next) = parent else { break };
+                    id = next;
+                }
+            }
+        }
+        filter
+    }
+
+    fn ignores(&mut self, world: &World, id: &str) -> bool {
+        !self.roots.is_empty() && !self.endpoints.contains(id)
+            && under_any(world,id,&self.roots,&mut self.ancestry)
+    }
+}
+
 impl Monitor {
     // Consult the shared, non-consuming world change log. A hierarchy edit
     // can move a whole model; a dropped history must also force a new scan.
@@ -172,6 +261,7 @@ impl Monitor {
         // A single conservative union keeps storage constant even for
         // thousands of brushes between samples. None means no spatial proof.
         let mut edits: Option<Bounds> = None;
+        let mut rigs = None;
         let nodes = &world.nodes;
         let header = nodes.header_epoch();
         let mut dirty = header != self.header;
@@ -200,8 +290,9 @@ impl Monitor {
                             true
                         }
                         Some(class) => {
-                            world::class_is_a_pub(class, "BasePart")
-                                || world::class_is_a_pub(class, "Attachment")
+                            (world::class_is_a_pub(class, "BasePart")
+                                || world::class_is_a_pub(class, "Attachment"))
+                                && !rigs.get_or_insert_with(|| RigFilter::new(world)).ignores(world,id)
                         }
                     };
                 })

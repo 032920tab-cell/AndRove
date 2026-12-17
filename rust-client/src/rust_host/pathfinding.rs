@@ -1230,6 +1230,13 @@ fn in_workspace_root(
     answer
 }
 
+fn character_roots(world: &World, workspace_id: &str) -> HashSet<String> {
+    world.nodes.class_ids_unordered(&["Humanoid"]).iter()
+        .filter_map(|id| world.nodes.live_parent(id))
+        .filter(|parent| parent != workspace_id)
+        .collect()
+}
+
 /// Whether `id` is a descendant of any of `roots` (memoized per ancestor).
 fn under_any(
     world: &World,
@@ -1386,14 +1393,7 @@ impl NavWorld {
         // server: a path starting at a rig's HumanoidRootPart starts on the
         // floor under it, and a wall inside a Humanoid model doesn't block).
         // So an agent's own character never blocks its path.
-        let character_roots: HashSet<String> = world
-            .nodes
-            .class_ids("Humanoid")
-            .iter()
-            .filter(|id| world.nodes.is_live(id))
-            .filter_map(|id| world.nodes.live_parent(id))
-            .filter(|parent| *parent != workspace_id)
-            .collect();
+        let character_roots = character_roots(&world, &workspace_id);
         let mut character_memo: HashMap<String, bool> = HashMap::new();
 
         let rows = super::geometry::RayCache::navigation_rows(&world);
