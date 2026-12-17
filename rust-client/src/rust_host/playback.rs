@@ -2383,8 +2383,18 @@ fn fire_animation_frames(
             // The layers have independent rates and loop points. Merge on
             // elapsed parent seconds, preserving base-first ties.
             let mut pending = Vec::new();
-            let layers = blend.layers.iter().flat_map(|layers| layers.iter().zip(&blend.stops)
-                .map(|(layer,(_,id,w))| (id.as_str(),if layer.pass_events {1.} else {layer.weight(t.parameters.as_deref())},*w)));
+            let mut silent_until = 0;
+            let layers = blend.layers.iter().flat_map(|layers| layers.iter().zip(&blend.stops))
+                .enumerate().filter_map(|(i,(layer,(_,id,w)))| {
+                    if i < silent_until { return None; }
+                    if let Some((size,op)) = layer.group.as_deref() {
+                        if !op.audible(t.parameters.as_deref()) {
+                            silent_until = i + size;
+                            return None;
+                        }
+                    }
+                    layer.audible(t.parameters.as_deref()).then_some((id.as_str(),1.,*w))
+                });
             for (index,(id, weight, window)) in [first, second].into_iter().chain(layers).enumerate() {
                 let audible = if window.shot {
                     blend.shot_events().0

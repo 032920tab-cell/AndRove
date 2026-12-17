@@ -8,6 +8,50 @@ pub(super) struct Fold {
 }
 
 impl Fold {
+    fn combine(
+        frame: &mut CFrameValue,
+        extra: &CFrameValue,
+        amount: f64,
+        sign: i8,
+    ) -> mlua::Result<()> {
+        if sign == 0 {
+            *frame = CFrameValue::new(
+                std::array::from_fn(|i| {
+                    frame.position[i] + amount * (extra.position[i] - frame.position[i])
+                }),
+                cframe::slerp(frame.rotation, extra.rotation, amount)?,
+            );
+        } else {
+            Overlay::delta(frame, extra, amount * f64::from(sign))?;
+        }
+        Ok(())
+    }
+
+    fn merge(&mut self, child: Self, gain: f64, sign: i8, work: &mut usize) -> mlua::Result<()> {
+        *work += child.joints.len() + child.numbers.len();
+        if *work > 65536 {
+            return Err(err("animation composite exceeds channel limit"));
+        }
+        for (key, extra) in child.joints {
+            Self::combine(
+                self.joints.entry(key).or_insert_with(identity),
+                &extra,
+                gain,
+                sign,
+            )?;
+        }
+        for (key, extra) in child.numbers {
+            let value = self.numbers.entry(key).or_default();
+            *value += gain
+                * if sign == 0 {
+                    extra - *value
+                } else {
+                    extra * f64::from(sign)
+                };
+        }
+        Ok(())
+    }
+
     pub fn sample(
         store: &Store,
         graph: &animation_parameters::GraphSource,
@@ -19,7 +63,29 @@ impl Fold {
     ) -> mlua::Result<Self> {
         let blend = graph.blend.as_ref().unwrap();
         let mut result = Self::default();
-        for (layer, (_, id, window)) in blend.layers.as_ref().unwrap().iter().zip(&blend.stops) {
+        let layers = blend.layers.as_ref().unwrap();
+        let mut stack: Vec<(usize, Self, f64, i8)> = Vec::new();
+        let mut i = 0;
+        loop {
+            while stack.last().is_some_and(|s| s.0 == i) {
+                let (_, mut parent, gain, sign) = stack.pop().unwrap();
+                parent.merge(result, gain, sign, work)?;
+                result = parent;
+            }
+            if i == layers.len() {
+                break;
+            }
+            let layer = &layers[i];
+            if let Some((size, op)) = layer.group.as_deref() {
+                let gain = op.weight(params);
+                if gain == 0. {
+                    i += size;
+                    continue;
+                }
+                stack.push((i + size, std::mem::take(&mut result), gain, op.sign));
+            }
+            let (_, id, window) = &blend.stops[i];
+            i += 1;
             let gain = layer.weight(params);
             if gain == 0. {
                 continue;
@@ -69,16 +135,7 @@ impl Fold {
                         .entry(channel.path.clone())
                         .or_insert_with(identity),
                 };
-                if layer.sign == 0 {
-                    *frame = CFrameValue::new(
-                        std::array::from_fn(|i| {
-                            frame.position[i] + amount * (extra.position[i] - frame.position[i])
-                        }),
-                        cframe::slerp(frame.rotation, extra.rotation, amount)?,
-                    );
-                } else {
-                    Overlay::delta(frame, &extra, amount * f64::from(layer.sign))?;
-                }
+                Self::combine(frame, &extra, amount, layer.sign)?;
             }
             if velocity.is_some() {
                 continue;

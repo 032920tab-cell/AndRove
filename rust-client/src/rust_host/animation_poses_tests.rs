@@ -1065,9 +1065,11 @@ fn arithmetic_layers_apply_signed_motion_and_keep_events_at_zero_gain() {
 
 #[test]
 fn nested_layer_bases_keep_order_weights_and_zero_gain_arithmetic_events() {
-    for player in [false,true] {
+    for (player,branch,muted) in [(false,false,false),(true,false,false),(false,true,false),(true,true,false),(false,true,true)] {
         let (lua,ctx)=setup();
         lua.globals().set("player",player).unwrap();
+        lua.globals().set("branch",branch).unwrap();
+        lua.globals().set("muted",muted).unwrap();
         lua.load(r#"
             local g=Instance.new("AnimationGraphDefinition")
             g:SetAttribute("Power",.5)
@@ -1087,12 +1089,24 @@ fn nested_layer_bases_keep_order_weights_and_zero_gain_arithmetic_events() {
                 w.Name,w.Value=key,v
                 return w
             end
-            local sub=node("SubtractNode")
+            local sub=node(if muted then "OverNode" else "SubtractNode")
             local over=node("OverNode")
             local add=node("AddNode")
             wire(node("GraphOutput"),"Pose",sub)
-            wire(sub,"B",clip("Lower"))
-            wire(sub,"A",over)
+            if branch then
+                local right=node("OverNode")
+                wire(right,"Base",clip("Lower"))
+                local inner=node("AddNode")
+                wire(inner,"Base",clip("Upper"))
+                wire(inner,"Additive",clip("Extra"))
+                wire(right,"Over",inner)
+                wire(sub,if muted then "Over" else "B",right)
+                sub:SetAttribute("Weight",if muted then 0 else .5)
+                right:SetAttribute("Weight",.5)
+            else
+                wire(sub,"B",clip("Lower"))
+            end
+            wire(sub,if muted then "Base" else "A",over)
             wire(over,"Over",clip("Cover"))
             wire(over,"Base",add)
             local opacity=Instance.new("AnimationValueNodeDefinition",g)
@@ -1118,7 +1132,8 @@ fn nested_layer_bases_keep_order_weights_and_zero_gain_arithmetic_events() {
             end
         "#).exec().unwrap();
         step(&lua,&ctx,0.);
-        for (name,x) in [("Walk",4.),("Raise",8.),("Cover",16.),("Lower",2.)] {
+        for (name,x) in [("Walk",4.),("Raise",8.),("Cover",16.),("Lower",2.),("Upper",6.),("Extra",4.)] {
+            if !branch && matches!(name,"Upper"|"Extra") { continue; }
             let mut data=clip(x);
             data["keyframes"].as_array_mut().unwrap().insert(1,json!({
                 "time":1.25,"name":name,"poses":[],"markers":[{"name":"Step","value":name}]
@@ -1126,17 +1141,19 @@ fn nested_layer_bases_keep_order_weights_and_zero_gain_arithmetic_events() {
             complete(&lua,name,data);
         }
         step(&lua,&ctx,1.);
-        lua.load("assert(math.abs(joint.Transform.X-4)<.001);m:SetParameter('Power',0);m:SetParameter('Opacity',0)").exec().unwrap();
+        lua.load("assert(math.abs(joint.Transform.X-(if muted then 5 elseif branch then 3.5 else 4))<.001);m:SetParameter('Power',0);m:SetParameter('Opacity',0)").exec().unwrap();
         step(&lua,&ctx,0.5);
         let sched=lua.app_data_ref::<scheduler::SchedulerRef>().unwrap().clone();
         scheduler::step(&lua,&sched,std::time::Instant::now(),std::time::Duration::from_secs(1));
         lua.load(r#"
-            assert(math.abs(joint.Transform.X-1.5)<.001,tostring(joint.Transform.X))
+            local speed=if muted then 2 elseif branch then .5 else 1
+            assert(math.abs(joint.Transform.X-1.5*speed)<.001,tostring(joint.Transform.X))
             if not player then
-                assert(table.concat(marks,",")=="Walk,Raise,Lower",table.concat(marks,","))
+                local expected=if muted then "Walk,Raise" elseif branch then "Walk,Raise,Lower,Upper,Extra" else "Walk,Raise,Lower"
+                assert(table.concat(marks,",")==expected,table.concat(marks,","))
                 joint.Enabled=false
                 animator:ApplyJointVelocities({joint})
-                assert(math.abs(arm.AssemblyLinearVelocity.X-1)<.01)
+                assert(math.abs(arm.AssemblyLinearVelocity.X-speed)<.01)
             end
         "#).exec().unwrap();
     }

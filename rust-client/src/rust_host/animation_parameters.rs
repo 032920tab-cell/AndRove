@@ -196,6 +196,7 @@ mod shot;
 mod select;
 
 pub(super) struct Layer {
+    pub group: Option<Box<(usize,Layer)>>,
     pub pass_events: bool,
     rank: usize,
     pub sign: i8,
@@ -206,6 +207,14 @@ pub(super) struct Layer {
 }
 
 impl Layer {
+    fn base() -> Self {
+        Self { group: None, rank: 0, pass_events: true, sign: 0, weight: 1.,
+            extend: true, driver: None, extrapolate: None }
+    }
+
+    pub fn audible(&self, params: Option<&mlua::Table>) -> bool {
+        self.pass_events || self.weight(params) != 0.
+    }
     pub fn weight(&self, params: Option<&mlua::Table>) -> f64 {
         let w = self.driver.as_ref().and_then(|f| f.evaluate(params))
             .filter(|v| v.is_finite()).unwrap_or(self.weight);
@@ -511,15 +520,26 @@ impl LocalGraph {
         expression::Formula::parse(producer.attributes.get("Expression")?.as_str()?, &self.defaults)
     }
 
-    // Flatten the left spine only: (A + B) over C is an ordered fold,
-    // while A + (B over C) would require a separate intermediate pose.
+    // Compile leaves in playback order. A nested upper input starts a
+    // separate group, applied to the parent only after its own fold.
     fn layer_chain(&self, root: usize) -> Option<Vec<(&PoseLink,Layer)>> {
-        let mut current = root;
-        let mut result = Vec::new();
-        let mut bottom = None;
-        let mut seen = std::collections::HashSet::new();
-        for _ in 0..self.nodes.len() {
-            if !seen.insert(current) { return None; }
+        enum Task<'a> {
+            Visit(usize,Option<&'a PoseLink>,Layer,usize),
+            Finish(usize,Layer),
+        }
+        let mut result: Vec<(&PoseLink,Layer)> = Vec::new();
+        let mut tasks = vec![Task::Visit(root,None,Layer::base(),0)];
+        while let Some(task) = tasks.pop() {
+            let (current,link,operation,depth) = match task {
+                Task::Finish(start,op) => {
+                    let size = result.len()-start;
+                    result[start].1.group = Some(Box::new((size,op)));
+                    continue;
+                }
+                Task::Visit(i,l,op,d) => (i,l,op,d),
+            };
+            // Bound both cycles and shared subgraphs with exponential expansion.
+            if depth > 64 || result.len() >= 256 { return None; }
             let node = self.nodes.get(current)?;
             let ty = enums::catalog_name("AnimationNodeType",node.properties.get("NodeType")?["$enum"]["value"].as_i64()?)?;
             let (base,top,sign) = match ty {
@@ -527,13 +547,8 @@ impl LocalGraph {
                 "OverNode" => ("Base","Over",0),
                 "SubtractNode" => ("A","B",-1),
                 _ => {
-                    if result.len() < 2 { return None; }
-                    result.push((bottom?,Layer {
-                        rank: 0, pass_events: true, sign: 0, weight: 1., extend: true,
-                        driver: None, extrapolate: None,
-                    }));
-                    result.reverse();
-                    return Some(result);
+                    result.push((link?,operation));
+                    continue;
                 }
             };
             let pins = node.pins.as_ref()?;
@@ -554,14 +569,16 @@ impl LocalGraph {
             if current != root && node.attributes.get("Speed").is_some_and(|v| v.as_f64()!=Some(1.)) {
                 return None;
             }
-            result.push((upper?,Layer {
-                rank: 0, pass_events: sign != 0, sign, driver, extend: true, extrapolate: None,
+            if operation.rank != 0 {
+                tasks.push(Task::Finish(result.len(),operation));
+            }
+            tasks.push(Task::Visit(upper?.source?,upper,Layer {
+                group: None, rank: 1, pass_events: sign != 0, sign, driver, extend: true, extrapolate: None,
                 weight: node.attributes.get("Weight").map_or(Some(1.),Json::as_f64)?,
-            }));
-            bottom = lower;
-            current = lower?.source?;
+            },depth+1));
+            tasks.push(Task::Visit(lower?.source?,lower,Layer::base(),depth+1));
         }
-        None
+        (result.len() > 2).then_some(result)
     }
 
     pub fn source(&self) -> Option<GraphSource> {
@@ -737,7 +754,7 @@ impl LocalGraph {
                                 }
                             };
                             let mut layer = Layer {
-                                rank, sign, pass_events: false, driver: None, extrapolate: None,
+                                group: None, rank, sign, pass_events: false, driver: None, extrapolate: None,
                                 weight: if base { 1. } else { link.attributes.get("Weight").map_or(Some(1.),Json::as_f64)? },
                                 extend: link.attributes.get("Extrapolate").and_then(Json::as_bool).unwrap_or(false),
                             };
