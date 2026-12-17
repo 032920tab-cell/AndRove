@@ -1820,6 +1820,8 @@ pub(crate) struct ColliderMemo {
     // receipt IDs against the committed view only if a rider needs a mount.
     pending_links: Vec<String>,
     pair_rules: std::collections::HashSet<Arc<str>>,
+    // Moving a container can change collision space without a part delta.
+    collider_parents: std::collections::HashSet<Arc<str>, foldhash::fast::RandomState>,
     floor_motion: Arc<HashMap<u32, SurfaceMotion>>,
     // Only welded roots need a one-to-many lookup. Direct indices fit
     // alongside the build stamp in the existing part memo.
@@ -2703,6 +2705,14 @@ fn received_surfaces_memo(
         }
     });
     memo_welds.retain(|_, entry| entry.stamp == stamp);
+    // Reuse the ancestry walk, including excluded containers that could
+    // return to Workspace. Retain shared IDs only, not old node records.
+    memo.collider_parents.clear();
+    memo.collider_parents.extend(in_workspace_known.into_keys()
+        .filter_map(|id| view.read_only_node(id).map(|node| node.shared_id())));
+    if memo.collider_parents.capacity() > memo.collider_parents.len().saturating_mul(4).max(64) {
+        memo.collider_parents.shrink_to_fit();
+    }
     // Constraints may arrive after their endpoints. Compact anchored
     // surfaces before adding loose parts, preserving receipt order and
     // remapping both the velocity table and the cached floor indices.
@@ -3330,7 +3340,8 @@ impl LocalPrediction {
                         }
                         Some("remove") => {
                             if let Some(id) = action["id"].as_str() {
-                                if memo.pair_rules.contains(id) || support.is_some_and(|floor| memo.affects_support(id, floor)) {
+                                if memo.pair_rules.contains(id) || memo.collider_parents.contains(id)
+                                    || support.is_some_and(|floor| memo.affects_support(id, floor)) {
                                     self.cached_colliders = None;
                                 }
                                 memo.queue_floor(id);
@@ -3341,7 +3352,8 @@ impl LocalPrediction {
                         }
                         Some("set") => {
                             let fields = &action["fields"];
-                            if !memo.pair_rules.is_empty() && action["id"].as_str().is_some_and(|id| memo.pair_rules.contains(id)) {
+                            if action["id"].as_str().is_some_and(|id| memo.pair_rules.contains(id)
+                                || (fields.get("Parent").is_some() && memo.collider_parents.contains(id))) {
                                 self.cached_colliders = None;
                             }
                             // Membership edits can introduce a previously
@@ -5049,6 +5061,47 @@ mod tests {
                 });
                 p.advance(&world.view(), &parents, "1:2", 42, 7, true, &[], 1. + seq as f64 * 0.01).unwrap();
                 assert_eq!(p.report()["ground_collider_count"], expected, "{key} at {seq}");
+            }
+        }
+    }
+
+    #[test]
+    fn reparented_platform_model_loses_support_before_jump() {
+        use serde_json::json;
+        for target in ["storage","preview","1:3","unrelated"] {
+            let mut source = received_world(7.).to_snapshot();
+            let nodes = source["nodes"].as_array_mut().unwrap();
+            nodes.iter_mut().find(|n| n["id"]=="1:7").unwrap()["parent"] = json!("inner");
+            nodes.extend([
+                json!({"id":"inner","class_name":"Folder","parent":"platform","properties":{}}),
+                json!({"id":"platform","class_name":"Model","parent":"1:4","properties":{}}),
+                json!({"id":"storage","class_name":"ReplicatedStorage","properties":{}}),
+                json!({"id":"preview","class_name":"WorldModel","parent":"1:4","properties":{}}),
+                json!({"id":"other","class_name":"Folder","parent":"1:4","properties":{}}),
+            ]);
+            let mut world = rove_client_core::world::WorldStore::from_snapshot(&source).unwrap();
+            let mut p = LocalPrediction::default();
+            let parents = test_parents();
+            for time in [1.,1.02] {
+                assert!(p.advance(&world.view(),&parents,"1:2",42,7,true,&[],time).unwrap().unwrap().grounded);
+            }
+            let id = if target == "unrelated" { "other" } else { "platform" };
+            let target = if id == "other" { "storage" } else { target };
+            let delta = json!({"version":1,"delta":true,"sequence":11,"actions":[
+                {"kind":"set","sequence":11,"id":id,"fields":{"Parent":{"$ref":target}}}
+            ]});
+            world.apply_delta(&delta).unwrap();
+            p.observe_replication(&SessionRecord {
+                packet_kind:131,world_sequence:11,world_delta:delta.into(),
+                events:vec![],pings:vec![],tags:vec![],regions:vec![],metadata:vec![],property_changes:vec![],
+            });
+            let jump = json!({"sequence":1,"kind":"Jump","instance_id":"1:5","jump_settings":{"JumpPower":50}});
+            let frame = p.advance(&world.view(),&parents,"1:2",42,7,true,&[jump],1.04).unwrap().unwrap();
+            if id == "other" {
+                assert!(frame.velocity[1]>0.);
+                assert_eq!(p.collider_builds,1);
+            } else {
+                assert!(frame.velocity[1]<0., "{target}: {frame:?}");
             }
         }
     }
