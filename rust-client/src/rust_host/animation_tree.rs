@@ -71,10 +71,14 @@ impl Builder {
         finite(&clip["authored_hip_height"], 1.35)?;
         // Validate auxiliary data before creating anything. Body poses were
         // validated while compiling the shared clip for playback.
+        let mut count = 0;
         for rig in clip.rig_data()? {
             rig_properties(rig)?;
+            if let Some(rows) = rig.get("authored_joints") {
+                count += crate::rust_host::engine_methods::validate_rig(rows)?;
+                if count > 65_536 { return Err(err("animation rig joint limit exceeded")); }
+            }
         }
-        let mut count = 0;
         for frame in (0..clip.keyframes().len()).filter_map(|index| clip.keyframe_json(index)) {
             let frame = &frame;
             let mut seen = HashSet::new();
@@ -166,7 +170,7 @@ impl Builder {
         }
         let rigs = clip.rig_data()?;
         if let Some(rig) = rigs.get(self.rig) {
-            self.create(
+            let id = self.create(
                 lua,
                 ctx,
                 "AnimationRigData",
@@ -174,6 +178,9 @@ impl Builder {
                 Some(&root),
                 Json::Object(rig_properties(rig)?),
             )?;
+            if let Some(rows) = rig.get("authored_joints") {
+                crate::rust_host::engine_methods::restore_rig(lua, &id, rows)?;
+            }
             self.rig += 1;
             return Ok(false);
         }

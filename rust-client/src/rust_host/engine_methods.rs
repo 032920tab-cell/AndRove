@@ -803,6 +803,86 @@ fn local_methods(ctx: &WorldRef, slot: &'static str, source: &'static str, group
 
 const STATE: &str = "Rove.Engine.InstanceState";
 
+// Local previews keep authored joints separate from opaque asset bytes.
+type RigJoint = (String, u16, i32, [[f64; 12]; 3]);
+const TRANSFORMS: [&str; 3] = ["GetPreTransforms", "GetPostTransforms", "GetTransforms"];
+
+pub(super) fn snapshot_rig(lua: &Lua, id: &str) -> Result<Option<serde_json::Value>> {
+    let Some(objects) = lua.named_registry_value::<Option<Table>>(STATE)? else { return Ok(None) };
+    let Some(state) = objects.raw_get::<Option<Table>>(id)? else { return Ok(None) };
+    let Some(rig) = state.raw_get::<Option<Table>>("rig")? else { return Ok(None) };
+    let names = rig.raw_get::<Table>("GetNames")?;
+    let parents = rig.raw_get::<Table>("GetParents")?;
+    let labels = rig.raw_get::<Table>("GetLabels")?;
+    let mut rows = Vec::<RigJoint>::with_capacity(names.raw_len());
+    for index in 1..=names.raw_len() {
+        let mut frames = [[0.; 12]; 3];
+        for (key, data) in TRANSFORMS.into_iter().zip(&mut frames) {
+            let ud = rig.raw_get::<Table>(key)?.raw_get::<mlua::AnyUserData>(index)?;
+            let cf = super::cframe::userdata_value(&ud)?;
+            if !cf.rotation_known || !cf.position.iter().chain(&cf.rotation).all(|v| v.is_finite()) {
+                return Err(mlua::Error::runtime("Invalid animation rig transform"));
+            }
+            data[..3].copy_from_slice(&cf.position);
+            data[3..].copy_from_slice(&cf.rotation);
+        }
+        let label = super::enums::enum_item_value(&labels.raw_get(index)?)?;
+        rows.push((names.raw_get(index)?, parents.raw_get(index)?, label, frames));
+    }
+    serde_json::to_value(rows).map(Some).map_err(mlua::Error::external)
+}
+
+pub(super) fn validate_rig(rows: &serde_json::Value) -> Result<usize> {
+    use serde::Deserialize;
+    let rows = rows.as_array().filter(|a| (1..=1024).contains(&a.len()))
+        .ok_or_else(|| mlua::Error::runtime("Invalid animation rig size"))?;
+    for (i, row) in rows.iter().enumerate() {
+        let (_, parent, label, frames) = RigJoint::deserialize(row).map_err(mlua::Error::external)?;
+        if usize::from(parent) > i || super::enums::catalog_name("RigLabel", label.into()).is_none()
+            || !frames.iter().flatten().all(|n| (*n as f32).is_finite()) {
+            return Err(mlua::Error::runtime("Invalid animation rig joint"));
+        }
+    }
+    Ok(rows.len())
+}
+
+pub(super) fn restore_rig(lua: &Lua, id: &str, rows: &serde_json::Value) -> Result<()> {
+    let rows = rows.as_array().ok_or_else(|| mlua::Error::runtime("Invalid animation rig"))?;
+    let rig = lua.create_table()?;
+    for key in ["GetNames","GetParents","GetLabels"].into_iter().chain(TRANSFORMS) {
+        rig.raw_set(key, lua.create_table_with_capacity(rows.len(), 0)?)?;
+    }
+    for (i, row) in rows.iter().enumerate() {
+        use serde::Deserialize;
+        let (name,parent,label,frames) = RigJoint::deserialize(row).map_err(mlua::Error::external)?;
+        let label = super::enums::enum_item_by_value(lua, "RigLabel", label)?
+            .ok_or_else(|| mlua::Error::runtime("Invalid animation rig label"))?;
+        rig.raw_get::<Table>("GetNames")?.raw_set(i+1, name)?;
+        rig.raw_get::<Table>("GetParents")?.raw_set(i+1, parent)?;
+        rig.raw_get::<Table>("GetLabels")?.raw_set(i+1, label)?;
+        for (key, data) in TRANSFORMS.into_iter().zip(frames) {
+            let cf = super::cframe::CFrameValue::new(data[..3].try_into().unwrap(), data[3..].try_into().unwrap());
+            rig.raw_get::<Table>(key)?.raw_set(i+1, super::cframe::new_userdata(lua, cf)?)?;
+        }
+    }
+    let objects = state_objects(lua)?;
+    let state = lua.create_table()?;
+    state.raw_set("rig", rig)?;
+    objects.raw_set(id, state)
+}
+
+fn state_objects(lua: &Lua) -> Result<Table> {
+    Ok(match lua.named_registry_value::<Option<Table>>(STATE)? {
+        Some(t) => t,
+        None => {
+            let t = lua.create_table()?;
+            lua.set_named_registry_value(STATE, &t)?;
+            lua.set_app_data(Stateful);
+            t
+        }
+    })
+}
+
 // Share immutable authored data, never active playback or session state.
 pub(super) fn clone_authored(lua: &Lua, source: &str, target: &str, key: &str) -> Result<()> {
     let Some(objects) = lua.named_registry_value::<Option<Table>>(STATE)? else {
@@ -906,15 +986,7 @@ fn library(lua: &Lua, ctx: &WorldRef, slot: &str, source: &str) -> Result<Table>
     let owner = current.clone();
     let state = lua.create_function(move |lua, obj: Value| {
         let (_, id) = owner(&obj)?;
-        let objects = match lua.named_registry_value::<Option<Table>>(STATE)? {
-            Some(t) => t,
-            None => {
-                let t = lua.create_table()?;
-                lua.set_named_registry_value(STATE, &t)?;
-                lua.set_app_data(Stateful);
-                t
-            }
-        };
+        let objects = state_objects(lua)?;
         if let Some(t) = objects.raw_get::<Option<Table>>(id.as_str())? {
             return Ok(t);
         }

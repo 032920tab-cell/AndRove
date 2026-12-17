@@ -26,7 +26,7 @@ fn enum_number(ctx: &WorldRef, id: &str, key: &str, default: i64) -> mlua::Resul
         }
     }
 }
-fn sequence(ctx: &WorldRef, id: &str) -> mlua::Result<Json> {
+fn sequence(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<Json> {
     // One ordered pass avoids rescanning the entire world for every pose.
     let mut children = HashMap::<String, Vec<String>>::new();
     {
@@ -67,7 +67,13 @@ fn sequence(ctx: &WorldRef, id: &str) -> mlua::Result<Json> {
                     fields.insert(field.into(), json!({"bytes_hex":hex}));
                 }
             }
-            rigs.push(json!({"name":name(ctx,key)?,"fields":fields,"interpreted":false}));
+            let mut rig = json!({"name":name(ctx,key)?,"fields":fields,"interpreted":false});
+            if let Some(rows) = crate::rust_host::engine_methods::snapshot_rig(lua, key)? {
+                count += rows.as_array().map_or(0, Vec::len);
+                if count > 65_536 { return Err(err("local animation preview size limit exceeded")); }
+                rig["authored_joints"] = rows;
+            }
+            rigs.push(rig);
             count += 1;
             continue;
         }
@@ -301,7 +307,7 @@ fn register(lua: &Lua, ctx: &WorldRef, provider: &str, args: MultiValue, active:
             world::instance_belongs_to(arg, ctx) && world::is_a(ctx, id, "KeyframeSequence")
         })
         .ok_or_else(|| err("animation registration expects a KeyframeSequence in this world"))?;
-    let clip = sequence(ctx, &id)?;
+    let clip = sequence(lua, ctx, &id)?;
     let bytes = serde_json::to_vec(&clip).map_err(mlua::Error::external)?;
     let reference = format!(
         "{}://rove-{:x}",

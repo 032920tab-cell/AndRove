@@ -422,6 +422,46 @@ fn sparse_facial_tracks_rebuild_shared_zero_weight_parents_per_frame() {
 }
 
 #[test]
+fn authored_rig_survives_local_preview_roundtrip() {
+    let (lua, ctx, scheduler) = setup();
+    start(&lua, &scheduler, r#"
+        local provider=game:GetService("AnimationClipProvider")
+        local seq=Instance.new("KeyframeSequence")
+        Instance.new("Keyframe",seq)
+        local rig=Instance.new("AnimationRigData",seq)
+        rig.Name="Skeleton"
+        local model=Instance.new("Model")
+        local a,b,c=Instance.new("Part",model),Instance.new("Part",model),Instance.new("Part",model)
+        b.Name,c.Name="Torso","Head"
+        local neck=Instance.new("Motor6D",model)
+        neck.Name,neck.Part0,neck.Part1="Neck",b,c
+        neck.C0=CFrame.new(0,1,2)*CFrame.Angles(0,.4,0)
+        neck.C1=CFrame.new(0,-1,0)
+        neck.Transform=CFrame.new(.5,0,0)
+        local root=Instance.new("Motor6D",model)
+        root.Part0,root.Part1=a,b
+        assert(rig:LoadFromModel(model))
+        local hash=provider:RegisterAnimationClip(seq)
+        c.Name="Changed"
+        assert(rig:LoadFromModel(model))
+        assert(provider:RegisterAnimationClip(seq)~=hash,"rig change ignored")
+        seq:Destroy()
+        local copy=provider:GetAnimationClipAsync(hash)
+        local data=copy.Skeleton
+        assert(table.concat(data:GetNames(),",")=="Torso,Head")
+        assert(table.concat(data:GetParents(),",")=="0,1")
+        assert(data:GetLabels()[2]==Enum.RigLabel.Neck)
+        assert(data:GetPreTransforms()[2]==neck.C0)
+        assert(data:GetPostTransforms()[2]==neck.C1:Inverse())
+        assert(data:GetTransforms()[2]==neck.Transform)
+        assert(provider:RegisterAnimationClip(copy)==hash)
+        completed=true
+    "#);
+    finish(&lua, &ctx, &scheduler);
+    assert!(lua.globals().get::<bool>("completed").unwrap());
+}
+
+#[test]
 fn auxiliary_facial_and_binary_rig_data_survive_retrieval_and_registration() {
     let (lua, ctx, scheduler) = setup();
     let mut clip = fixture();
@@ -648,6 +688,21 @@ fn timeout_is_not_starved_by_other_world_effects() {
     lua.load("assert(not ok and reason:find('timed out'))")
         .exec()
         .unwrap();
+}
+
+#[test]
+fn cyclic_preview_rig_rejected_before_creating_sequence() {
+    let (lua, ctx, scheduler) = setup();
+    let mut clip = fixture();
+    let frames = [[0.;12];3];
+    clip["rig_data"] = json!([{"fields":{},"authored_joints":[["Head",1,0,frames]]}]);
+    start(&lua, &scheduler, r#"
+        ok,reason=pcall(function() game:GetService("AnimationClipProvider"):GetAnimationClipAsync("asset") end)
+    "#);
+    complete(&lua, clip);
+    finish(&lua, &ctx, &scheduler);
+    lua.load("assert(not ok and reason:find('Invalid animation rig joint'))").exec().unwrap();
+    assert!(!ctx.borrow().nodes.values().any(|n| n.class_name=="KeyframeSequence"));
 }
 
 #[test]
