@@ -144,7 +144,7 @@ fn shape(ctx: &world::WorldRef, part: &StaticCollider) -> Option<Collider> {
             false,
         );
     }
-    let part_type = if class == "Part" {
+    let part_type = if ShapeKind::has_shape(class) {
         read_enum_val(ctx, id, "Shape")
     } else {
         None

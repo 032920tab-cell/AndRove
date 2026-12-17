@@ -280,7 +280,8 @@ fn block_marker(node:&ReadOnlyNode)->bool {
 
 fn primitive_node(view:&WorldView,node:&ReadOnlyNode) -> Option<i64> {
     match node.class_name() {
-        "Part" | "Seat" | "SpawnLocation" | "SkateboardPlatform" | "VehicleSeat" |
+        class if crate::collision_world::ShapeKind::has_shape(class) => touch_shape_node(view,node),
+        "VehicleSeat" |
         "TrussPart" | "WedgePart" | "CornerWedgePart" => touch_shape_node(view,node),
         class if mesh_class(class) && (explicit_box(node) || block_marker(node) ||
             (node.property_bool("Anchored")!=Some(true) && node.has_property("PhysicalConfigData"))) => Some(1),
@@ -322,9 +323,8 @@ fn touch_shape_node(view: &WorldView, node: &ReadOnlyNode) -> Option<i64> {
     match node.class_name() {
         "WedgePart" => Some(3),
         "CornerWedgePart" => Some(4),
-        "Part" | "Seat" | "SpawnLocation" | "SkateboardPlatform" => match node.property(received::latest_key(node,"Shape","shape")) {
-            Some(v) => v.as_i64().or_else(|| v["$enum"].as_i64())
-                .or_else(|| v["$enum"]["value"].as_i64()).filter(|v| (0..=4).contains(v)),
+        class if crate::collision_world::ShapeKind::has_shape(class) => match node.property(received::latest_key(node,"Shape","shape")) {
+            Some(v) => crate::collision_world::ShapeKind::part_type(&v),
             None => received::constructor_known(view, node.id()).then_some(1),
         },
         _ => Some(1),
@@ -2459,7 +2459,7 @@ mod tests {
 
     #[test]
     fn owned_geometry_distinguishes_block_subclasses_and_non_block_enum_shapes() {
-        for class in ["Part","Seat","SpawnLocation","SkateboardPlatform","VehicleSeat","TrussPart"] {
+        for class in ["Part","Seat","SpawnLocation","SkateboardPlatform","FlagStand","Platform","VehicleSeat","TrussPart"] {
             let store = WorldStore::from_snapshot(&json!({"version":1,"nodes":[
                 {"id":"block","class_name":class,"received_creation_complete":true,"properties":{}},
                 {"id":"shaped","class_name":class,"properties":{"Shape":{"$enum":{"value":2}}}}

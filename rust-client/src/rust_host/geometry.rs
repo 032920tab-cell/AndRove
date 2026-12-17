@@ -1599,10 +1599,10 @@ enum PartClass {
 #[inline]
 fn part_class_info(class_name: &str) -> PartClass {
     match class_name {
-        "Part" | "SpawnLocation" | "FlagStand" | "SkateboardPlatform" => PartClass::Part,
+        class if crate::collision_world::ShapeKind::has_shape(class) => PartClass::Part,
         "WedgePart" => PartClass::Primitive(3),
         "CornerWedgePart" => PartClass::Primitive(4),
-        "Seat" | "VehicleSeat" | "TrussPart" => PartClass::Primitive(1),
+        "VehicleSeat" | "TrussPart" => PartClass::Primitive(1),
         "MeshPart" | "UnionOperation" | "PartOperation" | "NegateOperation"
         | "IntersectOperation" | "TriangleMeshPart" => PartClass::TriangleMesh,
         "Terrain" => PartClass::Terrain,
@@ -2285,20 +2285,8 @@ fn received_joint_field<'a>(node: &'a world::Node, key: &str) -> Option<&'a Json
 fn parse_shape_json(v: &Json, mode: ShapeMode) -> Option<i64> {
     match mode {
         ShapeMode::Ignore => Some(1),
-        ShapeMode::Lenient => Some(
-            v.get("$enum")
-                .and_then(|e| e.get("value"))
-                .and_then(Json::as_i64)
-                .unwrap_or(1),
-        ),
-        ShapeMode::Strict => {
-            let kind = v
-                .get("$enum")
-                .and_then(|e| e.get("value"))
-                .or(Some(v))
-                .and_then(Json::as_i64)?;
-            (0..=4).contains(&kind).then_some(kind)
-        }
+        ShapeMode::Lenient => Some(crate::collision_world::ShapeKind::part_type(v).unwrap_or(1)),
+        ShapeMode::Strict => crate::collision_world::ShapeKind::part_type(v),
     }
 }
 

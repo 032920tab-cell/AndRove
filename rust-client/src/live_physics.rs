@@ -2402,6 +2402,24 @@ struct MemoCollider {
 }
 
 impl MemoCollider {
+    fn dimensions_changed(&self, fields: &serde_json::Value) -> bool {
+        for key in ["Size", "size"] {
+            if let Some(value) = fields.get(key) {
+                if received_vector_ref(Some(value)).map(|v| v.map(|x| x * 0.5)) != Some(self.half) {
+                    return true;
+                }
+            }
+        }
+        for key in ["Shape", "shape"] {
+            if let Some(value) = fields.get(key) {
+                if ShapeKind::part_type(value).map(|n| ShapeKind::of("Part", Some(n))) != Some(self.kind) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     fn of(found: Option<(Collider, bool)>) -> Option<Box<Self>> {
         found.map(|(c, anchored)| Box::new(Self {
             center: c.center, rotation: c.rotation, half: c.half,
@@ -2444,11 +2462,11 @@ fn part_collider(view: &WorldView, node: &rove_client_core::world::ReadOnlyNode)
     let (position, rotation) = read_surface_pose(node)?;
     let size = read_node_vec3_with_default(view, node, "Size")?;
     let class = node.class_name();
-    let part_type = (class == "Part")
+    let part_type = ShapeKind::has_shape(class)
         .then(|| {
             let value = node.property(received::latest_key(node,"Shape","shape"))
                 .or_else(|| received::property(view, node.id(), "Shape"))?;
-            value.as_i64().or_else(|| value["$enum"].as_i64()).or_else(|| value["$enum"]["value"].as_i64())
+            ShapeKind::part_type(&value)
         })
         .flatten();
     Collider::new(ShapeKind::of(class, part_type), position, rotation, size, class == "TrussPart")
@@ -3798,7 +3816,10 @@ impl LocalPrediction {
                                 // character touches it, including mesh box fallbacks.
                                 || (["PhysicalConfigData","CollisionFidelity","Size","size","Shape","shape"]
                                     .iter().any(|key| fields.get(*key).is_some())
-                                    && memo.parts.get(id).is_some_and(|part| part.floor_index != u32::MAX))
+                                    && memo.parts.get(id).is_some_and(|part| part.floor_index != u32::MAX
+                                        && (fields.get("PhysicalConfigData").is_some()
+                                            || fields.get("CollisionFidelity").is_some()
+                                            || part.collider.as_ref().is_none_or(|c| c.dimensions_changed(fields)))))
                                 || (memo.terrain_ids.iter().any(|t| t.as_ref()==id)
                                     && ["Parent","CanCollide","CollisionGeometry","Size","size","CFrame","ReplicationPV","NetworkOwnerV3"]
                                         .iter().any(|key| fields.get(*key).is_some()))
@@ -5779,6 +5800,37 @@ mod tests {
             let frame = p.advance(&world.view(), &parents, "1:2", 42, 7, true, &[jump], 1.04)
                 .unwrap().unwrap();
             assert!(!frame.grounded && frame.velocity[1] < 0., "{action}: {frame:?}");
+        }
+    }
+
+    #[test]
+    fn cached_platform_shapes_follow_inherited_and_repeated_properties() {
+        use serde_json::json;
+        for class in ["Part","SpawnLocation","Seat","FlagStand","Platform","SkateboardPlatform"] {
+            let mut parents = test_parents();
+            if class != "Part" { parents.insert(class.into(),"Part".into()); }
+            let mut source = received_world(7.).to_snapshot();
+            let deck = source["nodes"].as_array_mut().unwrap().iter_mut().find(|n| n["id"]=="1:7").unwrap();
+            deck["class_name"] = json!(class);
+            deck["properties"]["Shape"] = json!(1);
+            let mut world = rove_client_core::world::WorldStore::from_snapshot(&source).unwrap();
+            let mut p = LocalPrediction::default();
+            p.advance(&world.view(), &parents, "1:2",42,7,true,&[],1.).unwrap();
+            for (seq,fields,hit,builds) in [
+                (11,json!({"shape":0}),false,2),
+                (12,json!({"Shape":{"$enum":{"value":0}},"size":[20,1,20]}),false,2),
+                (13,json!({"Shape":1}),true,3),
+                (14,json!({"Size":{"$vector3":[20,1,20]},"shape":1}),true,3),
+                (15,json!({"Size":[2,1,2]}),false,4),
+            ] {
+                let actions = json!([{"kind":"set","sequence":seq,"id":"1:7","fields":fields}]);
+                world.apply_delta(&json!({"version":1,"delta":true,"sequence":seq,"actions":actions})).unwrap();
+                p.observe_replication(&make_session_record(131,seq,actions));
+                p.advance(&world.view(),&parents,"1:2",42,7,true,&[],1.+(seq-10) as f64*0.01).unwrap();
+                let ray = p.geometry.raycast([5.,4.,0.],[0.,-1.,0.],10.,&mut Vec::new());
+                assert_eq!(ray.is_some(),hit,"{class} seq={seq}");
+                assert_eq!(p.collider_builds,builds,"{class} seq={seq}");
+            }
         }
     }
 

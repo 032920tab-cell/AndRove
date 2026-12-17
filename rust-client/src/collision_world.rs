@@ -29,13 +29,24 @@ pub(crate) enum ShapeKind {
 }
 
 impl ShapeKind {
+    /// Part and its subclasses in the pinned class hierarchy expose Shape.
+    #[inline]
+    pub(crate) fn has_shape(class: &str) -> bool {
+        matches!(class, "Part" | "FlagStand" | "Platform" | "Seat" | "SkateboardPlatform" | "SpawnLocation")
+    }
+
+    pub(crate) fn part_type(value: &serde_json::Value) -> Option<i64> {
+        let item = value.get("$enum").unwrap_or(value);
+        item.get("value").unwrap_or(item).as_i64().filter(|v| (0..=4).contains(v))
+    }
+
     /// The shape of a received BasePart from its class and `Shape` (Enum.PartType:
     /// Ball 0, Block 1, Cylinder 2, Wedge 3, CornerWedge 4).
     pub(crate) fn of(class: &str, part_type: Option<i64>) -> Self {
         match class {
             "WedgePart" => Self::Wedge,
             "CornerWedgePart" => Self::CornerWedge,
-            "Part" => match part_type {
+            class if Self::has_shape(class) => match part_type {
                 Some(0) => Self::Ball,
                 Some(2) => Self::Cylinder,
                 Some(3) => Self::Wedge,
@@ -1744,6 +1755,20 @@ impl CollisionWorld {
 mod tests {
     use super::*;
     const I: [f64; 9] = [1., 0., 0., 0., 1., 0., 0., 0., 1.];
+
+    #[test]
+    fn shape_classes_match_pinned_part_ancestry() {
+        let parents = crate::runtime_sources::pinned_class_parents_map();
+        for class in parents.keys() {
+            let mut current = class.as_str();
+            for _ in 0..64 {
+                if current == "Part" { break; }
+                let Some(parent) = parents.get(current) else { break };
+                current = parent;
+            }
+            assert_eq!(ShapeKind::has_shape(class), current == "Part", "{class}");
+        }
+    }
 
     fn down(world: &CollisionWorld, x: f64, z: f64) -> Option<f64> {
         let mut s = Vec::new();
