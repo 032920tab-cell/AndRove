@@ -7466,6 +7466,18 @@ fn replicated_rocket_retargets_rearm_arrival_once() {
     check(4);
     lua.load("launcher.Motor:Fire()").exec().unwrap();
     check(5);
+    lua.load(r#"
+        local motor=launcher.Motor
+        motor.TargetOffset=motor.TargetOffset
+        motor.Target=nil
+    "#).exec().unwrap();
+    check(5);
+    lua.load("launcher.Motor:fire()").exec().unwrap();
+    check(6);
+    lua.load("launcher.Motor.TargetOffset=Vector3.new(20,50,0)").exec().unwrap();
+    check(6);
+    lua.load("launcher.Position=Vector3.new(20,50,0)").exec().unwrap();
+    check(7);
 }
 
 #[test]

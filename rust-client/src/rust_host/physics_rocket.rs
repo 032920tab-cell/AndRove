@@ -5,7 +5,13 @@ use super::*;
 pub(super) fn install(ctx: &world::WorldRef) {
     for name in ["Fire", "fire", "Abort"] {
         world::register_method_closure(ctx, "RocketPropulsion", name, move |lua, ctx, id, _| {
-            world::set_property(lua, ctx, id, "Active", json!(name != "Abort"))?;
+            // Fire explicitly starts another flight even if Active stays true.
+            let fire = name != "Abort";
+            let restart = fire && read_bool(ctx, id, "Active") == Some(true);
+            world::set_property(lua, ctx, id, "Active", json!(fire))?;
+            if restart {
+                ctx.borrow_mut().rocket_arrivals.remove(id);
+            }
             Ok(MultiValue::new())
         });
     }

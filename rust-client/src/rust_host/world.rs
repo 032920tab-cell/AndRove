@@ -6472,9 +6472,6 @@ pub fn set_property(
         _ => None,
     };
     set_property_value(lua, ctx, id, key, value)?;
-    if rocket_rearm_key(key) && ctx.borrow().nodes.class_name(id)==Some("RocketPropulsion") {
-        ctx.borrow_mut().rocket_arrivals.remove(id);
-    }
     if key == "Enabled" && matches!(ctx.borrow().nodes.class_name(id), Some("InputAction" | "InputContext")) {
         super::input_actions::reset_disabled(lua,ctx,id)?;
     }
@@ -6902,6 +6899,9 @@ fn set_property_value_watched(
     if character_property {
         super::player_lifecycle::local_character(lua, ctx, id, old_value.as_ref(), &value)?;
     } else if changed && key != "Parent" {
+        if class.as_deref() == Some("RocketPropulsion") && rocket_rearm_key(key) {
+            ctx.borrow_mut().rocket_arrivals.remove(id);
+        }
         if matches!(key, "Attachment0" | "Attachment1" | "Enabled" | "Mode" | "RelativeTo"
             | "ReactionForceEnabled" | "ReactionTorqueEnabled")
         {
