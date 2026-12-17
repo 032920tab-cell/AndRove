@@ -105,8 +105,8 @@ pub(super) fn probe_at(
         (&local, None)
     };
     let mut ray = geometry::sensor_rays(ctx, root, filter, reach, moving)?;
-    let mut cast = |origin, dir| -> mlua::Result<Option<Hit>> {
-        Ok(ray(origin, dir, false)?.map(|hit| {
+    let mut cast = |origin, dir, corner| -> mlua::Result<Option<Hit>> {
+        Ok(ray(origin, dir, corner)?.map(|hit| {
             let pos = add3(origin, scale3(dir, hit.distance));
             (hit, pos)
         }))
@@ -120,7 +120,7 @@ pub(super) fn probe_at(
         let mut gap = 0.;
         for i in 0..count {
             let y = p[1] - offset + height * (i as f64 + 0.5) / count as f64;
-            let Some(hit) = cast([p[0], y, p[2]], dir)?.filter(|(h, _)| h.normal[1].abs() < 0.5)
+            let Some(hit) = cast([p[0], y, p[2]], dir, false)?.filter(|(h, _)| h.normal[1].abs() < 0.5)
             else {
                 if first.is_some() {
                     gap += height / count as f64;
@@ -141,7 +141,7 @@ pub(super) fn probe_at(
         return Ok(None);
     }
     let down = [0., -1., 0.];
-    if let Some(hit) = cast(p, down)? {
+    if let Some(hit) = cast(p, down, false)? {
         return Ok(Some(hit));
     }
     let Some(size) = read_part_size(ctx, &part) else {
@@ -149,7 +149,7 @@ pub(super) fn probe_at(
     };
     let mut best: Option<Hit> = None;
     for offset in floor_offsets(rot, size) {
-        if let Some(hit) = cast([p[0] + offset[0], p[1], p[2] + offset[2]], down)? {
+        if let Some(hit) = cast([p[0] + offset[0], p[1], p[2] + offset[2]], down, true)? {
             if hit.0.distance >= size[1] * 0.5
                 && best.as_ref().is_none_or(|b| hit.0.distance < b.0.distance)
             {
@@ -412,6 +412,49 @@ mod checks {
         )
         .exec()
         .unwrap();
+    }
+
+    #[test]
+    fn controller_corner_rejects_blocked_origins_across_static_and_moving_rows() {
+        let (lua, ctx, _) = tests::setup_world(vec![]);
+        lua.load(r#"
+            local function part(x,y,z,w,h)
+                local p=Instance.new("Part",workspace)
+                p.Anchored=true
+                p.Size=Vector3.new(w,h,w)
+                p.Position=Vector3.new(x,y,z)
+                return p
+            end
+            root=part(0,23,0,2,2)
+            floor=part(.9,19.5,.9,.3,1)
+            wall=part(.9,23,.9,.2,10)
+            sensor=Instance.new("ControllerPartSensor",root)
+            sensor.SearchDistance=4
+            assert(sensor.SensedPart==nil,"embedded corner found floor")
+            wall.Position=Vector3.new(20,23,0)
+            assert(sensor.SensedPart==floor,"clear corner missed floor")
+        "#).exec().unwrap();
+        let id = |name: &str| world::instance_id(&lua.globals().get::<Value>(name).unwrap()).unwrap();
+        let (sensor, root, wall, floor) = (id("sensor"), id("root"), id("wall"), id("floor"));
+        let mut filter = None;
+        let mut sense = |scene: &geometry::SensorScene<'_>| {
+            probe_at(&ctx, &sensor, "ws", &root, [0.,23.,0.], IDENTITY_ROT,
+                Some((scene, 0, &mut filter))).unwrap().map(|(h,_)| h.id)
+        };
+        let mut scene = geometry::SensorScene::default();
+        scene.displaced.insert(&wall);
+        scene.poses.push(geometry::SensorPose {
+            id: &wall, owner: 1, member: 0, pos: [0.9,23.,0.9], rot: IDENTITY_ROT, radius: 6.,
+        });
+        assert_eq!(sense(&scene), None, "moving wall over static floor");
+        scene.poses[0].pos[0] = 20.;
+        assert_eq!(sense(&scene).as_deref(), Some(floor.as_str()));
+        lua.load("wall.Position=Vector3.new(.9,23,.9)").exec().unwrap();
+        scene.displaced.clear();
+        scene.displaced.insert(&floor);
+        scene.poses[0].id = &floor;
+        scene.poses[0].pos = [0.9,19.5,0.9];
+        assert_eq!(sense(&scene), None, "static wall over moving floor");
     }
 
     #[test]

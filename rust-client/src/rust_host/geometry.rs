@@ -3026,7 +3026,17 @@ fn cast_ray_in_world(
     work: &mut usize,
 ) -> mlua::Result<Option<RayPick<Option<Json>>>> {
     let cf = CompiledFilter::new(filter, groups)?;
-    cast_ray_selected(ctx, world, root, origin, direction, length, &cf, work, |_| true)
+    match cast_ray_selected(ctx, world, root, origin, direction, length, &cf, work, |_| true)? {
+        RayScan::Clear(hit) => Ok(hit),
+        RayScan::Blocked => Ok(None),
+    }
+}
+
+// A miss can still be filled by a moving body. A blocked footprint
+// origin invalidates the entire ray, regardless of candidate order.
+enum RayScan {
+    Clear(Option<RayPick<Option<Json>>>),
+    Blocked,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3034,9 +3044,9 @@ fn cast_ray_selected(
     ctx: &WorldRef, world: &world::World, root: &str, origin: [f64; 3],
     direction: [f64; 3], length: f64, cf: &CompiledFilter<'_>, work: &mut usize,
     accept: impl Fn(&CachedPart) -> bool,
-) -> mlua::Result<Option<RayPick<Option<Json>>>> {
+) -> mlua::Result<RayScan> {
     if cf.impossible {
-        return Ok(None);
+        return Ok(RayScan::Clear(None));
     }
     RayCache::refresh(world);
     let use_window = if !cf.blocks_fast_cull() && world.nodes.len() >= RayWindow::MIN_PARTS {
@@ -3069,7 +3079,7 @@ fn cast_ray_rows<'a>(
     cf: &CompiledFilter<'_>,
     work: &mut usize,
     parts: impl Iterator<Item = &'a CachedPart>,
-) -> mlua::Result<Option<RayPick<Option<Json>>>> {
+) -> mlua::Result<RayScan> {
     let check_default_group = cf.needs_default_group_check;
     let force_fallback_for_group = cf.blocks_fast_cull();
 
@@ -3155,7 +3165,7 @@ fn cast_ray_rows<'a>(
                 // Replicated hulls fit the cached bounds. Decode only after
                 // the ray and instance filters have accepted this candidate.
                 if part_class == PartClass::TriangleMesh && has_physical_config(world,id) {
-                    if cast_hulls(id, &mut cur_limit, &mut ray_aabb, &mut best, work)? { return Ok(None); }
+                    if cast_hulls(id, &mut cur_limit, &mut ray_aabb, &mut best, work)? { return Ok(RayScan::Blocked); }
                     continue;
                 }
                 let delta = [
@@ -3169,7 +3179,7 @@ fn cast_ray_rows<'a>(
                     (mul_t(pose.rot, delta), mul_t(pose.rot, direction))
                 };
                 if cf.require_clear_origin && contains_probe(origin, pose.pos, pose.rot, pose.half(), pose.shape) {
-                    return Ok(None);
+                    return Ok(RayScan::Blocked);
                 }
                 let Some((distance, local_normal)) =
                     ray_primitive(local_o, local_d, collision_half(pose.half(), pose.shape), pose.shape, cur_limit)
@@ -3209,7 +3219,7 @@ fn cast_ray_rows<'a>(
                 }
                 if part_class == PartClass::Terrain {
                     if cf.require_clear_origin && terrain_voxels::solid_at(ctx, world, id, origin) {
-                        return Ok(None);
+                        return Ok(RayScan::Blocked);
                     }
                     let sparse_hit = terrain_voxels::raycast_terrain_grid(
                         ctx,
@@ -3246,7 +3256,7 @@ fn cast_ray_rows<'a>(
                                 let mut blocked = false;
                                 let hit = ray_mesh(ctx, id, &data, origin, direction, snap_limit, false,
                                     cf.require_clear_origin.then_some(&mut blocked), work)?;
-                                if blocked { return Ok(None); }
+                                if blocked { return Ok(RayScan::Blocked); }
                                 hit.map(
                                     |(t, n)| {
                                         (t, n, data.get("material").cloned().unwrap_or(Json::Null))
@@ -3294,7 +3304,7 @@ fn cast_ray_rows<'a>(
                             } else {
                                 ray_mesh(ctx, id, &data, origin, direction, cur_limit, true, check, work)?
                             };
-                            if blocked { return Ok(None); }
+                            if blocked { return Ok(RayScan::Blocked); }
                             if let Some((distance, normal)) = hit.filter(|(d, _)| better(*d, id, &best)) {
                                 cur_limit = distance;
                                 ray_aabb = WorldAabb::from_ray(origin, direction, cur_limit);
@@ -3313,7 +3323,7 @@ fn cast_ray_rows<'a>(
                     continue;
                 }
                 if part_class == PartClass::TriangleMesh && has_physical_config(world,id) {
-                    if cast_hulls(id, &mut cur_limit, &mut ray_aabb, &mut best, work)? { return Ok(None); }
+                    if cast_hulls(id, &mut cur_limit, &mut ray_aabb, &mut best, work)? { return Ok(RayScan::Blocked); }
                     continue;
                 }
                 let delta = [
@@ -3326,7 +3336,7 @@ fn cast_ray_rows<'a>(
                 let shape = read_part_shape_fast(world, id, part_class, ShapeMode::Lenient)
                     .unwrap_or(1);
                 if cf.require_clear_origin && contains_probe(origin, frame.position, frame.rotation, half, shape) {
-                    return Ok(None);
+                    return Ok(RayScan::Blocked);
                 }
                 let Some((distance, local_normal)) =
                     ray_primitive(local_o, local_d, collision_half(half, shape), shape, cur_limit)
@@ -3356,12 +3366,12 @@ fn cast_ray_rows<'a>(
         }
     }
 
-    Ok(best.map(|(distance, id, normal, material)| RayPick {
+    Ok(RayScan::Clear(best.map(|(distance, id, normal, material)| RayPick {
         distance,
         id: id.to_owned(),
         normal,
         material,
-    }))
+    })))
 }
 
 fn raycast(lua: &Lua, ctx: &WorldRef, root: &str, args: MultiValue) -> mlua::Result<MultiValue> {
@@ -3573,8 +3583,9 @@ pub(crate) fn sensor_rays<'a>(
     let mut work = 0;
     Ok(move |origin, direction, corner| {
         cf.require_clear_origin = corner;
-        let mut hit = cast_ray_selected(ctx, &world, root, origin, direction, length.min(MAX_DISTANCE),
-            &cf, &mut work, |p| moving.is_none_or(|(scene, _)| !scene.displaced.contains(p.id.as_ref())))?;
+        let RayScan::Clear(mut hit) = cast_ray_selected(ctx, &world, root, origin, direction, length.min(MAX_DISTANCE),
+            &cf, &mut work, |p| moving.is_none_or(|(scene, _)| !scene.displaced.contains(p.id.as_ref())))?
+        else { return Ok(None) };
         if let Some((scene, owner)) = moving.filter(|_| !cf.impossible) {
             // Map the ray into each moving part's original frame. This keeps
             // mesh, wedge, group and material tests identical to a world ray.
@@ -3591,8 +3602,10 @@ pub(crate) fn sensor_rays<'a>(
                 let into_old = |v| rotate(row.rotation(), mul_t(pose.rot, v));
                 let start = add3(row.pos, into_old(sub3(origin, pose.pos)));
                 let limit = hit.as_ref().map_or(length.min(MAX_DISTANCE), |h| h.distance);
-                if let Some(mut candidate) = cast_ray_rows(ctx, &world, root, start,
-                    into_old(direction), limit, &cf, &mut work, std::iter::once(row))? {
+                let RayScan::Clear(candidate) = cast_ray_rows(ctx, &world, root, start,
+                    into_old(direction), limit, &cf, &mut work, std::iter::once(row))?
+                else { return Ok(None) };
+                if let Some(mut candidate) = candidate {
                     if hit.as_ref().is_none_or(|h| candidate.distance < h.distance
                         || (candidate.distance == h.distance && candidate.id < h.id)) {
                         candidate.normal = rotate(pose.rot, mul_t(row.rotation(), candidate.normal));
