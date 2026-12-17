@@ -659,7 +659,23 @@ impl Shapes {
             let pose = precise::piece(object, piece.index);
             let kind = ShapeKind::of("Part", Some(pose.shape));
             let Some(c) = Collider::new(kind, pose.position, pose.rotation, pose.size, false) else { continue };
-            if sideways {
+            if sideways && curve < 0. && !spin::traced(object) {
+                let bottom = rider.pos[1] - rider.collision_half()[1] + radius;
+                let height = (center[1] - bottom).max(0.);
+                let mut origin = start;
+                origin[1] -= height;
+                if let Some((t, normal, y)) = c.arc_side(origin, height, linear, curve, radius) {
+                    let time = since + (1. - since) * t;
+                    if best.is_none_or(|old: BodyHit| time < old.time) {
+                        let sphere_y = y + relative[1] * (1. - t);
+                        let depth = -dot3(relative, normal) * (1. - t);
+                        best = Some(BodyHit { time, normal, depth, member: piece.index, sphere_y, arc_bend: 0., rotating: None });
+                    }
+                    // A supporting vertical plane separates the entire
+                    // capsule from this piece before the side impact.
+                    continue;
+                }
+            } else if sideways {
                 let dir = scale3(head_path, 1. / head_length);
                 let bottom = rider.pos[1] - rider.collision_half()[1] + radius;
                 let height = (center[1] - bottom).max(0.);

@@ -2514,6 +2514,35 @@ fn landing_summary_uses_the_moving_deck_at_contact_not_frame_end() {
 }
 
 #[test]
+fn driven_side_panel_meets_the_capsule_at_the_jump_apex() {
+    run_after(r#"
+        workspace.Gravity=3600
+        local panel=block(-4,21.35,0,.1,.1,8)
+        panel.Anchored=false
+        local drive=Instance.new("BodyVelocity",panel)
+        drive.MaxForce=v(1e9,1e9,1e9)
+        drive.P=1e9
+        drive.Velocity=v(384,0,0)
+        panel.AssemblyLinearVelocity=drive.Velocity
+        root.CFrame=CFrame.new(0,20,0)
+        root.AssemblyLinearVelocity=v(0,30,0)
+        h:Move(Vector3.zero,false)
+        root:BindToCollisionSummaries(function(rows)
+            for _,p in rows do if p.Part1==panel then impact=impact or p end end
+        end)
+        steps(1)
+        spin=panel.AssemblyAngularVelocity
+    "#,r#"
+        assert(impact,"missing panel at apex")
+        assert(math.abs(impact.Time-1/120)<.000001,tostring(impact.Time))
+        assert(impact.Normal.X>.99,tostring(impact.Normal))
+        assert((impact.Point-Vector3.new(-.75,21.35,0)).Magnitude<.001,tostring(impact.Point))
+        assert((impact.RelativeVelocity-Vector3.new(384,0,0)).Magnitude<.001,tostring(impact.RelativeVelocity))
+        assert(spin.Magnitude<.001,tostring(spin))
+    "#);
+}
+
+#[test]
 fn falling_side_panel_keeps_the_contact_centered_during_free_fall() {
     run_after(r#"
         workspace.Gravity=3600

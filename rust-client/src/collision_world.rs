@@ -564,6 +564,31 @@ impl Collider {
         None
     }
 
+    /// A horizontal contact normal fixes the entry time independently
+    /// of altitude. Cast the entire vertical envelope, then restrict the
+    /// contact interval to the capsule at that instant. This second cast
+    /// also selects the correct lever arm on a tall face.
+    pub(crate) fn arc_side(&self, bottom: Vec3, height: f64, linear: Vec3, bend: f64, radius: f64)
+        -> Option<(f64, Vec3, f64)>
+    {
+        let horizontal = [linear[0], 0., linear[2]];
+        let travel = length(horizontal);
+        if travel <= EPS { return None; }
+        let dir = scale(horizontal, 1. / travel);
+        let low = (linear[1] + bend).min(0.);
+        let peak = (-linear[1] / (2. * bend)).clamp(0., 1.);
+        let high = (linear[1] + bend * peak) * peak;
+        let mut origin = bottom;
+        origin[1] += low;
+        let (distance, normal, _) = self.capsule_impact(origin, height + high - low, dir, radius, travel)?;
+        if normal[1].abs() > 1e-6 { return None; }
+        let t = distance / travel;
+        origin[1] = bottom[1] + (linear[1] + bend * t) * t;
+        let (actual, normal, y) = self.capsule_impact(origin, height, dir, radius, travel)?;
+        if normal[1].abs() > 1e-6 || (actual - distance).abs() > 1e-6 { return None; }
+        Some((t, normal, y))
+    }
+
     /// Cast a vertical capsule against a convex primitive. Return travel,
     /// outward normal and the initial height of the contacting axis point.
     pub(crate) fn capsule_impact(&self, bottom: Vec3, height: f64, dir: Vec3, radius: f64, limit: f64)
@@ -1801,6 +1826,18 @@ mod tests {
                     assert!((axis - bottom[1] - h).abs() < 1e-8);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn arc_side_rejects_heights_reached_only_after_the_panel_passes() {
+        let identity = [1.,0.,0.,0.,1.,0.,0.,0.,1.];
+        for kind in [ShapeKind::Block, ShapeKind::Ball] {
+            let panel = Collider::new(kind, [0., 2., 0.], identity, [0.2; 3], false).unwrap();
+            let cast = |speed| panel.arc_side([-3.85, 0., 0.], 1., [speed, 4., 0.], -4., 0.75);
+            let (t, normal, y) = cast(6.).unwrap();
+            assert!((t - 0.5).abs() < 1e-7 && normal[0] < -0.99999 && (y - 2.).abs() < 1e-7);
+            assert!(cast(30.).is_none());
         }
     }
 
