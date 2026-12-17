@@ -30,6 +30,8 @@ struct Rig {
     explicit_targets: std::cell::OnceCell<Box<targets::Index>>,
     /// Part0's name, then Part1's name, to the joints between them.
     bindings: HashMap<String, HashMap<String, Vec<Rc<str>>>>,
+    /// Nearest ancestor first, only for repeated parent/child pairs.
+    branches: Option<Box<targets::Branches>>,
     face_controls: HashMap<String, Vec<Rc<str>>>,
     guards: BTreeSet<String>,
     /// The Model the rig was built from: its `ScaleTo` scale scales the clip's
@@ -182,6 +184,7 @@ fn rig(
     watch.members.insert(model.clone());
     let members = ids.iter().map(String::as_str).collect::<HashSet<_>>();
     let mut bindings: HashMap<String, HashMap<String, Vec<Rc<str>>>> = HashMap::new();
+    let mut endpoints = Vec::new();
     let mut face_controls: HashMap<String, Vec<Rc<str>>> = HashMap::new();
     let mut count = 0;
     for id in &ids {
@@ -321,9 +324,10 @@ fn rig(
         if count > 4096 {
             return Err(err("animation rig exceeds 4096 joints"));
         }
+        let target: Rc<str> = id.as_str().into();
+        endpoints.push((target.clone(), a.clone(), b.clone()));
         guards.insert(a);
         guards.insert(b);
-        let target: Rc<str> = id.as_str().into();
         if let Some((left, right)) = body_path {
             if left != parent || right != child {
                 bindings.entry(left).or_default().entry(right).or_default().push(target.clone());
@@ -336,7 +340,9 @@ fn rig(
             .or_default()
             .push(target);
     }
+    let branches = targets::branches(ctx, &bindings, endpoints);
     Ok(Some(Rig {
+        branches,
         ik_links: Default::default(),
         explicit_targets: Default::default(),
         bindings,

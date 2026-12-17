@@ -29,6 +29,73 @@ fn setup() -> (Lua, WorldRef) {
     (lua, world)
 }
 #[test]
+fn repeated_joint_names_follow_the_authored_branch() {
+    let (lua, ctx) = setup();
+    lua.load(r#"
+        function branch(name)
+            local side=Instance.new("Part",rig)
+            side.Name=name
+            local hand=Instance.new("Part",rig)
+            hand.Name="Hand"
+            local wrist=Instance.new("Motor6D",rig)
+            wrist.Part0,wrist.Part1=side,hand
+            local finger=Instance.new("Bone",hand)
+            finger.Name="Finger"
+            local tip=Instance.new("Bone",finger)
+            tip.Name="Tip"
+            return side,tip
+        end
+        left,a=branch("Left")
+        right,b=branch("Right")
+    "#).exec().unwrap();
+    let mut data=clip(4.);
+    for (i,frame) in data["keyframes"].as_array_mut().unwrap().iter_mut().enumerate() {
+        let factor=i as f64;
+        frame["poses"]=json!([
+            pose(&["Left","Hand","Finger","Tip"], 4.*factor),
+            pose(&["Right","Hand","Finger","Tip"], -2.*factor)
+        ]);
+    }
+    complete(&lua,"test",data);
+    lua.load("track:Play(0)").exec().unwrap();
+    step(&lua,&ctx,0.5);
+    lua.load(r#"
+        assert(a.Transform.X==1 and b.Transform.X==-0.5,tostring(a.Transform.X)..":"..b.Transform.X)
+        assert(track:GetTargetInstance("Tip")==nil)
+        left.Name,right.Name="Right","Left"
+    "#).exec().unwrap();
+    step(&lua,&ctx,0.5);
+    lua.load("assert(a.Transform.X==-1 and b.Transform.X==2)").exec().unwrap();
+    let mut single=clip(4.);
+    for frame in single["keyframes"].as_array_mut().unwrap() {
+        frame["poses"]=json!([pose(&["Left","Hand","Finger","Tip"], 3.)]);
+    }
+    lua.load("track:Stop(0); single=load('single')").exec().unwrap();
+    complete(&lua,"single",single);
+    lua.load(r#"
+        assert(single:GetTargetInstance("Tip")==b)
+        single:SetTargetInstance("Tip",a)
+        single:Play(0)
+    "#).exec().unwrap();
+    step(&lua,&ctx,0.1);
+    lua.load(r#"
+        assert(a.Transform.X==3 and b.Transform.X==0)
+        single:SetTargetInstance("Tip",nil)
+    "#).exec().unwrap();
+    step(&lua,&ctx,0.1);
+    lua.load("assert(a.Transform.X==0 and b.Transform.X==3)").exec().unwrap();
+    let mut short=clip(4.);
+    for frame in short["keyframes"].as_array_mut().unwrap() {
+        frame["poses"]=json!([pose(&["Finger","Tip"], 2.)]);
+    }
+    lua.load("single:Stop(0); short=load('short')").exec().unwrap();
+    complete(&lua,"short",short);
+    lua.load("short:Play(0)").exec().unwrap();
+    step(&lua,&ctx,0.1);
+    lua.load("assert(a.Transform.X==2 and b.Transform.X==2)").exec().unwrap();
+}
+
+#[test]
 fn applying_joint_velocities_to_an_idle_animator_still_validates_the_whole_list() {
     let (lua, _ctx)=setup();
     lua.load(r#"
