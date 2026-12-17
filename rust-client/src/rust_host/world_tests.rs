@@ -2587,6 +2587,66 @@ fn root_globals_follow_replacement_removal_and_restore_after_property_updates() 
 }
 
 #[test]
+fn local_player_notifications_follow_visible_player_and_service_handoff() -> mlua::Result<()> {
+    let root = Rc::new(RefCell::new(World::from_snapshot(&json!({
+        "version":1,"sequence":0,"services":{"Players":"early"},
+        "nodes":[{"id":"game","class_name":"DataModel","name":"game"},
+            {"id":"early","class_name":"Players","name":"Players","parent":"game"},
+            {"id":"late","class_name":"Players","name":"Received","parent":"game"},
+            {"id":"leaving","class_name":"Player","name":"Leaving","parent":"early"}]
+    }),None).unwrap()));
+    let actor = Rc::new(RefCell::new(root.borrow().fork_for_actor("worker")));
+    let setup = |ctx: &WorldRef| -> mlua::Result<_> {
+        let lua = Lua::new();
+        let q = Rc::new(RefCell::new(super::scheduler::Scheduler::new()));
+        super::scheduler::install(&lua, &q)?;
+        super::install_bindings(&lua, ctx)?;
+        lua.load(r#"
+            early = game:GetService("Players")
+            late = game:FindFirstChild("Received")
+            changes, added = {}, 0
+            removed = 0
+            early.PlayerRemoving:Connect(function() removed += 1 end)
+            for _,p in {early,late} do
+                changes[p] = ""
+                p:GetPropertyChangedSignal("LocalPlayer"):Connect(function()
+                    changes[p] ..= if p.LocalPlayer then "P" else "-"
+                end)
+            end
+            late.PlayerAdded:Connect(function(p) if p == late.LocalPlayer then added += 1 end end)
+        "#).exec()?;
+        Ok((lua,q))
+    };
+    let (lua, q) = setup(&root)?;
+    let (peer, pq) = setup(&actor)?;
+    let player = json!({"id":"user","class_name":"Player","name":"Test","parent":"late"});
+    for delta in [
+        json!({"version":1,"delta":true,"sequence":2,"local_player":"user","services":{"Players":"late"},
+            "actions":[{"kind":"set","sequence":1,"id":"leaving","fields":{"Parent":null}},
+                       {"kind":"create","sequence":2,"node":player}]}),
+        json!({"version":1,"delta":true,"sequence":3,
+            "actions":[{"kind":"remove","sequence":3,"id":"user"}]}),
+        json!({"version":1,"delta":true,"sequence":4,"local_player":null,"actions":[]}),
+        json!({"version":1,"delta":true,"sequence":5,"local_player":"user",
+            "actions":[{"kind":"create","sequence":5,"node":player}]}),
+    ] {
+        super::world::apply_delta_with_lua(&lua,&root,&delta,None)?;
+        super::world::sync_actor_fork_with_lua(&peer,&actor,&root,delta["actions"].as_array().unwrap())?;
+        for (vm,queue) in [(&lua,&q),(&peer,&pq)] {
+            let report = super::scheduler::step(vm,queue,std::time::Instant::now(),std::time::Duration::from_millis(100));
+            assert!(report.errors.is_empty(), "{:?}",report.errors);
+            let expected = match delta["sequence"].as_u64().unwrap() {
+                2 => ("P","P",1), 3 | 4 => ("P-","P-",1), _ => ("P-P","P-P",2),
+            };
+            assert_eq!(vm.globals().get::<i32>("removed")?, 1);
+            assert_eq!(vm.load("return changes[early],changes[late],added").eval::<(String,String,i32)>()?,
+                (expected.0.into(), expected.1.into(), expected.2));
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn early_replicated_first_listeners_survive_received_service_handoff() -> mlua::Result<()> {
     for mapped in [false,true] {
         check_replicated_first_handoff(mapped)?;

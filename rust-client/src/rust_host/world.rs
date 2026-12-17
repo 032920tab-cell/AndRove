@@ -2955,11 +2955,7 @@ pub fn apply_delta_with_lua(
     let (previous_player, previously_loaded, first_ready) = {
         let world = ctx.borrow();
         (
-            world
-                .snapshot
-                .get("local_player")
-                .cloned()
-                .unwrap_or(Json::Null),
+            super::services::live_local_player(&world).map(str::to_owned),
             world.snapshot["initial_replication_complete"]
                 .as_bool()
                 .unwrap_or(false),
@@ -2976,7 +2972,8 @@ pub fn apply_delta_with_lua(
     let mut property_events =
         super::property_events::prepare_received(lua, ctx, actions, Some(starting_sequence), &hierarchy_events);
     let mut player_events =
-        super::player_lifecycle::prepare(lua, ctx, actions, Some(starting_sequence), shared, &early);
+        super::player_lifecycle::prepare(lua, ctx, actions, Some(starting_sequence), shared, &early,
+            delta["services"]["Players"].as_str());
     let mut collection_events =
         super::collection_events::prepare_received(ctx, actions, Some(starting_sequence), shared, &early.parents, &hierarchy_events);
     let mut attribute_events =
@@ -3011,24 +3008,17 @@ pub fn apply_delta_with_lua(
                 )
         }),
     )?;
-    let (player, loaded, players_service) = {
+    let (player_changed, loaded) = {
         let world = ctx.borrow();
         (
-            world
-                .snapshot
-                .get("local_player")
-                .cloned()
-                .unwrap_or(Json::Null),
+            super::services::live_local_player(&world) != previous_player.as_deref(),
             world.snapshot["initial_replication_complete"]
                 .as_bool()
                 .unwrap_or(false),
-            world.services.get("Players").cloned(),
         )
     };
-    if player != previous_player {
-        if let Some(id) = players_service {
-            emit_property_changed_direct(lua, ctx, &id, "LocalPlayer")?;
-        }
+    if player_changed {
+        fire_local_player_changed(lua, ctx)?;
     }
     if !first_ready {
         fire_replicated_first(lua, ctx)?;
@@ -3412,6 +3402,18 @@ fn clear_received_property_override(node: &mut Node, key: &str) {
     compact_node_data(node);
 }
 
+// The getter resolves the same live player on every Players handle, even
+// when a script kept a handle from before a service remap.
+fn fire_local_player_changed(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
+    let ids = ctx.borrow().nodes.class_ids("Players");
+    for id in ids {
+        if ctx.borrow().nodes.is_live(&id) {
+            emit_property_changed_direct(lua, ctx, &id, "LocalPlayer")?;
+        }
+    }
+    Ok(())
+}
+
 fn fire_replicated_first(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
     if super::lifecycle::replicated_first_ready(&ctx.borrow()) {
         super::services::fire_loading_event(lua, ctx, "FinishedReplicating")?;
@@ -3444,7 +3446,8 @@ pub fn sync_actor_fork_with_lua(
     // nothing here, so the Actor skips planning their property, tag and camera events.
     let listened = super::signals::ids_with_receivers(lua, actor_world);
     let camera_before = super::camera::observe_actor(actor_world, root_world, &listened);
-    let mut player_events = super::player_lifecycle::prepare(lua, actor_world, journal, None, None, &EarlyFields::default());
+    let mut player_events = super::player_lifecycle::prepare(lua, actor_world, journal, None, None,
+        &EarlyFields::default(), root_world.borrow().services.get("Players").map(String::as_str));
     let collection_service = actor_world.borrow().services.get("CollectionService").cloned();
     let mut collection_events = if collection_service.is_some_and(|id| listened.contains(id.as_str())) {
         super::collection_events::prepare(actor_world, journal, None)
@@ -3467,7 +3470,7 @@ pub fn sync_actor_fork_with_lua(
         loaded = actor.snapshot["initial_replication_complete"] != true
             && root.snapshot["initial_replication_complete"] == true;
         first_ready = super::lifecycle::replicated_first_ready(&actor);
-        player_changed = actor.snapshot["local_player"] != root.snapshot["local_player"];
+        player_changed = super::services::live_local_player(&actor) != super::services::live_local_player(&root);
         // Prepare notifications against the old values above, then discard only
         // overlays superseded by accepted receipts. Local journals have no
         // sequence; stale receipts must not undo subsequent script writes.
@@ -3531,10 +3534,7 @@ pub fn sync_actor_fork_with_lua(
     resolve_instance_handle_waiters(lua, actor_world)?;
     super::camera::refresh_after_actor_sync(lua, actor_world, camera_before, journal)?;
     if player_changed {
-        let players = actor_world.borrow().services.get("Players").cloned();
-        if let Some(id) = players {
-            emit_property_changed_direct(lua, actor_world, &id, "LocalPlayer")?;
-        }
+        fire_local_player_changed(lua, actor_world)?;
     }
     if !first_ready {
         fire_replicated_first(lua, actor_world)?;

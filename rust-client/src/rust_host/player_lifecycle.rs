@@ -172,19 +172,19 @@ fn membership(
     id: &str,
     player: &mut Player,
     new: Option<String>,
-    service: Option<&str>,
+    services: [Option<&str>; 2],
     events: &mut Vec<Event>,
 ) {
     if player.parent == new {
         return;
     }
-    if let Some(service) = service {
-        if player.parent.as_deref() == Some(service) {
-            events.push(Event::new(service, "PlayerRemoving", Some(id.into())));
-        }
-        if new.as_deref() == Some(service) {
-            events.push(Event::new(service, "PlayerAdded", Some(id.into())));
-        }
+    // A receipt can replace the service while moving players between
+    // containers. Route each event to the parent at that transition.
+    if let Some(old) = player.parent.as_deref().filter(|p| services.contains(&Some(*p))) {
+        events.push(Event::new(old, "PlayerRemoving", Some(id.into())));
+    }
+    if let Some(next) = new.as_deref().filter(|p| services.contains(&Some(*p))) {
+        events.push(Event::new(next, "PlayerAdded", Some(id.into())));
     }
     player.parent = new;
 }
@@ -336,6 +336,7 @@ pub(super) fn prepare(
     previous: Option<u64>,
     shared: Option<&crate::engine_world_view::SharedProjectedWorldView>,
     early: &world::EarlyFields,
+    incoming_service: Option<&str>,
 ) -> Receipt {
     let state = state(lua, ctx);
     let mut receipt = Receipt {
@@ -373,7 +374,8 @@ pub(super) fn prepare(
         return receipt;
     }
     let mut players = state.borrow().players.clone();
-    let service = ctx.borrow().services.get("Players").cloned();
+    let previous_service = ctx.borrow().services.get("Players").cloned();
+    let services = [previous_service.as_deref(), incoming_service];
     let mut parents = HashMap::new();
     // The shared record is the *final* state of this receipt. Only inherit
     // fields that a later action cannot have supplied or replaced.
@@ -469,7 +471,7 @@ pub(super) fn prepare(
                 }
                 if class == "Player" {
                     let player = players.entry(id.into()).or_default();
-                    membership(id, player, parent, service.as_deref(), &mut events);
+                    membership(id, player, parent, services, &mut events);
                     let character = create_character(index, action);
                     let present = character
                         .as_ref()
@@ -481,7 +483,7 @@ pub(super) fn prepare(
                         player.appearance_loaded = loaded && player.character.is_some();
                     }
                 } else if let Some(mut player) = players.remove(id) {
-                    membership(id, &mut player, None, service.as_deref(), &mut events);
+                    membership(id, &mut player, None, services, &mut events);
                 }
             }
             Some("set" | "set_property") => {
@@ -494,7 +496,7 @@ pub(super) fn prepare(
                             id,
                             player,
                             reference(parent),
-                            service.as_deref(),
+                            services,
                             &mut events,
                         );
                     }
@@ -546,7 +548,7 @@ pub(super) fn prepare(
                 removed.sort();
                 for id in removed {
                     let mut player = players.remove(&id).unwrap();
-                    membership(&id, &mut player, None, service.as_deref(), &mut events);
+                    membership(&id, &mut player, None, services, &mut events);
                 }
             }
             _ => {}
@@ -677,7 +679,7 @@ pub(super) fn local_parent(
             parent: old,
             ..Player::default()
         });
-        membership(id, player, new, service.as_deref(), &mut events);
+        membership(id, player, new, [service.as_deref(), None], &mut events);
     }
     for event in events {
         event.publish(lua, ctx)?;
@@ -714,7 +716,7 @@ mod tests {
         let ctx = Rc::new(RefCell::new(World::from_snapshot(&snapshot, None).unwrap()));
         let lua = Lua::new();
         let receipt = prepare(&lua, &ctx, actions.as_array().unwrap(), Some(1), None,
-            &world::EarlyFields::default());
+            &world::EarlyFields::default(), None);
         assert_eq!(receipt.consumed, HashSet::from([3, 6]));
         assert_eq!(receipt.events[&1][0].explicit_args.as_ref().unwrap()[1], "first");
         assert_eq!(receipt.events[&4][0].explicit_args.as_ref().unwrap()[1], "second");
@@ -745,7 +747,7 @@ mod tests {
             let ctx = Rc::new(RefCell::new(World::from_snapshot(&snapshot, None).unwrap()));
             let lua = Lua::new();
             let receipt = prepare(&lua, &ctx, delta["actions"].as_array().unwrap(), Some(0), shared,
-                &world::EarlyFields::default());
+                &world::EarlyFields::default(), None);
             let names = |index| receipt.events.get(&index).into_iter().flatten()
                 .map(|e| e.name).collect::<Vec<_>>();
             assert_eq!(names(0), ["PlayerAdded"]);
