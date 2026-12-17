@@ -21,7 +21,7 @@ impl Window {
     }
 }
 
-pub(super) type Route = (String, f64, Vec<filter::Filter>);
+pub(super) type Route = (String, f64, Vec<filter::Stage>);
 pub(super) fn upstream(lua: &Lua, ctx: &WorldRef, analyzer: &str) -> Option<Vec<Route>> {
     let links = audio_wiring::audio_inputs(lua, ctx);
     let mut incoming: HashMap<&str, Vec<&str>> = HashMap::new();
@@ -44,7 +44,12 @@ pub(super) fn upstream(lua: &Lua, ctx: &WorldRef, analyzer: &str) -> Option<Vec<
                 }
                 Some("AudioFilter") => {
                     let mut chain = filters.clone();
-                    chain.extend(filter::Filter::read(ctx, src));
+                    chain.extend(filter::Filter::read(ctx, src).map(filter::Stage::Section));
+                    stack.push((src, gain, chain));
+                }
+                Some("AudioTremolo") => {
+                    let mut chain = filters.clone();
+                    chain.extend(filter::Tremolo::read(ctx, src));
                     stack.push((src, gain, chain));
                 }
                 Some("AudioEqualizer") => {
@@ -84,7 +89,14 @@ fn mix(lua: &Lua, ctx: &WorldRef, id: &str, complete: &mut bool) -> mlua::Result
     let mut out = vec![0.; n];
     let mut scratch = Vec::new();
     for (src, gain, filters) in inputs {
-        let warmup = if filters.is_empty() { 0 } else { 2048 };
+        let warmup = if filters
+            .iter()
+            .any(|s| matches!(s, filter::Stage::Section(_)))
+        {
+            2048
+        } else {
+            0
+        };
         let len = n + warmup;
         let dest = if filters.is_empty() {
             &mut out
@@ -128,7 +140,8 @@ fn mix(lua: &Lua, ctx: &WorldRef, id: &str, complete: &mut bool) -> mlua::Result
             }
         }
         if !filters.is_empty() {
-            filter::History::default().apply(&src, &filters, &mut scratch);
+            let first = (ensure_store(lua).clock * RATE).round() - len as f64;
+            filter::History::default().apply(&src, &filters, first, &mut scratch);
             for (sample, filtered) in out.iter_mut().zip(&scratch[warmup..]) {
                 *sample += filtered;
             }

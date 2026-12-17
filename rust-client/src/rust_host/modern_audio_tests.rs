@@ -173,6 +173,71 @@ fn idle_audio_drops_samples_and_the_last_destroyed_player_releases_the_cache() {
 }
 
 #[test]
+fn tremolo_uses_one_clock_for_recording_and_analysis() {
+    let (lua, ctx, _) = setup();
+    lua.load(r#"
+        t=Instance.new("AudioTremolo",audio)
+        a=Instance.new("AudioAnalyzer",audio)
+        rec=Instance.new("AudioRecorder",audio)
+        local function wire(s,d)
+            local w=Instance.new("Wire",audio)
+            w.SourceInstance=s;w.TargetInstance=d
+            assert(w.Connected)
+        end
+        wire(p,t);wire(t,a);wire(t,rec)
+        t.Frequency=100
+        t.Skew=-5
+        t.Square=2
+        assert(t.Frequency==20 and t.Skew==-1 and t.Square==1)
+        assert(not pcall(function() t.Duty=0/0 end))
+        t.Skew=0
+        t.Frequency=5
+        rec:RecordAsync()
+        p:Play()
+    "#).exec().unwrap();
+    super::super::step(&lua, &ctx, 0.047).unwrap();
+    lua.load("assert(a.PeakLevel>.49)").exec().unwrap();
+    super::super::step(&lua, &ctx, 0.053).unwrap();
+    lua.load(r#"
+        assert(a.PeakLevel==0)
+        t.Depth=.5
+        assert(math.abs(a.PeakLevel-.25)<.001)
+        t.Depth=1
+        t.Bypass=true
+        assert(a.PeakLevel>.49)
+        t.Bypass=false
+        t.Duty=0
+        assert(a.PeakLevel>.49)
+        t.Duty=.5
+    "#).exec().unwrap();
+    super::super::step(&lua, &ctx, 0.1).unwrap();
+    lua.load(r#"
+        rec:Stop()
+        assert(a.PeakLevel>.49)
+        t.Square=0
+        local triangle=a.RmsLevel
+        t.Shape=1
+        assert(a.RmsLevel>triangle)
+        t.Skew=1
+        assert(a.RmsLevel<.02)
+        t.Skew=-1
+        assert(a.RmsLevel>.34)
+    "#).exec().unwrap();
+    let mut frames = 0;
+    recording::visit_samples(&lua, |pcm| {
+        frames += pcm.samples.len();
+        for (i, sample) in pcm.samples.iter().enumerate() {
+            if (2400..7200).contains(&i) {
+                assert_eq!(*sample, 0, "frame {i}");
+            } else if i % 32 == 8 {
+                assert!(sample.unsigned_abs() > 16000, "frame {i}");
+            }
+        }
+    });
+    assert_eq!(frames, 9600);
+}
+
+#[test]
 fn equalizer_routes_tone_between_bands_and_records_relative_gain() {
     let (lua, ctx, _) = setup();
     lua.load(r#"

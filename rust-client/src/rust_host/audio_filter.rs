@@ -2,6 +2,103 @@
 //! Coefficients are computed once per pull, never inside the sample loop.
 use super::*;
 
+#[derive(Clone, PartialEq)]
+pub(super) enum Stage {
+    Section(Filter),
+    Tremolo(Tremolo),
+}
+
+fn bounds(key: &str) -> (f64, f64) {
+    match key {
+        "Frequency" => (0.1, 20.),
+        "Skew" => (-1., 1.),
+        _ => (0., 1.),
+    }
+}
+
+pub(super) fn set_tremolo(
+    lua: &Lua,
+    ctx: &WorldRef,
+    id: &str,
+    key: &str,
+    value: Value,
+) -> mlua::Result<bool> {
+    if ctx.borrow().nodes.class_name(id) != Some("AudioTremolo") {
+        return Ok(false);
+    }
+    let (min, max) = bounds(key);
+    let value = number_value(&value)?.clamp(min, max);
+    world::set_property(lua, ctx, id, key, json!(value))?;
+    Ok(true)
+}
+
+#[derive(Clone, PartialEq)]
+pub(super) struct Tremolo {
+    frequency: f64,
+    depth: f64,
+    duty: f64,
+    pivot: f64,
+    shape: f64,
+    square: f64,
+}
+
+impl Tremolo {
+    pub(super) fn read(ctx: &WorldRef, id: &str) -> Option<Stage> {
+        let read = |key, default| {
+            let (min, max) = bounds(key);
+            num(ctx, id, key, default).clamp(min, max)
+        };
+        if flag(ctx, id, "Bypass", false) {
+            return None;
+        }
+        let depth = read("Depth", 1.);
+        let duty = read("Duty", 0.5);
+        if depth == 0. || duty == 0. {
+            return None;
+        }
+        Some(Stage::Tremolo(Self {
+            depth,
+            duty,
+            frequency: read("Frequency", 5.),
+            pivot: (1. + read("Skew", 0.)) * 0.5,
+            shape: read("Shape", 0.),
+            square: read("Square", 0.),
+        }))
+    }
+
+    // Use absolute mixer frames so concurrent consumers agree on phase
+    // without advancing an oscillator on idle ticks or repeated queries.
+    fn apply(&self, first: f64, samples: &mut [f64]) {
+        let step = self.frequency / RATE;
+        for (i, sample) in samples.iter_mut().enumerate() {
+            let phase = ((first + i as f64) * step).rem_euclid(1.);
+            let ramp = if phase < self.pivot {
+                phase / self.pivot
+            } else {
+                (1. - phase) / (1. - self.pivot)
+            };
+            // Warp the triangle so the fraction above half depth is Duty.
+            let edge = 1. - self.duty;
+            let mut wave = if edge == 0. {
+                1.
+            } else if ramp < edge {
+                0.5 * ramp / edge
+            } else {
+                0.5 + 0.5 * (ramp - edge) / self.duty
+            };
+            if self.shape > 0. {
+                let sinusoid = 0.5 - 0.5 * (std::f64::consts::PI * wave).cos();
+                wave += self.shape * (sinusoid - wave);
+            }
+            if self.square > 0. {
+                let flat = if ramp >= edge { 1. } else { 0. };
+                wave += self.square * (flat - wave);
+            }
+            *sample *= 1. - self.depth * wave;
+        }
+    }
+}
+
 pub(super) fn set_equalizer(
     lua: &Lua,
     ctx: &WorldRef,
@@ -46,7 +143,7 @@ impl Filter {
 
     // A flat mid-band gain plus two relative shelves gives unity at
     // default settings and needs no filter state for uniform gain.
-    pub(super) fn equalizer(ctx: &WorldRef, id: &str, chain: &mut Vec<Self>) -> f64 {
+    pub(super) fn equalizer(ctx: &WorldRef, id: &str, chain: &mut Vec<Stage>) -> f64 {
         if flag(ctx, id, "Bypass", false) {
             return 1.;
         }
@@ -58,8 +155,12 @@ impl Filter {
                 .and_then(|v| parse_number_range_payload(&v["$number_range"]))
                 .unwrap_or([400., 4000.]);
             let q = std::f64::consts::FRAC_1_SQRT_2;
-            chain.extend(Self::section(id, 1, lo.clamp(200., 20000.), q, low - mid));
-            chain.extend(Self::section(id, 2, hi.clamp(200., 20000.), q, high - mid));
+            chain.extend(
+                Self::section(id, 1, lo.clamp(200., 20000.), q, low - mid).map(Stage::Section),
+            );
+            chain.extend(
+                Self::section(id, 2, hi.clamp(200., 20000.), q, high - mid).map(Stage::Section),
+            );
         }
         10f64.powf(mid / 20.)
     }
@@ -101,19 +202,39 @@ impl Filter {
 #[derive(Default)]
 pub(super) struct History {
     source: String,
-    filters: Vec<Filter>,
+    filters: Vec<Stage>,
     state: Vec<[f64; 2]>,
 }
 
 impl History {
-    pub(super) fn apply(&mut self, source: &str, filters: &[Filter], samples: &mut [f64]) {
+    pub(super) fn apply(
+        &mut self,
+        source: &str,
+        filters: &[Stage],
+        first: f64,
+        samples: &mut [f64],
+    ) {
         if self.source != source || self.filters != filters {
             source.clone_into(&mut self.source);
             filters.clone_into(&mut self.filters);
-            self.state = vec![[0.; 2]; filters.iter().map(|f| f.count).sum()];
+            let count = filters
+                .iter()
+                .map(|f| match f {
+                    Stage::Section(section) => section.count,
+                    Stage::Tremolo(_) => 0,
+                })
+                .sum();
+            self.state = vec![[0.; 2]; count];
         }
         let mut states = self.state.iter_mut();
-        for filter in filters.iter().rev() {
+        for stage in filters.iter().rev() {
+            let filter = match stage {
+                Stage::Section(filter) => filter,
+                Stage::Tremolo(effect) => {
+                    effect.apply(first, samples);
+                    continue;
+                }
+            };
             let [b0, b1, b2] = filter.b;
             let [a1, a2] = filter.a;
             for [u, v] in states.by_ref().take(filter.count) {

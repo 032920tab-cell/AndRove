@@ -360,7 +360,8 @@ pub(in crate::rust_host::playback) fn record(
                         src.mix(dest, offset as isize);
                     }
                     if !filters.is_empty() {
-                        histories[i].apply(id, filters, &mut scratch[..n]);
+                        let first = (start * RATE).round() + offset as f64;
+                        histories[i].apply(id, filters, first, &mut scratch[..n]);
                         for j in 0..n {
                             mix[j] += scratch[j];
                         }
