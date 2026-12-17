@@ -791,18 +791,11 @@ impl TeleportResolver {
         let _ = crate::session_control::take_teleport_outcome();
         crate::session_control::set_teleport_resolver(true);
         let thread = std::thread::spawn(move || {
-            let mut answered = false;
             while !watching.load(std::sync::atomic::Ordering::SeqCst) {
-                match crate::session_control::peek_teleport() {
-                    Some(request) if !answered => {
-                        let outcome = request_teleport_until_ready(&mut session, &request, user_id, &cancellation)
-                            .map_err(|error| error.to_string());
-                        crate::session_control::set_teleport_outcome(outcome);
-                        answered = true;
-                    }
-                    // A refused teleport was cleared: watch for the next one.
-                    None => answered = false,
-                    Some(_) => {}
+                if let Some((generation, request)) = crate::session_control::unresolved_teleport() {
+                    let outcome = request_teleport_until_ready(&mut session, &request, user_id, &cancellation)
+                        .map_err(|error| error.to_string());
+                    crate::session_control::set_teleport_outcome(generation, outcome);
                 }
                 std::thread::sleep(Duration::from_millis(50));
             }

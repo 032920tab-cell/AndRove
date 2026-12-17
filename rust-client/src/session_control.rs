@@ -280,13 +280,52 @@ impl TeleportRequest {
     }
 }
 
-static TELEPORT: Mutex<Option<TeleportRequest>> = Mutex::new(None);
+type TeleportAnswer = Result<crate::join_coordinator::JoinOutcome, String>;
+
+// A refusal and a new request can both arrive between two resolver polls.
+// Identify requests by generation, even when they have the same place ID.
+#[derive(Default)]
+struct TeleportSlot {
+    generation: u64,
+    request: Option<TeleportRequest>,
+    answer: Option<TeleportAnswer>,
+}
+
+impl TeleportSlot {
+    fn replace(&mut self, request: TeleportRequest) {
+        self.generation = self.generation.wrapping_add(1);
+        self.request = Some(request);
+        self.answer = None;
+    }
+
+    fn unresolved(&self) -> Option<(u64, TeleportRequest)> {
+        if self.answer.is_some() {
+            return None;
+        }
+        Some((self.generation, self.request.clone()?))
+    }
+
+    fn publish(&mut self, generation: u64, answer: TeleportAnswer) {
+        if self.request.is_some() && self.generation == generation && self.answer.is_none() {
+            self.answer = Some(answer);
+        }
+    }
+
+    fn take(&mut self) -> Option<(TeleportRequest, Option<TeleportAnswer>)> {
+        Some((self.request.take()?, self.answer.take()))
+    }
+}
+
+static TELEPORT: Mutex<TeleportSlot> = Mutex::new(TeleportSlot {
+    generation: 0, request: None, answer: None,
+});
 static TELEPORT_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// The game server asked for a teleport: the session ends at its next tick
 /// and the caller joins the destination (`take_teleport`).
 pub fn request_teleport(request: TeleportRequest) {
-    *TELEPORT.lock().unwrap() = Some(request);
+    let mut slot = TELEPORT.lock().unwrap();
+    slot.replace(request);
     TELEPORT_PENDING.store(true, std::sync::atomic::Ordering::SeqCst);
 }
 
@@ -297,13 +336,28 @@ pub fn teleport_pending() -> bool {
 
 /// The requested teleport, once.
 pub fn take_teleport() -> Option<TeleportRequest> {
+    let mut slot = TELEPORT.lock().unwrap();
     TELEPORT_PENDING.store(false, std::sync::atomic::Ordering::SeqCst);
-    TELEPORT.lock().unwrap().take()
+    slot.request.take()
+}
+
+/// Consume the request and its matching answer in one critical section.
+pub fn take_teleport_pair() -> Option<(TeleportRequest, Option<TeleportAnswer>)> {
+    let mut slot = TELEPORT.lock().unwrap();
+    TELEPORT_PENDING.store(false, std::sync::atomic::Ordering::SeqCst);
+    slot.take()
 }
 
 /// The requested teleport, left in place.
 pub fn peek_teleport() -> Option<TeleportRequest> {
-    TELEPORT.lock().unwrap().clone()
+    TELEPORT.lock().unwrap().request.clone()
+}
+
+pub(crate) fn unresolved_teleport() -> Option<(u64, TeleportRequest)> {
+    if !teleport_pending() {
+        return None;
+    }
+    TELEPORT.lock().unwrap().unresolved()
 }
 
 /// A Roblox client asks gamejoin for the destination while it is still in the
@@ -312,7 +366,6 @@ pub fn peek_teleport() -> Option<TeleportRequest> {
 /// failed"). With a resolver running (`join_coordinator::TeleportResolver`),
 /// the session stays until the resolver has an answer.
 static TELEPORT_RESOLVER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-static TELEPORT_OUTCOME: Mutex<Option<Result<crate::join_coordinator::JoinOutcome, String>>> = Mutex::new(None);
 
 pub(crate) fn set_teleport_resolver(on: bool) {
     TELEPORT_RESOLVER.store(on, std::sync::atomic::Ordering::SeqCst);
@@ -334,30 +387,29 @@ pub fn teleport_step() -> TeleportStep {
     if !TELEPORT_RESOLVER.load(std::sync::atomic::Ordering::SeqCst) {
         return TeleportStep::Leave;
     }
-    let mut outcome = TELEPORT_OUTCOME.lock().unwrap();
-    match outcome.as_ref() {
+    let mut slot = TELEPORT.lock().unwrap();
+    match slot.answer.as_ref() {
         None => TeleportStep::Wait,
         Some(Ok(crate::join_coordinator::JoinOutcome::Ready { .. })) => TeleportStep::Leave,
-        Some(other) => {
-            let why = match other {
-                Ok(outcome) => format!("{outcome:?}"),
-                Err(error) => error.clone(),
-            };
-            *outcome = None;
-            drop(outcome);
-            let _ = take_teleport();
-            TeleportStep::Stay(why.chars().take(300).collect())
+        Some(_) => {
+            let Some((_, Some(answer))) = slot.take() else { return TeleportStep::Wait };
+            TELEPORT_PENDING.store(false, std::sync::atomic::Ordering::SeqCst);
+            drop(slot);
+            let report = crate::join_coordinator::teleport_destination(answer, false).err();
+            let reason = report.as_ref().and_then(|r| r["error"].as_str())
+                .unwrap_or("Teleport cancelled.");
+            TeleportStep::Stay(reason.to_owned())
         }
     }
 }
 
-pub(crate) fn set_teleport_outcome(outcome: Result<crate::join_coordinator::JoinOutcome, String>) {
-    *TELEPORT_OUTCOME.lock().unwrap() = Some(outcome);
+pub(crate) fn set_teleport_outcome(generation: u64, outcome: TeleportAnswer) {
+    TELEPORT.lock().unwrap().publish(generation, outcome);
 }
 
 /// The resolver's answer for the last teleport, once.
 pub fn take_teleport_outcome() -> Option<Result<crate::join_coordinator::JoinOutcome, String>> {
-    TELEPORT_OUTCOME.lock().unwrap().take()
+    TELEPORT.lock().unwrap().answer.take()
 }
 
 static CHARACTER_PHYSICS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -379,6 +431,40 @@ pub fn character_physics() -> bool {
 mod teleport_tests {
     use super::TeleportRequest;
     use serde_json::json;
+
+    #[test]
+    fn same_place_retry_between_polls_is_a_new_request() {
+        let mut slot = super::TeleportSlot::default();
+        let request = TeleportRequest::from_info(42, &json!([])).unwrap();
+        slot.replace(request.clone());
+        let (first, _) = slot.unresolved().unwrap();
+        slot.publish(first, Err("refused".into()));
+        assert!(slot.unresolved().is_none());
+        assert!(matches!(slot.take(), Some((_, Some(Err(_))))));
+        slot.replace(request);
+        let (second, _) = slot.unresolved().unwrap();
+        assert_ne!(first, second);
+        slot.publish(first, Err("late".into()));
+        assert!(slot.unresolved().is_some());
+        slot.publish(second, Err("current".into()));
+        slot.publish(second, Err("duplicate".into()));
+        assert!(matches!(slot.take(), Some((_, Some(Err(s)))) if s == "current"));
+        assert!(slot.take().is_none());
+    }
+
+    #[test]
+    fn replaced_and_withdrawn_teleports_discard_delayed_answers() {
+        let mut slot = super::TeleportSlot::default();
+        slot.replace(TeleportRequest::from_info(1, &json!([])).unwrap());
+        let (first, _) = slot.unresolved().unwrap();
+        slot.replace(TeleportRequest::from_info(2, &json!([])).unwrap());
+        slot.publish(first, Err("stale".into()));
+        let (second, request) = slot.unresolved().unwrap();
+        assert_eq!(request.place_id, 2);
+        assert!(matches!(slot.take(), Some((_, None))));
+        slot.publish(second, Err("withdrawn".into()));
+        assert!(slot.answer.is_none());
+    }
 
     #[test]
     fn a_server_teleport_request_keeps_its_credentials_out_of_reports() {

@@ -338,12 +338,11 @@ pub fn run(args: &[String]) -> Result<Value, String> {
                         let mut hops = Vec::new();
                         let mut from_place = allocation.place_id;
                         let mut destination_end = None;
-                        while let Some(request) = crate::session_control::take_teleport() {
+                        while let Some((request, cached)) = crate::session_control::take_teleport_pair() {
                             let mut hop = json!({"teleport": request.summary(),
                                 "from_place": from_place, "previous_stage": live["stage"].clone()});
                             // Requested while the session was still in the source
                             // server; only without that answer is it asked now.
-                            let cached = crate::session_control::take_teleport_outcome();
                             let outcome = budget.resolve(hops.len(), &cancellation, |token| {
                                 cached.unwrap_or_else(|| crate::join_coordinator::request_teleport_until_ready(
                                     &mut session, &request, user_id, token).map_err(safe_session_error))
