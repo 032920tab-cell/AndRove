@@ -3995,6 +3995,10 @@ fn worker(
             Err(mpsc::error::TryRecvError::Empty) => {
                 let result = if stop.load(Ordering::Acquire) {
                     Ok(())
+                } else if world.engine.as_ref().is_some_and(LiveRuntime::owner_stopped) {
+                    // No next world update may arrive to discover a dead VM.
+                    // Keep draining queued disconnects before this idle check.
+                    Err("engine-update-owner-stopped")
                 } else {
                     world
                         .flush_rpc_outbound()
@@ -5885,6 +5889,37 @@ mod tests {
         assert_eq!(summary["destroy_instance_batches_received"], 1);
         assert_eq!(summary["destroyed_instances_received"], 2);
         assert!(world.pending_focus.is_some());
+    }
+
+    #[test]
+    fn idle_worker_detects_vm_failure_without_another_world_packet() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let trust = PublicTrust::from_files(
+            &root.join("inputs/bytecode-signature-v1-public.bin"),
+            &root.join("inputs/bytecode-signature-v1-public.json"),
+        ).unwrap();
+        let mut issued = crate::allocation::test_issued_allocation();
+        issued.game_id = Some("00000000-0000-0000-0000-000000000001".into());
+        let auth = ProgramAuth::for_allocation(&issued, trust).unwrap();
+        let engine = LiveRuntime::new(crate::live_runtime::RuntimeConfig::owned_fixture(""), "idle".into()).unwrap();
+        engine.submit_invalid_delta();
+        let (tx, rx) = mpsc::channel(8);
+        let (effect_tx, mut effects) = mpsc::unbounded_channel();
+        let task = std::thread::spawn(move || worker(
+            auth, issued.user_id, rx, effect_tx, Arc::new(AtomicBool::new(false)),
+            Some(engine), PropertyAcknowledgments::new(), false,
+            Arc::new(Mutex::new(PhysicsOutput::default())),
+        ));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !task.is_finished() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let stopped = task.is_finished();
+        drop(tx);
+        let report = task.join().unwrap();
+        assert!(stopped, "worker waited for more packets after VM exit");
+        assert!(matches!(effects.try_recv(), Ok(Effect::Failed("engine-update-owner-stopped"))));
+        assert_eq!(report["engine_runtime"]["error"], "VM delta sequence missing");
     }
 
     #[test]

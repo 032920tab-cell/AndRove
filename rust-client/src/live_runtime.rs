@@ -1511,6 +1511,16 @@ impl LiveRuntime {
         self.mailbox.update_would_wait()
     }
 
+    // A normal VM shutdown only starts when finish/drop takes ownership.
+    pub(crate) fn owner_stopped(&self) -> bool {
+        self.owner.as_ref().is_some_and(JoinHandle::is_finished)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn submit_invalid_delta(&self) {
+        self.mailbox.push(Frame::Delta(json!({}))).unwrap();
+    }
+
     pub fn new(config: RuntimeConfig, job_id: String) -> Result<Self, String> {
         Self::with_optional_integrity(config, job_id, None)
     }

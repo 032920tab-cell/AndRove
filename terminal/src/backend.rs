@@ -613,10 +613,7 @@ fn join_session(
             }
             // Why the Luau engine stopped, when it did: the session's own error
             // only says that updates could no longer be delivered to it.
-            let engine = &report["engine_runtime"];
-            if let Some(error) = engine["error"].as_str().or(engine["ingest_error"].as_str()) {
-                public["engine_runtime_error"] = json!(error.chars().take(600).collect::<String>());
-            }
+            public["engine_runtime_error"] = runtime_error(&report["engine_runtime"]);
             public["script_catalog"] = report["engine_runtime"]["script_catalog"].clone();
             public["delivery_stage_timings"] = report["engine_runtime"]["delivery_stage_timings"].clone();
             for key in ["frame_stage_timings", "actor_stage_timings"] { public[key] = report["engine_runtime"]["runtime"]["diagnostics"][key].clone(); }
@@ -629,7 +626,6 @@ fn join_session(
             // Which scripts and Luau lines used the VM's time (diagnostics, refreshed once a second).
             for key in ["script_cpu_ms", "lua_hot_lines"] { public[key] = report["engine_runtime"]["runtime"]["diagnostics"][key].clone(); }
             public["script_runtime"] = report["engine_runtime"]["runtime"]["diagnostics"]["script_runtime"].clone();
-            public["engine_runtime_error"] = report["engine_runtime"]["error"].clone();
             if !teleports.is_empty() {
                 public["teleports"] = json!(teleports);
             }
@@ -651,9 +647,25 @@ fn join_session(
     }
 }
 
+#[cfg(any(feature = "embedded-worker", test))]
+fn runtime_error(engine: &Value) -> Value {
+    ["error", "ingest_error"].into_iter()
+        .find_map(|key| engine[key].as_str().filter(|s| !s.trim().is_empty()))
+        .map(|text| Value::String(text.chars().take(600).collect()))
+        .unwrap_or(Value::Null)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn worker_retains_bounded_vm_and_ingest_errors() {
+        assert_eq!(runtime_error(&json!({"error":null,"ingest_error":"delta rejected"})), "delta rejected");
+        assert_eq!(runtime_error(&json!({"error":"VM stopped","ingest_error":"second"})), "VM stopped");
+        assert_eq!(runtime_error(&json!({"error":" ","ingest_error":"é".repeat(701)})), "é".repeat(600));
+        assert!(runtime_error(&Value::Null).is_null());
+    }
+
     #[test]
     fn protocol_handles_eof_bad_json_and_long_frames() {
         assert!(read_frame(&mut &b""[..]).unwrap().is_none());
