@@ -944,6 +944,36 @@ fn triangle_validation_distinguishes_small_faces_from_collapsed_edges() {
 }
 
 #[test]
+fn raycast_and_camera_do_not_fall_through_shared_triangle_edges() -> mlua::Result<()> {
+    let vertices = [[-1.,-1.,0.], [1.,-1.,0.], [1.,1.,0.], [-1.,1.,0.]];
+    for faces in [[[0,1,2], [0,2,3]], [[2,1,0], [0,2,3]]] {
+        let (lua, _) = spatial_test_world(vec![mesh_part("panel", "panel", &vertices, &faces)]);
+        lua.load(r#"
+            local cam = Instance.new("Camera", workspace)
+            local v = Vector3.new
+            local origins = {v(1,2,30), v(7,3,11), v(-3,9,-2), v(10,10,1)}
+            for i=1,128 do origins[#origins+1] = v(i%13+1,i%17+1,i) end
+            for _,o in origins do
+                for _,k in {0,.5,-.25,.875} do
+                    local center = v(k,k,0)
+                    local hit = workspace:Raycast(center+o, -2*o)
+                    assert(hit and hit.Instance == workspace.panel, tostring(o).." seam "..k)
+                    assert((hit.Position-center).Magnitude < .00001)
+                    assert(hit.Normal:Dot(o) > 0)
+                    cam.CFrame = CFrame.new(center+o)
+                    cam.Focus = CFrame.new(center-o)
+                    assert(cam:GetPartsObscuringTarget({center-o}, {})[1] == workspace.panel)
+                    assert(math.abs(cam:GetLargestCutoffDistance({}) - o.Magnitude) < .00001)
+                end
+            end
+            assert(workspace:Raycast(v(1.00001,0,1),v(0,0,-2)) == nil)
+            assert(workspace:Raycast(v(-2,0,0),v(4,0,0)) == nil)
+        "#).exec()?;
+    }
+    Ok(())
+}
+
+#[test]
 fn raycast_and_camera_keep_small_mesh_faces_after_resize() -> mlua::Result<()> {
     let vertices = [[-0.0001,-0.0001,0.], [0.0001,-0.0001,0.], [0.,0.0001,0.]];
     for normalized in [true, false] {

@@ -315,32 +315,33 @@ fn ray_triangle(
         ]
     };
     let dot = |x: [f64; 3], y: [f64; 3]| x[0] * y[0] + x[1] * y[1] + x[2] * y[2];
-    let ab = sub(b, a);
-    let ac = sub(c, a);
-    let p = cross(d, ac);
-    let det = dot(ab, p);
-    // The determinant scales with both edges and the ray direction.
-    // Compare against the products that formed it, not a world-space area.
-    let det_scale = (ab[0]*p[0]).abs() + (ab[1]*p[1]).abs() + (ab[2]*p[2]).abs();
-    if det.abs() <= 16. * f64::EPSILON * det_scale {
+    // Project along the ray's dominant axis. Each edge test then depends
+    // only on its two endpoints, so adjacent triangles agree at a seam.
+    let mut z = if d[0].abs() > d[1].abs() { 0 } else { 1 };
+    if d[2].abs() > d[z].abs() { z = 2; }
+    if d[z] == 0. { return None; }
+    let x = (z + 1) % 3;
+    let y = (z + 2) % 3;
+    let sx = d[x] / d[z];
+    let sy = d[y] / d[z];
+    let project = |point| {
+        let p = sub(point, o);
+        [p[x] - sx*p[z], p[y] - sy*p[z], p[z]]
+    };
+    let [u, v, w] = [a, b, c].map(project);
+    let edge = |p: [f64; 3], q: [f64; 3]| p[0]*q[1] - p[1]*q[0];
+    let (wa, wb, wc) = (edge(v, w), edge(w, u), edge(u, v));
+    if (wa < 0. || wb < 0. || wc < 0.) && (wa > 0. || wb > 0. || wc > 0.) {
         return None;
     }
-    let inv = 1. / det;
-    let offset = sub(o, a);
-    let u = dot(offset, p) * inv;
-    if !(0.0..=1.0).contains(&u) {
+    let det = wa + wb + wc;
+    if det == 0. { return None; }
+    let t = (wa*u[2] + wb*v[2] + wc*w[2]) / (det*d[z]);
+    if !t.is_finite() || t < 0. || t > limit {
         return None;
     }
-    let q = cross(offset, ab);
-    let v = dot(d, q) * inv;
-    if v < 0. || u + v > 1. {
-        return None;
-    }
-    let t = dot(ac, q) * inv;
-    if t < 0. || t > limit {
-        return None;
-    }
-    let mut n = cross(ab, ac);
+    let mut n = cross(sub(b, a), sub(c, a));
+    if dot(n, d) == 0. { return None; }
     let len = n[0].hypot(n[1]).hypot(n[2]);
     if !len.is_finite() || len == 0. {
         return None;
