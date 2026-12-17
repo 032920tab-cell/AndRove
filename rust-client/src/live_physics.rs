@@ -1983,6 +1983,49 @@ impl ColliderMemo {
             .is_some_and(|link| self.supports(&link.part0, floor) || self.supports(&link.part1, floor))
     }
 
+    // The support check only covers the current floor. During a fall, a
+    // different part can enter or leave the path before the next full scan.
+    fn changes_path(&self, id: &str, sim: &LivePhysicsSimulator, fields: Option<&serde_json::Value>) -> bool {
+        let Some(entry) = self.parts.get(id) else { return false };
+        if entry.floor_index == u32::MAX { return false; }
+        let Some(old) = entry.collider.as_deref() else { return false };
+        let t = COLLIDER_REUSE_SECONDS;
+        let near = |center:[f64;3], rotation:[f64;9]| (0..3).all(|i| {
+            let extent = rotation[3*i].abs()*old.half[0] + rotation[3*i+1].abs()*old.half[1]
+                + rotation[3*i+2].abs()*old.half[2];
+            let delta = center[i]-sim.state.center[i];
+            let reach = extent + sim.state.half_size[i] + 0.5;
+            let travel = sim.state.velocity[i]*t;
+            if i==1 {
+                delta >= travel.min(0.) - 0.5*sim.gravity*t*t - reach && delta <= travel.max(0.) + reach
+            } else {
+                delta.abs() <= reach + travel.abs().max(sim.walk_speed*t)
+            }
+        });
+        let previous = || {
+            let rotation = self.welded_rotations.get(&entry.floor_index).copied();
+            if let Some(rotation) = rotation {
+                near(self.mesh_floors[&entry.floor_index].center,rotation)
+            } else if entry.welded_floor {
+                // The simulator can still have the prior scene during a rebind.
+                if entry.floor_index as usize >= sim.surfaces.len() { return true; }
+                let c = sim.surfaces.collider(entry.floor_index);
+                near(c.center,c.rotation)
+            } else {
+                near(old.center,old.rotation)
+            }
+        };
+        let Some(fields) = fields else { return previous() };
+        if fields.get("Parent").is_some() && previous() { return true; }
+        if entry.welded_floor { return false; }
+        ["CFrame","ReplicationPV"].iter().filter_map(|key| fields.get(*key)).any(|value| {
+            let frame = value.get("$cframe").unwrap_or(value);
+            let Some(center) = received_vector_ref(frame.get("position")) else { return previous() };
+            let Some(rotation) = parse_frame_rotation(frame) else { return previous() };
+            (center != old.center || rotation != old.rotation) && (previous() || near(center,rotation))
+        })
+    }
+
     fn queue_floor(&mut self, id: &str) {
         if let Some((key, entry)) = self.parts.get_key_value(id) {
             if (!entry.inherits_motion && entry.floor_index != u32::MAX) || self.floor_members.contains_key(id) {
@@ -3611,6 +3654,8 @@ impl LocalPrediction {
                             if let Some(id) = action["id"].as_str() {
                                 if memo.pair_rules.contains(id) || memo.collider_parents.contains(id)
                                     || memo.terrain_ids.iter().any(|t| t.as_ref()==id)
+                                    || (self.cached_colliders.is_some()
+                                        && self.simulator.as_ref().is_some_and(|s| memo.changes_path(id,s,None)))
                                     || support.is_some_and(|floor| memo.affects_support(id, floor)) {
                                     self.cached_colliders = None;
                                 }
@@ -3623,6 +3668,10 @@ impl LocalPrediction {
                         Some("set") => {
                             let fields = &action["fields"];
                             if action["id"].as_str().is_some_and(|id| memo.pair_rules.contains(id)
+                                || (self.cached_colliders.is_some()
+                                    && (fields.get("CFrame").is_some() || fields.get("ReplicationPV").is_some()
+                                        || fields.get("Parent").is_some())
+                                    && self.simulator.as_ref().is_some_and(|s| memo.changes_path(id,s,Some(fields))))
                                 // Turning collision back on can introduce a floor
                                 // that had no surface index in the last build.
                                 || fields.get("CanCollide").is_some_and(|value| {
@@ -8037,6 +8086,11 @@ mod tests {
             ("Part",json!({"CFrame":{"position":[8,-1,0],"rotation_id":2}}),json!({"Shape":0}),true),
             ("Part",json!({"CFrame":{"position":[8,-1,0],"rotation_id":2}}),json!({"size":[4,2,4]}),true),
             ("Part",json!({"CFrame":{"position":[8,-1,0],"rotation_id":2}}),json!({"shape":0}),true),
+            ("Part",json!({}),json!({"CFrame":{"position":[100,-1,0],"rotation_id":2}}),true),
+            ("Part",json!({"CFrame":{"position":[100,-1,0],"rotation_id":2}}),
+                json!({"ReplicationPV":{"position":[0,-1,0],"rotation_id":2}}),false),
+            ("Part",json!({"CFrame":{"position":[8,-1,0],"rotation_id":2}}),
+                json!({"CFrame":{"$cframe":{"position":[8,-1,0],"rotation_id":32}}}),true),
         ] {
             let mut source = received_world(7.).to_snapshot();
             let nodes = source["nodes"].as_array_mut().unwrap();
@@ -8062,6 +8116,36 @@ mod tests {
             let frame = p.advance(&world.view(),&parents,"1:2",42,7,true,&[],1.14).unwrap().unwrap();
             assert_eq!(frame.grounded,!open,"{fields}: {frame:?}");
         }
+    }
+
+    #[test]
+    fn airborne_prediction_keeps_distant_and_unchanged_poses_cached() {
+        use serde_json::json;
+        let mut source = received_world(7.).to_snapshot();
+        let nodes = source["nodes"].as_array_mut().unwrap();
+        nodes.iter_mut().find(|n| n["id"]=="1:6").unwrap()["properties"]["CFrame"]["$cframe"]["position"] = json!([0,3,0]);
+        nodes.push(json!({"id":"1:8","class_name":"Part","parent":"1:4","properties":{
+            "CanCollide":true,"Size":[12,2,4],"CFrame":{"position":[100,-1,0],"rotation_id":2}}}));
+        let mut world = rove_client_core::world::WorldStore::from_snapshot(&source).unwrap();
+        let mut p = LocalPrediction::default();
+        let parents = test_parents();
+        p.advance(&world.view(),&parents,"1:2",42,7,true,&[],1.).unwrap();
+        for (seq,action) in [
+            (11,json!({"kind":"set","id":"1:8","fields":{"CFrame":{"position":[110,-1,0],"rotation_id":2}}})),
+            (12,json!({"kind":"set","id":"1:7","fields":{"ReplicationPV":{"position":[0,-0.5,0],"rotation_id":2,
+                "decoded_velocities":[[3,0,0],[0,0,0]]}}})),
+            (13,json!({"kind":"remove","id":"1:8"})),
+            (14,json!({"kind":"remove","id":"1:7"})),
+        ] {
+            let mut action = action;
+            action["sequence"] = json!(seq);
+            let actions = json!([action]);
+            world.apply_delta(&json!({"version":1,"delta":true,"sequence":seq,"actions":actions})).unwrap();
+            p.observe_replication(&make_session_record(131,seq,actions));
+            p.advance(&world.view(),&parents,"1:2",42,7,true,&[],1.+(seq-10) as f64*0.01).unwrap();
+            assert_eq!(p.collider_builds,if seq==14 {2} else {1},"{seq}");
+        }
+        assert_eq!(p.geometry.len(),0);
     }
 
     #[test]
