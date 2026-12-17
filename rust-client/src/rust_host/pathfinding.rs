@@ -150,6 +150,8 @@ struct PathRegistryState {
     prune_marker: Option<(usize, u64, Table)>,
     #[cfg(test)]
     handle_probes: usize,
+    #[cfg(test)]
+    registry_visits: usize,
     next_id: u64,
     paths: HashMap<(usize, String), PathRecord>,
     monitor: monitor::Monitor,
@@ -314,6 +316,7 @@ fn held_path_bursts_bound_handle_probes_and_recover_after_gc() -> mlua::Result<(
     let reg = registry(&lua)?;
     let probes = reg.borrow().handle_probes;
     assert_eq!(probes,(32..256).step_by(32).sum::<usize>());
+    assert_eq!(reg.borrow().registry_visits, probes);
     // A collection between periodic sweeps must reclaim dropped handles
     // promptly, without waiting for another 32 creations or the path limit.
     lua.load("kept[257]=service:CreatePath(); kept[258]=service:CreatePath(); kept[258]=nil").exec()?;
@@ -335,12 +338,36 @@ fn held_path_bursts_bound_handle_probes_and_recover_after_gc() -> mlua::Result<(
     Ok(())
 }
 
-fn prune_paths(lua: &Lua, ctx: &WorldRef, reg: &PathRegistry) -> mlua::Result<usize> {
+fn prune_paths(lua: &Lua, ctx: &WorldRef, reg: &PathRegistry) -> mlua::Result<()> {
     let wkey = world_key(ctx);
-    let mut world_count = 0;
+    // The registry length bounds every world's count. Only pay for an
+    // exact count when sweeping or when a world might be at its limit.
+    let marker = {
+        let state = reg.borrow();
+        if state.paths.len() < PRUNE_THRESHOLD_PATHS { return Ok(()); }
+        if let Some((owner,last,table)) = &state.prune_marker {
+            if *owner == wkey && state.paths.len() < MAX_LIVE_PATHS
+                && state.next_id.saturating_sub(*last) < PRUNE_THRESHOLD_PATHS as u64
+                && !table.raw_get::<Value>(1)?.is_nil()
+            {
+                return Ok(());
+            }
+            table.clone()
+        } else {
+            let table = lua.create_table()?;
+            let meta = lua.create_table()?;
+            meta.set("__mode","v")?;
+            table.set_metatable(Some(meta))?;
+            table
+        }
+    };
+    marker.raw_set(1,lua.create_table()?)?;
+    let mut candidate_ids = Vec::new();
     {
         let mut state = reg.borrow_mut();
         let world_borrow = ctx.borrow();
+        #[cfg(test)]
+        { state.registry_visits += state.paths.len(); }
         state.paths.retain(|(owner, id), record| {
             if record.world.strong_count() == 0 {
                 return false;
@@ -349,42 +376,13 @@ fn prune_paths(lua: &Lua, ctx: &WorldRef, reg: &PathRegistry) -> mlua::Result<us
                 return true;
             }
             let live = world_borrow.nodes.is_live(id);
-            world_count += usize::from(live);
+            if live { candidate_ids.push(id.clone()); }
             live
         });
     }
 
+    let mut world_count = candidate_ids.len();
     if world_count >= PRUNE_THRESHOLD_PATHS {
-        // A weak value disappears when Luau clears weak handles. Between
-        // collections, avoid probing every held path on every CreatePath.
-        // Still sweep periodically for detached listeners and incremental
-        // collections, and always before enforcing the hard limit.
-        let marker = {
-            let state = reg.borrow();
-            if let Some((owner,last,table)) = &state.prune_marker {
-                if *owner == wkey && world_count < MAX_LIVE_PATHS
-                    && state.next_id.saturating_sub(*last) < PRUNE_THRESHOLD_PATHS as u64
-                    && !table.raw_get::<Value>(1)?.is_nil()
-                {
-                    return Ok(world_count);
-                }
-                table.clone()
-            } else {
-                let table = lua.create_table()?;
-                let meta = lua.create_table()?;
-                meta.set("__mode","v")?;
-                table.set_metatable(Some(meta))?;
-                table
-            }
-        };
-        marker.raw_set(1,lua.create_table()?)?;
-        let candidate_ids: Vec<String> = reg
-            .borrow()
-            .paths
-            .keys()
-            .filter(|(owner, _)| *owner == wkey)
-            .map(|(_, id)| id.clone())
-            .collect();
         let mut removable = Vec::new();
         #[cfg(test)]
         { reg.borrow_mut().handle_probes += candidate_ids.len(); }
@@ -418,10 +416,13 @@ fn prune_paths(lua: &Lua, ctx: &WorldRef, reg: &PathRegistry) -> mlua::Result<us
                 state.paths.shrink_to_fit();
             }
         }
-        let mut state = reg.borrow_mut();
-        state.prune_marker = Some((wkey,state.next_id,marker));
     }
-    Ok(world_count)
+    let mut state = reg.borrow_mut();
+    state.prune_marker = Some((wkey,state.next_id,marker));
+    if world_count >= MAX_LIVE_PATHS {
+        return Err(err("Path instance limit exceeded"));
+    }
+    Ok(())
 }
 
 fn create_path_instance(
@@ -430,11 +431,8 @@ fn create_path_instance(
     params: AgentParameters,
 ) -> mlua::Result<(String, Value)> {
     let reg = registry(lua)?;
-    let live_for_world = prune_paths(lua, ctx, &reg)?;
+    prune_paths(lua, ctx, &reg)?;
     let wkey = world_key(ctx);
-    if live_for_world >= MAX_LIVE_PATHS {
-        return Err(err("Path instance limit exceeded"));
-    }
 
     let id = {
         let mut state = reg.borrow_mut();
