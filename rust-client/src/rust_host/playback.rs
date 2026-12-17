@@ -1201,6 +1201,7 @@ struct TrackState {
     fade_elapsed: f64,
     fade_duration: f64,
     start_pending: bool,
+    wrapped: bool,
     priority: i32,
     priority_override: bool,
     loop_override: bool,
@@ -2365,26 +2366,42 @@ fn fire_animation_frames(
     include_start: bool,
     work: &mut usize,
 ) -> mlua::Result<()> {
-    let Some(blend) = t.graph_source.as_ref().and_then(|g| g.blend.as_ref()) else {
-        let (from, to, forward) = if let Some(g) = &t.graph_source {
-            let full = timeline["length"].as_f64().unwrap_or(length);
-            (g.window.time(from, full), g.window.time(to, full), forward != g.window.reverse)
-        } else { (from, to, forward) };
+    let Some(graph) = &t.graph_source else {
         for frame in crossed_frames(timeline.keyframes(), from, to, forward, include_start) {
             fire_animation_frame(lua, ctx, t, frame, work)?;
         }
         return Ok(());
     };
-    // Only the dominant input emits events. Prefer the lower stop on ties.
-    let [left, right] = blend.samples(t.parameters.as_deref());
-    let (id, _, window) = if right.1 > left.1 { right } else { left };
-    let Some(clip) = clips.get(id) else { return Ok(()) };
+    let (clip, window) = if let Some(blend) = &graph.blend {
+        // Only the dominant input emits events. Prefer the lower stop on ties.
+        let [left, right] = blend.samples(t.parameters.as_deref());
+        let (id, _, window) = if right.1 > left.1 { right } else { left };
+        let Some(clip) = clips.get(id) else { return Ok(()) };
+        (clip.as_ref(), window)
+    } else { (timeline, graph.window) };
     let Some(full) = clip["length"].as_f64() else { return Ok(()) };
     let duration = window.duration(full);
     if duration <= 0. { return Ok(()); }
-    let frames = |a, b, include| crossed_frames(clip.keyframes(), window.time(a, full),
-        window.time(b, full), forward != window.reverse, include);
-    if blend.independent.is_some() {
+    let mut emit = |a: f64, b: f64, include: bool| -> mlua::Result<()> {
+        let mut segment = |start, end, include| -> mlua::Result<()> {
+            let x = window.time(start, full);
+            let y = window.time(end, full);
+            for frame in crossed_frames(clip.keyframes(), x, y, y >= x, include) {
+                fire_animation_frame(lua, ctx, t, frame, work)?;
+            }
+            Ok(())
+        };
+        // Split only at an interior turn. The arriving leg owns its endpoint.
+        let turn = duration * 0.5;
+        if window.ping_pong && a.min(b) < turn && a.max(b) > turn {
+            segment(a, turn, include)?;
+            segment(turn, b, false)
+        } else {
+            segment(a, b, include)
+        }
+    };
+    let include_start = include_start && !(window.ping_pong && t.wrapped);
+    if let Some(blend) = graph.blend.as_ref().filter(|b| b.independent.is_some()) {
         let mut start = blend.sample_time(from, length, duration);
         if !forward && start == 0. { start = duration; }
         let mut remaining = (to - from).abs();
@@ -2397,20 +2414,15 @@ fn fire_animation_frames(
             let limit = if forward { duration } else { 0. };
             let end = if remaining >= distance { limit }
                 else if forward { start + remaining } else { start - remaining };
-            for frame in frames(start, end, include) {
-                fire_animation_frame(lua, ctx, t, frame, work)?;
-            }
+            emit(start, end, include)?;
             if remaining < distance { return Ok(()); }
             remaining -= distance;
             start = if forward { 0. } else { duration };
-            include = true;
+            include = !window.ping_pong;
         }
     }
     let local = |time| if duration == length { time } else { time / length * duration };
-    for frame in frames(local(from), local(to), include_start) {
-        fire_animation_frame(lua, ctx, t, frame, work)?;
-    }
-    Ok(())
+    emit(local(from), local(to), include_start)
 }
 
 fn fire_animation_frame(
@@ -2689,6 +2701,7 @@ impl UserData for TrackHandle {
                     offset.set(0.);
                 }
                 t.start_pending = true;
+                t.wrapped = false;
                 t.weight = 0.;
                 t.fade_from = t.weight;
                 t.target_weight = weight;
@@ -3058,6 +3071,7 @@ fn animator_load(
         fade_elapsed: 0.,
         fade_duration: 0.,
         start_pending: false,
+        wrapped: false,
         priority: clip
             .as_ref()
             .filter(|_| graph.is_none())
@@ -3931,6 +3945,7 @@ fn advance_tracks(
             }
             playback_event(lua, ctx, &t.id, "DidLoop", vec![])?;
             t.position = if forward { 0. } else { length };
+            t.wrapped = true;
             if let Some(offset) = t.graph_source.as_ref().and_then(|g| g.independent_offset()) {
                 offset.set(offset.get() + if forward { length } else { -length });
                 t.start_pending = false;

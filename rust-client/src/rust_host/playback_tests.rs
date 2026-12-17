@@ -722,6 +722,7 @@ fn animation_response_drives_keyframe_and_marker_signals() {
         fade_elapsed: 0.,
         fade_duration: 0.,
         start_pending: true,
+        wrapped: false,
         priority: 1000,
         priority_override: false,
         loop_override: false,

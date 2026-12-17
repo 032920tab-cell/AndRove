@@ -284,6 +284,9 @@ fn start_blend_expression(lua: &Lua, player: bool, expression: &str) {
         for _,pair in {{"Run",1},{"Idle",0},{"Walk",.5}} do
             local n=node(types.ClipNode)
             n:SetAttribute("AnimationId",pair[1])
+            if bounceRun and pair[1]=="Run" then
+                n:SetAttribute("PlayMode",Enum.AnimationNodePlayMode.PingPong)
+            end
             if sharedWindows then
                 n:SetAttribute("AnimationId","Shared")
                 if pair[1]=="Run" then
@@ -382,9 +385,77 @@ fn blend_inputs_share_clip_but_not_trim_or_direction() {
 }
 
 #[test]
-fn trimmed_reverse_graph_maps_pose_duration_velocity_and_markers() {
-    for player in [false,true] {
+fn ping_pong_blend_crosses_multiple_turns_without_duplicate_events() {
+    for independent in [false,true] {
         let (lua,ctx)=setup();
+        lua.globals().set("bounceRun",true).unwrap();
+        lua.globals().set("unsynced",independent).unwrap();
+        start_blend(&lua);
+        for name in ["Idle","Walk","Run"] {
+            let mut data=clip(4.);
+            if name=="Run" {
+                data["length"]=json!(0.5);
+                data["keyframes"][1]["time"]=json!(0.5);
+                for i in [0,1] {
+                    data["keyframes"][i]["markers"]=json!([{"name":"Step","value":i.to_string()}]);
+                }
+            }
+            complete(&lua,name,data);
+        }
+        lua.load(r#"
+            movement.Looped=true
+            movement:SetParameter("Travel",1)
+            marks={}
+            movement:GetMarkerReachedSignal("Step"):Connect(function(v) table.insert(marks,v) end)
+        "#).exec().unwrap();
+        step(&lua,&ctx,2.75);
+        let sched=lua.app_data_ref::<scheduler::SchedulerRef>().unwrap().clone();
+        let report=scheduler::step(&lua,&sched,std::time::Instant::now(),std::time::Duration::from_secs(1));
+        assert!(report.errors.is_empty());
+        lua.load(r#"
+            assert(table.concat(marks,",")=="0,1,0,1,0,1",table.concat(marks,","))
+            assert(math.abs(joint.Transform.X-2)<.001)
+            joint.Enabled=false
+            animator:ApplyJointVelocities({joint})
+            assert(math.abs(arm.AssemblyLinearVelocity.X+8)<.01)
+        "#).exec().unwrap();
+    }
+}
+
+#[test]
+fn ping_pong_clip_turns_once_at_each_boundary() {
+    for player in [false,true] {
+        let (lua,ctx)=reverse_graph(player,true);
+        step(&lua,&ctx,1.);
+        lua.load("assert(math.abs(joint.Transform.X-2)<.001,tostring(joint.Transform.X))").exec().unwrap();
+        step(&lua,&ctx,1.125);
+        lua.load("assert(m.TimePosition==.125 and math.abs(joint.Transform.X-5.5)<.001)").exec().unwrap();
+        if !player {
+            let sched=lua.app_data_ref::<scheduler::SchedulerRef>().unwrap().clone();
+            let flush=|| {
+                let r=scheduler::step(&lua,&sched,std::time::Instant::now(),std::time::Duration::from_secs(1));
+                assert!(r.errors.is_empty());
+            };
+            flush();
+            lua.load(r#"
+                assert(m.Length==2)
+                assert(table.concat(marks,",")=="3,2,1,2,3",table.concat(marks,","))
+                marks={}
+                m:AdjustSpeed(-1)
+            "#).exec().unwrap();
+            step(&lua,&ctx,1.5);
+            flush();
+            lua.load(r#"
+                assert(table.concat(marks,",")=="3,2,1",table.concat(marks,","))
+                assert(math.abs(joint.Transform.X-3.5)<.001)
+            "#).exec().unwrap();
+        }
+    }
+}
+
+fn reverse_graph(player:bool,ping_pong:bool) -> (Lua,WorldRef) {
+        let (lua,ctx)=setup();
+        lua.globals().set("pingPong",ping_pong).unwrap();
         lua.globals().set("usePlayer",player).unwrap();
         lua.load(r#"
             local g=Instance.new("AnimationGraphDefinition")
@@ -395,6 +466,7 @@ fn trimmed_reverse_graph_maps_pose_duration_velocity_and_markers() {
             n:SetAttribute("TrimStart",.5)
             n:SetAttribute("TrimEnd",1.5)
             n:SetAttribute("Reverse",true)
+            if pingPong then n:SetAttribute("PlayMode",Enum.AnimationNodePlayMode.PingPong) end
             local out=Instance.new("AnimationNodeDefinition",g)
             out.NodeType=Enum.AnimationNodeType.GraphOutput
             local w=Instance.new("ObjectValue",out)
@@ -422,6 +494,13 @@ fn trimmed_reverse_graph_maps_pose_duration_velocity_and_markers() {
             }));
         }
         complete(&lua,"sample",data);
+        (lua,ctx)
+}
+
+#[test]
+fn trimmed_reverse_graph_maps_pose_duration_velocity_and_markers() {
+    for player in [false,true] {
+        let (lua,ctx)=reverse_graph(player,false);
         step(&lua,&ctx,0.25);
         lua.load("assert(math.abs(joint.Transform.X-5)<.001,tostring(joint.Transform.X))").exec().unwrap();
         step(&lua,&ctx,0.875);

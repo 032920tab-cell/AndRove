@@ -49,11 +49,12 @@ pub(super) struct ClipWindow {
     start: f64,
     end: f64,
     pub reverse: bool,
+    pub ping_pong: bool,
 }
 
 impl Default for ClipWindow {
     fn default() -> Self {
-        Self { start: 0., end: f64::INFINITY, reverse: false }
+        Self { start: 0., end: f64::INFINITY, reverse: false, ping_pong: false }
     }
 }
 
@@ -62,6 +63,10 @@ impl ClipWindow {
         let a = &node.attributes;
         let mut w = Self::default();
         w.reverse = a.get("Reverse").map_or(Some(false), Json::as_bool)?;
+        if let Some(mode) = a.get("PlayMode") {
+            w.ping_pong = mode.as_str() == Some("PingPong")
+                || mode.as_i64() == Some(1) || mode["$enum"]["value"].as_i64() == Some(1);
+        }
         if a.get("Trim").map_or(Some(false), Json::as_bool)? {
             w.start = a.get("TrimStart").map_or(Some(0.), Json::as_f64)?.max(0.);
             w.end = a.get("TrimEnd").map_or(Some(f64::INFINITY), Json::as_f64)?;
@@ -71,12 +76,16 @@ impl ClipWindow {
     }
 
     pub fn duration(self, full: f64) -> f64 {
-        (full.min(self.end) - self.start).max(0.)
+        let span = (full.min(self.end) - self.start).max(0.);
+        if self.ping_pong { 2. * span } else { span }
     }
 
     pub fn time(self, position: f64, full: f64) -> f64 {
         let lo = self.start.min(full);
         let hi = self.end.min(full);
+        let position = if self.ping_pong && position > hi - lo {
+            2. * (hi - lo) - position
+        } else { position };
         let t = if self.reverse { hi - position } else { lo + position };
         t.clamp(lo, hi)
     }
