@@ -41,12 +41,13 @@ impl Load {
     ) {
         let flow = sub3(v, air.wind);
         if shape == 1 && geometry::assembly_inertia::is_mesh(ctx, id) {
-            let load = if let Some(surface) = geometry::fluid_surface::Surface::air(&ctx.borrow(), id, rot, half) {
-                Self::mesh(
+            let load = if let Some(surface) = geometry::fluid_surface::Surface::air(&ctx.borrow(), id, half) {
+                Self::surface::<true>(
                     surface.triangles.iter().map(|tri| surface.triangle(tri)),
                     air.density,
+                    &rot,
                     offset,
-                    add3(flow, cross3(w, offset)),
+                    flow,
                     w,
                 )
             } else {
@@ -133,27 +134,38 @@ impl Load {
         }
     }
 
-    // Hull clipping emits outward triangles, unlike editable geometry with
-    // arbitrary winding. Work in part space and rotate only the resultant.
     fn owned_surface(faces:&[[V;3]], density:f64, rot:&[f64;9], offset:V, flow:V, spin:V) -> Option<Self> {
+        Self::surface::<false>(faces.iter().copied().map(Some), density, rot, offset, flow, spin)
+    }
+
+    // Work in part space. Clipped hulls have outward normals, whereas
+    // editable surfaces can have either winding. Accumulate both directions
+    // in one pass when needed, then select by signed volume.
+    fn surface<const BOTH: bool>(
+        triangles: impl ExactSizeIterator<Item=Option<[V;3]>>,
+        density:f64, rot:&[f64;9], offset:V, flow:V, spin:V,
+    ) -> Option<Self> {
+        if triangles.len() > crate::rust_host::editable::MAX_AIR_TRIANGLES {
+            return None;
+        }
         let inv=transpose_mat(rot);
         let flow=mul_mat_vec(&inv,add3(flow,cross3(spin,offset)));
         let spin=mul_mat_vec(&inv,spin);
         let offset=mul_mat_vec(&inv,offset);
-        let mut load=Self::default();
+        let mut loads=[Self::default(),Self::default()];
         let mut volume=0.;
-        for face in faces {
-            let [a,b,c]=*face;
+        for tri in triangles {
+            let face=tri?;
+            let [a,b,c]=face;
             let cross=cross3(sub3(b,a),sub3(c,a));
             volume+=dot3(a,cross);
             if spin==ZERO {
-                // Constant pressure on a translating triangle acts through
-                // its centroid. Back faces need no normalization.
+                // Constant pressure acts through the triangle centroid.
                 let incoming=dot3(flow,cross);
-                if incoming<=0. {continue;}
-                let inv_area2=1./dot3(cross,cross);
-                let factor=0.25*density*incoming*incoming*inv_area2;
-                let force=scale3(cross,-factor);
+                if incoming==0. || (!BOTH && incoming<0.) {continue;}
+                let load=&mut loads[usize::from(incoming<0.)];
+                let factor=0.25*density*incoming*incoming/dot3(cross,cross);
+                let force=scale3(cross,-incoming.signum()*factor);
                 let center=add3(offset,scale3(add3(a,add3(b,c)),1./3.));
                 load.force=add3(load.force,force);
                 load.torque=add3(load.torque,cross3(center,force));
@@ -163,56 +175,23 @@ impl Load {
             } else {
                 let area=len3(cross);
                 if area>0. {
-                    load.face(density,scale3(cross,area.recip()),face,offset,flow,spin);
+                    let normal=scale3(cross,area.recip());
+                    loads[0].face(density,normal,&face,offset,flow,spin);
+                    if BOTH {
+                        loads[1].face(density,scale3(normal,-1.),&face,offset,flow,spin);
+                    }
                 }
             }
         }
-        if !volume.is_finite() || volume<=0. {return None;}
+        if !volume.is_finite() || volume==0. || (!BOTH && volume<0.) {return None;}
+        let [positive,negative]=loads;
+        let mut load=if volume>0. {positive} else {negative};
         load.force=mul_mat_vec(rot,load.force);
         load.torque=mul_mat_vec(rot,load.torque);
         load.moment=mul_mat_vec(rot,load.moment);
         Some(load)
     }
 
-    fn mesh(
-        triangles: impl ExactSizeIterator<Item=Option<[V;3]>>,
-        density: f64,
-        offset: V,
-        flow: V,
-        spin: V,
-    ) -> Option<Self> {
-        // Bound per-substep work. Invalid or oversized surfaces fall back to
-        // the box model without mixing a partial mesh load into the assembly.
-        if triangles.len() > 2048 {
-            return None;
-        }
-        let mut volume = 0.;
-        let mut loads = [Self::default(), Self::default()];
-        for tri in triangles {
-            let points = tri?;
-            let [a, b, c] = points;
-            let cross = cross3(sub3(b, a), sub3(c, a));
-            let area = len3(cross);
-            if area == 0. {
-                continue;
-            }
-            volume += dot3(a, cross);
-            let normal = scale3(cross, area.recip());
-            // Either winding is legal. A face with uniform flow contributes
-            // to only one orientation; a tumbling face can contribute to both.
-            for (index, n) in [normal, scale3(normal, -1.)].into_iter().enumerate() {
-                if !non_zero_vec3(spin) && dot3(n, flow) <= 0. {
-                    continue;
-                }
-                loads[index].face(density, n, &points, offset, flow, spin);
-            }
-        }
-        if !volume.is_finite() || volume == 0. {
-            return None;
-        }
-        let [positive, negative] = loads;
-        Some(if volume > 0. { positive } else { negative })
-    }
 
     fn face(&mut self, density: f64, normal: V, face: &[V], offset: V, flow: V, spin: V) {
         // Normal speed is affine across a flat face. Clip at zero speed
@@ -1370,6 +1349,50 @@ mod checks {
         let skin=received_skin(&w,"bars",[12.,2.,2.]).unwrap();
         assert!(Rc::ptr_eq(&skin,&received_skin(&w,"bars",[12.,2.,2.]).unwrap()));
         assert!(!Rc::ptr_eq(&skin,&received_skin(&w,"bars",[6.,2.,2.]).unwrap()));
+    }
+
+    #[test]
+    fn detailed_mesh_pressure_is_independent_of_tessellation_and_winding() {
+        let vertices = [[-0.5,-0.5,-0.5],[0.5,-0.5,-0.5],[-0.5,0.5,-0.5],[-0.5,-0.5,0.5]];
+        let mut faces = vec![[0,2,1],[0,1,3],[0,3,2],[1,2,3]];
+        let mut points = vertices.to_vec();
+        let mut nodes = vec![];
+        for level in 0..=6 {
+            if level==0 || level==6 {
+                for flip in [false,true] {
+                    let id=format!("m{level}{flip}");
+                    let triangles:Vec<_>=faces.iter().map(|&[a,b,c]|if flip {[a,c,b]} else {[a,b,c]}).collect();
+                    nodes.push(json!({"id":id,"name":id,"parent":"ws","class_name":"MeshPart",
+                        "properties":{"Size":{"$vector3":[2,3,4]},"__MeshCovariance":[1,1,1,0,0,0],
+                            "CollisionGeometry":{"local_scaled":true,"kind":"triangle_mesh",
+                                "vertices":points,"triangles":triangles}}}));
+                }
+            }
+            if level==6 {break;}
+            faces=faces.into_iter().flat_map(|[a,b,c]| {
+                let [x,y,z]=[(a,b),(b,c),(c,a)].map(|(i,j)| {
+                    points.push(scale3(add3(points[i],points[j]),0.5));
+                    points.len()-1
+                });
+                [[a,x,z],[x,b,y],[z,y,c],[x,y,z]]
+            }).collect();
+        }
+        let (lua,_,_)=tests::setup_world(nodes);
+        lua.load(r#"
+            local function read(id,spin)
+                local sensor=Instance.new("FluidForceSensor",workspace[id])
+                return {sensor:EvaluateAsync(Vector3.new(7,-11,19),spin,CFrame.Angles(.3,.2,.4))}
+            end
+            for _,spin in {Vector3.zero,Vector3.new(8,-2,6)} do
+                local ref=read("m0false",spin)
+                for _,id in {"m0true","m6false","m6true"} do
+                    local actual=read(id,spin)
+                    for i=1,3 do
+                        assert((ref[i]-actual[i]).Magnitude<.0001,id.." "..i)
+                    end
+                end
+            end
+        "#).exec().unwrap();
     }
 
     #[test]

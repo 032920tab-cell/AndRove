@@ -499,7 +499,7 @@ pub(in crate::rust_host) fn water_faces(
 // Convex hulls only select existing points. Reuse the collider's vertices.
 pub(in crate::rust_host::editable::mesh) fn air_hull(points: &[V]) -> Option<Vec<[usize;3]>> {
     let faces = hull(points, &mut Budget(250_000)).ok()?;
-    if faces.is_empty() || faces.len() > 2048 { return None; }
+    if faces.is_empty() || faces.len() > MAX_TRIANGLES { return None; }
     let indices: HashMap<_,_> = points.iter().enumerate()
         .map(|(i,p)| (p.map(f64::to_bits),i)).collect();
     let index = |v: V| indices.get(&v.map(f64::to_bits)).copied();

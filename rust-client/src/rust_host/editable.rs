@@ -37,6 +37,7 @@ pub(super) use image::wireframe::forget as forget_wireframe;
 pub(super) use preview::project;
 mod mesh;
 pub(in crate::rust_host) use mesh::water_faces;
+pub(in crate::rust_host) use mesh::MAX_TRIANGLES as MAX_AIR_TRIANGLES;
 use mesh::Mesh;
 
 pub(super) fn is_editable(value: &AnyUserData) -> bool {

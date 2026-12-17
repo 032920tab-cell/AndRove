@@ -75,9 +75,9 @@ impl<'a> Surface<'a> {
     }
 
     pub(in crate::rust_host) fn air(
-        w: &'a world::World, id: &str, rotation: [f64;9], half: V,
+        w: &'a world::World, id: &str, half: V,
     ) -> Option<Self> {
-        Self::from_field(w,id,rotation,half,true)
+        Self::from_field(w,id,crate::rust_host::cframe::IDENTITY_ROT,half,true)
     }
 
     fn from_field(
@@ -112,6 +112,11 @@ impl<'a> Surface<'a> {
     fn vertex(&self, index: &serde_json::Value) -> Option<V> {
         let v = self.vertices.get(index.as_u64()? as usize)?;
         let local = [v[0].as_f64()?, v[1].as_f64()?, v[2].as_f64()?];
+        // Air integration stays in part space; avoid a matrix multiply for
+        // every corner, including shared vertices on tessellated surfaces.
+        if self.rotation == crate::rust_host::cframe::IDENTITY_ROT {
+            return Some(std::array::from_fn(|i| local[i] * self.half[i] * 2.));
+        }
         Some(std::array::from_fn(|i| {
             (0..3)
                 .map(|j| self.rotation[3 * i + j] * local[j] * self.half[j] * 2.)
