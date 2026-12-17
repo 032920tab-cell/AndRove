@@ -2654,7 +2654,7 @@ fn received_surfaces_near(
                             (surfaces.len() <= limit).then_some(())
                         }).is_some()
                     } else {
-                        crate::rust_host::geometry::terrain_grid_colliders(data,limit-start,window,|lo,hi,_| {
+                        crate::rust_host::geometry::terrain_walk_grid(data,limit-start,window,|lo,hi| {
                             if let Some(bounds) = Aabb::new(lo,hi).ok().and_then(Collider::from_aabb) {
                                 surfaces.push(bounds);
                             }
@@ -7546,6 +7546,32 @@ mod tests {
                 {"kind":"set","sequence":12,"id":"1:302","fields":{"Enabled":false}}
             ]})).unwrap();
             check(&world, [30.,4.,0.], [2.,0.5,0.5]);
+        }
+    }
+
+    #[test]
+    fn dense_terrain_collision_merges_equivalent_solids() {
+        use serde_json::json;
+        let mut faces = vec![[0,1,2];32_768];
+        faces.push([2,1,0]);
+        let materials: Vec<_> = (0..65_537).map(|i| if i%2==0 {256} else {1280}).collect();
+        for (geometry,expected) in [
+            (json!({"kind":"triangle_mesh","vertices":[[-10,0,-10],[10,0,-10],[0,0,10]],
+                "triangles":faces}),2),
+            (json!({"kind":"voxel_grid","dimensions":[65537,1,1],
+                "origin":[-8.,-4.,-4.],"cell_size":[0.000244140625,4,8],
+                "materials":materials,"occupancy":vec![true;65537]}),1),
+        ] {
+            let mut source = received_world(7.).to_snapshot();
+            let nodes = source["nodes"].as_array_mut().unwrap();
+            nodes.retain(|n| n["id"]!="1:7");
+            nodes.push(json!({"id":"1:99","class_name":"Terrain","parent":"1:4",
+                "properties":{"CollisionGeometry":geometry}}));
+            let world = rove_client_core::world::WorldStore::from_snapshot(&source).unwrap();
+            let mut p = LocalPrediction::default();
+            let frame = p.advance(&world.view(),&test_parents(),"1:2",42,7,true,&[],1.).unwrap().unwrap();
+            assert!(frame.grounded,"{expected} colliders expected: {frame:?}");
+            assert_eq!(p.simulator.as_ref().unwrap().surfaces.len(),expected);
         }
     }
 

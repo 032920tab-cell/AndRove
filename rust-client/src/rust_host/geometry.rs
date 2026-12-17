@@ -933,7 +933,7 @@ pub(super) fn terrain_snapshot_colliders(
         emit(min, max, material, Some(mesh));
         return true;
     }
-    terrain_grid_colliders(&data, limit, None, |min,max,mat| emit(min,max,mat,None))
+    collect_terrain_grid(&data, limit, None, |mat| mat, |min,max,mat| emit(min,max,mat,None))
 }
 
 // Prediction receives world vertices directly, or normalized vertices
@@ -954,16 +954,33 @@ pub(crate) fn received_terrain_faces(
             if point.iter().any(|x| !x.is_finite() || x.abs()>f32::MAX as f64) { return None; }
         }
     }
+    // Opposite winding and cyclic permutations describe the same
+    // double-sided walk surface. Avoid a hash allocation on small meshes.
+    let mut seen = std::collections::HashSet::<[u32;3],foldhash::fast::RandomState>::default();
     for face in triangles {
         let ids = part_queries::checked_triangle(&points,face,[1.;3]).ok()?;
+        if triangles.len() > 1024 {
+            let mut key = ids.map(|i| i as u32);
+            key.sort_unstable();
+            if !seen.insert(key) { continue; }
+        }
         emit(ids.map(|i| points[i]))?;
     }
     Some(())
 }
 
-pub(crate) fn terrain_grid_colliders(
+// Prediction needs only the solid volume. Keep material boundaries for
+// rigid body contacts, but not for character sweep geometry.
+pub(crate) fn terrain_walk_grid(
     data: &Json, limit: usize, window: Option<([f64;3],f64)>,
-    emit: impl FnMut([f64;3], [f64;3], i32),
+    mut emit: impl FnMut([f64;3], [f64;3]),
+) -> bool {
+    collect_terrain_grid(data, limit, window, |_| (), |lo,hi,()| emit(lo,hi))
+}
+
+fn collect_terrain_grid<T: Copy + Ord>(
+    data: &Json, limit: usize, window: Option<([f64;3],f64)>,
+    group: impl Fn(i32) -> T, emit: impl FnMut([f64;3], [f64;3], T),
 ) -> bool {
     if data["kind"] != "voxel_grid" { return false; }
     let Ok(grid) = snapshot_grid(data) else { return false };
@@ -978,7 +995,7 @@ pub(crate) fn terrain_grid_colliders(
             if occupancy[i].as_bool() != Some(true) { return None; }
             let mat = materials.and_then(|v|material_value(&v[i]).ok()).unwrap_or(common);
             let mat = i32::try_from(mat).unwrap_or(256);
-            (!matches!(mat, terrain_voxels::MATERIAL_AIR | terrain_voxels::MATERIAL_WATER)).then_some(mat)
+            (!matches!(mat, terrain_voxels::MATERIAL_AIR | terrain_voxels::MATERIAL_WATER)).then(|| group(mat))
         }, limit, emit).is_some()
 }
 
