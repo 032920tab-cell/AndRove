@@ -1912,7 +1912,13 @@ impl SurfaceMotion {
         let (spin,_) = component("AssemblyAngularVelocity","RotVelocity",pv.map(|v| v.1));
         // Legacy Velocity is already evaluated at the part, not the assembly COM.
         let center = if at_part { origin } else {
-            center.or_else(|| received_vector(node.property("AssemblyCenterOfMass"))).unwrap_or(origin)
+            center.or_else(|| received_vector(node.property("AssemblyCenterOfMass"))).unwrap_or_else(|| {
+                // Only spinning supports need a lever arm. The packet may
+                // omit the COM even when the shape has an off-center mass.
+                if spin == [0.;3] { origin } else {
+                    crate::owned_part_scene::shape_center(view,node,origin,None)
+                }
+            })
         };
         Self { linear, spin, center }
     }
@@ -3321,7 +3327,8 @@ impl LocalPrediction {
                                 }
                             }
                             if ["ReplicationPV", "AssemblyLinearVelocity", "AssemblyAngularVelocity",
-                                "Velocity", "RotVelocity", "AssemblyCenterOfMass"].iter().any(|key| fields.get(*key).is_some())
+                                "Velocity", "RotVelocity", "AssemblyCenterOfMass", "UnscaledCofm",
+                                "InitialSize", "UnscaledVolume"].iter().any(|key| fields.get(*key).is_some())
                             {
                                 if let Some(id) = action["id"].as_str() { memo.queue_floor(id); }
                             }
@@ -5102,6 +5109,44 @@ mod tests {
                 assert_eq!(frame.velocity[0], speed, "seq {seq}, welded={welded}");
                 assert_eq!(p.collider_builds, 1);
             }
+        }
+    }
+
+    #[test]
+    fn spinning_mesh_floor_refreshes_its_pivot_on_late_mass_data() {
+        use serde_json::json;
+        let mut source = received_world(7.).to_snapshot();
+        let floor = source["nodes"].as_array_mut().unwrap().iter_mut()
+            .find(|n| n["id"]=="1:7").unwrap();
+        floor["class_name"] = json!("MeshPart");
+        floor["properties"]["AssemblyAngularVelocity"] = json!({"$vector3":[0,2,0]});
+        let mut world = rove_client_core::world::WorldStore::from_snapshot(&source).unwrap();
+        let mut p = LocalPrediction::default();
+        let mut parents = test_parents();
+        parents.insert("MeshPart".into(),"BasePart".into());
+        p.advance(&world.view(), &parents, "1:2", 42, 7, true, &[], 1.).unwrap();
+        for (seq, fields, x) in [
+            (11,json!({"InitialSize":{"$vector3":[10,1,10]},"UnscaledVolume":100.,
+                "UnscaledCofm":{"$vector3":[1,0,0]}}),2.),
+            (12,json!({"InitialSize":{"$vector3":[20,1,10]}}),1.),
+            (13,json!({"UnscaledCofm":{"$vector3":[-1,0,0]}}),-1.),
+            (14,json!({"AssemblyCenterOfMass":{"$vector3":[5,-0.5,0]}}),5.),
+            (15,json!({"UnscaledCofm":{"$vector3":[3,0,0]}}),5.),
+        ] {
+            let delta = json!({"version":1,"delta":true,"sequence":seq,"actions":[
+                {"kind":"set","sequence":seq,"id":"1:7","fields":fields}
+            ]});
+            world.apply_delta(&delta).unwrap();
+            p.observe_replication(&SessionRecord {
+                packet_kind:131, world_sequence:seq, world_delta:delta.into(),
+                events:vec![], pings:vec![], tags:vec![], regions:vec![],
+                metadata:vec![], property_changes:vec![],
+            });
+            p.advance(&world.view(), &parents, "1:2", 42, 7, true, &[],
+                1. + (seq-10) as f64 * 0.01).unwrap();
+            let motion = p.collider_memo.floor_motion.values().next().unwrap();
+            assert_eq!(motion.at([0.;3]),[0.,0.,2.*x],"seq {seq}");
+            assert_eq!(p.collider_builds,1);
         }
     }
 

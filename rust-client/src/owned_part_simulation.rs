@@ -2861,6 +2861,37 @@ mod scene_cache_tests {
     }
 
     #[test]
+    fn rotating_wedge_support_uses_inferred_center_for_rope_and_alignment() {
+        let parents = HashMap::from([("Part".into(),"BasePart".into()),
+            ("WedgePart".into(),"BasePart".into())]);
+        for class in ["RopeConstraint","AlignPosition"] {
+            let store = created(json!([
+                {"id":"ws","class_name":"Workspace","properties":{}},
+                {"id":"box","class_name":"Part","parent":"ws","properties":{"Mass":2.}},
+                {"id":"a","class_name":"Attachment","parent":"box","received_creation_complete":true,"properties":{}},
+                {"id":"base","class_name":"WedgePart","parent":"ws","properties":{"Anchored":true,
+                    "Size":{"$vector3":[6,6,6]},"CFrame":{"position":[4,0,0],"rotation_id":2},
+                    "AssemblyAngularVelocity":{"$vector3":[0,0,std::f64::consts::TAU]}}},
+                {"id":"b","class_name":"Attachment","parent":"base","received_creation_complete":true,"properties":{}},
+                {"id":"drive","class_name":class,"parent":"ws","received_creation_complete":true,
+                    "properties":{"Enabled":true,"Attachment0":{"$ref":"a"},"Attachment1":{"$ref":"b"},
+                        "Length":4,"Mode":1,"RigidityEnabled":true,"ApplyAtCenterOfMass":true}}
+            ]));
+            let scene = Scene::build(&store.view(),&parents);
+            let loads = scene.loads(&store.view(),"box",[2.;3]).unwrap();
+            assert_eq!(loads.positions[0].pivot.unwrap().0,[4.,-1.,1.],"{class}");
+            if class == "AlignPosition" {
+                let frame = PartFrame { id:1, position:[4.,0.,0.], rotation:rove_client_core::physics::IDENTITY_ROTATION,
+                    linear:[0.;3], angular:[0.;3] };
+                let out = dynamics::step_traced(&frame,[2.;3],0.25,0.,&loads,&[],&mut |_,_,_| {}).unwrap();
+                for (actual,expected) in out.position.into_iter().zip([3.,-1.,0.]) {
+                    assert!((actual-expected).abs()<0.001,"{out:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn owned_align_position_follows_turning_support_about_assembly_center() {
         let parents = HashMap::from([("Part".into(),"BasePart".into()),
             ("AlignPosition".into(),"Constraint".into())]);

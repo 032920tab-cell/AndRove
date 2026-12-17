@@ -910,14 +910,21 @@ fn support_center(view: &WorldView, node: &ReadOnlyNode, base: crate::character_
     if let Some(center) = node.property("AssemblyCenterOfMass").as_ref().and_then(vec3_ref) {
         return center;
     }
+    shape_center(view,node,base.0,Some(base))
+}
+
+pub(crate) fn shape_center(view: &WorldView, node: &ReadOnlyNode, origin: [f64;3],
+    frame: Option<crate::character_contacts::Frame>) -> [f64;3] {
     let offset = if mesh_class(node.class_name()) {
         size_node(view,node).map(|size| mesh_offset(view,node.id(),size))
     } else if let Some(shape @ (3|4)) = primitive_node(view,node) {
         size_node(view,node).and_then(|size|
             crate::rust_host::frame_phases::local_physics::unit_primitive(size,shape).map(|p|p.0))
     } else { None };
-    offset.map_or(base.0, |p| crate::character_contacts::mul(&base,
-        &(p,rove_client_core::physics::IDENTITY_ROTATION)).0)
+    let Some(offset) = offset.filter(|p| *p != [0.;3]) else { return origin };
+    let Some((_,rotation)) = frame.or_else(|| support_frame(view,node.id())) else { return origin };
+    crate::character_contacts::mul(&(origin,rotation),
+        &(offset,rove_client_core::physics::IDENTITY_ROTATION)).0
 }
 use crate::rust_host::frame_phases::local_physics::AnimationSpring;
 
