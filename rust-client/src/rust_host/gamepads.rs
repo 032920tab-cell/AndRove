@@ -8,6 +8,7 @@ use mlua::Result;
 pub(super) struct Pad {
     pub inputs: BTreeMap<i32, String>,
     pub sticks: [[f64;2];2],
+    pub playback_sticks: [bool; 2],
     pub driving: bool,
     stick: Option<&'static str>,
 }

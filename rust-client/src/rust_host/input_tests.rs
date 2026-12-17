@@ -902,6 +902,48 @@ fn virtual_input_recording_replays_on_timestamps_and_releases_owned_keys() -> ml
 }
 
 #[test]
+fn playback_releases_only_its_own_sticks_and_button_presses() -> mlua::Result<()> {
+    let lua = Lua::new();
+    let ctx = fixture();
+    let _scheduler = install(&lua, &ctx)?;
+    input::update_capabilities(&lua, &json!({"GamepadEnabled":true}))?;
+    lua.globals().set("vim", world::instance(&lua,&ctx,"vim")?)?;
+    lua.globals().set("uis", world::instance(&lua,&ctx,"uis")?)?;
+    let stick = json!({"phase":"change","input_type":"Gamepad3","key_code":"Thumbstick1","position":[0.75,0.,0.]});
+    let button = json!({"phase":"begin","input_type":"Gamepad3","key_code":"ButtonA"});
+    let start = |events: serde_json::Value| -> mlua::Result<Instant> {
+        let tape = json!({"format":"rove.virtual-input","version":1,"duration":1.0,"additionalLuaState":"",
+            "events":[{"time":0.0,"method":"__host","args":[events]}]});
+        lua.globals().set("tape", tape.to_string())?;
+        lua.load("vim:StartPlayingJSON(tape)").exec()?;
+        Ok(input::state(&lua)?.borrow().playback_started_at.unwrap())
+    };
+    let now = start(json!([stick,button]))?;
+    input::step(&lua,&ctx,now,now)?;
+    lua.load(r#"
+        p=Enum.UserInputType.Gamepad3
+        a=Enum.KeyCode.ButtonA
+        assert(uis:IsGamepadButtonDown(p,a))
+    "#).exec()?;
+    input::action(&lua,&ctx,&json!([
+        {"phase":"end","input_type":"Gamepad3","key_code":"ButtonA"},button,
+        {"phase":"change","input_type":"Gamepad3","key_code":"Thumbstick2","position":[0.,1.,0.]}
+    ]))?;
+    lua.load("vim:StopPlaying()").exec()?;
+    let data = input::state(&lua)?;
+    assert_eq!(data.borrow().gamepads[&2].sticks, [[0.,0.],[0.,1.]]);
+    lua.load("assert(uis:IsGamepadButtonDown(p,a))").exec()?;
+    let now = start(json!([stick]))?;
+    input::step(&lua,&ctx,now,now)?;
+    input::action(&lua,&ctx,&json!([stick]))?;
+    input::step(&lua,&ctx,now+Duration::from_secs(2),now)?;
+    assert_eq!(data.borrow().gamepads[&2].sticks[0], [0.75,0.]);
+    let now = start(json!([{"phase":"begin","input_type":"Keyboard","key_code":"W"},button]))?;
+    assert!(input::step(&lua,&ctx,now,now).is_err());
+    lua.load("assert(not uis:IsKeyDown(Enum.KeyCode.W) and uis:IsGamepadButtonDown(p,a))").exec()
+}
+
+#[test]
 fn virtual_input_playback_cancel_releases_only_its_held_key() -> mlua::Result<()> {
     let lua = Lua::new();
     let ctx = fixture();

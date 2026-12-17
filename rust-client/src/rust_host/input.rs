@@ -39,6 +39,7 @@ const INPUT_CAPABILITY_KEYS: [&str; 7] = [
 
 #[derive(Clone)]
 struct Contact {
+    playback: bool,
     driving: bool,
     id: String,
     input_type: String,
@@ -115,7 +116,6 @@ struct InputState {
     playback_cursor: usize,
     playback_additional_state: String,
     playback_last_error: String,
-    playback_owned: BTreeMap<String, Contact>,
     playback_owned_gui_pointer: Option<String>,
     /// Latest world pick under the virtual cursor, refreshed on move/click so
     /// PlayerMouse.Target/Hit and VirtualUser clicks stay coherent.
@@ -653,12 +653,12 @@ fn action_with_origin(
     action: &Json,
     synthetic: bool,
 ) -> mlua::Result<()> {
-    dispatch_batch(lua,ctx,action,synthetic,true)
+    dispatch_batch(lua,ctx,action,synthetic,true,false)
 }
 
 // The focus event already represents these releases on a recording. Do not
 // record them again before the batch containing the original press.
-fn dispatch_batch(lua:&Lua,ctx:&WorldRef,action:&Json,synthetic:bool,record:bool)->mlua::Result<()> {
+fn dispatch_batch(lua:&Lua,ctx:&WorldRef,action:&Json,synthetic:bool,record:bool,playback:bool)->mlua::Result<()> {
     if action
         .get("kind")
         .and_then(Json::as_str)
@@ -975,6 +975,8 @@ fn dispatch_batch(lua:&Lua,ctx:&WorldRef,action:&Json,synthetic:bool,record:bool
                 let pad = s.gamepads.entry(slot).or_default();
                 pad.inputs.entry(code).or_insert_with(|| id.clone());
                 if stick {
+                    pad.playback_sticks[(code-1016) as usize] = playback
+                        && !matches!(state_name.as_str(),"End"|"Cancel");
                     pad.sticks[(code-1016) as usize] = if matches!(state_name.as_str(),"End"|"Cancel") {
                         [0.;2]
                     } else {
@@ -1003,11 +1005,11 @@ fn dispatch_batch(lua:&Lua,ctx:&WorldRef,action:&Json,synthetic:bool,record:bool
                         s.cancelled_contacts.remove(i);
                     }
                 }
-                let (order,previous) = if let Some(contact) = s.contacts.get(&identity) {
-                    (contact.order,contact.pressure)
+                let (order,previous,owned) = if let Some(contact) = s.contacts.get(&identity) {
+                    (contact.order,contact.pressure,contact.playback && playback)
                 } else {
                     s.next_press = s.next_press.saturating_add(1);
-                    (s.next_press,1.)
+                    (s.next_press,1.,playback)
                 };
                 let pressure = if controller.is_some() && matches!(key.as_str(),"ButtonL2"|"ButtonR2") {
                     event["position"][2].as_f64().unwrap_or(previous).clamp(0.,1.)
@@ -1015,6 +1017,7 @@ fn dispatch_batch(lua:&Lua,ctx:&WorldRef,action:&Json,synthetic:bool,record:bool
                 s.contacts.insert(
                     identity,
                     Contact {
+                        playback: owned,
                         driving: driving && (input_type == "Keyboard" ||
                             (controller.is_some() && matches!(key.as_str(), "ButtonL2" | "ButtonR2"))),
                         touch_slot,
@@ -1300,7 +1303,7 @@ fn cancel_devices(lua:&Lua,ctx:&WorldRef,disabled:impl Fn(&str)->bool,only_pad:O
     }
     while !pending.is_empty() {
         let rest=pending.split_off(pending.len().min(MAX_BATCH));
-        dispatch_batch(lua,ctx,&Json::Array(pending),true,record)?;
+        dispatch_batch(lua,ctx,&Json::Array(pending),true,record,false)?;
         pending=rest;
     }
     Ok(())
@@ -2564,7 +2567,6 @@ fn start_playback(lua: &Lua, ctx: &WorldRef, content: &str) -> mlua::Result<()> 
     state.playback_additional_state = additional;
     state.mouse = initial_mouse;
     state.playback_last_error.clear();
-    state.playback_owned.clear();
     state.playback_owned_gui_pointer = None;
     state.playback_started_at = Some(Instant::now());
     Ok(())
@@ -2664,17 +2666,16 @@ fn dispatch_tape_event(lua: &Lua, ctx: &WorldRef, event: &Json) -> mlua::Result<
         .get("VirtualInputManager")
         .cloned()
         .unwrap_or_default();
-    let before = state(lua)?.borrow().contacts.clone();
     let gui_before = state(lua)?.borrow().gui_pointer_target.clone();
     match method {
-        "__host" => action_with_origin(lua, ctx, &json!({"events":args[0]}), true)?,
+        "__host" => dispatch_batch(lua, ctx, &args[0], true, false, true)?,
         "__gui" => action_with_origin(lua, ctx, &args[0], true)?,
         method if VIM_METHODS.contains(&method) => {
             let lua_args = args
                 .iter()
                 .map(|v| decode_tape_value(lua, ctx, v))
                 .collect::<mlua::Result<Vec<_>>>()?;
-            let _ = virtual_method(lua, ctx, &manager, MultiValue::from_vec(lua_args), method)?;
+            let _ = virtual_input(lua, ctx, &manager, MultiValue::from_vec(lua_args), method, true)?;
         }
         _ => {
             return Err(mlua::Error::RuntimeError(
@@ -2682,20 +2683,9 @@ fn dispatch_tape_event(lua: &Lua, ctx: &WorldRef, event: &Json) -> mlua::Result<
             ))
         }
     }
-    let current = state(lua)?.borrow().contacts.clone();
     let gui_current = state(lua)?.borrow().gui_pointer_target.clone();
     let state = state(lua)?;
     let mut state = state.borrow_mut();
-    for (key, contact) in current {
-        if !before.contains_key(&key) {
-            state.playback_owned.insert(key, contact);
-        }
-    }
-    for key in before.keys() {
-        if !state.contacts.contains_key(key) {
-            state.playback_owned.remove(key);
-        }
-    }
     if gui_before.is_none() {
         state.playback_owned_gui_pointer = gui_current;
     } else if gui_current.is_none() {
@@ -2711,22 +2701,29 @@ fn stop_playback(lua: &Lua, ctx: &WorldRef, id: &str, completed: bool) -> mlua::
         if state.playback_started_at.take().is_none() {
             return Ok(());
         }
-        (
-            std::mem::take(&mut state.playback_owned),
-            state.playback_owned_gui_pointer.take(),
-        )
+        // Track ownership on the input itself, not the reusable InputObject
+        // ID. This also covers a tape failing halfway through a host batch.
+        let mut owned = Vec::new();
+        for (identity, contact) in &state.contacts {
+            if contact.playback { owned.push(contact.cancel(identity)); }
+        }
+        for (slot, pad) in &state.gamepads {
+            for (i, &active) in pad.playback_sticks.iter().enumerate() {
+                if active {
+                    owned.push(json!({"phase":"cancel","input_type":format!("Gamepad{}",slot+1),
+                        "key_code":format!("Thumbstick{}",i+1),"position":[0,0,0]}));
+                }
+            }
+        }
+        (owned, state.playback_owned_gui_pointer.take())
     };
     if let Some(gui_id) = owned_gui {
         if state(lua)?.borrow().gui_pointer_target.as_deref() == Some(gui_id.as_str()) {
             let _ = action(lua, ctx, &json!({"kind":"pointer_up","id":gui_id}));
         }
     }
-    for (identity, contact) in owned {
-        if !state(lua)?.borrow().contacts.get(&identity).is_some_and(|current|current.id==contact.id) {
-            continue;
-        }
-        let event=contact.cancel(&identity);
-        let _ = action(lua, ctx, &json!({"events":[event]}));
+    for event in owned {
+        let _ = dispatch_batch(lua, ctx, &Json::Array(vec![event]), true, false, false);
     }
     if completed {
         let additional = state(lua)?.borrow().playback_additional_state.clone();
@@ -3504,6 +3501,12 @@ fn virtual_method(
     args: MultiValue,
     operation: &str,
 ) -> mlua::Result<MultiValue> {
+    virtual_input(lua, ctx, id, args, operation, false)
+}
+
+fn virtual_input(
+    lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue, operation: &str, playback: bool,
+) -> mlua::Result<MultiValue> {
     if !world::is_a(ctx, id, "VirtualInputManager") {
         return Err(mlua::Error::RuntimeError(
             "live VirtualInputManager receiver required".into(),
@@ -3760,7 +3763,7 @@ fn virtual_method(
         }
     }
     let payload = json!({"events":[Json::Object(event)]});
-    let result = action_with_origin(lua, ctx, &payload, true);
+    let result = dispatch_batch(lua, ctx, &payload, true, !playback, playback);
     {
         let s = state(lua)?;
         let mut s = s.borrow_mut();
