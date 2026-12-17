@@ -147,9 +147,47 @@ impl ChildSpeed {
 mod plane;
 
 struct SecondAxis {
-    plane: plane::Plane,
+    plane: Option<plane::Plane>,
     position: f64,
     driver: Option<expression::Formula>,
+}
+
+struct PinDriver {
+    pin: usize,
+    axis: usize,
+    fallback: f64,
+    formula: expression::Formula,
+}
+
+struct MovingPins {
+    drivers: Vec<PinDriver>,
+    points: Vec<[f64; 2]>,
+    order: Vec<usize>,
+    polar: Option<bool>,
+    plane: Option<plane::Plane>,
+}
+
+impl MovingPins {
+    fn refresh(&mut self, params: Option<&mlua::Table>, mut changed: bool) {
+        for d in &self.drivers {
+            let value = d.formula.evaluate(params).filter(|v| v.is_finite()).unwrap_or(d.fallback);
+            let at = &mut self.points[d.pin][d.axis];
+            changed |= *at != value;
+            *at = value;
+        }
+        if !changed { return; }
+        if let Some(polar) = self.polar {
+            self.plane = plane::Plane::moving(&self.points, polar, &mut self.order);
+        } else {
+            // Reorder indices, never clips: their clocks and marker IDs must
+            // survive two pins crossing. Resolve ties in original pin order.
+            self.order.clear();
+            self.order.extend(0..self.points.len());
+            let x = |i:usize| self.points[i][0];
+            self.order.sort_unstable_by(|&a,&b| x(a).total_cmp(&x(b)).then(a.cmp(&b)));
+            self.order.dedup_by(|a,b| x(*a)==x(*b));
+        }
+    }
 }
 
 #[path = "animation_shot.rs"]
@@ -158,6 +196,7 @@ mod shot;
 mod select;
 
 pub(super) struct Blend {
+    moving: Option<Box<std::cell::RefCell<MovingPins>>>,
     selector: Option<Box<select::Selector>>,
     shot: Option<Box<shot::Shot>>,
     pub overlay: bool,
@@ -193,9 +232,12 @@ impl Blend {
             let [(_, base, a), (_, top, b)] = self.stops.as_slice() else { unreachable!() };
             return [(base,1.,*a),(top,if self.subtract { -x } else { x },*b),("",0.,*b)];
         }
+        let mut moving = self.moving.as_ref().map(|pins| pins.borrow_mut());
+        if let Some(pins) = moving.as_mut() { pins.refresh(params, false); }
         if let Some(axis) = &self.second {
             let y = axis.driver.as_ref().and_then(|f| f.evaluate(params)).unwrap_or(axis.position);
-            let mut weights = axis.plane.weights([x,y]);
+            let plane = axis.plane.as_ref().or_else(|| moving.as_ref()?.plane.as_ref());
+            let mut weights = plane.map_or([(0,1.),(0,0.),(0,0.)], |p| p.weights([x,y]));
             // Periodic copies in polar mode can reference the same input.
             for i in 1..3 {
                 for j in 0..i {
@@ -206,21 +248,34 @@ impl Blend {
                     }
                 }
             }
-            return weights.map(|(i,w)| (self.stops[i].1.as_str(),w,self.stops[i].2));
+            return weights.map(|(i,w)| {
+                let index = moving.as_ref().map_or(i, |pins| pins.order[i]);
+                (self.stops[index].1.as_str(),w,self.stops[index].2)
+            });
         }
-        if let [(_, id, w)] = self.stops.as_slice() {
+        let len = moving.as_ref().map_or(self.stops.len(), |p| p.order.len());
+        if len == 1 {
+            let (_,id,w) = &self.stops[0];
             return [(id, 1., *w), (id, 0., *w), (id,0.,*w)];
         }
         // Outside the axis retain both nearest stops. Signed weights
         // extrapolate the pose and still sum to a full track contribution.
-        let i = self.stops.partition_point(|(p,..)| *p <= x).clamp(1, self.stops.len()-1);
-        let (a, left, l) = &self.stops[i-1];
-        let (b, right, r) = &self.stops[i];
+        let (lo,hi,a,b) = if let Some(p) = &moving {
+            let pos = |i:usize| p.points[i][0];
+            let i = p.order.partition_point(|&j| pos(j)<=x).clamp(1,len-1);
+            let (l,r) = (p.order[i-1],p.order[i]);
+            (l,r,pos(l),pos(r))
+        } else {
+            let i = self.stops.partition_point(|(p,..)| *p <= x).clamp(1,len-1);
+            (i-1,i,self.stops[i-1].0,self.stops[i].0)
+        };
+        let (_,left,l) = &self.stops[lo];
+        let (_,right,r) = &self.stops[hi];
         let mix = (x-a)/(b-a);
         // At extreme ratios there is no representable complementary weight.
         // Avoid losing the entire track to infinity or cancellation.
         let mix = if !mix.is_finite() || (1.-mix)+mix <= 0. {
-            if x >= *b { 1. } else { 0. }
+            if x >= b { 1. } else { 0. }
         } else { mix };
         [(left, 1.-mix, *l), (right, mix, *r), ("",0.,*r)]
     }
@@ -483,6 +538,7 @@ impl LocalGraph {
                     let overlay = arithmetic || ty == "OverNode" || shot.is_some();
                     let axis = if selector.is_some() { "Selection" } else if planar { "X" } else if overlay { "Weight" } else { "Position" };
                     let mut points = Vec::new();
+                    let mut pin_drivers = Vec::new();
                     let mut y_driver = None;
                     let mut stops = Vec::new();
                     let mut speeds = Vec::new();
@@ -566,13 +622,15 @@ impl LocalGraph {
                                 _ => return None,
                             }
                         };
+                        let pin_wires = || {
+                            let target = self.nodes.len()+self.outputs.len()+first+ordinal;
+                            let start = self.links.partition_point(|l| l.target<target);
+                            self.links[start..].iter().take_while(move |l| l.target==target)
+                        };
                         let x = if let Some(s)=&mut selector {
                             let index=s.add(link)?;
                             if priority || sequence {
-                                let target=self.nodes.len()+self.outputs.len()+first+ordinal;
-                                let start=self.links.partition_point(|l| l.target<target);
-                                let wires=self.links[start..].iter().take_while(|l| l.target==target);
-                                s.condition(self,node,link,wires)?;
+                                s.condition(self,node,link,pin_wires())?;
                             }
                             window.selection=Some(index);
                             f64::from(index)
@@ -583,22 +641,52 @@ impl LocalGraph {
                                 ("OverNode","Over") | ("AddNode","Additive") | ("SubtractNode","B") => 1.,
                                 _ => return None,
                             }
-                        } else { link.attributes.get(axis)?.as_f64()? };
-                        if planar { points.push([x,link.attributes.get("Y")?.as_f64()?]); }
+                        } else {
+                            let mut point = [0.;2];
+                            let mut wired = [false;2];
+                            for wire in pin_wires() {
+                                let dim = if wire.name == axis { 0 }
+                                    else if planar && wire.name == "Y" { 1 }
+                                    else { return None };
+                                if wired[dim] { return None; }
+                                wired[dim] = true;
+                                formula_budget = formula_budget.checked_sub(1)?;
+                                pin_drivers.push(PinDriver {
+                                    pin: stops.len(), axis: dim,
+                                    fallback: link.attributes.get(&wire.name).map_or(Some(0.),Json::as_f64)?,
+                                    formula: self.formula(wire)?,
+                                });
+                            }
+                            if !wired[0] { point[0] = link.attributes.get(axis)?.as_f64()?; }
+                            if planar && !wired[1] { point[1] = link.attributes.get("Y")?.as_f64()?; }
+                            points.push(point);
+                            point[0]
+                        };
                         stops.push((x, id, window));
                     }
-                    let second = if planar {
-                        let polar = node.attributes.get("InputMode").is_some_and(|v|
+                    let polar = planar && node.attributes.get("InputMode").is_some_and(|v|
                             v.as_str() == Some("Polar") || v.as_i64() == Some(1)
                             || v["$enum"]["value"].as_i64() == Some(1));
+                    let moving = if pin_drivers.is_empty() { None } else {
+                        if planar && points.len()>256 { return None; }
+                        let mut pins = MovingPins {
+                            drivers: pin_drivers, points: std::mem::take(&mut points),
+                            order: Vec::new(), polar: planar.then_some(polar), plane: None,
+                        };
+                        pins.refresh(None,true);
+                        Some(Box::new(std::cell::RefCell::new(pins)))
+                    };
+                    let second = if planar {
                         Some(Box::new(SecondAxis {
-                            plane: plane::Plane::new(points, polar)?,
+                            plane: if moving.is_some() { None } else { Some(plane::Plane::new(points, polar)?) },
                             position: node.attributes.get("Y").map_or(Some(0.),Json::as_f64)?,
                             driver: y_driver,
                         }))
                     } else {
-                        stops.sort_by(|a,b| a.0.total_cmp(&b.0));
-                        if stops.windows(2).any(|w| w[0].0 == w[1].0) { return None; }
+                        if moving.is_none() {
+                            stops.sort_by(|a,b| a.0.total_cmp(&b.0));
+                            if stops.windows(2).any(|w| w[0].0 == w[1].0) { return None; }
+                        }
                         None
                     };
                     let id = stops.first()?.1.clone();
@@ -616,7 +704,7 @@ impl LocalGraph {
                         v.as_str() == Some("Unsynced") || v.as_i64() == Some(1)
                             || v["$enum"]["value"].as_i64() == Some(1)
                     });
-                    let blend = Some(Box::new(Blend { stops, position, driver, independent, speeds, second, overlay, arithmetic, subtract, shot, selector }));
+                    let blend = Some(Box::new(Blend { moving, stops, position, driver, independent, speeds, second, overlay, arithmetic, subtract, shot, selector }));
                     return Some(GraphSource { id, rate, factors, masks, root_mask, blend, window, offset: Default::default() });
                 }
                 _ => return None,

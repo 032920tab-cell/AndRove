@@ -366,6 +366,14 @@ fn start_blend_expression(lua: &Lua, player: bool, expression: &str) {
                 pin:SetAttribute("X",xy[1])
                 pin:SetAttribute("Y",xy[2])
             else pin:SetAttribute("Position",pair[2]) end
+            if livePins and livePins[pair[1]] then
+                for key,formula in livePins[pair[1]] do
+                    local v=Instance.new("AnimationValueNodeDefinition",g)
+                    v.NodeType=Enum.AnimationValueNodeType.Expression
+                    v:SetAttribute("Expression",formula)
+                    wire(pin,key,Instance.new("AnimationValueOutputDefinition",v))
+                end
+            end
             if removedPin==pair[1] then blend:RemoveInputPin(pair[1]) end
         end
         local id=game:GetService("AnimationClipProvider"):RegisterAnimationClip(g)
@@ -378,6 +386,43 @@ fn start_blend_expression(lua: &Lua, player: bool, expression: &str) {
             movement:Play(0)
         end
     "#).exec().unwrap();
+}
+
+#[test]
+fn live_blend_pin_coordinates_follow_track_and_player_parameters() {
+    for player in [false,true] {
+        for planar in [false,true] {
+            let (lua,ctx)=setup();
+            lua.load(if planar {
+                "planar={Idle={0,0},Walk={1,0},Run={0,1}}; livePins={Walk={X='Stride'},Run={Y='Stride'}}"
+            } else {
+                "livePins={Walk={Position='Stride*.5'}}"
+            }).exec().unwrap();
+            start_blend_for(&lua,player);
+            step(&lua,&ctx,0.);
+            for (name,x) in [("Idle",0.),("Walk",4.),("Run",12.)] {
+                complete(&lua,name,clip(x));
+            }
+            if planar {
+                lua.load("movement:SetParameter('Stick', Vector2.new(0,.25))").exec().unwrap();
+            }
+            step(&lua,&ctx,1.);
+            let check=|x:f64| {
+                let actual:f64=lua.load("return joint.Transform.X").eval().unwrap();
+                assert!((actual-x).abs()<0.001,"player={player} planar={planar}: {actual} != {x}");
+            };
+            check(if planar {2.} else {1.});
+            lua.load("movement:SetParameter('Stride',.5)").exec().unwrap();
+            step(&lua,&ctx,0.);
+            check(if planar {4.} else {2.});
+            lua.load("movement:SetParameter('Stride',3)").exec().unwrap();
+            step(&lua,&ctx,0.);
+            check(if planar {2./3.} else {1.5});
+            lua.load("movement:SetParameter('Stride',nil)").exec().unwrap();
+            step(&lua,&ctx,0.);
+            check(if planar {2.} else {1.});
+        }
+    }
 }
 
 #[test]

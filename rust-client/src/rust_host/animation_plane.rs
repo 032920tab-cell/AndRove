@@ -54,17 +54,37 @@ fn boundary(edges: &mut Vec<[usize; 2]>) {
 }
 
 impl Plane {
-    pub fn new(mut points: Vec<Point>, polar: bool) -> Option<Self> {
+    pub fn new(points: Vec<Point>, polar: bool) -> Option<Self> {
+        Self::build(points, polar, None)
+    }
+
+    pub fn moving(points: &[Point], polar: bool, order: &mut Vec<usize>) -> Option<Self> {
+        order.clear();
+        Self::build(points.to_vec(), polar, Some(order))
+    }
+
+    fn build(mut points: Vec<Point>, polar: bool, mut order: Option<&mut Vec<usize>>) -> Option<Self> {
         let count = points.len();
         if !(1..=256).contains(&count) {
             return None;
         }
+        // A moving input may coincide with another for a single frame.
+        // Keep the first pin at each coordinate and map samples back to clips.
+        let mut unique = 0;
         for i in 0..count {
-            points[i] = coordinates(points[i], polar);
-            if points[..i].contains(&points[i]) {
-                return None;
+            let p = coordinates(points[i], polar);
+            if points[..unique].contains(&p) {
+                order.as_ref()?;
+                continue;
             }
+            if let Some(indices) = order.as_mut() {
+                indices.push(i);
+            }
+            points[unique] = p;
+            unique += 1;
         }
+        let count = unique;
+        points.truncate(count);
         if polar {
             for shift in [-2. * TAU, 2. * TAU] {
                 for i in 0..count {
@@ -190,6 +210,17 @@ mod tests {
         check(&p, [0.5, 0.5], &[0., 0., 0., 0., 1.]);
         check(&p, [0.5, 0.25], &[0.25, 0., 0., 0.25, 0.5]);
         check(&p, [-1., 0.25], &[0.75, 0.25, 0., 0., 0.]);
+    }
+
+    #[test]
+    fn moving_pins_remap_after_overlap() {
+        let mut order = vec![99];
+        let p = Plane::moving(&[[0.,0.],[0.,0.],[1.,0.]], false, &mut order).unwrap();
+        assert_eq!(order, [0,2]);
+        check(&p, [0.75,0.], &[0.25,0.75]);
+        let p = Plane::moving(&[[0.,1.],[TAU,1.]], true, &mut order).unwrap();
+        assert_eq!(order, [0]);
+        check(&p, [0.,1.], &[1.]);
     }
 
     #[test]
