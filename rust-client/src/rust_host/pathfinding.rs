@@ -180,9 +180,9 @@ pub(super) fn forget(lua: &Lua, ctx: &WorldRef, id: &str) {
     state.paths.remove(&(world_key(ctx), id.to_owned()));
     if state.paths.is_empty() {
         state.monitor = monitor::Monitor::default();
-        if state.paths.capacity() > 16 {
-            state.paths.shrink_to_fit();
-        }
+    }
+    if state.paths.capacity() > state.paths.len().saturating_mul(4).max(16) {
+        state.paths.shrink_to_fit();
     }
 }
 

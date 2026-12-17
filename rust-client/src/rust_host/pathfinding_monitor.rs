@@ -4,6 +4,9 @@ use super::*;
 
 const INTERVAL: f64 = 0.1;
 const CHECKS_PER_FRAME: usize = 2;
+// Receiver lookups are much cheaper than rebuilding navigation geometry.
+// Still cap them separately when a whole crowd disconnects at once.
+const CANDIDATES_PER_FRAME: usize = 64;
 const MAX_SHARED_SCANS: usize = 8;
 type PathKey = (usize, String);
 
@@ -61,6 +64,61 @@ impl Block {
         }
         (blocked, cleared)
     }
+}
+
+#[test]
+fn dropped_routes_do_not_delay_live_npcs_or_pin_the_queue() -> mlua::Result<()> {
+    use crate::rust_host::scheduler;
+    use std::time::{Duration,Instant};
+    for destroy in [true,false] {
+        let (lua, ctx, sched) = crate::rust_host::pathfinding_tests::setup();
+        let tick = || -> mlua::Result<()> {
+            refresh(&lua,&ctx,0.12)?;
+            let report = scheduler::step(&lua,&sched,Instant::now(),Duration::from_millis(50));
+            assert!(report.errors.is_empty(),"{:?}",report.errors);
+            Ok(())
+        };
+        lua.load(r#"
+            local t=workspace.Terrain
+            t:FillBlock(CFrame.new(0,-2,0),Vector3.new(64,4,16),Enum.Material.Grass)
+            paths,listeners,hits={},{},{}
+            for i=1,40 do
+                local p=game:GetService("PathfindingService"):CreatePath({AgentCanJump=false})
+                p:ComputeAsync(Vector3.new(-24,1,0),Vector3.new(24,1,0))
+                assert(p.Status==Enum.PathStatus.Success)
+                listeners[i]=p.Blocked:Connect(function(k) hits[i]=k end)
+                paths[i]=p
+            end
+            t:FillBlock(CFrame.new(0,-2,0),Vector3.new(16,4,16),Enum.Material.Air)
+        "#).exec()?;
+        tick()?;
+        let reg=registry(&lua)?;
+        let survivors=lua.create_table()?;
+        for (_,id) in reg.borrow().monitor.pending.iter().rev().take(2) {
+            survivors.set(id.trim_start_matches("__path_").parse::<usize>().unwrap(),true)?;
+        }
+        lua.globals().set("survivors",survivors)?;
+        lua.globals().set("destroy",destroy)?;
+        lua.load(r#"
+            for i,p in paths do
+                if survivors[i] then assert(not hits[i])
+                elseif destroy then p:Destroy()
+                else listeners[i]:Disconnect() end
+            end
+        "#).exec()?;
+        tick()?;
+        lua.load("for i in survivors do assert(hits[i], 'delayed NPC '..i) end").exec()?;
+        let state=reg.borrow();
+        assert!(state.monitor.pending.is_empty());
+        assert!(state.monitor.scans.is_empty());
+        assert!(state.monitor.pending.capacity()<=16);
+        if destroy { assert!(state.paths.capacity()<=16); }
+        drop(state);
+        lua.load("for i in survivors do listeners[i]:Disconnect() end").exec()?;
+        tick()?;
+        assert_eq!(reg.borrow().monitor.storage_bytes(world_key(&ctx)),0);
+    }
+    Ok(())
 }
 
 #[test]
@@ -348,6 +406,7 @@ pub(super) struct Monitor {
     #[cfg(test)]
     route_scans: usize,
     pending: std::collections::VecDeque<PathKey>,
+    batch_checks: usize,
     scan_epoch: u64,
     scans: std::collections::VecDeque<PathKey>,
 }
@@ -429,6 +488,8 @@ impl Monitor {
     pub(super) fn storage_bytes(&self, owner: usize) -> usize {
         if self.world != owner { return 0; }
         self.rigs.as_ref().map_or(0, |rigs| rigs.storage_bytes())
+            + self.pending.capacity() * std::mem::size_of::<PathKey>()
+            + self.pending.iter().map(|(_,id)| id.capacity()).sum::<usize>()
             + self.scans.capacity() * std::mem::size_of::<PathKey>()
             + self.scans.iter().map(|(_,id)| id.capacity()).sum::<usize>()
     }
@@ -533,6 +594,8 @@ pub(in crate::rust_host) fn refresh(lua: &Lua, ctx: &WorldRef, elapsed: f64) -> 
             if ids.is_empty() {
                 monitor.cursor = None;
                 monitor.rigs = None;
+                monitor.pending = Default::default();
+                monitor.scans = Default::default();
                 return Ok(());
             }
             let world = ctx.borrow();
@@ -561,25 +624,37 @@ pub(in crate::rust_host) fn refresh(lua: &Lua, ctx: &WorldRef, elapsed: f64) -> 
                 }
             }
             monitor.pending.make_contiguous().sort_unstable();
+            monitor.batch_checks = 0;
         }
     }
     // Finish each batch before starting another. Busy scenes cannot starve
     // paths at the tail of the queue, nor trigger unbounded work in one frame.
-    for _ in 0..CHECKS_PER_FRAME {
+    let mut checked = 0;
+    for _ in 0..CANDIDATES_PER_FRAME {
         let Some(key) = reg.borrow_mut().monitor.pending.pop_front() else {
             break;
         };
         if !ctx.borrow().nodes.is_live(&key.1)
-            || !reg.borrow().paths.contains_key(&key)
+            || !reg.borrow().paths.get(&key).is_some_and(|p| p.status == PathStatusKind::Success)
             || !(signals::has_receivers(lua, ctx, &key.1, "Blocked")?
                 || signals::has_receivers(lua, ctx, &key.1, "Unblocked")?)
         {
             continue;
         }
         check_route(lua, ctx, &key, 1, true)?;
+        checked += 1;
+        if checked == CHECKS_PER_FRAME { break; }
     }
     let mut state = reg.borrow_mut();
-    if state.monitor.pending.is_empty() { state.monitor.scans.clear(); }
+    let monitor = &mut state.monitor;
+    monitor.batch_checks += checked;
+    if monitor.pending.is_empty() {
+        monitor.scans.clear();
+        // Keep capacity for a busy crowd, release it after mass departures.
+        if monitor.pending.capacity() > (monitor.batch_checks * 4).max(16) {
+            monitor.pending.shrink_to(monitor.batch_checks.max(16));
+        }
+    }
     Ok(())
 }
 
