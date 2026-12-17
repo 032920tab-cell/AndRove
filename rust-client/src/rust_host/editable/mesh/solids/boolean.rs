@@ -451,7 +451,10 @@ fn async_method(lua: &Lua, ctx: &WorldRef, _: &str, name: &str) -> Result<Option
 }
 
 // Received collision pieces retain points but not face connectivity.
-pub(in crate::rust_host) fn water_faces(pieces: &[Vec<V>]) -> Option<Box<[[V;3]]>> {
+pub(in crate::rust_host) fn water_faces(
+    pieces: &[Vec<V>],
+    mut candidates: impl FnMut(V, V, f64, &mut Vec<usize>) -> Option<()>,
+) -> Option<Box<[[V;3]]>> {
     let mut budget = Budget(250_000);
     let mut solids = Vec::new();
     for points in pieces {
@@ -463,10 +466,13 @@ pub(in crate::rust_host) fn water_faces(pieces: &[Vec<V>]) -> Option<Box<[[V;3]]
     // disappear; coincident exterior patches belong to the earlier piece.
     // Keep disjoint pieces intact and never rebuild a growing union tree.
     let mut faces = Vec::new();
+    let mut nearby = Vec::new();
     for (i, &((lo, hi), ref surface, _)) in solids.iter().enumerate() {
-        budget.spend(solids.len()).ok()?;
+        candidates(lo, hi, EPS, &mut nearby)?;
+        budget.spend(nearby.len()).ok()?;
         let mut skin = None;
-        for (j, ((min, max), other, tree)) in solids.iter().enumerate() {
+        for &j in &nearby {
+            let ((min, max), other, tree) = &solids[j];
             if i == j || (0..3).any(|k| hi[k] < min[k]-EPS || max[k] < lo[k]-EPS) {
                 continue;
             }

@@ -1567,6 +1567,35 @@ fn triangulated_boxes_skip_redundant_edge_axes() {
 }
 
 #[test]
+fn sparse_compound_surfaces_fit_the_clipping_budget() {
+    for axis in 0..3 {
+        let mesh = FixedGeometry::from_hulls((0..600).map(|i| {
+            (0..8).map(|j| {
+                let mut p = std::array::from_fn(|k| if j & (1 << k) == 0 { -1. } else { 1. });
+                p[axis] += 4. * i as f64;
+                p
+            }).collect()
+        }).collect());
+        assert_eq!(mesh.water_faces().map(|f| f.len()), Some(7200), "axis {axis}");
+    }
+}
+
+#[test]
+fn clipped_compound_cache_covers_new_triangles() {
+    let mesh = FixedGeometry::from_hulls([0,1].map(|axis| {
+        (0..8).map(|j| std::array::from_fn(|k| {
+            let half = if k == axis { 4. } else { 1. };
+            if j & (1 << k) == 0 { -half } else { half }
+        })).collect()
+    }).into());
+    let reserved = mesh.cache_reservation();
+    let faces = mesh.water_faces().unwrap();
+    assert!(faces.len() > 24);
+    assert!(reserved >= mesh.bytes() + std::mem::size_of_val(faces));
+    assert_eq!(reserved, mesh.cache_reservation());
+}
+
+#[test]
 fn compound_edge_search_stops_at_shared_work_limit() {
     let bars = FixedGeometry::from_hulls((0..32).map(|i| {
         let (s,c) = (i as f64 * 0.07).sin_cos();
@@ -1787,7 +1816,13 @@ impl FixedGeometry {
     pub(in crate::rust_host) fn water_faces(&self) -> Option<&[[V3;3]]> {
         self.1.get_or_init(|| {
             let Geometry::Hulls(pieces) = &self.0.geometry else { return None };
-            crate::rust_host::editable::water_faces(pieces)
+            let mut work = 0;
+            let mut index = PieceIndex::new(&self.0, &self.0, &mut work).ok()?;
+            crate::rust_host::editable::water_faces(pieces, |low, high, margin, ids| {
+                ids.clear();
+                ids.extend(index.query(Bounds { low, high }, margin, pieces.len(), &mut work).ok()?);
+                Some(())
+            })
         }).as_deref()
     }
     pub(in crate::rust_host) fn query_mesh(ctx: &WorldRef, id: &str, work: &mut usize)
@@ -2066,13 +2101,17 @@ impl FixedGeometry {
         if matches!(target.geometry,Geometry::Primitive(_)){return None}
         Some(Self(target, Default::default(), None))
     }
-    // The hull surface is lazy. Reserve its worst-case storage before
-    // insertion so cache removal charges the same amount after first use.
+    // Charge the same amount on cache insertion and removal. A single hull
+    // can remain lazy, but clipping multiple hulls can create new vertices
+    // and invalidate the original 2V - 4 bound.
     pub(in crate::rust_host) fn cache_reservation(&self) -> usize {
         let Geometry::Hulls(pieces) = &self.0.geometry else { return self.bytes(); };
-        // A triangulated convex hull with V vertices has 2V - 4 faces.
-        let faces = pieces.iter().map(|p| (2 * p.len()).saturating_sub(4)).sum::<usize>();
-        self.bytes() + faces.min(16384) * std::mem::size_of::<[V3;3]>()
+        let faces = match pieces.as_slice() {
+            [] => 0,
+            [p] => (2 * p.len()).saturating_sub(4).min(16384),
+            _ => self.water_faces().map_or(0, |f| f.len()),
+        };
+        self.bytes() + faces * std::mem::size_of::<[V3;3]>()
     }
 
     pub(in crate::rust_host) fn bytes(&self)->usize {
