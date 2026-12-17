@@ -673,7 +673,12 @@ pub(super) fn fixed_cast(
         if let Some((_, local)) = local_mesh {
             // Reverse the translation in the moving mesh's frame. Transform
             // the contact back at impact, not at the start of the flight.
-            let mut source = relative_to(body, other);
+            // Near quarter turns the broad phase rounds a box to its
+            // world bounds. Recover its authored pose for a close fit.
+            let exact = if col.shape == 1 {
+                posed(ctx,&col.id,col.shape | ROTATED,col.bounds)
+            } else { None };
+            let mut source = relative_to(body, exact.as_ref().unwrap_or(other));
             if other.shape != 0 {
                 if let Some((mut face, depth)) = overlap_face(&source, local) {
                     face.normal = scale3(mul_mat_vec(&body.rotation, face.normal), -1.);
@@ -689,6 +694,14 @@ pub(super) fn fixed_cast(
             }
             let reverse = scale3(mul_mat_vec(&transpose_mat(&body.rotation), dir), -1.);
             let start = source.position;
+            let world_hit = |travel:f64, mut face:summaries::Face, depth:f64| {
+                face.normal = scale3(mul_mat_vec(&body.rotation, face.normal), -1.);
+                face.point = add3(
+                    add3(body.position, scale3(dir, travel)),
+                    mul_mat_vec(&body.rotation, face.point),
+                );
+                (travel.max(0.), face, depth)
+            };
             for retreat in [0., 1e-3, 0.05, 0.35] {
                 source.position = sub3(start, scale3(reverse, retreat));
                 match local.cast(&source, scale3(reverse, distance + retreat)) {
@@ -700,13 +713,19 @@ pub(super) fn fixed_cast(
                         }
                         let travel = d - retreat;
                         source.position = add3(start, scale3(reverse, travel));
-                        let mut face = box_contact::mesh_face(&source, local, point, n);
-                        face.normal = scale3(mul_mat_vec(&body.rotation, face.normal), -1.);
-                        face.point = add3(
-                            add3(body.position, scale3(dir, travel)),
-                            mul_mat_vec(&body.rotation, face.point),
-                        );
-                        return Some((travel.max(0.), face, (-travel).max(0.) * closing));
+                        let face = box_contact::mesh_face(&source, local, point, n);
+                        return Some(world_hit(travel, face, (-travel).max(0.) * closing));
+                    }
+                    Ok(Some(_)) if retreat == 0. => {
+                        // Transforming float velocities back into mesh space
+                        // leaves a small transverse component. Ignore it only
+                        // when the entire drift stays below contact tolerance.
+                        let slide = reverse.map(|v| if v.abs() < 1e-7 && v.abs()*distance < 1e-6 {
+                            0.
+                        } else { v });
+                        if let Ok(hit) = spin::sliding_mesh(&source,local,None,slide,distance) {
+                            return hit.map(|(d,face,depth)| world_hit(d,face,depth));
+                        }
                     }
                     _ => continue,
                 }

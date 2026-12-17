@@ -133,6 +133,8 @@ impl Bounds {
                 let tolerance = if matches!((moving,fixed),(Piece::Triangle(_),Piece::Triangle(_))) {
                     let magnitude = dot3(axis.map(f64::abs),low.map(f64::abs));
                     (magnitude*f32::EPSILON as f64).clamp(1e-12,2e-5)
+                } else if matches!((moving,fixed),(Piece::Primitive(_),Piece::Triangle(_))) {
+                    STALL_CONTACT_EPS
                 } else { 1e-12 };
                 if dot3(axis,delta) < -tolerance { continue; }
                 // Coplanar sheets support either sign. Only skip them when

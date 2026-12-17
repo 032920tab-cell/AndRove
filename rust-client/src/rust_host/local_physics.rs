@@ -15050,6 +15050,56 @@ mod tests {
     }
 
     #[test]
+    fn moving_baked_channel_hits_fixed_part_while_sliding() {
+        let (lua, _world, sched) = setup_world(vec![]);
+        lua.load(r#"
+            workspace.Gravity=0
+            local g=game:GetService("GeometryService")
+            reports={}
+            for i,angle in {0,math.pi/2,.47} do
+                local model=Instance.new("Model")
+                local function tile(x,y,w,h)
+                    local p=Instance.new("Part",model)
+                    p.Size=Vector3.new(w,h,4)
+                    p.Position=Vector3.new(x,y,0)
+                end
+                tile(0,-1,12,1)
+                tile(0,1,12,1)
+                tile(.5,0,1,1)
+                local channel=g:BakeToMeshAsync(model)
+                local frame=CFrame.new(0,32,40*i)*CFrame.Angles(0,0,angle)
+                channel.CFrame=frame*channel.CFrame
+                channel.Anchored=false
+                channel.Parent=workspace
+                channel.CustomPhysicalProperties=PhysicalProperties.new(1,0,1)
+                local stop=Instance.new("Part",workspace)
+                stop.Size=Vector3.one
+                stop.Anchored=true
+                stop.CFrame=frame*CFrame.new(-2.5,0,0)
+                stop.CustomPhysicalProperties=channel.CustomPhysicalProperties
+                channel:BindToCollisionSummaries(function(rows)
+                    for _,row in rows do
+                        if row.Part1==stop and row.Normal:Dot(frame.RightVector)>.999 then
+                            reports[i]=row.Area
+                        end
+                    end
+                end)
+                local start=channel.Position
+                channel.AssemblyLinearVelocity=-frame.RightVector*1200
+                workspace:StepPhysics(1/240,{channel})
+                local v=frame:VectorToObjectSpace(channel.AssemblyLinearVelocity)
+                local delta=frame:VectorToObjectSpace(channel.Position-start)
+                assert((v-Vector3.xAxis*1200).Magnitude<.1,i..": velocity "..tostring(v))
+                assert((delta-Vector3.xAxis).Magnitude<.001,i..": travel "..tostring(delta))
+                assert(channel.AssemblyAngularVelocity.Magnitude<.1)
+            end
+        "#).exec().unwrap();
+        let result = scheduler::step(&lua, &sched, Instant::now(), Duration::from_millis(50));
+        assert!(result.errors.is_empty());
+        lua.load("for i=1,3 do assert(reports[i] and math.abs(reports[i]-1)<.001,i..': '..tostring(reports[i])) end").exec().unwrap();
+    }
+
+    #[test]
     fn sliding_on_baked_floor_reports_wall_impact_in_same_mesh() {
         let (lua, _world, sched) = setup_world(vec![]);
         lua.load(r#"
