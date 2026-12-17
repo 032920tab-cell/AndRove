@@ -423,7 +423,44 @@ fn alternating_routes_reuse_searches_without_reusing_recomputed_sources() -> mlu
         end
     "#).exec()?;
     assert!(storage_bytes(&lua,&ctx)>before);
-    assert!(reg.borrow().queries.is_empty());
+    let state = reg.borrow();
+    assert_eq!(state.queries.len(),2);
+    assert!(state.queries.iter().all(|q|
+        state.paths[&q.key].status == PathStatusKind::NoPath));
+    Ok(())
+}
+
+#[test]
+fn blocked_route_retries_notice_opening_and_closing_a_passage() -> mlua::Result<()> {
+    let (lua,_ctx,_sched) = super::pathfinding_tests::setup();
+    lua.load(r#"
+        local floor=Instance.new("Part",workspace)
+        floor.Anchored=true
+        floor.Size=Vector3.new(128,1,20)
+        floor.Position=Vector3.new(0,-.5,0)
+        wall=Instance.new("Part",workspace)
+        wall.Anchored=true
+        wall.Size=Vector3.new(6,32,40)
+        wall.Position=Vector3.new(0,14,0)
+        local service=game:GetService("PathfindingService")
+        paths={}
+        function retry(open)
+            for i=1,8 do
+                local p=paths[i] or service:CreatePath()
+                paths[i]=p
+                p:ComputeAsync(Vector3.new(-40,1,0),Vector3.new(40,1,0))
+                assert(p.Status==(open and Enum.PathStatus.Success or Enum.PathStatus.NoPath))
+                assert((#p:GetWaypoints()>0)==open)
+            end
+        end
+        retry(false)
+    "#).exec()?;
+    let reg=registry(&lua)?;
+    assert_eq!(reg.borrow().searches,1);
+    lua.load("wall.Position=Vector3.new(0,14,60); retry(true)").exec()?;
+    assert_eq!(reg.borrow().searches,2);
+    lua.load("wall.Position=Vector3.new(0,14,0); retry(false)").exec()?;
+    assert_eq!(reg.borrow().searches,3);
     Ok(())
 }
 
@@ -889,7 +926,10 @@ fn compute_route(
         let mut state = reg.borrow_mut();
         let world = ctx.borrow();
         state.query_epoch = world.nodes.nonvisual_epoch();
-        if status == PathStatusKind::Success {
+        // Exhausting a blocked search can cost more than finding a path.
+        // Reuse it under the same world checks, but don't evict a search
+        // for a cheap distance rejection. Fresh Path defaults aren't queries.
+        if matches!(status, PathStatusKind::Success | PathStatusKind::NoPath) {
             if state.queries.len() == MAX_RECENT_QUERIES { state.queries.remove(0); }
             state.queries.push(RouteQuery { key,start,finish,max_distance,smooth });
         }
