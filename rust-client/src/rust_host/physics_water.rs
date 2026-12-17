@@ -521,9 +521,32 @@ fn respond(
     // - gradient*h*v. Thin plates can otherwise cross the entire waterline
     // in a single step and gain energy at every bounce.
     let stiffness = gravity * h * h * gradient / body.mass;
-    body.lin_vel[0] /= 1. + drag;
     body.lin_vel[1] /= 1. + drag + stiffness;
-    body.lin_vel[2] /= 1. + drag;
+    // Surface-parallel drag acts at the displaced centroid. Keep the
+    // vertical waterline response above separate from tangential shear.
+    let arm = scale3(moment, 1. / displaced);
+    if dot3(arm, arm) < 1.0e-12 || drag <= 0. {
+        body.lin_vel[0] /= 1. + drag;
+        body.lin_vel[2] /= 1. + drag;
+    } else {
+        let point = add3(body.lin_vel, cross3(body.ang_vel, arm));
+        let slip = [point[0], 0., point[2]];
+        let speed2 = dot3(slip, slip);
+        if speed2 > 1.0e-18 {
+            let twist = cross3(arm, slip);
+            if dot3(twist, twist) > 0. {
+                body.ensure_inertia(ctx);
+            }
+            let response = body.spin(twist);
+            // Solve the implicit impulse along slip using the point's
+            // inverse effective mass. The rotational term prevents the
+            // impulse from reversing slip on a long, light lever.
+            let rotational = body.mass * dot3(twist, response).max(0.) / speed2;
+            let fraction = drag / (1. + drag * (1. + rotational));
+            body.lin_vel = sub3(body.lin_vel, scale3(slip, fraction));
+            body.ang_vel = sub3(body.ang_vel, scale3(response, fraction * body.mass));
+        }
+    }
 
     // The vertical reaction acts at the combined center of displaced
     // water, not at the root. A centered box needs no inertia allocation.

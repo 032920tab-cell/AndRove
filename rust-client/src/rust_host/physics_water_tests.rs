@@ -1031,6 +1031,41 @@ fn displacement_off_center_rolls_a_welded_pair_without_splitting_it() {
 }
 
 #[test]
+fn off_center_water_drag_couples_drift_and_spin_without_adding_energy() {
+    run(r#"
+        workspace.Gravity=0
+        t:FillBlock(cf(8,24,0),v(16,32,32),Enum.Material.Water)
+        local function raft(z,linear,spin)
+            local p,q=part(-3,24,1),part(3,24,1)
+            p.CFrame,q.CFrame=cf(-3,24,z),cf(3,24,z)
+            p.RootPriority=100
+            local w=Instance.new("WeldConstraint",p)
+            w.Part0,w.Part1=p,q
+            p.AssemblyLinearVelocity=v(0,0,linear)
+            p.AssemblyAngularVelocity=v(0,spin,0)
+            return p,q
+        end
+        local drift,wet=raft(-6,10,0)
+        local spin,tip=raft(6,0,2)
+        local function energy(p)
+            return p.AssemblyLinearVelocity.Magnitude^2+(9+2/3)*p.AssemblyAngularVelocity.Magnitude^2
+        end
+        local a,b=energy(drift),energy(spin)
+        workspace:StepPhysics(1/60)
+        assert(drift.AssemblyAngularVelocity.Y>.01,"drag must slow the wet pontoon first")
+        assert(spin.AssemblyLinearVelocity.Z>.01,"spinning pontoon should push against water")
+        for i=1,12 do
+            local c,d=energy(drift),energy(spin)
+            assert(c<=a+.001 and d<=b+.001,"water added kinetic energy")
+            a,b=c,d
+            near((wet.Position-drift.Position).Magnitude,6)
+            near((tip.Position-spin.Position).Magnitude,6)
+            workspace:StepPhysics(1/60)
+        end
+    "#);
+}
+
+#[test]
 fn water_damps_momentum_but_dry_air_does_not() {
     run(r#"
         workspace.Gravity = 0
