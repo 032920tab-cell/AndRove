@@ -7383,7 +7383,7 @@ fn stale_floor_sample(st: &LocalPhysicsState, ctx: &world::WorldRef, id: &str, r
         // Reparenting an ancestor can move a conveyor out of this simulation
         // without a single write to the supporting part itself.
         if ctrl.support_header_epoch != w.nodes.header_epoch()
-            && !ctrl.floor_world.as_deref().is_some_and(|scene| in_world_root(&w, support, scene))
+            && !ctrl.floor_world.as_deref().is_some_and(|scene| valid_floor_parent(&w, support, scene, id))
         {
             return true;
         }
@@ -7392,7 +7392,7 @@ fn stale_floor_sample(st: &LocalPhysicsState, ctx: &world::WorldRef, id: &str, r
         let Some(cursor) = st.sleep_cursor else { return true };
         if st.sleep_headers != Some(w.nodes.header_mark()) {
             let Some(scene) = joint_graph::world_root(ctx, root) else { return true };
-            if !in_world_root(&w, &body.support, &scene) { return true; }
+            if !valid_floor_parent(&w, &body.support, &scene, id) { return true; }
         }
         (body.support.as_ref(), cursor, true)
     } else {
@@ -8307,8 +8307,20 @@ fn subtrees_need_scan(
 }
 
 fn in_world_root(w: &world::World, start: &str, ancestor: &str) -> bool {
+    in_world_root_except(w, start, ancestor, None)
+}
+
+// Match floor_probe's character exclusion even when only a containing
+// folder moved. Check both boundaries in one walk up the support's parents.
+fn valid_floor_parent(w: &world::World, support: &str, scene: &str, humanoid: &str) -> bool {
+    let Some(character) = w.nodes.live_parent_str(humanoid) else { return false };
+    in_world_root_except(w, support, scene, Some(character.as_ref()))
+}
+
+fn in_world_root_except(w: &world::World, start: &str, ancestor: &str, exclude: Option<&str>) -> bool {
     let mut cur = std::borrow::Cow::Borrowed(start);
     for _ in 0..=w.nodes.len() {
+        if exclude == Some(cur.as_ref()) { return false; }
         if cur == ancestor {
             return true;
         }

@@ -3429,6 +3429,10 @@ fn sleeping_rider_loses_floor_when_its_folder_enters_a_world_model() {
         assert(h.FloorMaterial==Enum.Material.Air,tostring(h.FloorMaterial))
         folder.Parent=workspace
         assert(h.FloorMaterial==Enum.Material.Slate)
+        folder.Parent=rig
+        assert(h.FloorMaterial==Enum.Material.Air,tostring(h.FloorMaterial))
+        folder.Parent=workspace
+        assert(h.FloorMaterial==Enum.Material.Slate)
     "#);
 }
 
@@ -3451,6 +3455,11 @@ fn sampled_floor_follows_support_folder_out_of_workspace_between_steps() {
         folder.Parent=workspace
         assert(h.FloorMaterial==Enum.Material.Slate)
         assert(h:GetRelativeVelocityAtFloor().Magnitude<.001)
+        folder.Parent=rig
+        assert(h.FloorMaterial==Enum.Material.Air,"character floor: "..tostring(h.FloorMaterial))
+        assert((h:GetRelativeVelocityAtFloor()-root.AssemblyLinearVelocity).Magnitude<.001)
+        folder.Parent=workspace
+        assert(h.FloorMaterial==Enum.Material.Slate)
     "#);
 }
 
