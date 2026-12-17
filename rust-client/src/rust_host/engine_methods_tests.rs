@@ -20,6 +20,52 @@ fn tick(lua: &mlua::Lua, s: &scheduler::SchedulerRef) {
 }
 
 #[test]
+fn vehicle_gamepad_priority_deadzone_and_reconnect() -> Result<()> {
+    use crate::rust_host::input;
+    use serde_json::json;
+    let (lua, ctx) = setup()?;
+    let _sched = scheduler_for(&lua)?;
+    let gamepads = |enabled: bool| input::update_capabilities(&lua, &json!({"GamepadEnabled":enabled}));
+    gamepads(true)?;
+    lua.load(r#"
+        seat=Instance.new("VehicleSeat",workspace)
+        local model=Instance.new("Model",workspace)
+        local h=Instance.new("Humanoid",model)
+        Instance.new("Part",model).Name="HumanoidRootPart"
+        game:GetService("Players").LocalPlayer.Character=model
+        seat:Sit(h)
+        function axes(x,y)
+            assert(math.abs(seat.SteerFloat-x)<.00001 and math.abs(seat.ThrottleFloat-y)<.00001,
+                tostring(seat.SteerFloat)..","..tostring(seat.ThrottleFloat))
+        end
+    "#).exec()?;
+    let stick = |device: &str,x: f64,y: f64| input::action(&lua,&ctx,&json!([{
+        "input_type":device,"key_code":"Thumbstick1","phase":"change","position":[x,y,0]
+    }]));
+    stick("Gamepad4",0.15,0.15)?;
+    lua.load("axes(.15,.15)").exec()?;
+    stick("Gamepad4",0.,0.2)?;
+    lua.load("axes(0,0)").exec()?;
+    stick("Gamepad4",0.5,0.75)?;
+    stick("Gamepad8",-1.,-1.)?;
+    lua.load("axes(.5,.75)").exec()?;
+    input::action(&lua,&ctx,&json!([{"input_type":"Gamepad2","key_code":"ButtonX","phase":"begin"}]))?;
+    lua.load("axes(0,0)").exec()?;
+    stick("Gamepad2",-0.5,0.25)?;
+    stick("Gamepad4",1.,1.)?;
+    lua.load("axes(-.5,.25)").exec()?;
+    gamepads(false)?;
+    lua.load("axes(0,0)").exec()?;
+    gamepads(true)?;
+    stick("Gamepad8",0.,-0.75)?;
+    lua.load("axes(0,-.75)").exec()?;
+    input::action(&lua,&ctx,&json!([{"input_type":"Gamepad8","key_code":"ButtonR2","phase":"begin"}]))?;
+    lua.load("axes(0,.25)").exec()?;
+    input::action(&lua,&ctx,&json!([{"input_type":"Focus","phase":"end"}]))?;
+    lua.load("axes(0,0)").exec()
+}
+
+#[test]
 fn vehicle_triggers_drive_sleeping_wheels_and_cancel_on_disconnect() -> Result<()> {
     use crate::rust_host::{frame_phases::local_physics::step_auto, input};
     use serde_json::json;

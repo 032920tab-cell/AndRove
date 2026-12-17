@@ -91,7 +91,9 @@ fn controller_buttons_merge_devices_and_keep_dismount_separate() -> mlua::Result
     lua.load("assert(c:getButton(leave) and not c:GetButton(jump))").exec()?;
     key("Keyboard","Space","begin")?;
     key("Gamepad1","ButtonA","begin")?;
+    key("Gamepad5","ButtonA","begin")?;
     key("Keyboard","Space","end")?;
+    key("Gamepad1","ButtonA","end")?;
     lua.load("assert(c:GetButton(jump) and c:GetButton(leave) and not other:GetButton(jump))").exec()?;
     key("Keyboard","Backspace","end")?;
     input::action(&lua,&ctx,&json!([{"phase":"end","input_type":"Focus"}]))?;

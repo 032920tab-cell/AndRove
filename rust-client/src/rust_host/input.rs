@@ -76,7 +76,6 @@ impl Contact {
 #[derive(Default)]
 struct InputState {
     vehicle: Option<Box<VehicleInput>>,
-    vehicle_stick: [f64; 2],
     controller_buttons: BTreeMap<String, BTreeMap<i32, Box<[u8]>>>,
     capabilities: BTreeMap<String, bool>,
     navigation_gamepads: u8,
@@ -475,8 +474,15 @@ pub(super) fn update_vehicle(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
         // VehicleController applies digital pedal and steering actions
         // on top of the current movement vector, not as analog pressure.
         let extra = [down("ButtonR2") - down("ButtonL2"), down("Right") - down("Left")];
+        // PlayerModule picks the lowest connected slot. Keep raw stick
+        // positions intact for input queries and apply the radial deadzone
+        // only to movement, without rescaling the remaining range.
+        let stick = s.gamepads.first_key_value().and_then(|(_, pad)| {
+            let [x, y] = pad.sticks[0];
+            (pad.driving && x*x + y*y > 0.2*0.2).then_some([y, x])
+        }).unwrap_or_default();
         let next = std::array::from_fn(|i| {
-            let axis = if keys[i] == 0 { s.vehicle_stick[i] } else { keys[i] as f64 };
+            let axis = if keys[i] == 0 { stick[i] } else { keys[i] as f64 };
             (axis + extra[i] as f64).clamp(-1., 1.)
         });
         if next == v.applied { return Ok(()); }
@@ -491,7 +497,8 @@ const DISMOUNT: i32 = 8;
 
 fn controller_button(device: &str, key: &str) -> Option<i32> {
     match (device, key) {
-        ("Keyboard", "Space") | ("Gamepad1", "ButtonA") => Some(JUMP),
+        ("Keyboard", "Space") => Some(JUMP),
+        (pad, "ButtonA") if gamepads::slot(pad).is_some() => Some(JUMP),
         ("Keyboard", "Backspace") => Some(DISMOUNT),
         _ => None,
     }
@@ -963,10 +970,7 @@ fn dispatch_batch(lua:&Lua,ctx:&WorldRef,action:&Json,synthetic:bool,record:bool
                 }
                 if code == 1016 {
                     stick_direction = pad.direction(&event, &state_name);
-                    if slot == 0 {
-                        let [x,y] = pad.sticks[0];
-                        s.vehicle_stick = if driving { [y.clamp(-1.,1.),x.clamp(-1.,1.)] } else { [0.;2] };
-                    }
+                    pad.driving = driving && !matches!(state_name.as_str(), "End" | "Cancel");
                 }
             }
             if continuous && !stick {
@@ -999,7 +1003,7 @@ fn dispatch_batch(lua:&Lua,ctx:&WorldRef,action:&Json,synthetic:bool,record:bool
                     identity,
                     Contact {
                         driving: driving && (input_type == "Keyboard" ||
-                            (input_type == "Gamepad1" && matches!(key.as_str(), "ButtonL2" | "ButtonR2"))),
+                            (controller.is_some() && matches!(key.as_str(), "ButtonL2" | "ButtonR2"))),
                         touch_slot,
                         order,
                         pressure,
@@ -1087,7 +1091,7 @@ fn dispatch_batch(lua:&Lua,ctx:&WorldRef,action:&Json,synthetic:bool,record:bool
             _ => "InputEnded",
         };
         super::signals::fire(lua, ctx, &sid, signal, args)?;
-        if input_type == "Keyboard" || (input_type == "Gamepad1"
+        if connected || input_type == "Keyboard" || (controller.is_some()
             && matches!(key.as_str(), "Thumbstick1" | "ButtonL2" | "ButtonR2")) {
             update_vehicle(lua, ctx)?;
         }
@@ -1298,7 +1302,9 @@ pub(super) fn suspend_driving(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
         for c in s.contacts.values_mut() {
             c.driving = false;
         }
-        s.vehicle_stick = [0.; 2];
+        for pad in s.gamepads.values_mut() {
+            pad.driving = false;
+        }
     }
     update_vehicle(lua, ctx)
 }
