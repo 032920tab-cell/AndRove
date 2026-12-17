@@ -1835,6 +1835,8 @@ pub(crate) struct ColliderMemo {
     // Preserve base indices during filtering and welding. Extra mesh
     // colliders are appended after all ordinary parts have been placed.
     mesh_floors: HashMap<u32, ([f64;3], std::ops::Range<u32>)>,
+    // Only welded meshes can rotate without a change to their own record.
+    welded_rotations: HashMap<u32, [f64;9]>,
     // Borrow the last build only while it is still in use. Never retain
     // another copy of the hulls or keep a discarded collision world alive.
     previous_world: std::sync::Weak<CollisionWorld>,
@@ -2744,7 +2746,7 @@ fn received_surfaces_near(
                 if !entry.record.is(&node) {
                     entry.collider = MemoCollider::of(part_collider(view, &node));
                     entry.record = node.record_mark();
-                } else if !entry.welded_floor {
+                } else {
                     old_index = entry.floor_index;
                 }
                 entry.stamp = stamp;
@@ -2781,8 +2783,6 @@ fn received_surfaces_near(
             let in_workspace = workspace.is_none_or(|ws| is_descendant_memo(view, node.id(), ws, &mut in_workspace_known));
             if !in_character && in_workspace && surfaces.len() + unanchored.len() < 65_536 {
                 if node.has_property("PhysicalConfigData") {
-                    // An unchanged loose part has a stable pose too, unless
-                    // it was welded last build or acquires a weld below.
                     let reuse = if previous.is_some() {
                         memo.mesh_floors.get(&old_index).map(|m| (old_index,m.1.clone()))
                     } else { None };
@@ -2898,6 +2898,22 @@ fn received_surfaces_near(
             surfaces.push(bounds);
         }
     }
+    // Check final poses before replacing the old index maps. A collider
+    // can move to a different index even if its geometry hasn't changed.
+    if previous.is_some() {
+        for (id,reuse) in &mut mesh_parts {
+            let Some((old,_)) = reuse.as_ref() else { continue };
+            let part = &parts[id];
+            let rotation = memo.welded_rotations.get(old);
+            if part.welded_floor != rotation.is_some() || rotation.is_some_and(|r| {
+                let parent = &surfaces[part.floor_index as usize];
+                *r != parent.rotation || memo.mesh_floors[old].0 != parent.center
+            }) {
+                *reuse = None;
+            }
+        }
+    }
+    memo.welded_rotations.clear();
     memo.mesh_floors.clear();
     for (id,reuse) in mesh_parts {
         let Some(part) = parts.get(&id) else { continue };
@@ -2905,7 +2921,7 @@ fn received_surfaces_near(
         if index == u32::MAX { continue; }
         let parent = surfaces[index as usize];
         let start = surfaces.len();
-        if let (Some(world),Some((old,range))) = (&previous,reuse.filter(|_| !part.welded_floor)) {
+        if let (Some(world),Some((old,range))) = (&previous,reuse) {
             if start + range.len() > 65_536 { continue; }
             surfaces[index as usize] = *world.collider(old);
             surfaces.extend(range.map(|i| *world.collider(i)));
@@ -2934,6 +2950,7 @@ fn received_surfaces_near(
             SurfaceMotion::collect(floor_motion,i as usize,motion);
         }
         memo.mesh_floors.insert(index,(parent.center,extra));
+        if part.welded_floor { memo.welded_rotations.insert(index,parent.rotation); }
     }
     // Parts that are gone (or no longer parts) were not visited this build.
     memo.parts.retain(|_, entry| entry.stamp == stamp);
@@ -7631,7 +7648,7 @@ mod tests {
         use serde_json::json;
         let mut parents = test_parents();
         parents.insert("MeshPart".into(),"BasePart".into());
-        for anchored in [true,false] {
+        for (anchored,welded) in [(true,false),(false,false),(false,true)] {
             let mut source = received_world(7.).to_snapshot();
             let nodes = source["nodes"].as_array_mut().unwrap();
             let config = crate::physical_config::tests::platform_hex(5);
@@ -7640,6 +7657,11 @@ mod tests {
                     "properties":{"Anchored":anchored,"CanCollide":true,"Size":[24,2,4],
                         "CFrame":{"position":[i%16*30,5,i/16*10],"rotation_id":2},
                         "PhysicalConfigData":{"$bytes_hex":config}}}));
+                if welded {
+                    nodes.push(json!({"id":format!("weld{i}"),"class_name":"WeldConstraint","parent":"1:4",
+                        "properties":{"Part0Internal":{"$ref":"1:7"},"Part1Internal":{"$ref":format!("mesh{i}")},
+                            "CFrame0":{"position":[i%16*30,6,i/16*10],"rotation_id":2}}}));
+                }
             }
             let store = rove_client_core::world::WorldStore::from_snapshot(&source).unwrap();
             let view = store.view();
@@ -7660,7 +7682,7 @@ mod tests {
                 world = next;
             }
             let [baseline,cached] = times.map(|mut t| { t.sort_unstable(); (t[4]+t[5])/2 });
-            eprintln!("anchored={anchored} shapes={} baseline_us={baseline} cached_us={cached} hits={}",
+            eprintln!("anchored={anchored} welded={welded} shapes={} baseline_us={baseline} cached_us={cached} hits={}",
                 world.len(),memo.mesh_reuses);
         }
     }
@@ -7690,8 +7712,13 @@ mod tests {
             (12,json!({"kind":"create","node":{"id":"1:9","class_name":"WeldConstraint","parent":"1:4",
                 "properties":{"Part0Internal":{"$ref":"1:7"},"Part1Internal":{"$ref":"1:8"},
                     "CFrame0":{"position":[40,4,0],"rotation_id":2}}}}),1),
-            (13,json!({"kind":"remove","id":"1:9"}),1),
-            (14,json!({"kind":"set","id":"1:7","fields":{"Name":"floor"}}),2),
+            (13,json!({"kind":"set","id":"1:7","fields":{"AssemblyLinearVelocity":[5,0,0]}}),2),
+            (14,json!({"kind":"set","id":"1:9","fields":{"CFrame0":{"position":[40,4,0],
+                "rotation":[0,0,1,0,1,0,-1,0,0]}}}),2),
+            (15,json!({"kind":"set","id":"1:7","fields":{"Name":"floor"}}),3),
+            (16,json!({"kind":"set","id":"1:7","fields":{"CFrame":{"position":[20,0,0],"rotation_id":2}}}),3),
+            (17,json!({"kind":"remove","id":"1:9"}),3),
+            (18,json!({"kind":"set","id":"1:7","fields":{"Name":"base"}}),4),
         ] {
             let mut action = action;
             action["sequence"] = json!(seq);
@@ -7701,7 +7728,12 @@ mod tests {
             let fresh = build(&mut ColliderMemo::default(),&world);
             assert_eq!(next.len(),fresh.len());
             for i in 0..next.len() as u32 { assert_eq!(next.collider(i),fresh.collider(i)); }
-            assert_eq!(current.collider(1)==next.collider(1),matches!(seq,11|14));
+            assert_eq!(current.collider(1)==next.collider(1),matches!(seq,11|13|15|18));
+            if seq == 13 {
+                for i in 1..next.len() as u32 {
+                    assert_eq!(memo.floor_motion[&i].linear,[5.,0.,0.]);
+                }
+            }
             current = next;
         }
     }
