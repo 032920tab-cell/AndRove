@@ -1905,6 +1905,23 @@ impl ColliderMemo {
             .is_some_and(|link| self.supports(&link.part0, floor) || self.supports(&link.part1, floor))
     }
 
+    // A velocity packet often repeats the exact pose. Only skip invalidation
+    // when we know the source transform, never a derived welded deck pose.
+    fn support_pose_changed(&self, id: &str, fields: &serde_json::Value) -> bool {
+        if fields.get("CFrame").is_none() && fields.get("ReplicationPV").is_none() {
+            return false;
+        }
+        let previous = self.floor_members.get(id).map(|hub| hub.pose).or_else(|| {
+            let part = self.parts.get(id)?;
+            if part.welded_floor { return None; }
+            let c = part.collider.as_ref()?;
+            Some((c.center, c.rotation))
+        });
+        ["CFrame", "ReplicationPV"].iter().filter_map(|key| fields.get(*key)).any(|value| {
+            previous.is_none() || receipt_pose(value) != previous
+        })
+    }
+
     fn near_path(sim: &LivePhysicsSimulator, (center,rotation):crate::character_contacts::Frame, half:[f64;3]) -> bool {
         let t = COLLIDER_REUSE_SECONDS;
         (0..3).all(|i| {
@@ -1958,10 +1975,6 @@ impl ColliderMemo {
                 Some((c.center,c.rotation))
             } else { None }
         };
-        let decode = |value:&serde_json::Value| {
-            let frame = value.get("$cframe").unwrap_or(value);
-            Some((received_vector_ref(frame.get("position"))?,parse_frame_rotation(frame)?))
-        };
         if let Some(hub) = hub {
             // Apply the root delta to each resolved deck, not its stale
             // replicated CFrame. A hub need not have a collider of its own.
@@ -1974,7 +1987,7 @@ impl ColliderMemo {
             let Some(fields) = fields else { return affects(None) || entry.floor_index != u32::MAX };
             if fields.get("Parent").is_some() && affects(None) { return true; }
             for value in ["CFrame","ReplicationPV"].iter().filter_map(|key| fields.get(*key)) {
-                let Some(next) = decode(value) else { return true };
+                let Some(next) = receipt_pose(value) else { return true };
                 if next != hub.pose && affects(Some(frame_mul(next,frame_inverse(hub.pose)))) { return true; }
             }
         }
@@ -1991,7 +2004,7 @@ impl ColliderMemo {
         if fields.get("Parent").is_some() && previous() { return true; }
         if entry.welded_floor { return false; }
         ["CFrame","ReplicationPV"].iter().filter_map(|key| fields.get(*key)).any(|value| {
-            let Some(next) = decode(value) else { return previous() };
+            let Some(next) = receipt_pose(value) else { return previous() };
             next != (old.center,old.rotation) && (previous() || near(next,old.half))
         })
     }
@@ -2026,7 +2039,8 @@ impl ColliderMemo {
                     self.mesh_floors.get(&entry.floor_index).map(|m| m.center)
                         .unwrap_or_else(|| simulator.surfaces.collider(entry.floor_index).center)
                 } else {
-                    received_vector_ref(read_node_frame(&node)?.get("position"))?
+                    read_surface_pose(&node).map(|pose| pose.0)
+                        .or_else(|| received_vector_ref(read_node_frame(&node)?.get("position")))?
                 };
                 SurfaceMotion::received(view, &node, origin)
             });
@@ -2451,8 +2465,12 @@ struct WeldOffset {
 }
 
 fn weld_frame(value: serde_json::Value) -> Option<([f64; 3], [f64; 9])> {
-    let frame = value.get("$cframe").cloned().unwrap_or(value);
-    Some((received_vector_ref(frame.get("position"))?, parse_frame_rotation(&frame)?))
+    receipt_pose(&value)
+}
+
+fn receipt_pose(value: &serde_json::Value) -> Option<crate::character_contacts::Frame> {
+    let frame = value.get("$cframe").unwrap_or(value);
+    Some((received_vector_ref(frame.get("position"))?, parse_frame_rotation(frame)?))
 }
 
 pub(crate) fn socket_link(class: &str) -> bool {
@@ -3796,11 +3814,11 @@ impl LocalPrediction {
                             }
                             if let (Some(floor), Some(id)) = (support, action["id"].as_str()) {
                                 if self.cached_colliders.is_some() && memo.affects_support(id, floor)
-                                    && ["CFrame", "ReplicationPV",
-                                        "Parent", "Anchored", "AssemblyRootPart", "PhysicsRepRootPart",
+                                    && (memo.support_pose_changed(id, fields)
+                                        || ["Parent", "Anchored", "AssemblyRootPart", "PhysicsRepRootPart",
                                         "Enabled", "Part0", "Part1", "Part0Internal", "Part1Internal",
                                         "Attachment0", "Attachment1", "IsKinematic", "C0", "C1", "CFrame0",
-                                        "Transform", "CurrentAngle"].iter().any(|key| fields.get(*key).is_some())
+                                        "Transform", "CurrentAngle"].iter().any(|key| fields.get(*key).is_some()))
                                 {
                                     self.cached_colliders = None;
                                 }
@@ -5761,6 +5779,52 @@ mod tests {
             let frame = p.advance(&world.view(), &parents, "1:2", 42, 7, true, &[jump], 1.04)
                 .unwrap().unwrap();
             assert!(!frame.grounded && frame.velocity[1] < 0., "{action}: {frame:?}");
+        }
+    }
+
+    #[test]
+    fn stationary_support_updates_motion_without_rebuilding_colliders() {
+        use serde_json::json;
+        for welded in [false, true] {
+            let mut source = received_world(7.).to_snapshot();
+            let (id, x) = if welded {
+                let nodes = source["nodes"].as_array_mut().unwrap();
+                nodes.iter_mut().find(|n| n["id"]=="1:7").unwrap()["properties"]["Anchored"] = json!(false);
+                nodes.extend([
+                    json!({"id":"1:8","class_name":"Part","parent":"1:4","properties":{
+                        "Anchored":true,"CanCollide":false,"CFrame":{"position":[-3,-0.5,0],"rotation_id":2}}}),
+                    json!({"id":"1:9","class_name":"WeldConstraint","parent":"1:8","properties":{
+                        "Part0Internal":{"$ref":"1:8"},"Part1Internal":{"$ref":"1:7"},
+                        "CFrame0":{"position":[3,0,0],"rotation_id":2}}}),
+                ]);
+                ("1:8", -3.)
+            } else { ("1:7", 0.) };
+            let mut world = rove_client_core::world::WorldStore::from_snapshot(&source).unwrap();
+            let parents = test_parents();
+            let mut p = LocalPrediction::default();
+            for t in [1., 1.02] {
+                p.advance(&world.view(), &parents, "1:2", 42, 7, true, &[], t).unwrap();
+            }
+            assert!(p.simulator.as_ref().unwrap().motion.floor.is_some());
+            for (seq, speed, spin) in [(11, 6., 0.), (12, -4., 0.), (13, 0., 0.),
+                (14, 0., 2.), (15, 0., 0.), (16, 0., 0.)] {
+                let pos = if seq == 16 { 100. } else { x };
+                let actions = json!([{"kind":"set","sequence":seq,"id":id,"fields":{
+                    "AssemblyCenterOfMass":[-3,-0.5,0],
+                    "ReplicationPV":{"position":[pos,-0.5,0],"rotation":1,
+                        "decoded_velocities":[[speed,0,0],[0,spin,0]]}}}]);
+                world.apply_delta(&json!({"version":1,"delta":true,"sequence":seq,"actions":actions})).unwrap();
+                p.observe_replication(&make_session_record(161, seq, actions));
+                let frame = p.advance(&world.view(), &parents, "1:2", 42, 7, true, &[],
+                    1.02 + (seq-10) as f64 * 0.02).unwrap().unwrap();
+                assert_eq!(frame.grounded, seq != 16, "seq {seq}, welded={welded}");
+                if spin != 0. {
+                    assert!(frame.velocity[2] < -5., "welded={welded}: {frame:?}");
+                } else {
+                    assert_eq!(frame.velocity[0], speed, "seq {seq}, welded={welded}");
+                }
+                assert_eq!(p.collider_builds, if seq == 16 { 2 } else { 1 }, "seq {seq}, welded={welded}");
+            }
         }
     }
 
