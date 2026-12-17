@@ -238,6 +238,38 @@ fn graph_output_plays_a_registered_clip_and_rebinds_copied_links() {
 }
 
 #[test]
+fn priority_select_nested_condition_round_trips_with_local_references() {
+    let (lua,ctx,scheduler)=setup();
+    start(&lua,&scheduler,r#"
+        local provider=game:GetService("AnimationClipProvider")
+        local graph=Instance.new("AnimationGraphDefinition")
+        local select=Instance.new("AnimationNodeDefinition",graph)
+        select.Name,select.NodeType="Choose",Enum.AnimationNodeType.PrioritySelectNode
+        select:AddInputPin("Jump")
+        local clip=Instance.new("AnimationNodeDefinition",graph)
+        clip.Name,clip.NodeType="Motion",Enum.AnimationNodeType.ClipNode
+        local expr=Instance.new("AnimationValueNodeDefinition",graph)
+        expr.Name,expr.NodeType="Enabled",Enum.AnimationValueNodeType.Expression
+        expr:SetAttribute("Expression","true")
+        local value=Instance.new("AnimationValueOutputDefinition",expr)
+        value.Name="Result"
+        local input=Instance.new("ObjectValue",select)
+        input.Name,input.Value="Jump",clip
+        local trigger=Instance.new("ObjectValue",input)
+        trigger.Name,trigger.Value="Trigger",value
+        local id=provider:RegisterAnimationClip(graph)
+        graph:Destroy()
+        local copy=provider:GetAnimationClipAsync(id)
+        assert(copy.Choose.Jump.Value==copy.Motion)
+        assert(copy.Choose.Jump.Trigger.Value==copy.Enabled.Result)
+        assert(provider:RegisterAnimationClip(copy)==id)
+        completed=true
+    "#);
+    finish(&lua,&ctx,&scheduler);
+    assert!(lua.globals().get::<bool>("completed").unwrap());
+}
+
+#[test]
 fn graph_nodes_preserve_order_attributes_and_independent_pin_lists() {
     let (lua, ctx, scheduler) = setup();
     start(&lua, &scheduler, r#"

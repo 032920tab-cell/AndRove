@@ -554,6 +554,65 @@ fn start_shot(player:bool) -> (Lua,WorldRef) {
 }
 
 #[test]
+fn priority_select_uses_pin_order_and_interrupt_gates() {
+    for gate in ["Always","Trigger","Finished"] {
+        let (lua,ctx)=setup();
+        lua.globals().set("gate",gate).unwrap();
+        lua.load(r#"
+            local g=Instance.new("AnimationGraphDefinition")
+            g:SetAttribute("Jumping",false)
+            g:SetAttribute("Free",false)
+            local function node(kind)
+                local n=Instance.new("AnimationNodeDefinition",g)
+                n.NodeType=Enum.AnimationNodeType[kind]
+                return n
+            end
+            local function wire(n,key,v)
+                local w=Instance.new("ObjectValue",n)
+                w.Name,w.Value=key,v
+                return w
+            end
+            local function condition(input,key,expr)
+                local v=Instance.new("AnimationValueNodeDefinition",g)
+                v.NodeType=Enum.AnimationValueNodeType.Expression
+                v:SetAttribute("Expression",expr)
+                wire(input,key,Instance.new("AnimationValueOutputDefinition",v))
+            end
+            local s=node("PrioritySelectNode")
+            s:SetAttribute("DefaultTransitionDuration",0)
+            s:SetOrderedInputPinNames({"Jump","Walk"})
+            local walk,jump=node("ClipNode"),node("ClipNode")
+            walk:SetAttribute("AnimationId","walk")
+            jump:SetAttribute("AnimationId","jump")
+            local fallback=wire(s,"Walk",walk)
+            fallback:SetAttribute("Trigger",true)
+            fallback:SetAttribute("TransitionOverrideInterruptible",Enum.AnimationNodeInterruptible[gate])
+            condition(fallback,"InterruptibleTrigger","Free")
+            condition(wire(s,"Jump",jump),"Trigger","Jumping")
+            wire(node("GraphOutput"),"Pose",s)
+            m=load(game:GetService("AnimationClipProvider"):RegisterAnimationClip(g))
+            m.Looped=true
+            m:Play(0)
+        "#).exec().unwrap();
+        complete(&lua,"walk",clip(4.));
+        complete(&lua,"jump",clip(12.));
+        let check=|dt,x:f64| {
+            step(&lua,&ctx,dt);
+            lua.globals().set("expected",x).unwrap();
+            lua.load("assert(math.abs(joint.Transform.X-expected)<.001,gate..':'..tostring(joint.Transform.X))").exec().unwrap();
+        };
+        check(0.5,1.);
+        lua.load("m:SetParameter('Jumping',true)").exec().unwrap();
+        if gate!="Always" { check(0.5,2.); }
+        if gate=="Finished" { check(1.,0.); }
+        lua.load("m:SetParameter('Free',true)").exec().unwrap();
+        check(0.5,3.);
+        lua.load("m:SetParameter('Jumping',false)").exec().unwrap();
+        check(0.25,0.5);
+    }
+}
+
+#[test]
 fn select_node_switches_named_inputs_with_destination_fades() {
     for player in [false,true] {
         let (lua,ctx)=setup();

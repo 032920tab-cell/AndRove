@@ -10,7 +10,17 @@ struct State {
     started: bool,
 }
 
+struct Gate {
+    rank: usize,
+    trigger: bool,
+    release: bool,
+    mode: String,
+    trigger_wire: Option<expression::Formula>,
+    release_wire: Option<expression::Formula>,
+}
+
 pub(super) struct Selector {
+    gates: Option<Vec<Gate>>,
     names: HashMap<String, usize>,
     transitions: Vec<(f64, bool)>,
     origins: Vec<Cell<f64>>,
@@ -21,8 +31,9 @@ pub(super) struct Selector {
 }
 
 impl Selector {
-    pub fn new(node: &GraphNode) -> Self {
+    pub fn new(node: &GraphNode, priority: bool) -> Self {
         Self {
+            gates: priority.then(Vec::new),
             names: HashMap::new(),
             transitions: Vec::new(),
             origins: Vec::new(),
@@ -66,6 +77,55 @@ impl Selector {
         self.origins.push(Cell::new(0.));
         i.try_into().ok()
     }
+    pub fn condition<'a>(
+        &mut self,
+        graph: &LocalGraph,
+        node: &GraphNode,
+        link: &PoseLink,
+        wires: impl Iterator<Item = &'a PoseLink>,
+    ) -> Option<()> {
+        let flag = |key: &str| {
+            link.attributes
+                .get(key)
+                .and_then(Json::as_bool)
+                .unwrap_or(false)
+        };
+        let mode = link
+            .attributes
+            .get("TransitionOverrideInterruptible")
+            .or_else(|| node.attributes.get("DefaultInterruptible"));
+        let mode = match mode {
+            Some(v) => v.as_str().or_else(|| {
+                enums::catalog_name(
+                    "AnimationNodeInterruptible",
+                    v.as_i64().or_else(|| v["$enum"]["value"].as_i64())?,
+                )
+            })?,
+            None => "Always",
+        };
+        let mut gate = Gate {
+            rank: node.pins.as_ref()?.iter().position(|k| k == &link.name)?,
+            trigger: flag("Trigger"),
+            release: flag("InterruptibleTrigger"),
+            mode: mode.to_owned(),
+            trigger_wire: None,
+            release_wire: None,
+        };
+        for wire in wires {
+            match wire.name.as_str() {
+                "Trigger" if gate.trigger_wire.is_none() => {
+                    gate.trigger_wire = Some(graph.formula(wire)?)
+                }
+                "InterruptibleTrigger" if gate.release_wire.is_none() => {
+                    gate.release_wire = Some(graph.formula(wire)?)
+                }
+                _ => return None,
+            }
+        }
+        self.gates.as_mut()?.push(gate);
+        Some(())
+    }
+
     pub fn reset(&self) {
         self.state.set(State::default());
     }
@@ -79,12 +139,57 @@ impl Selector {
         params: Option<&mlua::Table>,
         start: f64,
         delta: f64,
+        clips: &HashMap<String, Rc<animation_clip::Clip>>,
     ) {
-        let next = match &b.driver {
-            Some(f) => f.text_index(params, &self.names),
-            None => self.names.get(&self.default).copied(),
-        };
         let mut s = self.state.get();
+        let next = if let Some(gates) = &self.gates {
+            let mut selected = None;
+            let mut best = usize::MAX;
+            for (i, gate) in gates.iter().enumerate() {
+                if gate.rank < best
+                    && gate
+                        .trigger_wire
+                        .as_ref()
+                        .and_then(|f| f.boolean(params))
+                        .unwrap_or(gate.trigger)
+                {
+                    selected = Some(i);
+                    best = gate.rank;
+                    if best == 0 {
+                        break;
+                    }
+                }
+            }
+            if let Some(i) = s.current.filter(|&i| best < gates[i].rank) {
+                let gate = &gates[i];
+                let allowed = match gate.mode.as_str() {
+                    "Trigger" => gate
+                        .release_wire
+                        .as_ref()
+                        .and_then(|f| f.boolean(params))
+                        .unwrap_or(gate.release),
+                    "Finished" => {
+                        let (_, id, w) = &b.stops[i];
+                        let (rate, bias) = g.clock(*w);
+                        let elapsed = (start * rate + bias - self.origins[i].get()).abs();
+                        clips
+                            .get(id)
+                            .and_then(|c| c["length"].as_f64())
+                            .is_some_and(|full| elapsed >= w.duration(full))
+                    }
+                    _ => true,
+                };
+                if !allowed {
+                    selected = Some(i);
+                }
+            }
+            selected
+        } else {
+            match &b.driver {
+                Some(f) => f.text_index(params, &self.names),
+                None => self.names.get(&self.default).copied(),
+            }
+        };
         s.started = next != s.current;
         if s.started {
             s.previous = s.current;

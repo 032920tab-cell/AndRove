@@ -204,9 +204,20 @@ fn register_graph(lua: &Lua, ctx: &WorldRef, id: &str, active: bool) -> mlua::Re
             }
         }
     }
+    // Input properties can have their own value wires. Append them after
+    // the pose links so the snapshot's target indices are in creation order.
+    let parent_count = children.len()+outputs.len();
+    let mut nested = Vec::new();
+    for (i,(_,input)) in wires.iter().enumerate() {
+        for child in world::children(ctx,input) {
+            nested.push((parent_count+i,child));
+        }
+    }
+    wires.extend(nested);
     let mut links = Vec::new();
     for (target, input) in wires {
-            if !world::is_a(ctx, &input, "ObjectValue") || !world::children(ctx, &input).is_empty() {
+            if !world::is_a(ctx, &input, "ObjectValue") ||
+                (target >= parent_count && !world::children(ctx, &input).is_empty()) {
                 return Err(err("unsupported animation graph connection"));
             }
             let value = world::get_property(ctx, &input, "Value")?;
@@ -216,7 +227,7 @@ fn register_graph(lua: &Lua, ctx: &WorldRef, id: &str, active: bool) -> mlua::Re
             let source = if value.is_null() { None } else {
                 let key = value.as_str().or_else(|| value.get("$ref")?.as_str())
                     .ok_or_else(|| err("invalid pose connection"))?;
-                if wire_name == "Mask" && world::is_a(ctx,&children[target],"AnimationNodeDefinition")
+                if target < children.len() && wire_name == "Mask" && world::is_a(ctx,&children[target],"AnimationNodeDefinition")
                     && world::get_property(ctx,&children[target],"NodeType")?["$enum"]["value"].as_i64()
                         .and_then(|v| crate::rust_host::enums::catalog_name("AnimationNodeType",v)) == Some("MaskNode") {
                     // Shared masks are data, not graph edges. Capture numeric
@@ -231,6 +242,9 @@ fn register_graph(lua: &Lua, ctx: &WorldRef, id: &str, active: bool) -> mlua::Re
                     Some(*indices.get(key).ok_or_else(|| err("pose connection outside graph"))?)
                 }
             };
+            if target >= parent_count && !source.is_some_and(|i| i>=children.len()) {
+                return Err(err("animation input property requires a value output"));
+            }
             let link = animation_parameters::PoseLink { target, source, name: wire_name, attributes };
             remaining = remaining.checked_sub(serde_json::to_vec(&link).map_err(mlua::Error::external)?.len())
                 .ok_or_else(|| err("animation graph exceeds local preview limits"))?;
