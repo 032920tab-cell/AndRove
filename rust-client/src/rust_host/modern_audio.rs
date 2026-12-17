@@ -91,7 +91,7 @@ impl Asset {
             if self.samples.is_none() {
                 self.samples=recording::resolve(lua,uri);
                 self.failed=self.samples.is_none();
-                self.duration=self.samples.as_ref().map_or(0.,|pcm|pcm.samples.len() as f64/pcm.rate as f64);
+                self.duration=self.samples.as_ref().map_or(0.,|pcm|pcm.frames() as f64/pcm.rate as f64);
             }
             return;
         }

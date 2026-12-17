@@ -31,6 +31,19 @@ impl AnimationBackend for Fixture {
     fn content_bytes(&self, reference: &str) -> Result<Vec<u8>, AssetError> {
         if reference == "rbxassetid://1500" {
             Ok(tone())
+        } else if reference == "rbxassetid://1501" {
+            let mono = tone();
+            let mut stereo = mono[..44].to_vec();
+            stereo[4..8].copy_from_slice(&192036u32.to_le_bytes());
+            stereo[22..24].copy_from_slice(&2u16.to_le_bytes());
+            stereo[28..32].copy_from_slice(&192000u32.to_le_bytes());
+            stereo[32..34].copy_from_slice(&4u16.to_le_bytes());
+            stereo[40..44].copy_from_slice(&192000u32.to_le_bytes());
+            for sample in mono[44..].chunks_exact(2) {
+                stereo.extend(sample);
+                stereo.extend((i16::from_le_bytes([sample[0],sample[1]])/4).to_le_bytes());
+            }
+            Ok(stereo)
         } else {
             Err(AssetError::LocalUnavailable)
         }
@@ -170,6 +183,68 @@ fn idle_audio_drops_samples_and_the_last_destroyed_player_releases_the_cache() {
     super::super::step(&lua, &ctx, 0.01).unwrap();
     assert!(ensure_store(&lua).mixer.is_none());
     assert_eq!(bytes(), 0);
+}
+
+#[test]
+fn stereo_pins_survive_decode_remix_and_live_rewiring() {
+    let (lua,ctx,scheduler)=setup();
+    lua.load(r#"
+        p.Asset="rbxassetid://1501"
+        task.spawn(function() stereo=p:GetWaveformAsync(NumberRange.new(0,32/48000),32) end)
+    "#).exec().unwrap();
+    for _ in 0..300 {
+        super::super::step(&lua,&ctx,0.).unwrap();
+        pump(&lua,&scheduler);
+        if lua.globals().get::<bool>("stereo").unwrap() { break; }
+        thread::sleep(Duration::from_millis(2));
+    }
+    lua.load(r#"
+        assert(stereo and math.abs(stereo[9]-.3125)<.001 and p.TimeLength==1)
+        function wire(s,t,src,dst)
+            local w=Instance.new("Wire",audio)
+            w.SourceName=src or "Output";w.TargetName=dst or "Input"
+            w.SourceInstance=s;w.TargetInstance=t
+            assert(w.Connected)
+            return w
+        end
+        split=Instance.new("AudioChannelSplitter",audio)
+        mix=Instance.new("AudioChannelMixer",audio)
+        out=Instance.new("AudioChannelSplitter",audio)
+        a=Instance.new("AudioAnalyzer",audio)
+        rec=Instance.new("AudioRecorder",audio)
+        wire(p,split)
+        wire(split,mix,"Left","Right")
+        wire(split,mix,"Right","Left")
+        local f=Instance.new("AudioFader",audio)
+        wire(mix,f);wire(f,out)
+        w=wire(out,a,"Right")
+        r=wire(out,rec,"Left")
+        rec:RecordAsync()
+        p:Play()
+    "#).exec().unwrap();
+    super::super::step(&lua,&ctx,0.05).unwrap();
+    lua.load(r#"
+        function check(v) assert(math.abs(a.PeakLevel-v)<.001,tostring(a.PeakLevel)) end
+        check(.5)
+        w.SourceName="Output";check(.3125)
+        w.SourceName="Left";check(.125)
+        out.Layout=Enum.AudioChannelLayout.Mono
+        assert(w.Connected);check(0)
+        out.Layout=Enum.AudioChannelLayout.Stereo
+        mix.Layout=Enum.AudioChannelLayout.Mono;check(0)
+        mix.Layout=Enum.AudioChannelLayout.Stereo;check(.125)
+        r.SourceName="Right"
+    "#).exec().unwrap();
+    super::super::step(&lua,&ctx,0.05).unwrap();
+    lua.load("rec:Stop()").exec().unwrap();
+    let mut checked=false;
+    recording::visit_samples(&lua,|pcm| {
+        assert_eq!(pcm.samples.len(),4800);
+        assert!(pcm.samples[8].abs_diff(4096)<=1);
+        assert!(pcm.samples[2408].abs_diff(16384)<=1);
+        checked=true;
+    });
+    assert!(checked);
 }
 
 #[test]

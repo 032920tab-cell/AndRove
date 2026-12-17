@@ -21,30 +21,49 @@ impl Window {
     }
 }
 
+type Pin = &'static str;
+fn channel_count(ctx: &WorldRef, id: &str, pin: Pin) -> Option<usize> {
+    let layout = world::get_property(ctx, id, "Layout")
+        .ok()
+        .and_then(|v| v["$enum"]["value"].as_i64())
+        .unwrap_or(1);
+    let active = match pin {
+        "Left" | "Right" => layout >= 1,
+        "Center" => layout == 0 || layout >= 3,
+        "BackLeft" | "BackRight" => layout >= 2,
+        "Sub" => layout >= 4,
+        "SurroundLeft" | "SurroundRight" => layout >= 5,
+        "TopLeft" | "TopRight" | "TopBackLeft" | "TopBackRight" => layout == 6,
+        _ => false,
+    };
+    active
+        .then(|| [1, 2, 4, 5, 6, 8, 12].get(layout as usize).copied())
+        .flatten()
+}
 pub(super) enum Route {
     Begin,
-    Source(String, f64, Vec<filter::Stage>),
+    Source(String, f64, Vec<filter::Stage>, Option<Pin>),
     End(String, f64, Vec<filter::Stage>, bool),
 }
 impl Route {
     pub(super) fn stages(&self) -> &[filter::Stage] {
         match self {
             Self::Begin => &[],
-            Self::Source(_, _, stages) | Self::End(_, _, stages, _) => stages,
+            Self::Source(_, _, stages, _) | Self::End(_, _, stages, _) => stages,
         }
     }
 }
 pub(super) fn upstream(lua: &Lua, ctx: &WorldRef, analyzer: &str) -> Option<Vec<Route>> {
     let links = audio_wiring::audio_inputs(lua, ctx);
-    let mut incoming: HashMap<&str, Vec<&str>> = HashMap::new();
-    let mut detectors: HashMap<&str, Vec<&str>> = HashMap::new();
-    for (dst, source, sidechain) in links.inputs() {
-        let map = if sidechain {
+    let mut incoming: HashMap<&str, Vec<(&str, Pin, Pin)>> = HashMap::new();
+    let mut detectors: HashMap<&str, Vec<(&str, Pin, Pin)>> = HashMap::new();
+    for (dst, source, input, output) in links.inputs() {
+        let map = if input == "Sidechain" {
             &mut detectors
         } else {
             &mut incoming
         };
-        map.entry(dst).or_default().push(source);
+        map.entry(dst).or_default().push((source, input, output));
     }
     enum Visit {
         Linear,
@@ -57,15 +76,15 @@ pub(super) fn upstream(lua: &Lua, ctx: &WorldRef, analyzer: &str) -> Option<Vec<
     use Visit::*;
     let mut sources = 0;
     let mut depth = 0;
-    let mut stack = vec![(analyzer, 1., Vec::new(), Linear)];
+    let mut stack = vec![(analyzer, 1., Vec::new(), Linear, None)];
     let mut work = 0;
     let mut inputs = Vec::new();
     let emitters = OnceCell::new();
     let mut active_listeners = HashSet::new();
-    while let Some((target, gain, filters, bus)) = stack.pop() {
+    while let Some((target, gain, filters, bus, requested)) = stack.pop() {
         if matches!(bus, Listen) {
             active_listeners.insert(target);
-            stack.push((target, 1., Vec::new(), LeaveListener));
+            stack.push((target, 1., Vec::new(), LeaveListener, None));
             let wired = emitters.get_or_init(|| {
                 let mut ids = incoming
                     .keys()
@@ -82,7 +101,7 @@ pub(super) fn upstream(lua: &Lua, ctx: &WorldRef, analyzer: &str) -> Option<Vec<
                 }
                 let scale = crate::rust_host::audio_attenuation::spatial_gain(ctx, emitter, target);
                 if scale > 0. {
-                    stack.push((emitter, gain * scale, filters.clone(), Linear));
+                    stack.push((emitter, gain * scale, filters.clone(), Linear, None));
                 }
             }
             continue;
@@ -98,11 +117,11 @@ pub(super) fn upstream(lua: &Lua, ctx: &WorldRef, analyzer: &str) -> Option<Vec<
             }
             inputs.push(Route::Begin);
             let sidechain = detectors.contains_key(target);
-            stack.push((target, gain, filters, Close(sidechain)));
+            stack.push((target, gain, filters, Close(sidechain), requested));
             if sidechain {
                 // LIFO: finish the main mix, then build an isolated detector
                 // bus just above it. Only the main mix reaches the parent.
-                stack.push((target, 1., Vec::new(), Detect));
+                stack.push((target, 1., Vec::new(), Detect, None));
             }
             (1., Vec::new())
         } else if let Close(sidechain) = bus {
@@ -118,10 +137,32 @@ pub(super) fn upstream(lua: &Lua, ctx: &WorldRef, analyzer: &str) -> Option<Vec<
         } else {
             &incoming
         };
-        for &src in map.get(target).into_iter().flatten() {
+        for &(src, input, output) in map.get(target).into_iter().flatten() {
             work += 1 + filters.len();
             if work > 4096 {
                 return None;
+            }
+            let mut channel = requested;
+            let mut gain = gain;
+            if input != "Input" && input != "Sidechain" {
+                let Some(width) = channel_count(ctx, target, input) else {
+                    continue;
+                };
+                if requested.is_some_and(|pin| pin != input) {
+                    continue;
+                }
+                if requested.is_none() {
+                    // The final mono sink averages channels, including silent ones.
+                    gain /= width as f64;
+                }
+                // A secondary mixer input consumes its entire mono feed.
+                channel = None;
+            }
+            if output != "Output" {
+                if channel_count(ctx, src, output).is_none() {
+                    continue;
+                }
+                channel = Some(output);
             }
             match ctx.borrow().nodes.live_class_name(src) {
                 Some("AudioDeviceInput") => return None,
@@ -133,14 +174,19 @@ pub(super) fn upstream(lua: &Lua, ctx: &WorldRef, analyzer: &str) -> Option<Vec<
                     }
                     // Defer expansion until this branch is popped: sibling
                     // wires from the same listener are independent mixes.
-                    stack.push((src, gain, filters.clone(), Listen));
+                    stack.push((src, gain, filters.clone(), Listen, None));
                 }
                 Some(PLAYER | "AudioTextToSpeech") => {
                     sources += 1;
                     if sources > 128 {
                         return None;
                     }
-                    inputs.push(Route::Source(src.to_owned(), gain, filters.clone()))
+                    inputs.push(Route::Source(
+                        src.to_owned(),
+                        gain,
+                        filters.clone(),
+                        channel,
+                    ))
                 }
                 Some(class @ ("AudioLimiter" | "AudioGate" | "AudioCompressor")) => {
                     let mut chain = filters.clone();
@@ -149,7 +195,7 @@ pub(super) fn upstream(lua: &Lua, ctx: &WorldRef, analyzer: &str) -> Option<Vec<
                     if !flag(ctx, src, "Bypass", false) {
                         chain.push(filter::Stage::dynamics(ctx, src, class));
                     }
-                    stack.push((src, gain, chain, Open));
+                    stack.push((src, gain, chain, Open, channel));
                 }
                 Some(class @ ("AudioChorus" | "AudioFlanger")) => {
                     let mut chain = filters.clone();
@@ -159,7 +205,7 @@ pub(super) fn upstream(lua: &Lua, ctx: &WorldRef, analyzer: &str) -> Option<Vec<
                                 .map(filter::Stage::Modulation),
                         );
                     }
-                    stack.push((src, gain, chain, Open));
+                    stack.push((src, gain, chain, Open, channel));
                 }
                 Some("AudioPitchShifter") => {
                     let mut chain = filters.clone();
@@ -175,7 +221,7 @@ pub(super) fn upstream(lua: &Lua, ctx: &WorldRef, analyzer: &str) -> Option<Vec<
                         };
                         chain.push(filter::Stage::Pitch(size, pitch));
                     }
-                    stack.push((src, gain, chain, Open));
+                    stack.push((src, gain, chain, Open, channel));
                 }
                 Some("AudioReverb") => {
                     let mut chain = filters.clone();
@@ -184,14 +230,14 @@ pub(super) fn upstream(lua: &Lua, ctx: &WorldRef, analyzer: &str) -> Option<Vec<
                             ctx, src,
                         ))));
                     }
-                    stack.push((src, gain, chain, Open));
+                    stack.push((src, gain, chain, Open, channel));
                 }
                 Some("AudioEcho") => {
                     let mut chain = filters.clone();
                     if !flag(ctx, src, "Bypass", false) {
                         chain.push(filter::Stage::Echo(echo::Echo::read(ctx, src)));
                     }
-                    stack.push((src, gain, chain, Open));
+                    stack.push((src, gain, chain, Open, channel));
                 }
                 Some("AudioDistortion") => {
                     let level = num(ctx, src, "Level", 0.5).clamp(0., 1.);
@@ -199,22 +245,22 @@ pub(super) fn upstream(lua: &Lua, ctx: &WorldRef, analyzer: &str) -> Option<Vec<
                     if level > 0. && !flag(ctx, src, "Bypass", false) {
                         chain.push(filter::Stage::Distortion(level));
                     }
-                    stack.push((src, gain, chain, Open));
+                    stack.push((src, gain, chain, Open, channel));
                 }
                 Some("AudioFilter") => {
                     let mut chain = filters.clone();
                     chain.extend(filter::Filter::read(ctx, src).map(filter::Stage::Section));
-                    stack.push((src, gain, chain, Linear));
+                    stack.push((src, gain, chain, Linear, channel));
                 }
                 Some("AudioTremolo") => {
                     let mut chain = filters.clone();
                     chain.extend(filter::Tremolo::read(ctx, src));
-                    stack.push((src, gain, chain, Linear));
+                    stack.push((src, gain, chain, Linear, channel));
                 }
                 Some("AudioEqualizer") => {
                     let mut chain = filters.clone();
                     let scale = filter::Filter::equalizer(ctx, src, &mut chain);
-                    stack.push((src, (gain * scale).min(1024.), chain, Linear));
+                    stack.push((src, (gain * scale).min(1024.), chain, Linear, channel));
                 }
                 Some("AudioFader") => {
                     let scale = if flag(ctx, src, "Bypass", false) {
@@ -222,9 +268,15 @@ pub(super) fn upstream(lua: &Lua, ctx: &WorldRef, analyzer: &str) -> Option<Vec<
                     } else {
                         num(ctx, src, "Volume", 1.).clamp(0., 10.)
                     };
-                    stack.push((src, (gain * scale).min(1024.), filters.clone(), Linear));
+                    stack.push((
+                        src,
+                        (gain * scale).min(1024.),
+                        filters.clone(),
+                        Linear,
+                        channel,
+                    ));
                 }
-                _ => stack.push((src, gain, filters.clone(), Linear)),
+                _ => stack.push((src, gain, filters.clone(), Linear, channel)),
             }
         }
     }
@@ -243,7 +295,7 @@ impl Renderer {
         histories: &mut Vec<filter::History>,
         first: f64,
         out: &mut [f64],
-        mut source: impl FnMut(usize, &str, f64, &mut [f64]) -> mlua::Result<()>,
+        mut source: impl FnMut(usize, &str, f64, Option<Pin>, &mut [f64]) -> mlua::Result<()>,
     ) -> mlua::Result<()> {
         let mut depth = 0;
         for (i, route) in routes.iter().enumerate() {
@@ -268,20 +320,20 @@ impl Renderer {
                         *y += gain * x;
                     }
                 }
-                Route::Source(id, gain, filters) => {
+                Route::Source(id, gain, filters, pin) => {
                     let dest = self.buses[..depth]
                         .last_mut()
                         .map(Vec::as_mut_slice)
                         .unwrap_or(out);
                     if filters.is_empty() {
-                        source(i, id, *gain, dest)?;
+                        source(i, id, *gain, *pin, dest)?;
                         if let Some(history) = histories.get_mut(i) {
                             *history = Default::default();
                         }
                     } else {
                         self.scratch.clear();
                         self.scratch.resize(dest.len(), 0.);
-                        source(i, id, *gain, &mut self.scratch)?;
+                        source(i, id, *gain, *pin, &mut self.scratch)?;
                         histories.resize_with(histories.len().max(i + 1), Default::default);
                         histories[i].apply(id, filters, first, &mut self.scratch, None)?;
                         for (y, x) in dest.iter_mut().zip(&self.scratch) {
@@ -413,7 +465,7 @@ fn mix(
         &mut histories,
         first,
         &mut out,
-        |_, src, gain, dest| {
+        |_, src, gain, pin, dest| {
             if ctx.borrow().nodes.live_class_name(src) == Some("AudioTextToSpeech") {
                 if let Some(s) = speech::Source::get(lua, ctx, src, gain) {
                     s.mix(dest, -(len as isize));
@@ -438,13 +490,14 @@ fn mix(
                     return Ok(());
                 };
                 let ([start, _], [lo, hi]) = p.bounds(a.duration);
+                let channel = pcm.channel(pin);
                 for (i, sample) in dest.iter_mut().enumerate() {
                     let mut at = p.position - ((len - i) as f64 / RATE) * p.speed;
                     if p.looping && p.loops > 0 && at < lo {
                         at = lo + (at - lo).rem_euclid(hi - lo);
                     }
                     if at >= start {
-                        *sample += pcm.at(at) * gain * p.volume;
+                        *sample += pcm.channel_at(at, channel) * gain * p.volume;
                     }
                 }
             }

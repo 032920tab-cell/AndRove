@@ -119,9 +119,9 @@ pub(super) fn audio_inputs(lua: &Lua, ctx: &WorldRef) -> Snapshot {
     Snapshot(graph(lua, ctx))
 }
 impl Snapshot {
-    pub(super) fn inputs(&self) -> impl Iterator<Item = (&str, &str, bool)> {
+    pub(super) fn inputs(&self) -> impl Iterator<Item = (&str, &str, &'static str, &'static str)> {
         self.0.values().map(|edge| (
-            edge.target.as_str(), edge.source.as_str(), edge.input == "Sidechain"
+            edge.target.as_str(), edge.source.as_str(), edge.input, edge.output
         ))
     }
 }

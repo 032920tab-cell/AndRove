@@ -90,7 +90,7 @@ pub(super) fn resolve(lua: &Lua, uri: &str) -> Option<Rc<Pcm>> {
 fn blocked(lua: &Lua, ctx: &WorldRef, id: &str) -> Vec<String> {
     let links = audio_wiring::audio_inputs(lua, ctx);
     let mut sources: HashMap<&str, Vec<&str>> = HashMap::new();
-    for (to, from, _) in links.inputs() {
+    for (to, from, _, _) in links.inputs() {
         sources.entry(to).or_default().push(from);
     }
     let mut found = Vec::new();
@@ -154,7 +154,7 @@ fn start(lua: &Lua, ctx: &WorldRef, id: &str, _: MultiValue) -> Result<MultiValu
     let inputs =
         analysis::upstream(lua, ctx, id).ok_or_else(|| err("Invalid audio input graph"))?;
     for route in inputs {
-        let analysis::Route::Source(src, _, _) = route else {
+        let analysis::Route::Source(src, _, _, _) = route else {
             continue;
         };
         if ctx.borrow().nodes.live_class_name(&src) == Some(PLAYER) {
@@ -221,6 +221,7 @@ fn content(lua: &Lua, _: &WorldRef, id: &str, _: MultiValue) -> Result<MultiValu
 // Sample the upcoming interval without advancing the live player. The mixer
 // consumes the actions later, once, to drive its public events and clock.
 struct Input<'a> {
+    channel: Option<usize>,
     player: &'a Player,
     samples: &'a Pcm,
     gain: f64,
@@ -230,7 +231,7 @@ struct Input<'a> {
     bounds: ([f64; 2], [f64; 2]),
 }
 impl<'a> Input<'a> {
-    fn new(m: &'a Mixer, id: &str, gain: f64) -> Option<Self> {
+    fn new(m: &'a Mixer, id: &str, gain: f64, pin: Option<&str>) -> Option<Self> {
         let p = m.players.get(id)?;
         if !p.active() || p.speed <= 0. || p.volume * gain == 0. {
             return None;
@@ -243,6 +244,7 @@ impl<'a> Input<'a> {
         Some(Self {
             player: p,
             samples: asset.samples.as_deref()?,
+            channel: asset.samples.as_deref()?.channel(pin),
             gain: p.volume * gain,
             next: p.actions.len(),
             playing: p.playing,
@@ -285,7 +287,7 @@ impl<'a> Input<'a> {
                     if at >= end {
                         break;
                     }
-                    *dst += self.samples.at(at) * self.gain;
+                    *dst += self.samples.channel_at(at, self.channel) * self.gain;
                 }
                 self.position = advance(until - i, self.position).min(end);
                 self.playing = self.position < end;
@@ -331,7 +333,7 @@ pub(in crate::rust_host::playback) fn record(
         };
         let mut speech_inputs = Vec::new();
         for (index, route) in inputs.iter().enumerate() {
-            let analysis::Route::Source(src, gain, _) = route else {
+            let analysis::Route::Source(src, gain, _, _) = route else {
                 continue;
             };
             if ctx.borrow().nodes.live_class_name(src) == Some(PLAYER) {
@@ -379,10 +381,10 @@ pub(in crate::rust_host::playback) fn record(
             .iter()
             .flat_map(|m| {
                 inputs.iter().enumerate().filter_map(move |(i, route)| {
-                    let analysis::Route::Source(id, gain, _) = route else {
+                    let analysis::Route::Source(id, gain, _, pin) = route else {
                         return None;
                     };
-                    Input::new(m, id, *gain).map(|src| (i, src))
+                    Input::new(m, id, *gain, *pin).map(|src| (i, src))
                 })
             })
             .collect();
@@ -392,15 +394,20 @@ pub(in crate::rust_host::playback) fn record(
             let mut players = sources.iter_mut().peekable();
             let mut speech = speech_inputs.iter().peekable();
             let first = (start * RATE).round() + offset as f64;
-            let rendered =
-                renderer.mix(&inputs, histories, first, &mut mix[..n], |i, _, _, dest| {
+            let rendered = renderer.mix(
+                &inputs,
+                histories,
+                first,
+                &mut mix[..n],
+                |i, _, _, _, dest| {
                     if let Some((_, src)) = players.next_if(|(index, _)| *index == i) {
                         src.mix(dest, start, offset);
                     } else if let Some((_, src)) = speech.next_if(|(index, _)| *index == i) {
                         src.mix(dest, offset as isize);
                     }
                     Ok(())
-                });
+                },
+            );
             if rendered.is_err() {
                 take.recording = false;
                 break;

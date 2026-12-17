@@ -1,5 +1,5 @@
-//! Bounded audio reads. Metadata only for ordinary playback; downmix to
-//! a mono signal only for explicit waveform or analyzer demand.
+//! Metadata only for ordinary playback. Keep decoded channels interleaved
+//! so splitters can select a channel before the final mono mix.
 use crate::animation_assets::AnimationBackend;
 use mlua::Lua;
 use std::{
@@ -17,12 +17,14 @@ use symphonia::core::{
 
 pub(super) struct Pcm {
     pub rate: u32,
+    layout: u32,
     pub samples: Vec<i16>,
 }
 impl Pcm {
     pub(super) fn silence(rate: u32) -> Self {
         Self {
             rate,
+            layout: 1,
             samples: Vec::new(),
         }
     }
@@ -65,20 +67,76 @@ impl Pcm {
         Some(())
     }
     pub fn at(&self, time: f64) -> f64 {
+        self.channel_at(time, None)
+    }
+    pub(super) fn frames(&self) -> usize {
+        self.samples.len() / self.layout.count_ones() as usize
+    }
+    pub(super) fn channel(&self, pin: Option<&str>) -> Option<usize> {
+        use symphonia::core::audio::Channels as C;
+        if self.layout.count_ones() == 1 {
+            return None;
+        }
+        let bit = match pin? {
+            "Left" => C::FRONT_LEFT,
+            "Right" => C::FRONT_RIGHT,
+            "Center" => C::FRONT_CENTRE,
+            "Sub" => C::LFE1,
+            "BackLeft" => C::REAR_LEFT,
+            "BackRight" => C::REAR_RIGHT,
+            "SurroundLeft" => C::SIDE_LEFT,
+            "SurroundRight" => C::SIDE_RIGHT,
+            "TopLeft" => C::TOP_FRONT_LEFT,
+            "TopRight" => C::TOP_FRONT_RIGHT,
+            "TopBackLeft" => C::TOP_REAR_LEFT,
+            "TopBackRight" => C::TOP_REAR_RIGHT,
+            _ => return None,
+        }
+        .bits();
+        if self.layout & bit == 0 {
+            return Some(usize::MAX);
+        }
+        Some((self.layout & (bit - 1)).count_ones() as usize)
+    }
+    pub(super) fn channel_at(&self, time: f64, channel: Option<usize>) -> f64 {
         if !time.is_finite() || time < 0. {
             return 0.;
         }
         let at = time * self.rate as f64;
         let i = at as usize;
-        let Some(&a) = self.samples.get(i) else {
+        let width = self.layout.count_ones() as usize;
+        if i >= self.samples.len() / width {
             return 0.;
+        }
+        let sample = |frame: usize| {
+            let start = frame * width;
+            if width == 1 {
+                return self.samples[start] as f64;
+            }
+            if let Some(c) = channel {
+                return if c < width {
+                    self.samples[start + c] as f64
+                } else {
+                    0.
+                };
+            }
+            self.samples[start..start + width]
+                .iter()
+                .map(|x| *x as i32)
+                .sum::<i32>() as f64
+                / width as f64
         };
-        let b = self.samples.get(i + 1).copied().unwrap_or(a);
-        (f64::from(a) + (f64::from(b) - f64::from(a)) * at.fract()) / 32768.
+        let a = sample(i);
+        let b = if (i + 1) * width < self.samples.len() {
+            sample(i + 1)
+        } else {
+            a
+        };
+        (a + (b - a) * at.fract()) / 32768.
     }
     pub fn waveform(&self, start: f64, end: f64, n: usize) -> Vec<f64> {
         let mut values = Vec::with_capacity(n);
-        let len = self.samples.len() as f64 / self.rate as f64;
+        let len = self.frames() as f64 / self.rate as f64;
         let a = start.clamp(0., len);
         let b = end.clamp(a, len);
         if a == b {
@@ -167,10 +225,7 @@ fn decode(bytes: Vec<u8>, demand: bool) -> Option<Loaded> {
         .ok()?;
     let mut rate = params.sample_rate.unwrap_or(0);
     let frames = params.n_frames;
-    let mut data = Pcm {
-        rate,
-        samples: Vec::new(),
-    };
+    let mut data = Pcm::silence(rate);
     let mut buffer: Option<SampleBuffer<f32>> = None;
     let mut count = 0usize;
     for _ in 0..250_000 {
@@ -204,7 +259,7 @@ fn decode(bytes: Vec<u8>, demand: bool) -> Option<Loaded> {
             return None;
         }
         count = count.checked_add(size)?;
-        if !demand || frames.is_some_and(|n| n > MAX_SAMPLES as u64) {
+        if !demand || frames.is_some_and(|n| n > (MAX_SAMPLES / channels) as u64) {
             if let Some(frames) = frames.filter(|n| *n > 0) {
                 let duration = frames as f64 / rate as f64;
                 return (duration <= 86400.).then_some(Loaded {
@@ -217,7 +272,16 @@ fn decode(bytes: Vec<u8>, demand: bool) -> Option<Loaded> {
             }
             continue;
         }
-        data.reserve(count, frames)?;
+        if data.samples.is_empty() {
+            data.layout = spec.channels.bits();
+        }
+        if data.layout != spec.channels.bits() {
+            return None;
+        }
+        data.reserve(
+            count.checked_mul(channels)?,
+            frames.and_then(|n| n.checked_mul(channels as u64)),
+        )?;
         if buffer
             .as_ref()
             .is_none_or(|b| b.capacity() < decoded.capacity() * channels)
@@ -226,12 +290,13 @@ fn decode(bytes: Vec<u8>, demand: bool) -> Option<Loaded> {
         }
         let scratch = buffer.as_mut()?;
         scratch.copy_interleaved_ref(decoded);
-        let mono = scratch.samples().chunks_exact(channels);
-        debug_assert_eq!(mono.len(), size);
-        data.samples.extend(mono.map(|frame| {
-            let sample = frame.iter().sum::<f32>() / channels as f32;
-            (sample.clamp(-1., 1.) * 32768.).round() as i16
-        }));
+        debug_assert_eq!(scratch.samples().len(), size * channels);
+        data.samples.extend(
+            scratch
+                .samples()
+                .iter()
+                .map(|&sample| (sample.clamp(-1., 1.) * 32768.).round() as i16),
+        );
     }
     if count == 0 || rate == 0 {
         return None;
