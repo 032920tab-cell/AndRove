@@ -812,15 +812,25 @@ impl Formula {
                     },
                 }
             }
-            _ => self.run(params,false),
+            _ => self.run(params)?.number(),
         }
     }
 
     pub(super) fn boolean(&self, params: Option<&mlua::Table>) -> Option<bool> {
-        self.run(params,true).map(|x| x != 0.)
+        match self.run(params)? { Scalar::Bool(v) => Some(v), _ => None }
     }
 
-    fn run(&self, params: Option<&mlua::Table>, boolean: bool) -> Option<f64> {
+    pub(super) fn text_index(&self, params: Option<&mlua::Table>, names: &std::collections::HashMap<String,usize>) -> Option<usize> {
+        let lookup = |v:&[u8]| names.get(std::str::from_utf8(v).ok()?).copied();
+        match self.run(params)? {
+            Scalar::Text(v) => lookup(v),
+            Scalar::Joined(v) => lookup(&v),
+            Scalar::RuntimeText(v) => lookup(&v.as_bytes()),
+            _ => None,
+        }
+    }
+
+    fn run(&self, params: Option<&mlua::Table>) -> Option<Scalar<'_>> {
         use Scalar::*;
         let mut stack = [const { Nil }; 64];
         let mut n: usize = 0;
@@ -874,7 +884,7 @@ impl Formula {
                     n -= 2;
                     Components(Tuple::binary(&stack[n], &stack[n + 1], *op)?)
                 }
-                Op::Return => return stack[n - 1].number(),
+                Op::Return => return Some(std::mem::replace(&mut stack[n-1],Nil)),
                 Op::Jump(to) => {
                     pc = *to;
                     continue;
@@ -1036,13 +1046,7 @@ impl Formula {
             *stack.get_mut(n)? = value;
             n += 1;
         }
-        if boolean {
-            return match &stack[n-1] {
-                Bool(v) => Some(if *v { 1. } else { 0. }),
-                _ => None,
-            };
-        }
-        stack[n - 1].number()
+        Some(std::mem::replace(&mut stack[n-1],Nil))
     }
 }
 

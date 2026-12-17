@@ -2379,18 +2379,20 @@ fn fire_animation_frames(
     if let Some(blend) = &graph.blend {
         // Only the dominant input emits events. Prefer the lower stop on ties.
         let [first, second, third] = blend.samples(t.parameters.as_deref());
-        if blend.overlay {
+        if blend.overlay || blend.selects() {
             // The layers have independent rates and loop points. Merge on
             // elapsed parent seconds, preserving base-first ties.
             let mut pending = Vec::new();
-            for (id, weight, window) in [first, second] {
+            for (index,(id, weight, window)) in [first, second].into_iter().enumerate() {
                 let audible = if window.shot {
                     blend.shot_events().0
-                } else { weight != 0. || blend.arithmetic };
+                } else { weight != 0. || blend.arithmetic || (blend.selects() && !id.is_empty()) };
                 if audible {
                     if let Some(clip) = clips.get(id) {
-                        visit_graph_input(t,graph,clip,window,length,from,to,forward,include_start,
+                        let include = if blend.selects() { index==0 && blend.selection_started() } else { include_start };
+                        visit_graph_input(t,graph,clip,window,length,from,to,forward,include,
                             |at,frame| {
+                                if !blend.selection_audible(index,at) { return Ok(()); }
                                 if pending.len() + *work >= 100_000 {
                                     return Err(err("animation timeline event budget exceeded"));
                                 }
@@ -3976,7 +3978,7 @@ fn advance_tracks(
             let amount = remaining.min(distance.max(0.));
             let end = t.position + if forward { amount } else { -amount };
             if let Some(g)=&t.graph_source {
-                g.step_shot(t.position,end-t.position,t.parameters.as_deref(),clips);
+                g.step_nodes(t.position,end-t.position,t.parameters.as_deref(),clips);
             }
             if fire_animation_frames(
                 lua,

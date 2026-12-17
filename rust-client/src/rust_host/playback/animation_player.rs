@@ -406,7 +406,7 @@ pub(super) fn step(lua: &Lua, ctx: &WorldRef, elapsed: f64) -> mlua::Result<()> 
                 let next = position + delta;
                 if next.is_finite() {
                     if let Some(g)=&p.graph {
-                        g.step_shot(position,delta,store.player_parameters.get(&id),&store.animation_clips);
+                        g.step_nodes(position,delta,store.player_parameters.get(&id),&store.animation_clips);
                     }
                 }
                 if next.is_finite() && delta != 0. {

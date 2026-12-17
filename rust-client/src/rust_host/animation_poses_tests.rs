@@ -554,6 +554,83 @@ fn start_shot(player:bool) -> (Lua,WorldRef) {
 }
 
 #[test]
+fn select_node_switches_named_inputs_with_destination_fades() {
+    for player in [false,true] {
+        let (lua,ctx)=setup();
+        lua.globals().set("player",player).unwrap();
+        lua.load(r#"
+            local g=Instance.new("AnimationGraphDefinition")
+            g:SetAttribute("Mode","walk")
+            local function node(kind)
+                local n=Instance.new("AnimationNodeDefinition",g)
+                n.NodeType=Enum.AnimationNodeType[kind]
+                return n
+            end
+            local function wire(n,key,v)
+                local w=Instance.new("ObjectValue",n)
+                w.Name,w.Value=key,v
+                return w
+            end
+            local s=node("SelectNode")
+            s:SetAttribute("DefaultTransitionDuration",.5)
+            for _,key in {"run","idle","walk"} do
+                local n=node("ClipNode")
+                n:SetAttribute("AnimationId",key)
+                s:AddInputPin("pose_"..key)
+                local w=wire(s,"pose_"..key,n)
+                if key=="run" then w:SetAttribute("TransitionOverrideDuration",1) end
+            end
+            local expr=Instance.new("AnimationValueNodeDefinition",g)
+            expr.NodeType=Enum.AnimationValueNodeType.Expression
+            expr:SetAttribute("Expression","'pose_'..Mode")
+            wire(s,"Selection",Instance.new("AnimationValueOutputDefinition",expr))
+            wire(node("GraphOutput"),"Pose",s)
+            local id=game:GetService("AnimationClipProvider"):RegisterAnimationClip(g)
+            if player then
+                m=Instance.new("AnimationPlayer",rig)
+                m.AnimationContent=Content.fromUri(id)
+                m.Loop=true
+                m:Play()
+            else
+                m=load(id)
+                m.Looped=true
+                marks={}
+                m:GetMarkerReachedSignal("Step"):Connect(function(v) table.insert(marks,v) end)
+                m:Play(0)
+            end
+        "#).exec().unwrap();
+        step(&lua,&ctx,0.);
+        for (name,x) in [("idle",0.),("walk",4.),("run",12.)] {
+            let mut data=clip(x);
+            data["keyframes"].as_array_mut().unwrap().insert(1,json!({
+                "time":0.25,"name":name,"poses":[],
+                "markers":[{"name":"Step","value":name}]
+            }));
+            complete(&lua,name,data);
+        }
+        let advance=|dt,x:f64| {
+            step(&lua,&ctx,dt);
+            lua.globals().set("expected",x).unwrap();
+            lua.load("assert(math.abs(joint.Transform.X-expected)<.001,tostring(joint.Transform.X)..' expected '..expected)").exec().unwrap();
+        };
+        advance(0.5,1.);
+        lua.load("m:SetParameter('Mode','run')").exec().unwrap();
+        advance(0.5,2.5);
+        advance(0.5,6.);
+        lua.load("m:SetParameter('Mode','idle')").exec().unwrap();
+        advance(0.25,3.75);
+        advance(0.25,0.);
+        lua.load("m:SetParameter('Mode',nil)").exec().unwrap();
+        advance(0.5,1.);
+        if !player {
+            let sched=lua.app_data_ref::<scheduler::SchedulerRef>().unwrap().clone();
+            scheduler::step(&lua,&sched,std::time::Instant::now(),std::time::Duration::from_secs(1));
+            lua.load("assert(table.concat(marks,',')=='walk,run,idle,walk',table.concat(marks,','))").exec().unwrap();
+        }
+    }
+}
+
+#[test]
 fn one_shot_marker_order_and_cancel_cutoff_are_frame_independent() {
     for small in [false,true] {
         let (lua,ctx)=start_shot(false);
