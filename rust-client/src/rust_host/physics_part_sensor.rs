@@ -64,6 +64,8 @@ fn extents(ctx: &world::WorldRef, id: &str) -> Option<Aabb3> {
 }
 
 fn probe(ctx: &world::WorldRef, id: &str) -> mlua::Result<Option<Hit>> {
+    #[cfg(test)]
+    PROBES.with(|n| n.set(n.get() + 1));
     let Some(part) = ctx.borrow().nodes.live_parent(id) else {
         return Ok(None);
     };
@@ -160,16 +162,29 @@ pub(super) fn probe_at(
     Ok(best)
 }
 
+// The outputs live on each sensor. Remember only which sensors already
+// sampled this world revision, with bounded storage per Lua VM.
 #[derive(Default)]
-struct Last(RefCell<Option<(u64, u64, Arc<str>)>>);
+struct Recent {
+    stamp: (u64, u64),
+    ids: [Option<Arc<str>>; 4],
+    next: usize,
+}
+
+type Last = RefCell<Recent>;
+
+#[cfg(test)]
+thread_local! {
+    static PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 pub(super) fn update(lua: &Lua, ctx: &world::WorldRef, id: &str) -> mlua::Result<()> {
     {
         let w = ctx.borrow();
         if lua.app_data_ref::<Last>().is_some_and(|last| {
-            last.0.borrow().as_ref().is_some_and(|(uid, epoch, key)| {
-                *uid == w.uid && *epoch == w.nodes.epoch() && key.as_ref() == id
-            })
+            let recent = last.borrow();
+            recent.stamp == (w.uid, w.nodes.epoch())
+                && recent.ids.iter().any(|key| key.as_deref() == Some(id))
         }) {
             return Ok(());
         }
@@ -209,10 +224,14 @@ pub(super) fn update(lua: &Lua, ctx: &world::WorldRef, id: &str) -> mlua::Result
     }
     if let Some(last) = lua.app_data_ref::<Last>() {
         let w = ctx.borrow();
-        *last.0.borrow_mut() = w
-            .nodes
-            .shared_id(id)
-            .map(|key| (w.uid, w.nodes.epoch(), key));
+        let stamp = (w.uid, w.nodes.epoch());
+        let mut recent = last.borrow_mut();
+        if recent.stamp != stamp {
+            *recent = Recent { stamp, ..Recent::default() };
+        }
+        let slot = recent.next;
+        recent.ids[slot] = w.nodes.shared_id(id);
+        recent.next = (slot + 1) % recent.ids.len();
     }
     for (key, dirty) in KEYS.into_iter().zip(changed) {
         if dirty && ctx.borrow().nodes.is_live(id) {
@@ -306,6 +325,40 @@ mod checks {
         )
         .exec()
         .unwrap();
+    }
+
+    #[test]
+    fn alternating_reads_reuse_probes_until_a_listener_moves_the_floor() {
+        let (lua, ctx, sched) = tests::hero_world();
+        lua.load(r#"
+            local root=workspace.Hero.HumanoidRootPart
+            a=Instance.new("ControllerPartSensor",root)
+            b=Instance.new("ControllerPartSensor",root)
+            a.SearchDistance=5
+            b.SearchDistance=5
+            events=0
+            a.OnSensorOutputChanged:Connect(function()
+                events+=1
+                if events==1 then
+                    workspace.Baseplate.Position=Vector3.new(0,-30,0)
+                    assert(b.SensedPart==nil and a.SensedPart==nil)
+                    moved=true
+                end
+            end)
+            a:Sense()
+            b:Sense()
+            a:Sense()
+        "#).exec().unwrap();
+        PROBES.with(|n| n.set(0));
+        lua.load(r#"
+            for i=1,32 do
+                assert(a.SensedPart==workspace.Baseplate)
+                assert(b.SensedPart==workspace.Baseplate)
+            end
+        "#).exec().unwrap();
+        assert_eq!(PROBES.with(|n| n.get()), 0);
+        tests::pump_frames(&lua, &ctx, &sched, 2, 1./60.);
+        lua.load("assert(moved and events==2,tostring(events))").exec().unwrap();
     }
 
     #[test]
