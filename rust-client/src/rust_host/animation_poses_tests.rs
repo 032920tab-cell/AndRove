@@ -253,6 +253,9 @@ fn start_blend_expression(lua: &Lua, player: bool, expression: &str) {
         local g=Instance.new("AnimationGraphDefinition")
         g:SetAttribute("Travel",.25)
         g:SetAttribute("Grounded",true)
+        g:SetAttribute("Move",Vector3.zero)
+        g:SetAttribute("Stick",Vector2.zero)
+        g:SetAttribute("Tint",Color3.new())
         g:SetAttribute("Mode","walk")
         g:SetAttribute("Tempo",1)
         local function node(kind)
@@ -292,6 +295,26 @@ fn start_blend_expression(lua: &Lua, player: bool, expression: &str) {
             movement:Play(0)
         end
     "#).exec().unwrap();
+}
+
+#[test]
+fn animation_graph_vector_drivers_follow_runtime_and_default_values() {
+    let (lua,ctx)=setup();
+    start_blend_expression(&lua,false,"Move.Magnitude + Stick.X + Tint.G");
+    for (name,x) in [("Idle",0.),("Walk",4.),("Run",12.)] {
+        complete(&lua,name,clip(x));
+    }
+    step(&lua,&ctx,1.);
+    lua.load(r#"
+        assert(joint.Transform.X==0)
+        movement:SetParameter("Move",Vector3.new(.3,0,.4))
+        movement:SetParameter("Stick",Vector2.new(.125,0))
+        movement:SetParameter("Tint",Color3.new(0,.125,0))
+    "#).exec().unwrap();
+    step(&lua,&ctx,0.);
+    lua.load("assert(math.abs(joint.Transform.X-4)<.001); movement:SetParameter('Move',nil)").exec().unwrap();
+    step(&lua,&ctx,0.);
+    lua.load("assert(math.abs(joint.Transform.X-1)<.001)").exec().unwrap();
 }
 
 #[test]

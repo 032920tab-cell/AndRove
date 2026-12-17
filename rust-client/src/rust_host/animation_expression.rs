@@ -2,6 +2,50 @@
 use super::*;
 
 #[test]
+fn vector_graph_inputs_support_components_and_arithmetic() {
+    let defaults = serde_json::Map::from_iter([
+        ("Move".into(), json!({"$vector3":[3,0,4]})),
+        ("Stick".into(), json!({"$vector2":[0.25,0.5]})),
+        ("Tint".into(), json!({"$color3":[0.25,0.5,1]})),
+    ]);
+    for (text, want) in [
+        ("Move.Magnitude", 5.),
+        ("Move.Unit.Z", 0.8),
+        ("(Move - Vector3.new(3,0,0)).Magnitude", 4.),
+        ("(2 * Stick + Vector2.xAxis).X", 1.5),
+        ("(-Stick / 2).Y", -0.25),
+        ("(Vector3.one * Move).Z", 4.),
+        ("(Vector2.new(3,4) + Vector2.zero).Unit.X", 0.6),
+        ("Color3.fromRGB(255,128,0).G", 128. / 255.),
+        ("Tint.R + Color3.new(1,0.5,0).G", 0.75),
+        (
+            "local v=Move*2\nreturn if v.Magnitude>1 then v.Unit.X else 0",
+            0.6,
+        ),
+    ] {
+        let actual = Formula::parse(text, &defaults).and_then(|f| f.evaluate(None));
+        assert!(
+            actual.is_some_and(|n| (n - want).abs() < 1e-6),
+            "{text}: {actual:?}"
+        );
+    }
+    for bad in [
+        "Move.R",
+        "Stick.Z",
+        "(Move + Stick).X",
+        "Vector3.zero.Unit.X",
+        "Tint.X",
+    ] {
+        assert!(
+            Formula::parse(bad, &defaults)
+                .and_then(|f| f.evaluate(None))
+                .is_none(),
+            "{bad}"
+        );
+    }
+}
+
+#[test]
 fn multiline_graphs_resolve_locals_and_early_returns() {
     let lua = Lua::new();
     let defaults = serde_json::Map::from_iter([("Speed".into(), json!(2.))]);
@@ -165,6 +209,9 @@ fn graph_math_matches_luau() {
 
 pub(super) struct Formula(Vec<Op>);
 enum Op {
+    Tuple(Tuple),
+    Construct(Kind, bool),
+    Member(&'static str),
     Local(usize),
     Return,
     Number(f64),
@@ -194,6 +241,40 @@ struct Parser<'a> {
 }
 
 impl Parser<'_> {
+    fn constructor(&mut self, kind: Kind, depth: usize) -> Option<()> {
+        let rgb = kind == Kind::Color && self.keyword("fromRGB");
+        if rgb || self.keyword("new") {
+            self.eat("(").then_some(())?;
+            if !rgb && self.eat(")") {
+                self.code.push(Op::Tuple(Tuple(kind, [0.; 3])));
+                return Some(());
+            }
+            for i in 0..kind.len() {
+                if i > 0 {
+                    self.eat(",").then_some(())?;
+                }
+                self.expr(0, depth + 1)?;
+            }
+            self.eat(")").then_some(())?;
+            self.code.push(Op::Construct(kind, rgb));
+        } else {
+            if kind == Kind::Color {
+                return None;
+            }
+            let mut v = [0.; 3];
+            if self.keyword("one") {
+                v[..kind.len()].fill(1.);
+            } else if !self.keyword("zero") {
+                let axis = ["xAxis", "yAxis", "zAxis"][..kind.len()]
+                    .iter()
+                    .position(|s| self.keyword(s))?;
+                v[axis] = 1.;
+            }
+            self.code.push(Op::Tuple(Tuple(kind, v)));
+        }
+        Some(())
+    }
+
     // Initializers leave their result on the stack. Later reads duplicate
     // that slot, so a local is computed once and cannot mutate parameters.
     fn program(&mut self) -> Option<()> {
@@ -427,6 +508,12 @@ impl Parser<'_> {
             self.eat(")").then_some(())?;
         } else if self.eat("math.") {
             self.math(depth)?;
+        } else if self.eat("Vector3.") {
+            self.constructor(Kind::V3, depth)?;
+        } else if self.eat("Vector2.") {
+            self.constructor(Kind::V2, depth)?;
+        } else if self.eat("Color3.") {
+            self.constructor(Kind::Color, depth)?;
         } else {
             let first = *self.rest.as_bytes().first()?;
             let numeric = first.is_ascii_digit() || first == b'.';
@@ -470,11 +557,24 @@ impl Parser<'_> {
                     return None;
                 }
                 let default = self.defaults.get(token)?;
-                if !(default.is_number() || default.is_boolean() || default.is_string()) {
+                if !(default.is_number()
+                    || default.is_boolean()
+                    || default.is_string()
+                    || Tuple::decode(default).is_some())
+                {
                     return None;
                 }
                 Op::Param(token.to_owned(), default.clone())
             });
+        }
+        while self.eat(".") {
+            let member = ["X", "Y", "Z", "Magnitude", "Unit", "R", "G", "B"]
+                .into_iter()
+                .find(|m| self.keyword(m))?;
+            self.code.push(Op::Member(member));
+            if self.code.len() > 128 {
+                return None;
+            }
         }
         loop {
             self.rest = self.rest.trim_start();
@@ -564,6 +664,38 @@ impl Formula {
             pc += 1;
             let value = match op {
                 Op::Local(slot) => stack[*slot].clone(),
+                Op::Tuple(v) => Components(*v),
+                Op::Construct(kind, rgb) => {
+                    n -= kind.len();
+                    let mut v = [0.; 3];
+                    for i in 0..kind.len() {
+                        let x = stack[n + i].number()?;
+                        v[i] = (if *rgb { x / 255. } else { x }) as f32;
+                    }
+                    Components(Tuple(*kind, v))
+                }
+                Op::Member(key) => {
+                    n -= 1;
+                    let Components(v) = stack[n] else { return None };
+                    v.member(key)?
+                }
+                Op::Neg if matches!(stack[n - 1], Components(_)) => {
+                    n -= 1;
+                    let Components(Tuple(kind, v)) = stack[n] else {
+                        return None;
+                    };
+                    if kind == Kind::Color {
+                        return None;
+                    }
+                    Components(Tuple(kind, v.map(|x| -x)))
+                }
+                Op::Binary(op)
+                    if matches!(stack[n - 2], Components(_))
+                        || matches!(stack[n - 1], Components(_)) =>
+                {
+                    n -= 2;
+                    Components(Tuple::binary(&stack[n], &stack[n + 1], *op)?)
+                }
                 Op::Return => return stack[n - 1].number(),
                 Op::Jump(to) => {
                     pc = *to;
@@ -595,11 +727,22 @@ impl Formula {
                     match param {
                         Value::Boolean(v) => Bool(v),
                         Value::String(v) => RuntimeText(v),
+                        Value::Vector(v) => Components(Tuple(Kind::V3, [v.x(), v.y(), v.z()])),
+                        Value::UserData(v) => {
+                            use crate::rust_host::numeric::{Color3, Vector2};
+                            if let Ok(t) = v.borrow::<Vector2>() {
+                                Components(Tuple(Kind::V2, [t.x as f32, t.y as f32, 0.]))
+                            } else {
+                                let t = v.borrow::<Color3>().ok()?;
+                                Components(Tuple(Kind::Color, [t.r as f32, t.g as f32, t.b as f32]))
+                            }
+                        }
                         Value::Integer(v) => Num(v as f64),
                         Value::Number(v) if v.is_finite() => Num(v),
                         Value::Nil => match default {
                             Json::String(s) => Text(s.as_bytes()),
                             Json::Bool(b) => Bool(*b),
+                            Json::Object(_) => Components(Tuple::decode(default)?),
                             _ => Num(default.as_f64()?),
                         },
                         _ => return None,
@@ -688,6 +831,11 @@ impl Formula {
                     Num(v)
                 }
             };
+            if let Components(Tuple(_, v)) = &value {
+                if !v.iter().all(|x| x.is_finite()) {
+                    return None;
+                }
+            }
             *stack.get_mut(n)? = value;
             n += 1;
         }
@@ -695,8 +843,94 @@ impl Formula {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    V2,
+    V3,
+    Color,
+}
+impl Kind {
+    fn len(self) -> usize {
+        if self == Kind::V2 {
+            2
+        } else {
+            3
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct Tuple(Kind, [f32; 3]);
+impl Tuple {
+    fn decode(value: &Json) -> Option<Self> {
+        let (tag, data) = value.as_object()?.iter().next()?;
+        let kind = match tag.as_str() {
+            "$vector2" => Kind::V2,
+            "$vector3" => Kind::V3,
+            "$color3" => Kind::Color,
+            _ => return None,
+        };
+        let data = data.as_array()?;
+        if data.len() != kind.len() {
+            return None;
+        }
+        let mut v = [0.; 3];
+        for (i, x) in data.iter().enumerate() {
+            v[i] = x.as_f64()? as f32;
+        }
+        Some(Self(kind, v))
+    }
+    fn member(self, key: &str) -> Option<Scalar<'static>> {
+        let Self(kind, v) = self;
+        if kind != Kind::Color && matches!(key, "Magnitude" | "Unit") {
+            let length = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+            if !length.is_finite() {
+                return None;
+            }
+            if key == "Magnitude" {
+                return Some(Scalar::Num(length as f64));
+            }
+            return Some(Scalar::Components(Self(kind, v.map(|x| x / length))));
+        }
+        let keys = if kind == Kind::Color {
+            ["R", "G", "B"]
+        } else {
+            ["X", "Y", "Z"]
+        };
+        let index = keys[..kind.len()].iter().position(|&k| k == key)?;
+        Some(Scalar::Num(v[index] as f64))
+    }
+    fn binary(a: &Scalar, b: &Scalar, op: u8) -> Option<Self> {
+        use Scalar::*;
+        let (kind, left, right) = match (a, b) {
+            (Components(Self(k, a)), Components(Self(l, b))) if k == l => (*k, *a, *b),
+            (Components(Self(k, a)), Num(b)) if matches!(op, b'*' | b'/') => {
+                (*k, *a, [*b as f32; 3])
+            }
+            (Num(a), Components(Self(k, b))) if op == b'*' => (*k, [*a as f32; 3], *b),
+            _ => return None,
+        };
+        if kind == Kind::Color {
+            return None;
+        }
+        let mut v = [0.; 3];
+        for i in 0..kind.len() {
+            let (x, y) = (left[i], right[i]);
+            v[i] = match op {
+                b'+' => x + y,
+                b'-' => x - y,
+                b'*' => x * y,
+                b'/' => x / y,
+                _ => return None,
+            };
+        }
+        Some(Self(kind, v))
+    }
+}
+
 #[derive(Clone)]
 enum Scalar<'a> {
+    Components(Tuple),
     Nil,
     Bool(bool),
     Num(f64),
@@ -718,6 +952,7 @@ impl Scalar<'_> {
         use Scalar::*;
         match (self, other) {
             (Nil, Nil) => true,
+            (Components(a), Components(b)) => a == b,
             (Bool(a), Bool(b)) => a == b,
             (Num(a), Num(b)) => a == b,
             (Text(a), Text(b)) => a == b,
