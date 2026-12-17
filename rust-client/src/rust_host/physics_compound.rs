@@ -91,12 +91,23 @@ fn shared_fall(object: &SimulatedAssembly) -> bool {
 }
 
 impl BodyHit {
+    fn relative_arm(
+        rider: &SimulatedAssembly, object: &SimulatedAssembly, point: [f64; 3], time: f64, substep: f64,
+    ) -> [f64; 3] {
+        let travel = sub3(sub3(rider.pos, rider.step_start), sub3(object.pos, object.step_start));
+        let mut arm = sub3(sub3(point, object.center()), scale3(travel, 1. - time));
+        if shared_fall(object) && rider.walk.as_ref().is_some_and(|w| w.arc_bend < 0.) {
+            arm[1] += ((rider.lin_vel[1] - object.lin_vel[1]) * substep - travel[1]) * time;
+        }
+        arm
+    }
+
     // Each panel responds independently to the shared change in walker
     // velocity. Eliminate panel impulses to solve just the two horizontal
     // components, regardless of the number of simultaneous contacts.
     pub(super) fn coupled_side_impulses(
         hits: &[(usize, Self)], order: &[usize], bodies: &mut [SimulatedAssembly],
-        r: usize, ctx: &world::WorldRef, impulses: &mut Vec<(f64, f64)>,
+        r: usize, ctx: &world::WorldRef, impulses: &mut Vec<(f64, f64)>, substep: f64,
     ) -> bool {
         impulses.clear();
         let mass = bodies[r].mass;
@@ -110,8 +121,7 @@ impl BodyHit {
             let closing = dot3(sub3(body.lin_vel, rider.lin_vel), hit.normal);
             if closing <= 0. { return false; }
             let center = [rider.pos[0], hit.sphere_y, rider.pos[2]];
-            let travel = sub3(sub3(rider.pos, rider.step_start), sub3(body.pos, body.step_start));
-            let arm = sub3(sub3(center, body.center()), scale3(travel, 1. - hit.time));
+            let arm = Self::relative_arm(rider, body, center, hit.time, substep);
             let torque = cross3(arm, hit.normal);
             if dot3(torque, torque) > 1e-16 { body.ensure_inertia(ctx); }
             let weight = 1. / (1. / body.mass + dot3(torque, body.spin(torque)).max(0.));
@@ -250,7 +260,7 @@ impl BodyHit {
         if let Some(frame) = frame {
             frame.swept_pair(rider, object, &rider.root_id, id, time, summaries::Face {
                 point, normal, area: 0., length: 0.,
-            }, rotating.map(|(_, velocity)| velocity), normal[1] < -1e-6 && shared_fall(object));
+            }, rotating.map(|(_, velocity)| velocity), shared_fall(object));
         }
         if touch && rider.can_touch { insert_ordered_pair(contacts, &rider.root_id, id); }
         if matches!(coupled, Some((0., _))) { return; }
@@ -263,11 +273,7 @@ impl BodyHit {
             if rider.grounded && normal[1] < -0.9999 {
                 return ([0.; 3], object.lin_vel);
             }
-            let travel = sub3(sub3(rider.pos, rider.step_start), sub3(object.pos, object.step_start));
-            let mut arm = sub3(sub3(point, object.center()), scale3(travel, 1. - time));
-            if normal[1] < -1e-6 && shared_fall(object) && rider.walk.as_ref().is_some_and(|w| w.arc_bend < 0.) {
-                arm[1] += ((rider.lin_vel[1] - object.lin_vel[1]) * substep - travel[1]) * time;
-            }
+            let arm = Self::relative_arm(rider, object, point, time, substep);
             (arm, add3(object.lin_vel, cross3(object.ang_vel, arm)))
         });
         // A grounded walker can move sideways but not down through its floor.
@@ -608,7 +614,9 @@ impl Shapes {
             let rise = (rider.lin_vel[1] - object.lin_vel[1]) * substep;
             head_end[1] += rise - displacement[1];
             head_path[1] = rise * (1. - since);
-            area.include(Aabb3::from_center_extents(head_end, [radius; 3]).swept(scale3(head_path, -1.)));
+            let mut capsule = Aabb3::from_center_extents(head_end, [radius; 3]);
+            if sideways { capsule.min[1] = rider.pos[1] - rider.collision_half()[1] + rise - displacement[1]; }
+            area.include(capsule.swept(scale3(head_path, -1.)));
         }
         let bend = if free { 0. } else { gravity };
         let mut start = sub3(center, relative);
@@ -642,8 +650,7 @@ impl Shapes {
             if earliest.is_some() { return earliest; }
         }
         if !area.overlaps(&self.bounds(object_index, object), 0.) { return None; }
-        let travel = if sweep { len3(relative) } else { 0. };
-        let head_length = if free { len3(head_path) } else { travel };
+        let head_length = if sweep || free { len3(head_path) } else { 0. };
         let mut best = None;
         for piece in self.pieces(object_index, object) {
             if !piece.bounds.overlaps(&area, 0.) { continue; }
@@ -653,18 +660,19 @@ impl Shapes {
             let kind = ShapeKind::of("Part", Some(pose.shape));
             let Some(c) = Collider::new(kind, pose.position, pose.rotation, pose.size, false) else { continue };
             if sideways {
-                let dir = scale3(relative, 1. / travel);
+                let dir = scale3(head_path, 1. / head_length);
                 let bottom = rider.pos[1] - rider.collision_half()[1] + radius;
-                let start = sub3([center[0], bottom, center[2]], relative);
                 let height = (center[1] - bottom).max(0.);
-                if let Some((distance, normal, y)) = c.capsule_impact(start, height, dir, radius, travel) {
+                let mut start = sub3(head_end, head_path);
+                start[1] -= height;
+                if let Some((distance, normal, y)) = c.capsule_impact(start, height, dir, radius, head_length) {
                     if normal[1].abs() <= 1e-6 {
-                        let time = since + (1. - since) * (distance / travel);
-                        let depth = (travel - distance).max(0.) * -dot3(dir, normal);
+                        let time = since + (1. - since) * (distance / head_length);
+                        let depth = (head_length - distance).max(0.) * -dot3(dir, normal);
                         if best.is_none_or(|old: BodyHit| time < old.time) {
                             // swept_pair expects the endpoint frame, before it
                             // rewinds both bodies to the contact fraction.
-                            let sphere_y = y + relative[1];
+                            let sphere_y = center[1] + (y - start[1]) - height;
                             best = Some(BodyHit { time, normal, depth, member: piece.index, sphere_y, arc_bend: 0., rotating: None });
                         }
                     }

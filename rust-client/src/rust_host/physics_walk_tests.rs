@@ -2514,6 +2514,32 @@ fn landing_summary_uses_the_moving_deck_at_contact_not_frame_end() {
 }
 
 #[test]
+fn falling_side_panel_keeps_the_contact_centered_during_free_fall() {
+    run_after(r#"
+        workspace.Gravity=3600
+        local panel=block(-4,20,0,.1,5,8)
+        panel.Anchored=false
+        panel.AssemblyLinearVelocity=v(480,-30,0)
+        root.CFrame=CFrame.new(0,20,0)
+        root.AssemblyLinearVelocity=v(0,-30,0)
+        h:Move(Vector3.zero,false)
+        root:BindToCollisionSummaries(function(rows)
+            for _,p in rows do if p.Part1==panel then impact=impact or p end end
+        end)
+        steps(1)
+        spin=panel.AssemblyAngularVelocity
+    "#,r#"
+        assert(impact,"missing falling side panel")
+        local t=3.2/480
+        assert(math.abs(impact.Time-t)<.000001,tostring(impact.Time))
+        assert(impact.Normal.X>.99 and math.abs(impact.Point.X+.75)<.001)
+        assert(math.abs(impact.Point.Y-(20-30*t-1800*t*t))<.001,tostring(impact.Point))
+        assert((impact.RelativeVelocity-Vector3.new(480,0,0)).Magnitude<.001,tostring(impact.RelativeVelocity))
+        assert(spin.Magnitude<.001,tostring(spin))
+    "#);
+}
+
+#[test]
 fn swept_character_summaries_use_hit_member_time_and_preimpact_motion() {
     for side in [false,true] {
         run_after(&format!(r#"

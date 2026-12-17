@@ -5876,7 +5876,7 @@ fn solve_dynamic_collisions(
                 false
             } else {
                 row.simultaneous.push((deck_rank, hit));
-                compound::BodyHit::coupled_side_impulses(&row.simultaneous, order, assemblies, r, ctx, &mut impulses)
+                compound::BodyHit::coupled_side_impulses(&row.simultaneous, order, assemblies, r, ctx, &mut impulses, blocks.substep)
             };
             let mut obstruction = compound::PushBlock::default();
             if coupled {
