@@ -2571,7 +2571,8 @@ fn part_has_default_group_fast(world: &world::World, id: &str) -> bool {
             return true;
         };
         let raw = proj.raw();
-        if raw.has_property("CollisionGroup") {
+        if raw.has_property("CollisionGroup") && crate::physics_properties::latest_key(
+            raw,"CollisionGroup","CollisionGroupReplicate") == "CollisionGroup" {
             return raw
                 .property_cow_str("CollisionGroup")
                 .is_some_and(|s| s.as_ref() == "Default");
@@ -2593,6 +2594,7 @@ fn part_has_default_group_fast(world: &world::World, id: &str) -> bool {
 }
 
 fn node_has_default_group(node: &world::Node) -> bool {
+    if world::newer_group_wire(node) { return false; }
     if let Some(v) = node
         .local_overrides
         .get("CollisionGroup")
@@ -2992,7 +2994,8 @@ fn read_collision_group_cow<'w>(
             return std::borrow::Cow::Borrowed("Default");
         };
         let raw = proj.raw();
-        if let Some(s) = raw.property_cow_str("CollisionGroup") {
+        if let Some(s) = raw.property_cow_str("CollisionGroup").filter(|_|
+            crate::physics_properties::latest_key(raw,"CollisionGroup","CollisionGroupReplicate") == "CollisionGroup") {
             return if s.as_ref() == "Default" {
                 std::borrow::Cow::Borrowed("Default")
             } else {
@@ -3037,6 +3040,7 @@ fn read_collision_group_cow<'w>(
             .local_overrides
             .get("CollisionGroup")
             .or_else(|| node.properties.get("CollisionGroup"))
+            .filter(|_| !world::newer_group_wire(node))
         {
             if let Some(s) = v.as_str() {
                 return std::borrow::Cow::Borrowed(s);

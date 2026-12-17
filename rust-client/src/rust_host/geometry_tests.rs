@@ -14,6 +14,29 @@ fn identity() -> CFrameValue {
 }
 
 #[test]
+fn collision_group_queries_follow_latest_received_spelling() {
+    let mut w=World::from_snapshot(&json!({"version":1,"sequence":0,"nodes":[
+        {"id":"ws","class_name":"Workspace","name":"Workspace","properties":{}},
+        {"id":"p","class_name":"Part","name":"P","parent":"ws","properties":{"CollisionGroup":"Default"}}
+    ]}),None).unwrap();
+    let check=|w:&World,name:&str| {
+        assert_eq!(super::world::get_property_from_world(w,"p","CollisionGroup").unwrap(),json!(name));
+        assert_eq!(super::read_collision_group_cow(w,"p","Part"),name);
+        if name!="Default" { assert!(!super::part_has_default_group_fast(w,"p")); }
+    };
+    check(&w,"Default");
+    for (seq,key,value,name) in [(1,"CollisionGroupReplicate","\u{1}Ghost","Ghost"),
+        (2,"CollisionGroup","Players","Players"),(3,"CollisionGroupReplicate","\0","Default")] {
+        w.apply_delta(&json!({"version":1,"delta":true,"sequence":seq,"actions":[
+            {"kind":"set","sequence":seq,"id":"p","property":key,"value":value}
+        ]}),None).unwrap();
+        check(&w,name);
+    }
+    let ctx=Rc::new(RefCell::new(w));
+    assert_eq!(super::world::get_property_revision(&ctx,"p","CollisionGroup"),Some(3));
+}
+
+#[test]
 fn raycast_result_exposes_the_engine_type_name() {
     let lua = mlua::Lua::new();
     let hit = lua
