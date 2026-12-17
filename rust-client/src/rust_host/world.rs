@@ -476,6 +476,7 @@ pub struct World {
     // Tag lists replace one another as a unit, independently of property names.
     pending_tags: PendingSets,
     pending_attributes: PendingSets,
+    pending_attribute_maps: PendingSets,
     pub services: HashMap<String, String>,
     /// Snapshot metadata; large catalogs are shared with Actor forks.
     pub snapshot: SnapshotMeta,
@@ -810,6 +811,7 @@ impl World {
             pending_sets: self.pending_sets.clone(),
             pending_tags: self.pending_tags.clone(),
             pending_attributes: self.pending_attributes.clone(),
+            pending_attribute_maps: self.pending_attribute_maps.clone(),
             services: self.services.clone(),
             snapshot: self.snapshot.clone(),
             camera_state: self.camera_state.fork_for_vm(),
@@ -1295,6 +1297,7 @@ impl World {
             pending_sets: PendingSets::default(),
             pending_tags: PendingSets::default(),
             pending_attributes: PendingSets::default(),
+            pending_attribute_maps: PendingSets::default(),
             services: HashMap::new(),
             snapshot: SnapshotMeta::default(),
             camera_state: super::camera::CameraState::default(),
@@ -1904,6 +1907,7 @@ impl World {
         // None cancels a prior queued tag list without declaring an empty known list.
         let mut staged_tags = HashMap::<&str, Option<(u64, &Json)>>::new();
         let mut staged_attrs = HashMap::<&str, HashMap<&str, (u64, &Json)>>::new();
+        let mut staged_maps = HashMap::<&str, (u64, &Json)>::new();
         let mut consumed = std::collections::HashSet::<String>::new();
         if !super::session::json_fits(delta, 32 * 1024 * 1024) {
             return Err("world delta exceeds 8 MiB".into());
@@ -2013,7 +2017,12 @@ impl World {
                         .ok_or_else(|| "node class_name must be a string".to_owned())?;
                     let mut early = staged.remove(id_str).unwrap_or_default();
                     let mut pending_attrs = staged_attrs.remove(id_str).unwrap_or_default();
-                    if !consumed.contains(id_str) {
+                    let fresh_map = staged_maps.remove(id_str).map(|(_, map)| map);
+                    let attr_map = fresh_map.or_else(|| {
+                        if consumed.contains(id_str) { return None; }
+                        Some(self.pending_attribute_maps.by_id.get(id_str)?.get("")?.value.as_ref())
+                    });
+                    if fresh_map.is_none() && !consumed.contains(id_str) {
                         if let Some(saved) = self.pending_attributes.by_id.get(id_str) {
                             for (key, update) in saved {
                                 pending_attrs.entry(key.as_ref())
@@ -2028,7 +2037,7 @@ impl World {
                         && record.get("collection_tags_known").and_then(Json::as_bool) != Some(false);
                     let prior = self.pending_sets.by_id.get(id_str)
                         .filter(|_| !consumed.contains(id_str));
-                    if prior.is_some() || saved_tags.is_some() || !pending_attrs.is_empty() {
+                    if prior.is_some() || saved_tags.is_some() || !pending_attrs.is_empty() || attr_map.is_some() {
                         consumed.insert(id_str.to_owned());
                     }
                     if let Some(fields) = prior {
@@ -2053,19 +2062,13 @@ impl World {
                         a["node"]["properties"].get(*key).is_none()
                             && !projected.as_ref().is_some_and(|p| p.has_property(key))
                     });
-                    let attributes_known = create_attributes_known(&a["node"], projected.as_ref())
-                        .unwrap_or(false);
+                    let known_flag = create_attributes_known(&a["node"], projected.as_ref());
+                    let mut attributes_known = known_flag.unwrap_or(false);
                     // A complete map supersedes all previous values, including
                     // keys absent from it. Partial maps only supersede named keys.
+                    let attr_map = attr_map.filter(|_| !attributes_known);
                     if attributes_known {
                         pending_attrs.clear();
-                    } else {
-                        pending_attrs.retain(|key, (_, update)| {
-                            update["known"] == true && a["node"]["attributes"].get(*key).is_none()
-                                && !projected.as_ref().is_some_and(|p| {
-                                    p.raw().metadata_field("attributes", key).is_some()
-                                })
-                        });
                     }
                     let collection_tags_known = inherit_tags || create_tags_known(&a["node"], projected.as_ref());
                     let inherited = if inherit_tags && !projected.as_ref().is_some_and(|p|
@@ -2094,6 +2097,7 @@ impl World {
                     if let Some(projected_node) = projected.as_ref().filter(|p| {
                         attrs_empty
                             && pending_attrs.is_empty()
+                            && attr_map.is_none()
                             && early.is_empty()
                             && !cleared_attributes
                             && revs_empty
@@ -2138,13 +2142,10 @@ impl World {
                     }
                     let collection_tags = inherited.unwrap_or_else(|| create_tags(&a["node"], projected.as_ref()));
                     let mut attributes = create_attributes(&a["node"], projected.as_ref());
-                    if !pending_attrs.is_empty() {
-                        if attributes.len() + pending_attrs.len() > 1024 {
-                            return Err("attribute count limit exceeded".into());
-                        }
-                        for (key, (_, update)) in pending_attrs {
-                            attributes.insert(key.to_owned(), update["value"].clone());
-                        }
+                    if attr_map.is_some() || !pending_attrs.is_empty() {
+                        attributes_known = merge_early_attributes(&mut attributes, known_flag, attr_map,
+                            pending_attrs.iter().map(|(&k, &(_, v))| (k, v)));
+                        if attributes.len() > 1024 { return Err("attribute count limit exceeded".into()); }
                     }
                     let node = Node {
                         id: id.clone(),
@@ -2191,6 +2192,11 @@ impl World {
                     if !self.nodes.contains_key(&id) {
                         if self.tolerate_unknown_sets {
                             let target_id = a["id"].as_str().unwrap();
+                            if let Some(snapshot) = a.get("attribute_snapshot") {
+                                validate_attribute_snapshot(snapshot)?;
+                                staged_attrs.remove(target_id);
+                                staged_maps.insert(target_id, (action_sequence, snapshot));
+                            }
                             if let Some(snapshot) = a.get("tag_snapshot") {
                                 let (known, _) = validate_tag_snapshot(snapshot)?;
                                 staged_tags.insert(target_id, known.then_some((action_sequence, &snapshot["collection_tags"])));
@@ -2354,17 +2360,7 @@ impl World {
                         }
                     }
                     if let Some(snapshot) = a.get("attribute_snapshot") {
-                        let attrs = snapshot
-                            .get("attributes")
-                            .and_then(Json::as_object)
-                            .ok_or("attribute snapshot values must be an object")?;
-                        if attrs.len() > 1024 {
-                            return Err("attribute count limit exceeded".into());
-                        }
-                        let known = snapshot
-                            .get("attributes_known")
-                            .and_then(Json::as_bool)
-                            .ok_or("attribute snapshot known flag is missing")?;
+                        let (attrs, known) = validate_attribute_snapshot(snapshot)?;
                         if !attrs.is_empty()
                             || node.data.is_some()
                             || projected_has_non_empty_metadata(node.projected.as_ref())
@@ -2512,7 +2508,9 @@ impl World {
                         staged.remove(id.as_str());
                         staged_tags.remove(id.as_str());
                         staged_attrs.remove(id.as_str());
+                        staged_maps.remove(id.as_str());
                         if self.pending_sets.by_id.contains_key(id.as_str()) || self.queued_tags(id).is_some()
+                            || self.queued_attribute_map(id).is_some()
                             || self.pending_attributes.by_id.contains_key(id.as_str())
                         {
                             consumed.insert(id.clone());
@@ -2651,6 +2649,7 @@ impl World {
             self.pending_sets.remove(&id);
             self.pending_tags.remove(&id);
             self.pending_attributes.remove(&id);
+            self.pending_attribute_maps.remove(&id);
         }
         for (id, update) in staged_tags {
             self.pending_tags.remove(id);
@@ -2659,8 +2658,14 @@ impl World {
             }
         }
         self.pending_sets.replace_fields(staged);
+        for (id, (seq, map)) in staged_maps {
+            self.pending_attributes.remove(id);
+            self.pending_attribute_maps.remove(id);
+            self.pending_attribute_maps.insert_new(id, "", seq, map);
+        }
         self.pending_attributes.replace_fields(staged_attrs);
-        let mut queues = [&mut self.pending_sets, &mut self.pending_tags, &mut self.pending_attributes];
+        let mut queues = [&mut self.pending_sets, &mut self.pending_tags, &mut self.pending_attributes,
+            &mut self.pending_attribute_maps];
         while queues.iter().map(|q| q.bytes).sum::<usize>() > PendingSets::LIMIT
             || queues.iter().map(|q| q.order.len()).sum::<usize>() > 20_000 {
             queues.iter_mut().filter(|q| !q.order.is_empty())
@@ -2671,6 +2676,10 @@ impl World {
 
     pub(super) fn queued_tags(&self, id: &str) -> Option<&Json> {
         Some(self.pending_tags.by_id.get(id)?.get("")?.value.as_ref())
+    }
+
+    pub(super) fn queued_attribute_map(&self, id: &str) -> Option<&Json> {
+        Some(self.pending_attribute_maps.by_id.get(id)?.get("")?.value.as_ref())
     }
 
     pub(super) fn queued_attribute(&self, id: &str, key: &str) -> Option<&Json> {
@@ -2746,6 +2755,45 @@ pub(super) fn ref_id(value: &Json) -> Option<String> {
             .and_then(Json::as_str)
             .map(ToOwned::to_owned)
     })
+}
+
+fn validate_attribute_snapshot(snapshot: &Json) -> Result<(&JsonMap<String, Json>, bool), String> {
+    let attrs = snapshot.get("attributes").and_then(Json::as_object)
+        .ok_or("attribute snapshot values must be an object")?;
+    if attrs.len() > 1024 { return Err("attribute count limit exceeded".into()); }
+    let known = snapshot.get("attributes_known").and_then(Json::as_bool)
+        .ok_or("attribute snapshot known flag is missing")?;
+    Ok((attrs, known))
+}
+
+// A complete create wins outright. A partial create wins by key, followed
+// by individual edits since the last snapshot, then the snapshot itself.
+pub(super) fn merge_early_attributes<'a>(
+    values: &mut JsonMap<String, Json>, flag: Option<bool>, snapshot: Option<&Json>,
+    edits: impl Iterator<Item = (&'a str, &'a Json)>,
+) -> bool {
+    if flag == Some(true) { return true; }
+    let mut known = flag.unwrap_or_else(|| snapshot.is_some_and(|s| s["attributes_known"] == true));
+    let base = snapshot.and_then(|s| s["attributes"].as_object());
+    let mut removed = std::collections::HashSet::new();
+    for (key, update) in edits {
+        if values.contains_key(key) { continue; }
+        if update["known"] == true {
+            values.insert(key.to_owned(), update["value"].clone());
+        } else {
+            known = false;
+            if base.is_some() { removed.insert(key); }
+        }
+    }
+    if let Some(base) = base {
+        for (key, value) in base {
+            if !removed.contains(key.as_str()) && !values.contains_key(key) {
+                values.insert(key.clone(), value.clone());
+            }
+        }
+    }
+    if known { values.retain(|_, value| !value.is_null()); }
+    known
 }
 
 fn validate_tag_snapshot(snapshot: &Json) -> Result<(bool, Vec<String>), String> {

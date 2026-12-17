@@ -98,6 +98,7 @@ pub(super) fn prepare(ctx: &WorldRef, actions: &[Json], previous: Option<u64>) -
     let mut states = HashMap::<&str, State>::new();
     let queue_early = previous.is_some() && world.tolerate_unknown_sets;
     let mut pending = HashMap::<&str, HashMap<&str, &Json>>::new();
+    let mut snapshots = HashMap::<&str, &Json>::new();
     let mut consumed = std::collections::HashSet::new();
     for (index, action) in actions.iter().enumerate().filter(|(_, a)| fresh(a)) {
         if queue_early && matches!(action["kind"].as_str(), Some("remove" | "destroy")) {
@@ -106,6 +107,8 @@ pub(super) fn prepare(ctx: &WorldRef, actions: &[Json], previous: Option<u64>) -
                 .filter(|id| touched.contains_key(id))
             {
                 pending.remove(id);
+                snapshots.remove(id);
+                states.remove(id);
                 consumed.insert(id);
             }
             continue;
@@ -115,7 +118,8 @@ pub(super) fn prepare(ctx: &WorldRef, actions: &[Json], previous: Option<u64>) -
                 .as_str()
                 .filter(|id| touched.contains_key(id))
             {
-                let known = action["node"]["attributes_known"].as_bool().unwrap_or(false);
+                let flag = action["node"]["attributes_known"].as_bool();
+                let mut known = flag.unwrap_or(false);
                 let names = touched[id].as_ref();
                 let mut values = Map::new();
                 if let Some(attrs) = action["node"]["attributes"].as_object() {
@@ -131,9 +135,10 @@ pub(super) fn prepare(ctx: &WorldRef, actions: &[Json], previous: Option<u64>) -
                 }
                 if queue_early {
                     let first = consumed.insert(id);
+                    let snapshot = snapshots.remove(id);
                     let mut updates = pending.remove(id).unwrap_or_default();
                     if !known {
-                        if first {
+                        if first && snapshot.is_none() {
                             if let Some(names) = names {
                                 for &name in names {
                                     if let Some(update) = world.queued_attribute(id, name) {
@@ -146,11 +151,8 @@ pub(super) fn prepare(ctx: &WorldRef, actions: &[Json], previous: Option<u64>) -
                                 }
                             }
                         }
-                        for (name, update) in updates {
-                            if update["known"] == true && !values.contains_key(name) {
-                                values.insert(name.to_owned(), update["value"].clone());
-                            }
-                        }
+                        let snapshot = snapshot.or_else(|| first.then(|| world.queued_attribute_map(id)).flatten());
+                        known = world::merge_early_attributes(&mut values, flag, snapshot, updates.into_iter());
                     }
                 }
                 states.insert(id, State { values, known });
@@ -164,11 +166,16 @@ pub(super) fn prepare(ctx: &WorldRef, actions: &[Json], previous: Option<u64>) -
             continue;
         };
         if !states.contains_key(id) {
-            let Some(known) = world.nodes.attributes_known(id) else {
+            let Some(known) = world.nodes.attributes_known(id).filter(|_| !consumed.contains(id)) else {
                 if queue_early && action["kind"] == "attribute" {
                     let update = &action["attribute_update"];
                     if let Some(name) = update["name"].as_str() {
                         pending.entry(id).or_default().insert(name, update);
+                    }
+                } else if queue_early {
+                    if let Some(snapshot) = action.get("attribute_snapshot") {
+                        pending.remove(id);
+                        snapshots.insert(id, snapshot);
                     }
                 }
                 continue;
@@ -306,6 +313,57 @@ mod tests {
             vec![("p0".to_owned(), "Score".to_owned())]
         );
         assert_eq!(ctx.borrow().nodes.materialized_count(), before);
+    }
+
+    #[test]
+    fn early_attribute_map_survives_rollback_but_not_removal() {
+        let mut world = World::from_snapshot(&json!({"version":1,"sequence":0,"nodes":[]}), None).unwrap();
+        world.tolerate_unknown_sets = true;
+        world.apply_delta(&json!({"version":1,"delta":true,"sequence":1,"actions":[
+            {"kind":"set","sequence":1,"id":"late","attribute_snapshot":{"attributes_known":true,"attributes":{"A":42}}}
+        ]}), None).unwrap();
+        assert!(world.apply_delta(&json!({"version":1,"delta":true,"sequence":3,"actions":[
+            {"kind":"create","sequence":2,"node":{"id":"late","class_name":"Folder"}},
+            {"kind":"invalid","sequence":3}
+        ]}), None).is_err());
+        assert_eq!(world.queued_attribute_map("late").unwrap()["attributes"]["A"], 42);
+        world.apply_delta(&json!({"version":1,"delta":true,"sequence":3,"actions":[
+            {"kind":"remove","sequence":2,"ids":["late"]},
+            {"kind":"create","sequence":3,"node":{"id":"late","class_name":"Folder"}}
+        ]}), None).unwrap();
+        assert!(world.queued_attribute_map("late").is_none());
+        assert_eq!(world.nodes.attributes_known("late"), Some(false));
+        assert!(world.nodes.attribute("late", "A").is_none());
+    }
+
+    #[test]
+    fn early_snapshot_replaces_prior_keys_and_precedes_later_edits() {
+        for split in [0, 1, 2, 3] {
+            let mut world = World::from_snapshot(&json!({"version":1,"sequence":0,"nodes":[]}), None).unwrap();
+            world.tolerate_unknown_sets = true;
+            let actions = json!([
+                {"kind":"attribute","sequence":1,"id":"late","attribute_update":{"name":"Old","known":true,"value":1}},
+                {"kind":"set_property","sequence":2,"id":"late","attribute_snapshot":{"attributes_known":true,
+                    "attributes":{"Score":7,"Label":"initial","Override":1}}},
+                {"kind":"attribute","sequence":3,"id":"late","attribute_update":{"name":"Score","known":true,"value":8}},
+                {"kind":"create","sequence":4,"node":{"id":"late","class_name":"Folder","attributes":{"Override":2}}},
+                {"kind":"attribute","sequence":5,"id":"late","attribute_update":{"name":"Label","known":true,"value":"initial"}},
+                {"kind":"attribute","sequence":6,"id":"late","attribute_update":{"name":"Old","known":true,"value":null}},
+                {"kind":"attribute","sequence":7,"id":"late","attribute_update":{"name":"Score","known":true,"value":9}}
+            ]);
+            let rows = actions.as_array().unwrap();
+            if split > 0 {
+                world.apply_delta(&json!({"version":1,"delta":true,"sequence":split,"actions":&rows[..split]}), None).unwrap();
+            }
+            let ctx = Rc::new(RefCell::new(world));
+            let receipt = prepare(&ctx, rows, Some(split as u64));
+            assert_eq!(receipt.0, HashMap::from([(6, vec![("late".into(), "Score".into())])]));
+            ctx.borrow_mut().apply_delta(&json!({"version":1,"delta":true,"sequence":4,"actions":&rows[..4]}), None).unwrap();
+            let w = ctx.borrow();
+            assert_eq!(w.nodes.attributes_known("late"), Some(true));
+            assert_eq!(w.nodes.with_node("late", |n| n.attributes.to_map()).unwrap(),
+                json!({"Score":8,"Label":"initial","Override":2}).as_object().unwrap().clone());
+        }
     }
 
     #[test]
