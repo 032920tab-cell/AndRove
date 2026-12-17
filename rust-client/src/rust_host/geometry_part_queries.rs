@@ -2681,7 +2681,13 @@ impl FixedGeometry {
                         (bounds.high[i]-pivot[i]).abs().max((bounds.low[i]-pivot[i]).abs())));
                     let duration = margin / speed;
                     let v = length3(linear);
-                    let acceleration = (w*w + alpha) * (radius + v*duration) + 2.*w*v;
+                    // With constant angular velocity, |omega x normal| is
+                    // invariant and the normal's second derivative is bounded
+                    // by w times that rate. Spin about the normal contributes
+                    // no approach at all. A tumbling axis still needs full w.
+                    let normal_speed = if alpha == 0. { length3(rate) } else { w };
+                    let acceleration = (w*normal_speed + alpha) * (radius + v*duration)
+                        + 2.*normal_speed*v;
                     let face = moving.support(scale3(normal, -1.));
                     let translation = dot3(normal, linear);
                     let mut dt = duration;

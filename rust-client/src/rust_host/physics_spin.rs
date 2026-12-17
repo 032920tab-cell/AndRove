@@ -2102,6 +2102,20 @@ fn moving_mesh_glancing_contacts_choose_the_first_closing_piece() {
     let platform = flight([0.;3],[20.,1.,8.],[-500.,2.,0.],[0.;3]);
     let body = geometry::FixedGeometry::from_hulls(vec![block([0.;3],[1.;3])]);
     let wide = geometry::FixedGeometry::from_hulls(vec![block([0.;3],[100.,1.,8.])]);
+    // A rapid turn around the floor normal leaves the vertical extent
+    // unchanged, even when the initial gap is very small.
+    for vy in [0.,-0.4] {
+        let slider = flight([-20.,1.001,0.],[1.;3],[12000.,vy,0.],[0.,600.,0.]);
+        let hit = cast_mesh(slider,&wide,h,None,None)
+            .unwrap_or_else(|_| panic!("unresolved close skim vy={vy}"));
+        if vy == 0. {
+            assert!(hit.is_none());
+        } else {
+            let (time,face) = hit.expect("close floor impact");
+            assert!((time-0.0025).abs()<1e-6,"time={time}");
+            assert!(face.normal[1]>0.999);
+        }
+    }
     for spin in [0.,30.] {
         for sign in [-1.,1.] {
             let slider = flight([-20.,1.08,0.],[1.;3],[12000.,sign*32.,0.],[0.,spin,0.]);
