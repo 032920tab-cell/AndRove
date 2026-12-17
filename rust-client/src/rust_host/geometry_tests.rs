@@ -23,7 +23,7 @@ fn raycast_result_exposes_the_engine_type_name() {
             position: [0.0, 0.0, 1.0],
             normal: [0.0, 0.0, -1.0],
             distance: 4.0,
-            material: json!(256),
+            material: 256,
         })
         .unwrap();
     lua.globals().set("hit", hit).unwrap();
@@ -972,6 +972,32 @@ fn primitive_rays_and_camera_agree_at_oblique_endpoints() -> mlua::Result<()> {
                 assert(#cam:GetPartsObscuringTarget({origin+short},{}) == 0)
             end
         end
+    "#).exec()
+}
+
+#[test]
+fn mesh_numeric_material_hits_are_canonical_and_keep_cast_time_values() -> mlua::Result<()> {
+    let (vertices, faces) = mesh_box([0.;3], 1., 0, false);
+    let mut panel = mesh_part("panel", "panel", &vertices, &faces);
+    panel["properties"]["CollisionGeometry"]["material"] = json!(1280);
+    let (lua, _) = spatial_test_world(vec![panel]);
+    lua.load(r#"
+        local origin, delta = Vector3.new(0,0,6), Vector3.new(0,0,-12)
+        local function check(material)
+            local ray = workspace:Raycast(origin,delta)
+            local sphere = workspace:Spherecast(origin,.5,delta)
+            local _,_,_,legacy = workspace:FindPartOnRay(Ray.new(origin,delta))
+            assert(typeof(ray.Material) == "EnumItem", typeof(ray.Material))
+            assert(rawequal(ray.Material,material))
+            assert(rawequal(sphere.Material,material))
+            assert(rawequal(legacy,material))
+            return ray, sphere
+        end
+        local ray, sphere = check(Enum.Material.Grass)
+        workspace.panel.Material = Enum.Material.Wood
+        check(Enum.Material.Wood)
+        workspace.panel:Destroy()
+        assert(ray.Material == Enum.Material.Grass and sphere.Material == Enum.Material.Grass)
     "#).exec()
 }
 

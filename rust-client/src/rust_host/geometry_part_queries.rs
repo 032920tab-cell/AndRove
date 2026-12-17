@@ -3408,7 +3408,7 @@ fn sweep_world(
         }
         // Decoded receipts may encode a material as its numeric wire value.
         // The script-facing result still exposes Enum.Material, not a number.
-        let material = json!({"$enum":{"type":"Material","value":material_value(&material)?}});
+        let material = material_value(&material)?;
         Value::UserData(lua.create_userdata(Hit {
             world: Rc::downgrade(ctx),
             id,

@@ -104,7 +104,7 @@ struct Hit {
     position: [f32; 3],
     normal: [f32; 3],
     distance: f64,
-    material: Json,
+    material: i64,
 }
 
 fn err(s: impl Into<String>) -> mlua::Error {
@@ -173,7 +173,7 @@ impl UserData for Hit {
             Ok(Vector::new(h.normal[0], h.normal[1], h.normal[2]))
         });
         f.add_field_method_get("Distance", |_, h| Ok(h.distance));
-        f.add_field_method_get("Material", |lua, h| values::from_json(lua, &h.material));
+        f.add_field_method_get("Material", |lua, h| material_item(lua, h.material));
     }
     fn add_methods<M: UserDataMethods<Self>>(_m: &mut M) {}
 }
@@ -713,6 +713,12 @@ where
     }
     Ok(best)
 }
+fn material_item(lua: &Lua, number: i64) -> mlua::Result<mlua::AnyUserData> {
+    let code = i32::try_from(number).map_err(|_| err("unknown $enum value"))?;
+    super::enums::enum_item_by_value(lua, "Material", code)?
+        .ok_or_else(|| err("unknown $enum value"))
+}
+
 fn material_value(v: &Json) -> mlua::Result<i64> {
     let n = v
         .get("$enum")
@@ -3071,7 +3077,7 @@ fn single_return(value: Value) -> MultiValue {
 
 /// March a single ray against candidate parts in `root`. Shared by
 /// `Workspace:Raycast`, `FindPartOnRay*`, and the local mouse/VirtualUser pick.
-pub(crate) struct RayPick<M = Json> {
+pub(crate) struct RayPick<M = i64> {
     pub distance: f64,
     pub id: String,
     pub normal: [f64; 3],
@@ -3080,13 +3086,11 @@ pub(crate) struct RayPick<M = Json> {
 
 impl RayPick<Option<Json>> {
     fn resolve(self, world: &world::World) -> RayPick {
-        let material = self.material.unwrap_or_else(|| {
-            world::get_property_from_world(world, &self.id, "Material").unwrap_or_else(|_| plastic_material())
-        });
+        let material = self.material_number(world);
         RayPick { id: self.id, distance: self.distance, normal: self.normal, material }
     }
 
-    // The legacy tuple only needs the enum number. A script's local
+    // Keep only the cast-time material code. A script's local
     // Material override is the authoritative value even on received parts.
     fn material_number(&self, world: &world::World) -> i64 {
         if let Some(v) = self.material.as_ref()
@@ -3752,10 +3756,7 @@ pub(crate) fn sensor_rays<'a>(
                 }
             }
         }
-        Ok(hit.map(|h| RayPick {
-            material: h.material_number(&world),
-            id: h.id, distance: h.distance, normal: h.normal,
-        }))
+        Ok(hit.map(|h| h.resolve(&world)))
     })
 }
 
@@ -3768,7 +3769,7 @@ pub(crate) fn pick_ray(
     direction: [f64; 3],
     length: f64,
     exclude: &[String],
-) -> mlua::Result<Option<RayPick>> {
+) -> mlua::Result<Option<RayPick<()>>> {
     if length <= 0. || length > MAX_DISTANCE {
         return Ok(None);
     }
@@ -3800,7 +3801,9 @@ pub(crate) fn pick_ray(
         &filter,
         groups.as_deref(),
         &mut work,
-    ).map(|pick| pick.map(|p| p.resolve(&world)))
+    ).map(|pick| pick.map(|p| RayPick {
+        id: p.id, normal: p.normal, distance: p.distance, material: (),
+    }))
 }
 
 /// Legacy `FindPartOnRay*` family. Returns hit part, position, normal and
@@ -3966,11 +3969,7 @@ fn legacy_ray(
     ];
     // Same canonical object as the value codec, without constructing
     // and decoding a temporary JSON enum on every hit.
-    let material = match i32::try_from(number) {
-        Ok(n) => super::enums::enum_item_by_value(lua, "Material", n)?,
-        Err(_) => None,
-    }
-    .ok_or_else(|| err("unknown $enum value"))?;
+    let material = material_item(lua, number)?;
     Ok(MultiValue::from_vec(vec![
         world::instance(lua, ctx, &found.id)?,
         Value::Vector(Vector::new(
