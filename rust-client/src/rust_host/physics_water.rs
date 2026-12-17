@@ -619,7 +619,7 @@ impl<'a> Water<'a> {
                 }
                 if spinning {
                     body.ensure_inertia(ctx);
-                    damp_span(body, spin_load, displaced, h);
+                    body.ang_vel = damp_wet_spin(body.ang_vel, spin_load, displaced, h, |v| body.spin(v));
                 }
                 respond(ctx, body, gravity, h, displaced, moment, gradient);
                 // A turning point at the top of a bob is not equilibrium.
@@ -770,22 +770,58 @@ fn cylinder_spin(
 
 // The centroid handles bulk motion; this additional term accounts for
 // opposite local velocities that cancel in the volume-weighted mean.
-fn damp_span(body: &mut SimulatedAssembly, load: [f64; 3], displaced: f64, h: f64) {
-    let power = dot3(body.ang_vel, load);
+pub(crate) fn damp_wet_spin(angular: [f64;3], load: [f64; 3], displaced: f64, h: f64,
+    spin: impl FnOnce([f64;3])->[f64;3]) -> [f64;3] {
+    let power = dot3(angular, load);
     if power <= 1.0e-18 || !power.is_finite() {
-        return;
+        return angular;
     }
-    let response = body.spin(load);
+    let response = spin(load);
     let resistance = dot3(load, response);
     if resistance <= 0. || !resistance.is_finite() {
-        return;
+        return angular;
     }
     // The base angular damping below already covers slow viscous drag.
     // Use the RMS speed of the wet members for the speed-dependent part.
     // Bound the impulse by the minimum-energy step along this torque.
     let drag = 0.3 * h * (power / displaced).sqrt().min(60.);
     let impulse = drag / (1. + drag * resistance / power);
-    body.ang_vel = sub3(body.ang_vel, scale3(response, impulse));
+    sub3(angular, scale3(response, impulse))
+}
+
+pub(crate) fn wet_point_drag(mut linear:[f64;3], mut angular:[f64;3], arm:[f64;3],
+    mass:f64, ratio:f64, h:f64, stiffness:f64, spin:impl FnOnce([f64;3])->[f64;3])
+    -> ([f64;3],[f64;3]) {
+    if dot3(arm, arm) < 1.0e-12 {
+        let drag = h * ratio * (LINEAR_DRAG + 0.3 * len3(linear).min(60.));
+        linear[0] /= 1. + drag;
+        linear[1] /= 1. + drag + stiffness;
+        linear[2] /= 1. + drag;
+    } else {
+        // The gradient describes vertical translation of the waterline.
+        // Drag instead opposes all three components of the wet point's
+        // velocity, including roll and pitch about the center of mass.
+        linear[1] /= 1. + stiffness;
+        let slip = add3(linear, cross3(angular, arm));
+        let speed2 = dot3(slip, slip);
+        if speed2 > 1.0e-18 {
+            let drag = h * ratio * (LINEAR_DRAG + 0.3 * speed2.sqrt().min(60.));
+            let twist = cross3(arm, slip);
+            let rotational_response = if dot3(twist, twist) > 0. {
+                spin(twist)
+            } else {
+                [0.; 3]
+            };
+            // Solve the implicit impulse along slip using the point's
+            // inverse effective mass. The rotational term prevents the
+            // impulse from reversing slip on a long, light lever.
+            let rotational = mass * dot3(twist, rotational_response).max(0.) / speed2;
+            let fraction = drag / (1. + drag * (1. + rotational));
+            linear = sub3(linear, scale3(slip, fraction));
+            angular = sub3(angular, scale3(rotational_response, fraction * mass));
+        }
+    }
+    (linear,angular)
 }
 
 fn respond(
@@ -807,36 +843,11 @@ fn respond(
     // in a single step and gain energy at every bounce.
     let stiffness = gravity * h * h * gradient / body.mass;
     let arm = scale3(moment, 1. / displaced);
-    if dot3(arm, arm) < 1.0e-12 {
-        let drag = h * ratio * (LINEAR_DRAG + 0.3 * len3(body.lin_vel).min(60.));
-        body.lin_vel[0] /= 1. + drag;
-        body.lin_vel[1] /= 1. + drag + stiffness;
-        body.lin_vel[2] /= 1. + drag;
-    } else {
-        // The gradient describes vertical translation of the waterline.
-        // Drag instead opposes all three components of the wet point's
-        // velocity, including roll and pitch about the center of mass.
-        body.lin_vel[1] /= 1. + stiffness;
-        let slip = add3(body.lin_vel, cross3(body.ang_vel, arm));
-        let speed2 = dot3(slip, slip);
-        if speed2 > 1.0e-18 {
-            let drag = h * ratio * (LINEAR_DRAG + 0.3 * speed2.sqrt().min(60.));
-            let twist = cross3(arm, slip);
-            let rotational_response = if dot3(twist, twist) > 0. {
-                body.ensure_inertia(ctx);
-                body.spin(twist)
-            } else {
-                [0.; 3]
-            };
-            // Solve the implicit impulse along slip using the point's
-            // inverse effective mass. The rotational term prevents the
-            // impulse from reversing slip on a long, light lever.
-            let rotational = body.mass * dot3(twist, rotational_response).max(0.) / speed2;
-            let fraction = drag / (1. + drag * (1. + rotational));
-            body.lin_vel = sub3(body.lin_vel, scale3(slip, fraction));
-            body.ang_vel = sub3(body.ang_vel, scale3(rotational_response, fraction * body.mass));
-        }
-    }
+    (body.lin_vel,body.ang_vel) = wet_point_drag(body.lin_vel,body.ang_vel,arm,
+        body.mass,ratio,h,stiffness,|twist| {
+            body.ensure_inertia(ctx);
+            body.spin(twist)
+        });
 
     // The vertical reaction acts at the combined center of displaced
     // water, not at the root. A centered box needs no inertia allocation.

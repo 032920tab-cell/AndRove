@@ -1201,7 +1201,7 @@ mod tests {
         // the fallback even with the faster aligned box integrator.
         let sample=|lake:&Liquid,center,size|
             crate::rust_host::geometry::terrain_voxels::water::received_with_budget(
-                lake,1,center,&rot,size,512);
+                lake,1,center,&rot,size,512,None);
         // More than 512 separate slabs: the bounded sampler should
         // still see the correct waterline and not count any slab twice.
         let mut raw=vec![6,255,0,0,0];

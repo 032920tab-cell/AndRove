@@ -82,9 +82,10 @@ impl Loads {
         p:&mut PartFrame,size:[f64;3],gravity:f64,h:f64,shared_vertical:bool) -> bool {
         use crate::rust_host::geometry::{part_mass_properties,terrain_voxels::water};
         let shape=self.primitive.unwrap_or(1);
+        let omega=(p.angular!=[0.;3]).then_some(p.angular);
         let wet=self.moving_mesh.as_ref()
-            .and_then(|mesh|water::received_mesh(grid,mesh,p.position,&p.rotation,size))
-            .unwrap_or_else(||water::received(grid,shape as u8,p.position,&p.rotation,size));
+            .and_then(|mesh|water::received_mesh(grid,mesh,p.position,&p.rotation,size,omega))
+            .unwrap_or_else(||water::received_with_budget(grid,shape as u8,p.position,&p.rotation,size,16384,omega));
         if wet.fraction<=0. || self.mass<=0. {return false;}
         let volume=self.mesh_volume.unwrap_or_else(||part_mass_properties::primitive_volume(size,shape));
         let displaced=volume*wet.fraction;
@@ -96,16 +97,30 @@ impl Loads {
         // existing velocity until the solver shares the impulse.
         let advance=gravity*h*(ratio-1.);
         if !shared_vertical {velocity[1]+=advance;}
-        let drag=h*ratio*(10.+0.3*dot(velocity,velocity).sqrt().min(60.));
         let stiffness=gravity*h*h*volume*wet.gradient/self.mass;
-        p.linear=velocity.map(|v|v/(1.+drag));
-        p.linear[1]=velocity[1]/(1.+drag+stiffness)+gravity*h;
-        if shared_vertical {p.linear[1]+=advance;}
         let rotate=|v:[f64;3]| -> [f64;3] {
             std::array::from_fn(|i|(0..3).map(|j|p.rotation[3*i+j]*v[j]).sum())
         };
         let offset=rotate(self.center_offset());
-        let arm:[f64;3]=std::array::from_fn(|i|wet.center[i]-p.position[i]-offset[i]);
+        let full_mesh=self.mesh_volume.is_some() && wet.fraction>=1.-1e-12;
+        let arm=if full_mesh {[0.;3]} else {
+            std::array::from_fn(|i|wet.center[i]-p.position[i]-offset[i])
+        };
+        use crate::rust_host::frame_phases::local_physics::{damp_wet_spin,wet_point_drag};
+        let spin=|v|rotate(self.resolve_moments(&[WorldMoment::Torque(v)],[0.;3],
+            &p.rotation,0.,h,&mut [0.;3]));
+        if let Some(w)=omega {
+            let load=if let (true,Some(tensor))=(full_mesh,self.mesh_tensor.as_deref()) {
+                let local=std::array::from_fn(|i|(0..3).map(|j|p.rotation[3*j+i]*w[j]).sum());
+                Some(rotate(tensor.map(|row|dot(row,local))))
+            } else {wet.spin_load};
+            if let Some(load)=load {
+                p.angular=damp_wet_spin(w,load.map(|v|v*displaced),displaced,h,spin);
+            }
+        }
+        (p.linear,p.angular)=wet_point_drag(velocity,p.angular,arm,self.mass,ratio,h,stiffness,spin);
+        p.linear[1]+=gravity*h;
+        if shared_vertical {p.linear[1]+=advance;}
         let lift=gravity*displaced;
         let torque=WorldMoment::Torque([-arm[2]*lift,0.,arm[0]*lift]);
         let turn=rotate(self.resolve_moments(&[torque],[0.;3],&p.rotation,0.,h,&mut [0.;3]));

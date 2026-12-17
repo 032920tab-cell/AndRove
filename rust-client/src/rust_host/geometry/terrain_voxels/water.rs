@@ -447,7 +447,7 @@ fn slab(start:[i32;3],end:[i32;3],[base,top]:[u8;2])->([f64;3],[f64;3]) {
 
 pub(crate) fn received_mesh(grid:&crate::save_game::terrain::Liquid,
     mesh:&crate::rust_host::geometry::FixedGeometry,center:[f64;3],
-    rotation:&[f64;9],size:[f64;3])->Option<Immersion> {
+    rotation:&[f64;9],size:[f64;3],omega:Option<Vector>)->Option<Immersion> {
     let axes=axes_rot(rotation);
     let ext=std::array::from_fn(|i| (0..3).map(|k|axes[k][i].abs()*size[k]*0.5).sum());
     let min=sub3(center,ext);
@@ -457,7 +457,7 @@ pub(crate) fn received_mesh(grid:&crate::save_game::terrain::Liquid,
     let faces=mesh.water_faces()?;
     let rotate=|v:[f64;3]|std::array::from_fn(|i|(0..3).map(|k|axes[k][i]*v[k]).sum());
     let mut exact=false;
-    let result=box_cut::integrate(center,faces.iter().map(|t|Some(t.map(rotate))),None,|add| {
+    let result=box_cut::integrate(center,faces.iter().map(|t|Some(t.map(rotate))),omega,|add| {
         exact=grid.visit(lo,hi,16384/faces.len().max(1),|start,end,levels| {
             let (a,b)=slab(start,end,levels);
             add(a,b,1.);
@@ -466,13 +466,14 @@ pub(crate) fn received_mesh(grid:&crate::save_game::terrain::Liquid,
     if exact {result} else {None}
 }
 
+#[cfg(test)]
 pub(crate) fn received(grid:&crate::save_game::terrain::Liquid, shape:u8, center:[f64;3],
     rotation:&[f64;9], size:[f64;3]) -> Immersion {
-    received_with_budget(grid,shape,center,rotation,size,16384)
+    received_with_budget(grid,shape,center,rotation,size,16384,None)
 }
 
 pub(crate) fn received_with_budget(grid:&crate::save_game::terrain::Liquid, shape:u8, center:[f64;3],
-    rotation:&[f64;9], size:[f64;3], aligned_budget:usize) -> Immersion {
+    rotation:&[f64;9], size:[f64;3], aligned_budget:usize, omega:Option<Vector>) -> Immersion {
     let mut half=size.map(|v|v*0.5);
     if shape==0 { half=[half[0].min(half[1]).min(half[2]);3]; }
     if shape==2 { half[1]=half[1].min(half[2]); half[2]=half[1]; }
@@ -486,9 +487,12 @@ pub(crate) fn received_with_budget(grid:&crate::save_game::terrain::Liquid, shap
         _=>std::array::from_fn(|i| (0..3).map(|k|axes[k][i].abs()*half[k]).sum()),
     };
     let Some((lo,hi))=aabb_cell_bounds(sub3(center,ext),add3(center,ext)) else { return Immersion::default() };
-    let mut ball=sphere::Cut::default();
-    let mut drum=CylinderCut::default();
-    let mut poly=box_cut::Cut::default();
+    let cuts=|| {
+        let mut ball=sphere::Cut::default();
+        ball.omega=omega;
+        (ball,CylinderCut{omega,..Default::default()},box_cut::Cut::with_spin(omega))
+    };
+    let (mut ball,mut drum,mut poly)=cuts();
     // Direct interval overlap is cheap enough to handle fragmented shores
     // well beyond the polygon clipping budget. Include quarter turns.
     let aligned=shape==1 && axes.iter().all(|axis|
@@ -516,9 +520,7 @@ pub(crate) fn received_with_budget(grid:&crate::save_game::terrain::Liquid, shap
     if !exact {
         // Replace, never append to, the incomplete integral. Keep exact
         // vertical slab boundaries for thin platforms spanning many cells.
-        ball=Default::default();
-        drum=Default::default();
-        poly=Default::default();
+        (ball,drum,poly)=cuts();
         let min=sub3(center,ext);
         let max=add3(center,ext);
         // Keep horizontal resolution at shorelines. Within each of the

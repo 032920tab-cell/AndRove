@@ -5242,6 +5242,49 @@ mod scene_cache_tests {
     }
 
     #[test]
+    fn fully_wet_owned_mesh_uses_received_inertia_and_buoyancy_center() {
+        let mut grid=crate::save_game::terrain::Liquid::default();
+        grid.receive(&water_packet(&[1,255,0,0,0,129,7,0]));
+        let tensor=[[0.25,0.,0.],[0.,0.25,0.],[0.,0.,0.25]];
+        let inverse=crate::rust_host::frame_phases::local_physics::inverse_wedge_tensor(tensor,4.).unwrap();
+        let loads=crate::owned_part_dynamics::Loads {
+            mass:4.,mesh_volume:Some(4.),mesh_tensor:Some(Box::new(tensor)),
+            wedge:Some(Box::new(([0.5,0.,0.],inverse))),..Default::default()
+        };
+        let mut frame=PartFrame{id:1,position:[-4.,4.,4.],rotation:rove_client_core::physics::IDENTITY_ROTATION,
+            linear:[0.;3],angular:[4.,0.,0.]};
+        let h=1./240.;
+        assert!(loads.water_step(&grid,&mut frame,[2.;3],120.,h,false));
+        assert_eq!(frame.linear,[0.,120.*h,0.]);
+        assert_eq!(frame.angular[2],0.);
+        let expected=4./(1.+0.3*h*2.)/(1.+8.*h);
+        assert!((frame.angular[0]-expected).abs()<1e-9,"{frame:?}");
+    }
+
+    #[test]
+    fn owned_water_drag_uses_wet_spin_and_off_center_slip() {
+        let mut grid=crate::save_game::terrain::Liquid::default();
+        grid.receive(&water_packet(&[1,255,0,0,0,129,7,0]));
+        let size=[2.,2.,2.];
+        let loads=crate::owned_part_dynamics::Loads {
+            mass:8.,inverse_moments:[3./16.;3],..Default::default()
+        };
+        let mut frame=PartFrame{id:1,position:[-4.,4.,4.],rotation:rove_client_core::physics::IDENTITY_ROTATION,
+            linear:[0.;3],angular:[0.,0.,6.]};
+        let h=1./240.;
+        assert!(loads.water_step(&grid,&mut frame,size,0.,h,false));
+        let drag=0.3*h*24_f64.sqrt();
+        let expected=6./(1.+drag)/(1.+8.*h);
+        assert!((frame.angular[2]-expected).abs()<1e-9,"{frame:?}");
+        assert_eq!(frame.linear,[0.;3]);
+        frame.position[1]=8.;
+        frame.angular=[0.,0.,6.];
+        assert!(loads.water_step(&grid,&mut frame,size,0.,h,false));
+        assert!(frame.linear[0]<0. && frame.angular[2]<6./(1.+4.*h),"{frame:?}");
+        assert!(frame.linear[0]+0.5*frame.angular[2]>0.,"drag reversed slip");
+    }
+
+    #[test]
     fn owned_compound_mesh_water_excludes_the_gap() {
         let size=[24.,2.,4.];
         let mut grid=crate::save_game::terrain::Liquid::default();
@@ -5258,7 +5301,7 @@ mod scene_cache_tests {
             assert!(loads.water_step(&grid,&mut p,size,120.,1./240.,false));
             assert!((p.linear[1]-0.5).abs()<1e-8,"{p:?}");
             let sample=|center,rotation|crate::rust_host::geometry::terrain_voxels::water::received_mesh(
-                &grid,loads.moving_mesh.as_ref().unwrap(),center,rotation,size).unwrap();
+                &grid,loads.moving_mesh.as_ref().unwrap(),center,rotation,size,None).unwrap();
             let wet=sample(p.position,&p.rotation);
             let y=if kind==5 {3.8} else {4.};
             assert!((wet.center[0]+4.).abs()<1e-8 && (wet.center[1]-y).abs()<1e-8,"{wet:?}");
