@@ -594,11 +594,11 @@ fn join_session(
                 let allocation_seq = teleports.len() as u64 + 1;
                 control.begin_teleport(request.place_id, allocation_seq);
                 let outcome = match headless_luau::session_control::take_teleport_outcome() {
-                    Some(outcome) => outcome?,
-                    None => join_coordinator::request_teleport_until_ready(&mut account, &request, user_id, cancel).map_err(|e| e.to_string())?,
+                    Some(outcome) => outcome,
+                    None => join_coordinator::request_teleport_until_ready(&mut account, &request, user_id, cancel).map_err(|e| e.to_string()),
                 };
-                match outcome {
-                    JoinOutcome::Ready { allocation: next, .. } => {
+                match join_coordinator::teleport_destination(outcome, cancel.is_cancelled()) {
+                    Ok((next, _)) => {
                         teleports.push(json!({"from_place":allocation.place_id,"to_place":next.place_id,"job_id":next.game_id}));
                         control.emit(json!({"kind":"joined","place_id":next.place_id,"job_id":next.game_id,
                             "user_id":next.user_id,"user_name":next.user_name,"display_name":next.display_name,
@@ -606,9 +606,14 @@ fn join_session(
                         control.update(json!({"phase":"connecting","place_id":next.place_id,"job_id":next.game_id}));
                         allocation = next;
                     }
-                    other => {
-                        control.emit(json!({"kind":"notice","message":format!("The teleport did not go through: {}", format!("{other:?}").chars().take(200).collect::<String>())}));
-                        break report;
+                    Err(mut destination) => {
+                        teleports.push(json!({"from_place":allocation.place_id,"to_place":request.place_id,
+                            "followed":false,"previous_session_ok":report["ok"]}));
+                        destination["teleports"] = json!(teleports);
+                        if purchases.is_some() {
+                            destination["purchases"] = headless_luau::purchases::status();
+                        }
+                        return Ok(destination);
                     }
                 }
             };

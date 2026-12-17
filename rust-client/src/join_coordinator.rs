@@ -630,6 +630,32 @@ pub enum JoinOutcome {
     },
 }
 
+/// A source server's successful shutdown says nothing about the destination.
+/// Keep only bounded, public diagnostics; never stringify an allocation.
+pub fn teleport_destination(
+    result: Result<JoinOutcome, String>,
+    cancelled: bool,
+) -> Result<(IssuedJoinAllocation, u8), Value> {
+    if cancelled || matches!(result, Ok(JoinOutcome::Cancelled { .. })) {
+        return Err(json!({"ok":true,"stopped_by_user":true,"stage":"user_left"}));
+    }
+    let (reason, message) = match result {
+        Ok(JoinOutcome::Ready { allocation, attempts }) => return Ok((allocation, attempts)),
+        Ok(JoinOutcome::Challenge { .. }) =>
+            ("account_check", "Teleport requires an account check in Roblox."),
+        Ok(JoinOutcome::Rejected { status: Some(6), .. }) =>
+            ("server_full", "Teleport failed because the destination server is full."),
+        Ok(JoinOutcome::Rejected { .. }) =>
+            ("rejected", "Roblox rejected the teleport to the destination server."),
+        Ok(JoinOutcome::PendingExhausted { .. }) =>
+            ("pending", "The destination server did not finish allocating before the teleport timeout."),
+        Err(_) => ("request_failed", "The teleport request failed before a destination was assigned."),
+        Ok(JoinOutcome::Cancelled { .. }) => unreachable!(),
+    };
+    Err(json!({"ok":false,"stage":"teleport_failed","teleport_reason":reason,
+        "error":message,"join_ready_seen":false,"player_spawned":false}))
+}
+
 /// Repeated allocation is allowed only for an explicit pending response.
 /// The attempt identifier is generated once and remains fixed for this attempt.
 /// Cancelling does not interrupt an in-progress HTTPS request; the existing
@@ -880,6 +906,34 @@ fn sleep_cancellable(delay: Duration, cancellation: &CancellationToken) -> bool 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn teleport_destination_never_carries_source_success_or_raw_messages() {
+        for (outcome, reason) in [
+            (Ok(JoinOutcome::Rejected { attempts:1, status:Some(6), http_status:200,
+                message:Some("private detail".into()) }), "server_full"),
+            (Ok(JoinOutcome::Rejected { attempts:1, status:None, http_status:400,
+                message:None }), "rejected"),
+            (Ok(JoinOutcome::Challenge { attempts:1, http_status:403 }), "account_check"),
+            (Ok(JoinOutcome::PendingExhausted { attempts:10, http_status:200, status:22 }), "pending"),
+            (Err("private detail".into()), "request_failed"),
+        ] {
+            let report = teleport_destination(outcome, false).err().unwrap();
+            assert_eq!(report["stage"], "teleport_failed");
+            assert_eq!(report["ok"], false);
+            assert_eq!(report["join_ready_seen"], false);
+            assert_eq!(report["teleport_reason"], reason);
+            assert!(!report.to_string().contains("private detail"));
+        }
+        for (outcome, cancelled) in [
+            (Ok(JoinOutcome::Cancelled { attempts:1 }), false),
+            (Err("interrupted".into()), true),
+        ] {
+            let report = teleport_destination(outcome, cancelled).err().unwrap();
+            assert_eq!(report["ok"], true);
+            assert_eq!(report["stopped_by_user"], true);
+        }
+    }
     use std::cell::Cell;
 
     #[test]

@@ -336,6 +336,8 @@ pub fn run(args: &[String]) -> Result<Value, String> {
                         // Follow the game server's teleports, as a real client
                         // does, while the requested time lasts (at most 4 hops).
                         let mut hops = Vec::new();
+                        let mut from_place = allocation.place_id;
+                        let mut destination_end = None;
                         while let Some(request) = crate::session_control::take_teleport() {
                             let left = seconds.saturating_sub(started.elapsed().as_secs());
                             if hops.len() >= 4 || left < 10 {
@@ -344,7 +346,7 @@ pub fn run(args: &[String]) -> Result<Value, String> {
                                 break;
                             }
                             let mut hop = json!({"teleport": request.summary(),
-                                "from_place": allocation.place_id, "previous_stage": live["stage"].clone()});
+                                "from_place": from_place, "previous_stage": live["stage"].clone()});
                             // Requested while the session was still in the source
                             // server; only without that answer is it asked now.
                             let outcome = match crate::session_control::take_teleport_outcome() {
@@ -352,9 +354,9 @@ pub fn run(args: &[String]) -> Result<Value, String> {
                                 None => crate::join_coordinator::request_teleport_until_ready(
                                     &mut session, &request, user_id, &cancellation).map_err(safe_session_error),
                             };
-                            match outcome
-                            {
-                                Ok(JoinOutcome::Ready { allocation: next, attempts }) => {
+                            match crate::join_coordinator::teleport_destination(outcome, cancellation.is_cancelled()) {
+                                Ok((next, attempts)) => {
+                                    from_place = next.place_id;
                                     hop["followed"] = json!(true);
                                     hop["allocation_attempts"] = json!(attempts);
                                     hop["job_id"] = json!(next.game_id);
@@ -372,15 +374,11 @@ pub fn run(args: &[String]) -> Result<Value, String> {
                                     hop["previous_session_ok"] = previous["ok"].clone();
                                     hops.push(hop);
                                 }
-                                Ok(other) => {
+                                Err(destination) => {
                                     hop["followed"] = json!(false);
-                                    hop["outcome"] = json!(format!("{other:?}").chars().take(300).collect::<String>());
-                                    hops.push(hop);
-                                    break;
-                                }
-                                Err(error) => {
-                                    hop["followed"] = json!(false);
-                                    hop["error"] = json!(error);
+                                    hop["outcome"] = destination["stage"].clone();
+                                    hop["previous_session_ok"] = live["ok"].clone();
+                                    destination_end = Some(destination);
                                     hops.push(hop);
                                     break;
                                 }
@@ -393,12 +391,7 @@ pub fn run(args: &[String]) -> Result<Value, String> {
                             ready["purchases"] = crate::purchases::status();
                         }
                         crate::purchases::clear();
-                        ready["ok"] = live["ok"].clone();
-                        ready["stage"] = live["stage"].clone();
-                        ready["game_authentication_attempted"] =
-                            live["game_authentication_attempted"].clone();
-                        ready["player_spawned"] = live["player_spawned"].clone();
-                        ready["live_session"] = live;
+                        finish_session(&mut ready, live, destination_end);
                     }
                     ready
                 }
@@ -474,6 +467,25 @@ pub fn run(args: &[String]) -> Result<Value, String> {
     }
 }
 
+fn finish_session(ready: &mut Value, live: Value, destination_end: Option<Value>) {
+    if let Some(destination) = destination_end {
+        ready["previous_session"] = live;
+        ready["allocation_issued"] = json!(false);
+        ready["game_authentication_attempted"] = json!(false);
+        ready["player_spawned"] = json!(false);
+        for key in ["ok", "stage", "error", "teleport_reason", "stopped_by_user", "join_ready_seen"] {
+            if let Some(value) = destination.get(key) {
+                ready[key] = value.clone();
+            }
+        }
+    } else {
+        for key in ["ok", "stage", "game_authentication_attempted", "player_spawned"] {
+            ready[key] = live[key].clone();
+        }
+        ready["live_session"] = live;
+    }
+}
+
 fn load_account(path: Option<&PathBuf>) -> Result<AccountSession, String> {
     match path {
         Some(path) => AccountSession::from_private_file(path),
@@ -515,6 +527,21 @@ fn usage() -> String {
 mod tests {
     use super::{parse, Command};
     use std::path::PathBuf;
+
+    #[test]
+    fn failed_destination_does_not_report_lobby_as_current_session() {
+        use serde_json::json;
+        let mut ready = json!({"ok":true,"allocation_issued":true});
+        let live = json!({"ok":true,"player_spawned":true,"stage":"teleport_requested"});
+        let failure = crate::join_coordinator::teleport_destination(Err("offline".into()), false);
+        super::finish_session(&mut ready, live, failure.err());
+        assert_eq!(ready["ok"], false);
+        assert_eq!(ready["allocation_issued"], false);
+        assert_eq!(ready["stage"], "teleport_failed");
+        assert_eq!(ready["player_spawned"], false);
+        assert_eq!(ready["previous_session"]["player_spawned"], true);
+        assert!(ready.get("live_session").is_none());
+    }
 
     fn argv(values: &[&str]) -> Vec<String> {
         values.iter().map(|value| (*value).to_owned()).collect()
