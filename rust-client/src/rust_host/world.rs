@@ -1440,7 +1440,7 @@ impl World {
             // projected view this root is the live client's `game`, which a
             // real client names "Ugc" (MacSploit captures, 5 and 9 Dec 2026).
             // Roblox servers and offline snapshots keep "Game".
-            let id = "__world_snapshot_datamodel__".to_owned();
+            let id = world_globals::SNAPSHOT_ROOT.to_owned();
             if world.nodes.contains_key(&id) {
                 return Err("reserved local DataModel identity is occupied".into());
             }
@@ -2650,6 +2650,15 @@ pub fn apply_delta_with_lua(
     if loaded && !previously_loaded {
         if let Some(id) = game {
             super::signals::fire(lua, ctx, &id, "Loaded", MultiValue::new())?;
+            // Early scripts can be parked on the provisional game for several
+            // updates before the received DataModel becomes the global root.
+            // Loading is a world transition shared by both handles.
+            let fallback = world_globals::SNAPSHOT_ROOT;
+            if id != fallback && ctx.borrow().nodes.is_live(fallback)
+                && ctx.borrow().nodes.class_name(fallback) == Some("DataModel")
+            {
+                super::signals::fire(lua, ctx, fallback, "Loaded", MultiValue::new())?;
+            }
         }
     }
 

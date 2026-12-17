@@ -2349,6 +2349,49 @@ fn root_globals_follow_replacement_removal_and_restore_after_property_updates() 
 }
 
 #[test]
+fn loaded_resumes_waiters_registered_before_the_received_datamodel() -> mlua::Result<()> {
+    use std::time::{Duration, Instant};
+    for same_batch in [false, true] {
+        let world = Rc::new(RefCell::new(World::from_snapshot(
+            &json!({"version":1,"sequence":0,"initial_replication_complete":false,"nodes":[]}),
+            None,
+        ).unwrap()));
+        let lua = Lua::new();
+        let sched = Rc::new(RefCell::new(super::scheduler::Scheduler::new()));
+        super::scheduler::install(&lua, &sched)?;
+        super::world::install(&lua, &world)?;
+        lua.load(r#"
+            early, late, resumed = 0, 0, 0
+            game.Loaded:Connect(function() early += 1 end)
+            task.spawn(function() game.Loaded:Wait(); resumed += 1 end)
+        "#).exec()?;
+        let step = || {
+            let report = super::scheduler::step(&lua, &sched, Instant::now(), Duration::from_millis(100));
+            assert!(report.errors.is_empty(), "{:?}", report.errors);
+        };
+        step();
+        super::world::apply_delta_with_lua(&lua, &world, &json!({
+            "version":1,"delta":true,"sequence":1,"initial_replication_complete":same_batch,
+            "actions":[{"kind":"create","sequence":1,"node":{"id":"real","class_name":"DataModel","name":"received"}}]
+        }), None)?;
+        step();
+        lua.load("assert(game.Name == 'received'); game.Loaded:Connect(function() late += 1 end)").exec()?;
+        if !same_batch {
+            lua.load("assert(early == 0 and resumed == 0)").exec()?;
+        }
+        for sequence in [2, 3] {
+            super::world::apply_delta_with_lua(&lua, &world, &json!({
+                "version":1,"delta":true,"sequence":sequence,"initial_replication_complete":true,"actions":[]
+            }), None)?;
+            step();
+        }
+        assert_eq!(lua.load("return early, resumed, late").eval::<(i32,i32,i32)>()?,
+                   (1, 1, i32::from(!same_batch)));
+    }
+    Ok(())
+}
+
+#[test]
 fn loaded_is_fired_on_the_same_preferred_datamodel_exposed_as_game() {
     use std::time::{Duration, Instant};
     let world = Rc::new(RefCell::new(

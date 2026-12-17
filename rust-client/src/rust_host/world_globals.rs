@@ -8,6 +8,8 @@ use std::{
     rc::{Rc, Weak},
 };
 
+pub(super) const SNAPSHOT_ROOT: &str = "__world_snapshot_datamodel__";
+
 struct Root {
     owner: Weak<RefCell<World>>,
     id: Option<String>,
@@ -38,10 +40,7 @@ pub(super) fn refresh(
             return None;
         }
         if root.id.as_ref().is_some_and(|id| {
-            world
-                .nodes
-                .get(id)
-                .is_none_or(|n| n.destroyed || n.class_name != "DataModel")
+            !world.nodes.is_live(id) || world.nodes.class_name(id) != Some("DataModel")
         }) {
             return None;
         }
@@ -50,9 +49,9 @@ pub(super) fn refresh(
     // The real DataModel stays the answer while it is live: finding it again by
     // scanning every instance after each received batch was a full scan per batch.
     let still_game = |id: &str| {
-        id != "__world_snapshot_datamodel__"
+        id != SNAPSHOT_ROOT
             && world.nodes.class_name(id) == Some("DataModel")
-            && world.nodes.get(id).is_some_and(|n| !n.destroyed)
+            && world.nodes.is_live(id)
     };
     let cached = cached.or_else(|| {
         let roots = lua.app_data_ref::<Roots>()?;
@@ -67,7 +66,7 @@ pub(super) fn refresh(
         let mut ids = world.nodes.class_ids_unordered(&["DataModel"]);
         ids.retain(|id| world.nodes.is_live(id));
         let (real, snapshot): (Vec<String>, Vec<String>) =
-            ids.into_iter().partition(|id| id.as_str() != "__world_snapshot_datamodel__");
+            ids.into_iter().partition(|id| id.as_str() != SNAPSHOT_ROOT);
         match real.len() {
             0 => snapshot.into_iter().next(),
             1 => real.into_iter().next(),
