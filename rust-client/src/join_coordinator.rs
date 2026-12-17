@@ -794,8 +794,12 @@ impl TeleportResolver {
         let _ = crate::session_control::take_teleport_outcome();
         crate::session_control::set_teleport_resolver(true);
         let thread = std::thread::spawn(move || {
-            while let Some((generation, request)) = crate::session_control::wait_for_teleport(&watching) {
-                let mut outcome = request_teleport_until_ready(&mut session, &request, user_id, &cancellation)
+            while let Some((generation, request, end)) = crate::session_control::wait_for_teleport(&watching) {
+                let attempt = CancellationToken {
+                    deadline: Some(cancellation.deadline.map_or(end, |limit| limit.min(end))),
+                    ..cancellation.clone()
+                };
+                let mut outcome = request_teleport_until_ready(&mut session, &request, user_id, &attempt)
                     .map_err(|error| error.to_string());
                 if watching.load(Ordering::Acquire) && matches!(outcome, Ok(JoinOutcome::Cancelled { .. })) {
                     // The source stopped waiting, not necessarily a user leave.

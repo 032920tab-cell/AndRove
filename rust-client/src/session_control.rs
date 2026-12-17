@@ -1,6 +1,7 @@
 //! What a live session's scripts ask of the session itself, shared between
 //! the Luau engine thread and the network loop of this process.
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 static KICK: Mutex<Option<String>> = Mutex::new(None);
 static CLIPS: Mutex<Vec<String>> = Mutex::new(Vec::new());
@@ -287,6 +288,7 @@ type TeleportAnswer = Result<crate::join_coordinator::JoinOutcome, String>;
 #[derive(Default)]
 struct TeleportSlot {
     generation: u64,
+    deadline: Option<Instant>,
     request: Option<TeleportRequest>,
     answer: Option<TeleportAnswer>,
 }
@@ -294,6 +296,7 @@ struct TeleportSlot {
 impl TeleportSlot {
     fn replace(&mut self, request: TeleportRequest) {
         self.generation = self.generation.wrapping_add(1);
+        self.deadline = Some(Instant::now() + Duration::from_secs(60));
         self.request = Some(request);
         self.answer = None;
     }
@@ -306,24 +309,39 @@ impl TeleportSlot {
     }
 
     fn publish(&mut self, generation: u64, answer: TeleportAnswer) {
-        if self.request.is_some() && self.generation == generation && self.answer.is_none() {
+        if self.request.is_some() && self.generation == generation && self.answer.is_none()
+            && self.deadline.is_some_and(|end| Instant::now() < end)
+        {
             self.answer = Some(answer);
+            self.deadline = None;
         }
     }
 
+    fn expire(&mut self, now: Instant) -> Option<TeleportFailure> {
+        if self.answer.is_some() || now < self.deadline? {
+            return None;
+        }
+        let (request, _) = self.take()?;
+        Some(TeleportFailure {
+            place: request.place_id,
+            result: "Failure",
+            message: "Teleport timed out. You are still in the current server.".into(),
+        })
+    }
+
     fn take(&mut self) -> Option<(TeleportRequest, Option<TeleportAnswer>)> {
+        self.deadline = None;
         Some((self.request.take()?, self.answer.take()))
     }
 }
 
 static TELEPORT: Mutex<TeleportSlot> = Mutex::new(TeleportSlot {
-    generation: 0, request: None, answer: None,
+    generation: 0, deadline: None, request: None, answer: None,
 });
 static TELEPORT_CHANGED: std::sync::Condvar = std::sync::Condvar::new();
 static TELEPORT_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// The game server asked for a teleport: the session ends at its next tick
-/// and the caller joins the destination (`take_teleport`).
+/// Start a fresh wait for this destination, independent of prior attempts.
 pub fn request_teleport(request: TeleportRequest) {
     let mut slot = TELEPORT.lock().unwrap();
     slot.replace(request);
@@ -350,16 +368,27 @@ pub fn take_teleport_pair() -> Option<(TeleportRequest, Option<TeleportAnswer>)>
     slot.take()
 }
 
+/// A queued request is not permission to follow it after an unrelated
+/// disconnect, kick, session deadline or user leave. Drain both halves
+/// even then, so the next session cannot inherit the old destination.
+pub fn take_session_teleport(report: &serde_json::Value) -> Option<(TeleportRequest, Option<TeleportAnswer>)> {
+    let pair = take_teleport_pair()?;
+    (report["stage"] == "teleport_requested" && report["ok"] == true
+        && report["stopped_by_user"] != true).then_some(pair)
+}
+
 /// The requested teleport, left in place.
 pub fn peek_teleport() -> Option<TeleportRequest> {
     TELEPORT.lock().unwrap().request.clone()
 }
 
-pub(crate) fn wait_for_teleport(stop: &std::sync::atomic::AtomicBool) -> Option<(u64, TeleportRequest)> {
+pub(crate) fn wait_for_teleport(stop: &std::sync::atomic::AtomicBool) -> Option<(u64, TeleportRequest, Instant)> {
     let mut slot = TELEPORT.lock().unwrap();
     while !stop.load(std::sync::atomic::Ordering::Acquire) {
-        if let Some(request) = slot.unresolved() {
-            return Some(request);
+        if let Some(end) = slot.deadline.filter(|end| Instant::now() < *end) {
+            if let Some((generation, request)) = slot.unresolved() {
+                return Some((generation, request, end));
+            }
         }
         slot = TELEPORT_CHANGED.wait(slot).unwrap();
     }
@@ -409,6 +438,10 @@ pub fn teleport_step() -> TeleportStep {
         return TeleportStep::Leave;
     }
     let mut slot = TELEPORT.lock().unwrap();
+    if let Some(failure) = slot.expire(Instant::now()) {
+        TELEPORT_PENDING.store(false, std::sync::atomic::Ordering::SeqCst);
+        return TeleportStep::Stay(failure);
+    }
     match slot.answer.as_ref() {
         None => TeleportStep::Wait,
         Some(Ok(crate::join_coordinator::JoinOutcome::Ready { .. })) => TeleportStep::Leave,
@@ -459,14 +492,71 @@ mod teleport_tests {
     use super::TeleportRequest;
     use serde_json::json;
 
+    static SESSION: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn unrelated_session_exit_discards_queued_destination() {
+        let _session = SESSION.lock().unwrap();
+        for (stage, ok, stopped, follow) in [
+            ("receive_duration_complete", true, false, false),
+            ("receive_session_ended", false, false, false),
+            ("user_left", true, true, false),
+            ("kicked_by_script", false, false, false),
+            ("teleport_requested", false, false, false),
+            ("teleport_requested", true, true, false),
+            ("teleport_requested", true, false, true),
+        ] {
+            super::request_teleport(TeleportRequest::from_info(9, &json!([])).unwrap());
+            let report = json!({"stage":stage,"ok":ok,"stopped_by_user":stopped});
+            assert_eq!(super::take_session_teleport(&report).is_some(), follow, "{stage}");
+            assert!(!super::teleport_pending());
+            assert!(super::take_teleport_pair().is_none());
+        }
+    }
+
+    #[test]
+    fn teleport_timeout_is_consumed_once_and_does_not_end_a_retry() {
+        use std::time::{Duration, Instant};
+        let mut slot = super::TeleportSlot::default();
+        let request = TeleportRequest::from_info(42, &json!([])).unwrap();
+        slot.replace(request.clone());
+        let first = slot.generation;
+        let deadline = slot.deadline.unwrap();
+        assert!(slot.expire(deadline - Duration::from_nanos(1)).is_none());
+        let failure = slot.expire(deadline).unwrap();
+        assert_eq!(failure.place, 42);
+        assert_eq!(failure.result, "Failure");
+        assert!(slot.expire(deadline).is_none());
+        assert!(slot.take().is_none());
+        slot.replace(request);
+        slot.publish(first, Err("late".into()));
+        assert!(slot.unresolved().is_some());
+        let second = slot.generation;
+        slot.publish(second, Err("received in time".into()));
+        // An answer accepted before expiry survives a delayed consumer.
+        assert!(slot.expire(Instant::now() + Duration::from_secs(120)).is_none());
+        assert!(matches!(slot.take(), Some((_, Some(Err(message)))) if message == "received in time"));
+    }
+
+    #[test]
+    fn late_teleport_reply_before_next_tick_cannot_win_the_timeout_race() {
+        let mut slot = super::TeleportSlot::default();
+        slot.replace(TeleportRequest::from_info(9, &json!([])).unwrap());
+        slot.deadline = Some(std::time::Instant::now());
+        slot.publish(slot.generation, Err("late".into()));
+        assert!(slot.answer.is_none());
+        assert_eq!(slot.expire(std::time::Instant::now()).unwrap().place, 9);
+    }
+
     #[test]
     fn idle_resolver_wakes_for_request_and_shutdown() {
+        let _session = SESSION.lock().unwrap();
         use std::sync::{atomic::AtomicBool, Arc};
         let stop = Arc::new(AtomicBool::new(false));
         let watching = stop.clone();
         let (tx, rx) = std::sync::mpsc::channel();
         let worker = std::thread::spawn(move || {
-            while let Some((generation, request)) = super::wait_for_teleport(&watching) {
+            while let Some((generation, request, _)) = super::wait_for_teleport(&watching) {
                 super::set_teleport_outcome(generation, Err("fixture".into()));
                 tx.send(request.place_id).unwrap();
             }

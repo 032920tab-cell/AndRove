@@ -4779,7 +4779,6 @@ pub fn run_with_options(
         let mut last_received=accepted_at; let mut duration_reached=false;
         let mut user_left=false;
         let mut teleporting=false;
-        let mut teleport_seen: Option<Instant>=None;
         let mut teleport_failures: Vec<String>=Vec::new();
         let mut kicked: Option<String>=None;
         // A remote call Roblox's replicator refuses to write ends the session
@@ -4870,11 +4869,9 @@ pub fn run_with_options(
                             // Stay in this server while the destination's join is
                             // being requested, as a Roblox client does (bounded),
                             // and keep playing here when it is refused.
-                            let since=*teleport_seen.get_or_insert_with(Instant::now);
                             match crate::session_control::teleport_step() {
                                 crate::session_control::TeleportStep::Leave => { teleporting=true; return Ok(()); }
                                 crate::session_control::TeleportStep::Stay(failure) => {
-                                    teleport_seen=None;
                                     if let Some(control) = &dashboard {
                                         control.emit(json!({"kind":"notice","message":failure.message}));
                                     }
@@ -4882,9 +4879,6 @@ pub fn run_with_options(
                                     if let Some(tx) = &teleport_tx {
                                         let _ = tx.try_send(failure);
                                     }
-                                }
-                                crate::session_control::TeleportStep::Wait if since.elapsed()>Duration::from_secs(60) => {
-                                    teleporting=true; return Ok(());
                                 }
                                 crate::session_control::TeleportStep::Wait => {}
                             }

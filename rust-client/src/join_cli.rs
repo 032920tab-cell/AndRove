@@ -338,7 +338,7 @@ pub fn run(args: &[String]) -> Result<Value, String> {
                         let mut hops = Vec::new();
                         let mut from_place = allocation.place_id;
                         let mut destination_end = None;
-                        while let Some((request, cached)) = crate::session_control::take_teleport_pair() {
+                        while let Some((request, cached)) = crate::session_control::take_session_teleport(&live) {
                             let mut hop = json!({"teleport": request.summary(),
                                 "from_place": from_place, "previous_stage": live["stage"].clone()});
                             // Requested while the session was still in the source

@@ -585,7 +585,7 @@ fn join_session(
                 // The game server teleported this client (a lobby sending its
                 // players into a round's reserved server): join the
                 // destination, as Roblox does, while the session time lasts.
-                let Some((request, cached)) = headless_luau::session_control::take_teleport_pair() else { break report };
+                let Some((request, cached)) = headless_luau::session_control::take_session_teleport(&report) else { break report };
                 // A save stays with the server it saved.
                 if saving {
                     break report;
