@@ -177,10 +177,12 @@ const DEFAULT_JUMP_POWER: f64 = 50.0;
 const DEFAULT_JUMP_HEIGHT: f64 = 7.2;
 const MOVE_TO_ARRIVAL_RADIUS: f64 = 1.5;
 
-// A fixed path waypoint can be close in XZ while still a storey up.
-// After gripping a ladder, keep pushing through the airborne dismount.
-fn walk_goal_pending(height: f64, climbing: bool, grounded: bool) -> bool {
-    height > MOVE_TO_ARRIVAL_RADIUS || (climbing && !grounded)
+// Fixed waypoints can name the ground beneath the rig or its root.
+// Don't report arrival on another storey, or while still descending
+// toward a floor waypoint or dismounting a ladder.
+fn walk_goal_pending(height: f64, feet: f64, climbing: bool, grounded: bool) -> bool {
+    height > MOVE_TO_ARRIVAL_RADIUS || height < -feet - MOVE_TO_ARRIVAL_RADIUS
+        || (!grounded && (climbing || height < -MOVE_TO_ARRIVAL_RADIUS))
 }
 const MOVE_TO_TIMEOUT_SECONDS: f64 = 8.0;
 const MAX_AUTO_DT: f64 = 0.25;
@@ -4331,6 +4333,7 @@ fn run_simulation(
                     &hid,
                     ctrl,
                     root_pos,
+                    root_half[1] + foot_clearance,
                     gravity,
                     dt,
                     initially_grounded || cur_state == 12,
@@ -4354,6 +4357,7 @@ fn run_simulation(
                         settings.params, vel, state, ctrl.sliding && jump_v.is_none(), settings.enabled_states & (1 << 12) != 0,
                     );
                     gait.motion.state_enabled = settings.enabled_states;
+                    gait.goal_feet = root_half[1] + foot_clearance;
                     if state == 12 { gait.grip = ctrl.grip; }
                     gait.base = ctrl.floor_velocity;
                     if let Some(goal) = ctrl.move_to.as_ref() {
@@ -4994,7 +4998,7 @@ fn run_simulation(
                     let [x,y,z] = sub3(point, body.pos);
                     if walk.motion.state == 4 { return len3([x,y,z]) <= MOVE_TO_ARRIVAL_RADIUS; }
                     x.hypot(z) <= MOVE_TO_ARRIVAL_RADIUS && (walk.destination.is_none()
-                        || !walk_goal_pending(y, walk.climbing_goal, body.grounded))
+                        || !walk_goal_pending(y, walk.goal_feet, walk.climbing_goal, body.grounded))
                 });
                 walk.finish_goal(reached);
             }
@@ -7250,6 +7254,7 @@ fn prepare_humanoid_controls(
     hid: &str,
     ctrl: &mut HumanoidController,
     root_pos: [f64; 3],
+    goal_feet: f64,
     gravity: f64,
     dt: f64,
     grounded: bool,
@@ -7290,9 +7295,9 @@ fn prepare_humanoid_controls(
             let dy = if swim_goal { target[1] - root_pos[1] } else { 0. };
             let dist = if swim_goal { dx.hypot(dz).hypot(dy) } else { dx.hypot(dz) };
             // Part-relative markers retain planar tracking and swimmers use 3D distance.
-            let elevated = !swim_goal && goal.part_id.is_none()
-                && walk_goal_pending(target[1]-root_pos[1], climbing || goal.climbing, grounded && !climbing);
-            if dist <= MOVE_TO_ARRIVAL_RADIUS && !elevated {
+            let pending = !swim_goal && goal.part_id.is_none()
+                && walk_goal_pending(target[1]-root_pos[1], goal_feet, climbing || goal.climbing, grounded && !climbing);
+            if dist <= MOVE_TO_ARRIVAL_RADIUS && !pending {
                 finished = Some((goal.sequence, true));
                 ctrl.move_to = None;
                 walk_vel = Some([0.0, 0.0]);
@@ -7385,7 +7390,8 @@ fn finalize_humanoid_step(
                     let target = asm.walk.as_ref().and_then(|w| w.destination.or(w.moving_point))
                         .or_else(|| resolve_move_to_goal(ctx, hid, goal))?;
                     if !swimming && goal.part_id.is_none()
-                        && walk_goal_pending(target[1]-asm.pos[1], goal.climbing, asm.grounded) {
+                        && walk_goal_pending(target[1]-asm.pos[1], asm.collision_half()[1] + asm.foot_clearance,
+                            goal.climbing, asm.grounded) {
                         return None;
                     }
                     let dist = if swimming {

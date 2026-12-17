@@ -1062,6 +1062,43 @@ fn collision_filters_still_exclude_solids_and_sensors() {
 }
 
 #[test]
+fn move_to_drop_waits_for_lower_floor_and_times_out_over_a_void() {
+    for (gravity, reached) in [(50, true), (0, false)] {
+        let (lua, ctx, sched) = tests::hero_world();
+        lua.globals().set("gravity", gravity).unwrap();
+        lua.load(r#"
+            workspace.Gravity=gravity
+            local deck=Instance.new("Part",workspace)
+            deck.Anchored=true
+            deck.Size=Vector3.new(16,2,12)
+            deck.Position=Vector3.new(-8,19,0)
+            root=workspace.Hero.HumanoidRootPart
+            root.CFrame=CFrame.new(-2,23,0)
+            h=workspace.Hero.Humanoid
+            results={}
+            h.MoveToFinished:Connect(function(ok) table.insert(results,ok) end)
+            h:MoveTo(Vector3.new(4,0,0))
+        "#).exec().unwrap();
+        tests::pump_frames(&lua,&ctx,&sched,26,1./60.);
+        lua.load(r#"
+            assert(root.Position.Y>12,tostring(root.Position))
+            assert(#results==0,"finished in midair at "..tostring(root.Position))
+        "#).exec().unwrap();
+        if !reached {
+            lua.load("for i=1,8 do workspace:StepPhysics(1) end").exec().unwrap();
+        }
+        tests::pump_frames(&lua,&ctx,&sched,65,1./60.);
+        lua.globals().set("reached",reached).unwrap();
+        lua.load(r#"
+            assert(#results==1 and results[1]==reached,tostring(results[1]).." "..tostring(root.Position))
+            if reached then
+                assert(math.abs(root.Position.Y-3)<.02 and math.abs(root.Position.X-4)<1.5,tostring(root.Position))
+            end
+        "#).exec().unwrap();
+    }
+}
+
+#[test]
 fn move_to_climb_waypoint_stays_active_until_the_upper_landing() {
     run_after(r#"
         block(3,4,0,2,8,2,"TrussPart")

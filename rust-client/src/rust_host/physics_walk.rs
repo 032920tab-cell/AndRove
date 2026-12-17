@@ -496,6 +496,7 @@ pub(super) struct Walk {
     pub(super) destination: Option<[f64; 3]>,
     pub(super) goal_swimming: bool,
     pub(super) climbing_goal: bool,
+    pub(super) goal_feet: f64,
     pub(super) redirected: bool,
     pub(super) outcome: Option<bool>,
     pub(super) moving_point: Option<[f64; 3]>,
@@ -605,6 +606,7 @@ impl Walk {
             destination: None,
             goal_swimming: false,
             climbing_goal: false,
+            goal_feet: 0.,
             redirected: false,
             outcome: None,
             moving_point: None,
@@ -685,7 +687,7 @@ impl Walk {
         let length_sq = dot3(delta, delta);
         if along > 0. && along <= length_sq {
             let height = vertical[0] + (vertical[1]-vertical[0])*(along/length_sq);
-            if fixed && walk_goal_pending(height, self.climbing_goal, self.motion.grounded) {
+            if fixed && walk_goal_pending(height, self.goal_feet, self.climbing_goal, self.motion.grounded) {
                 return;
             }
             let miss = sub3(from, scale3(delta, along / length_sq));
