@@ -289,6 +289,44 @@ fn cylinder_cap(
 
 #[cfg(test)]
 #[test]
+fn sphere_spin_matches_integrated_disks_at_flat_waterlines() {
+    let pos = [7., -2., 4.];
+    let rot = [0., -1., 0., 1., 0., 0., 0., 0., 1.];
+    let omega = [1., 2., -3.];
+    for radius in [0.25, 3.] {
+        for fraction in [0.001, 0.1, 0.5, 0.75, 0.99, 1.] {
+            let n = 4096;
+            let mut mass = 0.;
+            let mut first = 0.;
+            let mut second = 0.;
+            let mut radial = 0.;
+            for i in 0..n {
+                let y = radius * (2. * fraction * (i as f64 + 0.5) / n as f64 - 1.);
+                let area = radius * radius - y * y;
+                mass += area;
+                first += y * area;
+                second += y * y * area;
+                radial += area * area / 4.;
+            }
+            let axial = second / mass - (first / mass).powi(2);
+            let side = radial / mass;
+            let expected = [2. * side, 2. * (axial + side), -3. * (axial + side)];
+            for sign in [-1., 1.] {
+                let wet = water::Immersion {
+                    center: add3(pos, [0., sign * first / mass, 0.]),
+                    fraction: fraction * fraction * (3. - 2. * fraction),
+                    ..Default::default()
+                };
+                let actual = wet_spin(0, [radius, radius * 2., radius], &rot, pos, &wet, omega);
+                assert!(len3(sub3(actual, expected)) < radius * radius * 1.0e-6,
+                    "height fraction {fraction}: {actual:?} vs {expected:?}");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
 fn box_waterline_matches_integrated_columns() {
     let half = [2., 1., 1.5];
     for (roll, pitch) in [
@@ -528,6 +566,40 @@ fn wet_spin(
     shape: u8, half: [f64; 3], rot: &[f64; 9], pos: [f64; 3],
     wet: &water::Immersion, omega: [f64; 3],
 ) -> [f64; 3] {
+    if shape == 0 {
+        let radius = half[0].min(half[1]).min(half[2]);
+        let r2 = radius * radius;
+        if wet.fraction >= 1. {
+            return scale3(omega, 0.4 * r2);
+        }
+        let offset = sub3(wet.center, pos);
+        let length = len3(offset);
+        if length > 0. && radius > 0. {
+            // Invert the centroid of a spherical cap. For a missing height
+            // u (in diameters), centroid distance / radius = 3u²/(1+2u).
+            let d = (length / radius).min(1.);
+            let u = (d + (d * (d + 3.)).sqrt()) / 3.;
+            let f = 1. - u;
+            let fraction = f * f * (3. - 2. * f);
+            // Irregular voxel cuts need not form a cap. Only use its
+            // moments if the measured volume agrees with the centroid.
+            if (fraction - wet.fraction).abs() <= 1.0e-7 {
+                // Integrate disks from the pole, where the normalized
+                // squared disk radius is 2z-z². Avoid subtracting nearly
+                // equal full-sphere moments for shallow water.
+                let h = 2. * f;
+                let norm = 1. - h / 3.;
+                let mean = h * (2. / 3. - h / 4.) / norm;
+                let second = h * h * (0.5 - h / 5.) / norm;
+                let axial = r2 * (second - mean * mean);
+                let side = r2 * (2. * mean - second) / 4.;
+                let axis = mul_mat_vec(&transpose_mat(rot), scale3(offset, 1. / length));
+                return add3(scale3(omega, axial + side),
+                    scale3(axis, (side - axial) * dot3(axis, omega)));
+            }
+        }
+        return scale3(omega, 0.4 * r2 * wet.fraction.cbrt().powi(2));
+    }
     if shape == 1 {
         // An axis-aligned cut at any local face shortens just that axis.
         // Its centroid has the maximum possible offset for this fraction.
