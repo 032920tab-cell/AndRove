@@ -680,7 +680,7 @@ fn plan(ctx: &WorldRef, store: &Store) -> mlua::Result<Plan> {
         let samples = blend.map_or_else(|| [(timeline, 1., graph.map(|g| g.window).unwrap_or_default()),
             ("", 0., Default::default())], |b| b.samples(params));
         for (source, influence, window) in samples {
-            if influence <= 0. { continue; }
+            if influence == 0. { continue; }
             let Some(clip) = store.animation_clips.get(source) else {
                 continue;
             };

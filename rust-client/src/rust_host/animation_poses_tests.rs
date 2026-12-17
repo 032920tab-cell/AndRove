@@ -206,7 +206,7 @@ fn animation_player_drives_and_releases_joint_and_bone_poses() {
 }
 
 #[test]
-fn blend_graph_samples_adjacent_motion_and_clamps_position() {
+fn blend_graph_samples_adjacent_motion_and_extrapolates_position() {
     let (lua,ctx)=setup();
     start_blend(&lua);
     check_blend_samples(&lua, &ctx);
@@ -214,6 +214,28 @@ fn blend_graph_samples_adjacent_motion_and_clamps_position() {
 
 fn start_blend(lua: &Lua) {
     start_blend_for(lua, false);
+}
+
+#[test]
+fn extrapolated_blend_uses_nearest_pair_for_velocity_and_player_pose() {
+    for player in [false,true] {
+        let (lua,ctx)=setup();
+        start_blend_for(&lua,player);
+        step(&lua,&ctx,0.);
+        for (name,x) in [("Idle",0.),("Walk",4.),("Run",12.)] {
+            complete(&lua,name,clip(x));
+        }
+        lua.load("movement:SetParameter('Travel',1.25)").exec().unwrap();
+        step(&lua,&ctx,0.5);
+        lua.load(r#"
+            assert(math.abs(joint.Transform.X-4)<.001,tostring(joint.Transform.X))
+            if not usePlayer then
+                joint.Enabled=false
+                animator:ApplyJointVelocities({joint})
+                assert(math.abs(arm.AssemblyLinearVelocity.X-8)<.01,tostring(arm.AssemblyLinearVelocity.X))
+            end
+        "#).exec().unwrap();
+    }
 }
 
 #[test]
@@ -1034,11 +1056,40 @@ fn check_blend_samples(lua: &Lua, ctx: &WorldRef) {
     lua.load("assert(movement.TimePosition==.5 and movement.Speed==1); movement:SetParameter('Tempo',nil)").exec().unwrap();
     step(lua,ctx,0.5);
     lua.load("assert(math.abs(joint.Transform.X-1)<.001);movement:AdjustSpeed(0)").exec().unwrap();
-    for (position,x) in [(0.75,4.),(-1.,0.),(2.,6.),(0.5,2.)] {
+    for (position,x) in [(0.75,4.),(-1.,-4.),(-0.15,-0.6),(2.,14.),(0.5,2.)] {
         lua.load(format!("movement:SetParameter('Travel',{position})")).exec().unwrap();
         step(lua,ctx,0.01);
-        lua.load(format!("assert(math.abs(joint.Transform.X-{x})<.001);assert(math.abs(bone.Transform.X-{})<.001)",x/2.)).exec().unwrap();
+        lua.load(format!("assert(math.abs(joint.Transform.X-({x}))<.001,tostring(joint.Transform.X));assert(math.abs(bone.Transform.X-({}))<.001)",x/2.)).exec().unwrap();
     }
+}
+
+#[test]
+fn extrapolated_cadence_uses_both_periods_and_only_dominant_markers() {
+    let (lua,ctx)=setup();
+    start_blend(&lua);
+    for (name,x,length) in [("Idle",0.,2.),("Walk",4.,2.),("Run",12.,4.)] {
+        let mut data=clip(x);
+        data["length"]=json!(length);
+        data["keyframes"][1]["time"]=json!(length);
+        data["keyframes"].as_array_mut().unwrap().insert(1,json!({
+            "time":length/2.,"name":name,"poses":[],
+            "markers":[{"name":"Step","value":name}]
+        }));
+        complete(&lua,name,data);
+    }
+    lua.load(r#"
+        movement:SetParameter("Travel",1.25)
+        marks={}
+        movement:GetMarkerReachedSignal("Step"):Connect(function(v) table.insert(marks,v) end)
+    "#).exec().unwrap();
+    // -.5 * 2 + 1.5 * 4 = five seconds per cycle.
+    step(&lua,&ctx,2.5);
+    let sched=lua.app_data_ref::<scheduler::SchedulerRef>().unwrap().clone();
+    scheduler::step(&lua,&sched,std::time::Instant::now(),std::time::Duration::from_secs(1));
+    lua.load(r#"
+        assert(math.abs(joint.Transform.X-8)<.001,tostring(joint.Transform.X))
+        assert(table.concat(marks,",")=="Run",table.concat(marks,","))
+    "#).exec().unwrap();
 }
 
 #[test]

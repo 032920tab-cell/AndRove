@@ -192,7 +192,7 @@ fn sample(
             |b| b.samples(t.parameters.as_deref()),
         );
         for (source, influence, window) in sources {
-            if influence <= 0. {
+            if influence == 0. {
                 continue;
             }
             let Some(clip) = store.animation_clips.get(source) else {

@@ -149,10 +149,20 @@ pub(super) struct Blend {
 impl Blend {
     pub fn samples(&self, params: Option<&mlua::Table>) -> [(&str, f64, ClipWindow); 2] {
         let x = self.driver.as_ref().and_then(|f| f.evaluate(params)).unwrap_or(self.position);
-        let i = self.stops.partition_point(|(p,..)| *p <= x);
-        let (a, left, l) = &self.stops[i.saturating_sub(1)];
-        let (b, right, r) = &self.stops[i.min(self.stops.len()-1)];
-        let mix = if a == b { 0. } else { (x-a)/(b-a) };
+        if let [(_, id, w)] = self.stops.as_slice() {
+            return [(id, 1., *w), (id, 0., *w)];
+        }
+        // Outside the axis retain both nearest stops. Signed weights
+        // extrapolate the pose and still sum to a full track contribution.
+        let i = self.stops.partition_point(|(p,..)| *p <= x).clamp(1, self.stops.len()-1);
+        let (a, left, l) = &self.stops[i-1];
+        let (b, right, r) = &self.stops[i];
+        let mix = (x-a)/(b-a);
+        // At extreme ratios there is no representable complementary weight.
+        // Avoid losing the entire track to infinity or cancellation.
+        let mix = if !mix.is_finite() || (1.-mix)+mix <= 0. {
+            if x >= *b { 1. } else { 0. }
+        } else { mix };
         [(left, 1.-mix, *l), (right, mix, *r)]
     }
 }
@@ -228,19 +238,25 @@ impl GraphSource {
             if let Some(base) = duration(&self.id).map(|d| self.window.duration(d)) {
                 let mut cycle = 0.;
                 let mut dominant = 0.;
+                let mut nearest_cycle = base;
                 let mut direction = 1.;
                 for (id, weight, window) in blend.samples(params) {
-                    if weight > 0. {
+                    if weight != 0. {
                         if window.speed == 0. { return 0.; }
                         let factor = window.driver.map_or(1., |i| blend.speeds[i as usize].evaluate(params));
                         if factor == 0. { return 0.; }
+                        let period = duration(id).map(|d| window.duration(d)).unwrap_or(base) / factor.abs();
                         if weight > dominant {
                             dominant = weight;
                             direction = factor.signum();
+                            nearest_cycle = period;
                         }
-                        cycle += duration(id).map(|d| window.duration(d)).unwrap_or(base) * weight / factor.abs();
+                        cycle += period * weight;
                     }
                 }
+                // Unequal periods can extrapolate past zero. Never invert
+                // direction or divide by zero just because the axis overshot.
+                if cycle <= 0. || !cycle.is_finite() { cycle = nearest_cycle; }
                 if cycle > 0. { speed *= direction * base / cycle; }
             }
         }
