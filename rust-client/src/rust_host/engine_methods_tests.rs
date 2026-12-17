@@ -1280,6 +1280,41 @@ fn explicit_asset_pins_round_trip_without_relabeling_older_versions() -> Result<
 }
 
 #[test]
+fn text_document_reads_only_admitted_text_and_captures_the_requested_asset() -> Result<()> {
+    let (lua, w) = setup()?;
+    let sched = scheduler_for(&lua)?;
+    lua.load(r#"
+        doc=Instance.new("TextDocument")
+        assert(not pcall(doc.ReadAsync,workspace))
+        assert(not pcall(doc.ReadAsync,doc))
+        doc.TextContent=Content.fromUri("https://example.invalid/?id=42")
+        assert(not pcall(doc.ReadAsync,doc))
+        doc.TextContent=Content.fromAssetId(42)
+        task.spawn(function() result=doc:ReadAsync() end)
+        doc.TextContent=Content.fromAssetId(43)
+        assert(result==nil)
+    "#).exec()?;
+    w.borrow_mut().snapshot["client_api"] = serde_json::json!({
+        "textDocuments":{"42":"Hello 🌍\nline two","43":"","44":42}
+    });
+    tick(&lua,&sched);
+    lua.load(r#"
+        assert(result=="Hello 🌍\nline two", tostring(result))
+        task.spawn(function() empty=doc:ReadAsync() end)
+        for _, id in {44,45} do
+            local other=Instance.new("TextDocument")
+            other.TextContent=Content.fromAssetId(id)
+            task.spawn(function()
+                assert(not pcall(other.ReadAsync,other))
+                rejected=(rejected or 0)+1
+            end)
+        end
+    "#).exec()?;
+    tick(&lua,&sched);
+    lua.load("assert(empty=='' and rejected==2)").exec()
+}
+
+#[test]
 fn asset_requests_suspend_before_host_reads_and_capture_map_inputs() -> Result<()> {
     let (lua, w) = setup()?;
     let sched = scheduler_for(&lua)?;

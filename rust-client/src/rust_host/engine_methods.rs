@@ -374,6 +374,9 @@ pub(super) fn install(ctx: &WorldRef) {
         )],
     );
     const ASSETS: &str = include_str!("asset_operations.luau");
+    world::register_class_keyed_getter(ctx, "TextDocument", "ReadAsync", |lua, ctx, _, key| {
+        yielding(lua, ctx, "TextDocument", key, library(lua, ctx, "Rove.AssetOperations", ASSETS)?)
+    });
     for name in ["CreateDecalAsync", "CreateTextureAsync", "GetLatestVersionUriAsync", "LoadAssetAsync"] {
         world::register_class_keyed_getter(ctx, "AssetService", name, |lua, ctx, _, key| {
             yielding(lua, ctx, "AssetService", key, library(lua, ctx, "Rove.AssetOperations", ASSETS)?)

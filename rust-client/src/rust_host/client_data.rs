@@ -375,6 +375,8 @@ pub trait Provider: 'static {
     /// Optional Normalizations maps canonical nonzero signed decimal keys
     /// (absolute value below 2^53) to {Offset, Scale} buffers of the same
     /// dimension. Key zero always uses the top-level transform.
+    /// `textDocuments` takes a decimal asset ID and returns a UTF-8 string
+    /// admitted for this session. No filesystem paths or external URLs.
     /// `imageAssets` and `imageVersions` take asset and asset version IDs
     /// respectively. Supply {Width, Height, RgbaBase64} with 1–1024 pixels
     /// per side and tightly packed row-major RGBA8 bytes (standard Base64).
@@ -635,6 +637,7 @@ pub(super) fn lookup(
         | "userInfo"
         | "userThumbnails"
         | "workspaceSettings"
+        | "textDocuments"
         | "clientSettings"
         | "playerLocales"
         | "translations"
