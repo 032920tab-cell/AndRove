@@ -476,6 +476,7 @@ fn ray_mesh(
     d: [f64; 3],
     limit: f64,
     front_faces_only: bool,
+    blocked_origin: Option<&mut bool>,
     work: &mut usize,
 ) -> mlua::Result<Option<(f64, [f64; 3])>> {
     let vertices = data
@@ -546,6 +547,16 @@ fn ray_mesh(
     };
     if !front_faces_only || !mesh_is_closed(&tris) {
         return Ok(nearest(&tris));
+    }
+    // A corner probe must start in free space, even when its ray is
+    // too short to reach the exit face. Open sheets enclose no volume.
+    if let Some(blocked) = blocked_origin {
+        let within_bounds = (0..3).all(|i| points.iter().any(|p| p[i] <= o[i])
+            && points.iter().any(|p| p[i] >= o[i]));
+        if within_bounds && mesh_contains(&tris, o, work)? {
+            *blocked = true;
+            return Ok(None);
+        }
     }
     // Every crossing along the whole ray, nearest first; an edge or vertex
     // shared by several triangles counts once.
@@ -3087,14 +3098,16 @@ fn cast_ray_rows<'a>(
     };
 
     let cast_hulls = |id: &'a str, limit: &mut f64, bounds: &mut WorldAabb,
-                      result: &mut Option<Hit<'a>>, budget: &mut usize| -> mlua::Result<()> {
-        let hit = FixedGeometry::ray_hull(ctx, id, origin, direction, *limit, budget)?;
+                      result: &mut Option<Hit<'a>>, budget: &mut usize| -> mlua::Result<bool> {
+        let mut blocked = false;
+        let hit = FixedGeometry::ray_hull(ctx, id, origin, direction, *limit, budget,
+            cf.require_clear_origin.then_some(&mut blocked))?;
         if let Some((distance, normal)) = hit.filter(|(d, _)| better(*d, id, result)) {
             *limit = distance;
             *bounds = WorldAabb::from_ray(origin, direction, distance);
             *result = Some((distance, id, normal, None));
         }
-        Ok(())
+        Ok(blocked)
     };
 
     for part in parts {
@@ -3141,7 +3154,7 @@ fn cast_ray_rows<'a>(
                 // Replicated hulls fit the cached bounds. Decode only after
                 // the ray and instance filters have accepted this candidate.
                 if part_class == PartClass::TriangleMesh && has_physical_config(world,id) {
-                    cast_hulls(id, &mut cur_limit, &mut ray_aabb, &mut best, work)?;
+                    if cast_hulls(id, &mut cur_limit, &mut ray_aabb, &mut best, work)? { return Ok(None); }
                     continue;
                 }
                 let delta = [
@@ -3226,7 +3239,7 @@ fn cast_ray_rows<'a>(
                                 (t, n, material)
                             }),
                             Some("triangle_mesh") => {
-                                ray_mesh(ctx, id, &data, origin, direction, snap_limit, false, work)?.map(
+                                ray_mesh(ctx, id, &data, origin, direction, snap_limit, false, None, work)?.map(
                                     |(t, n)| {
                                         (t, n, data.get("material").cloned().unwrap_or(Json::Null))
                                     },
@@ -3266,11 +3279,14 @@ fn cast_ray_rows<'a>(
                     // oriented primitive path below.
                     if fidelity != Some(2) {
                         if let Ok(data) = world::get_property_from_world(world, id, "CollisionGeometry") {
+                            let mut blocked = false;
+                            let check = cf.require_clear_origin.then_some(&mut blocked);
                             let hit = if fidelity == Some(1) {
-                                FixedGeometry::ray_hull(ctx, id, origin, direction, cur_limit, work)?
+                                FixedGeometry::ray_hull(ctx, id, origin, direction, cur_limit, work, check)?
                             } else {
-                                ray_mesh(ctx, id, &data, origin, direction, cur_limit, true, work)?
+                                ray_mesh(ctx, id, &data, origin, direction, cur_limit, true, check, work)?
                             };
+                            if blocked { return Ok(None); }
                             if let Some((distance, normal)) = hit.filter(|(d, _)| better(*d, id, &best)) {
                                 cur_limit = distance;
                                 ray_aabb = WorldAabb::from_ray(origin, direction, cur_limit);
@@ -3289,7 +3305,7 @@ fn cast_ray_rows<'a>(
                     continue;
                 }
                 if part_class == PartClass::TriangleMesh && has_physical_config(world,id) {
-                    cast_hulls(id, &mut cur_limit, &mut ray_aabb, &mut best, work)?;
+                    if cast_hulls(id, &mut cur_limit, &mut ray_aabb, &mut best, work)? { return Ok(None); }
                     continue;
                 }
                 let delta = [

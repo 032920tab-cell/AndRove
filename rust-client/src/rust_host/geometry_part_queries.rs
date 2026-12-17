@@ -1316,9 +1316,16 @@ impl FixedGeometry {
     }
 
     pub(super) fn ray_hull(ctx: &WorldRef, id: &str, origin: V3, direction: V3,
-        limit: f64, work: &mut usize) -> mlua::Result<Option<(f64,V3)>> {
-        if limit <= 0. { return Ok(None); }
+        limit: f64, work: &mut usize, blocked_origin: Option<&mut bool>) -> mlua::Result<Option<(f64,V3)>> {
+        if limit <= 0. && blocked_origin.is_none() { return Ok(None); }
         let body = Body::load(ctx,id,None,None,work)?;
+        if let Some(blocked) = blocked_origin {
+            if body.contains(origin, work)? {
+                *blocked = true;
+                return Ok(None);
+            }
+        }
+        if limit <= 0. { return Ok(None); }
         if let Geometry::Primitive(p) = &body.geometry {
             return Ok(ray_box(origin, direction, &p.frame, p.half, limit)
                 .filter(|(_, n)| !leaves_part(*n, direction)));

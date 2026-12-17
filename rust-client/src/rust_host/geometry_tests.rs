@@ -3057,6 +3057,43 @@ fn apply_mesh_transfers_geometry_and_mass_without_changing_target_pose() -> mlua
 }
 
 #[test]
+fn corner_rays_stop_inside_mesh_solids_but_not_cavities() -> mlua::Result<()> {
+    for fidelity in [0, 1] {
+        let (mut vertices, mut faces) = mesh_box([0.;3], 2., 0, false);
+        let (inner, inner_faces) = mesh_box([0.;3], 1., 8, true);
+        vertices.extend(inner);
+        faces.extend(inner_faces);
+        let mut mesh = mesh_part("shell", "Shell", &vertices, &faces);
+        mesh["properties"]["CollisionFidelity"] = json!(fidelity);
+        let (lua, ctx) = spatial_test_world(vec![mesh]);
+        lua.load(r#"
+            local floor=Instance.new("Part",workspace)
+            floor.Anchored=true
+            floor.Size=Vector3.new(20,1,20)
+            floor.Position=Vector3.new(0,-4,0)
+            local root=Instance.new("Part",workspace)
+            root.Name="Probe"
+            root.Position=Vector3.new(20,0,0)
+            probe=root
+        "#).exec()?;
+        let part = super::world::instance_id(&lua.globals().get::<mlua::Value>("probe")?).unwrap();
+        let filter = super::sensor_filter(&ctx, "ws", &part)?;
+        let mut ray = super::sensor_rays(&ctx, "ws", &filter, 6., None)?;
+        let down = [0., -1., 0.];
+        assert!(ray([1.5,0.,0.], down, false)?.is_some());
+        assert!(ray([1.5,0.,0.], down, true)?.is_none(), "inside {fidelity}");
+        assert!(ray([1.5,0.,0.], down, false)?.is_some());
+        let cavity = ray([0.;3], down, true)?;
+        if fidelity == 1 {
+            assert!(cavity.is_none());
+        } else {
+            assert_eq!(cavity.unwrap().id, "shell");
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn raycast_skips_the_mesh_it_starts_inside() -> mlua::Result<()> {
     // A closed box mesh around the origin (half size 2).
     let (solid_v, solid_f) = mesh_box([0., 0., 0.], 2., 0, false);
