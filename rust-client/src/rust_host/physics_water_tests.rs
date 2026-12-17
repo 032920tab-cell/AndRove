@@ -2135,6 +2135,45 @@ fn thin_low_density_boards_settle_instead_of_skipping_across_the_surface() {
 }
 
 #[test]
+fn broad_raft_resolves_one_cell_wide_drain_between_sample_columns() {
+    for snapshot in [false, true] {
+        let terrain = json!({
+            "id":"lake", "class_name":"Terrain", "name":"Terrain", "parent":"ws",
+            "server_owned":true, "properties":{"CanCollide":true,"CollisionGeometry":{
+                "kind":"voxel_grid", "origin":[-48,36,-48], "cell_size":[4,4,4],
+                "dimensions":[24,1,24], "occupancy":vec![true;576],
+                "material":{"$enum":{"type":"Material","value":2048}}
+            }}
+        });
+        let (lua, ctx, _) = tests::setup_world(vec![terrain]);
+        if !snapshot {
+            lua.load(format!("{SETUP}\n{}", r#"
+                t:Clear()
+                t:FillBlock(cf(0,38,0),v(96,4,96),Enum.Material.Water)
+            "#)).exec().unwrap();
+        }
+        lua.load(format!("{SETUP}\n{}", r#"
+            t:FillBlock(cf(-46,38,0),v(4,4,96),Enum.Material.Rock)
+        "#)).exec().unwrap();
+        let wet = geometry::terrain_voxels::water::sample(
+            &ctx, "lake", [-48.,39.,-48.], [48.,41.,48.], false);
+        assert!((wet.fraction - 23./48.).abs() < 1e-9, "{snapshot}: {wet:?}");
+        assert!((wet.gradient - 23./48.).abs() < 1e-9);
+        assert!((wet.center[0] - 2.).abs() < 1e-9);
+        lua.load(format!("{SETUP}\n{}", r#"
+            local raft = part(0,40,.5)
+            raft.Size = v(96,2,96)
+            local sensor = Instance.new("FluidForceSensor",raft)
+            near(sensor.BuoyancyForce.Y/workspace.Gravity,92*96,.01)
+            near(sensor.BuoyancyTorque.Z/workspace.Gravity,2*92*96,.01)
+            t:FillBlock(cf(-46,38,0),v(4,4,96),Enum.Material.Water)
+            near(sensor.BuoyancyForce.Y/workspace.Gravity,96*96,.01)
+            near(sensor.BuoyancyTorque.Z,0,.01)
+        "#)).exec().unwrap();
+    }
+}
+
+#[test]
 fn broad_snapshot_raft_displaces_continuous_depth_across_local_edits() {
     let (lua, ctx, _sched) = tests::setup_world(vec![json!({
         "id":"lake", "class_name":"Terrain", "name":"Terrain", "parent":"ws",

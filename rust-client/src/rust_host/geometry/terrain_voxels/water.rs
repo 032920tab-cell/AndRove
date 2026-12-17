@@ -665,7 +665,7 @@ pub(crate) fn sample_bounds(
         // Aligned snapshots and local terrain use identical cell keys. Skip
         // replaced water at the source: subtracting it after a merge would
         // leave false mesh contacts in the dry portion of a larger slab.
-        let aligned = mesh.is_some() && lake.as_ref().is_some_and(|(l,_)|
+        let aligned = lake.as_ref().is_some_and(|(l,_)|
             l.grid.cell_size == [CELL_SIZE;3]
                 && l.grid.origin.iter().all(|v| v % CELL_SIZE == 0.));
         let raw_visit = |add: &mut dyn FnMut([f64; 3], [f64; 3], f64)| {
@@ -732,7 +732,13 @@ pub(crate) fn sample_bounds(
         } else {
             4096
         };
-        if mesh.is_some()
+        // Plain boxes need only one linear pass for volume and first
+        // moments. Keep narrow shoreline edits exact without allocating
+        // or sorting a slab list on each step.
+        let simple_box = sphere.is_none() && cylinder_axis.is_none()
+            && oriented.is_none() && mesh.is_none() && omega.is_none();
+        let direct_limit = if simple_box { 4096 } else { 512 };
+        if (mesh.is_some() || (!sensor && cost > direct_limit))
             && (sensor || cost > 512)
             && (2..=limit).contains(&cost)
             && tanks.is_empty()
@@ -778,7 +784,7 @@ pub(crate) fn sample_bounds(
                 raw_visit(add);
             }
         };
-        if !sensor && cost > 512 {
+        if !sensor && cost > direct_limit {
             let mut wet = stratified(grid, lake.as_ref().map(|(l, _)| *l), tanks, min, size);
             if let Some((p, r)) = sphere.filter(|_| wet.fraction > 0. && wet.fraction < 1.) {
                 sphere::plane(&mut wet, p, r);
