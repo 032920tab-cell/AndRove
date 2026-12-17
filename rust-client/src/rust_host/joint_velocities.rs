@@ -238,7 +238,9 @@ fn sample(
                 let [.., a, b] = channel.path.as_slice() else {
                     continue;
                 };
-                let mask = t.graph_source.as_ref().map_or(1., |g| g.mask_weight(window,b));
+                let mask = t.graph_source.as_ref().map_or(1., |g| if above.is_some() {
+                    g.output_mask(b)
+                } else { g.mask_weight(window,b) });
                 if base.is_some_and(|clip| clip.poses().channels.binary_search_by(|c| c.path.cmp(&channel.path)).is_ok()) {
                     continue;
                 }
@@ -273,7 +275,7 @@ fn sample(
                                 let extra = std::mem::replace(&mut pose,identity());
                                 Overlay::delta(&mut pose,&extra,influence)?;
                             }
-                            let weight = weight * above.map_or(Ok(1.),|o| o.joint(&channel.path,parent_times[k],&mut pose))?;
+                            let weight = above.map_or(Ok(weight),|o| o.joint(&channel.path,parent_times[k],&mut pose,weight))?;
                             if scale != 1. {
                                 pose = CFrameValue::new(
                                     pose.position.map(|v| v * scale),

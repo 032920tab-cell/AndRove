@@ -437,7 +437,12 @@ fn conditional_blend_tracks_live_parameters_and_resets() {
 }
 
 fn layer_graph(kind: &str) -> (Lua,WorldRef) {
+    masked_layer_graph(kind,1.)
+}
+
+fn masked_layer_graph(kind: &str,base_weight:f64) -> (Lua,WorldRef) {
     let (lua,ctx)=setup();
+    lua.globals().set("baseWeight",base_weight).unwrap();
     lua.globals().set("layerKind",kind).unwrap();
     lua.load(r#"
         local g=Instance.new("AnimationGraphDefinition")
@@ -461,8 +466,13 @@ fn layer_graph(kind: &str) -> (Lua,WorldRef) {
         weights:SetAttribute("Arm",.5)
         weights:SetAttribute("Bone",1)
         local over=node(layerKind)
+        local walk=node("MaskNode")
+        wire(walk,"Pose",base)
+        local coverage=wire(walk,"Mask",nil)
+        coverage:SetAttribute("Arm",baseWeight)
+        coverage:SetAttribute("Bone",1)
         wire(over,if layerKind=="OverNode" then "Over" elseif layerKind=="AddNode" then "Additive" else "B",mask)
-        wire(over,if layerKind=="SubtractNode" then "A" else "Base",base)
+        wire(over,if layerKind=="SubtractNode" then "A" else "Base",walk)
         local expr=Instance.new("AnimationValueNodeDefinition",g)
         expr.NodeType=Enum.AnimationValueNodeType.Expression
         expr:SetAttribute("Expression","Gain")
@@ -492,6 +502,24 @@ fn layer_graph(kind: &str) -> (Lua,WorldRef) {
         complete(&lua,name,data);
     }
     (lua,ctx)
+}
+
+#[test]
+fn arithmetic_layer_keeps_gesture_when_walk_is_masked() {
+    for (kind,sign) in [("AddNode",1.),("SubtractNode",-1.)] {
+        for base in [0.,0.25,0.75] {
+            let (lua,ctx)=masked_layer_graph(kind,base);
+            lua.globals().set("expected",2.*base+sign*1.5).unwrap();
+            step(&lua,&ctx,1.);
+            lua.load(r#"
+                assert(math.abs(joint.Transform.X-expected)<.001,tostring(joint.Transform.X))
+                assert(math.abs(bone.Transform.X-1)<.001)
+                joint.Enabled=false
+                animator:ApplyJointVelocities({joint})
+                assert(math.abs(arm.AssemblyLinearVelocity.X-expected)<.01,tostring(arm.AssemblyLinearVelocity.X))
+            "#).exec().unwrap();
+        }
+    }
 }
 
 #[test]

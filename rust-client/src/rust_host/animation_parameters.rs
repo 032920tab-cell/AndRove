@@ -225,6 +225,10 @@ impl GraphSource {
         self.mask_chain(window.mask.or(self.root_mask), None, name)
     }
 
+    pub fn output_mask(&self, name: &str) -> f64 {
+        self.mask_chain(self.root_mask, None, name)
+    }
+
     pub fn overlay_mask(&self, window: ClipWindow, name: &str) -> f64 {
         // A mask above Over scales the final pose, not the opacity of Over.
         self.mask_chain(window.mask, self.root_mask, name)

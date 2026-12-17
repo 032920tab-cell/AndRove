@@ -387,30 +387,49 @@ impl<'a> Overlay<'a> {
         Ok(())
     }
 
-    fn joint(&self, path: &[String], position: f64, frame: &mut CFrameValue) -> mlua::Result<f64> {
-        let poses = self.clip.poses();
-        let Ok(i) = poses.channels.binary_search_by(|c| c.path.as_slice().cmp(path)) else {
-            return Ok(1.);
-        };
-        let (extra,weight) = poses.channels[i].sample(self.time(position))?;
-        let amount = self.influence * weight * self.graph.overlay_mask(self.window,&path[path.len()-1]);
-        if self.base.is_some() {
-            Self::delta(frame,&extra,amount)?;
-            Ok(1.)
-        } else { Ok(1. - amount) }
+    fn base_weight(&self, name: &str, weight: f64) -> f64 {
+        let base = self.graph.blend.as_ref().unwrap().stops[0].2;
+        weight * self.graph.overlay_mask(base,name)
     }
 
-    fn number(&self, path: &[Rc<str>], position: f64, value: &mut f64) -> mlua::Result<f64> {
+    fn joint(&self, path: &[String], position: f64, frame: &mut CFrameValue, weight: f64) -> mlua::Result<f64> {
+        let name = &path[path.len()-1];
+        let poses = self.clip.poses();
+        let Ok(i) = poses.channels.binary_search_by(|c| c.path.as_slice().cmp(path)) else {
+            return Ok(self.base_weight(name,weight));
+        };
+        let (extra,top_weight) = poses.channels[i].sample(self.time(position))?;
+        let amount = self.influence * top_weight * self.graph.overlay_mask(self.window,name);
+        let base = self.base_weight(name,weight);
+        if self.base.is_some() {
+            // Preserve lower-priority motion outside the coverage of both
+            // inputs, without attenuating either input by the other's mask.
+            let coverage = base.max(amount.abs().min(1.));
+            if coverage == 0. { return Ok(0.); }
+            if base != coverage {
+                let original = std::mem::replace(frame,identity());
+                Self::delta(frame,&original,base/coverage)?;
+            }
+            Self::delta(frame,&extra,amount/coverage)?;
+            Ok(coverage)
+        } else { Ok(base * (1. - amount)) }
+    }
+
+    fn number(&self, path: &[Rc<str>], position: f64, value: &mut f64, weight: f64) -> mlua::Result<f64> {
+        let name = &path[path.len()-3];
+        let base = self.base_weight(name,weight);
         let poses = self.clip.poses();
         let Ok(i) = poses.numbers.binary_search_by(|c| c.path.as_ref().cmp(path)) else {
-            return Ok(1.);
+            return Ok(base);
         };
-        let (extra,weight) = poses.numbers[i].sample(self.time(position))?;
-        let amount = self.influence * weight * self.graph.overlay_mask(self.window,&path[path.len()-3]);
+        let (extra,top_weight) = poses.numbers[i].sample(self.time(position))?;
+        let amount = self.influence * top_weight * self.graph.overlay_mask(self.window,name);
         if self.base.is_some() {
-            *value += extra * amount;
-            Ok(1.)
-        } else { Ok(1. - amount) }
+            let coverage = base.max(amount.abs().min(1.));
+            if coverage == 0. { return Ok(0.); }
+            *value = (*value * base + extra * amount) / coverage;
+            Ok(coverage)
+        } else { Ok(base * (1. - amount)) }
     }
 }
 
@@ -781,7 +800,8 @@ fn plan(ctx: &WorldRef, store: &Store) -> mlua::Result<Plan> {
                 if path.len() < 2 {
                     continue;
                 }
-                let mask = graph.map_or(1., |g| g.mask_weight(window, &path[path.len()-1]));
+                let name = &path[path.len()-1];
+                let mask = graph.map_or(1., |g| if above.is_some() { g.output_mask(name) } else { g.mask_weight(window,name) });
                 if mask == 0. { continue; }
                 let Some(targets) = targets::joints(ctx, rig, track, path) else {
                     continue;
@@ -803,7 +823,8 @@ fn plan(ctx: &WorldRef, store: &Store) -> mlua::Result<Plan> {
                     Overlay::delta(&mut frame,&extra,influence)?;
                     1.
                 } else { influence };
-                let weight = weight * above.map_or(Ok(1.),|o| o.joint(path,position,&mut frame))?;
+                let weight = above.map_or(Ok(weight),|o| o.joint(path,position,&mut frame,weight))?;
+                if weight == 0. && above.is_some() { continue; }
                 if scale != 1. {
                     frame = CFrameValue::new(frame.position.map(|v| v * scale), frame.rotation);
                 }
@@ -843,7 +864,8 @@ fn plan(ctx: &WorldRef, store: &Store) -> mlua::Result<Plan> {
                     continue;
                 }
                 let property = channel.path.last().unwrap();
-                let mask = graph.map_or(1., |g| g.mask_weight(window, &channel.path[channel.path.len()-3]));
+                let name = &channel.path[channel.path.len()-3];
+                let mask = graph.map_or(1., |g| if above.is_some() { g.output_mask(name) } else { g.mask_weight(window,name) });
                 if mask == 0. { continue; }
                 let (mut value, weight) = channel.sample(time)?;
                 let influence = if let Some(base) = base {
@@ -851,7 +873,8 @@ fn plan(ctx: &WorldRef, store: &Store) -> mlua::Result<Plan> {
                     value *= influence;
                     1.
                 } else { influence };
-                let weight = weight * above.map_or(Ok(1.),|o| o.number(&channel.path,position,&mut value))?;
+                let weight = above.map_or(Ok(weight),|o| o.number(&channel.path,position,&mut value,weight))?;
+                if weight == 0. && above.is_some() { continue; }
                 let sample = NumberContribution {
                     priority: if priority == 1000 { -1 } else { priority },
                     value,
