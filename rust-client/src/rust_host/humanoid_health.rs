@@ -547,7 +547,8 @@ struct Health {
     public: Option<Json>,
     max: Option<f64>,
 }
-pub(super) fn prepare(ctx: &WorldRef, actions: &[Json], previous: Option<u64>) -> Receipt {
+pub(super) fn prepare(ctx: &WorldRef, actions: &[Json], previous: Option<u64>,
+    early: &world::EarlyFields, hierarchy: &super::hierarchy_events::Receipt) -> Receipt {
     let fresh = |a: &Json| previous.is_none_or(|seq| a["sequence"].as_u64().unwrap_or(0) > seq);
     let mut receipt = Receipt::default();
     if !actions.iter().any(|a| {
@@ -573,25 +574,35 @@ pub(super) fn prepare(ctx: &WorldRef, actions: &[Json], previous: Option<u64>) -
             let n = &a["node"];
             if let (Some(id), Some(class)) = (n["id"].as_str(), n["class_name"].as_str()) {
                 classes.insert(id.to_owned(), class.to_owned());
-                parents.insert(id.to_owned(), reference(&n["parent"]));
+                parents.insert(id.to_owned(), reference(&n["parent"]).or_else(|| early.parents.get(&index).cloned()));
+                state.remove(id);
                 if class == "Humanoid" {
+                    let field = |key: &str| n["properties"].get(key)
+                        .or_else(|| early.humanoids.get(&index)?.get(key));
                     state.insert(
                         id.to_owned(),
                         Health {
-                            value: number(n["properties"].get("Health").unwrap_or(&n["properties"]["Health_XML"])),
-                            public: n["properties"].get("Health").cloned(),
-                            max: number(&n["properties"]["MaxHealth"]),
+                            value: field("Health").or_else(|| field("Health_XML")).and_then(number),
+                            public: field("Health").cloned(),
+                            max: field("MaxHealth").and_then(number),
                         },
                     );
                 }
             }
             continue;
         }
-        let Some(id) = a["id"].as_str() else { continue };
         if matches!(a["kind"].as_str(), Some("remove" | "destroy")) {
-            parents.insert(id.to_owned(), None);
+            for id in a["id"].as_str().into_iter()
+                .chain(a["ids"].as_array().into_iter().flatten().filter_map(Json::as_str))
+                .chain(hierarchy.removed(index))
+            {
+                parents.insert(id.to_owned(), None);
+                classes.insert(id.to_owned(), String::new());
+                state.remove(id);
+            }
             continue;
         }
+        let Some(id) = a["id"].as_str() else { continue };
         if !property_events::relevant(a) {
             continue;
         }
@@ -606,7 +617,7 @@ pub(super) fn prepare(ctx: &WorldRef, actions: &[Json], previous: Option<u64>) -
             continue;
         }
         if !classes.get(id).map_or_else(
-            || world::is_a(ctx, id, "Humanoid"),
+            || ctx.borrow().nodes.is_live(id) && world::is_a(ctx, id, "Humanoid"),
             |class| class == "Humanoid",
         ) {
             continue;
@@ -662,6 +673,32 @@ mod tests {
     use rove_client_core::{schema::Schema, world::WorldStore};
     use std::{cell::RefCell, rc::Rc};
     #[test]
+    fn received_health_uses_precreation_values_and_parent() {
+        let rows = [
+            json!({"kind":"set","sequence":1,"id":"hum","fields":{"Health_XML":75,"MaxHealth":100,"Parent":"ws"}}),
+            json!({"kind":"create","sequence":2,"node":{"id":"hum","class_name":"Humanoid"}}),
+            json!({"kind":"set","sequence":3,"id":"hum","fields":{"Health_XML":75,"MaxHealth":100}}),
+            json!({"kind":"set","sequence":4,"id":"hum","fields":{"Health_XML":0}})
+        ];
+        for split in 0..=2 {
+            let mut w = world::World::from_snapshot(&json!({"version":1,"sequence":0,"nodes":[
+                {"id":"ws","class_name":"Workspace","name":"Workspace"}
+            ]}), None).unwrap();
+            w.tolerate_unknown_sets = true;
+            if split > 0 {
+                w.apply_delta(&json!({"version":1,"delta":true,"sequence":split,"actions":&rows[..split]}), None).unwrap();
+            }
+            let ctx = Rc::new(RefCell::new(w));
+            let mut early = world::EarlyFields::default();
+            let previous = Some(split as u64);
+            let hierarchy = super::super::hierarchy_events::prepare_received(
+                &Lua::new(), &ctx, &rows, previous, &mut early).unwrap();
+            let result = prepare(&ctx, &rows, previous, &early, &hierarchy);
+            assert_eq!(result.0, HashMap::from([(3, ("hum".into(), 0., true))]), "split {split}");
+        }
+    }
+
+    #[test]
     fn health_and_forcefield_checks_do_not_materialize_unrelated_world_records() {
         let mut nodes = vec![
             json!({"id":"game","class_name":"DataModel","name":"game"}),
@@ -702,14 +739,14 @@ mod tests {
         let irrelevant = prepare(
             &ctx,
             &[json!({"kind":"set","id":"p0","sequence":1,"fields":{"Transparency":0.5}})],
-            Some(0),
+            Some(0), &Default::default(), &Default::default(),
         );
         assert!(irrelevant.0.is_empty());
         assert_eq!(ctx.borrow().nodes.materialized_count(), before);
         let health = prepare(
             &ctx,
             &[json!({"kind":"set","id":"hum","sequence":1,"fields":{"Health":0}})],
-            Some(0),
+            Some(0), &Default::default(), &Default::default(),
         );
         assert_eq!(health.0.get(&0), Some(&("hum".into(), 0., true)));
         // Property reads use a temporary Node, so even the touched record

@@ -396,20 +396,22 @@ impl PendingSets {
 pub(super) struct EarlyFields {
     pub parents: HashMap<usize, String>,
     pub players: HashMap<usize, JsonMap<String, Json>>,
+    pub humanoids: HashMap<usize, JsonMap<String, Json>>,
 }
 
-/// Only the latest write to each of these four fields can affect events.
+/// Only the latest write to each lifecycle field can affect creation events.
 /// Borrow the values until creation, including explicitly supplied nil.
 #[derive(Default)]
 pub(super) struct EarlyPlanner<'a> {
-    pending: HashMap<&'a str, [Option<&'a Json>; 4]>,
+    pending: HashMap<&'a str, [Option<&'a Json>; 8]>,
     consumed: std::collections::HashSet<String>,
 }
 
 impl<'a> EarlyPlanner<'a> {
     pub(super) fn observe(&mut self, world: &World, i: usize, row: &'a Json,
         live: impl Fn(&str) -> bool, result: &mut EarlyFields) {
-        const FIELDS: [&str; 4] = ["Parent", "Character", "InternalCharacterAppearanceLoaded", "AppearanceDidLoad"];
+        const FIELDS: [&str; 8] = ["Parent", "Character", "InternalCharacterAppearanceLoaded", "AppearanceDidLoad",
+            "Health", "Health_XML", "MaxHealth", "HumanoidStateType"];
         let Self { pending, consumed } = self;
         match row["kind"].as_str() {
             Some("set" | "set_property") => {
@@ -449,12 +451,16 @@ impl<'a> EarlyPlanner<'a> {
                         result.parents.insert(i, parent);
                     }
                 }
-                if node["class_name"] == "Player" {
-                    for (slot, key) in FIELDS.into_iter().enumerate().skip(1) {
-                        if node["properties"].get(key).is_none() {
-                            if let Some(value) = lookup(slot) {
-                                result.players.entry(i).or_default().insert(key.into(), value.clone());
-                            }
+                let (slots, output) = match node["class_name"].as_str() {
+                    Some("Player") => (1..4, &mut result.players),
+                    Some("Humanoid") => (4..8, &mut result.humanoids),
+                    _ => return,
+                };
+                for slot in slots {
+                    let key = FIELDS[slot];
+                    if node["properties"].get(key).is_none() {
+                        if let Some(value) = lookup(slot) {
+                            output.entry(i).or_default().insert(key.into(), value.clone());
                         }
                     }
                 }
@@ -2936,13 +2942,13 @@ pub fn apply_delta_with_lua(
                 .unwrap_or(false),
         )
     };
-    let mut state_events = super::humanoid_state::prepare(ctx, actions, Some(starting_sequence))?;
-    let mut health_events = super::humanoid_health::prepare(ctx, actions, Some(starting_sequence));
     let joint_registration =
         super::movement::before_received_joint_poses(lua, ctx, actions, starting_sequence)?;
     let mut early = EarlyFields::default();
     let mut hierarchy_events =
         super::hierarchy_events::prepare_received(lua, ctx, actions, Some(starting_sequence), &mut early)?;
+    let mut state_events = super::humanoid_state::prepare(ctx, actions, Some(starting_sequence), &early, &hierarchy_events)?;
+    let mut health_events = super::humanoid_health::prepare(ctx, actions, Some(starting_sequence), &early, &hierarchy_events);
     let mut property_events =
         super::property_events::prepare_received(lua, ctx, actions, Some(starting_sequence), &hierarchy_events);
     let mut player_events =
@@ -3410,8 +3416,8 @@ pub fn sync_actor_fork_with_lua(
     let mut attribute_events = super::attribute_events::prepare(actor_world, journal, None);
     let mut hierarchy_events = super::hierarchy_events::prepare(lua, actor_world, journal, None)?;
     let mut custom = super::custom_events::Replay::prepare(lua, actor_world, journal, actor_world.borrow().sequence);
-    let mut state_events = super::humanoid_state::prepare(actor_world, journal, None)?;
-    let mut health_events = super::humanoid_health::prepare(actor_world, journal, None);
+    let mut state_events = super::humanoid_state::prepare(actor_world, journal, None, &Default::default(), &Default::default())?;
+    let mut health_events = super::humanoid_health::prepare(actor_world, journal, None, &Default::default(), &Default::default());
     let mut property_events =
         super::property_events::prepare_for_actor(lua, actor_world, journal, &listened);
     {

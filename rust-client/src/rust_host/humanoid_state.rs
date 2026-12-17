@@ -148,6 +148,8 @@ pub(super) fn prepare(
     ctx: &WorldRef,
     actions: &[Json],
     previous: Option<u64>,
+    early: &world::EarlyFields,
+    hierarchy: &super::hierarchy_events::Receipt,
 ) -> mlua::Result<Receipt> {
     let fresh = |a: &Json| previous.is_none_or(|s| a["sequence"].as_u64().unwrap_or(0) > s);
     let mut receipt = Receipt::default();
@@ -165,6 +167,16 @@ pub(super) fn prepare(
     let mut states = HashMap::<String, Option<i32>>::new();
     let mut created = HashMap::<&str, &str>::new();
     for (index, a) in actions.iter().enumerate().filter(|(_, a)| fresh(a)) {
+        if matches!(a["kind"].as_str(), Some("remove" | "destroy")) {
+            for id in a["id"].as_str().into_iter()
+                .chain(a["ids"].as_array().into_iter().flatten().filter_map(Json::as_str))
+                .chain(hierarchy.removed(index))
+            {
+                created.insert(id, "");
+                states.remove(id);
+            }
+            continue;
+        }
         if a["kind"] == "create" {
             let node = &a["node"];
             if let (Some(id), Some(class)) = (node["id"].as_str(), node["class_name"].as_str()) {
@@ -175,6 +187,7 @@ pub(super) fn prepare(
                         id.into(),
                         node["properties"]
                             .get("HumanoidStateType")
+                            .or_else(|| early.humanoids.get(&index)?.get("HumanoidStateType"))
                             .map(decode)
                             .transpose()?,
                     );
@@ -187,7 +200,7 @@ pub(super) fn prepare(
         }
         let Some(id) = a["id"].as_str() else { continue };
         if !created.get(id).map_or_else(
-            || world::is_a(ctx, id, "Humanoid"),
+            || ctx.borrow().nodes.is_live(id) && world::is_a(ctx, id, "Humanoid"),
             |class| *class == "Humanoid",
         ) {
             continue;
@@ -212,6 +225,36 @@ pub(super) fn prepare(
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn first_received_transition_uses_queued_state_unless_create_overrides_it() {
+        use std::{cell::RefCell, rc::Rc};
+        for explicit in [false, true] {
+            let props = if explicit { json!({"HumanoidStateType":3}) } else { json!({}) };
+            let rows = [
+                json!({"kind":"set","sequence":1,"id":"hum","fields":{"HumanoidStateType":8}}),
+                json!({"kind":"create","sequence":2,"node":{"id":"hum","class_name":"Humanoid","parent":"ws","properties":props}}),
+                json!({"kind":"set","sequence":3,"id":"hum","fields":{"HumanoidStateType":5}}),
+            ];
+            for split in 0..=2 {
+                let mut w = world::World::from_snapshot(&json!({"version":1,"sequence":0,"nodes":[
+                    {"id":"ws","class_name":"Workspace","name":"Workspace"}
+                ]}), None).unwrap();
+                w.tolerate_unknown_sets = true;
+                if split > 0 {
+                    w.apply_delta(&json!({"version":1,"delta":true,"sequence":split,"actions":&rows[..split]}), None).unwrap();
+                }
+                let ctx = Rc::new(RefCell::new(w));
+                let mut early = world::EarlyFields::default();
+                let previous = Some(split as u64);
+                let hierarchy = super::super::hierarchy_events::prepare_received(
+                    &Lua::new(), &ctx, &rows, previous, &mut early).unwrap();
+                let result = prepare(&ctx, &rows, previous, &early, &hierarchy).unwrap();
+                let old = if explicit { 3 } else { 8 };
+                assert_eq!(result.0, HashMap::from([(2, ("hum".into(), Some(old), 5))]), "split {split}");
+            }
+        }
+    }
+
     #[test]
     fn all_state_items_use_the_common_enum_codec_and_lookup() {
         let lua = Lua::new();

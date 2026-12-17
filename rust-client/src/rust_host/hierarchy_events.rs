@@ -421,7 +421,8 @@ pub(super) fn prepare_received(
     let mut graph = Graph::new(&world);
     let mut planner = world::EarlyPlanner::default();
     let track = previous.is_some() && world.tolerate_unknown_sets && actions.iter().any(|a|
-        a["kind"] == "create" && (a["node"].get("parent").is_none() || a["node"]["class_name"] == "Player"));
+        a["kind"] == "create" && (a["node"].get("parent").is_none()
+            || matches!(a["node"]["class_name"].as_str(), Some("Player" | "Humanoid"))));
     for (index, action) in actions
         .iter()
         .enumerate()
