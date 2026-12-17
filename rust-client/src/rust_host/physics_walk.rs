@@ -119,11 +119,15 @@ fn terrain_triangle_keeps_slopes_and_clips_outside_edges() {
 
 fn visit_shapes(ctx: &world::WorldRef, cols: Colliders<'_>, col: &StaticCollider,
     area: Aabb3, mut emit: impl FnMut(Collider)) {
-    if col.shape & precise::MESH != 0 && ctx.borrow().nodes.class_name(&col.id) == Some("Terrain") {
+    if col.shape & precise::MESH != 0 {
         if let Some(mesh) = cols.scene.mesh(ctx, col) {
-            mesh.terrain_faces(area.min, area.max, TOUCH_MARGIN, |face| triangle(face, &mut emit));
+            if mesh.walk_faces(area.min, area.max, TOUCH_MARGIN, |face| triangle(face, &mut emit)) {
+                return;
+            }
         }
-    } else if let Some(c) = shape(ctx, col) { emit(c); }
+        if ctx.borrow().nodes.class_name(&col.id) == Some("Terrain") { return; }
+    }
+    if let Some(c) = shape(ctx, col) { emit(c); }
 }
 
 fn shape(ctx: &world::WorldRef, part: &StaticCollider) -> Option<Collider> {

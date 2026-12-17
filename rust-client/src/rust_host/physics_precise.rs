@@ -30,7 +30,7 @@ impl MeshCache {
 
     pub(super) fn forget(&mut self, id: &str) {
         if let Some(Some(old)) = self.entries.remove(id) {
-            self.bytes -= old.bytes();
+            self.bytes -= old.cache_reservation();
         }
     }
 }
@@ -57,7 +57,10 @@ impl MeshCache {
         if let Some(found) = meshes.borrow().entries.get(&col.id) {
             return found.clone();
         }
-        let item = geometry::FixedGeometry::load(ctx, &col.id).map(Rc::new);
+        let item = geometry::FixedGeometry::load(ctx, &col.id).map(|mut mesh| {
+            mesh.index_triangles(Self::BUDGET);
+            Rc::new(mesh)
+        });
         Self::remember(meshes, col, item.clone());
         item
     }
@@ -66,7 +69,7 @@ impl MeshCache {
 
     pub(super) fn remember(meshes: &RefCell<Self>, col: &StaticCollider,
         item: Option<Rc<geometry::FixedGeometry>>) {
-        let bytes = item.as_ref().map_or(0, |m| m.bytes());
+        let bytes = item.as_ref().map_or(0, |m| m.cache_reservation());
         if bytes > Self::BUDGET {
             return;
         }

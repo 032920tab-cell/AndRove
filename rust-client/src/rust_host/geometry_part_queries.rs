@@ -1241,14 +1241,14 @@ fn terrain_faces_index_matches_scan_with_contact_margin() {
     let mut mesh = FixedGeometry::test_triangles(vertices, faces);
     let query = |mesh: &FixedGeometry| {
         let mut ids = Vec::new();
-        mesh.terrain_faces([4.8,0.,5.8], [6.,1.,7.], 0.06, |[a,_,_]| {
+        mesh.walk_faces([4.8,0.,5.8], [6.,1.,7.], 0.06, |[a,_,_]| {
             ids.push((a[0] as usize, a[2] as usize));
         });
         ids.sort_unstable();
         ids
     };
     let size = mesh.bytes();
-    mesh.index_terrain(size);
+    mesh.index_triangles(size);
     assert_eq!(mesh.bytes(), size);
     let expected = query(&mesh);
     assert_eq!(expected.len(), 9);
@@ -1256,7 +1256,7 @@ fn terrain_faces_index_matches_scan_with_contact_margin() {
         size:[0.3;3], shape:1 };
     let mut scan_work = 0;
     assert_eq!(mesh.within_motion(&probe, 0.001, &mut scan_work), Some(true));
-    mesh.index_terrain(size*2);
+    mesh.index_triangles(size*2);
     assert!(mesh.bytes() > size && mesh.bytes() <= size*2);
     assert_eq!(query(&mesh), expected);
     let mut indexed_work = 0;
@@ -1524,7 +1524,10 @@ fn compound_edge_search_stops_at_shared_work_limit() {
             [x*c-y*s, x*s+y*c, 3.*i as f64 + if j & 4 == 0 { -0.5 } else { 0.5 }]
         }).collect()
     }).collect());
+    let reserved = bars.cache_reservation();
     assert!(bars.water_faces().is_some());
+    assert!(reserved >= bars.bytes() + std::mem::size_of_val(bars.water_faces().unwrap()));
+    assert_eq!(reserved, bars.cache_reservation());
     let mut work = 0;
     assert!(bars.exit_along_edges(&bars,f64::INFINITY,&mut work).is_none());
     assert!(work > WORK_LIMIT);
@@ -1960,7 +1963,8 @@ impl FixedGeometry {
 
     // Build once for repeated controller sweeps, only when the scene can
     // retain both the mesh and its index. Never evict geometry for an index.
-    pub(in crate::rust_host) fn index_terrain(&mut self, budget: usize) {
+    pub(in crate::rust_host) fn index_triangles(&mut self, budget: usize) {
+        if !matches!(self.0.geometry, Geometry::Mesh(_)) { return; }
         let extra = std::mem::size_of::<PieceIndex>()
             + self.0.piece_count() * std::mem::size_of::<(f64,f64,FaceSpan)>();
         if self.bytes() + extra > budget { return; }
@@ -1969,9 +1973,18 @@ impl FixedGeometry {
         }
     }
 
-    pub(in crate::rust_host) fn terrain_faces(&self, low: V3, high: V3, margin: f64,
-        mut emit: impl FnMut([V3;3])) {
+    // Return false only when no usable surface could be decoded. A valid
+    // mesh with zero nearby faces is an opening, not a fallback box.
+    pub(in crate::rust_host) fn walk_faces(&self, low: V3, high: V3, margin: f64,
+        mut emit: impl FnMut([V3;3])) -> bool {
         let bounds = Bounds { low, high };
+        if !matches!(self.0.geometry, Geometry::Mesh(_)) {
+            let Some(faces) = self.water_faces().filter(|f| !f.is_empty()) else { return false; };
+            for face in faces {
+                if vertex_bounds(face).overlaps(bounds, margin) { emit(*face); }
+            }
+            return true;
+        }
         let mut visit = |i| {
             let piece = self.0.piece(i);
             if piece.bounds().overlaps(bounds, margin) {
@@ -1983,10 +1996,11 @@ impl FixedGeometry {
             if let Ok(ids) = PieceIndex::candidates(&index.spans, index.split, index.axis,
                 index.secondary, bounds, margin, count, &mut 0) {
                 ids.for_each(visit);
-                return;
+                return true;
             }
         }
         (0..count).for_each(&mut visit);
+        true
     }
 
     pub(in crate::rust_host) fn load(ctx:&WorldRef,id:&str)->Option<Self>{
@@ -2000,6 +2014,15 @@ impl FixedGeometry {
         if matches!(target.geometry,Geometry::Primitive(_)){return None}
         Some(Self(target, Default::default(), None))
     }
+    // The hull surface is lazy. Reserve its worst-case storage before
+    // insertion so cache removal charges the same amount after first use.
+    pub(in crate::rust_host) fn cache_reservation(&self) -> usize {
+        let Geometry::Hulls(pieces) = &self.0.geometry else { return self.bytes(); };
+        // A triangulated convex hull with V vertices has 2V - 4 faces.
+        let faces = pieces.iter().map(|p| (2 * p.len()).saturating_sub(4)).sum::<usize>();
+        self.bytes() + faces.min(16384) * std::mem::size_of::<[V3;3]>()
+    }
+
     pub(in crate::rust_host) fn bytes(&self)->usize {
         let index = self.2.as_ref().map_or(0, |i| std::mem::size_of::<PieceIndex>()
             + i.spans.capacity() * std::mem::size_of::<(f64,f64,FaceSpan)>());

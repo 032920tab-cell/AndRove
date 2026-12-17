@@ -693,7 +693,7 @@ fn build_scene(ctx: &world::WorldRef, scan: &WorkspaceScan, surfaces: &mut Surfa
                     let mut col = StaticCollider::voxel(id, Aabb3 { min, max }, surface, can_touch, can_collide);
                     if let Some(mut mesh) = mesh {
                         col.shape |= precise::MESH;
-                        mesh.index_terrain(precise::MeshCache::BUDGET);
+                        mesh.index_triangles(precise::MeshCache::BUDGET);
                         precise::MeshCache::remember(&scene.meshes, &col, Some(Rc::new(mesh)));
                     }
                     scene.fixed.push(col);
@@ -14197,6 +14197,61 @@ mod tests {
             scene.trigger(i, true);
         }
         assert_eq!(nearby(&scene), [32, 60, 63]);
+    }
+
+    #[test]
+    fn humanoid_union_mesh_supports_platforms_but_not_gap() {
+        for x in [0, -8, 8] {
+            let (lua,ctx,sched) = hero_with_map(vec![json!({
+                "id":"platform","class_name":"UnionOperation","name":"Platform","parent":"ws",
+                "properties":{"Anchored":true,"CanCollide":true,
+                    "Size":{"$vector3":[24,2,8]},
+                    "CFrame":{"$cframe":{"position":[0,19,0],"rotation":[1,0,0,0,1,0,0,0,1]}},
+                    "PhysicalConfigData":{"$bytes_hex":crate::physical_config::tests::platform_hex(1)}}
+            })]);
+            lua.globals().set("x", x).unwrap();
+            lua.load(r#"
+                root = workspace.Hero.HumanoidRootPart
+                root.CFrame = CFrame.new(x,28,0)
+                workspace.Hero.Humanoid.WalkSpeed = 1
+                workspace.Hero.Humanoid:Move(Vector3.zAxis)
+            "#).exec().unwrap();
+            pump_frames(&lua, &ctx, &sched, 40, 1./60.);
+            lua.load(r#"
+                if x == 0 then assert(root.Position.Y < 15, root.Position.Y)
+                else assert(math.abs(root.Position.Y - 23) < .02, root.Position.Y) end
+            "#).exec().unwrap();
+        }
+    }
+
+    #[test]
+    fn humanoid_baked_mesh_supports_platforms_but_not_gap() {
+        for x in [0, -8, 8] {
+            let (lua, ctx, sched) = hero_world();
+            lua.globals().set("x", x).unwrap();
+            lua.load(r#"
+                local model = Instance.new("Model")
+                for _,offset in {-8,8} do
+                    local p = Instance.new("Part",model)
+                    p.Size = Vector3.new(8,2,8)
+                    p.Anchored = true
+                    p.CFrame = CFrame.new(offset,19,0)
+                end
+                local platform = game:GetService("GeometryService"):BakeToMeshAsync(model)
+                platform.Anchored = true
+                platform.Parent = workspace
+                platform.CFrame = CFrame.new(30,19,0)*CFrame.Angles(0,math.pi/2,0)
+                root = workspace.Hero.HumanoidRootPart
+                root.CFrame = CFrame.new(30,28,x)
+                workspace.Hero.Humanoid.WalkSpeed = 1
+                workspace.Hero.Humanoid:Move(Vector3.xAxis)
+            "#).exec().unwrap();
+            pump_frames(&lua, &ctx, &sched, 40, 1./60.);
+            lua.load(r#"
+                if x == 0 then assert(root.Position.Y < 15, root.Position.Y)
+                else assert(math.abs(root.Position.Y - 23) < .02, root.Position.Y) end
+            "#).exec().unwrap();
+        }
     }
 
     #[test]

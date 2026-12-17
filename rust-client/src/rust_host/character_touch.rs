@@ -173,7 +173,7 @@ fn terrain_surface(lua: &Lua, ctx: &world::WorldRef, id: &str) -> Option<Rc<Fixe
     lua.remove_app_data::<TouchTerrain>();
     const BUDGET: usize = 2 * 1024 * 1024;
     let mut mesh = FixedGeometry::load(ctx, id)?;
-    mesh.index_terrain(BUDGET);
+    mesh.index_triangles(BUDGET);
     let mesh = Rc::new(mesh);
     if mesh.bytes() <= BUDGET {
         lua.set_app_data(TouchTerrain {
