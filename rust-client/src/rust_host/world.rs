@@ -475,6 +475,7 @@ pub struct World {
     pending_sets: PendingSets,
     // Tag lists replace one another as a unit, independently of property names.
     pending_tags: PendingSets,
+    pending_attributes: PendingSets,
     pub services: HashMap<String, String>,
     /// Snapshot metadata; large catalogs are shared with Actor forks.
     pub snapshot: SnapshotMeta,
@@ -808,6 +809,7 @@ impl World {
             tolerate_unknown_sets: self.tolerate_unknown_sets,
             pending_sets: self.pending_sets.clone(),
             pending_tags: self.pending_tags.clone(),
+            pending_attributes: self.pending_attributes.clone(),
             services: self.services.clone(),
             snapshot: self.snapshot.clone(),
             camera_state: self.camera_state.fork_for_vm(),
@@ -1292,6 +1294,7 @@ impl World {
             tolerate_unknown_sets,
             pending_sets: PendingSets::default(),
             pending_tags: PendingSets::default(),
+            pending_attributes: PendingSets::default(),
             services: HashMap::new(),
             snapshot: SnapshotMeta::default(),
             camera_state: super::camera::CameraState::default(),
@@ -1899,6 +1902,7 @@ impl World {
         // Stage changes until even the service references have been validated.
         let mut staged = HashMap::<&str, HashMap<&str, (u64, &Json)>>::new();
         let mut staged_tags = HashMap::<&str, (u64, &Json)>::new();
+        let mut staged_attrs = HashMap::<&str, HashMap<&str, (u64, &Json)>>::new();
         let mut consumed = std::collections::HashSet::<String>::new();
         if !super::session::json_fits(delta, 32 * 1024 * 1024) {
             return Err("world delta exceeds 8 MiB".into());
@@ -2007,13 +2011,22 @@ impl World {
                         .and_then(Json::as_str)
                         .ok_or_else(|| "node class_name must be a string".to_owned())?;
                     let mut early = staged.remove(id_str).unwrap_or_default();
+                    let mut pending_attrs = staged_attrs.remove(id_str).unwrap_or_default();
+                    if !consumed.contains(id_str) {
+                        if let Some(saved) = self.pending_attributes.by_id.get(id_str) {
+                            for (key, update) in saved {
+                                pending_attrs.entry(key.as_ref())
+                                    .or_insert((update.sequence, update.value.as_ref()));
+                            }
+                        }
+                    }
                     let queued_tags = staged_tags.remove(id_str).map(|(_, v)| v)
                         .or_else(|| (!consumed.contains(id_str)).then(|| self.queued_tags(id_str)).flatten());
                     let inherit_tags = queued_tags.is_some() && !record.contains_key("collection_tags")
                         && record.get("collection_tags_known").and_then(Json::as_bool) != Some(false);
                     let prior = self.pending_sets.by_id.get(id_str)
                         .filter(|_| !consumed.contains(id_str));
-                    if prior.is_some() || queued_tags.is_some() {
+                    if prior.is_some() || queued_tags.is_some() || !pending_attrs.is_empty() {
                         consumed.insert(id_str.to_owned());
                     }
                     if let Some(fields) = prior {
@@ -2040,6 +2053,18 @@ impl World {
                     });
                     let attributes_known = create_attributes_known(&a["node"], projected.as_ref())
                         .unwrap_or(false);
+                    // A complete map supersedes all previous values, including
+                    // keys absent from it. Partial maps only supersede named keys.
+                    if attributes_known {
+                        pending_attrs.clear();
+                    } else {
+                        pending_attrs.retain(|key, (_, update)| {
+                            update["known"] == true && a["node"]["attributes"].get(*key).is_none()
+                                && !projected.as_ref().is_some_and(|p| {
+                                    p.raw().metadata_field("attributes", key).is_some()
+                                })
+                        });
+                    }
                     let collection_tags_known = inherit_tags || create_tags_known(&a["node"], projected.as_ref());
                     let inherited = if inherit_tags && !projected.as_ref().is_some_and(|p|
                         p.raw().record_field("collection_tags_known") == Some(Json::Bool(true))
@@ -2066,6 +2091,7 @@ impl World {
 
                     if let Some(projected_node) = projected.as_ref().filter(|p| {
                         attrs_empty
+                            && pending_attrs.is_empty()
                             && early.is_empty()
                             && !cleared_attributes
                             && revs_empty
@@ -2109,7 +2135,15 @@ impl World {
                         received_complete_create_defaults(record, &class_name, &mut properties);
                     }
                     let collection_tags = inherited.unwrap_or_else(|| create_tags(&a["node"], projected.as_ref()));
-                    let attributes = create_attributes(&a["node"], projected.as_ref());
+                    let mut attributes = create_attributes(&a["node"], projected.as_ref());
+                    if !pending_attrs.is_empty() {
+                        if attributes.len() + pending_attrs.len() > 1024 {
+                            return Err("attribute count limit exceeded".into());
+                        }
+                        for (key, (_, update)) in pending_attrs {
+                            attributes.insert(key.to_owned(), update["value"].clone());
+                        }
+                    }
                     let node = Node {
                         id: id.clone(),
                         class_name,
@@ -2360,9 +2394,16 @@ impl World {
                         .ok_or("attribute update is missing")?;
                     let key = required_string(update.get("name"), "attribute name")?;
                     if !self.nodes.contains_key(&id) {
-                        // Like a property set: live reception skips updates for instances
-                        // it was never sent, instead of ending the whole session.
                         if self.tolerate_unknown_sets {
+                            if update.get("known").and_then(Json::as_bool) == Some(true)
+                                && !update.contains_key("value")
+                            {
+                                return Err("known attribute update value is missing".into());
+                            }
+                            // Retain unknown updates too: they cancel a previously
+                            // known value, unlike an explicit, known nil.
+                            staged_attrs.entry(a["id"].as_str().unwrap()).or_default()
+                                .insert(update["name"].as_str().unwrap(), (action_sequence, &a["attribute_update"]));
                             continue;
                         }
                         return Err("attribute update references unknown node".into());
@@ -2471,7 +2512,10 @@ impl World {
                     for id in &pending {
                         staged.remove(id.as_str());
                         staged_tags.remove(id.as_str());
-                        if self.pending_sets.by_id.contains_key(id.as_str()) || self.queued_tags(id).is_some() {
+                        staged_attrs.remove(id.as_str());
+                        if self.pending_sets.by_id.contains_key(id.as_str()) || self.queued_tags(id).is_some()
+                            || self.pending_attributes.by_id.contains_key(id.as_str())
+                        {
                             consumed.insert(id.clone());
                         }
                     }
@@ -2607,20 +2651,19 @@ impl World {
         for id in consumed {
             self.pending_sets.remove(&id);
             self.pending_tags.remove(&id);
+            self.pending_attributes.remove(&id);
         }
         for (id, (seq, tags)) in staged_tags {
             self.pending_tags.remove(id);
             self.pending_tags.insert_new(id, "", seq, tags);
         }
         self.pending_sets.replace_fields(staged);
-        while self.pending_tags.bytes + self.pending_sets.bytes > PendingSets::LIMIT
-            || self.pending_tags.order.len() + self.pending_sets.order.len() > 20_000
-        {
-            if self.pending_tags.order.first() < self.pending_sets.order.first() {
-                self.pending_tags.evict_oldest();
-            } else {
-                self.pending_sets.evict_oldest();
-            }
+        self.pending_attributes.replace_fields(staged_attrs);
+        let mut queues = [&mut self.pending_sets, &mut self.pending_tags, &mut self.pending_attributes];
+        while queues.iter().map(|q| q.bytes).sum::<usize>() > PendingSets::LIMIT
+            || queues.iter().map(|q| q.order.len()).sum::<usize>() > 20_000 {
+            queues.iter_mut().filter(|q| !q.order.is_empty())
+                .min_by_key(|q| q.order.first().unwrap().0).unwrap().evict_oldest();
         }
         Ok(())
     }

@@ -2081,6 +2081,71 @@ fn early_parent_notifies_waiters_and_hierarchy_together() -> mlua::Result<()> {
 }
 
 #[test]
+fn early_attributes_are_visible_to_child_added_without_claiming_a_complete_map() -> mlua::Result<()> {
+    use std::time::{Duration, Instant};
+    let ctx = fixture();
+    ctx.borrow_mut().tolerate_unknown_sets = true;
+    let lua = Lua::new();
+    let sched = Rc::new(RefCell::new(super::scheduler::Scheduler::new()));
+    super::scheduler::install(&lua, &sched)?;
+    super::world::install(&lua, &ctx)?;
+    lua.load(r#"
+        workspace.Part.ChildAdded:Connect(function(item)
+            observed = item:GetAttribute("Score")
+            assert(not pcall(function() return item:GetAttributes() end))
+        end)
+    "#).exec()?;
+    let apply = |sequence, actions| super::world::apply_delta_with_lua(&lua, &ctx,
+        &json!({"version":1,"delta":true,"sequence":sequence,"actions":actions}), None);
+    apply(5, json!([
+        {"kind":"attribute","sequence":4,"id":"late","attribute_update":{"name":"Score","known":true,"value":7}},
+        {"kind":"attribute","sequence":5,"id":"late","attribute_update":{"name":"Gone","known":true,"value":2}}
+    ]))?;
+    assert!(apply(7, json!([
+        {"kind":"create","sequence":6,"node":{"id":"late","class_name":"Folder","parent":"p"}},
+        {"kind":"invalid","sequence":7}
+    ])).is_err());
+    apply(8, json!([
+        {"kind":"attribute","sequence":6,"id":"late","attribute_update":{"name":"Gone","known":true,"value":null}},
+        {"kind":"attribute","sequence":7,"id":"late","attribute_update":{"name":"Other","known":true,"value":9}},
+        {"kind":"create","sequence":8,"node":{"id":"late","class_name":"Folder","parent":"p"}}
+    ]))?;
+    let step = super::scheduler::step(&lua, &sched, Instant::now(), Duration::from_millis(100));
+    assert!(step.errors.is_empty(), "{:?}", step.errors);
+    assert_eq!(lua.globals().get::<Option<i32>>("observed")?, Some(7));
+    let world = ctx.borrow();
+    assert_eq!(world.nodes.attribute("late", "Gone"), Some(Json::Null));
+    assert_eq!(world.nodes.attribute("late", "Other"), Some(json!(9)));
+    Ok(())
+}
+
+#[test]
+fn early_attribute_cancellation_removal_and_snapshot_precedence() {
+    let ctx = fixture();
+    let mut world = ctx.borrow_mut();
+    world.tolerate_unknown_sets = true;
+    let actions = ["unknown", "removed", "complete", "partial"].iter().enumerate()
+        .map(|(index, id)| json!({"kind":"attribute","sequence":index + 4,"id":id,
+            "attribute_update":{"name":"Score","known":true,"value":7}}))
+        .collect::<Vec<_>>();
+    world.apply_delta(&json!({"version":1,"delta":true,"sequence":7,"actions":actions}), None).unwrap();
+    world.apply_delta(&json!({"version":1,"delta":true,"sequence":9,"actions":[
+        {"kind":"attribute","sequence":8,"id":"unknown","attribute_update":{"name":"Score","known":false}},
+        {"kind":"remove","sequence":9,"ids":["removed"]}
+    ]}), None).unwrap();
+    world.apply_delta(&json!({"version":1,"delta":true,"sequence":13,"actions":[
+        {"kind":"create","sequence":10,"node":{"id":"unknown","class_name":"Folder"}},
+        {"kind":"create","sequence":11,"node":{"id":"removed","class_name":"Folder"}},
+        {"kind":"create","sequence":12,"node":{"id":"complete","class_name":"Folder","attributes_known":true,"attributes":{}}},
+        {"kind":"create","sequence":13,"node":{"id":"partial","class_name":"Folder","attributes_known":false,"attributes":{"Score":42}}}
+    ]}), None).unwrap();
+    for id in ["unknown", "removed", "complete"] {
+        assert_eq!(world.nodes.attribute(id, "Score"), None, "{id}");
+    }
+    assert_eq!(world.nodes.attribute("partial", "Score"), Some(json!(42)));
+}
+
+#[test]
 fn early_properties_are_visible_at_creation_and_never_overwrite_newer_values() {
     let ctx = fixture();
     let mut w = ctx.borrow_mut();
