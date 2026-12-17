@@ -14,6 +14,30 @@ fn identity() -> CFrameValue {
 }
 
 #[test]
+fn part_shape_follows_received_spelling_changes() {
+    let mut w = World::from_snapshot(&json!({"version":1,"sequence":0,"nodes":[
+        {"id":"p","class_name":"Part","name":"P","properties":{"Shape":1}}
+    ]}), None).unwrap();
+    for (seq, key, shape) in [(1,"shape",0), (2,"Shape",2), (3,"shape",3)] {
+        w.apply_delta(&json!({"version":1,"delta":true,"sequence":seq,"actions":[
+            {"kind":"set","sequence":seq,"id":"p","property":key,"value":shape}
+        ]}), None).unwrap();
+        assert_eq!(super::read_part_shape_fast(&w, "p", super::PartClass::Part, super::ShapeMode::Strict), Some(shape));
+        let v = super::world::get_property_from_world(&w, "p", "Shape").unwrap();
+        assert_eq!(v.as_i64().or_else(|| v["$enum"]["value"].as_i64()), Some(shape));
+    }
+    let ctx = Rc::new(RefCell::new(w));
+    assert_eq!(super::world::get_property_revision(&ctx, "p", "Shape"), Some(3));
+    let lua = mlua::Lua::new();
+    let copy = super::world::clone_instance_tree(&lua, &ctx, "p", false).unwrap();
+    let id = super::world::instance_id(&copy).unwrap();
+    assert_eq!(super::simulation_shape(&ctx.borrow(), &id), 3);
+    super::world::set_engine_property(&ctx, "p", "Shape", json!(1), None).unwrap();
+    assert_eq!(super::simulation_shape(&ctx.borrow(), "p"), 1);
+    assert_eq!(super::simulation_shape(&ctx.borrow(), &id), 3);
+}
+
+#[test]
 fn collision_rules_follow_received_format_switches() {
     let w=World::from_snapshot(&json!({"version":1,"sequence":0,"nodes":[
         {"id":"ws","class_name":"Workspace","name":"Workspace","properties":{"CollisionGroupData":""}},

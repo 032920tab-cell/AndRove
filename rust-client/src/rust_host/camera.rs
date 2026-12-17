@@ -2037,59 +2037,7 @@ fn read_part_shape_fast(world: &world::World, id: &str, kind: CamPartKind) -> i6
     match kind {
         CamPartKind::Primitive(s) => s,
         CamPartKind::Mesh | CamPartKind::NotCandidate => 1,
-        CamPartKind::Part => {
-            if !world.nodes.is_materialized(id) {
-                let Some(proj) = world.nodes.projected(id) else {
-                    return 1;
-                };
-                let raw = proj.raw();
-                if !raw.has_property("Shape") {
-                    return 1;
-                }
-                if let Some(n) = raw.property_i64("Shape") {
-                    return if (0..=4).contains(&n) { n } else { 1 };
-                }
-                return raw
-                    .property("Shape")
-                    .and_then(|v| {
-                        v.get("$enum")
-                            .and_then(|e| e.get("value"))
-                            .or(Some(&v))
-                            .and_then(Json::as_i64)
-                    })
-                    .filter(|n| (0..=4).contains(n))
-                    .unwrap_or(1);
-            }
-            if world.nodes.projected(id).is_none() {
-                let Some(node) = world.nodes.peek(id) else {
-                    return 1;
-                };
-                let Some(v) = node
-                    .local_overrides
-                    .get("Shape")
-                    .or_else(|| node.properties.get("Shape"))
-                else {
-                    return 1;
-                };
-                return v
-                    .get("$enum")
-                    .and_then(|e| e.get("value"))
-                    .or(Some(v))
-                    .and_then(Json::as_i64)
-                    .filter(|n| (0..=4).contains(n))
-                    .unwrap_or(1);
-            }
-            world::get_property_from_world(world, id, "Shape")
-                .ok()
-                .and_then(|v| {
-                    v.get("$enum")
-                        .and_then(|e| e.get("value"))
-                        .or(Some(&v))
-                        .and_then(Json::as_i64)
-                })
-                .filter(|n| (0..=4).contains(n))
-                .unwrap_or(1)
-        }
+        CamPartKind::Part => super::geometry::simulation_shape(world, id) as i64,
     }
 }
 

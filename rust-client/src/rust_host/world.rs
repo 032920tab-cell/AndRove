@@ -5056,14 +5056,18 @@ fn session_player_default(world: &World, id: &str, key: &str) -> Option<Json> {
 }
 
 pub(super) fn newer_group_wire(node: &Node) -> bool {
-    if node.local_overrides.contains_key("CollisionGroup") { return false; }
+    newer_wire(node, "CollisionGroup", "CollisionGroupReplicate")
+}
+
+pub(super) fn newer_wire(node: &Node, public: &str, wire: &str) -> bool {
+    if node.local_overrides.contains_key(public) { return false; }
     if let Some(p) = &node.projected {
-        return crate::physics_properties::latest_key(p.raw(),"CollisionGroup","CollisionGroupReplicate")
-            == "CollisionGroupReplicate";
+        return crate::physics_properties::latest_key(p.raw(),public,wire)
+            == wire;
     }
-    node.properties.contains_key("CollisionGroupReplicate") &&
-        (!node.properties.contains_key("CollisionGroup") ||
-            node.revisions.get("CollisionGroupReplicate") > node.revisions.get("CollisionGroup"))
+    node.properties.contains_key(wire) &&
+        (!node.properties.contains_key(public) ||
+            node.revisions.get(wire) > node.revisions.get(public))
 }
 
 fn read_entry_property(
@@ -5073,10 +5077,9 @@ fn read_entry_property(
     entry: &world_nodes::NodeEntry,
 ) -> mlua::Result<Json> {
     let class_name = entry.class_name();
-    if key == "CollisionGroup" && class_is_a(class_name,"BasePart") {
-        let wire = "CollisionGroupReplicate";
+    if let Some(wire) = part_wire_alias(key, class_name) {
         let use_wire = if let Some(node) = entry.full_node() {
-            newer_group_wire(node)
+            newer_wire(node, key, wire)
         } else {
             !entry_local_data(entry).is_some_and(|d| d.local_overrides.contains_key(key))
                 && entry.projected().is_some_and(|p|
@@ -6189,14 +6192,22 @@ pub(crate) fn revisions_to_json(revisions: &super::small_map::SmallMap<u64>) -> 
     )
 }
 
+fn part_wire_alias(key: &str, class: &str) -> Option<&'static str> {
+    match key {
+        "CollisionGroup" if class_is_a(class, "BasePart") => Some("CollisionGroupReplicate"),
+        "Shape" if class_is_a(class, "Part") => Some("shape"),
+        _ => None,
+    }
+}
+
 pub fn get_property_revision(ctx: &WorldRef, id: &str, key: &str) -> Option<u64> {
     let world = ctx.borrow();
     let entry = world.nodes.entry(id)?;
     let data = entry_local_data(entry);
-    if key == "CollisionGroup" && class_is_a(entry.class_name(),"BasePart") {
+    if let Some(wire) = part_wire_alias(key, entry.class_name()) {
         let revision = |name: &str| data.and_then(|d| d.revisions.get(name).copied())
             .or_else(|| entry.projected()?.revision(name).ok().flatten()?.as_u64());
-        return revision(key).max(revision("CollisionGroupReplicate"));
+        return revision(key).max(revision(wire));
     }
     if let Some(revision) = data.and_then(|node| {
         super::movement::received_joint_revision(node, key)
@@ -8633,8 +8644,12 @@ pub fn clone_instance_tree(
             None => original.properties.shared().cloned(),
         };
         properties.extend(original.local_overrides.snapshots());
-        if newer_group_wire(&original) && class_is_a(&original.class_name,"BasePart") {
-            properties.insert("CollisionGroup".into(), get_property(ctx,source_id,"CollisionGroup")?);
+        for key in ["CollisionGroup", "Shape"] {
+            if part_wire_alias(key, &original.class_name)
+                .is_some_and(|wire| newer_wire(&original, key, wire))
+            {
+                properties.insert(key.into(), get_property(ctx, source_id, key)?);
+            }
         }
         // A cloned numeric group is superseded by a later named assignment.
         // Do not resurrect it when the next clone flattens that assignment.

@@ -2468,9 +2468,8 @@ fn read_part_shape_fast(
             if !world.nodes.is_materialized(id) {
                 let proj = world.nodes.projected(id)?;
                 let raw = proj.raw();
-                let key = if raw.has_property("Shape") { "Shape" }
-                    else if raw.has_property("shape") { "shape" }
-                    else { return Some(1) };
+                let key = crate::physics_properties::latest_key(raw, "Shape", "shape");
+                if !raw.has_property(key) { return Some(1); }
                 if let Some(n) = raw.property_i64(key) {
                     return match mode {
                         ShapeMode::Ignore => Some(1),
@@ -2487,8 +2486,10 @@ fn read_part_shape_fast(
                     .local_overrides
                     .get("Shape")
                     .or_else(|| received_joint_field(node, "Shape"))
-                    .or_else(|| node.properties.get("Shape"))
-                    .or_else(|| node.properties.get("shape"))
+                    .or_else(|| {
+                        let key = if world::newer_wire(node, "Shape", "shape") { "shape" } else { "Shape" };
+                        node.properties.get(key)
+                    })
                 else {
                     return Some(1);
                 };
