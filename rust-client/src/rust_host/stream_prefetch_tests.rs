@@ -10,6 +10,45 @@ use std::{
 };
 
 #[test]
+fn workspace_settings_prefer_received_values_then_typed_host_data_then_defaults() {
+    let ctx = Rc::new(RefCell::new(world::World::from_snapshot(&json!({
+        "version":1, "sequence":1, "services":{"Workspace":"w"},
+        "client_api":{"workspaceSettings":{
+            "AuthorityMode":"Server",
+            "NextGenerationPhysicsSolver":{"$enum":{"type":"RolloutState","value":2}},
+            "PredictiveStreamingMode":2,
+            "StreamOutBehavior":{"$enum":{"type":"StreamOutBehavior","name":"LowMemory","value":1}}
+        }},
+        "nodes":[
+            {"id":"game","name":"game","class_name":"DataModel","parent":null,"properties":{}},
+            {"id":"w","name":"Workspace","class_name":"Workspace","parent":"game","properties":{}}
+        ]
+    }), None).unwrap()));
+    let lua = Lua::new();
+    super::install_bindings(&lua, &ctx).unwrap();
+    lua.load(r#"
+        assert(workspace.AuthorityMode==Enum.AuthorityMode.Server)
+        assert(workspace.NextGenerationPhysicsSolver==Enum.RolloutState.Enabled)
+        assert(workspace.PredictiveStreamingMode==Enum.PredictiveStreamingMode.Disabled)
+        assert(workspace.StreamOutBehavior==Enum.StreamOutBehavior.LowMemory)
+        assert(workspace.ExplorerIconContent==Content.none)
+    "#).exec().unwrap();
+    world::set_engine_property(&ctx, "w", "StreamOutBehavior",
+        json!({"$enum":{"type":"StreamOutBehavior","value":2}}), None).unwrap();
+    lua.load("assert(workspace.StreamOutBehavior==Enum.StreamOutBehavior.Opportunistic)").exec().unwrap();
+    ctx.borrow_mut().snapshot["client_api"]["workspaceSettings"] = json!({
+        "AuthorityMode":{"$enum":{"type":"RolloutState","value":0}},
+        "PredictiveStreamingMode":{"$enum":{"name":"Enabled","value":2}}
+    });
+    lua.load(r#"
+        assert(workspace.AuthorityMode==Enum.AuthorityMode.Automatic)
+        assert(workspace.NextGenerationPhysicsSolver==Enum.RolloutState.Default)
+        assert(workspace.PredictiveStreamingMode==Enum.PredictiveStreamingMode.Default)
+    "#).exec().unwrap();
+    assert!(world::stored_property(&ctx, "w", "AuthorityMode").is_none());
+}
+
+#[test]
 fn stream_prefetch_merges_destinations_and_cancels_under_pressure() {
     let q = Prefetch::default();
     let now = Instant::now();

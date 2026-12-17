@@ -7,6 +7,10 @@ use serde_json::Value as Json;
 use std::{rc::Rc, sync::Arc, time::Instant};
 
 const SETTINGS: &[(&str, &str)] = &[
+    ("AuthorityMode", "AuthorityMode"),
+    ("NextGenerationPhysicsSolver", "RolloutState"),
+    ("PredictiveStreamingMode", "PredictiveStreamingMode"),
+    ("StreamOutBehavior", "StreamOutBehavior"),
     ("StreamingEnabled", "bool"),
     ("StreamingAdaptiveRadius", "bool"),
     ("StreamingMinRadius", "int"),
@@ -67,13 +71,24 @@ fn setting(lua: &Lua, ctx: &WorldRef, id: &str, key: &str) -> mlua::Result<Optio
                 number(2)?,
             )))
         }),
-        name => match raw.as_str() {
-            Some(item) => enums::enum_item(lua, name, item).ok().map(Value::UserData),
-            None => match raw.as_i64().and_then(|v| i32::try_from(v).ok()) {
-                Some(v) => enums::enum_item_by_value(lua, name, v)?.map(Value::UserData),
-                None => None,
-            },
-        },
+        name => {
+            let item = raw.get("$enum").unwrap_or(&raw);
+            if item.get("type").is_some_and(|ty| ty != name) {
+                return Ok(None);
+            }
+            let label = item.get("name").unwrap_or(item).as_str();
+            let number = item.get("value").unwrap_or(item).as_i64();
+            match (label, number) {
+                (Some(label), None) => enums::enum_item(lua, name, label).ok().map(Value::UserData),
+                (label, Some(n)) if label.is_none() || enums::catalog_name(name, n) == label => {
+                    match i32::try_from(n) {
+                        Ok(v) => enums::enum_item_by_value(lua, name, v)?.map(Value::UserData),
+                        Err(_) => None,
+                    }
+                }
+                _ => None,
+            }
+        }
     })
 }
 

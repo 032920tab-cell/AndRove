@@ -760,6 +760,13 @@ pub(super) fn client_default(class: &str, key: &str) -> Option<Json> {
         // No Studio insert location, per-player override, or custom replication
         // rate in an unconfigured world. Explicit properties take precedence.
         ("Workspace", "InsertPoint") => json!({"$vector3":[0,0,0]}),
+        ("Workspace", "ExplorerIconContent") => json!({"$content":{"source_type":0}}),
+        ("Workspace", "AuthorityMode") =>
+            json!({"$enum":{"type":"AuthorityMode","name":"Automatic","value":1}}),
+        ("Workspace", "NextGenerationPhysicsSolver") =>
+            json!({"$enum":{"type":"RolloutState","name":"Default","value":0}}),
+        ("Workspace", "PredictiveStreamingMode" | "StreamOutBehavior") =>
+            json!({"$enum":{"type":key,"name":"Default","value":0}}),
         ("Workspace", "ReplicationFrequency" | "ReplicationThroughput") =>
             json!({"$enum":{"type":"ReplicationMode","name":"Automatic","value":0}}),
         ("Player", "FrustumStreaming") =>
