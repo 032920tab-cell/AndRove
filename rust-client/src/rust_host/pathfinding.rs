@@ -149,7 +149,8 @@ struct PathRecord {
 
 #[derive(Default)]
 struct PathRegistryState {
-    last_query: Option<RouteQuery>,
+    queries: Vec<RouteQuery>,
+    query_epoch: u64,
     #[cfg(test)]
     searches: usize,
     prune_marker: Option<(usize, u64, Table)>,
@@ -193,7 +194,7 @@ pub(super) fn forget(lua: &Lua, ctx: &WorldRef, id: &str) {
     let mut state = reg.borrow_mut();
     state.paths.remove(&(world_key(ctx), id.to_owned()));
     if state.paths.is_empty() {
-        state.last_query = None;
+        state.queries = Vec::new();
         state.prune_marker = None;
         state.monitor = monitor::Monitor::default();
     }
@@ -357,6 +358,55 @@ fn object_value_keeps_computed_path_alive_until_last_reference_is_removed() -> m
     lua.load("assert(second.Value.Status==Enum.PathStatus.NoPath); second:Destroy()").exec()?;
     collect()?;
     assert!(!ctx.borrow().nodes.is_live(&format!("__path_{replacement}")));
+    Ok(())
+}
+
+#[test]
+fn alternating_routes_reuse_searches_without_reusing_recomputed_sources() -> mlua::Result<()> {
+    let (lua,ctx,_sched) = super::pathfinding_tests::setup();
+    lua.load(r#"
+        floor=Instance.new("Part",workspace)
+        floor.Anchored=true
+        floor.Size=Vector3.new(256,1,20)
+        floor.Position=Vector3.new(0,-.5,0)
+        service=game:GetService("PathfindingService")
+        function compute(p,x)
+            p:ComputeAsync(Vector3.new(x,1,0),Vector3.new(-x,1,0))
+            local w=p:GetWaypoints()
+            assert(w[1].Position.X==x and w[#w].Position.X==-x)
+        end
+        routes={}
+        for i=1,32 do
+            routes[i]=service:CreatePath()
+            compute(routes[i],i%2==0 and 100 or -100)
+        end
+    "#).exec()?;
+    let reg=registry(&lua)?;
+    assert_eq!(reg.borrow().searches,2);
+    assert_eq!(reg.borrow().queries.len(),2);
+    let before=storage_bytes(&lua,&ctx);
+    lua.load(r#"
+        compute(routes[31],-20)
+        compute(routes[32],20)
+        compute(routes[1],-100)
+        compute(routes[2],100)
+        assert(routes[31]:GetWaypoints()[1].Position.X==-20)
+        for i=3,14 do compute(routes[i],i*2) end
+    "#).exec()?;
+    assert_eq!(reg.borrow().queries.len(),MAX_RECENT_QUERIES);
+    let searches = reg.borrow().searches;
+    lua.load("compute(routes[15],28); compute(routes[16],6)").exec()?;
+    assert_eq!(reg.borrow().searches,searches+1,"newest route should hit, oldest should miss");
+    lua.load(r#"
+        floor:Destroy()
+        for i=1,2 do
+            local x=i==1 and 28 or 6
+            routes[i]:ComputeAsync(Vector3.new(x,1,0),Vector3.new(-x,1,0))
+            assert(routes[i].Status==Enum.PathStatus.NoPath)
+        end
+    "#).exec()?;
+    assert!(storage_bytes(&lua,&ctx)>before);
+    assert!(reg.borrow().queries.is_empty());
     Ok(())
 }
 
@@ -684,10 +734,9 @@ fn create_path_instance(
         world.record_order(&id);
         // A fresh, unparented Path has no navigation geometry. Do not
         // advance across any other edit, including callbacks or pruning.
-        if let Some(query) = reg.borrow_mut().last_query.as_mut() {
-            if query.owner == wkey && query.epoch == before {
-                query.epoch = world.nodes.epoch();
-            }
+        let mut state = reg.borrow_mut();
+        if state.query_epoch == before {
+            state.query_epoch = world.nodes.epoch();
         }
     }
     reg.borrow_mut().paths.insert(
@@ -705,10 +754,9 @@ fn create_path_instance(
     Ok((id, inst))
 }
 
+const MAX_RECENT_QUERIES: usize = 8;
 struct RouteQuery {
-    owner: usize,
-    epoch: u64,
-    id: String,
+    key: (usize,String),
     start: [f64;3],
     finish: [f64;3],
     max_distance: f64,
@@ -728,16 +776,23 @@ fn compute_route(
     let wkey = world_key(ctx);
     let key = (wkey,id.to_owned());
     let (params,shared) = {
-        let state = reg.borrow();
+        let mut state = reg.borrow_mut();
+        if state.query_epoch != ctx.borrow().nodes.epoch() {
+            state.queries.clear();
+        }
         let params = state.paths.get(&key)
             .ok_or_else(|| err("Path state is unavailable"))?.params.clone();
-        let shared = state.last_query.as_ref().filter(|q|
-            q.owner == wkey && q.epoch == ctx.borrow().nodes.epoch()
-                && q.start == start && q.finish == finish
-                && q.max_distance == max_distance && q.smooth == smooth)
-            .and_then(|q| state.paths.get(&(wkey,q.id.clone())))
-            .filter(|r| r.params == params)
-            .map(|r| (r.status,r.waypoints.clone(),r.params.clone()));
+        let shared = state.queries.iter().enumerate().rev().find_map(|(index,q)| {
+            if q.key.0 != wkey || q.start != start || q.finish != finish
+                || q.max_distance != max_distance || q.smooth != smooth { return None; }
+            let r = state.paths.get(&q.key)?;
+            (r.params == params).then(|| (index,r.status,r.waypoints.clone(),r.params.clone()))
+        });
+        // Promote hits by replacing the source with the new path below.
+        // Recomputing a source must also retire its old query on a miss.
+        if let Some((index,..)) = &shared { state.queries.remove(*index); }
+        state.queries.retain(|q| q.key != key);
+        let shared = shared.map(|(_,status,points,params)| (status,points,params));
         (params,shared)
     };
     let (status,waypoints,params) = shared.unwrap_or_else(|| {
@@ -762,9 +817,14 @@ fn compute_route(
     if let Some(node) = ctx.borrow_mut().nodes.get_mut(id) {
         node.properties.insert("Status".into(), status.to_json());
     }
-    reg.borrow_mut().last_query = (status == PathStatusKind::Success).then(|| RouteQuery {
-        owner:wkey, epoch:ctx.borrow().nodes.epoch(), id:key.1, start,finish,max_distance,smooth,
-    });
+    {
+        let mut state = reg.borrow_mut();
+        state.query_epoch = ctx.borrow().nodes.epoch();
+        if status == PathStatusKind::Success {
+            if state.queries.len() == MAX_RECENT_QUERIES { state.queries.remove(0); }
+            state.queries.push(RouteQuery { key,start,finish,max_distance,smooth });
+        }
+    }
     if changed {
         world::emit_property_changed(lua, ctx, id, "Status")?;
     }
