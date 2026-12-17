@@ -5733,9 +5733,18 @@ struct GroupRow {
     name: String,
 }
 #[derive(Clone, PartialEq)]
-struct GroupTable {
+pub(super) struct GroupTable {
     rows: Vec<GroupRow>,
-    complete: bool,
+    pub(super) complete: bool,
+}
+
+impl GroupTable {
+    pub(super) fn collidable(&self, first: &str, second: &str) -> bool {
+        // The decoder requires Default and sorts by numeric ID.
+        let row = |name: &str| self.rows.iter().find(|r| r.name == name).unwrap_or(&self.rows[0]);
+        let (a, b) = (row(first), row(second));
+        a.mask & (1 << b.id) != 0 && b.mask & (1 << a.id) != 0
+    }
 }
 
 struct WorkspaceGroups {
@@ -5788,10 +5797,13 @@ fn group_table(ctx: &WorldRef, root: &str) -> mlua::Result<GroupTable> {
     group_table_in_world(&ctx.borrow(), root)
 }
 
-fn group_table_in_world(world: &world::World, root: &str) -> mlua::Result<GroupTable> {
+pub(super) fn group_table_in_world(world: &world::World, root: &str) -> mlua::Result<GroupTable> {
     let mut candidate = Some(root.to_owned());
     let mut resolved = None;
+    let mut remaining = world.nodes.len();
     while let Some(id) = candidate {
+        if remaining == 0 { break; }
+        remaining -= 1;
         if world.nodes.class_name(&id).is_some_and(|c| {
             c == "Workspace"
                 || c == "WorldModel"
@@ -5807,6 +5819,20 @@ fn group_table_in_world(world: &world::World, root: &str) -> mlua::Result<GroupT
     let workspace_id = world.services.get("Workspace").cloned();
     let root = resolved.unwrap_or_else(|| workspace_id.clone().unwrap_or_else(|| root.to_owned()));
     let read_group_prop = |target: &str| {
+        let data = world::local_data(world,target);
+        let binary = "CollisionGroupData";
+        let text = "CollisionGroups";
+        let local = |key| data.is_some_and(|d| d.local_overrides.contains_key(key));
+        let legacy = if local(binary) || local(text) {
+            !local(binary)
+        } else if let Some(p) = world.nodes.projected(target) {
+            crate::physics_properties::latest_key(p.raw(),binary,text) == text
+        } else {
+            data.is_some_and(|d| d.revisions.get(text) > d.revisions.get(binary))
+        };
+        if legacy {
+            return world::get_property_from_world(world,target,text).ok().map(|v| (v,true));
+        }
         if let Ok(v) = world::get_property_from_world(world, target, "CollisionGroupData") {
             Some((v, false))
         } else if let Ok(v) = world::get_property_from_world(world, target, "CollisionGroups") {
@@ -5863,6 +5889,9 @@ fn group_table_in_world(world: &world::World, root: &str) -> mlua::Result<GroupT
             })
         } else {
             for row in s.split('\\') {
+                if rows.len() == 32 {
+                    return Err(err("invalid collision group count"));
+                }
                 let mut x = row.split('^');
                 let name = x.next().unwrap_or("");
                 let id = x
@@ -5933,7 +5962,7 @@ fn group_table_in_world(world: &world::World, root: &str) -> mlua::Result<GroupT
     for r in &rows {
         if r.id >= 32
             || ids & (1 << r.id) != 0
-            || !names.insert(r.name.clone())
+            || !names.insert(r.name.as_str())
             || (r.id == 0) != (r.name == "Default")
         {
             return Err(err("duplicate or out-of-range collision group ID/name"));
@@ -5976,13 +6005,9 @@ impl PhysicsGroups {
 
     pub(super) fn excludes(&self, a: &str, b: &str) -> bool {
         let w = self.ctx.borrow();
-        let row = |id: &str| {
-            let class = w.nodes.class_name(id).unwrap_or("Part");
-            let name = read_collision_group_cow(&w, id, class);
-            self.table.rows.iter().find(|r| r.name == name).unwrap_or(&self.table.rows[0])
-        };
-        let (a, b) = (row(a), row(b));
-        a.mask & (1 << b.id) == 0 || b.mask & (1 << a.id) == 0
+        let first = read_collision_group_cow(&w, a, w.nodes.class_name(a).unwrap_or("Part"));
+        let second = read_collision_group_cow(&w, b, w.nodes.class_name(b).unwrap_or("Part"));
+        !self.table.collidable(&first, &second)
     }
 }
 
@@ -6022,12 +6047,7 @@ fn can_collide_with(
     let g2 = group(&other);
     let t = group_table(ctx, id)?;
     // An incomplete matrix treats unknown groups as Default (see above).
-    let d = t.rows.iter().find(|r| r.id == 0).unwrap();
-    let a = t.rows.iter().find(|r| r.name == g1).unwrap_or(d);
-    let b = t.rows.iter().find(|r| r.name == g2).unwrap_or(d);
-    Ok(MultiValue::from_vec(vec![Value::Boolean(
-        a.mask & (1u32 << b.id) != 0 && b.mask & (1u32 << a.id) != 0,
-    )]))
+    Ok(MultiValue::from_vec(vec![Value::Boolean(t.collidable(&g1,&g2))]))
 }
 pub(super) fn group_name_for_id(ctx: &WorldRef, id: &str, number: i64) -> mlua::Result<Option<String>> {
     if number == 0 { return Ok(Some("Default".into())); }
@@ -6236,10 +6256,7 @@ fn collision_api(
             if !t.complete && (a != "Default" || b != "Default") {
                 return Err(err("collision group matrix is unavailable"));
             }
-            let d = t.rows.iter().find(|r| r.id == 0).unwrap();
-            let a = t.rows.iter().find(|r| r.name == a).unwrap_or(d);
-            let b = t.rows.iter().find(|r| r.name == b).unwrap_or(d);
-            Value::Boolean(a.mask & (1u32 << b.id) != 0 && b.mask & (1u32 << a.id) != 0)
+            Value::Boolean(t.collidable(&a,&b))
         }
         "IsCollisionGroupRegistered" | "GetCollisionGroupId" => {
             let n = name(0)?;

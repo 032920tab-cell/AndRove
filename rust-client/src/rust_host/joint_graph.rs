@@ -1790,178 +1790,6 @@ pub(super) fn break_attached_joints(
     Ok(MultiValue::new())
 }
 
-struct CollisionGroupRow {
-    id: u8,
-    mask: u32,
-    name: String,
-}
-
-fn next_group_byte(bytes: &[u8], cursor: &mut usize) -> mlua::Result<u8> {
-    let b = *bytes
-        .get(*cursor)
-        .ok_or_else(|| err("truncated CollisionGroupData"))?;
-    *cursor += 1;
-    Ok(b)
-}
-
-fn parse_collision_groups(world: &world::World, part_id: &str) -> mlua::Result<(Vec<CollisionGroupRow>, bool)> {
-    let mut candidate = Some(part_id.to_owned());
-    let mut resolved = None;
-    let mut hops = 0usize;
-    while let Some(cur) = candidate {
-        if is_a_in(world, &cur, "WorldRoot") {
-            resolved = Some(cur);
-            break;
-        }
-        hops += 1;
-        if hops > 100_000 {
-            break;
-        }
-        candidate = world.nodes.parent(&cur).flatten();
-    }
-    let workspace_id = world.services.get("Workspace").cloned();
-    let root = resolved
-        .unwrap_or_else(|| workspace_id.clone().unwrap_or_else(|| part_id.to_owned()));
-    let read_prop = |target: &str| {
-        if let Ok(v) = world::get_property_from_world(world, target, "CollisionGroupData") {
-            Some((v, false))
-        } else if let Ok(v) = world::get_property_from_world(world, target, "CollisionGroups") {
-            Some((v, true))
-        } else {
-            None
-        }
-    };
-    let Some((raw, legacy)) =
-        read_prop(&root).or_else(|| workspace_id.as_deref().and_then(read_prop))
-    else {
-        return Ok((
-            vec![CollisionGroupRow {
-                id: 0,
-                mask: u32::MAX,
-                name: "Default".into(),
-            }],
-            false,
-        ));
-    };
-    let mut rows = Vec::new();
-    if legacy {
-        let s = raw
-            .as_str()
-            .ok_or_else(|| err("malformed legacy CollisionGroups"))?;
-        if s.is_empty() {
-            rows.push(CollisionGroupRow {
-                id: 0,
-                mask: u32::MAX,
-                name: "Default".into(),
-            });
-        } else {
-            for entry in s.split('\\') {
-                let mut parts = entry.split('^');
-                let name = parts.next().unwrap_or("");
-                let gid = parts
-                    .next()
-                    .ok_or_else(|| err("malformed legacy CollisionGroups"))?
-                    .parse::<u8>()
-                    .map_err(|_| err("invalid collision group id"))?;
-                let mask = parts
-                    .next()
-                    .ok_or_else(|| err("malformed legacy CollisionGroups"))?
-                    .parse::<i64>()
-                    .map_err(|_| err("invalid collision mask"))?;
-                if parts.next().is_some()
-                    || gid >= 32
-                    || mask < i32::MIN as i64
-                    || mask > u32::MAX as i64
-                {
-                    return Err(err("invalid legacy CollisionGroups"));
-                }
-                rows.push(CollisionGroupRow {
-                    id: gid,
-                    mask: mask as u32,
-                    name: name.into(),
-                });
-            }
-        }
-    } else {
-        let bytes = if let Some(data) = raw.as_str() {
-            if data.len() > 4096 {
-                return Err(err("collision group data exceeds limit"));
-            }
-            data.as_bytes().to_vec()
-        } else {
-            let hex = raw
-                .get("$bytes_hex")
-                .and_then(Json::as_str)
-                .ok_or_else(|| err("CollisionGroupData requires bytes"))?;
-            if hex.len() % 2 != 0 || hex.len() > 8192 {
-                return Err(err("invalid CollisionGroupData bytes"));
-            }
-            hex.as_bytes()
-                .chunks_exact(2)
-                .map(|c| {
-                    u8::from_str_radix(std::str::from_utf8(c).unwrap_or(""), 16)
-                        .map_err(|_| err("invalid CollisionGroupData hex"))
-                })
-                .collect::<mlua::Result<Vec<_>>>()?
-        };
-        if bytes.is_empty() {
-            rows.push(CollisionGroupRow {
-                id: 0,
-                mask: u32::MAX,
-                name: "Default".into(),
-            });
-        } else {
-            let mut p = 0usize;
-            if next_group_byte(&bytes, &mut p)? != 1 {
-                return Err(err("unsupported CollisionGroupData version"));
-            }
-            let count = next_group_byte(&bytes, &mut p)? as usize;
-            if count == 0 || count > 32 {
-                return Err(err("invalid collision group count"));
-            }
-            for _ in 0..count {
-                let gid = next_group_byte(&bytes, &mut p)?;
-                if next_group_byte(&bytes, &mut p)? != 4 {
-                    return Err(err("unsupported collision mask width"));
-                }
-                let mut mask = 0u32;
-                for shift in (0..32).step_by(8) {
-                    mask |= (next_group_byte(&bytes, &mut p)? as u32) << shift;
-                }
-                let len = next_group_byte(&bytes, &mut p)? as usize;
-                let end = p + len;
-                if end > bytes.len() {
-                    return Err(err("truncated collision group name"));
-                }
-                let name = std::str::from_utf8(&bytes[p..end])
-                    .map_err(|_| err("collision group name must be UTF-8"))?
-                    .to_owned();
-                p = end;
-                rows.push(CollisionGroupRow { id: gid, mask, name });
-            }
-            if p != bytes.len() {
-                return Err(err("trailing CollisionGroupData bytes"));
-            }
-        }
-    }
-    let mut ids = 0u32;
-    let mut names = HashSet::new();
-    for r in &rows {
-        if r.id >= 32
-            || ids & (1 << r.id) != 0
-            || !names.insert(r.name.clone())
-            || (r.id == 0) != (r.name == "Default")
-        {
-            return Err(err("duplicate or out-of-range collision group ID/name"));
-        }
-        ids |= 1 << r.id;
-    }
-    if ids & 1 == 0 {
-        return Err(err("collision group data lacks Default"));
-    }
-    Ok((rows, true))
-}
-
 /// The Workspace or WorldModel `id` is in, if any: joints only act there.
 pub(super) fn world_root(ctx: &WorldRef, id: &str) -> Option<String> {
     let w = ctx.borrow();
@@ -2069,11 +1897,8 @@ pub(crate) fn can_collide_with(
     };
     let g1 = group_of(id);
     let g2 = group_of(&other);
-    let (rows, complete) = {
-        let w = ctx.borrow();
-        parse_collision_groups(&w, id)?
-    };
-    if !complete {
+    let table = super::geometry::group_table_in_world(&ctx.borrow(), id)?;
+    if !table.complete {
         let ps_id = {
             let w = ctx.borrow();
             w.services
@@ -2101,10 +1926,7 @@ pub(crate) fn can_collide_with(
         // Unknown groups behave like Default without the server's matrix.
         return Ok(MultiValue::from_vec(vec![Value::Boolean(true)]));
     }
-    let default_row = rows.iter().find(|r| r.id == 0).unwrap();
-    let r1 = rows.iter().find(|r| r.name == g1).unwrap_or(default_row);
-    let r2 = rows.iter().find(|r| r.name == g2).unwrap_or(default_row);
-    let collidable = (r1.mask & (1u32 << r2.id) != 0) && (r2.mask & (1u32 << r1.id) != 0);
+    let collidable = table.collidable(&g1, &g2);
     Ok(MultiValue::from_vec(vec![Value::Boolean(collidable)]))
 }
 

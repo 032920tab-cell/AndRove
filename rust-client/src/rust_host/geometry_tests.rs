@@ -14,6 +14,30 @@ fn identity() -> CFrameValue {
 }
 
 #[test]
+fn collision_rules_follow_received_format_switches() {
+    let w=World::from_snapshot(&json!({"version":1,"sequence":0,"nodes":[
+        {"id":"ws","class_name":"Workspace","name":"Workspace","properties":{"CollisionGroupData":""}},
+        {"id":"p","class_name":"Part","name":"P","parent":"ws","properties":{"CollisionGroup":"Ghost"}},
+        {"id":"q","class_name":"Part","name":"Q","parent":"ws","properties":{"CollisionGroup":"Default"}}
+    ]}),None).unwrap();
+    assert_eq!(super::query_groups(&w,"ws").unwrap().rows.len(),1);
+    let ctx=Rc::new(RefCell::new(w));
+    for (seq,key,value,blocked) in [
+        (1,"CollisionGroups","Default^0^1\\Ghost^1^2",true),
+        (2,"CollisionGroupData","",false),
+        (3,"CollisionGroups","Default^0^1\\Ghost^1^2",true),
+    ] {
+        ctx.borrow_mut().apply_delta(&json!({"version":1,"delta":true,"sequence":seq,"actions":[
+            {"kind":"set","sequence":seq,"id":"ws","property":key,"value":value}
+        ]}),None).unwrap();
+        let w=ctx.borrow();
+        assert_eq!(super::query_groups(&w,"ws").unwrap().rows.len(),if blocked {2} else {1});
+        assert_eq!(super::group_table_in_world(&w,"p").unwrap().collidable("Ghost","Default"),!blocked);
+        assert_eq!(super::PhysicsGroups::read(&ctx,"ws").is_some_and(|g| g.excludes("p","q")),blocked);
+    }
+}
+
+#[test]
 fn collision_group_queries_follow_latest_received_spelling() {
     let mut w=World::from_snapshot(&json!({"version":1,"sequence":0,"nodes":[
         {"id":"ws","class_name":"Workspace","name":"Workspace","properties":{}},
@@ -742,6 +766,15 @@ fn query_groups_follow_edits_and_do_not_shadow_other_roots() -> mlua::Result<()>
     assert_eq!(get("other")?.rows[0].mask, 4);
     change(json!({"invalid":true}))?;
     assert!(get("ws").is_err());
+    let mut full = String::from("Default^0^-1");
+    for id in 1..32 {
+        full.push_str(&format!("\\Group{id}^{id}^-1"));
+    }
+    change(json!(full))?;
+    assert_eq!(get("ws")?.rows.len(), 32);
+    assert!(get("ws")?.collidable("Default", "Group31"));
+    change(json!(format!("{full}\\Extra^0^1")))?;
+    assert!(get("ws").err().unwrap().to_string().contains("invalid collision group count"));
     change(json!("Default^0^2"))?;
     assert_eq!(get("ws")?.rows[0].mask, 2);
     change(json!(format!("Default^0^1\\{}^1^2", "x".repeat(4097))))?;
