@@ -208,7 +208,7 @@ impl Instance {
     }
 
     fn alive(&self) -> bool {
-        self.child.is_some()
+        self.child.is_some() && self.ended_at.is_none()
     }
 }
 
@@ -751,6 +751,13 @@ impl Manager {
             return;
         };
         let kind = frame["kind"].as_str().unwrap_or("").to_owned();
+        // A final report ends this generation even if worker teardown
+        // is still in progress. Never revive it with buffered telemetry.
+        if inner.instances[index].report_seen
+            || (kind == "telemetry" && inner.instances[index].ended_at.is_some())
+        {
+            return;
+        }
         match kind.as_str() {
             // A script's setclipboard, for the app to copy (rove-web clients).
             "clipboard" => {
@@ -930,8 +937,12 @@ impl Manager {
                 };
                 let reason = if stopped || report["kick_message"].is_string() || reason.contains(" · ") { reason } else { format!("{reason}{closed_by}") };
                 let kicked = game_kick(report);
+                inner.ui_waiters.retain(|_, w| w.instance != id);
                 let inst = &mut inner.instances[index];
                 inst.report_seen = true;
+                inst.ended_at.get_or_insert_with(util::now_ms);
+                inst.luau_ready = false;
+                inst.stdin = None;
                 inst.kicked = kicked;
                 inst.failed = !ok || kicked;
                 inst.end_reason = Some(reason.clone());
@@ -1108,7 +1119,7 @@ impl Manager {
         let mut inner = self.inner.lock().unwrap();
         inner
             .instances
-            .retain(|i| !(ids.contains(&i.id) && !i.alive() && i.rejoin_at.is_none()));
+            .retain(|i| !(ids.contains(&i.id) && i.child.is_none() && i.rejoin_at.is_none()));
     }
 
     pub fn kill_all(&self) {
@@ -1348,7 +1359,10 @@ impl Manager {
                         match child.try_wait() {
                             Ok(Some(status)) => exited.push((index, Some(status))),
                             Ok(None) => {
-                                if inst.stopping.is_some_and(|at| now.saturating_sub(at) > 6000) {
+                                // A finished worker can hang joining its threads.
+                                // Keep its process handle until reaped; don't mark
+                                // this as a user stop (that would change rejoin).
+                                if inst.stopping.or(inst.ended_at).is_some_and(|at| now.saturating_sub(at) > 6000) {
                                     let _ = child.kill();
                                 }
                             }
@@ -1401,7 +1415,7 @@ impl Manager {
                         }
                     }
                 }
-                let any_alive = inner.instances.iter().any(|i| i.alive() || i.rejoin_at.is_some());
+                let any_alive = inner.instances.iter().any(|i| i.child.is_some() || i.rejoin_at.is_some());
                 let logs = inner.flush_logs(now);
                 // Client cards refresh twice a second, not on every batch of log lines.
                 let views = if now.saturating_sub(last_emit) >= 500 {
@@ -1445,7 +1459,7 @@ impl Manager {
             inst.pid = None;
             inst.luau_ready = false;
             inst.cpu = 0.0;
-            inst.ended_at = Some(now);
+            inst.ended_at.get_or_insert(now);
             if let Some(path) = inst.handoff.take() {
                 let _ = std::fs::remove_file(path);
             }
@@ -1562,6 +1576,68 @@ mod tests {
         ] {
             assert!(!game_kick(&report), "{report}");
         }
+    }
+
+    #[cfg(unix)]
+    fn finished_worker(teardown: &str) -> (Arc<Manager>, PathBuf, u32) {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("rove-stuck-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("worker");
+        let frames = r#"#!/bin/sh
+echo '{"kind":"telemetry","data":{"phase":"connected","luau_ready":false}}'
+echo '{"kind":"finished","report":{"ok":false,"error":"world load failed"}}'
+"#;
+        std::fs::write(&script, format!("{frames}{teardown}\n")).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let manager = Manager::new(Arc::new(|_, _| {}), script, dir.join("handoff"));
+        let options = LaunchOptions { lightweight: false, physics: true, lua_memory_mib: 32, minutes: 1, auto_rejoin: false, endless: false };
+        let spec = LaunchSpec { account_id: None, label: "fake".into(), sandbox: true, place_id: None, job_id: None,
+            private_link: None, game_name: None, options };
+        let id = manager.spawn(spec, None).unwrap();
+        (manager, dir, id)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn finished_worker_is_terminal_even_when_teardown_hangs() {
+        let (manager, dir, id) = finished_worker("exec sleep 30");
+        wait("failure report", || manager.views()[0].failed);
+        let view = manager.views().remove(0);
+        assert_eq!(view.status, "error");
+        assert!(view.ended_at.is_some());
+        manager.clear(&[id]);
+        {
+            let mut inner = manager.inner.lock().unwrap();
+            let inst = &mut inner.instances[0];
+            assert!(!inst.alive() && inst.child.is_some());
+            inst.ended_at = Some(util::now_ms() - 7000);
+        }
+        wait("worker reap", || manager.inner.lock().unwrap().instances[0].child.is_none());
+        assert_eq!(manager.views()[0].end_reason.as_deref(), Some("world load failed"));
+        manager.kill_all();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn finished_worker_releases_input_and_cannot_restore_loading() {
+        let (manager, dir, _) = finished_worker(r#"echo '{"kind":"telemetry","data":{"phase":"connected","luau_ready":true}}'
+while IFS= read -r line; do :; done"#);
+        wait("failure report", || manager.views()[0].failed);
+        let start = std::time::Instant::now();
+        while manager.inner.lock().unwrap().instances[0].child.is_some() && start.elapsed() < Duration::from_secs(2) {
+            thread::sleep(Duration::from_millis(20));
+        }
+        let exited = manager.inner.lock().unwrap().instances[0].child.is_none();
+        let view = manager.views().remove(0);
+        manager.kill_all();
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(view.status, "error");
+        assert!(exited, "worker still waiting for EOF");
+        assert!(!view.luau_ready);
+        assert!(view.ended_at.is_some());
+        assert_eq!(view.end_reason.as_deref(), Some("world load failed"));
     }
 
     fn worker() -> Option<PathBuf> {
