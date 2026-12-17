@@ -149,6 +149,9 @@ struct PathRecord {
 
 #[derive(Default)]
 struct PathRegistryState {
+    last_query: Option<RouteQuery>,
+    #[cfg(test)]
+    searches: usize,
     prune_marker: Option<(usize, u64, Table)>,
     #[cfg(test)]
     handle_probes: usize,
@@ -190,6 +193,7 @@ pub(super) fn forget(lua: &Lua, ctx: &WorldRef, id: &str) {
     let mut state = reg.borrow_mut();
     state.paths.remove(&(world_key(ctx), id.to_owned()));
     if state.paths.is_empty() {
+        state.last_query = None;
         state.prune_marker = None;
         state.monitor = monitor::Monitor::default();
     }
@@ -354,6 +358,47 @@ fn object_value_keeps_computed_path_alive_until_last_reference_is_removed() -> m
     collect()?;
     assert!(!ctx.borrow().nodes.is_live(&format!("__path_{replacement}")));
     Ok(())
+}
+
+#[test]
+fn independently_computed_routes_share_only_unchanged_queries() -> mlua::Result<()> {
+    let (lua,ctx,_sched) = super::pathfinding_tests::setup();
+    lua.load(r#"
+        floor=Instance.new("Part",workspace)
+        floor.Anchored=true
+        floor.Size=Vector3.new(256,1,20)
+        floor.Position=Vector3.new(0,-.5,0)
+        service=game:GetService("PathfindingService")
+        function route(cost)
+            local p=service:CreatePath({Costs={Ice=cost,Mud=3},WaypointSpacing=2})
+            p:ComputeAsync(Vector3.new(-100,1,0),Vector3.new(100,1,0))
+            return p
+        end
+        paths={route(math.huge)}
+        assert(#paths[1]:GetWaypoints()>=90)
+    "#).exec()?;
+    let one = storage_bytes(&lua,&ctx);
+    lua.load("for i=2,33 do paths[i]=route(math.huge) end").exec()?;
+    assert_eq!(storage_bytes(&lua,&ctx),one);
+    assert_eq!(registry(&lua)?.borrow().searches,1);
+    lua.load(r#"
+        floor.Material=Enum.Material.Ice
+        assert(route(math.huge).Status==Enum.PathStatus.NoPath)
+        assert(route(1).Status==Enum.PathStatus.Success)
+        assert(route(math.huge).Status==Enum.PathStatus.NoPath)
+        assert(paths[1].Status==Enum.PathStatus.Success)
+        paths[1]:ComputeAsync(Vector3.new(-100,1,0),Vector3.new(100,1,0))
+        assert(paths[1].Status==Enum.PathStatus.NoPath)
+        assert(paths[2].Status==Enum.PathStatus.Success)
+        local a,b=Vector3.new(-20,1,0),Vector3.new(20,1,0)
+        local smooth=service:FindPathAsync(a,b)
+        assert(smooth.Status==Enum.PathStatus.Success)
+        local short=service:ComputeSmoothPathAsync(a,b,10)
+        assert(short.Status==Enum.PathStatus.ClosestOutOfRange)
+        local reverse=service:FindPathAsync(b,a)
+        assert(reverse:GetWaypoints()[1].Position.X==20)
+        assert(service:FindPathAsync(a,b):GetWaypoints()[1].Position.X==-20)
+    "#).exec()
 }
 
 #[test]
@@ -634,8 +679,16 @@ fn create_path_instance(
     };
     {
         let mut world = ctx.borrow_mut();
+        let before = world.nodes.epoch();
         world.nodes.insert(id.clone(), node);
         world.record_order(&id);
+        // A fresh, unparented Path has no navigation geometry. Do not
+        // advance across any other edit, including callbacks or pruning.
+        if let Some(query) = reg.borrow_mut().last_query.as_mut() {
+            if query.owner == wkey && query.epoch == before {
+                query.epoch = world.nodes.epoch();
+            }
+        }
     }
     reg.borrow_mut().paths.insert(
         (wkey, id.clone()),
@@ -652,23 +705,56 @@ fn create_path_instance(
     Ok((id, inst))
 }
 
-fn update_path_status(
+struct RouteQuery {
+    owner: usize,
+    epoch: u64,
+    id: String,
+    start: [f64;3],
+    finish: [f64;3],
+    max_distance: f64,
+    smooth: bool,
+}
+
+fn compute_route(
     lua: &Lua,
     ctx: &WorldRef,
     id: &str,
-    status: PathStatusKind,
-    waypoints: Vec<ComputedWaypoint>,
+    start: [f64;3],
+    finish: [f64;3],
+    max_distance: f64,
+    smooth: bool,
 ) -> mlua::Result<()> {
     let reg = registry(lua)?;
     let wkey = world_key(ctx);
+    let key = (wkey,id.to_owned());
+    let (params,shared) = {
+        let state = reg.borrow();
+        let params = state.paths.get(&key)
+            .ok_or_else(|| err("Path state is unavailable"))?.params.clone();
+        let shared = state.last_query.as_ref().filter(|q|
+            q.owner == wkey && q.epoch == ctx.borrow().nodes.epoch()
+                && q.start == start && q.finish == finish
+                && q.max_distance == max_distance && q.smooth == smooth)
+            .and_then(|q| state.paths.get(&(wkey,q.id.clone())))
+            .filter(|r| r.params == params)
+            .map(|r| (r.status,r.waypoints.clone(),r.params.clone()));
+        (params,shared)
+    };
+    let (status,waypoints,params) = shared.unwrap_or_else(|| {
+        #[cfg(test)]
+        { reg.borrow_mut().searches += 1; }
+        let (status,points) = run_compute(ctx,&params,start,finish,max_distance,smooth);
+        (status,points.into(),params)
+    });
     let changed = {
         let mut state = reg.borrow_mut();
-        let Some(record) = state.paths.get_mut(&(wkey, id.to_owned())) else {
+        let Some(record) = state.paths.get_mut(&key) else {
             return Err(err("Path state is unavailable"));
         };
         let prev = record.status;
         record.status = status;
-        record.waypoints = waypoints.into();
+        record.params = params;
+        record.waypoints = waypoints;
         record.occluded.clear();
         record.checked = 0;
         prev != status
@@ -676,6 +762,9 @@ fn update_path_status(
     if let Some(node) = ctx.borrow_mut().nodes.get_mut(id) {
         node.properties.insert("Status".into(), status.to_json());
     }
+    reg.borrow_mut().last_query = (status == PathStatusKind::Success).then(|| RouteQuery {
+        owner:wkey, epoch:ctx.borrow().nodes.epoch(), id:key.1, start,finish,max_distance,smooth,
+    });
     if changed {
         world::emit_property_changed(lua, ctx, id, "Status")?;
     }
@@ -3752,9 +3841,8 @@ fn service_find_path_common(
     if !smooth {
         params.waypoint_spacing = f64::INFINITY;
     }
-    let (path_id, inst) = create_path_instance(lua, ctx, params.clone())?;
-    let (status, waypoints) = run_compute(ctx, &params, start, finish, max_distance, smooth);
-    update_path_status(lua, ctx, &path_id, status, waypoints)?;
+    let (path_id, inst) = create_path_instance(lua, ctx, params)?;
+    compute_route(lua, ctx, &path_id, start, finish, max_distance, smooth)?;
     Ok(MultiValue::from_vec(vec![inst]))
 }
 
@@ -3793,17 +3881,7 @@ fn path_compute_async(
 ) -> mlua::Result<MultiValue> {
     let start = read_vec3(&args.pop_front().unwrap_or(Value::Nil), "start")?;
     let finish = read_vec3(&args.pop_front().unwrap_or(Value::Nil), "finish")?;
-    let reg = registry(lua)?;
-    let wkey = world_key(ctx);
-    let params = reg
-        .borrow()
-        .paths
-        .get(&(wkey, id.to_owned()))
-        .map(|r| r.params.clone())
-        .ok_or_else(|| err("Path state is unavailable"))?;
-    let (status, waypoints) =
-        run_compute(ctx, &params, start, finish, MAX_SEARCH_DISTANCE, true);
-    update_path_status(lua, ctx, id, status, waypoints)?;
+    compute_route(lua,ctx,id,start,finish,MAX_SEARCH_DISTANCE,true)?;
     Ok(MultiValue::new())
 }
 
