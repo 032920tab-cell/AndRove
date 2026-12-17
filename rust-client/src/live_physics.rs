@@ -1852,7 +1852,7 @@ pub(crate) struct ColliderMemo {
     previous_world: std::sync::Weak<CollisionWorld>,
     #[cfg(test)]
     mesh_reuses: usize,
-    // Attachment and bone ancestors that contribute to rigid socket offsets.
+    // Attachment paths and missing part IDs that can complete a joint.
     socket_links: HashMap<Arc<str>, Vec<Arc<str>>, foldhash::fast::RandomState>,
     changed_floors: std::collections::HashSet<Arc<str>>,
     class_is_part: HashMap<Box<str>, bool, foldhash::fast::RandomState>,
@@ -2154,6 +2154,25 @@ impl ColliderMemo {
         }
     }
 
+    // Keep incomplete welds out of the active graph. Both ends may be
+    // missing, and either one can arrive in the next committed packet.
+    fn missing_endpoints(
+        links: &mut HashMap<Arc<str>, Vec<Arc<str>>, foldhash::fast::RandomState>,
+        view:&WorldView, node:&ReadOnlyNode, link:&WeldOffset,
+    ) -> bool {
+        let mut missing = false;
+        for id in [&link.part0,&link.part1] {
+            if view.class_name(id).is_none() {
+                missing = true;
+                let waiting = links.entry(Arc::from(id.as_str())).or_default();
+                if !waiting.last().is_some_and(|last| last.as_ref()==node.id()) {
+                    waiting.push(node.shared_id());
+                }
+            }
+        }
+        missing
+    }
+
     fn queue_socket_links(&mut self, id: &str) -> bool {
         let Some(links) = self.socket_links.get(id) else { return true };
         if self.pending_links.len() + links.len() > 4096 { return false; }
@@ -2171,14 +2190,15 @@ impl ColliderMemo {
         })
     }
 
-    fn receive_links(&mut self, view: &WorldView, parents: &HashMap<String,String>) -> bool {
+    fn receive_links(&mut self, view: &WorldView, parents: &HashMap<String,String>, character:Option<&str>) -> bool {
         if self.pending_links.is_empty() { return false; }
         let mut pending = std::mem::take(&mut self.pending_links);
         let mut changed = false;
         for id in pending.drain() {
             let Some(node) = view.read_only_node(&id) else { continue };
             if !mount_link(node.class_name()) { continue; }
-            let offset = weld_offset(view, parents, &node);
+            let offset = weld_offset(view, parents, &node).filter(|link|
+                !Self::missing_endpoints(&mut self.socket_links,view,&node,link));
             let previous = self.welds.get(id.as_ref());
             let old = previous.and_then(|w| w.offset.as_ref());
             // Swapping equal-pose sockets changes the ancestor index even
@@ -2186,6 +2206,17 @@ impl ColliderMemo {
             let reindex = socket_link(node.class_name()) && previous.is_none_or(|w| !w.record.is(&node));
             if !changed && (old != offset.as_ref() || reindex) {
                 changed = old.into_iter().chain(offset.as_ref()).any(|link| self.link_moves_floor(link));
+                // A newly streamed deck is absent from the last part memo.
+                // Its reported pose may be far away from its welded pose.
+                if !changed {
+                    changed = offset.as_ref().is_some_and(|link| [&link.part0,&link.part1].into_iter().any(|id| {
+                        !self.parts.contains_key(id.as_str()) && view.read_only_node(id).is_some_and(|part|
+                            is_base_part_class(parents,part.class_name())
+                                && !character.is_some_and(|ch| is_descendant_of(view,id,ch))
+                                && received_workspace_id(view,id) == character.and_then(|ch| received_workspace_id(view,ch))
+                                && part_collider(view,&part).is_some_and(|(_,anchored)| !anchored))
+                    }));
+                }
             }
             if !changed && reindex {
                 Self::index_socket_links(&mut self.socket_links,view,parents,&node);
@@ -2855,6 +2886,7 @@ fn received_surfaces_near(
                 if !is_descendant_memo(view, &link.part0, ws, &mut in_workspace_known)
                     || !is_descendant_memo(view, &link.part1, ws, &mut in_workspace_known)
                 {
+                    ColliderMemo::missing_endpoints(&mut memo.socket_links,view,&node,link);
                     memo_welds.remove(node.id());
                     return;
                 }
@@ -4268,7 +4300,7 @@ impl LocalPrediction {
             focus.is_some_and(outside) || pending_pivots.iter().any(|p| outside(p.position))
         });
         let links_changed = self.cached_colliders.is_some()
-            && self.collider_memo.receive_links(view,class_parents);
+            && self.collider_memo.receive_links(view,class_parents,character.as_deref());
         let streamed = self.cached_colliders.is_some() && self.simulator.as_ref().is_some_and(|sim|
             self.collider_memo.streamed_into_path(sim,view,class_parents,character.as_deref()));
         if recenter || links_changed || streamed { self.cached_colliders = None; }
@@ -8447,6 +8479,54 @@ mod tests {
             assert_eq!(p.collider_builds,seq-9-u64::from(seq>=18),"seq={seq}");
         }
         assert!(p.advance(&world.view(),&parents,"1:2",42,7,true,&[],1.14).unwrap().unwrap().grounded);
+    }
+
+    #[test]
+    fn streamed_welded_platform_resolves_late_parts_before_contact() {
+        use serde_json::json;
+        for late in ["deck","hub","both","reverse","together","link_last"] {
+            let mut source = received_world(7.).to_snapshot();
+            let nodes = source["nodes"].as_array_mut().unwrap();
+            nodes.iter_mut().find(|n| n["id"]=="1:6").unwrap()["properties"]["CFrame"]["$cframe"]["position"] = json!([0,2.1,0]);
+            nodes.retain(|n| n["id"]!="1:7");
+            let hub = json!({"id":"hub","class_name":"Part","parent":"1:4","properties":{
+                "CanCollide":false,"Anchored":true,"CFrame":{"position":[-40,-0.5,0],"rotation_id":2}}});
+            let deck = json!({"id":"deck","class_name":"Part","parent":"1:4","properties":{
+                "CanCollide":true,"Anchored":false,"Size":[12,1,8],"CFrame":{"position":[150,-0.5,0],"rotation_id":2}}});
+            let link = json!({"id":"joint","class_name":"WeldConstraint","parent":"1:4","properties":{
+                "Part0Internal":{"$ref":"hub"},"Part1Internal":{"$ref":"deck"},
+                "CFrame0":{"position":[40,0,0],"rotation_id":2}}});
+            if late=="deck" { nodes.push(hub.clone()); }
+            if late=="hub" { nodes.push(deck.clone()); }
+            if !matches!(late,"together"|"link_last") { nodes.push(link.clone()); }
+            let mut world = rove_client_core::world::WorldStore::from_snapshot(&source).unwrap();
+            let mut p = LocalPrediction::default();
+            let parents = test_parents();
+            p.advance(&world.view(),&parents,"1:2",42,7,true,&[],1.).unwrap();
+            let batches = match late {
+                "deck"=>vec![vec![deck]],
+                "hub"=>vec![vec![hub]],
+                "both"=>vec![vec![hub],vec![deck]],
+                "reverse"=>vec![vec![deck],vec![hub]],
+                "link_last"=>vec![vec![deck,hub],vec![link]],
+                _=>vec![vec![hub,deck,link]],
+            };
+            let mut seq = 10;
+            let final_seq = seq + batches.iter().map(|batch| batch.len() as u64).sum::<u64>();
+            for batch in batches {
+                let actions:Vec<_> = batch.into_iter().map(|node| {
+                    seq+=1;
+                    json!({"kind":"create","sequence":seq,"node":node})
+                }).collect();
+                world.apply_delta(&json!({"version":1,"delta":true,"sequence":seq,"actions":actions})).unwrap();
+                p.observe_replication(&make_session_record(131,seq,json!(actions)));
+                p.advance(&world.view(),&parents,"1:2",42,7,true,&[],1.+(seq-10) as f64*0.005).unwrap();
+                let hit = p.geometry.raycast([0.,4.,0.],[0.,-1.,0.],10.,&mut Vec::new());
+                assert_eq!(hit.is_some(),seq==final_seq,"{late} seq={seq}");
+            }
+            assert_eq!(p.collider_builds,2,"{late}");
+            assert!(p.advance(&world.view(),&parents,"1:2",42,7,true,&[],1.048).unwrap().unwrap().grounded);
+        }
     }
 
     #[test]
