@@ -5,6 +5,29 @@
 use super::*;
 
 #[test]
+fn moving_mesh_pair_uses_shorter_rotated_face_in_either_order() {
+    let cube = || geometry::FixedGeometry::from_hulls(vec![(0..8).map(|i| [
+        if i & 1 == 0 { -1. } else { 1. },
+        if i & 2 == 0 { -1. } else { 1. },
+        if i & 4 == 0 { -1. } else { 1. },
+    ]).collect()]);
+    let (left,right) = (cube(),cube());
+    let fixed = geometry::PosedPrimitive {
+        position:[10.,12.,5.], rotation:IDENTITY_ROT, size:[2.;3], shape:1,
+    };
+    let tilted = geometry::PosedPrimitive {
+        position:[11.6,13.2,5.], rotation:[0.8,-0.6,0.,0.6,0.8,0.,0.,0.,1.], ..fixed
+    };
+    // Along (0.8,0.6,0), the projected radii are 1 and 1.4, centers 2 apart.
+    for (a,b,sign) in [(&tilted,&fixed,1.),(&fixed,&tilted,-1.)] {
+        let (face,depth) = mesh_pair_contact(a,b,&left,&right).unwrap();
+        assert!((depth-0.4).abs()<1e-6, "wrong separation {depth}");
+        assert!(len3(sub3(face.normal,scale3([0.8,0.6,0.],sign)))<1e-6);
+        assert!((face.point[0]-10.84).abs()<2e-6 && (face.point[1]-12.88).abs()<2e-6);
+    }
+}
+
+#[test]
 fn moving_mesh_pair_uses_actual_overlap_and_world_patch_midpoint() {
     let cube = |x: f64, r: f64| (0..8).map(|i| [
         x + if i & 1 == 0 { -r } else { r },
