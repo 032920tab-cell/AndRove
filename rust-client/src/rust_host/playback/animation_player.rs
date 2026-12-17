@@ -304,8 +304,8 @@ pub(super) fn install(ctx: &WorldRef) {
             }
             let p = store.players.get_mut(id).unwrap();
             if method == "Stop" || (method == "Play" && p.ended) {
-                if let Some(offset) = p.graph.as_ref().map(|g| &g.offset) {
-                    offset.set(0.);
+                if let Some(g) = &p.graph {
+                    g.reset_clock();
                 }
             }
             if method != "Pause" {
@@ -376,7 +376,10 @@ pub(super) fn step(lua: &Lua, ctx: &WorldRef, elapsed: f64) -> mlua::Result<()> 
         let mut position = number(ctx, &id, "TimePosition", 0.);
         let offset = p.graph.as_ref().map(|g| &g.offset);
         if position != p.published_position {
-            if let Some(offset) = offset { offset.set(0.); }
+            if let Some(g) = &p.graph {
+                g.reset_clock();
+                g.prepare_clock(0., store.player_parameters.get(&id));
+            }
         }
         let mut ended = false;
         let frames = p.image_frames(store.player_parameters.get(&id))?;
@@ -395,7 +398,10 @@ pub(super) fn step(lua: &Lua, ctx: &WorldRef, elapsed: f64) -> mlua::Result<()> 
                 let rate = p
                     .graph
                     .as_ref()
-                    .map_or(1., |g| g.rate(store.player_parameters.get(&id), &store.animation_clips));
+                    .map_or(1., |g| {
+                        g.prepare_clock(position, store.player_parameters.get(&id));
+                        g.rate(store.player_parameters.get(&id), &store.animation_clips)
+                    });
                 let delta = elapsed * number(ctx, &id, "Speed", 1.) * rate;
                 let next = position + delta;
                 if next.is_finite() && delta != 0. {

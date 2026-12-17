@@ -252,6 +252,7 @@ fn start_blend_expression(lua: &Lua, player: bool, expression: &str) {
     lua.load(r#"
         local g=Instance.new("AnimationGraphDefinition")
         g:SetAttribute("Travel",.25)
+        g:SetAttribute("Stride",1)
         g:SetAttribute("Grounded",true)
         g:SetAttribute("Move",Vector3.zero)
         g:SetAttribute("Facing",CFrame.new(.25,0,0))
@@ -284,6 +285,17 @@ fn start_blend_expression(lua: &Lua, player: bool, expression: &str) {
         for _,pair in {{"Run",1},{"Idle",0},{"Walk",.5}} do
             local n=node(types.ClipNode)
             n:SetAttribute("AnimationId",pair[1])
+            if liveStride and pair[1]=="Run" then
+                local drive=Instance.new("AnimationValueNodeDefinition",g)
+                drive.NodeType=Enum.AnimationValueNodeType.Expression
+                drive:SetAttribute("Expression","Stride")
+                if usePlayer then
+                    local wrapper=node(types.SpeedNode)
+                    wire(wrapper,"Pose",n)
+                    n=wrapper
+                end
+                wire(n,"Speed",Instance.new("AnimationValueOutputDefinition",drive))
+            end
             if childSpeed and pair[1]=="Run" then
                 n:SetAttribute("Speed",childSpeed)
                 if wrapperSpeed then
@@ -377,6 +389,55 @@ fn conditional_blend_tracks_live_parameters_and_resets() {
         lua.load("assert(joint.Transform.X==0); movement:SetParameter('Grounded',nil); movement:SetParameter('Mode',nil)").exec().unwrap();
         step(&lua,&ctx,0.);
         lua.load("assert(joint.Transform.X==1)").exec().unwrap();
+    }
+}
+
+#[test]
+fn live_child_speed_preserves_phase_across_pause_and_resume() {
+    for independent in [false,true] {
+        for player in [false,true] {
+            let (lua,ctx)=setup();
+            lua.globals().set("liveStride",true).unwrap();
+            lua.globals().set("unsynced",independent).unwrap();
+            start_blend_for(&lua,player);
+            step(&lua,&ctx,0.);
+            for name in ["Idle","Walk","Run"] {
+                let mut data=clip(8.);
+                data["keyframes"][1]["markers"]=json!([{"name":"Step","value":name}]);
+                complete(&lua,name,data);
+            }
+            lua.load(r#"
+                movement:SetParameter("Travel",1)
+                if usePlayer then movement.Loop=true else
+                    movement.Looped=true
+                    marks={}
+                    movement:GetMarkerReachedSignal("Step"):Connect(function(v) table.insert(marks,v) end)
+                end
+            "#).exec().unwrap();
+            step(&lua,&ctx,0.5);
+            for (speed,dt,expected) in [(0.,2.5,2.),(2.,0.,2.),(2.,0.5,6.),(1.,0.75,1.)] {
+                lua.globals().set("pace",speed).unwrap();
+                lua.globals().set("expected",expected).unwrap();
+                lua.load("movement:SetParameter('Stride',pace)").exec().unwrap();
+                step(&lua,&ctx,dt);
+                lua.load("assert(math.abs(joint.Transform.X-expected)<.001,tostring(joint.Transform.X))").exec().unwrap();
+            }
+            if !player {
+                let sched=lua.app_data_ref::<scheduler::SchedulerRef>().unwrap().clone();
+                scheduler::step(&lua,&sched,std::time::Instant::now(),std::time::Duration::from_secs(1));
+                lua.load("assert(table.concat(marks,',')=='Run',table.concat(marks,','))").exec().unwrap();
+            }
+            lua.load("movement:SetParameter('Stride',-1)").exec().unwrap();
+            step(&lua,&ctx,0.125);
+            lua.load(r#"
+                assert(math.abs(joint.Transform.X-.5)<.001,tostring(joint.Transform.X))
+                if not usePlayer then
+                    joint.Enabled=false
+                    animator:ApplyJointVelocities({joint})
+                    assert(math.abs(arm.AssemblyLinearVelocity.X+4)<.01)
+                end
+            "#).exec().unwrap();
+        }
     }
 }
 

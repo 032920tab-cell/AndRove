@@ -202,18 +202,19 @@ fn sample(
             let times = if let Some(g) = t.graph_source.as_ref().filter(|_| end > 0.) {
                 let duration = window.duration(full);
                 if window.once() {
-                    let current = g.elapsed(t.position, end, duration);
+                    let current = g.elapsed(window, t.position, end, duration);
                     if current >= duration || current < 0. {
                         [g.sample_time(window, t.position, end, duration); 2]
                     } else {
                         // Differentiate the actual motion, not the jump back to rest.
-                        let next = g.elapsed(t.position + span, end, duration);
+                        let next = g.elapsed(window, t.position + span, end, duration);
                         [current, next.clamp(0., duration)]
                     }
                 } else if g.independent() && duration > 0. {
                     // Different inputs can reach a seam at different moments.
                     // Estimate velocity on one side, never across the pose reset.
                     let position = g.sample_time(window, t.position, end, duration);
+                    let span = span * g.child_rate(window);
                     let a = (position + span.min(0.)).clamp(0., (duration - span.abs()).max(0.));
                     let z = (a + span.abs()).min(duration);
                     if span < 0. { [z, a] } else { [a, z] }

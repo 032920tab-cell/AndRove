@@ -54,6 +54,7 @@ pub(super) struct ClipWindow {
     mode: PlayMode,
     // Only child paths use this multiplier. Root speed is applied by rate().
     pub speed: f64,
+    driver: Option<u16>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -61,7 +62,7 @@ enum PlayMode { Loop, PingPong, Hold, Reset }
 
 impl Default for ClipWindow {
     fn default() -> Self {
-        Self { start: 0., end: f64::INFINITY, reverse: false, mode: PlayMode::Loop, speed: 1. }
+        Self { start: 0., end: f64::INFINITY, reverse: false, mode: PlayMode::Loop, speed: 1., driver: None }
     }
 }
 
@@ -124,7 +125,21 @@ impl ClipWindow {
     }
 }
 
+struct ChildSpeed {
+    factors: Vec<expression::Formula>,
+    // Anchor each rate change to the current unwrapped parent time.
+    clock: std::cell::Cell<(f64, f64)>,
+}
+
+impl ChildSpeed {
+    fn evaluate(&self, params: Option<&mlua::Table>) -> f64 {
+        let rate = self.factors.iter().fold(1., |v, f| v * f.evaluate(params).unwrap_or(0.));
+        if rate.is_finite() { rate } else { 0. }
+    }
+}
+
 pub(super) struct Blend {
+    speeds: Vec<ChildSpeed>,
     pub independent: bool,
     pub stops: Vec<(f64, String, ClipWindow)>,
     position: f64,
@@ -143,6 +158,35 @@ impl Blend {
 }
 
 impl GraphSource {
+    pub fn reset_clock(&self) {
+        self.offset.set(0.);
+        if let Some(b) = &self.blend {
+            for speed in &b.speeds { speed.clock.set((1., 0.)); }
+        }
+    }
+
+    pub fn prepare_clock(&self, position: f64, params: Option<&mlua::Table>) {
+        let Some(b) = self.blend.as_ref().filter(|b| b.independent) else { return };
+        let t = self.offset.get() + position;
+        for speed in &b.speeds {
+            let rate = speed.evaluate(params);
+            let (old, bias) = speed.clock.get();
+            if rate != old {
+                let shift = bias + t * (old - rate);
+                if shift.is_finite() { speed.clock.set((rate, shift)); }
+            }
+        }
+    }
+
+    fn clock(&self, w: ClipWindow) -> (f64, f64) {
+        match (w.driver, &self.blend) {
+            (Some(i), Some(b)) if b.independent => b.speeds[i as usize].clock.get(),
+            _ => (1., 0.),
+        }
+    }
+
+    pub fn child_rate(&self, w: ClipWindow) -> f64 { self.clock(w).0 }
+
     pub fn single_once(&self) -> bool {
         self.blend.is_none() && self.window.once()
     }
@@ -151,18 +195,21 @@ impl GraphSource {
         self.blend.as_ref().is_some_and(|b| b.independent)
     }
 
-    pub fn elapsed(&self, position: f64, length: f64, duration: f64) -> f64 {
+    pub fn elapsed(&self, w: ClipWindow, position: f64, length: f64, duration: f64) -> f64 {
         let t = self.offset.get() + position;
-        if self.independent() || length == duration || length <= 0. { t }
+        if self.independent() {
+            let (rate, bias) = self.clock(w);
+            t * rate + bias
+        } else if length == duration || length <= 0. { t }
         else { t / length * duration }
     }
 
     pub fn sample_time(&self, w: ClipWindow, position: f64, length: f64, duration: f64) -> f64 {
         if w.once() {
-            let t = self.elapsed(position, length, duration);
+            let t = self.elapsed(w, position, length, duration);
             if t >= duration { w.terminal(duration) } else { t.max(0.) }
         } else if self.independent() && duration > 0. {
-            (position + self.offset.get()).rem_euclid(duration)
+            self.elapsed(w, position, length, duration).rem_euclid(duration)
         } else if length > 0. && duration != length {
             position / length * duration
         } else { position }
@@ -180,13 +227,21 @@ impl GraphSource {
             let duration = |id: &str| clips.get(id)?.get("length")?.as_f64();
             if let Some(base) = duration(&self.id).map(|d| self.window.duration(d)) {
                 let mut cycle = 0.;
+                let mut dominant = 0.;
+                let mut direction = 1.;
                 for (id, weight, window) in blend.samples(params) {
                     if weight > 0. {
                         if window.speed == 0. { return 0.; }
-                        cycle += duration(id).map(|d| window.duration(d)).unwrap_or(base) * weight;
+                        let factor = window.driver.map_or(1., |i| blend.speeds[i as usize].evaluate(params));
+                        if factor == 0. { return 0.; }
+                        if weight > dominant {
+                            dominant = weight;
+                            direction = factor.signum();
+                        }
+                        cycle += duration(id).map(|d| window.duration(d)).unwrap_or(base) * weight / factor.abs();
                     }
                 }
-                if cycle > 0. { speed *= base / cycle; }
+                if cycle > 0. { speed *= direction * base / cycle; }
             }
         }
         if speed.is_finite() { speed } else { 0. }
@@ -242,6 +297,8 @@ impl LocalGraph {
                 }
                 "Blend1DNode" => {
                     let mut stops = Vec::new();
+                    let mut speeds = Vec::new();
+                    let mut formula_budget = 256usize;
                     let mut driver = None;
                     for link in self.links[first..].iter().take_while(|l| l.target == source) {
                         // A removed pose pin can leave its ObjectValue behind.
@@ -261,16 +318,25 @@ impl LocalGraph {
                         // Fold constant SpeedNode paths once at registration.
                         // Bound the walk even when a graph contains cycles.
                         let mut child = index;
+                        let mut drivers = Vec::new();
                         let mut speed = 1.;
                         let mut depth = 0;
                         let (id, window) = loop {
                             depth += 1;
                             if depth > self.nodes.len() { return None; }
                             let input = self.nodes.get(child)?;
-                            speed *= input.attributes.get("Speed").map_or(Some(1.),Json::as_f64)?;
-                            if !speed.is_finite() { return None; }
                             let start = self.links.partition_point(|l| l.target < child);
-                            let mut links = self.links[start..].iter().take_while(|l| l.target == child);
+                            let links = self.links[start..].iter().take_while(|l| l.target == child);
+                            let mut values = links.clone().filter(|l| l.name == "Speed");
+                            if let Some(wire) = values.next() {
+                                if values.next().is_some() || drivers.len() >= 32 { return None; }
+                                formula_budget = formula_budget.checked_sub(1)?;
+                                drivers.push(self.formula(wire)?);
+                            } else {
+                                speed *= input.attributes.get("Speed").map_or(Some(1.),Json::as_f64)?;
+                                if !speed.is_finite() { return None; }
+                            }
+                            let mut links = links.filter(|l| l.name != "Speed");
                             match kind(input)? {
                                 "SpeedNode" => {
                                     let pose = links.next()?;
@@ -283,6 +349,10 @@ impl LocalGraph {
                                 "ClipNode" if links.next().is_none() => {
                                     let id = input.attributes.get("AnimationId")?.as_str().filter(|s| !s.is_empty())?;
                                     let mut window = ClipWindow::parse(input)?;
+                                    if !drivers.is_empty() {
+                                        window.driver = Some(speeds.len().try_into().ok()?);
+                                        speeds.push(ChildSpeed { factors: drivers, clock: std::cell::Cell::new((1.,0.)) });
+                                    }
                                     window.speed = speed.abs();
                                     window.reverse ^= speed < 0.;
                                     break (id.to_owned(), window);
@@ -296,13 +366,13 @@ impl LocalGraph {
                     if stops.windows(2).any(|w| w[0].0 == w[1].0) { return None; }
                     let id = stops.first()?.1.clone();
                     // Keep the public clock in unscaled first-clip seconds.
-                    let window = ClipWindow { speed: 1., ..stops[0].2 };
+                    let window = ClipWindow { speed: 1., driver: None, ..stops[0].2 };
                     let position = node.attributes.get("Position").map_or(Some(0.),Json::as_f64)?;
                     let independent = node.attributes.get("PhaseSync").is_some_and(|v| {
                         v.as_str() == Some("Unsynced") || v.as_i64() == Some(1)
                             || v["$enum"]["value"].as_i64() == Some(1)
                     });
-                    let blend = Some(Box::new(Blend { stops, position, driver, independent }));
+                    let blend = Some(Box::new(Blend { stops, position, driver, independent, speeds }));
                     return Some(GraphSource { id, rate, factors, blend, window, offset: Default::default() });
                 }
                 _ => return None,

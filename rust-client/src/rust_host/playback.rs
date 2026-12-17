@@ -2401,16 +2401,18 @@ fn fire_animation_frames(
         }
     };
     if window.once() {
-        let a = graph.elapsed(from, length, duration);
-        let b = graph.elapsed(to, length, duration);
+        let a = graph.elapsed(window, from, length, duration);
+        let b = graph.elapsed(window, to, length, duration);
         if a.min(b) > duration || a.max(b) < 0. { return Ok(()); }
         return emit(a.clamp(0.,duration), b.clamp(0.,duration), include_start && !t.wrapped);
     }
     let include_start = include_start && !(window.ping_pong() && t.wrapped);
     if graph.independent() {
+        let rate = graph.child_rate(window);
+        let forward = forward != (rate < 0.);
         let mut start = graph.sample_time(window, from, length, duration);
         if !forward && start == 0. { start = duration; }
-        let mut remaining = (to - from).abs();
+        let mut remaining = ((to - from) * rate).abs();
         if remaining / duration > 256. {
             return Err(err("animation input loop budget exceeded"));
         }
@@ -2622,8 +2624,9 @@ impl UserData for TrackHandle {
             }
             let before = t.position;
             t.position = t.length.map_or(value, |length| value.min(length));
-            if let Some(offset) = t.graph_source.as_ref().map(|g| &g.offset) {
-                offset.set(0.);
+            if let Some(g) = &t.graph_source {
+                g.reset_clock();
+                g.prepare_clock(0., t.parameters.as_deref());
             }
             t.start_pending = false;
             let snapshot = t.clone();
@@ -2703,8 +2706,8 @@ impl UserData for TrackHandle {
                 t.playing = true;
                 t.active = true;
                 t.position = 0.;
-                if let Some(offset) = t.graph_source.as_ref().map(|g| &g.offset) {
-                    offset.set(0.);
+                if let Some(g) = &t.graph_source {
+                    g.reset_clock();
                 }
                 t.start_pending = true;
                 t.wrapped = false;
@@ -3871,7 +3874,10 @@ fn advance_tracks(
             }
             continue;
         }
-        let rate = t.speed * t.graph_source.as_ref().map_or(1., |source| source.rate(t.parameters.as_deref(), clips));
+        let rate = t.speed * t.graph_source.as_ref().map_or(1., |source| {
+            source.prepare_clock(t.position, t.parameters.as_deref());
+            source.rate(t.parameters.as_deref(), clips)
+        });
         if rate == 0. {
             continue;
         }
