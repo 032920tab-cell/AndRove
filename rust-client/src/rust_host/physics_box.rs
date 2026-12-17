@@ -68,6 +68,54 @@ pub(super) fn clip(poly: &mut [V; 10], count: usize, normal: V, limit: f64) -> u
     len
 }
 
+// Sort on the widest axis. Prefix maxima keep long triangles in range
+// even when shorter triangles end earlier. Small patches stay unsorted.
+struct SupportIndex {
+    axis: usize,
+    spans: Vec<(f64,f64,usize)>,
+}
+
+impl SupportIndex {
+    fn new(tris: &[[V;3]]) -> Self {
+        if tris.len()<32 { return Self { axis:0, spans:Vec::new() }; }
+        let mut low = [f64::INFINITY;3];
+        let mut high = [f64::NEG_INFINITY;3];
+        for p in tris.iter().flatten() {
+            for i in 0..3 {
+                low[i] = low[i].min(p[i]);
+                high[i] = high[i].max(p[i]);
+            }
+        }
+        let width = sub3(high,low);
+        let axis = (0..3).max_by(|&a,&b| width[a].total_cmp(&width[b])).unwrap();
+        let mut spans: Vec<_> = tris.iter().enumerate().map(|(i,t)| {
+            let (lo,hi) = Self::span(t,axis);
+            (lo,hi,i)
+        }).collect();
+        spans.sort_unstable_by(|a,b| a.0.total_cmp(&b.0).then(a.2.cmp(&b.2)));
+        let mut end = f64::NEG_INFINITY;
+        for span in &mut spans {
+            end = end.max(span.1);
+            span.1 = end;
+        }
+        Self { axis,spans }
+    }
+
+    fn span(t: &[V;3], k:usize) -> (f64,f64) {
+        (t[0][k].min(t[1][k]).min(t[2][k]),t[0][k].max(t[1][k]).max(t[2][k]))
+    }
+
+    fn candidates(&self, tri: &[V;3], count:usize) -> impl Iterator<Item=usize> + '_ {
+        let range = if self.spans.is_empty() { 0..count } else {
+            let (lo,hi) = Self::span(tri,self.axis);
+            let start = self.spans.partition_point(|s| s.1+4e-6 < lo);
+            let end = self.spans.partition_point(|s| s.0 <= hi+4e-6);
+            start..end
+        };
+        range.map(|i| self.spans.get(i).map_or(i,|s|s.2))
+    }
+}
+
 // Remove previously covered portions of coplanar convex supports. A
 // triangle minus another triangle splits into at most three convex
 // strips. Triangulate each strip before the next subtraction so the
@@ -75,16 +123,21 @@ pub(super) fn clip(poly: &mut [V; 10], count: usize, normal: V, limit: f64) -> u
 fn unique_support(
     mesh: &geometry::FixedGeometry, point: V, normal: V,
 ) -> Option<Vec<[V;3]>> {
-    let mut covered = Vec::new();
+    let triangles: Vec<_> = mesh.contact_triangles(point,normal).take(4097)
+        .map(|tri| tri.map(|p|sub3(p,point))).collect();
+    if triangles.len()>4096 { return None; }
+    let index = SupportIndex::new(&triangles);
+    let mut covered = vec![None;triangles.len()];
     let mut result = Vec::new();
     let mut pending = Vec::new();
     let mut next = Vec::new();
     let mut budget = 65536usize;
-    for tri in mesh.contact_triangles(point,normal) {
-        let local = tri.map(|p| sub3(p,point));
+    for (i,&local) in triangles.iter().enumerate() {
         pending.push(local);
-        for planes in &covered {
+        for j in index.candidates(&local,i) {
             if pending.is_empty() { break; }
+            if j>=i { continue; }
+            let Some(planes) = &covered[j] else { continue };
             budget = budget.checked_sub(pending.len())?;
             for fragment in pending.drain(..) {
                 let planes: &[(V,f64);3] = planes;
@@ -116,7 +169,7 @@ fn unique_support(
         if pending.is_empty() { continue; }
         if result.len()+pending.len()>4096 { return None; }
         result.extend(pending.drain(..).map(|tri| tri.map(|p| add3(p,point))));
-        covered.push(std::array::from_fn(|i| {
+        covered[i] = Some(std::array::from_fn(|i| {
             let a = local[i];
             let mut axis = normalize3(cross3(sub3(local[(i+1)%3],a),normal));
             if dot3(axis,sub3(local[(i+2)%3],a))>0. { axis = scale3(axis,-1.); }
@@ -156,6 +209,7 @@ pub(super) fn translated_mesh_pair_face(
         fixed.push(tri.map(|p|sub3(p,point)));
     }
     if fixed.is_empty() {return fallback;}
+    let index = SupportIndex::new(&fixed);
     let mut budget=65536usize;
     let mut area=0.;
     let mut moment=[0.;3];
@@ -163,9 +217,10 @@ pub(super) fn translated_mesh_pair_face(
     for tri in support_triangles(source,start_point,scale3(normal,-1.)) {
         let tri=tri.map(|p|sub3(p,start_point));
         if tri.iter().any(|&p|dot3(p,normal).abs()>2e-6) {continue;}
-        if budget<fixed.len() {return fallback;}
-        budget-=fixed.len();
-        for clipper in &fixed {
+        for i in index.candidates(&tri,fixed.len()) {
+            if budget==0 {return fallback;}
+            budget-=1;
+            let clipper = &fixed[i];
             if clipper.iter().any(|&p|dot3(p,normal).abs()>2e-6) {continue;}
             let mut poly=[[0.;3];10];
             poly[..3].copy_from_slice(&tri);
@@ -283,6 +338,48 @@ pub(super) fn mesh_face(
         normal: n,
         area,
         length: 0.,
+    }
+}
+
+#[test]
+fn support_index_keeps_long_triangles_and_filters_distant_tiles() {
+    let mut tris: Vec<_> = (0..64).map(|i| {
+        let x = i as f64;
+        [[x,0.,0.],[x+0.5,0.,0.],[x,0.,0.5]]
+    }).collect();
+    tris[30][1][0] = 55.;
+    let index = SupportIndex::new(&tris);
+    let hits: Vec<_> = index.candidates(&tris[54],tris.len()).collect();
+    assert!(hits.contains(&30) && hits.contains(&54));
+    assert!(!hits.contains(&0) && !hits.contains(&63));
+}
+
+#[test]
+fn sparse_support_grid_preserves_area_with_duplicate_tiles() {
+    let grid = |height: f64| {
+        let mut parts = Vec::new();
+        for i in 0..400 {
+            let x = (i%20) as f64 * 3.;
+            let z = (i/20) as f64 * 3.;
+            let tile = (0..8).map(|j| [
+                x + if j&1==0 {-0.5} else {0.5},
+                if j&2==0 {0.} else {height},
+                z + if j&4==0 {-0.5} else {0.5},
+            ]).collect::<Vec<_>>();
+            if i%7==0 { parts.push(tile.clone()); }
+            parts.push(tile);
+        }
+        if height < 0. { parts.reverse(); }
+        geometry::FixedGeometry::from_hulls(parts)
+    };
+    let (top,bottom) = (grid(1.),grid(-1.));
+    let n = [0.,1.,0.];
+    let tiles = unique_support(&bottom,[0.;3],n).expect("sparse grid exhausted union budget");
+    assert_eq!(tiles.len(),800);
+    for (a,b,axis) in [(&top,&bottom,n),(&bottom,&top,scale3(n,-1.))] {
+        let face = mesh_pair_face(a,b,[0.;3],axis);
+        assert!((face.area-400.).abs()<1e-7,"area {}",face.area);
+        assert!(len3(sub3(face.point,[28.5,0.,28.5]))<1e-7);
     }
 }
 
