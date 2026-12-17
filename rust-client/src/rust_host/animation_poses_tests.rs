@@ -1343,11 +1343,35 @@ fn nested_layer_bases_keep_order_weights_and_zero_gain_arithmetic_events() {
 }
 
 #[test]
+fn composite_cycles_are_rejected_without_expanding_their_children() {
+    let (lua,_)=setup();
+    lua.load(r#"
+        local graph=Instance.new("AnimationGraphDefinition")
+        local c=Instance.new("AnimationNodeDefinition",graph)
+        c.NodeType=Enum.AnimationNodeType.CompositeNode
+        c:AddInputPin("Recursive")
+        local output=Instance.new("AnimationNodeDefinition",graph)
+        output.NodeType=Enum.AnimationNodeType.GraphOutput
+        local function wire(parent,key,source)
+            local link=Instance.new("ObjectValue",parent)
+            link.Name,link.Value=key,source
+        end
+        wire(output,"Pose",c)
+        wire(c,"Recursive",c)
+        local id=game:GetService("AnimationClipProvider"):RegisterAnimationClip(graph)
+        local ok,message=pcall(load,id)
+        assert(not ok and string.find(tostring(message),"unsupported animation graph output",1,true))
+    "#).exec().unwrap();
+}
+
+#[test]
 fn composite_folds_layers_in_pin_order_with_live_weights_and_event_filtering() {
-    for (player,rest) in [(false,false),(true,false),(false,true),(true,true)] {
+    for (player,rest,nested) in [(false,false,false),(true,false,false),(false,true,false),(true,true,false),
+        (false,false,true),(true,false,true),(false,true,true),(true,true,true)] {
         let (lua,ctx)=setup();
         lua.globals().set("player",player).unwrap();
         lua.globals().set("rest",rest).unwrap();
+        lua.globals().set("nested",nested).unwrap();
         lua.load(r#"
             local head=Instance.new("MeshPart",rig)
             head.Name="Head"
@@ -1371,6 +1395,32 @@ fn composite_folds_layers_in_pin_order_with_live_weights_and_event_filtering() {
                 if rest and name=="Base" then continue end
                 local n=node("ClipNode")
                 n:SetAttribute("AnimationId",name)
+                if nested and name=="Cover" then
+                    local add=node("AddNode")
+                    local extra=node("ClipNode")
+                    extra:SetAttribute("AnimationId","Extra")
+                    wire(add,"Base",n)
+                    wire(add,"Additive",extra)
+                    local group=node("CompositeNode")
+                    group:AddInputPin("Detail")
+                    local detail=wire(group,"Detail",add)
+                    local strength=Instance.new("AnimationValueNodeDefinition",g)
+                    strength.NodeType=Enum.AnimationValueNodeType.Expression
+                    strength:SetAttribute("Expression","DetailWeight")
+                    g:SetAttribute("DetailWeight",1)
+                    wire(detail,"Weight",Instance.new("AnimationValueOutputDefinition",strength))
+                    local speed=node("SpeedNode")
+                    speed:SetAttribute("Speed",.5)
+                    group:SetAttribute("Speed",2)
+                    wire(speed,"Pose",group)
+                    local mask=node("MaskNode")
+                    wire(mask,"Pose",speed)
+                    local map=wire(mask,"Mask",nil)
+                    map:SetAttribute("Arm",1)
+                    map:SetAttribute("Head",1)
+                    map:SetAttribute("Bone",0)
+                    n=mask
+                end
                 local pin=wire(c,name,n)
                 if name=="Raise" then pin:SetAttribute("BlendMode",Enum.AnimationNodeBlendMode.Add)
                 elseif name=="Lower" then pin:SetAttribute("BlendMode",Enum.AnimationNodeBlendMode.Subtract)
@@ -1398,7 +1448,8 @@ fn composite_folds_layers_in_pin_order_with_live_weights_and_event_filtering() {
             end
         "#).exec().unwrap();
         step(&lua,&ctx,0.);
-        for (name,x) in [("Base",4.),("Raise",6.),("Cover",16.),("Lower",2.),("Silent",100.)] {
+        for (name,x) in [("Base",4.),("Raise",6.),("Cover",if nested {12.} else {16.}),("Lower",2.),("Silent",100.),("Extra",4.)] {
+            if !nested && name=="Extra" { continue; }
             if rest && name=="Base" { continue; }
             let mut data=clip(x);
             for frame in data["keyframes"].as_array_mut().unwrap() {
@@ -1417,9 +1468,12 @@ fn composite_folds_layers_in_pin_order_with_live_weights_and_event_filtering() {
         lua.load(r#"
             local expected=if rest then 4.5 else 5.5
             assert(math.abs(joint.Transform.X-expected)<.001,tostring(joint.Transform.X))
+            if nested then
+                assert(math.abs(bone.Transform.X-(if rest then 1 else 2))<.001,tostring(bone.Transform.X))
+            end
             assert(math.abs(face.JawDrop-expected/16)<.001,tostring(face.JawDrop))
             if not player then
-                local order=if rest then "Raise,Cover,Lower" else "Base,Raise,Cover,Lower"
+                local order=(if rest then "" else "Base,").."Raise,Cover,"..(if nested then "Extra," else "").."Lower"
                 assert(table.concat(marks,",")==order,table.concat(marks,","))
                 joint.Enabled=false
                 animator:ApplyJointVelocities({joint})
@@ -1432,6 +1486,11 @@ fn composite_folds_layers_in_pin_order_with_live_weights_and_event_filtering() {
         lua.load("assert(math.abs(joint.Transform.X-7)<.001);m:SetParameter('Extend',true)").exec().unwrap();
         step(&lua,&ctx,0.);
         lua.load("assert(math.abs(joint.Transform.X-(if rest then 12 else 10))<.001)").exec().unwrap();
+        if nested {
+            lua.load("m:SetParameter('DetailWeight',.5)").exec().unwrap();
+            step(&lua,&ctx,0.);
+            lua.load("assert(math.abs(joint.Transform.X-(if rest then 4 else 2))<.001)").exec().unwrap();
+        }
     }
 }
 

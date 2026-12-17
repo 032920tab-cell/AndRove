@@ -539,6 +539,9 @@ impl LocalGraph {
         }
         let mut result: Vec<(&PoseLink,Layer,f64,Option<u16>)> = Vec::new();
         let mut tasks = vec![Task::Visit(root,None,Layer::base(),0,1.,None)];
+        let mut composite = false;
+        let mut formula_budget = 256usize;
+        let mut visits = 0usize;
         while let Some(task) = tasks.pop() {
             let (current,link,mut operation,depth,mut scale,mut parent) = match task {
                 Task::Finish(start,mut op) => {
@@ -551,12 +554,13 @@ impl LocalGraph {
                 Task::Visit(i,l,op,d,s,p) => (i,l,op,d,s,p),
             };
             // Bound both cycles and shared subgraphs with exponential expansion.
-            if depth > 64 || result.len() >= 256 { return None; }
+            visits += 1;
+            if depth > 64 || result.len() >= 256 || visits > 2048 { return None; }
             let node = self.nodes.get(current)?;
             let ty = enums::catalog_name("AnimationNodeType",node.properties.get("NodeType")?["$enum"]["value"].as_i64()?)?;
             let start = self.links.partition_point(|l| l.target < current);
             let inputs = self.links[start..].iter().take_while(|l| l.target == current);
-            if current != root && matches!(ty,"SpeedNode"|"AddNode"|"SubtractNode"|"OverNode") {
+            if current != root && matches!(ty,"SpeedNode"|"AddNode"|"SubtractNode"|"OverNode"|"CompositeNode") {
                 let mut rates = inputs.clone().filter(|l| l.name == "Speed");
                 if let Some(wire) = rates.next() {
                     if rates.next().is_some() || speeds.len() >= 256 { return None; }
@@ -568,6 +572,57 @@ impl LocalGraph {
                     scale *= node.attributes.get("Speed").map_or(Some(1.),Json::as_f64)?;
                     if !scale.is_finite() { return None; }
                 }
+            }
+            if ty == "CompositeNode" {
+                composite = true;
+                let pins = node.pins.as_ref()?;
+                let mut children = Vec::new();
+                for (ordinal,link) in inputs.enumerate() {
+                    if link.name == "Speed" && link.source.is_some_and(|i| i >= self.nodes.len()) { continue; }
+                    if !pins.contains(&link.name) { continue; }
+                    if children.len() + tasks.len() >= 512 { return None; }
+                    let base = link.name == "Base";
+                    let rank = if base { 0 } else {
+                        1 + node.pins.as_ref()?.iter().position(|p| *p == link.name)?
+                    };
+                    let mode = link.attributes.get("BlendMode");
+                    let sign = if base { 0 } else {
+                        match mode.and_then(|v| v.as_str().or_else(|| enums::catalog_name(
+                            "AnimationNodeBlendMode",v.as_i64().or_else(|| v["$enum"]["value"].as_i64())?))) {
+                            Some("Add") => 1,
+                            Some("Subtract") => -1,
+                            _ => 0,
+                        }
+                    };
+                    let mut layer = Layer {
+                        group: None, mask: None, rank, sign, pass_events: false, driver: None, extrapolate: None,
+                        weight: if base { 1. } else { link.attributes.get("Weight").map_or(Some(1.),Json::as_f64)? },
+                        extend: link.attributes.get("Extrapolate").and_then(Json::as_bool).unwrap_or(false),
+                    };
+                    let target = self.nodes.len()+self.outputs.len()+start+ordinal;
+                    let first = self.links.partition_point(|l| l.target < target);
+                    for wire in self.links[first..].iter().take_while(|l| l.target == target) {
+                        formula_budget = formula_budget.checked_sub(1)?;
+                        let slot = match wire.name.as_str() {
+                            "Weight" if !base => &mut layer.driver,
+                            "Extrapolate" if !base => &mut layer.extrapolate,
+                            _ => return None,
+                        };
+                        if slot.is_some() { return None; }
+                        *slot = Some(self.formula(wire)?);
+                    }
+                    children.push((link,layer));
+                }
+                if children.is_empty() { return None; }
+                children.sort_unstable_by_key(|(_,layer)| layer.rank);
+                if children.windows(2).any(|w| w[0].1.rank == w[1].1.rank) { return None; }
+                if operation.rank != 0 || operation.mask.is_some() {
+                    tasks.push(Task::Finish(result.len(),operation));
+                }
+                for (link,layer) in children.into_iter().rev() {
+                    tasks.push(Task::Visit(link.source?,Some(link),layer,depth+1,scale,parent));
+                }
+                continue;
             }
             let (base,top,sign) = match ty {
                 "MaskNode" => {
@@ -617,7 +672,7 @@ impl LocalGraph {
             },depth+1,scale,parent));
             tasks.push(Task::Visit(lower?.source?,lower,Layer::base(),depth+1,scale,parent));
         }
-        (result.len() > 2).then_some(result)
+        (composite || result.len() > 2).then_some(result)
     }
 
     pub fn source(&self) -> Option<GraphSource> {
@@ -665,7 +720,6 @@ impl LocalGraph {
                     return Some(GraphSource { id: id.to_owned(), rate, factors, masks, root_mask, blend: None, window: ClipWindow::parse(node)?, offset: Default::default() });
                 }
                 ty @ ("Blend1DNode" | "Blend2DNode" | "OverNode" | "AddNode" | "SubtractNode" | "OneShotNode" | "SelectNode" | "PrioritySelectNode" | "SequenceNode" | "RandomSequenceNode" | "CompositeNode") => {
-                    let mut layers = (ty == "CompositeNode").then(Vec::new);
                     let priority=ty=="PrioritySelectNode";
                     let random=ty=="RandomSequenceNode";
                     let sequence=ty=="SequenceNode" || random;
@@ -678,7 +732,9 @@ impl LocalGraph {
                     let arithmetic = subtract || ty == "AddNode" || mode.as_deref()==Some("Add");
                     let mut speeds = Vec::new();
                     let root_masks = masks.len();
-                    let chain = if matches!(ty,"AddNode"|"SubtractNode"|"OverNode") {
+                    let chain = if ty == "CompositeNode" {
+                        Some(self.layer_chain(source,&mut speeds,&mut masks)?)
+                    } else if matches!(ty,"AddNode"|"SubtractNode"|"OverNode") {
                         self.layer_chain(source,&mut speeds,&mut masks)
                     } else { None };
                     if chain.is_none() { speeds.clear(); masks.truncate(root_masks); }
@@ -782,38 +838,7 @@ impl LocalGraph {
                             let start = self.links.partition_point(|l| l.target<target);
                             self.links[start..].iter().take_while(move |l| l.target==target)
                         };
-                        let x = if let Some(layers) = &mut layers {
-                            let base = link.name == "Base";
-                            let rank = if base { 0 } else {
-                                1 + node.pins.as_ref()?.iter().position(|p| *p == link.name)?
-                            };
-                            let mode = link.attributes.get("BlendMode");
-                            let sign = if base { 0 } else {
-                                match mode.and_then(|v| v.as_str().or_else(|| enums::catalog_name(
-                                    "AnimationNodeBlendMode",v.as_i64().or_else(|| v["$enum"]["value"].as_i64())?))) {
-                                    Some("Add") => 1,
-                                    Some("Subtract") => -1,
-                                    _ => 0,
-                                }
-                            };
-                            let mut layer = Layer {
-                                group: None, mask: None, rank, sign, pass_events: false, driver: None, extrapolate: None,
-                                weight: if base { 1. } else { link.attributes.get("Weight").map_or(Some(1.),Json::as_f64)? },
-                                extend: link.attributes.get("Extrapolate").and_then(Json::as_bool).unwrap_or(false),
-                            };
-                            for wire in pin_wires() {
-                                formula_budget = formula_budget.checked_sub(1)?;
-                                let slot = match wire.name.as_str() {
-                                    "Weight" if !base => &mut layer.driver,
-                                    "Extrapolate" if !base => &mut layer.extrapolate,
-                                    _ => return None,
-                                };
-                                if slot.is_some() { return None; }
-                                *slot = Some(self.formula(wire)?);
-                            }
-                            layers.push(layer);
-                            rank as f64
-                        } else if let Some(s)=&mut selector {
+                        let x = if let Some(s)=&mut selector {
                             let index=s.add(link)?;
                             if priority || sequence {
                                 s.condition(self,node,link,pin_wires())?;
@@ -886,12 +911,8 @@ impl LocalGraph {
                     let position = if selector.is_some() { 0. } else {
                         node.attributes.get(axis).map_or(Some(if overlay { 1. } else { 0. }),Json::as_f64)?
                     };
-                    let layers = if let Some(chain) = chain {
-                        Some(chain.into_iter().map(|(_,layer,..)| layer).collect::<Box<[_]>>())
-                    } else { layers.map(|mut layers| {
-                        layers.sort_unstable_by_key(|l| l.rank);
-                        layers.into_boxed_slice()
-                    }) };
+                    let layers = chain.map(|leaves| leaves.into_iter()
+                        .map(|(_,layer,..)| layer).collect::<Box<[_]>>());
                     let independent = layers.is_some() || selector.is_some() || overlay || node.attributes.get("PhaseSync").is_some_and(|v| {
                         v.as_str() == Some("Unsynced") || v.as_i64() == Some(1)
                             || v["$enum"]["value"].as_i64() == Some(1)
