@@ -138,9 +138,11 @@ struct ComputedWaypoint {
 
 struct PathRecord {
     world: Weak<RefCell<World>>,
-    params: AgentParameters,
+    params: Rc<AgentParameters>,
     status: PathStatusKind,
-    waypoints: Vec<ComputedWaypoint>,
+    // Clones share immutable geometry. Recomputing replaces the entire
+    // route while occlusion state and subscriptions stay per instance.
+    waypoints: Rc<[ComputedWaypoint]>,
     occluded: Vec<monitor::Block>,
     checked: u64,
 }
@@ -164,15 +166,22 @@ pub(super) fn storage_bytes(lua: &Lua, ctx: &WorldRef) -> usize {
     use std::mem::size_of;
     let Some(reg) = lua.app_data_ref::<PathRegistry>() else { return 0 };
     let Ok(state) = reg.try_borrow() else { return 0 };
+    let mut seen_params = HashSet::new();
+    let mut seen_routes = HashSet::new();
     state.monitor.storage_bytes(world_key(ctx)) + state.paths.iter().filter(|((owner, _), route)| {
         *owner == world_key(ctx) && std::ptr::eq(route.world.as_ptr(), Rc::as_ptr(ctx))
     }).map(|(_, route)| {
-        let costs = &route.params.costs;
-        costs.capacity() * size_of::<(String, f64)>()
-            + costs.keys().map(String::capacity).sum::<usize>()
-            + route.waypoints.capacity() * size_of::<ComputedWaypoint>()
-            + route.waypoints.iter().map(|p| p.label.capacity()).sum::<usize>()
-            + route.occluded.capacity() * size_of::<monitor::Block>()
+        let mut bytes = route.occluded.capacity() * size_of::<monitor::Block>();
+        if Rc::strong_count(&route.params) == 1 || seen_params.insert(Rc::as_ptr(&route.params)) {
+            let costs = &route.params.costs;
+            bytes += costs.capacity() * size_of::<(String, f64)>()
+                + costs.keys().map(String::capacity).sum::<usize>();
+        }
+        if Rc::strong_count(&route.waypoints) == 1 || seen_routes.insert(route.waypoints.as_ptr()) {
+            bytes += route.waypoints.len() * size_of::<ComputedWaypoint>()
+                + route.waypoints.iter().map(|p| p.label.capacity()).sum::<usize>();
+        }
+        bytes
     }).sum::<usize>()
 }
 
@@ -344,6 +353,46 @@ fn object_value_keeps_computed_path_alive_until_last_reference_is_removed() -> m
     lua.load("assert(second.Value.Status==Enum.PathStatus.NoPath); second:Destroy()").exec()?;
     collect()?;
     assert!(!ctx.borrow().nodes.is_live(&format!("__path_{replacement}")));
+    Ok(())
+}
+
+#[test]
+fn cloned_route_buffers_are_shared_until_recomputed() -> mlua::Result<()> {
+    let (lua,ctx,_sched) = super::pathfinding_tests::setup();
+    lua.load(r#"
+        local floor=Instance.new("Part",workspace)
+        floor.Anchored=true
+        floor.Size=Vector3.new(256,1,20)
+        floor.Position=Vector3.new(0,-.5,0)
+        p=game:GetService("PathfindingService"):CreatePath({
+            Costs={Ice=math.huge,Mud=3},WaypointSpacing=2
+        })
+        p:ComputeAsync(Vector3.new(-100,1,0),Vector3.new(100,1,0))
+        n=#p:GetWaypoints()
+        assert(n>=90,tostring(n))
+    "#).exec()?;
+    let one = storage_bytes(&lua,&ctx);
+    assert!(one>0);
+    lua.load("copies={}; for i=1,32 do copies[i]=p:Clone() end").exec()?;
+    let many = storage_bytes(&lua,&ctx);
+    assert_eq!(many,one,"clones duplicated navigation buffers");
+    {
+        let reg = registry(&lua)?;
+        let state = reg.borrow();
+        let original = state.paths.values().next().unwrap();
+        assert_eq!(Rc::strong_count(&original.waypoints),33);
+        assert_eq!(Rc::strong_count(&original.params),33);
+    }
+    lua.load(r#"
+        p:Destroy()
+        copies[1]:ComputeAsync(Vector3.new(-5,1,0),Vector3.new(5,1,0))
+        assert(#copies[1]:GetWaypoints()<n and #copies[2]:GetWaypoints()==n)
+    "#).exec()?;
+    assert!(storage_bytes(&lua,&ctx)>one);
+    lua.load("copies[1]:Destroy()").exec()?;
+    assert_eq!(storage_bytes(&lua,&ctx),one);
+    lua.load("for i=2,32 do copies[i]:Destroy() end").exec()?;
+    assert_eq!(storage_bytes(&lua,&ctx),0);
     Ok(())
 }
 
@@ -592,9 +641,9 @@ fn create_path_instance(
         (wkey, id.clone()),
         PathRecord {
             world: Rc::downgrade(ctx),
-            params,
+            params: Rc::new(params),
             status: PathStatusKind::NoPath,
-            waypoints: Vec::new(),
+            waypoints: Rc::default(),
             occluded: Vec::new(),
             checked: 0,
         },
@@ -619,8 +668,7 @@ fn update_path_status(
         };
         let prev = record.status;
         record.status = status;
-        record.waypoints = waypoints;
-        record.waypoints.shrink_to_fit();
+        record.waypoints = waypoints.into();
         record.occluded.clear();
         record.checked = 0;
         prev != status

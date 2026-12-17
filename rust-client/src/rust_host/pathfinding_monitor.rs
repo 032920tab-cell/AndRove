@@ -692,7 +692,8 @@ fn check_route(lua: &Lua, ctx: &WorldRef, key: &PathKey, start: usize, batch: bo
             monitor.scans.iter().rev().find_map(|previous| {
                 let prior = paths.get(previous)?;
                 (prior.checked == revision && prior.status == PathStatusKind::Success
-                    && prior.params == record.params && prior.waypoints == record.waypoints)
+                    && (Rc::ptr_eq(&prior.params,&record.params) || prior.params == record.params)
+                    && (Rc::ptr_eq(&prior.waypoints,&record.waypoints) || prior.waypoints == record.waypoints))
                     .then(|| prior.occluded.clone())
             })
         } else { None };
