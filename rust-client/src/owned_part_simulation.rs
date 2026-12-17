@@ -4335,6 +4335,42 @@ mod scene_cache_tests {
     }
 
     #[test]
+    fn centered_line_force_between_unequal_wedges_uses_both_mass_centers() {
+        let parents = HashMap::from([("WedgePart".into(),"BasePart".into()),("LineForce".into(),"Constraint".into())]);
+        for reacts in [false,true] {
+            let store = created(json!([
+                {"id":"ws","class_name":"Workspace","properties":{"Gravity":0.}},
+                {"id":"1:1","class_name":"WedgePart","parent":"ws","received_creation_complete":true,
+                    "properties":{"Mass":2.,"Size":{"$vector3":[6,6,6]},"NetworkOwnerV3":9,"CanCollide":false}},
+                {"id":"1:2","class_name":"WedgePart","parent":"ws","received_creation_complete":true,
+                    "properties":{"Mass":4.,"Size":{"$vector3":[6,12,12]},"NetworkOwnerV3":9,"CanCollide":false}},
+                {"id":"a","class_name":"Attachment","parent":"1:1","received_creation_complete":true,"properties":{}},
+                {"id":"b","class_name":"Attachment","parent":"1:2","received_creation_complete":true,"properties":{}},
+                {"id":"pull","class_name":"LineForce","parent":"ws","received_creation_complete":true,
+                    "properties":{"Attachment0":{"$ref":"a"},"Attachment1":{"$ref":"b"},
+                        "Magnitude":4896.,"InverseSquareLaw":true,"ReactionForceEnabled":reacts,"ApplyAtCenterOfMass":true}}
+            ]));
+            let view = store.view();
+            let mut owner = OwnedPartPoses::default();
+            for (id,x) in [("1:1",0.),("1:2",10.)] {
+                owner.observe(&[json!({"kind":"OwnedPartCFrame","instance_id":id,"received_sequence":view.sequence(),
+                    "created_sequence":view.read_only_node(id).unwrap().created_sequence(),"received_owner":9,
+                    "cframe":{"$cframe":{"position":[x,0,0],"rotation":[1,0,0,0,1,0,0,0,1]}}})]);
+            }
+            owner.advance(&view,&parents,9,true,0.);
+            let step = owner.advance(&view,&parents,9,true,1./240.);
+            assert_eq!(step.parts.len(),2,"{:?}",owner.simulation.skipped);
+            // Centers (0,-1,1) and (10,-2,2): distance squared 102, force 48.
+            for (p,factor) in step.parts.iter().zip([1.,if reacts {-0.5} else {0.}]) {
+                for (actual,axis) in p.linear.iter().zip([10.,-1.,1.]) {
+                    assert!((actual-0.1*factor*axis/102_f64.sqrt()).abs()<1e-8,"{reacts} {p:?}");
+                }
+                assert_eq!(p.angular,[0.;3]);
+            }
+        }
+    }
+
+    #[test]
     fn owned_wedges_position_reaction_uses_both_mass_centers() {
         let parents = HashMap::from([("WedgePart".into(),"BasePart".into()),("AlignPosition".into(),"Constraint".into())]);
         for reacts in [false,true] {
