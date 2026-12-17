@@ -71,6 +71,19 @@ impl<'a> Surface<'a> {
         rotation: [f64; 9],
         half: V,
     ) -> Option<Self> {
+        Self::from_field(w,id,rotation,half,"CollisionGeometry")
+    }
+
+    pub(in crate::rust_host) fn air(
+        w: &'a world::World, id: &str, rotation: [f64;9], half: V,
+    ) -> Option<Self> {
+        Self::from_field(w,id,rotation,half,"__AeroGeometry")
+            .or_else(|| Self::new(w,id,rotation,half))
+    }
+
+    fn from_field(
+        w: &'a world::World, id: &str, rotation: [f64;9], half: V, field: &str,
+    ) -> Option<Self> {
         let data = crate::rust_host::world::local_data(w, id)?;
         let get = |key| {
             data.local_overrides
@@ -78,7 +91,7 @@ impl<'a> Surface<'a> {
                 .or_else(|| data.properties.get(key))
         };
         get("__MeshCovariance")?.as_array()?;
-        let geo = get("CollisionGeometry")?;
+        let geo = get(field)?;
         if geo["local_scaled"] != true {
             return None;
         }

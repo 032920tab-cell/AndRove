@@ -41,7 +41,7 @@ impl Load {
     ) {
         let flow = sub3(v, air.wind);
         if shape == 1 && geometry::assembly_inertia::is_mesh(ctx, id) {
-            let load = if let Some(surface) = geometry::fluid_surface::Surface::new(&ctx.borrow(), id, rot, half) {
+            let load = if let Some(surface) = geometry::fluid_surface::Surface::air(&ctx.borrow(), id, rot, half) {
                 Self::mesh(
                     surface.triangles.iter().map(|tri| surface.triangle(tri)),
                     air.density,
@@ -1431,6 +1431,33 @@ mod checks {
                 local mesh=assets:CreateMeshPartAsync(Content.fromObject(m))
                 mesh.Parent=workspace
                 local sensor=Instance.new("FluidForceSensor",mesh)
+                local function boxed(mode)
+                    return assets:CreateMeshPartAsync(Content.fromObject(m),{
+                        CollisionFidelity=Enum.CollisionFidelity.Box,FluidFidelity=mode
+                    })
+                end
+                local precise=boxed(Enum.FluidFidelity.UsePreciseGeometry)
+                local simple=boxed(Enum.FluidFidelity.UseCollisionGeometry)
+                local copy=precise:Clone()
+                local function checkAir(p,expected)
+                    p.Parent=workspace
+                    p.CFrame=CFrame.new(50,20,0)
+                    p.Size=v(2,2,2)
+                    local probe=Instance.new("FluidForceSensor",p)
+                    local f=probe:EvaluateAsync(v(20,0,0),Vector3.zero,CFrame.identity)
+                    assert((f-expected).Magnitude<.0001,tostring(f).." vs "..tostring(expected))
+                    local hit=workspace:Raycast(v(50,25,-.75),v(0,-10,0))
+                    assert(hit and hit.Instance==p and math.abs(hit.Position.Y-21)<.001,"box collision")
+                    p.Parent=nil
+                end
+                local side=sensor:EvaluateAsync(v(20,0,0),Vector3.zero,CFrame.identity)
+                checkAir(precise,side)
+                checkAir(copy,side)
+                checkAir(simple,side*2)
+                simple:ApplyMesh(precise)
+                checkAir(simple,side)
+                precise:ApplyMesh(boxed(Enum.FluidFidelity.UseCollisionGeometry))
+                checkAir(precise,side*2)
                 for _,size in {v(2,2,2),v(3,5,7)} do
                     wedge.Size=size
                     mesh.Size=size

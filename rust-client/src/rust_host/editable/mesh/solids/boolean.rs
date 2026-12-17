@@ -603,6 +603,7 @@ fn substitute(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> Result<M
         "VertexCount",
         "__EditableMeshCenter",
         "__MeshCovariance",
+        "__AeroGeometry",
         "PhysicsData",
         "PhysicalConfigData",
         "UnscaledVolume",
