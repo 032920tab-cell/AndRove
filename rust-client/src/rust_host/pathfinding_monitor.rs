@@ -462,6 +462,30 @@ impl RigFilter {
     }
 }
 
+// Searches have a separate checkpoint: checking a query must not consume
+// changes that still need to fire Blocked on already computed paths.
+pub(super) fn only_character_changes(
+    world: &World, cursor: world::SyncCursor, header: world::HeaderMark,
+) -> bool {
+    let nodes = &world.nodes;
+    if header != nodes.header_mark() && Monitor::hierarchy_changed(world, header) {
+        return false;
+    }
+    let mut rigs = None;
+    let mut safe = true;
+    let known = nodes.physics_changes_since(cursor, |id, region| {
+        if !safe { return; }
+        safe = region.is_none() && match nodes.class_name(id) {
+            Some("Path") => true,
+            None | Some("Terrain") => false,
+            Some(class) => (world::class_is_a_pub(class, "BasePart")
+                || world::class_is_a_pub(class, "Attachment"))
+                && rigs.get_or_insert_with(|| RigFilter::new(world)).ignores(world, id),
+        };
+    });
+    known && safe
+}
+
 impl Monitor {
     // A container move only journals the container. Inspect its descendants
     // before dismissing a cosmetic edit. Fall back to rechecking routes on

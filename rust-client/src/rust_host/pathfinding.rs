@@ -151,6 +151,7 @@ struct PathRecord {
 struct PathRegistryState {
     queries: Vec<RouteQuery>,
     query_epoch: u64,
+    query_cursor: Option<(world::SyncCursor, world::HeaderMark)>,
     #[cfg(test)]
     searches: usize,
     prune_marker: Option<(usize, u64, Table)>,
@@ -424,6 +425,11 @@ fn independently_computed_routes_share_only_unchanged_queries() -> mlua::Result<
             p:ComputeAsync(Vector3.new(-100,1,0),Vector3.new(100,1,0))
             return p
         end
+        rig=Instance.new("Model",workspace)
+        Instance.new("Humanoid",rig)
+        limb=Instance.new("Part",rig)
+        limb.Anchored=true
+        limb.Size=Vector3.new(4,20,30)
         paths={route(math.huge)}
         assert(#paths[1]:GetWaypoints()>=90)
     "#).exec()?;
@@ -441,6 +447,31 @@ fn independently_computed_routes_share_only_unchanged_queries() -> mlua::Result<
     "#).exec()?;
     assert_eq!(registry(&lua)?.borrow().searches,1,"cosmetic changes forced new searches");
     lua.load(r#"
+        for i=1,16 do
+            limb.Position=Vector3.new(i,5,0)
+            paths[1]:ComputeAsync(Vector3.new(-100,1,0),Vector3.new(100,1,0))
+            assert(paths[1].Status==Enum.PathStatus.Success)
+        end
+    "#).exec()?;
+    assert_eq!(registry(&lua)?.borrow().searches,1,"rig motion forced new searches");
+    lua.load(r#"
+        local socket=Instance.new("Attachment",limb)
+        local link=Instance.new("PathfindingLink",workspace)
+        link.Attachment0=socket
+        link.Attachment1=Instance.new("Attachment",floor)
+        assert(route(math.huge).Status==Enum.PathStatus.Success)
+        limb.Position=Vector3.new(17,5,0)
+        assert(route(math.huge).Status==Enum.PathStatus.Success)
+        socket.Position=Vector3.xAxis
+        assert(route(math.huge).Status==Enum.PathStatus.Success)
+        link:Destroy()
+    "#).exec()?;
+    assert_eq!(registry(&lua)?.borrow().searches,4,"moving link reused an old search");
+    lua.load(r#"
+        limb.Parent=workspace
+        assert(route(math.huge).Status==Enum.PathStatus.NoPath)
+        limb.Parent=rig
+        assert(route(math.huge).Status==Enum.PathStatus.Success)
         floor.Material=Enum.Material.Ice
         floor.Transparency=0
         assert(route(math.huge).Status==Enum.PathStatus.NoPath)
@@ -787,7 +818,11 @@ fn compute_route(
     let key = (wkey,id.to_owned());
     let (params,shared) = {
         let mut state = reg.borrow_mut();
-        if state.query_epoch != ctx.borrow().nodes.nonvisual_epoch() {
+        let world = ctx.borrow();
+        if !state.queries.is_empty() && state.query_epoch != world.nodes.nonvisual_epoch()
+            && !state.query_cursor.is_some_and(|(cursor, header)|
+                monitor::only_character_changes(&world, cursor, header))
+        {
             state.queries.clear();
         }
         let params = state.paths.get(&key)
@@ -829,11 +864,14 @@ fn compute_route(
     }
     {
         let mut state = reg.borrow_mut();
-        state.query_epoch = ctx.borrow().nodes.nonvisual_epoch();
+        let world = ctx.borrow();
+        state.query_epoch = world.nodes.nonvisual_epoch();
         if status == PathStatusKind::Success {
             if state.queries.len() == MAX_RECENT_QUERIES { state.queries.remove(0); }
             state.queries.push(RouteQuery { key,start,finish,max_distance,smooth });
         }
+        state.query_cursor = (!state.queries.is_empty())
+            .then(|| (world.nodes.sync_cursor(), world.nodes.header_mark()));
     }
     if changed {
         world::emit_property_changed(lua, ctx, id, "Status")?;
