@@ -70,14 +70,18 @@ pub(super) fn clip(poly: &mut [V; 10], count: usize, normal: V, limit: f64) -> u
 
 // Sort on the widest axis. Prefix maxima keep long triangles in range
 // even when shorter triangles end earlier. Small patches stay unsorted.
-struct SupportIndex {
+struct SupportIndex<'a> {
+    triangles: &'a [[V;3]],
     axis: usize,
+    secondary: usize,
     spans: Vec<(f64,f64,usize)>,
 }
 
-impl SupportIndex {
-    fn new(tris: &[[V;3]]) -> Self {
-        if tris.len()<32 { return Self { axis:0, spans:Vec::new() }; }
+impl<'a> SupportIndex<'a> {
+    fn new(tris: &'a [[V;3]]) -> Self {
+        if tris.len()<32 {
+            return Self { triangles:tris, axis:0, secondary:1, spans:Vec::new() };
+        }
         let mut low = [f64::INFINITY;3];
         let mut high = [f64::NEG_INFINITY;3];
         for p in tris.iter().flatten() {
@@ -88,6 +92,8 @@ impl SupportIndex {
         }
         let width = sub3(high,low);
         let axis = (0..3).max_by(|&a,&b| width[a].total_cmp(&width[b])).unwrap();
+        let secondary = (0..3).filter(|&i| i!=axis)
+            .max_by(|&a,&b| width[a].total_cmp(&width[b])).unwrap();
         let mut spans: Vec<_> = tris.iter().enumerate().map(|(i,t)| {
             let (lo,hi) = Self::span(t,axis);
             (lo,hi,i)
@@ -98,7 +104,7 @@ impl SupportIndex {
             end = end.max(span.1);
             span.1 = end;
         }
-        Self { axis,spans }
+        Self { triangles:tris, axis,secondary,spans }
     }
 
     fn span(t: &[V;3], k:usize) -> (f64,f64) {
@@ -112,7 +118,15 @@ impl SupportIndex {
             let end = self.spans.partition_point(|s| s.0 <= hi+4e-6);
             start..end
         };
-        range.map(|i| self.spans.get(i).map_or(i,|s|s.2))
+        // A row of tiles shares the same primary span. Reject other
+        // columns before charging polygon subtraction or pair clipping.
+        let (lo,hi) = Self::span(tri,self.secondary);
+        range.filter_map(move |i| {
+            let Some(&(_,_,j)) = self.spans.get(i) else { return Some(i) };
+            if j >= count { return None; }
+            let (a,b) = Self::span(&self.triangles[j],self.secondary);
+            (a <= hi+4e-6 && b+4e-6 >= lo).then_some(j)
+        })
     }
 }
 
@@ -136,7 +150,6 @@ fn unique_support(
         pending.push(local);
         for j in index.candidates(&local,i) {
             if pending.is_empty() { break; }
-            if j>=i { continue; }
             let Some(planes) = &covered[j] else { continue };
             budget = budget.checked_sub(pending.len())?;
             for fragment in pending.drain(..) {
@@ -356,11 +369,11 @@ fn support_index_keeps_long_triangles_and_filters_distant_tiles() {
 
 #[test]
 fn sparse_support_grid_preserves_area_with_duplicate_tiles() {
-    let grid = |height: f64| {
+    let grid = |height: f64, side: usize| {
         let mut parts = Vec::new();
-        for i in 0..400 {
-            let x = (i%20) as f64 * 3.;
-            let z = (i/20) as f64 * 3.;
+        for i in 0..side*side {
+            let x = (i%side) as f64 * 3.;
+            let z = (i/side) as f64 * 3.;
             let tile = (0..8).map(|j| [
                 x + if j&1==0 {-0.5} else {0.5},
                 if j&2==0 {0.} else {height},
@@ -372,14 +385,20 @@ fn sparse_support_grid_preserves_area_with_duplicate_tiles() {
         if height < 0. { parts.reverse(); }
         geometry::FixedGeometry::from_hulls(parts)
     };
-    let (top,bottom) = (grid(1.),grid(-1.));
-    let n = [0.,1.,0.];
-    let tiles = unique_support(&bottom,[0.;3],n).expect("sparse grid exhausted union budget");
-    assert_eq!(tiles.len(),800);
-    for (a,b,axis) in [(&top,&bottom,n),(&bottom,&top,scale3(n,-1.))] {
-        let face = mesh_pair_face(a,b,[0.;3],axis);
-        assert!((face.area-400.).abs()<1e-7,"area {}",face.area);
-        assert!(len3(sub3(face.point,[28.5,0.,28.5]))<1e-7);
+    for side in [20,40] {
+        let (top,bottom) = (grid(1.,side),grid(-1.,side));
+        let n = [0.,1.,0.];
+        let tiles = unique_support(&bottom,[0.;3],n).expect("sparse grid exhausted union budget");
+        assert_eq!(tiles.len(),2*side*side);
+        let index = SupportIndex::new(&tiles);
+        let pairs: usize = tiles.iter().map(|t| index.candidates(t,tiles.len()).count()).sum();
+        assert_eq!(pairs,4*side*side);
+        let center = (side-1) as f64 * 1.5;
+        for (a,b,axis) in [(&top,&bottom,n),(&bottom,&top,scale3(n,-1.))] {
+            let face = mesh_pair_face(a,b,[0.;3],axis);
+            assert!((face.area-(side*side) as f64).abs()<1e-7,"area {}",face.area);
+            assert!(len3(sub3(face.point,[center,0.,center]))<1e-7);
+        }
     }
 }
 
