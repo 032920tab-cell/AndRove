@@ -128,6 +128,47 @@ impl Load {
         }
     }
 
+    // Hull clipping emits outward triangles, unlike editable geometry with
+    // arbitrary winding. Work in part space and rotate only the resultant.
+    fn owned_surface(faces:&[[V;3]], density:f64, rot:&[f64;9], offset:V, flow:V, spin:V) -> Option<Self> {
+        let inv=transpose_mat(rot);
+        let flow=mul_mat_vec(&inv,add3(flow,cross3(spin,offset)));
+        let spin=mul_mat_vec(&inv,spin);
+        let offset=mul_mat_vec(&inv,offset);
+        let mut load=Self::default();
+        let mut volume=0.;
+        for face in faces {
+            let [a,b,c]=*face;
+            let cross=cross3(sub3(b,a),sub3(c,a));
+            volume+=dot3(a,cross);
+            if spin==ZERO {
+                // Constant pressure on a translating triangle acts through
+                // its centroid. Back faces need no normalization.
+                let incoming=dot3(flow,cross);
+                if incoming<=0. {continue;}
+                let inv_area2=1./dot3(cross,cross);
+                let factor=0.25*density*incoming*incoming*inv_area2;
+                let force=scale3(cross,-factor);
+                let center=add3(offset,scale3(add3(a,add3(b,c)),1./3.));
+                load.force=add3(load.force,force);
+                load.torque=add3(load.torque,cross3(center,force));
+                let weight=factor*len3(cross);
+                load.weight+=weight;
+                load.moment=add3(load.moment,scale3(center,weight));
+            } else {
+                let area=len3(cross);
+                if area>0. {
+                    load.face(density,scale3(cross,area.recip()),face,offset,flow,spin);
+                }
+            }
+        }
+        if !volume.is_finite() || volume<=0. {return None;}
+        load.force=mul_mat_vec(rot,load.force);
+        load.torque=mul_mat_vec(rot,load.torque);
+        load.moment=mul_mat_vec(rot,load.moment);
+        Some(load)
+    }
+
     fn mesh(
         triangles: impl ExactSizeIterator<Item=Option<[V;3]>>,
         density: f64,
@@ -384,13 +425,9 @@ impl Air {
         // Faces are defined about the part origin, but their velocities
         // and torque arms are measured from the moving center of mass.
         let offset = inertia.wedge.map_or(ZERO,|w|scale3(mul_mat_vec(&body.rotation,w.0),-1.));
-        // Borrow the same local-space hull triangles as buoyancy. Transform
-        // one face at a time so a rotating mesh needs no per-step allocation.
+        // The shared hull cache already bounds this surface to 16,384 faces.
         let load = mesh.and_then(|geometry| {
-            let triangles = geometry.water_faces()?.iter().map(|face| {
-                Some(face.map(|point| mul_mat_vec(&body.rotation,point)))
-            });
-            Load::mesh(triangles,air.density,offset,add3(flow,cross3(body.angular,offset)),body.angular)
+            Load::owned_surface(geometry.water_faces()?,air.density,&body.rotation,offset,flow,body.angular)
         }).unwrap_or_else(|| {
             let mut load = Load::default();
             load.primitive(air.density,shape,scale3(size,0.5),body.rotation,offset,flow,body.angular);
@@ -1293,6 +1330,38 @@ mod checks {
         .exec()
         .unwrap();
     }
+    #[test]
+    fn large_owned_mesh_pressure_preserves_gaps_and_spin() {
+        use crate::owned_part_dynamics::JointInertia;
+        use crate::owned_part_poses::PartFrame;
+        let pieces=(0..600).map(|i| {
+            let x=4.*(i as f64-299.5);
+            (0..8).map(|j| std::array::from_fn(|k| {
+                let base=if k==0 {x} else {0.};
+                base+if j & (1<<k)==0 {-1.} else {1.}
+            })).collect()
+        }).collect();
+        let mesh=geometry::FixedGeometry::from_hulls(pieces);
+        let rotation=[0.,0.,1.,0.,1.,0.,-1.,0.,0.];
+        let air=Air::new([20.,0.,0.],0.01,0.);
+        for speed in [0.,0.01] {
+            let mut body=PartFrame{id:1,position:ZERO,rotation,linear:ZERO,angular:[0.,speed,0.]};
+            let mut reference=Load::default();
+            for i in 0..600 {
+                let offset=[0.,0.,-4.*(i as f64-299.5)];
+                reference.primitive(0.01,1,[1.;3],rotation,offset,[-20.,0.,0.],body.angular);
+            }
+            let pressure=Load::owned_surface(mesh.water_faces().unwrap(),0.01,&rotation,
+                ZERO,[-20.,0.,0.],body.angular).unwrap();
+            assert!(len3(sub3(pressure.center(),reference.center()))<1e-8);
+            let h=1./240.;
+            air.apply_owned(&mut body,[2398.,2.,2.],1,600.,
+                JointInertia{diagonal:[1e-9;3],wedge:None},Some(&mesh),h,0.);
+            assert!(len3(sub3(body.linear,scale3(reference.force,h/600.)))<1e-9,"{body:?}");
+            assert!((body.angular[1]-speed-reference.torque[1]*h*1e-9).abs()<1e-10,"{body:?}");
+        }
+    }
+
     #[test]
     fn baked_mesh_pressure_matches_wedge_in_either_winding() {
         let (lua, ctx, _) = tests::setup_world(vec![]);
