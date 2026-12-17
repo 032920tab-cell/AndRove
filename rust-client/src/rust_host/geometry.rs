@@ -1115,7 +1115,7 @@ fn leaves_part(local_normal: [f64; 3], local_direction: [f64; 3]) -> bool {
 }
 /// Physical radii for exact queries. Bounds-only APIs still use the full Size.
 #[inline]
-fn collision_half(half: [f64; 3], shape: i64) -> [f64; 3] {
+pub(super) fn collision_half(half: [f64; 3], shape: i64) -> [f64; 3] {
     match shape {
         0 => [half[0].min(half[1]).min(half[2]); 3],
         2 => {

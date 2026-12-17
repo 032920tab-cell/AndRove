@@ -2999,6 +2999,37 @@ fn navigation_culls_remote_mesh_faces_before_budgeting_local_walls() -> mlua::Re
 }
 
 #[test]
+fn camera_round_parts_match_physical_raycast_radii() -> mlua::Result<()> {
+    let (lua, _) = spatial_test_world(vec![]);
+    lua.load(r#"
+        local cam = Instance.new("Camera", workspace)
+        local part = Instance.new("Part", workspace)
+        part.Anchored = true
+        for _, shape in {Enum.PartType.Ball, Enum.PartType.Cylinder} do
+            part.Shape = shape
+            part.Size = Vector3.new(8, 6, 2)
+            for _, cf in {CFrame.new(), CFrame.new(30,0,0)*CFrame.Angles(.3,.2,.8)} do
+                part.CFrame = cf
+                local function check(x, y, expected)
+                    cam.CFrame = cf*CFrame.new(x,y,6)
+                    cam.Focus = cf*CFrame.new(x,y,-6)
+                    local origin = cam.Focus.Position
+                    local ray = workspace:Raycast(origin, cam.CFrame.Position-origin)
+                    local hits = cam:GetPartsObscuringTarget({origin}, {})
+                    local cutoff = cam:GetLargestCutoffDistance({})
+                    assert(math.abs((ray and 12-ray.Distance or 0)-expected)<.001, "ray")
+                    assert(#hits == (ray and 1 or 0) and hits[1] == (ray and part), "obstruction")
+                    assert(math.abs(cutoff-expected)<.001, "cutoff "..cutoff)
+                end
+                check(0, 2, 0)
+                check(0, .6, 6.8)
+                check(3, 0, shape == Enum.PartType.Cylinder and 7 or 0)
+            end
+        end
+    "#).exec()
+}
+
+#[test]
 fn camera_many_rays_through_dense_opening_keep_late_obstruction() -> mlua::Result<()> {
     let mut vertices = Vec::new();
     let mut faces = Vec::new();

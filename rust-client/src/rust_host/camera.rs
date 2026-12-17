@@ -2226,6 +2226,7 @@ fn ray_primitive_dist(
         return (t.is_finite() && t >= 0. && t <= limit).then_some(t);
     }
     if shape == 0 || shape == 2 {
+        let half = super::geometry::collision_half(half, shape);
         let first = if shape == 2 { 1 } else { 0 };
         let mut a = 0.;
         let mut b = 0.;
