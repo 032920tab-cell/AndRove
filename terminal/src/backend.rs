@@ -399,6 +399,7 @@ pub fn worker(target: Target, options: Options) -> Result<(), String> {
     });
     let start = Instant::now();
     let mut peak = 0;
+    let mut loading = LoadNotice::default();
     let mut ram_budget = headless_luau::memory_budget::GrowingMemoryBudget::default();
     loop {
         let clips = headless_luau::session_control::take_clipboard()
@@ -416,6 +417,9 @@ pub fn worker(target: Target, options: Options) -> Result<(), String> {
         let rss = ram_budget.sample_process();
         peak = peak.max(rss.unwrap_or(0));
         let mut sample = control.telemetry();
+        if let Some(message) = loading.observe(&sample) {
+            control.emit(json!({"kind":"notice","message":message}));
+        }
         sample["elapsed_seconds"] = json!(start.elapsed().as_secs_f64());
         sample["rss_bytes"] = json!(rss);
         sample["peak_sampled_rss_bytes"] = json!(peak);
@@ -648,6 +652,42 @@ fn join_session(
 }
 
 #[cfg(any(feature = "embedded-worker", test))]
+#[derive(Default)]
+struct LoadNotice {
+    last: Option<&'static str>,
+    elapsed: f64,
+    was_ready: bool,
+}
+
+#[cfg(any(feature = "embedded-worker", test))]
+impl LoadNotice {
+    fn observe(&mut self, sample: &Value) -> Option<&'static str> {
+        if sample["phase"] != "connected" {
+            *self = Self::default();
+            return None;
+        }
+        let seconds = sample["connected_seconds"].as_f64()?;
+        // Short teleports can skip the intermediate phase between samples.
+        if seconds < self.elapsed {
+            *self = Self::default();
+        }
+        self.elapsed = seconds;
+        self.was_ready |= sample["luau_ready"] == true;
+        if seconds < 10. || self.was_ready {
+            return None;
+        }
+        let message = match sample["load_stage"].as_str()? {
+            "globals" => "Connected. Waiting for the first world data.",
+            "world" => "Connected. Waiting for initial world replication to finish.",
+            "local_player" => "World received. Waiting for the local player.",
+            "runtime" => "World and local player received. Waiting for Luau to start.",
+            _ => return None,
+        };
+        (self.last.replace(message) != Some(message)).then_some(message)
+    }
+}
+
+#[cfg(any(feature = "embedded-worker", test))]
 fn runtime_error(engine: &Value) -> Value {
     ["error", "ingest_error"].into_iter()
         .find_map(|key| engine[key].as_str().filter(|s| !s.trim().is_empty()))
@@ -658,6 +698,22 @@ fn runtime_error(engine: &Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn slow_load_notices_follow_stage_changes_and_reset_on_teleport() {
+        let mut loading = LoadNotice::default();
+        let sample = |s, stage, ready| json!({"phase":"connected","connected_seconds":s,
+            "load_stage":stage,"luau_ready":ready});
+        assert!(loading.observe(&sample(9,"world",false)).is_none());
+        for stage in ["globals","world","local_player","runtime"] {
+            assert!(loading.observe(&sample(10,stage,false)).is_some());
+            assert!(loading.observe(&sample(10,stage,false)).is_none());
+        }
+        assert!(loading.observe(&sample(11,"ready",true)).is_none());
+        assert!(loading.observe(&sample(13,"runtime",false)).is_none());
+        assert!(loading.observe(&sample(1,"world",false)).is_none());
+        assert!(loading.observe(&sample(10,"world",false)).is_some());
+    }
+
     #[test]
     fn worker_retains_bounded_vm_and_ingest_errors() {
         assert_eq!(runtime_error(&json!({"error":null,"ingest_error":"delta rejected"})), "delta rejected");

@@ -1464,6 +1464,8 @@ pub struct LiveRuntime {
     class_parents: Value,
     job_id: String,
     initialized: bool,
+    load_dashboard: Option<crate::dashboard::DashboardControl>,
+    load_stage: &'static str,
     local_player: Option<String>,
     initial_ready: bool,
     submitted: u64,
@@ -1566,6 +1568,10 @@ impl LiveRuntime {
         let physics_for_vm = physics_feedback.clone();
         let remote_server = Arc::new(Mutex::new(RemoteServerState::default()));
         let server_for_vm = remote_server.clone();
+        let load_dashboard = config.dashboard.clone();
+        if let Some(control) = &load_dashboard {
+            control.update(json!({"load_stage":"globals"}));
+        }
         let owner = thread::Builder::new()
             .name("rove-live-vm".into())
             .spawn(move || {
@@ -1600,6 +1606,8 @@ impl LiveRuntime {
             class_parents,
             job_id,
             initialized: false,
+            load_dashboard,
+            load_stage: "globals",
             local_player: None,
             initial_ready: false,
             submitted: 0,
@@ -1730,6 +1738,15 @@ impl LiveRuntime {
         ready: bool,
         local_player: Option<String>,
     ) -> Result<(), String> {
+        // The tag can arrive on an otherwise empty receipt before the
+        // local player exists. Publish that transition before no-op filtering.
+        let stage = if !ready { "world" } else if local_player.is_none() { "local_player" } else { "runtime" };
+        if self.load_stage != stage {
+            self.load_stage = stage;
+            if let Some(control) = &self.load_dashboard {
+                control.update(json!({"load_stage":stage}));
+            }
+        }
         let ready = ready && local_player.is_some();
         let session_stats = self.session_rtt.statistics();
         if !self.initialized {

@@ -7359,6 +7359,36 @@ mod runtime_tests {
     }
 
     #[test]
+    fn dashboard_tracks_both_world_and_player_arrival_orders() {
+        let dashboard = crate::dashboard::DashboardControl::new();
+        for player_first in [false, true] {
+            let mut world = engine_world();
+            let config = RuntimeConfig::interactive(32, dashboard.clone()).unwrap();
+            world.engine = Some(LiveRuntime::new(config, "fixture".into()).unwrap());
+            assert_eq!(dashboard.telemetry()["load_stage"], "globals");
+            world.ingest(&fixture_globals()).unwrap();
+            assert_eq!(dashboard.telemetry()["load_stage"], "world");
+            let player = fixture_create(3, 2, &42f64.to_le_bytes(), 2);
+            let tag = [131, 16, 13, 0, 0, 0, 0];
+            world.ingest(if player_first { &player } else { &tag }).unwrap();
+            assert_eq!(dashboard.telemetry()["load_stage"], if player_first { "world" } else { "local_player" });
+            assert!(!dashboard.ready());
+            world.ingest(if player_first { &tag } else { &player }).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while !dashboard.ready() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(dashboard.ready());
+            assert_eq!(dashboard.telemetry()["load_stage"], "ready");
+            let report = world.finish_engine().unwrap();
+            assert_eq!(report["ok"], true);
+            assert_eq!(report["local_player_bound"], true);
+            assert_eq!(report["initial_replication_complete"], true);
+            assert!(!dashboard.ready());
+        }
+    }
+
+    #[test]
     fn live_world_drives_one_persistent_vm_with_late_local_player_and_ordered_events() {
         let mut world = engine_world();
         let source = r#"

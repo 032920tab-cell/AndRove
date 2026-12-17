@@ -154,7 +154,13 @@ impl DashboardControl {
             .lock()
             .map(|s| Value::Object(s.telemetry.clone()))
             .unwrap_or_else(|_| json!({}));
-        result["luau_ready"] = json!(self.ready());
+        let ready = self.ready();
+        result["luau_ready"] = json!(ready);
+        if ready {
+            if let Some(stage) = result.get_mut("load_stage") {
+                *stage = json!("ready");
+            }
+        }
         result
     }
     pub fn emit(&self, mut event: Value) {
