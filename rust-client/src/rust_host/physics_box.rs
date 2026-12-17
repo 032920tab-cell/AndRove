@@ -68,7 +68,7 @@ pub(super) fn clip(poly: &mut [V; 10], count: usize, normal: V, limit: f64) -> u
     len
 }
 
-// Sort on the widest axis. Prefix maxima keep long triangles in range
+// Sort where triangle centers spread out. Prefix maxima keep long triangles in range
 // even when shorter triangles end earlier. Small patches stay unsorted.
 struct SupportIndex<'a> {
     triangles: &'a [[V;3]],
@@ -84,10 +84,12 @@ impl<'a> SupportIndex<'a> {
         }
         let mut low = [f64::INFINITY;3];
         let mut high = [f64::NEG_INFINITY;3];
-        for p in tris.iter().flatten() {
+        for t in tris {
             for i in 0..3 {
-                low[i] = low[i].min(p[i]);
-                high[i] = high[i].max(p[i]);
+                let (lo,hi) = Self::span(t,i);
+                let center = (lo+hi)*0.5;
+                low[i] = low[i].min(center);
+                high[i] = high[i].max(center);
             }
         }
         let width = sub3(high,low);
@@ -228,59 +230,71 @@ pub(super) fn translated_mesh_pair_face(
     let (mut indexed,mut streamed) = if target.contact_piece_count() > source.contact_piece_count() {
         (a,b)
     } else { (b,a) };
-    // Raw piece counts can overestimate the number of coplanar triangles
-    // in a small footprint. Try the other side once if that estimate fails.
-    'attempts: for attempt in 0..2 {
-        let (mesh,origin,axis,region) = indexed;
-        fixed.clear();
-        for tri in support_triangles(mesh,origin,axis,region) {
-            let local = tri.map(|p|sub3(p,origin));
-            if local.iter().any(|&p|dot3(p,normal).abs()>2e-6) {continue;}
-            if fixed.len()==4096 {
-                if attempt==1 {return fallback;}
-                std::mem::swap(&mut indexed,&mut streamed);
-                continue 'attempts;
-            }
-            fixed.push(local);
-        }
-        break;
-    }
-    if fixed.is_empty() {return fallback;}
-    let index = SupportIndex::new(&fixed);
     let mut budget=65536usize;
     let mut area=0.;
     let mut moment=[0.;3];
-    let (mesh,origin,axis,region) = streamed;
-    for tri in support_triangles(mesh,origin,axis,region) {
-        let tri=tri.map(|p|sub3(p,origin));
-        if tri.iter().any(|&p|dot3(p,normal).abs()>2e-6) {continue;}
-        for i in index.candidates(&tri,fixed.len()) {
-            if budget==0 {return fallback;}
-            budget-=1;
-            let clipper = &fixed[i];
-            let mut poly=[[0.;3];10];
-            poly[..3].copy_from_slice(&tri);
-            let mut count=3;
-            for i in 0..3 {
-                let a=clipper[i];
-                let edge=sub3(clipper[(i+1)%3],a);
-                let mut out=cross3(edge,normal);
-                let side=dot3(out,sub3(clipper[(i+2)%3],a));
-                if side.abs()<1e-14 {count=0;break;}
-                if side>0. {out=scale3(out,-1.);}
-                count=clip(&mut poly,count,out,dot3(out,a));
-                if count<3 {break;}
-            }
-            for i in 2..count {
-                let (a,b,c)=(poly[0],poly[i-1],poly[i]);
-                let weight=0.5*dot3(normal,cross3(sub3(b,a),sub3(c,a))).abs();
-                moment=add3(moment,scale3(add3(a,add3(b,c)),weight/3.));
-                area+=weight;
+    let coplanar = |(mesh,origin,axis,region)| {
+        support_triangles(mesh,origin,axis,region).filter_map(move |tri| {
+            let local = tri.map(|p|sub3(p,origin));
+            local.iter().all(|&p|dot3(p,normal).abs()<=2e-6).then_some(local)
+        })
+    };
+    let mut triangles = coplanar(indexed).peekable();
+    fixed.extend(triangles.by_ref().take(4096));
+    if triangles.peek().is_some() {
+        // The smaller mesh can have more triangles on the contact plane.
+        std::mem::swap(&mut indexed,&mut streamed);
+        triangles = coplanar(indexed).peekable();
+        fixed.clear();
+        fixed.extend(triangles.by_ref().take(4096));
+    }
+    // If neither side fits, retain one batch and replay the other side.
+    // Bound replays independently of the shared pair-clipping budget.
+    for batch in 0..4 {
+        if fixed.is_empty() {return fallback;}
+        let index = SupportIndex::new(&fixed);
+        for tri in coplanar(streamed) {
+            if !accumulate_patch(&index,tri,normal,&mut budget,&mut area,&mut moment) {
+                return fallback;
             }
         }
+        if triangles.peek().is_none() {break;}
+        if batch==3 {return fallback;}
+        fixed.clear();
+        fixed.extend(triangles.by_ref().take(4096));
     }
     if area<=1e-12 {return fallback;}
     summaries::Face{point:add3(point,scale3(moment,area.recip())),area,..fallback}
+}
+
+fn accumulate_patch(index: &SupportIndex<'_>, tri: [V;3], normal: V,
+    budget: &mut usize, area: &mut f64, moment: &mut V) -> bool {
+    let fixed = index.triangles;
+    for i in index.candidates(&tri,fixed.len()) {
+        if *budget==0 {return false;}
+        *budget-=1;
+        let clipper = &fixed[i];
+        let mut poly=[[0.;3];10];
+        poly[..3].copy_from_slice(&tri);
+        let mut count=3;
+        for i in 0..3 {
+            let a=clipper[i];
+            let edge=sub3(clipper[(i+1)%3],a);
+            let mut out=cross3(edge,normal);
+            let side=dot3(out,sub3(clipper[(i+2)%3],a));
+            if side.abs()<1e-14 {count=0;break;}
+            if side>0. {out=scale3(out,-1.);}
+            count=clip(&mut poly,count,out,dot3(out,a));
+            if count<3 {break;}
+        }
+        for i in 2..count {
+            let (a,b,c)=(poly[0],poly[i-1],poly[i]);
+            let weight=0.5*dot3(normal,cross3(sub3(b,a),sub3(c,a))).abs();
+            *moment=add3(*moment,scale3(add3(a,add3(b,c)),weight/3.));
+            *area+=weight;
+        }
+    }
+    true
 }
 
 // A convex sweep gives one witness, which need not be near the center
@@ -404,7 +418,14 @@ fn dense_floor_contact_streams_larger_side_in_either_order() {
         let j = 2*i;
         if i>0 { faces.extend([[j-2,j-1,j],[j,j-1,j+1]]); }
     }
-    let floor = geometry::FixedGeometry::test_triangles(vertices,faces);
+    let floor = geometry::FixedGeometry::test_triangles(vertices.clone(),faces.clone());
+    faces.reverse();
+    let other = geometry::FixedGeometry::test_triangles(vertices,faces);
+    for dx in [-0.125,0.,0.125] {
+        let patch = translated_mesh_pair_face(&floor,&other,[0.;3],[0.,1.,0.],[dx,0.,0.]);
+        assert!((patch.area-2.*(2.-dx.abs())).abs()<1e-7,"area {}",patch.area);
+        assert!(len3(sub3(patch.point,[dx*0.5,0.,0.]))<1e-7);
+    }
     // More triangles than the floor overall, but only two within the
     // footprint. The first estimate chooses the floor and must retry.
     let mut verts = vec![[-1.,0.,-1.],[-1.,0.,1.],[1.,0.,1.],[1.,0.,-1.]];
