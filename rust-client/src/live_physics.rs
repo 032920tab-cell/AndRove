@@ -2105,6 +2105,29 @@ impl ColliderMemo {
         }
     }
 
+    // A constraint may arrive before either attachment. Keep the unresolved
+    // ID in the same reverse index so its creation retries just those links.
+    fn index_socket_links(
+        links_by_node: &mut HashMap<Arc<str>, Vec<Arc<str>>, foldhash::fast::RandomState>,
+        view: &WorldView, parents: &HashMap<String,String>, node: &ReadOnlyNode,
+    ) {
+        for key in ["Attachment0","Attachment1"] {
+            let Some(endpoint) = received_reference(node.property(key)) else { continue };
+            let mut current = endpoint.as_str();
+            for _ in 0..256 {
+                let ancestor = view.read_only_node(current);
+                if ancestor.as_ref().is_some_and(|a| matches!(a.class_name(),"Workspace"|"WorldModel")
+                    || is_base_part_class(parents,a.class_name())) { break; }
+                let id = ancestor.as_ref().map_or_else(|| Arc::from(current), |a| a.shared_id());
+                let links = links_by_node.entry(id).or_default();
+                if links.last().is_some_and(|id| id.as_ref()==node.id()) { break; }
+                links.push(node.shared_id());
+                let Some(parent) = view.parent(current) else { break };
+                current = parent;
+            }
+        }
+    }
+
     fn queue_socket_links(&mut self, id: &str) -> bool {
         let Some(links) = self.socket_links.get(id) else { return true };
         if self.pending_links.len() + links.len() > 4096 { return false; }
@@ -2137,6 +2160,9 @@ impl ColliderMemo {
             let reindex = socket_link(node.class_name()) && previous.is_none_or(|w| !w.record.is(&node));
             if !changed && (old != offset.as_ref() || reindex) {
                 changed = old.into_iter().chain(offset.as_ref()).any(|link| self.link_moves_floor(link));
+            }
+            if !changed && reindex {
+                Self::index_socket_links(&mut self.socket_links,view,parents,&node);
             }
             self.welds.insert(node.shared_id(), WeldMemo {
                 record: node.record_mark(),
@@ -2808,22 +2834,7 @@ fn received_surfaces_near(
             }
             entry.stamp = stamp;
             if socket_link(node.class_name()) {
-                // A shared bone may drive several decks. Keep the path even
-                // while detached so a later reparent can restore the link.
-                for key in ["Attachment0","Attachment1"] {
-                    let Some(endpoint) = received_reference(node.property(key)) else { continue };
-                    let mut current = endpoint.as_str();
-                    for _ in 0..256 {
-                        let Some(ancestor) = view.read_only_node(current) else { break };
-                        if matches!(ancestor.class_name(),"Workspace"|"WorldModel")
-                            || is_base_part_class(parents,ancestor.class_name()) { break; }
-                        let links = memo.socket_links.entry(ancestor.shared_id()).or_default();
-                        if links.last().is_some_and(|id| id.as_ref()==node.id()) { break; }
-                        links.push(node.shared_id());
-                        let Some(parent) = view.parent(current) else { break };
-                        current = parent;
-                    }
-                }
+                ColliderMemo::index_socket_links(&mut memo.socket_links,view,parents,&node);
             }
             if let (Some(character), "Weld", rove_client_core::world::ReadOnlyField::Value(seat)) =
                 (exclude_character, node.class_name(), node.parent())
@@ -3713,6 +3724,11 @@ impl LocalPrediction {
                                     self.cached_colliders = None;
                                 }
                                 memo.seat_mount = None;
+                            }
+                        }
+                        Some("create") if !memo.socket_links.is_empty() => {
+                            if let Some(id) = action["node"]["id"].as_str() {
+                                if !memo.queue_socket_links(id) { self.cached_colliders = None; }
                             }
                         }
                         Some("remove") => {
@@ -5555,6 +5571,46 @@ mod tests {
                 assert_eq!(p.collider_builds,1);
             } else {
                 assert!(frame.velocity[1]<0., "{target}: {frame:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn streamed_socket_endpoints_restore_landing_before_the_next_scan() {
+        use serde_json::json;
+        for class in ["RigidConstraint","AnimationConstraint"] {
+            for initial in [true,false] {
+                let mut source = received_world(7.).to_snapshot();
+                let nodes = source["nodes"].as_array_mut().unwrap();
+                nodes.iter_mut().find(|n| n["id"]=="1:6").unwrap()["properties"]["CFrame"]["$cframe"]["position"] = json!([0,3,0]);
+                let deck = nodes.iter_mut().find(|n| n["id"]=="1:7").unwrap();
+                deck["properties"]["Anchored"] = json!(false);
+                deck["properties"]["CFrame"]["position"] = json!([100,-0.5,0]);
+                nodes.push(json!({"id":"hub","class_name":"Part","parent":"1:4","properties":{
+                    "Anchored":true,"CanCollide":false,"CFrame":{"position":[0,-0.5,0],"rotation_id":2}}}));
+                let link = json!({"id":"link","class_name":class,"parent":"hub","properties":{
+                    "IsKinematic":true,"Attachment0":{"$ref":"socket"},"Attachment1":{"$ref":"deck_socket"}}});
+                if initial { nodes.push(link.clone()); }
+                let mut world = rove_client_core::world::WorldStore::from_snapshot(&source).unwrap();
+                let mut p = LocalPrediction::default();
+                let parents = test_parents();
+                p.advance(&world.view(),&parents,"1:2",42,7,true,&[],1.).unwrap();
+                for (seq,node) in [
+                    (11,link),
+                    (12,json!({"id":"socket","class_name":"Attachment","parent":"hub","properties":{}})),
+                    (13,json!({"id":"unused","class_name":"Attachment","parent":"hub","properties":{}})),
+                    (14,json!({"id":"deck_socket","class_name":"Attachment","parent":"1:7","properties":{}})),
+                ] {
+                    if initial && seq==11 { continue; }
+                    let actions = json!([{"kind":"create","sequence":seq,"node":node}]);
+                    world.apply_delta(&json!({"version":1,"delta":true,"sequence":seq,"actions":actions})).unwrap();
+                    p.observe_replication(&make_session_record(131,seq,actions));
+                    p.advance(&world.view(),&parents,"1:2",42,7,true,&[],1.+(seq-10) as f64*0.01).unwrap();
+                    let hit = p.geometry.raycast([0.,4.,0.],[0.,-1.,0.],10.,&mut Vec::new());
+                    assert_eq!(hit.is_some(),seq==14,"{class} initial={initial} seq={seq}");
+                    assert_eq!(p.collider_builds,if seq==14 {2} else {1});
+                }
+                assert!(p.advance(&world.view(),&parents,"1:2",42,7,true,&[],1.14).unwrap().unwrap().grounded);
             }
         }
     }
