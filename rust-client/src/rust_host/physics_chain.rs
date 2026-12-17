@@ -700,7 +700,9 @@ impl Chains {
                 break;
             };
             let error = sign * (dist - target);
-            if dist < 1e-8 {
+            // A small gap still determines the direction of the whole
+            // span. Sequential projection can flip the next compressed link.
+            if dist == 0. {
                 break;
             }
             let axis = scale3(delta, sign / dist);

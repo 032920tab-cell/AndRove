@@ -206,7 +206,7 @@ pub(super) fn project(
     }
     let delta = sub3(q, p);
     let dist = len3(delta);
-    let dir = if dist > 1e-9 {
+    let dir = if dist > 0. {
         scale3(delta, 1. / dist)
     } else {
         col0(&r)

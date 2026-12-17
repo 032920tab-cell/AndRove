@@ -9838,6 +9838,62 @@ fn taut_rope_releases_without_unloading_the_supporting_chain() {
 }
 
 #[test]
+fn tiny_gap_uses_separation_not_attachment_orientation() {
+    run(r#"
+        p.Anchored=true
+        local q,b=body(-5e-11)
+        local rod=Instance.new("RodConstraint",q)
+        rod.Attachment0,rod.Attachment1=a,b
+        rod.Length=3
+        local r,c=body(5e-11)
+        local rope=Instance.new("RopeConstraint",r)
+        rope.Attachment0,rope.Attachment1=a,c
+        rope.Length,rope.WinchTarget=5,3
+        rope.WinchSpeed,rope.WinchForce,rope.WinchResponsiveness=10,48,50
+        rope.WinchEnabled=true
+        step()
+        near(q.Position-p.Position,v(-3,0,0),"rod direction")
+        near(r.AssemblyLinearVelocity,v(.1,0,0),"winch direction")
+    "#)
+}
+
+#[test]
+fn compressed_chain_expands_without_flipping_links() {
+    run(r#"
+        p.Anchored=true
+        for _,class in {"SpringConstraint","RodConstraint","Mixed"} do
+            local last,parts=a,{}
+            for i=1,10 do
+                local link=if class=="Mixed" then math.ceil(i/2) else i
+                local q,b=body(link*5e-11)
+                local kind=if class~="Mixed" then class
+                    elseif i%2==0 then "BallSocketConstraint" else "RodConstraint"
+                local j=Instance.new(kind,q)
+                if kind=="SpringConstraint" then
+                    j.MaxLength,j.MinLength=4,2
+                    j.LimitsEnabled,j.Stiffness,j.Damping=true,0,0
+                elseif kind=="RodConstraint" then
+                    j.Length=2
+                end
+                if i%2==0 then
+                    j.Attachment0,j.Attachment1=b,last
+                else
+                    j.Attachment0,j.Attachment1=last,b
+                end
+                parts[i],last=q,b
+            end
+            step()
+            for i,q in parts do
+                local link=if class=="Mixed" then math.ceil(i/2) else i
+                near(q.Position-p.Position,v(link*2,0,0),class.." link "..i)
+                near(q.AssemblyLinearVelocity,Vector3.zero)
+                q:Destroy()
+            end
+        end
+    "#)
+}
+
+#[test]
 fn spring_stops_carry_long_chains_in_compression_and_tension() {
     run(r#"
         workspace.Gravity = 60
