@@ -649,7 +649,15 @@ fn collision_group_matrix_filters_overlap_and_sweep_candidates() {
         r#"
         local source=Instance.new("Part",workspace); source.Size=Vector3.new(2,2,2); source.CFrame=CFrame.new()
         local target=Instance.new("Part",workspace); target.Size=source.Size; target.CFrame=CFrame.new(10,0,0)
-        target.CollisionGroup="Ghost"
+        target.CollisionGroupId=1
+        assert(target.CollisionGroup=="Ghost" and target.CollisionGroupId==1)
+        target.CollisionGroupId=0
+        assert(target.CollisionGroup=="Default" and target.CollisionGroupId==0)
+        target.CollisionGroupId=4
+        assert(target.CollisionGroupId==4)
+        target.CollisionGroup="Default"
+        assert(target.CollisionGroupId==0)
+        target.CollisionGroupId=1
         local p=RaycastParams.new()
         assert(workspace:Shapecast(source,Vector3.new(20,0,0),p)==nil)
         p.CollisionGroup="Ghost"

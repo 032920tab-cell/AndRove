@@ -3440,6 +3440,9 @@ fn clear_received_property_override(node: &mut Node, key: &str) {
         node.local_overrides.remove("__HumanoidStateFeedback");
     }
     node.local_overrides.remove(key);
+    if matches!(key, "CollisionGroup" | "CollisionGroupReplicate") {
+        node.local_overrides.remove("CollisionGroupId");
+    }
     if let Some(canonical) = super::world_aliases::canonical_key(&node.class_name, key) {
         node.local_overrides.remove(canonical);
     }
@@ -6605,6 +6608,14 @@ fn set_property_value_watched(
     value: Json,
     watch_derived: bool,
 ) -> mlua::Result<()> {
+    let value = if key == "CollisionGroupId" && is_a(ctx,id,"BasePart") {
+        let number = value.as_f64().filter(|v| v.is_finite())
+            .ok_or_else(|| mlua::Error::RuntimeError("CollisionGroupId must be numeric".into()))? as i32;
+        if let Some(name) = super::geometry::group_name_for_id(ctx,id,number.into())? {
+            return set_property(lua,ctx,id,"CollisionGroup",Json::String(name));
+        }
+        json!(number)
+    } else { value };
     if key == "BrickColor" && is_a(ctx, id, "BasePart") {
         return set_property(
             lua,
@@ -6835,7 +6846,11 @@ fn set_property_value_watched(
     } else {
         // Header fields are unchanged: an untouched received record keeps its
         // shared form and gains only this data.
-        world.nodes.data_mut(id).unwrap().local_overrides.insert_ref(key, &value);
+        let data = world.nodes.data_mut(id).unwrap();
+        if key == "CollisionGroup" {
+            data.local_overrides.remove("CollisionGroupId");
+        }
+        data.local_overrides.insert_ref(key, &value);
     }
     // Capturing split/join motion can cache the pre-write graph again.
     // Observers, including live mass selectors, need the new components.

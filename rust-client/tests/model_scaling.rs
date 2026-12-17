@@ -273,18 +273,21 @@ fn saved_studio_745_physics_reference_matches_all_three_scales() {
     let mut checks = 0;
     for case in reference["cases"].as_array().unwrap() {
         let class = case["class"].as_str().unwrap();
-        // The Part capture includes read-only assembly-derived fields, covered
-        // by the mass, bounds and linear/angular velocity regressions instead.
-        if class == "Part" {
-            continue;
-        }
         let empty = serde_json::Map::new();
         let properties = case["properties"].as_object().unwrap_or(&empty);
         let mut source=format!("{SETUP}\nm.WorldPivot=CFrame.new();local p=part();local object=Instance.new({class:?},m)\n");
+        if class == "Part" {
+            // Recreate the probe's primary pivot. Position and both Euler
+            // aliases are outputs of the captured CFrame, not extra inputs.
+            source.push_str("p.CFrame=CFrame.new(3,5,7);m.PrimaryPart=p\n");
+        }
         if class == "Humanoid" {
             source.push_str("object.AutomaticScalingEnabled=false\n");
         }
         for (name, p) in properties {
+            if class == "Part" && matches!(name.as_str(),"Position"|"Orientation"|"Rotation") {
+                continue;
+            }
             source.push_str(&format!(
                 "object[{name:?}]={}\n",
                 lua_value(&p["before"], p["type"].as_str().unwrap())
@@ -310,5 +313,5 @@ fn saved_studio_745_physics_reference_matches_all_three_scales() {
         }));
         assert!(result.is_ok(), "Studio case {class} failed");
     }
-    assert!(checks >= 450, "{checks} checks");
+    assert_eq!(checks, 540);
 }

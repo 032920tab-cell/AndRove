@@ -6025,6 +6025,12 @@ fn can_collide_with(
         a.mask & (1u32 << b.id) != 0 && b.mask & (1u32 << a.id) != 0,
     )]))
 }
+pub(super) fn group_name_for_id(ctx: &WorldRef, id: &str, number: i64) -> mlua::Result<Option<String>> {
+    if number == 0 { return Ok(Some("Default".into())); }
+    Ok(group_table(ctx,id)?.rows.into_iter()
+        .find(|row| i64::from(row.id) == number).map(|row| row.name))
+}
+
 fn collision_group_id_getter(
     _lua: &Lua,
     ctx: &WorldRef,
@@ -6033,6 +6039,11 @@ fn collision_group_id_getter(
 ) -> mlua::Result<Option<Value>> {
     if key != "CollisionGroupId" || !world::is_a(ctx, id, "BasePart") {
         return Ok(None);
+    }
+    // Studio retains explicitly assigned IDs even without a named row.
+    if let Some(number) = ctx.borrow().nodes.get(id)
+        .and_then(|n| n.local_overrides.get(key).and_then(Json::as_i64)) {
+        return Ok(Some(Value::Integer(number)));
     }
     let name = world::get_property(ctx, id, "CollisionGroup")
         .ok()
