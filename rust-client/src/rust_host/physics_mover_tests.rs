@@ -4960,6 +4960,63 @@ fn loads_follow_active_endpoint_modes_not_just_socket_ids() {
 }
 
 #[test]
+fn internal_welds_retire_loads_without_erasing_direction_only_forces() {
+    run(r#"
+        local q,b=body(10)
+        local middle=body(5)
+        local unrelated=body(30)
+        local function joint(class)
+            local d=Instance.new(class,p)
+            d.Attachment0,d.Attachment1=a,b
+            return d
+        end
+        local line=joint("LineForce")
+        line.Magnitude=50
+        line.ReactionForceEnabled=true
+        local spin=joint("AngularVelocity")
+        spin.RelativeTo=Enum.ActuatorRelativeTo.Attachment1
+        spin.ReactionTorqueEnabled=true
+        spin.AngularVelocity=v(0,50,0)
+        spin.MaxTorque=30
+        local push=joint("VectorForce")
+        push.RelativeTo=Enum.ActuatorRelativeTo.Attachment1
+        push.Force=v(0,10,0)
+        local function weld(left,right)
+            local w=Instance.new("WeldConstraint",workspace)
+            w.Part0,w.Part1=left,right
+            return w
+        end
+        weld(p,middle)
+        local link=weld(middle,q)
+        link.Enabled=false
+        step()
+        local function check(scale)
+            for i=0,1 do
+                local sign=if i==0 then 1 else -1
+                assert(math.abs(line:GetDebugAppliedForce(i).Magnitude-50*scale)<.001,"line "..i)
+                local t=spin:GetDebugAppliedTorque(i)
+                assert(math.abs(t.Magnitude-30*scale)<.001 and t.Y*sign>=0,"spin "..i)
+            end
+            assert(math.abs(push:GetDebugAppliedForce(0).Magnitude-10)<.001,"direction only")
+        end
+        check(1)
+        link.Enabled=true
+        check(0)
+        link.Enabled=false
+        check(0)
+        step()
+        check(1)
+        -- No debug getter between the weld and the unrelated step.
+        link.Enabled=true
+        workspace:StepPhysics(1/60,{unrelated})
+        link.Enabled=false
+        check(0)
+        step()
+        check(1)
+    "#);
+}
+
+#[test]
 fn loads_do_not_transfer_between_sockets_on_the_same_body() {
     run(r#"
         local q,b=body(10)

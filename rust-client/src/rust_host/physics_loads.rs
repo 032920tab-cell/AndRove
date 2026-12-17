@@ -152,6 +152,28 @@ pub(super) fn solve<T>(
     result
 }
 
+// Welding endpoints can invalidate a sample without changing either
+// attachment or its parent. Remove it permanently, even on a filtered
+// step: breaking the weld later cannot restore the old reaction.
+pub(super) fn retire_internal(ctx: &world::WorldRef, state: &mut LocalPhysicsState) {
+    if state.loads.is_empty() {
+        state.load_topology = None;
+        return;
+    }
+    let topology = joint_graph::Graph::topology_mark(ctx);
+    if state.load_topology == Some(topology) { return; }
+    let mut pins = WakePins::default();
+    state.loads.retain(|id, reading| {
+        let Some(other) = reading.second.as_deref() else { return true };
+        // These drives only use the other attachment as a coordinate frame.
+        if matches!(ctx.borrow().nodes.class_name(id),Some("VectorForce" | "Torque")) {
+            return true;
+        }
+        !pins.same_body(ctx,&reading.first,other)
+    });
+    state.load_topology = Some(topology);
+}
+
 fn read(
     lua: &Lua,
     ctx: &world::WorldRef,
@@ -183,7 +205,10 @@ fn read(
         return Err(err("constraint does not expose solver loads"));
     }
     let state = ensure_state(lua);
-    let st = state.borrow();
+    let mut st = state.borrow_mut();
+    if st.world_uid == ctx.borrow().uid {
+        retire_internal(ctx,&mut st);
+    }
     let value = st
         .loads
         .get(id)

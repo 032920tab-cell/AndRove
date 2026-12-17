@@ -330,6 +330,7 @@ struct LocalPhysicsState {
     // end the Workspace's contacts, or keep the automatic simulation awake.
     active_touches: HashMap<String, ContactSample>,
     sample_header_epoch: u64,
+    load_topology: Option<(u64,usize)>,
     /// The last world root scan (see `WorkspaceScan`).
     scan: Option<Rc<WorkspaceScan>>,
     /// Geometry sampled once per step, shared across unchanged frames.
@@ -1026,6 +1027,7 @@ impl LocalPhysicsState {
         self.local_owned_humanoids.clear();
         self.active_touches.clear();
         self.sample_header_epoch = u64::MAX;
+        self.load_topology = None;
         self.scan = None;
         self.scene = None;
         self.parts_cursor = None;
@@ -1148,6 +1150,7 @@ fn retire_departed_samples(
     lua: &Lua, ctx: &world::WorldRef, state: &mut LocalPhysicsState,
 ) -> Vec<TouchPair> {
     let mut ended = Vec::new();
+    loads::retire_internal(ctx,state);
     let w = ctx.borrow();
     let epoch = w.nodes.header_epoch();
     if state.sample_header_epoch == epoch { return ended; }
