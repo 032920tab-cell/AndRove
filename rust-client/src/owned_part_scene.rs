@@ -614,8 +614,15 @@ impl MeshPiece {
     }
 
     pub(crate) fn decode(node:&ReadOnlyNode)->Option<Vec<Self>> {
+        Self::from_hulls(Self::source(node)?.as_ref())
+    }
+
+    pub(crate) fn source(node:&ReadOnlyNode)->Option<Arc<crate::physical_config::Hulls>> {
         if !mesh_class(node.class_name()) { return None; }
-        let hulls=collision_hulls(node)?;
+        collision_hulls(node)
+    }
+
+    pub(crate) fn from_hulls(hulls:&crate::physical_config::Hulls)->Option<Vec<Self>> {
         let extent:[f64;3]=std::array::from_fn(|i|hulls.max[i]-hulls.min[i]);
         if extent.iter().any(|&v|v<=1e-9) {return None;}
         hulls.hulls.iter().map(|points|{
