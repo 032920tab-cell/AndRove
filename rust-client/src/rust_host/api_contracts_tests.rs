@@ -2536,11 +2536,12 @@ fn public_user_batches_merge_only_requested_unmasked_profiles() -> Result<()> {
 #[test]
 fn pending_store_searches_and_group_pages_follow_session_changes() -> Result<()> {
     use crate::rust_host::web_lookup::{set_fetch, Fetch, Request};
-    use std::sync::{Arc, Mutex};
-    struct Store(Arc<Mutex<usize>>);
+    use std::sync::{Arc, Condvar, Mutex};
+    struct Store(Arc<Mutex<usize>>, Arc<Condvar>);
     impl Fetch for Store {
         fn fetch(&self, req: &Request) -> std::result::Result<serde_json::Value, String> {
             *self.0.lock().unwrap() += 1;
+            self.1.notify_one();
             if req.url().contains("relationships") { return Err("unavailable".into()); }
             Ok(json!({"creatorStoreAssets":[]}))
         }
@@ -2550,7 +2551,8 @@ fn pending_store_searches_and_group_pages_follow_session_changes() -> Result<()>
     w.borrow_mut().snapshot["client_api"] = json!({"publicStoreSearch":true});
     let requests = Arc::new(Mutex::new(0));
     let guard = requests.lock().unwrap();
-    set_fetch(&lua, Arc::new(Store(requests.clone())));
+    let started = Arc::new(Condvar::new());
+    set_fetch(&lua, Arc::new(Store(requests.clone(), started.clone())));
     lua.load(r#"
         replies={}
         local ins=game:GetService("InsertService")
@@ -2589,7 +2591,14 @@ fn pending_store_searches_and_group_pages_follow_session_changes() -> Result<()>
         p:AdvanceToNextPageAsync()
         assert(p.IsFinished and p:GetCurrentPage()[1].Id==7)
     "#).exec()?;
-    assert_eq!(*requests.lock().unwrap(),5);
+    // Patched session data can satisfy every Lua waiter before the mock
+    // workers acquire the released lock. Observe their starts separately.
+    let (count, _) = started.wait_timeout_while(
+        requests.lock().unwrap(), std::time::Duration::from_secs(2), |n| *n < 5,
+    ).unwrap();
+    let observed = *count;
+    drop(count);
+    assert_eq!(observed, 5);
     Ok(())
 }
 
