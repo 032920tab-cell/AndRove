@@ -672,6 +672,15 @@ impl Pixels {
 }
 
 impl Pixels {
+    pub(super) fn from_video(w: usize, h: usize, hex: &str) -> Option<Self> {
+        let size = w.checked_mul(h)?.checked_mul(4)?;
+        if size == 0 || size > 16 * 1024 * 1024 || hex.len() != size * 2 {
+            return None;
+        }
+        let data = crate::rust_host::values::decode_hex(hex, size).ok()?;
+        Some(Self { w, h, data })
+    }
+
     /// No external encoder or asset fetch. The preview transport is capped,
     /// so downsample only the preview when a noisy image won't fit the frame.
     pub(super) fn preview(&self, max: usize) -> Option<String> {

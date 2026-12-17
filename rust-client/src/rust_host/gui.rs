@@ -6199,6 +6199,7 @@ pub fn render_view(ctx: &WorldRef, parts: bool) -> mlua::Result<Json> {
     // GUI has its own byte budget: a large 3D world must not crowd the
     // screen's GUI out of the frame.
     let mut bytes = 512usize;
+    let mut has_video = false;
     with_layout_scratch(|scratch| {
         collect_layers(ctx, &display_roots(ctx), disp, None, scratch);
         // MAX_GUI limits only the render transport, never selection or hit testing.
@@ -6283,6 +6284,9 @@ pub fn render_view(ctx: &WorldRef, parts: bool) -> mlua::Result<Json> {
                         gui["richTextUnavailable"] = json!(true);
                     }
                 }
+            }
+            if cls == "VideoFrame" {
+                gui["imageTransparency"] = prop(ctx, &id, "Transparency", json!(0));
             }
             if cls == "ImageLabel" && !ctx.borrow().animated_frames.is_empty() {
                 for child in world::children(ctx, &id) {
@@ -6435,6 +6439,7 @@ pub fn render_view(ctx: &WorldRef, parts: bool) -> mlua::Result<Json> {
                 continue;
             };
             bytes += size;
+            has_video |= cls == "VideoFrame";
             frame["gui"].as_array_mut().unwrap().push(gui);
         }
         frame["gui"].as_array_mut().unwrap().reverse();
@@ -6447,7 +6452,10 @@ pub fn render_view(ctx: &WorldRef, parts: bool) -> mlua::Result<Json> {
         }
     }
     super::visual_effects::project(ctx, &mut frame, parts);
-    if ctx.borrow().assets.active() {
+    if !has_video {
+        ctx.borrow().assets.clear_video_preview();
+    }
+    if ctx.borrow().assets.active() || has_video {
         super::editable::project(ctx, &mut frame);
     }
     Ok(frame)

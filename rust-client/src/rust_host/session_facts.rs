@@ -390,6 +390,23 @@ pub(super) fn reader(lua: &Lua, ctx: &WorldRef) -> Result<Function> {
                     ctx.borrow().snapshot.client_api_revision() as i64
                 ));
             }
+            if topic == "video.info" {
+                // Timeline reads must not clone and decode the entire frame array.
+                let Some(uri) = a.as_deref().filter(|s| s.len() <= 512) else {
+                    return Ok(Value::Nil);
+                };
+                let metadata = |clip: &serde_json::Value| json!({
+                    "Width":clip["Width"], "Height":clip["Height"], "TimeLength":clip["TimeLength"]
+                });
+                let supplied = ctx.borrow().snapshot["client_api"]["video"].get(uri).map(metadata);
+                let info = supplied.or_else(|| {
+                    super::super::client_data::lookup(lua, "video", Some(uri), None).as_ref().map(metadata)
+                });
+                return match info {
+                    Some(row) => values::from_json(lua, &row),
+                    None => Ok(Value::Nil),
+                };
+            }
             if topic == "subscription" {
                 let (Some(user), Some(plan)) = (a.as_deref(), b.as_deref()) else { return Ok(Value::Nil) };
                 let Some((active, renewing)) = super::super::client_data::read_subscription(lua, &ctx, user, plan)

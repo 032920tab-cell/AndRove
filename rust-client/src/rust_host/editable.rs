@@ -65,12 +65,18 @@ struct Registry {
 #[derive(Default, Clone)]
 pub(super) struct Assets {
     registry: Rc<Registry>,
+    video_preview: RefCell<Option<Box<preview::VideoCache>>>,
     // Actor forks normally see the same bindings as their root. Share the
     // map until either VM changes a Content property.
     bindings: Rc<HashMap<String, super::small_map::SmallMap<Object>>>,
     compositions: Rc<HashMap<String, Rc<image::Composition>>>,
 }
 impl Assets {
+    #[cfg(test)]
+    pub(super) fn video_preview_is_empty(&self) -> bool {
+        self.video_preview.borrow().is_none()
+    }
+
     pub(super) fn texture_bytes(&self) -> usize {
         self.registry.pixels.get()
     }

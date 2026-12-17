@@ -697,6 +697,51 @@ fn editable_actor_creation_survives_vm_retirement_and_crosses_back_into_a_peer()
 }
 
 #[test]
+fn video_preview_samples_host_pixels_at_playback_time() -> Result<()> {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    use std::io::Read;
+    let (lua, world) = setup()?;
+    world.borrow_mut().snapshot["client_api"] = json!({"video":{
+        "rbxassetid://33":{"Width":1,"Height":1,"TimeLength":1,"Frames":[
+            {"Time":0,"Pixels":{"$buffer_hex":"FF0000FF"}},
+            {"Time":0.5,"Pixels":{"$buffer_hex":"00FF00FF"}}
+        ]}
+    }});
+    lua.load(r#"
+        local root=game:GetService("Players").tester.PlayerGui.Main
+        movie=Instance.new("VideoFrame",root)
+        movie.Size=UDim2.fromOffset(40,40)
+        movie.Video="rbxassetid://33"
+        movie.Transparency=.25
+        second=movie:Clone()
+        second.Parent=root
+    "#).exec()?;
+    let sample = |frame: &serde_json::Value, i: usize| {
+        let item = &frame["gui"][i];
+        let key = item["localImage"].as_str().unwrap();
+        let bytes = STANDARD.decode(frame["localImages"][key].as_str().unwrap()).unwrap();
+        let mut raw = vec![];
+        flate2::read::ZlibDecoder::new(&bytes[41..]).read_to_end(&mut raw).unwrap();
+        raw[1..5].to_vec()
+    };
+    let first = super::gui::render_view(&world, false)?;
+    assert_eq!(first["localImages"].as_object().unwrap().len(), 1);
+    assert_eq!(first["gui"][0]["imageTransparency"], 0.25);
+    assert_eq!(sample(&first, 0), [255,0,0,255]);
+    lua.load("movie:Play()").exec()?;
+    super::playback::step(&lua, &world, 0.5)?;
+    let next = super::gui::render(&world)?;
+    assert_eq!(next["localImages"].as_object().unwrap().len(), 2);
+    let mut colors = [sample(&next,0),sample(&next,1)];
+    colors.sort();
+    assert_eq!(colors, [vec![0,255,0,255],vec![255,0,0,255]]);
+    lua.load("movie:Destroy();second:Destroy()").exec()?;
+    assert!(super::gui::render(&world)?.get("localImages").is_none());
+    assert!(world.borrow().assets.video_preview_is_empty());
+    Ok(())
+}
+
+#[test]
 fn preview_deduplicates_assets_and_updates_changed_channels_only() -> Result<()> {
     use base64::{engine::general_purpose::STANDARD, Engine as _};
     use std::io::Read;

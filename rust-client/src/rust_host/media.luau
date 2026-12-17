@@ -5,16 +5,16 @@ local function key(o)
     if o:IsA("VideoPlayer") then return o.VideoContent.Uri end
     return o.VoiceId.."\0"..o.Text.."\0"..o.Speed.."\0"..o.Pitch
 end
-local function video(uri)
+local function video(uri,infoOnly)
     if not uri then return nil end
     local localMedia=state(game).videos
     if localMedia and localMedia[uri] then return localMedia[uri] end
     if #uri>512 then return nil end
-    return read("video",uri)
+    return read(if infoOnly then "video.info" else "video",uri)
 end
 local function videoInfo(uri)
     if type(uri)~="string" or uri=="" then return end
-    local clip=video(uri)
+    local clip=video(uri,true)
     if type(clip)~="table" or type(clip.TimeLength)~="number"
         or not (clip.TimeLength>0 and clip.TimeLength<math.huge) then return end
     local w,h=clip.Width,clip.Height

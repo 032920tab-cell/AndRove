@@ -6,6 +6,16 @@ const CACHE_LIMIT: usize = 2 * 1024 * 1024;
 const FRAME_LIMIT: usize = 448 * 1024;
 const IMAGE_LIMIT: usize = 320 * 1024;
 
+// Keep at most one compressed sample across renders. Actor forks share
+// the packet until either timeline moves, without retaining decoded pixels.
+#[derive(Clone)]
+pub(super) struct VideoCache {
+    revision: u64,
+    uri: String,
+    index: usize,
+    packet: Rc<str>,
+}
+
 #[derive(Default)]
 pub(super) enum Cache {
     #[default]
@@ -17,6 +27,10 @@ pub(super) enum Cache {
 }
 
 impl Assets {
+    pub(in crate::rust_host) fn clear_video_preview(&self) {
+        self.video_preview.borrow_mut().take();
+    }
+
     fn bound(&self, id: &str, key: &str) -> Option<&Object> {
         self.compositions.get(id).and_then(|stack| stack.output(key))
             .or_else(|| self.bindings.get(id)?.get(key))
@@ -40,6 +54,7 @@ impl Assets {
 }
 #[derive(Default)]
 struct Pack {
+    videos: HashMap<(String, usize), String>,
     remaining: usize,
     seen: HashSet<String>,
     images: serde_json::Map<String, Json>,
@@ -48,6 +63,48 @@ struct Pack {
     work: usize,
 }
 impl Pack {
+    fn video(&mut self, world: &World, id: &str) -> Option<Json> {
+        let uri = world::get_property_from_world(world, id, "Video").ok()?;
+        let uri = uri.as_str().filter(|s| !s.is_empty() && s.len() <= 512)?;
+        let clip = world.snapshot["client_api"]["video"].get(uri)?;
+        let length = clip["TimeLength"].as_f64().filter(|n| *n > 0.)?;
+        let time = world::get_property_from_world(world, id, "TimePosition")
+            .ok().and_then(|t| t.as_f64()).unwrap_or(0.).clamp(0., length);
+        let frames = clip["Frames"].as_array()?;
+        let index = frames.partition_point(|f| f["Time"].as_f64().is_some_and(|t| t <= time))
+            .saturating_sub(1);
+        let frame = frames.get(index)?;
+        let hex = frame["Pixels"]["$buffer_hex"].as_str()?;
+        let dimension = |key: &str| {
+            clip[key].as_f64().filter(|v| v.fract() == 0. && (1.0..=65535.).contains(v))
+                .map(|v| v as usize)
+        };
+        let (w, h) = (dimension("Width")?, dimension("Height")?);
+        let sample = (uri.to_owned(), index);
+        if self.remaining < 128 { return None; }
+        if let Some(key) = self.videos.get(&sample) {
+            self.remaining -= 80;
+            return Some(json!(key));
+        }
+        let revision = world.snapshot.client_api_revision();
+        let mut cached = world.assets.video_preview.borrow_mut();
+        if !cached.as_ref().is_some_and(|c| c.revision == revision && c.uri == uri && c.index == index) {
+            let bytes = hex.len() / 2;
+            if self.work.saturating_add(bytes) > 16 * 1024 * 1024 { return None; }
+            self.work += bytes;
+            let packet = image::Pixels::from_video(w, h, hex)?.preview(IMAGE_LIMIT)?;
+            *cached = Some(Box::new(VideoCache { revision, uri: uri.into(), index, packet: packet.into() }));
+        }
+        let packet = &cached.as_ref()?.packet;
+        self.remaining = self.remaining.checked_sub(packet.len() + 128)?;
+        // Leading zero reserves a namespace outside the registry's positive
+        // decimal IDs. Keep keys stable across frames for the UI decoder.
+        let key = format!("local:editable:0{}", self.videos.len());
+        self.images.insert(key.clone(), Json::String(packet.to_string()));
+        self.videos.insert(sample, key.clone());
+        Some(json!(key))
+    }
+
     fn add(&mut self, object: &Object, is_image: bool) -> Option<Json> {
         if (object.class() == "EditableImage") != is_image {
             return None;
@@ -137,6 +194,12 @@ pub(in crate::rust_host) fn project(ctx: &WorldRef, frame: &mut Json) {
     };
     if let Some(items) = frame["gui"].as_array_mut() {
         for item in items.iter_mut().rev() {
+            if item["class"] == "VideoFrame" {
+                if let Some(key) = item["id"].as_str().and_then(|id| pack.video(&world, id)) {
+                    item["localImage"] = key;
+                }
+                continue;
+            }
             if !matches!(item["class"].as_str(), Some("ImageLabel" | "ImageButton")) {
                 continue;
             }
@@ -239,6 +302,9 @@ pub(in crate::rust_host) fn project(ctx: &WorldRef, frame: &mut Json) {
                 }
             }
         }
+    }
+    if pack.videos.is_empty() {
+        world.assets.clear_video_preview();
     }
     if !pack.images.is_empty() {
         frame["localImages"] = Json::Object(pack.images)
