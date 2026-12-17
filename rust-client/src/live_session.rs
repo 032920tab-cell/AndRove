@@ -3839,6 +3839,24 @@ fn worker(
     // the physics cadence for as long as the VM takes to drain.
     let mut held: Option<Incoming> = None;
     loop {
+        // A busy receiver may never reach the idle branch. Once the VM
+        // exits, don't let later packet errors hide its failure. Only
+        // inspect the existing backlog; new traffic cannot extend shutdown.
+        if !stop.load(Ordering::Acquire) && world.engine.as_ref().is_some_and(LiveRuntime::owner_stopped) {
+            let error = "engine-update-owner-stopped";
+            failure = Some(error);
+            let _ = outgoing.send(Effect::Failed(error));
+            let queued = incoming.len();
+            for message in held.take().into_iter().chain((0..queued).map_while(|_| incoming.try_recv().ok())) {
+                discarded += 1;
+                if world.disconnect_notification.is_none() {
+                    if let Some(payload) = disconnect_frame(&message) {
+                        world.observe_disconnect_packet(payload);
+                    }
+                }
+            }
+            break;
+        }
         if physics_enabled && !stop.load(Ordering::Acquire) && Instant::now() >= next_physics {
             let physics_started = Instant::now();
             // A fixed cadence (not "now + interval"), so the rate holds despite the idle
@@ -3995,10 +4013,6 @@ fn worker(
             Err(mpsc::error::TryRecvError::Empty) => {
                 let result = if stop.load(Ordering::Acquire) {
                     Ok(())
-                } else if world.engine.as_ref().is_some_and(LiveRuntime::owner_stopped) {
-                    // No next world update may arrive to discover a dead VM.
-                    // Keep draining queued disconnects before this idle check.
-                    Err("engine-update-owner-stopped")
                 } else {
                     world
                         .flush_rpc_outbound()
@@ -5893,6 +5907,15 @@ mod tests {
 
     #[test]
     fn idle_worker_detects_vm_failure_without_another_world_packet() {
+        failed_vm_worker(false);
+    }
+
+    #[test]
+    fn busy_worker_reports_vm_failure_and_preserves_queued_disconnect() {
+        failed_vm_worker(true);
+    }
+
+    fn failed_vm_worker(backlog: bool) {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
         let trust = PublicTrust::from_files(
             &root.join("inputs/bytecode-signature-v1-public.bin"),
@@ -5904,6 +5927,22 @@ mod tests {
         let engine = LiveRuntime::new(crate::live_runtime::RuntimeConfig::owned_fixture(""), "idle".into()).unwrap();
         engine.submit_invalid_delta();
         let (tx, rx) = mpsc::channel(8);
+        if backlog {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !engine.owner_stopped() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            assert!(engine.owner_stopped());
+            let budget = Arc::new(Semaphore::new(2));
+            // The invalid message must not mask the VM failure, and the
+            // disconnect queued behind it must still reach the report.
+            for payload in [vec![], vec![152, 3, 0, 0, 0, b'b', b'y', b'e']] {
+                tx.try_send(Incoming {
+                    application: 4, channel: 1, payload, received_clock_word: 1,
+                    _budget: budget.clone().try_acquire_owned().unwrap(),
+                }).unwrap();
+            }
+        }
         let (effect_tx, mut effects) = mpsc::unbounded_channel();
         let task = std::thread::spawn(move || worker(
             auth, issued.user_id, rx, effect_tx, Arc::new(AtomicBool::new(false)),
@@ -5920,6 +5959,10 @@ mod tests {
         assert!(stopped, "worker waited for more packets after VM exit");
         assert!(matches!(effects.try_recv(), Ok(Effect::Failed("engine-update-owner-stopped"))));
         assert_eq!(report["engine_runtime"]["error"], "VM delta sequence missing");
+        if backlog {
+            assert_eq!(report["server_disconnect_notification"]["reason"], "bye");
+            assert_eq!(report["packets_discarded_after_stop"], 2);
+        }
     }
 
     #[test]
