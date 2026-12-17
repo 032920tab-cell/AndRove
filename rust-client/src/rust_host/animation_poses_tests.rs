@@ -1064,6 +1064,99 @@ fn arithmetic_layers_apply_signed_motion_and_keep_events_at_zero_gain() {
 }
 
 #[test]
+fn nested_speed_clocks_pause_resume_and_order_markers_across_siblings() {
+    for (player,dynamic) in [(false,false),(true,false),(false,true),(true,true)] {
+        let (lua,ctx)=setup();
+        lua.globals().set("player",player).unwrap();
+        lua.globals().set("dynamic",dynamic).unwrap();
+        lua.load(r#"
+            local g=Instance.new("AnimationGraphDefinition")
+            g:SetAttribute("Tempo",1)
+            g:SetAttribute("Multiplier",2)
+            local function node(kind)
+                local n=Instance.new("AnimationNodeDefinition",g)
+                n.NodeType=Enum.AnimationNodeType[kind]
+                return n
+            end
+            local function wire(n,key,v)
+                local w=Instance.new("ObjectValue",n)
+                w.Name,w.Value=key,v
+            end
+            local function clip(name)
+                local n=node("ClipNode")
+                n:SetAttribute("AnimationId",name)
+                return n
+            end
+            local outer=node("AddNode")
+            local inner=node("AddNode")
+            local wrapper=node("SpeedNode")
+            wire(node("GraphOutput"),"Pose",outer)
+            wire(outer,"Base",clip("Walk"))
+            wire(outer,"Additive",wrapper)
+            wire(wrapper,"Pose",inner)
+            wrapper:SetAttribute("Speed",.5)
+            local tempo=Instance.new("AnimationValueNodeDefinition",g)
+            tempo.NodeType=Enum.AnimationValueNodeType.Expression
+            tempo:SetAttribute("Expression","Tempo")
+            wire(inner,"Speed",Instance.new("AnimationValueOutputDefinition",tempo))
+            wire(inner,"Base",clip("Wave"))
+            local extra=clip("Lift")
+            if dynamic then
+                local mult=Instance.new("AnimationValueNodeDefinition",g)
+                mult.NodeType=Enum.AnimationValueNodeType.Expression
+                mult:SetAttribute("Expression","Multiplier")
+                wire(extra,"Speed",Instance.new("AnimationValueOutputDefinition",mult))
+            else extra:SetAttribute("Speed",2) end
+            wire(inner,"Additive",extra)
+            local id=game:GetService("AnimationClipProvider"):RegisterAnimationClip(g)
+            if player then
+                m=Instance.new("AnimationPlayer",rig)
+                m.AnimationContent=Content.fromUri(id)
+                m:Play()
+            else
+                m=load(id)
+                marks={}
+                m:GetMarkerReachedSignal("Step"):Connect(function(v) table.insert(marks,v) end)
+                m:Play(0)
+            end
+        "#).exec().unwrap();
+        step(&lua,&ctx,0.);
+        for (name,x) in [("Walk",2.),("Wave",4.),("Lift",6.)] {
+            let mut data=clip(x);
+            data["keyframes"].as_array_mut().unwrap().insert(1,json!({
+                "time":0.75,"name":name,"poses":[],"markers":[{"name":"Step","value":name}]
+            }));
+            complete(&lua,name,data);
+        }
+        let check=|dt,expected:f64| {
+            step(&lua,&ctx,dt);
+            let actual:f64=lua.load("return joint.Transform.X").eval().unwrap();
+            assert!((actual-expected).abs()<0.001,"{actual} != {expected}");
+        };
+        check(0.5,2.5);
+        lua.load("m:SetParameter('Tempo',0)").exec().unwrap();
+        check(0.5,3.);
+        lua.load("m:SetParameter('Tempo',2)").exec().unwrap();
+        check(0.,3.);
+        check(0.5,7.5);
+        if dynamic {
+            lua.load("m:SetParameter('Multiplier',0)").exec().unwrap();
+            check(0.125,7.875);
+        }
+        if !player {
+            let sched=lua.app_data_ref::<scheduler::SchedulerRef>().unwrap().clone();
+            scheduler::step(&lua,&sched,std::time::Instant::now(),std::time::Duration::from_secs(1));
+            lua.load(r#"
+                assert(table.concat(marks,",")=="Walk,Lift,Wave",table.concat(marks,","))
+                joint.Enabled=false
+                animator:ApplyJointVelocities({joint})
+                assert(math.abs(arm.AssemblyLinearVelocity.X-(if dynamic then 3 else 9))<.01)
+            "#).exec().unwrap();
+        }
+    }
+}
+
+#[test]
 fn nested_layer_bases_keep_order_weights_and_zero_gain_arithmetic_events() {
     for (player,branch,muted) in [(false,false,false),(true,false,false),(false,true,false),(true,true,false),(false,true,true)] {
         let (lua,ctx)=setup();

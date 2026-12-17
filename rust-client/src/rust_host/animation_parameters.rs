@@ -131,6 +131,7 @@ impl ClipWindow {
 }
 
 struct ChildSpeed {
+    parent: Option<u16>,
     factors: Vec<expression::Formula>,
     // Anchor each rate change to the current unwrapped parent time.
     clock: std::cell::Cell<(f64, f64)>,
@@ -394,7 +395,11 @@ impl GraphSource {
         let Some(b) = self.blend.as_ref().filter(|b| b.independent) else { return };
         let t = self.offset.get() + position;
         for speed in &b.speeds {
-            let rate = speed.evaluate(params);
+            // Parent clocks are compiled before their children. Evaluate a
+            // shared expression once even if it drives many descendant clips.
+            let parent = speed.parent.map_or(1., |i| b.speeds[i as usize].clock.get().0);
+            let rate = parent * speed.evaluate(params);
+            let rate = if rate.is_finite() { rate } else { 0. };
             let (old, bias) = speed.clock.get();
             if rate != old {
                 let shift = bias + t * (old - rate);
@@ -522,52 +527,71 @@ impl LocalGraph {
 
     // Compile leaves in playback order. A nested upper input starts a
     // separate group, applied to the parent only after its own fold.
-    fn layer_chain(&self, root: usize) -> Option<Vec<(&PoseLink,Layer)>> {
+    fn layer_chain(&self, root: usize, speeds: &mut Vec<ChildSpeed>) -> Option<Vec<(&PoseLink,Layer,f64,Option<u16>)>> {
         enum Task<'a> {
-            Visit(usize,Option<&'a PoseLink>,Layer,usize),
+            Visit(usize,Option<&'a PoseLink>,Layer,usize,f64,Option<u16>),
             Finish(usize,Layer),
         }
-        let mut result: Vec<(&PoseLink,Layer)> = Vec::new();
-        let mut tasks = vec![Task::Visit(root,None,Layer::base(),0)];
+        let mut result: Vec<(&PoseLink,Layer,f64,Option<u16>)> = Vec::new();
+        let mut tasks = vec![Task::Visit(root,None,Layer::base(),0,1.,None)];
         while let Some(task) = tasks.pop() {
-            let (current,link,operation,depth) = match task {
+            let (current,link,operation,depth,mut scale,mut parent) = match task {
                 Task::Finish(start,op) => {
                     let size = result.len()-start;
                     result[start].1.group = Some(Box::new((size,op)));
                     continue;
                 }
-                Task::Visit(i,l,op,d) => (i,l,op,d),
+                Task::Visit(i,l,op,d,s,p) => (i,l,op,d,s,p),
             };
             // Bound both cycles and shared subgraphs with exponential expansion.
             if depth > 64 || result.len() >= 256 { return None; }
             let node = self.nodes.get(current)?;
             let ty = enums::catalog_name("AnimationNodeType",node.properties.get("NodeType")?["$enum"]["value"].as_i64()?)?;
+            let start = self.links.partition_point(|l| l.target < current);
+            let inputs = self.links[start..].iter().take_while(|l| l.target == current);
+            if current != root && matches!(ty,"SpeedNode"|"AddNode"|"SubtractNode"|"OverNode") {
+                let mut rates = inputs.clone().filter(|l| l.name == "Speed");
+                if let Some(wire) = rates.next() {
+                    if rates.next().is_some() || speeds.len() >= 256 { return None; }
+                    let index = speeds.len() as u16;
+                    speeds.push(ChildSpeed { parent, factors: vec![self.formula(wire)?],
+                        clock: std::cell::Cell::new((1.,0.)) });
+                    parent = Some(index);
+                } else {
+                    scale *= node.attributes.get("Speed").map_or(Some(1.),Json::as_f64)?;
+                    if !scale.is_finite() { return None; }
+                }
+            }
             let (base,top,sign) = match ty {
+                "SpeedNode" => {
+                    let mut poses = inputs.filter(|l| l.name != "Speed");
+                    let pose = poses.next()?;
+                    if poses.next().is_some() || pose.name != "Pose"
+                        || !node.pins.as_ref()?.contains(&pose.name) { return None; }
+                    tasks.push(Task::Visit(pose.source?,Some(pose),operation,depth+1,scale,parent));
+                    continue;
+                }
                 "AddNode" => ("Base","Additive",1),
                 "OverNode" => ("Base","Over",0),
                 "SubtractNode" => ("A","B",-1),
                 _ => {
-                    result.push((link?,operation));
+                    result.push((link?,operation,scale,parent));
                     continue;
                 }
             };
             let pins = node.pins.as_ref()?;
             if ![base,top].iter().all(|key| pins.iter().any(|p| p == key)) { return None; }
-            let start = self.links.partition_point(|l| l.target < current);
             let mut lower = None;
             let mut upper = None;
             let mut driver = None;
-            for link in self.links[start..].iter().take_while(|l| l.target == current) {
+            for link in inputs {
                 match link.name.as_str() {
                     key if key == base && lower.is_none() => lower = Some(link),
                     key if key == top && upper.is_none() => upper = Some(link),
                     "Weight" if driver.is_none() => driver = Some(self.formula(link)?),
-                    "Speed" if current == root => (),
+                    "Speed" => (),
                     _ => return None,
                 }
-            }
-            if current != root && node.attributes.get("Speed").is_some_and(|v| v.as_f64()!=Some(1.)) {
-                return None;
             }
             if operation.rank != 0 {
                 tasks.push(Task::Finish(result.len(),operation));
@@ -575,8 +599,8 @@ impl LocalGraph {
             tasks.push(Task::Visit(upper?.source?,upper,Layer {
                 group: None, rank: 1, pass_events: sign != 0, sign, driver, extend: true, extrapolate: None,
                 weight: node.attributes.get("Weight").map_or(Some(1.),Json::as_f64)?,
-            },depth+1));
-            tasks.push(Task::Visit(lower?.source?,lower,Layer::base(),depth+1));
+            },depth+1,scale,parent));
+            tasks.push(Task::Visit(lower?.source?,lower,Layer::base(),depth+1,scale,parent));
         }
         (result.len() > 2).then_some(result)
     }
@@ -637,20 +661,21 @@ impl LocalGraph {
                     let mode = shot.as_ref().and_then(|_| shot::choice(node,"BlendMode","AnimationNodeBlendMode"));
                     let subtract = ty == "SubtractNode" || mode.as_deref()==Some("Subtract");
                     let arithmetic = subtract || ty == "AddNode" || mode.as_deref()==Some("Add");
+                    let mut speeds = Vec::new();
                     let chain = if matches!(ty,"AddNode"|"SubtractNode"|"OverNode") {
-                        self.layer_chain(source)
+                        self.layer_chain(source,&mut speeds)
                     } else { None };
+                    if chain.is_none() { speeds.clear(); }
                     let overlay = chain.is_none() && (arithmetic || ty == "OverNode" || shot.is_some());
                     let axis = if selector.is_some() { "Selection" } else if planar { "X" } else if overlay { "Weight" } else { "Position" };
                     let mut points = Vec::new();
                     let mut pin_drivers = Vec::new();
                     let mut y_driver = None;
                     let mut stops = Vec::new();
-                    let mut speeds = Vec::new();
-                    let mut formula_budget = 256usize;
+                    let mut formula_budget = 256usize - speeds.len();
                     let mut driver = None;
                     let ordinary = self.links[first..].iter().take_while(|l| chain.is_none() && l.target == source);
-                    let nested = chain.iter().flatten().map(|(link,_)| *link);
+                    let nested = chain.iter().flatten().map(|(link,..)| *link);
                     for (ordinal,link) in ordinary.chain(nested).enumerate() {
                         // A removed pose pin can leave its ObjectValue behind.
                         // Expression outputs are value wires, not pose pins.
@@ -680,7 +705,8 @@ impl LocalGraph {
                         let mut child = index;
                         let mut mask = root_mask;
                         let mut drivers = Vec::new();
-                        let mut speed = 1.;
+                        let (mut speed,parent) = chain.as_ref()
+                            .map_or((1.,None),|c| (c[ordinal].2,c[ordinal].3));
                         let mut depth = 0;
                         let (id, mut window) = loop {
                             depth += 1;
@@ -719,9 +745,10 @@ impl LocalGraph {
                                     let id = input.attributes.get("AnimationId")?.as_str().filter(|s| !s.is_empty())?;
                                     let mut window = ClipWindow::parse(input)?;
                                     window.mask = mask;
+                                    window.driver = parent;
                                     if !drivers.is_empty() {
                                         window.driver = Some(speeds.len().try_into().ok()?);
-                                        speeds.push(ChildSpeed { factors: drivers, clock: std::cell::Cell::new((1.,0.)) });
+                                        speeds.push(ChildSpeed { parent, factors: drivers, clock: std::cell::Cell::new((1.,0.)) });
                                     }
                                     window.speed = speed.abs();
                                     window.reverse ^= speed < 0.;
@@ -844,7 +871,7 @@ impl LocalGraph {
                         node.attributes.get(axis).map_or(Some(if overlay { 1. } else { 0. }),Json::as_f64)?
                     };
                     let layers = if let Some(chain) = chain {
-                        Some(chain.into_iter().map(|(_,layer)| layer).collect::<Box<[_]>>())
+                        Some(chain.into_iter().map(|(_,layer,..)| layer).collect::<Box<[_]>>())
                     } else { layers.map(|mut layers| {
                         layers.sort_unstable_by_key(|l| l.rank);
                         layers.into_boxed_slice()
