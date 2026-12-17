@@ -2393,16 +2393,22 @@ fn fire_animation_frames(
         };
         // Split only at an interior turn. The arriving leg owns its endpoint.
         let turn = duration * 0.5;
-        if window.ping_pong && a.min(b) < turn && a.max(b) > turn {
+        if window.ping_pong() && a.min(b) < turn && a.max(b) > turn {
             segment(a, turn, include)?;
             segment(turn, b, false)
         } else {
             segment(a, b, include)
         }
     };
-    let include_start = include_start && !(window.ping_pong && t.wrapped);
-    if let Some(blend) = graph.blend.as_ref().filter(|b| b.independent.is_some()) {
-        let mut start = blend.sample_time(from, length, duration);
+    if window.once() {
+        let a = graph.elapsed(from, length, duration);
+        let b = graph.elapsed(to, length, duration);
+        if a.min(b) > duration || a.max(b) < 0. { return Ok(()); }
+        return emit(a.clamp(0.,duration), b.clamp(0.,duration), include_start && !t.wrapped);
+    }
+    let include_start = include_start && !(window.ping_pong() && t.wrapped);
+    if graph.independent() {
+        let mut start = graph.sample_time(window, from, length, duration);
         if !forward && start == 0. { start = duration; }
         let mut remaining = (to - from).abs();
         if remaining / duration > 256. {
@@ -2418,7 +2424,7 @@ fn fire_animation_frames(
             if remaining < distance { return Ok(()); }
             remaining -= distance;
             start = if forward { 0. } else { duration };
-            include = !window.ping_pong;
+            include = !window.ping_pong();
         }
     }
     let local = |time| if duration == length { time } else { time / length * duration };
@@ -2616,7 +2622,7 @@ impl UserData for TrackHandle {
             }
             let before = t.position;
             t.position = t.length.map_or(value, |length| value.min(length));
-            if let Some(offset) = t.graph_source.as_ref().and_then(|g| g.independent_offset()) {
+            if let Some(offset) = t.graph_source.as_ref().map(|g| &g.offset) {
                 offset.set(0.);
             }
             t.start_pending = false;
@@ -2697,7 +2703,7 @@ impl UserData for TrackHandle {
                 t.playing = true;
                 t.active = true;
                 t.position = 0.;
-                if let Some(offset) = t.graph_source.as_ref().and_then(|g| g.independent_offset()) {
+                if let Some(offset) = t.graph_source.as_ref().map(|g| &g.offset) {
                     offset.set(0.);
                 }
                 t.start_pending = true;
@@ -3887,6 +3893,13 @@ fn advance_tracks(
         }
         let mut remaining = elapsed * rate.abs();
         let forward = rate > 0.;
+        // The graph stays active until stopped, even after its only input
+        // has stopped advancing. Do not synthesize extra root loop events.
+        let once = t.graph_source.as_ref().is_some_and(|g| g.single_once());
+        if once && forward {
+            if t.position >= length { continue; }
+            remaining = remaining.min(length - t.position);
+        }
         if !remaining.is_finite() || remaining / length > 256. {
             t.playing = false;
             t.active = false;
@@ -3933,6 +3946,10 @@ fn advance_tracks(
             if amount < distance {
                 break;
             }
+            if once && forward {
+                t.position = length;
+                break;
+            }
             if !t.looped {
                 t.playing = false;
                 t.active = false;
@@ -3946,9 +3963,9 @@ fn advance_tracks(
             playback_event(lua, ctx, &t.id, "DidLoop", vec![])?;
             t.position = if forward { 0. } else { length };
             t.wrapped = true;
-            if let Some(offset) = t.graph_source.as_ref().and_then(|g| g.independent_offset()) {
-                offset.set(offset.get() + if forward { length } else { -length });
-                t.start_pending = false;
+            if let Some(g) = &t.graph_source {
+                g.offset.set(g.offset.get() + if forward { length } else { -length });
+                t.start_pending = !g.independent();
             } else {
                 t.start_pending = true;
             }

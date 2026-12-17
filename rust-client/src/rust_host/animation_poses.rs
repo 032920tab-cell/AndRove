@@ -688,9 +688,9 @@ fn plan(ctx: &WorldRef, store: &Store) -> mlua::Result<Plan> {
                 clip.touch(store.clock);
             }
             let full = clip["length"].as_f64().unwrap_or_default();
-            let time = match (blend, length) {
-                (Some(b), Some(length)) if length > 0. =>
-                    b.sample_time(position, length, window.duration(full)),
+            let time = match (graph, length) {
+                (Some(g), Some(length)) if length > 0. =>
+                    g.sample_time(window, position, length, window.duration(full)),
                 _ => position,
             };
             let time = if graph.is_some() { window.time(time, full) } else { time };

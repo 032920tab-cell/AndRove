@@ -287,6 +287,9 @@ fn start_blend_expression(lua: &Lua, player: bool, expression: &str) {
             if bounceRun and pair[1]=="Run" then
                 n:SetAttribute("PlayMode",Enum.AnimationNodePlayMode.PingPong)
             end
+            if onceRun and pair[1]=="Run" then
+                n:SetAttribute("PlayMode",Enum.AnimationNodePlayMode[onceRun])
+            end
             if sharedWindows then
                 n:SetAttribute("AnimationId","Shared")
                 if pair[1]=="Run" then
@@ -425,7 +428,7 @@ fn ping_pong_blend_crosses_multiple_turns_without_duplicate_events() {
 #[test]
 fn ping_pong_clip_turns_once_at_each_boundary() {
     for player in [false,true] {
-        let (lua,ctx)=reverse_graph(player,true);
+        let (lua,ctx)=reverse_graph(player,"PingPong");
         step(&lua,&ctx,1.);
         lua.load("assert(math.abs(joint.Transform.X-2)<.001,tostring(joint.Transform.X))").exec().unwrap();
         step(&lua,&ctx,1.125);
@@ -453,9 +456,71 @@ fn ping_pong_clip_turns_once_at_each_boundary() {
     }
 }
 
-fn reverse_graph(player:bool,ping_pong:bool) -> (Lua,WorldRef) {
+#[test]
+fn once_nonlooping_graph_retains_pose_until_stopped() {
+    for player in [false,true] {
+        let (lua,ctx)=reverse_graph(player,"OnceAndHold");
+        lua.load("if usePlayer then m.Loop=false else m.Looped=false end").exec().unwrap();
+        step(&lua,&ctx,1.25);
+        step(&lua,&ctx,0.5);
+        lua.load(r#"
+            assert(m.TimePosition==1 and math.abs(joint.Transform.X-2)<.001)
+            if usePlayer then m:Stop() else m:Stop(0) end
+        "#).exec().unwrap();
+        step(&lua,&ctx,0.);
+        lua.load("assert(joint.Transform==CFrame.identity)").exec().unwrap();
+    }
+}
+
+#[test]
+fn once_clip_keeps_terminal_pose_without_replaying_markers() {
+    for player in [false,true] {
+        for (mode,x) in [("OnceAndHold",2.),("OnceAndReset",6.)] {
+            let (lua,ctx)=reverse_graph(player,mode);
+            step(&lua,&ctx,3.25);
+            step(&lua,&ctx,0.25);
+            lua.globals().set("expected",x).unwrap();
+            lua.load("assert(math.abs(joint.Transform.X-expected)<.001,tostring(joint.Transform.X))").exec().unwrap();
+            if !player {
+                let sched=lua.app_data_ref::<scheduler::SchedulerRef>().unwrap().clone();
+                scheduler::step(&lua,&sched,std::time::Instant::now(),std::time::Duration::from_secs(1));
+                lua.load(r#"
+                    assert(table.concat(marks,",")=="3,2,1",table.concat(marks,","))
+                    joint.Enabled=false
+                    animator:ApplyJointVelocities({joint})
+                    assert(arm.AssemblyLinearVelocity.Magnitude<.001)
+                    joint.Enabled=true
+                "#).exec().unwrap();
+            }
+            lua.load("if usePlayer then m:Stop();m:Play() else m:Play(0) end").exec().unwrap();
+            step(&lua,&ctx,0.25);
+            lua.load("assert(math.abs(joint.Transform.X-5)<.001)").exec().unwrap();
+        }
+    }
+}
+
+#[test]
+fn once_blend_finishes_while_other_inputs_continue() {
+    for independent in [false,true] {
+        for (mode,x) in [("OnceAndHold",6.5),("OnceAndReset",0.5)] {
+            let (lua,ctx)=setup();
+            lua.globals().set("onceRun",mode).unwrap();
+            lua.globals().set("unsynced",independent).unwrap();
+            start_blend(&lua);
+            for (name,x) in [("Idle",0.),("Walk",4.),("Run",12.)] {
+                complete(&lua,name,clip(x));
+            }
+            lua.load("movement.Looped=true; movement:SetParameter('Travel',.75)").exec().unwrap();
+            step(&lua,&ctx,4.5);
+            lua.globals().set("expected",x).unwrap();
+            lua.load("assert(math.abs(joint.Transform.X-expected)<.001,tostring(joint.Transform.X))").exec().unwrap();
+        }
+    }
+}
+
+fn reverse_graph(player:bool,mode:&str) -> (Lua,WorldRef) {
         let (lua,ctx)=setup();
-        lua.globals().set("pingPong",ping_pong).unwrap();
+        lua.globals().set("playMode",mode).unwrap();
         lua.globals().set("usePlayer",player).unwrap();
         lua.load(r#"
             local g=Instance.new("AnimationGraphDefinition")
@@ -466,7 +531,7 @@ fn reverse_graph(player:bool,ping_pong:bool) -> (Lua,WorldRef) {
             n:SetAttribute("TrimStart",.5)
             n:SetAttribute("TrimEnd",1.5)
             n:SetAttribute("Reverse",true)
-            if pingPong then n:SetAttribute("PlayMode",Enum.AnimationNodePlayMode.PingPong) end
+            n:SetAttribute("PlayMode",Enum.AnimationNodePlayMode[playMode])
             local out=Instance.new("AnimationNodeDefinition",g)
             out.NodeType=Enum.AnimationNodeType.GraphOutput
             local w=Instance.new("ObjectValue",out)
@@ -500,7 +565,7 @@ fn reverse_graph(player:bool,ping_pong:bool) -> (Lua,WorldRef) {
 #[test]
 fn trimmed_reverse_graph_maps_pose_duration_velocity_and_markers() {
     for player in [false,true] {
-        let (lua,ctx)=reverse_graph(player,false);
+        let (lua,ctx)=reverse_graph(player,"Loop");
         step(&lua,&ctx,0.25);
         lua.load("assert(math.abs(joint.Transform.X-5)<.001,tostring(joint.Transform.X))").exec().unwrap();
         step(&lua,&ctx,0.875);

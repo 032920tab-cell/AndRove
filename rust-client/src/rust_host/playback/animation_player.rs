@@ -304,7 +304,7 @@ pub(super) fn install(ctx: &WorldRef) {
             }
             let p = store.players.get_mut(id).unwrap();
             if method == "Stop" || (method == "Play" && p.ended) {
-                if let Some(offset) = p.graph.as_ref().and_then(|g| g.independent_offset()) {
+                if let Some(offset) = p.graph.as_ref().map(|g| &g.offset) {
                     offset.set(0.);
                 }
             }
@@ -374,7 +374,7 @@ pub(super) fn step(lua: &Lua, ctx: &WorldRef, elapsed: f64) -> mlua::Result<()> 
         }
         let p = &store.players[&id];
         let mut position = number(ctx, &id, "TimePosition", 0.);
-        let offset = p.graph.as_ref().and_then(|g| g.independent_offset());
+        let offset = p.graph.as_ref().map(|g| &g.offset);
         if position != p.published_position {
             if let Some(offset) = offset { offset.set(0.); }
         }
@@ -399,7 +399,9 @@ pub(super) fn step(lua: &Lua, ctx: &WorldRef, elapsed: f64) -> mlua::Result<()> 
                 let delta = elapsed * number(ctx, &id, "Speed", 1.) * rate;
                 let next = position + delta;
                 if next.is_finite() && delta != 0. {
-                    if flag(ctx, &id, "Loop", true) {
+                    if delta > 0. && p.graph.as_ref().is_some_and(|g| g.single_once()) {
+                        position = next.min(length);
+                    } else if flag(ctx, &id, "Loop", true) {
                         position = next.rem_euclid(length);
                         if let Some(offset) = offset {
                             offset.set(offset.get() + (next - position));
