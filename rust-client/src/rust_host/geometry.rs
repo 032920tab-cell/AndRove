@@ -2003,30 +2003,12 @@ impl RayCache {
     /// ShapeMode::Strict, false, false, true, check_default_group)` gives (the
     /// GetPartsInPart, ArePartsTouchingOthers and shapecast form), from the rows a
     /// `refresh` from `world` just brought up to date.
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn strict_cull(
-        &self,
-        world: &world::World,
-        id: &str,
-        class_name: &str,
-        part_class: PartClass,
+    fn strict_cull(
+        part: &CachedPart,
         query_aabb: WorldAabb,
         check_default_group: bool,
     ) -> FastCull {
-        let Some(part) = self.find(id).map(|row| &self.parts[row]) else {
-            return fast_cull_part(
-                world,
-                id,
-                class_name,
-                part_class,
-                query_aabb,
-                ShapeMode::Strict,
-                false,
-                false,
-                true,
-                check_default_group,
-            );
-        };
+        let part_class = part.part_class();
         match part_class {
             PartClass::NotPart => return FastCull::Culled,
             PartClass::Terrain | PartClass::TriangleMesh => return FastCull::Fallback,

@@ -1765,22 +1765,18 @@ fn get_parts(lua: &Lua, ctx: &WorldRef, root: &str, args: MultiValue) -> mlua::R
             RayCache::refresh(&world);
             let cache = world.ray_cache.borrow();
 
-            for candidate in world.nodes.ids() {
-                if candidate == root || candidate == id || !world.nodes.is_live(candidate) {
-                    continue;
-                }
-                let Some(class_name) = world.nodes.class_name(candidate) else {
-                    continue;
-                };
-                let part_class = part_class_info(class_name);
-                if matches!(part_class, PartClass::NotPart | PartClass::Terrain) {
+            for row in &cache.parts {
+                let candidate: &str = &row.id;
+                if candidate == root || candidate == id || row.part_class() == PartClass::Terrain {
                     continue;
                 }
                 let cull = if force_fallback_for_group {
                     FastCull::Fallback
                 } else {
-                    cache.strict_cull(&world, candidate, class_name, part_class, query_aabb, check_default_group)
+                    RayCache::strict_cull(row, query_aabb, check_default_group)
                 };
+                if matches!(cull, FastCull::Culled) { continue; }
+                let Some(class_name) = world.nodes.class_name(candidate) else { continue };
                 match cull {
                     FastCull::Culled => continue,
                     FastCull::Candidate(pose) => {
@@ -1957,18 +1953,12 @@ fn are_parts_touching_others(
     let mut root_work = 0usize;
     RayCache::refresh(&world);
     let cache = world.ray_cache.borrow();
-    for candidate in world.nodes.ids() {
-        if candidate == root || part_set.contains(candidate) || !world.nodes.is_live(candidate) {
+    for row in &cache.parts {
+        let candidate: &str = &row.id;
+        if candidate == root || row.part_class() == PartClass::Terrain || part_set.contains(candidate) {
             continue;
         }
-        let Some(class_name) = world.nodes.class_name(candidate) else {
-            continue;
-        };
-        let part_class = part_class_info(class_name);
-        if matches!(part_class, PartClass::NotPart | PartClass::Terrain) {
-            continue;
-        }
-        let cull = cache.strict_cull(&world, candidate, class_name, part_class, union_aabb, false);
+        let cull = RayCache::strict_cull(row, union_aabb, false);
         let (cand_size, cand_unshrunk) = match cull {
             FastCull::Culled => continue,
             FastCull::Candidate(pose) => {
@@ -2275,26 +2265,19 @@ fn sweep_world(
                     }
                 };
 
-            for candidate in world.nodes.ids() {
-                if candidate == root
-                    || exclude_id == Some(candidate)
-                    || !world.nodes.is_live(candidate)
-                {
+            for row in &cache.parts {
+                let candidate: &str = &row.id;
+                if candidate == root || exclude_id == Some(candidate) {
                     continue;
                 }
-                let Some(class_name) = world.nodes.class_name(candidate) else {
-                    continue;
-                };
-                let part_class = part_class_info(class_name);
-                if part_class == PartClass::NotPart {
-                    continue;
-                }
-
                 let cull = if force_fallback_for_group {
                     FastCull::Fallback
                 } else {
-                    cache.strict_cull(&world, candidate, class_name, part_class, swept_aabb, check_default_group)
+                    RayCache::strict_cull(row, swept_aabb, check_default_group)
                 };
+                if matches!(cull, FastCull::Culled) { continue; }
+                let Some(class_name) = world.nodes.class_name(candidate) else { continue };
+                let part_class = row.part_class();
 
                 match cull {
                     FastCull::Culled => continue,

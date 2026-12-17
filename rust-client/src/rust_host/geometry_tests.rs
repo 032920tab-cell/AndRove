@@ -2331,6 +2331,48 @@ fn raycast_sweeps_and_part_bounds_queries_hit_sparse_terrain_and_respect_ignore_
 }
 
 #[test]
+fn cached_shape_queries_follow_part_churn_and_keep_tie_order() -> mlua::Result<()> {
+    let (lua, _) = spatial_test_world(vec![]);
+    lua.load(r#"
+        local v=Vector3.new
+        for i=1,512 do Instance.new("Folder",workspace) end
+        local function part(x)
+            local p=Instance.new("Part",workspace)
+            p.Anchored=true
+            p.Size=v(2,2,2)
+            p.Position=v(x,10,0)
+            return p
+        end
+        local spare=part(-10)
+        local a,b=part(8),part(8)
+        local function cast()
+            return workspace:Blockcast(CFrame.new(0,10,0),Vector3.one,v(12,0,0))
+        end
+        local winner=cast().Instance
+        assert(winner==a or winner==b)
+        spare:Destroy()
+        assert(cast().Instance==winner,"row swap changed tie")
+        local query=part(8)
+        local before=workspace:GetPartsInPart(query)
+        assert(#before==2 and before[1]==winner)
+        assert(workspace:ArePartsTouchingOthers({query}))
+        a.Parent=nil
+        b.Position=v(20,10,0)
+        assert(not cast() or cast().Instance==query)
+        assert(#workspace:GetPartsInPart(query)==0)
+        assert(not workspace:ArePartsTouchingOthers({query}))
+        query:Destroy()
+        assert(not cast())
+        a.Parent=workspace
+        assert(cast().Instance==a)
+        local closer=part(4)
+        assert(cast().Instance==closer)
+        closer:Destroy()
+        assert(cast().Instance==a)
+    "#).exec()
+}
+
+#[test]
 fn raycast_cache_follows_moved_destroyed_and_new_parts() -> mlua::Result<()> {
     let (lua, _world) = spatial_test_world(vec![]);
     let ok: bool = lua
@@ -3793,7 +3835,8 @@ fn cached_strict_cull_gives_fast_cull_parts_answer_before_and_after_changes() {
                     let expected = show(fast_cull_part(
                         world, id, class_name, part_class, query, ShapeMode::Strict, false, false, true, group,
                     ));
-                    let cached = show(cache.strict_cull(world, id, class_name, part_class, query, group));
+                    let cached = show(cache.find(id).map_or(super::FastCull::Culled, |i|
+                        RayCache::strict_cull(&cache.parts[i], query, group)));
                     assert_eq!(cached, expected, "{id} {:?}-{:?} group={group}", query.low, query.high);
                     candidates += usize::from(expected.len() > 8);
                 }
