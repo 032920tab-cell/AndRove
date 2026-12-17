@@ -925,7 +925,7 @@ impl Simulation {
                                         *end,mesh,target,inside,next)).flatten();
                                     if start.angular != [0.;3] && *duration > 0. && query.shape != 0 {
                                         let count = crate::rust_host::frame_phases::local_physics::owned_arc_flips(
-                                            start,*end,size,*duration,target,query.shape,pivot,mesh,inside,next);
+                                            start,*end,size,*duration,target,query.shape,(pivot,loads.mesh_tensor.as_deref()),mesh,inside,next);
                                         swept |= !inside && count >= 2;
                                         flips += count;
                                     } else if let Some(count) = runs {
@@ -934,10 +934,10 @@ impl Simulation {
                                     } else if inside!=next {
                                         flips += 1;
                                     } else if inside {
-                                        if owned_sensor_separates(start,*end,size,*duration,target,query.shape,pivot,mesh) {
+                                        if owned_sensor_separates(start,*end,size,*duration,target,query.shape,(pivot,loads.mesh_tensor.as_deref()),mesh) {
                                             flips += 2;
                                         }
-                                    } else if owned_sensor_crosses(start,*end,size,*duration,target,query.shape,pivot,mesh) {
+                                    } else if owned_sensor_crosses(start,*end,size,*duration,target,query.shape,(pivot,loads.mesh_tensor.as_deref()),mesh) {
                                         swept = true;
                                         flips += 2;
                                     }
@@ -4375,7 +4375,7 @@ mod scene_cache_tests {
             let start=PartFrame{id:1,position:[0.;3],rotation:rove_client_core::physics::IDENTITY_ROTATION,
                 linear:[0.;3],angular:[0.,turns*std::f64::consts::TAU,0.]};
             let flips=crate::rust_host::frame_phases::local_physics::owned_arc_flips(
-                &start,[0.;3],[20.,1.,0.04],1.,&scene.listeners[0],1,[0.;3],None,false,false);
+                &start,[0.;3],[20.,1.,0.04],1.,&scene.listeners[0],1,([0.;3],None),None,false,false);
             assert_eq!(flips,4*turns.abs() as usize,"{turns}");
         }
     }
@@ -5106,11 +5106,24 @@ mod scene_cache_tests {
                     "CustomPhysicalProperties":{"$physical_properties":[1,0,0,1,1]}}}
         ]));
         let loads=Scene::default().loads(&store.view(),"m",[4.,2.,2.]).unwrap();
-        let (center,inverse)=*loads.wedge.unwrap();
+        let (center,inverse)=**loads.wedge.as_ref().unwrap();
         assert_eq!(center,[0.;3]);
         for (i,moment) in [3.2,8.,8.].into_iter().enumerate() {
             assert!((inverse[i][i]*moment-1.).abs()<1e-6);
         }
+        // A unit-mass isotropic tensor must keep a non-principal spin
+        // constant, even when the bounding box is elongated.
+        let mut store=store;
+        store.apply_delta(&json!({"version":1,"delta":true,"sequence":3,"actions":[
+            {"kind":"set","sequence":3,"id":"m","fields":{
+                "UnscaledVolInertiaDiags":{"$vector3":[1.6,1.,1.]}}}
+        ]})).unwrap();
+        let loads=Scene::default().loads(&store.view(),"m",[4.,2.,2.]).unwrap();
+        let mut frame=PartFrame{id:1,position:[0.;3],rotation:rove_client_core::physics::IDENTITY_ROTATION,
+            linear:[0.;3],angular:[2.,3.,0.]};
+        crate::rust_host::frame_phases::local_physics::owned_box_flight(
+            &mut frame,[4.,2.,2.],[0.;3],[0.;3],None,0.1,&[],&loads).unwrap();
+        assert!(frame.angular[2].abs()<1e-6,"{frame:?}");
     }
 
     #[test]

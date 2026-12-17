@@ -1050,7 +1050,7 @@ fn solve(
             let sweep = |i:usize| {
                 let m = &members[i];
                 (&m.solved.path[predicted[i].0..],m.size,m.solved.loads.primitive.unwrap_or(1),
-                    m.solved.loads.center_offset(),m.solved.loads.moving_mesh.as_deref())
+                    (m.solved.loads.center_offset(),m.solved.loads.mesh_tensor.as_deref()),m.solved.loads.moving_mesh.as_deref())
             };
             hits.clear();
             let mut elapsed = remaining;
@@ -1087,7 +1087,7 @@ fn solve(
             for (_,i,j,contact,p,n,state) in &mut hits {
                 *state = PairImpulse::new(&members[*i].solved.frame,&members[*j].solved.frame,*p,*n,contact.1,
                     [pose(&members[*i]),pose(&members[*j])],
-                    [members[*i].solved.loads.center_offset(),members[*j].solved.loads.center_offset()]);
+                    [*i,*j].map(|k| { let loads=&members[k].solved.loads; (loads.center_offset(),loads.mesh_tensor.as_deref()) }));
             }
             for pass in 0..96 {
                 let mut change = 0_f64;

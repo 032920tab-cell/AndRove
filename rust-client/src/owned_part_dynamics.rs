@@ -42,6 +42,8 @@ pub(crate) struct Loads {
     pub world_moments: Vec<WorldMoment>,
     pub inverse_moments: [f64; 3],
     pub wedge: Option<Box<([f64;3],[[f64;3];3])>>,
+    /// Forward unit-mass inertia for free rotation and swept contacts.
+    pub mesh_tensor: Option<Box<[[f64;3];3]>>,
     pub extra_linear: Vec<Servo>,
     pub extra_angular: Vec<AngularDrive>,
     pub angular: Option<AngularDrive>,

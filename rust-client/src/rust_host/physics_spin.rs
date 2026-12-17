@@ -623,7 +623,11 @@ pub(super) fn sensor_pair(
     trace.runs>0
 }
 
-fn owned_inertia(part:&Solid,offset:[f64;3]) -> ([f64;3],[[f64;3];3]) {
+type SpinGeometry<'a> = ([f64;3], Option<&'a [[f64;3];3]>);
+fn owned_inertia(part:&Solid,(offset,mesh):SpinGeometry<'_>) -> ([f64;3],[[f64;3];3]) {
+    if let Some(tensor) = mesh {
+        return (add3(part.position,mul_mat_vec(&part.rotation,offset)),*tensor);
+    }
     if matches!(part.shape,3|4) {
         if let Some((offset,tensor)) = unit_primitive(part.size,part.shape) {
             return (add3(part.position,mul_mat_vec(&part.rotation,offset)),tensor);
@@ -634,7 +638,7 @@ fn owned_inertia(part:&Solid,offset:[f64;3]) -> ([f64;3],[[f64;3];3]) {
     (center,std::array::from_fn(|i| std::array::from_fn(|j| if i==j {moments[i]} else {0.})))
 }
 
-fn owned_flight(start: &crate::owned_part_poses::PartFrame, end: [f64;3], size: [f64;3], dt: f64, shape: i64,offset:[f64;3]) -> Flight {
+fn owned_flight(start: &crate::owned_part_poses::PartFrame, end: [f64;3], size: [f64;3], dt: f64, shape: i64,offset:SpinGeometry<'_>) -> Flight {
     let part = Solid { position: start.position, rotation: start.rotation, size, shape };
     let delta = sub3(end, start.position);
     if shape==0 {
@@ -655,12 +659,12 @@ fn owned_flight(start: &crate::owned_part_poses::PartFrame, end: [f64;3], size: 
     flight
 }
 
-type PairSweep<'a> = (&'a [(crate::owned_part_poses::PartFrame,[f64;3],f64)],[f64;3],i64,[f64;3],Option<&'a geometry::FixedGeometry>);
+type PairSweep<'a> = (&'a [(crate::owned_part_poses::PartFrame,[f64;3],f64)],[f64;3],i64,SpinGeometry<'a>,Option<&'a geometry::FixedGeometry>);
 pub(crate) fn owned_pair_hit(a: PairSweep<'_>, b: PairSweep<'_>)
     -> Option<(f64,[f64;3],[f64;3])> {
     // Merge the two timelines. A wall bounce can reverse either trajectory
     // midway through a flight of the other body, including its free spin.
-    let radius = (len3(a.1)+len3(b.1))*0.5+2.*(len3(a.3)+len3(b.3))+1e-5;
+    let radius = (len3(a.1)+len3(b.1))*0.5+2.*(len3(a.3.0)+len3(b.3.0))+1e-5;
     let (mut ta,mut tb) = (0_f64,0_f64);
     let (mut left,mut right) = (a.0.iter(),b.0.iter());
     let (mut pa,mut pb) = (left.next()?,right.next()?);
@@ -701,8 +705,8 @@ pub(crate) struct PairImpulse {
 
 impl PairImpulse {
     pub(crate) fn new(a:&crate::owned_part_poses::PartFrame,b:&crate::owned_part_poses::PartFrame,
-        point:[f64;3], n:[f64;3], elasticity:f64, parts:[Solid;2], offsets:[[f64;3];2]) -> Self {
-        let wedges = std::array::from_fn(|i| (matches!(parts[i].shape,3|4) || offsets[i]!=[0.;3])
+        point:[f64;3], n:[f64;3], elasticity:f64, parts:[Solid;2], offsets:[SpinGeometry<'_>;2]) -> Self {
+        let wedges = std::array::from_fn(|i| (matches!(parts[i].shape,3|4) || offsets[i].0!=[0.;3] || offsets[i].1.is_some())
             .then(||Box::new(owned_inertia(&parts[i],offsets[i]))));
         let velocity = |p:&crate::owned_part_poses::PartFrame,i:usize| {
             let pivot = wedges[i].as_ref().map_or(p.position,|w|w.0);
@@ -825,14 +829,14 @@ fn arc_flips(flight:Flight, dt:f64, target:&crate::owned_part_scene::Item,
 }
 
 pub(crate) fn owned_arc_flips(start:&crate::owned_part_poses::PartFrame,end:[f64;3],
-    size:[f64;3],dt:f64,target:&crate::owned_part_scene::Item,shape:i64,offset:[f64;3],
+    size:[f64;3],dt:f64,target:&crate::owned_part_scene::Item,shape:i64,offset:SpinGeometry<'_>,
     source:Option<&geometry::FixedGeometry>,inside:bool,next:bool)->usize {
     arc_flips(owned_flight(start,end,size,dt,shape,offset),dt,target,source,inside,next)
 }
 
 pub(crate) fn owned_sensor_separates(
     start: &crate::owned_part_poses::PartFrame, end: [f64;3], size: [f64;3], dt: f64,
-    target: &crate::owned_part_scene::Item, shape: i64, offset:[f64;3], source:Option<&geometry::FixedGeometry>,
+    target: &crate::owned_part_scene::Item, shape: i64, offset:SpinGeometry<'_>, source:Option<&geometry::FixedGeometry>,
 ) -> bool {
     // The overlap interval for two translating convex shapes is convex.
     // Rotation and disconnected hulls can instead leave and re-enter.
@@ -855,10 +859,10 @@ fn flight_separates(flight: Flight, target: &crate::owned_part_scene::Item, dt: 
 
 pub(crate) fn owned_sensor_crosses(
     start: &crate::owned_part_poses::PartFrame, end: [f64;3], size: [f64;3], dt: f64,
-    target: &crate::owned_part_scene::Item, moving_shape: i64, offset:[f64;3],source:Option<&geometry::FixedGeometry>,
+    target: &crate::owned_part_scene::Item, moving_shape: i64, offset:SpinGeometry<'_>,source:Option<&geometry::FixedGeometry>,
 ) -> bool {
     let (Some(bounds), Some(shape)) = (target.bounds, target.shape) else { return false };
-    let reach = len3(size)*0.5 + 2.*len3(offset) + len3(bounds.half_size) + 1e-6;
+    let reach = len3(size)*0.5 + 2.*len3(offset.0) + len3(bounds.half_size) + 1e-6;
     if (0..3).any(|i| bounds.center[i] < start.position[i].min(end[i]) - reach
         || bounds.center[i] > start.position[i].max(end[i]) + reach) { return false; }
     let post = Solid { position: bounds.center, rotation: bounds.rotation,
@@ -1317,7 +1321,7 @@ pub(crate) fn owned_box_flight(
 ) -> Result<f64, &'static str> {
     let shape = loads.primitive.unwrap_or(1);
     let part = Solid { position: frame.position, rotation: frame.rotation, size, shape };
-    let (center,tensor) = owned_inertia(&part,loads.center_offset());
+    let (center,tensor) = owned_inertia(&part,(loads.center_offset(),loads.mesh_tensor.as_deref()));
     let moments:[f64;3] = std::array::from_fn(|i|tensor[i][i]);
     // Match the midpoint angular velocity used by the swept sensor path.
     let kick = mul_mat_vec(&frame.rotation, local_angular_accel);
@@ -1797,7 +1801,7 @@ pub(crate) fn owned_box_flight(
             let local = mul_mat_vec(&transpose_mat(&frame.rotation), torque);
             // Normal and tangential impulses must use the same inverse
             // inertia, including cross-axis terms for asymmetric solids.
-            let inverse = if matches!(shape,3|4) {
+            let inverse = if matches!(shape,3|4) || loads.mesh_tensor.is_some() {
                 Some(inverse_wedge_tensor(tensor,1.)?)
             } else { None };
             let angular_response = |v:[f64;3]| match inverse {
