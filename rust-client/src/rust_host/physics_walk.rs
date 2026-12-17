@@ -673,18 +673,6 @@ impl Walk {
             if self.outcome.is_some() {
                 return;
             }
-            // At a reversal the closest point can be the shared endpoint,
-            // outside the interior projections of both neighboring segments.
-            let reached = if self.motion.state == motion::SWIMMING {
-                dot3(point, point) <= MOVE_TO_ARRIVAL_RADIUS * MOVE_TO_ARRIVAL_RADIUS
-            } else {
-                !walk_goal_pending(point[1], self.goal_feet, self.climbing_goal, self.motion.grounded)
-                    && point[0].hypot(point[2]) <= MOVE_TO_ARRIVAL_RADIUS
-            };
-            if reached {
-                self.finish_goal(true);
-                return;
-            }
             last = point;
         }
         self.check_goal(last, to, flyby);
@@ -719,6 +707,17 @@ impl Walk {
         let delta = sub3(from, to);
         let along = dot3(from, delta);
         let length_sq = dot3(delta, delta);
+        // A reversal can fall on a sampled bend or exactly between two
+        // solver steps. Once separating, the shared start is closest.
+        // Don't stop short while still approaching the intended point.
+        if along <= 0. && self.moving_point.is_some()
+            && dot3(from, from) <= MOVE_TO_ARRIVAL_RADIUS * MOVE_TO_ARRIVAL_RADIUS
+            && (self.motion.state == motion::SWIMMING ||
+                !walk_goal_pending(vertical[0], self.goal_feet, self.climbing_goal, self.motion.grounded))
+        {
+            self.finish_goal(true);
+            return;
+        }
         if along > 0. && along <= length_sq {
             let height = vertical[0] + (vertical[1]-vertical[0])*(along/length_sq);
             if check_height && walk_goal_pending(height, self.goal_feet, self.climbing_goal, self.motion.grounded) {
