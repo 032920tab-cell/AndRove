@@ -434,13 +434,17 @@ fn mesh_local_points(
     Ok(points)
 }
 
-fn mesh_world_points(ctx: &WorldRef, id: &str, vertices: &[Json], local_scaled: bool) -> mlua::Result<Vec<[f64; 3]>> {
+// Untouched received meshes already use world space. For edited or
+// normalized meshes, keep coordinates local until a consumer needs
+// world points: translating short edges can destroy their collinearity.
+fn mesh_query_points(ctx: &WorldRef, id: &str, vertices: &[Json], local_scaled: bool)
+    -> mlua::Result<(Vec<[f64; 3]>, Option<CFrameValue>)> {
     let resized = {
         let w = ctx.borrow();
         let n = w.nodes.get(id).ok_or_else(|| err("instance is not in this world"))?;
         let resized = n.local_overrides.contains_key("Size");
         if !local_scaled && !resized && !n.local_overrides.contains_key("CFrame") {
-            return decode_mesh_points(vertices);
+            return Ok((decode_mesh_points(vertices)?, None));
         }
         resized
     };
@@ -448,7 +452,13 @@ fn mesh_world_points(ctx: &WorldRef, id: &str, vertices: &[Json], local_scaled: 
     let size = if local_scaled || resized {
         point(&world::get_property(ctx, id, "Size")?)?
     } else { [1.; 3] };
-    let mut points = mesh_local_points(ctx, id, vertices, local_scaled, &after, size)?;
+    let points = mesh_local_points(ctx, id, vertices, local_scaled, &after, size)?;
+    Ok((points, Some(after)))
+}
+
+fn mesh_world_points(ctx: &WorldRef, id: &str, vertices: &[Json], local_scaled: bool) -> mlua::Result<Vec<[f64; 3]>> {
+    let (mut points, pose) = mesh_query_points(ctx, id, vertices, local_scaled)?;
+    let Some(after) = pose else { return Ok(points) };
     for p in &mut points {
         let local = *p;
         for i in 0..3 {
@@ -493,7 +503,28 @@ fn ray_mesh(
     if *work > 1_000_000 {
         return Err(err("ray query geometry work limit exceeded"));
     }
-    let points = mesh_world_points(ctx, id, vertices, data["local_scaled"] == true)?;
+    let (points, pose) = mesh_query_points(ctx, id, vertices, data["local_scaled"] == true)?;
+    let (o, d) = match &pose {
+        Some(frame) => (mul_t(frame.rotation, sub3(o, frame.position)), mul_t(frame.rotation, d)),
+        None => (o, d),
+    };
+    let hit = ray_mesh_points(&points, triangles, o, d, limit, front_faces_only, blocked_origin, work)?;
+    Ok(match (pose, hit) {
+        (Some(frame), Some((distance, normal))) => {
+            let r = frame.rotation;
+            let world = std::array::from_fn(|i| {
+                r[3*i] * normal[0] + r[3*i+1] * normal[1] + r[3*i+2] * normal[2]
+            });
+            Some((distance, world))
+        }
+        (_, hit) => hit,
+    })
+}
+
+fn ray_mesh_points(
+    points: &[[f64; 3]], triangles: &[Json], o: [f64; 3], d: [f64; 3],
+    limit: f64, front_faces_only: bool, blocked_origin: Option<&mut bool>, work: &mut usize,
+) -> mlua::Result<Option<(f64, [f64; 3])>> {
     let mut tris = Vec::with_capacity(triangles.len());
     for triangle in triangles {
         let a = triangle

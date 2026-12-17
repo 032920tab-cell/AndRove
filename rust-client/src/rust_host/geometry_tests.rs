@@ -3082,6 +3082,21 @@ fn long_split_mesh_seam_keeps_solid_containment() -> mlua::Result<()> {
         assert(table.find(workspace:GetPartsInPart(p),workspace.Tetra),"lost interior")
         p:Destroy()
         assert(workspace:Raycast(Vector3.one*.25,Vector3.new(0,-2,0))==nil,"exit face")
+        local shape=workspace.Tetra
+        local cf=CFrame.new(30000,40000,-20000)*CFrame.Angles(.4,.6,.2)
+        shape.CFrame=cf
+        shape.Size=Vector3.new(8,4,4)
+        local inside=cf*Vector3.new(.5,.25,.25)
+        local down=-cf.UpVector*2
+        assert(not workspace:Raycast(inside,down),"exit after moving and resizing")
+        local hit=workspace:Raycast(inside+down,-down)
+        assert(hit and hit.Instance==shape and math.abs(hit.Distance-1.75)<.01,"entry distance")
+        assert(hit.Normal:Dot(-cf.UpVector)>.999,"entry normal")
+        local box=Instance.new("Part",workspace)
+        box.Anchored=true
+        box.Size=Vector3.one*.1
+        box.Position=inside
+        assert(table.find(workspace:GetPartsInPart(box),shape),"moved interior")
     "#).exec()
 }
 
