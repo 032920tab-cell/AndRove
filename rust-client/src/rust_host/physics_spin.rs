@@ -2220,16 +2220,16 @@ fn moving_mesh_glancing_contacts_choose_the_first_closing_piece() {
 }
 
 // For a straight sweep at unit speed the flight time is travel distance.
-// Used when backing up along the path cannot release a tangent support.
+// Resolve tangent supports before retrying from behind the contact.
+// An unresolved penetration still needs the caller's retreat probes.
 pub(super) fn sliding_mesh(
     part: &Solid, mesh: &geometry::FixedGeometry, source: Option<&geometry::FixedGeometry>,
     dir: [f64;3], distance: f64,
-) -> Option<(f64,summaries::Face,f64)> {
+) -> Result<Option<(f64,summaries::Face,f64)>,()> {
     let flight = Flight {
         part:*part, center:part.position, linear:dir, angular:[0.;3], offset:0., tumble:None,
     };
-    let (d,face) = cast_mesh(flight,mesh,distance,None,source).ok()??;
-    Some((d,face,0.))
+    Ok(cast_mesh(flight,mesh,distance,None,source)?.map(|(d,face)| (d,face,0.)))
 }
 
 fn cast_mesh(

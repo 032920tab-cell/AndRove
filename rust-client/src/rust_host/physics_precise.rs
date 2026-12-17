@@ -533,6 +533,9 @@ pub(super) fn mesh_cast(
                 if let Some(hit) = recovery() {
                     return Some(hit);
                 }
+                if let Ok(hit) = spin::sliding_mesh(pose,target,Some(local),dir,distance) {
+                    return hit;
+                }
             }
             continue;
         }
@@ -546,7 +549,7 @@ pub(super) fn mesh_cast(
         );
         return Some((travel.max(0.), face, (-travel).max(0.) * closing));
     }
-    spin::sliding_mesh(pose,target,Some(local),dir,distance)
+    None
 }
 
 pub(super) fn overlap_face(
@@ -804,10 +807,15 @@ pub(super) fn fixed_cast(
                 return Some((travel.max(0.), face, depth));
             }
             Ok(None) => return None,
+            Ok(Some(_)) if retreat == 0. && mesh.is_some() => {
+                if let Ok(hit) = spin::sliding_mesh(body,mesh.as_deref()?,None,dir,distance) {
+                    return hit;
+                }
+            }
             _ => {}
         }
     }
-    spin::sliding_mesh(body,mesh.as_deref()?,None,dir,distance)
+    None
 }
 
 pub(super) fn sweep(
