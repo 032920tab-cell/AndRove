@@ -572,6 +572,58 @@ fn vehicle_seat_tracks_legacy_hinges_across_rigid_chassis_only() -> Result<()> {
 }
 
 #[test]
+fn mixed_rig_preserves_socket_offsets_and_bone_hierarchy() -> Result<()> {
+    let (lua, _world) = setup()?;
+    lua.load(r#"
+        local model=Instance.new("Model")
+        local root=Instance.new("Part",model)
+        local hand=Instance.new("Part",model)
+        hand.Name="Hand"
+        local finger=Instance.new("Bone",hand)
+        finger.Name="Index1"
+        finger.CFrame=CFrame.new(1,0,0)
+        finger.Transform=CFrame.Angles(0,.25,0)
+        local joint=Instance.new("AnimationConstraint",hand)
+        joint.Name="Left Wrist"
+        local spine=Instance.new("Bone",root)
+        spine.Name="Spine"
+        spine.CFrame=CFrame.new(0,2,0)
+        spine.Transform=CFrame.new(0,1,0)
+        local outer=Instance.new("Attachment",spine)
+        outer.CFrame=CFrame.new(0,0,3)
+        local socket=Instance.new("Attachment",outer)
+        socket.CFrame=CFrame.new(0,4,0)
+        local inner=Instance.new("Attachment",hand)
+        inner.CFrame=CFrame.new(0,0,1)
+        joint.Attachment0,joint.Attachment1=socket,inner
+        joint.Transform=CFrame.new(2,0,0)
+        local rig=Instance.new("AnimationRigData")
+        assert(rig:LoadFromModel(model))
+        assert(table.concat(rig:GetNames(),",")=="Spine,Hand,Index1")
+        assert(table.concat(rig:GetParents(),",")=="0,1,2")
+        local pre,post,t=rig:GetPreTransforms(),rig:GetPostTransforms(),rig:GetTransforms()
+        assert(pre[1]==spine.CFrame and pre[2]==outer.CFrame*socket.CFrame and pre[3]==finger.CFrame)
+        assert(post[1]==CFrame.identity and post[2]==inner.CFrame:Inverse())
+        assert(t[1]==spine.Transform and t[2]==joint.Transform and t[3]==finger.Transform)
+        assert(rig:GetLabels()[2]==Enum.RigLabel.LeftWrist)
+        local conflict=Instance.new("Motor6D",model)
+        conflict.Part0,conflict.Part1=root,hand
+        assert(not rig:LoadFromModel(model))
+        assert(#rig:GetNames()==3)
+        conflict:Destroy()
+        joint:Destroy()
+        hand:Destroy()
+        assert(rig:LoadFromModel(model) and rig:GetNames()[1]=="Spine")
+        spine.Parent=model
+        local chest=Instance.new("Bone",spine)
+        chest.Name="Chest"
+        assert(rig:LoadFromModel(model))
+        assert(table.concat(rig:GetNames(),",")=="Spine,Chest")
+        assert(table.concat(rig:GetParents(),",")=="0,1")
+    "#).exec()
+}
+
+#[test]
 fn authors_rigs_and_orders_pins() -> Result<()> {
     let (lua, _world) = setup()?;
     lua.load(

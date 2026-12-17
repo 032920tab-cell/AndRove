@@ -85,28 +85,61 @@ end
 function M.GetJoint(d,l) return d[label(d,l)] end
 function M.SetTposeAdjustment(d,l,cf) d[label(d,l).."TposeAdjustment"]=cf end
 
+-- Fold static attachments into the socket offset. Stop at a parent bone
+-- on the driving side so its animated transform is applied only once.
+local function socket(a,driven)
+    local offset=CFrame.identity
+    while a and is(a,"Attachment") do
+        if is(a,"Bone") then
+            if not driven then return a,offset end
+            offset=a.CFrame*a.Transform*offset
+        else
+            offset=a.CFrame*offset
+        end
+        a=a.Parent
+    end
+    if a and is(a,"BasePart") then return a,offset end
+end
+
 function M.LoadFromModel(rig,model)
     assert(is(model,"Model"),"Expected Model")
     local joints,parents,names,pre,post,transforms,labels={},{},{},{},{},{},{}
     local incoming={}
     for _,j in model:GetDescendants() do
-        if is(j,"Motor6D") and j.Part0 and j.Part1 and j.Part0:IsDescendantOf(model) and j.Part1:IsDescendantOf(model) then
-            if incoming[j.Part1] then return false end
-            incoming[j.Part1]=j
-            table.insert(joints,j)
+        local a,b,c0,c1
+        if is(j,"Motor6D") then
+            a,b,c0,c1=j.Part0,j.Part1,j.C0,j.C1
+        elseif is(j,"Bone") then
+            if j.Parent==model then
+                a,c0=model,CFrame.identity
+            else
+                a,c0=socket(j.Parent,false)
+            end
+            if a then
+                b,c0,c1=j,c0*j.CFrame,CFrame.identity
+            end
+        elseif is(j,"AnimationConstraint") then
+            a,c0=socket(j.Attachment0,false)
+            b,c1=socket(j.Attachment1,true)
+        end
+        if a and b and (a==model or a:IsDescendantOf(model)) and b:IsDescendantOf(model) then
+            if incoming[b] or #joints>=1024 then return false end
+            local edge={joint=j,parent=a,child=b,pre=c0,post=c1:Inverse()}
+            incoming[b]=edge
+            table.insert(joints,edge)
         end
     end
-    if #joints==0 or #joints>1024 then return false end
+    if #joints==0 then return false end
     local index={}
     local function visit(j)
         if not j then return 0 end
         if index[j] then return index[j] end
         index[j]=-1
-        local p=visit(incoming[j.Part0])
+        local p=visit(incoming[j.parent])
         if p<0 then return -1 end
         local i=#names+1
-        names[i],parents[i],pre[i],post[i],transforms[i]=j.Part1.Name,p,j.C0,j.C1:Inverse(),j.Transform
-        local ok,l=pcall(function() return Enum.RigLabel[(j.Name:gsub(" ",""))] end)
+        names[i],parents[i],pre[i],post[i],transforms[i]=j.child.Name,p,j.pre,j.post,j.joint.Transform
+        local ok,l=pcall(function() return Enum.RigLabel[(j.joint.Name:gsub(" ",""))] end)
         labels[i]=if ok then l else Enum.RigLabel.Invalid
         index[j]=i
         return i
