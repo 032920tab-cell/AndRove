@@ -342,11 +342,8 @@ fn read_shape(class: &str, value: Option<&Json>) -> mlua::Result<i64> {
         // Partial Seat records can omit Shape; keep their existing box fallback.
         "Seat" if value.is_none() => Ok(1),
         _ if is_triangle_mesh(class) => Ok(1),
-        // Receipt observations can precede the world's numeric enum conversion.
-        // Keep rejecting explicitly tagged enums of a different type.
         _ if crate::collision_world::ShapeKind::has_shape(class) => value
-            .filter(|v| v.is_i64() || v.get("$enum").is_some_and(|e| e["type"] == "PartType"))
-            .and_then(crate::collision_world::ShapeKind::part_type)
+            .and_then(world_aliases::received_part_type)
             .ok_or_else(|| err("mass geometry requires a known PartType")),
         _ => Err(err("mass geometry is unavailable for this part class")),
     }

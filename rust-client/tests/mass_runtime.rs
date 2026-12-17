@@ -416,6 +416,23 @@ fn actor_mass_queries_follow_received_and_actor_authored_size_changes() {
     }
 }
 #[test]
+fn shape_signals_compare_part_types_not_enum_encodings() {
+    for shared in [false, true] {
+        let mut h = Harness::new(shared, vec![part("p", 0.)]);
+        h.run("changes=0;workspace.p:GetPropertyChangedSignal('Shape'):Connect(function() changes+=1 end)");
+        h.updates("p", vec![
+            json!({"shape":1}),
+            json!({"Shape":1}),
+            json!({"shape":0}),
+            json!({"Shape":{"$enum":{"type":"PartType","value":0}}}),
+            json!({"Shape":2}),
+            json!({"shape":2}),
+        ]);
+        assert_eq!(h.run("return workspace.p.Shape.Value,changes"), json!([2.,2.]));
+    }
+}
+
+#[test]
 fn inherited_part_shapes_drive_mass_and_inertia_after_receipts() {
     for shared in [false, true] {
         for class in ["Part","Seat","SpawnLocation","Platform","SkateboardPlatform","FlagStand"] {

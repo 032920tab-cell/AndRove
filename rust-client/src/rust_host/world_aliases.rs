@@ -2,6 +2,15 @@
 use serde_json::{json, Value};
 use super::world::class_is_a_pub as is_a;
 
+// Receipts can precede numeric enum conversion. A tagged value of a
+// different enum type must not compare equal just because its number matches.
+pub(super) fn received_part_type(value: &Value) -> Option<i64> {
+    if !value.is_i64() && !value.get("$enum").is_some_and(|e| e["type"] == "PartType") {
+        return None;
+    }
+    crate::collision_world::ShapeKind::part_type(value)
+}
+
 fn stored_enum(value: &Value, ty: &str) -> Result<Option<Value>, String> {
     if value.get("$enum").is_some_and(|item| item["type"] != ty) {
         return Err(format!("expected {ty}"));

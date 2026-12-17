@@ -216,6 +216,12 @@ impl<'a> Alias<'a> {
             return false;
         };
         let changed = match (&self.current, &next) {
+            (Some(a), Some(b)) if wire == "shape" => {
+                match (world_aliases::received_part_type(a), world_aliases::received_part_type(b)) {
+                    (Some(old), Some(new)) => old != new,
+                    _ => !world::attribute_value_eq(a, b),
+                }
+            }
             (Some(a), Some(b)) => !world::attribute_value_eq(a, b),
             (None, None) => false,
             _ => true,
