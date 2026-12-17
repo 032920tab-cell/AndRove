@@ -1093,6 +1093,35 @@ fn geometry_overlap_checks_each_disconnected_surface_for_containment() {
 }
 
 #[test]
+fn embedded_ball_uses_nearest_hull_plane_and_respects_other_pieces() {
+    let cube = |x: f64| (0..8).map(|i| [
+        x + if i & 1 == 0 { -1. } else { 1. },
+        if i & 2 == 0 { -1. } else { 1. },
+        if i & 4 == 0 { -1. } else { 1. },
+    ]).collect::<Vec<_>>();
+    let ball = PosedPrimitive {
+        position: [0.8,0.1,0.], rotation: IDENTITY_ROT, size: [0.6;3], shape: 0,
+    };
+    let single = FixedGeometry::from_hulls(vec![cube(0.)]);
+    let (normal, depth) = single.ball_contact(&ball).unwrap();
+    assert!(length3(sub3(normal,[1.,0.,0.])) < 1e-8);
+    assert!((depth - 0.5).abs() < 1e-8);
+    let compound = FixedGeometry::from_hulls(vec![cube(0.),cube(2.)]);
+    let (normal, depth) = compound.ball_contact(&ball).unwrap();
+    assert!(length3(sub3(normal,[0.,1.,0.])) < 1e-8);
+    assert!((depth - 1.2).abs() < 1e-8);
+
+    let rotate = |[x,y,z]: V3| [0.6*x - 0.8*y, 0.8*x + 0.6*y, z];
+    let tilted = FixedGeometry::from_hulls(vec![cube(0.).into_iter().map(rotate).collect()]);
+    for x in [0.8, 1., 1.1] {
+        let pose = PosedPrimitive { position: rotate([x,0.1,0.]), ..ball };
+        let (normal, depth) = tilted.ball_contact(&pose).unwrap();
+        assert!(length3(sub3(normal,[0.6,0.8,0.])) < 1e-7);
+        assert!((depth - (1.3-x)).abs() < 1e-7);
+    }
+}
+
+#[test]
 fn owned_compound_mesh_translation_merges_simultaneous_piece_hits() {
     let feet = |half: f64| FixedGeometry::from_hulls([-8.,8.].map(|x| {
         (0..8).map(|i| [x + if i&1==0 {-half} else {half},
@@ -1527,8 +1556,39 @@ impl FixedGeometry {
     pub(in crate::rust_host) fn ball_contact(&self, ball: &PosedPrimitive) -> Option<(V3, f64)> {
         let body = Self::source(ball);
         let (center, radius) = sphere_core(body.piece(0))?;
-        let (normal, signed) = self.surface_from(center, &mut 0)?;
-        Some((normal, radius - signed))
+        let mut work = 0;
+        let (delta, signed) = self.nearest_delta(center, &mut work).ok()?;
+        if signed.abs() > CONTACT_EPS {
+            return Some((scale3(delta, 1. / signed), radius - signed));
+        }
+        // Support distance is zero throughout a solid hull. Recover an
+        // outward face, using the same cached triangulation as buoyancy.
+        let faces = self.water_faces()?;
+        charge(&mut work, faces.len()).ok()?;
+        let mut best = None;
+        let mut limit = f64::INFINITY;
+        for &[a,b,c] in faces {
+            let axis = cross(sub3(b,a), sub3(c,a));
+            let len = length3(axis);
+            if len <= 1e-12 { continue; }
+            let n = scale3(axis, 1. / len);
+            let gap = dot3(n, sub3(a, center));
+            let depth = gap.max(0.) + radius;
+            if gap < -CONTACT_EPS || depth >= limit { continue; }
+            // The perpendicular foot must lie on the actual triangle,
+            // not its plane extended across a gap between pieces.
+            if [(a,b),(b,c),(c,a)].into_iter().any(|(p,q)| {
+                let edge = sub3(q,p);
+                dot3(n, cross(edge, sub3(center,p))) < -CONTACT_EPS * length3(edge)
+            }) { continue; }
+            // Reject interior seams, including gaps narrower than the ball.
+            let corrected = add3(center, scale3(n, depth));
+            let (_, clearance) = self.nearest_delta(corrected, &mut work).ok()?;
+            if clearance + CONTACT_EPS < radius { continue; }
+            best = Some((n, depth));
+            limit = depth;
+        }
+        best
     }
 
     pub(super) fn closest_point(ctx: &WorldRef, id: &str, center: V3) -> mlua::Result<Option<V3>> {
