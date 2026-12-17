@@ -1168,13 +1168,18 @@ fn compound_correction_does_not_sweep_a_free_member_through_a_wall() {
     let moving = FixedGeometry::from_hulls(vec![
         block(1.,0.5,0.,1.), block(1.,0.5,10.,0.2),
     ]);
-    for (wall_y,axis,expected) in [(0.5,1,4.5),(1.5,0,4.)] {
+    for (wall_x,wall_y,axis,expected) in [
+        (3.,0.5,1,4.5), (3.,1.5,0,4.),
+        (1.3,0.5,1,4.5), // flush: slide along the wall, not through it
+        (0.7,0.5,0,4.), // separating from a flush wall
+        (3.,0.8,0,4.), // grazing the top during the correction
+    ] {
         let target = FixedGeometry::from_hulls(vec![
-            block(0.,0.,0.,4.), block(3.,wall_y,10.,0.1),
+            block(0.,0.,0.,4.), block(wall_x,wall_y,10.,0.1),
         ]);
         for (a,b,sign) in [(&moving,&target,1.),(&target,&moving,-1.)] {
             let (_,n,depth) = a.hull_exit(b).expect("missing unblocked exit");
-            assert!((n[axis]-sign).abs()<1e-6, "wall_y={wall_y}: {n:?}");
+            assert!((n[axis]-sign).abs()<1e-6, "wall=({wall_x},{wall_y}): {n:?}");
             assert!((depth-expected).abs()<1e-6, "{depth}");
         }
     }
@@ -1776,17 +1781,31 @@ impl FixedGeometry {
                         charge(work,src.len()+dst.len()).ok()?;
                         let obstacle = vertex_bounds(dst);
                         if !path.overlaps(obstacle,1e-6) { continue; }
-                        // A different member can cross a thin obstacle and
-                        // finish clear. Only a pair already intersecting at
-                        // the start is allowed to pass out of that overlap.
+                        // The swept volume of a translated convex hull is
+                        // the convex hull of its start and end positions.
+                        // Inset its support toward an interior point so
+                        // flush and grazing faces aren't treated as embedded.
                         if depth > 1e-6 && (moving.len() > 1 || fixed.len() > 1) {
-                            let motion = Motion { center:[0.;3], direction:n, length:depth,
-                                gradient:0., margin:0. };
-                            let hit = sweep_pair(Piece::Hull(src), Piece::Hull(dst),
-                                motion, depth, work).ok()?;
-                            if hit.is_some_and(|h| h.distance > 0. && h.distance < depth - 1e-6) {
-                                blocked = true;
-                                break 'pairs;
+                            let center = scale3(src.iter().copied().fold([0.;3],add3),
+                                1. / src.len() as f64);
+                            let inset = (1e-6 / length3(sub3(bounds.high,bounds.low))).min(0.01);
+                            let penetrates = |swept: bool, work: &mut usize| {
+                                cast_distance(|axis| {
+                                    let p = Piece::Hull(src).support(axis);
+                                    let mut point = add3(p,scale3(sub3(center,p),inset));
+                                    if swept && dot3(shift,axis) > 0. {
+                                        point = add3(point,shift);
+                                    }
+                                    let target = Piece::Hull(dst).support(scale3(axis,-1.));
+                                    CastVertex { delta:sub3(point,target),target }
+                                },work).ok().map(|hit| hit.distance <= CONTACT_EPS)
+                            };
+                            if !bounds.overlaps(obstacle,CONTACT_EPS) || !penetrates(false,work)? {
+                                if penetrates(true,work)? {
+                                    blocked = true;
+                                    break 'pairs;
+                                }
+                                continue;
                             }
                         }
                         if !moved.overlaps(obstacle,1e-6) { continue; }
