@@ -2398,8 +2398,8 @@ fn fire_animation_frames(
                     layer.audible(t.parameters.as_deref()).then_some((id.as_str(),1.,*w))
                 });
             for (index,(id, weight, window)) in [first, second].into_iter().chain(layers).enumerate() {
-                let audible = if window.shot {
-                    blend.shot_events().0
+                let audible = if let Some(shot) = window.shot {
+                    blend.shot_events(shot).0
                 } else { weight != 0. || (blend.overlay && blend.arithmetic) || (blend.selects() && !id.is_empty()) };
                 if audible {
                     if let Some(clip) = clips.get(id) {
@@ -2447,7 +2447,7 @@ fn visit_graph_input<'a>(
             for frame in crossed_frames(clip.keyframes(), x, y, y >= x, include) {
                 let distance = (frame.time-x).abs()/window.speed;
                 let at = if rate > 0. { (traversed + distance)/rate } else { 0. };
-                if window.shot && !graph.blend.as_ref().is_some_and(|b| b.shot_audible_at(at)) {
+                if window.shot.is_some_and(|shot| !graph.blend.as_ref().is_some_and(|b| b.shot_audible_at(shot,at))) {
                     continue;
                 }
                 visit(at,frame)?;
@@ -2468,8 +2468,8 @@ fn visit_graph_input<'a>(
         let a = graph.elapsed(window, from, length, duration);
         let b = graph.elapsed(window, to, length, duration);
         if a.min(b) > duration || a.max(b) < 0. { return Ok(()); }
-        let include = if window.shot {
-            graph.blend.as_ref().is_some_and(|v| v.shot_events().1)
+        let include = if let Some(shot) = window.shot {
+            graph.blend.as_ref().is_some_and(|v| v.shot_events(shot).1)
         } else { include_start && (!t.wrapped || graph.independent()) };
         return emit(a.clamp(0.,duration), b.clamp(0.,duration), include);
     }

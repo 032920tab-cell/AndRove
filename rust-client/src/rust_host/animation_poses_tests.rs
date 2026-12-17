@@ -563,7 +563,12 @@ fn start_shot(player:bool) -> (Lua,WorldRef) {
 }
 
 fn shot_with_controls(player:bool,before:bool,timed:bool) -> (Lua,WorldRef) {
+    gesture_setup(player,before,timed,false)
+}
+
+fn gesture_setup(player:bool,before:bool,timed:bool,locomotion:bool) -> (Lua,WorldRef) {
         let (lua,ctx)=setup();
+        lua.globals().set("locomotion",locomotion).unwrap();
         lua.globals().set("usePlayer",player).unwrap();
         lua.globals().set("beforeFinish",before).unwrap();
         lua.globals().set("timed",timed).unwrap();
@@ -586,6 +591,19 @@ fn shot_with_controls(player:bool,before:bool,timed:bool) -> (Lua,WorldRef) {
             base:SetAttribute("AnimationId","Walk")
             top:SetAttribute("AnimationId","Wave")
             local shot=node("OneShotNode")
+            if locomotion then
+                local blend=node("Blend1DNode")
+                local run=node("ClipNode")
+                run:SetAttribute("AnimationId","Run")
+                for name,input in {Walk=base,Run=run} do
+                    blend:AddInputPin(name)
+                    local w=Instance.new("ObjectValue",blend)
+                    w.Name,w.Value=name,input
+                    w:SetAttribute("Position",if name=="Run" then 1 else 0)
+                end
+                blend:SetAttribute("Position",.25)
+                base=blend
+            end
             wire(shot,"Base",base)
             wire(shot,"OneShot",top)
             shot:SetAttribute("TransitionInDuration",.5)
@@ -913,6 +931,96 @@ fn select_node_switches_named_inputs_with_destination_fades() {
             let sched=lua.app_data_ref::<scheduler::SchedulerRef>().unwrap().clone();
             scheduler::step(&lua,&sched,std::time::Instant::now(),std::time::Duration::from_secs(1));
             lua.load("assert(table.concat(marks,',')=='walk,run,idle,walk',table.concat(marks,','))").exec().unwrap();
+        }
+    }
+}
+
+#[test]
+fn stacked_gestures_keep_independent_clocks_and_replay_edges() {
+    let (lua,ctx)=setup();
+    lua.load(r#"
+        local graph=Instance.new("AnimationGraphDefinition")
+        local function node(kind)
+            local n=Instance.new("AnimationNodeDefinition",graph)
+            n.NodeType=Enum.AnimationNodeType[kind]
+            return n
+        end
+        local function wire(n,key,value)
+            local w=Instance.new("ObjectValue",n)
+            w.Name,w.Value=key,value
+        end
+        local function clip(name)
+            local n=node("ClipNode")
+            n:SetAttribute("AnimationId",name)
+            return n
+        end
+        local function gesture(base,key)
+            graph:SetAttribute(key,false)
+            local n=node("OneShotNode")
+            n:SetAttribute("BlendMode",Enum.AnimationNodeBlendMode.Add)
+            n:SetAttribute("TransitionInDuration",0)
+            n:SetAttribute("TransitionOutDuration",0)
+            wire(n,"Base",base)
+            wire(n,"OneShot",clip(key))
+            local v=Instance.new("AnimationValueNodeDefinition",graph)
+            v.NodeType=Enum.AnimationValueNodeType.Expression
+            v:SetAttribute("Expression",key)
+            wire(n,"Trigger",Instance.new("AnimationValueOutputDefinition",v))
+            return n
+        end
+        wire(node("GraphOutput"),"Pose",gesture(gesture(clip("Idle"),"Wave"),"Lift"))
+        m=load(game:GetService("AnimationClipProvider"):RegisterAnimationClip(graph))
+        m.Looped=true
+        m:Play(0)
+    "#).exec().unwrap();
+    step(&lua,&ctx,0.);
+    for (id,x) in [("Idle",0.),("Wave",4.),("Lift",8.)] {
+        complete(&lua,id,clip(x));
+    }
+    let check=|dt,expected:f64| {
+        step(&lua,&ctx,dt);
+        let x:f64=lua.load("return joint.Transform.X").eval().unwrap();
+        assert!((x-expected).abs()<0.001,"{x} != {expected}");
+    };
+    lua.load("m:SetParameter('Wave',true)").exec().unwrap();
+    check(0.5,1.);
+    lua.load("m:SetParameter('Lift',true)").exec().unwrap();
+    check(0.5,4.);
+    check(1.,6.);
+    check(0.5,0.);
+    lua.load("m:Play(0)").exec().unwrap();
+    check(0.5,3.);
+}
+
+#[test]
+fn one_shot_cancellation_returns_to_moving_blend() {
+    for player in [false,true] {
+        let (lua,ctx)=gesture_setup(player,false,true,true);
+        for (name,x) in [("Walk",4.),("Run",12.),("Wave",16.)] {
+            let mut data=clip(x);
+            for time in [1.25,0.75,0.25] {
+                data["keyframes"].as_array_mut().unwrap().insert(1,json!({
+                    "time":time,"name":name,"poses":[],"markers":[{"name":"Step","value":name}]
+                }));
+            }
+            complete(&lua,name,data);
+        }
+        let check=|dt,x:f64| {
+            step(&lua,&ctx,dt);
+            let actual:f64=lua.load("return joint.Transform.X").eval().unwrap();
+            assert!((actual-x).abs()<0.001,"{actual} != {x}");
+        };
+        check(0.5,1.5);
+        lua.load("m:SetParameter('Fire',true)").exec().unwrap();
+        check(0.25,2.125);
+        check(0.25,4.);
+        lua.load("m:SetParameter('Abort',true)").exec().unwrap();
+        check(0.25,4.875);
+        check(0.5,5.25);
+        if !player {
+            let sched=lua.app_data_ref::<scheduler::SchedulerRef>().unwrap().clone();
+            scheduler::step(&lua,&sched,std::time::Instant::now(),std::time::Duration::from_secs(1));
+            lua.load("assert(table.concat(marks,',')=='Walk,Walk,Wave,Walk,Wave',table.concat(marks,','))").exec().unwrap();
         }
     }
 }

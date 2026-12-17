@@ -58,7 +58,7 @@ pub(super) struct ClipWindow {
     pub speed: f64,
     driver: Option<u16>,
     mask: Option<u16>,
-    pub shot: bool,
+    pub shot: Option<u16>,
     selection: Option<u16>,
 }
 
@@ -67,7 +67,7 @@ enum PlayMode { Loop, PingPong, Hold, Reset }
 
 impl Default for ClipWindow {
     fn default() -> Self {
-        Self { start: 0., end: f64::INFINITY, reverse: false, mode: PlayMode::Loop, speed: 1., driver: None, mask: None, shot: false, selection:None }
+        Self { start: 0., end: f64::INFINITY, reverse: false, mode: PlayMode::Loop, speed: 1., driver: None, mask: None, shot: None, selection:None }
     }
 }
 
@@ -197,6 +197,7 @@ mod shot;
 mod select;
 
 pub(super) struct Layer {
+    gesture: Option<Box<shot::Shot>>,
     nested: Option<Box<NestedBlend>>,
     sample: Option<std::cell::Cell<(f64,bool)>>,
     pub rest_base: bool,
@@ -216,15 +217,17 @@ impl Layer {
         self.nested.as_ref().map(|n| n.source.blend.as_ref().unwrap().stops.len())
     }
     fn base() -> Self {
-        Self { nested: None, sample: None, rest_base: false, group: None, mask: None, rank: 0, pass_events: true, sign: 0, weight: 1.,
+        Self { gesture: None, nested: None, sample: None, rest_base: false, group: None, mask: None, rank: 0, pass_events: true, sign: 0, weight: 1.,
             extend: true, driver: None, extrapolate: None }
     }
 
     pub fn audible(&self, params: Option<&mlua::Table>) -> bool {
+        if let Some(shot) = &self.gesture { return shot.events().0; }
         if let Some(sample) = &self.sample { return sample.get().1; }
         self.pass_events || self.weight(params) != 0.
     }
     pub fn weight(&self, params: Option<&mlua::Table>) -> f64 {
+        if let Some(shot) = &self.gesture { return shot.weight(); }
         if let Some(sample) = &self.sample { return sample.get().0; }
         let w = self.driver.as_ref().and_then(|f| f.evaluate(params))
             .filter(|v| v.is_finite()).unwrap_or(self.weight);
@@ -263,12 +266,16 @@ impl Blend {
     pub fn selection_audible(&self,index:usize,at:f64) -> bool {
         self.selector.as_ref().is_none_or(|s| s.audible(index,at))
     }
-    pub fn shot_events(&self) -> (bool,bool) {
-        self.shot.as_ref().map_or((false,false),|s| s.events())
+    fn gesture(&self, index:u16) -> Option<&shot::Shot> {
+        self.shot.as_deref().or_else(|| self.layers.as_ref()?.get(index as usize)?.gesture.as_deref())
     }
 
-    pub fn shot_audible_at(&self, age:f64) -> bool {
-        self.shot.as_ref().is_some_and(|s| s.audible_at(age))
+    pub fn shot_events(&self,index:u16) -> (bool,bool) {
+        self.gesture(index).map_or((false,false),|s| s.events())
+    }
+
+    pub fn shot_audible_at(&self,index:u16,age:f64) -> bool {
+        self.gesture(index).is_some_and(|s| s.audible_at(age))
     }
 
     pub fn composite_inputs(&self) -> impl Iterator<Item=(&str,f64,ClipWindow)> {
@@ -387,6 +394,9 @@ impl GraphSource {
         self.offset.set(0.);
         if let Some(b) = &self.blend {
             if let Some(s) = &b.shot { s.reset(); }
+            for layer in b.layers.iter().flatten() {
+                if let Some(s) = &layer.gesture { s.reset(); }
+            }
             if let Some(s) = &b.selector { s.reset(); }
             for speed in &b.speeds { speed.clock.set((1., 0.)); }
         }
@@ -402,6 +412,13 @@ impl GraphSource {
         if let Some(layers) = &b.layers {
             let t = self.offset.get()+position;
             for (start,layer) in layers.iter().enumerate() {
+                if let Some(s) = &layer.gesture {
+                    let (_,id,w) = &b.stops[start];
+                    if let Some(full) = clips.get(id).and_then(|c| c["length"].as_f64()) {
+                        let (rate,bias) = self.clock(*w);
+                        s.step(params,t*rate+bias,delta,rate,w.duration(full));
+                    }
+                }
                 let Some(nested) = &layer.nested else { continue };
                 let source = &nested.source;
                 let child = source.blend.as_ref().unwrap();
@@ -481,8 +498,8 @@ impl GraphSource {
             let (rate, bias) = self.clock(w);
             let start = if let Some(i)=w.selection {
                 self.blend.as_ref().and_then(|b| b.selector.as_ref()).map_or(0.,|s| s.origin(i))
-            } else if w.shot {
-                self.blend.as_ref().and_then(|b| b.shot.as_ref()).map_or(0.,|s| s.origin())
+            } else if let Some(index) = w.shot {
+                self.blend.as_ref().and_then(|b| b.gesture(index)).map_or(0.,|s| s.origin())
             } else { 0. };
             t * rate + bias - start
         } else if length == duration || length <= 0. { t }
@@ -605,7 +622,12 @@ impl LocalGraph {
             let ty = enums::catalog_name("AnimationNodeType",node.properties.get("NodeType")?["$enum"]["value"].as_i64()?)?;
             let start = self.links.partition_point(|l| l.target < current);
             let inputs = self.links[start..].iter().take_while(|l| l.target == current);
-            if current != root && matches!(ty,"SpeedNode"|"AddNode"|"SubtractNode"|"OverNode"|"CompositeNode") {
+            // Gesture timing needs a single clip duration, possibly wrapped
+            // by masks or speed controls. Never discard a composite's trigger.
+            if operation.gesture.is_some() && !matches!(ty,"SpeedNode"|"MaskNode"|"ClipNode") {
+                return None;
+            }
+            if current != root && matches!(ty,"SpeedNode"|"AddNode"|"SubtractNode"|"OverNode"|"CompositeNode"|"OneShotNode") {
                 let mut rates = inputs.clone().filter(|l| l.name == "Speed");
                 if let Some(wire) = rates.next() {
                     if rates.next().is_some() || speeds.len() >= 256 { return None; }
@@ -640,7 +662,7 @@ impl LocalGraph {
                         }
                     };
                     let mut layer = Layer {
-                        nested: None, sample: None, rest_base: false, group: None, mask: None, rank, sign, pass_events: false, driver: None, extrapolate: None,
+                        gesture: None, nested: None, sample: None, rest_base: false, group: None, mask: None, rank, sign, pass_events: false, driver: None, extrapolate: None,
                         weight: if base { 1. } else { link.attributes.get("Weight").map_or(Some(1.),Json::as_f64)? },
                         extend: link.attributes.get("Extrapolate").and_then(Json::as_bool).unwrap_or(false),
                     };
@@ -671,7 +693,17 @@ impl LocalGraph {
                 }
                 continue;
             }
+            let mut gesture = None;
             let (base,top,sign) = match ty {
+                "OneShotNode" => {
+                    gesture = Some(Box::new(shot::Shot::new(node)));
+                    let sign = match shot::choice(node,"BlendMode","AnimationNodeBlendMode").as_deref() {
+                        Some("Add") => 1,
+                        Some("Subtract") => -1,
+                        _ => 0,
+                    };
+                    ("Base","OneShot",sign)
+                }
                 "Blend1DNode" | "Blend2DNode" => {
                     composite = true;
                     let mut source = self.compile_source(current,true)?;
@@ -729,8 +761,9 @@ impl LocalGraph {
                 match link.name.as_str() {
                     key if key == base && lower.is_none() => lower = Some(link),
                     key if key == top && upper.is_none() => upper = Some(link),
-                    "Weight" if driver.is_none() => driver = Some(self.formula(link)?),
+                    "Weight" if gesture.is_none() && driver.is_none() => driver = Some(self.formula(link)?),
                     "Speed" => (),
+                    key if gesture.is_some() => gesture.as_mut()?.wire(key,self.formula(link)?)?,
                     _ => return None,
                 }
             }
@@ -738,7 +771,7 @@ impl LocalGraph {
                 tasks.push(Task::Finish(result.len(),operation));
             }
             tasks.push(Task::Visit(upper?.source?,upper,Layer {
-                nested: None, sample: None, rest_base: false, group: None, mask: None, rank: 1, pass_events: sign != 0, sign, driver, extend: true, extrapolate: None,
+                gesture, nested: None, sample: None, rest_base: false, group: None, mask: None, rank: 1, pass_events: sign != 0, sign, driver, extend: true, extrapolate: None,
                 weight: node.attributes.get("Weight").map_or(Some(1.),Json::as_f64)?,
             },depth+1,scale,parent));
             tasks.push(Task::Visit(lower?.source?,lower,Layer::base(),depth+1,scale,parent));
@@ -818,10 +851,11 @@ impl LocalGraph {
                     let root_masks = masks.len();
                     let chain = if ty == "CompositeNode" {
                         Some(self.layer_chain(source,&mut speeds,&mut masks)?)
-                    } else if matches!(ty,"AddNode"|"SubtractNode"|"OverNode") {
+                    } else if matches!(ty,"AddNode"|"SubtractNode"|"OverNode"|"OneShotNode") {
                         self.layer_chain(source,&mut speeds,&mut masks)
                     } else { None };
                     if chain.is_none() { speeds.clear(); masks.truncate(root_masks); }
+                    else { shot = None; }
                     let overlay = chain.is_none() && (arithmetic || ty == "OverNode" || shot.is_some());
                     let axis = if selector.is_some() { "Selection" } else if planar { "X" } else if overlay { "Weight" } else { "Position" };
                     let mut points = Vec::new();
@@ -924,7 +958,11 @@ impl LocalGraph {
                                 _ => return None,
                             }
                         };
-                        if chain.is_some() {
+                        if let Some(leaves) = &chain {
+                            if leaves[ordinal].1.gesture.is_some() {
+                                window.mode = PlayMode::Hold;
+                                window.shot = Some(ordinal.try_into().ok()?);
+                            }
                             stops.push((ordinal as f64,id,window));
                             continue;
                         }
@@ -999,7 +1037,7 @@ impl LocalGraph {
                     if overlay && stops.len() != 2 { return None; }
                     if shot.is_some() {
                         stops[1].2.mode = PlayMode::Hold;
-                        stops[1].2.shot = true;
+                        stops[1].2.shot = Some(1);
                     }
                     // Keep the public clock in unscaled first-clip seconds.
                     let window = ClipWindow { speed: 1., driver: None, ..stops[0].2 };
