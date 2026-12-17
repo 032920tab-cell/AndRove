@@ -5056,6 +5056,45 @@ fn loads_do_not_transfer_between_sockets_on_the_same_body() {
 }
 
 #[test]
+fn restored_constraint_bindings_require_a_new_load_sample() {
+    run(r#"
+        local q,b=body(10)
+        local r,c=body(20)
+        local line=Instance.new("LineForce",workspace)
+        line.Attachment0,line.Attachment1=a,b
+        line.ReactionForceEnabled=true
+        line.Magnitude=50
+        local f=Instance.new("VectorForce",p)
+        f.Attachment0=a
+        f.RelativeTo=Enum.ActuatorRelativeTo.World
+        f.Force=v(8,0,0)
+        step()
+        near(line:GetDebugAppliedForce(1),v(-50,0,0))
+        line.ReactionForceEnabled=false
+        line.ReactionForceEnabled=true
+        near(line:GetDebugAppliedForce(0),v(50,0,0),"primary retained")
+        near(line:GetDebugAppliedForce(1),Vector3.zero,"old reaction")
+        f.Attachment1=b
+        near(f:GetDebugAppliedForce(0),v(8,0,0),"unused socket")
+        f.RelativeTo=Enum.ActuatorRelativeTo.Attachment1
+        f.RelativeTo=Enum.ActuatorRelativeTo.World
+        near(f:GetDebugAppliedForce(0),Vector3.zero,"old reference")
+        step()
+        assert(line:GetDebugAppliedForce(1).Magnitude>49)
+        line.Enabled=false
+        line.Enabled=true
+        near(line:GetDebugAppliedForce(0),Vector3.zero,"re-enabled")
+        step()
+        line.Attachment1=b
+        assert(line:GetDebugAppliedForce(0).Magnitude>49)
+        line.Attachment1=c
+        line.Attachment1=b
+        near(line:GetDebugAppliedForce(0),Vector3.zero,"restored socket")
+        near(line:GetDebugAppliedForce(1),Vector3.zero,"restored reaction")
+    "#);
+}
+
+#[test]
 fn readings_do_not_follow_rebound_attachments_or_reparented_servos() {
     run(r#"
         local q,b=body(10)

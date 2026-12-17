@@ -34,6 +34,7 @@ mod rocket;
 mod board;
 #[path = "physics_loads.rs"]
 mod loads;
+pub(crate) use loads::binding_changed;
 #[path = "physics_align.rs"]
 mod align;
 pub(crate) use align::{OwnedPosition,DistanceDrive,JointStops,ForceFrame};

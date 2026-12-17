@@ -6853,6 +6853,11 @@ fn set_property_value_watched(
     if character_property {
         super::player_lifecycle::local_character(lua, ctx, id, old_value.as_ref(), &value)?;
     } else if changed && key != "Parent" {
+        if matches!(key, "Attachment0" | "Attachment1" | "Enabled" | "Mode" | "RelativeTo"
+            | "ReactionForceEnabled" | "ReactionTorqueEnabled")
+        {
+            super::frame_phases::local_physics::binding_changed(lua, ctx, id, key);
+        }
         if key == "Name" && (class.as_deref() == Some("Player")
             || (class.as_deref() == Some("Model") && ctx.borrow().nodes.parent(id).flatten()
                 .is_some_and(|parent| ctx.borrow().nodes.class_name(&parent) == Some("Workspace"))))

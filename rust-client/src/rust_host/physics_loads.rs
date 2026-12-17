@@ -174,6 +174,29 @@ pub(super) fn retire_internal(ctx: &world::WorldRef, state: &mut LocalPhysicsSta
     state.load_topology = Some(topology);
 }
 
+// Invalidate on the write, not just when queried: a script can restore
+// the original binding before the next read or solver step.
+pub(crate) fn binding_changed(lua: &Lua, ctx: &world::WorldRef, id: &str, key: &str) {
+    let Some(state) = lua.app_data_ref::<LocalPhysicsRef>() else { return };
+    let Ok(mut st) = state.0.try_borrow_mut() else { return };
+    if st.world_uid != ctx.borrow().uid { return; }
+    let Some(reading) = st.loads.get_mut(id) else { return };
+    match key {
+        "ReactionForceEnabled" | "ReactionTorqueEnabled" => {
+            if ctx.borrow().nodes.class_name(id).is_some_and(|c| !receives_reaction(ctx, id, c)) {
+                reading.sample.reaction = false;
+            }
+        }
+        "Enabled" if read_bool(ctx, id, "Enabled") == Some(false) => {
+            st.loads.remove(id);
+        }
+        _ if !reading.matches(ctx, id) => {
+            st.loads.remove(id);
+        }
+        _ => {}
+    }
+}
+
 fn read(
     lua: &Lua,
     ctx: &world::WorldRef,
