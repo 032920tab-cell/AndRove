@@ -7,6 +7,7 @@ pub(super) enum Stage {
     Section(Filter),
     Tremolo(Tremolo),
     Distortion(f64),
+    Echo(echo::Echo),
     Compressor {
         threshold: f64,
         exponent: f64,
@@ -301,6 +302,7 @@ impl Filter {
 
 #[derive(Default)]
 pub(super) struct History {
+    delay: Option<Box<echo::Delay>>,
     source: String,
     filters: Vec<Stage>,
     state: Vec<[f64; 2]>,
@@ -309,6 +311,7 @@ pub(super) struct History {
 impl History {
     pub(super) fn storage_bytes(&self) -> usize {
         self.source.capacity()
+            + self.delay.as_ref().map_or(0, |d| d.storage_bytes())
             + self.state.capacity() * std::mem::size_of::<[f64; 2]>()
             + self.filters.capacity() * std::mem::size_of::<Stage>()
             + self
@@ -328,8 +331,11 @@ impl History {
         first: f64,
         samples: &mut [f64],
         detector: Option<&[f64]>,
-    ) {
+    ) -> mlua::Result<()> {
         if self.source != source || self.filters != filters {
+            if self.source != source || !matches!(filters.last(), Some(Stage::Echo(_))) {
+                self.delay = None;
+            }
             source.clone_into(&mut self.source);
             filters.clone_into(&mut self.filters);
             let count = filters
@@ -338,7 +344,7 @@ impl History {
                     Stage::Section(section) => section.count,
                     Stage::Compressor { .. } => 2,
                     Stage::Limiter { .. } | Stage::Gate { .. } => 1,
-                    Stage::Tremolo(_) | Stage::Distortion(_) => 0,
+                    Stage::Tremolo(_) | Stage::Distortion(_) | Stage::Echo(_) => 0,
                 })
                 .sum();
             self.state = vec![[0.; 2]; count];
@@ -347,6 +353,12 @@ impl History {
         for stage in filters.iter().rev() {
             let filter = match stage {
                 Stage::Section(filter) => filter,
+                Stage::Echo(settings) => {
+                    self.delay
+                        .get_or_insert_with(Default::default)
+                        .apply(settings, samples)?;
+                    continue;
+                }
                 Stage::Compressor {
                     threshold,
                     exponent,
@@ -443,5 +455,6 @@ impl History {
                 }
             }
         }
+        Ok(())
     }
 }

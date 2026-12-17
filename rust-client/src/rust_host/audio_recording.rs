@@ -27,6 +27,26 @@ struct State {
     next: u64,
 }
 type Shared = Rc<RefCell<State>>;
+pub(super) fn history_bytes(lua: &Lua) -> usize {
+    let Some(shared) = lua.app_data_ref::<Shared>() else {
+        return 0;
+    };
+    let Ok(state) = shared.try_borrow() else {
+        return 0;
+    };
+    state
+        .takes
+        .values()
+        .map(|take| {
+            take.histories.capacity() * std::mem::size_of::<filter::History>()
+                + take
+                    .histories
+                    .iter()
+                    .map(filter::History::storage_bytes)
+                    .sum::<usize>()
+        })
+        .sum()
+}
 pub(super) fn visit_samples(lua: &Lua, mut visit: impl FnMut(&Rc<Pcm>)) {
     let Some(shared) = lua.app_data_ref::<Shared>() else {
         return;
@@ -145,7 +165,7 @@ fn start(lua: &Lua, ctx: &WorldRef, id: &str, _: MultiValue) -> Result<MultiValu
 fn stop(lua: &Lua, ctx: &WorldRef, id: &str, _: MultiValue) -> Result<MultiValue> {
     if let Some(take) = state(lua).borrow_mut().takes.get_mut(id) {
         take.recording = false;
-        take.histories.clear();
+        take.histories = Vec::new();
     }
     set(lua, ctx, id, "IsRecording", json!(false))?;
     Ok(MultiValue::new())
@@ -340,14 +360,19 @@ pub(in crate::rust_host::playback) fn record(
             let mut players = sources.iter_mut().peekable();
             let mut speech = speech_inputs.iter().peekable();
             let first = (start * RATE).round() + offset as f64;
-            renderer.mix(&inputs, histories, first, &mut mix[..n], |i, _, _, dest| {
-                if let Some((_, src)) = players.next_if(|(index, _)| *index == i) {
-                    src.mix(dest, start, offset);
-                } else if let Some((_, src)) = speech.next_if(|(index, _)| *index == i) {
-                    src.mix(dest, offset as isize);
-                }
-                Ok(())
-            })?;
+            let rendered =
+                renderer.mix(&inputs, histories, first, &mut mix[..n], |i, _, _, dest| {
+                    if let Some((_, src)) = players.next_if(|(index, _)| *index == i) {
+                        src.mix(dest, start, offset);
+                    } else if let Some((_, src)) = speech.next_if(|(index, _)| *index == i) {
+                        src.mix(dest, offset as isize);
+                    }
+                    Ok(())
+                });
+            if rendered.is_err() {
+                take.recording = false;
+                break;
+            }
             let mut buf = [0i16; CHUNK];
             for i in 0..n {
                 buf[i] = (mix[i] * 32768.).round() as i16;
@@ -362,7 +387,7 @@ pub(in crate::rust_host::playback) fn record(
         take.recording &= length < LIMIT;
         let done = !take.recording;
         if done {
-            take.histories.clear();
+            take.histories = Vec::new();
         }
         drop(data);
         set(lua, ctx, &id, "TimeLength", json!(length as f64 / RATE))?;

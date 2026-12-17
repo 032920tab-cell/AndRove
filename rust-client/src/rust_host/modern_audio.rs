@@ -8,6 +8,8 @@ use std::time::{Duration, Instant};
 mod analysis;
 #[path = "audio_filter.rs"]
 mod filter;
+#[path = "audio_echo.rs"]
+mod echo;
 #[path = "audio_samples.rs"]
 mod audio_samples;
 #[path = "speech_samples.rs"]
@@ -233,7 +235,7 @@ pub(super) struct Mixer {
 pub(super) fn storage_bytes(lua: &Lua, mixer: Option<&Mixer>) -> usize {
     use std::mem::size_of;
     let mut seen = HashSet::new();
-    let mut pcm_bytes = 0;
+    let mut pcm_bytes = recording::history_bytes(lua);
     let mut count = |pcm: &Rc<audio_samples::Pcm>| {
         if seen.insert(Rc::as_ptr(pcm)) {
             pcm_bytes += size_of::<audio_samples::Pcm>() + pcm.samples.capacity() * size_of::<i16>();
@@ -545,6 +547,9 @@ fn waveform(lua: &Lua, ctx: &WorldRef, _: &str) -> mlua::Result<Option<Value>> {
 
 pub(super) fn install(ctx: &WorldRef) {
     recording::install(ctx);
+    for key in ["DelayTime", "RampTime", "Feedback", "DryLevel", "WetLevel"] {
+        world::register_keyed_setter(ctx, key, echo::setter);
+    }
     for key in ["Attack", "Release", "MaxLevel", "Threshold", "Ratio", "MakeupGain"] {
         world::register_keyed_setter(ctx, key, filter::set_dynamics);
     }

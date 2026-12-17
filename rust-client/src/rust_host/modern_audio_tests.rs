@@ -173,6 +173,48 @@ fn idle_audio_drops_samples_and_the_last_destroyed_player_releases_the_cache() {
 }
 
 #[test]
+fn echo_repeats_after_stop_and_releases_recording_history() {
+    let (lua, ctx, _) = setup();
+    lua.load(r#"
+        e=Instance.new("AudioEcho",audio)
+        a=Instance.new("AudioAnalyzer",audio)
+        rec=Instance.new("AudioRecorder",audio)
+        local function wire(s,t)
+            local w=Instance.new("Wire",audio)
+            w.SourceInstance=s;w.TargetInstance=t
+            assert(w.Connected)
+        end
+        wire(p,e);wire(e,a);wire(e,rec)
+        e.DelayTime=9;e.Feedback=4;e.DryLevel=-100;e.WetLevel=20
+        assert(e.DelayTime==5 and e.Feedback==1 and e.DryLevel==-80 and e.WetLevel==10)
+        e.DelayTime=.05;e.Feedback=.5;e.WetLevel=0
+        rec:RecordAsync()
+        p:Play()
+    "#).exec().unwrap();
+    super::super::step(&lua, &ctx, 0.01).unwrap();
+    lua.load("assert(a.PeakLevel<.0001);p:Stop()").exec().unwrap();
+    for expected in [0.5, 0.25, 0.125] {
+        super::super::step(&lua, &ctx, 0.05).unwrap();
+        let peak = lua.load("return a.PeakLevel").eval::<f64>().unwrap();
+        assert!((peak-expected).abs()<0.001, "{peak}");
+    }
+    assert!(recording::history_bytes(&lua)>=2400*4);
+    lua.load("rec:Stop();e.Bypass=true;assert(a.PeakLevel==0)").exec().unwrap();
+    assert_eq!(recording::history_bytes(&lua),0);
+    let mut checked=false;
+    recording::visit_samples(&lua, |pcm| {
+        assert_eq!(pcm.samples.len(),7680);
+        for (i, expected) in [2,16384,8192,4096].into_iter().enumerate() {
+            let start=i*2400;
+            assert!(pcm.samples[start+8].abs_diff(expected)<=2);
+            if i<3 {assert!(pcm.samples[start+480..start+2400].iter().all(|x| *x==0));}
+        }
+        checked=true;
+    });
+    assert!(checked);
+}
+
+#[test]
 fn compressor_detects_sidechain_without_mixing_it_into_output() {
     let (lua, ctx, _) = setup();
     lua.load(r#"

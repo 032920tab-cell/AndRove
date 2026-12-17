@@ -98,6 +98,21 @@ const MAX_SAMPLES: usize = 16 * 1024 * 1024;
 const MAX_SOURCE: usize = 32 * 1024 * 1024;
 const MAX_RESIDENT: usize = 48 * 1024 * 1024;
 static RESIDENT: AtomicUsize = AtomicUsize::new(0);
+pub(super) fn grow_delay(ring: &mut Vec<f32>, needed: usize) -> mlua::Result<()> {
+    let charge = needed.saturating_sub(ring.capacity()) * 2;
+    let exhausted = || mlua::Error::RuntimeError("Echo sample memory exhausted".into());
+    RESIDENT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+        n.checked_add(charge).filter(|v| *v <= MAX_RESIDENT)
+    }).map_err(|_| exhausted())?;
+    if ring.try_reserve_exact(needed - ring.len()).is_err() {
+        RESIDENT.fetch_sub(charge, Ordering::Relaxed);
+        return Err(exhausted());
+    }
+    Ok(())
+}
+pub(super) fn release_delay(capacity: usize) {
+    RESIDENT.fetch_sub(capacity * 2, Ordering::Relaxed);
+}
 impl Drop for Pcm {
     fn drop(&mut self) {
         RESIDENT.fetch_sub(self.samples.capacity(), Ordering::Relaxed);

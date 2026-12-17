@@ -109,6 +109,13 @@ pub(super) fn upstream(lua: &Lua, ctx: &WorldRef, analyzer: &str) -> Option<Vec<
                     }
                     stack.push((src, gain, chain, Open));
                 }
+                Some("AudioEcho") => {
+                    let mut chain = filters.clone();
+                    if !flag(ctx, src, "Bypass", false) {
+                        chain.push(filter::Stage::Echo(echo::Echo::read(ctx, src)));
+                    }
+                    stack.push((src, gain, chain, Open));
+                }
                 Some("AudioDistortion") => {
                     let level = num(ctx, src, "Level", 0.5).clamp(0., 1.);
                     let mut chain = filters.clone();
@@ -179,7 +186,7 @@ impl Renderer {
                     histories.resize_with(histories.len().max(i + 1), Default::default);
                     let (main, rest) = child.split_first_mut().unwrap();
                     let detector = sidechain.then(|| rest[0].as_slice());
-                    histories[i].apply(id, filters, first, main, detector);
+                    histories[i].apply(id, filters, first, main, detector)?;
                     for (y, x) in dest.iter_mut().zip(main.iter()) {
                         *y += gain * x;
                     }
@@ -199,7 +206,7 @@ impl Renderer {
                         self.scratch.resize(dest.len(), 0.);
                         source(i, id, *gain, &mut self.scratch)?;
                         histories.resize_with(histories.len().max(i + 1), Default::default);
-                        histories[i].apply(id, filters, first, &mut self.scratch, None);
+                        histories[i].apply(id, filters, first, &mut self.scratch, None)?;
                         for (y, x) in dest.iter_mut().zip(&self.scratch) {
                             *y += x;
                         }
@@ -273,16 +280,28 @@ fn mix(
     } else {
         0
     };
-    let dynamic = inputs.iter().any(|r| {
-        r.stages().iter().any(|s| {
-            matches!(
-                s,
-                filter::Stage::Limiter { .. }
-                    | filter::Stage::Gate { .. }
-                    | filter::Stage::Compressor { .. }
-            )
+    // Bound both scratch space and work for a cold pull of a long echo.
+    let echo_frames = inputs
+        .iter()
+        .flat_map(Route::stages)
+        .filter_map(|s| match s {
+            filter::Stage::Echo(settings) => Some(settings.warmup()),
+            _ => None,
         })
-    });
+        .sum::<usize>();
+    let budget = 524288 / inputs.len();
+    let warmup = warmup + echo_frames.min(budget);
+    let dynamic = echo_frames > 0
+        || inputs.iter().any(|r| {
+            r.stages().iter().any(|s| {
+                matches!(
+                    s,
+                    filter::Stage::Limiter { .. }
+                        | filter::Stage::Gate { .. }
+                        | filter::Stage::Compressor { .. }
+                )
+            })
+        });
     let end = (ensure_store(lua).clock * RATE).round();
     let previous = if dynamic {
         ensure_store(lua)
@@ -361,6 +380,9 @@ fn mix(
         joined.extend_from_slice(&prior.unwrap().signal[len..]);
         joined.extend_from_slice(&out);
         return Ok(joined);
+    }
+    if len > 2 * n {
+        return Ok(out[len - n..].to_vec());
     }
     out.drain(..len - n);
     Ok(out)
