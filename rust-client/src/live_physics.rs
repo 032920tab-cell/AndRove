@@ -1835,6 +1835,11 @@ pub(crate) struct ColliderMemo {
     // Preserve base indices during filtering and welding. Extra mesh
     // colliders are appended after all ordinary parts have been placed.
     mesh_floors: HashMap<u32, ([f64;3], std::ops::Range<u32>)>,
+    // Borrow the last build only while it is still in use. Never retain
+    // another copy of the hulls or keep a discarded collision world alive.
+    previous_world: std::sync::Weak<CollisionWorld>,
+    #[cfg(test)]
+    mesh_reuses: usize,
     // Attachment and bone ancestors that contribute to rigid socket offsets.
     socket_owners: HashMap<Arc<str>, Arc<str>, foldhash::fast::RandomState>,
     changed_floors: std::collections::HashSet<Arc<str>>,
@@ -1946,6 +1951,14 @@ struct SeatMount {
 }
 
 impl ColliderMemo {
+    fn finish_world(&mut self, surfaces: Vec<Collider>) -> Arc<CollisionWorld> {
+        let world = Arc::new(CollisionWorld::new(surfaces));
+        if !self.mesh_floors.is_empty() {
+            self.previous_world = Arc::downgrade(&world);
+        }
+        world
+    }
+
     fn supports(&self, id: &str, floor: u32) -> bool {
         self.parts.get(id).is_some_and(|part| part.floor_index == floor
             || self.mesh_floors.get(&part.floor_index).is_some_and(|(_,extra)| extra.contains(&floor))
@@ -2520,9 +2533,9 @@ fn received_surfaces_near(
     memo.terrain_ids.clear();
     let mut terrain_ranges = Vec::new();
     let mut mesh_parts = Vec::new();
+    let previous = std::mem::take(&mut memo.previous_world).upgrade();
     memo.floor_members.clear();
     memo.floor_components.clear();
-    memo.mesh_floors.clear();
     memo.socket_owners.clear();
     memo.changed_floors.clear();
     // Simulator restarts can reuse the same geometry. Keep its sparse
@@ -2725,11 +2738,14 @@ fn received_surfaces_near(
         if !is_part {
             return;
         }
+        let mut old_index = u32::MAX;
         let collider = match parts.get_mut(node.id()) {
             Some(entry) => {
                 if !entry.record.is(&node) {
                     entry.collider = MemoCollider::of(part_collider(view, &node));
                     entry.record = node.record_mark();
+                } else {
+                    old_index = entry.floor_index;
                 }
                 entry.stamp = stamp;
                 entry.floor_index = u32::MAX;
@@ -2764,7 +2780,13 @@ fn received_surfaces_near(
             });
             let in_workspace = workspace.is_none_or(|ws| is_descendant_memo(view, node.id(), ws, &mut in_workspace_known));
             if !in_character && in_workspace && surfaces.len() + unanchored.len() < 65_536 {
-                if node.has_property("PhysicalConfigData") { mesh_parts.push(node.shared_id()); }
+                if node.has_property("PhysicalConfigData") {
+                    // A welded pose can change without touching this record.
+                    let reuse = if anchored && previous.is_some() {
+                        memo.mesh_floors.get(&old_index).map(|m| (old_index,m.1.clone()))
+                    } else { None };
+                    mesh_parts.push((node.shared_id(),reuse));
+                }
                 if anchored {
                     parts.get_mut(node.id()).unwrap().floor_index = surfaces.len() as u32;
                     SurfaceMotion::collect(floor_motion, surfaces.len(),
@@ -2828,7 +2850,7 @@ fn received_surfaces_near(
     // A noncolliding hub can be the only source of velocity for an entire
     // deck. Decode once per connected root, keeping its pivot in world space.
     let mut hub_motion = HashMap::new();
-    memo.counts = [surfaces.len() + unanchored.len(), unanchored.len()];
+    memo.counts[1] = unanchored.len();
     for &(mut bounds, ref id) in &unanchored {
         let placement = welded.get(id.as_ref());
         if let Some((_, (position, rotation))) = placement {
@@ -2875,24 +2897,33 @@ fn received_surfaces_near(
             surfaces.push(bounds);
         }
     }
-    for id in mesh_parts {
+    memo.mesh_floors.clear();
+    for (id,reuse) in mesh_parts {
         let Some(part) = parts.get(&id) else { continue };
         let index = part.floor_index;
         if index == u32::MAX { continue; }
-        let Some(node) = view.read_only_node(&id) else { continue };
-        let Some(pieces) = crate::owned_part_scene::MeshPiece::decode(&node) else { continue };
         let parent = surfaces[index as usize];
         let start = surfaces.len();
-        let mut first = None;
-        let mut overflow = false;
-        let valid = pieces.iter().all(|piece| piece.walk(&parent,|c| {
-            if first.is_none() { first = Some(c); }
-            else if surfaces.len() < 65_536 { surfaces.push(c); }
-            else { overflow = true; }
-        }).is_some() && !overflow);
-        if !valid { surfaces.truncate(start); continue; }
-        let Some(first) = first else { continue };
-        surfaces[index as usize] = first;
+        if let (Some(world),Some((old,range))) = (&previous,reuse) {
+            if start + range.len() > 65_536 { continue; }
+            surfaces[index as usize] = *world.collider(old);
+            surfaces.extend(range.map(|i| *world.collider(i)));
+            #[cfg(test)]
+            { memo.mesh_reuses += 1; }
+        } else {
+            let Some(node) = view.read_only_node(&id) else { continue };
+            let Some(pieces) = crate::owned_part_scene::MeshPiece::decode(&node) else { continue };
+            let mut first = None;
+            let mut overflow = false;
+            let valid = pieces.iter().all(|piece| piece.walk(&parent,|c| {
+                if first.is_none() { first = Some(c); }
+                else if surfaces.len() < 65_536 { surfaces.push(c); }
+                else { overflow = true; }
+            }).is_some() && !overflow);
+            if !valid { surfaces.truncate(start); continue; }
+            let Some(first) = first else { continue };
+            surfaces[index as usize] = first;
+        }
         let extra = start as u32..surfaces.len() as u32;
         let motion = floor_motion.get(&index).copied();
         for i in extra.clone() {
@@ -2905,6 +2936,7 @@ fn received_surfaces_near(
     }
     // Parts that are gone (or no longer parts) were not visited this build.
     memo.parts.retain(|_, entry| entry.stamp == stamp);
+    memo.counts[0] = surfaces.len();
     (surfaces, terrain_owner)
 }
 
@@ -4011,7 +4043,7 @@ impl LocalPrediction {
                     *collider_builds = collider_builds.saturating_add(1);
                     // The snapshot now covers every creation up to this tick.
                     recent_welds.clear();
-                    let surfaces = Arc::new(CollisionWorld::new(vec_surfaces));
+                    let surfaces = collider_memo.finish_world(vec_surfaces);
                     if let Some(shared) = player_shared_id.clone() {
                         *cached_colliders = Some(CachedColliderSet {
                             world_generation: client_scope,
@@ -4550,7 +4582,7 @@ impl LocalPrediction {
                     Some(confirmed_center),
                 );
                 self.collider_builds = self.collider_builds.saturating_add(1);
-                let surfaces = Arc::new(CollisionWorld::new(vec_surfaces));
+                let surfaces = self.collider_memo.finish_world(vec_surfaces);
                 if let Some(shared) = player_shared_id.clone() {
                     let char_key = character
                         .as_deref()
@@ -7590,6 +7622,46 @@ mod tests {
             ]})).unwrap();
             check(&world, [30.,4.,0.], [2.,0.5,0.5]);
         }
+    }
+
+    #[test]
+    fn anchored_mesh_reuses_only_current_geometry_across_rebuilds() {
+        use serde_json::json;
+        let mut source = received_world(7.).to_snapshot();
+        source["nodes"].as_array_mut().unwrap().push(json!({
+            "id":"1:8","class_name":"MeshPart","parent":"1:4","properties":{
+                "Anchored":true,"CanCollide":true,"Size":[24,2,4],
+                "CFrame":{"position":[0,5,0],"rotation_id":2},
+                "PhysicalConfigData":{"$bytes_hex":crate::physical_config::tests::platform_hex(5)}
+            }
+        }));
+        let mut world = rove_client_core::world::WorldStore::from_snapshot(&source).unwrap();
+        let mut parents = test_parents();
+        parents.insert("MeshPart".into(),"BasePart".into());
+        let mut memo = ColliderMemo::default();
+        let build = |memo:&mut ColliderMemo, world:&rove_client_core::world::WorldStore| {
+            let (surfaces,_) = received_surfaces_memo(&world.view(),&parents,None,None,None,memo);
+            memo.finish_world(surfaces)
+        };
+        let before = build(&mut memo,&world);
+        let old = Arc::downgrade(&before);
+        world.apply_delta(&json!({"version":1,"delta":true,"sequence":11,"actions":[
+            {"kind":"remove","sequence":11,"id":"1:7"}
+        ]})).unwrap();
+        let after = build(&mut memo,&world);
+        assert_eq!(memo.mesh_reuses,1);
+        assert_eq!(before.len(),after.len()+1);
+        let fresh = build(&mut ColliderMemo::default(),&world);
+        assert_eq!(fresh.len(),after.len());
+        for i in 0..fresh.len() as u32 { assert_eq!(fresh.collider(i),after.collider(i)); }
+        drop(before);
+        assert!(old.upgrade().is_none());
+        world.apply_delta(&json!({"version":1,"delta":true,"sequence":12,"actions":[
+            {"kind":"set","sequence":12,"id":"1:8","fields":{"CollisionFidelity":2}}
+        ]})).unwrap();
+        let simplified = build(&mut memo,&world);
+        assert_eq!(simplified.len(),1);
+        assert_eq!(memo.mesh_reuses,1);
     }
 
     #[test]
