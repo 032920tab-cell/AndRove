@@ -3446,6 +3446,56 @@ mod scene_cache_tests {
     }
 
     #[test]
+    fn inactive_body_movers_do_not_override_free_flight_or_require_missing_targets() {
+        let frame = PartFrame { id:1, position:[0.;3], rotation:rove_client_core::physics::IDENTITY_ROTATION,
+            linear:[1.,2.,0.], angular:[0.,0.,1.] };
+        for (class,props) in [
+            ("BodyVelocity",json!({"P":0,"Velocity":{"$vector3":[20,20,20]},"MaxForce":{"$vector3":[500,500,500]}})),
+            ("BodyVelocity",json!({"MaxForce":{"$vector3":[0,0,0]}})),
+            ("BodyPosition",json!({"P":0,"D":0})),
+            ("BodyGyro",json!({"MaxTorque":{"$vector3":[0,0,0]}})),
+            ("BodyAngularVelocity",json!({"P":0})),
+            ("BodyThrust",json!({"Force":{"$vector3":[0,0,0]}})),
+        ] {
+            let parents = HashMap::from([("Part".into(),"BasePart".into()),(class.into(),"BodyMover".into())]);
+            let store = created(json!([
+                {"id":"box","class_name":"Part","properties":{"Mass":2.}},
+                {"id":"motor","parent":"box","class_name":class,"properties":props}
+            ]));
+            let scene = Scene::build(&store.view(),&parents);
+            let loads = scene.loads(&store.view(),"box",[2.;3]).unwrap_or_else(|e|panic!("{class}: {e}"));
+            let out = dynamics::step_traced(&frame,[2.;3],1./240.,120.,&loads,&[],&mut |_,_,_| {}).unwrap();
+            assert_eq!(out.linear,[1.,1.5,0.],"{class}");
+            assert!(loads.servo.is_none() && loads.angular.is_none(),"{class}");
+        }
+    }
+
+    #[test]
+    fn damping_only_movers_brake_without_targets_until_gain_returns() {
+        let parents = HashMap::from([("Part".into(),"BasePart".into()),
+            ("BodyPosition".into(),"BodyMover".into()),("BodyGyro".into(),"BodyMover".into())]);
+        let mut store = created(json!([
+            {"id":"box","class_name":"Part","properties":{"Mass":2.}},
+            {"id":"spring","parent":"box","class_name":"BodyPosition",
+                "properties":{"P":0,"D":480,"MaxForce":{"$vector3":[1000,1000,1000]}}},
+            {"id":"gyro","parent":"box","class_name":"BodyGyro",
+                "properties":{"P":0,"D":320,"MaxTorque":{"$vector3":[1000,1000,1000]}}}
+        ]));
+        let scene = Scene::build(&store.view(),&parents);
+        let loads = scene.loads(&store.view(),"box",[2.;3]).unwrap();
+        let frame = PartFrame { id:1, position:[10.;3], rotation:rove_client_core::physics::IDENTITY_ROTATION,
+            linear:[2.,0.,0.], angular:[0.,0.,2.] };
+        let out = dynamics::step_traced(&frame,[2.;3],1./240.,0.,&loads,&[],&mut |_,_,_| {}).unwrap();
+        assert!((out.linear[0]-1.).abs()<1e-8 && (out.angular[2]-1.).abs()<1e-8,"{out:?}");
+        for (seq,id,error) in [(4,"gyro","invalid_angular_drive"),(5,"spring","position_servo_property_unavailable")] {
+            store.apply_delta(&json!({"version":1,"delta":true,"sequence":seq,"actions":[
+                {"kind":"set","sequence":seq,"id":id,"fields":{"P":100}}
+            ]})).unwrap();
+            assert_eq!(scene.loads(&store.view(),"box",[2.;3]).err(),Some(error));
+        }
+    }
+
+    #[test]
     fn owned_linear_motors_balance_and_share_force_with_springs_in_either_order() {
         let parents = HashMap::from([("Part".into(),"BasePart".into()),
             ("BodyVelocity".into(),"BodyMover".into()), ("BodyPosition".into(),"BodyMover".into())]);

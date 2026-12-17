@@ -142,6 +142,17 @@ fn powerless_drive(view:&WorldView,id:&str,class:&str) -> bool {
     }
 }
 
+fn inactive_body_motor(view:&WorldView,id:&str,class:&str) -> bool {
+    let Some(node) = view.read_only_node(id) else { return false };
+    // Damping is independent of proportional gain for pose controllers.
+    if node.property_f64("P")==Some(0.) &&
+        (!matches!(class,"BodyGyro"|"BodyPosition") || node.property_f64("D")==Some(0.)) {
+        return true;
+    }
+    let key = if matches!(class,"BodyGyro"|"BodyAngularVelocity") {"MaxTorque"} else {"MaxForce"};
+    node.property_vec3(key)==Some([0.;3])
+}
+
 fn vec3_ref(value: &Value) -> Option<[f64; 3]> {
     let values = value.get("$vector3").unwrap_or(value).as_array()?;
     if values.len() != 3 {
@@ -1878,7 +1889,8 @@ impl Scene {
                         }
                     }
                 }
-                Some("BodyAngularVelocity" | "BodyGyro") => {
+                Some(class @ ("BodyAngularVelocity" | "BodyGyro")) => {
+                    if inactive_body_motor(view,force,class) { continue; }
                     if let Some(previous) = angular_motor.replace(force.as_ref()) {
                         others.push(previous);
                     }
@@ -1887,6 +1899,7 @@ impl Scene {
                     let vector = |name| field(view, force, name).as_ref()
                         .and_then(vec3_ref).ok_or("body_thrust_unavailable");
                     let f = vector("Force")?;
+                    if f == [0.;3] { continue; }
                     let mut r = vector("Location")?;
                     for i in 0..3 { r[i] -= center[i]; }
                     for i in 0..3 {
@@ -1902,7 +1915,8 @@ impl Scene {
                         total[i] += value[i];
                     }
                 }
-                Some("BodyVelocity" | "BodyPosition") => {
+                Some(class @ ("BodyVelocity" | "BodyPosition")) => {
+                    if inactive_body_motor(view,force,class) { continue; }
                     if let Some(previous) = motor.replace(force.as_ref()) {
                         other_linear.push(previous);
                     }
@@ -2240,17 +2254,21 @@ impl Scene {
             || inverse_moments.iter().any(|x| !x.is_finite() || *x <= 0.) {
             return Err(invalid);
         }
+        let gain = number("P")?;
         let target = if view.class_name(id) == Some("BodyGyro") {
-            let value = field(view, id, "CFrame").ok_or(invalid)?;
-            let rot = received_rotation(value.get("$cframe").unwrap_or(&value))
-                .filter(|r| super::physics_sender::validate_rotation(*r)).ok_or(invalid)?;
+            // With no proportional term only angular velocity enters the solve.
+            let rot = if gain == 0. { rove_client_core::physics::IDENTITY_ROTATION } else {
+                let value = field(view, id, "CFrame").ok_or(invalid)?;
+                received_rotation(value.get("$cframe").unwrap_or(&value))
+                    .filter(|r| super::physics_sender::validate_rotation(*r)).ok_or(invalid)?
+            };
             AngularTarget::Orientation(rot, number("D")?)
         } else {
             let speed = vector("AngularVelocity")?;
             if speed.iter().any(|v| v.abs() >= 1e9) { return Err(invalid); }
             AngularTarget::Speed(speed)
         };
-        Ok(AngularDrive { target, gain: number("P")?, limits, inverse_moments })
+        Ok(AngularDrive { target, gain, limits, inverse_moments })
     }
 
     fn read_servo(view: &WorldView, force: &str, mass: f64) -> Result<Servo, &'static str> {
@@ -2258,11 +2276,12 @@ impl Scene {
             let missing = "position_servo_property_unavailable";
             let number = |name| field(view, force, name).and_then(|v| v.as_f64()).ok_or(missing);
             let vector = |name| field(view, force, name).as_ref().and_then(vec3_ref).ok_or(missing);
+            let gain = number("P")?;
             return Servo {
                 position_damping: Some(number("D")?),
-                target: vector("Position")?,
+                target: if gain == 0. { [0.;3] } else { vector("Position")? },
                 max_force: field(view,force,"MaxForce").as_ref().and_then(drive_limits).ok_or(missing)?,
-                gain: number("P")?,
+                gain,
                 mass,
             }.validated();
         }
