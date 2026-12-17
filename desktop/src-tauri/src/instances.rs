@@ -35,6 +35,8 @@ const NET_UNSUPPORTED: &str = "This client's Rove worker has no network tools; u
 const NET_ACTIONS: [&str; 6] = ["stats", "log", "spy", "set", "clear", "control"];
 const REJOIN_WINDOW_MS: u64 = 10 * 60 * 1000;
 const REJOIN_LIMIT: usize = 3;
+// A descendant may retain the pipe after the worker exits.
+const REPORT_DRAIN_MS: u64 = 1500;
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct LaunchOptions {
@@ -126,6 +128,8 @@ struct Instance {
     end_reason: Option<String>,
     failed: bool,
     report_seen: bool,
+    stdout_drained: bool,
+    exit_seen_at: Option<u64>,
     stopping: Option<u64>,
     pid: Option<u32>,
     child: Option<Child>,
@@ -208,7 +212,7 @@ impl Instance {
     }
 
     fn alive(&self) -> bool {
-        self.child.is_some() && self.ended_at.is_none()
+        self.child.is_some() && self.ended_at.is_none() && self.exit_seen_at.is_none()
     }
 }
 
@@ -522,6 +526,8 @@ impl Manager {
                 end_reason: None,
                 failed: false,
                 report_seen: false,
+                stdout_drained: true,
+                exit_seen_at: None,
                 stopping: None,
                 pid: None,
                 child: None,
@@ -665,6 +671,8 @@ impl Manager {
         inst.end_reason = None;
         inst.failed = false;
         inst.report_seen = false;
+        inst.stdout_drained = stdout.is_none();
+        inst.exit_seen_at = None;
         inst.kicked = false;
         inst.ui_unsupported = false;
         inst.stopping = None;
@@ -715,6 +723,10 @@ impl Manager {
                         }
                     }
                 }
+                let mut inner = manager.inner.lock().unwrap();
+                if let Some(inst) = inner.instances.iter_mut().find(|i| i.id == id && i.generation == generation) {
+                    inst.stdout_drained = true;
+                }
             });
         }
         if let Some(stderr) = stderr {
@@ -754,7 +766,8 @@ impl Manager {
         // A final report ends this generation even if worker teardown
         // is still in progress. Never revive it with buffered telemetry.
         if inner.instances[index].report_seen
-            || (kind == "telemetry" && inner.instances[index].ended_at.is_some())
+            || inner.instances[index].ended_at.is_some()
+            || (kind == "telemetry" && inner.instances[index].exit_seen_at.is_some())
         {
             return;
         }
@@ -1096,12 +1109,13 @@ impl Manager {
         let mut leaving = Vec::new();
         for inst in inner.instances.iter_mut().filter(|i| ids.contains(&i.id)) {
             inst.rejoin_at = None;
-            if inst.alive() && inst.stopping.is_none() {
+            // Leave also cancels a future rejoin while the exit report drains.
+            if inst.child.is_some() && inst.stopping.is_none() {
                 inst.stopping = Some(now);
                 if let Some(stdin) = inst.stdin.as_mut() {
                     let _ = send(stdin, &json!({"op":"leave"}));
+                    leaving.push(inst.id);
                 }
-                leaving.push(inst.id);
             }
         }
         for id in leaving {
@@ -1357,7 +1371,19 @@ impl Manager {
                 for (index, inst) in inner.instances.iter_mut().enumerate() {
                     if let Some(child) = inst.child.as_mut() {
                         match child.try_wait() {
-                            Ok(Some(status)) => exited.push((index, Some(status))),
+                            Ok(Some(status)) => {
+                                // try_wait caches the status. Give the stdout thread
+                                // time to dispatch a buffered stop/kick before we
+                                // classify the exit or schedule another session.
+                                let at = *inst.exit_seen_at.get_or_insert(now);
+                                inst.stdin = None;
+                                inst.luau_ready = false;
+                                if inst.report_seen || inst.stdout_drained
+                                    || now.saturating_sub(at) >= REPORT_DRAIN_MS
+                                {
+                                    exited.push((index, Some(status)));
+                                }
+                            }
                             Ok(None) => {
                                 // A finished worker can hang joining its threads.
                                 // Keep its process handle until reaped; don't mark
@@ -1596,6 +1622,86 @@ echo '{"kind":"finished","report":{"ok":false,"error":"world load failed"}}'
             private_link: None, game_name: None, options };
         let id = manager.spawn(spec, None).unwrap();
         (manager, dir, id)
+    }
+
+    #[cfg(unix)]
+    fn buffered_exit(expire: bool, leave: bool) {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::mpsc;
+        let dir = std::env::temp_dir().join(format!("rove-drain-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("worker");
+        std::fs::write(&script, r#"#!/bin/sh
+echo '{"kind":"clipboard","text":"test"}'
+IFS= read -r line
+echo '{"kind":"finished","report":{"ok":true,"stopped_by_user":true}}'
+"#).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // Pause stdout dispatch outside the manager lock until the ticker
+        // has observed process exit, leaving the final frame buffered.
+        let (tx, rx) = mpsc::channel();
+        let (release, gate) = mpsc::channel();
+        let gate = Mutex::new(gate);
+        let manager = Manager::new(Arc::new(move |event, _| {
+            if event == "rove://clipboard" {
+                tx.send(()).unwrap();
+                let _ = gate.lock().unwrap().recv_timeout(Duration::from_secs(5));
+            }
+        }), script, dir.join("handoff"));
+        let options = LaunchOptions { lightweight: false, physics: true, lua_memory_mib: 32, minutes: 1, auto_rejoin: true, endless: false };
+        let spec = LaunchSpec { account_id: None, label: "fake".into(), sandbox: true, place_id: None, job_id: None,
+            private_link: None, game_name: None, options };
+        manager.spawn(spec, None).unwrap();
+        rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        {
+            let mut inner = manager.inner.lock().unwrap();
+            let inst = &mut inner.instances[0];
+            inst.spec.sandbox = false;
+            writeln!(inst.stdin.as_mut().unwrap(), "exit").unwrap();
+        }
+        wait("process exit", || manager.inner.lock().unwrap().instances[0].exit_seen_at.is_some());
+        let early = manager.views().remove(0);
+        if leave {
+            manager.stop(&[early.id]);
+        }
+        if expire {
+            manager.inner.lock().unwrap().instances[0].exit_seen_at = Some(util::now_ms() - REPORT_DRAIN_MS);
+            wait("exit fallback", || manager.views()[0].ended_at.is_some());
+        }
+        release.send(()).unwrap();
+        wait("stdout drain", || {
+            let inner = manager.inner.lock().unwrap();
+            inner.instances[0].stdout_drained && inner.instances[0].child.is_none()
+        });
+        let view = manager.views().remove(0);
+        manager.kill_all();
+        std::fs::remove_dir_all(dir).unwrap();
+        assert!(!early.failed && early.rejoin_at.is_none());
+        if expire && !leave {
+            assert!(view.failed && view.rejoin_at.is_some());
+            assert_eq!(view.end_reason.as_deref(), Some("The client exited (code 0)"));
+        } else {
+            assert!(!view.failed && view.rejoin_at.is_none());
+            assert_eq!(view.end_reason.as_deref(), Some("Left the game"));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn finished_worker_drains_buffered_stop_before_rejoin_decision() {
+        buffered_exit(false, false);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn finished_worker_bounds_drain_and_ignores_stale_report() {
+        buffered_exit(true, false);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn finished_worker_leave_during_drain_prevents_rejoin() {
+        buffered_exit(true, true);
     }
 
     #[cfg(unix)]
