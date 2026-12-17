@@ -125,12 +125,22 @@ impl Bounds {
         for n in a[..na].iter().chain(&b[..nb]).copied().chain(pose_axes) {
             for axis in [n,scale3(n,-1.)] {
                 if budget(0.,axis) != f64::INFINITY { continue; }
-                let delta = sub3(moving.support(scale3(axis,-1.)),fixed.support(axis));
-                if dot3(axis,delta) < -1e-12 { continue; }
-                // Coplanar sheets support either sign. Without a distinct
-                // side, leave the incoming normal to the reverse probe.
+                let low = moving.support(scale3(axis,-1.));
+                let delta = sub3(low,fixed.support(axis));
+                // Separately authored mesh poses round to float coordinates.
+                // Allow a bounded projected rounding error at a sliding seam,
+                // never for a pair moving into the support.
+                let tolerance = if matches!((moving,fixed),(Piece::Triangle(_),Piece::Triangle(_))) {
+                    let magnitude = dot3(axis.map(f64::abs),low.map(f64::abs));
+                    (magnitude*f32::EPSILON as f64).clamp(1e-12,2e-5)
+                } else { 1e-12 };
+                if dot3(axis,delta) < -tolerance { continue; }
+                // Coplanar sheets support either sign. Only skip them when
+                // neither side can close, as with a box sliding on a floor.
                 let opposite = sub3(moving.support(axis),fixed.support(scale3(axis,-1.)));
-                if dot3(axis,opposite) > 1e-12 { return true; }
+                if dot3(axis,opposite) > tolerance || budget(0.,scale3(axis,-1.)) == f64::INFINITY {
+                    return true;
+                }
             }
         }
         false

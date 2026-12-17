@@ -15050,6 +15050,61 @@ mod tests {
     }
 
     #[test]
+    fn sliding_on_baked_floor_reports_wall_impact_in_same_mesh() {
+        let (lua, _world, sched) = setup_world(vec![]);
+        lua.load(r#"
+            workspace.Gravity=0
+            local g=game:GetService("GeometryService")
+            reports={}
+            for i,angle in {0,.47,0,.47} do
+                local model=Instance.new("Model")
+                local function tile(position,size)
+                    local p=Instance.new("Part",model)
+                    p.Anchored=true
+                    p.Size=size
+                    p.Position=position
+                end
+                tile(Vector3.new(0,-.5,0),Vector3.new(20,1,8))
+                tile(Vector3.new(.5,2,0),Vector3.new(1,4,8))
+                local frame=CFrame.new(0,40*i,0)*CFrame.Angles(0,0,angle)
+                local wall=g:BakeToMeshAsync(model)
+                wall.CFrame=frame*wall.CFrame
+                wall.Anchored=true
+                wall.Parent=workspace
+                wall.CustomPhysicalProperties=PhysicalProperties.new(1,0,1)
+                local body=Instance.new("Part")
+                body.Size=Vector3.one
+                if i>2 then
+                    local cube=Instance.new("Model")
+                    body.Parent=cube
+                    body=g:BakeToMeshAsync(cube)
+                end
+                body.Anchored=false
+                body.Parent=workspace
+                body.CFrame=frame*CFrame.new(-2.5,.5,0)
+                body.CustomPhysicalProperties=wall.CustomPhysicalProperties
+                body:BindToCollisionSummaries(function(rows)
+                    for _,row in rows do
+                        if row.Part1==wall and row.Normal:Dot(-frame.RightVector)>.999 then
+                            reports[i]=row.Area
+                        end
+                    end
+                end)
+                body.AssemblyLinearVelocity=frame.RightVector*1200
+                workspace:StepPhysics(1/240,{body})
+                local v=frame:VectorToObjectSpace(body.AssemblyLinearVelocity)
+                local p=frame:PointToObjectSpace(body.Position)
+                assert((v+Vector3.xAxis*1200).Magnitude<.1,i..": velocity "..tostring(v))
+                assert((p-Vector3.new(-3.5,.5,0)).Magnitude<.001,i..": position "..tostring(p))
+                assert(body.AssemblyAngularVelocity.Magnitude<.1)
+            end
+        "#).exec().unwrap();
+        let result = scheduler::step(&lua, &sched, Instant::now(), Duration::from_millis(50));
+        assert!(result.errors.is_empty());
+        lua.load("for i=1,4 do assert(reports[i] and math.abs(reports[i]-1)<.001,i..': '..tostring(reports[i])) end").exec().unwrap();
+    }
+
+    #[test]
     fn triangular_sides_and_cylinder_caps_report_mesh_contact_area() {
         let (lua, _world, sched) = setup_world(vec![]);
         lua.load(r#"

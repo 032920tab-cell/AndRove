@@ -546,7 +546,7 @@ pub(super) fn mesh_cast(
         );
         return Some((travel.max(0.), face, (-travel).max(0.) * closing));
     }
-    None
+    spin::sliding_mesh(pose,target,Some(local),dir,distance)
 }
 
 pub(super) fn overlap_face(
@@ -807,7 +807,7 @@ pub(super) fn fixed_cast(
             _ => {}
         }
     }
-    None
+    spin::sliding_mesh(body,mesh.as_deref()?,None,dir,distance)
 }
 
 pub(super) fn sweep(
