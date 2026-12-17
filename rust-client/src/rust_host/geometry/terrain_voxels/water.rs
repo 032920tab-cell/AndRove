@@ -174,27 +174,35 @@ fn tanks(ctx: &WorldRef, id: &str) -> Option<std::rc::Rc<[Tank]>> {
     })
 }
 
-// Represent exactly grid-aligned pools as native snapshots for voxel edits.
-// Never round a shoreline or allocate a dense grid across an unbounded gap.
+// Refine only axes with partial shores. A binary subdivision preserves
+// both the original face coordinates and every four-stud edit boundary.
 fn editable_pool(ctx: &WorldRef, id: &str) -> mlua::Result<Option<Json>> {
     let Some(boxes) = tanks(ctx, id) else { return Ok(None) };
     let Some(&(mut low, mut high)) = boxes.first() else { return Ok(None) };
-    let mut filled = 0usize;
+    let mut pitch = [CELL_SIZE; 3];
     for &(a,b) in boxes.iter() {
-        let mut volume = 1usize;
         for i in 0..3 {
-            if a[i] % CELL_SIZE != 0. || b[i] % CELL_SIZE != 0. { return Ok(None); }
-            volume = volume.saturating_mul(((b[i]-a[i])/CELL_SIZE) as usize);
+            while a[i] % pitch[i] != 0. || b[i] % pitch[i] != 0. {
+                if pitch[i] <= CELL_SIZE / 256. { return Ok(None); }
+                pitch[i] *= 0.5;
+            }
             low[i] = low[i].min(a[i]);
             high[i] = high[i].max(b[i]);
         }
-        filled = filled.saturating_add(volume);
     }
-    let indices = |p: [f64;3]| [0,1,2].map(|i| ((p[i]-low[i])/CELL_SIZE) as usize);
+    let indices = |p: [f64;3]| [0,1,2].map(|i| ((p[i]-low[i])/pitch[i]) as usize);
     let dims = indices(high);
     let count = dims.into_iter().fold(1usize,usize::saturating_mul);
-    if count == 0 || filled > MAX_TERRAIN_CELLS { return Ok(None); }
-    if count > MAX_TERRAIN_CELLS || count > filled.saturating_mul(4) {
+    if count == 0 { return Ok(None); }
+    let aligned = pitch == [CELL_SIZE; 3];
+    let filled = boxes.iter().fold(0usize, |n, &(a,b)| {
+        let span = [0,1,2].map(|i| ((b[i]-a[i])/pitch[i]) as usize);
+        n.saturating_add(span.into_iter().fold(1usize,usize::saturating_mul))
+    });
+    if filled > MAX_TERRAIN_CELLS { return Ok(None); }
+    if count > MAX_TERRAIN_CELLS || (aligned && count > filled.saturating_mul(4)) {
+        // Sparse liquid cells model depth only, not lateral offsets.
+        if !aligned { return Ok(None); }
         // Distant pools need storage only for wet cells. Validate the full
         // conversion before replacing the mesh; keep prior sparse overrides.
         if (0..3).any(|i| low[i] < -1e9*CELL_SIZE || high[i] > 1e9*CELL_SIZE) {
@@ -240,7 +248,7 @@ fn editable_pool(ctx: &WorldRef, id: &str) -> mlua::Result<Option<Json>> {
             }
         }
     }
-    let mut data = json!({"kind":"voxel_grid","origin":low,"cell_size":([CELL_SIZE; 3]),
+    let mut data = json!({"kind":"voxel_grid","origin":low,"cell_size":pitch,
         "dimensions":dims,"material":MATERIAL_WATER});
     data["occupancy"] = Json::Array(occupied);
     Ok(Some(data))

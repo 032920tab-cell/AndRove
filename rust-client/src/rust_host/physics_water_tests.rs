@@ -657,6 +657,32 @@ fn closed_terrain_water_mesh_reads_distant_pools_and_partial_shores() {
 }
 
 #[test]
+fn closed_terrain_water_mesh_edits_preserve_partial_shorelines() {
+    let (lua, ctx, _) = tests::setup_world(vec![json!({
+        "id":"pond","class_name":"Terrain","name":"Terrain","parent":"ws","server_owned":true,
+        "properties":{"CanCollide":true,"CollisionGeometry":pool_geometry([-10, 10])}
+    })]);
+    lua.load(format!("{SETUP}\n{}",r#"
+        local function hit(x)
+            return workspace:Raycast(v(x,30,1),v(0,-28,0))
+        end
+        local region=Region3.new(v(-16,8,-4),v(-12,24,4))
+        assert(hit(-13) and not hit(-15))
+        t:FillRegion(region,4,Enum.Material.Air)
+        assert(not hit(-13),"drained shoreline still hits")
+        assert(hit(-11) and hit(13) and not hit(15),"adjacent shore changed")
+        assert(t:CountCells()==40,t:CountCells())
+        local other=Region3.new(v(12,8,-4),v(16,24,4))
+        t:ReplaceMaterial(other,4,Enum.Material.Water,Enum.Material.Ice)
+        assert(hit(13).Material==Enum.Material.Ice and not hit(15))
+        local m,o=t:ReadVoxels(other,4)
+        assert(m[1][1][1]==Enum.Material.Ice)
+        near(o[1][1][1],.5,.003)
+    "#)).exec().unwrap();
+    assert_eq!(geometry::terrain_geometry(&ctx.borrow(),"pond").unwrap()["cell_size"],json!([2.,4.,4.]));
+}
+
+#[test]
 fn closed_terrain_water_mesh_edits_do_not_expand_dry_gaps() {
     let (lua, ctx, _) = tests::setup_world(vec![json!({
         "id":"pond","class_name":"Terrain","name":"Terrain","parent":"ws","server_owned":true,
