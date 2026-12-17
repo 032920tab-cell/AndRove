@@ -1,5 +1,49 @@
-//! Numeric graph expressions only. Never run asset text as Luau.
+//! Graph expressions driving numeric inputs. Never run asset text as Luau.
 use super::*;
+
+#[test]
+fn conditional_graph_inputs_match_luau_and_skip_inactive_branches() {
+    let lua = Lua::new();
+    let defaults = serde_json::Map::from_iter([
+        ("Speed".into(), json!(3.)),
+        ("Grounded".into(), json!(true)),
+        ("Mode".into(), json!("walk")),
+        ("order".into(), json!(4.)),
+    ]);
+    let params = lua.create_table().unwrap();
+    for (mode, grounded, speed) in [("walk", true, 3.), ("run", false, 12.), ("stop", true, 0.)] {
+        params.set("Mode", mode).unwrap();
+        params.set("Grounded", grounded).unwrap();
+        params.set("Speed", speed).unwrap();
+        params.set("order", 4.).unwrap();
+        for source in [
+            "if Speed > 10 then 2 elseif Speed >= 2 then 1 else 0",
+            "Grounded and Speed or 100",
+            "if not Grounded or Mode == 'stop' then 0 else Speed / 2",
+            "if Speed ~= 0 and 10 / Speed > 1 then 3 else 5",
+            "if Mode == 'walk' and Grounded == true then order else -1",
+            "if false and 1/0 then 3 else 0 or 4",
+            "if nil or not false and Speed <= 4 then 7 else 9",
+            "if Speed < 2 + 1 then (if Grounded then 8 else 4) else 5",
+        ] {
+            let expected = lua
+                .load(format!("return {source}"))
+                .set_environment(params.clone())
+                .eval::<f64>()
+                .unwrap();
+            let formula = Formula::parse(source, &defaults).unwrap_or_else(|| panic!("{source}"));
+            assert_eq!(formula.evaluate(Some(&params)), Some(expected), "{source}");
+        }
+    }
+    for bad in [
+        "if true then 1",
+        "if then 1 else 2",
+        "false or",
+        "if true then 1 else unknown()",
+    ] {
+        assert!(Formula::parse(bad, &defaults).is_none());
+    }
+}
 
 #[test]
 fn numeric_graph_formulas_reject_invalid_inputs_and_bound_work() {
@@ -81,7 +125,15 @@ fn graph_math_matches_luau() {
 pub(super) struct Formula(Vec<Op>);
 enum Op {
     Number(f64),
-    Param(String, f64),
+    Param(String, Json),
+    Bool(bool),
+    Nil,
+    Text(String),
+    Not,
+    Compare(&'static str),
+    Jump(usize),
+    Branch(usize),
+    Short(bool, usize),
     Neg,
     Binary(u8),
     UnaryMath(fn(f64) -> f64),
@@ -98,6 +150,39 @@ struct Parser<'a> {
 }
 
 impl Parser<'_> {
+    fn keyword(&mut self, word: &str) -> bool {
+        let Some(tail) = self.rest.trim_start().strip_prefix(word) else {
+            return false;
+        };
+        if tail.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_') {
+            return false;
+        }
+        self.rest = tail;
+        true
+    }
+
+    fn conditional(&mut self, depth: usize) -> Option<()> {
+        if depth >= 32 {
+            return None;
+        }
+        self.expr(0, depth + 1)?;
+        self.keyword("then").then_some(())?;
+        let branch = self.code.len();
+        self.code.push(Op::Branch(0));
+        self.expr(0, depth + 1)?;
+        let exit = self.code.len();
+        self.code.push(Op::Jump(0));
+        self.code[branch] = Op::Branch(self.code.len());
+        if self.keyword("elseif") {
+            self.conditional(depth + 1)?;
+        } else {
+            self.keyword("else").then_some(())?;
+            self.expr(0, depth + 1)?;
+        }
+        self.code[exit] = Op::Jump(self.code.len());
+        Some(())
+    }
+
     fn eat(&mut self, token: &str) -> bool {
         self.rest = self.rest.trim_start();
         if let Some(tail) = self.rest.strip_prefix(token) {
@@ -169,8 +254,43 @@ impl Parser<'_> {
         if depth >= 32 || self.code.len() >= 128 {
             return None;
         }
-        if self.eat("-") {
-            self.expr(3, depth + 1)?;
+        self.rest = self.rest.trim_start();
+        if self.keyword("if") {
+            self.conditional(depth)?;
+        } else if self.keyword("not") {
+            self.expr(6, depth + 1)?;
+            self.code.push(Op::Not);
+        } else if self.keyword("true") {
+            self.code.push(Op::Bool(true));
+        } else if self.keyword("false") {
+            self.code.push(Op::Bool(false));
+        } else if self.keyword("nil") {
+            self.code.push(Op::Nil);
+        } else if self.rest.starts_with(['"', '\'']) {
+            let quote = self.rest.as_bytes()[0] as char;
+            let mut text = String::new();
+            let mut chars = self.rest[1..].chars();
+            loop {
+                let c = chars.next()?;
+                if c == quote {
+                    break;
+                }
+                text.push(match c {
+                    '\\' => match chars.next()? {
+                        'n' => '\n',
+                        'r' => '\r',
+                        't' => '\t',
+                        c @ ('\\' | '\'' | '"') => c,
+                        _ => return None,
+                    },
+                    '\r' | '\n' => return None,
+                    _ => c,
+                });
+            }
+            self.rest = chars.as_str();
+            self.code.push(Op::Text(text));
+        } else if self.eat("-") {
+            self.expr(6, depth + 1)?;
             self.code.push(Op::Neg);
         } else if self.eat("(") {
             self.expr(0, depth + 1)?;
@@ -211,18 +331,43 @@ impl Parser<'_> {
                 let n = token.parse::<f64>().ok()?;
                 Op::Number(n.is_finite().then_some(n)?)
             } else {
-                Op::Param(token.to_owned(), self.defaults.get(token)?.as_f64()?)
+                if matches!(token, "then" | "elseif" | "else" | "and" | "or") {
+                    return None;
+                }
+                let default = self.defaults.get(token)?;
+                if !(default.is_number() || default.is_boolean() || default.is_string()) {
+                    return None;
+                }
+                Op::Param(token.to_owned(), default.clone())
             });
         }
         loop {
             self.rest = self.rest.trim_start();
+            let is_or = min <= 1 && self.keyword("or");
+            if is_or || (min <= 2 && self.keyword("and")) {
+                let at = self.code.len();
+                self.code.push(Op::Short(is_or, 0));
+                self.expr(if is_or { 2 } else { 3 }, depth + 1)?;
+                self.code[at] = Op::Short(is_or, self.code.len());
+                continue;
+            }
+            if min <= 3 {
+                if let Some(cmp) = ["==", "~=", "<=", ">=", "<", ">"]
+                    .into_iter()
+                    .find(|op| self.eat(op))
+                {
+                    self.expr(4, depth + 1)?;
+                    self.code.push(Op::Compare(cmp));
+                    continue;
+                }
+            }
             let Some(&op) = self.rest.as_bytes().first() else {
                 break;
             };
             let priority = match op {
-                b'+' | b'-' => 1,
-                b'*' | b'/' | b'%' => 2,
-                b'^' => 4,
+                b'+' | b'-' => 4,
+                b'*' | b'/' | b'%' => 5,
+                b'^' => 7,
                 _ => break,
             };
             if priority < min {
@@ -256,73 +401,188 @@ impl Formula {
     }
 
     pub(super) fn evaluate(&self, params: Option<&mlua::Table>) -> Option<f64> {
-        let mut stack = [0f64; 64];
-        let mut n = 0;
-        for op in &self.0 {
-            let v = match op {
-                Op::Number(v) => *v,
-                Op::Param(key, default) => match params {
-                    Some(p) => match p.raw_get::<Value>(key.as_str()).ok()? {
-                        Value::Integer(i) => i as f64,
-                        Value::Number(x) => x,
-                        Value::Nil => *default,
-                        _ => return None,
-                    },
-                    None => *default,
+        // Direct speed and position wires need no typed stack.
+        match self.0.as_slice() {
+            [Op::Number(v)] => return Some(*v),
+            [Op::Param(key, default)] => return match params {
+                None => default.as_f64(),
+                Some(p) => match p.raw_get::<Value>(key.as_str()).ok()? {
+                    Value::Nil => default.as_f64(),
+                    Value::Number(v) if v.is_finite() => Some(v),
+                    Value::Integer(v) => Some(v as f64),
+                    _ => None,
                 },
-                Op::Neg => {
-                    n -= 1;
-                    -stack[n]
+            },
+            _ => self.run(params),
+        }
+    }
+
+    fn run(&self, params: Option<&mlua::Table>) -> Option<f64> {
+        use Scalar::*;
+        let mut stack = [const { Nil }; 64];
+        let mut n: usize = 0;
+        let mut pc = 0;
+        while let Some(op) = self.0.get(pc) {
+            pc += 1;
+            let value = match op {
+                Op::Jump(to) => {
+                    pc = *to;
+                    continue;
                 }
-                Op::Binary(op) => {
-                    n -= 2;
-                    let (x, y) = (stack[n], stack[n + 1]);
-                    match op {
-                        b'+' => x + y,
-                        b'-' => x - y,
-                        b'*' => x * y,
-                        b'/' => x / y,
-                        b'%' => x - (x / y).floor() * y,
-                        b'^' => x.powf(y),
+                Op::Branch(to) => {
+                    n -= 1;
+                    if !stack[n].truth() {
+                        pc = *to;
+                    }
+                    continue;
+                }
+                Op::Short(test, to) => {
+                    if stack[n - 1].truth() == *test {
+                        pc = *to;
+                    } else {
+                        n -= 1;
+                    }
+                    continue;
+                }
+                Op::Bool(v) => Bool(*v),
+                Op::Nil => Nil,
+                Op::Text(v) => Text(v.as_bytes()),
+                Op::Param(key, default) => {
+                    let param = match params {
+                        Some(p) => p.raw_get::<Value>(key.as_str()).ok()?,
+                        None => Value::Nil,
+                    };
+                    match param {
+                        Value::Boolean(v) => Bool(v),
+                        Value::String(v) => RuntimeText(v),
+                        Value::Integer(v) => Num(v as f64),
+                        Value::Number(v) if v.is_finite() => Num(v),
+                        Value::Nil => match default {
+                            Json::String(s) => Text(s.as_bytes()),
+                            Json::Bool(b) => Bool(*b),
+                            _ => Num(default.as_f64()?),
+                        },
                         _ => return None,
                     }
                 }
-                Op::UnaryMath(f) => {
+                Op::Not => {
                     n -= 1;
-                    f(stack[n])
+                    Bool(!stack[n].truth())
                 }
-                Op::BinaryMath(f) => {
+                Op::Compare(cmp) => {
                     n -= 2;
-                    f(stack[n], stack[n + 1])
+                    let (a, b) = (&stack[n], &stack[n + 1]);
+                    Bool(match *cmp {
+                        "==" => a.equal(b),
+                        "~=" => !a.equal(b),
+                        "<" => a.number()? < b.number()?,
+                        ">" => a.number()? > b.number()?,
+                        "<=" => a.number()? <= b.number()?,
+                        ">=" => a.number()? >= b.number()?,
+                        _ => return None,
+                    })
                 }
-                Op::Lerp => {
-                    n -= 3;
-                    let (a, b, t) = (stack[n], stack[n + 1], stack[n + 2]);
-                    if t == 1. {
-                        b
-                    } else {
-                        a + (b - a) * t
-                    }
-                }
-                Op::Map => {
-                    n -= 5;
-                    let s = &stack[n..];
-                    s[3] + (s[0] - s[1]) * (s[4] - s[3]) / (s[2] - s[1])
-                }
-                Op::Clamp => {
-                    n -= 3;
-                    if stack[n + 1] > stack[n + 2] {
+                _ => {
+                    let v = match op {
+                        Op::Number(v) => *v,
+                        Op::Neg => {
+                            n -= 1;
+                            -stack[n].number()?
+                        }
+                        Op::Binary(op) => {
+                            n -= 2;
+                            let (x, y) = (stack[n].number()?, stack[n + 1].number()?);
+                            match op {
+                                b'+' => x + y,
+                                b'-' => x - y,
+                                b'*' => x * y,
+                                b'/' => x / y,
+                                b'%' => x - (x / y).floor() * y,
+                                b'^' => x.powf(y),
+                                _ => return None,
+                            }
+                        }
+                        Op::UnaryMath(f) => {
+                            n -= 1;
+                            f(stack[n].number()?)
+                        }
+                        Op::BinaryMath(f) => {
+                            n -= 2;
+                            f(stack[n].number()?, stack[n + 1].number()?)
+                        }
+                        Op::Lerp => {
+                            n -= 3;
+                            let (a, b, t) = (
+                                stack[n].number()?,
+                                stack[n + 1].number()?,
+                                stack[n + 2].number()?,
+                            );
+                            if t == 1. {
+                                b
+                            } else {
+                                a + (b - a) * t
+                            }
+                        }
+                        Op::Map => {
+                            n -= 5;
+                            let s = &stack[n..];
+                            s[3].number()?
+                                + (s[0].number()? - s[1].number()?)
+                                    * (s[4].number()? - s[3].number()?)
+                                    / (s[2].number()? - s[1].number()?)
+                        }
+                        Op::Clamp => {
+                            n -= 3;
+                            if stack[n + 1].number()? > stack[n + 2].number()? {
+                                return None;
+                            }
+                            stack[n]
+                                .number()?
+                                .clamp(stack[n + 1].number()?, stack[n + 2].number()?)
+                        }
+                        _ => return None,
+                    };
+                    if !v.is_finite() {
                         return None;
                     }
-                    stack[n].clamp(stack[n + 1], stack[n + 2])
+                    Num(v)
                 }
             };
-            if !v.is_finite() {
-                return None;
-            }
-            *stack.get_mut(n)? = v;
+            *stack.get_mut(n)? = value;
             n += 1;
         }
-        Some(stack[0])
+        stack[0].number()
+    }
+}
+
+enum Scalar<'a> {
+    Nil,
+    Bool(bool),
+    Num(f64),
+    Text(&'a [u8]),
+    RuntimeText(mlua::LuaString),
+}
+impl Scalar<'_> {
+    fn number(&self) -> Option<f64> {
+        if let Self::Num(n) = self {
+            Some(*n)
+        } else {
+            None
+        }
+    }
+    fn truth(&self) -> bool {
+        !matches!(self, Self::Nil | Self::Bool(false))
+    }
+    fn equal(&self, other: &Self) -> bool {
+        use Scalar::*;
+        match (self, other) {
+            (Nil, Nil) => true,
+            (Bool(a), Bool(b)) => a == b,
+            (Num(a), Num(b)) => a == b,
+            (Text(a), Text(b)) => a == b,
+            (RuntimeText(a), RuntimeText(b)) => a == b,
+            (Text(a), RuntimeText(b)) | (RuntimeText(b), Text(a)) => *a == b.as_bytes().as_ref(),
+            _ => false,
+        }
     }
 }

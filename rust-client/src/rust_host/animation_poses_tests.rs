@@ -243,10 +243,17 @@ fn animation_player_loads_and_blends_graph_inputs_without_an_active_track() {
 }
 
 fn start_blend_for(lua: &Lua, player: bool) {
+    start_blend_expression(lua,player,"Travel");
+}
+
+fn start_blend_expression(lua: &Lua, player: bool, expression: &str) {
     lua.globals().set("usePlayer", player).unwrap();
+    lua.globals().set("positionExpression",expression).unwrap();
     lua.load(r#"
         local g=Instance.new("AnimationGraphDefinition")
         g:SetAttribute("Travel",.25)
+        g:SetAttribute("Grounded",true)
+        g:SetAttribute("Mode","walk")
         g:SetAttribute("Tempo",1)
         local function node(kind)
             local n=Instance.new("AnimationNodeDefinition",g)
@@ -263,7 +270,7 @@ fn start_blend_for(lua: &Lua, player: bool) {
         wire(node(types.GraphOutput),"Pose",blend)
         local expr=Instance.new("AnimationValueNodeDefinition",g)
         expr.NodeType=Enum.AnimationValueNodeType.Expression
-        expr:SetAttribute("Expression","Travel")
+        expr:SetAttribute("Expression",positionExpression)
         wire(blend,"Position",Instance.new("AnimationValueOutputDefinition",expr))
         local speed=Instance.new("AnimationValueNodeDefinition",g)
         speed.NodeType=Enum.AnimationValueNodeType.Expression
@@ -285,6 +292,26 @@ fn start_blend_for(lua: &Lua, player: bool) {
             movement:Play(0)
         end
     "#).exec().unwrap();
+}
+
+#[test]
+fn conditional_blend_tracks_live_parameters_and_resets() {
+    for player in [false,true] {
+        let (lua,ctx)=setup();
+        start_blend_expression(&lua,player,"if not Grounded then 0 elseif Mode == 'run' then 1 else Travel");
+        step(&lua,&ctx,0.);
+        for (name,x) in [("Idle",0.),("Walk",4.),("Run",12.)] {
+            complete(&lua,name,clip(x));
+        }
+        step(&lua,&ctx,1.);
+        lua.load("assert(joint.Transform.X==1); movement:SetParameter('Mode','run')").exec().unwrap();
+        step(&lua,&ctx,0.);
+        lua.load("assert(joint.Transform.X==6); movement:SetParameter('Grounded',false)").exec().unwrap();
+        step(&lua,&ctx,0.);
+        lua.load("assert(joint.Transform.X==0); movement:SetParameter('Grounded',nil); movement:SetParameter('Mode',nil)").exec().unwrap();
+        step(&lua,&ctx,0.);
+        lua.load("assert(joint.Transform.X==1)").exec().unwrap();
+    }
 }
 
 #[test]
