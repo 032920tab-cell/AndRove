@@ -2765,6 +2765,65 @@ fn teleport_service_auto_provisions_records_bounded_requests_options_settings_gu
 }
 
 #[test]
+fn queued_character_resumes_waiter_when_model_streams_in() -> mlua::Result<()> {
+    use std::time::{Duration, Instant};
+    for same_batch in [false, true] {
+        let snapshot = json!({"version":1,"sequence":0,"services":{"Players":"players"},"nodes":[
+            {"id":"game","class_name":"DataModel","name":"game"},
+            {"id":"players","class_name":"Players","name":"Players","parent":"game"}
+        ]});
+        let ctx = Rc::new(RefCell::new(World::from_snapshot(&snapshot, None).unwrap()));
+        ctx.borrow_mut().tolerate_unknown_sets = true;
+        let lua = Lua::new();
+        let sched = Rc::new(RefCell::new(super::scheduler::Scheduler::new()));
+        super::scheduler::install(&lua, &sched)?;
+        crate::rust_host::install_bindings(&lua, &ctx)?;
+        let step = || {
+            let report = super::scheduler::step(&lua, &sched, Instant::now(), Duration::from_millis(100));
+            assert!(report.errors.is_empty(), "{:?}", report.errors);
+        };
+        let early = json!({"kind":"set","sequence":1,"id":"p","fields":{
+            "Character":{"$ref":"avatar"},"AppearanceDidLoad":true
+        }});
+        let create = json!({"kind":"create","sequence":2,"node":{
+            "id":"p","class_name":"Player","name":"Tester","parent":"players","properties":{}
+        }});
+        let actions = if same_batch { vec![early, create] } else {
+            world::apply_delta_with_lua(&lua, &ctx, &json!({
+                "version":1,"delta":true,"sequence":1,"actions":[early]
+            }), None)?;
+            vec![create]
+        };
+        world::apply_delta_with_lua(&lua, &ctx, &json!({
+            "version":1,"delta":true,"sequence":2,"local_player":"p","actions":actions
+        }), None)?;
+        lua.load(r#"
+            local p = game.Players.LocalPlayer
+            assert(not p:HasAppearanceLoaded())
+            count = 0
+            p.CharacterAdded:Connect(function(model)
+                assert(model == p.Character)
+                count += 1
+            end)
+            task.spawn(function() arrived = p.CharacterAdded:Wait() end)
+        "#).exec()?;
+        step();
+        for sequence in [3, 4] {
+            let actions = if sequence == 3 { json!([{"kind":"create","sequence":3,"node":{
+                "id":"avatar","class_name":"Model","name":"Avatar","parent":"game"
+            }}]) } else { json!([]) };
+            world::apply_delta_with_lua(&lua, &ctx, &json!({
+                "version":1,"delta":true,"sequence":sequence,"actions":actions
+            }), None)?;
+            step();
+        }
+        assert_eq!(lua.load("return count, arrived == game.Avatar, game.Players.LocalPlayer:HasAppearanceLoaded()")
+            .eval::<(i32, bool, bool)>()?, (1, true, true));
+    }
+    Ok(())
+}
+
+#[test]
 fn appearance_completion_is_bound_to_the_current_character() {
     let snapshot = json!({"version":1,"sequence":0,"services":{"Players":"players"},
         "local_player":"p","nodes":[

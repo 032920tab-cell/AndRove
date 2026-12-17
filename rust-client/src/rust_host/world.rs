@@ -335,58 +335,65 @@ impl PendingSets {
     }
 }
 
-/// Resolve omitted parents for pre-commit event planners without cloning the
-/// receipt. Explicit nil wins over an earlier set. A remove or a previous
-/// create consumes the saved parent, even when the same ID is reused.
-fn early_parents(
-    ctx: &WorldRef,
-    actions: &[Json],
-    previous: Option<u64>,
-) -> HashMap<usize, String> {
-    let mut result = HashMap::new();
-    let Some(previous) = previous else { return result };
+#[derive(Default)]
+pub(super) struct EarlyFields {
+    pub parents: HashMap<usize, String>,
+    pub players: HashMap<usize, JsonMap<String, Json>>,
+}
+
+/// Only retain indices for sets that can affect a later create. Read each
+/// field newest-first so explicit nil supersedes a queued reference.
+fn early_fields(ctx: &WorldRef, actions: &[Json], previous: u64) -> EarlyFields {
+    let mut result = EarlyFields::default();
     let world = ctx.borrow();
     if !world.tolerate_unknown_sets || !actions.iter().any(|a| {
-        a["kind"] == "create" && a["node"].get("parent").is_none()
+        a["kind"] == "create" && (a["node"].get("parent").is_none() || a["node"]["class_name"] == "Player")
     }) {
         return result;
     }
-    let parent = |row: &Json| {
-        if row["property"].as_str().or_else(|| row["key"].as_str()) == Some("Parent") {
-            Some(ref_id(&row["value"]))
-        } else {
-            row["fields"].get("Parent").map(ref_id)
-        }
-    };
-    let mut pending = HashMap::new();
+    let mut pending = HashMap::<&str, Vec<&Json>>::new();
     let mut consumed = std::collections::HashSet::new();
+    let mut created = std::collections::HashSet::new();
     for (i, row) in actions.iter().enumerate() {
         if row["sequence"].as_u64().unwrap_or(0) <= previous { continue; }
         match row["kind"].as_str() {
             Some("set" | "set_property") => {
-                if let (Some(id), Some(value)) = (row["id"].as_str(), parent(row)) {
-                    if !world.nodes.contains_key(id) && !consumed.contains(id) {
-                        pending.insert(id, value);
-                    }
+                let Some(id) = row["id"].as_str() else { continue };
+                if !world.nodes.contains_key(id) && !created.contains(id) {
+                    pending.entry(id).or_default().push(row);
                 }
             }
             Some("remove" | "destroy") => {
                 for id in row["id"].as_str().into_iter()
                     .chain(row["ids"].as_array().into_iter().flatten().filter_map(Json::as_str))
                 {
-                    pending.insert(id, None);
+                    pending.remove(id);
+                    consumed.insert(id);
                 }
             }
             Some("create") => {
-                let Some(id) = row["node"]["id"].as_str() else { continue };
-                let earlier = pending.remove(id);
-                if !consumed.insert(id) { continue; }
-                if row["node"].get("parent").is_none() {
-                    let value = earlier.unwrap_or_else(|| {
-                        world.pending_sets.by_id.get(id)?.values().rev().find_map(parent).flatten()
-                    });
-                    if let Some(id) = value {
-                        result.insert(i, id);
+                let node = &row["node"];
+                let Some(id) = node["id"].as_str() else { continue };
+                if !created.insert(id) { continue; }
+                let current = pending.remove(id).unwrap_or_default();
+                let prior = world.pending_sets.by_id.get(id).filter(|_| !consumed.contains(id));
+                if prior.is_none() && current.is_empty() { continue; }
+                let lookup = |key: &str| {
+                    current.iter().rev().copied().chain(prior.into_iter().flat_map(|rows| rows.values().rev()))
+                        .find_map(|set| super::player_lifecycle::field(set, key))
+                };
+                if node.get("parent").is_none() {
+                    if let Some(parent) = lookup("Parent").and_then(ref_id) {
+                        result.parents.insert(i, parent);
+                    }
+                }
+                if node["class_name"] == "Player" {
+                    for key in ["Character", "InternalCharacterAppearanceLoaded", "AppearanceDidLoad"] {
+                        if node["properties"].get(key).is_none() {
+                            if let Some(value) = lookup(key) {
+                                result.players.entry(i).or_default().insert(key.into(), value.clone());
+                            }
+                        }
                     }
                 }
             }
@@ -2697,15 +2704,15 @@ pub fn apply_delta_with_lua(
         super::property_events::prepare(lua, ctx, actions, Some(starting_sequence));
     let joint_registration =
         super::movement::before_received_joint_poses(lua, ctx, actions, starting_sequence)?;
-    let early = early_parents(ctx, actions, Some(starting_sequence));
+    let early = early_fields(ctx, actions, starting_sequence);
     let mut player_events =
         super::player_lifecycle::prepare(lua, ctx, actions, Some(starting_sequence), shared, &early);
     let mut collection_events =
-        super::collection_events::prepare_shared(ctx, actions, Some(starting_sequence), shared, &early);
+        super::collection_events::prepare_shared(ctx, actions, Some(starting_sequence), shared, &early.parents);
     let mut attribute_events =
         super::attribute_events::prepare(ctx, actions, Some(starting_sequence));
     let mut hierarchy_events =
-        super::hierarchy_events::prepare_received(lua, ctx, actions, Some(starting_sequence), &early)?;
+        super::hierarchy_events::prepare_received(lua, ctx, actions, Some(starting_sequence), &early.parents)?;
     drop(early);
     let seats = super::seats::prepare(ctx, actions, starting_sequence);
     let wiring = super::audio_wiring::before_delta(lua, ctx, actions, starting_sequence);
@@ -3155,7 +3162,7 @@ pub fn sync_actor_fork_with_lua(
     // nothing here, so the Actor skips planning their property, tag and camera events.
     let listened = super::signals::ids_with_receivers(lua, actor_world);
     let camera_before = super::camera::observe_actor(actor_world, root_world, &listened);
-    let mut player_events = super::player_lifecycle::prepare(lua, actor_world, journal, None, None, &HashMap::new());
+    let mut player_events = super::player_lifecycle::prepare(lua, actor_world, journal, None, None, &EarlyFields::default());
     let collection_service = actor_world.borrow().services.get("CollectionService").cloned();
     let mut collection_events = if collection_service.is_some_and(|id| listened.contains(id.as_str())) {
         super::collection_events::prepare(actor_world, journal, None)

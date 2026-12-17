@@ -287,7 +287,7 @@ impl Receipt {
     }
 }
 
-fn field<'a>(action: &'a Json, key: &str) -> Option<&'a Json> {
+pub(super) fn field<'a>(action: &'a Json, key: &str) -> Option<&'a Json> {
     if action
         .get("property")
         .or_else(|| action.get("key"))
@@ -332,7 +332,7 @@ pub(super) fn prepare(
     actions: &[Json],
     previous: Option<u64>,
     shared: Option<&crate::engine_world_view::SharedProjectedWorldView>,
-    early: &HashMap<usize, String>,
+    early: &world::EarlyFields,
 ) -> Receipt {
     let state = state(lua, ctx);
     let mut receipt = Receipt {
@@ -372,16 +372,18 @@ pub(super) fn prepare(
     let mut players = state.borrow().players.clone();
     let service = ctx.borrow().services.get("Players").cloned();
     let mut parents = HashMap::new();
-    let create_character = |a: &Json| {
+    let create_field = |index: usize, a: &Json, key: &str| {
         let node = &a["node"];
-        if let Some(properties) = node.get("properties") {
-            return properties.get("Character").and_then(reference);
+        if let Some(value) = node["properties"].get(key) {
+            return Some(value.clone());
         }
-        shared
-            .and_then(|view| view.lookup_node(node["id"].as_str()?))
-            .and_then(|node| node.property("Character").ok().flatten())
-            .as_ref()
-            .and_then(reference)
+        if let Some(projected) = shared.and_then(|view| view.lookup_node(node["id"].as_str()?)) {
+            return projected.property(key).ok().flatten();
+        }
+        early.players.get(&index)?.get(key).cloned()
+    };
+    let create_character = |index: usize, action: &Json| {
+        create_field(index, action, "Character").as_ref().and_then(reference)
     };
     let mut available = HashMap::new();
     for id in players
@@ -396,8 +398,9 @@ pub(super) fn prepare(
         .chain(
             actions
                 .iter()
-                .filter(|a| a["kind"] == "create")
-                .filter_map(create_character),
+                .enumerate()
+                .filter(|(_, a)| a["kind"] == "create" && a["node"]["class_name"] == "Player")
+                .filter_map(|(i, a)| create_character(i, a)),
         )
     {
         available
@@ -414,7 +417,7 @@ pub(super) fn prepare(
             Some("create") => {
                 let class = action["node"]["class_name"].as_str().unwrap_or_default();
                 let parent = world::ref_id(&action["node"]["parent"])
-                    .or_else(|| early.get(&index).cloned());
+                    .or_else(|| early.parents.get(&index).cloned());
                 parents.insert(id.to_owned(), parent.clone());
                 if available.contains_key(id) {
                     let is_model = world::class_chain(class).iter().any(|base| base == "Model");
@@ -426,17 +429,13 @@ pub(super) fn prepare(
                 if class == "Player" {
                     let player = players.entry(id.into()).or_default();
                     membership(id, player, parent, service.as_deref(), &mut events);
-                    let character = create_character(action);
+                    let character = create_character(index, action);
                     let present = character
                         .as_ref()
                         .is_some_and(|id| available.get(id) == Some(&true));
                     change_character(id, player, character, present, &mut events);
                     if let Some(loaded) = APPEARANCE_FLAGS.iter().find_map(|key| {
-                        if let Some(props) = action["node"].get("properties") {
-                            props.get(key)?.as_bool()
-                        } else {
-                            shared?.lookup_node(id)?.property(key).ok()??.as_bool()
-                        }
+                        create_field(index, action, key)?.as_bool()
                     }) {
                         player.appearance_loaded = loaded && player.character.is_some();
                     }
