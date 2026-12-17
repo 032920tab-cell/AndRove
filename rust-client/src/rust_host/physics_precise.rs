@@ -416,6 +416,38 @@ pub(super) fn dynamic(a: &SimulatedAssembly, b: &SimulatedAssembly) -> bool {
     geometry::primitives_overlap(&moving(a), &moving(b)).unwrap_or(true)
 }
 
+#[test]
+fn mesh_cast_recovers_deep_hull_overlap_at_rest_and_in_motion() {
+    let cube = |x: f64, half: f64| (0..8).map(|i| [
+        x + if i & 1 == 0 { -half } else { half },
+        if i & 2 == 0 { -half } else { half },
+        if i & 4 == 0 { -half } else { half },
+    ]).collect::<Vec<_>>();
+    let local = geometry::FixedGeometry::from_hulls(vec![cube(0.2,0.4)]);
+    let pose = Solid { position:[0.6,0.3,0.], rotation:IDENTITY_ROT, size:[1.2;3], shape:1 };
+    let single = geometry::FixedGeometry::from_hulls(vec![cube(0.,1.)]);
+    let compound = geometry::FixedGeometry::from_hulls(vec![cube(0.,1.),cube(2.,1.)]);
+    for (target, axis, depth) in [(&single,0,0.6),(&compound,1,1.1)] {
+        for dir in [[0.;3],[-1.,0.,0.]] {
+            let (d,face,correction) = mesh_cast(&local,&pose,target,dir,len3(dir)).unwrap();
+            assert_eq!(d,0.);
+            assert!((face.normal[axis]-1.).abs()<1e-6);
+            assert!((face.point[axis]-1.).abs()<1e-6);
+            assert!((depth-correction).abs()<1e-6);
+            for (extra,hit) in [(-1e-4,true),(1e-4,false)] {
+                let position = add3(pose.position,scale3(face.normal,correction+extra));
+                let shifted = local.at_pose(&Solid { position,..pose });
+                assert_eq!(shifted.intersects_mesh(target),Some(hit));
+            }
+        }
+    }
+    let gap = geometry::FixedGeometry::from_hulls(vec![cube(-2.,1.),cube(2.,1.)]);
+    let centered = Solid { position: [-0.2,0.,0.], ..pose };
+    assert!(mesh_cast(&local,&centered,&gap,[0.;3],0.).is_none());
+    let (d,_,depth) = mesh_cast(&local,&centered,&gap,[1.,0.,0.],2.).unwrap();
+    assert!((d-0.6).abs()<1e-6 && depth==0.);
+}
+
 pub(super) fn mesh_cast(
     local: &geometry::FixedGeometry,
     pose: &Solid,
@@ -427,10 +459,19 @@ pub(super) fn mesh_cast(
         let mut start = *pose;
         start.position = sub3(start.position, scale3(dir, retreat));
         let source = local.at_pose(&start);
+        if dir == [0.; 3] {
+            let (point,normal,depth) = source.hull_exit(target)?;
+            return Some((0.,summaries::Face { point,normal,area:0.,length:0. },depth));
+        }
         let (d, point, normal) = source
             .sweep_mesh(target, scale3(dir, distance + retreat))
             .ok()??;
         if normal == [0.; 3] {
+            if retreat == 0. {
+                if let Some((point,normal,depth)) = source.hull_exit(target) {
+                    return Some((0.,summaries::Face { point,normal,area:0.,length:0. },depth));
+                }
+            }
             continue;
         }
         let closing = -dot3(normal, dir);
@@ -475,9 +516,6 @@ pub(super) fn fixed_cast(
     let mut solid = *body;
     let mesh = scene.mesh(ctx, col);
     if let (Some(target), Some((_, local))) = (&mesh, assembly.local_geometry(ctx, member)) {
-        if dir == [0.; 3] {
-            return None;
-        }
         return mesh_cast(local, body, target, dir, distance);
     }
     if let Some(target) = &mesh {

@@ -1492,6 +1492,74 @@ impl FixedGeometry {
         overlap(&self.0,&other.0,0.,&mut 0).ok()
     }
 
+    // Find a separating translation along a target hull face. Test both
+    // sides of the proposed contact against the entire compound: a face
+    // may be an internal seam, or its plane may extend across an empty gap.
+    pub(in crate::rust_host) fn hull_exit(&self, target: &Self) -> Option<(V3,V3,f64)> {
+        let Geometry::Hulls(moving) = &self.0.geometry else { return None };
+        let Geometry::Hulls(fixed) = &target.0.geometry else { return None };
+        let mut work = 0;
+        if !overlap(&self.0,&target.0,0.,&mut work).ok()? { return None; }
+        let faces = target.water_faces()?;
+        charge(&mut work, faces.len()).ok()?;
+        let mut best = None;
+        let mut limit = f64::INFINITY;
+        for &[a,b,c] in faces {
+            let axis = cross(sub3(b,a),sub3(c,a));
+            let len = length3(axis);
+            if len <= 1e-12 { continue; }
+            let n = scale3(axis,1./len);
+            for hull in moving {
+                charge(&mut work,hull.len()).ok()?;
+                let low = Piece::Hull(hull).support(scale3(n,-1.));
+                let depth = dot3(n,sub3(a,low));
+                if depth < -CONTACT_EPS || depth >= limit { continue; }
+                let mut contact = None;
+                let mut blocked = false;
+                'pairs: for src in moving {
+                    let bounds = vertex_bounds(src);
+                    let shift = scale3(n,depth);
+                    let moved = Bounds { low:add3(bounds.low,shift), high:add3(bounds.high,shift) };
+                    for dst in fixed {
+                        charge(&mut work,src.len()+dst.len()).ok()?;
+                        if !moved.overlaps(vertex_bounds(dst),1e-6) { continue; }
+                        let witness = |offset: f64, work: &mut usize| {
+                            let delta = scale3(n,depth+offset);
+                            cast_distance(|axis| {
+                                let target = Piece::Hull(dst).support(scale3(axis,-1.));
+                                let p = add3(Piece::Hull(src).support(axis),delta);
+                                CastVertex { delta:sub3(p,target), target }
+                            },work).ok()
+                        };
+                        if witness(1e-6,&mut work)?.distance <= CONTACT_EPS {
+                            blocked = true;
+                            break 'pairs;
+                        }
+                        if contact.is_none()
+                            && dot3(n,sub3(Piece::Hull(dst).support(n),a)).abs() <= CONTACT_EPS
+                        {
+                            let hit = witness(-1e-6,&mut work)?;
+                            // A remote piece reached only after translating
+                            // cannot justify ejecting through an empty gap.
+                            if hit.distance <= CONTACT_EPS
+                                && dot3(n,sub3(hit.target,a)).abs() < 2e-6
+                                && witness(-depth,&mut work)?.distance <= CONTACT_EPS
+                            {
+                                contact = Some(add3(hit.target,scale3(n,dot3(n,sub3(a,hit.target)))));
+                            }
+                        }
+                    }
+                }
+                if let Some(point) = contact.filter(|_| !blocked) {
+                    if depth <= 1e-7 { return None; }
+                    best = Some((point,n,depth));
+                    limit = depth;
+                }
+            }
+        }
+        best
+    }
+
     pub(in crate::rust_host) fn sweep_mesh(&self, target:&Self, delta:V3)
         -> mlua::Result<Option<(f64,V3,V3)>> {
         let length = length3(delta);
