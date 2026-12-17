@@ -467,9 +467,18 @@ pub(super) fn update_vehicle(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
             drop(s);
             return write_vehicle_axes(lua, ctx, &stale.seat, stale.applied, [0.; 2]);
         }
-        let down = |a, b| s.contacts.values().any(|c| c.driving && (c.key == a || c.key == b)) as i32;
-        let keys = [down("W","Up") - down("S","Down"), down("D","Right") - down("A","Left")];
-        let next = std::array::from_fn(|i| if keys[i] == 0 { s.vehicle_stick[i] } else { keys[i] as f64 });
+        let down = |key: &str| i32::from(s.contacts.values().any(|c| c.driving && c.key == key));
+        let keys = [
+            down("W").max(down("Up")) - down("S").max(down("Down")),
+            down("D") - down("A"),
+        ];
+        // VehicleController applies digital pedal and steering actions
+        // on top of the current movement vector, not as analog pressure.
+        let extra = [down("ButtonR2") - down("ButtonL2"), down("Right") - down("Left")];
+        let next = std::array::from_fn(|i| {
+            let axis = if keys[i] == 0 { s.vehicle_stick[i] } else { keys[i] as f64 };
+            (axis + extra[i] as f64).clamp(-1., 1.)
+        });
         if next == v.applied { return Ok(()); }
         let v = s.vehicle.as_mut().unwrap();
         (v.seat.clone(), std::mem::replace(&mut v.applied, next), next)
@@ -989,7 +998,8 @@ fn dispatch_batch(lua:&Lua,ctx:&WorldRef,action:&Json,synthetic:bool,record:bool
                 s.contacts.insert(
                     identity,
                     Contact {
-                        driving: driving && input_type == "Keyboard",
+                        driving: driving && (input_type == "Keyboard" ||
+                            (input_type == "Gamepad1" && matches!(key.as_str(), "ButtonL2" | "ButtonR2"))),
                         touch_slot,
                         order,
                         pressure,
@@ -1077,7 +1087,8 @@ fn dispatch_batch(lua:&Lua,ctx:&WorldRef,action:&Json,synthetic:bool,record:bool
             _ => "InputEnded",
         };
         super::signals::fire(lua, ctx, &sid, signal, args)?;
-        if input_type == "Keyboard" || controller == Some((0, 1016)) {
+        if input_type == "Keyboard" || (input_type == "Gamepad1"
+            && matches!(key.as_str(), "Thumbstick1" | "ButtonL2" | "ButtonR2")) {
             update_vehicle(lua, ctx)?;
         }
         if let Some((button, before)) = button_before {

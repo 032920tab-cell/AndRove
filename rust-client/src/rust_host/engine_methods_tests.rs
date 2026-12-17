@@ -20,6 +20,59 @@ fn tick(lua: &mlua::Lua, s: &scheduler::SchedulerRef) {
 }
 
 #[test]
+fn vehicle_triggers_drive_sleeping_wheels_and_cancel_on_disconnect() -> Result<()> {
+    use crate::rust_host::{frame_phases::local_physics::step_auto, input};
+    use serde_json::json;
+    let (lua, ctx) = setup()?;
+    let _sched = scheduler_for(&lua)?;
+    input::update_capabilities(&lua, &json!({"GamepadEnabled":true}))?;
+    lua.load(r#"
+        workspace.Gravity=0
+        seat=Instance.new("VehicleSeat",workspace)
+        seat.Anchored=true
+        seat.MaxSpeed,seat.Torque,seat.TurnSpeed=20,100000,2
+        wheel=Instance.new("Part",workspace)
+        wheel.Size=Vector3.new(1,4,4)
+        wheel.Position=Vector3.new(3,0,0)
+        wheel.CanCollide=false
+        local axle=Instance.new("Rotate",seat)
+        axle.Part0,axle.Part1=seat,wheel
+        axle.C1=CFrame.Angles(0,math.pi/2,0)
+        axle.C0=CFrame.new(3,0,0)*axle.C1
+        local model=Instance.new("Model",workspace)
+        local h=Instance.new("Humanoid",model)
+        Instance.new("Part",model).Name="HumanoidRootPart"
+        game:GetService("Players").LocalPlayer.Character=model
+        seat:Sit(h)
+        function speed(expected)
+            local actual=wheel.AssemblyAngularVelocity.X
+            assert(math.abs(actual-expected)<.001,tostring(actual).." expected "..expected)
+        end
+    "#).exec()?;
+    let frame = || step_auto(&lua, &ctx, 1./60.);
+    let pad = |key, phase, pos: [f64;3]| input::action(&lua,&ctx,&json!([{
+        "input_type":"Gamepad1","key_code":key,"phase":phase,"position":pos
+    }]));
+    for _ in 0..4 { frame()?; }
+    lua.load("speed(0)").exec()?;
+    pad("ButtonR2","begin",[0.,0.,0.3])?;
+    frame()?;
+    lua.load("assert(seat.ThrottleFloat==1,'accelerator'); speed(-10)").exec()?;
+    pad("Thumbstick1","change",[0.5,-0.25,0.])?;
+    frame()?;
+    lua.load("assert(seat.ThrottleFloat==.75); speed(-6)").exec()?;
+    pad("ButtonL2","begin",[0.,0.,1.])?;
+    frame()?;
+    lua.load("assert(seat.ThrottleFloat==-.25); speed(4)").exec()?;
+    pad("ButtonR2","end",[0.;3])?;
+    frame()?;
+    lua.load("speed(10)").exec()?;
+    input::update_capabilities(&lua, &json!({"GamepadEnabled":false}))?;
+    frame()?;
+    lua.load("assert(seat.ThrottleFloat==0 and seat.SteerFloat==0)").exec()
+}
+
+#[test]
 fn default_controller_and_local_vehicle_input_follow_occupancy() -> Result<()> {
     let (lua, ctx) = setup()?;
     let _sched = scheduler_for(&lua)?;
