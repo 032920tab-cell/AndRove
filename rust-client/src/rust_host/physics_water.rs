@@ -162,6 +162,7 @@ fn box_cap(
     let reflect = wet.fraction > 0.5;
     let depth = 2. * extent * wet.fraction.min(1. - wet.fraction) - (extent - height * 0.5);
     if depth <= 0. { return; }
+    wet.clip_plane = Some(([rot[3], rot[4], rot[5]], (2. * wet.fraction - 1.) * extent));
     let mut volume = 0.;
     let mut slope = 0.;
     let mut moment = [0.; 3];
@@ -250,7 +251,7 @@ fn cylinder_cap(
     let a = half[0] * rot[3].abs();
     let b = extent - a;
     let height = (2. * wet.fraction - 1.) * extent;
-    wet.cylinder_plane = Some(([rot[3], rot[4], rot[5]], height));
+    wet.clip_plane = Some(([rot[3], rot[4], rot[5]], height));
     // Coordinates along the uphill axis and the uphill radius. At each
     // radial coordinate t, the wet length fraction is clamp(c - k*t, 0, 1).
     let (fraction, axial, radial, gradient) = if b <= a * 1e-8 {
@@ -330,6 +331,7 @@ fn sphere_spin_matches_integrated_disks_at_flat_waterlines() {
 #[test]
 fn box_waterline_matches_integrated_columns() {
     let half = [2., 1., 1.5];
+    let omega = [0.7, -1.2, 0.4];
     for (roll, pitch) in [
         (0.5_f64, 0_f64), (-0.47, 0.61), (0.04, -0.03),
         (0.8, 0.00001), (0.8, 0.0000003), (0.0000002, 0.35),
@@ -342,6 +344,8 @@ fn box_waterline_matches_integrated_columns() {
             let mut wet = water::Immersion { fraction: f, ..Default::default() };
             box_cap(&mut wet, [0.; 3], &rot, half, extent);
             let mut sum = [0.; 3];
+            let mut spin = [0.; 3];
+            let offset = mul_mat_vec(&transpose_mat(&rot), wet.center);
             let mut volume = 0.;
             let n = 300;
             for i in 0..n {
@@ -352,10 +356,16 @@ fn box_waterline_matches_integrated_columns() {
                     let depth = (0.5 + y*0.5).clamp(0., 1.);
                     volume += depth;
                     sum = add3(sum, scale3([x, depth - 1., z], depth));
+                    let r = sub3([x, depth - 1., z], offset);
+                    let intrinsic = scale3([omega[0], 0., omega[2]], depth * depth / 3.);
+                    spin = add3(spin, scale3(add3(intrinsic, cross3(r, cross3(omega, r))), depth));
                 }
             }
             let norm = 1. / (n*n) as f64;
             let reference = mul_mat_vec(&rot, scale3(sum, norm));
+            let actual = wet_spin(1, half, &rot, [0.; 3], &wet, omega);
+            let spin_error = len3(sub3(scale3(actual, wet.fraction), scale3(spin, norm)));
+            assert!(spin_error < 6e-5, "{roll} {pitch} {f}: spin error {spin_error}");
             let error = len3(sub3(scale3(wet.center, wet.fraction), reference));
             assert!((wet.fraction - volume*norm).abs() < 2e-5 && error < 2e-5,
                 "{roll} {pitch} {f}: {wet:?} vs {reference:?}, error {error}");
@@ -638,6 +648,15 @@ fn wet_spin(
         }
         return scale3(omega, 0.4 * r2 * wet.fraction.cbrt().powi(2));
     }
+    if let Some((normal, height)) = wet.clip_plane {
+        if shape == 2 {
+            return cylinder_spin(half, normal, height, wet.fraction, omega);
+        }
+        let center = mul_mat_vec(&transpose_mat(rot), sub3(wet.center, pos));
+        if let Some(load) = wedge::clipped_spin(shape, half, normal, height, center, omega) {
+            return load;
+        }
+    }
     if shape == 1 {
         // An axis-aligned cut at any local face shortens just that axis.
         // Its centroid has the maximum possible offset for this fraction.
@@ -649,11 +668,6 @@ fn wet_spin(
         });
         let [x, y, z] = variance;
         return [(y+z)*omega[0], (x+z)*omega[1], (x+y)*omega[2]];
-    }
-    if shape == 2 {
-        if let Some((normal, height)) = wet.cylinder_plane {
-            return cylinder_spin(half, normal, height, wet.fraction, omega);
-        }
     }
     // Retain the primitive's axis ratios for curved and sloped members;
     // their partial immersion is approximated by an equal-volume scaling.

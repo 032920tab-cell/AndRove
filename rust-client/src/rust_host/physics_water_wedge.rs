@@ -12,41 +12,52 @@ struct Cut {
 }
 
 impl Cut {
-    fn add(&mut self, [a, b, c, d]: [V; 4], sign: f64) {
+    fn add(&mut self, [a, b, c, d]: [V; 4], sign: f64) -> f64 {
         let triple = dot3(sub3(b, a), cross3(sub3(c, a), sub3(d, a)));
         let volume = sign * triple.abs() / 6.;
         self.volume += volume;
         let sum = add3(add3(a, b), add3(c, d));
         self.moment = add3(self.moment, scale3(sum, volume * 0.25));
+        volume
     }
 
     fn surface(&mut self, a: V, b: V, c: V) {
         self.area += cross3(sub3(b, a), sub3(c, a))[1].abs() * 0.5;
     }
 
-    fn clip(&mut self, mut vertices: [V; 4], level: f64) {
+    fn clip(&mut self, vertices: [V; 4], level: f64) {
+        self.clip_plane(vertices, |p| p[1] - level, |_, _| {});
+    }
+
+    fn clip_plane(&mut self, mut vertices: [V; 4], distance: impl Fn(V) -> f64,
+                  mut visit: impl FnMut([V; 4], f64)) {
+        let mut add = |cut: &mut Self, points, sign| {
+            let volume = cut.add(points, sign);
+            visit(points, volume);
+        };
         let mut n = 0;
         for i in 0..4 {
-            if vertices[i][1] <= level {
+            if distance(vertices[i]) <= 0. {
                 vertices.swap(i, n);
                 n += 1;
             }
         }
         let edge = |a: V, b: V| {
-            let t = (level - a[1]) / (b[1] - a[1]);
+            let da = distance(a);
+            let t = da / (da - distance(b));
             add3(a, scale3(sub3(b, a), t))
         };
         let [a, b, c, d] = vertices;
         match n {
             0 => {}
-            4 => self.add(vertices, 1.),
+            4 => add(self, vertices, 1.),
             2 => {
                 // Two wet vertices leave a prism with a quadrilateral cap.
                 let (e, f) = (edge(a, c), edge(a, d));
                 let (g, h) = (edge(b, c), edge(b, d));
-                self.add([a, b, e, f], 1.);
-                self.add([b, e, f, h], 1.);
-                self.add([b, e, g, h], 1.);
+                add(self, [a, b, e, f], 1.);
+                add(self, [b, e, f, h], 1.);
+                add(self, [b, e, g, h], 1.);
                 self.surface(e, f, h);
                 self.surface(e, g, h);
             }
@@ -55,15 +66,57 @@ impl Cut {
                 let (tip, other, sign) = if n == 1 {
                     (a, [b, c, d], 1.)
                 } else {
-                    self.add(vertices, 1.);
+                    add(self, vertices, 1.);
                     (d, [a, b, c], -1.)
                 };
                 let [p, q, r] = other.map(|v| edge(tip, v));
-                self.add([tip, p, q, r], sign);
+                add(self, [tip, p, q, r], sign);
                 self.surface(p, q, r);
             }
         }
     }
+}
+
+// Integrate r × (omega × r) about the wet centroid. For uniform
+// tetrahedral barycentric weights E[w_i w_j] = (1 + delta_ij) / 20.
+pub(super) fn clipped_spin(
+    shape: u8, [x, y, z]: V, normal: V, level: f64, center: V, omega: V,
+) -> Option<V> {
+    let [a,b,c,d] = [[-x,-y,-z], [x,-y,-z], [x,-y,z], [-x,-y,z]];
+    let [e,f,g,h] = [[-x,y,-z], [x,y,-z], [x,y,z], [-x,y,z]];
+    let mut cut = Cut::default();
+    let mut spin = [0.; 3];
+    let angular = |r| cross3(r, cross3(omega, r));
+    let mut piece = |vertices| {
+        cut.clip_plane(vertices, |p| dot3(normal, p) - level, |points, volume| {
+            let mut sum = [0.; 3];
+            let mut load = [0.; 3];
+            for p in points {
+                let r = sub3(p, center);
+                sum = add3(sum, r);
+                load = add3(load, angular(r));
+            }
+            spin = add3(spin, scale3(add3(load, angular(sum)), volume / 20.));
+        });
+    };
+    match shape {
+        1 => {
+            for [p,q] in [[b,c], [c,d], [d,h], [h,e], [e,f], [f,b]] {
+                piece([a,p,q,g]);
+            }
+        }
+        3 => {
+            piece([a,d,h,b]);
+            piece([b,d,h,c]);
+            piece([b,c,h,g]);
+        }
+        4 => {
+            piece([a,b,c,f]);
+            piece([a,c,d,f]);
+        }
+        _ => return None,
+    }
+    (cut.volume > 0.).then(|| scale3(spin, cut.volume.recip()))
 }
 
 // Closed baked surfaces are oriented. Signed tetrahedra subtract cavities
@@ -132,6 +185,7 @@ pub(super) fn apply(
         return;
     }
     let level = (2. * wet.fraction - 1.) * extent;
+    wet.clip_plane = Some(([rot[3], rot[4], rot[5]], level));
     let world = |v| mul_mat_vec(rot, v);
     let [a, b, c, d] = [[-x, -y, -z], [x, -y, -z], [x, -y, z], [-x, -y, z]].map(world);
     let mut cut = Cut::default();
@@ -170,6 +224,9 @@ fn tilted_wedge_buoyancy_matches_column_integrals() {
                 wet
             };
             let wet = sample(f);
+            let omega = [-0.8, 0.5, 1.1];
+            let offset = mul_mat_vec(&transpose_mat(&rot), wet.center);
+            let mut spin = [0.; 3];
             let mut sum = [0.; 3];
             let mut volume = 0.;
             let n = 320;
@@ -183,12 +240,18 @@ fn tilted_wedge_buoyancy_matches_column_integrals() {
                     let depth = (1. + plane.min(roof)).max(0.);
                     let mid = [x * half[0], depth * 0.5 - 1., z * half[2]];
                     sum = add3(sum, scale3(mid, depth));
+                    let r = sub3(mid, offset);
+                    let intrinsic = scale3([omega[0], 0., omega[2]], depth * depth / 12.);
+                    spin = add3(spin, scale3(add3(intrinsic, cross3(r, cross3(omega, r))), depth));
                     volume += depth;
                 }
             }
             let norm = (if shape == 3 { 1. } else { 1.5 }) / (n * n) as f64;
             let reference = mul_mat_vec(&rot, scale3(sum, norm));
             assert!((wet.fraction - volume * norm).abs() < 3e-5);
+            let actual = wet_spin(shape, half, &rot, [0.; 3], &wet, omega);
+            let error = len3(sub3(scale3(actual, wet.fraction), scale3(spin, norm)));
+            assert!(error < 6e-5, "{shape} {f}: spin error {error}");
             assert!(len3(sub3(scale3(wet.center, wet.fraction), reference)) < 3e-5);
             let delta = 1e-5;
             let derivative = (sample(f + delta).fraction - sample(f - delta).fraction)

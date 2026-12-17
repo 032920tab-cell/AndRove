@@ -154,7 +154,7 @@ pub(crate) fn only_water(ctx: &WorldRef, id: &str) -> bool {
 
 #[derive(Default, Debug)]
 pub(crate) struct Immersion {
-    pub cylinder_plane: Option<([f64; 3], f64)>,
+    pub clip_plane: Option<([f64; 3], f64)>,
     pub shape_clipped: bool,
     pub fraction: f64,
     /// Loss in immersed fraction per stud of upward travel.
@@ -633,7 +633,7 @@ impl CylinderCut {
     fn finish(self, p: [f64; 3]) -> Immersion {
         if self.fraction <= 1e-12 { return Immersion::default(); }
         Immersion {
-            cylinder_plane: None,
+            clip_plane: None,
             shape_clipped: true,
             fraction: self.fraction.min(1.),
             gradient: self.slope.max(0.),
@@ -782,7 +782,7 @@ fn stratified(
     }
     let scale = 1. / (size[1] * (N * N) as f64);
     Immersion {
-        cylinder_plane: None,
+        clip_plane: None,
         shape_clipped: false,
         fraction: (depth * scale).min(1.),
         gradient: (slope * scale).max(0.),
