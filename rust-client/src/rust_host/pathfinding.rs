@@ -152,6 +152,9 @@ struct PathRegistryState {
     queries: Vec<RouteQuery>,
     query_epoch: u64,
     query_cursor: Option<(world::SyncCursor, world::HeaderMark)>,
+    query_rigs: Option<Box<monitor::RigFilter>>,
+    #[cfg(test)]
+    query_rig_builds: usize,
     #[cfg(test)]
     searches: usize,
     prune_marker: Option<(usize, u64, Table)>,
@@ -166,6 +169,16 @@ struct PathRegistryState {
 
 type PathRegistry = Rc<RefCell<PathRegistryState>>;
 
+impl PathRegistryState {
+    fn prune_queries(&mut self) {
+        self.queries.retain(|q| self.paths.contains_key(&q.key));
+        if self.queries.is_empty() {
+            self.query_cursor = None;
+            self.query_rigs = None;
+        }
+    }
+}
+
 // Count retained route and monitor buffers, not temporary search grids.
 pub(super) fn storage_bytes(lua: &Lua, ctx: &WorldRef) -> usize {
     use std::mem::size_of;
@@ -173,7 +186,9 @@ pub(super) fn storage_bytes(lua: &Lua, ctx: &WorldRef) -> usize {
     let Ok(state) = reg.try_borrow() else { return 0 };
     let mut seen_params = HashSet::new();
     let mut seen_routes = HashSet::new();
-    state.monitor.storage_bytes(world_key(ctx)) + state.paths.iter().filter(|((owner, _), route)| {
+    let rigs = state.query_rigs.as_ref().filter(|_| state.queries.last()
+        .is_some_and(|q| q.key.0 == world_key(ctx))).map_or(0, |r| r.storage_bytes());
+    rigs + state.monitor.storage_bytes(world_key(ctx)) + state.paths.iter().filter(|((owner, _), route)| {
         *owner == world_key(ctx) && std::ptr::eq(route.world.as_ptr(), Rc::as_ptr(ctx))
     }).map(|(_, route)| {
         let mut bytes = route.occluded.capacity() * size_of::<monitor::Block>();
@@ -194,6 +209,7 @@ pub(super) fn forget(lua: &Lua, ctx: &WorldRef, id: &str) {
     let Some(reg) = lua.app_data_ref::<PathRegistry>() else { return };
     let mut state = reg.borrow_mut();
     state.paths.remove(&(world_key(ctx), id.to_owned()));
+    state.prune_queries();
     if state.paths.is_empty() {
         state.queries = Vec::new();
         state.prune_marker = None;
@@ -454,6 +470,11 @@ fn independently_computed_routes_share_only_unchanged_queries() -> mlua::Result<
         end
     "#).exec()?;
     assert_eq!(registry(&lua)?.borrow().searches,1,"rig motion forced new searches");
+    assert_eq!(registry(&lua)?.borrow().query_rig_builds,1,"rebuilt rigs every frame");
+    assert!(storage_bytes(&lua,&ctx)>one);
+    lua.load("paths[1]:Destroy(); paths[1]=paths[33]; paths[33]=nil").exec()?;
+    assert!(registry(&lua)?.borrow().query_rigs.is_none());
+    assert_eq!(storage_bytes(&lua,&ctx),one);
     lua.load(r#"
         local socket=Instance.new("Attachment",limb)
         local link=Instance.new("PathfindingLink",workspace)
@@ -697,6 +718,7 @@ fn prune_paths(lua: &Lua, ctx: &WorldRef, reg: &PathRegistry, incoming: usize) -
         }
     }
     let mut state = reg.borrow_mut();
+    state.prune_queries();
     state.prune_marker = Some((wkey,state.next_id,marker));
     if world_count+incoming > MAX_LIVE_PATHS {
         return Err(err("Path instance limit exceeded"));
@@ -821,9 +843,10 @@ fn compute_route(
         let world = ctx.borrow();
         if !state.queries.is_empty() && state.query_epoch != world.nodes.nonvisual_epoch()
             && !state.query_cursor.is_some_and(|(cursor, header)|
-                monitor::only_character_changes(&world, cursor, header))
+                monitor::only_character_changes(&world, cursor, header, &mut state))
         {
             state.queries.clear();
+            state.query_rigs = None;
         }
         let params = state.paths.get(&key)
             .ok_or_else(|| err("Path state is unavailable"))?.params.clone();
@@ -872,6 +895,7 @@ fn compute_route(
         }
         state.query_cursor = (!state.queries.is_empty())
             .then(|| (world.nodes.sync_cursor(), world.nodes.header_mark()));
+        if state.queries.is_empty() { state.query_rigs = None; }
     }
     if changed {
         world::emit_property_changed(lua, ctx, id, "Status")?;

@@ -415,14 +415,22 @@ pub(super) struct Monitor {
 // reference a socket on a limb. Track the whole endpoint ancestry so
 // movement of an intermediate attachment also invalidates the route.
 #[derive(Default)]
-struct RigFilter {
+pub(super) struct RigFilter {
     roots: HashSet<String>,
     ancestry: HashMap<String,bool>,
     endpoints: HashSet<String>,
 }
 
 impl RigFilter {
-    fn storage_bytes(&self) -> usize {
+    fn trim(cache: &mut Option<Box<Self>>, prior_entries: Option<usize>) {
+        if cache.as_ref().is_some_and(|rigs| prior_entries != Some(rigs.ancestry.len())
+            && rigs.storage_bytes() > 64 * 1024)
+        {
+            *cache = None;
+        }
+    }
+
+    pub(super) fn storage_bytes(&self) -> usize {
         use std::mem::size_of;
         size_of::<Self>()
             + (self.roots.capacity()+self.endpoints.capacity()) * size_of::<String>()
@@ -466,12 +474,13 @@ impl RigFilter {
 // changes that still need to fire Blocked on already computed paths.
 pub(super) fn only_character_changes(
     world: &World, cursor: world::SyncCursor, header: world::HeaderMark,
+    state: &mut PathRegistryState,
 ) -> bool {
     let nodes = &world.nodes;
     if header != nodes.header_mark() && Monitor::hierarchy_changed(world, header) {
         return false;
     }
-    let mut rigs = None;
+    let prior_entries = state.query_rigs.as_ref().map(|rigs| rigs.ancestry.len());
     let mut safe = true;
     let known = nodes.physics_changes_since(cursor, |id, region| {
         if !safe { return; }
@@ -480,9 +489,15 @@ pub(super) fn only_character_changes(
             None | Some("Terrain") => false,
             Some(class) => (world::class_is_a_pub(class, "BasePart")
                 || world::class_is_a_pub(class, "Attachment"))
-                && rigs.get_or_insert_with(|| RigFilter::new(world)).ignores(world, id),
+                && {
+                    #[cfg(test)]
+                    if state.query_rigs.is_none() { state.query_rig_builds += 1; }
+                    state.query_rigs.get_or_insert_with(|| Box::new(RigFilter::new(world)))
+                        .ignores(world, id)
+                },
         };
     });
+    RigFilter::trim(&mut state.query_rigs, prior_entries);
     known && safe
 }
 
@@ -576,10 +591,10 @@ impl Monitor {
             reset_rigs |= !known;
         }
         // Retain only small filters. Count strings only when the cache grew.
-        if reset_rigs || self.rigs.as_ref().is_some_and(|rigs|
-            prior_entries != Some(rigs.ancestry.len()) && rigs.storage_bytes() > 64*1024)
-        {
+        if reset_rigs {
             self.rigs = None;
+        } else {
+            RigFilter::trim(&mut self.rigs, prior_entries);
         }
         if dirty || edits.is_some() {
             self.revision = self.revision.wrapping_add(1).max(1);
