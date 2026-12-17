@@ -1835,6 +1835,11 @@ pub(crate) struct ColliderMemo {
     // Preserve base indices during filtering and welding. Extra mesh
     // colliders are appended after all ordinary parts have been placed.
     mesh_floors: HashMap<u32, MeshFloor>,
+    mesh_template: Option<Box<MeshTemplate>>,
+    #[cfg(test)]
+    template_hits: usize,
+    #[cfg(test)]
+    disable_template: bool,
     // Only welded meshes can rotate without a change to their own record.
     welded_rotations: HashMap<u32, [f64;9]>,
     // Borrow the last build only while it is still in use. Never retain
@@ -2174,6 +2179,63 @@ struct MemoEntry {
     collider: Option<Box<MemoCollider>>,
     /// Build stamp of the last build that saw the part.
     stamp: u32,
+}
+
+// Repeated platforms and moving assemblies share a local-space tessellation.
+// Keep only the most recent shape, never an unbounded copy of scene geometry.
+struct MeshTemplate {
+    source: std::sync::Weak<crate::physical_config::Hulls>,
+    half: [f64;3],
+    pieces: Box<[LocalPiece]>,
+}
+
+struct LocalPiece {
+    kind: ShapeKind,
+    center: [f64;3],
+    rotation: [f64;9],
+    half: [f64;3],
+}
+
+impl LocalPiece {
+    fn placed(&self, parent: &Collider) -> Collider {
+        let (center, rotation) = if parent.rotation == crate::physics_sender::IDENTITY {
+            (std::array::from_fn(|i|parent.center[i]+self.center[i]),self.rotation)
+        } else {
+            crate::character_contacts::mul(&(parent.center,parent.rotation),&(self.center,self.rotation))
+        };
+        Collider::from_half(self.kind,center,rotation,self.half,false)
+    }
+}
+
+impl MeshTemplate {
+    // Stream large meshes straight to the scene. Only stage up to 64 KiB
+    // of local shapes and leave the parent box intact on a partial decode.
+    fn build_into(hulls: &Arc<crate::physical_config::Hulls>, parent: &Collider,
+        surfaces: &mut Vec<Collider>, index: usize, cache: &mut Option<Box<Self>>) -> Option<()> {
+        const LIMIT: usize = 65536 / std::mem::size_of::<LocalPiece>();
+        let half = parent.half;
+        let frame = Collider::from_half(ShapeKind::Block,[0.;3],crate::physics_sender::IDENTITY,half,false);
+        let pieces = crate::owned_part_scene::MeshPiece::from_hulls(hulls)?;
+        let mut local = Vec::new();
+        let mut first = None;
+        let start = surfaces.len();
+        let mut overflow = false;
+        for piece in pieces {
+            let valid = piece.walk(&frame,|c| {
+                if first.is_some() && surfaces.len() >= 65_536 { overflow = true; return; }
+                let p = LocalPiece {kind:c.kind, center:c.center, rotation:c.rotation, half:c.half};
+                let collider = p.placed(parent);
+                if first.is_none() { first = Some(collider); } else { surfaces.push(collider); }
+                if local.len() < LIMIT { local.push(p); }
+            });
+            if overflow || valid.is_none() { surfaces.truncate(start); return None; }
+        }
+        surfaces[index] = first?;
+        if surfaces.len()-start < LIMIT {
+            *cache = Some(Box::new(Self {source:Arc::downgrade(hulls),half,pieces:local.into_boxed_slice()}));
+        }
+        Some(())
+    }
 }
 
 struct MeshFloor {
@@ -2948,17 +3010,23 @@ fn received_surfaces_near(
         } else {
             let Some(node) = view.read_only_node(&id) else { continue };
             let Some(hulls) = crate::owned_part_scene::MeshPiece::source(&node) else { continue };
-            let Some(pieces) = crate::owned_part_scene::MeshPiece::from_hulls(&hulls) else { continue };
-            let mut first = None;
-            let mut overflow = false;
-            let valid = pieces.iter().all(|piece| piece.walk(&parent,|c| {
-                if first.is_none() { first = Some(c); }
-                else if surfaces.len() < 65_536 { surfaces.push(c); }
-                else { overflow = true; }
-            }).is_some() && !overflow);
-            if !valid { surfaces.truncate(start); continue; }
-            let Some(first) = first else { continue };
-            surfaces[index as usize] = first;
+            if rove_client_core::physics::OrientedBox::new(parent.center,parent.half,parent.rotation).is_err() {
+                continue;
+            }
+            #[cfg(test)]
+            if memo.disable_template { memo.mesh_template = None; }
+            if let Some(template) = memo.mesh_template.as_ref().filter(|t|
+                t.half == parent.half && t.source.as_ptr() == Arc::as_ptr(&hulls))
+            {
+                if start + template.pieces.len() - 1 > 65_536 { continue; }
+                surfaces[index as usize] = template.pieces[0].placed(&parent);
+                surfaces.extend(template.pieces[1..].iter().map(|p|p.placed(&parent)));
+                #[cfg(test)]
+                { memo.template_hits += 1; }
+            } else if MeshTemplate::build_into(&hulls,&parent,&mut surfaces,index as usize,
+                &mut memo.mesh_template).is_none() {
+                continue;
+            }
             Arc::downgrade(&hulls)
         };
         let extra = start as u32..surfaces.len() as u32;
@@ -7668,8 +7736,9 @@ mod tests {
         use serde_json::json;
         let mut parents = test_parents();
         parents.insert("MeshPart".into(),"BasePart".into());
-        for (anchored,welded,velocity) in [
-            (true,false,false),(false,false,false),(false,true,false),(true,false,true),
+        for (anchored,welded,velocity,moving) in [
+            (true,false,false,false),(false,false,false,false),(false,true,false,false),
+            (true,false,true,false),(true,false,false,true),
         ] {
             let mut source = received_world(7.).to_snapshot();
             let nodes = source["nodes"].as_array_mut().unwrap();
@@ -7694,16 +7763,19 @@ mod tests {
             let mut world = build(&mut memo,&store.view());
             let mut times = [Vec::new(),Vec::new()];
             for i in 0..20 {
-                if velocity {
+                if velocity || moving {
                     let seq = 11 + i*128;
                     let actions:Vec<_> = (0..128).map(|j| json!({
                         "sequence":seq+j,"kind":"set","id":format!("mesh{j}"),
-                        "fields":{"AssemblyLinearVelocity":[i+1,0,0]}
+                        "fields":if moving {
+                            json!({"CFrame":{"position":[j%16*30,6+i,j/16*10],"rotation_id":2}})
+                        } else { json!({"AssemblyLinearVelocity":[i+1,0,0]}) }
                     })).collect();
                     store.apply_delta(&json!({"version":1,"delta":true,"sequence":seq+127,"actions":actions})).unwrap();
                 }
                 let view = store.view();
                 let cached = (i+i/2)%2;
+                memo.disable_template = cached==0;
                 if cached==0 { memo.previous_world = std::sync::Weak::new(); }
                 let start = std::time::Instant::now();
                 let next = build(&mut memo,&view);
@@ -7712,10 +7784,39 @@ mod tests {
                 world = next;
             }
             let [baseline,cached] = times.map(|mut t| { t.sort_unstable(); (t[4]+t[5])/2 });
-            assert_eq!(memo.mesh_reuses,1280);
-            eprintln!("anchored={anchored} welded={welded} velocity={velocity} shapes={} baseline_us={baseline} cached_us={cached} hits={}",
+            assert_eq!(memo.mesh_reuses,if moving {0} else {1280});
+            if moving { assert_eq!(memo.template_hits,127+1280); }
+            eprintln!("anchored={anchored} welded={welded} velocity={velocity} moving={moving} shapes={} baseline_us={baseline} cached_us={cached} hits={}",
                 world.len(),memo.mesh_reuses);
         }
+    }
+
+    #[test]
+    fn mesh_template_rotates_gaps_and_limits_staging() {
+        let value = serde_json::json!({"$bytes_hex":crate::physical_config::tests::platform_hex(5)});
+        let hulls = crate::physical_config::collision_hulls(&value,None).unwrap();
+        let parent = Collider::from_half(ShapeKind::Block,[30.,5.,0.],
+            [0.,0.,1.,0.,1.,0.,-1.,0.,0.],[12.,1.,2.],false);
+        let mut cache = None;
+        let mut surfaces = vec![parent];
+        MeshTemplate::build_into(&hulls,&parent,&mut surfaces,0,&mut cache).unwrap();
+        assert_eq!(cache.as_ref().unwrap().pieces.len(),surfaces.len());
+        for z in [-8.,0.,8.] {
+            let hit = surfaces.iter().any(|c| c.raycast([30.,9.,z],[0.,-1.,0.],10.).is_some());
+            assert_eq!(hit,z!=0.);
+        }
+        let mut many = (*hulls).clone();
+        many.hulls = (0..32).flat_map(|_| hulls.hulls.iter().cloned()).collect();
+        let mut cache = None;
+        let mut large = vec![parent];
+        MeshTemplate::build_into(&Arc::new(many),&parent,&mut large,0,&mut cache).unwrap();
+        assert_eq!(large.len(),32*surfaces.len());
+        assert!(cache.is_none());
+        let mut full = vec![parent;65_535];
+        assert!(MeshTemplate::build_into(&hulls,&parent,&mut full,0,&mut cache).is_none());
+        assert_eq!(full.len(),65_535);
+        assert_eq!(full[0],parent);
+        assert!(cache.is_none());
     }
 
     #[test]
@@ -7756,6 +7857,7 @@ mod tests {
             world.apply_delta(&json!({"version":1,"delta":true,"sequence":seq,"actions":[action]})).unwrap();
             let next = build(&mut memo,&world);
             assert_eq!(memo.mesh_reuses,hits,"{seq}");
+            assert_eq!(memo.template_hits,match seq {11=>0,12|13=>1,14|15=>2,16=>3,_=>4},"{seq}");
             let fresh = build(&mut ColliderMemo::default(),&world);
             assert_eq!(next.len(),fresh.len());
             for i in 0..next.len() as u32 { assert_eq!(next.collider(i),fresh.collider(i)); }
@@ -7822,6 +7924,7 @@ mod tests {
             ]})).unwrap();
             let next = build(&mut memo,&world);
             assert_eq!(memo.mesh_reuses,2,"{seq}");
+            assert_eq!(memo.template_hits,usize::from(seq==15),"{seq}");
             let fresh = build(&mut ColliderMemo::default(),&world);
             assert_eq!(next.len(),fresh.len());
             for i in 0..next.len() as u32 { assert_eq!(next.collider(i),fresh.collider(i)); }
