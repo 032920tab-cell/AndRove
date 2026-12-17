@@ -587,8 +587,8 @@ impl Body {
                 for (i, axis) in axes.into_iter().enumerate() {
                     hits.clear();
                     let candidates = index.ray_faces(self.bounds, p, axis, m.faces.len());
-                    charge(work, candidates.len())?;
                     for id in candidates {
+                        charge(work, 1)?;
                         let face = &m.faces[id];
                         if let Some((t, _)) = ray_triangle(
                             p,
@@ -702,10 +702,33 @@ fn mesh_inside_target(mesh: &Mesh, target: &Body, work: &mut usize, index: &Piec
 
 // Query-local interval index. Prefix maxima keep long pieces that start
 // before the query but extend into it. Small pairs use the original scan.
+// Keep two conservative secondary-axis endpoints in the same eight bytes
+// previously occupied by a usize face id.
+#[derive(Clone, Copy)]
+struct FaceSpan {
+    id: u32,
+    low: u16,
+    high: u16,
+}
+
+#[derive(Default, Clone, Copy)]
+struct SpanScale {
+    axis: usize,
+    origin: f64,
+    scale: f64,
+}
+
+impl SpanScale {
+    fn bin(self, value: f64) -> u16 {
+        ((value - self.origin) * self.scale) as u16
+    }
+}
+
 #[derive(Default)]
 struct PieceIndex {
     axis: usize,
-    spans: Vec<(f64, f64, usize)>,
+    secondary: SpanScale,
+    spans: Vec<(f64, f64, FaceSpan)>,
     split: usize,
     hits: Vec<usize>,
 }
@@ -735,7 +758,11 @@ impl PieceIndex {
         let mut bins = [0u64; 3];
         let mut coverage = [0.; 3];
         for row in 0..sample {
-            let bounds = b.piece(row * n / sample).bounds();
+            // Vary the offset within each stratum to avoid sampling just
+            // the first column of a row-major grid.
+            let start = row * n / sample;
+            let len = (row + 1) * n / sample - start;
+            let bounds = b.piece(start + (row * 37) % len).bounds();
             for i in 0..3 {
                 if widths[i] <= CONTACT_EPS { continue; }
                 let mid = (bounds.low[i] + bounds.high[i]) * 0.5;
@@ -749,9 +776,21 @@ impl PieceIndex {
             score(i).total_cmp(&score(j)).then_with(|| widths[i].total_cmp(&widths[j]))
         }).unwrap();
         index.axis = axis;
+        let other = (0..3).filter(|&i| i != axis)
+            .max_by(|&i, &j| score(i).total_cmp(&score(j))).unwrap();
+        let secondary = SpanScale {
+            axis: other,
+            origin: b.bounds.low[other],
+            scale: u16::MAX as f64 / widths[other].max(CONTACT_EPS),
+        };
+        index.secondary = secondary;
         index.spans = (0..n).map(|i| {
             let bounds = b.piece(i).bounds();
-            (bounds.low[axis], bounds.high[axis], i)
+            (bounds.low[axis], bounds.high[axis], FaceSpan {
+                id: i as u32,
+                low: secondary.bin(bounds.low[other]),
+                high: secondary.bin(bounds.high[other]),
+            })
         }).collect();
         // A single floor spanning the mesh would raise every subsequent
         // prefix maximum. Partition in place before sorting the two runs.
@@ -775,10 +814,13 @@ impl PieceIndex {
         Ok(index)
     }
 
-    fn candidates(spans: &[(f64, f64, usize)], split: usize, low: f64, high: f64, margin: f64, count: usize)
-        -> impl ExactSizeIterator<Item = usize> + '_
+    fn candidates(spans: &[(f64, f64, FaceSpan)], split: usize, axis: usize,
+        secondary: SpanScale, bounds: Bounds, margin: f64, count: usize)
+        -> impl Iterator<Item = usize> + '_
     {
-        let range = |run: &[(f64, f64, usize)]| {
+        let low = bounds.low[axis];
+        let high = bounds.high[axis];
+        let range = |run: &[(f64, f64, FaceSpan)]| {
             let start = run.partition_point(|s| s.1 + margin < low);
             let end = run.partition_point(|s| s.0 <= high + margin);
             (start, end.saturating_sub(start))
@@ -787,23 +829,25 @@ impl PieceIndex {
         let (a, na) = range(short);
         let (b, nb) = range(long);
         let len = if spans.is_empty() { count } else { na + nb };
-        (0..len).map(move |i| {
-            if spans.is_empty() { i }
-            else if i < na { short[a + i].2 }
-            else { long[b + i - na].2 }
+        let lo = secondary.bin(bounds.low[secondary.axis] - margin).saturating_sub(1);
+        let hi = secondary.bin(bounds.high[secondary.axis] + margin).saturating_add(1);
+        (0..len).filter_map(move |i| {
+            if spans.is_empty() { return Some(i); }
+            let face = if i < na { short[a + i].2 } else { long[b + i - na].2 };
+            (face.high >= lo && face.low <= hi).then_some(face.id as usize)
         })
     }
 
     // Parity rays sort their hits by distance, so face order is irrelevant.
     // Clip the positive ray to the mesh box before looking up its axis span.
     fn ray_faces(&self, bounds: Bounds, p: V3, d: V3, count: usize)
-        -> impl ExactSizeIterator<Item = usize> + '_
+        -> impl Iterator<Item = usize> + '_
     {
         debug_assert!(d.iter().all(|v| *v > 0.));
         let exit = (0..3).map(|i| (bounds.high[i] + CONTACT_EPS - p[i]) / d[i])
             .fold(f64::INFINITY, f64::min).max(0.);
-        let low = p[self.axis];
-        Self::candidates(&self.spans, self.split, low, low + d[self.axis] * exit, CONTACT_EPS, count)
+        let bounds = Bounds { low: p, high: add3(p, scale3(d, exit)) };
+        Self::candidates(&self.spans, self.split, self.axis, self.secondary, bounds, CONTACT_EPS, count)
     }
 
     fn query(&mut self, bounds: Bounds, margin: f64, count: usize) -> impl Iterator<Item = usize> + '_ {
@@ -812,16 +856,16 @@ impl PieceIndex {
         if !self.spans.is_empty() {
             let axis = self.axis;
             let candidates = Self::candidates(
-                &self.spans, self.split, bounds.low[axis], bounds.high[axis], margin, count,
+                &self.spans, self.split, axis, self.secondary, bounds, margin, count,
             );
-            let size = candidates.len();
-            if size == 0 {
-                len = 0;
-            } else if size <= count / 2 && size <= 4096 {
+            let cap = (count / 2).min(4096);
+            self.hits.extend(candidates.take(cap + 1));
+            if self.hits.len() <= cap {
                 // Preserve original face order for equal-distance hits.
-                self.hits.extend(candidates);
                 self.hits.sort_unstable();
-                len = size;
+                len = self.hits.len();
+            } else {
+                self.hits.clear();
             }
         }
         (0..len).map(|i| self.hits.get(i).copied().unwrap_or(i))
@@ -1119,6 +1163,33 @@ fn geometry_piece_index_prunes_long_strips_along_each_axis() {
             let bounds = body.piece(i).bounds();
             let candidates: Vec<_> = index.query(bounds, CONTACT_EPS, body.piece_count()).collect();
             assert_eq!(candidates, (i.saturating_sub(1)..=(i+1).min(511)).collect::<Vec<_>>());
+        }
+    }
+}
+
+#[test]
+fn geometry_piece_index_prunes_tile_rows_and_preserves_edge_contacts() {
+    for vertical in 0..3 {
+        let mut hulls = Vec::new();
+        for i in 0..4096 {
+            let mut p = [-10000.; 3];
+            p[(vertical+1)%3] += (i/64) as f64 * 2.;
+            p[(vertical+2)%3] += (i%64) as f64 * 2.;
+            hulls.push(vec![p, add3(p, [1.;3])]);
+        }
+        let body = FixedGeometry::from_hulls(hulls).0;
+        let n = body.piece_count();
+        let mut index = PieceIndex::new(&body, &body, &mut 0).unwrap();
+        for id in [0, 63, 1350, 4095] {
+            let bounds = body.piece(id).bounds();
+            let actual: Vec<_> = index.query(bounds, CONTACT_EPS, n).collect();
+            assert_eq!(actual.len(), 1);
+            assert_eq!(actual[0], id);
+            let expected: Vec<_> = (0..n).filter(|&i| bounds.overlaps(body.piece(i).bounds(), 1.)).collect();
+            assert_eq!(index.query(bounds, 1., n).collect::<Vec<_>>(), expected);
+            let mut d = [0.1; 3];
+            d[vertical] = 1.;
+            assert_eq!(index.ray_faces(body.bounds, bounds.low, d, n).collect::<Vec<_>>(), [id]);
         }
     }
 }
@@ -1696,10 +1767,12 @@ impl FixedGeometry {
         let end = add3(origin,scale3(direction,far));
         // Only distance matters, so equal-distance ties need no sorting.
         let mut best = None;
-        let axis = index.axis;
-        let low = start[axis].min(end[axis]);
-        let high = start[axis].max(end[axis]);
-        for id in PieceIndex::candidates(&index.spans, index.split, low, high, CONTACT_EPS, mesh.faces.len()) {
+        let segment = Bounds {
+            low: std::array::from_fn(|i| start[i].min(end[i])),
+            high: std::array::from_fn(|i| start[i].max(end[i])),
+        };
+        for id in PieceIndex::candidates(&index.spans, index.split, index.axis, index.secondary,
+            segment, CONTACT_EPS, mesh.faces.len()) {
             charge(work,1)?;
             let [a,b,c] = mesh.faces[id].map(|i|mesh.vertices[i]);
             if let Some((t, _)) = ray_triangle(origin,direction,a,b,c,best.unwrap_or(limit)) {
