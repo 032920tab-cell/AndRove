@@ -41,6 +41,7 @@ mod animation_registration;
 pub(super) mod content_status;
 #[path = "animation_parameters.rs"]
 mod animation_parameters;
+mod animation_player;
 #[path = "animation_fetch.rs"]
 mod animation_fetch;
 #[path = "animation_evaluation.rs"]
@@ -218,6 +219,7 @@ struct Store {
     animation_clips: HashMap<String, Rc<animation_clip::Clip>>,
     local_graphs: HashMap<String, Rc<animation_parameters::LocalGraph>>,
     player_parameters: HashMap<String, mlua::Table>,
+    players: HashMap<String, animation_player::Player>,
     animation_poses: animation_poses::State,
     evaluation_callbacks: Vec<String>,
     animation_clip_bytes: usize,
@@ -3349,6 +3351,7 @@ fn complete_animation_entries(lua: &Lua, entries: &[Json], loaded: bool) -> mlua
 pub(super) fn forget_player(lua: &Lua, id: &str) {
     if let Some(mut store) = lua.app_data_mut::<Store>() {
         store.player_parameters.remove(id);
+        store.players.remove(id);
     }
 }
 
@@ -3456,6 +3459,7 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
     world::register_getter(ctx, "AnimationPlayed", animation_played_getter);
     animation_registration::install(ctx);
     animation_parameters::install(ctx);
+    animation_player::install(ctx);
     animation_fetch::install(ctx);
     animation_evaluation::install(ctx);
     ensure_store(lua);
@@ -3491,6 +3495,7 @@ pub fn step(lua: &Lua, ctx: &WorldRef, elapsed: f64) -> mlua::Result<()> {
         ));
     }
     sync_replicated_tracks(lua, ctx, elapsed)?;
+    animation_player::step(lua, ctx, elapsed)?;
     modern_audio::record(lua, ctx, elapsed)?;
     super::engine_methods::step(lua,ctx,elapsed)?;
     super::camera::step_interpolations(lua, ctx, elapsed)?;

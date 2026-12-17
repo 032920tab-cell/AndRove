@@ -1,0 +1,199 @@
+//! Instance-based animation timelines use the same clip registry as AnimationTrack.
+use super::*;
+
+#[derive(Default)]
+pub(super) struct Player {
+    content: Json,
+    timeline: String,
+    graph: Option<animation_parameters::GraphSource>,
+    playing: bool,
+    ended: bool,
+}
+
+fn flag(ctx: &WorldRef, id: &str, key: &str, default: bool) -> bool {
+    world::stored_property(ctx, id, key)
+        .and_then(|v| v.as_bool())
+        .unwrap_or(default)
+}
+
+fn number(ctx: &WorldRef, id: &str, key: &str, default: f64) -> f64 {
+    world::stored_property(ctx, id, key)
+        .and_then(|v| v.as_f64())
+        .filter(|v| v.is_finite())
+        .unwrap_or(default)
+}
+
+fn sync(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<()> {
+    let content = world::stored_property(ctx, id, "AnimationContent").unwrap_or_default();
+    if ensure_store(lua)
+        .players
+        .get(id)
+        .is_some_and(|p| p.content == content)
+    {
+        return Ok(());
+    }
+    let reference = if let Some(s) = content.as_str() {
+        s.to_owned()
+    } else if content["$content"]["source_type"] == 1 {
+        let value = world::value_from_json(lua, ctx, &content)?;
+        crate::rust_host::misc_values::content_uri(lua, Some(&value))?
+            .map(|s| s.to_string_lossy())
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let mut store = ensure_store(lua);
+    let graph = store.local_graphs.get(&reference).and_then(|g| g.source());
+    let timeline = graph.as_ref().map_or(reference, |g| g.id.clone());
+    let playing = !timeline.is_empty() && flag(ctx, id, "AutoPlay", true);
+    let replaced = store
+        .players
+        .insert(
+            id.to_owned(),
+            Player {
+                content,
+                timeline,
+                graph,
+                playing,
+                ended: false,
+            },
+        )
+        .is_some();
+    drop(store);
+    if replaced && number(ctx, id, "TimePosition", 0.) != 0. {
+        world::set_engine_property(ctx, id, "TimePosition", json!(0.), None)?;
+        world::emit_property_changed(lua, ctx, id, "TimePosition")?;
+    }
+    Ok(())
+}
+
+fn publish(lua: &Lua, ctx: &WorldRef, id: &str, playing: bool, position: f64) -> mlua::Result<()> {
+    let changed = flag(ctx, id, "IsPlaying", false) != playing;
+    let moved = number(ctx, id, "TimePosition", 0.) != position;
+    if moved {
+        world::set_engine_property(ctx, id, "TimePosition", json!(position), None)?;
+    }
+    if changed {
+        world::set_engine_property(ctx, id, "IsPlaying", json!(playing), None)?;
+    }
+    if changed {
+        world::emit_property_changed(lua, ctx, id, "IsPlaying")?;
+    }
+    if moved {
+        world::emit_property_changed(lua, ctx, id, "TimePosition")?;
+    }
+    Ok(())
+}
+
+pub(super) fn install(ctx: &WorldRef) {
+    for method in ["Play", "Pause", "Stop"] {
+        world::register_method_closure(ctx, "AnimationPlayer", method, move |lua, ctx, id, _| {
+            if !ctx.borrow().nodes.is_live(id) {
+                return Ok(MultiValue::new());
+            }
+            sync(lua, ctx, id)?;
+            let mut position = number(ctx, id, "TimePosition", 0.);
+            let mut store = ensure_store(lua);
+            let Some(p) = store.players.get(id) else {
+                return Ok(MultiValue::new());
+            };
+            let stopped = method == "Stop" && !p.ended && (p.playing || position != 0.);
+            if method == "Play" && p.ended {
+                if let Some(length) = store
+                    .animation_clips
+                    .get(&p.timeline)
+                    .and_then(|clip| clip.get("length").and_then(Json::as_f64))
+                {
+                    let speed = number(ctx, id, "Speed", 1.);
+                    if speed > 0. && position >= length {
+                        position = 0.;
+                    }
+                    if speed < 0. && position <= 0. {
+                        position = length;
+                    }
+                }
+            }
+            let p = store.players.get_mut(id).unwrap();
+            if method != "Pause" {
+                p.ended = false;
+            }
+            p.playing = method == "Play";
+            let active = p.playing && flag(ctx, id, "Enabled", true);
+            drop(store);
+            publish(
+                lua,
+                ctx,
+                id,
+                active,
+                if method == "Stop" { 0. } else { position },
+            )?;
+            if stopped {
+                playback_event(lua, ctx, id, "Stopped", vec![])?;
+            }
+            Ok(MultiValue::new())
+        });
+    }
+}
+
+pub(super) fn step(lua: &Lua, ctx: &WorldRef, elapsed: f64) -> mlua::Result<()> {
+    if ctx.borrow().nodes.static_class_count(&["AnimationPlayer"]) == 0 {
+        return Ok(());
+    }
+    let ids = ctx.borrow().nodes.class_ids("AnimationPlayer");
+    for id in ids {
+        if !ctx.borrow().nodes.is_live(&id) {
+            continue;
+        }
+        sync(lua, ctx, &id)?;
+        let mut store = ensure_store(lua);
+        let Some(p) = store.players.get(&id) else {
+            continue;
+        };
+        let active = p.playing && flag(ctx, &id, "Enabled", true);
+        let mut position = number(ctx, &id, "TimePosition", 0.);
+        let mut ended = false;
+        if active && !p.timeline.is_empty() {
+            if let Some(clip) = store.animation_clips.get(&p.timeline) {
+                clip.touch(store.clock);
+                if let Some(length) = clip
+                    .get("length")
+                    .and_then(Json::as_f64)
+                    .filter(|n| *n > 0.)
+                {
+                    let rate = p
+                        .graph
+                        .as_ref()
+                        .map_or(1., |g| g.rate(store.player_parameters.get(&id)));
+                    let delta = elapsed * number(ctx, &id, "Speed", 1.) * rate;
+                    let next = position + delta;
+                    if next.is_finite() && delta != 0. {
+                        if flag(ctx, &id, "Loop", true) {
+                            position = next.rem_euclid(length);
+                        } else {
+                            ended = if delta > 0. {
+                                next >= length
+                            } else {
+                                next <= 0.
+                            };
+                            position = next.clamp(0., length);
+                        }
+                    }
+                }
+            } else if p.timeline.len() <= 512 && !store.animation_requested.contains(&p.timeline) {
+                let timeline = p.timeline.clone();
+                request_animation(&mut store, ctx, &timeline);
+            }
+        }
+        if ended {
+            let p = store.players.get_mut(&id).unwrap();
+            p.playing = false;
+            p.ended = true;
+        }
+        drop(store);
+        publish(lua, ctx, &id, active && !ended, position)?;
+        if ended {
+            playback_event(lua, ctx, &id, "Ended", vec![])?;
+        }
+    }
+    Ok(())
+}

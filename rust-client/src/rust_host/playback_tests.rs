@@ -415,6 +415,51 @@ fn animation_load_accepts_an_empty_reference_as_an_empty_track() {
 }
 
 #[test]
+fn animation_player_controls_advance_registered_clips() -> mlua::Result<()> {
+    let (lua, ctx) = animation_content_test_world("", "");
+    let scheduler = Rc::new(RefCell::new(super::super::scheduler::Scheduler::new()));
+    super::super::scheduler::install(&lua, &scheduler)?;
+    lua.load(r#"
+        local seq=Instance.new("KeyframeSequence")
+        for i=0,1 do
+            local k=Instance.new("Keyframe",seq)
+            k.Time=i
+            Instance.new("Pose",k).Name="Root"
+        end
+        local uri=game:GetService("AnimationClipProvider"):RegisterAnimationClip(seq)
+        p=Instance.new("AnimationPlayer",workspace)
+        p.AnimationContent=Content.fromUri(uri)
+        p.AutoPlay=false
+        events={}
+        p.Stopped:Connect(function() table.insert(events,"stop") end)
+        p.Ended:Connect(function() table.insert(events,"end") end)
+        p.Speed=2
+        p:Play()
+        assert(p.IsPlaying)
+    "#).exec()?;
+    step(&lua,&ctx,0.25)?;
+    lua.load("assert(p.TimePosition==.5,tostring(p.TimePosition)); p:Pause()").exec()?;
+    step(&lua,&ctx,0.3)?;
+    lua.load("assert(not p.IsPlaying and p.TimePosition==.5); p:Play()").exec()?;
+    step(&lua,&ctx,0.375)?;
+    lua.load("assert(p.TimePosition==.25); p.Speed=-1").exec()?;
+    step(&lua,&ctx,0.5)?;
+    lua.load("assert(p.TimePosition==.75); p.Loop=false").exec()?;
+    step(&lua,&ctx,1.)?;
+    lua.load("assert(not p.IsPlaying and p.TimePosition==0); p.Speed=1; p:Play()").exec()?;
+    step(&lua,&ctx,0.25)?;
+    lua.load("assert(p.TimePosition==.25); p:Stop(); p:Stop(); assert(not p.IsPlaying and p.TimePosition==0)").exec()?;
+    super::super::scheduler::step(&lua, &scheduler, Instant::now(), Duration::from_millis(50));
+    lua.load("assert(table.concat(events,',')=='end,stop',table.concat(events,',')); p:Play()").exec()?;
+    step(&lua,&ctx,1.)?;
+    lua.load("assert(not p.IsPlaying and p.TimePosition==1); p:Play()").exec()?;
+    step(&lua,&ctx,0.125)?;
+    lua.load("assert(p.IsPlaying and p.TimePosition==.125); p:Destroy()").exec()?;
+    assert!(ensure_store(&lua).players.is_empty());
+    Ok(())
+}
+
+#[test]
 fn animation_player_parameters_are_typed_isolated_and_released() -> mlua::Result<()> {
     let (lua, _) = animation_content_test_world("", "");
     lua.load(r#"
