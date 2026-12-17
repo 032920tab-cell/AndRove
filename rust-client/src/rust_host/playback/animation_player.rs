@@ -11,6 +11,55 @@ pub(super) struct Player {
     pending: bool,
     playing: bool,
     ended: bool,
+    failed: bool,
+}
+
+impl Player {
+    fn sources(&self) -> impl Iterator<Item = &String> {
+        std::iter::once(&self.timeline).chain(
+            self.graph
+                .as_ref()
+                .and_then(|g| g.blend.as_ref())
+                .into_iter()
+                .flat_map(|b| b.stops.iter().skip(1).map(|(_, id)| id)),
+        )
+    }
+}
+
+// Run after the whole response batch has been committed, without holding
+// a playback store borrow while publishing properties or firing signals.
+pub(super) fn failed_inputs(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
+    let mut store = ensure_store(lua);
+    let Store {
+        players,
+        animation_errors,
+        ..
+    } = &mut *store;
+    let mut stopped = Vec::new();
+    for (id, player) in players {
+        if player.failed || !player.sources().any(|s| animation_errors.contains_key(s)) {
+            continue;
+        }
+        player.failed = true;
+        player.pending = false;
+        if player.posing {
+            player.posing = false;
+            player.playing = false;
+            if ctx.borrow().nodes.is_live(id)
+                && world::stored_property(ctx, id, "AnimationContent").unwrap_or_default()
+                    == player.content
+            {
+                stopped.push(id.clone());
+            }
+        }
+    }
+    drop(store);
+    stopped.sort_unstable();
+    for id in stopped {
+        publish(lua, ctx, &id, false, 0.)?;
+        playback_event(lua, ctx, &id, "Stopped", vec![])?;
+    }
+    Ok(())
 }
 
 fn flag(ctx: &WorldRef, id: &str, key: &str, default: bool) -> bool {
@@ -53,23 +102,21 @@ fn sync(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<()> {
         .and_then(|g| g.properties.get("Priority")?["$enum"]["value"].as_i64())
         .and_then(|v| i32::try_from(v).ok());
     let timeline = graph.as_ref().map_or(reference, |g| g.id.clone());
-    let playing = !timeline.is_empty() && flag(ctx, id, "AutoPlay", true);
-    let replaced = store
-        .players
-        .insert(
-            id.to_owned(),
-            Player {
-                content,
-                timeline,
-                graph,
-                priority,
-                posing: playing,
-                pending: true,
-                playing,
-                ended: false,
-            },
-        )
-        .is_some();
+    let mut player = Player {
+        content,
+        timeline,
+        graph,
+        priority,
+        ..Player::default()
+    };
+    let failed = player
+        .sources()
+        .any(|s| store.animation_errors.contains_key(s));
+    player.failed = failed;
+    player.pending = !failed;
+    player.playing = !failed && !player.timeline.is_empty() && flag(ctx, id, "AutoPlay", true);
+    player.posing = player.playing;
+    let replaced = store.players.insert(id.to_owned(), player).is_some();
     drop(store);
     if replaced && number(ctx, id, "TimePosition", 0.) != 0. {
         world::set_engine_property(ctx, id, "TimePosition", json!(0.), None)?;
@@ -128,7 +175,7 @@ pub(super) fn install(ctx: &WorldRef) {
             if method != "Pause" {
                 p.ended = false;
             }
-            p.playing = method == "Play";
+            p.playing = method == "Play" && !p.failed;
             if method != "Pause" {
                 p.posing = p.playing;
             }
@@ -165,14 +212,8 @@ pub(super) fn step(lua: &Lua, ctx: &WorldRef, elapsed: f64) -> mlua::Result<()> 
         };
         let active = p.playing && flag(ctx, &id, "Enabled", true);
         if active && p.pending {
-            let inputs = std::iter::once(&p.timeline)
-                .chain(
-                    p.graph
-                        .as_ref()
-                        .and_then(|g| g.blend.as_ref())
-                        .into_iter()
-                        .flat_map(|b| b.stops.iter().skip(1).map(|(_, s)| s)),
-                )
+            let inputs = p
+                .sources()
                 .filter(|s| {
                     !s.is_empty()
                         && s.len() <= 512

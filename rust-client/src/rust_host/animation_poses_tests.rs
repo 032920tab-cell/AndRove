@@ -221,6 +221,44 @@ fn start_blend_for(lua: &Lua, player: bool) {
 }
 
 #[test]
+fn failed_blend_input_releases_player_pose_and_does_not_poison_new_content() {
+    let (lua, ctx) = setup();
+    start_blend_for(&lua, true);
+    step(&lua, &ctx, 0.);
+    complete(&lua, "Idle", clip(0.));
+    complete(&lua, "Walk", clip(4.));
+    complete(&lua, "test", clip(8.));
+    step(&lua, &ctx, 1.);
+    lua.load(r#"
+        assert(movement.IsPlaying and joint.Transform.X==1)
+        other=Instance.new("AnimationPlayer",workspace)
+        other.AnimationContent=Content.fromUri("test")
+        other:Play()
+    "#).exec().unwrap();
+    super::super::complete_loaded_animation_requests(&lua, &json!([
+        {"reference":"Run","error":"animation_download_failed"}
+    ])).unwrap();
+    lua.load(r#"
+        assert(not movement.IsPlaying and other.IsPlaying)
+        movement:Play()
+        assert(not movement.IsPlaying)
+        local copy=Instance.new("AnimationPlayer",workspace)
+        copy.AnimationContent=movement.AnimationContent
+        copy:Play()
+        assert(not copy.IsPlaying)
+    "#).exec().unwrap();
+    step(&lua, &ctx, 0.25);
+    lua.load(r#"
+        assert(joint.Transform.X==0 and bone.Transform.X==0)
+        assert(other.TimePosition==.25)
+        movement.AnimationContent=Content.fromUri("test")
+        movement:Play()
+    "#).exec().unwrap();
+    step(&lua, &ctx, 0.5);
+    lua.load("assert(movement.IsPlaying and joint.Transform.X==2)").exec().unwrap();
+}
+
+#[test]
 fn blend_input_failure_stops_only_dependent_tracks_and_blocks_replay() {
     let (lua, _ctx)=setup();
     start_blend(&lua);

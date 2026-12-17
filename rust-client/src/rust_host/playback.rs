@@ -3299,6 +3299,7 @@ fn complete_animation_entries(lua: &Lua, entries: &[Json], loaded: bool) -> mlua
         .and_then(|world| world.upgrade())
         .or_else(|| lua.app_data_ref::<Store>()?.tracks.first().map(|t| t.borrow().world.clone()));
     let mut store = ensure_store(lua);
+    let mut failed_inputs = false;
     for (reference, clip, failure) in validated {
         if let Some(clip) = clip {
             for track in &store.tracks {
@@ -3320,6 +3321,7 @@ fn complete_animation_entries(lua: &Lua, entries: &[Json], loaded: bool) -> mlua
             }
             store.animation_clips.insert(reference, clip);
         } else {
+            failed_inputs = true;
             store.animation_errors.insert(reference.clone(), failure);
             for track in &store.tracks {
                 let mut t = track.borrow_mut();
@@ -3336,6 +3338,9 @@ fn complete_animation_entries(lua: &Lua, entries: &[Json], loaded: bool) -> mlua
     // Charge the original bytes, including poses now stored as compact channels.
     store.animation_clip_bytes += total;
     drop(store);
+    if failed_inputs {
+        if let Some(ctx) = &ctx { animation_player::failed_inputs(lua, ctx)?; }
+    }
     if let Some(ctx) = ctx.filter(|ctx| ctx.borrow().services.contains_key("ContentProvider")) {
         // Preserve batch order and deliver only after every response has been validated.
         for entry in entries {
