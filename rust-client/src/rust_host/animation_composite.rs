@@ -27,12 +27,24 @@ impl Fold {
         Ok(())
     }
 
-    fn merge(&mut self, child: Self, gain: f64, sign: i8, work: &mut usize) -> mlua::Result<()> {
+    fn merge(
+        &mut self,
+        child: Self,
+        gain: f64,
+        op: &animation_parameters::Layer,
+        graph: &animation_parameters::GraphSource,
+        work: &mut usize,
+    ) -> mlua::Result<()> {
+        let sign = op.sign;
         *work += child.joints.len() + child.numbers.len();
         if *work > 65536 {
             return Err(err("animation composite exceeds channel limit"));
         }
         for (key, extra) in child.joints {
+            let gain = gain * graph.branch_mask(op.mask, key.last().unwrap());
+            if gain == 0. {
+                continue;
+            }
             Self::combine(
                 self.joints.entry(key).or_insert_with(identity),
                 &extra,
@@ -41,6 +53,10 @@ impl Fold {
             )?;
         }
         for (key, extra) in child.numbers {
+            let gain = gain * graph.branch_mask(op.mask, &key[key.len() - 3]);
+            if gain == 0. {
+                continue;
+            }
             let value = self.numbers.entry(key).or_default();
             *value += gain
                 * if sign == 0 {
@@ -64,25 +80,27 @@ impl Fold {
         let blend = graph.blend.as_ref().unwrap();
         let mut result = Self::default();
         let layers = blend.layers.as_ref().unwrap();
-        let mut stack: Vec<(usize, Self, f64, i8)> = Vec::new();
+        let mut stack: Vec<(usize, Self, f64, &animation_parameters::Layer)> = Vec::new();
         let mut i = 0;
-        loop {
+        'inputs: loop {
             while stack.last().is_some_and(|s| s.0 == i) {
-                let (_, mut parent, gain, sign) = stack.pop().unwrap();
-                parent.merge(result, gain, sign, work)?;
+                let (_, mut parent, gain, op) = stack.pop().unwrap();
+                parent.merge(result, gain, op, graph, work)?;
                 result = parent;
             }
             if i == layers.len() {
                 break;
             }
             let layer = &layers[i];
-            if let Some((size, op)) = layer.group.as_deref() {
+            let mut group = layer.group.as_deref();
+            while let Some((size, op)) = group {
                 let gain = op.weight(params);
                 if gain == 0. {
                     i += size;
-                    continue;
+                    continue 'inputs;
                 }
-                stack.push((i + size, std::mem::take(&mut result), gain, op.sign));
+                stack.push((i + size, std::mem::take(&mut result), gain, op));
+                group = op.group.as_deref();
             }
             let (_, id, window) = &blend.stops[i];
             i += 1;

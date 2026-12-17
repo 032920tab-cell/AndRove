@@ -2387,11 +2387,13 @@ fn fire_animation_frames(
             let layers = blend.layers.iter().flat_map(|layers| layers.iter().zip(&blend.stops))
                 .enumerate().filter_map(|(i,(layer,(_,id,w)))| {
                     if i < silent_until { return None; }
-                    if let Some((size,op)) = layer.group.as_deref() {
+                    let mut group = layer.group.as_deref();
+                    while let Some((size,op)) = group {
                         if !op.audible(t.parameters.as_deref()) {
                             silent_until = i + size;
                             return None;
                         }
+                        group = op.group.as_deref();
                     }
                     layer.audible(t.parameters.as_deref()).then_some((id.as_str(),1.,*w))
                 });

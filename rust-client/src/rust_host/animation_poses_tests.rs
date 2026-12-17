@@ -1064,6 +1064,96 @@ fn arithmetic_layers_apply_signed_motion_and_keep_events_at_zero_gain() {
 }
 
 #[test]
+fn nested_masks_scale_completed_branches_without_suppressing_markers() {
+    for player in [false,true] {
+        let (lua,ctx)=setup();
+        lua.globals().set("player",player).unwrap();
+        lua.load(r#"
+            local g=Instance.new("AnimationGraphDefinition")
+            g:SetAttribute("Gain",1)
+            local function node(kind)
+                local n=Instance.new("AnimationNodeDefinition",g)
+                n.NodeType=Enum.AnimationNodeType[kind]
+                return n
+            end
+            local function wire(n,key,v)
+                local w=Instance.new("ObjectValue",n)
+                w.Name,w.Value=key,v
+                return w
+            end
+            local function clip(name)
+                local n=node("ClipNode")
+                n:SetAttribute("AnimationId",name)
+                return n
+            end
+            local function mask(input,armWeight)
+                local n=node("MaskNode")
+                wire(n,"Pose",input)
+                local weights=wire(n,"Mask",nil)
+                weights:SetAttribute("Arm",armWeight)
+                weights:SetAttribute("Bone",1)
+                return n
+            end
+            local inner=node("AddNode")
+            wire(inner,"Base",clip("A"))
+            wire(inner,"Additive",clip("B"))
+            local middle=node("OverNode")
+            wire(middle,"Base",mask(inner,.5))
+            wire(middle,"Over",clip("C"))
+            middle:SetAttribute("Weight",.5)
+            local branch=mask(middle,.5)
+            local expr=Instance.new("AnimationValueNodeDefinition",g)
+            expr.NodeType=Enum.AnimationValueNodeType.Expression
+            expr:SetAttribute("Expression","Gain")
+            wire(branch,"Weight",Instance.new("AnimationValueOutputDefinition",expr))
+            local outer=node("OverNode")
+            wire(outer,"Base",clip("Walk"))
+            wire(outer,"Over",branch)
+            wire(node("GraphOutput"),"Pose",outer)
+            local id=game:GetService("AnimationClipProvider"):RegisterAnimationClip(g)
+            if player then
+                m=Instance.new("AnimationPlayer",rig)
+                m.AnimationContent=Content.fromUri(id)
+                m:Play()
+            else
+                m=load(id)
+                marks={}
+                m:GetMarkerReachedSignal("Step"):Connect(function(v) table.insert(marks,v) end)
+                m:Play(0)
+            end
+        "#).exec().unwrap();
+        step(&lua,&ctx,0.);
+        for (name,x) in [("Walk",4.),("A",8.),("B",8.),("C",16.)] {
+            let mut data=clip(x);
+            data["keyframes"].as_array_mut().unwrap().insert(1,json!({
+                "time":1.25,"name":name,"poses":[],"markers":[{"name":"Step","value":name}]
+            }));
+            complete(&lua,name,data);
+        }
+        step(&lua,&ctx,1.);
+        lua.load(r#"
+            assert(math.abs(joint.Transform.X-4)<.001,tostring(joint.Transform.X))
+            assert(math.abs(bone.Transform.X-4)<.001)
+            if not player then
+                joint.Enabled=false
+                animator:ApplyJointVelocities({joint})
+                assert(math.abs(arm.AssemblyLinearVelocity.X-4)<.01)
+                joint.Enabled=true
+            end
+            m:SetParameter("Gain",0)
+        "#).exec().unwrap();
+        step(&lua,&ctx,0.5);
+        let sched=lua.app_data_ref::<scheduler::SchedulerRef>().unwrap().clone();
+        scheduler::step(&lua,&sched,std::time::Instant::now(),std::time::Duration::from_secs(1));
+        lua.load(r#"
+            assert(math.abs(joint.Transform.X-3)<.001)
+            assert(math.abs(bone.Transform.X-1.5)<.001)
+            if not player then assert(table.concat(marks,",")=="Walk,A,B,C") end
+        "#).exec().unwrap();
+    }
+}
+
+#[test]
 fn nested_speed_clocks_pause_resume_and_order_markers_across_siblings() {
     for (player,dynamic) in [(false,false),(true,false),(false,true),(true,true)] {
         let (lua,ctx)=setup();

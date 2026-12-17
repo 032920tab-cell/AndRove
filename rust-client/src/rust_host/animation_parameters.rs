@@ -197,6 +197,7 @@ mod shot;
 mod select;
 
 pub(super) struct Layer {
+    pub mask: Option<u16>,
     pub group: Option<Box<(usize,Layer)>>,
     pub pass_events: bool,
     rank: usize,
@@ -209,7 +210,7 @@ pub(super) struct Layer {
 
 impl Layer {
     fn base() -> Self {
-        Self { group: None, rank: 0, pass_events: true, sign: 0, weight: 1.,
+        Self { group: None, mask: None, rank: 0, pass_events: true, sign: 0, weight: 1.,
             extend: true, driver: None, extrapolate: None }
     }
 
@@ -343,6 +344,10 @@ impl GraphSource {
 
     pub fn output_mask(&self, name: &str) -> f64 {
         self.mask_chain(self.root_mask, None, name)
+    }
+
+    pub fn branch_mask(&self, mask: Option<u16>, name: &str) -> f64 {
+        self.mask_chain(mask, self.root_mask, name)
     }
 
     pub fn overlay_mask(&self, window: ClipWindow, name: &str) -> f64 {
@@ -527,7 +532,7 @@ impl LocalGraph {
 
     // Compile leaves in playback order. A nested upper input starts a
     // separate group, applied to the parent only after its own fold.
-    fn layer_chain(&self, root: usize, speeds: &mut Vec<ChildSpeed>) -> Option<Vec<(&PoseLink,Layer,f64,Option<u16>)>> {
+    fn layer_chain(&self, root: usize, speeds: &mut Vec<ChildSpeed>, masks: &mut Vec<Mask>) -> Option<Vec<(&PoseLink,Layer,f64,Option<u16>)>> {
         enum Task<'a> {
             Visit(usize,Option<&'a PoseLink>,Layer,usize,f64,Option<u16>),
             Finish(usize,Layer),
@@ -535,9 +540,11 @@ impl LocalGraph {
         let mut result: Vec<(&PoseLink,Layer,f64,Option<u16>)> = Vec::new();
         let mut tasks = vec![Task::Visit(root,None,Layer::base(),0,1.,None)];
         while let Some(task) = tasks.pop() {
-            let (current,link,operation,depth,mut scale,mut parent) = match task {
-                Task::Finish(start,op) => {
+            let (current,link,mut operation,depth,mut scale,mut parent) = match task {
+                Task::Finish(start,mut op) => {
                     let size = result.len()-start;
+                    // Several nested bases can begin at the same leaf.
+                    op.group = result[start].1.group.take();
                     result[start].1.group = Some(Box::new((size,op)));
                     continue;
                 }
@@ -563,6 +570,14 @@ impl LocalGraph {
                 }
             }
             let (base,top,sign) = match ty {
+                "MaskNode" => {
+                    let mut poses = inputs.filter(|l| l.name == "Pose");
+                    let pose = poses.next()?;
+                    if poses.next().is_some() || !node.pins.as_ref()?.contains(&pose.name) { return None; }
+                    operation.mask = Some(self.add_mask(current,masks,operation.mask)?);
+                    tasks.push(Task::Visit(pose.source?,Some(pose),operation,depth+1,scale,parent));
+                    continue;
+                }
                 "SpeedNode" => {
                     let mut poses = inputs.filter(|l| l.name != "Speed");
                     let pose = poses.next()?;
@@ -593,11 +608,11 @@ impl LocalGraph {
                     _ => return None,
                 }
             }
-            if operation.rank != 0 {
+            if operation.rank != 0 || operation.mask.is_some() {
                 tasks.push(Task::Finish(result.len(),operation));
             }
             tasks.push(Task::Visit(upper?.source?,upper,Layer {
-                group: None, rank: 1, pass_events: sign != 0, sign, driver, extend: true, extrapolate: None,
+                group: None, mask: None, rank: 1, pass_events: sign != 0, sign, driver, extend: true, extrapolate: None,
                 weight: node.attributes.get("Weight").map_or(Some(1.),Json::as_f64)?,
             },depth+1,scale,parent));
             tasks.push(Task::Visit(lower?.source?,lower,Layer::base(),depth+1,scale,parent));
@@ -662,10 +677,11 @@ impl LocalGraph {
                     let subtract = ty == "SubtractNode" || mode.as_deref()==Some("Subtract");
                     let arithmetic = subtract || ty == "AddNode" || mode.as_deref()==Some("Add");
                     let mut speeds = Vec::new();
+                    let root_masks = masks.len();
                     let chain = if matches!(ty,"AddNode"|"SubtractNode"|"OverNode") {
-                        self.layer_chain(source,&mut speeds)
+                        self.layer_chain(source,&mut speeds,&mut masks)
                     } else { None };
-                    if chain.is_none() { speeds.clear(); }
+                    if chain.is_none() { speeds.clear(); masks.truncate(root_masks); }
                     let overlay = chain.is_none() && (arithmetic || ty == "OverNode" || shot.is_some());
                     let axis = if selector.is_some() { "Selection" } else if planar { "X" } else if overlay { "Weight" } else { "Position" };
                     let mut points = Vec::new();
@@ -703,7 +719,7 @@ impl LocalGraph {
                         // Fold constant SpeedNode paths once at registration.
                         // Bound the walk even when a graph contains cycles.
                         let mut child = index;
-                        let mut mask = root_mask;
+                        let mut mask = chain.as_ref().and_then(|c| c[ordinal].1.mask).or(root_mask);
                         let mut drivers = Vec::new();
                         let (mut speed,parent) = chain.as_ref()
                             .map_or((1.,None),|c| (c[ordinal].2,c[ordinal].3));
@@ -781,7 +797,7 @@ impl LocalGraph {
                                 }
                             };
                             let mut layer = Layer {
-                                group: None, rank, sign, pass_events: false, driver: None, extrapolate: None,
+                                group: None, mask: None, rank, sign, pass_events: false, driver: None, extrapolate: None,
                                 weight: if base { 1. } else { link.attributes.get("Weight").map_or(Some(1.),Json::as_f64)? },
                                 extend: link.attributes.get("Extrapolate").and_then(Json::as_bool).unwrap_or(false),
                             };
