@@ -8600,6 +8600,13 @@ pub fn clone_instance_tree(
             None => original.properties.shared().cloned(),
         };
         properties.extend(original.local_overrides.snapshots());
+        // A cloned numeric group is superseded by a later named assignment.
+        // Do not resurrect it when the next clone flattens that assignment.
+        if original.local_overrides.contains_key("CollisionGroup")
+            && !original.local_overrides.contains_key("CollisionGroupId")
+        {
+            properties.remove("CollisionGroupId");
+        }
         // Flattening overrides discards the source pose and dimensions
         // needed to interpret world-space triangle vertices.
         if let Some(geometry) = properties.get_mut("CollisionGeometry") {

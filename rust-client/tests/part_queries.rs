@@ -655,6 +655,14 @@ fn collision_group_matrix_filters_overlap_and_sweep_candidates() {
         assert(target.CollisionGroup=="Default" and target.CollisionGroupId==0)
         target.CollisionGroupId=4
         assert(target.CollisionGroupId==4)
+        local copy=target:Clone()
+        assert(copy.CollisionGroupId==4,"clone id "..copy.CollisionGroupId)
+        assert(copy:Clone().CollisionGroupId==4)
+        copy.CollisionGroup="Ghost"
+        assert(copy.CollisionGroupId==1 and target.CollisionGroupId==4)
+        assert(copy:Clone().CollisionGroupId==1)
+        copy.CollisionGroupId=0
+        assert(copy:Clone().CollisionGroupId==0)
         target.CollisionGroup="Default"
         assert(target.CollisionGroupId==0)
         target.CollisionGroupId=1

@@ -6041,8 +6041,13 @@ fn collision_group_id_getter(
         return Ok(None);
     }
     // Studio retains explicitly assigned IDs even without a named row.
-    if let Some(number) = ctx.borrow().nodes.get(id)
-        .and_then(|n| n.local_overrides.get(key).and_then(Json::as_i64)) {
+    if let Some(number) = ctx.borrow().nodes.get(id).and_then(|n| {
+        if let Some(value) = n.local_overrides.get(key) { return value.as_i64(); }
+        // Local clones flatten overrides into their property layer. Zero is
+        // the constructor default, not an explicit override of a named group.
+        if n.server_owned || n.local_overrides.contains_key("CollisionGroup") { return None; }
+        n.properties.get(key)?.as_i64().filter(|id| *id != 0)
+    }) {
         return Ok(Some(Value::Integer(number)));
     }
     let name = world::get_property(ctx, id, "CollisionGroup")
