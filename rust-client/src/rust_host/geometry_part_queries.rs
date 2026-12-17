@@ -1825,6 +1825,11 @@ impl FixedGeometry {
             })
         }).as_deref()
     }
+    // Fluid-only consumers do not need to retain the source hull vertices.
+    pub(in crate::rust_host) fn into_fluid_faces(self) -> Option<Box<[[V3;3]]>> {
+        self.water_faces()?;
+        self.1.into_inner().flatten()
+    }
     pub(in crate::rust_host) fn query_mesh(ctx: &WorldRef, id: &str, work: &mut usize)
         -> mlua::Result<Option<Self>> {
         Self::query_mesh_at(ctx,id,None,work)

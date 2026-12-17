@@ -4,6 +4,49 @@ use super::*;
 use crate::rust_host::values;
 type V = [f64; 3];
 const ZERO: V = [0.; 3];
+
+// Key by the decoded asset, not the part ID: clones can share one surface,
+// and replacing the asset or changing fidelity cannot reuse stale geometry.
+struct ReceivedSkin {
+    hulls: std::sync::Weak<crate::physical_config::Hulls>,
+    size: V,
+    faces: Option<Box<[[V;3]]>>,
+}
+impl ReceivedSkin {
+    fn bytes(&self) -> usize {
+        std::mem::size_of::<Self>() + self.faces.as_deref().map_or(0,std::mem::size_of_val)
+    }
+}
+thread_local! {
+    static SKINS: RefCell<Vec<Rc<ReceivedSkin>>> = const { RefCell::new(Vec::new()) };
+}
+
+fn received_skin(ctx:&world::WorldRef,id:&str,size:V) -> Option<Rc<ReceivedSkin>> {
+    let config=world::stored_property(ctx,id,"PhysicalConfigData")?;
+    let mode=world::stored_property(ctx,id,"CollisionFidelity")
+        .as_ref().and_then(crate::physical_config::fidelity);
+    let asset=crate::physical_config::collision_hulls(&config,mode)?;
+    let hulls=std::sync::Arc::downgrade(&asset);
+    SKINS.with(|cache| {
+        let mut cache=cache.borrow_mut();
+        if let Some(i)=cache.iter().rposition(|s| s.size==size && s.hulls.ptr_eq(&hulls)) {
+            let skin=cache.remove(i);
+            cache.push(skin.clone());
+            return Some(skin);
+        }
+        let geometry=geometry::FixedGeometry::from_hulls(asset.scaled_to(size));
+        let skin=Rc::new(ReceivedSkin{hulls,size,faces:geometry.into_fluid_faces()});
+        let bytes=skin.bytes();
+        if bytes<=precise::MeshCache::BUDGET {
+            let mut used=cache.iter().map(|s|s.bytes()).sum::<usize>();
+            while cache.len()>=64 || used+bytes>precise::MeshCache::BUDGET {
+                used-=cache.remove(0).bytes();
+            }
+            cache.push(skin.clone());
+        }
+        Some(skin)
+    })
+}
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct Air {
     wind: V,
@@ -39,21 +82,24 @@ impl Load {
     ) {
         let flow = sub3(v, air.wind);
         if shape == 1 && geometry::assembly_inertia::is_mesh(ctx, id) {
-            let world = ctx.borrow();
-            if let Some(surface) = geometry::fluid_surface::Surface::new(&world, id, rot, half) {
-                if let Some(load) = Self::mesh(
+            let load = if let Some(surface) = geometry::fluid_surface::Surface::new(&ctx.borrow(), id, rot, half) {
+                Self::mesh(
                     surface.triangles.iter().map(|tri| surface.triangle(tri)),
                     air.density,
                     offset,
                     add3(flow, cross3(w, offset)),
                     w,
-                ) {
-                    self.force = add3(self.force, load.force);
-                    self.torque = add3(self.torque, load.torque);
-                    self.moment = add3(self.moment, load.moment);
-                    self.weight += load.weight;
-                    return;
-                }
+                )
+            } else {
+                received_skin(ctx,id,scale3(half,2.)).and_then(|skin|
+                    Self::owned_surface(skin.faces.as_deref()?,air.density,&rot,offset,flow,w))
+            };
+            if let Some(load) = load {
+                self.force = add3(self.force, load.force);
+                self.torque = add3(self.torque, load.torque);
+                self.moment = add3(self.moment, load.moment);
+                self.weight += load.weight;
+                return;
             }
         }
         self.primitive(air.density,shape,half,rot,offset,flow,w);
@@ -1330,6 +1376,42 @@ mod checks {
         .exec()
         .unwrap();
     }
+    #[test]
+    fn received_mesh_sensor_tracks_gaps_rotation_and_resize() {
+        let (lua,ctx,_)=tests::setup_world(vec![json!({
+            "id":"bars","class_name":"MeshPart","name":"Bars","parent":"ws",
+            "received_creation_complete":true,"properties":{
+                "Size":{"$vector3":[6,2,2]},"Anchored":false,"Massless":false,
+                "CFrame":{"$cframe":{"position":[0,0,0],"rotation":[1,0,0,0,1,0,0,0,1]}},
+                "AssemblyLinearVelocity":{"$vector3":[0,0,-20]},
+                "AssemblyAngularVelocity":{"$vector3":[0,0,0]},
+                "PhysicalConfigData":{"$bytes_hex":crate::physical_config::tests::platform_hex(1)}
+            }
+        })]);
+        world::set_engine_property(&ctx,"ws","FluidForces",
+            json!({"$enum":{"type":"FluidForces","value":1}}),None).unwrap();
+        lua.load(r#"
+            local p=workspace.Bars
+            local sensor=Instance.new("FluidForceSensor",p)
+            local rho=Instance.new("AtmosphereSensor",p).AirDensity
+            local function check(scale)
+                local expected=Vector3.zAxis*(0.5*rho*400*8*scale)
+                for _,pose in {CFrame.identity,CFrame.Angles(0,math.pi/2,0)} do
+                    local force,torque,center=sensor:EvaluateAsync(pose:VectorToWorldSpace(-Vector3.zAxis*20),Vector3.zero,pose)
+                    assert((force-pose:VectorToWorldSpace(expected)).Magnitude<1e-4,tostring(force))
+                    assert(torque.Magnitude<1e-4 and (center-pose.LookVector).Magnitude<1e-4)
+                end
+                assert((sensor.Force-expected).Magnitude<1e-4,tostring(sensor.Force))
+            end
+            check(1)
+            p.Size=Vector3.new(12,2,2)
+            check(2)
+        "#).exec().unwrap();
+        let skin=received_skin(&ctx,"bars",[12.,2.,2.]).unwrap();
+        assert!(Rc::ptr_eq(&skin,&received_skin(&ctx,"bars",[12.,2.,2.]).unwrap()));
+        assert!(!Rc::ptr_eq(&skin,&received_skin(&ctx,"bars",[6.,2.,2.]).unwrap()));
+    }
+
     #[test]
     fn large_owned_mesh_pressure_preserves_gaps_and_spin() {
         use crate::owned_part_dynamics::JointInertia;
