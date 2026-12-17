@@ -625,6 +625,72 @@ pub(crate) fn sample_bounds(
         });
         let tanks = tanks.as_deref().unwrap_or_default();
         cost += tanks.len() as u64;
+        let raw_visit = |add: &mut dyn FnMut([f64; 3], [f64; 3], f64)| {
+            for &(a,b) in tanks {
+                if (0..3).any(|i| b[i] < low[i] || a[i] > high[i]) { continue; }
+                add(a,b,1.);
+                if let Some(grid) = grid {
+                    let start = std::array::from_fn(|i| a[i].max(low[i]));
+                    let end = std::array::from_fn(|i| b[i].min(high[i]));
+                    for_each_cell_in_grid_aabb(grid, start, end, |cell, _| {
+                        let corner = cell.map(|n| f64::from(n)*CELL_SIZE);
+                        add(std::array::from_fn(|i| a[i].max(corner[i])),
+                            std::array::from_fn(|i| b[i].min(corner[i]+CELL_SIZE)), -1.);
+                        true
+                    });
+                }
+            }
+            if let Some((l, ranges)) = &lake {
+                l.visit(ranges.clone(), |a, b| add(a, b, 1.));
+            }
+            if let Some(grid) = grid {
+                for_each_cell_in_grid_aabb(grid, low, high, |cell, voxel| {
+                    let [x, y, z] = cell.map(|n| f64::from(n) * CELL_SIZE);
+                    // A local cell replaces the snapshot within its footprint.
+                    if let Some((l, _)) = &lake {
+                        let start = std::array::from_fn(|i| low[i].max([x, y, z][i]));
+                        let end = std::array::from_fn(|i| high[i].min([x, y, z][i] + CELL_SIZE));
+                        l.visit(l.range(start, end), |a, b| {
+                            add(
+                                std::array::from_fn(|i| a[i].max(start[i])),
+                                std::array::from_fn(|i| b[i].min(end[i])),
+                                -1.,
+                            )
+                        });
+                    }
+                    if let Some((base, top)) = layer(voxel) {
+                        add(
+                            [x, y + base, z],
+                            [x + CELL_SIZE, y + top, z + CELL_SIZE],
+                            1.,
+                        );
+                    }
+                    true
+                });
+            }
+        };
+        // A dense pool can cover thousands of cells but only a few slabs.
+        // Share the compacted visit across contact, overhead and volume tests.
+        // Preserve the original signed visits for snapshot replacement edits.
+        let mut compact = None;
+        // Small force queries already compact only when their triangle
+        // budget requires it. Avoid sorting those cells every physics step.
+        if mesh.is_some() && (sensor || cost > 512) && (2..=4096).contains(&cost)
+            && lake.is_none() && tanks.is_empty()
+        {
+            let mut slabs = Vec::with_capacity(cost as usize);
+            raw_visit(&mut |a,b,sign| slabs.push((a,b,sign)));
+            box_cut::merge_slabs(&mut slabs,1);
+            cost = slabs.len() as u64;
+            compact = Some(slabs);
+        }
+        let visit = |add: &mut dyn FnMut([f64;3],[f64;3],f64)| {
+            if let Some(slabs) = &compact {
+                for &(a,b,sign) in slabs { add(a,b,sign); }
+            } else {
+                raw_visit(add);
+            }
+        };
         if !sensor && cost > 512 {
             let mut wet = stratified(grid, lake.as_ref().map(|(l, _)| *l), tanks, min, size);
             if let Some((p, r)) = sphere.filter(|_| wet.fraction > 0. && wet.fraction < 1.) {
@@ -713,50 +779,6 @@ pub(crate) fn sample_bounds(
                 for (m, c) in wet.center.iter_mut().zip(mid) {
                     *m += c * 0.5 * part;
                 }
-            }
-        };
-        let visit = |add: &mut dyn FnMut([f64; 3], [f64; 3], f64)| {
-            for &(a,b) in tanks {
-                if (0..3).any(|i| b[i] < low[i] || a[i] > high[i]) { continue; }
-                add(a,b,1.);
-                if let Some(grid) = grid {
-                    let start = std::array::from_fn(|i| a[i].max(low[i]));
-                    let end = std::array::from_fn(|i| b[i].min(high[i]));
-                    for_each_cell_in_grid_aabb(grid, start, end, |cell, _| {
-                        let corner = cell.map(|n| f64::from(n)*CELL_SIZE);
-                        add(std::array::from_fn(|i| a[i].max(corner[i])),
-                            std::array::from_fn(|i| b[i].min(corner[i]+CELL_SIZE)), -1.);
-                        true
-                    });
-                }
-            }
-            if let Some((l, ranges)) = &lake {
-                l.visit(ranges.clone(), |a, b| add(a, b, 1.));
-            }
-            if let Some(grid) = grid {
-                for_each_cell_in_grid_aabb(grid, low, high, |cell, voxel| {
-                    let [x, y, z] = cell.map(|n| f64::from(n) * CELL_SIZE);
-                    // A local cell replaces the snapshot within its footprint.
-                    if let Some((l, _)) = &lake {
-                        let start = std::array::from_fn(|i| low[i].max([x, y, z][i]));
-                        let end = std::array::from_fn(|i| high[i].min([x, y, z][i] + CELL_SIZE));
-                        l.visit(l.range(start, end), |a, b| {
-                            add(
-                                std::array::from_fn(|i| a[i].max(start[i])),
-                                std::array::from_fn(|i| b[i].min(end[i])),
-                                -1.,
-                            )
-                        });
-                    }
-                    if let Some((base, top)) = layer(voxel) {
-                        add(
-                            [x, y + base, z],
-                            [x + CELL_SIZE, y + top, z + CELL_SIZE],
-                            1.,
-                        );
-                    }
-                    true
-                });
             }
         };
         visit(&mut add);

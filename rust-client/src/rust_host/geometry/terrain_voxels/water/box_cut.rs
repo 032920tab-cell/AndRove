@@ -472,7 +472,7 @@ pub(super) fn slab_budget(faces: usize) -> usize {
 }
 
 type Slab = (V,V,f64);
-fn merge_slabs(slabs: &mut Vec<Slab>, limit: usize) {
+pub(super) fn merge_slabs(slabs: &mut Vec<Slab>, limit: usize) {
     for axis in 0..3 {
         if slabs.len() <= limit { break; }
         let u = (axis+1)%3;

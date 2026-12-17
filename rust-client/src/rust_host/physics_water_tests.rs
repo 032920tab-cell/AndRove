@@ -51,6 +51,25 @@ fn received_hull_gaps_exclude_water_from_touch_lift_and_overhead() {
             t:FillBlock(cf(x,24,2),v(16,8,4),Enum.Material.Water)
         end
         assert(probe.FullySubmerged,"no overhead water needed above gap")
+        t:Clear()
+        p.Size=v(48,80,80)
+        p.CFrame=cf(0,80,0)
+        t:FillBlock(cf(0,80,0),v(8,80,80),Enum.Material.Water)
+        assert(not probe.TouchingSurface,"800 cells in the gap")
+        near(s.BuoyancyForce.Y,0)
+        t:Clear()
+        for _,x in {-16,16} do
+            t:FillBlock(cf(x,82,0),v(16,84,80),Enum.Material.Water)
+        end
+        assert(probe.FullySubmerged,"fragmented overhead")
+        near(s.BuoyancyForce.Y/workspace.Gravity,204800,0.1)
+        t:FillBlock(cf(14,122,2),v(4,4,4),Enum.Material.Air)
+        assert(not probe.FullySubmerged,"dry patch on the rim")
+        t:FillBlock(cf(14,122,2),v(4,4,4),Enum.Material.Water)
+        assert(probe.FullySubmerged,"restored overhead")
+        t:FillBlock(cf(14,82,2),v(4,4,4),Enum.Material.Air)
+        near(s.BuoyancyForce.Y/workspace.Gravity,204800-64,0.1)
+        assert(not probe.FullySubmerged,"dry patch inside the body")
     "#)).exec().unwrap();
 }
 
