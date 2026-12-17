@@ -3580,13 +3580,22 @@ fn spherecast(lua: &Lua, ctx: &WorldRef, root: &str, args: MultiValue) -> mlua::
     if !finite3(&direction) {
         return Ok(MultiValue::from_vec(vec![Value::Nil]));
     }
+    let (mut filter, _, _) = params(ctx, arg3.as_ref(), false)?;
+    // Spherecast scales the whole inflated radius, unlike block and part
+    // sweeps where the margin stays constant throughout the cast.
+    let radius = radius + std::mem::take(&mut filter.margin);
+    sweep_sphere(lua, ctx, root, position, radius, direction, filter)
+}
+
+pub(super) fn sweep_sphere(
+    lua: &Lua, ctx: &WorldRef, root: &str, position: V3, radius: f64, direction: V3, filter: Filter,
+) -> mlua::Result<MultiValue> {
     let length = length3(direction);
     if length > MAX_SWEEP {
         return Err(err(format!("Attempt to shapecast with distance {length:.6}. The maximum distance is 1024.")));
     }
-    let (filter, _, _) = params(ctx, arg3.as_ref(), false)?;
     let diameter = 2. * radius;
-    if diameter * (1. + filter.size_gradient).max(1.) + 2. * filter.margin > MAX_SIDE {
+    if diameter * (1. + filter.size_gradient).max(1.) > MAX_SIDE {
         return Err(err(
             "expanded Spherecast size must fit 0..512 studs per axis",
         ));

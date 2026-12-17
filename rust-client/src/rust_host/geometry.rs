@@ -3547,10 +3547,6 @@ fn raycast(lua: &Lua, ctx: &WorldRef, root: &str, args: MultiValue) -> mlua::Res
     if full_length == 0. || !full_length.is_finite() {
         return Ok(single_return(Value::Nil));
     }
-    for x in &mut direction {
-        *x /= full_length
-    }
-    let length = full_length.min(MAX_DISTANCE);
     let filter = if let Some(value) = arg2.as_ref().filter(|v| !matches!(v, Value::Nil)) {
         if !misc_values::query_params_belongs_to(value, ctx) {
             return Err(err("RaycastParams belongs to another world"));
@@ -3565,10 +3561,16 @@ fn raycast(lua: &Lua, ctx: &WorldRef, root: &str, args: MultiValue) -> mlua::Res
         Filter::default()
     };
     if filter.margin != 0. {
-        return Err(err(
-            "Raycast Margin is unavailable; use Spherecast for explicit sphere casting",
-        ));
+        part_queries::validate_root(ctx, root, "Raycast")?;
+        // A ray has no intrinsic size for SizeGradient to scale.
+        let radius = filter.margin;
+        let filter = Filter { margin: 0., size_gradient: 0., ..filter };
+        return part_queries::sweep_sphere(lua, ctx, root, origin, radius, direction, filter);
     }
+    for x in &mut direction {
+        *x /= full_length
+    }
+    let length = full_length.min(MAX_DISTANCE);
 
     let best = {
         let world = ctx.borrow();

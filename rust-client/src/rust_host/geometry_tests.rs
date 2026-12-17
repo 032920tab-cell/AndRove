@@ -930,6 +930,59 @@ fn blockcast_sweeps_oriented_boxes_against_primitives_meshes_and_terrain() -> ml
 }
 
 #[test]
+fn raycast_margin_sweeps_a_sphere_and_preserves_filtering() -> mlua::Result<()> {
+    let (lua, _) = spatial_test_world(vec![]);
+    lua.load(r#"
+        local v = Vector3.new
+        local p = Instance.new("Part", workspace)
+        p.Anchored = true
+        p.Size = v(2,2,2)
+        p.Position = v(6,0,0)
+        local o, d = v(0,1.6,0), v(10,0,0)
+        local params = RaycastParams.new()
+        assert(workspace:Raycast(o,d,params) == nil)
+        params.Margin = 1
+        local hit = workspace:Raycast(o,d,params)
+        local ref = workspace:Spherecast(o,1,d)
+        assert(hit.Instance == p and math.abs(hit.Distance - 4.2) < .001)
+        assert((hit.Position-ref.Position).Magnitude < .001)
+        assert((hit.Normal-ref.Normal).Magnitude < .001)
+        params.SizeGradient = 1
+        assert(math.abs(workspace:Raycast(o,d,params).Distance - hit.Distance) < .001)
+        assert(params.Margin == 1 and params.SizeGradient == 1)
+        params.FilterDescendantsInstances = {p}
+        assert(workspace:Raycast(o,d,params) == nil)
+        params.FilterDescendantsInstances = {}
+        assert(workspace:Raycast(p.Position,d,params) == nil)
+        assert(workspace:Raycast(o,v(0,0,0),params) == nil)
+        params.Margin = 257
+        assert(not pcall(function() workspace:Raycast(o,d,params) end))
+    "#).exec()
+}
+
+#[test]
+fn spherecast_gradient_scales_combined_radius_and_margin() -> mlua::Result<()> {
+    let (lua, _) = spatial_test_world(vec![]);
+    lua.load(r#"
+        local v = Vector3.new
+        local p = Instance.new("Part", workspace)
+        p.Anchored = true
+        p.Size = v(2,8,8)
+        p.Position = v(8,0,0)
+        local params = RaycastParams.new()
+        params.Margin = 1
+        for _,g in {1, 0, -.5, -1} do
+            params.SizeGradient = g
+            local h = workspace:Spherecast(v(0,0,0),1,v(10,0,0),params)
+            assert(math.abs(h.Distance - 5/(1+.2*g)) < .001, tostring(h.Distance))
+            assert(math.abs(h.Position.X-7)<.001)
+        end
+        params.SizeGradient = 1
+        assert(not pcall(function() workspace:Spherecast(v(0,0,0),127.5,v(10,0,0),params) end))
+    "#).exec()
+}
+
+#[test]
 fn spherecast_supports_zero_and_positive_radii_oblique_contacts_and_terrain() -> mlua::Result<()> {
     let (lua, _world) = spatial_test_world(vec![json!({
         "id":"terrain",
