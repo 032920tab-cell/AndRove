@@ -20,6 +20,48 @@ fn tick(lua: &mlua::Lua, s: &scheduler::SchedulerRef) {
 }
 
 #[test]
+fn skateboard_contact_mount_and_escape_require_new_contact_to_remount() -> Result<()> {
+    let (lua, _w) = setup()?;
+    let sched = scheduler_for(&lua)?;
+    lua.load(r#"
+        local board=Instance.new("SkateboardPlatform",workspace)
+        board.Anchored=true
+        board.Size=Vector3.new(4,1,8)
+        board.CFrame=CFrame.new(0,50,0)*CFrame.Angles(0,math.pi/2,0)
+        local model=Instance.new("Model",workspace)
+        local rider=Instance.new("Humanoid",model)
+        rider.EvaluateStateMachine=false
+        local root=Instance.new("Part",model)
+        root.Name="HumanoidRootPart"
+        root.Size=Vector3.new(2,2,2)
+        root.Position=Vector3.new(3,51.5,0)
+        game:GetService("Players").LocalPlayer.Character=model
+        local function step() workspace:StepPhysics(1/60) end
+        mounts,leaves=0,0
+        board.Equipped:Connect(function() mounts+=1 end)
+        board.Unequipped:Connect(function() leaves+=1 end)
+        step()
+        assert(board.ControllingHumanoid==rider,"did not mount")
+        local motor=board:FindFirstChildOfClass("Motor6D")
+        assert(motor and motor.Part1==root)
+        step()
+        assert((root.Position-Vector3.new(3,51.5,0)).Magnitude<.01,"mount moved rider")
+        local vim=game:GetService("VirtualInputManager")
+        vim:SendKeyEvent(true,Enum.KeyCode.Escape,false,nil)
+        vim:SendKeyEvent(false,Enum.KeyCode.Escape,false,nil)
+        for i=1,4 do step() end
+        assert(motor.Parent==nil and board.Controller==nil,"remounted without leaving")
+        root.Position=Vector3.new(10,51.5,0)
+        step()
+        root.Position=Vector3.new(0,51.5,0)
+        step()
+        assert(board.ControllingHumanoid==rider,"no remount")
+    "#).exec()?;
+    tick(&lua, &sched);
+    lua.load("assert(mounts==2 and leaves==1)").exec()
+}
+
+#[test]
 fn skateboard_auto_wakes_from_rest_tracks_keys_and_releases_pinned_rider() -> Result<()> {
     use crate::rust_host::frame_phases::local_physics::step_auto;
     let (lua, world) = setup()?;
@@ -174,8 +216,12 @@ fn skateboard_axes_follow_local_input_and_release() -> Result<()> {
         step()
         local c=board.Controller
         axes={}
-        c.AxisChanged:Connect(function(k) table.insert(axes,k) end)
         local vim=game:GetService("VirtualInputManager")
+        vim:SendKeyEvent(true,Enum.KeyCode.Escape,false,nil)
+        vim:SendKeyEvent(false,Enum.KeyCode.Escape,false,nil)
+        step()
+        assert(motor.Parent==board and c==board.Controller,"removed scripted joint")
+        c.AxisChanged:Connect(function(k) table.insert(axes,k) end)
         local function key(name,pressed)
             vim:SendKeyEvent(pressed,Enum.KeyCode[name],false,nil)
             step()

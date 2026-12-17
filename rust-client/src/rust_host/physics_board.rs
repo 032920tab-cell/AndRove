@@ -2,6 +2,121 @@
 //! contact rather than a second raycast that could hit the rider.
 use super::*;
 use crate::rust_host::enums;
+use crate::rust_host::seats;
+
+pub(super) fn contacts(
+    ctx: &world::WorldRef,
+    pairs: &BTreeSet<TouchPair>,
+) -> Vec<(String, String)> {
+    let w = ctx.borrow();
+    let mut result = Vec::new();
+    let Some(player) = w.snapshot.get("local_player").and_then(Json::as_str) else {
+        return result;
+    };
+    let Some(character) = read_ref(ctx, player, "Character") else {
+        return result;
+    };
+    for (a, b) in pairs {
+        let (board, part) = if w.nodes.class_name(a) == Some("SkateboardPlatform") {
+            (a, b)
+        } else if w.nodes.class_name(b) == Some("SkateboardPlatform") {
+            (b, a)
+        } else {
+            continue;
+        };
+        if w.nodes.server_owned(board) != Some(false) || w.nodes.server_owned(part) != Some(false) {
+            continue;
+        }
+        if w.nodes.live_parent(part).as_ref() != Some(&character) {
+            continue;
+        }
+        let Some(h) = seats::humanoid_of(ctx, part, &mut Vec::new()) else {
+            continue;
+        };
+        if seats::is_local_humanoid(ctx, &h) {
+            result.push((board.clone(), h));
+        }
+    }
+    result
+}
+
+pub(super) fn mount(
+    lua: &Lua,
+    ctx: &world::WorldRef,
+    root: &str,
+    contacts: Vec<(String, String)>,
+) -> mlua::Result<()> {
+    let released = seats::released_board(lua, ctx, |id| {
+        joint_graph::world_root(ctx, id).as_deref() != Some(root)
+            || contacts.iter().any(|(b, _)| b == id)
+    });
+    for (board, h) in contacts {
+        if released.as_ref() == Some(&board)
+            || read_bool(ctx, &h, "Sit") == Some(true)
+            || read_number(ctx, &h, "Health").is_some_and(|hp| hp <= 0.)
+            || read_ref(ctx, &board, "ControllingHumanoid").is_some()
+            || ctx
+                .borrow()
+                .nodes
+                .class_ids("SkateboardPlatform")
+                .iter()
+                .any(|id| read_ref(ctx, id, "ControllingHumanoid").as_ref() == Some(&h))
+        {
+            continue;
+        }
+        let Some(model) = ctx.borrow().nodes.live_parent(&h) else {
+            continue;
+        };
+        let Some(part) = resolve_character_root(ctx, &model, Some(&h), None) else {
+            continue;
+        };
+        if ctx.borrow().nodes.server_owned(&part) != Some(false)
+            || read_bool(ctx, &part, "Anchored") == Some(true)
+            || ctx.borrow().nodes.live_parent(&part).as_ref() != Some(&model)
+            || joint_graph::world_root(ctx, &part).as_deref() != Some(root)
+        {
+            continue;
+        }
+        let (Some((p, r)), Some((q, s))) =
+            (read_part_frame(ctx, &board), read_part_frame(ctx, &part))
+        else {
+            continue;
+        };
+        let (ip, ir) = invert_frame(p, r);
+        let (pos, rot) = compose_frame(ip, ir, q, s);
+        // Reject side and underside contacts. Preserve the rider's pose.
+        let Some(size) = read_vec3_prop(ctx, &board, "Size") else {
+            continue;
+        };
+        if pos[1] < size[1] * 0.5 || pos[0].abs() > size[0] * 0.5 || pos[2].abs() > size[2] * 0.5 {
+            continue;
+        }
+        let props = [
+            ("Part0".into(), json!({"$ref":board})),
+            ("Part1".into(), json!({"$ref":part})),
+            (
+                "C0".into(),
+                json!({"$cframe":{"position":pos,"rotation":rot}}),
+            ),
+        ]
+        .into_iter()
+        .collect();
+        let motor = world::create_initialized_instance(
+            lua,
+            ctx,
+            "Motor6D",
+            Some(&board),
+            Some(("SkateboardMotor", props)),
+            None,
+        )?;
+        if let Some(id) = world::instance_id(&motor) {
+            seats::board_mount(lua, ctx, board.clone(), id, part);
+            seats::boards(lua, ctx, root, Some(&HashSet::from([board])))?;
+        }
+        break;
+    }
+    Ok(())
+}
 
 pub(super) struct Drive {
     pub body: usize,

@@ -7954,6 +7954,8 @@ fn process_touch_events(
     // Check after simulation and property callbacks: a listener can have
     // been installed during this very step. Keep tracking the final pairs
     // for GetTouchingParts and for listeners connected on subsequent frames.
+    let board_contacts = (ctx.borrow().nodes.static_class_count(&["SkateboardPlatform"]) != 0)
+        .then(|| board::contacts(ctx, &new_overlaps));
     let (began, ended) = if signals::may_observe_touches(lua) {
         let empty = BTreeSet::new();
         let previous = existing.unwrap_or(&empty);
@@ -7984,6 +7986,9 @@ fn process_touch_events(
     }
     drop(st);
 
+    if let Some(contacts) = board_contacts {
+        board::mount(lua, ctx, world_root_id, contacts)?;
+    }
     for (a, b) in began {
         fire_pair_touch(lua, ctx, &a, &b, "Touched")?;
     }

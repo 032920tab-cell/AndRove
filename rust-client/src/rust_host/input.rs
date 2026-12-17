@@ -938,6 +938,11 @@ fn dispatch_batch(lua:&Lua,ctx:&WorldRef,action:&Json,synthetic:bool,record:bool
             _ => "InputEnded",
         };
         super::signals::fire(lua, ctx, &sid, signal, args)?;
+        if input_type == "Keyboard" && key == "Escape" && state_name == "Begin"
+            && ctx.borrow().nodes.static_class_count(&["SkateboardPlatform"]) != 0
+        {
+            super::seats::release_board(lua, ctx)?;
+        }
         if input_type == "Focus" && state_name == "Begin" {
             super::signals::fire(lua, ctx, &sid, "WindowFocused", MultiValue::new())?;
         }

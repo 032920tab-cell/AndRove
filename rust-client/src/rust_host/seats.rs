@@ -30,7 +30,7 @@ fn is_seat(ctx: &WorldRef, id: &str) -> bool {
 
 /// The Humanoid of the character `part` belongs to (its model, or the
 /// model above an accessory).
-fn humanoid_of(ctx: &WorldRef, part: &str, watched: &mut Vec<String>) -> Option<String> {
+pub(super) fn humanoid_of(ctx: &WorldRef, part: &str, watched: &mut Vec<String>) -> Option<String> {
     watched.push(part.to_owned());
     let mut model = ctx.borrow().nodes.live_parent(part);
     for _ in 0..2 {
@@ -132,6 +132,16 @@ pub(super) fn boards(
         let mut controller = read(&board, "Controller").filter(|id| ctx.borrow().nodes.is_live(id));
         if previous != rider || rider.is_some() != controller.is_some() {
             if let Some(old) = previous.filter(|id| ctx.borrow().nodes.is_live(id)) {
+                // A scripted dismount must not be undone by the contact
+                // left behind when the two assemblies separate.
+                if local_humanoid(ctx, &old) && rider.is_none() {
+                    with_seating(lua, ctx, |s| {
+                        s.released_board = Some(board.clone());
+                        if s.board_mount.as_ref().is_some_and(|(id, _, _)| id == &board) {
+                            s.board_mount = None;
+                        }
+                    });
+                }
                 let args = MultiValue::from_vec(vec![world::instance(lua, ctx, &old)?]);
                 for event in ["Unequipped", "unequipped"] {
                     signals::fire(lua, ctx, &board, event, args.clone())?;
@@ -351,6 +361,8 @@ fn leave(lua: &Lua, ctx: &WorldRef, seat: &str, humanoid: &str) -> mlua::Result<
 /// The local character's seat contacts and requests (main VM only).
 #[derive(Default)]
 struct LocalSeating {
+    board_mount: Option<(String, String, String)>,
+    released_board: Option<String>,
     world: usize,
     touching: BTreeSet<String>,
     /// When this client last asked each seat to seat it (Roblox: once per 2 s).
@@ -366,6 +378,34 @@ const ASK_INTERVAL: Duration = Duration::from_secs(2);
 const RESEAT_DELAY: Duration = Duration::from_secs(3);
 const SEATED: i32 = 13;
 const DEAD: i32 = 15;
+
+pub(super) fn board_mount(lua: &Lua, ctx: &WorldRef, board: String, motor: String, rider: String) {
+    with_seating(lua, ctx, |s| s.board_mount = Some((board, motor, rider)));
+}
+
+pub(super) fn release_board(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
+    let Some((board, motor, rider)) = with_seating(lua, ctx, |s| s.board_mount.take()) else {
+        return Ok(());
+    };
+    if ctx.borrow().nodes.live_parent(&motor).as_ref() == Some(&board)
+        && ctx.borrow().nodes.server_owned(&motor) == Some(false)
+        && reference(world::get_property(ctx, &motor, "Part0").ok()).as_ref() == Some(&board)
+        && reference(world::get_property(ctx, &motor, "Part1").ok()).as_ref() == Some(&rider)
+    {
+        with_seating(lua, ctx, |s| s.released_board = Some(board));
+        world::destroy_instance(lua, ctx, &motor)?;
+    }
+    Ok(())
+}
+
+pub(super) fn released_board(lua: &Lua, ctx: &WorldRef, touching: impl FnOnce(&str) -> bool) -> Option<String> {
+    with_seating(lua, ctx, |s| {
+        if s.released_board.as_deref().is_some_and(|id| !touching(id)) {
+            s.released_board = None;
+        }
+        s.released_board.clone()
+    })
+}
 
 fn with_seating<R>(lua: &Lua, ctx: &WorldRef, f: impl FnOnce(&mut LocalSeating) -> R) -> R {
     let key = std::rc::Rc::as_ptr(ctx) as usize;
