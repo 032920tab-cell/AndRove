@@ -173,6 +173,57 @@ fn idle_audio_drops_samples_and_the_last_destroyed_player_releases_the_cache() {
 }
 
 #[test]
+fn filter_response_reaches_analyzer_and_continuous_recording() {
+    let (lua, ctx, _) = setup();
+    lua.load(r#"
+        filter=Instance.new("AudioFilter",audio)
+        filter.Frequency=1500
+        filter.FilterType=Enum.AudioFilterType.Lowpass12dB
+        a=Instance.new("AudioAnalyzer",audio)
+        dry=Instance.new("AudioAnalyzer",audio)
+        rec=Instance.new("AudioRecorder",audio)
+        local function wire(s,t)
+            local w=Instance.new("Wire",audio)
+            w.SourceInstance=s;w.TargetInstance=t
+            assert(w.Connected)
+        end
+        wire(p,filter);wire(filter,a);wire(filter,rec);wire(p,dry)
+        p:Play()
+        rec:RecordAsync()
+    "#).exec().unwrap();
+    for _ in 0..3 {
+        super::super::step(&lua, &ctx, 0.063).unwrap();
+    }
+    lua.load(r#"
+        rec:Stop()
+        assert(math.abs(dry.PeakLevel-.5)<.002)
+        for _,kind in Enum.AudioFilterType:GetEnumItems() do
+            filter.FilterType=kind
+            filter.Gain=-6
+            local expected=dry.RmsLevel * 10^(filter:GetGainAt(1500)/20)
+            assert(math.abs(a.RmsLevel-expected)<.002,kind.Name..": "..a.RmsLevel.." vs "..expected)
+        end
+        filter.FilterType=Enum.AudioFilterType.Notch
+        assert(a.PeakLevel<.002)
+        filter.Bypass=true
+        assert(math.abs(a.PeakLevel-dry.PeakLevel)<.002)
+    "#).exec().unwrap();
+    let mut checked = false;
+    recording::visit_samples(&lua, |pcm| {
+        assert_eq!(pcm.samples.len(), 9072);
+        // Once settled, every 32-sample period must match, including
+        // across non-period-aligned ticks and the 2048-frame chunk edge.
+        for i in 256..pcm.samples.len() {
+            assert!(pcm.samples[i].abs_diff(pcm.samples[i-32]) <= 2, "frame {i}");
+        }
+        let peak = pcm.samples[256..].iter().map(|s| s.unsigned_abs()).max().unwrap();
+        assert!((11500..11700).contains(&peak), "{peak}");
+        checked = true;
+    });
+    assert!(checked);
+}
+
+#[test]
 fn waveform_wires_and_fft_use_real_audio() {
     let (lua, ctx, _) = setup();
     lua.load(

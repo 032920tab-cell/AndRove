@@ -14,39 +14,48 @@ pub(super) struct Window {
 
 impl Window {
     pub(super) fn storage_bytes(&self) -> usize {
-        std::mem::size_of::<Self>() + self.id.capacity()
+        std::mem::size_of::<Self>()
+            + self.id.capacity()
             + (self.signal.capacity() + self.bins.get().map_or(0, Vec::capacity))
                 * std::mem::size_of::<f64>()
     }
 }
 
-pub(super) fn upstream(lua: &Lua, ctx: &WorldRef, analyzer: &str) -> Option<Vec<(String, f64)>> {
+pub(super) type Route = (String, f64, Vec<filter::Filter>);
+pub(super) fn upstream(lua: &Lua, ctx: &WorldRef, analyzer: &str) -> Option<Vec<Route>> {
     let links = audio_wiring::audio_inputs(lua, ctx);
     let mut incoming: HashMap<&str, Vec<&str>> = HashMap::new();
     for (dst, source) in links.inputs() {
         incoming.entry(dst).or_default().push(source);
     }
-    let mut stack = vec![(analyzer, 1.)];
+    let mut stack = vec![(analyzer, 1., Vec::new())];
     let mut work = 0;
     let mut inputs = Vec::new();
-    while let Some((target, gain)) = stack.pop() {
+    while let Some((target, gain, filters)) = stack.pop() {
         for &src in incoming.get(target).into_iter().flatten() {
-            work += 1;
+            work += 1 + filters.len();
             if work > 4096 {
                 return None;
             }
             match ctx.borrow().nodes.live_class_name(src) {
                 Some("AudioDeviceInput") => return None,
-                Some(PLAYER | "AudioTextToSpeech") => inputs.push((src.to_owned(), gain)),
+                Some(PLAYER | "AudioTextToSpeech") => {
+                    inputs.push((src.to_owned(), gain, filters.clone()))
+                }
+                Some("AudioFilter") => {
+                    let mut chain = filters.clone();
+                    chain.extend(filter::Filter::read(ctx, src));
+                    stack.push((src, gain, chain));
+                }
                 Some("AudioFader") => {
                     let scale = if flag(ctx, src, "Bypass", false) {
                         1.
                     } else {
                         num(ctx, src, "Volume", 1.).clamp(0., 10.)
                     };
-                    stack.push((src, (gain * scale).min(1024.)));
+                    stack.push((src, (gain * scale).min(1024.), filters.clone()));
                 }
-                _ => stack.push((src, gain)),
+                _ => stack.push((src, gain, filters.clone())),
             }
         }
     }
@@ -68,39 +77,55 @@ fn mix(lua: &Lua, ctx: &WorldRef, id: &str, complete: &mut bool) -> mlua::Result
         _ => 1024,
     };
     let mut out = vec![0.; n];
-    for (src, gain) in inputs {
-        if ctx.borrow().nodes.live_class_name(&src)==Some("AudioTextToSpeech") {
-            if let Some(s)=speech::Source::get(lua,ctx,&src,gain) {
-                s.mix(&mut out,-(n as isize));
-            }
-            continue;
-        }
-        ensure(lua, ctx, &src, false, false)?;
-        let mut store = ensure_store(lua);
-        let now = store.clock;
-        let m = store.mixer.as_mut().unwrap();
-        let p = &m.players[&src];
-        if !p.playing || p.speed <= 0. || gain * p.volume <= 0. {
-            continue;
-        }
-        let Some(a) = m.assets.get_mut(&p.uri) else {
-            continue;
+    let mut scratch = Vec::new();
+    for (src, gain, filters) in inputs {
+        let warmup = if filters.is_empty() { 0 } else { 2048 };
+        let len = n + warmup;
+        let dest = if filters.is_empty() {
+            &mut out
+        } else {
+            scratch.resize(len, 0.);
+            scratch.fill(0.);
+            &mut scratch
         };
-        a.demand = true;
-        a.last_read = now;
-        a.poll(lua, &p.uri, now);
-        let Some(pcm) = &a.samples else {
-            *complete = false;
-            continue;
-        };
-        let ([start, _], [lo, hi]) = p.bounds(a.duration);
-        for (i, sample) in out.iter_mut().enumerate() {
-            let mut at = p.position - ((n - i) as f64 / RATE) * p.speed;
-            if p.looping && p.loops > 0 && at < lo {
-                at = lo + (at - lo).rem_euclid(hi - lo);
+        if ctx.borrow().nodes.live_class_name(&src) == Some("AudioTextToSpeech") {
+            if let Some(s) = speech::Source::get(lua, ctx, &src, gain) {
+                s.mix(dest, -(len as isize));
             }
-            if at >= start {
-                *sample += pcm.at(at) * gain * p.volume;
+        } else {
+            ensure(lua, ctx, &src, false, false)?;
+            let mut store = ensure_store(lua);
+            let now = store.clock;
+            let m = store.mixer.as_mut().unwrap();
+            let p = &m.players[&src];
+            if !p.playing || p.speed <= 0. || gain * p.volume <= 0. {
+                continue;
+            }
+            let Some(a) = m.assets.get_mut(&p.uri) else {
+                continue;
+            };
+            a.demand = true;
+            a.last_read = now;
+            a.poll(lua, &p.uri, now);
+            let Some(pcm) = &a.samples else {
+                *complete = false;
+                continue;
+            };
+            let ([start, _], [lo, hi]) = p.bounds(a.duration);
+            for (i, sample) in dest.iter_mut().enumerate() {
+                let mut at = p.position - ((len - i) as f64 / RATE) * p.speed;
+                if p.looping && p.loops > 0 && at < lo {
+                    at = lo + (at - lo).rem_euclid(hi - lo);
+                }
+                if at >= start {
+                    *sample += pcm.at(at) * gain * p.volume;
+                }
+            }
+        }
+        if !filters.is_empty() {
+            filter::History::default().apply(&src, &filters, &mut scratch);
+            for (sample, filtered) in out.iter_mut().zip(&scratch[warmup..]) {
+                *sample += filtered;
             }
         }
     }

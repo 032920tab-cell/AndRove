@@ -10,6 +10,7 @@ const LIMIT: usize = 60 * 48000;
 const CHUNK: usize = 2048;
 #[derive(Default)]
 struct Take {
+    histories: Vec<filter::History>,
     samples: Option<Rc<Pcm>>,
     recording: bool,
     version: Option<u64>,
@@ -109,7 +110,7 @@ fn start(lua: &Lua, ctx: &WorldRef, id: &str, _: MultiValue) -> Result<MultiValu
     if inputs.len() > 128 {
         return Err(err("Too many recording inputs"));
     }
-    for (src, _) in inputs {
+    for (src, _, _) in inputs {
         if ctx.borrow().nodes.live_class_name(&src) == Some(PLAYER) {
             ensure(lua, ctx, &src, true, true)?;
         }
@@ -136,6 +137,7 @@ fn start(lua: &Lua, ctx: &WorldRef, id: &str, _: MultiValue) -> Result<MultiValu
 fn stop(lua: &Lua, ctx: &WorldRef, id: &str, _: MultiValue) -> Result<MultiValue> {
     if let Some(take) = state(lua).borrow_mut().takes.get_mut(id) {
         take.recording = false;
+        take.histories.clear();
     }
     set(lua, ctx, id, "IsRecording", json!(false))?;
     Ok(MultiValue::new())
@@ -282,11 +284,11 @@ pub(in crate::rust_host::playback) fn record(
             continue;
         };
         let mut speech_inputs = Vec::new();
-        for (src, gain) in &inputs {
+        for (index, (src, gain, _)) in inputs.iter().enumerate() {
             if ctx.borrow().nodes.live_class_name(src) == Some(PLAYER) {
                 ensure(lua, ctx, src, true, true)?;
             } else if let Some(source) = speech::Source::get(lua, ctx, src, *gain) {
-                speech_inputs.push(source);
+                speech_inputs.push((index, source));
             }
         }
         let mut data = all.borrow_mut();
@@ -294,12 +296,16 @@ pub(in crate::rust_host::playback) fn record(
             continue;
         };
         let count = frames.min(LIMIT - take.len());
-        work = work.saturating_add(count * inputs.len().max(1));
+        let cost = inputs.iter().map(|(_, _, filters)| 1 + 4 * filters.len()).sum::<usize>();
+        work = work.saturating_add(count * cost.max(1));
         if work > 16 * 1024 * 1024 {
             drop(data);
             stop(lua, ctx, &id, MultiValue::new())?;
             continue;
         }
+        let histories = &mut take.histories;
+        let filtered = inputs.iter().any(|(_, _, chain)| !chain.is_empty());
+        histories.resize_with(if filtered { inputs.len() } else { 0 }, Default::default);
         let pcm = Rc::get_mut(take.samples.as_mut().unwrap())
             .ok_or_else(|| err("Recording is already in use"))?;
         let store = ensure_store(lua);
@@ -309,17 +315,37 @@ pub(in crate::rust_host::playback) fn record(
             .flat_map(|m| {
                 inputs
                     .iter()
-                    .filter_map(move |(id, gain)| Input::new(m, id, *gain))
+                    .enumerate()
+                    .filter_map(move |(i, (id, gain, _))| Input::new(m, id, *gain).map(|src| (i, src)))
             })
             .collect();
         for offset in (0..count).step_by(CHUNK) {
             let n = (count - offset).min(CHUNK);
             let mut mix = [0.; CHUNK];
-            for src in &mut sources {
-                src.mix(&mut mix[..n], start, offset);
-            }
-            for src in &speech_inputs {
-                src.mix(&mut mix[..n], offset as isize);
+            let mut scratch = [0.; CHUNK];
+            let mut players = sources.iter_mut().peekable();
+            let mut speech = speech_inputs.iter().peekable();
+            for (i, (id, _, filters)) in inputs.iter().enumerate() {
+                let dest = if filters.is_empty() {
+                    if filtered {
+                        histories[i] = filter::History::default();
+                    }
+                    &mut mix[..n]
+                } else {
+                    scratch[..n].fill(0.);
+                    &mut scratch[..n]
+                };
+                if let Some((_, src)) = players.next_if(|(index, _)| *index == i) {
+                    src.mix(dest, start, offset);
+                } else if let Some((_, src)) = speech.next_if(|(index, _)| *index == i) {
+                    src.mix(dest, offset as isize);
+                }
+                if !filters.is_empty() {
+                    histories[i].apply(id, filters, &mut scratch[..n]);
+                    for j in 0..n {
+                        mix[j] += scratch[j];
+                    }
+                }
             }
             let mut buf = [0i16; CHUNK];
             for i in 0..n {
@@ -334,6 +360,9 @@ pub(in crate::rust_host::playback) fn record(
         let length = take.len();
         take.recording &= length < LIMIT;
         let done = !take.recording;
+        if done {
+            take.histories.clear();
+        }
         drop(data);
         set(lua, ctx, &id, "TimeLength", json!(length as f64 / RATE))?;
         if done {

@@ -6,6 +6,8 @@ use mlua::Function;
 use std::time::{Duration, Instant};
 #[path = "audio_analysis.rs"]
 mod analysis;
+#[path = "audio_filter.rs"]
+mod filter;
 #[path = "audio_samples.rs"]
 mod audio_samples;
 #[path = "speech_samples.rs"]
