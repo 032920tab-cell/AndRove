@@ -4987,7 +4987,13 @@ mod tests {
                 (14,"1:6",json!({"CollisionGroup":"Default"}),1),
                 (15,"1:7",json!({"CollisionGroupReplicate":{"$bytes_hex":"0247686f7374"}}),1),
                 (16,"1:6",json!({"CollisionGroup":"Players"}),0),
-                (17,"1:4",json!({(key):""}),1),
+                (17,"1:7",json!({"CollisionGroupId":0}),1),
+                (18,"1:7",json!({"CollisionGroup":"Ghost"}),0),
+                (19,"1:7",json!({"CollisionGroupReplicate":"\u{0}Default"}),1),
+                (20,"1:7",json!({"CollisionGroupId":2}),0),
+                (21,"1:4",json!({"CollisionGroups":""}),1),
+                (22,"1:4",json!({(key):table}),0),
+                (23,"1:4",json!({"CollisionGroupData":""}),1),
             ] {
                 let delta = json!({"version":1,"delta":true,"sequence":seq,"actions":[
                     {"kind":"set","sequence":seq,"id":id,"fields":fields}

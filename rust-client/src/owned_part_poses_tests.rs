@@ -132,13 +132,16 @@ fn owned_touch_groups_follow_matrix_edits_in_both_motion_models() {
             model.advance(&store.view(), &parents(), 9, true, 1.02)
         };
         assert_eq!(began.contacts.len(), 1, "submitted={submitted}");
-        for (seq, fields, active) in [
-            (18,json!({"CollisionGroups":"Default^0^-1\\Crates^1^-1\\Sensor^2^-3"}),false),
-            (19,json!({"TouchesUseCollisionGroups":false}),true),
-            (20,json!({"TouchesUseCollisionGroups":true}),false),
+        for (seq, id, fields, active) in [
+            (18,"workspace",json!({"CollisionGroups":"Default^0^-1\\Crates^1^-1\\Sensor^2^-3"}),false),
+            (19,"workspace",json!({"TouchesUseCollisionGroups":false}),true),
+            (20,"workspace",json!({"TouchesUseCollisionGroups":true}),false),
+            (21,"1:8",json!({"CollisionGroupId":0}),true),
+            (22,"1:8",json!({"CollisionGroupReplicate":"\u{2}Sensor"}),false),
+            (23,"1:8",json!({"CollisionGroup":"Default"}),true),
         ] {
             let delta = json!({"version":1,"delta":true,"sequence":seq,"actions":[
-                {"kind":"set","sequence":seq,"id":"workspace","fields":fields}
+                {"kind":"set","sequence":seq,"id":id,"fields":fields}
             ]});
             store.apply_delta(&delta).unwrap();
             model.observe_replication(&SessionRecord {

@@ -402,7 +402,11 @@ fn with_collision_rows<T>(
     read: impl FnOnce(&[(u8, &str, u32)]) -> T,
 ) -> Option<T> {
     const DEFAULT: &[(u8, &str, u32)] = &[(0, "Default", u32::MAX)];
-    if let Some(v) = view.get_property(root, "CollisionGroupData") {
+    let binary = view.read_only_node(root).and_then(|node| {
+        let key = received::latest_key(&node, "CollisionGroupData", "CollisionGroups");
+        if key == "CollisionGroupData" { node.property(key) } else { None }
+    });
+    if let Some(v) = binary {
         let raw = bytes(&v)?;
         if raw.is_empty() {
             return Some(read(DEFAULT));
@@ -520,16 +524,18 @@ impl ReceivedGroups {
     }
 
     pub(crate) fn id(&self, node: &ReadOnlyNode) -> Option<u8> {
-        for (key, prefix) in [("CollisionGroup", 0), ("CollisionGroupReplicate", 1)] {
-            if let Some(value) = node.property(key) {
-                return bytes(&value).and_then(|raw| {
-                    let name = raw.get(prefix..)?;
-                    if prefix == 1 && name.is_empty() { return Some(0); }
-                    self.names.get(std::str::from_utf8(name).ok()?).copied()
-                });
-            }
+        // Preserve the original name > encoded name > id tie-break for
+        // snapshots, but honor newer membership changes in any format.
+        let name = received::latest_key(node, "CollisionGroup", "CollisionGroupReplicate");
+        let key = received::latest_key(node, name, "CollisionGroupId");
+        let Some(value) = node.property(key) else { return Some(0) };
+        if key != "CollisionGroupId" {
+            let raw = bytes(&value)?;
+            let encoded = key == "CollisionGroupReplicate";
+            let name = raw.get(usize::from(encoded)..)?;
+            if encoded && name.is_empty() { return Some(0); }
+            return self.names.get(std::str::from_utf8(name).ok()?).copied();
         }
-        let Some(value) = node.property("CollisionGroupId") else { return Some(0) };
         let id = value.as_u64()?;
         (id < 32 && self.registered & (1 << id) != 0).then_some(id as u8)
     }
