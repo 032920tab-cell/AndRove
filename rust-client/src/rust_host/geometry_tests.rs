@@ -944,6 +944,31 @@ fn triangle_validation_distinguishes_small_faces_from_collapsed_edges() {
 }
 
 #[test]
+fn mesh_rays_keep_exact_endpoint_hits_but_not_short_segments() -> mlua::Result<()> {
+    let (vertices, faces) = mesh_box([0.,0.,-1.], 1., 0, false);
+    for triangles in [&faces[2..4], &faces[..]] {
+        let (lua, _) = spatial_test_world(vec![mesh_part("panel", "panel", &vertices, triangles)]);
+        lua.load(r#"
+            local cam = Instance.new("Camera", workspace)
+            local target = Vector3.new(.25,-.125,0)
+            for i=1,128 do
+                local delta = Vector3.new(i%13+1,i%17+1,i)
+                local origin = target + delta
+                local hit = workspace:Raycast(origin, -delta)
+                assert(hit and hit.Instance == workspace.panel, "endpoint "..i)
+                assert((hit.Position-target).Magnitude < .00001)
+                local short = -delta * .999999
+                assert(workspace:Raycast(origin, short) == nil, "short "..i)
+                cam.CFrame = CFrame.new(origin)
+                assert(cam:GetPartsObscuringTarget({target},{})[1] == workspace.panel, "camera "..i)
+                assert(#cam:GetPartsObscuringTarget({origin+short},{}) == 0)
+            end
+        "#).exec()?;
+    }
+    Ok(())
+}
+
+#[test]
 fn raycast_and_camera_do_not_fall_through_shared_triangle_edges() -> mlua::Result<()> {
     let vertices = [[-1.,-1.,0.], [1.,-1.,0.], [1.,1.,0.], [-1.,1.,0.]];
     for faces in [[[0,1,2], [0,2,3]], [[2,1,0], [0,2,3]]] {

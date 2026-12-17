@@ -298,6 +298,17 @@ fn mul_t(r: [f64; 9], v: [f64; 3]) -> [f64; 3] {
         r[2] * v[0] + r[5] * v[1] + r[8] * v[2],
     ]
 }
+// Normalizing a segment and reconstructing its intersection distance can
+// round a hit a few ulps past the endpoint. Never extend the returned ray.
+#[inline]
+fn mesh_segment_distance(t: f64, limit: f64) -> Option<f64> {
+    if !t.is_finite() || t < 0. || t - limit > 16. * f64::EPSILON * limit {
+        None
+    } else {
+        Some(t.min(limit))
+    }
+}
+
 fn ray_triangle(
     o: [f64; 3],
     d: [f64; 3],
@@ -337,9 +348,7 @@ fn ray_triangle(
     let det = wa + wb + wc;
     if det == 0. { return None; }
     let t = (wa*u[2] + wb*v[2] + wc*w[2]) / (det*d[z]);
-    if !t.is_finite() || t < 0. || t > limit {
-        return None;
-    }
+    let t = mesh_segment_distance(t, limit)?;
     let mut n = cross(sub(b, a), sub(c, a));
     if dot(n, d) == 0. { return None; }
     let len = n[0].hypot(n[1]).hypot(n[2]);
@@ -581,7 +590,7 @@ fn ray_mesh_points(
         .iter()
         .filter_map(|t| ray_triangle(o, d, t[0], t[1], t[2], f64::MAX))
         .collect();
-    if !hits.iter().any(|h| h.0 <= limit) {
+    if !hits.iter().any(|h| mesh_segment_distance(h.0, limit).is_some()) {
         return Ok(None);
     }
     hits.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -598,12 +607,10 @@ fn ray_mesh_points(
     } else {
         false // Starts on the surface and leaves through it.
     };
-    for (k, hit) in hits.into_iter().enumerate() {
-        if hit.0 > limit {
-            break;
-        }
+    for (k, (t, normal)) in hits.into_iter().enumerate() {
+        let Some(distance) = mesh_segment_distance(t, limit) else { break };
         if inside_after_first == (k % 2 == 0) {
-            return Ok(Some(hit));
+            return Ok(Some((distance, normal)));
         }
     }
     Ok(None)
