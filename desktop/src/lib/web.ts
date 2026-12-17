@@ -66,11 +66,12 @@ export function webOwner(): boolean {
 }
 let starting: Promise<string> | null = null;
 
-async function post(path: string, body: unknown, sid?: string): Promise<Response> {
+async function post(path: string, body: unknown, sid?: string, signal?: AbortSignal): Promise<Response> {
   return fetch(`${api()}${path}`, {
     method: "POST",
     headers: { "content-type": "application/json", ...(sid ? { "x-rove-session": sid } : {}) },
     body: JSON.stringify(body ?? {}),
+    signal,
   });
 }
 
@@ -197,6 +198,17 @@ export async function webCall<T>(cmd: string, args: Record<string, unknown>, ret
   if (ttl) cachePut(cacheKey, reply.data);
   remember(cmd, args, reply.data);
   return reply.data as T;
+}
+
+// A background read must never create a replacement session or apply an
+// old session's response after a reconnect.
+export async function joinSnapshot(): Promise<import("./types").Instance[] | null> {
+  const sid = session;
+  if (!sid) return null;
+  const r = await post("/api/rpc/instances_list", {}, sid, AbortSignal.timeout(5000));
+  if (!r.ok) return null;
+  const reply = await r.json();
+  return sid === session && reply.ok && Array.isArray(reply.data) ? reply.data : null;
 }
 
 /** True when the session has no client still running (ended ones don't count). */
