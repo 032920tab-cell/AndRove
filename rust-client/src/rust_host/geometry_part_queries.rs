@@ -1970,16 +1970,27 @@ impl FixedGeometry {
             .map(|hit| (hit.distance,hit.point,hit.normal)))
     }
 
+    pub(in crate::rust_host) fn translated_bounds(&self, shift: V3) -> (V3,V3) {
+        let b = self.0.bounds;
+        (add3(b.low,shift),add3(b.high,shift))
+    }
+
     pub(in crate::rust_host) fn contact_triangles(
-        &self, point: V3, normal: V3,
+        &self, point: V3, normal: V3, region: (V3,V3),
     ) -> impl Iterator<Item = [V3; 3]> + '_ {
-        self.face_triangles(Some(point), normal)
+        self.faces_in_region(Some(point),normal,Some(Bounds { low:region.0,high:region.1 }))
     }
 
     // With no specified contact plane, use each convex piece's own
     // supporting plane. This preserves recessed faces on compound parts.
     pub(super) fn face_triangles(
         &self, plane: Option<V3>, normal: V3,
+    ) -> impl Iterator<Item = [V3; 3]> + '_ {
+        self.faces_in_region(plane,normal,None)
+    }
+
+    fn faces_in_region(
+        &self, plane: Option<V3>, normal: V3, region: Option<Bounds>,
     ) -> impl Iterator<Item = [V3; 3]> + '_ {
         // PhysicalConfigData supplies unordered convex vertices. Reconstruct
         // only the exposed face of each piece at this contact, never the
@@ -1998,6 +2009,7 @@ impl FixedGeometry {
             if index == self.0.piece_count() { return None; }
             let piece = self.0.piece(index);
             index += 1;
+            if region.is_some_and(|b| !b.overlaps(piece.bounds(),4e-6)) { continue; }
             let vertices = match piece {
                 Piece::Triangle(t) => return Some(t),
                 Piece::Primitive(_) => return None,

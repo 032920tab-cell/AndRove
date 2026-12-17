@@ -135,9 +135,9 @@ impl<'a> SupportIndex<'a> {
 // strips. Triangulate each strip before the next subtraction so the
 // clipping scratch stays bounded, even for repeated overlapping hulls.
 fn unique_support(
-    mesh: &geometry::FixedGeometry, point: V, normal: V,
+    mesh: &geometry::FixedGeometry, point: V, normal: V, region: (V,V),
 ) -> Option<Vec<[V;3]>> {
-    let triangles: Vec<_> = mesh.contact_triangles(point,normal).take(4097)
+    let triangles: Vec<_> = mesh.contact_triangles(point,normal,region).take(4097)
         .map(|tri| tri.map(|p|sub3(p,point))).collect();
     if triangles.len()>4096 { return None; }
     let index = SupportIndex::new(&triangles);
@@ -192,13 +192,13 @@ fn unique_support(
     Some(result)
 }
 
-fn support_triangles(mesh: &geometry::FixedGeometry, point: V, normal: V)
+fn support_triangles(mesh: &geometry::FixedGeometry, point: V, normal: V, region: (V,V))
     -> impl Iterator<Item=[V;3]> + '_
 {
     let compound = mesh.compound_hulls();
-    let unique = compound.then(|| unique_support(mesh,point,normal)).flatten();
+    let unique = compound.then(|| unique_support(mesh,point,normal,region)).flatten();
     unique.into_iter().flatten().chain(
-        (!compound).then(|| mesh.contact_triangles(point,normal)).into_iter().flatten()
+        (!compound).then(|| mesh.contact_triangles(point,normal,region)).into_iter().flatten()
     )
 }
 
@@ -217,7 +217,8 @@ pub(super) fn translated_mesh_pair_face(
 ) -> summaries::Face {
     let fallback=summaries::Face{point,normal,area:0.,length:0.};
     let mut fixed=Vec::new();
-    for tri in support_triangles(target,point,normal) {
+    let footprint = source.translated_bounds(translation);
+    for tri in support_triangles(target,point,normal,footprint) {
         if fixed.len()>=4096 {return fallback;}
         fixed.push(tri.map(|p|sub3(p,point)));
     }
@@ -227,7 +228,8 @@ pub(super) fn translated_mesh_pair_face(
     let mut area=0.;
     let mut moment=[0.;3];
     let start_point = sub3(point,translation);
-    for tri in support_triangles(source,start_point,scale3(normal,-1.)) {
+    let start_region = target.translated_bounds(scale3(translation,-1.));
+    for tri in support_triangles(source,start_point,scale3(normal,-1.),start_region) {
         let tri=tri.map(|p|sub3(p,start_point));
         if tri.iter().any(|&p|dot3(p,normal).abs()>2e-6) {continue;}
         for i in index.candidates(&tri,fixed.len()) {
@@ -275,8 +277,12 @@ pub(super) fn mesh_face(
         area: 0.,
         length: 0.,
     };
-    let triangles = support_triangles(mesh, point, normal);
     let half = scale3(part.size, 0.5);
+    let extent = std::array::from_fn(|i| {
+        (0..3).map(|j| part.rotation[3*i+j].abs()*half[j]).sum::<f64>() + 4e-6*len3(half)
+    });
+    let region = (sub3(part.position,extent),add3(part.position,extent));
+    let triangles = support_triangles(mesh, point, normal, region);
     if part.shape == 2 && dot3(col0(&part.rotation), normal).abs() < 4e-6 {
         return drum::mesh_side(part, normal, triangles).unwrap_or(fallback);
     }
@@ -368,6 +374,29 @@ fn support_index_keeps_long_triangles_and_filters_distant_tiles() {
 }
 
 #[test]
+fn small_foot_on_large_platform_keeps_local_contacts_after_translation() {
+    let block = |x: f64, y: f64| (0..8).map(|i| [
+        x + if i&1==0 {-0.5} else {0.5},
+        if i&2==0 {0.} else {y},
+        if i&4==0 {-0.5} else {0.5},
+    ]).collect::<Vec<_>>();
+    let floor = geometry::FixedGeometry::from_hulls((0..2200)
+        .map(|i| block(i as f64,-1.)).collect());
+    let foot = geometry::FixedGeometry::from_hulls(vec![block(0.,1.)]);
+    let n = [0.,1.,0.];
+    let shift = [2100.25,0.,0.];
+    let face = translated_mesh_pair_face(&foot,&floor,[2100.,0.,0.],n,shift);
+    assert!((face.area-1.).abs()<1e-7,"area {}",face.area);
+    assert!(len3(sub3(face.point,shift))<1e-7);
+    let reverse = translated_mesh_pair_face(&floor,&foot,[0.;3],scale3(n,-1.),scale3(shift,-1.));
+    assert!((reverse.area-1.).abs()<1e-7 && len3(reverse.point)<1e-7);
+    let part = geometry::PosedPrimitive { position:[2100.25,0.5,0.],
+        size:[1.;3],rotation:IDENTITY_ROT,shape:1 };
+    let patch = mesh_face(&part,&floor,[2100.,0.,0.],n);
+    assert!((patch.area-1.).abs()<1e-7 && len3(sub3(patch.point,shift))<1e-7);
+}
+
+#[test]
 fn sparse_support_grid_preserves_area_with_duplicate_tiles() {
     let grid = |height: f64, side: usize| {
         let mut parts = Vec::new();
@@ -388,7 +417,8 @@ fn sparse_support_grid_preserves_area_with_duplicate_tiles() {
     for side in [20,40] {
         let (top,bottom) = (grid(1.,side),grid(-1.,side));
         let n = [0.,1.,0.];
-        let tiles = unique_support(&bottom,[0.;3],n).expect("sparse grid exhausted union budget");
+        let tiles = unique_support(&bottom,[0.;3],n,top.translated_bounds([0.;3]))
+            .expect("sparse grid exhausted union budget");
         assert_eq!(tiles.len(),2*side*side);
         let index = SupportIndex::new(&tiles);
         let pairs: usize = tiles.iter().map(|t| index.candidates(t,tiles.len()).count()).sum();
