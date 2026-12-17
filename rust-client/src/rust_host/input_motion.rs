@@ -102,10 +102,17 @@ pub(super) fn recalibrate(
     Ok(MultiValue::new())
 }
 
-
-fn value(ctx: &WorldRef, id: &str, kind: i64, s: &Sample, zero: Neutral) -> Option<Json> {
+fn value(
+    ctx: &WorldRef,
+    id: &str,
+    kind: i64,
+    s: &Sample,
+    zero: Neutral,
+    available: &impl Fn(&str) -> bool,
+) -> Option<Json> {
+    let source = |field: &str| key(ctx, id, field).filter(|k| available(k));
     let axis = |field: &str| {
-        let angle = match key(ctx, id, field)? {
+        let angle = match source(field)? {
             "PitchRate" => return Some(s.rate?[0]),
             "RollRate" => return Some(s.rate?[2]),
             "YawRate" => {
@@ -142,7 +149,7 @@ fn value(ctx: &WorldRef, id: &str, kind: i64, s: &Sample, zero: Neutral) -> Opti
             Some(json!({"$vector2":scaled(ctx,id,v,scale,true)?}))
         }
         3 => {
-            let v = match key(ctx, id, "KeyCode")? {
+            let v = match source("KeyCode")? {
                 "Gravity" => s.gravity?,
                 "RotationRate" => s.rate?,
                 "LinearAcceleration" => s.linear?,
@@ -150,7 +157,7 @@ fn value(ctx: &WorldRef, id: &str, kind: i64, s: &Sample, zero: Neutral) -> Opti
             };
             Some(json!({"$vector3":scaled(ctx,id,v,scale,false)?}))
         }
-        5 if key(ctx, id, "KeyCode") == Some("SpatialOrientation") => {
+        5 if source("KeyCode") == Some("SpatialOrientation") => {
             let mut r = s.rotation?;
             let (sin, cos) = zero.yaw.sin_cos();
             for i in 0..3 {
@@ -169,11 +176,9 @@ pub(crate) fn step(lua: &Lua, ctx: &WorldRef, held: impl Fn(&str) -> bool) -> ml
     if sample.is_none() && ctx.borrow().motion_actions.is_empty() {
         return Ok(());
     }
-    let ids = ctx.borrow().nodes.class_ids("InputAction");
-    for id in ids {
-        if !ctx.borrow().nodes.is_live(&id) {
-            continue;
-        }
+    let mut consumed = HashMap::new();
+    for route in routes(ctx) {
+        let id = route.id.clone();
         let kind = action_type(ctx, &id)?;
         let owned = ctx.borrow().motion_actions.get(&id).copied();
         if let Some(old) = owned.filter(|old| *old != kind) {
@@ -181,7 +186,7 @@ pub(crate) fn step(lua: &Lua, ctx: &WorldRef, held: impl Fn(&str) -> bool) -> ml
         }
         let next = sample
             .as_ref()
-            .and_then(|s| bound_value(lua, ctx, &id, kind, s, &held));
+            .and_then(|s| bound_value(lua, ctx, &route, kind, s, &held, &mut consumed));
         let active = next.is_some();
         if !active && owned != Some(kind) {
             continue;
@@ -210,20 +215,16 @@ pub(crate) fn step(lua: &Lua, ctx: &WorldRef, held: impl Fn(&str) -> bool) -> ml
 fn bound_value(
     lua: &Lua,
     ctx: &WorldRef,
-    id: &str,
+    route: &Route,
     kind: i64,
     s: &Sample,
     held: &impl Fn(&str) -> bool,
+    consumed: &mut HashMap<&'static str, i64>,
 ) -> Option<Json> {
-    let enabled = |node: &str| world::stored_property(ctx, node, "Enabled") != Some(json!(false));
-    if !matches!(kind, 1 | 2 | 3 | 5) || !enabled(id) {
+    if !matches!(kind, 1 | 2 | 3 | 5) || !route.active {
         return None;
     }
-    let parent = ctx.borrow().nodes.live_parent(id)?;
-    if world::is_a(ctx, &parent, "InputContext") && !enabled(&parent) {
-        return None;
-    }
-    for binding in bindings(ctx, id) {
+    for binding in bindings(ctx, &route.id) {
         if action_type(ctx, &binding).ok()? != 0 {
             continue;
         }
@@ -231,7 +232,9 @@ fn bound_value(
             .app_data_ref::<Calibration>()
             .and_then(|c| c.0.get(&binding).copied())
             .unwrap_or_default();
-        let Some(next) = value(ctx, &binding, kind, s, zero) else {
+        let Some(next) = value(ctx, &binding, kind, s, zero, &|k| {
+            consumed.get(k).is_none_or(|p| *p <= route.priority)
+        }) else {
             continue;
         };
         if ["PrimaryModifier", "SecondaryModifier"]
@@ -240,6 +243,16 @@ fn bound_value(
             .any(|k| k != "None" && !held(k))
         {
             continue;
+        }
+        if route.sink {
+            let fields: &[&str] = if kind == 2 {
+                &["Up", "Down", "Left", "Right"]
+            } else {
+                &["KeyCode"]
+            };
+            for k in fields.iter().filter_map(|f| key(ctx, &binding, f)) {
+                consumed.entry(k).or_insert(route.priority);
+            }
         }
         return Some(next);
     }

@@ -171,12 +171,56 @@ fn context_actions(lua: &Lua, ctx: &WorldRef, id: &str, _args: MultiValue) -> ml
         return Err(error("InputContext receiver required"));
     }
     let mut out = MultiValue::new();
-    for child in world::children(ctx, id) {
-        if world::is_a(ctx, &child, "InputAction") {
+    for child in world::descendants(ctx, id) {
+        if world::is_a(ctx, &child, "InputAction") && world::input_context(ctx,&child).as_deref()==Some(id) {
             out.push_back(world::instance(lua, ctx, &child)?);
         }
     }
     Ok(out)
+}
+
+pub(super) fn reset_disabled(lua:&Lua,ctx:&WorldRef,id:&str)->mlua::Result<()> {
+    if enabled(ctx,id) {return Ok(());}
+    let actions=if world::is_a(ctx,id,"InputContext") {
+        world::descendants(ctx,id).into_iter().filter(|a| world::is_a(ctx,a,"InputAction")
+            && world::input_context(ctx,a).as_deref()==Some(id)).collect()
+    } else {vec![id.to_owned()]};
+    for action in actions {
+        for binding in bindings(ctx,&action) {
+            ctx.borrow_mut().pressed_triggers.remove(&binding);
+        }
+        let kind=action_type(ctx,&action)?;
+        if read_state(ctx,&action)? != empty_state(kind) {
+            fire(lua,ctx,&action,MultiValue::new())?;
+        }
+    }
+    Ok(())
+}
+
+struct Route {
+    id:String,
+    priority:i64,
+    sink:bool,
+    active:bool,
+}
+
+fn routes(ctx:&WorldRef)->Vec<Route>{
+    let ids=ctx.borrow().nodes.class_ids("InputAction");
+    let mut routes=Vec::with_capacity(ids.len());
+    for id in ids {
+        if !ctx.borrow().nodes.is_live(&id){continue;}
+        let context=world::input_context(ctx,&id);
+        let property=|field|context.as_ref().and_then(|c|world::stored_property(ctx,c,field));
+        let active=ctx.borrow().nodes.live_parent(&id).is_some()
+            && world::stored_property(ctx,&id,"Enabled")!=Some(json!(false))
+            && property("Enabled")!=Some(json!(false));
+        // Luau number writes may store integral priorities as JSON floats.
+        let priority=property("Priority").and_then(|v|v.as_f64()).unwrap_or(1000.) as i64;
+        let sink=property("Sink")==Some(json!(true));
+        routes.push(Route{id,priority,sink,active});
+    }
+    routes.sort_by_key(|r|std::cmp::Reverse(r.priority));
+    routes
 }
 
 fn key(ctx: &WorldRef, id: &str, field: &str) -> Option<&'static str> {

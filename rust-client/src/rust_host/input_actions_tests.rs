@@ -22,6 +22,54 @@ fn fixture() -> WorldRef {
 }
 
 #[test]
+fn context_priority_sinks_only_matching_keys_and_releases_on_disable() -> mlua::Result<()> {
+    let ctx=fixture();
+    let lua=Lua::new();
+    crate::rust_host::install_bindings(&lua,&ctx)?;
+    lua.load(r#"
+        local function context(priority,sink)
+            local c=Instance.new("InputContext",game)
+            c.Priority,c.Sink=priority,sink
+            local folder=Instance.new("Folder",c)
+            local a=Instance.new("InputAction",folder)
+            Instance.new("InputBinding",a).KeyCode=Enum.KeyCode.W
+            local gyro=Instance.new("InputAction",folder)
+            gyro.Type=Enum.InputActionType.Direction1D
+            Instance.new("InputBinding",gyro).KeyCode=Enum.KeyCode.RollRate
+            return c,a,gyro
+        end
+        low,walk,roll=context(10,false)
+        menu,selectItem,selectRoll=context(50,true)
+        peer,other,otherRoll=context(50,false)
+        movement=Instance.new("InputAction",low)
+        movement.Type=Enum.InputActionType.Direction2D
+        local b=Instance.new("InputBinding",movement)
+        b.Up,b.Right=Enum.KeyCode.W,Enum.KeyCode.D
+    "#).exec()?;
+    let w=input_actions::dispatch_key(&ctx,"W",true,false,&|k| k=="W");
+    assert_eq!(w.len(),2,"{w:?}; {:?}",ctx.borrow().nodes.class_ids("InputAction").iter()
+        .map(|id|world::input_context(&ctx,id).map(|c| (world::stored_property(&ctx,&c,"Priority"),
+            world::stored_property(&ctx,&c,"Sink")))).collect::<Vec<_>>());
+    input_actions::dispatch_key(&ctx,"D",true,false,&|k|matches!(k,"D"|"W"));
+    ctx.borrow_mut().snapshot["client_api"]=json!({"sensors":{"RotationRate":[0,0,4]}});
+    input_actions::motion::step(&lua,&ctx,|_|false)?;
+    lua.load(r#"
+        assert(other:GetState() and selectItem:GetState() and not walk:GetState())
+        assert(otherRoll:GetState()==4 and selectRoll:GetState()==4 and roll:GetState()==0)
+        assert(movement:GetState()==Vector2.new(1,0))
+        menu.Enabled=false
+        assert(not selectItem:GetState() and selectRoll:GetState()==0)
+        assert(other:GetState())
+        movement.Enabled=false
+        assert(movement:GetState().Magnitude==0)
+    "#).exec()?;
+    input_actions::motion::step(&lua,&ctx,|_|false)?;
+    input_actions::dispatch_key(&ctx,"W",false,false,&|_|false);
+    input_actions::dispatch_key(&ctx,"W",true,false,&|k|k=="W");
+    lua.load("assert(walk:GetState() and roll:GetState()==4 and not selectItem:GetState())").exec()
+}
+
+#[test]
 fn motion_rates_gravity_and_linear_acceleration_use_normalized_samples() -> mlua::Result<()> {
     let ctx = fixture();
     let lua = Lua::new();

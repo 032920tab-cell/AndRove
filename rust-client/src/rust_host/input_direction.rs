@@ -59,17 +59,22 @@ pub(crate) fn dispatch(
     contact: &dyn Fn(&str) -> Option<(f64, u64)>,
     analog: &dyn Fn(&str) -> [f64; 2],
 ) -> Vec<(String, Json)> {
-    let ids = ctx.borrow().nodes.class_ids("InputAction");
+    let mut consumed = std::collections::HashMap::new();
     let mut fired = Vec::new();
-    for id in ids {
-        let Some(parent) = ctx.borrow().nodes.live_parent(&id) else {
-            continue;
-        };
-        let enabled =
-            |node: &str| world::stored_property(ctx, node, "Enabled") != Some(json!(false));
-        if !enabled(&id) || (world::is_a(ctx, &parent, "InputContext") && !enabled(&parent)) {
+    for Route {
+        id,
+        priority,
+        sink,
+        active,
+    } in routes(ctx)
+    {
+        if !active {
             continue;
         }
+        // Mask held keys too, so an unrelated axis cannot reintroduce
+        // a direction already consumed by a higher-priority context.
+        let blocked = |k: &str| consumed.get(k).is_some_and(|p| *p > priority);
+        let mut claims = Vec::new();
         let Ok(kind @ 0..=3) = action_type(ctx, &id) else {
             continue;
         };
@@ -86,7 +91,7 @@ pub(crate) fn dispatch(
             for field in ["PrimaryModifier", "SecondaryModifier"] {
                 if let Some(k) = key(ctx, &b, field).filter(|k| *k != "None") {
                     modified |= changed == k;
-                    if let Some((pressure, order)) = contact(k) {
+                    if let Some((pressure, order)) = contact(k).filter(|_| !blocked(k)) {
                         active &= pressure > 0.;
                         latest_modifier = latest_modifier.max(order);
                     } else {
@@ -96,7 +101,7 @@ pub(crate) fn dispatch(
             }
             let pressure = |k: &str| {
                 contact(k)
-                    .filter(|(_, order)| *order > latest_modifier)
+                    .filter(|(_, order)| !blocked(k) && *order > latest_modifier)
                     .map_or(0., |(p, _)| p)
             };
             let mut v = [0.; 3];
@@ -105,7 +110,11 @@ pub(crate) fn dispatch(
             if let Some(k) = key(ctx, &b, "KeyCode").filter(|k| *k != "None") {
                 match (kind, k) {
                     (2, "Thumbstick1" | "Thumbstick2") => {
-                        let [x, y] = stick(ctx, &b, analog(k));
+                        let [x, y] = if blocked(k) {
+                            [0.; 2]
+                        } else {
+                            stick(ctx, &b, analog(k))
+                        };
                         v = [x, y, 0.];
                         bound = true;
                     }
@@ -129,7 +138,10 @@ pub(crate) fn dispatch(
                     }
                     _ => {}
                 }
-                relevant |= bound && changed == k;
+                if sink && active && bound {
+                    claims.push(k);
+                }
+                relevant |= bound && changed == k && !blocked(k);
             }
             if kind > 0 {
                 for (field, axis, sign) in [
@@ -147,7 +159,10 @@ pub(crate) fn dispatch(
                         continue;
                     };
                     composite = true;
-                    relevant |= changed == k;
+                    if sink && active {
+                        claims.push(k);
+                    }
+                    relevant |= changed == k && !blocked(k);
                     v[axis] += sign * pressure(k);
                 }
             }
@@ -179,6 +194,9 @@ pub(crate) fn dispatch(
                 best = v;
                 strength = n;
             }
+        }
+        for k in claims {
+            consumed.entry(k).or_insert(priority);
         }
         if !relevant {
             continue;

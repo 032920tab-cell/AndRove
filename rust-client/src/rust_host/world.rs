@@ -6364,6 +6364,9 @@ pub fn set_property(
         _ => None,
     };
     set_property_value(lua, ctx, id, key, value)?;
+    if key == "Enabled" && matches!(ctx.borrow().nodes.class_name(id), Some("InputAction" | "InputContext")) {
+        super::input_actions::reset_disabled(lua,ctx,id)?;
+    }
     if matches!(key, "Texture" | "TextureContent" | "ColorMap" | "ColorMapContent"
         | "NormalMap" | "NormalMapContent" | "RoughnessMap" | "RoughnessMapContent"
         | "MetalnessMap" | "MetalnessMapContent" | "EmissiveMaskContent") {
@@ -9082,6 +9085,13 @@ pub(super) fn live_attachment_path<'a>(world: &'a World, start: &'a str) -> impl
         path.follow(entry.parent_ref());
         Some(id)
     }).take(100_000)
+}
+
+pub(super) fn input_context(ctx:&WorldRef, id:&str)->Option<String> {
+    find_ancestor_matching(&ctx.borrow(), id, false, |_, entry| {
+        if entry.destroyed() { Some(false) }
+        else { (entry.class_name()=="InputContext").then_some(true) }
+    })
 }
 
 fn find_ancestor_matching(
