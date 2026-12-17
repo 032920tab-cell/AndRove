@@ -5005,7 +5005,7 @@ fn run_simulation(
         for (walker, target, offset, previous, arc) in &mut moving_goals {
             let body = &assemblies[*target];
             let current = add3(body.pos, mul_mat_vec(&body.rot, *offset));
-            spin::goal_breakpoints(body, *offset, *previous, current, h, arc);
+            spin::goal_breakpoints(body, *offset, *previous, current, h, MOVE_TO_ARRIVAL_RADIUS, arc);
             let split = spin::split_flight(body, h);
             let rider = &mut assemblies[*walker];
             if let Some(walk) = &mut rider.walk {

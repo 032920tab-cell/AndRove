@@ -101,10 +101,13 @@ pub(super) fn split_flight(body: &SimulatedAssembly, h: f64) -> bool {
 // translation and spin, including on a sphere with no rotating geometry.
 pub(super) fn goal_breakpoints(
     body: &SimulatedAssembly, offset: [f64; 3], from: [f64; 3], to: [f64; 3],
-    h: f64, arc: &mut Vec<(f64, [f64; 3])>,
+    h: f64, radius: f64, arc: &mut Vec<(f64, [f64; 3])>,
 ) {
     arc.clear();
     let Some(path) = body.arcs.as_ref() else { return };
+    // Both endpoints can curve independently. Allow each a quarter of
+    // the arrival radius, retaining the usual resolution for large goals.
+    let tolerance = (radius * 0.25).clamp(1e-9, 0.005);
     let chord = sub3(to, from);
     for step in path.iter() {
         let position = add3(step.pos, mul_mat_vec(&step.rot, offset));
@@ -117,7 +120,7 @@ pub(super) fn goal_breakpoints(
             angular: step.angular,
         };
         let arm = sub3(position, step.center);
-        // Bound curvature error to .005 studs, with a work cap for
+        // Bound curvature error, with a work cap for
         // extreme angular velocities and very distant offsets.
         let acceleration = flight.tumble.as_ref().map_or_else(
             || len3(step.angular) * len3(cross3(step.angular, arm)),
@@ -126,7 +129,7 @@ pub(super) fn goal_breakpoints(
                 (rate * rate + change) * len3(arm)
             },
         );
-        let count = ((step.duration * (acceleration / (8. * 0.005)).sqrt()).ceil() as usize).clamp(1, 512);
+        let count = ((step.duration * (acceleration / (8. * tolerance)).sqrt()).ceil() as usize).clamp(1, 512);
         let mut cursor = SpinCursor::default();
         for i in 1..=count {
             let elapsed = step.duration * i as f64 / count as f64;

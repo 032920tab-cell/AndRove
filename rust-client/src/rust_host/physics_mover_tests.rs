@@ -7367,6 +7367,48 @@ fn rocket_supports_welded_mass_within_thrust_budget() {
 }
 
 #[test]
+fn arrivals_follow_rebound_instead_of_endpoint_chord() {
+    let (lua,_ctx,sched)=tests::setup_world(Vec::new());
+    lua.load(r#"
+        workspace.Gravity=0
+        local v=Vector3.new
+        local function part(x,size)
+            local p=Instance.new("Part",workspace)
+            p.CanTouch=false
+            p.CustomPhysicalProperties=PhysicalProperties.new(1,0,1)
+            p.Size=size
+            p.Position=v(x,50,0)
+            return p
+        end
+        part(2.5,v(2,20,20)).Anchored=true
+        local p=part(0,v(2,2,2))
+        p.AssemblyLinearVelocity=v(240,0,240)
+        hits={}
+        for _,class in {"BodyPosition","RocketPropulsion"} do
+            for _,x in {0,.5} do
+                local m=Instance.new(class,p)
+                local goal=v(x,50,.5)
+                if class=="BodyPosition" then
+                    m.MaxForce,m.Position=Vector3.zero,goal
+                else
+                    m.TargetRadius,m.CartoonFactor,m.MaxThrust,m.TargetOffset=.1,0,0,goal
+                    m:Fire()
+                end
+                m.ReachedTarget:Connect(function() hits[class..x]=true end)
+            end
+        end
+        workspace:StepPhysics(1/240)
+        assert(p.AssemblyLinearVelocity.X < 0,tostring(p.Position))
+    "#).exec().unwrap();
+    crate::rust_host::scheduler::step(&lua,&sched,std::time::Instant::now(),std::time::Duration::from_millis(50));
+    lua.load(r#"
+        for _,class in {"BodyPosition","RocketPropulsion"} do
+            assert(hits[class.."0.5"] and not hits[class.."0"],class)
+        end
+    "#).exec().unwrap();
+}
+
+#[test]
 fn rocket_arrival_tracks_spinning_source_and_target() {
     let (lua, _ctx, sched) = tests::setup_world(Vec::new());
     lua.load(r#"
@@ -7394,6 +7436,21 @@ fn rocket_arrival_tracks_spinning_source_and_target() {
         watch("center",b,v(0,50,0))
         watch("source",b,c.Position)
         watch("target",c,Vector3.zero,b)
+        local tiny=Instance.new("RocketPropulsion",b)
+        tiny.MaxThrust,tiny.CartoonFactor,tiny.TargetRadius=0,0,.0001
+        tiny.TargetOffset=v(10*math.cos(.24),50,-10*math.sin(.24))
+        tiny.ReachedTarget:Connect(function() hits.tiny=true end)
+        tiny:Fire()
+        local follow=Instance.new("RocketPropulsion",c)
+        follow.MaxThrust,follow.CartoonFactor,follow.TargetRadius=0,0,.0001
+        follow.Target,follow.TargetOffset=b,c.Position-tiny.TargetOffset
+        follow.ReachedTarget:Connect(function() hits.follow=true end)
+        follow:Fire()
+        local miss=Instance.new("RocketPropulsion",b)
+        miss.MaxThrust,miss.CartoonFactor,miss.TargetRadius=0,0,.0001
+        miss.TargetOffset=tiny.TargetOffset+v(0,.0002,0)
+        miss.ReachedTarget:Connect(function() hits.miss=true end)
+        miss:Fire()
         workspace:StepPhysics(1/60)
     "#).exec().unwrap();
     crate::rust_host::scheduler::step(
@@ -7403,6 +7460,9 @@ fn rocket_arrival_tracks_spinning_source_and_target() {
         assert(not hits.center,"chord false positive")
         assert(hits.source,"missed rotating source")
         assert(hits.target,"missed rotating target")
+        assert(hits.tiny,"missed narrow arrival on rotating arm")
+        assert(hits.follow,"missed narrow arrival at rotating target")
+        assert(not hits.miss,"outside narrow arrival radius")
     "#).exec().unwrap();
 }
 

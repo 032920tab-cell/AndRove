@@ -122,7 +122,7 @@ pub(super) struct Paths {
 impl Paths {
     pub(super) fn reaches_fixed(&mut self, body: &SimulatedAssembly, offset: [f64;3],
         from: [f64;3], to: [f64;3], goal: [f64;3], h: f64, radius: f64) -> bool {
-        spin::goal_breakpoints(body, offset, from, to, h, &mut self.source);
+        spin::goal_breakpoints(body, offset, from, to, h, radius, &mut self.source);
         self.target.clear();
         // swept subtracts the source's deviation from the goal vector.
         swept(sub3(goal,from), sub3(goal,to), self, radius)
@@ -285,6 +285,7 @@ impl Bound {
             start,
             source,
             h,
+            d.radius,
             &mut paths.source,
         );
         if let Some((i, offset)) = self.target {
@@ -294,6 +295,7 @@ impl Bound {
                 sub3(old_goal, d.target_offset),
                 sub3(goal, d.target_offset),
                 h,
+                d.radius,
                 &mut paths.target,
             );
         } else {
