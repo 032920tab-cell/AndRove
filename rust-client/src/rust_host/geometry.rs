@@ -3084,6 +3084,29 @@ pub(crate) struct RayPick<M = i64> {
     pub material: M,
 }
 
+// Collision fidelity changes the test shape, not the hit material. Avoid
+// cloning a decoded triangle array just to read its material field.
+fn part_hit_material(world: &world::World, id: &str) -> mlua::Result<i64> {
+    let local = world::local_data(world, id);
+    if let Some(value) = local.and_then(|n| n.local_overrides.get("Material")) {
+        return material_value(value);
+    }
+    if world.nodes.class_name(id).is_some_and(|c| part_class_info(c) == PartClass::TriangleMesh) {
+        let stored = local.and_then(|n| n.local_overrides.get("CollisionGeometry")
+            .or_else(|| n.properties.get("CollisionGeometry")));
+        if let Some(data) = stored {
+            if let Some(value) = data.get("material") {
+                return material_value(value);
+            }
+        } else if let Ok(data) = world::get_property_from_world(world, id, "CollisionGeometry") {
+            if let Some(value) = data.get("material") {
+                return material_value(value);
+            }
+        }
+    }
+    material_value(&world::get_property_from_world(world, id, "Material")?)
+}
+
 impl RayPick<Option<Json>> {
     fn resolve(self, world: &world::World) -> RayPick {
         let material = self.material_number(world);
@@ -3093,13 +3116,10 @@ impl RayPick<Option<Json>> {
     // Keep only the cast-time material code. A script's local
     // Material override is the authoritative value even on received parts.
     fn material_number(&self, world: &world::World) -> i64 {
-        if let Some(v) = self.material.as_ref()
-            .or_else(|| world::local_fields(world, &self.id)?.get("Material"))
-        {
+        if let Some(v) = self.material.as_ref() {
             return material_value(v).unwrap_or(256);
         }
-        world::get_property_from_world(world, &self.id, "Material")
-            .and_then(|v| material_value(&v)).unwrap_or(256)
+        part_hit_material(world, &self.id).unwrap_or(256)
     }
 }
 

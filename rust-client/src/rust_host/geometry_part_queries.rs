@@ -38,17 +38,6 @@ pub(super) fn checked_triangle(vertices: &[V3], face: &Json, scale: V3) -> mlua:
     Ok(indices)
 }
 
-fn contact_material(world: &world::World, id: &str) -> mlua::Result<Json> {
-    let material = world::local_fields(world, id)
-        .and_then(|fields| fields.get("Material")).cloned()
-        .or_else(|| world::get_property_from_world(world, id, "CollisionGeometry")
-            .ok()?.get("material").cloned())
-        .or_else(|| world::get_property_from_world(world, id, "Material").ok())
-        .ok_or_else(|| err("hit material is unavailable"))?;
-    material_value(&material)?;
-    Ok(material)
-}
-
 fn charge(work: &mut usize, n: usize) -> mlua::Result<()> {
     *work = work.saturating_add(n);
     if *work > WORK_LIMIT {
@@ -3118,7 +3107,7 @@ fn sweep_world(
         center: source.center,
     };
 
-    let best_owned: Option<(ConvexHit, String, Json)> = {
+    let best_owned: Option<(ConvexHit, String, i64)> = {
         let world = ctx.borrow();
         if world.nodes.len() > MAX_CANDIDATES {
             return Err(err("ray query geometry work limit exceeded"));
@@ -3149,12 +3138,12 @@ fn sweep_world(
 
             let mut membership = HashMap::new();
             let mut root_work = 0usize;
-            let mut best: Option<(ConvexHit, &str, Json)> = None;
+            let mut best: Option<(ConvexHit, &str, Option<i64>)> = None;
             RayCache::refresh(&world);
             let windowed = !force_fallback_for_group && RayCache::select_window(&world, swept_aabb, true);
             let cache = world.ray_cache.borrow();
             let better =
-                |distance: f64, id: &str, best: &Option<(ConvexHit, &str, Json)>| -> bool {
+                |distance: f64, id: &str, best: &Option<(ConvexHit, &str, Option<i64>)>| -> bool {
                     match best {
                         None => true,
                         Some((h, best_id, _)) => {
@@ -3190,7 +3179,6 @@ fn sweep_world(
                         let target = Body::from_part_pose(pose);
                         if let Some(hit) = sweep(source, &target, motion, cur_limit, &mut work)? {
                             if better(hit.distance, candidate, &best) {
-                                let material = contact_material(&world, candidate)?;
                                 cur_limit = hit.distance;
                                 swept_aabb = source
                                     .bounds
@@ -3203,7 +3191,7 @@ fn sweep_world(
                                         motion.margin,
                                     )
                                     .to_aabb(CONTACT_EPS);
-                                best = Some((hit, candidate, material));
+                                best = Some((hit, candidate, None));
                             }
                         }
                     }
@@ -3238,8 +3226,7 @@ fn sweep_world(
                                     if better(hit.distance, candidate, &best)
                                         && exposed(&hit, center, half, mat_val == terrain_voxels::MATERIAL_WATER)
                                     {
-                                        let mat =
-                                            json!({"$enum":{"type":"Material","value":mat_val}});
+                                        let mat = Some(i64::from(mat_val));
                                         cur_limit = hit.distance;
                                         swept_aabb = source
                                             .bounds
@@ -3303,7 +3290,7 @@ fn sweep_world(
                                                 let mat = material.ok_or_else(|| {
                                                     err("Terrain hit material is unavailable")
                                                 })?;
-                                                let mat = json!({"$enum":{"type":"Material","value":slots.snapshot_code(mat)}});
+                                                let mat = Some(slots.snapshot_code(mat));
                                                 cur_limit = hit.distance;
                                                 swept_aabb = source
                                                     .bounds
@@ -3359,7 +3346,7 @@ fn sweep_world(
                                                     motion.margin,
                                                 )
                                                 .to_aabb(CONTACT_EPS);
-                                            best = Some((hit, candidate, material));
+                                            best = Some((hit, candidate, Some(material_value(&material)?)));
                                         }
                                     }
                                 }
@@ -3374,7 +3361,6 @@ fn sweep_world(
                             if let Some(hit) = sweep(source, &target, motion, cur_limit, &mut work)?
                             {
                                 if better(hit.distance, candidate, &best) {
-                                    let material = contact_material(&world, candidate)?;
                                     cur_limit = hit.distance;
                                     swept_aabb = source
                                         .bounds
@@ -3387,14 +3373,23 @@ fn sweep_world(
                                             motion.margin,
                                         )
                                         .to_aabb(CONTACT_EPS);
-                                    best = Some((hit, candidate, material));
+                                    best = Some((hit, candidate, None));
                                 }
                             }
                         }
                     }
                 }
             }
-            best.map(|(hit, id, mat)| (hit, id.to_owned(), mat))
+            // Only terrain needs a per-cell material during the scan.
+            if let Some((hit, id, mat)) = best {
+                let material = match mat {
+                    Some(code) => code,
+                    None => part_hit_material(&world, id)?,
+                };
+                Some((hit, id.to_owned(), material))
+            } else {
+                None
+            }
         }
     };
 
@@ -3406,9 +3401,6 @@ fn sweep_world(
         {
             return Err(err("sweep hit position exceeds finite Vector3 range"));
         }
-        // Decoded receipts may encode a material as its numeric wire value.
-        // The script-facing result still exposes Enum.Material, not a number.
-        let material = material_value(&material)?;
         Value::UserData(lua.create_userdata(Hit {
             world: Rc::downgrade(ctx),
             id,

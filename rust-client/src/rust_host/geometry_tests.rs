@@ -980,15 +980,17 @@ fn mesh_numeric_material_hits_are_canonical_and_keep_cast_time_values() -> mlua:
     let (vertices, faces) = mesh_box([0.;3], 1., 0, false);
     let mut panel = mesh_part("panel", "panel", &vertices, &faces);
     panel["properties"]["CollisionGeometry"]["material"] = json!(1280);
-    let (lua, _) = spatial_test_world(vec![panel]);
-    lua.load(r#"
+    for fidelity in [0, 1, 2, 3] {
+        panel["properties"]["CollisionFidelity"] = json!({"$enum":{"type":"CollisionFidelity","value":fidelity}});
+        let (lua, _) = spatial_test_world(vec![panel.clone()]);
+        lua.load(r#"
         local origin, delta = Vector3.new(0,0,6), Vector3.new(0,0,-12)
         local function check(material)
             local ray = workspace:Raycast(origin,delta)
             local sphere = workspace:Spherecast(origin,.5,delta)
             local _,_,_,legacy = workspace:FindPartOnRay(Ray.new(origin,delta))
             assert(typeof(ray.Material) == "EnumItem", typeof(ray.Material))
-            assert(rawequal(ray.Material,material))
+            assert(rawequal(ray.Material,material), tostring(workspace.panel.CollisionFidelity).." "..tostring(ray.Material))
             assert(rawequal(sphere.Material,material))
             assert(rawequal(legacy,material))
             return ray, sphere
@@ -998,7 +1000,9 @@ fn mesh_numeric_material_hits_are_canonical_and_keep_cast_time_values() -> mlua:
         check(Enum.Material.Wood)
         workspace.panel:Destroy()
         assert(ray.Material == Enum.Material.Grass and sphere.Material == Enum.Material.Grass)
-    "#).exec()
+        "#).exec()?;
+    }
+    Ok(())
 }
 
 #[test]
