@@ -58,11 +58,6 @@ function M.Sit(seat,h)
     local function stillAssigned()
         return originalWeld() and seat.Occupant==h
     end
-    local function release()
-        if table.isfrozen(listeners) then return end
-        disconnect()
-        if stillAssigned() then weld:Destroy() end
-    end
     table.insert(listeners,weld.Destroying:Connect(disconnect))
     table.insert(listeners,weld.Changed:Connect(function(key)
         if (key=="Parent" or key=="Name" or key=="Part0" or key=="Part1") and not stillAssigned() then disconnect() end
@@ -72,9 +67,6 @@ function M.Sit(seat,h)
         disconnect()
         if originalWeld() and not seat.Occupant then weld:Destroy() end
     end))
-    table.insert(listeners,h:GetPropertyChangedSignal("Sit"):Connect(function() if not h.Sit then release() end end))
-    table.insert(listeners,h:GetPropertyChangedSignal("Jump"):Connect(function() if h.Jump then release() end end))
-    table.insert(listeners,seat:GetPropertyChangedSignal("Disabled"):Connect(function() if seat.Disabled then release() end end))
 end
 
 local function label(d,l)

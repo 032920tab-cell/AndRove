@@ -50,7 +50,7 @@ fn humanoid_of(ctx: &WorldRef, part: &str, watched: &mut Vec<String>) -> Option<
 
 /// The Humanoid the seat's SeatWeld holds: the character of the weld's part
 /// that is not the seat.
-fn welded_humanoid(ctx: &WorldRef, seat: &str, watched: &mut Vec<String>) -> Option<String> {
+fn welded_humanoid(ctx: &WorldRef, seat: &str, watched: &mut Vec<String>) -> Option<(String, usize)> {
     let local = ctx.borrow().nodes.server_owned(seat) == Some(false);
     world::children(ctx, seat).into_iter().find_map(|child| {
         if ctx.borrow().nodes.server_owned(&child) != Some(!local) { return None; }
@@ -64,8 +64,10 @@ fn welded_humanoid(ctx: &WorldRef, seat: &str, watched: &mut Vec<String>) -> Opt
             (Some(p0), Some(p1)) if p1 == seat => Some(p0.to_owned()),
             _ => None,
         }?;
+        let weld_index = watched.len();
         watched.push(child);
         humanoid_of(ctx, &other, watched).filter(|id| !local || ctx.borrow().nodes.server_owned(id) == Some(false))
+            .map(|id| (id, weld_index))
     })
 }
 
@@ -99,7 +101,7 @@ struct SeatWatch {
     targets: Vec<String>,
     // A successful humanoid_of ends the path with the rider. Keep it
     // available even after the seat is destroyed or its ID is reused.
-    resolved: bool,
+    weld_index: Option<usize>,
 }
 
 #[derive(Default)]
@@ -111,7 +113,7 @@ struct WeldLinks {
 #[derive(Default)]
 struct SeatLinks(HashMap<usize, WeldLinks>);
 
-fn update_links(lua: &Lua, ctx: &WorldRef, seat: &str, watched: Vec<String>, resolved: bool) {
+fn update_links(lua: &Lua, ctx: &WorldRef, seat: &str, watched: Vec<String>, weld_index: Option<usize>) {
     let key = std::rc::Rc::as_ptr(ctx) as usize;
     if watched.is_empty() && !lua.app_data_ref::<SeatLinks>()
         .is_some_and(|all| all.0.get(&key).is_some_and(|links| links.by_seat.contains_key(seat))) {
@@ -131,7 +133,7 @@ fn update_links(lua: &Lua, ctx: &WorldRef, seat: &str, watched: Vec<String>, res
         for id in &watched {
             links.by_target.entry(id.clone()).or_default().insert(seat.to_owned());
         }
-        links.by_seat.insert(seat.to_owned(), SeatWatch { targets: watched, resolved });
+        links.by_seat.insert(seat.to_owned(), SeatWatch { targets: watched, weld_index });
     }
     if links.by_seat.is_empty() { all.0.remove(&key); }
     lua.set_app_data(all);
@@ -141,7 +143,34 @@ fn recorded_occupant(lua: &Lua, ctx: &WorldRef, seat: &str) -> Option<String> {
     let key = std::rc::Rc::as_ptr(ctx) as usize;
     let all = lua.app_data_ref::<SeatLinks>()?;
     let watch = all.0.get(&key)?.by_seat.get(seat)?;
-    watch.targets.last().filter(|_| watch.resolved).cloned()
+    watch.targets.last().filter(|_| watch.weld_index.is_some()).cloned()
+}
+
+// Use the resolved link rather than searching by name: more than one
+// SeatWeld can be present while a script is building a new joint.
+pub(super) fn local_release(lua: &Lua, ctx: &WorldRef, id: &str, disabled: bool) -> mlua::Result<()> {
+    let weld = {
+        let Some(all) = lua.app_data_ref::<SeatLinks>() else { return Ok(()) };
+        let Some(links) = all.0.get(&(std::rc::Rc::as_ptr(ctx) as usize)) else { return Ok(()) };
+        let seat = if disabled {
+            id.to_owned()
+        } else {
+            if !links.by_target.contains_key(id) { return Ok(()); }
+            let Some(seat) = reference(world::get_property(ctx, id, "SeatPart").ok()) else { return Ok(()) };
+            seat
+        };
+        let Some(watch) = links.by_seat.get(&seat) else { return Ok(()) };
+        let Some(index) = watch.weld_index else { return Ok(()) };
+        if !disabled && watch.targets.last().map(String::as_str) != Some(id) { return Ok(()); }
+        let weld = &watch.targets[index];
+        let w = ctx.borrow();
+        if w.nodes.server_owned(&seat) != Some(false) || w.nodes.server_owned(weld) != Some(false)
+            || w.nodes.live_parent_str(weld).as_deref() != Some(seat.as_str()) {
+            return Ok(());
+        }
+        weld.clone()
+    };
+    world::destroy_instance(lua, ctx, &weld)
 }
 
 /// `RemoteCreateSeatWeld` / `RemoteDestroySeatWeld` received on `seat`: the
@@ -171,8 +200,8 @@ fn release_changed(lua: &Lua, ctx: &WorldRef, seat: &str) -> mlua::Result<Option
     };
     let previous = recorded_occupant(lua, ctx, seat).or_else(|| current.clone());
     let mut watched = Vec::new();
-    let occupant = if live { welded_humanoid(ctx, seat, &mut watched) } else { None };
-    update_links(lua, ctx, seat, watched, occupant.is_some());
+    let (occupant, weld_index) = if live { welded_humanoid(ctx, seat, &mut watched) } else { None }.unzip();
+    update_links(lua, ctx, seat, watched, weld_index);
     if previous == occupant {
         if let Some(rider) = occupant.as_deref() {
             // A new Humanoid can have the same ID without its predecessor's SeatPart.
@@ -712,6 +741,20 @@ mod tests {
         super::sync_all(&lua, &world).unwrap();
         delta(&lua, &world, 2, json!([{"kind": "destroy", "sequence": 2, "id": "chair"}]));
         assert!(lua.load("return workspace.Dad.Humanoid.SeatPart == nil").eval::<bool>().unwrap());
+    }
+
+    #[test]
+    fn local_release_does_not_destroy_a_received_weld() {
+        let (lua, world) = live_world(true);
+        super::sync_all(&lua, &world).unwrap();
+        lua.load(r#"
+            local seat=workspace.Seat
+            local rider=workspace.Dad.Humanoid
+            local weld=seat.SeatWeld
+            seat.Disabled=true
+            rider.Sit=false
+            assert(weld.Parent==seat and seat.Occupant==rider and rider.SeatPart==seat)
+        "#).exec().unwrap();
     }
 
     #[test]

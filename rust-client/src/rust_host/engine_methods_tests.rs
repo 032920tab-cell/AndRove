@@ -217,6 +217,8 @@ fn reassigned_sit_weld_survives_the_previous_rider_standing() -> Result<()> {
         assert(table.concat(events,",")=="true,false",table.concat(events,","))
         assert(seat.SeatWeld.Part1==root and seat.Occupant==new and new.SeatPart==seat)
         assert(not old.Sit and not old.SeatPart)
+        new.Jump=true
+        assert(not seat:FindFirstChild("SeatWeld") and not new.SeatPart and not seat.Occupant)
     "#).exec()
 }
 
@@ -261,6 +263,36 @@ fn disabled_seated_state_blocks_both_sit_and_weld_transitions() -> Result<()> {
     "#).exec()?;
     tick(&lua, &s);
     lua.load("assert(count==0,count)").exec()
+}
+
+#[test]
+fn script_weld_releases_current_rider_on_jump_stand_and_disable() -> Result<()> {
+    for release in ["h.Sit=false", "h.Jump=true", "seat.Disabled=true"] {
+        let (lua, _world) = setup()?;
+        let s = scheduler_for(&lua)?;
+        lua.load(r#"
+            seat=Instance.new("VehicleSeat",workspace)
+            local m=Instance.new("Model",workspace)
+            h=Instance.new("Humanoid",m)
+            local root=Instance.new("Part",m)
+            root.Name="HumanoidRootPart"
+            local other=Instance.new("Weld",seat)
+            other.Name="SeatWeld"
+            other.Part0=seat
+            spare=other
+            link=Instance.new("Weld",seat)
+            link.Name="SeatWeld"
+            link.Part0,link.Part1=root,seat
+            assert(h.Sit and seat.Occupant==h)
+        "#).exec()?;
+        lua.load(release).exec()?;
+        tick(&lua, &s);
+        lua.load(r#"
+            assert(not h.Sit and not h.SeatPart and not seat.Occupant, "still occupied")
+            assert(not link.Parent and spare.Parent==seat, "wrong weld removed")
+        "#).exec()?;
+    }
+    Ok(())
 }
 
 #[test]

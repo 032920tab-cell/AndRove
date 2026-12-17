@@ -6845,6 +6845,15 @@ fn set_property_value_watched(
     if changed && key == "Generator" && class.as_deref() == Some("ProceduralModel") {
         super::engine_methods::watch_generator(lua, ctx, id)?;
     }
+    if changed {
+        match (class.as_deref(), key, value.as_bool()) {
+            (Some("Humanoid"), "Jump", Some(true)) | (Some("Humanoid"), "Sit", Some(false)) =>
+                super::seats::local_release(lua, ctx, id, false)?,
+            (Some("Seat" | "VehicleSeat"), "Disabled", Some(true)) =>
+                super::seats::local_release(lua, ctx, id, true)?,
+            _ => {}
+        }
+    }
     Ok(())
 }
 
