@@ -62,9 +62,11 @@ fn state(store: &Store, ctx: &WorldRef, reference: &str) -> Status {
                 result = Status::Failure;
             }
         }
-        return result;
+        if result != Status::None {
+            return result;
+        }
     }
-    Status::None
+    store.preloaded.get(reference).copied().unwrap_or(Status::None)
 }
 
 pub(super) fn get(lua: &Lua, ctx: &WorldRef, reference: &str) -> Status {

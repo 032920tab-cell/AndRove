@@ -49,6 +49,10 @@ pub(super) fn create(lua: &Lua, ctx: &WorldRef, _: &str, args: MultiValue) -> Re
         }),
     )
 }
+pub(in crate::rust_host) fn preload_image(lua: &Lua, ctx: &WorldRef, uri: &str) -> bool {
+    matches!(host_pixels(lua, ctx, uri), Ok(Some(_)))
+}
+
 fn host_pixels(lua: &Lua, ctx: &WorldRef, uri: &str) -> Result<Option<Object>> {
     use base64::{engine::general_purpose::STANDARD, Engine as _};
     let Value::Table(row) = crate::rust_host::engine_methods::image_content(lua, ctx, uri)? else {

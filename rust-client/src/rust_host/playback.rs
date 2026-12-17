@@ -39,6 +39,8 @@ pub(super) mod finger_controls;
 mod animation_registration;
 #[path = "content_status.rs"]
 pub(super) mod content_status;
+#[path = "content_preload.rs"]
+pub(super) mod content_preload;
 #[path = "animation_parameters.rs"]
 mod animation_parameters;
 mod animation_player;
@@ -215,6 +217,7 @@ struct Store {
     tracks: Vec<Rc<RefCell<TrackState>>>,
     retired_signals: RetiredSignals,
     animation_requested: HashSet<String>,
+    preloaded: HashMap<String, content_status::Status>,
     animation_errors: HashMap<String, String>,
     animation_clips: HashMap<String, Rc<animation_clip::Clip>>,
     local_graphs: HashMap<String, Rc<animation_parameters::LocalGraph>>,

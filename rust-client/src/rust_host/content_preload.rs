@@ -1,0 +1,214 @@
+//! Resolve instance dependencies without creating tracks or starting playback.
+use super::content_status::{self as status, Status};
+use super::*;
+use crate::rust_host::{editable, engine_methods};
+
+enum Source {
+    Animation,
+    Sound(String),
+    Audio(String),
+    Image,
+    Mesh,
+    Unknown,
+}
+
+#[derive(Default)]
+struct Batch {
+    rows: Vec<(String, Source)>,
+    index: HashMap<String, usize>,
+    visited: HashSet<String>,
+}
+
+impl Batch {
+    fn add(&mut self, uri: String, source: Source) -> mlua::Result<()> {
+        if uri.is_empty() {
+            return Ok(());
+        }
+        if let Some(&index) = self.index.get(&uri) {
+            if matches!(self.rows[index].1, Source::Unknown) {
+                self.rows[index].1 = source;
+            }
+        } else {
+            if uri.len() > 512 || self.rows.len() >= 4096 {
+                return Err(err("content request exceeds preload limits"));
+            }
+            self.index.insert(uri.clone(), self.rows.len());
+            self.rows.push((uri, source));
+        }
+        Ok(())
+    }
+
+    fn node(&mut self, ctx: &WorldRef, id: &str) -> mlua::Result<()> {
+        let text = |name| {
+            world::get_property(ctx, id, name)
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_owned))
+                .unwrap_or_default()
+        };
+        let w = ctx.borrow();
+        let images: &[&str] = match w.nodes.class_name(id).unwrap_or("") {
+            "Animation" => {
+                return self.add(animation_content_reference(ctx, id)?, Source::Animation)
+            }
+            "AudioPlayer" => {
+                return self.add(modern_audio::reference(ctx, id), Source::Audio(id.into()))
+            }
+            "Sound" => return self.add(text("SoundId"), Source::Sound(id.into())),
+            "ImageLabel" => &["Image"],
+            "ImageButton" => &["Image", "HoverImage", "PressedImage"],
+            "MeshPart" => {
+                self.add(text("MeshId"), Source::Mesh)?;
+                &["TextureID"]
+            }
+            "SpecialMesh" | "FileMesh" => {
+                self.add(text("MeshId"), Source::Mesh)?;
+                &["TextureId"]
+            }
+            "Decal" | "Texture" | "ParticleEmitter" | "Beam" | "Trail" => &["Texture"],
+            "Sky" => &[
+                "SkyboxBk",
+                "SkyboxDn",
+                "SkyboxFt",
+                "SkyboxLf",
+                "SkyboxRt",
+                "SkyboxUp",
+                "MoonTextureId",
+                "SunTextureId",
+            ],
+            "Shirt" => &["ShirtTemplate"],
+            "Pants" => &["PantsTemplate"],
+            "ShirtGraphic" => &["Graphic"],
+            "Tool" => &["TextureId"],
+            "VideoFrame" => return self.add(text("Video"), Source::Unknown),
+            _ => return Ok(()),
+        };
+        for name in images {
+            self.add(text(name), Source::Image)?;
+        }
+        Ok(())
+    }
+
+    fn collect(&mut self, ctx: &WorldRef, item: Value) -> mlua::Result<()> {
+        if let Value::String(uri) = item {
+            return self.add(uri.to_str()?.to_owned(), Source::Unknown);
+        }
+        let root = world::instance_id_in(&item, ctx)
+            .ok_or_else(|| err("expected an Instance or content ID"))?;
+        if !self.visited.insert(root.clone()) {
+            return Ok(());
+        }
+        self.node(ctx, &root)?;
+        let children =
+            world::world_descendants_except(&ctx.borrow(), &root, |id| self.visited.contains(id));
+        for id in children {
+            if self.visited.insert(id.clone()) {
+                self.node(ctx, &id)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn start(lua: &Lua, ctx: &WorldRef, uri: &str, source: Source) -> mlua::Result<()> {
+    if matches!(
+        status::get(lua, ctx, uri),
+        Status::Loading | Status::Success
+    ) {
+        return Ok(());
+    }
+    let ok = match source {
+        Source::Animation => {
+            if request_animation(&mut ensure_store(lua), ctx, uri) {
+                status::publish(lua, ctx, uri, Status::Loading)?;
+                return Ok(());
+            }
+            false
+        }
+        Source::Sound(id) => sound_state(lua, ctx, &id)
+            .and_then(|i| sound_load(lua, ctx, &id, i))
+            .unwrap_or(false),
+        Source::Audio(id) => {
+            let _ = modern_audio::ensure(lua, ctx, &id, true, false);
+            false
+        }
+        Source::Mesh => engine_methods::mesh_content(lua, ctx, lua.create_string(uri)?).is_ok(),
+        Source::Image => editable::preload_image(lua, ctx, uri),
+        Source::Unknown => {
+            editable::preload_image(lua, ctx, uri)
+                || engine_methods::mesh_content(lua, ctx, lua.create_string(uri)?).is_ok()
+        }
+    };
+    if matches!(
+        status::get(lua, ctx, uri),
+        Status::Loading | Status::Success | Status::TimedOut
+    ) {
+        return Ok(());
+    }
+    let result = if ok { Status::Success } else { Status::Failure };
+    {
+        let mut store = ensure_store(lua);
+        if store.preloaded.len() >= 4096 {
+            store.preloaded.clear();
+        }
+        store.preloaded.insert(uri.to_owned(), result);
+    }
+    status::publish(lua, ctx, uri, result)
+}
+
+pub(crate) fn getter(lua: &Lua, ctx: &WorldRef, _: &str, key: &str) -> mlua::Result<Option<Value>> {
+    let slot = "Rove.ContentPreload";
+    let module = if let Some(t) = lua.named_registry_value::<Option<mlua::Table>>(slot)? {
+        t
+    } else {
+        let weak = Rc::downgrade(ctx);
+        let begin = lua.create_function(move |lua, items: mlua::Table| {
+            let ctx = weak.upgrade().ok_or_else(|| err("world released"))?;
+            let mut batch = Batch::default();
+            for item in items.sequence_values::<Value>() {
+                batch.collect(&ctx, item?)?;
+            }
+            let list = lua.create_table_with_capacity(batch.rows.len(), 0)?;
+            for (i, (uri, source)) in batch.rows.into_iter().enumerate() {
+                start(lua, &ctx, &uri, source)?;
+                list.raw_set(i + 1, uri)?;
+            }
+            Ok(list)
+        })?;
+        let t = lua.load(r#"
+            local begin = ...
+            return {
+                Preload = function(_, item) begin({item}) end,
+                PreloadAsync = function(self, items, callback)
+                    if callback ~= nil and type(callback) ~= "function" then error("expected callback function",2) end
+                    local pending = begin(items)
+                    local deadline = os.clock() + 60
+                    local states = Enum.AssetFetchStatus
+                    while #pending > 0 do
+                        local kept = 0
+                        for i=1,#pending do
+                            local uri = pending[i]
+                            local status = self:GetAssetFetchStatus(uri)
+                            if status == states.Loading and os.clock() < deadline then
+                                kept += 1
+                                pending[kept] = uri
+                            else
+                                if status == states.Loading then status = states.TimedOut end
+                                if status == states.None then status = states.Failure end
+                                if status ~= states.Success and warn then warn("Could not preload asset: "..status.Name) end
+                                if callback then
+                                    local ok, reason = pcall(callback,uri,status)
+                                    if not ok and warn then warn(reason) end
+                                end
+                            end
+                        end
+                        for i=#pending,kept+1,-1 do pending[i]=nil end
+                        if kept > 0 then task.wait() end
+                    end
+                end
+            }
+        "#).set_name(slot).call::<mlua::Table>(begin)?;
+        lua.set_named_registry_value(slot, t.clone())?;
+        t
+    };
+    engine_methods::yielding(lua, ctx, "ContentProvider", key, module)
+}

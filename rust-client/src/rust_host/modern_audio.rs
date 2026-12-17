@@ -54,7 +54,7 @@ fn region(ctx: &WorldRef, id: &str, key: &str) -> [f64; 2] {
         .and_then(|v| parse_number_range_payload(&v["$number_range"]))
         .unwrap_or([0., 60000.])
 }
-fn reference(ctx: &WorldRef, id: &str) -> String {
+pub(super) fn reference(ctx: &WorldRef, id: &str) -> String {
     for key in ["Asset", "AssetId", "AudioContent"] {
         if let Ok(raw) = world::get_property(ctx, id, key) {
             if let Json::String(uri) = reflection::as_address(raw) {
@@ -291,7 +291,7 @@ fn instantiated(ctx: &WorldRef, id: &str) -> bool {
     }
     false
 }
-fn ensure(lua: &Lua, ctx: &WorldRef, id: &str, force: bool, analysis: bool) -> mlua::Result<()> {
+pub(super) fn ensure(lua: &Lua, ctx: &WorldRef, id: &str, force: bool, analysis: bool) -> mlua::Result<()> {
     let mut store = ensure_store(lua);
     let now = store.clock;
     let m = store.mixer.get_or_insert_with(Default::default);

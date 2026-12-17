@@ -5659,7 +5659,6 @@ fn misc_service(lua: &Lua, ctx: &WorldRef, id: &str, method: &str, args: MultiVa
             }
             LoadingScreen::publish(lua, ctx)?;
         }
-        ("ContentProvider", "Preload" | "PreloadAsync") => {}
         ("ContentProvider", "ListEncryptedAssets") => {
             let table = lua.create_table()?;
             for (index, id) in crate::asset_crypto::encrypted_assets().into_iter().enumerate() {
@@ -5768,8 +5767,6 @@ misc_wrapper!(replicated_first_removed, "IsDefaultLoadingGuiRemoved");
 misc_wrapper!(replicated_first_finished, "IsFinishedReplicating");
 misc_wrapper!(replicated_first_remove_loading, "RemoveDefaultLoadingScreen");
 misc_wrapper!(replicated_first_set_removed, "SetDefaultLoadingGuiRemoved");
-misc_wrapper!(content_preload, "Preload");
-misc_wrapper!(content_preload_async, "PreloadAsync");
 misc_wrapper!(content_failed, "GetFailedRequests");
 misc_wrapper!(content_failed_detailed, "GetDetailedFailedRequests");
 misc_wrapper!(content_register_default, "RegisterDefaultEncryptionKey");
@@ -9768,10 +9765,11 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
     world::register_class_keyed_getter(
         ctx, "ContentProvider", "RequestQueueSize", super::playback::content_status::queue_size,
     );
+    for key in ["Preload", "PreloadAsync"] {
+        world::register_class_keyed_getter(ctx, "ContentProvider", key, super::playback::content_preload::getter);
+    }
     for (name, method) in [
-        ("Preload", content_preload as world::Method),
-        ("PreloadAsync", content_preload_async),
-        ("GetFailedRequests", content_failed),
+        ("GetFailedRequests", content_failed as world::Method),
         ("GetDetailedFailedRequests", content_failed_detailed),
         ("GetAssetFetchStatus", super::playback::content_status::query),
         ("GetAssetFetchStatusChangedSignal", super::playback::content_status::changed),

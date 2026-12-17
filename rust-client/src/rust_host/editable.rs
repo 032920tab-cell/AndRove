@@ -28,6 +28,7 @@ macro_rules! async_asset {
     };
 }
 mod image;
+pub(super) use image::preload_image;
 pub(super) use mesh::wrap::forget_projection;
 mod preview;
 use image::Image;

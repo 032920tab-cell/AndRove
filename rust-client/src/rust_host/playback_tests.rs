@@ -322,6 +322,85 @@ fn animation_players_publish_one_loading_transition_per_shared_clip() -> mlua::R
 }
 
 #[test]
+fn preload_images_validate_host_pixels_and_share_cached_status() -> mlua::Result<()> {
+    let (lua, ctx) = animation_content_test_world("", "");
+    ctx.borrow_mut().snapshot["client_api"] = json!({"imageAssets":{
+        "101":{"Width":1,"Height":1,"RgbaBase64":"AAAA/w=="},
+        "102":{"Width":2,"Height":2,"RgbaBase64":"AAAA/w=="}
+    }});
+    lua.load(r#"
+        local provider = game:GetService("ContentProvider")
+        local states = Enum.AssetFetchStatus
+        local image = Instance.new("ImageLabel")
+        image.Image = "rbxassetid://101"
+        local good, bad = image.Image, "rbxassetid://102"
+        local calls = 0
+        provider:PreloadAsync({good, image, bad},function(uri,state)
+            calls += 1
+            assert(provider:GetAssetFetchStatus(uri) == state)
+            assert(state == (if uri == good then states.Success else states.Failure), uri..":"..state.Name)
+        end)
+        assert(calls == 2)
+        assert(provider:GetAssetFetchStatus(good) == states.Success)
+        assert(provider:GetAssetFetchStatus(bad) == states.Failure)
+        assert(not pcall(provider.PreloadAsync, workspace, {}))
+        assert(not pcall(provider.PreloadAsync, provider, {}, 5))
+        assert(provider.RequestQueueSize == 0)
+    "#).exec()
+}
+
+#[test]
+fn preload_batch_waits_for_shared_assets_and_reports_terminal_states() -> mlua::Result<()> {
+    let (lua, ctx) = animation_content_test_world("rbxassetid://12345", "");
+    let scheduler = Rc::new(RefCell::new(super::super::scheduler::Scheduler::new()));
+    super::super::scheduler::install(&lua, &scheduler)?;
+    lua.load(r#"
+        provider = game:GetService("ContentProvider")
+        states = Enum.AssetFetchStatus
+        results = {}
+        local folder = Instance.new("Folder")
+        for _,n in {98,99} do
+            local a = Instance.new("Animation",folder)
+            a.AnimationId = "rbxassetid://"..n
+        end
+        local image = Instance.new("ImageLabel",folder)
+        image.Image = "rbxassetid://101"
+        Instance.new("SurfaceAppearance",folder)
+        task.spawn(function()
+            provider:PreloadAsync({folder,workspace.IncomingAnimation,"rbxassetid://12345"},function(uri,state)
+                assert(not results[uri])
+                results[uri] = state
+            end)
+            finished = true
+        end)
+    "#).exec()?;
+    let pump = || {
+        let report = super::super::scheduler::step(&lua, &scheduler, Instant::now(), Duration::from_millis(100));
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+    };
+    pump();
+    lua.load("assert(not finished and provider.RequestQueueSize == 3)").exec()?;
+    complete_animation_requests(&lua, &json!([
+        {"reference":"rbxassetid://98","error":"unavailable"},
+        {"reference":"rbxassetid://99","error":"timeout"}
+    ]))?;
+    pump();
+    lua.load("assert(not finished and provider.RequestQueueSize == 1)").exec()?;
+    complete_animation_requests(&lua, &json!([{"reference":"rbxassetid://12345","clip":{
+        "version":1,"kind":"KeyframeSequence","length":1.0,"looped":false,"priority":null,
+        "keyframes":[{"time":0.0,"name":"Keyframe","markers":[]}]}}]))?;
+    for _ in 0..3 { pump(); }
+    lua.load(r#"
+        assert(finished and provider.RequestQueueSize == 0)
+        assert(results["rbxassetid://98"] == states.Failure)
+        assert(results["rbxassetid://99"] == states.TimedOut)
+        assert(results["rbxassetid://101"] == states.Failure)
+        assert(results["rbxassetid://12345"] == states.Success)
+        assert(#animator:GetPlayingAnimationTracks() == 0)
+    "#).exec()
+}
+
+#[test]
 fn content_status_observes_real_transitions_without_requesting_assets() -> mlua::Result<()> {
     let (lua, ctx) = animation_content_test_world("rbxassetid://12345", "");
     let scheduler = Rc::new(RefCell::new(super::super::scheduler::Scheduler::new()));
