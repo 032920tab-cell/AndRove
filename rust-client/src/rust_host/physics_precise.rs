@@ -417,6 +417,31 @@ pub(super) fn dynamic(a: &SimulatedAssembly, b: &SimulatedAssembly) -> bool {
 }
 
 #[test]
+fn swept_box_mesh_reports_clipped_patch_at_impact() {
+    let cube = |offset: f64| geometry::FixedGeometry::from_hulls(vec![(0..8).map(|i| [
+        offset + if i & 1 == 0 { -1. } else { 1. },
+        if i & 2 == 0 { -1. } else { 1. },
+        if i & 4 == 0 { -1. } else { 1. },
+    ]).collect()]);
+    let moving = cube(2.);
+    let target = cube(0.);
+    let pose = Solid {
+        position:[0.5,6.,0.25], rotation:[0.,-1.,0.,1.,0.,0.,0.,0.,1.],
+        size:[6.;3], shape:1,
+    };
+    let cast = |pose: &Solid, distance| mesh_cast(&moving,pose,&target,[0.,-1.,0.],distance);
+    assert!(cast(&pose,5.99).is_none());
+    let (travel,face,depth) = cast(&pose,6.).unwrap();
+    assert!((travel-6.).abs()<1e-7 && depth.abs()<1e-7);
+    assert!((face.area-1.5*1.75).abs()<1e-7, "area {}",face.area);
+    assert!(len3(sub3(face.point,[0.25,1.,0.125]))<1e-7);
+    assert!(len3(sub3(face.normal,[0.,1.,0.]))<1e-7);
+    for x in [2.,2.1] {
+        assert!(cast(&Solid { position:[x,6.,0.25],..pose },20.).is_none());
+    }
+}
+
+#[test]
 fn mesh_cast_recovers_deep_hull_overlap_at_rest_and_in_motion() {
     let cube = |x: f64, half: f64| (0..8).map(|i| [
         x + if i & 1 == 0 { -half } else { half },
@@ -455,10 +480,8 @@ pub(super) fn mesh_cast(
     dir: [f64; 3],
     distance: f64,
 ) -> Option<(f64, summaries::Face, f64)> {
-    if let Some((face,depth)) = box_contact::mesh_boxes(pose,local,target) {
-        if depth > 1e-7 || dot3(face.normal,dir) < -1e-8 {
-            return Some((0.,face,depth.max(0.)));
-        }
+    if let (Some(source),Some(fixed)) = (local.box_hull(),target.box_hull()) {
+        return box_contact::sweep_mesh_boxes(pose,&source,&fixed,dir,distance);
     }
     for retreat in [0., 1e-3, 0.05, 0.35] {
         let mut start = *pose;

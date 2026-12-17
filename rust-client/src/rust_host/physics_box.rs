@@ -523,9 +523,42 @@ pub(super) fn mesh_boxes(
 ) -> Option<(summaries::Face, f64)> {
     let local = source.box_hull()?;
     let fixed = target.box_hull()?;
+    let (a,b) = mesh_poses(pose,&local,&fixed);
+    separated_patch(a,b)
+}
+
+fn mesh_poses(
+    pose: &geometry::PosedPrimitive,
+    local: &geometry::PosedPrimitive,
+    fixed: &geometry::PosedPrimitive,
+) -> (BoxPose,BoxPose) {
     let center = add3(pose.position,mul_mat_vec(&pose.rotation,local.position));
-    let mut a = BoxPose::from_frame(center,pose.rotation,scale3(local.size,0.5));
+    let a = BoxPose::from_frame(center,pose.rotation,scale3(local.size,0.5));
     let b = BoxPose::from_frame(fixed.position,fixed.rotation,scale3(fixed.size,0.5));
+    (a,b)
+}
+
+pub(super) fn sweep_mesh_boxes(
+    pose: &geometry::PosedPrimitive,
+    local: &geometry::PosedPrimitive,
+    fixed: &geometry::PosedPrimitive,
+    dir: V,
+    distance: f64,
+) -> Option<(f64,summaries::Face,f64)> {
+    let (mut a,b) = mesh_poses(pose,local,fixed);
+    if let Some((face,depth)) = separated_patch(a,b) {
+        return (depth > 1e-7 || dot3(face.normal,dir) < -1e-8)
+            .then_some((0.,face,depth.max(0.)));
+    }
+    if distance <= 0. { return None; }
+    let travel = entry(&a,&b,dir,distance+1e-7)?;
+    if travel < 0. || travel > distance+1e-7 { return None; }
+    a.center = add3(a.center,scale3(dir,travel));
+    let (face,_) = oriented_contact(a,b)?;
+    (dot3(face.normal,dir) < -1e-8).then_some((travel,face,0.))
+}
+
+fn separated_patch(mut a: BoxPose,b: BoxPose) -> Option<(summaries::Face,f64)> {
     let (face,depth) = oriented_contact(a,b)?;
     // Measure the patch after separation: clipping the penetrating
     // pose can give a broad face where only an edge will remain.
