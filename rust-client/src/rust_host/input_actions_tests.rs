@@ -22,6 +22,79 @@ fn fixture() -> WorldRef {
 }
 
 #[test]
+fn motion_action_neutral_is_binding_local() -> mlua::Result<()> {
+    let ctx = fixture();
+    let lua = Lua::new();
+    crate::rust_host::install_bindings(&lua, &ctx)?;
+    lua.load(r#"
+        local function action(kind, key)
+            local a = Instance.new("InputAction", game.ctx)
+            a.Type = kind
+            local b = Instance.new("InputBinding", a)
+            if key then b.KeyCode = key end
+            return a, b
+        end
+        roll, tilt = action(Enum.InputActionType.Direction1D, Enum.KeyCode.RollTilt)
+        pair, composite = action(Enum.InputActionType.Direction2D)
+        composite.Left = Enum.KeyCode.RollTilt
+        composite.Down = Enum.KeyCode.PitchTilt
+        pose, orientation = action(Enum.InputActionType.CFrame, Enum.KeyCode.SpatialOrientation)
+        pose:Fire(CFrame.new(1,2,3))
+        assert(pose:GetState().X == 1)
+        pose:Fire(nil)
+        assert(pose:GetState().X == 0)
+    "#).exec()?;
+    ctx.borrow_mut().snapshot["client_api"] = json!({"sensors":{
+        "GetDeviceGravity":{"position":[-1,0,0]},
+        "GetDeviceRotation":{"rotation":{"$cframe":{
+            "position":[0,0,0],"rotation":[0,0,1,0,1,0,-1,0,0]
+        }}}
+    }});
+    let tick = || {
+        let now = std::time::Instant::now();
+        crate::rust_host::input::step(&lua, &ctx, now, now)
+    };
+    tick()?;
+    lua.load(r#"
+        assert(math.abs(roll:GetState()-math.pi/2)<1e-5)
+        assert(pose:GetState().LookVector.X == -1)
+        tilt:Recalibrate()
+        orientation:Recalibrate()
+    "#).exec()?;
+    tick()?;
+    lua.load(r#"
+        assert(roll:GetState()==0)
+        assert(math.abs(pair:GetState().X+math.pi/2)<1e-5)
+        assert(pose:GetState().LookVector.Z == -1)
+    "#).exec()?;
+    ctx.borrow_mut().snapshot["client_api"]["sensors"]["GetDeviceGravity"]["position"] =
+        json!([0,-1,1]);
+    tick()?;
+    lua.load(r#"
+        assert(math.abs(roll:GetState()+math.pi/2)<1e-5)
+        assert(math.abs(pair:GetState().Y+math.pi/4)<1e-5)
+    "#).exec()?;
+    ctx.borrow_mut().snapshot["client_api"]["sensors"] = json!({
+        "GetDeviceGravity":{"position":[0,0,1]},
+        "GetDeviceRotation":{"rotation":{"$cframe":{
+            "position":[0,0,0],"rotation":[0,-1,0,1,0,0,0,0,1]
+        }}}
+    });
+    tick()?;
+    lua.load(r#"
+        assert(pair:GetState().X == 0)
+        assert(math.abs(pair:GetState().Y+math.pi/2)<1e-5)
+        assert(math.abs(pose:GetState().LookVector.X-1)<1e-5)
+        orientation:Recalibrate()
+    "#).exec()?;
+    tick()?;
+    lua.load(r#"
+        assert(pose:GetState().LookVector.Z == -1)
+        assert(pose:GetState().RightVector.Y == 1)
+    "#).exec()
+}
+
+#[test]
 fn bool_action_state_fires_and_reports_typed_value() -> mlua::Result<()> {
     let lua = Lua::new();
     enums::install(&lua)?;

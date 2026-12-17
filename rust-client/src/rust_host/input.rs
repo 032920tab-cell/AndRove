@@ -2175,6 +2175,9 @@ fn start_playback(lua: &Lua, ctx: &WorldRef, content: &str) -> mlua::Result<()> 
 /// due events are dispatched in one tick so a malformed/large recording cannot
 /// monopolize a frame.
 pub fn step(lua: &Lua, ctx: &WorldRef, now: Instant, _vm_started: Instant) -> mlua::Result<()> {
+    super::input_actions::motion::step(lua, ctx, |key| {
+        state(lua).is_ok_and(|s| s.borrow().contacts.values().any(|c| c.key == key))
+    })?;
     let (due, finish) = {
         let state = state(lua)?;
         if state.borrow().drag.is_some() {

@@ -6329,6 +6329,8 @@ fn cleanup_destroyed_bindings(lua: &Lua, ctx: &WorldRef, id: &str) {
     } else if ctx.borrow().nodes.class_name(id) == Some("AnimationPlayer") {
         super::playback::forget_player(lua, id);
         ctx.borrow_mut().animated_frames.remove(id);
+    } else if ctx.borrow().nodes.class_name(id) == Some("InputBinding") {
+        super::input_actions::motion::forget(lua, id);
     }
     let _ = super::signals::cleanup_instance(lua, ctx, id);
 }

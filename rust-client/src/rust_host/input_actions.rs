@@ -22,6 +22,7 @@ fn state_key(kind: i64) -> &'static str {
         2 => "Direction2DState",
         3 => "Direction3DState",
         4 => "ViewportPositionState",
+        5 => "CFrameState",
         _ => "BoolState",
     }
 }
@@ -44,6 +45,7 @@ fn empty_state(kind: i64) -> Json {
         2 => json!({"$vector2":[0.,0.]}),
         3 => json!({"$vector3":[0.,0.,0.]}),
         4 => json!({"$vector2":[0.,0.]}),
+        5 => json!({"$cframe":{"position":[0.,0.,0.],"rotation":super::cframe::IDENTITY_ROT}}),
         _ => json!(false),
     }
 }
@@ -62,6 +64,7 @@ fn read_state(ctx: &WorldRef, id: &str) -> mlua::Result<Json> {
 fn write_state(ctx: &WorldRef, id: &str, kind: i64, value: Json) -> mlua::Result<Json> {
     let valid = match (kind, &value) {
         (0, Json::Bool(_)) => true,
+        (5, v) => v.get("$cframe").is_some() && super::movement::cframe_from_json_lenient(v).is_ok(),
         (1, v) => v.as_f64().is_some_and(f64::is_finite),
         (2 | 4, v) => v
             .get("$vector2")
@@ -276,6 +279,9 @@ pub fn dispatch_key(
     fired
 }
 
+#[path = "input_motion.rs"]
+pub(super) mod motion;
+
 /// `InputBinding:Fire(state)` forwards the value to the parent InputAction.
 fn binding_fire(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Result<MultiValue> {
     if !world::is_a(ctx, id, "InputBinding") {
@@ -303,6 +309,7 @@ pub fn install(_lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
     }
     world::register_method(ctx, "InputContext", "GetInputActions", context_actions);
     world::register_method(ctx, "InputBinding", "Fire", binding_fire);
+    world::register_method(ctx, "InputBinding", "Recalibrate", motion::recalibrate);
     fn action_event(
         lua: &Lua,
         ctx: &WorldRef,
