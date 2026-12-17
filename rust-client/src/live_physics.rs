@@ -1137,25 +1137,20 @@ fn read_node_assembly_linear_velocity(node: &ReadOnlyNode) -> Option<[f64; 3]> {
 }
 
 fn read_node_frame_source(node: &ReadOnlyNode) -> Option<(serde_json::Value, bool)> {
-    let cf = node.property("CFrame");
-    let pv = node.property("ReplicationPV");
-    match (cf, pv) {
-        (Some(cf), None) => extract_frame_value(cf).map(|v| (v, true)),
-        (None, Some(pv)) => extract_frame_value(pv).map(|v| (v, false)),
-        (None, None) => None,
-        (Some(cf), Some(pv)) => {
-            let rev = |key| node.metadata_u64("property_revisions", key).unwrap_or(0);
-            if rev("CFrame") > rev("ReplicationPV") {
-                extract_frame_value(cf)
-                    .map(|v| (v, true))
-                    .or_else(|| extract_frame_value(pv).map(|v| (v, false)))
-            } else {
-                extract_frame_value(pv)
-                    .map(|v| (v, false))
-                    .or_else(|| extract_frame_value(cf).map(|v| (v, true)))
-            }
-        }
+    let key = node.latest_key("CFrame", "ReplicationPV");
+    let other = if key == "CFrame" { "ReplicationPV" } else { "CFrame" };
+    let read = |name: &str| extract_frame_value(node.property(name)?)
+        .map(|frame| (frame, name == "CFrame"));
+    read(key).or_else(|| read(other))
+}
+
+/// Surface reads do not need velocities or other packet metadata.
+fn read_surface_pose(node: &ReadOnlyNode) -> Option<([f64; 3], [f64; 9])> {
+    let key = node.latest_key("CFrame", "ReplicationPV");
+    if let Some((position, Some(rotation))) = node.property_cframe_with_axes(key) {
+        return Some((position, rotation));
     }
+    weld_frame(read_node_frame(node)?)
 }
 
 fn read_node_frame(node: &ReadOnlyNode) -> Option<serde_json::Value> {
@@ -1472,9 +1467,17 @@ fn resolve_snapshot_parts(
             leg_height = hip + r6_leg.unwrap_or(0.);
         }
     }
-    let velocity = read_node_assembly_linear_velocity(&root_node)
-        .or_else(|| received_vector_ref(frame.get("decoded_velocities")?.get(0)))
-        .unwrap_or([0.0; 3]);
+    // A newer motion update supersedes the creation velocity. Never copy
+    // a discarded movement packet's speed onto a reliable teleport.
+    let packet_velocity = || received_vector_ref(frame.get("decoded_velocities")?.get(0));
+    let explicit_velocity = || read_node_assembly_linear_velocity(&root_node);
+    let velocity = if !cframe_won
+        && root_node.latest_key("AssemblyLinearVelocity", "ReplicationPV") == "ReplicationPV"
+    {
+        packet_velocity().or_else(explicit_velocity)
+    } else {
+        explicit_velocity().or_else(packet_velocity)
+    }.unwrap_or([0.; 3]);
     let workspace = received_workspace_id(view, &root)?.to_owned();
     let gravity =
         received::property(view, &workspace, "Gravity").and_then(|value| value.as_f64())?;
@@ -2157,7 +2160,7 @@ impl ColliderMemo {
     ) -> Option<SeatBase> {
         let direct = |id: &str| {
             let source = view.read_only_node(id)?;
-            let pose = weld_frame(read_node_frame(&source)?)?;
+            let pose = read_surface_pose(&source)?;
             Some(SeatBase { pose, source, origin: pose.0 })
         };
         let anchored = |id: &str| view.read_only_node(id)
@@ -2424,9 +2427,7 @@ fn part_collider(view: &WorldView, node: &rove_client_core::world::ReadOnlyNode)
         return None;
     }
     let anchored = read_node_bool_with_default(view, node, "Anchored") == Some(true);
-    let frame = read_node_frame(node)?;
-    let rotation = parse_frame_rotation(&frame)?;
-    let position = received_vector_ref(frame.get("position"))?;
+    let (position, rotation) = read_surface_pose(node)?;
     let size = read_node_vec3_with_default(view, node, "Size")?;
     let class = node.class_name();
     let part_type = (class == "Part")
@@ -2611,8 +2612,7 @@ fn welded_part_frames<'a>(
     };
     let pose = |id: &str| -> Option<([f64; 3], [f64; 9])> {
         let node = view.read_only_node(id)?;
-        let frame = read_node_frame(&node)?;
-        Some((received_vector_ref(frame.get("position"))?, parse_frame_rotation(&frame)?))
+        read_surface_pose(&node)
     };
     let mut roots: HashMap<&str, ([f64; 3], [f64; 9])> = HashMap::new();
     let mut queue = std::collections::VecDeque::new();
@@ -2850,8 +2850,8 @@ fn received_surfaces_near(
                 let start = surfaces.len();
                 let limit = 65_536 - unanchored.len();
                 let mesh = data["kind"] == "triangle_mesh";
-                let pose = read_node_cframe(&node).and_then(|(origin,rotation)| {
-                    Some((origin,rotation?,read_node_vec3_with_default(view,&node,"Size")?))
+                let pose = read_surface_pose(&node).and_then(|(origin,rotation)| {
+                    Some((origin,rotation,read_node_vec3_with_default(view,&node,"Size")?))
                 });
                 // Avoid allocating the full wedge set for a large remote mesh.
                 let oversized = mesh && data["triangles"].as_array()
@@ -3072,11 +3072,10 @@ fn received_surfaces_near(
             let inherited = placement.and_then(|&(root, _)| {
                 *hub_motion.entry(root).or_insert_with(|| {
                     let node = view.read_only_node(root)?;
-                    let frame = read_node_frame(&node)?;
-                    let origin = received_vector_ref(frame.get("position"))?;
+                    let (origin, rotation) = read_surface_pose(&node)?;
                     if let Some((key, _)) = parts.get_key_value(root) {
                         memo.floor_members.insert(key.clone(),FloorHub {
-                            pose:(origin,parse_frame_rotation(&frame)?),members:Vec::new(),
+                            pose:(origin,rotation),members:Vec::new(),
                         });
                     }
                     SurfaceMotion::received(view, &node, origin)
@@ -3783,7 +3782,7 @@ impl LocalPrediction {
                                     .iter().any(|key| fields.get(*key).is_some())
                                     && memo.parts.get(id).is_some_and(|part| part.floor_index != u32::MAX))
                                 || (memo.terrain_ids.iter().any(|t| t.as_ref()==id)
-                                    && ["Parent","CanCollide","CollisionGeometry","Size","size","CFrame","NetworkOwnerV3"]
+                                    && ["Parent","CanCollide","CollisionGeometry","Size","size","CFrame","ReplicationPV","NetworkOwnerV3"]
                                         .iter().any(|key| fields.get(*key).is_some()))
                                 || (fields.get("Parent").is_some() && memo.collider_parents.contains(id))) {
                                 self.cached_colliders = None;
@@ -6683,6 +6682,28 @@ mod tests {
     }
 
     #[test]
+    fn character_receipts_choose_current_velocity_and_reliable_pose_on_ties() {
+        use serde_json::json;
+        let mut world = received_world(7.);
+        for (seq, fields, x, speed) in [
+            (11, json!({"AssemblyLinearVelocity":[1,0,0]}), 0., 1.),
+            (12, json!({"ReplicationPV":{"position":[2,2,0],"rotation":1,
+                "decoded_velocities":[[3,0,0],[0,0,0]]}}), 2., 3.),
+            (13, json!({"AssemblyLinearVelocity":[4,0,0]}), 2., 4.),
+            (14, json!({"CFrame":{"position":[5,2,0],"rotation_id":2},
+                "ReplicationPV":{"position":[9,2,0],"rotation":1,"decoded_velocities":[[6,0,0],[0,0,0]]},
+                "AssemblyLinearVelocity":[7,0,0]}), 5., 7.),
+        ] {
+            world.apply_delta(&json!({"version":1,"delta":true,"sequence":seq,"actions":[
+                {"kind":"set","sequence":seq,"id":"1:6","fields":fields}
+            ]})).unwrap();
+            let snap = received_snapshot(&world.view(), &test_parents(), "1:2", 42, 7, true, 1.).unwrap();
+            assert_eq!(snap.body.center[0], x, "sequence {seq}");
+            assert_eq!(snap.body.velocity[0], speed, "sequence {seq}");
+        }
+    }
+
+    #[test]
     fn received_character_snapshot_drives_detached_prediction() {
         let world = received_world(7.0);
         let snapshot =
@@ -8281,6 +8302,9 @@ mod tests {
             ("Part",json!({}),json!({"CFrame":{"position":[100,-1,0],"rotation_id":2}}),true),
             ("Part",json!({"CFrame":{"position":[100,-1,0],"rotation_id":2}}),
                 json!({"ReplicationPV":{"position":[0,-1,0],"rotation_id":2}}),false),
+            ("Part",json!({"CFrame":{"position":[100,-1,0],"rotation_id":2}}),
+                json!({"CFrame":{"position":[0,-1,0],"rotation_id":2},
+                    "ReplicationPV":{"position":[100,-1,0],"rotation":1}}),false),
             ("Part",json!({"CFrame":{"position":[8,-1,0],"rotation_id":2}}),
                 json!({"CFrame":{"$cframe":{"position":[8,-1,0],"rotation_id":32}}}),true),
         ] {
@@ -8661,6 +8685,34 @@ mod tests {
             assert_eq!(p.simulator.as_ref().unwrap().surfaces.len(),2);
         }
         assert_eq!(p.collider_builds,3);
+    }
+
+    #[test]
+    fn scaled_terrain_faces_follow_movement_in_cached_prediction() {
+        use serde_json::json;
+        let mut source = received_world(7.).to_snapshot();
+        let nodes = source["nodes"].as_array_mut().unwrap();
+        nodes.retain(|n| n["id"] != "1:7");
+        nodes.push(json!({"id":"1:99","class_name":"Terrain","parent":"1:4",
+            "properties":{"Size":[4,2,4],"CFrame":{"position":[2,1,0],"rotation_id":2},
+                "CollisionGeometry":{"kind":"triangle_mesh","local_scaled":true,
+                    "vertices":[[0,0,0],[1,1,0],[0,0,1]],"material":256,"triangles":[[2,1,0]]}}}));
+        let mut world = rove_client_core::world::WorldStore::from_snapshot(&source).unwrap();
+        let mut prediction = LocalPrediction::default();
+        let parents = test_parents();
+        for (time, x) in [(1.,3.), (1.02,23.)] {
+            if time > 1. {
+                let actions = json!([{"kind":"set","sequence":11,"id":"1:99",
+                    "fields":{"ReplicationPV":{"position":[22,1,0],"rotation":1}}}]);
+                world.apply_delta(&json!({"version":1,"delta":true,"sequence":11,"actions":actions})).unwrap();
+                prediction.observe_replication(&make_session_record(131,11,actions));
+            }
+            prediction.advance(&world.view(),&parents,"1:2",42,7,true,&[],time).unwrap();
+            let surfaces = &prediction.simulator.as_ref().unwrap().surfaces;
+            let ray = |x| surfaces.raycast([x,6.,1.],[0.,-1.,0.],10.,&mut Vec::new());
+            assert!((ray(x).unwrap().position[1] - 1.5).abs() < 1e-6);
+            assert!(ray(26. - x).is_none());
+        }
     }
 
     #[test]
