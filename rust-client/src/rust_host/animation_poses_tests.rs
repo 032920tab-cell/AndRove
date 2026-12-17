@@ -288,6 +288,57 @@ fn start_blend_for(lua: &Lua, player: bool) {
 }
 
 #[test]
+fn graph_markers_follow_active_inputs_in_normalized_time_order() {
+    let (lua,ctx)=setup();
+    start_blend_for(&lua,false);
+    for (name,length,at) in [("Idle",2.,0.125),("Walk",2.,0.75),("Run",4.,1.)] {
+        let mut data=clip(4.);
+        data["length"]=json!(length);
+        data["keyframes"][1]["time"]=json!(length);
+        data["keyframes"].as_array_mut().unwrap().insert(1,json!({
+            "time":at,"name":name,"poses":[],"markers":[{"name":"Step","value":name}]
+        }));
+        complete(&lua,name,data);
+    }
+    lua.load(r#"
+        movement:SetParameter("Travel",.75)
+        marks={}
+        movement:GetMarkerReachedSignal("Step"):Connect(function(v) table.insert(marks,v) end)
+    "#).exec().unwrap();
+    let sched=lua.app_data_ref::<scheduler::SchedulerRef>().unwrap().clone();
+    let advance=|dt| {
+        step(&lua,&ctx,dt);
+        let report=scheduler::step(&lua,&sched,std::time::Instant::now(),std::time::Duration::from_secs(1));
+        assert!(report.errors.is_empty(),"{report:?}");
+    };
+    advance(1.);
+    lua.load(r#"
+        assert(table.concat(marks,",")=="Run,Walk",table.concat(marks,","))
+        marks={}
+        movement:AdjustSpeed(-1)
+    "#).exec().unwrap();
+    advance(0.75);
+    lua.load(r#"
+        assert(table.concat(marks,",")=="Walk,Run")
+        marks={}
+        movement:SetParameter("Travel",.5)
+        movement:AdjustSpeed(1)
+    "#).exec().unwrap();
+    advance(0.75);
+    lua.load("assert(table.concat(marks,',')=='Walk')").exec().unwrap();
+    lua.load(r#"
+        marks={}
+        movement.Looped=true
+        movement.TimePosition=1.875
+        movement:SetParameter("Travel",.75)
+    "#).exec().unwrap();
+    advance(0.625);
+    lua.load("assert(table.concat(marks,',')=='Run')").exec().unwrap();
+    advance(0.25);
+    lua.load("assert(table.concat(marks,',')=='Run,Walk')").exec().unwrap();
+}
+
+#[test]
 fn separated_joint_velocities_match_blend_weights_and_graph_speed() {
     let (lua,ctx)=setup();
     start_blend_for(&lua,false);

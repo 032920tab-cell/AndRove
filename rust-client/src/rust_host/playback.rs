@@ -2351,14 +2351,50 @@ fn fire_animation_frames(
     lua: &Lua,
     ctx: &WorldRef,
     t: &TrackState,
-    clip: &animation_clip::Clip,
+    timeline: &animation_clip::Clip,
+    clips: &HashMap<String, Rc<animation_clip::Clip>>,
+    length: f64,
     from: f64,
     to: f64,
     forward: bool,
     include_start: bool,
     work: &mut usize,
 ) -> mlua::Result<()> {
-    for frame in crossed_frames(clip.keyframes(), from, to, forward, include_start) {
+    let Some(blend) = t.graph_source.as_ref().and_then(|g| g.blend.as_ref()) else {
+        for frame in crossed_frames(timeline.keyframes(), from, to, forward, include_start) {
+            fire_animation_frame(lua, ctx, t, frame, work)?;
+        }
+        return Ok(());
+    };
+    let sources = blend.samples(t.parameters.as_deref());
+    // Merge the two sorted event streams without collecting a frame list.
+    // The blend uses normalized phase, just like joint and facial sampling.
+    let [mut left, mut right] = sources.map(|(id, weight)| {
+        let clip = (weight > 0.).then(|| clips.get(id)).flatten();
+        let duration = clip.and_then(|c| c["length"].as_f64()).unwrap_or(length);
+        let local = |time| if duration == length { time } else { time / length * duration };
+        let frames = clip.filter(|_| duration > 0.).map_or(&[][..], |c| c.keyframes());
+        crossed_frames(frames, local(from), local(to), forward, include_start)
+            .map(move |frame| (frame.time / duration, frame)).peekable()
+    });
+    loop {
+        let take_left = match (left.peek(), right.peek()) {
+            (Some((a,_)), Some((b,_))) => if forward { a <= b } else { a >= b },
+            (Some(_), None) => true,
+            (None, Some(_)) => false,
+            (None, None) => break,
+        };
+        let (_, frame) = if take_left { left.next() } else { right.next() }.unwrap();
+        fire_animation_frame(lua, ctx, t, frame, work)?;
+    }
+    Ok(())
+}
+
+fn fire_animation_frame(
+    lua: &Lua, ctx: &WorldRef, t: &TrackState,
+    frame: &animation_clip::KeyframeMeta, work: &mut usize,
+) -> mlua::Result<()> {
+    {
         *work += 1;
         if *work > 100_000 {
             return Err(err("animation timeline event budget exceeded"));
@@ -3826,6 +3862,8 @@ fn advance_tracks(
                 ctx,
                 &t,
                 clip,
+                clips,
+                length,
                 t.position,
                 end,
                 forward,
