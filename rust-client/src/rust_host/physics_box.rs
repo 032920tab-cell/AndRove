@@ -72,6 +72,15 @@ pub(super) fn clip(poly: &mut [V; 10], count: usize, normal: V, limit: f64) -> u
 // separate. The pressure centroid may lie in the gap between two feet.
 pub(super) fn mesh_pair_face(source:&geometry::FixedGeometry,target:&geometry::FixedGeometry,
     point:V,normal:V)->summaries::Face {
+    translated_mesh_pair_face(source,target,point,normal,[0.;3])
+}
+
+// Work relative to the contact point in each pose. This translates
+// the contact plane back to the start without copying mesh vertices.
+pub(super) fn translated_mesh_pair_face(
+    source: &geometry::FixedGeometry, target: &geometry::FixedGeometry,
+    point: V, normal: V, translation: V,
+) -> summaries::Face {
     let fallback=summaries::Face{point,normal,area:0.,length:0.};
     let mut fixed=Vec::new();
     for tri in target.contact_triangles(point,normal) {
@@ -82,8 +91,9 @@ pub(super) fn mesh_pair_face(source:&geometry::FixedGeometry,target:&geometry::F
     let mut budget=65536usize;
     let mut area=0.;
     let mut moment=[0.;3];
-    for tri in source.contact_triangles(point,scale3(normal,-1.)) {
-        let tri=tri.map(|p|sub3(p,point));
+    let start_point = sub3(point,translation);
+    for tri in source.contact_triangles(start_point,scale3(normal,-1.)) {
+        let tri=tri.map(|p|sub3(p,start_point));
         if tri.iter().any(|&p|dot3(p,normal).abs()>2e-6) {continue;}
         if budget<fixed.len() {return fallback;}
         budget-=fixed.len();

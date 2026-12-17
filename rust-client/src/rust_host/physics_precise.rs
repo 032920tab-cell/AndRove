@@ -417,6 +417,25 @@ pub(super) fn dynamic(a: &SimulatedAssembly, b: &SimulatedAssembly) -> bool {
 }
 
 #[test]
+fn compound_mesh_landing_clips_both_feet_at_impact_and_recovery() {
+    let rect = |lo:f64,hi:f64,y:f64| (0..8).map(|i| [
+        if i&1==0 {lo} else {hi}, if i&2==0 {0.} else {y},
+        if i&4==0 {-1.} else {1.}
+    ]).collect::<Vec<_>>();
+    let feet = geometry::FixedGeometry::from_hulls(vec![rect(-4.,-2.,1.),rect(1.,4.,1.)]);
+    let deck = geometry::FixedGeometry::from_hulls(vec![rect(-3.,3.,-1.)]);
+    for (height,dir) in [(6.,[0.,-1.,0.]),(-0.2,[0.;3]),(-0.2,[0.,-1.,0.])] {
+        let pose = Solid { position:[0.,height,0.],rotation:IDENTITY_ROT,size:[8.,1.,2.],shape:1 };
+        let (travel,face,depth) = mesh_cast(&feet,&pose,&deck,dir,8.).unwrap();
+        assert!((travel-height.max(0.)).abs()<1e-6);
+        assert!((depth-(-height).max(0.)).abs()<1e-6);
+        assert!((face.area-6.).abs()<1e-6,"area {} at {height}",face.area);
+        assert!(len3(sub3(face.point,[0.5,0.,0.]))<1e-6,"{:?}",face.point);
+        assert!(len3(sub3(face.normal,[0.,1.,0.]))<1e-6);
+    }
+}
+
+#[test]
 fn swept_box_mesh_reports_clipped_patch_at_impact() {
     let cube = |offset: f64| geometry::FixedGeometry::from_hulls(vec![(0..8).map(|i| [
         offset + if i & 1 == 0 { -1. } else { 1. },
@@ -487,17 +506,23 @@ pub(super) fn mesh_cast(
         let mut start = *pose;
         start.position = sub3(start.position, scale3(dir, retreat));
         let source = local.at_pose(&start);
-        if dir == [0.; 3] {
+        let recovery = || {
             let (point,normal,depth) = source.hull_exit(target)?;
-            return Some((0.,summaries::Face { point,normal,area:0.,length:0. },depth));
+            let face = box_contact::translated_mesh_pair_face(
+                &source,target,point,normal,scale3(normal,depth),
+            );
+            Some((0.,face,depth))
+        };
+        if dir == [0.; 3] {
+            return recovery();
         }
         let (d, point, normal) = source
             .sweep_mesh(target, scale3(dir, distance + retreat))
             .ok()??;
         if normal == [0.; 3] {
             if retreat == 0. {
-                if let Some((point,normal,depth)) = source.hull_exit(target) {
-                    return Some((0.,summaries::Face { point,normal,area:0.,length:0. },depth));
+                if let Some(hit) = recovery() {
+                    return Some(hit);
                 }
             }
             continue;
@@ -507,12 +532,9 @@ pub(super) fn mesh_cast(
             return None;
         }
         let travel = d - retreat;
-        let face = summaries::Face {
-            point,
-            normal,
-            area: 0.,
-            length: 0.,
-        };
+        let face = box_contact::translated_mesh_pair_face(
+            &source,target,point,normal,scale3(dir,d),
+        );
         return Some((travel.max(0.), face, (-travel).max(0.) * closing));
     }
     None

@@ -1247,19 +1247,20 @@ pub(super) fn mesh_pair_contact(p:&Solid,source:&geometry::FixedGeometry,target:
     let axis=target.surface_from(p.position,&mut 0).map_or([0.,1.,0.],|v|v.0);
     for retreat in [1e-4,0.05] {
         let probe=Solid{position:add3(p.position,scale3(axis,retreat)),..*p};
-        let Some((travel,point,n))=source.at_pose(&probe)
+        let posed = source.at_pose(&probe);
+        let Some((travel,point,n))=posed
             .sweep_mesh(target,scale3(axis,-retreat-2e-6)).ok()? else { break };
         let cosine=dot3(axis,n);
         if cosine<=1e-7 {continue;}
         let depth=(retreat-travel)*cosine;
-        let corrected=Solid{position:add3(p.position,scale3(n,depth)),..*p};
-        return Some((box_contact::mesh_pair_face(&source.at_pose(&corrected),target,point,n),depth));
+        let shift = sub3(scale3(n,depth),scale3(axis,retreat));
+        return Some((box_contact::translated_mesh_pair_face(&posed,target,point,n,shift),depth));
     }
     // A short probe can start inside the other hull or miss an
     // off-center contact. Recover the actual separating face instead.
-    let (point,n,depth) = source.at_pose(p).hull_exit(target)?;
-    let corrected = Solid { position:add3(p.position,scale3(n,depth)), ..*p };
-    Some((box_contact::mesh_pair_face(&source.at_pose(&corrected),target,point,n),depth))
+    let posed = source.at_pose(p);
+    let (point,n,depth) = posed.hull_exit(target)?;
+    Some((box_contact::translated_mesh_pair_face(&posed,target,point,n,scale3(n,depth)),depth))
 }
 
 pub(super) fn moving_mesh_contact(p:&Solid,mesh:&geometry::FixedGeometry,other:&Solid)
