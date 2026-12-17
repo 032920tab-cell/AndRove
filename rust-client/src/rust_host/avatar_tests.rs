@@ -22,6 +22,36 @@ fn setup() -> (Lua, WorldRef, scheduler::SchedulerRef) {
 }
 
 #[test]
+fn starter_layered_clothing_preserves_loaded_mode_and_validates_changes() {
+    let (lua, ctx, _) = setup();
+    let starter: Value = lua.load(r#"
+        starter=game:GetService("StarterPlayer")
+        modes=Enum.LoadCharacterLayeredClothing
+        assert(starter:GetLoadCharacterLayeredClothing()==modes.Default)
+        return starter
+    "#).eval().unwrap();
+    let id = world::instance_id(&starter).unwrap();
+    let stored = json!({"$enum":{"type":LAYERED_MODE,"name":"Disabled"}});
+    world::set_engine_property(&ctx, &id, LAYERED_MODE, stored, None).unwrap();
+    lua.load("assert(starter:GetLoadCharacterLayeredClothing()==modes.Disabled)").exec().unwrap();
+    world::set_engine_property(&ctx, &id, LAYERED_MODE, json!(2), None).unwrap();
+    lua.load(r##"
+        assert(starter:GetLoadCharacterLayeredClothing()==modes.Enabled)
+        assert(select("#",starter:SetLoadCharacterLayeredClothing(modes.Disabled))==0)
+        assert(starter:GetLoadCharacterLayeredClothing()==modes.Disabled)
+        for _,bad in {true, 42, "Unknown", Enum.Material.Plastic} do
+            assert(not pcall(function() starter:SetLoadCharacterLayeredClothing(bad) end))
+        end
+        assert(not pcall(function() starter:SetLoadCharacterLayeredClothing() end))
+        assert(starter:GetLoadCharacterLayeredClothing()==modes.Disabled)
+        starter:SetLoadCharacterLayeredClothing("Default")
+        assert(starter:GetLoadCharacterLayeredClothing()==modes.Default)
+        starter:SetLoadCharacterLayeredClothing(2)
+        assert(starter:GetLoadCharacterLayeredClothing()==modes.Enabled)
+    "##).exec().unwrap();
+}
+
+#[test]
 fn catalog_clothing_is_typed_and_bad_download_preserves_current_appearance() {
     use crate::animation_assets::{AnimationBackend, AssetError};
     use std::sync::Arc;
