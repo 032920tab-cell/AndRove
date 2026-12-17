@@ -2066,6 +2066,7 @@ impl FixedGeometry {
 
     pub(in crate::rust_host) fn mesh_gap(
         &self, other: &Self, reach: f64, work: &mut usize,
+        travel: Option<&dyn Fn(f64,V3)->f64>,
     ) -> mlua::Result<Option<(f64, f64, V3, V3)>> {
         let mut best = None;
         let mut margin = reach;
@@ -2088,6 +2089,7 @@ impl FixedGeometry {
                 }
                 let n = scale3(closest.delta, 1. / closest.distance);
                 let gap = dot3(n, support(scale3(n, -1.)).delta).max(0.);
+                let gap = travel.map_or(gap,|budget| budget(gap,n));
                 if gap <= margin {
                     margin = gap;
                     best = Some((gap, closest.distance, closest.target, n));
@@ -2626,6 +2628,7 @@ impl FixedGeometry {
     pub(in crate::rust_host) fn motion_gap(
         &self, part: &PosedPrimitive, reach: f64, work: &mut usize,
         spin: Option<(V3, V3, V3, f64, (f64, f64))>,
+        travel: Option<&dyn Fn(f64,V3)->f64>,
     ) -> mlua::Result<Option<(f64, f64, V3, V3)>> {
         let body = Self::source(part);
         let moving = body.piece(0);
@@ -2694,6 +2697,7 @@ impl FixedGeometry {
                     }
                 }
             }
+            let gap = travel.map_or(gap,|budget| budget(gap,normal));
             if gap <= margin {
                 margin = gap;
                 best = Some((gap, closest.distance, closest.target, normal));
