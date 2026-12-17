@@ -2744,7 +2744,7 @@ fn received_surfaces_near(
                 if !entry.record.is(&node) {
                     entry.collider = MemoCollider::of(part_collider(view, &node));
                     entry.record = node.record_mark();
-                } else {
+                } else if !entry.welded_floor {
                     old_index = entry.floor_index;
                 }
                 entry.stamp = stamp;
@@ -2781,8 +2781,9 @@ fn received_surfaces_near(
             let in_workspace = workspace.is_none_or(|ws| is_descendant_memo(view, node.id(), ws, &mut in_workspace_known));
             if !in_character && in_workspace && surfaces.len() + unanchored.len() < 65_536 {
                 if node.has_property("PhysicalConfigData") {
-                    // A welded pose can change without touching this record.
-                    let reuse = if anchored && previous.is_some() {
+                    // An unchanged loose part has a stable pose too, unless
+                    // it was welded last build or acquires a weld below.
+                    let reuse = if previous.is_some() {
                         memo.mesh_floors.get(&old_index).map(|m| (old_index,m.1.clone()))
                     } else { None };
                     mesh_parts.push((node.shared_id(),reuse));
@@ -2904,7 +2905,7 @@ fn received_surfaces_near(
         if index == u32::MAX { continue; }
         let parent = surfaces[index as usize];
         let start = surfaces.len();
-        if let (Some(world),Some((old,range))) = (&previous,reuse) {
+        if let (Some(world),Some((old,range))) = (&previous,reuse.filter(|_| !part.welded_floor)) {
             if start + range.len() > 65_536 { continue; }
             surfaces[index as usize] = *world.collider(old);
             surfaces.extend(range.map(|i| *world.collider(i)));
@@ -7621,6 +7622,87 @@ mod tests {
                 {"kind":"set","sequence":12,"id":"1:302","fields":{"Enabled":false}}
             ]})).unwrap();
             check(&world, [30.,4.,0.], [2.,0.5,0.5]);
+        }
+    }
+
+    #[test]
+    #[ignore = "manual collision rebuild timing"]
+    fn benchmark_mesh_floor_reuse() {
+        use serde_json::json;
+        let mut parents = test_parents();
+        parents.insert("MeshPart".into(),"BasePart".into());
+        for anchored in [true,false] {
+            let mut source = received_world(7.).to_snapshot();
+            let nodes = source["nodes"].as_array_mut().unwrap();
+            let config = crate::physical_config::tests::platform_hex(5);
+            for i in 0..128 {
+                nodes.push(json!({"id":format!("mesh{i}"),"class_name":"MeshPart","parent":"1:4",
+                    "properties":{"Anchored":anchored,"CanCollide":true,"Size":[24,2,4],
+                        "CFrame":{"position":[i%16*30,5,i/16*10],"rotation_id":2},
+                        "PhysicalConfigData":{"$bytes_hex":config}}}));
+            }
+            let store = rove_client_core::world::WorldStore::from_snapshot(&source).unwrap();
+            let view = store.view();
+            let mut memo = ColliderMemo::default();
+            let build = |memo:&mut ColliderMemo| {
+                let (surfaces,_) = received_surfaces_memo(&view,&parents,None,None,None,memo);
+                memo.finish_world(surfaces)
+            };
+            let mut world = build(&mut memo);
+            let mut times = [Vec::new(),Vec::new()];
+            for i in 0..20 {
+                let cached = (i+i/2)%2;
+                if cached==0 { memo.previous_world = std::sync::Weak::new(); }
+                let start = std::time::Instant::now();
+                let next = build(&mut memo);
+                times[cached].push(start.elapsed().as_micros());
+                assert_eq!(next.len(),world.len());
+                world = next;
+            }
+            let [baseline,cached] = times.map(|mut t| { t.sort_unstable(); (t[4]+t[5])/2 });
+            eprintln!("anchored={anchored} shapes={} baseline_us={baseline} cached_us={cached} hits={}",
+                world.len(),memo.mesh_reuses);
+        }
+    }
+
+    #[test]
+    fn loose_mesh_cache_respects_weld_creation_and_release() {
+        use serde_json::json;
+        let mut source = received_world(7.).to_snapshot();
+        source["nodes"].as_array_mut().unwrap().push(json!({
+            "id":"1:8","class_name":"MeshPart","parent":"1:4","properties":{
+                "Anchored":false,"CanCollide":true,"Size":[24,2,4],
+                "CFrame":{"position":[0,5,0],"rotation_id":2},
+                "PhysicalConfigData":{"$bytes_hex":crate::physical_config::tests::platform_hex(5)}
+            }
+        }));
+        let mut world = rove_client_core::world::WorldStore::from_snapshot(&source).unwrap();
+        let mut parents = test_parents();
+        parents.insert("MeshPart".into(),"BasePart".into());
+        let mut memo = ColliderMemo::default();
+        let build = |memo:&mut ColliderMemo, world:&rove_client_core::world::WorldStore| {
+            let (surfaces,_) = received_surfaces_memo(&world.view(),&parents,None,None,None,memo);
+            memo.finish_world(surfaces)
+        };
+        let mut current = build(&mut memo,&world);
+        for (seq, action, hits) in [
+            (11,json!({"kind":"set","id":"1:7","fields":{"Name":"base"}}),1),
+            (12,json!({"kind":"create","node":{"id":"1:9","class_name":"WeldConstraint","parent":"1:4",
+                "properties":{"Part0Internal":{"$ref":"1:7"},"Part1Internal":{"$ref":"1:8"},
+                    "CFrame0":{"position":[40,4,0],"rotation_id":2}}}}),1),
+            (13,json!({"kind":"remove","id":"1:9"}),1),
+            (14,json!({"kind":"set","id":"1:7","fields":{"Name":"floor"}}),2),
+        ] {
+            let mut action = action;
+            action["sequence"] = json!(seq);
+            world.apply_delta(&json!({"version":1,"delta":true,"sequence":seq,"actions":[action]})).unwrap();
+            let next = build(&mut memo,&world);
+            assert_eq!(memo.mesh_reuses,hits,"{seq}");
+            let fresh = build(&mut ColliderMemo::default(),&world);
+            assert_eq!(next.len(),fresh.len());
+            for i in 0..next.len() as u32 { assert_eq!(next.collider(i),fresh.collider(i)); }
+            assert_eq!(current.collider(1)==next.collider(1),matches!(seq,11|14));
+            current = next;
         }
     }
 
