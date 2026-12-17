@@ -829,12 +829,28 @@ impl ListenerIndex {
 }
 
 pub(crate) fn attachment_part<'a>(view: &'a WorldView, id: &'a str) -> Option<&'a str> {
+    attachment_owner(view, id, |_| {}).flatten()
+}
+
+// Containers without a frame contribute no transform. Use the same boundary
+// rules for scene indexing, hinge readiness, and live pose composition.
+// None means incomplete ancestry; Some(None) is a known inactive endpoint.
+pub(crate) fn attachment_owner<'a>(
+    view: &'a WorldView, id: &'a str, mut visit: impl FnMut(&'a str),
+) -> Option<Option<&'a str>> {
     let mut cursor = id;
     for depth in 0..256 {
-        match view.class_name(cursor)? {
-            "Attachment" | "Bone" => cursor = view.parent(cursor)?,
-            _ => return (depth > 0).then_some(cursor),
+        let class = view.class_name(cursor)?;
+        if matches!(class, "Attachment" | "Bone") {
+            visit(cursor);
+        } else if depth == 0 {
+            return Some(None);
+        } else if crate::rust_host::world::class_is_a_pub(class, "BasePart") {
+            return Some(Some(cursor));
+        } else if crate::rust_host::joint_graph::attachment_boundary(class) {
+            return Some(None);
         }
+        cursor = view.parent(cursor)?;
     }
     None
 }
@@ -848,20 +864,18 @@ pub(crate) fn attachment_frame_ready(view:&WorldView,id:&str) -> bool {
 
 fn attachment_pose(view: &WorldView, id: &str, part: &str) -> Option<crate::character_contacts::Frame> {
     use crate::character_contacts::{mul, parse_frame};
-    let mut pose = ([0.;3], rove_client_core::physics::IDENTITY_ROTATION);
-    let mut cursor = id;
-    for _ in 0..256 {
-        if cursor == part { return Some(pose); }
-        if view.class_name(cursor) == Some("Bone") {
-            if let Some(v) = view.get_property(cursor,"Transform") {
-                pose = mul(&parse_frame(&v)?, &pose);
+    let mut pose = Some(([0.;3], rove_client_core::physics::IDENTITY_ROTATION));
+    let owner = attachment_owner(view, id, |cursor| {
+        pose = pose.and_then(|mut p| {
+            if view.class_name(cursor) == Some("Bone") {
+                if let Some(v) = view.get_property(cursor,"Transform") {
+                    p = mul(&parse_frame(&v)?, &p);
+                }
             }
-        }
-        let rest = field(view,cursor,"CFrame")?;
-        pose = mul(&parse_frame(&rest)?, &pose);
-        cursor = view.parent(cursor)?;
-    }
-    None
+            Some(mul(&parse_frame(&field(view,cursor,"CFrame")?)?, &p))
+        });
+    })?;
+    if owner == Some(part) { pose } else { None }
 }
 
 pub(crate) fn kinematic(view:&WorldView,id:&str) -> bool {

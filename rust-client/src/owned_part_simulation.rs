@@ -1839,6 +1839,37 @@ mod scene_cache_tests {
     }
 
     #[test]
+    fn received_joint_crosses_folders_but_not_independent_frames() {
+        let parents = HashMap::from([("Part".into(),"BasePart".into()),
+            ("RodConstraint".into(),"Constraint".into())]);
+        for class in ["Folder","Configuration","Model","Camera"] {
+            let store = created(json!([
+                {"id":"ws","class_name":"Workspace","properties":{}},
+                {"id":"bob","class_name":"Part","parent":"ws","properties":{"Mass":2.}},
+                {"id":"base","class_name":"Part","parent":"ws","properties":{"Anchored":true,
+                    "CFrame":{"position":[4,0,0],"rotation_id":2}}},
+                {"id":"a","class_name":"Attachment","parent":"bob","received_creation_complete":true,"properties":{}},
+                {"id":"bone","class_name":"Bone","parent":"base","properties":{
+                    "CFrame":{"position":[0,1,0],"rotation_id":2},
+                    "Transform":{"position":[0,2,0],"rotation_id":2}}},
+                {"id":"holder","class_name":class,"parent":"bone","properties":{}},
+                {"id":"b","class_name":"Attachment","parent":"holder","properties":{
+                    "CFrame":{"position":[0,0,3],"rotation_id":2}}},
+                {"id":"joint","class_name":"RodConstraint","parent":"ws","received_creation_complete":true,
+                    "properties":{"Enabled":true,"Attachment0":{"$ref":"a"},"Attachment1":{"$ref":"b"},"Length":5.}}
+            ]));
+            let scene = Scene::build(&store.view(),&parents);
+            let loads = scene.loads(&store.view(),"bob",[2.;3]).unwrap();
+            if matches!(class,"Folder"|"Configuration") {
+                assert_eq!(loads.positions.len(),1,"{class}");
+                assert_eq!(loads.positions[0].target,[4.,3.,3.],"{class}");
+            } else {
+                assert!(loads.positions.is_empty(),"{class}");
+            }
+        }
+    }
+
+    #[test]
     fn owned_joint_waits_for_late_pose_but_ignores_inactive_links() {
         for class in ["RodConstraint","RopeConstraint","SpringConstraint","PlaneConstraint",
             "BallSocketConstraint","UniversalConstraint","TorsionSpringConstraint",

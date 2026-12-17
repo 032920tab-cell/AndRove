@@ -363,9 +363,10 @@ fn rigid_links_follow_container_membership_and_ignore_self_connections() {
 
 #[test]
 fn inactive_hinges_do_not_freeze_independent_parts() {
-    for (parent,other) in [("workspace","bone"),("workspace","other_world_part"),("other_world","1:8")] {
+    for (parent,other) in [("workspace","bone"),("workspace","other_world_part"),("other_world","1:8"),
+        ("workspace","model"),("workspace","camera")] {
         let mut store = world();
-        store.apply_delta(&json!({"version":1,"delta":true,"sequence":17,"actions":[
+        store.apply_delta(&json!({"version":1,"delta":true,"sequence":19,"actions":[
             {"sequence":11,"kind":"create","node":{"id":"other_world","class_name":"Workspace","properties":{}}},
             {"sequence":12,"kind":"create","node":{"id":"other_world_part","class_name":"Part","parent":"other_world","properties":{}}},
             {"sequence":13,"kind":"create","node":{"id":"1:8","class_name":"Part","parent":"workspace","properties":{}}},
@@ -373,7 +374,9 @@ fn inactive_hinges_do_not_freeze_independent_parts() {
             {"sequence":15,"kind":"create","node":{"id":"a","class_name":"Attachment","parent":"1:7","properties":{}}},
             {"sequence":16,"kind":"create","node":{"id":"b","class_name":"Attachment","parent":other,"properties":{}}},
             {"sequence":17,"kind":"create","node":{"id":"joint","class_name":"HingeConstraint","parent":parent,
-                "properties":{"Attachment0":{"$ref":"a"},"Attachment1":{"$ref":"b"}}}}
+                "properties":{"Attachment0":{"$ref":"a"},"Attachment1":{"$ref":"b"}}}},
+            {"sequence":18,"kind":"create","node":{"id":"model","class_name":"Model","parent":"1:8","properties":{}}},
+            {"sequence":19,"kind":"create","node":{"id":"camera","class_name":"Camera","parent":"1:8","properties":{}}}
         ]})).unwrap();
         let mut model = OwnedPartPoses::default();
         model.observe(&[intent()]);
@@ -386,15 +389,16 @@ fn inactive_hinges_do_not_freeze_independent_parts() {
 #[test]
 fn hinge_membership_tracks_late_nested_attachment_frames() {
     let mut store = world();
-    store.apply_delta(&json!({"version":1,"delta":true,"sequence":15,"actions":[
+    store.apply_delta(&json!({"version":1,"delta":true,"sequence":16,"actions":[
         {"sequence":11,"kind":"create","node":{"id":"1:8","class_name":"Part","parent":"workspace","properties":{}}},
         {"sequence":12,"kind":"create","node":{"id":"bone","class_name":"Bone","parent":"1:7","properties":{}}},
-        {"sequence":13,"kind":"create","node":{"id":"socket","class_name":"Attachment","parent":"bone",
+        {"sequence":13,"kind":"create","node":{"id":"socket","class_name":"Attachment","parent":"folder",
             "properties":{"CFrame":{"position":[0,0,0],"rotation_id":2}}}},
         {"sequence":14,"kind":"create","node":{"id":"other","class_name":"Attachment","parent":"1:8",
             "properties":{"CFrame":{"position":[0,0,0],"rotation_id":2}}}},
         {"sequence":15,"kind":"create","node":{"id":"hinge","class_name":"HingeConstraint","parent":"workspace",
-            "properties":{"Attachment0":{"$ref":"socket"},"Attachment1":{"$ref":"other"}}}}
+            "properties":{"Attachment0":{"$ref":"socket"},"Attachment1":{"$ref":"other"}}}},
+        {"sequence":16,"kind":"create","node":{"id":"folder","class_name":"Folder","parent":"bone","properties":{}}}
     ]})).unwrap();
     let mut model = OwnedPartPoses::default();
     let schema = parents();
@@ -402,7 +406,6 @@ fn hinge_membership_tracks_late_nested_attachment_frames() {
     assert!(model.topology.borrow().connected.contains("1:7"));
     let pose = json!({"position":[0,1,0],"rotation_id":2});
     for (seq,id,fields,ready) in [
-        (16,"1:8",json!({"CFrame":pose}),false),
         (17,"bone",json!({"CFrame":pose}),true),
         (18,"bone",json!({"Transform":{}}),false),
         (19,"bone",json!({"Transform":pose}),true),
