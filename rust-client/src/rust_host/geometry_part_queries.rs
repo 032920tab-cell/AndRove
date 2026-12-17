@@ -3446,12 +3446,6 @@ fn sweep_world(
                                     }
                                 }
                                 Some("triangle_mesh") => {
-                                    let material = data
-                                        .get("material")
-                                        .cloned()
-                                        .ok_or_else(|| {
-                                            err("Terrain hit material is unavailable")
-                                        })?;
                                     if skip_terrain_mesh(&data, cf.ignore_water) {
                                         continue;
                                     }
@@ -3472,7 +3466,8 @@ fn sweep_world(
                                                     motion.margin,
                                                 )
                                                 .to_aabb(CONTACT_EPS);
-                                            best = Some((hit, candidate, Some(material_value(&material)?)));
+                                            let material = terrain_mesh_material(&world, candidate, &data)?;
+                                            best = Some((hit, candidate, Some(material)));
                                         }
                                     }
                                 }

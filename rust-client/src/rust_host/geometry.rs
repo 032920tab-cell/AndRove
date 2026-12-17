@@ -3096,7 +3096,7 @@ pub(crate) struct RayPick<M = i64> {
 
 // Collision fidelity changes the test shape, not the hit material. Avoid
 // cloning a decoded triangle array just to read its material field.
-fn part_hit_material(world: &world::World, id: &str) -> mlua::Result<i64> {
+pub(super) fn part_hit_material(world: &world::World, id: &str) -> mlua::Result<i64> {
     let local = world::local_data(world, id);
     if let Some(value) = local.and_then(|n| n.local_overrides.get("Material")) {
         return material_value(value);
@@ -3181,6 +3181,12 @@ fn cast_ray_selected(
     }
 }
 
+pub(super) fn terrain_mesh_material(world: &world::World, id: &str, data: &Json) -> mlua::Result<i64> {
+    let raw = data.get("material").ok_or_else(|| err("Terrain hit material is unavailable"))?;
+    let code = material_value(raw)?;
+    Ok(terrain_materials::QuerySlots::read(world, id).snapshot_code(code))
+}
+
 // Filter only the received mesh. Sparse edits on the same Terrain may
 // contain solid surfaces, and voxel snapshots have per-cell materials.
 pub(super) fn skip_terrain_mesh(data: &Json, ignore_water: bool) -> bool {
@@ -3263,11 +3269,9 @@ fn ray_terrain(
                 let hit = ray_mesh(ctx, id, data, origin, direction, snap_limit, false,
                     blocked_origin, work)?;
                 hit.map(|(t, n)| {
-                    let material = match data.get("material") {
-                        Some(code) if code.is_i64() => json!({"$enum":{"type":"Material","value":code}}),
-                        Some(value) => value.clone(),
-                        None => Json::Null,
-                    };
+                    let material = terrain_mesh_material(world, id, data)
+                        .map(|code| json!({"$enum":{"type":"Material","value":code}}))
+                        .unwrap_or(Json::Null);
                     (t, n, material)
                 })
             }

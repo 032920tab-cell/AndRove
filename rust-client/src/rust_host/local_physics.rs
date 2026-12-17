@@ -17803,6 +17803,43 @@ mod tests {
     }
 
     #[test]
+    fn floor_material_on_received_mesh_follows_hit_material_and_local_override() {
+        let (lua, ctx, sched) = hero_with_map(vec![json!({
+            "id":"panel","class_name":"MeshPart","name":"Panel","parent":"ws","server_owned":true,
+            "properties":{"Anchored":true,"CanCollide":true,"CanQuery":true,
+                "CFrame":{"$cframe":{"position":[0,19,0],"rotation":[1,0,0,0,1,0,0,0,1]}},
+                "Size":{"$vector3":[64,2,24]},
+                "Material":{"$enum":{"type":"Material","value":1088}},
+                "CollisionGeometry":{"kind":"triangle_mesh","material":1280,
+                    "vertices":[[-32,20,-12],[-32,20,12],[32,20,12],[32,20,-12]],
+                    "triangles":[[0,1,2],[0,2,3]]}}
+        })]);
+        lua.load(r#"
+            workspace.Baseplate:Destroy()
+            h = workspace.Hero.Humanoid
+            workspace.Hero.HumanoidRootPart.CFrame = CFrame.new(0,28,0)
+            h.WalkSpeed = 1
+            h:Move(Vector3.zAxis)
+            function check(expected)
+                local v = Vector3.new
+                local ray = workspace:Raycast(v(8,25,0),v(0,-10,0))
+                assert(ray.Material == expected, tostring(ray.Material))
+                assert(h.FloorMaterial == expected, tostring(h.FloorMaterial))
+                local path = game:GetService("PathfindingService"):CreatePath({
+                    AgentCanJump=false, Costs={Grass=math.huge}
+                })
+                path:ComputeAsync(v(-20,22,6),v(20,22,6))
+                assert(path.Status == (if expected == Enum.Material.Grass then Enum.PathStatus.NoPath else Enum.PathStatus.Success),
+                    tostring(path.Status))
+            end
+        "#).exec().unwrap();
+        pump_frames(&lua, &ctx, &sched, 40, 1./60.);
+        lua.load("check(Enum.Material.Grass); workspace.Panel.Material = Enum.Material.Wood").exec().unwrap();
+        pump_frames(&lua, &ctx, &sched, 3, 1./60.);
+        lua.load("check(Enum.Material.Wood)").exec().unwrap();
+    }
+
+    #[test]
     fn humanoid_terrain_mesh_lands_on_faces_and_falls_through_gap() {
         for (x, floor) in [(-8, 20), (8, 18), (0, 0)] {
             let (lua, ctx, sched) = hero_with_map(vec![terrain_platforms(896)]);
@@ -17819,6 +17856,9 @@ mod tests {
                 local y = root.Position.Y
                 if floor == 0 then assert(y < 15, y)
                 else assert(math.abs(y - floor - 3) < .02, y) end
+                local mat = workspace.Hero.Humanoid.FloorMaterial
+                -- The gap leads to the test world's plastic baseplate.
+                assert(mat == (if floor == 0 then Enum.Material.Plastic else Enum.Material.Rock), tostring(mat))
             "#).exec().unwrap();
         }
     }

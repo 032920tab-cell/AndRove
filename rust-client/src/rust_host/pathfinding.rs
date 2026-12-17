@@ -1497,8 +1497,11 @@ impl NavWorld {
                 continue;
             }
 
-            let mat_name = read_prop_non_materializing(&world, id, cls, "Material")
-                .and_then(|v| material_name_from_json(&v));
+            let mesh = super::geometry::fixed_mesh(&world, id);
+            let mat_name = mesh.then(|| super::geometry::part_hit_material(&world, id).ok())
+                .flatten().and_then(|code| material_names().get(&code).cloned())
+                .or_else(|| read_prop_non_materializing(&world, id, cls, "Material")
+                    .and_then(|v| material_name_from_json(&v)));
             let label = modifier
                 .as_ref()
                 .map(|m| m.label.clone())
@@ -1523,7 +1526,7 @@ impl NavWorld {
                 }
             } else {
                 if solids.len() >= MAX_OBSTACLES_IN_QUERY { return None; }
-                if super::geometry::fixed_mesh(&world, id) {
+                if mesh {
                     pending_meshes.push((solids.len(), id));
                 }
                 solids.push(SolidObstacle {
@@ -1734,8 +1737,10 @@ impl NavWorld {
             Some("triangle_mesh") => {
                 // Water remains navigable subject to the agent's material cost.
                 if super::geometry::skip_terrain_mesh(&data, false) { return Some(()); }
-                let mat_name = data.get("material").and_then(material_name_from_json);
-                if mat_name.as_deref() == Some("Air") { return Some(()); }
+                let mat_name = super::geometry::terrain_mesh_material(&world, id, &data)
+                    .ok().and_then(|code| material_names().get(&code).map(String::as_str))
+                    .or_else(|| data["material"]["$enum"]["name"].as_str());
+                if mat_name == Some("Air") { return Some(()); }
                 let Some(verts_json) = data
                     .get("vertices")
                     .and_then(Json::as_array)
@@ -1755,7 +1760,7 @@ impl NavWorld {
                 let Ok(verts) = super::geometry::mesh_world_points(
                     ctx, id, verts_json, data["local_scaled"] == true,
                 ) else { return Some(()); };
-                let cost_mult = resolve_cost(costs, "", mat_name.as_deref());
+                let cost_mult = resolve_cost(costs, "", mat_name);
                 for face in faces_json {
                     let Some(f) = face.as_array().filter(|f| f.len() == 3) else {
                         continue;

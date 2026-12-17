@@ -1010,7 +1010,13 @@ pub(super) fn publish_floor(
     assemblies: &[SimulatedAssembly],
     last: &mut Option<(usize, i32)>,
 ) -> mlua::Result<()> {
-    let material_of = |id| {
+    let material_of = |id: &str| {
+        let w = ctx.borrow();
+        if geometry::fixed_mesh(&w, id) {
+            if let Some(code) = geometry::part_hit_material(&w, id).ok().and_then(|n| i32::try_from(n).ok()) {
+                return code;
+            }
+        }
         read_enum_val(ctx, id, "Material")
             .and_then(|v| i32::try_from(v).ok())
             .unwrap_or(PLASTIC)

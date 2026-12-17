@@ -3329,6 +3329,45 @@ fn terrain_mesh_bounds_queries_include_solids_and_respect_gaps() -> mlua::Result
 }
 
 #[test]
+fn terrain_mesh_slot_changes_reach_casts_and_path_costs() -> mlua::Result<()> {
+    for material in [json!(896), json!({"$enum":{"type":"Material","value":896,"name":"Rock"}})] {
+        let (lua, _) = spatial_test_world(vec![json!({
+            "id":"terrain","class_name":"Terrain","name":"Terrain","parent":"ws",
+            "properties":{"CanCollide":true,"CollisionGeometry":{
+                "kind":"triangle_mesh","vertices":[[-32,0,-12],[-32,0,12],[32,0,12],[32,0,-12]],
+                "triangles":[[0,1,2],[0,2,3]],"material":material
+            }}
+        })]);
+        lua.load(r#"
+            local t,m,v = workspace.Terrain,Enum.Material,Vector3.new
+            local function check(expected)
+                local p,d = v(1,5,0),v(0,-10,0)
+                local ray = workspace:Raycast(p,d)
+                local sphere = workspace:Spherecast(p,.5,d)
+                local _,_,_,legacy = workspace:FindPartOnRay(Ray.new(p,d))
+                assert(ray.Material == expected, tostring(ray.Material))
+                assert(sphere.Material == expected, tostring(sphere.Material))
+                assert(legacy == expected, tostring(legacy))
+                local path = game:GetService("PathfindingService"):CreatePath({
+                    AgentCanJump=false, Costs={Ice=math.huge}
+                })
+                path:ComputeAsync(v(-20,2,0),v(20,2,0))
+                assert(path.Status == (if expected == m.Ice then Enum.PathStatus.NoPath else Enum.PathStatus.Success),
+                    tostring(path.Status))
+                return ray,sphere
+            end
+            local rock = check(m.Rock)
+            t:SetMaterialSlot(8,m.Ice,"",Color3.new())
+            local ice,cast = check(m.Ice)
+            t:ResetMaterialSlot(8)
+            check(m.Rock)
+            assert(rock.Material == m.Rock and ice.Material == m.Ice and cast.Material == m.Ice)
+        "#).exec()?;
+    }
+    Ok(())
+}
+
+#[test]
 fn terrain_air_mesh_does_not_block_rays_or_sweeps() -> mlua::Result<()> {
     let (lua, _) = spatial_test_world(vec![json!({
         "id":"terrain","class_name":"Terrain","name":"Terrain","parent":"ws",
