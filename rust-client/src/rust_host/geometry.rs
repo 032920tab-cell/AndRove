@@ -933,8 +933,14 @@ pub(super) fn terrain_snapshot_colliders(
         emit(min, max, material, Some(mesh));
         return true;
     }
+    terrain_grid_colliders(&data, limit, |min,max,mat| emit(min,max,mat,None))
+}
+
+pub(crate) fn terrain_grid_colliders(
+    data: &Json, limit: usize, emit: impl FnMut([f64;3], [f64;3], i32),
+) -> bool {
     if data["kind"] != "voxel_grid" { return false; }
-    let Ok(SnapshotGrid { origin, cell_size, shape, occupancy, materials }) = snapshot_grid(&data)
+    let Ok(SnapshotGrid { origin, cell_size, shape, occupancy, materials }) = snapshot_grid(data)
         else { return false };
     let common = data.get("material").and_then(|v| material_value(v).ok()).unwrap_or(256);
     super::terrain_runs::collect_grid(shape.map(|n|0..n), origin, cell_size,
@@ -944,7 +950,7 @@ pub(super) fn terrain_snapshot_colliders(
             let mat = materials.and_then(|v|material_value(&v[i]).ok()).unwrap_or(common);
             let mat = i32::try_from(mat).unwrap_or(256);
             (!matches!(mat, terrain_voxels::MATERIAL_AIR | terrain_voxels::MATERIAL_WATER)).then_some(mat)
-        }, limit, |min,max,mat| emit(min,max,mat,None)).is_some()
+        }, limit, emit).is_some()
 }
 
 // Closed bounds: a cast exactly on a grid plane can touch either neighbor.

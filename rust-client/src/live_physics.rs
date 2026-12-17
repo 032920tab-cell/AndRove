@@ -1820,6 +1820,7 @@ pub(crate) struct ColliderMemo {
     // receipt IDs against the committed view only if a rider needs a mount.
     pending_links: Vec<String>,
     pair_rules: std::collections::HashSet<Arc<str>>,
+    terrain_ids: Vec<Arc<str>>,
     // Moving a container can change collision space without a part delta.
     collider_parents: std::collections::HashSet<Arc<str>, foldhash::fast::RandomState>,
     floor_motion: Arc<HashMap<u32, SurfaceMotion>>,
@@ -2493,7 +2494,8 @@ fn received_surfaces_memo(
     memo.pending_links.clear();
     memo.pair_rules.clear();
     let mut blocked = std::collections::HashSet::new();
-    let mut terrain_index = None;
+    memo.terrain_ids.clear();
+    let mut terrain_ranges = Vec::new();
     memo.floor_members.clear();
     memo.floor_components.clear();
     memo.socket_owners.clear();
@@ -2601,6 +2603,7 @@ fn received_surfaces_memo(
         }
         // The server's session-local network id: Terrain is always server-owned.
         if node.class_name() == "Terrain" {
+            memo.terrain_ids.push(node.shared_id());
             if workspace.is_some_and(|ws| !is_descendant_memo(view, node.id(), ws, &mut in_workspace_known)) {
                 return;
             }
@@ -2611,16 +2614,26 @@ fn received_surfaces_memo(
             if exclude_root.is_some_and(|root| node.id() == root) {
                 return;
             }
-            // Terrain is not a BasePart. With a replicated extent, model it as
+            if node.property_bool("CanCollide") == Some(false) { return; }
+            // A native grid supersedes the extent, even when entirely empty.
+            // Never fill holes with an extent box if the grid exceeds budget.
+            if let Some(data) = node.property("CollisionGeometry").filter(|v| v["kind"] == "voxel_grid") {
+                let start = surfaces.len();
+                crate::rust_host::geometry::terrain_grid_colliders(&data, 65_536-start, |lo,hi,_| {
+                    if let Some(bounds) = Aabb::new(lo,hi).ok().and_then(Collider::from_aabb) {
+                        surfaces.push(bounds);
+                    }
+                });
+                terrain_ranges.push((node.shared_id(),start..surfaces.len()));
+                return;
+            }
+            // Terrain is not a BasePart. With only a replicated extent, model it as
             // one unrotated box. Otherwise the old 2048x512x2048 guess put a
             // floor at y=256 on every place (bodies hovered there, e.g. 68
             // studs above Natural Disaster Survival's tower), so only add a
             // floor when terrain data arrived, at the height given.
             if surfaces.len() < 65_536 {
-                let size = received_vector(
-                    node.property("Size")
-                        .or_else(|| received::property(view, node.id(), "Size")),
-                );
+                let size = read_node_vec3_with_default(view, &node, "Size");
                 let bounds = match (size, terrain_floor_top) {
                     (Some(size), _) => Aabb::new(
                         std::array::from_fn(|i| -size[i] / 2.),
@@ -2633,7 +2646,7 @@ fn received_surfaces_memo(
                     (None, _) => None,
                 };
                 if let Some(bounds) = bounds.and_then(Collider::from_aabb) {
-                    terrain_index = Some((node.shared_id(), surfaces.len() as u32));
+                    terrain_ranges.push((node.shared_id(),surfaces.len()..surfaces.len()+1));
                     surfaces.push(bounds);
                 }
             }
@@ -2722,8 +2735,8 @@ fn received_surfaces_memo(
             let part = parts.get(id.as_str())?;
             (part.stamp == stamp && part.floor_index != u32::MAX).then_some(part.floor_index)
         }).collect();
-        if let Some((id, index)) = terrain_index {
-            if blocked.contains(id.as_ref()) { removed.push(index); }
+        for (id, range) in terrain_ranges {
+            if blocked.contains(id.as_ref()) { removed.extend(range.map(|i| i as u32)); }
         }
         if !removed.is_empty() {
             removed.sort_unstable();
@@ -3325,7 +3338,8 @@ impl LocalPrediction {
                 let memo = &mut self.collider_memo;
                 if memo.stamp != 0 {
                     match action["kind"].as_str() {
-                        Some("create") if action["node"]["class_name"] == "NoCollisionConstraint" => {
+                        Some("create") if matches!(action["node"]["class_name"].as_str(),
+                            Some("NoCollisionConstraint" | "Terrain")) => {
                             self.cached_colliders = None;
                         }
                         Some("create") if action["node"]["class_name"].as_str().is_some_and(mount_link) => {
@@ -3341,6 +3355,7 @@ impl LocalPrediction {
                         Some("remove") => {
                             if let Some(id) = action["id"].as_str() {
                                 if memo.pair_rules.contains(id) || memo.collider_parents.contains(id)
+                                    || memo.terrain_ids.iter().any(|t| t.as_ref()==id)
                                     || support.is_some_and(|floor| memo.affects_support(id, floor)) {
                                     self.cached_colliders = None;
                                 }
@@ -3353,6 +3368,9 @@ impl LocalPrediction {
                         Some("set") => {
                             let fields = &action["fields"];
                             if action["id"].as_str().is_some_and(|id| memo.pair_rules.contains(id)
+                                || (memo.terrain_ids.iter().any(|t| t.as_ref()==id)
+                                    && ["Parent","CanCollide","CollisionGeometry","Size","size","NetworkOwnerV3"]
+                                        .iter().any(|key| fields.get(*key).is_some()))
                                 || (fields.get("Parent").is_some() && memo.collider_parents.contains(id))) {
                                 self.cached_colliders = None;
                             }
@@ -5005,6 +5023,16 @@ mod tests {
             (14,json!({"kind":"set","id":"1:12","fields":{"Part1":{"$ref":"1:7"}}}),3),
             (15,json!({"kind":"set","id":"1:12","fields":{"Part1":{"$ref":"1:6"}}}),2),
             (16,json!({"kind":"remove","id":"1:12"}),3),
+            (17,json!({"kind":"create","node":{"id":"1:13","class_name":"Terrain",
+                "parent":"1:4","properties":{"CollisionGeometry":{"kind":"voxel_grid",
+                    "origin":[80,0,0],"cell_size":[4,4,4],"dimensions":[4,1,1],
+                    "occupancy":[true,true,false,true]}}}}),5),
+            (18,json!({"kind":"create","node":{"id":"1:14","class_name":"NoCollisionConstraint",
+                "parent":"1:4","properties":{"Part0":{"$ref":"1:6"},"Part1":{"$ref":"1:13"}}}}),3),
+            (19,json!({"kind":"remove","id":"1:14"}),5),
+            (20,json!({"kind":"set","id":"1:13","fields":{"CanCollide":false}}),3),
+            (21,json!({"kind":"set","id":"1:13","fields":{"CanCollide":true}}),5),
+            (22,json!({"kind":"remove","id":"1:13"}),3),
         ] {
             let mut action = action;
             action["sequence"] = json!(seq);
@@ -7457,6 +7485,40 @@ mod tests {
             ]})).unwrap();
             check(&world, [30.,4.,0.], [2.,0.5,0.5]);
         }
+    }
+
+    #[test]
+    fn received_terrain_grid_tracks_holes_water_and_lost_support() {
+        use serde_json::json;
+        let mut source = received_world(7.).to_snapshot();
+        let nodes = source["nodes"].as_array_mut().unwrap();
+        nodes.retain(|n| n["id"]!="1:7");
+        let grid = |center| json!({"kind":"voxel_grid","origin":[-10,-4,-2],
+            "cell_size":[4,4,4],"dimensions":[5,1,1],
+            "occupancy":[true,false,center,true,true],"materials":[256,256,256,2048,1792]});
+        nodes.push(json!({"id":"1:99","class_name":"Terrain","parent":"1:4",
+            "properties":{"Size":[20,8,20],"CollisionGeometry":grid(true)}}));
+        let mut world = rove_client_core::world::WorldStore::from_snapshot(&source).unwrap();
+        let parents = test_parents();
+        let (surfaces,_) = received_surfaces_excluding_and_terrain(&world.view(),&parents,None,None,Some(30.));
+        assert_eq!(surfaces.len(),2);
+        assert_eq!(surfaces[0].center,[-8.,-2.,0.]);
+        assert_eq!(surfaces[1].center,[0.,-2.,0.]);
+        let mut p = LocalPrediction::default();
+        for time in [1.,1.02] {
+            assert!(p.advance(&world.view(),&parents,"1:2",42,7,true,&[],time).unwrap().unwrap().grounded);
+        }
+        let delta = json!({"version":1,"delta":true,"sequence":11,"actions":[
+            {"kind":"set","sequence":11,"id":"1:99","fields":{"CollisionGeometry":grid(false)}}
+        ]});
+        world.apply_delta(&delta).unwrap();
+        p.observe_replication(&SessionRecord {
+            packet_kind:131,world_sequence:11,world_delta:delta.into(),
+            events:vec![],pings:vec![],tags:vec![],regions:vec![],metadata:vec![],property_changes:vec![],
+        });
+        let jump = json!({"sequence":1,"kind":"Jump","instance_id":"1:5","jump_settings":{"JumpPower":50}});
+        let frame = p.advance(&world.view(),&parents,"1:2",42,7,true,&[jump],1.04).unwrap().unwrap();
+        assert!(!frame.grounded && frame.velocity[1]<0., "{frame:?}");
     }
 
     #[test]
