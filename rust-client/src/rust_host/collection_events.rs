@@ -107,7 +107,7 @@ fn under(ctx: &WorldRef, parents: &HashMap<String, Option<String>>, id: &str, ro
     false
 }
 fn tagged(ctx: &WorldRef) -> HashMap<String, Vec<String>> {
-    // Nonempty tags live in NodeData (a full wrapper or a record's overlay).
+    // Include shared records even before their first local edit.
     ctx.borrow().nodes.live_local_tags().into_iter().collect()
 }
 /// Batches that have moved or created at most this many instances answer subtree queries
@@ -115,12 +115,9 @@ fn tagged(ctx: &WorldRef) -> HashMap<String, Vec<String>> {
 const LAZY_MAX_TOUCHED: usize = 256;
 
 fn world_tags_of(ctx: &WorldRef, id: &str) -> Vec<String> {
-    ctx.borrow()
-        .nodes
-        .peek(id)
-        .filter(|node| !node.destroyed && node.collection_tags_known)
-        .map(|node| node.collection_tags.clone())
-        .unwrap_or_default()
+    let w = ctx.borrow();
+    if !w.nodes.is_live(id) { return Vec::new(); }
+    w.nodes.tags_of(id).unwrap_or_default()
 }
 
 /// Index every tagged instance (world and this batch) under each of its ancestors.
@@ -164,10 +161,7 @@ fn lazy_under(
         let below = super::world::descendants(ctx, root);
         let world = ctx.borrow();
         for candidate in below {
-            let tagged = world
-                .nodes
-                .peek(&candidate)
-                .is_some_and(|node| !node.destroyed && node.collection_tags_known && !node.collection_tags.is_empty());
+            let tagged = world.nodes.tags_of(&candidate).is_some_and(|tags| !tags.is_empty());
             if tagged {
                 out.insert(candidate);
             }
@@ -257,14 +251,7 @@ pub(super) fn prepare(ctx: &WorldRef, actions: &[Json], previous: Option<u64>) -
         return receipt;
     };
     // Tags as the world had them before this batch.
-    let world_tags = |id: &str| -> Vec<String> {
-        ctx.borrow()
-            .nodes
-            .peek(id)
-            .filter(|node| !node.destroyed && node.collection_tags_known)
-            .map(|node| node.collection_tags.clone())
-            .unwrap_or_default()
-    };
+    let world_tags = |id: &str| world_tags_of(ctx, id);
     // Tag changes made by earlier actions of this batch (an empty list: no tags).
     let mut overrides: HashMap<String, Vec<String>> = HashMap::new();
     let tags_of = |overrides: &HashMap<String, Vec<String>>, id: &str| -> Vec<String> {

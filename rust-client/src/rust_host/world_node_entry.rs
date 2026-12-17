@@ -342,58 +342,31 @@ impl NodeEntry {
             },
         }
     }
-    /// Whether `has_tag` holds for some tag (true for every record it holds for).
-    pub fn has_any_tag(&self) -> bool {
+    /// A local list, including an explicitly cleared one, supersedes the shared record.
+    pub(super) fn tags(&self) -> Cow<'_, [String]> {
         if let Some(node) = self.node.full() {
-            if !node.collection_tags.is_empty() {
-                return true;
-            }
-            if node.local_revision != 0 || node.data.is_some() {
-                return false;
+            if node.data.is_some() || node.local_revision != 0 {
+                return Cow::Borrowed(&node.collection_tags);
             }
         }
         if let Some(data) = self.node.overlay() {
-            return !data.collection_tags.is_empty();
+            return Cow::Borrowed(&data.collection_tags);
         }
-        let Some(projected) = self.projected() else {
-            return false;
+        let Some(projected) = self.projected() else { return Cow::Borrowed(&[]) };
+        let values = match projected.raw().metadata_section("collection_tags") {
+            ReadOnlyField::Value(serde_json::Value::Array(items)) => items,
+            _ => return Cow::Borrowed(&[]),
         };
-        let any = |items: &Vec<serde_json::Value>| items.iter().any(serde_json::Value::is_string);
-        match projected.raw().metadata_section("collection_tags") {
-            ReadOnlyField::Value(serde_json::Value::Array(items)) => any(&items),
-            _ => match projected.section("collection_tags") {
-                Ok(ReadOnlyField::Value(serde_json::Value::Array(items))) => any(&items),
-                _ => false,
-            },
-        }
+        Cow::Owned(values.into_iter().filter_map(|v| match v {
+            serde_json::Value::String(s) => Some(s),
+            _ => None,
+        }).collect())
+    }
+    pub fn has_any_tag(&self) -> bool {
+        !self.tags().is_empty()
     }
     pub fn has_tag(&self, tag: &str) -> bool {
-        if let Some(node) = self.node.full() {
-            if node.collection_tags.iter().any(|item| item == tag) {
-                return true;
-            }
-            if node.local_revision != 0 || node.data.is_some() {
-                return false;
-            }
-        }
-        if let Some(data) = self.node.overlay() {
-            // An overlay is the node's `data`, so the record is not consulted.
-            return data.collection_tags.iter().any(|item| item == tag);
-        }
-        let Some(projected) = self.projected() else {
-            return false;
-        };
-        match projected.raw().metadata_section("collection_tags") {
-            ReadOnlyField::Value(serde_json::Value::Array(items)) => {
-                items.iter().any(|item| item.as_str() == Some(tag))
-            }
-            _ => match projected.section("collection_tags") {
-                Ok(ReadOnlyField::Value(serde_json::Value::Array(items))) => {
-                    items.iter().any(|item| item.as_str() == Some(tag))
-                }
-                _ => false,
-            },
-        }
+        self.tags().iter().any(|item| item == tag)
     }
     pub fn attribute(&self, key: &str) -> Option<serde_json::Value> {
         if let Some(node) = self.node.full() {
@@ -543,6 +516,7 @@ impl NodeEntry {
             data: overlay.or_else(|| {
                 let mut data = NodeData::default();
                 data.attributes = self.projected_attributes();
+                data.collection_tags = self.tags().into_owned();
                 if flags & PARENT_DETACHED != 0 {
                     data.local_overrides.insert("Parent".into(), serde_json::Value::Null);
                 }
@@ -565,6 +539,7 @@ impl NodeEntry {
         if self.node.is_empty() && self.projected.is_some() && flags & PARENT_DETACHED == 0 {
             let mut data = NodeData::default();
             data.attributes = self.projected_attributes();
+            data.collection_tags = self.tags().into_owned();
             self.node.set_overlay(data, flags);
         }
         if self.node.is_overlay() {

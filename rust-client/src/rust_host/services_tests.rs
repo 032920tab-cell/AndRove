@@ -1345,6 +1345,23 @@ fn collection_service_projected_stubs_stay_unmaterialized_across_tag_queries() {
         state.nodes.peek("detached_stub").is_none(),
         "Projected tag queries must keep detached_stub unmaterialized"
     );
+    drop(state);
+    lua.load(r#"
+        local cs = game:GetService("CollectionService")
+        local p = workspace.TaggedStub
+        p:SetAttribute("Score", 1)
+        assert(p:HasTag("quest") and cs:HasTag(p, "loot"), "tags lost after local edit")
+        assert(#cs:GetTagged("quest") == 1 and #cs:GetAllTags() == 2)
+        p:RemoveTag("quest")
+        assert(not p:HasTag("quest") and #cs:GetTagged("quest") == 0)
+        assert(table.concat(cs:GetAllTags(), ",") == "loot")
+        p.Parent = nil
+        assert(#cs:GetAllTags() == 0)
+        p.Parent = workspace
+        assert(cs:GetTagged("loot")[1] == p)
+        p:RemoveTag("loot")
+        assert(#cs:GetAllTags() == 0 and #p:GetTags() == 0)
+    "#).exec().unwrap();
 }
 
 #[test]
@@ -3645,8 +3662,10 @@ fn get_tagged_index_matches_a_full_scan_through_random_edits() {
                 item.Name = 'n' .. round
             end
             end)
+            local all = {}
             for _, tag in ipairs(tags) do
                 local expected = scan(tag)
+                if next(expected) then table.insert(all, tag) end
                 local got = collection:GetTagged(tag)
                 local count = 0
                 for _ in pairs(expected) do count += 1 end
@@ -3655,6 +3674,11 @@ fn get_tagged_index_matches_a_full_scan_through_random_edits() {
                     assert(expected[item], ('round %d tag %s: unexpected %s'):format(round, tag, item:GetFullName()))
                 end
             end
+            local visible = {}
+            for _, tag in collection:GetAllTags() do
+                if table.find(tags, tag) then table.insert(visible, tag) end
+            end
+            assert(table.concat(visible,",") == table.concat(all,","), "GetAllTags round "..round)
         end
     "#).exec().unwrap();
 }

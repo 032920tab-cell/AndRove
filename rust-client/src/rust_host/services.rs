@@ -803,72 +803,14 @@ fn is_in_datamodel(ctx: &WorldRef, id: &str) -> bool {
     is_in_datamodel_with_root(&world, id, &root)
 }
 
-fn projected_tags(projected: &crate::engine_world_projection::ProjectedNode) -> Vec<String> {
-    use rove_client_core::world::ReadOnlyField;
-    match projected.raw().metadata_section("collection_tags") {
-        ReadOnlyField::Value(Json::Array(items)) => items
-            .iter()
-            .filter_map(Json::as_str)
-            .map(ToOwned::to_owned)
-            .collect(),
-        _ => match projected.section("collection_tags") {
-            Ok(ReadOnlyField::Value(Json::Array(items))) => items
-                .iter()
-                .filter_map(Json::as_str)
-                .map(ToOwned::to_owned)
-                .collect(),
-            _ => Vec::new(),
-        },
-    }
-}
-
-fn node_tags_known(world: &world::World, id: &str) -> bool {
-    if let Some(node) = world.nodes.peek(id) {
-        return node.collection_tags_known;
-    }
-    let Some(projected) = world.nodes.projected(id) else {
-        return false;
-    };
-    projected
-        .raw()
-        .record_field("collection_tags_known")
-        .and_then(|value| value.as_bool())
-        .unwrap_or_else(|| {
-            matches!(
-                projected.raw().metadata_section("collection_tags"),
-                rove_client_core::world::ReadOnlyField::Value(Json::Array(_))
-            )
-        })
-}
-
 pub(super) fn read_tags(ctx: &WorldRef, id: &str) -> mlua::Result<Vec<String>> {
-    let world = ctx.borrow();
-    if !world.nodes.contains_key(id) {
-        return Err(mlua::Error::RuntimeError(
-            "tag target is not in this world".into(),
-        ));
-    }
-    // Roblox (checked): tags still work on a destroyed instance (AddTag,
-    // HasTag, RemoveTag, GetTags all succeed), so no "destroyed" error here.
-    // Tags the server never sent for this instance are almost always none;
-    // Roblox scripts reading them never see an error.
-    if !node_tags_known(&world, id) {
-        return Ok(Vec::new());
-    }
-    if let Some(node) = world.nodes.peek(id) {
-        if !node.collection_tags.is_empty() || node.local_revision != 0 || node.data.is_some() {
-            return Ok(node.collection_tags.clone());
-        }
-        if let Some(projected) = &node.projected {
-            return Ok(projected_tags(projected));
-        }
-        return Ok(Vec::new());
-    }
-    Ok(world
-        .nodes
-        .projected(id)
-        .map(projected_tags)
-        .unwrap_or_default())
+    ctx.borrow().nodes.tags_of(id)
+        .ok_or_else(|| mlua::Error::RuntimeError("tag target is not in this world".into()))
+}
+
+fn has_tag(ctx: &WorldRef, id: &str, tag: &str) -> mlua::Result<bool> {
+    ctx.borrow().nodes.known_has_tag(id, tag)
+        .ok_or_else(|| mlua::Error::RuntimeError("tag target is not in this world".into()))
 }
 
 fn fire_tag(lua: &Lua, ctx: &WorldRef, id: &str, tag: &str, added: bool) -> mlua::Result<()> {
@@ -1016,7 +958,7 @@ fn collection_method(
                         "AddTag" => change_tag(lua, ctx, &target, &tag, true)?,
                         "RemoveTag" => change_tag(lua, ctx, &target, &tag, false)?,
                         "HasTag" => out.push_back(Value::Boolean(
-                            read_tags(ctx, &target)?.iter().any(|t| t == &tag),
+                            has_tag(ctx, &target, &tag)?,
                         )),
                         _ => unreachable!(),
                     }
@@ -1045,8 +987,7 @@ fn collection_method(
                                 .nodes
                                 .live_ids_with_tag(&tag)
                                 .filter(|node_id| {
-                                    node_tags_known(&world, node_id)
-                                        && is_in_datamodel_with_root(&world, node_id, &root)
+                                    is_in_datamodel_with_root(&world, node_id, &root)
                                 })
                                 .map(str::to_owned)
                                 .collect()
@@ -1077,47 +1018,14 @@ fn collection_method(
                 ));
             }
             let tags: BTreeSet<String> = {
-                use rove_client_core::world::ReadOnlyField;
                 let world = ctx.borrow();
                 let mut collected = BTreeSet::new();
                 if let Some(root) = world.nodes.first_live_id_of_class("DataModel") {
-                    for node_id in world.nodes.ids() {
-                        if !world.nodes.is_live(node_id) {
-                            continue;
+                    world.nodes.visit_live_tags(|id, tags| {
+                        if is_in_datamodel_with_root(&world, id, &root) {
+                            collected.extend(tags.iter().cloned());
                         }
-                        if let Some(node) = world.nodes.peek(node_id) {
-                            if !node.collection_tags_known {
-                                continue;
-                            }
-                            if !node.collection_tags.is_empty() {
-                                if is_in_datamodel_with_root(&world, node_id, &root) {
-                                    for tag in &node.collection_tags {
-                                        collected.insert(tag.clone());
-                                    }
-                                }
-                            } else if node.local_revision == 0 && node.data.is_none() {
-                                if let Some(projected) = &node.projected {
-                                    let items = projected_tags(projected);
-                                    if !items.is_empty()
-                                        && is_in_datamodel_with_root(&world, node_id, &root)
-                                    {
-                                        collected.extend(items);
-                                    }
-                                }
-                            }
-                        } else if let Some(projected) = world.nodes.projected(node_id) {
-                            let has_non_empty = match projected.raw().metadata_section("collection_tags") {
-                                ReadOnlyField::Value(Json::Array(ref items)) => !items.is_empty(),
-                                _ => false,
-                            };
-                            if has_non_empty
-                                && node_tags_known(&world, node_id)
-                                && is_in_datamodel_with_root(&world, node_id, &root)
-                            {
-                                collected.extend(projected_tags(projected));
-                            }
-                        }
-                    }
+                    });
                 }
                 collected
             };
@@ -1175,7 +1083,7 @@ fn instance_tag_method(
                 "AddTag" => change_tag(lua, ctx, id, &tag, true)?,
                 "RemoveTag" => change_tag(lua, ctx, id, &tag, false)?,
                 "HasTag" => out.push_back(Value::Boolean(
-                    read_tags(ctx, id)?.iter().any(|t| t == &tag),
+                    has_tag(ctx, id, &tag)?,
                 )),
                 _ => unreachable!(),
             }

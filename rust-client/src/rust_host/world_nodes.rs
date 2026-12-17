@@ -1781,7 +1781,7 @@ impl NodeMap {
             .tagged
             .iter()
             .filter_map(|id| find(id))
-            .filter(|entry| !entry.destroyed() && entry.has_tag(tag))
+            .filter(|entry| !entry.destroyed() && entry.collection_tags_known() && entry.has_tag(tag))
             .map(|entry| entry.id())
             .collect::<Vec<_>>();
         ids.into_iter()
@@ -2093,23 +2093,30 @@ impl NodeMap {
     /// Every live record with known, nonempty tags (in no particular order), read
     /// through the tag index instead of every record.
     pub fn live_local_tags(&self) -> Vec<(String, Vec<String>)> {
+        let mut tags = Vec::new();
+        self.visit_live_tags(|id, items| tags.push((id.to_owned(), items.to_vec())));
+        tags
+    }
+    pub fn tags_of(&self, id: &str) -> Option<Vec<String>> {
+        let entry = self.entry(id)?;
+        Some(if entry.collection_tags_known() { entry.tags().into_owned() } else { Vec::new() })
+    }
+    pub fn known_has_tag(&self, id: &str, tag: &str) -> Option<bool> {
+        let entry = self.entry(id)?;
+        Some(entry.collection_tags_known() && entry.has_tag(tag))
+    }
+    pub fn visit_live_tags(&self, mut visit: impl FnMut(&str, &[String])) {
         let mut slot = self.tag_index.borrow_mut();
         let index = self.refreshed_tag_index(&mut slot);
         let find = |id: &str| self.records.find(self.hashes.hash_one(id), |entry| entry.id() == id);
-        index
-            .tagged
-            .iter()
-            .filter_map(|id| find(id))
-            .filter_map(|entry| {
-                let tags = if let Some(node) = entry.full_node() {
-                    &node.collection_tags
-                } else {
-                    &entry.overlay_data()?.collection_tags
-                };
-                (!entry.destroyed() && entry.collection_tags_known() && !tags.is_empty())
-                    .then(|| (entry.id().to_owned(), tags.clone()))
-            })
-            .collect()
+        for entry in index.tagged.iter().filter_map(|id| find(id)) {
+            if !entry.destroyed() && entry.collection_tags_known() {
+                let tags = entry.tags();
+                if !tags.is_empty() {
+                    visit(entry.id(), &tags);
+                }
+            }
+        }
     }
     pub fn materialized_values(&self) -> impl Iterator<Item = &Node> {
         self.records.iter().filter_map(|entry| entry.peek_node())
