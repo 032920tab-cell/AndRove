@@ -8578,6 +8578,7 @@ fn floor_probe(
     let down = [0., -1., 0.];
     let center = cast(origin, down)?.filter(|hit| hit.normal[1] >= slope);
     let mut corner: Option<geometry::RayPick<i64>> = None;
+    let mut probe_origin = origin;
     // Match the controller's center-first probe, including a raised
     // ledge supporting a corner above a lower center hit.
     if center.as_ref().is_none_or(|hit| hit.distance > feet + 1e-6) {
@@ -8591,11 +8592,12 @@ fn floor_probe(
             }
             if corner.as_ref().or(center.as_ref()).is_none_or(|prev| hit.distance < prev.distance) {
                 corner = Some(hit);
+                probe_origin = add3(origin, [dx, 0., dz]);
             }
         }
     }
     Ok(corner.or(center).map(|hit| {
-        let point = sub3(origin, [0., hit.distance, 0.]);
+        let point = sub3(probe_origin, [0., hit.distance, 0.]);
         (hit, point)
     }))
 }

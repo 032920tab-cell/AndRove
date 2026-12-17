@@ -115,6 +115,14 @@ pub(crate) struct Floor {
 }
 
 impl Floor {
+    pub(crate) fn support_point(self, position: Vec3, root_half: Vec3) -> Vec3 {
+        let (dx, dz) = match self.probe {
+            0 => (0., 0.),
+            i => floor_corners(root_half)[i as usize - 1],
+        };
+        [position[0] + dx, self.height, position[2] + dz]
+    }
+
     fn touchdown_time(self, height: f64, dims: &Dimensions, vy: f64, end_vy: f64, dt: f64) -> f64 {
         // Invert the trapezoidal fall, including the controller's speed cap.
         let y = self.height + dims.leg + dims.root_half[1];
@@ -139,14 +147,10 @@ impl Floor {
             velocity[axis] = velocity[axis].clamp(-AXIS_SPEED_LIMIT, AXIS_SPEED_LIMIT);
         }
         velocity[1] += (end_vy - velocity[1]) * fraction;
-        let (dx, dz) = match self.probe {
-            0 => (0., 0.),
-            i => floor_corners(dims.root_half)[i as usize - 1],
-        };
+        let position = [origin[0] + velocity[0] * elapsed, y, origin[2] + velocity[2] * elapsed];
         BodyContact {
-            point: [origin[0] + velocity[0] * elapsed + dx, self.height, origin[2] + velocity[2] * elapsed + dz],
-            normal: self.normal, velocity, fraction,
-            position: [origin[0] + velocity[0] * elapsed, y, origin[2] + velocity[2] * elapsed],
+            point: self.support_point(position, dims.root_half),
+            normal: self.normal, velocity, fraction, position,
         }
     }
 }

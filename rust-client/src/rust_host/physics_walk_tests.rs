@@ -3673,6 +3673,28 @@ fn fast_belt_stops_at_a_thin_wall_without_reporting_idle() {
 }
 
 #[test]
+fn rotating_ledge_uses_the_supporting_corner_for_relative_speed_and_jump() {
+    for anchored in [true, false] {
+        run(&format!(r#"
+            local deck=block(.9,19,.45,.4,2,.4)
+            deck.Anchored={anchored}
+            deck.AssemblyLinearVelocity=v(4,0,0)
+            deck.AssemblyAngularVelocity=v(0,3,0)
+            root.CFrame=CFrame.new(0,23,0)
+            local point=v(.9,20,.45)
+            local expected=deck:GetVelocityAtPosition(point)
+            local relative=h:GetRelativeVelocityAtFloor()
+            assert((relative+expected).Magnitude<.001,"relative "..tostring(relative))
+            h.Jump=true
+            steps(1)
+            local launch=root.AssemblyLinearVelocity
+            assert(launch.Y>30 and ((launch-expected)*v(1,0,1)).Magnitude<.05,
+                "launch "..tostring(launch).." expected "..tostring(expected))
+        "#));
+    }
+}
+
+#[test]
 fn jump_samples_a_new_loose_platform_before_the_first_pair_solve() {
     run(r#"
         local deck=block(0,1,0,28,2,12)

@@ -386,7 +386,7 @@ impl Nearby<'_> {
         .map(|floor| {
             let index = self.indices[floor.collider as usize];
             let motion = surface_motion(&mut self.velocity, ctx, cols, index);
-            motion.at([pos[0], floor.height, pos[2]])
+            motion.at(floor.support_point(pos, root_half))
         })
     }
 }
@@ -841,11 +841,11 @@ impl Nearby<'_> {
                         loose = false;
                         let index = indices[floor.collider as usize];
                         let motion = surface_motion(&mut self.velocity, ctx, cols, index);
-                        walk.base = motion.at([px, floor.height, pz]);
+                        walk.base = motion.at(floor.support_point([px, py, pz], dims.root_half));
                         // Pitch and roll change vertical contact velocity as
                         // the rider moves, even when the path has no yaw.
                         if motion.angular != [0.; 3] {
-                            rotating = Some((motion, floor.height));
+                            rotating = Some((motion, floor));
                         }
                         return (walk.base, motion.angular[1], [0.; 2]);
                     }
@@ -863,10 +863,10 @@ impl Nearby<'_> {
                 touch(floor.collider, Some(hit), remaining);
                 last_landing = Some(floor.collider);
             }
-            if let Some((surface, height)) = rotating {
+            if let Some((surface, floor)) = rotating {
                 // Use the actual destination after wall clipping for running
                 // feedback, relative velocity and subsequent takeoff.
-                walk.base = surface.at([m.position[0], height, m.position[2]]);
+                walk.base = surface.at(floor.support_point(m.position, dims.root_half));
             } else if loose && turn.yaw != 0. {
                 let dt = h / steps as f64;
                 walk.base[0] += turn.yaw * (m.position[2] - pz - turn.drift[1] * dt);
