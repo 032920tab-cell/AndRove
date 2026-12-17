@@ -572,6 +572,7 @@ const CANCEL_POLL: Duration = Duration::from_millis(50);
 #[derive(Clone, Debug, Default)]
 pub struct CancellationToken {
     cancelled: Arc<AtomicBool>,
+    resolver_stop: Option<Arc<AtomicBool>>,
     deadline: Option<Instant>,
 }
 
@@ -586,6 +587,7 @@ impl CancellationToken {
 
     pub fn is_cancelled(&self) -> bool {
         self.cancelled.load(Ordering::Acquire)
+            || self.resolver_stop.as_ref().is_some_and(|stop| stop.load(Ordering::Acquire))
             || self.deadline.is_some_and(|end| Instant::now() >= end)
     }
 }
@@ -604,8 +606,8 @@ impl TeleportBudget {
 
     pub fn token(&self, owner: &CancellationToken) -> CancellationToken {
         CancellationToken {
-            cancelled: owner.cancelled.clone(),
             deadline: self.started.checked_add(self.duration),
+            ..owner.clone()
         }
     }
 
@@ -785,19 +787,22 @@ pub struct TeleportResolver {
 }
 
 impl TeleportResolver {
-    pub fn spawn(mut session: RobloxSession, user_id: u64, cancellation: CancellationToken) -> Self {
-        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    pub fn spawn(mut session: RobloxSession, user_id: u64, mut cancellation: CancellationToken) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        cancellation.resolver_stop = Some(stop.clone());
         let watching = stop.clone();
         let _ = crate::session_control::take_teleport_outcome();
         crate::session_control::set_teleport_resolver(true);
         let thread = std::thread::spawn(move || {
-            while !watching.load(std::sync::atomic::Ordering::SeqCst) {
-                if let Some((generation, request)) = crate::session_control::unresolved_teleport() {
-                    let outcome = request_teleport_until_ready(&mut session, &request, user_id, &cancellation)
-                        .map_err(|error| error.to_string());
-                    crate::session_control::set_teleport_outcome(generation, outcome);
+            while let Some((generation, request)) = crate::session_control::wait_for_teleport(&watching) {
+                let mut outcome = request_teleport_until_ready(&mut session, &request, user_id, &cancellation)
+                    .map_err(|error| error.to_string());
+                if watching.load(Ordering::Acquire) && matches!(outcome, Ok(JoinOutcome::Cancelled { .. })) {
+                    // The source stopped waiting, not necessarily a user leave.
+                    // Don't issue another allocation for this abandoned request.
+                    outcome = Err("Teleport resolver stopped".into());
                 }
-                std::thread::sleep(Duration::from_millis(50));
+                crate::session_control::set_teleport_outcome(generation, outcome);
             }
         });
         Self { stop, thread: Some(thread) }
@@ -806,7 +811,7 @@ impl TeleportResolver {
 
 impl Drop for TeleportResolver {
     fn drop(&mut self) {
-        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        crate::session_control::stop_teleport_wait(&self.stop);
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
@@ -952,6 +957,24 @@ fn sleep_cancellable(delay: Duration, cancellation: &CancellationToken) -> bool 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn teleport_resolver_stop_interrupts_pending_retry_without_cancelling_owner() {
+        let owner = CancellationToken::new();
+        let stop = Arc::new(AtomicBool::new(false));
+        let token = CancellationToken { resolver_stop: Some(stop.clone()), ..owner.clone() };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            run_policy(&token, |_| Ok(pending()), |delay, token| {
+                tx.send(()).unwrap();
+                sleep_cancellable(delay, token)
+            }).unwrap()
+        });
+        rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        crate::session_control::stop_teleport_wait(&stop);
+        assert!(matches!(worker.join().unwrap(), JoinOutcome::Cancelled { attempts: 1 }));
+        assert!(!owner.is_cancelled());
+    }
 
     #[test]
     fn teleport_budget_includes_allocation_time_and_separates_cancellation() {

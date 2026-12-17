@@ -319,6 +319,7 @@ impl TeleportSlot {
 static TELEPORT: Mutex<TeleportSlot> = Mutex::new(TeleportSlot {
     generation: 0, request: None, answer: None,
 });
+static TELEPORT_CHANGED: std::sync::Condvar = std::sync::Condvar::new();
 static TELEPORT_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// The game server asked for a teleport: the session ends at its next tick
@@ -327,6 +328,7 @@ pub fn request_teleport(request: TeleportRequest) {
     let mut slot = TELEPORT.lock().unwrap();
     slot.replace(request);
     TELEPORT_PENDING.store(true, std::sync::atomic::Ordering::SeqCst);
+    TELEPORT_CHANGED.notify_one();
 }
 
 /// Whether a teleport is waiting for the session to end.
@@ -353,11 +355,23 @@ pub fn peek_teleport() -> Option<TeleportRequest> {
     TELEPORT.lock().unwrap().request.clone()
 }
 
-pub(crate) fn unresolved_teleport() -> Option<(u64, TeleportRequest)> {
-    if !teleport_pending() {
-        return None;
+pub(crate) fn wait_for_teleport(stop: &std::sync::atomic::AtomicBool) -> Option<(u64, TeleportRequest)> {
+    let mut slot = TELEPORT.lock().unwrap();
+    while !stop.load(std::sync::atomic::Ordering::Acquire) {
+        if let Some(request) = slot.unresolved() {
+            return Some(request);
+        }
+        slot = TELEPORT_CHANGED.wait(slot).unwrap();
     }
-    TELEPORT.lock().unwrap().unresolved()
+    None
+}
+
+pub(crate) fn stop_teleport_wait(stop: &std::sync::atomic::AtomicBool) {
+    // Hold the predicate lock so shutdown can't land between the check
+    // above and the resolver going to sleep.
+    let _slot = TELEPORT.lock().unwrap();
+    stop.store(true, std::sync::atomic::Ordering::Release);
+    TELEPORT_CHANGED.notify_all();
 }
 
 /// A Roblox client asks gamejoin for the destination while it is still in the
@@ -431,6 +445,28 @@ pub fn character_physics() -> bool {
 mod teleport_tests {
     use super::TeleportRequest;
     use serde_json::json;
+
+    #[test]
+    fn idle_resolver_wakes_for_request_and_shutdown() {
+        use std::sync::{atomic::AtomicBool, Arc};
+        let stop = Arc::new(AtomicBool::new(false));
+        let watching = stop.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            while let Some((generation, request)) = super::wait_for_teleport(&watching) {
+                super::set_teleport_outcome(generation, Err("fixture".into()));
+                tx.send(request.place_id).unwrap();
+            }
+        });
+        for place in [7, 7, 9] {
+            super::request_teleport(TeleportRequest::from_info(place, &json!([])).unwrap());
+            assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap(), place);
+            assert!(matches!(super::take_teleport_pair(), Some((_, Some(Err(_))))));
+        }
+        super::stop_teleport_wait(&stop);
+        worker.join().unwrap();
+        assert!(!super::teleport_pending());
+    }
 
     #[test]
     fn same_place_retry_between_polls_is_a_new_request() {
