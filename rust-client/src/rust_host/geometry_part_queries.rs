@@ -586,7 +586,7 @@ impl Body {
                 let axes = [[1., 0.371, 0.529], [0.193, 1., 0.617], [0.419, 0.283, 1.]];
                 for (i, axis) in axes.into_iter().enumerate() {
                     hits.clear();
-                    let candidates = index.ray_faces(self.bounds, p, axis, m.faces.len());
+                    let candidates = index.ray_faces(self.bounds, p, axis, m.faces.len(), work)?;
                     for id in candidates {
                         charge(work, 1)?;
                         let face = &m.faces[id];
@@ -814,9 +814,10 @@ impl PieceIndex {
         Ok(index)
     }
 
-    fn candidates(spans: &[(f64, f64, FaceSpan)], split: usize, axis: usize,
-        secondary: SpanScale, bounds: Bounds, margin: f64, count: usize)
-        -> impl Iterator<Item = usize> + '_
+    #[allow(clippy::too_many_arguments)]
+    fn candidates<'a>(spans: &'a [(f64, f64, FaceSpan)], split: usize, axis: usize,
+        secondary: SpanScale, bounds: Bounds, margin: f64, count: usize, work: &mut usize)
+        -> mlua::Result<impl Iterator<Item = usize> + 'a + use<'a>>
     {
         let low = bounds.low[axis];
         let high = bounds.high[axis];
@@ -829,35 +830,41 @@ impl PieceIndex {
         let (a, na) = range(short);
         let (b, nb) = range(long);
         let len = if spans.is_empty() { count } else { na + nb };
+        // Bound the packed comparisons even if every face misses. The
+        // unindexed path does no filtering and callers charge each hit.
+        if !spans.is_empty() {
+            charge(work, len.div_ceil(16))?;
+        }
         let lo = secondary.bin(bounds.low[secondary.axis] - margin).saturating_sub(1);
         let hi = secondary.bin(bounds.high[secondary.axis] + margin).saturating_add(1);
-        (0..len).filter_map(move |i| {
+        Ok((0..len).filter_map(move |i| {
             if spans.is_empty() { return Some(i); }
             let face = if i < na { short[a + i].2 } else { long[b + i - na].2 };
             (face.high >= lo && face.low <= hi).then_some(face.id as usize)
-        })
+        }))
     }
 
     // Parity rays sort their hits by distance, so face order is irrelevant.
     // Clip the positive ray to the mesh box before looking up its axis span.
-    fn ray_faces(&self, bounds: Bounds, p: V3, d: V3, count: usize)
-        -> impl Iterator<Item = usize> + '_
+    fn ray_faces<'a>(&'a self, bounds: Bounds, p: V3, d: V3, count: usize, work: &mut usize)
+        -> mlua::Result<impl Iterator<Item = usize> + 'a + use<'a>>
     {
         debug_assert!(d.iter().all(|v| *v > 0.));
         let exit = (0..3).map(|i| (bounds.high[i] + CONTACT_EPS - p[i]) / d[i])
             .fold(f64::INFINITY, f64::min).max(0.);
         let bounds = Bounds { low: p, high: add3(p, scale3(d, exit)) };
-        Self::candidates(&self.spans, self.split, self.axis, self.secondary, bounds, CONTACT_EPS, count)
+        Self::candidates(&self.spans, self.split, self.axis, self.secondary, bounds, CONTACT_EPS, count, work)
     }
 
-    fn query(&mut self, bounds: Bounds, margin: f64, count: usize) -> impl Iterator<Item = usize> + '_ {
+    fn query<'a>(&'a mut self, bounds: Bounds, margin: f64, count: usize, work: &mut usize)
+        -> mlua::Result<impl Iterator<Item = usize> + 'a + use<'a>> {
         self.hits.clear();
         let mut len = count;
         if !self.spans.is_empty() {
             let axis = self.axis;
             let candidates = Self::candidates(
-                &self.spans, self.split, axis, self.secondary, bounds, margin, count,
-            );
+                &self.spans, self.split, axis, self.secondary, bounds, margin, count, work,
+            )?;
             let cap = (count / 2).min(4096);
             self.hits.extend(candidates.take(cap + 1));
             if self.hits.len() <= cap {
@@ -868,7 +875,7 @@ impl PieceIndex {
                 self.hits.clear();
             }
         }
-        (0..len).map(|i| self.hits.get(i).copied().unwrap_or(i))
+        Ok((0..len).map(|i| self.hits.get(i).copied().unwrap_or(i)))
     }
 }
 
@@ -880,7 +887,7 @@ fn overlap(a: &Body, b: &Body, tolerance: f64, work: &mut usize) -> mlua::Result
     for i in 0..a.piece_count() {
         let ap = a.piece(i);
         let ab = ap.bounds();
-        for j in index.query(ab, tolerance + CONTACT_EPS, b.piece_count()) {
+        for j in index.query(ab, tolerance + CONTACT_EPS, b.piece_count(), work)? {
             charge(work, 1)?;
             let bp = b.piece(j);
             if !ab.overlaps(bp.bounds(), tolerance + CONTACT_EPS) {
@@ -1089,7 +1096,7 @@ fn sweep_pieces(
             motion.gradient,
             motion.margin,
         );
-        for j in index.query(swept, CONTACT_EPS, b.piece_count()) {
+        for j in index.query(swept, CONTACT_EPS, b.piece_count(), work)? {
             charge(work, 1)?;
             let bp = b.piece(j);
             if !swept.overlaps(bp.bounds(), CONTACT_EPS) {
@@ -1161,10 +1168,36 @@ fn geometry_piece_index_prunes_long_strips_along_each_axis() {
         let mut index = PieceIndex::new(&body, &body, &mut 0).unwrap();
         for i in [0, 255, 511] {
             let bounds = body.piece(i).bounds();
-            let candidates: Vec<_> = index.query(bounds, CONTACT_EPS, body.piece_count()).collect();
+            let candidates: Vec<_> = index.query(bounds, CONTACT_EPS, body.piece_count(), &mut 0).unwrap().collect();
             assert_eq!(candidates, (i.saturating_sub(1)..=(i+1).min(511)).collect::<Vec<_>>());
         }
     }
+}
+
+#[test]
+fn geometry_secondary_rejections_still_consume_scan_budget() {
+    let mut vertices = Vec::new();
+    let mut faces = Vec::new();
+    for x in 0..64 {
+        for y in 0..64 {
+            let base = vertices.len();
+            let (x, y) = (x as f64, y as f64);
+            vertices.extend([[x,y,0.], [x+0.5,y,0.], [x,y+0.5,0.]]);
+            faces.push([base, base+1, base+2]);
+        }
+    }
+    let body = Body::mesh(vertices, &serde_json::json!({"triangles":faces}), [0.;3], &mut 0).unwrap();
+    let index = PieceIndex::for_queries(128, &body, &mut 0).unwrap();
+    let Geometry::Mesh(mesh) = &body.geometry else { unreachable!() };
+    let mut origin = [12.25,12.25,-1.];
+    origin[index.secondary.axis] = 12.75;
+    let trace = |work: &mut usize| FixedGeometry::camera_faces(
+        mesh, body.bounds, &index, origin, [0.,0.,1.], 2., false, work,
+    );
+    let mut work = 0;
+    assert_eq!(trace(&mut work).unwrap(), None);
+    assert!(work > 0 && work < 64, "secondary scan cost {work}");
+    assert!(trace(&mut {WORK_LIMIT}).is_err());
 }
 
 #[test]
@@ -1182,14 +1215,14 @@ fn geometry_piece_index_prunes_tile_rows_and_preserves_edge_contacts() {
         let mut index = PieceIndex::new(&body, &body, &mut 0).unwrap();
         for id in [0, 63, 1350, 4095] {
             let bounds = body.piece(id).bounds();
-            let actual: Vec<_> = index.query(bounds, CONTACT_EPS, n).collect();
+            let actual: Vec<_> = index.query(bounds, CONTACT_EPS, n, &mut 0).unwrap().collect();
             assert_eq!(actual.len(), 1);
             assert_eq!(actual[0], id);
             let expected: Vec<_> = (0..n).filter(|&i| bounds.overlaps(body.piece(i).bounds(), 1.)).collect();
-            assert_eq!(index.query(bounds, 1., n).collect::<Vec<_>>(), expected);
+            assert_eq!(index.query(bounds, 1., n, &mut 0).unwrap().collect::<Vec<_>>(), expected);
             let mut d = [0.1; 3];
             d[vertical] = 1.;
-            assert_eq!(index.ray_faces(body.bounds, bounds.low, d, n).collect::<Vec<_>>(), [id]);
+            assert_eq!(index.ray_faces(body.bounds, bounds.low, d, n, &mut 0).unwrap().collect::<Vec<_>>(), [id]);
         }
     }
 }
@@ -1206,10 +1239,10 @@ fn geometry_piece_index_isolates_spanning_floor_from_small_tiles() {
     for x in [0., 1500., 2047.] {
         let area = Bounds { low: [x, 0., 0.], high: [x+0.25, 1., 1.] };
         let expected: Vec<_> = (0..n).filter(|&i| area.overlaps(body.piece(i).bounds(), 0.)).collect();
-        let actual: Vec<_> = index.query(area, 0., n).collect();
+        let actual: Vec<_> = index.query(area, 0., n, &mut 0).unwrap().collect();
         assert_eq!(actual.len(), 2);
         assert_eq!(actual, expected);
-        let mut ray: Vec<_> = index.ray_faces(body.bounds, area.low, [0.1,1.,1.], n).collect();
+        let mut ray: Vec<_> = index.ray_faces(body.bounds, area.low, [0.1,1.,1.], n, &mut 0).unwrap().collect();
         ray.sort_unstable();
         assert_eq!(ray, expected);
     }
@@ -1228,7 +1261,7 @@ fn geometry_piece_index_keeps_long_spans_margin_and_original_order() {
         let bounds = Bounds { low: [x, 0., 0.], high: [x + 1., 1., 1.] };
         let matches = |&i: &usize| bounds.overlaps(body.piece(i).bounds(), 0.5);
         let expected: Vec<_> = (0..body.piece_count()).filter(matches).collect();
-        let actual: Vec<_> = index.query(bounds, 0.5, body.piece_count()).filter(matches).collect();
+        let actual: Vec<_> = index.query(bounds, 0.5, body.piece_count(), &mut 0).unwrap().filter(matches).collect();
         assert_eq!(actual, expected);
     }
 }
@@ -1568,7 +1601,7 @@ impl FixedGeometry {
             let moving = a.piece(i);
             let swept = moving.bounds().swept_to(part.position,direction,length,length,0.,0.);
             if large && !swept.overlaps(fixed.bounds, CONTACT_EPS) { continue; }
-            for j in index.query(swept, CONTACT_EPS, fixed.piece_count()) {
+            for j in index.query(swept, CONTACT_EPS, fixed.piece_count(), &mut work).ok()? {
                 if large { charge(&mut work, 1).ok()?; }
                 let piece = fixed.piece(j);
                 if !swept.overlaps(piece.bounds(),CONTACT_EPS) { continue; }
@@ -1772,7 +1805,7 @@ impl FixedGeometry {
             high: std::array::from_fn(|i| start[i].max(end[i])),
         };
         for id in PieceIndex::candidates(&index.spans, index.split, index.axis, index.secondary,
-            segment, CONTACT_EPS, mesh.faces.len()) {
+            segment, CONTACT_EPS, mesh.faces.len(), work)? {
             charge(work,1)?;
             let [a,b,c] = mesh.faces[id].map(|i|mesh.vertices[i]);
             if let Some((t, _)) = ray_triangle(origin,direction,a,b,c,best.unwrap_or(limit)) {
@@ -1910,7 +1943,7 @@ impl FixedGeometry {
             let moving = other.0.piece(i);
             let bounds = moving.bounds();
             if !bounds.overlaps(self.0.bounds, margin) { continue; }
-            for j in index.query(bounds, margin, self.0.piece_count()) {
+            for j in index.query(bounds, margin, self.0.piece_count(), work)? {
                 charge(work, 1)?;
                 let piece = self.0.piece(j);
                 if !bounds.overlaps(piece.bounds(), margin) { continue; }
@@ -1962,7 +1995,7 @@ impl FixedGeometry {
             charge(work,hull.len()).ok()?;
             let area = vertex_bounds(hull);
             if !area.overlaps(target.0.bounds,margin) { continue; }
-            for j in index.query(area,margin,right.len()) {
+            for j in index.query(area,margin,right.len(), work).ok()? {
                 charge(work,1).ok()?;
                 if !area.overlaps(bounds[j],margin) { continue; }
                 nl += usize::from(!keep_left[i]);
