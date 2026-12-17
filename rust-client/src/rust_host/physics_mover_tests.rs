@@ -5945,6 +5945,41 @@ fn legacy_position_reports_applied_force_with_gravity_and_weld_offset() {
 }
 
 #[test]
+fn replicated_body_position_rearms_between_physics_steps() {
+    let (lua,ctx,sched)=tests::setup_world(Vec::new());
+    let apply=|seq:u64,actions:Vec<Json>|world::apply_delta_with_lua(&lua,&ctx,&json!({
+        "version":1,"delta":true,"sequence":seq,"initial_replication_complete":true,
+        "actions":actions}),None).unwrap();
+    apply(2,vec![
+        json!({"kind":"create","sequence":1,"node":{"id":"part","name":"Carrier",
+            "class_name":"Part","parent":"ws","received_creation_complete":true,"properties":{"CanCollide":false}}}),
+        json!({"kind":"create","sequence":2,"node":{"id":"servo","name":"Servo",
+            "class_name":"BodyPosition","parent":"part","received_creation_complete":true,
+            "properties":{"Position":{"$vector3":[0,50,0]},"MaxForce":{"$vector3":[0,0,0]}}}})
+    ]);
+    lua.load(r#"
+        workspace.Gravity=0
+        workspace.Carrier.Position=Vector3.new(0,50,0)
+        hits=0
+        workspace.Carrier.Servo.ReachedTarget:Connect(function() hits+=1 end)
+    "#).exec().unwrap();
+    let check=|expected:i32| {
+        lua.load("workspace:StepPhysics(1/240); workspace:StepPhysics(1/240)").exec().unwrap();
+        crate::rust_host::scheduler::step(&lua,&sched,std::time::Instant::now(),std::time::Duration::from_millis(50));
+        assert_eq!(lua.globals().get::<i32>("hits").unwrap(),expected);
+    };
+    check(1);
+    let same=|seq:u64|json!({"kind":"set","sequence":seq,"id":"servo","fields":{"Position":{"$vector3":[0,50,0]}}});
+    apply(3,vec![same(3)]);
+    check(1);
+    let away=json!({"kind":"set_property","sequence":4,"id":"servo","key":"Position","value":{"$vector3":[8,50,0]}});
+    apply(5,vec![away.clone(),same(5)]);
+    check(2);
+    apply(6,vec![away,same(6)]);
+    check(2);
+}
+
+#[test]
 fn legacy_position_notifies_once_per_target_at_point_one_stud() {
     let (lua, ctx, sched) = tests::setup_world(Vec::new());
     lua.load(r#"

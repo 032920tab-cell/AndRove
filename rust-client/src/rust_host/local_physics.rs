@@ -1404,6 +1404,31 @@ pub(crate) fn wake_released(lua: &Lua, ctx: &world::WorldRef, root: &str) {
     st.paused_activity = false;
 }
 
+// A committed batch may move a goal away and back before physics samples
+// the final pose. Only a distinct destination rearms an existing arrival.
+pub(crate) fn received_position_goals(lua: &Lua, ctx: &world::WorldRef, actions: &[Json], previous: u64) {
+    let Some(state) = lua.app_data_ref::<LocalPhysicsRef>() else { return };
+    let mut st = state.0.borrow_mut();
+    if st.positions.is_empty() || st.world_uid != ctx.borrow().uid { return; }
+    for action in actions {
+        let Some(id) = action.get("id").and_then(Json::as_str) else { continue };
+        let Some(record) = st.positions.get_mut(id) else { continue };
+        if record.goal.is_none() || action["sequence"].as_u64().unwrap_or(0) <= previous
+            || !matches!(action["kind"].as_str(), Some("set" | "set_property")) {
+            continue;
+        }
+        let value = match action.get("fields").and_then(Json::as_object) {
+            Some(fields) => fields.get("Position"),
+            None if action.get("property").or_else(|| action.get("key")).and_then(Json::as_str)
+                == Some("Position") => action.get("value"),
+            None => None,
+        };
+        if value.is_some() && parse_vec3_any(value) != record.goal {
+            record.goal = None;
+        }
+    }
+}
+
 pub(crate) fn position_goal_changed(lua: &Lua, ctx: &world::WorldRef, id: &str) {
     if let Some(state) = lua.app_data_ref::<LocalPhysicsRef>() {
         let mut st = state.0.borrow_mut();

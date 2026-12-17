@@ -2998,6 +2998,7 @@ pub fn apply_delta_with_lua(
     ctx.borrow_mut()
         .apply_delta(delta, shared)
         .map_err(mlua::Error::RuntimeError)?;
+    super::frame_phases::local_physics::received_position_goals(lua,ctx,actions,starting_sequence);
     if let Some(receipt) = collision {
         receipt.commit(lua,ctx,&mut property_events)?;
     }
