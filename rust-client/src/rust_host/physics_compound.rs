@@ -4,6 +4,43 @@
 //! corrections do not invalidate the cache. No scratch for loose parts.
 use super::*;
 
+#[test]
+fn moving_mesh_pair_uses_actual_overlap_and_world_patch_midpoint() {
+    let cube = |x: f64, r: f64| (0..8).map(|i| [
+        x + if i & 1 == 0 { -r } else { r },
+        if i & 2 == 0 { -r } else { r },
+        if i & 4 == 0 { -r } else { r },
+    ]).collect::<Vec<_>>();
+    let left = geometry::FixedGeometry::from_hulls(vec![cube(0.2,0.4)]);
+    let right = geometry::FixedGeometry::from_hulls(vec![cube(0.,1.)]);
+    let q = geometry::PosedPrimitive {
+        position:[10.,12.,5.], rotation:[0.,-1.,0.,1.,0.,0.,0.,0.,1.], size:[2.;3], shape:1,
+    };
+    let p = geometry::PosedPrimitive { position:[9.7,12.6,5.], size:[1.2;3], ..q };
+    for (a,b,ma,mb,sign) in [(&p,&q,&left,&right,1.),(&q,&p,&right,&left,-1.)] {
+        let (face,depth) = mesh_pair_contact(a,b,ma,mb).expect("missing deep mesh pair");
+        assert!((depth-0.6).abs()<1e-6,"{depth}");
+        assert!((face.area-0.64).abs()<1e-6);
+        assert!(len3(sub3(face.point,[9.7,12.7,5.]))<1e-6,"{:?}",face.point);
+        assert!(len3(sub3(face.normal,[0.,sign,0.]))<1e-6);
+    }
+    let gap = geometry::FixedGeometry::from_hulls(vec![cube(-2.,1.),cube(2.,1.)]);
+    let centered = geometry::PosedPrimitive { position:[10.,11.8,5.], ..p };
+    assert!(mesh_pair_contact(&centered,&q,&left,&gap).is_none());
+}
+
+fn mesh_pair_contact(
+    a: &geometry::PosedPrimitive, b: &geometry::PosedPrimitive,
+    source: &geometry::FixedGeometry, target: &geometry::FixedGeometry,
+) -> Option<(summaries::Face, f64)> {
+    let relative = precise::relative_to(b,a);
+    let (mut face,depth) = spin::mesh_pair_contact(&relative,source,target)?;
+    let mid = sub3(face.point, scale3(face.normal, depth * 0.5));
+    face.point = add3(b.position, mul_mat_vec(&b.rotation,mid));
+    face.normal = mul_mat_vec(&b.rotation,face.normal);
+    Some((face,depth))
+}
+
 fn mesh_contact(
     primitive: &geometry::PosedPrimitive,
     part: &geometry::PosedPrimitive,
@@ -777,14 +814,7 @@ impl Shapes {
                     // enclosing boxes deeply intersect. Never turn a missing
                     // primitive contact into an outer-box correction.
                     let surface = if let (Some((_, left)), Some((_, right))) = (ma, mb) {
-                        if left
-                            .at_pose(&precise::relative_to(&q, &p))
-                            .intersects_mesh(right)
-                            == Some(false)
-                        {
-                            continue;
-                        }
-                        round::member_contact(&p, &q, sub3(a.lin_vel, b.lin_vel))
+                        mesh_pair_contact(&p, &q, left, right)
                     } else if let Some((_, mesh)) = ma {
                         mesh_contact(&q, &p, mesh, true)
                     } else if let Some((_, mesh)) = mb {
@@ -1146,7 +1176,8 @@ impl Shapes {
                         (None, None) => round::member_contact(&moving, &target_piece, v),
                         (Some((_, m)), None) => mesh_contact(&target_piece, &moving, m, true),
                         (None, Some((_, m))) => mesh_contact(&moving, &target_piece, m, false),
-                        _ => None,
+                        (Some((_, left)), Some((_, right))) =>
+                            mesh_pair_contact(&moving, &target_piece, left, right),
                     }
                     // A separating contact must not suppress the rest of
                     // the rotation: another face may swing back into it.
