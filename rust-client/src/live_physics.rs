@@ -1854,7 +1854,7 @@ struct SeatBase {
 
 impl SeatBase {
     fn rider_velocity(&self, view: &WorldView, position: [f64; 3]) -> [f64; 3] {
-        SurfaceMotion::read(view, &self.source, self.origin).at(position)
+        SurfaceMotion::read(view, &self.source, self.origin, None).at(position)
     }
 }
 
@@ -1867,12 +1867,17 @@ pub(crate) struct SurfaceMotion {
 
 impl SurfaceMotion {
     pub(crate) fn received(view: &WorldView, node: &ReadOnlyNode, origin: [f64; 3]) -> Option<Self> {
+        Self::received_with_center(view, node, origin, None)
+    }
+
+    pub(crate) fn received_with_center(view: &WorldView, node: &ReadOnlyNode, origin: [f64; 3],
+        center: Option<[f64; 3]>) -> Option<Self> {
         // Unlike an anchored conveyor, Terrain defines the fixed world frame.
         if node.class_name() == "Terrain" { return None; }
         if !node.has_property("AssemblyLinearVelocity") && !node.has_property("AssemblyAngularVelocity")
             && !node.has_property("Velocity") && !node.has_property("RotVelocity")
             && !node.has_property("ReplicationPV") { return None; }
-        let motion = Self::read(view, node, origin);
+        let motion = Self::read(view, node, origin, center);
         motion.spin.iter().chain(&motion.linear).all(|v| v.is_finite() && v.abs() <= 1e6)
             .then_some(motion)
     }
@@ -1884,7 +1889,7 @@ impl SurfaceMotion {
         }
     }
 
-    fn read(view: &WorldView, node: &ReadOnlyNode, origin: [f64; 3]) -> Self {
+    fn read(view: &WorldView, node: &ReadOnlyNode, origin: [f64; 3], center: Option<[f64; 3]>) -> Self {
         let created = node.created_sequence().unwrap_or(0);
         let revision = |key: &str| node.metadata_u64("property_revisions", key).unwrap_or(created);
         let pv = node.has_property("ReplicationPV")
@@ -1907,7 +1912,7 @@ impl SurfaceMotion {
         let (spin,_) = component("AssemblyAngularVelocity","RotVelocity",pv.map(|v| v.1));
         // Legacy Velocity is already evaluated at the part, not the assembly COM.
         let center = if at_part { origin } else {
-            received_vector(node.property("AssemblyCenterOfMass")).unwrap_or(origin)
+            center.or_else(|| received_vector(node.property("AssemblyCenterOfMass"))).unwrap_or(origin)
         };
         Self { linear, spin, center }
     }

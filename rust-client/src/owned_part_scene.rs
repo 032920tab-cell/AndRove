@@ -904,6 +904,21 @@ fn support_frame(view: &WorldView, id: &str) -> Option<crate::character_contacts
 fn fixed_support(view: &WorldView, id: &str) -> bool {
     view.class_name(id) == Some("Terrain") || field(view,id,"Anchored") == Some(json!(true))
 }
+
+fn support_center(view: &WorldView, node: &ReadOnlyNode, base: crate::character_contacts::Frame) -> [f64;3] {
+    if node.class_name() == "Terrain" { return base.0; }
+    if let Some(center) = node.property("AssemblyCenterOfMass").as_ref().and_then(vec3_ref) {
+        return center;
+    }
+    let offset = if mesh_class(node.class_name()) {
+        size_node(view,node).map(|size| mesh_offset(view,node.id(),size))
+    } else if let Some(shape @ (3|4)) = primitive_node(view,node) {
+        size_node(view,node).and_then(|size|
+            crate::rust_host::frame_phases::local_physics::unit_primitive(size,shape).map(|p|p.0))
+    } else { None };
+    offset.map_or(base.0, |p| crate::character_contacts::mul(&base,
+        &(p,rove_client_core::physics::IDENTITY_ROTATION)).0)
+}
 use crate::rust_host::frame_phases::local_physics::AnimationSpring;
 
 struct AnimationSettings {
@@ -1630,14 +1645,12 @@ impl Scene {
                     let goal = crate::character_contacts::mul(&base,&b.1);
                     let drives = joint_drives(view,force,a.1,goal,reversed,settings,start).ok_or(missing)?;
                     let node = view.read_only_node(&b.0).ok_or(missing)?;
-                    let motion = crate::live_physics::SurfaceMotion::received(view,&node,base.0);
+                    let center = drives.iter().flatten().any(|d| d.centered)
+                        .then(|| support_center(view,&node,base));
+                    let motion = crate::live_physics::SurfaceMotion::received_with_center(view,&node,base.0,center);
                     for mut d in drives.into_iter().flatten() {
-                        if d.centered {
-                            d.target = if node.class_name() == "Terrain" {
-                                base.0
-                            } else {
-                                node.property("AssemblyCenterOfMass").as_ref().and_then(vec3_ref).unwrap_or(base.0)
-                            };
+                        if let Some(center) = center.filter(|_| d.centered) {
+                            d.target = center;
                         }
                         if let Some(m) = motion.filter(|_| d.centered) {
                             // Legacy Velocity is measured at the member origin.

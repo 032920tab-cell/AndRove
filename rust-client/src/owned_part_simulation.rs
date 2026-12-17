@@ -2107,6 +2107,40 @@ mod scene_cache_tests {
     }
 
     #[test]
+    fn centered_line_force_resolves_rotated_support_mass_when_center_is_omitted() {
+        let parents = HashMap::from([("Part".into(),"BasePart".into()),
+            ("WedgePart".into(),"BasePart".into()),("MeshPart".into(),"BasePart".into())]);
+        for (class,expected) in [("WedgePart",[5.,0.,1.]),("Part",[5.,0.,1.]),("MeshPart",[4.,1.,0.])] {
+            let mut store = created(json!([
+                {"id":"ws","class_name":"Workspace","properties":{}},
+                {"id":"box","class_name":"Part","parent":"ws","properties":{"Mass":2.}},
+                {"id":"a","class_name":"Attachment","parent":"box","received_creation_complete":true,"properties":{}},
+                {"id":"base","class_name":class,"parent":"ws","properties":{"Anchored":true,
+                    "Shape":3,"Size":{"$vector3":[6,6,6]},"InitialSize":{"$vector3":[3,3,3]},
+                    "UnscaledVolume":27.,"UnscaledCofm":{"$vector3":[0.5,0,0]},
+                    "CFrame":{"position":[4,0,0],"rotation":[0,-1,0,1,0,0,0,0,1]},
+                    "AssemblyLinearVelocity":{"$vector3":[2,0,0]},"AssemblyAngularVelocity":{"$vector3":[0,0,3]}}},
+                {"id":"b","class_name":"Attachment","parent":"base","received_creation_complete":true,"properties":{}},
+                {"id":"line","class_name":"LineForce","parent":"ws","received_creation_complete":true,
+                    "properties":{"Enabled":true,"Attachment0":{"$ref":"a"},"Attachment1":{"$ref":"b"},
+                        "ApplyAtCenterOfMass":true,"Magnitude":8.}}
+            ]));
+            let scene = Scene::build(&store.view(),&parents);
+            let check = |store:&WorldStore, point| {
+                let loads = scene.loads(&store.view(),"box",[2.;3]).unwrap();
+                let d = &loads.positions[0];
+                assert_eq!(d.target,point,"{class}");
+                assert_eq!(d.support,[2.,0.,0.],"{class}");
+            };
+            check(&store,expected);
+            store.apply_delta(&json!({"version":1,"delta":true,"sequence":7,"actions":[
+                {"kind":"set","sequence":7,"id":"base","fields":{"AssemblyCenterOfMass":{"$vector3":[9,8,7]}}}
+            ]})).unwrap();
+            check(&store,[9.,8.,7.]);
+        }
+    }
+
+    #[test]
     fn centered_line_force_uses_translating_center_for_legacy_and_assembly_velocity() {
         let parents = HashMap::from([("Part".into(),"BasePart".into()),
             ("LineForce".into(),"Constraint".into())]);
