@@ -683,7 +683,7 @@ fn check_route(lua: &Lua, ctx: &WorldRef, key: &PathKey, start: usize, batch: bo
         // Keep only IDs, not second copies of potentially long routes.
         // World writes between frames (including signal callbacks) invalidate
         // reuse even before the next scheduled monitor sample.
-        let epoch = ctx.borrow().nodes.epoch();
+        let epoch = ctx.borrow().nodes.nonvisual_epoch();
         if monitor.scan_epoch != epoch {
             monitor.scans.clear();
             monitor.scan_epoch = epoch;

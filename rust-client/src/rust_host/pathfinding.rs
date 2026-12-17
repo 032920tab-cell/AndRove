@@ -432,7 +432,17 @@ fn independently_computed_routes_share_only_unchanged_queries() -> mlua::Result<
     assert_eq!(storage_bytes(&lua,&ctx),one);
     assert_eq!(registry(&lua)?.borrow().searches,1);
     lua.load(r#"
+        for i=1,16 do
+            floor.Color=Color3.fromRGB(i,0,0)
+            floor.Transparency=i/20
+            paths[1]:ComputeAsync(Vector3.new(-100,1,0),Vector3.new(100,1,0))
+            assert(paths[1].Status==Enum.PathStatus.Success)
+        end
+    "#).exec()?;
+    assert_eq!(registry(&lua)?.borrow().searches,1,"cosmetic changes forced new searches");
+    lua.load(r#"
         floor.Material=Enum.Material.Ice
+        floor.Transparency=0
         assert(route(math.huge).Status==Enum.PathStatus.NoPath)
         assert(route(1).Status==Enum.PathStatus.Success)
         assert(route(math.huge).Status==Enum.PathStatus.NoPath)
@@ -729,14 +739,14 @@ fn create_path_instance(
     };
     {
         let mut world = ctx.borrow_mut();
-        let before = world.nodes.epoch();
+        let before = world.nodes.nonvisual_epoch();
         world.nodes.insert(id.clone(), node);
         world.record_order(&id);
         // A fresh, unparented Path has no navigation geometry. Do not
         // advance across any other edit, including callbacks or pruning.
         let mut state = reg.borrow_mut();
         if state.query_epoch == before {
-            state.query_epoch = world.nodes.epoch();
+            state.query_epoch = world.nodes.nonvisual_epoch();
         }
     }
     reg.borrow_mut().paths.insert(
@@ -777,7 +787,7 @@ fn compute_route(
     let key = (wkey,id.to_owned());
     let (params,shared) = {
         let mut state = reg.borrow_mut();
-        if state.query_epoch != ctx.borrow().nodes.epoch() {
+        if state.query_epoch != ctx.borrow().nodes.nonvisual_epoch() {
             state.queries.clear();
         }
         let params = state.paths.get(&key)
@@ -819,7 +829,7 @@ fn compute_route(
     }
     {
         let mut state = reg.borrow_mut();
-        state.query_epoch = ctx.borrow().nodes.epoch();
+        state.query_epoch = ctx.borrow().nodes.nonvisual_epoch();
         if status == PathStatusKind::Success {
             if state.queries.len() == MAX_RECENT_QUERIES { state.queries.remove(0); }
             state.queries.push(RouteQuery { key,start,finish,max_distance,smooth });

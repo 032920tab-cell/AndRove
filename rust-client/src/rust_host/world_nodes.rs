@@ -74,6 +74,9 @@ type TrackedClasses = std::collections::HashMap<
 pub struct NodeMap {
     /// Changes on every mutation (see `NEXT_EPOCH`); copied by `clone`.
     epoch: u64,
+    /// Last write not certified as purely visual. Unlike a journal cursor
+    /// this stays constant through arbitrarily long recolor batches.
+    nonvisual_epoch: u64,
     /// Both received terrain and sparse edits can wake loose bodies.
     terrain_epoch: u64,
     /// Player records used by pending identity lookups, independent of pose writes.
@@ -462,6 +465,7 @@ impl Clone for NodeMap {
     fn clone(&self) -> Self {
         Self {
             epoch: self.epoch,
+            nonvisual_epoch: self.nonvisual_epoch,
             terrain_epoch: self.terrain_epoch,
             roster_epoch: self.roster_epoch,
             header_epoch: std::cell::Cell::new(NEXT_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed)),
@@ -478,6 +482,9 @@ impl NodeMap {
     /// value is the same (copies share it until either side mutates).
     pub fn epoch(&self) -> u64 {
         self.epoch
+    }
+    pub(crate) fn nonvisual_epoch(&self) -> u64 {
+        self.nonvisual_epoch
     }
     /// See `header_epoch`: equal values mean no header or membership change between.
     pub(crate) fn header_epoch(&self) -> u64 {
@@ -585,6 +592,7 @@ impl NodeMap {
     }
     fn bump_epoch(&mut self) {
         self.epoch = NEXT_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.nonvisual_epoch = self.epoch;
     }
     /// A mutation of one node: also noted in the change log.
     fn bump_epoch_for(&mut self, id: &str) {
@@ -1258,7 +1266,7 @@ impl NodeMap {
     }
     /// Visual part edits synchronize normally but leave spatial caches intact.
     fn note_visual_write(&mut self, id: &str) {
-        self.bump_epoch();
+        self.epoch = NEXT_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if let Some(log) = self.sync_log.get_mut() {
             // A pending pose or general edit must stay visible to physics.
             if log.end() <= log.handed_out || log.ids.last() != Some(id) {
@@ -2618,14 +2626,22 @@ mod tests {
         let stale = map.sync_cursor();
         map.note_terrain_region("old", [[2; 3]; 2]);
         let current = map.sync_cursor();
+        let physical = map.nonvisual_epoch();
         for i in 0..SYNC_LOG_LIMIT * 2 {
             map.note_visual_write(if i % 2 == 0 { "red" } else { "blue" });
         }
+        assert_ne!(map.epoch(),physical);
+        assert_eq!(map.nonvisual_epoch(),physical);
+        assert_eq!(map.clone().nonvisual_epoch(),physical);
         assert!(!map.changes_since(current, |_| panic!("actor history was lost")));
         assert!(!map.physics_changes_since(stale, |_, _| panic!("lost terrain edit")));
         assert!(map.physics_changes_since(current, |_, _| panic!("visual wake")));
         map.note_terrain_region("new", [[3; 3]; 2]);
+        let terrain = map.nonvisual_epoch();
+        assert_ne!(terrain,physical);
         map.record_write("box", true);
+        let moved = map.nonvisual_epoch();
+        assert_ne!(moved,terrain);
         let mut edits = Vec::new();
         assert!(map.physics_changes_since(current, |id, bounds| edits.push((id.to_owned(), bounds))));
         assert_eq!(edits, [("new".into(), Some([[3; 3]; 2])), ("box".into(), None)]);
@@ -2633,6 +2649,7 @@ mod tests {
         assert!(map.physics_changes_with_pose_since(current, |_, pose| poses.push(pose)));
         assert_eq!(poses, [false, true]);
         map.bump_epoch_all();
+        assert_ne!(map.nonvisual_epoch(),moved);
         assert!(!map.physics_changes_since(current, |_, _| panic!("bulk reset")));
     }
 
