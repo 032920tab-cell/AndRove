@@ -1233,6 +1233,29 @@ fn deep_compound_exit_rechecks_blockers_beyond_initial_margin() {
 }
 
 #[test]
+fn triangulated_boxes_skip_redundant_edge_axes() {
+    let cube = FixedGeometry::from_hulls(vec![(0..8).map(|i| [
+        if i & 1 == 0 { -1. } else { 1. },
+        if i & 2 == 0 { -1. } else { 1. },
+        if i & 4 == 0 { -1. } else { 1. },
+    ]).collect()]);
+    let shifted = cube.at_pose(&PosedPrimitive {
+        position:[1.7,0.1,0.2],rotation:IDENTITY_ROT,size:[2.;3],shape:1,
+    });
+    let mut work = 0;
+    let (_,normal,depth) = shifted.hull_exit_candidate(&cube,&mut work).unwrap();
+    assert!((depth-0.3).abs()<1e-6 && normal[0]>0.999999);
+    assert_eq!(work,16);
+    let Geometry::Hulls(parts) = &cube.0.geometry else { unreachable!() };
+    let mut clipped = parts[0].clone();
+    clipped[7] = clipped[0];
+    let incomplete = FixedGeometry::from_hulls(vec![clipped]);
+    let mut work = 0;
+    let _ = shifted.hull_exit_candidate(&incomplete,&mut work);
+    assert!(work > 16);
+}
+
+#[test]
 fn compound_edge_search_stops_at_shared_work_limit() {
     let bars = FixedGeometry::from_hulls((0..32).map(|i| {
         let (s,c) = (i as f64 * 0.07).sin_cos();
@@ -1718,6 +1741,45 @@ impl FixedGeometry {
     fn hull_exit_candidate(&self, target: &Self, work: &mut usize)
         -> Option<(V3,V3,f64)>
     {
+        // A single convex hull containing every corner of its AABB
+        // fills that box exactly. Never assume this for a compound,
+        // a tilted box or an incomplete set of corners.
+        let is_box = |body: &Body| {
+            let Geometry::Hulls(parts) = &body.geometry else { return false };
+            if parts.len() != 1 || parts[0].len() != 8 { return false; }
+            let mut corners = 0u8;
+            for p in &parts[0] {
+                let mut index = 0;
+                for i in 0..3 {
+                    if p[i] == body.bounds.high[i] { index |= 1 << i; }
+                    else if p[i] != body.bounds.low[i] { return false; }
+                }
+                corners |= 1 << index;
+            }
+            corners == u8::MAX
+        };
+        if is_box(&self.0) && is_box(&target.0) {
+            charge(work,16).ok()?;
+            let (a,b) = (self.0.bounds,target.0.bounds);
+            let mut depth = f64::INFINITY;
+            let mut normal = [0.;3];
+            let mut point = std::array::from_fn(|i|
+                (a.low[i].max(b.low[i]) + a.high[i].min(b.high[i])) * 0.5);
+            for i in 0..3 {
+                for (d,sign) in [(b.high[i]-a.low[i],1.),(a.high[i]-b.low[i],-1.)] {
+                    if d < depth {
+                        depth = d;
+                        normal = [0.;3];
+                        normal[i] = sign;
+                    }
+                }
+            }
+            for i in 0..3 {
+                if normal[i] > 0. { point[i] = b.high[i]; }
+                if normal[i] < 0. { point[i] = b.low[i]; }
+            }
+            return Some((point,normal,depth));
+        }
         let direct = self.exit_along_faces(target, f64::INFINITY, work);
         let limit = direct.map_or(f64::INFINITY, |(_,_,depth)| depth);
         // The moving hull may carry the shorter separating axis. Reversing
@@ -1736,19 +1798,29 @@ impl FixedGeometry {
         // Opposite directions represent the same edge. Keep the list
         // bounded by the shared query budget, including deduplication.
         let directions = |faces: &[[V3;3]], work: &mut usize| -> Option<Vec<V3>> {
-            let mut dirs = Vec::new();
+            // A true convex edge belongs to two non-coplanar faces.
+            // Directions seen only within parallel faces are diagonals.
+            let mut dirs: Vec<(V3,V3,bool)> = Vec::new();
             for &[a,b,c] in faces {
+                let normal = cross(sub3(b,a),sub3(c,a));
+                let len = length3(normal);
+                if len <= 1e-12 { continue; }
+                let normal = scale3(normal,1./len);
                 for edge in [sub3(b,a),sub3(c,b),sub3(a,c)] {
                     charge(work,dirs.len()+1).ok()?;
                     let len = length3(edge);
                     if len <= 1e-12 { continue; }
                     let unit = scale3(edge,1./len);
-                    if !dirs.iter().any(|&d| length3(cross(d,unit)) < 1e-10) {
-                        dirs.push(unit);
+                    if let Some((_,first,real)) = dirs.iter_mut()
+                        .find(|(d,_,_)| length3(cross(*d,unit)) < 1e-10)
+                    {
+                        *real |= length3(cross(*first,normal)) > 1e-10;
+                    } else {
+                        dirs.push((unit,normal,false));
                     }
                 }
             }
-            Some(dirs)
+            Some(dirs.into_iter().filter_map(|(axis,_,real)| real.then_some(axis)).collect())
         };
         let left = directions(self.water_faces()?,work)?;
         let right = directions(target.water_faces()?,work)?;
