@@ -1426,6 +1426,12 @@ impl Graph {
                     if error.contains("joint endpoint is unresolved") {
                         continue;
                     }
+                    // Callers reuse seen as the set of selected bodies.
+                    // Roll back only this walk, preserving completed groups.
+                    seen.remove(id);
+                    for &part in result.iter() {
+                        seen.remove(part);
+                    }
                     result.clear();
                     return Err(err(format!("connected parts unavailable: {error}")));
                 }
@@ -2324,9 +2330,12 @@ mod graph_cache_tests {
         let mut seen = HashSet::default();
         let mut parts = Vec::with_capacity(8);
         let storage = parts.as_ptr();
+        seen.insert("prior");
         assert!(graph.connected_into("a", &mut seen, &mut parts).is_err());
         assert!(parts.is_empty());
-        seen.clear();
+        assert_eq!(seen.len(), 1);
+        assert!(seen.contains("prior"));
+        assert!(graph.connected_into("b", &mut seen, &mut parts).is_err());
         graph.connected_into("x", &mut seen, &mut parts).unwrap();
         assert_eq!(parts, ["y", "w", "z"]);
         assert_eq!(parts.as_ptr(), storage);

@@ -3891,6 +3891,7 @@ fn run_simulation(
     // A deferred body can have welded children already in passive_parts.
     let mut selected = HashSet::<&str, foldhash::fast::RandomState>::default();
     let mut deferred = HashSet::<&str, foldhash::fast::RandomState>::default();
+    let mut connected = Vec::new();
     if !explicit_call && unanchored_candidates.len() > assembly_limit {
         let mut groups = 0;
         let mut deferred_active = 0;
@@ -3901,7 +3902,7 @@ fn run_simulation(
             }
             if groups < assembly_limit {
                 if graph.incident.contains_key(id) {
-                    let _ = graph.connected_ids(id, &mut selected);
+                    let _ = graph.connected_into(id, &mut selected, &mut connected);
                 }
                 groups += 1;
                 continue;
@@ -3911,7 +3912,7 @@ fn run_simulation(
                 deferred_active += 1;
             }
             if graph.incident.contains_key(id) {
-                let _ = graph.connected_ids(id, &mut deferred);
+                let _ = graph.connected_into(id, &mut deferred, &mut connected);
             }
             deferred.insert(id);
             if let Some(part) = scene.moving_part(root_set, id) {
@@ -3935,7 +3936,7 @@ fn run_simulation(
         if filter_parts.is_some() {
             for &id in &unanchored_candidates {
                 if graph.incident.contains_key(id) && !selected.contains(id) {
-                    let _ = graph.connected_ids(id, &mut selected);
+                    let _ = graph.connected_into(id, &mut selected, &mut connected);
                 }
             }
         }
@@ -3976,7 +3977,6 @@ fn run_simulation(
     nearby.water = water.as_ref().map(|w| w.terrain);
     let surface_rows = state_rc.borrow().surfaces.rows.clone();
     let mut visited_members = HashSet::<&str, foldhash::fast::RandomState>::default();
-    let mut connected = Vec::new();
     let mut seen = HashSet::default();
     let mut goal_parts = Vec::new();
     let mut deadlines = Vec::new();
@@ -3995,8 +3995,7 @@ fn run_simulation(
             break;
         }
         seen.clear();
-        // An incomplete joint leaves the output empty. Never treat the
-        // traversal's partial visited set as solved members.
+        // An incomplete joint leaves the output empty; solve the candidate alone.
         let _ = graph.connected_into(cand_id, &mut seen, &mut connected);
         connected.retain(|m| root_set.contains_key(*m));
         visited_members.extend(connected.iter().copied());
@@ -13938,6 +13937,33 @@ mod tests {
         "#).exec().unwrap();
         pump_frames(&lua, &ctx, &sched, 1, 1./60.);
         lua.load("assert(hits[-1] and hits[1])").exec().unwrap();
+    }
+
+    #[test]
+    fn filtered_steps_keep_support_after_incomplete_weld_walk() {
+        let part = |id: &str, y: f64| json!({
+            "id":id,"class_name":"Part","name":id,"parent":"ws",
+            "properties":{"Anchored":false,"CanCollide":true,"CanTouch":true,
+                "Size":{"$vector3":[2,2,2]},
+                "Position":{"$vector3":[0,y,0]},
+                "CFrame":{"$cframe":{"position":[0,y,0],"rotation":[1,0,0,0,1,0,0,0,1]}}}
+        });
+        let (lua, ctx, _) = setup_world(vec![
+            part("Box",26.), part("Support",20.), part("Other",5.),
+            json!({"id":"ab","class_name":"WeldConstraint","parent":"ws",
+                "properties":{"Part0":{"$ref":"Box"},"Part1":{"$ref":"Support"},"Enabled":true}}),
+            json!({"id":"bc","class_name":"WeldConstraint","parent":"ws",
+                "properties":{"Part0":{"$ref":"Support"},"Part1":{"$ref":"Other"},"Enabled":null}}),
+        ]);
+        let graph = joint_graph::Graph::build(&ctx, joint_graph::Scope::Rigid).unwrap();
+        assert!(graph.active("ab").unwrap());
+        assert!(graph.connected("Box",true).is_err());
+        lua.load(r#"
+            local box=workspace.Box
+            for i=1,5 do workspace:StepPhysics(.1,{box}) end
+            assert(math.abs(box.Position.Y-22)<.05,"lost support: "..box.Position.Y)
+            assert(workspace.Support.Position.Y==20)
+        "#).exec().unwrap();
     }
 
     #[test]

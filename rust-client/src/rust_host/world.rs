@@ -6543,9 +6543,10 @@ fn socket_report_parts(ctx: &WorldRef, sockets: &std::collections::HashSet<Strin
     graph.add_socket_targets(ctx, sockets, &mut joints);
     let w = ctx.borrow();
     let mut covered = std::collections::HashSet::default();
+    let mut members = Vec::new();
     for id in joints {
         if let Some(part) = graph.edge(&id).and_then(|e| e.a.as_deref()) {
-            let _ = graph.connected_ids(part, &mut covered);
+            let _ = graph.connected_into(part, &mut covered, &mut members);
         }
     }
     covered.into_iter()
