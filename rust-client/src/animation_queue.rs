@@ -7,7 +7,10 @@ use std::{
     thread,
 };
 
-const MAX_REQUESTS: usize = 256;
+pub(crate) const MAX_REQUESTS: usize = 256;
+// Only addresses wait here, never downloaded bodies. Match the VM's
+// outstanding reference bound while keeping the active loader window small.
+const MAX_OUTSTANDING: usize = 4096;
 const MAX_ASSETS: usize = 128;
 const DRAIN_BYTES: usize = 2 * 1024 * 1024;
 
@@ -19,6 +22,7 @@ struct Request {
 struct Asset {
     ready: Option<Body>,
     last_used: u64,
+    subscribers: usize,
 }
 /// A loaded reply, kept as JSON with its encoded length. It used to be kept as
 /// text and parsed again on delivery: for a large clip that was two more full
@@ -37,6 +41,7 @@ impl Body {
 struct State {
     open: bool,
     pending: BTreeMap<Request, String>,
+    waiting: VecDeque<Request>,
     assets: BTreeMap<String, Asset>,
     work: VecDeque<String>,
     bytes: usize,
@@ -119,39 +124,43 @@ impl AnimationQueue {
             return Err("animation loader is closed".into());
         }
         state.actors_seen |= actors_seen;
-        if actors.is_some() {
-            state
-                .pending
-                .retain(|key, _| key.actor.as_ref().is_none_or(|a| live.contains(a)));
+        let previous = state.pending.len();
+        if actors.is_some() && state.actors_seen {
+            let active = |key: &Request| key.actor.as_ref().is_none_or(|a| live.contains(a));
+            let State { pending, assets, .. } = &mut *state;
+            pending.retain(|key, canonical| {
+                if active(key) {
+                    return true;
+                }
+                assets.get_mut(canonical).unwrap().subscribers -= 1;
+                false
+            });
+            state.waiting.retain(active);
         }
-        for request in incoming {
-            if state.pending.contains_key(&request) {
-                continue;
+        let released = state.pending.len() != previous;
+        if released {
+            // The loader may be waiting for a body to become evictable.
+            self.shared.1.notify_one();
+        }
+        let mut added = false;
+        if !incoming.is_empty() {
+            let mut known: BTreeSet<_> = state.waiting.iter().collect();
+            let mut new = Vec::new();
+            for request in &incoming {
+                if !state.pending.contains_key(request) && known.insert(request) {
+                    new.push(request);
+                }
             }
-            if state.pending.len() >= MAX_REQUESTS {
+            if state.pending.len() + known.len() > MAX_OUTSTANDING {
                 return Err("animation request queue limit exceeded".into());
             }
-            let canonical = Reference::parse(&request.reference)
-                .map(|r| r.canonical())
-                .unwrap_or_else(|_| request.reference.clone());
-            if !state.assets.contains_key(&canonical) {
-                while state.assets.len() >= MAX_ASSETS {
-                    if !evict(&mut state) {
-                        return Err("animation asset queue limit exceeded".into());
-                    }
-                }
-                state.assets.insert(
-                    canonical.clone(),
-                    Asset {
-                        ready: None,
-                        last_used: 0,
-                    },
-                );
-                state.work.push_back(canonical.clone());
-            }
-            state.pending.insert(request, canonical);
+            added = !new.is_empty();
+            state.waiting.extend(new.into_iter().cloned());
         }
-        self.shared.1.notify_all();
+        if (released || added) && !state.waiting.is_empty() {
+            promote(&mut state);
+            self.shared.1.notify_one();
+        }
         Ok(())
     }
 
@@ -176,10 +185,11 @@ impl AnimationQueue {
             state.pending.remove(&request);
             state.tick += 1;
             let tick = state.tick;
-            if let Some(asset) = state.assets.get_mut(&canonical) {
-                asset.last_used = tick;
-            }
-            if !state.actors_seen && !state.pending.values().any(|other| *other == canonical) {
+            let root_only = !state.actors_seen;
+            let asset = state.assets.get_mut(&canonical).unwrap();
+            asset.last_used = tick;
+            asset.subscribers -= 1;
+            if root_only && asset.subscribers == 0 {
                 // The root VM keeps its compiled clip; this copy (up to MAX_CLIP_BYTES
                 // of JSON) would only sit in memory. A later request loads it again.
                 if let Some(asset) = state.assets.remove(&canonical) {
@@ -195,7 +205,10 @@ impl AnimationQueue {
             }
             output.push(response);
         }
-        self.shared.1.notify_all();
+        if !output.is_empty() {
+            promote(&mut state);
+            self.shared.1.notify_all();
+        }
         output
     }
 
@@ -203,6 +216,7 @@ impl AnimationQueue {
         if let Ok(mut state) = self.shared.0.lock() {
             state.open = false;
             state.pending.clear();
+            state.waiting.clear();
             state.work.clear();
             state.assets.clear();
             state.bytes = 0;
@@ -233,7 +247,7 @@ fn collect(
             .as_str()
             .filter(|s| !s.is_empty() && s.len() <= 512)
             .ok_or("invalid animation reference")?;
-        if output.len() >= MAX_REQUESTS {
+        if output.len() >= MAX_OUTSTANDING {
             return Err("animation request batch limit exceeded".into());
         }
         output.push(Request {
@@ -244,11 +258,33 @@ fn collect(
     Ok(())
 }
 
+fn promote(state: &mut State) {
+    while state.pending.len() < MAX_REQUESTS {
+        let Some(request) = state.waiting.front() else { break };
+        let canonical = Reference::parse(&request.reference)
+            .map(|r| r.canonical())
+            .unwrap_or_else(|_| request.reference.clone());
+        if !state.assets.contains_key(&canonical) {
+            if state.assets.len() >= MAX_ASSETS && !evict(state) {
+                break;
+            }
+            state.assets.insert(canonical.clone(), Asset {
+                ready: None,
+                last_used: 0,
+                subscribers: 0,
+            });
+            state.work.push_back(canonical.clone());
+        }
+        state.assets.get_mut(&canonical).unwrap().subscribers += 1;
+        state.pending.insert(state.waiting.pop_front().unwrap(), canonical);
+    }
+}
+
 fn evict(state: &mut State) -> bool {
     let key = state
         .assets
         .iter()
-        .filter(|(key, _)| !state.pending.values().any(|p| p == *key))
+        .filter(|(_, asset)| asset.subscribers == 0)
         .min_by_key(|(_, asset)| asset.last_used)
         .map(|(key, _)| key.clone());
     if let Some(key) = key {
@@ -273,6 +309,11 @@ fn load(shared: Shared, backend: Arc<dyn AnimationBackend>) {
                     return;
                 }
                 if let Some(key) = state.work.pop_front() {
+                    // An Actor may have dropped and re-requested this key
+                    // during the previous fetch. Don't charge it twice.
+                    if state.assets.get(&key).is_none_or(|asset| asset.ready.is_some()) {
+                        continue;
+                    }
                     break key;
                 }
                 state = match shared.1.wait(state) {

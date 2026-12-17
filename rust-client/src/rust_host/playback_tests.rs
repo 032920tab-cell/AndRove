@@ -322,6 +322,28 @@ fn animation_players_publish_one_loading_transition_per_shared_clip() -> mlua::R
 }
 
 #[test]
+fn preload_batch_spills_to_next_frame_without_reissuing_clips() -> mlua::Result<()> {
+    let (lua,ctx) = animation_content_test_world("", "");
+    let limit = crate::animation_queue::MAX_REQUESTS;
+    for i in 0..limit + 2 {
+        assert!(request_animation(&mut ensure_store(&lua), &ctx, &format!("rbxassetid://{}", i+1)));
+    }
+    let take = || ctx.borrow_mut().effects.remove("animation_requests").unwrap_or_else(||json!([]));
+    assert_eq!(take().as_array().unwrap().len(),limit);
+    let last = format!("rbxassetid://{}", limit + 2);
+    assert!(!request_animation(&mut ensure_store(&lua), &ctx, &last));
+    assert!(matches!(content_status::get(&lua,&ctx,&last), content_status::Status::Loading));
+    complete_animation_requests(&lua, &json!([{
+        "reference":format!("rbxassetid://{}",limit+1),"error":"unavailable"
+    }]))?;
+    step(&lua, &ctx, 0.01)?;
+    assert_eq!(take(),json!([{"reference":last}]));
+    step(&lua, &ctx, 0.01)?;
+    assert_eq!(take(),json!([]));
+    Ok(())
+}
+
+#[test]
 fn preload_discovers_inherited_and_content_only_dependencies() -> mlua::Result<()> {
     let (lua, ctx) = animation_content_test_world("", "");
     lua.load(r#"

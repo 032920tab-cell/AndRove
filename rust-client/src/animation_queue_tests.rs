@@ -123,6 +123,49 @@ fn close_does_not_wait_for_a_blocked_download() {
 }
 
 #[test]
+fn saturated_loader_drains_multiple_batches_without_losing_requests() {
+    let backend = Arc::new(Backend(AtomicUsize::new(0)));
+    let queue = AnimationQueue::new(backend.clone()).unwrap();
+    let batch = |start| json!({"animation_requests":(start..start+MAX_REQUESTS)
+        .map(|id|json!({"reference":format!("rbxassetid://{id}")})).collect::<Vec<_>>()});
+    for start in [10, 10, 10+MAX_REQUESTS] {
+        queue.observe(&batch(start)).unwrap();
+        assert!(queue.shared.0.lock().unwrap().assets.len() <= MAX_ASSETS);
+    }
+    let results = drain(&queue, 2 * MAX_REQUESTS);
+    let ids = results.iter().map(|r| r["reference"].as_str().unwrap()).collect::<BTreeSet<_>>();
+    assert_eq!(ids.len(), 2 * MAX_REQUESTS);
+    assert_eq!(backend.0.load(Ordering::SeqCst), ids.len());
+    assert!(queue.shared.0.lock().unwrap().pending.is_empty());
+}
+
+#[test]
+fn waiting_actor_requests_discarded_on_generation_change() {
+    let backend = Arc::new(Backend(AtomicUsize::new(0)));
+    let queue = AnimationQueue::new(backend.clone()).unwrap();
+    let rows = (10..10 + MAX_ASSETS)
+        .map(|id| json!({"reference":format!("rbxassetid://{id}")}))
+        .collect::<Vec<_>>();
+    queue.observe(&json!({
+        "animation_requests":rows,
+        "actor_runtime":[actor("worker", 1, "rbxassetid://900")]
+    })).unwrap();
+    assert_eq!(queue.shared.0.lock().unwrap().waiting.len(), 1);
+    queue.observe(&json!({
+        "actor_runtime":[actor("worker", 2, "rbxassetid://901")]
+    })).unwrap();
+    let replies = drain(&queue, MAX_ASSETS + 1);
+    let actors: Vec<_> = replies.iter().filter(|r| r.get("actor_id").is_some()).collect();
+    assert_eq!(actors.len(), 1);
+    assert_eq!(actors[0]["runtime_instance_generation"], 2);
+    assert_eq!(actors[0]["reference"], "rbxassetid://901");
+    assert_eq!(backend.0.load(Ordering::SeqCst), MAX_ASSETS + 1);
+    let state = queue.shared.0.lock().unwrap();
+    assert!(state.waiting.is_empty() && state.pending.is_empty());
+    assert!(state.assets.values().all(|asset| asset.subscribers == 0));
+}
+
+#[test]
 fn rejects_an_unbounded_request_batch_before_enqueuing() {
     let queue = AnimationQueue::new(Arc::new(Backend(AtomicUsize::new(0)))).unwrap();
     let rows = (1..=257)

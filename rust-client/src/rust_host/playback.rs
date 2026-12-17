@@ -217,6 +217,7 @@ struct Store {
     tracks: Vec<Rc<RefCell<TrackState>>>,
     retired_signals: RetiredSignals,
     animation_requested: HashSet<String>,
+    deferred_animations: std::collections::VecDeque<String>,
     preloaded: HashMap<String, content_status::Status>,
     animation_errors: HashMap<String, String>,
     animation_clips: HashMap<String, Rc<animation_clip::Clip>>,
@@ -2972,12 +2973,31 @@ fn request_animation(store: &mut Store, ctx: &WorldRef, reference: &str) -> bool
     // hundreds): the bounds here only protect memory, and a request that does
     // not fit is left for a later call rather than failing the script.
     if store.animation_requested.len() >= 4096 { return false; }
-    if ctx.borrow().effects.get("animation_requests").and_then(Json::as_array).map_or(0, Vec::len) >= 1024 {
-        return false;
-    }
     store.animation_requested.insert(reference.to_owned());
-    world::emit(ctx, "animation_requests", json!({"reference":reference}));
+    if !store.deferred_animations.is_empty() || animation_slots(ctx) == 0 {
+        store.deferred_animations.push_back(reference.to_owned());
+    } else {
+        world::emit(ctx, "animation_requests", json!({"reference":reference}));
+    }
     true
+}
+
+fn animation_slots(ctx: &WorldRef) -> usize {
+    let count = ctx.borrow().effects.get("animation_requests").and_then(Json::as_array).map_or(0, Vec::len);
+    crate::animation_queue::MAX_REQUESTS.saturating_sub(count)
+}
+
+fn flush_deferred_animations(store: &mut Store, ctx: &WorldRef) {
+    if store.deferred_animations.is_empty() { return; }
+    let mut slots = animation_slots(ctx);
+    while slots > 0 {
+        let Some(reference) = store.deferred_animations.pop_front() else { break };
+        if store.animation_clips.contains_key(&reference) || store.animation_errors.contains_key(&reference) {
+            continue;
+        }
+        world::emit(ctx, "animation_requests", json!({"reference":reference}));
+        slots -= 1;
+    }
 }
 
 fn animation_content_reference(ctx: &WorldRef, animation: &str) -> mlua::Result<String> {
@@ -3677,6 +3697,7 @@ pub fn step(lua: &Lua, ctx: &WorldRef, elapsed: f64) -> mlua::Result<()> {
     super::engine_methods::step(lua,ctx,elapsed)?;
     super::camera::step_interpolations(lua, ctx, elapsed)?;
     let mut store = ensure_store(lua);
+    flush_deferred_animations(&mut store, ctx);
     if store.mixer.is_some() {
         drop(store);
         modern_audio::step(lua, ctx, elapsed)?;
