@@ -212,6 +212,9 @@ pub(super) struct Layer {
 }
 
 impl Layer {
+    pub fn blend_size(&self) -> Option<usize> {
+        self.nested.as_ref().map(|n| n.source.blend.as_ref().unwrap().stops.len())
+    }
     fn base() -> Self {
         Self { nested: None, sample: None, rest_base: false, group: None, mask: None, rank: 0, pass_events: true, sign: 0, weight: 1.,
             extend: true, driver: None, extrapolate: None }
@@ -408,13 +411,10 @@ impl GraphSource {
                     .map(|full| source.window.duration(full)).unwrap_or_default();
                 let samples = child.samples(params);
                 let dominant = samples.iter().reduce(|a,b| if b.1 > a.1 {b} else {a}).unwrap().2.selection;
-                let mut total = 0.;
                 for (i,(_,id,w)) in child.stops.iter().enumerate() {
                     let weight = samples.iter().filter(|s| s.2.selection==Some(i as u16))
                         .map(|s| s.1).sum::<f64>();
-                    total += weight;
-                    let mix = if total == 0. { 0. } else { weight/total };
-                    layers[start+i].sample.as_ref().unwrap().set((mix,dominant==Some(i as u16)));
+                    layers[start+i].sample.as_ref().unwrap().set((weight,dominant==Some(i as u16)));
                     let factor = if child.independent {
                         w.driver.map_or(1.,|j| child.speeds[j as usize].evaluate(params))
                     } else if base > 0. {

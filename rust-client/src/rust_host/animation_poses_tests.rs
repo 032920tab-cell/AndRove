@@ -296,7 +296,16 @@ fn start_blend_expression(lua: &Lua, player: bool, expression: &str) {
         local blend=node(if planar then types.Blend2DNode else types.Blend1DNode)
         if polar then blend:SetAttribute("InputMode",Enum.AnimationNodeBlend2DInputMode.Polar) end
         if unsynced then blend:SetAttribute("PhaseSync",Enum.AnimationNodePhaseSync.Unsynced) end
-        wire(node(types.GraphOutput),"Pose",blend)
+        local output=blend
+        if nestedBlend then
+            output=node(types.AddNode)
+            wire(output,"Base",blend)
+            local silent=node(types.ClipNode)
+            silent:SetAttribute("AnimationId","Idle")
+            wire(output,"Additive",silent)
+            output:SetAttribute("Weight",0)
+        end
+        wire(node(types.GraphOutput),"Pose",output)
         local expr=Instance.new("AnimationValueNodeDefinition",g)
         expr.NodeType=Enum.AnimationValueNodeType.Expression
         expr:SetAttribute("Expression",positionExpression)
@@ -1064,10 +1073,44 @@ fn arithmetic_layers_apply_signed_motion_and_keep_events_at_zero_gain() {
 }
 
 #[test]
+fn nested_triangle_matches_standalone_rotation_and_translation() {
+    let sample=|nested| {
+        let (lua,ctx)=setup();
+        lua.globals().set("nestedBlend",nested).unwrap();
+        lua.load("planar={Idle={0,0},Walk={1,0},Run={0,1}}").exec().unwrap();
+        start_blend_for(&lua,false);
+        step(&lua,&ctx,0.);
+        for (name,x,r) in [
+            ("Idle",0.,[1.,0.,0.,0.,1.,0.,0.,0.,1.]),
+            ("Walk",4.,[0.,-1.,0.,1.,0.,0.,0.,0.,1.]),
+            ("Run",12.,[1.,0.,0.,0.,0.,-1.,0.,1.,0.]),
+        ] {
+            let mut data=clip(x);
+            for frame in data["keyframes"].as_array_mut().unwrap() {
+                frame["poses"][0]["rotation"]=json!(r);
+            }
+            complete(&lua,name,data);
+        }
+        lua.load("movement:SetParameter('Stick',Vector2.new(0,.5))").exec().unwrap();
+        step(&lua,&ctx,1.);
+        lua.load("return {joint.Transform:GetComponents()}").eval::<Vec<f64>>().unwrap()
+    };
+    let direct=sample(false);
+    assert_eq!(direct.len(),12);
+    assert!((direct[0]-3.5).abs()<0.001 && direct[3]<0.99);
+    let nested=sample(true);
+    for (x,y) in nested.iter().zip(&direct) {
+        assert!((x-y).abs()<0.00001,"{nested:?} vs {direct:?}");
+    }
+}
+
+#[test]
 fn locomotion_blend_under_gesture_keeps_phase_and_dominant_markers() {
     for player in [false,true] {
-        for (planar,free) in [(false,false),(true,false),(false,true),(true,true)] {
+        for (planar,free,masked) in [(false,false,false),(true,false,false),(false,true,false),(true,true,false),
+            (false,false,true),(true,false,true)] {
             let (lua,ctx)=setup();
+            lua.globals().set("masked",masked).unwrap();
             lua.globals().set("player",player).unwrap();
             lua.globals().set("planar",planar).unwrap();
             lua.globals().set("free",free).unwrap();
@@ -1090,10 +1133,22 @@ fn locomotion_blend_under_gesture_keeps_phase_and_dominant_markers() {
                     return n
                 end
                 local b=node(if planar then "Blend2DNode" else "Blend1DNode")
+                local head=Instance.new("MeshPart",rig)
+                head.Name="Head"
+                face=Instance.new("FaceControls",head)
                 if free then b:SetAttribute("PhaseSync",Enum.AnimationNodePhaseSync.Unsynced) end
                 for _,name in {"Run","Walk"} do
                     b:AddInputPin(name)
-                    local pin=wire(b,name,clip(name))
+                    local input=clip(name)
+                    if masked then
+                        local mask=node("MaskNode")
+                        wire(mask,"Pose",input)
+                        local weights=wire(mask,"Mask",nil)
+                        weights:SetAttribute("Arm",if name=="Walk" then .5 else .25)
+                        weights:SetAttribute("Head",if name=="Walk" then .5 else .25)
+                        input=mask
+                    end
+                    local pin=wire(b,name,input)
                     pin:SetAttribute(if planar then "X" else "Position",if name=="Run" then 1 else 0)
                     if planar then pin:SetAttribute("Y",0) end
                 end
@@ -1120,6 +1175,13 @@ fn locomotion_blend_under_gesture_keeps_phase_and_dominant_markers() {
             step(&lua,&ctx,0.);
             for (name,x,len) in [("Walk",4.,2.),("Run",12.,1.),("Wave",2.,2.)] {
                 let mut data=clip(x);
+                if masked && name!="Wave" {
+                    for frame in data["keyframes"].as_array_mut().unwrap() {
+                        frame["number_poses"]=json!([{
+                            "path":["Head","FaceControls","JawDrop"],"value":x/16.,"weight":1.
+                        }]);
+                    }
+                }
                 data["length"]=json!(len);
                 data["keyframes"][1]["time"]=json!(len);
                 for phase in [0.625,0.25] {
@@ -1134,6 +1196,21 @@ fn locomotion_blend_under_gesture_keeps_phase_and_dominant_markers() {
                 let actual:f64=lua.load("return joint.Transform.X").eval().unwrap();
                 assert!((actual-x).abs()<0.001,"{actual} != {x}");
             };
+            if masked {
+                // Per-input coverage is independent of the order of the pins.
+                check(0.875,2.);
+                lua.load("assert(math.abs(face.JawDrop-.140625)<.001);m:SetParameter('Travel',.75)").exec().unwrap();
+                check(0.,2.25);
+                lua.load("assert(math.abs(face.JawDrop-.171875)<.001)").exec().unwrap();
+                if !player {
+                    lua.load(r#"
+                        joint.Enabled=false
+                        animator:ApplyJointVelocities({joint})
+                        assert(math.abs(arm.AssemblyLinearVelocity.X-3.2)<.01)
+                    "#).exec().unwrap();
+                }
+                continue;
+            }
             check(0.875,if free {4.8125} else {3.875});
             lua.load("m:SetParameter('Travel',.75)").exec().unwrap();
             check(0.,if free {9.1875} else {5.875});

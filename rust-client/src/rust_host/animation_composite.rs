@@ -1,6 +1,46 @@
 //! Fold each authored path once in pin order, before rig binding.
 use super::*;
 
+// A blend space selects at most three clips. Keep their individual rotations
+// until all weights are known so quaternion signs use the strongest input.
+#[derive(Default)]
+struct Mix {
+    end: usize,
+    joints: FrameMap<Vec<String>, [Option<(CFrameValue, f64)>; 3]>,
+}
+
+impl Mix {
+    fn finish(&mut self, fold: &mut Fold) -> mlua::Result<()> {
+        for (path, inputs) in self.joints.drain() {
+            let sum = inputs.iter().flatten().map(|(_, w)| w).sum::<f64>();
+            if sum <= 0. || !sum.is_finite() {
+                continue;
+            }
+            let mut effective = [None; 3];
+            for (slot, (frame, w)) in effective.iter_mut().zip(inputs.iter().flatten()) {
+                *slot = Some((frame, w / sum));
+            }
+            let frame = match effective {
+                [Some((frame, _)), None, None] => frame.clone(),
+                [Some(a), Some(b), None] => blend_rotations(&[a, b])?,
+                [Some(a), Some(b), Some(c)] => blend_rotations(&[a, b, c])?,
+                _ => unreachable!(),
+            };
+            fold.joints.insert(path, (frame, sum.min(1.)));
+        }
+        fold.numbers.retain(|_, (value, sum)| {
+            if *sum <= 0. || !sum.is_finite() {
+                return false;
+            }
+            *value /= *sum;
+            *sum = sum.min(1.);
+            true
+        });
+        self.end = 0;
+        Ok(())
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Fold {
     pub joints: FrameMap<Vec<String>, (CFrameValue, f64)>,
@@ -110,7 +150,11 @@ impl Fold {
         let layers = blend.layers.as_ref().unwrap();
         let mut stack: Vec<(usize, Self, f64, &animation_parameters::Layer)> = Vec::new();
         let mut i = 0;
+        let mut mix = Mix::default();
         'inputs: loop {
+            if mix.end != 0 && i == mix.end {
+                mix.finish(&mut result)?;
+            }
             while stack.last().is_some_and(|s| s.0 == i) {
                 let (_, mut parent, gain, op) = stack.pop().unwrap();
                 parent.merge(result, gain, op, graph, work)?;
@@ -129,6 +173,9 @@ impl Fold {
                 }
                 stack.push((i + size, std::mem::take(&mut result), gain, op));
                 group = op.group.as_deref();
+            }
+            if let Some(size) = layer.blend_size() {
+                mix.end = i + size;
             }
             let (_, id, window) = &blend.stops[i];
             i += 1;
@@ -175,6 +222,18 @@ impl Fold {
                 if amount == 0. {
                     continue;
                 }
+                if mix.end != 0 {
+                    let inputs = match mix.joints.get_mut(&channel.path) {
+                        Some(inputs) => inputs,
+                        None => mix.joints.entry(channel.path.clone()).or_default(),
+                    };
+                    let slot = inputs
+                        .iter_mut()
+                        .find(|s| s.is_none())
+                        .ok_or_else(|| err("duplicate animation blend channel"))?;
+                    *slot = Some((extra, amount));
+                    continue;
+                }
                 let frame = match result.joints.get_mut(&channel.path) {
                     Some(frame) => frame,
                     None => result
@@ -201,7 +260,12 @@ impl Fold {
                         .entry(channel.path.clone())
                         .or_insert((0., initial)),
                 };
-                Self::number(value, extra, amount, layer.sign);
+                if mix.end != 0 {
+                    value.0 += extra * amount;
+                    value.1 += amount;
+                } else {
+                    Self::number(value, extra, amount, layer.sign);
+                }
             }
         }
         Ok(result)
