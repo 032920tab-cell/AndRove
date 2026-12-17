@@ -2216,6 +2216,44 @@ fn walking_jump_reports_ballistic_ceiling_contact_even_on_short_rises() {
 }
 
 #[test]
+fn falling_ceiling_does_not_hit_before_the_gap_closes() {
+    run(r#"
+        workspace.Gravity=3600
+        local roof=block(0,24.35,0,10,.2,10)
+        roof.Anchored=false
+        roof.AssemblyLinearVelocity=v(0,-30,0)
+        root.CFrame=CFrame.new(0,20,0)
+        root.AssemblyLinearVelocity=v(0,90,0)
+        h:Move(Vector3.zero,false)
+        steps(1)
+        assert(math.abs(root.AssemblyLinearVelocity.Y-30)<.001,tostring(root.AssemblyLinearVelocity))
+    "#);
+}
+
+#[test]
+fn falling_ceiling_hits_at_constant_relative_speed() {
+    run_after(r#"
+        workspace.Gravity=3600
+        local roof=block(0,23.1,0,10,.2,10)
+        roof.Anchored=false
+        roof.AssemblyLinearVelocity=v(0,-30,0)
+        root.CFrame=CFrame.new(0,20,0)
+        root.AssemblyLinearVelocity=v(0,90,0)
+        h:Move(Vector3.zero,false)
+        root:BindToCollisionSummaries(function(rows)
+            for _,p in rows do if p.Part1==roof then impact=impact or p end end
+        end)
+        steps(1)
+    "#,r#"
+        assert(impact,"missing falling roof report")
+        local t=1/120
+        assert(math.abs(impact.Time-t)<.000001,tostring(impact.Time))
+        assert(math.abs(impact.Point.Y-(22+90*t-1800*t*t))<.001,tostring(impact.Point))
+        assert(math.abs(impact.RelativeVelocity.Y+120)<.001,tostring(impact.RelativeVelocity))
+    "#);
+}
+
+#[test]
 fn moving_ceiling_reports_contact_before_the_jump_slows() {
     run_after(r#"
         workspace.Gravity=3600

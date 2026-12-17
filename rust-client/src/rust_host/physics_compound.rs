@@ -264,7 +264,10 @@ impl BodyHit {
                 return ([0.; 3], object.lin_vel);
             }
             let travel = sub3(sub3(rider.pos, rider.step_start), sub3(object.pos, object.step_start));
-            let arm = sub3(sub3(point, object.center()), scale3(travel, 1. - time));
+            let mut arm = sub3(sub3(point, object.center()), scale3(travel, 1. - time));
+            if normal[1] < -1e-6 && shared_fall(object) && rider.walk.as_ref().is_some_and(|w| w.arc_bend < 0.) {
+                arm[1] += ((rider.lin_vel[1] - object.lin_vel[1]) * substep - travel[1]) * time;
+            }
             (arm, add3(object.lin_vel, cross3(object.ang_vel, arm)))
         });
         // A grounded walker can move sideways but not down through its floor.
@@ -575,20 +578,21 @@ impl Shapes {
     // Sweep the controller's capsule in the other body's frame.
     pub(super) fn moving_body_hit(
         &self, rider: &SimulatedAssembly, object: &SimulatedAssembly,
-        object_index: usize, ignore: &CollisionFilter,
+        object_index: usize, ignore: &CollisionFilter, substep: f64,
     ) -> Option<BodyHit> {
-        self.body_hit_since(rider, object, object_index, ignore, 0.)
+        self.body_hit_since(rider, object, object_index, ignore, 0., substep)
     }
 
     pub(super) fn body_hit_since(
         &self, rider: &SimulatedAssembly, object: &SimulatedAssembly,
-        object_index: usize, ignore: &CollisionFilter, since: f64,
+        object_index: usize, ignore: &CollisionFilter, since: f64, substep: f64,
     ) -> Option<BodyHit> {
         use crate::collision_world::{Collider, ShapeKind};
         let (center, radius) = physics_walk::head_sphere(rider);
         // Trace the head relative to the object's final frame. A thin panel
         // may have crossed the entire sphere before the endpoint check.
-        let relative = scale3(sub3(sub3(rider.pos, rider.step_start), sub3(object.pos, object.step_start)), 1. - since);
+        let displacement = sub3(sub3(rider.pos, rider.step_start), sub3(object.pos, object.step_start));
+        let relative = scale3(displacement, 1. - since);
         let sideways = relative[0].abs().max(relative[2].abs()) > TOUCH_MARGIN;
         let sweep = relative[1] > 1e-7 || sideways;
         let mut area = Aabb3::from_center_extents(center, [radius; 3]);
@@ -596,7 +600,17 @@ impl Shapes {
         if sweep { area = area.swept(scale3(relative, -1.)); }
         // Gravity cancels in the relative frame when both bodies fall
         // freely. A driven roof, on the other hand, can hold its speed.
-        let bend = if shared_fall(object) { 0. } else { rider.walk.as_ref()?.arc_bend.min(0.) };
+        let gravity = rider.walk.as_ref()?.arc_bend.min(0.);
+        let free = gravity < 0. && shared_fall(object) && substep > 0.;
+        let mut head_end = center;
+        let mut head_path = relative;
+        if free {
+            let rise = (rider.lin_vel[1] - object.lin_vel[1]) * substep;
+            head_end[1] += rise - displacement[1];
+            head_path[1] = rise * (1. - since);
+            area.include(Aabb3::from_center_extents(head_end, [radius; 3]).swept(scale3(head_path, -1.)));
+        }
+        let bend = if free { 0. } else { gravity };
         let mut start = sub3(center, relative);
         start[1] -= bend * since * (1. - since);
         let curve = bend * (1. - since).powi(2);
@@ -629,6 +643,7 @@ impl Shapes {
         }
         if !area.overlaps(&self.bounds(object_index, object), 0.) { return None; }
         let travel = if sweep { len3(relative) } else { 0. };
+        let head_length = if free { len3(head_path) } else { travel };
         let mut best = None;
         for piece in self.pieces(object_index, object) {
             if !piece.bounds.overlaps(&area, 0.) { continue; }
@@ -665,13 +680,22 @@ impl Shapes {
                     continue;
                 }
             }
-            let swept = if sweep {
-                let dir = scale3(relative, 1. / travel);
-                c.head_impact(sub3(center, relative), dir, radius, travel)
-                    .map(|(distance, normal)| (since + (1. - since) * (distance / travel), normal, (travel - distance).max(0.) * -dot3(dir, normal)))
+            // The rigid body advanced at its final velocity, the head at
+            // its average velocity. Only the start gap and closing speed
+            // determine impact; retain the integrated gap for separation.
+            let swept = if head_length > 1e-7 {
+                let dir = scale3(head_path, 1. / head_length);
+                c.head_impact(sub3(head_end, head_path), dir, radius, head_length)
+                    .map(|(distance, normal)| {
+                        let time = since + (1. - since) * (distance / head_length);
+                        let depth = (head_length - distance).max(0.) * -dot3(dir, normal)
+                            + (head_end[1] - center[1]) * normal[1];
+                        (time, normal, depth.max(0.))
+                    })
             } else { None };
             let Some((time, normal, depth)) = swept.or_else(||
-                c.sphere_contact(center, radius).map(|(n,d)| (1.,n,d))) else { continue };
+                c.sphere_contact(head_end, radius)
+                    .map(|(n,d)| (1.,n,d))) else { continue };
             if normal[1] >= -1e-6 { continue; }
             if best.is_none_or(|old: BodyHit| time < old.time || (time == old.time && depth > old.depth)) {
                 best = Some(BodyHit { time, normal, depth, member: piece.index, sphere_y: center[1], arc_bend: 0., rotating: None });

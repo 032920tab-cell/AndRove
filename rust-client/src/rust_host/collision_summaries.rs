@@ -248,6 +248,9 @@ impl Frame {
             let (walker, other) = if a.walk.is_some() { (a, &mut mb) } else { (b, &mut ma) };
             let bend = walker.walk.as_ref().map_or(0., |walk| walk.arc_bend);
             face.point[1] -= bend * fraction * remaining;
+            let rigid = if a.walk.is_some() { b } else { a };
+            let travel = rigid.pos[1] - rigid.step_start[1];
+            other.center[1] += ((rigid.lin_vel[1] * self.substep - bend) - travel) * fraction;
             other.center[1] -= bend * fraction * remaining;
             other.linear[1] -= 2. * bend * remaining / self.substep;
         }
