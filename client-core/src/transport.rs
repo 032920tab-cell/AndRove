@@ -32,6 +32,12 @@ pub enum TransportError {
     DatagramTooLarge,
     TrafficLimit,
     SessionRejected,
+    HandshakeTimeout,
+    HandshakePeerClosed,
+    HandshakeLocalClosed,
+    HandshakeHttp3,
+    HandshakeQuic,
+    HandshakeSetup,
     InvalidServerCapabilities,
     StreamFailure,
     StreamReset { code: u64 },
@@ -66,7 +72,13 @@ impl std::fmt::Display for TransportError {
             }
             Self::DatagramTooLarge => f.write_str("UDP datagram exceeds configured bound"),
             Self::TrafficLimit => f.write_str("transport session traffic limit reached"),
-            Self::SessionRejected => f.write_str("WebTransport session negotiation failed"),
+            Self::SessionRejected => f.write_str("WebTransport session request rejected"),
+            Self::HandshakeTimeout => f.write_str("WebTransport handshake timed out"),
+            Self::HandshakePeerClosed => f.write_str("peer closed the connection during handshake"),
+            Self::HandshakeLocalClosed => f.write_str("local endpoint closed during handshake"),
+            Self::HandshakeHttp3 => f.write_str("HTTP/3 protocol error during handshake"),
+            Self::HandshakeQuic => f.write_str("QUIC protocol error during handshake"),
+            Self::HandshakeSetup => f.write_str("could not initialize WebTransport handshake"),
             Self::InvalidServerCapabilities => {
                 f.write_str("server capability response is missing or invalid")
             }
@@ -755,15 +767,33 @@ pub async fn connect_webtransport_with_delivery(
         ) {
             failure
         } else {
-            match error {
-                wtransport::error::ConnectingError::ServerCapabilitiesMismatch => {
-                    TransportError::InvalidServerCapabilities
-                }
-                _ => TransportError::SessionRejected,
-            }
+            classify_connect_error(error)
         }
     })?;
     Ok((endpoint, connection, socket))
+}
+
+#[cfg(feature = "transport")]
+fn classify_connect_error(error: wtransport::error::ConnectingError) -> TransportError {
+    use wtransport::error::{ConnectingError as Connect, ConnectionError as Conn};
+    // Never forward URLs, endpoint addresses, or peer-controlled reason strings.
+    match error {
+        Connect::ServerCapabilitiesMismatch => TransportError::InvalidServerCapabilities,
+        Connect::SessionRejected => TransportError::SessionRejected,
+        Connect::ConnectionError(reason) => match reason {
+            Conn::TimedOut => TransportError::HandshakeTimeout,
+            Conn::ConnectionClosed(_) | Conn::ApplicationClosed(_) => TransportError::HandshakePeerClosed,
+            Conn::LocallyClosed => TransportError::HandshakeLocalClosed,
+            Conn::LocalH3Error(_) => TransportError::HandshakeHttp3,
+            Conn::QuicProto(_) => TransportError::HandshakeQuic,
+            Conn::CidsExhausted => TransportError::HandshakeSetup,
+        },
+        Connect::EndpointStopping => TransportError::HandshakeLocalClosed,
+        Connect::InvalidRemoteAddress(_) | Connect::InvalidServerName(_) | Connect::InvalidUrl(_) =>
+            TransportError::InvalidEndpoint,
+        Connect::DnsLookup(_) | Connect::DnsNotFound | Connect::ReservedHeader(_) |
+        Connect::CidsExhausted => TransportError::HandshakeSetup,
+    }
 }
 
 #[cfg(feature = "transport")]
@@ -873,6 +903,23 @@ impl rustls::client::danger::ServerCertVerifier for PinnedServerVerifier {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "transport")]
+    #[test]
+    fn connection_causes_are_distinct_and_drop_private_details() {
+        use wtransport::error::{ConnectingError as Connect, ConnectionError as Conn};
+        for (error, expected) in [
+            (Connect::SessionRejected, TransportError::SessionRejected),
+            (Connect::ConnectionError(Conn::TimedOut), TransportError::HandshakeTimeout),
+            (Connect::ConnectionError(Conn::LocallyClosed), TransportError::HandshakeLocalClosed),
+            (Connect::InvalidUrl("private-value".into()), TransportError::InvalidEndpoint),
+            (Connect::ReservedHeader("private-value".into()), TransportError::HandshakeSetup),
+        ] {
+            let cause = classify_connect_error(error);
+            assert_eq!(cause, expected);
+            assert!(!cause.to_string().contains("private-value"));
+        }
+    }
 
     fn allocation() -> IssuedAllocation {
         IssuedAllocation {

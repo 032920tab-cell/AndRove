@@ -4699,7 +4699,7 @@ pub fn run_with_options(
         let mut isr_clock=crate::isr_clock::IsrClock::default();
         let (endpoint,connection,socket)=tokio::time::timeout(Duration::from_secs(20),
             rove_client_core::transport::connect_webtransport_with_delivery(&allocation,Some(delivery.clone()))).await
-            .map_err(|_| "connection-timeout")?.map_err(|_| "connection-failed")?;
+            .map_err(|_| "connection-timeout")?.map_err(|cause| format!("connection-failed: {cause}"))?;
         let caps=connection.capability_negotiation().ok_or("capability-negotiation-missing")?;
         if caps.negotiated() & BYTECODE_RANGE_CAPABILITY == 0 {
             connection.close(0u32.into(),b"bytecode range unsupported");
