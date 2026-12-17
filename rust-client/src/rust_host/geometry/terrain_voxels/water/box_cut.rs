@@ -318,6 +318,7 @@ impl Cut {
             return Immersion::default();
         }
         Immersion {
+            cylinder_plane: None,
             fraction: (self.volume / total).min(1.),
             center: add3(center, scale3(self.moment, self.volume.recip())),
             gradient: self.slope.max(0.) / total,
