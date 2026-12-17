@@ -1062,6 +1062,42 @@ fn collision_filters_still_exclude_solids_and_sensors() {
 }
 
 #[test]
+fn moving_goal_waits_for_vertical_overlap_even_with_a_simulated_marker() {
+    for x in [1, 4] {
+        let (lua, ctx, sched) = tests::hero_world();
+        lua.globals().set("x", x).unwrap();
+        lua.load(r#"
+            workspace.Gravity=0
+            root=workspace.Hero.HumanoidRootPart
+            h=workspace.Hero.Humanoid
+            target=Instance.new("Part",workspace)
+            target.CanCollide=false
+            target.Position=Vector3.new(x,20,0)
+            results={}
+            h.MoveToFinished:Connect(function(ok) table.insert(results,ok) end)
+            h:MoveTo(target.Position,target)
+        "#).exec().unwrap();
+        tests::pump_frames(&lua, &ctx, &sched, 24, 1./60.);
+        lua.load(r#"
+            assert(#results==0,"arrived below stationary marker")
+            assert(math.abs(root.Position.X-x)<.1,tostring(root.Position))
+            target.AssemblyLinearVelocity=Vector3.new(0,-30,0)
+        "#).exec().unwrap();
+        tests::pump_frames(&lua, &ctx, &sched, 20, 1./60.);
+        lua.load(r#"
+            assert(target.Position.Y>9 and target.Position.Y<11,tostring(target.Position))
+            assert(#results==0,"arrived before descent reached walker")
+            target.AssemblyLinearVelocity=Vector3.new(0,-1200,0)
+        "#).exec().unwrap();
+        tests::pump_frames(&lua, &ctx, &sched, 3, 1./60.);
+        lua.load(r#"
+            assert(target.Position.Y<0,tostring(target.Position))
+            assert(#results==1 and results[1]==true,"missed vertical crossing")
+        "#).exec().unwrap();
+    }
+}
+
+#[test]
 fn filtered_move_to_does_not_count_a_frozen_marker_as_a_flyby() {
     for collide in [false,true] {
         let (lua,ctx,sched) = tests::hero_world();

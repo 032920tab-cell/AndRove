@@ -177,7 +177,7 @@ const DEFAULT_JUMP_POWER: f64 = 50.0;
 const DEFAULT_JUMP_HEIGHT: f64 = 7.2;
 const MOVE_TO_ARRIVAL_RADIUS: f64 = 1.5;
 
-// Fixed waypoints can name the ground beneath the rig or its root.
+// Waypoints can name the ground beneath the rig or its root.
 // Don't report arrival on another storey, or while still descending
 // toward a floor waypoint or dismounting a ladder.
 fn walk_goal_pending(height: f64, feet: f64, climbing: bool, grounded: bool) -> bool {
@@ -4631,16 +4631,11 @@ fn run_simulation(
         let offset = body.members.get(index).map_or(point, |m|
             add3(m.rel_pos, mul_mat_vec(&m.rel_rot, point)));
         let start = add3(body.pos, mul_mat_vec(&body.rot, offset));
-        let separation = sub3(start, assemblies[walker].pos);
         if let Some(walk) = &mut assemblies[walker].walk {
-            // Only a target in the solved assembly set uses planar
-            // relative-motion tracking. Filtered and deferred parts keep
-            // their fixed destination, including its height.
-            if !walk.goal_swimming && separation[0].hypot(separation[2]) <= MOVE_TO_ARRIVAL_RADIUS {
-                walk.finish_goal(true);
-                continue;
-            }
+            // Binding a simulated target doesn't mean it crossed the rig.
+            // Wait for both poses to be solved before testing its trajectory.
             walk.destination = None;
+            walk.moving_point = Some(start);
             assemblies[target].walk_target = true;
             moving_goals.push((walker, target, offset, start, Vec::new()));
         }
@@ -5009,8 +5004,8 @@ fn run_simulation(
                 let reached = walk.destination.or(walk.moving_point).is_some_and(|point| {
                     let [x,y,z] = sub3(point, body.pos);
                     if walk.motion.state == 4 { return len3([x,y,z]) <= MOVE_TO_ARRIVAL_RADIUS; }
-                    x.hypot(z) <= MOVE_TO_ARRIVAL_RADIUS && (walk.destination.is_none()
-                        || !walk_goal_pending(y, walk.goal_feet, walk.climbing_goal, body.grounded))
+                    x.hypot(z) <= MOVE_TO_ARRIVAL_RADIUS
+                        && !walk_goal_pending(y, walk.goal_feet, walk.climbing_goal, body.grounded)
                 });
                 walk.finish_goal(reached);
             }
@@ -7401,8 +7396,7 @@ fn finalize_humanoid_step(
                 let reached = result.or_else(|| {
                     let target = asm.walk.as_ref().and_then(|w| w.destination.or(w.moving_point))
                         .or_else(|| resolve_move_to_goal(ctx, hid, goal))?;
-                    let fixed = asm.walk.as_ref().is_none_or(|w| w.moving_point.is_none());
-                    if !swimming && fixed
+                    if !swimming
                         && walk_goal_pending(target[1]-asm.pos[1], asm.collision_half()[1] + asm.foot_clearance,
                             goal.climbing, asm.grounded) {
                         return None;

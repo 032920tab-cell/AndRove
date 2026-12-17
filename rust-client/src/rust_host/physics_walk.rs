@@ -661,23 +661,43 @@ impl Walk {
     }
 
     pub(super) fn check_moving_goal(&mut self, from: [f64; 3], to: [f64; 3], arc: &[(f64, [f64; 3])]) {
+        // Preserve planar flyby detection on curved paths and rebounds.
+        // A straight descent or a resting target still needs height overlap.
+        let flyby = arc.iter().any(|(_, [x, _, z])| x.abs() > 1e-6 || z.abs() > 1e-6);
         let mut last = from;
         for &(t, bend) in arc {
             let point = add3(add3(from, scale3(sub3(to, from), t)), bend);
-            self.check_goal(last, point);
+            self.check_goal(last, point, flyby);
             if self.outcome.is_some() {
                 return;
             }
             last = point;
         }
-        self.check_goal(last, to);
+        self.check_goal(last, to, flyby);
     }
 
     // Test closest approach in target-relative space. Wait for the
     // crossing so short strides can still reach their exact endpoint.
-    pub(super) fn check_goal(&mut self, mut from: [f64; 3], mut to: [f64; 3]) {
+    fn check_goal(&mut self, mut from: [f64; 3], mut to: [f64; 3], flyby: bool) {
         let vertical = [from[1],to[1]];
-        let fixed = self.destination.is_some() && self.motion.state != motion::SWIMMING;
+        let check_height = !flyby && self.motion.state != motion::SWIMMING;
+        if check_height && self.moving_point.is_some() && from[1] != to[1] {
+            // A vertical sweep can enter and leave the reachable band
+            // without a horizontal closest approach. Test its boundaries.
+            let feet = if self.motion.grounded { self.goal_feet } else { 0. };
+            if self.motion.grounded || !self.climbing_goal {
+                for height in [-feet - MOVE_TO_ARRIVAL_RADIUS, MOVE_TO_ARRIVAL_RADIUS] {
+                    let t = (height - from[1]) / (to[1] - from[1]);
+                    if (0. ..=1.).contains(&t) {
+                        let [x, _, z] = add3(from, scale3(sub3(to, from), t));
+                        if x.hypot(z) <= MOVE_TO_ARRIVAL_RADIUS {
+                            self.finish_goal(true);
+                            return;
+                        }
+                    }
+                }
+            }
+        }
         if self.motion.state != motion::SWIMMING {
             from[1] = 0.;
             to[1] = 0.;
@@ -687,7 +707,7 @@ impl Walk {
         let length_sq = dot3(delta, delta);
         if along > 0. && along <= length_sq {
             let height = vertical[0] + (vertical[1]-vertical[0])*(along/length_sq);
-            if fixed && walk_goal_pending(height, self.goal_feet, self.climbing_goal, self.motion.grounded) {
+            if check_height && walk_goal_pending(height, self.goal_feet, self.climbing_goal, self.motion.grounded) {
                 return;
             }
             let miss = sub3(from, scale3(delta, along / length_sq));
@@ -974,8 +994,8 @@ impl Nearby<'_> {
                     _ => {}
                 }
             }
+            walk.climbing_goal |= m.state == motion::CLIMBING;
             if let Some(target) = walk.destination {
-                walk.climbing_goal |= m.state == motion::CLIMBING;
                 let remaining = sub3(target, m.position);
                 // A fall can finish with no horizontal crossing at all.
                 // Latch arrival before the next substep transports the
@@ -986,7 +1006,7 @@ impl Nearby<'_> {
                 {
                     walk.finish_goal(true);
                 } else {
-                    walk.check_goal(sub3(target, [px, py, pz]), remaining);
+                    walk.check_goal(sub3(target, [px, py, pz]), remaining, false);
                 }
             }
         }
