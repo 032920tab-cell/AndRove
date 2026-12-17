@@ -471,7 +471,77 @@ pub(super) fn slab_budget(faces: usize) -> usize {
     (16384 / faces.max(1)).max(512)
 }
 
-type Slab = (V,V,f64);
+pub(super) type Slab = (V,V,f64);
+
+// Subtract whole edited cell footprints before adding back their liquid.
+// Each intersecting box leaves at most two disjoint strips per axis.
+pub(super) fn replace_slabs(
+    mut water: Vec<Slab>,
+    mut edits: Vec<Slab>,
+    mut liquid: Vec<Slab>,
+) -> Option<Vec<Slab>> {
+    merge_slabs(&mut water, 1);
+    merge_slabs(&mut edits, 1);
+    let mut next = Vec::new();
+    let mut work = 32768usize;
+    for (min, max, _) in edits {
+        work = work.checked_sub(water.len())?;
+        for (mut a, mut b, sign) in water.drain(..) {
+            if (0..3).any(|i| b[i] <= min[i] || a[i] >= max[i]) {
+                next.push((a, b, sign));
+                continue;
+            }
+            for i in 0..3 {
+                if a[i] < min[i] {
+                    let mut end = b;
+                    end[i] = min[i];
+                    next.push((a, end, sign));
+                    a[i] = min[i];
+                }
+                if b[i] > max[i] {
+                    let mut start = a;
+                    start[i] = max[i];
+                    next.push((start, b, sign));
+                    b[i] = max[i];
+                }
+            }
+        }
+        if next.len() > 8192 {
+            return None;
+        }
+        std::mem::swap(&mut water, &mut next);
+        if water.is_empty() {
+            break;
+        }
+    }
+    liquid.extend(water);
+    merge_slabs(&mut liquid, 1);
+    Some(liquid)
+}
+
+#[test]
+fn water_partial_refill_preserves_disjoint_snapshot_remainders() {
+    let slabs = replace_slabs(
+        vec![([0.; 3], [6.; 3], 1.)],
+        vec![([1.; 3], [5.; 3], 1.)],
+        vec![([1.; 3], [5., 3., 5.], 1.)],
+    )
+    .unwrap();
+    for x in 0..6 {
+        for y in 0..6 {
+            for z in 0..6 {
+                let p = [x, y, z].map(|v| f64::from(v) + 0.5);
+                let count = slabs
+                    .iter()
+                    .filter(|(a, b, _)| (0..3).all(|i| a[i] <= p[i] && p[i] < b[i]))
+                    .count();
+                let dry = (1..5).contains(&x) && (3..5).contains(&y) && (1..5).contains(&z);
+                assert_eq!(count, usize::from(!dry), "at {p:?}");
+            }
+        }
+    }
+}
+
 pub(super) fn merge_slabs(slabs: &mut Vec<Slab>, limit: usize) {
     for axis in 0..3 {
         if slabs.len() <= limit { break; }

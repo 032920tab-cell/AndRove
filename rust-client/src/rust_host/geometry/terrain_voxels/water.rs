@@ -571,6 +571,42 @@ pub(crate) fn received_with_budget(grid:&crate::save_game::terrain::Liquid, shap
     }
 }
 
+// A four-stud edit can refine the entire snapshot. Scan contiguous rows
+// without allocating a box for every refined voxel. Bound fragmentation
+// independently of the scan so noisy terrain can still fall back.
+fn water_runs(
+    lake: &Snapshot,
+    [xs, ys, zs]: [std::ops::Range<usize>; 3],
+) -> Option<Vec<box_cut::Slab>> {
+    let g = &lake.grid;
+    let corner = |p: [usize; 3]| {
+        std::array::from_fn(|i| g.origin[i] + p[i] as f64 * g.cell_size[i])
+    };
+    let mut runs = Vec::new();
+    for x in xs {
+        for y in ys.clone() {
+            let row = (x * g.shape[1] + y) * g.shape[2];
+            let mut z = zs.start;
+            while z < zs.end {
+                if !lake.wet(row + z) {
+                    z += 1;
+                    continue;
+                }
+                if runs.len() == 8192 {
+                    return None;
+                }
+                let start = z;
+                z += 1;
+                while z < zs.end && lake.wet(row + z) {
+                    z += 1;
+                }
+                runs.push((corner([x, y, start]), corner([x + 1, y + 1, z]), 1.));
+            }
+        }
+    }
+    Some(runs)
+}
+
 pub(crate) fn sample_bounds(
     ctx: &WorldRef,
     id: &str,
@@ -617,6 +653,7 @@ pub(crate) fn sample_bounds(
             }
             cost = cost.min(grid.len() as u64);
         }
+        let local_cost = cost;
         let lake = lake.as_ref().and_then(|l| {
             let ranges = l.range(low, high);
             let n = ranges.iter().map(|r| r.len()).product::<usize>();
@@ -683,21 +720,56 @@ pub(crate) fn sample_bounds(
         };
         // A dense pool can cover thousands of cells but only a few slabs.
         // Share the compacted visit across contact, overhead and volume tests.
-        // Preserve the original signed visits for snapshot replacement edits.
         let mut compact = None;
         // Small force queries already compact only when their triangle
         // budget requires it. Avoid sorting those cells every physics step.
         // Count both sources in the work bound, even when every local cell
-        // replaces a snapshot cell. Keep mixed-resolution subtraction signed.
-        let limit = if aligned && grid.is_some() {8192} else {4096};
-        if mesh.is_some() && (sensor || cost > 512) && (2..=limit).contains(&cost)
-            && (lake.is_none() || aligned || grid.is_none()) && tanks.is_empty()
+        // replaces a snapshot cell.
+        let limit = if lake.is_some() && !aligned && local_cost <= 4096 {
+            262_144
+        } else if lake.is_some() && grid.is_some() {
+            8192
+        } else {
+            4096
+        };
+        if mesh.is_some()
+            && (sensor || cost > 512)
+            && (2..=limit).contains(&cost)
+            && tanks.is_empty()
         {
-            let mut slabs = Vec::with_capacity(cost as usize);
-            raw_visit(&mut |a,b,sign| slabs.push((a,b,sign)));
-            box_cut::merge_slabs(&mut slabs,1);
-            cost = slabs.len() as u64;
-            compact = Some(slabs);
+            compact = if let (Some((l, ranges)), false) = (&lake, aligned) {
+                water_runs(l, ranges.clone()).and_then(|source| {
+                    let Some(grid) = grid else {
+                        let mut slabs = source;
+                        box_cut::merge_slabs(&mut slabs, 1);
+                        return Some(slabs);
+                    };
+                    let mut edits = Vec::new();
+                    let mut liquid = Vec::new();
+                    for_each_cell_in_grid_aabb(grid, low, high, |cell, voxel| {
+                        let a = cell.map(|n| f64::from(n) * CELL_SIZE);
+                        edits.push((a, a.map(|v| v + CELL_SIZE), 1.));
+                        if let Some((base, top)) = layer(voxel) {
+                            let [x, y, z] = a;
+                            liquid.push((
+                                [x, y + base, z],
+                                [x + CELL_SIZE, y + top, z + CELL_SIZE],
+                                1.,
+                            ));
+                        }
+                        true
+                    });
+                    box_cut::replace_slabs(source, edits, liquid)
+                })
+            } else {
+                let mut slabs = Vec::with_capacity(cost as usize);
+                raw_visit(&mut |a, b, sign| slabs.push((a, b, sign)));
+                box_cut::merge_slabs(&mut slabs, 1);
+                Some(slabs)
+            };
+            if let Some(slabs) = &compact {
+                cost = slabs.len() as u64;
+            }
         }
         let visit = |add: &mut dyn FnMut([f64;3],[f64;3],f64)| {
             if let Some(slabs) = &compact {

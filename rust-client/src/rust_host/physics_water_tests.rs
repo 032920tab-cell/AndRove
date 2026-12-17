@@ -27,11 +27,20 @@ fn run(scenario: &str) {
 
 #[test]
 fn dense_snapshot_mesh_respects_drained_and_restored_cells() {
+    check_snapshot_mesh([4,4,4],[12,12,20]);
+}
+
+#[test]
+fn mixed_resolution_snapshot_mesh_respects_drained_and_restored_cells() {
+    check_snapshot_mesh([6,3,5],[8,16,16]);
+}
+
+fn check_snapshot_mesh(pitch:[usize;3], dimensions:[usize;3]) {
     let (lua,_,_)=tests::setup_world(vec![json!({
         "id":"lake","class_name":"Terrain","name":"Terrain","parent":"ws","server_owned":true,
         "properties":{"CanCollide":true,"CollisionGeometry":{
-            "kind":"voxel_grid","origin":[-24,40,-40],"cell_size":[4,4,4],
-            "dimensions":[12,12,20],"occupancy":vec![true;2880],
+            "kind":"voxel_grid","origin":[-24,40,-40],"cell_size":pitch,
+            "dimensions":dimensions,"occupancy":vec![true;dimensions.iter().product::<usize>()],
             "material":{"$enum":{"type":"Material","value":2048}}
         }}
     }),json!({
