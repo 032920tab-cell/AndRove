@@ -354,9 +354,7 @@ pub(super) fn step(lua: &Lua, ctx: &WorldRef, elapsed: f64) -> mlua::Result<()> 
                 .filter(|s| {
                     !s.is_empty()
                         && s.len() <= 512
-                        && !store.animation_requested.contains(*s)
-                        && !store.animation_clips.contains_key(*s)
-                        && !store.local_graphs.contains_key(*s)
+                        && !store.knows_animation(s)
                 })
                 .cloned()
                 .collect::<Vec<_>>();
@@ -367,7 +365,7 @@ pub(super) fn step(lua: &Lua, ctx: &WorldRef, elapsed: f64) -> mlua::Result<()> 
                 if request_animation(&mut store, ctx, source) {
                     return true;
                 }
-                retry |= !store.animation_requested.contains(source);
+                retry |= !store.knows_animation(source);
                 false
             });
             store.players.get_mut(&id).unwrap().pending = retry;

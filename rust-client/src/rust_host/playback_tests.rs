@@ -322,6 +322,28 @@ fn animation_players_publish_one_loading_transition_per_shared_clip() -> mlua::R
 }
 
 #[test]
+fn completed_animations_leave_the_pending_index_but_stay_deduplicated() -> mlua::Result<()> {
+    let (lua, ctx) = animation_content_test_world("", "");
+    for i in 0..128 {
+        assert!(request_animation(&mut ensure_store(&lua), &ctx, &format!("asset{i}")));
+    }
+    let count = || lua.load("return game:GetService('ContentProvider').RequestQueueSize").eval::<usize>();
+    assert_eq!(count()?, 128);
+    for start in (0..128).step_by(32) {
+        let rows = (start..start+32).map(|i| json!({
+            "reference":format!("asset{i}"), "error":"unavailable"
+        })).collect::<Vec<_>>();
+        complete_animation_requests(&lua, &Json::Array(rows))?;
+        assert_eq!(count()?, 128-start-32);
+    }
+    let mut store = ensure_store(&lua);
+    assert!(store.animation_requested.is_empty());
+    assert_eq!(store.animation_errors.len(), 128);
+    assert!(!request_animation(&mut store, &ctx, "asset42"));
+    Ok(())
+}
+
+#[test]
 fn preload_batch_spills_to_next_frame_without_reissuing_clips() -> mlua::Result<()> {
     let (lua,ctx) = animation_content_test_world("", "");
     let limit = crate::animation_queue::MAX_REQUESTS;

@@ -139,7 +139,7 @@ fn getter(lua: &Lua, ctx: &WorldRef, id: &str, class: &str, evaluator: bool) -> 
             let requested = request_animation(&mut store, &ctx, &reference);
             // Existing requests and cached clips still work at capacity.
             // A rejected request has no producer to wake a parked coroutine.
-            if !requested && !store.animation_requested.contains(&reference) {
+            if !requested && !store.knows_animation(&reference) {
                 return Err(err("animation asset request limit exceeded"));
             }
             requested

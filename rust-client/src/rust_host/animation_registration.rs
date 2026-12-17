@@ -305,12 +305,13 @@ fn register_graph(lua: &Lua, ctx: &WorldRef, id: &str, active: bool) -> mlua::Re
     let mut store = ensure_store(lua);
     let inserted = !store.local_graphs.contains_key(&reference);
     if inserted {
-        if store.animation_requested.len() >= 4096
+        if (!store.knows_animation(&reference) && store.animation_count() >= 4096)
             || bytes.len() > ANIMATION_CLIP_BUDGET.saturating_sub(store.animation_clip_bytes)
         {
             return Err(err("animation graph cache limit exceeded"));
         }
-        store.animation_requested.insert(reference.clone());
+        store.animation_requested.remove(&reference);
+        store.animation_errors.remove(&reference);
         store.animation_clip_bytes += bytes.len();
         store.local_graphs.insert(reference.clone(), Rc::new(graph));
     }
@@ -342,22 +343,32 @@ fn register(lua: &Lua, ctx: &WorldRef, provider: &str, args: MultiValue, active:
         if active { "active" } else { "hash" },
         Sha256::digest(&bytes)
     );
-    {
+    let (inserted, previous_error) = {
         let mut store = ensure_store(lua);
         if store.animation_clips.contains_key(&reference) {
             return Ok(MultiValue::from_vec(vec![Value::String(
                 lua.create_string(&reference)?,
             )]));
         }
-        if store.animation_requested.len() >= 4096 {
+        if !store.knows_animation(&reference) && store.animation_count() >= 4096 {
             return Err(err("animation asset request limit exceeded"));
         }
-        store.animation_requested.insert(reference.clone());
-    }
+        (store.animation_requested.insert(reference.clone()), store.animation_errors.remove(&reference))
+    };
     if let Err(error) =
         complete_animation_requests(lua, &json!([{"reference":reference,"clip":clip}]))
     {
-        ensure_store(lua).animation_requested.remove(&reference);
+        let mut store = ensure_store(lua);
+        // A failed validation must not cancel another fetch. A signal error
+        // after commit, on the other hand, must not undo a valid clip.
+        if !store.animation_clips.contains_key(&reference) {
+            if inserted {
+                store.animation_requested.remove(&reference);
+            }
+            if let Some(reason) = previous_error {
+                store.animation_errors.insert(reference, reason);
+            }
+        }
         return Err(error);
     }
     Ok(MultiValue::from_vec(vec![Value::String(

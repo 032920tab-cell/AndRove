@@ -650,6 +650,32 @@ fn failures_and_timeouts_are_catchable_and_late_results_do_not_resume_twice() {
         .unwrap();
 }
 #[test]
+fn local_registration_replaces_failed_fetch_only_after_validation() {
+    let source = r#"
+        provider = game:GetService("AnimationClipProvider")
+        seq = Instance.new("KeyframeSequence")
+        Instance.new("Keyframe", seq)
+    "#;
+    let (first, _world, _) = setup();
+    first.load(source).exec().unwrap();
+    let key: String = first.load("return provider:RegisterAnimationClip(seq)").eval().unwrap();
+    let (lua, ctx, _) = setup();
+    lua.load(source).exec().unwrap();
+    assert!(request_animation(&mut ensure_store(&lua), &ctx, &key));
+    complete_animation_requests(&lua, &json!([{"reference":key,"error":"unavailable"}])).unwrap();
+    ensure_store(&lua).animation_clip_bytes = ANIMATION_CLIP_BUDGET;
+    let register = || lua.load("return provider:RegisterAnimationClip(seq)").eval::<String>();
+    assert!(register().is_err());
+    assert_eq!(ensure_store(&lua).animation_errors[&key], "unavailable");
+    ensure_store(&lua).animation_clip_bytes = 0;
+    assert_eq!(register().unwrap(), key);
+    let store = ensure_store(&lua);
+    assert_eq!(store.animation_count(), 1);
+    assert!(store.animation_clips.contains_key(&key));
+    assert!(store.animation_requested.is_empty() && store.animation_errors.is_empty());
+}
+
+#[test]
 fn saturated_registry_rejects_new_fetch_without_parking_or_blocking_an_existing_clip() {
     let (lua, ctx, scheduler) = setup();
     start(&lua, &scheduler, r#"

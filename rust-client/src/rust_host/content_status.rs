@@ -105,11 +105,6 @@ pub(crate) fn queue_size(
         return Ok(Some(Value::Integer(0)));
     };
     let mut pending = HashSet::new();
-    for uri in &store.animation_requested {
-        if state(&store, ctx, uri) == Status::Loading {
-            pending.insert(uri.as_str());
-        }
-    }
     if let Some(mixer) = &store.mixer {
         pending.extend(mixer.pending_uris());
     }
@@ -119,7 +114,8 @@ pub(crate) fn queue_size(
             pending.insert(sound.asset.as_str());
         }
     }
-    Ok(Some(Value::Integer(pending.len() as _)))
+    let audio_only = pending.iter().filter(|uri| !store.animation_requested.contains(**uri)).count();
+    Ok(Some(Value::Integer((store.animation_requested.len() + audio_only) as _)))
 }
 
 pub(crate) fn query(

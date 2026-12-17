@@ -216,6 +216,7 @@ struct Store {
     sounds: Vec<SoundState>,
     tracks: Vec<Rc<RefCell<TrackState>>>,
     retired_signals: RetiredSignals,
+    // Only outstanding requests. Completed keys live in exactly one result map.
     animation_requested: HashSet<String>,
     #[cfg(test)]
     status_queries: std::cell::Cell<usize>,
@@ -2970,12 +2971,26 @@ impl UserData for TrackHandle {
         });
     }
 }
+impl Store {
+    fn animation_count(&self) -> usize {
+        self.animation_requested.len() + self.animation_clips.len()
+            + self.animation_errors.len() + self.local_graphs.len()
+    }
+
+    fn knows_animation(&self, reference: &str) -> bool {
+        self.animation_requested.contains(reference)
+            || self.animation_clips.contains_key(reference)
+            || self.animation_errors.contains_key(reference)
+            || self.local_graphs.contains_key(reference)
+    }
+}
+
 fn request_animation(store: &mut Store, ctx: &WorldRef, reference: &str) -> bool {
-    if store.animation_requested.contains(reference) { return false; }
+    if store.knows_animation(reference) { return false; }
     // Roblox has no cap on animations loading at once (Brookhaven preloads
     // hundreds): the bounds here only protect memory, and a request that does
     // not fit is left for a later call rather than failing the script.
-    if store.animation_requested.len() >= 4096 { return false; }
+    if store.animation_count() >= 4096 { return false; }
     store.animation_requested.insert(reference.to_owned());
     if !store.deferred_animations.is_empty() || animation_slots(ctx) == 0 {
         store.deferred_animations.push_back(reference.to_owned());
@@ -2995,7 +3010,7 @@ fn flush_deferred_animations(store: &mut Store, ctx: &WorldRef) {
     let mut slots = animation_slots(ctx);
     while slots > 0 {
         let Some(reference) = store.deferred_animations.pop_front() else { break };
-        if store.animation_clips.contains_key(&reference) || store.animation_errors.contains_key(&reference) {
+        if !store.animation_requested.contains(&reference) {
             continue;
         }
         world::emit(ctx, "animation_requests", json!({"reference":reference}));
@@ -3496,6 +3511,7 @@ fn complete_animation_entries(lua: &Lua, entries: &[Json], loaded: bool) -> mlua
     let mut store = ensure_store(lua);
     let mut failed_inputs = false;
     for (reference, clip, failure) in validated {
+        store.animation_requested.remove(&reference);
         if let Some(clip) = clip {
             for track in &store.tracks {
                 let mut t = track.borrow_mut();
@@ -3679,7 +3695,7 @@ pub fn clip_diagnostics(lua: &Lua) -> Json {
         })
         .collect();
     rows.sort_by(|a, b| b[2].as_u64().cmp(&a[2].as_u64()));
-    json!({"clips": rows, "tracks": store.tracks.len(), "requested": store.animation_requested.len()})
+    json!({"clips": rows, "tracks": store.tracks.len(), "requested": store.animation_count()})
 }
 
 pub fn animation_rig_cache_stats() -> (u64, u64) {
