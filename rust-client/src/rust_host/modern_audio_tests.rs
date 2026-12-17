@@ -173,6 +173,76 @@ fn idle_audio_drops_samples_and_the_last_destroyed_player_releases_the_cache() {
 }
 
 #[test]
+fn listener_mixes_spatial_sources_and_rejects_physical_recording() {
+    let (lua,ctx,_) = setup();
+    lua.load(r#"
+        origin=Instance.new("Part",workspace)
+        ear=Instance.new("Part",workspace)
+        origin.Anchored=true;ear.Anchored=true
+        origin.CFrame=CFrame.new()
+        ear.CFrame=CFrame.new(0,0,-8)
+        emitter=Instance.new("AudioEmitter",origin)
+        listener=Instance.new("AudioListener",ear)
+        a=Instance.new("AudioAnalyzer",audio)
+        rec=Instance.new("AudioRecorder",audio)
+        function wire(s,t)
+            local w=Instance.new("Wire",audio)
+            w.SourceInstance=s;w.TargetInstance=t
+            assert(w.Connected)
+            return w
+        end
+        wire(p,emitter);wire(listener,a);wire(listener,rec)
+        wire(listener,emitter)
+        rec:RecordAsync()
+        p:Play()
+    "#).exec().unwrap();
+    let tick = || super::super::step(&lua,&ctx,0.05).unwrap();
+    tick();
+    lua.load(r#"
+        function check(expected)
+            assert(math.abs(a.PeakLevel-expected)<.001,tostring(a.PeakLevel))
+        end
+        check(.25)
+        ear.CFrame=CFrame.new(0,0,-16)
+        check(.125)
+    "#).exec().unwrap();
+    tick();
+    lua.load(r#"
+        listener.AudioInteractionGroup="isolated"
+        check(0)
+    "#).exec().unwrap();
+    tick();
+    lua.load(r#"
+        rec:Stop()
+        listener.AudioInteractionGroup=""
+        emitter:SetDistanceAttenuation({[0]=1,[32]=0})
+        listener:SetAngleAttenuation({[0]=1,[180]=.5})
+        check(.125)
+        local other=Instance.new("AudioEmitter",origin)
+        wire(p,other)
+        check(.1875)
+        other:Destroy()
+        check(.125)
+        local mic=Instance.new("AudioDeviceInput",audio)
+        wire(mic,emitter)
+        assert(not rec:CanRecordAsync())
+        assert(rec:GetUnrecordableInstancesAsync()[1]==mic)
+        listener.AudioInteractionGroup="isolated"
+        assert(rec:CanRecordAsync())
+    "#).exec().unwrap();
+    let mut checked=false;
+    recording::visit_samples(&lua,|pcm| {
+        for (i,expected) in [8192,4096,0].into_iter().enumerate() {
+            let segment=&pcm.samples[i*2400..(i+1)*2400];
+            let peak=segment.iter().map(|x|x.unsigned_abs()).max().unwrap();
+            assert!(peak.abs_diff(expected)<=1,"segment {i}: {peak}");
+        }
+        checked=true;
+    });
+    assert!(checked);
+}
+
+#[test]
 fn reverb_delays_reflections_and_decays_after_source_stops() {
     let (lua, ctx, _) = setup();
     lua.load(r#"

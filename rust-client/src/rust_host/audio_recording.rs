@@ -94,6 +94,7 @@ fn blocked(lua: &Lua, ctx: &WorldRef, id: &str) -> Vec<String> {
         sources.entry(to).or_default().push(from);
     }
     let mut found = Vec::new();
+    let mut emitters = None;
     let mut stack = vec![id];
     let mut visited = HashSet::new();
     while let Some(node) = stack.pop() {
@@ -103,6 +104,23 @@ fn blocked(lua: &Lua, ctx: &WorldRef, id: &str) -> Vec<String> {
         if world::is_a(ctx, node, "AudioDeviceInput") {
             found.push(node.to_string());
             continue;
+        }
+        if world::is_a(ctx, node, "AudioListener") {
+            // Include muted and distant physical sources as well: moving
+            // the listener must not change the recording permission.
+            let wired = emitters.get_or_insert_with(|| {
+                sources
+                    .keys()
+                    .copied()
+                    .filter(|id| world::is_a(ctx, id, "AudioEmitter"))
+                    .collect::<Vec<_>>()
+            });
+            stack.extend(
+                wired
+                    .iter()
+                    .copied()
+                    .filter(|id| crate::rust_host::audio_attenuation::same_group(ctx, id, node)),
+            );
         }
         stack.extend(sources.get(node).into_iter().flatten().copied());
     }

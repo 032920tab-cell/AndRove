@@ -48,6 +48,8 @@ pub(super) fn upstream(lua: &Lua, ctx: &WorldRef, analyzer: &str) -> Option<Vec<
     }
     enum Visit {
         Linear,
+        Listen,
+        LeaveListener,
         Open,
         Detect,
         Close(bool),
@@ -58,7 +60,37 @@ pub(super) fn upstream(lua: &Lua, ctx: &WorldRef, analyzer: &str) -> Option<Vec<
     let mut stack = vec![(analyzer, 1., Vec::new(), Linear)];
     let mut work = 0;
     let mut inputs = Vec::new();
+    let emitters = OnceCell::new();
+    let mut active_listeners = HashSet::new();
     while let Some((target, gain, filters, bus)) = stack.pop() {
+        if matches!(bus, Listen) {
+            active_listeners.insert(target);
+            stack.push((target, 1., Vec::new(), LeaveListener));
+            let wired = emitters.get_or_init(|| {
+                let mut ids = incoming
+                    .keys()
+                    .copied()
+                    .filter(|id| world::is_a(ctx, id, "AudioEmitter"))
+                    .collect::<Vec<_>>();
+                ids.sort_unstable();
+                ids
+            });
+            for &emitter in wired {
+                work += 1 + filters.len();
+                if work > 4096 {
+                    return None;
+                }
+                let scale = crate::rust_host::audio_attenuation::spatial_gain(ctx, emitter, target);
+                if scale > 0. {
+                    stack.push((emitter, gain * scale, filters.clone(), Linear));
+                }
+            }
+            continue;
+        }
+        if matches!(bus, LeaveListener) {
+            active_listeners.remove(target);
+            continue;
+        }
         let (gain, filters) = if matches!(bus, Open) {
             depth += 1;
             if depth > 32 {
@@ -93,6 +125,16 @@ pub(super) fn upstream(lua: &Lua, ctx: &WorldRef, analyzer: &str) -> Option<Vec<
             }
             match ctx.borrow().nodes.live_class_name(src) {
                 Some("AudioDeviceInput") => return None,
+                Some("AudioListener") => {
+                    // Wires are acyclic, but an emitter may be fed by the very
+                    // listener picking it up. Ignore only that feedback path.
+                    if active_listeners.contains(src) {
+                        continue;
+                    }
+                    // Defer expansion until this branch is popped: sibling
+                    // wires from the same listener are independent mixes.
+                    stack.push((src, gain, filters.clone(), Listen));
+                }
                 Some(PLAYER | "AudioTextToSpeech") => {
                     sources += 1;
                     if sources > 128 {

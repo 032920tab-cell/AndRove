@@ -122,8 +122,12 @@ fn angle_gain(
     sample(&points, angle).unwrap_or(1.)
 }
 
-fn gain(ctx: &WorldRef, emitter: &str, listener: &str) -> f64 {
-    if group(ctx, emitter) != group(ctx, listener) {
+pub(in crate::rust_host) fn same_group(ctx: &WorldRef, emitter: &str, listener: &str) -> bool {
+    group(ctx, emitter) == group(ctx, listener)
+}
+
+pub(in crate::rust_host) fn gain(ctx: &WorldRef, emitter: &str, listener: &str) -> f64 {
+    if !same_group(ctx, emitter, listener) {
         return 0.;
     }
     let (Some(from), Some(to)) = (pose(ctx, emitter), pose(ctx, listener)) else {
