@@ -1832,6 +1832,15 @@ impl NavWorld {
     /// then only the floor under the center and the center's own column
     /// count.
     fn evaluate_standing_with(
+        &self, x: f64, floor_y: f64, z: f64, params: &AgentParameters, radius_clear: bool,
+    ) -> Option<(f64, String)> {
+        self.standing_cost(x, floor_y, z, params, radius_clear)
+            .filter(|(cost, _)| cost.is_finite())
+    }
+
+    // Keep inaccessible surfaces distinct from empty space. Endpoint
+    // selection needs the actual supporting storey before applying costs.
+    fn standing_cost(
         &self,
         x: f64,
         floor_y: f64,
@@ -1865,9 +1874,6 @@ impl NavWorld {
                         return None;
                     }
                     if (y_top - floor_y).abs() <= 0.12 {
-                        if obs.cost_mult.is_infinite() {
-                            return None;
-                        }
                         if best_floor_cost
                             .as_ref()
                             .is_none_or(|(c, _)| obs.cost_mult > *c)
@@ -1925,7 +1931,7 @@ impl NavWorld {
                 head_y,
             ) {
                 if zone.cost_mult.is_infinite() {
-                    return None;
+                    return Some((f64::INFINITY, label));
                 }
                 cost_mult *= zone.cost_mult;
                 if !zone.label.is_empty() {
@@ -2055,7 +2061,8 @@ impl NavWorld {
     }
 
     /// `standing_surfaces_at`; with `radius_clear` false, the surfaces the
-    /// agent's center can stand on however close a wall is.
+    /// agent's center can stand on however close a wall is. This endpoint
+    /// probe also retains infinite costs so a forbidden floor isn't skipped.
     #[allow(clippy::too_many_arguments)]
     fn standing_surfaces_at_with(
         &self,
@@ -2096,7 +2103,12 @@ impl NavWorld {
                 i += 1;
                 y = tops[i];
             }
-            if let Some((cost, label)) = self.evaluate_standing_with(x, y, z, params, radius_clear) {
+            let standing = if radius_clear {
+                self.evaluate_standing(x, y, z, params)
+            } else {
+                self.standing_cost(x, y, z, params, false)
+            };
+            if let Some((cost, label)) = standing {
                 out.push((y, cost, label));
             }
             i += 1;
@@ -2129,7 +2141,28 @@ impl NavWorld {
         let mut surfaces = Vec::new();
         let mut best: Option<(f64, [f64; 3], f64, String)> = None;
 
-        // The endpoint's own column.
+        // Resolve the floor under the center first, even beside a wall.
+        // Several storeys can fall within the vertical snap allowance.
+        // A ceiling above the endpoint must not win over a floor below.
+        self.standing_surfaces_at_with(p[0], p[2], y_lo, y_hi, params, false, &mut surfaces);
+        let column_floor = surfaces.drain(..)
+            .filter(|(y, ..)| (p[1] - y).abs() <= SNAP_VERTICAL_ALLOWANCE)
+            .min_by(|a, b| {
+                (a.0 > p[1] + 0.08).cmp(&(b.0 > p[1] + 0.08))
+                    .then_with(|| (p[1] - a.0).abs().total_cmp(&(p[1] - b.0).abs()))
+            });
+        if let Some((floor, cost, label)) = column_floor {
+            if !cost.is_finite() { return None; }
+            if self.evaluate_standing(p[0], floor, p[2], params).is_some() {
+                return Some(([p[0], floor, p[2]], cost, label, None));
+            }
+            if let Some((pos, cost, label)) = self.nearest_standing_on_floor(p, floor, params) {
+                return Some((pos, cost, label, Some([p[0], floor, p[2]])));
+            }
+        }
+
+        // No close, usable floor in this column. Compare distant surfaces
+        // against nearby spots in the surrounding rings.
         self.standing_surfaces_at(p[0], p[2], y_lo, y_hi, params, &mut surfaces);
         for (y, cost, label) in surfaces.drain(..) {
             let score = ((p[1] - y).abs() - SNAP_VERTICAL_ALLOWANCE).max(0.0).powi(2);
@@ -2139,20 +2172,6 @@ impl NavWorld {
         }
         if best.as_ref().is_some_and(|b| b.0 == 0.0) {
             return best.map(|(_, pos, cost, label)| (pos, cost, label, None));
-        }
-
-        // A floor in the column, near enough, that the agent's center stands
-        // on but whose spot is too close to a wall for its radius.
-        self.standing_surfaces_at_with(p[0], p[2], y_lo, y_hi, params, false, &mut surfaces);
-        let column_floor = surfaces
-            .drain(..)
-            .map(|(y, ..)| y)
-            .filter(|y| (p[1] - y).abs() <= SNAP_VERTICAL_ALLOWANCE)
-            .min_by(|a, b| (p[1] - a).abs().total_cmp(&(p[1] - b).abs()));
-        if let Some(floor) = column_floor {
-            if let Some((pos, cost, label)) = self.nearest_standing_on_floor(p, floor, params) {
-                return Some((pos, cost, label, Some([p[0], floor, p[2]])));
-            }
         }
 
         // Then square rings around it, finely near the endpoint and coarser

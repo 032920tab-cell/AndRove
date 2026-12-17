@@ -17815,7 +17815,6 @@ mod tests {
                     "triangles":[[0,1,2],[0,2,3]]}}
         })]);
         lua.load(r#"
-            workspace.Baseplate:Destroy()
             h = workspace.Hero.Humanoid
             workspace.Hero.HumanoidRootPart.CFrame = CFrame.new(0,28,0)
             h.WalkSpeed = 1

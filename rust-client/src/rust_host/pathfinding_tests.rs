@@ -1586,6 +1586,61 @@ fn reports_honest_failure_statuses_and_supports_terrain_voxels() -> mlua::Result
 /// Endpoint snapping and characters, each case checked against a Roblox
 /// server with the same parts (Dec 2026; ~/luraph-agents/wsdfix-work/pf*.lua).
 #[test]
+fn stacked_endpoints_do_not_snap_through_a_forbidden_floor() -> mlua::Result<()> {
+    let (lua, _world, _sched) = setup();
+    lua.load(r#"
+        local v,m = Vector3.new,Enum.Material
+        local function floor(top)
+            local p = Instance.new("Part",workspace)
+            p.Anchored = true
+            p.Size = v(80,1,24)
+            p.Position = v(0,top-.5,0)
+            return p
+        end
+        local base,deck = floor(0),floor(7)
+        local function route(y,expected)
+            local path = game:GetService("PathfindingService"):CreatePath({
+                AgentCanJump=false, Costs={Grass=math.huge,Danger=math.huge}
+            })
+            path:ComputeAsync(v(-20,y,0),v(20,y,0))
+            if not expected then
+                assert(path.Status == Enum.PathStatus.NoPath, tostring(path.Status))
+                return
+            end
+            assert(path.Status == Enum.PathStatus.Success, tostring(path.Status))
+            for _,wp in path:GetWaypoints() do
+                assert(math.abs(wp.Position.Y-expected)<.02, tostring(wp.Position))
+            end
+        end
+        route(7,7)
+        route(2,0)
+        route(6,0)
+        deck.Material = m.Grass
+        route(9,nil)
+        route(2,0)
+        deck.Material = m.Plastic
+        local zone = floor(10)
+        zone.CanCollide = false
+        local mod = Instance.new("PathfindingModifier",zone)
+        mod.Label = "Danger"
+        route(9,nil)
+        route(2,0)
+        -- Only one endpoint is forbidden. Neither direction may silently
+        -- move that endpoint to the lower storey or outside the zone.
+        zone.Size = v(8,1,8)
+        zone.Position = v(20,9.5,0)
+        for _,x in {-20,20} do
+            local p = game:GetService("PathfindingService"):CreatePath({Costs={Danger=math.huge}})
+            p:ComputeAsync(v(x,9,0),v(-x,9,0))
+            assert(p.Status == Enum.PathStatus.NoPath, tostring(p.Status))
+            assert(#p:GetWaypoints() == 0)
+        end
+        zone:Destroy()
+        route(9,7)
+    "#).exec()
+}
+
+#[test]
 fn endpoints_snap_to_walkable_ground_and_characters_never_block_like_roblox() -> mlua::Result<()> {
     let (lua, _world, _sched) = setup();
     lua.load(
