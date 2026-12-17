@@ -493,7 +493,22 @@ pub(crate) fn motion_bounds(
         _ => None,
     }).sum();
     if rotating>0. || loads.local_linear != [0.; 3] || !loads.velocity_drives.is_empty() || !loads.positions.is_empty() {
-        let alignment: f64 = loads.positions.iter().map(|d| d.reach(p,dt)).sum();
+        // Point solves apply each substep's impulse before flight. The
+        // displacement coefficient is (dt² + sum(h²))/2, with h <= 1/240.
+        let impulse_time = if loads.positions.is_empty() { 0. } else { dt.min(1./240.) };
+        let travel = 0.5*dt*(dt+impulse_time);
+        let alignment: f64 = loads.positions.iter().map(|d| {
+            use crate::rust_host::frame_phases::local_physics::DistanceDrive;
+            // LineForce can push past either attachment. Its finite force
+            // bounds travel independently of the target's distance or spin.
+            if let Some(DistanceDrive::Line {magnitude,inverse_cap}) = d.distance {
+                let limit = inverse_cap.unwrap_or(magnitude.abs());
+                if limit.is_finite() && loads.mass > 0. {
+                    return limit/loads.mass*travel;
+                }
+            }
+            d.reach(p,dt)
+        }).sum();
         // Rotation can redirect the entire thrust along any world axis.
         let thrust = dot(loads.local_linear, loads.local_linear).sqrt()+rotating;
         let velocity_reach = if loads.velocity_drives.is_empty() { 0. } else {
@@ -516,7 +531,7 @@ pub(crate) fn motion_bounds(
                 }
             }
             let external = loads.acceleration[i] - if i == 1 { gravity } else { 0. };
-            let reach = alignment + velocity_reach + speed*dt + 0.5*(external.abs()+thrust+drive)*dt*dt;
+            let reach = alignment + velocity_reach + speed*dt + (external.abs()+thrust+drive)*travel;
             low[i] -= reach;
             high[i] += reach;
         }
@@ -1060,6 +1075,32 @@ mod tests {
         assert!((out.linear[0]-0.35).abs()<1e-10, "{out:?}");
         let (_,high) = motion_bounds(frame.position,frame.linear,h,0.,&loads);
         assert!((high[0]-out.position[0]).abs()<1e-10);
+    }
+
+    #[test]
+    fn line_force_bounds_follow_impulse_not_target_distance() {
+        use crate::rust_host::frame_phases::local_physics::{OwnedPosition,DistanceDrive};
+        let frame = PartFrame { id:1, position:[0.;3], rotation:rove_client_core::physics::IDENTITY_ROTATION,
+            linear:[0.;3], angular:[0.;3] };
+        for (distance,magnitude,inverse_cap) in [
+            (0.1,-2000.,None), (100000.,2000.,None), (0.1,-1e6,Some(2000.))
+        ] {
+            let drive = OwnedPosition {
+                stops:None, distance:Some(DistanceDrive::Line {magnitude,inverse_cap}),
+                offset:[0.;3], target:[distance,0.,0.], support:[0.;3], pivot:None,
+                centered:true, gain:f64::INFINITY, speed:f64::INFINITY, force:f64::INFINITY, axes:None,
+            };
+            let loads = Loads { positions:vec![drive],mass:2.,..Default::default() };
+            for dt in [1./480.,0.025,0.1] {
+                let out = step_traced(&frame,[2.;3],dt,100.,&loads,&[],&mut |_,_,_| {}).unwrap();
+                let (lo,hi) = motion_bounds(frame.position,frame.linear,dt,100.,&loads);
+                for i in 0..3 {
+                    assert!(lo[i]-1e-9<=out.position[i] && out.position[i]<=hi[i]+1e-9,
+                        "{distance} {dt}: {lo:?} {hi:?} {out:?}");
+                    assert!(hi[i]<6. && lo[i]>-6.,"{distance} {dt}: {lo:?} {hi:?}");
+                }
+            }
+        }
     }
 
     #[test]
