@@ -3,26 +3,56 @@ use super::*;
 
 #[derive(Default)]
 pub(super) struct Fold {
-    pub joints: FrameMap<Vec<String>, CFrameValue>,
-    pub numbers: FrameMap<Box<[Rc<str>]>, f64>,
+    pub joints: FrameMap<Vec<String>, (CFrameValue, f64)>,
+    pub numbers: FrameMap<Box<[Rc<str>]>, (f64, f64)>,
 }
 
 impl Fold {
+    // Store the unattenuated pose and its coverage separately. Compositing
+    // against identity here would hide lower layers at the next merge.
+    fn weights(base: f64, amount: f64, sign: i8) -> (f64, f64, f64) {
+        let retained = if sign == 0 {
+            base * (1. - amount)
+        } else {
+            base
+        };
+        let coverage = if sign == 0 {
+            base + (1. - base) * amount.clamp(0., 1.)
+        } else {
+            base.max(amount.abs().min(1.))
+        };
+        let coverage = if coverage == 0. { 1. } else { coverage };
+        (retained / coverage, amount / coverage, coverage)
+    }
+
+    fn number(target: &mut (f64, f64), extra: f64, amount: f64, sign: i8) {
+        let (base, top, coverage) = Self::weights(target.1, amount, sign);
+        *target = (
+            target.0 * base + extra * top * if sign < 0 { -1. } else { 1. },
+            coverage,
+        );
+    }
+
     fn combine(
-        frame: &mut CFrameValue,
+        target: &mut (CFrameValue, f64),
         extra: &CFrameValue,
         amount: f64,
         sign: i8,
     ) -> mlua::Result<()> {
+        let (base, top, coverage) = Self::weights(target.1, amount, sign);
+        let frame = &mut target.0;
+        target.1 = coverage;
         if sign == 0 {
             *frame = CFrameValue::new(
-                std::array::from_fn(|i| {
-                    frame.position[i] + amount * (extra.position[i] - frame.position[i])
-                }),
-                cframe::slerp(frame.rotation, extra.rotation, amount)?,
+                std::array::from_fn(|i| frame.position[i] * base + top * extra.position[i]),
+                cframe::slerp(frame.rotation, extra.rotation, top)?,
             );
         } else {
-            Overlay::delta(frame, extra, amount * f64::from(sign))?;
+            if base != 1. {
+                let previous = std::mem::replace(frame, identity());
+                Overlay::delta(frame, &previous, base)?;
+            }
+            Overlay::delta(frame, extra, top * f64::from(sign))?;
         }
         Ok(())
     }
@@ -36,34 +66,32 @@ impl Fold {
         work: &mut usize,
     ) -> mlua::Result<()> {
         let sign = op.sign;
+        let initial = if op.rest_base { 1. } else { 0. };
         *work += child.joints.len() + child.numbers.len();
         if *work > 65536 {
             return Err(err("animation composite exceeds channel limit"));
         }
-        for (key, extra) in child.joints {
-            let gain = gain * graph.branch_mask(op.mask, key.last().unwrap());
+        for (key, (extra, weight)) in child.joints {
+            let gain = gain * weight * graph.branch_mask(op.mask, key.last().unwrap());
             if gain == 0. {
                 continue;
             }
             Self::combine(
-                self.joints.entry(key).or_insert_with(identity),
+                self.joints
+                    .entry(key)
+                    .or_insert_with(|| (identity(), initial)),
                 &extra,
                 gain,
                 sign,
             )?;
         }
-        for (key, extra) in child.numbers {
-            let gain = gain * graph.branch_mask(op.mask, &key[key.len() - 3]);
+        for (key, (extra, weight)) in child.numbers {
+            let gain = gain * weight * graph.branch_mask(op.mask, &key[key.len() - 3]);
             if gain == 0. {
                 continue;
             }
-            let value = self.numbers.entry(key).or_default();
-            *value += gain
-                * if sign == 0 {
-                    extra - *value
-                } else {
-                    extra * f64::from(sign)
-                };
+            let value = self.numbers.entry(key).or_insert((0., initial));
+            Self::number(value, extra, gain, sign);
         }
         Ok(())
     }
@@ -133,6 +161,7 @@ impl Fold {
             }
             let time = window.time(time, full);
             let poses = clip.poses();
+            let initial = if layer.rest_base { 1. } else { 0. };
             *work += poses.channels.len() + poses.numbers.len();
             if *work > 65536 {
                 return Err(err("animation composite exceeds channel limit"));
@@ -151,7 +180,7 @@ impl Fold {
                     None => result
                         .joints
                         .entry(channel.path.clone())
-                        .or_insert_with(identity),
+                        .or_insert_with(|| (identity(), initial)),
                 };
                 Self::combine(frame, &extra, amount, layer.sign)?;
             }
@@ -167,13 +196,12 @@ impl Fold {
                 }
                 let value = match result.numbers.get_mut(&channel.path) {
                     Some(value) => value,
-                    None => result.numbers.entry(channel.path.clone()).or_default(),
+                    None => result
+                        .numbers
+                        .entry(channel.path.clone())
+                        .or_insert((0., initial)),
                 };
-                if layer.sign == 0 {
-                    *value += (extra - *value) * amount;
-                } else {
-                    *value += extra * amount * f64::from(layer.sign);
-                }
+                Self::number(value, extra, amount, layer.sign);
             }
         }
         Ok(result)

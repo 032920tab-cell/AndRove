@@ -197,6 +197,7 @@ mod shot;
 mod select;
 
 pub(super) struct Layer {
+    pub rest_base: bool,
     pub mask: Option<u16>,
     pub group: Option<Box<(usize,Layer)>>,
     pub pass_events: bool,
@@ -210,7 +211,7 @@ pub(super) struct Layer {
 
 impl Layer {
     fn base() -> Self {
-        Self { group: None, mask: None, rank: 0, pass_events: true, sign: 0, weight: 1.,
+        Self { rest_base: false, group: None, mask: None, rank: 0, pass_events: true, sign: 0, weight: 1.,
             extend: true, driver: None, extrapolate: None }
     }
 
@@ -595,7 +596,7 @@ impl LocalGraph {
                         }
                     };
                     let mut layer = Layer {
-                        group: None, mask: None, rank, sign, pass_events: false, driver: None, extrapolate: None,
+                        rest_base: false, group: None, mask: None, rank, sign, pass_events: false, driver: None, extrapolate: None,
                         weight: if base { 1. } else { link.attributes.get("Weight").map_or(Some(1.),Json::as_f64)? },
                         extend: link.attributes.get("Extrapolate").and_then(Json::as_bool).unwrap_or(false),
                     };
@@ -615,6 +616,8 @@ impl LocalGraph {
                 }
                 if children.is_empty() { return None; }
                 children.sort_unstable_by_key(|(_,layer)| layer.rank);
+                let rest = children[0].1.rank != 0;
+                for (_,layer) in &mut children { layer.rest_base = rest; }
                 if children.windows(2).any(|w| w[0].1.rank == w[1].1.rank) { return None; }
                 if operation.rank != 0 || operation.mask.is_some() {
                     tasks.push(Task::Finish(result.len(),operation));
@@ -667,7 +670,7 @@ impl LocalGraph {
                 tasks.push(Task::Finish(result.len(),operation));
             }
             tasks.push(Task::Visit(upper?.source?,upper,Layer {
-                group: None, mask: None, rank: 1, pass_events: sign != 0, sign, driver, extend: true, extrapolate: None,
+                rest_base: false, group: None, mask: None, rank: 1, pass_events: sign != 0, sign, driver, extend: true, extrapolate: None,
                 weight: node.attributes.get("Weight").map_or(Some(1.),Json::as_f64)?,
             },depth+1,scale,parent));
             tasks.push(Task::Visit(lower?.source?,lower,Layer::base(),depth+1,scale,parent));

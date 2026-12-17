@@ -824,7 +824,7 @@ fn plan(ctx: &WorldRef, store: &Store) -> mlua::Result<Plan> {
                 });
                 let (mut frame, weight) = if let Some(f) = &mut folded {
                     let Some(frame) = f.joints.remove(path) else { continue };
-                    (frame,1.)
+                    frame
                 } else { channel.sample(time)? };
                 let influence = if let Some(base) = base {
                     if base.poses().channels.binary_search_by(|c| c.path.cmp(path)).is_ok() { continue; }
@@ -878,7 +878,7 @@ fn plan(ctx: &WorldRef, store: &Store) -> mlua::Result<Plan> {
                 if mask == 0. { continue; }
                 let (mut value, weight) = if let Some(f) = &mut folded {
                     let Some(value) = f.numbers.remove(&channel.path) else { continue };
-                    (value,1.)
+                    value
                 } else { channel.sample(time)? };
                 let influence = if let Some(base) = base {
                     if base.poses().numbers.binary_search_by(|c| c.path.cmp(&channel.path)).is_ok() { continue; }

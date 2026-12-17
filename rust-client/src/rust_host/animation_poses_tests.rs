@@ -1064,6 +1064,76 @@ fn arithmetic_layers_apply_signed_motion_and_keep_events_at_zero_gain() {
 }
 
 #[test]
+fn masked_composite_preserves_underlying_joint_and_face_motion() {
+    for player in [false,true] {
+        let (lua,ctx)=setup();
+        lua.globals().set("player",player).unwrap();
+        lua.load(r#"
+            local head=Instance.new("MeshPart",rig)
+            head.Name="Head"
+            face=Instance.new("FaceControls",head)
+            local g=Instance.new("AnimationGraphDefinition")
+            local function node(kind)
+                local n=Instance.new("AnimationNodeDefinition",g)
+                n.NodeType=Enum.AnimationNodeType[kind]
+                return n
+            end
+            local function wire(n,key,v)
+                local w=Instance.new("ObjectValue",n)
+                w.Name,w.Value=key,v
+                return w
+            end
+            local function clip(id)
+                local n=node("ClipNode")
+                n:SetAttribute("AnimationId",id)
+                return n
+            end
+            local masked=node("MaskNode")
+            wire(masked,"Pose",clip("Wave"))
+            local weights=wire(masked,"Mask",nil)
+            weights:SetAttribute("Arm",.25)
+            weights:SetAttribute("Head",.5)
+            local group=node("CompositeNode")
+            wire(group,"Base",masked)
+            local outer=node("OverNode")
+            wire(outer,"Base",clip("Walk"))
+            wire(outer,"Over",group)
+            wire(node("GraphOutput"),"Pose",outer)
+            local id=game:GetService("AnimationClipProvider"):RegisterAnimationClip(g)
+            if player then
+                m=Instance.new("AnimationPlayer",rig)
+                m.AnimationContent=Content.fromUri(id)
+                m:Play()
+            else
+                m=load(id)
+                m:Play(0)
+            end
+        "#).exec().unwrap();
+        step(&lua,&ctx,0.);
+        for (name,x) in [("Walk",4.),("Wave",12.)] {
+            let mut data=clip(x);
+            for frame in data["keyframes"].as_array_mut().unwrap() {
+                frame["number_poses"]=json!([{
+                    "path":["Head","FaceControls","JawDrop"],"value":x/16.,"weight":1.
+                }]);
+            }
+            complete(&lua,name,data);
+        }
+        step(&lua,&ctx,1.);
+        lua.load(r#"
+            assert(math.abs(joint.Transform.X-3)<.001,tostring(joint.Transform.X))
+            assert(math.abs(face.JawDrop-.5)<.001,tostring(face.JawDrop))
+            assert(math.abs(bone.Transform.X-1)<.001)
+            if not player then
+                joint.Enabled=false
+                animator:ApplyJointVelocities({joint})
+                assert(math.abs(arm.AssemblyLinearVelocity.X-3)<.01)
+            end
+        "#).exec().unwrap();
+    }
+}
+
+#[test]
 fn nested_masks_scale_completed_branches_without_suppressing_markers() {
     for player in [false,true] {
         let (lua,ctx)=setup();
@@ -1132,12 +1202,15 @@ fn nested_masks_scale_completed_branches_without_suppressing_markers() {
         }
         step(&lua,&ctx,1.);
         lua.load(r#"
-            assert(math.abs(joint.Transform.X-4)<.001,tostring(joint.Transform.X))
+            -- Inner covers half, C covers half of the remainder. The outer
+            -- mask leaves 3/8 coverage, so Walk contributes the other 5/8.
+            local expected=8*.375 + 2*.625
+            assert(math.abs(joint.Transform.X-expected)<.001,tostring(joint.Transform.X))
             assert(math.abs(bone.Transform.X-4)<.001)
             if not player then
                 joint.Enabled=false
                 animator:ApplyJointVelocities({joint})
-                assert(math.abs(arm.AssemblyLinearVelocity.X-4)<.01)
+                assert(math.abs(arm.AssemblyLinearVelocity.X-expected)<.01)
                 joint.Enabled=true
             end
             m:SetParameter("Gain",0)

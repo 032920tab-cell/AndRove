@@ -266,8 +266,8 @@ fn sample(
                     let pair = f.each_mut().map(|sample| sample.joints.remove(&channel.path));
                     if pair.iter().all(Option::is_none) { continue; }
                     poses = pair.map(|p| {
-                        let frame = p.unwrap_or_else(identity);
-                        Some((CFrameValue::new(frame.position.map(|x| x*scale),frame.rotation),1.))
+                        let (frame,weight) = p.unwrap_or_else(|| (identity(),0.));
+                        Some((CFrameValue::new(frame.position.map(|x| x*scale),frame.rotation),weight))
                     });
                 }
                 for &index in targets {
