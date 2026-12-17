@@ -2368,6 +2368,9 @@ fn active_mover_target_part(
     let (_,spec,_) = build_mover_spec(ctx, mover_id, &class, |part| {
         part == part_id || in_world_root(&ctx.borrow(), part, world_root_id)
     })?;
+    if let Some(other) = spec.relative_body() {
+        if pins.same_body(ctx,&part_id,other) { return None; }
+    }
     if let MoverSpec::BodyPosition(s) = spec {
         if !s.needs_sample(ctx,position_record) { return None; }
     }
@@ -2381,7 +2384,7 @@ struct WakePins {
     vehicles: std::cell::OnceCell<vehicle::Vehicles>,
     cached: Option<(Rc<WorkspaceScan>, Rc<Scene>)>,
     graph: std::cell::OnceCell<Option<Rc<joint_graph::Graph>>>,
-    components: HashMap<String, bool, foldhash::fast::RandomState>,
+    components: HashMap<String, (bool,usize), foldhash::fast::RandomState>,
 }
 
 impl WakePins {
@@ -2426,20 +2429,30 @@ impl WakePins {
                 return scene.pinned.binary_search(index).is_err();
             }
         }
-        let Some(graph) = self.graph.get_or_init(|| {
+        self.component(ctx,id).is_none_or(|(free,_)|free)
+    }
+
+    fn same_body(&mut self,ctx:&world::WorldRef,a:&str,b:&str) -> bool {
+        if a==b { return true; }
+        let graph = self.graph.get_or_init(||joint_graph::Graph::build(ctx,joint_graph::Scope::Rigid).ok());
+        if !graph.as_ref().is_some_and(|g|g.incident.contains_key(b)) { return false; }
+        self.component(ctx,a).is_some_and(|(_,label)|
+            self.components.get(b).is_some_and(|&(_,other)|other==label))
+    }
+
+    fn component(&mut self,ctx:&world::WorldRef,id:&str) -> Option<(bool,usize)> {
+        if let Some(&entry) = self.components.get(id) { return Some(entry); }
+        let graph = self.graph.get_or_init(|| {
             joint_graph::Graph::build(ctx, joint_graph::Scope::Rigid).ok()
-        }) else { return true };
-        if !graph.incident.contains_key(id) {
-            return true;
-        }
-        if let Some(&free) = self.components.get(id) {
-            return free;
-        }
-        let Ok(members) = graph.connected(id, true) else { return true };
-        let fixed = members.iter().any(|part| read_bool(ctx, part, "Anchored") == Some(true));
-        self.components.insert(id.to_owned(), !fixed);
-        self.components.extend(members.into_iter().map(|part| (part, !fixed)));
-        !fixed
+        }).as_ref()?;
+        if !graph.incident.contains_key(id) { return None; }
+        let members = graph.connected(id, true).ok()?;
+        let fixed = read_bool(ctx,id,"Anchored")==Some(true) ||
+            members.iter().any(|part| read_bool(ctx, part, "Anchored") == Some(true));
+        let entry = (!fixed,self.components.len());
+        self.components.insert(id.to_owned(),entry);
+        self.components.extend(members.into_iter().map(|part| (part,entry)));
+        Some(entry)
     }
 }
 
@@ -2504,6 +2517,7 @@ fn active_mechanical_constraint_parts(
     if !u0 && !u1 {
         return None;
     }
+    if pins.same_body(ctx,&part0,&part1) { return None; }
     if legacy {
         let ((p,r),(q,s)) = physics_joints::rotate_frames(ctx, cid, &part0, &part1)?;
         let spin = if class == "Rotate" {
@@ -3302,6 +3316,18 @@ struct TouchCandidate<'a> {
     bounds: Aabb3,
 }
 
+impl MoverSpec {
+    // Force and torque references only supply axes; they remain valid
+    // even when both attachments belong to the same rigid assembly.
+    fn relative_body(&self) -> Option<&str> {
+        match self {
+            Self::LinearVelocity(_) | Self::AngularVelocity(_) |
+            Self::AlignPosition(_) | Self::AlignOrientation(_) => self.frame()?.reference_part(),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone)]
 enum MoverSpec {
     Rocket(Box<rocket::Drive>),
@@ -3605,6 +3631,8 @@ fn run_simulation(
 
     // Index active movers, mechanical constraints, and NoCollisionConstraints.
     let mut movers_by_part: HashMap<String, Vec<MoverSpec>> = HashMap::new();
+    let mut rigid = WakePins::default();
+    rigid.graph = std::cell::OnceCell::from(Some(graph.clone()));
     let mut controllers = Vec::new();
     let mut drive_count = 0;
     let mut drive_references = 0;
@@ -3640,6 +3668,9 @@ fn run_simulation(
         }
         if MOVER_CLASSES.contains(&cls) {
             if let Some((target_part, mut spec, sockets)) = build_mover_spec(ctx, id, cls, |p| root_set.contains_key(p)) {
+                if spec.relative_body().is_some_and(|other| rigid.same_body(ctx,&target_part,other)) {
+                    continue;
+                }
                 if !cls.starts_with("Body") {
                     if let Some(frame) = spec.frame_mut() {
                         frame.slot = readings.len();
@@ -3671,6 +3702,7 @@ fn run_simulation(
         } else if MECHANICAL_CONSTRAINT_CLASSES.contains(&cls) {
             if read_bool(ctx, id, "Enabled") != Some(false) {
                 let Some(joint) = JointInputs::read(ctx, id, cls, &scan) else { continue };
+                if rigid.same_body(ctx,joint.part0,joint.part1) { continue; }
                 if !full_gravity && mechanical_constraint_wants_wake(
                     ctx, id, cls, &joint.att0, &joint.att1,
                 ) {
@@ -13569,6 +13601,53 @@ mod tests {
         lua.load("assert(hrp.Position.X == 0); hrp.Anchored = false").exec().unwrap();
         step_auto(&lua, &ctx, 1./60.).unwrap();
         lua.load("assert(hrp.Position.X > 0)").exec().unwrap();
+    }
+
+    #[test]
+    fn internal_drives_sleep_until_weld_release() {
+        for class in ["LinearVelocity","AngularVelocity","AlignPosition","AlignOrientation","LineForce","RodConstraint"] {
+            let (lua,ctx,_) = setup_world(Vec::new());
+            lua.globals().set("kind",class).unwrap();
+            lua.load(r#"
+                local function part(x)
+                    local p=Instance.new("Part",workspace)
+                    p.Size=Vector3.one*2
+                    p.Position=Vector3.new(x,3,0)
+                    return p
+                end
+                first,second=part(0),part(4)
+                weld=Instance.new("WeldConstraint",workspace)
+                weld.Part0,weld.Part1=first,second
+                local d=Instance.new(kind,workspace)
+                d.Attachment0=Instance.new("Attachment",first)
+                d.Attachment1=Instance.new("Attachment",second)
+                if kind=="LinearVelocity" then
+                    d.RelativeTo=Enum.ActuatorRelativeTo.Attachment1
+                    d.VectorVelocity=Vector3.yAxis*10
+                    d.ForceLimitsEnabled=false
+                elseif kind=="AngularVelocity" then
+                    d.RelativeTo=Enum.ActuatorRelativeTo.Attachment1
+                    d.MaxTorque=10000
+                    d.AngularVelocity=Vector3.yAxis*10
+                elseif kind=="AlignOrientation" then
+                    d.Attachment1.CFrame=CFrame.Angles(0,1,0)
+                elseif kind=="RodConstraint" then
+                    d.Length=3
+                end
+                workspace:StepPhysics(.5)
+            "#).exec().unwrap();
+            for _ in 0..5 { step_auto(&lua,&ctx,1./60.).unwrap(); }
+            let before = simulation_runs(&lua);
+            for i in 0..8 {
+                lua.globals().set("tickNumber",i).unwrap();
+                lua.load("workspace:SetAttribute('tickNumber', tickNumber)").exec().unwrap();
+                step_auto(&lua,&ctx,1./60.).unwrap();
+            }
+            assert_eq!(simulation_runs(&lua),before,"{class} woke a rigid assembly");
+            lua.load("weld.Enabled=false").exec().unwrap();
+            step_auto(&lua,&ctx,1./60.).unwrap();
+            assert!(simulation_runs(&lua)>before,"{class} ignored weld release");
+        }
     }
 
     #[test]
