@@ -119,6 +119,22 @@ pub(super) fn upstream(lua: &Lua, ctx: &WorldRef, analyzer: &str) -> Option<Vec<
                     }
                     stack.push((src, gain, chain, Open));
                 }
+                Some("AudioPitchShifter") => {
+                    let mut chain = filters.clone();
+                    let pitch = num(ctx, src, "Pitch", 1.25).clamp(0.5, 2.);
+                    if pitch != 1. && !flag(ctx, src, "Bypass", false) {
+                        let size = match world::get_property(ctx, src, "WindowSize")
+                            .ok()
+                            .and_then(|v| v["$enum"]["value"].as_i64())
+                        {
+                            Some(0) => 512,
+                            Some(2) => 2048,
+                            _ => 1024,
+                        };
+                        chain.push(filter::Stage::Pitch(size, pitch));
+                    }
+                    stack.push((src, gain, chain, Open));
+                }
                 Some("AudioEcho") => {
                     let mut chain = filters.clone();
                     if !flag(ctx, src, "Bypass", false) {
@@ -296,6 +312,7 @@ fn mix(
         .flat_map(Route::stages)
         .filter_map(|s| match s {
             filter::Stage::Echo(settings) => Some(settings.warmup()),
+            filter::Stage::Pitch(size, _) => Some(size * 2),
             filter::Stage::Modulation(settings) => Some(settings.warmup()),
             _ => None,
         })
@@ -449,9 +466,23 @@ fn fft(input: &[f64]) -> Vec<f64> {
         let j = i.reverse_bits() >> (usize::BITS - n.trailing_zeros());
         v[j].0 = x * 0.5 * (1. - (i as f64 * phase).cos());
     }
+    transform(&mut v, false);
+    v[..n / 2]
+        .iter()
+        .enumerate()
+        .map(|(k, (x, y))| {
+            x.hypot(*y) * 2. / n as f64 * if k == 0 { 1. } else { std::f64::consts::SQRT_2 }
+        })
+        .collect()
+}
+
+/// Unscaled complex FFT. Input must already be in bit-reversed order.
+pub(super) fn transform(v: &mut [(f64, f64)], inverse: bool) {
+    let n = v.len();
+    let direction = if inverse { 1. } else { -1. };
     let mut len = 2;
     while len <= n {
-        let (s, c) = (-std::f64::consts::TAU / len as f64).sin_cos();
+        let (s, c) = (direction * std::f64::consts::TAU / len as f64).sin_cos();
         for chunk in v.chunks_exact_mut(len) {
             let (left, right) = chunk.split_at_mut(len / 2);
             let (mut r, mut i) = (1., 0.);
@@ -464,13 +495,6 @@ fn fft(input: &[f64]) -> Vec<f64> {
         }
         len *= 2;
     }
-    v[..n / 2]
-        .iter()
-        .enumerate()
-        .map(|(k, (x, y))| {
-            x.hypot(*y) * 2. / n as f64 * if k == 0 { 1. } else { std::f64::consts::SQRT_2 }
-        })
-        .collect()
 }
 pub(super) fn spectrum(
     lua: &Lua,

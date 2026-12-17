@@ -6,6 +6,8 @@ use mlua::Function;
 use std::time::{Duration, Instant};
 #[path = "audio_analysis.rs"]
 mod analysis;
+#[path = "audio_pitch.rs"]
+mod pitch;
 #[path = "audio_filter.rs"]
 mod filter;
 #[path = "audio_echo.rs"]
@@ -547,6 +549,7 @@ fn waveform(lua: &Lua, ctx: &WorldRef, _: &str) -> mlua::Result<Option<Value>> {
 
 pub(super) fn install(ctx: &WorldRef) {
     recording::install(ctx);
+    world::register_keyed_setter(ctx, "Pitch", pitch::setter);
     for key in ["Rate", "Mix", "Depth"] {
         world::register_keyed_setter(ctx, key, echo::set_modulation);
     }

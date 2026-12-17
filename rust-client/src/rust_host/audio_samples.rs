@@ -98,12 +98,36 @@ const MAX_SAMPLES: usize = 16 * 1024 * 1024;
 const MAX_SOURCE: usize = 32 * 1024 * 1024;
 const MAX_RESIDENT: usize = 48 * 1024 * 1024;
 static RESIDENT: AtomicUsize = AtomicUsize::new(0);
+pub(super) fn resize_spectrum(data: &mut Vec<(f64, f64)>, needed: usize) -> mlua::Result<()> {
+    let charge = needed.saturating_sub(data.capacity()) * 8;
+    let exhausted = || mlua::Error::RuntimeError("Pitch sample memory exhausted".into());
+    RESIDENT
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+            n.checked_add(charge).filter(|v| *v <= MAX_RESIDENT)
+        })
+        .map_err(|_| exhausted())?;
+    if data
+        .try_reserve_exact(needed.saturating_sub(data.len()))
+        .is_err()
+    {
+        RESIDENT.fetch_sub(charge, Ordering::Relaxed);
+        return Err(exhausted());
+    }
+    data.clear();
+    data.resize(needed, (0., 0.));
+    Ok(())
+}
+pub(super) fn release_spectrum(capacity: usize) {
+    RESIDENT.fetch_sub(capacity * 8, Ordering::Relaxed);
+}
 pub(super) fn grow_delay(ring: &mut Vec<f32>, needed: usize) -> mlua::Result<()> {
     let charge = needed.saturating_sub(ring.capacity()) * 2;
     let exhausted = || mlua::Error::RuntimeError("Echo sample memory exhausted".into());
-    RESIDENT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
-        n.checked_add(charge).filter(|v| *v <= MAX_RESIDENT)
-    }).map_err(|_| exhausted())?;
+    RESIDENT
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+            n.checked_add(charge).filter(|v| *v <= MAX_RESIDENT)
+        })
+        .map_err(|_| exhausted())?;
     if ring.try_reserve_exact(needed - ring.len()).is_err() {
         RESIDENT.fetch_sub(charge, Ordering::Relaxed);
         return Err(exhausted());

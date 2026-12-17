@@ -329,7 +329,19 @@ pub(in crate::rust_host::playback) fn record(
         let count = frames.min(LIMIT - take.len());
         let cost = inputs
             .iter()
-            .map(|route| 1 + 4 * route.stages().len())
+            .map(|route| {
+                1 + route
+                    .stages()
+                    .iter()
+                    .map(|s| {
+                        if matches!(s, filter::Stage::Pitch(..)) {
+                            48
+                        } else {
+                            4
+                        }
+                    })
+                    .sum::<usize>()
+            })
             .sum::<usize>();
         work = work.saturating_add(count * cost.max(1));
         if work > 16 * 1024 * 1024 {

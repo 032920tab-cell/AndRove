@@ -8,6 +8,7 @@ pub(super) enum Stage {
     Tremolo(Tremolo),
     Distortion(f64),
     Echo(echo::Echo),
+    Pitch(usize, f64),
     Modulation(echo::Modulation),
     Compressor {
         threshold: f64,
@@ -303,6 +304,7 @@ impl Filter {
 
 #[derive(Default)]
 pub(super) struct History {
+    pitch: Option<Box<pitch::Shifter>>,
     delay: Option<Box<echo::Delay>>,
     source: String,
     filters: Vec<Stage>,
@@ -312,6 +314,7 @@ pub(super) struct History {
 impl History {
     pub(super) fn storage_bytes(&self) -> usize {
         self.source.capacity()
+            + self.pitch.as_ref().map_or(0, |p| p.storage_bytes())
             + self.delay.as_ref().map_or(0, |d| d.storage_bytes())
             + self.state.capacity() * std::mem::size_of::<[f64; 2]>()
             + self.filters.capacity() * std::mem::size_of::<Stage>()
@@ -334,6 +337,9 @@ impl History {
         detector: Option<&[f64]>,
     ) -> mlua::Result<()> {
         if self.source != source || self.filters != filters {
+            if self.source != source || !matches!(filters.last(), Some(Stage::Pitch(..))) {
+                self.pitch = None;
+            }
             if self.source != source
                 || !matches!(filters.last(), Some(Stage::Echo(_) | Stage::Modulation(_)))
             {
@@ -348,6 +354,7 @@ impl History {
                     Stage::Compressor { .. } => 2,
                     Stage::Limiter { .. } | Stage::Gate { .. } => 1,
                     Stage::Tremolo(_)
+                    | Stage::Pitch(..)
                     | Stage::Distortion(_)
                     | Stage::Echo(_)
                     | Stage::Modulation(_) => 0,
@@ -359,6 +366,12 @@ impl History {
         for stage in filters.iter().rev() {
             let filter = match stage {
                 Stage::Section(filter) => filter,
+                Stage::Pitch(size, ratio) => {
+                    self.pitch
+                        .get_or_insert_with(Default::default)
+                        .apply(*size, *ratio, samples)?;
+                    continue;
+                }
                 Stage::Modulation(settings) => {
                     self.delay
                         .get_or_insert_with(Default::default)

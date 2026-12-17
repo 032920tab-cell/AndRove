@@ -173,6 +173,59 @@ fn idle_audio_drops_samples_and_the_last_destroyed_player_releases_the_cache() {
 }
 
 #[test]
+fn spectral_pitch_shift_preserves_transport_and_recorded_duration() {
+    for (size, pitch, bin) in [("Small",0.5,16),("Medium",1.25,40),("Large",2.,64)] {
+        let (lua, ctx, _) = setup();
+        lua.globals().set("size",size).unwrap();
+        lua.globals().set("ratio",pitch).unwrap();
+        lua.globals().set("expected",bin).unwrap();
+        lua.load(r#"
+            e=Instance.new("AudioPitchShifter",audio)
+            a=Instance.new("AudioAnalyzer",audio)
+            rec=Instance.new("AudioRecorder",audio)
+            local function wire(s,t)
+                local w=Instance.new("Wire",audio)
+                w.SourceInstance=s;w.TargetInstance=t
+                assert(w.Connected)
+            end
+            wire(p,e);wire(e,a);wire(e,rec)
+            e.Pitch=4;assert(e.Pitch==2)
+            e.Pitch=0;assert(e.Pitch==.5)
+            e.Pitch=ratio
+            e.WindowSize=Enum.AudioWindowSize[size]
+            rec:RecordAsync()
+            p:Play()
+        "#).exec().unwrap();
+        for dt in [0.043,0.077,0.08] {
+            super::super::step(&lua,&ctx,dt).unwrap();
+        }
+        lua.load(r#"
+            rec:Stop()
+            assert(math.abs(rec.TimeLength-.2)<.0001)
+            assert(math.abs(p.TimePosition-.2)<.0001 and p.PlaybackSpeed==1)
+            local function check(bin)
+                local spectrum=a:GetSpectrum()
+                local max=1
+                for i=2,#spectrum do if spectrum[i]>spectrum[max] then max=i end end
+                assert(max==bin+1 and spectrum[max]>.25,size..": "..max.." "..spectrum[max])
+            end
+            check(expected)
+            e.Bypass=true;check(32)
+            e.Bypass=false;e.Pitch=1;check(32)
+        "#).exec().unwrap();
+        let mut checked=false;
+        recording::visit_samples(&lua, |pcm| {
+            assert_eq!(pcm.samples.len(),9600);
+            let tail=&pcm.samples[5504..];
+            let crossings=tail.windows(2).filter(|p|p[0]<=0 && p[1]>0).count();
+            assert!(crossings.abs_diff(bin*4)<=1,"{size}: {crossings}");
+            checked=true;
+        });
+        assert!(checked);
+    }
+}
+
+#[test]
 fn chorus_and_flanger_record_the_same_modulation_as_analyzer() {
     for class in ["AudioChorus", "AudioFlanger"] {
         let (lua, ctx, _) = setup();
