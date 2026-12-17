@@ -2966,7 +2966,7 @@ fn mechanical_constraint_wants_wake(
                 let target = read_number(ctx, id, "TargetPosition").unwrap_or(0.0);
                 if max_f > 0.0 && (target - s).abs() > 1.0e-3 && stop.permits(target - s)
                     && read_number_allow_inf(ctx, id, "Speed").unwrap_or(0.) > 0.
-                    && read_number(ctx, id, "LinearResponsiveness").unwrap_or(18.) > 0.
+                    && read_number(ctx, id, "LinearResponsiveness").unwrap_or(Rail::DEFAULT_RESPONSE) > 0.
                 {
                     return true;
                 }
@@ -6298,44 +6298,8 @@ fn build_mechanical_constraint_spec(
         "HingeConstraint" => ConstraintKind::Hinge(Box::new(cylinder::Spin::hinge(ctx, id))),
         "Rotate" | "RotateV" | "RotateP" =>
             ConstraintKind::Hinge(Box::new(cylinder::Spin::surface(ctx, id, cls, part0, Some(clock)))),
-        "PrismaticConstraint" | "CylindricalConstraint" => {
-            let actuator_type = read_enum_val(ctx, id, "ActuatorType").unwrap_or(0);
-            let velocity = read_number(ctx, id, "Velocity").unwrap_or(0.0);
-            let speed = read_number_allow_inf(ctx, id, "Speed")
-                .unwrap_or(0.0)
-                .max(0.0);
-            let motor_max_force = read_number_allow_inf(ctx, id, "MotorMaxForce")
-                .unwrap_or(0.0)
-                .max(0.0);
-            let motor_max_accel = read_number_allow_inf(ctx, id, "MotorMaxAcceleration")
-                .unwrap_or(f64::INFINITY)
-                .max(0.0);
-            let servo_max_force = read_number_allow_inf(ctx, id, "ServoMaxForce")
-                .unwrap_or(0.0)
-                .max(0.0);
-            let target_position = read_number(ctx, id, "TargetPosition").unwrap_or(0.0);
-            let limits_enabled = read_bool(ctx, id, "LimitsEnabled").unwrap_or(false);
-            let lower_limit = read_number(ctx, id, "LowerLimit").unwrap_or(0.0);
-            let upper_limit = read_number(ctx, id, "UpperLimit").unwrap_or(5.0);
-            let restitution = read_number(ctx, id, "Restitution")
-                .unwrap_or(0.0)
-                .clamp(0.0, 1.0);
-            ConstraintKind::Prismatic {
-                spin: (cls == "CylindricalConstraint").then(|| Box::new(cylinder::Spin::read(ctx, id))),
-                responsiveness: read_number(ctx, id, "LinearResponsiveness").unwrap_or(18.).max(0.),
-                actuator_type,
-                velocity,
-                speed,
-                motor_max_force,
-                motor_max_accel,
-                servo_max_force,
-                target_position,
-                limits_enabled,
-                lower_limit,
-                upper_limit,
-                restitution,
-            }
-        }
+        "PrismaticConstraint" | "CylindricalConstraint" =>
+            Rail::local(ctx, id, cls == "CylindricalConstraint").0,
         _ => return None,
     };
 

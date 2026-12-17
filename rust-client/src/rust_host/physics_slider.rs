@@ -10,19 +10,50 @@ impl std::fmt::Debug for Rail {
 }
 
 impl Rail {
+    pub(super) const DEFAULT_RESPONSE: f64 = 45.;
+
+    pub(super) fn local(ctx: &world::WorldRef, id: &str, cylinder: bool) -> Self {
+        Self::from_fields(
+            read_enum_val(ctx, id, "ActuatorType").unwrap_or(0),
+            cylinder.then(|| Box::new(cylinder::Spin::read(ctx, id))),
+            read_bool(ctx, id, "LimitsEnabled").unwrap_or(false),
+            |key| read_number_allow_inf(ctx, id, key),
+        )
+    }
+
     pub(crate) fn received(mode:i64,angular:Option<i64>,field:impl Fn(&str)->Option<serde_json::Value>) -> Self {
-        let n = |key,d|field(key).and_then(|v|v.as_f64()).unwrap_or(d);
-        let cap = |key,d|field(key).map_or(d,|v|if v["$number"]=="inf" {f64::INFINITY}
-            else {v.as_f64().unwrap_or(d).max(0.)});
+        Self::from_fields(
+            mode,
+            angular.map(|m| Box::new(cylinder::Spin::received(false, m, &field))),
+            field("LimitsEnabled").and_then(|v| v.as_bool()).unwrap_or(false),
+            |key| parse_number_json(&field(key)?),
+        )
+    }
+
+    // Sparse snapshots omit constructor defaults. Both solvers must produce
+    // the same command, including when a finite cap is explicitly zero.
+    fn from_fields(
+        actuator_type: i64,
+        spin: Option<Box<cylinder::Spin>>,
+        limits_enabled: bool,
+        number: impl Fn(&str) -> Option<f64>,
+    ) -> Self {
+        let n = |key, default| number(key).filter(|v| v.is_finite()).unwrap_or(default);
+        let cap = |key, default| number(key).unwrap_or(default).max(0.);
         Self(ConstraintKind::Prismatic {
-            spin:angular.map(|m|Box::new(cylinder::Spin::received(false,m,&field))),
-            actuator_type:mode,velocity:n("Velocity",0.),speed:cap("Speed",0.),
-            motor_max_force:cap("MotorMaxForce",0.),motor_max_accel:cap("MotorMaxAcceleration",f64::INFINITY),
-            servo_max_force:cap("ServoMaxForce",0.),target_position:n("TargetPosition",0.),
-            responsiveness:n("LinearResponsiveness",18.).max(0.),
-            limits_enabled:field("LimitsEnabled").and_then(|v|v.as_bool())==Some(true),
-            lower_limit:n("LowerLimit",0.),upper_limit:n("UpperLimit",5.),
-            restitution:n("Restitution",0.).clamp(0.,1.),
+            spin,
+            actuator_type,
+            velocity: n("Velocity", 0.),
+            speed: cap("Speed", 0.),
+            motor_max_force: cap("MotorMaxForce", 0.),
+            motor_max_accel: cap("MotorMaxAcceleration", f64::INFINITY),
+            servo_max_force: cap("ServoMaxForce", 0.),
+            target_position: n("TargetPosition", 0.),
+            responsiveness: n("LinearResponsiveness", Self::DEFAULT_RESPONSE).max(0.),
+            limits_enabled,
+            lower_limit: n("LowerLimit", 0.),
+            upper_limit: n("UpperLimit", 5.),
+            restitution: n("Restitution", 0.).clamp(0., 1.),
         })
     }
 }

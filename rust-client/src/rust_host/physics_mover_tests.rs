@@ -7121,6 +7121,57 @@ fn cylindrical_pair_linear_and_angular_motors_share_their_budgets() {
 }
 
 #[test]
+fn sparse_slider_servo_matches_constructor_and_respects_explicit_gain() {
+    for class in ["PrismaticConstraint", "CylindricalConstraint"] {
+        let (lua, ctx, _) = tests::setup_world(vec![json!({
+            "id":"rail", "class_name":class, "name":"Rail", "parent":"ws",
+            "server_owned":true, "properties":{"Enabled":true}
+        })]);
+        let (default, _) = world::constructor_default(class, "LinearResponsiveness").unwrap();
+        let gain = default.as_f64().unwrap();
+        assert_eq!(gain, Rail::DEFAULT_RESPONSE);
+        for (setting, expected) in [(None, gain), (Some(0.), 0.), (Some(12.), 12.)] {
+            let received = Rail::received(2, (class=="CylindricalConstraint").then_some(0), |key| {
+                match key {
+                    "Speed" => Some(json!({"$number":"inf"})),
+                    "ServoMaxForce" => Some(json!(1e6)),
+                    "TargetPosition" => Some(json!(1.)),
+                    "LinearResponsiveness" => setting.map(Json::from),
+                    _ => None,
+                }
+            });
+            let drive = slider::drive_limits(&received.0, 0., 1./240.).unwrap();
+            assert_eq!(drive.change(0.), expected);
+        }
+        lua.load(r#"
+            workspace.Gravity=0
+            local joint=workspace.Rail
+            local p=Instance.new("Part",workspace)
+            p.Size=Vector3.new(2,2,2)
+            p.CanCollide=false
+            p.CustomPhysicalProperties=PhysicalProperties.new(1,0,0)
+            p.Position=Vector3.new(0,50,0)
+            local anchor=p:Clone()
+            anchor.Anchored=true
+            anchor.Parent=workspace
+            joint.Attachment0=Instance.new("Attachment",anchor)
+            joint.Attachment1=Instance.new("Attachment",p)
+            joint.ActuatorType=Enum.ActuatorType.Servo
+            joint.Speed,joint.TargetPosition,joint.ServoMaxForce=100,1,1e6
+            for _,expected in {45,0,12} do
+                if expected~=45 then joint.LinearResponsiveness=expected end
+                p.CFrame=anchor.CFrame
+                p.AssemblyLinearVelocity=Vector3.zero
+                workspace:StepPhysics(1/240)
+                local speed=p.AssemblyLinearVelocity.X
+                assert(math.abs(speed-expected)<.001,joint.ClassName..": "..speed.." expected "..expected)
+            end
+        "#).exec().unwrap();
+        assert!(ctx.borrow().nodes.is_live("rail"));
+    }
+}
+
+#[test]
 fn cylindrical_pair_linear_drive_obeys_force_acceleration_and_servo_caps() {
     run(r#"
         local q,b = body(0)
