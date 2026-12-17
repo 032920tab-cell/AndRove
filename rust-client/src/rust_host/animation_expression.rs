@@ -2,6 +2,47 @@
 use super::*;
 
 #[test]
+fn multiline_graphs_resolve_locals_and_early_returns() {
+    let lua = Lua::new();
+    let defaults = serde_json::Map::from_iter([("Speed".into(), json!(2.))]);
+    for text in [
+        "local x = Speed / 8\nlocal y = math.clamp(x,0,1)\nreturn y*y",
+        "local Speed = Speed+1; local Speed = Speed*2; return Speed",
+        "local x = Speed > 2\nif x then return 1 elseif Speed==2 then return .5 else return 0 end",
+        "if Speed == 0 then return 8 end\nlocal v=16/Speed\nreturn v",
+        "local state=if Speed>2 then 'fast' else 'slow'\nreturn if state=='slow' then 0 else Speed",
+    ] {
+        let formula = Formula::parse(text, &defaults).unwrap_or_else(|| panic!("{text}"));
+        for speed in [0., 2., 6., 11.] {
+            lua.globals().set("Speed", speed).unwrap();
+            let expected = lua.load(text).eval::<f64>().unwrap();
+            assert_eq!(
+                formula.evaluate(Some(&lua.globals())),
+                Some(expected),
+                "{text}"
+            );
+        }
+    }
+    assert_eq!(
+        Formula::parse("local a=Speed/2\nif a>0 then a else 0 end", &defaults)
+            .unwrap()
+            .evaluate(None),
+        Some(1.)
+    );
+    for bad in [
+        "local x=x+1 return x",
+        "local if=2 return 1",
+        "local x=2",
+        "local x=1 x=4 return x",
+        "if true then local x=3 return x end",
+        "if true then return 1 end",
+        "if true then return 1 elseif false then 2 else 3",
+    ] {
+        assert!(Formula::parse(bad, &defaults).is_none(), "{bad}");
+    }
+}
+
+#[test]
 fn conditional_graph_inputs_match_luau_and_skip_inactive_branches() {
     let lua = Lua::new();
     let defaults = serde_json::Map::from_iter([
@@ -124,6 +165,8 @@ fn graph_math_matches_luau() {
 
 pub(super) struct Formula(Vec<Op>);
 enum Op {
+    Local(usize),
+    Return,
     Number(f64),
     Param(String, Json),
     Bool(bool),
@@ -147,9 +190,96 @@ struct Parser<'a> {
     rest: &'a str,
     defaults: &'a serde_json::Map<String, Json>,
     code: Vec<Op>,
+    locals: Vec<&'a str>,
 }
 
 impl Parser<'_> {
+    // Initializers leave their result on the stack. Later reads duplicate
+    // that slot, so a local is computed once and cannot mutate parameters.
+    fn program(&mut self) -> Option<()> {
+        loop {
+            if self.keyword("local") {
+                self.rest = self.rest.trim_start();
+                let len = self
+                    .rest
+                    .bytes()
+                    .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
+                    .count();
+                let (name, rest) = self.rest.split_at(len);
+                if name.as_bytes().first()?.is_ascii_digit()
+                    || self.locals.len() >= 32
+                    || matches!(
+                        name,
+                        "and"
+                            | "break"
+                            | "do"
+                            | "else"
+                            | "elseif"
+                            | "end"
+                            | "false"
+                            | "for"
+                            | "function"
+                            | "if"
+                            | "in"
+                            | "local"
+                            | "nil"
+                            | "not"
+                            | "or"
+                            | "repeat"
+                            | "return"
+                            | "then"
+                            | "true"
+                            | "until"
+                            | "while"
+                    )
+                {
+                    return None;
+                }
+                self.rest = rest;
+                self.eat("=").then_some(())?;
+                self.expr(0, 0)?;
+                self.locals.push(name);
+                self.eat(";");
+            } else if self.keyword("if") {
+                // At statement level an unmatched branch can fall through
+                // to subsequent declarations or a final result.
+                let mut requires_end = false;
+                loop {
+                    self.expr(0, 1)?;
+                    self.keyword("then").then_some(())?;
+                    let branch = self.code.len();
+                    self.code.push(Op::Branch(0));
+                    requires_end |= self.keyword("return");
+                    self.expr(0, 1)?;
+                    self.eat(";");
+                    self.code.push(Op::Return);
+                    self.code[branch] = Op::Branch(self.code.len());
+                    if self.keyword("elseif") {
+                        continue;
+                    }
+                    if self.keyword("else") {
+                        requires_end |= self.keyword("return");
+                        self.expr(0, 1)?;
+                        self.eat(";");
+                        if !self.keyword("end") && requires_end {
+                            return None;
+                        }
+                        self.eat(";");
+                        return Some(());
+                    }
+                    self.keyword("end").then_some(())?;
+                    self.eat(";");
+                    break;
+                }
+            } else {
+                self.keyword("return");
+                self.expr(0, 0)?;
+                self.eat(";");
+                return Some(());
+            }
+        }
+    }
+
     fn keyword(&mut self, word: &str) -> bool {
         let Some(tail) = self.rest.trim_start().strip_prefix(word) else {
             return false;
@@ -330,8 +460,13 @@ impl Parser<'_> {
             self.code.push(if numeric {
                 let n = token.parse::<f64>().ok()?;
                 Op::Number(n.is_finite().then_some(n)?)
+            } else if let Some(slot) = self.locals.iter().rposition(|name| *name == token) {
+                Op::Local(slot)
             } else {
-                if matches!(token, "then" | "elseif" | "else" | "and" | "or") {
+                if matches!(
+                    token,
+                    "then" | "elseif" | "else" | "and" | "or" | "local" | "return" | "end"
+                ) {
                     return None;
                 }
                 let default = self.defaults.get(token)?;
@@ -395,24 +530,27 @@ impl Formula {
             rest: text,
             defaults,
             code: Vec::new(),
+            locals: Vec::new(),
         };
-        parser.expr(0, 0)?;
-        (parser.rest.is_empty() && parser.code.len() <= 128).then_some(Self(parser.code))
+        parser.program()?;
+        (parser.rest.trim().is_empty() && parser.code.len() <= 128).then_some(Self(parser.code))
     }
 
     pub(super) fn evaluate(&self, params: Option<&mlua::Table>) -> Option<f64> {
         // Direct speed and position wires need no typed stack.
         match self.0.as_slice() {
             [Op::Number(v)] => return Some(*v),
-            [Op::Param(key, default)] => return match params {
-                None => default.as_f64(),
-                Some(p) => match p.raw_get::<Value>(key.as_str()).ok()? {
-                    Value::Nil => default.as_f64(),
-                    Value::Number(v) if v.is_finite() => Some(v),
-                    Value::Integer(v) => Some(v as f64),
-                    _ => None,
-                },
-            },
+            [Op::Param(key, default)] => {
+                return match params {
+                    None => default.as_f64(),
+                    Some(p) => match p.raw_get::<Value>(key.as_str()).ok()? {
+                        Value::Nil => default.as_f64(),
+                        Value::Number(v) if v.is_finite() => Some(v),
+                        Value::Integer(v) => Some(v as f64),
+                        _ => None,
+                    },
+                }
+            }
             _ => self.run(params),
         }
     }
@@ -425,6 +563,8 @@ impl Formula {
         while let Some(op) = self.0.get(pc) {
             pc += 1;
             let value = match op {
+                Op::Local(slot) => stack[*slot].clone(),
+                Op::Return => return stack[n - 1].number(),
                 Op::Jump(to) => {
                     pc = *to;
                     continue;
@@ -551,10 +691,11 @@ impl Formula {
             *stack.get_mut(n)? = value;
             n += 1;
         }
-        stack[0].number()
+        stack[n - 1].number()
     }
 }
 
+#[derive(Clone)]
 enum Scalar<'a> {
     Nil,
     Bool(bool),
