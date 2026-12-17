@@ -740,6 +740,15 @@ fn dispatch_batch(lua:&Lua,ctx:&WorldRef,action:&Json,synthetic:bool,record:bool
             .ok_or_else(|| mlua::Error::RuntimeError("input type is missing".into()))?;
         let key = e.get("key_code").and_then(Json::as_str).unwrap_or("None");
         let pad = gamepads::slot(input_type);
+        if matches!(phase, "connect" | "disconnect") {
+            if pad.is_none() || e.as_object().is_none_or(|obj| obj.len() != 2)
+                || (phase == "connect" && state(lua)?.borrow().capabilities.get("GamepadEnabled") != Some(&true))
+            {
+                return Err(mlua::Error::RuntimeError("invalid gamepad connection event".into()));
+            }
+            parsed.push((e.clone(), input_type.to_owned(), key.to_owned(), phase.to_owned(), None));
+            continue;
+        }
         if pad.is_none() && !matches!(
             input_type,
             "Keyboard"
@@ -835,6 +844,10 @@ fn dispatch_batch(lua:&Lua,ctx:&WorldRef,action:&Json,synthetic:bool,record:bool
         ));
     }
     for (event, input_type, key, state_name, controller) in parsed {
+        if matches!(state_name.as_str(), "connect" | "disconnect") {
+            gamepads::connection(lua, ctx, &sid, &input_type, state_name == "connect")?;
+            continue;
+        }
         super::idle::record_activity(lua, &input_type, &state_name, synthetic);
         let key_name = if input_type == "Keyboard" || controller.is_some() {
             key.as_str()
@@ -1125,7 +1138,7 @@ fn dispatch_batch(lua:&Lua,ctx:&WorldRef,action:&Json,synthetic:bool,record:bool
             super::signals::fire(lua, ctx, &sid, "WindowFocused", MultiValue::new())?;
         }
         if input_type == "Focus" && matches!(state_name.as_str(), "End" | "Cancel") {
-            cancel_devices(lua,ctx,|_|true,false)?;
+            cancel_devices(lua,ctx,|_|true,None,false)?;
             super::signals::fire(lua, ctx, &sid, "WindowFocusReleased", MultiValue::new())?;
         }
         if input_type == "Touch" {
@@ -1248,13 +1261,16 @@ fn dispatch_batch(lua:&Lua,ctx:&WorldRef,action:&Json,synthetic:bool,record:bool
     Ok(())
 }
 
-fn cancel_devices(lua:&Lua,ctx:&WorldRef,disabled:impl Fn(&str)->bool,record:bool)->mlua::Result<()> {
+fn cancel_devices(lua:&Lua,ctx:&WorldRef,disabled:impl Fn(&str)->bool,only_pad:Option<u8>,record:bool)->mlua::Result<()> {
     let data=state(lua)?;
     let mut pending=Vec::new();
     let gui_target;
     {
         let mut s=data.borrow_mut();
         for (identity,c) in &s.contacts {
+            if only_pad.is_some_and(|slot| gamepads::slot(&c.input_type) != Some(slot)) {
+                continue;
+            }
             let device=match c.input_type.as_str() {
                 "Touch"=>"TouchEnabled",
                 "Keyboard"=>"KeyboardEnabled",
@@ -1265,6 +1281,7 @@ fn cancel_devices(lua:&Lua,ctx:&WorldRef,disabled:impl Fn(&str)->bool,record:boo
         }
         if disabled("GamepadEnabled") {
             for (slot,pad) in &s.gamepads {
+                if only_pad.is_some_and(|target| *slot != target) { continue; }
                 for (i,xy) in pad.sticks.iter().enumerate() {
                     if *xy!=[0.;2] {
                         pending.push(json!({"input_type":format!("Gamepad{}",slot+1),
@@ -2211,7 +2228,7 @@ fn record_input_events(lua: &Lua, events: &[Json]) -> mlua::Result<()> {
     }
     for event in events {
         let entry =
-            json!({"time":started.elapsed().as_secs_f64(),"method":"__host","args":[event]});
+            json!({"time":started.elapsed().as_secs_f64(),"method":"__host","args":[[event]]});
         let size = entry.to_string().len();
         if size > 2 * 1024 * 1024usize - state.recording_bytes {
             state.recording_last_error = "virtual input recording byte limit exceeded".into();
@@ -2331,6 +2348,14 @@ fn validate_tape(
             .and_then(Json::as_array)
             .ok_or_else(|| mlua::Error::RuntimeError("recording event args are invalid".into()))?;
         if method == "__host" {
+            // Older recordings wrote a single event instead of a batch.
+            if args.len() == 1 && args[0].is_object() {
+                validate_recorded_input(lua, &args[0])?;
+                let mut normalized = event.clone();
+                normalized["args"][0] = json!([args[0]]);
+                validated.push(normalized);
+                continue;
+            }
             if args.len() != 1
                 || !args[0].is_array()
                 || args[0].as_array().unwrap().len() > MAX_BATCH
@@ -2341,7 +2366,7 @@ fn validate_tape(
             }
             // Validate each action without dispatching it.
             for input in args[0].as_array().unwrap() {
-                validate_recorded_input(input)?;
+                validate_recorded_input(lua, input)?;
             }
         } else if method == "__gui" {
             if args.len() != 1 || !args[0].is_object() {
@@ -2485,9 +2510,23 @@ fn validate_vim_tape_args(method: &str, args: &[Json]) -> mlua::Result<()> {
     Ok(())
 }
 
-fn validate_recorded_input(event: &Json) -> mlua::Result<()> {
+fn validate_recorded_input(lua: &Lua, event: &Json) -> mlua::Result<()> {
     let phase = event.get("phase").and_then(Json::as_str);
     let input_type = event.get("input_type").and_then(Json::as_str);
+    if input_type.and_then(gamepads::slot).is_some() {
+        if matches!(phase, Some("connect" | "disconnect"))
+            && event.as_object().is_some_and(|o| o.len() == 2)
+        {
+            return Ok(());
+        }
+        if matches!(phase, Some("begin" | "change" | "end" | "cancel")) {
+            gamepads::code(lua, event["key_code"].as_str().unwrap_or_default())?;
+            for key in ["position", "delta"] {
+                if let Some(v) = event.get(key) { check_vector(v, 3, key)?; }
+            }
+            return Ok(());
+        }
+    }
     let valid = matches!(phase, Some("begin" | "change" | "end" | "cancel"))
         && matches!(
             input_type,
@@ -4714,7 +4753,7 @@ pub fn update_capabilities(lua: &Lua, patch: &Json) -> mlua::Result<()> {
     let Some(service) = ctx.borrow().services.get("UserInputService").cloned() else {
         return Ok(());
     };
-    cancel_devices(lua,&ctx,disabled,true)?;
+    cancel_devices(lua,&ctx,disabled,None,true)?;
     if disconnect {
         gamepads::disconnect_all(lua, &ctx, &service)?;
     }

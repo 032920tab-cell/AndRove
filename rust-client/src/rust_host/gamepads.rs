@@ -55,6 +55,38 @@ pub(super) fn code(lua: &Lua, key: &str) -> Result<i32> {
     Ok(code)
 }
 
+pub(super) fn connection(
+    lua: &Lua,
+    ctx: &WorldRef,
+    service: &str,
+    name: &str,
+    connected: bool,
+) -> Result<()> {
+    let Some(index) = slot(name) else { return Ok(()) };
+    let data = state(lua)?;
+    if data.borrow().gamepads.contains_key(&index) == connected {
+        return Ok(());
+    }
+    if connected {
+        data.borrow_mut().gamepads.insert(index, Pad::default());
+    } else {
+        // Cancel while the pad is still present so releases keep their
+        // InputObject identities and cannot reconnect a removed device.
+        cancel_devices(lua, ctx, |cap| cap == "GamepadEnabled", Some(index), false)?;
+        if data.borrow().gamepads.len() == 1 {
+            disconnect_all(lua, ctx, service)?;
+            return update_vehicle(lua, ctx);
+        }
+        data.borrow_mut().gamepads.remove(&index);
+    }
+    update_vehicle(lua, ctx)?;
+    crate::rust_host::signals::fire(
+        lua, ctx, service,
+        if connected { "GamepadConnected" } else { "GamepadDisconnected" },
+        MultiValue::from_vec(vec![Value::UserData(enums::enum_item(lua, "UserInputType", name)?)]),
+    )
+}
+
 pub(super) fn disconnect_all(lua: &Lua, ctx: &WorldRef, service: &str) -> Result<()> {
     let data = state(lua)?;
     let (disconnected, preferred_changed) = {

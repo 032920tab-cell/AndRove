@@ -54,6 +54,15 @@ fn vehicle_gamepad_priority_deadzone_and_reconnect() -> Result<()> {
     stick("Gamepad2",-0.5,0.25)?;
     stick("Gamepad4",1.,1.)?;
     lua.load("axes(-.5,.25)").exec()?;
+    let device = |slot: &str, phase: &str| input::action(&lua, &ctx, &json!([{
+        "input_type":slot,"phase":phase
+    }]));
+    device("Gamepad2","disconnect")?;
+    lua.load("axes(1,1)").exec()?;
+    device("Gamepad1","connect")?;
+    lua.load("axes(0,0)").exec()?;
+    device("Gamepad1","disconnect")?;
+    lua.load("axes(1,1)").exec()?;
     gamepads(false)?;
     lua.load("axes(0,0)").exec()?;
     gamepads(true)?;

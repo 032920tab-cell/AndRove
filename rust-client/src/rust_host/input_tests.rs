@@ -37,6 +37,67 @@ fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<SchedulerRef> {
 }
 
 #[test]
+fn gamepad_disconnect_cancels_only_one_slot_and_roundtrips_recording() -> mlua::Result<()> {
+    let lua=Lua::new();
+    let ctx=fixture();
+    let scheduler=install(&lua,&ctx)?;
+    input::update_capabilities(&lua,&json!({"GamepadEnabled":true}))?;
+    lua.globals().set("vim",world::instance(&lua,&ctx,"vim")?)?;
+    lua.globals().set("uis",world::instance(&lua,&ctx,"uis")?)?;
+    lua.load(r#"
+        p,q=Enum.UserInputType.Gamepad3,Enum.UserInputType.Gamepad6
+        key=Enum.KeyCode.ButtonA
+        connected,ended,removed=0,0,0
+        uis.GamepadConnected:Connect(function(which)
+            if which==p then connected+=1 end
+        end)
+        uis.InputEnded:Connect(function(obj)
+            if obj.UserInputType==p and obj.UserInputState==Enum.UserInputState.Cancel then ended+=1 end
+        end)
+        uis.GamepadDisconnected:Connect(function(which)
+            if which==p then removed+=1 end
+        end)
+    "#).exec()?;
+    input::action(&lua,&ctx,&json!([{"phase":"begin","input_type":"Gamepad6","key_code":"ButtonA"}]))?;
+    lua.load("vim:StartRecording()").exec()?;
+    input::action(&lua,&ctx,&json!([
+        {"phase":"connect","input_type":"Gamepad3"},
+        {"phase":"connect","input_type":"Gamepad3"},
+        {"phase":"begin","input_type":"Gamepad3","key_code":"ButtonA"},
+        {"phase":"change","input_type":"Gamepad3","key_code":"Thumbstick1","position":[0.5,0,0]},
+        {"phase":"disconnect","input_type":"Gamepad3"},
+        {"phase":"disconnect","input_type":"Gamepad3"}
+    ]))?;
+    lua.load("vim:StopRecording()").exec()?;
+    scheduler::step(&lua,&scheduler,Instant::now(),Duration::from_millis(100));
+    lua.load(r#"
+        function verify(n)
+            assert(not uis:GetGamepadConnected(p) and #uis:GetGamepadState(p)==0)
+            assert(uis:IsGamepadButtonDown(q,key) and #uis:GetConnectedGamepads()==1)
+            assert(connected==n and removed==n and ended==2*n,connected..":"..removed..":"..ended)
+        end
+        verify(1)
+    "#).exec()?;
+    let mut tape=input::recording_document(&lua)?;
+    assert_eq!(tape["events"].as_array().unwrap().len(),6);
+    assert!(tape["events"][0]["args"][0].is_array());
+    for n in 2..=3 {
+        lua.globals().set("tape",tape.to_string())?;
+        lua.load("vim:StartPlayingJSON(tape)").exec()?;
+        let start=input::state(&lua)?.borrow().playback_started_at.unwrap();
+        input::step(&lua,&ctx,start+Duration::from_secs(2),start)?;
+        scheduler::step(&lua,&scheduler,Instant::now(),Duration::from_millis(100));
+        lua.load(format!("verify({n})")).exec()?;
+        if n==2 {
+            for e in tape["events"].as_array_mut().unwrap() {
+                e["args"][0]=e["args"][0][0].clone();
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn controller_service_keeps_snapshot_controller_or_fills_empty_service() -> mlua::Result<()> {
     for supplied in [false,true] {
         let lua = Lua::new();
