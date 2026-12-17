@@ -37,6 +37,47 @@ fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<SchedulerRef> {
 }
 
 #[test]
+fn trigger_pressure_latches_per_binding_and_releases_on_disconnect() -> mlua::Result<()> {
+    let lua = Lua::new();
+    let ctx = fixture();
+    crate::rust_host::install_bindings(&lua,&ctx)?;
+    input::update_capabilities(&lua,&json!({"GamepadEnabled":true}))?;
+    lua.load(r#"
+        local c=Instance.new("InputContext",game)
+        local function bind(kind)
+            local a=Instance.new("InputAction",c)
+            a.Type=kind
+            local b=Instance.new("InputBinding",a)
+            b.KeyCode=Enum.KeyCode.ButtonR2
+            b.PressedThreshold=0.75
+            b.ReleasedThreshold=0.25
+            return a
+        end
+        gas=bind(Enum.InputActionType.Direction1D)
+        hard=bind(Enum.InputActionType.Bool)
+        Instance.new("InputBinding",hard).KeyCode=Enum.KeyCode.ButtonA
+    "#).exec()?;
+    let event=|key:&str,phase:&str,z:f64|input::action(&lua,&ctx,&json!([{
+        "input_type":"Gamepad1","key_code":key,"phase":phase,"position":[0,0,z]
+    }]));
+    event("ButtonA","begin",1.)?;
+    event("ButtonR2","begin",0.5)?;
+    lua.load("assert(hard:GetState() and gas:GetState()==0.5)").exec()?;
+    event("ButtonA","end",0.)?;
+    lua.load("assert(not hard:GetState())").exec()?;
+    for (z,pressed) in [(0.75,false),(0.8,true),(0.5,true),(0.25,true),(0.2,false),(1.,true)] {
+        event("ButtonR2","change",z)?;
+        let (hard,gas)=lua.load("return hard:GetState(),gas:GetState()").eval::<(bool,f64)>()?;
+        assert_eq!(hard,pressed,"at pressure {z}");
+        assert!((gas-z).abs()<1e-6);
+    }
+    input::update_capabilities(&lua,&json!({"GamepadEnabled":false}))?;
+    lua.load("assert(not hard:GetState() and gas:GetState()==0)").exec()?;
+    assert!(ctx.borrow().pressed_triggers.is_empty());
+    Ok(())
+}
+
+#[test]
 fn directional_actions_follow_held_keys_modifiers_and_thumbstick_disconnect() -> mlua::Result<()> {
     let lua = Lua::new();
     let ctx = fixture();
@@ -70,6 +111,9 @@ fn directional_actions_follow_held_keys_modifiers_and_thumbstick_disconnect() ->
     key("W","begin")?;
     lua.load("assert(not boost:GetState() and throttle:GetState()==2 and fly:GetState()==Vector3.new(0,2,-3))").exec()?;
     key("S","begin")?;
+    lua.load("assert(not boost:GetState())").exec()?;
+    key("E","end")?;
+    key("E","begin")?;
     lua.load("assert(boost:GetState() and throttle:GetState()==0 and fly:GetState().Z==0)").exec()?;
     key("F","begin")?;
     key("W","end")?;

@@ -24,11 +24,39 @@ fn stick(ctx: &WorldRef, b: &str, mut v: [f64; 2]) -> [f64; 2] {
     v
 }
 
+// Keep hysteresis per binding: a second binding holding the same action
+// must not lower the threshold for a trigger that has never crossed it.
+fn trigger(ctx: &WorldRef, b: &str, pressure: f64) -> bool {
+    let latched = ctx.borrow().pressed_triggers.contains(b);
+    let (field, default) = if latched {
+        ("ReleasedThreshold", 0.2)
+    } else {
+        ("PressedThreshold", 0.5)
+    };
+    let limit = world::stored_property(ctx, b, field)
+        .and_then(|v| v.as_f64())
+        .unwrap_or(default);
+    let pressed = pressure > 0.
+        && if latched {
+            pressure >= limit
+        } else {
+            pressure > limit
+        };
+    if pressed != latched {
+        if pressed {
+            ctx.borrow_mut().pressed_triggers.insert(b.into());
+        } else {
+            ctx.borrow_mut().pressed_triggers.remove(b);
+        }
+    }
+    pressed
+}
+
 pub(crate) fn dispatch(
     ctx: &WorldRef,
     changed: &str,
     repeat: bool,
-    held: &dyn Fn(&str) -> bool,
+    contact: &dyn Fn(&str) -> Option<(f64, u64)>,
     analog: &dyn Fn(&str) -> [f64; 2],
 ) -> Vec<(String, Json)> {
     let ids = ctx.borrow().nodes.class_ids("InputAction");
@@ -54,12 +82,23 @@ pub(crate) fn dispatch(
             }
             let mut modified = false;
             let mut active = true;
+            let mut latest_modifier = 0;
             for field in ["PrimaryModifier", "SecondaryModifier"] {
                 if let Some(k) = key(ctx, &b, field).filter(|k| *k != "None") {
                     modified |= changed == k;
-                    active &= held(k);
+                    if let Some((pressure, order)) = contact(k) {
+                        active &= pressure > 0.;
+                        latest_modifier = latest_modifier.max(order);
+                    } else {
+                        active = false;
+                    }
                 }
             }
+            let pressure = |k: &str| {
+                contact(k)
+                    .filter(|(_, order)| *order > latest_modifier)
+                    .map_or(0., |(p, _)| p)
+            };
             let mut v = [0.; 3];
             let mut composite = false;
             let mut bound = false;
@@ -76,7 +115,16 @@ pub(crate) fn dispatch(
                             "PitchRate" | "YawRate" | "RollRate" | "PitchTilt" | "RollTilt"
                         ) =>
                     {
-                        v[0] = if held(k) { 1. } else { 0. };
+                        let p = if active { pressure(k) } else { 0. };
+                        v[0] = if kind == 0 && matches!(k, "ButtonL2" | "ButtonR2") {
+                            if trigger(ctx, &b, p) {
+                                1.
+                            } else {
+                                0.
+                            }
+                        } else {
+                            p
+                        };
                         bound = true;
                     }
                     _ => {}
@@ -100,9 +148,7 @@ pub(crate) fn dispatch(
                     };
                     composite = true;
                     relevant |= changed == k;
-                    if held(k) {
-                        v[axis] += sign;
-                    }
+                    v[axis] += sign * pressure(k);
                 }
             }
             relevant |= modified && (bound || composite);

@@ -252,7 +252,7 @@ pub fn dispatch_key(
     repeat: bool,
     held: &dyn Fn(&str) -> bool,
 ) -> Vec<(String, Json)> {
-    dispatch(ctx,key,repeat,held,&|_| [0.;2])
+    dispatch(ctx,key,repeat,&|k|held(k).then_some((1.,1)),&|_| [0.;2])
 }
 
 #[path = "input_motion.rs"]

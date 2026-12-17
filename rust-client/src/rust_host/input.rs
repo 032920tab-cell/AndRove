@@ -38,6 +38,8 @@ struct Contact {
     id: String,
     input_type: String,
     key: String,
+    pressure: f64,
+    order: u64,
 }
 
 #[derive(Default)]
@@ -52,6 +54,7 @@ struct InputState {
     mouse: [f32; 2],
     frame_delta: [f32; 2],
     next_id: u64,
+    next_press: u64,
     properties: BTreeMap<String, Json>,
     gui_pointer_target: Option<String>,
     context_actions: BTreeMap<String, ContextBinding>,
@@ -762,9 +765,20 @@ fn action_with_origin(
             } else if stick || state_name == "End" || state_name == "Cancel" {
                 s.contacts.remove(&identity);
             } else {
+                let (order,previous) = if let Some(contact) = s.contacts.get(&identity) {
+                    (contact.order,contact.pressure)
+                } else {
+                    s.next_press = s.next_press.saturating_add(1);
+                    (s.next_press,1.)
+                };
+                let pressure = if controller.is_some() && matches!(key.as_str(),"ButtonL2"|"ButtonR2") {
+                    event["position"][2].as_f64().unwrap_or(previous).clamp(0.,1.)
+                } else { 1. };
                 s.contacts.insert(
                     identity,
                     Contact {
+                        order,
+                        pressure,
                         id: id.clone(),
                         input_type: input_type.clone(),
                         key: key.clone(),
@@ -910,8 +924,11 @@ fn action_with_origin(
                     state.gamepads.values().map(|pad|pad.sticks[i])
                         .max_by(|a,b|norm(a).total_cmp(&norm(b))).unwrap_or_default()
                 };
-                super::input_actions::dispatch(ctx,&key,false,
-                    &|k|state.contacts.values().any(|c| c.key==k), &analog)
+                let contact = |k:&str| state.contacts.values()
+                    .filter(|c| c.key==k)
+                    .max_by(|a,b|a.pressure.total_cmp(&b.pressure).then(a.order.cmp(&b.order)))
+                    .map(|c|(c.pressure,c.order));
+                super::input_actions::dispatch(ctx,&key,false,&contact,&analog)
             };
             for (action, value) in changes {
                 if let Some(pressed) = value.as_bool() {
