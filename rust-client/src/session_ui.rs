@@ -19,9 +19,11 @@ pub struct SessionUi {
 impl SessionUi {
     pub fn new(runtime: Runtime) -> Result<Self, String> {
         let [keyboard, mouse] = runtime.original_input_devices();
+        let input = InputBridge::new(Duration::from_secs(2), keyboard, mouse)
+            .with_gamepad(runtime.original_gamepad);
         Ok(Self {
             runtime,
-            input: InputBridge::new(Duration::from_secs(2), keyboard, mouse),
+            input,
             identity: random_ui_key().map_err(|e| e.to_string())?,
             closing: false,
             own_humanoid: None,

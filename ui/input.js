@@ -1,4 +1,4 @@
-/* Focused keyboard/mouse input for the local editor. No text-entry listeners. */
+/* Focused keyboard, mouse and standard gamepad input for the local editor. */
 (function (global) {
     'use strict';
     global.createKeyboardControls = function ({surface, label, key, onResult = () => {}, codes = null}) {
@@ -7,6 +7,56 @@
         let sending = false, attach = false, release = false, detach = false, heartbeat = false;
         let mapping = codes, disposed = false;
         const held = new Map(), buttons = new Map(), queue = [], listeners = [];
+        const pads = new Map();
+        let padTimer = null;
+        const padButtons = ['ButtonA', 'ButtonB', 'ButtonX', 'ButtonY', 'ButtonL1', 'ButtonR1',
+            'ButtonL2', 'ButtonR2', 'ButtonSelect', 'ButtonStart', 'ButtonL3', 'ButtonR3',
+            'DPadUp', 'DPadDown', 'DPadLeft', 'DPadRight'];
+        function stopPads() {
+            clearInterval(padTimer);
+            padTimer = null;
+            pads.clear();
+        }
+        function samplePads() {
+            if (!desired || !lease || !focused() || disposed || !connected) return;
+            let devices;
+            try { devices = navigator.getGamepads(); }
+            catch {
+                for (const i of pads.keys()) enqueue({input_type: 'Gamepad' + (i + 1), phase: 'disconnect'});
+                stopPads();
+                return;
+            }
+            const quantize = n => Math.round(Math.max(-1, Math.min(1, Number.isFinite(n) ? n : 0)) * 255) / 255;
+            for (let i = 0; i < 8 && desired; i++) {
+                const pad = devices[i], input_type = 'Gamepad' + (i + 1);
+                if (!pad?.connected || pad.mapping !== 'standard') {
+                    if (pads.delete(i)) enqueue({input_type, phase: 'disconnect'});
+                    continue;
+                }
+                if (!pads.has(i)) {
+                    pads.set(i, Array(20).fill(0));
+                    enqueue({input_type, phase: 'connect'});
+                }
+                const last = pads.get(i);
+                if (!last) return;
+                for (let j = 0; j < padButtons.length && desired; j++) {
+                    const button = pad.buttons[j];
+                    const analog = j === 6 || j === 7;
+                    const value = analog ? Math.max(0, quantize(button?.value)) : Number(!!button?.pressed);
+                    if (last[j] === value) continue;
+                    const phase = !value ? 'end' : last[j] ? 'change' : 'begin';
+                    last[j] = value;
+                    enqueue({input_type, phase, key_code: padButtons[j], position: [0, 0, value]});
+                }
+                for (let j = 0; j < 4 && desired; j += 2) {
+                    const x = quantize(pad.axes[j]), y = -quantize(pad.axes[j + 1]);
+                    if (last[16+j] === x && last[17+j] === y) continue;
+                    last[16+j] = x;
+                    last[17+j] = y;
+                    enqueue({input_type, phase: 'change', key_code: 'Thumbstick' + (1 + j/2), position: [x, y, 0]});
+                }
+            }
+        }
         let mousePosition = null;
         const owns = target => target === surface || surface.contains(target);
         const focused = () => document.activeElement === surface && document.visibilityState !== 'hidden';
@@ -36,6 +86,7 @@
             if (token) void post('detach', {}, token).catch(() => {});
         }
         function failed(error) {
+            stopPads();
             const previous = lease;
             desired = false; lease = null; attach = release = detach = heartbeat = false;
             held.clear(); buttons.clear(); mousePosition = null; queue.length = 0;
@@ -47,7 +98,7 @@
             // Keep a press and its release in separate native deliveries. Both
             // events retain the same InputObject without collapsing its state.
             const batch = [], keys = new Set();
-            const identity = item => item.input_type || 'Keyboard:' + item.key_code;
+            const identity = item => item.key_code ? (item.input_type || 'Keyboard') + ':' + item.key_code : item.input_type;
             while (queue.length && batch.length < 64 && !keys.has(identity(queue[0]))) {
                 const item = queue.shift(); keys.add(identity(item)); batch.push(item);
             }
@@ -62,17 +113,27 @@
                         detach = false;
                         if (lease) { const token = lease; lease = null; await post('detach', {}, token); }
                         idle();
+                    } else if (release && lease) {
+                        // A refocus can arrive while a press is in flight.
+                        // Release the old controls before sending the new ones.
+                        release = false;
+                        await post('release');
+                        if (!desired) idle();
                     } else if (attach) {
                         attach = false;
                         const result = await post('attach');
                         if (!connected || disposed) { bestEffortDetach(result.lease); break; }
                         lease = result.lease;
                         if (!lease) throw new Error('Keyboard backend did not attach');
-                        if (!desired || !focused()) release = true;
-                        else show('Controls active · Esc to release');
-                    } else if (release && lease) {
-                        release = false; queue.length = 0;
-                        await post('release'); idle();
+                        if (!desired || !focused()) release = !detach;
+                        else if (attach) continue;
+                        else {
+                            show('Controls active · Esc to release');
+                            if (global.navigator?.getGamepads && padTimer === null) {
+                                padTimer = setInterval(samplePads, 1000 / 30);
+                                samplePads();
+                            }
+                        }
                     } else if (lease && desired && queue.length) {
                         await post('events', {events: nextBatch()});
                     } else if (lease && heartbeat) {
@@ -83,6 +144,7 @@
             finally { sending = false; }
         }
         function relinquish({disconnect = false} = {}) {
+            stopPads();
             desired = false; held.clear(); buttons.clear(); mousePosition = null; queue.length = 0; attach = false;
             const disconnectRequested = disconnect || detach;
             release = !disconnectRequested; detach = disconnectRequested; heartbeat = false;
@@ -90,7 +152,8 @@
         }
         function begin() {
             if (!connected || !mapping || !focused() || disposed || desired) return;
-            desired = true; attach = true; release = detach = false;
+            desired = true; attach = true;
+            if (!lease && !sending) release = detach = false;
             show('Connecting controls…'); void pump();
         }
         function listen(target, name, handler, options) {
@@ -103,6 +166,16 @@
             return Number.isFinite(x) && Number.isFinite(y) ? [x, y] : null;
         }
         function enqueue(item) {
+            if (item.phase === 'change' && item.input_type?.startsWith('Gamepad')) {
+                for (let i = queue.length - 1; i >= 0; i--) {
+                    const pending = queue[i];
+                    if (pending.input_type !== item.input_type) continue;
+                    if (!pending.key_code) break;
+                    if (pending.key_code !== item.key_code) continue;
+                    if (pending.phase === 'change') { queue[i] = item; return; }
+                    break;
+                }
+            }
             const previous = queue.at(-1);
             if (item.input_type === 'MouseMovement' && previous?.input_type === 'MouseMovement') {
                 previous.position = item.position; previous.mouse_location = item.mouse_location;
@@ -191,6 +264,7 @@
             }
         });
         listen(window, 'pagehide', () => {
+            stopPads();
             const token = lease; desired = false; lease = null; held.clear(); buttons.clear(); mousePosition = null; queue.length = 0;
             attach = release = detach = heartbeat = false;
             bestEffortDetach(token); // The owner-thread expiry covers lost unload requests.
@@ -211,6 +285,7 @@
                 if (connected === value) return;
                 connected = value;
                 if (!value) {
+                    stopPads();
                     const token = lease; lease = null; desired = false; held.clear(); buttons.clear(); mousePosition = null; queue.length = 0;
                     attach = release = detach = heartbeat = false; bestEffortDetach(token);
                     if (document.activeElement === surface) surface.blur();
@@ -218,6 +293,7 @@
                 idle();
             },
             destroy() {
+                stopPads();
                 const token = lease; disposed = true; desired = false; lease = null; held.clear(); buttons.clear(); mousePosition = null; queue.length = 0;
                 clearInterval(interval);
                 for (const [target, name, handler, options] of listeners) target.removeEventListener(name, handler, options);
