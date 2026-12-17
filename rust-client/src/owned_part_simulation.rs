@@ -1458,7 +1458,7 @@ mod scene_cache_tests {
     fn coupled_rockets_hover_without_gravity_drift() {
         let parents = HashMap::from([("Part".into(),"BasePart".into()),
             ("RocketPropulsion".into(),"BodyMover".into()),("LinearVelocity".into(),"Constraint".into())]);
-        for reacts in [true,false] {
+        for (reacts,wet) in [(true,false),(false,false),(true,true),(false,true)] {
             let store = created(json!([
                 {"id":"ws","class_name":"Workspace","properties":{"Gravity":120.}},
                 {"id":"1:1","class_name":"Part","parent":"ws","received_creation_complete":true,
@@ -1470,15 +1470,16 @@ mod scene_cache_tests {
                 {"id":"linear","class_name":"LinearVelocity","parent":"ws","received_creation_complete":true,
                     "properties":{"Attachment0":{"$ref":"a"},"Attachment1":{"$ref":"b"},"RelativeTo":1,
                         "ForceLimitsEnabled":false,"ReactionForceEnabled":reacts,"VectorVelocity":{"$vector3":[0,0,0]}}},
-                {"id":"r1","class_name":"RocketPropulsion","parent":"1:1","properties":{"Active":reacts,"MaxSpeed":0}},
-                {"id":"r2","class_name":"RocketPropulsion","parent":"1:2","properties":{"Active":true,"MaxSpeed":0}}
+                {"id":"r1","class_name":"RocketPropulsion","parent":"1:1","properties":{"Active":reacts,"MaxSpeed":0,"CartoonFactor":0}},
+                {"id":"r2","class_name":"RocketPropulsion","parent":"1:2","properties":{"Active":true,"MaxSpeed":0,"CartoonFactor":0}}
             ]));
             let view = store.view();
             let mut owner = OwnedPartPoses::default();
-            for (id,x) in [("1:1",0.),("1:2",10.)] {
+            if wet { owner.receive_water(&water_packet(&[1,255,0,0,0,129,7,0])); }
+            for (id,x) in [("1:1",-6.),("1:2",-2.)] {
                 owner.observe(&[json!({"kind":"OwnedPartCFrame","instance_id":id,"received_sequence":view.sequence(),
                     "created_sequence":view.read_only_node(id).unwrap().created_sequence(),"received_owner":9,
-                    "cframe":{"$cframe":{"position":[x,0,0],"rotation":[1,0,0,0,1,0,0,0,1]}}})]);
+                    "cframe":{"$cframe":{"position":[x,4,4],"rotation":[1,0,0,0,1,0,0,0,1]}}})]);
             }
             owner.advance(&view,&parents,9,true,0.);
             let mut sim=std::mem::take(&mut owner.simulation);
@@ -1486,7 +1487,8 @@ mod scene_cache_tests {
             assert_eq!(solved.len(),2);
             for body in solved.into_values() {
                 let p=body.unwrap().frame;
-                assert!(p.linear[1].abs()<1e-9 && p.position[1].abs()<1e-9,"reacts={reacts}: {p:?}");
+                assert!(p.linear[1].abs()<1e-9 && (p.position[1]-4.).abs()<1e-9,
+                    "reacts={reacts} wet={wet}: {p:?}");
             }
         }
     }

@@ -763,8 +763,10 @@ fn solve(
     // Match that timing on connected drives, including one-way followers,
     // but leave unrelated collision peers on their usual parabolic flight.
     let mut impulse_gravity = Vec::new();
+    let mut impulse_motion = Vec::new();
     if !powered.is_empty() || previews.iter().any(|&(i,_,_)| !members[i].solved.loads.rockets.is_empty()) {
-        let mut marked = vec![false;members.len()];
+        impulse_motion.resize(members.len(), false);
+        let marked = &mut impulse_motion;
         for &(i,_,_) in &powered { marked[i] = true; }
         for &(i,_,_) in &previews {
             marked[i] = !members[i].solved.loads.rockets.is_empty();
@@ -989,13 +991,16 @@ fn solve(
             frame.linear = linear;
             frame.angular = angular;
         }
-        // Joints saw the full water impulse. Trade that impulse for the
-        // equivalent acceleration during flight, preserving their reactions.
+        // Only parabolic flights trade the water impulse for continuous
+        // acceleration. Rocket drives already balanced lift against gravity
+        // at the start of the step, including on passive followers.
         for &(index,_,_,jointed,lift) in &water {
-            if jointed {
+            if jointed && !impulse_motion.get(index).copied().unwrap_or(false) {
                 let m=&mut members[index];
                 m.solved.frame.linear[1]-=lift;
                 m.solved.loads.acceleration[1]+=lift/h;
+            } else {
+                water_lift[index] = 0.;
             }
         }
         // The solve used velocities relative to free fall. Restore that
