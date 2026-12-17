@@ -93,17 +93,10 @@ pub(super) fn project(
     let mut project_stop = |[x, y, z]: [f64; 3]| {
         // Accept markers just above the deck or embedded in its floor.
         // Unlike a query endpoint, never search sideways across open space.
-        nav.standing_surfaces_at(
-            x,
-            z,
-            y - params.height.clamp(4.0, 12.0),
-            y + STEP_CLIMB,
-            params,
-            &mut surfaces,
-        );
-        let (floor, cost, label) = surfaces
-            .drain(..)
-            .min_by(|a, b| (a.0 - y).abs().total_cmp(&(b.0 - y).abs()))?;
+        let (floor, _, _) = nav.supporting_storey(
+            [x, y, z], params.height.clamp(4.0, 12.0), STEP_CLIMB, params, &mut surfaces,
+        )?;
+        let (cost, label) = nav.evaluate_standing(x, floor, z, params)?;
         Some(Stop {
             pos: [x, floor, z],
             cost,

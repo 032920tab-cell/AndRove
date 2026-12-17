@@ -2171,6 +2171,20 @@ impl NavWorld {
         }
     }
 
+    // Identify the supporting storey before checking radius and costs.
+    // Prefer a floor below a marker to the top of a nearby ceiling, but
+    // still allow markers embedded in the floor itself.
+    fn supporting_storey(
+        &self, p: [f64; 3], below: f64, above: f64, params: &AgentParameters,
+        surfaces: &mut Vec<(f64, f64, String)>,
+    ) -> Option<(f64, f64, String)> {
+        self.standing_surfaces_at_with(p[0], p[2], p[1]-below, p[1]+above, params, false, surfaces);
+        surfaces.drain(..).min_by(|a, b| {
+            (a.0 > p[1] + 0.08).cmp(&(b.0 > p[1] + 0.08))
+                .then_with(|| (p[1] - a.0).abs().total_cmp(&(p[1] - b.0).abs()))
+        })
+    }
+
     /// Resolve a query endpoint (`start` or `finish`) onto the nearest walkable
     /// ground, the way Roblox's ComputeAsync does (each rule checked on a
     /// Roblox server, Dec 2026):
@@ -2197,16 +2211,9 @@ impl NavWorld {
         let mut surfaces = Vec::new();
         let mut best: Option<(f64, [f64; 3], f64, String)> = None;
 
-        // Resolve the floor under the center first, even beside a wall.
-        // Several storeys can fall within the vertical snap allowance.
-        // A ceiling above the endpoint must not win over a floor below.
-        self.standing_surfaces_at_with(p[0], p[2], y_lo, y_hi, params, false, &mut surfaces);
-        let column_floor = surfaces.drain(..)
-            .filter(|(y, ..)| (p[1] - y).abs() <= SNAP_VERTICAL_ALLOWANCE)
-            .min_by(|a, b| {
-                (a.0 > p[1] + 0.08).cmp(&(b.0 > p[1] + 0.08))
-                    .then_with(|| (p[1] - a.0).abs().total_cmp(&(p[1] - b.0).abs()))
-            });
+        let column_floor = self.supporting_storey(
+            p, SNAP_VERTICAL_ALLOWANCE, SNAP_VERTICAL_ALLOWANCE, params, &mut surfaces,
+        );
         if let Some((floor, cost, label)) = column_floor {
             if !cost.is_finite() { return None; }
             if self.evaluate_standing(p[0], floor, p[2], params).is_some() {

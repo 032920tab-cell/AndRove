@@ -846,6 +846,65 @@ fn pathfinding_links_choose_affordable_routes_and_preserve_transfers() -> mlua::
 }
 
 #[test]
+fn lift_marker_under_a_ceiling_stays_on_the_lower_deck() -> mlua::Result<()> {
+    let (lua, world, sched) = setup();
+    let refresh = || -> mlua::Result<()> {
+        for _ in 0..3 {
+            super::pathfinding::refresh(&lua, &world, 0.12)?;
+            let report = scheduler::step(&lua,&sched,Instant::now(),Duration::from_millis(50));
+            assert!(report.errors.is_empty(), "{:?}", report.errors);
+        }
+        Ok(())
+    };
+    lua.load(r#"
+        local v = Vector3.new
+        local function deck(y,marker)
+            local part = Instance.new("Part",workspace)
+            part.Anchored,part.Size,part.Position = true,v(20,1,20),v(0,y-.5,0)
+            local a = Instance.new("Attachment",part)
+            a.Position = v(0,.5+marker,0)
+            return a
+        end
+        low = deck(0,4.9)
+        deck(7,0)
+        high = deck(24,0)
+        lift = Instance.new("PathfindingLink",workspace)
+        lift.Attachment0,lift.Attachment1,lift.Label = low,high,"Lift"
+        lift.IsBidirectional = false
+        function route(y)
+            local p = game:GetService("PathfindingService"):CreatePath({
+                AgentCanJump=false, Costs={Ice=math.huge}
+            })
+            p:ComputeAsync(v(0,y+2,0),v(0,26,0))
+            return p
+        end
+        path = route(0)
+        assert(path.Status==Enum.PathStatus.Success,tostring(path.Status))
+        local w = path:GetWaypoints()
+        assert(#w==2 and w[1].Position.Y==0 and w[1].Label=="Lift")
+        assert(w[1].Action==Enum.PathWaypointAction.Custom and w[2].Position.Y==24)
+        events = {}
+        path.Blocked:Connect(function(i) table.insert(events,"+"..i) end)
+        path.Unblocked:Connect(function(i) table.insert(events,"-"..i) end)
+    "#).exec()?;
+    refresh()?;
+    lua.load("lift.Attachment0=nil").exec()?;
+    refresh()?;
+    lua.load(r#"
+        assert(table.concat(events)=="+2",table.concat(events))
+        assert(path:CheckOcclusionAsync(1)==2)
+        lift.Attachment0=low
+    "#).exec()?;
+    refresh()?;
+    lua.load(r#"
+        assert(table.concat(events)=="+2-2",table.concat(events))
+        assert(path:CheckOcclusionAsync(1)==-1)
+        low.Parent.Material=Enum.Material.Ice
+        assert(route(7).Status==Enum.PathStatus.NoPath,"lift moved up through ceiling")
+    "#).exec()
+}
+
+#[test]
 fn pathfinding_links_resolve_rotated_nested_attachments_and_reject_bad_stops() -> mlua::Result<()> {
     let (lua, _world, _sched) = setup();
     lua.load(
