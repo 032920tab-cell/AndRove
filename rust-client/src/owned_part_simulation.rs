@@ -2557,9 +2557,10 @@ mod scene_cache_tests {
 
     #[test]
     fn one_way_followers_sample_thrust_without_changing_reference_flight() {
-        for class in ["LineForce","LinearVelocity","AngularVelocity"] {
+        for class in ["LineForce","LinearVelocity","AngularVelocity","RocketPropulsion"] {
+            let rocket = class == "RocketPropulsion";
             let parents = HashMap::from([("Part".into(),"BasePart".into()),
-                ("BodyThrust".into(),"BodyMover".into()),(class.into(),"Constraint".into())]);
+                ("BodyThrust".into(),"BodyMover".into()),(class.into(),if rocket {"BodyMover"} else {"Constraint"}.into())]);
             let run = |enabled| {
                 let store = created(json!([
                     {"id":"ws","class_name":"Workspace","properties":{"Gravity":0.}},
@@ -2571,11 +2572,13 @@ mod scene_cache_tests {
                     {"id":"b","class_name":"Attachment","parent":"1:2","received_creation_complete":true,"properties":{}},
                     {"id":"push","class_name":"BodyThrust","parent":"1:2",
                         "properties":{"Force":{"$vector3":[960,0,0]},"Location":{"$vector3":[0,1,0]}}},
-                    {"id":"follow","class_name":class,"parent":"ws","received_creation_complete":true,
+                    {"id":"follow","class_name":class,"parent":if rocket {"1:1"} else {"ws"},"received_creation_complete":true,
                         "properties":{"Attachment0":{"$ref":"a"},"Attachment1":{"$ref":"b"},"Enabled":enabled,
+                            "Active":enabled,"Target":{"$ref":"1:2"},"TargetOffset":{"$vector3":[0,10,0]},
+                            "CartoonFactor":0,"MaxSpeed":10,"MaxThrust":12000,"ThrustD":0,
                             "RelativeTo":1,"ReactionForceEnabled":false,"ReactionTorqueEnabled":false,
                             "ForceLimitsEnabled":false,"VectorVelocity":{"$vector3":[0,0,0]},"Magnitude":480.,
-                            "AngularVelocity":{"$vector3":[0,0,0]},"MaxTorque":10000.}}
+                            "AngularVelocity":{"$vector3":[0,0,0]},"MaxTorque":if rocket {json!({"$vector3":[0,0,0]})} else {json!(10000.)}}}
                 ]));
                 let view = store.view();
                 let mut owner = OwnedPartPoses::default();
@@ -2601,7 +2604,11 @@ mod scene_cache_tests {
                 }
             }
             let a = &followed[0][0];
-            if class=="AngularVelocity" {
+            if rocket {
+                assert!((a.linear[0]-10./2_f64.sqrt()).abs()<1e-8,"{a:?}");
+                let last = &followed[2][0];
+                assert!(last.linear[0]>last.linear[1]+0.2,"{last:?}");
+            } else if class=="AngularVelocity" {
                 assert!((a.angular[2]+1.5).abs()<1e-8,"{a:?}");
             } else {
                 assert!((a.linear[0]-1.).abs()<1e-8,"{class} {a:?}");

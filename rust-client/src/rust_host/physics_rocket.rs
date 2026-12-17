@@ -177,6 +177,7 @@ fn desired_velocity(error: [f64;3], p: f64, d: f64, speed: f64, h: f64) -> [f64;
 
 #[derive(Debug)]
 pub(crate) struct OwnedRocket {
+    pub follow: Option<(std::sync::Arc<str>, [f64;3])>,
     pub goal: [f64;3],
     pub motion: [f64;3],
     pub self_target: bool,

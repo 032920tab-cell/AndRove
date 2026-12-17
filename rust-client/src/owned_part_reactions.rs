@@ -645,7 +645,7 @@ fn solve(
             continue;
         }
         let reacts = row.reacts;
-        let row = row.drive.as_deref().expect("drive edge");
+        let Some(row) = row.drive.as_deref() else { continue }; // Rocket pose dependency.
         drives.push((row,i,j,reacts));
         if matches!(&row.alignment,Some(scene::Alignment::Position(d)) if d.prescribed_force()) {
             degree[i][3] += 1;
@@ -732,8 +732,22 @@ fn solve(
         Vec::new()
     } else { vec![false;members.len()] };
     let duration = dt;
+    let mut followers = Vec::new();
+    for (i, member) in members.iter().enumerate() {
+        for (k, rocket) in member.solved.loads.rockets.iter().enumerate() {
+            if let Some((target,offset)) = &rocket.follow {
+                let j = members.iter().position(|m| m.id == *target).ok_or("rocket_target_unavailable")?;
+                followers.push((i,k,j,*offset));
+            }
+        }
+    }
     while dt > 1e-12 {
         let h = dt.min(1. / 240.);
+        // Read all targets before advancing any body, including mutual pursuit.
+        for &(i,k,j,offset) in &followers {
+            let origin = members[j].solved.frame.position;
+            members[i].solved.loads.rockets[k].goal = std::array::from_fn(|a| origin[a]+offset[a]);
+        }
         // A resting stack shares vertical motion through contact pressure.
         // Detect it before either fluid predicts independent body motion.
         if !stacked.is_empty() {

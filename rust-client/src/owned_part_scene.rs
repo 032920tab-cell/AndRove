@@ -148,6 +148,14 @@ fn powerless_drive(view:&WorldView,id:&str,class:&str) -> bool {
     }
 }
 
+fn inactive_rocket(n: &ReadOnlyNode) -> bool {
+    n.property_bool("Active") == Some(false) || !n.has_property("Active")
+        || (n.property_f64("MaxThrust") == Some(0.)
+            && (n.property_f64("CartoonFactor") == Some(0.)
+                || n.property_f64("TurnP") == Some(0.)
+                || n.property_vec3("MaxTorque") == Some([0.;3])))
+}
+
 fn inactive_body_motor(view:&WorldView,id:&str,class:&str) -> bool {
     let Some(node) = view.read_only_node(id) else { return false };
     // Damping is independent of proportional gain for pose controllers.
@@ -1626,6 +1634,19 @@ impl Scene {
             .flat_map(|(first,drives)| drives.iter().map(move |drive| (first,drive)));
         for (first,drive) in candidates {
             let class = view.class_name(drive);
+            if class == Some("RocketPropulsion") {
+                let Some(n) = view.read_only_node(drive) else { continue };
+                if inactive_rocket(&n) { continue; }
+                let Some(target) = n.property("Target") else { continue };
+                let Some(second) = target["$ref"].as_str() else { continue };
+                if second != first.as_ref() && active(second) && workspace(view,first)==workspace(view,second)
+                    && !fixed_support(view,second) {
+                    // A pose dependency only: no reaction force or contact.
+                    rows.push(Reaction { contact:None, reacts:false, drive:None,
+                        first:first.clone(), second:shared_node_id(view,second) });
+                }
+                continue;
+            }
             if class.is_some_and(two_end_drive) {
                 let Some(Ok((a,b,settings))) = distance_ends(view,drive,Some(first)) else { continue };
                 if !active(&b.0) { continue; }
@@ -1939,14 +1960,8 @@ impl Scene {
                     // Fire/Abort can change Active without rebuilding the scene.
                     // Zero thrust alone still allows steering torque.
                     let n = view.read_only_node(force).ok_or("force_class_unsupported")?;
-                    if n.property_bool("Active") == Some(false) || !n.has_property("Active")
-                        || (n.property_f64("MaxThrust") == Some(0.)
-                            && (n.property_f64("CartoonFactor") == Some(0.)
-                                || n.property_f64("TurnP") == Some(0.)
-                                || n.property_vec3("MaxTorque") == Some([0.;3]))) {
-                        continue;
-                    }
-                    rockets.push(Self::read_rocket(view,force,id)?);
+                    if inactive_rocket(&n) { continue; }
+                    rockets.push(Self::read_rocket(view,force,id,coupled)?);
                 }
                 Some("BodyThrust") => {
                     let vector = |name| field(view, force, name).as_ref()
@@ -2011,7 +2026,7 @@ impl Scene {
             water, air, extra_angular, inverse_moments, wedge, world_moments, velocity_drives, mass, orientations, positions, rockets })
     }
 
-    fn read_rocket(view: &WorldView, force: &str, body: &str)
+    fn read_rocket(view: &WorldView, force: &str, body: &str, coupled: &[Reaction])
         -> Result<crate::rust_host::frame_phases::local_physics::OwnedRocket, &'static str> {
         let invalid = "invalid_rocket_drive";
         let node = view.read_only_node(force).ok_or(invalid)?;
@@ -2035,11 +2050,15 @@ impl Scene {
         };
         let mut motion = [0.;3];
         let mut self_target = false;
+        let mut follow = None;
         if let Some(target) = node.property("Target").filter(|v| !v.is_null()) {
             let missing = "rocket_target_unavailable";
             let part = target["$ref"].as_str().ok_or(missing)?;
             self_target = part == body;
-            if !self_target {
+            if let Some(row) = coupled.iter().find(|r| r.drive.is_none() && r.contact.is_none()
+                && r.first.as_ref()==body && r.second.as_ref()==part) {
+                follow = Some((row.second.clone(),goal));
+            } else if !self_target {
                 let origin = support_frame(view,part).ok_or(missing)?.0;
                 for i in 0..3 { goal[i] += origin[i]; }
                 if !fixed_support(view,part) {
@@ -2051,7 +2070,7 @@ impl Scene {
             }
         }
         Ok(crate::rust_host::frame_phases::local_physics::OwnedRocket {
-            goal, motion, self_target, thrust, torque, speed:num("MaxSpeed",30.)?,
+            goal, motion, self_target, follow, thrust, torque, speed:num("MaxSpeed",30.)?,
             p:num("ThrustP",5.)?, d:num("ThrustD",0.001)?,
             turn:factor*num("TurnP",3000.)?, damping:factor*num("TurnD",500.)?,
         })
