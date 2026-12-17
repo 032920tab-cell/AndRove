@@ -1292,6 +1292,7 @@ fn bounded_label(value: Option<Json>) -> String {
 }
 
 struct NavWorld {
+    forbidden_floors: bool,
     links: Vec<links::Link>,
     solids: Vec<SolidObstacle>,
     zones: Vec<ModifierZone>,
@@ -1621,6 +1622,7 @@ impl NavWorld {
         }
 
         let mut nav = Self {
+            forbidden_floors: solids.iter().any(|s| s.cost_mult.is_infinite()),
             links: Vec::new(),
             solids,
             zones,
@@ -1980,6 +1982,55 @@ impl NavWorld {
         true
     }
 
+    // A forbidden surface can fit entirely between two floor samples.
+    // Buckets are padded by at least half a stud, so the midpoint bucket
+    // covers each complete subsegment (at most one stud long).
+    fn crosses_forbidden_floor(&self, from: [f64;3], to: [f64;3], samples: usize) -> bool {
+        if !self.forbidden_floors { return false; }
+        let delta = [0,1,2].map(|i| (to[i]-from[i]) / samples as f64);
+        for i in 0..samples {
+            let mid = [0,1,2].map(|k| from[k] + (i as f64 + 0.5)*delta[k]);
+            let Some(bucket) = self.bucket_index(mid[0],mid[2]) else { continue };
+            for &idx in &self.solid_buckets[bucket] {
+                let obs = &self.solids[idx as usize];
+                if !obs.cost_mult.is_infinite() { continue; }
+                let (mut lo,mut hi) = (-0.5_f64,0.5_f64);
+                // Clip the parameter interval against a + b*t >= 0.
+                let mut clip = |a:f64,b:f64| {
+                    if b > 0. { lo = lo.max(-a/b); }
+                    else if b < 0. { hi = hi.min(-a/b); }
+                    else if a < 0. { return false; }
+                    lo <= hi
+                };
+                let (height, slope) = match &obs.geom {
+                    ShapeGeometry::AxisAlignedYBox {center,rot_xz:r,half} => {
+                        let axis = |x:f64,z:f64,h:f64| (
+                            x*(mid[0]-center[0])+z*(mid[2]-center[2]), x*delta[0]+z*delta[2],h);
+                        if ![axis(r[0],r[2],half[0]),axis(r[1],r[3],half[2])].into_iter()
+                            .all(|(a,b,h)| clip(h+a,b) && clip(h-a,-b)) { continue; }
+                        (center[1]+half[1],0.)
+                    }
+                    ShapeGeometry::Triangle { pts:[a,b,c] } => {
+                        let u = [0,1,2].map(|k| b[k]-a[k]);
+                        let v = [0,1,2].map(|k| c[k]-a[k]);
+                        let det = u[0]*v[2]-u[2]*v[0];
+                        if det.abs() < 1e-9 { continue; }
+                        let coords = |x:f64,z:f64| ((x*v[2]-z*v[0])/det,(z*u[0]-x*u[2])/det);
+                        let (s,t) = coords(mid[0]-a[0],mid[2]-a[2]);
+                        let (ds,dt) = coords(delta[0],delta[2]);
+                        if !clip(s,ds) || !clip(t,dt) || !clip(1.-s-t,-ds-dt) { continue; }
+                        (a[1]+s*u[1]+t*v[1],ds*u[1]+dt*v[1])
+                    }
+                    _ => continue,
+                };
+                let gap = mid[1]-height;
+                let rate = delta[1]-slope;
+                if clip(0.12+gap,rate) && clip(0.12-gap,-rate) { return true; }
+            }
+        }
+        false
+    }
+
     fn touches_truss(&self, x: f64, z: f64, radius: f64, y_lo: f64, y_hi: f64) -> Option<Bounds> {
         let bidx = self.bucket_index(x, z)?;
         for &obs_idx in &self.solid_buckets[bidx] {
@@ -2332,6 +2383,7 @@ fn check_walk_step(
     let step_band = STEP_CLIMB.min(params.height * 0.6);
 
     if dy >= -STEP_CLIMB - 1e-4 {
+        if nav.crosses_forbidden_floor(p1,p2,samples) { return false; }
         // Walk on flat, ramp, or stairs (`|dy| <= 2.5`).
         let mut support = p1[1];
         for i in 1..samples {
@@ -3149,6 +3201,7 @@ fn walk_los_clear(
     }
     let step = (params.radius * 0.45).clamp(0.4, 0.9);
     let n = ((dist / step).ceil() as usize).max(2);
+    if nav.crosses_forbidden_floor(p1,p2,n) { return false; }
     for i in 1..n {
         let t = i as f64 / n as f64;
         let sx = p1[0] + t * (p2[0] - p1[0]);

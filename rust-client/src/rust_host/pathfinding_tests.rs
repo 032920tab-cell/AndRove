@@ -1586,6 +1586,87 @@ fn reports_honest_failure_statuses_and_supports_terrain_voxels() -> mlua::Result
 /// Endpoint snapping and characters, each case checked against a Roblox
 /// server with the same parts (Dec 2026; ~/luraph-agents/wsdfix-work/pf*.lua).
 #[test]
+fn thin_material_barrier_blocks_existing_and_new_walk_segments() -> mlua::Result<()> {
+    let (lua, world, sched) = setup();
+    let step = || -> mlua::Result<()> {
+        for _ in 0..3 {
+            super::pathfinding::refresh(&lua, &world, 0.12)?;
+            let r = scheduler::step(&lua, &sched, Instant::now(), Duration::from_millis(50));
+            assert!(r.errors.is_empty(), "{:?}", r.errors);
+        }
+        Ok(())
+    };
+    lua.load(r#"
+        local v = Vector3.new
+        local base = Instance.new("Part",workspace)
+        base.Anchored,base.Size,base.Position = true,v(80,1,24),v(0,-.5,0)
+        strip = Instance.new("Part",workspace)
+        strip.Anchored,strip.Size = true,v(.06,1,40)
+        strip.Position = v(.37,-.5,0)
+        function route()
+            local p = game:GetService("PathfindingService"):CreatePath({
+                AgentCanJump=false, WaypointSpacing=math.huge, Costs={Ice=math.huge}
+            })
+            p:ComputeAsync(v(-20,2,0),v(20,2,0))
+            return p
+        end
+        p,events = route(),{}
+        assert(#p:GetWaypoints()==2)
+        p.Blocked:Connect(function(i) table.insert(events,"+"..i) end)
+        p.Unblocked:Connect(function(i) table.insert(events,"-"..i) end)
+    "#).exec()?;
+    step()?;
+    lua.load("strip.Material=Enum.Material.Ice").exec()?;
+    step()?;
+    lua.load(r#"
+        assert(table.concat(events)=="+2","expected blockage: "..table.concat(events))
+        assert(p:CheckOcclusionAsync(1)==2)
+        assert(route().Status==Enum.PathStatus.NoPath)
+        strip.Material=Enum.Material.Plastic
+    "#).exec()?;
+    step()?;
+    lua.load(r#"
+        assert(table.concat(events)=="+2-2",table.concat(events))
+        assert(p:CheckOcclusionAsync(1)==-1)
+        assert(route().Status==Enum.PathStatus.Success)
+        strip.CFrame = CFrame.new(.37,-.5,0)*CFrame.Angles(0,.31,0)
+        strip.Material = Enum.Material.Ice
+        assert(p:CheckOcclusionAsync(1)==2)
+        assert(route().Status==Enum.PathStatus.NoPath)
+        strip.Position = Vector3.new(.37,-4,0)
+        assert(p:CheckOcclusionAsync(1)==-1)
+        assert(route().Status==Enum.PathStatus.Success)
+    "#).exec()
+}
+
+#[test]
+fn forbidden_mesh_strip_checks_both_triangle_windings() -> mlua::Result<()> {
+    let (lua, _world, _sched) = navigation_snapshot(false,vec![
+        json!({"id":"game","class_name":"DataModel","name":"game","parent":null}),
+        json!({"id":"ws","class_name":"Workspace","name":"Workspace","parent":"game"}),
+        json!({
+        "id":"land","class_name":"Terrain","name":"Terrain","parent":"ws",
+        "properties":{"CollisionGeometry":{"kind":"triangle_mesh","material":896,
+            "vertices":[[0.34,0,-20],[0.4,0,-20],[0.4,0,20],[0.34,0,20]],
+            "triangles":[[0,1,2],[3,2,0]]}}
+    })]);
+    lua.load(r#"
+        local v=Vector3.new
+        local base=Instance.new("Part",workspace)
+        base.Anchored,base.Size,base.Position = true,v(80,1,24),v(0,-.5,0)
+        local p = game:GetService("PathfindingService"):CreatePath({
+            AgentCanJump=false,WaypointSpacing=math.huge,Costs={Ice=math.huge}
+        })
+        p:ComputeAsync(v(-20,2,0),v(20,2,0))
+        assert(#p:GetWaypoints()==2)
+        workspace.Terrain:SetMaterialSlot(8,Enum.Material.Ice,"",Color3.new())
+        assert(p:CheckOcclusionAsync(1)==2)
+        p:ComputeAsync(v(20,2,0),v(-20,2,0))
+        assert(p.Status==Enum.PathStatus.NoPath)
+    "#).exec()
+}
+
+#[test]
 fn stacked_endpoints_do_not_snap_through_a_forbidden_floor() -> mlua::Result<()> {
     let (lua, _world, _sched) = setup();
     lua.load(r#"
