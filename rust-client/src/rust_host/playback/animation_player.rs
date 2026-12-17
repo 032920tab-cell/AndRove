@@ -404,6 +404,11 @@ pub(super) fn step(lua: &Lua, ctx: &WorldRef, elapsed: f64) -> mlua::Result<()> 
                     });
                 let delta = elapsed * number(ctx, &id, "Speed", 1.) * rate;
                 let next = position + delta;
+                if next.is_finite() {
+                    if let Some(g)=&p.graph {
+                        g.step_shot(position,delta,store.player_parameters.get(&id),&store.animation_clips);
+                    }
+                }
                 if next.is_finite() && delta != 0. {
                     if delta > 0. && p.graph.as_ref().is_some_and(|g| g.single_once()) {
                         position = next.min(length);

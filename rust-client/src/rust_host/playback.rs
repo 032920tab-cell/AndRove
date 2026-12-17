@@ -2380,7 +2380,10 @@ fn fire_animation_frames(
         let [first, second, third] = blend.samples(t.parameters.as_deref());
         if blend.overlay {
             for (id, weight, window) in [first, second] {
-                if weight != 0. || blend.arithmetic {
+                let audible = if window.shot {
+                    blend.shot_events().0
+                } else { weight != 0. || blend.arithmetic };
+                if audible {
                     if let Some(clip) = clips.get(id) { fire_input(clip,window)?; }
                 }
             }
@@ -2423,7 +2426,10 @@ fn fire_graph_input(
         let a = graph.elapsed(window, from, length, duration);
         let b = graph.elapsed(window, to, length, duration);
         if a.min(b) > duration || a.max(b) < 0. { return Ok(()); }
-        return emit(a.clamp(0.,duration), b.clamp(0.,duration), include_start && !t.wrapped);
+        let include = if window.shot {
+            graph.blend.as_ref().is_some_and(|v| v.shot_events().1)
+        } else { include_start && !t.wrapped };
+        return emit(a.clamp(0.,duration), b.clamp(0.,duration), include);
     }
     let include_start = include_start && !(window.ping_pong() && t.wrapped);
     if graph.independent() {
@@ -3942,6 +3948,9 @@ fn advance_tracks(
             };
             let amount = remaining.min(distance.max(0.));
             let end = t.position + if forward { amount } else { -amount };
+            if let Some(g)=&t.graph_source {
+                g.step_shot(t.position,end-t.position,t.parameters.as_deref(),clips);
+            }
             if fire_animation_frames(
                 lua,
                 ctx,

@@ -58,6 +58,7 @@ pub(super) struct ClipWindow {
     pub speed: f64,
     driver: Option<u16>,
     mask: Option<u16>,
+    pub shot: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -65,7 +66,7 @@ enum PlayMode { Loop, PingPong, Hold, Reset }
 
 impl Default for ClipWindow {
     fn default() -> Self {
-        Self { start: 0., end: f64::INFINITY, reverse: false, mode: PlayMode::Loop, speed: 1., driver: None, mask: None }
+        Self { start: 0., end: f64::INFINITY, reverse: false, mode: PlayMode::Loop, speed: 1., driver: None, mask: None, shot: false }
     }
 }
 
@@ -150,7 +151,11 @@ struct SecondAxis {
     driver: Option<expression::Formula>,
 }
 
+#[path = "animation_shot.rs"]
+mod shot;
+
 pub(super) struct Blend {
+    shot: Option<Box<shot::Shot>>,
     pub overlay: bool,
     pub arithmetic: bool,
     subtract: bool,
@@ -163,9 +168,14 @@ pub(super) struct Blend {
 }
 
 impl Blend {
+    pub fn shot_events(&self) -> (bool,bool) {
+        self.shot.as_ref().map_or((false,false),|s| s.events())
+    }
+
     pub fn samples(&self, params: Option<&mlua::Table>) -> [(&str, f64, ClipWindow); 3] {
         let x = self.driver.as_ref().and_then(|f| f.evaluate(params)).unwrap_or(self.position);
         if self.overlay {
+            let x = self.shot.as_ref().map_or(x,|s| s.weight());
             let [(_, base, a), (_, top, b)] = self.stops.as_slice() else { unreachable!() };
             return [(base,1.,*a),(top,if self.subtract { -x } else { x },*b),("",0.,*b)];
         }
@@ -251,8 +261,19 @@ impl GraphSource {
     pub fn reset_clock(&self) {
         self.offset.set(0.);
         if let Some(b) = &self.blend {
+            if let Some(s) = &b.shot { s.reset(); }
             for speed in &b.speeds { speed.clock.set((1., 0.)); }
         }
+    }
+
+    pub fn step_shot(&self, position:f64, delta:f64, params:Option<&mlua::Table>,
+        clips:&HashMap<String,Rc<animation_clip::Clip>>) {
+        let Some(b)=&self.blend else { return };
+        let Some(s)=&b.shot else { return };
+        let (_,id,w)=&b.stops[1];
+        let Some(full)=clips.get(id).and_then(|c| c["length"].as_f64()) else { return };
+        let (rate,bias)=self.clock(*w);
+        s.step(params,(self.offset.get()+position)*rate+bias,delta*rate,w.duration(full));
     }
 
     pub fn prepare_clock(&self, position: f64, params: Option<&mlua::Table>) {
@@ -289,7 +310,10 @@ impl GraphSource {
         let t = self.offset.get() + position;
         if self.independent() {
             let (rate, bias) = self.clock(w);
-            t * rate + bias
+            let start = if w.shot {
+                self.blend.as_ref().and_then(|b| b.shot.as_ref()).map_or(0.,|s| s.origin())
+            } else { 0. };
+            t * rate + bias - start
         } else if length == duration || length <= 0. { t }
         else { t / length * duration }
     }
@@ -424,11 +448,13 @@ impl LocalGraph {
                     let id = node.attributes.get("AnimationId")?.as_str().filter(|s| !s.is_empty())?;
                     return Some(GraphSource { id: id.to_owned(), rate, factors, masks, root_mask, blend: None, window: ClipWindow::parse(node)?, offset: Default::default() });
                 }
-                ty @ ("Blend1DNode" | "Blend2DNode" | "OverNode" | "AddNode" | "SubtractNode") => {
+                ty @ ("Blend1DNode" | "Blend2DNode" | "OverNode" | "AddNode" | "SubtractNode" | "OneShotNode") => {
                     let planar = ty == "Blend2DNode";
-                    let subtract = ty == "SubtractNode";
-                    let arithmetic = subtract || ty == "AddNode";
-                    let overlay = arithmetic || ty == "OverNode";
+                    let mut shot = (ty=="OneShotNode").then(||Box::new(shot::Shot::new(node)));
+                    let mode = shot.as_ref().and_then(|_| shot::choice(node,"BlendMode","AnimationNodeBlendMode"));
+                    let subtract = ty == "SubtractNode" || mode.as_deref()==Some("Subtract");
+                    let arithmetic = subtract || ty == "AddNode" || mode.as_deref()==Some("Add");
+                    let overlay = arithmetic || ty == "OverNode" || shot.is_some();
                     let axis = if planar { "X" } else if overlay { "Weight" } else { "Position" };
                     let mut points = Vec::new();
                     let mut y_driver = None;
@@ -447,6 +473,10 @@ impl LocalGraph {
                         if index >= self.nodes.len() {
                             // Speed was already compiled into the graph rate above.
                             if link.name == "Speed" { continue; }
+                            if let Some(s)=&mut shot {
+                                s.wire(&link.name,self.formula(link)?)?;
+                                continue;
+                            }
                             if planar && link.name == "Y" && y_driver.is_none() {
                                 y_driver = Some(self.formula(link)?);
                                 continue;
@@ -512,7 +542,8 @@ impl LocalGraph {
                         };
                         let x = if overlay {
                             match (ty,link.name.as_str()) {
-                                ("OverNode" | "AddNode","Base") | ("SubtractNode","A") => 0.,
+                                ("OverNode" | "AddNode" | "OneShotNode","Base") | ("SubtractNode","A") => 0.,
+                                ("OneShotNode","OneShot") => 1.,
                                 ("OverNode","Over") | ("AddNode","Additive") | ("SubtractNode","B") => 1.,
                                 _ => return None,
                             }
@@ -536,6 +567,10 @@ impl LocalGraph {
                     };
                     let id = stops.first()?.1.clone();
                     if overlay && stops.len() != 2 { return None; }
+                    if shot.is_some() {
+                        stops[1].2.mode = PlayMode::Hold;
+                        stops[1].2.shot = true;
+                    }
                     // Keep the public clock in unscaled first-clip seconds.
                     let window = ClipWindow { speed: 1., driver: None, ..stops[0].2 };
                     let position = node.attributes.get(axis).map_or(Some(if overlay { 1. } else { 0. }),Json::as_f64)?;
@@ -543,7 +578,7 @@ impl LocalGraph {
                         v.as_str() == Some("Unsynced") || v.as_i64() == Some(1)
                             || v["$enum"]["value"].as_i64() == Some(1)
                     });
-                    let blend = Some(Box::new(Blend { stops, position, driver, independent, speeds, second, overlay, arithmetic, subtract }));
+                    let blend = Some(Box::new(Blend { stops, position, driver, independent, speeds, second, overlay, arithmetic, subtract, shot }));
                     return Some(GraphSource { id, rate, factors, masks, root_mask, blend, window, offset: Default::default() });
                 }
                 _ => return None,

@@ -505,6 +505,87 @@ fn masked_layer_graph(kind: &str,base_weight:f64) -> (Lua,WorldRef) {
 }
 
 #[test]
+fn one_shot_edges_cancel_and_fade_without_restarting_base() {
+    for player in [false,true] {
+        let (lua,ctx)=setup();
+        lua.globals().set("usePlayer",player).unwrap();
+        lua.load(r#"
+            local g=Instance.new("AnimationGraphDefinition")
+            g:SetAttribute("Fire",false)
+            g:SetAttribute("Abort",false)
+            local function node(kind)
+                local n=Instance.new("AnimationNodeDefinition",g)
+                n.NodeType=Enum.AnimationNodeType[kind]
+                return n
+            end
+            local function wire(n,key,v)
+                local w=Instance.new("ObjectValue",n)
+                w.Name,w.Value=key,v
+            end
+            local base,top=node("ClipNode"),node("ClipNode")
+            base:SetAttribute("AnimationId","Walk")
+            top:SetAttribute("AnimationId","Wave")
+            local shot=node("OneShotNode")
+            wire(shot,"Base",base)
+            wire(shot,"OneShot",top)
+            shot:SetAttribute("TransitionInDuration",.5)
+            shot:SetAttribute("TransitionOutDuration",.5)
+            for key,expr in {Trigger="Fire",Cancel="Abort"} do
+                local v=Instance.new("AnimationValueNodeDefinition",g)
+                v.NodeType=Enum.AnimationValueNodeType.Expression
+                v:SetAttribute("Expression",expr)
+                wire(shot,key,Instance.new("AnimationValueOutputDefinition",v))
+            end
+            wire(node("GraphOutput"),"Pose",shot)
+            local id=game:GetService("AnimationClipProvider"):RegisterAnimationClip(g)
+            if usePlayer then
+                m=Instance.new("AnimationPlayer",rig)
+                m.AnimationContent=Content.fromUri(id)
+                m.Loop=true
+                m:Play()
+            else
+                m=load(id)
+                marks={}
+                m:GetMarkerReachedSignal("Step"):Connect(function(v) table.insert(marks,v) end)
+                m.Looped=true
+                m:Play(0)
+            end
+        "#).exec().unwrap();
+        step(&lua,&ctx,0.);
+        for (name,x) in [("Walk",4.),("Wave",12.)] {
+            let mut data=clip(x);
+            data["keyframes"].as_array_mut().unwrap().insert(1,json!({
+                "time":0.5,"name":name,"poses":[],
+                "markers":[{"name":"Step","value":name}]
+            }));
+            complete(&lua,name,data);
+        }
+        let advance=|dt,x:f64| {
+            step(&lua,&ctx,dt);
+            lua.globals().set("expected",x).unwrap();
+            lua.load("assert(math.abs(joint.Transform.X-expected)<.001,tostring(joint.Transform.X)..' expected '..expected)").exec().unwrap();
+        };
+        advance(1.,2.);
+        lua.load("m:SetParameter('Fire',true)").exec().unwrap();
+        advance(0.25,2.);
+        advance(0.5,4.5);
+        advance(1.5,7.25);
+        advance(0.5,3.5);
+        lua.load("m:SetParameter('Fire',false)").exec().unwrap();
+        advance(0.5,0.5);
+        lua.load("m:SetParameter('Fire',true)").exec().unwrap();
+        advance(0.5,3.);
+        lua.load("m:SetParameter('Abort',true)").exec().unwrap();
+        advance(0.5,2.5);
+        if !player {
+            let sched=lua.app_data_ref::<scheduler::SchedulerRef>().unwrap().clone();
+            scheduler::step(&lua,&sched,std::time::Instant::now(),std::time::Duration::from_secs(1));
+            lua.load("assert(table.concat(marks,',')=='Walk,Wave,Walk,Walk,Wave',table.concat(marks,','))").exec().unwrap();
+        }
+    }
+}
+
+#[test]
 fn arithmetic_layer_keeps_gesture_when_walk_is_masked() {
     for (kind,sign) in [("AddNode",1.),("SubtractNode",-1.)] {
         for base in [0.,0.25,0.75] {
