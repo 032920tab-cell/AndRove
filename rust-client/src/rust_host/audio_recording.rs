@@ -115,10 +115,10 @@ fn start(lua: &Lua, ctx: &WorldRef, id: &str, _: MultiValue) -> Result<MultiValu
     }
     let inputs =
         analysis::upstream(lua, ctx, id).ok_or_else(|| err("Invalid audio input graph"))?;
-    if inputs.len() > 128 {
-        return Err(err("Too many recording inputs"));
-    }
-    for (src, _, _) in inputs {
+    for route in inputs {
+        let analysis::Route::Source(src, _, _) = route else {
+            continue;
+        };
         if ctx.borrow().nodes.live_class_name(&src) == Some(PLAYER) {
             ensure(lua, ctx, &src, true, true)?;
         }
@@ -287,12 +287,15 @@ pub(in crate::rust_host::playback) fn record(
             forget(lua, &id);
             continue;
         }
-        let Some(inputs) = analysis::upstream(lua, ctx, &id).filter(|v| v.len() <= 128) else {
+        let Some(inputs) = analysis::upstream(lua, ctx, &id) else {
             stop(lua, ctx, &id, MultiValue::new())?;
             continue;
         };
         let mut speech_inputs = Vec::new();
-        for (index, (src, gain, _)) in inputs.iter().enumerate() {
+        for (index, route) in inputs.iter().enumerate() {
+            let analysis::Route::Source(src, gain, _) = route else {
+                continue;
+            };
             if ctx.borrow().nodes.live_class_name(src) == Some(PLAYER) {
                 ensure(lua, ctx, src, true, true)?;
             } else if let Some(source) = speech::Source::get(lua, ctx, src, *gain) {
@@ -306,7 +309,7 @@ pub(in crate::rust_host::playback) fn record(
         let count = frames.min(LIMIT - take.len());
         let cost = inputs
             .iter()
-            .map(|(_, _, filters)| 1 + 4 * filters.len())
+            .map(|route| 1 + 4 * route.stages().len())
             .sum::<usize>();
         work = work.saturating_add(count * cost.max(1));
         if work > 16 * 1024 * 1024 {
@@ -315,8 +318,7 @@ pub(in crate::rust_host::playback) fn record(
             continue;
         }
         let histories = &mut take.histories;
-        let filtered = inputs.iter().any(|(_, _, chain)| !chain.is_empty());
-        histories.resize_with(if filtered { inputs.len() } else { 0 }, Default::default);
+        let mut renderer = analysis::Renderer::default();
         let pcm = Rc::get_mut(take.samples.as_mut().unwrap())
             .ok_or_else(|| err("Recording is already in use"))?;
         let store = ensure_store(lua);
@@ -324,50 +326,28 @@ pub(in crate::rust_host::playback) fn record(
             .mixer
             .iter()
             .flat_map(|m| {
-                inputs
-                    .iter()
-                    .enumerate()
-                    .filter_map(move |(i, (id, gain, _))| {
-                        Input::new(m, id, *gain).map(|src| (i, src))
-                    })
+                inputs.iter().enumerate().filter_map(move |(i, route)| {
+                    let analysis::Route::Source(id, gain, _) = route else {
+                        return None;
+                    };
+                    Input::new(m, id, *gain).map(|src| (i, src))
+                })
             })
             .collect();
         for offset in (0..count).step_by(CHUNK) {
             let n = (count - offset).min(CHUNK);
             let mut mix = [0.; CHUNK];
-            if !filtered {
-                for (_, src) in &mut sources {
-                    src.mix(&mut mix[..n], start, offset);
+            let mut players = sources.iter_mut().peekable();
+            let mut speech = speech_inputs.iter().peekable();
+            let first = (start * RATE).round() + offset as f64;
+            renderer.mix(&inputs, histories, first, &mut mix[..n], |i, _, _, dest| {
+                if let Some((_, src)) = players.next_if(|(index, _)| *index == i) {
+                    src.mix(dest, start, offset);
+                } else if let Some((_, src)) = speech.next_if(|(index, _)| *index == i) {
+                    src.mix(dest, offset as isize);
                 }
-                for (_, src) in &speech_inputs {
-                    src.mix(&mut mix[..n], offset as isize);
-                }
-            } else {
-                let mut scratch = [0.; CHUNK];
-                let mut players = sources.iter_mut().peekable();
-                let mut speech = speech_inputs.iter().peekable();
-                for (i, (id, _, filters)) in inputs.iter().enumerate() {
-                    let dest = if filters.is_empty() {
-                        histories[i] = filter::History::default();
-                        &mut mix[..n]
-                    } else {
-                        scratch[..n].fill(0.);
-                        &mut scratch[..n]
-                    };
-                    if let Some((_, src)) = players.next_if(|(index, _)| *index == i) {
-                        src.mix(dest, start, offset);
-                    } else if let Some((_, src)) = speech.next_if(|(index, _)| *index == i) {
-                        src.mix(dest, offset as isize);
-                    }
-                    if !filters.is_empty() {
-                        let first = (start * RATE).round() + offset as f64;
-                        histories[i].apply(id, filters, first, &mut scratch[..n]);
-                        for j in 0..n {
-                            mix[j] += scratch[j];
-                        }
-                    }
-                }
-            }
+                Ok(())
+            })?;
             let mut buf = [0i16; CHUNK];
             for i in 0..n {
                 buf[i] = (mix[i] * 32768.).round() as i16;

@@ -6,6 +6,27 @@ use super::*;
 pub(super) enum Stage {
     Section(Filter),
     Tremolo(Tremolo),
+    Distortion(f64),
+}
+
+pub(super) fn set_distortion(
+    lua: &Lua,
+    ctx: &WorldRef,
+    id: &str,
+    key: &str,
+    value: Value,
+) -> mlua::Result<bool> {
+    if ctx.borrow().nodes.class_name(id) != Some("AudioDistortion") {
+        return Ok(false);
+    }
+    world::set_property(
+        lua,
+        ctx,
+        id,
+        key,
+        json!(number_value(&value)?.clamp(0., 1.)),
+    )?;
+    Ok(true)
 }
 
 fn bounds(key: &str) -> (f64, f64) {
@@ -221,7 +242,7 @@ impl History {
                 .iter()
                 .map(|f| match f {
                     Stage::Section(section) => section.count,
-                    Stage::Tremolo(_) => 0,
+                    Stage::Tremolo(_) | Stage::Distortion(_) => 0,
                 })
                 .sum();
             self.state = vec![[0.; 2]; count];
@@ -230,6 +251,15 @@ impl History {
         for stage in filters.iter().rev() {
             let filter = match stage {
                 Stage::Section(filter) => filter,
+                Stage::Distortion(level) => {
+                    // Symmetric soft clipping. Unity slope at zero drive,
+                    // increasingly square peaks as drive rises.
+                    let drive = 100. * level * level;
+                    for x in samples.iter_mut() {
+                        *x = (1. + drive) * *x / (1. + drive * x.abs());
+                    }
+                    continue;
+                }
                 Stage::Tremolo(effect) => {
                     effect.apply(first, samples);
                     continue;

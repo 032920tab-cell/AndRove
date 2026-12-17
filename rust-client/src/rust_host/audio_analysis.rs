@@ -21,17 +21,52 @@ impl Window {
     }
 }
 
-pub(super) type Route = (String, f64, Vec<filter::Stage>);
+pub(super) enum Route {
+    Begin,
+    Source(String, f64, Vec<filter::Stage>),
+    End(String, f64, Vec<filter::Stage>),
+}
+impl Route {
+    pub(super) fn stages(&self) -> &[filter::Stage] {
+        match self {
+            Self::Begin => &[],
+            Self::Source(_, _, stages) | Self::End(_, _, stages) => stages,
+        }
+    }
+}
 pub(super) fn upstream(lua: &Lua, ctx: &WorldRef, analyzer: &str) -> Option<Vec<Route>> {
     let links = audio_wiring::audio_inputs(lua, ctx);
     let mut incoming: HashMap<&str, Vec<&str>> = HashMap::new();
     for (dst, source) in links.inputs() {
         incoming.entry(dst).or_default().push(source);
     }
-    let mut stack = vec![(analyzer, 1., Vec::new())];
+    enum Visit {
+        Linear,
+        Open,
+        Close,
+    }
+    use Visit::*;
+    let mut sources = 0;
+    let mut depth = 0;
+    let mut stack = vec![(analyzer, 1., Vec::new(), Linear)];
     let mut work = 0;
     let mut inputs = Vec::new();
-    while let Some((target, gain, filters)) = stack.pop() {
+    while let Some((target, gain, filters, bus)) = stack.pop() {
+        let (gain, filters) = if matches!(bus, Open) {
+            depth += 1;
+            if depth > 32 {
+                return None;
+            }
+            inputs.push(Route::Begin);
+            stack.push((target, gain, filters, Close));
+            (1., Vec::new())
+        } else if matches!(bus, Close) {
+            depth -= 1;
+            inputs.push(Route::End(target.to_owned(), gain, filters));
+            continue;
+        } else {
+            (gain, filters)
+        };
         for &src in incoming.get(target).into_iter().flatten() {
             work += 1 + filters.len();
             if work > 4096 {
@@ -40,22 +75,34 @@ pub(super) fn upstream(lua: &Lua, ctx: &WorldRef, analyzer: &str) -> Option<Vec<
             match ctx.borrow().nodes.live_class_name(src) {
                 Some("AudioDeviceInput") => return None,
                 Some(PLAYER | "AudioTextToSpeech") => {
-                    inputs.push((src.to_owned(), gain, filters.clone()))
+                    sources += 1;
+                    if sources > 128 {
+                        return None;
+                    }
+                    inputs.push(Route::Source(src.to_owned(), gain, filters.clone()))
+                }
+                Some("AudioDistortion") if !flag(ctx, src, "Bypass", false) => {
+                    let level = num(ctx, src, "Level", 0.5).clamp(0., 1.);
+                    let mut chain = filters.clone();
+                    if level > 0. {
+                        chain.push(filter::Stage::Distortion(level));
+                    }
+                    stack.push((src, gain, chain, if level > 0. { Open } else { Linear }));
                 }
                 Some("AudioFilter") => {
                     let mut chain = filters.clone();
                     chain.extend(filter::Filter::read(ctx, src).map(filter::Stage::Section));
-                    stack.push((src, gain, chain));
+                    stack.push((src, gain, chain, Linear));
                 }
                 Some("AudioTremolo") => {
                     let mut chain = filters.clone();
                     chain.extend(filter::Tremolo::read(ctx, src));
-                    stack.push((src, gain, chain));
+                    stack.push((src, gain, chain, Linear));
                 }
                 Some("AudioEqualizer") => {
                     let mut chain = filters.clone();
                     let scale = filter::Filter::equalizer(ctx, src, &mut chain);
-                    stack.push((src, (gain * scale).min(1024.), chain));
+                    stack.push((src, (gain * scale).min(1024.), chain, Linear));
                 }
                 Some("AudioFader") => {
                     let scale = if flag(ctx, src, "Bypass", false) {
@@ -63,19 +110,83 @@ pub(super) fn upstream(lua: &Lua, ctx: &WorldRef, analyzer: &str) -> Option<Vec<
                     } else {
                         num(ctx, src, "Volume", 1.).clamp(0., 10.)
                     };
-                    stack.push((src, (gain * scale).min(1024.), filters.clone()));
+                    stack.push((src, (gain * scale).min(1024.), filters.clone(), Linear));
                 }
-                _ => stack.push((src, gain, filters.clone())),
+                _ => stack.push((src, gain, filters.clone(), Linear)),
             }
         }
     }
     Some(inputs)
 }
+/// Keep one reusable buffer per nested nonlinear bus, not per wire.
+#[derive(Default)]
+pub(super) struct Renderer {
+    buses: Vec<Vec<f64>>,
+    scratch: Vec<f64>,
+}
+impl Renderer {
+    pub(super) fn mix(
+        &mut self,
+        routes: &[Route],
+        histories: &mut Vec<filter::History>,
+        first: f64,
+        out: &mut [f64],
+        mut source: impl FnMut(usize, &str, f64, &mut [f64]) -> mlua::Result<()>,
+    ) -> mlua::Result<()> {
+        let mut depth = 0;
+        for (i, route) in routes.iter().enumerate() {
+            match route {
+                Route::Begin => {
+                    if depth == self.buses.len() {
+                        self.buses.push(Vec::new());
+                    }
+                    self.buses[depth].clear();
+                    self.buses[depth].resize(out.len(), 0.);
+                    depth += 1;
+                }
+                Route::End(id, gain, filters) => {
+                    depth -= 1;
+                    let (parents, child) = self.buses.split_at_mut(depth);
+                    let dest = parents.last_mut().map(Vec::as_mut_slice).unwrap_or(out);
+                    histories.resize_with(histories.len().max(i + 1), Default::default);
+                    histories[i].apply(id, filters, first, &mut child[0]);
+                    for (y, x) in dest.iter_mut().zip(&child[0]) {
+                        *y += gain * x;
+                    }
+                }
+                Route::Source(id, gain, filters) => {
+                    let dest = self.buses[..depth]
+                        .last_mut()
+                        .map(Vec::as_mut_slice)
+                        .unwrap_or(out);
+                    if filters.is_empty() {
+                        source(i, id, *gain, dest)?;
+                        if let Some(history) = histories.get_mut(i) {
+                            *history = Default::default();
+                        }
+                    } else {
+                        self.scratch.clear();
+                        self.scratch.resize(dest.len(), 0.);
+                        source(i, id, *gain, &mut self.scratch)?;
+                        histories.resize_with(histories.len().max(i + 1), Default::default);
+                        histories[i].apply(id, filters, first, &mut self.scratch);
+                        for (y, x) in dest.iter_mut().zip(&self.scratch) {
+                            *y += x;
+                        }
+                    }
+                }
+            }
+        }
+        histories.truncate(routes.len());
+        Ok(())
+    }
+}
+
 fn mix(lua: &Lua, ctx: &WorldRef, id: &str, complete: &mut bool) -> mlua::Result<Vec<f64>> {
     let Some(inputs) = upstream(lua, ctx, id) else {
         return Ok(vec![]);
     };
-    if inputs.is_empty() || inputs.len() > 128 {
+    if inputs.is_empty() {
         return Ok(vec![]);
     }
     let n = match world::get_property(ctx, id, "WindowSize")
@@ -86,67 +197,64 @@ fn mix(lua: &Lua, ctx: &WorldRef, id: &str, complete: &mut bool) -> mlua::Result
         Some(2) => 2048,
         _ => 1024,
     };
-    let mut out = vec![0.; n];
-    let mut scratch = Vec::new();
-    for (src, gain, filters) in inputs {
-        let warmup = if filters
+    let warmup = if inputs.iter().any(|r| {
+        r.stages()
             .iter()
             .any(|s| matches!(s, filter::Stage::Section(_)))
-        {
-            2048
-        } else {
-            0
-        };
-        let len = n + warmup;
-        let dest = if filters.is_empty() {
-            &mut out
-        } else {
-            scratch.resize(len, 0.);
-            scratch.fill(0.);
-            &mut scratch
-        };
-        if ctx.borrow().nodes.live_class_name(&src) == Some("AudioTextToSpeech") {
-            if let Some(s) = speech::Source::get(lua, ctx, &src, gain) {
-                s.mix(dest, -(len as isize));
-            }
-        } else {
-            ensure(lua, ctx, &src, false, false)?;
-            let mut store = ensure_store(lua);
-            let now = store.clock;
-            let m = store.mixer.as_mut().unwrap();
-            let p = &m.players[&src];
-            if !p.playing || p.speed <= 0. || gain * p.volume <= 0. {
-                continue;
-            }
-            let Some(a) = m.assets.get_mut(&p.uri) else {
-                continue;
-            };
-            a.demand = true;
-            a.last_read = now;
-            a.poll(lua, &p.uri, now);
-            let Some(pcm) = &a.samples else {
-                *complete = false;
-                continue;
-            };
-            let ([start, _], [lo, hi]) = p.bounds(a.duration);
-            for (i, sample) in dest.iter_mut().enumerate() {
-                let mut at = p.position - ((len - i) as f64 / RATE) * p.speed;
-                if p.looping && p.loops > 0 && at < lo {
-                    at = lo + (at - lo).rem_euclid(hi - lo);
+    }) {
+        2048
+    } else {
+        0
+    };
+    let len = n + warmup;
+    let mut out = vec![0.; len];
+    let first = (ensure_store(lua).clock * RATE).round() - len as f64;
+    let mut histories = Vec::new();
+    Renderer::default().mix(
+        &inputs,
+        &mut histories,
+        first,
+        &mut out,
+        |_, src, gain, dest| {
+            if ctx.borrow().nodes.live_class_name(src) == Some("AudioTextToSpeech") {
+                if let Some(s) = speech::Source::get(lua, ctx, src, gain) {
+                    s.mix(dest, -(len as isize));
                 }
-                if at >= start {
-                    *sample += pcm.at(at) * gain * p.volume;
+            } else {
+                ensure(lua, ctx, src, false, false)?;
+                let mut store = ensure_store(lua);
+                let now = store.clock;
+                let m = store.mixer.as_mut().unwrap();
+                let p = &m.players[src];
+                if !p.playing || p.speed <= 0. || gain * p.volume <= 0. {
+                    return Ok(());
+                }
+                let Some(a) = m.assets.get_mut(&p.uri) else {
+                    return Ok(());
+                };
+                a.demand = true;
+                a.last_read = now;
+                a.poll(lua, &p.uri, now);
+                let Some(pcm) = &a.samples else {
+                    *complete = false;
+                    return Ok(());
+                };
+                let ([start, _], [lo, hi]) = p.bounds(a.duration);
+                for (i, sample) in dest.iter_mut().enumerate() {
+                    let mut at = p.position - ((len - i) as f64 / RATE) * p.speed;
+                    if p.looping && p.loops > 0 && at < lo {
+                        at = lo + (at - lo).rem_euclid(hi - lo);
+                    }
+                    if at >= start {
+                        *sample += pcm.at(at) * gain * p.volume;
+                    }
                 }
             }
-        }
-        if !filters.is_empty() {
-            let first = (ensure_store(lua).clock * RATE).round() - len as f64;
-            filter::History::default().apply(&src, &filters, first, &mut scratch);
-            for (sample, filtered) in out.iter_mut().zip(&scratch[warmup..]) {
-                *sample += filtered;
-            }
-        }
-    }
+
+            Ok(())
+        },
+    )?;
+    out.drain(..warmup);
     Ok(out)
 }
 

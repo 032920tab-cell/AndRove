@@ -543,6 +543,7 @@ fn waveform(lua: &Lua, ctx: &WorldRef, _: &str) -> mlua::Result<Option<Value>> {
 
 pub(super) fn install(ctx: &WorldRef) {
     recording::install(ctx);
+    world::register_keyed_setter(ctx, "Level", filter::set_distortion);
     for key in ["Depth", "Duty", "Frequency", "Shape", "Skew", "Square"] {
         world::register_keyed_setter(ctx, key, filter::set_tremolo);
     }

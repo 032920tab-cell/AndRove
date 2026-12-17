@@ -173,6 +173,54 @@ fn idle_audio_drops_samples_and_the_last_destroyed_player_releases_the_cache() {
 }
 
 #[test]
+fn distortion_sums_branches_before_clipping_and_respects_downstream_gain() {
+    let (lua, ctx, _) = setup();
+    lua.load(r#"
+        d=Instance.new("AudioDistortion",audio)
+        a=Instance.new("AudioAnalyzer",audio)
+        rec=Instance.new("AudioRecorder",audio)
+        local function wire(s,t)
+            local w=Instance.new("Wire",audio)
+            w.SourceInstance=s;w.TargetInstance=t
+            assert(w.Connected)
+        end
+        for i=1,2 do
+            local f=Instance.new("AudioFader",audio)
+            f.Volume=.5
+            wire(p,f);wire(f,d)
+        end
+        local out=Instance.new("AudioFader",audio)
+        out.Volume=.5
+        wire(d,out);wire(out,a);wire(out,rec)
+        d.Level=2
+        assert(d.Level==1)
+        p:Play()
+        rec:RecordAsync()
+    "#).exec().unwrap();
+    super::super::step(&lua, &ctx, 0.125).unwrap();
+    let peak = lua.load(r#"
+        rec:Stop()
+        local peak=a.PeakLevel
+        assert(peak>.49 and peak<.5,tostring(peak))
+        assert(a:GetSpectrum()[97]>.03,"missing third harmonic")
+        d.Bypass=true
+        assert(math.abs(a.PeakLevel-.25)<.001)
+        d.Bypass=false
+        d.Level=-1
+        assert(d.Level==0 and math.abs(a.PeakLevel-.25)<.001)
+        return peak
+    "#).eval::<f64>().unwrap();
+    let mut checked = false;
+    recording::visit_samples(&lua, |pcm| {
+        for i in (8..pcm.samples.len()).step_by(16) {
+            assert!((pcm.samples[i].unsigned_abs() as f64 - peak*32768.).abs()<2.);
+        }
+        checked = true;
+    });
+    assert!(checked);
+}
+
+#[test]
 fn tremolo_uses_one_clock_for_recording_and_analysis() {
     let (lua, ctx, _) = setup();
     lua.load(r#"
