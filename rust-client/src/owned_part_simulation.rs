@@ -2107,6 +2107,41 @@ mod scene_cache_tests {
     }
 
     #[test]
+    fn centered_line_force_uses_translating_center_for_legacy_and_assembly_velocity() {
+        let parents = HashMap::from([("Part".into(),"BasePart".into()),
+            ("LineForce".into(),"Constraint".into())]);
+        let mut store = created(json!([
+            {"id":"ws","class_name":"Workspace","properties":{}},
+            {"id":"box","class_name":"Part","parent":"ws","properties":{"Mass":2.}},
+            {"id":"a","class_name":"Attachment","parent":"box","received_creation_complete":true,"properties":{}},
+            {"id":"base","class_name":"Part","parent":"ws","properties":{"Anchored":true,
+                "AssemblyCenterOfMass":{"$vector3":[4,0,0]},"CFrame":{"position":[4,2,0],"rotation_id":2},
+                "AssemblyLinearVelocity":{"$vector3":[1,0,0]},"AssemblyAngularVelocity":{"$vector3":[0,0,3]}}},
+            {"id":"b","class_name":"Attachment","parent":"base","properties":{
+                "CFrame":{"position":[0,2,0],"rotation_id":2}}},
+            {"id":"line","class_name":"LineForce","parent":"ws","received_creation_complete":true,
+                "properties":{"Enabled":true,"Attachment0":{"$ref":"a"},"Attachment1":{"$ref":"b"},
+                    "ApplyAtCenterOfMass":true,"Magnitude":8.}}
+        ]));
+        let scene = Scene::build(&store.view(),&parents);
+        for legacy in [false,true] {
+            if legacy {
+                // At the part origin, spin contributes -6 along X.
+                store.apply_delta(&json!({"version":1,"delta":true,"sequence":7,"actions":[
+                    {"kind":"set","sequence":7,"id":"base","fields":{"Velocity":{"$vector3":[-5,0,0]}}}
+                ]})).unwrap();
+            }
+            let loads = scene.loads(&store.view(),"box",[2.;3]).unwrap();
+            let frame = PartFrame { id:1, position:[0.;3], rotation:rove_client_core::physics::IDENTITY_ROTATION,
+                linear:[0.;3], angular:[0.;3] };
+            let out = dynamics::step_traced(&frame,[2.;3],0.25,0.,&loads,&[],&mut |_,_,_| {}).unwrap();
+            assert!((out.linear[0]-1.).abs()<1e-8 && out.linear[1].abs()<1e-8,"legacy={legacy} {out:?}");
+            assert_eq!(loads.positions[0].support,[1.,0.,0.]);
+            assert!(loads.positions[0].pivot.is_none());
+        }
+    }
+
+    #[test]
     fn owned_line_force_respects_reaction_caps_and_application_points() {
         let parents = HashMap::from([("Part".into(),"BasePart".into()),
             ("LineForce".into(),"Constraint".into())]);

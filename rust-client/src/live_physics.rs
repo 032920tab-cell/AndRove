@@ -1912,7 +1912,7 @@ impl SurfaceMotion {
         Self { linear, spin, center }
     }
 
-    fn at(self, position: [f64; 3]) -> [f64; 3] {
+    pub(crate) fn at(self, position: [f64; 3]) -> [f64; 3] {
         let Self { linear, spin, center } = self;
         let result = std::array::from_fn(|i| {
             let j = (i + 1) % 3;

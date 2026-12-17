@@ -1639,7 +1639,12 @@ impl Scene {
                                 node.property("AssemblyCenterOfMass").as_ref().and_then(vec3_ref).unwrap_or(base.0)
                             };
                         }
-                        if let Some(m) = &motion {
+                        if let Some(m) = motion.filter(|_| d.centered) {
+                            // Legacy Velocity is measured at the member origin.
+                            // Translate it to the COM once; the center itself
+                            // does not orbit the origin during integration.
+                            d.support = m.at(d.target);
+                        } else if let Some(m) = &motion {
                             d.support = m.linear;
                             if m.spin != [0.;3] { d.pivot = Some((m.center,m.spin)); }
                         }
