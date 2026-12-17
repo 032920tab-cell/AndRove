@@ -139,6 +139,13 @@ impl Loads {
         self.wedge.as_ref().map_or([0.;3],|w|w.0)
     }
 
+    pub(crate) fn sweep_offset(&self, size:[f64;3]) -> [f64;3] {
+        match self.primitive {
+            Some(shape @ (3|4)) => crate::rust_host::frame_phases::local_physics::primitive_center(size,shape),
+            _ => self.center_offset(),
+        }
+    }
+
     pub(crate) fn moments_at(&self, rotation: &[f64;9], time:f64, h:f64, external:&mut [f64;3]) -> [f64;3] {
         self.resolve_moments(&self.world_moments,self.local_angular,rotation,time,h,external)
     }

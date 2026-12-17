@@ -1517,7 +1517,17 @@ pub(crate) fn owned_box_flight(
             let width = size.into_iter().chain(fixed.part.size).fold(f64::INFINITY, f64::min);
             let travel = (body.speed_bound() + len3(body.linear)) * elapsed;
             let count = (travel * 8. / width).ceil().max(1.) as usize;
-            if count > 256 { return Err("rotation_cast_unresolved"); }
+            // Preserve the sampling density on fast, thin contacts. Advance
+            // only the checked prefix; the bounded flight loop will cast
+            // the remainder again. A later hit on a previous surface no
+            // longer belongs to this shortened interval.
+            let count = if count > 256 {
+                let prefix = elapsed * (256. / count as f64);
+                if prefix <= 1e-12 { return Err("rotation_cast_unresolved"); }
+                elapsed = prefix;
+                contact = None;
+                256
+            } else { count };
             let mut cursor = SpinCursor::default();
             for i in 1..=count {
                 let time = elapsed * (i as f64 / count as f64);

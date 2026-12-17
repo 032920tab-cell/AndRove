@@ -11,7 +11,17 @@ fn outer_add(matrix: &mut Matrix, v: [f64; 3], weight: f64) {
     }
 }
 
-// Covariance of a uniform primitive about its geometric center. The tensor is
+// Shared with the sweep broad phase, which also needs the pivot for
+// passive parts that don't have a force solver's inverse tensor.
+pub(crate) fn primitive_center([x,y,z]: [f64;3], shape:i64) -> [f64;3] {
+    match shape {
+        3 => [0., -y / 6., z / 6.],
+        4 => [x / 8., -y / 4., -z / 8.],
+        _ => [0.;3],
+    }
+}
+
+// Covariance of a uniform primitive about its mass center. The tensor is
 // m * (trace(covariance) * identity - covariance).
 fn primitive(size: [f64; 3], shape: i64) -> mlua::Result<([f64; 3], Matrix)> {
     if size.iter().any(|v| !v.is_finite() || *v <= 0.) {
@@ -19,7 +29,7 @@ fn primitive(size: [f64; 3], shape: i64) -> mlua::Result<([f64; 3], Matrix)> {
     }
     let [x, y, z] = size;
     let mut c = [[0.; 3]; 3];
-    let mut center = [0.; 3];
+    let center = primitive_center(size,shape);
     match shape {
         0 => {
             let r = x.min(y).min(z) / 2.;
@@ -39,7 +49,6 @@ fn primitive(size: [f64; 3], shape: i64) -> mlua::Result<([f64; 3], Matrix)> {
             c[2][2] = r * r / 4.;
         }
         3 => {
-            center = [0., -y / 6., z / 6.];
             c[0][0] = x * x / 12.;
             c[1][1] = y * y / 18.;
             c[2][2] = z * z / 18.;
@@ -49,7 +58,6 @@ fn primitive(size: [f64; 3], shape: i64) -> mlua::Result<([f64; 3], Matrix)> {
         4 => {
             // A corner wedge is a square-based pyramid. Split the base on its
             // diagonal; the resulting tetrahedra have equal volume.
-            center = [x / 8., -y / 4., -z / 8.];
             let vertices = [
                 [-x / 2., -y / 2., -z / 2.],
                 [x / 2., -y / 2., -z / 2.],

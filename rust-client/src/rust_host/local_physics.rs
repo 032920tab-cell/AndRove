@@ -123,7 +123,7 @@ pub(crate) fn owned_overlap(a:&geometry::PosedPrimitive,b:&geometry::PosedPrimit
     Some((face.normal,depth))
 }
 
-pub(crate) use geometry::assembly_inertia::unit_primitive;
+pub(crate) use geometry::assembly_inertia::{primitive_center,unit_primitive};
 pub(crate) fn inverse_wedge_tensor(tensor:[[f64;3];3],mass:f64) -> Result<[[f64;3];3],&'static str> {
     let mut inverse = [[0.;3];3];
     for (i,row) in inverse.iter_mut().enumerate() {

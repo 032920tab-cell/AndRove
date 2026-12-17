@@ -29,7 +29,7 @@ fn step_in_scene(scene: &Scene, view: &WorldView, id: &str, root: &str,
     frame: &PartFrame, size: [f64;3], dt: f64, gravity: f64, loads: &mut dynamics::Loads,
     path: &mut reactions::Path, trace: bool, start_time:f64) -> Result<PartFrame,&'static str> {
     let (mut low,mut high) = dynamics::motion_bounds(frame.position,frame.linear,dt,gravity,loads);
-    let margin=offset_margin(loads.center_offset());
+    let margin=offset_margin(loads.sweep_offset(size));
     low=low.map(|v|v-margin);
     high=high.map(|v|v+margin);
     let mut piece_shapes=Vec::new();
@@ -836,8 +836,9 @@ impl Simulation {
                     // and group data. Unknown policy is not a separation.
                     transitioned.retain(|(source, _), _| source != &id);
                     if let Some(filter) = filter {
+                        let pivot = loads.sweep_offset(size);
                         let radius = size.iter().map(|v| v*v).sum::<f64>().sqrt()*0.5 + 1e-6
-                            +offset_margin(loads.center_offset());
+                            +offset_margin(pivot);
                         // Include stationary endpoints and any displacement
                         // due to overlap recovery outside the traced arcs.
                         for k in 0..3 {
@@ -924,7 +925,7 @@ impl Simulation {
                                         *end,mesh,target,inside,next)).flatten();
                                     if start.angular != [0.;3] && *duration > 0. && query.shape != 0 {
                                         let count = crate::rust_host::frame_phases::local_physics::owned_arc_flips(
-                                            start,*end,size,*duration,target,query.shape,loads.center_offset(),mesh,inside,next);
+                                            start,*end,size,*duration,target,query.shape,pivot,mesh,inside,next);
                                         swept |= !inside && count >= 2;
                                         flips += count;
                                     } else if let Some(count) = runs {
@@ -933,10 +934,10 @@ impl Simulation {
                                     } else if inside!=next {
                                         flips += 1;
                                     } else if inside {
-                                        if owned_sensor_separates(start,*end,size,*duration,target,query.shape,loads.center_offset(),mesh) {
+                                        if owned_sensor_separates(start,*end,size,*duration,target,query.shape,pivot,mesh) {
                                             flips += 2;
                                         }
-                                    } else if owned_sensor_crosses(start,*end,size,*duration,target,query.shape,loads.center_offset(),mesh) {
+                                    } else if owned_sensor_crosses(start,*end,size,*duration,target,query.shape,pivot,mesh) {
                                         swept = true;
                                         flips += 2;
                                     }
@@ -4208,6 +4209,42 @@ mod scene_cache_tests {
                     && (p.linear[2]+0.8*speed).abs()<1e-6,"{t} {p:?}");
             }
         });
+        }
+    }
+
+    #[test]
+    fn passive_wedge_sweep_reaches_beyond_the_box_center_radius() {
+        let parents = HashMap::from([("Part".into(),"BasePart".into())]);
+        for (shape,solid) in [(3,false),(4,false),(3,true),(4,true)] {
+            let y = if shape==3 {-2.3} else {-2.8};
+            let store = created(json!([
+                {"id":"ws","class_name":"Workspace","received_creation_complete":true,
+                    "properties":{"Gravity":0.,"TouchesUseCollisionGroups":false}},
+                {"id":"1:1","class_name":"Part","parent":"ws","received_creation_complete":true,
+                    "properties":{"Shape":shape,"CanTouch":true,"NetworkOwnerV3":9,"Size":{"$vector3":[1,12,1]}}},
+                {"id":"1:8","class_name":"Part","parent":"ws","received_creation_complete":true,
+                    "properties":{"Anchored":true,"CanTouch":true,"CanCollide":solid,
+                        "Size":{"$vector3":[1.2,1,0.3]},"CFrame":{"position":[0,y,7.7],"rotation_id":2}}},
+                {"id":"1:9","class_name":"TouchTransmitter","parent":"1:8","properties":{}}
+            ]));
+            let view = store.view();
+            let mut owner = OwnedPartPoses::default();
+            owner.observe(&[json!({"kind":"OwnedPartCFrame","instance_id":"1:1","received_sequence":view.sequence(),
+                "created_sequence":view.read_only_node("1:1").unwrap().created_sequence(),"received_owner":9,
+                "cframe":{"$cframe":{"position":[0,0,0],"rotation":[1,0,0,0,1,0,0,0,1]}}})]);
+            owner.advance(&view,&parents,9,true,0.);
+            let h = 1./240.;
+            owner.simulation.bodies.get_mut("1:1").unwrap().frame.angular[0] = std::f64::consts::PI/h;
+            let step = owner.advance(&view,&parents,9,true,h);
+            let sim = &owner.simulation;
+            assert_eq!(step.parts.len(),1,"{shape} {:?}",sim.skipped);
+            if solid {
+                // The stationary center of mass can only acquire linear
+                // velocity from an impact during this half-turn.
+                assert!(step.parts[0].linear.iter().any(|v|v.abs()>1e-6),"{shape} {:?}",step.parts[0]);
+            } else {
+                assert_eq!((sim.begins,sim.ends,sim.active.len()),(1,1,0),"{shape} {:?}",step.parts[0]);
+            }
         }
     }
 
