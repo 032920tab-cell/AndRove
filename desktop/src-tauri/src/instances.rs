@@ -88,6 +88,7 @@ pub struct InstanceView {
     pub private: bool,
     pub game_name: Option<String>,
     pub phase: String,
+    pub load_stage: Option<&'static str>,
     pub status: String,
     pub luau_ready: bool,
     pub rss: u64,
@@ -116,6 +117,7 @@ struct Instance {
     place_id: Option<u64>,
     job_id: Option<String>,
     phase: String,
+    load_stage: Option<&'static str>,
     luau_ready: bool,
     rss: u64,
     peak: u64,
@@ -168,6 +170,7 @@ impl Instance {
             "authenticating" => "signing in",
             "allocating" => "joining",
             "connecting" => "connecting",
+            "teleporting" => "teleporting",
             "connected" => {
                 if self.luau_ready { "in game" } else { "loading" }
             }
@@ -192,6 +195,7 @@ impl Instance {
             private: self.spec.private_link.is_some(),
             game_name: self.spec.game_name.clone(),
             phase: self.phase.clone(),
+            load_stage: self.load_stage,
             status: self.status().into(),
             luau_ready: self.luau_ready,
             rss: self.rss,
@@ -514,6 +518,7 @@ impl Manager {
                 place_id: None,
                 job_id: None,
                 phase: String::new(),
+                load_stage: None,
                 luau_ready: false,
                 rss: 0,
                 peak: 0,
@@ -666,6 +671,7 @@ impl Manager {
         inst.child = Some(child);
         inst.handoff = handoff;
         inst.phase.clear();
+        inst.load_stage = None;
         inst.luau_ready = false;
         inst.ended_at = None;
         inst.end_reason = None;
@@ -792,6 +798,12 @@ impl Manager {
                     let ready = data["luau_ready"].as_bool().unwrap_or(false);
                     became_ready = ready && !inst.luau_ready;
                     inst.luau_ready = ready;
+                    inst.load_stage = if inst.phase == "connected" && !ready {
+                        ["globals", "world", "local_player", "runtime"].into_iter()
+                            .find(|stage| data["load_stage"] == *stage)
+                    } else {
+                        None
+                    };
                     if let Some(rss) = data["rss_bytes"].as_u64() {
                         inst.rss = rss;
                     }
@@ -953,6 +965,7 @@ impl Manager {
                 inner.ui_waiters.retain(|_, w| w.instance != id);
                 let inst = &mut inner.instances[index];
                 inst.report_seen = true;
+                inst.load_stage = None;
                 inst.ended_at.get_or_insert_with(util::now_ms);
                 inst.luau_ready = false;
                 inst.stdin = None;
@@ -1481,6 +1494,7 @@ impl Manager {
         let (schedule, note) = {
             let inst = &mut inner.instances[index];
             inst.child = None;
+            inst.load_stage = None;
             inst.stdin = None;
             inst.pid = None;
             inst.luau_ready = false;
@@ -1605,16 +1619,12 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn finished_worker(teardown: &str) -> (Arc<Manager>, PathBuf, u32) {
+    fn test_worker(body: &str) -> (Arc<Manager>, PathBuf, u32) {
         use std::os::unix::fs::PermissionsExt;
         let dir = std::env::temp_dir().join(format!("rove-stuck-{}", uuid::Uuid::new_v4().simple()));
         std::fs::create_dir_all(&dir).unwrap();
         let script = dir.join("worker");
-        let frames = r#"#!/bin/sh
-echo '{"kind":"telemetry","data":{"phase":"connected","luau_ready":false}}'
-echo '{"kind":"finished","report":{"ok":false,"error":"world load failed"}}'
-"#;
-        std::fs::write(&script, format!("{frames}{teardown}\n")).unwrap();
+        std::fs::write(&script, format!("#!/bin/sh\n{body}\n")).unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
         let manager = Manager::new(Arc::new(|_, _| {}), script, dir.join("handoff"));
         let options = LaunchOptions { lightweight: false, physics: true, lua_memory_mib: 32, minutes: 1, auto_rejoin: false, endless: false };
@@ -1622,6 +1632,14 @@ echo '{"kind":"finished","report":{"ok":false,"error":"world load failed"}}'
             private_link: None, game_name: None, options };
         let id = manager.spawn(spec, None).unwrap();
         (manager, dir, id)
+    }
+
+    #[cfg(unix)]
+    fn finished_worker(teardown: &str) -> (Arc<Manager>, PathBuf, u32) {
+        let frames = r#"echo '{"kind":"telemetry","data":{"phase":"connected","luau_ready":false}}'
+echo '{"kind":"finished","report":{"ok":false,"error":"world load failed"}}'
+"#;
+        test_worker(&format!("{frames}{teardown}"))
     }
 
     #[cfg(unix)]
@@ -1702,6 +1720,29 @@ echo '{"kind":"finished","report":{"ok":true,"stopped_by_user":true}}'
     #[test]
     fn finished_worker_leave_during_drain_prevents_rejoin() {
         buffered_exit(true, true);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn loading_stage_reaches_client_views_and_clears_on_transition() {
+        let (manager, dir, id) = test_worker("IFS= read -r line");
+        let generation = manager.views()[0].generation;
+        for (phase, stage, ready, expected) in [
+            ("connected", "globals", false, Some("globals")),
+            ("connected", "world", false, Some("world")),
+            ("connected", "local_player", false, Some("local_player")),
+            ("connected", "runtime", false, Some("runtime")),
+            ("connected", "runtime", true, None),
+            ("teleporting", "world", false, None),
+            ("connected", "unknown", false, None),
+        ] {
+            manager.on_frame(id, generation, json!({"kind":"telemetry","data":{
+                "phase":phase,"load_stage":stage,"luau_ready":ready
+            }}));
+            assert_eq!(manager.views()[0].load_stage, expected);
+        }
+        manager.kill_all();
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[cfg(unix)]

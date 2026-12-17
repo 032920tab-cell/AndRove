@@ -51,6 +51,7 @@ export interface Instance {
   private: boolean;
   game_name: string | null;
   phase: string;
+  load_stage?: "globals" | "world" | "local_player" | "runtime" | null;
   status: string;
   luau_ready: boolean;
   rss: number;

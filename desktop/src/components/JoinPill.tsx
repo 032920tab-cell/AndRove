@@ -1,6 +1,6 @@
 // What a client is doing while it joins, as the dot matrix plus a shimmering
 // label: signing in, finding a server, connecting, replicating the world
-// (filling in with real progress), starting Luau, then a check when it's in.
+// starting Luau, then a check when it's in.
 import { AnimatePresence, motion } from "motion/react";
 import { useEffect, useRef, useState } from "react";
 import type { Instance } from "../lib/types";
@@ -9,7 +9,7 @@ import { DotMatrix, type Stage, type Tone } from "./DotMatrix";
 export interface JoinState { stage: Stage; tone: Tone; label: string; progress: number; still?: boolean }
 
 /** The join stage of a client, from what the worker reports. */
-export function joinState(i: Instance, now = Date.now()): JoinState {
+export function joinState(i: Instance): JoinState {
   if (i.ended_at && i.failed) return { stage: "error", tone: "bad", label: "Failed", progress: 0, still: true };
   if (i.rejoin_at) return { stage: "thinking", tone: "violet", label: "Rejoining", progress: 0 };
   if (i.ended_at) return { stage: "idle", tone: "violet", label: "Ended", progress: 0, still: true };
@@ -18,14 +18,13 @@ export function joinState(i: Instance, now = Date.now()): JoinState {
   switch (i.phase) {
     case "allocating": return { stage: "locating", tone: "violet", label: "Finding server", progress: 0 };
     case "connecting": return { stage: "connecting", tone: "violet", label: "Connecting", progress: 0 };
-    case "connected": {
-      // The world streams in after the connection: no total is known up front,
-      // so progress follows time since connecting and the memory it has filled.
-      const since = Math.max(0, now - (i.connected_at ?? now));
-      const byTime = 1 - Math.exp(-since / 5000);
-      const byMemory = Math.min(1, Math.max(0, (i.rss - 12e6) / 30e6));
-      return { stage: "replicating", tone: "violet", label: "Replicating", progress: Math.min(0.96, Math.max(byTime, byMemory * 0.9)) };
-    }
+    case "teleporting": return { stage: "connecting", tone: "violet", label: "Teleporting", progress: 0 };
+    case "connected":
+      if (i.load_stage === "runtime") return { stage: "scripts", tone: "violet", label: "Starting Luau", progress: 0 };
+      return { stage: "replicating", tone: "violet", progress: 0,
+        label: i.load_stage === "globals" ? "Waiting for world"
+          : i.load_stage === "local_player" ? "Waiting for player"
+          : i.load_stage === "world" ? "Replicating" : "Loading" };
     default: return { stage: "thinking", tone: "violet", label: "Signing in", progress: 0 };
   }
 }
@@ -63,7 +62,6 @@ export function JoinPill({ state, size = "sm", text }: { state: JoinState; size?
           </motion.span>
         </AnimatePresence>
       </span>
-      {state.stage === "replicating" && <span className="jp-pct mono">{Math.round(state.progress * 100)}%</span>}
     </div>
   );
 }

@@ -196,9 +196,12 @@ function joinNote(inst: Instance, j: ReturnType<typeof joinState>): string {
   switch (j.stage) {
     case "thinking": return inst.rejoin_at ? `trying again in ${Math.max(0, Math.ceil((inst.rejoin_at - Date.now()) / 1000))} s` : "checking the Roblox session";
     case "locating": return inst.place_id ? `asking Roblox for a server · place ${inst.place_id}` : "asking Roblox for a server";
-    case "connecting": return "QUIC handshake · login packets";
-    case "replicating": return `the world streaming in · ${mb(inst.rss)} MB so far`;
-    case "scripts": return "official Luau VM";
+    case "connecting": return inst.phase === "teleporting" ? "moving to another server" : "connecting to the server";
+    case "replicating":
+      if (inst.load_stage === "local_player") return "world received · waiting for your player";
+      if (inst.load_stage === "globals") return "connected · waiting for the first world data";
+      return inst.load_stage === "world" ? "receiving the initial world" : "connected to the server";
+    case "scripts": return inst.sandbox ? "starting the sandbox" : "world and player received";
     case "joined": return inst.job_id ? `in game · server ${shortJob(inst.job_id)}` : "in game";
     default: return "";
   }
