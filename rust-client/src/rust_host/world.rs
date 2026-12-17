@@ -305,12 +305,42 @@ impl CatalogEntry {
     }
 }
 
+/// Index by instance for creation, and by receipt sequence for bounded eviction.
+#[derive(Clone, Default)]
+struct PendingSets {
+    by_id: HashMap<String, std::collections::BTreeMap<u64, Json>>,
+    order: std::collections::BTreeMap<u64, String>,
+}
+
+impl PendingSets {
+    fn remove(&mut self, id: &str) {
+        if let Some(rows) = self.by_id.remove(id) {
+            for seq in rows.keys() {
+                self.order.remove(seq);
+            }
+        }
+    }
+
+    fn insert(&mut self, id: String, seq: u64, row: Json) {
+        self.order.insert(seq, id.clone());
+        self.by_id.entry(id).or_default().insert(seq, row);
+        if self.order.len() > 20_000 {
+            let (seq, id) = self.order.pop_first().unwrap();
+            let rows = self.by_id.get_mut(&id).unwrap();
+            rows.remove(&seq);
+            if rows.is_empty() {
+                self.by_id.remove(&id);
+            }
+        }
+    }
+}
+
 pub struct World {
     pub nodes: NodeMap,
     /// Live reception tolerates updates for nodes skipped on the wire.
     pub tolerate_unknown_sets: bool,
     /// Sets that arrived before their node; replayed once it exists.
-    pending_sets: Vec<Json>,
+    pending_sets: PendingSets,
     pub services: HashMap<String, String>,
     /// Snapshot metadata; large catalogs are shared with Actor forks.
     pub snapshot: SnapshotMeta,
@@ -1125,7 +1155,7 @@ impl World {
         let mut world = World {
             nodes: NodeMap::with_capacity(node_count),
             tolerate_unknown_sets,
-            pending_sets: Vec::new(),
+            pending_sets: PendingSets::default(),
             services: HashMap::new(),
             snapshot: SnapshotMeta::default(),
             camera_state: super::camera::CameraState::default(),
@@ -1730,34 +1760,9 @@ impl World {
     ) -> Result<(), String> {
         let root = delta.as_object().ok_or("world delta must be an object")?;
         let display = super::camera::display_update(root)?;
-        // Replay sets whose node has since arrived.
-        if self.tolerate_unknown_sets && !self.pending_sets.is_empty() {
-            let pending = std::mem::take(&mut self.pending_sets);
-            let mut still_missing = Vec::new();
-            for action in pending {
-                let Some(id) = action.get("id").and_then(Json::as_str) else { continue };
-                if self.nodes.contains_key(id) {
-                    let fields = action.get("fields").and_then(Json::as_object).cloned()
-                        .unwrap_or_default();
-                    if let Some(node) = self.nodes.get_mut(id) {
-                        for (key, value) in fields {
-                            if key == "Parent" {
-                                node.parent = ref_id(&value);
-                            } else if key == "Name" {
-                                if let Some(name) = value.as_str() {
-                                    node.name = name.to_owned();
-                                }
-                            } else {
-                                node.properties.insert(key, value);
-                            }
-                        }
-                    }
-                } else {
-                    still_missing.push(action);
-                }
-            }
-            self.pending_sets = still_missing;
-        }
+        // Stage changes until even the service references have been validated.
+        let mut staged = PendingSets::default();
+        let mut consumed = std::collections::HashSet::<String>::new();
         if !super::session::json_fits(delta, 32 * 1024 * 1024) {
             return Err("world delta exceeds 8 MiB".into());
         }
@@ -1864,11 +1869,34 @@ impl World {
                         .get("class_name")
                         .and_then(Json::as_str)
                         .ok_or_else(|| "node class_name must be a string".to_owned())?;
+                    let mut early = HashMap::new();
+                    let prior = self.pending_sets.by_id.get(id_str)
+                        .filter(|_| !consumed.contains(id_str));
+                    if prior.is_some() {
+                        consumed.insert(id_str.to_owned());
+                    }
+                    for (seq, row) in prior.into_iter().chain(staged.by_id.get(id_str)).flatten() {
+                        let mut remember = |key: &str, value: &Json| {
+                            early.insert(key.to_owned(), (*seq, value.clone()));
+                        };
+                        if let Some(fields) = row["fields"].as_object() {
+                            for (key, value) in fields {
+                                remember(key, value);
+                            }
+                        }
+                        if let Some(key) = row["property"].as_str().or_else(|| row["key"].as_str()) {
+                            remember(key, &row["value"]);
+                        }
+                    }
+                    staged.remove(id_str);
                     let name_str = record
                         .get("name")
                         .and_then(Json::as_str)
+                        .or_else(|| early.get("Name")?.1.as_str())
                         .unwrap_or(class_str);
-                    let parent_str = record.get("parent").and_then(Json::as_str);
+                    let parent_str = record.get("parent")
+                        .or_else(|| early.get("Parent").map(|(_, value)| value))
+                        .and_then(|v| v.as_str().or_else(|| v["$ref"].as_str()));
                     let projected = shared.and_then(|v| v.lookup_node(id_str));
                     let attributes_known = create_attributes_known(&a["node"], projected.as_ref())
                         .unwrap_or(false);
@@ -1915,7 +1943,7 @@ impl World {
                     let id = id_str.to_owned();
                     let class_name = class_str.to_owned();
                     let name = name_str.to_owned();
-                    let parent = parent_str.map(ToOwned::to_owned);
+                    let parent = parent_str.map(str::to_owned);
                     let mut properties = if projected.is_some() {
                         JsonMap::new()
                     } else {
@@ -1925,10 +1953,16 @@ impl World {
                             .cloned()
                             .unwrap_or_default()
                     };
+                    let mut revisions = revisions_from_json(record.get("property_revisions"));
                     if projected.is_none() {
+                        for (key, (seq, value)) in early {
+                            if !matches!(key.as_str(), "Name" | "Parent") && !properties.contains_key(&key) {
+                                revisions.insert(key.clone(), seq);
+                                properties.insert(key, value);
+                            }
+                        }
                         received_complete_create_defaults(record, &class_name, &mut properties);
                     }
-                    let revisions = revisions_from_json(record.get("property_revisions"));
                     let collection_tags = create_tags(&a["node"], projected.as_ref());
                     let attributes = create_attributes(&a["node"], projected.as_ref());
                     let node = Node {
@@ -1975,10 +2009,7 @@ impl World {
 
                     if !self.nodes.contains_key(&id) {
                         if self.tolerate_unknown_sets {
-                            if self.pending_sets.len() >= 20_000 {
-                                self.pending_sets.remove(0);
-                            }
-                            self.pending_sets.push(Json::Object(a.clone()));
+                            staged.insert(id, action_sequence, action.clone());
                             continue;
                         }
                         return Err("set references unknown node".to_string());
@@ -2278,6 +2309,12 @@ impl World {
                         return Err("destroy action ids are missing".into());
                     };
                     let mut pending = roots;
+                    for id in &pending {
+                        staged.remove(id);
+                        if self.pending_sets.by_id.contains_key(id) {
+                            consumed.insert(id.clone());
+                        }
+                    }
                     let mut selected: Vec<String> = Vec::with_capacity(pending.len());
                     let mut seen: Option<std::collections::HashSet<String>> =
                         (pending.len() > 1).then(std::collections::HashSet::new);
@@ -2406,6 +2443,14 @@ impl World {
         if let Some(display) = display {
             self.note_snapshot_write();
             self.snapshot["display"] = display;
+        }
+        for id in consumed {
+            self.pending_sets.remove(&id);
+        }
+        for (id, rows) in staged.by_id {
+            for (seq, row) in rows {
+                self.pending_sets.insert(id.clone(), seq, row);
+            }
         }
         Ok(())
     }

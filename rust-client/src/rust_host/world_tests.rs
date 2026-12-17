@@ -2032,6 +2032,70 @@ fn transaction_state(world: &WorldRef) -> Json {
 }
 
 #[test]
+fn early_properties_are_visible_at_creation_and_never_overwrite_newer_values() {
+    let ctx = fixture();
+    let mut w = ctx.borrow_mut();
+    w.tolerate_unknown_sets = true;
+    w.apply_delta(&json!({"version":1,"delta":true,"sequence":5,"actions":[
+        {"sequence":4,"kind":"set","id":"late","fields":{"Name":"early","Transparency":0.2,"Anchored":true}},
+        {"sequence":5,"kind":"set_property","id":"late","property":"CanCollide","value":false}
+    ]}), None).unwrap();
+    w.apply_delta(&json!({"version":1,"delta":true,"sequence":8,"actions":[
+        {"sequence":6,"kind":"set","id":"late","key":"CastShadow","value":false},
+        {"sequence":7,"kind":"create","node":{"id":"late","class_name":"Part","parent":"ws","properties":{"Transparency":0.8}}},
+        {"sequence":8,"kind":"set","id":"late","fields":{"Anchored":false}}
+    ]}), None).unwrap();
+    for sequence in [8, 9] {
+        let part = &w.nodes["late"];
+        assert_eq!(part.name, "early");
+        assert_eq!(part.properties.get("CanCollide"), Some(&json!(false)));
+        assert_eq!(part.properties.get("CastShadow"), Some(&json!(false)));
+        assert_eq!(part.properties.get("Transparency"), Some(&json!(0.8)));
+        assert_eq!(part.properties.get("Anchored"), Some(&json!(false)));
+        w.apply_delta(&json!({"version":1,"delta":true,"sequence":sequence,"actions":[]}), None).unwrap();
+    }
+}
+
+#[test]
+fn failed_creation_preserves_prior_writes_for_a_valid_retry() {
+    let ctx = fixture();
+    let mut w = ctx.borrow_mut();
+    w.tolerate_unknown_sets = true;
+    w.apply_delta(&json!({"version":1,"delta":true,"sequence":4,"actions":[
+        {"sequence":4,"kind":"set","id":"late","fields":{"Parent":{"$ref":"ws"},"Name":"queued"}}
+    ]}), None).unwrap();
+    let mut retry = json!({"version":1,"delta":true,"sequence":5,"actions":[
+        {"sequence":5,"kind":"create","node":{"id":"late","class_name":"Folder"}}
+    ],"services":{"Workspace":"missing"}});
+    assert!(w.apply_delta(&retry, None).is_err());
+    assert!(!w.nodes.contains_key("late"));
+    retry.as_object_mut().unwrap().remove("services");
+    w.apply_delta(&retry, None).unwrap();
+    assert_eq!(w.nodes["late"].name, "queued");
+    assert_eq!(w.nodes["late"].parent.as_deref(), Some("ws"));
+}
+
+#[test]
+fn rejected_and_removed_early_properties_do_not_leak_into_later_creations() {
+    let ctx = fixture();
+    let mut w = ctx.borrow_mut();
+    w.tolerate_unknown_sets = true;
+    assert!(w.apply_delta(&json!({"version":1,"delta":true,"sequence":5,"actions":[
+        {"sequence":4,"kind":"set","id":"late","fields":{"Name":"invalid"}},
+        {"sequence":5,"kind":"invalid"}
+    ]}), None).is_err());
+    w.apply_delta(&json!({"version":1,"delta":true,"sequence":7,"actions":[
+        {"sequence":4,"kind":"set","id":"gone","fields":{"Name":"old"}},
+        {"sequence":5,"kind":"remove","ids":["gone"]},
+        {"sequence":6,"kind":"create","node":{"id":"gone","class_name":"Folder"}},
+        {"sequence":7,"kind":"create","node":{"id":"late","class_name":"Folder"}}
+    ]}), None).unwrap();
+    w.apply_delta(&json!({"version":1,"delta":true,"sequence":8,"actions":[]}), None).unwrap();
+    assert_eq!(w.nodes["late"].name, "Folder");
+    assert_eq!(w.nodes["gone"].name, "Folder");
+}
+
+#[test]
 fn failed_receipt_restores_repeated_edits_creates_and_reparented_destroy_subtrees() {
     let world = fixture();
     world.borrow_mut().apply_delta(&json!({"version":1,"delta":true,"sequence":5,"actions":[
