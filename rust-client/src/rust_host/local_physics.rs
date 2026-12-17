@@ -5968,9 +5968,9 @@ fn solve_dynamic_collisions(
                         if earlier { continue; }
                     }
                     landing = Some(if r == i {
-                        (rider.contact_bounds(), hit.bounds, 0, hit.member, hit.depth, -1., hit.time)
+                        (rider.contact_bounds(), hit.bounds, 0, hit.member, hit, -1.)
                     } else {
-                        (hit.bounds, rider.contact_bounds(), hit.member, 0, hit.depth, 1., hit.time)
+                        (hit.bounds, rider.contact_bounds(), hit.member, 0, hit, 1.)
                     });
                 } else if let Some(hit) = blocks.shapes.moving_body_hit(rider, &assemblies[d], d, no_collide) {
                     // The root of a welded ceiling can sit above a later
@@ -6077,18 +6077,30 @@ fn solve_dynamic_collisions(
                 axis = 2;
             }
             if landing.is_some() { axis = 1; }
-            let pen = landing.map_or(overlaps[axis], |hit| hit.4);
+            let pen = landing.map_or(overlaps[axis], |hit| hit.4.depth);
             let ca = 0.5 * (min_a[axis] + max_a[axis]);
             let cb = 0.5 * (min_b[axis] + max_b[axis]);
             let sign = landing.map_or(if cb >= ca { 1.0 } else { -1.0 }, |hit| hit.5);
-            if let Some((ba,bb,ma,mb,_,_,time)) = landing {
+            if let Some((ba,bb,ma,mb,hit,_)) = landing {
                 if let Some(frame) = blocks.summaries.as_deref_mut() {
+                    let time = hit.time;
                     // Express B at impact relative to A's final frame;
                     // swept_pair translates both back to the hit instant.
                     let shift = scale3(sub3(sub3(b.step_start,b.pos), sub3(a.step_start,a.pos)), 1.-time);
                     let other = Aabb3 { min: add3(bb.min,shift), max: add3(bb.max,shift) };
-                    frame.swept_pair(a,b,a.contact_id(ma).0,b.contact_id(mb).0,time,
-                        summaries::Face::between(ba, other, axis, -sign), None);
+                    let face = if hit.normal[1] < 1. - 1e-10 {
+                        // A tilted/curved surface touches the foot probe at a
+                        // point, not across the entire overlapping AABB face.
+                        summaries::Face {
+                            point: if sign < 0. { add3(hit.point, shift) } else { hit.point },
+                            normal: scale3(hit.normal, -sign),
+                            area: 0.,
+                            length: 0.,
+                        }
+                    } else {
+                        summaries::Face::between(ba, other, axis, -sign)
+                    };
+                    frame.swept_pair(a,b,a.contact_id(ma).0,b.contact_id(mb).0,time,face,None);
                 }
             } else if !linked {
                 if let Some(frame) = blocks.summaries.as_deref_mut() {

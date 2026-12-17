@@ -52,6 +52,10 @@ pub(super) struct Landing {
     pub member: usize,
     pub depth: f64,
     pub time: f64,
+    // Foot-ray intersection in the deck's end-of-step frame. The vertical
+    // support probe below is at a different point on a moving slope.
+    pub point: [f64; 3],
+    pub normal: [f64; 3],
 }
 
 #[derive(Clone, Copy)]
@@ -487,8 +491,10 @@ impl Shapes {
         let half = rider.collision_half();
         let mut end = rider.pos;
         end[1] -= half[1] + rider.foot_clearance;
-        let mut delta = sub3(sub3(rider.pos, rider.step_start), sub3(deck.pos, deck.step_start));
-        delta[1] -= TOUCH_MARGIN;
+        // Back up along the relative trajectory, not just vertically. A
+        // vertical-only margin skews the ray when the deck moves sideways.
+        let travel = sub3(sub3(rider.pos, rider.step_start), sub3(deck.pos, deck.step_start));
+        let delta = scale3(travel, 1. + TOUCH_MARGIN / -dy);
         let start = sub3(end, delta);
         let path = Aabb3::from_center_extents(start, [half[0], 0., half[2]]).swept(delta);
         if !path.overlaps(&self.bounds(index, deck), TOUCH_MARGIN) { return None; }
@@ -515,7 +521,8 @@ impl Shapes {
                     time < old.time || (time == old.time && depth > old.depth)) {
                     let mut bounds = p.bounds;
                     bounds.max[1] = end[1] + depth;
-                    best = Some(Landing { bounds, member: p.index, depth, time });
+                    let point = add3(add3(start, offset), scale3(dir, distance));
+                    best = Some(Landing { bounds, member: p.index, depth, time, point, normal: n });
                 }
                 break;
             }

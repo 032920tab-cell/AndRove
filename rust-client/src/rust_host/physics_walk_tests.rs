@@ -2244,6 +2244,41 @@ fn fixed_ceiling_report_uses_sphere_impact_point_time_and_jump_velocity() {
 }
 
 #[test]
+fn landing_summary_follows_a_tilted_moving_deck_surface() {
+    for speed in [3, -180, 180] {
+        run_after(&format!(r#"
+        workspace.Gravity=0
+        speed={speed}
+        local deck=block(0,20,0,20,.2,10)
+        deck.CFrame=deck.CFrame*CFrame.Angles(0,0,math.rad(20))
+        normal=deck.CFrame.UpVector
+        deck.Anchored=false
+        deck.AssemblyLinearVelocity=v(speed,30,0)
+        root.CFrame=CFrame.new(0,25,0)
+        root.AssemblyLinearVelocity=v(0,-270,0)
+        h:Move(Vector3.zero,false)
+        deck:BindToCollisionSummaries(function(rows)
+            for _,p in rows do if p.Part1==root then landing=landing or p end end
+        end)
+        root:BindToCollisionSummaries(function(rows)
+            for _,p in rows do if p.Part1==deck then reaction=reaction or p end end
+        end)
+        steps(1)
+    "#),r#"
+        assert(landing and reaction,"missing landing")
+        assert((landing.Normal+normal).Magnitude<.001,tostring(landing.Normal))
+        local center=Vector3.new(0,20,0)+Vector3.new(speed,30,0)*landing.Time
+        assert(math.abs((landing.Point-center):Dot(normal)-.1)<.001,tostring(landing.Point))
+        assert(math.abs(landing.Point.Y-(22-270*landing.Time))<.001,tostring(landing.Time))
+        assert(math.abs(landing.Point.X)<.0001,tostring(landing.Point))
+        assert((landing.RelativeVelocity-Vector3.new(-speed,-300,0)).Magnitude<.001,tostring(landing.RelativeVelocity))
+        assert(landing.Normal==-reaction.Normal and landing.Point==reaction.Point)
+        assert(landing.RelativeVelocity==-reaction.RelativeVelocity)
+        "#);
+    }
+}
+
+#[test]
 fn landing_summary_uses_the_moving_deck_at_contact_not_frame_end() {
     run_after(r#"
         workspace.Gravity=0
