@@ -654,6 +654,18 @@ fn join_session(
 
 #[cfg(any(feature = "embedded-worker", test))]
 fn add_join_outcome(report: &Value, public: &mut Value) {
+    // Retain the replication boundary, even on an early VM exit. Only
+    // forward flags and counters, never payloads or raw decode messages.
+    for key in ["schema_received", "globals_received", "initial_world_tag_received"] {
+        if let Some(value) = report[key].as_bool() {
+            public[key] = json!(value);
+        }
+    }
+    for key in ["world_packets_committed", "world_packets_rejected"] {
+        if let Some(value) = report[key].as_u64() {
+            public[key] = json!(value);
+        }
+    }
     let notice = &report["server_disconnect_notification"];
     if notice.is_object() {
         // Do not forward the optional opaque payload, only display fields.
@@ -674,7 +686,11 @@ fn add_join_outcome(report: &Value, public: &mut Value) {
     {
         return;
     }
-    let (stage, message) = if report["globals_received"] != true {
+    let (stage, message) = if report["schema_received"] == false && report["globals_received"] != true {
+        ("schema", "Session ended before the world schema was installed.")
+    } else if report["globals_received"] != true && report["world_packets_rejected"].as_u64().unwrap_or(0) > 0 {
+        ("globals", "World packets were rejected before the initial world was loaded.")
+    } else if report["globals_received"] != true {
         ("globals", "Session ended before the first world data arrived.")
     } else if report["initial_world_tag_received"] != true {
         ("world", "Session ended before initial world replication finished.")
@@ -736,6 +752,24 @@ fn runtime_error(engine: &Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn failed_join_distinguishes_missing_schema_from_rejected_world_data() {
+        let mut report = json!({"ok":true,"stage":"receive_duration_complete",
+            "engine_runtime":{"dashboard_ready_seen":false},"schema_received":false,
+            "globals_received":false,"world_packets_committed":0,"world_packets_rejected":3,
+            "world_packet_reject_reasons":{"raw":3}});
+        for (schema, stage) in [(false, "schema"), (true, "globals")] {
+            report["schema_received"] = json!(schema);
+            let mut public = json!({});
+            add_join_outcome(&report, &mut public);
+            assert_eq!(public["load_stage"], stage);
+            assert_eq!(public["schema_received"], schema);
+            assert_eq!(public["world_packets_committed"], 0);
+            assert_eq!(public["world_packets_rejected"], 3);
+            assert!(public.get("world_packet_reject_reasons").is_none());
+        }
+    }
+
     #[test]
     fn duration_alone_does_not_prove_a_join() {
         let mut report = json!({"ok":true,"stage":"receive_duration_complete",

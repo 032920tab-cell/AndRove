@@ -903,6 +903,12 @@ impl Manager {
                 inner.log(id, "error", message);
             }
             "finished" => {
+                let mut frame = frame;
+                if !inner.instances[index].spec.sandbox {
+                    if let Some(report) = frame.get_mut("report") {
+                        check_legacy_join(report);
+                    }
+                }
                 let report = &frame["report"];
                 // Keep the last report per client on disk for diagnosing disconnects
                 // (reports/<client #>.json). Overwritten each session; never sent anywhere.
@@ -1550,6 +1556,20 @@ impl Manager {
     }
 }
 
+// Older workers report successful transport duration even when no world
+// arrived. A missing character alone isn't evidence: games can disable spawn.
+fn check_legacy_join(report: &mut Value) {
+    if report["ok"] == true && report["stage"] == "receive_duration_complete"
+        && report["stopped_by_user"] != true && report["join_ready_seen"] != true
+        && report["world_nodes"].as_u64() == Some(0) && report["player_spawned"] == false
+        && report["error"].is_null() && report["transport_error"].is_null()
+    {
+        report["ok"] = json!(false);
+        report["stage"] = json!("join_incomplete");
+        report["error"] = json!("Connected, but the session ended without loading any world objects.");
+    }
+}
+
 /// Whether the game kicked the client: a server kick (packet 152, Player:Kick
 /// on the server), Roblox's DisconnectLuaKick close code 267, or the local
 /// player kicked by a client script. Network drops, timeouts and server
@@ -1579,6 +1599,27 @@ fn find_key<'a>(value: &'a Value, key: &str) -> Option<&'a Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_duration_without_a_world_is_not_a_join() {
+        let trace = json!({"ok":true,"stage":"receive_duration_complete","connected_seconds":25,
+            "application_messages_received":1607,"world_nodes":0,"player_spawned":false});
+        let mut report = trace.clone();
+        check_legacy_join(&mut report);
+        assert_eq!(report["ok"], false);
+        assert_eq!(report["stage"], "join_incomplete");
+        for (key, value) in [
+            ("world_nodes", json!(1)), ("world_nodes", Value::Null), ("join_ready_seen", json!(true)),
+            ("stopped_by_user", json!(true)), ("stage", json!("teleport_requested")),
+            ("error", json!("existing failure")), ("player_spawned", json!(true)),
+        ] {
+            let mut other = trace.clone();
+            other[key] = value;
+            let original = other.clone();
+            check_legacy_join(&mut other);
+            assert_eq!(other, original);
+        }
+    }
 
     #[test]
     fn api_result_lines_leave_the_console() {
