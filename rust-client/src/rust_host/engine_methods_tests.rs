@@ -594,12 +594,28 @@ fn authors_rigs_and_orders_pins() -> Result<()> {
         node:SetOrderedInputPinNames({"b","a"})
         node:RemoveInputPin("b")
         assert(table.concat(node:GetOrderedInputPinNames(),",")=="a")
+        local other=node:Clone()
+        assert(other:GetOrderedInputPinNames()[1]=="a")
+        other.NodeType=Enum.AnimationNodeType.GraphOutput
+        assert(other:GetOrderedInputPinNames()[1]=="Pose")
+        assert(node:GetOrderedInputPinNames()[1]=="a")
         local m=Instance.new("Model")
         local a,b=Instance.new("Part",m),Instance.new("Part",m)
         b.Name="Head"
         j.Name,j.Part0,j.Part1,j.Parent="Neck",a,b,m
         local rig=Instance.new("AnimationRigData")
         assert(rig:LoadFromModel(m) and rig:GetNames()[1]=="Head")
+        local copy=rig:Clone()
+        assert(copy:GetNames()[1]=="Head","clone lost joint names")
+        b.Name="Renamed"
+        j.C0=CFrame.new(1,2,3)
+        assert(rig:LoadFromModel(m))
+        assert(copy:GetNames()[1]=="Head" and rig:GetNames()[1]=="Renamed")
+        assert(copy:GetPreTransforms()[1]==CFrame.identity)
+        assert(rig:GetPreTransforms()[1]==j.C0)
+        copy:GetNames()[1]="Modified"
+        rig:Destroy()
+        assert(copy:GetNames()[1]=="Head")
     "#,
     )
     .exec()

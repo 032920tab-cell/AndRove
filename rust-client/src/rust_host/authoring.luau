@@ -122,11 +122,13 @@ end
 local defaults={GraphOutput={"Pose"},SpeedNode={"Pose"},MaskNode={"Pose"},OverNode={"Base","Overlay"},AddNode={"Base","Additive"},SubtractNode={"Base","Subtractive"}}
 local function pins(node)
     local s=internal(node)
-    if s.kind~=node.NodeType then
-        s.kind=node.NodeType
-        s.pins=table.clone(defaults[s.kind.Name] or {})
+    local kind=node.NodeType
+    -- Clones share authored snapshots. Replace the entire snapshot on edit
+    -- so a node type change cannot reset another node's ordered inputs.
+    if not s.pins or s.pins.kind~=kind then
+        s.pins={kind=kind,names=defaults[kind.Name] or {}}
     end
-    return s.pins
+    return s.pins.names
 end
 function M.GetOrderedInputPinNames(node) return table.clone(pins(node)) end
 function M.SetOrderedInputPinNames(node,list)
@@ -140,7 +142,10 @@ function M.SetOrderedInputPinNames(node,list)
         nextPins[i],seen[name]=name,true
         changed=changed or old[i]~=name
     end
-    if changed then internal(node).pins=nextPins; fire(node,"InputPinsChanged") end
+    if changed then
+        internal(node).pins={kind=node.NodeType,names=nextPins}
+        fire(node,"InputPinsChanged")
+    end
 end
 function M.AddInputPin(node,pin)
     local list=M.GetOrderedInputPinNames(node)

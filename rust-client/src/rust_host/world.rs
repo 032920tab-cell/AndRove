@@ -8578,6 +8578,8 @@ pub fn clone_instance_tree(
             Some("Script" | "LocalScript" | "ModuleScript") => None,
             Some("HapticEffect") => Some("waveform"),
             Some("FeatureMatchingTable") => Some("features"),
+            Some("AnimationRigData") => Some("rig"),
+            Some("AnimationNodeDefinition") => Some("pins"),
             _ => continue,
         };
         if let Some(key) = key {
