@@ -273,6 +273,44 @@ impl Selector {
     pub fn origin(&self, i: u16) -> f64 {
         self.origins[i as usize].get()
     }
+    pub fn timed(&self) -> bool {
+        self.sequence.is_some() || self.gates.is_some()
+    }
+
+    // Probe a boundary without committing a transition or consuming a
+    // random pick. A sibling may need a shorter segment than this node.
+    pub fn preview(
+        &self,
+        g: &GraphSource,
+        b: &Blend,
+        params: Option<&mlua::Table>,
+        start: f64,
+        delta: f64,
+        clips: &HashMap<String, Rc<animation_clip::Clip>>,
+    ) -> f64 {
+        let old = self.state.get();
+        let rng = self
+            .sequence
+            .as_ref()
+            .and_then(|s| s.random.as_ref())
+            .map(|r| (&r.rng, r.rng.get()));
+        let mut origin = None;
+        let part = self.advance(g, b, params, start, delta, clips, &mut origin);
+        if let Some((i, at)) = origin {
+            self.origins[i].set(at);
+        }
+        if let Some((rng, value)) = rng {
+            rng.set(value);
+        }
+        self.state.set(old);
+        part
+    }
+
+    pub fn handing_off(&self, input: usize) -> bool {
+        let s = self.state.get();
+        s.boundary && s.current == Some(input)
+    }
+
     pub fn step(
         &self,
         g: &GraphSource,
@@ -281,6 +319,18 @@ impl Selector {
         start: f64,
         delta: f64,
         clips: &HashMap<String, Rc<animation_clip::Clip>>,
+    ) -> f64 {
+        self.advance(g, b, params, start, delta, clips, &mut None)
+    }
+    fn advance(
+        &self,
+        g: &GraphSource,
+        b: &Blend,
+        params: Option<&mlua::Table>,
+        start: f64,
+        delta: f64,
+        clips: &HashMap<String, Rc<animation_clip::Clip>>,
+        origin: &mut Option<(usize, f64)>,
     ) -> f64 {
         let mut s = self.state.get();
         let mut consumed = delta;
@@ -441,7 +491,7 @@ impl Selector {
             s.age = 0.;
             if let Some(i) = next {
                 let (rate, bias) = g.clock(b.stops[i].2);
-                self.origins[i].set(start * rate + bias);
+                *origin = Some((i, self.origins[i].replace(start * rate + bias)));
             }
         }
         s.before = s.age;
@@ -482,12 +532,12 @@ impl Selector {
     pub fn started(&self) -> bool {
         self.state.get().started
     }
-    pub fn event(&self, input:usize, at:f64) -> Option<(bool,bool)> {
+    pub fn event(&self, input: usize, at: f64) -> Option<(bool, bool)> {
         let s = self.state.get();
         if s.current == Some(input) {
-            Some((s.started,self.audible(0,at)))
+            Some((s.started, self.audible(0, at)))
         } else if s.previous == Some(input) {
-            Some((false,self.audible(1,at)))
+            Some((false, self.audible(1, at)))
         } else {
             None
         }

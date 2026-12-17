@@ -264,12 +264,13 @@ pub(super) struct Blend {
 impl Blend {
     // For a layered selector the window stores the first layer index;
     // its clock driver identifies the individual input within that group.
-    pub fn nested_event(&self,w:ClipWindow,at:f64) -> Option<(bool,bool)> {
+    pub fn nested_event(&self,w:ClipWindow,at:f64) -> Option<(bool,bool,bool)> {
         let start = w.selection? as usize;
         let nested = self.layers.as_ref()?.get(start)?.nested.as_ref()?;
         let selector = nested.source.blend.as_ref()?.selector.as_ref()?;
         let input = w.driver?.checked_sub(self.stops[start].2.driver?)?;
-        selector.event(input as usize,at*nested.rate.get().abs())
+        let (started,audible) = selector.event(input as usize,at*nested.rate.get().abs())?;
+        Some((started,audible,selector.handing_off(input as usize)))
     }
     pub fn selects(&self) -> bool { self.selector.is_some() }
     pub fn selection_started(&self) -> bool { self.selector.as_ref().is_some_and(|s| s.started()) }
@@ -418,14 +419,30 @@ impl GraphSource {
     }
 
     pub fn pending_selection(&self) -> bool {
-        self.blend.as_ref().is_some_and(|b| b.pending_selection())
+        self.blend.as_ref().is_some_and(|b| b.pending_selection() ||
+            b.layers.iter().flatten().any(|l| l.nested.as_ref().is_some_and(|n|
+                n.source.blend.as_ref().is_some_and(|child| child.pending_selection()))))
     }
 
     pub fn step_nodes(&self, position:f64, delta:f64, params:Option<&mlua::Table>,
         clips:&HashMap<String,Rc<animation_clip::Clip>>) -> f64 {
         let Some(b)=&self.blend else { return delta };
+        let mut delta = delta;
         if let Some(layers) = &b.layers {
             let t = self.offset.get()+position;
+            for layer in layers.iter() {
+                let Some(n) = &layer.nested else { continue };
+                let child = n.source.blend.as_ref().unwrap();
+                let Some(selector) = child.selector.as_ref().filter(|s| s.timed()) else { continue };
+                let parent = n.parent.map_or(1.,|i| b.speeds[i as usize].clock.get().0);
+                let rate = n.scale * parent * n.source.rate(params,clips);
+                let span = delta*rate;
+                let local = n.time.get();
+                if span <= 0. || !(local+span).is_finite() { continue; }
+                n.source.prepare_clock(local,params);
+                let part = selector.preview(&n.source,child,params,local,span,clips);
+                if part > 0. && part < span { delta = part/rate; }
+            }
             for (start,layer) in layers.iter().enumerate() {
                 if let Some(s) = &layer.gesture {
                     let (_,id,w) = &b.stops[start];
@@ -746,7 +763,8 @@ impl LocalGraph {
                     };
                     ("Base","OneShot",sign)
                 }
-                "Blend1DNode" | "Blend2DNode" | "SelectNode" => {
+                "Blend1DNode" | "Blend2DNode" | "SelectNode" | "PrioritySelectNode" |
+                "SequenceNode" | "RandomSequenceNode" => {
                     composite = true;
                     let mut source = self.compile_source(current,true)?;
                     let blend = source.blend.as_mut()?;

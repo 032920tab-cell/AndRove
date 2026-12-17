@@ -646,7 +646,12 @@ fn sequence_graph(player:bool,gated:bool) -> (Lua,WorldRef) {
 }
 
 fn sequence_setup(player:bool,gated:bool,seed:Option<i32>) -> (Lua,WorldRef) {
+    sequence_layers(player,gated,seed,false)
+}
+
+fn sequence_layers(player:bool,gated:bool,seed:Option<i32>,layered:bool) -> (Lua,WorldRef) {
             let (lua,ctx)=setup();
+            lua.globals().set("layered",layered).unwrap();
             lua.globals().set("randomSeed",seed).unwrap();
             lua.globals().set("gated",gated).unwrap();
             lua.globals().set("player",player).unwrap();
@@ -687,6 +692,14 @@ fn sequence_setup(player:bool,gated:bool,seed:Option<i32>) -> (Lua,WorldRef) {
                         input:SetAttribute("TransitionOverrideDuration",.5)
                     end
                 end
+                if layered then
+                    local base=node("ClipNode")
+                    base:SetAttribute("AnimationId","Base")
+                    local add=node("AddNode")
+                    wire(add,"Base",base)
+                    wire(add,"Additive",s)
+                    s=add
+                end
                 wire(node("GraphOutput"),"Pose",s)
                 local id=game:GetService("AnimationClipProvider"):RegisterAnimationClip(g)
                 if player then
@@ -705,6 +718,7 @@ fn sequence_setup(player:bool,gated:bool,seed:Option<i32>) -> (Lua,WorldRef) {
                 end
             "#).exec().unwrap();
             step(&lua,&ctx,0.);
+            if layered { complete(&lua,"Base",clip(2.)); }
             for (name,x,length) in [("A",2.,0.5),("B",4.,1.),("C",12.,2.)] {
                 let mut data=clip(x);
                 data["length"]=json!(length);
@@ -718,6 +732,27 @@ fn sequence_setup(player:bool,gated:bool,seed:Option<i32>) -> (Lua,WorldRef) {
                 complete(&lua,name,data);
             }
             (lua,ctx)
+}
+
+#[test]
+fn layered_sequence_splits_time_without_restarting_siblings() {
+    for player in [false,true] {
+        for split in [false,true] {
+            let (lua,ctx)=sequence_layers(player,false,None,true);
+            if split {
+                for _ in 0..14 { step(&lua,&ctx,0.125); }
+            } else { step(&lua,&ctx,1.75); }
+            lua.load("assert(math.abs(joint.Transform.X-3.25)<.001,tostring(joint.Transform.X))").exec().unwrap();
+            if !player {
+                let sched=lua.app_data_ref::<scheduler::SchedulerRef>().unwrap().clone();
+                scheduler::step(&lua,&sched,std::time::Instant::now(),std::time::Duration::from_secs(1));
+                lua.load(r#"
+                    assert(table.concat(edges,",")=="A+,A-,B+,B-,C+",table.concat(edges,","))
+                    assert(table.concat(marks,",")=="A,B,C",table.concat(marks,","))
+                "#).exec().unwrap();
+            }
+        }
+    }
 }
 
 #[test]
@@ -742,8 +777,8 @@ fn sequence_hands_off_start_markers_at_the_exact_boundary() {
 
 #[test]
 fn random_sequence_seed_play_count_and_weight_filter_survive_frame_splits() {
-    let run=|seed,small| {
-        let (lua,ctx)=sequence_setup(false,false,Some(seed));
+    let run=|seed,small,layered| {
+        let (lua,ctx)=sequence_layers(false,false,Some(seed),layered);
         let sched=lua.app_data_ref::<scheduler::SchedulerRef>().unwrap().clone();
         let play=|| {
             if small { for _ in 0..144 { step(&lua,&ctx,0.125); } }
@@ -759,9 +794,11 @@ fn random_sequence_seed_play_count_and_weight_filter_survive_frame_splits() {
         assert_eq!(play(),events);
         events
     };
-    let first=run(42,false);
-    assert_eq!(first,run(42,true));
-    assert_ne!(first,run(17,false));
+    let first=run(42,false,false);
+    assert_eq!(first,run(42,true,false));
+    assert_eq!(first,run(42,true,true));
+    assert_eq!(first,run(42,false,true));
+    assert_ne!(first,run(17,false,false));
 }
 
 #[test]
@@ -799,8 +836,11 @@ fn sequence_node_crosses_clips_in_pin_order_and_holds_last_input() {
 
 #[test]
 fn priority_select_uses_pin_order_and_interrupt_gates() {
-    for (gate,split,fast) in [("Always",false,false),("Trigger",false,false),("Finished",true,false),("Finished",false,false),("Finished",false,true)] {
+    for (gate,split,fast,layered) in [("Always",false,false,false),("Trigger",false,false,false),
+        ("Finished",true,false,false),("Finished",false,false,false),("Finished",false,true,false),
+        ("Finished",false,true,true),("Trigger",false,false,true)] {
         let (lua,ctx)=setup();
+        lua.globals().set("layered",layered).unwrap();
         lua.globals().set("gate",gate).unwrap();
         lua.globals().set("fast",fast).unwrap();
         lua.load(r#"
@@ -835,11 +875,20 @@ fn priority_select_uses_pin_order_and_interrupt_gates() {
             fallback:SetAttribute("TransitionOverrideInterruptible",Enum.AnimationNodeInterruptible[gate])
             condition(fallback,"InterruptibleTrigger","Free")
             condition(wire(s,"Jump",jump),"Trigger","Jumping")
+            if layered then
+                local add=node("AddNode")
+                local base=node("ClipNode")
+                base:SetAttribute("AnimationId","base")
+                wire(add,"Base",base)
+                wire(add,"Additive",s)
+                s=add
+            end
             wire(node("GraphOutput"),"Pose",s)
             m=load(game:GetService("AnimationClipProvider"):RegisterAnimationClip(g))
             m.Looped=true
             m:Play(0)
         "#).exec().unwrap();
+        if layered { complete(&lua,"base",clip(0.)); }
         complete(&lua,"walk",clip(4.));
         complete(&lua,"jump",clip(12.));
         let check=|dt,x:f64| {
