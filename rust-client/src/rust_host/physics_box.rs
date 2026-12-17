@@ -68,6 +68,74 @@ pub(super) fn clip(poly: &mut [V; 10], count: usize, normal: V, limit: f64) -> u
     len
 }
 
+// Remove previously covered portions of coplanar convex supports. A
+// triangle minus another triangle splits into at most three convex
+// strips. Triangulate each strip before the next subtraction so the
+// clipping scratch stays bounded, even for repeated overlapping hulls.
+fn unique_support(
+    mesh: &geometry::FixedGeometry, point: V, normal: V,
+) -> Option<Vec<[V;3]>> {
+    let mut covered = Vec::new();
+    let mut result = Vec::new();
+    let mut pending = Vec::new();
+    let mut next = Vec::new();
+    let mut budget = 65536usize;
+    for tri in mesh.contact_triangles(point,normal) {
+        let local = tri.map(|p| sub3(p,point));
+        pending.push(local);
+        for planes in &covered {
+            if pending.is_empty() { break; }
+            budget = budget.checked_sub(pending.len())?;
+            for fragment in pending.drain(..) {
+                let planes: &[(V,f64);3] = planes;
+                if planes.iter().any(|&(axis,d)|
+                    fragment.iter().all(|&v| dot3(axis,v) >= d-1e-10))
+                {
+                    next.push(fragment);
+                    continue;
+                }
+                let mut inside = [[0.;3];10];
+                inside[..3].copy_from_slice(&fragment);
+                let mut count = 3;
+                for &(axis,d) in planes {
+                    let mut outside = inside;
+                    let len = clip(&mut outside,count,scale3(axis,-1.),-d);
+                    for i in 2..len {
+                        let [a,b,c] = [outside[0],outside[i-1],outside[i]];
+                        if dot3(normal,cross3(sub3(b,a),sub3(c,a))).abs()>1e-12 {
+                            next.push([a,b,c]);
+                        }
+                    }
+                    count = clip(&mut inside,count,axis,d);
+                    if count < 3 { break; }
+                }
+                if next.len()>4096 { return None; }
+            }
+            std::mem::swap(&mut pending,&mut next);
+        }
+        if pending.is_empty() { continue; }
+        if result.len()+pending.len()>4096 { return None; }
+        result.extend(pending.drain(..).map(|tri| tri.map(|p| add3(p,point))));
+        covered.push(std::array::from_fn(|i| {
+            let a = local[i];
+            let mut axis = normalize3(cross3(sub3(local[(i+1)%3],a),normal));
+            if dot3(axis,sub3(local[(i+2)%3],a))>0. { axis = scale3(axis,-1.); }
+            (axis,dot3(axis,a))
+        }));
+    }
+    Some(result)
+}
+
+fn support_triangles(mesh: &geometry::FixedGeometry, point: V, normal: V)
+    -> impl Iterator<Item=[V;3]> + '_
+{
+    let compound = mesh.compound_hulls();
+    let unique = compound.then(|| unique_support(mesh,point,normal)).flatten();
+    unique.into_iter().flatten().chain(
+        (!compound).then(|| mesh.contact_triangles(point,normal)).into_iter().flatten()
+    )
+}
+
 // Intersect the coplanar support triangles, keeping disconnected pieces
 // separate. The pressure centroid may lie in the gap between two feet.
 pub(super) fn mesh_pair_face(source:&geometry::FixedGeometry,target:&geometry::FixedGeometry,
@@ -83,7 +151,7 @@ pub(super) fn translated_mesh_pair_face(
 ) -> summaries::Face {
     let fallback=summaries::Face{point,normal,area:0.,length:0.};
     let mut fixed=Vec::new();
-    for tri in target.contact_triangles(point,normal) {
+    for tri in support_triangles(target,point,normal) {
         if fixed.len()>=4096 {return fallback;}
         fixed.push(tri.map(|p|sub3(p,point)));
     }
@@ -92,7 +160,7 @@ pub(super) fn translated_mesh_pair_face(
     let mut area=0.;
     let mut moment=[0.;3];
     let start_point = sub3(point,translation);
-    for tri in source.contact_triangles(start_point,scale3(normal,-1.)) {
+    for tri in support_triangles(source,start_point,scale3(normal,-1.)) {
         let tri=tri.map(|p|sub3(p,start_point));
         if tri.iter().any(|&p|dot3(p,normal).abs()>2e-6) {continue;}
         if budget<fixed.len() {return fallback;}
@@ -139,7 +207,7 @@ pub(super) fn mesh_face(
         area: 0.,
         length: 0.,
     };
-    let triangles = mesh.contact_triangles(point, normal);
+    let triangles = support_triangles(mesh, point, normal);
     let half = scale3(part.size, 0.5);
     if part.shape == 2 && dot3(col0(&part.rotation), normal).abs() < 4e-6 {
         return drum::mesh_side(part, normal, triangles).unwrap_or(fallback);
@@ -215,6 +283,35 @@ pub(super) fn mesh_face(
         normal: n,
         area,
         length: 0.,
+    }
+}
+
+#[test]
+fn overlapping_supports_count_shared_area_once_in_either_order() {
+    let rect = |lo:f64, hi:f64, y:f64| (0..8).map(|i| [
+        if i&1==0 {lo} else {hi}, if i&2==0 {0.} else {y},
+        if i&4==0 {-1.} else {1.},
+    ]).collect::<Vec<_>>();
+    let feet = geometry::FixedGeometry::from_hulls(vec![
+        rect(-3.,1.,1.),rect(-1.,2.,1.),rect(-3.,1.,1.),
+    ]);
+    let deck = geometry::FixedGeometry::from_hulls(vec![
+        rect(-2.,1.,-1.),rect(0.,3.,-1.),
+    ]);
+    // Union of the feet spans [-3,2], deck spans [-2,3].
+    for (shape,expected) in [(1,4.),(2,std::f64::consts::PI)] {
+        let part = geometry::PosedPrimitive {
+            position:[0.,1.,0.], size:[2.;3], shape,
+            rotation:[0.,-1.,0.,1.,0.,0.,0.,0.,1.],
+        };
+        let face = mesh_face(&part,&deck,[0.;3],[0.,1.,0.]);
+        assert!((face.area-expected).abs()<1e-7,"shape {shape}: {}",face.area);
+        assert!(len3(face.point)<1e-7);
+    }
+    for (a,b,n) in [(&feet,&deck,[0.,1.,0.]),(&deck,&feet,[0.,-1.,0.])] {
+        let face = mesh_pair_face(a,b,[1.,0.,0.],n);
+        assert!((face.area-8.).abs()<1e-8, "area {}",face.area);
+        assert!(len3(face.point)<1e-8, "{:?}",face.point);
     }
 }
 
