@@ -4,11 +4,17 @@
 //! the local Luau runtime and commits the plan after successful acknowledgments.
 //! It never treats local input as server movement.
 
-use serde_json::{json, Map, Value};
+use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
-const KEY_CODES: &str = include_str!("../../ui/keyboard-codes.json");
+static KEY_CODES: LazyLock<BTreeSet<&'static str>> = LazyLock::new(|| {
+    let mapping: BTreeMap<&str, &str> =
+        serde_json::from_str(include_str!("../../ui/keyboard-codes.json"))
+            .expect("invalid bundled keyboard code table");
+    mapping.into_values().collect()
+});
 const DEFAULT_TTL: Duration = Duration::from_secs(2);
 const MOVE_TTL: Duration = Duration::from_millis(650);
 
@@ -344,6 +350,12 @@ impl InputBridge {
             response: json!({"ok":true,"values":[],"state":"accepted_local_only","server_movement_confirmed":false}),
             next,
         })
+    }
+
+    /// Avoid cloning held controls and the cached browser request on every tick.
+    pub(crate) fn expiry_due(&self, now: Instant) -> bool {
+        self.deadline.is_some_and(|deadline| now >= deadline)
+            || (self.moving && self.move_deadline.is_some_and(|deadline| now >= deadline))
     }
 
     pub fn plan_expiry(&self, now: Instant, own_humanoid: Option<bool>) -> InputPlan {
@@ -790,9 +802,7 @@ fn validate_event(event: &Value) -> Result<(), InputError> {
             .get("key_code")
             .and_then(Value::as_str)
             .ok_or_else(|| InputError("Invalid keyboard key".into()))?;
-        let codes: Map<String, Value> = serde_json::from_str(KEY_CODES)
-            .map_err(|_| InputError("Keyboard code table unavailable".into()))?;
-        if !codes.values().any(|v| v.as_str() == Some(key)) {
+        if !KEY_CODES.contains(key) {
             return Err(InputError("Invalid keyboard key".into()));
         }
     }
@@ -1021,7 +1031,10 @@ mod tests {
             .plan_keyboard(&event, now + Duration::from_millis(1))
             .unwrap();
         bridge.commit(p);
-        let p = bridge.plan_keyboard_expiry(now + Duration::from_secs(3));
+        let deadline = now + DEFAULT_TTL + Duration::from_millis(1);
+        assert!(!bridge.expiry_due(deadline - Duration::from_nanos(1)));
+        assert!(bridge.expiry_due(deadline));
+        let p = bridge.plan_keyboard_expiry(deadline);
         assert_eq!(p.actions.len(), 2);
         assert!(
             matches!(&p.actions[0],OwnerAction::InputEvents(events) if events[0]["phase"]=="cancel")
@@ -1056,11 +1069,15 @@ mod tests {
         let p = bridge.plan_movement(&req, now, Some(true)).unwrap();
         assert_eq!(p.response["server_movement_confirmed"], false);
         bridge.commit(p);
-        let p = bridge.plan_expiry(now + Duration::from_millis(700), Some(true));
+        assert!(!bridge.expiry_due(now));
+        assert!(bridge.expiry_due(now + MOVE_TTL));
+        let p = bridge.plan_expiry(now + MOVE_TTL, Some(true));
         assert_eq!(p.actions.len(), 1);
         assert!(
             matches!(&p.actions[0],OwnerAction::ExecuteLocalLuau{source,..} if source.contains("if h and h.Parent==c") && source.contains("Vector3.new(0,0,0)"))
         );
+        bridge.commit(p);
+        assert!(!bridge.expiry_due(now + MOVE_TTL));
     }
     #[test]
     fn movement_arbitration_rejects_second_active_display_and_normalizes() {

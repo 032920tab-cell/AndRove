@@ -268,8 +268,11 @@ impl SessionUi {
         if self.closing {
             return Err("The local session has closed".into());
         }
-        let expiry = self.input.plan_expiry(Instant::now(), self.own_humanoid);
-        self.apply_plan(expiry)?;
+        let now = Instant::now();
+        if self.input.expiry_due(now) {
+            let expiry = self.input.plan_expiry(now, self.own_humanoid);
+            self.apply_plan(expiry)?;
+        }
         self.runtime.poll()
     }
 
@@ -281,5 +284,71 @@ impl SessionUi {
             self.closing = true;
         }
         Ok(json!({"ok":true,"values":[],"closed":true,"live_game_session":false}))
+    }
+}
+
+#[cfg(all(test, feature = "rust-host"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn browser_devices_reach_luau_before_and_after_service_lookup() -> Result<(), String> {
+        let snapshot = json!({
+            "version":1,"sequence":0,"services":{"Workspace":"ws"},
+            "nodes":[
+                {"id":"game","name":"game","class_name":"DataModel","parent":null,"properties":{}},
+                {"id":"ws","name":"Workspace","class_name":"Workspace","parent":"game","properties":{}}
+            ]
+        });
+        let mut ui = SessionUi::new(Runtime::new(snapshot, 64)?)?;
+        let client = "browser_client_12345";
+        let attached = ui.dispatch(UiOperation::Keyboard,
+            json!({"action":"attach","client_id":client,"sequence":1}))?;
+        let send = |ui: &mut SessionUi, seq: u32, events: Value| -> Result<(), String> {
+            ui.dispatch(UiOperation::Keyboard, json!({
+                "action":"events","client_id":client,"lease":attached["lease"],
+                "sequence":seq,"events":events
+            }))?;
+            ui.tick()?;
+            Ok(())
+        };
+        send(&mut ui, 2, json!([
+            {"input_type":"Gamepad2","phase":"connect"},
+            {"input_type":"Gamepad2","phase":"begin","key_code":"ButtonA","position":[0,0,1]}
+        ]))?;
+        ui.runtime.execute_control(r#"
+            local u = game:GetService("UserInputService")
+            assert(u.GamepadEnabled and u:IsGamepadButtonDown(Enum.UserInputType.Gamepad2, Enum.KeyCode.ButtonA), "early pad")
+            local finger
+            u.TouchStarted:Connect(function(i) finger = i end)
+            u.TouchMoved:Connect(function(i)
+                _G.moved = finger == i and i.Delta == Vector3.new(5,2,0)
+            end)
+            u.TouchEnded:Connect(function(i)
+                _G.cancelled = finger == i and i.UserInputState == Enum.UserInputState.Cancel
+            end)
+        "#.into(), 50)?;
+        send(&mut ui, 3, json!([
+            {"input_type":"Touch","pointer_id":3,"phase":"begin","position":[20,30]}
+        ]))?;
+        send(&mut ui, 4, json!([
+            {"input_type":"Touch","pointer_id":3,"phase":"change","position":[25,32]}
+        ]))?;
+        ui.runtime.execute_control(r#"
+            assert(game:GetService("UserInputService").TouchEnabled, "touch capability")
+            assert(_G.moved, "touch delta or identity")
+        "#.into(), 50)?;
+        ui.dispatch(UiOperation::Keyboard, json!({
+            "action":"detach","client_id":client,"lease":attached["lease"],"sequence":5
+        }))?;
+        ui.tick()?;
+        ui.runtime.execute_control(r#"
+            local u = game:GetService("UserInputService")
+            assert(_G.cancelled, "touch cancellation")
+            assert(not u.TouchEnabled and not u.GamepadEnabled, "device restore")
+            assert(not u:IsGamepadButtonDown(Enum.UserInputType.Gamepad2, Enum.KeyCode.ButtonA), "stuck button")
+        "#.into(), 50)?;
+        ui.close()?;
+        Ok(())
     }
 }
