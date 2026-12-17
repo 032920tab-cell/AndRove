@@ -44,11 +44,13 @@ type StateRef = Rc<RefCell<State>>;
 struct States(HashMap<usize, (Weak<RefCell<World>>, StateRef)>);
 
 fn reference(value: &Json) -> Option<String> {
+    reference_str(value).map(str::to_owned)
+}
+fn reference_str(value: &Json) -> Option<&str> {
     value
         .get("$ref")
         .and_then(Json::as_str)
         .or_else(|| value.as_str())
-        .map(str::to_owned)
 }
 fn character(node: &Node) -> Option<String> {
     world::node_property(node, "Character")
@@ -372,12 +374,48 @@ pub(super) fn prepare(
     let mut players = state.borrow().players.clone();
     let service = ctx.borrow().services.get("Players").cloned();
     let mut parents = HashMap::new();
+    // The shared record is the *final* state of this receipt. Only inherit
+    // fields that a later action cannot have supplied or replaced.
+    let mut later_writes = HashMap::new();
+    if shared.is_some() && actions.iter().any(|a| {
+        fresh(a) && a["kind"] == "create" && a["node"]["class_name"] == "Player"
+    }) {
+        for (index, action) in actions.iter().enumerate().filter(|(_, a)| fresh(a)) {
+            match action["kind"].as_str() {
+                Some("create") => {
+                    if let Some(id) = action["node"]["id"].as_str() {
+                        if action["node"]["class_name"] == "Player" || later_writes.contains_key(id) {
+                            later_writes.insert(id, [index; 3]);
+                        }
+                    }
+                }
+                Some("set" | "set_property") => {
+                    let Some(id) = action["id"].as_str() else { continue };
+                    if let Some(writes) = later_writes.get_mut(id) {
+                        for (slot, key) in writes.iter_mut().zip(std::iter::once("Character").chain(APPEARANCE_FLAGS)) {
+                            if field(action, key).is_some() {
+                                *slot = index;
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
     let create_field = |index: usize, a: &Json, key: &str| {
         let node = &a["node"];
         if let Some(value) = node["properties"].get(key) {
             return Some(value.clone());
         }
-        if let Some(projected) = shared.and_then(|view| view.lookup_node(node["id"].as_str()?)) {
+        let id = node["id"].as_str()?;
+        let slot = match key {
+            "Character" => 0,
+            "InternalCharacterAppearanceLoaded" => 1,
+            _ => 2,
+        };
+        let safe = later_writes.get(id).is_none_or(|writes| writes[slot] <= index);
+        if let Some(projected) = shared.filter(|_| safe).and_then(|view| view.lookup_node(id)) {
             if projected.has_property(key) {
                 return projected.property(key).ok().flatten();
             }
@@ -401,7 +439,7 @@ pub(super) fn prepare(
             actions
                 .iter()
                 .enumerate()
-                .filter(|(_, a)| a["kind"] == "create" && a["node"]["class_name"] == "Player")
+                .filter(|(_, a)| fresh(a) && a["kind"] == "create" && a["node"]["class_name"] == "Player")
                 .filter_map(|(i, a)| create_character(i, a)),
         )
     {
@@ -518,30 +556,33 @@ pub(super) fn prepare(
     }
     // A reflected lifecycle signal may accompany its state change. Use its
     // genuine arguments (including a supplied exit reason), but deliver once.
-    let mut indices = receipt.events.keys().copied().collect::<Vec<_>>();
-    indices.sort_unstable();
-    for index in indices {
-        for event in receipt.events.get_mut(&index).unwrap() {
-            if event.target.is_none() {
-                continue;
-            }
-            if let Some(action) = actions.iter().filter(|a| fresh(a)).find(|a| {
-                a["kind"] == "event"
-                    && a["id"].as_str() == Some(event.source.as_str())
-                    && a["name"].as_str() == Some(event.name)
-                    && a["arguments"]
-                        .as_array()
-                        .and_then(|v| v.first())
-                        .and_then(reference)
-                        == event.target
-                    && !receipt
-                        .consumed
-                        .contains(&a["sequence"].as_u64().unwrap_or(0))
-            }) {
-                event.explicit_args = action["arguments"].as_array().cloned();
-                receipt
-                    .consumed
-                    .insert(action["sequence"].as_u64().unwrap_or(0));
+    // Index only reflected lifecycle events; reverse traversal lets pop()
+    // pair repeated transitions in receipt order without copying argument lists.
+    if !receipt.events.is_empty() {
+        let mut reflected: HashMap<(&str, &str, &str), Vec<&Json>> = HashMap::new();
+        for row in actions.iter().rev().filter(|a| a["kind"] == "event" && fresh(a)) {
+            let Some(name @ ("PlayerAdded" | "PlayerRemoving" | "CharacterAdded" | "CharacterRemoving"))
+                = row["name"].as_str() else { continue };
+            let Some(source) = row["id"].as_str() else { continue };
+            let Some(target) = row["arguments"].as_array().and_then(|args| args.first()).and_then(reference_str)
+                else { continue };
+            reflected.entry((source, name, target)).or_insert_with(Vec::new).push(row);
+        }
+        if !reflected.is_empty() {
+            let mut ordered = receipt.events.iter_mut().collect::<Vec<_>>();
+            ordered.sort_unstable_by_key(|(index, _)| **index);
+            for (_, events) in ordered {
+                for event in events {
+                    let Some(target) = event.target.as_deref() else { continue };
+                    let key = (event.source.as_str(), event.name, target);
+                    let Some(rows) = reflected.get_mut(&key) else { continue };
+                    while let Some(row) = rows.pop() {
+                        if receipt.consumed.insert(row["sequence"].as_u64().unwrap_or(0)) {
+                            event.explicit_args = row["arguments"].as_array().cloned();
+                            break;
+                        }
+                    }
+                }
             }
         }
     }
@@ -645,4 +686,70 @@ pub(super) fn local_parent(
 
 pub(super) fn forget(lua: &Lua, ctx: &WorldRef, id: &str) {
     state(lua, ctx).borrow_mut().players.remove(id);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{engine_world_projection::ProjectionContext, engine_world_view::SharedWorldView};
+    use rove_client_core::{schema::Schema, world::WorldStore};
+    use serde_json::json;
+
+    #[test]
+    fn repeated_player_removals_pair_with_distinct_exit_reasons_in_order() {
+        let snapshot = json!({"version":1,"sequence":1,"services":{"Players":"players"},"nodes":[
+            {"id":"game","class_name":"DataModel","name":"game"},
+            {"id":"players","class_name":"Players","name":"Players","parent":"game"},
+            {"id":"p","class_name":"Player","name":"P","parent":"players"}
+        ]});
+        let actions = json!([
+            {"kind":"event","sequence":1,"id":"players","name":"PlayerRemoving","arguments":["p","stale"]},
+            {"kind":"set","sequence":2,"id":"p","fields":{"Parent":null}},
+            {"kind":"event","sequence":3,"id":"players","name":"PlayerRemoving","arguments":[{"$ref":"p"},"first"]},
+            {"kind":"set","sequence":4,"id":"p","fields":{"Parent":{"$ref":"players"}}},
+            {"kind":"set","sequence":5,"id":"p","fields":{"Parent":null}},
+            {"kind":"event","sequence":6,"id":"players","name":"PlayerRemoving","arguments":["p","second"]}
+        ]);
+        let ctx = Rc::new(RefCell::new(World::from_snapshot(&snapshot, None).unwrap()));
+        let lua = Lua::new();
+        let receipt = prepare(&lua, &ctx, actions.as_array().unwrap(), Some(1), None,
+            &world::EarlyFields::default());
+        assert_eq!(receipt.consumed, HashSet::from([3, 6]));
+        assert_eq!(receipt.events[&1][0].explicit_args.as_ref().unwrap()[1], "first");
+        assert_eq!(receipt.events[&4][0].explicit_args.as_ref().unwrap()[1], "second");
+    }
+
+    #[test]
+    fn projected_spawn_keeps_character_and_appearance_at_their_actual_sequence() {
+        let snapshot = json!({"version":1,"sequence":0,"services":{"Players":"players"},"nodes":[
+            {"id":"game","class_name":"DataModel","name":"game"},
+            {"id":"players","class_name":"Players","name":"Players","parent":"game"},
+            {"id":"avatar","class_name":"Model","name":"Avatar","parent":"game"}
+        ]});
+        let delta = json!({"version":1,"delta":true,"sequence":3,"actions":[
+            {"kind":"create","sequence":1,"node":{"id":"p","class_name":"Player","name":"P","parent":"players","properties":{}}},
+            {"kind":"set","sequence":2,"id":"p","fields":{"AppearanceDidLoad":true}},
+            {"kind":"set","sequence":3,"id":"p","fields":{"Character":{"$ref":"avatar"}}}
+        ]});
+        let schema = Schema {
+            version: 3, flags: 0, enums: vec![], classes: vec![], properties: vec![],
+            events: vec![], strings: vec![], names: vec![], lr_types: vec![],
+            parent_property_id: 0, decoded_bytes: 0,
+        };
+        let mut store = WorldStore::from_snapshot(&snapshot).unwrap();
+        store.apply_delta(&delta).unwrap();
+        let projection = ProjectionContext::new(&schema, Default::default()).unwrap();
+        let view = SharedWorldView::projected(store.view(), projection);
+        for shared in [None, Some(&view)] {
+            let ctx = Rc::new(RefCell::new(World::from_snapshot(&snapshot, None).unwrap()));
+            let lua = Lua::new();
+            let receipt = prepare(&lua, &ctx, delta["actions"].as_array().unwrap(), Some(0), shared,
+                &world::EarlyFields::default());
+            let names = |index| receipt.events.get(&index).into_iter().flatten()
+                .map(|e| e.name).collect::<Vec<_>>();
+            assert_eq!(names(0), ["PlayerAdded"]);
+            assert_eq!(names(2), ["property:Character", "CharacterAdded"]);
+            assert!(!receipt.next.as_ref().unwrap()["p"].appearance_loaded);
+        }
+    }
 }
