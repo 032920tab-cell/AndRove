@@ -1093,6 +1093,26 @@ fn geometry_overlap_checks_each_disconnected_surface_for_containment() {
 }
 
 #[test]
+fn indexed_nearby_hulls_keep_both_sides_and_clearance_margin() {
+    let stack = |offset: f64| FixedGeometry::from_hulls((0..256).map(|i| {
+        let x = 20.*i as f64 + if i == 127 { offset } else { offset*3. };
+        (0..8).map(|j| [
+            x + if j & 1 == 0 { -0.5 } else { 0.5 },
+            if j & 2 == 0 { -0.5 } else { 0.5 },
+            if j & 4 == 0 { -0.5 } else { 0.5 },
+        ]).collect()
+    }).collect());
+    let (a,b) = (stack(0.),stack(3.000001));
+    let mut work = 0;
+    let (left,right) = a.nearby_hulls(&b,2.000002,&mut work).unwrap();
+    let (left,right) = (left.unwrap(),right.unwrap());
+    assert_eq!((left.0.piece_count(),right.0.piece_count()),(1,1));
+    assert_eq!(left.0.bounds.low[0],2539.5);
+    assert!((right.0.bounds.low[0]-2542.500001).abs()<1e-8);
+    assert!(work < 256*256, "indexed search cost {work}");
+}
+
+#[test]
 fn remote_hulls_do_not_hide_a_crossed_edge_or_allow_a_blocked_exit() {
     let bar = |i: usize| {
         let (s,c) = (i as f64 * 0.07).sin_cos();
@@ -1124,6 +1144,18 @@ fn remote_hulls_do_not_hide_a_crossed_edge_or_allow_a_blocked_exit() {
     let blocked = FixedGeometry::from_hulls(pieces);
     let (_,n,depth) = part.hull_exit(&blocked).unwrap();
     assert!(length3(sub3(n,[0.,1.,0.]))<1e-6 && (depth-1.1).abs()<1e-6);
+
+    // Interleaved stacks share almost the same overall bounds, but the
+    // only near pair is at the base. Keep the initially clear blocker too.
+    let mut stack: Vec<_> = (1..96).map(|i| {
+        bar(i).into_iter().map(|v| add3(v,[0.,0.,10.])).collect()
+    }).collect();
+    stack.push(cube(0.85,0.3,0.4));
+    let stacked = FixedGeometry::from_hulls(stack);
+    for (a,b,sign) in [(&stacked,&blocked,1.),(&blocked,&stacked,-1.)] {
+        let (_,n,depth) = a.hull_exit(b).expect("interleaved stacks lost contact");
+        assert!(length3(sub3(n,[0.,sign,0.]))<1e-6 && (depth-1.1).abs()<1e-6);
+    }
 }
 
 #[test]
@@ -1542,6 +1574,45 @@ impl FixedGeometry {
         overlap(&self.0,&other.0,0.,&mut 0).ok()
     }
 
+    // Whole-body bounds don't prune interleaved compounds. Mark both
+    // sides of each nearby pair in one pass, retaining original order.
+    fn nearby_hulls(&self, target: &Self, margin: f64, work: &mut usize)
+        -> Option<(Option<Self>,Option<Self>)>
+    {
+        let Geometry::Hulls(left) = &self.0.geometry else { return None };
+        let Geometry::Hulls(right) = &target.0.geometry else { return None };
+        if left.len().max(right.len()) < 8 { return None; }
+        let mut index = PieceIndex::new(&self.0,&target.0,work).ok()?;
+        let mut keep_left = vec![false;left.len()];
+        let mut keep_right = vec![false;right.len()];
+        let mut bounds = Vec::with_capacity(right.len());
+        for hull in right {
+            charge(work,hull.len()).ok()?;
+            bounds.push(vertex_bounds(hull));
+        }
+        let (mut nl,mut nr) = (0,0);
+        for (i,hull) in left.iter().enumerate() {
+            charge(work,hull.len()).ok()?;
+            let area = vertex_bounds(hull);
+            if !area.overlaps(target.0.bounds,margin) { continue; }
+            for j in index.query(area,margin,right.len()) {
+                charge(work,1).ok()?;
+                if !area.overlaps(bounds[j],margin) { continue; }
+                nl += usize::from(!keep_left[i]);
+                nr += usize::from(!keep_right[j]);
+                keep_left[i] = true;
+                keep_right[j] = true;
+                if nl > left.len()/2 && nr > right.len()/2 { return None; }
+            }
+        }
+        let subset = |pieces: &[Vec<V3>], keep: Vec<bool>, count: usize| {
+            (count > 0 && count <= pieces.len()/2).then(|| Self::from_hulls(
+                pieces.iter().zip(keep).filter_map(|(h,k)| k.then(|| h.clone())).collect()
+            ))
+        };
+        Some((subset(left,keep_left,nl),subset(right,keep_right,nr)))
+    }
+
     // Find a separating translation along a target hull face. Test both
     // sides of the proposed contact against the entire compound: a face
     // may be an internal seam, or its plane may extend across an empty gap.
@@ -1554,23 +1625,7 @@ impl FixedGeometry {
         // Include the clearance probe as well as every possible blocker.
         // If no short exit exists, retry the full geometry on the same budget.
         const REACH: f64 = 2.;
-        let near = |body: &Self, other: &Self, work: &mut usize| {
-            let Geometry::Hulls(hulls) = &body.0.geometry else { return None };
-            if hulls.len() < 8 { return None; }
-            let mut kept = Vec::new();
-            for hull in hulls {
-                charge(work,hull.len()).ok()?;
-                if vertex_bounds(hull).overlaps(other.0.bounds,REACH + 2e-6) {
-                    kept.push(hull);
-                    if kept.len() > hulls.len()/2 { return None; }
-                }
-            }
-            if kept.is_empty() { return None; }
-            Some(Self::from_hulls(kept.into_iter().cloned().collect()))
-        };
-        let left = near(self,target,&mut work);
-        let right = near(target,self,&mut work);
-        if left.is_some() || right.is_some() {
+        if let Some((left,right)) = self.nearby_hulls(target,REACH + 2e-6,&mut work) {
             let a = left.as_ref().unwrap_or(self);
             let b = right.as_ref().unwrap_or(target);
             if let Some(hit) = a.hull_exit_within(b, REACH, &mut work) {
