@@ -2,6 +2,38 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { joinWatch } from "../src/lib/joinWatch.ts";
 
+test("a launch with no initial event recovers, never polls hidden tabs and expires", async () => {
+  let now = 0, visible = false;
+  const received: string[][] = [];
+  const watch = joinWatch(async () => ["first"], rows => received.push(rows),
+    () => false, () => now, () => visible);
+  watch.launched();
+  now = 5000;
+  await watch.check();
+  assert.deepEqual(received, []);
+  visible = true;
+  await watch.check();
+  assert.deepEqual(received, [["first"]]);
+  now = 30000;
+  await watch.check();
+  assert.equal(received.length, 1);
+});
+
+test("a new launch invalidates an older read but is not itself a worker snapshot", async () => {
+  let now = 0;
+  const pending = Promise.withResolvers<string[]>();
+  const received: string[][] = [];
+  const watch = joinWatch(() => pending.promise, rows => received.push(rows), () => true, () => now);
+  now = 5000;
+  const first = watch.check();
+  const revision = watch.revision();
+  watch.launched();
+  pending.resolve([]);
+  await first;
+  assert.equal(watch.revision(), revision);
+  assert.deepEqual(received, []);
+});
+
 test("a later worker event wins over a slow startup snapshot, including an empty list", () => {
   const watch = joinWatch(async () => [], () => {}, () => true);
   const before = watch.revision();

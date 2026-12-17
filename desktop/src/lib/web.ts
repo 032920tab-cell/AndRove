@@ -148,6 +148,21 @@ async function ensureSession(): Promise<string> {
   return session ?? startSession();
 }
 
+// Concurrent requests may all fail against the same expired session. Only
+// the first can replace it; a late failure must not discard its successor.
+async function renewSession(previous: string) {
+  if (session !== previous) return starting ?? ensureSession();
+  session = null;
+  const old = socket;
+  socket = null;
+  old?.close();
+  try {
+    return await startSession();
+  } finally {
+    if (listeners.size) connect();
+  }
+}
+
 // Public Roblox lookups are kept in this browser for a day, so repeat
 // searches never leave the device.
 const CACHE_KEY = "rove:web:cache";
@@ -182,19 +197,20 @@ export async function webCall<T>(cmd: string, args: Record<string, unknown>, ret
   if (r.status === 401 && !retried) {
     // The server erased this session (the tab was away too long): start a
     // new one with the saved accounts, then repeat the call.
-    session = null;
-    await startSession();
+    await renewSession(sid);
     return webCall<T>(cmd, args, true);
   }
   if (!reply.ok && !retried && typeof reply.error === "string" && /^Unknown command\b/.test(reply.error) && await nothingRunning(sid)) {
     // This session began before a server update and is still on the older copy of Rove's
     // server. With no client running, nothing is lost by starting a new session, which the
     // updated server takes; the saved accounts come along.
-    session = null;
-    await startSession();
+    await renewSession(sid);
     return webCall<T>(cmd, args, true);
   }
   if (!reply.ok) throw reply.error || "Something went wrong";
+  if (cmd === "launch" && sid === session) {
+    listeners.get("rove://launch-accepted")?.forEach(cb => cb(null));
+  }
   if (ttl) cachePut(cacheKey, reply.data);
   remember(cmd, args, reply.data);
   return reply.data as T;
@@ -255,7 +271,9 @@ function connect() {
   socket = ws;
   ws.onopen = async () => {
     try {
-      ws.send(JSON.stringify({ session: await ensureSession() }));
+      const sid = await ensureSession();
+      if (socket !== ws || session !== sid) return;
+      ws.send(JSON.stringify({ session: sid }));
       backoff = 800;
       // Events sent while the socket was down are gone: let listeners catch up.
       if (connectedBefore) listeners.get("rove://reconnected")?.forEach((cb) => cb(null));
@@ -265,6 +283,7 @@ function connect() {
     }
   };
   ws.onmessage = async (e) => {
+    if (socket !== ws) return;
     let msg: { event: string; payload?: unknown };
     try {
       msg = JSON.parse(e.data as string);
@@ -286,6 +305,7 @@ function connect() {
     listeners.get(msg.event)?.forEach((cb) => cb(msg.payload));
   };
   ws.onclose = () => {
+    if (socket !== ws) return;
     socket = null;
     const wait = backoff;
     backoff = Math.min(backoff * 1.7, 10000);
@@ -321,8 +341,7 @@ async function fileRequest(path: string, init: (sid: string) => RequestInit, ret
   const sid = await ensureSession();
   const r = await fetch(`${api()}${path}`, init(sid));
   if (r.status === 401 && !retried) {
-    session = null;
-    await startSession();
+    await renewSession(sid);
     return fileRequest(path, init, true);
   }
   return r;

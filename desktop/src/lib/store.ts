@@ -202,8 +202,11 @@ export const useStore = create<State>((set, get) => ({
     const watch = joinWatch<Instance>(
       async () => (await import("./web")).joinSnapshot(),
       receive,
-      () => !document.hidden && get().instances.some(i => !i.ended_at && !i.luau_ready && !i.sandbox),
+      () => get().instances.some(i => !i.ended_at && !i.luau_ready && !i.sandbox),
+      () => performance.now(),
+      () => !document.hidden,
     );
+    if (inWeb) await on("rove://launch-accepted", () => watch.launched());
     await on<Instance[]>("rove://instances", (list) => {
       watch.pushed();
       receive(list);
