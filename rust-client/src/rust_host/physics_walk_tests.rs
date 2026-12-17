@@ -2244,6 +2244,37 @@ fn fixed_ceiling_report_uses_sphere_impact_point_time_and_jump_velocity() {
 }
 
 #[test]
+fn moving_bank_lands_on_the_highest_supported_corner() {
+    for angle in [20, -20] {
+        run_after(&format!(r#"
+            workspace.Gravity=0
+            local bank=block(.9,20,0,.3,.2,8)
+            bank.CFrame=bank.CFrame*CFrame.Angles(math.rad({angle}),0,0)
+            bank.Anchored=false
+            bank.AssemblyLinearVelocity=v(0,12,0)
+            local n=bank.CFrame.UpVector
+            local z=math.sign(n.Z)*-.45
+            local y=20+(.1-z*n.Z)/n.Y
+            expectedTime=(22-y)/282
+            expectedPoint=v(.9,y+12*expectedTime,z)
+            root.CFrame=CFrame.new(0,25,0)
+            root.AssemblyLinearVelocity=v(0,-270,0)
+            h:Move(Vector3.zero,false)
+            root:BindToCollisionSummaries(function(rows)
+                for _,p in rows do if p.Part1==bank then first=first or p end end
+            end)
+            steps(1)
+            clearance=root.Position.Y-bank.Position.Y-(y-20)
+        "#),r#"
+            assert(first,"missed moving edge")
+            assert((first.Point-expectedPoint).Magnitude<.001,tostring(first.Point).." vs "..tostring(expectedPoint))
+            assert(math.abs(first.Time-expectedTime)<.00001,tostring(first.Time))
+            assert(math.abs(clearance-3)<.001,tostring(clearance))
+        "#);
+    }
+}
+
+#[test]
 fn landing_summary_follows_a_tilted_moving_deck_surface() {
     for speed in [3, -180, 180] {
         run_after(&format!(r#"

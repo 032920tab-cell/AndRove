@@ -517,14 +517,18 @@ impl Shapes {
                 let Some((t, normal)) = c.raycast(origin, [0.,-1.,0.], -delta[1]) else { continue };
                 let depth = -delta[1] - t;
                 let time = ((distance / length * -delta[1] - TOUCH_MARGIN) / -dy).clamp(0., 1.);
-                if normal[1] >= slope && depth > 0. && best.is_none_or(|old: Landing|
+                if normal[1] < slope || depth <= 0. { continue; }
+                if best.is_none_or(|old: Landing|
                     time < old.time || (time == old.time && depth > old.depth)) {
                     let mut bounds = p.bounds;
                     bounds.max[1] = end[1] + depth;
                     let point = add3(add3(start, offset), scale3(dir, distance));
                     best = Some(Landing { bounds, member: p.index, depth, time, point, normal: n });
                 }
-                break;
+                // A valid center support takes precedence on this piece.
+                // Otherwise the first corner in probe order may be downhill
+                // from another one that the rider crossed earlier.
+                if x == 0. && z == 0. { break; }
             }
         }
         best
