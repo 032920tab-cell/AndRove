@@ -228,7 +228,7 @@ impl Frame {
     // and both velocity origins back to the same instant before reporting.
     pub(super) fn swept_pair(
         &mut self, a: &SimulatedAssembly, b: &SimulatedAssembly, aid: &str, bid: &str,
-        fraction: f64, mut face: Face, surface_velocity: Option<[f64; 3]>,
+        fraction: f64, mut face: Face, surface_velocity: Option<[f64; 3]>, shared_fall: bool,
     ) {
         if !self.watched.contains(aid) && !self.watched.contains(bid) { return; }
         let end = self.time;
@@ -236,14 +236,20 @@ impl Frame {
         let rewind = |body: &SimulatedAssembly| {
             let mut offset = scale3(sub3(body.step_start, body.pos), remaining);
             let mut motion = Motion::of(body);
-            if let Some(walk) = body.walk.as_ref().filter(|w| w.fall_bend != 0. && self.substep > 0.) {
-                offset[1] -= walk.fall_bend * fraction * remaining;
-                motion.linear[1] -= 2. * walk.fall_bend * remaining / self.substep;
+            if let Some(walk) = body.walk.as_ref().filter(|w| w.arc_bend != 0. && self.substep > 0.) {
+                offset[1] -= walk.arc_bend * fraction * remaining;
+                motion.linear[1] -= 2. * walk.arc_bend * remaining / self.substep;
             }
             motion.translated(offset)
         };
         let ma = rewind(a);
-        let mb = rewind(b);
+        let mut mb = rewind(b);
+        if shared_fall && self.substep > 0. {
+            let bend = a.walk.as_ref().map_or(0., |walk| walk.arc_bend);
+            face.point[1] -= bend * fraction * remaining;
+            mb.center[1] -= bend * fraction * remaining;
+            mb.linear[1] -= 2. * bend * remaining / self.substep;
+        }
         // Face points are expressed relative to A's straight sweep, even
         // when its actual center follows an arc.
         face.point = add3(face.point, scale3(sub3(a.step_start, a.pos), remaining));

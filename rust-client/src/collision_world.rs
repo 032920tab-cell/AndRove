@@ -1532,6 +1532,12 @@ impl CollisionWorld {
             scratch.iter().map(|&i| (i, &self.colliders[i as usize])))
     }
 
+    pub(crate) fn moving_head(shape: &Collider, start: Vec3, linear: Vec3, bend: f64, radius: f64) -> Option<(f64, RayHit)> {
+        if linear[1] <= 0. { return None; }
+        let limit = (-linear[1] / (2. * bend)).min(1.);
+        Self::arc_hits(start, linear, bend, radius, limit, |n| n[1] < -1e-6, std::iter::once((0, shape)))
+    }
+
     pub(crate) fn moving_foot(shape: &Collider, start: Vec3, linear: Vec3, bend: f64, slope: f64) -> Option<(f64, RayHit)> {
         // A descending platform can initially outpace the rider. Start at
         // maximum separation so the curved-surface search stays monotone

@@ -189,8 +189,8 @@ impl ArcStep {
 
 pub(super) fn walker_bounds(body: &SimulatedAssembly, bounds: Aabb3) -> Aabb3 {
     let mut area = bounds.swept(sub3(body.step_start, body.pos));
-    if body.walk.is_some() {
-        area.max[1] += crate::humanoid_motion::HEAD_ABOVE_ROOT;
+    if let Some(walk) = &body.walk {
+        area.max[1] += crate::humanoid_motion::HEAD_ABOVE_ROOT - walk.arc_bend.min(0.) * 0.25;
     } else if traced(body) {
         for m in body.parts().filter(|m| m.can_collide) {
             if let Some(path) = sensor_bounds(body, m) { area.include(path); }

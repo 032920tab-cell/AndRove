@@ -63,6 +63,7 @@ pub(super) struct BodyHit {
     rotating: Option<([f64; 3], [f64; 3])>,
     pub time: f64,
     sphere_y: f64,
+    arc_bend: f64,
     normal: [f64; 3],
     depth: f64,
     member: usize,
@@ -82,6 +83,10 @@ impl PushBlock {
         rider.pos = sub3(rider.pos, self.offset);
         rider.lin_vel = sub3(rider.lin_vel, self.lost_velocity);
     }
+}
+
+fn shared_fall(object: &SimulatedAssembly) -> bool {
+    !object.grounded && !spin::traced(object) && (object.lin_vel[1] - object.freefall_y).abs() < 1e-7
 }
 
 impl BodyHit {
@@ -236,7 +241,7 @@ impl BodyHit {
         substep: f64,
         coupled: Option<(f64, &PushBlock)>,
     ) {
-        let Self { normal, depth, member, time, sphere_y, rotating } = self;
+        let Self { normal, depth, member, time, sphere_y, rotating, arc_bend } = self;
         let (id, touch) = object.contact_id(member);
         let (_, radius) = physics_walk::head_sphere(rider);
         let center = [rider.pos[0], sphere_y, rider.pos[2]];
@@ -244,7 +249,7 @@ impl BodyHit {
         if let Some(frame) = frame {
             frame.swept_pair(rider, object, &rider.root_id, id, time, summaries::Face {
                 point, normal, area: 0., length: 0.,
-            }, rotating.map(|(_, velocity)| velocity));
+            }, rotating.map(|(_, velocity)| velocity), normal[1] < -1e-6 && shared_fall(object));
         }
         if touch && rider.can_touch { insert_ordered_pair(contacts, &rider.root_id, id); }
         if matches!(coupled, Some((0., _))) { return; }
@@ -266,7 +271,12 @@ impl BodyHit {
         if rider.grounded { response[1] = 0.; }
         let inverse = 1. / object.mass + dot3(normal, response);
         let push = scale3(normal, -1. / object.mass);
-        let speed = dot3(sub3(rider.lin_vel, surface), normal);
+        let ballistic = arc_bend < 0. && substep > 0.;
+        let mut incoming = rider.lin_vel;
+        if ballistic {
+            incoming[1] -= 2. * arc_bend * (1. - time) / substep;
+        }
+        let speed = dot3(sub3(incoming, surface), normal);
         let torque = cross3(arm, normal);
         if speed < 0. && dot3(torque, torque) > 1e-16 {
             if let Some((ctx, _, _)) = limits { object.ensure_inertia(ctx); }
@@ -278,7 +288,7 @@ impl BodyHit {
         // A straight flight was integrated through the contact. Only the
         // remaining interval picks up the new linear and angular velocities.
         // Keep any initial penetration correction independent of the impulse.
-        let remaining = if split {
+        let remaining = if split || (ballistic && speed < 0.) {
             substep * (1. - time)
         } else if rotating.is_none() && object.ang_vel == [0.; 3]
             && speed < 0. && effective > inverse {
@@ -287,8 +297,8 @@ impl BodyHit {
         let impulse = coupled.map_or(-speed / effective, |(j, _)| j);
         let separation = if coupled.is_some() {
             impulse * substep * (1. - time)
-        } else if split {
-            -speed * remaining / effective
+        } else if split || ballistic {
+            (-speed).max(0.) * remaining / effective
         } else {
             (depth + speed * remaining) / inverse - speed * remaining / effective
         };
@@ -501,7 +511,7 @@ impl Shapes {
         let length = len3(delta);
         let dir = scale3(delta, 1. / length);
         let slope = rider.walk.as_ref()?.params.max_slope_cos;
-        let bend = rider.walk.as_ref()?.fall_bend;
+        let bend = rider.walk.as_ref()?.arc_bend;
         let mut linear = travel;
         linear[1] -= bend;
         let mut best = None;
@@ -573,6 +583,18 @@ impl Shapes {
         let mut area = Aabb3::from_center_extents(center, [radius; 3]);
         if sideways { area.min[1] = rider.pos[1] - rider.collision_half()[1]; }
         if sweep { area = area.swept(scale3(relative, -1.)); }
+        // Gravity cancels in the relative frame when both bodies fall
+        // freely. A driven roof, on the other hand, can hold its speed.
+        let bend = if shared_fall(object) { 0. } else { rider.walk.as_ref()?.arc_bend.min(0.) };
+        let mut start = sub3(center, relative);
+        start[1] -= bend * since * (1. - since);
+        let curve = bend * (1. - since).powi(2);
+        let mut linear = sub3(center, start);
+        linear[1] -= curve;
+        if curve < 0. && linear[1] > 0. {
+            let peak = (-linear[1] / (2. * curve)).min(1.);
+            area.max[1] = area.max[1].max(start[1] + radius + peak * (linear[1] + curve * peak));
+        }
         if spin::traced(object) && object.walk_target {
             let bottom = rider.pos[1] - rider.collision_half()[1] + radius;
             let height = (center[1] - bottom).max(0.);
@@ -587,7 +609,7 @@ impl Shapes {
                     if earliest.is_none_or(|old: BodyHit| hit.fraction < old.time) {
                         earliest = Some(BodyHit {
                             time: hit.fraction, normal: hit.normal, depth: hit.depth,
-                            member: index, sphere_y: hit.height, rotating: Some((hit.arm, hit.velocity)),
+                            member: index, sphere_y: hit.height, arc_bend: 0., rotating: Some((hit.arm, hit.velocity)),
                         });
                     }
                 }
@@ -617,9 +639,19 @@ impl Shapes {
                             // swept_pair expects the endpoint frame, before it
                             // rewinds both bodies to the contact fraction.
                             let sphere_y = y + relative[1];
-                            best = Some(BodyHit { time, normal, depth, member: piece.index, sphere_y, rotating: None });
+                            best = Some(BodyHit { time, normal, depth, member: piece.index, sphere_y, arc_bend: 0., rotating: None });
                         }
                     }
+                }
+            }
+            if curve < 0. && !spin::traced(object) {
+                if let Some((t, hit)) = crate::collision_world::CollisionWorld::moving_head(&c, start, linear, curve, radius) {
+                    let time = since + (1. - since) * t;
+                    if best.is_none_or(|old: BodyHit| time < old.time) {
+                        let sphere_y = center[1] - bend * time * (1. - time);
+                        best = Some(BodyHit { time, normal: hit.normal, depth: 0., member: piece.index, sphere_y, arc_bend: bend, rotating: None });
+                    }
+                    continue;
                 }
             }
             let swept = if sweep {
@@ -631,7 +663,7 @@ impl Shapes {
                 c.sphere_contact(center, radius).map(|(n,d)| (1.,n,d))) else { continue };
             if normal[1] >= -1e-6 { continue; }
             if best.is_none_or(|old: BodyHit| time < old.time || (time == old.time && depth > old.depth)) {
-                best = Some(BodyHit { time, normal, depth, member: piece.index, sphere_y: center[1], rotating: None });
+                best = Some(BodyHit { time, normal, depth, member: piece.index, sphere_y: center[1], arc_bend: 0., rotating: None });
             }
         }
         best

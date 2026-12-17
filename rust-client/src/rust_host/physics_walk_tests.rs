@@ -2216,6 +2216,62 @@ fn walking_jump_reports_ballistic_ceiling_contact_even_on_short_rises() {
 }
 
 #[test]
+fn moving_ceiling_reports_contact_before_the_jump_slows() {
+    run_after(r#"
+        workspace.Gravity=3600
+        local roof=block(0,23.1,0,10,.2,10)
+        roof.Anchored=false
+        local drive=Instance.new("BodyVelocity",roof)
+        drive.MaxForce=v(1e9,1e9,1e9)
+        drive.P=1e9
+        drive.Velocity=v(0,10,0)
+        roof.AssemblyLinearVelocity=drive.Velocity
+        root.CFrame=CFrame.new(0,20,0)
+        root.AssemblyLinearVelocity=v(0,120,0)
+        h:Move(Vector3.zero,false)
+        root:BindToCollisionSummaries(function(rows)
+            for _,p in rows do if p.Part1==roof then impact=impact or p end end
+        end)
+        steps(1)
+    "#,r#"
+        assert(impact,"missing rising roof report")
+        local t=1/90
+        assert(math.abs(impact.Time-t)<.00001,tostring(impact.Time))
+        assert(math.abs(impact.Point.Y-(23+10*t))<.001,tostring(impact.Point))
+        assert(math.abs(impact.RelativeVelocity.Y+70)<.01,tostring(impact.RelativeVelocity))
+    "#);
+}
+
+#[test]
+fn moving_ceiling_catches_a_jump_between_clear_endpoints() {
+    run_after(r#"
+        workspace.Gravity=3600
+        local roof=block(0,22.2,0,10,.2,10)
+        roof.Anchored=false
+        local drive=Instance.new("BodyVelocity",roof)
+        drive.MaxForce=v(1e9,1e9,1e9)
+        drive.P=1e9
+        drive.Velocity=v(6,0,0)
+        roof.AssemblyLinearVelocity=drive.Velocity
+        root.CFrame=CFrame.new(0,20,0)
+        root.AssemblyLinearVelocity=v(0,30,0)
+        h:Move(Vector3.zero,false)
+        root:BindToCollisionSummaries(function(rows)
+            for _,p in rows do if p.Part1==roof then impact=impact or p end end
+        end)
+        steps(1)
+        after=root.AssemblyLinearVelocity.Y
+    "#,r#"
+        assert(impact,"missing roof report")
+        local speed=math.sqrt(30^2-2*3600*.1)
+        assert(math.abs(impact.Time-(30-speed)/3600)<.00001,tostring(impact.Time))
+        assert(math.abs(impact.Point.Y-22.1)<.001,tostring(impact.Point))
+        assert(math.abs(impact.RelativeVelocity.Y+speed)<.01,tostring(impact.RelativeVelocity))
+        assert(impact.Normal.Y<-.99 and after < -30,tostring(after))
+    "#);
+}
+
+#[test]
 fn fixed_ceiling_report_uses_sphere_impact_point_time_and_jump_velocity() {
     run_after(r#"
         workspace.Gravity=0

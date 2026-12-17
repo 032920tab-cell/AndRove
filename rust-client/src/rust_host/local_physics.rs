@@ -6087,7 +6087,7 @@ fn solve_dynamic_collisions(
                     // Express B at impact relative to A's final frame;
                     // swept_pair translates both back to the hit instant.
                     let mut shift = scale3(sub3(sub3(b.step_start,b.pos), sub3(a.step_start,a.pos)), 1.-time);
-                    shift[1] -= b.walk.as_ref().map_or(0., |w| w.fall_bend) * time * (1.-time);
+                    shift[1] -= b.walk.as_ref().map_or(0., |w| w.arc_bend) * time * (1.-time);
                     let other = Aabb3 { min: add3(bb.min,shift), max: add3(bb.max,shift) };
                     let face = if hit.normal[1] < 1. - 1e-10 {
                         // A tilted/curved surface touches the foot probe at a
@@ -6101,7 +6101,7 @@ fn solve_dynamic_collisions(
                     } else {
                         summaries::Face::between(ba, other, axis, -sign)
                     };
-                    frame.swept_pair(a,b,a.contact_id(ma).0,b.contact_id(mb).0,time,face,None);
+                    frame.swept_pair(a,b,a.contact_id(ma).0,b.contact_id(mb).0,time,face,None,false);
                 }
             } else if !linked {
                 if let Some(frame) = blocks.summaries.as_deref_mut() {

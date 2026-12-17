@@ -429,7 +429,7 @@ pub(super) struct Walk {
     pub(super) outcome: Option<bool>,
     pub(super) moving_point: Option<[f64; 3]>,
     pub(super) coasting: bool,
-    pub(super) fall_bend: f64,
+    pub(super) arc_bend: f64,
 }
 
 /// Sample once before applying control. Use borrowed values for local rigs;
@@ -537,7 +537,7 @@ impl Walk {
             outcome: None,
             moving_point: None,
             coasting: false,
-            fall_bend: 0.,
+            arc_bend: 0.,
         }
     }
 
@@ -891,7 +891,7 @@ impl Nearby<'_> {
         // Only an uninterrupted ballistic step can be rewound as one arc.
         // A roof, stroke, speed cap or landing may have changed the path.
         let bend = -0.5 * walk.params.gravity * h * h;
-        walk.fall_bend = if !m.grounded && m.velocity[1] < 0.
+        walk.arc_bend = if !m.grounded
             && (m.position[1] - start[1] - (asm.lin_vel[1] * h + bend)).abs() < 1e-8
             && (m.velocity[1] - asm.lin_vel[1] + walk.params.gravity * h).abs() < 1e-8
         { bend } else { 0. };
