@@ -239,6 +239,64 @@ fn destroying_local_rider_removes_generated_weld() -> Result<()> {
 }
 
 #[test]
+fn disabled_seated_state_blocks_both_sit_and_weld_transitions() -> Result<()> {
+    let (lua, _world) = setup()?;
+    let s = scheduler_for(&lua)?;
+    lua.load(r#"
+        local seat=Instance.new("Seat",workspace)
+        local m=Instance.new("Model",workspace)
+        local h=Instance.new("Humanoid",m)
+        Instance.new("Part",m).Name="HumanoidRootPart"
+        h:SetStateEnabled(Enum.HumanoidStateType.Seated,false)
+        count=0
+        h.Seated:Connect(function() count+=1 end)
+        h.Sit=true
+        assert(h:GetState()==Enum.HumanoidStateType.Running)
+        h.Sit=false
+        seat:Sit(h)
+        assert(h.Sit and h.SeatPart==seat and seat.Occupant==h)
+        assert(h:GetState()==Enum.HumanoidStateType.Running)
+        seat.SeatWeld:Destroy()
+        assert(not h.Sit and not h.SeatPart)
+    "#).exec()?;
+    tick(&lua, &s);
+    lua.load("assert(count==0,count)").exec()
+}
+
+#[test]
+fn local_seat_state_and_events_follow_sit_jump_and_weld_release() -> Result<()> {
+    for release in ["h.Sit=false", "h.Jump=true", "seat.SeatWeld:Destroy()", "seat.Disabled=true"] {
+        let (lua, _world) = setup()?;
+        let s = scheduler_for(&lua)?;
+        lua.load(r#"
+            seat=Instance.new("Seat",workspace)
+            local m=Instance.new("Model",workspace)
+            h=Instance.new("Humanoid",m)
+            Instance.new("Part",m).Name="HumanoidRootPart"
+            events={}
+            h.StateChanged:Connect(function(old,new)
+                table.insert(events,old.Name..">"..new.Name)
+            end)
+            h.Seated:Connect(function(active,part)
+                table.insert(events,active and part.Name or "off")
+            end)
+            seat:Sit(h)
+            assert(h:GetState()==Enum.HumanoidStateType.Seated,h:GetState().Name)
+        "#).exec()?;
+        lua.load(release).exec()?;
+        tick(&lua, &s);
+        tick(&lua, &s);
+        lua.load(r#"
+            assert(not seat.Occupant and not h.SeatPart and not h.Sit)
+            assert(h:GetState()==Enum.HumanoidStateType.Running,h:GetState().Name)
+        "#).exec()?;
+        assert_eq!(lua.load("return table.concat(events,',')").eval::<String>()?,
+            "Running>Seated,Seat,Seated>Running,off", "{release}");
+    }
+    Ok(())
+}
+
+#[test]
 fn local_seating_creates_a_real_weld() -> Result<()> {
     let (lua, _world) = setup()?;
     let s = scheduler_for(&lua)?;

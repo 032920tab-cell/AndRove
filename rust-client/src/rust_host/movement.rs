@@ -1049,12 +1049,7 @@ fn set_humanoid_pose_bool(
     // Sitting is a Humanoid state change: Seated, StateChanged and the
     // Animate script's sit pose follow at once, as in Roblox.
     if key == "Sit" && was != value {
-        let old = super::humanoid_state::observed(ctx, id)?.or(Some(8));
-        let next = if value { 13 } else { 8 };
-        if old != Some(next) && old != Some(15) {
-            world::set_engine_property(ctx, id, "__HumanoidStateFeedback", json!(next), None)?;
-            super::humanoid_state::emit(lua, ctx, id, old, next)?;
-        }
+        super::humanoid_state::sit_transition(lua, ctx, id, value, false)?;
     }
     // The predictor stops (or resumes) turning the root with the new pose and state.
     if was != value {

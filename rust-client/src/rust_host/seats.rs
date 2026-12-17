@@ -196,17 +196,15 @@ fn release_changed(lua: &Lua, ctx: &WorldRef, seat: &str) -> mlua::Result<Option
 fn enter(lua: &Lua, ctx: &WorldRef, seat: &str, humanoid: &str) -> mlua::Result<()> {
     set(lua, ctx, seat, "Occupant", json!({"$ref": humanoid}))?;
     set(lua, ctx, humanoid, "SeatPart", json!({"$ref": seat}))?;
-    if local_humanoid(ctx, humanoid) {
-        super::movement::set_sit(lua, ctx, humanoid, true)?;
-        let old = humanoid_state::observed(ctx, humanoid)?;
-        if old != Some(13) && flag(ctx, humanoid, "__HumanoidStateEnabled_13") != Some(false) {
-            world::set_engine_property(ctx, humanoid, "__HumanoidStateFeedback", json!(13), None)?;
-            humanoid_state::emit(lua, ctx, humanoid, old.or(Some(8)), 13)?;
-        }
-    } else {
-        if ctx.borrow().nodes.server_owned(humanoid) == Some(false) {
+    let player = local_humanoid(ctx, humanoid);
+    if player || ctx.borrow().nodes.server_owned(humanoid) == Some(false) {
+        if player {
+            super::movement::set_sit(lua, ctx, humanoid, true)?;
+        } else {
             set(lua, ctx, humanoid, "Sit", Json::Bool(true))?;
         }
+        humanoid_state::sit_transition(lua, ctx, humanoid, true, true)?;
+    } else {
         let seat_value = world::instance(lua, ctx, seat)?;
         signals::fire(lua, ctx, humanoid, "Seated", MultiValue::from_vec(vec![Value::Boolean(true), seat_value]))?;
     }
@@ -217,7 +215,8 @@ fn leave(lua: &Lua, ctx: &WorldRef, seat: &str, humanoid: &str) -> mlua::Result<
     if !ctx.borrow().nodes.is_live(humanoid) {
         return Ok(());
     }
-    if local_humanoid(ctx, humanoid) {
+    let player = local_humanoid(ctx, humanoid);
+    if player {
         with_seating(lua, ctx, |s| {
             if s.left.len() >= 256 {
                 s.left.retain(|_, at| at.elapsed() < RESEAT_DELAY);
@@ -226,25 +225,15 @@ fn leave(lua: &Lua, ctx: &WorldRef, seat: &str, humanoid: &str) -> mlua::Result<
         });
     }
     if reference(world::get_property(ctx, humanoid, "SeatPart").ok()).as_deref() == Some(seat) {
-        if local_humanoid(ctx, humanoid) && humanoid_state::observed(ctx, humanoid)? == Some(13) {
-            // Seated(false, nil) and the state the Humanoid stands up in;
-            // without its weld it is no longer sitting.
-            set(lua, ctx, humanoid, "SeatPart", Json::Null)?;
-            super::movement::end_sit(lua, ctx, humanoid)?;
-            if flag(ctx, humanoid, "__HumanoidStateEnabled_8") != Some(false) {
-                world::set_engine_property(ctx, humanoid, "__HumanoidStateFeedback", json!(8), None)?;
-                humanoid_state::emit(lua, ctx, humanoid, Some(13), 8)?;
-            }
-        } else if local_humanoid(ctx, humanoid) {
-            // An earlier jump or a disabled Seated state can leave the
-            // physical weld without a matching Seated state to exit.
-            set(lua, ctx, humanoid, "SeatPart", Json::Null)?;
-            super::movement::end_sit(lua, ctx, humanoid)?;
-        } else {
-            set(lua, ctx, humanoid, "SeatPart", Json::Null)?;
-            if ctx.borrow().nodes.server_owned(humanoid) == Some(false) {
+        set(lua, ctx, humanoid, "SeatPart", Json::Null)?;
+        if player || ctx.borrow().nodes.server_owned(humanoid) == Some(false) {
+            if player {
+                super::movement::end_sit(lua, ctx, humanoid)?;
+            } else {
                 set(lua, ctx, humanoid, "Sit", Json::Bool(false))?;
             }
+            humanoid_state::sit_transition(lua, ctx, humanoid, false, true)?;
+        } else {
             signals::fire(lua, ctx, humanoid, "Seated", MultiValue::from_vec(vec![Value::Boolean(false), Value::Nil]))?;
         }
     }

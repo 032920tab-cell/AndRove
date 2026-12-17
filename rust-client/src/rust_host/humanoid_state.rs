@@ -30,6 +30,25 @@ pub(super) fn decode(value: &Json) -> mlua::Result<i32> {
     }
     Ok(number)
 }
+/// A seat weld and a direct Sit write use the same state gate. A weld
+/// removal may lag behind a jump, so only leave Seated if still in it.
+pub(super) fn sit_transition(lua: &Lua, ctx: &WorldRef, id: &str, sitting: bool, from_weld: bool) -> mlua::Result<()> {
+    let old = observed(ctx, id)?.unwrap_or(8);
+    let (next, enabled) = if sitting {
+        (13, "__HumanoidStateEnabled_13")
+    } else {
+        (8, "__HumanoidStateEnabled_8")
+    };
+    if old == next || old == 15 || (from_weld && !sitting && old != 13)
+        || ctx.borrow().nodes.peek(id).and_then(|n| n.local_overrides.get(enabled))
+            .and_then(Json::as_bool) == Some(false)
+    {
+        return Ok(());
+    }
+    world::set_engine_property(ctx, id, "__HumanoidStateFeedback", Json::from(next), None)?;
+    emit(lua, ctx, id, Some(old), next)
+}
+
 pub(super) fn observed(ctx: &WorldRef, id: &str) -> mlua::Result<Option<i32>> {
     if let Some(node) = ctx.borrow().nodes.peek(id) {
         if let Some(value) = node.local_overrides.get("__HumanoidStateFeedback") {
