@@ -1,5 +1,46 @@
 use super::*;
 
+// A rectangular full-water write whose boundaries already exist in the
+// partition can heal a hole without spending any sparse edit slots.
+pub(super) fn refill(
+    ctx: &WorldRef,
+    id: &str,
+    edits: impl ExactSizeIterator<Item = ([i32; 3], Voxel)>,
+) -> Option<Json> {
+    let len = edits.len();
+    if len == 0 {
+        return None;
+    }
+    let boxes = tanks(ctx, id)?;
+    let mut lo = [i32::MAX; 3];
+    let mut hi = [i32::MIN; 3];
+    for (p, v) in edits {
+        if v != Voxel::new(MATERIAL_WATER, 255) {
+            return None;
+        }
+        for i in 0..3 {
+            lo[i] = lo[i].min(p[i]);
+            hi[i] = hi[i].max(p[i] + 1);
+        }
+    }
+    // Commit batches contain disjoint cells.
+    if (0..3).fold(1usize, |n, i| n.saturating_mul((hi[i] - lo[i]) as usize)) != len {
+        return None;
+    }
+    let a = lo.map(|x| f64::from(x) * CELL_SIZE);
+    let b = hi.map(|x| f64::from(x) * CELL_SIZE);
+    for i in 0..3 {
+        for plane in [a[i], b[i]] {
+            if !boxes.iter().any(|t| t.0[i] == plane || t.1[i] == plane) {
+                return None;
+            }
+        }
+    }
+    let mut joined = boxes.to_vec();
+    joined.push((a, b));
+    build(ctx, id, &joined, &Default::default()).ok().flatten()
+}
+
 // Subtract changed cells from a large lake without expanding the unedited
 // interior. Only exterior edit planes matter, even for a solid block brush.
 pub(super) fn subtract(
@@ -34,14 +75,22 @@ pub(super) fn subtract(
     if removed.is_empty() {
         return Ok(None);
     }
+    build(ctx, id, &boxes, &removed)
+}
 
+fn build(
+    ctx: &WorldRef,
+    id: &str,
+    boxes: &[Tank],
+    removed: &std::collections::HashSet<[i32; 3]>,
+) -> mlua::Result<Option<Json>> {
     let mut axes: [Vec<f64>; 3] = Default::default();
     for &(a, b) in boxes.iter() {
         for i in 0..3 {
             axes[i].extend([a[i], b[i]]);
         }
     }
-    for &p in &removed {
+    for &p in removed {
         for i in 0..3 {
             for step in [-1, 1] {
                 let mut q = p;
@@ -76,6 +125,35 @@ pub(super) fn subtract(
         })
         .collect();
 
+    // Drop planes with identical wet/dry occupancy on both sides. Keep
+    // indices into the original lattice for the surviving cells.
+    let keep = [0, 1, 2].map(|i| {
+        let mut boundary = vec![false; dims[i] + 1];
+        boundary[0] = true;
+        boundary[dims[i]] = true;
+        for n in stride[i]..count {
+            if wet[n] != wet[n - stride[i]] {
+                boundary[coords(n)[i]] = true;
+            }
+        }
+        boundary
+            .into_iter()
+            .enumerate()
+            .filter_map(|(j, k)| k.then_some(j))
+            .collect::<Vec<_>>()
+    });
+    let axes = [0, 1, 2].map(|i| keep[i].iter().map(|&j| axes[i][j]).collect::<Vec<_>>());
+    let dims = axes.each_ref().map(|a| a.len() - 1);
+    let count = dims.iter().product::<usize>();
+    let compact_stride = [dims[1] * dims[2], dims[2], 1];
+    let coords = |n: usize| [0, 1, 2].map(|i| n / compact_stride[i] % dims[i]);
+    let wet: Vec<_> = (0..count)
+        .map(|n| {
+            let p = coords(n);
+            wet[(0..3).map(|i| keep[i][p[i]] * stride[i]).sum::<usize>()]
+        })
+        .collect();
+    let stride = compact_stride;
     let mut vertices = Vec::new();
     let mut triangles = Vec::new();
     for n in 0..count {

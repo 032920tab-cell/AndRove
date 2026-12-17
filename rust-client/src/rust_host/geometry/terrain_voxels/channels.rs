@@ -425,7 +425,9 @@ pub(super) fn commit_edits(
     // Mesh conversion changes collision geometry. Only do it once all
     // inputs have been validated and a real difference has been staged.
     if edits.len() == 0 { return Ok(()); }
-    water::prepare_edit(ctx, id, edits.clone())?;
+    let absorbed = water::prepare_edit(ctx, id, edits.clone())?;
+    // A full refill merged into the mesh only needs to retire old overrides.
+    let edits = edits.map(|(pos,v)| (pos, if absorbed { Voxel::new(MATERIAL_AIR,0) } else { v }));
     let occupied = |v: Voxel| v.material != MATERIAL_AIR && v.occupancy != 0;
     let create = edits.clone().any(|(_, v)| occupied(v));
     mutate_grid(ctx, id, create, |grid| {

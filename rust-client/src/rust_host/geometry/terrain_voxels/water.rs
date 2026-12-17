@@ -350,16 +350,19 @@ pub(super) fn mesh_overlaps(ctx: &WorldRef, id: &str, min: [i32;3], max: [i32;3]
 
 pub(super) fn prepare_edit(
     ctx: &WorldRef, id: &str, edits: impl ExactSizeIterator<Item = ([i32; 3], Voxel)> + Clone,
-) -> mlua::Result<()> {
-    let data = match editable_pool(ctx, id, edits.clone())? {
-        Some(data) => Some(data),
-        None => large::subtract(ctx, id, edits)?,
+) -> mlua::Result<bool> {
+    let (data, absorbed) = match editable_pool(ctx, id, edits.clone())? {
+        Some(data) => (Some(data), false),
+        None => match large::refill(ctx, id, edits.clone()) {
+            Some(data) => (Some(data), true),
+            None => (large::subtract(ctx, id, edits)?, false),
+        },
     };
     if let Some(data) = data {
         world::set_engine_property(ctx, id, "CollisionGeometry", data, None)?;
         ctx.borrow_mut().nodes.note_terrain_edit(id);
     }
-    Ok(())
+    Ok(absorbed)
 }
 
 pub(crate) fn present(ctx: &WorldRef, id: &str) -> bool {

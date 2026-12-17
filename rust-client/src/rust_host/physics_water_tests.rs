@@ -642,10 +642,21 @@ fn closed_terrain_water_mesh_large_lake_edits() {
     for v in mesh["vertices"].as_array_mut().unwrap() {
         for i in [0,2] { v[i] = json!(v[i].as_i64().unwrap()*64); }
     }
-    let (lua, _ctx, _) = tests::setup_world(vec![json!({
+    let (lua, ctx, _) = tests::setup_world(vec![json!({
         "id":"pond","class_name":"Terrain","name":"Terrain","parent":"ws","server_owned":true,
         "properties":{"CanCollide":true,"CollisionGeometry":mesh}
     })]);
+    lua.load(format!("{SETUP}\n{}",r#"
+        for i=1,12 do
+            local p=v(-640+8*i,20,8*i)
+            local cell=Region3.new(p,p+v(4,4,4))
+            t:FillRegion(cell,4,Enum.Material.Air)
+            t:FillRegion(cell,4,Enum.Material.Water)
+            local hit=workspace:Raycast(p+v(2,10,2),v(0,-32,0))
+            near(hit.Position.Y,24)
+        end
+    "#)).exec().unwrap();
+    assert_eq!(geometry::terrain_geometry(&ctx.borrow(),"pond").unwrap()["triangles"].as_array().unwrap().len(),24);
     lua.load(format!("{SETUP}\n{}",r#"
         local function level(x)
             return workspace:Raycast(v(x,30,2),v(0,-32,0)).Position.Y
