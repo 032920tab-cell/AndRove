@@ -650,12 +650,22 @@ fn activity(lua: &Lua, ctx: &world::WorldRef, id: &str, root: &str) -> bool {
         return false;
     };
     let scan = workspace_scan(ctx, &state.0, root);
+    // A conveyor can have nonzero assembly velocity even though its
+    // unanchored children are held fixed by a remote weld. Only walk
+    // rigid links for moving candidates that actually overlap the sensor.
+    let mut pins = WakePins::default();
+    if let Some(scene) = state.0.borrow().scene.as_ref().filter(|scene|
+        scene.topology.get() == joint_graph::Graph::topology_mark(ctx))
+    {
+        pins.cached = Some((scan.clone(), scene.clone()));
+    }
     scan.parts.iter().any(|p| {
-        read_bool(ctx, p, "Anchored") != Some(true)
+        read_bool(ctx, p, "Anchored") == Some(false)
             && ["AssemblyLinearVelocity", "AssemblyAngularVelocity"]
                 .iter()
                 .any(|key| read_vec3_prop(ctx, p, key).is_some_and(non_zero_vec3))
             && part_world_aabb(ctx, p).is_some_and(|b| bounds.overlaps(&b, 0.))
+            && pins.free(ctx, p)
     })
 }
 fn update(lua: &Lua, ctx: &world::WorldRef, id: &str) -> mlua::Result<()> {
@@ -846,6 +856,46 @@ mod checks {
             assert(f.BuoyancyForce.Y==0)
         "#).exec().unwrap();
     }
+    #[test]
+    fn activity_tracks_welded_anchors_outside_sensor_bounds() {
+        let (lua, _, _) = tests::setup_world(vec![]);
+        lua.load(r#"
+            workspace.Gravity=0
+            local function part(x)
+                local p=Instance.new("Part",workspace)
+                p.Position=Vector3.new(x,30,0)
+                p.CanCollide=false
+                return p
+            end
+            local function weld(a,b)
+                local w=Instance.new("WeldConstraint",workspace)
+                w.Part0,w.Part1=a,b
+                return w
+            end
+            local anchor,bridge,tip=part(0),part(10),part(20)
+            anchor.Anchored=true
+            local link=weld(anchor,bridge)
+            weld(bridge,tip)
+            local s=Instance.new("PhysicsActivitySensor",workspace)
+            s.Position=tip.Position
+            s.Size=Vector3.one*4
+            anchor.AssemblyLinearVelocity=Vector3.xAxis*10
+            assert(tip.AssemblyLinearVelocity.X==10)
+            assert(not s.Active,"anchored conveyor reported as moving")
+            local start=tip.Position
+            workspace:StepPhysics(.05)
+            assert(tip.Position==start and not s.Active)
+            link.Enabled=false
+            tip.AssemblyLinearVelocity=Vector3.xAxis*10
+            assert(s.Active,"released tip not detected")
+            workspace:StepPhysics(.05)
+            assert(tip.Position.X>start.X and s.Active)
+            link.Enabled=true
+            anchor.AssemblyAngularVelocity=Vector3.yAxis
+            assert(not s.Active,"rejoined tip reported as moving")
+        "#).exec().unwrap();
+    }
+
     #[test]
     fn disabled_fall_height_and_activity_changes() {
         let (lua, ctx, sched) = tests::setup_world(vec![]);
