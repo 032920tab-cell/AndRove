@@ -516,35 +516,39 @@ fn respond(
     // dissipative for any positive step, even for very light materials.
     let ratio = displaced / body.mass;
     body.lin_vel[1] += gravity * h * ratio;
-    let drag = h * ratio * (LINEAR_DRAG + 0.3 * len3(body.lin_vel).min(60.));
     // Implicit vertical response: displacement(y + h*v) ≈ displacement(y)
     // - gradient*h*v. Thin plates can otherwise cross the entire waterline
     // in a single step and gain energy at every bounce.
     let stiffness = gravity * h * h * gradient / body.mass;
-    body.lin_vel[1] /= 1. + drag + stiffness;
-    // Surface-parallel drag acts at the displaced centroid. Keep the
-    // vertical waterline response above separate from tangential shear.
     let arm = scale3(moment, 1. / displaced);
-    if dot3(arm, arm) < 1.0e-12 || drag <= 0. {
+    if dot3(arm, arm) < 1.0e-12 {
+        let drag = h * ratio * (LINEAR_DRAG + 0.3 * len3(body.lin_vel).min(60.));
         body.lin_vel[0] /= 1. + drag;
+        body.lin_vel[1] /= 1. + drag + stiffness;
         body.lin_vel[2] /= 1. + drag;
     } else {
-        let point = add3(body.lin_vel, cross3(body.ang_vel, arm));
-        let slip = [point[0], 0., point[2]];
+        // The gradient describes vertical translation of the waterline.
+        // Drag instead opposes all three components of the wet point's
+        // velocity, including roll and pitch about the center of mass.
+        body.lin_vel[1] /= 1. + stiffness;
+        let slip = add3(body.lin_vel, cross3(body.ang_vel, arm));
         let speed2 = dot3(slip, slip);
         if speed2 > 1.0e-18 {
+            let drag = h * ratio * (LINEAR_DRAG + 0.3 * speed2.sqrt().min(60.));
             let twist = cross3(arm, slip);
-            if dot3(twist, twist) > 0. {
+            let rotational_response = if dot3(twist, twist) > 0. {
                 body.ensure_inertia(ctx);
-            }
-            let response = body.spin(twist);
+                body.spin(twist)
+            } else {
+                [0.; 3]
+            };
             // Solve the implicit impulse along slip using the point's
             // inverse effective mass. The rotational term prevents the
             // impulse from reversing slip on a long, light lever.
-            let rotational = body.mass * dot3(twist, response).max(0.) / speed2;
+            let rotational = body.mass * dot3(twist, rotational_response).max(0.) / speed2;
             let fraction = drag / (1. + drag * (1. + rotational));
             body.lin_vel = sub3(body.lin_vel, scale3(slip, fraction));
-            body.ang_vel = sub3(body.ang_vel, scale3(response, fraction * body.mass));
+            body.ang_vel = sub3(body.ang_vel, scale3(rotational_response, fraction * body.mass));
         }
     }
 

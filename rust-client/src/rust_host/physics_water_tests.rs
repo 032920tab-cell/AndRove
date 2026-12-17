@@ -1031,6 +1031,43 @@ fn displacement_off_center_rolls_a_welded_pair_without_splitting_it() {
 }
 
 #[test]
+fn submerged_offset_resists_vertical_drift_and_roll_at_the_wet_end() {
+    run(r#"
+        workspace.Gravity=0
+        t:FillBlock(cf(8,24,0),v(16,32,32),Enum.Material.Water)
+        local function pair(z,vy,wz)
+            local a,b=part(-3,24,1),part(3,24,1)
+            a.CFrame,b.CFrame=cf(-3,24,z),cf(3,24,z)
+            a.RootPriority=100
+            local joint=Instance.new("WeldConstraint",a)
+            joint.Part0,joint.Part1=a,b
+            a.AssemblyLinearVelocity=v(0,vy,0)
+            a.AssemblyAngularVelocity=v(0,0,wz)
+            return a
+        end
+        local up=pair(-9,10,0)
+        local down=pair(-3,-10,0)
+        local rolling=pair(3,0,2)
+        local pivot=pair(9,-6,2)
+        workspace:StepPhysics(1/60)
+        assert(up.AssemblyAngularVelocity.Z<-.01,"wet end should lag behind rising dry end")
+        near(up.AssemblyAngularVelocity.Z,-down.AssemblyAngularVelocity.Z)
+        near(up.AssemblyLinearVelocity.Y,-down.AssemblyLinearVelocity.Y)
+        assert(rolling.AssemblyLinearVelocity.Y<-.01,"rolling wet end must transfer momentum")
+        -- The wet point starts at rest: v + omega x r = 0.
+        near(pivot.AssemblyLinearVelocity.Y,-6)
+        for _,a in ipairs({up,down,rolling,pivot}) do
+            local function energy()
+                return a.AssemblyLinearVelocity.Magnitude^2+(9+2/3)*a.AssemblyAngularVelocity.Magnitude^2
+            end
+            local before=energy()
+            workspace:StepPhysics(.1,{a})
+            assert(energy()<=before+.001)
+        end
+    "#);
+}
+
+#[test]
 fn off_center_water_drag_couples_drift_and_spin_without_adding_energy() {
     run(r#"
         workspace.Gravity=0
