@@ -553,6 +553,105 @@ fn start_shot(player:bool) -> (Lua,WorldRef) {
         (lua,ctx)
 }
 
+fn sequence_graph(player:bool,gated:bool) -> (Lua,WorldRef) {
+            let (lua,ctx)=setup();
+            lua.globals().set("gated",gated).unwrap();
+            lua.globals().set("player",player).unwrap();
+            lua.load(r#"
+                local g=Instance.new("AnimationGraphDefinition")
+                g:SetAttribute("Advance",false)
+                local function node(kind)
+                    local n=Instance.new("AnimationNodeDefinition",g)
+                    n.NodeType=Enum.AnimationNodeType[kind]
+                    return n
+                end
+                local function wire(n,key,v)
+                    local w=Instance.new("ObjectValue",n)
+                    w.Name,w.Value=key,v
+                    return w
+                end
+                local s=node("SequenceNode")
+                s:SetAttribute("DefaultTransitionDuration",0)
+                s:SetAttribute("LoopCount",1)
+                s:SetOrderedInputPinNames({"A","B","C"})
+                for _,key in {"C","A","B"} do
+                    local n=node("ClipNode")
+                    n:SetAttribute("AnimationId",key)
+                    if key=="C" then n:SetAttribute("PlayMode",Enum.AnimationNodePlayMode.OnceAndHold) end
+                    local input=wire(s,key,n)
+                    if gated and key=="A" then
+                        input:SetAttribute("TransitionOverrideWaitFor",Enum.AnimationNodeWaitFor.Trigger)
+                        local v=Instance.new("AnimationValueNodeDefinition",g)
+                        v.NodeType=Enum.AnimationValueNodeType.Expression
+                        v:SetAttribute("Expression","Advance")
+                        wire(input,"WaitForTrigger",Instance.new("AnimationValueOutputDefinition",v))
+                    elseif gated and key=="B" then
+                        input:SetAttribute("TransitionOverrideWhen",Enum.AnimationNodeTransitionWhen.BeforeFinished)
+                        input:SetAttribute("TransitionOverrideDuration",.5)
+                    end
+                end
+                wire(node("GraphOutput"),"Pose",s)
+                local id=game:GetService("AnimationClipProvider"):RegisterAnimationClip(g)
+                if player then
+                    m=Instance.new("AnimationPlayer",rig)
+                    m.AnimationContent=Content.fromUri(id)
+                    m.Loop=true
+                    m:Play()
+                else
+                    m=load(id)
+                    m.Looped=true
+                    marks={}
+                    m:GetMarkerReachedSignal("Step"):Connect(function(v) table.insert(marks,v) end)
+                    m:Play(0)
+                end
+            "#).exec().unwrap();
+            step(&lua,&ctx,0.);
+            for (name,x,length) in [("A",2.,0.5),("B",4.,1.),("C",12.,2.)] {
+                let mut data=clip(x);
+                data["length"]=json!(length);
+                data["keyframes"][1]["time"]=json!(length);
+                data["keyframes"].as_array_mut().unwrap().insert(1,json!({
+                    "time":0.125,"name":name,"poses":[],
+                    "markers":[{"name":"Step","value":name}]
+                }));
+                complete(&lua,name,data);
+            }
+            (lua,ctx)
+}
+
+#[test]
+fn sequence_waits_for_trigger_and_overlaps_before_finished() {
+    for player in [false,true] {
+        let (lua,ctx)=sequence_graph(player,true);
+        step(&lua,&ctx,1.25);
+        lua.load("assert(math.abs(joint.Transform.X-1)<.001);m:SetParameter('Advance',true)").exec().unwrap();
+        step(&lua,&ctx,0.75);
+        // B is at .75 seconds, C at .25. Both contribute half.
+        lua.load("assert(math.abs(joint.Transform.X-2.25)<.001,tostring(joint.Transform.X))").exec().unwrap();
+        step(&lua,&ctx,0.25);
+        lua.load("assert(math.abs(joint.Transform.X-3)<.001)").exec().unwrap();
+    }
+}
+
+#[test]
+fn sequence_node_crosses_clips_in_pin_order_and_holds_last_input() {
+    for player in [false,true] {
+        for small in [false,true] {
+            let (lua,ctx)=sequence_graph(player,false);
+            if small { for _ in 0..14 { step(&lua,&ctx,0.125); } }
+            else { step(&lua,&ctx,1.75); }
+            lua.load("assert(math.abs(joint.Transform.X-1.5)<.001,tostring(joint.Transform.X))").exec().unwrap();
+            step(&lua,&ctx,3.);
+            lua.load("assert(math.abs(joint.Transform.X-12)<.001)").exec().unwrap();
+            if !player {
+                let sched=lua.app_data_ref::<scheduler::SchedulerRef>().unwrap().clone();
+                scheduler::step(&lua,&sched,std::time::Instant::now(),std::time::Duration::from_secs(1));
+                lua.load("assert(table.concat(marks,',')=='A,B,C',table.concat(marks,','))").exec().unwrap();
+            }
+        }
+    }
+}
+
 #[test]
 fn priority_select_uses_pin_order_and_interrupt_gates() {
     for gate in ["Always","Trigger","Finished"] {

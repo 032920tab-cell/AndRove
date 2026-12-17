@@ -8,6 +8,9 @@ struct State {
     age: f64,
     before: f64,
     started: bool,
+    cycles: u32,
+    boundary: bool,
+    fade: Option<(f64, bool)>,
 }
 
 struct Gate {
@@ -19,7 +22,22 @@ struct Gate {
     release_wire: Option<expression::Formula>,
 }
 
+struct Wait {
+    rank: usize,
+    trigger: bool,
+    before: bool,
+    value: bool,
+    wire: Option<expression::Formula>,
+}
+
+struct Sequence {
+    waits: Vec<Wait>,
+    order: Vec<usize>,
+    loops: u32,
+}
+
 pub(super) struct Selector {
+    sequence: Option<Sequence>,
     gates: Option<Vec<Gate>>,
     names: HashMap<String, usize>,
     transitions: Vec<(f64, bool)>,
@@ -31,8 +49,17 @@ pub(super) struct Selector {
 }
 
 impl Selector {
-    pub fn new(node: &GraphNode, priority: bool) -> Self {
+    pub fn new(node: &GraphNode, priority: bool, sequence: bool) -> Self {
         Self {
+            sequence: sequence.then(|| Sequence {
+                waits: Vec::new(),
+                order: Vec::new(),
+                loops: node
+                    .attributes
+                    .get("LoopCount")
+                    .and_then(Json::as_f64)
+                    .unwrap_or(0.) as u32,
+            }),
             gates: priority.then(Vec::new),
             names: HashMap::new(),
             transitions: Vec::new(),
@@ -84,6 +111,45 @@ impl Selector {
         link: &PoseLink,
         wires: impl Iterator<Item = &'a PoseLink>,
     ) -> Option<()> {
+        if let Some(seq) = &mut self.sequence {
+            let option = |key: &str, default: &str, name: &str| {
+                link.attributes
+                    .get(key)
+                    .or_else(|| node.attributes.get(default))
+                    .is_some_and(|v| {
+                        v.as_str() == Some(name)
+                            || v.as_i64() == Some(1)
+                            || v["$enum"]["value"].as_i64() == Some(1)
+                    })
+            };
+            let mut wait = Wait {
+                rank: node.pins.as_ref()?.iter().position(|k| k == &link.name)?,
+                trigger: option("TransitionOverrideWaitFor", "DefaultWaitFor", "Trigger"),
+                before: option(
+                    "TransitionOverrideWhen",
+                    "DefaultTransitionWhen",
+                    "BeforeFinished",
+                ),
+                value: link
+                    .attributes
+                    .get("WaitForTrigger")
+                    .and_then(Json::as_bool)
+                    .unwrap_or(false),
+                wire: None,
+            };
+            for wire in wires {
+                if wire.name != "WaitForTrigger" || wait.wire.is_some() {
+                    return None;
+                }
+                wait.wire = Some(graph.formula(wire)?);
+            }
+            let at = seq
+                .order
+                .partition_point(|&i| seq.waits[i].rank < wait.rank);
+            seq.order.insert(at, seq.waits.len());
+            seq.waits.push(wait);
+            return Some(());
+        }
         let flag = |key: &str| {
             link.attributes
                 .get(key)
@@ -140,9 +206,71 @@ impl Selector {
         start: f64,
         delta: f64,
         clips: &HashMap<String, Rc<animation_clip::Clip>>,
-    ) {
+    ) -> f64 {
         let mut s = self.state.get();
-        let next = if let Some(gates) = &self.gates {
+        let mut consumed = delta;
+        let mut restart = false;
+        let next = if let Some(seq) = &self.sequence {
+            let mut i = s.current.unwrap_or(seq.order[0]);
+            let mut at = seq.order.iter().position(|j| *j == i).unwrap();
+            let can_leave = |at: usize, cycles: u32| {
+                at + 1 < seq.order.len() || seq.loops == 0 || cycles + 1 < seq.loops
+            };
+            let wait = &seq.waits[i];
+            let triggered = wait.trigger
+                && wait
+                    .wire
+                    .as_ref()
+                    .and_then(|f| f.boolean(params))
+                    .unwrap_or(wait.value);
+            if s.current.is_some() && can_leave(at, s.cycles) && (s.boundary || triggered) {
+                let outgoing = i;
+                at += 1;
+                if at == seq.order.len() {
+                    at = 0;
+                    s.cycles = s.cycles.saturating_add(1);
+                }
+                i = seq.order[at];
+                restart = true;
+                s.fade = Some(
+                    self.transitions[if wait.before && !wait.trigger {
+                        outgoing
+                    } else {
+                        i
+                    }],
+                );
+            }
+            s.boundary = false;
+            let wait = &seq.waits[i];
+            if !wait.trigger && can_leave(at, s.cycles) && delta > 0. {
+                let (_, id, w) = &b.stops[i];
+                let (rate, bias) = g.clock(*w);
+                let elapsed = if restart || s.current.is_none() {
+                    0.
+                } else {
+                    (start * rate + bias - self.origins[i].get()).abs()
+                };
+                if let Some(full) = clips.get(id).and_then(|c| c["length"].as_f64()) {
+                    let duration = w.duration(full);
+                    if rate != 0. && duration > 0. {
+                        let overlap = if wait.before {
+                            self.transitions[i].0.min(duration / rate.abs())
+                        } else {
+                            0.
+                        };
+                        let left = (duration - elapsed) / rate.abs() - overlap;
+                        if left <= delta {
+                            s.boundary = true;
+                            // Never spin on a zero-duration cycle.
+                            if left > 0. {
+                                consumed = left;
+                            }
+                        }
+                    }
+                }
+            }
+            Some(i)
+        } else if let Some(gates) = &self.gates {
             let mut selected = None;
             let mut best = usize::MAX;
             for (i, gate) in gates.iter().enumerate() {
@@ -190,9 +318,12 @@ impl Selector {
                 None => self.names.get(&self.default).copied(),
             }
         };
-        s.started = next != s.current;
+        s.started = restart || next != s.current;
         if s.started {
             s.previous = s.current;
+            if s.previous == next {
+                s.previous = None;
+            }
             s.current = next;
             s.age = 0.;
             if let Some(i) = next {
@@ -201,20 +332,21 @@ impl Selector {
             }
         }
         s.before = s.age;
-        s.age += delta.abs();
+        s.age += consumed.abs();
         if let Some(i) = s.current {
-            if s.before >= self.transitions[i].0 {
+            if s.before >= s.fade.unwrap_or(self.transitions[i]).0 {
                 s.previous = None;
             }
         } else {
             s.previous = None;
         }
         self.state.set(s);
+        consumed
     }
     pub fn weight(&self, at: f64) -> f64 {
         let s = self.state.get();
         let Some(i) = s.current else { return 0. };
-        let (duration, cubic) = self.transitions[i];
+        let (duration, cubic) = s.fade.unwrap_or(self.transitions[i]);
         if s.previous.is_none() || duration == 0. {
             return 1.;
         }

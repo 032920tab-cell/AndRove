@@ -282,16 +282,17 @@ impl GraphSource {
     }
 
     pub fn step_nodes(&self, position:f64, delta:f64, params:Option<&mlua::Table>,
-        clips:&HashMap<String,Rc<animation_clip::Clip>>) {
-        let Some(b)=&self.blend else { return };
+        clips:&HashMap<String,Rc<animation_clip::Clip>>) -> f64 {
+        let Some(b)=&self.blend else { return delta };
         if let Some(s)=&b.selector {
-            s.step(self,b,params,self.offset.get()+position,delta,clips);
+            return s.step(self,b,params,self.offset.get()+position,delta,clips);
         }
-        let Some(s)=&b.shot else { return };
+        let Some(s)=&b.shot else { return delta };
         let (_,id,w)=&b.stops[1];
-        let Some(full)=clips.get(id).and_then(|c| c["length"].as_f64()) else { return };
+        let Some(full)=clips.get(id).and_then(|c| c["length"].as_f64()) else { return delta };
         let (rate,bias)=self.clock(*w);
         s.step(params,(self.offset.get()+position)*rate+bias,delta*rate,w.duration(full));
+        delta
     }
 
     pub fn prepare_clock(&self, position: f64, params: Option<&mlua::Table>) {
@@ -468,9 +469,10 @@ impl LocalGraph {
                     let id = node.attributes.get("AnimationId")?.as_str().filter(|s| !s.is_empty())?;
                     return Some(GraphSource { id: id.to_owned(), rate, factors, masks, root_mask, blend: None, window: ClipWindow::parse(node)?, offset: Default::default() });
                 }
-                ty @ ("Blend1DNode" | "Blend2DNode" | "OverNode" | "AddNode" | "SubtractNode" | "OneShotNode" | "SelectNode" | "PrioritySelectNode") => {
+                ty @ ("Blend1DNode" | "Blend2DNode" | "OverNode" | "AddNode" | "SubtractNode" | "OneShotNode" | "SelectNode" | "PrioritySelectNode" | "SequenceNode") => {
                     let priority=ty=="PrioritySelectNode";
-                    let mut selector=(ty=="SelectNode" || priority).then(||Box::new(select::Selector::new(node,priority)));
+                    let sequence=ty=="SequenceNode";
+                    let mut selector=(ty=="SelectNode" || priority || sequence).then(||Box::new(select::Selector::new(node,priority,sequence)));
                     let planar = ty == "Blend2DNode";
                     let mut shot = (ty=="OneShotNode").then(||Box::new(shot::Shot::new(node)));
                     let mode = shot.as_ref().and_then(|_| shot::choice(node,"BlendMode","AnimationNodeBlendMode"));
@@ -564,7 +566,7 @@ impl LocalGraph {
                         };
                         let x = if let Some(s)=&mut selector {
                             let index=s.add(link)?;
-                            if priority {
+                            if priority || sequence {
                                 let target=self.nodes.len()+self.outputs.len()+first+ordinal;
                                 let start=self.links.partition_point(|l| l.target<target);
                                 let wires=self.links[start..].iter().take_while(|l| l.target==target);

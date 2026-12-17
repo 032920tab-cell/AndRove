@@ -3969,17 +3969,27 @@ fn advance_tracks(
             playback_event(lua, ctx, &t.id, "Ended", vec![])?;
             continue;
         }
+        let mut segments = 0;
         while t.playing {
+            segments += 1;
+            if segments > 1024 {
+                t.playing=false;
+                t.active=false;
+                t.weight=0.;
+                playback_event(lua,ctx,&t.id,"Stopped",vec![])?;
+                playback_event(lua,ctx,&t.id,"Ended",vec![])?;
+                break;
+            }
             let distance = if forward {
                 length - t.position
             } else {
                 t.position
             };
-            let amount = remaining.min(distance.max(0.));
-            let end = t.position + if forward { amount } else { -amount };
+            let mut amount = remaining.min(distance.max(0.));
             if let Some(g)=&t.graph_source {
-                g.step_nodes(t.position,end-t.position,t.parameters.as_deref(),clips);
+                amount = g.step_nodes(t.position,if forward {amount} else {-amount},t.parameters.as_deref(),clips).abs();
             }
+            let end = t.position + if forward { amount } else { -amount };
             if fire_animation_frames(
                 lua,
                 ctx,
@@ -4007,6 +4017,7 @@ fn advance_tracks(
             t.position = end;
             remaining -= amount;
             if amount < distance {
+                if remaining > 0. { continue; }
                 break;
             }
             if once && forward {
