@@ -2432,13 +2432,10 @@ fn visit_graph_input<'a>(
             let y = window.time(end, full);
             for frame in crossed_frames(clip.keyframes(), x, y, y >= x, include) {
                 let distance = (frame.time-x).abs()/window.speed;
-                if window.shot {
-                    let age = if end >= start { start+distance } else { start-distance };
-                    if !graph.blend.as_ref().is_some_and(|b| b.shot_audible_at(age)) {
-                        continue;
-                    }
-                }
                 let at = if rate > 0. { (traversed + distance)/rate } else { 0. };
+                if window.shot && !graph.blend.as_ref().is_some_and(|b| b.shot_audible_at(at)) {
+                    continue;
+                }
                 visit(at,frame)?;
             }
             traversed += (end-start).abs();

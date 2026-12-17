@@ -6,6 +6,8 @@ struct State {
     high: bool,
     active: bool,
     age: f64,
+    segment_start: f64,
+    times: [f64; 2],
     origin: f64,
     fade: Option<(f64, f64)>,
     weight: f64,
@@ -20,7 +22,7 @@ pub(super) struct Shot {
     before: bool,
     durations: [f64; 2],
     cubic: [bool; 2],
-    wires: [Option<expression::Formula>; 3],
+    wires: [Option<expression::Formula>; 5],
     state: Cell<State>,
 }
 
@@ -51,12 +53,12 @@ impl Shot {
             }),
             cubic: ["TransitionInCurve", "TransitionOutCurve"]
                 .map(|k| choice(node, k, "PoseEasingStyle").as_deref() == Some("CubicV2")),
-            wires: [None, None, None],
+            wires: Default::default(),
             state: Cell::default(),
         }
     }
     pub fn wire(&mut self, key: &str, f: expression::Formula) -> Option<()> {
-        let i = ["Trigger", "Cancel", "Interruptible"]
+        let i = ["Trigger", "Cancel", "Interruptible", "TransitionInDuration", "TransitionOutDuration"]
             .iter()
             .position(|k| *k == key)?;
         if self.wires[i].is_some() {
@@ -78,18 +80,19 @@ impl Shot {
         let s = self.state.get();
         (s.emit, s.started)
     }
-    pub fn audible_at(&self, age: f64) -> bool {
+    pub fn audible_at(&self, offset: f64) -> bool {
         let s = self.state.get();
+        let age = s.segment_start + offset;
         match s.fade {
-            Some((at, gain)) if age >= at => gain > 0. && age < at + self.durations[1],
-            _ => self.curve(0, age) > 0.,
+            Some((at, gain)) if age >= at => gain > 0. && age < at + s.times[1],
+            _ => self.curve(0, age, s.times[0]) > 0.,
         }
     }
-    fn curve(&self, i: usize, t: f64) -> f64 {
-        let x = if self.durations[i] == 0. {
+    fn curve(&self, i: usize, t: f64, duration: f64) -> f64 {
+        let x = if duration == 0. {
             1.
         } else {
-            (t / self.durations[i]).clamp(0., 1.)
+            (t / duration).clamp(0., 1.)
         };
         if self.cubic[i] {
             x * x * (3. - 2. * x)
@@ -97,7 +100,14 @@ impl Shot {
             x
         }
     }
-    pub fn step(&self, params: Option<&mlua::Table>, start: f64, delta: f64, duration: f64) {
+    pub fn step(&self, params: Option<&mlua::Table>, start: f64, delta: f64, rate: f64, duration: f64) {
+        let time = |i: usize| {
+            self.wires[i + 3].as_ref()
+                .and_then(|f| f.evaluate(params))
+                .filter(|v| v.is_finite())
+                .unwrap_or(self.durations[i])
+                .max(0.)
+        };
         let flag = |i: usize, d| {
             self.wires[i]
                 .as_ref()
@@ -112,33 +122,45 @@ impl Shot {
                 active: true,
                 started: true,
                 origin: start,
+                times: [time(0), 0.],
                 ..State::default()
             };
         }
         s.high = high;
         s.emit = false;
         if s.active {
+            if s.fade.is_none() {
+                s.times[1] = time(1);
+            }
             if flag(1, self.cancel) && s.fade.is_none() {
                 s.fade = Some((s.age, s.weight));
             }
             let old = s.age;
+            s.segment_start = old;
             s.age += delta.abs();
-            let out = if self.before {
-                (duration - self.durations[1]).max(0.)
+            // Fade durations use the node clock. Only the distance to the
+            // clip end depends on the child clock and its current speed.
+            let elapsed = (start - s.origin).abs();
+            let remaining = if elapsed >= duration {
+                0.
+            } else if rate == 0. {
+                f64::INFINITY
             } else {
-                duration
+                (duration - elapsed) / rate.abs()
             };
+            let lead = if self.before { s.times[1] } else { 0. };
+            let out = old + (remaining - lead).max(0.);
             if s.fade.is_none() && s.age >= out {
-                s.fade = Some((out, self.curve(0, out)));
+                s.fade = Some((out, self.curve(0, out, s.times[0])));
             }
             s.weight = match s.fade {
-                Some((at, gain)) => gain * (1. - self.curve(1, s.age - at)),
-                None => self.curve(0, s.age),
+                Some((at, gain)) => gain * (1. - self.curve(1, s.age - at, s.times[1])),
+                None => self.curve(0, s.age, s.times[0]),
             };
-            s.emit = old < duration
+            s.emit = elapsed < duration
                 && (s.weight > 0.
                     || s.fade.is_some_and(|(at, gain)| {
-                        gain > 0. && (at > old || self.durations[1] > 0.)
+                        gain > 0. && (at > old || s.times[1] > 0.)
                     }));
             if s.fade.is_some() && s.weight <= 0. {
                 s.active = false;

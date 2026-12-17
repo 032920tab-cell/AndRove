@@ -351,7 +351,7 @@ impl GraphSource {
         let (_,id,w)=&b.stops[1];
         let Some(full)=clips.get(id).and_then(|c| c["length"].as_f64()) else { return delta };
         let (rate,bias)=self.clock(*w);
-        s.step(params,(self.offset.get()+position)*rate+bias,delta*rate,w.duration(full));
+        s.step(params,(self.offset.get()+position)*rate+bias,delta,rate,w.duration(full));
         delta
     }
 

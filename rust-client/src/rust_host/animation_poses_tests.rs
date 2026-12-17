@@ -550,12 +550,20 @@ fn masked_layer_graph(kind: &str,base_weight:f64) -> (Lua,WorldRef) {
 }
 
 fn start_shot(player:bool) -> (Lua,WorldRef) {
+    shot_with_controls(player,false,false)
+}
+
+fn shot_with_controls(player:bool,before:bool,timed:bool) -> (Lua,WorldRef) {
         let (lua,ctx)=setup();
         lua.globals().set("usePlayer",player).unwrap();
+        lua.globals().set("beforeFinish",before).unwrap();
+        lua.globals().set("timed",timed).unwrap();
         lua.load(r#"
             local g=Instance.new("AnimationGraphDefinition")
             g:SetAttribute("Fire",false)
             g:SetAttribute("Abort",false)
+            g:SetAttribute("Rate",1)
+            g:SetAttribute("Fade",.5)
             local function node(kind)
                 local n=Instance.new("AnimationNodeDefinition",g)
                 n.NodeType=Enum.AnimationNodeType[kind]
@@ -573,11 +581,19 @@ fn start_shot(player:bool) -> (Lua,WorldRef) {
             wire(shot,"OneShot",top)
             shot:SetAttribute("TransitionInDuration",.5)
             shot:SetAttribute("TransitionOutDuration",.5)
-            for key,expr in {Trigger="Fire",Cancel="Abort"} do
+            if beforeFinish then
+                shot:SetAttribute("TransitionOutWhen",Enum.AnimationNodeTransitionWhen.BeforeFinished)
+            end
+            local inputs={Trigger="Fire",Cancel="Abort",Speed="Rate"}
+            if timed then
+                inputs.TransitionInDuration="Fade"
+                inputs.TransitionOutDuration="Fade"
+            end
+            for key,expr in inputs do
                 local v=Instance.new("AnimationValueNodeDefinition",g)
                 v.NodeType=Enum.AnimationValueNodeType.Expression
                 v:SetAttribute("Expression",expr)
-                wire(shot,key,Instance.new("AnimationValueOutputDefinition",v))
+                wire(if key=="Speed" then top else shot,key,Instance.new("AnimationValueOutputDefinition",v))
             end
             wire(node("GraphOutput"),"Pose",shot)
             local id=game:GetService("AnimationClipProvider"):RegisterAnimationClip(g)
@@ -893,30 +909,76 @@ fn select_node_switches_named_inputs_with_destination_fades() {
 }
 
 #[test]
-fn one_shot_marker_order_and_cancel_cutoff_are_frame_independent() {
-    for small in [false,true] {
-        let (lua,ctx)=start_shot(false);
-        for (name,times) in [("Walk",[0.375,0.875,1.625]),("Wave",[0.25,0.75,1.25])] {
-            let mut data=clip(4.);
-            for time in times.into_iter().rev() {
-                data["keyframes"].as_array_mut().unwrap().insert(1,json!({
-                    "time":time,"name":name,"poses":[],
-                    "markers":[{"name":"Step","value":name}]
-                }));
-            }
-            complete(&lua,name,data);
+fn shot_transitions_use_parent_seconds_even_when_the_child_is_paused() {
+    for player in [false,true] {
+        for timed in [false,true] {
+            let (lua,ctx)=shot_with_controls(player,false,timed);
+            complete(&lua,"Walk",clip(0.));
+            complete(&lua,"Wave",clip(12.));
+            lua.load("m:SetParameter('Rate',2); m:SetParameter('Fire',true); m:SetParameter('Fade',1)").exec().unwrap();
+            let check=|x:f64| {
+                step(&lua,&ctx,0.25);
+                let actual:f64=lua.load("return joint.Transform.X").eval().unwrap();
+                assert!((actual-x).abs()<0.001,"{actual} expected {x} player={player} timed={timed}");
+            };
+            check(if timed {0.75} else {1.5});
+            lua.load("m:SetParameter('Rate',0)").exec().unwrap();
+            check(if timed {1.5} else {3.});
+            lua.load("m:SetParameter('Abort',true); m:SetParameter('Fade',.5)").exec().unwrap();
+            check(if timed {0.75} else {1.5});
+            check(0.);
         }
-        lua.load("m:SetParameter('Fire',true)").exec().unwrap();
-        let advance=|ticks| {
-            if small { for _ in 0..ticks { step(&lua,&ctx,0.125); } }
-            else { step(&lua,&ctx,ticks as f64*0.125); }
-        };
-        advance(5);
-        lua.load("m:SetParameter('Abort',true)").exec().unwrap();
-        advance(10);
-        let sched=lua.app_data_ref::<scheduler::SchedulerRef>().unwrap().clone();
-        scheduler::step(&lua,&sched,std::time::Instant::now(),std::time::Duration::from_secs(1));
-        lua.load("assert(table.concat(marks,',')=='Wave,Walk,Wave,Walk,Walk',table.concat(marks,','))").exec().unwrap();
+    }
+}
+
+#[test]
+fn shot_before_finished_aligns_with_fast_clip_end() {
+    for player in [false,true] {
+        let (lua,ctx)=shot_with_controls(player,true,false);
+        complete(&lua,"Walk",clip(0.));
+        complete(&lua,"Wave",clip(12.));
+        lua.load("m:SetParameter('Rate',2); m:SetParameter('Fire',true)").exec().unwrap();
+        step(&lua,&ctx,0.75);
+        lua.load("assert(math.abs(joint.Transform.X-4.5)<.001,tostring(joint.Transform.X))").exec().unwrap();
+        step(&lua,&ctx,0.25);
+        lua.load("assert(joint.Transform.X==0)").exec().unwrap();
+    }
+}
+
+#[test]
+fn one_shot_marker_order_and_cancel_cutoff_are_frame_independent() {
+    for (rate,expected) in [
+        (0.5,"Walk,Wave,Walk,Walk"),
+        (1.,"Wave,Walk,Wave,Walk,Walk"),
+        (2.,"Wave,Walk,Wave,Wave,Walk,Walk"),
+    ] {
+        for small in [false,true] {
+            let (lua,ctx)=start_shot(false);
+            lua.globals().set("waveRate",rate).unwrap();
+            lua.load("m:SetParameter('Rate',waveRate)").exec().unwrap();
+            for (name,times) in [("Walk",[0.375,0.875,1.625]),("Wave",[0.25,0.75,1.25])] {
+                let mut data=clip(4.);
+                for time in times.into_iter().rev() {
+                    data["keyframes"].as_array_mut().unwrap().insert(1,json!({
+                        "time":time,"name":name,"poses":[],
+                        "markers":[{"name":"Step","value":name}]
+                    }));
+                }
+                complete(&lua,name,data);
+            }
+            lua.load("m:SetParameter('Fire',true)").exec().unwrap();
+            let advance=|ticks| {
+                if small { for _ in 0..ticks { step(&lua,&ctx,0.125); } }
+                else { step(&lua,&ctx,ticks as f64*0.125); }
+            };
+            advance(5);
+            lua.load("m:SetParameter('Abort',true)").exec().unwrap();
+            advance(10);
+            let sched=lua.app_data_ref::<scheduler::SchedulerRef>().unwrap().clone();
+            scheduler::step(&lua,&sched,std::time::Instant::now(),std::time::Duration::from_secs(1));
+            assert_eq!(lua.load("return table.concat(marks,',')").eval::<String>().unwrap(),expected,
+                "rate={rate} small={small}");
+        }
     }
 }
 
