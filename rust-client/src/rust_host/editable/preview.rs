@@ -66,10 +66,16 @@ impl Pack {
     fn video(&mut self, world: &World, id: &str) -> Option<Json> {
         let uri = world::get_property_from_world(world, id, "Video").ok()?;
         let uri = uri.as_str().filter(|s| !s.is_empty() && s.len() <= 512)?;
+        let time = world::get_property_from_world(world, id, "TimePosition")
+            .ok().and_then(|t| t.as_f64()).unwrap_or(0.).max(0.);
+        if let Some(samples) = world.recorded_frames.get(uri) {
+            let index = samples.partition_point(|(t, _)| *t <= time).saturating_sub(1);
+            let image = world.assets.find(&samples.get(index)?.1)?;
+            return self.add(&image, true);
+        }
         let clip = world.snapshot["client_api"]["video"].get(uri)?;
         let length = clip["TimeLength"].as_f64().filter(|n| *n > 0.)?;
-        let time = world::get_property_from_world(world, id, "TimePosition")
-            .ok().and_then(|t| t.as_f64()).unwrap_or(0.).clamp(0., length);
+        let time = time.min(length);
         let frames = clip["Frames"].as_array()?;
         let index = frames.partition_point(|f| f["Time"].as_f64().is_some_and(|t| t <= time))
             .saturating_sub(1);

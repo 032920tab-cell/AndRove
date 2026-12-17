@@ -990,6 +990,25 @@ pub(super) fn forget(lua: &Lua, id: &str) {
         }
     }
 }
+fn capture_index(lua: &Lua, ctx: &WorldRef) -> Result<Function> {
+    let weak = std::rc::Rc::downgrade(ctx);
+    lua.create_function(move |_, (uri, frames): (String, Option<Table>)| {
+        let ctx = weak.upgrade().ok_or_else(|| mlua::Error::runtime("world released"))?;
+        let Some(frames) = frames else {
+            ctx.borrow_mut().recorded_frames.remove(&uri);
+            return Ok(());
+        };
+        let mut samples = Vec::with_capacity(frames.raw_len());
+        for row in frames.sequence_values::<Table>() {
+            let row = row?;
+            let image = super::editable::retain_frame(&row.raw_get("Captured")?)?;
+            samples.push((row.raw_get::<f64>("Time")?, image.id().to_owned()));
+        }
+        ctx.borrow_mut().recorded_frames.insert(uri, samples);
+        Ok(())
+    })
+}
+
 fn library(lua: &Lua, ctx: &WorldRef, slot: &str, source: &str) -> Result<Table> {
     if let Some(table) = lua.named_registry_value::<Option<Table>>(slot)? {
         return Ok(table);
@@ -1100,6 +1119,7 @@ fn library(lua: &Lua, ctx: &WorldRef, slot: &str, source: &str) -> Result<Table>
         } else {
             None
         },
+        if slot == "Rove.Captures" { Some(capture_index(lua, ctx)?) } else { None },
     ))?;
     lua.set_named_registry_value(slot, &table)?;
     Ok(table)

@@ -3041,12 +3041,38 @@ fn capture_permissions_callbacks_and_preview_pixels() -> Result<()> {
         local sampler=game:GetService("VideoService"):CreateVideoSamplerAsync(Content.fromObject(movie))
         local shot=sampler:GetSamplesAtTimesAsync({.5})[1]
         assert(shot.Time==.5 and assets:CreateEditableImageAsync(shot.Image).Size.X==160)
+        screen=Instance.new("VideoFrame",game.Players.LocalPlayer.PlayerGui.Main)
+        screen.Size=UDim2.fromOffset(160,120)
+        screen.VideoContent=Content.fromObject(movie)
+        assert(screen.IsLoaded and screen.TimeLength==.5)
+        screen:Play()
+    "#).exec()?;
+    let preview = || -> Result<Option<String>> {
+        let frame = super::super::gui::render_view(&w, false)?;
+        let video = frame["gui"].as_array().unwrap().iter()
+            .find(|g| g["class"] == "VideoFrame").unwrap();
+        let key = video["localImage"].as_str();
+        if let Some(key) = key {
+            assert!(frame["localImages"][key].as_str().unwrap().starts_with("iVBORw0KGgo"));
+        }
+        Ok(key.map(str::to_owned))
+    };
+    let first = preview()?.expect("first recorded sample");
+    super::super::playback::step(&lua, &w, 0.5)?;
+    let last = preview()?.expect("last recorded sample");
+    assert_ne!(first, last);
+    lua.load(r#"
+        local sampler=game:GetService("VideoService"):CreateVideoSamplerAsync(Content.fromObject(movie))
+        retained=sampler:GetSamplesAtTimesAsync({.5})[1].Image
         local t=game:GetService("TestService")
         for i=1,8 do assert(t:CaptureScreenshotAsync()) end
-        assert(assets:CreateEditableImageAsync(shot.Image).Size.X==160)
+        assert(assets:CreateEditableImageAsync(retained).Size.X==160)
         assert(not pcall(assets.CreateEditableImageAsync,assets,Content.fromObject(saved)))
         assert(not pcall(game:GetService("VideoService").CreateVideoSamplerAsync,game:GetService("VideoService"),Content.fromObject(movie)))
-    "#).exec()
+        assert(not screen.IsLoaded and screen.TimeLength==0)
+    "#).exec()?;
+    assert!(preview()?.is_none());
+    Ok(())
 }
 
 #[test]

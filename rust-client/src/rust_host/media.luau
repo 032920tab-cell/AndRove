@@ -29,7 +29,10 @@ function M.syncFrame(o)
     local cache=state(o)
     local uri=o.Video
     local revision=read("media.revision")
-    if cache.key~=uri or cache.revision~=revision then
+    local recording=state(game).videos
+    local captured=recording and recording[uri]~=nil or false
+    if cache.key~=uri or cache.revision~=revision or cache.captured~=captured then
+        cache.captured=captured
         local length,size=videoInfo(uri)
         local replaced=cache.key~=nil and cache.key~=uri
         local loaded=length and (replaced or not cache.length)

@@ -1,6 +1,6 @@
 -- Bounded in-memory captures of this DataModel only. Never reads the host's
 -- display, files, gallery, microphone or other applications.
-local fire,_,owned,state,object,read,emit,makePages,running,_,snapshot,review=...
+local fire,_,owned,state,object,read,emit,makePages,running,_,snapshot,review,indexVideo=...
 local M={}
 local function storage()
     local state=state(game)
@@ -22,7 +22,10 @@ end
 local function discard(s,videos)
     local first=table.remove(s.list,1)
     videos[first.uri],s.byUri[first.uri],s.gallery[first.uri]=nil,nil,nil
-    if first.image then first.image:Release() else freeClip(first.video) end
+    if first.image then first.image:Release() else
+        indexVideo(first.uri,nil)
+        freeClip(first.video)
+    end
     s.bytes-=first.bytes
 end
 local function retain(s,videos,item)
@@ -31,7 +34,10 @@ local function retain(s,videos,item)
     s.bytes+=item.bytes
     table.insert(s.list,item)
     s.byUri[item.uri]=item
-    if item.video then videos[item.uri]=item.video end
+    if item.video then
+        indexVideo(item.uri,item.video.Frames)
+        videos[item.uri]=item.video
+    end
 end
 local function save(kind,uri,image,clip,legacy,bytes)
     local s,videos=storage()

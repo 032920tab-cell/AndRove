@@ -504,6 +504,9 @@ pub struct World {
     pub(crate) assembly_history: super::assembly_history::AssemblyHistory,
     pub(crate) curve_state: super::curves::CurveState,
     pub(super) assets: super::editable::Assets,
+    // Per-VM capture history owns the frames. Projection stores only weak
+    // registry keys and timestamps, never a second copy of the image.
+    pub(super) recorded_frames: HashMap<String, Vec<(f64, String)>>,
     pub(super) visuals: super::visual_effects::Preview,
     pub(super) scrolling: super::gui::momentum::State,
     pub(super) pointer: super::gui::interaction::Pointer,
@@ -844,6 +847,7 @@ impl World {
             assembly_history: self.assembly_history.clone(),
             curve_state: self.curve_state.clone(),
             assets: self.assets.clone(),
+            recorded_frames: Default::default(),
             visuals: self.visuals.clone(),
             scrolling: Default::default(),
             pointer: Default::default(),
@@ -1336,6 +1340,7 @@ impl World {
             assembly_history: super::assembly_history::AssemblyHistory::default(),
             curve_state: super::curves::CurveState::default(),
             assets: Default::default(),
+            recorded_frames: Default::default(),
             visuals: Default::default(),
             scrolling: Default::default(),
             pointer: Default::default(),
