@@ -78,6 +78,13 @@ impl Shot {
         let s = self.state.get();
         (s.emit, s.started)
     }
+    pub fn audible_at(&self, age: f64) -> bool {
+        let s = self.state.get();
+        match s.fade {
+            Some((at, gain)) if age >= at => gain > 0. && age < at + self.durations[1],
+            _ => self.curve(0, age) > 0.,
+        }
+    }
     fn curve(&self, i: usize, t: f64) -> f64 {
         let x = if self.durations[i] == 0. {
             1.

@@ -504,9 +504,7 @@ fn masked_layer_graph(kind: &str,base_weight:f64) -> (Lua,WorldRef) {
     (lua,ctx)
 }
 
-#[test]
-fn one_shot_edges_cancel_and_fade_without_restarting_base() {
-    for player in [false,true] {
+fn start_shot(player:bool) -> (Lua,WorldRef) {
         let (lua,ctx)=setup();
         lua.globals().set("usePlayer",player).unwrap();
         lua.load(r#"
@@ -552,6 +550,41 @@ fn one_shot_edges_cancel_and_fade_without_restarting_base() {
             end
         "#).exec().unwrap();
         step(&lua,&ctx,0.);
+        (lua,ctx)
+}
+
+#[test]
+fn one_shot_marker_order_and_cancel_cutoff_are_frame_independent() {
+    for small in [false,true] {
+        let (lua,ctx)=start_shot(false);
+        for (name,times) in [("Walk",[0.375,0.875,1.625]),("Wave",[0.25,0.75,1.25])] {
+            let mut data=clip(4.);
+            for time in times.into_iter().rev() {
+                data["keyframes"].as_array_mut().unwrap().insert(1,json!({
+                    "time":time,"name":name,"poses":[],
+                    "markers":[{"name":"Step","value":name}]
+                }));
+            }
+            complete(&lua,name,data);
+        }
+        lua.load("m:SetParameter('Fire',true)").exec().unwrap();
+        let advance=|ticks| {
+            if small { for _ in 0..ticks { step(&lua,&ctx,0.125); } }
+            else { step(&lua,&ctx,ticks as f64*0.125); }
+        };
+        advance(5);
+        lua.load("m:SetParameter('Abort',true)").exec().unwrap();
+        advance(10);
+        let sched=lua.app_data_ref::<scheduler::SchedulerRef>().unwrap().clone();
+        scheduler::step(&lua,&sched,std::time::Instant::now(),std::time::Duration::from_secs(1));
+        lua.load("assert(table.concat(marks,',')=='Wave,Walk,Wave,Walk,Walk',table.concat(marks,','))").exec().unwrap();
+    }
+}
+
+#[test]
+fn one_shot_edges_cancel_and_fade_without_restarting_base() {
+    for player in [false,true] {
+        let (lua,ctx)=start_shot(player);
         for (name,x) in [("Walk",4.),("Wave",12.)] {
             let mut data=clip(x);
             data["keyframes"].as_array_mut().unwrap().insert(1,json!({

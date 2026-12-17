@@ -172,6 +172,10 @@ impl Blend {
         self.shot.as_ref().map_or((false,false),|s| s.events())
     }
 
+    pub fn shot_audible_at(&self, age:f64) -> bool {
+        self.shot.as_ref().is_some_and(|s| s.audible_at(age))
+    }
+
     pub fn samples(&self, params: Option<&mlua::Table>) -> [(&str, f64, ClipWindow); 3] {
         let x = self.driver.as_ref().and_then(|f| f.evaluate(params)).unwrap_or(self.position);
         if self.overlay {

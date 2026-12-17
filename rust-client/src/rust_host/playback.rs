@@ -2373,20 +2373,35 @@ fn fire_animation_frames(
         return Ok(());
     };
     let mut fire_input = |clip: &animation_clip::Clip, window: animation_parameters::ClipWindow| -> mlua::Result<()> {
-        fire_graph_input(lua,ctx,t,graph,clip,window,length,from,to,forward,include_start,work)
+        visit_graph_input(t,graph,clip,window,length,from,to,forward,include_start,
+            |_,frame| fire_animation_frame(lua,ctx,t,frame,work))
     };
     if let Some(blend) = &graph.blend {
         // Only the dominant input emits events. Prefer the lower stop on ties.
         let [first, second, third] = blend.samples(t.parameters.as_deref());
         if blend.overlay {
+            // The layers have independent rates and loop points. Merge on
+            // elapsed parent seconds, preserving base-first ties.
+            let mut pending = Vec::new();
             for (id, weight, window) in [first, second] {
                 let audible = if window.shot {
                     blend.shot_events().0
                 } else { weight != 0. || blend.arithmetic };
                 if audible {
-                    if let Some(clip) = clips.get(id) { fire_input(clip,window)?; }
+                    if let Some(clip) = clips.get(id) {
+                        visit_graph_input(t,graph,clip,window,length,from,to,forward,include_start,
+                            |at,frame| {
+                                if pending.len() + *work >= 100_000 {
+                                    return Err(err("animation timeline event budget exceeded"));
+                                }
+                                pending.push((at,frame));
+                                Ok(())
+                            })?;
+                    }
                 }
             }
+            pending.sort_by(|a,b| a.0.total_cmp(&b.0));
+            for (_,frame) in pending { fire_animation_frame(lua,ctx,t,frame,work)?; }
             return Ok(());
         }
         let strongest = if second.1 > first.1 { second } else { first };
@@ -2396,21 +2411,33 @@ fn fire_animation_frames(
     } else { fire_input(timeline,graph.window) }
 }
 
-fn fire_graph_input(
-    lua: &Lua, ctx: &WorldRef, t: &TrackState, graph: &animation_parameters::GraphSource,
-    clip: &animation_clip::Clip, window: animation_parameters::ClipWindow,
-    length: f64, from: f64, to: f64, forward: bool, include_start: bool, work: &mut usize,
+fn visit_graph_input<'a>(
+    t: &TrackState, graph: &animation_parameters::GraphSource,
+    clip: &'a animation_clip::Clip, window: animation_parameters::ClipWindow,
+    length: f64, from: f64, to: f64, forward: bool, include_start: bool,
+    mut visit: impl FnMut(f64,&'a animation_clip::KeyframeMeta) -> mlua::Result<()>,
 ) -> mlua::Result<()> {
     let Some(full) = clip["length"].as_f64() else { return Ok(()) };
     let duration = window.duration(full);
     if duration <= 0. { return Ok(()); }
+    let mut traversed = 0.;
+    let rate = graph.child_rate(window).abs();
     let mut emit = |a: f64, b: f64, include: bool| -> mlua::Result<()> {
-        let mut segment = |start, end, include| -> mlua::Result<()> {
+        let mut segment = |start:f64, end:f64, include| -> mlua::Result<()> {
             let x = window.time(start, full);
             let y = window.time(end, full);
             for frame in crossed_frames(clip.keyframes(), x, y, y >= x, include) {
-                fire_animation_frame(lua, ctx, t, frame, work)?;
+                let distance = (frame.time-x).abs()/window.speed;
+                if window.shot {
+                    let age = if end >= start { start+distance } else { start-distance };
+                    if !graph.blend.as_ref().is_some_and(|b| b.shot_audible_at(age)) {
+                        continue;
+                    }
+                }
+                let at = if rate > 0. { (traversed + distance)/rate } else { 0. };
+                visit(at,frame)?;
             }
+            traversed += (end-start).abs();
             Ok(())
         };
         // Split only at an interior turn. The arriving leg owns its endpoint.
