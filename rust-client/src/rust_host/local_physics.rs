@@ -4639,7 +4639,10 @@ fn run_simulation(
     } else {
         Vec::new()
     };
-    let mut rocket_paths = rocket::Paths::default();
+    if has_positions {
+        position::bind(&mut assemblies,&passive_positions,&state_rc.borrow());
+    }
+    let mut arrival_paths = rocket::Paths::default();
     let mut moving_goals = Vec::with_capacity(goal_parts.len());
     for (walker, part, point) in goal_parts {
         let Some(&(target, index)) = member_lookup.get(part) else { continue };
@@ -5033,10 +5036,10 @@ fn run_simulation(
             }
         }
         if has_positions {
-            position::observe(&assemblies,&passive_positions);
+            position::observe(&assemblies,&passive_positions,h,&mut arrival_paths);
         }
         for drive in &mut rockets {
-            drive.observe(&assemblies, h, &mut rocket_paths);
+            drive.observe(&assemblies, h, &mut arrival_paths);
         }
         for drive in &mut board_drives {
             drive.step(ctx, &mut assemblies, colliders, h);
@@ -8275,6 +8278,7 @@ fn build_mover_spec(
                 d: read_number(ctx, id, "D").unwrap_or(1250.).max(0.),
                 force: Cell::default(),
                 arrived: Cell::default(),
+                previous: Cell::default(),
             })),
             "BodyGyro" => {
                 let p = read_number(ctx, id, "P").unwrap_or(3_000.0).max(0.);

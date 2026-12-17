@@ -5986,6 +5986,51 @@ fn replicated_body_position_rearms_between_physics_steps() {
 }
 
 #[test]
+fn legacy_position_sweeps_fast_crossings_and_welded_arcs() {
+    let (lua,_ctx,sched)=tests::setup_world(Vec::new());
+    lua.load(r#"
+        workspace.Gravity=0
+        hits={}
+        local v=Vector3.new
+        local function part(x,z)
+            local p=Instance.new("Part",workspace)
+            p.CanTouch,p.CanCollide=false,false
+            p.Size=v(2,2,2)
+            p.Position=v(x,50,z)
+            return p
+        end
+        local function watch(name,p,goal,powered)
+            local s=Instance.new("BodyPosition",p)
+            s.MaxForce=powered and Vector3.one or Vector3.zero
+            s.Position=goal
+            s.ReachedTarget:Connect(function() hits[name]=(hits[name] or 0)+1 end)
+        end
+        local p=part(0,20)
+        p.AssemblyLinearVelocity=v(240,0,0)
+        watch("passive",p,v(.5,50,20))
+        watch("active",p,v(.5,50,20),true)
+        watch("nearMiss",p,v(.5,50.11,20))
+        local a,b=part(-10,0),part(10,0)
+        local weld=Instance.new("WeldConstraint",a)
+        weld.Part0,weld.Part1=a,b
+        a.AssemblyAngularVelocity=v(0,60*math.pi,0)
+        local x=10*math.cos(math.pi/8)
+        local z=-10*math.sin(math.pi/8)
+        watch("arc",b,v(x,50,z))
+        local scale=math.cos(math.pi/8)
+        watch("chord",b,v(x*scale,50,z*scale))
+        workspace:StepPhysics(1/240)
+        workspace:StepPhysics(1/240)
+    "#).exec().unwrap();
+    crate::rust_host::scheduler::step(&lua,&sched,std::time::Instant::now(),std::time::Duration::from_millis(50));
+    lua.load(r#"
+        assert(hits.passive==1 and hits.active==1,"missed crossing")
+        assert(not hits.nearMiss,"outside radius")
+        assert(hits.arc==1 and not hits.chord,"incorrect welded sweep")
+    "#).exec().unwrap();
+}
+
+#[test]
 fn legacy_position_notifies_once_per_target_at_point_one_stud() {
     let (lua, ctx, sched) = tests::setup_world(Vec::new());
     lua.load(r#"

@@ -12,6 +12,7 @@ pub(super) struct Servo {
     pub d: f64,
     pub force: Cell<[f64; 3]>,
     pub arrived: Cell<bool>,
+    pub previous: Cell<[f64;3]>,
 }
 
 pub(super) struct Record {
@@ -117,11 +118,34 @@ fn servos<'a>(
         .chain(passive.iter().map(|(i, s)| (&bodies[*i], s.as_ref())))
 }
 
-pub(super) fn observe(bodies: &[SimulatedAssembly], passive: &Observers) {
-    for (body, s) in servos(bodies, passive) {
-        if !s.arrived.get() && len3(s.error(body)) <= 0.1 {
-            s.arrived.set(true);
+pub(super) fn bind(bodies: &mut [SimulatedAssembly], passive: &Observers, state: &LocalPhysicsState) {
+    let start = |body: &SimulatedAssembly, s: &Servo| {
+        let done = state.positions.get(&s.id)
+            .is_some_and(|r| r.part == s.part && r.goal == Some(s.goal));
+        s.arrived.set(done);
+        if !done {
+            s.previous.set(add3(body.pos,mul_mat_vec(&body.rot,s.offset)));
         }
+        !done
+    };
+    for body in &mut *bodies {
+        for mover in &body.movers {
+            if let MoverSpec::BodyPosition(s) = mover {
+                body.walk_target |= start(body,s);
+            }
+        }
+    }
+    for (i,s) in passive {
+        bodies[*i].walk_target |= start(&bodies[*i],s);
+    }
+}
+
+pub(super) fn observe(bodies: &[SimulatedAssembly], passive: &Observers, h: f64, paths: &mut rocket::Paths) {
+    for (body, s) in servos(bodies, passive) {
+        if s.arrived.get() { continue; }
+        let current = add3(body.pos,mul_mat_vec(&body.rot,s.offset));
+        let previous = s.previous.replace(current);
+        s.arrived.set(paths.reaches_fixed(body,s.offset,previous,current,s.goal,h,0.1));
     }
 }
 

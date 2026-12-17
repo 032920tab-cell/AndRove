@@ -119,6 +119,16 @@ pub(super) struct Paths {
     target: Vec<(f64, [f64; 3])>,
 }
 
+impl Paths {
+    pub(super) fn reaches_fixed(&mut self, body: &SimulatedAssembly, offset: [f64;3],
+        from: [f64;3], to: [f64;3], goal: [f64;3], h: f64, radius: f64) -> bool {
+        spin::goal_breakpoints(body, offset, from, to, h, &mut self.source);
+        self.target.clear();
+        // swept subtracts the source's deviation from the goal vector.
+        swept(sub3(goal,from), sub3(goal,to), self, radius)
+    }
+}
+
 fn crosses(from: [f64; 3], to: [f64; 3], radius: f64) -> bool {
     let delta = sub3(to, from);
     let t = (-dot3(from, delta) / dot3(delta, delta).max(1e-24)).clamp(0., 1.);
