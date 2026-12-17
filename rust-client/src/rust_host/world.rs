@@ -1218,15 +1218,11 @@ impl World {
                 .get("server_owned")
                 .and_then(Json::as_bool)
                 .unwrap_or(true);
-            let attributes_known = obj
-                .get("attributes_known")
-                .and_then(Json::as_bool)
+            let attributes_known = create_attributes_known(record, projected.as_ref())
                 .unwrap_or(obj.contains_key("attributes"));
-            let attributes = obj
-                .get("attributes")
-                .and_then(Json::as_object)
-                .cloned()
-                .unwrap_or_default();
+            let attributes = create_attributes(record, projected.as_ref());
+            let cleared_attributes = clears_shared_attributes(record, projected.as_ref());
+            let cleared_tags = clears_shared_tags(record, projected.as_ref());
             let revisions = revisions_from_json(obj.get("property_revisions"));
             let mut properties = if projected.is_some() {
                 JsonMap::new()
@@ -1239,20 +1235,10 @@ impl World {
             if projected.is_none() {
                 received_complete_create_defaults(obj, &class_name, &mut properties);
             }
-            let collection_tags = obj
-                .get("collection_tags")
-                .and_then(Json::as_array)
-                .map(|v| {
-                    v.iter()
-                        .filter_map(Json::as_str)
-                        .map(ToOwned::to_owned)
-                        .collect()
-                })
-                .unwrap_or_default();
-            let collection_tags_known = obj
-                .get("collection_tags_known")
-                .and_then(Json::as_bool)
-                .unwrap_or(obj.contains_key("collection_tags"));
+            let collection_tags = create_tags(record, projected.as_ref());
+            let collection_tags_known = obj.get("collection_tags_known").and_then(Json::as_bool)
+                .unwrap_or_else(|| obj.contains_key("collection_tags")
+                    || create_tags_known(record, projected.as_ref()));
             let node = Node {
                 id: id.clone(),
                 class_name: class_name.clone(),
@@ -1273,7 +1259,8 @@ impl World {
                     local_revision: 0,
                     collection_tags,
                 }
-                .pack(),
+                .pack()
+                .or_else(|| (cleared_attributes || cleared_tags).then(Box::default)),
             };
             if let Some(projected) = &node.projected {
                 for wire_key in ["Color3uint8", "CollisionGroupReplicate"] {
@@ -1883,15 +1870,14 @@ impl World {
                         .unwrap_or(class_str);
                     let parent_str = record.get("parent").and_then(Json::as_str);
                     let projected = shared.and_then(|v| v.lookup_node(id_str));
-                    let attributes_known = record
-                        .get("attributes_known")
-                        .and_then(Json::as_bool)
+                    let attributes_known = create_attributes_known(&a["node"], projected.as_ref())
                         .unwrap_or(false);
                     let collection_tags_known = create_tags_known(&a["node"], projected.as_ref());
                     let attrs_empty = record
                         .get("attributes")
                         .and_then(Json::as_object)
                         .is_none_or(JsonMap::is_empty);
+                    let cleared_attributes = clears_shared_attributes(&a["node"], projected.as_ref());
                     let revs_empty = record
                         .get("property_revisions")
                         .and_then(Json::as_object)
@@ -1900,18 +1886,14 @@ impl World {
                         .get("collection_tags")
                         .and_then(Json::as_array)
                         .is_none_or(Vec::is_empty);
-                    let cleared_shared_tags = tags_empty
-                        && record.contains_key("collection_tags")
-                        && projected.as_ref().is_some_and(|p| matches!(
-                            p.raw().metadata_section("collection_tags"),
-                            ReadOnlyField::Value(Json::Array(items)) if !items.is_empty()
-                        ));
+                    let cleared_shared_tags = clears_shared_tags(&a["node"], projected.as_ref());
 
                     let is_new = !self.nodes.contains_key(id_str);
                     remember_node(&self.nodes, before_nodes, id_str);
 
                     if let Some(projected_node) = projected.as_ref().filter(|p| {
                         attrs_empty
+                            && !cleared_attributes
                             && revs_empty
                             && tags_empty
                             && !cleared_shared_tags
@@ -1948,6 +1930,7 @@ impl World {
                     }
                     let revisions = revisions_from_json(record.get("property_revisions"));
                     let collection_tags = create_tags(&a["node"], projected.as_ref());
+                    let attributes = create_attributes(&a["node"], projected.as_ref());
                     let node = Node {
                         id: id.clone(),
                         class_name,
@@ -1964,18 +1947,13 @@ impl World {
                         data: crate::rust_host::world::NodeData {
                             properties: properties.into(),
                             local_overrides: Default::default(),
-                            attributes: record
-                                .get("attributes")
-                                .and_then(Json::as_object)
-                                .cloned()
-                                .unwrap_or_default()
-                                .into(),
+                            attributes: attributes.into(),
                             revisions,
                             local_revision: 0,
                             collection_tags,
                         }
                         .pack()
-                        .or_else(|| cleared_shared_tags.then(Box::default)),
+                        .or_else(|| (cleared_shared_tags || cleared_attributes).then(Box::default)),
                     };
                     self.nodes.insert(id, node);
                     if is_new {
@@ -2910,6 +2888,40 @@ fn joint_topology_property(key: &str) -> bool {
         "Parent" | "Anchored" | "Enabled" | "Part0" | "Part1" | "Attachment0"
             | "Attachment1" | "Mode" | "RelativeTo" | "IsKinematic"
     )
+}
+
+fn create_attributes_known(record: &Json, projected: Option<&ProjectedNode>) -> Option<bool> {
+    record["attributes_known"].as_bool().or_else(|| {
+        projected?.raw().record_field("attributes_known").and_then(|v| v.as_bool())
+    })
+}
+
+// An omitted map lives in the shared store. An explicit empty map instead
+// shadows that store, even if there are no other local fields to pack.
+fn clears_shared_attributes(record: &Json, projected: Option<&ProjectedNode>) -> bool {
+    record["attributes"].as_object().is_some_and(JsonMap::is_empty)
+        && projected.is_some_and(|p| matches!(
+            p.raw().metadata_section("attributes"),
+            ReadOnlyField::Value(Json::Object(map)) if !map.is_empty()
+        ))
+}
+
+fn clears_shared_tags(record: &Json, projected: Option<&ProjectedNode>) -> bool {
+    record["collection_tags"].as_array().is_some_and(Vec::is_empty)
+        && projected.is_some_and(|p| matches!(
+            p.raw().metadata_section("collection_tags"),
+            ReadOnlyField::Value(Json::Array(items)) if !items.is_empty()
+        ))
+}
+
+fn create_attributes(record: &Json, projected: Option<&ProjectedNode>) -> JsonMap<String, Json> {
+    if let Some(attrs) = record.get("attributes") {
+        return attrs.as_object().cloned().unwrap_or_default();
+    }
+    match projected.map(|p| p.raw().metadata_section("attributes")) {
+        Some(ReadOnlyField::Value(Json::Object(map))) => map,
+        _ => JsonMap::new(),
+    }
 }
 
 pub(super) fn create_tags_known(record: &Json, projected: Option<&ProjectedNode>) -> bool {

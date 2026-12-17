@@ -1253,6 +1253,8 @@ fn collection_service_projected_stubs_stay_unmaterialized_across_tag_queries() {
                         "parent": "ws",
                         "properties": {},
                         "collection_tags": ["quest", "loot"],
+                        "attributes": {"Level": 7},
+                        "attributes_known": true,
                         "collection_tags_known": true
                     }
                 },
@@ -1304,6 +1306,35 @@ fn collection_service_projected_stubs_stay_unmaterialized_across_tag_queries() {
             }
         ]
     });
+    // Full nodes with inline tags must inherit the same attributes as compact stubs.
+    let mut inline = worker_delta.clone();
+    inline["actions"][0]["node"]["collection_tags"] = json!(["quest"]);
+    let mut full = World::from_snapshot(&host_snapshot, Some(&view)).unwrap();
+    full.apply_delta(&inline, Some(&view2)).unwrap();
+    assert_eq!(full.nodes.attribute("tagged_stub", "Level"), Some(json!(7)));
+    assert_eq!(full.nodes.attributes_known("tagged_stub"), Some(true));
+
+    let mut cleared = worker_delta.clone();
+    cleared["actions"][0]["node"]["attributes"] = json!({});
+    let mut empty = World::from_snapshot(&host_snapshot, Some(&view)).unwrap();
+    empty.apply_delta(&cleared, Some(&view2)).unwrap();
+    assert_eq!(empty.nodes.attribute("tagged_stub", "Level"), None);
+    assert_eq!(empty.nodes.attributes_known("tagged_stub"), Some(true));
+
+    let mut snapshot = base_snapshot.clone();
+    snapshot["sequence"] = json!(3);
+    snapshot["nodes"].as_array_mut().unwrap().push(worker_delta["actions"][0]["node"].clone());
+    let restored = World::from_snapshot(&snapshot, Some(&view2)).unwrap();
+    assert_eq!(restored.nodes.attribute("tagged_stub", "Level"), Some(json!(7)));
+    assert_eq!(restored.nodes.attributes_known("tagged_stub"), Some(true));
+    assert_eq!(restored.nodes.tags_of("tagged_stub").unwrap().len(), 2);
+    let last = snapshot["nodes"].as_array_mut().unwrap().last_mut().unwrap();
+    last["attributes"] = json!({});
+    last["collection_tags"] = json!([]);
+    let restored = World::from_snapshot(&snapshot, Some(&view2)).unwrap();
+    assert_eq!(restored.nodes.attribute("tagged_stub", "Level"), None);
+    assert!(restored.nodes.tags_of("tagged_stub").unwrap().is_empty());
+
     // A final projection must not leak a later set_tags into the create receipt.
     let actions = [
         worker_delta["actions"][0].clone(),
@@ -1341,6 +1372,7 @@ fn collection_service_projected_stubs_stay_unmaterialized_across_tag_queries() {
         assert(#all_tags == 2 and all_tags[1] == "loot" and all_tags[2] == "quest")
 
         local target = workspace.TaggedStub
+        assert(target:GetAttribute("Level") == 7 and target:GetAttributes().Level == 7)
         assert(cs:HasTag(target, "quest") == true)
         assert(cs:HasTag(target, "missing") == false)
         assert(target:HasTag("loot") == true)
@@ -1371,6 +1403,7 @@ fn collection_service_projected_stubs_stay_unmaterialized_across_tag_queries() {
         local cs = game:GetService("CollectionService")
         local p = workspace.TaggedStub
         p:SetAttribute("Score", 1)
+        assert(p:GetAttributes().Level == 7 and p:GetAttribute("Score") == 1)
         assert(p:HasTag("quest") and cs:HasTag(p, "loot"), "tags lost after local edit")
         assert(#cs:GetTagged("quest") == 1 and #cs:GetAllTags() == 2)
         p:RemoveTag("quest")
