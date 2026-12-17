@@ -1823,7 +1823,7 @@ pub(crate) struct ColliderMemo {
     floor_motion: Arc<HashMap<u32, SurfaceMotion>>,
     // Only welded roots need a one-to-many lookup. Direct indices fit
     // alongside the build stamp in the existing part memo.
-    floor_members: HashMap<Arc<str>, Vec<u32>>,
+    floor_members: HashMap<Arc<str>, Vec<(u32, Arc<str>)>>,
     // Sorted by collider index. Only welded floors need component lookup.
     floor_components: Vec<(u32, u32)>,
     changed_floors: std::collections::HashSet<Arc<str>>,
@@ -1939,7 +1939,7 @@ impl ColliderMemo {
         self.parts.get(id).is_some_and(|part| part.floor_index == floor
             || (part.component != 0 && self.floor_components.binary_search_by_key(&floor, |p| p.0)
                 .is_ok_and(|i| self.floor_components[i].1 == part.component)))
-            || self.floor_members.get(id).is_some_and(|indices| indices.binary_search(&floor).is_ok())
+            || self.floor_members.get(id).is_some_and(|indices| indices.binary_search_by_key(&floor, |p| p.0).is_ok())
     }
 
     fn affects_support(&self, id: &str, floor: u32) -> bool {
@@ -1949,7 +1949,7 @@ impl ColliderMemo {
 
     fn queue_floor(&mut self, id: &str) {
         if let Some((key, entry)) = self.parts.get_key_value(id) {
-            if (!entry.welded_floor && entry.floor_index != u32::MAX) || self.floor_members.contains_key(id) {
+            if (!entry.inherits_motion && entry.floor_index != u32::MAX) || self.floor_members.contains_key(id) {
                 self.changed_floors.insert(key.clone());
             }
         }
@@ -1966,11 +1966,28 @@ impl ColliderMemo {
         for id in self.changed_floors.drain() {
             let Some(entry) = self.parts.get(&id) else { continue };
             let motion = view.read_only_node(&id).and_then(|node| {
-                let origin = received_vector_ref(read_node_frame(&node)?.get("position"))?;
+                let origin = if entry.welded_floor && entry.floor_index != u32::MAX {
+                    simulator.surfaces.collider(entry.floor_index).center
+                } else {
+                    received_vector_ref(read_node_frame(&node)?.get("position"))?
+                };
                 SurfaceMotion::received(view, &node, origin)
             });
-            let direct = (!entry.welded_floor && entry.floor_index != u32::MAX).then_some(entry.floor_index);
-            for index in direct.into_iter().chain(self.floor_members.get(&id).into_iter().flatten().copied()) {
+            if !entry.inherits_motion && entry.floor_index != u32::MAX {
+                let index = entry.floor_index;
+                motions.remove(&index);
+                SurfaceMotion::collect(motions, index as usize, motion);
+            }
+            for &(index, ref member) in self.floor_members.get(&id).into_iter().flatten() {
+                // A hub's first velocity (even zero) supersedes any deck
+                // fallback, regardless of the order of this batch.
+                if let Some(deck) = self.parts.get_mut(member) {
+                    deck.inherits_motion = motion.is_some();
+                }
+                let motion = motion.or_else(|| {
+                    let node = view.read_only_node(member)?;
+                    SurfaceMotion::received(view, &node, simulator.surfaces.collider(index).center)
+                });
                 motions.remove(&index);
                 SurfaceMotion::collect(motions, index as usize, motion);
             }
@@ -2112,9 +2129,9 @@ impl ColliderMemo {
 
 struct MemoEntry {
     component: u32,
-    // Welded members still identify the supporting shape for geometry
-    // changes, but only their root supplies motion updates.
+    // Welded decks without a received hub velocity use their own motion.
     welded_floor: bool,
+    inherits_motion: bool,
     floor_index: u32,
     /// The record the result came from.
     record: rove_client_core::world::RecordMark,
@@ -2623,6 +2640,7 @@ fn received_surfaces_memo(
                 entry.floor_index = u32::MAX;
                 entry.component = 0;
                 entry.welded_floor = false;
+                entry.inherits_motion = false;
                 entry.collider.as_deref().map(MemoCollider::collider)
             }
             None => {
@@ -2630,6 +2648,7 @@ fn received_surfaces_memo(
                 parts.insert(node.shared_id(), MemoEntry {
                     component: 0,
                     welded_floor: false,
+                    inherits_motion: false,
                     floor_index: u32::MAX,
                     record: node.record_mark(),
                     collider: MemoCollider::of(collider),
@@ -2728,14 +2747,7 @@ fn received_surfaces_memo(
         if !character {
             if let Some(&(root, _)) = placement {
                 if let Some((key, _)) = parts.get_key_value(root) {
-                    memo.floor_members.entry(key.clone()).or_default().push(surfaces.len() as u32);
-                }
-            }
-            if let Some(part) = parts.get_mut(id) {
-                part.welded_floor = placement.is_some();
-                part.floor_index = surfaces.len() as u32;
-                if part.welded_floor && part.component != 0 {
-                    memo.floor_components.push((part.floor_index, part.component));
+                    memo.floor_members.entry(key.clone()).or_default().push((surfaces.len() as u32,id.clone()));
                 }
             }
             let inherited = placement.and_then(|&(root, _)| {
@@ -2745,6 +2757,14 @@ fn received_surfaces_memo(
                     SurfaceMotion::received(view, &node, origin)
                 })
             });
+            if let Some(part) = parts.get_mut(id) {
+                part.inherits_motion = inherited.is_some();
+                part.welded_floor = placement.is_some();
+                part.floor_index = surfaces.len() as u32;
+                if part.welded_floor && part.component != 0 {
+                    memo.floor_components.push((part.floor_index, part.component));
+                }
+            }
             SurfaceMotion::collect(floor_motion, surfaces.len(), inherited.or_else(|| {
                 SurfaceMotion::received(view, &view.read_only_node(id)?, bounds.center)
             }));
@@ -5074,7 +5094,7 @@ mod tests {
     #[test]
     fn live_floor_velocity_changes_before_cached_geometry_expires() {
         use serde_json::json;
-        for welded in [false, true] {
+        for (welded, deck) in [(false,false),(true,false),(true,true)] {
             let mut source = received_world(7.).to_snapshot();
             let id = if welded {
                 let nodes = source["nodes"].as_array_mut().unwrap();
@@ -5086,13 +5106,14 @@ mod tests {
                         "Part0Internal":{"$ref":"1:8"},"Part1Internal":{"$ref":"1:7"},
                         "CFrame0":{"position":[3,0,0],"rotation_id":2}}}),
                 ]);
-                "1:8"
+                if deck { "1:7" } else { "1:8" }
             } else { "1:7" };
             let mut world = rove_client_core::world::WorldStore::from_snapshot(&source).unwrap();
             let mut p = LocalPrediction::default();
             let parents = test_parents();
             p.advance(&world.view(), &parents, "1:2", 42, 7, true, &[], 1.).unwrap();
-            for (seq, speed) in [(11,6.),(12,-9.),(13,0.),(14,3.)] {
+            for (seq, speed) in [(11,6.),(12,-9.),(13,0.),(14,3.),(15,7.),(16,8.),(17,0.),(18,4.)] {
+                let id = if deck && matches!(seq,15|17) { "1:8" } else { id };
                 let key = if seq==12 || seq==13 { "Velocity" } else { "AssemblyLinearVelocity" };
                 let delta = json!({"version":1,"delta":true,"sequence":seq,"actions":[
                     {"kind":"set","sequence":seq,"id":id,"fields":{
@@ -5106,7 +5127,12 @@ mod tests {
                 });
                 let frame = p.advance(&world.view(), &parents, "1:2", 42, 7, true, &[],
                     1. + (seq - 10) as f64 * 0.02).unwrap().unwrap();
-                assert_eq!(frame.velocity[0], speed, "seq {seq}, welded={welded}");
+                let expected = match (deck,seq) {
+                    (true,16) => 7.,
+                    (true,18) => 0.,
+                    _ => speed,
+                };
+                assert_eq!(frame.velocity[0], expected, "seq {seq}, welded={welded}, deck={deck}");
                 assert_eq!(p.collider_builds, 1);
             }
         }
