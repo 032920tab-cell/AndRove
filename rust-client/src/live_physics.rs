@@ -1835,11 +1835,13 @@ pub(crate) struct ColliderMemo {
     // Preserve base indices during filtering and welding. Extra mesh
     // colliders are appended after all ordinary parts have been placed.
     mesh_floors: HashMap<u32, MeshFloor>,
-    mesh_template: Option<Box<MeshTemplate>>,
+    mesh_templates: MeshTemplates,
     #[cfg(test)]
     template_hits: usize,
     #[cfg(test)]
     disable_template: bool,
+    #[cfg(test)]
+    single_template: bool,
     // Only welded meshes can rotate without a change to their own record.
     welded_rotations: HashMap<u32, [f64;9]>,
     // Borrow the last build only while it is still in use. Never retain
@@ -2182,7 +2184,35 @@ struct MemoEntry {
 }
 
 // Repeated platforms and moving assemblies share a local-space tessellation.
-// Keep only the most recent shape, never an unbounded copy of scene geometry.
+// A small move-to-front list avoids a hash table and keeps repeated hits
+// constant time. Charge every variant against the same per-scene budget.
+#[derive(Default)]
+struct MeshTemplates(Vec<MeshTemplate>);
+
+impl MeshTemplates {
+    const MAX_ENTRIES: usize = 16;
+    const MAX_PIECES: usize = (65536 - Self::MAX_ENTRIES * std::mem::size_of::<MeshTemplate>())
+        / std::mem::size_of::<LocalPiece>();
+
+    fn get(&mut self, source: &Arc<crate::physical_config::Hulls>, half: [f64;3]) -> Option<&MeshTemplate> {
+        let index = self.0.iter().position(|t|
+            t.source.as_ptr() == Arc::as_ptr(source) && t.half == half)?;
+        if index != 0 { self.0[..=index].rotate_right(1); }
+        self.0.first()
+    }
+
+    fn insert(&mut self, template: MeshTemplate) {
+        self.0.retain(|t| t.source.strong_count() != 0);
+        let mut count = template.pieces.len();
+        let keep = self.0.iter().take(Self::MAX_ENTRIES-1).take_while(|t| {
+            count += t.pieces.len();
+            count <= Self::MAX_PIECES
+        }).count();
+        self.0.truncate(keep);
+        self.0.insert(0,template);
+    }
+}
+
 struct MeshTemplate {
     source: std::sync::Weak<crate::physical_config::Hulls>,
     half: [f64;3],
@@ -2211,8 +2241,8 @@ impl MeshTemplate {
     // Stream large meshes straight to the scene. Only stage up to 64 KiB
     // of local shapes and leave the parent box intact on a partial decode.
     fn build_into(hulls: &Arc<crate::physical_config::Hulls>, parent: &Collider,
-        surfaces: &mut Vec<Collider>, index: usize, cache: &mut Option<Box<Self>>) -> Option<()> {
-        const LIMIT: usize = 65536 / std::mem::size_of::<LocalPiece>();
+        surfaces: &mut Vec<Collider>, index: usize, cache: &mut MeshTemplates) -> Option<()> {
+        const LIMIT: usize = MeshTemplates::MAX_PIECES;
         let half = parent.half;
         let frame = Collider::from_half(ShapeKind::Block,[0.;3],crate::physics_sender::IDENTITY,half,false);
         let pieces = crate::owned_part_scene::MeshPiece::from_hulls(hulls)?;
@@ -2232,7 +2262,7 @@ impl MeshTemplate {
         }
         surfaces[index] = first?;
         if surfaces.len()-start < LIMIT {
-            *cache = Some(Box::new(Self {source:Arc::downgrade(hulls),half,pieces:local.into_boxed_slice()}));
+            cache.insert(Self {source:Arc::downgrade(hulls),half,pieces:local.into_boxed_slice()});
         }
         Some(())
     }
@@ -3014,17 +3044,17 @@ fn received_surfaces_near(
                 continue;
             }
             #[cfg(test)]
-            if memo.disable_template { memo.mesh_template = None; }
-            if let Some(template) = memo.mesh_template.as_ref().filter(|t|
-                t.half == parent.half && t.source.as_ptr() == Arc::as_ptr(&hulls))
-            {
+            if memo.disable_template { memo.mesh_templates.0.clear(); }
+            #[cfg(test)]
+            if memo.single_template { memo.mesh_templates.0.truncate(1); }
+            if let Some(template) = memo.mesh_templates.get(&hulls,parent.half) {
                 if start + template.pieces.len() - 1 > 65_536 { continue; }
                 surfaces[index as usize] = template.pieces[0].placed(&parent);
                 surfaces.extend(template.pieces[1..].iter().map(|p|p.placed(&parent)));
                 #[cfg(test)]
                 { memo.template_hits += 1; }
             } else if MeshTemplate::build_into(&hulls,&parent,&mut surfaces,index as usize,
-                &mut memo.mesh_template).is_none() {
+                &mut memo.mesh_templates).is_none() {
                 continue;
             }
             Arc::downgrade(&hulls)
@@ -7736,16 +7766,16 @@ mod tests {
         use serde_json::json;
         let mut parents = test_parents();
         parents.insert("MeshPart".into(),"BasePart".into());
-        for (anchored,welded,velocity,moving) in [
-            (true,false,false,false),(false,false,false,false),(false,true,false,false),
-            (true,false,true,false),(true,false,false,true),
+        for (anchored,welded,velocity,moving,variants) in [
+            (true,false,false,false,1),(false,false,false,false,1),(false,true,false,false,1),
+            (true,false,true,false,1),(true,false,false,true,1),(true,false,false,true,8),
         ] {
             let mut source = received_world(7.).to_snapshot();
             let nodes = source["nodes"].as_array_mut().unwrap();
             let config = crate::physical_config::tests::platform_hex(5);
             for i in 0..128 {
                 nodes.push(json!({"id":format!("mesh{i}"),"class_name":"MeshPart","parent":"1:4",
-                    "properties":{"Anchored":anchored,"CanCollide":true,"Size":[24,2,4],
+                    "properties":{"Anchored":anchored,"CanCollide":true,"Size":[24+i%variants,2,4],
                         "CFrame":{"position":[i%16*30,5,i/16*10],"rotation_id":2},
                         "PhysicalConfigData":{"$bytes_hex":config}}}));
                 if welded {
@@ -7775,20 +7805,57 @@ mod tests {
                 }
                 let view = store.view();
                 let cached = (i+i/2)%2;
-                memo.disable_template = cached==0;
+                memo.disable_template = cached==0 && variants==1;
+                memo.single_template = cached==0 && variants>1;
+                let hits = memo.template_hits;
                 if cached==0 { memo.previous_world = std::sync::Weak::new(); }
                 let start = std::time::Instant::now();
                 let next = build(&mut memo,&view);
                 times[cached].push(start.elapsed().as_micros());
+                if moving && cached==1 { assert!(memo.template_hits-hits >= 128-variants); }
                 assert_eq!(next.len(),world.len());
                 world = next;
             }
             let [baseline,cached] = times.map(|mut t| { t.sort_unstable(); (t[4]+t[5])/2 });
             assert_eq!(memo.mesh_reuses,if moving {0} else {1280});
-            if moving { assert_eq!(memo.template_hits,127+1280); }
-            eprintln!("anchored={anchored} welded={welded} velocity={velocity} moving={moving} shapes={} baseline_us={baseline} cached_us={cached} hits={}",
+            if moving && variants==1 { assert_eq!(memo.template_hits,127+1280); }
+            eprintln!("anchored={anchored} welded={welded} velocity={velocity} moving={moving} variants={variants} shapes={} baseline_us={baseline} cached_us={cached} hits={}",
                 world.len(),memo.mesh_reuses);
         }
+    }
+
+    #[test]
+    fn mesh_templates_share_budget_and_evict_cold_or_expired_shapes() {
+        let value = serde_json::json!({"$bytes_hex":crate::physical_config::tests::platform_hex(5)});
+        let hulls = crate::physical_config::collision_hulls(&value,None).unwrap();
+        let mut cache = MeshTemplates::default();
+        let add = |cache:&mut MeshTemplates, source:&Arc<crate::physical_config::Hulls>, x:f64| {
+            let parent = Collider::from_half(ShapeKind::Block,[0.;3],crate::physics_sender::IDENTITY,[x,1.,2.],false);
+            let mut surfaces = vec![parent];
+            MeshTemplate::build_into(source,&parent,&mut surfaces,0,cache).unwrap();
+            let template = cache.get(source,parent.half).unwrap();
+            assert_eq!(template.pieces.len(),surfaces.len());
+            for (p,c) in template.pieces.iter().zip(surfaces) { assert_eq!(p.placed(&parent),c); }
+            assert!(cache.0.len()<=MeshTemplates::MAX_ENTRIES);
+            assert!(cache.0.iter().map(|t|t.pieces.len()).sum::<usize>()<=MeshTemplates::MAX_PIECES);
+        };
+        for i in 1..=32 {
+            add(&mut cache,&hulls,i as f64);
+            assert!(cache.get(&hulls,[1.,1.,2.]).is_some());
+        }
+        assert!(cache.get(&hulls,[2.,1.,2.]).is_none());
+        assert!(cache.get(&hulls,[32.,1.,2.]).is_some());
+        let mut many = (*hulls).clone();
+        many.hulls = (0..12).flat_map(|_| hulls.hulls.iter().cloned()).collect();
+        let many = Arc::new(many);
+        add(&mut cache,&many,1.);
+        assert_ne!(cache.get(&many,[1.,1.,2.]).unwrap().pieces.len(),
+            cache.get(&hulls,[1.,1.,2.]).unwrap().pieces.len());
+        add(&mut cache,&many,2.);
+        assert!(cache.get(&many,[1.,1.,2.]).is_none());
+        drop(many);
+        add(&mut cache,&hulls,33.);
+        assert!(cache.0.iter().all(|t| t.source.as_ptr()==Arc::as_ptr(&hulls)));
     }
 
     #[test]
@@ -7797,26 +7864,26 @@ mod tests {
         let hulls = crate::physical_config::collision_hulls(&value,None).unwrap();
         let parent = Collider::from_half(ShapeKind::Block,[30.,5.,0.],
             [0.,0.,1.,0.,1.,0.,-1.,0.,0.],[12.,1.,2.],false);
-        let mut cache = None;
+        let mut cache = MeshTemplates::default();
         let mut surfaces = vec![parent];
         MeshTemplate::build_into(&hulls,&parent,&mut surfaces,0,&mut cache).unwrap();
-        assert_eq!(cache.as_ref().unwrap().pieces.len(),surfaces.len());
+        assert_eq!(cache.get(&hulls,parent.half).unwrap().pieces.len(),surfaces.len());
         for z in [-8.,0.,8.] {
             let hit = surfaces.iter().any(|c| c.raycast([30.,9.,z],[0.,-1.,0.],10.).is_some());
             assert_eq!(hit,z!=0.);
         }
         let mut many = (*hulls).clone();
         many.hulls = (0..32).flat_map(|_| hulls.hulls.iter().cloned()).collect();
-        let mut cache = None;
+        let mut cache = MeshTemplates::default();
         let mut large = vec![parent];
         MeshTemplate::build_into(&Arc::new(many),&parent,&mut large,0,&mut cache).unwrap();
         assert_eq!(large.len(),32*surfaces.len());
-        assert!(cache.is_none());
+        assert!(cache.0.is_empty());
         let mut full = vec![parent;65_535];
         assert!(MeshTemplate::build_into(&hulls,&parent,&mut full,0,&mut cache).is_none());
         assert_eq!(full.len(),65_535);
         assert_eq!(full[0],parent);
-        assert!(cache.is_none());
+        assert!(cache.0.is_empty());
     }
 
     #[test]
