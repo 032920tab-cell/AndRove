@@ -58,6 +58,16 @@ fn next_generation() -> u64 {
     NEXT_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum AssetKind {
+    Document,
+    Image,
+    Mesh,
+    Video,
+    Any,
+    Independent,
+}
+
 #[derive(Clone, Default)]
 pub struct SnapshotMeta {
     server_clock: ServerClock,
@@ -70,6 +80,7 @@ pub struct SnapshotMeta {
     generation: u64,
     // Host media caches must ignore ordinary delta/sequence updates.
     client_api_revision: u64,
+    asset_revisions: [u64; 4],
     // Unlike the media revision, this includes non-media topic patches.
     pub(crate) lookup_revision: u64,
     pub(crate) profile_index: Rc<crate::rust_host::client_data::ProfileIndex>,
@@ -202,11 +213,29 @@ impl SnapshotMeta {
 
     pub(crate) fn invalidate_media(&mut self) {
         self.generation = next_generation();
+        self.asset_revisions.fill(self.generation);
         self.client_api_revision = self.generation;
         self.lookup_revision = self.generation;
     }
 
+    pub(crate) fn asset_revision(&self, kind: AssetKind) -> u64 {
+        match kind {
+            AssetKind::Independent => 0,
+            AssetKind::Any => *self.asset_revisions.iter().max().unwrap(),
+            _ => self.asset_revisions[kind as usize],
+        }
+    }
+
     pub(crate) fn patch_client_data(&mut self, patch: JsonMap<String, Json>) {
+        let versions = ["latestVersionUri", "assetVersions", "assetVersionHistory"]
+            .iter().any(|key| patch.contains_key(*key));
+        let changes = [
+            patch.contains_key("textDocuments"),
+            versions || patch.contains_key("imageAssets") || patch.contains_key("imageVersions"),
+            versions || patch.contains_key("meshParts") || patch.contains_key("modelVersions"),
+            patch.contains_key("video"),
+        ];
+        let old_assets = self.asset_revisions;
         if let Some(sample) = patch.get("serverTime") {
             self.server_clock.update(sample, Instant::now(), false);
         }
@@ -227,6 +256,11 @@ impl SnapshotMeta {
         }
         if !media {
             self.client_api_revision = previous;
+        }
+        for (i, changed) in changes.into_iter().enumerate() {
+            if !changed {
+                self.asset_revisions[i] = old_assets[i];
+            }
         }
         if let Some(index) = keep_profiles {
             self.profile_index = index;
@@ -321,6 +355,7 @@ impl SnapshotMeta {
         }
         if key == CLIENT_API {
             self.profile_index = Rc::default();
+            self.asset_revisions.fill(self.generation);
             self.client_api_revision = self.generation;
             self.lookup_revision = self.generation;
             return Rc::make_mut(&mut self.large).entry(key.to_owned()).or_insert(Json::Null);
@@ -335,6 +370,7 @@ impl SnapshotMeta {
         self.generation = next_generation();
         if key == CLIENT_API {
             self.profile_index = Rc::default();
+            self.asset_revisions.fill(self.generation);
             self.client_api_revision = self.generation;
             self.lookup_revision = self.generation;
         }
@@ -377,6 +413,7 @@ impl SnapshotMeta {
         self.generation = next_generation();
         if key == CLIENT_API {
             self.profile_index = Rc::default();
+            self.asset_revisions.fill(self.generation);
             self.client_api_revision = self.generation;
             self.lookup_revision = self.generation;
         }
@@ -428,6 +465,7 @@ impl SnapshotMeta {
         self.generation = other.generation;
         self.server_clock = other.server_clock;
         self.client_api_revision = other.client_api_revision;
+        self.asset_revisions = other.asset_revisions;
         self.lookup_revision = other.lookup_revision;
         self.profile_index = other.profile_index.clone();
         self.small.retain(|key, _| other.small.contains_key(key));

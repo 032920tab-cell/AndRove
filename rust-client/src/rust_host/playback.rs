@@ -220,7 +220,7 @@ struct Store {
     #[cfg(test)]
     status_queries: std::cell::Cell<usize>,
     deferred_animations: std::collections::VecDeque<String>,
-    preloaded: HashMap<Rc<str>, content_status::Status>,
+    preloaded: HashMap<Rc<str>, content_status::Cached>,
     preload_order: std::collections::VecDeque<Rc<str>>,
     animation_errors: HashMap<String, String>,
     animation_clips: HashMap<String, Rc<animation_clip::Clip>>,

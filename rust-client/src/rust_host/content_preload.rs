@@ -104,6 +104,16 @@ fn start(lua: &Lua, ctx: &WorldRef, uri: &str, source: Source) -> mlua::Result<(
     ) {
         return Ok(());
     }
+    use world::world_snapshot_meta::AssetKind;
+    let kind = match source {
+        Source::Image => AssetKind::Image,
+        Source::Document => AssetKind::Document,
+        Source::Video => AssetKind::Video,
+        Source::Mesh => AssetKind::Mesh,
+        Source::Unknown => AssetKind::Any,
+        _ => AssetKind::Independent,
+    };
+    let revision = ctx.borrow().snapshot.asset_revision(kind);
     let ok = match source {
         Source::Animation => {
             if request_animation(&mut ensure_store(lua), ctx, uri) {
@@ -139,8 +149,9 @@ fn start(lua: &Lua, ctx: &WorldRef, uri: &str, source: Source) -> mlua::Result<(
     let result = if ok { Status::Success } else { Status::Failure };
     {
         let mut store = ensure_store(lua);
+        let cached = status::Cached { status: result, kind, revision };
         if let Some(current) = store.preloaded.get_mut(uri) {
-            *current = result;
+            *current = cached;
         } else {
             if store.preloaded.len() >= 4096 {
                 let oldest = store.preload_order.pop_front().unwrap();
@@ -148,7 +159,7 @@ fn start(lua: &Lua, ctx: &WorldRef, uri: &str, source: Source) -> mlua::Result<(
             }
             let key: Rc<str> = uri.into();
             store.preload_order.push_back(key.clone());
-            store.preloaded.insert(key, result);
+            store.preloaded.insert(key, cached);
         }
     }
     status::publish(lua, ctx, uri, result)

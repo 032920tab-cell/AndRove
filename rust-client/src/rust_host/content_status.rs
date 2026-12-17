@@ -1,6 +1,13 @@
 //! Report observed loader state. A lookup must never enqueue a download.
 use super::*;
 use crate::rust_host::{enums, signals};
+use world::world_snapshot_meta::AssetKind;
+
+pub(super) struct Cached {
+    pub(super) status: Status,
+    pub(super) kind: AssetKind,
+    pub(super) revision: u64,
+}
 
 #[derive(Copy, Clone, PartialEq, Eq)]
 pub(super) enum Status {
@@ -66,7 +73,9 @@ fn state(store: &Store, ctx: &WorldRef, reference: &str) -> Status {
             return result;
         }
     }
-    store.preloaded.get(reference).copied().unwrap_or(Status::None)
+    store.preloaded.get(reference)
+        .filter(|entry| ctx.borrow().snapshot.asset_revision(entry.kind) == entry.revision)
+        .map_or(Status::None, |entry| entry.status)
 }
 
 pub(super) fn get(lua: &Lua, ctx: &WorldRef, reference: &str) -> Status {

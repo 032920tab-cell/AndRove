@@ -431,6 +431,46 @@ fn preload_images_validate_host_pixels_and_share_cached_status() -> mlua::Result
 }
 
 #[test]
+fn preload_status_tracks_host_topics_across_actor_sync() -> mlua::Result<()> {
+    let (lua, ctx) = animation_content_test_world("", "");
+    let mut host = ctx.borrow().snapshot.clone();
+    host["client_api"] = json!({
+        "textDocuments":{"42":"Ready"},
+        "imageAssets":{"43":{"Width":1,"Height":1,"RgbaBase64":"AAAA/w=="}}
+    });
+    ctx.borrow_mut().snapshot.sync_from(&host);
+    lua.load(r#"
+        provider = game:GetService("ContentProvider")
+        states = Enum.AssetFetchStatus
+        doc = Instance.new("TextDocument")
+        doc.TextContent = Content.fromAssetId(42)
+        image = Instance.new("ImageLabel")
+        image.Image = "rbxassetid://43"
+        function check(state)
+            assert(provider:GetAssetFetchStatus(doc.TextContent.Uri) == state, state.Name)
+            assert(provider:GetAssetFetchStatus(image.Image) == states.Success, "image evicted")
+        end
+        provider:PreloadAsync({doc,image})
+        check(states.Success)
+    "#).exec()?;
+    for (patch, script) in [
+        (json!({"sensors":{},"video":{}}), "check(states.Success)"),
+        (json!({"textDocuments":null}), "check(states.None); provider:Preload(doc); check(states.Failure)"),
+        (json!({"textDocuments":{"42":""}}), "check(states.None); provider:Preload(doc); check(states.Success)"),
+    ] {
+        host.patch_client_data(patch.as_object().unwrap().clone());
+        ctx.borrow_mut().snapshot.sync_from(&host);
+        lua.load(script).exec()?;
+    }
+    host.invalidate_media();
+    ctx.borrow_mut().snapshot.sync_from(&host);
+    lua.load(r#"
+        assert(provider:GetAssetFetchStatus(doc.TextContent.Uri) == states.None)
+        assert(provider:GetAssetFetchStatus(image.Image) == states.None)
+    "#).exec()
+}
+
+#[test]
 fn preload_cache_rollover_preserves_batch_results_and_recent_statuses() -> mlua::Result<()> {
     let (lua, ctx) = animation_content_test_world("", "");
     {
@@ -438,7 +478,11 @@ fn preload_cache_rollover_preserves_batch_results_and_recent_statuses() -> mlua:
         for id in 1..=4096 {
             let key: Rc<str> = format!("rbxassetid://{id}").into();
             store.preload_order.push_back(key.clone());
-            store.preloaded.insert(key, content_status::Status::Success);
+            store.preloaded.insert(key, content_status::Cached {
+                status: content_status::Status::Success,
+                kind: world::world_snapshot_meta::AssetKind::Independent,
+                revision: 0,
+            });
         }
     }
     lua.load(r#"
