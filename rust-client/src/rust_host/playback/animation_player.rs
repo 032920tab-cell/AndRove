@@ -211,8 +211,9 @@ pub(super) fn step(lua: &Lua, ctx: &WorldRef, elapsed: f64) -> mlua::Result<()> 
             continue;
         };
         let active = p.playing && flag(ctx, &id, "Enabled", true);
+        let mut requested = Vec::new();
         if active && p.pending {
-            let inputs = p
+            requested = p
                 .sources()
                 .filter(|s| {
                     !s.is_empty()
@@ -224,13 +225,15 @@ pub(super) fn step(lua: &Lua, ctx: &WorldRef, elapsed: f64) -> mlua::Result<()> 
                 .cloned()
                 .collect::<Vec<_>>();
             let mut retry = false;
-            for source in inputs {
-                if !request_animation(&mut store, ctx, &source)
-                    && !store.animation_requested.contains(&source)
-                {
-                    retry = true;
+            // Keep only newly queued sources. Multiple graph inputs or
+            // players can share a clip, and full queues retry next tick.
+            requested.retain(|source| {
+                if request_animation(&mut store, ctx, source) {
+                    return true;
                 }
-            }
+                retry |= !store.animation_requested.contains(source);
+                false
+            });
             store.players.get_mut(&id).unwrap().pending = retry;
         }
         let p = &store.players[&id];
@@ -272,6 +275,9 @@ pub(super) fn step(lua: &Lua, ctx: &WorldRef, elapsed: f64) -> mlua::Result<()> 
             p.posing = false;
         }
         drop(store);
+        for source in requested {
+            content_status::publish(lua, ctx, &source, content_status::Status::Loading)?;
+        }
         publish(lua, ctx, &id, active && !ended, position)?;
         if ended {
             playback_event(lua, ctx, &id, "Ended", vec![])?;

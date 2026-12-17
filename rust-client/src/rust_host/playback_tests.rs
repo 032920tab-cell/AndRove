@@ -274,6 +274,54 @@ fn animation_content_test_world(animation_id: &str, animation_content: &str) -> 
 }
 
 #[test]
+fn animation_players_publish_one_loading_transition_per_shared_clip() -> mlua::Result<()> {
+    let (lua, ctx) = animation_content_test_world("", "");
+    let scheduler = Rc::new(RefCell::new(super::super::scheduler::Scheduler::new()));
+    super::super::scheduler::install(&lua, &scheduler)?;
+    lua.load(r#"
+        provider = game:GetService("ContentProvider")
+        states = Enum.AssetFetchStatus
+        good, bad = "rbxassetid://101", "rbxassetid://102"
+        received = {}
+        for _, uri in {good, bad} do
+            local events = {}
+            received[uri] = events
+            provider:GetAssetFetchStatusChangedSignal(uri):Connect(function(status)
+                table.insert(events, status)
+            end)
+            for i=1,2 do
+                local p = Instance.new("AnimationPlayer", workspace)
+                p.AnimationContent = Content.fromUri(uri)
+                if i==2 then p:Play() end
+            end
+        end
+    "#).exec()?;
+    step(&lua, &ctx, 0.1)?;
+    step(&lua, &ctx, 0.1)?;
+    super::super::scheduler::step(&lua, &scheduler, Instant::now(), Duration::from_millis(50));
+    lua.load(r#"
+        assert(provider.RequestQueueSize==2)
+        for uri, events in received do
+            assert(provider:GetAssetFetchStatus(uri)==states.Loading)
+            assert(#events==1 and events[1]==states.Loading, "loading events: "..#events)
+        end
+    "#).exec()?;
+    let clip = json!({"version":1,"kind":"KeyframeSequence","length":1.0,
+        "looped":false,"priority":null,"keyframes":[{"time":0.0,"name":"Start","markers":[]}]});
+    complete_animation_requests(&lua, &json!([
+        {"reference":"rbxassetid://101","clip":clip},
+        {"reference":"rbxassetid://102","error":"unavailable"}
+    ]))?;
+    step(&lua, &ctx, 0.1)?;
+    super::super::scheduler::step(&lua, &scheduler, Instant::now(), Duration::from_millis(50));
+    lua.load(r#"
+        assert(provider.RequestQueueSize==0)
+        assert(#received[good]==2 and received[good][2]==states.Success)
+        assert(#received[bad]==2 and received[bad][2]==states.Failure)
+    "#).exec()
+}
+
+#[test]
 fn content_status_observes_real_transitions_without_requesting_assets() -> mlua::Result<()> {
     let (lua, ctx) = animation_content_test_world("rbxassetid://12345", "");
     let scheduler = Rc::new(RefCell::new(super::super::scheduler::Scheduler::new()));
