@@ -2310,6 +2310,33 @@ fn landing_summary_follows_a_tilted_moving_deck_surface() {
 }
 
 #[test]
+fn landing_summary_samples_accelerating_rider_at_touchdown() {
+    run_after(r#"
+        workspace.Gravity=360
+        local deck=block(0,20,0,20,.2,10)
+        deck.Anchored=false
+        local drive=Instance.new("BodyVelocity",deck)
+        drive.MaxForce=v(1e9,1e9,1e9)
+        drive.P=1e9
+        drive.Velocity=v(0,30,0)
+        deck.AssemblyLinearVelocity=drive.Velocity
+        root.CFrame=CFrame.new(0,25,0)
+        root.AssemblyLinearVelocity=v(0,-270,0)
+        h:Move(Vector3.zero,false)
+        deck:BindToCollisionSummaries(function(rows)
+            for _,p in rows do if p.Part1==root then landing=landing or p end end
+        end)
+        steps(1)
+    "#,r#"
+        assert(landing,"missing landing")
+        local t=3.8/(300+math.sqrt(300^2+720*1.9))
+        assert(math.abs(landing.RelativeVelocity.Y+300+360*t)<.001,tostring(landing.RelativeVelocity))
+        assert(math.abs(landing.Time-t)<.000001,tostring(landing.Time))
+        assert(math.abs(landing.Point.Y-20.1-30*t)<.001,tostring(landing.Point))
+    "#);
+}
+
+#[test]
 fn landing_summary_uses_the_moving_deck_at_contact_not_frame_end() {
     run_after(r#"
         workspace.Gravity=0

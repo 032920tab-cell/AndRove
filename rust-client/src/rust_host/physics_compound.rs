@@ -501,6 +501,9 @@ impl Shapes {
         let length = len3(delta);
         let dir = scale3(delta, 1. / length);
         let slope = rider.walk.as_ref()?.params.max_slope_cos;
+        let bend = rider.walk.as_ref()?.fall_bend;
+        let mut linear = travel;
+        linear[1] -= bend;
         let mut best = None;
         for p in self.pieces(index, deck) {
             if !path.overlaps(&p.bounds, TOUCH_MARGIN)
@@ -510,19 +513,33 @@ impl Shapes {
             let Some(c) = Collider::new(kind, pose.position, pose.rotation, pose.size, false) else { continue };
             for (x,z) in std::iter::once((0.,0.)).chain(crate::humanoid_motion::floor_corners(half)) {
                 let offset = [x,0.,z];
-                let Some((distance, n)) = c.raycast(add3(start, offset), dir, length) else { continue };
+                let (time, point, n) = if bend < 0. && linear[1] <= 0. {
+                    let origin = add3(sub3(end, travel), offset);
+                    if let Some((time, hit)) = crate::collision_world::CollisionWorld::moving_foot(
+                        &c, origin, linear, bend, slope,
+                    ) {
+                        (time, hit.position, hit.normal)
+                    } else {
+                        // Retain the initial overlap tolerance for resting feet.
+                        let Some((distance, n)) = c.raycast(add3(start, offset), dir, length) else { continue };
+                        if distance * -dir[1] > TOUCH_MARGIN { continue; }
+                        (0., add3(add3(start, offset), scale3(dir, distance)), n)
+                    }
+                } else {
+                    let Some((distance, n)) = c.raycast(add3(start, offset), dir, length) else { continue };
+                    let time = ((distance / length * -delta[1] - TOUCH_MARGIN) / -dy).clamp(0., 1.);
+                    (time, add3(add3(start, offset), scale3(dir, distance)), n)
+                };
                 if n[1] < slope { continue; }
                 // The contact must still be under the rider at the endpoint.
                 let origin = [end[0]+x, start[1], end[2]+z];
                 let Some((t, normal)) = c.raycast(origin, [0.,-1.,0.], -delta[1]) else { continue };
                 let depth = -delta[1] - t;
-                let time = ((distance / length * -delta[1] - TOUCH_MARGIN) / -dy).clamp(0., 1.);
                 if normal[1] < slope || depth <= 0. { continue; }
                 if best.is_none_or(|old: Landing|
                     time < old.time || (time == old.time && depth > old.depth)) {
                     let mut bounds = p.bounds;
                     bounds.max[1] = end[1] + depth;
-                    let point = add3(add3(start, offset), scale3(dir, distance));
                     best = Some(Landing { bounds, member: p.index, depth, time, point, normal: n });
                 }
                 // A valid center support takes precedence on this piece.

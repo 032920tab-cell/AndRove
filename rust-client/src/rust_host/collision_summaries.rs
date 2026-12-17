@@ -233,18 +233,29 @@ impl Frame {
         if !self.watched.contains(aid) && !self.watched.contains(bid) { return; }
         let end = self.time;
         let remaining = 1. - fraction;
-        let da = scale3(sub3(a.step_start, a.pos), remaining);
-        let db = scale3(sub3(b.step_start, b.pos), remaining);
-        face.point = add3(face.point, da);
+        let rewind = |body: &SimulatedAssembly| {
+            let mut offset = scale3(sub3(body.step_start, body.pos), remaining);
+            let mut motion = Motion::of(body);
+            if let Some(walk) = body.walk.as_ref().filter(|w| w.fall_bend != 0. && self.substep > 0.) {
+                offset[1] -= walk.fall_bend * fraction * remaining;
+                motion.linear[1] -= 2. * walk.fall_bend * remaining / self.substep;
+            }
+            motion.translated(offset)
+        };
+        let ma = rewind(a);
+        let mb = rewind(b);
+        // Face points are expressed relative to A's straight sweep, even
+        // when its actual center follows an arc.
+        face.point = add3(face.point, scale3(sub3(a.step_start, a.pos), remaining));
         self.time = end - self.substep * remaining;
         // A spinning weld's root traces an arc around the mass center.
         // Rewinding its endpoint translation cannot recover the velocity
         // at the struck member. Use the solver's sample when available.
         let other = match surface_velocity {
             Some(linear) => Motion { center: face.point, linear, angular: [0.; 3] },
-            None => Motion::of(b).translated(db),
+            None => mb,
         };
-        self.pair(aid, bid, Motion::of(a).translated(da), other, face);
+        self.pair(aid, bid, ma, other, face);
         self.time = end;
     }
     pub(super) fn fixed(&mut self, a: &str, ma: Motion, b: &StaticCollider, face: Face) {

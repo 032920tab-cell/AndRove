@@ -1515,7 +1515,7 @@ impl CollisionWorld {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn sweep_arc(&self, start: Vec3, linear: Vec3, bend: f64, radius: f64, mut limit: f64,
+    fn sweep_arc(&self, start: Vec3, linear: Vec3, bend: f64, radius: f64, limit: f64,
         accept: impl Fn(Vec3) -> bool, scratch: &mut Vec<u32>) -> Option<(f64, RayHit)> {
         let at = |t: f64| [
             start[0] + linear[0] * t,
@@ -1528,9 +1528,23 @@ impl CollisionWorld {
             std::array::from_fn(|i| start[i].max(end[i]) + radius),
             scratch,
         );
+        Self::arc_hits(start, linear, bend, radius, limit, accept,
+            scratch.iter().map(|&i| (i, &self.colliders[i as usize])))
+    }
+
+    pub(crate) fn moving_foot(shape: &Collider, start: Vec3, linear: Vec3, bend: f64, slope: f64) -> Option<(f64, RayHit)> {
+        Self::arc_hits(start, linear, bend, 0., 1., |n| n[1] >= slope, std::iter::once((0, shape)))
+    }
+
+    fn arc_hits<'a>(start: Vec3, linear: Vec3, bend: f64, radius: f64, mut limit: f64,
+        accept: impl Fn(Vec3) -> bool, shapes: impl Iterator<Item = (u32, &'a Collider)>) -> Option<(f64, RayHit)> {
+        let at = |t: f64| [
+            start[0] + linear[0] * t,
+            start[1] + (linear[1] + bend * t) * t,
+            start[2] + linear[2] * t,
+        ];
         let mut best = None;
-        for &i in scratch.iter() {
-            let shape = &self.colliders[i as usize];
+        for (i, shape) in shapes {
             if radius == 0. && shape.kind != ShapeKind::Ball {
                 // A foot is a point, not a rounded probe. Intersect the
                 // parabola with each walkable face so a simultaneous side
