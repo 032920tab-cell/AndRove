@@ -1640,6 +1640,7 @@ pub(crate) struct RayCache {
 struct RayWindow {
     region: Option<WorldAabb>,
     populated: bool,
+    strict: bool,
     rows: Vec<u32>,
 }
 
@@ -1647,7 +1648,7 @@ impl RayWindow {
     const MIN_PARTS: usize = 512;
     const MAX_ROWS: usize = 512;
 
-    fn select(&mut self, parts: &[CachedPart], query: WorldAabb) -> bool {
+    fn select(&mut self, parts: &[CachedPart], query: WorldAabb, strict: bool) -> bool {
         if !self.region.is_some_and(|b| (0..3).all(|i| {
             b.low[i] <= query.low[i] && query.high[i] <= b.high[i]
         })) {
@@ -1659,8 +1660,11 @@ impl RayWindow {
             self.populated = false;
             return false;
         }
-        if !self.populated {
+        // Strict casts must still inspect distant malformed shapes and
+        // meshes. A strict window is safe for rays, not vice versa.
+        if !self.populated || (strict && !self.strict) {
             self.populated = true;
+            self.strict = strict;
             self.rows.clear();
             let region = self.region.unwrap();
             let limit = Self::MAX_ROWS.min(parts.len() / 2);
@@ -1668,6 +1672,8 @@ impl RayWindow {
                 // Non-default groups can require a slow-path check before
                 // culling, even for a part outside the spatial region.
                 if part.flags & (PREP_POSE | PREP_DEFAULT_GROUP) != (PREP_POSE | PREP_DEFAULT_GROUP)
+                    || (strict && (part.strict_shape < 0 || part.part_class() == PartClass::TriangleMesh
+                        || part.pos.iter().any(|v| v.abs() > f32::MAX as f64)))
                     || region.overlaps_center_extents(part.pos, part.ext)
                 {
                     self.rows.push(row as u32);
@@ -1999,6 +2005,20 @@ impl RayCache {
         }
     }
 
+    fn select_window(world: &world::World, bounds: WorldAabb, strict: bool) -> bool {
+        if world.nodes.len() < RayWindow::MIN_PARTS { return false; }
+        let mut cache = world.ray_cache.borrow_mut();
+        let RayCache { parts, window, .. } = &mut *cache;
+        parts.len() >= RayWindow::MIN_PARTS && parts.len() <= u32::MAX as usize
+            && window.get_or_insert_with(Default::default).select(parts, bounds, strict)
+    }
+
+    fn candidates(&self, windowed: bool) -> impl Iterator<Item = &CachedPart> {
+        let rows = windowed.then(|| self.window.as_ref().unwrap().rows.as_slice());
+        let count = rows.map_or(self.parts.len(), |r| r.len());
+        (0..count).map(move |i| &self.parts[rows.map_or(i, |r| r[i] as usize)])
+    }
+
     /// The same answer `fast_cull_part(world, id, class_name, part_class, query_aabb,
     /// ShapeMode::Strict, false, false, true, check_default_group)` gives (the
     /// GetPartsInPart, ArePartsTouchingOthers and shapecast form), from the rows a
@@ -2008,6 +2028,8 @@ impl RayCache {
         query_aabb: WorldAabb,
         check_default_group: bool,
     ) -> FastCull {
+        #[cfg(test)]
+        STRICT_VISITS.with(|v| v.set(v.get()+1));
         let part_class = part.part_class();
         match part_class {
             PartClass::NotPart => return FastCull::Culled,
@@ -2063,6 +2085,11 @@ impl RayCache {
             shape: part.shape,
         })
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    static STRICT_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[inline]
@@ -3089,15 +3116,8 @@ fn cast_ray_selected(
         return Ok(RayScan::Clear(None));
     }
     RayCache::refresh(world);
-    let use_window = if !cf.blocks_fast_cull() && world.nodes.len() >= RayWindow::MIN_PARTS {
-        let mut cache = world.ray_cache.borrow_mut();
-        let RayCache { parts, window, .. } = &mut *cache;
-        parts.len() >= RayWindow::MIN_PARTS && parts.len() <= u32::MAX as usize
-            && window.get_or_insert_with(Default::default)
-                .select(parts, WorldAabb::from_ray(origin, direction, length))
-    } else {
-        false
-    };
+    let use_window = !cf.blocks_fast_cull()
+        && RayCache::select_window(world, WorldAabb::from_ray(origin, direction, length), false);
     let cache = world.ray_cache.borrow();
     if use_window {
         let rows = &cache.window.as_ref().unwrap().rows;

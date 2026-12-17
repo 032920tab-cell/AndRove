@@ -2331,6 +2331,69 @@ fn raycast_sweeps_and_part_bounds_queries_hit_sparse_terrain_and_respect_ignore_
 }
 
 #[test]
+fn nearby_shape_casts_skip_distant_rows_and_follow_moves() -> mlua::Result<()> {
+    let parts = (0..640).map(|i| {
+        let name = format!("block{i}");
+        json!({"id":name,"class_name":"Part","name":name,"parent":"ws","properties":{
+            "CFrame":{"$cframe":{"position":[i*100,0,0],"rotation":[1,0,0,0,1,0,0,0,1]}},
+            "Size":{"$vector3":[4,4,4]},"CollisionGroup":"Default","CanQuery":true,
+            "CanCollide":true,"Anchored":true,"Material":{"$enum":{"type":"Material","value":256}}
+        }})
+    }).collect();
+    let (lua, ctx) = spatial_test_world(parts);
+    lua.load(r#"
+        local v=Vector3.new
+        function check(expected)
+            local hit=workspace:Blockcast(CFrame.new(0,10,0),Vector3.one,v(0,-20,0))
+            assert(hit and hit.Instance==expected)
+        end
+        check(workspace.block0)
+        check(workspace.block0)
+    "#).exec()?;
+    super::STRICT_VISITS.with(|v| v.set(0));
+    lua.load("for i=1,32 do check(workspace.block0) end").exec()?;
+    assert_eq!(super::STRICT_VISITS.with(|v| v.get()), 32);
+    lua.load(r#"
+        workspace.block639.CFrame=CFrame.new(0,6,0)
+        check(workspace.block639)
+        check(workspace.block639)
+        workspace.block639:Destroy()
+        check(workspace.block0)
+        check(workspace.block0)
+        probe=Instance.new("Part",workspace)
+        probe.Anchored=true
+        probe.Position=Vector3.zero
+        function overlap()
+            local hits=workspace:GetPartsInPart(probe)
+            assert(#hits==1 and hits[1]==workspace.block0)
+            assert(workspace:ArePartsTouchingOthers({probe}))
+        end
+        overlap()
+        overlap()
+    "#).exec()?;
+    super::STRICT_VISITS.with(|v| v.set(0));
+    lua.load("for i=1,16 do overlap() end").exec()?;
+    assert_eq!(super::STRICT_VISITS.with(|v| v.get()), 32);
+
+    // A distant malformed part is irrelevant to rays but requires the
+    // strict path to fall back, even when a ray warmed the same region.
+    let world = ctx.borrow();
+    let bounds = super::WorldAabb { low: [-5.; 3], high: [5.; 3] };
+    {
+        let mut cache = world.ray_cache.borrow_mut();
+        cache.window = None;
+        cache.parts.iter_mut().find(|p| &*p.id == "block638").unwrap().strict_shape = -1;
+    }
+    assert!(!super::RayCache::select_window(&world, bounds, false));
+    for strict in [false, true] {
+        assert!(super::RayCache::select_window(&world, bounds, strict));
+        let cache = world.ray_cache.borrow();
+        assert_eq!(cache.candidates(true).any(|p| &*p.id == "block638"), strict);
+    }
+    Ok(())
+}
+
+#[test]
 fn cached_shape_queries_follow_part_churn_and_keep_tie_order() -> mlua::Result<()> {
     let (lua, _) = spatial_test_world(vec![]);
     lua.load(r#"

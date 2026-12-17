@@ -1763,9 +1763,10 @@ fn get_parts(lua: &Lua, ctx: &WorldRef, root: &str, args: MultiValue) -> mlua::R
             let mut root_work = 0usize;
             let mut matched: Vec<&str> = Vec::new();
             RayCache::refresh(&world);
+            let windowed = !force_fallback_for_group && RayCache::select_window(&world, query_aabb, true);
             let cache = world.ray_cache.borrow();
 
-            for row in &cache.parts {
+            for row in cache.candidates(windowed) {
                 let candidate: &str = &row.id;
                 if candidate == root || candidate == id || row.part_class() == PartClass::Terrain {
                     continue;
@@ -1952,8 +1953,9 @@ fn are_parts_touching_others(
     }
     let mut root_work = 0usize;
     RayCache::refresh(&world);
+    let windowed = RayCache::select_window(&world, union_aabb, true);
     let cache = world.ray_cache.borrow();
-    for row in &cache.parts {
+    for row in cache.candidates(windowed) {
         let candidate: &str = &row.id;
         if candidate == root || row.part_class() == PartClass::Terrain || part_set.contains(candidate) {
             continue;
@@ -2253,6 +2255,7 @@ fn sweep_world(
             let mut root_work = 0usize;
             let mut best: Option<(ConvexHit, &str, Json)> = None;
             RayCache::refresh(&world);
+            let windowed = !force_fallback_for_group && RayCache::select_window(&world, swept_aabb, true);
             let cache = world.ray_cache.borrow();
             let better =
                 |distance: f64, id: &str, best: &Option<(ConvexHit, &str, Json)>| -> bool {
@@ -2265,7 +2268,7 @@ fn sweep_world(
                     }
                 };
 
-            for row in &cache.parts {
+            for row in cache.candidates(windowed) {
                 let candidate: &str = &row.id;
                 if candidate == root || exclude_id == Some(candidate) {
                     continue;
