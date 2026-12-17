@@ -1403,9 +1403,10 @@ pub fn received_snapshot(
         streaming_region_confirmed,
         None,
         None,
-        |character, root, _, _, _| {
+        |character, root, center, _, _, _| {
             let (surfaces, server_owner_id) =
-                received_surfaces_excluding_and_terrain(view, class_parents, Some(character), Some(root), None);
+                received_surfaces_near(view, class_parents, Some(character), Some(root), None,
+                    &mut ColliderMemo::default(), Some(center));
             (Arc::new(CollisionWorld::new(surfaces)), server_owner_id)
         },
     )?;
@@ -1430,7 +1431,7 @@ fn resolve_snapshot_parts(
     streaming_region_confirmed: bool,
     humanoid_hint: Option<&str>,
     character_children: Option<&[String]>,
-    resolve_colliders: impl FnOnce(&str, &str, [f64; 3], Option<[f64; 9]>, bool) -> (Arc<CollisionWorld>, Option<u64>),
+    resolve_colliders: impl FnOnce(&str, &str, [f64; 3], Option<[f64; 9]>, bool, u64) -> (Arc<CollisionWorld>, Option<u64>),
 ) -> Option<ResolvedSnapshotParts> {
     if view.class_name(player_id) != Some("Player")
         || view
@@ -1628,6 +1629,7 @@ fn resolve_snapshot_parts(
         position,
         received_rotation,
         server_authority.is_some_and(|flag| flag.value),
+        pose_revision,
     );
     // A root that starts inside geometry (spawn inside terrain) is lifted onto
     // that collider's top so the controller starts supported instead of sinking.
@@ -1821,6 +1823,7 @@ pub(crate) struct ColliderMemo {
     pending_links: Vec<String>,
     pair_rules: std::collections::HashSet<Arc<str>>,
     terrain_ids: Vec<Arc<str>>,
+    terrain_window: Option<([f64;3],f64)>,
     // Moving a container can change collision space without a part delta.
     collider_parents: std::collections::HashSet<Arc<str>, foldhash::fast::RandomState>,
     floor_motion: Arc<HashMap<u32, SurfaceMotion>>,
@@ -2480,13 +2483,22 @@ fn received_surfaces_excluding_and_terrain(
 }
 
 fn received_surfaces_memo(
+    view: &WorldView, parents: &HashMap<String,String>, character: Option<&str>,
+    root: Option<&str>, top: Option<f64>, memo: &mut ColliderMemo,
+) -> (Vec<Collider>, Option<u64>) {
+    received_surfaces_near(view,parents,character,root,top,memo,None)
+}
+
+fn received_surfaces_near(
     view: &WorldView,
     parents: &HashMap<String, String>,
     exclude_character: Option<&str>,
     exclude_root: Option<&str>,
     terrain_floor_top: Option<f64>,
     memo: &mut ColliderMemo,
+    focus: Option<[f64;3]>,
 ) -> (Vec<Collider>, Option<u64>) {
+    memo.terrain_window = None;
     let mut surfaces = Vec::with_capacity(memo.counts[0]);
     let mut terrain_owner = None;
     memo.stamp = memo.stamp.wrapping_add(1);
@@ -2618,26 +2630,45 @@ fn received_surfaces_memo(
             // A native grid supersedes the extent, even when entirely empty.
             // Never fill holes with an extent box if the grid exceeds budget.
             let geometry = node.property("CollisionGeometry");
-            if let Some(data) = geometry.as_ref().filter(|v| v["kind"] == "triangle_mesh") {
+            if let Some(data) = geometry.as_ref().filter(|v| matches!(v["kind"].as_str(),Some("triangle_mesh"|"voxel_grid"))) {
                 let start = surfaces.len();
+                let limit = 65_536 - unanchored.len();
+                let mesh = data["kind"] == "triangle_mesh";
                 let pose = read_node_cframe(&node).and_then(|(origin,rotation)| {
                     Some((origin,rotation?,read_node_vec3_with_default(view,&node,"Size")?))
                 });
-                let decoded = crate::rust_host::geometry::received_terrain_faces(data,pose,|face| {
-                    crate::rust_host::frame_phases::local_physics::walk_triangle(face,|c| surfaces.push(c));
-                    (surfaces.len() <= 65_536).then_some(())
-                });
-                if decoded.is_none() { surfaces.truncate(start); }
-                terrain_ranges.push((node.shared_id(),start..surfaces.len()));
-                return;
-            }
-            if let Some(data) = geometry.as_ref().filter(|v| v["kind"] == "voxel_grid") {
-                let start = surfaces.len();
-                crate::rust_host::geometry::terrain_grid_colliders(data, 65_536-start, |lo,hi,_| {
-                    if let Some(bounds) = Aabb::new(lo,hi).ok().and_then(Collider::from_aabb) {
-                        surfaces.push(bounds);
+                // Avoid allocating the full wedge set for a large remote mesh.
+                let oversized = mesh && data["triangles"].as_array()
+                    .is_some_and(|faces| faces.len() > (limit-start)/2);
+                for radius in [None,Some(256.),Some(64.),Some(16.)] {
+                    if radius.is_none() && oversized && focus.is_some() { continue; }
+                    let window = focus.zip(radius);
+                    if radius.is_some() && window.is_none() { break; }
+                    let ok = if mesh {
+                        crate::rust_host::geometry::received_terrain_faces(data,pose,|face| {
+                            if let Some((center,r)) = window {
+                                if (0..3).any(|i| face.iter().all(|p| p[i]<center[i]-r)
+                                    || face.iter().all(|p| p[i]>center[i]+r)) { return Some(()); }
+                            }
+                            crate::rust_host::frame_phases::local_physics::walk_triangle(face,|c| surfaces.push(c));
+                            (surfaces.len() <= limit).then_some(())
+                        }).is_some()
+                    } else {
+                        crate::rust_host::geometry::terrain_grid_colliders(data,limit-start,window,|lo,hi,_| {
+                            if let Some(bounds) = Aabb::new(lo,hi).ok().and_then(Collider::from_aabb) {
+                                surfaces.push(bounds);
+                            }
+                        })
+                    };
+                    if ok {
+                        if let Some((center,r)) = window {
+                            let prior = memo.terrain_window.map_or(r,|(_,old)| old);
+                            memo.terrain_window = Some((center,prior.min(r)));
+                        }
+                        break;
                     }
-                });
+                    surfaces.truncate(start);
+                }
                 terrain_ranges.push((node.shared_id(),start..surfaces.len()));
                 return;
             }
@@ -2646,7 +2677,7 @@ fn received_surfaces_memo(
             // floor at y=256 on every place (bodies hovered there, e.g. 68
             // studs above Natural Disaster Survival's tower), so only add a
             // floor when terrain data arrived, at the height given.
-            if surfaces.len() < 65_536 {
+            if surfaces.len() + unanchored.len() < 65_536 {
                 let size = read_node_vec3_with_default(view, &node, "Size");
                 let bounds = match (size, terrain_floor_top) {
                     (Some(size), _) => Aabb::new(
@@ -3811,6 +3842,12 @@ impl LocalPrediction {
         let char_children = character
             .as_deref()
             .and_then(|id| self.character_children.get(view, id));
+        let focus = self.simulator.as_ref().map(|s| s.state.center);
+        let recenter = self.collider_memo.terrain_window.is_some_and(|(old,r)| {
+            let outside = |p: [f64;3]| (0..3).any(|i| (old[i]-p[i]).abs() > r*0.5);
+            focus.is_some_and(outside) || pending_pivots.iter().any(|p| outside(p.position))
+        });
+        if recenter { self.cached_colliders = None; }
         let collider_throttle_expired = self.cached_colliders.as_ref().is_none_or(|entry| {
             let age = now_monotonic - entry.built_at;
             !((0.0..COLLIDER_REUSE_SECONDS).contains(&age)
@@ -3818,7 +3855,7 @@ impl LocalPrediction {
                     || (0.0..COLLIDER_REBUILD_MIN_SECONDS).contains(&age)))
         });
         let cached_ready = self.cached_world.as_ref().is_some_and(|cached| {
-            cached.snapshot_computed && (!cached.colliders_throttled || !collider_throttle_expired)
+            !recenter && cached.snapshot_computed && (!cached.colliders_throttled || !collider_throttle_expired)
         });
         let resolved = if cached_ready {
             self.cached_world
@@ -3833,6 +3870,7 @@ impl LocalPrediction {
             let recent_welds = &mut self.seat_welds;
             let last_received_pose = self.last_received_pose;
             let received_pose_revision = self.received_pose_revision;
+            let reliable_revision = self.received_reliable_pose_revision;
             let mut colliders_throttled = false;
             let computed = resolve_snapshot_parts(
                 view,
@@ -3843,7 +3881,7 @@ impl LocalPrediction {
                 streaming_region_confirmed,
                 Some(&humanoid),
                 char_children,
-                |char_str, root_str, received_center, received_rotation, is_server_authority| {
+                |char_str, root_str, received_center, received_rotation, is_server_authority, pose_revision| {
                     let char_key = received_instance_key(char_str).unwrap_or(u64::MAX);
                     let root_key = received_instance_key(root_str).unwrap_or(u64::MAX);
                     let terrain_floor_stale = terrain_voxels_received
@@ -3910,13 +3948,22 @@ impl LocalPrediction {
                             Some(top)
                         })
                         .flatten();
-                    let (vec_surfaces, server_owner_id) = received_surfaces_memo(
+                    let revision = pose_revision.max(if is_server_authority { reliable_revision } else { received_pose_revision });
+                    let binding = OwnBinding { world_generation:client_scope, user_id,
+                        character_id:char_key, root_part_id:root_key };
+                    let center = pending_pivots.iter().rev().find(|p| p.binding == binding
+                        && (revision..=view.sequence()).contains(&p.received_sequence))
+                        .map(|p| p.position).unwrap_or_else(|| if pose_changed {
+                            received_center
+                        } else { focus.unwrap_or(received_center) });
+                    let (vec_surfaces, server_owner_id) = received_surfaces_near(
                         view,
                         class_parents,
                         Some(char_str),
                         Some(root_str),
                         terrain_top,
                         collider_memo,
+                        Some(center),
                     );
                     *collider_builds = collider_builds.saturating_add(1);
                     // The snapshot now covers every creation up to this tick.
@@ -4450,13 +4497,14 @@ impl LocalPrediction {
                     }
                     top
                 });
-                let (vec_surfaces, server_owner_id) = received_surfaces_memo(
+                let (vec_surfaces, server_owner_id) = received_surfaces_near(
                     view,
                     class_parents,
                     character.as_deref(),
                     Some(snapshot.root_id.as_str()),
                     terrain_top,
                     &mut self.collider_memo,
+                    Some(confirmed_center),
                 );
                 self.collider_builds = self.collider_builds.saturating_add(1);
                 let surfaces = Arc::new(CollisionWorld::new(vec_surfaces));
@@ -7499,6 +7547,52 @@ mod tests {
             ]})).unwrap();
             check(&world, [30.,4.,0.], [2.,0.5,0.5]);
         }
+    }
+
+    #[test]
+    fn oversized_terrain_grid_preserves_nearby_solids() {
+        use serde_json::json;
+        let mut source = received_world(7.).to_snapshot();
+        let nodes = source["nodes"].as_array_mut().unwrap();
+        nodes.retain(|n| n["id"]!="1:7");
+        let occupancy: Vec<_> = (0..131_073).map(|i| i%2==0).collect();
+        nodes.push(json!({"id":"1:99","class_name":"Terrain","parent":"1:4","properties":{
+            "CollisionGeometry":{"kind":"voxel_grid","dimensions":[131073,1,1],
+                "origin":[-2,-4,-2],"cell_size":[4,4,4],"occupancy":occupancy}}}));
+        let world = rove_client_core::world::WorldStore::from_snapshot(&source).unwrap();
+        let mut p = LocalPrediction::default();
+        let frame = p.advance(&world.view(),&test_parents(),"1:2",42,7,true,&[],1.).unwrap().unwrap();
+        assert!(frame.grounded);
+        assert_eq!(p.simulator.as_ref().unwrap().surfaces.len(),33);
+    }
+
+    #[test]
+    fn oversized_terrain_moves_its_collision_window_with_prediction() {
+        use serde_json::json;
+        let mut source = received_world(7.).to_snapshot();
+        let nodes = source["nodes"].as_array_mut().unwrap();
+        nodes.retain(|n| n["id"]!="1:7");
+        let mut faces = vec![[0,1,2];32_768];
+        faces.extend([[3,4,5],[6,7,8]]);
+        nodes.push(json!({"id":"1:99","class_name":"Terrain","parent":"1:4","properties":{
+            "CollisionGeometry":{"kind":"triangle_mesh","vertices":[
+                [5000,0,0],[5004,0,0],[5000,0,4],
+                [-10,0,-10],[10,0,-10],[0,0,10],
+                [990,0,-10],[1010,0,-10],[1000,0,10]],"triangles":faces}}}));
+        let world = rove_client_core::world::WorldStore::from_snapshot(&source).unwrap();
+        let mut p = LocalPrediction::default();
+        let parents = test_parents();
+        for (i,x) in [0.,0.,1000.,1000.,0.].into_iter().enumerate() {
+            if let Some(sim) = p.simulator.as_mut() {
+                sim.state.center = [x,2.,0.];
+                sim.motion.clear_floor_after_pivot();
+            }
+            let frame = p.advance(&world.view(),&parents,"1:2",42,7,true,&[],1.+0.02*i as f64)
+                .unwrap().unwrap();
+            assert!(frame.grounded,"{i}: {frame:?}");
+            assert_eq!(p.simulator.as_ref().unwrap().surfaces.len(),2);
+        }
+        assert_eq!(p.collider_builds,3);
     }
 
     #[test]

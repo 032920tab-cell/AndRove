@@ -933,7 +933,7 @@ pub(super) fn terrain_snapshot_colliders(
         emit(min, max, material, Some(mesh));
         return true;
     }
-    terrain_grid_colliders(&data, limit, |min,max,mat| emit(min,max,mat,None))
+    terrain_grid_colliders(&data, limit, None, |min,max,mat| emit(min,max,mat,None))
 }
 
 // Prediction receives world vertices directly, or normalized vertices
@@ -962,13 +962,17 @@ pub(crate) fn received_terrain_faces(
 }
 
 pub(crate) fn terrain_grid_colliders(
-    data: &Json, limit: usize, emit: impl FnMut([f64;3], [f64;3], i32),
+    data: &Json, limit: usize, window: Option<([f64;3],f64)>,
+    emit: impl FnMut([f64;3], [f64;3], i32),
 ) -> bool {
     if data["kind"] != "voxel_grid" { return false; }
-    let Ok(SnapshotGrid { origin, cell_size, shape, occupancy, materials }) = snapshot_grid(data)
-        else { return false };
+    let Ok(grid) = snapshot_grid(data) else { return false };
+    let ranges = query_ranges(&grid,window.map(|(p,r)| WorldAabb {
+        low:p.map(|x| x-r), high:p.map(|x| x+r),
+    }));
+    let SnapshotGrid { origin, cell_size, shape, occupancy, materials } = grid;
     let common = data.get("material").and_then(|v| material_value(v).ok()).unwrap_or(256);
-    super::terrain_runs::collect_grid(shape.map(|n|0..n), origin, cell_size,
+    super::terrain_runs::collect_grid(ranges, origin, cell_size,
         |x,y,z| {
             let i = (x*shape[1]+y)*shape[2]+z;
             if occupancy[i].as_bool() != Some(true) { return None; }
