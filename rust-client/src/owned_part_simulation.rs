@@ -1354,6 +1354,34 @@ mod scene_cache_tests {
     }
 
     #[test]
+    fn owned_mesh_internal_faces_do_not_catch_wind_or_displace_water_twice() {
+        use crate::rust_host::frame_phases::local_physics::OwnedAir;
+        let mut grid=crate::save_game::terrain::Liquid::default();
+        grid.receive(&water_packet(&[1,255,0,0,0,129,7,0]));
+        for (left,right) in [((-2.,0.),(0.,2.)),((-2.,1.),(0.,2.)),((-2.,2.),(-1.,1.))] {
+            let blocks=[left,right].into_iter().map(|(lo,hi)| {
+                (0..8).map(|i| [if i&1==0 {lo} else {hi},
+                    if i&2==0 {-1.} else {1.},if i&4==0 {-1.} else {1.}]).collect()
+            }).collect();
+            let mesh=Arc::new(crate::rust_host::geometry::FixedGeometry::from_hulls(blocks));
+            let size=[4.,2.,2.];
+            let loads=crate::owned_part_dynamics::Loads {
+                mass:8.,moving_mesh:Some(mesh.clone()),
+                air:Some((OwnedAir::new([20.,0.,0.],0.01,0.),0.)),
+                ..Default::default()
+            };
+            let start=PartFrame{id:1,position:[0.;3],rotation:rove_client_core::physics::IDENTITY_ROTATION,
+                linear:[0.;3],angular:[0.;3]};
+            let h=1./240.;
+            let p=dynamics::step_traced(&start,size,h,0.,&loads,&[],&mut |_,_,_|{}).unwrap();
+            assert!((p.linear[0]-h).abs()<1e-9,"{left:?} {right:?}: {p:?}");
+            let wet=crate::rust_host::geometry::terrain_voxels::water::received_mesh(
+                &grid,&mesh,[0.,4.,4.],&start.rotation,size,None).unwrap();
+            assert!((wet.fraction-0.5).abs()<1e-8 && (wet.center[0]+1.).abs()<1e-8,"{wet:?}");
+        }
+    }
+
+    #[test]
     fn owned_mesh_wind_excludes_gaps_and_respects_mass_offset() {
         use crate::rust_host::frame_phases::local_physics::OwnedAir;
         let blocks = [-2.,2.].into_iter().map(|x| {

@@ -453,12 +453,38 @@ fn async_method(lua: &Lua, ctx: &WorldRef, _: &str, name: &str) -> Result<Option
 // Received collision pieces retain points but not face connectivity.
 pub(in crate::rust_host) fn water_faces(pieces: &[Vec<V>]) -> Option<Box<[[V;3]]>> {
     let mut budget = Budget(250_000);
-    let mut faces = Vec::new();
+    let mut solids = Vec::new();
     for points in pieces {
         if points.len() > 4096 { return None; }
-        for face in hull(points, &mut budget).ok()? {
-            if faces.len() >= 16384 { return None; }
-            faces.push(face.try_into().ok()?);
+        let surface = hull(points, &mut budget).ok()?;
+        solids.push((bounds(&surface), surface, std::cell::OnceCell::new()));
+    }
+    // Clip each convex skin against its neighbors. Opposing shared faces
+    // disappear; coincident exterior patches belong to the earlier piece.
+    // Keep disjoint pieces intact and never rebuild a growing union tree.
+    let mut faces = Vec::new();
+    for (i, &((lo, hi), ref surface, _)) in solids.iter().enumerate() {
+        budget.spend(solids.len()).ok()?;
+        let mut skin = None;
+        for (j, ((min, max), other, tree)) in solids.iter().enumerate() {
+            if i == j || (0..3).any(|k| hi[k] < min[k]-EPS || max[k] < lo[k]-EPS) {
+                continue;
+            }
+            if tree.get().is_none() {
+                tree.set(Tree::insert(other, &mut budget).ok()?).ok()?;
+            }
+            let mut visible = Vec::new();
+            tree.get()?.clip(skin.take().unwrap_or_else(|| surface.clone()),
+                Op::Union, i > j, &mut budget, &mut visible).ok()?;
+            let hidden = visible.is_empty();
+            skin = Some(visible);
+            if hidden { break; }
+        }
+        for face in skin.as_ref().unwrap_or(surface) {
+            for edge in face[1..].windows(2) {
+                if faces.len() >= 16384 { return None; }
+                faces.push([face[0],edge[0],edge[1]]);
+            }
         }
     }
     Some(faces.into_boxed_slice())
