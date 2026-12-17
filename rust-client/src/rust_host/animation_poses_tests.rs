@@ -437,6 +437,78 @@ fn conditional_blend_tracks_live_parameters_and_resets() {
 }
 
 #[test]
+fn over_node_preserves_masked_and_missing_channels_and_both_marker_sources() {
+    let (lua,ctx)=setup();
+    lua.load(r#"
+        local g=Instance.new("AnimationGraphDefinition")
+        g:SetAttribute("Gain",.5)
+        local function node(kind)
+            local n=Instance.new("AnimationNodeDefinition",g)
+            n.NodeType=Enum.AnimationNodeType[kind]
+            return n
+        end
+        local function wire(n,key,v)
+            local w=Instance.new("ObjectValue",n)
+            w.Name,w.Value=key,v
+            return w
+        end
+        local base,top=node("ClipNode"),node("ClipNode")
+        base:SetAttribute("AnimationId","Walk")
+        top:SetAttribute("AnimationId","Wave")
+        local mask=node("MaskNode")
+        wire(mask,"Pose",top)
+        local weights=wire(mask,"Mask",nil)
+        weights:SetAttribute("Arm",.5)
+        weights:SetAttribute("Bone",1)
+        local over=node("OverNode")
+        wire(over,"Over",mask)
+        wire(over,"Base",base)
+        local expr=Instance.new("AnimationValueNodeDefinition",g)
+        expr.NodeType=Enum.AnimationValueNodeType.Expression
+        expr:SetAttribute("Expression","Gain")
+        wire(over,"Weight",Instance.new("AnimationValueOutputDefinition",expr))
+        wire(node("GraphOutput"),"Pose",over)
+        movement=load(game:GetService("AnimationClipProvider"):RegisterAnimationClip(g))
+        marks={}
+        movement:GetMarkerReachedSignal("Step"):Connect(function(v) table.insert(marks,v) end)
+        movement:Play(0)
+    "#).exec().unwrap();
+    for (name,x) in [("Walk",4.),("Wave",12.)] {
+        let mut data=clip(x);
+        if name=="Wave" {
+            for frame in data["keyframes"].as_array_mut().unwrap() {
+                frame["poses"].as_array_mut().unwrap().pop();
+            }
+        }
+        for time in [1.25,0.5] {
+            data["keyframes"].as_array_mut().unwrap().insert(1,json!({
+                "time":time,"name":name,"poses":[],
+                "markers":[{"name":"Step","value":name}]
+            }));
+        }
+        complete(&lua,name,data);
+    }
+    let sched=lua.app_data_ref::<scheduler::SchedulerRef>().unwrap().clone();
+    let advance=|dt| {
+        step(&lua,&ctx,dt);
+        scheduler::step(&lua,&sched,std::time::Instant::now(),std::time::Duration::from_secs(1));
+    };
+    advance(1.);
+    lua.load(r#"
+        assert(math.abs(joint.Transform.X-3)<.001,tostring(joint.Transform.X))
+        assert(math.abs(bone.Transform.X-1)<.001)
+        assert(table.concat(marks,",")=="Walk,Wave",table.concat(marks,","))
+        joint.Enabled=false
+        animator:ApplyJointVelocities({joint})
+        assert(math.abs(arm.AssemblyLinearVelocity.X-3)<.01)
+        joint.Enabled=true
+        movement:SetParameter("Gain",0)
+    "#).exec().unwrap();
+    advance(0.5);
+    lua.load("assert(table.concat(marks,',')=='Walk,Wave,Walk');assert(math.abs(joint.Transform.X-3)<.001)").exec().unwrap();
+}
+
+#[test]
 fn nested_masks_affect_only_their_blend_input() {
     let (lua,ctx)=setup();
     lua.globals().set("maskRun",true).unwrap();

@@ -2372,14 +2372,32 @@ fn fire_animation_frames(
         }
         return Ok(());
     };
-    let (clip, window) = if let Some(blend) = &graph.blend {
+    let mut fire_input = |clip: &animation_clip::Clip, window: animation_parameters::ClipWindow| -> mlua::Result<()> {
+        fire_graph_input(lua,ctx,t,graph,clip,window,length,from,to,forward,include_start,work)
+    };
+    if let Some(blend) = &graph.blend {
         // Only the dominant input emits events. Prefer the lower stop on ties.
         let [first, second, third] = blend.samples(t.parameters.as_deref());
+        if blend.overlay {
+            for (id, weight, window) in [first, second] {
+                if weight != 0. {
+                    if let Some(clip) = clips.get(id) { fire_input(clip,window)?; }
+                }
+            }
+            return Ok(());
+        }
         let strongest = if second.1 > first.1 { second } else { first };
         let (id, _, window) = if third.1 > strongest.1 { third } else { strongest };
         let Some(clip) = clips.get(id) else { return Ok(()) };
-        (clip.as_ref(), window)
-    } else { (timeline, graph.window) };
+        fire_input(clip,window)
+    } else { fire_input(timeline,graph.window) }
+}
+
+fn fire_graph_input(
+    lua: &Lua, ctx: &WorldRef, t: &TrackState, graph: &animation_parameters::GraphSource,
+    clip: &animation_clip::Clip, window: animation_parameters::ClipWindow,
+    length: f64, from: f64, to: f64, forward: bool, include_start: bool, work: &mut usize,
+) -> mlua::Result<()> {
     let Some(full) = clip["length"].as_f64() else { return Ok(()) };
     let duration = window.duration(full);
     if duration <= 0. { return Ok(()); }

@@ -353,6 +353,49 @@ fn rig(
     }))
 }
 
+struct Overlay<'a> {
+    graph: &'a animation_parameters::GraphSource,
+    clip: &'a animation_clip::Clip,
+    window: animation_parameters::ClipWindow,
+    influence: f64,
+    length: f64,
+    full: f64,
+}
+
+impl<'a> Overlay<'a> {
+    fn new(store: &'a Store, graph: Option<&'a animation_parameters::GraphSource>,
+        top: (&str,f64,animation_parameters::ClipWindow), length: f64) -> Option<Self> {
+        let graph = graph?;
+        if !graph.blend.as_ref()?.overlay || top.1 == 0. { return None; }
+        let clip = store.animation_clips.get(top.0)?;
+        Some(Self { graph, clip, window: top.2, influence: top.1, length,
+            full: clip["length"].as_f64()? })
+    }
+
+    fn time(&self, position: f64) -> f64 {
+        let t = self.graph.sample_time(self.window,position,self.length,self.window.duration(self.full));
+        self.window.time(t,self.full)
+    }
+
+    fn joint(&self, path: &[String], position: f64) -> mlua::Result<f64> {
+        let poses = self.clip.poses();
+        let Ok(i) = poses.channels.binary_search_by(|c| c.path.as_slice().cmp(path)) else {
+            return Ok(1.);
+        };
+        let (_,weight) = poses.channels[i].sample(self.time(position))?;
+        Ok(1. - self.influence * weight * self.graph.overlay_mask(self.window,&path[path.len()-1]))
+    }
+
+    fn number(&self, path: &[Rc<str>], position: f64) -> mlua::Result<f64> {
+        let poses = self.clip.poses();
+        let Ok(i) = poses.numbers.binary_search_by(|c| c.path.as_ref().cmp(path)) else {
+            return Ok(1.);
+        };
+        let (_,weight) = poses.numbers[i].sample(self.time(position))?;
+        Ok(1. - self.influence * weight * self.graph.overlay_mask(self.window,&path[path.len()-3]))
+    }
+}
+
 struct Contribution {
     priority: i32,
     frame: CFrameValue,
@@ -680,7 +723,9 @@ fn plan(ctx: &WorldRef, store: &Store) -> mlua::Result<Plan> {
         if let Some(g) = graph { g.prepare_masks(params); }
         let samples = blend.map_or_else(|| [(timeline, 1., graph.map(|g| g.window).unwrap_or_default()),
             ("", 0., Default::default()), ("", 0., Default::default())], |b| b.samples(params));
-        for (source, influence, window) in samples {
+        let overlay = Overlay::new(&store,graph,samples[1],length.unwrap_or_default());
+        for (index,(source, influence, window)) in samples.into_iter().enumerate() {
+            let above = overlay.as_ref().filter(|_| index==0);
             if influence == 0. { continue; }
             let Some(clip) = store.animation_clips.get(source) else {
                 continue;
@@ -733,6 +778,7 @@ fn plan(ctx: &WorldRef, store: &Store) -> mlua::Result<Plan> {
                     value
                 });
                 let (mut frame, weight) = channel.sample(time)?;
+                let weight = weight * above.map_or(Ok(1.),|o| o.joint(path,position))?;
                 if scale != 1. {
                     frame = CFrameValue::new(frame.position.map(|v| v * scale), frame.rotation);
                 }
@@ -775,6 +821,7 @@ fn plan(ctx: &WorldRef, store: &Store) -> mlua::Result<Plan> {
                 let mask = graph.map_or(1., |g| g.mask_weight(window, &channel.path[channel.path.len()-3]));
                 if mask == 0. { continue; }
                 let (value, weight) = channel.sample(time)?;
+                let weight = weight * above.map_or(Ok(1.),|o| o.number(&channel.path,position))?;
                 let sample = NumberContribution {
                     priority: if priority == 1000 { -1 } else { priority },
                     value,

@@ -151,6 +151,7 @@ struct SecondAxis {
 }
 
 pub(super) struct Blend {
+    pub overlay: bool,
     second: Option<Box<SecondAxis>>,
     speeds: Vec<ChildSpeed>,
     pub independent: bool,
@@ -162,6 +163,10 @@ pub(super) struct Blend {
 impl Blend {
     pub fn samples(&self, params: Option<&mlua::Table>) -> [(&str, f64, ClipWindow); 3] {
         let x = self.driver.as_ref().and_then(|f| f.evaluate(params)).unwrap_or(self.position);
+        if self.overlay {
+            let [(_, base, a), (_, top, b)] = self.stops.as_slice() else { unreachable!() };
+            return [(base,1.,*a),(top,x,*b),("",0.,*b)];
+        }
         if let Some(axis) = &self.second {
             let y = axis.driver.as_ref().and_then(|f| f.evaluate(params)).unwrap_or(axis.position);
             let mut weights = axis.plane.weights([x,y]);
@@ -215,9 +220,18 @@ impl GraphSource {
     }
 
     pub fn mask_weight(&self, window: ClipWindow, name: &str) -> f64 {
+        self.mask_chain(window.mask.or(self.root_mask), None, name)
+    }
+
+    pub fn overlay_mask(&self, window: ClipWindow, name: &str) -> f64 {
+        // A mask above Over scales the final pose, not the opacity of Over.
+        self.mask_chain(window.mask, self.root_mask, name)
+    }
+
+    fn mask_chain(&self, mut next: Option<u16>, stop: Option<u16>, name: &str) -> f64 {
         let mut result = 1.;
-        let mut next = window.mask.or(self.root_mask);
         while let Some(i) = next {
+            if Some(i) == stop { break; }
             let mask = &self.masks[i as usize];
             let (invert,gain) = mask.current.get();
             let value = mask.weights.get(name).copied().unwrap_or(0.);
@@ -404,9 +418,10 @@ impl LocalGraph {
                     let id = node.attributes.get("AnimationId")?.as_str().filter(|s| !s.is_empty())?;
                     return Some(GraphSource { id: id.to_owned(), rate, factors, masks, root_mask, blend: None, window: ClipWindow::parse(node)?, offset: Default::default() });
                 }
-                ty @ ("Blend1DNode" | "Blend2DNode") => {
+                ty @ ("Blend1DNode" | "Blend2DNode" | "OverNode") => {
                     let planar = ty == "Blend2DNode";
-                    let axis = if planar { "X" } else { "Position" };
+                    let overlay = ty == "OverNode";
+                    let axis = if planar { "X" } else if overlay { "Weight" } else { "Position" };
                     let mut points = Vec::new();
                     let mut y_driver = None;
                     let mut stops = Vec::new();
@@ -487,7 +502,9 @@ impl LocalGraph {
                                 _ => return None,
                             }
                         };
-                        let x = link.attributes.get(axis)?.as_f64()?;
+                        let x = if overlay {
+                            match link.name.as_str() { "Base" => 0., "Over" => 1., _ => return None }
+                        } else { link.attributes.get(axis)?.as_f64()? };
                         if planar { points.push([x,link.attributes.get("Y")?.as_f64()?]); }
                         stops.push((x, id, window));
                     }
@@ -506,14 +523,15 @@ impl LocalGraph {
                         None
                     };
                     let id = stops.first()?.1.clone();
+                    if overlay && stops.len() != 2 { return None; }
                     // Keep the public clock in unscaled first-clip seconds.
                     let window = ClipWindow { speed: 1., driver: None, ..stops[0].2 };
-                    let position = node.attributes.get(axis).map_or(Some(0.),Json::as_f64)?;
-                    let independent = node.attributes.get("PhaseSync").is_some_and(|v| {
+                    let position = node.attributes.get(axis).map_or(Some(if overlay { 1. } else { 0. }),Json::as_f64)?;
+                    let independent = overlay || node.attributes.get("PhaseSync").is_some_and(|v| {
                         v.as_str() == Some("Unsynced") || v.as_i64() == Some(1)
                             || v["$enum"]["value"].as_i64() == Some(1)
                     });
-                    let blend = Some(Box::new(Blend { stops, position, driver, independent, speeds, second }));
+                    let blend = Some(Box::new(Blend { stops, position, driver, independent, speeds, second, overlay }));
                     return Some(GraphSource { id, rate, factors, masks, root_mask, blend, window, offset: Default::default() });
                 }
                 _ => return None,

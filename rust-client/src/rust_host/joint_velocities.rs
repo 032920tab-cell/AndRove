@@ -192,7 +192,10 @@ fn sample(
                 ("", 0., Default::default()), ("", 0., Default::default())],
             |b| b.samples(t.parameters.as_deref()),
         );
-        for (source, influence, window) in sources {
+        let overlay = Overlay::new(&store,t.graph_source.as_deref(),sources[1],end);
+        for (layer,(source, influence, window)) in sources.into_iter().enumerate() {
+            let above = overlay.as_ref().filter(|_| layer==0);
+            let parent_times = times;
             if influence == 0. {
                 continue;
             }
@@ -262,6 +265,7 @@ fn sample(
                     for (k, time) in times.into_iter().enumerate() {
                         if poses[k].is_none() {
                             let (mut pose, weight) = channel.sample(time)?;
+                            let weight = weight * above.map_or(Ok(1.),|o| o.joint(&channel.path,parent_times[k]))?;
                             if scale != 1. {
                                 pose = CFrameValue::new(
                                     pose.position.map(|v| v * scale),
