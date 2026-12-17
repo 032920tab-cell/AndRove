@@ -891,6 +891,19 @@ pub(crate) fn two_end_drive(class:&str) -> bool {
 }
 
 type DistanceEnd = (String,crate::character_contacts::Frame);
+
+// Terrain attachments are relative to world space. Sparse terrain records
+// have neither a part pose nor a dynamic body to couple to.
+fn support_frame(view: &WorldView, id: &str) -> Option<crate::character_contacts::Frame> {
+    if view.class_name(id) == Some("Terrain") {
+        return Some(([0.;3], rove_client_core::physics::IDENTITY_ROTATION));
+    }
+    crate::character_contacts::received_frame(view, id)
+}
+
+fn fixed_support(view: &WorldView, id: &str) -> bool {
+    view.class_name(id) == Some("Terrain") || field(view,id,"Anchored") == Some(json!(true))
+}
 use crate::rust_host::frame_phases::local_physics::AnimationSpring;
 
 struct AnimationSettings {
@@ -1609,11 +1622,11 @@ impl Scene {
                     let (mut a,mut b,settings) = ends?;
                     let reversed = a.0!=id;
                     if reversed { std::mem::swap(&mut a,&mut b); }
-                    if !one_way && field(view,&b.0,"Anchored")!=Some(json!(true)) {
+                    if !one_way && !fixed_support(view,&b.0) {
                         return Err("distance_requires_coupled_body");
                     }
                     let missing = "distance_reference_unavailable";
-                    let base = crate::character_contacts::received_frame(view,&b.0).ok_or(missing)?;
+                    let base = support_frame(view,&b.0).ok_or(missing)?;
                     let goal = crate::character_contacts::mul(&base,&b.1);
                     let drives = joint_drives(view,force,a.1,goal,reversed,settings,start).ok_or(missing)?;
                     let node = view.read_only_node(&b.0).ok_or(missing)?;
@@ -1676,9 +1689,9 @@ impl Scene {
                         1 => {
                             let (b,part) = second.ok_or(missing)?;
                             let (offset,axes) = attachment_pose(view,b,part).ok_or(missing)?;
-                            let frame = if part != id { Some(received::frame(view,part).ok_or(missing)?) } else { None };
+                            let frame = if part != id { Some(support_frame(view,part).ok_or(missing)?) } else { None };
                             if spin || linear {
-                                let anchored = field(view,part,"Anchored") == Some(json!(true));
+                                let anchored = fixed_support(view,part);
                                 let reaction = if spin { "ReactionTorqueEnabled" } else { "ReactionForceEnabled" };
                                 if !anchored && field(view,force,reaction)
                                     .and_then(|v| v.as_bool()).ok_or(missing)? {
@@ -1686,7 +1699,7 @@ impl Scene {
                                         else { "linear_reaction_requires_coupled_body" });
                                 }
                                 let node = view.read_only_node(part).ok_or(missing)?;
-                                let origin = vec3_ref(&frame.as_ref().ok_or(missing)?["position"]).ok_or(missing)?;
+                                let origin = frame.ok_or(missing)?.0;
                                 let motion = crate::live_physics::SurfaceMotion::received(view,&node,origin);
                                 if !anchored {
                                     let has_linear = node.has_property("AssemblyLinearVelocity") || node.has_property("Velocity");
@@ -1709,10 +1722,8 @@ impl Scene {
                                 }
                             }
                             if part == id { (axes,true) } else {
-                                let frame = frame.ok_or(missing)?;
-                                let r = received_rotation(&frame).ok_or(missing)?;
+                                let (center, r) = frame.ok_or(missing)?;
                                 if position {
-                                    let center = vec3_ref(&frame["position"]).ok_or(missing)?;
                                     let delta = crate::character_contacts::mul(&([0.;3],r),&(offset,axes)).0;
                                     reference_point = Some(std::array::from_fn(|i| center[i]+delta[i]));
                                 }

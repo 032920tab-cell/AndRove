@@ -1839,6 +1839,32 @@ mod scene_cache_tests {
     }
 
     #[test]
+    fn received_terrain_is_a_static_attachment_frame_for_joints_and_movers() {
+        let parents = HashMap::from([("Part".into(),"BasePart".into()),
+            ("Terrain".into(),"BasePart".into())]);
+        let store = created(json!([
+            {"id":"ws","class_name":"Workspace","properties":{}},
+            {"id":"bob","class_name":"Part","parent":"ws","properties":{"Mass":2.}},
+            {"id":"ground","class_name":"Terrain","parent":"ws","properties":{}},
+            {"id":"a","class_name":"Attachment","parent":"bob","received_creation_complete":true,"properties":{}},
+            {"id":"b","class_name":"Attachment","parent":"ground","properties":{
+                "CFrame":{"position":[4,0,0],"rotation":[0,-1,0,1,0,0,0,0,1]}}},
+            {"id":"rope","class_name":"RopeConstraint","parent":"ws","received_creation_complete":true,
+                "properties":{"Enabled":true,"Attachment0":{"$ref":"a"},"Attachment1":{"$ref":"b"},"Length":4.}},
+            {"id":"push","class_name":"VectorForce","parent":"ws","received_creation_complete":true,
+                "properties":{"Enabled":true,"Attachment0":{"$ref":"a"},"Attachment1":{"$ref":"b"},
+                    "RelativeTo":1,"Force":{"$vector3":[8,0,0]}}}
+        ]));
+        let scene = Scene::build(&store.view(),&parents);
+        let loads = scene.loads(&store.view(),"bob",[2.;3]).unwrap();
+        assert_eq!(loads.positions[0].target,[4.,0.,0.]);
+        let frame = PartFrame { id:1, position:[0.;3], rotation:rove_client_core::physics::IDENTITY_ROTATION,
+            linear:[-4.,0.,0.], angular:[0.;3] };
+        let out = dynamics::step_traced(&frame,[2.;3],1./240.,0.,&loads,&[],&mut |_,_,_| {}).unwrap();
+        assert!(out.linear[0].abs()<1e-5 && (out.linear[1]-4./240.).abs()<1e-6,"{out:?}");
+    }
+
+    #[test]
     fn received_joint_crosses_folders_but_not_independent_frames() {
         let parents = HashMap::from([("Part".into(),"BasePart".into()),
             ("RodConstraint".into(),"Constraint".into())]);
@@ -3179,6 +3205,16 @@ mod scene_cache_tests {
         // Fixed world force, rotating arm. Torque falls as the arm turns toward Y.
         assert!(turned.angular[2]>5.7 && turned.angular[2]<5.99, "{turned:?}");
         assert!((turned.linear[1]-4.).abs()<1e-9 && turned.linear[0].abs()<1e-9);
+        let actions = json!([
+            {"kind":"create","sequence":14,"node":{"id":"folder","class_name":"Folder","parent":"box","properties":{}}},
+            {"kind":"set","sequence":15,"id":"a","fields":{"Parent":{"$ref":"folder"}}}
+        ]);
+        sim.note_scene_actions(actions.as_array().unwrap());
+        store.apply_delta(&json!({"version":1,"delta":true,"sequence":15,"actions":actions})).unwrap();
+        assert_eq!(advance(&mut sim,&store.view(),"box").linear,turned.linear);
+        edit(&mut sim,&mut store,16,"folder",json!({"Parent":{"$ref":"other"}}));
+        assert_eq!(advance(&mut sim,&store.view(),"box").linear,[0.;3]);
+        assert_eq!(advance(&mut sim,&store.view(),"other").linear,turned.linear);
     }
 
     #[test]
