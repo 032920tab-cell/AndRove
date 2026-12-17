@@ -765,6 +765,9 @@ impl World {
     pub(crate) fn first_child_of_class(&self, parent: &str, class: &str) -> Option<String> {
         self.nodes.first_matching_child(parent, &self.node_order, |entry| entry.class_name() == class)
     }
+    pub(crate) fn has_live_children(&self, parent: &str) -> bool {
+        self.nodes.first_matching_child(parent, &self.node_order, |_| true).is_some()
+    }
     fn first_descendant(&self, root: &str, kind: world_nodes::DescendantQuery, query: &str) -> Option<String> {
         self.nodes.cached_descendant(root, kind, query, (self.order_epoch, self.node_order.len()), || {
             let matches = |entry: &world_nodes::NodeEntry| match kind {
@@ -6929,6 +6932,9 @@ fn set_property_value_watched(
         }
     }
     if key == "Parent" && old_parent != new_parent {
+        if old_parent.is_some() {
+            super::frame_phases::local_physics::parent_changed(lua, ctx, id);
+        }
         hierarchy_changed(lua, ctx, id, old_parent, new_parent)?;
         refresh_derived_properties(lua)?;
     }

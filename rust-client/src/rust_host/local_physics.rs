@@ -1144,6 +1144,34 @@ fn resolve_default_world_root(
     ws.ok_or_else(|| err("Workspace is unavailable"))
 }
 
+// Retire displaced loads before ancestry listeners can restore a binding.
+// Unrelated leaf edits need no scan of active drives.
+pub(crate) fn parent_changed(lua: &Lua, ctx: &world::WorldRef, id: &str) {
+    let Some(state) = lua.app_data_ref::<LocalPhysicsRef>() else { return };
+    let Ok(mut st) = state.0.try_borrow_mut() else { return };
+    if st.loads.is_empty() && st.positions.is_empty() { return; }
+    let w = ctx.borrow();
+    if st.world_uid != w.uid { return; }
+    if w.has_live_children(id) {
+        retire_displaced_loads(ctx, &mut st);
+        return;
+    }
+    if let Some(record) = st.positions.get_mut(id) {
+        record.force = [0.; 3];
+    }
+    if st.loads.get(id).is_some_and(|reading| !reading.matches(ctx, id)) {
+        st.loads.remove(id);
+    }
+    if !st.loads.is_empty() && w.nodes.class_name(id)
+        .is_some_and(|class| world::class_is_a_pub(class, "Attachment"))
+    {
+        st.loads.retain(|cid, reading| {
+            !reading.sockets.iter().any(|s| s.as_deref() == Some(id))
+                || reading.matches(ctx, cid)
+        });
+    }
+}
+
 // Explicit steps can visit multiple worlds before the next automatic
 // frame. Retire departed pairs before a destination can start them again.
 // Keep a separate cursor so manual steps never acknowledge idle/sleep edits.
@@ -1156,19 +1184,7 @@ fn retire_departed_samples(
     let epoch = w.nodes.header_epoch();
     if state.sample_header_epoch == epoch { return ended; }
     state.sample_header_epoch = epoch;
-    // A filtered step need not select a transferred control. Its old
-    // reading must not reappear if it returns before the next full step.
-    state.loads.retain(|id, reading| w.nodes.is_live(id) && reading.matches(ctx, id));
-    state.positions.retain(|id, record| {
-        if !w.nodes.is_live(id) || !w.nodes.is_live(&record.part) { return false; }
-        if w.nodes.live_parent_str(id).as_deref() != Some(record.part.as_ref())
-            || !in_world_root(&w, id, &record.root)
-        {
-            // Preserve the arrival latch for an unchanged target.
-            record.force = [0.; 3];
-        }
-        true
-    });
+    retire_displaced_loads(ctx, state);
     state.active_touches.retain(|root, sample| {
         if !w.nodes.is_live(root) { return false; }
         let member = |id: &str| in_world_root(&w, id, root);
@@ -1184,6 +1200,23 @@ fn retire_departed_samples(
         !sample.pairs.is_empty()
     });
     ended
+}
+
+fn retire_displaced_loads(ctx: &world::WorldRef, state: &mut LocalPhysicsState) {
+    let w = ctx.borrow();
+    // A filtered step need not select a transferred control. Its old
+    // reading must not reappear if it returns before the next full step.
+    state.loads.retain(|id, reading| w.nodes.is_live(id) && reading.matches(ctx, id));
+    state.positions.retain(|id, record| {
+        if !w.nodes.is_live(id) || !w.nodes.is_live(&record.part) { return false; }
+        if w.nodes.live_parent_str(id).as_deref() != Some(record.part.as_ref())
+            || !in_world_root(&w, id, &record.root)
+        {
+            // Preserve the arrival latch for an unchanged target.
+            record.force = [0.; 3];
+        }
+        true
+    });
 }
 
 fn step_physics_method(

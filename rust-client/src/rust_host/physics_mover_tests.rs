@@ -5132,6 +5132,47 @@ fn readings_do_not_follow_rebound_attachments_or_reparented_servos() {
 }
 
 #[test]
+fn transient_parent_changes_retire_only_displaced_loads() {
+    run(r#"
+        local q=body(20)
+        local folder=Instance.new("Folder",p)
+        a.Parent=folder
+        local f=Instance.new("VectorForce",workspace)
+        f.Attachment0=a
+        f.Force=v(8,0,0)
+        local m=Instance.new("BodyPosition",p)
+        m.MaxForce=v(0,12,0)
+        m.Position=v(0,200,0)
+        local rig=Instance.new("Model",workspace)
+        p.Parent=rig
+        local preview=Instance.new("WorldModel",workspace)
+        step()
+        rig.Parent=Instance.new("Folder",workspace)
+        folder.Parent=Instance.new("Folder",p)
+        near(f:GetDebugAppliedForce(0),v(8,0,0),"same part")
+        near(m:GetLastForce(),v(0,12,0),"same root")
+        folder.Parent=q
+        folder.Parent=p
+        near(f:GetDebugAppliedForce(0),Vector3.zero,"socket returned")
+        near(m:GetLastForce(),v(0,12,0),"independent servo")
+        step()
+        m.Parent=q
+        m.Parent=p
+        near(m:GetLastForce(),Vector3.zero,"servo returned")
+        near(f:GetDebugAppliedForce(0),v(8,0,0),"independent socket")
+        step()
+        rig.Parent=preview
+        rig.Parent=workspace
+        near(f:GetDebugAppliedForce(0),Vector3.zero,"part returned")
+        near(m:GetLastForce(),Vector3.zero,"rig returned")
+        step()
+        f.Parent=nil
+        f.Parent=workspace
+        near(f:GetDebugAppliedForce(0),Vector3.zero,"constraint returned")
+    "#);
+}
+
+#[test]
 fn detached_controls_do_not_recover_loads_after_their_body_steps() {
     run(r#"
         local q=body(30)
