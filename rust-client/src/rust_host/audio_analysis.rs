@@ -135,6 +135,15 @@ pub(super) fn upstream(lua: &Lua, ctx: &WorldRef, analyzer: &str) -> Option<Vec<
                     }
                     stack.push((src, gain, chain, Open));
                 }
+                Some("AudioReverb") => {
+                    let mut chain = filters.clone();
+                    if !flag(ctx, src, "Bypass", false) {
+                        chain.push(filter::Stage::Reverb(Rc::new(reverb::Settings::read(
+                            ctx, src,
+                        ))));
+                    }
+                    stack.push((src, gain, chain, Open));
+                }
                 Some("AudioEcho") => {
                     let mut chain = filters.clone();
                     if !flag(ctx, src, "Bypass", false) {
@@ -312,6 +321,7 @@ fn mix(
         .flat_map(Route::stages)
         .filter_map(|s| match s {
             filter::Stage::Echo(settings) => Some(settings.warmup()),
+            filter::Stage::Reverb(settings) => Some(settings.warmup()),
             filter::Stage::Pitch(size, _) => Some(size * 2),
             filter::Stage::Modulation(settings) => Some(settings.warmup()),
             _ => None,

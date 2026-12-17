@@ -336,6 +336,8 @@ pub(in crate::rust_host::playback) fn record(
                     .map(|s| {
                         if matches!(s, filter::Stage::Pitch(..)) {
                             48
+                        } else if matches!(s, filter::Stage::Reverb(_)) {
+                            16
                         } else {
                             4
                         }

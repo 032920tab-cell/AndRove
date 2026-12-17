@@ -173,6 +173,54 @@ fn idle_audio_drops_samples_and_the_last_destroyed_player_releases_the_cache() {
 }
 
 #[test]
+fn reverb_delays_reflections_and_decays_after_source_stops() {
+    let (lua, ctx, _) = setup();
+    lua.load(r#"
+        room=Instance.new("AudioReverb", audio)
+        a=Instance.new("AudioAnalyzer",audio)
+        rec=Instance.new("AudioRecorder",audio)
+        local function wire(s,t)
+            local w=Instance.new("Wire",audio)
+            w.SourceInstance=s;w.TargetInstance=t
+            assert(w.Connected)
+        end
+        wire(p,room);wire(room,a);wire(room,rec)
+        room.Density=-1;room.DecayTime=30;room.HighCutFrequency=0
+        assert(math.abs(room.Density-.1)<.0001 and room.DecayTime==20 and room.HighCutFrequency==20)
+        room.Density=1;room.DecayTime=.2;room.HighCutFrequency=20000
+        room.EarlyDelayTime=.02;room.LateDelayTime=.04
+        room.WetLevel=0;room.DryLevel=-80
+        rec:RecordAsync()
+        p:Play()
+    "#).exec().unwrap();
+    super::super::step(&lua,&ctx,0.01).unwrap();
+    lua.load("assert(a.PeakLevel<.0001); p:Stop()").exec().unwrap();
+    super::super::step(&lua,&ctx,0.02).unwrap();
+    lua.load("assert(a.PeakLevel>.2)").exec().unwrap();
+    super::super::step(&lua,&ctx,0.07).unwrap();
+    lua.load("assert(a.PeakLevel>.001)").exec().unwrap();
+    let before = recording::history_bytes(&lua);
+    assert!(before > 16000);
+    super::super::step(&lua,&ctx,0.3).unwrap();
+    lua.load("room.Bypass=true;assert(a.PeakLevel==0)").exec().unwrap();
+    super::super::step(&lua,&ctx,0.01).unwrap();
+    assert!(recording::history_bytes(&lua)<before-16000);
+    lua.load("rec:Stop()").exec().unwrap();
+    let mut checked=false;
+    recording::visit_samples(&lua, |pcm| {
+        let peak = |lo,hi| pcm.samples[lo..hi].iter().map(|s|s.unsigned_abs()).max().unwrap();
+        assert!(peak(0,960)<=2);
+        assert!(peak(960,1440)>7000);
+        assert_eq!(peak(1500,2880),0);
+        assert!(peak(2880,3360)>3500);
+        assert!(peak(3550,4800)>500);
+        assert!(peak(16800,19200)<10);
+        checked=true;
+    });
+    assert!(checked);
+}
+
+#[test]
 fn spectral_pitch_shift_preserves_transport_and_recorded_duration() {
     for (size, pitch, bin) in [("Small",0.5,16),("Medium",1.25,40),("Large",2.,64)] {
         let (lua, ctx, _) = setup();

@@ -122,7 +122,7 @@ pub(super) fn release_spectrum(capacity: usize) {
 }
 pub(super) fn grow_delay(ring: &mut Vec<f32>, needed: usize) -> mlua::Result<()> {
     let charge = needed.saturating_sub(ring.capacity()) * 2;
-    let exhausted = || mlua::Error::RuntimeError("Echo sample memory exhausted".into());
+    let exhausted = || mlua::Error::RuntimeError("Delay sample memory exhausted".into());
     RESIDENT
         .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
             n.checked_add(charge).filter(|v| *v <= MAX_RESIDENT)

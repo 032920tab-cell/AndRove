@@ -9,6 +9,7 @@ pub(super) enum Stage {
     Distortion(f64),
     Echo(echo::Echo),
     Pitch(usize, f64),
+    Reverb(Rc<reverb::Settings>),
     Modulation(echo::Modulation),
     Compressor {
         threshold: f64,
@@ -304,6 +305,7 @@ impl Filter {
 
 #[derive(Default)]
 pub(super) struct History {
+    room: Option<Box<reverb::Room>>,
     pitch: Option<Box<pitch::Shifter>>,
     delay: Option<Box<echo::Delay>>,
     source: String,
@@ -314,6 +316,9 @@ pub(super) struct History {
 impl History {
     pub(super) fn storage_bytes(&self) -> usize {
         self.source.capacity()
+            + self.room.as_ref().map_or(0, |r| {
+                r.storage_bytes() + std::mem::size_of::<reverb::Settings>()
+            })
             + self.pitch.as_ref().map_or(0, |p| p.storage_bytes())
             + self.delay.as_ref().map_or(0, |d| d.storage_bytes())
             + self.state.capacity() * std::mem::size_of::<[f64; 2]>()
@@ -337,6 +342,9 @@ impl History {
         detector: Option<&[f64]>,
     ) -> mlua::Result<()> {
         if self.source != source || self.filters != filters {
+            if self.source != source || !matches!(filters.last(), Some(Stage::Reverb(_))) {
+                self.room = None;
+            }
             if self.source != source || !matches!(filters.last(), Some(Stage::Pitch(..))) {
                 self.pitch = None;
             }
@@ -355,6 +363,7 @@ impl History {
                     Stage::Limiter { .. } | Stage::Gate { .. } => 1,
                     Stage::Tremolo(_)
                     | Stage::Pitch(..)
+                    | Stage::Reverb(_)
                     | Stage::Distortion(_)
                     | Stage::Echo(_)
                     | Stage::Modulation(_) => 0,
@@ -366,6 +375,12 @@ impl History {
         for stage in filters.iter().rev() {
             let filter = match stage {
                 Stage::Section(filter) => filter,
+                Stage::Reverb(settings) => {
+                    self.room
+                        .get_or_insert_with(Default::default)
+                        .apply(settings, samples)?;
+                    continue;
+                }
                 Stage::Pitch(size, ratio) => {
                     self.pitch
                         .get_or_insert_with(Default::default)
