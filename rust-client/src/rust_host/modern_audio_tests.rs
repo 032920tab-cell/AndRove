@@ -186,6 +186,65 @@ fn idle_audio_drops_samples_and_the_last_destroyed_player_releases_the_cache() {
 }
 
 #[test]
+fn wind_profiles_follow_relative_air_and_record_at_mixer_time() {
+    let (lua,ctx,_) = setup();
+    lua.load(r#"
+        part=Instance.new("Part",workspace)
+        part.Anchored=true
+        w=Instance.new("AudioWindSynthesizer",part)
+        a=Instance.new("AudioAnalyzer",audio)
+        rec=Instance.new("AudioRecorder",audio)
+        for _,target in {a,rec} do
+            local wire=Instance.new("Wire",audio)
+            wire.SourceInstance=w;wire.TargetInstance=target
+            assert(wire.Connected)
+        end
+        workspace.GlobalWind=Vector3.zero
+        rec:RecordAsync()
+    "#).exec().unwrap();
+    super::super::step(&lua,&ctx,0.05).unwrap();
+    lua.load(r#"
+        assert(a.PeakLevel==0)
+        workspace.GlobalWind=Vector3.new(80,0,0)
+        local turbulence=a.RmsLevel
+        assert(turbulence>.001)
+        w.Volume=.5
+        assert(math.abs(a.RmsLevel-.5*turbulence)<.00001)
+        w.Volume=1
+        w.Profile=Enum.WindSoundProfile.Foliage
+        assert(a.RmsLevel>0 and a.RmsLevel~=turbulence)
+        w.Profile=Enum.WindSoundProfile.Whistle
+        assert(a.RmsLevel>0 and a.RmsLevel~=turbulence)
+        w.Enabled=false
+        assert(a.PeakLevel==0)
+        w.Enabled=true
+        w.PositionType=Enum.AudioPositionType.Instance
+        assert(a.PeakLevel==0)
+        w.PositionInstance=part
+        assert(a.PeakLevel>0)
+    "#).exec().unwrap();
+    super::super::step(&lua,&ctx,0.05).unwrap();
+    let rms=lua.load(r#"
+        rec:Stop()
+        local level=a.RmsLevel
+        part.AssemblyLinearVelocity=workspace.GlobalWind
+        assert(a.PeakLevel==0,"matched airflow")
+        workspace.GlobalWind=Vector3.zero
+        assert(a.PeakLevel>0,"moving part")
+        return level
+    "#).eval::<f64>().unwrap();
+    let mut checked=false;
+    recording::visit_samples(&lua,|pcm| {
+        assert!(pcm.samples[..2400].iter().all(|s| *s==0));
+        let tail=&pcm.samples[4800-1024..];
+        let recorded=(tail.iter().map(|s| (*s as f64 / 32768.).powi(2)).sum::<f64>() / 1024.).sqrt();
+        assert!(recorded>0.001 && (recorded-rms).abs()<0.0001);
+        checked=true;
+    });
+    assert!(checked);
+}
+
+#[test]
 fn stereo_pins_survive_decode_remix_and_live_rewiring() {
     let (lua,ctx,scheduler)=setup();
     lua.load(r#"

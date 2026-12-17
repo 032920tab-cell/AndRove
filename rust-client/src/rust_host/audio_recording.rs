@@ -332,12 +332,17 @@ pub(in crate::rust_host::playback) fn record(
             continue;
         };
         let mut speech_inputs = Vec::new();
+        let mut wind_inputs = Vec::new();
         for (index, route) in inputs.iter().enumerate() {
             let analysis::Route::Source(src, gain, _, _) = route else {
                 continue;
             };
             if ctx.borrow().nodes.live_class_name(src) == Some(PLAYER) {
                 ensure(lua, ctx, src, true, true)?;
+            } else if ctx.borrow().nodes.live_class_name(src) == Some(wind::CLASS) {
+                if let Some(w) = wind::Source::read(lua, ctx, src, *gain) {
+                    wind_inputs.push((index, w));
+                }
             } else if let Some(source) = speech::Source::get(lua, ctx, src, *gain) {
                 speech_inputs.push((index, source));
             }
@@ -365,7 +370,7 @@ pub(in crate::rust_host::playback) fn record(
                     .sum::<usize>()
             })
             .sum::<usize>();
-        work = work.saturating_add(count * cost.max(1));
+        work = work.saturating_add(count * (cost + 3 * wind_inputs.len()).max(1));
         if work > 16 * 1024 * 1024 {
             drop(data);
             stop(lua, ctx, &id, MultiValue::new())?;
@@ -393,6 +398,7 @@ pub(in crate::rust_host::playback) fn record(
             let mut mix = [0.; CHUNK];
             let mut players = sources.iter_mut().peekable();
             let mut speech = speech_inputs.iter().peekable();
+            let mut winds = wind_inputs.iter().peekable();
             let first = (start * RATE).round() + offset as f64;
             let rendered = renderer.mix(
                 &inputs,
@@ -404,6 +410,8 @@ pub(in crate::rust_host::playback) fn record(
                         src.mix(dest, start, offset);
                     } else if let Some((_, src)) = speech.next_if(|(index, _)| *index == i) {
                         src.mix(dest, offset as isize);
+                    } else if let Some((_, src)) = winds.next_if(|(index, _)| *index == i) {
+                        src.mix(dest, first as i64);
                     }
                     Ok(())
                 },

@@ -22,7 +22,7 @@ const MAX_POINTS: usize = 400;
 
 #[path = "audio_spatial.rs"]
 mod spatial;
-pub(super) use spatial::{gain as spatial_gain, same_group};
+pub(super) use spatial::{gain as spatial_gain, position_target, same_group};
 
 #[derive(Clone, Copy)]
 enum Curve {

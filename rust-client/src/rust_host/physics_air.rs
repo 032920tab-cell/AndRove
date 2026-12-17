@@ -312,6 +312,27 @@ impl Load {
     }
 }
 impl Air {
+    pub(crate) fn relative_speed(lua: &Lua, ctx: &world::WorldRef, target: &str, pos: V) -> Option<f64> {
+        let root = joint_graph::container(ctx,target,false).ok()??;
+        let local = Self::read(ctx,&root).at(pos,time(lua));
+        let mut node = Some(target.to_owned());
+        while let Some(id) = node {
+            if world::is_a(ctx,&id,"BasePart") {
+                let velocity = read_vec3_prop(ctx,&id,"AssemblyLinearVelocity").unwrap_or_default();
+                let spin = read_vec3_prop(ctx,&id,"AssemblyAngularVelocity").unwrap_or_default();
+                let flow = if spin == ZERO {
+                    sub3(local.wind,velocity)
+                } else {
+                    let center = geometry::assembly_center_for_motion(ctx,&id).unwrap_or(pos);
+                    sub3(local.wind,add3(velocity,cross3(spin,sub3(pos,center))))
+                };
+                return Some(len3(flow));
+            }
+            if id == root { break; }
+            node = ctx.borrow().nodes.live_parent(&id);
+        }
+        Some(len3(local.wind))
+    }
     fn read(ctx: &world::WorldRef, root: &str) -> Self {
         let wind = read_vec3_prop(ctx, root, "GlobalWind").unwrap_or_default();
         Self::new(wind,read_number(ctx,root,"AirDensity").unwrap_or(0.0012),

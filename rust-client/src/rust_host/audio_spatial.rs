@@ -39,6 +39,10 @@ fn enum_value(ctx: &WorldRef, id: &str, key: &str) -> i64 {
 }
 
 fn pose(ctx: &WorldRef, id: &str) -> Option<CFrameValue> {
+    movement::spatial_frame(ctx, &position_target(ctx, id)?)
+}
+
+pub(in crate::rust_host) fn position_target(ctx: &WorldRef, id: &str) -> Option<String> {
     if !ctx.borrow().nodes.is_live(id) {
         return None;
     }
@@ -47,7 +51,7 @@ fn pose(ctx: &WorldRef, id: &str) -> Option<CFrameValue> {
     } else {
         ctx.borrow().nodes.parent(id).flatten()?
     };
-    movement::spatial_frame(ctx, &target)
+    Some(target)
 }
 
 // Extend both ends at constant gain. The serialized keys are sorted.
