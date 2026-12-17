@@ -5,7 +5,7 @@ use super::super::movement;
 use super::*;
 
 const MAX_LINKS: usize = 512;
-const STOP_LAYER: u8 = MAX_LAYERS_PER_CELL as u8 + 1;
+const STOP_LAYER: u16 = u16::MAX;
 
 pub(super) struct Anchors {
     ends: [[f64; 3]; 2],
@@ -357,13 +357,12 @@ impl Graph {
                             continue;
                         }
                         let cols = layers(gx, gz);
-                        for layer in 0..cols.len {
-                            let floor = &cols.items[layer as usize];
+                        for (layer, floor) in cols.iter().enumerate() {
                             let p = [x, floor.y as f64, z];
                             if (p[1] - stop.pos[1]).abs() > STEP_CLIMB {
                                 continue;
                             }
-                            let grid = NodeKey { gx, gz, layer };
+                            let grid = NodeKey { gx, gz, layer: layer as u16 };
                             if check_walk_step(nav, params, p, stop.pos) {
                                 graph.connect(grid, here, stop.pos, stop.cost as f32, ACTION_WALK);
                             }

@@ -1667,6 +1667,36 @@ fn forbidden_mesh_strip_checks_both_triangle_windings() -> mlua::Result<()> {
 }
 
 #[test]
+fn stacked_routes_keep_upper_storeys_above_duplicate_surfaces() -> mlua::Result<()> {
+    let (lua, _world, _sched) = setup();
+    lua.load(r#"
+        local v = Vector3.new
+        local function floor(y)
+            local p = Instance.new("Part",workspace)
+            p.Anchored = true
+            p.Size = v(80,1,24)
+            p.Position = v(0,y-.5,0)
+        end
+        local function cross(y)
+            local p = game:GetService("PathfindingService"):CreatePath({AgentCanJump=false})
+            p:ComputeAsync(v(-20,y+2,0),v(20,y+2,0))
+            assert(p.Status==Enum.PathStatus.Success,"floor "..y.." "..tostring(p.Status))
+            for _,wp in p:GetWaypoints() do
+                assert(math.abs(wp.Position.Y-y)<.02,tostring(wp.Position))
+            end
+            assert(p:CheckOcclusionAsync(1)==-1)
+        end
+        for level=0,7 do floor(8*level) end
+        cross(56)
+        cross(32)
+        cross(0)
+        for i=1,32 do floor(0) end
+        cross(56)
+        cross(8)
+    "#).exec()
+}
+
+#[test]
 fn stacked_endpoints_do_not_snap_through_a_forbidden_floor() -> mlua::Result<()> {
     let (lua, _world, _sched) = setup();
     lua.load(r#"

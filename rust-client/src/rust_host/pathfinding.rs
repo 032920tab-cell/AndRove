@@ -50,7 +50,9 @@ const MAX_STEP_UP: f64 = 1.05;
 const MAX_JUMP_HEIGHT: f64 = 7.2;
 const MAX_SAFE_DROP: f64 = 48.0;
 const BUCKET_SIZE: f64 = 8.0;
-const MAX_LAYERS_PER_CELL: usize = 4;
+// A column has at most one top per obstacle. Reserve distinct keys for
+// synthetic goals and off-grid link stops outside that range.
+const GOAL_LAYER: u16 = u16::MAX - 1;
 
 const ACTION_WALK: i32 = 0;
 const ACTION_JUMP: i32 = 1;
@@ -2046,13 +2048,14 @@ impl NavWorld {
         None
     }
 
-    /// Gather up to `MAX_LAYERS_PER_CELL` distinct walkable floor layers at `(x, z)`, sorted ascending by Y.
+    /// Gather distinct walkable floors, sorted ascending by Y.
     fn layers_at(&self, x: f64, z: f64, params: &AgentParameters) -> ColumnLayers {
         let Some(bidx) = self.bucket_index(x, z) else {
             return ColumnLayers::default();
         };
         let mut candidate_ys = [0.0; 24];
         let mut cand_len = 0usize;
+        let mut overflow = Vec::new();
         for &obs_idx in &self.solid_buckets[bidx] {
             let obs = &self.solids[obs_idx as usize];
             if x < obs.bounds.low[0] - 1e-4
@@ -2066,13 +2069,22 @@ impl NavWorld {
                 if cand_len < candidate_ys.len() {
                     candidate_ys[cand_len] = y_top;
                     cand_len += 1;
+                } else {
+                    if overflow.is_empty() { overflow.extend_from_slice(&candidate_ys); }
+                    overflow.push(y_top);
                 }
             }
         }
         if cand_len == 0 {
             return ColumnLayers::default();
         }
-        candidate_ys[..cand_len].sort_unstable_by(|a, b| a.total_cmp(b));
+        let candidate_ys = if overflow.is_empty() {
+            &mut candidate_ys[..cand_len]
+        } else {
+            overflow.as_mut_slice()
+        };
+        let cand_len = candidate_ys.len();
+        candidate_ys.sort_unstable_by(|a, b| a.total_cmp(b));
         let mut out = ColumnLayers::default();
         // Deduplicate close surfaces (preferring the highest surface within 0.4 studs).
         let mut i = 0;
@@ -2083,14 +2095,7 @@ impl NavWorld {
                 y = candidate_ys[i];
             }
             if let Some((cost, label)) = self.evaluate_standing(x, y, z, params) {
-                if (out.len as usize) < MAX_LAYERS_PER_CELL {
-                    out.items[out.len as usize] = FloorLayer {
-                        y: y as f32,
-                        cost: cost as f32,
-                        label,
-                    };
-                    out.len += 1;
-                }
+                out.push(FloorLayer { y: y as f32, cost: cost as f32, label });
             }
             i += 1;
         }
@@ -2309,10 +2314,37 @@ struct FloorLayer {
     label: String,
 }
 
+// Most columns are empty or contain one floor. Keep those inline, and
+// share taller columns across A* cache lookups rather than cloning labels.
 #[derive(Clone, Default)]
-struct ColumnLayers {
-    items: [FloorLayer; MAX_LAYERS_PER_CELL],
-    len: u8,
+enum ColumnLayers {
+    #[default]
+    Empty,
+    One(FloorLayer),
+    Many(std::rc::Rc<Vec<FloorLayer>>),
+}
+
+impl ColumnLayers {
+    fn push(&mut self, layer: FloorLayer) {
+        match self {
+            Self::Empty => *self = Self::One(layer),
+            Self::One(first) => {
+                *self = Self::Many(std::rc::Rc::new(vec![std::mem::take(first), layer]));
+            }
+            Self::Many(items) => std::rc::Rc::make_mut(items).push(layer),
+        }
+    }
+}
+
+impl std::ops::Deref for ColumnLayers {
+    type Target = [FloorLayer];
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Empty => &[],
+            Self::One(item) => std::slice::from_ref(item),
+            Self::Many(items) => items.as_slice(),
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2323,7 +2355,7 @@ struct ColumnLayers {
 struct NodeKey {
     gx: i16,
     gz: i16,
-    layer: u8,
+    layer: u16,
 }
 
 #[derive(Clone, Copy)]
@@ -2403,8 +2435,8 @@ fn check_walk_step(
             }
             // Ensure continuous floor support beneath the step (no walking over open chasms!).
             let layers = nav.layers_at(sx, sz, params);
-            let supported = (0..layers.len as usize).any(|li| {
-                let ly = layers.items[li].y as f64;
+            let supported = (0..layers.len()).any(|li| {
+                let ly = layers[li].y as f64;
                 (ly - interp_y).abs() <= STEP_CLIMB + 0.35
             });
             if !supported {
@@ -2413,8 +2445,8 @@ fn check_walk_step(
             // The surface the feet are on here: the highest within a step of
             // the last one. Rising more than MAX_STEP_UP at once is a ledge
             // to jump onto, not a step.
-            let here = (0..layers.len as usize)
-                .map(|li| layers.items[li].y as f64)
+            let here = (0..layers.len())
+                .map(|li| layers[li].y as f64)
                 .filter(|ly| *ly <= support + STEP_CLIMB + 0.35)
                 .fold(f64::NEG_INFINITY, f64::max);
             if here.is_finite() {
@@ -2713,29 +2745,27 @@ fn run_compute(
             // Guarantee exact start cell `(0, 0)` includes `start_snapped`.
             if gx == 0
                 && gz == 0
-                && !(0..cols.len as usize)
-                    .any(|i| (cols.items[i].y as f64 - start_snapped[1]).abs() <= 0.4)
-                && (cols.len as usize) < MAX_LAYERS_PER_CELL
+                && !(0..cols.len())
+                    .any(|i| (cols[i].y as f64 - start_snapped[1]).abs() <= 0.4)
             {
-                cols.items[cols.len as usize] = FloorLayer {
+                cols.push(FloorLayer {
                     y: start_snapped[1] as f32,
                     cost: start_cost as f32,
                     label: start_label.clone(),
-                };
-                cols.len += 1;
+                });
             }
             cache.insert((gx, gz), cols.clone());
             cols
         };
 
     let start_cols = get_layers(0, 0, &mut column_cache);
-    let Some(start_layer) = (0..start_cols.len as usize)
+    let Some(start_layer) = (0..start_cols.len())
         .min_by(|&a, &b| {
-            (start_cols.items[a].y as f64 - start_snapped[1])
+            (start_cols[a].y as f64 - start_snapped[1])
                 .abs()
-                .total_cmp(&(start_cols.items[b].y as f64 - start_snapped[1]).abs())
+                .total_cmp(&(start_cols[b].y as f64 - start_snapped[1]).abs())
         })
-        .filter(|&li| (start_cols.items[li].y as f64 - start_snapped[1]).abs() <= 1.0)
+        .filter(|&li| (start_cols[li].y as f64 - start_snapped[1]).abs() <= 1.0)
     else {
         return (PathStatusKind::NoPath, Vec::new());
     };
@@ -2756,20 +2786,20 @@ fn run_compute(
             let cgz = goal_gz.saturating_add(dgz);
             let cols = get_layers(cgx, cgz, &mut column_cache);
             let (wx, wz) = world_of(cgx, cgz);
-            for li in 0..cols.len as usize {
-                let wy = cols.items[li].y as f64;
+            for li in 0..cols.len() {
+                let wy = cols[li].y as f64;
                 let dist = (wx - finish_snapped[0]).hypot(wz - finish_snapped[2]);
                 if dist <= 0.05 && (wy - finish_snapped[1]).abs() <= 0.5 {
                     goal_keys.insert(NodeKey {
                         gx: cgx,
                         gz: cgz,
-                        layer: li as u8,
+                        layer: li as u16,
                     });
                 } else if dist <= cell * 1.6 && check_walk_step(&nav, params, [wx, wy, wz], finish_snapped) {
                     goal_keys.insert(NodeKey {
                         gx: cgx,
                         gz: cgz,
-                        layer: li as u8,
+                        layer: li as u16,
                     });
                 }
             }
@@ -2786,7 +2816,7 @@ fn run_compute(
     let synthetic_goal_key = NodeKey {
         gx: goal_gx,
         gz: goal_gz,
-        layer: MAX_LAYERS_PER_CELL as u8,
+        layer: GOAL_LAYER,
     };
     let links = links::Graph::build(&nav, params, start_snapped, cell, query_bounds, |gx, gz| {
         get_layers(gx, gz, &mut column_cache)
@@ -2800,7 +2830,7 @@ fn run_compute(
     let start_key = NodeKey {
         gx: 0,
         gz: 0,
-        layer: start_layer as u8,
+        layer: start_layer as u16,
     };
     let mut nodes: Vec<SearchNode> = Vec::with_capacity(512);
     let mut index_by_key: HashMap<NodeKey, u32> = HashMap::with_capacity(512);
@@ -2864,7 +2894,7 @@ fn run_compute(
         } else {
             let (x, z) = world_of(cur_key.gx, cur_key.gz);
             let cols = get_layers(cur_key.gx, cur_key.gz, &mut column_cache);
-            [x, cols.items[cur_key.layer as usize].y as f64, z]
+            [x, cols[cur_key.layer as usize].y as f64, z]
         };
         let [x1, y1, z1] = p1;
         let cur_g = nodes[cur_idx].g;
@@ -2970,14 +3000,14 @@ fn run_compute(
             }
             let ncols = get_layers(ngx, ngz, &mut column_cache);
             let mut walked_any_layer = false;
-            for nli in 0..ncols.len as usize {
-                let ny = ncols.items[nli].y as f64;
-                let ncost = ncols.items[nli].cost;
+            for nli in 0..ncols.len() {
+                let ny = ncols[nli].y as f64;
+                let ncost = ncols[nli].cost;
                 let p2 = [nx, ny, nz];
                 let nkey = NodeKey {
                     gx: ngx,
                     gz: ngz,
-                    layer: nli as u8,
+                    layer: nli as u16,
                 };
                 if check_walk_step(&nav, params, p1, p2) {
                     walked_any_layer = true;
@@ -3031,13 +3061,13 @@ fn run_compute(
                     }
                     let jcols = get_layers(jgx, jgz, &mut column_cache);
                     let mut landed_ground = false;
-                    for jli in 0..jcols.len as usize {
-                        let jy = jcols.items[jli].y as f64;
+                    for jli in 0..jcols.len() {
+                        let jy = jcols[jli].y as f64;
                         let p2 = [jx, jy, jz];
                         let nkey = NodeKey {
                             gx: jgx,
                             gz: jgz,
-                            layer: jli as u8,
+                            layer: jli as u16,
                         };
                         if mult <= max_drop_cells
                             && jy < y1 - STEP_CLIMB
@@ -3046,7 +3076,7 @@ fn run_compute(
                             try_push_neighbor(
                                 nkey,
                                 p2,
-                                jcols.items[jli].cost,
+                                jcols[jli].cost,
                                 ACTION_WALK as u8,
                                 0.0,
                                 &mut nodes,
@@ -3061,7 +3091,7 @@ fn run_compute(
                             try_push_neighbor(
                                 nkey,
                                 p2,
-                                jcols.items[jli].cost,
+                                jcols[jli].cost,
                                 ACTION_JUMP as u8,
                                 3.5,
                                 &mut nodes,
@@ -3115,7 +3145,7 @@ fn run_compute(
         } else {
             let (wx, wz) = world_of(sn.key.gx, sn.key.gz);
             let cols = get_layers(sn.key.gx, sn.key.gz, &mut column_cache);
-            let layer = &cols.items[sn.key.layer as usize];
+            let layer = &cols[sn.key.layer as usize];
             ([wx, layer.y as f64, wz], layer.cost as f64, layer.label.clone())
         };
         if outgoing_action == ACTION_JUMP {
@@ -3208,8 +3238,8 @@ fn walk_los_clear(
         let sy = p1[1] + t * (p2[1] - p1[1]);
         let sz = p1[2] + t * (p2[2] - p1[2]);
         let layers = nav.layers_at(sx, sz, params);
-        let matching = (0..layers.len as usize).find(|&li| {
-            let l = &layers.items[li];
+        let matching = (0..layers.len()).find(|&li| {
+            let l = &layers[li];
             (l.y as f64 - sy).abs() <= 0.25
                 && (l.cost as f64) <= max_allowed_cost + 1e-4
                 && l.label == expected_label
