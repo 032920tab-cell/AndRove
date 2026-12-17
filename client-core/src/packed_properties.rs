@@ -4256,27 +4256,57 @@ impl PackedProperties {
     }
 
     pub fn get_cframe(&self, key: &str) -> Option<([f64; 3], Option<[f64; 9]>)> {
-        self.get_cframe_with_axes(key, |_| None)
+        self.read_frame(key, false)
     }
 
-    pub(crate) fn get_cframe_with_axes(
-        &self, key: &str, resolve: impl FnOnce(u8) -> Option<[f64; 9]>,
+    pub(crate) fn read_frame(
+        &self, key: &str, compact: bool,
     ) -> Option<([f64; 3], Option<[f64; 9]>)> {
         if let Some(slice) = self.typed_slice(key) {
             let (position, rotation) = decode_typed_cframe(slice)?;
-            // Only rotation_id encodings use this selector space. Optional
-            // frames and ReplicationPV use a different representation.
+            if !compact { return Some((position, rotation)); }
+            let resolve = |id: u8| crate::physics::axis_aligned_rotation(id.into());
+            let quat = |offset| crate::physics::packed_quaternion_matrix(
+                slice.get(offset..offset + 6)?.try_into().ok()?
+            );
+            // Numeric rotation uses the dense PV table only for movement updates.
             let rotation = match slice[0] {
                 TAG_RAW_CF_IDENTITY_ZERO => resolve(2),
                 TAG_RAW_CF_AXIS | TAG_RAW_CF2_AXIS | TAG_CF_ROT_ID | TAG_CF_ROT_ID_NULL =>
                     resolve(slice[14]),
                 TAG_CF_F64_ROT_ID | TAG_CF_F64_ROT_ID_NULL => resolve(slice[25]),
+                TAG_RAW_CF_QUAT | TAG_CF_ROT_ID_QUAT if slice[14] == 0 => quat(15),
+                TAG_CF_F64_ROT_ID_QUAT if slice[25] == 0 => quat(26),
+                TAG_OPT_CF_QUAT => quat(14),
+                TAG_OPT_CF_AXIS if key == "ReplicationPV" =>
+                    crate::physics::pv_selector_matrix(slice[14].into()),
                 _ => rotation,
             };
             return Some((position, rotation));
         }
         self.overflow.as_ref()?;
-        json_cframe(&self.get_overflow_path(key, &[])?)
+        let value = self.get_overflow_path(key, &[])?;
+        let (position, mut rotation) = json_cframe(&value)?;
+        if compact && rotation.is_none() {
+            // PV records with velocities and high-precision positions can
+            // live in overflow. Reuse the value already decoded for position.
+            let frame = value.get("$cframe").unwrap_or(&value);
+            let quaternion = |v: &Value| {
+                crate::physics::packed_quaternion_matrix(decode_lower_hex_6(v.as_str()?)?)
+            };
+            rotation = match frame.get("rotation_id").and_then(Value::as_u64) {
+                Some(0) => frame.get("packed_rotation").and_then(quaternion),
+                Some(id) => crate::physics::axis_aligned_rotation(id),
+                None => frame.get("rotation").and_then(|v| {
+                    if key == "ReplicationPV" && v.is_number() {
+                        crate::physics::pv_selector_matrix(v.as_u64()?)
+                    } else {
+                        quaternion(v)
+                    }
+                }),
+            };
+        }
+        Some((position, rotation))
     }
 
     pub(crate) fn get_path_u64(&self, section: &str, key: &str) -> Option<u64> {

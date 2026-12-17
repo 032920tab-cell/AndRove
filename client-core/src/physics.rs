@@ -9,6 +9,57 @@ use std::fmt;
 
 pub type Vec3 = [f64; 3];
 
+/// Decode Roblox ReplicationPV compact rotation selector (`1..=24`, where `1` is identity).
+pub fn pv_selector_matrix(selector: u64) -> Option<[f64; 9]> {
+    const PAIRS: [usize; 25] = [
+        0, 1, 2, 4, 5, 6, 8, 9, 11, 12, 13, 15, 16, 19, 20, 22, 23, 24, 26, 27, 29, 30, 31, 33,
+        34,
+    ];
+    if !(1..=24).contains(&selector) {
+        return None;
+    }
+    axis_aligned_rotation(PAIRS[selector as usize] as u64 + 1)
+}
+
+/// Decode the six-byte compact orientation without a hex or JSON round trip.
+pub fn packed_quaternion_matrix(bytes: [u8; 6]) -> Option<[f64; 9]> {
+    let first = u32::from(u16::from_le_bytes([bytes[0], bytes[1]]));
+    let second = u32::from_le_bytes([bytes[2], bytes[3], bytes[4], bytes[5]]);
+    let omitted = (second >> 30) as usize;
+    let packed = [first & 0x7fff, (second >> 15) & 0x7fff, second & 0x7fff];
+    let components = [[1usize, 2, 3], [0, 2, 3], [0, 1, 3], [0, 1, 2]][omitted];
+    let mut q = [0.0f64; 4];
+    for (index, raw) in components.into_iter().zip(packed) {
+        let signed = if raw & 0x4000 != 0 {
+            (raw as i32) - 0x8000
+        } else {
+            raw as i32
+        };
+        q[index] = (f64::from(signed) / 16383.0) * std::f64::consts::FRAC_1_SQRT_2;
+    }
+    q[omitted] = (1.0 - q.iter().map(|v| v * v).sum::<f64>()).max(0.0).sqrt();
+    let norm = q.iter().map(|v| v * v).sum::<f64>().sqrt();
+    if !norm.is_finite() || norm <= 0.0 {
+        return None;
+    }
+    for v in &mut q {
+        *v /= norm;
+    }
+    let [x, y, z, w] = q;
+    let matrix = [
+        1.0 - 2.0 * (y * y + z * z),
+        2.0 * (x * y - z * w),
+        2.0 * (x * z + y * w),
+        2.0 * (x * y + z * w),
+        1.0 - 2.0 * (x * x + z * z),
+        2.0 * (y * z - x * w),
+        2.0 * (x * z - y * w),
+        2.0 * (y * z + x * w),
+        1.0 - 2.0 * (x * x + y * y),
+    ];
+    validate_rotation(matrix).ok().map(|_| matrix)
+}
+
 /// The rotation Roblox's wire format names by a small id instead of nine numbers: one of
 /// the 24 axis-aligned rotations, `id = 6 * right + up + 1`, where `right` and `up` are the
 /// faces (Right, Top, Back, Left, Bottom, Front) its first two columns point at.

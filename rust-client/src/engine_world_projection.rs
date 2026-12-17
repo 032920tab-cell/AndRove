@@ -426,7 +426,7 @@ impl ProjectedNode {
         if cf.is_none() && self.node.has_property("CFrame") {
             return None;
         }
-        let rp = self.node.property_cframe("ReplicationPV");
+        let rp = self.property_cframe("ReplicationPV");
         if rp.is_none() && self.node.has_property("ReplicationPV") {
             return None;
         }
@@ -689,6 +689,33 @@ mod tests {
             lr_types: vec![],
             parent_property_id: 3,
             decoded_bytes: 0,
+        }
+    }
+
+    #[test]
+    fn projected_pv_matches_physics_for_all_compact_rotations() {
+        let schema = schema();
+        let context = ProjectionContext::new(&schema, HashMap::new()).unwrap();
+        for selector in (1..=24).map(|n| json!(n)).chain([json!("0000000000c0"),json!("0010001000c0")]) {
+            let pv = json!({"position":[4,5,6],"rotation":selector});
+            let expected = crate::live_physics::parse_frame_rotation(&pv).unwrap();
+            let raw = json!({"version":1,"sequence":2,"nodes":[{"id":"p","class_name":"Part",
+                "properties":{"CFrame":{"position":[0,0,0],"rotation_id":2},"ReplicationPV":pv},
+                "property_revisions":{"CFrame":1,"ReplicationPV":2}},
+                {"id":"moving","class_name":"Part","properties":{"ReplicationPV":{
+                    "position":[4,5,6],"rotation":selector,"decoded_velocities":[[1,2,3],[0,0,0]]
+                }}}]});
+            let store = WorldStore::from_snapshot(&raw).unwrap();
+            let view = SharedWorldView::projected(store.view(), context.clone());
+            let node = view.lookup_node("p").unwrap();
+            let frame = node.property("CFrame").unwrap().unwrap();
+            if selector.is_number() {
+                assert_eq!(frame["$cframe"]["rotation"], json!(expected), "{selector}");
+            }
+            assert_eq!(node.projected_cframe(), Some(([4.,5.,6.], expected)), "{selector}");
+            let moving = view.lookup_node("moving").unwrap();
+            assert_eq!(moving.projected_cframe(), node.projected_cframe(), "{selector}");
+            assert_eq!(moving.property("AssemblyLinearVelocity").unwrap(), Some(json!({"$vector3":[1,2,3]})));
         }
     }
 

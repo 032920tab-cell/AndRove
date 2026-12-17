@@ -1580,6 +1580,19 @@ mod tests {
     }
 
     #[test]
+    fn movement_selector_two_is_not_cframe_identity() {
+        let types = HashMap::from([("ReplicationPV".into(), 57)]);
+        let mut action = json!({"kind":"set","fields":{"ReplicationPV":{
+            "position":[1,2,3],"rotation":2,"decoded_velocities":[[4,5,6],[0,0,0]]
+        }}});
+        normalize_set_fields(&mut action, Some(&types)).unwrap();
+        let frame = &action["fields"]["CFrame"]["$cframe"];
+        assert_eq!(frame["rotation_selector"], 2);
+        assert_eq!(frame["rotation"], json!([1.,0.,0.,0.,0.,-1.,0.,1.,0.]));
+        assert_eq!(action["fields"]["AssemblyLinearVelocity"], json!({"$vector3":[4,5,6]}));
+    }
+
+    #[test]
     fn physics_projection_marks_only_fields_derived_from_typed_pv() {
         let types = HashMap::from([("ReplicationPV".into(), 57)]);
         let pv = json!({"position":[10,0,0],"rotation":1,"decoded_velocities":[[3,0,0],[0,4,0]]});

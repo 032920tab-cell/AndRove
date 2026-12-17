@@ -1587,7 +1587,7 @@ fn projected_revision_known(
     }
 }
 
-fn apply_cframe_identity(frame: &mut Map<String, Value>, type_id: u8) {
+fn apply_cframe_selector(frame: &mut Map<String, Value>, type_id: u8) {
     let selector = match type_id {
         27 => frame.get("rotation_id").and_then(Value::as_u64),
         51 | 57 => frame.get("rotation").and_then(Value::as_u64),
@@ -1598,7 +1598,13 @@ fn apply_cframe_identity(frame: &mut Map<String, Value>, type_id: u8) {
         57 => Some(1),
         _ => None,
     };
-    if selector == identity_selector {
+    let Some(id) = selector else { return };
+    if type_id == 57 && selector != identity_selector {
+        if let Some(matrix) = crate::physics::pv_selector_matrix(id) {
+            frame.insert("rotation_selector".into(), Value::from(id));
+            frame.insert("rotation".into(), Value::Array(matrix.into_iter().map(Value::from).collect()));
+        }
+    } else if selector == identity_selector {
         frame.insert(
             "rotation_selector".into(),
             selector.map_or(Value::Null, Value::from),
@@ -1635,7 +1641,7 @@ pub(crate) fn normalize_cframe_in_place(value: &mut Value, type_id: u8) {
     let Value::Object(mut frame) = std::mem::take(value) else {
         unreachable!();
     };
-    apply_cframe_identity(&mut frame, type_id);
+    apply_cframe_selector(&mut frame, type_id);
     *value = single_entry_object("$cframe", Value::Object(frame));
 }
 
@@ -1650,7 +1656,7 @@ pub(crate) fn normalize_cframe(value: &Value, type_id: u8) -> Value {
         return value.clone();
     };
     let mut frame = source.clone();
-    apply_cframe_identity(&mut frame, type_id);
+    apply_cframe_selector(&mut frame, type_id);
     single_entry_object("$cframe", Value::Object(frame))
 }
 

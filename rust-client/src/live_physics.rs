@@ -1213,56 +1213,7 @@ fn humanoid_state_name(state: u64) -> Option<&'static str> {
     }
 }
 
-const ORIENT_AXES: [[f64; 3]; 6] = [
-    [1.0, 0.0, 0.0],
-    [0.0, 1.0, 0.0],
-    [0.0, 0.0, 1.0],
-    [-1.0, 0.0, 0.0],
-    [0.0, -1.0, 0.0],
-    [0.0, 0.0, -1.0],
-];
-
-fn basis_pair_matrix(code: usize) -> Option<[f64; 9]> {
-    if code >= 36 {
-        return None;
-    }
-    let first = ORIENT_AXES[code / 6];
-    let second = ORIENT_AXES[code % 6];
-    let dot = first[0] * second[0] + first[1] * second[1] + first[2] * second[2];
-    if dot != 0.0 {
-        return None;
-    }
-    let cross = [
-        first[1] * second[2] - first[2] * second[1],
-        first[2] * second[0] - first[0] * second[2],
-        first[0] * second[1] - first[1] * second[0],
-    ];
-    Some([
-        first[0], second[0], cross[0],
-        first[1], second[1], cross[1],
-        first[2], second[2], cross[2],
-    ])
-}
-
-/// Decode Roblox CFrame `rotation_id` selector (`1..=36`, where `2` is identity).
-fn cframe_selector_matrix(selector: u64) -> Option<[f64; 9]> {
-    if !(1..=36).contains(&selector) {
-        return None;
-    }
-    basis_pair_matrix((selector - 1) as usize)
-}
-
-/// Decode Roblox ReplicationPV compact rotation selector (`1..=24`, where `1` is identity).
-fn pv_selector_matrix(selector: u64) -> Option<[f64; 9]> {
-    const PAIRS: [usize; 25] = [
-        0, 1, 2, 4, 5, 6, 8, 9, 11, 12, 13, 15, 16, 19, 20, 22, 23, 24, 26, 27, 29, 30, 31, 33,
-        34,
-    ];
-    if !(1..=24).contains(&selector) {
-        return None;
-    }
-    basis_pair_matrix(PAIRS[selector as usize])
-}
+use rove_client_core::physics::{axis_aligned_rotation as cframe_selector_matrix, pv_selector_matrix};
 
 pub(crate) fn unpack_hex_quaternion_matrix(hex_str: &str) -> Option<[f64; 9]> {
     if hex_str.len() != 12 {
@@ -1272,41 +1223,7 @@ pub(crate) fn unpack_hex_quaternion_matrix(hex_str: &str) -> Option<[f64; 9]> {
     for (i, slot) in bytes.iter_mut().enumerate() {
         *slot = u8::from_str_radix(hex_str.get(i * 2..i * 2 + 2)?, 16).ok()?;
     }
-    let first = u32::from(u16::from_le_bytes([bytes[0], bytes[1]]));
-    let second = u32::from_le_bytes([bytes[2], bytes[3], bytes[4], bytes[5]]);
-    let omitted = (second >> 30) as usize;
-    let packed = [first & 0x7fff, (second >> 15) & 0x7fff, second & 0x7fff];
-    let components = [[1usize, 2, 3], [0, 2, 3], [0, 1, 3], [0, 1, 2]][omitted];
-    let mut q = [0.0f64; 4];
-    for (index, raw) in components.into_iter().zip(packed) {
-        let signed = if raw & 0x4000 != 0 {
-            (raw as i32) - 0x8000
-        } else {
-            raw as i32
-        };
-        q[index] = (f64::from(signed) / 16383.0) * std::f64::consts::FRAC_1_SQRT_2;
-    }
-    q[omitted] = (1.0 - q.iter().map(|v| v * v).sum::<f64>()).max(0.0).sqrt();
-    let norm = q.iter().map(|v| v * v).sum::<f64>().sqrt();
-    if !norm.is_finite() || norm <= 0.0 {
-        return None;
-    }
-    for v in &mut q {
-        *v /= norm;
-    }
-    let [x, y, z, w] = q;
-    let matrix = [
-        1.0 - 2.0 * (y * y + z * z),
-        2.0 * (x * y - z * w),
-        2.0 * (x * z + y * w),
-        2.0 * (x * y + z * w),
-        1.0 - 2.0 * (x * x + z * z),
-        2.0 * (y * z - x * w),
-        2.0 * (x * z - y * w),
-        2.0 * (y * z + x * w),
-        1.0 - 2.0 * (x * x + y * y),
-    ];
-    crate::physics_sender::validate_rotation(matrix).then_some(matrix)
+    rove_client_core::physics::packed_quaternion_matrix(bytes)
 }
 
 pub(crate) fn parse_frame_rotation(frame: &serde_json::Value) -> Option<[f64; 9]> {
