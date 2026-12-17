@@ -1250,6 +1250,40 @@ fn audio_interaction_queries_are_symmetric_follow_groups_and_exclude_removed_nod
 }
 
 #[test]
+fn audio_world_frames_follow_parent_and_explicit_position_sources() -> mlua::Result<()> {
+    let lua = Lua::new();
+    let world = fixture();
+    super::install_bindings(&lua, &world)?;
+    lua.load(r##"
+        local part = Instance.new("Part", workspace)
+        local offset = Instance.new("Attachment", part)
+        local camera = Instance.new("Camera", workspace)
+        offset.CFrame = CFrame.new(1, 2, 3) * CFrame.Angles(.2, 0, 0)
+        camera.CFrame = CFrame.new(8, 3, 2) * CFrame.Angles(0, .5, 0)
+        for class, mode in {AudioEmitter=Enum.EmitterPositionType, AudioListener=Enum.ListenerPositionType} do
+            local node = Instance.new(class)
+            assert(select("#", node:GetWorldCFrame()) == 1 and node:GetWorldCFrame() == nil)
+            node.Parent = part
+            assert(node:GetWorldCFrame() == part.CFrame)
+            node.Parent = offset
+            part.CFrame = CFrame.new(4, 5, 6) * CFrame.Angles(0, 0, .4)
+            assert(node:GetWorldCFrame() == offset.WorldCFrame)
+            node.PositionType = mode.Instance
+            assert(node:GetWorldCFrame() == nil)
+            node.PositionInstance = camera
+            assert(node:GetWorldCFrame() == camera.CFrame)
+            node.PositionInstance = part
+            part.CFrame = CFrame.new(42, 0, 0)
+            assert(node:GetWorldCFrame() == part.CFrame)
+            node.PositionType = mode.Parent
+            assert(node:GetWorldCFrame() == offset.WorldCFrame)
+            node.Parent = workspace
+            assert(node:GetWorldCFrame() == nil)
+        end
+    "##).exec()
+}
+
+#[test]
 fn audio_audibility_combines_both_distance_and_angle_curves_in_world_space() -> mlua::Result<()> {
     let lua = Lua::new();
     let world = fixture();

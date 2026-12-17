@@ -2,7 +2,7 @@
 //! These queries need no sound samples or audio device.
 use super::{curve_points, Curve};
 use crate::rust_host::{
-    cframe::CFrameValue,
+    cframe::{self, CFrameValue},
     movement,
     world::{self, WorldRef},
 };
@@ -215,6 +215,13 @@ pub(super) fn install(ctx: &WorldRef) {
         ("AudioEmitter", "AudioListener", "GetInteractingListeners"),
         ("AudioListener", "AudioEmitter", "GetInteractingEmitters"),
     ] {
+        world::register_method(ctx, class, "GetWorldCFrame", |lua, ctx, id, _| {
+            let value = match pose(ctx, id) {
+                Some(frame) => Value::UserData(cframe::new_userdata(lua, frame)?),
+                None => Value::Nil,
+            };
+            Ok(MultiValue::from_vec(vec![value]))
+        });
         world::register_method_closure(ctx, class, method, move |lua, ctx, id, _| {
             interacting(lua, ctx, id, opposite)
         });
