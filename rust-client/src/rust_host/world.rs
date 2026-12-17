@@ -305,30 +305,83 @@ impl CatalogEntry {
     }
 }
 
-/// Index by instance for creation, and by receipt sequence for bounded eviction.
+/// No observer can see intermediate writes before an instance exists.
+/// Keep one value per field, ordered by its most recent receipt for eviction.
 #[derive(Clone, Default)]
 struct PendingSets {
-    by_id: HashMap<String, std::collections::BTreeMap<u64, Json>>,
-    order: std::collections::BTreeMap<u64, String>,
+    by_id: HashMap<Arc<str>, HashMap<Arc<str>, PendingValue>>,
+    order: std::collections::BTreeSet<(u64, Arc<str>, Arc<str>)>,
+    bytes: usize,
+}
+
+#[derive(Clone)]
+struct PendingValue {
+    sequence: u64,
+    value: Arc<Json>,
+    cost: usize,
 }
 
 impl PendingSets {
+    const LIMIT: usize = 8 * 1024 * 1024;
+
     fn remove(&mut self, id: &str) {
-        if let Some(rows) = self.by_id.remove(id) {
-            for seq in rows.keys() {
-                self.order.remove(seq);
+        if let Some((id, fields)) = self.by_id.remove_entry(id) {
+            for (key, saved) in fields {
+                self.order.remove(&(saved.sequence, id.clone(), key));
+                self.bytes -= saved.cost;
             }
         }
     }
 
-    fn insert(&mut self, id: String, seq: u64, row: Json) {
-        self.order.insert(seq, id.clone());
-        self.by_id.entry(id).or_default().insert(seq, row);
-        if self.order.len() > 20_000 {
-            let (seq, id) = self.order.pop_first().unwrap();
-            let rows = self.by_id.get_mut(&id).unwrap();
-            rows.remove(&seq);
-            if rows.is_empty() {
+    fn replace_fields(&mut self, staged: HashMap<&str, HashMap<&str, (u64, &Json)>>) {
+        // Credit every replaced field before charging any new one. Otherwise
+        // hash iteration order could evict unrelated fields during a shrink.
+        for (&id, fields) in &staged {
+            let Some((owned, _)) = self.by_id.get_key_value(id) else { continue };
+            let owned = owned.clone();
+            let saved = self.by_id.get_mut(id).unwrap();
+            for &key in fields.keys() {
+                if let Some((key, old)) = saved.remove_entry(key) {
+                    self.order.remove(&(old.sequence, owned.clone(), key));
+                    self.bytes -= old.cost;
+                }
+            }
+            if saved.is_empty() {
+                self.by_id.remove(id);
+            }
+        }
+        for (id, fields) in staged {
+            for (key, (seq, value)) in fields {
+                self.insert_new(id, key, seq, value);
+            }
+        }
+    }
+
+    fn insert_new(&mut self, id: &str, key: &str, sequence: u64, value: &Json) {
+        // Estimate the retained tree, not its wire encoding: strings aren't
+        // escaped in memory, and each array element occupies a whole Value.
+        fn retained(value: &Json) -> usize {
+            std::mem::size_of::<Json>() + match value {
+                Json::String(s) => s.len(),
+                Json::Array(items) => items.iter().map(retained).sum(),
+                Json::Object(map) => map.iter().map(|(k, v)| k.len() + 64 + retained(v)).sum(),
+                _ => 0,
+            }
+        }
+        let cost = retained(value) + id.len() + key.len() + 192;
+        if cost > Self::LIMIT { return; }
+        let id = self.by_id.get_key_value(id).map(|(id, _)| id.clone()).unwrap_or_else(|| Arc::from(id));
+        let key = Arc::<str>::from(key);
+        self.order.insert((sequence, id.clone(), key.clone()));
+        self.by_id.entry(id).or_default().insert(key, PendingValue {
+            sequence, value: Arc::new(value.clone()), cost,
+        });
+        self.bytes += cost;
+        while self.order.len() > 20_000 || self.bytes > Self::LIMIT {
+            let (_, id, key) = self.order.pop_first().unwrap();
+            let fields = self.by_id.get_mut(&id).unwrap();
+            self.bytes -= fields.remove(&key).unwrap().cost;
+            if fields.is_empty() {
                 self.by_id.remove(&id);
             }
         }
@@ -379,8 +432,9 @@ fn early_fields(ctx: &WorldRef, actions: &[Json], previous: u64) -> EarlyFields 
                 let prior = world.pending_sets.by_id.get(id).filter(|_| !consumed.contains(id));
                 if prior.is_none() && current.is_empty() { continue; }
                 let lookup = |key: &str| {
-                    current.iter().rev().copied().chain(prior.into_iter().flat_map(|rows| rows.values().rev()))
+                    current.iter().rev().copied()
                         .find_map(|set| super::player_lifecycle::field(set, key))
+                        .or_else(|| Some(prior?.get(key)?.value.as_ref()))
                 };
                 if node.get("parent").is_none() {
                     if let Some(parent) = lookup("Parent").and_then(ref_id) {
@@ -1829,7 +1883,7 @@ impl World {
         let root = delta.as_object().ok_or("world delta must be an object")?;
         let display = super::camera::display_update(root)?;
         // Stage changes until even the service references have been validated.
-        let mut staged = PendingSets::default();
+        let mut staged = HashMap::<&str, HashMap<&str, (u64, &Json)>>::new();
         let mut consumed = std::collections::HashSet::<String>::new();
         if !super::session::json_fits(delta, 32 * 1024 * 1024) {
             return Err("world delta exceeds 8 MiB".into());
@@ -1943,20 +1997,16 @@ impl World {
                     if prior.is_some() {
                         consumed.insert(id_str.to_owned());
                     }
-                    for (seq, row) in prior.into_iter().chain(staged.by_id.get(id_str)).flatten() {
-                        let mut remember = |key: &str, value: &Json| {
-                            early.insert(key.to_owned(), (*seq, value.clone()));
-                        };
-                        if let Some(fields) = row["fields"].as_object() {
-                            for (key, value) in fields {
-                                remember(key, value);
-                            }
-                        }
-                        if let Some(key) = row["property"].as_str().or_else(|| row["key"].as_str()) {
-                            remember(key, &row["value"]);
+                    if let Some(fields) = prior {
+                        for (key, saved) in fields {
+                            early.insert(key.to_string(), (saved.sequence, saved.value.as_ref().clone()));
                         }
                     }
-                    staged.remove(id_str);
+                    if let Some(fields) = staged.remove(id_str) {
+                        for (key, (seq, value)) in fields {
+                            early.insert(key.to_owned(), (seq, value.clone()));
+                        }
+                    }
                     let early_name = early.remove("Name");
                     let early_parent = early.remove("Parent");
                     let name_str = record
@@ -2084,7 +2134,15 @@ impl World {
 
                     if !self.nodes.contains_key(&id) {
                         if self.tolerate_unknown_sets {
-                            staged.insert(id, action_sequence, action.clone());
+                            let fields = staged.entry(a["id"].as_str().unwrap()).or_default();
+                            if let Some(map) = set_fields {
+                                for (key, value) in map {
+                                    fields.insert(key, (action_sequence, value));
+                                }
+                            }
+                            if let (Some(key), Some(value)) = (single_key, single_val) {
+                                fields.insert(key, (action_sequence, value));
+                            }
                             continue;
                         }
                         return Err("set references unknown node".to_string());
@@ -2388,8 +2446,8 @@ impl World {
                     };
                     let mut pending = roots;
                     for id in &pending {
-                        staged.remove(id);
-                        if self.pending_sets.by_id.contains_key(id) {
+                        staged.remove(id.as_str());
+                        if self.pending_sets.by_id.contains_key(id.as_str()) {
                             consumed.insert(id.clone());
                         }
                     }
@@ -2525,11 +2583,7 @@ impl World {
         for id in consumed {
             self.pending_sets.remove(&id);
         }
-        for (id, rows) in staged.by_id {
-            for (seq, row) in rows {
-                self.pending_sets.insert(id.clone(), seq, row);
-            }
-        }
+        self.pending_sets.replace_fields(staged);
         Ok(())
     }
 }
@@ -10759,6 +10813,46 @@ mod nodemap_fast_path_tests {
     use super::*;
     use crate::{engine_world_projection::ProjectionContext, engine_world_view::SharedWorldView};
     use rove_client_core::{schema::Schema, world::WorldStore};
+
+    #[test]
+    fn pending_sets_budget_evicts_oldest_and_releases_on_remove() {
+        let mut queue = PendingSets::default();
+        let payload = json!("x".repeat(PendingSets::LIMIT / 2));
+        queue.insert_new("older", "Value", 1, &payload);
+        assert!(queue.by_id.contains_key("older"));
+        queue.insert_new("newer", "Value", 2, &payload);
+        assert!(!queue.by_id.contains_key("older"));
+        assert!(queue.by_id.contains_key("newer"));
+        assert!(queue.bytes <= PendingSets::LIMIT);
+        let fork = queue.clone();
+        assert!(Arc::ptr_eq(&queue.by_id["newer"]["Value"].value, &fork.by_id["newer"]["Value"].value));
+        queue.remove("newer");
+        assert_eq!(queue.bytes, 0);
+        assert!(queue.order.is_empty());
+        assert_eq!(fork.by_id["newer"]["Value"].sequence, 2);
+    }
+
+    #[test]
+    fn pending_sets_coalesce_repeated_updates_before_creation() {
+        let mut world = World::from_snapshot(&json!({"version":1,"sequence":0,"nodes":[]}), None).unwrap();
+        world.tolerate_unknown_sets = true;
+        for batch in 0..4 {
+            let actions = (1..=500).map(|i| {
+                let seq = batch * 500 + i;
+                json!({"kind":"set","id":"late","sequence":seq,"fields":{"Value":seq},
+                    "property":"Value","value":seq + 1})
+            }).collect::<Vec<_>>();
+            world.apply_delta(&json!({"version":1,"delta":true,"sequence":(batch+1)*500,"actions":actions}), None).unwrap();
+            assert_eq!(world.pending_sets.by_id["late"].len(), 1);
+            assert_eq!(world.pending_sets.order.len(), 1);
+        }
+        world.apply_delta(&json!({"version":1,"delta":true,"sequence":2001,"actions":[
+            {"kind":"create","sequence":2001,"node":{"id":"late","class_name":"IntValue"}}
+        ]}), None).unwrap();
+        assert_eq!(world.nodes["late"].properties.get("Value"), Some(&json!(2001)));
+        assert_eq!(world.nodes["late"].revisions.get("Value"), Some(&2000));
+        assert!(world.pending_sets.order.is_empty());
+    }
 
     #[test]
     fn plain_part_templates_match_the_full_clone_path() -> mlua::Result<()> {
