@@ -3673,6 +3673,56 @@ fn fast_belt_stops_at_a_thin_wall_without_reporting_idle() {
 }
 
 #[test]
+fn jump_samples_a_new_loose_platform_before_the_first_pair_solve() {
+    run(r#"
+        local deck=block(0,1,0,28,2,12)
+        deck.CustomPhysicalProperties=PhysicalProperties.new(5,0,0)
+        deck.Anchored=false
+        deck.AssemblyLinearVelocity=v(6,0,0)
+        root.CFrame=CFrame.new(0,5,0)
+        h.Jump=true
+        steps(1)
+        local velocity=root.AssemblyLinearVelocity
+        assert(velocity.Y>30 and math.abs(velocity.X-6)<.05,tostring(velocity))
+        assert(h.FloorMaterial==Enum.Material.Air)
+    "#);
+}
+
+#[test]
+fn jump_transfers_to_a_replacement_deck_only_with_contact() {
+    for mode in ["solid", "gap", "filtered", "sensor"] {
+        run(&format!(r#"
+            local deck=block(0,1,0,20,2,12)
+            deck.Anchored=false
+            root.CFrame=CFrame.new(0,5,0)
+            steps(4)
+            assert(h.FloorMaterial~=Enum.Material.Air)
+            deck:Destroy()
+            local next=block(0,1,0,20,2,12)
+            next.Anchored=false
+            next.AssemblyLinearVelocity=v(-7,0,0)
+            local mode="{mode}"
+            if mode=="filtered" then
+                local skip=Instance.new("NoCollisionConstraint",workspace)
+                skip.Part0,skip.Part1=root,next
+            elseif mode=="sensor" then
+                next.CanCollide=false
+            elseif mode=="gap" then
+                root.CFrame=CFrame.new(0,6,0)
+            end
+            h.Jump=true
+            steps(1)
+            local velocity=root.AssemblyLinearVelocity
+            if mode=="solid" then
+                assert(velocity.Y>30 and math.abs(velocity.X+7)<.05,tostring(velocity))
+            else
+                assert(velocity.Y<1,mode.." "..tostring(velocity))
+            end
+        "#));
+    }
+}
+
+#[test]
 fn immediate_jump_inherits_the_actual_support() {
     run(r#"
         local belt=block(0,1,0,120,2,12)

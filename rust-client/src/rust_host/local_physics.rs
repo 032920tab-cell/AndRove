@@ -4227,14 +4227,17 @@ fn run_simulation(
                     // changed motion, rotated out from under the feet, or
                     // disappeared since the previous pair was solved.
                     let mut loose = None;
-                    if let Some(previous) = ctrl.loose_support.as_deref().filter(|_| settings.jump) {
+                    // A first-frame jump or a newly arrived deck need not
+                    // have a previous pair. Probe the live footprint before
+                    // takeoff; static and frozen contacts already use standing.
+                    if settings.jump && (floor.is_none() || ctrl.loose_support.is_some()) {
                         if let Some((hit, point)) = floor_probe(ctx, &hid, cid.clone(), root_part, false)? {
-                            // A seam can change the supporting member without
-                            // changing the rigid assembly carrying the rider.
                             let contact: &str = hit.id.as_ref();
                             let feet = root_pos[1] - root_half[1] - foot_clearance;
-                            if point[1] - feet <= 0.25 && (previous == contact
-                                || graph.connected_ids(previous, &mut HashSet::default())?.contains(&contact))
+                            if point[1] - feet <= 0.25
+                                && scene.moving_part(root_set, contact).is_some()
+                                && !component().any(|m| m == contact ||
+                                    no_collide.get(m).is_some_and(|ids| ids.contains(contact)))
                             {
                                 loose = Some(support_velocity(ctx, contact, point));
                             }
