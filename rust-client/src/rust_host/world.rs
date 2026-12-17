@@ -8025,6 +8025,9 @@ pub fn ensure_client_service(lua: &Lua, ctx: &WorldRef, class: &str) -> mlua::Re
         }}),
     );
     hierarchy_changed(lua, ctx, &id, None, Some(game_id))?;
+    if class == "ControllerService" {
+        super::input::ensure_humanoid_controller(lua, ctx, &id)?;
+    }
     instance(lua, ctx, &id)
 }
 

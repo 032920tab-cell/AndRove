@@ -20,6 +20,64 @@ fn tick(lua: &mlua::Lua, s: &scheduler::SchedulerRef) {
 }
 
 #[test]
+fn default_controller_and_local_vehicle_input_follow_occupancy() -> Result<()> {
+    let (lua, ctx) = setup()?;
+    let _sched = scheduler_for(&lua)?;
+    use crate::rust_host::input;
+    use serde_json::json;
+    input::update_capabilities(&lua,&json!({"GamepadEnabled":true,"KeyboardEnabled":true}))?;
+    lua.load(r#"
+        local service=game:GetService("ControllerService")
+        local controller=service:FindFirstChildOfClass("HumanoidController")
+        assert(controller and controller.Parent==service)
+        assert(game:GetService("ControllerService")==service and #service:GetChildren()==1)
+        controller:BindButton(Enum.Button.Jump,"jump")
+        seat=Instance.new("VehicleSeat",workspace)
+        local model=Instance.new("Model",workspace)
+        h=Instance.new("Humanoid",model)
+        Instance.new("Part",model).Name="HumanoidRootPart"
+        player=game:GetService("Players").LocalPlayer
+        player.Character=model
+        local vim=game:GetService("VirtualInputManager")
+        function key(k,d) vim:SendKeyEvent(d,Enum.KeyCode[k],false,nil) end
+        key("W",true)
+        assert(seat.Throttle==0)
+        seat:Sit(h)
+        assert(seat.Throttle==1 and seat.Occupant==h,"held throttle")
+        key("Left",true)
+        assert(seat.Steer==-1)
+        key("S",true)
+        assert(seat.Throttle==0)
+        key("S",false)
+        seat.SteerFloat=.5
+        key("Left",false)
+        assert(seat.SteerFloat==.5)
+        h.Sit=false
+        assert(seat.Throttle==0 and seat.SteerFloat==.5)
+        key("W",false)
+        seat:Sit(h)
+    "#).exec()?;
+    input::action(&lua,&ctx,&json!([{"input_type":"Keyboard","key_code":"W","phase":"begin","processed":true}]))?;
+    lua.load("assert(seat.Throttle==0); key('W',false)").exec()?;
+    input::action(&lua,&ctx,&json!([{"input_type":"Gamepad1","key_code":"Thumbstick1","phase":"change","position":[0.25,-0.75,0]}]))?;
+    lua.load("assert(seat.SteerFloat==.25 and seat.ThrottleFloat==-.75)").exec()?;
+    input::update_capabilities(&lua,&json!({"GamepadEnabled":false}))?;
+    lua.load(r#"
+        assert(seat.SteerFloat==0 and seat.ThrottleFloat==0)
+        local box=Instance.new("TextBox",player.PlayerGui)
+        key("W",true)
+        box:CaptureFocus()
+        assert(seat.Throttle==0,"typing should cancel driving")
+        key("W",false)
+        box:ReleaseFocus()
+        key("Up",true)
+        assert(seat.Throttle==1)
+        player.Character=nil
+        assert(seat.Throttle==0)
+    "#).exec()
+}
+
+#[test]
 fn skateboard_generated_mount_retires_with_rider_or_board() -> Result<()> {
     for change in [
         "rider.Health=0",

@@ -128,6 +128,7 @@ impl Event {
     }
     fn publish(self, lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
         if self.name == "property:Character" {
+            super::input::update_vehicle(lua, ctx)?;
             return world::emit_property_changed_direct(lua, ctx, &self.source, "Character");
         }
         if !signals::has_receivers(lua, ctx, &self.source, self.name)? {

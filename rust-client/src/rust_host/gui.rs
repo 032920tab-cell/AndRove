@@ -5629,6 +5629,7 @@ fn textbox_capture_focus(
         world.focused_cursor = text.len().saturating_add(1).min(4097) as i32;
         world.focused_anchor = -1;
     }
+    super::input::suspend_driving(lua, ctx)?;
     super::signals::fire(lua, ctx, id, "Focused", mlua::MultiValue::new())?;
     fire_textbox_service_signal(lua, ctx, "TextBoxFocused", id)?;
     Ok(mlua::MultiValue::new())

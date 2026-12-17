@@ -318,6 +318,9 @@ fn enter(lua: &Lua, ctx: &WorldRef, seat: &str, humanoid: &str) -> mlua::Result<
     let player = local_humanoid(ctx, humanoid);
     if player || ctx.borrow().nodes.server_owned(humanoid) == Some(false) {
         if player {
+            if ctx.borrow().nodes.class_name(seat) == Some("VehicleSeat") {
+                super::input::vehicle_enter(lua, ctx, seat, humanoid)?;
+            }
             super::movement::set_sit(lua, ctx, humanoid, true)?;
         } else {
             set(lua, ctx, humanoid, "Sit", Json::Bool(true))?;
@@ -331,6 +334,7 @@ fn enter(lua: &Lua, ctx: &WorldRef, seat: &str, humanoid: &str) -> mlua::Result<
 }
 
 fn leave(lua: &Lua, ctx: &WorldRef, seat: &str, humanoid: &str) -> mlua::Result<()> {
+    super::input::vehicle_leave(lua, ctx, seat, humanoid)?;
     if !ctx.borrow().nodes.is_live(humanoid) {
         return Ok(());
     }

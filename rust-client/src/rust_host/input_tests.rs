@@ -37,6 +37,32 @@ fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<SchedulerRef> {
 }
 
 #[test]
+fn controller_service_keeps_snapshot_controller_or_fills_empty_service() -> mlua::Result<()> {
+    for supplied in [false,true] {
+        let lua = Lua::new();
+        let mut snapshot = json!({"version":1,"sequence":0,"services":{"ControllerService":"service"},
+            "nodes":[
+                {"id":"game","class_name":"DataModel","name":"game"},
+                {"id":"service","class_name":"ControllerService","name":"ControllerService","parent":"game"}
+            ]});
+        if supplied {
+            snapshot["nodes"].as_array_mut().unwrap().push(json!({
+                "id":"controller","class_name":"HumanoidController","name":"Existing","parent":"service"
+            }));
+        }
+        let ctx = Rc::new(RefCell::new(World::from_snapshot(&snapshot,None).unwrap()));
+        crate::rust_host::install_bindings(&lua,&ctx)?;
+        let name: String = lua.load(r#"
+            local s=game:GetService("ControllerService")
+            assert(#s:GetChildren()==1)
+            return s:FindFirstChildOfClass("HumanoidController").Name
+        "#).eval()?;
+        assert_eq!(name,if supplied { "Existing" } else { "HumanoidController" });
+    }
+    Ok(())
+}
+
+#[test]
 fn controller_buttons_merge_devices_and_keep_dismount_separate() -> mlua::Result<()> {
     let lua = Lua::new();
     let ctx = fixture();

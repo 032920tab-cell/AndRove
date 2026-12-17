@@ -39,6 +39,7 @@ const INPUT_CAPABILITY_KEYS: [&str; 7] = [
 
 #[derive(Clone)]
 struct Contact {
+    driving: bool,
     id: String,
     input_type: String,
     key: String,
@@ -74,6 +75,8 @@ impl Contact {
 
 #[derive(Default)]
 struct InputState {
+    vehicle: Option<Box<VehicleInput>>,
+    vehicle_stick: [f64; 2],
     controller_buttons: BTreeMap<String, BTreeMap<i32, Box<[u8]>>>,
     capabilities: BTreeMap<String, bool>,
     navigation_gamepads: u8,
@@ -401,6 +404,79 @@ fn method_keydown(
     input_method(lua, ctx, id, args, "IsKeyDown")
 }
 
+pub(super) fn ensure_humanoid_controller(lua: &Lua, ctx: &WorldRef, service: &str) -> mlua::Result<()> {
+    if !world::children(ctx, service).iter().any(|id| world::is_a(ctx, id, "HumanoidController")) {
+        world::create_initialized_instance(
+            lua, ctx, "HumanoidController", Some(service),
+            Some(("HumanoidController", Default::default())), None,
+        )?;
+    }
+    Ok(())
+}
+
+struct VehicleInput {
+    seat: String,
+    rider: String,
+    applied: [f64; 2],
+}
+
+pub(super) fn vehicle_leave(lua: &Lua, ctx: &WorldRef, seat: &str, rider: &str) -> mlua::Result<()> {
+    let Ok(data) = state(lua) else { return Ok(()) };
+    let old = data.borrow_mut().vehicle.take_if(|v| v.seat == seat && v.rider == rider);
+    if let Some(old) = old {
+        write_vehicle_axes(lua, ctx, seat, old.applied, [0.; 2])?;
+    }
+    Ok(())
+}
+
+pub(super) fn vehicle_enter(lua: &Lua, ctx: &WorldRef, seat: &str, rider: &str) -> mlua::Result<()> {
+    if ctx.borrow().nodes.server_owned(seat) != Some(false) { return Ok(()); }
+    let Ok(data) = state(lua) else { return Ok(()) };
+    let old = data.borrow_mut().vehicle.replace(Box::new(VehicleInput {
+        seat: seat.into(), rider: rider.into(), applied: [0.; 2],
+    }));
+    if let Some(old) = old {
+        write_vehicle_axes(lua, ctx, &old.seat, old.applied, [0.; 2])?;
+    }
+    update_vehicle(lua, ctx)
+}
+
+fn write_vehicle_axes(lua: &Lua, ctx: &WorldRef, seat: &str, old: [f64; 2], next: [f64; 2]) -> mlua::Result<()> {
+    if ctx.borrow().nodes.live_class_name(seat) != Some("VehicleSeat") { return Ok(()); }
+    for (i, key) in ["ThrottleFloat", "SteerFloat"].into_iter().enumerate() {
+        if old[i] == next[i] { continue; }
+        // Releasing a control must not erase a newer script override.
+        if next[i] == 0. && world::get_property(ctx, seat, key)?.as_f64() != Some(old[i]) {
+            continue;
+        }
+        world::set_property(lua, ctx, seat, key, json!(next[i]))?;
+    }
+    Ok(())
+}
+
+pub(super) fn update_vehicle(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
+    let Ok(data) = state(lua) else { return Ok(()) };
+    let (seat, old, next) = {
+        let mut s = data.borrow_mut();
+        let Some(v) = s.vehicle.as_ref() else { return Ok(()) };
+        if !super::seats::is_local_humanoid(ctx, &v.rider)
+            || !ctx.borrow().nodes.is_live(&v.rider)
+            || !ctx.borrow().nodes.is_live(&v.seat)
+        {
+            let stale = s.vehicle.take().unwrap();
+            drop(s);
+            return write_vehicle_axes(lua, ctx, &stale.seat, stale.applied, [0.; 2]);
+        }
+        let down = |a, b| s.contacts.values().any(|c| c.driving && (c.key == a || c.key == b)) as i32;
+        let keys = [down("W","Up") - down("S","Down"), down("D","Right") - down("A","Left")];
+        let next = std::array::from_fn(|i| if keys[i] == 0 { s.vehicle_stick[i] } else { keys[i] as f64 });
+        if next == v.applied { return Ok(()); }
+        let v = s.vehicle.as_mut().unwrap();
+        (v.seat.clone(), std::mem::replace(&mut v.applied, next), next)
+    };
+    write_vehicle_axes(lua, ctx, &seat, old, next)
+}
+
 const JUMP: i32 = 32;
 const DISMOUNT: i32 = 8;
 
@@ -457,7 +533,7 @@ pub(super) fn skateboard_axes(lua: &Lua) -> [i32; 2] {
     let Ok(input) = state(lua) else { return [0; 2] };
     let input = input.borrow();
     let down = |key: &str| i32::from(input.contacts.values().any(|c| {
-        c.input_type == "Keyboard" && c.key == key
+        c.driving && c.key == key
     }));
     [down("W") - down("S"), down("D") - down("A")]
 }
@@ -775,6 +851,7 @@ fn dispatch_batch(lua:&Lua,ctx:&WorldRef,action:&Json,synthetic:bool,record:bool
                 input_type.to_owned()
             };
             let stick = controller.is_some_and(|(_, code)| matches!(code, 1016 | 1017));
+            let driving = event["processed"] != true && ctx.borrow().focused_textbox.is_none();
             let continuous = stick || matches!(input_type.as_str(), "MouseMovement" | "MouseWheel" | "Focus");
             if !continuous
                 && state_name == "Begin"
@@ -877,6 +954,10 @@ fn dispatch_batch(lua:&Lua,ctx:&WorldRef,action:&Json,synthetic:bool,record:bool
                 }
                 if code == 1016 {
                     stick_direction = pad.direction(&event, &state_name);
+                    if slot == 0 {
+                        let [x,y] = pad.sticks[0];
+                        s.vehicle_stick = if driving { [y.clamp(-1.,1.),x.clamp(-1.,1.)] } else { [0.;2] };
+                    }
                 }
             }
             if continuous && !stick {
@@ -908,6 +989,7 @@ fn dispatch_batch(lua:&Lua,ctx:&WorldRef,action:&Json,synthetic:bool,record:bool
                 s.contacts.insert(
                     identity,
                     Contact {
+                        driving: driving && input_type == "Keyboard",
                         touch_slot,
                         order,
                         pressure,
@@ -995,6 +1077,9 @@ fn dispatch_batch(lua:&Lua,ctx:&WorldRef,action:&Json,synthetic:bool,record:bool
             _ => "InputEnded",
         };
         super::signals::fire(lua, ctx, &sid, signal, args)?;
+        if input_type == "Keyboard" || controller == Some((0, 1016)) {
+            update_vehicle(lua, ctx)?;
+        }
         if let Some((button, before)) = button_before {
             // Merge physical sources: a second press or partial release
             // must not toggle a logical button. Include focus cancellation.
@@ -1194,6 +1279,19 @@ pub fn focused_textbox(ctx: &WorldRef) -> Option<String> {
     ctx.borrow().focused_textbox.clone()
 }
 
+// A key held while chat opens must not keep driving or restart the
+// vehicle as soon as the text field closes.
+pub(super) fn suspend_driving(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
+    if let Ok(data) = state(lua) {
+        let mut s = data.borrow_mut();
+        for c in s.contacts.values_mut() {
+            c.driving = false;
+        }
+        s.vehicle_stick = [0.; 2];
+    }
+    update_vehicle(lua, ctx)
+}
+
 fn text_action(lua: &Lua, ctx: &WorldRef, action: &Json) -> mlua::Result<()> {
     let obj = action
         .as_object()
@@ -1249,6 +1347,7 @@ fn text_action(lua: &Lua, ctx: &WorldRef, action: &Json) -> mlua::Result<()> {
             w.focused_cursor = text.len().saturating_add(1).min(i32::MAX as usize) as i32;
             w.focused_anchor = -1;
         }
+        suspend_driving(lua, ctx)?;
         super::signals::fire(lua, ctx, id, "Focused", MultiValue::new())?;
         fire_service_text_event(lua, ctx, "TextBoxFocused", id)?;
         return Ok(());
@@ -4064,6 +4163,10 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
     }
     super::styling::query::preferred(ctx, &initial.preferred);
     lua.set_app_data(InputStateRef(Rc::new(RefCell::new(initial))));
+    let service = ctx.borrow().services.get("ControllerService").cloned();
+    if let Some(id) = service.filter(|id| ctx.borrow().nodes.live_class_name(id) == Some("ControllerService")) {
+        ensure_humanoid_controller(lua, ctx, &id)?;
+    }
     let dispatcher: Function = lua
         .load(
             r#"return function(bindings, inputState, inputObject)
