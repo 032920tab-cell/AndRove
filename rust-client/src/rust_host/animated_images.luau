@@ -46,6 +46,7 @@ local function put(image,name,clip)
     assert(count<=16384,"Animated image clip budget exceeded")
     image.count=count
     image.clips[name]=clip
+    image.first=image.first or name
 end
 local function resolve(provider,id,data)
     local cache=state(provider)
@@ -56,6 +57,13 @@ local function resolve(provider,id,data)
     local image={frames={},clips={},count=0}
     for _,name in ipairs(data.Frames) do image.frames[label(name)]=true end
     for name,rows in data.Clips or {} do put(image,label(name),sequence(rows)) end
+    image.first=data.DefaultClip or names(image)[1]
+    assert(not image.first or image.clips[image.first],"Invalid default clip")
+    image.images={}
+    for name,uri in data.FrameImages or {} do
+        assert(image.frames[name] and type(uri)=="string" and uri:match("^rbxassetid://%d+$"),"Invalid frame image")
+        image.images[name]=uri
+    end
     cache[id]=image
     cache.count=(cache.count or 0)+1
     fire(provider,"animated_image:"..id,names(image))
@@ -67,7 +75,7 @@ local function load(provider,id)
 end
 -- Internal only: keep one live clip map so overrides reach active players.
 function M.playerClips(provider,id,data)
-    return resolve(provider,id,data).clips
+    return resolve(provider,id,data)
 end
 function M.GetAnimatedImageClipsChangedSignal(provider,content)
     return signal(provider,"animated_image:"..asset(content))

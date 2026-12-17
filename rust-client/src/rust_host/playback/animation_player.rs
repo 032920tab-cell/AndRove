@@ -16,17 +16,23 @@ pub(super) struct Player {
 }
 
 impl Player {
+    fn image_clip(&self, params: Option<&mlua::Table>) -> mlua::Result<Option<mlua::Table>> {
+        let Some(image) = &self.images else {
+            return Ok(None);
+        };
+        let name = params
+            .map(|p| p.raw_get::<Option<mlua::LuaString>>("Clip"))
+            .transpose()?
+            .flatten()
+            .or(image.raw_get("first")?);
+        let Some(name) = name else { return Ok(None) };
+        image.raw_get::<mlua::Table>("clips")?.raw_get(name)
+    }
+
     fn image_frames(&self, params: Option<&mlua::Table>) -> mlua::Result<Option<mlua::Table>> {
-        let (Some(clips), Some(params)) = (&self.images, params) else {
-            return Ok(None);
-        };
-        let Value::String(name) = params.raw_get::<Value>("Clip")? else {
-            return Ok(None);
-        };
-        let Some(clip) = clips.raw_get::<Option<mlua::Table>>(name)? else {
-            return Ok(None);
-        };
-        clip.raw_get("ends")
+        self.image_clip(params)?
+            .map(|clip| clip.raw_get("ends"))
+            .transpose()
     }
 
     fn sources(&self) -> impl Iterator<Item = &String> {
@@ -149,6 +155,9 @@ fn sync(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<()> {
     player.posing = player.playing && player.images.is_none();
     let replaced = store.players.insert(id.to_owned(), player).is_some();
     drop(store);
+    if replaced {
+        ctx.borrow_mut().animated_frames.remove(id);
+    }
     if replaced && number(ctx, id, "CurrentFrame", 0.) != 0. {
         world::set_engine_property(ctx, id, "CurrentFrame", json!(0), None)?;
         world::emit_property_changed(lua, ctx, id, "CurrentFrame")?;
@@ -176,6 +185,86 @@ fn publish(lua: &Lua, ctx: &WorldRef, id: &str, playing: bool, position: f64) ->
         world::emit_property_changed(lua, ctx, id, "TimePosition")?;
     }
     Ok(())
+}
+
+pub(super) fn image_parameter(
+    lua: &Lua,
+    ctx: &WorldRef,
+    id: &str,
+    name: &mlua::LuaString,
+    set: Option<&Value>,
+) -> mlua::Result<Option<Value>> {
+    let key = name.as_bytes();
+    if !matches!(&*key, b"CurrentFrame" | b"Clip") || !ctx.borrow().nodes.is_live(id) {
+        return Ok(None);
+    }
+    sync(lua, ctx, id)?;
+    let store = ensure_store(lua);
+    let player = &store.players[id];
+    let Some(image) = &player.images else {
+        return Ok(None);
+    };
+    let params = store.player_parameters.get(id);
+    if &*key == b"Clip" {
+        if let Some(value) = set {
+            if !value.is_nil()
+                && (!matches!(value, Value::String(_))
+                    || !image
+                        .raw_get::<mlua::Table>("clips")?
+                        .contains_key(value.clone())?)
+            {
+                return Err(err("Unknown animated image clip"));
+            }
+            return Ok(None);
+        }
+        let selected = params
+            .map(|p| p.raw_get::<Value>("Clip"))
+            .transpose()?
+            .unwrap_or(Value::Nil);
+        return Ok(Some(if selected.is_nil() {
+            image.raw_get("first")?
+        } else {
+            selected
+        }));
+    }
+    let Some(ends) = player.image_frames(params)? else {
+        return Ok(Some(Value::Nil));
+    };
+    if let Some(value) = set {
+        let index = match value {
+            Value::Nil => 1,
+            Value::Integer(n) => *n as usize,
+            Value::Number(n) if n.fract() == 0. => *n as usize,
+            _ => return Err(err("Expected a frame index")),
+        };
+        if index == 0 || index > ends.raw_len() {
+            return Err(err("Frame index out of bounds"));
+        }
+        let position = if index == 1 {
+            0.
+        } else {
+            ends.raw_get::<f64>(index - 1)?
+        };
+        drop(store);
+        publish(lua, ctx, id, flag(ctx, id, "IsPlaying", false), position)?;
+        return Ok(Some(Value::Nil));
+    }
+    Ok(Some(Value::Integer(
+        frame_at(&ends, number(ctx, id, "TimePosition", 0.))? as _,
+    )))
+}
+
+fn frame_at(ends: &mlua::Table, position: f64) -> mlua::Result<usize> {
+    let (mut lo, mut hi) = (1, ends.raw_len());
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        if position < ends.raw_get::<f64>(mid)? {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    Ok(lo)
 }
 
 pub(super) fn install(ctx: &WorldRef) {
@@ -313,7 +402,8 @@ pub(super) fn step(lua: &Lua, ctx: &WorldRef, elapsed: f64) -> mlua::Result<()> 
                 }
             }
         }
-        let image = p.images.is_some();
+        let image = p.images.clone();
+        let clip = p.image_clip(store.player_parameters.get(&id))?;
         if ended {
             let p = store.players.get_mut(&id).unwrap();
             p.playing = false;
@@ -321,19 +411,25 @@ pub(super) fn step(lua: &Lua, ctx: &WorldRef, elapsed: f64) -> mlua::Result<()> 
             p.posing = false;
         }
         drop(store);
-        if image {
+        if let Some(image) = image {
             let mut index = 0;
             if let Some(ends) = frames {
-                index = 1;
-                let mut hi = ends.raw_len();
-                while index < hi {
-                    let mid = (index + hi) / 2;
-                    if position < ends.raw_get::<f64>(mid)? {
-                        hi = mid;
-                    } else {
-                        index = mid + 1;
-                    }
-                }
+                index = frame_at(&ends, position)?;
+            }
+            let uri = if let Some(clip) = clip.filter(|_| flag(ctx, &id, "Enabled", true)) {
+                let row = clip
+                    .raw_get::<mlua::Table>("rows")?
+                    .raw_get::<mlua::Table>(index)?;
+                image
+                    .raw_get::<mlua::Table>("images")?
+                    .raw_get::<Option<String>>(row.raw_get::<mlua::LuaString>("FrameName")?)?
+            } else {
+                None
+            };
+            if let Some(uri) = uri {
+                ctx.borrow_mut().animated_frames.insert(id.clone(), uri);
+            } else {
+                ctx.borrow_mut().animated_frames.remove(&id);
             }
             if number(ctx, &id, "CurrentFrame", 0.) != index as f64 {
                 world::set_engine_property(ctx, &id, "CurrentFrame", json!(index), None)?;

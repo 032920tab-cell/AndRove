@@ -186,8 +186,11 @@ fn checked_value(lua: &Lua, world: &WorldRef, key: &mlua::LuaString, mut value: 
 
 pub(super) fn install(ctx: &WorldRef) {
     use crate::rust_host::arg_cast::check_string;
-    world::register_method(ctx, "AnimationPlayer", "GetParameter", |lua, _, id, args| {
+    world::register_method(ctx, "AnimationPlayer", "GetParameter", |lua, ctx, id, args| {
         let name = check_string(lua, &args, 0, "GetParameter")?;
+        if let Some(value) = animation_player::image_parameter(lua, ctx, id, &name, None)? {
+            return Ok(MultiValue::from_vec(vec![value]));
+        }
         let params = lua.app_data_ref::<Store>().and_then(|s| s.player_parameters.get(id).cloned());
         let value = match params {
             Some(table) => table.raw_get(name)?,
@@ -199,12 +202,15 @@ pub(super) fn install(ctx: &WorldRef) {
         let name = check_string(lua, &args, 0, "SetParameter")?;
         let value = checked_value(lua, ctx, &name, args.get(1).cloned().unwrap_or(Value::Nil))?;
         if !ctx.borrow().nodes.is_live(id) { return Ok(MultiValue::new()); }
+        if animation_player::image_parameter(lua, ctx, id, &name, Some(&value))?.is_some() {
+            return Ok(MultiValue::new());
+        }
         let params = ensure_store(lua).player_parameters.get(id).cloned();
         match params {
             Some(table) => {
                 let clear = value.is_nil();
                 table.raw_set(name, value)?;
-                if clear && table.is_empty() { forget_player(lua, id); }
+                if clear && table.is_empty() { ensure_store(lua).player_parameters.remove(id); }
             }
             None if !value.is_nil() => {
                 let table = lua.create_table()?;

@@ -117,6 +117,45 @@ fn udim2_anchor_and_scale_project_to_expected_box() {
 }
 
 #[test]
+fn animated_image_projects_selected_asset_without_overwriting_label() -> mlua::Result<()> {
+    let ctx=snapshot();
+    ctx.borrow_mut().snapshot["client_api"]=json!({"animatedImages":{"42":{
+        "Frames":["A","B"],"FrameImages":{"A":"rbxassetid://101","B":"rbxassetid://102"},
+        "DefaultClip":"Walk","Clips":{"Walk":[{"FrameName":"A","Duration":0.25},{"FrameName":"B","Duration":0.5}]}
+    }}});
+    let lua=mlua::Lua::new();
+    crate::rust_host::install_bindings(&lua,&ctx)?;
+    lua.globals().set("panel",world::instance(&lua,&ctx,"frame")?)?;
+    lua.load(r#"
+        label=Instance.new("ImageLabel",panel)
+        label.Size=UDim2.fromOffset(48,48)
+        label.Image="rbxassetid://99"
+        p=Instance.new("AnimationPlayer",label)
+        p.AnimationContent=Content.fromAssetId(42)
+        assert(p:GetParameter("Clip")=="Walk")
+        p:Play()
+    "#).exec()?;
+    let check=|expected:&str| -> mlua::Result<()> {
+        crate::rust_host::playback::step(&lua,&ctx,0.)?;
+        let frame=render(&ctx)?;
+        let label=frame["gui"].as_array().unwrap().iter().find(|g|g["class"]=="ImageLabel")
+            .unwrap_or_else(|| panic!("missing image: {}",frame["gui"]));
+        assert_eq!(label["image"],expected);
+        Ok(())
+    };
+    check("rbxassetid://101")?;
+    lua.load(r#"
+        p:SetParameter("CurrentFrame",2)
+        assert(p:GetParameter("CurrentFrame")==2 and p.TimePosition==.25)
+        assert(not pcall(p.SetParameter,p,"CurrentFrame",3))
+        p:Pause()
+    "#).exec()?;
+    check("rbxassetid://102")?;
+    lua.load("assert(label.Image=='rbxassetid://99'); p:Destroy()").exec()?;
+    check("rbxassetid://99")
+}
+
+#[test]
 fn render_keeps_v2_schema_and_projects_gui_player() {
     let ctx = snapshot();
     let frame = render(&ctx).unwrap();

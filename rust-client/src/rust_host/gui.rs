@@ -6273,6 +6273,14 @@ pub fn render_view(ctx: &WorldRef, parts: bool) -> mlua::Result<Json> {
                     }
                 }
             }
+            if cls == "ImageLabel" && !ctx.borrow().animated_frames.is_empty() {
+                for child in world::children(ctx, &id) {
+                    if let Some(uri) = ctx.borrow().animated_frames.get(&child) {
+                        gui["image"] = json!(uri);
+                        break;
+                    }
+                }
+            }
             let has_image = (matches!(cls.as_str(), "ImageLabel" | "ImageButton")
                     && ctx.borrow().assets.has_image(&id))
                 || !gui["image"].as_str().unwrap_or("").is_empty()

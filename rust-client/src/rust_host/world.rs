@@ -507,6 +507,7 @@ pub struct World {
     pub(super) scrolling: super::gui::momentum::State,
     pub(super) pointer: super::gui::interaction::Pointer,
     pub(super) fingers: super::playback::finger_controls::State,
+    pub(super) animated_frames: HashMap<String, String>,
     /// Per-world only. An Actor fork can have a different receipt order.
     pub(super) preview_parts: RefCell<Option<Box<super::gui::PartOrder>>>,
     /// StyleRule values, rule lists and the styles applied to GuiObjects.
@@ -841,6 +842,7 @@ impl World {
             scrolling: Default::default(),
             pointer: Default::default(),
             fingers: self.fingers.clone(),
+            animated_frames: self.animated_frames.clone(),
             preview_parts: Default::default(),
             styling: self.styling.clone(),
             sequence: self.sequence,
@@ -1327,6 +1329,7 @@ impl World {
             scrolling: Default::default(),
             pointer: Default::default(),
             fingers: Default::default(),
+            animated_frames: Default::default(),
             preview_parts: Default::default(),
             styling: Default::default(),
             sequence,
@@ -6325,6 +6328,7 @@ fn cleanup_destroyed_bindings(lua: &Lua, ctx: &WorldRef, id: &str) {
         super::pathfinding::forget(lua, ctx, id);
     } else if ctx.borrow().nodes.class_name(id) == Some("AnimationPlayer") {
         super::playback::forget_player(lua, id);
+        ctx.borrow_mut().animated_frames.remove(id);
     }
     let _ = super::signals::cleanup_instance(lua, ctx, id);
 }
