@@ -545,7 +545,7 @@ fn waveform(lua: &Lua, ctx: &WorldRef, _: &str) -> mlua::Result<Option<Value>> {
 
 pub(super) fn install(ctx: &WorldRef) {
     recording::install(ctx);
-    for key in ["Attack", "Release", "MaxLevel", "Threshold"] {
+    for key in ["Attack", "Release", "MaxLevel", "Threshold", "Ratio", "MakeupGain"] {
         world::register_keyed_setter(ctx, key, filter::set_dynamics);
     }
     world::register_keyed_setter(ctx, "Level", filter::set_distortion);

@@ -24,26 +24,33 @@ impl Window {
 pub(super) enum Route {
     Begin,
     Source(String, f64, Vec<filter::Stage>),
-    End(String, f64, Vec<filter::Stage>),
+    End(String, f64, Vec<filter::Stage>, bool),
 }
 impl Route {
     pub(super) fn stages(&self) -> &[filter::Stage] {
         match self {
             Self::Begin => &[],
-            Self::Source(_, _, stages) | Self::End(_, _, stages) => stages,
+            Self::Source(_, _, stages) | Self::End(_, _, stages, _) => stages,
         }
     }
 }
 pub(super) fn upstream(lua: &Lua, ctx: &WorldRef, analyzer: &str) -> Option<Vec<Route>> {
     let links = audio_wiring::audio_inputs(lua, ctx);
     let mut incoming: HashMap<&str, Vec<&str>> = HashMap::new();
-    for (dst, source) in links.inputs() {
-        incoming.entry(dst).or_default().push(source);
+    let mut detectors: HashMap<&str, Vec<&str>> = HashMap::new();
+    for (dst, source, sidechain) in links.inputs() {
+        let map = if sidechain {
+            &mut detectors
+        } else {
+            &mut incoming
+        };
+        map.entry(dst).or_default().push(source);
     }
     enum Visit {
         Linear,
         Open,
-        Close,
+        Detect,
+        Close(bool),
     }
     use Visit::*;
     let mut sources = 0;
@@ -58,16 +65,28 @@ pub(super) fn upstream(lua: &Lua, ctx: &WorldRef, analyzer: &str) -> Option<Vec<
                 return None;
             }
             inputs.push(Route::Begin);
-            stack.push((target, gain, filters, Close));
+            let sidechain = detectors.contains_key(target);
+            stack.push((target, gain, filters, Close(sidechain)));
+            if sidechain {
+                // LIFO: finish the main mix, then build an isolated detector
+                // bus just above it. Only the main mix reaches the parent.
+                stack.push((target, 1., Vec::new(), Detect));
+            }
             (1., Vec::new())
-        } else if matches!(bus, Close) {
+        } else if let Close(sidechain) = bus {
             depth -= 1;
-            inputs.push(Route::End(target.to_owned(), gain, filters));
+            inputs.push(Route::End(target.to_owned(), gain, filters, sidechain));
             continue;
         } else {
             (gain, filters)
         };
-        for &src in incoming.get(target).into_iter().flatten() {
+        let map = if matches!(bus, Detect) {
+            inputs.push(Route::Begin);
+            &detectors
+        } else {
+            &incoming
+        };
+        for &src in map.get(target).into_iter().flatten() {
             work += 1 + filters.len();
             if work > 4096 {
                 return None;
@@ -81,7 +100,7 @@ pub(super) fn upstream(lua: &Lua, ctx: &WorldRef, analyzer: &str) -> Option<Vec<
                     }
                     inputs.push(Route::Source(src.to_owned(), gain, filters.clone()))
                 }
-                Some(class @ ("AudioLimiter" | "AudioGate")) => {
+                Some(class @ ("AudioLimiter" | "AudioGate" | "AudioCompressor")) => {
                     let mut chain = filters.clone();
                     // Keep the bus boundary on bypass. Otherwise toggling a
                     // downstream limiter reindexes and resets upstream gates.
@@ -153,13 +172,15 @@ impl Renderer {
                     self.buses[depth].resize(out.len(), 0.);
                     depth += 1;
                 }
-                Route::End(id, gain, filters) => {
-                    depth -= 1;
+                Route::End(id, gain, filters, sidechain) => {
+                    depth -= if *sidechain { 2 } else { 1 };
                     let (parents, child) = self.buses.split_at_mut(depth);
                     let dest = parents.last_mut().map(Vec::as_mut_slice).unwrap_or(out);
                     histories.resize_with(histories.len().max(i + 1), Default::default);
-                    histories[i].apply(id, filters, first, &mut child[0]);
-                    for (y, x) in dest.iter_mut().zip(&child[0]) {
+                    let (main, rest) = child.split_first_mut().unwrap();
+                    let detector = sidechain.then(|| rest[0].as_slice());
+                    histories[i].apply(id, filters, first, main, detector);
+                    for (y, x) in dest.iter_mut().zip(main.iter()) {
                         *y += gain * x;
                     }
                 }
@@ -178,7 +199,7 @@ impl Renderer {
                         self.scratch.resize(dest.len(), 0.);
                         source(i, id, *gain, &mut self.scratch)?;
                         histories.resize_with(histories.len().max(i + 1), Default::default);
-                        histories[i].apply(id, filters, first, &mut self.scratch);
+                        histories[i].apply(id, filters, first, &mut self.scratch, None);
                         for (y, x) in dest.iter_mut().zip(&self.scratch) {
                             *y += x;
                         }
@@ -242,6 +263,7 @@ fn mix(
             matches!(
                 s,
                 filter::Stage::Section(_)
+                    | filter::Stage::Compressor { .. }
                     | filter::Stage::Limiter { .. }
                     | filter::Stage::Gate { .. }
             )
@@ -255,7 +277,9 @@ fn mix(
         r.stages().iter().any(|s| {
             matches!(
                 s,
-                filter::Stage::Limiter { .. } | filter::Stage::Gate { .. }
+                filter::Stage::Limiter { .. }
+                    | filter::Stage::Gate { .. }
+                    | filter::Stage::Compressor { .. }
             )
         })
     });

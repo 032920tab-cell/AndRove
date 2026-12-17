@@ -173,6 +173,62 @@ fn idle_audio_drops_samples_and_the_last_destroyed_player_releases_the_cache() {
 }
 
 #[test]
+fn compressor_detects_sidechain_without_mixing_it_into_output() {
+    let (lua, ctx, _) = setup();
+    lua.load(r#"
+        c=Instance.new("AudioCompressor",audio)
+        a=Instance.new("AudioAnalyzer",audio)
+        rec=Instance.new("AudioRecorder",audio)
+        main=Instance.new("AudioFader",audio)
+        side=Instance.new("AudioFader",audio)
+        main.Volume=.1
+        function wire(s,t,pin)
+            local w=Instance.new("Wire",audio)
+            if pin then w.TargetName=pin end
+            w.SourceInstance=s;w.TargetInstance=t
+            assert(w.Connected)
+            return w
+        end
+        wire(p,main);wire(main,c)
+        wire(p,side);sc=wire(side,c,"Sidechain")
+        wire(c,rec);wire(c,a)
+        c.Ratio=60;c.Attack=1;c.Release=10;c.MakeupGain=36;c.Threshold=-90
+        assert(c.Ratio==50 and c.Attack==.5 and c.Release==5 and c.MakeupGain==30 and c.Threshold==-60)
+        c.Ratio=2;c.Threshold=-20;c.Attack=.001;c.Release=.01;c.MakeupGain=0
+        p:Play()
+        rec:RecordAsync()
+    "#).exec().unwrap();
+    super::super::step(&lua, &ctx, 0.1).unwrap();
+    lua.load(r#"
+        rec:Stop()
+        local function check(peak)
+            assert(math.abs(a.PeakLevel-peak)<.001,tostring(a.PeakLevel).." vs "..peak)
+        end
+        check(.05*math.sqrt(.1/.5))
+        main.Volume=0
+        check(0)
+        main.Volume=1
+        side.Volume=0
+        check(.5)
+        sc:Destroy()
+        check(.5*math.sqrt(.1/.5))
+        c.Ratio=1;c.MakeupGain=-6
+        check(.5*10^(-6/20))
+        c.Bypass=true
+        check(.5)
+        wire(Instance.new("AudioDeviceInput",audio),c,"Sidechain")
+        assert(not rec:CanRecordAsync())
+    "#).exec().unwrap();
+    let mut checked = false;
+    recording::visit_samples(&lua, |pcm| {
+        let peak = pcm.samples[2400..].iter().map(|s|s.unsigned_abs()).max().unwrap();
+        assert!((730..737).contains(&peak), "{peak}");
+        checked = true;
+    });
+    assert!(checked);
+}
+
+#[test]
 fn dynamics_retain_gain_across_recording_ticks() {
     let (lua, ctx, _) = setup();
     lua.load(r#"

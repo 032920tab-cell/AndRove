@@ -70,7 +70,7 @@ pub(super) fn resolve(lua: &Lua, uri: &str) -> Option<Rc<Pcm>> {
 fn blocked(lua: &Lua, ctx: &WorldRef, id: &str) -> Vec<String> {
     let links = audio_wiring::audio_inputs(lua, ctx);
     let mut sources: HashMap<&str, Vec<&str>> = HashMap::new();
-    for (to, from) in links.inputs() {
+    for (to, from, _) in links.inputs() {
         sources.entry(to).or_default().push(from);
     }
     let mut found = Vec::new();

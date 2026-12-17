@@ -7,6 +7,13 @@ pub(super) enum Stage {
     Section(Filter),
     Tremolo(Tremolo),
     Distortion(f64),
+    Compressor {
+        threshold: f64,
+        exponent: f64,
+        makeup: f64,
+        attack: f64,
+        release: f64,
+    },
     Limiter {
         ceiling: f64,
         release: f64,
@@ -27,6 +34,11 @@ pub(super) fn set_dynamics(
     value: Value,
 ) -> mlua::Result<bool> {
     let raw = match (ctx.borrow().nodes.class_name(id), key) {
+        (Some("AudioCompressor"), "Threshold") => json!(number_value(&value)?.clamp(-60., 0.)),
+        (Some("AudioCompressor"), "Ratio") => json!(number_value(&value)?.clamp(1., 50.)),
+        (Some("AudioCompressor"), "MakeupGain") => json!(number_value(&value)?.clamp(-30., 30.)),
+        (Some("AudioCompressor"), "Attack") => json!(number_value(&value)?.clamp(0.0001, 0.5)),
+        (Some("AudioCompressor"), "Release") => json!(number_value(&value)?.clamp(0.01, 5.)),
         (Some("AudioLimiter"), "MaxLevel") => json!(number_value(&value)?.clamp(-12., 0.)),
         (Some("AudioLimiter"), "Release") => json!(number_value(&value)?.clamp(0.001, 1.)),
         (Some("AudioGate"), "Release" | "Attack") => json!(number_value(&value)?.clamp(0.001, 5.)),
@@ -46,7 +58,16 @@ impl Stage {
     pub(super) fn dynamics(ctx: &WorldRef, id: &str, class: &str) -> Self {
         let amplitude = |db: f64| 10f64.powf(db / 20.);
         let rate = |key, default, max| 1. / (RATE * num(ctx, id, key, default).clamp(0.001, max));
-        if class == "AudioLimiter" {
+        if class == "AudioCompressor" {
+            let response = |seconds: f64| 1. - (-1. / (RATE * seconds)).exp();
+            Self::Compressor {
+                threshold: amplitude(num(ctx, id, "Threshold", -40.).clamp(-60., 0.)),
+                exponent: 1. - 1. / num(ctx, id, "Ratio", 40.).clamp(1., 50.),
+                makeup: amplitude(num(ctx, id, "MakeupGain", 0.).clamp(-30., 30.)),
+                attack: response(num(ctx, id, "Attack", 0.1).clamp(0.0001, 0.5)),
+                release: response(num(ctx, id, "Release", 0.1).clamp(0.01, 5.)),
+            }
+        } else if class == "AudioLimiter" {
             Self::Limiter {
                 ceiling: amplitude(num(ctx, id, "MaxLevel", 0.).clamp(-12., 0.)),
                 release: rate("Release", 0.01, 1.),
@@ -306,6 +327,7 @@ impl History {
         filters: &[Stage],
         first: f64,
         samples: &mut [f64],
+        detector: Option<&[f64]>,
     ) {
         if self.source != source || self.filters != filters {
             source.clone_into(&mut self.source);
@@ -314,6 +336,7 @@ impl History {
                 .iter()
                 .map(|f| match f {
                     Stage::Section(section) => section.count,
+                    Stage::Compressor { .. } => 2,
                     Stage::Limiter { .. } | Stage::Gate { .. } => 1,
                     Stage::Tremolo(_) | Stage::Distortion(_) => 0,
                 })
@@ -324,6 +347,41 @@ impl History {
         for stage in filters.iter().rev() {
             let filter = match stage {
                 Stage::Section(filter) => filter,
+                Stage::Compressor {
+                    threshold,
+                    exponent,
+                    makeup,
+                    attack,
+                    release,
+                } => {
+                    let [reduction, target] = states.next().unwrap();
+                    let [peak, hold] = states.next().unwrap();
+                    for (i, x) in samples.iter_mut().enumerate() {
+                        let level = detector.map_or(*x, |side| side[i]).abs();
+                        // Hold peaks briefly across zero crossings. Recompute
+                        // the dB ratio only when the detected peak changes.
+                        if level >= *peak || *hold <= 0. {
+                            if level != *peak {
+                                *peak = level;
+                                *target = if level > *threshold {
+                                    1. - (threshold / level).powf(*exponent)
+                                } else {
+                                    0.
+                                };
+                            }
+                            *hold = RATE * 0.005;
+                        }
+                        *hold -= 1.;
+                        let k = if *target > *reduction {
+                            attack
+                        } else {
+                            release
+                        };
+                        *reduction += (*target - *reduction) * k;
+                        *x *= (1. - *reduction) * makeup;
+                    }
+                    continue;
+                }
                 Stage::Limiter { ceiling, release } => {
                     let [reduction, step] = states.next().unwrap();
                     for x in samples.iter_mut() {
