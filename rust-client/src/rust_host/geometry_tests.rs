@@ -3057,6 +3057,37 @@ fn apply_mesh_transfers_geometry_and_mass_without_changing_target_pose() -> mlua
 }
 
 #[test]
+fn corner_rays_respect_native_terrain_and_excavation() -> mlua::Result<()> {
+    let (lua, ctx) = spatial_test_world(vec![json!({
+        "id":"terrain","class_name":"Terrain","name":"Terrain","parent":"ws",
+        "properties":{"CanCollide":true,"CollisionGeometry":{
+            "kind":"voxel_grid","origin":[-4,0,0],"cell_size":[4,2,4],
+            "dimensions":[1,2,1],"occupancy":[false,true],"materials":[896,896]
+        }}
+    })]);
+    lua.load(r#"
+        local floor=Instance.new("Part",workspace)
+        floor.Anchored=true
+        floor.Size=Vector3.new(20,1,20)
+        floor.Position=Vector3.new(0,-1,0)
+        probe=Instance.new("Part",workspace)
+        probe.Position=Vector3.new(20,0,0)
+    "#).exec()?;
+    let part = super::world::instance_id(&lua.globals().get::<mlua::Value>("probe")?).unwrap();
+    let filter = super::sensor_filter(&ctx, "ws", &part)?;
+    let check = |y, corner| {
+        let mut ray = super::sensor_rays(&ctx, "ws", &filter, 6., None)?;
+        ray([-2.,y,2.], [0.,-1.,0.], corner)
+    };
+    assert!(check(3., false)?.is_some());
+    assert!(check(3., true)?.is_none());
+    assert!(check(1., true)?.is_some());
+    lua.load("workspace.Terrain:FillBlock(CFrame.new(-2,2,2),Vector3.new(4,4,4),Enum.Material.Air)").exec()?;
+    assert!(check(3., true)?.is_some());
+    Ok(())
+}
+
+#[test]
 fn corner_rays_stop_inside_mesh_solids_but_not_cavities() -> mlua::Result<()> {
     for fidelity in [0, 1] {
         let (mut vertices, mut faces) = mesh_box([0.;3], 2., 0, false);

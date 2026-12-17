@@ -144,6 +144,40 @@ fn unsampled_floor_reads_follow_slope_limit_changes() {
 }
 
 #[test]
+fn corner_floor_probe_tracks_terrain_edits_and_partial_water_cells() {
+    run(r#"
+        local t=workspace.Terrain
+        root.CFrame=CFrame.new(-.5,23,-.25)
+        local lip=block(.4,19.9,.2,.18,.2,.18)
+        lip.Material=Enum.Material.Slate
+        lip.AssemblyLinearVelocity=v(7,0,0)
+        local function check(visible, label)
+            local material=if visible then Enum.Material.Slate else Enum.Material.Air
+            assert(h.FloorMaterial==material,label.." "..tostring(h.FloorMaterial))
+            local relative=h:GetRelativeVelocityAtFloor()
+            assert(math.abs(relative.X+(if visible then 7 else 0))<.001,label.." "..tostring(relative))
+        end
+        check(true,"initial")
+        local function fill(mat)
+            t:FillBlock(CFrame.new(2,22,2),v(4,4,4),mat)
+        end
+        fill(Enum.Material.Rock)
+        check(false,"solid")
+        fill(Enum.Material.Air)
+        check(true,"dug out")
+        fill(Enum.Material.Water)
+        check(true,"water")
+        local region=Region3.new(v(0,20,0),v(4,24,4))
+        local mats,occ=t:ReadVoxels(region,4)
+        occ[1][1][1]=.5
+        t:WriteVoxels(region,4,mats,occ)
+        check(true,"partial water")
+        fill(Enum.Material.Rock)
+        check(false,"refill")
+    "#);
+}
+
+#[test]
 fn embedded_corner_cannot_sense_a_hidden_ledge() {
     run(r#"
         root.CFrame=CFrame.new(0,23,0)

@@ -545,7 +545,7 @@ fn ray_mesh(
         }
         best
     };
-    if !front_faces_only || !mesh_is_closed(&tris) {
+    if (!front_faces_only && blocked_origin.is_none()) || !mesh_is_closed(&tris) {
         return Ok(nearest(&tris));
     }
     // A corner probe must start in free space, even when its ray is
@@ -558,6 +558,7 @@ fn ray_mesh(
             return Ok(None);
         }
     }
+    if !front_faces_only { return Ok(nearest(&tris)); }
     // Every crossing along the whole ray, nearest first; an edge or vertex
     // shared by several triangles counts once.
     let mut hits: Vec<(f64, [f64; 3])> = tris
@@ -3207,6 +3208,9 @@ fn cast_ray_rows<'a>(
                     continue;
                 }
                 if part_class == PartClass::Terrain {
+                    if cf.require_clear_origin && terrain_voxels::solid_at(ctx, world, id, origin) {
+                        return Ok(None);
+                    }
                     let sparse_hit = terrain_voxels::raycast_terrain_grid(
                         ctx,
                         id,
@@ -3239,7 +3243,11 @@ fn cast_ray_rows<'a>(
                                 (t, n, material)
                             }),
                             Some("triangle_mesh") => {
-                                ray_mesh(ctx, id, &data, origin, direction, snap_limit, false, None, work)?.map(
+                                let mut blocked = false;
+                                let hit = ray_mesh(ctx, id, &data, origin, direction, snap_limit, false,
+                                    cf.require_clear_origin.then_some(&mut blocked), work)?;
+                                if blocked { return Ok(None); }
+                                hit.map(
                                     |(t, n)| {
                                         (t, n, data.get("material").cloned().unwrap_or(Json::Null))
                                     },
@@ -6868,6 +6876,14 @@ pub(crate) mod terrain_voxels {
         } else {
             coord.floor()
         }
+    }
+
+    // A zero normal chooses the cell containing the probe, not its
+    // neighbor across a ray entry face. Water does not occlude feet.
+    pub(super) fn solid_at(ctx: &WorldRef, world: &world::World, id: &str, point: [f64; 3]) -> bool {
+        edited_ray_class(ctx, id, point, [0.; 3], true) == 2
+            || snapshot::Snapshot::read(world, id)
+                .is_some_and(|s| s.outside_class(point, [0.; 3], true) == 2)
     }
 
     pub(super) fn edited_ray_class(
