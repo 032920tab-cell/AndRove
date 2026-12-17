@@ -4564,7 +4564,7 @@ pub(crate) struct PosedPrimitive {
 impl PosedPrimitive {
     /// Lower bound for angular conservative advancement. The closest simplex
     /// distance is an upper bound; project the full shapes onto its normal.
-    pub(super) fn separating_gap(&self, other: &Self) -> Option<f64> {
+    pub(super) fn separating_plane(&self, other: &Self) -> Option<(f64,[f64;3])> {
         let a = self.support_half();
         let b = other.support_half();
         let support = |axis| {
@@ -4573,10 +4573,10 @@ impl PosedPrimitive {
         };
         let closest = cast_distance(support, &mut 0).ok()?;
         if closest.distance <= 1e-8 {
-            return Some(0.);
+            return Some((0.,[0.;3]));
         }
         let n = scale3(closest.delta, 1. / closest.distance);
-        Some(dot3(support(scale3(n, -1.)).delta, n).max(0.))
+        Some((dot3(support(scale3(n, -1.)).delta, n).max(0.),n))
     }
 
     /// Swept sensor tests use the complete relative translation, not the

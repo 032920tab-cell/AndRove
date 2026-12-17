@@ -1806,13 +1806,38 @@ pub(crate) fn owned_box_flight(
     Ok(elapsed)
 }
 
+#[test]
+fn glancing_pair_cast_uses_closing_speed_in_both_orders() {
+    // At 1200 studs/s of relative lateral motion, advancing by gap / total
+    // speed cannot reach the top face within the iteration budget.
+    let h = 1./240.;
+    let flight = |position,size,linear| Flight {
+        part:Solid {position,size,shape:1,rotation:IDENTITY_ROT},
+        center:position,linear,angular:[0.;3],offset:0.,tumble:None,
+    };
+    let platform = flight([0.;3],[20.,1.,4.],[-500.,2.,0.]);
+    for sign in [-1.,1.] {
+        let slider = flight([-2.,1.01,0.],[1.;3],[700.,2.+sign*4.,0.]);
+        for (a,b,up) in [(slider,platform,1.),(platform,slider,-1.)] {
+            let hit = cast_contact(a,b,h,true,true).expect("resolved glancing approach");
+            if sign>0. { assert!(hit.is_none()); continue; }
+            let (time,face) = hit.expect("contact before the end of the step");
+            assert!((time-0.0025).abs()<1e-7,"{time}");
+            assert!((face.normal[1]-up).abs()<1e-7);
+            assert!((face.point[1]-0.505).abs()<1e-6);
+        }
+    }
+}
+
 fn cast(a: Flight, b: Flight, limit: f64, check_edges: bool) -> Result<Option<(f64, summaries::Face)>, ()> {
     cast_contact(a,b,limit,check_edges,false)
 }
 
 fn cast_contact(a: Flight, b: Flight, limit: f64, check_edges: bool, resolve_edge: bool)
     -> Result<Option<(f64, summaries::Face)>, ()> {
-    let bound = a.speed_bound() + b.speed_bound() + len3(sub3(a.linear, b.linear));
+    let translation = sub3(a.linear, b.linear);
+    let angular = a.speed_bound() + b.speed_bound();
+    let bound = angular + len3(translation);
     if bound < 1e-10 {
         return Ok(None);
     }
@@ -1823,7 +1848,7 @@ fn cast_contact(a: Flight, b: Flight, limit: f64, check_edges: bool, resolve_edg
     for _ in 0..96 {
         let (p, wa) = a.sample(time, &mut ca);
         let (q, wb) = b.sample(time, &mut cb);
-        let gap = p.separating_gap(&q).ok_or(())?;
+        let (gap,axis) = p.separating_plane(&q).ok_or(())?;
         if gap < 1e-6 {
             if let Some((face, _)) = round::member_contact(&p, &q, [0.; 3]) {
                 let relative = sub3(
@@ -1883,13 +1908,17 @@ fn cast_contact(a: Flight, b: Flight, limit: f64, check_edges: bool, resolve_edg
                 return Ok(Some((time, face)));
             }
         }
-        // Relative translation plus both tip speeds bounds the closing rate.
-        // A face can be accepted within 1e-7 of tangency. When a previous
-        // tile shortened the cast, still test its exact endpoint.
-        if time >= limit || gap > bound * (limit - time) + 1e-7 {
+        // A glancing approach can exhaust the cast budget on lateral
+        // travel alone. For pure translation, the support points along
+        // this axis cannot change relative to their centers. Keep the
+        // full tip-speed bound for rotating bodies and post-impact spin.
+        let closing = if gap > 1e-7 && angular == 0. {
+            (-dot3(translation,axis)).max(0.)
+        } else { bound };
+        if time >= limit || gap > closing * (limit - time) + 1e-7 || closing == 0. {
             return Ok(None);
         }
-        time = (time + gap.max(1e-8) / bound).min(limit);
+        time = (time + gap.max(1e-8) / closing).min(limit);
     }
     Err(())
 }
