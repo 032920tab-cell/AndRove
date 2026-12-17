@@ -374,6 +374,14 @@ pub(super) fn install(ctx: &WorldRef) {
         )],
     );
     const ASSETS: &str = include_str!("asset_operations.luau");
+    for name in ["GetAnimatedImageClipsChangedSignal", "AddAnimatedImageClipAsync",
+        "GetAnimatedImageClipFramesAsync", "GetAnimatedImageClipsAsync",
+        "GetAnimatedImageFrameIndexAtTimeAsync"] {
+        world::register_class_keyed_getter(ctx, "AnimationClipProvider", name, |lua, ctx, _, key| {
+            let module = library(lua, ctx, "Rove.AnimatedImages", include_str!("animated_images.luau"))?;
+            yielding(lua, ctx, "AnimationClipProvider", key, module)
+        });
+    }
     world::register_class_keyed_getter(ctx, "TextDocument", "ReadAsync", |lua, ctx, _, key| {
         yielding(lua, ctx, "TextDocument", key, library(lua, ctx, "Rove.AssetOperations", ASSETS)?)
     });
@@ -942,6 +950,14 @@ fn library(lua: &Lua, ctx: &WorldRef, slot: &str, source: &str) -> Result<Table>
                     lua, invoke, MultiValue::new(), std::time::Duration::from_secs_f64(seconds),
                 )?;
                 Ok(!matches!(outcome, super::scheduler::TaskOutcome::Completed(_)))
+            })?)
+        } else if slot == "Rove.AnimatedImages" {
+            let weak = std::rc::Rc::downgrade(ctx);
+            Some(lua.create_function(move |lua, (provider, key): (Value, String)| {
+                let ctx = weak.upgrade().ok_or_else(|| mlua::Error::runtime("world released"))?;
+                let id = world::instance_id_in(&provider, &ctx)
+                    .ok_or_else(|| mlua::Error::runtime("Expected AnimationClipProvider"))?;
+                signals::signal(lua, &ctx, &id, &key)
             })?)
         } else if slot == "Rove.Captures" {
             Some(super::capture_host::binding(lua, ctx)?)

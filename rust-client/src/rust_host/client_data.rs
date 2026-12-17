@@ -375,6 +375,8 @@ pub trait Provider: 'static {
     /// Optional Normalizations maps canonical nonzero signed decimal keys
     /// (absolute value below 2^53) to {Offset, Scale} buffers of the same
     /// dimension. Key zero always uses the top-level transform.
+    /// `animatedImages` maps decimal asset IDs to {Frames:[name,...],
+    /// Clips:{name:[{FrameName,Duration},...]}}. Durations are seconds.
     /// `textDocuments` takes a decimal asset ID and returns a UTF-8 string
     /// admitted for this session. No filesystem paths or external URLs.
     /// `imageAssets` and `imageVersions` take asset and asset version IDs
@@ -638,6 +640,7 @@ pub(super) fn lookup(
         | "userThumbnails"
         | "workspaceSettings"
         | "textDocuments"
+        | "animatedImages"
         | "clientSettings"
         | "playerLocales"
         | "translations"

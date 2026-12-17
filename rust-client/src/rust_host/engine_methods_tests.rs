@@ -1280,6 +1280,55 @@ fn explicit_asset_pins_round_trip_without_relabeling_older_versions() -> Result<
 }
 
 #[test]
+fn animated_image_clips_are_session_local_timed_and_observable() -> Result<()> {
+    let (lua, w) = setup()?;
+    w.borrow_mut().snapshot["client_api"] = serde_json::json!({"animatedImages":{"42":{
+        "Frames":["A","B"],"Clips":{"Idle":[{"FrameName":"A","Duration":1}]}
+    }}});
+    lua.load(r#"
+        provider=game:GetService("AnimationClipProvider")
+        image=Content.fromAssetId(42)
+        events={}
+    "#).exec()?;
+    let sched=scheduler_for(&lua)?;
+    lua.load(r#"
+        provider:GetAnimatedImageClipsChangedSignal(image):Connect(function(names)
+            table.insert(events,table.concat(names,","))
+        end)
+        provider:GetAnimatedImageClipsChangedSignal(Content.fromAssetId(43)):Connect(function()
+            error("wrong image")
+        end)
+        local input={{FrameName="B",Duration=.25},{FrameName="A",Duration=.5}}
+        task.spawn(function()
+            provider:AddAnimatedImageClipAsync(image,"Walk",input)
+            done=true
+        end)
+        assert(not done)
+        input[1].FrameName="A"
+    "#).exec()?;
+    tick(&lua,&sched);
+    tick(&lua,&sched);
+    lua.load("assert(done and table.concat(events,';')=='Idle;Idle,Walk',table.concat(events,';'))").exec()?;
+    lua.load(r#"
+        local f=provider:GetAnimatedImageClipFramesAsync(image,"Walk")
+        assert(f[1].FrameName=="B" and f[2].Duration==.5)
+        f[1].Duration=10
+        local function at(t) return provider:GetAnimatedImageFrameIndexAtTimeAsync(image,"Walk",t) end
+        assert(at(0)==1 and at(.249)==1 and at(.25)==2 and at(.74)==2)
+        assert(table.concat(provider:GetAnimatedImageClipsAsync(image),",")=="Idle,Walk")
+        for _,bad in {{{FrameName="X",Duration=1}},{{FrameName="A",Duration=0}}, {}} do
+            assert(not pcall(provider.AddAnimatedImageClipAsync,provider,image,"Walk",bad))
+        end
+        assert(at(.25)==2)
+        provider:AddAnimatedImageClipAsync(image,"Walk",{{FrameName="B",Duration=1}})
+        assert(at(.25)==1)
+        assert(not pcall(provider.GetAnimatedImageClipsAsync,provider,Content.fromAssetId(43)))
+    "#).exec()?;
+    tick(&lua,&sched);
+    lua.load("assert(#events==3 and events[3]=='Idle,Walk')").exec()
+}
+
+#[test]
 fn text_document_reads_only_admitted_text_and_captures_the_requested_asset() -> Result<()> {
     let (lua, w) = setup()?;
     let sched = scheduler_for(&lua)?;
