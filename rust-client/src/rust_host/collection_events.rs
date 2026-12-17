@@ -273,6 +273,9 @@ pub(super) fn prepare_shared(
     // touched by this batch; any other instance still has its world state.
     let mut prior: HashMap<String, Vec<String>> = HashMap::new();
     let orphan_parents = ctx.borrow().nodes.orphan_parents();
+    let tolerate = previous.is_some() && ctx.borrow().tolerate_unknown_sets;
+    let mut pending_tags = HashMap::new();
+    let mut created = HashSet::new();
     // A shared view reflects the end of the batch. Never announce a later
     // tag edit at creation time. Build this index only for projected tags.
     let mut last_write = None;
@@ -349,8 +352,22 @@ pub(super) fn prepare_shared(
                     .or_else(|| early.get(&index_in_batch).cloned());
                 parents.insert(id.clone(), parent);
                 let record = &action["node"];
+                let earlier = if tolerate {
+                    created.insert(record["id"].as_str().unwrap_or_default());
+                    let pending = pending_tags.remove(id.as_str());
+                    let saved = ctx.borrow().queued_tags(&id).map(tags);
+                    if saved.is_some() {
+                        pending_tags.insert(record["id"].as_str().unwrap_or_default(), None);
+                    }
+                    pending.unwrap_or(saved)
+                } else { None };
                 let values = if record["collection_tags_known"].as_bool() == Some(false) {
                     Vec::new()
+                } else if tolerate && record.get("collection_tags").is_none() && earlier.is_some()
+                    && !shared.and_then(|view| view.lookup_node(&id)).is_some_and(|p|
+                        p.raw().record_field("collection_tags_known") == Some(Json::Bool(true)))
+                {
+                    earlier.unwrap()
                 } else if record.get("collection_tags").is_none() && shared.is_some() {
                     let projected = shared.and_then(|view| view.lookup_node(&id));
                     let values = world::create_tags(record, projected.as_ref());
@@ -412,6 +429,10 @@ pub(super) fn prepare_shared(
                 }
             }
             Some("set_tags") => {
+                if tolerate && !created.contains(id.as_str()) && !ctx.borrow().nodes.contains_key(&id) {
+                    pending_tags.insert(action["id"].as_str().unwrap_or_default(), Some(tags(&action["tags"])));
+                    continue;
+                }
                 note(&mut candidates, &mut befores, &mut prior, id.clone());
                 let values = tags(&action["tags"]);
                 let tagged_now = !values.is_empty();
@@ -440,6 +461,13 @@ pub(super) fn prepare_shared(
                         {
                             overrides.insert(candidate, Vec::new());
                         }
+                    }
+                }
+                if tolerate {
+                    for removed in action["id"].as_str().into_iter()
+                        .chain(action["ids"].as_array().into_iter().flatten().filter_map(Json::as_str))
+                    {
+                        pending_tags.insert(removed, None);
                     }
                 }
                 for removed in roots {

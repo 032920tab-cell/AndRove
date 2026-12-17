@@ -607,6 +607,60 @@ fn collection_membership_follows_local_subtrees_and_destruction() {
 }
 
 #[test]
+fn collection_membership_queues_tags_until_the_instance_arrives() {
+    for same_batch in [false, true] {
+        let (lua, ctx, sched) = collection_runtime();
+        ctx.borrow_mut().tolerate_unknown_sets = true;
+        let early = json!({"kind":"set_tags","sequence":2,"id":"late","tags":["watch"]});
+        let create = json!({"kind":"create","sequence":3,"node":{
+            "id":"late","class_name":"Folder","name":"late","parent":"game"
+        }});
+        let actions = if same_batch { vec![early, create] } else {
+            world::apply_delta_with_lua(&lua, &ctx, &json!({
+                "version":1,"delta":true,"sequence":2,"actions":[early]
+            }), None).unwrap();
+            collection_pump(&lua, &sched);
+            assert_eq!(lua.load("return #events").eval::<usize>().unwrap(), 0);
+            vec![create]
+        };
+        world::apply_delta_with_lua(&lua, &ctx, &json!({
+            "version":1,"delta":true,"sequence":3,"actions":actions
+        }), None).unwrap();
+        collection_pump(&lua, &sched);
+        assert_eq!(lua.load("return table.concat(events, ',')").eval::<String>().unwrap(), "+late");
+        lua.load("assert(collection:GetTagged('watch')[1] == game.late)").exec().unwrap();
+    }
+}
+
+#[test]
+fn collection_membership_rejects_stale_queued_tags() {
+    let (lua, ctx, sched) = collection_runtime();
+    ctx.borrow_mut().tolerate_unknown_sets = true;
+    let apply = |sequence, actions| world::apply_delta_with_lua(&lua, &ctx, &json!({
+        "version":1,"delta":true,"sequence":sequence,"actions":actions
+    }), None);
+    apply(3, json!([
+        {"kind":"set_tags","sequence":2,"id":"late","tags":["watch"]},
+        {"kind":"set_tags","sequence":3,"id":"clear","tags":["watch"]}
+    ])).unwrap();
+    assert!(apply(5, json!([
+        {"kind":"create","sequence":4,"node":{"id":"late","class_name":"Folder","parent":"game"}},
+        {"kind":"invalid","sequence":5}
+    ])).is_err());
+    assert!(ctx.borrow().queued_tags("late").is_some());
+    apply(6, json!([
+        {"kind":"remove","sequence":4,"ids":["late"]},
+        {"kind":"create","sequence":5,"node":{"id":"late","class_name":"Folder","parent":"game"}},
+        {"kind":"create","sequence":6,"node":{"id":"clear","class_name":"Folder","parent":"game",
+            "collection_tags_known":true,"collection_tags":[]}}
+    ])).unwrap();
+    collection_pump(&lua, &sched);
+    assert!(ctx.borrow().queued_tags("late").is_none());
+    assert!(ctx.borrow().queued_tags("clear").is_none());
+    lua.load("assert(#events == 0 and #collection:GetTagged('watch') == 0)").exec().unwrap();
+}
+
+#[test]
 fn collection_membership_replays_ordered_received_changes_and_ignores_duplicates() {
     let (lua,ctx,sched)=collection_runtime();
     let delta=json!({"version":1,"delta":true,"sequence":8,"actions":[

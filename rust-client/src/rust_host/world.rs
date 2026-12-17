@@ -378,12 +378,16 @@ impl PendingSets {
         });
         self.bytes += cost;
         while self.order.len() > 20_000 || self.bytes > Self::LIMIT {
-            let (_, id, key) = self.order.pop_first().unwrap();
-            let fields = self.by_id.get_mut(&id).unwrap();
-            self.bytes -= fields.remove(&key).unwrap().cost;
-            if fields.is_empty() {
-                self.by_id.remove(&id);
-            }
+            self.evict_oldest();
+        }
+    }
+
+    fn evict_oldest(&mut self) {
+        let (_, id, key) = self.order.pop_first().unwrap();
+        let fields = self.by_id.get_mut(&id).unwrap();
+        self.bytes -= fields.remove(&key).unwrap().cost;
+        if fields.is_empty() {
+            self.by_id.remove(&id);
         }
     }
 }
@@ -469,6 +473,8 @@ pub struct World {
     pub tolerate_unknown_sets: bool,
     /// Sets that arrived before their node; replayed once it exists.
     pending_sets: PendingSets,
+    // Tag lists replace one another as a unit, independently of property names.
+    pending_tags: PendingSets,
     pub services: HashMap<String, String>,
     /// Snapshot metadata; large catalogs are shared with Actor forks.
     pub snapshot: SnapshotMeta,
@@ -801,6 +807,7 @@ impl World {
             nodes: self.nodes.clone(),
             tolerate_unknown_sets: self.tolerate_unknown_sets,
             pending_sets: self.pending_sets.clone(),
+            pending_tags: self.pending_tags.clone(),
             services: self.services.clone(),
             snapshot: self.snapshot.clone(),
             camera_state: self.camera_state.fork_for_vm(),
@@ -1284,6 +1291,7 @@ impl World {
             nodes: NodeMap::with_capacity(node_count),
             tolerate_unknown_sets,
             pending_sets: PendingSets::default(),
+            pending_tags: PendingSets::default(),
             services: HashMap::new(),
             snapshot: SnapshotMeta::default(),
             camera_state: super::camera::CameraState::default(),
@@ -1890,6 +1898,7 @@ impl World {
         let display = super::camera::display_update(root)?;
         // Stage changes until even the service references have been validated.
         let mut staged = HashMap::<&str, HashMap<&str, (u64, &Json)>>::new();
+        let mut staged_tags = HashMap::<&str, (u64, &Json)>::new();
         let mut consumed = std::collections::HashSet::<String>::new();
         if !super::session::json_fits(delta, 32 * 1024 * 1024) {
             return Err("world delta exceeds 8 MiB".into());
@@ -1998,9 +2007,13 @@ impl World {
                         .and_then(Json::as_str)
                         .ok_or_else(|| "node class_name must be a string".to_owned())?;
                     let mut early = staged.remove(id_str).unwrap_or_default();
+                    let queued_tags = staged_tags.remove(id_str).map(|(_, v)| v)
+                        .or_else(|| (!consumed.contains(id_str)).then(|| self.queued_tags(id_str)).flatten());
+                    let inherit_tags = queued_tags.is_some() && !record.contains_key("collection_tags")
+                        && record.get("collection_tags_known").and_then(Json::as_bool) != Some(false);
                     let prior = self.pending_sets.by_id.get(id_str)
                         .filter(|_| !consumed.contains(id_str));
-                    if prior.is_some() {
+                    if prior.is_some() || queued_tags.is_some() {
                         consumed.insert(id_str.to_owned());
                     }
                     if let Some(fields) = prior {
@@ -2027,7 +2040,12 @@ impl World {
                     });
                     let attributes_known = create_attributes_known(&a["node"], projected.as_ref())
                         .unwrap_or(false);
-                    let collection_tags_known = create_tags_known(&a["node"], projected.as_ref());
+                    let collection_tags_known = inherit_tags || create_tags_known(&a["node"], projected.as_ref());
+                    let inherited = if inherit_tags && !projected.as_ref().is_some_and(|p|
+                        p.raw().record_field("collection_tags_known") == Some(Json::Bool(true))
+                    ) {
+                        Some(validate_tags(queued_tags.and_then(Json::as_array).unwrap(), true)?)
+                    } else { None };
                     let attrs_empty = record
                         .get("attributes")
                         .and_then(Json::as_object)
@@ -2052,6 +2070,7 @@ impl World {
                             && !cleared_attributes
                             && revs_empty
                             && tags_empty
+                            && inherited.is_none()
                             && !cleared_shared_tags
                             && p.id() == id_str
                             && p.class_name() == class_str
@@ -2089,7 +2108,7 @@ impl World {
                     if projected.is_none() {
                         received_complete_create_defaults(record, &class_name, &mut properties);
                     }
-                    let collection_tags = create_tags(&a["node"], projected.as_ref());
+                    let collection_tags = inherited.unwrap_or_else(|| create_tags(&a["node"], projected.as_ref()));
                     let attributes = create_attributes(&a["node"], projected.as_ref());
                     let node = Node {
                         id: id.clone(),
@@ -2415,6 +2434,9 @@ impl World {
                         .ok_or("tag update list is missing")?;
                     let validated = validate_tags(tags, true)?;
                     if !self.nodes.contains_key(&id) {
+                        if self.tolerate_unknown_sets {
+                            staged_tags.insert(a["id"].as_str().unwrap(), (action_sequence, &a["tags"]));
+                        }
                         continue;
                     }
                     remember_node(&self.nodes, before_nodes, &id);
@@ -2448,7 +2470,8 @@ impl World {
                     let mut pending = roots;
                     for id in &pending {
                         staged.remove(id.as_str());
-                        if self.pending_sets.by_id.contains_key(id.as_str()) {
+                        staged_tags.remove(id.as_str());
+                        if self.pending_sets.by_id.contains_key(id.as_str()) || self.queued_tags(id).is_some() {
                             consumed.insert(id.clone());
                         }
                     }
@@ -2583,9 +2606,27 @@ impl World {
         }
         for id in consumed {
             self.pending_sets.remove(&id);
+            self.pending_tags.remove(&id);
+        }
+        for (id, (seq, tags)) in staged_tags {
+            self.pending_tags.remove(id);
+            self.pending_tags.insert_new(id, "", seq, tags);
         }
         self.pending_sets.replace_fields(staged);
+        while self.pending_tags.bytes + self.pending_sets.bytes > PendingSets::LIMIT
+            || self.pending_tags.order.len() + self.pending_sets.order.len() > 20_000
+        {
+            if self.pending_tags.order.first() < self.pending_sets.order.first() {
+                self.pending_tags.evict_oldest();
+            } else {
+                self.pending_sets.evict_oldest();
+            }
+        }
         Ok(())
+    }
+
+    pub(super) fn queued_tags(&self, id: &str) -> Option<&Json> {
+        Some(self.pending_tags.by_id.get(id)?.get("")?.value.as_ref())
     }
 }
 
