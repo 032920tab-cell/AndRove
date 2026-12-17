@@ -221,6 +221,7 @@ impl Player {
 #[derive(Default)]
 pub(super) struct Mixer {
     window: Option<Rc<analysis::Window>>,
+    dynamics: Option<Box<analysis::Cursor>>,
     next_id: u64,
     last_header: u64,
     prune: bool,
@@ -252,6 +253,7 @@ pub(super) fn storage_bytes(lua: &Lua, mixer: Option<&Mixer>) -> usize {
         bytes += id.capacity() + player.uri.capacity() + player.actions.capacity() * size_of::<Action>();
     }
     bytes + pcm_bytes + m.window.as_ref().map_or(0, |w| w.storage_bytes())
+        + m.dynamics.as_ref().map_or(0, |c| c.storage_bytes(m.window.as_ref()))
 }
 
 impl Mixer {
@@ -543,6 +545,9 @@ fn waveform(lua: &Lua, ctx: &WorldRef, _: &str) -> mlua::Result<Option<Value>> {
 
 pub(super) fn install(ctx: &WorldRef) {
     recording::install(ctx);
+    for key in ["Attack", "Release", "MaxLevel", "Threshold"] {
+        world::register_keyed_setter(ctx, key, filter::set_dynamics);
+    }
     world::register_keyed_setter(ctx, "Level", filter::set_distortion);
     for key in ["Depth", "Duty", "Frequency", "Shape", "Skew", "Square"] {
         world::register_keyed_setter(ctx, key, filter::set_tremolo);

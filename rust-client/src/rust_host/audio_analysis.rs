@@ -81,13 +81,22 @@ pub(super) fn upstream(lua: &Lua, ctx: &WorldRef, analyzer: &str) -> Option<Vec<
                     }
                     inputs.push(Route::Source(src.to_owned(), gain, filters.clone()))
                 }
-                Some("AudioDistortion") if !flag(ctx, src, "Bypass", false) => {
+                Some(class @ ("AudioLimiter" | "AudioGate")) => {
+                    let mut chain = filters.clone();
+                    // Keep the bus boundary on bypass. Otherwise toggling a
+                    // downstream limiter reindexes and resets upstream gates.
+                    if !flag(ctx, src, "Bypass", false) {
+                        chain.push(filter::Stage::dynamics(ctx, src, class));
+                    }
+                    stack.push((src, gain, chain, Open));
+                }
+                Some("AudioDistortion") => {
                     let level = num(ctx, src, "Level", 0.5).clamp(0., 1.);
                     let mut chain = filters.clone();
-                    if level > 0. {
+                    if level > 0. && !flag(ctx, src, "Bypass", false) {
                         chain.push(filter::Stage::Distortion(level));
                     }
-                    stack.push((src, gain, chain, if level > 0. { Open } else { Linear }));
+                    stack.push((src, gain, chain, Open));
                 }
                 Some("AudioFilter") => {
                     let mut chain = filters.clone();
@@ -182,7 +191,38 @@ impl Renderer {
     }
 }
 
-fn mix(lua: &Lua, ctx: &WorldRef, id: &str, complete: &mut bool) -> mlua::Result<Vec<f64>> {
+// Retain only the last queried dynamics window and its end state. Replay
+// at most 100 ms of missed frames to bound work after long idle periods.
+pub(super) struct Cursor {
+    end: f64,
+    window: Rc<Window>,
+    histories: Vec<filter::History>,
+}
+impl Cursor {
+    pub(super) fn storage_bytes(&self, current: Option<&Rc<Window>>) -> usize {
+        let shared = current.is_some_and(|w| Rc::ptr_eq(w, &self.window));
+        std::mem::size_of::<Self>()
+            + self.histories.capacity() * std::mem::size_of::<filter::History>()
+            + self
+                .histories
+                .iter()
+                .map(filter::History::storage_bytes)
+                .sum::<usize>()
+            + if shared {
+                0
+            } else {
+                self.window.storage_bytes()
+            }
+    }
+}
+
+fn mix(
+    lua: &Lua,
+    ctx: &WorldRef,
+    id: &str,
+    complete: &mut bool,
+    save: &mut Option<Vec<filter::History>>,
+) -> mlua::Result<Vec<f64>> {
     let Some(inputs) = upstream(lua, ctx, id) else {
         return Ok(vec![]);
     };
@@ -198,18 +238,53 @@ fn mix(lua: &Lua, ctx: &WorldRef, id: &str, complete: &mut bool) -> mlua::Result
         _ => 1024,
     };
     let warmup = if inputs.iter().any(|r| {
-        r.stages()
-            .iter()
-            .any(|s| matches!(s, filter::Stage::Section(_)))
+        r.stages().iter().any(|s| {
+            matches!(
+                s,
+                filter::Stage::Section(_)
+                    | filter::Stage::Limiter { .. }
+                    | filter::Stage::Gate { .. }
+            )
+        })
     }) {
         2048
     } else {
         0
     };
-    let len = n + warmup;
+    let dynamic = inputs.iter().any(|r| {
+        r.stages().iter().any(|s| {
+            matches!(
+                s,
+                filter::Stage::Limiter { .. } | filter::Stage::Gate { .. }
+            )
+        })
+    });
+    let end = (ensure_store(lua).clock * RATE).round();
+    let previous = if dynamic {
+        ensure_store(lua)
+            .mixer
+            .as_mut()
+            .and_then(|m| m.dynamics.take())
+            .filter(|c| {
+                c.window.id == id
+                    && c.window.signal.len() == n
+                    && end > c.end
+                    && end - c.end <= RATE * 0.1
+            })
+    } else {
+        None
+    };
+    let len = previous
+        .as_ref()
+        .map_or(n + warmup, |c| (end - c.end) as usize);
     let mut out = vec![0.; len];
-    let first = (ensure_store(lua).clock * RATE).round() - len as f64;
+    let first = end - len as f64;
     let mut histories = Vec::new();
+    let mut prior = None;
+    if let Some(c) = previous {
+        histories = c.histories;
+        prior = Some(c.window);
+    }
     Renderer::default().mix(
         &inputs,
         &mut histories,
@@ -254,7 +329,16 @@ fn mix(lua: &Lua, ctx: &WorldRef, id: &str, complete: &mut bool) -> mlua::Result
             Ok(())
         },
     )?;
-    out.drain(..warmup);
+    if dynamic {
+        *save = Some(histories);
+    }
+    if len < n {
+        let mut joined = Vec::with_capacity(n);
+        joined.extend_from_slice(&prior.unwrap().signal[len..]);
+        joined.extend_from_slice(&out);
+        return Ok(joined);
+    }
+    out.drain(..len - n);
     Ok(out)
 }
 
@@ -268,7 +352,8 @@ fn window(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<Rc<Window>> {
         return Ok(hit);
     }
     let mut complete = true;
-    let signal = mix(lua, ctx, id, &mut complete)?;
+    let mut save = None;
+    let signal = mix(lua, ctx, id, &mut complete, &mut save)?;
     let result = Rc::new(Window {
         id: id.to_owned(),
         epoch,
@@ -277,7 +362,16 @@ fn window(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<Rc<Window>> {
         bins: OnceCell::new(),
     });
     if complete && !result.signal.is_empty() {
-        if let Some(m) = ensure_store(lua).mixer.as_mut() {
+        let mut store = ensure_store(lua);
+        let end = (store.clock * RATE).round();
+        if let Some(m) = store.mixer.as_mut() {
+            m.dynamics = save.map(|histories| {
+                Box::new(Cursor {
+                    end,
+                    histories,
+                    window: result.clone(),
+                })
+            });
             m.window = Some(result.clone());
         }
     }

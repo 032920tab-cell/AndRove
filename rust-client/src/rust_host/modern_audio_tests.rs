@@ -173,6 +173,71 @@ fn idle_audio_drops_samples_and_the_last_destroyed_player_releases_the_cache() {
 }
 
 #[test]
+fn dynamics_retain_gain_across_recording_ticks() {
+    let (lua, ctx, _) = setup();
+    lua.load(r#"
+        gate=Instance.new("AudioGate",audio)
+        lim=Instance.new("AudioLimiter",audio)
+        a=Instance.new("AudioAnalyzer",audio)
+        rec=Instance.new("AudioRecorder",audio)
+        local function wire(s,t)
+            local w=Instance.new("Wire",audio)
+            w.SourceInstance=s;w.TargetInstance=t
+            assert(w.Connected)
+        end
+        for i=1,2 do
+            local f=Instance.new("AudioFader",audio)
+            f.Volume=.5
+            wire(p,f);wire(f,gate)
+        end
+        wire(gate,lim);wire(lim,a);wire(lim,rec)
+        gate.Threshold=NumberRange.new(-90,40)
+        assert(gate.Threshold==NumberRange.new(-80,30))
+        assert(not pcall(function() gate.Threshold=1 end))
+        gate.Threshold=NumberRange.new(-30,-15)
+        gate.Attack=.01
+        gate.Release=.01
+        lim.MaxLevel=-18
+        assert(lim.MaxLevel==-12)
+        lim.Release=.02
+        p.Volume=.2
+        p:Play()
+        rec:RecordAsync()
+    "#).exec().unwrap();
+    let tick = || super::super::step(&lua, &ctx, 0.05).unwrap();
+    tick();
+    lua.load("assert(a.PeakLevel==0);p.Volume=1").exec().unwrap();
+    tick();
+    lua.load(r#"
+        assert(math.abs(a.PeakLevel-10^(-12/20))<.001)
+        lim.Bypass=true
+        assert(math.abs(a.PeakLevel-.5)<.001)
+        lim.Bypass=false
+        p.Volume=.2
+    "#).exec().unwrap();
+    tick();
+    lua.load("assert(math.abs(a.PeakLevel-.1)<.001);p.Volume=.02").exec().unwrap();
+    tick();
+    lua.load("assert(a.PeakLevel==0);p.Volume=.2").exec().unwrap();
+    tick();
+    lua.load("rec:Stop();gate.Bypass=true;assert(math.abs(a.PeakLevel-.1)<.001)").exec().unwrap();
+    let mut checked = false;
+    recording::visit_samples(&lua, |pcm| {
+        let peak = |i| pcm.samples[i..i+32].iter().map(|v|v.unsigned_abs()).max().unwrap();
+        assert_eq!(peak(2200),0);
+        assert!(peak(2400)<1500);
+        assert!((8200..8250).contains(&peak(4600)));
+        assert!((1500..1900).contains(&peak(4800)));
+        assert!((3250..3300).contains(&peak(7000)));
+        assert!(peak(7200)>300);
+        assert_eq!(peak(9400),0);
+        assert_eq!(peak(11800),0);
+        checked = true;
+    });
+    assert!(checked);
+}
+
+#[test]
 fn distortion_sums_branches_before_clipping_and_respects_downstream_gain() {
     let (lua, ctx, _) = setup();
     lua.load(r#"

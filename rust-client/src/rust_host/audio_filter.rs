@@ -1,4 +1,4 @@
-//! Linear audio effects can be applied independently per upstream path.
+//! Linear effects run per upstream path; dynamics process a summed bus.
 //! Coefficients are computed once per pull, never inside the sample loop.
 use super::*;
 
@@ -7,6 +7,64 @@ pub(super) enum Stage {
     Section(Filter),
     Tremolo(Tremolo),
     Distortion(f64),
+    Limiter {
+        ceiling: f64,
+        release: f64,
+    },
+    Gate {
+        low: f64,
+        high: f64,
+        attack: f64,
+        release: f64,
+    },
+}
+
+pub(super) fn set_dynamics(
+    lua: &Lua,
+    ctx: &WorldRef,
+    id: &str,
+    key: &str,
+    value: Value,
+) -> mlua::Result<bool> {
+    let raw = match (ctx.borrow().nodes.class_name(id), key) {
+        (Some("AudioLimiter"), "MaxLevel") => json!(number_value(&value)?.clamp(-12., 0.)),
+        (Some("AudioLimiter"), "Release") => json!(number_value(&value)?.clamp(0.001, 1.)),
+        (Some("AudioGate"), "Release" | "Attack") => json!(number_value(&value)?.clamp(0.001, 5.)),
+        (Some("AudioGate"), "Threshold") => {
+            let range = values::to_json(lua, &value)?;
+            let bounds = parse_number_range_payload(&range["$number_range"])
+                .ok_or_else(|| err("AudioGate.Threshold requires a NumberRange"))?;
+            json!({"$number_range": bounds.map(|db| db.clamp(-80., 30.))})
+        }
+        _ => return Ok(false),
+    };
+    world::set_property(lua, ctx, id, key, raw)?;
+    Ok(true)
+}
+
+impl Stage {
+    pub(super) fn dynamics(ctx: &WorldRef, id: &str, class: &str) -> Self {
+        let amplitude = |db: f64| 10f64.powf(db / 20.);
+        let rate = |key, default, max| 1. / (RATE * num(ctx, id, key, default).clamp(0.001, max));
+        if class == "AudioLimiter" {
+            Self::Limiter {
+                ceiling: amplitude(num(ctx, id, "MaxLevel", 0.).clamp(-12., 0.)),
+                release: rate("Release", 0.01, 1.),
+            }
+        } else {
+            let [low, high] = world::get_property(ctx, id, "Threshold")
+                .ok()
+                .and_then(|v| parse_number_range_payload(&v["$number_range"]))
+                .unwrap_or([-36., -24.])
+                .map(|db| amplitude(db.clamp(-80., 30.)));
+            Self::Gate {
+                low,
+                high,
+                attack: rate("Attack", 0.01, 5.),
+                release: rate("Release", 0.1, 5.),
+            }
+        }
+    }
 }
 
 pub(super) fn set_distortion(
@@ -228,6 +286,20 @@ pub(super) struct History {
 }
 
 impl History {
+    pub(super) fn storage_bytes(&self) -> usize {
+        self.source.capacity()
+            + self.state.capacity() * std::mem::size_of::<[f64; 2]>()
+            + self.filters.capacity() * std::mem::size_of::<Stage>()
+            + self
+                .filters
+                .iter()
+                .map(|s| match s {
+                    Stage::Section(section) => section.id.capacity(),
+                    _ => 0,
+                })
+                .sum::<usize>()
+    }
+
     pub(super) fn apply(
         &mut self,
         source: &str,
@@ -242,6 +314,7 @@ impl History {
                 .iter()
                 .map(|f| match f {
                     Stage::Section(section) => section.count,
+                    Stage::Limiter { .. } | Stage::Gate { .. } => 1,
                     Stage::Tremolo(_) | Stage::Distortion(_) => 0,
                 })
                 .sum();
@@ -251,6 +324,42 @@ impl History {
         for stage in filters.iter().rev() {
             let filter = match stage {
                 Stage::Section(filter) => filter,
+                Stage::Limiter { ceiling, release } => {
+                    let [reduction, step] = states.next().unwrap();
+                    for x in samples.iter_mut() {
+                        *reduction = (*reduction - *step).max(0.);
+                        if x.abs() * (1. - *reduction) > *ceiling {
+                            *reduction = 1. - ceiling / x.abs();
+                            *step = *reduction * release;
+                        }
+                        *x *= 1. - *reduction;
+                    }
+                    continue;
+                }
+                Stage::Gate {
+                    low,
+                    high,
+                    attack,
+                    release,
+                } => {
+                    let [gain, hold] = states.next().unwrap();
+                    // Hold peaks for 5 ms so a zero crossing doesn't close
+                    // the gate. Between thresholds, retain the prior decision.
+                    for x in samples.iter_mut() {
+                        if x.abs() > *high || (*hold > 0. && x.abs() >= *low) {
+                            *hold = RATE * 0.005;
+                        } else if *hold > 0. {
+                            *hold -= 1.;
+                        }
+                        *gain = if *hold > 0. {
+                            (*gain + attack).min(1.)
+                        } else {
+                            (*gain - release).max(0.)
+                        };
+                        *x *= *gain;
+                    }
+                    continue;
+                }
                 Stage::Distortion(level) => {
                     // Symmetric soft clipping. Unity slope at zero drive,
                     // increasingly square peaks as drive rises.
