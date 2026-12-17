@@ -163,6 +163,9 @@ fn fire(
         if let Some(rule) = DeathCollision::read(ctx, id) {
             rule.apply(lua, ctx)?;
         }
+        // A local seat owns its weld, not the avatar rig. Release it after
+        // entering Dead so standing up cannot trigger a Running transition.
+        super::seats::local_release(lua, ctx, id, false, local)?;
         if world::get_property(ctx, id, "BreakJointsOnDeath").ok() != Some(Json::Bool(false)) {
             let parent = ctx.borrow().nodes.live_parent(id);
             if let Some(model) =

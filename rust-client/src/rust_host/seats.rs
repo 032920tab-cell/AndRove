@@ -148,7 +148,7 @@ fn recorded_occupant(lua: &Lua, ctx: &WorldRef, seat: &str) -> Option<String> {
 
 // Use the resolved link rather than searching by name: more than one
 // SeatWeld can be present while a script is building a new joint.
-pub(super) fn local_release(lua: &Lua, ctx: &WorldRef, id: &str, disabled: bool) -> mlua::Result<()> {
+pub(super) fn local_release(lua: &Lua, ctx: &WorldRef, id: &str, disabled: bool, journal: bool) -> mlua::Result<()> {
     let weld = {
         let Some(all) = lua.app_data_ref::<SeatLinks>() else { return Ok(()) };
         let Some(links) = all.0.get(&(std::rc::Rc::as_ptr(ctx) as usize)) else { return Ok(()) };
@@ -170,7 +170,7 @@ pub(super) fn local_release(lua: &Lua, ctx: &WorldRef, id: &str, disabled: bool)
         }
         weld.clone()
     };
-    world::destroy_instance(lua, ctx, &weld)
+    world::destroy_with_journal(lua, ctx, &weld, journal)
 }
 
 /// `RemoteCreateSeatWeld` / `RemoteDestroySeatWeld` received on `seat`: the

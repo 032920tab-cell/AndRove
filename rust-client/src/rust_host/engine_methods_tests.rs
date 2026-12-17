@@ -1688,6 +1688,73 @@ fn avatar_requires_neck_observes_transient_disconnects_and_opt_out() -> Result<(
 }
 
 #[test]
+fn local_seated_death_releases_rider_without_reviving_or_breaking_opt_out_rig() -> Result<()> {
+    let (lua, _world) = setup()?;
+    let s = scheduler_for(&lua)?;
+    lua.load(r#"
+        local function rider()
+            local m=Instance.new("Model",workspace)
+            local h=Instance.new("Humanoid",m)
+            local root=Instance.new("Part",m)
+            root.Name="HumanoidRootPart"
+            local motor=Instance.new("Motor6D",root)
+            motor.Part0=root
+            motor.Part1=Instance.new("Part",m)
+            return h,motor
+        end
+        events={}
+        for _,breakRig in {true,false} do
+            local seat=Instance.new("Seat",workspace)
+            local h,motor=rider()
+            h.BreakJointsOnDeath=breakRig
+            seat:Sit(h)
+            h.Seated:Connect(function(active) table.insert(events,tostring(active)) end)
+            h.Died:Connect(function() table.insert(events,"dead") end)
+            h.Health=0
+            assert(h:GetState()==Enum.HumanoidStateType.Dead)
+            assert(not h.Sit and not h.SeatPart and not seat.Occupant,"still seated: "..tostring(breakRig))
+            assert((motor.Parent==nil)==breakRig)
+            local nextRider=rider()
+            seat:Sit(nextRider)
+            assert(seat.Occupant==nextRider and nextRider.SeatPart==seat)
+        end
+    "#).exec()?;
+    tick(&lua, &s);
+    assert_eq!(lua.load("return table.concat(events,',')").eval::<String>()?, "false,dead,false,dead");
+    Ok(())
+}
+
+#[test]
+fn received_seated_death_does_not_echo_local_weld_destruction() -> Result<()> {
+    let (lua, ctx) = setup()?;
+    let s = scheduler_for(&lua)?;
+    lua.load(r#"
+        seat=Instance.new("Seat",workspace)
+        local rig=Instance.new("Model",workspace)
+        h=Instance.new("Humanoid",rig)
+        Instance.new("Part",rig).Name="HumanoidRootPart"
+        h.BreakJointsOnDeath=false
+        seat:Sit(h)
+        assert(h.SeatPart==seat)
+    "#).exec()?;
+    let id=super::world::instance_id(&lua.globals().get("h")?).unwrap();
+    let mutations=||ctx.borrow().effects["mutations"].as_array().unwrap().len();
+    let before=mutations();
+    super::world::apply_delta_with_lua(&lua,&ctx,&serde_json::json!({
+        "version":1,"sequence":2,"delta":true,"actions":[
+            {"sequence":2,"kind":"set","id":id,"fields":{"Health":0}}
+        ]
+    }),None)?;
+    lua.load(r#"
+        assert(not h.Sit and not h.SeatPart and not seat.Occupant)
+        assert(not seat:FindFirstChild("SeatWeld") and h:GetState()==Enum.HumanoidStateType.Dead)
+    "#).exec()?;
+    tick(&lua, &s);
+    assert_eq!(mutations(),before);
+    Ok(())
+}
+
+#[test]
 fn avatar_death_breaks_only_character_joints_when_enabled() -> Result<()> {
     let (lua, ctx) = setup()?;
     lua.load(r#"

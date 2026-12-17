@@ -6848,9 +6848,9 @@ fn set_property_value_watched(
     if changed {
         match (class.as_deref(), key, value.as_bool()) {
             (Some("Humanoid"), "Jump", Some(true)) | (Some("Humanoid"), "Sit", Some(false)) =>
-                super::seats::local_release(lua, ctx, id, false)?,
+                super::seats::local_release(lua, ctx, id, false, true)?,
             (Some("Seat" | "VehicleSeat"), "Disabled", Some(true)) =>
-                super::seats::local_release(lua, ctx, id, true)?,
+                super::seats::local_release(lua, ctx, id, true, true)?,
             _ => {}
         }
     }
