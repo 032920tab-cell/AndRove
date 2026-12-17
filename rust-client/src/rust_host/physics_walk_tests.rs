@@ -1062,6 +1062,35 @@ fn collision_filters_still_exclude_solids_and_sensors() {
 }
 
 #[test]
+fn move_to_climb_waypoint_stays_active_until_the_upper_landing() {
+    run_after(r#"
+        block(3,4,0,2,8,2,"TrussPart")
+        block(3,12,0,2,8,2,"TrussPart")
+        block(12,8,0,16,16,16)
+        local path=game:GetService("PathfindingService"):CreatePath({
+            AgentCanClimb=true,AgentCanJump=false
+        })
+        path:ComputeAsync(root.Position,v(12,18,0))
+        assert(path.Status==Enum.PathStatus.Success,tostring(path.Status))
+        local points=path:GetWaypoints()
+        local landing
+        for i,wp in points do
+            if wp.Label=="Climb" then landing=points[i+1].Position end
+        end
+        assert(landing and landing.Y==16,tostring(landing))
+        results={}
+        h.MoveToFinished:Connect(function(ok) table.insert(results,ok) end)
+        h:MoveTo(landing)
+        steps(35)
+        assert(h:GetState()==Enum.HumanoidStateType.Climbing,
+            tostring(root.Position).." toward "..tostring(landing))
+        steps(80)
+        assert(root.Position.Y>18.9,tostring(root.Position))
+        assert(h.MoveDirection==Vector3.zero,tostring(h.MoveDirection))
+    "#, "assert(#results==1 and results[1]==true,tostring(results[1]))");
+}
+
+#[test]
 fn character_climbs_stacked_trusses_and_regular_rungs_to_the_deck() {
     for ladder in [
         r#"block(3,4,0,2,8,2,"TrussPart")

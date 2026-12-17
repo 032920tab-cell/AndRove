@@ -495,6 +495,7 @@ pub(super) struct Walk {
     pub(super) swim_y: f64,
     pub(super) destination: Option<[f64; 3]>,
     pub(super) goal_swimming: bool,
+    pub(super) climbing_goal: bool,
     pub(super) redirected: bool,
     pub(super) outcome: Option<bool>,
     pub(super) moving_point: Option<[f64; 3]>,
@@ -603,6 +604,7 @@ impl Walk {
             swim_y: 0.,
             destination: None,
             goal_swimming: false,
+            climbing_goal: false,
             redirected: false,
             outcome: None,
             moving_point: None,
@@ -672,6 +674,8 @@ impl Walk {
     // Test closest approach in target-relative space. Wait for the
     // crossing so short strides can still reach their exact endpoint.
     pub(super) fn check_goal(&mut self, mut from: [f64; 3], mut to: [f64; 3]) {
+        let vertical = [from[1],to[1]];
+        let fixed = self.destination.is_some() && self.motion.state != motion::SWIMMING;
         if self.motion.state != motion::SWIMMING {
             from[1] = 0.;
             to[1] = 0.;
@@ -680,6 +684,10 @@ impl Walk {
         let along = dot3(from, delta);
         let length_sq = dot3(delta, delta);
         if along > 0. && along <= length_sq {
+            let height = vertical[0] + (vertical[1]-vertical[0])*(along/length_sq);
+            if fixed && walk_goal_pending(height, self.climbing_goal, self.motion.grounded) {
+                return;
+            }
             let miss = sub3(from, scale3(delta, along / length_sq));
             if dot3(miss, miss) <= MOVE_TO_ARRIVAL_RADIUS * MOVE_TO_ARRIVAL_RADIUS {
                 self.finish_goal(true);
@@ -953,6 +961,7 @@ impl Nearby<'_> {
                 }
             }
             if let Some(target) = walk.destination {
+                walk.climbing_goal |= m.state == motion::CLIMBING;
                 let end = m.position;
                 walk.check_goal(sub3(target, [px, py, pz]), sub3(target, end));
             }

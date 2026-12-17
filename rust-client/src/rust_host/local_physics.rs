@@ -176,6 +176,12 @@ const DEFAULT_WALK_SPEED: f64 = 16.0;
 const DEFAULT_JUMP_POWER: f64 = 50.0;
 const DEFAULT_JUMP_HEIGHT: f64 = 7.2;
 const MOVE_TO_ARRIVAL_RADIUS: f64 = 1.5;
+
+// A fixed path waypoint can be close in XZ while still a storey up.
+// After gripping a ladder, keep pushing through the airborne dismount.
+fn walk_goal_pending(height: f64, climbing: bool, grounded: bool) -> bool {
+    height > MOVE_TO_ARRIVAL_RADIUS || (climbing && !grounded)
+}
 const MOVE_TO_TIMEOUT_SECONDS: f64 = 8.0;
 const MAX_AUTO_DT: f64 = 0.25;
 const MAX_SUBSTEP_DT: f64 = 1.0 / 60.0;
@@ -255,6 +261,7 @@ struct LocalPhysicsRef(Rc<RefCell<LocalPhysicsState>>);
 
 #[derive(Clone, Debug)]
 struct MoveToGoal {
+    climbing: bool,
     sequence: u64,
     point: [f64; 3],
     part_id: Option<String>,
@@ -2281,6 +2288,7 @@ fn apply_humanoid_intent(
                     .and_then(Json::as_str)
                     .map(str::to_owned);
                 entry.move_to = Some(MoveToGoal {
+                    climbing: false,
                     sequence: intent["sequence"].as_u64().unwrap_or(0),
                     point: pt,
                     part_id,
@@ -4326,6 +4334,7 @@ fn run_simulation(
                     gravity,
                     dt,
                     initially_grounded || cur_state == 12,
+                    cur_state == 12,
                     swim_goal,
                     walking && remaining > 0.,
                     &settings,
@@ -4352,6 +4361,7 @@ fn run_simulation(
                             deadlines.push((assemblies.len(), remaining));
                         }
                         gait.goal_swimming = swim_goal;
+                        gait.climbing_goal = goal.climbing;
                         gait.destination = resolve_move_to_goal(ctx, &hid, goal);
                         if let Some(part) = goal.part_id.as_deref().filter(|part|
                             gait.destination.is_some() && read_bool(ctx, part, "Anchored") != Some(true))
@@ -4981,9 +4991,10 @@ fn run_simulation(
             let body = &mut assemblies[index];
             if let Some(walk) = body.walk.as_mut().filter(|w| w.outcome.is_none()) {
                 let reached = walk.destination.or(walk.moving_point).is_some_and(|point| {
-                    let mut delta = sub3(point, body.pos);
-                    if walk.motion.state != 4 { delta[1] = 0.; }
-                    len3(delta) <= MOVE_TO_ARRIVAL_RADIUS
+                    let [x,y,z] = sub3(point, body.pos);
+                    if walk.motion.state == 4 { return len3([x,y,z]) <= MOVE_TO_ARRIVAL_RADIUS; }
+                    x.hypot(z) <= MOVE_TO_ARRIVAL_RADIUS && (walk.destination.is_none()
+                        || !walk_goal_pending(y, walk.climbing_goal, body.grounded))
                 });
                 walk.finish_goal(reached);
             }
@@ -7242,6 +7253,7 @@ fn prepare_humanoid_controls(
     gravity: f64,
     dt: f64,
     grounded: bool,
+    climbing: bool,
     swim_goal: bool,
     integrate_deadline: bool,
     settings: &physics_walk::Settings,
@@ -7277,13 +7289,16 @@ fn prepare_humanoid_controls(
             let dz = target[2] - root_pos[2];
             let dy = if swim_goal { target[1] - root_pos[1] } else { 0. };
             let dist = if swim_goal { dx.hypot(dz).hypot(dy) } else { dx.hypot(dz) };
-            if dist <= MOVE_TO_ARRIVAL_RADIUS {
+            // Part-relative markers retain planar tracking and swimmers use 3D distance.
+            let elevated = !swim_goal && goal.part_id.is_none()
+                && walk_goal_pending(target[1]-root_pos[1], climbing || goal.climbing, grounded && !climbing);
+            if dist <= MOVE_TO_ARRIVAL_RADIUS && !elevated {
                 finished = Some((goal.sequence, true));
                 ctrl.move_to = None;
                 walk_vel = Some([0.0, 0.0]);
             } else {
-                let ux = dx / dist;
-                let uz = dz / dist;
+                let ux = dx / dist.max(1e-9);
+                let uz = dz / dist.max(1e-9);
                 let _ = world::set_engine_property(
                     ctx, hid, "MoveDirection", json!({"$vector3": [ux, 0.0, uz]}), None,
                 );
@@ -7363,11 +7378,16 @@ fn finalize_humanoid_step(
             } else if asm.grounded {
                 ctrl.floor_velocity = [0.; 3];
             }
-            if let Some(ref goal) = ctrl.move_to {
+            if let Some(ref mut goal) = ctrl.move_to {
+                goal.climbing = !swimming && asm.walk.as_ref().is_some_and(|w| w.climbing_goal);
                 let result = asm.walk.as_ref().and_then(|w| w.outcome);
                 let reached = result.or_else(|| {
                     let target = asm.walk.as_ref().and_then(|w| w.destination.or(w.moving_point))
                         .or_else(|| resolve_move_to_goal(ctx, hid, goal))?;
+                    if !swimming && goal.part_id.is_none()
+                        && walk_goal_pending(target[1]-asm.pos[1], goal.climbing, asm.grounded) {
+                        return None;
+                    }
                     let dist = if swimming {
                         len3(sub3(target, asm.pos))
                     } else {
