@@ -2487,6 +2487,7 @@ fn get_parts_obscuring_target(
                 cam_pos[2] - pos[2],
             ];
             let local_o = if is_id { delta } else { mul_transpose(rot, delta) };
+            let mut occluder = mesh.as_ref().map(|m| m.camera_occluder(segments.len()));
             for seg in &segments {
                 if !seg.aabb.overlaps_center_extents(pos, ext)
                     || !ray_overlaps_aabb(cam_pos, seg.unit_dir, seg.inv_dir, pos, ext, seg.dist)
@@ -2498,8 +2499,8 @@ fn get_parts_obscuring_target(
                 } else {
                     mul_transpose(rot, seg.unit_dir)
                 };
-                let blocked = if let Some(mesh) = &mesh {
-                    mesh.camera_distance(cam_pos, seg.unit_dir, seg.dist, &mut mesh_work)?.is_some()
+                let blocked = if let Some(test) = &mut occluder {
+                    test(cam_pos, seg.unit_dir, seg.dist, &mut mesh_work)?
                 } else {
                     ray_primitive_dist(local_o, local_d, half, shape, seg.dist).is_some()
                 };

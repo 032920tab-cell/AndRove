@@ -2999,6 +2999,32 @@ fn navigation_culls_remote_mesh_faces_before_budgeting_local_walls() -> mlua::Re
 }
 
 #[test]
+fn camera_many_rays_through_dense_opening_keep_late_obstruction() -> mlua::Result<()> {
+    let mut vertices = Vec::new();
+    let mut faces = Vec::new();
+    for start in [-2.,0.5] {
+        for i in 0..=1024 {
+            let x = start + 1.5*i as f64/1024.;
+            let j = vertices.len();
+            vertices.extend([[x,-1.,0.],[x,1.,0.]]);
+            if i>0 { faces.extend([[j-2,j-1,j],[j,j-1,j+1]]); }
+        }
+    }
+    let part = mesh_part("panel","panel",&vertices,&faces);
+    let (lua,_) = spatial_test_world(vec![part]);
+    lua.load(r#"
+        local cam=Instance.new("Camera",workspace)
+        cam.CFrame=CFrame.new(0,0,6)
+        local targets={}
+        for i=1,320 do targets[i]=Vector3.new(i/500,0,-6) end
+        assert(#cam:GetPartsObscuringTarget(targets,{})==0)
+        targets[321]=Vector3.new(-3,0,-6)
+        local hits=cam:GetPartsObscuringTarget(targets,{})
+        assert(#hits==1 and hits[1]==workspace.panel)
+    "#).exec()
+}
+
+#[test]
 fn camera_obstruction_tracks_mesh_openings_and_ignores() -> mlua::Result<()> {
     let (mut v,mut f)=mesh_box([-1.5,0.,0.],0.5,0,false);
     let (right,faces)=mesh_box([1.5,0.,0.],0.5,v.len(),false);

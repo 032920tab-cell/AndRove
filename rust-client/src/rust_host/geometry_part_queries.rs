@@ -711,15 +711,19 @@ struct PieceIndex {
 
 impl PieceIndex {
     fn new(a: &Body, b: &Body, work: &mut usize) -> mlua::Result<Self> {
+        Self::for_queries(a.piece_count(), b, work)
+    }
+
+    fn for_queries(queries: usize, b: &Body, work: &mut usize) -> mlua::Result<Self> {
         let n = b.piece_count();
         let mut index = Self::default();
-        if n < 32 || a.piece_count() < 32 || a.piece_count().saturating_mul(n) <= 16384 {
+        if n < 32 || queries < 32 || queries.saturating_mul(n) <= 16384 {
             return Ok(index);
         }
         let widths = sub3(b.bounds.high, b.bounds.low);
         let axis = (0..3).max_by(|&i, &j| widths[i].total_cmp(&widths[j])).unwrap();
         let levels = n.ilog2() as usize + 1;
-        let cost = (a.piece_count() + n) * levels;
+        let cost = (queries + n) * levels;
         if cost > WORK_LIMIT.saturating_sub(*work) {
             return Ok(index);
         }
@@ -1524,6 +1528,56 @@ impl FixedGeometry {
             Some(i) => piece_distance(agent.piece(0),self.0.piece(i),&mut 0)
                 .map_or(true, |d| d <= CONTACT_EPS),
             None => overlap(&agent,&self.0,0.,&mut 0).unwrap_or(true),
+        }
+    }
+
+    // Reuse a query-local face index for many camera segments. Only
+    // build it after the first miss, since any hit ends this part's scan.
+    pub(in crate::rust_host) fn camera_occluder(&self, count: usize)
+        -> impl FnMut(V3,V3,f64,&mut usize) -> mlua::Result<bool> + '_ {
+        let mut index = PieceIndex::default();
+        let mut attempted = false;
+        move |origin,direction,limit,work| {
+            let Geometry::Mesh(mesh) = &self.0.geometry else {
+                return Ok(self.camera_distance(origin,direction,limit,work)?.is_some());
+            };
+            let bounds = self.0.bounds;
+            let (mut near,mut far) = (0.0_f64,limit);
+            for i in 0..3 {
+                let low = bounds.low[i]-CONTACT_EPS-origin[i];
+                let high = bounds.high[i]+CONTACT_EPS-origin[i];
+                if direction[i] == 0. {
+                    if low > 0. || high < 0. { return Ok(false); }
+                    continue;
+                }
+                let a = low/direction[i];
+                let b = high/direction[i];
+                near = near.max(a.min(b));
+                far = far.min(a.max(b));
+                if near > far { return Ok(false); }
+            }
+            let start = add3(origin,scale3(direction,near));
+            let end = add3(origin,scale3(direction,far));
+            // Occlusion is boolean: order and equal-distance ties do
+            // not matter, so scan spans without allocating sorted hits.
+            let axis = index.axis;
+            let low = start[axis].min(end[axis]);
+            let high = start[axis].max(end[axis]);
+            let range = if index.spans.is_empty() { 0..mesh.faces.len() } else {
+                index.spans.partition_point(|s| s.1+CONTACT_EPS < low)
+                    ..index.spans.partition_point(|s| s.0 <= high+CONTACT_EPS)
+            };
+            for row in range {
+                charge(work,1)?;
+                let id = index.spans.get(row).map_or(row,|s| s.2);
+                let [a,b,c] = mesh.faces[id].map(|i|mesh.vertices[i]);
+                if ray_triangle(origin,direction,a,b,c,limit).is_some() { return Ok(true); }
+            }
+            if !attempted && count >= 32 {
+                attempted = true;
+                index = PieceIndex::for_queries(count,&self.0,work)?;
+            }
+            Ok(false)
         }
     }
 
