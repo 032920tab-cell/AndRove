@@ -197,6 +197,8 @@ mod shot;
 mod select;
 
 pub(super) struct Layer {
+    nested: Option<Box<NestedBlend>>,
+    sample: Option<std::cell::Cell<(f64,bool)>>,
     pub rest_base: bool,
     pub mask: Option<u16>,
     pub group: Option<Box<(usize,Layer)>>,
@@ -211,20 +213,28 @@ pub(super) struct Layer {
 
 impl Layer {
     fn base() -> Self {
-        Self { rest_base: false, group: None, mask: None, rank: 0, pass_events: true, sign: 0, weight: 1.,
+        Self { nested: None, sample: None, rest_base: false, group: None, mask: None, rank: 0, pass_events: true, sign: 0, weight: 1.,
             extend: true, driver: None, extrapolate: None }
     }
 
     pub fn audible(&self, params: Option<&mlua::Table>) -> bool {
+        if let Some(sample) = &self.sample { return sample.get().1; }
         self.pass_events || self.weight(params) != 0.
     }
     pub fn weight(&self, params: Option<&mlua::Table>) -> f64 {
+        if let Some(sample) = &self.sample { return sample.get().0; }
         let w = self.driver.as_ref().and_then(|f| f.evaluate(params))
             .filter(|v| v.is_finite()).unwrap_or(self.weight);
         if self.extrapolate.as_ref().and_then(|f| f.boolean(params)).unwrap_or(self.extend) {
             w
         } else { w.clamp(0.,1.) }
     }
+}
+
+struct NestedBlend {
+    source: GraphSource,
+    parent: Option<u16>,
+    scale: f64,
 }
 
 pub(super) struct Blend {
@@ -386,6 +396,39 @@ impl GraphSource {
     pub fn step_nodes(&self, position:f64, delta:f64, params:Option<&mlua::Table>,
         clips:&HashMap<String,Rc<animation_clip::Clip>>) -> f64 {
         let Some(b)=&self.blend else { return delta };
+        if let Some(layers) = &b.layers {
+            let t = self.offset.get()+position;
+            for (start,layer) in layers.iter().enumerate() {
+                let Some(nested) = &layer.nested else { continue };
+                let source = &nested.source;
+                let child = source.blend.as_ref().unwrap();
+                let parent = nested.parent.map_or(1.,|i| b.speeds[i as usize].clock.get().0);
+                let rate = nested.scale * parent * source.rate(params,clips);
+                let base = clips.get(&source.id).and_then(|c| c["length"].as_f64())
+                    .map(|full| source.window.duration(full)).unwrap_or_default();
+                let samples = child.samples(params);
+                let dominant = samples.iter().reduce(|a,b| if b.1 > a.1 {b} else {a}).unwrap().2.selection;
+                let mut total = 0.;
+                for (i,(_,id,w)) in child.stops.iter().enumerate() {
+                    let weight = samples.iter().filter(|s| s.2.selection==Some(i as u16))
+                        .map(|s| s.1).sum::<f64>();
+                    total += weight;
+                    let mix = if total == 0. { 0. } else { weight/total };
+                    layers[start+i].sample.as_ref().unwrap().set((mix,dominant==Some(i as u16)));
+                    let factor = if child.independent {
+                        w.driver.map_or(1.,|j| child.speeds[j as usize].evaluate(params))
+                    } else if base > 0. {
+                        clips.get(id).and_then(|c| c["length"].as_f64())
+                            .map_or(1.,|full| w.duration(full)/base)
+                    } else { 1. };
+                    let clock = &b.speeds[b.stops[start+i].2.driver.unwrap() as usize].clock;
+                    let (old,bias) = clock.get();
+                    let next = rate*factor;
+                    let shift = bias+t*(old-next);
+                    if shift.is_finite() && next != old { clock.set((next,shift)); }
+                }
+            }
+        }
         if let Some(s)=&b.selector {
             return s.step(self,b,params,self.offset.get()+position,delta,clips);
         }
@@ -406,6 +449,7 @@ impl GraphSource {
             let parent = speed.parent.map_or(1., |i| b.speeds[i as usize].clock.get().0);
             let rate = parent * speed.evaluate(params);
             let rate = if rate.is_finite() { rate } else { 0. };
+            if speed.factors.is_empty() { continue; }
             let (old, bias) = speed.clock.get();
             if rate != old {
                 let shift = bias + t * (old - rate);
@@ -596,7 +640,7 @@ impl LocalGraph {
                         }
                     };
                     let mut layer = Layer {
-                        rest_base: false, group: None, mask: None, rank, sign, pass_events: false, driver: None, extrapolate: None,
+                        nested: None, sample: None, rest_base: false, group: None, mask: None, rank, sign, pass_events: false, driver: None, extrapolate: None,
                         weight: if base { 1. } else { link.attributes.get("Weight").map_or(Some(1.),Json::as_f64)? },
                         extend: link.attributes.get("Extrapolate").and_then(Json::as_bool).unwrap_or(false),
                     };
@@ -628,6 +672,30 @@ impl LocalGraph {
                 continue;
             }
             let (base,top,sign) = match ty {
+                "Blend1DNode" | "Blend2DNode" => {
+                    composite = true;
+                    let mut source = self.compile_source(current,true)?;
+                    let blend = source.blend.as_mut()?;
+                    let size = blend.stops.len();
+                    if result.len()+size > 256 || masks.len()+source.masks.len()>256 { return None; }
+                    let offset = masks.len() as u16;
+                    for mut m in source.masks.drain(..) {
+                        m.parent = m.parent.map(|v| v+offset);
+                        masks.push(m);
+                    }
+                    for (i,(_,_,w)) in blend.stops.iter_mut().enumerate() {
+                        w.mask = w.mask.map(|v| v+offset);
+                        w.selection = Some(i as u16);
+                        let mut leaf = Layer::base();
+                        leaf.sample = Some(Default::default());
+                        result.push((link?,leaf,1.,None));
+                    }
+                    let start = result.len()-size;
+                    let first = &mut result[start].1;
+                    first.nested = Some(Box::new(NestedBlend {source,parent,scale}));
+                    first.group = Some(Box::new((size,operation)));
+                    continue;
+                }
                 "MaskNode" => {
                     let mut poses = inputs.filter(|l| l.name == "Pose");
                     let pose = poses.next()?;
@@ -670,7 +738,7 @@ impl LocalGraph {
                 tasks.push(Task::Finish(result.len(),operation));
             }
             tasks.push(Task::Visit(upper?.source?,upper,Layer {
-                rest_base: false, group: None, mask: None, rank: 1, pass_events: sign != 0, sign, driver, extend: true, extrapolate: None,
+                nested: None, sample: None, rest_base: false, group: None, mask: None, rank: 1, pass_events: sign != 0, sign, driver, extend: true, extrapolate: None,
                 weight: node.attributes.get("Weight").map_or(Some(1.),Json::as_f64)?,
             },depth+1,scale,parent));
             tasks.push(Task::Visit(lower?.source?,lower,Layer::base(),depth+1,scale,parent));
@@ -684,23 +752,36 @@ impl LocalGraph {
             enums::catalog_name("AnimationNodeType", node.properties.get("NodeType")?["$enum"]["value"].as_i64()?)
         };
         let mut outputs = self.nodes.iter().enumerate().filter(|(_, n)| kind(n) == Some("GraphOutput"));
-        let (mut current, _) = outputs.next()?;
+        let (current, _) = outputs.next()?;
         if outputs.next().is_some() { return None; }
+        self.compile_source(current,false)
+    }
+
+    fn compile_source(&self, mut current:usize, direct:bool) -> Option<GraphSource> {
+        let kind = |node: &GraphNode| {
+            node.pins.as_ref()?;
+            enums::catalog_name("AnimationNodeType", node.properties.get("NodeType")?["$enum"]["value"].as_i64()?)
+        };
         // Registration stores links in target order. Bound the traversal
         // by node count so cycles cannot hang or recurse during loading.
         let mut rate = 1.;
         let mut factors = Vec::new();
         let mut masks = Vec::new();
         let mut root_mask = None;
-        for _ in 0..self.nodes.len() {
-            if !self.nodes[current].pins.as_ref()?.iter().any(|name| name == "Pose") {
-                return None;
-            }
-            let first = self.links.partition_point(|l| l.target < current);
-            let mut inputs = self.links[first..].iter().take_while(|l| l.target == current)
-                .filter(|l| l.name == "Pose");
-            let source = inputs.next()?.source?;
-            if inputs.next().is_some() { return None; }
+        for pass in 0..self.nodes.len() {
+            let source = if direct && pass == 0 {
+                current
+            } else {
+                if !self.nodes[current].pins.as_ref()?.iter().any(|name| name == "Pose") {
+                    return None;
+                }
+                let first = self.links.partition_point(|l| l.target < current);
+                let mut inputs = self.links[first..].iter().take_while(|l| l.target == current)
+                    .filter(|l| l.name == "Pose");
+                let source = inputs.next()?.source?;
+                if inputs.next().is_some() { return None; }
+                source
+            };
             let node = self.nodes.get(source)?;
             let first = self.links.partition_point(|l| l.target < source);
             let mut speeds = self.links[first..].iter().take_while(|l| l.target == source)
@@ -747,11 +828,22 @@ impl LocalGraph {
                     let mut pin_drivers = Vec::new();
                     let mut y_driver = None;
                     let mut stops = Vec::new();
-                    let mut formula_budget = 256usize - speeds.len();
+                    let mut formula_budget = 256usize.checked_sub(speeds.len())?;
                     let mut driver = None;
                     let ordinary = self.links[first..].iter().take_while(|l| chain.is_none() && l.target == source);
                     let nested = chain.iter().flatten().map(|(link,..)| *link);
                     for (ordinal,link) in ordinary.chain(nested).enumerate() {
+                        if let Some(group) = chain.as_ref().and_then(|c| c[ordinal].1.nested.as_ref()) {
+                            for (_,id,w) in &group.source.blend.as_ref()?.stops {
+                                let mut window = *w;
+                                window.selection = None;
+                                window.driver = Some(speeds.len().try_into().ok()?);
+                                speeds.push(ChildSpeed { parent:None, factors:vec![], clock:std::cell::Cell::new((1.,0.)) });
+                                stops.push((stops.len() as f64,id.clone(),window));
+                            }
+                            continue;
+                        }
+                        if chain.as_ref().is_some_and(|c| c[ordinal].1.sample.is_some()) { continue; }
                         // A removed pose pin can leave its ObjectValue behind.
                         // Expression outputs are value wires, not pose pins.
                         if chain.is_none() && !link.source.is_some_and(|i| i >= self.nodes.len())

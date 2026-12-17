@@ -1064,6 +1064,100 @@ fn arithmetic_layers_apply_signed_motion_and_keep_events_at_zero_gain() {
 }
 
 #[test]
+fn locomotion_blend_under_gesture_keeps_phase_and_dominant_markers() {
+    for player in [false,true] {
+        for (planar,free) in [(false,false),(true,false),(false,true),(true,true)] {
+            let (lua,ctx)=setup();
+            lua.globals().set("player",player).unwrap();
+            lua.globals().set("planar",planar).unwrap();
+            lua.globals().set("free",free).unwrap();
+            lua.load(r#"
+                local g=Instance.new("AnimationGraphDefinition")
+                g:SetAttribute("Travel",.25)
+                local function node(kind)
+                    local n=Instance.new("AnimationNodeDefinition",g)
+                    n.NodeType=Enum.AnimationNodeType[kind]
+                    return n
+                end
+                local function wire(n,k,v)
+                    local w=Instance.new("ObjectValue",n)
+                    w.Name,w.Value=k,v
+                    return w
+                end
+                local function clip(name)
+                    local n=node("ClipNode")
+                    n:SetAttribute("AnimationId",name)
+                    return n
+                end
+                local b=node(if planar then "Blend2DNode" else "Blend1DNode")
+                if free then b:SetAttribute("PhaseSync",Enum.AnimationNodePhaseSync.Unsynced) end
+                for _,name in {"Run","Walk"} do
+                    b:AddInputPin(name)
+                    local pin=wire(b,name,clip(name))
+                    pin:SetAttribute(if planar then "X" else "Position",if name=="Run" then 1 else 0)
+                    if planar then pin:SetAttribute("Y",0) end
+                end
+                local e=Instance.new("AnimationValueNodeDefinition",g)
+                e.NodeType=Enum.AnimationValueNodeType.Expression
+                e:SetAttribute("Expression","Travel")
+                wire(b,if planar then "X" else "Position",Instance.new("AnimationValueOutputDefinition",e))
+                local add=node("AddNode")
+                wire(add,"Base",b)
+                wire(add,"Additive",clip("Wave"))
+                wire(node("GraphOutput"),"Pose",add)
+                local id=game:GetService("AnimationClipProvider"):RegisterAnimationClip(g)
+                if player then
+                    m=Instance.new("AnimationPlayer",rig)
+                    m.AnimationContent=Content.fromUri(id)
+                    m:Play()
+                else
+                    m=load(id)
+                    marks={}
+                    m:GetMarkerReachedSignal("Step"):Connect(function(v) table.insert(marks,v) end)
+                    m:Play(0)
+                end
+            "#).exec().unwrap();
+            step(&lua,&ctx,0.);
+            for (name,x,len) in [("Walk",4.,2.),("Run",12.,1.),("Wave",2.,2.)] {
+                let mut data=clip(x);
+                data["length"]=json!(len);
+                data["keyframes"][1]["time"]=json!(len);
+                for phase in [0.625,0.25] {
+                    data["keyframes"].as_array_mut().unwrap().insert(1,json!({
+                        "time":phase*len,"name":name,"poses":[],"markers":[{"name":"Step","value":name}]
+                    }));
+                }
+                complete(&lua,name,data);
+            }
+            let check=|dt,x:f64| {
+                step(&lua,&ctx,dt);
+                let actual:f64=lua.load("return joint.Transform.X").eval().unwrap();
+                assert!((actual-x).abs()<0.001,"{actual} != {x}");
+            };
+            check(0.875,if free {4.8125} else {3.875});
+            lua.load("m:SetParameter('Travel',.75)").exec().unwrap();
+            check(0.,if free {9.1875} else {5.875});
+            check(0.3125,if free {3.46875} else {8.6875});
+            if !player {
+                let sched=lua.app_data_ref::<scheduler::SchedulerRef>().unwrap().clone();
+                scheduler::step(&lua,&sched,std::time::Instant::now(),std::time::Duration::from_secs(1));
+                lua.load(r#"
+                    local expected=if free then "Walk,Wave" else "Walk,Wave,Run"
+                    assert(table.concat(marks,",")==expected,table.concat(marks,","))
+                    joint.Enabled=false
+                    animator:ApplyJointVelocities({joint})
+                    assert(math.abs(arm.AssemblyLinearVelocity.X-(if free then 10.5 else 9))<.01)
+                "#).exec().unwrap();
+            }
+            if !planar && !free {
+                lua.load("m:SetParameter('Travel',1.25);joint.Enabled=true").exec().unwrap();
+                check(0.,11.6875);
+            }
+        }
+    }
+}
+
+#[test]
 fn masked_composite_preserves_underlying_joint_and_face_motion() {
     for player in [false,true] {
         let (lua,ctx)=setup();
