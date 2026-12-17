@@ -677,8 +677,9 @@ fn plan(ctx: &WorldRef, store: &Store) -> mlua::Result<Plan> {
                         priority: i32, gain: f64, graph: Option<&animation_parameters::GraphSource>,
                         params: Option<&mlua::Table>, track: Option<&TrackState>| -> mlua::Result<()> {
         let blend = graph.and_then(|g| g.blend.as_ref());
-        let samples = blend.map_or_else(|| [(timeline, 1.), ("", 0.)], |b| b.samples(params));
-        for (source, influence) in samples {
+        let samples = blend.map_or_else(|| [(timeline, 1., graph.map(|g| g.window).unwrap_or_default()),
+            ("", 0., Default::default())], |b| b.samples(params));
+        for (source, influence, window) in samples {
             if influence <= 0. { continue; }
             let Some(clip) = store.animation_clips.get(source) else {
                 continue;
@@ -686,11 +687,13 @@ fn plan(ctx: &WorldRef, store: &Store) -> mlua::Result<Plan> {
             if blend.is_some() {
                 clip.touch(store.clock);
             }
+            let full = clip["length"].as_f64().unwrap_or_default();
             let time = match (blend, length) {
                 (Some(b), Some(length)) if length > 0. =>
-                    b.sample_time(position, length, clip["length"].as_f64().unwrap_or(length)),
+                    b.sample_time(position, length, window.duration(full)),
                 _ => position,
             };
+            let time = if graph.is_some() { window.time(time, full) } else { time };
             let poses = clip.poses();
             if poses.channels.is_empty() && poses.numbers.is_empty() {
                 continue;
@@ -809,7 +812,7 @@ fn plan(ctx: &WorldRef, store: &Store) -> mlua::Result<Plan> {
         let Some(clip) = store.animation_clips.get(&p.timeline) else { continue };
         let position = world::stored_property(ctx, id, "TimePosition").and_then(|v| v.as_f64()).unwrap_or(0.);
         let priority = p.priority.or_else(|| clip.get("priority")?.as_i64()?.try_into().ok()).unwrap_or(1000);
-        evaluate(id, &p.timeline, position, clip.get("length").and_then(Json::as_f64), priority, 1.,
+        evaluate(id, &p.timeline, position, timeline_length(clip, p.graph.as_ref()), priority, 1.,
             p.graph.as_ref(), store.player_parameters.get(id), None)?;
     }
     // Blend in id order, as before (the first error must be the same one).

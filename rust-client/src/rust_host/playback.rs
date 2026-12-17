@@ -1214,7 +1214,7 @@ impl TrackState {
     fn clip_ids(&self) -> impl Iterator<Item = &str> {
         let blend = self.graph_source.as_ref().and_then(|g| g.blend.as_ref());
         std::iter::once(self.timeline()).chain(
-            blend.into_iter().flat_map(|b| b.stops.iter().skip(1).map(|(_, id)| id.as_str()))
+            blend.into_iter().flat_map(|b| b.stops.iter().skip(1).map(|(_, id, _)| id.as_str()))
         )
     }
 }
@@ -2347,6 +2347,11 @@ fn crossed_frames(
     (lo..hi).map(move |i| &frames[if forward { i } else { hi - 1 - (i - lo) }])
 }
 
+fn timeline_length(clip: &animation_clip::Clip, source: Option<&animation_parameters::GraphSource>) -> Option<f64> {
+    let full = clip.get("length")?.as_f64()?;
+    Some(source.map_or(full, |g| g.window.duration(full)))
+}
+
 fn fire_animation_frames(
     lua: &Lua,
     ctx: &WorldRef,
@@ -2361,6 +2366,10 @@ fn fire_animation_frames(
     work: &mut usize,
 ) -> mlua::Result<()> {
     let Some(blend) = t.graph_source.as_ref().and_then(|g| g.blend.as_ref()) else {
+        let (from, to, forward) = if let Some(g) = &t.graph_source {
+            let full = timeline["length"].as_f64().unwrap_or(length);
+            (g.window.time(from, full), g.window.time(to, full), forward != g.window.reverse)
+        } else { (from, to, forward) };
         for frame in crossed_frames(timeline.keyframes(), from, to, forward, include_start) {
             fire_animation_frame(lua, ctx, t, frame, work)?;
         }
@@ -2368,9 +2377,13 @@ fn fire_animation_frames(
     };
     // Only the dominant input emits events. Prefer the lower stop on ties.
     let [left, right] = blend.samples(t.parameters.as_deref());
-    let (id, _) = if right.1 > left.1 { right } else { left };
+    let (id, _, window) = if right.1 > left.1 { right } else { left };
     let Some(clip) = clips.get(id) else { return Ok(()) };
-    let Some(duration) = clip["length"].as_f64().filter(|v| *v > 0.) else { return Ok(()) };
+    let Some(full) = clip["length"].as_f64() else { return Ok(()) };
+    let duration = window.duration(full);
+    if duration <= 0. { return Ok(()); }
+    let frames = |a, b, include| crossed_frames(clip.keyframes(), window.time(a, full),
+        window.time(b, full), forward != window.reverse, include);
     if blend.independent.is_some() {
         let mut start = blend.sample_time(from, length, duration);
         if !forward && start == 0. { start = duration; }
@@ -2384,7 +2397,7 @@ fn fire_animation_frames(
             let limit = if forward { duration } else { 0. };
             let end = if remaining >= distance { limit }
                 else if forward { start + remaining } else { start - remaining };
-            for frame in crossed_frames(clip.keyframes(), start, end, forward, include) {
+            for frame in frames(start, end, include) {
                 fire_animation_frame(lua, ctx, t, frame, work)?;
             }
             if remaining < distance { return Ok(()); }
@@ -2394,7 +2407,7 @@ fn fire_animation_frames(
         }
     }
     let local = |time| if duration == length { time } else { time / length * duration };
-    for frame in crossed_frames(clip.keyframes(), local(from), local(to), forward, include_start) {
+    for frame in frames(local(from), local(to), include_start) {
         fire_animation_frame(lua, ctx, t, frame, work)?;
     }
     Ok(())
@@ -2839,6 +2852,12 @@ impl UserData for TrackHandle {
                 .animation_clips
                 .get(t.timeline())
                 .ok_or_else(|| err("animation is not loaded"))?;
+            if let Some(g) = &t.graph_source {
+                let full = clip["length"].as_f64().unwrap_or_default();
+                return clip.keyframes().iter().filter(|f| f.name.as_deref() == Some(name.as_str()))
+                    .filter_map(|f| g.window.position(f.time, full)).min_by(f64::total_cmp)
+                    .ok_or_else(|| err("keyframe not found"));
+            }
             clip.keyframes()
                 .iter()
                 .find(|f| f.name.as_deref() == Some(name.as_str()))
@@ -2983,7 +3002,7 @@ fn animator_load(
     // Keep the graph reference for parameter defaults and provider fetches.
     let graph_source = if let Some(g) = graph.as_ref().filter(|g| !g.nodes.is_empty()) {
         let source = g.source().ok_or_else(|| err("unsupported animation graph output"))?;
-        if source.blend.as_ref().is_some_and(|blend| blend.stops.iter().any(|(_,id)|
+        if source.blend.as_ref().is_some_and(|blend| blend.stops.iter().any(|(_,id,_)|
             id.len() > 512 || store.local_graphs.contains_key(id))) {
             return Err(err("invalid animation blend clip source"));
         }
@@ -2997,7 +3016,7 @@ fn animator_load(
     let requested = !timeline.is_empty() && request_animation(&mut store, ctx, timeline);
     let mut requested_inputs = Vec::new();
     if let Some(blend) = graph_source.as_ref().and_then(|g| g.blend.as_ref()) {
-        for (_, id) in blend.stops.iter().skip(1) {
+        for (_, id, _) in blend.stops.iter().skip(1) {
             if request_animation(&mut store, ctx, id) { requested_inputs.push(id); }
         }
     }
@@ -3023,7 +3042,7 @@ fn animator_load(
         position: 0.,
         length: clip
             .as_ref()
-            .and_then(|clip| clip.get("length").and_then(Json::as_f64)),
+            .and_then(|clip| timeline_length(clip, graph_source.as_deref())),
         playing: false,
         active: false,
         looped: clip
@@ -3357,7 +3376,7 @@ fn complete_animation_entries(lua: &Lua, entries: &[Json], loaded: bool) -> mlua
             for track in &store.tracks {
                 let mut t = track.borrow_mut();
                 if t.timeline() == reference {
-                    t.length = clip.get("length").and_then(Json::as_f64);
+                    t.length = timeline_length(&clip, t.graph_source.as_deref());
                     if !t.loop_override && t.graph_source.is_none() {
                         t.looped = clip.get("looped").and_then(Json::as_bool).unwrap_or(false);
                     }
@@ -3839,9 +3858,7 @@ fn advance_tracks(
         let Some(clip) = clips.get(t.timeline()) else {
             continue;
         };
-        let Some(length) = clip
-            .get("length")
-            .and_then(Json::as_f64)
+        let Some(length) = timeline_length(clip, t.graph_source.as_deref())
             .filter(|n| n.is_finite())
         else {
             continue;

@@ -284,6 +284,15 @@ fn start_blend_expression(lua: &Lua, player: bool, expression: &str) {
         for _,pair in {{"Run",1},{"Idle",0},{"Walk",.5}} do
             local n=node(types.ClipNode)
             n:SetAttribute("AnimationId",pair[1])
+            if sharedWindows then
+                n:SetAttribute("AnimationId","Shared")
+                if pair[1]=="Run" then
+                    n:SetAttribute("Trim",true)
+                    n:SetAttribute("TrimStart",1)
+                    n:SetAttribute("TrimEnd",2)
+                    n:SetAttribute("Reverse",true)
+                end
+            end
             blend:AddInputPin(pair[1])
             wire(blend,pair[1],n):SetAttribute("Position",pair[2])
             if removedPin==pair[1] then blend:RemoveInputPin(pair[1]) end
@@ -353,6 +362,82 @@ fn conditional_blend_tracks_live_parameters_and_resets() {
         lua.load("assert(joint.Transform.X==0); movement:SetParameter('Grounded',nil); movement:SetParameter('Mode',nil)").exec().unwrap();
         step(&lua,&ctx,0.);
         lua.load("assert(joint.Transform.X==1)").exec().unwrap();
+    }
+}
+
+#[test]
+fn blend_inputs_share_clip_but_not_trim_or_direction() {
+    for independent in [false,true] {
+        let (lua,ctx)=setup();
+        lua.globals().set("sharedWindows",true).unwrap();
+        lua.globals().set("unsynced",independent).unwrap();
+        start_blend(&lua);
+        complete(&lua,"Shared",clip(8.));
+        lua.load("movement:SetParameter('Travel',.75)").exec().unwrap();
+        // At half the synced cycle the two samples are 4 and 6.
+        // Independent clocks reach 3 and 5 at the same wall time.
+        step(&lua,&ctx,0.75);
+        lua.load("assert(math.abs(joint.Transform.X-(if unsynced then 4 else 5))<.001,tostring(joint.Transform.X))").exec().unwrap();
+    }
+}
+
+#[test]
+fn trimmed_reverse_graph_maps_pose_duration_velocity_and_markers() {
+    for player in [false,true] {
+        let (lua,ctx)=setup();
+        lua.globals().set("usePlayer",player).unwrap();
+        lua.load(r#"
+            local g=Instance.new("AnimationGraphDefinition")
+            local n=Instance.new("AnimationNodeDefinition",g)
+            n.NodeType=Enum.AnimationNodeType.ClipNode
+            n:SetAttribute("AnimationId","sample")
+            n:SetAttribute("Trim",true)
+            n:SetAttribute("TrimStart",.5)
+            n:SetAttribute("TrimEnd",1.5)
+            n:SetAttribute("Reverse",true)
+            local out=Instance.new("AnimationNodeDefinition",g)
+            out.NodeType=Enum.AnimationNodeType.GraphOutput
+            local w=Instance.new("ObjectValue",out)
+            w.Name,w.Value="Pose",n
+            id=game:GetService("AnimationClipProvider"):RegisterAnimationClip(g)
+            if usePlayer then
+                m=Instance.new("AnimationPlayer",rig)
+                m.AnimationContent=Content.fromUri(id)
+                m.Loop=true
+                m:Play()
+            else
+                m=load(id)
+                m.Looped=true
+                marks={}
+                m:GetMarkerReachedSignal("Step"):Connect(function(v) table.insert(marks,v) end)
+                m:Play(0)
+            end
+        "#).exec().unwrap();
+        step(&lua,&ctx,0.);
+        let mut data=clip(8.);
+        for (i,time) in [0.25,0.5,1.25,1.5,1.75].into_iter().enumerate() {
+            data["keyframes"].as_array_mut().unwrap().insert(i+1,json!({
+                "time":time,"name":format!("k{i}"),"poses":[],
+                "markers":[{"name":"Step","value":i.to_string()}]
+            }));
+        }
+        complete(&lua,"sample",data);
+        step(&lua,&ctx,0.25);
+        lua.load("assert(math.abs(joint.Transform.X-5)<.001,tostring(joint.Transform.X))").exec().unwrap();
+        step(&lua,&ctx,0.875);
+        lua.load("assert(m.TimePosition==.125 and math.abs(joint.Transform.X-5.5)<.001)").exec().unwrap();
+        if !player {
+            let sched=lua.app_data_ref::<scheduler::SchedulerRef>().unwrap().clone();
+            scheduler::step(&lua,&sched,std::time::Instant::now(),std::time::Duration::from_secs(1));
+            lua.load(r#"
+                assert(m.Length==1 and load(id).Length==1 and m:GetTimeOfKeyframe("k2")==.25)
+                assert(not pcall(m.GetTimeOfKeyframe,m,"k4"))
+                assert(table.concat(marks,",")=="3,2,1,3",table.concat(marks,","))
+                joint.Enabled=false
+                animator:ApplyJointVelocities({joint})
+                assert(math.abs(arm.AssemblyLinearVelocity.X+4)<.01)
+            "#).exec().unwrap();
+        }
     }
 }
 

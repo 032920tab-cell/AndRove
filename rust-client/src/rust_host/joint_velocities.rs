@@ -187,18 +187,20 @@ fn sample(
         };
         let blend = t.graph_source.as_ref().and_then(|g| g.blend.as_ref());
         let sources = blend.map_or_else(
-            || [(t.timeline(), 1.), ("", 0.)],
+            || [(t.timeline(), 1., t.graph_source.as_ref().map(|g| g.window).unwrap_or_default()),
+                ("", 0., Default::default())],
             |b| b.samples(t.parameters.as_deref()),
         );
-        for (source, influence) in sources {
+        for (source, influence, window) in sources {
             if influence <= 0. {
                 continue;
             }
             let Some(clip) = store.animation_clips.get(source) else {
                 continue;
             };
+            let full = clip["length"].as_f64().unwrap_or(end);
             let times = if let Some(b) = blend.filter(|_| end > 0.) {
-                let duration = clip["length"].as_f64().unwrap_or(end);
+                let duration = window.duration(full);
                 if b.independent.is_some() && duration > 0. {
                     // Different inputs can reach a seam at different moments.
                     // Estimate velocity on one side, never across the pose reset.
@@ -212,6 +214,7 @@ fn sample(
             } else {
                 times
             };
+            let times = times.map(|time| window.time(time, full));
             for channel in &clip.poses().channels {
                 work += 1;
                 if work > 65536 {

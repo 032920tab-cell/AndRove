@@ -42,7 +42,7 @@ impl Player {
                 .as_ref()
                 .and_then(|g| g.blend.as_ref())
                 .into_iter()
-                .flat_map(|b| b.stops.iter().skip(1).map(|(_, id)| id)),
+                .flat_map(|b| b.stops.iter().skip(1).map(|(_, id, _)| id)),
         )
     }
 }
@@ -291,7 +291,7 @@ pub(super) fn install(ctx: &WorldRef) {
                     store
                         .animation_clips
                         .get(&p.timeline)
-                        .and_then(|clip| clip.get("length").and_then(Json::as_f64))
+                        .and_then(|clip| timeline_length(clip, p.graph.as_ref()))
                 }) {
                     let speed = number(ctx, id, "Speed", 1.);
                     if speed > 0. && position >= length {
@@ -388,7 +388,7 @@ pub(super) fn step(lua: &Lua, ctx: &WorldRef, elapsed: f64) -> mlua::Result<()> 
             } else {
                 store.animation_clips.get(&p.timeline).and_then(|clip| {
                     clip.touch(store.clock);
-                    clip.get("length").and_then(Json::as_f64)
+                    timeline_length(clip, p.graph.as_ref())
                 })
             };
             if let Some(length) = length.filter(|n| *n > 0.) {
