@@ -118,13 +118,69 @@ impl Counts {
 
 use super::snapshot::Snapshot;
 
+type Tank = ([f64; 3], [f64; 3]);
+
+// A closed rectilinear shell partitions space into constant-membership
+// boxes. Test each box once, not every time a body samples the water.
+fn tanks(ctx: &WorldRef, id: &str) -> Option<std::rc::Rc<[Tank]>> {
+    let w = ctx.borrow();
+    if w.nodes.is_materialized(id) {
+        let n = w.nodes.get(id)?;
+        let data = n.local_overrides.get("CollisionGeometry").or_else(|| n.properties.get("CollisionGeometry"))?;
+        if data["kind"] != "triangle_mesh" { return None; }
+    }
+    type Cache = (u64, String, u64, Option<std::rc::Rc<[Tank]>>);
+    thread_local! {
+        static LAST: RefCell<Option<Cache>> = const { RefCell::new(None) };
+    }
+    let rev = w.nodes.terrain_epoch();
+    LAST.with(|slot| {
+        if let Some((uid, key, epoch, boxes)) = slot.borrow().as_ref() {
+            if *uid == w.uid && key == id && *epoch == rev { return boxes.clone(); }
+        }
+        let boxes = terrain_geometry(&w, id).ok().and_then(|data| {
+            if data["kind"] != "triangle_mesh" || material_value(&data["material"]).ok()? != 2048 {
+                return None;
+            }
+            let shell = FixedGeometry::from_terrain(ctx, id, &data)?;
+            if !shell.closed_shell() { return None; }
+            let mut cuts: [Vec<f64>; 3] = Default::default();
+            let faces = shell.navigation_pieces().len();
+            for (lo, hi, _) in shell.navigation_pieces() {
+                if !(0..3).any(|i| lo[i] == hi[i]) { return None; }
+                for i in 0..3 { cuts[i].extend([lo[i], hi[i]]); }
+            }
+            let mut cells = 1usize;
+            for axis in &mut cuts {
+                axis.sort_unstable_by(f64::total_cmp);
+                axis.dedup();
+                cells = cells.checked_mul(axis.len().checked_sub(1)?)?;
+            }
+            if cells > 512 || cells * faces > 131_072 { return None; }
+            let mut boxes = Vec::new();
+            for x in cuts[0].windows(2) {
+                for y in cuts[1].windows(2) {
+                    for z in cuts[2].windows(2) {
+                        let lo = [x[0], y[0], z[0]];
+                        let hi = [x[1], y[1], z[1]];
+                        if shell.interior(scale3(add3(lo,hi), 0.5)) { boxes.push((lo,hi)); }
+                    }
+                }
+            }
+            (!boxes.is_empty()).then(|| std::rc::Rc::<[Tank]>::from(boxes))
+        });
+        *slot.borrow_mut() = Some((w.uid, id.to_owned(), rev, boxes.clone()));
+        boxes
+    })
+}
+
 pub(crate) fn present(ctx: &WorldRef, id: &str) -> bool {
     if with_grid(ctx, id, |grid| grid.is_some_and(|g| g.water.liquid > 0)) {
         return true;
     }
     let w = ctx.borrow();
     let Some(lake) = Snapshot::water(&w, id) else {
-        return false;
+        return tanks(ctx, id).is_some();
     };
     // Avoid rescanning a dry snapshot on every frame.
     thread_local! {
@@ -337,7 +393,8 @@ pub(crate) fn sample_bounds(
     with_grid(ctx, id, |grid| {
         let w = ctx.borrow();
         let lake = Snapshot::water(&w, id);
-        if lake.is_none() && !grid.is_some_and(|g| g.water.liquid > 0) {
+        let tanks = if lake.is_none() { tanks(ctx, id) } else { None };
+        if lake.is_none() && tanks.is_none() && !grid.is_some_and(|g| g.water.liquid > 0) {
             return Immersion::default();
         };
         let size: [f64; 3] = std::array::from_fn(|i| max[i] - min[i]);
@@ -373,8 +430,10 @@ pub(crate) fn sample_bounds(
             cost += n as u64;
             (n > 0).then_some((l, ranges))
         });
+        let tanks = tanks.as_deref().unwrap_or_default();
+        cost += tanks.len() as u64;
         if !sensor && cost > 512 {
-            let mut wet = stratified(grid, lake.as_ref().map(|(l, _)| *l), min, size);
+            let mut wet = stratified(grid, lake.as_ref().map(|(l, _)| *l), tanks, min, size);
             if let Some((p, r)) = sphere.filter(|_| wet.fraction > 0. && wet.fraction < 1.) {
                 sphere::plane(&mut wet, p, r);
             }
@@ -464,6 +523,20 @@ pub(crate) fn sample_bounds(
             }
         };
         let visit = |add: &mut dyn FnMut([f64; 3], [f64; 3], f64)| {
+            for &(a,b) in tanks {
+                if (0..3).any(|i| b[i] < low[i] || a[i] > high[i]) { continue; }
+                add(a,b,1.);
+                if let Some(grid) = grid {
+                    let start = std::array::from_fn(|i| a[i].max(low[i]));
+                    let end = std::array::from_fn(|i| b[i].min(high[i]));
+                    for_each_cell_in_grid_aabb(grid, start, end, |cell, _| {
+                        let corner = cell.map(|n| f64::from(n)*CELL_SIZE);
+                        add(std::array::from_fn(|i| a[i].max(corner[i])),
+                            std::array::from_fn(|i| b[i].min(corner[i]+CELL_SIZE)), -1.);
+                        true
+                    });
+                }
+            }
             if let Some((l, ranges)) = &lake {
                 l.visit(ranges.clone(), |a, b| add(a, b, 1.));
             }
@@ -767,12 +840,30 @@ fn vertical_cuts(
 fn stratified(
     grid: Option<&TerrainGrid>,
     lake: Option<&Snapshot>,
+    tanks: &[Tank],
     min: [f64; 3],
     size: [f64; 3],
 ) -> Immersion {
     let point = |axis: usize, i: usize| min[axis] + size[axis] * (i as f64 + 0.5) / N as f64;
     let top = min[1] + size[1];
-    let slices = vertical_cuts(grid, lake, min[1], top);
+    let mut slices = vertical_cuts(grid, lake, min[1], top);
+    // Preserve the exact waterline when a large raft spans many edits.
+    if let Some((cuts, count)) = &mut slices {
+        'bounds: for (a,b) in tanks {
+            for y in [a[1],b[1]] {
+                if y <= min[1] || y >= top { continue; }
+                let slot = cuts[..=*count].partition_point(|v| *v < y);
+                if cuts[slot] == y { continue; }
+                if *count == N {
+                    slices = None;
+                    break 'bounds;
+                }
+                cuts.copy_within(slot..=*count, slot+1);
+                cuts[slot] = y;
+                *count += 1;
+            }
+        }
+    }
     let exact = slices.is_some();
     let (cuts, count) = slices.unwrap_or(([0.; N + 1], N));
     let mut depth = 0.;
@@ -809,6 +900,8 @@ fn stratified(
                         idx = idx * g.shape[axis] + n as usize;
                     }
                     l.wet(idx)
+                }) || tanks.iter().any(|(a,b)| {
+                    x >= a[0] && x < b[0] && y >= a[1] && y < b[1] && z >= a[2] && z < b[2]
                 }) {
                     (min[1], top)
                 } else {

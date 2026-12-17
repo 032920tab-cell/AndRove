@@ -620,6 +620,49 @@ fn welded_force_sensors_follow_terrain_collision_switch() {
 }
 
 #[test]
+fn closed_terrain_water_mesh_displaces_only_inside_the_shell() {
+    let mut vertices = Vec::new();
+    let mut triangles = Vec::new();
+    for x in [-8, 8] {
+        let base = vertices.len();
+        for [dx,y,z] in [[-4,8,-4],[4,8,-4],[4,24,-4],[-4,24,-4],
+                         [-4,8,4],[4,8,4],[4,24,4],[-4,24,4]] {
+            vertices.push([x+dx,y,z]);
+        }
+        for face in [[0,2,1],[0,3,2],[4,5,6],[4,6,7],[0,1,5],[0,5,4],
+                     [3,7,6],[3,6,2],[0,4,7],[0,7,3],[1,2,6],[1,6,5]] {
+            triangles.push(face.map(|i| i+base));
+        }
+    }
+    let mut data = json!({"kind":"triangle_mesh","material":2048,
+        "vertices":vertices,"triangles":triangles});
+    let (lua, ctx, _) = tests::setup_world(vec![json!({
+        "id":"pond","class_name":"Terrain","name":"Terrain","parent":"ws","server_owned":true,
+        "properties":{"CanCollide":true,"CollisionGeometry":data}
+    })]);
+    let wet = || geometry::terrain_voxels::water::present(&ctx,"pond");
+    assert!(wet());
+    lua.load(format!("{SETUP}\n{}",r#"
+        local p,s=part(-8,16,.5)
+        local _,other=part(8,16,1)
+        local _,gap=part(0,16,1)
+        local _,below=part(8,6,1)
+        local _,surface=part(8,24,1)
+        assert(s.FullySubmerged and other.FullySubmerged)
+        assert(not gap.TouchingSurface and not below.TouchingSurface)
+        assert(surface.TouchingSurface and not surface.FullySubmerged)
+        workspace:StepPhysics(.1,{p})
+        assert(p.AssemblyLinearVelocity.Y>0,"no buoyancy")
+        t:FillBlock(cf(8,16,0),v(8,8,8),Enum.Material.Rock)
+        assert(not other.TouchingSurface,"solid edit did not displace water")
+        assert(s.FullySubmerged,"unrelated pool changed")
+    "#)).exec().unwrap();
+    data["triangles"].as_array_mut().unwrap().pop();
+    world::set_engine_property(&ctx,"pond","CollisionGeometry",data,None).unwrap();
+    assert!(!wet(), "an open mesh has no defined volume");
+}
+
+#[test]
 fn replacing_common_snapshot_material_updates_support_and_water_sensors() {
     let (lua, ctx, _sched) = tests::setup_world(vec![json!({
         "id":"pond","class_name":"Terrain","name":"Terrain","parent":"ws","server_owned":true,
