@@ -187,6 +187,25 @@ impl Property {
             "string" => Some(json!(text)),
             "int" | "int64" => text.parse::<i64>().ok().map(Json::from),
             "float" | "double" => text.parse::<f64>().ok().filter(|n| n.is_finite()).map(Json::from),
+            "NumberSequence" => {
+                // Studio encodes consecutive (time, value, envelope) triples.
+                let mut fields = text.split_ascii_whitespace();
+                let parse = |s: &str| s.parse::<f64>().ok().filter(|v| v.is_finite());
+                let mut points = Vec::new();
+                let mut previous = 0.;
+                while let Some(raw) = fields.next() {
+                    let time = parse(raw)?;
+                    let value = parse(fields.next()?)?;
+                    let envelope = parse(fields.next()?)?;
+                    if points.len() >= 20 || envelope < 0. || time > 1.
+                        || time < previous || (points.is_empty() && time != 0.) {
+                        return None;
+                    }
+                    points.push(json!({"$number_keypoint":[time, value, envelope]}));
+                    previous = time;
+                }
+                (points.len() >= 2 && previous == 1.).then(|| json!({"$number_sequence":points}))
+            }
             "Vector3" => {
                 let parts: Vec<f64> = text.split(',').filter_map(|part| part.trim().parse().ok()).collect();
                 (parts.len() == 3).then(|| json!({"$vector3": parts}))

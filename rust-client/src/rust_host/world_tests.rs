@@ -1250,6 +1250,32 @@ fn audio_interaction_queries_are_symmetric_follow_groups_and_exclude_removed_nod
 }
 
 #[test]
+fn particle_sequence_defaults_preserve_keypoints_and_instance_overrides() -> mlua::Result<()> {
+    let lua = Lua::new();
+    let world = fixture();
+    super::install_bindings(&lua, &world)?;
+    lua.load(r#"
+        local a, b = Instance.new("ParticleEmitter"), Instance.new("ParticleEmitter")
+        for name, value in {
+            AlphaErosion=0, BaseWarpStrength=1, DetailScrollSpeedX=0, DetailScrollSpeedY=0,
+            DetailSize=1, DetailSquash=0, DetailWarpStrength=1, WarpScrollSpeedX=0,
+            WarpScrollSpeedY=0, WarpSize=1, WarpSquash=0
+        } do
+            local sequence = a[name]
+            assert(typeof(sequence)=="NumberSequence", name)
+            local points=sequence.Keypoints
+            assert(#points==2 and points[1].Time==0 and points[2].Time==1, name)
+            for _, point in points do
+                assert(point.Value==value and point.Envelope==0,name)
+            end
+            a[name]=NumberSequence.new(.25,.75)
+            assert(a[name].Keypoints[2].Value==.75 and b[name].Keypoints[2].Value==value,name)
+        end
+        assert(a:Clone().WarpSize.Keypoints[1].Value==.25)
+    "#).exec()
+}
+
+#[test]
 fn audio_world_frames_follow_parent_and_explicit_position_sources() -> mlua::Result<()> {
     let lua = Lua::new();
     let world = fixture();
