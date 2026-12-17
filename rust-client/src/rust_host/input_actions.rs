@@ -82,6 +82,7 @@ fn write_state(ctx: &WorldRef, id: &str, kind: i64, value: Json) -> mlua::Result
     let mut world = ctx.borrow_mut();
     let node = world.nodes.get_mut(id).ok_or_else(|| error("action unavailable"))?;
     node.local_overrides.insert(state_key(kind).into(), value.clone());
+    world.motion_actions.remove(id);
     Ok(value)
 }
 

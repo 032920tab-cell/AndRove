@@ -508,6 +508,7 @@ pub struct World {
     pub(super) pointer: super::gui::interaction::Pointer,
     pub(super) fingers: super::playback::finger_controls::State,
     pub(super) animated_frames: HashMap<String, String>,
+    pub(super) motion_actions: HashMap<String, i64>,
     /// Per-world only. An Actor fork can have a different receipt order.
     pub(super) preview_parts: RefCell<Option<Box<super::gui::PartOrder>>>,
     /// StyleRule values, rule lists and the styles applied to GuiObjects.
@@ -843,6 +844,7 @@ impl World {
             pointer: Default::default(),
             fingers: self.fingers.clone(),
             animated_frames: self.animated_frames.clone(),
+            motion_actions: self.motion_actions.clone(),
             preview_parts: Default::default(),
             styling: self.styling.clone(),
             sequence: self.sequence,
@@ -1330,6 +1332,7 @@ impl World {
             pointer: Default::default(),
             fingers: Default::default(),
             animated_frames: Default::default(),
+            motion_actions: Default::default(),
             preview_parts: Default::default(),
             styling: Default::default(),
             sequence,
@@ -6331,6 +6334,8 @@ fn cleanup_destroyed_bindings(lua: &Lua, ctx: &WorldRef, id: &str) {
         ctx.borrow_mut().animated_frames.remove(id);
     } else if ctx.borrow().nodes.class_name(id) == Some("InputBinding") {
         super::input_actions::motion::forget(lua, id);
+    } else if ctx.borrow().nodes.class_name(id) == Some("InputAction") {
+        ctx.borrow_mut().motion_actions.remove(id);
     }
     let _ = super::signals::cleanup_instance(lua, ctx, id);
 }

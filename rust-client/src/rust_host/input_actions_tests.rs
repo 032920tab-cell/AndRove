@@ -22,6 +22,63 @@ fn fixture() -> WorldRef {
 }
 
 #[test]
+fn motion_rates_gravity_and_linear_acceleration_use_normalized_samples() -> mlua::Result<()> {
+    let ctx = fixture();
+    let lua = Lua::new();
+    crate::rust_host::install_bindings(&lua, &ctx)?;
+    lua.load(r#"
+        local function action(kind, key)
+            local a = Instance.new("InputAction", game.ctx)
+            a.Type = kind
+            local b = Instance.new("InputBinding", a)
+            if key then b.KeyCode = key end
+            return a,b
+        end
+        local t = Enum.InputActionType
+        local k = Enum.KeyCode
+        spin,gyro = action(t.Direction3D,k.RotationRate)
+        gyro.Vector3Scale = Vector3.new(-1,2,1)
+        gyro.Scale = 0.5
+        down = action(t.Direction3D,k.Gravity)
+        flick = action(t.Direction3D,k.LinearAcceleration)
+        twist = action(t.Direction1D,k.RollRate)
+        aim,stick = action(t.Direction2D)
+        stick.Left,stick.Up = k.YawRate,k.PitchRate
+        stick.PrimaryModifier = k.ButtonL2
+    "#).exec()?;
+    ctx.borrow_mut().snapshot["client_api"] = json!({"sensors":{
+        "Gravity":[0,-9.8,0], "LinearAcceleration":[1,0,-2], "RotationRate":[3,4,6]
+    }});
+    input_actions::motion::step(&lua, &ctx, |_| false)?;
+    lua.load(r#"
+        assert(spin:GetState()==Vector3.new(-1.5,4,3))
+        assert(down:GetState()==Vector3.new(0,-9.8,0))
+        assert(flick:GetState()==Vector3.new(1,0,-2))
+        assert(twist:GetState()==6)
+        assert(aim:GetState().Magnitude==0)
+    "#).exec()?;
+    input_actions::motion::step(&lua, &ctx, |k| k=="ButtonL2")?;
+    lua.load(r#"
+        assert((aim:GetState()-Vector2.new(-0.8,0.6)).Magnitude<1e-5)
+        stick.ClampMagnitudeToOne=false
+        stick.Vector2Scale=Vector2.new(1,-1)
+    "#).exec()?;
+    ctx.borrow_mut().snapshot["client_api"]["sensors"]["Gravity"] = json!([0,0,-9.8]);
+    input_actions::motion::step(&lua, &ctx, |k| k=="ButtonL2")?;
+    lua.load(r#"
+        assert((aim:GetState()-Vector2.new(-6,-3)).Magnitude<1e-5)
+        spin:Fire(spin:GetState())
+    "#).exec()?;
+    ctx.borrow_mut().snapshot["client_api"]["sensors"] = json!(null);
+    input_actions::motion::step(&lua, &ctx, |_| false)?;
+    lua.load(r#"
+        assert(aim:GetState().Magnitude==0 and twist:GetState()==0)
+        assert(down:GetState().Magnitude==0 and flick:GetState().Magnitude==0)
+        assert(spin:GetState()==Vector3.new(-1.5,4,3))
+    "#).exec()
+}
+
+#[test]
 fn motion_action_neutral_is_binding_local() -> mlua::Result<()> {
     let ctx = fixture();
     let lua = Lua::new();
@@ -38,6 +95,7 @@ fn motion_action_neutral_is_binding_local() -> mlua::Result<()> {
         pair, composite = action(Enum.InputActionType.Direction2D)
         composite.Left = Enum.KeyCode.RollTilt
         composite.Down = Enum.KeyCode.PitchTilt
+        composite.ClampMagnitudeToOne = false
         pose, orientation = action(Enum.InputActionType.CFrame, Enum.KeyCode.SpatialOrientation)
         pose:Fire(CFrame.new(1,2,3))
         assert(pose:GetState().X == 1)
