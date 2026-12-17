@@ -2,6 +2,44 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { joinWatch } from "../src/lib/joinWatch.ts";
 
+test("a lagged socket recovers a missed launch without polling on every gap", async () => {
+  let now = 0, reads = 0;
+  const received: string[][] = [];
+  const pending = Promise.withResolvers<string[]>();
+  const watch = joinWatch(() => {
+    reads++;
+    return pending.promise;
+  }, rows => received.push(rows), () => false, () => now);
+  watch.pushed();
+  for (now of [1000, 2000, 3000]) {
+    watch.gap();
+    await watch.check();
+  }
+  assert.equal(reads, 0);
+  now = 4000;
+  const refresh = watch.check();
+  watch.gap();
+  pending.resolve(["joined"]);
+  await refresh;
+  now = 12000;
+  await watch.check();
+  assert.deepEqual(received, [["joined"]]);
+  assert.equal(reads, 1);
+});
+
+test("a buffered full list cancels gap recovery even if the tab was hidden", async () => {
+  let now = 0, visible = false;
+  const watch = joinWatch(async () => assert.fail("unexpected read"), () => {},
+    () => false, () => now, () => visible);
+  watch.gap();
+  now = 60000;
+  await watch.check();
+  watch.pushed();
+  visible = true;
+  now += 5000;
+  await watch.check();
+});
+
 test("a reconnect recovers a missed final push and invalidates the old socket read", async () => {
   let now = 0, reads = 0;
   const stale = Promise.withResolvers<string[]>();

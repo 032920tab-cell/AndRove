@@ -29,6 +29,12 @@ export function joinWatch<T>(
       last = now();
       revision++;
     },
+    gap() {
+      // A lagged socket loses arbitrary events, not just console lines.
+      // Allow the buffered full list to catch up before issuing a read.
+      // Repeated gaps must not postpone or invalidate an in-flight refresh.
+      recoveryReads = Math.max(recoveryReads, 2);
+    },
     reconnected() {
       // The last push (including a finished join) may have been lost.
       // Invalidate reads started on the old socket and recover even if

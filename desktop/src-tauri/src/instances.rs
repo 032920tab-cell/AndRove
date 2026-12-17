@@ -806,6 +806,14 @@ impl Manager {
                 let became_ready;
                 {
                     let inst = &mut inner.instances[index];
+                    if let Some(job) = data["job_id"].as_str() {
+                        if inst.job_id.as_deref().is_some_and(|old| old != job) {
+                            inst.readiness = JoinReadiness::default();
+                            inst.luau_ready = false;
+                            inst.rtt_ms = None;
+                            inst.active_jobs = 0;
+                        }
+                    }
                     if let Some(phase) = data["phase"].as_str() {
                         if phase == "connected" && inst.connected_at.is_none() {
                             inst.connected_at = Some(util::now_ms());
@@ -856,7 +864,21 @@ impl Manager {
             }
             "joined" => {
                 let inst = &mut inner.instances[index];
-                inst.readiness = JoinReadiness::default();
+                // A fast teleport may skip the teleporting sample entirely.
+                // Conversely, a new server's first telemetry can beat its
+                // queued assignment event. Do not erase that fresh state.
+                let already_connected = inst.phase == "connected"
+                    && inst.job_id.is_some()
+                    && inst.job_id.as_deref() == frame["job_id"].as_str();
+                if !already_connected {
+                    inst.readiness = JoinReadiness::default();
+                    inst.phase = "connecting".into();
+                    inst.luau_ready = false;
+                    inst.load_stage = None;
+                    inst.load_progress = None;
+                    inst.rtt_ms = None;
+                    inst.active_jobs = 0;
+                }
                 inst.place_id = frame["place_id"].as_u64().or(inst.place_id);
                 inst.job_id = frame["job_id"].as_str().map(str::to_owned).or(inst.job_id.take());
                 inst.user_id = frame["user_id"].as_u64();
@@ -1842,6 +1864,43 @@ echo '{"kind":"finished","report":{"ok":true,"stopped_by_user":true}}'
             manager.kill_all();
             std::fs::remove_dir_all(dir).unwrap();
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn teleport_assignment_drops_old_progress_but_preserves_new_server_samples() {
+        let (manager, dir, id) = test_worker("IFS= read -r line");
+        let generation = manager.views()[0].generation;
+        let sample = |job, ready| manager.on_frame(id, generation, json!({
+            "kind":"telemetry","data":{"phase":"connected","job_id":job,
+                "load_stage":"world","luau_ready":ready,"active_jobs":4,
+                "rtt_ms":22,"load_progress":{"schema_received":true,"world_nodes":3,
+                "world_packets_committed":1,"world_packets_rejected":0}}
+        }));
+        let assign = |job| manager.on_frame(id, generation, json!({
+            "kind":"joined","job_id":job,"teleported":true
+        }));
+        sample("first", false);
+        assign("second");
+        let view = &manager.views()[0];
+        assert_eq!(view.phase, "connecting");
+        assert!(view.load_stage.is_none() && view.load_progress.is_none());
+        assert_eq!(view.active_jobs, 0);
+        assert!(view.rtt_ms.is_none());
+        sample("second", true);
+        assign("third");
+        assert!(!manager.views()[0].luau_ready);
+        sample("fourth", true);
+        assign("fourth");
+        assert!(manager.views()[0].luau_ready);
+        assert_eq!(manager.views()[0].phase, "connected");
+        sample("fifth", false);
+        assign("fifth");
+        assert!(!manager.inner.lock().unwrap().instances[0].readiness.seen);
+        assert_eq!(manager.views()[0].load_stage, Some("world"));
+        assert!(manager.views()[0].load_progress.is_some());
+        manager.kill_all();
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[cfg(unix)]

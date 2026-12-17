@@ -190,6 +190,7 @@ export const useStore = create<State>((set, get) => ({
       if (document.hidden) return;
       if (heldInstances) applyInstances(heldInstances);
       heldInstances = null;
+      if (inWeb) void watch.check();
     });
     const receive = (list: Instance[]) => {
       if (soundsReady) clientSounds(heard, list);
@@ -243,7 +244,10 @@ export const useStore = create<State>((set, get) => ({
     });
     // The server dropped events this browser was too slow to take (rove-web),
     // or the event socket reconnected: fetch what was missed.
-    await on<{ events: number }>("rove://logs-gap", () => void catchUp(true));
+    await on<{ events: number }>("rove://logs-gap", () => {
+      void catchUp(true);
+      if (inWeb) watch.gap();
+    });
     await on<null>("rove://reconnected", () => {
       void catchUp(false);
       watch.reconnected();
