@@ -74,6 +74,7 @@ struct InputState {
     pointer_clock: Option<Instant>,
     pointer_dt: Option<f64>,
     pinch: pinch::Tracker,
+    pan: Option<Box<pinch::Pan>>,
     next_id: u64,
     next_press: u64,
     properties: BTreeMap<String, Json>,
@@ -981,6 +982,15 @@ fn action_with_origin(
         if matches!(input_type.as_str(),"MouseMovement"|"MouseWheel"|"Touch") {
             let state=state(lua)?;
             let dt=state.borrow().pointer_dt.unwrap_or(1./60.);
+            if let Some(slot)=touch_slot {
+                if super::signals::has_listeners(lua,ctx,&sid,"TouchPan")? {
+                    let pan=state.borrow_mut().pan.get_or_insert_with(Default::default)
+                        .update(slot,&event,dt);
+                    if let Some(sample)=pan {sample.emit(lua,ctx,&sid)?;}
+                } else {
+                    state.borrow_mut().pan=None;
+                }
+            }
             let gesture=touch_slot.and_then(|slot|
                 state.borrow_mut().pinch.update(slot,&event,dt));
             if let Some(sample)=&gesture {

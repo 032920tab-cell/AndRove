@@ -37,6 +37,54 @@ fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<SchedulerRef> {
 }
 
 #[test]
+fn touch_rotation_wraps_and_pan_rebases_when_contacts_change() -> mlua::Result<()> {
+    let lua=Lua::new();
+    let ctx=fixture();
+    let sched=Rc::new(RefCell::new(Scheduler::new()));
+    scheduler::install(&lua,&sched)?;
+    crate::rust_host::install_bindings(&lua,&ctx)?;
+    input::update_capabilities(&lua,&json!({"TouchEnabled":true}))?;
+    let now=Instant::now();
+    input::step(&lua,&ctx,now,now)?;
+    input::step(&lua,&ctx,now+Duration::from_millis(20),now)?;
+    lua.load(r#"
+        local uis=game:GetService("UserInputService")
+        turns,pans={},{}
+        uis.TouchRotate:Connect(function(points,angle,rate,phase,processed)
+            table.insert(turns,{#points,angle,rate,phase,processed})
+        end)
+        uis.TouchPan:Connect(function(points,offset,rate,phase,processed)
+            table.insert(pans,{#points,offset,rate,phase,processed})
+        end)
+    "#).exec()?;
+    input::action(&lua,&ctx,&json!([
+        {"phase":"begin","input_type":"Touch","input_id":"a","position":[90,100,0]},
+        {"phase":"change","input_type":"Touch","input_id":"a","position":[100,100,0]},
+        {"phase":"begin","input_type":"Touch","input_id":"b","position":[90,110,0],"processed":true},
+        {"phase":"change","input_type":"Touch","input_id":"b","position":[90,90,0]},
+        {"phase":"end","input_type":"Touch","input_id":"b"},
+        {"phase":"change","input_type":"Touch","input_id":"a","position":[102,100,0]},
+        {"phase":"cancel","input_type":"Touch","input_id":"a"},
+        {"phase":"begin","input_type":"Touch","input_id":"c","position":[0,0,0]},
+        {"phase":"change","input_type":"Touch","input_id":"c","position":[0,1,0]},
+        {"phase":"end","input_type":"Touch","input_id":"c"}
+    ]))?;
+    scheduler::step(&lua,&sched,Instant::now(),Duration::from_millis(100));
+    lua.load(r#"
+        local s=Enum.UserInputState
+        assert(#turns==3 and turns[1][4]==s.Begin and turns[1][2]==0)
+        assert(turns[2][1]==2 and turns[2][2]==90 and turns[2][3]==4500 and turns[2][5])
+        assert(turns[3][4]==s.End and turns[3][2]==90)
+        assert(#pans==6 and pans[1][4]==s.Begin and pans[1][3]==Vector2.new(500,0))
+        assert(pans[2][1]==2 and pans[2][2]==Vector2.new(10,-10) and pans[2][5])
+        assert(pans[3][1]==1 and pans[3][2]==Vector2.new(12,-10))
+        assert(pans[4][4]==s.Cancel and pans[4][3].Magnitude==0)
+        assert(pans[5][2]==Vector2.new(0,1) and not pans[5][5])
+        assert(pans[6][4]==s.End)
+    "#).exec()
+}
+
+#[test]
 fn pinch_reports_distance_ratio_velocity_and_device_cancellation() -> mlua::Result<()> {
     let lua=Lua::new();
     let ctx=fixture();
