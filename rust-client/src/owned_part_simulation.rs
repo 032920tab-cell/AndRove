@@ -1457,10 +1457,14 @@ mod scene_cache_tests {
     #[test]
     fn owned_coupled_drives_share_scripted_force_and_torque_on_first_step() {
         let parents = HashMap::from([("Part".into(),"BasePart".into()),
+            ("RocketPropulsion".into(),"BodyMover".into()),
             ("AngularVelocity".into(),"Constraint".into()),("LinearVelocity".into(),"Constraint".into()),
             ("BodyThrust".into(),"BodyMover".into()),("BodyForce".into(),"BodyMover".into())]);
         for (source,socket) in [("1:1","a"),("1:2","b")] {
-            for world in [false,true] {
+            for (class,reacts) in [("BodyThrust",true),("BodyForce",true),
+                ("RocketPropulsion",true),("RocketPropulsion",false)] {
+                if !reacts && source != "1:2" { continue; }
+                let rocket = class == "RocketPropulsion";
                 let store = created(json!([
                     {"id":"ws","class_name":"Workspace","properties":{"Gravity":0.}},
                     {"id":"1:1","class_name":"Part","parent":"ws","received_creation_complete":true,
@@ -1471,14 +1475,16 @@ mod scene_cache_tests {
                     {"id":"b","class_name":"Attachment","parent":"1:2","received_creation_complete":true,"properties":{}},
                     {"id":"linear","class_name":"LinearVelocity","parent":"ws","received_creation_complete":true,
                         "properties":{"Attachment0":{"$ref":"a"},"Attachment1":{"$ref":"b"},"RelativeTo":1,
-                            "ForceLimitsEnabled":false,"ReactionForceEnabled":true,"VectorVelocity":{"$vector3":[0,0,0]}}},
+                            "ForceLimitsEnabled":false,"ReactionForceEnabled":reacts,"VectorVelocity":{"$vector3":[0,0,0]}}},
                     {"id":"angular","class_name":"AngularVelocity","parent":"ws","received_creation_complete":true,
                         "properties":{"Attachment0":{"$ref":"a"},"Attachment1":{"$ref":"b"},"RelativeTo":1,
-                            "MaxTorque":10000.,"ReactionTorqueEnabled":true,"AngularVelocity":{"$vector3":[0,0,0]}}},
-                    {"id":"push","class_name":if world {"BodyForce"} else {"BodyThrust"},"parent":source,
-                        "properties":{"Force":{"$vector3":[480,0,0]},"Location":{"$vector3":[0,1,0]}}},
+                            "MaxTorque":10000.,"ReactionTorqueEnabled":reacts,"AngularVelocity":{"$vector3":[0,0,0]}}},
+                    {"id":"push","class_name":class,"parent":source,
+                        "properties":{"Force":{"$vector3":[480,0,0]},"Location":{"$vector3":[0,1,0]},
+                            "Active":true,"TargetOffset":{"$vector3":[100,0,0]},"MaxThrust":480,
+                            "TurnP":100000,"MaxTorque":{"$vector3":[0,480,0]}}},
                     {"id":"spin","class_name":"Torque","parent":"ws","received_creation_complete":true,
-                        "properties":{"Enabled":world,"Attachment0":{"$ref":socket},"RelativeTo":2,"Torque":{"$vector3":[0,0,-480]}}}
+                        "properties":{"Enabled":class=="BodyForce","Attachment0":{"$ref":socket},"RelativeTo":2,"Torque":{"$vector3":[0,0,-480]}}}
                 ]));
                 let view = store.view();
                 let mut owner = OwnedPartPoses::default();
@@ -1490,10 +1496,12 @@ mod scene_cache_tests {
                 owner.advance(&view,&parents,9,true,0.);
                 let step = owner.advance(&view,&parents,9,true,1./240.);
                 assert_eq!(step.parts.len(),2,"{:?}",owner.simulation.skipped);
-                // Impulses +2 and -2 shared by total mass 6 and inertia 4.
+                // One-way followers add no mass or inertia to the reference.
+                let speed = if reacts { 1./3. } else { 0.5 };
+                let spin = if reacts { -0.5 } else { -0.75 };
                 for p in step.parts {
-                    assert!((p.linear[0]-1./3.).abs()<1e-8 && (p.angular[2]+0.5).abs()<1e-8,
-                        "source={source} world={world}: {p:?}");
+                    assert!((p.linear[0]-speed).abs()<1e-8 && (p.angular[if rocket {1} else {2}]-spin).abs()<1e-8,
+                        "source={source} class={class} reacts={reacts}: {p:?}");
                 }
             }
         }

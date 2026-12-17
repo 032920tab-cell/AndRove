@@ -708,7 +708,7 @@ fn solve(
         if !coupled(index) {
             // Read-only followers need the upcoming velocity, but the
             // reference still integrates its own forces continuously.
-            if !scripted_load && loads.water.is_none() && loads.air.is_none() { continue; }
+            if !scripted_load && loads.water.is_none() && loads.air.is_none() && loads.rockets.is_empty() { continue; }
             if drives.iter().any(|&(row,_,j,reacts)| {
                 // LineForce samples separation only, never relative velocity.
                 !reacts && j==index && !matches!(&row.alignment,Some(scene::Alignment::Position(d))
@@ -733,6 +733,24 @@ fn solve(
     } else { vec![false;members.len()] };
     let duration = dt;
     let mut followers = Vec::new();
+    let mut powered = Vec::new();
+    let mut rocket_impulses = Vec::new();
+    for (i, member) in members.iter_mut().enumerate() {
+        let rockets = &mut member.solved.loads.rockets;
+        if rockets.is_empty() { continue; }
+        if coupled(i) {
+            // Spend the impulse before joint projection, never again during
+            // swept flight or when replaying a partial flight after impact.
+            for rocket in std::mem::take(rockets) {
+                let target = if let Some((id, offset)) = &rocket.follow {
+                    let j = rows.iter().zip(links).find_map(|(row,&(a,b))|
+                        (a == i && row.second == *id).then_some(b)).ok_or("rocket_target_unavailable")?;
+                    Some((j,*offset))
+                } else { None };
+                powered.push((i,rocket,target));
+            }
+        }
+    }
     for (i, member) in members.iter().enumerate() {
         for (k, rocket) in member.solved.loads.rockets.iter().enumerate() {
             if let Some((target,offset)) = &rocket.follow {
@@ -805,13 +823,34 @@ fn solve(
         for &(index,_,_,jointed,lift) in &water {
             if jointed { members[index].solved.frame.linear[1]+=lift; }
         }
+        for (index,rocket,target) in &mut powered {
+            *failed = *index;
+            if let Some((j,offset)) = *target {
+                let origin = members[j].solved.frame.position;
+                rocket.goal = std::array::from_fn(|a| origin[a]+offset[a]);
+            }
+            let m = &mut members[*index];
+            let Solved {frame,loads,..} = &mut m.solved;
+            // Steering sees free fall, but flight still integrates gravity.
+            frame.linear[1] -= m.gravity*h;
+            rocket.apply(frame,m.mass,(m.inverse,loads.inverse_tensor()),duration-dt,h,&mut rocket_impulses)?;
+            frame.linear[1] += m.gravity*h;
+        }
         for (index,linear,angular) in &mut previews {
-            let Solved {frame,loads,..} = &mut members[*index].solved;
+            let m = &mut members[*index];
+            let Solved {frame,loads,..} = &mut m.solved;
             *linear = frame.linear;
             *angular = frame.angular;
             let mut a = loads.acceleration;
             let spin = loads.moments_at(&frame.rotation,duration-dt,h,&mut a);
             apply_drive_load(frame,h,a,loads.local_linear,spin);
+            for rocket in &loads.rockets {
+                *failed = *index;
+                frame.linear[1] -= m.gravity*h;
+                rocket.apply(frame,loads.mass,(loads.inverse_moments,loads.inverse_tensor()),
+                    duration-dt,h,&mut rocket_impulses)?;
+                frame.linear[1] += m.gravity*h;
+            }
         }
         old.fill([0.; 3]);
         for pass in 0..96 {
