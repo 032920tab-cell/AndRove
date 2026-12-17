@@ -60,6 +60,16 @@ impl Contact {
     fn action_key(&self)->&str {
         button_key(&self.input_type).unwrap_or(&self.key)
     }
+
+    fn cancel(&self, identity:&str)->Json {
+        let mut event=json!({"phase":"cancel","input_type":self.input_type});
+        if self.input_type=="Keyboard" || gamepads::slot(&self.input_type).is_some() {
+            event["key_code"]=json!(self.key);
+        } else if let Some((_,id))=identity.split_once(':') {
+            event["input_id"]=json!(id);
+        }
+        event
+    }
 }
 
 #[derive(Default)]
@@ -68,6 +78,9 @@ struct InputState {
     navigation_gamepads: u8,
     gamepads: BTreeMap<u8, gamepads::Pad>,
     contacts: BTreeMap<String, Contact>,
+    // A device can report its physical release after focus cancellation.
+    // Only tolerate releases for known cancelled identities, never stray ends.
+    cancelled_contacts: std::collections::VecDeque<String>,
     continuous: BTreeMap<String, String>,
     last_type: String,
     preferred: String,
@@ -486,6 +499,12 @@ fn action_with_origin(
     action: &Json,
     synthetic: bool,
 ) -> mlua::Result<()> {
+    dispatch_batch(lua,ctx,action,synthetic,true)
+}
+
+// The focus event already represents these releases on a recording. Do not
+// record them again before the batch containing the original press.
+fn dispatch_batch(lua:&Lua,ctx:&WorldRef,action:&Json,synthetic:bool,record:bool)->mlua::Result<()> {
     if action
         .get("kind")
         .and_then(Json::as_str)
@@ -704,6 +723,12 @@ fn action_with_origin(
                 return Err(mlua::Error::RuntimeError("input is already pressed".into()));
             }
             if !continuous && state_name != "Begin" && !s.contacts.contains_key(&identity) {
+                if matches!(state_name.as_str(),"End"|"Cancel") {
+                    if let Some(i)=s.cancelled_contacts.iter().position(|k|k==&identity) {
+                        s.cancelled_contacts.remove(i);
+                        continue;
+                    }
+                }
                 return Err(mlua::Error::RuntimeError(
                     "input must begin before change or end".into(),
                 ));
@@ -795,7 +820,16 @@ fn action_with_origin(
                 }
             } else if stick || state_name == "End" || state_name == "Cancel" {
                 s.contacts.remove(&identity);
+                if !stick && state_name=="Cancel" {
+                    if s.cancelled_contacts.len()>=MAX_HELD {s.cancelled_contacts.pop_front();}
+                    s.cancelled_contacts.push_back(identity);
+                }
             } else {
+                if state_name=="Begin" {
+                    if let Some(i)=s.cancelled_contacts.iter().position(|k|k==&identity) {
+                        s.cancelled_contacts.remove(i);
+                    }
+                }
                 let (order,previous) = if let Some(contact) = s.contacts.get(&identity) {
                     (contact.order,contact.pressure)
                 } else {
@@ -899,6 +933,7 @@ fn action_with_origin(
             super::signals::fire(lua, ctx, &sid, "WindowFocused", MultiValue::new())?;
         }
         if input_type == "Focus" && matches!(state_name.as_str(), "End" | "Cancel") {
+            cancel_devices(lua,ctx,|_|true,false)?;
             super::signals::fire(lua, ctx, &sid, "WindowFocusReleased", MultiValue::new())?;
         }
         if input_type == "Touch" {
@@ -1017,7 +1052,48 @@ fn action_with_origin(
                 .unwrap_or(false),
         )?;
     }
-    record_input_events(lua, events)?;
+    if record {record_input_events(lua, events)?;}
+    Ok(())
+}
+
+fn cancel_devices(lua:&Lua,ctx:&WorldRef,disabled:impl Fn(&str)->bool,record:bool)->mlua::Result<()> {
+    let data=state(lua)?;
+    let mut pending=Vec::new();
+    let gui_target;
+    {
+        let mut s=data.borrow_mut();
+        for (identity,c) in &s.contacts {
+            let device=match c.input_type.as_str() {
+                "Touch"=>"TouchEnabled",
+                "Keyboard"=>"KeyboardEnabled",
+                name if button_key(name).is_some()=>"MouseEnabled",
+                _=>"GamepadEnabled",
+            };
+            if disabled(device) { pending.push(c.cancel(identity)); }
+        }
+        if disabled("GamepadEnabled") {
+            for (slot,pad) in &s.gamepads {
+                for (i,xy) in pad.sticks.iter().enumerate() {
+                    if *xy!=[0.;2] {
+                        pending.push(json!({"input_type":format!("Gamepad{}",slot+1),
+                            "key_code":format!("Thumbstick{}",i+1),"phase":"cancel","position":[0,0,0]}));
+                    }
+                }
+            }
+        }
+        gui_target=if disabled("MouseEnabled") {
+            s.frame_delta=[0.;2];
+            s.gui_pointer_target.clone()
+        } else {None};
+    }
+    if let Some(target)=gui_target {
+        pointer_action(lua,ctx,&json!({"kind":"pointer_cancel","id":target}))?;
+    }
+    while !pending.is_empty() {
+        let rest=pending.split_off(pending.len().min(MAX_BATCH));
+        dispatch_batch(lua,ctx,&Json::Array(pending),true,record)?;
+        pending=rest;
+    }
     Ok(())
 }
 
@@ -2399,16 +2475,10 @@ fn stop_playback(lua: &Lua, ctx: &WorldRef, id: &str, completed: bool) -> mlua::
         }
     }
     for (identity, contact) in owned {
-        if !state(lua)?.borrow().contacts.contains_key(&identity) {
+        if !state(lua)?.borrow().contacts.get(&identity).is_some_and(|current|current.id==contact.id) {
             continue;
         }
-        let mut event = json!({"phase":"cancel","input_type":contact.input_type});
-        if contact.input_type == "Keyboard" {
-            event["key_code"] = json!(contact.key);
-        }
-        if contact.input_type == "Touch" {
-            event["input_id"] = json!(identity.strip_prefix("Touch:").unwrap_or(&identity));
-        }
+        let event=contact.cancel(&identity);
         let _ = action(lua, ctx, &json!({"events":[event]}));
     }
     if completed {
@@ -4415,14 +4485,9 @@ pub fn update_capabilities(lua: &Lua, patch: &Json) -> mlua::Result<()> {
     }
     let disconnect = object.get("GamepadEnabled") == Some(&Json::Bool(false))
         && !current.gamepads.is_empty();
-    let mut cancelled=Vec::new();
-    if object.get("TouchEnabled")==Some(&Json::Bool(false)) {
-        for id in current.contacts.keys().filter_map(|s|s.strip_prefix("Touch:")) {
-            cancelled.push(json!({"input_type":"Touch","input_id":id,"phase":"cancel"}));
-        }
-    }
     drop(current);
-    if changed.is_empty() && !disconnect && cancelled.is_empty() {
+    let disabled=|device:&str|object.get(device)==Some(&Json::Bool(false));
+    if changed.is_empty() && !disconnect && !["TouchEnabled","KeyboardEnabled","MouseEnabled"].into_iter().any(disabled) {
         return Ok(());
     }
     let Some(ctx) = lua.app_data_ref::<std::rc::Weak<RefCell<world::World>>>()
@@ -4432,11 +4497,9 @@ pub fn update_capabilities(lua: &Lua, patch: &Json) -> mlua::Result<()> {
     let Some(service) = ctx.borrow().services.get("UserInputService").cloned() else {
         return Ok(());
     };
+    cancel_devices(lua,&ctx,disabled,true)?;
     if disconnect {
         gamepads::disconnect_all(lua, &ctx, &service)?;
-    }
-    if !cancelled.is_empty() {
-        action_with_origin(lua,&ctx,&Json::Array(cancelled),true)?;
     }
     for key in changed {
         world::emit_property_changed_direct(lua, &ctx, &service, key)?;

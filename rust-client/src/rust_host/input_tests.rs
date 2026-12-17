@@ -37,6 +37,65 @@ fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<SchedulerRef> {
 }
 
 #[test]
+fn device_disable_is_selective_and_focus_loss_releases_remaining_controls() -> mlua::Result<()> {
+    let lua=Lua::new();
+    let ctx=fixture();
+    let sched=Rc::new(RefCell::new(Scheduler::new()));
+    scheduler::install(&lua,&sched)?;
+    crate::rust_host::install_bindings(&lua,&ctx)?;
+    input::update_capabilities(&lua,&json!({"GamepadEnabled":true,"TouchEnabled":true}))?;
+    lua.load(r#"
+        uis=game:GetService("UserInputService")
+        local function bind(kind,key)
+            local a=Instance.new("InputAction",game)
+            a.Type=kind
+            Instance.new("InputBinding",a).KeyCode=key
+            return a
+        end
+        local t,k=Enum.InputActionType,Enum.KeyCode
+        walk=bind(t.Bool,k.W)
+        click=bind(t.Bool,k.MouseLeftButton)
+        jump=bind(t.Bool,k.ButtonA)
+        aim=bind(t.Direction2D,k.Thumbstick1)
+        finger=bind(t.ViewportPosition,k.TouchPosition)
+        cancels=0
+        uis.InputEnded:Connect(function(obj)
+            if obj.UserInputState==Enum.UserInputState.Cancel then cancels+=1 end
+        end)
+    "#).exec()?;
+    input::action(&lua,&ctx,&json!([
+        {"phase":"begin","input_type":"Keyboard","key_code":"W"},
+        {"phase":"begin","input_type":"MouseButton1","input_id":"mouse:1"},
+        {"phase":"begin","input_type":"Gamepad1","key_code":"ButtonA"},
+        {"phase":"change","input_type":"Gamepad1","key_code":"Thumbstick1","position":[1,0,0]},
+        {"phase":"begin","input_type":"Touch","input_id":"touch:1","position":[20,10,0]}
+    ]))?;
+    lua.load("assert(walk:GetState() and click:GetState() and jump:GetState() and aim:GetState().X==1)").exec()?;
+    input::update_capabilities(&lua,&json!({"KeyboardEnabled":false}))?;
+    lua.load("assert(not walk:GetState() and click:GetState() and jump:GetState() and finger:GetState().X==20)").exec()?;
+    input::update_capabilities(&lua,&json!({"MouseEnabled":false}))?;
+    lua.load("assert(not click:GetState() and jump:GetState())").exec()?;
+    input::action(&lua,&ctx,&json!([{"phase":"end","input_type":"Focus"}]))?;
+    scheduler::step(&lua,&sched,Instant::now(),Duration::from_millis(100));
+    lua.load(r#"
+        assert(not jump:GetState() and aim:GetState().Magnitude==0 and finger:GetState().Magnitude==0)
+        assert(uis:GetGamepadConnected(Enum.UserInputType.Gamepad1))
+        assert(cancels==5,tostring(cancels))
+    "#).exec()?;
+    input::update_capabilities(&lua,&json!({"KeyboardEnabled":true}))?;
+    input::action(&lua,&ctx,&json!([
+        {"phase":"begin","input_type":"Focus"},
+        {"phase":"end","input_type":"Keyboard","key_code":"W"},
+        {"phase":"end","input_type":"Touch","input_id":"touch:1"},
+        {"phase":"begin","input_type":"Keyboard","key_code":"W"}
+    ]))?;
+    assert!(input::action(&lua,&ctx,&json!([
+        {"phase":"end","input_type":"Keyboard","key_code":"A"}
+    ])).is_err());
+    lua.load("assert(walk:GetState())").exec()
+}
+
+#[test]
 fn touch_gestures_distinguish_taps_swipes_holds_and_cancel() -> mlua::Result<()> {
     let lua=Lua::new();
     let ctx=fixture();
