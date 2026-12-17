@@ -1469,14 +1469,7 @@ fn resolve_snapshot_parts(
     }
     // A newer motion update supersedes the creation velocity. Never copy
     // a discarded movement packet's speed onto a reliable teleport.
-    let packet_velocity = || {
-        if let Some(decoded) = frame.get("decoded_velocities").filter(|v| !v.is_null()) {
-            return received_vector_ref(decoded.get(0));
-        }
-        if frame.get("velocity_mode").is_some_and(|mode| mode != "compact") { return None; }
-        let pair = frame.get("packed_velocities")?.as_array().filter(|v| v.len() == 2)?;
-        rove_client_core::physics::compact_velocity(&pair[0])
-    };
+    let packet_velocity = || crate::owned_part_poses::packet_component(&frame, 0).ok();
     let explicit_velocity = || read_node_assembly_linear_velocity(&root_node);
     let velocity = if !cframe_won
         && root_node.latest_key("AssemblyLinearVelocity", "ReplicationPV") == "ReplicationPV"
@@ -1840,8 +1833,8 @@ impl SurfaceMotion {
     fn read(view: &WorldView, node: &ReadOnlyNode, origin: [f64; 3], center: Option<[f64; 3]>) -> Self {
         let created = node.created_sequence().unwrap_or(0);
         let revision = |key: &str| node.metadata_u64("property_revisions", key).unwrap_or(created);
-        let pv = node.has_property("ReplicationPV")
-            .then(|| crate::owned_part_poses::base_velocities(view, node).ok()).flatten();
+        let pv = node.property("ReplicationPV");
+        let decoded = |index| crate::owned_part_poses::packet_component(pv.as_ref()?, index).ok();
         // Select each component independently: changing spin must not
         // restore an older linear velocity from the same physics packet.
         let component = |modern, legacy, decoded: Option<[f64; 3]>| {
@@ -1856,8 +1849,8 @@ impl SurfaceMotion {
             }
             (decoded.unwrap_or([0.;3]),false)
         };
-        let (linear,at_part) = component("AssemblyLinearVelocity","Velocity",pv.map(|v| v.0));
-        let (spin,_) = component("AssemblyAngularVelocity","RotVelocity",pv.map(|v| v.1));
+        let (linear,at_part) = component("AssemblyLinearVelocity","Velocity",decoded(0));
+        let (spin,_) = component("AssemblyAngularVelocity","RotVelocity",decoded(1));
         // Legacy Velocity is already evaluated at the part, not the assembly COM.
         let center = if at_part { origin } else {
             center.or_else(|| received_vector(node.property("AssemblyCenterOfMass"))).unwrap_or_else(|| {
@@ -5919,6 +5912,36 @@ mod tests {
             for _ in 0..10 {
                 assert!(!sim.step_once([0.; 3], Some(50.), None).unwrap());
                 assert_eq!([sim.state.velocity[0], sim.state.velocity[2]], [4., -6.]);
+            }
+        }
+    }
+
+    #[test]
+    fn partial_motion_packets_keep_the_valid_conveyor_or_turntable_component() {
+        use serde_json::json;
+        for (packed, expected) in [
+            (json!([[64,0x7ff00000u32],[0,12]]), [8.,0.,0.]),
+            (json!([[0,12],[32,0x7ff00]]), [0.,0.,-6.]),
+        ] {
+            let mut world = received_world(7.);
+            world.apply_delta(&json!({"version":1,"delta":true,"sequence":11,"actions":[
+                {"kind":"set","sequence":11,"id":"1:7","fields":{
+                    "AssemblyCenterOfMass":[-3,0,0],
+                    "ReplicationPV":{"position":[0,-0.5,0],"rotation":1,"packed_velocities":packed}}}
+            ]})).unwrap();
+            let view = world.view();
+            let floor = view.read_only_node("1:7").unwrap();
+            let motion = SurfaceMotion::received(&view, &floor, [0.,-0.5,0.]).unwrap();
+            assert_eq!(motion.at([0.;3]), expected);
+            let mut prediction = LocalPrediction::default();
+            let parents = test_parents();
+            for t in [1.,1.1] {
+                let frame = prediction.advance(&view,&parents,"1:2",42,7,true,&[],t).unwrap().unwrap();
+                assert!(frame.grounded);
+                if t > 1. {
+                    assert!((frame.velocity[0].hypot(frame.velocity[2]) -
+                        expected[0].hypot(expected[2])).abs() < 1e-6);
+                }
             }
         }
     }

@@ -43,6 +43,28 @@ fn reject(world: &WorldStore, command: Value, reason: &str) {
 }
 
 #[test]
+fn partial_motion_requires_only_the_unsupplied_component() {
+    let mut store = world();
+    for (seq, fields, expected) in [
+        (11, json!({"ReplicationPV":{"packed_velocities":[[32,0x7ff00000u32],[0,12]]}}), None),
+        (12, json!({"AssemblyAngularVelocity":[0,4,0]}), Some((2.,4.))),
+        (13, json!({"ReplicationPV":{"packed_velocities":[[0,12],[16,0x7ff00]]}}), None),
+        (14, json!({"AssemblyLinearVelocity":[5,0,0]}), Some((5.,1.))),
+        (15, json!({"ReplicationPV":{"decoded_velocities":[[6,0,0]]}}), None),
+        (16, json!({"RotVelocity":[0,7,0]}), Some((6.,7.))),
+        (17, json!({"ReplicationPV":{"decoded_velocities":[[6,0,0],[0,7,0],[8,0,0]]}}), None),
+    ] {
+        store.apply_delta(&json!({"version":1,"delta":true,"sequence":seq,"actions":[
+            {"kind":"set","sequence":seq,"id":"1:7","fields":fields}
+        ]})).unwrap();
+        let view = store.view();
+        let node = view.read_only_node("1:7").unwrap();
+        let result = velocities(&view, &node).map(|(v,w,_)| (v[0],w[1]));
+        assert_eq!(result, expected.ok_or("received_velocity_invalid"), "sequence {seq}");
+    }
+}
+
+#[test]
 fn motion_components_follow_independent_receipts() {
     let mut store = world();
     for (seq, fields, speed, spin) in [

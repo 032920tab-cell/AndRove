@@ -517,57 +517,44 @@ pub(crate) fn velocities(
     if let (Some(linear), Some(angular)) = (linear, angular) {
         return Ok((linear, angular, "received_velocity_properties"));
     }
-    let (base_linear, base_angular, source) = base_velocities(view, node)?;
-    Ok((linear.unwrap_or(base_linear), angular.unwrap_or(base_angular),
-        if linear.is_some() || angular.is_some() { "mixed_velocity_sources" } else { source }))
-}
-
-pub(crate) fn base_velocities(
-    view: &WorldView,
-    node: &rove_client_core::world::ReadOnlyNode,
-) -> Result<([f64; 3], [f64; 3], &'static str), &'static str> {
-    if let Some(pv) = node.property("ReplicationPV") {
-        let pv = pv.get("$cframe").unwrap_or(&pv);
-        if let Some(v) = pv
-            .get("decoded_velocities")
-            .and_then(Value::as_array)
-            .filter(|v| v.len() == 2)
-        {
-            return Ok((
-                vector(&v[0]).ok_or("received_velocity_invalid")?,
-                vector(&v[1]).ok_or("received_velocity_invalid")?,
-                "received_replication_pv",
-            ));
-        }
-        if pv.get("velocity_mode").is_some_and(|v| v != "compact") {
-            return Err("received_velocity_format_unsupported");
-        }
-        let v = pv["packed_velocities"]
-            .as_array()
-            .filter(|v| v.len() == 2)
-            .ok_or("received_velocity_unavailable")?;
-        return Ok((
-            compact_velocity(&v[0]).ok_or("received_velocity_invalid")?,
-            compact_velocity(&v[1]).ok_or("received_velocity_invalid")?,
-            "received_replication_pv",
-        ));
-    }
-    if !received::constructor_known(view, node.id()) {
+    let pv = node.property("ReplicationPV");
+    if pv.is_none() && !received::constructor_known(view, node.id()) {
         return Err("received_velocity_unavailable");
     }
-    static INITIAL: OnceLock<Value> = OnceLock::new();
-    let catalog = INITIAL.get_or_init(|| {
-        serde_json::from_str(include_str!(
-            "../../runtime/physics-initial-velocities-745.json"
-        ))
-        .expect("pinned initial velocities")
-    });
-    let v = &catalog[node.class_name()];
-    Ok((
-        vector(&v[0]).ok_or("constructor_velocity_unavailable")?,
-        vector(&v[1]).ok_or("constructor_velocity_unavailable")?,
-        "local_constructor_initial_state",
-    ))
+    let missing = |index: usize| {
+        if let Some(packet) = &pv {
+            return packet_component(packet, index);
+        }
+        static INITIAL: OnceLock<Value> = OnceLock::new();
+        let catalog = INITIAL.get_or_init(|| {
+            serde_json::from_str(include_str!("../../runtime/physics-initial-velocities-745.json"))
+                .expect("pinned initial velocities")
+        });
+        vector(&catalog[node.class_name()][index]).ok_or("constructor_velocity_unavailable")
+    };
+    let source = if linear.is_some() || angular.is_some() {
+        "mixed_velocity_sources"
+    } else if pv.is_some() {
+        "received_replication_pv"
+    } else {
+        "local_constructor_initial_state"
+    };
+    Ok((linear.map_or_else(|| missing(0), Ok)?, angular.map_or_else(|| missing(1), Ok)?, source))
+}
+
+pub(crate) fn packet_component(packet: &Value, index: usize) -> Result<[f64; 3], &'static str> {
+    let pv = packet.get("$cframe").unwrap_or(packet);
+    if let Some(decoded) = pv.get("decoded_velocities").filter(|v| !v.is_null()) {
+        return decoded.as_array().filter(|v| v.len() <= 2)
+            .and_then(|v| v.get(index)).and_then(vector)
+            .ok_or("received_velocity_invalid");
+    }
+    if pv.get("velocity_mode").is_some_and(|v| v != "compact") {
+        return Err("received_velocity_format_unsupported");
+    }
+    let packed = pv["packed_velocities"].as_array().filter(|v| v.len() == 2)
+        .and_then(|pair| pair.get(index)).ok_or("received_velocity_unavailable")?;
+    compact_velocity(packed).ok_or("received_velocity_invalid")
 }
 
 #[cfg(test)]
