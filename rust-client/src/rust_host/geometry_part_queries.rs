@@ -1122,6 +1122,33 @@ fn embedded_ball_uses_nearest_hull_plane_and_respects_other_pieces() {
 }
 
 #[test]
+fn embedded_primitives_use_oriented_extent_and_skip_blocked_faces() {
+    let cube = |x: f64| (0..8).map(|i| [
+        x + if i & 1 == 0 { -1. } else { 1. },
+        if i & 2 == 0 { -1. } else { 1. },
+        if i & 4 == 0 { -1. } else { 1. },
+    ]).collect::<Vec<_>>();
+    let single = FixedGeometry::from_hulls(vec![cube(0.)]);
+    let compound = FixedGeometry::from_hulls(vec![cube(0.),cube(2.)]);
+    for shape in 1..=4 {
+        let part = PosedPrimitive {
+            position: [0.85,0.35,0.], rotation: [0.,-1.,0.,1.,0.,0.,0.,0.,1.],
+            size: [0.4,0.6,0.6], shape,
+        };
+        for (target, axis, expected) in [(&single,0,0.45), (&compound,1,0.85)] {
+            let (point,n,depth) = target.primitive_contact(&part).expect("missing hull contact");
+            assert!((n[axis]-1.).abs()<1e-7, "shape {shape}: {n:?}");
+            assert!((point[axis]-1.).abs()<1e-7);
+            assert!((depth-expected).abs()<1e-7, "shape {shape}: {depth}");
+            for (extra, overlaps) in [(-1e-4,true),(1e-4,false)] {
+                let position = add3(part.position,scale3(n,depth+extra));
+                assert_eq!(target.overlaps(&PosedPrimitive { position,..part }), Some(overlaps));
+            }
+        }
+    }
+}
+
+#[test]
 fn owned_compound_mesh_translation_merges_simultaneous_piece_hits() {
     let feet = |half: f64| FixedGeometry::from_hulls([-8.,8.].map(|x| {
         (0..8).map(|i| [x + if i&1==0 {-half} else {half},
@@ -1561,10 +1588,19 @@ impl FixedGeometry {
         if signed.abs() > CONTACT_EPS {
             return Some((scale3(delta, 1. / signed), radius - signed));
         }
+        self.embedded_contact(ball, &body, &mut work).map(|(_, n, depth)| (n, depth))
+    }
+
+    fn embedded_contact(&self, part: &PosedPrimitive, body: &Body, work: &mut usize)
+        -> Option<(V3, V3, f64)>
+    {
+        let center = part.position;
+        let piece = body.piece(0);
+        let sphere = sphere_core(piece);
         // Support distance is zero throughout a solid hull. Recover an
         // outward face, using the same cached triangulation as buoyancy.
         let faces = self.water_faces()?;
-        charge(&mut work, faces.len()).ok()?;
+        charge(work, faces.len()).ok()?;
         let mut best = None;
         let mut limit = f64::INFINITY;
         for &[a,b,c] in faces {
@@ -1573,19 +1609,34 @@ impl FixedGeometry {
             if len <= 1e-12 { continue; }
             let n = scale3(axis, 1. / len);
             let gap = dot3(n, sub3(a, center));
-            let depth = gap.max(0.) + radius;
-            if gap < -CONTACT_EPS || depth >= limit { continue; }
+            if gap < -CONTACT_EPS || gap >= limit { continue; }
+            let extent = sphere.map_or_else(|| {
+                dot3(n, sub3(center, piece.support(scale3(n,-1.))))
+            }, |(_, radius)| radius);
+            let depth = gap.max(0.) + extent;
+            if depth >= limit { continue; }
             // The perpendicular foot must lie on the actual triangle,
             // not its plane extended across a gap between pieces.
             if [(a,b),(b,c),(c,a)].into_iter().any(|(p,q)| {
                 let edge = sub3(q,p);
                 dot3(n, cross(edge, sub3(center,p))) < -CONTACT_EPS * length3(edge)
             }) { continue; }
-            // Reject interior seams, including gaps narrower than the ball.
-            let corrected = add3(center, scale3(n, depth));
-            let (_, clearance) = self.nearest_delta(corrected, &mut work).ok()?;
-            if clearance + CONTACT_EPS < radius { continue; }
-            best = Some((n, depth));
+            // Reject interior seams and gaps too narrow for this orientation.
+            if let Some((_, radius)) = sphere {
+                let corrected = add3(center, scale3(n, depth));
+                let (_, clearance) = self.nearest_delta(corrected, work).ok()?;
+                if clearance + CONTACT_EPS < radius { continue; }
+            } else {
+                // An asymmetric support vertex can miss the finite face.
+                // Require a real transition from overlapping to separated.
+                let shifted = |distance| Self::source(&PosedPrimitive {
+                    position: add3(center, scale3(n, distance)), ..*part
+                });
+                if overlap(&shifted(depth + 1e-6), &self.0, 0., work).ok()?
+                    || !overlap(&shifted((depth - 1e-6).max(0.)), &self.0, 0., work).ok()?
+                { continue; }
+            }
+            best = Some((add3(center,scale3(n,gap)), n, depth));
             limit = depth;
         }
         best
@@ -1634,7 +1685,11 @@ impl FixedGeometry {
         let body = Self::source(part);
         let mut work = 0;
         if !overlap(&body, &self.0, 0., &mut work).ok()? { return None; }
-        let (n, signed) = self.surface_from(part.position, &mut work)?;
+        let (delta, signed) = self.nearest_delta(part.position, &mut work).ok()?;
+        if signed.abs() <= CONTACT_EPS {
+            return self.embedded_contact(part, &body, &mut work);
+        }
+        let n = scale3(delta, 1. / signed);
         let support = body.piece(0).support(scale3(n, -1.));
         let depth = dot3(sub3(part.position, support), n) - signed;
         if depth <= 1e-7 { return None; }
