@@ -2691,6 +2691,11 @@ impl World {
         if self.tolerate_unknown_sets { self.nodes.is_live(id) } else { self.nodes.contains_key(id) }
     }
 
+    pub(super) fn queued_properties(&self, id: &str) -> impl Iterator<Item = (&str, &Json)> {
+        self.pending_sets.by_id.get(id).into_iter().flatten()
+            .map(|(name, update)| (name.as_ref(), update.value.as_ref()))
+    }
+
     pub(super) fn queued_tags(&self, id: &str) -> Option<&Json> {
         Some(self.pending_tags.by_id.get(id)?.get("")?.value.as_ref())
     }
@@ -2933,13 +2938,13 @@ pub fn apply_delta_with_lua(
     };
     let mut state_events = super::humanoid_state::prepare(ctx, actions, Some(starting_sequence))?;
     let mut health_events = super::humanoid_health::prepare(ctx, actions, Some(starting_sequence));
-    let mut property_events =
-        super::property_events::prepare(lua, ctx, actions, Some(starting_sequence));
     let joint_registration =
         super::movement::before_received_joint_poses(lua, ctx, actions, starting_sequence)?;
     let mut early = EarlyFields::default();
     let mut hierarchy_events =
         super::hierarchy_events::prepare_received(lua, ctx, actions, Some(starting_sequence), &mut early)?;
+    let mut property_events =
+        super::property_events::prepare_received(lua, ctx, actions, Some(starting_sequence), &hierarchy_events);
     let mut player_events =
         super::player_lifecycle::prepare(lua, ctx, actions, Some(starting_sequence), shared, &early);
     let mut collection_events =
