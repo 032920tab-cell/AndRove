@@ -12,6 +12,51 @@ local function video(uri)
     if #uri>512 then return nil end
     return read("video",uri)
 end
+local function videoInfo(uri)
+    if type(uri)~="string" or uri=="" then return end
+    local clip=video(uri)
+    if type(clip)~="table" or type(clip.TimeLength)~="number"
+        or not (clip.TimeLength>0 and clip.TimeLength<math.huge) then return end
+    local w,h=clip.Width,clip.Height
+    if type(w)~="number" or type(h)~="number" or w%1~=0 or h%1~=0
+        or w<=0 or h<=0 or w>65535 or h>65535 then return end
+    return clip.TimeLength,Vector2.new(w,h)
+end
+function M.videoAvailable(uri)
+    return videoInfo(uri)~=nil
+end
+function M.syncFrame(o)
+    local cache=state(o)
+    local uri=o.Video
+    local revision=read("media.revision")
+    if cache.key~=uri or cache.revision~=revision then
+        local length,size=videoInfo(uri)
+        local replaced=cache.key~=nil and cache.key~=uri
+        local loaded=length and (replaced or not cache.length)
+        cache.key,cache.revision,cache.length=uri,revision,length
+        if replaced or not length then
+            running(o,false)
+            cache.active=false
+            if replaced then set(o,"TimePosition",0) end
+        end
+        set(o,"Resolution",size or Vector2.zero)
+        set(o,"TimeLength",length or 0)
+        set(o,"IsLoaded",length~=nil)
+        if loaded then fire(o,"Loaded",uri) end
+    end
+    if not cache.length then return false end
+    if o.Playing and not cache.active then
+        running(o,true)
+        cache.active=true
+        if o.TimePosition>=cache.length then set(o,"TimePosition",0) end
+        fire(o,"Played",uri)
+    elseif not o.Playing and cache.active then
+        running(o,false)
+        cache.active=false
+        fire(o,"Paused",uri)
+    end
+    return true
+end
 local function speech(o)
     if #o.Text==0 or #o.Text>512 or #o.VoiceId>512 then return nil end
     return read("speech",o.VoiceId,o.Text)
@@ -111,6 +156,23 @@ end
 
 function M.tick(o,dt)
     local cache=state(o)
+    if o:IsA("VideoFrame") then
+        if not M.syncFrame(o) or not cache.active then return end
+        local t=math.max(0,o.TimePosition)+dt
+        if t<cache.length then
+            set(o,"TimePosition",t)
+        elseif o.Looped then
+            set(o,"TimePosition",t%cache.length)
+            fire(o,"DidLoop",cache.key)
+        else
+            cache.active=false
+            running(o,false)
+            set(o,"TimePosition",cache.length)
+            set(o,"Playing",false)
+            fire(o,"Ended",cache.key)
+        end
+        return
+    end
     local h=cache.haptic
     if h then
         h.position+=dt

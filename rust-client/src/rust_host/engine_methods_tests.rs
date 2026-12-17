@@ -2792,6 +2792,68 @@ fn haptic_waveforms_round_trip_without_sharing_mutable_keys() -> Result<()> {
 }
 
 #[test]
+fn video_frame_uses_host_media_and_tracks_playback_events() -> Result<()> {
+    let (lua, w) = setup()?;
+    let s = scheduler_for(&lua)?;
+    w.borrow_mut().snapshot["client_api"] = serde_json::json!({
+        "video":{"rbxassetid://33":{"Width":2,"Height":1,"TimeLength":1},
+                 "rbxassetid://34":{"Width":0,"Height":1,"TimeLength":1}}
+    });
+    lua.load(r#"
+        f=Instance.new("VideoFrame",workspace)
+        events={}
+        for _,name in {"Loaded","Played","Paused","DidLoop","Ended"} do
+            f[name]:Connect(function(uri) table.insert(events,name..":"..uri) end)
+        end
+        f.Video="rbxassetid://33"
+        local result
+        game:GetService("ContentProvider"):PreloadAsync({f},function(_,s) result=s end)
+        assert(result==Enum.AssetFetchStatus.Success)
+        assert(f.IsLoaded and f.Resolution==Vector2.new(2,1) and f.TimeLength==1)
+        f:Play()
+        f:Play()
+    "#).exec()?;
+    let advance = |dt| -> Result<()> {
+        super::super::playback::step(&lua, &w, dt)?;
+        tick(&lua, &s);
+        Ok(())
+    };
+    advance(0.25)?;
+    lua.load("assert(f.TimePosition==.25); f:Pause()").exec()?;
+    advance(0.5)?;
+    lua.load("assert(f.TimePosition==.25); f.Looped=true; f.Playing=true").exec()?;
+    advance(1.0)?;
+    lua.load("assert(f.TimePosition==.25 and f.Playing); f.Looped=false").exec()?;
+    advance(0.75)?;
+    lua.load(r#"
+        assert(not f.Playing and f.TimePosition==1)
+        assert(#events==6,table.concat(events,","))
+        for i,name in {"Loaded","Played","Paused","Played","DidLoop","Ended"} do
+            assert(events[i]==name..":rbxassetid://33",table.concat(events,","))
+        end
+        f:Play()
+        assert(f.TimePosition==0)
+        f.VideoContent=Content.fromAssetId(34)
+        assert(not f.IsLoaded and f.TimeLength==0 and f.Resolution==Vector2.zero)
+    "#).exec()?;
+    advance(0.5)?;
+    lua.load("assert(f.TimePosition==0 and #events==7)").exec()?;
+    w.borrow_mut().snapshot.patch_client_data(serde_json::Map::from_iter([
+        ("video".into(), serde_json::json!({
+            "rbxassetid://34":{"Width":4,"Height":2,"TimeLength":2}
+        }))
+    ]));
+    super::super::client_data::refresh_video_frames(&lua, &w).unwrap();
+    advance(0.25)?;
+    lua.load(r#"
+        assert(events[8]=="Loaded:rbxassetid://34" and events[9]=="Played:rbxassetid://34")
+        assert(f.TimePosition==.25 and f.Resolution==Vector2.new(4,2))
+        f:Destroy()
+    "#).exec()?;
+    advance(0.5)
+}
+
+#[test]
 fn media_timelines_sample_pause_and_signal_completion() -> Result<()> {
     let (lua, w) = setup()?;
     let s = scheduler_for(&lua)?;

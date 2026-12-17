@@ -122,6 +122,16 @@ fn observed_properties(
     before
 }
 
+pub(super) fn refresh_video_frames(lua: &Lua, ctx: &world::WorldRef) -> Result<(), String> {
+    let frames = ctx.borrow().nodes.class_ids("VideoFrame");
+    for id in frames {
+        if ctx.borrow().nodes.is_live(&id) {
+            super::engine_methods::sync_video_frame(lua, ctx, &id).map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
+}
+
 fn notify_properties(
     lua: &Lua,
     ctx: &world::WorldRef,
@@ -1268,6 +1278,7 @@ impl Runtime {
             w.snapshot.invalidate_media();
             w.snapshot.profile_index = std::rc::Rc::default();
             drop(w);
+            refresh_video_frames(lua, world)?;
             notify_subscriptions(lua, world, subscriptions)?;
             services::notify_social(lua, world, social)?;
             notify_properties(lua, world, before)
@@ -1313,8 +1324,12 @@ impl Runtime {
                 .map(|next| subscription_changes(lua, world, Some(next), None)).unwrap_or_default();
             let mut w = world.borrow_mut();
             w.note_snapshot_write();
+            let video_changed = patch.contains_key("video");
             w.snapshot.patch_client_data(patch);
             drop(w);
+            if video_changed {
+                refresh_video_frames(lua, world)?;
+            }
             notify_subscriptions(lua, world, subscriptions)?;
             services::notify_social(lua, world, social)?;
             notify_properties(lua, world, before)

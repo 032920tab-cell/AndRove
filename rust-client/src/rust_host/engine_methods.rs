@@ -188,6 +188,18 @@ pub(super) fn animated_image_clips(lua: &Lua, ctx: &WorldRef, uri: &str) -> Resu
     module.get::<Function>("playerClips")?.call((provider, id, values::from_json(lua, &data)?)).map(Some)
 }
 
+pub(super) fn sync_video_frame(lua: &Lua, ctx: &WorldRef, id: &str) -> Result<bool> {
+    library(lua, ctx, "Rove.Media", include_str!("media.luau"))?
+        .raw_get::<Function>("syncFrame")?
+        .call(world::instance(lua, ctx, id)?)
+}
+
+pub(super) fn video_available(lua: &Lua, ctx: &WorldRef, uri: &str) -> Result<bool> {
+    library(lua, ctx, "Rove.Media", include_str!("media.luau"))?
+        .raw_get::<Function>("videoAvailable")?
+        .call(uri)
+}
+
 pub(super) fn image_content(lua: &Lua, ctx: &WorldRef, uri: &str) -> Result<Value> {
     library(lua, ctx, "Rove.AssetOperations", include_str!("asset_operations.luau"))?
         .raw_get::<Function>("imageContent")?
@@ -246,6 +258,12 @@ pub(super) fn watch_generator(lua: &Lua, ctx: &WorldRef, id: &str) -> Result<()>
 }
 
 pub(super) fn install(ctx: &WorldRef) {
+    for key in ["IsLoaded", "TimeLength", "Resolution"] {
+        world::register_class_keyed_getter(ctx, "VideoFrame", key, |lua, ctx, id, _| {
+            sync_video_frame(lua, ctx, id)?;
+            Ok(None)
+        });
+    }
     commerce::install(ctx);
     feature_params::install(ctx);
     const FEATURES: &str = include_str!("feature_tables.luau");

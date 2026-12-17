@@ -3564,9 +3564,8 @@ fn ensure_store(lua: &Lua) -> mlua::AppDataRefMut<'_, Store> {
 }
 
 /// VideoFrame:Play and :Pause set Playing (Roblox, checked: with or without
-/// a Video and a parent; Changed fires only when the value changes). Rove
-/// decodes no video, so TimePosition stays where it is and Played/Paused,
-/// which Roblox fires once a video has loaded, do not fire.
+/// a Video and a parent; Changed fires only when the value changes).
+/// The shared media timeline handles both method and property changes.
 fn video_set_playing(lua: &Lua, ctx: &WorldRef, id: &str, playing: bool) -> mlua::Result<MultiValue> {
     if !ctx.borrow().nodes.is_live(id) {
         return Ok(MultiValue::new());

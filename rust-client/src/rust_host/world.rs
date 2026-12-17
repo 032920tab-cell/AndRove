@@ -6301,6 +6301,11 @@ pub(crate) fn emit_property_changed_value(
     key: &str,
     value: Option<&Json>,
 ) -> mlua::Result<()> {
+    if matches!(key, "Playing" | "Video" | "VideoContent")
+        && ctx.borrow().nodes.class_name(id) == Some("VideoFrame")
+    {
+        super::engine_methods::sync_video_frame(lua, ctx, id)?;
+    }
     // A BasePart pose is not a joint/socket edit, a ValueBase payload or
     // a derived property. Avoid repeated class walks and formatting the
     // signal key for each alias. The same two signals still fire in order.
