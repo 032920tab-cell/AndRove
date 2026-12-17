@@ -254,6 +254,7 @@ fn start_blend_expression(lua: &Lua, player: bool, expression: &str) {
         g:SetAttribute("Travel",.25)
         g:SetAttribute("Grounded",true)
         g:SetAttribute("Move",Vector3.zero)
+        g:SetAttribute("Facing",CFrame.new(.25,0,0))
         g:SetAttribute("Stick",Vector2.zero)
         g:SetAttribute("Tint",Color3.new())
         g:SetAttribute("Mode","walk")
@@ -295,6 +296,21 @@ fn start_blend_expression(lua: &Lua, player: bool, expression: &str) {
             movement:Play(0)
         end
     "#).exec().unwrap();
+}
+
+#[test]
+fn graph_frame_inputs_match_luau_transforms() {
+    let (lua,ctx)=setup();
+    start_blend_expression(&lua,false,"Facing.X + math.abs(Facing.LookVector.X)*.5");
+    for (name,x) in [("Idle",0.),("Walk",4.),("Run",12.)] {
+        complete(&lua,name,clip(x));
+    }
+    step(&lua,&ctx,1.);
+    lua.load("assert(joint.Transform.X==1); movement:SetParameter('Facing',CFrame.new(.25,0,0)*CFrame.Angles(0,math.pi/2,0))").exec().unwrap();
+    step(&lua,&ctx,0.);
+    lua.load("assert(math.abs(joint.Transform.X-4)<.001);movement:SetParameter('Facing',nil)").exec().unwrap();
+    step(&lua,&ctx,0.);
+    lua.load("assert(joint.Transform.X==1)").exec().unwrap();
 }
 
 #[test]

@@ -360,7 +360,7 @@ fn inverse(c: &CFrameValue) -> mlua::Result<CFrameValue> {
 fn columns(x: [f64; 3], y: [f64; 3], z: [f64; 3]) -> [f64; 9] {
     [x[0], y[0], z[0], x[1], y[1], z[1], x[2], y[2], z[2]]
 }
-fn euler(x: f64, y: f64, z: f64, yxz: bool) -> mlua::Result<CFrameValue> {
+pub(super) fn euler(x: f64, y: f64, z: f64, yxz: bool) -> mlua::Result<CFrameValue> {
     // Roblox takes NaN and infinite angles too; the result is NaN.
     // G3D Matrix3::fromEulerAnglesXYZ / YXZ: X*Y*Z or Y*X*Z, with
     // float32 angles, sines and cosines.
@@ -1519,7 +1519,7 @@ fn look_frame(at: F3, direction: F3, up: F3) -> CFrameValue {
 }
 /// The 7-number CFrame.new: the quaternion times 1/|q| in float32 (a zero
 /// or non-finite quaternion gives NaN components, as on Roblox).
-fn quat_matrix_new(q: [f32; 4]) -> [f64; 9] {
+pub(super) fn quat_matrix_new(q: [f32; 4]) -> [f64; 9] {
     let [x, y, z, w] = q;
     let inv = 1. / (x * x + y * y + z * z + w * w).sqrt();
     quat_matrix32([(x * inv) as f64, (y * inv) as f64, (z * inv) as f64, (w * inv) as f64])

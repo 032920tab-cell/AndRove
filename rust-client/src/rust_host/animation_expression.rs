@@ -1,5 +1,34 @@
 //! Graph expressions driving numeric inputs. Never run asset text as Luau.
 use super::*;
+use crate::rust_host::cframe::{self, CFrameValue};
+
+#[test]
+fn graph_cframe_math_matches_luau() {
+    let lua = Lua::new();
+    crate::rust_host::cframe::install(&lua).unwrap();
+    crate::rust_host::numeric::install(&lua).unwrap();
+    let defaults = serde_json::Map::new();
+    for expression in [
+        "CFrame.identity.LookVector.Z",
+        "CFrame.new(Vector3.new(1,2,3)).Position.Magnitude",
+        "CFrame.new(Vector3.zero,Vector3.xAxis).LookVector.X",
+        "(CFrame.Angles(0,math.pi/2,0)*Vector3.xAxis).Z",
+        "(CFrame.new(1,2,3)*CFrame.Angles(.5,.1,.2)).UpVector.Y",
+        "(CFrame.Angles(.2,.4,.6)*CFrame.new(1,2,3)).X",
+        "(CFrame.new(2,3,4)-Vector3.one).Y",
+        "(CFrame.new()+Vector3.one).Rotation.RightVector.X",
+    ] {
+        let expected = lua
+            .load(format!("return {expression}"))
+            .eval::<f64>()
+            .unwrap();
+        let actual = Formula::parse(expression, &defaults).and_then(|f| f.evaluate(None));
+        assert!(
+            actual.is_some_and(|x| (x - expected).abs() < 1e-6),
+            "{expression}: {actual:?} vs {expected}"
+        );
+    }
+}
 
 #[test]
 fn vector_graph_inputs_support_components_and_arithmetic() {
@@ -209,6 +238,7 @@ fn graph_math_matches_luau() {
 
 pub(super) struct Formula(Vec<Op>);
 enum Op {
+    Frame(FrameCtor, usize),
     Tuple(Tuple),
     Construct(Kind, bool),
     Member(&'static str),
@@ -241,6 +271,42 @@ struct Parser<'a> {
 }
 
 impl Parser<'_> {
+    fn frame(&mut self, depth: usize) -> Option<()> {
+        if self.keyword("identity") {
+            self.code.push(Op::Frame(FrameCtor::New, 0));
+            return Some(());
+        }
+        let ctor = if self.keyword("new") {
+            FrameCtor::New
+        } else if self.keyword("Angles") || self.keyword("fromEulerAnglesXYZ") {
+            FrameCtor::Angles
+        } else if self.keyword("fromOrientation") || self.keyword("fromEulerAnglesYXZ") {
+            FrameCtor::Orientation
+        } else {
+            return None;
+        };
+        self.eat("(").then_some(())?;
+        let mut n = 0;
+        if !self.eat(")") {
+            loop {
+                if n == 12 {
+                    return None;
+                }
+                self.expr(0, depth + 1)?;
+                n += 1;
+                if !self.eat(",") {
+                    break;
+                }
+            }
+            self.eat(")").then_some(())?;
+        }
+        match (ctor, n) {
+            (_, 3) | (FrameCtor::New, 0 | 1 | 2 | 7 | 12) => self.code.push(Op::Frame(ctor, n)),
+            _ => return None,
+        }
+        Some(())
+    }
+
     fn constructor(&mut self, kind: Kind, depth: usize) -> Option<()> {
         let rgb = kind == Kind::Color && self.keyword("fromRGB");
         if rgb || self.keyword("new") {
@@ -508,6 +574,8 @@ impl Parser<'_> {
             self.eat(")").then_some(())?;
         } else if self.eat("math.") {
             self.math(depth)?;
+        } else if self.eat("CFrame.") {
+            self.frame(depth)?;
         } else if self.eat("Vector3.") {
             self.constructor(Kind::V3, depth)?;
         } else if self.eat("Vector2.") {
@@ -560,7 +628,8 @@ impl Parser<'_> {
                 if !(default.is_number()
                     || default.is_boolean()
                     || default.is_string()
-                    || Tuple::decode(default).is_some())
+                    || Tuple::decode(default).is_some()
+                    || default.get("$cframe").is_some())
                 {
                     return None;
                 }
@@ -568,9 +637,26 @@ impl Parser<'_> {
             });
         }
         while self.eat(".") {
-            let member = ["X", "Y", "Z", "Magnitude", "Unit", "R", "G", "B"]
-                .into_iter()
-                .find(|m| self.keyword(m))?;
+            let member = [
+                "X",
+                "Y",
+                "Z",
+                "Magnitude",
+                "Unit",
+                "R",
+                "G",
+                "B",
+                "Position",
+                "Rotation",
+                "LookVector",
+                "UpVector",
+                "RightVector",
+                "XVector",
+                "YVector",
+                "ZVector",
+            ]
+            .into_iter()
+            .find(|m| self.keyword(m))?;
             self.code.push(Op::Member(member));
             if self.code.len() > 128 {
                 return None;
@@ -676,8 +762,20 @@ impl Formula {
                 }
                 Op::Member(key) => {
                     n -= 1;
-                    let Components(v) = stack[n] else { return None };
-                    v.member(key)?
+                    match &stack[n] {
+                        Components(v) => v.member(key)?,
+                        Frame(f) => f.member(key)?,
+                        _ => return None,
+                    }
+                }
+                Op::Frame(ctor, count) => {
+                    n -= count;
+                    Frame(FrameData::construct(*ctor, &stack[n..n + count])?)
+                }
+                Op::Binary(op) if matches!(stack[n - 2], Frame(_)) => {
+                    n -= 2;
+                    let Frame(f) = &stack[n] else { return None };
+                    f.binary(*op, &stack[n + 1])?
                 }
                 Op::Neg if matches!(stack[n - 1], Components(_)) => {
                     n -= 1;
@@ -732,6 +830,8 @@ impl Formula {
                             use crate::rust_host::numeric::{Color3, Vector2};
                             if let Ok(t) = v.borrow::<Vector2>() {
                                 Components(Tuple(Kind::V2, [t.x as f32, t.y as f32, 0.]))
+                            } else if cframe::is_cframe(&v) {
+                                Frame(FrameData::from_frame(cframe::userdata_value(&v).ok()?)?)
                             } else {
                                 let t = v.borrow::<Color3>().ok()?;
                                 Components(Tuple(Kind::Color, [t.r as f32, t.g as f32, t.b as f32]))
@@ -742,6 +842,12 @@ impl Formula {
                         Value::Nil => match default {
                             Json::String(s) => Text(s.as_bytes()),
                             Json::Bool(b) => Bool(*b),
+                            Json::Object(_) if default.get("$cframe").is_some() => {
+                                Frame(FrameData::from_frame(
+                                    crate::rust_host::movement::cframe_from_json_lenient(default)
+                                        .ok()?,
+                                )?)
+                            }
                             Json::Object(_) => Components(Tuple::decode(default)?),
                             _ => Num(default.as_f64()?),
                         },
@@ -928,8 +1034,111 @@ impl Tuple {
     }
 }
 
+#[derive(Clone, Copy)]
+enum FrameCtor {
+    New,
+    Angles,
+    Orientation,
+}
+
+// Keep only float components, not the wire JSON carried by CFrameValue.
+#[derive(Clone, Copy, PartialEq)]
+struct FrameData([f32; 3], [f32; 9]);
+impl FrameData {
+    fn from_frame(f: CFrameValue) -> Option<Self> {
+        let data = Self(f.position.map(|v| v as f32), f.rotation.map(|v| v as f32));
+        (f.rotation_known && data.0.iter().chain(&data.1).all(|v| v.is_finite())).then_some(data)
+    }
+    fn value(&self) -> CFrameValue {
+        CFrameValue::new(self.0.map(f64::from), self.1.map(f64::from))
+    }
+    fn construct(ctor: FrameCtor, args: &[Scalar]) -> Option<Self> {
+        let vector = |a: &Scalar| match a {
+            Scalar::Components(Tuple(Kind::V3, v)) => Some(*v),
+            _ => None,
+        };
+        let mut numbers = [0.; 12];
+        if args.len() >= 3 {
+            for (s, n) in args.iter().zip(&mut numbers) {
+                *n = s.number()? as f32;
+            }
+        }
+        let pos = [numbers[0], numbers[1], numbers[2]].map(f64::from);
+        let frame = match ctor {
+            FrameCtor::New => match args {
+                [a] => CFrameValue::new(vector(a)?.map(f64::from), cframe::IDENTITY_ROT),
+                [a, b] => CFrameValue::new(
+                    vector(a)?.map(f64::from),
+                    cframe::g3d_look_at(vector(a)?, vector(b)?),
+                ),
+                _ => CFrameValue::new(
+                    pos,
+                    match args.len() {
+                        0 | 3 => cframe::IDENTITY_ROT,
+                        7 => cframe::quat_matrix_new(numbers[3..7].try_into().ok()?),
+                        12 => std::array::from_fn(|i| numbers[i + 3] as f64),
+                        _ => return None,
+                    },
+                ),
+            },
+            _ => cframe::euler(
+                pos[0],
+                pos[1],
+                pos[2],
+                matches!(ctor, FrameCtor::Orientation),
+            )
+            .ok()?,
+        };
+        Self::from_frame(frame)
+    }
+    fn member(&self, key: &str) -> Option<Scalar<'static>> {
+        use Scalar::*;
+        let v = match key {
+            "X" | "Y" | "Z" => {
+                return Some(Num(self.0[(key.as_bytes()[0] - b'X') as usize] as f64))
+            }
+            "Rotation" => return Some(Frame(Self([0.; 3], self.1))),
+            "Position" => self.0,
+            "RightVector" | "XVector" => [self.1[0], self.1[3], self.1[6]],
+            "UpVector" | "YVector" => [self.1[1], self.1[4], self.1[7]],
+            "ZVector" => [self.1[2], self.1[5], self.1[8]],
+            "LookVector" => [-self.1[2], -self.1[5], -self.1[8]],
+            _ => return None,
+        };
+        Some(Components(Tuple(Kind::V3, v)))
+    }
+    fn binary(&self, op: u8, rhs: &Scalar) -> Option<Scalar<'static>> {
+        use Scalar::*;
+        match (op, rhs) {
+            (b'*', Frame(b)) => Some(Frame(Self::from_frame(cframe::compose_roblox(
+                &self.value(),
+                &b.value(),
+            ))?)),
+            (b'*', Components(Tuple(Kind::V3, v))) => {
+                let point = CFrameValue::new(v.map(f64::from), cframe::IDENTITY_ROT);
+                let pos = cframe::compose_roblox(&self.value(), &point).position;
+                Some(Components(Tuple(Kind::V3, pos.map(|n| n as f32))))
+            }
+            (b'+' | b'-', Components(Tuple(Kind::V3, v))) => {
+                let p = std::array::from_fn(|i| {
+                    if op == b'+' {
+                        self.0[i] + v[i]
+                    } else {
+                        self.0[i] - v[i]
+                    }
+                });
+                p.iter()
+                    .all(|n| n.is_finite())
+                    .then_some(Frame(Self(p, self.1)))
+            }
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone)]
 enum Scalar<'a> {
+    Frame(FrameData),
     Components(Tuple),
     Nil,
     Bool(bool),
@@ -952,6 +1161,7 @@ impl Scalar<'_> {
         use Scalar::*;
         match (self, other) {
             (Nil, Nil) => true,
+            (Frame(a), Frame(b)) => a == b,
             (Components(a), Components(b)) => a == b,
             (Bool(a), Bool(b)) => a == b,
             (Num(a), Num(b)) => a == b,
