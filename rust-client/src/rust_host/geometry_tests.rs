@@ -3014,13 +3014,16 @@ fn camera_many_rays_through_dense_opening_keep_late_obstruction() -> mlua::Resul
     let (lua,_) = spatial_test_world(vec![part]);
     lua.load(r#"
         local cam=Instance.new("Camera",workspace)
-        cam.CFrame=CFrame.new(0,0,6)
-        local targets={}
-        for i=1,320 do targets[i]=Vector3.new(i/500,0,-6) end
-        assert(#cam:GetPartsObscuringTarget(targets,{})==0)
-        targets[321]=Vector3.new(-3,0,-6)
-        local hits=cam:GetPartsObscuringTarget(targets,{})
-        assert(#hits==1 and hits[1]==workspace.panel)
+        for _,cf in {CFrame.new(),CFrame.new(1234,-500,240)*CFrame.Angles(0,math.pi/4,0)} do
+            workspace.panel.CFrame=cf
+            cam.CFrame=cf*CFrame.new(0,0,6)
+            local targets={}
+            for i=1,320 do targets[i]=cf:PointToWorldSpace(Vector3.new(i/500,0,-6)) end
+            assert(#cam:GetPartsObscuringTarget(targets,{})==0)
+            targets[321]=cf:PointToWorldSpace(Vector3.new(-3,0,-6))
+            local hits=cam:GetPartsObscuringTarget(targets,{})
+            assert(#hits==1 and hits[1]==workspace.panel)
+        end
     "#).exec()
 }
 

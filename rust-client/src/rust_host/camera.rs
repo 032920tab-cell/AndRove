@@ -2477,7 +2477,7 @@ fn get_parts_obscuring_target(
             }
             let shape = read_part_shape_fast(&w, part_id, kind);
             let mesh = if kind == CamPartKind::Mesh {
-                super::geometry::FixedGeometry::query_mesh(ctx, part_id, &mut mesh_work)?
+                super::geometry::FixedGeometry::camera_mesh(ctx, part_id, &mut mesh_work)?
             } else {
                 None
             };
@@ -2500,7 +2500,7 @@ fn get_parts_obscuring_target(
                     mul_transpose(rot, seg.unit_dir)
                 };
                 let blocked = if let Some(test) = &mut occluder {
-                    test(cam_pos, seg.unit_dir, seg.dist, &mut mesh_work)?
+                    test(local_o, local_d, seg.dist, &mut mesh_work)?
                 } else {
                     ray_primitive_dist(local_o, local_d, half, shape, seg.dist).is_some()
                 };
@@ -2616,12 +2616,12 @@ fn get_largest_cutoff_distance(
                 mul_transpose(rot, unit_dir)
             };
             let mesh = if kind == CamPartKind::Mesh {
-                super::geometry::FixedGeometry::query_mesh(ctx, part_id, &mut mesh_work)?
+                super::geometry::FixedGeometry::camera_mesh(ctx, part_id, &mut mesh_work)?
             } else {
                 None
             };
             let distance = if let Some(mesh) = mesh {
-                mesh.camera_distance(origin, unit_dir, cur_limit, &mut mesh_work)?
+                mesh.camera_distance(local_o, local_d, cur_limit, &mut mesh_work)?
             } else {
                 ray_primitive_dist(local_o, local_d, half, shape, cur_limit)
             };

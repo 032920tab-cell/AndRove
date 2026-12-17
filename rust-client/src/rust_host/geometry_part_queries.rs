@@ -1482,8 +1482,20 @@ impl FixedGeometry {
     }
     pub(in crate::rust_host) fn query_mesh(ctx: &WorldRef, id: &str, work: &mut usize)
         -> mlua::Result<Option<Self>> {
+        Self::query_mesh_at(ctx,id,None,work)
+    }
+
+    // Camera rays already have a local origin and direction. Keep the
+    // mesh in that frame so its index doesn't widen as the part rotates.
+    pub(in crate::rust_host) fn camera_mesh(ctx: &WorldRef, id: &str, work: &mut usize)
+        -> mlua::Result<Option<Self>> {
+        Self::query_mesh_at(ctx,id,Some(CFrameValue::new([0.;3],IDENTITY_ROT)),work)
+    }
+
+    fn query_mesh_at(ctx: &WorldRef, id: &str, pose: Option<CFrameValue>, work: &mut usize)
+        -> mlua::Result<Option<Self>> {
         if !moving_mesh(&ctx.borrow(), id) { return Ok(None); }
-        let body = Body::load(ctx, id, None, None, work)?;
+        let body = Body::load(ctx, id, pose, None, work)?;
         Ok((!matches!(body.geometry, Geometry::Primitive(_))).then_some(Self(body, Default::default())))
     }
 
