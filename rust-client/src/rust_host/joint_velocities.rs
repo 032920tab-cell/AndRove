@@ -195,6 +195,7 @@ fn sample(
         let overlay = Overlay::new(&store,t.graph_source.as_deref(),sources[1],end);
         for (layer,(source, influence, window)) in sources.into_iter().enumerate() {
             let above = overlay.as_ref().filter(|_| layer==0);
+            let base = overlay.as_ref().filter(|_| layer==1).and_then(|o| o.base);
             let parent_times = times;
             if influence == 0. {
                 continue;
@@ -238,6 +239,9 @@ fn sample(
                     continue;
                 };
                 let mask = t.graph_source.as_ref().map_or(1., |g| g.mask_weight(window,b));
+                if base.is_some_and(|clip| clip.poses().channels.binary_search_by(|c| c.path.cmp(&channel.path)).is_ok()) {
+                    continue;
+                }
                 if mask == 0. { continue; }
                 let explicit = t.targets.as_ref().and_then(|m| m.get(b));
                 let targets = if let Some(id) = explicit {
@@ -265,7 +269,11 @@ fn sample(
                     for (k, time) in times.into_iter().enumerate() {
                         if poses[k].is_none() {
                             let (mut pose, weight) = channel.sample(time)?;
-                            let weight = weight * above.map_or(Ok(1.),|o| o.joint(&channel.path,parent_times[k]))?;
+                            if base.is_some() {
+                                let extra = std::mem::replace(&mut pose,identity());
+                                Overlay::delta(&mut pose,&extra,influence)?;
+                            }
+                            let weight = weight * above.map_or(Ok(1.),|o| o.joint(&channel.path,parent_times[k],&mut pose))?;
                             if scale != 1. {
                                 pose = CFrameValue::new(
                                     pose.position.map(|v| v * scale),
@@ -277,7 +285,7 @@ fn sample(
                         let (pose, weight) = poses[k].as_ref().unwrap();
                         samples[index][k].push(Contribution {
                             priority: if t.priority == 1000 { -1 } else { t.priority },
-                            weight: weight * t.weight * influence * mask,
+                            weight: weight * t.weight * (if base.is_some() { 1. } else { influence }) * mask,
                             frame: pose.clone(),
                         });
                     }

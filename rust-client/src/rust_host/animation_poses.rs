@@ -354,6 +354,7 @@ fn rig(
 }
 
 struct Overlay<'a> {
+    base: Option<&'a animation_clip::Clip>,
     graph: &'a animation_parameters::GraphSource,
     clip: &'a animation_clip::Clip,
     window: animation_parameters::ClipWindow,
@@ -368,7 +369,9 @@ impl<'a> Overlay<'a> {
         let graph = graph?;
         if !graph.blend.as_ref()?.overlay || top.1 == 0. { return None; }
         let clip = store.animation_clips.get(top.0)?;
-        Some(Self { graph, clip, window: top.2, influence: top.1, length,
+        let base = graph.blend.as_ref()?.arithmetic.then(|| store.animation_clips.get(&graph.id))
+            .flatten().map(|c| c.as_ref());
+        Some(Self { graph, base, clip, window: top.2, influence: top.1, length,
             full: clip["length"].as_f64()? })
     }
 
@@ -377,22 +380,37 @@ impl<'a> Overlay<'a> {
         self.window.time(t,self.full)
     }
 
-    fn joint(&self, path: &[String], position: f64) -> mlua::Result<f64> {
+    fn delta(frame: &mut CFrameValue, extra: &CFrameValue, amount: f64) -> mlua::Result<()> {
+        let rot = cframe::slerp(cframe::IDENTITY_ROT, extra.rotation, amount)?;
+        let rotation = movement::compose(frame,&CFrameValue::new([0.;3],rot)).rotation;
+        *frame = CFrameValue::new(std::array::from_fn(|i| frame.position[i]+amount*extra.position[i]), rotation);
+        Ok(())
+    }
+
+    fn joint(&self, path: &[String], position: f64, frame: &mut CFrameValue) -> mlua::Result<f64> {
         let poses = self.clip.poses();
         let Ok(i) = poses.channels.binary_search_by(|c| c.path.as_slice().cmp(path)) else {
             return Ok(1.);
         };
-        let (_,weight) = poses.channels[i].sample(self.time(position))?;
-        Ok(1. - self.influence * weight * self.graph.overlay_mask(self.window,&path[path.len()-1]))
+        let (extra,weight) = poses.channels[i].sample(self.time(position))?;
+        let amount = self.influence * weight * self.graph.overlay_mask(self.window,&path[path.len()-1]);
+        if self.base.is_some() {
+            Self::delta(frame,&extra,amount)?;
+            Ok(1.)
+        } else { Ok(1. - amount) }
     }
 
-    fn number(&self, path: &[Rc<str>], position: f64) -> mlua::Result<f64> {
+    fn number(&self, path: &[Rc<str>], position: f64, value: &mut f64) -> mlua::Result<f64> {
         let poses = self.clip.poses();
         let Ok(i) = poses.numbers.binary_search_by(|c| c.path.as_ref().cmp(path)) else {
             return Ok(1.);
         };
-        let (_,weight) = poses.numbers[i].sample(self.time(position))?;
-        Ok(1. - self.influence * weight * self.graph.overlay_mask(self.window,&path[path.len()-3]))
+        let (extra,weight) = poses.numbers[i].sample(self.time(position))?;
+        let amount = self.influence * weight * self.graph.overlay_mask(self.window,&path[path.len()-3]);
+        if self.base.is_some() {
+            *value += extra * amount;
+            Ok(1.)
+        } else { Ok(1. - amount) }
     }
 }
 
@@ -726,6 +744,7 @@ fn plan(ctx: &WorldRef, store: &Store) -> mlua::Result<Plan> {
         let overlay = Overlay::new(&store,graph,samples[1],length.unwrap_or_default());
         for (index,(source, influence, window)) in samples.into_iter().enumerate() {
             let above = overlay.as_ref().filter(|_| index==0);
+            let base = overlay.as_ref().filter(|_| index==1).and_then(|o| o.base);
             if influence == 0. { continue; }
             let Some(clip) = store.animation_clips.get(source) else {
                 continue;
@@ -778,7 +797,13 @@ fn plan(ctx: &WorldRef, store: &Store) -> mlua::Result<Plan> {
                     value
                 });
                 let (mut frame, weight) = channel.sample(time)?;
-                let weight = weight * above.map_or(Ok(1.),|o| o.joint(path,position))?;
+                let influence = if let Some(base) = base {
+                    if base.poses().channels.binary_search_by(|c| c.path.cmp(path)).is_ok() { continue; }
+                    let extra = std::mem::replace(&mut frame,identity());
+                    Overlay::delta(&mut frame,&extra,influence)?;
+                    1.
+                } else { influence };
+                let weight = weight * above.map_or(Ok(1.),|o| o.joint(path,position,&mut frame))?;
                 if scale != 1. {
                     frame = CFrameValue::new(frame.position.map(|v| v * scale), frame.rotation);
                 }
@@ -820,8 +845,13 @@ fn plan(ctx: &WorldRef, store: &Store) -> mlua::Result<Plan> {
                 let property = channel.path.last().unwrap();
                 let mask = graph.map_or(1., |g| g.mask_weight(window, &channel.path[channel.path.len()-3]));
                 if mask == 0. { continue; }
-                let (value, weight) = channel.sample(time)?;
-                let weight = weight * above.map_or(Ok(1.),|o| o.number(&channel.path,position))?;
+                let (mut value, weight) = channel.sample(time)?;
+                let influence = if let Some(base) = base {
+                    if base.poses().numbers.binary_search_by(|c| c.path.cmp(&channel.path)).is_ok() { continue; }
+                    value *= influence;
+                    1.
+                } else { influence };
+                let weight = weight * above.map_or(Ok(1.),|o| o.number(&channel.path,position,&mut value))?;
                 let sample = NumberContribution {
                     priority: if priority == 1000 { -1 } else { priority },
                     value,

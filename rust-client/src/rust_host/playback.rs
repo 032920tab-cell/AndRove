@@ -2380,7 +2380,7 @@ fn fire_animation_frames(
         let [first, second, third] = blend.samples(t.parameters.as_deref());
         if blend.overlay {
             for (id, weight, window) in [first, second] {
-                if weight != 0. {
+                if weight != 0. || blend.arithmetic {
                     if let Some(clip) = clips.get(id) { fire_input(clip,window)?; }
                 }
             }

@@ -152,6 +152,8 @@ struct SecondAxis {
 
 pub(super) struct Blend {
     pub overlay: bool,
+    pub arithmetic: bool,
+    subtract: bool,
     second: Option<Box<SecondAxis>>,
     speeds: Vec<ChildSpeed>,
     pub independent: bool,
@@ -165,7 +167,7 @@ impl Blend {
         let x = self.driver.as_ref().and_then(|f| f.evaluate(params)).unwrap_or(self.position);
         if self.overlay {
             let [(_, base, a), (_, top, b)] = self.stops.as_slice() else { unreachable!() };
-            return [(base,1.,*a),(top,x,*b),("",0.,*b)];
+            return [(base,1.,*a),(top,if self.subtract { -x } else { x },*b),("",0.,*b)];
         }
         if let Some(axis) = &self.second {
             let y = axis.driver.as_ref().and_then(|f| f.evaluate(params)).unwrap_or(axis.position);
@@ -418,9 +420,11 @@ impl LocalGraph {
                     let id = node.attributes.get("AnimationId")?.as_str().filter(|s| !s.is_empty())?;
                     return Some(GraphSource { id: id.to_owned(), rate, factors, masks, root_mask, blend: None, window: ClipWindow::parse(node)?, offset: Default::default() });
                 }
-                ty @ ("Blend1DNode" | "Blend2DNode" | "OverNode") => {
+                ty @ ("Blend1DNode" | "Blend2DNode" | "OverNode" | "AddNode" | "SubtractNode") => {
                     let planar = ty == "Blend2DNode";
-                    let overlay = ty == "OverNode";
+                    let subtract = ty == "SubtractNode";
+                    let arithmetic = subtract || ty == "AddNode";
+                    let overlay = arithmetic || ty == "OverNode";
                     let axis = if planar { "X" } else if overlay { "Weight" } else { "Position" };
                     let mut points = Vec::new();
                     let mut y_driver = None;
@@ -503,7 +507,11 @@ impl LocalGraph {
                             }
                         };
                         let x = if overlay {
-                            match link.name.as_str() { "Base" => 0., "Over" => 1., _ => return None }
+                            match (ty,link.name.as_str()) {
+                                ("OverNode" | "AddNode","Base") | ("SubtractNode","A") => 0.,
+                                ("OverNode","Over") | ("AddNode","Additive") | ("SubtractNode","B") => 1.,
+                                _ => return None,
+                            }
                         } else { link.attributes.get(axis)?.as_f64()? };
                         if planar { points.push([x,link.attributes.get("Y")?.as_f64()?]); }
                         stops.push((x, id, window));
@@ -531,7 +539,7 @@ impl LocalGraph {
                         v.as_str() == Some("Unsynced") || v.as_i64() == Some(1)
                             || v["$enum"]["value"].as_i64() == Some(1)
                     });
-                    let blend = Some(Box::new(Blend { stops, position, driver, independent, speeds, second, overlay }));
+                    let blend = Some(Box::new(Blend { stops, position, driver, independent, speeds, second, overlay, arithmetic, subtract }));
                     return Some(GraphSource { id, rate, factors, masks, root_mask, blend, window, offset: Default::default() });
                 }
                 _ => return None,

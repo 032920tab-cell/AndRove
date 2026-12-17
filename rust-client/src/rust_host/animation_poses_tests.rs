@@ -436,9 +436,9 @@ fn conditional_blend_tracks_live_parameters_and_resets() {
     }
 }
 
-#[test]
-fn over_node_preserves_masked_and_missing_channels_and_both_marker_sources() {
+fn layer_graph(kind: &str) -> (Lua,WorldRef) {
     let (lua,ctx)=setup();
+    lua.globals().set("layerKind",kind).unwrap();
     lua.load(r#"
         local g=Instance.new("AnimationGraphDefinition")
         g:SetAttribute("Gain",.5)
@@ -460,9 +460,9 @@ fn over_node_preserves_masked_and_missing_channels_and_both_marker_sources() {
         local weights=wire(mask,"Mask",nil)
         weights:SetAttribute("Arm",.5)
         weights:SetAttribute("Bone",1)
-        local over=node("OverNode")
-        wire(over,"Over",mask)
-        wire(over,"Base",base)
+        local over=node(layerKind)
+        wire(over,if layerKind=="OverNode" then "Over" elseif layerKind=="AddNode" then "Additive" else "B",mask)
+        wire(over,if layerKind=="SubtractNode" then "A" else "Base",base)
         local expr=Instance.new("AnimationValueNodeDefinition",g)
         expr.NodeType=Enum.AnimationValueNodeType.Expression
         expr:SetAttribute("Expression","Gain")
@@ -476,6 +476,9 @@ fn over_node_preserves_masked_and_missing_channels_and_both_marker_sources() {
     for (name,x) in [("Walk",4.),("Wave",12.)] {
         let mut data=clip(x);
         if name=="Wave" {
+            if kind!="OverNode" {
+                data["keyframes"][1]["poses"][0]["rotation"]=json!([0.,-1.,0.,1.,0.,0.,0.,0.,1.]);
+            }
             for frame in data["keyframes"].as_array_mut().unwrap() {
                 frame["poses"].as_array_mut().unwrap().pop();
             }
@@ -488,6 +491,38 @@ fn over_node_preserves_masked_and_missing_channels_and_both_marker_sources() {
         }
         complete(&lua,name,data);
     }
+    (lua,ctx)
+}
+
+#[test]
+fn arithmetic_layers_apply_signed_motion_and_keep_events_at_zero_gain() {
+    for (kind,sign) in [("AddNode",1.),("SubtractNode",-1.)] {
+        let (lua,ctx)=layer_graph(kind);
+        lua.globals().set("sign",sign).unwrap();
+        let sched=lua.app_data_ref::<scheduler::SchedulerRef>().unwrap().clone();
+        step(&lua,&ctx,1.);
+        lua.load(r#"
+            assert(math.abs(joint.Transform.X-(2+sign*1.5))<.001,tostring(joint.Transform.X))
+            assert(math.abs(joint.Transform.RightVector.Y-sign*math.sin(math.pi/16))<.001)
+            assert(math.abs(bone.Transform.X-1)<.001)
+            joint.Enabled=false
+            animator:ApplyJointVelocities({joint})
+            assert(math.abs(arm.AssemblyLinearVelocity.X-(2+sign*1.5))<.01)
+            joint.Enabled=true
+            movement:SetParameter("Gain",0)
+        "#).exec().unwrap();
+        step(&lua,&ctx,0.5);
+        scheduler::step(&lua,&sched,std::time::Instant::now(),std::time::Duration::from_secs(1));
+        lua.load(r#"
+            assert(table.concat(marks,",")=="Walk,Wave,Walk,Wave",table.concat(marks,","))
+            assert(math.abs(joint.Transform.X-3)<.001)
+        "#).exec().unwrap();
+    }
+}
+
+#[test]
+fn over_node_preserves_masked_and_missing_channels_and_both_marker_sources() {
+    let (lua,ctx)=layer_graph("OverNode");
     let sched=lua.app_data_ref::<scheduler::SchedulerRef>().unwrap().clone();
     let advance=|dt| {
         step(&lua,&ctx,dt);
