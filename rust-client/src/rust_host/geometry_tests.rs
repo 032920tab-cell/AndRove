@@ -3290,6 +3290,45 @@ fn navigation_culls_remote_mesh_faces_before_budgeting_local_walls() -> mlua::Re
 }
 
 #[test]
+fn terrain_mesh_bounds_queries_include_solids_and_respect_gaps() -> mlua::Result<()> {
+    // Leave the center clear even when IsRegion3Empty expands to the 4-stud grid.
+    let (mut vertices, mut faces) = mesh_box([-7.,0.,0.], 1., 0, false);
+    let (right, more) = mesh_box([7.,0.,0.], 1., vertices.len(), false);
+    vertices.extend(right);
+    faces.extend(more);
+    for material in [896, 2048, 1792] {
+        let mut terrain = mesh_part("terrain", "Terrain", &vertices, &faces);
+        terrain["class_name"] = json!("Terrain");
+        terrain["properties"]["CollisionGeometry"]["material"] = json!(material);
+        let (lua, _) = spatial_test_world(vec![terrain]);
+        lua.globals().set("solid", material == 896)?;
+        lua.load(r#"
+            local t,v = workspace.Terrain,Vector3.new
+            local function check(x, expected)
+                local p = v(x,0,0)
+                local half = v(.25,.25,.25)
+                local region = Region3.new(p-half,p+half)
+                local function has(parts)
+                    assert(#parts == (expected and 1 or 0) and parts[1] == (expected and t or nil), x)
+                end
+                has(workspace:GetPartBoundsInRadius(p,.25))
+                has(workspace:GetPartBoundsInBox(CFrame.new(p)*CFrame.Angles(.3,.2,.1),half*2))
+                has(workspace:FindPartsInRegion3(region))
+                assert(workspace:IsRegion3Empty(region) == not expected)
+            end
+            check(-7,solid)
+            check(0,false)
+            check(8.1,solid)
+            check(13,false)
+            local params = OverlapParams.new()
+            params.FilterDescendantsInstances = {t}
+            assert(#workspace:GetPartBoundsInRadius(v(7,0,0),.25,params) == 0)
+        "#).exec()?;
+    }
+    Ok(())
+}
+
+#[test]
 fn terrain_air_mesh_does_not_block_rays_or_sweeps() -> mlua::Result<()> {
     let (lua, _) = spatial_test_world(vec![json!({
         "id":"terrain","class_name":"Terrain","name":"Terrain","parent":"ws",

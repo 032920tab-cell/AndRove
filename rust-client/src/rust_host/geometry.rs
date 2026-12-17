@@ -851,7 +851,7 @@ fn terrain_geometry<'a>(w: &'a world::World, id: &str) -> mlua::Result<std::borr
     if let Some(data) = w.nodes.get(id).and_then(|n| {
         n.local_overrides.get("CollisionGeometry").or_else(|| n.properties.get("CollisionGeometry"))
     }) {
-        if data.get("kind").and_then(Json::as_str) == Some("voxel_grid") {
+        if matches!(data.get("kind").and_then(Json::as_str), Some("voxel_grid" | "triangle_mesh")) {
             return Ok(Cow::Borrowed(data));
         }
     }
@@ -6862,6 +6862,11 @@ pub(crate) mod terrain_voxels {
             return Ok(true);
         }
         if let Ok(data) = terrain_geometry(world, terrain_id) {
+            if data["kind"] == "triangle_mesh" {
+                return part_queries::terrain_mesh_overlap(
+                    ctx, terrain_id, &data, CFrameValue::new(center, IDENTITY_ROT), [eff_r; 3], 0,
+                );
+            }
             if data.get("kind").and_then(Json::as_str) == Some("voxel_grid") {
                 let mut work = 0usize;
                 for cell in voxel_grid_cells(&data, true, Some(query_aabb), &mut work)? {
@@ -6935,6 +6940,9 @@ pub(crate) mod terrain_voxels {
             return Ok(true);
         }
         if let Ok(data) = terrain_geometry(world, terrain_id) {
+            if data["kind"] == "triangle_mesh" {
+                return part_queries::terrain_mesh_overlap(ctx, terrain_id, &data, shape.clone(), ah, 1);
+            }
             if data.get("kind").and_then(Json::as_str) == Some("voxel_grid") {
                 let mut work = 0usize;
                 for cell in voxel_grid_cells(&data, true, Some(query_aabb), &mut work)? {
@@ -6967,6 +6975,13 @@ pub(crate) mod terrain_voxels {
             return Ok(true);
         }
         if let Ok(data) = terrain_geometry(world, terrain_id) {
+            if data["kind"] == "triangle_mesh" {
+                let center = scale3(add3(query_aabb.low, query_aabb.high), 0.5);
+                let half = scale3(sub3(query_aabb.high, query_aabb.low), 0.5);
+                return part_queries::terrain_mesh_overlap(
+                    ctx, terrain_id, &data, CFrameValue::new(center, IDENTITY_ROT), half, 1,
+                );
+            }
             if data.get("kind").and_then(Json::as_str) == Some("voxel_grid") {
                 let mut work = 0usize;
                 for cell in voxel_grid_cells(&data, true, Some(query_aabb), &mut work)? {

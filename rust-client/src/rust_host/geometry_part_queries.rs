@@ -480,6 +480,15 @@ impl Body {
             other => other,
         }
     }
+    fn terrain_mesh(ctx: &WorldRef, id: &str, data: &Json, work: &mut usize) -> mlua::Result<Self> {
+        let raw = data.get("vertices").and_then(Json::as_array)
+            .filter(|v| !v.is_empty() && v.len() <= 65_536)
+            .ok_or_else(|| err("Terrain vertex count is invalid"))?;
+        charge(work, raw.len())?;
+        let vertices = mesh_world_points(ctx, id, raw, data["local_scaled"] == true)?;
+        Self::mesh(vertices, data, [0.; 3], work)
+    }
+
     fn mesh(vertices: Vec<V3>, data: &Json, center: V3, work: &mut usize) -> mlua::Result<Self> {
         let raw = data
             .get("triangles")
@@ -871,6 +880,16 @@ impl PieceIndex {
         }
         Ok((0..len).map(|i| self.hits.get(i).copied().unwrap_or(i)))
     }
+}
+
+pub(super) fn terrain_mesh_overlap(
+    ctx: &WorldRef, id: &str, data: &Json, frame: CFrameValue, half: V3, shape: i64,
+) -> mlua::Result<bool> {
+    if skip_terrain_mesh(data, true) { return Ok(false); }
+    let mut work = 0;
+    let terrain = Body::terrain_mesh(ctx, id, data, &mut work)?;
+    let query = Body::primitive(frame, half, shape);
+    overlap(&query, &terrain, 0., &mut work)
 }
 
 fn overlap(a: &Body, b: &Body, tolerance: f64, work: &mut usize) -> mlua::Result<bool> {
@@ -3318,18 +3337,7 @@ fn sweep_world(
                                     if skip_terrain_mesh(&data, cf.ignore_water) {
                                         continue;
                                     }
-                                    let raw = data
-                                        .get("vertices")
-                                        .and_then(Json::as_array)
-                                        .filter(|v| !v.is_empty() && v.len() <= 65_536)
-                                        .ok_or_else(|| err("Terrain vertex count is invalid"))?;
-                                    charge(&mut work, raw.len())?;
-                                    let target = Body::mesh(
-                                        mesh_world_points(ctx, candidate, raw, false)?,
-                                        &data,
-                                        [0.; 3],
-                                        &mut work,
-                                    )?;
+                                    let target = Body::terrain_mesh(ctx, candidate, &data, &mut work)?;
                                     if let Some(hit) =
                                         sweep(source, &target, motion, cur_limit, &mut work)?
                                     {
