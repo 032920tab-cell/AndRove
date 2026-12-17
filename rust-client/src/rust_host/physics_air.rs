@@ -1405,6 +1405,44 @@ mod checks {
     }
 
     #[test]
+    fn hull_air_fidelity_bridges_gaps_only_in_collision_mode() {
+        let (lua,_,_)=tests::setup_world(vec![]);
+        lua.load(r#"
+            local assets=game:GetService("AssetService")
+            local m=assets:CreateEditableMesh()
+            local v=Vector3.new
+            for _,x in {0,4} do
+                local a,b,c,d=m:AddVertex(v(x,0,0)),m:AddVertex(v(x+1,0,0)),
+                    m:AddVertex(v(x,1,0)),m:AddVertex(v(x,0,1))
+                m:AddTriangle(a,c,b);m:AddTriangle(a,b,d)
+                m:AddTriangle(a,d,c);m:AddTriangle(b,c,d)
+            end
+            local function make(mode)
+                local p=assets:CreateMeshPartAsync(Content.fromObject(m),{
+                    CollisionFidelity=Enum.CollisionFidelity.Hull,FluidFidelity=mode})
+                p.Parent=workspace
+                return p
+            end
+            local function force(p)
+                local sensor=Instance.new("FluidForceSensor",p)
+                local f=sensor:EvaluateAsync(v(0,0,-20),Vector3.zero,CFrame.identity)
+                return f.Z
+            end
+            local precise=make(Enum.FluidFidelity.UsePreciseGeometry)
+            local hull=make(Enum.FluidFidelity.UseCollisionGeometry)
+            -- Two half-unit triangles vs a four-unit strip plus one triangle.
+            local base=force(precise)
+            assert(base>0 and math.abs(force(hull)/base-4.5)<.001,tostring(force(hull)/base))
+            assert(math.abs(force(hull:Clone())/base-4.5)<.001)
+            precise:ApplyMesh(hull)
+            precise.Size=v(10,3,1)
+            assert(math.abs(force(precise)/base-27)<.001)
+            hull:ApplyMesh(make(Enum.FluidFidelity.UsePreciseGeometry))
+            assert(math.abs(force(hull)/base-1)<.001)
+        "#).exec().unwrap();
+    }
+
+    #[test]
     fn baked_mesh_pressure_matches_wedge_in_either_winding() {
         let (lua, ctx, _) = tests::setup_world(vec![]);
         world::set_engine_property(

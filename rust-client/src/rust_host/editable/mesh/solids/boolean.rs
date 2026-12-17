@@ -496,6 +496,19 @@ pub(in crate::rust_host) fn water_faces(
     Some(faces.into_boxed_slice())
 }
 
+// Convex hulls only select existing points. Reuse the collider's vertices.
+pub(in crate::rust_host::editable::mesh) fn air_hull(points: &[V]) -> Option<Vec<[usize;3]>> {
+    let faces = hull(points, &mut Budget(250_000)).ok()?;
+    if faces.is_empty() || faces.len() > 2048 { return None; }
+    let indices: HashMap<_,_> = points.iter().enumerate()
+        .map(|(i,p)| (p.map(f64::to_bits),i)).collect();
+    let index = |v: V| indices.get(&v.map(f64::to_bits)).copied();
+    faces.into_iter().map(|face| {
+        let [a,b,c]: [V;3] = face.try_into().ok()?;
+        Some([index(a)?,index(b)?,index(c)?])
+    }).collect()
+}
+
 // Incremental convex envelope of two adjacent poses. Horizon edges are
 // oriented by the interior seed point to keep all triangles outward.
 fn hull(points: &[V], budget: &mut Budget) -> Result<Surface> {
@@ -604,6 +617,7 @@ fn substitute(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> Result<M
         "__EditableMeshCenter",
         "__MeshCovariance",
         "__AeroGeometry",
+        "__AeroHull",
         "PhysicsData",
         "PhysicalConfigData",
         "UnscaledVolume",

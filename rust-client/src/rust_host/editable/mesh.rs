@@ -1001,6 +1001,8 @@ fn solid_from_geometry(
     }
     let is_box = fields["CollisionFidelity"]["$enum"]["value"] == 2;
     let precise_air = fields["FluidFidelity"]["$enum"]["value"] == 2;
+    let hull_air = fields["FluidFidelity"]["$enum"]["value"] == 1
+        && fields["CollisionFidelity"]["$enum"]["value"] == 1;
     let actor = world::uses_actor_namespace(ctx);
     mesh.read(|g| {
         if g.faces.is_empty() {
@@ -1038,6 +1040,11 @@ fn solid_from_geometry(
                 }
             }
             bake_mass(&positions, &triangles, size, &mut fields);
+            if hull_air {
+                if let Some(faces) = solids::air_hull(&positions) {
+                    fields.insert("__AeroHull".into(), json!(faces));
+                }
+            }
             if !is_box && triangles.is_empty() {
                 return Err(err("Cannot create collision for a degenerate mesh"));
             }

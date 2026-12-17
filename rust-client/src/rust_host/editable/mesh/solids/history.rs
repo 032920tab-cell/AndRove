@@ -62,6 +62,7 @@ impl History {
                 "CollisionGeometry",
                 "__MeshCovariance",
                 "__AeroGeometry",
+                "__AeroHull",
                 "__EditableMeshCenter",
                 "UnscaledVolume",
                 "UnscaledCofm",

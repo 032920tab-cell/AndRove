@@ -71,18 +71,17 @@ impl<'a> Surface<'a> {
         rotation: [f64; 9],
         half: V,
     ) -> Option<Self> {
-        Self::from_field(w,id,rotation,half,"CollisionGeometry")
+        Self::from_field(w,id,rotation,half,false)
     }
 
     pub(in crate::rust_host) fn air(
         w: &'a world::World, id: &str, rotation: [f64;9], half: V,
     ) -> Option<Self> {
-        Self::from_field(w,id,rotation,half,"__AeroGeometry")
-            .or_else(|| Self::new(w,id,rotation,half))
+        Self::from_field(w,id,rotation,half,true)
     }
 
     fn from_field(
-        w: &'a world::World, id: &str, rotation: [f64;9], half: V, field: &str,
+        w: &'a world::World, id: &str, rotation: [f64;9], half: V, air: bool,
     ) -> Option<Self> {
         let data = crate::rust_host::world::local_data(w, id)?;
         let get = |key| {
@@ -90,13 +89,15 @@ impl<'a> Surface<'a> {
                 .get(key)
                 .or_else(|| data.properties.get(key))
         };
-        get("__MeshCovariance")?.as_array()?;
-        let geo = get(field)?;
+        let hull = if air {get("__AeroHull").and_then(|v|v.as_array())} else {None};
+        if hull.is_none() { get("__MeshCovariance")?.as_array()?; }
+        let precise = if air { get("__AeroGeometry").filter(|v| !v.is_null()) } else { None };
+        let geo = precise.or_else(|| get("CollisionGeometry"))?;
         if geo["local_scaled"] != true {
             return None;
         }
         let vertices = geo["vertices"].as_array()?;
-        let triangles = geo["triangles"].as_array()?;
+        let triangles = hull.or_else(|| geo["triangles"].as_array())?;
         if triangles.is_empty() {
             return None;
         }
