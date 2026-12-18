@@ -2899,6 +2899,46 @@ fn video_frame_uses_host_media_and_tracks_playback_events() -> Result<()> {
 }
 
 #[test]
+fn video_players_do_not_retain_frame_buffers_for_timeline_playback() -> Result<()> {
+    let (lua, w) = setup()?;
+    w.borrow_mut().snapshot["client_api"] = serde_json::json!({"video":{
+        "rbxassetid://33":{"Width":256,"Height":256,"TimeLength":2,
+            "Frames":[{"Time":0,"Pixels":{"$buffer_hex":"FF0000FF".repeat(256*256)}}]},
+        "rbxassetid://34":{"Width":0,"Height":1,"TimeLength":2},
+        "rbxassetid://35":{"Width":1,"Height":1,"TimeLength":"bad"}
+    }});
+    lua.load(r#"
+        players={}
+        for i=1,8 do
+            local p=Instance.new("VideoPlayer",workspace)
+            p.VideoContent=Content.fromAssetId(33)
+            players[i]=p
+        end
+        players[1]:Play()
+    "#).exec()?;
+    lua.gc_collect()?;
+    let before = lua.used_memory();
+    lua.load("for i=2,8 do players[i]:Play() end").exec()?;
+    lua.gc_collect()?;
+    let extra = lua.used_memory().saturating_sub(before);
+    eprintln!("Lua heap for 7 additional video players: {extra} bytes");
+    assert!(extra < 256 * 1024, "retained at least one full frame");
+    super::super::playback::step(&lua, &w, 0.25)?;
+    lua.load(r#"
+        for _,p in players do
+            assert(p.IsPlaying and p.IsLoaded and p.TimePosition==.25)
+            assert(p.Resolution==Vector2.new(256,256) and p.TimeLength==2)
+        end
+        for _,id in {34,35} do
+            local p=players[1]
+            p.VideoContent=Content.fromAssetId(id)
+            assert(p:LoadAsync()==Enum.AssetFetchStatus.Failure)
+            assert(not p.IsPlaying and not p.IsLoaded and p.TimeLength==0)
+        end
+    "#).exec()
+}
+
+#[test]
 fn unrelated_media_updates_preserve_loaded_players_and_video_status() -> Result<()> {
     use serde_json::json;
     let (lua, w) = setup()?;

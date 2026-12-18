@@ -75,14 +75,20 @@ function M.LoadAsync(o)
     local revision=if visual then read("video.revision",k) else read("speech.revision",o.VoiceId)
     if cache.clip and k==cache.key and cache.revision==revision then return status.Success end
     if cache.clip then M.Unload(o) end
-    local clip=if visual then video(k) else speech(o)
-    if not clip then return status.Failure end
-    local length=duration(clip)
-    if not visual then length/=math.clamp(o.Speed,0.5,2) end
-    if not (length>0 and length<math.huge) then return status.Failure end
+    local clip,length
     if visual then
-        if not clip.Width or not clip.Height then return status.Failure end
-        set(o,"Resolution",Vector2.new(clip.Width,clip.Height))
+        -- Playback only needs the timeline. Leave pixels with the host
+        -- until a sampler explicitly requests them.
+        local size
+        length,size=videoInfo(k)
+        if not length then return status.Failure end
+        clip=true
+        set(o,"Resolution",size)
+    else
+        clip=speech(o)
+        if not clip then return status.Failure end
+        length=duration(clip)/math.clamp(o.Speed,0.5,2)
+        if not (length>0 and length<math.huge) then return status.Failure end
     end
     cache.clip,cache.key,cache.revision=clip,k,revision
     set(o,"TimeLength",length)
