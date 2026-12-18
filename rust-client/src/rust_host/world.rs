@@ -794,7 +794,7 @@ impl World {
     pub(crate) fn header_order_shared_from(&self, start: usize) -> impl Iterator<Item = &Arc<str>> {
         self.node_order[start.min(self.node_order.len())..].iter()
     }
-    pub(crate) fn header_order(&self) -> impl Iterator<Item = &str> {
+    pub(crate) fn header_order(&self) -> impl DoubleEndedIterator<Item = &str> {
         self.node_order.iter().map(AsRef::as_ref)
     }
     /// Live children of `parent` in receipt order (`NodeMap::children` over

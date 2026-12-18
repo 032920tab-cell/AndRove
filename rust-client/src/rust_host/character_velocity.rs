@@ -248,6 +248,39 @@ fn character_mover_composition_respects_oblique_and_conflicting_targets() {
 #[derive(Clone, Default)]
 struct MoverState(Rc<RefCell<HashMap<usize, (String, Option<MoverTarget>)>>>);
 
+// Only competing movers need ordering. Cache their distance from the start
+// of the receipt list; unrelated appends and hash-table growth leave it valid.
+#[derive(Default)]
+struct MoverOrder {
+    world: std::rc::Weak<RefCell<world::World>>,
+    epoch: u64,
+    ranks: HashMap<String, usize>,
+}
+
+impl MoverOrder {
+    fn sort(&mut self, ctx: &WorldRef, ids: &mut [String]) {
+        if ids.len() < 2 { return; }
+        let w = ctx.borrow();
+        if !self.world.ptr_eq(&Rc::downgrade(ctx)) || self.epoch != w.order_epoch {
+            self.ranks.clear();
+            self.world = Rc::downgrade(ctx);
+            self.epoch = w.order_epoch;
+        }
+        if ids.iter().any(|id| !self.ranks.contains_key(id)) {
+            self.ranks.retain(|id, _| w.nodes.is_live(id));
+            let mut missing: std::collections::HashSet<_> = ids.iter()
+                .filter(|id| !self.ranks.contains_key(*id)).map(String::as_str).collect();
+            for (offset, id) in w.header_order().rev().enumerate() {
+                if missing.remove(id) {
+                    self.ranks.insert(id.to_owned(), w.order_len() - offset - 1);
+                    if missing.is_empty() { break; }
+                }
+            }
+        }
+        ids.sort_unstable_by_key(|id| self.ranks.get(id).copied());
+    }
+}
+
 fn json_positive_scalar(v: &Json) -> bool {
     if let Some(n) = v.as_f64() {
         return n > 0.0;
@@ -300,6 +333,7 @@ fn part_belongs_to_character(ctx: &WorldRef, part_id: &str, character: &str, roo
 }
 
 fn active_character_mover_velocity(
+    lua: &Lua,
     ctx: &WorldRef,
     character: &str,
     root: &str,
@@ -315,8 +349,7 @@ fn active_character_mover_velocity(
         }
     }
     // Only movers whose part belongs to the character can apply. Find them from the
-    // unordered per-class index; with at most one there is nothing to order, so the
-    // ordered (and, after any insert, rebuilt) full lists are needed only with two.
+    // unordered per-class index, then order only competing local candidates.
     let (bv_ids, lv_ids) = {
         let (bv_all, lv_all) = {
             let w = ctx.borrow();
@@ -329,26 +362,23 @@ fn active_character_mover_velocity(
             let w = ctx.borrow();
             w.nodes.is_live(id).then(|| w.nodes.live_parent(id)).flatten()
         };
-        let bv_near: Vec<String> = bv_all
+        let mut bv_near: Vec<String> = bv_all
             .into_iter()
             .filter(|id| live_parent(id).is_some_and(|part| part_belongs_to_character(ctx, &part, character, root)))
             .collect();
-        let lv_near: Vec<String> = lv_all
+        let mut lv_near: Vec<String> = lv_all
             .into_iter()
             .filter(|id| {
                 live_parent(id).is_some() && mover_part(ctx, id)
                     .is_some_and(|part| part_belongs_to_character(ctx, &part, character, root))
             })
             .collect();
-        if bv_near.len() + lv_near.len() <= 1 {
-            (bv_near, lv_near)
-        } else {
-            let w = ctx.borrow();
-            (
-                w.nodes.class_ids("BodyVelocity").to_vec(),
-                w.nodes.class_ids("LinearVelocity").to_vec(),
-            )
+        if bv_near.len() > 1 || lv_near.len() > 1 {
+            let mut order = lua.app_data_mut::<MoverOrder>()?;
+            order.sort(ctx, &mut bv_near);
+            order.sort(ctx, &mut lv_near);
         }
+        (bv_near, lv_near)
     };
 
     let mut combined = None;
@@ -423,7 +453,7 @@ pub(super) fn sync_movers(lua: &Lua, ctx: &WorldRef, strict_queue: bool) -> mlua
         return Ok(());
     };
 
-    let desired = active_character_mover_velocity(ctx, &character, &root);
+    let desired = active_character_mover_velocity(lua, ctx, &character, &root);
     let unchanged = {
         let guard = state.borrow();
         match guard.get(&world_key) {
@@ -588,6 +618,7 @@ fn set_mover_parent(lua: &Lua, ctx: &WorldRef, id: &str, value: Value) -> mlua::
 pub(super) fn install(lua: &Lua, ctx: &WorldRef) {
     if lua.app_data_ref::<MoverState>().is_none() {
         lua.set_app_data(MoverState::default());
+        lua.set_app_data(MoverOrder::default());
     }
     for key in [
         "Velocity",
