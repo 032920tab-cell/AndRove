@@ -44,7 +44,8 @@ pub(crate) use physics_socket::Socket;
 pub(crate) use physics_winch::Winch;
 #[path = "physics_orientation.rs"]
 mod orientation;
-pub(crate) use orientation::{OwnedOrientation, OwnedCorrection};
+pub(crate) use orientation::{OwnedOrientation, OwnedCorrection, ReactionState};
+pub(crate) use physics_angular::reaction_spin;
 pub(crate) use physics_angular::{aligned_spin,pair_spin};
 #[path = "physics_line.rs"]
 mod physics_line;
@@ -9197,10 +9198,12 @@ fn drives_yaw(spec: &MoverSpec, pos: [f64; 3], rot: &[f64; 9]) -> bool {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(untagged)]
 pub(crate) enum SpinRow {
     Align { offset: [f64; 3], attachment: [f64; 9], goal: [f64; 9], support: [f64; 3],
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reaction: Option<(String, [[f64; 3]; 3])>,
         kind: i64, look: Option<[f64; 3]>, gain: Option<f64>, speed_cap: Option<f64>, torque: Option<f64> },
     Constraint([f64; 3], Option<f64>),
     Speed { speed: [f64; 3], gain: f64, limits: [Option<f64>; 3] },

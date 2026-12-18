@@ -32,6 +32,15 @@ pub(crate) fn aligned_spin(
     corrections: &[orientation::OwnedCorrection], first: Option<&AngularDrive>,
     others: &[AngularDrive], impulses: &mut Vec<[f64;3]>,
 ) -> Result<[f64;3], &'static str> {
+    reaction_spin(rot,free,inverse_moments,tensor,h,corrections,first,others,impulses,&mut [],&[])
+}
+
+pub(crate) fn reaction_spin(
+    rot: &[f64;9], free: [f64;3], inverse_moments: [f64;3], tensor:Option<&[[f64;3];3]>, h: f64,
+    corrections: &[orientation::OwnedCorrection], first: Option<&AngularDrive>,
+    others: &[AngularDrive], impulses: &mut Vec<[f64;3]>,
+    bodies: &mut [ReactionState], tensors: &[[[f64;3];3]],
+) -> Result<[f64;3], &'static str> {
     let inverse = if let Some(t) = tensor {
         std::array::from_fn(|i| {
             let axis = [rot[3*i],rot[3*i+1],rot[3*i+2]];
@@ -43,7 +52,7 @@ pub(crate) fn aligned_spin(
         }))
     };
     let n = corrections.len() + usize::from(first.is_some()) + others.len();
-    if n == 1 && !corrections.is_empty() {
+    if n == 1 && !corrections.is_empty() && bodies.is_empty() {
         return Ok(add3(free, assembly_inertia::multiply(inverse,corrections[0].project(free,[0.;3],1.))));
     }
     impulses.clear();
@@ -55,7 +64,8 @@ pub(crate) fn aligned_spin(
         let mut sum = [0.;3];
         for (i,old) in impulses.iter_mut().enumerate() {
             let next = if let Some(c) = corrections.get(i) {
-                c.project(current,*old,relax)
+                let relative = c.reaction.map_or(current, |k| sub3(current, bodies[k].rate));
+                c.project(relative,*old,relax)
             } else {
                 let j = i-corrections.len();
                 let d = if j == 0 { first.ok_or("missing_angular_drive")? } else { &others[j-1] };
@@ -77,6 +87,12 @@ pub(crate) fn aligned_spin(
                 }
             };
             let change = sub3(next,*old);
+            if let Some(k) = corrections.get(i).and_then(|c| c.reaction) {
+                let body = &mut bodies[k];
+                let response = spin_response(&body.turn, ([0.;3],Some(&tensors[k])), change);
+                body.rate = sub3(body.rate, response);
+                largest = largest.max(dot3(response,response));
+            }
             largest = largest.max(dot3(change,change));
             sum = add3(sum,change);
             *old = next;

@@ -79,7 +79,15 @@ fn orientation_prediction_rebases_welded_attachment_and_switches_reference() {
         assert_eq!(row["gain"],10.);
         assert_eq!(row["speed_cap"],3.);
         assert_eq!(row["torque"],75.);
+        assert!(row.get("reaction").is_none());
     }
+    lua.load("hold.Attachment1.Parent.Anchored=false; hold.ReactionTorqueEnabled=true").exec().unwrap();
+    super::refresh_movers(&lua,&world).unwrap();
+    let w=world.borrow();
+    let last=w.effects["movement_intents"].as_array().unwrap().last().unwrap();
+    let reaction=&last["motor_group"][0]["reaction"];
+    assert!(reaction[0].is_string(),"{last}");
+    assert!(reaction[1][1][1].as_f64().unwrap()>0.);
 }
 
 #[test]

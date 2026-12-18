@@ -574,8 +574,8 @@ fn yaw_driven(ctx: &WorldRef, assembly: &CharacterAssembly<'_>) -> Option<SpinCo
                 ctx, &id, class, assembly.root, |part| assembly.contains(part),
             ) else { continue };
             let Some(row) = target else { return Some(SpinCommand::default()); };
-            if let Some(initial) = first {
-                if group.is_empty() { group.push(initial); }
+            if let Some(initial) = &first {
+                if group.is_empty() { group.push(SpinRow::clone(initial)); }
                 group.push(row);
             } else { first = Some(row); }
         }

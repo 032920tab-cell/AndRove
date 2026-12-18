@@ -80,11 +80,16 @@ impl Target {
 
 impl Drive {
     pub(super) fn prediction_row(&self, ctx: &world::WorldRef) -> Option<SpinRow> {
+        let mut reaction = None;
         if let Some(part) = self.frame.reaction_part() {
             let anchored = |id: &str| read_bool(ctx, id, "Anchored") == Some(true);
-            if !anchored(part) && !geometry::mass_assembly_members(ctx, part).ok()?
-                .iter().any(|member| anchored(member)) {
-                return None;
+            if !anchored(part) {
+                let members = geometry::mass_assembly_members(ctx, part).ok()?;
+                if !members.iter().any(|member| anchored(member)) {
+                    let root = geometry::mass_assembly_root(ctx, &members, part).ok()?;
+                    let tensor = geometry::assembly_inertia::component(ctx, part, &members, &root).ok()?.1.tensor;
+                    reaction = Some((root, tensor));
+                }
             }
         }
         let goal = if self.frame.has_reference() { self.frame.basis(&IDENTITY_ROT) } else { self.goal };
@@ -92,7 +97,7 @@ impl Drive {
         Some(SpinRow::Align {
             offset: self.offset, attachment: self.rotation, goal, support: self.frame.support_velocity(),
             kind: self.kind, look: self.look, gain: finite(self.gain), speed_cap: finite(self.speed),
-            torque: finite(self.torque),
+            torque: finite(self.torque), reaction,
         })
     }
 
@@ -301,12 +306,43 @@ impl OwnedOrientation {
             mul_mat_vec(rot,std::array::from_fn(|i|local[i]/inverse.0[i]))
         };
         let matrix = target.response_with(|v|physics_angular::spin_response(rot,inverse,v),momentum,inverse.1.is_some());
-        Some(OwnedCorrection { target, matrix, cap, support: self.support })
+        Some(OwnedCorrection { target, matrix, cap, support: self.support, reaction: None })
+    }
+
+    pub(crate) fn prepare_pair(&self, pos: [f64;3], rot: &[f64;9], h: f64,
+        inverse: &[[f64;3];3], index: usize, body: &ReactionState, other: &[[f64;3];3])
+        -> Option<OwnedCorrection> {
+        let goal = mul_mat(&body.turn, &self.drive.goal);
+        let (target, cap) = self.drive.target_for_goal(pos,rot,goal,h)?;
+        let spin = physics_angular::spin_response;
+        let matrix = target.response_with(|v| add3(
+            spin(rot, ([0.;3],Some(inverse)), v),
+            spin(&body.turn, ([0.;3],Some(other)), v)), |_| unreachable!(), true);
+        Some(OwnedCorrection { target, matrix, cap, support: [0.;3], reaction: Some(index) })
+    }
+}
+
+// The initial tensor and attachment basis are already in world coordinates.
+// Accumulate only the subsequent turn, shared by every row on this assembly.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ReactionState {
+    pub(crate) turn: [f64;9],
+    pub(crate) rate: [f64;3],
+}
+
+impl ReactionState {
+    pub(crate) fn new(rate: [f64;3]) -> Self {
+        Self { turn: IDENTITY_ROT, rate }
+    }
+
+    pub(crate) fn advance(&mut self, h: f64) {
+        self.turn = spin_rotation(self.turn, self.rate, h, len3(self.rate));
     }
 }
 
 #[derive(Clone, Debug)]
 pub(crate) struct OwnedCorrection {
+    pub(super) reaction: Option<usize>,
     target: Target,
     matrix: [[f64;3];3],
     cap: f64,

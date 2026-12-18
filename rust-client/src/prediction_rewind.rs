@@ -84,8 +84,9 @@ pub(super) struct StepInput {
     pub jump: Option<f64>,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct Predicted {
+    reactions: Option<Box<[crate::rust_host::frame_phases::local_physics::ReactionState]>>,
     step: u32,
     motor_rate: [f64; 3],
     motor_elapsed: f64,
@@ -338,6 +339,7 @@ impl Rewind {
             step, body: simulator.state, rotation: simulator.rotation,
             motor_rate: simulator.motor_rate,
             motor_elapsed: simulator.motor_elapsed,
+            reactions: (!simulator.reactions.is_empty()).then(|| simulator.reactions.clone().into_boxed_slice()),
             launch_drift: simulator.launch_drift.map(|v| v as f32),
         }
     }
@@ -696,7 +698,7 @@ impl Rewind {
                 (best, error) = (i, e);
             }
         }
-        let predicted = self.history[best];
+        let predicted = self.history[best].body;
         // A pose far from the prediction is taken only once CONFIRMATIONS
         // consistent server poses arrive (filtering lone misdecoded outliers
         // while allowing real teleports back to spawn, seen areas, or origin).
@@ -765,19 +767,19 @@ impl Rewind {
         if error.is_finite() {
             self.max_error = self.max_error.max(error);
         }
-        let vertical_mismatch = (pose.velocity[1] - predicted.body.velocity[1]).abs() > VERTICAL_SPEED_TOLERANCE
-            || (grounded && !predicted.body.grounded);
+        let vertical_mismatch = (pose.velocity[1] - predicted.velocity[1]).abs() > VERTICAL_SPEED_TOLERANCE
+            || (grounded && !predicted.grounded);
         // A rider can be stopped before the position error grows. Compare
         // against the labeled step, since nearby steps can have other input.
-        let at_step = self.history[index];
+        let at_step = &self.history[index];
         let launch_mismatch = at_step.launch_drift != [0.; 2] && [0, 2].into_iter().any(|axis| {
             (pose.velocity[axis] - at_step.body.velocity[axis]).abs() > 0.1
         });
         let correct = error > POSITION_TOLERANCE || vertical_mismatch || launch_mismatch;
         let r = |v: [f64; 3]| v.map(|x| (x * 100.0).round() / 100.0);
         self.trace.push_back(serde_json::json!([server_step, current, best as i64 - index as i64, (error * 1000.0).round() / 1000.0,
-            r(pose.center), r(predicted.body.center), (pose.velocity[1] * 10.0).round() / 10.0, grounded,
-            correct, predicted.body.grounded, (predicted.body.velocity[1] * 10.0).round() / 10.0,
+            r(pose.center), r(predicted.center), (pose.velocity[1] * 10.0).round() / 10.0, grounded,
+            correct, predicted.grounded, (predicted.velocity[1] * 10.0).round() / 10.0,
             self.floor.map(|f| (f.0 * 100.0).round() / 100.0)]));
         if self.trace.len() > TRACE_LEN {
             self.trace.pop_front();
@@ -792,9 +794,15 @@ impl Rewind {
         // At the pose's own step: resetting at the matched step instead
         // would feed the label error back into every later comparison.
         let step_at = server_step;
+        let at_step = at_step.clone();
         self.adopt(simulator, &pose, grounded, at_step.rotation);
         let live_rate = simulator.motor_rate;
         let live_elapsed = simulator.motor_elapsed;
+        let live_reactions = simulator.reactions.clone();
+        if !confirmed_teleport {
+            simulator.reactions.clear();
+            simulator.reactions.extend_from_slice(at_step.reactions.as_deref().unwrap_or_default());
+        }
         if !confirmed_teleport { simulator.motor_elapsed = at_step.motor_elapsed; }
         if !confirmed_teleport { simulator.motor_rate = at_step.motor_rate; }
         // A correction after launch won't replay the release input. Remove
@@ -849,6 +857,7 @@ impl Rewind {
                     simulator.motor_cost = cost;
                     if simulator.motor_group.as_ref().map(std::sync::Arc::as_ptr) != group.as_ref().map(std::sync::Arc::as_ptr) {
                         simulator.motor_elapsed = 0.;
+                        simulator.reactions.clear();
                         simulator.motor_group = group.clone();
                     }
                     if mover != current_mover(simulator) { transition = Some(mover); }
@@ -862,6 +871,7 @@ impl Rewind {
                 simulator.motor_group = live_group;
                 simulator.motor_rate = live_rate;
                 simulator.motor_elapsed = live_elapsed;
+                simulator.reactions = live_reactions;
                 restore_mover(simulator, live);
                 return Err(error);
             }
@@ -873,6 +883,9 @@ impl Rewind {
         simulator.vertical_accel = live_lift;
         simulator.motor_spin = live_yaw;
         simulator.motor_cost = live_cost;
+        if simulator.motor_group.as_ref().map(std::sync::Arc::as_ptr) != live_group.as_ref().map(std::sync::Arc::as_ptr) {
+            simulator.reactions = live_reactions;
+        }
         simulator.motor_group = live_group;
         simulator.motor_elapsed = live_elapsed;
         if live.is_none() && simulator.mover_velocity.is_some() {
@@ -1268,6 +1281,37 @@ mod tests {
         rewind.record_input(4, 116, walk);
         rewind.record_input(4, 116, stop);
         assert_eq!(rewind.input_at(200), stop);
+    }
+
+    #[test]
+    fn orientation_prediction_shares_reaction_torque_and_rewinds_both_bodies() {
+        let mut sim = test_simulator([0.,100.,0.]);
+        let mut rewind = Rewind::default();
+        let start = sim.rotation;
+        sim.motor_spin = Some([0.;3]);
+        let row = serde_json::json!({"offset":[0.,0.,0.],"attachment":start,"goal":start,
+            "support":[0.,4.,0.],"kind":5,"look":null,"gain":null,"speed_cap":null,"torque":null,
+            "reaction":["support",[[3.,0.,0.],[0.,3.,0.],[0.,0.,3.]]]});
+        sim.motor_group = super::super::motor_group(&serde_json::json!({
+            "motor_spin":[0.,0.,0.],"motor_cost":[[1.,0.,0.],[0.,1.,0.],[0.,0.,1.]],
+            "motor_group":[row,row]
+        })).unwrap();
+        rewind.advance(&mut sim,100,None,0.,|_,_|{}).unwrap();
+        rewind.advance(&mut sim,112,None,0.,|_,_|{}).unwrap();
+        assert_eq!(sim.reactions.len(),1);
+        assert!((sim.motor_rate[1]-3.).abs()<1e-7, "{:?}",sim.motor_rate);
+        assert!((sim.reactions[0].rate[1]-3.).abs()<1e-7);
+        let mut center = sim.state.center;
+        center[2] += 3.;
+        let pose = ServerPose { step: Some(112), center, velocity: sim.state.velocity, rotation: Some(sim.rotation) };
+        rewind.advance(&mut sim,124,None,0.,|_,_|{}).unwrap();
+        let before = sim.rotation;
+        let reference = sim.reactions.clone();
+        assert!((before[2]-0.3_f64.sin()).abs()<1e-6,"{before:?}");
+        rewind.advance(&mut sim,124,Some(pose),0.,|_,_|{}).unwrap();
+        assert_eq!(rewind.replayed_steps,12);
+        assert_eq!(sim.rotation,before);
+        assert_eq!(sim.reactions,reference);
     }
 
     #[test]

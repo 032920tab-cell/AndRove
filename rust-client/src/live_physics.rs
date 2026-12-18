@@ -408,6 +408,9 @@ pub(crate) struct ContactPoint {
 
 #[derive(Debug)]
 struct MotorGroup {
+    references: Vec<Option<usize>>,
+    initial: Vec<crate::rust_host::frame_phases::local_physics::ReactionState>,
+    tensors: Vec<[[f64;3];3]>,
     inverse: [[f64; 3]; 3],
     orientations: Vec<crate::rust_host::frame_phases::local_physics::OwnedOrientation>,
     drives: Vec<crate::rust_host::frame_phases::local_physics::AngularDrive>,
@@ -435,6 +438,7 @@ pub struct LivePhysicsSimulator {
     motor_group: Option<Arc<MotorGroup>>,
     motor_impulses: Vec<[f64; 3]>,
     motor_elapsed: f64,
+    reactions: Vec<crate::rust_host::frame_phases::local_physics::ReactionState>,
     orientation_rows: Vec<crate::rust_host::frame_phases::local_physics::OwnedCorrection>,
     velocity_pending: bool,
     launch_drift: [f64; 2],
@@ -522,6 +526,7 @@ impl LivePhysicsSimulator {
             motor_group: None,
             motor_impulses: Vec::new(),
             motor_elapsed: 0.,
+            reactions: Vec::new(),
             orientation_rows: Vec::new(),
             velocity_pending: false,
             launch_drift: [0.; 2],
@@ -950,18 +955,28 @@ impl LivePhysicsSimulator {
     fn advance_motor(&mut self, omega: [f64; 3], seconds: f64) {
         let omega = if let Some(group) = &self.motor_group {
             self.orientation_rows.clear();
-            for d in &group.orientations {
-                if let Some(row) = d.prepare(self.motion.position, &self.rotation, seconds,
-                    self.motor_elapsed, ([0.; 3], Some(&group.inverse))) {
+            if self.motor_elapsed == 0. {
+                self.reactions.clone_from(&group.initial);
+            }
+            for (d, reference) in group.orientations.iter().zip(&group.references) {
+                let row = match *reference {
+                    Some(k) => d.prepare_pair(self.motion.position, &self.rotation, seconds,
+                        &group.inverse, k, &self.reactions[k], &group.tensors[k]),
+                    None => d.prepare(self.motion.position, &self.rotation, seconds,
+                        self.motor_elapsed, ([0.; 3], Some(&group.inverse))),
+                };
+                if let Some(row) = row {
                     self.orientation_rows.push(row);
                 }
             }
             self.motor_elapsed += seconds;
-            crate::rust_host::frame_phases::local_physics::aligned_spin(
+            let rate = crate::rust_host::frame_phases::local_physics::reaction_spin(
                 &self.rotation, self.motor_rate, [0.; 3], Some(&group.inverse), seconds,
                 &self.orientation_rows, group.drives.first(), group.drives.get(1..).unwrap_or_default(),
-                &mut self.motor_impulses,
-            ).unwrap_or(self.motor_rate)
+                &mut self.motor_impulses, &mut self.reactions, &group.tensors,
+            ).unwrap_or(self.motor_rate);
+            for body in &mut self.reactions { body.advance(seconds); }
+            rate
         } else { self.motor_cost.map_or(omega, |cost|
             crate::rust_host::frame_phases::local_physics::limited_spin(
                 &self.rotation, cost, self.motor_rate, omega, seconds)) };
@@ -1220,16 +1235,30 @@ fn motor_group(intent: &serde_json::Value) -> Result<Option<Arc<MotorGroup>>, Li
     let inverse = inverse_wedge_tensor(inertia, 1.).map_err(|_| invalid())?;
     let mut drives = Vec::with_capacity(rows.len());
     let mut orientations = Vec::new();
+    let mut references = Vec::new();
+    let mut initial = Vec::new();
+    let mut tensors = Vec::new();
+    let mut slots = std::collections::HashMap::new();
     for row in rows {
         let command = <SpinRow as serde::Deserialize>::deserialize(row).map_err(|_| invalid())?;
         let valid_speed = |v: [f64; 3]| v.iter().all(|x| x.abs() <= 1e6);
         let (target, gain, limits) = match command {
-            SpinRow::Align { offset, attachment, goal, support, kind, look, gain, speed_cap, torque } => {
+            SpinRow::Align { offset, attachment, goal, support, kind, look, gain, speed_cap, torque, reaction } => {
                 if !(0..=5).contains(&kind) || !valid_speed(support)
                     || !crate::physics_sender::validate_rotation(attachment)
                     || !crate::physics_sender::validate_rotation(goal)
                     || gain.is_some_and(|v| v <= 0.) || speed_cap.is_some_and(|v| v < 0.)
                     || torque.is_some_and(|v| v <= 0.) { return Err(invalid()); }
+                references.push(if let Some((id, tensor)) = reaction {
+                    if id.is_empty() || !(0..3).all(|i| tensor[i][i] > 0.) { return Err(invalid()); }
+                    let inv = inverse_wedge_tensor(tensor, 1.).map_err(|_| invalid())?;
+                    let k = *slots.entry(id).or_insert_with(|| {
+                        tensors.push(inv);
+                        initial.push(crate::rust_host::frame_phases::local_physics::ReactionState::new(support));
+                        initial.len()-1
+                    });
+                    Some(k)
+                } else { None });
                 orientations.push(crate::rust_host::frame_phases::local_physics::OwnedOrientation::new(
                     offset, attachment, goal, support, kind, look, gain.unwrap_or(f64::INFINITY),
                     speed_cap.unwrap_or(f64::INFINITY), torque.unwrap_or(f64::INFINITY)));
@@ -1251,7 +1280,7 @@ fn motor_group(intent: &serde_json::Value) -> Result<Option<Arc<MotorGroup>>, Li
         drives.push(AngularDrive { target, gain, limits: limits.map(|v| v.unwrap_or(f64::INFINITY)),
             inverse_moments: [0.; 3] });
     }
-    Ok(Some(Arc::new(MotorGroup { inverse, drives, orientations })))
+    Ok(Some(Arc::new(MotorGroup { inverse, drives, orientations, references, initial, tensors })))
 }
 
 fn motor_cost(intent: &serde_json::Value) -> Result<Option<[[f64; 3]; 3]>, LivePhysicsError> {
@@ -4981,6 +5010,7 @@ impl LocalPrediction {
                     simulator.motor_spin = motor_spin(control)?;
                     simulator.motor_cost = motor_cost(control)?;
                     simulator.motor_group = motor_group(control)?;
+                    simulator.reactions.clear();
                     simulator.motor_elapsed = 0.;
                     self.accepted_velocities += 1;
                 }
