@@ -1885,6 +1885,18 @@ impl std::fmt::Debug for FixedGeometry {
     }
 }
 impl FixedGeometry {
+    pub(in crate::rust_host) fn visit_collision_vertices(&self, mut visit: impl FnMut(V3)) {
+        match &self.0.geometry {
+            Geometry::Mesh(mesh) => {
+                for face in mesh.faces.iter() {
+                    for &i in face { visit(mesh.vertices[i]); }
+                }
+            }
+            Geometry::Hulls(hulls) => hulls.iter().flatten().copied().for_each(visit),
+            Geometry::Primitive(_) => {}
+        }
+    }
+
     // A translating convex pair has one closed contact interval. Cast from
     // both ends, then union the intervals across all convex piece pairs.
     pub(in crate::rust_host) fn translation_runs(

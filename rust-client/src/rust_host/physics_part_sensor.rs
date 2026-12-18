@@ -104,6 +104,52 @@ fn floor_offsets(ctx: &world::WorldRef, part: &str, rot: [f64; 9], size: Point)
     (bottom, offsets)
 }
 
+struct MeshFootprint {
+    center: bool,
+    bottom: f64,
+    points: [Point; 16],
+    count: usize,
+}
+
+fn mesh_footprint(ctx: &world::WorldRef, part: &str, rot: [f64; 9]) -> Option<MeshFootprint> {
+    if !geometry::moving_mesh(&ctx.borrow(), part) { return None; }
+    let mesh = geometry::FixedGeometry::local(ctx, part)?;
+    let mut out = MeshFootprint { center: false, bottom: 0., points: [[0.; 3];16], count: 0 };
+    let mut height = 0_f64;
+    // Reserve eight slots for the outer silhouette even if the first
+    // component alone would fill the whole ray budget.
+    let mut extreme = [[0.;3];8];
+    let mut scores = [f64::NEG_INFINITY;8];
+    let insert = |out: &mut MeshFootprint, p: Point| {
+        if !out.points[..out.count].iter().any(|q|
+            (q[0]-p[0]).abs() < 1e-6 && (q[2]-p[2]).abs() < 1e-6)
+        {
+            out.points[out.count] = p;
+            out.count += 1;
+        }
+    };
+    mesh.visit_collision_vertices(|v| {
+        let p = mul_mat_vec(&rot, v);
+        let [x,y,z] = p;
+        height = height.max(y);
+        out.bottom = out.bottom.max(-y);
+        if out.count < 8 { insert(&mut out, p); }
+        for (i, score) in [x,-x,z,-z,x+z,x-z,-x+z,-x-z].into_iter().enumerate() {
+            if score > scores[i] {
+                scores[i] = score;
+                extreme[i] = p;
+            }
+        }
+    });
+    if out.count == 0 { return None; }
+    for p in extreme { insert(&mut out, p); }
+    // Trace the world vertical through the local collider, not its box.
+    let up = [rot[3], rot[4], rot[5]];
+    out.center = mesh.camera_distance(scale3(up, -out.bottom-1.), up,
+        height + out.bottom + 2., &mut 0).ok()?.is_some();
+    Some(out)
+}
+
 // World-space search envelope, independent of whether a ray has a hit.
 fn extents(ctx: &world::WorldRef, id: &str) -> Option<Aabb3> {
     let part = ctx.borrow().nodes.live_parent(id)?;
@@ -123,13 +169,16 @@ fn extents(ctx: &world::WorldRef, id: &str) -> Option<Aabb3> {
             bounds = bounds.swept(scale3(dir, reach));
         }
     } else {
-        if let Some(size) = read_part_size(ctx, &part) {
-            for offset in floor_offsets(ctx, &part, rot, size).1 {
-                for i in [0, 2] {
-                    bounds.min[i] = bounds.min[i].min(p[i] + offset[i]);
-                    bounds.max[i] = bounds.max[i].max(p[i] + offset[i]);
-                }
+        let include = |offset: Point| {
+            for i in [0, 2] {
+                bounds.min[i] = bounds.min[i].min(p[i] + offset[i]);
+                bounds.max[i] = bounds.max[i].max(p[i] + offset[i]);
             }
+        };
+        if let Some(mesh) = mesh_footprint(ctx, &part, rot) {
+            mesh.points[..mesh.count].iter().copied().for_each(include);
+        } else if let Some(size) = read_part_size(ctx, &part) {
+            floor_offsets(ctx, &part, rot, size).1.for_each(include);
         }
         bounds.min[1] -= reach;
     }
@@ -221,15 +270,17 @@ pub(super) fn probe_at(
         return Ok(None);
     }
     let down = [0., -1., 0.];
-    if let Some(hit) = cast(p, down, false)? {
-        return Ok(Some(hit));
+    let mesh = mesh_footprint(ctx, part, rot);
+    if mesh.as_ref().is_none_or(|m| m.center) {
+        if let Some(hit) = cast(p, down, false)? {
+            return Ok(Some(hit));
+        }
     }
     let Some(size) = read_part_size(ctx, &part) else {
         return Ok(None);
     };
     let mut best: Option<Hit> = None;
-    let (bottom, offsets) = floor_offsets(ctx, part, rot, size);
-    for offset in offsets {
+    let mut check = |bottom: f64, offset: Point| -> mlua::Result<()> {
         if let Some(hit) = cast([p[0] + offset[0], p[1], p[2] + offset[2]], down, true)? {
             if hit.0.distance + 1e-7 * bottom.max(1.) >= bottom
                 && best.as_ref().is_none_or(|b| hit.0.distance < b.0.distance)
@@ -237,6 +288,13 @@ pub(super) fn probe_at(
                 best = Some(hit);
             }
         }
+        Ok(())
+    };
+    if let Some(mesh) = mesh {
+        for &offset in &mesh.points[..mesh.count] { check(mesh.bottom, offset)?; }
+    } else {
+        let (bottom, offsets) = floor_offsets(ctx, part, rot, size);
+        for offset in offsets { check(bottom, offset)?; }
     }
     Ok(best)
 }
@@ -548,6 +606,51 @@ mod checks {
         )
         .exec()
         .unwrap();
+    }
+
+    #[test]
+    fn mesh_floor_sensor_skips_gaps_and_tracks_rotated_feet() {
+        let (lua, _, _) = tests::setup_world(vec![json!({
+            "id":"feet","class_name":"UnionOperation","name":"Feet","parent":"ws",
+            "properties":{"Anchored":true,"Size":{"$vector3":[24,2,8]},
+                "PhysicalConfigData":{"$bytes_hex":crate::physical_config::tests::platform_hex(1)}}
+        })]);
+        lua.load(r#"
+            local v = Vector3.new
+            local model = Instance.new("Model")
+            for _, x in {-8,8} do
+                local p = Instance.new("Part", model)
+                p.Size, p.Position, p.Anchored = v(8,2,8), v(x,0,0), true
+            end
+            local mesh = game:GetService("GeometryService"):BakeToMeshAsync(model)
+            local edge = Instance.new("Part", workspace)
+            edge.Anchored, edge.Size = true, v(1,1,1)
+            for _, root in {workspace.Feet, mesh} do
+                root.Anchored, root.Parent = true, workspace
+                local s = Instance.new("ControllerPartSensor", root)
+                s.SearchDistance = 5
+                for _, angle in {0,math.pi/2} do
+                    root.CFrame = CFrame.new(0,20,0)*CFrame.Angles(0,angle,0)
+                    edge.Position = v(0,18,0)
+                    assert(not s.SensedPart, "floor inside mesh gap")
+                    edge.Position = root.CFrame * v(12,-2,4)
+                    assert(s.SensedPart == edge, "missed projected mesh corner")
+                end
+                root.Size = v(12,2,4)
+                assert(not s.SensedPart, "stale footprint after resize")
+                local lo,hi = s:GetExtents()
+                assert((lo-v(-2,15,-6)).Magnitude < .001 and (hi-v(2,20,6)).Magnitude < .001)
+                edge.Position = root.CFrame * v(6,-2,2)
+                assert(s.SensedPart == edge, "missed resized corner")
+                root:Destroy()
+            end
+            local plain = Instance.new("MeshPart",workspace)
+            plain.Anchored, plain.CFrame = true, CFrame.new(0,20,0)
+            local sensor = Instance.new("ControllerPartSensor", plain)
+            sensor.SearchDistance = 5
+            edge.Position = v(0,18,0)
+            assert(sensor.SensedPart == edge, "missing box fallback")
+        "#).exec().unwrap();
     }
 
     #[test]
