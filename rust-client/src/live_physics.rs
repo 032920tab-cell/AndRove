@@ -3880,11 +3880,12 @@ struct WalkSample {
 }
 
 impl WalkSample {
-    fn height_pending(self, goal_y: f64, feet: f64) -> bool {
+    fn height_pending(self, goal_y: f64, feet: f64, climbed: bool) -> bool {
         let dy = goal_y - self.position[1];
         // A floor waypoint can be below the root by the standing height.
         // A falling or climbing character must still reach that floor.
-        dy > 1. || dy < -feet - 1. || (!self.grounded && (self.state == humanoid_motion::CLIMBING || dy < -1.))
+        dy > 1. || dy < -feet - 1.
+            || (!self.grounded && (climbed || self.state == humanoid_motion::CLIMBING || dy < -1.))
     }
 }
 
@@ -3896,6 +3897,7 @@ struct WalkWindow {
 
 #[derive(Clone, Debug)]
 struct MoveToState {
+    climbed: bool,
     target: [f64; 3],
     part: Option<String>,
     local: Option<prediction_move_target::TargetPose>,
@@ -4806,6 +4808,7 @@ impl LocalPrediction {
                         .ok_or(LivePhysicsError::InvalidIntent)?.to_owned()),
                 };
                 self.move_to = Some(MoveToState {
+                    climbed: false,
                     target: received_vector_ref(intent.get("vector"))
                         .ok_or(LivePhysicsError::InvalidIntent)?,
                     part,
@@ -5482,7 +5485,7 @@ impl LocalPrediction {
                 let distance = direction[0].hypot(direction[2]);
                 let pending = distance > 1.0 || (WalkSample {
                     position, grounded: simulator.state.grounded, state: simulator.motion.state,
-                }).height_pending(goal[1], simulator.state.half_size[1]);
+                }).height_pending(goal[1], simulator.state.half_size[1], target.climbed);
                 if pose.is_none() && (pending || !server_authority || simulator.has_water()) {
                     walk_window = Some(WalkWindow {
                         goal, deadline: target.started_at + 8., at_deadline: None,
@@ -5499,6 +5502,7 @@ impl LocalPrediction {
         } else if self.move_to.is_some() {
             self.intent = MovementIntent { direction: [0.; 3] };
         }
+        let started_climbing = simulator.motion.state == humanoid_motion::CLIMBING;
         let mut frame = if server_authority {
             let tick_seconds = self.last_tick_at.map_or(0.0, |last| now_monotonic - last);
             self.last_tick_at = Some(now_monotonic);
@@ -5686,6 +5690,12 @@ impl LocalPrediction {
             None => {}
         }
         self.jumped_off_seat = false;
+        // A ladder can disappear under the climber. Freefall at the height
+        // of the landing isn't a dismount, even if the horizontal gap is zero.
+        if let Some(target) = self.move_to.as_mut() {
+            target.climbed |= started_climbing || simulator.motion.state == humanoid_motion::CLIMBING
+                || simulator.motion.transitions().iter().any(|&(s, _)| s == humanoid_motion::CLIMBING);
+        }
         // Resolve arrival against the actual post-step root, not the
         // previous frame, an interpolated display pose, or a pre-weld pose.
         if let Some((sequence, goal)) = walk_goal.filter(|_| self.seated_on.is_none()) {
@@ -5704,7 +5714,8 @@ impl LocalPrediction {
             let reached = if sample.state == humanoid_motion::SWIMMING || wet_spawn {
                 horizontal.hypot(goal[1] - position[1]) <= 1.
             } else {
-                horizontal <= 1. && !sample.height_pending(goal[1], simulator.state.half_size[1])
+                horizontal <= 1. && !sample.height_pending(goal[1], simulator.state.half_size[1],
+                    self.move_to.as_ref().is_some_and(|t| t.climbed))
             };
             if reached {
                 self.move_to = None;
@@ -7311,14 +7322,14 @@ mod tests {
         let view = world.view();
         let surfaces = received_surfaces_excluding(&view, &parents, Some("1:3"), Some("1:6"));
         assert_eq!(surfaces.len(), 1, "preview floor shouldn't collide");
-        let target = MoveToState { target: [0.;3], part: Some("1:10".into()), local: None, started_at: 1., sequence: 1 };
+        let target = MoveToState { climbed: false, target: [0.;3], part: Some("1:10".into()), local: None, started_at: 1., sequence: 1 };
         assert!(target.resolve(&view, &parents, "1:4").is_none());
     }
 
     #[test]
     fn relative_move_to_requires_a_valid_received_part_pose_in_the_same_workspace() {
         let mut world = received_world(7.);
-        let mut target = MoveToState { target: [2., 3., 4.], part: Some("1:7".into()), local: None, started_at: 1., sequence: 1 };
+        let mut target = MoveToState { climbed: false, target: [2., 3., 4.], part: Some("1:7".into()), local: None, started_at: 1., sequence: 1 };
         assert_eq!(target.resolve(&world.view(), &test_parents(), "1:4"), Some([2., 2.5, 4.]));
         assert_eq!(target.resolve(&world.view(), &test_parents(), "other"), None);
         target.part = Some("1:3".into());
@@ -7828,7 +7839,7 @@ mod tests {
     #[test]
     fn walk_above_a_truss_does_not_finish_at_its_base() {
         use serde_json::json;
-        for server in [false, true] {
+        for (server, drop_ladder) in [(false,false), (true,false), (false,true), (true,true)] {
             let mut source = received_world(7.).to_snapshot();
             if server {
                 let ws = source["nodes"].as_array_mut().unwrap().iter_mut().find(|n| n["id"] == "1:4").unwrap();
@@ -7836,9 +7847,9 @@ mod tests {
             }
             source["nodes"].as_array_mut().unwrap().push(json!({
                 "id":"1:8","class_name":"TrussPart","parent":"1:4","properties":{
-                    "Anchored":true,"CanCollide":true,"Size":{"$vector3":[2,20,2]},
-                    "CFrame":{"position":[0,10,-2],"rotation_id":2}}}));
-            let world = rove_client_core::world::WorldStore::from_snapshot(&source).unwrap();
+                    "Anchored":true,"CanCollide":true,"Size":{"$vector3":[2,10,2]},
+                    "CFrame":{"position":[0,5,-2],"rotation_id":2}}}));
+            let mut world = rove_client_core::world::WorldStore::from_snapshot(&source).unwrap();
             let mut parents = test_parents();
             parents.insert("TrussPart".into(), "BasePart".into());
             let mut p = LocalPrediction::default();
@@ -7850,6 +7861,27 @@ mod tests {
             let frame = p.advance(&world.view(), &parents, "1:2", 42, 7, true, &[], 1.1).unwrap().unwrap();
             assert!(frame.position[1] > 2.5, "server={server} {:?}", frame.position);
             assert!(p.move_to_result.is_none());
+            for tick in 2..=20 {
+                if drop_ladder && tick == 8 {
+                    world.apply_delta(&json!({"version":1,"delta":true,"sequence":11,"actions":[
+                        {"kind":"set","sequence":11,"id":"1:8","fields":{"CanCollide":false}}
+                    ]})).unwrap();
+                }
+                if server { p.input_target = Some((100 + 24 * tick, u64::from(tick) + 1)); }
+                let frame = p.advance(&world.view(), &parents, "1:2", 42, 7, true, &[],
+                    1. + f64::from(tick) / 10.).unwrap().unwrap();
+                if drop_ladder && tick == 8 {
+                    assert!(!frame.grounded && (frame.position[1] - 10.).abs() <= 1.,
+                        "expected an airborne crossing server={server} {:?}", frame.position);
+                }
+                if p.move_to_result.is_some() {
+                    assert!(!drop_ladder, "midair arrival server={server} tick={tick} {:?}", frame.position);
+                    assert!(frame.grounded && (frame.position[1] - 12.).abs() < 0.05,
+                        "server={server} tick={tick} {:?} grounded={}", frame.position, frame.grounded);
+                    break;
+                }
+            }
+            assert_eq!(p.move_to_result, (!drop_ladder).then_some((1,true)), "server={server} {:?}", p.simulator.unwrap().position());
         }
     }
 
@@ -10386,6 +10418,7 @@ mod tests {
 
         // MoveToState::resolve also decodes non-identity rotation_id on target BaseParts.
         let rel = MoveToState {
+            climbed: false,
             target: [1.0, 2.0, 3.0],
             part: Some("1:7".into()),
             local: None,
