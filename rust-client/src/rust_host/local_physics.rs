@@ -328,6 +328,7 @@ struct LocalPhysicsState {
     // collision, so this cannot be inferred from active_touches.
     sleeping: HashMap<String, SleepingBody>,
     suspended: HashMap<Arc<str>, Arc<str>>,
+    chain_parents: HashMap<Arc<str>, Arc<str>>,
     sleeping_groups: compound::SleepingGroups,
     sleep_cursor: Option<(u64, u64)>,
     sleep_headers: Option<world::HeaderMark>,
@@ -1036,6 +1037,7 @@ impl LocalPhysicsState {
         self.auto_throttle = None;
         self.sleeping.clear();
         self.suspended.clear();
+        self.chain_parents.clear();
         self.sleeping_groups = compound::SleepingGroups::default();
         self.water = physics_water::Watch::default();
         self.wind = air::Watch::default();
@@ -2245,6 +2247,7 @@ fn harvest_activity(
                     ids.into_iter().any(|id| pins.mobile.contains(id))));
         if linked { state.active_roots.insert(part.to_string()); }
     }
+    pins.extend_chains();
     // A new weight changes even a motionless joint's reaction.
     if !pins.held.is_empty() {
         let gravity = read_gravity(ctx, workspace_id);
@@ -2301,9 +2304,17 @@ fn harvest_activity(
             && !pins.held.get(joint).is_some_and(|part| pins.same_body(ctx, part, root))
         {
             state.active_roots.insert(root.to_string());
+            // Detach callbacks can already have retired the reading.
+            // The upper span still needs a solve with the reduced load.
+            if let Some(parent) = state.chain_parents.get(joint) {
+                if excluded_root != Some(parent.as_ref()) && pins.free(ctx, parent) {
+                    state.active_roots.insert(parent.to_string());
+                }
+            }
         }
     }
     state.suspended = std::mem::take(&mut pins.held);
+    state.chain_parents = std::mem::take(&mut pins.chain_parents);
 
     // 3. Check Humanoids for active local intents (`MoveDirection`, `Jump`).
     let humanoid_ids = ctx.borrow().nodes.class_ids_unordered(&["Humanoid"]);
@@ -2565,6 +2576,8 @@ fn active_mover_target_part(
 // when possible; after rewiring, visit only queried rigid components.
 #[derive(Default)]
 struct WakePins {
+    chain_parents: HashMap<Arc<str>, Arc<str>>,
+    children: HashMap<Arc<str>, Vec<(Arc<str>, Arc<str>)>>,
     held: HashMap<Arc<str>, Arc<str>>,
     force_limited: Vec<Arc<str>>,
     track_loads: bool,
@@ -2576,6 +2589,19 @@ struct WakePins {
 }
 
 impl WakePins {
+    fn extend_chains(&mut self) {
+        if self.children.is_empty() { return; }
+        let mut pending: Vec<_> = self.held.values().cloned().collect();
+        while let Some(parent) = pending.pop() {
+            let Some(links) = self.children.remove(&parent) else { continue };
+            for (joint, child) in links {
+                pending.push(child.clone());
+                self.chain_parents.insert(joint.clone(), parent.clone());
+                self.held.insert(joint, child);
+            }
+        }
+    }
+
     fn record_support(&mut self, ctx: &world::WorldRef, joint: &str, part: &str) {
         let w = ctx.borrow();
         if let (Some(joint), Some(part)) = (w.nodes.shared_id(joint), w.nodes.shared_id(part)) {
@@ -2711,6 +2737,19 @@ fn active_mechanical_constraint_parts(
         return None;
     }
     if pins.same_body(ctx,&part0,&part1) { return None; }
+    if u0 && u1 && matches!(class.as_str(), "RopeConstraint" | "RodConstraint") {
+        let p = read_attachment_world_frame(ctx, &att0)?.0;
+        let q = read_attachment_world_frame(ctx, &att1)?.0;
+        let length = read_number(ctx, cid, "Length").unwrap_or(5.);
+        if length > 0. && p[0] == q[0] && p[2] == q[2] && ((p[1]-q[1]).abs()-length).abs() <= 1e-9
+            && read_bool(ctx, cid, if class == "RopeConstraint" { "WinchEnabled" } else { "LimitsEnabled" }) != Some(true)
+        {
+            let (parent, child) = if p[1] > q[1] { (&part0,&part1) } else { (&part1,&part0) };
+            let w = ctx.borrow();
+            pins.children.entry(w.nodes.shared_id(parent)?).or_default()
+                .push((w.nodes.shared_id(cid)?, w.nodes.shared_id(child)?));
+        }
+    }
     if u0 && u1 && pins.track_loads {
         let w = ctx.borrow();
         pins.mobile.extend([&part0, &part1].into_iter().filter_map(|id| w.nodes.shared_id(id)));
@@ -5330,6 +5369,9 @@ fn run_simulation(
     }
     let mut suspended = HashMap::new();
     if !explicit_call {
+        if gravity > 0. {
+            chains.resting(&mech_constraints, &assemblies, &mut suspended);
+        }
         for mc in &mech_constraints {
             let Some(i) = mc.supported_body(&assemblies, gravity) else { continue };
             let body = &mut assemblies[i];
@@ -5626,7 +5668,10 @@ fn run_simulation(
                     .map(|(i, (binding, sample))| (binding.id, loads::Reading {
                         mass: i.checked_sub(first_joint).and_then(|index| {
                             let joint = &mech_constraints[index];
-                            joint.ep0.body().or(joint.ep1.body())
+                            match (joint.ep0.body(), joint.ep1.body()) {
+                                (Some(_), Some(b)) if suspended.get(&b).copied() == Some(joint.id.as_str()) => Some(b),
+                                (a, b) => a.or(b),
+                            }
                         }).map_or(0., |index| assemblies[index].mass),
                         gravity,
                         root: root.clone(),

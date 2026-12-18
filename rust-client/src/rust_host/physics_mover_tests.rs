@@ -10744,6 +10744,57 @@ fn check_stationary_guides(impulse: bool) {
 }
 
 #[test]
+fn hanging_chain_sleeps_as_a_unit_and_releases_below_a_cut() {
+    for class in ["RopeConstraint", "RodConstraint"] {
+        let (lua, ctx, sched) = tests::setup_world(Vec::new());
+        lua.load(format!(r#"
+            workspace.Gravity=60
+            parts,links={{}},{{}}
+            local last
+            for i=0,4 do
+                local p=Instance.new("Part",workspace)
+                p.Anchored,p.CanCollide,p.Size=i==0,false,Vector3.one*2
+                if i==4 then p.Size=Vector3.new(1,2,2) end
+                p.CustomPhysicalProperties=PhysicalProperties.new(1,0,0)
+                p.Position=Vector3.new(0,50-4*i,0)
+                local a=Instance.new("Attachment",p)
+                if last then
+                    local joint=Instance.new("{class}",workspace)
+                    joint.Length=4
+                    if i%2==0 then
+                        joint.Attachment0,joint.Attachment1=a,last
+                    else
+                        joint.Attachment0,joint.Attachment1=last,a
+                    end
+                    parts[i],links[i]=p,joint
+                end
+                last=a
+            end
+            function check(n)
+                for i=1,n do
+                    local f=links[i]:GetDebugAppliedForce(i%2).Y
+                    local expected=480*(n-i+1)-(if n==4 then 240 else 0)
+                    assert(math.abs(f-expected)<.01,i.." force "..f)
+                    assert(math.abs(parts[i].Position.Y-(50-i*4))<.001)
+                end
+            end
+        "#)).exec().unwrap();
+        tests::pump_frames(&lua, &ctx, &sched, 10, 1./60.);
+        lua.load("check(4)").exec().unwrap();
+        let state = ensure_state(&lua);
+        let runs = state.borrow().runs;
+        tests::pump_frames(&lua, &ctx, &sched, 10, 1./60.);
+        assert_eq!(runs, state.borrow().runs, "{class} chain kept stepping");
+        lua.load("other=Instance.new('Part',workspace); other.Position=Vector3.new(100,50,0)").exec().unwrap();
+        tests::pump_frames(&lua, &ctx, &sched, 3, 1./60.);
+        assert_eq!(runs, state.borrow().runs, "unrelated edit woke {class}");
+        lua.load("links[3].Parent=nil; assert(links[3]:GetDebugAppliedForce(1).Magnitude==0)").exec().unwrap();
+        tests::pump_frames(&lua, &ctx, &sched, 3, 1./60.);
+        lua.load("check(2); assert(parts[3].Position.Y<38 and parts[4].Position.Y<34)").exec().unwrap();
+    }
+}
+
+#[test]
 fn stationary_rope_reacts_to_anchor_lever_changes_in_both_orders() {
     for reverse in [false, true] {
         let (lua, ctx, sched) = tests::setup_world(Vec::new());

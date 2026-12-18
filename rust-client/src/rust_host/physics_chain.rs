@@ -452,6 +452,51 @@ pub(super) fn motor(mc: &MechanicalConstraintSpec) -> Option<physics_winch::Winc
 }
 
 impl Chains {
+    // Walk a solved path from its fixed end. Commit the whole path or
+    // none: a moving tail must still transmit its load to the top.
+    pub(super) fn resting<'a>(&self, joints: &'a [MechanicalConstraintSpec],
+        bodies: &[SimulatedAssembly], held: &mut HashMap<usize, &'a str>) {
+        let mut pending = Vec::new();
+        'path: for path in &self.paths {
+            pending.clear();
+            let fixed = |i: usize| ends(&joints[i]).contains(&None);
+            let forward = fixed(path[0]);
+            if forward == fixed(*path.last().unwrap()) { continue; }
+            let mut parent = None;
+            for n in 0..path.len() {
+                let index = path[if forward { n } else { path.len()-1-n }];
+                let joint = &joints[index];
+                let length = match joint.kind {
+                    ConstraintKind::Rod { length, limits: None }
+                    | ConstraintKind::Rope { length, winch: None, .. } => length,
+                    _ => continue 'path,
+                };
+                let (top, bottom) = if joint.ep0.body() == parent {
+                    (&joint.ep0, &joint.ep1)
+                } else {
+                    (&joint.ep1, &joint.ep0)
+                };
+                let Some(i) = bottom.body() else { continue 'path };
+                let body = &bodies[i];
+                if !self.solved(index) || body.joint_count != if n+1 == path.len() { 1 } else { 2 }
+                    || body.grounded || body.controller_driven || body.humanoid_id.is_some()
+                    || !body.movers.is_empty() || body.shifted_by_contact
+                    || len3(body.lin_vel) > 1e-12 || len3(body.ang_vel) > 1e-12
+                { continue 'path; }
+                let (p, _, v, w, ..) = eval_endpoint(top, bodies);
+                let (q, ..) = eval_endpoint(bottom, bodies);
+                if length <= 0. || len3(v) > 1e-12 || len3(w) > 1e-12
+                    || p[0] != q[0] || p[2] != q[2] || (p[1]-q[1]-length).abs() > 1e-9
+                    || len3(sub3(q, body.center())) > 1e-9
+                    || parent.is_some_and(|j: usize| len3(sub3(p, bodies[j].center())) > 1e-9)
+                { continue 'path; }
+                pending.push((i, joint.id.as_str()));
+                parent = Some(i);
+            }
+            held.extend(pending.drain(..));
+        }
+    }
+
     fn network(&mut self, group: Vec<usize>, joints: &[MechanicalConstraintSpec], count: usize) {
         if group.len() > 48 {
             self.matrix.motion.resize(count, [[0.; 3]; 2]);
