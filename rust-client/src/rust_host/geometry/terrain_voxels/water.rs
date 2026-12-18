@@ -688,14 +688,23 @@ pub(crate) fn received_mesh(grid:&crate::save_game::terrain::Liquid,
     let (lo,hi)=aabb_cell_bounds(min,max)?;
     let faces=mesh.water_faces()?;
     let rotate=|v:[f64;3]|std::array::from_fn(|i|(0..3).map(|k|axes[k][i]*v[k]).sum());
-    let mut exact=false;
-    let result=box_cut::integrate(center,faces.iter().map(|t|Some(t.map(rotate))),omega,|add| {
-        exact=grid.visit(lo,hi,box_cut::slab_budget(faces.len()),|start,end,levels| {
+    let triangles = || faces.iter().map(|t|Some(t.map(rotate)));
+    let mut truncated = false;
+    let result=box_cut::integrate_complete(center,triangles(),omega,|add| {
+        truncated = !grid.visit(lo,hi,box_cut::slab_budget(faces.len()),|start,end,levels| {
             let (a,b)=slab(start,end,levels);
             add(a,b,1.);
         });
+        (!truncated).then_some(())
     });
-    if exact {result} else {None}
+    if !truncated { return result; }
+    // Discard the partial walk. Preserve the actual hull and all vertical
+    // gaps when the horizontal samples fit the mesh's clipping budget.
+    let layers = i64::from(hi[1])-i64::from(lo[1])+1;
+    let span = scale3(ext,2./N as f64);
+    box_cut::integrate_complete(center,triangles(),omega,|add| {
+        sampled_layers(grid,min,span,lo[1],layers,|a,b| add(a,b,1.))
+    })
 }
 
 #[cfg(test)]
@@ -767,7 +776,7 @@ pub(crate) fn received_with_limits(grid:&crate::save_game::terrain::Liquid, shap
         // A single interval (including a thin surface) remains exact.
         let span=scale3(ext,2./N as f64);
         let layers=i64::from(hi[1])-i64::from(lo[1])+1;
-        if !aligned && disk.is_none() && layers <= (N*N) as i64
+        if !aligned && disk.is_none()
             && sampled_layers(grid, min, span, lo[1], layers,
                 |a,b| add(&mut ball,&mut drum,&mut poly,a,b)).is_some()
         {
@@ -848,6 +857,7 @@ pub(crate) fn received_with_limits(grid:&crate::save_game::terrain::Liquid, shap
 // bins without spending another full budget on shape intersections.
 fn sampled_layers(grid: &crate::save_game::terrain::Liquid, min: Vector, span: Vector,
     bottom: i32, layers: i64, mut add: impl FnMut(Vector,Vector)) -> Option<()> {
+    if layers > (N*N) as i64 { return None; }
     let samples = |dim: usize| -> [i32; N] {
         std::array::from_fn(|i| ((min[dim] + (i as f64 + 0.5)*span[dim])/CELL_SIZE).floor() as i32)
     };

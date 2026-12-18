@@ -1155,6 +1155,30 @@ mod tests {
     }
 
     #[test]
+    fn layered_water_preserves_wedge_mesh_beyond_face_budget() {
+        use crate::rust_host::geometry::{FixedGeometry, terrain_voxels::water};
+        let mesh = FixedGeometry::from_hulls(vec![[0,1,4,5,6,7].map(|i|
+            std::array::from_fn(|axis| if i & (1<<axis) == 0 { -128. } else { 128. })
+        ).to_vec()]);
+        let mut lake = Liquid::default();
+        for x in 0..8 { for y in 0..6 { for z in 0..8 {
+            lake.insert_tile([x,y,z],Layer::Uniform([17,142]));
+        }}}
+        assert!(!lake.visit([0;3],[63;3],2048,|_,_,_|{}));
+        let spin = Some([1.,-2.,3.]);
+        for rot in [rove_client_core::physics::IDENTITY_ROTATION, [0.,0.,1.,0.,1.,0.,-1.,0.,0.]] {
+            let exact = water::received_with_limits(&lake,3,[128.;3],&rot,[256.;3],512,8192,spin);
+            let wet = water::received_mesh(&lake,&mesh,[128.;3],&rot,[256.;3],spin).unwrap();
+            assert!((wet.fraction-exact.fraction).abs()<1e-8,"{wet:?} vs {exact:?}");
+            assert!((wet.gradient-exact.gradient).abs()<1e-8);
+            for i in 0..3 {
+                assert!((wet.center[i]-exact.center[i]).abs()<1e-6);
+                assert!((wet.spin_load.unwrap()[i]-exact.spin_load.unwrap()[i]).abs()<1e-4);
+            }
+        }
+    }
+
+    #[test]
     fn layered_water_matches_full_cuts_for_rotated_solids() {
         use crate::rust_host::geometry::terrain_voxels::water::received_with_limits;
         let mut lake = Liquid::default();

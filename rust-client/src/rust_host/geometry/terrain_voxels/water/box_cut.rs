@@ -610,6 +610,19 @@ pub(super) fn integrate(
     omega: Option<V>,
     visit: impl FnOnce(&mut dyn FnMut(V, V, f64)),
 ) -> Option<Immersion> {
+    integrate_complete(center, triangles, omega, |add| {
+        visit(add);
+        Some(())
+    })
+}
+
+// A truncated terrain walk must stop before clipping any triangles.
+pub(super) fn integrate_complete(
+    center: V,
+    triangles: impl ExactSizeIterator<Item=Option<[V;3]>>,
+    omega: Option<V>,
+    visit: impl FnOnce(&mut dyn FnMut(V, V, f64)) -> Option<()>,
+) -> Option<Immersion> {
     let mut slabs = Vec::new();
     let mut first = None;
     let mut cells = Vec::new();
@@ -634,7 +647,7 @@ pub(super) fn integrate(
                 slabs.push((a,b,sign));
             }
         }
-    });
+    })?;
     if slabs.len() > budget { return None; }
     merge_slabs(&mut slabs,limit);
     if slabs.len() > limit {
