@@ -624,10 +624,31 @@ fn create_path_follower(lua: &Lua, ctx: &WorldRef, _: &str, args: MultiValue) ->
     Ok(MultiValue::from_vec(vec![instance]))
 }
 
-fn follower_allow_all(lua: &Lua, _: &WorldRef, id: &str, _: MultiValue) -> mlua::Result<MultiValue> {
+pub(super) fn forget_follower(lua: &Lua, id: &str) {
+    let Some(state) = lua.app_data_ref::<Rc<RefCell<State>>>() else { return };
+    let mut state = state.borrow_mut();
+    state.followers.remove(id);
+    if state.followers.is_empty() {
+        state.navigation_monitor = None;
+    }
+}
+
+// Snapshot followers can predate the local registry. A destroyed handle,
+// however, must not recreate a route or its cost tables.
+fn live_follower<'a>(state: &'a mut State, ctx: &WorldRef, id: &str) -> mlua::Result<&'a mut Follower> {
+    if !ctx.borrow().nodes.is_live(id) {
+        return Err(mlua::Error::RuntimeError("NavigationPathFollower was destroyed".into()));
+    }
+    if !state.followers.contains_key(id) {
+        state.followers.insert(id.into(), Follower::default());
+    }
+    Ok(state.followers.get_mut(id).unwrap())
+}
+
+fn follower_allow_all(lua: &Lua, ctx: &WorldRef, id: &str, _: MultiValue) -> mlua::Result<MultiValue> {
     let state = state(lua);
     let mut state = state.borrow_mut();
-    let follower = state.followers.entry(id.into()).or_default();
+    let follower = live_follower(&mut state, ctx, id)?;
     follower.allowed = ["Walk", "Jump", "Climb", "Swim"].into_iter().map(str::to_owned).collect();
     pathfinding::navigation_allowed(&mut follower.agent, &follower.allowed);
     follower.checked = None;
@@ -636,7 +657,7 @@ fn follower_allow_all(lua: &Lua, _: &WorldRef, id: &str, _: MultiValue) -> mlua:
 
 fn follower_set_allowed(
     lua: &Lua,
-    _: &WorldRef,
+    ctx: &WorldRef,
     id: &str,
     args: MultiValue,
 ) -> mlua::Result<MultiValue> {
@@ -657,7 +678,7 @@ fn follower_set_allowed(
     }
     let state = state(lua);
     let mut state = state.borrow_mut();
-    let follower = state.followers.entry(id.into()).or_default();
+    let follower = live_follower(&mut state, ctx, id)?;
     pathfinding::navigation_allowed(&mut follower.agent, &allowed);
     follower.checked = None;
     follower.allowed = allowed;
@@ -666,7 +687,7 @@ fn follower_set_allowed(
 
 fn follower_set_costs(
     lua: &Lua,
-    _: &WorldRef,
+    ctx: &WorldRef,
     id: &str,
     args: MultiValue,
 ) -> mlua::Result<MultiValue> {
@@ -677,7 +698,7 @@ fn follower_set_costs(
     let costs = pathfinding::parse_navigation_costs(table)?;
     let state = state(lua);
     let mut state = state.borrow_mut();
-    let follower = state.followers.entry(id.into()).or_default();
+    let follower = live_follower(&mut state, ctx, id)?;
     if pathfinding::navigation_costs(&mut follower.agent, costs) {
         follower.checked = None;
     }
@@ -718,11 +739,11 @@ fn follower_set_destination(
     };
     let state = state(lua);
     let mut state = state.borrow_mut();
-    let follower = state.followers.entry(id.into()).or_default();
+    let follower = live_follower(&mut state, ctx, id)?;
     follower.destination = Some(destination);
     follower.checked = None;
     follower.arrival_radius = arrival_radius;
-    follower.waypoints.clear();
+    follower.waypoints = Vec::new();
     follower.position = None;
     follower.index = 0;
     drop(state);
@@ -758,7 +779,7 @@ fn follower_update(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlu
             { follower.searches += 1; }
             follower.checked = Some(revision);
             if path_status != "Success" || waypoints.is_empty() {
-                follower.waypoints.clear();
+                follower.waypoints = Vec::new();
                 follower.index = 0;
             } else if follower.waypoints != waypoints {
                 follower.waypoints = waypoints;
@@ -902,7 +923,7 @@ fn follower_reset(lua: &Lua, ctx: &WorldRef, id: &str, _: MultiValue) -> mlua::R
         follower.destination = None;
         follower.checked = None;
         follower.position = None;
-        follower.waypoints.clear();
+        follower.waypoints = Vec::new();
         follower.index = 0;
     }
     drop(state);
@@ -2216,6 +2237,38 @@ mod tests {
             for _, problem in ipairs(problems) do names[problem.Name] = true end
             assert(names.HasHumanoid and names.PartNotAnchored and names.CsgMissingAssetId)
         "#).exec().unwrap();
+    }
+
+    #[test]
+    fn navigation_destroy_releases_routes_without_disturbing_other_followers() {
+        let (lua, _) = setup();
+        lua.load(r#"
+            local nav = game:GetService("NavigationService")
+            local floor = Instance.new("Part", workspace)
+            floor.Size, floor.Position, floor.Anchored = Vector3.new(100,2,20), Vector3.new(0,-1,0), true
+            local function route()
+                local f = nav:CreatePathFollower({WaypointSpacing=1})
+                f:SetDestination(Vector3.xAxis*30)
+                f:Update(Vector3.zero)
+                assert(f:GetNextPosition())
+                return f
+            end
+            survivor = route()
+            for i = 1, 32 do
+                local f = route()
+                f:Destroy()
+                pcall(function() f:SetDestination(Vector3.zero) end)
+                pcall(function() f:SetCosts({Lift=1}) end)
+            end
+            assert(survivor:GetNextPosition())
+        "#).exec().unwrap();
+        assert_eq!(state(&lua).borrow().followers.len(), 1);
+        lua.load("survivor:Reset()").exec().unwrap();
+        assert_eq!(state(&lua).borrow().followers.values().next().unwrap().waypoints.capacity(), 0);
+        lua.load("survivor:Destroy()").exec().unwrap();
+        let s = state(&lua);
+        assert!(s.borrow().followers.is_empty());
+        assert!(s.borrow().navigation_monitor.is_none());
     }
 
     #[test]

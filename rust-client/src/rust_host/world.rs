@@ -6749,6 +6749,8 @@ fn cleanup_destroyed_bindings(lua: &Lua, ctx: &WorldRef, id: &str) {
         let _ = super::remotes::cleanup_instance(lua, ctx, id);
     } else if ctx.borrow().nodes.class_name(id) == Some("Path") {
         super::pathfinding::forget(lua, ctx, id);
+    } else if ctx.borrow().nodes.class_name(id) == Some("NavigationPathFollower") {
+        super::client_0751::forget_follower(lua, id);
     } else if ctx.borrow().nodes.class_name(id) == Some("AnimationPlayer") {
         super::playback::forget_player(lua, id);
         ctx.borrow_mut().animated_frames.remove(id);
