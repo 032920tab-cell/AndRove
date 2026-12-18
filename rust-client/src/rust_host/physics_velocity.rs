@@ -303,14 +303,14 @@ impl OwnedLinear {
 impl Drive {
     pub(super) fn walker_drive(&self, rotation: &[f64; 9], mass: f64)
         -> Option<(([f64; 3], crate::humanoid_motion::MoverAxes), Option<crate::humanoid_motion::MoverLimit>)> {
-        if self.frame.has_reference() { return None; }
         self.motion_target(self.frame.basis(rotation), || Some(mass))
     }
 
     pub(super) fn ramp_times(&self, body: &SimulatedAssembly, gravity: f64, mut emit: impl FnMut(f64)) {
         let mass = body.mass;
         let basis = self.frame.basis(&body.rot);
-        let mut delta = sub3(self.target, mul_mat_vec(&transpose_mat(&basis), body.lin_vel));
+        let relative = sub3(body.lin_vel, self.frame.support_velocity());
+        let mut delta = sub3(self.target, mul_mat_vec(&transpose_mat(&basis), relative));
         let mut bias = [0.; 3];
         for i in 0..3 {
             if i < self.dimensions { bias[i] = gravity * basis[3+i]; }
@@ -1495,7 +1495,10 @@ pub(super) fn solve(
                 if let Some(((target, axes), Some(limit @ crate::humanoid_motion::MoverLimit::Magnitude(_)))) = d.walker_drive(&body.rot, body.mass) {
                     let mut initial = walk.motion.velocity;
                     let mut accel = scale3(sub3(body.lin_vel, initial), 1. / h);
-                    let driven = axes.apply(initial, target);
+                    // A bound reference can have changed velocity since the
+                    // scene snapshot. Use the same sample as the rigid solve.
+                    let live = add3(target, sub3(reference, d.frame.support_velocity()));
+                    let driven = axes.apply(initial, live);
                     let free = axes.apply(accel, [0.; 3]);
                     limit.drive(&mut initial, &mut accel, driven, free, h);
                     delta = sub3(add3(initial, scale3(accel, h)), body.lin_vel);
