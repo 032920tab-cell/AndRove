@@ -206,12 +206,18 @@ pub(super) fn add(cut: &mut CylinderCut, body: box_cut::Bounds, a: V, b: V, sign
         }
         let half = (stop - start) * 0.5;
         let mid = start + half;
-        for (node, w) in [
-            (0.238619186083197, 0.467913934572691),
-            (0.661209386466265, 0.360761573048139),
-            (0.932469514203152, 0.171324492379170),
+        // Chords grow like sqrt(distance) at tangencies. A cubic map
+        // with zero derivative at both endpoints removes that singularity
+        // before Gauss integration, even across wide, thin water layers.
+        for (u, w) in [
+            (0.1488743389816312, 0.2955242247147529),
+            (0.4333953941292472, 0.2692667193099963),
+            (0.6794095682990244, 0.2190863625159820),
+            (0.8650633666889845, 0.1494513491505806),
+            (0.9739065285171717, 0.0666713443086881),
         ] {
-            let weight = w * half * scale;
+            let node = u * (1.5 - 0.5*u*u);
+            let weight = w * half * scale * 1.5 * (1. - u*u);
             for t in [mid - half * node, mid + half * node] {
                 if let Some((p, area, slope, load)) = section(body, lo, hi, t, cut.omega) {
                     if cut.omega.is_some() {

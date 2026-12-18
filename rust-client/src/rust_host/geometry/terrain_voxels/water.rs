@@ -706,6 +706,11 @@ pub(crate) fn received(grid:&crate::save_game::terrain::Liquid, shape:u8, center
 
 pub(crate) fn received_with_budget(grid:&crate::save_game::terrain::Liquid, shape:u8, center:[f64;3],
     rotation:&[f64;9], size:[f64;3], aligned_budget:usize, omega:Option<Vector>) -> Immersion {
+    received_with_limits(grid, shape, center, rotation, size, aligned_budget, 512, omega)
+}
+
+pub(crate) fn received_with_limits(grid:&crate::save_game::terrain::Liquid, shape:u8, center:[f64;3],
+    rotation:&[f64;9], size:[f64;3], aligned_budget:usize, cut_budget:usize, omega:Option<Vector>) -> Immersion {
     let mut half=size.map(|v|v*0.5);
     if shape==0 { half=[half[0].min(half[1]).min(half[2]);3]; }
     if shape==2 { half[1]=half[1].min(half[2]); half[2]=half[1]; }
@@ -729,7 +734,7 @@ pub(crate) fn received_with_budget(grid:&crate::save_game::terrain::Liquid, shap
     // well beyond the polygon clipping budget. Include quarter turns.
     let aligned=shape==1 && axes.iter().all(|axis|
         axis.iter().filter(|&&v|v.abs()>1e-12).count()==1);
-    let budget=if aligned {aligned_budget} else {512};
+    let budget=if aligned {aligned_budget} else {cut_budget};
     // A cylinder aligned with a world axis has a constant disk section.
     // Use the same analytic cut as terrain brushes, even while rolling.
     let disk=if shape==2 {
@@ -762,10 +767,15 @@ pub(crate) fn received_with_budget(grid:&crate::save_game::terrain::Liquid, shap
         // A single interval (including a thin surface) remains exact.
         let span=scale3(ext,2./N as f64);
         let layers=i64::from(hi[1])-i64::from(lo[1])+1;
-        if shape == 0 && layers <= (N*N) as i64 {
-            if let Some(wet) = sphere_layers(grid, center, half[0], min, span, lo[1], layers, omega) {
-                return wet;
-            }
+        if !aligned && disk.is_none() && layers <= (N*N) as i64
+            && sampled_layers(grid, min, span, lo[1], layers,
+                |a,b| add(&mut ball,&mut drum,&mut poly,a,b)).is_some()
+        {
+            return match shape {
+                0=>ball.finish(center,half[0]),
+                2=>drum.finish(center),
+                _=>poly.finish(body),
+            };
         }
         if let Some((axis @ (0 | 2), size)) = disk {
             // Merge equal samples along the barrel, not across heights:
@@ -833,11 +843,11 @@ pub(crate) fn received_with_budget(grid:&crate::save_game::terrain::Liquid, shap
     }
 }
 
-// Keep the vertical gaps between disk sections. Merge equal horizontal
+// Keep the vertical gaps between wet sections. Merge equal horizontal
 // samples into rectangles first so fragmented shores can fall back to
-// bins without spending another full budget on sphere intersections.
-fn sphere_layers(grid: &crate::save_game::terrain::Liquid, center: Vector, radius: f64,
-    min: Vector, span: Vector, bottom: i32, layers: i64, omega: Option<Vector>) -> Option<Immersion> {
+// bins without spending another full budget on shape intersections.
+fn sampled_layers(grid: &crate::save_game::terrain::Liquid, min: Vector, span: Vector,
+    bottom: i32, layers: i64, mut add: impl FnMut(Vector,Vector)) -> Option<()> {
     let samples = |dim: usize| -> [i32; N] {
         std::array::from_fn(|i| ((min[dim] + (i as f64 + 0.5)*span[dim])/CELL_SIZE).floor() as i32)
     };
@@ -862,14 +872,12 @@ fn sphere_layers(grid: &crate::save_game::terrain::Liquid, center: Vector, radiu
             }
         }
     }
-    let mut ball = sphere::Cut::default();
-    ball.omega = omega;
     for &[x,end,z,back,k,base,top] in &cuts[..count] {
         let level = |v: u8| (f64::from(bottom)+f64::from(k)+f64::from(v)/255.)*CELL_SIZE;
         let point = |i: u8, j: u8, y| [min[0]+f64::from(i)*span[0],y,min[2]+f64::from(j)*span[2]];
-        ball.add(center,radius,point(x,z,level(base)),point(end,back,level(top)),1.);
+        add(point(x,z,level(base)),point(end,back,level(top)));
     }
-    Some(ball.finish(center,radius))
+    Some(())
 }
 
 // A four-stud edit can refine the entire snapshot. Scan contiguous rows

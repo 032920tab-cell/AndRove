@@ -1155,6 +1155,28 @@ mod tests {
     }
 
     #[test]
+    fn layered_water_matches_full_cuts_for_rotated_solids() {
+        use crate::rust_host::geometry::terrain_voxels::water::received_with_limits;
+        let mut lake = Liquid::default();
+        for x in 0..8 { for y in 0..6 { for z in 0..8 {
+            lake.insert_tile([x,y,z], Layer::Uniform([17,142]));
+        }}}
+        let rot = [0.8,-0.6,0.,0.6,0.8,0.,0.,0.,1.];
+        for shape in [1,3,4,2] {
+            let sample = |limit| received_with_limits(&lake,shape,[128.;3],&rot,
+                [176.,176.,176.],512,limit,Some([1.,-2.,3.]));
+            let exact = sample(8192);
+            let wet = sample(512);
+            assert!((wet.fraction-exact.fraction).abs()<1e-6,"shape {shape}: {wet:?} vs {exact:?}");
+            assert!((wet.gradient-exact.gradient).abs()<1e-6,"gradient {shape}");
+            for i in 0..3 {
+                assert!((wet.center[i]-exact.center[i]).abs()<1e-4,"center {shape}");
+                assert!((wet.spin_load.unwrap()[i]-exact.spin_load.unwrap()[i]).abs()<0.02,"spin {shape}");
+            }
+        }
+    }
+
+    #[test]
     fn flooded_sphere_keeps_separate_disk_layers_after_cut_budget() {
         use crate::rust_host::geometry::terrain_voxels::water::received_with_budget;
         let mut lake = Liquid::default();
