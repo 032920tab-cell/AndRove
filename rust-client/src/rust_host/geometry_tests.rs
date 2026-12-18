@@ -1664,6 +1664,32 @@ fn are_parts_touching_others_handles_flush_contacts_tolerance_and_part_list() ->
 }
 
 #[test]
+fn world_model_switches_group_source_without_losing_local_matrix() -> mlua::Result<()> {
+    let (lua, ctx) = spatial_test_world(vec![json!({
+        "id":"model","class_name":"WorldModel","name":"View","parent":"ws",
+        "properties":{"CollisionGroups":"Default^0^3\\Ghost^1^3"}
+    })]);
+    lua.load(r#"
+        model = workspace.View
+        target = Instance.new("Part", model)
+        target.CollisionGroup = "Ghost"
+        target.Position = Vector3.zero
+        function check(expected)
+            local hit = model:Raycast(-Vector3.xAxis * 8, Vector3.xAxis * 16)
+            assert((hit ~= nil) == expected)
+            assert(#model:GetPartBoundsInRadius(Vector3.zero, 5) == (expected and 1 or 0))
+            assert(model:CollisionGroupsAreCollidable("Ghost","Default") == expected)
+        end
+        check(true)
+        model.UseWorkspaceCollisionGroups = true
+        check(false)
+    "#).exec()?;
+    super::world::set_engine_property(&ctx, "ws", "CollisionGroups", json!("Default^0^3\\Ghost^1^3"), None)?;
+    super::world::set_engine_property(&ctx, "model", "CollisionGroups", json!("Default^0^1\\Ghost^1^2"), None)?;
+    lua.load("check(true); model.UseWorkspaceCollisionGroups = false; check(false)").exec()
+}
+
+#[test]
 fn world_model_spatial_queries_are_isolated_across_all_world_root_methods() -> mlua::Result<()> {
     let (lua, _world) = spatial_test_world(vec![]);
     let ok: bool = lua
@@ -1744,9 +1770,15 @@ fn world_model_spatial_queries_are_isolated_across_all_world_root_methods() -> m
             local regionHits = wm:FindPartsInRegion3(Region3.new(Vector3.new(-5, -5, -5), Vector3.new(15, 5, 5)))
             assert(#regionHits == 2)
 
-            -- WorldModel inherits Workspace collision groups so Ghost parts work inside WorldModel
+            -- Empty WorldModels start with their own Default group.
             wmTarget.CollisionGroup = "Ghost"
             wmTarget.CFrame = CFrame.new(8, 0, 0)
+            assert(not wm.UseWorkspaceCollisionGroups)
+            assert(not wm:IsCollisionGroupRegistered("Ghost"))
+            assert(#wm:GetRegisteredCollisionGroups() == 1)
+            assert(wm:Spherecast(Vector3.zero, 0.5, Vector3.new(20, 0, 0), exclSource).Instance == wmTarget)
+            wm.UseWorkspaceCollisionGroups = true
+            assert(wm:IsCollisionGroupRegistered("Ghost"))
             assert(wm:Spherecast(Vector3.zero, 0.5, Vector3.new(20, 0, 0), exclSource) == nil)
             exclSource.CollisionGroup = "Ghost"
             local ghostHit = wm:Spherecast(Vector3.zero, 0.5, Vector3.new(20, 0, 0), exclSource)

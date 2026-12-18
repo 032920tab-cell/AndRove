@@ -5860,6 +5860,19 @@ pub(super) fn group_table_in_world(world: &world::World, root: &str) -> mlua::Re
     }
     let workspace_id = world.services.get("Workspace").cloned();
     let root = resolved.unwrap_or_else(|| workspace_id.clone().unwrap_or_else(|| root.to_owned()));
+    // A WorldModel owns a separate matrix even when parented to Workspace.
+    // Opting in switches the lookup source, never the model's stored rows.
+    let model = world.nodes.class_name(&root) == Some("WorldModel");
+    let independent = model
+        && !matches!(
+            world::get_property_from_world(world, &root, "UseWorkspaceCollisionGroups"),
+            Ok(Json::Bool(true))
+        );
+    let source = if model && !independent {
+        workspace_id.as_deref()
+    } else {
+        Some(root.as_str())
+    };
     let read_group_prop = |target: &str| {
         let data = world::local_data(world,target);
         let binary = "CollisionGroupData";
@@ -5883,12 +5896,14 @@ pub(super) fn group_table_in_world(world: &world::World, root: &str) -> mlua::Re
             None
         }
     };
-    let (raw, legacy) = if let Some(found) = read_group_prop(&root)
-        .or_else(|| workspace_id.as_deref().filter(|ws| *ws != root).and_then(read_group_prop))
+    let (raw, legacy) = if let Some(found) = source.and_then(read_group_prop)
         .map(|(value, legacy)| (std::borrow::Cow::Owned(value), legacy))
         // Resolve both received encodings before either host encoding. A
         // supplied binary matrix must never mask a received legacy matrix.
         .or_else(|| {
+            if independent {
+                return None;
+            }
             let settings = world.snapshot.get("client_api")?.get("workspaceSettings")?;
             if let Some(data) = settings.get("CollisionGroupData").filter(|v| !v.is_null()) {
                 return Some((std::borrow::Cow::Borrowed(data), false));
@@ -5905,7 +5920,7 @@ pub(super) fn group_table_in_world(world: &world::World, root: &str) -> mlua::Re
                 mask: u32::MAX,
                 name: "Default".into(),
             }],
-            complete: false,
+            complete: independent,
         });
     };
     let bytes = if legacy {

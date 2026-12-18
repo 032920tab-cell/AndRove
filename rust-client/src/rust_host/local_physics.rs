@@ -14656,12 +14656,17 @@ mod tests {
                 assert(#probe:GetTouchingParts() == expected, "probe "..expected)
             end
         "#).exec().unwrap();
-        for enabled in [false,true,false] {
+        // The touch policy is global, but it filters against the active
+        // model matrix. Changing only the source must refresh existing pairs.
+        for (enabled, shared, expected) in [
+            (true, false, 1), (true, true, 0), (false, true, 1),
+            (true, true, 0), (true, false, 1),
+        ] {
             world::set_engine_property(&ctx,"ws","TouchesUseCollisionGroups",json!(enabled),None).unwrap();
-            lua.load(if enabled { "check(0)" } else { "check(1)" }).exec().unwrap();
+            lua.load(format!("preview.UseWorkspaceCollisionGroups = {shared}; check({expected})")).exec().unwrap();
             pump_frames(&lua,&ctx,&sched,1,0.01);
         }
-        lua.load("assert(events == '+-+', events)").exec().unwrap();
+        lua.load("assert(events == '+-+-+', events)").exec().unwrap();
     }
 
     #[test]
