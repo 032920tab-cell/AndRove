@@ -188,7 +188,7 @@ struct TweenState {
     tags: PlaybackTags,
     attributes: PlaybackAttributes,
     id: String,
-    target: String,
+    target: Option<String>,
     world: WorldRef,
     goals: Vec<(String, Json)>,
     starts: Vec<(String, Json)>,
@@ -551,8 +551,8 @@ impl UserData for TweenHandle {
         playback_archivable!(f);
         f.add_field_method_get("Instance", |lua, this| {
             let s = this.state.borrow();
-            if s.world.borrow().nodes.is_live(&s.target) {
-                world::instance(lua, &s.world, &s.target)
+            if let Some(target) = s.target.as_deref().filter(|id| s.world.borrow().nodes.is_live(id)) {
+                world::instance(lua, &s.world, target)
             } else {
                 Ok(Value::Nil)
             }
@@ -564,6 +564,38 @@ impl UserData for TweenHandle {
     }
     fn add_methods<M: UserDataMethods<Self>>(m: &mut M) {
         playback_attribute_methods!(m);
+        m.add_method("Clone", |lua, this, ()| {
+            let source = this.state.borrow();
+            world::require_serial(lua, &source.world, "Clone")?;
+            if !source.archivable { return Ok(Value::Nil); }
+            // The target and goals are constructor bindings, not ordinary
+            // Instance properties. A clone starts detached with its own
+            // signal identity and no active playback or Debris deadline.
+            let mut store = ensure_store(lua);
+            let id = store.next_tween_key();
+            let state = Rc::new(RefCell::new(TweenState {
+                id,
+                world: source.world.clone(),
+                name: source.name.clone(),
+                attributes: source.attributes.clone(),
+                tags: source.tags.clone(),
+                info: source.info.clone(),
+                archivable: true,
+                destroyed: false,
+                target: None,
+                goals: Vec::new(),
+                starts: Vec::new(),
+                elapsed: 0.,
+                state: 0,
+                last: 0.,
+                last_error: None,
+                cancel_on_play: false,
+                retired: Rc::downgrade(&store.retired_signals),
+            }));
+            drop(store);
+            drop(source);
+            lua.create_userdata(TweenHandle { state }).map(Value::UserData)
+        });
         m.add_method("GetPropertyChangedSignal", |lua, this, key: String| {
             if super::reflection::property("Tween", &key).is_none() {
                 return Err(err(format!("{key} is not a valid property name.")));
@@ -584,7 +616,8 @@ impl UserData for TweenHandle {
                 if s.state == 1 || s.state == 2 {
                     return Ok(());
                 }
-                (s.id.clone(), s.target.clone(), s.goals.clone())
+                let Some(target) = &s.target else { return Ok(()) };
+                (s.id.clone(), target.clone(), s.goals.clone())
             };
             {
                 let mut store = lua
@@ -593,7 +626,7 @@ impl UserData for TweenHandle {
                 for prior in &store.tweens {
                     let mut previous = prior.borrow_mut();
                     if previous.id != id
-                        && previous.target == target
+                        && previous.target.as_deref() == Some(target.as_str())
                         && (previous.state == 1 || previous.state == 2)
                         && previous
                             .goals
@@ -619,7 +652,7 @@ impl UserData for TweenHandle {
                 s.last_error = None;
                 let mut starts = Vec::with_capacity(s.goals.len());
                 for (key, goal) in &s.goals {
-                    let start = full_cframe(world::get_property(&s.world, &s.target, key)?);
+                    let start = full_cframe(world::get_property(&s.world, &target, key)?);
                     if !compatible(&start, goal) {
                         return Err(err("Tween target property changed type"));
                     }
@@ -854,8 +887,7 @@ fn tween_create(
         prune_tweens(&mut store.tweens);
         // Roblox has no cap on live tweens (checked: 3,000 playing plus 5,000
         // created on one server, no error), so neither does Rove.
-        store.next_tween_id = store.next_tween_id.wrapping_add(1).max(1);
-        let tween_id = format!("local-tween-{}", store.next_tween_id);
+        let tween_id = store.next_tween_key();
         let retired = Rc::downgrade(&store.retired_signals);
         let state = Rc::new(RefCell::new(TweenState {
             destroyed: false,
@@ -864,7 +896,7 @@ fn tween_create(
             tags: Default::default(),
             attributes: None,
             id: tween_id,
-            target,
+            target: Some(target),
             world: ctx.clone(),
             goals: values,
             starts: Vec::new(),
@@ -884,6 +916,13 @@ fn tween_create(
         lua.create_userdata(TweenHandle { state })?,
     )]))
 }
+impl Store {
+    fn next_tween_key(&mut self) -> String {
+        self.next_tween_id = self.next_tween_id.wrapping_add(1).max(1);
+        format!("local-tween-{}", self.next_tween_id)
+    }
+}
+
 fn tween_get_value(
     _lua: &Lua,
     ctx: &WorldRef,
@@ -4455,21 +4494,22 @@ pub fn step(lua: &Lua, ctx: &WorldRef, elapsed: f64) -> mlua::Result<()> {
             // These classes cache transport separately from world properties.
             // Use normal instance assignment for them, preserving validation
             // and mixer invalidation without changing spatial tween semantics.
-            let audio = matches!(ctx.borrow().nodes.class_name(&s.target), Some("Sound" | "AudioPlayer"));
+            let Some(target) = s.target.as_deref() else { return Ok(()) };
+            let audio = matches!(ctx.borrow().nodes.class_name(target), Some("Sound" | "AudioPlayer"));
             for ((key, goal), (_, start)) in s.goals.iter().zip(&s.starts) {
                 let v = tween_value(lua, start, goal, alpha)?;
-                if world::get_property(ctx, &s.target, key).is_ok_and(|old| old == v) {
+                if world::get_property(ctx, target, key).is_ok_and(|old| old == v) {
                     continue;
                 }
                 let value = values::from_json(lua, &v)?;
                 if audio {
                     use mlua::ObjectLike;
-                    let Value::UserData(instance) = world::instance(lua, ctx, &s.target)? else {
+                    let Value::UserData(instance) = world::instance(lua, ctx, target)? else {
                         return Err(err("Tween audio target unavailable"));
                     };
                     instance.set(key.as_str(), value)?;
                 } else {
-                    world::set_property(lua, ctx, &s.target, key, values::to_json(lua, &value)?)?;
+                    world::set_property(lua, ctx, target, key, values::to_json(lua, &value)?)?;
                 }
             }
             Ok(())

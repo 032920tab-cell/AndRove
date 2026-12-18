@@ -20,7 +20,7 @@ fn local_tween(ctx: &WorldRef, info: TweenInfo) -> Rc<RefCell<TweenState>> {
         tags: Default::default(),
         attributes: None,
         id: "tween-test".into(),
-        target: "part".into(),
+        target: Some("part".into()),
         world: ctx.clone(),
         goals: vec![("Transparency".into(), json!(1.0))],
         starts: vec![("Transparency".into(), json!(0.0))],
@@ -1437,6 +1437,41 @@ fn animation_player_parameters_are_typed_isolated_and_released() -> mlua::Result
     "#).exec()?;
     assert!(ensure_store(&lua).player_parameters.is_empty());
     Ok(())
+}
+
+#[test]
+fn tween_clone_is_detached_and_has_independent_properties_and_signals() -> mlua::Result<()> {
+    let (lua, ctx) = animation_content_test_world("", "");
+    let scheduler = Rc::new(RefCell::new(super::super::scheduler::Scheduler::new()));
+    super::super::scheduler::install(&lua, &scheduler)?;
+    lua.load(r#"
+        target = Instance.new("NumberValue", workspace)
+        original = game:GetService("TweenService"):Create(target, TweenInfo.new(.25), {Value=12})
+        original.Name = "Slide"
+        original:AddTag("Motion")
+        original:SetAttribute("Rank", 1)
+        original:Play()
+        local clone = original:Clone()
+        assert(clone ~= original and clone:IsA("Tween") and clone.Name == "Slide")
+        assert(clone.Instance == nil and clone.Parent == nil and original.Instance == target)
+        assert(clone:HasTag("Motion") and clone:GetAttribute("Rank") == 1)
+        clone:RemoveTag("Motion")
+        clone:SetAttribute("Rank", 2)
+        clone.Name = "Other"
+        assert(original:HasTag("Motion") and original:GetAttribute("Rank") == 1)
+        assert(original.Name == "Slide")
+        destroyed = 0
+        original.Destroying:Connect(function() destroyed += 100 end)
+        clone.Destroying:Connect(function() destroyed += 1 end)
+        clone:Play()
+        clone:Destroy()
+        original.Archivable = false
+        assert(original:Clone() == nil)
+        assert(original.PlaybackState == Enum.PlaybackState.Playing)
+    "#).exec()?;
+    step(&lua, &ctx, 0.5)?;
+    super::super::scheduler::step(&lua, &scheduler, Instant::now(), Duration::from_millis(50));
+    lua.load("assert(target.Value == 12 and destroyed == 1)").exec()
 }
 
 #[test]
