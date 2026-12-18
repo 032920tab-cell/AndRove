@@ -730,6 +730,8 @@ struct LoadNotice {
     was_ready: bool,
     last_heartbeat: Option<f64>,
     stale_reported: bool,
+    world_commit: Option<(u64, f64)>,
+    world_stalled: bool,
     wait_phase: Option<&'static str>,
     wait_since: f64,
 }
@@ -777,6 +779,25 @@ impl LoadNotice {
         if self.was_ready {
             return None;
         }
+        let progress = &sample["load_progress"];
+        // A live connection clock does not imply that world data is loading.
+        // Rejected packets and repeated telemetry are not forward progress.
+        let commits = progress["world_packets_committed"].as_u64();
+        let mut resumed = false;
+        if let (true, Some(count), Some(now)) = (
+            sample["load_stage"] == "world" && progress["initial_world_tag_received"] == false,
+            commits, wall,
+        ) {
+            if self.world_commit.is_none_or(|(previous, since)| previous != count || now < since) {
+                resumed = self.world_stalled && self.world_commit
+                    .is_some_and(|(previous, since)| count > previous && now >= since);
+                self.world_commit = Some((count, now));
+                self.world_stalled = false;
+            }
+        } else {
+            self.world_commit = None;
+            self.world_stalled = false;
+        }
         if matches!((wall, self.last_heartbeat), (Some(now), Some(last)) if now - last >= 10.) {
             return (!std::mem::replace(&mut self.stale_reported, true))
                 .then_some("No connection update for 10 seconds. The displayed loading stage may be stale.");
@@ -784,8 +805,18 @@ impl LoadNotice {
         if seconds < 10. {
             return None;
         }
-        let progress = &sample["load_progress"];
         let rejected = progress["world_packets_rejected"].as_u64().unwrap_or(0) > 0;
+        if matches!((wall, self.world_commit), (Some(now), Some((_, since))) if now - since >= 10.) {
+            if !self.world_stalled {
+                self.world_stalled = true;
+                return Some(if rejected {
+                    "No world packets accepted for 10 seconds. Some packets were rejected during loading."
+                } else {
+                    "No world packets accepted for 10 seconds. Still waiting for initial replication to finish."
+                });
+            }
+            return None;
+        }
         let message = match sample["load_stage"].as_str()? {
             "globals" if progress["schema_received"] == false =>
                 "Connected. Waiting for the world schema.",
@@ -799,7 +830,11 @@ impl LoadNotice {
             "runtime" => "World and local player received. Waiting for Luau to start.",
             _ => return None,
         };
-        (self.last.replace(message) != Some(message)).then_some(message)
+        let changed = self.last.replace(message) != Some(message);
+        if resumed {
+            return Some("World packets are being accepted again. Initial replication is still loading.");
+        }
+        changed.then_some(message)
     }
 }
 
@@ -907,6 +942,30 @@ mod tests {
         assert!(loading.observe(&sample(51, 2, 1, false)).unwrap().contains("stale"));
         assert!(loading.observe(&sample(52, 3, 1, true)).is_none());
         assert!(loading.observe(&sample(72, 3, 1, true)).is_none());
+    }
+
+    #[test]
+    fn active_connection_reports_stalled_world_until_commits_resume() {
+        let mut loading = LoadNotice::default();
+        let sample = |t, count, rejected, seq| json!({
+            "phase":"connected", "elapsed_seconds":t, "connected_seconds":t,
+            "allocation_seq":seq, "load_stage":"world", "luau_ready":false,
+            "load_progress":{"initial_world_tag_received":false,
+                "world_packets_committed":count,"world_packets_rejected":rejected}
+        });
+        assert!(loading.observe(&sample(1, 2, 0, 0)).is_none());
+        assert!(loading.observe(&sample(10, 3, 0, 0)).unwrap().contains("Waiting"));
+        assert!(loading.observe(&sample(19, 3, 0, 0)).is_none());
+        assert!(loading.observe(&sample(20, 3, 1, 0)).unwrap().contains("No world packets"));
+        assert!(loading.observe(&sample(30, 3, 2, 0)).is_none());
+        assert!(loading.observe(&sample(31, 4, 2, 0)).unwrap().contains("accepted again"));
+        assert!(loading.observe(&sample(32, 4, 2, 0)).is_none());
+        assert!(loading.observe(&sample(41, 4, 2, 0)).unwrap().contains("No world packets"));
+        assert!(!loading.observe(&sample(51, 4, 0, 1)).unwrap().contains("No world packets"));
+        let mut tagged = sample(61, 4, 0, 1);
+        tagged["load_stage"] = json!("local_player");
+        tagged["load_progress"]["initial_world_tag_received"] = json!(true);
+        assert!(loading.observe(&tagged).unwrap().contains("local player"));
     }
 
     #[test]
