@@ -337,6 +337,10 @@ impl Load {
     }
 }
 impl Air {
+    pub(super) fn drives_resting(&self) -> bool {
+        self.gust > 0. || non_zero_vec3(self.wind)
+    }
+
     pub(crate) fn relative_speed(lua: &Lua, ctx: &world::WorldRef, target: &str, pos: V) -> Option<f64> {
         let root = joint_graph::container(ctx,target,false).ok()??;
         let local = Self::read(ctx,&root).at(pos,time(lua));
@@ -524,7 +528,7 @@ pub(super) fn wake(
     root: &str,
     excluded: Option<&str>,
 ) {
-    let wind = Air::simulation(ctx, root).filter(|a| a.gust > 0. || non_zero_vec3(a.wind));
+    let wind = Air::simulation(ctx, root).filter(Air::drives_resting);
     let changed = state.wind.current != wind;
     state.wind.current = wind;
     if wind.is_none() {

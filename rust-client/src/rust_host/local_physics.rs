@@ -5876,7 +5876,10 @@ fn run_simulation(
         let weightless = workspace_step && gravity == 0. && !asm.grounded
             && asm.lin_vel == [0.; 3] && asm.ang_vel == [0.; 3]
             && asm.humanoid_id.is_none() && asm.movers.is_empty()
-            && mech_constraints.is_empty() && atmosphere.is_none() && water.is_none();
+            // Still air and water only damp motion at zero gravity. A joint
+            // elsewhere in the scene cannot apply an impulse to this body.
+            && asm.joint_count == 0
+            && !atmosphere.as_ref().is_some_and(air::Air::drives_resting);
         let awake = asm.movers.iter().any(|m| !asm.grounded || !m.resting_brake())
             || asm.controller_driven
             // Opposing contacts in a tight gap can cancel. Only the net
@@ -14855,6 +14858,41 @@ mod tests {
             preview:StepPhysics(.01)
             assert(not other.Parent and high.Parent == preview, "height threshold")
         "#).exec().unwrap();
+    }
+
+    #[test]
+    fn weightless_sleep_is_local_to_each_assembly_in_still_fluids() {
+        let (lua, ctx, sched) = setup_world(Vec::new());
+        world::set_engine_property(&ctx, "ws", "FluidForces",
+            json!({"$enum":{"type":"FluidForces","value":1}}), None).unwrap();
+        lua.load(r#"
+            workspace.Gravity=0
+            workspace.Terrain:FillBlock(CFrame.new(0,48,0),Vector3.one*16,Enum.Material.Water)
+            local function part(x)
+                local p=Instance.new("Part",workspace)
+                p.Size=Vector3.one*2
+                p.Position=Vector3.new(x,48,0)
+                return p
+            end
+            wet,dry=part(0),part(20)
+            local pivot=part(40)
+            pivot.Anchored=true
+            rotor=part(44)
+            local a=Instance.new("Attachment",pivot)
+            a.Position=Vector3.xAxis*4
+            local hinge=Instance.new("HingeConstraint",pivot)
+            hinge.Attachment0,hinge.Attachment1=a,Instance.new("Attachment",rotor)
+            hinge.ActuatorType=Enum.ActuatorType.Motor
+            hinge.AngularVelocity,hinge.MotorMaxTorque=2,10000
+            workspace:StepPhysics(1/60)
+        "#).exec().unwrap();
+        pump_frames(&lua,&ctx,&sched,4,1./60.);
+        lua.load("assert(rotor.AssemblyAngularVelocity.Magnitude>1)").exec().unwrap();
+        let state=ensure_state(&lua);
+        assert_eq!(state.borrow().sleeping.len(),2);
+        lua.load("workspace.GlobalWind=Vector3.xAxis*100").exec().unwrap();
+        pump_frames(&lua,&ctx,&sched,3,1./60.);
+        lua.load("assert(wet.AssemblyLinearVelocity.X>0 and dry.AssemblyLinearVelocity.X>0)").exec().unwrap();
     }
 
     #[test]
