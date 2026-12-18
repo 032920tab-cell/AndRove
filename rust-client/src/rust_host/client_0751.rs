@@ -67,6 +67,7 @@ struct Follower {
     root_height: f64,
     position: Option<[f64; 3]>,
     checked: Option<u64>,
+    search_origin: [f64; 3],
     #[cfg(test)]
     searches: usize,
     waypoints: Vec<NavigationWaypoint>,
@@ -85,6 +86,7 @@ impl Default for Follower {
             root_height: 0.,
             position: None,
             checked: None,
+            search_origin: [0.; 3],
             #[cfg(test)]
             searches: 0,
             waypoints: Vec::new(),
@@ -871,6 +873,11 @@ fn follower_update(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlu
             // signal delivery so Update cannot consume Blocked notifications.
             let monitor = navigation_monitor.get_or_insert_with(Default::default);
             let revision = monitor.navigation_revision(ctx);
+            if follower.checked.is_some_and(|checked| monitor.unaffected(
+                checked, &follower.agent, follower.search_origin, destination,
+            )) {
+                follower.checked = Some(revision);
+            }
             let displaced = follower.checked == Some(revision) && previous != Some(position) && follower.link_start.is_none()
                 && (follower.waypoints.is_empty()
                     || (follower.index < follower.waypoints.len()
@@ -881,6 +888,7 @@ fn follower_update(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlu
                 // Mid-link positions can snap to the wrong floor. Recheck
                 // the edge from its entrance, not from midair.
                 let start = follower.link_start.map_or(position, |i| follower.waypoints[i].position);
+                follower.search_origin = start;
                 (follower.agent.clone(), start, destination, revision)
             })
         });
@@ -2467,6 +2475,47 @@ mod tests {
             assert(f.Status.Name == "TraversingPath" and f:GetNextPosition().X > 16)
         "#).exec().unwrap();
         assert_eq!(state(&lua).borrow().followers.values().next().unwrap().searches, 4);
+    }
+
+    #[test]
+    fn navigation_followers_ignore_distant_terrain_but_not_missed_edits() {
+        let (lua, _, _) = crate::rust_host::pathfinding_tests::setup();
+        lua.load(r#"
+            local nav = game:GetService("NavigationService")
+            local t = workspace.Terrain
+            local function bridge(material)
+                t:FillBlock(CFrame.new(0,-2,0), Vector3.new(16,4,16), material)
+            end
+            t:FillBlock(CFrame.new(0,-2,0), Vector3.new(64,4,16), Enum.Material.Grass)
+            local start, goal = Vector3.new(-24,0,0), Vector3.new(24,0,0)
+            local followers = {}
+            for i=1,4 do
+                local f = nav:CreatePathFollower({AgentCanJump=false})
+                f:SetDestination(goal)
+                f:Update(start)
+                assert(f.Status.Name == "TraversingPath")
+                followers[i] = f
+            end
+            local function update(expected)
+                for _,f in followers do
+                    f:Update(start)
+                    assert(f.Status.Name == expected, f.Status.Name)
+                end
+            end
+            for i=1,8 do
+                t:FillBlock(CFrame.new(512+i*8,2,0), Vector3.one*8, Enum.Material.Rock)
+                update("TraversingPath")
+            end
+            bridge(Enum.Material.Air)
+            followers[1]:Update(start)
+            t:FillBlock(CFrame.new(-512,2,0), Vector3.one*8, Enum.Material.Rock)
+            update("Failed")
+            bridge(Enum.Material.Grass)
+            update("TraversingPath")
+        "#).exec().unwrap();
+        for f in state(&lua).borrow().followers.values() {
+            assert_eq!(f.searches, 3, "initial path, broken bridge, restored bridge");
+        }
     }
 
     #[test]

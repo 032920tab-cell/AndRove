@@ -400,6 +400,7 @@ pub(in crate::rust_host) struct Monitor {
     cursor: Option<world::SyncCursor>,
     header: Option<world::HeaderMark>,
     revision: u64,
+    last_terrain_edit: Option<Bounds>,
     pub(super) clear_air: Option<Bounds>,
     rigs: Option<Box<RigFilter>>,
     #[cfg(test)]
@@ -503,6 +504,17 @@ pub(super) fn only_character_changes(
 }
 
 impl Monitor {
+    pub(crate) fn unaffected(&self, checked: u64, params: &AgentParameters,
+        start: [f64; 3], finish: [f64; 3]) -> bool {
+        // All followers share the sample, including later callers for whom
+        // sample() has no new edits. Missing a revision requires a recheck.
+        if checked.checked_add(1) != Some(self.revision) { return false; }
+        self.last_terrain_edit.is_some_and(|edit| {
+            let bounds = search_bounds(start, finish);
+            !bounds.with_snap_margin(params, start, finish).navigation_region(params).overlaps(&edit)
+        })
+    }
+
     pub(crate) fn navigation_revision(&mut self, ctx: &WorldRef) -> u64 {
         let owner = world_key(ctx);
         if self.world != owner {
@@ -609,6 +621,7 @@ impl Monitor {
             RigFilter::trim(&mut self.rigs, prior_entries);
         }
         if dirty || edits.is_some() {
+            self.last_terrain_edit = if dirty { None } else { edits };
             self.clear_air = None;
             self.revision = self.revision.wrapping_add(1).max(1);
         }

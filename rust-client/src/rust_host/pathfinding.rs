@@ -1003,6 +1003,17 @@ struct Bounds {
 }
 
 impl Bounds {
+    fn with_snap_margin(mut self, params: &AgentParameters, start: [f64; 3], finish: [f64; 3]) -> Self {
+        let reach = SNAP_EXTENT + params.radius;
+        for axis in [0, 2] {
+            self.low[axis] = self.low[axis].min(start[axis].min(finish[axis]) - reach);
+            self.high[axis] = self.high[axis].max(start[axis].max(finish[axis]) + reach);
+        }
+        self.low[1] = self.low[1].min(start[1].min(finish[1]) - SNAP_EXTENT);
+        self.high[1] = self.high[1].max(start[1].max(finish[1]) + SNAP_EXTENT);
+        self
+    }
+
     fn navigation_region(self, params: &AgentParameters) -> Self {
         let pad = params.radius + 2.;
         Self {
@@ -3330,6 +3341,23 @@ pub(crate) fn navigation_project(
     nav.snap_endpoint(position, params).map(|(position, ..)| position)
 }
 
+fn search_bounds(start: [f64; 3], finish: [f64; 3]) -> Bounds {
+    let dist_xz = (finish[0] - start[0]).hypot(finish[2] - start[2]);
+    let margin = (dist_xz * 0.6 + 32.0).clamp(32.0, 256.0);
+    Bounds {
+        low: [
+            start[0].min(finish[0]) - margin,
+            start[1].min(finish[1]) - MAX_SAFE_DROP - 16.,
+            start[2].min(finish[2]) - margin,
+        ],
+        high: [
+            start[0].max(finish[0]) + margin,
+            start[1].max(finish[1]) + MAX_JUMP_HEIGHT + 32.,
+            start[2].max(finish[2]) + margin,
+        ],
+    }
+}
+
 fn run_compute(
     ctx: &WorldRef,
     params: &AgentParameters,
@@ -3346,20 +3374,7 @@ fn run_compute(
         return (PathStatusKind::ClosestOutOfRange, Vec::new());
     }
 
-    let dist_xz = (finish[0] - start[0]).hypot(finish[2] - start[2]);
-    let margin = (dist_xz * 0.6 + 32.0).clamp(32.0, 256.0);
-    let query_bounds = Bounds {
-        low: [
-            start[0].min(finish[0]) - margin,
-            start[1].min(finish[1]) - MAX_SAFE_DROP - 16.0,
-            start[2].min(finish[2]) - margin,
-        ],
-        high: [
-            start[0].max(finish[0]) + margin,
-            start[1].max(finish[1]) + MAX_JUMP_HEIGHT + 32.0,
-            start[2].max(finish[2]) + margin,
-        ],
-    };
+    let query_bounds = search_bounds(start, finish);
 
     // The area searched covers walkable ground up to SNAP_EXTENT above and
     // below either endpoint; sideways, it first covers the usual margin, and
@@ -3373,13 +3388,7 @@ fn run_compute(
     };
     let mut snapped = (nav.snap_endpoint(start, params), nav.snap_endpoint(finish, params));
     if snapped.0.is_none() || snapped.1.is_none() {
-        let reach = SNAP_EXTENT + params.radius;
-        for p in [start, finish] {
-            nav_bounds.low[0] = nav_bounds.low[0].min(p[0] - reach);
-            nav_bounds.low[2] = nav_bounds.low[2].min(p[2] - reach);
-            nav_bounds.high[0] = nav_bounds.high[0].max(p[0] + reach);
-            nav_bounds.high[2] = nav_bounds.high[2].max(p[2] + reach);
-        }
+        nav_bounds = query_bounds.with_snap_margin(params, start, finish);
         let Some(wider) = NavWorld::build(ctx, params, nav_bounds) else {
             return (PathStatusKind::NoPath, Vec::new());
         };
