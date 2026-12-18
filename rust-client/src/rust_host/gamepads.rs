@@ -7,6 +7,8 @@ use mlua::Result;
 #[derive(Default)]
 pub(super) struct Pad {
     pub inputs: BTreeMap<i32, String>,
+    // Cached idle InputObjects don't constitute evidence of a real input.
+    pub observed: u32,
     pub sticks: [[f64;2];2],
     pub playback_sticks: [bool; 2],
     pub driving: bool,
@@ -189,6 +191,22 @@ pub(super) fn disconnect_all(lua: &Lua, ctx: &WorldRef, service: &str) -> Result
     Ok(())
 }
 
+fn declared_keys(ctx: &WorldRef, slot: u8) -> u32 {
+    let w=ctx.borrow();
+    let Some(devices)=w.snapshot["client_api"].get("gamepadKeys") else { return 0 };
+    const SLOTS: [&str;8]=["Gamepad1","Gamepad2","Gamepad3","Gamepad4",
+        "Gamepad5","Gamepad6","Gamepad7","Gamepad8"];
+    let Some(keys)=devices.get(SLOTS[slot as usize]).and_then(Json::as_array)
+        .filter(|keys| keys.len()<=18) else { return 0 };
+    let mut mask=0;
+    static NAMES: std::sync::LazyLock<[Option<&'static str>;18]> = std::sync::LazyLock::new(||
+        std::array::from_fn(|i| enums::catalog_name("KeyCode",1000+i as i64)));
+    for name in keys.iter().filter_map(Json::as_str) {
+        if let Some(i)=NAMES.iter().position(|&n| n==Some(name)) { mask |= 1<<i; }
+    }
+    mask
+}
+
 pub(super) fn query(
     lua: &Lua,
     ctx: &WorldRef,
@@ -218,7 +236,7 @@ pub(super) fn query(
         u8::MAX
     };
     let bit = 1u8.checked_shl(slot.into()).unwrap_or(0);
-    let pad = state.gamepads.get(&slot);
+    let pad = state.gamepads.get_mut(&slot);
     match method {
         "GetGamepadConnected" => ret(Value::Boolean(pad.is_some())),
         "IsNavigationGamepad" => ret(Value::Boolean(state.navigation_gamepads & bit != 0)),
@@ -232,17 +250,34 @@ pub(super) fn query(
         }
         "IsGamepadButtonDown" | "GamepadSupports" => {
             let key = enums::cast_enum_arg(lua, "KeyCode", args.get(1), 2)?;
-            let yes = pad.and_then(|p| p.inputs.get(&key)).is_some_and(|id| {
-                method == "GamepadSupports"
-                    || state.contacts.values().any(|contact| &contact.id == id)
-            });
+            if method=="GamepadSupports" {
+                let yes=pad.is_some_and(|p| (1000..=1017).contains(&key)
+                    && (p.observed | declared_keys(ctx,slot)) & (1 << (key-1000)) != 0);
+                return ret(Value::Boolean(yes));
+            }
+            let yes = pad.and_then(|p| p.inputs.get(&key)).is_some_and(|id|
+                state.contacts.values().any(|contact| &contact.id == id));
             ret(Value::Boolean(yes))
         }
         _ => {
             let list = lua.create_table()?;
             if let Some(pad) = pad {
-                for (&key, id) in &pad.inputs {
+                let keys=pad.observed | declared_keys(ctx,slot);
+                for key in 1000..=1017 {
+                    if keys & (1 << (key-1000)) == 0 { continue; }
                     if method == "GetGamepadState" {
+                        let id=match pad.inputs.entry(key) {
+                            std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
+                            std::collections::btree_map::Entry::Vacant(e) => {
+                                let Some(name)=enums::catalog_name("KeyCode",i64::from(key)) else { continue };
+                                state.next_id=state.next_id.saturating_add(1);
+                                let id=format!("__input_{}",state.next_id);
+                                write_input_object(lua,ctx,&id,
+                                    enum_json_lua(lua,"UserInputType",&format!("Gamepad{}",slot+1))?,
+                                    enum_json_lua(lua,"KeyCode",name)?,"None",&Json::Null)?;
+                                e.insert(id)
+                            }
+                        };
                         list.raw_push(world::instance(lua, ctx, id)?)?;
                     } else if let Some(item) = enums::enum_item_by_value(lua, "KeyCode", key)? {
                         list.raw_push(item)?;

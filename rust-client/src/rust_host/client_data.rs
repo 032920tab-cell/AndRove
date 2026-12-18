@@ -1440,6 +1440,9 @@ impl Runtime {
     /// The sensors topic accepts right-handed [x,y,z] samples: RotationRate
     /// (rad/s), Gravity and LinearAcceleration (m/s², gravity excluded from
     /// linear acceleration). Supply any legacy UIS records in the same patch.
+    /// gamepadKeys maps connected slots to KeyCode names, for example
+    /// {"Gamepad1":["ButtonA","Thumbstick1"]}. Input events add observed
+    /// controls for the lifetime of the connection.
     /// haptics maps connected controller slots to supported VibrationMotor
     /// names, e.g. {"Gamepad1":["Large","Small"]}. Frame haptic_motors
     /// effects carry changed levels keyed by slot and then motor name.

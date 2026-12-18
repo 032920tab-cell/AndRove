@@ -37,6 +37,51 @@ fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<SchedulerRef> {
 }
 
 #[test]
+fn gamepad_declared_keys_expose_idle_state_without_synthesizing_presses() -> mlua::Result<()> {
+    let lua=Lua::new();
+    let ctx=fixture();
+    let _scheduler=install(&lua,&ctx)?;
+    input::update_capabilities(&lua,&json!({"GamepadEnabled":true}))?;
+    lua.globals().set("uis",world::instance(&lua,&ctx,"uis")?)?;
+    let patch=|keys| {
+        let data=json!({"gamepadKeys":{"Gamepad2":keys}});
+        ctx.borrow_mut().snapshot.patch_client_data(data.as_object().unwrap().clone());
+    };
+    patch(json!(["Thumbstick1","ButtonA","ButtonA","Space","UnknownKey"]));
+    lua.load(r#"
+        pad,a=Enum.UserInputType.Gamepad2,Enum.KeyCode.ButtonA
+        assert(not uis:GamepadSupports(pad,a))
+    "#).exec()?;
+    input::action(&lua,&ctx,&json!([{"phase":"connect","input_type":"Gamepad2"}]))?;
+    lua.load(r#"
+        local codes=uis:GetSupportedGamepadKeyCodes(pad)
+        assert(#codes==2 and codes[1]==a and codes[2]==Enum.KeyCode.Thumbstick1)
+        assert(uis:GamepadSupports(pad,a) and not uis:GamepadSupports(pad,Enum.KeyCode.Space))
+        assert(not uis:IsGamepadButtonDown(pad,a))
+        local all=uis:GetGamepadState(pad)
+        button,stick=all[1],all[2]
+        assert(#all==2 and button.KeyCode==a and button.UserInputType==pad)
+        assert(button.UserInputState==Enum.UserInputState.None)
+        assert(stick.Position==vector.create(0,0,0) and stick.Delta==vector.create(0,0,0))
+        assert(uis:GetGamepadState(pad)[1]==button)
+    "#).exec()?;
+    input::action(&lua,&ctx,&json!([{"phase":"begin","input_type":"Gamepad2","key_code":"ButtonA"}]))?;
+    patch(json!(["ButtonB"]));
+    lua.load(r#"
+        assert(button.UserInputState==Enum.UserInputState.Begin)
+        assert(uis:IsGamepadButtonDown(pad,a) and uis:GamepadSupports(pad,a))
+        assert(not uis:GamepadSupports(pad,Enum.KeyCode.Thumbstick1))
+        local all=uis:GetGamepadState(pad)
+        assert(#all==2 and all[1]==button and all[2].KeyCode==Enum.KeyCode.ButtonB)
+    "#).exec()?;
+    input::action(&lua,&ctx,&json!([
+        {"phase":"disconnect","input_type":"Gamepad2"},
+        {"phase":"connect","input_type":"Gamepad2"}
+    ]))?;
+    lua.load("assert(not uis:GamepadSupports(pad,a) and #uis:GetGamepadState(pad)==1)").exec()
+}
+
+#[test]
 fn gamepad_haptics_follow_connected_slots_and_emit_final_levels() -> mlua::Result<()> {
     let lua=Lua::new();
     let ctx=fixture();

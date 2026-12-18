@@ -616,6 +616,56 @@ fn method_delta(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::
     input_method(lua, ctx, id, args, "GetMouseDelta")
 }
 
+fn write_input_object(lua: &Lua, ctx: &WorldRef, id: &str, type_value: Json,
+    key_value: Json, state_name: &str, event: &Json) -> mlua::Result<()> {
+    let mut node = Node {
+        id: id.to_owned(),
+        class_name: "InputObject".into(),
+        name: "InputObject".into(),
+        parent: None,
+        destroyed: false,
+        parent_locked: false,
+        server_owned: false,
+        received_creation_complete: false,
+        attributes_known: true,
+        collection_tags_known: true,
+        projected: None,
+        data: crate::rust_host::world::NodeData {
+            properties: Default::default(),
+            local_overrides: Default::default(),
+            attributes: Default::default(),
+            revisions: Default::default(),
+            local_revision: 0,
+            collection_tags: Default::default(),
+        }
+        .pack(),
+    };
+    node.properties.insert("UserInputType".into(), type_value);
+    node.properties.insert("KeyCode".into(), key_value);
+    node.properties.insert(
+        "UserInputState".into(),
+        enum_json_lua(lua, "UserInputState", state_name)?,
+    );
+    node.properties.insert(
+        "Position".into(),
+        event
+            .get("position")
+            .cloned()
+            .map(|a| json!({"$vector3":a}))
+            .unwrap_or(json!({"$vector3":[0,0,0]})),
+    );
+    node.properties.insert(
+        "Delta".into(),
+        event
+            .get("delta")
+            .cloned()
+            .map(|a| json!({"$vector3":a}))
+            .unwrap_or(json!({"$vector3":[0,0,0]})),
+    );
+    ctx.borrow_mut().nodes.insert(id.to_owned(), node);
+    Ok(())
+}
+
 fn get_input(lua: &Lua, ctx: &WorldRef, id: &str, key: &str) -> mlua::Result<Option<Value>> {
     if !world::is_a(ctx, id, "InputObject")
         || !matches!(
@@ -937,55 +987,10 @@ fn dispatch_batch(lua:&Lua,ctx:&WorldRef,action:&Json,synthetic:bool,record:bool
                 s.next_id = s.next_id.saturating_add(1);
                 format!("__input_{}", s.next_id)
             };
-            let type_value = input_tag.clone();
-            let key_value = key_tag.clone();
-            let mut node = Node {
-                id: id.clone(),
-                class_name: "InputObject".into(),
-                name: "InputObject".into(),
-                parent: None,
-                destroyed: false,
-                parent_locked: false,
-                server_owned: false,
-                received_creation_complete: false,
-                attributes_known: true,
-                collection_tags_known: true,
-                projected: None,
-                data: crate::rust_host::world::NodeData {
-                    properties: Default::default(),
-                    local_overrides: Default::default(),
-                    attributes: Default::default(),
-                    revisions: Default::default(),
-                    local_revision: 0,
-                    collection_tags: Default::default(),
-                }
-                .pack(),
-            };
-            node.properties.insert("UserInputType".into(), type_value);
-            node.properties.insert("KeyCode".into(), key_value);
-            node.properties.insert(
-                "UserInputState".into(),
-                enum_json_lua(lua, "UserInputState", &state_name)?,
-            );
-            node.properties.insert(
-                "Position".into(),
-                event
-                    .get("position")
-                    .cloned()
-                    .map(|a| json!({"$vector3":a}))
-                    .unwrap_or(json!({"$vector3":[0,0,0]})),
-            );
-            node.properties.insert(
-                "Delta".into(),
-                event
-                    .get("delta")
-                    .cloned()
-                    .map(|a| json!({"$vector3":a}))
-                    .unwrap_or(json!({"$vector3":[0,0,0]})),
-            );
-            ctx.borrow_mut().nodes.insert(id.clone(), node);
+            write_input_object(lua,ctx,&id,input_tag.clone(),key_tag.clone(),&state_name,&event)?;
             if let Some((slot, code)) = controller {
                 let pad = s.gamepads.entry(slot).or_default();
+                pad.observed |= 1 << (code-1000);
                 pad.inputs.entry(code).or_insert_with(|| id.clone());
                 if stick {
                     pad.playback_sticks[(code-1016) as usize] = playback
