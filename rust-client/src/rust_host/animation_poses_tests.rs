@@ -3489,26 +3489,40 @@ fn inherited_facial_channels_play_on_custom_face_controls() {
     let (lua, ctx) = setup();
     let mut value = clip(4.);
     for frame in value["keyframes"].as_array_mut().unwrap() {
-        frame["number_poses"] = json!([{"path":["Head","FaceControls","JawLeft"],"value":0.5}]);
+        frame["number_poses"] = json!([
+            {"path":["Head","FaceControls","JawLeft"],"value":0.5},
+            {"path":["Head","FaceControls","JawDrop"],"value":0.75}
+        ]);
     }
     complete(&lua, "test", value);
     world::apply_delta_with_lua(&lua, &ctx, &json!({
         "version":1,"delta":true,"sequence":2,"actions":[
             {"sequence":1,"kind":"create","node":{"id":"head","name":"Head","class_name":"MeshPart","parent":"workspace"}},
             {"sequence":2,"kind":"create","node":{"id":"custom","name":"Expression","class_name":"CustomFaceControls",
-                "parent":"head","properties":{"JawLeft":0.}}}
+                "parent":"head","properties":{}}}
         ]
     }), None).unwrap();
     lua.load(r#"
         head=workspace.Head;head.Parent=rig
         face=head.Expression
+        assert(face.JawLeft==0 and face.JawDrop==0)
+        assert(not pcall(function() return face.UnknownMuscle end))
+        changes=0
+        face:GetPropertyChangedSignal("JawLeft"):Connect(function() changes+=1 end)
         assert(track:GetTargetInstance("FaceControls")==face)
         track:Play(0,1,0)
     "#).exec().unwrap();
     step(&lua, &ctx, 0.);
-    lua.load("assert(face.JawLeft==.5);track:Stop(0)").exec().unwrap();
+    lua.load(r#"
+        assert(face.JawLeft==.5 and face.JawDrop==.75)
+        face.JawDrop=.25
+        track:Stop(0)
+    "#).exec().unwrap();
     step(&lua, &ctx, 0.);
-    lua.load("assert(face.JawLeft==0)").exec().unwrap();
+    let sched = lua.app_data_ref::<scheduler::SchedulerRef>().unwrap().clone();
+    let report = scheduler::step(&lua, &sched, std::time::Instant::now(), std::time::Duration::from_secs(1));
+    assert!(report.errors.is_empty(), "{report:?}");
+    lua.load("assert(face.JawLeft==0 and face.JawDrop==.25 and changes==2)").exec().unwrap();
 }
 
 #[test]

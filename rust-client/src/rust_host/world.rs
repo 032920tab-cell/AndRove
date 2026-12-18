@@ -5000,7 +5000,7 @@ pub(super) fn face_channel(key: &str) -> bool {
 /// Only playback's own numeric writes are pose changes. Script and
 /// receipt writes must keep invalidating the next plan's ownership check.
 pub(crate) fn set_animated_face(lua: &Lua, ctx: &WorldRef, id: &str, key: &str, value: f64) -> mlua::Result<()> {
-    if ctx.borrow().nodes.class_name(id) == Some("FaceControls") && face_channel(key) {
+    if is_a(ctx, id, "FaceControls") && face_channel(key) {
         let mut w = ctx.borrow_mut();
         let data = w.nodes.animation_data_mut(id).unwrap();
         data.local_overrides.insert(key.into(), json!(value));
@@ -5022,7 +5022,7 @@ pub(crate) fn set_animated_face(lua: &Lua, ctx: &WorldRef, id: &str, key: &str, 
 /// Keep projected, missing and non-channel reads on the normal path.
 pub(crate) fn face_number(ctx: &WorldRef, id: &str, key: &str) -> mlua::Result<Option<f64>> {
     let w = ctx.borrow();
-    if let Some(entry) = w.nodes.entry(id).filter(|e| e.class_name() == "FaceControls") {
+    if let Some(entry) = w.nodes.entry(id).filter(|e| class_is_a(e.class_name(), "FaceControls")) {
         if face_channel(key) {
             let value = if let Some(node) = entry.full_node() {
                 node.local_overrides.get(key).or_else(|| {
@@ -6156,6 +6156,11 @@ fn get_property_from_projected(
 
 /// Engine defaults for client-side properties that replication omits.
 fn client_omitted_default(class: &str, key: &str, complete: bool, local: bool) -> Option<Json> {
+    // Facial weights are client-only, even on incomplete received heads.
+    // CustomFaceControls inherits them but has no constructor defaults of its own.
+    if matches!(class, "FaceControls" | "CustomFaceControls") && face_channel(key) {
+        return instance_new_default("FaceControls", key);
+    }
     // Value objects always answer their typed empty `Value`.
     if let Some(default) = value_object_default(class, key) {
         return Some(default);
