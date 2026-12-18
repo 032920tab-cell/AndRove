@@ -26,9 +26,22 @@ fn ladder(ctx: &world::WorldRef, id: &str, rot: [f64; 9]) -> Option<(Point, f64,
 }
 
 fn floor_offsets(rot: [f64; 9], size: Point) -> impl Iterator<Item = Point> {
-    [(1., 1.), (1., -1.), (-1., 1.), (-1., -1.)]
-        .into_iter()
-        .map(move |(x, z)| mul_mat_vec(&rot, [x * size[0] * 0.45, 0., z * size[2] * 0.45]))
+    // Project the box onto the horizontal plane. A vertical local axis
+    // contributes no footprint, so upright and quarter-turned parts keep
+    // four distinct rays even with float32 rotation noise.
+    let span = std::array::from_fn::<_, 3, _>(|i| {
+        if rot[i].abs() < 1e-7 && rot[6+i].abs() < 1e-7 { 0. } else { size[i] * 0.45 }
+    });
+    (0..8).filter_map(move |bits| {
+        let mut corner = span;
+        for (i, value) in corner.iter_mut().enumerate() {
+            if bits & (1 << (2-i)) != 0 {
+                if *value == 0. { return None; }
+                *value = -*value;
+            }
+        }
+        Some(mul_mat_vec(&rot, corner))
+    })
 }
 
 // World-space search envelope, independent of whether a ray has a hit.
@@ -155,9 +168,10 @@ pub(super) fn probe_at(
         return Ok(None);
     };
     let mut best: Option<Hit> = None;
+    let bottom = world_extents(&rot, scale3(size, 0.5))[1];
     for offset in floor_offsets(rot, size) {
         if let Some(hit) = cast([p[0] + offset[0], p[1], p[2] + offset[2]], down, true)? {
-            if hit.0.distance >= size[1] * 0.5
+            if hit.0.distance + 1e-7 * bottom.max(1.) >= bottom
                 && best.as_ref().is_none_or(|b| hit.0.distance < b.0.distance)
             {
                 best = Some(hit);
@@ -474,6 +488,38 @@ mod checks {
         )
         .exec()
         .unwrap();
+    }
+
+    #[test]
+    fn tipped_floor_sensor_uses_world_down_and_the_supporting_face() {
+        let (lua, _, _) = tests::setup_world(vec![]);
+        lua.load(r#"
+            local v = Vector3.new
+            local root = Instance.new("Part",workspace)
+            root.Anchored = true
+            local edge = Instance.new("Part",workspace)
+            edge.Anchored = true
+            edge.Size = v(.4,1,.4)
+            local s = Instance.new("ControllerPartSensor",root)
+            s.SearchDistance = 5
+            local function check(size, rotation)
+                root.Size = size
+                root.CFrame = CFrame.new(0,20,0)*rotation
+                edge.Position = v(1.8,18.5,.9)
+                local lo, hi = s:GetExtents()
+                assert((lo-v(-1.8,15,-.9)).Magnitude < .0001, tostring(lo))
+                assert((hi-v(1.8,20,.9)).Magnitude < .0001, tostring(hi))
+                assert(s.SensedPart == edge, "missed edge under tipped root")
+                edge.Position = v(1.8,19,.9)
+                assert(s.SensedPart == nil, "side wall counted as floor")
+            end
+            for _, mode in {Enum.SensorMode.Floor,Enum.SensorMode.ClassicFloor} do
+                s.SensorMode = mode
+                check(v(4,2,2), CFrame.identity)
+                check(v(2,4,2), CFrame.Angles(0,0,math.pi/2))
+                check(v(4,2,2), CFrame.Angles(-math.pi/2,0,0))
+            end
+        "#).exec().unwrap();
     }
 
     #[test]
