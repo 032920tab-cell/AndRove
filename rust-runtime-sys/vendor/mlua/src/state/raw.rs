@@ -1123,19 +1123,26 @@ impl RawLua {
     where
         T: UserData + 'static,
     {
-        self.make_userdata_with_metatable(data, || {
-            // Check if userdata/metatable is already registered
-            let type_id = TypeId::of::<T>();
-            if let Some(&table_id) = (*self.extra.get()).registered_userdata_t.get(&type_id) {
-                return Ok(table_id);
-            }
+        self.make_userdata_with_metatable(data, || self.userdata_table_id::<T>())
+    }
 
-            // Create a new metatable from `UserData` definition
-            let mut registry = UserDataRegistry::new(self.lua());
-            T::register(&mut registry);
+    /// Initialize a type before its first use without allocating a dummy instance.
+    pub fn prepare_userdata<T: UserData + 'static>(&self) -> Result<()> {
+        unsafe {
+            let _sg = StackGuard::new(self.state());
+            check_stack(self.state(), 3)?;
+            self.userdata_table_id::<T>().map(|_| ())
+        }
+    }
 
-            self.create_userdata_metatable(registry.into_raw())
-        })
+    unsafe fn userdata_table_id<T: UserData + 'static>(&self) -> Result<c_int> {
+        let type_id = TypeId::of::<T>();
+        if let Some(&table_id) = (*self.extra.get()).registered_userdata_t.get(&type_id) {
+            return Ok(table_id);
+        }
+        let mut registry = UserDataRegistry::new(self.lua());
+        T::register(&mut registry);
+        self.create_userdata_metatable(registry.into_raw())
     }
 
     pub(crate) unsafe fn make_any_userdata<T>(&self, data: UserDataStorage<T>) -> Result<AnyUserData>

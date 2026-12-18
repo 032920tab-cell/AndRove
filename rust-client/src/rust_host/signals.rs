@@ -1598,57 +1598,52 @@ impl UserData for SignalHandle {
     }
 
     fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
+        for name in ["Connect", "connect", "Once", "ConnectParallel"] {
+            let once = name == "Once";
+            methods.add_function(name, move |lua, args: MultiValue| {
+                // Roblox (checked): ConnectParallel outside an Actor
+                // fails before any argument check, and a call with no
+                // arguments at all is a "missing argument" error.
+                if name == "ConnectParallel" && super::actors::actor_id(lua).is_none() {
+                    return Err(mlua::Error::RuntimeError(
+                        "Function Event.ConnectParallel can only be used inside scripts".into(),
+                    ));
+                }
+                let Some(first) = args.front().cloned() else {
+                    return Err(mlua::Error::RuntimeError(format!(
+                        "missing argument #1 to '{name}' (RBXScriptSignal expected)"
+                    )));
+                };
+                let signal = match &first {
+                    Value::UserData(ud) => ud.borrow::<SignalHandle>().ok().map(|h| (h.key.clone(), h.hub.clone(), h.world.clone(), h.completed.as_ref().is_some_and(|c| c.get()))),
+                    _ => None,
+                };
+                let Some((signal_key, weak, world, completed)) = signal else {
+                    return Err(mlua::Error::RuntimeError(format!(
+                        "invalid argument #1 to '{name}' (RBXScriptSignal expected, got {})",
+                        world::luau_typeof(lua, &first)
+                    )));
+                };
+                if completed {
+                    return lua.create_userdata(ConnectionHandle {
+                        key: signal_key, id: 0, hub: weak, foreign: None, gate: None,
+                    });
+                }
+                let callback = match args.get(1) {
+                    Some(Value::Function(f)) => Some(f.clone()),
+                    _ => None,
+                };
+                let hub = weak.upgrade().ok_or_else(|| {
+                    mlua::Error::RuntimeError("local signal hub has been released".into())
+                })?;
+                if let Some(world) = world.upgrade() {
+                    world::watch_property_signal(lua, &world, &signal_key.1, &signal_key.2)?;
+                }
+                lua.create_userdata(connect_to(lua, &hub, &signal_key, callback, once, name == "ConnectParallel")?)
+            });
+        }
         methods.add_meta_method(MetaMethod::Index, |lua, this, key: String| {
             match key.as_str() {
-                "Connect" | "connect" | "Once" | "ConnectParallel" => {
-                    let once = key == "Once";
-                    let name = key.clone();
-                    // Like Roblox, the method checks its first argument is a
-                    // signal and connects to that one; without a function it
-                    // still returns a connection.
-                    let f = lua.create_function(move |lua, args: MultiValue| {
-                        // Roblox (checked): ConnectParallel outside an Actor
-                        // fails before any argument check, and a call with no
-                        // arguments at all is a "missing argument" error.
-                        if name == "ConnectParallel" && super::actors::actor_id(lua).is_none() {
-                            return Err(mlua::Error::RuntimeError(
-                                "Function Event.ConnectParallel can only be used inside scripts".into(),
-                            ));
-                        }
-                        let Some(first) = args.front().cloned() else {
-                            return Err(mlua::Error::RuntimeError(format!(
-                                "missing argument #1 to '{name}' (RBXScriptSignal expected)"
-                            )));
-                        };
-                        let signal = match &first {
-                            Value::UserData(ud) => ud.borrow::<SignalHandle>().ok().map(|h| (h.key.clone(), h.hub.clone(), h.world.clone(), h.completed.as_ref().is_some_and(|c| c.get()))),
-                            _ => None,
-                        };
-                        let Some((signal_key, weak, world, completed)) = signal else {
-                            return Err(mlua::Error::RuntimeError(format!(
-                                "invalid argument #1 to '{name}' (RBXScriptSignal expected, got {})",
-                                world::luau_typeof(lua, &first)
-                            )));
-                        };
-                        if completed {
-                            return lua.create_userdata(ConnectionHandle {
-                                key: signal_key, id: 0, hub: weak, foreign: None, gate: None,
-                            });
-                        }
-                        let callback = match args.get(1) {
-                            Some(Value::Function(f)) => Some(f.clone()),
-                            _ => None,
-                        };
-                        let hub = weak.upgrade().ok_or_else(|| {
-                            mlua::Error::RuntimeError("local signal hub has been released".into())
-                        })?;
-                        if let Some(world) = world.upgrade() {
-                            world::watch_property_signal(lua, &world, &signal_key.1, &signal_key.2)?;
-                        }
-                        lua.create_userdata(connect_to(lua, &hub, &signal_key, callback, once, name == "ConnectParallel")?)
-                    })?;
-                    Ok(Value::Function(named_native(lua, f, &key)?))
-                }
                 "Wait" | "wait" => {
                     let method = key.clone();
                     let weak = this.hub.clone();
@@ -1746,14 +1741,7 @@ impl UserData for SignalHandle {
     }
 }
 
-/// A Rust function given the debug name `name` in place (a native function
-/// named like Roblox's own method), without a wrapper frame.
-fn named_native(lua: &Lua, f: Function, name: &str) -> Result<Function> {
-    let one = lua.create_table()?;
-    one.raw_set(name, f.clone())?;
-    super::closures::name_unnamed(lua, one)?;
-    Ok(f)
-}
+
 
 /// Bind an engine event using the same lifetime, ownership and disconnect
 /// gates as signal:Connect, without compiling a Lua connector for every call.
@@ -1866,33 +1854,25 @@ impl UserData for ConnectionHandle {
     }
 
     fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
+        for name in ["Disconnect", "disconnect"] {
+            methods.add_function(name, move |lua, args: MultiValue| {
+                let first = args.front().cloned().unwrap_or(Value::Nil);
+                let conn = match &first {
+                    Value::UserData(ud) => ud.borrow::<ConnectionHandle>().ok().map(|c| ConnectionHandle {
+                        key: c.key.clone(), id: c.id, hub: c.hub.clone(), foreign: c.foreign.clone(), gate: c.gate.clone(),
+                    }),
+                    _ => None,
+                };
+                let Some(conn) = conn else {
+                    return Err(mlua::Error::RuntimeError(format!(
+                        "invalid argument #1 to '{name}' (RBXScriptConnection expected, got {})",
+                        world::luau_typeof(lua, &first)
+                    )));
+                };
+                disconnect(lua, &conn)
+            });
+        }
         methods.add_meta_method(MetaMethod::Index, |lua, this, key: String| {
-            if matches!(key.as_str(), "Disconnect" | "disconnect") {
-                let method = key.clone();
-                let key = this.key.clone();
-                let id = this.id;
-                let weak = this.hub.clone();
-                let foreign = this.foreign.clone();
-                let _ = (&key, id, &weak, &foreign);
-                let name = method.clone();
-                let f = lua.create_function(move |lua, args: MultiValue| {
-                    let first = args.front().cloned().unwrap_or(Value::Nil);
-                    let conn = match &first {
-                        Value::UserData(ud) => ud.borrow::<ConnectionHandle>().ok().map(|c| ConnectionHandle {
-                            key: c.key.clone(), id: c.id, hub: c.hub.clone(), foreign: c.foreign.clone(), gate: c.gate.clone(),
-                        }),
-                        _ => None,
-                    };
-                    let Some(conn) = conn else {
-                        return Err(mlua::Error::RuntimeError(format!(
-                            "invalid argument #1 to '{name}' (RBXScriptConnection expected, got {})",
-                            world::luau_typeof(lua, &first)
-                        )));
-                    };
-                    disconnect(lua, &conn)
-                })?;
-                return Ok(Value::Function(named_native(lua, f, &method)?));
-            }
             let hub = this.hub.upgrade().ok_or_else(|| {
                 mlua::Error::RuntimeError("local signal hub has been released".into())
             })?;
@@ -2129,6 +2109,9 @@ fn disconnect_foreign(lua: &Lua, foreign: &ForeignConnection) -> Result<()> {
 /// events; it does not create Roblox globals, methods, or remote bindings.
 pub fn install(lua: &Lua, _ctx: &WorldRef) -> Result<()> {
     if lua.app_data_ref::<SignalHubRef>().is_none() {
+        // Build the connection metatable before a first Connect can run
+        // at the script's native recursion limit.
+        lua.exec_raw_lua(|raw| raw.prepare_userdata::<ConnectionHandle>())?;
         lua.set_app_data(Rc::new(RefCell::new(SignalHub::new())));
     }
     let globals = lua.globals();
