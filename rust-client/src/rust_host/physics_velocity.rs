@@ -27,19 +27,33 @@ pub(crate) fn character_target(ctx: &world::WorldRef, id: &str, part: &str,
     drive.motion_target(basis, mass)
 }
 
+fn reaction_tensor(ctx: &world::WorldRef, part: &str, members: &[String]) -> Option<[[f64; 3]; 3]> {
+    let root = geometry::mass_assembly_root(ctx, members, part).ok()?;
+    Some(geometry::assembly_inertia::component(ctx, part, members, &root).ok()?.1.tensor)
+}
+
 impl Drive {
-    pub(super) fn predicted_spin(&self, ctx: &world::WorldRef, rot: &[f64; 9]) -> Option<([f64; 3], f64)> {
+    pub(super) fn predicted_spin(&self, ctx: &world::WorldRef, driven: &str, rot: &[f64; 9]) -> Option<([f64; 3], f64)> {
         let Limit::Magnitude(max) = self.limit else { return None };
+        let mut target = add3(mul_mat_vec(&self.frame.basis(rot), self.target), self.frame.support_velocity());
         if let Some(part) = self.frame.reaction_part() {
-            // A fixed reference carries the reaction without accelerating.
-            // A free reference needs the coupled angular solve instead.
             let anchored = |id: &str| read_bool(ctx, id, "Anchored") == Some(true);
-            if !anchored(part) && !geometry::mass_assembly_members(ctx, part).ok()?
-                .iter().any(|member| anchored(member)) {
-                return None;
+            if !anchored(part) {
+                let other = geometry::mass_assembly_members(ctx, part).ok()?;
+                if !other.iter().any(|member| anchored(member)) {
+                    use geometry::assembly_inertia::{multiply, solve};
+                    let own = geometry::mass_assembly_members(ctx, driven).ok()?;
+                    let a = reaction_tensor(ctx, driven, &own)?;
+                    let b = reaction_tensor(ctx, part, &other)?;
+                    let initial = read_vec3_prop(ctx, driven, "AssemblyAngularVelocity")?;
+                    // Equal and opposite impulses conserve angular momentum.
+                    // (Ia + Ib) wa' = Ia wa + Ib (wb + requested relative spin).
+                    // The existing motor cost caps Ia (wa' - wa), not the sum.
+                    let total = std::array::from_fn(|i| add3(a[i], b[i]));
+                    target = solve(total, add3(multiply(a, initial), multiply(b, target))).ok()?;
+                }
             }
         }
-        let target = add3(mul_mat_vec(&self.frame.basis(rot), self.target), self.frame.support_velocity());
         target.iter().all(|v| v.is_finite() && v.abs() <= 1e6).then_some((target, max))
     }
 

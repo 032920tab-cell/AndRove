@@ -42,6 +42,43 @@ fn runtime() -> (Lua, WorldRef) {
 }
 
 #[test]
+fn free_reaction_spin_shares_momentum_and_preserves_torque_budget() {
+    let (lua, world) = runtime();
+    crate::rust_host::geometry::install(&lua, &world).unwrap();
+    lua.load(r#"
+        local char=game:GetService("Players").LocalPlayer.Character
+        char.HumanoidRootPart:Destroy()
+        root=Instance.new("Part",char)
+        root.Name="HumanoidRootPart"
+        char.PrimaryPart=root
+        root.Size=Vector3.one*2
+        other=Instance.new("Part",workspace)
+        other.Size=root.Size
+        other.Position=Vector3.xAxis*10
+        motor=Instance.new("AngularVelocity",root)
+        motor.Attachment0=Instance.new("Attachment",root)
+        motor.Attachment1=Instance.new("Attachment",other)
+        motor.RelativeTo=Enum.ActuatorRelativeTo.Attachment1
+        motor.ReactionTorqueEnabled=true
+        motor.AngularVelocity=Vector3.yAxis*6
+        motor.MaxTorque=math.huge
+    "#).exec().unwrap();
+    for (edit, speed) in [("",3.), ("other.AssemblyAngularVelocity=Vector3.yAxis*2",4.),
+        ("root.AssemblyAngularVelocity=-Vector3.yAxis*2",3.),
+        ("other.Size=Vector3.new(2,4,2); motor.MaxTorque=root.AssemblyMass",14./3.),
+        ("other.Anchored=true",8.), ("other.Anchored=false; motor.ReactionTorqueEnabled=false",8.)] {
+        lua.load(edit).exec().unwrap();
+        super::refresh_movers(&lua, &world).unwrap();
+        let w=world.borrow();
+        let last=w.effects["movement_intents"].as_array().unwrap().last().unwrap();
+        assert!((last["motor_spin"][1].as_f64().unwrap()-speed).abs()<1e-5,"{edit}: {last}");
+        if edit.starts_with("other.Size") {
+            assert!((last["motor_cost"][1][1].as_f64().unwrap()-2./3.).abs()<1e-5);
+        }
+    }
+}
+
+#[test]
 fn reaction_spin_follows_fixed_support_and_weld_release() {
     let (lua, world) = runtime();
     crate::rust_host::geometry::install(&lua, &world).unwrap();

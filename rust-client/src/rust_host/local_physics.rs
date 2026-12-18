@@ -9207,7 +9207,7 @@ pub(crate) fn character_yaw_drive(ctx: &world::WorldRef, id: &str, class: &str,
     let (pos, rot) = read_part_frame(ctx, &part)?;
     if !drives_yaw(&spec, pos, &rot) { return None; }
     Some(match spec {
-        MoverSpec::AngularVelocity(d) => d.predicted_spin(ctx, &rot),
+        MoverSpec::AngularVelocity(d) => d.predicted_spin(ctx, &part, &rot),
         _ => None,
     })
 }

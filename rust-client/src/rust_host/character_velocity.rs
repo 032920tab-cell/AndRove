@@ -564,7 +564,7 @@ fn yaw_driven(ctx: &WorldRef, assembly: &CharacterAssembly<'_>) -> Option<SpinCo
             let Some(target) = crate::rust_host::frame_phases::local_physics::character_yaw_drive(
                 ctx, &id, class, |part| assembly.contains(part),
             ) else { continue };
-            // Coupled or competing motors require the full angular solver.
+            // Competing motors and incomplete snapshots need the full solver.
             let Some((omega, max)) = target.filter(|_| spin.is_none()) else { return Some(([0.; 3], None)); };
             let cost = if max.is_finite() {
                 let Some(tensor) = assembly.parts().and_then(|parts|
