@@ -1006,6 +1006,32 @@ fn arrival_provider_seeds_only_the_current_world_once() {
 }
 
 #[test]
+fn arrival_waits_for_local_player_after_world_replication() {
+    let mut initial = snapshot();
+    initial["local_player"] = Value::Null;
+    initial["client_api"]["teleportArrival"] = json!({"data":{"level":7}});
+    let mut vm = Runtime::new(initial, 32).unwrap();
+    run(&mut vm, r#"
+        arrivals = 0
+        local players = game:GetService("Players")
+        assert(players.LocalPlayer == nil)
+        game:GetService("TeleportService").LocalPlayerArrivedFromTeleport:Connect(function(_, data)
+            arrivals += 1
+            arrivedWithPlayer = players.LocalPlayer == players.Tester and data.level == 7
+        end)
+    "#);
+    call(&mut vm, json!({"op":"poll","timeout_ms":100}));
+    assert_eq!(run(&mut vm,"return arrivals"), json!([0.0]));
+    for (sequence, player) in [(1,json!("player")), (2,Value::Null), (3,json!("player"))] {
+        call(&mut vm, json!({"op":"update","timeout_ms":500,"delta":{
+            "version":1,"delta":true,"sequence":sequence,"actions":[],"local_player":player
+        }}));
+        call(&mut vm, json!({"op":"poll","timeout_ms":100}));
+        assert_eq!(run(&mut vm,"return arrivals, arrivedWithPlayer"), json!([1.0,true]));
+    }
+}
+
+#[test]
 fn arrival_waits_for_load_and_never_replays_or_fires_on_normal_join() {
     for teleported in [false, true] {
         let mut initial = snapshot();

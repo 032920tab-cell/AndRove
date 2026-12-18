@@ -821,9 +821,11 @@ impl Vm {
             self.pump(budget, &received_changes, export_mutations, known_status)?
         };
         // Init pumps a frame before the owner can install its data provider.
-        // Allow startup listeners to connect, then consume the arrival once.
+        // The world marker can arrive before Players.LocalPlayer. Keep the
+        // one-shot arrival pending until callbacks can see the destination player.
         if !self.arrival_checked && op != "init"
             && self.world.borrow().snapshot["initial_replication_complete"] == true
+            && services::live_local_player(&self.world.borrow()).is_some()
         {
             self.arrival_checked = true;
             services::notify_teleport_arrival(&self.lua, &self.world)
