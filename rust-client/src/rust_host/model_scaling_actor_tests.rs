@@ -31,6 +31,50 @@ fn rotation_only_rig_frames_need_no_scale_rows_until_translated() {
 }
 
 #[test]
+fn destroying_scaled_descendants_releases_rows_without_rescaling_or_affecting_clones() {
+    let (lua, root, _, actor) = setup_worlds();
+    prepare_pivot_model(&lua, &root, &actor);
+    lua.load(r#"
+        local m=workspace.Mover
+        for i=1,64 do
+            local a=Instance.new("Attachment",m.A)
+            a.Position=Vector3.xAxis*i
+        end
+        m:ScaleTo(2)
+        copy=m:Clone()
+        removed=m.A
+        removed:Destroy()
+    "#).exec().unwrap();
+    assert_eq!(root.borrow().scale_state.row_counts(), (67, 66));
+    lua.load(r#"
+        copy:ScaleTo(1)
+        assert(copy.A.Position.X==-2 and copy.B.Position.X==2)
+        assert(copy.A.Attachment.Position.X==1)
+        copy:Destroy()
+    "#).exec().unwrap();
+    assert_eq!(root.borrow().scale_state.row_counts(), (1, 1));
+}
+
+#[test]
+fn received_removals_prune_scale_rows_only_after_commit() {
+    let (lua, root, _, actor) = setup_worlds();
+    prepare_pivot_model(&lua, &root, &actor);
+    lua.load("workspace.Mover:ScaleTo(2)").exec().unwrap();
+    let mut w = root.borrow_mut();
+    let id = w.nodes.matching_class_ids(|c| c == "Model")
+        .find(|id| w.nodes.get(id).unwrap().name == "Mover").unwrap().to_owned();
+    let seq = w.sequence + 1;
+    let removal = json!({"kind":"destroy","id":id,"sequence":seq});
+    let bad = json!({"version":1,"delta":true,"sequence":seq+1,"actions":[
+        removal,{"kind":"invalid","sequence":seq+1}]});
+    assert!(w.apply_delta(&bad, None).is_err());
+    assert_eq!(w.scale_state.row_counts(), (2, 2));
+    let good = json!({"version":1,"delta":true,"sequence":seq,"actions":[removal]});
+    w.apply_delta(&good, None).unwrap();
+    assert_eq!(w.scale_state.row_counts(), (0, 0));
+}
+
+#[test]
 fn scaled_clones_share_baselines_until_rescaled() {
     let (lua, root, _, actor) = setup_worlds();
     prepare_pivot_model(&lua, &root, &actor);

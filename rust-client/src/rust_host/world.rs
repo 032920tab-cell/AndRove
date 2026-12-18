@@ -1842,6 +1842,14 @@ impl World {
             }
             return Err(error);
         }
+        // Commit cache removals only after receipt validation. The before
+        // images include descendants omitted from the removal action.
+        if !self.scale_state.is_empty() && delta["actions"].as_array()
+            .is_some_and(|actions| actions.iter().any(removals))
+        {
+            let gone = before_nodes.keys().filter(|id| !self.nodes.is_live(id)).cloned().collect();
+            self.scale_state.remove_destroyed(&gone);
+        }
         if let Some(before) = assembly_before {
             // An overflowed before-image records overflow whatever the after-image
             // is (see `AssemblyHistory::record`): skip building the second graph.
@@ -9004,7 +9012,6 @@ pub(super) fn destroy_with_journal(lua: &Lua, ctx: &WorldRef, root_id: &str, jou
         }
     }
     super::custom_events::destroying(lua, ctx, &seen)?;
-    let character_candidates = removes_model.then_some(seen);
     let wiring = super::audio_wiring::before_destroy(lua, ctx, &selected);
     let seats = super::seats::before_destroy(lua, ctx, &selected);
     let actor_internal_revision = journal && uses_actor_namespace(ctx);
@@ -9032,8 +9039,8 @@ pub(super) fn destroy_with_journal(lua: &Lua, ctx: &WorldRef, root_id: &str, jou
     )?;
     super::avatar_collision::destroying(lua,ctx,&selected)?;
     super::collection_events::destroying(lua, ctx, root_id)?;
-    if let Some(ids) = character_candidates {
-        super::player_lifecycle::local_destroy(lua, ctx, &ids)?;
+    if removes_model {
+        super::player_lifecycle::local_destroy(lua, ctx, &seen)?;
     }
     for id in &selected {
         let old_parent = {
@@ -9142,9 +9149,8 @@ pub(super) fn destroy_with_journal(lua: &Lua, ctx: &WorldRef, root_id: &str, jou
         w.material_history
             .record(material_before, after, false, sequence);
     }
-    for id in &selected {
-        ctx.borrow_mut().scale_state.remove(id);
-    }
+    ctx.borrow_mut().scale_state.remove_destroyed(&seen);
+    drop(seen);
     for id in &selected {
         let mut w = ctx.borrow_mut();
         w.curve_state.remove(id);

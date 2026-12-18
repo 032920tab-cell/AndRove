@@ -78,8 +78,28 @@ impl ScaleState {
         self.caches = root.caches.clone();
         self.caches.extend(local);
     }
-    pub(crate) fn remove(&mut self, id: &str) {
-        self.caches.remove(id);
+    pub(crate) fn is_empty(&self) -> bool { self.caches.is_empty() }
+    pub(crate) fn remove_destroyed(&mut self, ids: &std::collections::HashSet<String>) {
+        if self.caches.is_empty() || ids.is_empty() { return; }
+        if ids.len() < self.caches.len() {
+            for id in ids { self.caches.remove(id); }
+        } else {
+            self.caches.retain(|id, _| !ids.contains(id));
+        }
+        // A row may outlive reparenting, so checking current ancestors
+        // alone would miss old baselines. Only copy affected shared maps.
+        for cache in self.caches.values_mut() {
+            if ids.len() < cache.rows.len() {
+                if !ids.iter().any(|id| cache.rows.contains_key(id)) { continue; }
+                let cache = Arc::make_mut(cache);
+                for id in ids { cache.rows.remove(id); }
+                cache.bytes.take();
+            } else if cache.rows.keys().any(|id| ids.contains(id)) {
+                let cache = Arc::make_mut(cache);
+                cache.rows.retain(|id, _| !ids.contains(id));
+                cache.bytes.take();
+            }
+        }
     }
     fn cache_bytes(id: &str, cache: &ScaleCache) -> usize {
         // Include map/key/container overhead as well as serialized geometry.
