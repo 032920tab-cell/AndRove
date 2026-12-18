@@ -10597,6 +10597,32 @@ fn orbiting_passive_pairs_keep_relative_energy_and_fall_together() {
 }
 
 #[test]
+fn rope_repeated_crossings_preserve_residual_travel() {
+    run(r#"
+        p.Anchored=true
+        local q,b=body(0)
+        local rope=Instance.new("RopeConstraint",workspace)
+        rope.Attachment0,rope.Attachment1=a,b
+        rope.Length=.25
+        for _,e in {1,.5} do
+            rope.Restitution=e
+            q.Position=p.Position
+            q.AssemblyLinearVelocity=v(120,0,0)
+            step()
+            near(q.Position,p.Position+v(e==1 and 0 or -.0625,0,0),"radial travel")
+            near(q.AssemblyLinearVelocity,v(e==1 and 120 or 30,0,0),"radial speed")
+        end
+        -- A square inscribed in the unit sphere: two full edges and half a third.
+        rope.Length,rope.Restitution=1,1
+        q.Position=p.Position+v(1,0,0)
+        q.AssemblyLinearVelocity=v(-150,150,0)
+        step()
+        near(q.Position,p.Position+v(-.5,-.5,0),"square travel")
+        near(q.AssemblyLinearVelocity,v(150,-150,0),"square speed")
+    "#);
+}
+
+#[test]
 fn rope_rebound_uses_the_impact_normal_and_remaining_step() {
     run(r#"
         p.Anchored=true

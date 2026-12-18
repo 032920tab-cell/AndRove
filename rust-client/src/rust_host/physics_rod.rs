@@ -26,7 +26,7 @@ pub(super) struct Impact {
     end: [f64; 3],
     speed: [f64; 3],
     change: [f64; 3],
-    remaining: f64,
+    shift: [f64; 3],
 }
 
 // Solve |delta + speed*t| = length for the outward crossing. The
@@ -49,9 +49,46 @@ pub(super) fn impact(
     let outward = root / length;
     if outward <= BOUNCE_VELOCITY_THRESHOLD { return None; }
     let time = if b >= 0. { slack / (root + b) } else { (root - b) / a };
-    let normal = scale3(add3(delta, scale3(speed, time)), length.recip());
-    let change = scale3(normal, -(1. + restitution) * outward);
-    Some(Impact { end, speed, change, remaining: (h - time).max(0.) })
+    let mut point = add3(delta, scale3(speed, time));
+    let mut velocity = speed;
+    let mut remaining = (h - time).max(0.);
+    let mut radial = outward;
+    // The inward speed at one end of a chord is the outward speed at
+    // the other. Bound work for nearly elastic, grazing trajectories;
+    // the ordinary position solver handles any outstanding violation.
+    for _ in 0..32 {
+        let normal = scale3(point, length.recip());
+        let inward = if radial > BOUNCE_VELOCITY_THRESHOLD { restitution * radial } else { 0. };
+        velocity = sub3(velocity, scale3(normal, radial + inward));
+        if inward == 0. { break; }
+        let chord = 2. * length * inward / dot3(velocity, velocity);
+        if chord >= remaining || chord <= 0. { break; }
+        if restitution == 1. {
+            // Equal chords rotate both the hit point and the reflected
+            // velocity by the same angle. Skip whole chords in O(1).
+            let count = (remaining / chord).floor();
+            let axis = cross3(normal, velocity);
+            let tangent = len3(axis);
+            if tangent <= 1e-12 * inward {
+                if count % 2. == 1. {
+                    point = scale3(point, -1.);
+                    velocity = scale3(velocity, -1.);
+                }
+            } else {
+                let turn = axis_angle_matrix(scale3(axis, tangent.recip()),
+                    count * 2. * inward.atan2(tangent));
+                point = mul_mat_vec(&turn, point);
+                velocity = mul_mat_vec(&turn, velocity);
+            }
+            remaining %= chord;
+            break;
+        }
+        point = add3(point, scale3(velocity, chord));
+        remaining -= chord;
+        radial = inward;
+    }
+    let shift = sub3(add3(point, scale3(velocity, remaining)), end);
+    Some(Impact { end, speed, change: sub3(velocity, speed), shift })
 }
 
 impl Impact {
@@ -64,9 +101,9 @@ impl Impact {
             || len3(sub3(sub3(u, v), self.speed)) > 1e-8 { return; }
         for (ep, weight) in [(&mc.ep0, -ma), (&mc.ep1, mb)] {
             if let Some(i) = ep.body() {
-                let dv = scale3(self.change, weight / (ma + mb));
-                bodies[i].lin_vel = add3(bodies[i].lin_vel, dv);
-                bodies[i].pos = add3(bodies[i].pos, scale3(dv, self.remaining));
+                let fraction = weight / (ma + mb);
+                bodies[i].lin_vel = add3(bodies[i].lin_vel, scale3(self.change, fraction));
+                bodies[i].pos = add3(bodies[i].pos, scale3(self.shift, fraction));
             }
         }
     }
