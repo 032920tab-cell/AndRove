@@ -1830,20 +1830,29 @@ impl FixedGeometry {
         // common factor of six cancels in the normalized moments.
         let mut volume = 0.;
         let mut first = [0.;3];
+        let mut magnitude = [0.;3];
         let mut second = [[0.;3];3];
         for &[a,b,c] in self.water_faces()? {
             let weight = dot3(a,cross(b,c));
             let sum = add3(add3(a,b),c);
             volume += weight;
             for i in 0..3 {
-                first[i] += weight*sum[i];
+                let moment = weight*sum[i];
+                first[i] += moment;
+                magnitude[i] += moment.abs();
                 for j in i..3 {
                     second[i][j] += weight*(sum[i]*sum[j]+a[i]*a[j]+b[i]*b[j]+c[i]*c[j]);
                 }
             }
         }
         if !volume.is_finite() || volume == 0. { return None; }
-        let center = first.map(|v| v/(4.*volume));
+        // Symmetric hulls must not acquire a lever arm from roundoff in
+        // cancelling tetrahedra. Scale the tolerance by the actual terms
+        // so a small but resolved asymmetric offset still produces torque.
+        let center: V3 = std::array::from_fn(|i| {
+            if first[i].abs() <= 8.*f64::EPSILON*magnitude[i] { 0. }
+            else { first[i]/(4.*volume) }
+        });
         if !center.iter().all(|v| v.is_finite()) { return None; }
         let covariance = std::array::from_fn(|i| std::array::from_fn(|j|
             second[i.min(j)][i.max(j)]/(20.*volume)-center[i]*center[j]));

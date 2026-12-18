@@ -12181,6 +12181,51 @@ fn sleeping_chain_remeasures_every_span_after_payload_mass_changes() {
 }
 
 #[test]
+fn sleeping_mesh_support_tracks_collision_volume_and_center_edits() {
+    let (lua,ctx,sched)=tests::setup_world(vec![json!({
+        "id":"load","class_name":"MeshPart","name":"Load","parent":"ws","server_owned":true,
+        "properties":{"Anchored":false,"Massless":false,"CanCollide":false,"CanTouch":false,
+            "Size":{"$vector3":[6,2,4]},"CollisionFidelity":0,
+            "CFrame":{"$cframe":{"position":[0,46,0],"rotation":[1,0,0,0,1,0,0,0,1]}},
+            "CustomPhysicalProperties":{"$physical_properties":[1,0,0,1,1]},
+            "PhysicalConfigData":{"$bytes_hex":crate::physical_config::tests::platform_hex(1)}}
+    })]);
+    lua.load(r#"
+        workspace.Gravity=60
+        local anchor=Instance.new("Part",workspace)
+        anchor.Anchored,anchor.CanCollide=true,false
+        anchor.Position=Vector3.new(0,50,0)
+        q=workspace.Load
+        j=Instance.new("RopeConstraint",workspace)
+        j.Attachment0,j.Attachment1=Instance.new("Attachment",anchor),Instance.new("Attachment",q)
+        j.Length=4
+        function check(m)
+            assert(math.abs(q.Mass-m)<.001,q.Mass)
+            local y=j:GetDebugAppliedForce(1).Y
+            assert(math.abs(y-60*m)<.01,y.." expected "..60*m)
+        end
+    "#).exec().unwrap();
+    let apply=|seq,fields:Json| world::apply_delta_with_lua(&lua,&ctx,&json!({
+        "version":1,"delta":true,"sequence":seq,"actions":[
+            {"kind":"set","sequence":seq,"id":"load","fields":fields}
+        ]
+    }),None).unwrap();
+    let state=ensure_state(&lua);
+    for (seq,mode,mass) in [(0,0,32),(1,2,48),(2,0,32)] {
+        if seq>0 { apply(seq,json!({"CollisionFidelity":mode})); }
+        tests::pump_frames(&lua,&ctx,&sched,3,1./60.);
+        lua.load(format!("check({mass})")).exec().unwrap();
+        let runs=state.borrow().runs;
+        tests::pump_frames(&lua,&ctx,&sched,3,1./60.);
+        assert_eq!(state.borrow().runs,runs,"mesh failed to sleep");
+    }
+    apply(3,json!({"InitialSize":{"$vector3":[6,2,4]},"UnscaledVolume":32.,
+        "UnscaledCofm":{"$vector3":[1,0,0]}}));
+    tests::pump_frames(&lua,&ctx,&sched,2,1./60.);
+    lua.load("assert(q.AssemblyAngularVelocity.Z < -.001,q.AssemblyAngularVelocity.Z)").exec().unwrap();
+}
+
+#[test]
 fn sleeping_support_keeps_its_last_load_during_unrelated_automatic_steps() {
     for class in ["RopeConstraint", "RodConstraint", "SpringConstraint"] {
         let (lua, ctx, sched) = tests::setup_world(Vec::new());
