@@ -70,6 +70,11 @@ struct DeathCollision {
 
 impl DeathCollision {
     fn read(ctx: &WorldRef, id: &str) -> Option<Self> {
+        let character = ctx.borrow().nodes.live_parent(id)?;
+        Self::for_character(ctx, id, &character)
+    }
+
+    fn for_character(ctx: &WorldRef, id: &str, character: &str) -> Option<Self> {
         let single =
             world::stored_property(ctx, id, "UsesAvatarCollider") == Some(Json::Bool(true));
         let body = world::stored_property(ctx, id, "BodyPartsCollidableOnDeath")
@@ -83,8 +88,7 @@ impl DeathCollision {
         {
             return None;
         }
-        let character = ctx.borrow().nodes.live_parent(id)?;
-        world::is_a(ctx, &character, "Model").then_some(Self { character, body })
+        world::is_a(ctx, character, "Model").then(|| Self { character: character.into(), body })
     }
 
     fn decision(&self, ctx: &WorldRef, part: &str) -> Option<bool> {
@@ -139,12 +143,10 @@ fn get_death_collision(
     Ok(MultiValue::from_vec(vec![Value::Boolean(value)]))
 }
 
-#[derive(Clone, Copy, Default)]
-enum DeathState {
-    Disabled,
-    #[default]
-    Enter,
-    Superseded(i32),
+struct Death {
+    character: Option<String>,
+    break_joints: bool,
+    superseded_from: Option<i32>,
 }
 
 fn fire(
@@ -154,15 +156,12 @@ fn fire(
     health: f64,
     died: bool,
     local: bool,
-    state: DeathState,
+    death: Option<Death>,
 ) -> mlua::Result<()> {
-    if died
-        && ctx.borrow().nodes.is_live(id)
-        && !matches!(state, DeathState::Disabled)
-    {
+    if let Some(death) = death.filter(|_| ctx.borrow().nodes.is_live(id)) {
         // A later received state has already been committed. Report the
         // intermediate transition without overwriting that final state.
-        if let DeathState::Superseded(old) = state {
+        if let Some(old) = death.superseded_from {
             super::humanoid_state::notify(lua, ctx, id, Some(old), 15)?;
         } else {
             let old = super::humanoid_state::observed(ctx, id)?.or(Some(8));
@@ -175,19 +174,17 @@ fn fire(
                 }
             }
         }
-        if let Some(rule) = DeathCollision::read(ctx, id) {
+        let character = death.character.as_deref().filter(|p| ctx.borrow().nodes.is_live(p));
+        if let Some(rule) = character.and_then(|p| DeathCollision::for_character(ctx, id, p)) {
             rule.apply(lua, ctx)?;
         }
         // A local seat owns its weld, not the avatar rig. Release it after
         // entering Dead so standing up cannot trigger a Running transition.
         super::seats::local_release(lua, ctx, id, false, local)?;
-        if world::get_property(ctx, id, "BreakJointsOnDeath").ok() != Some(Json::Bool(false)) {
-            let parent = ctx.borrow().nodes.live_parent(id);
-            if let Some(model) =
-                parent.filter(|p| world::is_a(ctx, p, "Model") && !world::is_a(ctx, p, "Workspace"))
-            {
-                super::joint_graph::break_attached_joints(lua, ctx, &model, local, true)?;
-            }
+        if let Some(model) = character.filter(|p| death.break_joints
+            && world::is_a(ctx, p, "Model") && !world::is_a(ctx, p, "Workspace"))
+        {
+            super::joint_graph::break_attached_joints(lua, ctx, model, local, true)?;
         }
     }
     signals::fire(
@@ -446,12 +443,12 @@ fn set_humanoid_health(
                 row["_humanoid_died"] = json!(died);
             }
         }
-        let state = if died && !super::humanoid_state::evaluates(ctx, id) {
-            DeathState::Disabled
-        } else {
-            DeathState::Enter
-        };
-        fire(lua, ctx, id, next, died, true, state)?;
+        let death = (died && super::humanoid_state::evaluates(ctx, id)).then(|| Death {
+            character: ctx.borrow().nodes.live_parent(id),
+            break_joints: world::stored_property(ctx, id, "BreakJointsOnDeath") != Some(Json::Bool(false)),
+            superseded_from: None,
+        });
+        fire(lua, ctx, id, next, died, true, death)?;
     }
     Ok(true)
 }
@@ -536,26 +533,28 @@ pub(super) fn install(ctx: &WorldRef) {
     world::register_method(ctx, "Humanoid", "GetCanCollideOnDeath", get_death_collision);
 }
 #[derive(Default)]
-pub(super) struct Receipt(HashMap<usize, (String, f64, bool)>, HashMap<usize, DeathState>);
+pub(super) struct Receipt(HashMap<usize, (String, f64, bool)>, HashMap<usize, Death>);
 impl Receipt {
     pub(super) fn enters_dead(&self, index: usize) -> bool {
-        self.0.get(&index).is_some_and(|event| event.2)
-            && !matches!(self.1.get(&index), Some(DeathState::Disabled))
+        self.1.contains_key(&index)
     }
 
     pub(super) fn supersede_death(&mut self, index: usize, old: i32) {
-        self.1.insert(index, DeathState::Superseded(old));
+        if let Some(death) = self.1.get_mut(&index) {
+            death.superseded_from = Some(old);
+        }
     }
 
     pub(super) fn publish(&mut self, lua: &Lua, ctx: &WorldRef, index: usize) -> mlua::Result<()> {
         if let Some((id, health, died)) = self.0.remove(&index) {
-            fire(lua, ctx, &id, health, died, false, self.1.remove(&index).unwrap_or_default())?;
+            fire(lua, ctx, &id, health, died, false, self.1.remove(&index))?;
         }
         Ok(())
     }
 }
 #[derive(Default)]
 struct Health {
+    break_joints: Option<bool>,
     evaluates: bool,
     value: Option<f64>,
     // Received public Health takes precedence over Health_XML, unlike a
@@ -607,6 +606,7 @@ pub(super) fn prepare(ctx: &WorldRef, actions: &[Json], previous: Option<u64>,
                     state.insert(
                         id.to_owned(),
                         Health {
+                            break_joints: Some(field("BreakJointsOnDeath") != Some(&Json::Bool(false))),
                             evaluates: field("EvaluateStateMachine") != Some(&Json::Bool(false)),
                             value: initial("Health", field("Health").or_else(|| field("Health_XML"))),
                             public: field("Health").cloned(),
@@ -640,7 +640,8 @@ pub(super) fn prepare(ctx: &WorldRef, actions: &[Json], previous: Option<u64>,
         let health_changed = fields.contains_key("Health")
             || (!local && fields.contains_key("Health_XML"));
         let evaluation = fields.get("EvaluateStateMachine").and_then(|v| v.as_bool());
-        if !health_changed && !fields.contains_key("MaxHealth") && evaluation.is_none() {
+        let breaks = fields.get("BreakJointsOnDeath").and_then(|v| v.as_bool());
+        if !health_changed && !fields.contains_key("MaxHealth") && evaluation.is_none() && breaks.is_none() {
             continue;
         }
         if !classes.get(id).map_or_else(
@@ -650,11 +651,15 @@ pub(super) fn prepare(ctx: &WorldRef, actions: &[Json], previous: Option<u64>,
             continue;
         }
         let h = state.entry(id.to_owned()).or_insert_with(|| Health {
+            break_joints: None,
             evaluates: super::humanoid_state::evaluates(ctx, id),
             value: known(ctx, id, "Health").ok(),
             public: world::stored_parts(&ctx.borrow(), id, "Health").1,
             max: known(ctx, id, "MaxHealth").ok(),
         });
+        if breaks.is_some() {
+            h.break_joints = breaks;
+        }
         if let Some(enabled) = evaluation {
             h.evaluates = enabled;
         }
@@ -691,8 +696,13 @@ pub(super) fn prepare(ctx: &WorldRef, actions: &[Json], previous: Option<u64>,
                     None
                 })
                 .unwrap_or_else(|| death_allowed(ctx, id, &parents, &classes));
-            if died && !h.evaluates {
-                receipt.1.insert(index, DeathState::Disabled);
+            if died && h.evaluates {
+                receipt.1.insert(index, Death {
+                    character: parents.get(id).cloned().unwrap_or_else(|| ctx.borrow().nodes.live_parent(id)),
+                    break_joints: h.break_joints.unwrap_or_else(||
+                        world::stored_property(ctx, id, "BreakJointsOnDeath") != Some(Json::Bool(false))),
+                    superseded_from: None,
+                });
             }
             receipt.0.insert(index, (id.to_owned(), next, died));
         }

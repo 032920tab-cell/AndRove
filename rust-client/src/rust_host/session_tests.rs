@@ -453,6 +453,45 @@ fn stored_humanoid_health_preserves_intermediate_events_and_death() {
 }
 
 #[test]
+fn humanoid_death_breaks_only_the_rig_at_the_health_edge() {
+    for split in [false, true] {
+        for breaks in [true, false] {
+            let mut session = Session::new();
+            let init = command(&mut session, json!({"op":"init","memory_mb":32,"snapshot":{
+                "version":1,"sequence":1,"services":{"Workspace":"ws"},"nodes":[
+                    {"id":"game","class_name":"DataModel","name":"game"},
+                    {"id":"ws","class_name":"Workspace","name":"Workspace","parent":"game"},
+                    {"id":"a","class_name":"Model","name":"A","parent":"ws"},
+                    {"id":"b","class_name":"Model","name":"B","parent":"ws"},
+                    {"id":"p","class_name":"Part","name":"P","parent":"a"},
+                    {"id":"q","class_name":"Part","name":"Q","parent":"b"},
+                    {"id":"j","class_name":"Weld","name":"J","parent":"a","properties":{"Part0":{"$ref":"p"}}},
+                    {"id":"k","class_name":"Weld","name":"K","parent":"b","properties":{"Part0":{"$ref":"q"}}},
+                    {"id":"h","class_name":"Humanoid","name":"H","parent":"a",
+                     "properties":{"Health_XML":75,"MaxHealth":100,"BreakJointsOnDeath":breaks}}
+                ]
+            }}));
+            assert_eq!(init["ok"], true, "{init}");
+            let actions = [
+                json!({"kind":"set","sequence":2,"id":"h","fields":{"Health_XML":0}}),
+                json!({"kind":"set","sequence":3,"id":"h","fields":{"Parent":{"$ref":"b"},"BreakJointsOnDeath":!breaks}}),
+            ];
+            for rows in actions.chunks(if split { 1 } else { 2 }) {
+                let update = command(&mut session, json!({"op":"update","delta":{
+                    "version":1,"delta":true,"sequence":rows.last().unwrap()["sequence"],"actions":rows
+                }}));
+                assert_eq!(update["ok"], true, "{update}");
+            }
+            let result = command(&mut session, json!({"op":"execute","source":r#"
+                return workspace.A:FindFirstChild("J")~=nil,workspace.B:FindFirstChild("K")~=nil,
+                    workspace.B:FindFirstChild("H")~=nil
+            "#}));
+            assert_eq!(result["values"], json!([!breaks,true,true]), "split={split} breaks={breaks}: {result}");
+        }
+    }
+}
+
+#[test]
 fn received_mesh_and_part_fields_track_geometry_and_public_signals() {
     use crate::{engine_world_projection::ProjectionContext, engine_world_view::SharedWorldView};
     use rove_client_core::{schema::Schema, world::WorldStore};
