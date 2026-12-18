@@ -45,6 +45,26 @@ impl Catalog {
 }
 static CATALOG: OnceLock<Catalog> = OnceLock::new();
 pub(super) fn class(name: &str) -> Option<&'static Value> {
+    if name == "NavigationGenerator" {
+        static GENERATOR: OnceLock<Value> = OnceLock::new();
+        return Some(GENERATOR.get_or_init(|| serde_json::json!({
+            "name":name, "creatable":true, "properties":{
+                "Archivable":{"value":true}, "Enabled":{"value":true}, "Radius":{"value":200},
+                "GenerationScope":{"value":{"$enum":{"type":"NavigationGenerationScope","name":"All","value":0}}},
+                "CFrame":{"value":{"$cframe":{"position":[0,0,0],"rotation":[1,0,0,0,1,0,0,0,1]}}}
+            }
+        })));
+    }
+    if name == "NavigationMeshConfiguration" {
+        static CONFIG: OnceLock<Value> = OnceLock::new();
+        return Some(CONFIG.get_or_init(|| serde_json::json!({
+            "name":name, "creatable":true, "properties":{
+                "Archivable":{"value":true}, "AgentHeight":{"value":5}, "AgentRadius":{"value":1.5},
+                "AgentMaxStepHeight":{"value":2}, "AgentMaxSlopeAngle":{"value":45.5},
+                "SupportedMaterials":{"value":""}
+            }
+        })));
+    }
     // The 751 reflection schema adds NavigationLink after the pinned catalog.
     if name == "NavigationLink" {
         static LINK: OnceLock<Value> = OnceLock::new();

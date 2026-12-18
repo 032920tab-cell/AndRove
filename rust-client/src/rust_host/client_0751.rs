@@ -18,7 +18,7 @@ struct State {
     place_settings: BTreeMap<String, bool>,
     hit_touch_mode: Option<i32>,
     plugin_settings: BTreeMap<String, Json>,
-    navigation_configs: BTreeSet<String>,
+    navigation_configs: BTreeMap<String, BTreeSet<String>>,
     followers: BTreeMap<String, Follower>,
     follower_gc: Option<mlua::Table>,
     navigation_monitor: Option<Box<pathfinding::NavigationMonitor>>,
@@ -636,7 +636,7 @@ fn hit_touch_set(lua: &Lua, _: &WorldRef, _: &str, args: MultiValue) -> mlua::Re
 fn navigation_add(
     lua: &Lua,
     ctx: &WorldRef,
-    _: &str,
+    id: &str,
     args: MultiValue,
 ) -> mlua::Result<MultiValue> {
     let configuration = args.front().and_then(world::instance_id).ok_or_else(|| {
@@ -650,17 +650,21 @@ fn navigation_add(
         "NavigationMeshConfiguration",
         "AddNavigationMeshConfiguration",
     )?;
+    if !ctx.borrow().nodes.is_live(id) || !ctx.borrow().nodes.is_live(&configuration) {
+        return Err(mlua::Error::RuntimeError("Cannot register destroyed navigation objects".into()));
+    }
     state(lua)
         .borrow_mut()
         .navigation_configs
+        .entry(id.to_owned()).or_default()
         .insert(configuration);
     Ok(MultiValue::new())
 }
 
 fn navigation_remove(
     lua: &Lua,
-    _: &WorldRef,
-    _: &str,
+    ctx: &WorldRef,
+    id: &str,
     args: MultiValue,
 ) -> mlua::Result<MultiValue> {
     let configuration = args.front().and_then(world::instance_id).ok_or_else(|| {
@@ -668,11 +672,22 @@ fn navigation_remove(
             "RemoveNavigationMeshConfiguration expects a NavigationMeshConfiguration".into(),
         )
     })?;
-    state(lua)
-        .borrow_mut()
-        .navigation_configs
-        .remove(&configuration);
+    expect_class(ctx, &configuration, "NavigationMeshConfiguration", "RemoveNavigationMeshConfiguration")?;
+    let s = state(lua);
+    let mut s = s.borrow_mut();
+    if let Some(configs) = s.navigation_configs.get_mut(id) {
+        configs.remove(&configuration);
+        if configs.is_empty() { s.navigation_configs.remove(id); }
+    }
     Ok(MultiValue::new())
+}
+
+pub(super) fn forget_navigation_object(lua: &Lua, id: &str) {
+    let Some(s) = lua.app_data_ref::<Rc<RefCell<State>>>() else { return };
+    s.borrow_mut().navigation_configs.retain(|generator, configs| {
+        configs.remove(id);
+        generator != id && !configs.is_empty()
+    });
 }
 
 // A weak value disappears after collection. Avoid scanning all retained
@@ -2766,6 +2781,38 @@ mod tests {
             f.AutoGenerateNavigation = true
             expect("TraversingPath")
         "#).exec().unwrap();
+    }
+
+    #[test]
+    fn navigation_generators_track_parent_frames_and_own_their_configurations() {
+        let (lua, _) = setup();
+        lua.load(r#"
+            local p = Instance.new("Part", workspace)
+            p.Anchored = true
+            p.CFrame = CFrame.new(10,20,30)*CFrame.Angles(0,math.pi/2,0)
+            g = Instance.new("NavigationGenerator",p)
+            h = Instance.new("NavigationGenerator")
+            c = Instance.new("NavigationMeshConfiguration")
+            assert(g.Enabled and g.Radius == 200 and g.GenerationScope == Enum.NavigationGenerationScope.All)
+            assert(c.AgentHeight == 5 and c.AgentRadius == 1.5 and c.AgentMaxStepHeight == 2)
+            assert(c.AgentMaxSlopeAngle == 45.5 and c.SupportedMaterials == "")
+            g.Position = Vector3.new(2,3,4)
+            assert((g.WorldPosition - p.CFrame * g.Position).Magnitude < .001)
+            g.WorldCFrame = CFrame.new(4,5,6)*CFrame.Angles(.3,.2,.1)
+            assert((g.WorldPosition - Vector3.new(4,5,6)).Magnitude < .001)
+            local rotation = g.WorldCFrame.Rotation
+            g.WorldPosition = Vector3.new(1,2,3)
+            assert((g.WorldCFrame.LookVector - rotation.LookVector).Magnitude < .001)
+            p.Position += Vector3.yAxis
+            assert((g.WorldPosition - Vector3.new(1,3,3)).Magnitude < .001)
+            g:AddNavigationMeshConfiguration(c)
+            h:AddNavigationMeshConfiguration(c)
+            g:RemoveNavigationMeshConfiguration(c)
+            assert(not pcall(function() h:RemoveNavigationMeshConfiguration(p) end))
+        "#).exec().unwrap();
+        assert_eq!(state(&lua).borrow().navigation_configs.len(), 1);
+        lua.load("c:Destroy()").exec().unwrap();
+        assert!(state(&lua).borrow().navigation_configs.is_empty());
     }
 
     #[test]

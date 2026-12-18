@@ -193,7 +193,7 @@ fn commit_pose(
                 }
                 let allowed = match key.as_str() {
                     "WorldPivot" | EXPLICIT_PIVOT => model,
-                    "CFrame" => part || camera || attachment,
+                    "CFrame" => part || camera || attachment || class == "NavigationGenerator",
                     "Axis" | "SecondaryAxis" => attachment,
                     "Transform" => matches!(class, "Bone" | "Motor6D" | "AnimationConstraint"),
                     "C0" | "C1" => {

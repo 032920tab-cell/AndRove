@@ -50,10 +50,12 @@ fn interested(lua: &Lua, ctx: &WorldRef, id: &str, key: &str) -> mlua::Result<bo
         || signals::has_listeners(lua, ctx, id, &format!("property:{key}"))?)
 }
 pub(crate) fn watch_signal(lua: &Lua, ctx: &WorldRef, id: &str, signal: &str) -> mlua::Result<()> {
-    if !attachment(ctx, id) {
+    if !attachment(ctx, id) && !generator(ctx, id) {
         return Ok(());
     }
-    let keys = if signal == "Changed" {
+    let keys = if signal == "Changed" && generator(ctx, id) {
+        GENERATOR_FRAMES.to_vec()
+    } else if signal == "Changed" {
         let mut keys = LOCAL.into_iter().chain(WORLD).collect::<Vec<_>>();
         if world::is_a(ctx, id, "Bone") {
             keys.extend(TRANSFORMED);

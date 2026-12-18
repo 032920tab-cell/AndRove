@@ -25,7 +25,14 @@ const RECEIVED_POSE: &str = "__RoveAttachmentReceivedPose";
 mod events;
 pub(crate) use events::{refresh, watch_signal};
 
+const GENERATOR_FRAMES: [&str; 4] = ["CFrame", "Position", "WorldCFrame", "WorldPosition"];
+
+fn generator(ctx: &WorldRef, id: &str) -> bool {
+    ctx.borrow().nodes.class_name(id) == Some("NavigationGenerator")
+}
+
 pub(crate) fn transform_property(ctx: &WorldRef, id: &str, key: &str) -> bool {
+    if generator(ctx, id) { return GENERATOR_FRAMES.contains(&key); }
     attachment(ctx, id)
         && (LOCAL.contains(&key)
             || WORLD.contains(&key)
@@ -46,6 +53,7 @@ fn require_attachment(ctx: &WorldRef, id: &str) -> mlua::Result<()> {
 /// its last values, as Roblox does; only writes and queries need a live one. A save script
 /// reading attachments of a model the game removes mid-save otherwise fails.
 fn readable_attachment(ctx: &WorldRef, id: &str) -> mlua::Result<()> {
+    if generator(ctx, id) { return Ok(()); }
     if !ctx.borrow().nodes.contains_key(id) {
         return Err(err("attachment is unavailable"));
     }
@@ -553,7 +561,12 @@ fn fingerprint(ctx: &WorldRef, id: &str, key: &str) -> mlua::Result<String> {
     ))
 }
 fn set_json(lua: &Lua, ctx: &WorldRef, id: &str, key: &str, input: &Json) -> mlua::Result<()> {
-    require_attachment(ctx, id)?;
+    let generator = generator(ctx, id);
+    if generator && GENERATOR_FRAMES.contains(&key) {
+        live(ctx, id)?;
+    } else {
+        require_attachment(ctx, id)?;
+    }
     if key == "WorldRotation" || TRANSFORMED.contains(&key) {
         return Err(err("attachment property is read-only"));
     }
@@ -594,7 +607,11 @@ fn set_json(lua: &Lua, ctx: &WorldRef, id: &str, key: &str, input: &Json) -> mlu
         } else {
             prepare_local(&raw, key, input)?
         };
-        local_fields(&next)?
+        if generator {
+            Map::from_iter([("CFrame".into(), next)])
+        } else {
+            local_fields(&next)?
+        }
     };
     let command = if world::uses_actor_namespace(ctx) {
         Some(
@@ -615,7 +632,7 @@ fn set_json(lua: &Lua, ctx: &WorldRef, id: &str, key: &str, input: &Json) -> mlu
     world::pose_events(lua, ctx, changes)
 }
 fn setter(lua: &Lua, ctx: &WorldRef, id: &str, key: &str, input: Value) -> mlua::Result<bool> {
-    if !attachment(ctx, id) || key == "Transform" && !world::is_a(ctx, id, "Bone") {
+    if !transform_property(ctx, id, key) {
         return Ok(false);
     }
     if matches!(key, "CFrame" | "WorldCFrame" | "Transform") {
@@ -831,6 +848,11 @@ fn constraint_index_reuses_order_and_preserves_partial_refs() {
     assert_eq!(index.inspected, w.order_len());
 }
 pub(super) fn install(ctx: &WorldRef) {
+    for key in GENERATOR_FRAMES {
+        world::register_class_keyed_getter(ctx, "NavigationGenerator", key, |lua, ctx, id, key| {
+            Ok(Some(world::value_from_json(lua, ctx, &value(ctx, id, key)?)?))
+        });
+    }
     for key in LOCAL.into_iter().chain(WORLD).chain(TRANSFORMED) {
         world::register_class_keyed_getter(ctx, "Attachment", key, |lua, ctx, id, key| {
             if !attachment(ctx, id) || TRANSFORMED.contains(&key) && !world::is_a(ctx, id, "Bone") {
