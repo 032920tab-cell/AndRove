@@ -638,7 +638,7 @@ impl LivePhysicsSimulator {
         input: &humanoid_motion::Input) {
         let climb = self.motion.allows_state(humanoid_motion::CLIMBING);
         let [x, z] = self.launch_drift;
-        let [px, _, pz] = self.motion.position;
+        let position = self.motion.position;
         let moving = &self.floor_motion;
         let sampled = &mut self.sampled_support;
         let replay = self.replay_support;
@@ -648,7 +648,7 @@ impl LivePhysicsSimulator {
                     let contact = SupportSample::resolve(f.collider, moving, replay);
                     *sampled = Some(contact);
                     if let Some(m) = contact.motion {
-                        return (m.at([px, f.height, pz]), m.spin[1], [0.; 2]);
+                        return (m.at(f.support_point(position, dims.root_half)), m.spin[1], [0.; 2]);
                     }
                 }
                 let base = if floor.is_none() { [x, 0., z] } else { [0.; 3] };
@@ -1033,8 +1033,7 @@ impl LivePhysicsSimulator {
         let contact = SupportSample::resolve(floor.collider, &self.floor_motion, self.replay_support);
         self.sampled_support = Some(contact);
         let Some(motion) = contact.motion else { return [0.; 3] };
-        let [x, _, z] = self.motion.position;
-        motion.at([x, floor.height, z])
+        motion.at(floor.support_point(self.motion.position, self.dimensions().root_half))
     }
 
     /// Take off relative to the seat's velocity at the rider's root.
@@ -5516,7 +5515,9 @@ impl LocalPrediction {
         let base = self.simulator.as_ref().and_then(|sim| {
             let floor = sim.motion.floor.filter(|_| frame.grounded)?;
             let m = sim.floor_motion.get(&floor.collider)?;
-            Some(m.at([frame.position[0], floor.height, frame.position[2]]))
+            // Velocity is physical, but frame.position may include a visual
+            // correction offset. Use the same footprint as the controller.
+            Some(m.at(floor.support_point(sim.state.center, sim.dimensions().root_half)))
         }).unwrap_or([0.; 3]);
         let mut feedback = serde_json::json!({
             "humanoid_id":humanoid,
@@ -7800,6 +7801,37 @@ mod tests {
         assert!(sim.state.grounded);
         rewind.advance(&mut sim, 128, None, 0., |_, _| {}).unwrap();
         assert!(sim.state.grounded && sim.state.center[1] == 10.5, "{:?}",sim.state);
+    }
+
+    #[test]
+    fn corner_support_samples_turntable_at_the_foot_for_riding_feedback_and_takeoff() {
+        let mut body = snapshot();
+        body.body.center = [0.,0.5,0.];
+        body.body.grounded = true;
+        // Only the +X,+Z corner of the footprint rests on this platform.
+        body.surfaces = vec![Aabb::new([0.3,-1.,0.3],[1.,0.,1.]).unwrap()];
+        let mut sim = LivePhysicsSimulator::from_received(body).unwrap();
+        let motion = SurfaceMotion { linear:[0.;3], spin:[0.,2.,4.], center:[0.;3] };
+        sim.floor_motion = Arc::new(HashMap::from([(0,motion)]));
+        let mut jumping = sim.clone();
+        sim.step_once([0.;3], None, None).unwrap();
+        assert!(sim.state.grounded);
+        let [x,_,z] = sim.state.center;
+        let velocity = motion.at([x+0.45,0.,z+0.45]);
+        for axis in [0,2] {
+            assert!((sim.state.velocity[axis]-velocity[axis]).abs()<1e-7,"{:?}",sim.state);
+        }
+        let mut frame = sim.current_frame();
+        frame.position[0] += 0.25;
+        let mut prediction = LocalPrediction::default();
+        prediction.humanoid = Some("1:5".into());
+        prediction.frame = Some(frame);
+        prediction.simulator = Some(sim);
+        assert!(prediction.feedback().unwrap()["running_speed"].as_f64().unwrap()<1e-7);
+        assert!(jumping.step_once([0.;3],Some(50.),None).unwrap());
+        let [vx,vy,vz] = jumping.state.velocity;
+        assert!((vx-0.9).abs()<1e-7 && (vz+0.9).abs()<1e-7);
+        assert!((vy-(51.8-jumping.gravity*jumping.stepper.step_seconds)).abs()<1e-7);
     }
 
     #[test]
