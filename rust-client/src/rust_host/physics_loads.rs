@@ -223,12 +223,14 @@ fn kept_ancestor(
 // misses a detach/rebind or disable/enable pair in the same receipt.
 pub(in crate::rust_host) fn received_bindings(lua: &Lua, ctx: &world::WorldRef, actions: &[Json], previous: u64,
     hierarchy: &crate::rust_host::hierarchy_events::Receipt) {
-    let Some(state) = lua.app_data_ref::<LocalPhysicsRef>() else { return };
-    let Ok(mut st) = state.0.try_borrow_mut() else { return };
-    if st.world_uid != ctx.borrow().uid
-        || (st.loads.is_empty() && st.positions.is_empty() && st.active_touches.is_empty())
-    { return; }
+    use super::super::character_touch;
     let w = ctx.borrow();
+    let state = lua.app_data_ref::<LocalPhysicsRef>();
+    let mut local = state.as_ref().and_then(|state| state.0.try_borrow_mut().ok())
+        .filter(|st| st.world_uid == w.uid &&
+            !(st.loads.is_empty() && st.positions.is_empty() && st.active_touches.is_empty()));
+    let character = character_touch::has_contacts(lua, w.uid);
+    if local.is_none() && !character { return; }
     {
         let mut edits = HashMap::<_, Vec<_>>::new();
         for (index, id, old) in hierarchy.parent_edits() {
@@ -245,21 +247,29 @@ pub(in crate::rust_host) fn received_bindings(lua: &Lua, ctx: &world::WorldRef, 
             };
             // Retire contacts before hierarchy callbacks can query them.
             // Queue TouchEnded for the same phase as a local reparent.
-            let LocalPhysicsState { active_touches, pending_departures, .. } = &mut *st;
-            if !active_touches.is_empty() {
+            if character || local.as_ref().is_some_and(|st| !st.active_touches.is_empty()) {
                 // If no edited node has children in the final tree, an
                 // unchanged endpoint cannot have an edited ancestor.
                 let containers = edits.keys().any(|id| w.has_live_children(id));
                 if containers || edits.keys().any(|id| w.nodes.class_name(id)
                     .is_some_and(|class| world::class_is_a_pub(class, "BasePart")))
                 {
-                    active_touches.retain(|root, sample| {
-                        retain_contacts(lua, &w, sample, pending_departures, |part| {
-                            (!containers && !edits.contains_key(part)) || stayed_in_world(part, root)
-                        })
-                    });
+                    let member = |part: &str, root: &str| {
+                        (!containers && !edits.contains_key(part)) || stayed_in_world(part, root)
+                    };
+                    if character {
+                        if let Some(root) = w.services.get("Workspace") {
+                            character_touch::retain_contacts(lua, w.uid, |part| member(part, root));
+                        }
+                    }
+                    if let Some(LocalPhysicsState { active_touches, pending_departures, .. }) = local.as_deref_mut() {
+                        active_touches.retain(|root, sample| {
+                            retain_contacts(lua, &w, sample, pending_departures, |part| member(part, root))
+                        });
+                    }
                 }
             }
+            let Some(st) = local.as_deref_mut() else { return };
             st.loads.retain(|id, reading| {
                 stayed_in_world(id, &reading.root) &&
                     reading.sockets.iter().zip([Some(&reading.first), reading.second.as_ref()])
@@ -276,6 +286,7 @@ pub(in crate::rust_host) fn received_bindings(lua: &Lua, ctx: &world::WorldRef, 
             }
         }
     }
+    let Some(mut st) = local else { return };
     for row in actions {
         if st.loads.is_empty() && st.positions.is_empty() { break; }
         let Some(id) = row["id"].as_str() else { continue };

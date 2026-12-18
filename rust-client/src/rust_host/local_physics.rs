@@ -1221,10 +1221,21 @@ fn resolve_default_world_root(
 // Retire displaced loads before ancestry listeners can restore a binding.
 // Unrelated leaf edits need no scan of active drives.
 pub(crate) fn parent_changed(lua: &Lua, ctx: &world::WorldRef, id: &str, previous: &str) {
+    let w = ctx.borrow();
+    if super::character_touch::has_contacts(lua, w.uid) {
+        if let Some(root) = w.services.get("Workspace") {
+            if in_world_root(&w, previous, root) && !in_world_root(&w, id, root) {
+                if w.has_live_children(id) {
+                    super::character_touch::retain_contacts(lua, w.uid, |part| in_world_root(&w, part, root));
+                } else if w.nodes.class_name(id).is_some_and(|c| world::class_is_a_pub(c, "BasePart")) {
+                    super::character_touch::disable_touches(lua, ctx, id);
+                }
+            }
+        }
+    }
     let Some(state) = lua.app_data_ref::<LocalPhysicsRef>() else { return };
     let Ok(mut st) = state.0.try_borrow_mut() else { return };
     if st.active_touches.is_empty() && st.loads.is_empty() && st.positions.is_empty() { return; }
-    let w = ctx.borrow();
     if st.world_uid != w.uid { return; }
     // A part may leave and re-enter between steps. Drop the old sample
     // immediately but defer signals until the solver releases its borrows.

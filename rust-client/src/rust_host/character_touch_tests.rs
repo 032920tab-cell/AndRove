@@ -182,6 +182,44 @@ fn a_disabled_connection_is_skipped_and_runs_again_once_enabled() {
 }
 
 #[test]
+fn character_contacts_follow_local_and_received_world_transfers() {
+    let (lua, ctx, sched) = setup(true);
+    lua.load(r#"
+        sensor, events = workspace.Sensor, {}
+        folder = Instance.new("Folder",workspace)
+        preview = Instance.new("WorldModel",workspace)
+        sensor.Parent = folder
+        local root = workspace.Tester.HumanoidRootPart
+        sensor.CFrame = root.CFrame
+        sensor.Touched:Connect(function(p)
+            if p == root then table.insert(events, "+") end
+        end)
+        sensor.TouchEnded:Connect(function(p)
+            if p == root then table.insert(events, "-") end
+        end)
+    "#).exec().unwrap();
+    pump(&lua, &ctx, &sched, 2);
+    lua.load("folder.Parent = Instance.new('Folder',workspace); folder.Parent = workspace").exec().unwrap();
+    pump(&lua, &ctx, &sched, 2);
+    assert_eq!(eval::<String>(&lua, "return table.concat(events)"), "+");
+    lua.load("folder.Parent = preview; folder.Parent = workspace").exec().unwrap();
+    pump(&lua, &ctx, &sched, 2);
+    assert_eq!(eval::<String>(&lua, "return table.concat(events)"), "+-+");
+    let id = |name: &str| world::instance_id(&lua.globals().get::<mlua::Value>(name).unwrap()).unwrap();
+    for (node, back, expected) in [("folder","workspace","+-+-+"), ("sensor","folder","+-+-+-+")] {
+        let start = ctx.borrow().sequence;
+        world::apply_delta_with_lua(&lua, &ctx, &json!({
+            "version":1,"delta":true,"sequence":start+2,"actions":[
+                {"kind":"set","id":id(node),"sequence":start+1,"fields":{"Parent":id("preview")}},
+                {"kind":"set","id":id(node),"sequence":start+2,"fields":{"Parent":id(back)}}
+            ]
+        }), None).unwrap();
+        pump(&lua, &ctx, &sched, 2);
+        assert_eq!(eval::<String>(&lua, "return table.concat(events)"), expected);
+    }
+}
+
+#[test]
 fn character_touch_restarts_only_interrupted_pairs_between_frames() {
     let (lua, ctx, sched) = setup(true);
     lua.load(r#"

@@ -230,11 +230,19 @@ fn in_workspace(ctx: &world::WorldRef, id: &str, workspace: &str) -> bool {
 // Keep a single departure per sampled pair even if both endpoints
 // toggle repeatedly before the next character step.
 pub(crate) fn disable_touches(lua: &Lua, ctx: &world::WorldRef, id: &str) {
+    retain_contacts(lua, ctx.borrow().uid, |part| part != id);
+}
+
+pub(super) fn has_contacts(lua: &Lua, uid: u64) -> bool {
+    lua.app_data_ref::<ActiveContacts>().is_some_and(|active| active.world == uid && !active.pairs.is_empty())
+}
+
+pub(super) fn retain_contacts(lua: &Lua, uid: u64, member: impl Fn(&str) -> bool) {
     let Some(mut active) = lua.app_data_mut::<ActiveContacts>() else { return };
-    if active.world != ctx.borrow().uid { return; }
+    if active.world != uid { return; }
     let ActiveContacts { pairs, departed, .. } = &mut *active;
     pairs.retain(|(a, b)| {
-        if a.as_ref() != id && b.as_ref() != id { return true; }
+        if member(a) && member(b) { return true; }
         departed.push((a.clone(), b.clone()));
         false
     });
