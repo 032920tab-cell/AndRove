@@ -2686,8 +2686,11 @@ fn active_mechanical_constraint_parts(
         && !(u0 != u1 && matches!(class.as_str(), "HingeConstraint" | "BallSocketConstraint"
                 | "UniversalConstraint" | "PrismaticConstraint" | "CylindricalConstraint"
                 | "SpringConstraint" | "RopeConstraint" | "RodConstraint" | "PlaneConstraint")
-            && read_gravity(ctx, world_root_id) > 0.
-            && pivot_gravity_load(ctx, cid, &class, if u0 { &part0 } else { &part1 }, [&att0, &att1], u0)) {
+            && {
+                let gravity = read_gravity(ctx, world_root_id);
+                gravity > 0. && pivot_gravity_load(ctx, cid, &class,
+                    if u0 { &part0 } else { &part1 }, [&att0, &att1], u0, gravity)
+            }) {
         return None;
     }
     Some([u0.then_some(part0), u1.then_some(part1)])
@@ -2932,7 +2935,7 @@ fn moving_support_load(
 // the fixed rod cone. Even a fully supported pivot may have an offset load.
 fn distance_gravity_load(
     ctx: &world::WorldRef, id: &str, class: &str, part: &str,
-    (base, frame): ([f64; 3], [f64; 9]), (tip, end): ([f64; 3], [f64; 9]), fixed: usize,
+    (base, frame): ([f64; 3], [f64; 9]), (tip, end): ([f64; 3], [f64; 9]), fixed: usize, gravity: f64,
 ) -> bool {
     let delta = sub3(tip, base);
     let distance = len3(delta);
@@ -2950,7 +2953,21 @@ fn distance_gravity_load(
         let axis = scale3(delta, distance.recip());
         let radial = -axis[1];
         if lo != hi && ((radial > 1e-6 && distance < hi) || (radial < -1e-6 && distance > lo)) {
-            return true;
+            // Gravity can pull a loaded spring off a stop only if it
+            // overcomes the preload. Tangential and offset loads still
+            // need the ordinary checks below.
+            if class != "SpringConstraint" || (distance != lo && distance != hi) {
+                return true;
+            }
+            let free = read_number(ctx, id, "FreeLength").unwrap_or(1.).max(0.);
+            let stiffness = read_number(ctx, id, "Stiffness").unwrap_or(0.).max(0.);
+            let cap = read_number_allow_inf(ctx, id, "MaxForce").unwrap_or(f64::INFINITY);
+            let support = ((distance - free) * radial.signum() * stiffness).min(cap);
+            if support <= 0. { return true; }
+            let mut work = 0;
+            let Some(mass) = geometry::query_mass(ctx, part, "AssemblyMass", &mut work)
+                .ok().and_then(|m| m.as_f64()).filter(|m| *m > 0.) else { return true };
+            if support < gravity * mass * radial.abs() { return true; }
         }
         let mut tangent = sub3([0., -1., 0.], scale3(axis, radial));
         if let Some(angles) = limits {
@@ -2977,6 +2994,7 @@ fn distance_gravity_load(
 // Joint stops use the motion of attachment 1 relative to attachment 0.
 fn pivot_gravity_load(
     ctx: &world::WorldRef, id: &str, class: &str, part: &str, attachments: [&str; 2], reversed: bool,
+    gravity: f64,
 ) -> bool {
     let Some((p, a)) = read_attachment_world_frame(ctx, attachments[0]) else { return false };
     let Some((q, b)) = read_attachment_world_frame(ctx, attachments[1]) else { return false };
@@ -2992,7 +3010,7 @@ fn pivot_gravity_load(
     if matches!(class, "SpringConstraint" | "RopeConstraint" | "RodConstraint") {
         let fixed = usize::from(reversed);
         let ends = [(p, a), (q, b)];
-        return distance_gravity_load(ctx, id, class, part, ends[fixed], ends[1 - fixed], fixed);
+        return distance_gravity_load(ctx, id, class, part, ends[fixed], ends[1 - fixed], fixed, gravity);
     }
     let cylinder = class == "CylindricalConstraint";
     if cylinder || class == "PrismaticConstraint" {

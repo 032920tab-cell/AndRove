@@ -10625,6 +10625,41 @@ fn passive_pendulums_preserve_swing_energy_and_report_tension() {
 }
 
 #[test]
+fn gravity_wakes_preloaded_stops_only_when_weight_exceeds_support() {
+    for reverse in [false, true] {
+        for upper in [false, true] {
+            let (lua, ctx, sched) = tests::setup_world(Vec::new());
+            lua.globals().set("upper", upper).unwrap();
+            lua.globals().set("reverse", reverse).unwrap();
+            lua.load(r#"
+                workspace.Gravity=60
+                local p=Instance.new("Part",workspace)
+                p.Anchored,p.CanCollide=true,false
+                p.Position=Vector3.new(0,50,0)
+                q=Instance.new("Part",workspace)
+                q.CanCollide,q.Size=false,Vector3.one*2
+                q.CustomPhysicalProperties=PhysicalProperties.new(1,0,0)
+                q.Position=p.Position+Vector3.yAxis*(if upper then 4 else -2)
+                local a,b=Instance.new("Attachment",p),Instance.new("Attachment",q)
+                s=Instance.new("SpringConstraint",workspace)
+                s.Attachment0,s.Attachment1=if reverse then b else a,if reverse then a else b
+                s.LimitsEnabled,s.MinLength,s.MaxLength=true,2,4
+                s.Stiffness,s.Damping,s.FreeLength=600,10,if upper then 5 else 1
+                s.MaxForce=500
+            "#).exec().unwrap();
+            tests::pump_frames(&lua, &ctx, &sched, 5, 1./60.);
+            let state = ensure_state(&lua);
+            let before = state.borrow().runs;
+            tests::pump_frames(&lua, &ctx, &sched, 12, 1./60.);
+            assert_eq!(state.borrow().runs, before, "supported spring kept stepping");
+            lua.load("s.MaxForce=400").exec().unwrap();
+            tests::pump_frames(&lua, &ctx, &sched, 2, 1./60.);
+            lua.load("assert(q.AssemblyLinearVelocity.Y<0)").exec().unwrap();
+        }
+    }
+}
+
+#[test]
 fn spring_preload_against_a_hard_stop_sleeps_until_released() {
     let (lua, ctx, sched) = tests::setup_world(Vec::new());
     let joint = lua.load(r#"
