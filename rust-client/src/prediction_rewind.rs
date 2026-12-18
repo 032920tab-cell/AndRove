@@ -348,6 +348,13 @@ impl Rewind {
         self.movers.clear();
     }
 
+    fn seed_history(&mut self, step: u32, simulator: &LivePhysicsSimulator) {
+        // A drive may already be active when the first pose arrives or
+        // history is reset. A release before the next step needs its axes.
+        self.record_mover(step, simulator);
+        self.push_history(self.snapshot(step, simulator));
+    }
+
     fn record_mover(&mut self, step: u32, simulator: &LivePhysicsSimulator) {
         let live = current_mover(simulator);
         if self.movers.back().and_then(|(_, mover)| *mover) != live {
@@ -600,7 +607,7 @@ impl Rewind {
             self.candidates.clear();
             self.hard_resets += 1;
             if let Some(step) = self.step {
-                self.push_history(self.snapshot(step, simulator));
+                self.seed_history(step, simulator);
             }
             self.correct_view(before, simulator.state.center);
             return Ok(());
@@ -646,7 +653,7 @@ impl Rewind {
                 }
                 self.clear_history();
                 self.step = Some(server_step);
-                self.push_history(self.snapshot(server_step, simulator));
+                self.seed_history(server_step, simulator);
                 self.hard_resets += 1;
                 self.correct_view(before, simulator.state.center);
             } else {
@@ -876,7 +883,7 @@ impl Rewind {
                 if !pose.is_valid() {
                     self.rejected_poses += 1;
                     self.step = Some(target);
-                    self.push_history(self.snapshot(target, simulator));
+                    self.seed_history(target, simulator);
                     return Ok(0);
                 }
                 let dx = simulator.state.center[0] - pose.center[0];
@@ -901,7 +908,7 @@ impl Rewind {
                 }
             }
             self.step = Some(target);
-            self.push_history(self.snapshot(target, simulator));
+            self.seed_history(target, simulator);
             return Ok(0);
         }
         self.ticks_since_isr = self.ticks_since_isr.saturating_add(1);
@@ -921,7 +928,7 @@ impl Rewind {
             self.skipped_steps += u64::from(skip.wrapping_sub(current));
             current = skip;
             self.clear_history();
-            self.push_history(self.snapshot(current, simulator));
+            self.seed_history(current, simulator);
         }
         let mut stepped = 0;
         self.jumped = false;
@@ -981,6 +988,55 @@ impl Rewind {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replay_preserves_gain_changes_and_pending_gain_across_wrap() {
+        use crate::humanoid_motion::{MoverAxes, MoverLimit};
+        let mut sim = test_simulator([0.,100.,0.]);
+        sim.state.grounded = false;
+        let mut rewind = Rewind::default();
+        let set = |s: &mut LivePhysicsSimulator, gain| {
+            let limit = MoverLimit::Axes {
+                basis: [[1.,0.,0.],[0.,1.,0.],[0.,0.,1.]],
+                caps: [None,Some(0.),Some(0.)], gains: Some([gain,0.,0.]),
+            };
+            s.set_limited_mover(Some([12.,0.,0.]), MoverAxes::Line([1.,0.,0.]), Some(limit)).unwrap();
+        };
+        set(&mut sim, 6.);
+        let start = u32::MAX - 9;
+        rewind.advance(&mut sim, start, None, 0., |_, _| {}).unwrap();
+        rewind.advance(&mut sim, 0, None, 0., |_, _| {}).unwrap();
+        set(&mut sim, 24.);
+        rewind.advance(&mut sim, 10, None, 0., |_, _| {}).unwrap();
+        let before = sim.state;
+        set(&mut sim, 48.);
+        let pose = ServerPose { step: Some(start), center: [0.,100.,3.], velocity: [0.;3], rotation: None };
+        rewind.advance(&mut sim, 10, Some(pose), 0., |_, _| {}).unwrap();
+        assert_eq!(rewind.replayed_steps, 20);
+        assert_eq!(sim.state.velocity, before.velocity);
+        assert_eq!(sim.state.center[0], before.center[0]);
+        let expected = 12. * (1. - 0.975_f64.powi(10) * 0.9_f64.powi(10));
+        assert!((sim.state.velocity[0] - expected).abs() < 1e-8);
+        rewind.advance(&mut sim, 11, None, 0., |_, _| {}).unwrap();
+        assert!((sim.state.velocity[0] - (expected + 0.2*(12.-expected))).abs() < 1e-8);
+    }
+
+    #[test]
+    fn releasing_a_drive_present_at_spawn_survives_first_correction() {
+        let mut sim = test_simulator([0.,100.,0.]);
+        sim.state.grounded = false;
+        sim.set_mover_velocity(Some([0.,48.,0.])).unwrap();
+        let mut rewind = Rewind::default();
+        rewind.advance(&mut sim, 100, None, 0., |_, _| {}).unwrap();
+        sim.release_mover([0.;3]).unwrap();
+        rewind.advance(&mut sim, 105, None, 0., |_, _| {}).unwrap();
+        let before = sim.state;
+        let pose = ServerPose { step: Some(100), center: [0.,100.,3.], velocity: [0.,48.,0.], rotation: None };
+        rewind.advance(&mut sim, 105, Some(pose), 0., |_, _| {}).unwrap();
+        assert_eq!(rewind.replayed_steps, 5);
+        assert_eq!(sim.state.velocity, before.velocity);
+        assert_eq!(sim.state.center[1], before.center[1]);
+    }
 
     #[test]
     fn mover_changes_expire_with_history_across_step_wrap() {
