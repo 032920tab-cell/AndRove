@@ -3103,6 +3103,7 @@ mod wave9_teleport_mover_tests {
             newer.Velocity = Vector3.xAxis * 9
             newer.Parent = torso
             newer.P = 500
+            newer.P = 24
             newer.P = 0
             older.P = 0
             newer.P = 1250
@@ -3113,7 +3114,8 @@ mod wave9_teleport_mover_tests {
             let w = world.borrow();
             let intents = w.effects["movement_intents"].as_array().unwrap();
             let speeds: Vec<_> = intents.iter().map(|row| row["velocity"][0].as_f64()).collect();
-            assert_eq!(speeds, [Some(3.), Some(9.), Some(3.), None, Some(9.), None]);
+            assert_eq!(speeds, [Some(3.), Some(9.), Some(9.), Some(3.), None, Some(9.), None]);
+            assert_eq!(intents[2]["mover_max_accel"]["gains"], json!([6.,0.,0.]));
         }
 
         world.borrow_mut().effects.remove("movement_intents");

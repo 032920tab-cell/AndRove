@@ -260,7 +260,7 @@ pub(in crate::rust_host) fn compose_drive(previous: Option<LimitedTarget>, next:
 fn axis_cap(limit: Option<MoverLimit>, axis: [f64;3]) -> Option<f64> {
     match limit? {
         MoverLimit::Magnitude(a) => Some(a),
-        MoverLimit::Axes { basis, caps } => basis.into_iter().zip(caps)
+        MoverLimit::Axes { basis, caps, .. } => basis.into_iter().zip(caps)
             .filter_map(|(b, cap)| {
                 let projection = (b[0]*axis[0]+b[1]*axis[1]+b[2]*axis[2]).abs();
                 let cap = cap?;
@@ -268,6 +268,14 @@ fn axis_cap(limit: Option<MoverLimit>, axis: [f64;3]) -> Option<f64> {
             }).reduce(f64::min),
         MoverLimit::PlaneAndLine { .. } => unreachable!("a full drive ends composition"),
     }
+}
+
+fn axis_gain(limit: Option<MoverLimit>, axis: [f64;3]) -> f64 {
+    let Some(MoverLimit::Axes { basis, gains: Some(gains), .. }) = limit else { return 0. };
+    basis.into_iter().zip(gains).map(|(b, g)| {
+        let projection = b[0]*axis[0]+b[1]*axis[1]+b[2]*axis[2];
+        g * projection * projection
+    }).sum()
 }
 
 fn merge_limit(previous: Option<MoverTarget>, old: Option<MoverLimit>,
@@ -288,7 +296,9 @@ fn merge_limit(previous: Option<MoverTarget>, old: Option<MoverLimit>,
     // the second uses the remaining tangent.
     if let (Line(a), Plane(n)) = (first.1, result.1) {
         let b = cross(n, a);
+        let gains = [axis_gain(old,a),axis_gain(new,b),0.];
         return Some(MoverLimit::Axes { basis: [a,b,n],
+            gains: (gains != [0.;3]).then_some(gains),
             caps: [axis_cap(old,a), projected_cap(b), Some(0.)] });
     }
     let (normal, plane, line) = match first.1 {
@@ -296,8 +306,9 @@ fn merge_limit(previous: Option<MoverTarget>, old: Option<MoverLimit>,
         Line(a) => (a, new, axis_cap(old,a)),
         Full => return old,
     };
+    let gain = axis_gain(if matches!(first.1, Plane(_)) { new } else { old }, normal);
     if let Some(MoverLimit::Magnitude(cap)) = plane {
-        return Some(MoverLimit::PlaneAndLine { normal, plane: cap, line });
+        return Some(MoverLimit::PlaneAndLine { normal, plane: cap, line, line_gain: (gain > 0.).then_some(gain) });
     }
     // Choose the strongest in-plane basis vector to avoid a near-zero
     // projection when one of the original axes is parallel to the normal.
@@ -310,7 +321,9 @@ fn merge_limit(previous: Option<MoverTarget>, old: Option<MoverLimit>,
         .max_by(|a,b| length(*a).total_cmp(&length(*b)))?;
     let Line(b) = Line(b).normalized()? else { return None };
     let a = cross(b,normal);
+    let gains = [axis_gain(plane,a),axis_gain(plane,b),gain];
     Some(MoverLimit::Axes { basis: [a,b,normal],
+        gains: (gains != [0.;3]).then_some(gains),
         caps: [axis_cap(plane,a),axis_cap(plane,b),line] })
 }
 
@@ -476,7 +489,8 @@ fn active_character_mover_velocity(
         }
         // Match the local solver: a disabled legacy servo must not mask
         // an older drive on the same axis or suppress walking.
-        if world::get_property(ctx, id, "P").ok().and_then(|v| v.as_f64()).is_some_and(|p| p <= 0.) {
+        let p = world::get_property(ctx, id, "P").ok().and_then(|v| v.as_f64()).unwrap_or(1250.);
+        if p <= 0. {
             continue;
         }
         let Ok(force) = world::get_property(ctx, id, "MaxForce") else { continue };
@@ -484,14 +498,16 @@ fn active_character_mover_velocity(
         let limit = crate::rust_host::geometry::query_mass(ctx, &part_id, "AssemblyMass", &mut 0)
             .ok().and_then(|v| v.as_f64()).filter(|m| *m > 0.)
             .map(|mass| MoverLimit::Axes {
+                gains: Some(std::array::from_fn(|i| {
+                    if json_positive_scalar(&force["$vector3"][i]) { p/mass } else { 0. }
+                })),
                 basis: [[1.,0.,0.],[0.,1.,0.],[0.,0.,1.]],
                 caps: std::array::from_fn(|i| {
                     let value = &force["$vector3"][i];
                     if !json_positive_scalar(value) { return Some(0.); }
                     value.as_f64().map(|f| f/mass).filter(|a| a.is_finite())
                 }),
-            }).filter(|limit| matches!(limit, MoverLimit::Axes { caps, .. }
-                if caps.iter().flatten().any(|a| *a > 0.)));
+            });
         let vel = world::get_property(ctx, id, "Velocity")
             .ok()
             .and_then(|v| json_finite_vec3(&v))

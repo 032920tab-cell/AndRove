@@ -44,6 +44,7 @@ impl Drive {
                 .map(|m| force / m).filter(|a| a.is_finite()).map(MoverLimit::Magnitude),
             Limit::Axes(forces) if forces.iter().any(|f| *f > 0. && f.is_finite()) => {
                 mass().map(|m| MoverLimit::Axes {
+                    gains: None,
                     basis: std::array::from_fn(|i| [basis[i], basis[i+3], basis[i+6]]),
                     caps: forces.map(|f| (f/m).is_finite().then_some(f/m)),
                 })

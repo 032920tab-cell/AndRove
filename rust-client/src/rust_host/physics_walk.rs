@@ -797,6 +797,7 @@ impl Nearby<'_> {
                         cap.is_finite().then_some(cap)
                     });
                     ((axes.apply([0.; 3], *velocity), axes), Some(motion::MoverLimit::Axes {
+                        gains: None,
                         basis: [[1.,0.,0.], [0.,1.,0.], [0.,0.,1.]], caps,
                     }))
                 }

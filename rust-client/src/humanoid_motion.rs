@@ -158,19 +158,23 @@ impl MoverAxes {
 pub(crate) enum MoverLimit {
     Magnitude(f64),
     // First two directions share a plane drive's magnitude budget.
-    PlaneAndLine { normal: Vec3, plane: f64, line: Option<f64> },
-    Axes { basis: [Vec3; 3], caps: [Option<f64>; 3] },
+    PlaneAndLine { normal: Vec3, plane: f64, line: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")] line_gain: Option<f64> },
+    Axes { basis: [Vec3; 3], caps: [Option<f64>; 3],
+        #[serde(default, skip_serializing_if = "Option::is_none")] gains: Option<Vec3> },
 }
 
 impl MoverLimit {
     pub(crate) fn valid(self) -> bool {
         match self {
             Self::Magnitude(a) => a.is_finite() && a >= 0.,
-            Self::PlaneAndLine { normal, plane, line } => {
+            Self::PlaneAndLine { normal, plane, line, line_gain } => {
+                line_gain.is_none_or(|g| g.is_finite() && g > 0.) &&
                 (dot_axis(normal, normal) - 1.).abs() < 1e-4 && plane.is_finite() && plane >= 0.
                     && line.is_none_or(|a| a.is_finite() && a >= 0.)
             }
-            Self::Axes { basis, caps } => {
+            Self::Axes { basis, caps, gains } => {
+                gains.is_none_or(|g| g.iter().all(|x| x.is_finite() && *x >= 0.)) &&
                 caps.iter().flatten().all(|a| a.is_finite() && *a >= 0.) &&
                 basis.iter().enumerate().all(|(i, axis)| {
                     let norm = dot_axis(*axis, *axis);
@@ -217,7 +221,13 @@ impl MoverLimit {
             factors(required[0].hypot(required[1]).hypot(required[2]), limit,
                 dot_axis(delta, delta), dot_axis(delta, compensation), dot_axis(compensation, compensation))
         };
-        let scalar = |delta: f64, compensation: f64, required: f64, cap: Option<f64>| {
+        let scalar = |delta: f64, compensation: f64, required: f64, cap: Option<f64>, gain: f64| {
+            // BodyVelocity.P / mass scales the error after external forces.
+            // A zero entry denotes a modern axis with no proportional gain.
+            if gain > 0. && gain * dt < 1. {
+                let rate = cap.map_or(gain, |a| gain.min(a / required.abs()));
+                return (0., Some(rate), 0.);
+            }
             cap.map_or((1.,None,0.), |limit| factors(required.abs(),limit,
                 delta*delta,delta*compensation,compensation*compensation))
         };
@@ -229,7 +239,7 @@ impl MoverLimit {
                     acceleration[i] += rate.map_or_else(|| da[i] + dv[i]*ramp, |r| impulse[i]*r);
                 }
             }
-            Self::PlaneAndLine { normal, plane, line } => {
+            Self::PlaneAndLine { normal, plane, line, line_gain } => {
                 let along = dot_axis(impulse, normal);
                 let planar: Vec3 = std::array::from_fn(|i| impulse[i] - normal[i]*along);
                 let dl = dot_axis(dv, normal);
@@ -237,7 +247,7 @@ impl MoverLimit {
                 let dp = std::array::from_fn(|i| dv[i] - normal[i]*dl);
                 let gp = std::array::from_fn(|i| da[i] - normal[i]*gl);
                 let (p, pr, pt) = vector(dp, gp, planar, plane);
-                let (l, lr, lt) = scalar(dl, gl, along, line);
+                let (l, lr, lt) = scalar(dl, gl, along, line, line_gain.unwrap_or_default());
                 let a_line = lr.map_or_else(|| gl + dl*lt, |r| along*r);
                 for i in 0..3 {
                     v[i] += p*dp[i] + normal[i]*dl*l;
@@ -245,13 +255,13 @@ impl MoverLimit {
                     acceleration[i] += a_plane + normal[i]*a_line;
                 }
             }
-            Self::Axes { basis, caps } => {
-                for (axis, cap) in basis.into_iter().zip(caps) {
+            Self::Axes { basis, caps, gains } => {
+                for ((axis, cap), gain) in basis.into_iter().zip(caps).zip(gains.unwrap_or_default()) {
                     if cap == Some(0.) { continue; }
                     let amount = dot_axis(impulse, axis);
                     let delta = dot_axis(dv, axis);
                     let compensation = dot_axis(da, axis);
-                    let (s, rate, ramp) = scalar(delta, compensation, amount, cap);
+                    let (s, rate, ramp) = scalar(delta, compensation, amount, cap, gain);
                     let velocity = delta * s;
                     let gravity = rate.map_or_else(|| compensation + delta*ramp, |r| amount*r);
                     for i in 0..3 {
@@ -1749,13 +1759,36 @@ mod tests {
     fn zero_budget_cannot_cancel_gravity() {
         for limit in [
             MoverLimit::Magnitude(0.),
-            MoverLimit::PlaneAndLine { normal: [0.,1.,0.], plane: 0., line: Some(0.) },
+            MoverLimit::PlaneAndLine { normal: [0.,1.,0.], plane: 0., line: Some(0.), line_gain: None },
         ] {
             let mut v = [0.;3];
             let mut acceleration = [0., -196.2, 0.];
             limit.drive(&mut v, &mut acceleration, [10.;3], [0.;3], DT);
             assert_eq!(v, [0.;3]);
             assert_eq!(acceleration, [0.,-196.2,0.]);
+        }
+    }
+
+    #[test]
+    fn legacy_gain_round_trips_and_applies_once_per_prediction_step() {
+        let mut limit: MoverLimit = serde_json::from_str(
+            r#"{"basis":[[1,0,0],[0,1,0],[0,0,1]],"caps":[null,0,12]}"#).unwrap();
+        assert!(limit.valid());
+        assert!(serde_json::to_value(limit).unwrap().get("gains").is_none());
+        let MoverLimit::Axes { gains, .. } = &mut limit else { panic!() };
+        *gains = Some([6.,0.,3.]);
+        let restored: MoverLimit = serde_json::from_value(serde_json::to_value(limit).unwrap()).unwrap();
+        assert_eq!(restored, limit);
+        let mut cmd = input([0.;3]);
+        cmd.mover_velocity = Some([12.,0.,20.]);
+        cmd.mover_axes = MoverAxes::Plane([0.,1.,0.]);
+        cmd.mover_max_accel = Some(restored);
+        let mut m = Motion::new([0.,3.,0.], [0.;3], true);
+        let world = floor_world(vec![]);
+        for i in 1..=12 {
+            m.step(&world, &r15(), &params(), &cmd, 1./60., &mut vec![]);
+            assert!((m.velocity[0] - 12.*(1.-0.9_f64.powi(i))).abs() < 1e-8);
+            assert!((m.velocity[2] - 0.2*i as f64).abs() < 1e-8);
         }
     }
 
@@ -1810,7 +1843,7 @@ mod tests {
 
     #[test]
     fn combined_movers_keep_independent_line_and_plane_budgets() {
-        let limit = MoverLimit::PlaneAndLine { normal: [0.,1.,0.], plane: 50., line: Some(250.) };
+        let limit = MoverLimit::PlaneAndLine { normal: [0.,1.,0.], plane: 50., line: Some(250.), line_gain: None };
         assert!(limit.valid());
         let mut v = [0.;3];
         let mut gravity = [0.,-200.,0.];
