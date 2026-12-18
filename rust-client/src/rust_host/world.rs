@@ -3011,6 +3011,10 @@ pub fn apply_delta_with_lua(
     let mut health_events = super::humanoid_health::prepare(ctx, actions, Some(starting_sequence), &early, &hierarchy_events);
     let mut property_events =
         super::property_events::prepare_received(lua, ctx, actions, Some(starting_sequence), &hierarchy_events);
+    let binding = delta.get("local_player").map_or(previous_player.as_deref(), Json::as_str);
+    let player_defaults = if binding != previous_player.as_deref() {
+        binding_defaults(&ctx.borrow(), binding)
+    } else { Vec::new() };
     let mut player_events =
         super::player_lifecycle::prepare(lua, ctx, actions, Some(starting_sequence), shared, &early,
             delta["services"]["Players"].as_str());
@@ -3063,6 +3067,7 @@ pub fn apply_delta_with_lua(
     };
     if player_changed {
         fire_local_player_changed(lua, ctx)?;
+        publish_binding_defaults(lua, ctx, player_defaults)?;
     }
     if loaded && (!previously_loaded || player_changed) {
         notify_inferred_presence(lua, ctx, previous_player.as_deref(), previously_loaded)?;
@@ -3464,6 +3469,51 @@ fn fire_local_player_changed(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
     Ok(())
 }
 
+const SESSION_PLAYER_KEYS: &[&str] = &[
+    "AccountAge", "CharacterAppearanceId", "FollowUserId", "HasVerifiedBadge",
+    "MembershipType", "HasRobloxSubscription", "AgeChecked",
+];
+
+// Only binding changes need this comparison. A property can change without
+// any set action when session defaults start or stop applying to a Player.
+type BindingDefault = (String, &'static str, Option<Json>);
+
+fn binding_defaults(world: &World, next: Option<&str>) -> Vec<BindingDefault> {
+    let mut before = Vec::new();
+    let Some(properties) = world.snapshot.get("session_player").and_then(|s| s.get("properties")) else {
+        return before;
+    };
+    for id in [super::services::live_local_player(world), next].into_iter().flatten() {
+        if world.nodes.class_name(id) != Some("Player") || !world.nodes.is_live(id) { continue; }
+        for &key in SESSION_PLAYER_KEYS {
+            if properties.get(key).is_some() {
+                before.push((id.to_owned(), key, get_property_from_world(world, id, key).ok()));
+            }
+        }
+    }
+    before
+}
+
+fn publish_binding_defaults(lua: &Lua, ctx: &WorldRef, before: Vec<BindingDefault>) -> mlua::Result<()> {
+    for (id, key, old) in before {
+        {
+            let world = ctx.borrow();
+            // Received fields (including wire aliases) have their own ordered events.
+            let present = |name| !matches!(stored_parts(&world, &id, name), (None, None));
+            if !world.nodes.is_live(&id) || present(key)
+                || super::world_aliases::wire_key("Player", key).is_some_and(present)
+            { continue; }
+            let new = get_property_from_world(&world, &id, key).ok();
+            if match (&old, &new) {
+                (Some(a), Some(b)) => super::property_events::property_equal(key, a, b),
+                _ => old == new,
+            } { continue; }
+        }
+        emit_property_changed_direct(lua, ctx, &id, key)?;
+    }
+    Ok(())
+}
+
 // A received Presence is authoritative and its notifications already come
 // from property_events. Only infer readiness for this client's own player.
 fn notify_inferred_presence(lua: &Lua, ctx: &WorldRef, previous: Option<&str>, was_loaded: bool) -> mlua::Result<()> {
@@ -3532,6 +3582,7 @@ pub fn sync_actor_fork_with_lua(
     let first_ready;
     let player_changed;
     let previous_presence;
+    let player_defaults;
     {
         let root = root_world.borrow();
         let mut actor = actor_world.borrow_mut();
@@ -3539,6 +3590,9 @@ pub fn sync_actor_fork_with_lua(
             && root.snapshot["initial_replication_complete"] == true;
         first_ready = super::lifecycle::replicated_first_ready(&actor);
         player_changed = super::services::live_local_player(&actor) != super::services::live_local_player(&root);
+        player_defaults = if player_changed {
+            binding_defaults(&actor, super::services::live_local_player(&root))
+        } else { Vec::new() };
         previous_presence = (player_changed && actor.snapshot["initial_replication_complete"] == true)
             .then(|| super::services::live_local_player(&actor).map(str::to_owned)).flatten();
         // Prepare notifications against the old values above, then discard only
@@ -3605,6 +3659,7 @@ pub fn sync_actor_fork_with_lua(
     super::camera::refresh_after_actor_sync(lua, actor_world, camera_before, journal)?;
     if player_changed {
         fire_local_player_changed(lua, actor_world)?;
+        publish_binding_defaults(lua, actor_world, player_defaults)?;
     }
     if loaded || (player_changed && actor_world.borrow().snapshot["initial_replication_complete"] == true) {
         notify_inferred_presence(lua, actor_world, previous_presence.as_deref(), !loaded)?;
@@ -5041,10 +5096,7 @@ fn get_property_from_entry(
             if let Some(value) = value { return Ok(value); }
         }
     }
-    if matches!(key,
-        "AccountAge" | "CharacterAppearanceId" | "FollowUserId" | "HasVerifiedBadge"
-            | "MembershipType" | "HasRobloxSubscription" | "AgeChecked"
-    ) && entry.class_name() == "Player" {
+    if entry.class_name() == "Player" && SESSION_PLAYER_KEYS.contains(&key) {
         if let Some(value) = session_player_default(world, id, key) {
             return Ok(value);
         }

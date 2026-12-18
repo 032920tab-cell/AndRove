@@ -572,6 +572,43 @@ fn received_players_capacity_tracks_internal_fields_in_shared_and_eager_worlds()
 }
 
 #[test]
+fn player_binding_notifies_only_changed_session_defaults() {
+    let mut session = Session::new();
+    command(&mut session,json!({"op":"init","memory_mb":32,"snapshot":{
+        "version":1,"sequence":0,"session_player":{"user":7,"properties":{
+            "CharacterAppearanceId":83,"AccountAge":100,"HasVerifiedBadge":true}},
+        "nodes":[{"id":"game","class_name":"DataModel","name":"game"},
+            {"id":"p","class_name":"Player","name":"Tester","parent":"game",
+             "received_creation_complete":true,"properties":{"UserId":7,"HasVerifiedBadge":false}},
+            {"id":"q","class_name":"Player","name":"Other","parent":"game",
+             "received_creation_complete":true,"properties":{"UserId":8}}]
+    }}));
+    let setup = command(&mut session,json!({"op":"execute","source":r#"
+        p=game.Tester
+        changes={CharacterAppearanceId=0,AccountAge=0,HasVerifiedBadge=0}
+        for key in changes do
+            p:GetPropertyChangedSignal(key):Connect(function() changes[key]+=1 end)
+        end
+        other=0
+        game.Other.Changed:Connect(function(k) if changes[k] then other+=1 end end)
+    "#}));
+    assert_eq!(setup["ok"],true,"{setup}");
+    for (seq, binding, appearance, count) in [
+        (1,Some("p"),83,1), (2,Some("p"),83,1), (3,Some("q"),7,2),
+        (4,Some("p"),83,3), (5,None,7,4), (6,Some("p"),95,5),
+    ] {
+        let actions = if seq == 6 { json!([{"kind":"set","id":"p","sequence":seq,
+            "fields":{"CharacterAppearanceId":95,"AccountAgeReplicate":50}}]) } else { json!([]) };
+        let update = command(&mut session,json!({"op":"update","delta":{
+            "version":1,"delta":true,"sequence":seq,"local_player":binding,"actions":actions}}));
+        assert_eq!(update["ok"],true,"{update}");
+        let result = command(&mut session,json!({"op":"execute","source":
+            "return p.CharacterAppearanceId,changes.CharacterAppearanceId,changes.AccountAge,changes.HasVerifiedBadge,other"}));
+        assert_eq!(result["values"],json!([appearance as f64,count as f64,count as f64,0.,0.]),"step {seq}: {result}");
+    }
+}
+
+#[test]
 fn received_player_aliases_track_changes_in_shared_and_eager_worlds() {
     use crate::{engine_world_projection::ProjectionContext, engine_world_view::SharedWorldView};
     use rove_client_core::{schema::Schema, world::WorldStore};

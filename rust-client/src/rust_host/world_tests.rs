@@ -2747,6 +2747,38 @@ fn check_replicated_first_handoff(mapped: bool) -> mlua::Result<()> {
 }
 
 #[test]
+fn actor_sees_session_defaults_appear_and_disappear_with_player_binding() -> mlua::Result<()> {
+    let snapshot = json!({"version":1,"sequence":0,
+        "session_player":{"user":7,"properties":{"CharacterAppearanceId":83,"AccountAge":0}},
+        "nodes":[{"id":"game","class_name":"DataModel","name":"game"},
+            {"id":"p","class_name":"Player","name":"Tester","parent":"game",
+             "received_creation_complete":true,"properties":{"UserId":7}}]});
+    let root = Rc::new(RefCell::new(World::from_snapshot(&snapshot, None).unwrap()));
+    let actor = Rc::new(RefCell::new(root.borrow().fork_for_actor("worker")));
+    let lua = Lua::new();
+    let queue = Rc::new(RefCell::new(super::scheduler::Scheduler::new()));
+    super::scheduler::install(&lua, &queue)?;
+    super::world::install(&lua, &actor)?;
+    super::signals::install(&lua, &actor)?;
+    super::services::install(&lua, &actor)?;
+    lua.load(r#"
+        events = ""
+        local player = game.Tester
+        player.Changed:Connect(function(key)
+            if key == "CharacterAppearanceId" then events ..= player.CharacterAppearanceId .. ";" end
+            if key == "AccountAge" then events ..= "age;" end
+        end)
+    "#).exec()?;
+    for (seq, id, expected) in [(1, Some("p"), "83;"), (2, Some("p"), "83;"), (3, None, "83;7;")] {
+        root.borrow_mut().snapshot["local_player"] = json!(id);
+        super::world::sync_actor_fork_with_lua(&lua, &actor, &root, &[])?;
+        super::scheduler::step(&lua, &queue, std::time::Instant::now(), std::time::Duration::from_millis(100));
+        assert_eq!(lua.globals().get::<String>("events")?, expected, "step {seq}");
+    }
+    Ok(())
+}
+
+#[test]
 fn replicated_first_load_and_dismissal_reach_each_vm_once() -> mlua::Result<()> {
     let snapshot = json!({"version":1,"sequence":0,"initial_replication_complete":false,
         "services":{"ReplicatedFirst":"rf"},"nodes":[
