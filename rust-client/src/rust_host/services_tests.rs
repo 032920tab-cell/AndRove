@@ -1171,7 +1171,8 @@ fn run_service_exposes_run_mode_and_session_local_rendering_and_focus_state() {
         assert(run:IsEdit() == false)
         assert(run:IsRunMode() == false)
         assert(run.RunState == Enum.RunState.Running)
-        assert(run.FrameNumber == 1)
+        -- No local frame has run, even though the snapshot sequence is 1.
+        assert(run.FrameNumber == 0)
         assert(not pcall(function() run.FrameNumber = 5 end))
         assert(not pcall(function() run.RunState = Enum.RunState.Stopped end))
         assert(pcall(function() run:IsRunMode(true) end))

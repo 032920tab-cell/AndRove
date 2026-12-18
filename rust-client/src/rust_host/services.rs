@@ -3232,14 +3232,7 @@ fn run_service_getter(
         }
     }
     match key {
-        "FrameNumber" => {
-            if let Ok(val) = world::get_property(ctx, id, "FrameNumber") {
-                return values::from_json(lua, &val).map(Some);
-            }
-            Ok(Some(Value::Integer(
-                ctx.borrow().sequence.min(i64::MAX as u64) as i64,
-            )))
-        }
+        "FrameNumber" => Ok(Some(Value::Integer(ctx.borrow().frame_number.get()))),
         "RunState" => {
             if let Ok(val) = world::get_property(ctx, id, "RunState") {
                 return values::from_json(lua, &val).map(Some);

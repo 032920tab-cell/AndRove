@@ -225,6 +225,10 @@ pub(crate) fn step(
         return Ok(report);
     }
     let elapsed = admission.elapsed;
+    if !world::uses_actor_namespace(ctx) {
+        let w = ctx.borrow();
+        w.frame_number.set(w.frame_number.get().saturating_add(1));
+    }
     // Keep sub-tick time across admitted frames. Limit backlog after a
     // suspended client to one second of catch-up work.
     let ticks = admission.tick_fraction + elapsed.max(0.).min(1.) * 60.;
@@ -414,6 +418,48 @@ pub(crate) fn step(
 mod tests {
     use super::*;
     use std::{cell::RefCell, rc::Rc, time::Duration};
+    #[test]
+    fn frame_number_tracks_admission_not_packets_or_fixed_ticks() {
+        let lua = Lua::new();
+        let scheduler = Rc::new(RefCell::new(scheduler::Scheduler::new()));
+        scheduler::install(&lua, &scheduler).unwrap();
+        let ctx = Rc::new(RefCell::new(world::World::from_snapshot(&serde_json::json!({
+            "version":1,"sequence":98,"services":{"RunService":"run"},"nodes":[
+                {"id":"game","class_name":"DataModel","name":"game"},
+                {"id":"run","class_name":"RunService","name":"RunService","parent":"game",
+                 "properties":{"FrameNumber":40}}
+            ]
+        }), None).unwrap()));
+        super::super::install_bindings(&lua, &ctx).unwrap();
+        lua.load(r#"
+            run = game:GetService("RunService")
+            assert(run.FrameNumber == 40)
+            ticks, frames = {}, {}
+            run:BindToSimulation(function() table.insert(ticks, run.FrameNumber) end)
+            run.Heartbeat:Connect(function() table.insert(frames, run.FrameNumber) end)
+            setfpscap(20)
+        "#).exec().unwrap();
+        let started = Instant::now();
+        let pump = |dt| {
+            let report = step(&lua, &ctx, &scheduler, started, dt, Duration::from_millis(100)).unwrap();
+            assert!(report.errors.is_empty(), "{report:?}");
+        };
+        pump(0.02);
+        lua.load("assert(run.FrameNumber == 40)").exec().unwrap();
+        let actor = ctx.borrow().fork_for_actor("worker");
+        pump(0.03);
+        assert_eq!(actor.frame_number.get(), 41);
+        lua.load("assert(run.FrameNumber == 41, tostring(run.FrameNumber))").exec().unwrap();
+        ctx.borrow_mut().sequence = 200;
+        pump(0.05);
+        assert_eq!(actor.frame_number.get(), 42);
+        lua.load(r#"
+            assert(table.concat(ticks, ",") == "41,41,41,42,42,42")
+            assert(table.concat(frames, ",") == "41,42")
+            assert(run.FrameNumber == 42)
+        "#).exec().unwrap();
+    }
+
     #[test]
     fn fixed_bindings_preserve_ticks_priority_and_disconnect_across_frame_rates() {
         let lua = Lua::new();
