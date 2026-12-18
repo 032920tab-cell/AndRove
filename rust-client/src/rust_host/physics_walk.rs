@@ -817,10 +817,16 @@ impl Nearby<'_> {
         // Centered world forces change vertical acceleration without
         // constraining walking. Integrate to the force solver's endpoint
         // over the full interval, even when several forces oppose each other.
-        let force_only = drive.is_none() && !asm.movers.is_empty();
+        let force_only = drive.is_none() && walk.vertical_accel != 0.;
         if force_only {
             drive = Some(((asm.lin_vel, motion::MoverAxes::Line([0., 1., 0.])),
                 Some(motion::MoverLimit::Magnitude(walk.vertical_accel.abs()))));
+        }
+        // Angular drives still run the external force pass. Restore the
+        // pre-gravity velocity for the capsule without inventing a linear
+        // target that would suppress swimming or distort the sweep.
+        if drive.is_none() && !asm.movers.is_empty() {
+            asm.lin_vel = walk.motion.velocity;
         }
         let mut swim_stroke = walk.input.mover_velocity;
         let solved_velocity = asm.lin_vel;
@@ -854,7 +860,7 @@ impl Nearby<'_> {
         let reach = |transport: f64| r + h * (speed + transport).min(max_speed);
         // A fast stroke can end on dry land. Include the faster dry
         // movement and possible floor transport after crossing the bank.
-        let stroke = walk.input.mover_velocity.filter(|_| asm.movers.is_empty());
+        let stroke = walk.input.mover_velocity.filter(|_| drive.is_none());
         let radius = motion::body_radius(&dims);
         // A fixed goal can turn a level walk into a dive (or vice versa)
         // during the inner steps. Cover both directions in the query.
@@ -872,7 +878,7 @@ impl Nearby<'_> {
         let mut area =
             Aabb3::from_center_extents(asm.pos, [horizontal, dims.root_half[1], horizontal])
                 .swept(scale3(travel, h));
-        if !asm.movers.is_empty() {
+        if drive.is_some() {
             if let Some(target) = walk.input.mover_velocity {
                 let extents = [horizontal, dims.root_half[1], horizontal];
                 area.include(Aabb3::from_center_extents(add3(asm.pos, scale3(target, h)), extents));
@@ -987,7 +993,7 @@ impl Nearby<'_> {
         // Reuse the swept candidate set and bound work for extreme input.
         let horizontal_speed = match stroke {
             Some(v) if swimming_only => horizontal_sq(v).sqrt(),
-            _ if !asm.movers.is_empty() => dry_speed + transport +
+            _ if drive.is_some() => dry_speed + transport +
                 horizontal_sq(asm.lin_vel).max(horizontal_sq(walk.input.mover_velocity.unwrap_or_default())).sqrt(),
             _ => dry_speed + transport,
         };

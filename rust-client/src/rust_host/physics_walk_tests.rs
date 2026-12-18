@@ -2681,6 +2681,66 @@ fn vertical_force_and_line_drive_share_the_same_external_acceleration() {
 }
 
 #[test]
+fn orientation_holds_facing_during_swimming() {
+    for legacy in [false,true] {
+        run(&format!(r#"
+            workspace.Terrain:FillBlock(CFrame.new(0,12,0),v(64,16,64),Enum.Material.Water)
+            root.CFrame=CFrame.new(0,10,0)
+            local hold
+            if {legacy} then
+                hold=Instance.new("BodyGyro",root)
+                hold.MaxTorque=Vector3.yAxis*1e6
+            else
+                hold=Instance.new("AlignOrientation",root)
+                hold.Attachment0=Instance.new("Attachment",root)
+                hold.Mode=Enum.OrientationAlignmentMode.OneAttachment
+                hold.RigidityEnabled=true
+            end
+            hold.CFrame=CFrame.identity
+            walk()
+            steps(12)
+            assert(h:GetState()==Enum.HumanoidStateType.Swimming)
+            assert((root.Position-v(2.8,10,0)).Magnitude<.001,tostring(root.Position))
+            assert((root.CFrame.LookVector+Vector3.zAxis).Magnitude<.001,tostring(root.CFrame))
+        "#));
+    }
+}
+
+#[test]
+fn angular_drives_own_facing_without_taking_over_translation() {
+    for legacy in [false,true] {
+        run(&format!(r#"
+            workspace.Gravity=100
+            root.CFrame=CFrame.new(0,8,0)
+            local spin
+            if {legacy} then
+                spin=Instance.new("BodyAngularVelocity",root)
+                spin.MaxTorque=Vector3.yAxis*1e6
+                spin.P=1e6
+            else
+                spin=Instance.new("AngularVelocity",root)
+                spin.Attachment0=Instance.new("Attachment",root)
+                spin.RelativeTo=Enum.ActuatorRelativeTo.World
+                spin.MaxTorque=1e6
+            end
+            spin.AngularVelocity=Vector3.yAxis*3
+            walk()
+            steps(6)
+            assert((root.Position-v(1.6,7.5,0)).Magnitude<.001,tostring(root.Position))
+            assert((root.CFrame.LookVector-CFrame.Angles(0,.3,0).LookVector).Magnitude<.001,tostring(root.CFrame))
+            assert((root.AssemblyLinearVelocity-v(16,-10,0)).Magnitude<.001)
+            spin.AngularVelocity=Vector3.zero
+            steps(6)
+            assert((root.Position-v(3.2,6,0)).Magnitude<.001,tostring(root.Position))
+            assert((root.CFrame.LookVector-CFrame.Angles(0,.3,0).LookVector).Magnitude<.001)
+            spin:Destroy()
+            steps(6)
+            assert(root.CFrame.LookVector.X>0)
+        "#));
+    }
+}
+
+#[test]
 fn counter_torque_restores_walking_until_disabled() {
     run(r#"
         workspace.Gravity=100

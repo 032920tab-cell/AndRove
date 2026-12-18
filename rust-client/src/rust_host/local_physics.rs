@@ -4866,8 +4866,18 @@ fn run_simulation(
             character_id = scan.characters.get(cid.as_str()).copied();
             let settings = physics_walk::Settings::read(ctx, &hid, cur_state, gravity);
             let mut lift = VerticalLift::default();
+            let mut driven_facing = false;
             let walking = matches!(cur_state, 3 | 4 | 5 | 7 | 8 | 12)
                 && combined_movers.iter().all(|m| match m {
+                    MoverSpec::AngularVelocity(_) | MoverSpec::AlignOrientation(_) => {
+                        driven_facing = true;
+                        true
+                    }
+                    MoverSpec::BodyAngularVelocity { max_torque, .. }
+                    | MoverSpec::BodyGyro { max_torque, .. } => {
+                        driven_facing |= max_torque[1] > 0.;
+                        true
+                    }
                     MoverSpec::BodyVelocity { .. } => true,
                     MoverSpec::LinearVelocity(d) =>
                         d.frame.reference_part().is_none_or(|part| !component().any(|m| m == part))
@@ -5019,7 +5029,7 @@ fn run_simulation(
                     }
                     gait.loose = ctrl.loose_support.is_some() && was_grounded;
                     if gait.loose { gait.turn = ctrl.loose_turn; }
-                    gait.rotate = settings.rotate;
+                    gait.rotate = settings.rotate && !driven_facing;
                     if can_swim {
                         gait.can_swim = true;
                         gait.swim_y = if settings.jump { 1. } else { ctrl.swim_y };
