@@ -760,40 +760,33 @@ fn apply(
             {
                 return Err(err("scaled part Size must be positive"));
             }
-            // Omit only exact invariant baselines, not values rounded to
-            // zero by an earlier scale. World frames still depend on pivot.
-            if field.name != "CFrame" {
-                let zero = |v: &Json| v.as_array().is_some_and(|a| {
-                    a.iter().all(|n| n.as_f64() == Some(0.))
-                });
-                let invariant = match field.shape {
-                    Shape::Vector3 => zero(&base["$vector3"]),
-                    Shape::Vector2 => zero(&base["$vector2"]),
-                    Shape::LocalFrame => {
-                        let frame = &base["$cframe"];
-                        zero(&frame["position"]) && frame["rotation"].as_array().is_some_and(|r| {
-                            r.len() == 9 && r.iter().zip(Frame::identity().r)
-                                .all(|(n, expected)| n.as_f64() == Some(expected))
-                        })
-                    }
-                    Shape::Scalar => base.as_f64() == Some(0.),
-                    _ => false,
-                };
-                if invariant {
-                    // Preserve canonicalization writes (e.g. integer zeros
-                    // becoming floating-point zeros) without retaining a row.
-                    if next != value {
-                        after.insert(field.name.into(), next);
-                    }
-                    continue;
-                }
-            }
             if field.name == "CFrame" {
-                for (key, value) in part_fields(&Frame::decode(&next)?.value()) {
+                let frame = Frame::decode(&next)?;
+                for (key, value) in part_fields(&frame.value()) {
                     if world::get_property(ctx, id, key).as_ref().ok() != Some(&value) {
                         after.insert(key.into(), value);
                     }
                 }
+            }
+            // Omit only exact invariant baselines, not values rounded to
+            // zero by an earlier scale. World frames still depend on pivot.
+            let zero = |v: &Json| v.as_array().is_some_and(|a| {
+                a.iter().all(|n| n.as_f64() == Some(0.))
+            });
+            let invariant = match field.shape {
+                Shape::Vector3 => zero(&base["$vector3"]),
+                Shape::Vector2 => zero(&base["$vector2"]),
+                Shape::LocalFrame => zero(&base["$cframe"]["position"]),
+                Shape::Scalar => base.as_f64() == Some(0.),
+                _ => false,
+            };
+            if invariant {
+                // Preserve canonicalization writes (e.g. integer zeros
+                // becoming floating-point zeros) without retaining a row.
+                if next != value {
+                    after.insert(field.name.into(), next);
+                }
+                continue;
             }
             if next != value {
                 after.insert(field.name.into(), next.clone());

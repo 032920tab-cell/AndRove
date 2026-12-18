@@ -1,6 +1,36 @@
 use super::*;
 
 #[test]
+fn rotation_only_rig_frames_need_no_scale_rows_until_translated() {
+    let (lua, root, _, actor) = setup_worlds();
+    prepare_pivot_model(&lua, &root, &actor);
+    lua.load(r#"
+        local m = workspace.Mover
+        rotation = CFrame.Angles(.2,.3,.4)
+        for i=1,64 do
+            local motor = Instance.new("Motor6D",m.A)
+            motor.C0,motor.C1,motor.Transform=rotation,rotation,rotation
+            socket=Instance.new("Attachment",m.A)
+            socket.CFrame=rotation
+        end
+        before=socket.CFrame
+        m:ScaleTo(2)
+        assert(socket.CFrame==before)
+    "#).exec().unwrap();
+    assert_eq!(root.borrow().scale_state.row_counts(), (2, 2));
+    lua.load(r#"
+        local m=workspace.Mover
+        socket.CFrame=CFrame.new(1,2,3)*rotation
+        local edited=socket.CFrame
+        m:ScaleTo(4)
+        assert(socket.Position==Vector3.new(2,4,6))
+        m:ScaleTo(2)
+        assert(socket.CFrame==edited)
+    "#).exec().unwrap();
+    assert_eq!(root.borrow().scale_state.row_counts(), (3, 3));
+}
+
+#[test]
 fn scaled_clones_share_baselines_until_rescaled() {
     let (lua, root, _, actor) = setup_worlds();
     prepare_pivot_model(&lua, &root, &actor);
