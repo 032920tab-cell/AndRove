@@ -130,6 +130,23 @@ impl Default for AgentParameters {
     }
 }
 
+impl AgentParameters {
+    pub(super) fn off_route(&self, position: [f64; 3], points: &[NavigationWaypoint]) -> bool {
+        let xz = |p: [f64; 3]| [p[0], p[2]];
+        let p = xz(position);
+        // Allow small steering corrections. Test the nearest upcoming
+        // segment first, so ordinary updates only examine one segment.
+        let limit = (self.radius * 3.).max(6.).powi(2);
+        match points {
+            [] => false,
+            [only] => dist_sq_point_segment_2d(p, xz(only.position), xz(only.position)) > limit,
+            _ => points.windows(2).all(|pair| {
+                dist_sq_point_segment_2d(p, xz(pair[0].position), xz(pair[1].position)) > limit
+            }),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 struct ComputedWaypoint {
     position: [f64; 3],

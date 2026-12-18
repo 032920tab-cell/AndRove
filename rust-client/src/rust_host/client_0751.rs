@@ -870,8 +870,13 @@ fn follower_update(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlu
             // Share one change cursor across followers, separate from Path
             // signal delivery so Update cannot consume Blocked notifications.
             let revision = navigation_monitor.get_or_insert_with(Default::default).navigation_revision(ctx);
-            let retry = follower.waypoints.is_empty() && previous != Some(position);
-            (follower.checked != Some(revision) || retry).then(|| {
+            let displaced = previous != Some(position) && follower.link_start.is_none()
+                && (follower.waypoints.is_empty()
+                    || (follower.index < follower.waypoints.len()
+                        && !follower.at_destination(position)
+                        && follower.agent.off_route(position,
+                            &follower.waypoints[follower.index.saturating_sub(1)..])));
+            (follower.checked != Some(revision) || displaced).then(|| {
                 // Mid-link positions can snap to the wrong floor. Recheck
                 // the edge from its entrance, not from midair.
                 let start = follower.link_start.map_or(position, |i| follower.waypoints[i].position);
@@ -2435,6 +2440,32 @@ mod tests {
         let s = state(&lua);
         assert!(s.borrow().followers.is_empty());
         assert!(s.borrow().navigation_monitor.is_none());
+    }
+
+    #[test]
+    fn navigation_recovers_after_displacement_without_searching_on_long_strides() {
+        let (lua, _) = setup();
+        lua.load(r#"
+            local nav = game:GetService("NavigationService")
+            for _,z in {0, 80} do
+                local floor = Instance.new("Part", workspace)
+                floor.Size, floor.Position, floor.Anchored = Vector3.new(120,2,48), Vector3.new(0,-1,z), true
+            end
+            local f = nav:CreatePathFollower({WaypointSpacing=2, AgentCanJump=false})
+            f:SetDestination(Vector3.new(48,0,0))
+            f:Update(Vector3.new(-48,0,0))
+            f:Update(Vector3.new(-12,0,0))
+            assert(f:GetNextPosition().X > -12)
+            f:Update(Vector3.new(-12,0,18))
+            local nextPoint = f:GetNextPosition()
+            assert(nextPoint and nextPoint.Z > 14, "still steering toward the old path")
+            f:Update(Vector3.new(-12,0,80))
+            assert(f.Status.Name == "Failed" and not f:GetNextPosition(), "stranded on another island")
+            for _=1,20 do f:Update(Vector3.new(-12,0,80)) end
+            f:Update(Vector3.new(16,0,0))
+            assert(f.Status.Name == "TraversingPath" and f:GetNextPosition().X > 16)
+        "#).exec().unwrap();
+        assert_eq!(state(&lua).borrow().followers.values().next().unwrap().searches, 4);
     }
 
     #[test]
