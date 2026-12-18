@@ -3048,6 +3048,8 @@ fn fire_animation_frames(
     } else { fire_input(timeline,graph.window) }
 }
 
+const MAX_EVENT_WRAPS: usize = 1024;
+
 fn visit_graph_input<'a>(
     t: &TrackState, graph: &animation_parameters::GraphSource,
     clip: &'a animation_clip::Clip, window: animation_parameters::ClipWindow,
@@ -3100,12 +3102,17 @@ fn visit_graph_input<'a>(
         let mut start = graph.sample_time(window, from, length, duration);
         if !forward && start == 0. { start = duration; }
         let mut remaining = ((to - from) * rate).abs();
-        if remaining / duration > 256. {
-            // Only event traversal is capped. The graph clock is stepped separately.
+        if !remaining.is_finite() {
             return Ok(());
         }
         let mut include = include_start;
+        let mut wraps = 0;
         loop {
+            // Deliver the chronological prefix, including the incoming seam.
+            // The graph clock advances independently through any skipped tail.
+            if wraps == MAX_EVENT_WRAPS && remaining >= duration {
+                return emit(start, start, include);
+            }
             let distance = if forward { duration - start } else { start };
             let limit = if forward { duration } else { 0. };
             let end = if remaining >= distance { limit }
@@ -3118,6 +3125,7 @@ fn visit_graph_input<'a>(
                 return Ok(());
             }
             remaining -= distance;
+            wraps += 1;
             start = if forward { 0. } else { duration };
             include = !window.ping_pong();
         }
@@ -4799,7 +4807,7 @@ fn advance_plain_clip(
             let mut from = t.position;
             let mut include = t.start_pending;
             // Preserve chronological order and the incoming boundary marker.
-            for segment in 0..=wraps.min(1024) {
+            for segment in 0..=wraps.min(MAX_EVENT_WRAPS) {
                 if *work >= 100_000 { break; }
                 if interest.frames {
                     let to = if segment == wraps { end } else { limit };
@@ -4811,7 +4819,7 @@ fn advance_plain_clip(
                         }
                     }
                 }
-                if segment == wraps || segment == 1024 || *work >= 100_000 { break; }
+                if segment == wraps || segment == MAX_EVENT_WRAPS || *work >= 100_000 { break; }
                 if interest.loops {
                     *work += 1;
                     playback_event(lua, &t.world, &t.id, "DidLoop", vec![])?;

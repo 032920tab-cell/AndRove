@@ -2342,6 +2342,44 @@ fn independent_child_can_pause_or_reverse_without_stopping_its_neighbor() {
 }
 
 #[test]
+fn independent_marker_replay_preserves_order_and_bounds_catch_up() {
+    for cycles in [300usize, 2048] {
+        let (lua, ctx) = setup();
+        let speed = 2. * cycles as f64 + 0.5;
+        lua.globals().set("childSpeed", speed).unwrap();
+        lua.globals().set("unsynced", true).unwrap();
+        start_blend(&lua);
+        for name in ["Idle", "Walk", "Run"] {
+            let mut data = clip(4.);
+            data["keyframes"][0]["markers"] = json!([{"name":"Step","value":"A"}]);
+            data["keyframes"][1]["markers"] = json!([{"name":"Step","value":"B"}]);
+            complete(&lua, name, data);
+        }
+        lua.load(r#"
+            movement:SetParameter("Travel", 1)
+            marks = {}
+            movement:GetMarkerReachedSignal("Step"):Connect(function(v) table.insert(marks, v) end)
+        "#).exec().unwrap();
+        let sched = lua.app_data_ref::<scheduler::SchedulerRef>().unwrap().clone();
+        let advance = |dt| {
+            step(&lua, &ctx, dt);
+            let report = scheduler::step(&lua, &sched, std::time::Instant::now(), std::time::Duration::from_secs(1));
+            assert!(report.errors.is_empty());
+            lua.load("return table.concat(marks)").eval::<String>().unwrap()
+        };
+        let marks = advance(1.);
+        assert_eq!(marks.len(), 1 + 2 * cycles.min(1024));
+        assert_eq!(marks, format!("{}A", "AB".repeat(cycles.min(1024))));
+        lua.load(r#"
+            assert(movement.IsPlaying and movement.TimePosition == 1)
+            assert(math.abs(joint.Transform.X - 1) < .001)
+            marks = {}
+        "#).exec().unwrap();
+        assert_eq!(advance(1.75 / speed), "BA");
+    }
+}
+
+#[test]
 fn independent_fast_clip_markers_follow_local_cycles() {
     let (lua,ctx)=setup();
     lua.globals().set("childSpeed",4.).unwrap();
