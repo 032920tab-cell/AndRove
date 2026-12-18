@@ -1013,11 +1013,7 @@ impl LivePhysicsSimulator {
         self.sync_motion_from_body();
         let mut jumped = false;
         if let Some(speed) = jump.filter(|s| s.is_finite() && *s > 0.0 && *s <= 100_000.0) {
-            let off_floor = match self.motion.state {
-                humanoid_motion::CLIMBING => self.has_climbing_contact(),
-                humanoid_motion::SWIMMING => self.motion.allows_state(humanoid_motion::SWIMMING),
-                _ => false,
-            };
+            let off_floor = self.has_off_floor_contact();
             if (self.state.grounded || off_floor)
                 && self.motion.allows_state(humanoid_motion::JUMPING)
                 && !self.free_motion
@@ -1147,11 +1143,24 @@ impl LivePhysicsSimulator {
         self.state.grounded = false;
     }
 
-    fn has_climbing_contact(&mut self) -> bool {
-        if !self.motion.allows_state(humanoid_motion::CLIMBING) { return false; }
-        let [x,z] = self.motion.grip.unwrap_or_else(|| self.motion_input([0.;3], None).facing);
-        humanoid_motion::ladder_ahead(&self.surfaces, self.motion.position, &self.dimensions(),
-            [x,0.,z], &mut self.scratch).is_some()
+    // Both jump paths can run before the next movement step notices a
+    // streamed-out ladder or a change in water level.
+    fn has_off_floor_contact(&mut self) -> bool {
+        let state = self.motion.state;
+        if !self.motion.allows_state(state) { return false; }
+        match state {
+            humanoid_motion::CLIMBING => {
+                let [x,z] = self.motion.grip.unwrap_or_else(|| self.motion_input([0.;3], None).facing);
+                humanoid_motion::ladder_ahead(&self.surfaces, self.motion.position, &self.dimensions(),
+                    [x,0.,z], &mut self.scratch).is_some()
+            }
+            // ChangeState can hold Swimming independently of terrain.
+            // Only automatically detected swimming needs a fresh sample.
+            humanoid_motion::SWIMMING => self.active_state == Some(state)
+                || (self.has_water() && crate::rust_host::frame_phases::local_physics::deep_enough(
+                    state.into(), self.immersion(self.motion.position, self.dimensions().root_half))),
+            _ => false,
+        }
     }
 
     pub fn apply_jump(&mut self, speed: f64) -> Result<bool, LivePhysicsError> {
@@ -1168,8 +1177,8 @@ impl LivePhysicsSimulator {
         let dims = self.dimensions();
         let params = self.motion_params();
         let support = self.motion.takeoff_support(&self.surfaces, &dims, &params, &mut self.scratch);
-        if self.motion.state == humanoid_motion::CLIMBING && support.is_none()
-            && !self.has_climbing_contact() {
+        if support.is_none() && matches!(self.motion.state, humanoid_motion::CLIMBING | humanoid_motion::SWIMMING)
+            && !self.has_off_floor_contact() {
             return Ok(false);
         }
         let [x, y, z] = self.takeoff_velocity(support);
@@ -9832,6 +9841,41 @@ mod tests {
         rewind.advance(&mut sim,116,Some(server_pose(104,[10.,4.,4.],0.)),0.,|_,_|{}).unwrap();
         assert!(sim.state.velocity[1] < expected.velocity[1]);
         assert!(sim.state.center[1] < expected.center[1]);
+    }
+
+    #[test]
+    fn predicted_swim_jump_requires_current_water_contact() {
+        let mut body = snapshot();
+        body.body.center = [0., 9., 0.];
+        body.body.half_size = [1., 3., 0.5];
+        body.body.grounded = false;
+        let mut swimmer = LivePhysicsSimulator::from_received(body).unwrap();
+        swimmer.set_humanoid_shape(2., 45.);
+        let pool = |top: f64| {
+            let water = Collider::new(ShapeKind::Block, [0.,top/2.,0.],
+                rove_client_core::physics::IDENTITY_ROTATION, [16.,top,16.], false).unwrap();
+            let mut scene = CollisionWorld::default();
+            scene.water = Some(Box::new(CollisionWorld::new(vec![water])));
+            Arc::new(scene)
+        };
+        swimmer.set_surfaces(pool(10.));
+        swimmer.step_once([0.;3], None, None).unwrap();
+        assert_eq!(swimmer.motion.state, humanoid_motion::SWIMMING);
+        for queued in [false, true] {
+            for (top, enabled, expected) in [(2.,true,false), (8.49,true,false),
+                (8.5,true,true), (9.,false,false), (9.,true,true)] {
+                let mut sim = swimmer.clone();
+                sim.set_surfaces(pool(top));
+                if !enabled { sim.motion.state_enabled &= !(1 << humanoid_motion::SWIMMING); }
+                let jumped = if queued {
+                    sim.step_once([0.;3], Some(50.), None).unwrap()
+                } else {
+                    sim.apply_jump(50.).unwrap()
+                };
+                assert_eq!(jumped, expected, "queued={queued} top={top} enabled={enabled}");
+                assert_eq!(sim.state.velocity[1] > 40., expected);
+            }
+        }
     }
 
     #[test]
