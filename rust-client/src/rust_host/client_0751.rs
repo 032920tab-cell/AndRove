@@ -60,7 +60,6 @@ struct ScreenshotRequest {
 struct Follower {
     agent: AgentParameters,
     allowed: BTreeSet<String>,
-    costs: BTreeMap<String, f64>,
     destination: Option<[f64; 3]>,
     arrival_radius: f64,
     position: Option<[f64; 3]>,
@@ -69,7 +68,6 @@ struct Follower {
     searches: usize,
     waypoints: Vec<NavigationWaypoint>,
     index: usize,
-    auto_generate: bool,
 }
 
 impl Default for Follower {
@@ -77,7 +75,6 @@ impl Default for Follower {
         Self {
             agent: AgentParameters::default(),
             allowed: BTreeSet::new(),
-            costs: BTreeMap::new(),
             destination: None,
             arrival_radius: 0.0,
             position: None,
@@ -86,7 +83,6 @@ impl Default for Follower {
             searches: 0,
             waypoints: Vec::new(),
             index: 0,
-            auto_generate: true,
         }
     }
 }
@@ -623,7 +619,7 @@ fn create_path_follower(lua: &Lua, ctx: &WorldRef, _: &str, args: MultiValue) ->
     let instance = world::create_internal_instance(lua, ctx, "NavigationPathFollower", None)?;
     let id = world::instance_id(&instance).ok_or_else(|| mlua::Error::RuntimeError("path follower creation failed".into()))?;
     world::set_property(lua, ctx, &id, "AutoGenerateNavigation", Json::Bool(auto_generate))?;
-    state(lua).borrow_mut().followers.insert(id.clone(), Follower { agent, auto_generate, ..Follower::default() });
+    state(lua).borrow_mut().followers.insert(id.clone(), Follower { agent, ..Follower::default() });
     follower_status(lua, ctx, &id, 0)?;
     Ok(MultiValue::from_vec(vec![instance]))
 }
@@ -678,19 +674,13 @@ fn follower_set_costs(
         .front()
         .and_then(|value| value.as_table())
         .ok_or_else(|| mlua::Error::RuntimeError("SetCosts expects a dictionary".into()))?;
-    let mut costs = BTreeMap::new();
-    for pair in table.pairs::<String, f64>() {
-        let (key, value) = pair?;
-        if value.is_finite() && value > 0.0 {
-            costs.insert(key, value);
-        }
-    }
+    let costs = pathfinding::parse_navigation_costs(table)?;
     let state = state(lua);
     let mut state = state.borrow_mut();
     let follower = state.followers.entry(id.into()).or_default();
-    pathfinding::navigation_costs(&mut follower.agent, costs.clone());
-    follower.checked = None;
-    follower.costs = costs;
+    if pathfinding::navigation_costs(&mut follower.agent, costs) {
+        follower.checked = None;
+    }
     Ok(MultiValue::new())
 }
 
@@ -741,6 +731,7 @@ fn follower_set_destination(
 }
 
 fn follower_update(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Result<MultiValue> {
+    let auto_generate = world::get_property(ctx, id, "AutoGenerateNavigation")?.as_bool().unwrap_or(true);
     let position = args.front().ok_or_else(|| mlua::Error::RuntimeError("Update expects a Vector3".into())).and_then(|value| vec3(lua, value))?;
     let state = state(lua);
     let compute = {
@@ -748,7 +739,7 @@ fn follower_update(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlu
         let State { followers, navigation_monitor, .. } = &mut *state;
         let follower = followers.get_mut(id).ok_or_else(|| mlua::Error::RuntimeError("Missing follower".into()))?;
         let moved = follower.position.replace(position) != Some(position);
-        follower.destination.filter(|_| follower.auto_generate).and_then(|destination| {
+        follower.destination.filter(|_| auto_generate).and_then(|destination| {
             // Share one change cursor across followers, separate from Path
             // signal delivery so Update cannot consume Blocked notifications.
             let revision = navigation_monitor.get_or_insert_with(Default::default).navigation_revision(ctx);
@@ -780,7 +771,7 @@ fn follower_update(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlu
         if follower.destination.is_none() {
             0
         } else if follower.waypoints.is_empty() {
-            if follower.auto_generate { 5 } else { 1 }
+            if auto_generate { 5 } else { 1 }
         } else {
             let final_distance = follower.destination.map(|destination| distance(position, destination)).unwrap_or(f64::INFINITY);
             if final_distance <= follower.arrival_radius || follower.index >= follower.waypoints.len() {
@@ -2267,6 +2258,48 @@ mod tests {
         "#).exec().unwrap();
         // Initial route, three bridge edits, and a new start after failure.
         assert_eq!(state(&lua).borrow().followers.values().next().unwrap().searches, 5);
+    }
+
+    #[test]
+    fn navigation_follower_uses_live_settings_and_forbidden_link_costs() {
+        let (lua, _) = setup();
+        lua.load(r#"
+            local nav = game:GetService("NavigationService")
+            local function stop(y)
+                local part = Instance.new("Part", workspace)
+                part.Anchored = true
+                part.Size, part.Position = Vector3.new(18,2,18), Vector3.new(0,y-1,0)
+                local a = Instance.new("Attachment", part)
+                a.Position = Vector3.yAxis
+                return a
+            end
+            local low, high = stop(0), stop(24)
+            local link = Instance.new("PathfindingLink", workspace)
+            link.Attachment0, link.Attachment1, link.Label = low, high, "Lift"
+            local f = nav:CreatePathFollower({AutoGenerateNavigation=false})
+            local function expect(status)
+                f:Update(low.WorldPosition)
+                assert(f.Status.Name == status, f.Status.Name.." expected "..status)
+            end
+            f:SetDestination(high.WorldPosition)
+            expect("Waiting")
+            f.AutoGenerateNavigation = true
+            expect("TraversingPath")
+            f:SetCosts({Lift=math.huge})
+            expect("Failed")
+            assert(not f:GetNextPosition())
+            for _,value in {0, -1, 0/0, false} do
+                assert(not pcall(function() f:SetCosts({Lift=1, Bad=value}) end))
+                expect("Failed")
+            end
+            f:SetCosts({})
+            expect("TraversingPath")
+            f.AutoGenerateNavigation = false
+            f:SetDestination(high.WorldPosition)
+            expect("Waiting")
+            f.AutoGenerateNavigation = true
+            expect("TraversingPath")
+        "#).exec().unwrap();
     }
 
     #[test]

@@ -24,7 +24,7 @@ use serde_json::{json, Value as Json};
 use std::{
     cell::RefCell,
     cmp::Ordering,
-    collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet},
+    collections::{BTreeSet, BinaryHeap, HashMap, HashSet},
     rc::{Rc, Weak},
 };
 
@@ -305,31 +305,7 @@ fn parse_agent_parameters(value: Option<Value>) -> mlua::Result<AgentParameters>
     match table.get::<Value>("Costs")? {
         Value::Nil => {}
         Value::Table(costs_table) => {
-            let mut costs = HashMap::new();
-            for pair in costs_table.pairs::<Value, Value>() {
-                let (k, v) = pair?;
-                if costs.len() >= MAX_COST_ENTRIES {
-                    return Err(err("Costs table exceeds maximum entry limit"));
-                }
-                let Value::String(key_str) = k else {
-                    return Err(err("Costs keys must be strings"));
-                };
-                let key_text = key_str
-                    .to_str()
-                    .map_err(|_| err("Costs keys must be valid UTF-8"))?
-                    .to_owned();
-                if key_text.is_empty() || key_text.len() > MAX_LABEL_BYTES {
-                    return Err(err("Costs key length must be 1..=128 bytes"));
-                }
-                let cost = match v {
-                    Value::Number(n) if !n.is_nan() && n > 0.0 => n,
-                    Value::Integer(n) if n > 0 => n as f64,
-                    _ => return Err(err("Costs values must be positive numbers or math.huge")),
-                };
-                costs.insert(key_text, cost);
-            }
-            costs.shrink_to_fit();
-            params.costs = costs;
+            params.costs = parse_navigation_costs(&costs_table)?;
         }
         _ => return Err(err("Costs must be a table")),
     }
@@ -3206,8 +3182,40 @@ pub(crate) fn navigation_parameters(options: Option<Value>) -> mlua::Result<Agen
     parse_agent_parameters(options)
 }
 
-pub(crate) fn navigation_costs(params: &mut AgentParameters, costs: BTreeMap<String, f64>) {
-    params.costs = costs.into_iter().collect();
+pub(crate) fn parse_navigation_costs(costs_table: &Table) -> mlua::Result<HashMap<String, f64>> {
+    let mut costs = HashMap::new();
+    for pair in costs_table.pairs::<Value, Value>() {
+        let (k, v) = pair?;
+        if costs.len() >= MAX_COST_ENTRIES {
+            return Err(err("Costs table exceeds maximum entry limit"));
+        }
+        let Value::String(key_str) = k else {
+            return Err(err("Costs keys must be strings"));
+        };
+        let key_text = key_str
+            .to_str()
+            .map_err(|_| err("Costs keys must be valid UTF-8"))?
+            .to_owned();
+        if key_text.is_empty() || key_text.len() > MAX_LABEL_BYTES {
+            return Err(err("Costs key length must be 1..=128 bytes"));
+        }
+        let cost = match v {
+            Value::Number(n) if !n.is_nan() && n > 0.0 => n,
+            Value::Integer(n) if n > 0 => n as f64,
+            _ => return Err(err("Costs values must be positive numbers or math.huge")),
+        };
+        costs.insert(key_text, cost);
+    }
+    costs.shrink_to_fit();
+    Ok(costs)
+}
+
+pub(crate) fn navigation_costs(params: &mut AgentParameters, costs: HashMap<String, f64>) -> bool {
+    if params.costs == costs {
+        return false;
+    }
+    params.costs = costs;
+    true
 }
 
 pub(crate) fn navigation_allowed(params: &mut AgentParameters, allowed: &BTreeSet<String>) {
