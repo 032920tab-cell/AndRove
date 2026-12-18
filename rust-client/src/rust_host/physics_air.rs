@@ -444,6 +444,7 @@ impl Air {
         h: f64,
         t: f64,
     ) {
+        if body.air_disabled { return; }
         // A translating wedge or mesh can reach the air pass before any other
         // rotation code has initialized its offset center of mass.
         if body.inertia.is_none()
@@ -460,11 +461,13 @@ impl Air {
         }
         let mut load = Load::default();
         let mut wind_power = 0.;
+        let mut enabled = false;
         let center = body.center();
         for p in body.parts() {
             if read_bool(ctx, p.id, "EnableFluidForces") == Some(false) {
                 continue;
             }
+            enabled = true;
             let (pos, rot) = compose_frame(body.pos, body.rot, *p.rel_pos, *p.rel_rot);
             let air = self.at(pos, t);
             let previous = load.force;
@@ -481,6 +484,9 @@ impl Air {
             );
             wind_power += dot3(air.wind, sub3(load.force, previous));
         }
+        // A zero load alone is insufficient: an enabled surface may just
+        // be between gusts. Only skip later substeps if every part opted out.
+        body.air_disabled = !enabled;
         if !(load.weight > 0. && load.weight.is_finite()) {
             return;
         }
@@ -1323,6 +1329,38 @@ mod checks {
         lua.load("p.Size=Vector3.new(8,8,8)").exec().unwrap();
         wake(&ctx, &mut state, "ws", None);
         assert_eq!(state.active_roots.len(), 1);
+    }
+
+    #[test]
+    fn wind_disabled_welds_sleep_until_one_member_catches_wind() {
+        let (lua, ctx, sched) = tests::setup_world(vec![]);
+        world::set_engine_property(&ctx, "ws", "FluidForces",
+            json!({"$enum":{"type":"FluidForces","value":1}}), None).unwrap();
+        lua.load(r#"
+            workspace.Gravity=0
+            workspace.GlobalWind=Vector3.xAxis*90
+            hub=Instance.new("Part",workspace)
+            hub.RootPriority=100
+            hub.EnableFluidForces=false
+            hub.Position=Vector3.yAxis*40
+            sail=hub:Clone()
+            sail.RootPriority=0
+            sail.Position=hub.Position+Vector3.yAxis*4
+            sail.Parent=workspace
+            local weld=Instance.new("WeldConstraint",hub)
+            weld.Part0,weld.Part1=hub,sail
+            workspace:StepPhysics(1/30)
+        "#).exec().unwrap();
+        tests::pump_frames(&lua,&ctx,&sched,4,1./60.);
+        let before = simulation_runs(&lua);
+        tests::pump_frames(&lua,&ctx,&sched,10,1./60.);
+        assert_eq!(simulation_runs(&lua),before);
+        lua.load("assert(hub.AssemblyLinearVelocity==Vector3.zero); sail.EnableFluidForces=true").exec().unwrap();
+        tests::pump_frames(&lua,&ctx,&sched,2,1./60.);
+        lua.load(r#"
+            assert(hub.AssemblyLinearVelocity.X>0, "weld missed wind")
+            assert(hub.AssemblyAngularVelocity.Z<0, "missing sail torque")
+        "#).exec().unwrap();
     }
 
     #[test]

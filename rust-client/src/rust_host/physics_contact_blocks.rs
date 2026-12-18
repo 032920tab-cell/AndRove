@@ -180,6 +180,7 @@ mod tests {
             horizontal_drive: false,
             split_gravity: false,
             joint_count: 0,
+            air_disabled: false,
             movers: vec![],
             members: vec![],
         }

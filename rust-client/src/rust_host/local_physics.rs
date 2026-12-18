@@ -4176,6 +4176,8 @@ struct SimulatedAssembly {
     horizontal_drive: bool,
     split_gravity: bool,
     joint_count: u8,
+    // Valid only for this solver pass; edits are visible on the next step.
+    air_disabled: bool,
     movers: Vec<MoverSpec>,
     members: Vec<MemberInit>,
 }
@@ -5034,6 +5036,7 @@ fn run_simulation(
             horizontal_drive: false,
             split_gravity: false,
             joint_count: 0,
+            air_disabled: false,
             movers: combined_movers,
             members,
         });
@@ -5879,7 +5882,7 @@ fn run_simulation(
             // Still air and water only damp motion at zero gravity. A joint
             // elsewhere in the scene cannot apply an impulse to this body.
             && asm.joint_count == 0
-            && !atmosphere.as_ref().is_some_and(air::Air::drives_resting);
+            && (asm.air_disabled || !atmosphere.as_ref().is_some_and(air::Air::drives_resting));
         let awake = asm.movers.iter().any(|m| !asm.grounded || !m.resting_brake())
             || asm.controller_driven
             // Opposing contacts in a tight gap can cancel. Only the net
