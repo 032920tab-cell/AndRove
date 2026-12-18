@@ -1287,6 +1287,17 @@ fn retire_departed_samples(
     ended
 }
 
+pub(crate) fn disable_touches(lua: &Lua, ctx: &world::WorldRef, id: &str) {
+    let Some(state) = lua.app_data_ref::<LocalPhysicsRef>() else { return };
+    let Ok(mut st) = state.0.try_borrow_mut() else { return };
+    let w = ctx.borrow();
+    if st.world_uid != w.uid { return; }
+    let LocalPhysicsState { active_touches, pending_departures, .. } = &mut *st;
+    active_touches.retain(|_, sample| {
+        retain_contacts(lua, &w, sample, pending_departures, |part| part != id)
+    });
+}
+
 fn retain_contacts(
     lua: &Lua, w: &world::World, sample: &mut ContactSample, ended: &mut Vec<TouchPair>,
     member: impl Fn(&str) -> bool,
@@ -13433,6 +13444,53 @@ mod tests {
             assert(events == "+-+", "events: "..events)
             assert(sensor:GetTouchingParts()[1] == probe)
         "#).exec().unwrap();
+    }
+
+    #[test]
+    fn disabling_touch_disconnects_only_that_part_and_resets_overlap() {
+        let (lua, ctx, sched) = setup_world(Vec::new());
+        lua.load(r#"
+            workspace.Gravity = 0
+            sensor = Instance.new("Part", workspace)
+            sensor.Anchored, sensor.CanCollide = true, false
+            sensor.Position = Vector3.yAxis * 30
+            probe = Instance.new("Part", workspace)
+            probe.Position = sensor.Position
+            hits = 0
+            other = probe.Touched:Connect(function() hits += 1 end)
+            saved = sensor.Touched
+            a = saved:Connect(function() end)
+            b = sensor.TouchEnded:Once(function() error("stale callback") end)
+            changes = sensor:GetPropertyChangedSignal("CanTouch"):Connect(function() end)
+            workspace:StepPhysics(.01)
+            assert(#probe:GetTouchingParts() == 1)
+            sensor.CanTouch = false
+            assert(not a.Connected and not b.Connected, "listeners survived")
+            assert(changes.Connected and other.Connected)
+            assert(not pcall(function() saved:Connect(function() end) end))
+            assert(not pcall(function() sensor.TouchEnded:Once(function() end) end))
+            assert(not coroutine.resume(coroutine.create(function() saved:Wait() end)))
+            assert(#probe:GetTouchingParts() == 0)
+            sensor.CanTouch = true
+            a = saved:Connect(function() end)
+            workspace:StepPhysics(.01)
+            assert(a.Connected and #probe:GetTouchingParts() == 1)
+        "#).exec().unwrap();
+        let id = world::instance_id(&lua.globals().get::<Value>("sensor").unwrap()).unwrap();
+        let start = ctx.borrow().sequence;
+        world::apply_delta_with_lua(&lua, &ctx, &json!({
+            "version":1,"delta":true,"sequence":start+2,"actions":[
+                {"kind":"set","id":id,"sequence":start+1,"fields":{"CanTouch":false}},
+                {"kind":"set_property","id":id,"sequence":start+2,"property":"CanTouch","value":true}
+            ]
+        }), None).unwrap();
+        lua.load(r#"
+            assert(sensor.CanTouch and not a.Connected and changes.Connected)
+            assert(#probe:GetTouchingParts() == 0)
+            workspace:StepPhysics(.01)
+        "#).exec().unwrap();
+        pump_frames(&lua, &ctx, &sched, 2, 0.01);
+        lua.load("assert(hits == 3, hits)").exec().unwrap();
     }
 
     #[test]

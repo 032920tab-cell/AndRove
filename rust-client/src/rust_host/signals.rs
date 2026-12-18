@@ -1122,6 +1122,26 @@ pub fn cleanup_owner(lua: &Lua, owner: &str) -> Result<usize> {
     Ok(removed)
 }
 
+pub(super) fn disable_touches(lua: &Lua, ctx: &WorldRef, id: &str) -> Result<()> {
+    let Some(hub) = lua.app_data_ref::<SignalHubRef>() else { return Ok(()) };
+    let mut waiters = Vec::new();
+    {
+        let mut state = hub.borrow_mut();
+        for name in ["Touched", "TouchEnded"] {
+            let key = SignalKeyRef(world_key(ctx), id, name);
+            if let Some(records) = state.signals.get(&key) {
+                for record in records {
+                    if let Some(gate) = &record.gate { gate.set(false); }
+                    if let Some(thread) = &record.waiter { waiters.push(thread.clone()); }
+                }
+                state.remove_signal(key);
+            }
+        }
+    }
+    drop(hub);
+    release_waiters(lua, waiters).map(|_| ())
+}
+
 /// Drop an instance's callbacks and wake parked Wait coroutines with an empty
 /// tuple so destroying a node cannot leave scheduler tasks parked forever.
 pub fn cleanup_instance(lua: &Lua, ctx: &WorldRef, id: &str) -> Result<usize> {
@@ -1143,6 +1163,10 @@ pub fn cleanup_instance(lua: &Lua, ctx: &WorldRef, id: &str) -> Result<usize> {
         }
         waiters
     };
+    release_waiters(lua, waiters)
+}
+
+fn release_waiters(lua: &Lua, waiters: Vec<Thread>) -> Result<usize> {
     let mut count = 0;
     let mut first_error = None;
     for thread in waiters {

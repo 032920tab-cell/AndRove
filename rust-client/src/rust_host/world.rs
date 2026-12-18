@@ -6552,6 +6552,12 @@ pub(crate) fn emit_property_changed_value(
     key: &str,
     value: Option<&Json>,
 ) -> mlua::Result<()> {
+    if key == "CanTouch" && is_a(ctx, id, "BasePart")
+        && value.and_then(Json::as_bool).or_else(|| get_property(ctx, id, key).ok()?.as_bool()) == Some(false)
+    {
+        super::frame_phases::local_physics::disable_touches(lua, ctx, id);
+        super::signals::disable_touches(lua, ctx, id)?;
+    }
     if matches!(key, "Playing" | "Video" | "VideoContent")
         && ctx.borrow().nodes.class_name(id) == Some("VideoFrame")
     {
@@ -7374,6 +7380,11 @@ pub(crate) fn watch_property_signal(
     id: &str,
     key: &str,
 ) -> mlua::Result<()> {
+    if matches!(key, "Touched" | "TouchEnded") && is_a(ctx, id, "BasePart")
+        && get_property(ctx, id, "CanTouch").is_ok_and(|v| v.as_bool() == Some(false))
+    {
+        return Err(mlua::Error::RuntimeError(format!("Cannot connect {key} when CanTouch is false")));
+    }
     super::movement::watch_attachment_signal(lua, ctx, id, key)?;
     super::styling::query::watch(lua, ctx, id, key)?;
     super::styling::events::watch(lua, ctx, id, key)?;
