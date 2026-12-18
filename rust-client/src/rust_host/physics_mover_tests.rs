@@ -10904,6 +10904,43 @@ fn passive_rope_keeps_impact_restitution_and_releases_inward_motion() {
 }
 
 #[test]
+fn fast_orbit_transfers_momentum_to_crossing_ball() {
+    run(r#"
+        for _,fixed in {true,false} do
+            p.Anchored=fixed
+            p.Position=v(0,50,0)
+            p.Size=v(.3,.3,.3)
+            p.Shape=Enum.PartType.Ball
+            local q,b=body(4)
+            local ball=body(0)
+            for _,part in {q,ball} do
+                part.Size=p.Size
+                part.Shape=Enum.PartType.Ball
+                part.CanCollide=true
+            end
+            local radius=if fixed then 4 else 2
+            local center=p.Position+v(4-radius,0,0)
+            ball.Position=center+v(radius*math.cos(.75),-1,radius*math.sin(.75))
+            ball.AssemblyLinearVelocity=v(0,120,0)
+            local j=Instance.new("RodConstraint",workspace)
+            j.Length=4
+            j.Attachment0,j.Attachment1=a,b
+            q.AssemblyLinearVelocity=v(0,0,radius*90)
+            if not fixed then p.AssemblyLinearVelocity=-q.AssemblyLinearVelocity end
+            step()
+            assert(ball.AssemblyLinearVelocity.Z>1,"missed crossing ball, fixed="..tostring(fixed))
+            assert(math.abs((q.Position-p.Position).Magnitude-4)<.001,"rod length")
+            if not fixed then
+                near(p.AssemblyLinearVelocity+q.AssemblyLinearVelocity+ball.AssemblyLinearVelocity,v(0,120,0))
+            end
+            j:Destroy()
+            ball:Destroy()
+            q:Destroy()
+        end
+    "#);
+}
+
+#[test]
 fn fast_orbit_hits_a_post_on_the_arc_outside_the_endpoint_chord() {
     run(r#"
         p.Anchored=true

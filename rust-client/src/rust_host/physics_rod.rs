@@ -25,34 +25,46 @@ pub(super) fn passive(mc: &MechanicalConstraintSpec, bodies: &[SimulatedAssembly
 pub(super) fn sweep_steps(
     mc: &MechanicalConstraintSpec, bodies: &[SimulatedAssembly], colliders: Colliders<'_>, dt: f64,
 ) -> usize {
-    let (fixed, i) = match (mc.ep0.body(), mc.ep1.body()) {
-        (None, Some(i)) => (&mc.ep0, i),
-        (Some(i), None) => (&mc.ep1, i),
-        _ => return 1,
-    };
-    let bob = &bodies[i];
-    if !bob.can_collide { return 1; }
+    let ends = [mc.ep0.body(), mc.ep1.body()];
+    if !ends.iter().flatten().any(|&i| bodies[i].can_collide) { return 1; }
     let length = match mc.kind {
         ConstraintKind::Rod { length, .. } | ConstraintKind::Rope { length, .. } => length,
         _ => return 1,
     };
     if length < 1e-6 { return 1; }
-    let (pivot, ..) = eval_endpoint(fixed, bodies);
-    let delta = sub3(bob.center(), pivot);
+    let (p, _, v, _, ma, _) = eval_endpoint(&mc.ep0, bodies);
+    let (q, _, u, _, mb, _) = eval_endpoint(&mc.ep1, bodies);
+    if ma + mb <= 0. { return 1; }
+    let delta = sub3(q, p);
     if (len3(delta) - length).abs() > (length * 1e-5).min(1e-5) { return 1; }
-    let half = bob.collision_half();
-    let tolerance = 0.25 * half[0].min(half[1]).min(half[2]).max(1e-5);
-    let arc = len3(cross3(delta, bob.lin_vel)) * dt / length;
-    // R(1 - cos(theta/2)) <= R theta²/8.
-    let steps = (arc / (8. * length * tolerance).sqrt()).ceil() as usize;
-    if steps <= 1 { return 1; }
-    let reach = arc.min(2. * length) + len3(half);
-    let area = Aabb3::from_center_extents(bob.center(), [reach; 3]);
-    if colliders.nearby(area).any(|(_, c)| c.can_collide && area.overlaps(&c.bounds, 0.)) {
-        steps
-    } else {
-        1
+    let angle = len3(cross3(delta, sub3(u, v))) * dt / (length * length);
+    let drift = scale3(add3(scale3(v, mb), scale3(u, ma)), dt / (ma + mb));
+    let mut required = 1;
+    for (end, inverse) in ends.into_iter().zip([ma, mb]) {
+        let Some(i) = end else { continue };
+        let bob = &bodies[i];
+        if !bob.can_collide { continue; }
+        let radius = length * inverse / (ma + mb);
+        let half = bob.collision_half();
+        let tolerance = 0.25 * half[0].min(half[1]).min(half[2]).max(1e-5);
+        // R(1 - cos(theta/2)) <= R theta²/8.
+        let steps = (angle * (radius / (8. * tolerance)).sqrt()).ceil() as usize;
+        if steps <= required { continue; }
+        let reach = angle.min(2.) * radius + len3(half);
+        let area = Aabb3::from_center_extents(bob.center(), [reach; 3]).swept(drift);
+        if colliders.nearby(area).any(|(_, c)| c.can_collide && area.overlaps(&c.bounds, 0.))
+            || bodies.iter().enumerate().any(|(j, other)| {
+                if !other.can_collide || ends.contains(&Some(j)) { return false; }
+                let extent = len3(other.collision_half()) + len3(sub3(other.center(), other.pos));
+                let path = Aabb3::from_center_extents(other.center(), [extent; 3])
+                    .swept(scale3(other.lin_vel, dt));
+                area.overlaps(&path, 0.)
+            })
+        {
+            required = steps;
+        }
     }
+    required
 }
 
 pub(super) fn radial_rate(length:f64, distance:f64, tangent:[f64;3], h:f64) -> Option<f64> {
