@@ -2915,6 +2915,65 @@ fn offset_drawer_rebounds_along_fixed_rail_without_tipping() {
 }
 
 #[test]
+fn hinge_motor_must_overcome_weight_to_leave_stop() {
+    run(r#"
+        workspace.Gravity=60
+        p.Anchored=true
+        local q,b=body(0)
+        b.Position=v(0,0,-2)
+        q.Position=p.Position+v(0,0,2)
+        local j=Instance.new("HingeConstraint",workspace)
+        j.Attachment0,j.Attachment1=a,b
+        j.LimitsEnabled,j.Restitution=true,.75
+        j.LowerAngle,j.UpperAngle=-90,0
+        j.ActuatorType=Enum.ActuatorType.Motor
+        j.AngularVelocity,j.MotorMaxAcceleration=-10,1e6
+        -- Weight torque is 8 * 60 * 2 = 960.
+        j.MotorMaxTorque=480
+        step()
+        near(q.AssemblyAngularVelocity,Vector3.zero,"weak motor")
+        j.MotorMaxTorque=1920
+        step()
+        near(q.AssemblyAngularVelocity,v(-960/60/(16/3+32),0,0),"net torque")
+    "#);
+}
+
+#[test]
+fn offset_angular_stop_supports_weight_without_rebounding() {
+    run(r#"
+        workspace.Gravity=196.2
+        p.Anchored=true
+        local q,b=body(0)
+        b.Position=v(0,0,-2)
+        for _,cls in {"HingeConstraint","CylindricalConstraint"} do
+            local j=Instance.new(cls,workspace)
+            if cls=="HingeConstraint" then
+                j.LimitsEnabled,j.Restitution=true,.75
+            else
+                j.AngularLimitsEnabled,j.AngularRestitution=true,.75
+            end
+            for _,reverse in {false,true} do
+                j.Attachment0,j.Attachment1=if reverse then b else a,if reverse then a else b
+                j.LowerAngle,j.UpperAngle=if reverse then 0 else -90,if reverse then 90 else 0
+                q.CFrame=p.CFrame*CFrame.new(0,0,2)
+                q.AssemblyLinearVelocity,q.AssemblyAngularVelocity=Vector3.zero,Vector3.zero
+                for _=1,10 do
+                    step()
+                    near(q.Position,p.Position+v(0,0,2),"resting arm")
+                    near(q.AssemblyAngularVelocity,Vector3.zero,"resting spin")
+                end
+                near(j:GetDebugAppliedForce(if reverse then 0 else 1),v(0,q.AssemblyMass*workspace.Gravity,0),"weight")
+                q.AssemblyAngularVelocity=v(-6,0,0)
+                q.AssemblyLinearVelocity=v(0,12,0)
+                step()
+                assert(q.Position.Y>50.1,"failed to lift off")
+            end
+            j:Destroy()
+        end
+    "#);
+}
+
+#[test]
 fn edge_hinge_rebounds_around_the_pin_with_tangential_velocity() {
     run(r#"
         p.Anchored=true

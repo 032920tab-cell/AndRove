@@ -468,6 +468,7 @@ impl Spin {
         mc: &MechanicalConstraintSpec,
         bodies: &mut [SimulatedAssembly],
         h: f64,
+        gravity: f64,
         rail_position: Option<slider::Stop>,
     ) {
         let (i, sign) = match (mc.ep0.body(), mc.ep1.body()) {
@@ -513,7 +514,31 @@ impl Spin {
         let momentum = dot3(axis, body.momentum(sub3(body.ang_vel, support_spin)))
             + body.mass * dot3(tangent, sub3(body.lin_vel, carried));
         let mut speed = sign * momentum / inertia;
-        let (angular, cap) = self.request(speed, h, &a, &b);
+        // At an engaged angular stop, the weight of an offset arm is
+        // supported by the pin. Only incoming motion can cause a bounce.
+        // Use the same reduced lever as the drive for a sliding cylinder.
+        let mut supported = 0.;
+        if gravity != 0. && !body.humanoid_flying && tangent[1] != 0. {
+            if let Some(stop) = self.angular_stop(&a, &b) {
+                let kick = -sign * body.mass * tangent[1] * gravity * h / inertia;
+                if stop.blocks(kick) && stop.blocks(speed) {
+                    let incident = speed - kick;
+                    if stop.blocks(incident) {
+                        speed = incident;
+                    } else {
+                        supported = speed;
+                        speed = 0.;
+                    }
+                }
+            }
+        }
+        let (mut angular, cap) = self.request(speed, h, &a, &b);
+        // Leaving a loaded stop requires enough motor impulse to first
+        // cancel the supported weight. Keep the acceleration cap intact.
+        if supported * angular < 0. {
+            let limit = self.acceleration * h;
+            angular = (angular - supported).clamp(-limit, limit);
+        }
         let drive = matches!(rail_position, Some(slider::Stop::Free))
             .then(|| slider::drive_limits(&mc.kind, dot3(station, rail), h))
             .flatten();
@@ -534,6 +559,9 @@ impl Spin {
             carried = add3(carried, scale3(rail, sign * j / body.mass));
         } else if self.torque > 0. {
             speed += angular.clamp(-cap / inertia, cap / inertia);
+        }
+        if supported * speed < 0. {
+            speed = if speed.abs() > supported.abs() { speed + supported } else { 0. };
         }
         body.ang_vel = add3(support_spin, scale3(axis, sign * speed));
         body.lin_vel = add3(carried, scale3(tangent, sign * speed));

@@ -5336,7 +5336,7 @@ fn run_simulation(
                     |b| match &mc.kind {
                         ConstraintKind::Animation(drive) => drive.apply(mc, b, h),
                         ConstraintKind::Rope { winch: Some(motor), .. } => motor.apply(mc, b, h),
-                        ConstraintKind::Hinge(spin) => spin.fixed_drive(mc, b, h, None),
+                        ConstraintKind::Hinge(spin) => spin.fixed_drive(mc, b, h, gravity, None),
                         ConstraintKind::Prismatic { spin: Some(spin), limits_enabled,
                             lower_limit, upper_limit, .. } => {
                             let rail = if *limits_enabled && lower_limit == upper_limit {
@@ -5344,7 +5344,7 @@ fn run_simulation(
                             } else {
                                 slider::Stop::Free
                             };
-                            spin.fixed_drive(mc, b, h, Some(rail));
+                            spin.fixed_drive(mc, b, h, gravity, Some(rail));
                         }
                         _ => unreachable!(),
                     });
