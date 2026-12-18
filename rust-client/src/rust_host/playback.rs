@@ -1323,6 +1323,8 @@ struct SoundState {
 }
 #[derive(Clone)]
 struct TrackState {
+    destroyed: bool,
+    retired: bool,
     attributes: PlaybackAttributes,
     emote: bool,
     id: String,
@@ -1438,8 +1440,8 @@ fn prune_sounds(sounds: &mut Vec<SoundState>) {
     shrink_vec(sounds);
 }
 
-fn prune_tracks(tracks: &mut Vec<Rc<RefCell<TrackState>>>) {
-    tracks.retain(|track| {
+fn prune_tracks(store: &mut Store) {
+    store.tracks.retain(|track| {
         let Ok(t) = track.try_borrow() else {
             return true;
         };
@@ -1451,16 +1453,15 @@ fn prune_tracks(tracks: &mut Vec<Rc<RefCell<TrackState>>>) {
         if t.emote || t.playing || t.active || Rc::strong_count(track) > 1 {
             return true;
         }
-        // A destroyed Animator, or one already forgotten (destroyed and
-        // unreferenced, see `World::forget_destroyed`).
-        if let Ok(world) = t.world.try_borrow() {
-            if !world.nodes.is_live(&t.animator) {
-                return false;
-            }
+        // A released server slot no longer owns the track. Let its fade
+        // finish and respect surviving script handles before retiring it.
+        if t.retired || t.world.try_borrow().is_ok_and(|w| !w.nodes.is_live(&t.animator)) {
+            store.retired_signals.borrow_mut().push((Rc::downgrade(&t.world), t.id.clone()));
+            return false;
         }
         true
     });
-    shrink_vec(tracks);
+    shrink_vec(&mut store.tracks);
 }
 
 fn discover_playing_sounds(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
@@ -2889,6 +2890,32 @@ fn stop_track(lua: &Lua, s: &TrackHandle, fade: Option<f64>) -> mlua::Result<()>
     Ok(())
 }
 
+fn destroy_track(lua: &Lua, handle: &TrackHandle, (): ()) -> mlua::Result<()> {
+    if handle.state.borrow().destroyed {
+        return Ok(());
+    }
+    stop_track(lua, handle, Some(0.))?;
+    let (ctx, id, emote) = {
+        let mut t = handle.state.borrow_mut();
+        t.destroyed = true;
+        t.active = false;
+        t.weight = 0.;
+        t.target_weight = 0.;
+        t.fade_duration = 0.;
+        (t.world.clone(), t.id.clone(), t.emote)
+    };
+    {
+        let mut store = ensure_store(lua);
+        store.tracks.retain(|track| !Rc::ptr_eq(track, &handle.state));
+        shrink_vec(&mut store.tracks);
+    }
+    super::signals::cleanup_instance(lua, &ctx, &id)?;
+    if emote {
+        release_replicated_animation(lua, &handle.state)?;
+    }
+    Ok(())
+}
+
 impl UserData for TrackHandle {
     fn add_fields<F: UserDataFields<Self>>(f: &mut F) {
         // AnimationTrack is an Instance in Roblox: typeof says "Instance".
@@ -3035,6 +3062,9 @@ impl UserData for TrackHandle {
             "Play",
             |lua, s, (fade, weight, speed): (Option<f64>, Option<f64>, Option<f64>)| {
                 let mut t = s.state.borrow_mut();
+                if t.destroyed {
+                    return Ok(());
+                }
                 // Like Roblox, a track whose asset failed to load does not
                 // throw on Play: it warns once and stays stopped, so a single
                 // bad asset can't kill the character's Animate script.
@@ -3131,7 +3161,7 @@ impl UserData for TrackHandle {
         );
         // AnimationTrack is an Instance: Animate destroys the tracks it
         // replaces. Destroying stops the track at once.
-        m.add_method("Destroy", |lua, s, ()| stop_track(lua, s, Some(0.)));
+        m.add_method("Destroy", destroy_track);
         m.add_method("Stop", |lua, s, fade: Option<f64>| stop_track(lua, s, fade));
         // The Instance side of AnimationTrack. A track has no parent and no
         // children; attributes survive replacement of its weakly cached handle.
@@ -3158,7 +3188,6 @@ impl UserData for TrackHandle {
         m.add_method("IsDescendantOf", |_, _, _: MultiValue| Ok(false));
         m.add_method("IsAncestorOf", |_, _, _: MultiValue| Ok(false));
         m.add_method("ClearAllChildren", |_, _, ()| Ok(()));
-        m.add_method("Destroy", |lua, s, ()| stop_track(lua, s, Some(0.)));
         playback_attribute_methods!(m);
         m.add_method("AdjustSpeed", |lua, s, speed: Option<f64>| {
             let speed = speed.unwrap_or(1.);
@@ -3422,7 +3451,7 @@ fn animator_load(
     let animator = animator_for(lua, ctx, id, true)?;
     let reference = animation_content_reference(ctx, &animation)?;
     let mut store = ensure_store(lua);
-    prune_tracks(&mut store.tracks);
+    prune_tracks(&mut store);
     // Roblox puts no limit on loading tracks (300 on one Animator load without a
     // warning on a live server, 2 Dec 2026); its 256 cap is on tracks playing at
     // once. This only bounds memory against a runaway loop.
@@ -3464,6 +3493,8 @@ fn animator_load(
     );
     let name = ctx.borrow().nodes.peek(&animation).map(|n| n.name.to_string()).unwrap_or_else(|| "Animation".into());
     let state = Rc::new(RefCell::new(TrackState {
+        destroyed: false,
+        retired: false,
         attributes: None,
         emote: false,
         id: track_id,
@@ -3575,7 +3606,7 @@ fn animator_find_track(
     let store = ensure_store(lua);
     for track in &store.tracks {
         let t = track.borrow();
-        if animator.as_deref() == Some(t.animator.as_str()) && t.reference == reference {
+        if !t.retired && animator.as_deref() == Some(t.animator.as_str()) && t.reference == reference {
             return Ok(MultiValue::from_vec(vec![Value::UserData(track_userdata(lua, track)?)]));
         }
     }
@@ -4279,7 +4310,7 @@ pub fn step(lua: &Lua, ctx: &WorldRef, elapsed: f64) -> mlua::Result<()> {
         store.waiting_for_sound_slot = false;
         store.sound_scan = None;
     }
-    prune_tracks(&mut store.tracks);
+    prune_tracks(&mut store);
     sweep_clips(&mut store);
     drop(store);
     for track in ended_emotes {
@@ -4598,7 +4629,8 @@ fn sync_replicated_tracks(lua: &Lua, ctx: &WorldRef, elapsed: f64) -> mlua::Resu
 /// server, as characters respawn and change animations.
 fn release_replicated_animation(lua: &Lua, track: &Rc<RefCell<TrackState>>) -> mlua::Result<()> {
     let (world, animation) = {
-        let track = track.borrow();
+        let mut track = track.borrow_mut();
+        track.retired = true;
         (track.world.clone(), track.animation.clone())
     };
     let unparented = world.borrow().nodes.live_parent(&animation).is_none()
@@ -4627,7 +4659,8 @@ fn sync_slot(
         state.slots.get(&key).map(|s| (s.asset, s.track.clone(), s.playing, s.speed, s.weight))
     };
     let (track, was_playing, old_speed, old_weight) = match existing {
-        Some((old_asset, track, was_playing, old_speed, old_weight)) if old_asset == asset => {
+        Some((old_asset, track, was_playing, old_speed, old_weight))
+            if old_asset == asset && !track.borrow().destroyed => {
             (track, was_playing, old_speed, old_weight)
         }
         other => {

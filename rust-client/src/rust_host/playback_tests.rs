@@ -1419,6 +1419,8 @@ fn animation_response_drives_keyframe_and_marker_signals() {
     ]});
     complete_animation_requests(&lua, &json!([{"reference":reference,"clip":clip}])).unwrap();
     let track = Rc::new(RefCell::new(TrackState {
+        destroyed: false,
+        retired: false,
         attributes: None,
         emote: false,
         id: "track-test".into(),
@@ -2681,10 +2683,53 @@ fn replicated_track_animations_are_released_with_their_slot() {
         {"kind":"set","sequence":1,"id":"anim","property":"AnimationId0","value":222}]}), None).unwrap();
     step(&lua, &ctx, 0.2).unwrap();
     assert_eq!(parentless(&ctx), 2, "the replaced asset's Animation is released");
+    lua.gc_collect().unwrap();
+    lua.gc_collect().unwrap();
+    step(&lua, &ctx, 0.).unwrap();
+    assert_eq!(ensure_store(&lua).tracks.len(), 2, "old track retained by live Animator");
     ctx.borrow_mut().apply_delta(&json!({"version":1,"delta":true,"sequence":2,"actions":[
         {"kind":"destroy","sequence":2,"id":"other"}]}), None).unwrap();
     step(&lua, &ctx, 0.2).unwrap();
     assert_eq!(parentless(&ctx), 0, "an Animator that left releases its slots' Animations");
+    lua.gc_collect().unwrap();
+    lua.gc_collect().unwrap();
+    step(&lua, &ctx, 0.).unwrap();
+    assert!(ensure_store(&lua).tracks.is_empty());
+}
+
+#[test]
+fn destroying_tracks_releases_slots_and_listeners_but_stop_keeps_lookup() -> mlua::Result<()> {
+    let (lua, ctx) = animation_content_test_world("rbxassetid://12345", "");
+    let scheduler = Rc::new(RefCell::new(super::super::scheduler::Scheduler::new()));
+    super::super::scheduler::install(&lua, &scheduler)?;
+    let connections = || super::super::signals::diagnostics(&lua).unwrap().active_connections;
+    let baseline = connections();
+    lua.load(r#"
+        anim = workspace.IncomingAnimation
+        first = animator:LoadAnimation(anim)
+        second = animator:LoadAnimation(anim)
+        first:Play(0)
+        first:Stop(.5)
+        assert(animator:GetTrackByAnimationId(anim.AnimationId) == first)
+        c = first.Changed:Connect(function() end)
+        d = first:GetMarkerReachedSignal("Start"):Connect(function() end)
+        first:Destroy()
+        first:Destroy()
+        assert(not c.Connected and not d.Connected, "destroy left track listeners connected")
+        assert(animator:GetTrackByAnimationId(anim.AnimationId) == second)
+        assert(#animator:GetPlayingAnimationTracks() == 0)
+        second:Destroy()
+        assert(animator:GetTrackByAnimationId(anim.AnimationId) == nil)
+        for i=1,100 do
+            local track = animator:LoadAnimation(anim)
+            track.Ended:Connect(function() end)
+            track:Destroy()
+        end
+    "#).exec()?;
+    step(&lua, &ctx, 0.1)?;
+    assert_eq!(ensure_store(&lua).tracks.len(), 0);
+    assert_eq!(connections(), baseline);
+    Ok(())
 }
 
 #[test]
