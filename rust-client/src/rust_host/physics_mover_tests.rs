@@ -2733,6 +2733,39 @@ fn moving_rails_and_rotary_stops_engage_after_idle_short_frames() {
 }
 
 #[test]
+fn socket_swing_keeps_residual_angle_through_multiple_cone_hits() {
+    run(r#"
+        p.Anchored=true
+        local q,b=body(0)
+        for _,cls in {"BallSocketConstraint","UniversalConstraint"} do
+            local j=Instance.new(cls,workspace)
+            j.LimitsEnabled=true
+            if cls=="UniversalConstraint" then
+                j.MaxAngle=5
+                b.CFrame=CFrame.Angles(math.pi/2,0,0)
+            else
+                j.UpperAngle=5
+            end
+            for _,rev in {false,true} do
+                j.Attachment0,j.Attachment1=if rev then b else a,if rev then a else b
+                for _,sign in {-1,1} do
+                    for _,case in {{0,8,.5,3.5,-4},{4,24,1,2,-24},{-4,12,.5,3.5,-6}} do
+                        local start,travel,e,finish,rate=unpack(case)
+                        j.Restitution=e
+                        q.CFrame=p.CFrame*CFrame.Angles(0,math.rad(start*sign),0)
+                        q.AssemblyAngularVelocity=v(0,math.rad(travel*sign)*60,0)
+                        step()
+                        near(b.WorldAxis,(p.CFrame*CFrame.Angles(0,math.rad(finish*sign),0)).RightVector,cls)
+                        near(q.AssemblyAngularVelocity,v(0,math.rad(rate*sign)*60,0),"swing speed")
+                    end
+                end
+            end
+            j:Destroy()
+        end
+    "#);
+}
+
+#[test]
 fn socket_twist_stop_preserves_tilt_and_rebounds_before_wrap() {
     run(r#"
         p.Anchored=true

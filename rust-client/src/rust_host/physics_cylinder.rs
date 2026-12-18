@@ -40,7 +40,8 @@ pub(crate) struct Spin {
     pub(super) limits: Option<(f64, f64, f64)>,
 }
 
-pub(super) struct TwistImpact {
+pub(super) struct AngularImpact {
+    swing: bool,
     axis: [f64; 3],
     rate: f64,
     end: f64,
@@ -48,7 +49,18 @@ pub(super) struct TwistImpact {
     outgoing: f64,
 }
 
-impl TwistImpact {
+impl AngularImpact {
+    pub(super) fn enabled(kind: &ConstraintKind) -> bool {
+        Self::limits(kind).is_some()
+            || matches!(kind, ConstraintKind::Socket(s) if s.swing_limits().is_some())
+    }
+
+    fn swing_angle(axis: [f64; 3], a: &Frame, b: &Frame) -> Option<f64> {
+        let (x, y) = (col0(a), col0(b));
+        if dot3(axis, x).abs() > 1e-6 || dot3(axis, y).abs() > 1e-6 { return None; }
+        Some(dot3(axis, cross3(x, y)).atan2(dot3(x, y)))
+    }
+
     pub(super) fn limits(kind: &ConstraintKind) -> Option<(f64, f64, f64)> {
         match kind {
             ConstraintKind::Hinge(spin) | ConstraintKind::Prismatic { spin: Some(spin), .. } => spin.limits,
@@ -68,12 +80,18 @@ impl TwistImpact {
     pub(super) fn resolve(self, mc: &MechanicalConstraintSpec, bodies: &mut [SimulatedAssembly]) {
         let (_, a, _, w, ..) = eval_endpoint(&mc.ep0, bodies);
         let (_, b, _, z, ..) = eval_endpoint(&mc.ep1, bodies);
-        let Some(reference) = Self::reference(&mc.kind, &a, &b) else { return };
+        let angle = if self.swing {
+            let Some(angle) = Self::swing_angle(self.axis, &a, &b) else { return };
+            angle
+        } else {
+            let Some(reference) = Self::reference(&mc.kind, &a, &b) else { return };
+            if len3(sub3(col0(&b), self.axis)) > 1e-6
+                || len3(sub3(col0(&reference), self.axis)) > 1e-6 { return; }
+            hinge_angle_rad(&reference, &b)
+        };
         // Reject trajectories changed by contact or free precession.
-        if len3(sub3(col0(&b), self.axis)) > 1e-6
-            || len3(sub3(col0(&reference), self.axis)) > 1e-6
-            || (dot3(sub3(z, w), self.axis) - self.rate).abs() > 1e-6
-            || wrap_pi(hinge_angle_rad(&reference, &b) - self.end).abs() > 1e-6 { return; }
+        if (dot3(sub3(z, w), self.axis) - self.rate).abs() > 1e-6
+            || wrap_pi(angle - self.end).abs() > 1e-6 { return; }
         let response = |ep: &ConstraintEndpoint| ep.body().map_or(0., |i|
             dot3(self.axis, bodies[i].spin(self.axis)));
         let sum = response(&mc.ep0) + response(&mc.ep1);
@@ -82,12 +100,9 @@ impl TwistImpact {
                 self.end - self.target, (self.rate - self.outgoing) / sum);
         }
     }
-}
 
-impl TwistImpact {
     pub(super) fn predict(mc: &MechanicalConstraintSpec, bodies: &[SimulatedAssembly], h: f64)
-        -> Option<TwistImpact> {
-        let limits = Self::limits(&mc.kind)?;
+        -> Option<Self> {
         // On an inclined cylinder the first body carries the rail. If
         // it can rotate, twist and translation must be solved together.
         if mc.ep0.body().is_some() && matches!(&mc.kind,
@@ -95,6 +110,21 @@ impl TwistImpact {
         { return None; }
         let (_, a, _, w, ..) = eval_endpoint(&mc.ep0, bodies);
         let (_, b, _, z, ..) = eval_endpoint(&mc.ep1, bodies);
+        // A planar swing traces a signed interval across both sides of
+        // the cone. This also covers crossing the center before impact.
+        if let ConstraintKind::Socket(socket) = mc.kind {
+            if let Some(limits) = socket.swing_limits() {
+                let rate = len3(sub3(z, w));
+                if rate <= 1e-10 { return None; }
+                let axis = scale3(sub3(z, w), rate.recip());
+                if let Some(angle) = Self::swing_angle(axis, &a, &b) {
+                    if !socket.planar(&a, &b, axis) || non_zero_vec3(cross3(axis, w)) { return None; }
+                    let (target, outgoing) = slider::rebound(angle, rate, h, limits, 0.)?;
+                    return Some(Self { swing: true, axis, rate, end: angle + rate*h, target, outgoing });
+                }
+            }
+        }
+        let limits = Self::limits(&mc.kind)?;
         let reference = Self::reference(&mc.kind, &a, &b)?;
         let axis = normalize3(col0(&reference));
         let transverse = |omega| len3(cross3(axis, omega)) > 1e-6 * len3(omega).max(1.);
@@ -103,7 +133,7 @@ impl TwistImpact {
         let angle = hinge_angle_rad(&reference, &b);
         let rate = dot3(sub3(z, w), axis);
         let (target, outgoing) = slider::rebound(angle, rate, h, limits, 0.)?;
-        Some(TwistImpact { axis, rate, end: angle + rate*h, target, outgoing })
+        Some(Self { swing: false, axis, rate, end: angle + rate*h, target, outgoing })
     }
 }
 

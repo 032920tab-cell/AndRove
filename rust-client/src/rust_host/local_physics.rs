@@ -5090,7 +5090,7 @@ fn run_simulation(
     let mut plane_steps = Vec::new();
     let mut pendulums = Vec::new();
     let mut bouncing_rails = Vec::new();
-    let mut twist_limits = Vec::new();
+    let mut angular_limits = Vec::new();
     for (index, mc) in mech_constraints.iter().enumerate() {
         // Constraint impulses must not be overwritten by walking input.
         for i in mc.recipients() {
@@ -5116,8 +5116,8 @@ fn run_simulation(
         } if restitution > 0. && lower_limit != upper_limit) {
             bouncing_rails.push(index);
         }
-        if cylinder::TwistImpact::limits(&mc.kind).is_some() {
-            twist_limits.push(index);
+        if cylinder::AngularImpact::enabled(&mc.kind) {
+            angular_limits.push(index);
         }
     }
 
@@ -5133,7 +5133,7 @@ fn run_simulation(
     }
     pendulums.retain(|&index| rod::passive(&mech_constraints[index], &assemblies));
     bouncing_rails.retain(|&index| rod::passive(&mech_constraints[index], &assemblies));
-    twist_limits.retain(|&index| rod::passive(&mech_constraints[index], &assemblies));
+    angular_limits.retain(|&index| rod::passive(&mech_constraints[index], &assemblies));
     for &index in &pendulums {
         let mc = &mech_constraints[index];
         for i in [mc.ep0.body(), mc.ep1.body()].into_iter().flatten() {
@@ -5197,7 +5197,7 @@ fn run_simulation(
 
     let mut flights = round::Sweep::default();
     let mut limit_impacts = Vec::new();
-    let mut twist_impacts = Vec::new();
+    let mut angular_impacts = Vec::new();
     let moving_sensor = moving != 0 && no_collide.needs_moving_trace(&assemblies);
     let trace = moving_sensor || (moving != 0 && (colliders.has_triggers() || !passive.is_empty()));
     let walkers = contact_order.iter().any(|&i| assemblies[i].walk.is_some());
@@ -5333,10 +5333,10 @@ fn run_simulation(
                 limit_impacts.push((index, hit));
             }
         }
-        for &index in &twist_limits {
+        for &index in &angular_limits {
             let mc = &mech_constraints[index];
-            if let Some(hit) = cylinder::TwistImpact::predict(mc, &assemblies, h) {
-                twist_impacts.push((index, hit));
+            if let Some(hit) = cylinder::AngularImpact::predict(mc, &assemblies, h) {
+                angular_impacts.push((index, hit));
             }
         }
         for &index in &bouncing_rails {
@@ -5399,7 +5399,7 @@ fn run_simulation(
             flights.advance(ctx, &mut assemblies, colliders, &surface_rows, &no_collide,
                 h, &mut substep_contacts, blocks.summaries.as_deref_mut(), &mut nearby, &mut blocks.shapes, trace);
         }
-        for (index, hit) in twist_impacts.drain(..) {
+        for (index, hit) in angular_impacts.drain(..) {
             let mc = &mech_constraints[index];
             loads::solve(joint_loads.get_mut(index).map(|r| &mut r.1), mc, &mut assemblies, h,
                 |b| hit.resolve(mc, b));

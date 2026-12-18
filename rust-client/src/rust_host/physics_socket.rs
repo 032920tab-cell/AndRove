@@ -232,6 +232,18 @@ fn rail_impulse(mut m:[[f64;6];6],mut rhs:[f64;6],caps:[f64;6],
 }
 
 impl Socket {
+    pub(super) fn swing_limits(self) -> Option<(f64, f64, f64)> {
+        let max = self.cone?;
+        (max > 0. && max < std::f64::consts::PI).then_some((-max, max, self.restitution))
+    }
+
+    pub(super) fn planar(self, a: &[f64; 9], b: &[f64; 9], axis: [f64; 3]) -> bool {
+        // A universal joint must keep its secondary axes perpendicular
+        // throughout the motion, not just at the initial position.
+        !self.universal || (dot3(col1(a), col1(b)).abs() < 1e-6
+            && (len3(cross3(axis, col1(a))) < 1e-6 || len3(cross3(axis, col1(b))) < 1e-6))
+    }
+
     pub(super) fn torsion_stop(mut a:End,mut b:End,spring:torsion::Spring) {
         let Some(limit) = spring.limit else { return };
         let (ra,rb) = (a.frame(),b.frame());
