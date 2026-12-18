@@ -430,6 +430,40 @@ fn skateboard_ground_drive_brakes_and_leaves_the_floor() -> Result<()> {
 }
 
 #[test]
+fn skateboard_pushes_back_on_a_free_platform() -> Result<()> {
+    let (lua, _w) = setup()?;
+    lua.load(r#"
+        local function part(class,y,size)
+            local p=Instance.new(class,workspace)
+            p.Size=size
+            p.Position=Vector3.new(0,y,0)
+            p.CustomPhysicalProperties=PhysicalProperties.new(1,0,0)
+            return p
+        end
+        local floor=part("Part",46,Vector3.new(100,2,100))
+        floor.Anchored=true
+        local platform=part("Part",48,Vector3.new(12,2,12))
+        local board=part("SkateboardPlatform",50,Vector3.new(2,2,4))
+        local model=Instance.new("Model",workspace)
+        local h=Instance.new("Humanoid",model)
+        h.EvaluateStateMachine=false
+        local root=Instance.new("Part",model)
+        root.Name="HumanoidRootPart"
+        root.Position=board.Position
+        root.CanCollide=false
+        local motor=Instance.new("Motor6D",board)
+        motor.Part0,motor.Part1=board,root
+        board.Throttle,board.Steer=1,1
+        workspace:StepPhysics(1/60)
+        local a,b=board.AssemblyLinearVelocity,platform.AssemblyLinearVelocity
+        assert(a.Z<0 and b.Z>0, tostring(a).." vs "..tostring(b))
+        local momentum=a*board.AssemblyMass+b*platform.AssemblyMass
+        assert(math.abs(momentum.Z)<.001,tostring(momentum))
+        assert(board.AssemblyAngularVelocity.Y<0 and platform.AssemblyAngularVelocity.Y>0)
+    "#).exec()
+}
+
+#[test]
 fn skateboard_tracks_turntable_spin_and_releases_in_air() -> Result<()> {
     let (lua, _w) = setup()?;
     lua.load(r#"

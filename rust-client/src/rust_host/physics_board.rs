@@ -213,15 +213,19 @@ impl Drive {
         cols: Colliders<'_>,
         h: f64,
     ) {
-        let b = &bodies[self.body];
-        if !b.grounded {
+        if !bodies[self.body].grounded {
             self.transition(4);
             return;
         }
+        if let Some((i, _)) = bodies[self.body].resting_on {
+            bodies[i].ensure_inertia(ctx);
+            bodies[self.body].ensure_inertia(ctx);
+        }
+        let b = &bodies[self.body];
         let (base, floor_spin) = if let Some((i, _)) = b.resting_on {
             let floor = &bodies[i];
             (
-                add3(floor.lin_vel, cross3(floor.ang_vel, sub3(b.pos, floor.center()))),
+                add3(floor.lin_vel, cross3(floor.ang_vel, sub3(b.center(), floor.center()))),
                 floor.ang_vel,
             )
         } else if let Some(index) = b.floor_index {
@@ -255,10 +259,18 @@ impl Drive {
         };
         let delta = (target - speed).clamp(-rate * h, rate * h);
         let grip = (-slip).clamp(-60. * h, 60. * h);
-        b.lin_vel = add3(b.lin_vel, add3(scale3(forward, delta), scale3(right, grip)));
+        let change = add3(scale3(forward, delta), scale3(right, grip));
         // Steering, like traction, targets motion relative to the support.
         let yaw = floor_spin[1] - self.steer * ((speed + delta) / 8.).clamp(-2.5, 2.5);
-        b.ang_vel[1] += (yaw - b.ang_vel[1]).clamp(-12. * h, 12. * h);
+        let turn = (yaw - b.ang_vel[1]).clamp(-12. * h, 12. * h);
+        if let Some((i, _)) = b.resting_on {
+            if change != [0.; 3] || turn != 0. {
+                traction(bodies, self.body, i, change, turn);
+            }
+        } else {
+            b.lin_vel = add3(b.lin_vel, change);
+            b.ang_vel[1] += turn;
+        }
         self.transition(
             if (speed + delta).abs() < 1e-5 && (slip + grip).abs() < 1e-5 {
                 0
@@ -300,4 +312,31 @@ impl Drive {
         }
         Ok(())
     }
+}
+
+// Solve horizontal grip and yaw together. A push away from the support's
+// center also turns it, changing the velocity under the wheels.
+fn traction(bodies: &mut [SimulatedAssembly], board: usize, floor: usize, change: [f64; 3], turn: f64) {
+    let a = &bodies[board];
+    let b = &bodies[floor];
+    let arm = sub3(a.center(), b.center());
+    let inv_mass = a.mass.recip() + b.mass.recip();
+    let up = [0., 1., 0.];
+    let response = [[1.,0.,0.], [0.,0.,1.], up].map(|[x, yaw, z]| {
+        let force = [x, 0., z];
+        let torque = scale3(up, yaw);
+        let spin = b.spin(add3(cross3(arm, force), torque));
+        let velocity = add3(scale3(force, inv_mass), cross3(spin, arm));
+        [velocity[0], velocity[2], a.spin(torque)[1] + spin[1]]
+    });
+    let [x, z, yaw] = geometry::assembly_inertia::solve(response, [change[0], change[2], turn])
+        .unwrap_or([change[0] / inv_mass, change[2] / inv_mass, 0.]);
+    let impulse = [x, 0., z];
+    let torque = scale3(up, yaw);
+    let a = &mut bodies[board];
+    a.lin_vel = add3(a.lin_vel, scale3(impulse, a.mass.recip()));
+    a.ang_vel = add3(a.ang_vel, a.spin(torque));
+    let b = &mut bodies[floor];
+    b.lin_vel = sub3(b.lin_vel, scale3(impulse, b.mass.recip()));
+    b.ang_vel = sub3(b.ang_vel, b.spin(add3(cross3(arm, impulse), torque)));
 }
