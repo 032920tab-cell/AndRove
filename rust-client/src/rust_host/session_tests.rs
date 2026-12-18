@@ -572,6 +572,41 @@ fn received_players_capacity_tracks_internal_fields_in_shared_and_eager_worlds()
 }
 
 #[test]
+fn received_user_id_refreshes_appearance_and_local_session_defaults() {
+    let mut session = Session::new();
+    command(&mut session,json!({"op":"init","memory_mb":32,"snapshot":{
+        "version":1,"sequence":0,"local_player":"p",
+        "session_player":{"user":7,"properties":{"CharacterAppearanceId":83,"AccountAge":100}},
+        "nodes":[{"id":"game","class_name":"DataModel","name":"game"},
+            {"id":"p","class_name":"Player","name":"Tester","parent":"game",
+             "received_creation_complete":true,"properties":{"UserId":0}},
+            {"id":"q","class_name":"Player","name":"Other","parent":"game",
+             "received_creation_complete":true,"properties":{"UserId":0}}]
+    }}));
+    let setup = command(&mut session,json!({"op":"execute","source":r#"
+        p,q=game.Tester,game.Other
+        a,b,c=0,0,0
+        p:GetPropertyChangedSignal("CharacterAppearanceId"):Connect(function() a+=1 end)
+        p:GetPropertyChangedSignal("AccountAge"):Connect(function() b+=1 end)
+        q:GetPropertyChangedSignal("CharacterAppearanceId"):Connect(function() c+=1 end)
+    "#}));
+    assert_eq!(setup["ok"],true,"{setup}");
+    for (step,user,appearance,count) in [(1,7,83,1),(2,7,83,1),(3,9,9,2),(4,7,83,3)] {
+        let seq = step*2;
+        let update = command(&mut session,json!({"op":"update","delta":{
+            "version":1,"delta":true,"sequence":seq,"actions":[
+                {"kind":"set","id":"p","sequence":seq-1,"fields":{"UserId":user}},
+                {"kind":"set","id":"q","sequence":seq,"property":"UserId","value":user+10}
+            ]}}));
+        assert_eq!(update["ok"],true,"{update}");
+        let result = command(&mut session,json!({"op":"execute","source":
+            "return p.CharacterAppearanceId,q.CharacterAppearanceId,a,b,c"}));
+        assert_eq!(result["values"],json!([appearance as f64,(user+10) as f64,count as f64,
+            count as f64,count as f64]),"step {step}: {result}");
+    }
+}
+
+#[test]
 fn player_binding_notifies_only_changed_session_defaults() {
     let mut session = Session::new();
     command(&mut session,json!({"op":"init","memory_mb":32,"snapshot":{

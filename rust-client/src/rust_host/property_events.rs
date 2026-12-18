@@ -11,13 +11,16 @@ use std::{
 };
 
 #[derive(Default)]
-pub(super) struct Receipt<'a>(HashMap<usize, Vec<Change<'a>>>);
+pub(super) struct Receipt<'a>(HashMap<usize, Vec<Change<'a>>>, Vec<&'a str>);
 struct Change<'a> {
     id: String,
     key: String,
     value: Option<Cow<'a, Json>>,
 }
 impl Receipt<'_> {
+    pub(super) fn changed_player_ids(&self) -> &[&str] {
+        &self.1
+    }
     // A single collider replaces raw property receipts with the effective
     // flags visible after the entire hierarchy update.
     pub(super) fn suppress_collision_flags(&mut self, parts: &HashSet<String>) {
@@ -515,6 +518,9 @@ fn prepare_where<'a>(
                 .as_ref()
                 .is_some_and(|old| property_equal(key, old, value))
             {
+                if class == "Player" && key == "UserId" {
+                    receipt.1.push(id);
+                }
                 changes.push(Change {
                     id: id.to_owned(),
                     key: key.to_owned(),

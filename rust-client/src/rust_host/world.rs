@@ -3012,9 +3012,7 @@ pub fn apply_delta_with_lua(
     let mut property_events =
         super::property_events::prepare_received(lua, ctx, actions, Some(starting_sequence), &hierarchy_events);
     let binding = delta.get("local_player").map_or(previous_player.as_deref(), Json::as_str);
-    let player_defaults = if binding != previous_player.as_deref() {
-        binding_defaults(&ctx.borrow(), binding)
-    } else { Vec::new() };
+    let player_defaults = binding_defaults(&ctx.borrow(), binding, property_events.changed_player_ids());
     let mut player_events =
         super::player_lifecycle::prepare(lua, ctx, actions, Some(starting_sequence), shared, &early,
             delta["services"]["Players"].as_str());
@@ -3067,8 +3065,8 @@ pub fn apply_delta_with_lua(
     };
     if player_changed {
         fire_local_player_changed(lua, ctx)?;
-        publish_binding_defaults(lua, ctx, player_defaults)?;
     }
+    publish_binding_defaults(lua, ctx, player_defaults)?;
     if loaded && (!previously_loaded || player_changed) {
         notify_inferred_presence(lua, ctx, previous_player.as_deref(), previously_loaded)?;
     }
@@ -3474,19 +3472,26 @@ const SESSION_PLAYER_KEYS: &[&str] = &[
     "MembershipType", "HasRobloxSubscription", "AgeChecked",
 ];
 
-// Only binding changes need this comparison. A property can change without
-// any set action when session defaults start or stop applying to a Player.
+// Both the local binding and a late UserId can change effective properties
+// without a set action for those properties. Compare once per affected player.
 type BindingDefault = (String, &'static str, Option<Json>);
 
-fn binding_defaults(world: &World, next: Option<&str>) -> Vec<BindingDefault> {
+fn binding_defaults(world: &World, next: Option<&str>, changed: &[&str]) -> Vec<BindingDefault> {
     let mut before = Vec::new();
-    let Some(properties) = world.snapshot.get("session_player").and_then(|s| s.get("properties")) else {
-        return before;
-    };
-    for id in [super::services::live_local_player(world), next].into_iter().flatten() {
+    let current = super::services::live_local_player(world);
+    if current == next && changed.is_empty() { return before; }
+    let properties = world.snapshot.get("session_player").and_then(|s| s.get("properties"));
+    let mut players = changed.to_vec();
+    if current != next && properties.is_some() {
+        players.extend([current, next].into_iter().flatten());
+    }
+    players.sort_unstable();
+    players.dedup();
+    for id in players {
         if world.nodes.class_name(id) != Some("Player") || !world.nodes.is_live(id) { continue; }
+        let session = Some(id) == current || Some(id) == next;
         for &key in SESSION_PLAYER_KEYS {
-            if properties.get(key).is_some() {
+            if key == "CharacterAppearanceId" || (session && properties.is_some_and(|p| p.get(key).is_some())) {
                 before.push((id.to_owned(), key, get_property_from_world(world, id, key).ok()));
             }
         }
@@ -3590,9 +3595,8 @@ pub fn sync_actor_fork_with_lua(
             && root.snapshot["initial_replication_complete"] == true;
         first_ready = super::lifecycle::replicated_first_ready(&actor);
         player_changed = super::services::live_local_player(&actor) != super::services::live_local_player(&root);
-        player_defaults = if player_changed {
-            binding_defaults(&actor, super::services::live_local_player(&root))
-        } else { Vec::new() };
+        player_defaults = binding_defaults(&actor, super::services::live_local_player(&root),
+            property_events.changed_player_ids());
         previous_presence = (player_changed && actor.snapshot["initial_replication_complete"] == true)
             .then(|| super::services::live_local_player(&actor).map(str::to_owned)).flatten();
         // Prepare notifications against the old values above, then discard only
@@ -3659,8 +3663,8 @@ pub fn sync_actor_fork_with_lua(
     super::camera::refresh_after_actor_sync(lua, actor_world, camera_before, journal)?;
     if player_changed {
         fire_local_player_changed(lua, actor_world)?;
-        publish_binding_defaults(lua, actor_world, player_defaults)?;
     }
+    publish_binding_defaults(lua, actor_world, player_defaults)?;
     if loaded || (player_changed && actor_world.borrow().snapshot["initial_replication_complete"] == true) {
         notify_inferred_presence(lua, actor_world, previous_presence.as_deref(), !loaded)?;
     }
