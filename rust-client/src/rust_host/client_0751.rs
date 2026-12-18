@@ -64,6 +64,7 @@ struct Follower {
     allowed: BTreeSet<String>,
     destination: Option<[f64; 3]>,
     arrival_radius: f64,
+    root_height: f64,
     position: Option<[f64; 3]>,
     checked: Option<u64>,
     #[cfg(test)]
@@ -81,6 +82,7 @@ impl Default for Follower {
             allowed: BTreeSet::new(),
             destination: None,
             arrival_radius: 0.0,
+            root_height: 0.,
             position: None,
             checked: None,
             #[cfg(test)]
@@ -93,15 +95,27 @@ impl Default for Follower {
 }
 
 impl Follower {
+    fn feet(&self, [x, y, z]: [f64; 3]) -> [f64; 3] {
+        [x, y - self.root_height, z]
+    }
+
+    fn at_destination(&self, position: [f64; 3]) -> bool {
+        self.destination.is_some_and(|goal| {
+            distance(position, goal) <= self.arrival_radius
+                || distance(self.feet(position), goal) <= self.arrival_radius
+        })
+    }
+
     fn advance_walk(&mut self, previous: Option<[f64; 3]>, position: [f64; 3]) {
         if self.link_start.is_some() { return; }
-        if self.destination.is_some_and(|goal| distance(position, goal) <= self.arrival_radius) {
+        if self.at_destination(position) {
             self.index = self.waypoints.len();
             return;
         }
         // A single update can cross several points. Consume only the ordered
         // prefix on the swept segment; never skip a turn or an outgoing action.
-        let from = previous.unwrap_or(position);
+        let from = self.feet(previous.unwrap_or(position));
+        let position = self.feet(position);
         let delta: [f64; 3] = std::array::from_fn(|i| position[i] - from[i]);
         let length2 = delta.iter().map(|v| v * v).sum::<f64>();
         let mut last = 0.;
@@ -126,7 +140,7 @@ impl Follower {
         if self.link_start.is_some() {
             3
         } else if self.index >= self.waypoints.len()
-            || self.position.zip(self.destination).is_some_and(|(p, goal)| distance(p, goal) <= self.arrival_radius)
+            || self.position.is_some_and(|p| self.at_destination(p))
         {
             4
         } else {
@@ -834,6 +848,7 @@ fn follower_set_destination(
     follower.link_start = None;
     follower.checked = None;
     follower.arrival_radius = arrival_radius;
+    follower.root_height = 0.;
     follower.waypoints = Vec::new();
     follower.position = None;
     follower.index = 0;
@@ -879,7 +894,18 @@ fn follower_update(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlu
                 follower.link_start = None;
                 follower.waypoints = Vec::new();
                 follower.index = 0;
-            } else if follower.waypoints != waypoints {
+            } else {
+                // The route is on the floor; Update may track the root.
+                // A link recheck starts at the original entrance, not the
+                // current body position, so retain its calibrated height.
+                if follower.link_start.is_none() {
+                    let offset = position[1] - waypoints[0].position[1];
+                    follower.root_height = if (0.0..=follower.agent.height).contains(&offset) {
+                        offset
+                    } else { 0. };
+                }
+            }
+            if !waypoints.is_empty() && path_status == "Success" && follower.waypoints != waypoints {
                 sweep_start = None;
                 if let Some(i) = follower.link_start.filter(|&i| {
                     waypoints.len() >= 2 && follower.waypoints.get(i..i+2) == waypoints.get(..2)
@@ -1032,6 +1058,7 @@ fn follower_reset(lua: &Lua, ctx: &WorldRef, id: &str, _: MultiValue) -> mlua::R
     let mut state = state.borrow_mut();
     if let Some(follower) = state.followers.get_mut(id) {
         follower.destination = None;
+        follower.root_height = 0.;
         follower.link_start = None;
         follower.checked = None;
         follower.position = None;
@@ -2408,6 +2435,39 @@ mod tests {
         let s = state(&lua);
         assert!(s.borrow().followers.is_empty());
         assert!(s.borrow().navigation_monitor.is_none());
+    }
+
+    #[test]
+    fn navigation_tracks_root_height_without_consuming_other_floors() {
+        let (lua, _) = setup();
+        lua.load(r#"
+            local nav = game:GetService("NavigationService")
+            local floor = Instance.new("Part", workspace)
+            floor.Size, floor.Position, floor.Anchored = Vector3.new(80,2,20), Vector3.new(0,-1,0), true
+            local goal = Vector3.xAxis * 24
+            local f = nav:CreatePathFollower({WaypointSpacing=2, AgentHeight=5})
+            for _, height in {3, 1.5, 0} do
+                local lift = Vector3.yAxis * height
+                f:SetDestination(goal, 0.25)
+                f:Update(lift)
+                f:Update(Vector3.xAxis * 9 + lift)
+                local nextPoint = f:GetNextPosition()
+                assert(nextPoint.X > 9 and nextPoint.X < 13 and nextPoint.Y == 0,
+                    "root height "..height.." stuck at "..tostring(nextPoint))
+                f:Update(Vector3.new(9, 12, 0))
+                f:Update(Vector3.new(18, 12, 0))
+                assert(f:GetNextPosition() == nextPoint, "advanced from another floor")
+                f:Update(nextPoint + lift)
+                f:Update(goal + lift - Vector3.xAxis * 0.125)
+                assert(f.Status.Name == "Arrived" and not f:GetNextPosition())
+            end
+            f:SetDestination(goal)
+            f:Update(Vector3.new(0, 12, 0))
+            local first = f:GetNextPosition()
+            f:Update(Vector3.new(12, 12, 0))
+            assert(f:GetNextPosition() == first, "used out-of-body snap distance as root height")
+        "#).exec().unwrap();
+        assert_eq!(state(&lua).borrow().followers.values().next().unwrap().searches, 4);
     }
 
     #[test]

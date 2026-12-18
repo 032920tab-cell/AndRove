@@ -110,7 +110,7 @@ impl PathStatusKind {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct AgentParameters {
     radius: f64,
-    height: f64,
+    pub(super) height: f64,
     can_jump: bool,
     can_climb: bool,
     waypoint_spacing: f64,
