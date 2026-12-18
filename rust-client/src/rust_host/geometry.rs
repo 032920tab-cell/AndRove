@@ -3930,8 +3930,16 @@ pub(crate) fn sensor_rays<'a>(
                 let rotate = |r: [f64; 9], v: [f64; 3]| {
                     std::array::from_fn(|j| r[j*3]*v[0]+r[j*3+1]*v[1]+r[j*3+2]*v[2])
                 };
-                let into_old = |v| rotate(row.rotation(), mul_t(pose.rot, v));
-                let start = add3(row.pos, into_old(sub3(origin, pose.pos)));
+                // Detailed meshes use fallback rows. Their pose fields can
+                // be empty or left over from before a geometry change.
+                let (old_pos, old_rot) = if row.flags & PREP_POSE != 0 {
+                    (row.pos, row.rotation())
+                } else {
+                    let frame = read_frame(&world::get_property_from_world(&world, pose.id, "CFrame")?)?;
+                    (frame.position, frame.rotation)
+                };
+                let into_old = |v| rotate(old_rot, mul_t(pose.rot, v));
+                let start = add3(old_pos, into_old(sub3(origin, pose.pos)));
                 let limit = hit.as_ref().map_or(length.min(MAX_DISTANCE), |h| h.distance);
                 let RayScan::Clear(candidate) = cast_ray_rows(ctx, &world, root, start,
                     into_old(direction), limit, &cf, &mut work, std::iter::once(row))?
@@ -3939,7 +3947,7 @@ pub(crate) fn sensor_rays<'a>(
                 if let Some(mut candidate) = candidate {
                     if hit.as_ref().is_none_or(|h| candidate.distance < h.distance
                         || (candidate.distance == h.distance && candidate.id < h.id)) {
-                        candidate.normal = rotate(pose.rot, mul_t(row.rotation(), candidate.normal));
+                        candidate.normal = rotate(pose.rot, mul_t(old_rot, candidate.normal));
                         hit = Some(candidate);
                     }
                 }

@@ -785,6 +785,47 @@ mod checks {
     }
 
     #[test]
+    fn moving_mesh_floor_maps_rays_and_normals_from_the_original_frame() {
+        let (lua, ctx, _) = tests::setup_world(vec![]);
+        lua.load(r#"
+            local v = Vector3.new
+            local model = Instance.new("Model")
+            for _, x in {-8,8} do
+                local p = Instance.new("Part", model)
+                p.Size, p.Position = v(8,2,8), v(x,0,0)
+            end
+            deck = game:GetService("GeometryService"):BakeToMeshAsync(model)
+            deck.CFrame = CFrame.new(60,30,10)*CFrame.Angles(math.pi/2,0,0)
+            deck.Parent = workspace
+            root = Instance.new("Part", workspace)
+            root.Size, root.Position = v(1,1,1), v(0,24,0)
+            sensor = Instance.new("ControllerPartSensor", root)
+            sensor.SearchDistance = 5
+        "#).exec().unwrap();
+        let id = |name: &str| world::instance_id(&lua.globals().get::<Value>(name).unwrap()).unwrap();
+        let (sensor, root, deck) = (id("sensor"), id("root"), id("deck"));
+        let mut scene = geometry::SensorScene::default();
+        scene.displaced.insert(&deck);
+        scene.poses.push(geometry::SensorPose {
+            id: &deck, owner: 1, member: 0, pos: [0.,20.,0.],
+            rot: [0.,0.,1., 0.,1.,0., -1.,0.,0.], radius: 13.,
+        });
+        let mut filter = None;
+        for z in [0., -8., 8.] {
+            let hit = probe_at(&ctx, &sensor, "ws", &root, [0.,24.,z], IDENTITY_ROT,
+                Some((&scene, 0, &mut filter, None))).unwrap();
+            if z == 0. {
+                assert!(hit.is_none(), "gap became solid");
+            } else {
+                let (hit, point) = hit.expect("missed moving deck");
+                assert_eq!(hit.id, deck);
+                assert!(len3(sub3(point, [0.,21.,z])) < 1e-5);
+                assert!(len3(sub3(hit.normal, [0.,1.,0.])) < 1e-5);
+            }
+        }
+    }
+
+    #[test]
     fn controller_corner_rejects_blocked_origins_across_static_and_moving_rows() {
         let (lua, ctx, _) = tests::setup_world(vec![]);
         lua.load(r#"
