@@ -73,12 +73,27 @@ fn accelerated_stop(delta: [f64;3], velocity: [f64;3], drop: f64, dt: f64,
         let mut times = [0.; 4];
         (roots(&c, &mut times) > 0).then_some(times[0] * dt)
     };
-    let outer = (distance < max && distance + reach >= max).then(|| hit(max)).flatten();
-    let inner = (min > 0. && distance > min && distance - reach <= min).then(|| hit(min)).flatten();
+    // A launch away from an engaged stop can return to that same
+    // boundary. The root at t=0 is excluded by roots().
+    let radial = dot3(delta, travel);
+    let outer = ((distance < max || (distance == max && radial < 0.)) && distance + reach >= max)
+        .then(|| hit(max)).flatten();
+    let inner = (min > 0. && (distance > min || (distance == min && radial > 0.))
+        && distance - reach <= min).then(|| hit(min)).flatten();
     match (outer, inner) {
         (Some(a), Some(b)) => Some(a.min(b)),
         _ => outer.or(inner),
     }
+}
+
+#[test]
+fn accelerated_stop_separates_grazing_from_short_crossings() {
+    let start = [0., 3., 0.];
+    let speed = [0., 4., 0.];
+    assert_eq!(accelerated_stop(start, speed, -4., 1., 0., 4.), None);
+    let depth = 1e-10;
+    let hit = accelerated_stop(start, speed, -4., 1., 0., 4. - depth).unwrap();
+    assert!((hit - (0.5 - depth.sqrt()/2.)).abs() < 1e-9);
 }
 
 #[test]
@@ -115,8 +130,10 @@ pub(super) fn sweep_steps(
     let launch_speed = len3(speed);
     let mut catch = None;
     let accel = if ma == 0. { -gravity } else if mb == 0. { gravity } else { 0. };
+    let slack = gap > (length * 1e-5).min(1e-5);
+    let releasing = gap == 0. && dot3(delta, speed) < -1e-6 * length;
     if accel != 0. && (matches!(mc.kind, ConstraintKind::Spring { .. })
-        || (matches!(mc.kind, ConstraintKind::Rope { .. }) && gap > (length * 1e-5).min(1e-5))) {
+        || (matches!(mc.kind, ConstraintKind::Rope { .. }) && (slack || releasing))) {
         let (min, factor) = match mc.kind {
             ConstraintKind::Spring { min_length, .. } => (min_length, 1.),
             _ => (0., 0.5),

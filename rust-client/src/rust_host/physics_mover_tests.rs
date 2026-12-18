@@ -12669,6 +12669,11 @@ fn gravity_driven_distance_limits_catch_before_an_unreachable_floor() {
                 step()
                 near(q.Position,start-v(0,1,0),mode.." travel")
                 near(q.AssemblyLinearVelocity,Vector3.zero,mode.." unreachable floor")
+                -- Leave the loaded stop, then return halfway through a frame.
+                q.AssemblyLinearVelocity=v(0,120,0)
+                step()
+                near(q.Position,start-v(0,1,0),mode.." return travel")
+                near(q.AssemblyLinearVelocity,Vector3.zero,mode.." return speed")
             end
             j:Destroy()
         end
