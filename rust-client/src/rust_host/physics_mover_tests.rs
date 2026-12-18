@@ -4716,6 +4716,56 @@ fn long_steps_check_work_before_mutation_and_only_charge_selected_bodies() {
 }
 
 #[test]
+fn manual_pose_batches_include_standalone_kinematic_animation_constraints() {
+    run(r#"
+        local pin, base = body(20)
+        local arm, tip = body(20)
+        pin.Anchored = true
+        local link = Instance.new("AnimationConstraint", pin)
+        link.Attachment0, link.Attachment1 = base, tip
+        link.IsKinematic = true
+        link.Transform = CFrame.new(0,3,0)
+        workspace:StepPhysics(1/60, {p})
+        near(arm.Position, v(20,50,0), "skipped animation")
+        workspace:StepPhysics(1/60, {arm})
+        near(arm.Position, v(20,53,0), "selected animation")
+        base.Position = v(0,1,0)
+        workspace:StepPhysics(1/60, {pin})
+        near(arm.Position, v(20,54,0), "socket edit")
+    "#);
+}
+
+#[test]
+fn manual_pose_batches_preserve_unselected_rigs_and_other_worlds() {
+    run(r#"
+        local preview = Instance.new("WorldModel", workspace)
+        local function rig(scene, x)
+            local pin = Instance.new("Part", scene)
+            pin.Anchored = true
+            pin.Position = v(x,50,0)
+            local arm = Instance.new("Part", scene)
+            arm.Position = pin.Position
+            local motor = Instance.new("Motor6D", pin)
+            motor.Part0, motor.Part1 = pin, arm
+            motor.Transform = CFrame.new(0,3,0)
+            return arm, motor
+        end
+        local a = rig(workspace, 20)
+        local b, motor = rig(workspace, 40)
+        local c = rig(preview, 60)
+        workspace:StepPhysics(1/60, {})
+        assert(a.Position.Y == 50 and b.Position.Y == 50 and c.Position.Y == 50, "empty selection")
+        workspace:StepPhysics(1/60, {a})
+        assert(a.Position.Y == 53 and b.Position.Y == 50 and c.Position.Y == 50, "selected rig")
+        motor.Transform = CFrame.new(0,5,0)
+        workspace:StepPhysics(1/60)
+        assert(b.Position.Y == 55 and c.Position.Y == 50, "pending target overwritten")
+        preview:StepPhysics(1/60)
+        assert(c.Position.Y == 53, "preview target lost")
+    "#);
+}
+
+#[test]
 fn filtered_motor_chain_tracks_splits_and_rejoins_without_stepping_other_rigs() {
     run(r#"
         local function chain(x)

@@ -290,6 +290,26 @@ pub(crate) fn advance_motors(
 }
 
 pub(crate) fn flush(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
+    flush_batch(lua, ctx, None)
+}
+
+pub(crate) fn flush_step(
+    lua: &Lua,
+    ctx: &WorldRef,
+    root: &str,
+    filter: Option<&HashSet<String>>,
+) -> mlua::Result<()> {
+    if filter.is_some_and(HashSet::is_empty) {
+        return Ok(());
+    }
+    flush_batch(lua, ctx, Some((root, filter)))
+}
+
+fn flush_batch(
+    lua: &Lua,
+    ctx: &WorldRef,
+    step: Option<(&str, Option<&HashSet<String>>)>,
+) -> mlua::Result<()> {
     let state = state(lua, ctx)?;
     {
         let s = state.borrow();
@@ -313,6 +333,25 @@ pub(crate) fn flush(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
         if !s.sockets.is_empty() {
             graph.add_socket_targets(ctx, &s.sockets, &mut ids);
             s.sockets.clear();
+        }
+        if let Some((root, filter)) = step {
+            // Preserve deferred targets and their applied-pose markers. A
+            // detached joint has no branch to move and can finish normally.
+            let selected = std::cell::OnceCell::new();
+            s.pending.extend(ids.extract_if(|id| {
+                let Some(edge) = graph.edge(id).filter(|edge| registers_pose(edge)) else {
+                    return false;
+                };
+                let Some(part) = edge.a.as_deref() else { return false };
+                if let Some(parts) = filter {
+                    if !parts.contains(part) && !selected.get_or_init(|| {
+                        graph.selected_rigid_parts(parts.iter().map(String::as_str))
+                    }).contains(part) {
+                        return true;
+                    }
+                }
+                crate::rust_host::joint_graph::world_root(ctx, part).as_deref() != Some(root)
+            }));
         }
         ids
     };
