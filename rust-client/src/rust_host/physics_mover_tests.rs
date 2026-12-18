@@ -2890,6 +2890,39 @@ fn flying_rail_sweep_reaches_floor_on_return_leg() {
 }
 
 #[test]
+fn upward_slider_catches_upper_stop_before_gravity_reverses_motion() {
+    run(r#"
+        p.Anchored=true
+        workspace.Gravity=14400
+        local q,b=body(0)
+        q.Size=v(.25,.25,.25)
+        q.CanCollide=true
+        local ceiling=body(0)
+        ceiling.Size=v(4,.25,4)
+        ceiling.Anchored,ceiling.CanCollide=true,true
+        ceiling.Position=p.Position+v(0,1.5,0)
+        a.CFrame=CFrame.fromMatrix(Vector3.zero,Vector3.yAxis,-Vector3.xAxis)
+        b.CFrame=a.CFrame
+        for _,cls in {"PrismaticConstraint","CylindricalConstraint"} do
+            local j=Instance.new(cls,workspace)
+            j.LimitsEnabled,j.Restitution=true,0
+            for _,rev in {false,true} do
+                j.Attachment0,j.Attachment1=if rev then b else a,if rev then a else b
+                j.LowerLimit,j.UpperLimit=if rev then -.75 else -8,if rev then 8 else .75
+                q.CFrame=p.CFrame
+                q.AssemblyLinearVelocity=v(0,240,0)
+                step()
+                -- At 1/240 the solver moves 180/240 studs and arrests
+                -- the launch. Gravity then acts for the remaining 1/80.
+                near(q.Position,p.Position-v(0,1.5,0),cls.." return position")
+                near(q.AssemblyLinearVelocity,v(0,-180,0),cls.." return speed")
+            end
+            j:Destroy()
+        end
+    "#);
+}
+
+#[test]
 fn gravity_driven_slider_stops_before_floor_in_both_orders() {
     run(r#"
         p.Anchored=true

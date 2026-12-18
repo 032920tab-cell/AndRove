@@ -138,7 +138,19 @@ pub(super) fn crossings(
             incoming + drive.applied_change(incoming, ma + mb, acceleration * h)
         })
     };
-    let rate = driven_rate(dt);
+    // A coasting slider can cross a stop and come back before dt. Check
+    // the outward branch of s(t) = initial*t + acceleration*t² first.
+    let mut horizon = dt;
+    if initial * acceleration < 0. && drive_limits(&mc.kind, station, dt)
+        .is_none_or(|d| d.max_impulse == 0. || d.max_change == 0.)
+    {
+        let peak = -0.5 * initial / acceleration;
+        let distance = if initial > 0. { hi - station } else { station - lo };
+        if peak < dt && 0.5 * initial.abs() * peak >= distance {
+            horizon = peak;
+        }
+    }
+    let rate = driven_rate(horizon);
     if rate == 0. { return; }
     let travel = (if rate > 0. { hi } else { lo }) - station;
     let mut time = travel / rate;
@@ -150,13 +162,13 @@ pub(super) fn crossings(
     if let [Some(i), None] | [None, Some(i)] = ends {
         let body = &bodies[i];
         let extent = len3(body.collision_half()) + len3(sub3(body.center(), body.pos));
-        let motor = rate - (initial + acceleration * dt);
+        let motor = rate - (initial + acceleration * horizon);
         let change = if ends[0].is_some() { -motor } else { motor };
         let mut driven = add3(body.lin_vel, scale3(axis, change));
         // Use the same gravity state as the rail crossing time. Otherwise
         // a flying body's upward sweep and return path can both vanish.
         if !body.humanoid_flying {
-            driven[1] -= gravity * dt;
+            driven[1] -= gravity * horizon;
         }
         let area = Aabb3::from_center_extents(body.center(), [extent; 3])
             .swept(scale3(driven, dt))
@@ -167,7 +179,7 @@ pub(super) fn crossings(
     // A shorter step also shortens the acceleration and impulse budgets.
     // Find the time at which the actual drive first covers the distance.
     if time > 0. && driven_rate(time) != rate {
-        let (mut left, mut right) = (0., dt);
+        let (mut left, mut right) = (0., horizon);
         for _ in 0..32 {
             let mid = (left + right) * 0.5;
             if driven_rate(mid) * mid * rate.signum() >= travel.abs() {
