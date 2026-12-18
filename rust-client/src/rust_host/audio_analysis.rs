@@ -523,7 +523,7 @@ fn mix(
                 let now = store.clock;
                 let m = store.mixer.as_mut().unwrap();
                 let p = &m.players[src];
-                if !p.playing || p.speed <= 0. || gain * p.volume <= 0. {
+                if (!p.playing && p.timeline.is_none()) || p.speed <= 0. || gain * p.volume <= 0. {
                     return Ok(());
                 }
                 let Some(a) = m.assets.get_mut(&p.uri) else {
@@ -536,8 +536,32 @@ fn mix(
                     *complete = false;
                     return Ok(());
                 };
-                let ([start, _], [lo, hi]) = p.bounds(a.duration);
+                let ([start, stop], [lo, hi]) = p.bounds(a.duration);
                 let channel = pcm.channel(pin);
+                if let Some(history) = &p.timeline {
+                    let index = |time: f64| ((time * RATE).round() - first).clamp(0., len as f64) as usize;
+                    let playing = p.playing.then_some(Span {
+                        start: history.since,
+                        end: now,
+                        position: history.position,
+                    });
+                    for span in history.spans.iter().chain(playing.iter()) {
+                        let left = index(span.start);
+                        let right = index(span.end);
+                        let boundary = if span.position >= hi { stop } else { hi };
+                        for (i, sample) in dest[left..right].iter_mut().enumerate() {
+                            let elapsed = (first + (left+i) as f64 - (span.start * RATE).round()) / RATE;
+                            let mut at = span.position + elapsed * p.speed;
+                            if p.looping && at >= boundary && hi > lo {
+                                at = lo + (at - boundary).rem_euclid(hi - lo);
+                            }
+                            if at >= start && at < stop {
+                                *sample += pcm.channel_at(at, channel) * gain * p.volume;
+                            }
+                        }
+                    }
+                    return Ok(());
+                }
                 for (i, sample) in dest.iter_mut().enumerate() {
                     let mut at = p.position - ((len - i) as f64 / RATE) * p.speed;
                     if p.looping && p.loops > 0 && at < lo {

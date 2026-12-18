@@ -146,8 +146,22 @@ struct Action {
     id: u64,
     play: bool,
 }
+// Only scheduled transitions need a timeline. Keep transport coordinates,
+// not PCM, for the analyzer's 100 ms incremental replay horizon.
+struct Span {
+    start: f64,
+    end: f64,
+    position: f64,
+}
+#[derive(Default)]
+struct Timeline {
+    since: f64,
+    position: f64,
+    spans: std::collections::VecDeque<Span>,
+}
 #[derive(Default)]
 struct Player {
+    timeline: Option<Box<Timeline>>,
     uri: String,
     position: f64,
     playing: bool,
@@ -219,11 +233,36 @@ impl Player {
         while self.actions.last().is_some_and(|a| a.at <= end) {
             let action = self.actions.pop().unwrap();
             let instant = action.at.max(at);
+            let history = self.timeline.get_or_insert_with(|| Box::new(Timeline {
+                since: at,
+                position: self.position,
+                ..Default::default()
+            }));
+            if self.playing && len > 0. && self.speed > 0. && instant > history.since {
+                if history.spans.len() == 512 {
+                    history.spans.pop_front();
+                }
+                history.spans.push_back(Span {
+                    start: history.since,
+                    end: instant,
+                    position: history.position,
+                });
+            }
+            history.since = instant;
             self.advance(instant - at, len, events);
             self.command(action.play, len);
+            self.timeline.as_mut().unwrap().position = self.position;
             at = instant;
         }
         self.advance(end - at, len, events);
+        if let Some(history) = &mut self.timeline {
+            while history.spans.front().is_some_and(|span| span.end <= end - 0.1) {
+                history.spans.pop_front();
+            }
+            if history.since <= end - 0.1 && history.spans.is_empty() && self.actions.is_empty() {
+                self.timeline = None;
+            }
+        }
     }
 }
 #[derive(Default)]
@@ -259,6 +298,9 @@ pub(super) fn storage_bytes(lua: &Lua, mixer: Option<&Mixer>) -> usize {
     }
     for (id, player) in &m.players {
         bytes += id.capacity() + player.uri.capacity() + player.actions.capacity() * size_of::<Action>();
+        if let Some(history) = &player.timeline {
+            bytes += size_of::<Timeline>() + history.spans.capacity() * size_of::<Span>();
+        }
     }
     bytes + pcm_bytes + m.window.as_ref().map_or(0, |w| w.storage_bytes())
         + m.dynamics.capacity() * size_of::<analysis::Cursor>()
@@ -374,12 +416,21 @@ fn command(
         let aid = m.next_id;
         ret = Value::Number(aid as f64);
         if at > now {
+            if p.playing && p.timeline.is_none() {
+                p.timeline = Some(Box::new(Timeline {
+                    since: now,
+                    position: p.position,
+                    ..Default::default()
+                }));
+            }
             let index = p.actions.partition_point(|a| a.at > at);
             p.actions.insert(index, Action { at, id: aid, play });
         } else {
+            p.timeline = None;
             p.command(play, len);
         }
     } else {
+        p.timeline = None;
         p.command(play, len);
     }
     let changed = was != p.active();
@@ -485,6 +536,9 @@ fn setter(lua: &Lua, ctx: &WorldRef, id: &str, key: &str, value: Value) -> mlua:
     let mixer = store.mixer.as_mut().unwrap();
     mixer.invalidate_windows();
     let p = mixer.players.get_mut(id).unwrap();
+    if matches!(key, "TimePosition" | "PlaybackSpeed" | "Looping" | "PlaybackRegion" | "LoopRegion") {
+        p.timeline = None;
+    }
     if key == "TimePosition" {
         p.position = raw.as_f64().unwrap();
     }
@@ -697,7 +751,7 @@ pub(super) fn step(lua: &Lua, ctx: &WorldRef, elapsed: f64) -> mlua::Result<()> 
                 }
             }
         }
-        if p.ready && !p.playing && p.actions.is_empty() {
+        if p.ready && !p.playing && p.actions.is_empty() && p.timeline.is_none() {
             continue;
         }
         let asset = m.assets.get(&p.uri);
@@ -716,7 +770,7 @@ pub(super) fn step(lua: &Lua, ctx: &WorldRef, elapsed: f64) -> mlua::Result<()> 
                 p.command(true, len);
             }
         }
-        if !p.playing && p.actions.is_empty() {
+        if !p.playing && p.actions.is_empty() && p.timeline.is_none() {
             continue;
         }
         p.tick(start, end, len, &mut events);

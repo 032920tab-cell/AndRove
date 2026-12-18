@@ -1325,6 +1325,64 @@ fn recording_roundtrips_pcm_and_rejects_upstream_device_input() {
 }
 
 #[test]
+fn scheduled_loop_meter_matches_recording_across_ticks() {
+    let (lua,ctx,_) = setup();
+    lua.load(r#"
+        rec=Instance.new("AudioRecorder",audio)
+        meter=Instance.new("AudioAnalyzer",audio)
+        for _,node in {rec,meter} do
+            local w=Instance.new("Wire",audio)
+            w.SourceInstance,w.TargetInstance=p,node
+        end
+        p.Looping=true
+        p.LoopRegion=NumberRange.new(4/48000,12/48000)
+        local now=audio:GetMixerTime()
+        p:Play(now+64/48000)
+        p:Stop(now+800/48000)
+        rec:RecordAsync()
+    "#).exec().unwrap();
+    for _ in 0..4 {
+        super::super::step(&lua,&ctx,256./RATE).unwrap();
+    }
+    let rms=lua.load("return meter.RmsLevel").eval::<f64>().unwrap();
+    assert!(rms>0.3);
+    recording::visit_samples(&lua,|pcm| {
+        let energy=pcm.samples.iter().map(|v| (*v as f64/32768.).powi(2)).sum::<f64>();
+        assert!((rms-(energy/1024.).sqrt()).abs()<0.0001);
+    });
+}
+
+#[test]
+fn analyzer_matches_recording_for_scheduled_gaps_inside_one_window() {
+    let (lua,ctx,_) = setup();
+    lua.load(r#"
+        rec=Instance.new("AudioRecorder",audio)
+        meter=Instance.new("AudioAnalyzer",audio)
+        for _,node in {rec,meter} do
+            local w=Instance.new("Wire",audio)
+            w.SourceInstance,w.TargetInstance=p,node
+        end
+        local now=audio:GetMixerTime()
+        p:Play(now+128/48000)
+        p:Stop(now+384/48000)
+        p:Play(now+640/48000)
+        p:Stop(now+896/48000)
+        rec:RecordAsync()
+    "#).exec().unwrap();
+    for (frames, audible) in [(1024,512),(256,384),(768,0)] {
+        super::super::step(&lua,&ctx,frames as f64/RATE).unwrap();
+        let rms=lua.load("return meter.RmsLevel").eval::<f64>().unwrap();
+        let expected=(audible as f64/1024./8.).sqrt();
+        assert!((rms-expected).abs()<0.0001,"{rms} vs {expected}");
+        recording::visit_samples(&lua,|pcm| {
+            let window=&pcm.samples[pcm.samples.len()-1024..];
+            let energy=window.iter().map(|v| (*v as f64/32768.).powi(2)).sum::<f64>();
+            assert!((rms-(energy/1024.).sqrt()).abs()<0.0001);
+        });
+    }
+}
+
+#[test]
 fn scheduled_recording_preserves_silence_and_sample_boundaries() {
     let (lua,ctx,s)=setup();
     lua.load(r#"
