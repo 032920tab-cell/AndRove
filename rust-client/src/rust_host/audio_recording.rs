@@ -377,6 +377,7 @@ pub(in crate::rust_host::playback) fn record(
             continue;
         }
         let histories = &mut take.histories;
+        analysis::Renderer::align_histories(&inputs, histories);
         let mut renderer = analysis::Renderer::default();
         let pcm = Rc::get_mut(take.samples.as_mut().unwrap())
             .ok_or_else(|| err("Recording is already in use"))?;

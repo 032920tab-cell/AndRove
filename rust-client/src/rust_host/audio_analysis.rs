@@ -46,6 +46,14 @@ pub(super) enum Route {
     End(String, f64, Vec<filter::Stage>, bool),
 }
 impl Route {
+    fn history_id(&self) -> Option<&str> {
+        match self {
+            Self::Begin => None,
+            Self::Source(_, _, stages, _) if stages.is_empty() => None,
+            Self::Source(id, ..) | Self::End(id, ..) => Some(id),
+        }
+    }
+
     pub(super) fn stages(&self) -> &[filter::Stage] {
         match self {
             Self::Begin => &[],
@@ -289,6 +297,29 @@ pub(super) struct Renderer {
     scratch: Vec<f64>,
 }
 impl Renderer {
+    // An emitter going silent changes the number of upstream routes. Move
+    // existing delay lines with their effects, not with their old indices.
+    // Repeated pulls of the same node retain independent histories in order.
+    pub(super) fn align_histories(routes: &[Route], histories: &mut Vec<filter::History>) {
+        if histories.is_empty() || histories.iter().zip(routes).all(|(h, route)| {
+            h.source() == route.history_id().unwrap_or_default()
+        }) {
+            return;
+        }
+        let mut old = HashMap::<String, Vec<filter::History>>::new();
+        for history in histories.drain(..).rev() {
+            if !history.source().is_empty() {
+                old.entry(history.source().to_owned()).or_default().push(history);
+            }
+        }
+        for (i, route) in routes.iter().enumerate() {
+            if let Some(history) = route.history_id().and_then(|id| old.get_mut(id)).and_then(Vec::pop) {
+                histories.resize_with(i, Default::default);
+                histories.push(history);
+            }
+        }
+    }
+
     pub(super) fn mix(
         &mut self,
         routes: &[Route],
@@ -458,6 +489,7 @@ fn mix(
     let mut prior = None;
     if let Some(c) = previous {
         histories = c.histories;
+        Renderer::align_histories(&inputs, &mut histories);
         prior = Some(c.window);
     }
     Renderer::default().mix(

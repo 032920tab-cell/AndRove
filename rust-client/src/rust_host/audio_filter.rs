@@ -314,6 +314,10 @@ pub(super) struct History {
 }
 
 impl History {
+    pub(super) fn source(&self) -> &str {
+        &self.source
+    }
+
     pub(super) fn storage_bytes(&self) -> usize {
         self.source.capacity()
             + self.room.as_ref().map_or(0, |r| {

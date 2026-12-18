@@ -545,6 +545,52 @@ fn chorus_and_flanger_record_the_same_modulation_as_analyzer() {
 }
 
 #[test]
+fn listener_echo_survives_animated_emitter_leaving_and_reentering_range() {
+    let (lua, ctx, _) = setup();
+    lua.load(r#"
+        local host=Instance.new("Part",workspace)
+        host.Anchored=true
+        bone=Instance.new("Bone",host)
+        local emitter=Instance.new("AudioEmitter",bone)
+        emitter:SetDistanceAttenuation({[0]=1,[4]=0})
+        local listener=Instance.new("AudioListener",host)
+        local echo=Instance.new("AudioEcho",audio)
+        echo.DelayTime=.05;echo.Feedback=.5;echo.DryLevel=-80;echo.WetLevel=0
+        rec=Instance.new("AudioRecorder",audio)
+        local function wire(s,t)
+            local w=Instance.new("Wire",audio)
+            w.SourceInstance=s;w.TargetInstance=t
+            assert(w.Connected)
+        end
+        analyzer=Instance.new("AudioAnalyzer",audio)
+        wire(p,emitter);wire(listener,echo);wire(echo,rec);wire(echo,analyzer)
+        rec:RecordAsync()
+        p:Play()
+    "#).exec().unwrap();
+    let tick = |expected: f64| {
+        super::super::step(&lua, &ctx, 0.05).unwrap();
+        let peak = lua.load("return analyzer.PeakLevel").eval::<f64>().unwrap();
+        assert!((peak-expected).abs()<0.001, "{peak} vs {expected}");
+    };
+    tick(0.);
+    lua.load("bone.Transform=CFrame.new(8,0,0)").exec().unwrap();
+    tick(0.5);
+    lua.load("bone.Transform=CFrame.identity;p:Stop()").exec().unwrap();
+    tick(0.25);
+    lua.load("rec:Stop()").exec().unwrap();
+    let mut checked = false;
+    recording::visit_samples(&lua, |pcm| {
+        assert_eq!(pcm.samples.len(), 7200);
+        for (i, expected) in [2, 16384, 8192].into_iter().enumerate() {
+            let actual = pcm.samples[i*2400+8];
+            assert!(actual.abs_diff(expected)<=2, "segment {i}: {actual} vs {expected}");
+        }
+        checked = true;
+    });
+    assert!(checked);
+}
+
+#[test]
 fn echo_repeats_after_stop_and_releases_recording_history() {
     let (lua, ctx, _) = setup();
     lua.load(r#"
