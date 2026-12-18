@@ -28,10 +28,16 @@ pub(crate) fn character_target(ctx: &world::WorldRef, id: &str, part: &str,
 }
 
 impl Drive {
-    pub(super) fn predicted_spin(&self, rot: &[f64; 9]) -> Option<([f64; 3], f64)> {
+    pub(super) fn predicted_spin(&self, ctx: &world::WorldRef, rot: &[f64; 9]) -> Option<([f64; 3], f64)> {
         let Limit::Magnitude(max) = self.limit else { return None };
-        if self.frame.reaction_part().is_some() {
-            return None;
+        if let Some(part) = self.frame.reaction_part() {
+            // A fixed reference carries the reaction without accelerating.
+            // A free reference needs the coupled angular solve instead.
+            let anchored = |id: &str| read_bool(ctx, id, "Anchored") == Some(true);
+            if !anchored(part) && !geometry::mass_assembly_members(ctx, part).ok()?
+                .iter().any(|member| anchored(member)) {
+                return None;
+            }
         }
         let target = add3(mul_mat_vec(&self.frame.basis(rot), self.target), self.frame.support_velocity());
         target.iter().all(|v| v.is_finite() && v.abs() <= 1e6).then_some((target, max))

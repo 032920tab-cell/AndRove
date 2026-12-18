@@ -42,6 +42,39 @@ fn runtime() -> (Lua, WorldRef) {
 }
 
 #[test]
+fn reaction_spin_follows_fixed_support_and_weld_release() {
+    let (lua, world) = runtime();
+    crate::rust_host::geometry::install(&lua, &world).unwrap();
+    lua.load(r#"
+        local root=game:GetService("Players").LocalPlayer.Character.HumanoidRootPart
+        support=Instance.new("Part",workspace)
+        support.Anchored=true
+        local wall=Instance.new("Part",workspace)
+        wall.Anchored=true
+        pin=Instance.new("WeldConstraint",wall)
+        pin.Enabled=false
+        pin.Part0,pin.Part1=wall,support
+        motor=Instance.new("AngularVelocity",root)
+        motor.Attachment0=Instance.new("Attachment",root)
+        motor.Attachment1=Instance.new("Attachment",support)
+        motor.Attachment1.CFrame=CFrame.fromMatrix(Vector3.zero,Vector3.yAxis,-Vector3.xAxis)
+        motor.RelativeTo=Enum.ActuatorRelativeTo.Attachment1
+        motor.ReactionTorqueEnabled=true
+        motor.AngularVelocity=Vector3.xAxis*6
+        motor.MaxTorque=math.huge
+    "#).exec().unwrap();
+    for (edit, speed) in [("",6.), ("support.AssemblyAngularVelocity=Vector3.yAxis*2",8.),
+        ("support.AssemblyAngularVelocity=Vector3.zero; support.Anchored=false",0.),
+        ("pin.Enabled=true",6.), ("pin:Destroy()",0.), ("motor.ReactionTorqueEnabled=false",6.)] {
+        lua.load(edit).exec().unwrap();
+        super::refresh_movers(&lua, &world).unwrap();
+        let w=world.borrow();
+        let last=w.effects["movement_intents"].as_array().unwrap().last().unwrap();
+        assert_eq!(last["motor_spin"],json!([0.,speed,0.]),"{edit}: {last}");
+    }
+}
+
+#[test]
 fn finite_motor_cost_tracks_welded_mass_and_torque() {
     let (lua, world) = runtime();
     crate::rust_host::geometry::install(&lua, &world).unwrap();
