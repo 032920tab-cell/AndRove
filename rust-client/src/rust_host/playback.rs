@@ -502,6 +502,7 @@ impl TweenHandle {
             state.destroyed = true;
             (state.world.clone(), state.id.clone())
         };
+        world.borrow().debris.forget_playback(lua, Rc::as_ptr(&self.state) as usize);
         let fired = playback_event(lua, &world, &id, "Destroying", vec![]);
         super::signals::cleanup_instance(lua, &world, &id)?;
         fired
@@ -3195,16 +3196,18 @@ fn stop_track(lua: &Lua, s: &TrackHandle, fade: Option<f64>) -> mlua::Result<()>
     Ok(())
 }
 
-pub(super) fn playback_live(target: &AnyUserData, ctx: Option<&WorldRef>) -> bool {
+pub(super) fn playback_key(target: &AnyUserData, ctx: Option<&WorldRef>) -> Option<usize> {
     if let Ok(handle) = target.borrow::<TweenHandle>() {
         let s = handle.state.borrow();
-        return !s.destroyed && ctx.is_none_or(|w| Rc::ptr_eq(w, &s.world));
+        return (!s.destroyed && ctx.is_none_or(|w| Rc::ptr_eq(w, &s.world)))
+            .then_some(Rc::as_ptr(&handle.state) as usize);
     }
     if let Ok(handle) = target.borrow::<TrackHandle>() {
         let s = handle.state.borrow();
-        return !s.destroyed && ctx.is_none_or(|w| Rc::ptr_eq(w, &s.world));
+        return (!s.destroyed && ctx.is_none_or(|w| Rc::ptr_eq(w, &s.world)))
+            .then_some(Rc::as_ptr(&handle.state) as usize);
     }
-    false
+    None
 }
 
 pub(super) fn destroy_playback(lua: &Lua, target: &AnyUserData) -> mlua::Result<()> {
@@ -3233,6 +3236,7 @@ fn destroy_track(lua: &Lua, handle: &TrackHandle, (): ()) -> mlua::Result<()> {
         store.tracks.retain(|track| !Rc::ptr_eq(track, &handle.state));
         shrink_vec(&mut store.tracks);
     }
+    ctx.borrow().debris.forget_playback(lua, Rc::as_ptr(&handle.state) as usize);
     let fired = playback_event(lua, &ctx, &id, "Destroying", vec![]);
     super::signals::cleanup_instance(lua, &ctx, &id)?;
     if emote {
@@ -4792,6 +4796,7 @@ fn advance_tracks(
         // loading or paused at speed zero. Do not advance an orphaned clock.
         if !t.world.borrow().nodes.is_live(&t.animator) {
             t.destroyed = true;
+            t.world.borrow().debris.forget_playback(lua, Rc::as_ptr(track) as usize);
             t.finish(lua)?;
             playback_event(lua, &t.world, &t.id, "Destroying", vec![])?;
             if t.emote {

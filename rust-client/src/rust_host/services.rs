@@ -75,22 +75,22 @@ const CORE_GUI_ALL_KNOWN_TYPES: &[&str] = &[
 enum DebrisTarget {
     Node(String),
     // Keep the handle until expiry, but never keep an Actor VM alive.
-    Playback(mlua::WeakLua, mlua::AnyUserData),
+    Playback(mlua::WeakLua, mlua::AnyUserData, usize),
 }
 
 impl DebrisTarget {
     fn live(&self, world: &world::World) -> bool {
         match self {
             Self::Node(id) => world.nodes.is_live(id),
-            Self::Playback(owner, handle) => owner.try_upgrade()
-                .is_some_and(|_vm| super::playback::playback_live(handle, None)),
+            Self::Playback(owner, handle, _) => owner.try_upgrade()
+                .is_some_and(|_vm| super::playback::playback_key(handle, None).is_some()),
         }
     }
 
     fn destroy(self, lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
         match self {
             Self::Node(id) => world::destroy_instance(lua, ctx, &id),
-            Self::Playback(owner, handle) => match owner.try_upgrade() {
+            Self::Playback(owner, handle, _) => match owner.try_upgrade() {
                 Some(vm) => super::playback::destroy_playback(&vm, &handle),
                 None => Ok(()),
             },
@@ -134,12 +134,25 @@ impl Debris {
 
     pub(super) fn forget(&self, id: &str) {
         if self.actor { return; }
+        self.remove_matching(|target| matches!(target, DebrisTarget::Node(key) if key == id));
+    }
+
+    // Playback IDs are VM-local. Match the owning VM and the underlying
+    // state, without borrowing userdata during a destruction callback.
+    pub(super) fn forget_playback(&self, lua: &Lua, key: usize) {
+        let owner = lua.weak();
+        self.remove_matching(|target| matches!(target, DebrisTarget::Playback(vm, _, k)
+            if *k == key && vm == &owner));
+    }
+
+    fn remove_matching(&self, matches_target: impl Fn(&DebrisTarget) -> bool) {
         let mut queue = self.queue.borrow_mut();
+        if queue.items.is_empty() && queue.evicted.is_empty() { return; }
         let mut removed_first = false;
         let old_len = queue.items.len();
         let first = queue.next;
         queue.items.retain(|item| {
-            if !matches!(&item.target, DebrisTarget::Node(key) if key == id) { return true; }
+            if !matches_target(&item.target) { return true; }
             removed_first |= Some(item.deadline) == first;
             false
         });
@@ -149,7 +162,7 @@ impl Debris {
         if removed_first {
             queue.next = queue.items.iter().map(|item| item.deadline).min();
         }
-        queue.evicted.retain(|pending| !matches!(pending, DebrisTarget::Node(key) if key == id));
+        queue.evicted.retain(|pending| !matches_target(pending));
         if queue.items.is_empty() && queue.evicted.is_empty() {
             *queue = DebrisQueue::default();
         }
@@ -1278,10 +1291,10 @@ fn debris_add_item(
     }
     let target = match item {
         Value::UserData(handle) if super::playback::is_playback_instance(handle) => {
-            if !super::playback::playback_live(handle, Some(ctx)) {
+            let Some(key) = super::playback::playback_key(handle, Some(ctx)) else {
                 return Ok(MultiValue::new());
-            }
-            DebrisTarget::Playback(lua.weak(), handle.clone())
+            };
+            DebrisTarget::Playback(lua.weak(), handle.clone(), key)
         }
         _ => {
             let item_id = world::instance_id(item)

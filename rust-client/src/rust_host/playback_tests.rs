@@ -3088,6 +3088,38 @@ fn replicated_track_animations_are_released_with_their_slot() {
 }
 
 #[test]
+fn debris_releases_long_playback_timers_on_early_destruction() -> mlua::Result<()> {
+    let (lua, ctx) = animation_content_test_world("", "");
+    let next = || ctx.borrow().debris.next_deadline(Instant::now());
+    lua.load(r#"
+        debris = game:GetService("Debris")
+        weak = setmetatable({}, {__mode="v"})
+        local tween = game:GetService("TweenService"):Create(workspace, TweenInfo.new(), {})
+        weak[1] = tween
+        debris:AddItem(tween, 600)
+        debris:AddItem(tween, 900)
+        track = animator:LoadAnimation(workspace.IncomingAnimation)
+        debris:AddItem(track, 1800)
+    "#).exec()?;
+    let first = next().unwrap();
+    lua.load("weak[1]:Destroy()").exec()?;
+    assert!(next().unwrap() > first, "old tween timer still scheduled");
+    lua.gc_collect()?;
+    lua.gc_collect()?;
+    lua.load("assert(weak[1] == nil); debris:AddItem(track, 0)").exec()?;
+    super::super::services::tick(&lua, &ctx)?;
+    assert!(next().is_none(), "later track timer survived early expiry");
+    lua.load(r#"
+        local other = animator:LoadAnimation(workspace.IncomingAnimation)
+        debris:AddItem(other, 300)
+        rig:Destroy()
+    "#).exec()?;
+    step(&lua, &ctx, 0.01)?;
+    assert!(next().is_none(), "removed animator retained a scheduled track");
+    Ok(())
+}
+
+#[test]
 fn debris_playback_expiry_keeps_handles_and_destroys_each_object_once() -> mlua::Result<()> {
     let (lua, ctx) = animation_content_test_world("", "");
     let scheduler = Rc::new(RefCell::new(super::super::scheduler::Scheduler::new()));
