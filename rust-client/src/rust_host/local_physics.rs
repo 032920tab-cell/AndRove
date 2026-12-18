@@ -4865,13 +4865,15 @@ fn run_simulation(
             character_id = scan.characters.get(cid.as_str()).copied();
             let settings = physics_walk::Settings::read(ctx, &hid, cur_state, gravity);
             let walking = matches!(cur_state, 3 | 4 | 5 | 7 | 8 | 12)
-                && (combined_movers.iter().all(|m| matches!(m, MoverSpec::BodyVelocity { .. })
-                        || matches!(m, MoverSpec::LinearVelocity(d)
-                        if d.frame.reference_part().is_none_or(|part| !component().any(|m| m == part))
-                            && d.walker_drive(&root_rot, mass).is_some()))
-                    || combined_movers.iter().all(|m| matches!(m,
-                        MoverSpec::Force { force, frame, location: None }
-                            if frame.fixed_world() && force[0] == 0. && force[2] == 0.)))
+                && combined_movers.iter().all(|m| match m {
+                    MoverSpec::BodyVelocity { .. } => true,
+                    MoverSpec::LinearVelocity(d) =>
+                        d.frame.reference_part().is_none_or(|part| !component().any(|m| m == part))
+                            && d.walker_drive(&root_rot, mass).is_some(),
+                    MoverSpec::Force { force, frame, location: None } =>
+                        frame.fixed_world() && force[0] == 0. && force[2] == 0.,
+                    _ => false,
+                })
                 && settings.enabled && !settings.stopped;
             let can_swim = walking && water.is_some() && settings.enabled_states & (1 << 4) != 0;
             let move_finished: Option<(u64, bool)>;
@@ -4987,6 +4989,10 @@ fn run_simulation(
                         settings.params, vel, state, ctrl.sliding && jump_v.is_none(), settings.enabled_states & (1 << 12) != 0,
                     );
                     gait.motion.state_enabled = settings.enabled_states;
+                    gait.vertical_accel = combined_movers.iter().filter_map(|m| match m {
+                        MoverSpec::Force { force, .. } => Some(force[1]),
+                        _ => None,
+                    }).sum::<f64>() / mass;
                     gait.goal_feet = root_half[1] + foot_clearance;
                     if state == 12 { gait.grip = ctrl.grip; }
                     gait.base = ctrl.floor_velocity;
@@ -5406,7 +5412,7 @@ fn run_simulation(
             if body.movers.is_empty() { continue; }
             let drive_gravity = if walk.can_swim && water.as_ref().is_some_and(|w| {
                 physics_water::deep_enough(walk.motion.state as i32, w.depth(ctx, body.pos, body.half_size))
-            }) { 0. } else { gravity };
+            }) { 0. } else { gravity } - walk.vertical_accel;
             for mover in &body.movers {
                 let MoverSpec::LinearVelocity(d) = mover else { continue };
                 d.ramp_times(body, &assemblies, drive_gravity, |time| {

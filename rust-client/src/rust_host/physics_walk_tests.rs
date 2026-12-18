@@ -2650,6 +2650,37 @@ fn falling_ceiling_hits_at_constant_relative_speed() {
 }
 
 #[test]
+fn vertical_force_and_line_drive_share_the_same_external_acceleration() {
+    for vertical in [false, true] {
+        for reverse in [false, true] {
+            run(&format!(r#"
+                workspace.Gravity=100
+                root.CFrame=CFrame.new(0,10,0)
+                local f=Instance.new("BodyForce")
+                f.Force=Vector3.yAxis*root.AssemblyMass*60
+                local d=Instance.new("LinearVelocity")
+                d.Attachment0=Instance.new("Attachment",root)
+                d.RelativeTo=Enum.ActuatorRelativeTo.World
+                d.VelocityConstraintMode=Enum.VelocityConstraintMode.Line
+                d.LineDirection=if {vertical} then Vector3.yAxis else Vector3.xAxis
+                d.LineVelocity=6
+                d.ForceLimitsEnabled=true
+                d.MaxForce=100*root.AssemblyMass
+                if {reverse} then d.Parent=root end
+                f.Parent=root
+                d.Parent=root
+                h:Move(Vector3.zAxis,false)
+                steps(12)
+                local goal=if {vertical} then v(0,10.9,3.2) else v(1.02,9.2,3.2)
+                local speed=if {vertical} then v(0,6,16) else v(6,-8,16)
+                assert((root.Position-goal).Magnitude<.001,tostring(root.Position))
+                assert((root.AssemblyLinearVelocity-speed).Magnitude<.001,tostring(root.AssemblyLinearVelocity))
+            "#));
+        }
+    }
+}
+
+#[test]
 fn centered_vertical_forces_preserve_walking_and_integrate_net_weight() {
     for legacy in [false, true] {
         run(&format!(r#"

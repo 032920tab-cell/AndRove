@@ -502,6 +502,7 @@ pub(super) struct Walk {
     pub(super) moving_point: Option<[f64; 3]>,
     pub(super) coasting: bool,
     pub(super) arc_bend: f64,
+    pub(super) vertical_accel: f64,
 }
 
 /// Sample once before applying control. Use borrowed values for local rigs;
@@ -569,7 +570,8 @@ impl Walk {
     // A braking motor curves the path downward too, but its acceleration
     // does not cancel against gravity on a freely falling obstacle.
     pub(super) fn gravity_arc(&self) -> bool {
-        self.arc_bend < 0. && (self.input.mover_max_accel.is_none() || self.input.mover_axes.vertical_free())
+        self.arc_bend < 0. && self.vertical_accel == 0.
+            && (self.input.mover_max_accel.is_none() || self.input.mover_axes.vertical_free())
     }
 
     pub(super) fn new(
@@ -620,6 +622,7 @@ impl Walk {
             moving_point: None,
             coasting: false,
             arc_bend: 0.,
+            vertical_accel: 0.,
         }
     }
 
@@ -782,13 +785,8 @@ impl Nearby<'_> {
         // the load. Reconstruct its velocity change for the capsule sweep,
         // without applying the same impulse a second time.
         let mut drive = None;
-        let mut vertical_force = 0.;
         for mover in &asm.movers {
             let next = match mover {
-                MoverSpec::Force { force, .. } => {
-                    vertical_force += force[1];
-                    continue;
-                }
                 MoverSpec::LinearVelocity(d) => {
                     let Some(next) = d.walker_drive(&asm.rot, asm.mass) else { continue };
                     next
@@ -800,7 +798,7 @@ impl Nearby<'_> {
                     let caps = std::array::from_fn(|i| {
                         let mut cap = max_force[i].max(0.) / asm.mass;
                         if p * h < asm.mass {
-                            let free = if i == 1 { asm.freefall_y } else { walk.motion.velocity[i] };
+                            let free = if i == 1 { asm.freefall_y + walk.vertical_accel * h } else { walk.motion.velocity[i] };
                             cap = cap.min((velocity[i] - free).abs() * p / asm.mass);
                         }
                         cap.is_finite().then_some(cap)
@@ -822,7 +820,7 @@ impl Nearby<'_> {
         let force_only = drive.is_none() && !asm.movers.is_empty();
         if force_only {
             drive = Some(((asm.lin_vel, motion::MoverAxes::Line([0., 1., 0.])),
-                Some(motion::MoverLimit::Magnitude(vertical_force.abs() / asm.mass))));
+                Some(motion::MoverLimit::Magnitude(walk.vertical_accel.abs()))));
         }
         let mut swim_stroke = walk.input.mover_velocity;
         let solved_velocity = asm.lin_vel;
@@ -1033,12 +1031,14 @@ impl Nearby<'_> {
                     driven.no_gravity = true;
                     driven.keep_velocity = true;
                 }
-                if force_only {
-                    // A constant force has no target speed. Passing the
-                    // endpoint to a servo can brake early on a falling arc.
+                if walk.vertical_accel != 0. {
+                    // Apply the external force before the servo spends its
+                    // own budget, even if the drive controls another axis.
                     params.gravity = if driven.no_gravity { 0. } else { params.gravity }
-                        - vertical_force / asm.mass;
+                        - walk.vertical_accel;
                     driven.no_gravity = false;
+                }
+                if force_only {
                     driven.mover_velocity = None;
                     driven.mover_max_accel = None;
                 }
@@ -1128,7 +1128,7 @@ impl Nearby<'_> {
         let m = &walk.motion;
         // Only an uninterrupted ballistic step can be rewound as one arc.
         // A roof, stroke, speed cap or landing may have changed the path.
-        let lift = walk.input.mover_max_accel.is_some();
+        let lift = walk.input.mover_max_accel.is_some() || walk.vertical_accel != 0.;
         let bend = if lift { 0.5 * (m.velocity[1] - asm.lin_vel[1]) * h }
             else { -0.5 * walk.params.gravity * h * h };
         walk.arc_bend = if !m.grounded
