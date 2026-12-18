@@ -33,6 +33,38 @@ fn advance(lua: &Lua, world: &WorldRef, pool: &SharedTableRegistry) -> Json {
 }
 
 #[test]
+fn actor_fixed_bindings_use_one_clock_across_rotating_slices() {
+    let (lua, world, pool) = setup();
+    lua.load(r#"
+        for _, actor in {workspace.worker, workspace.other} do
+            run_on_actor(actor, [[
+                local run = game:GetService("RunService")
+                _G.sim, _G.anim, _G.elapsed = 0, 0, 0
+                run:BindToSimulationParallel(function(dt)
+                    assert(isparallel() and math.abs(dt - 1/60) < 1e-8)
+                    _G.sim += 1
+                end)
+                run:BindToAnimation(function(dt)
+                    assert(not isparallel() and math.abs(dt - 1/30) < 1e-8)
+                    _G.anim += 1
+                end, Enum.StepFrequency.Hz30)
+                run.Heartbeat:Connect(function(dt) _G.elapsed += dt end)
+            ]])
+        end
+    "#).exec().unwrap();
+    let read = |id| with_actor(&lua, id, |vm, _, _| {
+        vm.load("return _G.sim, _G.anim, _G.elapsed").eval::<(i64, i64, f64)>()
+    }).unwrap().unwrap();
+    for dt in [1./120., 1./30., 1./120., 1./60.] {
+        step_with_received(&lua, &world, &pool, Duration::from_millis(100), &[], Some(dt)).unwrap();
+        assert_eq!(read("worker"), read("other"));
+    }
+    let (sim, anim, elapsed) = read("worker");
+    assert_eq!((sim, anim), (4, 2));
+    assert!((elapsed - 1./15.).abs() < 1e-8);
+}
+
+#[test]
 fn catalog_source_below_actor_causes_automatic_vm_startup() {
     let snapshot = json!({
         "version":1,"sequence":0,
@@ -1016,7 +1048,7 @@ fn bench_actor_vm_memory_and_sync() {
         world.borrow_mut().effects.clear();
         let rows: Vec<&Json> = actions.iter().collect();
         let t = std::time::Instant::now();
-        step_with_received(&lua, &world, &pool, Duration::from_millis(50), &rows).unwrap();
+        step_with_received(&lua, &world, &pool, Duration::from_millis(50), &rows, None).unwrap();
         sync += t.elapsed();
     }
     let steady = heap();

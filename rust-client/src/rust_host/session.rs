@@ -1054,6 +1054,7 @@ impl Vm {
             &pool,
             actor_budget,
             received_changes,
+            Some(elapsed),
         )
         .map_err(|e| e.to_string())?;
         self.stage_timings.entry("actors").or_default().observe(stage);

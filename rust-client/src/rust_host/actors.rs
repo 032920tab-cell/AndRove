@@ -229,7 +229,6 @@ struct ActorVm {
     jobs: HashMap<u64, ScriptJob>,
     next_job: u64,
     started: Instant,
-    last_step: Instant,
     last_synced_root_mutation_cursor: usize,
     output: String,
     task_errors: Vec<String>,
@@ -237,6 +236,7 @@ struct ActorVm {
 
 #[derive(Default)]
 pub struct ActorRuntime {
+    last_frame: Option<Instant>,
     stage_timings: std::collections::BTreeMap<&'static str, crate::stage_timing::StageTiming>,
     actors: HashMap<String, Rc<RefCell<ActorVm>>>,
     actor_order: Vec<String>,
@@ -1375,7 +1375,6 @@ impl ActorVm {
             jobs: HashMap::new(),
             next_job: 1,
             started,
-            last_step: started,
             last_synced_root_mutation_cursor: initial_cursor,
             output: String::new(),
             task_errors: Vec::new(),
@@ -1445,10 +1444,8 @@ impl ActorVm {
         Ok(true)
     }
 
-    fn advance(&mut self, budget: Duration) -> Result<Json> {
+    fn advance(&mut self, budget: Duration, elapsed: f64) -> Result<Json> {
         let now = Instant::now();
-        let elapsed = now.duration_since(self.last_step).as_secs_f64();
-        self.last_step = now;
         super::services::tick(&self.lua, &self.world)?;
         super::service_requests::tick(&self.lua, &self.world)?;
         super::input::step(&self.lua, &self.world, now, self.started)?;
@@ -2220,7 +2217,7 @@ pub fn step(
     shared_tables: &SharedTableRegistry,
     budget: Duration,
 ) -> Result<Json> {
-    step_with_received(root_lua, root_world, shared_tables, budget, &[])
+    step_with_received(root_lua, root_world, shared_tables, budget, &[], None)
 }
 
 pub(super) fn step_with_received(
@@ -2229,8 +2226,16 @@ pub(super) fn step_with_received(
     shared_tables: &SharedTableRegistry,
     budget: Duration,
     received_changes: &[&Json],
+    frame_elapsed: Option<f64>,
 ) -> Result<Json> {
     let runtime = runtime_ref(root_lua)?;
+    // A rotating slice order changes when each VM runs, not how much
+    // simulation time it should observe. Standalone pumps share one clock.
+    let now = Instant::now();
+    let previous = runtime.borrow_mut().last_frame.replace(now);
+    let elapsed = frame_elapsed.unwrap_or_else(|| {
+        previous.map_or(0., |last| now.duration_since(last).as_secs_f64())
+    });
     {
         let world = root_world.borrow();
         let mut guard = runtime.borrow_mut();
@@ -2503,7 +2508,7 @@ pub(super) fn step_with_received(
             super::movement::remaining_intents(root_lua,root_world));
         let slice = per_vm_slice.saturating_add(carry);
         let advance_started = Instant::now();
-        let mut status = actor.borrow_mut().advance(slice)?;
+        let mut status = actor.borrow_mut().advance(slice, elapsed)?;
         carry = slice.saturating_sub(advance_started.elapsed());
         let has_movement=status["movement_intents"].as_array().is_some_and(|rows|!rows.is_empty());
         let mut movement_trace=super::actor_shadow::MergeReport::default();
