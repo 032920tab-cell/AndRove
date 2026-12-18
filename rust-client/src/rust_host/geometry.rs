@@ -6133,67 +6133,15 @@ fn no_collision_constraints(
     if !world::is_a(ctx, id, "BasePart") {
         return Err(err("GetNoCollisionConstraints requires a BasePart"));
     }
-    let found: Vec<String> = {
-        let world = ctx.borrow();
-        let mut root = Some(id.to_owned());
-        let mut worldroot = None;
-        while let Some(cur) = root {
-            if world.nodes.class_name(&cur).is_some_and(|c| {
-                c == "Workspace"
-                    || c == "WorldModel"
-                    || world::class_chain(c)
-                        .iter()
-                        .any(|base| base == "Workspace" || base == "WorldModel")
-            }) {
-                worldroot = Some(cur);
-                break;
-            }
-            root = world.nodes.parent(&cur).flatten();
-        }
-        let mut found = Vec::new();
-        if let Some(worldroot) = worldroot {
-            if world.nodes.len() > MAX_CANDIDATES {
-                return Err(err("ray query geometry work limit exceeded"));
-            }
-            let mut membership = std::collections::HashMap::new();
-            let mut root_work = 0usize;
-            for cid in world.nodes.matching_class_ids(|c| {
-                c == "NoCollisionConstraint"
-                    || world::class_chain(c)
-                        .iter()
-                        .any(|b| b == "NoCollisionConstraint")
-            }) {
-                if cid == worldroot
-                    || !in_root_fast(&world, cid, &worldroot, &mut membership, &mut root_work)?
-                {
-                    continue;
-                }
-                let enabled = world::get_property_from_world(&world, cid, "Enabled").ok();
-                let a = world::get_property_from_world(&world, cid, "Part0")
-                    .ok()
-                    .and_then(|v| v.get("$ref").and_then(Json::as_str).map(ToOwned::to_owned));
-                let b = world::get_property_from_world(&world, cid, "Part1")
-                    .ok()
-                    .and_then(|v| v.get("$ref").and_then(Json::as_str).map(ToOwned::to_owned));
-                if a.as_deref() != Some(id) && b.as_deref() != Some(id) {
-                    continue;
-                }
-                if a.is_none() || b.is_none() {
-                    return Err(err("NoCollisionConstraint endpoint is unavailable"));
-                }
-                let enabled = enabled
-                    .and_then(|v| v.as_bool())
-                    .ok_or_else(|| err("NoCollisionConstraint.Enabled is unavailable"))?;
-                if enabled {
-                    found.push(cid.to_owned());
-                }
-            }
-            if found.len() > 1 {
-                found.sort_unstable();
-            }
-        }
-        found
+    let w = ctx.borrow();
+    let root = super::joint_graph::world_root(ctx, id);
+    let mut found = match root.as_deref() {
+        Some(root) => super::joint_graph::registered_exclusions(&w, root, id, None)
+            .map(str::to_owned).collect::<Vec<_>>(),
+        None => Vec::new(),
     };
+    drop(w);
+    found.sort_unstable();
     let t = lua.create_table_with_capacity(found.len(), 0)?;
     for (i, id) in found.iter().enumerate() {
         t.raw_set(i + 1, world::instance(lua, ctx, id)?)?

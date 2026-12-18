@@ -1810,6 +1810,27 @@ pub(super) fn world_root(ctx: &WorldRef, id: &str) -> Option<String> {
     None
 }
 
+// Both public queries use the solver's registration rule: two distinct
+// live parts and the enabled constraint must share a simulation root.
+pub(super) fn registered_exclusions<'a>(
+    w: &'a world::World, root: &'a str, id: &'a str, other: Option<&'a str>,
+) -> impl Iterator<Item = &'a str> {
+    w.nodes.live_class_ids("NoCollisionConstraint").into_iter().filter(move |&cid| {
+        let Ok(first) = property_in_world(w, cid, "Part0") else { return false };
+        let Some(a) = first["$ref"].as_str() else { return false };
+        if a != id && other.is_some_and(|target| target != a) { return false; }
+        let Ok(second) = property_in_world(w, cid, "Part1") else { return false };
+        let Some(b) = second["$ref"].as_str() else { return false };
+        let peer = if a == id { b } else if b == id { a } else { return false };
+        if peer == id || other.is_some_and(|target| target != peer)
+            || property_in_world(w, cid, "Enabled").is_ok_and(|v| v == false)
+        { return false; }
+        // CanCollideWith has already validated its second endpoint.
+        let in_root = |node| container_in(w, node, false).ok().flatten().as_deref() == Some(root);
+        in_root(cid) && (other.is_some() || (is_a_in(w, peer, "BasePart") && in_root(peer)))
+    })
+}
+
 pub(crate) fn can_collide_with(
     lua: &Lua,
     ctx: &WorldRef,
@@ -1852,44 +1873,7 @@ pub(crate) fn can_collide_with(
     if !can_collide(id)? || !can_collide(&other)? {
         return Ok(MultiValue::from_vec(vec![Value::Boolean(false)]));
     }
-    let blocked_by_ncc = {
-        let w = ctx.borrow();
-        let mut blocked = false;
-        for cid in w.nodes.matching_class_ids(|c| {
-            c == "NoCollisionConstraint"
-                || world::class_chain(c)
-                    .iter()
-                    .any(|b| b == "NoCollisionConstraint")
-        }) {
-            if !w.nodes.is_live(cid) || w.nodes.live_parent(cid).is_none() {
-                continue;
-            }
-            let enabled = property_in_world(&w, cid, "Enabled")
-                .ok()
-                .and_then(|v| v.as_bool())
-                .unwrap_or(true);
-            if !enabled {
-                continue;
-            }
-            // Resolve ancestry only for a matching pair. A detached folder
-            // or a different WorldModel cannot disable collisions here.
-            let Ok(first) = property_in_world(&w, cid, "Part0") else { continue };
-            let expected = match first["$ref"].as_str() {
-                Some(part) if part == id => other.as_str(),
-                Some(part) if part == other => id,
-                _ => continue,
-            };
-            if property_in_world(&w, cid, "Part1")
-                .is_ok_and(|v| v["$ref"].as_str() == Some(expected))
-                && container_in(&w, cid, false).ok().flatten().as_deref() == Some(root.as_str())
-            {
-                blocked = true;
-                break;
-            }
-        }
-        blocked
-    };
-    if blocked_by_ncc {
+    if registered_exclusions(&ctx.borrow(), &root, id, Some(&other)).next().is_some() {
         return Ok(MultiValue::from_vec(vec![Value::Boolean(false)]));
     }
     let group_of = |part_id: &str| {
@@ -2737,6 +2721,25 @@ mod graph_cache_tests {
             local c = workspace.C
             local ncc = workspace.Rig.NCC
 
+            local function checkRegistered(expected)
+                for _, part in {a,b} do
+                    local list = part:GetNoCollisionConstraints()
+                    assert(#list == (if expected then 1 else 0), part.Name.." count "..#list)
+                    if expected then assert(list[1] == ncc) end
+                end
+            end
+            checkRegistered(true)
+            local pending = Instance.new("NoCollisionConstraint",workspace)
+            pending.Part0 = a
+            checkRegistered(true)
+            pending.Part1 = a
+            checkRegistered(true)
+            pending.Part1 = b
+            assert(#a:GetNoCollisionConstraints() == 2 and #b:GetNoCollisionConstraints() == 2)
+            pending.Enabled = false
+            checkRegistered(true)
+            pending:Destroy()
+
             -- GetJoints includes NoCollisionConstraint without treating it as a rigid edge or touching part
             local aj = a:GetJoints()
             assert(#aj == 1 and aj[1] == ncc)
@@ -2761,11 +2764,16 @@ mod graph_cache_tests {
             ncc.Parent = holder
             assert(not a:CanCollideWith(b))
             holder.Parent = preview
+            checkRegistered(false)
             assert(a:CanCollideWith(b) and b:CanCollideWith(a), "foreign constraint")
             holder.Parent = nil
             assert(a:CanCollideWith(b), "detached constraint")
             holder.Parent = workspace
             assert(not a:CanCollideWith(b), "restored constraint")
+            b.Parent = preview
+            checkRegistered(false)
+            b.Parent = workspace.Rig
+            checkRegistered(true)
             ncc.Parent = workspace.Rig
             holder:Destroy()
             preview:Destroy()

@@ -1435,6 +1435,18 @@ impl NodeMap {
         }
         out
     }
+    /// Borrow live IDs from records, releasing the class index before
+    /// callers resolve properties or perform nested class queries.
+    pub(in crate::rust_host) fn live_class_ids(&self, class: &str) -> Vec<&str> {
+        let mut tracked = self.tracked_classes.borrow_mut();
+        self.track_classes(&mut tracked, &[class]);
+        tracked[class].iter().filter_map(|key| {
+            let id: &str = key.as_ref();
+            let entry = self.records.find(self.hashes.hash_one(id), |e| e.id() == id)?;
+            (!entry.destroyed()).then(|| entry.id())
+        }).collect()
+    }
+
     /// Inspect retained data, including destroyed nodes still held by scripts.
     /// A plain function cannot reenter the map and expand the borrowed overlay.
     pub(in crate::rust_host) fn visit_resident_data<T: 'static>(
