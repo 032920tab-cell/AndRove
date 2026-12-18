@@ -11406,6 +11406,38 @@ fn slack_rope_checks_the_arc_and_not_the_unconstrained_path() {
 }
 
 #[test]
+fn falling_orbit_hits_a_stationary_obstacle_below_the_initial_sweep() {
+    run(r#"
+        workspace.Gravity=64800
+        local q,b=body(4)
+        local post=body(0)
+        post.Anchored=true
+        for _,part in {p,q,post} do
+            part.Size=v(.3,.3,.3)
+            part.Shape=Enum.PartType.Ball
+            part.CanCollide=true
+        end
+        local center=v(2,50,0)
+        -- Three quarters of the step: 1.35 radians around a center
+        -- that has fallen 5.0625 studs, well outside the initial plane.
+        post.Position=center+v(2*math.cos(1.35),-5.0625,2*math.sin(1.35))
+        for _,cls in {"RodConstraint","RopeConstraint"} do
+            local j=Instance.new(cls,workspace)
+            j.Length=4
+            for _,reverse in {false,true} do
+                j.Attachment0,j.Attachment1=if reverse then b else a,if reverse then a else b
+                p.CFrame,q.CFrame=CFrame.new(0,50,0),CFrame.new(4,50,0)
+                p.AssemblyLinearVelocity,q.AssemblyLinearVelocity=v(0,0,-216),v(0,0,216)
+                step()
+                local vy=(p.AssemblyLinearVelocity.Y+q.AssemblyLinearVelocity.Y)/2
+                assert(vy>-1079,cls.." missed falling arc: "..vy)
+            end
+            j:Destroy()
+        end
+    "#);
+}
+
+#[test]
 fn fast_orbit_hits_a_post_on_the_arc_outside_the_endpoint_chord() {
     run(r#"
         p.Anchored=true

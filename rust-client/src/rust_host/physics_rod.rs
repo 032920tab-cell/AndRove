@@ -64,6 +64,15 @@ pub(super) fn sweep_steps(
     }
     let angle = len3(cross3(delta, speed)) * dt / (length * length);
     let drift = scale3(add3(scale3(v, mb), scale3(u, ma)), dt / (ma + mb));
+    // With two free ends gravity moves the orbit's center, not its
+    // relative angle. Bound both the tangent and the accelerated path,
+    // including upward launches that reverse before the end of the step.
+    let free_pair = ma > 0. && mb > 0.;
+    let mut translation = Aabb3::from_center_extents([0.; 3], [0.; 3]).swept(drift);
+    if free_pair {
+        let factor = if matches!(mc.kind, ConstraintKind::Spring { .. }) { 1. } else { 0.5 };
+        translation = translation.swept([0., -gravity * dt * dt * factor, 0.]);
+    }
     let mut required = 0;
     for (end, inverse) in ends.into_iter().zip([ma, mb]) {
         let Some(i) = end else { continue };
@@ -79,12 +88,14 @@ pub(super) fn sweep_steps(
         let reach = if catch.is_some() {
             len3(speed) * dt * inverse / (ma + mb)
         } else { angle.min(2.) * radius } + extent;
-        let area = Aabb3::from_center_extents(bob.center(), [reach; 3]).swept(drift);
+        let mut area = Aabb3::from_center_extents(bob.center(), [reach; 3]);
+        area.min = add3(area.min, translation.min);
+        area.max = add3(area.max, translation.max);
         // A small anchor inside the orbit should not subdivide the whole
         // world. Keep candidates on the chord: those need subdivision too
         // to avoid reporting a collision through the empty interior.
         let inner = if matches!(mc.kind, ConstraintKind::Rod { .. }) {
-            let turn = angle + gravity.abs() * dt * dt / length;
+            let turn = if free_pair { angle } else { angle + gravity.abs() * dt * dt / length };
             radius * (1. - turn * turn / 8.) - extent - TOUCH_MARGIN
         } else { 0. };
         let origin = add3(p, scale3(delta, ma / (ma + mb)));
@@ -94,8 +105,8 @@ pub(super) fn sweep_steps(
             // Bound the farthest corner in the translating orbit frame.
             let mut far2 = 0.;
             for k in 0..3 {
-                let lo = bounds.min[k] - origin[k] - drift[k].max(0.);
-                let hi = bounds.max[k] - origin[k] - drift[k].min(0.);
+                let lo = bounds.min[k] - origin[k] - translation.max[k];
+                let hi = bounds.max[k] - origin[k] - translation.min[k];
                 far2 += (lo * lo).max(hi * hi);
             }
             far2 >= inner * inner
