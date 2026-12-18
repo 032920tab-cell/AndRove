@@ -138,6 +138,7 @@ enum Mode {
         stand: f64,
         lift: f64,
         acceleration_limit: f64,
+        braking_limit: f64,
         traction: Traction,
     },
 }
@@ -409,21 +410,16 @@ impl Drive {
             } else {
                 // AccelerationTime is measured to the requested speed;
                 // DecelerationTime is measured from full speed to rest.
-                let (target, time) = if speed == 0. {
-                    // No walking speed to ramp from. Let contact traction
-                    // alone bring the root to rest relative to its support.
-                    (0., 0.)
-                } else if input == [0.; 3] {
-                    (speed, prop("DecelerationTime", 0.))
-                } else {
-                    (speed * len3(input), prop("AccelerationTime", 0.))
+                let rate = |target: f64, time: f64| {
+                    if time > 0. && target > 0. { target / time } else { f64::INFINITY }
                 };
                 Mode::Ground {
                     contact,
                     offset: prop("GroundOffset", 1.),
                     stand: prop("StandForce", 10000.),
                     lift: prop("StandSpeed", 100.),
-                    acceleration_limit: if time > 0. { target / time } else { f64::INFINITY },
+                    acceleration_limit: rate(speed * len3(input), prop("AccelerationTime", 0.)),
+                    braking_limit: rate(speed, prop("DecelerationTime", 0.)),
                     traction,
                 }
             }
@@ -640,6 +636,7 @@ impl Drive {
                 stand,
                 lift,
                 acceleration_limit,
+                braking_limit,
                 ref traction,
             } => {
                 let Some(Contact {
@@ -664,12 +661,29 @@ impl Drive {
                 if gap + approach * h < -tolerance {
                     return;
                 }
-                let limit = acceleration_limit * h;
-                let grip = traction.coefficient * stand * h / b.mass;
-                let mut change = bounded(
-                    sub3(desired, plane(relative, up)),
-                    limit.min(grip),
-                );
+                let current = plane(relative, up);
+                let grip_rate = traction.coefficient * stand / b.mass;
+                let grip = grip_rate * h;
+                let accel = acceleration_limit.min(grip_rate);
+                let brake = braking_limit.min(grip_rate);
+                let delta = sub3(desired, current);
+                let limit = if accel == brake {
+                    accel * h
+                } else if dot3(current, desired) < 0. {
+                    // Split the turn at the minimum speed along the velocity
+                    // change. A reversal can brake to zero mid-substep.
+                    let distance = -dot3(current, delta) / len3(delta);
+                    if distance >= brake * h {
+                        brake * h
+                    } else {
+                        distance + accel * (h - distance / brake)
+                    }
+                } else if dot3(current, current) > dot3(desired, desired) {
+                    brake * h
+                } else {
+                    accel * h
+                };
+                let mut change = bounded(delta, limit);
                 if gap < -tolerance {
                     // The solver advances position using the updated velocity.
                     // Only the post-contact fraction contributes belt travel.
@@ -678,7 +692,7 @@ impl Drive {
                 }
                 // Predict the floor height under the next footprint, so
                 // climbing a ramp does not lag a full substep behind it.
-                let lateral = add3(plane(relative, up), change);
+                let lateral = add3(current, change);
                 let slope_rate = -dot3(lateral, normal) / alignment;
                 // For a crossing, gap/h consumes the distance to contact.
                 // While lifting, only gravity can brake the ascent.
@@ -1023,6 +1037,30 @@ mod checks {
             p.AssemblyLinearVelocity=v(-3,0,0)
             workspace:StepPhysics(.1)
             assert(math.abs(p.AssemblyLinearVelocity.X+3)<.001)
+        "#)
+    }
+
+    #[test]
+    fn partial_release_and_reversal_brake_relative_to_the_floor() {
+        run(r#"
+            m.ActiveController=g
+            g.AccelerationTime=1
+            g.DecelerationTime=.25
+            local function step(t, expected)
+                workspace:StepPhysics(t)
+                assert(math.abs(p.AssemblyLinearVelocity.X-expected)<.002,
+                    tostring(p.AssemblyLinearVelocity).." vs "..expected)
+            end
+            for _, belt in {0,4} do
+                workspace.Baseplate.AssemblyLinearVelocity=v(belt,0,0)
+                p.AssemblyLinearVelocity=v(belt+6,0,0)
+                m.MovingDirection=v(.125,0,0)
+                step(.125,belt+3)
+                step(.125,belt+.75)
+                m.MovingDirection=v(-.5,0,0)
+                step(.125,belt-.28125)
+                step(.125,belt-.65625)
+            end
         "#)
     }
 
