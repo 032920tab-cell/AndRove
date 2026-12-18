@@ -563,7 +563,10 @@ fn fields(ctx: &WorldRef, id: &str, root: &str) -> mlua::Result<Vec<Field>> {
     Ok(out)
 }
 
-fn scaled(base: &Json, field: &Field, ratio: f64, origin: Option<[f64; 3]>) -> mlua::Result<Json> {
+fn scaled(
+    base: &Json, field: &Field, target: f64, at_scale: f64, origin: Option<[f64; 3]>,
+) -> mlua::Result<Json> {
+    let ratio = (target / at_scale).powf(field.exponent);
     if !ratio.is_finite() || ratio <= 0. {
         return Err(err("scaled ratio must be positive and finite"));
     }
@@ -619,7 +622,15 @@ fn scaled(base: &Json, field: &Field, ratio: f64, origin: Option<[f64; 3]>) -> m
                 cf.p.map(|v| v * ratio)
             } else {
                 let p = origin.ok_or_else(|| err("missing world scale origin"))?;
-                std::array::from_fn(|i| p[i] + (cf.p[i] - p[i]) * ratio)
+                // Near unity, add just the change to the original position.
+                // Subtracting a distant pivot and adding it back can erase
+                // all local spacing. Compute the delta before division too.
+                if (0.5..=2.).contains(&ratio) {
+                    let delta = (target - at_scale) / at_scale;
+                    std::array::from_fn(|i| (cf.p[i] - p[i]).mul_add(delta, cf.p[i]))
+                } else {
+                    std::array::from_fn(|i| (cf.p[i] - p[i]).mul_add(ratio, p[i]))
+                }
             };
             Frame::from_cf(&cf.value())?;
             Ok(cf.json())
@@ -779,7 +790,8 @@ fn apply(
             let next = scaled(
                 base,
                 &field,
-                (target / at_scale).powf(field.exponent),
+                target,
+                at_scale,
                 origin,
             )?;
             // A positive ratio can still underflow when multiplied by an

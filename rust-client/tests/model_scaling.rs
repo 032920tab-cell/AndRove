@@ -71,6 +71,37 @@ fn automatic_and_explicit_pivots_scale_bounds() {
 "#);
 }
 #[test]
+fn tiny_scale_changes_preserve_offsets_from_distant_pivots() {
+    run(r#"
+ local far=2^60
+ m.WorldPivot=CFrame.new(far,-far,far)
+ local child=Instance.new("Model",m)
+ child.WorldPivot=CFrame.new(257,-259,261)
+ local a=part(child,CFrame.new(258,-260,262))
+ local b=part(child,CFrame.new(265,-264,267))
+ local original=child:GetExtentsSize()
+ for _,delta in {2^-52,-2^-53} do
+    m:ScaleTo(1+delta)
+    local shift=Vector3.new(-far*delta,far*delta,-far*delta)
+    same(a.Position,Vector3.new(258,-260,262)+shift)
+    same(b.Position,Vector3.new(265,-264,267)+shift)
+    same(child.WorldPivot.Position,Vector3.new(257,-259,261)+shift)
+    same(child:GetExtentsSize(),original)
+    m:ScaleTo(1)
+    assert(a.Position==Vector3.new(258,-260,262))
+ end
+ -- A rounded target/current quotient also loses the relative change.
+ local other=Instance.new("Model",workspace)
+ other.WorldPivot=m.WorldPivot
+ other:ScaleTo(3)
+ local c=part(other,CFrame.new(171,-172,173))
+ other:ScaleTo(3+2^-51)
+ same(c.Position,Vector3.new(171-512/3,-172+512/3,173-512/3))
+ other:ScaleTo(3)
+ assert(c.Position==Vector3.new(171,-172,173))
+"#);
+}
+#[test]
 fn nested_models_and_edited_added_removed_parts_rebase() {
     run(r#"
  m.WorldPivot=CFrame.new();local n=Instance.new("Model",m);n.WorldPivot=CFrame.new(3,0,0)
