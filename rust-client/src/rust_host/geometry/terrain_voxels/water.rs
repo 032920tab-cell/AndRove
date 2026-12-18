@@ -750,7 +750,12 @@ pub(crate) fn sample_bounds(
         // budget requires it. Avoid sorting those cells every physics step.
         // Count both sources in the work bound, even when every local cell
         // replaces a snapshot cell.
-        let limit = if lake.is_some() && !aligned && local_cost <= 4096 {
+        // Wide aligned lakes can exceed the per-cell budget even for a
+        // single flat sheet. Use bounded row runs there too, preserving
+        // narrow shores and subtracting local edits before sampling.
+        let use_runs = lake.is_some() && local_cost <= 4096
+            && (!aligned || cost > if grid.is_some() { 8192 } else { 4096 });
+        let limit = if use_runs {
             262_144
         } else if lake.is_some() && grid.is_some() {
             8192
@@ -768,7 +773,7 @@ pub(crate) fn sample_bounds(
             && (2..=limit).contains(&cost)
             && tanks.is_empty()
         {
-            compact = if let (Some((l, ranges)), false) = (&lake, aligned) {
+            compact = if let (Some((l, ranges)), true) = (&lake, use_runs) {
                 water_runs(l, ranges.clone()).and_then(|source| {
                     let Some(grid) = grid else {
                         let mut slabs = source;
