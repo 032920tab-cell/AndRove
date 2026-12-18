@@ -469,22 +469,36 @@ pub(super) fn update_vehicle(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
         // Stick and pedals belong to the same controller. Preserve the
         // other pads' held inputs so a slot handoff needs no new press.
         let active = s.gamepads.first_key_value();
-        let down = |key: &str| i32::from(s.contacts.values().any(|c| {
-            c.driving && c.key == key && (c.input_type == "Keyboard"
-                || active.is_some_and(|(&slot, _)| gamepads::slot(&c.input_type) == Some(slot)))
-        }));
-        let keys = [
-            down("W").max(down("Up")) - down("S").max(down("Down")),
-            down("D") - down("A"),
-        ];
+        let mut throttle = KeyAxis::default();
+        let mut steering = KeyAxis::default();
+        let mut pedals = KeyAxis::default();
+        let mut arrows = KeyAxis::default();
+        for c in s.contacts.values().filter(|c| c.driving) {
+            if c.input_type == "Keyboard" {
+                match c.key.as_str() {
+                    "W" | "Up" => throttle.positive = true,
+                    "S" | "Down" => throttle.negative = true,
+                    "D" => steering.positive = true,
+                    "A" => steering.negative = true,
+                    "Right" => arrows.positive = true,
+                    "Left" => arrows.negative = true,
+                    _ => {}
+                }
+            } else if active.is_some_and(|(&slot, _)| gamepads::slot(&c.input_type) == Some(slot)) {
+                match c.key.as_str() {
+                    "ButtonR2" => pedals.positive = true,
+                    "ButtonL2" => pedals.negative = true,
+                    _ => {}
+                }
+            }
+        }
         // VehicleController applies digital pedal and steering actions
         // on top of the current movement vector, not as analog pressure.
-        let extra = [down("ButtonR2") - down("ButtonL2"), down("Right") - down("Left")];
-        let stick = movement_stick(active.map(|(_, pad)| pad));
-        let next = std::array::from_fn(|i| {
-            let axis = if keys[i] == 0 { stick[i] } else { keys[i] as f64 };
-            (axis + extra[i] as f64).clamp(-1., 1.)
-        });
+        let [y,x] = movement_stick(active.map(|(_, pad)| pad));
+        let next = [
+            (throttle.resolve(y) + pedals.resolve(0.)).clamp(-1.,1.),
+            (steering.resolve(x) + arrows.resolve(0.)).clamp(-1.,1.),
+        ];
         if next == v.applied { return Ok(()); }
         let v = s.vehicle.as_mut().unwrap();
         (v.seat.clone(), std::mem::replace(&mut v.applied, next), next)
@@ -545,6 +559,25 @@ fn controller_method(lua: &Lua, id: &str, args: MultiValue, method: &str) -> mlu
     Ok(MultiValue::new())
 }
 
+#[derive(Default)]
+struct KeyAxis {
+    positive: bool,
+    negative: bool,
+}
+
+impl KeyAxis {
+    fn resolve(&self, analog: f64) -> f64 {
+        // Opposing keys explicitly request neutral. Only an idle keyboard
+        // hands the axis back to the current stick position.
+        match (self.positive, self.negative) {
+            (true, true) => 0.,
+            (true, false) => 1.,
+            (false, true) => -1.,
+            (false, false) => analog,
+        }
+    }
+}
+
 fn stick_active([x,y]: [f64;2]) -> bool {
     x*x + y*y > 0.2*0.2
 }
@@ -561,14 +594,18 @@ pub(super) fn skateboard_axes(lua: &Lua) -> [f64; 2] {
     let Ok(input) = state(lua) else { return [0.; 2] };
     let input = input.borrow();
     let stick = movement_stick(input.gamepads.first_key_value().map(|(_, pad)| pad));
-    let down = |key: &str| input.contacts.values().any(|c| c.driving && c.key == key);
-    let axis = |plus, minus, analog: f64| match (down(plus), down(minus)) {
-        (true, true) => 0.,
-        (true, false) => 1.,
-        (false, true) => -1.,
-        (false, false) => analog.clamp(-1., 1.),
-    };
-    [axis("W", "S", stick[0]), axis("D", "A", stick[1])]
+    let mut throttle = KeyAxis::default();
+    let mut steering = KeyAxis::default();
+    for c in input.contacts.values().filter(|c| c.driving) {
+        match c.key.as_str() {
+            "W" => throttle.positive = true,
+            "S" => throttle.negative = true,
+            "D" => steering.positive = true,
+            "A" => steering.negative = true,
+            _ => {}
+        }
+    }
+    [throttle.resolve(stick[0]), steering.resolve(stick[1])].map(|v| v.clamp(-1.,1.))
 }
 
 fn modifier_down(lua: &Lua, _: &WorldRef, _: &str, args: MultiValue) -> mlua::Result<MultiValue> {

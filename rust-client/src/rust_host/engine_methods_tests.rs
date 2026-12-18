@@ -106,6 +106,25 @@ fn vehicle_gamepad_priority_deadzone_and_reconnect() -> Result<()> {
     stick("Gamepad4",0.5,0.75)?;
     stick("Gamepad8",-1.,-1.)?;
     lua.load("axes(.5,.75)").exec()?;
+    input::update_capabilities(&lua,&json!({"KeyboardEnabled":true}))?;
+    let key = |name:&str,phase:&str| input::action(&lua,&ctx,&json!([{
+        "input_type":"Keyboard","key_code":name,"phase":phase
+    }]));
+    key("W","begin")?;
+    key("Up","begin")?;
+    key("S","begin")?;
+    lua.load("axes(.5,0)").exec()?;
+    key("W","end")?;
+    key("A","begin")?;
+    key("D","begin")?;
+    stick("Gamepad4",-0.25,-0.5)?;
+    lua.load("axes(0,0)").exec()?;
+    key("S","end")?;
+    key("A","end")?;
+    lua.load("axes(1,1)").exec()?;
+    key("D","end")?;
+    key("Up","end")?;
+    lua.load("axes(-.25,-.5)").exec()?;
     input::action(&lua,&ctx,&json!([{"input_type":"Gamepad2","key_code":"ButtonX","phase":"begin"}]))?;
     lua.load("axes(0,0)").exec()?;
     stick("Gamepad2",-0.5,0.25)?;
