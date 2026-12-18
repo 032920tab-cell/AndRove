@@ -1129,6 +1129,13 @@ type WaterSolid = Vec<Vec<V3>>;
 
 fn split_water(solid: WaterSolid, axis: usize, level: f64, work: &mut usize)
     -> mlua::Result<[WaterSolid;2]> {
+    let mut normal=[0.;3];
+    normal[axis]=1.;
+    split_water_plane(solid,normal,level,axis,work)
+}
+
+fn split_water_plane(solid: WaterSolid, normal: V3, level: f64, axis: usize, work: &mut usize)
+    -> mlua::Result<[WaterSolid;2]> {
     let mut sides = [Vec::new(),Vec::new()];
     let mut rim = Vec::new();
     for face in solid {
@@ -1136,11 +1143,11 @@ fn split_water(solid: WaterSolid, axis: usize, level: f64, work: &mut usize)
         let mut parts = [Vec::new(),Vec::new()];
         let mut prev = *face.last().unwrap();
         for point in face {
-            let a = prev[axis]-level;
-            let b = point[axis]-level;
+            let a = dot3(prev,normal)-level;
+            let b = dot3(point,normal)-level;
             if (a<0. && b>0.) || (a>0. && b<0.) {
                 let mut p = add3(prev,scale3(sub3(point,prev),a/(a-b)));
-                p[axis]=level;
+                p[axis]+=(level-dot3(p,normal))/normal[axis];
                 rim.push(p);
                 for part in &mut parts { part.push(p); }
             }
@@ -1167,30 +1174,98 @@ fn split_water(solid: WaterSolid, axis: usize, level: f64, work: &mut usize)
     Ok(sides)
 }
 
-fn subtract_water_cells(target: &mut Body,cells: &[[i32;3]],work: &mut usize) -> mlua::Result<bool> {
-    if cells.is_empty() { return Ok(true); }
-    let Geometry::Mesh(mesh) = &target.geometry else { return Ok(true) };
+// Within the sweep envelope a closed mesh has constant membership between
+// its face planes. Split there, then classify one interior point per piece.
+// Unlike a single hull this preserves reentrant shores and enclosed air.
+fn local_water_solids(target: &Body, mesh: &Mesh, query: Bounds, work: &mut usize)
+    -> mlua::Result<Vec<WaterSolid>> {
+    let low: V3=std::array::from_fn(|i| target.bounds.low[i].max(query.low[i]-0.001));
+    let high: V3=std::array::from_fn(|i| target.bounds.high[i].min(query.high[i]+0.001));
+    if (0..3).any(|i| low[i]>=high[i]) { return Ok(Vec::new()); }
+    let bounds=Bounds { low, high };
+    let corner=|mask: usize| std::array::from_fn(|i| if mask & (1<<i)==0 { low[i] } else { high[i] });
+    let solid=[[0,1,3,2],[4,5,7,6],[0,1,5,4],[2,3,7,6],[0,2,6,4],[1,3,7,5]]
+        .map(|face| face.map(corner).to_vec()).to_vec();
+    let mut pieces=vec![solid];
+    charge(work,mesh.faces.len())?;
+    for face in mesh.faces.iter() {
+        let tri=face.map(|i| mesh.vertices[i]);
+        let face_bounds=vertex_bounds(&tri);
+        if !bounds.overlaps(face_bounds,CONTACT_EPS) { continue; }
+        let [p,q,r]=tri;
+        let a=sub3(q,p);
+        let b=sub3(r,p);
+        let n=cross(a,b);
+        let length=length3(n);
+        if length==0. { continue; }
+        let normal=scale3(n,1./length);
+        let axis=(0..3).max_by(|&i,&j| normal[i].abs().total_cmp(&normal[j].abs())).unwrap();
+        let level=dot3(normal,p);
+        let count=pieces.len();
+        for i in 0..count {
+            let piece=&mut pieces[i];
+            charge(work,piece.iter().map(Vec::len).sum())?;
+            if !vertex_bounds(piece.iter().flatten()).overlaps(face_bounds,CONTACT_EPS) { continue; }
+            let mut above=false;
+            let mut below=false;
+            for &v in piece.iter().flatten() {
+                let d=dot3(normal,v)-level;
+                above |= d>CONTACT_EPS;
+                below |= d< -CONTACT_EPS;
+            }
+            if above && below {
+                let [left,right]=split_water_plane(std::mem::take(piece),normal,level,axis,work)?;
+                *piece=left;
+                pieces.push(right);
+            }
+        }
+    }
+    let index=PieceIndex::for_queries(pieces.len()*3,target,work)?;
+    let mut wet=Vec::new();
+    for piece in pieces {
+        let mut sum=[0.;3];
+        let mut count=0.;
+        for &v in piece.iter().flatten() {
+            sum=add3(sum,v);
+            count+=1.;
+        }
+        if count>0. && target.contains_indexed(scale3(sum,1./count),work,&index)? {
+            wet.push(piece);
+        }
+    }
+    Ok(wet)
+}
+
+fn water_solids(target: &Body,mesh: &Mesh,query: Bounds,work: &mut usize) -> mlua::Result<Vec<WaterSolid>> {
     // Hull support is valid only if every triangle is a supporting plane.
     // Never bridge a concavity or fill a disconnected pool.
-    if mesh.faces.len().saturating_mul(mesh.vertices.len()) > WORK_LIMIT/2 { return Ok(true); }
+    if mesh.faces.len().saturating_mul(mesh.vertices.len()) > WORK_LIMIT/2 {
+        return local_water_solids(target,mesh,query,work);
+    }
     let mut solid = Vec::new();
     for face in mesh.faces.iter() {
         charge(work,mesh.vertices.len())?;
         let [p,q,r]=face.map(|i| mesh.vertices[i]);
         let a=sub3(q,p);
         let b=sub3(r,p);
-        let n=[a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]];
+        let n=cross(a,b);
         let eps=length3(n)*CONTACT_EPS;
         let (mut above,mut below)=(false,false);
         for &v in &mesh.vertices {
             let d=dot3(n,sub3(v,p));
             above |= d>eps;
             below |= d< -eps;
-            if above && below { return Ok(true); }
+            if above && below { return local_water_solids(target,mesh,query,work); }
         }
         solid.push(vec![p,q,r]);
     }
-    let mut pieces=vec![solid];
+    Ok(vec![solid])
+}
+
+fn subtract_water_cells(target: &mut Body,cells: &[[i32;3]],query: Bounds,work: &mut usize) -> mlua::Result<bool> {
+    if cells.is_empty() { return Ok(true); }
+    let Geometry::Mesh(mesh) = &target.geometry else { return Ok(true) };
+    let mut pieces=water_solids(target,mesh,query,work)?;
     for &cell in cells {
         let lo=cell.map(|c| f64::from(c)*terrain_voxels::CELL_SIZE);
         let hi=lo.map(|x| x+terrain_voxels::CELL_SIZE);
@@ -3722,7 +3797,8 @@ fn sweep_world(
                                     {
                                         if let Some(shell) = terrain_voxels::water::edited_shell(ctx,candidate) {
                                             let edits = shell.sweep_edits(ctx,candidate,swept_aabb.low,swept_aabb.high);
-                                            if !subtract_water_cells(&mut target,&edits,&mut work)? { continue; }
+                                            let query=Bounds { low:swept_aabb.low, high:swept_aabb.high };
+                                            if !subtract_water_cells(&mut target,&edits,query,&mut work)? { continue; }
                                         }
                                     }
                                     if let Some(hit) =

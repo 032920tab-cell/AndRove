@@ -964,6 +964,54 @@ fn closed_terrain_water_mesh_edits_do_not_expand_dry_gaps() {
 }
 
 #[test]
+fn concave_water_sweeps_cross_drained_bank_and_dry_notch() {
+    // Extrude y=10+0.75*abs(x) above the floor y=8.
+    let mut vertices=Vec::new();
+    let mut triangles=Vec::new();
+    for z in [-4,4] {
+        for [x,y] in [[-8,8],[8,8],[8,16],[0,10],[-8,16]] {
+            vertices.push([x,y,z]);
+        }
+    }
+    for [a,b,c] in [[0,1,3],[1,2,3],[3,4,0]] {
+        triangles.extend([[a,c,b],[a+5,b+5,c+5]]);
+    }
+    for i in 0..5 {
+        let j=(i+1)%5;
+        triangles.extend([[i,j,j+5],[i,j+5,i+5]]);
+    }
+    let (lua,_ctx,_)=tests::setup_world(vec![json!({
+        "id":"pond","class_name":"Terrain","name":"Terrain","parent":"ws","server_owned":true,
+        "properties":{"CollisionGeometry":{"kind":"triangle_mesh","material":2048,
+            "vertices":vertices,"triangles":triangles}}
+    })]);
+    lua.load(format!("{SETUP}\n{}",r#"
+        t:FillBlock(cf(-2,14,2),v(4,4,4),Enum.Material.Air)
+        local o=v(-3.75,12.4,2)
+        for i,cast in ipairs({
+            function(o,d) return workspace:Spherecast(o,.15,d) end,
+            function(o,d) return workspace:Blockcast(cf(o),v(.3,.3,.3),d) end
+        }) do
+            assert(not cast(o,v(6,0,0)),"bridged notch")
+            local bank=cast(o,v(10,0,0))
+            assert(bank and bank.Material==Enum.Material.Water,"missed far bank")
+            near(bank.Distance,3.75+3.2-(i==1 and .25 or .35))
+            near(bank.Normal.X,-.6)
+            near(bank.Normal.Y,.8)
+            local back=cast(v(0,12.4,2),v(-7,0,0))
+            assert(back and back.Material==Enum.Material.Water,"missed vertical drain wall")
+            near(back.Distance,3.85)
+            near(back.Normal.X,1)
+            assert(not cast(v(6,12.4,2),v(-13,0,0)),"cast began submerged")
+            local bottom=cast(o,v(0,-2,0))
+            assert(bottom and bottom.Material==Enum.Material.Water,"missed drain floor")
+            near(bottom.Distance,.25)
+            near(bottom.Normal.Y,1)
+        end
+    "#)).exec().unwrap();
+}
+
+#[test]
 fn sloping_water_shell_local_buoyancy_and_sensor() {
     let (lua,ctx,_) = tests::setup_world(vec![json!({
         "id":"pond","class_name":"Terrain","name":"Terrain","parent":"ws","server_owned":true,
