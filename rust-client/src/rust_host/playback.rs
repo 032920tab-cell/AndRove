@@ -243,8 +243,7 @@ pub(super) fn sound_bytes(lua: &Lua) -> usize {
         bytes += store.sounds.capacity() * std::mem::size_of::<SoundState>();
         for sound in &store.sounds {
             bytes += sound.id.capacity() + sound.asset.capacity()
-                + sound.regions.as_deref().map_or(0, std::mem::size_of_val)
-                + sound.pending_action.as_ref().map_or(0, String::capacity);
+                + sound.regions.as_deref().map_or(0, std::mem::size_of_val);
         }
     }
     bytes
@@ -1203,6 +1202,11 @@ impl SoundState {
     }
 }
 
+enum PendingSoundStart {
+    Play,
+    Resume,
+}
+
 struct SoundState {
     regions: Option<Box<SoundRegions>>,
     world_key: usize,
@@ -1221,7 +1225,7 @@ struct SoundState {
     volume: f64,
     loops: u64,
     pending: Option<Receiver<Option<f64>>>,
-    pending_action: Option<String>,
+    pending_action: Option<PendingSoundStart>,
 }
 #[derive(Clone)]
 struct TrackState {
@@ -1872,6 +1876,9 @@ fn sound_action(
     let index = sound_state(lua, ctx, id)?;
     if action == "Play" || action == "Resume" {
         let _ = sound_load(lua, ctx, id, index)?;
+        if ensure_store(lua).sounds[index].decode_failed {
+            return Ok(MultiValue::new());
+        }
     }
     let (fire_signal, asset, playing_update, pos_update) = {
         let mut store = ensure_store(lua);
@@ -1885,7 +1892,7 @@ fn sound_action(
                 sound.loops = 0;
                 if !sound.loaded && sound.pending.is_some() {
                     sound.playing = false;
-                    sound.pending_action = Some("Play".to_owned());
+                    sound.pending_action = Some(PendingSoundStart::Play);
                     None
                 } else {
                     sound.pending_action = None;
@@ -1896,7 +1903,7 @@ fn sound_action(
             "Resume" => {
                 if !sound.loaded && sound.pending.is_some() {
                     sound.playing = false;
-                    sound.pending_action = Some("Resume".to_owned());
+                    sound.pending_action = Some(PendingSoundStart::Resume);
                     None
                 } else {
                     sound.pending_action = None;
@@ -2137,7 +2144,9 @@ fn sound_setter(
     {
         let mut store = ensure_store(lua);
         let s = &mut store.sounds[index];
-        was_playing = s.playing;
+        // A pending start is already requested, but is not audible yet.
+        // Repeated true writes must preserve Play vs Resume; false cancels either.
+        was_playing = s.playing || (key == "Playing" && s.pending_action.is_some());
         match key {
             "SoundId" => {
                 let new = match &value {
@@ -2218,8 +2227,8 @@ fn sound_setter(
                 if play { "Resume" } else { "Pause" },
             )?;
         }
-        let j = values::to_json(lua, &value)?;
-        world::set_property(lua, ctx, id, key, j)?;
+        // Only sync_sound_feedback publishes actual playback transitions.
+        // Storing the request here would notify listeners before decoding.
         return Ok(true);
     }
     let j = values::to_json(lua, &value)?;
@@ -3937,7 +3946,10 @@ pub fn step(lua: &Lua, ctx: &WorldRef, elapsed: f64) -> mlua::Result<()> {
                     sound.playing = true;
                     sound_events.push((
                         sound.id.clone(),
-                        if action == "Play" { "Played" } else { "Resumed" },
+                        match action {
+                            PendingSoundStart::Play => "Played",
+                            PendingSoundStart::Resume => "Resumed",
+                        },
                         vec![Value::String(lua.create_string(&sound.asset)?)],
                         Some(true),
                         None,

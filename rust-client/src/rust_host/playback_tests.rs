@@ -819,6 +819,64 @@ fn content_status_observes_real_transitions_without_requesting_assets() -> mlua:
 }
 
 #[test]
+fn sound_deferred_play_obeys_latest_intent_and_decoder_failure() -> mlua::Result<()> {
+    let (lua, ctx) = animation_content_test_world("", "");
+    let scheduler = Rc::new(RefCell::new(super::super::scheduler::Scheduler::new()));
+    super::super::scheduler::install(&lua, &scheduler)?;
+    lua.load(r#"
+        starts, changes, loads = {}, {}, 0
+        function make(name)
+            local s = Instance.new("Sound", workspace)
+            s.SoundId = "rbxasset://workspace/" .. name .. ".mp3"
+            s.Played:Connect(function() table.insert(starts, name .. ":play") end)
+            s.Resumed:Connect(function() table.insert(starts, name .. ":resume") end)
+            s.Loaded:Connect(function() loads += 1 end)
+            s:GetPropertyChangedSignal("Playing"):Connect(function()
+                table.insert(changes, name)
+            end)
+            return s
+        end
+        cancel, keep, failed, restart = make("cancel"), make("keep"), make("failed"), make("restart")
+    "#).exec()?;
+    let mut decoders = Vec::new();
+    for name in ["cancel", "keep", "failed", "restart"] {
+        let value: Value = lua.globals().get(name)?;
+        let index = sound_state(&lua, &ctx, &world::instance_id(&value).unwrap())?;
+        let (tx, rx) = mpsc::channel();
+        let mut store = ensure_store(&lua);
+        store.sounds[index].attempted = true;
+        store.sounds[index].pending = Some(rx);
+        decoders.push(tx);
+    }
+    lua.load(r#"
+        cancel:Play()
+        cancel.Playing = false
+        keep:Play()
+        keep.Playing = true
+        failed.Playing = true
+        restart.Playing = true
+        restart:Stop()
+        restart.Playing = true
+    "#).exec()?;
+    for (i, tx) in decoders.into_iter().enumerate() {
+        tx.send((i != 2).then_some(1.)).unwrap();
+    }
+    step(&lua, &ctx, 0.25)?;
+    super::super::scheduler::step(&lua, &scheduler, Instant::now(), Duration::from_millis(50));
+    lua.load(r#"
+        assert(cancel.IsLoaded and not cancel.Playing and cancel.TimePosition == 0)
+        assert(keep.Playing and keep.TimePosition == .25)
+        assert(not failed.IsLoaded and not failed.Playing)
+        failed:Play()
+        failed:Resume()
+        assert(not failed.Playing)
+        assert(restart.Playing and restart.TimePosition == .25)
+        assert(loads == 3 and table.concat(starts, ",") == "keep:play,restart:resume")
+        assert(table.concat(changes, ",") == "keep,restart", table.concat(changes, ","))
+    "#).exec()
+}
+
+#[test]
 fn content_status_shares_audio_result_across_sounds() -> mlua::Result<()> {
     let (lua, ctx) = animation_content_test_world("", "");
     let scheduler = Rc::new(RefCell::new(super::super::scheduler::Scheduler::new()));
