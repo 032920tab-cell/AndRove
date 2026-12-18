@@ -6013,7 +6013,7 @@ fn workspace_physics_setting(world: &World, key: &str) -> Option<Json> {
     let raw = world.snapshot.get("client_api")?.get("workspaceSettings")?.get(key)?;
     let finite = |v: &Json| v.as_f64().map(|v| v as f32).filter(|v| v.is_finite());
     match key {
-        "FallHeightEnabled" => raw.as_bool().map(Json::Bool),
+        "FallHeightEnabled" | "TouchesUseCollisionGroups" => raw.as_bool().map(Json::Bool),
         "FluidForces" => {
             let code = super::client_data::enum_code(key, raw)?;
             enum_item_json(key, i64::from(code))

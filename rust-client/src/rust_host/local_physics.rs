@@ -14665,6 +14665,47 @@ mod tests {
     }
 
     #[test]
+    fn host_group_patches_refresh_rays_and_sleeping_touch_pairs() {
+        let (lua, ctx, sched) = setup_world(Vec::new());
+        let patch = |settings| ctx.borrow_mut().snapshot.patch_client_data(
+            [("workspaceSettings".to_owned(), settings)].into_iter().collect()
+        );
+        let blocked = "Default^0^1\\Ghost^1^2";
+        patch(json!({"CollisionGroups":blocked,"TouchesUseCollisionGroups":false}));
+        lua.load(r#"
+            sensor=Instance.new("Part",workspace)
+            sensor.Anchored=true
+            sensor.CanCollide=false
+            sensor.CollisionGroup="Ghost"
+            sensor.Size=Vector3.one*4
+            sensor.Position=Vector3.yAxis
+            box=Instance.new("Part",workspace)
+            box.Size=Vector3.one*2
+            box.Position=Vector3.yAxis*4
+            box.AssemblyLinearVelocity=-Vector3.yAxis
+            events=""
+            sensor.Touched:Connect(function(p) if p==box then events..="+" end end)
+            sensor.TouchEnded:Connect(function(p) if p==box then events..="-" end end)
+            function hit()
+                local result=workspace:Raycast(Vector3.new(1.5,10,0),-Vector3.yAxis*12)
+                return result and result.Instance==sensor
+            end
+        "#).exec().unwrap();
+        pump_frames(&lua,&ctx,&sched,40,1./60.);
+        lua.load("assert(events=='+' and not hit())").exec().unwrap();
+        patch(json!({"CollisionGroups":blocked,"TouchesUseCollisionGroups":true}));
+        pump_frames(&lua,&ctx,&sched,3,1./60.);
+        lua.load("assert(events=='+-' and not hit())").exec().unwrap();
+        patch(json!({"CollisionGroups":"Default^0^3\\Ghost^1^3","TouchesUseCollisionGroups":true}));
+        lua.load("assert(hit(), 'stale ray filter')").exec().unwrap();
+        pump_frames(&lua,&ctx,&sched,3,1./60.);
+        lua.load("assert(events=='+-+',events)").exec().unwrap();
+        world::set_engine_property(&ctx,"ws","CollisionGroups",json!(blocked),None).unwrap();
+        patch(json!({"CollisionGroupData":{"$bytes_hex":"invalid"}}));
+        lua.load("assert(not hit(), 'received matrix lost priority')").exec().unwrap();
+    }
+
+    #[test]
     fn sleeping_sensor_pair_reacts_to_touch_filter_changes() {
         let (lua, ctx, sched) = setup_world(Vec::new());
         world::set_engine_property(&ctx,"ws","CollisionGroups",json!("Default^0^1\\Ghost^1^2"),None).unwrap();

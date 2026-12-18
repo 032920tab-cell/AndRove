@@ -5779,6 +5779,7 @@ impl GroupTable {
 struct WorkspaceGroups {
     id: Box<str>,
     epoch: u64,
+    workspace_revision: u64,
     sequence: u64,
     tolerate_unknown_sets: bool,
     table: Rc<GroupTable>,
@@ -5794,6 +5795,7 @@ fn query_groups(world: &world::World, root: &str) -> mlua::Result<Rc<GroupTable>
     let epoch = world.nodes.epoch();
     if let Some(last) = world.ray_cache.borrow().groups.as_deref() {
         if last.epoch == epoch
+            && last.workspace_revision == world.snapshot.workspace_revision
             && last.sequence == world.sequence
             && last.id.as_ref() == root
             && last.tolerate_unknown_sets == world.tolerate_unknown_sets
@@ -5807,6 +5809,7 @@ fn query_groups(world: &world::World, root: &str) -> mlua::Result<Rc<GroupTable>
         world.ray_cache.borrow_mut().groups = Some(Box::new(WorkspaceGroups {
             id: root.into(),
             epoch,
+            workspace_revision: world.snapshot.workspace_revision,
             sequence: world.sequence,
             tolerate_unknown_sets: world.tolerate_unknown_sets,
             table: Rc::clone(&table),
@@ -5872,6 +5875,15 @@ pub(super) fn group_table_in_world(world: &world::World, root: &str) -> mlua::Re
     };
     let (raw, legacy) = if let Some(found) = read_group_prop(&root)
         .or_else(|| workspace_id.as_deref().filter(|ws| *ws != root).and_then(read_group_prop))
+        // Resolve both received encodings before either host encoding. A
+        // supplied binary matrix must never mask a received legacy matrix.
+        .or_else(|| {
+            let settings = world.snapshot.get("client_api")?.get("workspaceSettings")?;
+            if let Some(data) = settings.get("CollisionGroupData").filter(|v| !v.is_null()) {
+                return Some((data.clone(), false));
+            }
+            settings.get("CollisionGroups").filter(|v| !v.is_null()).cloned().map(|v| (v, true))
+        })
     {
         found
     } else {
