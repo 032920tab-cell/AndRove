@@ -12264,6 +12264,38 @@ fn fractional_distance_support_sleeps_until_length_changes() {
 }
 
 #[test]
+fn sleeping_winch_follows_small_target_edits_in_zero_gravity() {
+    let (lua, ctx, sched) = tests::setup_world(Vec::new());
+    lua.load(r#"
+        workspace.Gravity = 0
+        local function body(x)
+            local p = Instance.new("Part", workspace)
+            p.CanCollide = false
+            p.Position = Vector3.new(x, 20, 0)
+            return p, Instance.new("Attachment", p)
+        end
+        local anchor, a = body(0)
+        anchor.Anchored = true
+        q, b = body(1)
+        rope = Instance.new("RopeConstraint", workspace)
+        rope.Attachment0, rope.Attachment1 = a, b
+        rope.Length, rope.WinchTarget, rope.WinchEnabled = 2, 1, true
+    "#).exec().unwrap();
+    let state = ensure_state(&lua);
+    tests::pump_frames(&lua, &ctx, &sched, 10, 1./60.);
+    for target in [1. - 1./32768., 1.] {
+        lua.globals().set("target", target).unwrap();
+        lua.load("rope.WinchTarget = target").exec().unwrap();
+        tests::pump_frames(&lua, &ctx, &sched, 40, 1./60.);
+        let x = lua.load("return q.Position.X").eval::<f64>().unwrap();
+        assert!((x - target).abs() < 1e-6, "position {x}, target {target}");
+        let before = state.borrow().runs;
+        tests::pump_frames(&lua, &ctx, &sched, 10, 1./60.);
+        assert_eq!(state.borrow().runs, before, "settled winch did not return to sleep");
+    }
+}
+
+#[test]
 fn fractional_winch_target_sleeps_without_ignoring_a_force_cut() {
     for reverse in [false, true] {
         let (lua, ctx, sched) = tests::setup_world(Vec::new());

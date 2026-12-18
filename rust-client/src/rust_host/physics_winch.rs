@@ -47,7 +47,9 @@ impl Winch {
     }
 
     pub(super) fn wants_wake(self, distance: f64) -> bool {
-        (distance - self.target).abs() > 1e-4
+        // A sleeping motor must wake for the same displacement that would
+        // command motion during an explicit physics step.
+        self.error(distance) != 0.
     }
 
     pub(super) fn command(self, distance: f64, h: f64) -> (f64, f64) {
@@ -90,6 +92,8 @@ mod tests {
         for target in [0., distance * 0.5, distance * 2.] {
             let motor = Winch::new(1., target, 2., 100., 45.).unwrap();
             assert_eq!(motor.holding_force(distance), 0.);
+            assert!(motor.wants_wake(distance));
+            assert!(!motor.wants_wake(target));
             assert_eq!(motor.command(distance, 1. / 240.).0, (target - distance) * 45.);
             assert_eq!(motor.holding_force(target), 100.);
         }
