@@ -3487,7 +3487,9 @@ impl MechanicalConstraintSpec {
         &self, bodies: &[SimulatedAssembly], gravity: f64,
     ) -> Option<usize> {
         use ConstraintEndpoint::{Assembly, Static};
-        if !matches!(self.kind, ConstraintKind::Rope { .. } | ConstraintKind::Rod { limits: None, .. }) {
+        if !matches!(self.kind, ConstraintKind::Rope { .. } | ConstraintKind::Rod { limits: None, .. }
+            | ConstraintKind::Hinge(_) | ConstraintKind::Socket(_) | ConstraintKind::Plane
+            | ConstraintKind::Prismatic { .. }) {
             return None;
         }
         let (anchor, endpoint) = match (&self.ep0, &self.ep1) {
@@ -3503,9 +3505,35 @@ impl MechanicalConstraintSpec {
         {
             return None;
         }
-        let (point, ..) = eval_endpoint(endpoint, bodies);
+        let (point, frame, ..) = eval_endpoint(endpoint, bodies);
         let delta = sub3(point, anchor);
         let arm = sub3(point, body.center());
+        // A pivot can oppose gravity at coincidence. A guide instead
+        // reacts through attachment 1, even when the rail is the moving end.
+        if matches!(self.kind, ConstraintKind::Hinge(_) | ConstraintKind::Socket(_)) {
+            return (len3(delta) <= 1e-6 && arm[0] == 0. && arm[2] == 0.).then_some(i);
+        }
+        if matches!(self.kind, ConstraintKind::Plane | ConstraintKind::Prismatic { .. }) {
+            let reversed = self.ep0.body().is_some();
+            let axis = col0(if reversed { &frame } else {
+                let Static { world_rot, .. } = &self.ep0 else { return None };
+                world_rot
+            });
+            let reaction = if reversed { sub3(anchor, body.center()) } else { arm };
+            if reaction[0] != 0. || reaction[2] != 0. { return None; }
+            let supported = match self.kind {
+                ConstraintKind::Plane => axis[0].hypot(axis[2]) <= 1e-6,
+                ConstraintKind::Prismatic { limits_enabled, lower_limit, upper_limit, .. } => {
+                    let sign = if reversed { -1. } else { 1. };
+                    let station = sign * dot3(delta, axis);
+                    axis[1].abs() <= 1e-6 || (limits_enabled &&
+                        slider::Stop::at(station, lower_limit.min(upper_limit), lower_limit.max(upper_limit))
+                            .target(-sign * axis[1], 0.).is_some())
+                }
+                _ => false,
+            };
+            return supported.then_some(i);
+        }
         let distance = delta[1].abs();
         let held = match self.kind {
             ConstraintKind::Rod { length, .. } => distance == length,

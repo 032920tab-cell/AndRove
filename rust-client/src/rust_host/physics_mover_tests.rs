@@ -10658,7 +10658,46 @@ fn passive_pendulums_preserve_swing_energy_and_report_tension() {
 }
 
 #[test]
+fn vertical_guides_sleep_at_the_stop_and_resume_when_travel_opens() {
+    for class in ["PrismaticConstraint", "CylindricalConstraint"] {
+        for reverse in [false, true] {
+            let (lua, ctx, sched) = tests::setup_world(Vec::new());
+            lua.load(format!(r#"
+                workspace.Gravity = 60
+                local p = Instance.new("Part",workspace)
+                p.Anchored,p.CanCollide = true,false
+                p.Position = Vector3.new(0,50,0)
+                q = Instance.new("Part",workspace)
+                q.CanCollide,q.Position = false,p.Position
+                local a,b = Instance.new("Attachment",p),Instance.new("Attachment",q)
+                a.Axis,b.Axis = Vector3.yAxis,Vector3.yAxis
+                if {reverse} then a,b=b,a end
+                joint = Instance.new("{class}",workspace)
+                joint.LowerLimit,joint.UpperLimit = -2,2
+                joint.LimitsEnabled = true
+                joint.Attachment0,joint.Attachment1 = a,b
+            "#)).exec().unwrap();
+            tests::pump_frames(&lua, &ctx, &sched, 40, 1./60.);
+            let state = ensure_state(&lua);
+            let before = state.borrow().runs;
+            tests::pump_frames(&lua, &ctx, &sched, 10, 1./60.);
+            lua.load("assert(math.abs(q.Position.Y-48)<1e-4, q.Position.Y)").exec().unwrap();
+            assert_eq!(state.borrow().runs, before, "{class} reverse={reverse}");
+            lua.load("joint.LimitsEnabled=false").exec().unwrap();
+            tests::pump_frames(&lua, &ctx, &sched, 2, 1./60.);
+            assert!(lua.load("return q.Position.Y<48 and q.AssemblyLinearVelocity.Y<0")
+                .eval::<bool>().unwrap(), "{class} reverse={reverse} stayed frozen");
+        }
+    }
+}
+
+#[test]
 fn stationary_guides_release_their_loads_in_both_orders() {
+    check_stationary_guides(false);
+    check_stationary_guides(true);
+}
+
+fn check_stationary_guides(impulse: bool) {
     for class in ["HingeConstraint", "BallSocketConstraint", "UniversalConstraint",
         "PrismaticConstraint", "CylindricalConstraint", "PlaneConstraint",
         "Rotate", "RotateP", "RotateV"] {
@@ -10684,6 +10723,18 @@ fn stationary_guides_release_their_loads_in_both_orders() {
             "#)).exec().unwrap();
             tests::pump_frames(&lua, &ctx, &sched, 5, 1./60.);
             lua.load("assert(q.Position.Y == 50)").exec().unwrap();
+            // Force an automatic solve. A vertical impulse is fully opposed
+            // by these centered supports, so no continuous work remains.
+            if impulse {
+                lua.load("q.AssemblyLinearVelocity = Vector3.new(0,-5,0)").exec().unwrap();
+                tests::pump_frames(&lua, &ctx, &sched, 10, 1./60.);
+                let state = ensure_state(&lua);
+                let runs = state.borrow().runs;
+                assert!(runs > 0 && lua.load("return math.abs(q.Position.Y-50)<1e-4 and q.AssemblyLinearVelocity.Magnitude<1e-6")
+                    .eval::<bool>().unwrap(), "{class} reverse={reverse} did not settle");
+                tests::pump_frames(&lua, &ctx, &sched, 10, 1./60.);
+                assert_eq!(state.borrow().runs, runs, "{class} reverse={reverse} kept stepping");
+            }
             lua.load(if reverse { "joint.Enabled=false" } else { "joint:Destroy()" }).exec().unwrap();
             tests::pump_frames(&lua, &ctx, &sched, 2, 1./60.);
             assert!(lua.load("return q.Position.Y < 50 and q.AssemblyLinearVelocity.Y < 0")
