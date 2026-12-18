@@ -572,6 +572,44 @@ fn vehicle_seat_tracks_legacy_hinges_across_rigid_chassis_only() -> Result<()> {
 }
 
 #[test]
+fn rig_loads_reverse_order_at_limit_and_rejects_cycles_atomically() -> Result<()> {
+    let (lua, _world) = setup()?;
+    lua.load(r#"
+        local model=Instance.new("Model")
+        local parts={}
+        for i=1,1026 do
+            local p=Instance.new("Part",model)
+            p.Name=tostring(i)
+            parts[i]=p
+        end
+        local function motor(i)
+            local j=Instance.new("Motor6D",model)
+            j.Name="Neck"
+            j.Part0,j.Part1=parts[i],parts[i+1]
+            return j
+        end
+        for i=1024,2,-1 do motor(i) end
+        local first=motor(1)
+        local rig=Instance.new("AnimationRigData")
+        assert(rig:LoadFromModel(model))
+        local names,parents=rig:GetNames(),rig:GetParents()
+        assert(#names==1024)
+        for i=1,1024 do
+            assert(names[i]==tostring(i+1) and parents[i]==i-1)
+        end
+        parts[2].Name="Changed"
+        first.Part0=parts[1025]
+        assert(not rig:LoadFromModel(model))
+        first.Part0=parts[1]
+        local extra=motor(1025)
+        assert(not rig:LoadFromModel(model))
+        assert(rig:GetNames()[1]=="2" and #rig:GetParents()==1024)
+        extra:Destroy()
+        assert(rig:LoadFromModel(model) and rig:GetNames()[1]=="Changed")
+    "#).exec()
+}
+
+#[test]
 fn mixed_rig_preserves_socket_offsets_and_bone_hierarchy() -> Result<()> {
     let (lua, _world) = setup()?;
     lua.load(r#"
@@ -606,6 +644,13 @@ fn mixed_rig_preserves_socket_offsets_and_bone_hierarchy() -> Result<()> {
         assert(post[1]==CFrame.identity and post[2]==inner.CFrame:Inverse())
         assert(t[1]==spine.Transform and t[2]==joint.Transform and t[3]==finger.Transform)
         assert(rig:GetLabels()[2]==Enum.RigLabel.LeftWrist)
+        for _,name in {"GetEnumItems","FromName","FromValue","Custom joint"} do
+            joint.Name=name
+            assert(rig:LoadFromModel(model))
+            assert(rig:GetLabels()[2]==Enum.RigLabel.Invalid,name)
+        end
+        joint.Name="Left Wrist"
+        assert(rig:LoadFromModel(model) and rig:GetLabels()[2]==Enum.RigLabel.LeftWrist)
         local conflict=Instance.new("Motor6D",model)
         conflict.Part0,conflict.Part1=root,hand
         assert(not rig:LoadFromModel(model))

@@ -139,8 +139,9 @@ function M.LoadFromModel(rig,model)
         if p<0 then return -1 end
         local i=#names+1
         names[i],parents[i],pre[i],post[i],transforms[i]=j.child.Name,p,j.pre,j.post,j.joint.Transform
-        local ok,l=pcall(function() return Enum.RigLabel[(j.joint.Name:gsub(" ",""))] end)
-        labels[i]=if ok then l else Enum.RigLabel.Invalid
+        -- Indexing the enum directly can return a method instead of a label.
+        local labelName=j.joint.Name:gsub(" ","")
+        labels[i]=Enum.RigLabel:FromName(labelName) or Enum.RigLabel.Invalid
         index[j]=i
         return i
     end
