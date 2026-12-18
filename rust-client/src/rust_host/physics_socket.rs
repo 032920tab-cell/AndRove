@@ -478,11 +478,11 @@ impl Socket {
     }
 
     pub(super) fn wants_wake(self, r0: &[f64; 9], r1: &[f64; 9]) -> bool {
-        (self.universal && dot3(col1(r0), col1(r1)).abs() > 1e-5)
-            || self.cone.is_some_and(|max| swing(r0, r1).1 > max + 1e-5)
+        (self.universal && dot3(col1(r0), col1(r1)).abs() > JOINT_REST_ANGLE)
+            || self.cone.is_some_and(|max| swing(r0, r1).1 > max + JOINT_REST_ANGLE)
             || self.twist.is_some_and(|(lo, hi)| {
                 let angle = twist(r0, r1);
-                angle < lo - 1e-5 || angle > hi + 1e-5
+                angle < lo - JOINT_REST_ANGLE || angle > hi + JOINT_REST_ANGLE
             })
     }
 

@@ -333,7 +333,7 @@ impl Spin {
 
     pub(super) fn wake(&self, a: &Frame, b: &Frame) -> bool {
         let angle = self.angle(a, b);
-        len3(sub3(col0(&mul_mat(a, &self.incline)), col0(b))) > 1e-5
+        len3(sub3(col0(&mul_mat(a, &self.incline)), col0(b))) > JOINT_REST_ANGLE
             || self
                 .limits
                 .is_some_and(|(lo, hi, _)| angle < lo - Self::REST_ANGLE || angle > hi + Self::REST_ANGLE)

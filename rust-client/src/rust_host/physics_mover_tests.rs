@@ -12181,6 +12181,55 @@ fn sleeping_chain_remeasures_every_span_after_payload_mass_changes() {
 }
 
 #[test]
+fn sleeping_joints_follow_small_angular_edits_and_settle() {
+    for kind in ["PrismaticConstraint","HingeConstraint","CylindricalConstraint",
+                 "UniversalConstraint","BallSocketConstraint","twist"] {
+        let (lua,ctx,sched)=tests::setup_world(Vec::new());
+        lua.globals().set("kind",kind).unwrap();
+        lua.load(r#"
+            workspace.Gravity=0
+            local p=Instance.new("Part",workspace)
+            p.Anchored,p.CanCollide=true,false
+            p.Position=Vector3.new(0,50,0)
+            local q=Instance.new("Part",workspace)
+            q.CanCollide,q.Position=false,p.Position
+            a,b=Instance.new("Attachment",p),Instance.new("Attachment",q)
+            local j=Instance.new(if kind=="twist" then "BallSocketConstraint" else kind,workspace)
+            if kind=="UniversalConstraint" then b.CFrame=CFrame.Angles(math.pi/2,0,0)
+            elseif kind=="twist" then
+                j.TwistLowerAngle,j.TwistUpperAngle,j.TwistLimitsEnabled=0,0,true
+            elseif kind=="BallSocketConstraint" then
+                j.UpperAngle,j.LimitsEnabled=0,true
+            end
+            j.Attachment0,j.Attachment1=a,b
+            function edit(angle)
+                a.CFrame=if kind=="twist" or kind=="UniversalConstraint" then
+                    CFrame.Angles(angle,0,0) else CFrame.Angles(0,0,angle)
+            end
+            function verify()
+                local err=(a.WorldAxis-b.WorldAxis).Magnitude
+                if kind=="UniversalConstraint" then
+                    err=math.abs(a.WorldSecondaryAxis:Dot(b.WorldSecondaryAxis))
+                elseif kind=="twist" then
+                    err=(a.WorldSecondaryAxis-b.WorldSecondaryAxis).Magnitude
+                end
+                assert(err<1e-7,kind.." residual "..err)
+            end
+        "#).exec().unwrap();
+        let state=ensure_state(&lua);
+        tests::pump_frames(&lua,&ctx,&sched,3,1./60.);
+        for angle in [0.000004,-0.000002,0.] {
+            lua.load(format!("edit({angle})")).exec().unwrap();
+            tests::pump_frames(&lua,&ctx,&sched,2,1./60.);
+            lua.load("verify()").exec().unwrap();
+            let before=state.borrow().runs;
+            tests::pump_frames(&lua,&ctx,&sched,3,1./60.);
+            assert_eq!(state.borrow().runs,before,"{kind} stayed awake");
+        }
+    }
+}
+
+#[test]
 fn sleeping_pivots_correct_small_anchor_edits_without_gravity() {
     let (lua,ctx,sched)=tests::setup_world(Vec::new());
     lua.load(r#"

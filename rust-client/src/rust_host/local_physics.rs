@@ -3357,6 +3357,9 @@ fn pivot_gravity_load(
 // Use the same positional thresholds for waking and projecting a joint.
 const PIN_REST_DISTANCE: f64 = 1e-7;
 const PLANE_REST_DISTANCE: f64 = 1e-8;
+// Attachment axes are exposed at float precision. Ignore reconstruction
+// noise while waking smaller rotations than the old matrix-entry test.
+const JOINT_REST_ANGLE: f64 = 1e-7;
 
 // Keep numerical noise at a settled distance from retriggering the solver
 // without swallowing small edits or treating a short link as a pin.
@@ -3424,7 +3427,9 @@ fn mechanical_constraint_wants_wake(
         }
         "HingeConstraint" => dist > PIN_REST_DISTANCE || cylinder::Spin::hinge(ctx, id).wake(&r0, &r1),
         "PrismaticConstraint" | "CylindricalConstraint" => {
-            if cls == "PrismaticConstraint" && r0.iter().zip(r1).any(|(a,b)| (a-b).abs() > 1e-4) {
+            if cls == "PrismaticConstraint" && r0 != r1
+                && slider::rotation_error(&r0,&r1).is_some_and(|(_,angle)| angle > JOINT_REST_ANGLE)
+            {
                 return true;
             }
             if cls == "CylindricalConstraint" && cylinder::Spin::read(ctx, id).wake(&r0, &r1) {
