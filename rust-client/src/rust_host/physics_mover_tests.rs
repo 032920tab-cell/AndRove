@@ -11460,6 +11460,57 @@ fn rope_winch_transmits_external_load_without_canceling_shared_free_fall() {
 }
 
 #[test]
+fn coincident_winch_drives_linked_payloads_with_one_force_limit() {
+    run(r#"
+        p.Anchored=true
+        for _,kind in {"RodConstraint","BallSocketConstraint"} do
+            local q,b=body(0)
+            local r,c=body(0)
+            local link=Instance.new(kind,q)
+            if kind=="RodConstraint" then
+                r.Position=v(0,46,0)
+                link.Length=4
+            end
+            link.Attachment0,link.Attachment1=b,c
+            local rope=Instance.new("RopeConstraint",q)
+            rope.Attachment0,rope.Attachment1=a,b
+            rope.Length,rope.WinchEnabled,rope.WinchForce=10,true,480
+            rope.WinchTarget,rope.WinchSpeed=4,2
+            step()
+            near(q.AssemblyLinearVelocity,v(0,.5,0),kind.." driven")
+            near(r.AssemblyLinearVelocity,v(0,.5,0),kind.." payload")
+            near(rope:GetDebugAppliedForce(1),v(0,480,0),kind.." motor")
+            near(link:GetDebugAppliedForce(1),v(0,240,0),kind.." reaction")
+            q:Destroy()
+            r:Destroy()
+        end
+    "#)
+}
+
+#[test]
+fn coincident_winch_extends_and_brakes_along_relative_motion() {
+    run(r#"
+        p.Anchored=true
+        for _,reverse in {false,true} do
+            for _,moving in {false,true} do
+                local q,b=body(0)
+                local rope=Instance.new("RopeConstraint",q)
+                rope.Attachment0,rope.Attachment1=if reverse then b else a,if reverse then a else b
+                rope.Length,rope.WinchEnabled,rope.WinchForce=10,true,480
+                rope.WinchTarget,rope.WinchSpeed=4,2
+                if moving then q.AssemblyLinearVelocity=v(-3,0,4) end
+                step()
+                local expected=if moving then v(-2.4,0,3.2) else v(0,if reverse then -1 else 1,0)
+                near(q.AssemblyLinearVelocity,expected,"coincident motor")
+                near(q.Position-p.Position,expected/60,"first step")
+                assert(math.abs(rope:GetDebugAppliedForce(1).Magnitude-480)<.01)
+                q:Destroy()
+            end
+        end
+    "#);
+}
+
+#[test]
 fn rope_winch_reels_both_ways_and_preserves_slack_when_off() {
     run(r#"
         local q,b = body(10)

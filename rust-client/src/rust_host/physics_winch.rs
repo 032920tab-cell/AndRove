@@ -52,10 +52,7 @@ impl Winch {
         let (p1, _, v1, ..) = eval_endpoint(&mc.ep1, bodies);
         let diff = sub3(p1, p0);
         let distance = len3(diff);
-        if distance == 0. {
-            return;
-        }
-        let axis = scale3(diff, 1. / distance);
+        let axis = separation_axis(diff, distance, sub3(v1, v0));
         let inv = mc.ep0.response(bodies, p0, axis) + mc.ep1.response(bodies, p1, axis);
         if inv <= 0. {
             return;

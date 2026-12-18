@@ -702,10 +702,14 @@ impl Chains {
             let error = sign * (dist - target);
             // A small gap still determines the direction of the whole
             // span. Sequential projection can flip the next compressed link.
-            if dist == 0. {
+            if dist == 0. && command.is_none() {
                 break;
             }
-            let axis = scale3(delta, sign / dist);
+            let axis = if dist == 0. {
+                separation_axis(delta, dist, sub3(u, v))
+            } else {
+                scale3(delta, sign / dist)
+            };
             let current = ends(mc);
             // Pose projection translates the centers. Velocity impulses at
             // the actual attachments also rotate each body. Cache I^-1(r×n)

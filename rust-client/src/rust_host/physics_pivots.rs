@@ -568,10 +568,7 @@ fn balance(
         } else if !pivot(&joints[i]) {
             let d = len3(gap);
             if let Some((motor, h)) = chain::motor(&joints[i]).zip(drive) {
-                if d == 0. {
-                    return false;
-                }
-                let n = scale3(gap, d.recip());
+                let n = separation_axis(gap, d, speed);
                 let (desired, limit) = motor.command(d, h);
                 cap = limit;
                 axis = Some(n);
