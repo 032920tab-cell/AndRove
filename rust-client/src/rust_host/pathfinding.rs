@@ -1990,6 +1990,38 @@ struct NavWorld {
     zone_buckets: Vec<Vec<u16>>,
 }
 
+// Keep the same minimum footprint when standing in a zone and when
+// crossing it between waypoints, including during flight.
+const MIN_ZONE_RADIUS: f64 = 0.25;
+
+fn zone_radius(radius: f64, scale: f32) -> f64 {
+    (radius * 0.5 * f64::from(scale)).max(MIN_ZONE_RADIUS)
+}
+
+#[test]
+fn narrow_excluded_zones_block_walks_and_flights_until_ignored() {
+    let (lua, ctx, _sched) = super::pathfinding_tests::setup();
+    lua.load(r#"
+        local floor=Instance.new("Part",workspace)
+        floor.Anchored,floor.Size,floor.Position=true,Vector3.new(32,2,12),Vector3.new(0,-1,0)
+        local zone=Instance.new("Part",workspace)
+        zone.Anchored,zone.CanCollide=true,false
+        zone.Size,zone.Position=Vector3.new(.05,20,32),Vector3.new(.45,9,0)
+        modifier=Instance.new("NavigationModifier",zone)
+        modifier.Mode=Enum.NavigationModifierMode.Excluded
+        modifier.ClearanceScale=.01
+    "#).exec().unwrap();
+    let params = AgentParameters::navigation_default();
+    let start = [-8., 0., 0.];
+    let finish = [8., 0., 0.];
+    let nav = NavWorld::build(&ctx, &params, Bounds { low: [-20.; 3], high: [20.; 3] }).unwrap();
+    assert!(!check_walk_step(&nav, &params, start, finish), "walk crossed exclusion");
+    assert!(!check_jump_arc(&nav, &params, [-3.,0.,0.], [3.,0.,0.]), "flight crossed exclusion");
+    assert_eq!(navigation_compute(&ctx, &params, start, finish).0, "NoPath");
+    lua.load("modifier.Mode=Enum.NavigationModifierMode.Ignored").exec().unwrap();
+    assert_eq!(navigation_compute(&ctx, &params, start, finish).0, "Success");
+}
+
 #[test]
 fn reduced_navigation_clearance_does_not_open_a_solid_wall() {
     let (lua, ctx, _sched) = super::pathfinding_tests::setup();
@@ -2369,9 +2401,22 @@ impl NavWorld {
                 .min(nz - 1);
             let bz1 = (((zone.bounds.high[2] + pad - origin_z) / BUCKET_SIZE).floor().max(0.0) as usize)
                 .min(nz - 1);
+            // Forbidden zones probe at half the solid radius. Store an
+            // equivalent scale for the shared stride calculation. Finite
+            // costs do not obstruct flight and need no additional probes.
+            let narrow = zone.cost_mult.is_infinite() && zone.clearance_scale < 1.;
+            let scale = (zone.clearance_scale * 0.5)
+                .max(((MIN_ZONE_RADIUS + 0.02) / params.radius) as f32);
+            if narrow && reduced_clearance.is_empty() {
+                reduced_clearance.resize(nx * nz, 1_f32);
+            }
             for bx in bx0..=bx1 {
                 for bz in bz0..=bz1 {
-                    zone_buckets[bx * nz + bz].push(idx16);
+                    let index = bx * nz + bz;
+                    zone_buckets[index].push(idx16);
+                    if narrow {
+                        reduced_clearance[index] = reduced_clearance[index].min(scale);
+                    }
                 }
             }
         }
@@ -2691,7 +2736,7 @@ impl NavWorld {
             if zone.geom.intersects_cylinder(
                 x,
                 z,
-                (params.radius * 0.5 * f64::from(zone.clearance_scale)).max(0.25),
+                zone_radius(params.radius, zone.clearance_scale),
                 floor_y - 0.05,
                 head_y,
             ) {
@@ -2720,7 +2765,6 @@ impl NavWorld {
         let Some(bidx) = self.bucket_index(x, z) else {
             return false;
         };
-        let r = (radius - 0.02).max(0.05);
         for &obs_idx in &self.solid_buckets[bidx] {
             let obs = &self.solids[obs_idx as usize];
             if obs.bounds.high[1] < y_lo || obs.bounds.low[1] > y_hi {
@@ -2739,7 +2783,7 @@ impl NavWorld {
             {
                 continue;
             }
-            if zone.geom.intersects_cylinder(x, z, r * 0.5 * f64::from(zone.clearance_scale), y_lo, y_hi) {
+            if zone.geom.intersects_cylinder(x, z, zone_radius(radius, zone.clearance_scale), y_lo, y_hi) {
                 return false;
             }
         }
