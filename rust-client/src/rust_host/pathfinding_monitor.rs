@@ -393,7 +393,7 @@ fn partial_scans_match_whole_route_changes_across_splits_and_merges() {
 }
 
 #[derive(Default)]
-pub(super) struct Monitor {
+pub(in crate::rust_host) struct Monitor {
     pub requested: bool,
     elapsed: f64,
     world: usize,
@@ -502,6 +502,17 @@ pub(super) fn only_character_changes(
 }
 
 impl Monitor {
+    pub(crate) fn navigation_revision(&mut self, ctx: &WorldRef) -> u64 {
+        let owner = world_key(ctx);
+        if self.world != owner {
+            self.world = owner;
+            self.header = None;
+            self.rigs = None;
+        }
+        self.sample(&ctx.borrow());
+        self.revision
+    }
+
     // A container move only journals the container. Inspect its descendants
     // before dismissing a cosmetic edit. Fall back to rechecking routes on
     // large changes, missing records, or an expired header journal.

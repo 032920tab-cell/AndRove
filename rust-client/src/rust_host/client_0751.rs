@@ -20,6 +20,7 @@ struct State {
     plugin_settings: BTreeMap<String, Json>,
     navigation_configs: BTreeSet<String>,
     followers: BTreeMap<String, Follower>,
+    navigation_monitor: Option<Box<pathfinding::NavigationMonitor>>,
     tests: BTreeMap<String, Json>,
     suites: BTreeMap<String, TestSuiteState>,
     test_cases: BTreeMap<String, TestCaseState>,
@@ -63,6 +64,9 @@ struct Follower {
     destination: Option<[f64; 3]>,
     arrival_radius: f64,
     position: Option<[f64; 3]>,
+    checked: Option<u64>,
+    #[cfg(test)]
+    searches: usize,
     waypoints: Vec<NavigationWaypoint>,
     index: usize,
     auto_generate: bool,
@@ -77,6 +81,9 @@ impl Default for Follower {
             destination: None,
             arrival_radius: 0.0,
             position: None,
+            checked: None,
+            #[cfg(test)]
+            searches: 0,
             waypoints: Vec::new(),
             index: 0,
             auto_generate: true,
@@ -627,6 +634,7 @@ fn follower_allow_all(lua: &Lua, _: &WorldRef, id: &str, _: MultiValue) -> mlua:
     let follower = state.followers.entry(id.into()).or_default();
     follower.allowed = ["Walk", "Jump", "Climb", "Swim"].into_iter().map(str::to_owned).collect();
     pathfinding::navigation_allowed(&mut follower.agent, &follower.allowed);
+    follower.checked = None;
     Ok(MultiValue::new())
 }
 
@@ -655,6 +663,7 @@ fn follower_set_allowed(
     let mut state = state.borrow_mut();
     let follower = state.followers.entry(id.into()).or_default();
     pathfinding::navigation_allowed(&mut follower.agent, &allowed);
+    follower.checked = None;
     follower.allowed = allowed;
     Ok(MultiValue::new())
 }
@@ -680,6 +689,7 @@ fn follower_set_costs(
     let mut state = state.borrow_mut();
     let follower = state.followers.entry(id.into()).or_default();
     pathfinding::navigation_costs(&mut follower.agent, costs.clone());
+    follower.checked = None;
     follower.costs = costs;
     Ok(MultiValue::new())
 }
@@ -720,6 +730,7 @@ fn follower_set_destination(
     let mut state = state.borrow_mut();
     let follower = state.followers.entry(id.into()).or_default();
     follower.destination = Some(destination);
+    follower.checked = None;
     follower.arrival_radius = arrival_radius;
     follower.waypoints.clear();
     follower.position = None;
@@ -732,30 +743,38 @@ fn follower_set_destination(
 fn follower_update(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Result<MultiValue> {
     let position = args.front().ok_or_else(|| mlua::Error::RuntimeError("Update expects a Vector3".into())).and_then(|value| vec3(lua, value))?;
     let state = state(lua);
-    let (agent, destination, compute) = {
+    let compute = {
         let mut state = state.borrow_mut();
-        let follower = state.followers.entry(id.into()).or_default();
-        follower.position = Some(position);
-        (
-            follower.agent.clone(),
-            follower.destination,
-            follower.auto_generate && follower.destination.is_some() && follower.waypoints.is_empty(),
-        )
+        let State { followers, navigation_monitor, .. } = &mut *state;
+        let follower = followers.get_mut(id).ok_or_else(|| mlua::Error::RuntimeError("Missing follower".into()))?;
+        let moved = follower.position.replace(position) != Some(position);
+        follower.destination.filter(|_| follower.auto_generate).and_then(|destination| {
+            // Share one change cursor across followers, separate from Path
+            // signal delivery so Update cannot consume Blocked notifications.
+            let revision = navigation_monitor.get_or_insert_with(Default::default).navigation_revision(ctx);
+            let retry = follower.waypoints.is_empty() && moved;
+            (follower.checked != Some(revision) || retry)
+                .then(|| (follower.agent.clone(), destination, revision))
+        })
     };
-    let computed = compute.then(|| navigation_result(ctx, &agent, position, destination.unwrap()));
+    let computed = compute.map(|(agent, destination, revision)|
+        (revision, navigation_result(ctx, &agent, position, destination)));
     let status = {
         let mut state = state.borrow_mut();
-        let follower = state.followers.entry(id.into()).or_default();
-        if let Some((path_status, waypoints)) = computed {
-            if path_status == "Success" && !waypoints.is_empty() {
+        let follower = state.followers.get_mut(id).unwrap();
+        if let Some((revision, (path_status, waypoints))) = computed {
+            #[cfg(test)]
+            { follower.searches += 1; }
+            follower.checked = Some(revision);
+            if path_status != "Success" || waypoints.is_empty() {
+                follower.waypoints.clear();
+                follower.index = 0;
+            } else if follower.waypoints != waypoints {
                 follower.waypoints = waypoints;
                 // Actions describe the outgoing edge. Skip an ordinary start
                 // point, but keep a jump or link that begins at the origin.
                 follower.index = usize::from(follower.waypoints.len() > 1
                     && follower.waypoints[0].action == "Walk");
-            } else {
-                follower.waypoints.clear();
-                follower.index = 0;
             }
         }
         if follower.destination.is_none() {
@@ -890,6 +909,7 @@ fn follower_reset(lua: &Lua, ctx: &WorldRef, id: &str, _: MultiValue) -> mlua::R
     let mut state = state.borrow_mut();
     if let Some(follower) = state.followers.get_mut(id) {
         follower.destination = None;
+        follower.checked = None;
         follower.position = None;
         follower.waypoints.clear();
         follower.index = 0;
@@ -2208,6 +2228,48 @@ mod tests {
     }
 
     #[test]
+    fn navigation_follower_replans_when_a_bridge_disappears_and_returns() {
+        let (lua, _) = setup();
+        lua.load(r#"
+            local nav = game:GetService("NavigationService")
+            local function slab(x)
+                local part = Instance.new("Part", workspace)
+                part.Anchored = true
+                part.Size, part.Position = Vector3.new(30,2,16), Vector3.new(x,-1,0)
+                return part
+            end
+            slab(-30)
+            local bridge = slab(0)
+            slab(30)
+            local start, goal = Vector3.new(-30,0,0), Vector3.new(30,0,0)
+            local follower = nav:CreatePathFollower({AgentCanJump=false})
+            follower:SetDestination(goal)
+            follower:Update(start)
+            assert(follower.Status.Name == "TraversingPath")
+            follower:GetNextWaypoint()
+            local nextPoint = follower:GetNextPosition()
+            assert(nextPoint)
+            local hud = Instance.new("ScreenGui")
+            follower:Update(start)
+            assert(follower:GetNextPosition() == nextPoint, "unrelated edit reset progress")
+            bridge.CanCollide = false
+            follower:Update(start)
+            assert(follower.Status.Name == "Failed" and not follower:GetNextPosition(), "stale bridge")
+            for _ = 1, 50 do follower:Update(start) end
+            bridge.CanCollide = true
+            follower:Update(start)
+            assert(follower.Status.Name == "TraversingPath" and follower:GetNextPosition())
+            bridge:Destroy()
+            follower:Update(start)
+            assert(follower.Status.Name == "Failed")
+            follower:Update(goal)
+            assert(follower.Status.Name == "Arrived")
+        "#).exec().unwrap();
+        // Initial route, three bridge edits, and a new start after failure.
+        assert_eq!(state(&lua).borrow().followers.values().next().unwrap().searches, 5);
+    }
+
+    #[test]
     fn navigation_preserves_custom_links_at_the_start_of_a_route() {
         let (lua, _) = setup();
         lua.load(r#"
@@ -2241,6 +2303,11 @@ mod tests {
             assert(not follower:EnterLink())
             assert(follower:GetNextPosition() == goal)
             assert(follower:GetNextWaypoint().action == Enum.PathWaypointAction.Walk)
+            follower:SetDestination(goal)
+            follower:Update(start)
+            link:Destroy()
+            follower:Update(start)
+            assert(follower.Status.Name == "Failed" and not follower:EnterLink())
         "#).exec().unwrap();
     }
 

@@ -8,6 +8,7 @@ mod links;
 #[path = "pathfinding_monitor.rs"]
 mod monitor;
 pub(super) use monitor::refresh;
+pub(super) use monitor::Monitor as NavigationMonitor;
 #[path = "pathfinding_terrain.rs"]
 mod terrain;
 
@@ -3194,7 +3195,7 @@ fn distance(a: [f64; 3], b: [f64; 3]) -> f32 {
     (dx * dx + dy * dy + dz * dz).sqrt() as f32
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub(crate) struct NavigationWaypoint {
     pub position: [f64; 3],
     pub action: &'static str,
