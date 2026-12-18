@@ -633,6 +633,38 @@ mod checks {
     }
 
     #[test]
+    fn pitched_ladder_sensor_samples_thin_rung_faces_at_their_depth() {
+        let (lua, _, _) = tests::setup_world(vec![]);
+        lua.load(r#"
+            local v = Vector3.new
+            local function rung(y)
+                local p = Instance.new("Part",workspace)
+                p.Anchored,p.Size,p.Position = true,v(4,.0625,.5),v(0,y,-2.25)
+                return p
+            end
+            local root = Instance.new("Part",workspace)
+            local low,high = rung(22),rung(23)
+            local s = Instance.new("ControllerPartSensor",root)
+            s.SearchDistance,s.LadderSearchHeight,s.LadderSearchOffset = 5,6,0
+            for _, mode in {Enum.SensorMode.Ladder,Enum.SensorMode.ClassicLadder} do
+                s.SensorMode = mode
+                for _, slope in {0.25,-0.25} do
+                    root.CFrame = CFrame.new(0,20,0)*CFrame.Angles(math.atan(slope),0,0)
+                    for _,depth in {2,3} do
+                        low.Position = v(0,22,-depth-.25)
+                        high.Position = v(0,23,-depth-.25)
+                        assert(s.SensedPart==low, "missed pitched ladder at "..slope)
+                        assert(math.abs(s.HitFrame.Position.Z+depth)<.0001)
+                        assert(s.HitNormal==Vector3.zAxis)
+                        high.Position = v(0,24.25,-depth-.25)
+                        assert(not s.SensedPart, "accepted oversized gap")
+                    end
+                end
+            end
+        "#).exec().unwrap();
+    }
+
+    #[test]
     fn ladder_sensor_resolves_thin_rungs_and_exact_gaps() {
         let (lua, _, _) = tests::setup_world(vec![]);
         lua.load(r#"

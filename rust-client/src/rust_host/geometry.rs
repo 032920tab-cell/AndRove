@@ -3900,7 +3900,7 @@ fn contains_probe(origin: [f64; 3], center: [f64; 3], rotation: [f64; 9], half: 
     Collider::from_half(ShapeKind::of("Part", Some(shape)), center, rotation, half, false).contains(origin)
 }
 
-/// Split horizontal ladder scans at nearby part boundaries. The caller's
+/// Split ladder scans at nearby part boundaries. The caller's
 /// regular grid still samples curved surfaces and gaps inside mesh bounds.
 /// Also report whether a truss could intersect this scan. If the boundary
 /// budget runs out, unseen candidates can still include a truss.
@@ -3910,7 +3910,6 @@ pub(crate) fn ladder_cuts(
 ) -> (usize, bool) {
     let world = ctx.borrow();
     let any_truss = world.nodes.class_count(&["TrussPart"]) != 0;
-    if dir[1].abs() > 1e-7 { return (0, any_truss); }
     RayCache::refresh(&world);
     let mut bounds = WorldAabb::from_ray(origin, dir, reach);
     bounds.high[1] += height;
@@ -3918,14 +3917,40 @@ pub(crate) fn ladder_cuts(
     let cache = world.ray_cache.borrow();
     let mut n = 0;
     let mut nearby = false;
-    let mut add = |row: &CachedPart, pos: [f64;3], ext: [f64;3]| {
+    let mut add = |row: &CachedPart, pos: [f64;3], rot: [f64;9], ext: [f64;3]| {
         if row.flags & PREP_POSE == 0 {
             nearby |= any_truss && world.nodes.class_name(&row.id) == Some("TrussPart");
             return true;
         }
         if !bounds.overlaps_center_extents(pos, ext) { return true; }
         nearby |= any_truss && world.nodes.class_name(&row.id) == Some("TrussPart");
-        for y in [pos[1]-ext[1], pos[1]+ext[1]] {
+        // A pitched beam reaches the near face above or below its launch
+        // height. Clip in XZ to recover that distance. Use local axes for
+        // upright yawed rungs; tilted parts retain the conservative box.
+        let mut center = pos[1];
+        if dir[1] != 0. {
+            let delta = sub3(origin, pos);
+            let (start, ray, half) = if rot[3].abs().max(rot[5].abs()) < 1e-7 {
+                (mul_t(rot, delta), mul_t(rot, dir), scale3(row.size, 0.5))
+            } else {
+                (delta, dir, ext)
+            };
+            let mut near = 0_f64;
+            let mut far = reach;
+            for i in [0, 2] {
+                if ray[i] == 0. {
+                    if start[i].abs() > half[i] { return true; }
+                } else {
+                    let a = (-half[i] - start[i]) / ray[i];
+                    let b = (half[i] - start[i]) / ray[i];
+                    near = near.max(a.min(b));
+                    far = far.min(a.max(b));
+                    if near > far { return true; }
+                }
+            }
+            center -= dir[1] * near;
+        }
+        for y in [center-ext[1], center+ext[1]] {
             if y <= origin[1] || y >= origin[1]+height { continue; }
             if n == cuts.len() { return false; }
             cuts[n] = y;
@@ -3938,7 +3963,7 @@ pub(crate) fn ladder_cuts(
             if pose.owner == owner { continue; }
             let Some(i) = cache.find(pose.id) else { continue };
             let row = &cache.parts[i];
-            if !add(row, pose.pos, obb_world_extents(&pose.rot, scale3(row.size, 0.5), false)) {
+            if !add(row, pose.pos, pose.rot, obb_world_extents(&pose.rot, scale3(row.size, 0.5), false)) {
                 return (n, any_truss);
             }
         }
@@ -3947,7 +3972,7 @@ pub(crate) fn ladder_cuts(
         if moving.is_some_and(|(s,_)| s.displaced.contains(row.id.as_ref())) {
             continue;
         }
-        if !add(row, row.pos, row.ext) { return (n, any_truss); }
+        if !add(row, row.pos, row.rotation(), row.ext) { return (n, any_truss); }
     }
     (n, nearby)
 }
