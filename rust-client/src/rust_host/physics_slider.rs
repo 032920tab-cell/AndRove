@@ -101,8 +101,12 @@ impl Stop {
     }
 }
 
-pub(super) fn relative_gravity(ma: f64, mb: f64, axis_y: f64, gravity: f64) -> f64 {
-    match (ma > 0., mb > 0.) {
+pub(super) fn relative_gravity(
+    mc: &MechanicalConstraintSpec, bodies: &[SimulatedAssembly], axis_y: f64, gravity: f64,
+) -> f64 {
+    // Match free velocity integration: flying bodies have inertia but no weight.
+    let falls = |ep: &ConstraintEndpoint| ep.body().is_some_and(|i| !bodies[i].humanoid_flying);
+    match (falls(&mc.ep0), falls(&mc.ep1)) {
         (false, true) => -gravity * axis_y,
         (true, false) => gravity * axis_y,
         _ => 0.,
@@ -126,9 +130,8 @@ pub(super) fn crossings(
     let station = dot3(sub3(q, p), axis);
     let (lo, hi) = (lower_limit.min(upper_limit), lower_limit.max(upper_limit));
     if station < lo || station > hi || hi == lo { return; }
-    // The motor acts after the gravity kick. Gravity cancels in relative
-    // motion when both ends are free, and reverses with attachment order.
-    let acceleration = relative_gravity(ma, mb, axis[1], gravity);
+    // The motor acts after gravity. Only equal accelerations cancel.
+    let acceleration = relative_gravity(mc, bodies, axis[1], gravity);
     let driven_rate = |h| {
         let incoming = initial + acceleration * h;
         drive_limits(&mc.kind, station, h).map_or(incoming, |drive| {
@@ -205,7 +208,7 @@ pub(super) fn release_stop(
     if stop.permits(rate) { return; }
     // Gravity pushing into an already engaged stop is a support load,
     // not impact speed. Still cancel the full kick in the reaction.
-    let kick = relative_gravity(ma, mb, axis[1], gravity_step);
+    let kick = relative_gravity(mc, bodies, axis[1], gravity_step);
     let incident = if stop.permits(kick) { rate } else { rate - kick };
     let target = stop.target(incident, restitution).unwrap_or(0.);
     let impulse = scale3(axis, (target - rate) / (ma + mb));
@@ -448,6 +451,7 @@ pub(super) fn drive_pair(
     point: [f64; 3],
     pivot: Option<(Pivot, (f64, f64))>,
     drive: Drive,
+    kick: f64,
 ) {
     let total = a.mass + b.mass;
     let mu = a.mass * b.mass / total;
@@ -458,7 +462,7 @@ pub(super) fn drive_pair(
     let relative = sub3(b.ang_vel, a.ang_vel);
     let drift = add3(cross3(a.ang_vel, r), cross3(relative, arm));
     let speed = dot3(axis, sub3(sub3(b.lin_vel, a.lin_vel), drift));
-    let change = drive.change(speed);
+    let change = drive.change_under_load(speed, kick);
     if change == 0. && pivot.as_ref().is_none_or(|(_, (dw, _))| *dw == 0.) {
         return;
     }

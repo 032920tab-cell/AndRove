@@ -7313,6 +7313,7 @@ fn apply_constraint_actuators(
                 }
                 return;
             };
+            let kick = slider::relative_gravity(mc, assemblies, axis[1], gravity * h);
             if let (Some(i), Some(j)) = (mc.ep0.body(), mc.ep1.body()) {
                 if let Ok([a, b]) = assemblies.get_disjoint_mut([i, j]) {
                     let pivot = spin.as_ref().map(|spin| {
@@ -7321,11 +7322,10 @@ fn apply_constraint_actuators(
                         let pivot = slider::Pivot { point: p1, axis, stop: spin.angular_stop(&r0, &r1) };
                         (pivot, spin.request(rate, h, &r0, &r1))
                     });
-                    slider::drive_pair(a, b, axis, p1, pivot, drive);
+                    slider::drive_pair(a, b, axis, p1, pivot, drive, kick);
                 }
                 return;
             }
-            let kick = slider::relative_gravity(inv_m0, inv_m1, axis[1], gravity * h);
             let applied_dv = drive.applied_change(vs, inv_sum, kick);
             if let ConstraintEndpoint::Assembly { asm_idx, .. } = mc.ep0 {
                 assemblies[asm_idx].lin_vel = sub3(

@@ -2733,6 +2733,47 @@ fn moving_rails_and_rotary_stops_engage_after_idle_short_frames() {
 }
 
 #[test]
+fn vertical_rail_impact_uses_each_endpoints_gravity_state() {
+    run(r#"
+        workspace.Gravity=60
+        local q,b=body(0)
+        a.CFrame=CFrame.fromMatrix(Vector3.zero,Vector3.yAxis,-Vector3.xAxis)
+        b.CFrame=a.CFrame
+        local model=Instance.new("Model",workspace)
+        q.Name="HumanoidRootPart"
+        q.Parent=model
+        model.PrimaryPart=q
+        local hum=Instance.new("Humanoid",model)
+        hum:ChangeState(Enum.HumanoidStateType.Flying)
+        for _,cls in {"PrismaticConstraint","CylindricalConstraint"} do
+            local j=Instance.new(cls,workspace)
+            j.LimitsEnabled,j.Restitution=true,.75
+            j.LowerLimit,j.UpperLimit=0,5
+            for _,fixed in {true,false} do
+                p.Anchored=fixed
+                for _,rev in {false,true} do
+                    local lower,upper=if fixed then a else b,if fixed then b else a
+                    j.Attachment0,j.Attachment1=if rev then upper else lower,if rev then lower else upper
+                    j.LowerLimit,j.UpperLimit=if rev then -5 else 0,if rev then 0 else 5
+                    p.CFrame=CFrame.new(0,50,0)
+                    q.CFrame=p.CFrame
+                    p.AssemblyLinearVelocity=if fixed then Vector3.zero else v(0,-8,0)
+                    q.AssemblyLinearVelocity=if fixed then v(0,-8,0) else Vector3.zero
+                    step()
+                    assert(hum:GetState()==Enum.HumanoidStateType.Flying)
+                    local relative=upper.Parent.AssemblyLinearVelocity-lower.Parent.AssemblyLinearVelocity
+                    near(relative,v(0,6,0),cls.." rebound")
+                    if not fixed then
+                        near(p.AssemblyLinearVelocity+q.AssemblyLinearVelocity,v(0,-9,0),"momentum")
+                    end
+                end
+            end
+            j:Destroy()
+        end
+    "#);
+}
+
+#[test]
 fn vertical_rail_drive_must_overcome_weight_to_leave_stop() {
     run(r#"
         workspace.Gravity=60

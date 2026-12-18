@@ -14,7 +14,10 @@ pub(super) fn passive(mc: &MechanicalConstraintSpec, bodies: &[SimulatedAssembly
         ConstraintEndpoint::Assembly { asm_idx, local_pos, .. } => {
             let body = &bodies[*asm_idx];
             let center = body.inertia.as_ref().map_or([0.; 3], |mass| mass.center);
-            body.joint_count == 1 && body.movers.is_empty() && body.humanoid_id.is_none()
+            // The slider sweep accounts for gravity per endpoint. A flying
+            // humanoid on a rail has no ground reaction or walking solver.
+            let flying_rail = body.humanoid_flying && matches!(mc.kind, ConstraintKind::Prismatic { .. });
+            body.joint_count == 1 && body.movers.is_empty() && (body.humanoid_id.is_none() || flying_rail)
                 && !body.controller_driven && (fixed_axis || len3(sub3(*local_pos, center)) < 1e-8)
         }
     })
