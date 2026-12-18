@@ -55,7 +55,7 @@ fn attachment_lift_tracks_welded_center_of_mass() {
         side.CFrame = root.CFrame + Vector3.xAxis*4
         local weld = Instance.new("WeldConstraint",root)
         weld.Part0,weld.Part1 = root,side
-        local lift = Instance.new("VectorForce",side)
+        lift = Instance.new("VectorForce",side)
         socket = Instance.new("Attachment",side)
         socket.Position = Vector3.new(-2,3,0)
         lift.Attachment0 = socket
@@ -70,7 +70,10 @@ fn attachment_lift_tracks_welded_center_of_mass() {
         ("thrust.Location=Vector3.zero",100.),
         ("socket.Position=-Vector3.xAxis",150.),
         ("socket.Position=Vector3.new(-1,0,1)",0.),
-        ("thrust.Location=Vector3.new(0,0,-2)",150.)] {
+        ("thrust.Location=Vector3.new(0,0,-2)",150.),
+        ("lift.Force+=Vector3.xAxis*30; thrust.Force-=Vector3.xAxis*30",0.),
+        ("lift.Force+=Vector3.zAxis*30; thrust.Force-=Vector3.zAxis*30",150.),
+        ("thrust.Force+=Vector3.zAxis",0.)] {
         lua.load(edit).exec().unwrap();
         super::refresh_movers(&lua, &world).unwrap();
         let w = world.borrow();

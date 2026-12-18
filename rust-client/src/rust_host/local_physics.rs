@@ -4873,12 +4873,12 @@ fn run_simulation(
                         d.frame.reference_part().is_none_or(|part| !component().any(|m| m == part))
                             && d.walker_drive(&root_rot, mass).is_some(),
                     MoverSpec::Force { force, frame, location } => {
-                        let Some(y) = centered_lift(frame, &root_rot, *force) else { return false };
+                        let world_force = lift_force(frame, &root_rot, *force);
                         let arm = if let Some(point) = location {
                             let Some(tensor) = &inertia else { return false };
                             mul_mat_vec(&root_rot, sub3(*point, tensor.center))
                         } else { [0.; 3] };
-                        lift.add(y, arm);
+                        lift.add(world_force, arm);
                         true
                     }
                     _ => false,
@@ -9173,36 +9173,41 @@ fn fire_pair_touch(
 
 // --- Mover & Constraint Parsing ---
 
-fn centered_lift(frame: &velocity::Frame, rot: &[f64; 9], force: [f64; 3]) -> Option<f64> {
+fn lift_force(frame: &velocity::Frame, rot: &[f64; 9], force: [f64; 3]) -> [f64; 3] {
     let [x, y, z] = mul_mat_vec(&frame.basis(rot), force);
     // Quarter turns in an attachment's f32 CFrame leave a tiny horizontal component.
     let tolerance = if frame.fixed_world() { 0. } else { y.abs() * 1e-6 };
-    (x.abs() <= tolerance && z.abs() <= tolerance && y.is_finite()).then_some(y)
+    if x.abs() <= tolerance && z.abs() <= tolerance { [0., y, 0.] } else { [x, y, z] }
 }
 
 #[derive(Default)]
 pub(crate) struct VerticalLift {
     centered: f64,
     offset: f64,
-    torque: [f64; 2],
+    sideways: [f64; 2],
+    torque: [f64; 3],
     tolerance: f64,
 }
 
 impl VerticalLift {
-    pub(crate) fn add(&mut self, y: f64, [x, _, z]: [f64; 3]) {
+    pub(crate) fn add(&mut self, force: [f64; 3], arm: [f64; 3]) {
+        let [x, y, z] = force;
         // Keep through-center loads independent of unbalanced thrusters.
-        if x.abs() <= 1e-6 && z.abs() <= 1e-6 {
+        if x == 0. && z == 0. && arm[0].abs() <= 1e-6 && arm[2].abs() <= 1e-6 {
             self.centered += y;
         } else {
             self.offset += y;
-            self.torque[0] -= z * y;
-            self.torque[1] += x * y;
-            self.tolerance += y.abs() * 1e-6;
+            self.sideways[0] += x;
+            self.sideways[1] += z;
+            // Opposing sideways forces can still produce a yaw couple.
+            self.torque = add3(self.torque, cross3(arm, force));
+            self.tolerance += x.abs().max(y.abs()).max(z.abs()) * 1e-6;
         }
     }
 
     fn balanced(&self) -> bool {
-        self.torque.iter().all(|moment| moment.abs() <= self.tolerance)
+        self.centered.is_finite() && self.offset.is_finite() && self.tolerance.is_finite()
+            && self.sideways.iter().chain(&self.torque).all(|v| v.abs() <= self.tolerance)
     }
 
     pub(crate) fn force(&self) -> f64 {
@@ -9211,7 +9216,7 @@ impl VerticalLift {
 }
 
 pub(crate) fn character_lift(ctx: &world::WorldRef, id: &str, class: &str,
-    belongs: impl FnOnce(&str) -> bool, center: impl FnOnce() -> Option<[f64; 3]>) -> Option<(f64, [f64; 3])> {
+    belongs: impl FnOnce(&str) -> bool, center: impl FnOnce() -> Option<[f64; 3]>) -> Option<([f64; 3], [f64; 3])> {
     let workspace = ctx.borrow().services.get("Workspace")?.clone();
     let in_scope = |p: &str| in_world_root(&ctx.borrow(), p, &workspace);
     if !in_scope(id) { return None; }
@@ -9221,7 +9226,7 @@ pub(crate) fn character_lift(ctx: &world::WorldRef, id: &str, class: &str,
     let (pos, rot) = if frame.fixed_world() && location.is_none() {
         ([0.; 3], IDENTITY_ROT)
     } else { read_part_frame(ctx, &part)? };
-    let lift = centered_lift(&frame, &rot, force)?;
+    let lift = lift_force(&frame, &rot, force);
     let arm = if let Some(point) = location {
         add3(sub3(pos, center()?), mul_mat_vec(&rot, point))
     } else { [0.; 3] };

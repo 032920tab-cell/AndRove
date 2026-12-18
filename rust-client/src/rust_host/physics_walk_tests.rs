@@ -2681,6 +2681,33 @@ fn vertical_force_and_line_drive_share_the_same_external_acceleration() {
 }
 
 #[test]
+fn mirrored_angled_thrusters_walk_only_when_yaw_also_balances() {
+    for yaw in [0, 20] {
+        run(&format!(r#"
+            workspace.Gravity=100
+            root.CFrame=CFrame.new(0,8,0)
+            for _,sign in ipairs({{-1,1}}) do
+                local f=Instance.new("VectorForce",root)
+                f.Attachment0=Instance.new("Attachment",root)
+                f.Attachment0.Position=v(sign,1,0)
+                -- The rig turns toward its walk direction; the thrust axes
+                -- must turn with the lever arms to stay balanced.
+                f.RelativeTo=Enum.ActuatorRelativeTo.Attachment0
+                f.Force=v(-30*sign,50,{yaw}*sign)*root.AssemblyMass
+            end
+            walk()
+            steps(6)
+            if {yaw}==0 then
+                assert((root.Position-v(1.6,8,0)).Magnitude<.001,tostring(root.Position))
+                assert(root.AssemblyAngularVelocity.Magnitude<.001,tostring(root.AssemblyAngularVelocity))
+            else
+                assert(math.abs(root.AssemblyAngularVelocity.Y)>1,tostring(root.AssemblyAngularVelocity))
+            end
+        "#));
+    }
+}
+
+#[test]
 fn balanced_vertical_thrusters_preserve_walking_until_one_cuts_out() {
     run(r#"
         workspace.Gravity=100
