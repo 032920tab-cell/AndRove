@@ -409,7 +409,11 @@ impl Drive {
             } else {
                 // AccelerationTime is measured to the requested speed;
                 // DecelerationTime is measured from full speed to rest.
-                let (target, time) = if input == [0.; 3] || speed == 0. {
+                let (target, time) = if speed == 0. {
+                    // No walking speed to ramp from. Let contact traction
+                    // alone bring the root to rest relative to its support.
+                    (0., 0.)
+                } else if input == [0.; 3] {
                     (speed, prop("DecelerationTime", 0.))
                 } else {
                     (speed * len3(input), prop("AccelerationTime", 0.))
@@ -998,6 +1002,30 @@ mod checks {
         step();
         lua.load("table.sort(changes); assert(table.concat(changes,',')=='afalse,atrue,gfalse,gtrue',table.concat(changes,','))").exec().unwrap();
     }
+    #[test]
+    fn zero_walk_speed_retains_ground_traction_relative_to_platform() {
+        run(r#"
+            m.ActiveController=g
+            local belt=workspace.Baseplate
+            g.DecelerationTime=.5
+            for _, zeroBase in {true,false} do
+                m.BaseMoveSpeed=zeroBase and 0 or 12
+                g.MoveSpeedFactor=zeroBase and .5 or 0
+                for _, speed in {0,5} do
+                    belt.AssemblyLinearVelocity=v(speed,0,0)
+                    p.AssemblyLinearVelocity=v(-3,0,0)
+                    workspace:StepPhysics(.6)
+                    assert(math.abs(p.AssemblyLinearVelocity.X-speed)<.001,tostring(p.AssemblyLinearVelocity))
+                end
+            end
+            belt.CustomPhysicalProperties=PhysicalProperties.new(1,0,0,1,1)
+            g.Friction=0
+            p.AssemblyLinearVelocity=v(-3,0,0)
+            workspace:StepPhysics(.1)
+            assert(math.abs(p.AssemblyLinearVelocity.X+3)<.001)
+        "#)
+    }
+
     #[test]
     fn ground_analog_input_ramps_to_requested_speed_then_brakes_at_full_rate() {
         run(r#"
