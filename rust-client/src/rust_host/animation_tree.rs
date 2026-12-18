@@ -185,18 +185,17 @@ impl Builder {
             return Ok(false);
         }
         loop {
-            let Some(frame) = clip.keyframe_json(self.frame_index) else {
+            let Some(frame) = clip.keyframes().get(self.frame_index) else {
                 return Ok(true);
             };
-            let frame = &frame;
             let Some(frame_id) = self.frame.clone() else {
                 self.frame = Some(self.create(
                     lua,
                     ctx,
                     "Keyframe",
-                    frame["name"].as_str().unwrap(),
+                    frame.name.as_deref().ok_or_else(|| err("invalid keyframe name"))?,
                     Some(&root),
-                    json!({"Time":frame["time"]}),
+                    json!({"Time":frame.time}),
                 )?);
                 return Ok(false);
             };
@@ -217,7 +216,7 @@ impl Builder {
                 self.channel += 1;
                 return Ok(false);
             }
-            if let Some(number) = optional_array(frame, "number_poses")?.get(self.number) {
+            if let Some(number) = frame.number_row(&poses.numbers, self.number) {
                 let path = path(&number["path"])?;
                 let folder_path = &path[..path.len() - 1];
                 let Some(folder) = self.paths.get(folder_path).cloned() else {
@@ -236,7 +235,7 @@ impl Builder {
                 self.number += 1;
                 return Ok(false);
             }
-            if let Some(marker) = frame["markers"].as_array().unwrap().get(self.marker) {
+            if let Some(marker) = frame.markers().get(self.marker) {
                 self.create(
                     lua,
                     ctx,

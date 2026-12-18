@@ -86,24 +86,28 @@ impl KeyframeMeta {
     pub fn markers(&self) -> &[Json] {
         self.field("markers").and_then(Json::as_array).map_or(&[], Vec::as_slice)
     }
+    /// The tree builder advances one node per step. Decode just its current row.
+    pub fn number_row(&self, numbers: &[NumberChannel], row: usize) -> Option<Json> {
+        let Some(channels) = &self.numbers else {
+            return self.field("number_poses")?.as_array()?.get(row).cloned();
+        };
+        let channel = numbers.get(*channels.get(row)? as usize)?;
+        let key = channel.key_at(self.time)?;
+        let mut out = serde_json::Map::new();
+        out.insert("path".into(), Json::Array(channel.path.iter()
+            .map(|name| Json::String(name.to_string())).collect()));
+        out.insert("value".into(), Json::from(key.value));
+        out.insert("weight".into(), Json::from(key.weight));
+        out.insert("easing_style".into(), Json::from(key.style));
+        out.insert("easing_direction".into(), Json::from(key.direction));
+        Some(Json::Object(out))
+    }
     /// The keyframe as its clip JSON had it, without `poses`.
     fn json(&self, numbers: &[NumberChannel]) -> Json {
         let mut out = self.rest.as_deref().cloned().unwrap_or_default();
         if let Some(channels) = &self.numbers {
-            let rows = channels
-                .iter()
-                .filter_map(|&index| {
-                    let channel = numbers.get(index as usize)?;
-                    let key = channel.key_at(self.time)?;
-                    let mut row = serde_json::Map::new();
-                    row.insert("path".into(), Json::Array(channel.path.iter()
-                        .map(|name| Json::String(name.to_string())).collect()));
-                    row.insert("value".into(), Json::from(key.value));
-                    row.insert("weight".into(), Json::from(key.weight));
-                    row.insert("easing_style".into(), Json::from(key.style));
-                    row.insert("easing_direction".into(), Json::from(key.direction));
-                    Some(Json::Object(row))
-                })
+            let rows = (0..channels.len())
+                .filter_map(|row| self.number_row(numbers, row))
                 .collect();
             out.insert("number_poses".into(), Json::Array(rows));
         }
