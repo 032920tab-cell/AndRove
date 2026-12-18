@@ -153,6 +153,52 @@ fn luau_transport_regions_cancel_and_asset_replacement() {
 }
 
 #[test]
+fn asset_alias_signals_see_coherent_values_and_allow_callback_replacement() {
+    let (lua,ctx,scheduler)=setup();
+    lua.load(r#"
+        counts={Asset=0,AssetId=0,AudioContent=0}
+        mismatch=false
+        for key in counts do
+            p:GetPropertyChangedSignal(key):Connect(function()
+                counts[key]+=1
+                local expected=if p.Asset=="" then Content.none else Content.fromUri(p.Asset)
+                if p.AssetId~=p.Asset or p.AudioContent~=expected then mismatch=true end
+            end)
+        end
+        function check(n)
+            assert(not mismatch)
+            for key,count in counts do assert(count==n,key..":"..count.." vs "..n) end
+        end
+        p.AudioContent=Content.none
+        assert(p.Asset=="" and p.AssetId=="" and p.AudioContent==Content.none)
+    "#).exec().unwrap();
+    pump(&lua,&scheduler);
+    lua.load(r#"
+        check(1)
+        p.AssetId="rbxassetid://1500"
+    "#).exec().unwrap();
+    pump(&lua,&scheduler);
+    lua.load(r#"
+        check(2)
+        p.Asset=p.Asset
+        p.AudioContent=p.AudioContent
+        p.AssetId=p.AssetId
+    "#).exec().unwrap();
+    pump(&lua,&scheduler);
+    lua.load(r#"
+        check(2)
+        p:GetPropertyChangedSignal("AudioContent"):Connect(function()
+            if p.Asset=="" then p.AssetId="rbxassetid://1500" end
+        end)
+        p.Asset=""
+    "#).exec().unwrap();
+    pump(&lua,&scheduler);
+    super::super::step(&lua,&ctx,0.).unwrap();
+    pump(&lua,&scheduler);
+    lua.load("check(4);assert(p.Asset=='rbxassetid://1500')").exec().unwrap();
+}
+
+#[test]
 fn asset_replacement_notifies_transport_changes_once_across_aliases() {
     let (lua,ctx,scheduler)=setup();
     lua.load(r#"

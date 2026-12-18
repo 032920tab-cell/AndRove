@@ -562,18 +562,31 @@ fn setter(lua: &Lua, ctx: &WorldRef, id: &str, key: &str, value: Value) -> mlua:
     });
     if asset {
         let address = reflection::as_address(raw.clone());
-        world::set_property(lua, ctx, id, "Asset", address.clone())?;
-        world::set_engine_property(ctx, id, "AssetId", address.clone(), None)?;
-        if key == "AudioContent" {
-            world::set_property(lua, ctx, id, key, raw.clone())?;
+        let old_address = reference(ctx, id);
+        let old_content = world::get_property(ctx, id, "AudioContent")
+            .map(reflection::as_content)
+            .unwrap_or_else(|_| reflection::as_content(json!(old_address)));
+        let content = if key == "AudioContent" {
+            raw.clone()
         } else {
-            world::set_engine_property(
-                ctx,
-                id,
-                "AudioContent",
-                reflection::as_content(address),
-                None,
-            )?;
+            reflection::as_content(address.clone())
+        };
+        // Write only one side of the reflected pair. Writing both clears
+        // the first override and loses the previous value for comparison.
+        if key == "AudioContent" {
+            world::set_property(lua, ctx, id, key, content.clone())?;
+        } else {
+            world::set_property(lua, ctx, id, "Asset", address.clone())?;
+        }
+        world::set_engine_property(ctx, id, "AssetId", address.clone(), None)?;
+        if address.as_str() != Some(old_address.as_str()) {
+            if key == "AudioContent" {
+                world::emit_property_changed_direct(lua, ctx, id, "Asset")?;
+            }
+            world::emit_property_changed_direct(lua, ctx, id, "AssetId")?;
+        }
+        if key != "AudioContent" && old_content != content {
+            world::emit_property_changed_direct(lua, ctx, id, "AudioContent")?;
         }
     } else {
         world::set_property(lua, ctx, id, key, raw.clone())?;
