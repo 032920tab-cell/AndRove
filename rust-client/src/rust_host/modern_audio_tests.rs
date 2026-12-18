@@ -144,6 +144,38 @@ fn legacy_asset_duration_drives_loaded_played_and_ended() {
 }
 
 #[test]
+fn legacy_meters_share_one_buffer_until_last_voice_stops() {
+    let (lua, ctx, _) = setup();
+    lua.load("p:Destroy()").exec().unwrap();
+    super::super::step(&lua, &ctx, 0.).unwrap();
+    assert!(ensure_store(&lua).mixer.is_none());
+    lua.load(r#"
+        function voice()
+            local s=Instance.new("Sound",audio)
+            s.SoundId="rbxassetid://1500"
+            s:Play()
+            s.TimePosition=.25
+            return s
+        end
+        a,b=voice(),voice()
+    "#).exec().unwrap();
+    for _ in 0..300 {
+        super::super::step(&lua, &ctx, 0.).unwrap();
+        let (a,b) = lua.load("return a.PlaybackLoudness,b.PlaybackLoudness").eval::<(f64,f64)>().unwrap();
+        if a > 0. && b > 0. { break; }
+        thread::sleep(Duration::from_millis(2));
+    }
+    lua.load("assert(a.PlaybackLoudness>350 and a.PlaybackLoudness==b.PlaybackLoudness)").exec().unwrap();
+    let bytes = super::super::sound_bytes(&lua);
+    assert!((96000..110000).contains(&bytes), "two meters: {bytes} bytes");
+    lua.load("a:Stop()").exec().unwrap();
+    super::super::step(&lua, &ctx, 0.).unwrap();
+    lua.load("assert(b.PlaybackLoudness>350); b:Stop()").exec().unwrap();
+    super::super::step(&lua, &ctx, 0.).unwrap();
+    assert!(ensure_store(&lua).mixer.is_none());
+}
+
+#[test]
 fn legacy_sound_loudness_tracks_real_audio_and_releases_samples() {
     let (lua, ctx, _) = setup();
     lua.load(r#"
@@ -162,6 +194,8 @@ fn legacy_sound_loudness_tracks_real_audio_and_releases_samples() {
         thread::sleep(Duration::from_millis(2));
     }
     assert!((352.0..355.0).contains(&level), "half-scale sine: {level}");
+    let extra = super::super::sound_bytes(&lua).saturating_sub(baseline);
+    assert_eq!(extra, std::mem::size_of::<SoundMeter>());
     lua.load(r#"
         sound:Pause()
         assert(sound.PlaybackLoudness==0)

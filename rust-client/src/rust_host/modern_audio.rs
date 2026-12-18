@@ -33,37 +33,28 @@ const RATE: f64 = 48000.;
 // Keep decoding off the VM thread and share the AudioPlayer memory budget.
 #[derive(Default)]
 pub(super) struct SoundMeter {
-    pending: Option<Receiver<Option<audio_samples::Loaded>>>,
-    pcm: Option<audio_samples::Pcm>,
-    failed: bool,
+    source: std::rc::Weak<audio_samples::Pcm>,
     last: Option<([usize; 5], f64)>,
 }
 
 impl SoundMeter {
-    pub(super) fn bytes(&self) -> usize {
-        std::mem::size_of::<Self>() + self.pcm.as_ref().map_or(0, |p| p.samples.capacity() * 2)
-    }
-
-    pub(super) fn read(&mut self, lua: &Lua, uri: &str, time: f64,
+    pub(super) fn read(&mut self, lua: &Lua, mixer: &mut Mixer, now: f64, uri: &str, time: f64,
         play: [f64; 2], repeat: [f64; 2], loops: u64) -> f64 {
-        if self.failed { return 0.; }
-        if self.pcm.is_none() && self.pending.is_none() {
-            match audio_samples::load(lua, uri, true) {
-                Ok(rx) => self.pending = Some(rx),
-                Err(audio_samples::LoadError::Busy) => return 0.,
-                Err(audio_samples::LoadError::Unavailable) => self.failed = true,
-            }
+        let asset = match mixer.assets.get_mut(uri) {
+            Some(a) => a,
+            None => mixer.assets.entry(uri.to_owned()).or_default(),
+        };
+        asset.demand = true;
+        asset.last_read = now;
+        if asset.samples.is_none() {
+            asset.request(lua, uri);
+            return 0.;
         }
-        if let Some(rx) = &self.pending {
-            match rx.try_recv() {
-                Err(mpsc::TryRecvError::Empty) => return 0.,
-                Ok(Some(loaded)) => self.pcm = loaded.pcm,
-                _ => {}
-            }
-            self.pending = None;
-            self.failed = self.pcm.is_none();
+        let pcm = asset.samples.as_ref().unwrap();
+        if self.source.as_ptr() != Rc::as_ptr(pcm) {
+            self.source = Rc::downgrade(pcm);
+            self.last = None;
         }
-        let Some(pcm) = &self.pcm else { return 0. };
         let frame = |t: f64| (t * pcm.rate as f64) as usize;
         let end = frame(time);
         if time < play[0] || time > play[1] || end > pcm.frames() { return 0.; }
@@ -868,7 +859,7 @@ pub(super) fn step(lua: &Lua, ctx: &WorldRef, elapsed: f64, status: Vec<(String,
         m.prune |= previous != m.players.len();
     }
     drop(w);
-    if m.players.is_empty() && !sounds.iter().any(|s| s.mixer_pending) {
+    if m.players.is_empty() && !sounds.iter().any(|s| s.mixer_pending || s.meter.is_some()) {
         // A downstream effect can still have delayed samples even after
         // its last input disappears. Only keep the live analyzer histories.
         if m.dynamics.is_empty() {
@@ -882,7 +873,7 @@ pub(super) fn step(lua: &Lua, ctx: &WorldRef, elapsed: f64, status: Vec<(String,
     }
     if m.prune {
         let used: HashSet<_> = m.players.values().map(|p| p.uri.as_str())
-            .chain(sounds.iter().filter(|s| s.mixer_pending).map(|s| s.asset.as_str())).collect();
+            .chain(sounds.iter().filter(|s| s.mixer_pending || s.meter.is_some()).map(|s| s.asset.as_str())).collect();
         m.assets.retain(|uri, _| used.contains(uri.as_str()));
         m.prune = false;
     }

@@ -246,7 +246,7 @@ pub(super) fn sound_bytes(lua: &Lua) -> usize {
         bytes += store.sounds.capacity() * std::mem::size_of::<SoundState>();
         for sound in &store.sounds {
             bytes += sound.id.capacity() + sound.asset.capacity()
-                + sound.meter.as_deref().map_or(0, modern_audio::SoundMeter::bytes)
+                + sound.meter.as_deref().map_or(0, std::mem::size_of_val)
                 + sound.regions.as_deref().map_or(0, std::mem::size_of_val);
         }
     }
@@ -1990,7 +1990,7 @@ fn sound_load(lua: &Lua, ctx: &WorldRef, id: &str, index: usize) -> mlua::Result
         let mut store = ensure_store(lua);
         let s = &mut store.sounds[index];
         if s.asset != uri {
-            let pending = s.mixer_pending;
+            let pending = s.mixer_pending || s.meter.is_some();
             s.replace_asset(uri.clone());
             if pending {
                 if let Some(m) = &mut store.mixer { m.prune = true; }
@@ -2071,7 +2071,8 @@ fn sound_action(
     }
     let (fire_signal, asset, playing_update, pos_update) = {
         let mut store = ensure_store(lua);
-        let sound = &mut store.sounds[index];
+        let Store { sounds, mixer, .. } = &mut *store;
+        let sound = &mut sounds[index];
         let prev_playing = sound.playing;
         let prev_pos = sound.position;
         let signal = match action {
@@ -2107,7 +2108,9 @@ fn sound_action(
             }
             _ => {
                 sound.playing = false;
-                sound.meter = None;
+                if sound.meter.take().is_some() {
+                    if let Some(m) = mixer { m.prune = true; }
+                }
                 sound.position = 0.;
                 sound.requested_position = 0.;
                 sound.loops = 0;
@@ -2234,11 +2237,13 @@ fn sound_getter(lua: &Lua, ctx: &WorldRef, id: &str, key: &str) -> mlua::Result<
     let _ = sound_load(lua, ctx, id, index)?;
     let mut store = ensure_store(lua);
     if key == "PlaybackLoudness" {
-        let s = &mut store.sounds[index];
-        let level = if s.playing && s.speed > 0. && ctx.borrow().nodes.is_live(id) {
+        let Store { sounds, mixer, clock, .. } = &mut *store;
+        let s = &mut sounds[index];
+        let level = if s.playing && s.speed > 0. && !s.asset.is_empty() && ctx.borrow().nodes.is_live(id) {
             let (play, repeat) = s.bounds();
             s.meter.get_or_insert_with(Default::default)
-                .read(lua, &s.asset, s.position, play, repeat, s.loops)
+                .read(lua, mixer.get_or_insert_with(Default::default), *clock,
+                    &s.asset, s.position, play, repeat, s.loops)
         } else { 0. };
         return Ok(Some(Value::Number(level)));
     }
@@ -2325,7 +2330,7 @@ fn set_sound_asset(
         moved = s.position != 0.;
         loaded = s.loaded;
         timed = s.duration.is_some();
-        let pending = s.mixer_pending;
+        let pending = s.mixer_pending || s.meter.is_some();
         s.replace_asset(uri.to_owned());
         if pending {
             if let Some(m) = &mut store.mixer { m.prune = true; }
@@ -4236,7 +4241,7 @@ pub fn step(lua: &Lua, ctx: &WorldRef, elapsed: f64) -> mlua::Result<()> {
             continue;
         }
         if !ctx.borrow().nodes.is_live(&sound.id) {
-            if sound.mixer_pending {
+            if sound.mixer_pending || sound.meter.is_some() {
                 if let Some(m) = mixer.as_mut() { m.prune = true; }
             }
             sound.id = String::new();
@@ -4327,7 +4332,9 @@ pub fn step(lua: &Lua, ctx: &WorldRef, elapsed: f64) -> mlua::Result<()> {
                 sound.position = 0.;
                 sound.requested_position = 0.;
                 sound.playing = false;
-                sound.meter = None;
+                if sound.meter.take().is_some() {
+                    if let Some(m) = mixer.as_mut() { m.prune = true; }
+                }
                 sound_events.push((
                     sound.id.clone(),
                     "Ended",
@@ -4361,7 +4368,9 @@ pub fn step(lua: &Lua, ctx: &WorldRef, elapsed: f64) -> mlua::Result<()> {
                     sound.position = 0.;
                     sound.requested_position = 0.;
                     sound.playing = false;
-                    sound.meter = None;
+                    if sound.meter.take().is_some() {
+                        if let Some(m) = mixer.as_mut() { m.prune = true; }
+                    }
                     sound_events.push((
                         sound.id.clone(),
                         "Ended",
