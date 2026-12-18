@@ -173,6 +173,7 @@ fn fire(
     died: bool,
     local: bool,
     death: Option<Death>,
+    created_later: &dyn Fn(&str) -> bool,
 ) -> mlua::Result<()> {
     if let Some(death) = death.filter(|_| ctx.borrow().nodes.is_live(id)) {
         // A later received state has already been committed. Report the
@@ -198,7 +199,7 @@ fn fire(
         if let Some(model) = character.filter(|p| death.break_joints
             && world::is_a(ctx, p, "Model") && !world::is_a(ctx, p, "Workspace"))
         {
-            super::joint_graph::break_attached_joints(lua, ctx, model, local, true)?;
+            super::joint_graph::break_attached_joints(lua, ctx, model, local, Some(created_later))?;
         }
     }
     signals::fire(
@@ -463,7 +464,7 @@ fn set_humanoid_health(
             break_joints: world::stored_property(ctx, id, "BreakJointsOnDeath") != Some(Json::Bool(false)),
             superseded_from: None,
         });
-        fire(lua, ctx, id, next, died, true, death)?;
+        fire(lua, ctx, id, next, died, true, death, &|_| false)?;
     }
     Ok(true)
 }
@@ -548,7 +549,12 @@ pub(super) fn install(ctx: &WorldRef) {
     world::register_method(ctx, "Humanoid", "GetCanCollideOnDeath", get_death_collision);
 }
 #[derive(Default)]
-pub(super) struct Receipt(HashMap<usize, (String, f64, bool)>, HashMap<usize, Death>);
+pub(super) struct Receipt(
+    HashMap<usize, (String, f64, bool)>,
+    HashMap<usize, Death>,
+    // Last creation index per replacement joint, shared across deaths.
+    HashMap<String, usize>,
+);
 impl Receipt {
     fn cancel_collision(&mut self, id: &str) {
         for death in self.1.values_mut() {
@@ -568,7 +574,10 @@ impl Receipt {
 
     pub(super) fn publish(&mut self, lua: &Lua, ctx: &WorldRef, index: usize) -> mlua::Result<()> {
         if let Some((id, health, died)) = self.0.remove(&index) {
-            fire(lua, ctx, &id, health, died, false, self.1.remove(&index))?;
+            let death = self.1.remove(&index);
+            fire(lua, ctx, &id, health, died, false, death, &|joint| {
+                self.2.get(joint).is_some_and(|created| *created > index)
+            })?;
         }
         Ok(())
     }
@@ -612,6 +621,14 @@ pub(super) fn prepare(ctx: &WorldRef, actions: &[Json], previous: Option<u64>,
             let n = &a["node"];
             if let (Some(id), Some(class)) = (n["id"].as_str(), n["class_name"].as_str()) {
                 receipt.cancel_collision(id);
+                // Joint cleanup runs against the committed graph. A joint
+                // created later belongs to the rebuilt rig, even if its ID
+                // was reused. Subsequent deaths can still break it.
+                if !receipt.1.is_empty() && (class == "AnimationConstraint"
+                    || super::joint_graph::breakable_joint_class(class))
+                {
+                    receipt.2.insert(id.to_owned(), index);
+                }
                 names.insert(id, n["name"].as_str().or_else(|| n["properties"]["Name"].as_str()).unwrap_or(class));
                 classes.insert(id.to_owned(), class.to_owned());
                 parents.insert(id.to_owned(), reference(&n["parent"]).or_else(|| early.parents.get(&index).cloned()));

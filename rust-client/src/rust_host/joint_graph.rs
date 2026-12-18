@@ -1709,7 +1709,7 @@ pub(crate) fn break_joints(
     if !args.is_empty() {
         return Err(err("BreakJoints expects no arguments"));
     }
-    break_attached_joints(lua, ctx, id, true, false)
+    break_attached_joints(lua, ctx, id, true, None)
 }
 
 pub(super) fn break_attached_joints(
@@ -1717,7 +1717,7 @@ pub(super) fn break_attached_joints(
     ctx: &WorldRef,
     id: &str,
     journal: bool,
-    on_death: bool,
+    created_after_death: Option<&dyn Fn(&str) -> bool>,
 ) -> mlua::Result<MultiValue> {
     let is_part = world::is_a(ctx, id, "BasePart");
     let is_model = !is_part && world::is_a(ctx, id, "Model");
@@ -1743,11 +1743,11 @@ pub(super) fn break_attached_joints(
     let to_destroy = {
         let w = ctx.borrow();
         let mut joints = Vec::new();
-        if on_death {
+        if let Some(later) = created_after_death {
             // Upgraded avatar joints are attachment based. Do not remove
             // gameplay constraints, or change the legacy BreakJoints API.
             for jid in w.nodes.matching_class_ids(|c| c == "AnimationConstraint") {
-                if !w.nodes.is_live(jid) || !world::is_inside(ctx, jid, id) {
+                if later(jid) || !w.nodes.is_live(jid) || !world::is_inside(ctx, jid, id) {
                     continue;
                 }
                 let mut deps = Vec::new();
@@ -1760,7 +1760,9 @@ pub(super) fn break_attached_joints(
             }
         }
         for jid in w.nodes.matching_class_ids(breakable_joint_class) {
-            if !w.nodes.is_live(jid) || w.nodes.live_parent(jid).is_none() {
+            if created_after_death.is_some_and(|later| later(jid))
+                || !w.nodes.is_live(jid) || w.nodes.live_parent(jid).is_none()
+            {
                 continue;
             }
             let part_ref = |key: &str| {

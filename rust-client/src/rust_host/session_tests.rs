@@ -516,8 +516,14 @@ fn humanoid_death_breaks_only_the_rig_at_the_health_edge() {
             let actions = [
                 json!({"kind":"set","sequence":2,"id":"h","fields":{"Health_XML":0}}),
                 json!({"kind":"set","sequence":3,"id":"h","fields":{"Parent":{"$ref":"b"},"BreakJointsOnDeath":!breaks}}),
+                json!({"kind":"create","sequence":4,"node":{"id":"replacement","class_name":"Motor6D",
+                    "name":"Replacement","parent":"a","properties":{"Part0":{"$ref":"p"}}}}),
+                json!({"kind":"create","sequence":5,"node":{"id":"att","class_name":"Attachment",
+                    "name":"Attachment","parent":"p"}}),
+                json!({"kind":"create","sequence":6,"node":{"id":"anim","class_name":"AnimationConstraint",
+                    "name":"Animated","parent":"a","properties":{"Attachment0":{"$ref":"att"}}}}),
             ];
-            for rows in actions.chunks(if split { 1 } else { 2 }) {
+            for rows in actions.chunks(if split { 1 } else { actions.len() }) {
                 let update = command(&mut session, json!({"op":"update","delta":{
                     "version":1,"delta":true,"sequence":rows.last().unwrap()["sequence"],"actions":rows
                 }}));
@@ -525,9 +531,10 @@ fn humanoid_death_breaks_only_the_rig_at_the_health_edge() {
             }
             let result = command(&mut session, json!({"op":"execute","source":r#"
                 return workspace.A:FindFirstChild("J")~=nil,workspace.B:FindFirstChild("K")~=nil,
-                    workspace.B:FindFirstChild("H")~=nil
+                    workspace.B:FindFirstChild("H")~=nil,workspace.A:FindFirstChild("Replacement")~=nil,
+                    workspace.A:FindFirstChild("Animated")~=nil
             "#}));
-            assert_eq!(result["values"], json!([!breaks,true,true]), "split={split} breaks={breaks}: {result}");
+            assert_eq!(result["values"], json!([!breaks,true,true,true,true]), "split={split} breaks={breaks}: {result}");
         }
     }
 }
