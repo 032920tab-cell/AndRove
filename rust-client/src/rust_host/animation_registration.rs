@@ -27,22 +27,11 @@ fn enum_number(ctx: &WorldRef, id: &str, key: &str, default: i64) -> mlua::Resul
     }
 }
 fn sequence(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<Json> {
-    // One ordered pass avoids rescanning the entire world for every pose.
-    let mut children = HashMap::<String, Vec<String>>::new();
-    {
-        let world = ctx.borrow();
-        for id in world::ordered_ids(ctx) {
-            if let Some(node) = world.nodes.get(&id).filter(|n| !n.destroyed) {
-                if let Some(parent) = &node.parent {
-                    children.entry(parent.clone()).or_default().push(id.clone());
-                }
-            }
-        }
-    }
+    // Use the shared child index so unrelated projected instances stay lazy.
     let mut frames = Vec::new();
     let mut rigs = Vec::new();
     let mut count = 1;
-    for key in children.get(id).into_iter().flatten() {
+    for key in &world::children(ctx, id) {
         if world::is_a(ctx, key, "AnimationRigData") {
             let mut fields = serde_json::Map::new();
             for field in [
@@ -89,17 +78,21 @@ fn sequence(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<Json> {
         let mut poses = Vec::new();
         let mut numbers = Vec::new();
         let mut markers = Vec::new();
-        let mut pending = children
-            .get(key)
+        let mut pending = world::children(ctx, key)
             .into_iter()
-            .flatten()
             .rev()
-            .map(|id| (id.clone(), Vec::<String>::new()))
+            .map(|id| (id, Vec::<String>::new()))
             .collect::<Vec<_>>();
         while let Some((node, mut path)) = pending.pop() {
             count += 1;
             if count > 65_536 || path.len() >= 64 {
                 return Err(err("local animation preview size limit exceeded"));
+            }
+            if !world::is_a(ctx, &node, "PoseBase")
+                && !world::is_a(ctx, &node, "Folder")
+                && !(path.is_empty() && world::is_a(ctx, &node, "KeyframeMarker"))
+            {
+                continue;
             }
             let node_name = name(ctx, &node)?;
             if world::is_a(ctx, &node, "KeyframeMarker") && path.is_empty() {
@@ -132,11 +125,12 @@ fn sequence(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<Json> {
                 && path.len() >= 3
                 && path[path.len() - 2] == "FaceControls"
             {
-                if children.get(&node).is_some_and(|c| !c.is_empty()) {
+                if world::children(ctx, &node).iter().any(|id| world::is_a(ctx, id, "PoseBase")) {
                     return Err(err("number pose children are unsupported"));
                 }
                 numbers.push(json!({"path":path,"value":world::get_property(ctx,&node,"Value")?,"weight":world::get_property(ctx,&node,"Weight")?,
                     "easing_style":enum_number(ctx,&node,"EasingStyle",0)?,"easing_direction":enum_number(ctx,&node,"EasingDirection",0)?}));
+                continue;
             } else if !(world::is_a(ctx, &node, "Folder")
                 && node_name == "FaceControls"
                 && path.len() >= 2
@@ -147,12 +141,10 @@ fn sequence(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<Json> {
                 continue;
             }
             pending.extend(
-                children
-                    .get(&node)
+                world::children(ctx, &node)
                     .into_iter()
-                    .flatten()
                     .rev()
-                    .map(|id| (id.clone(), path.clone())),
+                    .map(|id| (id, path.clone())),
             );
             if pending.len() + count > 65_536 {
                 return Err(err("local animation preview size limit exceeded"));

@@ -445,7 +445,12 @@ fn sparse_facial_tracks_rebuild_shared_zero_weight_parents_per_frame() {
         end
         local seq=provider:GetAnimationClipAsync("asset")
         check(seq)
-        check(provider:GetAnimationClipAsync(provider:RegisterActiveAnimationClip(seq)))
+        local jaw=seq:GetKeyframes()[1].Root.Head.FaceControls.JawDrop
+        local note=Instance.new("StringValue",jaw)
+        local preview=provider:GetAnimationClipAsync(provider:RegisterActiveAnimationClip(seq))
+        check(preview)
+        assert(#preview:GetKeyframes()[1].Root.Head.FaceControls.JawDrop:GetChildren()==0)
+        assert(note.Parent==jaw)
         completed=true
     "#);
     complete(&lua, clip);

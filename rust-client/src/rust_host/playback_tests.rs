@@ -2847,6 +2847,25 @@ fn playback_keeps_projected_stubs_lazy_and_reclaims_completed_tweens_and_destroy
         "Animator hierarchy walk should not materialize ancestor stubs"
     );
 
+    lua.load(
+        r#"
+        local provider = game:GetService("AnimationClipProvider")
+        local seq = Instance.new("KeyframeSequence")
+        for i = 0, 1 do
+            local key = Instance.new("Keyframe", seq)
+            key.Time = i
+            Instance.new("Pose", key).Name = "Root"
+        end
+        assert(provider:RegisterActiveAnimationClip(seq))
+    "#,
+    )
+    .exec()
+    .unwrap();
+    assert!(
+        (0..600).all(|i| ctx.borrow().nodes.peek(&format!("bg_sound_{i}")).is_none()),
+        "registering a local clip should not load unrelated Sounds"
+    );
+
     // 2. Inspecting 600 untouched Sounds does not allocate SoundState entries or hit the 512 limit.
     step(&lua, &ctx, 0.01).unwrap();
     assert!(ctx.borrow().nodes.peek("bg_sound_0").is_none());
