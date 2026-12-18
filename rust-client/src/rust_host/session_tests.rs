@@ -572,6 +572,40 @@ fn received_players_capacity_tracks_internal_fields_in_shared_and_eager_worlds()
 }
 
 #[test]
+fn place_reassignment_notifies_only_changed_session_metadata() {
+    let mut session = Session::new();
+    command(&mut session,json!({"op":"init","memory_mb":32,"snapshot":{
+        "version":1,"sequence":0,
+        "session_place":{"PlaceId":42,"GameId":77,"PlaceVersion":819,"CreatorId":7,"CreatorType":1},
+        "nodes":[{"id":"game","class_name":"DataModel","name":"game","properties":{"PlaceVersion":123}}]
+    }}));
+    let setup = command(&mut session,json!({"op":"execute","source":r#"
+        changes={GameId=0,PlaceVersion=0,CreatorId=0,CreatorType=0}
+        for key in changes do
+            game:GetPropertyChangedSignal(key):Connect(function() changes[key]+=1 end)
+        end
+        assert(game.GameId==77 and game.PlaceVersion==123 and game.CreatorType==Enum.CreatorType.Group)
+    "#}));
+    assert_eq!(setup["ok"],true,"{setup}");
+    for (seq,place,count) in [(1,43,1),(2,44,1),(3,42,2),(4,43,3),(5,42,4)] {
+        let mut fields = json!({"PlaceId":place});
+        if seq == 4 { fields["GameId"] = json!(91); }
+        let update = command(&mut session,json!({"op":"update","delta":{
+            "version":1,"delta":true,"sequence":seq,"actions":[
+                {"kind":"set","id":"game","sequence":seq,"fields":fields}
+            ]}}));
+        assert_eq!(update["ok"],true,"{update}");
+        let result = command(&mut session,json!({"op":"execute","source":r#"
+            return game.GameId,game.PlaceVersion,game.CreatorId,game.CreatorType==Enum.CreatorType.Group,
+                changes.GameId,changes.PlaceVersion,changes.CreatorId,changes.CreatorType
+        "#}));
+        let game_id = if seq >= 4 { 91. } else if place == 42 { 77. } else { 0. };
+        assert_eq!(result["values"],json!([game_id,123.,if place==42 {7.} else {0.},place==42,
+            count.min(3) as f64,0.,count as f64,count as f64]),"step {seq}: {result}");
+    }
+}
+
+#[test]
 fn received_user_id_refreshes_appearance_and_local_session_defaults() {
     let mut session = Session::new();
     command(&mut session,json!({"op":"init","memory_mb":32,"snapshot":{

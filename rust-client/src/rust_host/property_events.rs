@@ -18,7 +18,7 @@ struct Change<'a> {
     value: Option<Cow<'a, Json>>,
 }
 impl Receipt<'_> {
-    pub(super) fn changed_player_ids(&self) -> &[&str] {
+    pub(super) fn changed_session_ids(&self) -> &[&str] {
         &self.1
     }
     // A single collider replaces raw property receipts with the effective
@@ -518,7 +518,7 @@ fn prepare_where<'a>(
                 .as_ref()
                 .is_some_and(|old| property_equal(key, old, value))
             {
-                if class == "Player" && key == "UserId" {
+                if matches!((class.as_str(), key), ("Player", "UserId") | ("DataModel", "PlaceId")) {
                     receipt.1.push(id);
                 }
                 changes.push(Change {
