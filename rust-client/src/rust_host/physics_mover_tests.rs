@@ -12141,10 +12141,10 @@ fn sleeping_chain_remeasures_every_span_after_payload_mass_changes() {
         if density == 3 {
             lua.load(r#"
                 local mid = links[3].Attachment1.Parent
-                local hub = mid:Clone()
+                hub = mid:Clone()
                 hub:ClearAllChildren()
                 hub.Massless,hub.Parent = true,workspace
-                local weld = Instance.new("WeldConstraint",mid)
+                weld = Instance.new("WeldConstraint",mid)
                 weld.Part0,weld.Part1 = mid,hub
                 links[4].Attachment0 = Instance.new("Attachment",hub)
             "#).exec().unwrap();
@@ -12167,6 +12167,17 @@ fn sleeping_chain_remeasures_every_span_after_payload_mass_changes() {
         assert_eq!(state.borrow().runs, before, "unrelated edit woke chain at density {density}");
         lua.load(format!("check({})", density-1)).exec().unwrap();
     }
+    lua.load("weld.Enabled = false").exec().unwrap();
+    tests::pump_frames(&lua, &ctx, &sched, 3, 1./60.);
+    lua.load(r#"
+        assert(payload.Position.Y < 30 and hub.Position.Y < 38, "load stayed suspended")
+        assert(math.abs(payload.AssemblyLinearVelocity.Y - hub.AssemblyLinearVelocity.Y) < .001)
+        for i,j in links do
+            local force = j:GetDebugAppliedForce(1).Y
+            local expected = 480*math.max(4-i,0)
+            assert(math.abs(force-expected)<.1, i.." got "..force.." expected "..expected)
+        end
+    "#).exec().unwrap();
 }
 
 #[test]

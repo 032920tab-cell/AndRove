@@ -2653,14 +2653,12 @@ impl WakePins {
         while let Some(parent) = pending.pop() {
             if let Some((g, key)) = graph.and_then(|g| g.incident.get_key_value(parent.as_ref())
                 .map(|(key, _)| (g, key.as_str()))) {
-                if !expanded.contains(key) {
-                    let mut seen = HashSet::default();
-                    if g.connected_into(key, &mut seen, &mut peers).is_ok() {
-                        expanded.extend(seen);
-                        for &peer in &peers {
-                            if let Some((key, _)) = self.children.get_key_value(peer) {
-                                pending.push(key.clone());
-                            }
+                // connected_into clears peers on revisits and rolls back
+                // just the failed walk if a joint is unresolved.
+                if g.connected_into(key, &mut expanded, &mut peers).is_ok() {
+                    for &peer in &peers {
+                        if let Some((key, _)) = self.children.get_key_value(peer) {
+                            pending.push(key.clone());
                         }
                     }
                 }
