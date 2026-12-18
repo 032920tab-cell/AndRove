@@ -42,6 +42,44 @@ fn runtime() -> (Lua, WorldRef) {
 }
 
 #[test]
+fn competing_motor_intents_preserve_independent_caps_and_release() {
+    let (lua, world) = runtime();
+    crate::rust_host::geometry::install(&lua, &world).unwrap();
+    lua.load(r#"
+        local char=game:GetService("Players").LocalPlayer.Character
+        char.HumanoidRootPart:Destroy()
+        local root=Instance.new("Part",char)
+        root.Name="HumanoidRootPart"
+        char.PrimaryPart=root
+        local function drive(speed,cap)
+            local motor=Instance.new("AngularVelocity",root)
+            motor.Attachment0=Instance.new("Attachment",root)
+            motor.RelativeTo=Enum.ActuatorRelativeTo.World
+            motor.AngularVelocity=Vector3.yAxis*speed
+            motor.MaxTorque=cap
+            return motor
+        end
+        first=drive(12,60)
+        second=drive(-12,20)
+    "#).exec().unwrap();
+    for edit in ["","second.Enabled=false"] {
+        lua.load(edit).exec().unwrap();
+        super::refresh_movers(&lua,&world).unwrap();
+        let w=world.borrow();
+        let last=w.effects["movement_intents"].as_array().unwrap().last().unwrap();
+        if edit.is_empty() {
+            let rows=last["motor_group"].as_array().unwrap();
+            assert_eq!(rows.len(),2);
+            assert!(rows.contains(&json!([[0.,12.,0.],60.])));
+            assert!(rows.contains(&json!([[0.,-12.,0.],20.])));
+        } else {
+            assert!(last["motor_group"].is_null());
+            assert_eq!(last["motor_spin"],json!([0.,12.,0.]));
+        }
+    }
+}
+
+#[test]
 fn free_reaction_spin_shares_momentum_and_preserves_torque_budget() {
     let (lua, world) = runtime();
     crate::rust_host::geometry::install(&lua, &world).unwrap();

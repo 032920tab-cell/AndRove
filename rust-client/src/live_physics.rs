@@ -406,6 +406,12 @@ pub(crate) struct ContactPoint {
     pub yaw: f64,
 }
 
+#[derive(Debug)]
+struct MotorGroup {
+    inverse: [[f64; 3]; 3],
+    drives: Vec<crate::rust_host::frame_phases::local_physics::AngularDrive>,
+}
+
 /// Predicts the received local character in memory; no transport is attached.
 #[derive(Clone, Debug)]
 pub struct LivePhysicsSimulator {
@@ -425,6 +431,8 @@ pub struct LivePhysicsSimulator {
     motor_spin: Option<[f64; 3]>,
     motor_cost: Option<[[f64; 3]; 3]>,
     motor_rate: [f64; 3],
+    motor_group: Option<Arc<MotorGroup>>,
+    motor_impulses: Vec<[f64; 3]>,
     velocity_pending: bool,
     launch_drift: [f64; 2],
     gravity: f64,
@@ -508,6 +516,8 @@ impl LivePhysicsSimulator {
             motor_spin: None,
             motor_cost: None,
             motor_rate: [0.; 3],
+            motor_group: None,
+            motor_impulses: Vec::new(),
             velocity_pending: false,
             launch_drift: [0.; 2],
             gravity,
@@ -933,9 +943,14 @@ impl LivePhysicsSimulator {
     }
 
     fn advance_motor(&mut self, omega: [f64; 3], seconds: f64) {
-        let omega = self.motor_cost.map_or(omega, |cost|
+        let omega = if let Some(group) = &self.motor_group {
+            crate::rust_host::frame_phases::local_physics::aligned_spin(
+                &self.rotation, self.motor_rate, [0.; 3], Some(&group.inverse), seconds,
+                &[], group.drives.first(), &group.drives[1..], &mut self.motor_impulses,
+            ).unwrap_or(self.motor_rate)
+        } else { self.motor_cost.map_or(omega, |cost|
             crate::rust_host::frame_phases::local_physics::limited_spin(
-                &self.rotation, cost, self.motor_rate, omega, seconds));
+                &self.rotation, cost, self.motor_rate, omega, seconds)) };
         self.motor_rate = omega;
         let speed = omega.iter().map(|v| v*v).sum::<f64>().sqrt();
         self.rotation = crate::rust_host::frame_phases::local_physics::spin_rotation(
@@ -1178,6 +1193,29 @@ fn hash_class_parents(parents: &HashMap<String, String>) -> u64 {
 
 fn received_reference(value: Option<serde_json::Value>) -> Option<String> {
     value?.get("$ref")?.as_str().map(str::to_owned)
+}
+
+fn motor_group(intent: &serde_json::Value) -> Result<Option<Arc<MotorGroup>>, LivePhysicsError> {
+    use crate::rust_host::frame_phases::local_physics::{AngularDrive, AngularTarget, inverse_wedge_tensor};
+    let value = &intent["motor_group"];
+    if value.is_null() { return Ok(None); }
+    let invalid = || LivePhysicsError::InvalidIntent;
+    let rows = value.as_array().filter(|rows| rows.len() >= 2).ok_or_else(invalid)?;
+    let inertia = motor_cost(intent)?.ok_or_else(invalid)?;
+    let inverse = inverse_wedge_tensor(inertia, 1.).map_err(|_| invalid())?;
+    let mut drives = Vec::with_capacity(rows.len());
+    for row in rows {
+        let pair = row.as_array().filter(|p| p.len() == 2).ok_or_else(invalid)?;
+        let target = received_vector_ref(pair.first()).ok_or_else(invalid)?;
+        if target.iter().any(|v| v.abs() > 1e6) { return Err(invalid()); }
+        let max_torque = if pair[1].is_null() { f64::INFINITY }
+            else { pair[1].as_f64().filter(|v| *v > 0.).ok_or_else(invalid)? };
+        drives.push(AngularDrive {
+            target: AngularTarget::Constraint { target, local: false, max_torque, reference_spin: [0.; 3] },
+            gain: 0., limits: [0.; 3], inverse_moments: [0.; 3],
+        });
+    }
+    Ok(Some(Arc::new(MotorGroup { inverse, drives })))
 }
 
 fn motor_cost(intent: &serde_json::Value) -> Result<Option<[[f64; 3]; 3]>, LivePhysicsError> {
@@ -4281,6 +4319,7 @@ impl LocalPrediction {
                 }
                 motor_spin(intent)?;
                 motor_cost(intent)?;
+                motor_group(intent)?;
                 if intent.get("yaw_driven").is_some_and(|v| !v.is_boolean())
                     || intent.get("vertical_accel").is_some_and(|a| !a.as_f64().is_some_and(|v| v.abs() <= 1e6)) {
                     return Err(LivePhysicsError::InvalidIntent);
@@ -4905,6 +4944,7 @@ impl LocalPrediction {
                     simulator.vertical_accel = control["vertical_accel"].as_f64().unwrap_or_default();
                     simulator.motor_spin = motor_spin(control)?;
                     simulator.motor_cost = motor_cost(control)?;
+                    simulator.motor_group = motor_group(control)?;
                     self.accepted_velocities += 1;
                 }
                 Some("SetStateEnabled") => {

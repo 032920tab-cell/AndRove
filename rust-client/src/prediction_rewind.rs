@@ -169,7 +169,7 @@ pub(super) struct Rewind {
     inputs: VecDeque<RecordedInput>,
     history: VecDeque<Predicted>,
     // Sparse change points on simulation steps, independent of input restamping.
-    movers: VecDeque<(u32, Mover, f64, Option<[f64; 3]>, Option<[[f64; 3]; 3]>)>,
+    movers: VecDeque<(u32, Mover, f64, Option<[f64; 3]>, Option<[[f64; 3]; 3]>, Option<std::sync::Arc<super::MotorGroup>>)>,
     /// Ground height and position of the server's last grounded pose.
     floor: Option<(f64, [f64; 2])>,
     /// A matching local collider supplies its own edges, slopes and holes.
@@ -362,8 +362,12 @@ impl Rewind {
         let lift = simulator.vertical_accel;
         let yaw = simulator.motor_spin;
         let cost = simulator.motor_cost;
-        if self.movers.back().map(|&(_, m, a, y, c)| (m, a, y, c)).unwrap_or_default() != (live, lift, yaw, cost) {
-            self.movers.push_back((step, live, lift, yaw, cost));
+        let group = &simulator.motor_group;
+        let last = self.movers.back();
+        if last.map(|row| (row.1, row.2, row.3, row.4)).unwrap_or_default() != (live, lift, yaw, cost)
+            || last.and_then(|row| row.5.as_ref()).map(std::sync::Arc::as_ptr)
+                != group.as_ref().map(std::sync::Arc::as_ptr) {
+            self.movers.push_back((step, live, lift, yaw, cost, group.clone()));
         }
     }
 
@@ -820,6 +824,7 @@ impl Rewind {
         let live_lift = simulator.vertical_accel;
         let live_yaw = simulator.motor_spin;
         let live_cost = simulator.motor_cost;
+        let live_group = simulator.motor_group.clone();
         let mut change = self.movers.partition_point(|(at, ..)| ahead(step_at, *at) >= 0);
         if !confirmed_teleport {
             restore_mover(simulator, self.mover_at(step_at));
@@ -827,16 +832,18 @@ impl Rewind {
             simulator.vertical_accel = previous.map_or(0., |row| row.2);
             simulator.motor_spin = previous.and_then(|row| row.3);
             simulator.motor_cost = previous.and_then(|row| row.4);
+            simulator.motor_group = previous.and_then(|row| row.5.clone());
         }
         let mut step = step_at;
         while ahead(current, step) > 0 {
             step = step.wrapping_add(1);
             let mut transition = None;
-            if let Some(&(at, mover, lift, yaw, cost)) = self.movers.get(change) {
+            if let Some(&(at, mover, lift, yaw, cost, ref group)) = self.movers.get(change) {
                 if at == step {
                     simulator.vertical_accel = lift;
                     simulator.motor_spin = yaw;
                     simulator.motor_cost = cost;
+                    simulator.motor_group = group.clone();
                     if mover != current_mover(simulator) { transition = Some(mover); }
                     change += 1;
                 }
@@ -845,6 +852,7 @@ impl Rewind {
                 simulator.vertical_accel = live_lift;
                 simulator.motor_spin = live_yaw;
                 simulator.motor_cost = live_cost;
+                simulator.motor_group = live_group;
                 simulator.motor_rate = live_rate;
                 restore_mover(simulator, live);
                 return Err(error);
@@ -857,6 +865,7 @@ impl Rewind {
         simulator.vertical_accel = live_lift;
         simulator.motor_spin = live_yaw;
         simulator.motor_cost = live_cost;
+        simulator.motor_group = live_group;
         if live.is_none() && simulator.mover_velocity.is_some() {
             simulator.release_mover(self.input_at(current.wrapping_add(1)).direction)?;
         } else {
@@ -1172,7 +1181,7 @@ mod tests {
             assert!(sim.state.velocity[1] <= 0., "gap={gap}: {:?}", sim.state);
             rewind.advance(&mut sim, 112, None, 0., |_, _| {}).unwrap();
             assert!((sim.state.velocity[1] + 2. * 196.2 / 240.).abs() < 1e-8);
-            assert_eq!(rewind.movers.back(), Some(&(111, None, 0., None, None)));
+            assert!(matches!(rewind.movers.back(), Some((111, None, 0., None, None, None))));
         }
     }
 
@@ -1250,6 +1259,34 @@ mod tests {
         rewind.record_input(4, 116, walk);
         rewind.record_input(4, 116, stop);
         assert_eq!(rewind.input_at(200), stop);
+    }
+
+    #[test]
+    fn competing_motor_budgets_survive_replay_and_pending_removal() {
+        let mut sim = test_simulator([0.,100.,0.]);
+        let mut rewind = Rewind::default();
+        let start = sim.rotation;
+        let group = |second: f64| super::super::motor_group(&serde_json::json!({
+            "motor_spin":[0.,12.,0.], "motor_cost":[[1.,0.,0.],[0.,1.,0.],[0.,0.,1.]],
+            "motor_group":[[[0.,12.,0.],60.],[[0.,second,0.],20.]]
+        })).unwrap();
+        sim.motor_spin = Some([0.,12.,0.]);
+        sim.motor_group = group(12.);
+        rewind.advance(&mut sim,100,None,0.,|_,_|{}).unwrap();
+        rewind.advance(&mut sim,112,None,0.,|_,_|{}).unwrap();
+        assert!((sim.motor_rate[1]-4.).abs()<1e-7,"{:?}",sim.motor_rate);
+        sim.motor_group = group(-12.);
+        rewind.advance(&mut sim,124,None,0.,|_,_|{}).unwrap();
+        assert!((sim.motor_rate[1]-6.).abs()<1e-7);
+        let before = sim.rotation;
+        sim.motor_group = None;
+        let pose = ServerPose { step: Some(100), center: [0.,100.,3.], velocity: [0.;3], rotation: Some(start) };
+        rewind.advance(&mut sim,124,Some(pose),0.,|_,_|{}).unwrap();
+        assert_eq!(rewind.replayed_steps,24);
+        assert_eq!(sim.rotation,before);
+        assert!(sim.motor_group.is_none());
+        rewind.advance(&mut sim,125,None,0.,|_,_|{}).unwrap();
+        assert_eq!(sim.motor_rate,[0.,12.,0.]);
     }
 
     #[test]
