@@ -7758,17 +7758,15 @@ fn constraint_reading(
 }
 
 fn read_fallen_parts_destroy_height(ctx: &world::WorldRef, world_root_id: &str) -> Option<f64> {
-    if read_bool(ctx, world_root_id, "FallHeightEnabled") == Some(false) {
+    // The threshold and its enable switch are both Workspace properties,
+    // including when stepping a detached WorldModel.
+    let w = ctx.borrow();
+    let workspace = w.services.get("Workspace").map_or(world_root_id, String::as_str);
+    if read_bool(ctx, workspace, "FallHeightEnabled") == Some(false) {
         return None;
     }
-    if let Ok(v) = world::get_property(ctx, world_root_id, "FallenPartsDestroyHeight") {
+    if let Ok(v) = world::get_property(ctx, workspace, "FallenPartsDestroyHeight") {
         return parse_number_json(&v).filter(|n| !n.is_nan());
-    }
-    let ws = ctx.borrow().services.get("Workspace").cloned();
-    if let Some(ws_id) = ws {
-        if let Ok(v) = world::get_property(ctx, &ws_id, "FallenPartsDestroyHeight") {
-            return parse_number_json(&v).filter(|n| !n.is_nan());
-        }
     }
     Some(DEFAULT_FALLEN_PARTS_DESTROY_HEIGHT)
 }
@@ -14482,6 +14480,32 @@ mod tests {
         }
         let events:String=lua.load("return table.concat(events,',')").eval().unwrap();
         assert_eq!(events,"enter,exit,enter");
+    }
+
+    #[test]
+    fn world_model_obeys_workspace_fall_height_switch_and_step_selection() {
+        let (lua, _, _) = setup_world(Vec::new());
+        lua.load(r#"
+            workspace.Gravity = 0
+            workspace.FallenPartsDestroyHeight = -10
+            workspace.FallHeightEnabled = false
+            local preview = Instance.new("WorldModel")
+            local function box(x, y)
+                local p = Instance.new("Part", preview)
+                p.Position = Vector3.new(x, y, 0)
+                p.AssemblyLinearVelocity = -Vector3.yAxis
+                return p
+            end
+            local low, other, high = box(0,-20), box(10,-20), box(20,10)
+            preview:StepPhysics(.01)
+            assert(low.Parent == preview and other.Parent == preview, "disabled cleanup")
+            assert(low.Position.Y < -20, "disabled cleanup stopped motion")
+            workspace.FallHeightEnabled = true
+            preview:StepPhysics(.01, {low})
+            assert(not low.Parent and other.Parent == preview, "filtered cleanup")
+            preview:StepPhysics(.01)
+            assert(not other.Parent and high.Parent == preview, "height threshold")
+        "#).exec().unwrap();
     }
 
     #[test]
