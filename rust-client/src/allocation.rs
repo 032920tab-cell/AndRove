@@ -86,11 +86,54 @@ trait HttpTransport: Send + Sync {
 }
 
 struct UreqTransport(ureq::Agent);
+const HTTPS_BUDGET: Duration = Duration::from_secs(20);
+const CONNECT_LIMIT: Duration = Duration::from_secs(8);
+const RESET: &str = "Roblox HTTPS connection was interrupted";
+const TIMEOUT: &str = "Roblox HTTPS request timed out";
+const DNS: &str = "Roblox address lookup failed (DNS)";
+const TLS: &str = "Roblox HTTPS security check failed (TLS); check the clock and network";
+const REFUSED: &str = "Roblox HTTPS connection was refused";
+
+fn https_failure(error: &ureq::Transport) -> SessionError {
+    use std::io::ErrorKind as Io;
+    let io = std::error::Error::source(error)
+        .and_then(|e| e.downcast_ref::<std::io::Error>()).map(|e| e.kind());
+    // Do not expose the URL, response, or underlying error text.
+    SessionError::new(match (error.kind(), io) {
+        (ureq::ErrorKind::Dns, _) => DNS,
+        (_, Some(Io::TimedOut | Io::WouldBlock)) => TIMEOUT,
+        (_, Some(Io::ConnectionRefused)) => REFUSED,
+        (_, Some(Io::ConnectionReset | Io::ConnectionAborted | Io::BrokenPipe | Io::UnexpectedEof)) => RESET,
+        _ if error.message() == Some("tls connection init failed") => TLS,
+        (ureq::ErrorKind::ConnectionFailed, _) => "Could not connect to Roblox over HTTPS",
+        _ => "HTTPS request failed",
+    })
+}
+
+impl SessionError {
+    pub(crate) fn network_message(&self) -> Option<&'static str> {
+        matches!(self.0, DNS | TLS | REFUSED | RESET | TIMEOUT).then_some(self.0)
+    }
+}
+
+fn read_retry<T>(read_only: bool, mut send: impl FnMut(Duration) -> Result<T, SessionError>) -> Result<T, SessionError> {
+    let start = std::time::Instant::now();
+    let first = send(HTTPS_BUDGET);
+    if read_only && matches!(&first, Err(SessionError(RESET | TIMEOUT))) {
+        let remaining = HTTPS_BUDGET.saturating_sub(start.elapsed());
+        if remaining >= CONNECT_LIMIT {
+            return send(remaining);
+        }
+    }
+    first
+}
+
 impl UreqTransport {
     fn new() -> Self {
         Self(
             ureq::AgentBuilder::new()
-                .timeout(Duration::from_secs(20))
+                .timeout_connect(CONNECT_LIMIT)
+                .timeout(HTTPS_BUDGET)
                 .redirects(0)
                 .build(),
         )
@@ -125,15 +168,29 @@ impl HttpTransport for UreqTransport {
         for (key, value) in headers {
             request = request.set(key, value);
         }
-        let response = match body {
-            Some(bytes) => request.send_bytes(bytes),
-            None => request.call(),
+        // Only retry the read-only account and game lookups used during join.
+        let lookup = method == "GET" && body.is_none()
+            && matches!(host, "users.roblox.com" | "games.roblox.com");
+        let send = |req: ureq::Request| {
+            let result = match body {
+                Some(bytes) => req.send_bytes(bytes),
+                None => req.call(),
+            };
+            match result {
+                Ok(r) | Err(ureq::Error::Status(_, r)) => Self::read_response(r),
+                Err(ureq::Error::Transport(e)) => Err(https_failure(&e)),
+            }
         };
-        let response = match response {
-            Ok(r) => r,
-            Err(ureq::Error::Status(_, r)) => r,
-            Err(_) => return Err(SessionError::new("HTTPS request failed")),
-        };
+        if lookup {
+            read_retry(true, |remaining| send(request.clone().timeout(remaining)))
+        } else {
+            send(request)
+        }
+    }
+}
+
+impl UreqTransport {
+    fn read_response(response: ureq::Response) -> Result<WireResponse, SessionError> {
         let status = response.status();
         let csrf = response.header("x-csrf-token").map(str::to_owned);
         let challenge = response.header("rblx-challenge-id").is_some();
@@ -148,7 +205,14 @@ impl HttpTransport for UreqTransport {
             .into_reader()
             .take((MAX_RESPONSE + 1) as u64)
             .read_to_end(&mut body)
-            .map_err(|_| SessionError::new("HTTPS response could not be read"))?;
+            .map_err(|e| {
+                use std::io::ErrorKind::*;
+                SessionError::new(match (status, challenge, e.kind()) {
+                    (200, false, UnexpectedEof | ConnectionReset | ConnectionAborted) => RESET,
+                    (200, false, TimedOut | WouldBlock) => TIMEOUT,
+                    _ => "HTTPS response could not be read",
+                })
+            })?;
         Ok(WireResponse {
             status,
             csrf,
@@ -1378,6 +1442,56 @@ pub(crate) mod tests {
         replies: Mutex<Vec<WireResponse>>,
         requests: Mutex<Vec<(String, String, String, Vec<(String, String)>)>>,
         bodies: Mutex<Vec<Option<Vec<u8>>>>,
+    }
+    #[test]
+    fn interrupted_reads_recover_once_but_denials_and_writes_never_repeat() {
+        for (read, cause, expected) in [
+            (true, RESET, 2), (true, TIMEOUT, 2), (false, RESET, 1),
+            (true, TLS, 1), (true, DNS, 1), (true, REFUSED, 1),
+        ] {
+            let mut calls = 0;
+            let result = read_retry(read, |budget| {
+                calls += 1;
+                assert!((CONNECT_LIMIT..=HTTPS_BUDGET).contains(&budget));
+                if calls == 1 { Err(SessionError(cause)) } else { Ok(42) }
+            });
+            assert_eq!(calls, expected);
+            assert_eq!(result.is_ok(), expected == 2);
+        }
+        let mut calls = 0;
+        let _ = read_retry::<()>(true, |_| { calls += 1; Err(SessionError(RESET)) });
+        assert_eq!(calls, 2);
+        assert_eq!(SessionError("private").network_message(), None);
+    }
+
+    #[test]
+    fn truncated_lookup_recovers_but_does_not_retry_denials() {
+        for status in [200, 403] {
+            let mut calls = 0;
+            let result = read_retry(true, |_| {
+                calls += 1;
+                let body = if calls == 1 { "a" } else { "abc" };
+                let raw = format!("HTTP/1.1 {status} Test\r\nContent-Length: 3\r\n\r\n{body}");
+                UreqTransport::read_response(raw.parse().unwrap())
+            });
+            if status == 200 {
+                assert_eq!(result.unwrap().body, b"abc");
+                assert_eq!(calls, 2);
+            } else {
+                assert_eq!(calls, 1);
+                assert!(result.is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn https_transport_diagnostics_drop_private_io_details() {
+        use std::io::{Error, ErrorKind};
+        for (kind, expected) in [(ErrorKind::ConnectionReset, RESET),
+            (ErrorKind::TimedOut, TIMEOUT), (ErrorKind::ConnectionRefused, REFUSED)] {
+            let ureq::Error::Transport(e) = ureq::Error::from(Error::new(kind, "private")) else { panic!() };
+            assert_eq!(https_failure(&e).network_message(), Some(expected));
+        }
     }
     impl HttpTransport for Mock {
         fn send(

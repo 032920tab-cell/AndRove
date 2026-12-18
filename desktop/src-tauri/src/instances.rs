@@ -175,6 +175,7 @@ struct Instance {
     /// The game kicked this client (Player:Kick, close code 267). Rejoining
     /// would only be kicked again, so auto-rejoin stops.
     kicked: bool,
+    connect_retry_blocked: bool,
     /// The worker answered a UI preview request with "Unknown console
     /// request" (a build from before UI preview): fail those fast.
     ui_unsupported: bool,
@@ -608,6 +609,7 @@ impl Manager {
                 generation: 0,
                 rejoins: Vec::new(),
                 kicked: false,
+                connect_retry_blocked: false,
                 ui_unsupported: false,
             });
             id
@@ -741,6 +743,7 @@ impl Manager {
         inst.stdout_drained = stdout.is_none();
         inst.exit_seen_at = None;
         inst.kicked = false;
+        inst.connect_retry_blocked = false;
         inst.ui_unsupported = false;
         inst.stopping = None;
         inst.rejoin_at = None;
@@ -1066,6 +1069,9 @@ impl Manager {
                 inst.failed = !ok || kicked;
                 inst.end_reason = Some(reason.clone());
                 inst.connect_http_status = rejected_connect_status(report);
+                inst.connect_retry_blocked = report["ok"] == false
+                    && report["game_authentication_attempted"] == false
+                    && report["connect_retryable"] == false;
                 // A fresh worker would reset the hop/session budget and
                 // turn a bounded teleport chain into another lobby join.
                 if matches!(report["teleport_reason"].as_str(), Some("hop_limit" | "session_time_used")) {
@@ -1613,6 +1619,7 @@ impl Manager {
             }
             let planned = inst.stopping.is_some()
                 || inst.kicked
+                || inst.connect_retry_blocked
                 || matches!(inst.connect_http_status, Some(401 | 403 | 429))
                 || inst.spec.sandbox
                 || (!inst.failed
@@ -1793,6 +1800,32 @@ mod tests {
             })), None);
         }
         assert_eq!(rejected_connect_status(&json!({"ok":false,"stage":"world","connect_http_status":403})), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn early_failure_obeys_worker_retry_policy_without_changing_user_settings() {
+        for retry in [false, true] {
+            let (manager, dir, id) = test_worker("IFS= read -r line");
+            let generation = manager.views()[0].generation;
+            {
+                let mut inner = manager.inner.lock().unwrap();
+                inner.instances[0].spec.sandbox = false;
+                inner.instances[0].spec.options.auto_rejoin = true;
+            }
+            manager.on_frame(id, generation, json!({"kind":"joined","allocation_seq":0}));
+            manager.on_frame(id, generation, json!({"kind":"finished","report":{
+                "ok":false,"connect_retryable":retry,"game_authentication_attempted":false,
+                "error":"Game connection failed before replication."
+            }}));
+            wait("worker exit", || manager.inner.lock().unwrap().instances[0].child.is_none());
+            let view = manager.views().remove(0);
+            assert!(manager.inner.lock().unwrap().instances[0].spec.options.auto_rejoin);
+            manager.kill_all();
+            std::fs::remove_dir_all(dir).unwrap();
+            assert_eq!(view.rejoin_at.is_some(), retry);
+            assert!(view.failed && !view.luau_ready);
+        }
     }
 
     #[cfg(unix)]

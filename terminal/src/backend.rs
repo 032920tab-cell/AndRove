@@ -681,6 +681,13 @@ pub(crate) fn finish_sample(sample: &mut Value, ok: bool) {
 
 #[cfg(any(feature = "embedded-worker", test))]
 fn add_join_outcome(report: &Value, public: &mut Value) {
+    if report["ok"] == false && report["game_authentication_attempted"] == false {
+        if let Some(retry) = report["connect_retryable"].as_bool() {
+            public["connect_retryable"] = json!(retry);
+            public["join_ready_seen"] = json!(false);
+            public["game_authentication_attempted"] = json!(false);
+        }
+    }
     if report["stage"] == "connection_rejected" {
         if let Some(status @ 100..=599) = report["connect_http_status"].as_u64() {
             public["connect_http_status"] = json!(status);
@@ -917,6 +924,17 @@ mod tests {
                 "allocation_seq":2,"connected_seconds":12}));
         }
     }
+    #[test]
+    fn early_connection_failure_preserves_retry_and_drops_private_data() {
+        for retry in [true, false] {
+            let mut public = json!({});
+            add_join_outcome(&json!({"ok":false,"game_authentication_attempted":false,
+                "stage":"connection_interrupted","connect_retryable":retry,"raw":"private"}), &mut public);
+            assert_eq!(public, json!({"connect_retryable":retry,"join_ready_seen":false,
+                "game_authentication_attempted":false}));
+        }
+    }
+
     #[test]
     fn rejected_connection_forwards_only_a_numeric_status() {
         for status in [json!(403), json!(503), json!(700), json!("private")] {

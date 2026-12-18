@@ -521,9 +521,9 @@ fn finish_session(ready: &mut Value, live: Value, destination_end: Option<Value>
         for key in ["ok", "stage", "game_authentication_attempted", "player_spawned"] {
             ready[key] = live[key].clone();
         }
-        if live["stage"] == "connection_rejected" {
-            for key in ["error", "connect_http_status", "join_ready_seen"] {
-                ready[key] = live[key].clone();
+        if live["stage"] == "connection_rejected" || live["connect_retryable"].is_boolean() {
+            for key in ["error", "connect_http_status", "join_ready_seen", "connect_retryable"] {
+                if let Some(value) = live.get(key) { ready[key] = value.clone(); }
             }
         } else if let Some((stage, message)) = incomplete_join(&live) {
             ready["ok"] = json!(false);

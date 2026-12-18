@@ -145,7 +145,7 @@ impl AccountSession {
                     None,
                     false,
                 )
-                .map_err(|_| AccountError::new("Could not verify the account session"))?;
+                .map_err(|e| AccountError::new(e.network_message().unwrap_or("Could not verify the account session")))?;
             self.identity = Some(parse_authenticated_identity(&reply)?);
         }
         Ok(self

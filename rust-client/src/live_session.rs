@@ -4582,6 +4582,28 @@ fn start_receivers(
     tasks
 }
 
+fn handshake_failure(cause: TransportError, elapsed: std::time::Duration) -> Value {
+    use TransportError::*;
+    let (stage, retry) = match cause {
+        SessionStatus(status) => ("connection_rejected", matches!(status, 404 | 408 | 500..=599)),
+        SessionRejected => ("connection_rejected", false),
+        HandshakeTimeout | HandshakePeerClosed => ("connection_interrupted", true),
+        InvalidCertificatePins | InvalidCertificateTime | InvalidCertificatePolicy => ("connection_certificate", false),
+        _ => ("connection_failed", false),
+    };
+    let mut report = json!({
+        "ok":false, "stage":stage, "connect_retryable":retry,
+        "elapsed_seconds":elapsed.as_secs_f64(), "join_ready_seen":false,
+        "game_authentication_attempted":false, "player_spawned":false,
+        "error":format!("Game connection failed before replication: {cause}.")
+    });
+    if let SessionStatus(status) = cause {
+        report["connect_http_status"] = json!(status);
+        report["error"] = json!(format!("Game connection rejected (HTTP {status}) before replication."));
+    }
+    report
+}
+
 fn receive_failure_metadata(application: u8, channel: u32, error: &TransportError) -> Value {
     let (kind, code) = match error {
         TransportError::StreamReset { code } => ("peer_stream_reset", Some(*code)),
@@ -4731,18 +4753,10 @@ pub fn run_with_options(
         let mut isr_clock=crate::isr_clock::IsrClock::default();
         let handshake=tokio::time::timeout(Duration::from_secs(20),
             rove_client_core::transport::connect_webtransport_with_delivery(&allocation,Some(delivery.clone()))).await
-            .map_err(|_| "connection-timeout")?;
+            .unwrap_or(Err(TransportError::HandshakeTimeout));
         let (endpoint,connection,socket) = match handshake {
             Ok(connected) => connected,
-            Err(rove_client_core::transport::TransportError::SessionStatus(status)) => {
-                return Ok(json!({
-                    "ok":false, "stage":"connection_rejected", "connect_http_status":status,
-                    "error":format!("Game connection rejected (HTTP {status}) before replication."),
-                    "elapsed_seconds":started.elapsed().as_secs_f64(), "join_ready_seen":false,
-                    "game_authentication_attempted":false, "player_spawned":false
-                }));
-            }
-            Err(cause) => return Err(format!("connection-failed: {cause}")),
+            Err(cause) => return Ok(handshake_failure(cause, started.elapsed())),
         };
         let caps=connection.capability_negotiation().ok_or("capability-negotiation-missing")?;
         if caps.negotiated() & BYTECODE_RANGE_CAPABILITY == 0 {
@@ -5489,6 +5503,21 @@ fn parse_application_close(payload: &[u8], application: u8) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_handshakes_preserve_boundary_and_retry_policy() {
+        use TransportError::*;
+        for (cause, retry) in [(SessionStatus(403), false), (SessionStatus(503), true),
+            (HandshakeTimeout, true), (HandshakePeerClosed, true), (SessionRejected, false),
+            (InvalidCertificatePins, false), (InvalidServerCapabilities, false)] {
+            let report = handshake_failure(cause, std::time::Duration::from_secs(1));
+            assert_eq!(report["connect_retryable"], retry);
+            for flag in ["ok","player_spawned","game_authentication_attempted","join_ready_seen"] {
+                assert_eq!(report[flag], false);
+            }
+            assert!(report["error"].as_str().unwrap().contains("before replication"));
+        }
+    }
     #[test]
     fn physics_traffic_measures_only_physics_payloads() {
         let mut meter = PhysicsTraffic::default();
