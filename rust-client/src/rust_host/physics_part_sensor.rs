@@ -633,6 +633,29 @@ mod checks {
     }
 
     #[test]
+    fn slanted_rungs_use_the_height_at_the_sensor() {
+        let (lua, _, _) = tests::setup_world(vec![]);
+        lua.load(r#"
+            local function rung(y)
+                local p = Instance.new("Part",workspace)
+                p.Anchored,p.Size = true,Vector3.new(8,.0625,.5)
+                p.CFrame = CFrame.new(0,y,-2)*CFrame.Angles(0,0,.4)
+                return p
+            end
+            local lo,hi = rung(21),rung(22)
+            local root = Instance.new("Part",workspace)
+            local s = Instance.new("ControllerPartSensor",root)
+            s.SearchDistance,s.LadderSearchHeight,s.LadderSearchOffset = 5,6,0
+            s.SensorMode = Enum.SensorMode.Ladder
+            for _,x in {-.5,0,.5} do
+                root.CFrame = CFrame.new(x,20,0)
+                assert(s.SensedPart==lo, "missed slanted rung at "..x)
+                assert(math.abs(s.HitFrame.Position.Y-21-x*math.tan(.4))<.04)
+            end
+        "#).exec().unwrap();
+    }
+
+    #[test]
     fn pitched_ladder_sensor_samples_thin_rung_faces_at_their_depth() {
         let (lua, _, _) = tests::setup_world(vec![]);
         lua.load(r#"

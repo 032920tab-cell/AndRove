@@ -3924,39 +3924,19 @@ pub(crate) fn ladder_cuts(
         }
         if !bounds.overlaps_center_extents(pos, ext) { return true; }
         nearby |= any_truss && world.nodes.class_name(&row.id) == Some("TrussPart");
-        // A pitched beam reaches the near face above or below its launch
-        // height. Clip in XZ to recover that distance. Use local axes for
-        // upright yawed rungs; tilted parts retain the conservative box.
-        let mut center = pos[1];
-        if dir[1] != 0. {
-            let delta = sub3(origin, pos);
-            let (start, ray, half) = if rot[3].abs().max(rot[5].abs()) < 1e-7 {
-                (mul_t(rot, delta), mul_t(rot, dir), scale3(row.size, 0.5))
-            } else {
-                (delta, dir, ext)
-            };
-            let mut near = 0_f64;
-            let mut far = reach;
-            for i in [0, 2] {
-                if ray[i] == 0. {
-                    if start[i].abs() > half[i] { return true; }
-                } else {
-                    let a = (-half[i] - start[i]) / ray[i];
-                    let b = (half[i] - start[i]) / ray[i];
-                    near = near.max(a.min(b));
-                    far = far.min(a.max(b));
-                    if near > far { return true; }
-                }
-            }
-            center -= dir[1] * near;
-        }
-        for y in [center-ext[1], center+ext[1]] {
-            if y <= origin[1] || y >= origin[1]+height { continue; }
+        let mut cut = |y: f64| {
+            if y <= origin[1] || y >= origin[1]+height { return true; }
             if n == cuts.len() { return false; }
             cuts[n] = y;
             n += 1;
+            true
+        };
+        if dir[1] != 0. || rot[3].abs().max(rot[5].abs()) > 1e-7 {
+            crate::humanoid_motion::rung_faces(origin, dir, reach, pos, rot, scale3(row.size, 0.5))
+                .flatten().all(cut)
+        } else {
+            cut(pos[1]-ext[1]) && cut(pos[1]+ext[1])
         }
-        true
     };
     if let Some((scene, owner)) = moving {
         for pose in &scene.poses {

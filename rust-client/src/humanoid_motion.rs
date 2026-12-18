@@ -1638,6 +1638,42 @@ const LADDER_RAY_SPACING: f64 = 0.25;
 pub(crate) const LADDER_MAX_GAP: f64 = 2.0;
 pub(crate) const LADDER_MIN_GAP: f64 = 0.3;
 
+/// Launch heights that enter a near-vertical box face. In part space the
+/// distance to each face is affine in launch height. Clip it to the ray
+/// length and the other two slabs, without allocating a polygon.
+pub(crate) fn rung_faces(
+    origin: Vec3, dir: Vec3, reach: f64, center: Vec3, rot: [f64;9], half: Vec3,
+) -> impl Iterator<Item = [f64;2]> {
+    let local = |v: Vec3| -> Vec3 {
+        std::array::from_fn(|i| rot[i]*v[0] + rot[i+3]*v[1] + rot[i+6]*v[2])
+    };
+    let start = local([origin[0]-center[0], 0., origin[2]-center[2]]);
+    let ray = local(dir);
+    (0..3).filter_map(move |i| {
+        if rot[i+3].abs() >= 0.5 || ray[i].abs() < 1e-10 { return None; }
+        let t = (-half[i]*ray[i].signum() - start[i]) / ray[i];
+        let slope = -rot[i+3] / ray[i];
+        let (mut lo, mut hi) = (f64::NEG_INFINITY, f64::INFINITY);
+        for j in 0..3 {
+            let (v, k, extent) = if i == j {
+                (t - reach*0.5, slope, reach*0.5)
+            } else {
+                (start[j] + ray[j]*t, rot[j+3] + ray[j]*slope, half[j])
+            };
+            if k.abs() < 1e-12 {
+                if v.abs() > extent { return None; }
+            } else {
+                let a = (-extent-v)/k;
+                let b = (extent-v)/k;
+                lo = lo.max(a.min(b));
+                hi = hi.min(a.max(b));
+                if lo >= hi { return None; }
+            }
+        }
+        Some([center[1]+lo, center[1]+hi])
+    })
+}
+
 /// Shared bottom-up scan for humanoid normals and controller hit records.
 /// Keep the first valid rung pair while checking for a visible truss.
 pub(crate) struct LadderScan<T> {
@@ -1694,11 +1730,20 @@ pub(crate) fn ladder_ahead(world: &CollisionWorld, p: Vec3, dims: &Dimensions, d
     let mut n = count + 1;
     for &id in scratch.iter() {
         let c = world.collider(id);
-        for y in [c.minimum[1], c.maximum[1]] {
+        let tilted = c.rotation[3].abs().max(c.rotation[5].abs()) > 1e-7;
+        let mut add = |y| {
             if y > foot && y < top && n < cuts.len() {
                 cuts[n] = y;
                 n += 1;
             }
+        };
+        if tilted && c.kind == crate::collision_world::ShapeKind::Block {
+            for y in rung_faces(p, dir, reach, c.center, c.rotation, c.half).flatten() {
+                add(y);
+            }
+        } else {
+            add(c.minimum[1]);
+            add(c.maximum[1]);
         }
         if n == cuts.len() { break; }
     }
@@ -2778,6 +2823,20 @@ mod tests {
         let expected = Some([0., 0., 1.]);
         assert_eq!(ladder_ahead(&world, p, &r15(), dir, &mut scratch), expected);
         assert_eq!(truss_ahead(&world, p, &r15(), &input(dir), false, &mut scratch), expected);
+    }
+
+    #[test]
+    fn slanted_rungs_use_the_height_at_the_avatar() {
+        let (s,c) = 0.4_f64.sin_cos();
+        let rot = [c,-s,0.,s,c,0.,0.,0.,1.];
+        let rung = |y| Collider::new(ShapeKind::Block,[0.,y,-1.5],rot,[8.,0.0625,0.5],false).unwrap();
+        for (spacing, expected) in [(1.,true),(0.25,false),(2.25,false)] {
+            let world = floor_world(vec![rung(1.), rung(1.+spacing)]);
+            for x in [-0.5,0.,0.5] {
+                let hit = ladder_ahead(&world,[x,3.,0.],&r15(),[0.,0.,-1.],&mut vec![]);
+                assert_eq!(hit.is_some(), expected, "x={x} spacing={spacing}");
+            }
+        }
     }
 
     #[test]
