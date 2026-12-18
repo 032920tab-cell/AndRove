@@ -370,7 +370,7 @@ impl PlaybackTags {
     }
 }
 
-pub(super) fn is_tag_target(ud: &AnyUserData) -> bool {
+pub(super) fn is_playback_instance(ud: &AnyUserData) -> bool {
     ud.is::<TweenHandle>() || ud.is::<TrackHandle>()
 }
 
@@ -378,7 +378,7 @@ pub(super) fn collection_tags(
     lua: &Lua, ctx: &WorldRef, method: &str, args: &[Value],
 ) -> mlua::Result<Option<MultiValue>> {
     let Some(Value::UserData(target)) = args.first() else { return Ok(None) };
-    if !is_tag_target(target) { return Ok(None); }
+    if !is_playback_instance(target) { return Ok(None); }
     macro_rules! dispatch {
         ($handle:ty) => {
             if let Ok(handle) = target.borrow::<$handle>() {
@@ -494,6 +494,19 @@ macro_rules! playback_attribute_methods {
 }
 
 impl TweenHandle {
+    fn destroy(&self, lua: &Lua) -> mlua::Result<()> {
+        let (world, id) = {
+            let mut state = self.state.borrow_mut();
+            world::require_serial(lua, &state.world, "Destroy")?;
+            if state.destroyed { return Ok(()); }
+            state.destroyed = true;
+            (state.world.clone(), state.id.clone())
+        };
+        let fired = playback_event(lua, &world, &id, "Destroying", vec![]);
+        super::signals::cleanup_instance(lua, &world, &id)?;
+        fired
+    }
+
     fn name(&self) -> String {
         self.state.borrow().name.as_deref().unwrap_or("Tween").to_owned()
     }
@@ -619,18 +632,7 @@ impl UserData for TweenHandle {
         // Roblox (checked): Destroy on a tween doesn't stop it; a later Play
         // still runs. Retire listeners independently of the playback clock.
         m.add_meta_method(MetaMethod::ToString, |_, this, ()| Ok(this.name()));
-        m.add_method("Destroy", |lua, this, ()| {
-            let (world, id) = {
-                let mut state = this.state.borrow_mut();
-                world::require_serial(lua, &state.world, "Destroy")?;
-                if state.destroyed { return Ok(()); }
-                state.destroyed = true;
-                (state.world.clone(), state.id.clone())
-            };
-            let fired = playback_event(lua, &world, &id, "Destroying", vec![]);
-            super::signals::cleanup_instance(lua, &world, &id)?;
-            fired
-        });
+        m.add_method("Destroy", |lua, this, ()| this.destroy(lua));
         m.add_method("IsA", |_, _, class: String| {
             Ok(matches!(class.as_str(), "Tween" | "TweenBase" | "Instance"))
         });
@@ -3191,6 +3193,26 @@ fn stop_track(lua: &Lua, s: &TrackHandle, fade: Option<f64>) -> mlua::Result<()>
         playback_event(lua, &snapshot.world, &snapshot.id, "Ended", vec![])?;
     }
     Ok(())
+}
+
+pub(super) fn playback_live(target: &AnyUserData, ctx: Option<&WorldRef>) -> bool {
+    if let Ok(handle) = target.borrow::<TweenHandle>() {
+        let s = handle.state.borrow();
+        return !s.destroyed && ctx.is_none_or(|w| Rc::ptr_eq(w, &s.world));
+    }
+    if let Ok(handle) = target.borrow::<TrackHandle>() {
+        let s = handle.state.borrow();
+        return !s.destroyed && ctx.is_none_or(|w| Rc::ptr_eq(w, &s.world));
+    }
+    false
+}
+
+pub(super) fn destroy_playback(lua: &Lua, target: &AnyUserData) -> mlua::Result<()> {
+    if let Ok(handle) = target.borrow::<TweenHandle>() {
+        return handle.destroy(lua);
+    }
+    let handle = target.borrow::<TrackHandle>()?;
+    destroy_track(lua, &handle, ())
 }
 
 fn destroy_track(lua: &Lua, handle: &TrackHandle, (): ()) -> mlua::Result<()> {

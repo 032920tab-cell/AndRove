@@ -71,8 +71,35 @@ const CORE_GUI_ALL_KNOWN_TYPES: &[&str] = &[
     "ExperienceShop",
 ];
 
+#[derive(Clone)]
+enum DebrisTarget {
+    Node(String),
+    // Keep the handle until expiry, but never keep an Actor VM alive.
+    Playback(mlua::WeakLua, mlua::AnyUserData),
+}
+
+impl DebrisTarget {
+    fn live(&self, world: &world::World) -> bool {
+        match self {
+            Self::Node(id) => world.nodes.is_live(id),
+            Self::Playback(owner, handle) => owner.try_upgrade()
+                .is_some_and(|_vm| super::playback::playback_live(handle, None)),
+        }
+    }
+
+    fn destroy(self, lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
+        match self {
+            Self::Node(id) => world::destroy_instance(lua, ctx, &id),
+            Self::Playback(owner, handle) => match owner.try_upgrade() {
+                Some(vm) => super::playback::destroy_playback(&vm, &handle),
+                None => Ok(()),
+            },
+        }
+    }
+}
+
 struct ScheduledDebris {
-    instance_id: String,
+    target: DebrisTarget,
     deadline: Instant,
 }
 
@@ -81,7 +108,7 @@ struct DebrisQueue {
     items: VecDeque<ScheduledDebris>,
     // Actor overflow can evict objects absent from its private graph.
     // The root consumes these in FIFO order even if the Actor exits.
-    evicted: Vec<String>,
+    evicted: Vec<DebrisTarget>,
     next: Option<Instant>,
     idle_deadline: super::scheduler::IdleDeadline,
 }
@@ -112,7 +139,7 @@ impl Debris {
         let old_len = queue.items.len();
         let first = queue.next;
         queue.items.retain(|item| {
-            if item.instance_id != id { return true; }
+            if !matches!(&item.target, DebrisTarget::Node(key) if key == id) { return true; }
             removed_first |= Some(item.deadline) == first;
             false
         });
@@ -122,7 +149,7 @@ impl Debris {
         if removed_first {
             queue.next = queue.items.iter().map(|item| item.deadline).min();
         }
-        queue.evicted.retain(|pending| pending != id);
+        queue.evicted.retain(|pending| !matches!(pending, DebrisTarget::Node(key) if key == id));
         if queue.items.is_empty() && queue.evicted.is_empty() {
             *queue = DebrisQueue::default();
         }
@@ -775,10 +802,10 @@ pub fn tick(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
             if deadline <= now {
                 let mut next = None;
                 queue.items.retain(|item| {
-                    if !world_ref.nodes.is_live(&item.instance_id) {
+                    if !item.target.live(&world_ref) {
                         false
                     } else if item.deadline <= now {
-                        due.push(item.instance_id.clone());
+                        due.push(item.target.clone());
                         false
                     } else {
                         next = Some(item.deadline.min(next.unwrap_or(item.deadline)));
@@ -795,8 +822,8 @@ pub fn tick(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
         due
     };
     let mut first_error = None;
-    for id in due {
-        if let Err(error) = world::destroy_instance(lua, ctx, &id) {
+    for target in due {
+        if let Err(error) = target.destroy(lua, ctx) {
             first_error.get_or_insert(error);
         }
     }
@@ -1249,16 +1276,25 @@ fn debris_add_item(
     if matches!(item, Value::Nil) {
         return Ok(MultiValue::new());
     }
-    let item_id = world::instance_id(item)
-        .ok_or_else(|| mlua::Error::RuntimeError("Debris:AddItem expects an Instance".into()))?;
-    if !world::instance_belongs_to(item, ctx) || !ctx.borrow().nodes.contains_key(&item_id) {
-        return Err(mlua::Error::RuntimeError(
-            "item belongs to a different world".into(),
-        ));
-    }
-    if !ctx.borrow().nodes.is_live(&item_id) {
-        return Ok(MultiValue::new());
-    }
+    let target = match item {
+        Value::UserData(handle) if super::playback::is_playback_instance(handle) => {
+            if !super::playback::playback_live(handle, Some(ctx)) {
+                return Ok(MultiValue::new());
+            }
+            DebrisTarget::Playback(lua.weak(), handle.clone())
+        }
+        _ => {
+            let item_id = world::instance_id(item)
+                .ok_or_else(|| mlua::Error::RuntimeError("Debris:AddItem expects an Instance".into()))?;
+            if !world::instance_belongs_to(item, ctx) || !ctx.borrow().nodes.contains_key(&item_id) {
+                return Err(mlua::Error::RuntimeError("item belongs to a different world".into()));
+            }
+            if !ctx.borrow().nodes.is_live(&item_id) {
+                return Ok(MultiValue::new());
+            }
+            DebrisTarget::Node(item_id)
+        }
+    };
     // Very large finite lifetimes are bounded to avoid Duration overflow.
     let delay = Duration::from_secs_f64(seconds.clamp(0.0, 1.0e9));
     let evicted = {
@@ -1266,7 +1302,7 @@ fn debris_add_item(
         let mut queue = world_ref.debris.queue.borrow_mut();
         let was_full = queue.items.len() >= MAX_DEBRIS_ITEMS;
         if !world_ref.debris.actor && was_full {
-            queue.items.retain(|queued| world_ref.nodes.is_live(&queued.instance_id));
+            queue.items.retain(|queued| queued.target.live(&world_ref));
         }
         let evicted = if queue.items.len() >= MAX_DEBRIS_ITEMS {
             if world_ref.debris.actor && queue.evicted.len() >= MAX_DEBRIS_ITEMS {
@@ -1274,7 +1310,7 @@ fn debris_add_item(
             }
             let oldest = queue.items.pop_front().unwrap();
             if world_ref.debris.actor {
-                queue.evicted.push(oldest.instance_id);
+                queue.evicted.push(oldest.target);
                 None
             } else {
                 Some(oldest)
@@ -1289,13 +1325,13 @@ fn debris_add_item(
         }
         queue.next = Some(deadline.min(queue.next.unwrap_or(deadline)));
         queue.items.push_back(ScheduledDebris {
-            instance_id: item_id,
+            target,
             deadline,
         });
         evicted
     };
     if let Some(oldest) = evicted {
-        world::destroy_instance(lua, ctx, &oldest.instance_id)?;
+        oldest.target.destroy(lua, ctx)?;
     }
     Ok(MultiValue::new())
 }

@@ -3088,6 +3088,58 @@ fn replicated_track_animations_are_released_with_their_slot() {
 }
 
 #[test]
+fn debris_playback_expiry_keeps_handles_and_destroys_each_object_once() -> mlua::Result<()> {
+    let (lua, ctx) = animation_content_test_world("", "");
+    let scheduler = Rc::new(RefCell::new(super::super::scheduler::Scheduler::new()));
+    super::super::scheduler::install(&lua, &scheduler)?;
+    lua.load(r#"
+        local debris = game:GetService("Debris")
+        local tween = game:GetService("TweenService"):Create(workspace, TweenInfo.new(), {})
+        local track = animator:LoadAnimation(workspace.IncomingAnimation)
+        track:Play(0)
+        gone = 0
+        for _, obj in {tween, track} do
+            obj.Destroying:Connect(function() gone += 1 end)
+            debris:AddItem(obj, 0)
+            debris:AddItem(obj, 0)
+        end
+        assert(gone == 0 and track.IsPlaying)
+    "#).exec()?;
+    lua.gc_collect()?;
+    super::super::services::tick(&lua, &ctx)?;
+    super::super::scheduler::step(&lua, &scheduler, Instant::now(), Duration::from_millis(50));
+    lua.load("assert(gone == 2 and #animator:GetPlayingAnimationTracks() == 0)").exec()
+}
+
+#[test]
+fn debris_playback_uses_actor_vm_and_ignores_closed_actors() -> mlua::Result<()> {
+    let (lua, root) = animation_content_test_world("", "");
+    for close in [true, false] {
+        let actor = Rc::new(RefCell::new(root.borrow().fork_for_actor("worker")));
+        let peer = Lua::new();
+        super::super::install_bindings(&peer, &actor)?;
+        let scheduler = Rc::new(RefCell::new(super::super::scheduler::Scheduler::new()));
+        super::super::scheduler::install(&peer, &scheduler)?;
+        peer.load(r#"
+            local tween = game:GetService("TweenService"):Create(workspace, TweenInfo.new(), {})
+            tween.Destroying:Connect(function() delivered = true end)
+            game:GetService("Debris"):AddItem(tween, 0)
+        "#).exec()?;
+        if close {
+            let weak = peer.weak();
+            drop(peer);
+            assert!(weak.try_upgrade().is_none());
+            super::super::services::tick(&lua, &root)?;
+        } else {
+            super::super::services::tick(&lua, &root)?;
+            super::super::scheduler::step(&peer, &scheduler, Instant::now(), Duration::from_millis(50));
+            peer.load("assert(delivered)").exec()?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn playback_destroying_disconnects_once_and_preserves_tween_playback() -> mlua::Result<()> {
     let (lua, ctx) = animation_content_test_world("", "");
     let scheduler = Rc::new(RefCell::new(super::super::scheduler::Scheduler::new()));
