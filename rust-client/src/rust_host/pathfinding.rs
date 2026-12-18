@@ -1330,6 +1330,31 @@ mod curved_clearance_tests {
     }
 
     #[test]
+    fn near_vertical_cylinder_clips_the_column_at_the_side_and_cap() {
+        let (s, c) = 0.0000005_f64.sin_cos();
+        let frame = CFrameValue::new([0., 100., 0.], [s, -c, 0., c, s, 0., 0., 0., 1.]);
+        let cylinder = build_shape_geometry(frame, [1000., 1., 1.], 2).1;
+        // At local X=500, local Y=-1, the vertical line enters the side.
+        let x = 500. * s + c;
+        let (lo, hi) = cylinder.vertical_span_at(x, 0.).unwrap();
+        assert!((lo - (100. + 500. * c - s)).abs() < 1e-6);
+        assert!((hi - (100. + (1000. - x * s) / c)).abs() < 1e-6);
+        assert!(cylinder.vertical_span_at(1.001, 0.).is_none());
+    }
+
+    #[test]
+    fn small_curved_floors_keep_their_height_at_large_elevations() {
+        for shape in [0, 2] {
+            let y = 10_000_000.;
+            let obstacle = curved([0., y, 0.], [0.125; 3], shape);
+            let (lo, hi) = obstacle.vertical_span_at(0., 0.075).unwrap();
+            assert!((lo - (y - 0.1)).abs() < 1e-8);
+            assert!((hi - (y + 0.1)).abs() < 1e-8);
+            assert!(obstacle.vertical_span_at(0., 0.13).is_none());
+        }
+    }
+
+    #[test]
     fn nonuniform_curves_use_physics_radii_for_floors_and_clearance() {
         for obstacle in [
             curved([0.; 3], [1., 3., 4.], 0),
@@ -1417,58 +1442,50 @@ impl ShapeGeometry {
                 }
             }
             Self::Curved { frame, half, shape } => {
-                let o = mul_rot_t(
-                    &frame.rotation,
-                    [
-                        x - frame.position[0],
-                        -frame.position[1],
-                        z - frame.position[2],
-                    ],
-                );
-                let d = [frame.rotation[3], frame.rotation[4], frame.rotation[5]];
-                let first = if *shape == 2 { 1 } else { 0 };
-                let mut a = 0.0;
-                let mut b = 0.0;
-                let mut c = -1.0;
-                for i in first..3 {
-                    let p = o[i] / half[i];
-                    let v = d[i] / half[i];
-                    a += v * v;
-                    b += 2.0 * p * v;
-                    c += p * p;
-                }
-                let (mut y_lo, mut y_hi) = if a > 1e-12 {
-                    let disc = b * b - 4.0 * a * c;
-                    if disc < 0.0 {
+                // Solve relative to the obstacle's center: world elevation
+                // must not dominate the squared radius of a small floor.
+                let [px, py, pz] = frame.position;
+                let (dx, dz) = (x - px, z - pz);
+                if *shape == 0 {
+                    let span_sq = half[0] * half[0] - (dx * dx + dz * dz);
+                    if span_sq < 0. {
                         return None;
                     }
-                    let root = disc.sqrt();
-                    ((-b - root) / (2.0 * a), (-b + root) / (2.0 * a))
-                } else if c <= 0.0 {
-                    (f64::NEG_INFINITY, f64::INFINITY)
-                } else {
+                    let span = span_sq.sqrt();
+                    return Some((py - span, py + span));
+                }
+
+                // Clip the vertical line against the cylinder's end caps
+                // and circular cross section in local coordinates.
+                let o = mul_rot_t(&frame.rotation, [dx, 0., dz]);
+                let d = [frame.rotation[3], frame.rotation[4], frame.rotation[5]];
+                let (mut lo, mut hi) = (f64::NEG_INFINITY, f64::INFINITY);
+                if d[0] != 0. {
+                    let a = (-half[0] - o[0]) / d[0];
+                    let b = (half[0] - o[0]) / d[0];
+                    lo = a.min(b);
+                    hi = a.max(b);
+                } else if o[0].abs() > half[0] {
                     return None;
-                };
-                if *shape == 2 {
-                    if d[0].abs() < 1e-12 {
-                        if o[0].abs() > half[0] {
-                            return None;
-                        }
-                    } else {
-                        let mut t0 = (-half[0] - o[0]) / d[0];
-                        let mut t1 = (half[0] - o[0]) / d[0];
-                        if t0 > t1 {
-                            std::mem::swap(&mut t0, &mut t1);
-                        }
-                        y_lo = y_lo.max(t0);
-                        y_hi = y_hi.min(t1);
+                }
+                let speed_sq = d[1] * d[1] + d[2] * d[2];
+                let radius_sq = half[1] * half[1];
+                if speed_sq > 0. {
+                    // The perpendicular distance avoids subtracting two
+                    // large squared lengths on long, thin cylinders.
+                    let cross = o[1] * d[2] - o[2] * d[1];
+                    let chord_sq = radius_sq - cross * cross / speed_sq;
+                    if chord_sq < 0. {
+                        return None;
                     }
+                    let mid = -(o[1] * d[1] + o[2] * d[2]) / speed_sq;
+                    let span = (chord_sq / speed_sq).sqrt();
+                    lo = lo.max(mid - span);
+                    hi = hi.min(mid + span);
+                } else if o[1] * o[1] + o[2] * o[2] > radius_sq {
+                    return None;
                 }
-                if y_lo <= y_hi && y_lo.is_finite() && y_hi.is_finite() {
-                    Some((y_lo, y_hi))
-                } else {
-                    None
-                }
+                (lo <= hi && lo.is_finite() && hi.is_finite()).then_some((py + lo, py + hi))
             }
             Self::Triangle { pts } => {
                 // Vertical ray through (x, z) hitting triangle pts.
