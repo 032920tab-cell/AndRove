@@ -3144,6 +3144,38 @@ fn debris_playback_expiry_keeps_handles_and_destroys_each_object_once() -> mlua:
 }
 
 #[test]
+fn debris_vm_exit_releases_only_its_own_playback_deadlines() -> mlua::Result<()> {
+    let (lua, root) = animation_content_test_world("", "");
+    let next = || root.borrow().debris.next_deadline(Instant::now());
+    lua.load(r#"
+        local t = game:GetService("TweenService"):Create(workspace, TweenInfo.new(), {})
+        function schedule() game:GetService("Debris"):AddItem(t, 900) end
+        game:GetService("Debris")
+    "#).exec()?;
+    let guard = lua.app_data_ref::<Store>().unwrap();
+    lua.load("schedule()").exec()?;
+    drop(guard);
+    let root_deadline = next().unwrap();
+    let actor = Rc::new(RefCell::new(root.borrow().fork_for_actor("worker")));
+    let peer = Lua::new();
+    super::super::install_bindings(&peer, &actor)?;
+    peer.load(r#"
+        local t = game:GetService("TweenService"):Create(workspace, TweenInfo.new(), {})
+        local debris = game:GetService("Debris")
+        debris:AddItem(workspace.IncomingAnimation, 600)
+        debris:AddItem(t, 300)
+        debris:AddItem(t, 100)
+    "#).exec()?;
+    let first = next().unwrap();
+    drop(peer);
+    let shared = next().unwrap();
+    assert!(shared > first && shared < root_deadline, "stale playback or missing world timer");
+    lua.load("workspace.IncomingAnimation:Destroy()").exec()?;
+    assert_eq!(next(), Some(root_deadline));
+    Ok(())
+}
+
+#[test]
 fn debris_playback_uses_actor_vm_and_ignores_closed_actors() -> mlua::Result<()> {
     let (lua, root) = animation_content_test_world("", "");
     for close in [true, false] {

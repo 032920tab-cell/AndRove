@@ -113,6 +113,22 @@ struct DebrisQueue {
     idle_deadline: super::scheduler::IdleDeadline,
 }
 
+// Registered at service installation, before script callbacks. World instances
+// outlive Actor shutdown; only playback handles are local to that VM.
+struct PlaybackTimers {
+    owner: mlua::WeakLua,
+    queue: Weak<RefCell<DebrisQueue>>,
+}
+
+impl Drop for PlaybackTimers {
+    fn drop(&mut self) {
+        let Some(queue) = self.queue.upgrade() else { return };
+        let Ok(mut queue) = queue.try_borrow_mut() else { return };
+        queue.remove_matching(|target| matches!(target, DebrisTarget::Playback(vm, _, _)
+            if vm == &self.owner));
+    }
+}
+
 // Actor VMs can disappear before the deadline. Only the root drains the
 // shared queue, after the Actor's mutations have reached the root graph.
 #[derive(Default)]
@@ -134,19 +150,21 @@ impl Debris {
 
     pub(super) fn forget(&self, id: &str) {
         if self.actor { return; }
-        self.remove_matching(|target| matches!(target, DebrisTarget::Node(key) if key == id));
+        self.queue.borrow_mut().remove_matching(|target| matches!(target, DebrisTarget::Node(key) if key == id));
     }
 
     // Playback IDs are VM-local. Match the owning VM and the underlying
     // state, without borrowing userdata during a destruction callback.
     pub(super) fn forget_playback(&self, lua: &Lua, key: usize) {
         let owner = lua.weak();
-        self.remove_matching(|target| matches!(target, DebrisTarget::Playback(vm, _, k)
+        self.queue.borrow_mut().remove_matching(|target| matches!(target, DebrisTarget::Playback(vm, _, k)
             if *k == key && vm == &owner));
     }
+}
 
-    fn remove_matching(&self, matches_target: impl Fn(&DebrisTarget) -> bool) {
-        let mut queue = self.queue.borrow_mut();
+impl DebrisQueue {
+    fn remove_matching(&mut self, matches_target: impl Fn(&DebrisTarget) -> bool) {
+        let queue = self;
         if queue.items.is_empty() && queue.evicted.is_empty() { return; }
         let mut removed_first = false;
         let old_len = queue.items.len();
@@ -9412,6 +9430,12 @@ fn player_local_player(
 mod player_stream;
 
 pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
+    let queue = Rc::downgrade(&ctx.borrow().debris.queue);
+    let registered = lua.app_data_ref::<PlaybackTimers>()
+        .is_some_and(|timers| timers.queue.ptr_eq(&queue));
+    if !registered {
+        lua.set_app_data(PlaybackTimers { owner: lua.weak(), queue });
+    }
     world::register_getter(ctx, "RequestStreamAroundAsync", player_stream::getter);
     player_stream::install_settings(ctx);
     for key in ["CreatorId", "CreatorType"] {
