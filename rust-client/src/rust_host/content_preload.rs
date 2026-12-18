@@ -199,7 +199,9 @@ fn start(lua: &Lua, ctx: &WorldRef, uri: &str, source: Source) -> mlua::Result<(
     let result = if ok { Status::Success } else { Status::Failure };
     let mut store = ensure_store(lua);
     let Store { preloaded, preload_order, .. } = &mut *store;
-    cache_result(preloaded, preload_order, uri, status::Cached { status: result, kind, revision });
+    cache_result(preloaded, preload_order, uri, status::Cached {
+        status: result, kind, revision, sound_decode_failed: false,
+    });
     drop(store);
     status::publish(lua, ctx, uri, result)
 }

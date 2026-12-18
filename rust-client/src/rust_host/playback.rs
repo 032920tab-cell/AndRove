@@ -1457,8 +1457,7 @@ fn prune_sounds(sounds: &mut Vec<SoundState>) {
             && s.position == 0.
             && s.requested_position == 0.
             && s.loops == 0
-            && !s.decode_failed
-            && !(s.loaded && s.asset.starts_with("rbxasset://workspace/"))
+            && !((s.loaded || s.decode_failed) && s.asset.starts_with("rbxasset://workspace/"))
         {
             return false;
         }
@@ -1572,6 +1571,11 @@ fn sound_state(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<usize> {
             .ok()
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
+    // Remote failures live in the bounded URI cache, not in a voice per
+    // instance. Explicit asset reassignment clears this via replace_asset.
+    let failed = !loaded && store.preloaded.get(asset.as_str()).is_some_and(|entry| {
+        entry.sound_decode_failed && entry.revision == content_status::revision(ctx, entry.kind, &asset)
+    });
     store.sounds.push(SoundState {
         meter: None,
         regions: (world::get_property(ctx, id, "PlaybackRegionsEnabled").ok() == Some(json!(true)))
@@ -1580,8 +1584,8 @@ fn sound_state(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<usize> {
         world: Rc::downgrade(ctx),
         id: id.into(),
         asset,
-        attempted: false,
-        decode_failed: false,
+        attempted: failed,
+        decode_failed: failed,
         position,
         requested_position: position,
         duration,
@@ -4294,6 +4298,7 @@ pub fn step(lua: &Lua, ctx: &WorldRef, elapsed: f64) -> mlua::Result<()> {
             } else { content_status::Status::Failure };
             content_preload::cache_result(preloaded, preload_order, &sound.asset, content_status::Cached {
                 status, kind, revision: content_status::revision(ctx, kind, &sound.asset),
+                sound_decode_failed: status == content_status::Status::Failure,
             });
         }
         let mut waiting_decode = false;

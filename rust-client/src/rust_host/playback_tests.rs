@@ -857,6 +857,7 @@ fn preload_cache_rollover_preserves_batch_results_and_recent_statuses() -> mlua:
             store.preload_order.push_back(key.clone());
             store.preloaded.insert(key, content_status::Cached {
                 status: content_status::Status::Success,
+                sound_decode_failed: false,
                 kind: world::world_snapshot_meta::AssetKind::Independent,
                 revision: 0,
             });

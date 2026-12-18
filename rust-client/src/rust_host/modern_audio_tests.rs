@@ -102,6 +102,40 @@ fn pump(lua: &Lua, s: &scheduler::SchedulerRef) {
 }
 
 #[test]
+fn legacy_sound_failed_loads_release_voice_slots() {
+    let (lua, ctx, scheduler) = setup();
+    lua.load(r#"
+        bad="rbxassetid://1599"
+        provider=game:GetService("ContentProvider")
+        for i=1,512 do
+            local s=Instance.new("Sound",audio)
+            s.SoundId=bad
+            s:Play()
+            first=first or s
+        end
+    "#).exec().unwrap();
+    for _ in 0..300 {
+        super::super::step(&lua, &ctx, 0.).unwrap();
+        pump(&lua, &scheduler);
+        if !ensure_store(&lua).sounds.iter().any(|s| s.mixer_pending) { break; }
+        thread::sleep(Duration::from_millis(2));
+    }
+    super::super::step(&lua, &ctx, 0.).unwrap();
+    lua.load(r#"
+        assert(provider:GetAssetFetchStatus(bad)==Enum.AssetFetchStatus.Failure)
+        good=Instance.new("Sound",audio)
+        good.SoundId="rbxassetid://1500"
+        good:Play()
+        first:Resume()
+        assert(not first.IsLoaded and not first.IsPlaying)
+        assert(provider:GetAssetFetchStatus(bad)==Enum.AssetFetchStatus.Failure)
+    "#).exec().unwrap();
+    super::super::step(&lua, &ctx, 0.).unwrap();
+    lua.load("assert(good.IsLoaded and good.IsPlaying)").exec().unwrap();
+    assert_eq!(ensure_store(&lua).sounds.len(), 1);
+}
+
+#[test]
 fn legacy_sound_loaded_without_playback() {
     let (lua, ctx, scheduler) = setup();
     lua.load(r#"

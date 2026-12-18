@@ -5,6 +5,8 @@ use world::world_snapshot_meta::AssetKind;
 
 pub(super) struct Cached {
     pub(super) status: Status,
+    // A failed generic preload does not mean the audio decoder rejected this URI.
+    pub(super) sound_decode_failed: bool,
     pub(super) kind: AssetKind,
     pub(super) revision: u64,
 }
