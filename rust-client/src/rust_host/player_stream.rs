@@ -63,7 +63,7 @@ fn setting(lua: &Lua, ctx: &WorldRef, id: &str, key: &str) -> mlua::Result<Optio
     Ok(match kind {
         "bool" => raw.as_bool().map(Value::Boolean),
         "int" => radius(&raw).map(Value::Integer),
-        "Vector3" => raw.as_array().filter(|a| a.len() == 3).and_then(|a| {
+        "Vector3" => raw.get("$vector3").unwrap_or(&raw).as_array().filter(|a| a.len() == 3).and_then(|a| {
             let number = |i: usize| a[i].as_f64().map(|n| n as f32).filter(|n| n.is_finite());
             Some(Value::Vector(mlua::Vector::new(
                 number(0)?,
@@ -78,6 +78,12 @@ fn setting(lua: &Lua, ctx: &WorldRef, id: &str, key: &str) -> mlua::Result<Optio
             }
             let label = item.get("name").unwrap_or(item).as_str();
             let number = item.get("value").unwrap_or(item).as_i64();
+            // A malformed field must not silently become an omitted field
+            // and let its sibling select an unrelated enum item.
+            if (item.get("name").is_some() && label.is_none())
+                || (item.get("value").is_some() && number.is_none()) {
+                return Ok(None);
+            }
             match (label, number) {
                 (Some(label), None) => enums::enum_item(lua, name, label).ok().map(Value::UserData),
                 (label, Some(n)) if label.is_none() || enums::catalog_name(name, n) == label => {
