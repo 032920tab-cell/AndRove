@@ -246,7 +246,8 @@ fn character_mover_composition_respects_oblique_and_conflicting_targets() {
 }
 
 #[derive(Clone, Default)]
-struct MoverState(Rc<RefCell<HashMap<usize, (String, Option<(MoverTarget, Option<f64>)>)>>>);
+struct MoverState(Rc<RefCell<HashMap<usize, (String, Option<LimitedTarget>)>>>);
+type LimitedTarget = (MoverTarget, Option<crate::humanoid_motion::MoverLimit>);
 
 // Only competing movers need ordering. Cache their distance from the start
 // of the receipt list; unrelated appends and hash-table growth leave it valid.
@@ -337,7 +338,7 @@ fn active_character_mover_velocity(
     ctx: &WorldRef,
     character: &str,
     root: &str,
-) -> Option<(MoverTarget, Option<f64>)> {
+) -> Option<LimitedTarget> {
     {
         let w = ctx.borrow();
         // Usually there are none: the per-class "first live" cache survives

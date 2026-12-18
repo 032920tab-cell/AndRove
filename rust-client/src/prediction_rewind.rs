@@ -148,7 +148,7 @@ impl ServerPose {
     }
 }
 
-type Mover = Option<([f64; 3], crate::humanoid_motion::MoverAxes, Option<f64>)>;
+type Mover = Option<([f64; 3], crate::humanoid_motion::MoverAxes, Option<crate::humanoid_motion::MoverLimit>)>;
 
 fn current_mover(simulator: &LivePhysicsSimulator) -> Mover {
     simulator.mover_velocity.map(|v| (v, simulator.mover_axes, simulator.mover_max_accel))

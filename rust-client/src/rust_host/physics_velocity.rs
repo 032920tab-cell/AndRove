@@ -5,8 +5,8 @@ use super::*;
 /// Prediction takes a world-space target. Use the solver's attachment frames,
 /// orthonormal plane and support velocity instead of treating local axes as world axes.
 pub(crate) fn character_target(ctx: &world::WorldRef, id: &str, part: &str)
-    -> Option<(([f64; 3], crate::humanoid_motion::MoverAxes), Option<f64>)> {
-    use crate::humanoid_motion::MoverAxes;
+    -> Option<(([f64; 3], crate::humanoid_motion::MoverAxes), Option<crate::humanoid_motion::MoverLimit>)> {
+    use crate::humanoid_motion::{MoverAxes, MoverLimit};
     let workspace = ctx.borrow().services.get("Workspace")?.clone();
     let in_scope = |p: &str| in_world_root(&ctx.borrow(), p, &workspace);
     if !in_scope(id) || !in_scope(part) { return None; }
@@ -32,12 +32,16 @@ pub(crate) fn character_target(ctx: &world::WorldRef, id: &str, part: &str)
         (Some(_), Some(_), Some(_)) => MoverAxes::Full,
         _ => return None,
     };
+    let mass = || geometry::query_mass(ctx, part, "AssemblyMass", &mut 0).ok()
+        .and_then(|v| v.as_f64()).filter(|mass| *mass > 0.);
     let max_accel = match drive.limit {
-        Limit::Magnitude(force) if force.is_finite() => {
-            let mut work = 0;
-            geometry::query_mass(ctx, part, "AssemblyMass", &mut work).ok()
-                .and_then(|v| v.as_f64()).filter(|mass| *mass > 0.)
-                .map(|mass| force / mass).filter(|a| a.is_finite())
+        Limit::Magnitude(force) if force.is_finite() => mass()
+            .map(|m| force / m).filter(|a| a.is_finite()).map(MoverLimit::Magnitude),
+        Limit::Axes(forces) if forces.iter().any(|f| *f > 0. && f.is_finite()) => {
+            mass().map(|m| MoverLimit::Axes {
+                basis: std::array::from_fn(|i| [basis[i], basis[i+3], basis[i+6]]),
+                caps: forces.map(|f| (f/m).is_finite().then_some(f/m)),
+            })
         }
         _ => None,
     };

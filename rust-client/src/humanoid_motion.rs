@@ -142,6 +142,65 @@ impl MoverAxes {
     }
 }
 
+/// Acceleration budget in the drive's own coordinate frame. A null cap
+/// is unlimited; zero disables the axis. Keep scalar commands wire-compatible.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(untagged)]
+pub(crate) enum MoverLimit {
+    Magnitude(f64),
+    Axes { basis: [Vec3; 3], caps: [Option<f64>; 3] },
+}
+
+impl MoverLimit {
+    pub(crate) fn valid(self) -> bool {
+        match self {
+            Self::Magnitude(a) => a.is_finite() && a >= 0.,
+            Self::Axes { basis, caps } => {
+                caps.iter().flatten().all(|a| a.is_finite() && *a >= 0.) &&
+                basis.iter().enumerate().all(|(i, axis)| {
+                    let norm = dot_axis(*axis, *axis);
+                    (norm - 1.).abs() < 1e-4 &&
+                        basis[..i].iter().all(|prev| dot_axis(*prev, *axis).abs() < 1e-4)
+                })
+            }
+        }
+    }
+
+    fn drive(self, v: &mut Vec3, acceleration: &mut Vec3, driven: Vec3, free: Vec3, dt: f64) {
+        let dv: Vec3 = std::array::from_fn(|i| driven[i] - v[i]);
+        let da: Vec3 = std::array::from_fn(|i| free[i] - acceleration[i]);
+        let impulse: Vec3 = std::array::from_fn(|i| dv[i] + da[i] * dt);
+        let scale = |amount: f64, limit: f64| {
+            if amount > limit * dt { limit * dt / amount } else { 1. }
+        };
+        match self {
+            Self::Magnitude(limit) => {
+                let s = scale(impulse[0].hypot(impulse[1]).hypot(impulse[2]), limit);
+                for i in 0..3 {
+                    v[i] += dv[i] * s;
+                    acceleration[i] += da[i] * s;
+                }
+            }
+            Self::Axes { basis, caps } => {
+                for (axis, cap) in basis.into_iter().zip(caps) {
+                    if cap == Some(0.) { continue; }
+                    let s = cap.map_or(1., |a| scale(dot_axis(impulse, axis).abs(), a));
+                    let velocity = dot_axis(dv, axis) * s;
+                    let gravity = dot_axis(da, axis) * s;
+                    for i in 0..3 {
+                        v[i] += axis[i] * velocity;
+                        acceleration[i] += axis[i] * gravity;
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn dot_axis(a: Vec3, b: Vec3) -> f64 {
+    a[0]*b[0] + a[1]*b[1] + a[2]*b[2]
+}
+
 /// What drives one step.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Input {
@@ -155,7 +214,7 @@ pub(crate) struct Input {
     /// A velocity set by a body mover, restricted to its driven axes.
     pub mover_velocity: Option<Vec3>,
     pub mover_axes: MoverAxes,
-    pub mover_max_accel: Option<f64>,
+    pub mover_max_accel: Option<MoverLimit>,
     /// Flying: no gravity.
     pub no_gravity: bool,
     /// Physics state / velocity written by a script: keep the velocity this step.
@@ -400,15 +459,7 @@ impl Motion {
             let driven = input.mover_axes.apply(v, target);
             let free = input.mover_axes.apply(acceleration, [0.; 3]);
             if let Some(limit) = input.mover_max_accel {
-                // Budget one impulse for both target tracking and gravity compensation.
-                let impulse: Vec3 = std::array::from_fn(|i|
-                    driven[i] - v[i] + (free[i] - acceleration[i]) * dt);
-                let length = impulse[0].hypot(impulse[1]).hypot(impulse[2]);
-                let scale = if length > limit * dt { limit * dt / length } else { 1. };
-                for i in 0..3 {
-                    v[i] += (driven[i] - v[i]) * scale;
-                    acceleration[i] += (free[i] - acceleration[i]) * scale;
-                }
+                limit.drive(&mut v, &mut acceleration, driven, free, dt);
             } else {
                 v = driven;
                 acceleration = free;

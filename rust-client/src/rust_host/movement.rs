@@ -2989,6 +2989,7 @@ mod wave9_teleport_mover_tests {
             assert_eq!(intents[0]["mover_axes"], json!({"Line":[1.,0.,0.]}));
             assert_eq!(intents[0]["mover_max_accel"], json!(25.0));
             assert_eq!(intents[2]["mover_axes"], json!({"Plane":[0.,0.,1.]}));
+            assert_eq!(intents[2]["mover_max_accel"]["caps"], json!([5.,7.5,0.]));
         }
 
         world.borrow_mut().effects.remove("movement_intents");

@@ -420,7 +420,7 @@ pub struct LivePhysicsSimulator {
     active_state: Option<u8>,
     mover_velocity: Option<[f64; 3]>,
     mover_axes: humanoid_motion::MoverAxes,
-    mover_max_accel: Option<f64>,
+    mover_max_accel: Option<humanoid_motion::MoverLimit>,
     velocity_pending: bool,
     launch_drift: [f64; 2],
     gravity: f64,
@@ -1059,7 +1059,7 @@ impl LivePhysicsSimulator {
         &mut self,
         velocity: Option<[f64; 3]>,
         axes: humanoid_motion::MoverAxes,
-        limit: Option<f64>,
+        limit: Option<humanoid_motion::MoverLimit>,
     ) -> Result<(), LivePhysicsError> {
         if self.invalidated {
             return Err(LivePhysicsError::Invalidated);
@@ -1138,11 +1138,12 @@ fn received_reference(value: Option<serde_json::Value>) -> Option<String> {
     value?.get("$ref")?.as_str().map(str::to_owned)
 }
 
-fn mover_limit(intent: &serde_json::Value) -> Result<Option<f64>, LivePhysicsError> {
+fn mover_limit(intent: &serde_json::Value) -> Result<Option<humanoid_motion::MoverLimit>, LivePhysicsError> {
     let value = &intent["mover_max_accel"];
     if value.is_null() { return Ok(None); }
-    value.as_f64().filter(|a| a.is_finite() && *a >= 0.)
-        .map(Some).ok_or(LivePhysicsError::InvalidIntent)
+    let limit = <humanoid_motion::MoverLimit as serde::Deserialize>::deserialize(value)
+        .map_err(|_| LivePhysicsError::InvalidIntent)?;
+    limit.valid().then_some(Some(limit)).ok_or(LivePhysicsError::InvalidIntent)
 }
 
 fn mover_axes(intent: &serde_json::Value) -> Result<humanoid_motion::MoverAxes, LivePhysicsError> {
@@ -9419,12 +9420,30 @@ mod tests {
     }
 
     #[test]
+    fn rotated_per_axis_drive_limits_follow_the_attachment() {
+        let mut sim = LivePhysicsSimulator::from_received(snapshot()).unwrap();
+        sim.state.center = [0.,100.,0.];
+        sim.state.velocity = [2.,0.,1.];
+        let limit = mover_limit(&serde_json::json!({"mover_max_accel":{
+            "basis":[[0,1,0],[-1,0,0],[0,0,1]],"caps":[240,null,0]
+        }})).unwrap();
+        sim.set_limited_mover(Some([50.,80.,0.]), humanoid_motion::MoverAxes::Plane([0.,0.,1.]), limit).unwrap();
+        sim.step_once([0.;3], None, None).unwrap();
+        let v = sim.state.velocity;
+        assert!((v[0]-50.).abs() < 1e-8 && (v[2]-1.).abs() < 1e-8, "{v:?}");
+        assert!((v[1]-(240.-sim.gravity)*sim.stepper.step_seconds).abs() < 1e-8, "{v:?}");
+        assert!(mover_limit(&serde_json::json!({"mover_max_accel":{
+            "basis":[[1,0,0],[1,0,0],[0,0,1]],"caps":[1,2,3]
+        }})).is_err());
+    }
+
+    #[test]
     fn finite_mover_acceleration_is_shared_with_gravity_compensation() {
         use humanoid_motion::MoverAxes;
         let mut sim = LivePhysicsSimulator::from_received(snapshot()).unwrap();
         sim.state.center = [0.,100.,0.];
         let dt = sim.stepper.step_seconds;
-        sim.set_limited_mover(Some([100.,0.,0.]), MoverAxes::Line([1.,0.,0.]), Some(24.)).unwrap();
+        sim.set_limited_mover(Some([100.,0.,0.]), MoverAxes::Line([1.,0.,0.]), Some(humanoid_motion::MoverLimit::Magnitude(24.))).unwrap();
         assert_eq!(sim.state.velocity, [0.;3]);
         for i in 1..=10 {
             sim.step_once([0.;3], None, None).unwrap();
@@ -9432,7 +9451,7 @@ mod tests {
             assert!((sim.state.velocity[1] + sim.gravity*dt*i as f64).abs() < 1e-8);
         }
         sim.state.velocity = [0.;3];
-        sim.set_limited_mover(Some([0.;3]), MoverAxes::Full, Some(50.)).unwrap();
+        sim.set_limited_mover(Some([0.;3]), MoverAxes::Full, Some(humanoid_motion::MoverLimit::Magnitude(50.))).unwrap();
         sim.step_once([0.;3], None, None).unwrap();
         assert!((sim.state.velocity[1] + (sim.gravity-50.)*dt).abs() < 1e-8);
         assert!(mover_limit(&serde_json::json!({"mover_max_accel":-1})).is_err());
