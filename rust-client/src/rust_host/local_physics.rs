@@ -309,6 +309,7 @@ struct LocalPhysicsState {
     // reaction that should persist while the assembly sleeps.
     sleeping_brakes: Vec<Arc<str>>,
     workspace_time: f64,
+    model_times: HashMap<Arc<str>, f64>,
     full_gravity_enabled: bool,
     world_uid: u64,
     initial_scan_done: bool,
@@ -1276,6 +1277,12 @@ fn retire_departed_samples(
     let epoch = w.nodes.header_epoch();
     if state.sample_header_epoch == epoch { return ended; }
     state.sample_header_epoch = epoch;
+    if !state.model_times.is_empty() {
+        state.model_times.retain(|root, _| w.nodes.live_class_name(root) == Some("WorldModel"));
+        if state.model_times.capacity() > 4 * state.model_times.len() {
+            state.model_times.shrink_to_fit();
+        }
+    }
     retire_displaced_loads(ctx, state);
     state.active_touches.retain(|root, sample| {
         if !w.nodes.is_live(root) { return false; }
@@ -4198,12 +4205,19 @@ fn run_simulation(
     mut selected_managers: Option<&mut HashSet<Arc<str>>>,
 ) -> mlua::Result<()> {
     let gravity = read_gravity(ctx, world_root_id);
-    let start_time = if ctx.borrow().nodes.class_name(world_root_id) == Some("Workspace") {
+    let start_time = {
         let mut state = state_rc.borrow_mut();
-        let start = state.workspace_time;
-        state.workspace_time += dt;
+        let w = ctx.borrow();
+        let clock = if w.nodes.class_name(world_root_id) == Some("WorldModel") {
+            let key = w.nodes.shared_id(world_root_id).expect("live WorldModel");
+            state.model_times.entry(key).or_default()
+        } else {
+            &mut state.workspace_time
+        };
+        let start = *clock;
+        *clock += dt;
         start
-    } else { 0. };
+    };
     let full_gravity = explicit_call || state_rc.borrow().full_gravity_enabled;
     let excluded = if explicit_call {
         None
@@ -8673,6 +8687,7 @@ pub(crate) fn storage_bytes(lua: &Lua, ctx: &world::WorldRef) -> (usize, usize) 
     let Ok(st) = state.0.try_borrow() else { return (0, 0) };
     if st.world_uid != ctx.borrow().uid { return (0, 0); }
     let mut parts = st.positions.capacity() * size_of::<(String, position::Record)>()
+        + st.model_times.capacity() * size_of::<(Arc<str>, f64)>()
         + st.loads.capacity() * size_of::<(Arc<str>, loads::Reading)>()
         + st.sleeping_brakes.capacity() * size_of::<Arc<str>>()
         + st.active_roots.capacity() * size_of::<String>()

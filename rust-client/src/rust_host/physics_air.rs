@@ -343,7 +343,7 @@ impl Air {
 
     pub(crate) fn relative_speed(lua: &Lua, ctx: &world::WorldRef, target: &str, pos: V) -> Option<f64> {
         let root = joint_graph::container(ctx,target,false).ok()??;
-        let local = Self::read(ctx,&root).at(pos,time(lua));
+        let local = Self::read(ctx,&root).at(pos,time(lua, ctx, Some(&root)));
         let mut node = Some(target.to_owned());
         while let Some(id) = node {
             if world::is_a(ctx,&id,"BasePart") {
@@ -572,10 +572,15 @@ pub(super) fn wake(
     state.wind.header = Some(w.nodes.header_mark());
     state.wind.published(&w);
 }
-fn time(lua: &Lua) -> f64 {
-    lua.app_data_ref::<LocalPhysicsRef>()
-        .and_then(|s| s.0.try_borrow().ok().map(|state| state.workspace_time))
-        .unwrap_or(0.)
+fn time(lua: &Lua, ctx: &world::WorldRef, root: Option<&str>) -> f64 {
+    let Some(local) = lua.app_data_ref::<LocalPhysicsRef>() else { return 0. };
+    let Ok(state) = local.0.try_borrow() else { return 0. };
+    let w = ctx.borrow();
+    if state.world_uid != w.uid { return 0. }
+    if let Some(model) = root.filter(|id| w.nodes.class_name(id) == Some("WorldModel")) {
+        return state.model_times.get(model).copied().unwrap_or_default();
+    }
+    state.workspace_time
 }
 fn evaluate(
     lua: &Lua,
@@ -604,11 +609,12 @@ fn evaluate(
         .get("Workspace")
         .cloned()
         .ok_or_else(|| err("No Workspace"))?;
+    let root = joint_graph::container(ctx, &part, false)?;
     let mut load = Load::default();
     load.sample(
         ctx,
         &part,
-        &Air::read_settings(ctx, &ws).at(pos, time(lua)),
+        &Air::read_settings(ctx, &ws).at(pos, time(lua, ctx, root.as_deref())),
         geometry::simulation_shape(&ctx.borrow(), &part),
         half,
         rot,
@@ -745,7 +751,8 @@ fn activity_overlap(ctx: &world::WorldRef, id: &str, bounds: &Aabb3,
 }
 
 fn update(lua: &Lua, ctx: &world::WorldRef, id: &str) -> mlua::Result<()> {
-    let at = time(lua);
+    let root = joint_graph::container(ctx, id, false)?;
+    let at = time(lua, ctx, root.as_deref());
     // A workspaceSettings patch can change the air field without a node
     // write or a clock tick, including between two reads of one sensor.
     let stamp = (at, ctx.borrow().snapshot.workspace_revision);
@@ -763,7 +770,6 @@ fn update(lua: &Lua, ctx: &world::WorldRef, id: &str) -> mlua::Result<()> {
         .class_name(id)
         .unwrap_or_default()
         .to_owned();
-    let root = joint_graph::container(ctx, id, false)?;
     let mut next = Vec::new();
     if class == "PhysicsActivitySensor" {
         next.push((
@@ -907,7 +913,8 @@ mod checks {
     use super::*;
     #[test]
     fn alternating_environment_sensors_keep_time_and_terrain_current() {
-        let (lua, _, _) = tests::setup_world(Vec::new());
+        let (lua, ctx, _) = tests::setup_world(Vec::new());
+        ensure_state(&lua).borrow_mut().ensure_world(&ctx);
         lua.load(r#"
             local p=Instance.new("Part",workspace)
             p.Anchored=true
@@ -1756,6 +1763,45 @@ mod checks {
             workspace:StepPhysics(1/240,{p})
             assert(p.AssemblyAngularVelocity.X<0)
         "#).exec().unwrap();
+    }
+
+    #[test]
+    fn world_model_gusts_follow_each_manual_clock_and_split_step() {
+        let (lua, ctx, _) = tests::setup_world(vec![]);
+        world::set_engine_property(&ctx, "ws", "FluidForces",
+            json!({"$enum":{"type":"FluidForces","value":1}}), None).unwrap();
+        lua.load(r#"
+            workspace.Gravity = 0
+            workspace.AirTurbulenceIntensity = 1
+            workspace.AirDensity = .01
+            local function rig()
+                local model = Instance.new("WorldModel")
+                local part = Instance.new("Part", model)
+                part.Position = Vector3.yAxis * 100
+                part.Size = Vector3.one * 2
+                local pin = Instance.new("Part", model)
+                pin.Anchored = true
+                pin.Position = Vector3.yAxis * 120
+                return model, part, Instance.new("AtmosphereSensor", pin)
+            end
+            local a, p, first = rig()
+            local b, q, second = rig()
+            local initial = first.RelativeWindVelocity
+            a:StepPhysics(.25)
+            local advanced = first.RelativeWindVelocity
+            assert((advanced - initial).Magnitude > .1, "preview clock frozen")
+            assert(second.RelativeWindVelocity == initial, "other preview advanced")
+            workspace:StepPhysics(.5)
+            assert(first.RelativeWindVelocity == advanced, "workspace advanced preview")
+            for i=1,15 do b:StepPhysics(1/60) end
+            assert((second.RelativeWindVelocity - advanced).Magnitude < .001)
+            assert((p.AssemblyLinearVelocity - q.AssemblyLinearVelocity).Magnitude < .001)
+            assert((p.Position - q.Position).Magnitude < .001)
+            a:Destroy()
+            b:Destroy()
+            workspace:StepPhysics(.01)
+        "#).exec().unwrap();
+        assert!(ensure_state(&lua).borrow().model_times.is_empty());
     }
 
     #[test]
