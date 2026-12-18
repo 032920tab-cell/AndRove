@@ -730,13 +730,26 @@ fn prune_followers(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
     Ok(())
 }
 
-fn create_path_follower(lua: &Lua, ctx: &WorldRef, _: &str, args: MultiValue) -> mlua::Result<MultiValue> {
-    let options = args.front().cloned();
-    let agent = pathfinding::navigation_parameters(ctx, options.clone())?;
-    let auto_generate = match options {
+fn auto_generation(options: Option<&Value>) -> mlua::Result<bool> {
+    Ok(match options {
         Some(Value::Table(table)) => table.get::<Option<bool>>("AutoGenerateNavigation")?.unwrap_or(true),
         _ => true,
-    };
+    })
+}
+
+pub(super) fn navigation_query_parameters(
+    lua: &Lua, ctx: &WorldRef, options: Option<&Value>,
+) -> mlua::Result<AgentParameters> {
+    let mut agent = pathfinding::navigation_parameters(ctx, options.cloned())?;
+    if !auto_generation(options)? {
+        agent.refresh_coverage(ctx, false, &state(lua).borrow().navigation_configs);
+    }
+    Ok(agent)
+}
+
+fn create_path_follower(lua: &Lua, ctx: &WorldRef, _: &str, args: MultiValue) -> mlua::Result<MultiValue> {
+    let agent = pathfinding::navigation_parameters(ctx, args.front().cloned())?;
+    let auto_generate = auto_generation(args.front())?;
     prune_followers(lua, ctx)?;
     let instance = world::create_internal_instance(lua, ctx, "NavigationPathFollower", None)?;
     let id = world::instance_id(&instance).ok_or_else(|| mlua::Error::RuntimeError("path follower creation failed".into()))?;
@@ -2960,6 +2973,40 @@ mod tests {
             cfg:Destroy()
             f:Update(start)
             assert(f.Status.Name == "Failed" and not f:GetNextPosition())
+        "#).exec().unwrap();
+    }
+
+    #[test]
+    fn navigation_manual_queries_require_coverage_including_projected_ground() {
+        let (lua, _) = setup();
+        lua.load(r#"
+            local nav = game:GetService("NavigationService")
+            local floor = Instance.new("Part", workspace)
+            floor.Anchored, floor.Size = true, Vector3.new(100,1,30)
+            local cfg = Instance.new("NavigationMeshConfiguration")
+            local opts = {AutoGenerateNavigation=false, NavigationMeshConfiguration=cfg}
+            local a,b = Vector3.new(-10,.5,0),Vector3.new(10,.5,0)
+            local function check(ok)
+                local path = nav:FindPathAsync(a,b,opts)
+                assert((path.status.Name=="Success")==ok)
+                assert((nav:ProjectToNavMesh(a,opts)~=nil)==ok)
+                assert((nav:SnapToNavMesh(b,opts)~=nil)==ok)
+            end
+            check(false)
+            local g = Instance.new("NavigationGenerator",floor)
+            g.Radius = 15
+            g:AddNavigationMeshConfiguration(cfg)
+            check(true)
+            g.Enabled = false
+            check(false)
+            g.Enabled = true
+            g.Position = Vector3.new(0,20,0)
+            check(false)
+            local high = Vector3.new(0,20,0)
+            assert(nav:ProjectToNavMesh(high,opts)==nil)
+            opts.AutoGenerateNavigation = true
+            assert(nav:ProjectToNavMesh(high,opts)~=nil)
+            check(true)
         "#).exec().unwrap();
     }
 

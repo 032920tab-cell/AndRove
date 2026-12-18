@@ -3607,6 +3607,9 @@ pub(crate) fn navigation_compute(
     start: [f64; 3],
     finish: [f64; 3],
 ) -> (String, Vec<NavigationWaypoint>) {
+    if !params.covered(start) || !params.covered(finish) {
+        return ("NoPath".into(), Vec::new());
+    }
     let (status, waypoints) = run_compute(ctx, params, start, finish, MAX_SEARCH_DISTANCE, true);
     let waypoints = waypoints
         .into_iter()
@@ -3628,12 +3631,14 @@ pub(crate) fn navigation_project(
     params: &AgentParameters,
     position: [f64; 3],
 ) -> Option<[f64; 3]> {
+    if !params.covered(position) { return None; }
     let bounds = Bounds {
         low: [position[0] - 64.0, position[1] - 64.0, position[2] - 64.0],
         high: [position[0] + 64.0, position[1] + 64.0, position[2] + 64.0],
     };
     let nav = NavWorld::build(ctx, params, bounds)?;
-    nav.snap_endpoint(position, params).map(|(position, ..)| position)
+    let (ground, ..) = nav.snap_endpoint(position, params)?;
+    params.covered_edge(position, ground).then_some(ground)
 }
 
 fn search_bounds(start: [f64; 3], finish: [f64; 3]) -> Bounds {
@@ -3785,6 +3790,7 @@ fn run_compute(
             let (wx, wz) = world_of(cgx, cgz);
             for li in 0..cols.len() {
                 let wy = cols[li].y as f64;
+                if !params.covered_edge([wx, wy, wz], finish_snapped) { continue; }
                 let dist = (wx - finish_snapped[0]).hypot(wz - finish_snapped[2]);
                 if dist <= 0.05 && (wy - finish_snapped[1]).abs() <= 0.5 {
                     goal_keys.insert(NodeKey {
@@ -4675,7 +4681,7 @@ fn navigation_project_method(
     args: MultiValue,
 ) -> mlua::Result<MultiValue> {
     let position = read_vec3(args.front().unwrap_or(&Value::Nil), "position")?;
-    let params = navigation_parameters(ctx, args.get(1).cloned())?;
+    let params = super::client_0751::navigation_query_parameters(lua, ctx, args.get(1))?;
     let Some(position) = navigation_project(ctx, &params, position) else {
         return Ok(MultiValue::from_vec(vec![Value::Nil]));
     };
@@ -4693,7 +4699,7 @@ fn navigation_find_path_method(
 ) -> mlua::Result<MultiValue> {
     let start = read_vec3(args.front().unwrap_or(&Value::Nil), "start")?;
     let finish = read_vec3(args.get(1).unwrap_or(&Value::Nil), "destination")?;
-    let params = navigation_parameters(ctx, args.get(2).cloned())?;
+    let params = super::client_0751::navigation_query_parameters(lua, ctx, args.get(2))?;
     let (status, computed) = navigation_compute(ctx, &params, start, finish);
     let waypoints = lua.create_table_with_capacity(computed.len(), 0)?;
     for (index, waypoint) in computed.into_iter().enumerate() {
