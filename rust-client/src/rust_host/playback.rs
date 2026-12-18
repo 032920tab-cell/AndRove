@@ -1450,12 +1450,12 @@ fn prune_tracks(store: &mut Store) {
         }
         // Engine-created emotes release their Animation during the step,
         // after the playback store borrow has been dropped.
-        if t.emote || t.playing || t.active || Rc::strong_count(track) > 1 {
+        if !t.destroyed && (t.emote || t.playing || t.active || Rc::strong_count(track) > 1) {
             return true;
         }
         // A released server slot no longer owns the track. Let its fade
         // finish and respect surviving script handles before retiring it.
-        if t.retired || t.world.try_borrow().is_ok_and(|w| !w.nodes.is_live(&t.animator)) {
+        if t.destroyed || t.retired || t.world.try_borrow().is_ok_and(|w| !w.nodes.is_live(&t.animator)) {
             store.retired_signals.borrow_mut().push((Rc::downgrade(&t.world), t.id.clone()));
             return false;
         }
@@ -3062,7 +3062,7 @@ impl UserData for TrackHandle {
             "Play",
             |lua, s, (fade, weight, speed): (Option<f64>, Option<f64>, Option<f64>)| {
                 let mut t = s.state.borrow_mut();
-                if t.destroyed {
+                if t.destroyed || !t.world.borrow().nodes.is_live(&t.animator) {
                     return Ok(());
                 }
                 // Like Roblox, a track whose asset failed to load does not
@@ -4360,11 +4360,26 @@ fn advance_tracks(
                 continue
             };
         }
-        if t.emote && !t.world.borrow().nodes.is_live(&t.animator) {
+        // The animator can disappear between frames, even while a clip is
+        // loading or paused at speed zero. Do not advance an orphaned clock.
+        if !t.world.borrow().nodes.is_live(&t.animator) {
+            let (playing, active) = (t.playing, t.active);
+            t.destroyed = true;
             t.active = false;
             t.playing = false;
-            t.emote = false;
-            ended_emotes.push(track.clone());
+            t.weight = 0.;
+            t.target_weight = 0.;
+            t.fade_duration = 0.;
+            if t.emote {
+                t.emote = false;
+                ended_emotes.push(track.clone());
+            }
+            if playing {
+                playback_event(lua, &t.world, &t.id, "Stopped", vec![])?;
+            }
+            if active {
+                playback_event(lua, &t.world, &t.id, "Ended", vec![])?;
+            }
             finish_track!();
         }
         if t.fade_duration > 0. {

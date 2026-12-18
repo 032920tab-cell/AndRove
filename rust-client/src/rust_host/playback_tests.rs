@@ -1383,10 +1383,8 @@ fn keyframe_ranges_match_linear_crossings_in_both_directions() {
 
 #[test]
 fn animation_response_drives_keyframe_and_marker_signals() {
-    let lua = Lua::new();
-    let ctx = test_world();
-    let signals = Rc::new(RefCell::new(super::super::signals::SignalHub::new()));
-    lua.set_app_data(signals);
+    let (lua, ctx) = animation_content_test_world("rbxassetid://test", "");
+    let animator = world::instance_id(&lua.globals().get::<Value>("animator").unwrap()).unwrap();
     let scheduler = Rc::new(RefCell::new(super::super::scheduler::Scheduler::new()));
     super::super::scheduler::install(&lua, &scheduler).unwrap();
     let reached = Rc::new(Cell::new(false));
@@ -1428,7 +1426,7 @@ fn animation_response_drives_keyframe_and_marker_signals() {
         targets: None,
         name: "Animation".into(),
         world: ctx.clone(),
-        animator: "humanoid".into(),
+        animator,
         animation: "animation".into(),
         reference: reference.into(),
         graph_source: None,
@@ -2729,6 +2727,50 @@ fn destroying_tracks_releases_slots_and_listeners_but_stop_keeps_lookup() -> mlu
     step(&lua, &ctx, 0.1)?;
     assert_eq!(ensure_store(&lua).tracks.len(), 0);
     assert_eq!(connections(), baseline);
+    Ok(())
+}
+
+#[test]
+fn removed_animator_ends_loops_and_fades_and_releases_held_tracks() -> mlua::Result<()> {
+    let (lua, ctx) = animation_content_test_world("rbxassetid://12345", "");
+    let scheduler = Rc::new(RefCell::new(super::super::scheduler::Scheduler::new()));
+    super::super::scheduler::install(&lua, &scheduler)?;
+    lua.load(r#"
+        anim = workspace.IncomingAnimation
+        loop = animator:LoadAnimation(anim)
+        fading = animator:LoadAnimation(anim)
+        idle = animator:LoadAnimation(anim)
+        loop.Looped = true
+        loop:Play(0)
+        fading:Play(0)
+        fading:Stop(10)
+        stops, ends, wraps = 0, 0, 0
+        loop.Stopped:Connect(function() stops += 1 end)
+        fading.Stopped:Connect(function() stops += 1 end)
+        loop.Ended:Connect(function() ends += 1 end)
+        fading.Ended:Connect(function() ends += 1 end)
+        conn = loop.DidLoop:Connect(function() wraps += 1 end)
+        idleConn = idle.Changed:Connect(function() end)
+    "#).exec()?;
+    complete_animation_requests(&lua, &json!([{"reference":"rbxassetid://12345","clip":{
+        "version":1,"kind":"KeyframeSequence","length":1.0,"looped":true,"priority":null,
+        "keyframes":[{"time":0.0,"name":"Keyframe","markers":[]}]}}]))?;
+    step(&lua, &ctx, 0.25)?;
+    lua.load("rig:Destroy()").exec()?;
+    step(&lua, &ctx, 2.)?;
+    step(&lua, &ctx, 2.)?;
+    super::super::scheduler::step(&lua, &scheduler, Instant::now(), Duration::from_millis(50));
+    lua.load(r#"
+        assert(not loop.IsPlaying and loop.WeightCurrent == 0 and fading.WeightCurrent == 0)
+        assert(loop.TimePosition == .25 and wraps == 0)
+        assert(stops == 1 and ends == 2, tostring(stops) .. "/" .. tostring(ends))
+        assert(not conn.Connected and not idleConn.Connected)
+        loop:Play(0)
+        idle:Play(0)
+        assert(not loop.IsPlaying and not idle.IsPlaying)
+        assert(anim.Parent == workspace)
+    "#).exec()?;
+    assert!(ensure_store(&lua).tracks.is_empty());
     Ok(())
 }
 
