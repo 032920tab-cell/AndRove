@@ -22,6 +22,20 @@ use std::{
     time::{Duration, Instant},
 };
 
+// Keep the UI responsive during bursts. Empty means a reader can still
+// deliver the final report; disconnected means both pipes have drained.
+fn worker_batch(events: &Receiver<Value>) -> (Vec<Value>, bool) {
+    let mut batch = Vec::new();
+    while batch.len() < 128 {
+        match events.try_recv() {
+            Ok(event) => batch.push(event),
+            Err(mpsc::TryRecvError::Empty) => break,
+            Err(mpsc::TryRecvError::Disconnected) => return (batch, true),
+        }
+    }
+    (batch, false)
+}
+
 pub struct Log {
     pub at: f64,
     pub level: &'static str,
@@ -313,26 +327,29 @@ impl App {
                 picker.request();
             }
         }
-        let events: Vec<_> = self
+        let (events, drained) = self
             .backend
             .as_ref()
-            .map(|b| b.events.try_iter().take(128).collect())
+            .map(|b| worker_batch(&b.events))
             .unwrap_or_default();
+        if !events.is_empty() {
+            self.exit_seen = None;
+        }
         for event in events {
             self.observe(event);
         }
         if let Some(backend) = self.backend.as_mut() {
             if backend.reap_if_finished() {
                 let at = self.exit_seen.get_or_insert_with(Instant::now);
-                // Let the pipe reader deliver the last report after process exit.
-                if at.elapsed() > Duration::from_millis(250) {
+                // Fall back only after inactivity (e.g. an inherited pipe
+                // held open by a descendant), never during a backlog.
+                if drained || at.elapsed() > Duration::from_secs(2) {
                     self.backend.take();
                     self.running = false;
                     self.exit_seen = None;
-                    self.telemetry["luau_ready"] = json!(false);
                     if self.final_report.is_none() {
                         self.log("warn", "Client process ended without a final report.");
-                        self.telemetry["phase"] = json!("ended");
+                        self.finish_telemetry("ended");
                     }
                     if !self.quitting {
                         if let Some(target) = self.pending.take() {
@@ -341,6 +358,14 @@ impl App {
                     }
                 }
             }
+        }
+    }
+    fn finish_telemetry(&mut self, phase: &str) {
+        self.telemetry["phase"] = json!(phase);
+        self.telemetry["luau_ready"] = json!(false);
+        if let Some(fields) = self.telemetry.as_object_mut() {
+            fields.remove("load_stage");
+            fields.remove("load_progress");
         }
     }
     fn observe(&mut self, event: Value) {
@@ -383,12 +408,11 @@ impl App {
             "notice" => self.log("info", event["message"].as_str().unwrap_or("")),
             "finished" => {
                 let report = event["report"].clone();
-                self.telemetry["phase"] = json!(if report["ok"] == true {
+                self.finish_telemetry(if report["ok"] == true {
                     "ended"
                 } else {
                     "error"
                 });
-                self.telemetry["luau_ready"] = json!(false);
                 if let Some(error) = report["error"].as_str() {
                     self.log("error", error);
                 }
@@ -1091,6 +1115,36 @@ fn read_script(path: &str) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn final_report_survives_backlog_and_clears_loading_state() {
+        let mut app = App::new(Options::default(), None);
+        let (tx, rx) = mpsc::channel();
+        for _ in 0..256 {
+            tx.send(json!({"kind":"telemetry","data":{"phase":"connected",
+                "load_stage":"world","load_progress":{"world_nodes":42}}})).unwrap();
+        }
+        for _ in 0..2 {
+            let (batch, drained) = worker_batch(&rx);
+            assert!(!drained);
+            assert_eq!(batch.len(), 128);
+            for event in batch { app.observe(event); }
+        }
+        assert_eq!(worker_batch(&rx), (vec![], false));
+        let report = json!({"ok":false,"stage":"connection_rejected","connect_http_status":403,
+            "error":"Game connection rejected (HTTP 403) before replication."});
+        tx.send(json!({"kind":"finished","report":report})).unwrap();
+        drop(tx);
+        let (batch, drained) = worker_batch(&rx);
+        assert!(drained);
+        for event in batch { app.observe(event); }
+        assert_eq!(app.final_report, Some(report));
+        assert_eq!(app.telemetry["phase"], "error");
+        assert_eq!(app.telemetry["luau_ready"], false);
+        assert!(app.telemetry.get("load_stage").is_none());
+        assert!(app.telemetry.get("load_progress").is_none());
+        assert!(app.logs.iter().any(|l| l.level == "error" && l.text.contains("HTTP 403")));
+    }
+
     #[test]
     fn live_search_waits_for_typing_and_does_not_repeat_failed_queries() {
         let mut p = Picker::default();
