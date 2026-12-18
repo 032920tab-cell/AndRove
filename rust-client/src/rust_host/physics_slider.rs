@@ -101,6 +101,60 @@ impl Stop {
     }
 }
 
+// A centered slider on a nonrotating rail has independent axial motion.
+// Leave offset and spinning impacts to the coupled solver.
+pub(super) fn impact(
+    mc: &MechanicalConstraintSpec, bodies: &[SimulatedAssembly], h: f64,
+) -> Option<rod::Impact> {
+    let ConstraintKind::Prismatic { lower_limit, upper_limit, restitution: e, .. } = mc.kind
+        else { return None };
+    let (p, r, v, w, ..) = eval_endpoint(&mc.ep0, bodies);
+    let (q, _, u, z, ..) = eval_endpoint(&mc.ep1, bodies);
+    if non_zero_vec3(w) || non_zero_vec3(z) { return None; }
+    let axis = col0(&r);
+    let delta = sub3(q, p);
+    let speed = sub3(u, v);
+    let station = dot3(delta, axis);
+    let rate = dot3(speed, axis);
+    let (lo, hi) = (lower_limit.min(upper_limit), lower_limit.max(upper_limit));
+    if rate.abs() <= BOUNCE_VELOCITY_THRESHOLD || station < lo || station > hi { return None; }
+    let end = add3(delta, scale3(speed, h));
+    let stop = if rate > 0. { hi } else { lo };
+    let time = h - (stop - station) / rate;
+    if time <= 0. { return None; }
+
+    // Full traversals take width/(speed*e^k) seconds. Invert the sum
+    // to skip them together, even for a very narrow elastic rail.
+    let width = hi - lo;
+    let travel = time * rate.abs();
+    let (count, residual, factor) = if travel * e < width {
+        (0., travel * e, 1.)
+    } else if e == 1. {
+        ((travel / width).floor(), travel % width, 1.)
+    } else {
+        let log = -e.ln();
+        let possible = ((travel / width * (1. - e)).ln_1p() / log).floor();
+        // Don't count crossings after the first non-bouncing impact:
+        // each extra crossing would switch which end holds the part.
+        let cutoff = ((rate.abs() / BOUNCE_VELOCITY_THRESHOLD).ln() / log).ceil();
+        let n = possible.min(cutoff);
+        let spent = width * (n * log).exp_m1() / (1. - e);
+        let factor = if n == cutoff { 0. } else { (-n * log).exp() };
+        (n, (travel - spent).max(0.) * factor * e, factor)
+    };
+    let odd = count % 2. == 1.;
+    let direction = if odd { rate.signum() } else { -rate.signum() };
+    let last = if direction > 0. { lo } else { hi };
+    let stopped = rate.abs() * factor <= BOUNCE_VELOCITY_THRESHOLD;
+    let target = if stopped { last } else { last + direction * residual };
+    let outgoing = if stopped { 0. } else { direction * rate.abs() * factor * e };
+    Some(rod::Impact {
+        end, speed,
+        change: scale3(axis, outgoing - rate),
+        shift: scale3(axis, target - dot3(end, axis)),
+    })
+}
+
 pub(super) fn align(mc: &MechanicalConstraintSpec, bodies: &mut [SimulatedAssembly]) {
     let (_, a, ..) = eval_endpoint(&mc.ep0, bodies);
     let (_, b, ..) = eval_endpoint(&mc.ep1, bodies);

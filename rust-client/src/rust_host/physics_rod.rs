@@ -23,10 +23,10 @@ pub(super) fn radial_rate(length:f64, distance:f64, tangent:[f64;3], h:f64) -> O
 }
 
 pub(super) struct Impact {
-    end: [f64; 3],
-    speed: [f64; 3],
-    change: [f64; 3],
-    shift: [f64; 3],
+    pub(super) end: [f64; 3],
+    pub(super) speed: [f64; 3],
+    pub(super) change: [f64; 3],
+    pub(super) shift: [f64; 3],
 }
 
 // Solve |delta + speed*t| = length for the outward crossing. The

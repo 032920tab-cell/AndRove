@@ -2733,6 +2733,48 @@ fn moving_rails_and_rotary_stops_engage_after_idle_short_frames() {
 }
 
 #[test]
+fn sliding_stops_keep_remaining_travel_and_shared_momentum() {
+    run(r#"
+        for _,class in {"PrismaticConstraint","CylindricalConstraint"} do
+            for _,reverse in {false,true} do
+                p.Anchored=true
+                local q,b=body(1.75)
+                local j=Instance.new(class,workspace)
+                j.Attachment0,j.Attachment1=if reverse then b else a,if reverse then a else b
+                j.LimitsEnabled,j.Restitution=true,.5
+                j.LowerLimit,j.UpperLimit=-2,2
+                q.AssemblyLinearVelocity=v(120,0,0)
+                workspace:StepPhysics(1/240)
+                near(q.Position,v(1.875,50,0),class)
+                near(q.AssemblyLinearVelocity,v(-60,0,0))
+                -- At .75 studs/sec the first return impact must stick.
+                j.LowerLimit,j.UpperLimit=-.002,.002
+                q.Position=p.Position
+                q.AssemblyLinearVelocity=v(1.5,0,0)
+                step()
+                near(q.Position,p.Position-v(.002,0,0),"resting stop")
+                near(q.AssemblyLinearVelocity,Vector3.zero)
+                p.Anchored=false
+                q.Position=p.Position
+                j.LowerLimit,j.UpperLimit=-.25,.25
+                j.Restitution=1
+                p.AssemblyLinearVelocity=v(-48,0,0)
+                q.AssemblyLinearVelocity=v(72,0,0)
+                step()
+                near(p.Position,v(.2,50,0))
+                near(q.Position,p.Position)
+                near(p.AssemblyLinearVelocity,v(-48,0,0))
+                near(q.AssemblyLinearVelocity,v(72,0,0))
+                j:Destroy()
+                q:Destroy()
+                p.Position=v(0,50,0)
+                p.AssemblyLinearVelocity=Vector3.zero
+            end
+        end
+    "#);
+}
+
+#[test]
 fn moving_rails_engage_only_outward_stops_and_hold_locked_sliders() {
     let (lua, ctx, sched) = tests::setup_world(Vec::new());
     lua.load(r#"
