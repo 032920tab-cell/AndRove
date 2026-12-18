@@ -2247,7 +2247,7 @@ fn harvest_activity(
                     ids.into_iter().any(|id| pins.mobile.contains(id))));
         if linked { state.active_roots.insert(part.to_string()); }
     }
-    pins.extend_chains(state, excluded_root);
+    pins.extend_chains(ctx, state, excluded_root, dt, workspace_id);
     // A new weight changes even a motionless joint's reaction.
     if !pins.held.is_empty() {
         let gravity = read_gravity(ctx, workspace_id);
@@ -2578,7 +2578,7 @@ fn active_mover_target_part(
 struct WakePins {
     chain_parents: HashMap<Arc<str>, Arc<str>>,
     children: HashMap<Arc<str>, Vec<(Arc<str>, Arc<str>)>>,
-    loose: Vec<(Arc<str>, Arc<str>, Arc<str>)>,
+    loose: Vec<LooseRope>,
     held: HashMap<Arc<str>, Arc<str>>,
     force_limited: Vec<Arc<str>>,
     track_loads: bool,
@@ -2589,8 +2589,16 @@ struct WakePins {
     components: HashMap<Arc<str>, bool, foldhash::fast::RandomState>,
 }
 
+struct LooseRope {
+    joint: Arc<str>,
+    ends: [Arc<str>; 2],
+    points: [[f64; 3]; 2],
+    length: f64,
+}
+
 impl WakePins {
-    fn extend_chains(&mut self, state: &mut LocalPhysicsState, excluded: Option<&str>) {
+    fn extend_chains(&mut self, ctx: &world::WorldRef, state: &mut LocalPhysicsState,
+        excluded: Option<&str>, dt: f64, workspace: &str) {
         if self.held.is_empty() || (self.children.is_empty() && self.loose.is_empty()) { return; }
         let mut pending: Vec<_> = self.held.values().cloned().collect();
         while let Some(parent) = pending.pop() {
@@ -2612,16 +2620,29 @@ impl WakePins {
         // A new slack or angled link transmits no static vertical support.
         // Start its free end under gravity even if the upper chain is idle.
         let supported: HashSet<_, foldhash::fast::RandomState> = self.held.values().collect();
-        for (joint, a, b) in &self.loose {
-            let child = match (supported.contains(a), supported.contains(b)) {
-                (true, false) => b,
-                (false, true) => a,
+        let steps = substep_count(dt) as f64;
+        let drop = read_gravity(ctx, workspace) * dt * dt * (steps + 1.) / (2. * steps);
+        for rope in &self.loose {
+            let [a, b] = &rope.ends;
+            let i = match (supported.contains(a), supported.contains(b)) {
+                (true, false) => 1,
+                (false, true) => 0,
                 _ => continue,
             };
-            if excluded != Some(child.as_ref()) && !state.loads.contains_key(joint)
-                && !state.active_roots.contains(child.as_ref())
-            {
+            let child = &rope.ends[i];
+            let parent = &rope.ends[1-i];
+            if excluded == Some(child.as_ref()) { continue; }
+            if !state.loads.contains_key(&rope.joint) && !state.active_roots.contains(child.as_ref()) {
                 state.active_roots.insert(child.to_string());
+            }
+            // Include the resting span in the impact solve, not just the
+            // following frame. Match the solver's semi-implicit free drift.
+            let point = rope.points[i];
+            let (velocity, _) = support_point_motion(ctx, child, point, || point);
+            let mut separation = add3(sub3(point, rope.points[1-i]), scale3(velocity, dt));
+            separation[1] -= drop;
+            if len3(separation) >= rope.length - 1e-9 && excluded != Some(parent.as_ref()) {
+                state.active_roots.insert(parent.to_string());
             }
         }
     }
@@ -2774,7 +2795,12 @@ fn active_mechanical_constraint_parts(
                 .push((w.nodes.shared_id(cid)?, w.nodes.shared_id(child)?));
         } else if pins.track_loads && class == "RopeConstraint" && len3(sub3(q,p)) <= length + 1e-9 {
             let w = ctx.borrow();
-            pins.loose.push((w.nodes.shared_id(cid)?, w.nodes.shared_id(&part0)?, w.nodes.shared_id(&part1)?));
+            pins.loose.push(LooseRope {
+                joint: w.nodes.shared_id(cid)?,
+                ends: [w.nodes.shared_id(&part0)?, w.nodes.shared_id(&part1)?],
+                points: [p, q],
+                length,
+            });
         }
     }
     if u0 && u1 && pins.track_loads {
@@ -3918,6 +3944,9 @@ struct SimulatedAssembly {
     character_id: Option<CharacterId>,
     humanoid_id: Option<String>,
     step_start: [f64; 3],
+    // Catch impulses contribute to the frame's load even if the final
+    // substep is stationary. Refresh that reading before going to sleep.
+    incoming_vertical_motion: bool,
     // Vertical speed without support forces at the end of this substep.
     freefall_y: f64,
     arcs: Option<Box<Vec<spin::ArcStep>>>,
@@ -4779,6 +4808,7 @@ fn run_simulation(
             character_id,
             humanoid_id,
             step_start: root_pos,
+            incoming_vertical_motion: adj_lin_vel[1].abs() > 1e-12,
             freefall_y: 0.,
             arcs: None,
             walk_target: false,
@@ -5405,6 +5435,7 @@ fn run_simulation(
             // slack rope catches, keep the load awake for a coupled solve
             // before accepting that endpoint as a permanent support.
             if matches!(mc.kind, ConstraintKind::Rope { .. }) {
+                if assemblies[i].incoming_vertical_motion { continue; }
                 let fixed = if mc.ep0.body().is_some() { &mc.att1_id } else { &mc.att0_id };
                 if resolve_attachment_part(ctx, fixed).is_some_and(|part| rigid.free(ctx, &part)) {
                     continue;

@@ -484,6 +484,7 @@ impl Chains {
                     };
                     let body = &bodies[i];
                     if body.grounded || body.controller_driven || body.humanoid_id.is_some()
+                        || body.incoming_vertical_motion
                         || !body.movers.is_empty() || body.shifted_by_contact
                         || len3(sub3(point, body.center())) > 1e-9
                     { continue 'group; }

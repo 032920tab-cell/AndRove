@@ -151,6 +151,7 @@ mod tests {
             character_id: None,
             humanoid_id: None,
             step_start: pos,
+            incoming_vertical_motion: false,
             arcs: None,
             walk_target: false,
             step_extents: [1.; 3],

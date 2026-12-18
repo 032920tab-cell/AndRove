@@ -10780,7 +10780,16 @@ fn adding_a_slack_rope_to_a_sleeping_chain_drops_then_catches_the_payload() {
             assert(bottom:GetDebugAppliedForce(0).Magnitude<.01)
             assert(math.abs(top:GetDebugAppliedForce(1).Y-960)<.01)
         "#).exec().unwrap();
-        tests::pump_frames(&lua, &ctx, &sched, 45, 1./60.);
+        tests::pump_frames(&lua, &ctx, &sched, 13, 1./60.);
+        lua.load("assert(payload.Parent.Position.Y>48 and payload.Parent.AssemblyLinearVelocity.Y==-15)").exec().unwrap();
+        tests::pump_frames(&lua, &ctx, &sched, 1, 1./60.);
+        lua.load(r#"
+            -- The anchor absorbs three weights plus the falling mass's momentum.
+            local impact=top:GetDebugAppliedForce(1).Y
+            assert(math.abs(impact-(1440+8*15*60))<.01,impact)
+            assert(math.abs(payload.Parent.AssemblyLinearVelocity.Y)<.0001)
+        "#).exec().unwrap();
+        tests::pump_frames(&lua, &ctx, &sched, 1, 1./60.);
         lua.load(r#"
             assert(math.abs(payload.Parent.Position.Y-48)<.001)
             local tension=top:GetDebugAppliedForce(1).Y
