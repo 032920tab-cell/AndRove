@@ -132,6 +132,57 @@ fn delay_and_pause_do_not_consume_tween_time() {
 }
 
 #[test]
+fn repeat_delay_holds_completed_leg_even_when_frame_skips_boundary() {
+    for reverse in [false, true] {
+        let lua = Lua::new();
+        let ctx = test_world();
+        install_test_signals(&lua, &ctx);
+        let state = local_tween(&ctx, TweenInfo {
+            time: 1., style: 0, direction: 0, repeats: 2, reverses: reverse, delay: 0.5,
+        });
+        ensure_store(&lua).tweens.push(state.clone());
+        let value = || world::get_property(&ctx, "part", "Transparency").unwrap();
+        step(&lua, &ctx, 1.).unwrap();
+        assert_eq!(value(), json!(0.5));
+        let cycle = if reverse { 2.5 } else { 1.5 };
+        step(&lua, &ctx, cycle - 0.75).unwrap();
+        assert_tween_state(&state, 1);
+        assert_eq!(value(), json!(if reverse { 0. } else { 1. }));
+        step(&lua, &ctx, cycle).unwrap();
+        assert_tween_state(&state, 1);
+        assert_eq!(value(), json!(if reverse { 0. } else { 1. }));
+        step(&lua, &ctx, 0.5).unwrap();
+        assert_eq!(value(), json!(0.25));
+        assert_tween_state(&state, 2);
+    }
+}
+
+#[test]
+fn tween_subframe_boundaries_and_pause_preserve_elapsed_time() -> mlua::Result<()> {
+    let (lua, ctx) = animation_content_test_world("", "");
+    lua.load(r#"
+        function run(duration)
+            local v = Instance.new("NumberValue", workspace)
+            local info = TweenInfo.new(duration, Enum.EasingStyle.Linear)
+            local tween = game:GetService("TweenService"):Create(v, info, {Value=1})
+            tween:Play()
+            return tween, v
+        end
+        short, v = run(1/128)
+        normal, n = run(1)
+    "#).exec()?;
+    step(&lua, &ctx, 1./128.)?;
+    lua.load(r#"
+        assert(short.PlaybackState == Enum.PlaybackState.Completed and v.Value == 1)
+        normal:Pause()
+    "#).exec()?;
+    step(&lua, &ctx, 2.)?;
+    lua.load("normal:Play()").exec()?;
+    step(&lua, &ctx, 127./128.)?;
+    lua.load("assert(normal.PlaybackState == Enum.PlaybackState.Completed and n.Value == 1)").exec()
+}
+
+#[test]
 fn reverse_repeat_returns_to_start_on_final_cycle() {
     let lua = Lua::new();
     let ctx = test_world();

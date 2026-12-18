@@ -406,6 +406,7 @@ impl UserData for TweenHandle {
             let mut s = this.state.borrow_mut();
             if s.state != 3 {
                 s.elapsed = 0.;
+                s.last = 0.;
                 s.last_error = None;
                 let mut starts = Vec::with_capacity(s.goals.len());
                 for (key, goal) in &s.goals {
@@ -417,7 +418,6 @@ impl UserData for TweenHandle {
                 }
                 s.starts = starts;
             }
-            s.last = 0.;
             s.state = if s.elapsed < s.info.delay { 1 } else { 2 };
             Ok(())
         });
@@ -436,7 +436,6 @@ impl UserData for TweenHandle {
             let mut s = this.state.borrow_mut();
             if s.state == 2 {
                 s.state = 3;
-                s.last = 0.;
             }
             Ok(())
         });
@@ -3906,32 +3905,39 @@ pub fn step(lua: &Lua, ctx: &WorldRef, elapsed: f64) -> mlua::Result<()> {
         if s.state != 1 && s.state != 2 {
             continue;
         }
-        // This host-frame delta is already bounded by the native frame pump;
-        // retain sub-frame time until a full 1/60 second can be applied.
+        // Coalesce sub-frame property writes, but never defer a delay,
+        // reversal or cycle boundary. Pause preserves the unapplied delta.
         s.last += elapsed;
-        if s.last < 1. / 60. {
-            continue;
-        }
-        s.elapsed += std::mem::take(&mut s.last);
         let d = s.info.time;
         let travel = d * if s.info.reverses { 2. } else { 1. };
         let cycle = s.info.delay + travel;
+        let previous_phase = if cycle > 0. { s.elapsed % cycle } else { 0. };
+        if s.last < 1. / 60. {
+            let boundary = if previous_phase < s.info.delay {
+                s.info.delay
+            } else if s.info.reverses && previous_phase < s.info.delay + d {
+                s.info.delay + d
+            } else {
+                cycle
+            };
+            if previous_phase + s.last < boundary {
+                continue;
+            }
+        }
+        let crossed_cycle = previous_phase + s.last >= cycle;
+        s.elapsed += std::mem::take(&mut s.last);
         let done = s.info.repeats >= 0
             && (cycle == 0. || s.elapsed >= cycle * (s.info.repeats as f64 + 1.));
-        if !done && cycle > 0. && s.elapsed % cycle < s.info.delay {
-            s.state = 1;
+        let phase = if cycle > 0. { s.elapsed % cycle } else { 0. };
+        let delayed = !done && phase < s.info.delay;
+        s.state = if delayed { 1 } else { 2 };
+        // Entering a repeat delay must commit the previous endpoint even
+        // if the last sampled frame was midway through interpolation.
+        if delayed && !crossed_cycle {
             continue;
         }
-        s.state = 2;
-        let phase = if cycle > 0. { s.elapsed % cycle } else { 0. };
         let progress = (phase - s.info.delay).max(0.);
-        let alpha = if done {
-            if s.info.reverses {
-                0.
-            } else {
-                1.
-            }
-        } else if d == 0. {
+        let alpha = if done || delayed || d == 0. {
             if s.info.reverses {
                 0.
             } else {
@@ -3942,7 +3948,7 @@ pub fn step(lua: &Lua, ctx: &WorldRef, elapsed: f64) -> mlua::Result<()> {
         } else {
             progress / d
         };
-        let alpha = if done {
+        let alpha = if done || delayed {
             alpha
         } else {
             ease(s.info.style, s.info.direction, alpha)
