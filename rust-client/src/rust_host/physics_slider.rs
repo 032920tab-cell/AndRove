@@ -101,6 +101,54 @@ impl Stop {
     }
 }
 
+// Schedule each change of direction before collision sweeps. A stop at
+// the beginning of a step is handled by release_stop instead.
+pub(super) fn crossings(
+    mc: &MechanicalConstraintSpec, bodies: &[SimulatedAssembly], dt: f64,
+    times: &mut Vec<f64>, cap: usize, observe: bool,
+) {
+    let ConstraintKind::Prismatic { lower_limit, upper_limit, restitution, .. } = mc.kind
+        else { return };
+    if !mc.recipients().any(|i| bodies[i].can_collide || (observe && bodies[i].can_touch)) { return; }
+    let (p, r, v, ..) = eval_endpoint(&mc.ep0, bodies);
+    let (q, _, u, ..) = eval_endpoint(&mc.ep1, bodies);
+    let axis = normalize3(col0(&r));
+    let rate = dot3(sub3(u, v), axis);
+    let station = dot3(sub3(q, p), axis);
+    let (lo, hi) = (lower_limit.min(upper_limit), lower_limit.max(upper_limit));
+    if rate == 0. || station < lo || station > hi || hi == lo { return; }
+    let mut time = ((if rate > 0. { hi } else { lo }) - station) / rate;
+    let mut speed = rate.abs();
+    while time < dt && times.len() < cap {
+        if time > 0. { times.push(time); }
+        if speed <= BOUNCE_VELOCITY_THRESHOLD || restitution == 0. { break; }
+        speed *= restitution;
+        let next = time + (hi - lo) / speed;
+        if next <= time { break; }
+        time = next;
+    }
+}
+
+pub(super) fn release_stop(mc: &MechanicalConstraintSpec, bodies: &mut [SimulatedAssembly]) {
+    let ConstraintKind::Prismatic { lower_limit, upper_limit, restitution, .. } = mc.kind
+        else { return };
+    let (p, r, v, w, ma, _) = eval_endpoint(&mc.ep0, bodies);
+    let (q, _, u, _, mb, _) = eval_endpoint(&mc.ep1, bodies);
+    let axis = normalize3(col0(&r));
+    if ma + mb <= 0. || non_zero_vec3(cross3(axis, w)) { return; }
+    let station = dot3(sub3(q, p), axis);
+    let (lo, hi) = (lower_limit.min(upper_limit), lower_limit.max(upper_limit));
+    if station < lo || station > hi { return; }
+    let rate = dot3(sub3(u, v), axis);
+    let Some(target) = Stop::at(station, lo, hi).target(rate, restitution) else { return };
+    let impulse = scale3(axis, (target - rate) / (ma + mb));
+    for (ep, weight) in [(&mc.ep0, -ma), (&mc.ep1, mb)] {
+        if let Some(i) = ep.body() {
+            bodies[i].lin_vel = add3(bodies[i].lin_vel, scale3(impulse, weight));
+        }
+    }
+}
+
 // Axial travel is independent on a fixed prismatic rail and on centered
 // sliders whose spin leaves the rail direction unchanged.
 pub(super) fn impact(

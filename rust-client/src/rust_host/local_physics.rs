@@ -4975,7 +4975,8 @@ fn run_simulation(
     let mut mech_constraints = Vec::<MechanicalConstraintSpec>::new();
     let mut moving_pins = Vec::new();
     let may_substep = dt > MAX_SUBSTEP_DT || !deadlines.is_empty()
-        || joints.iter().any(|j| matches!(j.cls, "RodConstraint" | "RopeConstraint" | "SpringConstraint"));
+        || joints.iter().any(|j| matches!(j.cls, "RodConstraint" | "RopeConstraint" | "SpringConstraint"
+            | "PrismaticConstraint" | "CylindricalConstraint"));
     let mut member_lookup = MemberLookup::default();
     if has_rockets || !boards.is_empty() || !joints.is_empty() || drive_references > 3 || !goal_parts.is_empty() || !controllers.is_empty() {
         member_lookup.reserve(assemblies.len());
@@ -5114,8 +5115,8 @@ fn run_simulation(
             | ConstraintKind::Rope { winch: None, .. }) {
             pendulums.push(index);
         } else if matches!(mc.kind, ConstraintKind::Prismatic {
-            limits_enabled: true, restitution, lower_limit, upper_limit, ..
-        } if restitution > 0. && lower_limit != upper_limit) {
+            limits_enabled: true, ..
+        }) {
             bouncing_rails.push(index);
         } else if matches!(mc.kind, ConstraintKind::Spring {
             limits_enabled: true, max_length, ..
@@ -5165,7 +5166,7 @@ fn run_simulation(
     // Sub-step kinematics, forces, constraints, and static + dynamic collisions.
     let mut regular_steps = substep_count(dt);
     let mut boundaries = Vec::new();
-    if (!pendulums.is_empty() || !spring_stops.is_empty())
+    if (!pendulums.is_empty() || !spring_stops.is_empty() || !bouncing_rails.is_empty())
         && (!colliders.is_empty() || assemblies.len() > 1 || !passive.is_empty()) {
         let sensors = signals::may_observe_touches(lua).then_some(&passive);
         // Bound additional pair work by the same budget as automatic stepping.
@@ -5177,6 +5178,11 @@ fn run_simulation(
             let required = rod::sweep_steps(&mech_constraints[index], &assemblies, colliders,
                 sensors, dt, gravity, &mut boundaries);
             regular_steps = regular_steps.max(required.min(cap - boundaries.len()));
+        }
+        for &index in &bouncing_rails {
+            if regular_steps + boundaries.len() >= cap { break; }
+            slider::crossings(&mech_constraints[index], &assemblies, dt, &mut boundaries,
+                cap - regular_steps, sensors.is_some());
         }
     }
     let regular_h = dt / regular_steps as f64;
@@ -5371,7 +5377,10 @@ fn run_simulation(
             }
         }
         for &index in &bouncing_rails {
-            if let Some(hit) = slider::impact(&mech_constraints[index], &assemblies, h) {
+            let mc = &mech_constraints[index];
+            loads::solve(joint_loads.get_mut(index).map(|r| &mut r.1), mc, &mut assemblies, h,
+                |b| slider::release_stop(mc, b));
+            if let Some(hit) = slider::impact(mc, &assemblies, h) {
                 limit_impacts.push((index, hit));
             }
         }

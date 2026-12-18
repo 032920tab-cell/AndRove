@@ -2733,6 +2733,42 @@ fn moving_rails_and_rotary_stops_engage_after_idle_short_frames() {
 }
 
 #[test]
+fn slider_sweep_respects_stops_before_transferring_momentum() {
+    run(r#"
+        p.Anchored=true
+        local q,b=body(0)
+        q.Size=v(.25,.25,.25)
+        q.Shape=Enum.PartType.Ball
+        q.CanCollide=true
+        local post=body(0)
+        post.Size=v(.25,4,.25)
+        post.CanCollide=true
+        for _,cls in {"PrismaticConstraint","CylindricalConstraint"} do
+            local j=Instance.new(cls,workspace)
+            j.Attachment0,j.Attachment1=a,b
+            j.LimitsEnabled=true
+            j.LowerLimit,j.UpperLimit=-2,2
+            for _,sign in {-1,1} do
+                for _,start in {1,2} do
+                    for _,e in {0,.5} do
+                        j.Restitution=e
+                        q.Position=p.Position+v(start*sign,0,0)
+                        q.AssemblyLinearVelocity=v(120*sign,0,0)
+                        post.Position=p.Position+v(2.4*sign,0,0)
+                        post.AssemblyLinearVelocity=Vector3.zero
+                        step()
+                        near(post.AssemblyLinearVelocity,Vector3.zero,"unreachable post")
+                        near(q.Position,p.Position+v((2-start*e)*sign,0,0),"travel")
+                        near(q.AssemblyLinearVelocity,v(-120*e*sign,0,0),"outgoing")
+                    end
+                end
+            end
+            j:Destroy()
+        end
+    "#);
+}
+
+#[test]
 fn offset_drawer_rebounds_along_fixed_rail_without_tipping() {
     run(r#"
         p.Anchored=true
