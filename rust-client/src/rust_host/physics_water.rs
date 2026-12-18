@@ -6,7 +6,7 @@ use geometry::terrain_voxels::water;
 #[path = "physics_water_wedge.rs"]
 mod wedge;
 
-pub(super) const SWIM_SPEED: f64 = 0.875;
+pub(crate) const SWIM_SPEED: f64 = 0.875;
 const LINEAR_DRAG: f64 = 10.;
 
 fn extents(shape: u8, rot: &[f64; 9], half: [f64; 3]) -> [f64; 3] {
@@ -614,7 +614,7 @@ pub(super) fn rise_speed(gravity: f64) -> f64 {
     gravity / LINEAR_DRAG
 }
 
-pub(super) fn deep_enough(state: i32, fraction: f64) -> bool {
+pub(crate) fn deep_enough(state: i32, fraction: f64) -> bool {
     // Hysteresis avoids repeatedly crossing the threshold at the surface.
     fraction
         >= match state {

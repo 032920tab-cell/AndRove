@@ -172,7 +172,7 @@ mod part_sensor;
 mod controller;
 #[path = "physics_water.rs"]
 mod physics_water;
-pub(crate) use physics_water::{damp_wet_spin, wet_point_drag};
+pub(crate) use physics_water::{damp_wet_spin, wet_point_drag, deep_enough, SWIM_SPEED};
 #[path = "physics_air.rs"]
 mod air;
 pub(crate) use air::Air as OwnedAir;

@@ -1048,6 +1048,8 @@ const MAX_CELLS_PER_COLLIDER: i64 = 256;
 /// Cell keys cost 2, 4 or 8 bytes, offsets 0 or 4 bytes and entries 4 bytes.
 #[derive(Debug, Default)]
 pub(crate) struct CollisionWorld {
+    // Kept out of solid queries, but replaced atomically with the terrain.
+    pub(crate) water: Option<Box<CollisionWorld>>,
     colliders: Vec<Collider>,
     cell_keys: Vec<(i32, i32)>,
     packed: Vec<u32>,
@@ -1074,6 +1076,21 @@ fn grid_span(c: &Collider) -> (i64, i64, i64, i64) {
 }
 
 impl CollisionWorld {
+    pub(crate) fn immersion(&self, center: Vec3, half: Vec3, scratch: &mut Vec<u32>) -> f64 {
+        let Some(water) = &self.water else { return 0. };
+        let lo = [0,1,2].map(|i| center[i] - half[i]);
+        let hi = [0,1,2].map(|i| center[i] + half[i]);
+        water.query(lo, hi, scratch);
+        // Runs of a voxel grid are disjoint; query emits each run once.
+        scratch.iter().map(|&index| {
+            let c = water.collider(index);
+            (0..3).map(|i| {
+                let extent = hi[i].min(c.maximum[i]) - lo[i].max(c.minimum[i]);
+                extent.max(0.) / (2. * half[i])
+            }).product::<f64>()
+        }).sum::<f64>().min(1.)
+    }
+
     /// A small set already culled by a simulation's own broad phase. Keep
     /// the allocation for nearby queries without building another grid.
     pub(crate) fn local_set(&mut self) -> &mut Vec<Collider> {

@@ -153,7 +153,7 @@ pub struct ReceivedPhysicsSnapshot {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MovementIntent {
-    /// World-space input; Y is ignored and X/Z strength is capped at one.
+    /// World-space input; Y is used when swimming. Strength is capped at one.
     pub direction: [f64; 3],
 }
 
@@ -639,14 +639,34 @@ impl LivePhysicsSimulator {
     }
 
     fn step_motion(&mut self, dims: &humanoid_motion::Dimensions, params: &humanoid_motion::Params,
-        input: &humanoid_motion::Input) {
+        input: &humanoid_motion::Input, swim_y: f64) {
+        use crate::rust_host::frame_phases::local_physics::{deep_enough, SWIM_SPEED};
+        let mut input = *input;
+        let swimming = self.surfaces.water.is_some() && input.forced.is_none()
+            && !input.keep_velocity && input.mover_velocity.is_none()
+            && self.motion.allows_state(humanoid_motion::SWIMMING)
+            && deep_enough(self.motion.state.into(),
+                self.surfaces.immersion(self.motion.position, dims.root_half, &mut self.scratch));
+        if swimming {
+            let [x, _, z] = input.move_dir;
+            let speed = if input.may_walk {
+                params.walk_speed * SWIM_SPEED / x.hypot(z).hypot(swim_y).max(1.)
+            } else { 0. };
+            input.forced = Some(humanoid_motion::SWIMMING);
+            input.mover_velocity = Some([x * speed, swim_y * speed, z * speed]);
+            input.mover_axes = humanoid_motion::MoverAxes::Full;
+            input.mover_max_accel = None;
+            input.floor_hint = None;
+            self.motion.sliding = false;
+            self.launch_drift = [0.; 2];
+        }
         let climb = self.motion.allows_state(humanoid_motion::CLIMBING);
         let [x, z] = self.launch_drift;
         let position = self.motion.position;
         let moving = &self.floor_motion;
         let sampled = &mut self.sampled_support;
         let replay = self.replay_support;
-        self.motion.step_with_contacts(&self.surfaces, dims, params, input, self.stepper.step_seconds,
+        self.motion.step_with_contacts(&self.surfaces, dims, params, &input, self.stepper.step_seconds,
             &mut self.scratch, climb, false, |floor| {
                 if let Some(f) = floor {
                     let contact = SupportSample::resolve(f.collider, moving, replay);
@@ -658,6 +678,10 @@ impl LivePhysicsSimulator {
                 let base = if floor.is_none() { [x, 0., z] } else { [0.; 3] };
                 (base, 0., [0.; 2])
             }, |_, _| {});
+        if swimming {
+            self.motion.grounded = false;
+            self.motion.floor = None;
+        }
         self.running_base = [0.; 2];
         if let Some(floor) = self.motion.floor {
             // A motor may suppress transport, but running speed is still
@@ -809,6 +833,8 @@ impl LivePhysicsSimulator {
             );
         }
         let mut input = self.motion_input(intent.direction, None);
+        let [x, y, z] = intent.direction;
+        let swim_y = y / x.hypot(z).max(1.);
         // Count only fixed steps ending by the deadline, including the
         // fractional step carried from the preceding frame.
         let steering_seconds = walk.as_ref().map_or(capped_delta, |w|
@@ -842,7 +868,8 @@ impl LivePhysicsSimulator {
                 }
                 input.move_dir = [0.; 3];
             }
-            self.step_motion(&dims, &params, &input);
+            let vertical = if cutoff.is_some_and(|end| step >= end) { 0. } else { swim_y };
+            self.step_motion(&dims, &params, &input, vertical);
             if let Some(target) = self.motor_spin {
                 let before = self.rotation;
                 self.advance_motor(target, self.stepper.step_seconds);
@@ -979,7 +1006,8 @@ impl LivePhysicsSimulator {
         let input = self.motion_input(direction, floor.map(|(top, xz)| (top, xz, FLOOR_HALF_EXTENT)));
         let dims = self.dimensions();
         let params = self.motion_params();
-        self.step_motion(&dims, &params, &input);
+        let [x, y, z] = direction;
+        self.step_motion(&dims, &params, &input, y / x.hypot(z).max(1.));
         self.state.center = self.motion.position;
         self.state.velocity = self.motion.velocity;
         self.state.grounded = self.motion.grounded && !self.flying;
@@ -2062,6 +2090,7 @@ pub(crate) struct ColliderMemo {
     pair_rules: std::collections::HashSet<Arc<str>>,
     terrain_ids: Vec<Arc<str>>,
     terrain_window: Option<([f64;3],f64)>,
+    water_runs: Vec<Collider>,
     // Moving a container can change collision space without a part delta.
     collider_parents: std::collections::HashSet<Arc<str>, foldhash::fast::RandomState>,
     floor_motion: Arc<HashMap<u32, SurfaceMotion>>,
@@ -2216,7 +2245,11 @@ struct SeatMount {
 
 impl ColliderMemo {
     fn finish_world(&mut self, surfaces: Vec<Collider>) -> Arc<CollisionWorld> {
-        let world = Arc::new(CollisionWorld::new(surfaces));
+        let mut world = CollisionWorld::new(surfaces);
+        if !self.water_runs.is_empty() {
+            world.water = Some(Box::new(CollisionWorld::new(std::mem::take(&mut self.water_runs))));
+        }
+        let world = Arc::new(world);
         if !self.mesh_floors.is_empty() {
             self.previous_world = Arc::downgrade(&world);
         }
@@ -3092,6 +3125,7 @@ fn received_surfaces_near(
     focus: Option<[f64;3]>,
 ) -> (Vec<Collider>, Option<u64>) {
     memo.terrain_window = None;
+    memo.water_runs.clear();
     let mut surfaces = Vec::with_capacity(memo.counts[0]);
     let mut terrain_owner = None;
     memo.stamp = memo.stamp.wrapping_add(1);
@@ -3216,6 +3250,7 @@ fn received_surfaces_near(
             let geometry = node.property("CollisionGeometry");
             if let Some(data) = geometry.as_ref().filter(|v| matches!(v["kind"].as_str(),Some("triangle_mesh"|"voxel_grid"))) {
                 let start = surfaces.len();
+                let water_start = memo.water_runs.len();
                 let limit = 65_536 - unanchored.len();
                 let mesh = data["kind"] == "triangle_mesh";
                 let pose = read_surface_pose(&node).and_then(|(origin,rotation)| {
@@ -3238,9 +3273,9 @@ fn received_surfaces_near(
                             (surfaces.len() <= limit).then_some(())
                         }).is_some()
                     } else {
-                        crate::rust_host::geometry::terrain_walk_grid(data,limit-start,window,|lo,hi| {
+                        crate::rust_host::geometry::terrain_walk_grid(data,(limit-start).saturating_sub(water_start),window,|lo,hi,water| {
                             if let Some(bounds) = Aabb::new(lo,hi).ok().and_then(Collider::from_aabb) {
-                                surfaces.push(bounds);
+                                if water { memo.water_runs.push(bounds); } else { surfaces.push(bounds); }
                             }
                         })
                     };
@@ -3252,6 +3287,7 @@ fn received_surfaces_near(
                         break;
                     }
                     surfaces.truncate(start);
+                    memo.water_runs.truncate(water_start);
                 }
                 terrain_ranges.push((node.shared_id(),start..surfaces.len()));
                 return;
@@ -4577,8 +4613,12 @@ impl LocalPrediction {
                 *self.resets.entry("move_to_cancelled_by_move").or_default() += 1;
             }
             let direction = if relative_to_camera {
-                camera_relative_direction(direction, intent.get("camera"))
-                    .ok_or(LivePhysicsError::InvalidIntent)?
+                let mut horizontal = camera_relative_direction(direction, intent.get("camera"))
+                    .ok_or(LivePhysicsError::InvalidIntent)?;
+                // The camera helper caps X/Z. Scale the vertical stroke
+                // by the same divisor so a large 3D input keeps its angle.
+                horizontal[1] = direction[1] / direction[0].hypot(direction[2]).max(1.);
+                horizontal
             } else {
                 direction
             };
@@ -9344,6 +9384,56 @@ mod tests {
                 assert!(collision.raycast([5.,6.,3.],[0.,-1.,0.],10.,&mut scratch).is_none());
             }
         }
+    }
+
+    #[test]
+    fn received_water_swims_in_both_predictors_and_drains() {
+        use serde_json::json;
+        let mut source = received_world(7.).to_snapshot();
+        let nodes = source["nodes"].as_array_mut().unwrap();
+        nodes.retain(|n| n["id"]!="1:7");
+        let grid = |occupied| json!({"kind":"voxel_grid","origin":[-8,-6,-8],
+            "cell_size":[16,16,16],"dimensions":[1,1,1],
+            "occupancy":[occupied],"materials":[2048]});
+        nodes.push(json!({"id":"1:99","class_name":"Terrain","parent":"1:4",
+            "properties":{"CollisionGeometry":grid(true)}}));
+        let mut world = rove_client_core::world::WorldStore::from_snapshot(&source).unwrap();
+        let parents = test_parents();
+        let mut p = LocalPrediction::default();
+        for time in [1.,1.02] {
+            p.advance(&world.view(),&parents,"1:2",42,7,true,&[],time).unwrap().unwrap();
+        }
+        let sim = p.simulator.as_ref().unwrap();
+        assert_eq!(sim.motion.state, humanoid_motion::SWIMMING);
+        assert!(!sim.state.grounded);
+        assert_eq!(sim.state.velocity,[0.;3]);
+        let mut server = sim.clone();
+        let mut local = sim.clone();
+        let direction = [3.,4.,0.];
+        server.step_once(direction,None,None).unwrap();
+        local.advance(1.04, MovementIntent { direction }).unwrap();
+        assert_eq!(server.state.velocity,local.state.velocity);
+        assert!((server.state.velocity[0]-8.4).abs()<1e-8);
+        assert!((server.state.velocity[1]-11.2).abs()<1e-8);
+        let stroke = json!({"sequence":1,"kind":"Move","instance_id":"1:5",
+            "vector":[3,4,0],"relative_to_camera":true,
+            "camera":{"rotation":[1,0,0,0,1,0,0,0,1]}});
+        let frame = p.advance(&world.view(),&parents,"1:2",42,7,true,&[stroke],1.04).unwrap().unwrap();
+        assert_eq!(frame.velocity,server.state.velocity);
+        server.motion.state_enabled &= !(1 << humanoid_motion::SWIMMING);
+        server.step_once([0.;3],None,None).unwrap();
+        assert_eq!(server.motion.state,humanoid_motion::FREEFALL);
+        let delta = json!({"version":1,"delta":true,"sequence":11,"actions":[
+            {"kind":"set","sequence":11,"id":"1:99","fields":{"CollisionGeometry":grid(false)}}
+        ]});
+        world.apply_delta(&delta).unwrap();
+        p.observe_replication(&SessionRecord {
+            packet_kind:131,world_sequence:11,world_delta:delta.into(),
+            events:vec![],pings:vec![],tags:vec![],regions:vec![],metadata:vec![],property_changes:vec![],
+        });
+        let frame = p.advance(&world.view(),&parents,"1:2",42,7,true,&[],1.14).unwrap().unwrap();
+        assert!(frame.velocity[1]<0. && !frame.grounded);
+        assert_eq!(frame.humanoid_state,humanoid_motion::FREEFALL);
     }
 
     #[test]

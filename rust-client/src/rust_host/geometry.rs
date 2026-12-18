@@ -933,7 +933,8 @@ pub(super) fn terrain_snapshot_colliders(
         emit(min, max, material, Some(mesh));
         return true;
     }
-    collect_terrain_grid(&data, limit, None, |mat| mat, |min,max,mat| emit(min,max,mat,None))
+    collect_terrain_grid(&data, limit, None, |mat| (mat != terrain_voxels::MATERIAL_WATER).then_some(mat),
+        |min,max,mat| emit(min,max,mat,None))
 }
 
 // Prediction receives world vertices directly, or normalized vertices
@@ -969,18 +970,17 @@ pub(crate) fn received_terrain_faces(
     Some(())
 }
 
-// Prediction needs only the solid volume. Keep material boundaries for
-// rigid body contacts, but not for character sweep geometry.
+// Merge adjacent solid materials but retain separate, nonblocking water runs.
 pub(crate) fn terrain_walk_grid(
     data: &Json, limit: usize, window: Option<([f64;3],f64)>,
-    mut emit: impl FnMut([f64;3], [f64;3]),
+    emit: impl FnMut([f64;3], [f64;3], bool),
 ) -> bool {
-    collect_terrain_grid(data, limit, window, |_| (), |lo,hi,()| emit(lo,hi))
+    collect_terrain_grid(data, limit, window, |mat| Some(mat == terrain_voxels::MATERIAL_WATER), emit)
 }
 
 fn collect_terrain_grid<T: Copy + Ord>(
     data: &Json, limit: usize, window: Option<([f64;3],f64)>,
-    group: impl Fn(i32) -> T, emit: impl FnMut([f64;3], [f64;3], T),
+    group: impl Fn(i32) -> Option<T>, emit: impl FnMut([f64;3], [f64;3], T),
 ) -> bool {
     if data["kind"] != "voxel_grid" { return false; }
     let Ok(grid) = snapshot_grid(data) else { return false };
@@ -995,7 +995,7 @@ fn collect_terrain_grid<T: Copy + Ord>(
             if occupancy[i].as_bool() != Some(true) { return None; }
             let mat = materials.and_then(|v|material_value(&v[i]).ok()).unwrap_or(common);
             let mat = i32::try_from(mat).unwrap_or(256);
-            (!matches!(mat, terrain_voxels::MATERIAL_AIR | terrain_voxels::MATERIAL_WATER)).then(|| group(mat))
+            if mat == terrain_voxels::MATERIAL_AIR { None } else { group(mat) }
         }, limit, emit).is_some()
 }
 
