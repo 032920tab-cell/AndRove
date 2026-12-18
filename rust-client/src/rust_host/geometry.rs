@@ -970,7 +970,42 @@ pub(crate) fn received_terrain_faces(
     Some(())
 }
 
-// Merge adjacent solid materials but retain separate, nonblocking water runs.
+// Preserve material lookup separately so alternating materials cannot
+// exhaust the solid collider budget.
+#[derive(Debug)]
+pub(crate) struct FloorGrid {
+    pub range: std::ops::Range<usize>,
+    origin: [f64;3],
+    pitch: [f64;3],
+    shape: [usize;3],
+    codes: Vec<u16>,
+}
+
+impl FloorGrid {
+    pub(crate) fn read(data: &Json, range: std::ops::Range<usize>) -> Option<Self> {
+        let g = snapshot_grid(data).ok()?;
+        let code = |raw: &Json| material_value(raw).ok().and_then(|n| u16::try_from(n).ok());
+        let common = data.get("material").and_then(code).unwrap_or(256);
+        let codes = match g.materials {
+            Some(values) => values.iter().map(|v| code(v).unwrap_or(common)).collect(),
+            None if common != 256 => vec![common],
+            None => return None,
+        };
+        Some(Self { range, origin:g.origin, pitch:g.cell_size, shape:g.shape, codes })
+    }
+
+    pub(crate) fn at(&self, point: [f64;3]) -> u16 {
+        if self.codes.len() == 1 { return self.codes[0]; }
+        let [x,y,z] = [0,1,2].map(|i| {
+            let cell = (point[i]-self.origin[i])/self.pitch[i];
+            // A top face belongs to the solid just below the contact.
+            let index = if i == 1 { cell.round()-1. } else { cell.floor() };
+            (index as usize).min(self.shape[i]-1)
+        });
+        self.codes[(x*self.shape[1]+y)*self.shape[2]+z]
+    }
+}
+
 pub(crate) fn terrain_walk_grid(
     data: &Json, limit: usize, window: Option<([f64;3],f64)>,
     emit: impl FnMut([f64;3], [f64;3], bool),

@@ -160,6 +160,7 @@ mod physics_pose;
 #[path = "physics_walk.rs"]
 mod physics_walk;
 pub(crate) use physics_walk::triangle as walk_triangle;
+pub(crate) use physics_walk::publish_material;
 #[path = "physics_velocity.rs"]
 mod velocity;
 pub(crate) use velocity::character_target;

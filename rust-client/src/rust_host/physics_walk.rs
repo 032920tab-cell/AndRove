@@ -1220,7 +1220,7 @@ pub(super) fn publish_floor(
     publish_material(lua, ctx, hid, next)
 }
 
-pub(super) fn publish_material(lua: &Lua, ctx: &world::WorldRef, hid: &str, next: i32) -> mlua::Result<()> {
+pub(crate) fn publish_material(lua: &Lua, ctx: &world::WorldRef, hid: &str, next: i32) -> mlua::Result<()> {
     let current = {
         let w = ctx.borrow();
         let Some(node) = w.nodes.peek(hid) else {
@@ -1229,7 +1229,7 @@ pub(super) fn publish_material(lua: &Lua, ctx: &world::WorldRef, hid: &str, next
         node.local_overrides
             .get("FloorMaterial")
             .or_else(|| node.properties.get("FloorMaterial"))
-            .and_then(|v| v.get("$enum")?.get("value")?.as_i64())
+            .and_then(|v| v["$enum"]["value"].as_i64().or_else(|| v.as_i64()))
             .or_else(|| {
                 node.projected
                     .as_ref()

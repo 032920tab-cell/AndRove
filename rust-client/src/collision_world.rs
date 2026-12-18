@@ -1048,6 +1048,8 @@ const MAX_CELLS_PER_COLLIDER: i64 = 256;
 /// Cell keys cost 2, 4 or 8 bytes, offsets 0 or 4 bytes and entries 4 bytes.
 #[derive(Debug, Default)]
 pub(crate) struct CollisionWorld {
+    pub(crate) floor_materials: Vec<u16>,
+    pub(crate) floor_grids: Vec<crate::rust_host::geometry::FloorGrid>,
     // Kept out of solid queries, but replaced atomically with the terrain.
     pub(crate) water: Option<Box<CollisionWorld>>,
     colliders: Vec<Collider>,

@@ -6,6 +6,7 @@ pub(crate) struct Observation<'a> {
     id: &'a str,
     speed: Option<f64>,
     old_speed: Option<f64>,
+    floor_material: Option<i32>,
     state: Option<i32>,
     old_state: Option<i32>,
     /// State changes not yet applied, oldest first, ending in `state`.
@@ -26,7 +27,7 @@ pub(crate) fn prepare<'a>(ctx: &WorldRef, feedback: &'a Json) -> mlua::Result<Pr
         return Err(err("physics feedback must be an object"));
     }
     let Some(id) = feedback.get("humanoid_id").and_then(Json::as_str) else {
-        if ["running_speed", "state", "motion", "move_to_finished", "move_input", "move_sequence"]
+        if ["running_speed", "floor_material", "state", "motion", "move_to_finished", "move_input", "move_sequence"]
             .iter()
             .any(|key| feedback.get(key).is_some())
         {
@@ -43,6 +44,10 @@ pub(crate) fn prepare<'a>(ctx: &WorldRef, feedback: &'a Json) -> mlua::Result<Pr
                 .ok_or_else(|| err("physics feedback running_speed must be finite and nonnegative"))
         })
         .transpose()?;
+    let floor_material = feedback.get("floor_material").map(|raw| {
+        raw.as_i64().filter(|&code| super::super::enums::catalog_name("Material", code).is_some())
+            .map(|code| code as i32).ok_or_else(|| err("invalid physics floor material"))
+    }).transpose()?;
     let raw_state = feedback
         .get("state")
         .map(|value| {
@@ -236,6 +241,7 @@ pub(crate) fn prepare<'a>(ctx: &WorldRef, feedback: &'a Json) -> mlua::Result<Pr
         id,
         speed,
         old_speed,
+        floor_material,
         state,
         old_state,
         path,
@@ -269,6 +275,9 @@ fn commit(lua: &Lua, ctx: &WorldRef, o: &Observation<'_>) -> mlua::Result<()> {
                 None,
             )?;
         }
+    }
+    if let Some(material) = o.floor_material {
+        crate::rust_host::frame_phases::local_physics::publish_material(lua, ctx, o.id, material)?;
     }
     if let Some((input, sequence)) = o.move_input { humanoid_move_observation::apply(lua, ctx, o.id, input, sequence)?; }
     // Roblox order: the state change (StateChanged, FreeFalling(false) ...)

@@ -2115,6 +2115,8 @@ pub(crate) struct ColliderMemo {
     terrain_ids: Vec<Arc<str>>,
     terrain_window: Option<([f64;3],f64)>,
     water_runs: Vec<Collider>,
+    floor_materials: Vec<u16>,
+    floor_grids: Vec<crate::rust_host::geometry::FloorGrid>,
     // Moving a container can change collision space without a part delta.
     collider_parents: std::collections::HashSet<Arc<str>, foldhash::fast::RandomState>,
     floor_motion: Arc<HashMap<u32, SurfaceMotion>>,
@@ -2270,6 +2272,8 @@ struct SeatMount {
 impl ColliderMemo {
     fn finish_world(&mut self, surfaces: Vec<Collider>) -> Arc<CollisionWorld> {
         let mut world = CollisionWorld::new(surfaces);
+        world.floor_materials = std::mem::take(&mut self.floor_materials);
+        world.floor_grids = std::mem::take(&mut self.floor_grids);
         if !self.water_runs.is_empty() {
             world.water = Some(Box::new(CollisionWorld::new(std::mem::take(&mut self.water_runs))));
         }
@@ -3139,6 +3143,19 @@ fn received_surfaces_memo(
     received_surfaces_near(view,parents,character,root,top,memo,None)
 }
 
+fn surface_material(value: &serde_json::Value) -> u16 {
+    value["$enum"]["value"].as_u64().or_else(|| value.as_u64())
+        .and_then(|v| u16::try_from(v).ok()).unwrap_or(256)
+}
+
+// Keep all-Plastic scenes allocation-free. Expanded hulls use their parent material.
+fn record_material(materials: &mut Vec<u16>, index: usize, code: u16) {
+    if code != 256 {
+        materials.resize(index + 1, 256);
+        materials[index] = code;
+    }
+}
+
 fn received_surfaces_near(
     view: &WorldView,
     parents: &HashMap<String, String>,
@@ -3150,6 +3167,9 @@ fn received_surfaces_near(
 ) -> (Vec<Collider>, Option<u64>) {
     memo.terrain_window = None;
     memo.water_runs.clear();
+    memo.floor_grids.clear();
+    let materials = &mut memo.floor_materials;
+    materials.clear();
     let mut surfaces = Vec::with_capacity(memo.counts[0]);
     let mut terrain_owner = None;
     memo.stamp = memo.stamp.wrapping_add(1);
@@ -3304,6 +3324,14 @@ fn received_surfaces_near(
                         })
                     };
                     if ok {
+                        if mesh {
+                            let code = surface_material(&data["material"]);
+                            for i in start..surfaces.len() { record_material(materials, i, code); }
+                        } else if surfaces.len() > start {
+                            if let Some(grid) = crate::rust_host::geometry::FloorGrid::read(data,start..surfaces.len()) {
+                                memo.floor_grids.push(grid);
+                            }
+                        }
                         if let Some((center,r)) = window {
                             let prior = memo.terrain_window.map_or(r,|(_,old)| old);
                             memo.terrain_window = Some((center,prior.min(r)));
@@ -3311,6 +3339,7 @@ fn received_surfaces_near(
                         break;
                     }
                     surfaces.truncate(start);
+                    materials.truncate(start);
                     memo.water_runs.truncate(water_start);
                 }
                 terrain_ranges.push((node.shared_id(),start..surfaces.len()));
@@ -3414,6 +3443,9 @@ fn received_surfaces_near(
                     mesh_parts.push((node.shared_id(),reuse));
                 }
                 if anchored {
+                    if let Some(raw) = node.property("Material") {
+                        record_material(materials, surfaces.len(), surface_material(&raw));
+                    }
                     parts.get_mut(node.id()).unwrap().floor_index = surfaces.len() as u32;
                     SurfaceMotion::collect(floor_motion, surfaces.len(),
                         SurfaceMotion::received(view, &node, bounds.center));
@@ -3465,6 +3497,19 @@ fn received_surfaces_near(
                     part.floor_index = remap[part.floor_index as usize];
                 }
             }
+            memo.floor_grids.retain_mut(|grid| {
+                // A terrain node is excluded as a whole.
+                let first = remap[grid.range.start];
+                if first == u32::MAX { return false; }
+                let start = first as usize;
+                grid.range = start..start+grid.range.len();
+                true
+            });
+            let mut old_index = 0;
+            materials.retain(|_| {
+                old_index += 1;
+                remap[old_index - 1] != u32::MAX
+            });
             *floor_motion = floor_motion.drain().filter_map(|(old, motion)| {
                 let new = remap[old as usize];
                 (new != u32::MAX).then_some((new, motion))
@@ -3522,6 +3567,9 @@ fn received_surfaces_near(
                     if word >= memo.floor_groups.len() { memo.floor_groups.resize(word+1,0); }
                     memo.floor_groups[word] |= 1u64 << (part.component % 64);
                 }
+            }
+            if let Some(raw) = view.read_only_node(id).and_then(|node| node.property("Material")) {
+                record_material(materials, surfaces.len(), surface_material(&raw));
             }
             SurfaceMotion::collect(floor_motion, surfaces.len(), inherited.or_else(|| {
                 SurfaceMotion::received(view, &view.read_only_node(id)?, bounds.center)
@@ -3583,7 +3631,9 @@ fn received_surfaces_near(
         };
         let extra = start as u32..surfaces.len() as u32;
         let motion = floor_motion.get(&index).copied();
+        let material = materials.get(index as usize).copied().unwrap_or(256);
         for i in extra.clone() {
+            record_material(materials, i as usize, material);
             if part.welded_floor && part.component != 0 {
                 memo.floor_components.push((i,part.component));
             }
@@ -4205,6 +4255,8 @@ impl LocalPrediction {
                                         None => true,
                                     })
                                 })
+                                || (fields.get("Material").is_some()
+                                    && memo.parts.get(id).is_some_and(|p| p.floor_index != u32::MAX))
                                 // A shape edit can fill or open a gap before the
                                 // character touches it, including mesh box fallbacks.
                                 || (["PhysicalConfigData","CollisionFidelity","Size","size","Shape","shape"]
@@ -5616,8 +5668,22 @@ impl LocalPrediction {
         let [base_x, base_z] = self.simulator.as_ref()
             .filter(|sim| frame.grounded && sim.motion.floor.is_some())
             .map_or([0.; 2], |sim| sim.running_base);
+        let floor_material = if !frame.grounded || self.seated_on.is_some() {
+            1792
+        } else {
+            self.simulator.as_ref().and_then(|sim| {
+                let floor = sim.motion.floor?;
+                let index = floor.collider as usize;
+                if let Some(grid) = sim.surfaces.floor_grids.iter().find(|g| g.range.contains(&index)) {
+                    return Some(grid.at(floor.support_point(sim.state.center,sim.dimensions().root_half)));
+                }
+                sim.surfaces.floor_materials.get(index).copied()
+            }).filter(|&code| crate::rust_host::enums::catalog_name("Material", code.into()).is_some()
+            ).unwrap_or(256)
+        };
         let mut feedback = serde_json::json!({
             "humanoid_id":humanoid,
+            "floor_material":floor_material,
             "state":{"name":state_name,"value":state_val},
             "state_transitions":self.state_log.iter().map(|&(sequence, state, speed)| {
                 if matches!(state, humanoid_motion::SWIMMING | humanoid_motion::CLIMBING) {
@@ -9562,6 +9628,31 @@ mod tests {
     }
 
     #[test]
+    fn predicted_floor_material_tracks_material_only_edits_and_takeoff() {
+        use serde_json::json;
+        let mut world = received_world(7.);
+        let parents = test_parents();
+        let mut p = LocalPrediction::default();
+        for time in [1.,1.02] {
+            p.advance(&world.view(),&parents,"1:2",42,7,true,&[],time).unwrap();
+        }
+        assert_eq!(p.feedback().unwrap()["floor_material"],256);
+        let delta = json!({"version":1,"delta":true,"sequence":11,"actions":[
+            {"kind":"set","sequence":11,"id":"1:7","fields":{"Material":{"$enum":{"type":"Material","value":848}}}}
+        ]});
+        world.apply_delta(&delta).unwrap();
+        p.observe_replication(&SessionRecord {
+            packet_kind:131,world_sequence:11,world_delta:delta.into(),
+            events:vec![],pings:vec![],tags:vec![],regions:vec![],metadata:vec![],property_changes:vec![],
+        });
+        p.advance(&world.view(),&parents,"1:2",42,7,true,&[],1.04).unwrap();
+        assert_eq!(p.feedback().unwrap()["floor_material"],848);
+        let jump = json!({"sequence":1,"kind":"Jump","instance_id":"1:5","jump_settings":{"JumpPower":50}});
+        p.advance(&world.view(),&parents,"1:2",42,7,true,&[jump],1.06).unwrap();
+        assert_eq!(p.feedback().unwrap()["floor_material"],1792);
+    }
+
+    #[test]
     fn received_terrain_grid_tracks_holes_water_and_lost_support() {
         use serde_json::json;
         let mut source = received_world(7.).to_snapshot();
@@ -9569,7 +9660,7 @@ mod tests {
         nodes.retain(|n| n["id"]!="1:7");
         let grid = |center| json!({"kind":"voxel_grid","origin":[-10,-4,-2],
             "cell_size":[4,4,4],"dimensions":[5,1,1],
-            "occupancy":[true,false,center,true,true],"materials":[256,256,256,2048,1792]});
+            "occupancy":[true,false,center,true,true],"materials":[256,256,896,2048,1792]});
         nodes.push(json!({"id":"1:99","class_name":"Terrain","parent":"1:4",
             "properties":{"Size":[20,8,20],"CollisionGeometry":grid(true)}}));
         let mut world = rove_client_core::world::WorldStore::from_snapshot(&source).unwrap();
@@ -9582,6 +9673,7 @@ mod tests {
         for time in [1.,1.02] {
             assert!(p.advance(&world.view(),&parents,"1:2",42,7,true,&[],time).unwrap().unwrap().grounded);
         }
+        assert_eq!(p.feedback().unwrap()["floor_material"],896);
         let delta = json!({"version":1,"delta":true,"sequence":11,"actions":[
             {"kind":"set","sequence":11,"id":"1:99","fields":{"CollisionGeometry":grid(false)}}
         ]});

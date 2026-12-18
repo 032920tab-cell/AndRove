@@ -1802,6 +1802,28 @@ fn real_move_input_ends_a_move_to_for_move_direction() {
 }
 
 #[test]
+fn physics_feedback_publishes_floor_material_only_on_change() {
+    let (lua, world) = runtime();
+    let sched = Rc::new(RefCell::new(super::super::scheduler::Scheduler::new()));
+    super::super::scheduler::install(&lua, &sched).unwrap();
+    lua.load(r#"
+        h = game:GetService("Players").LocalPlayer.Character.Humanoid
+        changes = 0
+        h:GetPropertyChangedSignal("FloorMaterial"):Connect(function() changes += 1 end)
+    "#).exec().unwrap();
+    for (material, name, count) in [(848,"Brick",1),(848,"Brick",1),(1792,"Air",2),(896,"Rock",3)] {
+        let frame = json!({"humanoid_id":"hum","floor_material":material});
+        super::apply_physics_feedback(&lua,&world,&frame).unwrap();
+        super::super::scheduler::step(&lua,&sched,std::time::Instant::now(),std::time::Duration::from_secs(1));
+        let observed: (String,i32) = lua.load("return h.FloorMaterial.Name, changes").eval().unwrap();
+        assert_eq!(observed,(name.to_owned(),count));
+    }
+    let bad = json!({"humanoid_id":"hum","floor_material":-1,"running_speed":11});
+    assert!(super::apply_physics_feedback(&lua,&world,&bad).is_err());
+    assert!(world::stored_property(&world,"hum","__HumanoidRunningFeedback").is_none());
+}
+
+#[test]
 fn physics_feedback_swimming_and_climbing_speeds_follow_root_motion() {
     let lua = Lua::new();
     let world = fixture();
