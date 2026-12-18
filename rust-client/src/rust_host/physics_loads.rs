@@ -181,18 +181,31 @@ pub(super) fn retire_internal(ctx: &world::WorldRef, state: &mut LocalPhysicsSta
 pub(crate) fn received_bindings(lua: &Lua, ctx: &world::WorldRef, actions: &[Json], previous: u64) {
     let Some(state) = lua.app_data_ref::<LocalPhysicsRef>() else { return };
     let Ok(mut st) = state.0.try_borrow_mut() else { return };
-    if st.loads.is_empty() || st.world_uid != ctx.borrow().uid { return; }
+    if (st.loads.is_empty() && st.positions.is_empty()) || st.world_uid != ctx.borrow().uid { return; }
     let w = ctx.borrow();
     for row in actions {
-        if st.loads.is_empty() { break; }
+        if st.loads.is_empty() && st.positions.is_empty() { break; }
         let Some(id) = row["id"].as_str() else { continue };
-        let Some(reading) = st.loads.get_mut(id) else { continue };
+        let LocalPhysicsState { loads, positions, .. } = &mut *st;
+        let reading = loads.get_mut(id);
+        let position = positions.get_mut(id);
+        if reading.is_none() && position.is_none() { continue; }
         if row["sequence"].as_u64().unwrap_or(0) <= previous
             || !matches!(row["kind"].as_str(), Some("set" | "set_property")) { continue; }
         let single = row["property"].as_str().or_else(|| row["key"].as_str());
         let field = |key: &str| {
             if single == Some(key) { row.get("value") } else { row["fields"].get(key) }
         };
+        // A goal can move away and back between samples. Match the getter's
+        // public-name precedence on ties, including projected world updates.
+        if let Some(record) = position {
+            if let Some(value) = field("Position").or_else(|| field("position")) {
+                if record.goal.is_some() && parse_vec3_any(Some(value)) != record.goal {
+                    record.goal = None;
+                }
+            }
+        }
+        let Some(reading) = reading else { continue };
         let displaced = |side: usize, key| reading.sockets[side].as_deref().is_some_and(|socket| {
             field(key).is_some_and(|v| v.as_str().or_else(|| v["$ref"].as_str()) != Some(socket))
         });

@@ -6749,6 +6749,20 @@ fn replicated_body_position_rearms_between_physics_steps() {
     apply(9,vec![json!({"kind":"set","sequence":8,"id":"servo",
         "fields":{"Position":{"$vector3":[0,50,0]}},"property":"Position","value":{"$vector3":[8,50,0]}}),same(9)]);
     check(3);
+    let legacy = |seq:u64,x:i32| json!({"kind":"set_property","sequence":seq,
+        "id":"servo","key":"position","value":{"$vector3":[x,50,0]}});
+    apply(11,vec![legacy(10,8),legacy(11,0)]);
+    check(4);
+    apply(12,vec![legacy(12,0)]);
+    check(4);
+    // On equal revisions the public spelling wins, even when the alias
+    // is sent as a single property along with the fields map.
+    apply(13,vec![json!({"kind":"set","sequence":13,"id":"servo",
+        "fields":{"Position":{"$vector3":[0,50,0]}},"property":"position","value":{"$vector3":[8,50,0]}})]);
+    check(4);
+    apply(15,vec![json!({"kind":"set","sequence":14,"id":"servo",
+        "fields":{"position":{"$vector3":[8,50,0]}}}),same(15)]);
+    check(5);
 }
 
 #[test]

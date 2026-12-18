@@ -1448,20 +1448,6 @@ pub(crate) fn wake_released(lua: &Lua, ctx: &world::WorldRef, root: &str) {
     st.paused_activity = false;
 }
 
-// A committed batch may move a goal away and back before physics samples
-// the final pose. Only a distinct destination rearms an existing arrival.
-pub(crate) fn received_position_goals(lua: &Lua, ctx: &world::WorldRef, goals: &[(&str,&Json)]) {
-    let Some(state) = lua.app_data_ref::<LocalPhysicsRef>() else { return };
-    let mut st = state.0.borrow_mut();
-    if st.positions.is_empty() || st.world_uid != ctx.borrow().uid { return; }
-    for &(id,value) in goals {
-        let Some(record) = st.positions.get_mut(id) else { continue };
-        if record.goal.is_some() && parse_vec3_any(Some(value)) != record.goal {
-            record.goal = None;
-        }
-    }
-}
-
 pub(crate) fn position_goal_changed(lua: &Lua, ctx: &world::WorldRef, id: &str) {
     if let Some(state) = lua.app_data_ref::<LocalPhysicsRef>() {
         let mut st = state.0.borrow_mut();
