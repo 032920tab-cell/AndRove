@@ -424,6 +424,14 @@ impl GraphSource {
                 n.source.blend.as_ref().is_some_and(|child| child.pending_selection()))))
     }
 
+    // Keep in sync with step_nodes: selectors, shots and nested layers
+    // need intermediate transitions even when no events are observed.
+    pub fn can_skip_cycles(&self) -> bool {
+        self.blend.as_ref().is_none_or(|b| {
+            b.selector.is_none() && b.shot.is_none() && b.layers.is_none()
+        })
+    }
+
     pub fn step_nodes(&self, position:f64, delta:f64, params:Option<&mlua::Table>,
         clips:&HashMap<String,Rc<animation_clip::Clip>>) -> f64 {
         let Some(b)=&self.blend else { return delta };

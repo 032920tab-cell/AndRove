@@ -4502,7 +4502,8 @@ fn advance_tracks(
             if t.position >= length { finish_track!(); }
             remaining = remaining.min(length - t.position);
         }
-        if !remaining.is_finite() || remaining / length > 256. {
+        let skippable = t.graph_source.as_ref().is_some_and(|g| g.can_skip_cycles());
+        if !remaining.is_finite() || (!skippable && remaining / length > 256.) {
             t.finish(lua)?;
             finish_track!();
         }
@@ -4510,7 +4511,7 @@ fn advance_tracks(
         let mut segments = 0;
         while t.playing {
             segments += 1;
-            if segments > 1024 {
+            if segments > 1024 && !skippable {
                 t.finish(lua)?;
                 break;
             }
@@ -4524,7 +4525,7 @@ fn advance_tracks(
                 amount = g.step_nodes(t.position,if forward {amount} else {-amount},t.parameters.as_deref(),clips).abs();
             }
             let end = t.position + if forward { amount } else { -amount };
-            if interest.frames && animation_work < 100_000 {
+            if interest.frames && segments <= 1024 && animation_work < 100_000 {
                 let result = fire_animation_frames(
                     lua, ctx, &t, clip, clips, length, t.position, end, forward,
                     t.start_pending, &mut animation_work,
@@ -4562,6 +4563,15 @@ fn advance_tracks(
             t.wrapped = true;
             if let Some(g) = &t.graph_source {
                 g.offset.set(g.offset.get() + if forward { length } else { -length });
+                // At a restart boundary, whole cycles leave the local pose
+                // unchanged. Keep elapsed time for independent child clocks.
+                let silent = !interest.loops && (!interest.frames || animation_work >= 100_000);
+                if skippable && remaining >= length && (silent || segments >= 1024) {
+                    let tail = remaining.rem_euclid(length);
+                    let skipped = remaining - tail;
+                    g.offset.set(g.offset.get() + if forward { skipped } else { -skipped });
+                    remaining = tail;
+                }
                 t.start_pending = !g.independent();
             } else {
                 t.start_pending = true;

@@ -206,6 +206,39 @@ fn animation_player_drives_and_releases_joint_and_bone_poses() {
 }
 
 #[test]
+fn fast_blends_preserve_clock_pose_and_loop_events() {
+    for speed in [600_f64, -600., 200_000., -200_000.] {
+        for watched in [false, true] {
+            let (lua, ctx) = setup();
+            start_blend(&lua);
+            step(&lua, &ctx, 0.);
+            for name in ["Idle", "Walk", "Run"] { complete(&lua, name, clip(4.)); }
+            lua.globals().set("speed", speed).unwrap();
+            lua.load(r#"
+                movement.Looped = true
+                movement.TimePosition = speed > 0 and 0 or 2
+                movement:AdjustSpeed(speed)
+                loops = 0
+            "#).exec().unwrap();
+            if watched {
+                lua.load("movement.DidLoop:Connect(function() loops += 1 end)").exec().unwrap();
+            }
+            step(&lua, &ctx, 1. + 0.5 / speed.abs());
+            let sched = lua.app_data_ref::<scheduler::SchedulerRef>().unwrap().clone();
+            scheduler::step(&lua, &sched, std::time::Instant::now(), std::time::Duration::from_secs(1));
+            lua.load(r#"
+                assert(movement.IsPlaying)
+                local expected = speed > 0 and .5 or 1.5
+                assert(math.abs(movement.TimePosition - expected) < .001, tostring(movement.TimePosition))
+                assert(math.abs(joint.Transform.X - expected * 2) < .001, tostring(joint.Transform.X))
+            "#).exec().unwrap();
+            let expected = if watched { ((speed.abs() / 2.) as usize).min(1024) } else { 0 };
+            assert_eq!(lua.globals().get::<usize>("loops").unwrap(), expected);
+        }
+    }
+}
+
+#[test]
 fn blend_event_budget_never_stops_the_graph_clock() {
     for watch in ["", "movement.KeyframeReached:Connect(function() end)",
         "movement:GetMarkerReachedSignal('other'):Connect(function() end)"] {
