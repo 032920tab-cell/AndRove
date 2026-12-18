@@ -2681,6 +2681,34 @@ fn vertical_force_and_line_drive_share_the_same_external_acceleration() {
 }
 
 #[test]
+fn centered_attachment_lift_tracks_rotation_while_walking() {
+    for reference in [false, true] {
+        run(&format!(r#"
+            workspace.Gravity=100
+            root.CFrame=CFrame.new(0,8,0)
+            local f=Instance.new("VectorForce",root)
+            f.Attachment0=Instance.new("Attachment",root)
+            f.ApplyAtCenterOfMass=true
+            local axis=f.Attachment0
+            if {reference} then
+                axis=Instance.new("Attachment",block(50,3,0,1,1,1))
+                f.Attachment1=axis
+                f.RelativeTo=Enum.ActuatorRelativeTo.Attachment1
+            end
+            axis.CFrame=CFrame.Angles(0,0,math.pi/2)
+            f.Force=Vector3.xAxis*root.AssemblyMass*100
+            walk()
+            steps(6)
+            assert((root.Position-v(1.6,8,0)).Magnitude<.001,tostring(root.Position))
+            axis.CFrame=CFrame.Angles(0,0,-math.pi/2)
+            steps(6)
+            assert((root.Position-v(3.2,7,0)).Magnitude<.001,tostring(root.Position))
+            assert((root.AssemblyLinearVelocity-v(16,-20,0)).Magnitude<.001,tostring(root.AssemblyLinearVelocity))
+        "#));
+    }
+}
+
+#[test]
 fn centered_vertical_forces_preserve_walking_and_integrate_net_weight() {
     for legacy in [false, true] {
         run(&format!(r#"

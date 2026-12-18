@@ -4864,14 +4864,21 @@ fn run_simulation(
             humanoid_physics_state = cur_state == 16;
             character_id = scan.characters.get(cid.as_str()).copied();
             let settings = physics_walk::Settings::read(ctx, &hid, cur_state, gravity);
+            let mut vertical_force = 0.;
             let walking = matches!(cur_state, 3 | 4 | 5 | 7 | 8 | 12)
                 && combined_movers.iter().all(|m| match m {
                     MoverSpec::BodyVelocity { .. } => true,
                     MoverSpec::LinearVelocity(d) =>
                         d.frame.reference_part().is_none_or(|part| !component().any(|m| m == part))
                             && d.walker_drive(&root_rot, mass).is_some(),
-                    MoverSpec::Force { force, frame, location: None } =>
-                        frame.fixed_world() && force[0] == 0. && force[2] == 0.,
+                    MoverSpec::Force { force, frame, location: None } => {
+                        let [x, y, z] = mul_mat_vec(&frame.basis(&root_rot), *force);
+                        vertical_force += y;
+                        // Quarter turns in an attachment's f32 CFrame leave
+                        // a tiny horizontal component even for vertical lift.
+                        let tolerance = if frame.fixed_world() { 0. } else { y.abs() * 1e-6 };
+                        x.abs() <= tolerance && z.abs() <= tolerance
+                    }
                     _ => false,
                 })
                 && settings.enabled && !settings.stopped;
@@ -4989,10 +4996,7 @@ fn run_simulation(
                         settings.params, vel, state, ctrl.sliding && jump_v.is_none(), settings.enabled_states & (1 << 12) != 0,
                     );
                     gait.motion.state_enabled = settings.enabled_states;
-                    gait.vertical_accel = combined_movers.iter().filter_map(|m| match m {
-                        MoverSpec::Force { force, .. } => Some(force[1]),
-                        _ => None,
-                    }).sum::<f64>() / mass;
+                    gait.vertical_accel = vertical_force / mass;
                     gait.goal_feet = root_half[1] + foot_clearance;
                     if state == 12 { gait.grip = ctrl.grip; }
                     gait.base = ctrl.floor_velocity;
@@ -5498,6 +5502,8 @@ fn run_simulation(
             if !asm.movers.is_empty() {
                 if let Some(walk) = &mut asm.walk {
                     walk.motion.velocity = asm.lin_vel;
+                    // Rebuild from the same refreshed frames as the impulses.
+                    walk.vertical_accel = 0.;
                 }
             }
             if let Some(path) = &mut asm.arcs { path.clear(); }
@@ -6450,6 +6456,9 @@ fn accumulate_forces(ctx: &world::WorldRef, asm: &mut SimulatedAssembly, gravity
                 location,
             } => {
                 let force = mul_mat_vec(&frame.basis(&asm.rot), *force);
+                if let Some(walk) = &mut asm.walk {
+                    walk.vertical_accel += force[1] / asm.mass;
+                }
                 let impulse = scale3(force, h);
                 let mut torque = [0.; 3];
                 has_horiz_mover |= impulse[0] != 0. || impulse[2] != 0.;
