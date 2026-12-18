@@ -10844,6 +10844,7 @@ mod tests {
             local a=Instance.new("Part",workspace)
             a.Size=Vector3.one*2; a.CFrame=CFrame.new(0,30,0); a.CanCollide=false
             local b=a:Clone(); b.CFrame=CFrame.new(1.8,30,1.8); b.Anchored=true; b.Parent=workspace
+            a.Touched:Connect(function() end)
             local function check(expected)
                 workspace:StepPhysics(.01,{a})
                 assert(#a:GetTouchingParts()==expected,tostring(a.Shape))
@@ -11070,6 +11071,7 @@ mod tests {
             local x,y = box(preview,0),box(preview,0)
             assert(stats.PrimitivesCount==3, "preview primitives")
             x.CanCollide = false
+            x.Touched:Connect(function() end)
             y.Anchored = true
             x.AssemblyLinearVelocity = Vector3.xAxis
             preview:StepPhysics(.01,{x})
@@ -11078,6 +11080,7 @@ mod tests {
             local sensor = box(workspace,2)
             sensor.Size = Vector3.new(6,1,1)
             sensor.CanCollide = false
+            sensor.Touched:Connect(function() end)
             workspace:StepPhysics(.01,{sensor})
             assert(#sensor:GetTouchingParts()==2 and stats.ContactsCount==2, "two contacts")
             assert(stats.PrimitivesCount==4, "workspace primitives")
@@ -13447,6 +13450,29 @@ mod tests {
     }
 
     #[test]
+    fn noncolliding_touch_query_requires_real_interest_without_dropping_contacts() {
+        let (lua, _, _) = setup_world(Vec::new());
+        lua.load(r#"
+            workspace.Gravity = 0
+            local sensor = Instance.new("Part",workspace)
+            sensor.Position = Vector3.yAxis * 30
+            sensor.Anchored, sensor.CanCollide = true, false
+            Instance.new("Folder", sensor).Name = "TouchInterest"
+            local probe = Instance.new("Part",workspace)
+            probe.Position = sensor.Position
+            workspace:StepPhysics(.01)
+            assert(#sensor:GetTouchingParts() == 0)
+            assert(game:GetService("Stats").ContactsCount == 1)
+            sensor.TouchEnded:Connect(function() end)
+            assert(sensor:GetTouchingParts()[1] == probe)
+            sensor:FindFirstChildOfClass("TouchTransmitter"):Destroy()
+            assert(#sensor:GetTouchingParts() == 0)
+            sensor.CanCollide = true
+            assert(sensor:GetTouchingParts()[1] == probe)
+        "#).exec().unwrap();
+    }
+
+    #[test]
     fn touch_interest_is_shared_by_listeners_and_recreated_after_disable() {
         let (lua, ctx, sched) = setup_world(Vec::new());
         lua.load(r#"
@@ -13707,6 +13733,7 @@ mod tests {
             probe = Instance.new("Part", folder)
             probe.Position = sensor.Position
             preview:StepPhysics(.01)
+            sensor.Touched:Connect(function() end)
             assert(#sensor:GetTouchingParts() == 1, "no initial contact")
             folder.Parent = workspace
             probe.Position = Vector3.yAxis * 60
@@ -13979,6 +14006,7 @@ mod tests {
             sensor.CanCollide = false
             sensor.Position = v(0,18,0)
             workspace.Gravity = 0
+            sensor.Touched:Connect(function() end)
             local function touches()
                 workspace:StepPhysics(.01, {sensor})
                 return sensor:GetTouchingParts()[1] == t
@@ -13991,6 +14019,7 @@ mod tests {
             sensor.CanTouch = false
             assert(not touches(), "disabled sensor still touching")
             sensor.CanTouch = true
+            sensor.Touched:Connect(function() end)
             t:Clear()
             t:FillBlock(center, size, Enum.Material.Water)
             assert(not touches(), "water counted as solid contact")
@@ -14060,6 +14089,7 @@ mod tests {
             pump_frames(&lua,&ctx,&sched,2,1./60.);
             lua.load(r#"
                 assert(starts==1,"starts "..starts.." fixed "..tostring(fixed))
+                a.Touched:Connect(function() end)
                 assert(b:GetTouchingParts()[1]==a and a:GetTouchingParts()[1]==b)
                 assert(a.AssemblyLinearVelocity==Vector3.zero and b.AssemblyLinearVelocity==Vector3.zero)
             "#).exec().unwrap();
@@ -14293,6 +14323,7 @@ mod tests {
             box = part(0,4)
             probe = part(10,4)
             probe.CanCollide,probe.Massless = false,true
+            probe.Touched:Connect(function() end)
             local weld = Instance.new("WeldConstraint",workspace)
             weld.Part0,weld.Part1 = box,probe
             target = part(30,1)
@@ -15302,6 +15333,7 @@ mod tests {
             local sensor = Instance.new("Part", workspace)
             sensor.CFrame = CFrame.new(5,12,3)
             sensor.CanCollide = false
+            sensor.Touched:Connect(function() end)
             local box = Instance.new("Part", workspace)
             box.CFrame = sensor.CFrame
             workspace:StepPhysics(0.01, {box})

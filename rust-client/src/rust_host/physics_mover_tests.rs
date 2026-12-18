@@ -14100,6 +14100,8 @@ fn passive_bounds_are_lazy_and_reused_between_filtered_steps() {
             p.CFrame=CFrame.new(10*i,100,0)
             parts[i]=p
         end
+        parts[1].Touched:Connect(function() end)
+        parts[2].Touched:Connect(function() end)
         workspace:StepPhysics(1/60)
     "#,
     )

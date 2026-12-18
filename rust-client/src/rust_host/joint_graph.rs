@@ -2053,6 +2053,13 @@ pub(crate) fn install(ctx: &WorldRef) {
         if !world::is_a(ctx, id, "BasePart") {
             return Err(err("GetTouchingParts requires a BasePart"));
         }
+        // Noncolliding sensors need touch interest to expose their contacts.
+        // Keep the solver sample intact: listeners can attach between steps.
+        if world::get_property(ctx, id, "CanCollide").is_ok_and(|v| v.as_bool() == Some(false))
+            && ctx.borrow().first_child_of_class(id, "TouchTransmitter").is_none()
+        {
+            return Ok(MultiValue::from_vec(vec![Value::Table(lua.create_table()?)]));
+        }
         let mut ids = super::frame_phases::local_physics::touching_parts(lua, ctx, id);
         super::frame_phases::character_touch::append_contacts(lua, ctx, id, &mut ids);
         let table = lua.create_table_with_capacity(ids.len(), 0)?;
