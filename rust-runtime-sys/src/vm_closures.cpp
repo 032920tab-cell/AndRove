@@ -754,7 +754,12 @@ int co_resume(lua_State* L, lua_State* co, int narg, bool can_yield) {
                     lua_pushthread(co);
                     lua_xmove(co, L, 1);                    // L: marker, seconds, adopt, co
                     lua_pushvalue(L, -3);                   // seconds
+                    // Like the resume hooks, adopting a wait is internal
+                    // bookkeeping, not an additional script call.
+                    const unsigned short depth = L->nCcalls;
+                    if (depth) --L->nCcalls;
                     lua_call(L, 2, 0);
+                    L->nCcalls = depth;
                     lua_pop(L, 2);
                     return 0;
                 }
@@ -1580,6 +1585,10 @@ extern "C" int rove_vm_rawset_array_slot(lua_State* L) {
     setobj2t(L, &h->array[i - 1], L->top - 1);
     luaC_barriert(L, h, L->top - 1);
     return 1;
+}
+
+extern "C" bool rove_is_builtin_index(lua_CFunction fn) {
+    return fn == instance_index || fn == vector_index;
 }
 
 // Replaces the function on top (an Instance metatable's generated __index)
