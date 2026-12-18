@@ -1,6 +1,53 @@
 use super::*;
 
 #[test]
+fn body_mover_legacy_snapshots_and_received_changes_share_force() {
+    use crate::{engine_world_projection::ProjectionContext, engine_world_view::SharedWorldView};
+    use rove_client_core::{schema::Schema, world::WorldStore};
+    let schema = Schema {
+        version: 3, flags: 0, enums: vec![], classes: vec![], properties: vec![],
+        events: vec![], strings: vec![], names: vec![], lr_types: vec![],
+        parent_property_id: 0, decoded_bytes: 0,
+    };
+    let context = ProjectionContext::new(&schema, Default::default()).unwrap();
+    for shared in [false, true] {
+        let mut store = WorldStore::from_snapshot(&json!({"version":1,"sequence":1,"nodes":[
+            {"id":"game","class_name":"DataModel","name":"game"},
+            {"id":"ws","class_name":"Workspace","name":"Workspace","parent":"game"},
+            {"id":"p","class_name":"Part","name":"P","parent":"ws"},
+            {"id":"f","class_name":"BodyForce","name":"F","parent":"p","received_creation_complete":true,
+             "properties":{"force":{"$vector3":[12,0,0]}}}
+        ]})).unwrap();
+        let view = SharedWorldView::projected(store.view(), context.clone());
+        let mut session = Session::new();
+        let mut snapshot = store.to_snapshot();
+        snapshot["services"] = json!({"Workspace":"ws"});
+        session.request_value_with_world(&json!({"op":"init","memory_mb":32,"snapshot":snapshot}), shared.then_some(&view)).unwrap();
+        let initial = command(&mut session, json!({"op":"execute","source":r#"
+            f=workspace.P.F
+            local start=f.Force.X
+            f.force=Vector3.new(24,0,0)
+            changes=0
+            f:GetPropertyChangedSignal("force"):Connect(function() changes+=1 end)
+            return start,f.Force.X
+        "#}));
+        assert_eq!(initial["values"], json!([12.0,24.0]), "shared={shared}: {initial}");
+        let delta = json!({"version":1,"delta":true,"sequence":5,"actions":[
+            {"kind":"set","sequence":2,"id":"f","fields":{"force":{"$vector3":[36,0,0]}}},
+            {"kind":"set","sequence":3,"id":"f","fields":{"force":{"$vector3":[36,0,0]}}},
+            {"kind":"set","sequence":4,"id":"f","fields":{"Force":{"$vector3":[48,0,0]}}},
+            {"kind":"set","sequence":5,"id":"f","fields":{"force":{"$vector3":[60,0,0]}}}
+        ]});
+        store.apply_delta(&delta).unwrap();
+        let next = SharedWorldView::projected(store.view(), context.clone());
+        let update = session.request_value_with_world(&json!({"op":"update","timeout_ms":50,"delta":delta}), shared.then_some(&next)).unwrap();
+        assert_eq!(update["ok"], true, "{update}");
+        let result = command(&mut session, json!({"op":"execute","source":"return f.force.X,f.Force.X,changes,f:Clone().Force.X"}));
+        assert_eq!(result["values"], json!([60.0,60.0,3.0,60.0]), "shared={shared}: {result}");
+    }
+}
+
+#[test]
 fn body_mover_legacy_properties_share_the_solver_value() {
     let mut session = Session::new();
     let init = command(&mut session, json!({"op":"init","memory_mb":32,"snapshot":{

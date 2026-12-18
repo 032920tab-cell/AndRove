@@ -199,8 +199,8 @@ impl<'a> Alias<'a> {
         if received {
             if let Some(value) = explicit {
                 self.base = Some(Cow::Borrowed(value));
-            } else if incoming.is_some() && world::part_wire_alias(public, class) == Some(wire) {
-                // These part aliases prefer the latest receipt. An explicit
+            } else if incoming.is_some() && world::latest_wire_alias(public, class) == Some(wire) {
+                // These aliases prefer the latest receipt. An explicit
                 // public key only wins a tie within the same update.
                 self.base = None;
             }

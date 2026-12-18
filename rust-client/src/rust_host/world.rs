@@ -3961,17 +3961,7 @@ fn interned_or_owned_class(class: &str) -> std::borrow::Cow<'static, str> {
 }
 
 fn mover_property<'a>(class: &str, key: &'a str) -> &'a str {
-    match key {
-        "force" if matches!(class, "BodyForce" | "BodyThrust") => "Force",
-        "location" if class == "BodyThrust" => "Location",
-        "cframe" if class == "BodyGyro" => "CFrame",
-        "maxTorque" if matches!(class, "BodyGyro" | "BodyAngularVelocity") => "MaxTorque",
-        "angularvelocity" if class == "BodyAngularVelocity" => "AngularVelocity",
-        "maxForce" if matches!(class, "BodyPosition" | "BodyVelocity") => "MaxForce",
-        "position" if class == "BodyPosition" => "Position",
-        "velocity" if class == "BodyVelocity" => "Velocity",
-        _ => key,
-    }
+    super::world_aliases::mover_public(class, key).unwrap_or(key)
 }
 
 fn canonical_member<'a>(class: &str, key: &'a str) -> &'a str {
@@ -5273,7 +5263,7 @@ fn read_entry_property(
     entry: &world_nodes::NodeEntry,
 ) -> mlua::Result<Json> {
     let class_name = entry.class_name();
-    if let Some(wire) = part_wire_alias(key, class_name) {
+    if let Some(wire) = latest_wire_alias(key, class_name) {
         let use_wire = if let Some(node) = entry.full_node() {
             newer_wire(node, key, wire)
         } else {
@@ -6388,12 +6378,12 @@ pub(crate) fn revisions_to_json(revisions: &super::small_map::SmallMap<u64>) -> 
     )
 }
 
-pub(super) fn part_wire_alias(key: &str, class: &str) -> Option<&'static str> {
+pub(super) fn latest_wire_alias(key: &str, class: &str) -> Option<&'static str> {
     match key {
         "CollisionGroup" if class_is_a(class, "BasePart") => Some("CollisionGroupReplicate"),
         "MaterialVariant" if class_is_a(class, "BasePart") => Some("MaterialVariantSerialized"),
         "Shape" if class_is_a(class, "Part") => Some("shape"),
-        _ => None,
+        _ => super::world_aliases::mover_wire(class, key),
     }
 }
 
@@ -6401,7 +6391,7 @@ pub fn get_property_revision(ctx: &WorldRef, id: &str, key: &str) -> Option<u64>
     let world = ctx.borrow();
     let entry = world.nodes.entry(id)?;
     let data = entry_local_data(entry);
-    if let Some(wire) = part_wire_alias(key, entry.class_name()) {
+    if let Some(wire) = latest_wire_alias(key, entry.class_name()) {
         let revision = |name: &str| data.and_then(|d| d.revisions.get(name).copied())
             .or_else(|| entry.projected()?.revision(name).ok().flatten()?.as_u64());
         return revision(key).max(revision(wire));
@@ -8849,8 +8839,17 @@ pub fn clone_instance_tree(
             None => original.properties.shared().cloned(),
         };
         properties.extend(original.local_overrides.snapshots());
-        for key in ["CollisionGroup", "Shape", "MaterialVariant"] {
-            if part_wire_alias(key, &original.class_name)
+        let keys: &[&str] = match original.class_name.as_ref() {
+            "BodyForce" => &["Force"],
+            "BodyThrust" => &["Force", "Location"],
+            "BodyGyro" => &["CFrame", "MaxTorque"],
+            "BodyAngularVelocity" => &["AngularVelocity", "MaxTorque"],
+            "BodyPosition" => &["Position", "MaxForce"],
+            "BodyVelocity" => &["Velocity", "MaxForce"],
+            _ => &["CollisionGroup", "Shape", "MaterialVariant"],
+        };
+        for &key in keys {
+            if latest_wire_alias(key, &original.class_name)
                 .is_some_and(|wire| newer_wire(&original, key, wire))
             {
                 properties.insert(key.into(), get_property(ctx, source_id, key)?);

@@ -2269,7 +2269,19 @@ fn apply_set_to_record<'a>(
         let material_override = changed.class_name.as_ref() == "MaterialService" && key.ends_with("Name");
         let weld_endpoint = changed.class_name.as_ref() == "WeldConstraint"
             && matches!(key.as_str(), "Part0" | "Part1" | "Part0Internal" | "Part1Internal");
-        if !crate::lightweight::omitted(key) && (is_revision_tracked_property(key) || material_override || weld_endpoint) {
+        // BodyMovers can switch between modern and legacy spellings without
+        // deleting the old field. Avoid tracking unrelated classes' properties.
+        let mover_alias = matches!((changed.class_name.as_ref(), key.as_str()),
+            ("BodyForce" | "BodyThrust", "Force" | "force")
+            | ("BodyThrust", "Location" | "location")
+            | ("BodyGyro", "cframe")
+            | ("BodyGyro" | "BodyAngularVelocity", "MaxTorque" | "maxTorque")
+            | ("BodyAngularVelocity", "AngularVelocity" | "angularvelocity")
+            | ("BodyPosition" | "BodyVelocity", "MaxForce" | "maxForce")
+            | ("BodyPosition", "position")
+            | ("BodyVelocity", "velocity")
+        );
+        if !crate::lightweight::omitted(key) && (is_revision_tracked_property(key) || material_override || weld_endpoint || mover_alias) {
             revision_keys.push(key);
         }
     }
