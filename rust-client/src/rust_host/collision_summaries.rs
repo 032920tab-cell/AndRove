@@ -25,19 +25,32 @@ fn last_collision_patch_reaches_both_subscribers() {
     let still = Motion { center: [0.;3], linear: [0.;3], angular: [0.;3] };
     let moving = Motion { linear: [1.,0.,0.], ..still };
     let face = Face { point: [0.;3], normal: [1.,0.,0.], area: 1., length: 0. };
-    // Repeated support samples collapse into one row during delivery.
-    for _ in 1..MAX_PATCHES {
-        frame.pair(&a, &c, still, still, face);
+    // Distinct hits use the entire budget, even at the same instant.
+    for i in 1..MAX_PATCHES {
+        frame.pair(&a, &c, still, still, Face { point: [i as f64,0.,0.], ..face });
     }
+    frame.pair(&a, &b, still, moving, face);
+    assert_eq!(frame.mark(), MAX_PATCHES);
+    frame.rollback(0);
+    // A rejected sweep must not suppress the next hit. Reversed duplicate
+    // support samples must not crowd a later impact out of the frame.
+    let reverse = Face { normal: [-1., -0., 0.], ..face };
+    for _ in 0..MAX_PATCHES {
+        frame.pair(&a, &c, still, still, face);
+        frame.pair(&c, &a, still, still, reverse);
+    }
+    assert_eq!(frame.mark(), 1);
+    frame.time = 0.01;
+    frame.pair(&a, &c, still, still, face);
     frame.pair(&a, &b, still, moving, face);
     frame.flush(&lua).unwrap();
     let report = scheduler::step(&lua, &sched, std::time::Instant::now(), std::time::Duration::from_millis(50));
     assert!(report.errors.is_empty());
     lua.load(r#"
-        assert(#left == 2 and left[2].Part1 == b)
+        assert(#left == 3 and left[3].Part1 == b and left[1].Time < left[2].Time)
         assert(right and #right == 1 and right[1].Part1 == a, "lost reciprocal patch")
-        assert(right[1].Normal == -left[2].Normal)
-        assert(right[1].RelativeVelocity == -left[2].RelativeVelocity)
+        assert(right[1].Normal == -left[3].Normal)
+        assert(right[1].RelativeVelocity == -left[3].RelativeVelocity)
     "#).exec().unwrap();
 }
 
@@ -88,10 +101,21 @@ struct Patch {
     area: f64,
 }
 
+impl Patch {
+    fn hash(&self, hashes: &foldhash::fast::RandomState) -> u64 {
+        use std::hash::BuildHasher;
+        // Equality treats both signs of zero alike, including flipped normals.
+        let bits = |v: f64| if v == 0. { 0 } else { v.to_bits() };
+        hashes.hash_one((&self.part, &self.other, bits(self.time), self.point.map(bits), self.normal.map(bits)))
+    }
+}
+
 pub(super) struct Frame {
     ctx: world::WorldRef,
     watched: HashSet<String>,
     patches: Vec<Patch>,
+    index: hashbrown::HashTable<usize>,
+    hashes: foldhash::fast::RandomState,
     pub(super) time: f64,
     pub(super) substep: f64,
 }
@@ -214,6 +238,8 @@ impl Frame {
             ctx: ctx.clone(),
             watched,
             patches: Vec::new(),
+            index: hashbrown::HashTable::new(),
+            hashes: Default::default(),
             time: 0.,
             substep: 0.,
         }))
@@ -222,6 +248,14 @@ impl Frame {
         self.patches.len()
     }
     pub(super) fn rollback(&mut self, mark: usize) {
+        if !self.index.is_empty() {
+            for i in mark..self.patches.len() {
+                let hash = self.patches[i].hash(&self.hashes);
+                if let Ok(entry) = self.index.find_entry(hash, |&slot| slot == i) {
+                    entry.remove();
+                }
+            }
+        }
         self.patches.truncate(mark);
     }
     pub(super) fn pair(&mut self, a: &str, b: &str, ma: Motion, mb: Motion, face: Face) {
@@ -231,7 +265,7 @@ impl Frame {
         // Reserve one slot per physical patch, independent of subscriber count.
         let w = self.ctx.borrow();
         let (Some(part), Some(other)) = (w.nodes.shared_id(a), w.nodes.shared_id(b)) else { return };
-        self.patches.push(Patch {
+        let mut patch = Patch {
             part,
             other,
             time: self.time,
@@ -239,7 +273,33 @@ impl Frame {
             normal: face.normal,
             relative: sub3(mb.at(face.point), ma.at(face.point)),
             area: face.area,
-        });
+        };
+        // Use a consistent orientation even if the support probe and the
+        // sweep discover the same contact from opposite sides.
+        if a > b {
+            std::mem::swap(&mut patch.part, &mut patch.other);
+            patch.normal = scale3(patch.normal, -1.);
+            patch.relative = scale3(patch.relative, -1.);
+        }
+        let same = |p: &Patch| p.time == patch.time && p.point == patch.point
+            && p.normal == patch.normal && p.part == patch.part && p.other == patch.other;
+        // Small frames need no extra allocation. Larger ones index only
+        // slots, never a second copy of the contact geometry.
+        let patches = &self.patches;
+        if patches.len() < 8 && self.index.is_empty() {
+            if patches.iter().any(same) { return; }
+        } else {
+            let hash_at = |&i: &usize| patches[i].hash(&self.hashes);
+            if self.index.is_empty() {
+                for i in 0..patches.len() {
+                    self.index.insert_unique(hash_at(&i), i, hash_at);
+                }
+            }
+            let hash = patch.hash(&self.hashes);
+            if self.index.find(hash, |&i| same(&patches[i])).is_some() { return; }
+            self.index.insert_unique(hash, patches.len(), hash_at);
+        }
+        self.patches.push(patch);
     }
     // Controller sweeps discover the hit after integration. Move the patch
     // and both velocity origins back to the same instant before reporting.
@@ -294,7 +354,8 @@ impl Frame {
     }
     pub(super) fn flush(mut self, lua: &Lua) -> mlua::Result<()> {
         // Independent flights may visit the same support in body order.
-        // Keep simultaneous rows stable, then deduplicate only at that instant.
+        // Keep simultaneous rows stable. No more rollbacks after this point.
+        drop(self.index);
         self.patches.sort_by(|a, b| a.time.total_cmp(&b.time));
         let mut by_part = BTreeMap::<&str, Vec<(&Patch, &str, f64)>>::new();
         for p in &self.patches {
@@ -303,15 +364,7 @@ impl Frame {
                 (p.other.as_ref(), p.part.as_ref(), -1.),
             ] {
                 if !self.watched.contains(part) { continue; }
-                let group = by_part.entry(part).or_default();
-                // A probe and support can report the same patch in opposite orders.
-                if group.iter().rev().take_while(|(r, _, _)| r.time == p.time)
-                    .any(|(r, peer, side)| *peer == other && r.point == p.point
-                        && scale3(r.normal, *side) == scale3(p.normal, sign))
-                {
-                    continue;
-                }
-                group.push((p, other, sign));
+                by_part.entry(part).or_default().push((p, other, sign));
             }
         }
         let vec = |v: [f64; 3]| Vector::new(v[0] as f32, v[1] as f32, v[2] as f32);
