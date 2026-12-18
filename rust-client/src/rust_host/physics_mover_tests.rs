@@ -3799,6 +3799,52 @@ fn inclined_cylinder_gravity_uses_the_second_attachment_as_pivot() {
 }
 
 #[test]
+fn shallow_guides_wake_under_gravity_in_either_attachment_order() {
+    for class in ["PrismaticConstraint", "CylindricalConstraint", "PlaneConstraint"] {
+        for reversed in [false, true] {
+            let (lua, ctx, sched) = tests::setup_world(Vec::new());
+            lua.globals().set("class", class).unwrap();
+            lua.globals().set("reversed", reversed).unwrap();
+            lua.load(r#"
+                workspace.Gravity = 600
+                local base = Instance.new("Part", workspace)
+                base.Anchored, base.CanCollide = true, false
+                q = Instance.new("Part", workspace)
+                q.CanCollide = false
+                q.Position = base.Position
+                a, b = Instance.new("Attachment", base), Instance.new("Attachment", q)
+                guide = Instance.new(class, workspace)
+                guide.Attachment0, guide.Attachment1 = if reversed then b else a, if reversed then a else b
+                function incline(angle)
+                    local rotation = CFrame.Angles(0, 0, angle)
+                    if class == "PlaneConstraint" then
+                        rotation = rotation * CFrame.fromMatrix(Vector3.zero, Vector3.yAxis, -Vector3.xAxis)
+                    end
+                    a.CFrame, b.CFrame = rotation, rotation
+                end
+                incline(0)
+            "#).exec().unwrap();
+            let state = ensure_state(&lua);
+            tests::pump_frames(&lua, &ctx, &sched, 4, 1./60.);
+            let runs = state.borrow().runs;
+            tests::pump_frames(&lua, &ctx, &sched, 2, 1./60.);
+            assert_eq!(state.borrow().runs, runs, "{class} level guide");
+            lua.load("incline(5e-7)").exec().unwrap();
+            tests::pump_frames(&lua, &ctx, &sched, 10, 1./60.);
+            let vx = lua.load("return q.AssemblyLinearVelocity.X").eval::<f64>().unwrap();
+            if class == "PlaneConstraint" && reversed {
+                // As the moving plane slides left, the fixed support moves
+                // right of its center and produces positive Z torque.
+                let wz = lua.load("return q.AssemblyAngularVelocity.Z").eval::<f64>().unwrap();
+                assert!(vx < -5e-5 && wz > 0., "moving plane: vx={vx}, wz={wz}");
+            } else {
+                assert!((vx + 5e-5).abs() < 1e-6, "{class} reversed={reversed}: vx={vx}");
+            }
+        }
+    }
+}
+
+#[test]
 fn gravity_drives_rail_travel_and_independent_cylinder_spin() {
     let (lua, ctx, sched) = tests::setup_world(Vec::new());
     lua.load(r#"

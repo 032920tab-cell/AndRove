@@ -3315,7 +3315,7 @@ fn pivot_gravity_load(
         // A nonhorizontal plane leaves a downhill component. On a level
         // plane the reaction acts through attachment 1 in either order,
         // not through the arbitrary origin of the plane.
-        if normal[0].hypot(normal[2]) > 1e-6 { return true; }
+        if normal[0].hypot(normal[2]) > JOINT_REST_ANGLE { return true; }
         return geometry::assembly_center_for_motion(ctx, part)
             .is_some_and(|center| len3(cross3(sub3(center, q), normal)) > GRAVITY_ARM_EPS);
     }
@@ -3328,7 +3328,7 @@ fn pivot_gravity_load(
     if cylinder || class == "PrismaticConstraint" {
         let axis = col0(&a);
         let downhill = if reversed { axis[1] } else { -axis[1] };
-        if downhill.abs() > 1e-6 {
+        if downhill.abs() > JOINT_REST_ANGLE {
             if read_bool(ctx, id, "LimitsEnabled") != Some(true) { return true; }
             let lo = read_number(ctx, id, "LowerLimit").unwrap_or(0.);
             let hi = read_number(ctx, id, "UpperLimit").unwrap_or(5.);
@@ -3817,11 +3817,11 @@ impl MechanicalConstraintSpec {
             let reaction = if reversed { sub3(anchor, body.center()) } else { arm };
             if reaction[0] != 0. || reaction[2] != 0. { return None; }
             let supported = match self.kind {
-                ConstraintKind::Plane => axis[0].hypot(axis[2]) <= 1e-6,
+                ConstraintKind::Plane => axis[0].hypot(axis[2]) <= JOINT_REST_ANGLE,
                 ConstraintKind::Prismatic { limits_enabled, lower_limit, upper_limit, .. } => {
                     let sign = if reversed { -1. } else { 1. };
                     let station = sign * dot3(delta, axis);
-                    axis[1].abs() <= 1e-6 || (limits_enabled &&
+                    axis[1].abs() <= JOINT_REST_ANGLE || (limits_enabled &&
                         slider::Stop::at(station, lower_limit.min(upper_limit), lower_limit.max(upper_limit))
                             .target(-sign * axis[1], 0.).is_some())
                 }
