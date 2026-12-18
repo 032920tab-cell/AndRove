@@ -41,11 +41,17 @@ pub(super) fn impact(
     mc: &MechanicalConstraintSpec, bodies: &[SimulatedAssembly], h: f64,
 ) -> Option<Impact> {
     let ConstraintKind::Rope { length, restitution, .. } = mc.kind else { return None };
-    if restitution <= 0. || length <= 0. { return None; }
+    if length <= 0. { return None; }
     let (p, _, v, ..) = eval_endpoint(&mc.ep0, bodies);
     let (q, _, u, ..) = eval_endpoint(&mc.ep1, bodies);
     let delta = sub3(q, p);
     let speed = sub3(u, v);
+    extension(delta, speed, length, restitution, h)
+}
+
+pub(super) fn extension(
+    delta: [f64; 3], speed: [f64; 3], length: f64, restitution: f64, h: f64,
+) -> Option<Impact> {
     let end = add3(delta, scale3(speed, h));
     let slack = length * length - dot3(delta, delta);
     if slack < 0. || dot3(end, end) <= length * length { return None; }
@@ -53,8 +59,7 @@ pub(super) fn impact(
     let b = dot3(delta, speed);
     let root = (b*b + a*slack).sqrt();
     let outward = root / length;
-    if outward <= BOUNCE_VELOCITY_THRESHOLD { return None; }
-    let time = if b >= 0. { slack / (root + b) } else { (root - b) / a };
+    let time = if b > 0. { slack / (root + b) } else { (root - b) / a };
     let mut point = add3(delta, scale3(speed, time));
     let mut velocity = speed;
     let mut remaining = (h - time).max(0.);
@@ -66,7 +71,20 @@ pub(super) fn impact(
         let normal = scale3(point, length.recip());
         let inward = if radial > BOUNCE_VELOCITY_THRESHOLD { restitution * radial } else { 0. };
         velocity = sub3(velocity, scale3(normal, radial + inward));
-        if inward == 0. { break; }
+        if inward == 0. {
+            // Once radial motion is arrested, travel along the sphere.
+            // Rotating position and velocity together preserves angular
+            // momentum instead of shortening the tangent by projection.
+            let axis = cross3(normal, velocity);
+            let tangent = len3(axis);
+            if tangent > 0. {
+                let turn = axis_angle_matrix(scale3(axis, tangent.recip()), remaining * tangent / length);
+                point = mul_mat_vec(&turn, point);
+                velocity = mul_mat_vec(&turn, velocity);
+            }
+            remaining = 0.;
+            break;
+        }
         let chord = 2. * length * inward / dot3(velocity, velocity);
         if chord >= remaining || chord <= 0. { break; }
         if restitution == 1. {

@@ -12059,6 +12059,53 @@ fn tiny_spring_coincident_damping_follows_relative_motion() {
 }
 
 #[test]
+fn spring_crosses_both_stops_in_one_step() {
+    run(r#"
+        p.Anchored=true
+        local q,b=body(0)
+        local j=Instance.new("SpringConstraint",workspace)
+        j.Attachment0,j.Attachment1=a,b
+        j.Stiffness,j.Damping=0,0
+        j.LimitsEnabled,j.MaxLength,j.MinLength=true,2.5,1
+        q.Position=p.Position+v(2,-1,0)
+        q.AssemblyLinearVelocity=v(-300,300,0)
+        step()
+        -- Compression at (1,0), then extension at (1,sqrt(5.25)).
+        local y=math.sqrt(5.25)
+        local theta=math.atan2(y,1)+(4-y)/6.25
+        local c,s=math.cos(theta),math.sin(theta)
+        near(q.Position-p.Position,v(2.5*c,2.5*s,0))
+        near(q.AssemblyLinearVelocity,v(-120*s,120*c,0))
+    "#);
+}
+
+#[test]
+fn spring_and_rope_extension_stops_preserve_tangential_speed() {
+    run(r#"
+        p.Anchored=true
+        local q,b=body(0)
+        for _,class in {"SpringConstraint","RopeConstraint"} do
+            local j=Instance.new(class,workspace)
+            j.Attachment0,j.Attachment1=a,b
+            if class=="SpringConstraint" then
+                j.Stiffness,j.Damping=0,0
+                j.LimitsEnabled,j.MaxLength,j.MinLength=true,2,0
+            else
+                j.Length,j.Restitution=2,0
+            end
+            -- First half: reach (2,0). Second half: travel a 0.25 radian arc.
+            q.Position=p.Position+v(1,-.5,0)
+            q.AssemblyLinearVelocity=v(120,60,0)
+            step()
+            local c,s=math.cos(.25),math.sin(.25)
+            near(q.Position-p.Position,v(2*c,2*s,0),class.." arc")
+            near(q.AssemblyLinearVelocity,v(-60*s,60*c,0),class.." speed")
+            j:Destroy()
+        end
+    "#);
+}
+
+#[test]
 fn spring_compression_stop_catches_crossings_and_preserves_tangent() {
     run(r#"
         local q,b=body(2)

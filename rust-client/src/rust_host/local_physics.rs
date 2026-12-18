@@ -5090,7 +5090,7 @@ fn run_simulation(
     let mut plane_steps = Vec::new();
     let mut pendulums = Vec::new();
     let mut bouncing_rails = Vec::new();
-    let mut compression_stops = Vec::new();
+    let mut spring_stops = Vec::new();
     let mut angular_limits = Vec::new();
     for (index, mc) in mech_constraints.iter().enumerate() {
         // Constraint impulses must not be overwritten by walking input.
@@ -5117,9 +5117,9 @@ fn run_simulation(
         } if restitution > 0. && lower_limit != upper_limit) {
             bouncing_rails.push(index);
         } else if matches!(mc.kind, ConstraintKind::Spring {
-            limits_enabled: true, min_length, ..
-        } if min_length > 0.) {
-            compression_stops.push(index);
+            limits_enabled: true, max_length, ..
+        } if max_length > 0.) {
+            spring_stops.push(index);
         }
         if cylinder::AngularImpact::enabled(&mc.kind) {
             angular_limits.push(index);
@@ -5138,7 +5138,7 @@ fn run_simulation(
     }
     pendulums.retain(|&index| rod::passive(&mech_constraints[index], &assemblies));
     bouncing_rails.retain(|&index| rod::passive(&mech_constraints[index], &assemblies));
-    compression_stops.retain(|&index| rod::passive(&mech_constraints[index], &assemblies));
+    spring_stops.retain(|&index| rod::passive(&mech_constraints[index], &assemblies));
     angular_limits.retain(|&index| rod::passive(&mech_constraints[index], &assemblies));
     for &index in &pendulums {
         let mc = &mech_constraints[index];
@@ -5345,8 +5345,8 @@ fn run_simulation(
                 angular_impacts.push((index, hit));
             }
         }
-        for &index in &compression_stops {
-            if let Some(hit) = springs::compression(&mech_constraints[index], &assemblies, h) {
+        for &index in &spring_stops {
+            if let Some(hit) = springs::impact(&mech_constraints[index], &assemblies, h) {
                 limit_impacts.push((index, hit));
             }
         }

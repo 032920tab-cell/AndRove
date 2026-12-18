@@ -31,16 +31,35 @@ pub(super) struct System {
     motion: Vec<Motion>,
 }
 
-// A positive minimum excludes a sphere in relative space. Both ends of
-// a step can be outside even when the path passes through the sphere.
-pub(super) fn compression(
+pub(super) fn impact(
     mc: &MechanicalConstraintSpec, bodies: &[SimulatedAssembly], h: f64,
 ) -> Option<rod::Impact> {
-    let ConstraintKind::Spring { min_length, .. } = mc.kind else { return None };
+    let ConstraintKind::Spring { min_length, max_length, .. } = mc.kind else { return None };
     let (p, _, v, ..) = eval_endpoint(&mc.ep0, bodies);
     let (q, _, u, ..) = eval_endpoint(&mc.ep1, bodies);
     let delta = sub3(q, p);
     let speed = sub3(u, v);
+    if min_length > 0. {
+        if let Some((time, change)) = compression(delta, speed, min_length, h) {
+            let remaining = h - time;
+            let point = add3(delta, scale3(speed, time));
+            let mut hit = rod::Impact {
+                end: add3(delta, scale3(speed, h)), speed, change,
+                shift: scale3(change, remaining),
+            };
+            if let Some(outer) = rod::extension(point, add3(speed, change), max_length, 0., remaining) {
+                hit.shift = add3(hit.shift, outer.shift);
+                hit.change = add3(hit.change, outer.change);
+            }
+            return Some(hit);
+        }
+    }
+    rod::extension(delta, speed, max_length, 0., h)
+}
+
+// A positive minimum excludes a sphere in relative space. Both ends of
+// a step can be outside even when the path passes through the sphere.
+fn compression(delta: V, speed: V, min_length: f64, h: f64) -> Option<(f64, V)> {
     let approach = -dot3(delta, speed);
     if approach <= 0. { return None; }
     let radius2 = min_length * min_length;
@@ -59,10 +78,7 @@ pub(super) fn compression(
     let normal = scale3(sub3(cross3(speed, moment), scale3(speed, root)),
         1. / (dot3(speed, speed) * min_length));
     let change = scale3(normal, root / min_length);
-    Some(rod::Impact {
-        end: add3(delta, scale3(speed, h)), speed, change,
-        shift: scale3(change, h - time),
-    })
+    Some((time, change))
 }
 
 impl System {
