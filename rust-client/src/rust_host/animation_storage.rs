@@ -24,6 +24,14 @@ fn nested(value: &Json) -> usize {
     }
 }
 
+fn frame_bytes(frames: &Frames) -> usize {
+    match frames {
+        Frames::Run { .. } => 0,
+        Frames::Short(v) => size_of_val(&**v),
+        Frames::Long(v) => size_of_val(&**v),
+    }
+}
+
 impl PoseData {
     fn storage_bytes(&self) -> usize {
         let mut bytes = self.channels.capacity() * size_of::<Channel>()
@@ -34,12 +42,7 @@ impl PoseData {
             bytes += match &ch.keys {
                 Keys::Wide(keys) => size_of_val(&**keys),
                 Keys::Narrow(c) => {
-                    let frames = match &c.frames {
-                        Frames::Run { .. } => 0,
-                        Frames::Short(v) => size_of_val(&**v),
-                        Frames::Long(v) => size_of_val(&**v),
-                    };
-                    frames
+                    frame_bytes(&c.frames)
                         + size_of_val(&*c.rotation)
                         + optional(&c.position)
                         + optional(&c.weight)
@@ -52,7 +55,7 @@ impl PoseData {
             let k = &ch.keys;
             bytes += size_of_val(&*ch.path)
                 + ch.path.iter().map(|s| s.len()).sum::<usize>()
-                + size_of_val(&*k.frames)
+                + frame_bytes(&k.frames)
                 + size_of_val(&*k.values)
                 + optional(&k.weights)
                 + optional(&k.easing);

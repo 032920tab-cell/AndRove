@@ -90,6 +90,42 @@ fn cubic_v2_and_legacy_directions_are_distinct() {
 }
 
 #[test]
+fn constant_facial_columns_and_sparse_signed_zero_survive_cold_storage() {
+    let frames: Vec<_> = (0..1000).map(|i| {
+        let mut rows = vec![json!({
+            "path":["Head","FaceControls","JawDrop"], "value":0.25,
+            "weight":0.75, "easing_style":2, "easing_direction":1
+        })];
+        if i % 2 == 0 {
+            rows.push(json!({
+                "path":["Head","FaceControls","Smile"],
+                "value": if i % 4 == 0 { 0.0 } else { -0.0 }
+            }));
+        }
+        json!({"time":i, "number_poses":rows})
+    }).collect();
+    let clip = Clip::compile(&json!({"keyframes":frames})).unwrap();
+    for pass in 0..2 {
+        if pass == 1 {
+            assert!(clip.sweep(100., 30.));
+        }
+        let poses = clip.poses();
+        let dense = &poses.numbers[0].keys;
+        assert!(matches!(dense.frames, Frames::Run { start: 0, len: 1000 }));
+        assert_eq!(dense.values.len(), 1);
+        assert_eq!(dense.weights.as_ref().unwrap().len(), 1);
+        assert_eq!(dense.easing.as_ref().unwrap().len(), 1);
+        let last = dense.get(999).unwrap();
+        assert_eq!((last.value, last.weight, last.style, last.direction), (0.25, 0.75, 2, 1));
+        let sparse = &poses.numbers[1];
+        assert!(matches!(sparse.keys.frames, Frames::Short(_)));
+        assert!(sparse.key_at(997.).is_none());
+        assert_eq!(sparse.key_at(996.).unwrap().value.to_bits(), 0f64.to_bits());
+        assert_eq!(sparse.key_at(998.).unwrap().value.to_bits(), (-0f64).to_bits());
+    }
+}
+
+#[test]
 fn number_channels_interpolate_clamp_and_validate() {
     let mut value = input();
     value["keyframes"][0]["number_poses"] = json!([{

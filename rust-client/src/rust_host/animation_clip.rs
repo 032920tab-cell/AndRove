@@ -407,11 +407,10 @@ struct NumberKey {
     style: i32,
     direction: i32,
 }
-/// A number channel's keys by column (12 to 21 bytes a key instead of 40),
-/// with times from the clip's keyframes as for pose keys.
+/// Facial channels share the timeline and store constant columns once.
 struct NumberKeys {
     times: Rc<[f64]>,
-    frames: Box<[u32]>,
+    frames: Frames,
     values: Box<[f64]>,
     /// `None`: every weight is 1.
     weights: Option<Box<[f64]>>,
@@ -422,33 +421,44 @@ impl NumberKeys {
     /// Keys whose time is their keyframe's and whose easing is a Pose enum
     /// value (`compile` makes no others).
     fn pack(keys: &[NumberKey], times: &Rc<[f64]>) -> Self {
-        let easing: Vec<u8> = keys
-            .iter()
-            .map(|key| {
-                debug_assert_eq!(times[key.frame as usize].to_bits(), key.time.to_bits());
-                debug_assert!((0..16).contains(&key.style) && (0..16).contains(&key.direction));
-                key.style as u8 | (key.direction as u8) << 4
-            })
-            .collect();
+        // Check for a constant before allocating, then fill the final slice directly.
+        fn pack_column<T: Copy, B: PartialEq>(
+            keys: &[NumberKey],
+            read: impl Fn(&NumberKey) -> T,
+            bits: impl Fn(T) -> B,
+            default: Option<B>,
+        ) -> Option<Box<[T]>> {
+            let first = read(keys.first()?);
+            let initial = bits(first);
+            if keys[1..].iter().any(|k| bits(read(k)) != initial) {
+                Some(keys.iter().map(read).collect())
+            } else if default.as_ref() == Some(&initial) {
+                None
+            } else {
+                Some(Box::new([first]))
+            }
+        }
+        let easing = |key: &NumberKey| {
+            debug_assert_eq!(times[key.frame as usize].to_bits(), key.time.to_bits());
+            debug_assert!((0..16).contains(&key.style) && (0..16).contains(&key.direction));
+            key.style as u8 | (key.direction as u8) << 4
+        };
         Self {
             times: times.clone(),
-            frames: keys.iter().map(|k| k.frame).collect(),
-            values: keys.iter().map(|k| k.value).collect(),
-            weights: keys
-                .iter()
-                .any(|k| k.weight.to_bits() != 1f64.to_bits())
-                .then(|| keys.iter().map(|k| k.weight).collect()),
-            easing: easing.iter().any(|e| *e != 0).then(|| easing.into()),
+            frames: Frames::new(&keys.iter().map(|k| k.frame).collect::<Vec<_>>()),
+            values: pack_column(keys, |k| k.value, f64::to_bits, None).unwrap_or_default(),
+            weights: pack_column(keys, |k| k.weight, f64::to_bits, Some(1f64.to_bits())),
+            easing: pack_column(keys, easing, |e| e, Some(0)),
         }
     }
     fn get(&self, index: usize) -> Option<NumberKey> {
-        let frame = *self.frames.get(index)?;
-        let easing = self.easing.as_ref().map_or(0, |e| e[index]);
+        let frame = self.frames.get(index)?;
+        let easing = self.easing.as_ref().map_or(0, |e| at(e, index));
         Some(NumberKey {
             time: self.times[frame as usize],
             frame,
-            value: self.values[index],
-            weight: self.weights.as_ref().map_or(1., |w| w[index]),
+            value: at(&self.values, index),
+            weight: self.weights.as_ref().map_or(1., |w| at(w, index)),
             style: i32::from(easing & 15),
             direction: i32::from(easing >> 4),
         })
@@ -887,10 +897,8 @@ impl Clip {
 impl NumberChannel {
     fn key_at(&self, time: f64) -> Option<NumberKey> {
         let keys = &self.keys;
-        keys.frames
-            .binary_search_by(|f| keys.times[*f as usize].partial_cmp(&time).unwrap_or(std::cmp::Ordering::Less))
-            .ok()
-            .and_then(|index| keys.get(index))
+        let index = keys.frames.partition_point(|f| keys.times[f as usize] < time);
+        keys.get(index).filter(|key| key.time == time)
     }
 }
 
@@ -928,7 +936,7 @@ impl Channel {
 impl NumberChannel {
     pub fn sample(&self, time: f64) -> mlua::Result<(f64, f64)> {
         let keys = &self.keys;
-        let end = keys.frames.partition_point(|f| keys.times[*f as usize] <= time);
+        let end = keys.frames.partition_point(|f| keys.times[f as usize] <= time);
         let a = keys.get(end.saturating_sub(1)).ok_or_else(|| err("animation channel has no keys"))?;
         let Some(b) = keys.get(end).filter(|_| end > 0) else {
             return Ok((a.value.clamp(0., 1.), a.weight));
