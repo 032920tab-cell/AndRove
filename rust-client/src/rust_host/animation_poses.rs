@@ -145,6 +145,29 @@ fn cached_rig(
     }
     Ok(rig)
 }
+// Playback and IK must agree on where the socket ends. The driving
+// bone owns a separate pose; driven bones contribute to the offset.
+fn socket_endpoint(
+    ctx: &WorldRef,
+    mut cursor: String,
+    driving: bool,
+    mut visit: impl FnMut(&str, bool) -> Option<()>,
+) -> Option<String> {
+    let w = ctx.borrow();
+    for _ in 0..256 {
+        let class = w.nodes.class_name(&cursor)?;
+        if (driving && class == "Bone") || world::class_is_a_pub(class, "BasePart") {
+            return Some(cursor);
+        }
+        if !world::class_is_a_pub(class, "Attachment") {
+            return None;
+        }
+        visit(&cursor, class == "Bone")?;
+        cursor = w.nodes.live_parent(&cursor)?;
+    }
+    None
+}
+
 fn rig(
     ctx: &WorldRef,
     animator: &str,
@@ -228,23 +251,10 @@ fn rig(
             // channel names. Only the driving side stops at a moving bone.
             let mut endpoint = |key: &'static str, driving: bool| -> Option<String> {
                 refs.push((id.clone(), key, stored_ref(ctx, id, key)));
-                let mut cursor = world::ref_id(&world::get_property(ctx, id, key).ok()?)?;
-                let w = ctx.borrow();
-                for _ in 0..256 {
-                    if !members.contains(cursor.as_str()) {
-                        return None;
-                    }
-                    let class = w.nodes.class_name(&cursor)?;
-                    if (driving && class == "Bone") || world::class_is_a_pub(class, "BasePart") {
-                        return Some(cursor);
-                    }
-                    if !world::class_is_a_pub(class, "Attachment") {
-                        return None;
-                    }
-                    guards.insert(cursor.clone());
-                    cursor = w.nodes.live_parent(&cursor)?;
-                }
-                None
+                let socket = world::ref_id(&world::get_property(ctx, id, key).ok()?)?;
+                socket_endpoint(ctx, socket, driving, |node, _| {
+                    members.contains(node).then(|| { guards.insert(node.to_owned()); })
+                }).filter(|node| members.contains(node.as_str()))
             };
             let (Some(a), Some(b)) = (endpoint("Attachment0", true), endpoint("Attachment1", false)) else {
                 continue;

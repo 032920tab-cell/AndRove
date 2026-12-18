@@ -35,6 +35,7 @@ struct Link {
     joint: Rc<str>,
     parent: String,
     bone: bool,
+    socket: bool,
 }
 // Compute this reverse index only for IK or explicit part targets. The
 // animator cache already invalidates it on hierarchy or joint endpoint edits.
@@ -76,8 +77,14 @@ fn links(ctx: &WorldRef, rig: &Rig) -> Links {
     let mut map = HashMap::<String, Option<Link>>::new();
     for id in rig.bindings.values().flat_map(|row| row.values()).flatten() {
         let bone = world::is_a(ctx, id, "Bone");
+        let socket = world::is_a(ctx, id, "AnimationConstraint");
         let (a, b) = if bone {
             (parent(ctx, id), Some(id.to_string()))
+        } else if socket {
+            let endpoint = |key, driving| {
+                socket_endpoint(ctx, reference(ctx, id, key)?, driving, |_, _| Some(()))
+            };
+            (endpoint("Attachment0", true), endpoint("Attachment1", false))
         } else {
             (reference(ctx, id, "Part0"), reference(ctx, id, "Part1"))
         };
@@ -88,6 +95,7 @@ fn links(ctx: &WorldRef, rig: &Rig) -> Links {
             parent,
             joint: id.clone(),
             bone,
+            socket,
         };
         // A socket may have both a bone path and a body path. Only two
         // distinct incoming joints make a parent ambiguous.
@@ -136,17 +144,27 @@ struct Chain<'a> {
     joints: Vec<Segment<'a>>,
     nodes: Vec<Pose>,
 }
+fn socket_offset(ctx: &WorldRef, id: String, driving: bool) -> Option<(String, Pose)> {
+    let mut offset = identity();
+    let owner = socket_endpoint(ctx, id, driving, |node, bone| {
+        let mut frame = read(ctx, node, "CFrame")?;
+        if bone {
+            frame = mul(&frame, &read(ctx, node, "Transform")?);
+        }
+        offset = mul(&frame, &offset);
+        valid(&offset).then_some(())
+    })?;
+    Some((owner, offset))
+}
+
 fn part_pose(ctx: &WorldRef, id: &str) -> Option<Pose> {
     if world::is_a(ctx, id, "Bone") {
         return movement::bone_world_frame(ctx, id);
     }
     if world::is_a(ctx, id, "Attachment") {
-        let p = parent(ctx, id)?;
-        if world::is_a(ctx, &p, "Bone") {
-            return Some(mul(
-                &movement::bone_world_frame(ctx, &p)?,
-                &read(ctx, id, "CFrame")?,
-            ));
+        if let Some((owner, offset)) = socket_offset(ctx, id.to_owned(), true) {
+            let pose = mul(&part_pose(ctx, &owner)?, &offset);
+            return valid(&pose).then_some(pose);
         }
     }
     movement::spatial_frame(ctx, id).filter(valid)
@@ -159,6 +177,10 @@ impl<'a> Segment<'a> {
         }
         let (c0, c1) = if link.bone {
             (read(ctx, id, "CFrame")?, identity())
+        } else if link.socket {
+            let (_, c0) = socket_offset(ctx, reference(ctx, id, "Attachment0")?, true)?;
+            let (_, c1) = socket_offset(ctx, reference(ctx, id, "Attachment1")?, false)?;
+            (c0, c1)
         } else {
             (read(ctx, id, "C0")?, read(ctx, id, "C1")?)
         };
@@ -197,8 +219,9 @@ fn resolve<'a>(
     let mut current = end.clone();
     let mut grip = read(ctx, id, "EndEffectorOffset").unwrap_or_else(identity);
     if world::is_a(ctx, &end, "Attachment") && !world::is_a(ctx, &end, "Bone") {
-        current = parent(ctx, &end)?;
-        grip = mul(&read(ctx, &end, "CFrame")?, &grip);
+        let (owner, offset) = socket_offset(ctx, current, true)?;
+        current = owner;
+        grip = mul(&offset, &grip);
     } else if world::is_a(ctx, &end, "Motor6D") {
         current = reference(ctx, &end, "Part1")?;
     }

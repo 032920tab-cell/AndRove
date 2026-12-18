@@ -3471,6 +3471,65 @@ fn ik_queries_target_offsets_rotation_smoothing_and_priority() {
 }
 
 #[test]
+fn ik_nested_grip_and_target_include_rotated_attachment_offsets() {
+    let (lua, ctx) = setup();
+    lua.load(IK_RIG).exec().unwrap();
+    lua.load(r#"
+        local mount=Instance.new("Attachment",hand)
+        mount.CFrame=CFrame.new(0,.5,0)*CFrame.Angles(0,0,math.pi/2)
+        grip=Instance.new("Attachment",mount)
+        grip.Position=Vector3.new(.5,0,0)
+        local aim=Instance.new("Attachment",goal)
+        aim.CFrame=mount.CFrame
+        tip=Instance.new("Attachment",aim)
+        tip.Position=grip.Position
+        ik.Target=tip
+        ik.EndEffector=grip
+        ik.Type=Enum.IKControlType.Transform
+        ik.Enabled=true
+        assert(ik:GetChainCount()==2)
+    "#).exec().unwrap();
+    step(&lua, &ctx, 0.02);
+    movement::flush_joint_poses(&lua, &ctx).unwrap();
+    lua.load(r#"
+        assert((hand.Position-goal.Position).Magnitude<.001,tostring(hand.Position))
+        assert((hand.CFrame.RightVector-goal.CFrame.RightVector).Magnitude<.001)
+    "#).exec().unwrap();
+}
+
+#[test]
+fn ik_constraint_follows_bone_and_reads_live_socket_offsets() {
+    let (lua, ctx) = setup();
+    lua.load(IK_RIG).exec().unwrap();
+    lua.load(r#"
+        wrist:Destroy()
+        outer=Instance.new("Attachment",bone)
+        outer.Position=Vector3.xAxis
+        inner=Instance.new("Attachment",hand)
+        inner.Position=-Vector3.xAxis
+        link=Instance.new("AnimationConstraint",arm)
+        link.Attachment0=Instance.new("Attachment",outer)
+        link.Attachment1=Instance.new("Attachment",inner)
+        link.IsKinematic=true
+        ik.ChainRoot=arm
+        assert(ik:GetChainCount()==2)
+        assert(math.abs(ik:GetChainLength()-4)<.001)
+        inner.Position=-2*Vector3.xAxis
+        assert(math.abs(ik:GetChainLength()-5)<.001)
+        assert(ik:GetNodeWorldCFrame(3).Position==Vector3.new(7,2,0))
+        outer.Parent=arm
+        assert(ik:GetChainCount()==1)
+        outer.Parent=bone
+        goal.Position=Vector3.new(6,3,0)
+        ik.Enabled=true
+    "#).exec().unwrap();
+    step(&lua, &ctx, 0.02);
+    movement::flush_joint_poses(&lua, &ctx).unwrap();
+    lua.load("assert((hand.Position-goal.Position).Magnitude<.001,tostring(hand.Position))")
+        .exec().unwrap();
+}
+
+#[test]
 fn ik_queries_bone_attachments_and_invalidated_hierarchy() {
     let (lua, ctx) = setup();
     lua.load(IK_RIG).exec().unwrap();
