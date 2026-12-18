@@ -3064,6 +3064,9 @@ pub fn apply_delta_with_lua(
     if player_changed {
         fire_local_player_changed(lua, ctx)?;
     }
+    if loaded && (!previously_loaded || player_changed) {
+        notify_inferred_presence(lua, ctx, previous_player.as_deref(), previously_loaded)?;
+    }
     if !first_ready {
         fire_replicated_first(lua, ctx)?;
     }
@@ -3461,6 +3464,23 @@ fn fire_local_player_changed(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
     Ok(())
 }
 
+// A received Presence is authoritative and its notifications already come
+// from property_events. Only infer readiness for this client's own player.
+fn notify_inferred_presence(lua: &Lua, ctx: &WorldRef, previous: Option<&str>, was_loaded: bool) -> mlua::Result<()> {
+    let current = super::services::live_local_player(&ctx.borrow()).map(str::to_owned);
+    let old = previous.filter(|_| was_loaded);
+    if old == current.as_deref() { return Ok(()); }
+    for id in [old, current.as_deref()].into_iter().flatten() {
+        let inferred = {
+            let world = ctx.borrow();
+            world.nodes.is_live(id) && world.nodes.class_name(id) == Some("Player")
+                && matches!(stored_parts(&world, id, "Presence"), (None, None))
+        };
+        if inferred { emit_property_changed_direct(lua, ctx, id, "Presence")?; }
+    }
+    Ok(())
+}
+
 fn fire_replicated_first(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
     if super::lifecycle::replicated_first_ready(&ctx.borrow()) {
         super::services::fire_loading_event(lua, ctx, "FinishedReplicating")?;
@@ -3511,6 +3531,7 @@ pub fn sync_actor_fork_with_lua(
     let loaded;
     let first_ready;
     let player_changed;
+    let previous_presence;
     {
         let root = root_world.borrow();
         let mut actor = actor_world.borrow_mut();
@@ -3518,6 +3539,8 @@ pub fn sync_actor_fork_with_lua(
             && root.snapshot["initial_replication_complete"] == true;
         first_ready = super::lifecycle::replicated_first_ready(&actor);
         player_changed = super::services::live_local_player(&actor) != super::services::live_local_player(&root);
+        previous_presence = (player_changed && actor.snapshot["initial_replication_complete"] == true)
+            .then(|| super::services::live_local_player(&actor).map(str::to_owned)).flatten();
         // Prepare notifications against the old values above, then discard only
         // overlays superseded by accepted receipts. Local journals have no
         // sequence; stale receipts must not undo subsequent script writes.
@@ -3582,6 +3605,9 @@ pub fn sync_actor_fork_with_lua(
     super::camera::refresh_after_actor_sync(lua, actor_world, camera_before, journal)?;
     if player_changed {
         fire_local_player_changed(lua, actor_world)?;
+    }
+    if loaded || (player_changed && actor_world.borrow().snapshot["initial_replication_complete"] == true) {
+        notify_inferred_presence(lua, actor_world, previous_presence.as_deref(), !loaded)?;
     }
     if !first_ready {
         fire_replicated_first(lua, actor_world)?;
@@ -4980,6 +5006,15 @@ fn get_property_from_entry(
     key: &str,
     entry: &world_nodes::NodeEntry,
 ) -> mlua::Result<Json> {
+    if key == "Presence" && entry.class_name() == "Player"
+        && matches!(stored_parts(world, id, key), (None, None))
+    {
+        let connected = world.snapshot["initial_replication_complete"] == true
+            && super::services::live_local_player(world) == Some(id);
+        if let Some(value) = enum_item_for("Player", key, i64::from(connected)) {
+            return Ok(value);
+        }
+    }
     if matches!(key, "PlaceId" | "GameId" | "PlaceVersion" | "CreatorType" | "CreatorId")
         && entry.class_name() == "DataModel"
         && matches!(stored_parts(world, id, key), (None, None))

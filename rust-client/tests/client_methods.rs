@@ -1006,6 +1006,43 @@ fn arrival_provider_seeds_only_the_current_world_once() {
 }
 
 #[test]
+fn player_presence_follows_local_loading_until_server_supplies_a_value() {
+    let mut initial = snapshot();
+    initial["initial_replication_complete"] = json!(false);
+    initial["nodes"].as_array_mut().unwrap().push(json!({
+        "id":"other","name":"Other","class_name":"Player","parent":"players","properties":{"Presence":1}
+    }));
+    let mut vm = Runtime::new(initial,32).unwrap();
+    run(&mut vm,r#"
+        p=game.Players.LocalPlayer
+        assert(p.Presence==Enum.PlayerPresence.Loading, "local loading")
+        assert(game.Players.Other.Presence==Enum.PlayerPresence.Connected, "remote "..tostring(game.Players.Other.Presence))
+        local original = getthreadidentity()
+        setthreadidentity(2)
+        local writable = pcall(function() p.Presence=Enum.PlayerPresence.Connected end)
+        setthreadidentity(original)
+        assert(not writable, "presence writable by a game script")
+        changes={}
+        p:GetPropertyChangedSignal("Presence"):Connect(function()
+            table.insert(changes,p.Presence.Name)
+        end)
+    "#);
+    for (sequence, player, actions) in [
+        (1,json!("player"),json!([])), (2,Value::Null,json!([])), (3,json!("player"),json!([])),
+        (4,json!("player"),json!([{"kind":"set","sequence":4,"id":"player","property":"Presence","value":0}])),
+        (5,Value::Null,json!([])), (6,json!("player"),json!([]))
+    ] {
+        call(&mut vm,json!({"op":"update","timeout_ms":500,"delta":{
+            "version":1,"delta":true,"sequence":sequence,"actions":actions,
+            "local_player":player,"initial_replication_complete":true
+        }}));
+        call(&mut vm,json!({"op":"poll","timeout_ms":100}));
+    }
+    assert_eq!(run(&mut vm,"return table.concat(changes,','),p.Presence.Name"),
+        json!(["Connected,Loading,Connected,Loading","Loading"]));
+}
+
+#[test]
 fn arrival_waits_for_local_player_after_world_replication() {
     let mut initial = snapshot();
     initial["local_player"] = Value::Null;
