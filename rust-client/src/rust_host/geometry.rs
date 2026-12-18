@@ -3902,20 +3902,29 @@ fn contains_probe(origin: [f64; 3], center: [f64; 3], rotation: [f64; 9], half: 
 
 /// Split horizontal ladder scans at nearby part boundaries. The caller's
 /// regular grid still samples curved surfaces and gaps inside mesh bounds.
+/// Also report whether a truss could intersect this scan. If the boundary
+/// budget runs out, unseen candidates can still include a truss.
 pub(crate) fn ladder_cuts(
     ctx: &WorldRef, origin: [f64; 3], dir: [f64; 3], reach: f64, height: f64,
     moving: Option<(&SensorScene<'_>, usize)>, cuts: &mut [f64],
-) -> usize {
-    if dir[1].abs() > 1e-7 { return 0; }
+) -> (usize, bool) {
     let world = ctx.borrow();
+    let any_truss = world.nodes.class_count(&["TrussPart"]) != 0;
+    if dir[1].abs() > 1e-7 { return (0, any_truss); }
     RayCache::refresh(&world);
     let mut bounds = WorldAabb::from_ray(origin, dir, reach);
     bounds.high[1] += height;
     let window = RayCache::select_window(&world, bounds, false);
     let cache = world.ray_cache.borrow();
     let mut n = 0;
-    let mut add = |pos: [f64;3], ext: [f64;3]| {
+    let mut nearby = false;
+    let mut add = |row: &CachedPart, pos: [f64;3], ext: [f64;3]| {
+        if row.flags & PREP_POSE == 0 {
+            nearby |= any_truss && world.nodes.class_name(&row.id) == Some("TrussPart");
+            return true;
+        }
         if !bounds.overlaps_center_extents(pos, ext) { return true; }
+        nearby |= any_truss && world.nodes.class_name(&row.id) == Some("TrussPart");
         for y in [pos[1]-ext[1], pos[1]+ext[1]] {
             if y <= origin[1] || y >= origin[1]+height { continue; }
             if n == cuts.len() { return false; }
@@ -3929,19 +3938,18 @@ pub(crate) fn ladder_cuts(
             if pose.owner == owner { continue; }
             let Some(i) = cache.find(pose.id) else { continue };
             let row = &cache.parts[i];
-            if row.flags & PREP_POSE != 0
-                && !add(pose.pos, obb_world_extents(&pose.rot, scale3(row.size, 0.5), false)) {
-                return n;
+            if !add(row, pose.pos, obb_world_extents(&pose.rot, scale3(row.size, 0.5), false)) {
+                return (n, any_truss);
             }
         }
     }
     for row in cache.candidates(window) {
-        if row.flags & PREP_POSE == 0 || moving.is_some_and(|(s,_)| s.displaced.contains(row.id.as_ref())) {
+        if moving.is_some_and(|(s,_)| s.displaced.contains(row.id.as_ref())) {
             continue;
         }
-        if !add(row.pos, row.ext) { break; }
+        if !add(row, row.pos, row.ext) { return (n, any_truss); }
     }
-    n
+    (n, nearby)
 }
 
 /// Share the compiled filter and geometry budget across a sensor's full

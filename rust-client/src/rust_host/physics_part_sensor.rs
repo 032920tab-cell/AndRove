@@ -266,16 +266,17 @@ pub(super) fn probe_at(
         for (i, y) in cuts[..=count].iter_mut().enumerate() {
             *y = base + height * i as f64 / count as f64;
         }
-        let extra = geometry::ladder_cuts(ctx, [p[0],base,p[2]], dir, reach, height,
+        let (extra, has_truss) = geometry::ladder_cuts(ctx, [p[0],base,p[2]], dir, reach, height,
             moving, &mut cuts[count+1..]);
         let cuts = &mut cuts[..=count+extra];
         if extra > 0 { cuts.sort_unstable_by(f64::total_cmp); }
-        let has_truss = ctx.borrow().nodes.class_count(&["TrussPart"]) != 0;
         let mut scan = LadderScan::new(has_truss);
         for pair in cuts.windows(2) {
             let spacing = pair[1] - pair[0];
             if spacing <= 1e-9 { continue; }
             let y = pair[0] + spacing * 0.5;
+            #[cfg(test)]
+            LADDER_RAYS.with(|n| n.set(n.get()+1));
             let sample = cast([p[0], y, p[2]], dir, false)?
                 .filter(|(h, _)| h.normal[1].abs() < 0.5)
                 .map(|hit| {
@@ -340,6 +341,7 @@ thread_local! {
     pub(super) static STEP_LOADS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static MESH_LOADS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static LADDER_RAYS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 pub(super) fn update(lua: &Lua, ctx: &world::WorldRef, id: &str) -> mlua::Result<()> {
@@ -572,6 +574,32 @@ mod checks {
         )
         .exec()
         .unwrap();
+    }
+
+    #[test]
+    fn ladder_scan_stops_at_rungs_when_truss_is_out_of_reach() {
+        let (lua, _, _) = tests::setup_world(vec![]);
+        lua.load(r#"
+            local v = Vector3.new
+            local root = Instance.new("Part",workspace)
+            root.Position = v(0,20,0)
+            local function rung(y)
+                local p = Instance.new("Part",workspace)
+                p.Anchored,p.Size,p.Position = true,v(2,.5,.5),v(0,y,-2)
+                return p
+            end
+            lo,hi = rung(21),rung(22)
+            sensor = Instance.new("ControllerPartSensor",root)
+            sensor.SensorMode = Enum.SensorMode.Ladder
+            sensor.LadderSearchOffset,sensor.SearchDistance,sensor.LadderSearchHeight = 0,5,64
+            truss = Instance.new("TrussPart",workspace)
+            truss.Position = v(500,24,-3)
+        "#).exec().unwrap();
+        LADDER_RAYS.with(|n| n.set(0));
+        lua.load("assert(sensor.SensedPart == lo)").exec().unwrap();
+        let rays = LADDER_RAYS.with(|n| n.get());
+        assert!((1..=8).contains(&rays), "cast {rays} rays for a distant truss");
+        lua.load("truss.Position=Vector3.new(0,40,-3); assert(sensor.SensedPart==truss)").exec().unwrap();
     }
 
     #[test]
