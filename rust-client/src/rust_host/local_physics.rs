@@ -1434,6 +1434,7 @@ fn step_physics_method(
     }
     if !ctx.borrow().nodes.is_live(root_id) { return Ok(MultiValue::new()); }
     let boards = super::super::seats::boards(lua, ctx, root_id, filter_parts.as_ref())?;
+    let mut managers = filter_parts.as_ref().map(|_| HashSet::new());
     run_simulation(
         lua,
         ctx,
@@ -1443,8 +1444,9 @@ fn step_physics_method(
         true,
         filter_parts.as_ref(),
         boards,
+        managers.as_mut(),
     )?;
-    controller::publish(lua, ctx, root_id, true)?;
+    controller::publish(lua, ctx, root_id, true, managers.as_ref())?;
     Ok(MultiValue::new())
 }
 
@@ -1961,7 +1963,7 @@ pub(crate) fn step_auto(lua: &Lua, ctx: &world::WorldRef, elapsed: f64) -> mlua:
     }
     if !should_run {
         state_rc.borrow_mut().workspace_time += elapsed.min(MAX_AUTO_DT);
-        return controller::publish(lua, ctx, &workspace_id, false);
+        return controller::publish(lua, ctx, &workspace_id, false, None);
     }
 
     // Fraction of elapsed time advanced per active candidate. Manual steps
@@ -1976,8 +1978,9 @@ pub(crate) fn step_auto(lua: &Lua, ctx: &world::WorldRef, elapsed: f64) -> mlua:
         false,
         None,
         boards,
+        None,
     )?;
-    controller::publish(lua, ctx, &workspace_id, false)
+    controller::publish(lua, ctx, &workspace_id, false, None)
 }
 
 /// `LocalPlayer.Character` when the live session's simulator drives it, so local physics
@@ -4192,6 +4195,7 @@ fn run_simulation(
     explicit_call: bool,
     filter_parts: Option<&HashSet<String>>,
     boards: Vec<String>,
+    mut selected_managers: Option<&mut HashSet<Arc<str>>>,
 ) -> mlua::Result<()> {
     let gravity = read_gravity(ctx, world_root_id);
     let start_time = if ctx.borrow().nodes.class_name(world_root_id) == Some("Workspace") {
@@ -4224,6 +4228,20 @@ fn run_simulation(
     // Manual filters select rigid assemblies. Resolve indirect membership
     // only if a rig needs it, and walk each selected component at most once.
     let mut selected_rig_members = None;
+    let mut rig_selected = |part: &str| {
+        filter_parts.is_none_or(|filter| {
+            if filter.contains(part) {
+                return true;
+            }
+            if filter.is_empty() || !graph.incident.contains_key(part) {
+                return false;
+            }
+            selected_rig_members.get_or_insert_with(|| {
+                graph.selected_rigid_parts(filter.iter().map(String::as_str)
+                    .filter(|id| root_set.contains_key(*id)))
+            }).contains(part)
+        })
+    };
     // Passive rigs use normal part physics, but their sleeping record still
     // watches the Humanoid so enabling evaluation wakes the controller.
     let mut passive_rigs = HashMap::new();
@@ -4249,20 +4267,7 @@ fn run_simulation(
             if water_wake && !state_rc.borrow().active_roots.contains(&hrp) {
                 continue;
             }
-            let selected = filter_parts.is_none_or(|filter| {
-                if filter.contains(&hrp) {
-                    return true;
-                }
-                if filter.is_empty() || !graph.incident.contains_key(hrp.as_str()) {
-                    return false;
-                }
-                let members = selected_rig_members.get_or_insert_with(|| {
-                    graph.selected_rigid_parts(filter.iter().map(String::as_str)
-                        .filter(|id| root_set.contains_key(*id)))
-                });
-                members.contains(hrp.as_str())
-            });
-            if selected {
+            if rig_selected(&hrp) {
                 // Without automatic evaluation the rig is an ordinary assembly:
                 // no hip clearance, floor sensors, forced collision or drive.
                 // A scripted state still produces local events.
@@ -4301,7 +4306,6 @@ fn run_simulation(
         }
     }
 
-    drop(selected_rig_members);
     // Index active movers, mechanical constraints, and NoCollisionConstraints.
     let mut movers_by_part: HashMap<String, Vec<MoverSpec>> = HashMap::new();
     let mut rigid = WakePins::default();
@@ -4320,6 +4324,15 @@ fn run_simulation(
     for (id, cls) in &scan.controls {
         let cls = *cls;
         if cls == "ControllerManager" {
+            // Drive::read samples sensors. Skip unselected managers before
+            // that read, and retain the same selection for Active events.
+            if let Some(managers) = selected_managers.as_deref_mut() {
+                let Some(part) = read_ref(ctx, id, "RootPart") else { continue };
+                if !root_set.contains_key(part.as_str()) || !rig_selected(&part) {
+                    continue;
+                }
+                managers.insert(id.clone());
+            }
             if explicit_call || controller::local(ctx, id) {
                 if let Some(drive) = controller::Drive::read(lua, ctx, id)? {
                     if excluded_root != Some(drive.root.as_str()) && root_set.contains_key(drive.root.as_str()) {
@@ -4395,6 +4408,7 @@ fn run_simulation(
     let scene = sample_scene(ctx, &scan, &mut state_rc.borrow_mut());
     let sampled_epoch = ctx.borrow().nodes.epoch();
     let mut touch_candidates = Vec::<TouchCandidate>::new();
+    drop(selected_rig_members);
     let mut unanchored_candidates = Vec::<&str>::new();
     let mut passive_parts = Vec::<&DynamicPart>::new();
     let mut sparse_terrain_ids = scene.sparse.clone();

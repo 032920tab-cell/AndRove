@@ -61,7 +61,11 @@ pub(super) fn publish(
     ctx: &world::WorldRef,
     scene: &str,
     explicit: bool,
+    selected: Option<&HashSet<Arc<str>>>,
 ) -> mlua::Result<()> {
+    if selected.is_some_and(HashSet::is_empty) {
+        return Ok(());
+    }
     let ids = ctx.borrow().nodes.class_ids_unordered(&[
         "GroundController",
         "AirController",
@@ -70,8 +74,11 @@ pub(super) fn publish(
     ]);
     let mut changes = Vec::new();
     for id in ids {
-        let previous = read_bool(ctx, &id, "Active") == Some(true);
         let parent = ctx.borrow().nodes.live_parent(&id);
+        if selected.is_some_and(|ids| parent.as_deref().is_none_or(|p| !ids.contains(p))) {
+            continue;
+        }
+        let previous = read_bool(ctx, &id, "Active") == Some(true);
         let mut active = false;
         if let Some(manager) = parent.filter(|p| world::is_a(ctx, p, "ControllerManager")) {
             if !explicit && !local(ctx, &manager) {
@@ -985,6 +992,33 @@ mod checks {
             workspace:StepPhysics(.25)
             assert(p.CFrame.UpVector.Y>.999,tostring(p.CFrame.UpVector))
         "#)
+    }
+
+    #[test]
+    fn filtered_step_samples_and_publishes_only_selected_controller_assemblies() {
+        let (lua, ctx, _) = tests::setup_world(vec![]);
+        lua.load(format!("{SETUP}\n{}", r#"
+            ground, sensor, body = g, s, p
+            m.ActiveController = g
+            limb = Instance.new("Part", workspace)
+            limb.Position = p.Position
+            limb.CanCollide, limb.Massless = false, true
+            local weld = Instance.new("WeldConstraint", p)
+            weld.Part0, weld.Part1 = p, limb
+        "#)).exec().unwrap();
+        let id = |key: &str| world::instance_id(&lua.globals().get::<Value>(key).unwrap()).unwrap();
+        let (sensor, ground) = (id("sensor"), id("ground"));
+        // The Luau getters resample on demand. Inspect published state instead.
+        let sample = || (read_ref(&ctx, &sensor, "SensedPart"), read_bool(&ctx, &ground, "Active") == Some(true));
+        let before = sample();
+        lua.load("workspace:StepPhysics(.01, {workspace.Baseplate})").exec().unwrap();
+        assert_eq!(sample(), before);
+        lua.load("workspace:StepPhysics(.01, {limb})").exec().unwrap();
+        assert_eq!(sample(), (Some("floor".into()), true));
+        lua.load("sensor.SearchDistance = 1; workspace:StepPhysics(.01, {})").exec().unwrap();
+        assert_eq!(sample(), (Some("floor".into()), true));
+        lua.load("workspace:StepPhysics(.01, {body})").exec().unwrap();
+        assert_eq!(sample(), (None, false));
     }
 
     #[test]
