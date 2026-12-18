@@ -701,8 +701,13 @@ pub fn teleport_destination(
         Ok(JoinOutcome::Ready { allocation, attempts }) => return Ok((allocation, attempts)),
         Ok(JoinOutcome::Challenge { .. }) =>
             ("account_check", "Teleport requires an account check in Roblox."),
-        Ok(JoinOutcome::Rejected { status: Some(6), .. }) =>
+        Ok(JoinOutcome::Rejected { http_status: 200, status: Some(6), .. }) =>
             ("server_full", "Teleport failed because the destination server is full."),
+        Ok(JoinOutcome::Rejected { http_status: 429, .. }
+            | JoinOutcome::PendingExhausted { status: crate::allocation::JOIN_STATUS_FLOODED, .. }) =>
+            ("rate_limited", "Roblox rate limited the teleport. Try again later."),
+        Ok(JoinOutcome::Rejected { http_status: 408 | 500..=599, .. }) =>
+            ("temporarily_unavailable", "The teleport destination is temporarily unavailable."),
         Ok(JoinOutcome::Rejected { .. }) =>
             ("rejected", "Roblox rejected the teleport to the destination server."),
         Ok(JoinOutcome::PendingExhausted { .. }) =>
@@ -710,7 +715,10 @@ pub fn teleport_destination(
         Err(_) => ("request_failed", "The teleport request failed before a destination was assigned."),
         Ok(JoinOutcome::Cancelled { .. }) => unreachable!(),
     };
+    // A new worker starts at the original place, not the failed destination.
+    // Never turn an access denial or an exhausted queue into a new lobby join.
     Err(json!({"ok":false,"stage":"teleport_failed","teleport_reason":reason,
+        "game_authentication_attempted":false,"connect_retryable":matches!(reason, "temporarily_unavailable" | "server_full"),
         "error":message,"join_ready_seen":false,"player_spawned":false}))
 }
 
@@ -1011,9 +1019,16 @@ mod tests {
         for (outcome, reason) in [
             (Ok(JoinOutcome::Rejected { attempts:1, status:Some(6), http_status:200,
                 message:Some("private detail".into()) }), "server_full"),
+            (Ok(JoinOutcome::Rejected { attempts:1, status:Some(6), http_status:403,
+                message:None }), "rejected"),
+            (Ok(JoinOutcome::Rejected { attempts:1, status:Some(6), http_status:429,
+                message:None }), "rate_limited"),
+            (Ok(JoinOutcome::Rejected { attempts:1, status:None, http_status:503,
+                message:None }), "temporarily_unavailable"),
             (Ok(JoinOutcome::Rejected { attempts:1, status:None, http_status:400,
                 message:None }), "rejected"),
             (Ok(JoinOutcome::Challenge { attempts:1, http_status:403 }), "account_check"),
+            (Ok(JoinOutcome::PendingExhausted { attempts:10, http_status:200, status:13 }), "rate_limited"),
             (Ok(JoinOutcome::PendingExhausted { attempts:10, http_status:200, status:22 }), "pending"),
             (Err("private detail".into()), "request_failed"),
         ] {
@@ -1022,6 +1037,8 @@ mod tests {
             assert_eq!(report["ok"], false);
             assert_eq!(report["join_ready_seen"], false);
             assert_eq!(report["teleport_reason"], reason);
+            assert_eq!(report["game_authentication_attempted"], false);
+            assert_eq!(report["connect_retryable"], matches!(reason, "server_full" | "temporarily_unavailable"));
             assert!(!report.to_string().contains("private detail"));
         }
         for (outcome, cancelled) in [

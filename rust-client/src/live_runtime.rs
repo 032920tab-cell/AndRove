@@ -4415,15 +4415,17 @@ mod tests {
         control.execute(r#"
             local p = game:GetService("Players").LocalPlayer
             local ts = game:GetService("TeleportService")
-            local counts = {0,0}
+            local counts = {0,0,0}
             p.OnTeleport:Connect(function(state, place)
                 if state == Enum.TeleportState.Failed and place == 42 then counts[1] += 1 end
             end)
             ts.TeleportInitFailed:Connect(function(player, result, msg, place, options)
                 if player == p and result == Enum.TeleportResult.GameFull and msg == "full"
                     and place == 42 and options:IsA("TeleportOptions") then counts[2] += 1 end
+                if player == p and result == Enum.TeleportResult.Flooded
+                    and place == 42 and options:IsA("TeleportOptions") then counts[3] += 1 end
             end)
-            _G.readRefusal = function() return counts[1], counts[2] end
+            _G.readRefusal = function() return counts[1], counts[2], counts[3] end
             return "listening"
         "#.into()).unwrap();
         let observed = |values: Value| control.drain_events().iter().any(|e| {
@@ -4437,7 +4439,14 @@ mod tests {
             place: 42, result: "GameFull", message: "full".into(),
         }).unwrap();
         control.execute("task.wait(); task.wait(); return _G.readRefusal()".into()).unwrap();
-        wait("signals", &|| observed(json!([1.0,1.0])));
+        wait("signals", &|| observed(json!([1.0,1.0,0.0])));
+        let answer = crate::join_coordinator::JoinOutcome::Rejected {
+            attempts: 1, http_status: 429, status: Some(6), message: None,
+        };
+        engine.teleport_failures.try_send(crate::session_control::TeleportFailure::from_answer(
+            42, Ok(answer))).unwrap();
+        control.execute("task.wait(); task.wait(); return _G.readRefusal()".into()).unwrap();
+        wait("rate limit", &|| observed(json!([2.0,1.0,1.0])));
         assert!(control.ready());
         assert_eq!(engine.finish()["ok"], true);
     }

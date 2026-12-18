@@ -1086,8 +1086,11 @@ impl Manager {
                 } else { ConnectRetry::Default };
                 // A fresh worker would reset the hop/session budget and
                 // turn a bounded teleport chain into another lobby join.
-                if matches!(report["teleport_reason"].as_str(), Some("hop_limit" | "session_time_used")) {
-                    inst.spec.options.auto_rejoin = false;
+                // Older workers sent the reason but no explicit retry policy.
+                // Stop this generation without changing the user's launch options.
+                if matches!(report["teleport_reason"].as_str(), Some("hop_limit" | "session_time_used"
+                    | "account_check" | "rate_limited" | "rejected" | "pending")) {
+                    inst.connect_retry = ConnectRetry::Stop;
                 }
                 if stopped && inst.stopping.is_none() {
                     inst.stopping = Some(util::now_ms());
@@ -2034,6 +2037,11 @@ echo '{"kind":"finished","report":{"ok":true,"stopped_by_user":true}}'
         for (reason, ok, retry) in [
             ("session_time_used", true, false),
             ("hop_limit", false, false),
+            ("account_check", false, false),
+            ("rate_limited", false, false),
+            ("rejected", false, false),
+            ("pending", false, false),
+            ("temporarily_unavailable", false, true),
             ("request_failed", false, true),
         ] {
             let (manager, dir, id) = test_worker("IFS= read -r line");
@@ -2049,6 +2057,7 @@ echo '{"kind":"finished","report":{"ok":true,"stopped_by_user":true}}'
             }}));
             wait("worker exit", || manager.inner.lock().unwrap().instances[0].child.is_none());
             let view = manager.views().remove(0);
+            assert!(manager.inner.lock().unwrap().instances[0].spec.options.auto_rejoin);
             manager.kill_all();
             std::fs::remove_dir_all(dir).unwrap();
             assert_eq!(view.rejoin_at.is_some(), retry, "{reason}");

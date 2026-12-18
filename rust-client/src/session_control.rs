@@ -433,6 +433,20 @@ pub struct TeleportFailure {
     pub message: String,
 }
 
+impl TeleportFailure {
+    pub(crate) fn from_answer(place: u64, answer: TeleportAnswer) -> Self {
+        let report = crate::join_coordinator::teleport_destination(answer, false).err();
+        let reason = report.as_ref().and_then(|r| r["error"].as_str())
+            .unwrap_or("Teleport cancelled.");
+        let result = match report.as_ref().and_then(|r| r["teleport_reason"].as_str()) {
+            Some("server_full") => "GameFull",
+            Some("rate_limited") => "Flooded",
+            _ => "Failure",
+        };
+        Self { place, result, message: reason.to_owned() }
+    }
+}
+
 pub fn teleport_step() -> TeleportStep {
     if !TELEPORT_RESOLVER.load(std::sync::atomic::Ordering::SeqCst) {
         return TeleportStep::Leave;
@@ -449,16 +463,7 @@ pub fn teleport_step() -> TeleportStep {
             let Some((request, Some(answer))) = slot.take() else { return TeleportStep::Wait };
             TELEPORT_PENDING.store(false, std::sync::atomic::Ordering::SeqCst);
             drop(slot);
-            let report = crate::join_coordinator::teleport_destination(answer, false).err();
-            let reason = report.as_ref().and_then(|r| r["error"].as_str())
-                .unwrap_or("Teleport cancelled.");
-            let result = match report.as_ref().and_then(|r| r["teleport_reason"].as_str()) {
-                Some("server_full") => "GameFull",
-                _ => "Failure",
-            };
-            TeleportStep::Stay(TeleportFailure {
-                place: request.place_id, result, message: reason.to_owned(),
-            })
+            TeleportStep::Stay(TeleportFailure::from_answer(request.place_id, answer))
         }
     }
 }

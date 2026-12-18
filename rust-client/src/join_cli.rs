@@ -512,7 +512,7 @@ fn finish_session(ready: &mut Value, live: Value, destination_end: Option<Value>
         ready["allocation_issued"] = json!(false);
         ready["game_authentication_attempted"] = json!(false);
         ready["player_spawned"] = json!(false);
-        for key in ["ok", "stage", "error", "teleport_reason", "stopped_by_user", "join_ready_seen"] {
+        for key in ["ok", "stage", "error", "teleport_reason", "stopped_by_user", "join_ready_seen", "connect_retryable"] {
             if let Some(value) = destination.get(key) {
                 ready[key] = value.clone();
             }
@@ -642,6 +642,8 @@ mod tests {
         assert_eq!(ready["ok"], false);
         assert_eq!(ready["allocation_issued"], false);
         assert_eq!(ready["stage"], "teleport_failed");
+        assert_eq!(ready["connect_retryable"], false);
+        assert_eq!(ready["game_authentication_attempted"], false);
         assert_eq!(ready["player_spawned"], false);
         assert_eq!(ready["previous_session"]["player_spawned"], true);
         assert!(ready.get("live_session").is_none());
