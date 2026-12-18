@@ -75,6 +75,8 @@ pub(super) fn bind(
     if ctx.borrow().nodes.server_owned(part) == Some(false)
         && read_bool(ctx, part, "Anchored") == Some(false)
         && !world::is_a(ctx, part, "Terrain")
+        && ctx.borrow().services.get("Workspace")
+            .is_some_and(|ws| in_world_root(&ctx.borrow(), part, ws))
     {
         let state = ensure_state(lua);
         let mut state = state.borrow_mut();
@@ -88,7 +90,7 @@ pub(super) fn bind(
 }
 
 fn in_workspace(ctx: &world::WorldRef, part: &str) -> bool {
-    joint_graph::world_root(ctx, part).is_some_and(|id| world::is_a(ctx, &id, "Workspace"))
+    ctx.borrow().services.get("Workspace").is_some_and(|ws| world::is_inside(ctx, part, ws))
 }
 
 struct Patch {
@@ -230,8 +232,14 @@ impl Face {
 
 impl Frame {
     pub(super) fn new(lua: &Lua, ctx: &world::WorldRef, root: &str) -> Option<Box<Self>> {
-        let watched = signals::observed_ids(lua, ctx, &[SIGNAL]).remove(SIGNAL)?;
-        if !world::is_a(ctx, root, "Workspace") {
+        let mut watched = signals::observed_ids(lua, ctx, &[SIGNAL]).remove(SIGNAL)?;
+        if !world::is_a(ctx, root, "Workspace") && !in_workspace(ctx, root) {
+            return None;
+        }
+        // Subscriptions follow Workspace ancestry, but contact sets and
+        // timestamps belong only to the nearest simulated WorldRoot.
+        watched.retain(|id| in_world_root(&ctx.borrow(), id, root));
+        if watched.is_empty() {
             return None;
         }
         Some(Box::new(Self {

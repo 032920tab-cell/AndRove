@@ -13595,6 +13595,48 @@ mod tests {
     }
 
     #[test]
+    fn collision_summaries_follow_nested_world_membership_and_clock() {
+        let (lua, _, sched) = setup_world(vec![]);
+        lua.load(r#"
+            preview = Instance.new("WorldModel")
+            local floor = Instance.new("Part", preview)
+            floor.Anchored = true
+            floor.Size = Vector3.new(20,2,20)
+            floor.Position = -Vector3.yAxis
+            local box = Instance.new("Part", preview)
+            box.Size = Vector3.one*2
+            box.Position = Vector3.yAxis
+            box.CanTouch = false
+            hits = {}
+            local function report(rows)
+                assert(rows[1].Part0 == box and rows[1].Part1 == floor)
+                table.insert(hits, rows[1].Time)
+            end
+            assert(not pcall(function() box:BindToCollisionSummaries(report) end))
+            preview.Parent = Instance.new("Folder", workspace)
+            box:BindToCollisionSummaries(report)
+            workspace:StepPhysics(.5)
+            preview:StepPhysics(.01)
+            preview:StepPhysics(.01)
+            preview.Parent = nil
+            preview:StepPhysics(.01)
+            preview.Parent = workspace
+            preview:StepPhysics(.01)
+        "#).exec().unwrap();
+        let report = scheduler::step(&lua, &sched, Instant::now(), Duration::from_millis(50));
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        lua.load(r#"
+            assert(#hits == 3, table.concat(hits, ","))
+            -- A resting face can be sampled at the start of the sweep.
+            -- Verify the elapsed clock, independent of that contact phase.
+            assert(hits[1] >= 0 and hits[1] <= .01)
+            for i, elapsed in {0,.01,.03} do
+                assert(math.abs(hits[i]-hits[1]-elapsed) < 1e-6, table.concat(hits, ","))
+            end
+        "#).exec().unwrap();
+    }
+
+    #[test]
     fn collision_summaries_batch_reciprocal_contacts_ignore_sensors_and_disconnect() {
         let (lua,_world,sched)=setup_world(vec![]);
         lua.load(r#"
