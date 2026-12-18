@@ -146,7 +146,7 @@ struct Action {
     id: u64,
     play: bool,
 }
-// Only scheduled transitions need a timeline. Keep transport coordinates,
+// Only scheduled transitions and natural ends need a timeline. Keep transport coordinates,
 // not PCM, for the analyzer's 100 ms incremental replay horizon.
 struct Span {
     start: f64,
@@ -159,8 +159,25 @@ struct Timeline {
     position: f64,
     spans: std::collections::VecDeque<Span>,
 }
+impl Timeline {
+    fn close(&mut self, end: f64) {
+        if end <= self.since {
+            return;
+        }
+        if self.spans.len() == 512 {
+            self.spans.pop_front();
+        }
+        self.spans.push_back(Span {
+            start: self.since,
+            end,
+            position: self.position,
+        });
+    }
+}
 #[derive(Default)]
 struct Player {
+    // Mixer time of the first sample following a seek or scheduled start.
+    audible_since: f64,
     timeline: Option<Box<Timeline>>,
     uri: String,
     position: f64,
@@ -238,23 +255,39 @@ impl Player {
                 position: self.position,
                 ..Default::default()
             }));
-            if self.playing && len > 0. && self.speed > 0. && instant > history.since {
-                if history.spans.len() == 512 {
-                    history.spans.pop_front();
-                }
-                history.spans.push_back(Span {
-                    start: history.since,
-                    end: instant,
-                    position: history.position,
-                });
+            if self.playing && len > 0. && self.speed > 0. {
+                history.close(instant);
             }
             history.since = instant;
             self.advance(instant - at, len, events);
             self.command(action.play, len);
+            self.audible_since = instant;
             self.timeline.as_mut().unwrap().position = self.position;
             at = instant;
         }
+        let was_playing = self.playing;
+        let before = self.position;
         self.advance(end - at, len, events);
+        if was_playing && !self.playing && self.speed > 0. {
+            // An Ended event may land between samples. Include the final
+            // playable sample and keep silence after it, even on a long tick.
+            let begin = self.bounds(len).0[0];
+            let finish = at + (self.position - before.max(begin)).max(0.) / self.speed;
+            if finish > end - 0.1 {
+                let history = self.timeline.get_or_insert_with(|| {
+                    // Backfill earlier ticks for a continuously playing sound.
+                    // The playback-region check discards samples before begin.
+                    let since = (end - 0.1).max(self.audible_since);
+                    Box::new(Timeline {
+                        since,
+                        position: before.max(begin) + (since - at) * self.speed,
+                        ..Default::default()
+                    })
+                });
+                history.close((finish * RATE).ceil() / RATE);
+                history.since = finish;
+            }
+        }
         if let Some(history) = &mut self.timeline {
             while history.spans.front().is_some_and(|span| span.end <= end - 0.1) {
                 history.spans.pop_front();
@@ -374,7 +407,10 @@ pub(super) fn ensure(lua: &Lua, ctx: &WorldRef, id: &str, force: bool, analysis:
         entering = flag(ctx, id, "AutoPlay", false)
             && ctx.borrow().nodes.get(id).is_some_and(|n| !n.server_owned);
     }
-    p.playing |= entering;
+    if entering && !p.playing {
+        p.audible_since = now;
+        p.playing = true;
+    }
     p.requested |= force || p.playing || flag(ctx, id, "AutoLoad", true);
     if !uri.is_empty() && p.requested {
         let asset = m.assets.entry(uri.clone()).or_default();
@@ -533,6 +569,7 @@ fn setter(lua: &Lua, ctx: &WorldRef, id: &str, key: &str, value: Value) -> mlua:
     }
     ensure(lua, ctx, id, false, false)?;
     let mut store = ensure_store(lua);
+    let now = clock(store.clock);
     let mixer = store.mixer.as_mut().unwrap();
     mixer.invalidate_windows();
     let p = mixer.players.get_mut(id).unwrap();
@@ -540,6 +577,7 @@ fn setter(lua: &Lua, ctx: &WorldRef, id: &str, key: &str, value: Value) -> mlua:
         p.timeline = None;
     }
     if key == "TimePosition" {
+        p.audible_since = now;
         p.position = raw.as_f64().unwrap();
     }
     p.settings(ctx, id);
@@ -767,6 +805,7 @@ pub(super) fn step(lua: &Lua, ctx: &WorldRef, elapsed: f64) -> mlua::Result<()> 
             notices.push((id.clone(), "TimeLength", true));
             notices.push((id.clone(), "IsReady", true));
             if p.playing {
+                p.audible_since = start;
                 p.command(true, len);
             }
         }

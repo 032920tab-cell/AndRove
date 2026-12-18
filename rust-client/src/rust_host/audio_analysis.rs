@@ -562,7 +562,8 @@ fn mix(
                     }
                     return Ok(());
                 }
-                for (i, sample) in dest.iter_mut().enumerate() {
+                let skip = ((p.audible_since * RATE).round() - first).clamp(0., len as f64) as usize;
+                for (i, sample) in dest.iter_mut().enumerate().skip(skip) {
                     let mut at = p.position - ((len - i) as f64 / RATE) * p.speed;
                     if p.looping && p.loops > 0 && at < lo {
                         at = lo + (at - lo).rem_euclid(hi - lo);

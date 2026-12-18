@@ -1325,6 +1325,63 @@ fn recording_roundtrips_pcm_and_rejects_upstream_device_input() {
 }
 
 #[test]
+fn analyzer_never_backfills_before_a_seeked_start() {
+    let (lua,ctx,_) = setup();
+    super::super::step(&lua,&ctx,0.5).unwrap();
+    lua.load(r#"
+        meter=Instance.new("AudioAnalyzer",audio)
+        local w=Instance.new("Wire",audio)
+        w.SourceInstance,w.TargetInstance=p,meter
+        p.TimePosition=1-256/48000
+        p:Play()
+    "#).exec().unwrap();
+    for frames in [128,256] {
+        super::super::step(&lua,&ctx,frames as f64/RATE).unwrap();
+        let rms=lua.load("return meter.RmsLevel").eval::<f64>().unwrap();
+        let expected=(frames as f64/1024./8.).sqrt();
+        assert!((rms-expected).abs()<0.001, "{rms} vs {expected}");
+    }
+}
+
+#[test]
+fn analyzer_preserves_natural_end_and_scheduled_restart_samples() {
+    for scheduled in [false, true] {
+        let (lua,ctx,_) = setup();
+        lua.load(r#"
+            rec=Instance.new("AudioRecorder",audio)
+            meter=Instance.new("AudioAnalyzer",audio)
+            for _,node in {rec,meter} do
+                local w=Instance.new("Wire",audio)
+                w.SourceInstance,w.TargetInstance=p,node
+            end
+            p.PlaybackRegion=NumberRange.new(.25,.2578125)
+            p:Play()
+            rec:RecordAsync()
+        "#).exec().unwrap();
+        if scheduled {
+            lua.load("p:Play(audio:GetMixerTime()+512/48000)").exec().unwrap();
+        }
+        for frames in [128,256,640,256,768] {
+            super::super::step(&lua,&ctx,frames as f64/RATE).unwrap();
+            let rms=lua.load("return meter.RmsLevel").eval::<f64>().unwrap();
+            let mut checked=false;
+            recording::visit_samples(&lua,|pcm| {
+                let window=&pcm.samples[pcm.samples.len().saturating_sub(1024)..];
+                let energy=window.iter().map(|v| (*v as f64/32768.).powi(2)).sum::<f64>();
+                let expected=(energy/1024.).sqrt();
+                assert!((rms-expected).abs()<0.0001,
+                    "scheduled={scheduled}, sample {}: {rms} vs {expected}", pcm.samples.len());
+                checked=true;
+            });
+            assert!(checked);
+        }
+        lua.load("assert(not p.IsPlaying and p.TimePosition==.2578125)").exec().unwrap();
+        super::super::step(&lua,&ctx,0.11).unwrap();
+        assert!(ensure_store(&lua).mixer.as_ref().unwrap().players.values().all(|p| p.timeline.is_none()));
+    }
+}
+
+#[test]
 fn scheduled_loop_meter_matches_recording_across_ticks() {
     let (lua,ctx,_) = setup();
     lua.load(r#"
