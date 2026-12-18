@@ -3197,7 +3197,7 @@ fn distance(a: [f64; 3], b: [f64; 3]) -> f32 {
 #[derive(Clone)]
 pub(crate) struct NavigationWaypoint {
     pub position: [f64; 3],
-    pub action: String,
+    pub action: &'static str,
     pub label: String,
 }
 
@@ -3225,7 +3225,11 @@ pub(crate) fn navigation_compute(
         .into_iter()
         .map(|waypoint| NavigationWaypoint {
             position: waypoint.position,
-            action: if waypoint.action == ACTION_JUMP { "Jump" } else { "Walk" }.into(),
+            action: match waypoint.action {
+                ACTION_JUMP => "Jump",
+                ACTION_CUSTOM => "Custom",
+                _ => "Walk",
+            },
             label: String::from_utf8_lossy(&waypoint.label).into_owned(),
         })
         .collect();
@@ -4303,7 +4307,7 @@ fn navigation_find_path_method(
     for (index, waypoint) in computed.into_iter().enumerate() {
         let row = lua.create_table()?;
         row.set("position", super::values::from_json(lua, &json!({"$vector3":waypoint.position}))?)?;
-        row.set("action", Value::UserData(enums::enum_item(lua, "PathWaypointAction", &waypoint.action)?))?;
+        row.set("action", Value::UserData(enums::enum_item(lua, "PathWaypointAction", waypoint.action)?))?;
         row.set("label", waypoint.label)?;
         waypoints.set(index + 1, row)?;
     }

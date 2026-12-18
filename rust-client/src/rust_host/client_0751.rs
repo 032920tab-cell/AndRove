@@ -749,7 +749,10 @@ fn follower_update(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlu
         if let Some((path_status, waypoints)) = computed {
             if path_status == "Success" && !waypoints.is_empty() {
                 follower.waypoints = waypoints;
-                follower.index = usize::from(follower.waypoints.len() > 1);
+                // Actions describe the outgoing edge. Skip an ordinary start
+                // point, but keep a jump or link that begins at the origin.
+                follower.index = usize::from(follower.waypoints.len() > 1
+                    && follower.waypoints[0].action == "Walk");
             } else {
                 follower.waypoints.clear();
                 follower.index = 0;
@@ -827,7 +830,7 @@ fn follower_next_waypoint(
 fn follower_waypoint_value(lua: &Lua, waypoint: &NavigationWaypoint) -> mlua::Result<Value> {
     let table = lua.create_table()?;
     table.set("position", lua_vec3(lua, waypoint.position)?)?;
-    table.set("action", enum_value(lua, "PathWaypointAction", &waypoint.action, if waypoint.action == "Jump" { 1 } else { 0 })?)?;
+    table.set("action", super::enums::enum_item(lua, "PathWaypointAction", waypoint.action)?)?;
     table.set("label", waypoint.label.as_str())?;
     Ok(Value::Table(table))
 }
@@ -863,7 +866,8 @@ fn follower_enter_link(
     _: MultiValue,
 ) -> mlua::Result<MultiValue> {
     let linked = state(lua).borrow().followers.get(id).is_some_and(|follower| {
-        follower.waypoints.get(follower.index).is_some_and(|waypoint| waypoint.action == "Jump")
+        follower.waypoints.get(follower.index)
+            .is_some_and(|waypoint| matches!(waypoint.action, "Jump" | "Custom"))
     });
     if linked {
         follower_status(lua, ctx, id, 3)?;
@@ -2200,6 +2204,43 @@ mod tests {
             local names = {}
             for _, problem in ipairs(problems) do names[problem.Name] = true end
             assert(names.HasHumanoid and names.PartNotAnchored and names.CsgMissingAssetId)
+        "#).exec().unwrap();
+    }
+
+    #[test]
+    fn navigation_preserves_custom_links_at_the_start_of_a_route() {
+        let (lua, _) = setup();
+        lua.load(r#"
+            local service = game:GetService("NavigationService")
+            local function stop(y)
+                local part = Instance.new("Part", workspace)
+                part.Anchored = true
+                part.Size, part.Position = Vector3.new(18,2,18), Vector3.new(0,y-1,0)
+                local a = Instance.new("Attachment", part)
+                a.Position = Vector3.yAxis
+                return a
+            end
+            local low, high = stop(0), stop(24)
+            local link = Instance.new("PathfindingLink", workspace)
+            link.Attachment0, link.Attachment1, link.Label = low, high, "Lift"
+            local options = {AgentCanJump=false}
+            local start, goal = low.WorldPosition, high.WorldPosition
+            local route = service:FindPathAsync(start, goal, options)
+            assert(route.status == Enum.PathStatus.Success and #route.waypoints == 2)
+            local function check(w)
+                assert(w.action == Enum.PathWaypointAction.Custom, tostring(w.action))
+                assert(w.label == "Lift" and w.position == start)
+            end
+            check(route.waypoints[1])
+            local follower = service:CreatePathFollower(options)
+            follower:SetDestination(goal)
+            follower:Update(start)
+            assert(follower:EnterLink() and follower.Status.Name == "TraversingLink")
+            check(follower:GetNextWaypoint())
+            follower:ExitLink()
+            assert(not follower:EnterLink())
+            assert(follower:GetNextPosition() == goal)
+            assert(follower:GetNextWaypoint().action == Enum.PathWaypointAction.Walk)
         "#).exec().unwrap();
     }
 
