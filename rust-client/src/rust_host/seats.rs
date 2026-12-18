@@ -106,10 +106,25 @@ pub(super) fn boards(
     if ctx.borrow().nodes.static_class_count(&["SkateboardPlatform"]) == 0 {
         return Ok(equipped);
     }
-    let detached = retire_mount(lua, ctx, root, filter)?;
+    // Sample membership before mount retirement can split the assembly.
+    // Automatic steps have no filter and need no graph lookup.
+    let graph = if filter.is_some_and(|parts| !parts.is_empty()) {
+        Some(super::joint_graph::Graph::build(ctx, super::joint_graph::Scope::Rigid)?)
+    } else {
+        None
+    };
+    let connected = std::cell::OnceCell::new();
+    let selected = |id: &str| {
+        filter.is_none_or(|parts| parts.contains(id) || graph.as_ref().is_some_and(|graph| {
+            graph.incident.contains_key(id) && connected.get_or_init(|| {
+                graph.selected_rigid_parts(parts.iter().map(String::as_str))
+            }).contains(id)
+        }))
+    };
+    let detached = retire_mount(lua, ctx, root, &selected)?;
     let boards = ctx.borrow().nodes.class_ids("SkateboardPlatform");
     for board in boards {
-        if detached.as_ref() != Some(&board) && (filter.is_some_and(|parts| !parts.contains(&board))
+        if detached.as_ref() != Some(&board) && (!selected(&board)
             || super::joint_graph::world_root(ctx, &board).as_deref() != Some(root)
         ) {
             continue;
@@ -397,13 +412,13 @@ pub(super) fn board_mount(lua: &Lua, ctx: &WorldRef, mount: Mount) {
 }
 
 fn retire_mount(
-    lua: &Lua, ctx: &WorldRef, root: &str, filter: Option<&std::collections::HashSet<String>>,
+    lua: &Lua, ctx: &WorldRef, root: &str, selected: &impl Fn(&str) -> bool,
 ) -> mlua::Result<Option<String>> {
     let stale = {
         let Some(state) = lua.app_data_ref::<LocalSeating>() else { return Ok(None) };
         let Some(m) = state.board_mount.as_ref() else { return Ok(None) };
         if state.world != ctx.borrow().uid || m.root != root
-            || filter.is_some_and(|parts| !parts.contains(&m.board) && !parts.contains(&m.part))
+            || (!selected(&m.board) && !selected(&m.part))
         {
             return Ok(None);
         }

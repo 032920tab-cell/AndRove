@@ -4257,17 +4257,8 @@ fn run_simulation(
                     return false;
                 }
                 let members = selected_rig_members.get_or_insert_with(|| {
-                    let mut seen = HashSet::default();
-                    let mut members = HashSet::<&str, foldhash::fast::RandomState>::default();
-                    let mut connected = Vec::new();
-                    for part in filter {
-                        if root_set.contains_key(part.as_str())
-                            && graph.connected_into(part, &mut seen, &mut connected).is_ok()
-                        {
-                            members.extend(connected.iter().copied());
-                        }
-                    }
-                    members
+                    graph.selected_rigid_parts(filter.iter().map(String::as_str)
+                        .filter(|id| root_set.contains_key(*id)))
                 });
                 members.contains(hrp.as_str())
             });

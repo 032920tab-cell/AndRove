@@ -525,6 +525,45 @@ fn skateboard_tracks_turntable_spin_and_releases_in_air() -> Result<()> {
 }
 
 #[test]
+fn filtered_skateboard_drive_follows_the_mounted_rigid_assembly() -> Result<()> {
+    let (lua, _w) = setup()?;
+    lua.load(r#"
+        local floor = Instance.new("Part", workspace)
+        floor.Anchored = true
+        floor.Size = Vector3.new(100,2,100)
+        floor.Position = Vector3.new(0,48,0)
+        local board = Instance.new("SkateboardPlatform", workspace)
+        board.Size = Vector3.new(2,2,4)
+        board.Position = Vector3.new(0,50,0)
+        local model = Instance.new("Model", workspace)
+        local h = Instance.new("Humanoid", model)
+        h.EvaluateStateMachine = false
+        local root = Instance.new("Part", model)
+        root.Name = "HumanoidRootPart"
+        root.Position = board.Position
+        root.CanCollide = false
+        local motor = Instance.new("Motor6D", board)
+        motor.Part0, motor.Part1 = board, root
+        local limb = Instance.new("Part", model)
+        limb.Position = root.Position
+        limb.CanCollide, limb.Massless = false, true
+        local weld = Instance.new("WeldConstraint", root)
+        weld.Part0, weld.Part1 = root, limb
+        board.Throttle, board.Steer = 1, 1
+        workspace:StepPhysics(1/15, {floor})
+        assert(not board.Controller and board.Throttle == 1 and board.Steer == 1)
+        workspace:StepPhysics(1/15, {limb})
+        assert(board.Controller and board.ControllingHumanoid == h, "missing rider")
+        assert(board.AssemblyLinearVelocity.Z < -1 and board.AssemblyAngularVelocity.Y < 0)
+        assert(board.Throttle == 0 and board.Steer == 0)
+        weld.Enabled = false
+        board.Throttle = -1
+        workspace:StepPhysics(1/15, {limb})
+        assert(board.Throttle == -1)
+    "#).exec()
+}
+
+#[test]
 fn skateboard_steering_reverses_when_backing_up() -> Result<()> {
     let (lua, _w) = setup()?;
     lua.load(r#"

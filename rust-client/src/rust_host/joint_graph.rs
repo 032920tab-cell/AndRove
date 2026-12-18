@@ -1389,6 +1389,21 @@ impl Graph {
         Ok(parts)
     }
 
+    /// Expand a manual step's selected parts through active rigid edges.
+    /// Direct IDs are tested separately by callers, including isolated parts.
+    pub(crate) fn selected_rigid_parts<'a>(
+        &'a self,
+        parts: impl Iterator<Item = &'a str>,
+    ) -> HashSet<&'a str, foldhash::fast::RandomState> {
+        let mut seen = HashSet::default();
+        let mut connected = Vec::new();
+        for part in parts {
+            // Failed walks roll back their own entries in seen.
+            let _ = self.connected_into(part, &mut seen, &mut connected);
+        }
+        seen
+    }
+
     pub(crate) fn connected_into<'a>(
         &'a self,
         id: &'a str,
