@@ -60,6 +60,26 @@ fn roots(c: &[f64], out: &mut [f64; 4]) -> usize {
     count
 }
 
+// Pure vertical travel intersects a sphere at two fixed heights, even
+// when the attachment starts off-axis. Solve for both in constant time.
+fn vertical_crossing(delta: [f64; 3], travel: f64, drop: f64, radius: f64) -> Option<f64> {
+    let height2 = radius * radius - (delta[0] * delta[0] + delta[2] * delta[2]);
+    if height2 <= 0. { return None; }
+    let height = height2.sqrt();
+    let mut first = 1.;
+    for target in [height, -height] {
+        let gap = delta[1] - target;
+        let disc = travel * travel - 4. * drop * gap;
+        if disc <= 0. { continue; }
+        // Use the product of roots for the near hit to avoid cancellation.
+        let q = -0.5 * (travel + disc.sqrt().copysign(travel));
+        for t in [q / drop, gap / q] {
+            if t > 0. && t < first { first = t; }
+        }
+    }
+    (first < 1.).then_some(first)
+}
+
 fn accelerated_stop(delta: [f64;3], velocity: [f64;3], drop: f64, dt: f64,
     min: f64, max: f64) -> Option<f64> {
     let travel = scale3(velocity, dt);
@@ -68,6 +88,9 @@ fn accelerated_stop(delta: [f64;3], velocity: [f64;3], drop: f64, dt: f64,
     if distance + reach < max && (min <= 0. || distance - reach > min) { return None; }
     // |delta + travel*t + Y*drop*t²|² = radius².
     let hit = |radius: f64| {
+        if travel[0] == 0. && travel[2] == 0. && drop != 0. {
+            return vertical_crossing(delta, travel[1], drop, radius).map(|t| t * dt);
+        }
         let c = [dot3(delta, delta) - radius*radius, 2.*dot3(delta, travel),
             dot3(travel, travel) + 2.*delta[1]*drop, 2.*travel[1]*drop, drop*drop];
         let mut times = [0.; 4];
@@ -84,6 +107,18 @@ fn accelerated_stop(delta: [f64;3], velocity: [f64;3], drop: f64, dt: f64,
         (Some(a), Some(b)) => Some(a.min(b)),
         _ => outer.or(inner),
     }
+}
+
+#[test]
+fn vertical_crossing_checks_both_heights_and_skips_tangencies() {
+    // At a horizontal offset of 3 the radius-5 boundary lies at y=±4.
+    for sign in [-1., 1.] {
+        let start = [3., 2. * sign, 0.];
+        let t = vertical_crossing(start, -8. * sign, -8. * sign, 5.).unwrap();
+        assert!((t - 0.5).abs() < 1e-12);
+        assert_eq!(vertical_crossing(start, 8. * sign, -8. * sign, 5.), None);
+    }
+    assert_eq!(vertical_crossing([3., 4., 0.], -2., 4., 5.), Some(0.5));
 }
 
 #[test]
