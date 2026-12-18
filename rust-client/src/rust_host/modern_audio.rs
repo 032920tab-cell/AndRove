@@ -341,6 +341,12 @@ pub(super) fn storage_bytes(lua: &Lua, mixer: Option<&Mixer>) -> usize {
 }
 
 impl Mixer {
+    fn transport(&self, id: &str) -> (bool, f64, f64) {
+        let Some(player) = self.players.get(id) else { return Default::default() };
+        let length = self.assets.get(&player.uri).map_or(0., |a| a.duration);
+        (player.active(), player.position, length)
+    }
+
     fn invalidate_windows(&mut self) {
         self.window = None;
         for cursor in &mut self.dynamics {
@@ -549,6 +555,11 @@ fn setter(lua: &Lua, ctx: &WorldRef, id: &str, key: &str, value: Value) -> mlua:
         _ => return Err(err(format!("AudioPlayer.{key} is read-only"))),
     };
     let asset = matches!(key, "Asset" | "AssetId" | "AudioContent");
+    // Asset listeners may read the player and refresh its mixer entry
+    // during the write. Capture transport before any callbacks can run.
+    let previous = asset.then(|| {
+        ensure_store(lua).mixer.as_ref().map(|m| m.transport(id)).unwrap_or_default()
+    });
     if asset {
         let address = reflection::as_address(raw.clone());
         world::set_property(lua, ctx, id, "Asset", address.clone())?;
@@ -581,6 +592,31 @@ fn setter(lua: &Lua, ctx: &WorldRef, id: &str, key: &str, value: Value) -> mlua:
         p.position = raw.as_f64().unwrap();
     }
     p.settings(ctx, id);
+    if let Some((playing, position, length)) = previous {
+        let (active, _, duration) = mixer.transport(id);
+        if duration > 0. && !mixer.players[id].ready {
+            // A cached asset is ready synchronously. Consume that transition
+            // here so the next mixer update cannot announce it a second time.
+            let player = mixer.players.get_mut(id).unwrap();
+            player.ready = true;
+            if player.playing {
+                player.audible_since = now;
+                player.command(true, duration);
+            }
+        }
+        let at = mixer.players[id].position;
+        drop(store);
+        for (name, changed) in [
+            ("IsPlaying", playing != active),
+            ("TimePosition", position != at),
+            ("TimeLength", length != duration),
+            ("IsReady", (length > 0.) != (duration > 0.)),
+        ] {
+            if changed && ctx.borrow().nodes.is_live(id) {
+                world::emit_property_changed_direct(lua, ctx, id, name)?;
+            }
+        }
+    }
     Ok(true)
 }
 

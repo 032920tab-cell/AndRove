@@ -153,6 +153,43 @@ fn luau_transport_regions_cancel_and_asset_replacement() {
 }
 
 #[test]
+fn asset_replacement_notifies_transport_changes_once_across_aliases() {
+    let (lua,ctx,scheduler)=setup();
+    lua.load(r#"
+        keep=Instance.new("AudioPlayer",audio)
+        keep.Asset=p.Asset
+        assert(keep.IsReady)
+        p:Play()
+    "#).exec().unwrap();
+    super::super::step(&lua,&ctx,0.1).unwrap();
+    pump(&lua,&scheduler);
+    lua.load(r#"
+        seen={}
+        for _,key in {"IsReady","IsPlaying","TimeLength","TimePosition"} do
+            seen[key]=0
+            p:GetPropertyChangedSignal(key):Connect(function() seen[key]+=1 end)
+        end
+        p.AssetId=""
+        assert(not p.IsReady and not p.IsPlaying and p.TimeLength==0 and p.TimePosition==0)
+    "#).exec().unwrap();
+    pump(&lua,&scheduler);
+    lua.load(r#"
+        for key,count in seen do assert(count==1,key..":"..count) end
+        p.AudioContent=Content.fromUri(keep.Asset)
+        assert(p.IsReady and p.TimeLength==1 and not p.IsPlaying)
+        p.Asset=keep.Asset
+    "#).exec().unwrap();
+    pump(&lua,&scheduler);
+    lua.load("assert(seen.IsReady==2 and seen.TimeLength==2)").exec().unwrap();
+    super::super::step(&lua,&ctx,0.01).unwrap();
+    pump(&lua,&scheduler);
+    lua.load(r#"
+        assert(seen.IsPlaying==1 and seen.TimePosition==1)
+        assert(seen.IsReady==2 and seen.TimeLength==2)
+    "#).exec().unwrap();
+}
+
+#[test]
 fn idle_audio_drops_samples_and_the_last_destroyed_player_releases_the_cache() {
     let (lua, ctx, _) = setup();
     let bytes = || lua.load("return stats():GetMemoryUsageMbForTag('Sounds')*1048576")
