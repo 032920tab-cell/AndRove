@@ -108,18 +108,18 @@ pub(super) struct Counts {
     liquid: u32,
     pure: u32,
     slabs: std::cell::OnceCell<Option<Box<[box_cut::Slab]>>>,
-    disk: RefCell<Option<Box<DiskRegion>>>,
+    disks: RefCell<Vec<DiskRegion>>,
 }
 
 impl Counts {
     pub(super) fn add(&mut self, v: Voxel) {
-        if layer(v).is_some() { self.slabs.take(); self.disk.get_mut().take(); }
+        if layer(v).is_some() { self.slabs.take(); self.disks.get_mut().clear(); }
         self.liquid += u32::from(v.material == MATERIAL_WATER || v.liquid != 0);
         self.pure += u32::from(v.material == MATERIAL_WATER);
     }
 
     pub(super) fn remove(&mut self, v: Voxel) {
-        if layer(v).is_some() { self.slabs.take(); self.disk.get_mut().take(); }
+        if layer(v).is_some() { self.slabs.take(); self.disks.get_mut().clear(); }
         self.liquid -= u32::from(v.material == MATERIAL_WATER || v.liquid != 0);
         self.pure -= u32::from(v.material == MATERIAL_WATER);
     }
@@ -446,7 +446,7 @@ fn local_slabs(grid: &TerrainGrid) -> Option<&[box_cut::Slab]> {
     }).as_deref()
 }
 
-fn local_runs(grid: &TerrainGrid, include: impl Fn(Vector, Vector) -> bool) -> Option<Vec<box_cut::Slab>> {
+fn local_runs(grid: &TerrainGrid, include: impl Fn(&mut Vector, &mut Vector) -> bool) -> Option<Vec<box_cut::Slab>> {
     let mut runs = Vec::new();
     for (&[x, y, z], &voxel) in &grid.cells {
         let Some((base, top)) = layer(voxel) else { continue };
@@ -457,9 +457,9 @@ fn local_runs(grid: &TerrainGrid, include: impl Fn(Vector, Vector) -> bool) -> O
             end = next;
         }
         let [a, b, c] = [x, y, z].map(|v| f64::from(v) * CELL_SIZE);
-        let low = [a, b + base, c];
-        let high = [a + CELL_SIZE, b + top, (f64::from(end) + 1.) * CELL_SIZE];
-        if !include(low, high) { continue; }
+        let mut low = [a, b + base, c];
+        let mut high = [a + CELL_SIZE, b + top, (f64::from(end) + 1.) * CELL_SIZE];
+        if !include(&mut low, &mut high) { continue; }
         if runs.len() == 8192 { return None; }
         runs.push((low, high, 1.));
     }
@@ -474,38 +474,92 @@ fn disk_slabs(grid: &TerrainGrid, min: Vector, max: Vector) -> Option<std::rc::R
     let radius = (max[0]-min[0]).max(max[2]-min[2])*0.5 + 1e-7;
     let bottom = min[1] - 1e-7;
     let top = max[1] + CELL_SIZE + 1e-7;
-    let mut cache = grid.water.disk.borrow_mut();
-    if let Some(old) = cache.as_ref() {
+    let mut cache = grid.water.disks.borrow_mut();
+    if let Some(hit) = cache.iter().rposition(|old| {
         if old.slabs.is_some() {
             let clearance = old.radius - radius;
             let dx = center[0] - old.center[0];
             let dz = center[1] - old.center[1];
-            if bottom >= old.bottom && top <= old.top && clearance >= 0.
+            bottom >= old.bottom && top <= old.top && clearance >= 0.
                 && dx*dx + dz*dz <= clearance*clearance
-            {
-                return old.slabs.clone();
-            }
-        } else if old.center == center && old.radius == radius && old.bottom == bottom && old.top == top {
-            return None;
+        } else {
+            old.center == center && old.radius == radius && old.bottom == bottom && old.top == top
         }
+    }) {
+        cache[hit..].rotate_left(1);
+        return cache.last().unwrap().slabs.clone();
     }
     // Cache nearby cells too, but still clip against the exact current
     // body at use time. Never let padding alone exhaust the slab budget.
     let collect = |margin: f64| local_runs(grid, |a,b| {
+        if b[1] < bottom - margin || a[1] > top + margin { return false; }
         let dx = (a[0]-center[0]).max(center[0]-b[0]).max(0.);
         let dz = (a[2]-center[1]).max(center[1]-b[2]).max(0.);
-        b[1] >= bottom - margin && a[1] <= top + margin
-            && dx*dx + dz*dz <= (radius + margin).powi(2)
+        let rr = (radius + margin).powi(2);
+        if dx*dx + dz*dz > rr { return false; }
+        // Trim ragged ends outside the disk to whole cell boundaries.
+        // Otherwise differences beyond the rim prevent adjacent rows
+        // from merging and a flat pool consumes hundreds of slots.
+        let reach = (rr - dx*dx).max(0.).sqrt();
+        a[2] = a[2].max(((center[1] - reach) / CELL_SIZE).floor() * CELL_SIZE);
+        b[2] = b[2].min(((center[1] + reach) / CELL_SIZE).ceil() * CELL_SIZE);
+        b[2] > a[2]
     }).filter(|runs| runs.len() <= 512);
     let mut margin = CELL_SIZE * 0.25;
-    let slabs = collect(margin).or_else(|| {
+    let slabs: Option<std::rc::Rc<[box_cut::Slab]>> = collect(margin).or_else(|| {
         margin = 0.;
         collect(0.)
     }).map(std::rc::Rc::from);
-    *cache = Some(Box::new(DiskRegion {
+    // Keep recently used regions at the end. Even empty and failed
+    // queries consume an entry, and all bodies share one slab budget.
+    let mut remaining = 512 - slabs.as_ref().map_or(0, |s| s.len());
+    let mut keep = 0;
+    for region in cache.iter().rev().take(7) {
+        let count = region.slabs.as_ref().map_or(0, |s| s.len());
+        if count > remaining { break; }
+        remaining -= count;
+        keep += 1;
+    }
+    let drop_count = cache.len() - keep;
+    cache.drain(..drop_count);
+    cache.push(DiskRegion {
         center, radius: radius + margin, bottom: bottom - margin, top: top + margin, slabs: slabs.clone(),
-    }));
+    });
     slabs
+}
+
+#[test]
+fn separate_moving_bodies_share_a_bounded_water_cache() {
+    use std::rc::Rc;
+    let mut grid = TerrainGrid::default();
+    for center in [-32, 0, 32] {
+        for x in -16..16 {
+            for y in 0..9 {
+                for z in -16..16 {
+                    if (x+y+z)%2 == 0 || x*x+z*z < 13*13 {
+                        grid.set_voxel([center+x,y,z], MATERIAL_WATER, 255).unwrap();
+                    }
+                }
+            }
+        }
+    }
+    assert!(local_slabs(&grid).is_none());
+    let sample = |x: f64| disk_slabs(&grid, [x-44.,0.,-44.], [x+44.,32.,44.]).unwrap();
+    let centers = [-128., 0., 128.];
+    let initial = centers.map(sample);
+    for frame in 1..=60 {
+        for (i, x) in centers.iter().enumerate() {
+            let moved = sample(x + frame as f64 / 80.);
+            assert!(Rc::ptr_eq(&initial[i], &moved), "body {i} rebuilt at frame {frame}");
+        }
+    }
+    for x in 1..=12 {
+        sample(f64::from(x) * 512.);
+        let cached = grid.water.disks.borrow();
+        assert!(cached.len() <= 8);
+        assert!(cached.iter().filter_map(|r| r.slabs.as_ref()).map(|s| s.len()).sum::<usize>() <= 512);
+    }
+    assert!(!Rc::ptr_eq(&initial[0], &sample(centers[0])));
 }
 
 #[test]
