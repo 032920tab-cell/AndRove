@@ -10780,6 +10780,26 @@ fn sleeping_support_keeps_its_last_load_during_unrelated_automatic_steps() {
         "#).exec().unwrap();
         tests::pump_frames(&lua, &ctx, &sched, 3, 1./60.);
         lua.load("assert(other.Position.Y<50); check(480)").exec().unwrap();
+        if class != "SpringConstraint" {
+            lua.load("q.CustomPhysicalProperties=PhysicalProperties.new(2,0,0)").exec().unwrap();
+            tests::pump_frames(&lua, &ctx, &sched, 2, 1./60.);
+            lua.load("check(960)").exec().unwrap();
+            lua.load(r#"
+                weight=q:Clone()
+                weight.Position=q.Position-Vector3.yAxis*3
+                weight.Parent=workspace
+                weld=Instance.new("WeldConstraint",q)
+                weld.Part0,weld.Part1=q,weight
+            "#).exec().unwrap();
+            tests::pump_frames(&lua, &ctx, &sched, 2, 1./60.);
+            lua.load("check(1920); weight.Size=Vector3.new(1,2,2)").exec().unwrap();
+            tests::pump_frames(&lua, &ctx, &sched, 2, 1./60.);
+            lua.load("check(1440); weight.Massless=true").exec().unwrap();
+            tests::pump_frames(&lua, &ctx, &sched, 2, 1./60.);
+            lua.load("check(960); q.CustomPhysicalProperties=PhysicalProperties.new(1,0,0)").exec().unwrap();
+            tests::pump_frames(&lua, &ctx, &sched, 2, 1./60.);
+            lua.load("check(480)").exec().unwrap();
+        }
         lua.load("workspace.Gravity=120").exec().unwrap();
         tests::pump_frames(&lua, &ctx, &sched, 2, 1./60.);
         if class != "SpringConstraint" {

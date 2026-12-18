@@ -2245,20 +2245,44 @@ fn harvest_activity(
                     ids.into_iter().any(|id| pins.mobile.contains(id))));
         if linked { state.active_roots.insert(part.to_string()); }
     }
-    // Initially balanced loads may never enter the solver. Track their
-    // supports too so a deleted or rewired constraint releases the old end.
     // A new weight changes even a motionless joint's reaction. Resample
     // only previously measured supports, not every passive snapshot part.
     if !state.loads.is_empty() && !pins.held.is_empty() {
         let gravity = read_gravity(ctx, workspace_id);
+        let w = ctx.borrow();
+        let rewired = topology_rev != state.idle_topology_revision;
+        let mut edited = HashSet::<Arc<str>, foldhash::fast::RandomState>::default();
+        let known = !rewired && state.sleep_cursor.is_some_and(|cursor| {
+            w.nodes.physics_changes_with_pose_since(cursor, |id, pose_only| {
+                if !pose_only && w.nodes.class_name(id).is_some_and(|c| world::class_is_a_pub(c, "BasePart")) {
+                    if let Some(id) = w.nodes.shared_id(id) { edited.insert(id); }
+                }
+            })
+        });
+        // Expand each edited rigid component once, not once per joint.
+        let mut members = HashSet::<&str, foldhash::fast::RandomState>::default();
+        let mut scratch = Vec::new();
+        let known = known && (edited.is_empty() || pins.graph.get().and_then(Option::as_ref)
+            .is_some_and(|graph| edited.iter().all(|id|
+                graph.connected_into(id, &mut members, &mut scratch).is_ok())));
         for (joint, part) in &pins.held {
-            if excluded_root != Some(part.as_ref()) && state.loads.get(joint)
-                .is_some_and(|reading| reading.root.as_ref() == workspace_id && reading.gravity != gravity)
-            {
+            if excluded_root == Some(part.as_ref()) { continue; }
+            let Some(reading) = state.loads.get(joint).filter(|r| r.root.as_ref() == workspace_id)
+                else { continue };
+            let mass_changed = || {
+                if known && !edited.contains(part) && !members.contains(part.as_ref()) { return false; }
+                let mut work = 0;
+                geometry::query_mass(ctx, part, "AssemblyMass", &mut work)
+                    .ok().and_then(|m| m.as_f64()).is_some_and(|mass|
+                        (reading.mass - mass).abs() > mass.abs() * 1e-6)
+            };
+            if reading.gravity != gravity || mass_changed() {
                 state.active_roots.insert(part.to_string());
             }
         }
     }
+    // Initially balanced loads may never enter the solver. Track their
+    // supports too so a deleted or rewired constraint releases the old end.
     for (joint, root) in &state.suspended {
         if excluded_root != Some(root.as_ref())
             && !pins.held.get(joint).is_some_and(|part| pins.same_body(ctx, part, root))
@@ -5584,8 +5608,11 @@ fn run_simulation(
                 // Legacy JointInstances have no constraint debug-load API.
                 state_rc.borrow_mut().loads.extend(readings.into_iter().enumerate()
                     .filter(|(i, (_, s))| s.applied && (*i < first_joint || !legacy_axis(&mech_constraints[*i-first_joint].class)))
-                    .map(|(_, reading)| reading)
-                    .map(|(binding, sample)| (binding.id, loads::Reading {
+                    .map(|(i, (binding, sample))| (binding.id, loads::Reading {
+                        mass: i.checked_sub(first_joint).and_then(|index| {
+                            let joint = &mech_constraints[index];
+                            joint.ep0.body().or(joint.ep1.body())
+                        }).map_or(0., |index| assemblies[index].mass),
                         gravity,
                         root: root.clone(),
                         first: scan.parts[binding.first].clone(),
