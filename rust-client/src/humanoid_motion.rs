@@ -176,35 +176,40 @@ impl MoverLimit {
         let dv: Vec3 = std::array::from_fn(|i| driven[i] - v[i]);
         let da: Vec3 = std::array::from_fn(|i| free[i] - acceleration[i]);
         let impulse: Vec3 = std::array::from_fn(|i| dv[i] + da[i] * dt);
-        let scale = |amount: f64, limit: f64| {
-            if amount > limit * dt { limit * dt / amount } else { 1. }
+        // A saturated drive accelerates throughout the step. Applying even
+        // part of it as an initial speed makes a weak lift leave the floor
+        // before gravity has acted, and makes travel depend on step size.
+        let factors = |amount: f64, limit: f64| {
+            if amount > limit * dt { (0., limit / amount) } else { (1., 0.) }
         };
         match self {
             Self::Magnitude(limit) => {
-                let s = scale(impulse[0].hypot(impulse[1]).hypot(impulse[2]), limit);
+                let (s, rate) = factors(impulse[0].hypot(impulse[1]).hypot(impulse[2]), limit);
                 for i in 0..3 {
                     v[i] += dv[i] * s;
-                    acceleration[i] += da[i] * s;
+                    acceleration[i] += da[i] * s + impulse[i] * rate;
                 }
             }
             Self::PlaneAndLine { normal, plane, line } => {
                 let along = dot_axis(impulse, normal);
                 let planar: Vec3 = std::array::from_fn(|i| impulse[i] - normal[i]*along);
-                let p = scale(planar[0].hypot(planar[1]).hypot(planar[2]), plane);
-                let l = line.map_or(1., |cap| scale(along.abs(), cap));
+                let (p, pr) = factors(planar[0].hypot(planar[1]).hypot(planar[2]), plane);
+                let (l, lr) = line.map_or((1.,0.), |cap| factors(along.abs(), cap));
                 let v_line = dot_axis(dv, normal) * (l - p);
                 let a_line = dot_axis(da, normal) * (l - p);
                 for i in 0..3 {
                     v[i] += p*dv[i] + normal[i]*v_line;
-                    acceleration[i] += p*da[i] + normal[i]*a_line;
+                    acceleration[i] += p*da[i] + normal[i]*a_line
+                        + planar[i]*pr + normal[i]*along*lr;
                 }
             }
             Self::Axes { basis, caps } => {
                 for (axis, cap) in basis.into_iter().zip(caps) {
                     if cap == Some(0.) { continue; }
-                    let s = cap.map_or(1., |a| scale(dot_axis(impulse, axis).abs(), a));
+                    let amount = dot_axis(impulse, axis);
+                    let (s, rate) = cap.map_or((1.,0.), |a| factors(amount.abs(), a));
                     let velocity = dot_axis(dv, axis) * s;
-                    let gravity = dot_axis(da, axis) * s;
+                    let gravity = dot_axis(da, axis) * s + amount * rate;
                     for i in 0..3 {
                         v[i] += axis[i] * velocity;
                         acceleration[i] += axis[i] * gravity;
@@ -484,13 +489,14 @@ impl Motion {
             }
         }
         let gravity = -acceleration[1];
-        let was_grounded = self.grounded && !(input.mover_velocity.is_some() && v[1] > 1e-6);
+        let lifting = input.mover_velocity.is_some() && (v[1] > 1e-6 || v[1] - gravity*dt > 1e-6);
+        let was_grounded = self.grounded && !lifting;
         let speed_limit = AXIS_SPEED_LIMIT;
         v[1] = v[1].clamp(-speed_limit, speed_limit);
 
         // Probe exactly as far as the airborne integrator will move, including
         // this frame's mover command, acceleration and terminal speed.
-        let end_vy = if !input.keep_velocity || gravity > 0.0 {
+        let end_vy = if !input.keep_velocity || gravity != 0.0 {
             (v[1] - gravity * dt).max(-TERMINAL_SPEED)
         } else {
             v[1]
@@ -498,7 +504,7 @@ impl Motion {
         let fall = (-(v[1] + end_vy) * 0.5 * dt).max(0.0);
 
         // Floor under the root.
-        let rising = v[1] > 1e-6 && !was_grounded;
+        let rising = (v[1] > 1e-6 || (lifting && v[1] >= 0.)) && !was_grounded;
         let reach = dims.leg + if was_grounded { GROUND_SNAP } else { LAND_TOLERANCE + fall };
         let support_at = |pos: Vec3, reach: f64, scratch: &mut Vec<u32>| {
             let floor = probe_floor(world, pos, dims, params, reach, scratch);
@@ -545,8 +551,10 @@ impl Motion {
         // mean velocity for the foot cast, wall probe and integrated endpoint.
         // Keep the other half of the velocity change for the final tangent.
         let mut lateral_half = [0.; 2];
-        if !was_grounded && gravity > 0. && (acceleration[0] != 0. || acceleration[2] != 0.) {
-            let elapsed = ((v[1] - end_vy) / gravity).clamp(0., dt);
+        if acceleration[0] != 0. || acceleration[2] != 0. {
+            let elapsed = if input.mover_max_accel.is_none() && gravity > 0. {
+                ((v[1] - end_vy) / gravity).clamp(0., dt)
+            } else { dt };
             for (i, axis) in [0, 2].into_iter().enumerate() {
                 let initial = v[axis].clamp(-speed_limit, speed_limit);
                 let end = (initial + acceleration[axis] * elapsed).clamp(-speed_limit, speed_limit);
@@ -833,7 +841,7 @@ impl Motion {
         let surface = if grounded { floor } else { None };
         let incoming = v;
         let (mut p, mut v, mut ride_arc) = horizontal(v, surface, None);
-        if airborne_vy.is_some() {
+        if airborne_vy.is_some() || input.mover_max_accel.is_some() {
             v[0] += lateral_half[0];
             v[2] += lateral_half[1];
         }
@@ -1638,6 +1646,34 @@ mod tests {
             m.step(&world, &r15(), &params(), &cmd, DT, &mut vec![]);
             for i in 0..3 {
                 assert!((m.velocity[i] - expected[i]).abs() < 1e-8, "{axes:?}: {:?}", m.velocity);
+            }
+        }
+    }
+
+    #[test]
+    fn force_limited_drives_need_net_lift_and_integrate_over_the_whole_step() {
+        let world = floor_world(vec![]);
+        for n in [1, 6, 24] {
+            for (target, cap, accel) in [
+                ([0.,100.,0.], 150., [0.,0.,0.]),
+                ([0.,100.,0.], params().gravity, [0.,0.,0.]),
+                ([0.,100.,0.], params().gravity + 40., [0.,40.,0.]),
+                ([100.,0.,0.], 30., [30.,0.,0.]),
+            ] {
+                let mut m = Motion::new([0.,3.,0.], [0.;3], true);
+                let mut cmd = input([0.;3]);
+                cmd.mover_velocity = Some(target);
+                cmd.mover_axes = MoverAxes::Line(target).normalized().unwrap();
+                cmd.mover_max_accel = Some(MoverLimit::Magnitude(cap));
+                for _ in 0..n {
+                    m.step(&world, &r15(), &params(), &cmd, 0.1/n as f64, &mut vec![]);
+                    assert_eq!(m.grounded, accel[1] == 0., "cap={cap}, n={n}: {:?}", m.position);
+                }
+                for i in 0..3 {
+                    let expected = [0.,3.,0.][i] + 0.005*accel[i];
+                    assert!((m.position[i]-expected).abs() < 1e-8, "cap={cap} n={n}: {:?}",m.position);
+                    assert!((m.velocity[i]-0.1*accel[i]).abs() < 1e-8);
+                }
             }
         }
     }
