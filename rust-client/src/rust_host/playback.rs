@@ -3893,8 +3893,16 @@ pub fn step(lua: &Lua, ctx: &WorldRef, elapsed: f64) -> mlua::Result<()> {
         store = ensure_store(lua);
     }
     store.clock += elapsed;
-    for state in &store.tweens {
+    // A property setter can access the playback store (Sound, AudioPlayer).
+    // Release it for the tween pass, keeping the list available for conflicts.
+    let tween_count = store.tweens.len();
+    drop(store);
+    for index in 0..tween_count {
+        let Some(state) = ensure_store(lua).tweens.get(index).cloned() else { break };
         let mut s = state.borrow_mut();
+        if !Rc::ptr_eq(&s.world, ctx) {
+            continue;
+        }
         if s.state != 1 && s.state != 2 {
             continue;
         }
@@ -3940,13 +3948,25 @@ pub fn step(lua: &Lua, ctx: &WorldRef, elapsed: f64) -> mlua::Result<()> {
             ease(s.info.style, s.info.direction, alpha)
         };
         let applied = (|| -> mlua::Result<()> {
+            // These classes cache transport separately from world properties.
+            // Use normal instance assignment for them, preserving validation
+            // and mixer invalidation without changing spatial tween semantics.
+            let audio = matches!(ctx.borrow().nodes.class_name(&s.target), Some("Sound" | "AudioPlayer"));
             for ((key, goal), (_, start)) in s.goals.iter().zip(&s.starts) {
                 let v = tween_value(lua, start, goal, alpha)?;
                 if world::get_property(ctx, &s.target, key).is_ok_and(|old| old == v) {
                     continue;
                 }
                 let value = values::from_json(lua, &v)?;
-                world::set_property(lua, ctx, &s.target, key, values::to_json(lua, &value)?)?;
+                if audio {
+                    use mlua::ObjectLike;
+                    let Value::UserData(instance) = world::instance(lua, ctx, &s.target)? else {
+                        return Err(err("Tween audio target unavailable"));
+                    };
+                    instance.set(key.as_str(), value)?;
+                } else {
+                    world::set_property(lua, ctx, &s.target, key, values::to_json(lua, &value)?)?;
+                }
             }
             Ok(())
         })();
@@ -3963,6 +3983,7 @@ pub fn step(lua: &Lua, ctx: &WorldRef, elapsed: f64) -> mlua::Result<()> {
             notify(lua, &mut s, 4)?;
         }
     }
+    let mut store = ensure_store(lua);
     let wk = world_key(ctx);
     let mut sound_events: Vec<(String, &'static str, Vec<Value>, Option<bool>, Option<f64>, Option<f64>)> =
         Vec::new();

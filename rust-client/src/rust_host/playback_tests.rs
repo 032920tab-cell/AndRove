@@ -1941,6 +1941,39 @@ fn tween_service_cframe_slerps_shortest_path_and_near_parallel_orthonormal_rotat
 }
 
 #[test]
+fn tweens_update_running_sound_and_audio_player_settings() -> mlua::Result<()> {
+    let (lua, ctx) = animation_content_test_world("", "");
+    lua.load(r#"
+        ts = game:GetService("TweenService")
+        info = TweenInfo.new(1, Enum.EasingStyle.Linear, Enum.EasingDirection.In)
+        s = Instance.new("Sound", workspace)
+        s.SoundId = "rbxassetid://123"
+        s.Volume = 1
+        s:Play()
+        p = Instance.new("AudioPlayer", workspace)
+        p.Volume = 1
+        p.PlaybackSpeed = 1
+        fade = ts:Create(s, info, {Volume = 0, PlaybackSpeed = 3})
+        fade:Play()
+        mix = ts:Create(p, info, {Volume = 0, PlaybackSpeed = 3})
+        mix:Play()
+    "#).exec()?;
+    step(&lua, &ctx, 0.5)?;
+    lua.load(r#"
+        assert(s.Volume == .5 and s.PlaybackSpeed == 2, "stale Sound settings")
+        assert(s.TimePosition == 1, "clock did not use tweened speed")
+        assert(p.Volume == .5 and p.PlaybackSpeed == 2, "stale AudioPlayer settings")
+    "#).exec()?;
+    step(&lua, &ctx, 0.5)?;
+    lua.load(r#"
+        assert(fade.PlaybackState == Enum.PlaybackState.Completed)
+        assert(mix.PlaybackState == Enum.PlaybackState.Completed)
+        assert(s.Volume == 0 and s.PlaybackSpeed == 3 and s.TimePosition == 2.5)
+        assert(p.Volume == 0 and p.PlaybackSpeed == 3)
+    "#).exec()
+}
+
+#[test]
 fn tween_lifecycle_play_pause_cancel_conflict_and_completed_signal_states() {
     let snapshot = json!({
         "version": 1,
