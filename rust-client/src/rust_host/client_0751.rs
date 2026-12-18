@@ -20,6 +20,7 @@ struct State {
     plugin_settings: BTreeMap<String, Json>,
     navigation_configs: BTreeSet<String>,
     followers: BTreeMap<String, Follower>,
+    follower_gc: Option<mlua::Table>,
     navigation_monitor: Option<Box<pathfinding::NavigationMonitor>>,
     tests: BTreeMap<String, Json>,
     suites: BTreeMap<String, TestSuiteState>,
@@ -58,6 +59,7 @@ struct ScreenshotRequest {
 
 #[derive(Clone)]
 struct Follower {
+    factory_created: bool,
     agent: AgentParameters,
     allowed: BTreeSet<String>,
     destination: Option<[f64; 3]>,
@@ -74,6 +76,7 @@ impl Default for Follower {
     fn default() -> Self {
         Self {
             agent: AgentParameters::default(),
+            factory_created: false,
             allowed: BTreeSet::new(),
             destination: None,
             arrival_radius: 0.0,
@@ -609,6 +612,46 @@ fn navigation_remove(
     Ok(MultiValue::new())
 }
 
+// A weak value disappears after collection. Avoid scanning all retained
+// followers on every creation while a script is building a batch.
+fn prune_followers(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
+    let state = state(lua);
+    let mut state = state.borrow_mut();
+    if state.follower_gc.is_none() {
+        // Once armed, finish the last partial batch after a collection,
+        // even if an earlier sweep left fewer than 32 records.
+        if state.followers.len() < 32 { return Ok(()); }
+        let marker = lua.create_table()?;
+        let meta = lua.create_table()?;
+        meta.set("__mode", "v")?;
+        marker.set_metatable(Some(meta))?;
+        state.follower_gc = Some(marker);
+    }
+    let marker = state.follower_gc.as_ref().unwrap();
+    if !marker.raw_get::<Value>(1)?.is_nil() { return Ok(()); }
+    marker.raw_set(1, lua.create_table()?)?;
+    let cache = world::instance_cache_table(lua, ctx)?;
+    let mut gone = Vec::new();
+    {
+        let w = ctx.borrow();
+        for (id, follower) in &state.followers {
+            if !follower.factory_created || w.nodes.parent(id).flatten().is_some()
+                || w.nodes.live_class_name(id) != Some("NavigationPathFollower")
+                || world::instance_belongs_to(&cache.raw_get_existing_str::<Value>(id.as_bytes())?, ctx)
+                || super::signals::has_instance_signals(lua, ctx, id)
+                || !w.live_children(id).is_empty()
+                || w.nodes.tags_of(id).is_some_and(|tags| !tags.is_empty())
+            { continue; }
+            gone.push(id.clone());
+        }
+        pathfinding::protect_object_references(&w, "NavigationPathFollower", &mut gone);
+    }
+    if gone.is_empty() { return Ok(()); }
+    for id in &gone { state.followers.remove(id); }
+    ctx.borrow_mut().forget_unreferenced_paths(&gone);
+    Ok(())
+}
+
 fn create_path_follower(lua: &Lua, ctx: &WorldRef, _: &str, args: MultiValue) -> mlua::Result<MultiValue> {
     let options = args.front().cloned();
     let agent = pathfinding::navigation_parameters(options.clone())?;
@@ -616,10 +659,11 @@ fn create_path_follower(lua: &Lua, ctx: &WorldRef, _: &str, args: MultiValue) ->
         Some(Value::Table(table)) => table.get::<Option<bool>>("AutoGenerateNavigation")?.unwrap_or(true),
         _ => true,
     };
+    prune_followers(lua, ctx)?;
     let instance = world::create_internal_instance(lua, ctx, "NavigationPathFollower", None)?;
     let id = world::instance_id(&instance).ok_or_else(|| mlua::Error::RuntimeError("path follower creation failed".into()))?;
     world::set_property(lua, ctx, &id, "AutoGenerateNavigation", Json::Bool(auto_generate))?;
-    state(lua).borrow_mut().followers.insert(id.clone(), Follower { agent, ..Follower::default() });
+    state(lua).borrow_mut().followers.insert(id.clone(), Follower { agent, factory_created: true, ..Follower::default() });
     follower_status(lua, ctx, &id, 0)?;
     Ok(MultiValue::from_vec(vec![instance]))
 }
@@ -630,6 +674,7 @@ pub(super) fn forget_follower(lua: &Lua, id: &str) {
     state.followers.remove(id);
     if state.followers.is_empty() {
         state.navigation_monitor = None;
+        state.follower_gc = None;
     }
 }
 
@@ -2237,6 +2282,33 @@ mod tests {
             for _, problem in ipairs(problems) do names[problem.Name] = true end
             assert(names.HasHumanoid and names.PartNotAnchored and names.CsgMissingAssetId)
         "#).exec().unwrap();
+    }
+
+    #[test]
+    fn navigation_gc_preserves_reachable_followers() {
+        let (lua, ctx) = setup();
+        lua.load(r#"
+            nav = game:GetService("NavigationService")
+            held = nav:CreatePathFollower()
+            ref = Instance.new("ObjectValue", workspace)
+            ref.Value = nav:CreatePathFollower()
+            folder = Instance.new("Folder", workspace)
+            nav:CreatePathFollower().Parent = folder
+            connection = nav:CreatePathFollower().Changed:Connect(function() end)
+            for i=1,96 do nav:CreatePathFollower() end
+        "#).exec().unwrap();
+        lua.gc_collect().unwrap();
+        lua.gc_collect().unwrap();
+        lua.load(r#"
+            fresh = nav:CreatePathFollower()
+            for _, f in {held, ref.Value, folder:GetChildren()[1], fresh} do
+                f:SetDestination(Vector3.zero)
+                assert(f.Status.Name == "Waiting")
+            end
+        "#).exec().unwrap();
+        assert_eq!(state(&lua).borrow().followers.len(), 5);
+        // The setup snapshot has an additional non-factory follower.
+        assert_eq!(ctx.borrow().nodes.class_ids("NavigationPathFollower").len(), 6);
     }
 
     #[test]

@@ -686,6 +686,12 @@ pub(super) fn has_signal_key(lua: &Lua, ctx: &WorldRef, id: &str, key: &str) -> 
     state.signals.contains_key(&SignalKeyRef(world_key(ctx), id, key))
 }
 
+pub(super) fn has_instance_signals(lua: &Lua, ctx: &WorldRef, id: &str) -> bool {
+    lua.app_data_ref::<SignalHubRef>().is_some_and(|hub| {
+        hub.borrow().keyed_instances.contains_key(&ClosedKeyRef(world_key(ctx), id))
+    })
+}
+
 pub(super) fn is_instance_closed(lua: &Lua, ctx: &WorldRef, id: &str) -> bool {
     lua.app_data_ref::<SignalHubRef>().is_some_and(|hub| {
         hub.borrow()

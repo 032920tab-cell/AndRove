@@ -632,6 +632,22 @@ fn held_path_bursts_bound_handle_probes_and_recover_after_gc() -> mlua::Result<(
     Ok(())
 }
 
+pub(super) fn protect_object_references(world: &World, class: &str, removable: &mut Vec<String>) {
+    if removable.is_empty() { return; }
+    let mut protected = HashSet::new();
+    for holder in world.nodes.class_ids_unordered(&["ObjectValue"]) {
+        if !world.nodes.is_live(&holder) { continue; }
+        let Some(value) = read_prop_non_materializing(world, &holder, "ObjectValue", "Value")
+            else { continue };
+        let Some(id) = value.as_str().or_else(|| value.get("$ref")?.as_str())
+            else { continue };
+        if world.nodes.live_class_name(id) == Some(class) { protected.insert(id.to_owned()); }
+    }
+    if !protected.is_empty() {
+        removable.retain(|id| !protected.contains(id));
+    }
+}
+
 fn prune_paths(lua: &Lua, ctx: &WorldRef, reg: &PathRegistry, incoming: usize) -> mlua::Result<()> {
     if incoming > MAX_LIVE_PATHS { return Err(err("Path instance limit exceeded")); }
     let wkey = world_key(ctx);
@@ -703,21 +719,7 @@ fn prune_paths(lua: &Lua, ctx: &WorldRef, reg: &PathRegistry, incoming: usize) -
         }
         // ObjectValue holds an instance ID, not a Lua handle. Check the
         // indexed holders once per sweep, only if we might delete a path.
-        if !removable.is_empty() {
-            let world = ctx.borrow();
-            let mut protected = HashSet::new();
-            for holder in world.nodes.class_ids_unordered(&["ObjectValue"]) {
-                if !world.nodes.is_live(&holder) { continue; }
-                let Some(value) = read_prop_non_materializing(&world,&holder,"ObjectValue","Value")
-                    else { continue };
-                let Some(id) = value.as_str().or_else(|| value.get("$ref")?.as_str())
-                    else { continue };
-                if world.nodes.live_class_name(id) == Some("Path") { protected.insert(id.to_owned()); }
-            }
-            if !protected.is_empty() {
-                removable.retain(|id| !protected.contains(id));
-            }
-        }
+        protect_object_references(&ctx.borrow(), "Path", &mut removable);
         if !removable.is_empty() {
             world_count -= removable.len();
             let mut state = reg.borrow_mut();
