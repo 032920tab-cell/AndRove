@@ -1472,6 +1472,11 @@ mod scene_cache_tests {
             (8,"ws",json!({"FluidForces":0}),0.),
             (9,"ws",json!({"FluidForces":1,"AirDensity":1e8}),12.),
             (10,"ws",json!({"AirDensity":1.,"GlobalWind":{"$vector3":[0,0,0]}}),0.),
+            (11,"ws",json!({"FluidForces":"Experimental","GlobalWind":{"$vector3":[12,0,0]}}),0.6),
+            (12,"ws",json!({"FluidForces":{"$enum":{"type":"Material","value":1}}}),0.),
+            (13,"ws",json!({"FluidForces":{"$enum":{"name":"Default","value":1}}}),0.),
+            (14,"ws",json!({"FluidForces":{"$enum":{"name":"Experimental"}}}),0.6),
+            (15,"ws",json!({"FluidForces":{"$enum":1},"GlobalWind":{"$vector3":[0,0,0]}}),0.),
         ] {
             store.apply_delta(&json!({"version":1,"delta":true,"sequence":seq,"actions":[
                 {"kind":"set","sequence":seq,"id":id,"fields":fields}

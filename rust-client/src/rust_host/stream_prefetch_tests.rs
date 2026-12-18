@@ -116,6 +116,15 @@ fn workspace_host_physics_drives_motion_and_respects_overrides() {
     lua.load("assert(force.Force==Vector3.zero)").exec().unwrap();
     ctx.borrow_mut().snapshot["client_api"]["workspaceSettings"]["FluidForces"] = json!("Experimental");
     lua.load("assert(force.Force.X>0)").exec().unwrap();
+    for (mode, enabled) in [
+        (json!({"$enum":{"type":"Material","value":1}}), false),
+        (json!({"$enum":{"name":"Default","value":1}}), false),
+        (json!({"$enum":{"name":"Experimental"}}), true),
+        (json!({"$enum":1}), true),
+    ] {
+        world::set_engine_property(&ctx,"w","FluidForces",mode,None).unwrap();
+        assert_eq!(lua.load("return force.Force.X>0").eval::<bool>().unwrap(), enabled);
+    }
     world::set_engine_property(&ctx,"w","FluidForces",
         json!({"$enum":{"type":"FluidForces","value":0}}),None).unwrap();
     lua.load(r#"

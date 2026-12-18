@@ -23,8 +23,8 @@ fn constructors() -> &'static Value {
 }
 
 pub(crate) fn air_enabled(view:&WorldView,root:&str) -> bool {
-    view.get_property(root,"FluidForces").is_some_and(|v|
-        v.as_i64().or_else(||v["$enum"]["value"].as_i64()).or_else(||v["$enum"].as_i64())==Some(1))
+    view.get_property(root, "FluidForces")
+        .and_then(|v| crate::rust_host::client_data::enum_code("FluidForces", &v)) == Some(1)
 }
 
 fn atmosphere(view:&WorldView,id:&str,start:f64) -> Option<(crate::rust_host::frame_phases::local_physics::OwnedAir,f64)> {

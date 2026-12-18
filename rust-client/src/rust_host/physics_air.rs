@@ -392,7 +392,8 @@ impl Air {
     pub(super) fn simulation(ctx: &world::WorldRef, root: &str) -> Option<Self> {
         let w = ctx.borrow();
         let workspace = w.services.get("Workspace").map_or(root, String::as_str);
-        if read_enum_val(ctx, workspace, "FluidForces") != Some(1) {
+        let mode = world::get_property(ctx, workspace, "FluidForces").ok()?;
+        if crate::rust_host::client_data::enum_code("FluidForces", &mode) != Some(1) {
             return None;
         }
         let air = Self::read_settings(ctx, workspace);

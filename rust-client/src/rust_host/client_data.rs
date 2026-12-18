@@ -782,7 +782,7 @@ pub(super) fn lookup(
 
 /// Resolve host enum records without requiring a Lua state in the solver.
 /// When both representations are supplied they must identify the same item.
-pub(super) fn enum_code(kind: &str, raw: &Value) -> Option<i32> {
+pub(crate) fn enum_code(kind: &str, raw: &Value) -> Option<i32> {
     let item = raw.get("$enum").unwrap_or(raw);
     if item.get("type").is_some_and(|ty| ty != kind) {
         return None;
