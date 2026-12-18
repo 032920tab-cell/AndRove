@@ -1791,6 +1791,33 @@ fn reports_honest_failure_statuses_and_supports_terrain_voxels() -> mlua::Result
 /// Endpoint snapping and characters, each case checked against a Roblox
 /// server with the same parts (Dec 2026; ~/luraph-agents/wsdfix-work/pf*.lua).
 #[test]
+fn thin_expensive_floor_affects_search_and_smoothing_without_blocking() -> mlua::Result<()> {
+    let (lua, _world, _sched) = setup();
+    lua.load(r#"
+        local v=Vector3.new
+        local floor=Instance.new("Part",workspace)
+        floor.Anchored,floor.Size,floor.Position=true,v(48,1,32),v(0,-.5,0)
+        local strip=Instance.new("Part",workspace)
+        strip.Anchored,strip.Size,strip.Position=true,v(.06,1,8),v(.37,-.5,0)
+        strip.Material=Enum.Material.Ice
+        local function route(cost)
+            local p=game:GetService("PathfindingService"):CreatePath({
+                AgentCanJump=false,WaypointSpacing=math.huge,Costs={Ice=cost}
+            })
+            p:ComputeAsync(v(-16,1,0),v(16,1,0))
+            assert(p.Status==Enum.PathStatus.Success and p:CheckOcclusionAsync(1)==-1)
+            local z=0
+            for _,wp in p:GetWaypoints() do z=math.max(z,math.abs(wp.Position.Z)) end
+            return z
+        end
+        assert(route(1000)>=4,"ignored narrow expensive floor")
+        assert(route(1)==0,"neutral floor added a detour")
+        strip.Size=v(.06,1,40)
+        assert(route(1000)==0,"finite cost made a necessary crossing impassable")
+    "#).exec()
+}
+
+#[test]
 fn thin_material_barrier_blocks_existing_and_new_walk_segments() -> mlua::Result<()> {
     let (lua, world, sched) = setup();
     let step = || -> mlua::Result<()> {

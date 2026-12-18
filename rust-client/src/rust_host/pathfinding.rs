@@ -1980,6 +1980,7 @@ fn bounded_label(value: Option<Json>) -> String {
 
 struct NavWorld {
     forbidden_floors: bool,
+    expensive_floors: bool,
     links: Vec<links::Link>,
     solids: Vec<SolidObstacle>,
     zones: Vec<ModifierZone>,
@@ -1996,6 +1997,27 @@ const MIN_ZONE_RADIUS: f64 = 0.25;
 
 fn zone_radius(radius: f64, scale: f32) -> f64 {
     (radius * 0.5 * f64::from(scale)).max(MIN_ZONE_RADIUS)
+}
+
+#[test]
+fn overlapping_floor_costs_charge_only_the_highest_rate_per_interval() {
+    let (lua, ctx, _sched) = super::pathfinding_tests::setup();
+    lua.load(r#"
+        for _,x in {-.25,-.25,.25} do
+            local p=Instance.new("Part",workspace)
+            p.Anchored,p.Size,p.Position=true,Vector3.new(1,1,4),Vector3.new(x,-.5,0)
+            p.Material=if x<0 then Enum.Material.Ice else Enum.Material.Mud
+        end
+    "#).exec().unwrap();
+    let mut params = AgentParameters::navigation_default();
+    params.costs.insert("Ice".into(), 3.);
+    params.costs.insert("Mud".into(), 5.);
+    let nav = NavWorld::build(&ctx, &params, Bounds { low: [-4.; 3], high: [4.; 3] }).unwrap();
+    // Half a stud clear, half at 3x and one at 5x, in either direction.
+    for x in [-1., 1.] {
+        assert_eq!(nav.walk_cost([x,0.,0.], [-x,0.,0.], 1.), 3.5);
+        assert_eq!(nav.walk_cost([x,4.,0.], [-x,4.,0.], 1.), 1.);
+    }
 }
 
 #[test]
@@ -2423,6 +2445,7 @@ impl NavWorld {
 
         let mut nav = Self {
             forbidden_floors: solids.iter().any(|s| s.cost_mult.is_infinite()),
+            expensive_floors: solids.iter().any(|s| s.cost_mult.is_finite() && s.cost_mult > 1.),
             links: Vec::new(),
             solids,
             zones,
@@ -2790,18 +2813,18 @@ impl NavWorld {
         true
     }
 
-    // A forbidden surface can fit entirely between two floor samples.
+    // A costly surface can fit entirely between two floor samples.
     // Buckets are padded by at least half a stud, so the midpoint bucket
     // covers each complete subsegment (at most one stud long).
-    fn crosses_forbidden_floor(&self, from: [f64;3], to: [f64;3], samples: usize) -> bool {
-        if !self.forbidden_floors { return false; }
+    fn floor_crossings(&self, from: [f64;3], to: [f64;3], samples: usize,
+        relevant: impl Fn(f64) -> bool, mut visit: impl FnMut(f64, f64, f64) -> bool) -> bool {
         let delta = [0,1,2].map(|i| (to[i]-from[i]) / samples as f64);
         for i in 0..samples {
             let mid = [0,1,2].map(|k| from[k] + (i as f64 + 0.5)*delta[k]);
             let Some(bucket) = self.bucket_index(mid[0],mid[2]) else { continue };
             for &idx in &self.solid_buckets[bucket] {
                 let obs = &self.solids[idx as usize];
-                if !obs.cost_mult.is_infinite() { continue; }
+                if !relevant(obs.cost_mult) { continue; }
                 let (mut lo,mut hi) = (-0.5_f64,0.5_f64);
                 // Clip the parameter interval against a + b*t >= 0.
                 let mut clip = |a:f64,b:f64| {
@@ -2833,10 +2856,59 @@ impl NavWorld {
                 };
                 let gap = mid[1]-height;
                 let rate = delta[1]-slope;
-                if clip(0.12+gap,rate) && clip(0.12-gap,-rate) { return true; }
+                if clip(0.12+gap,rate) && clip(0.12-gap,-rate) {
+                    let t = |v| (i as f64 + 0.5 + v) / samples as f64;
+                    if visit(obs.cost_mult, t(lo), t(hi)) { return true; }
+                }
             }
         }
         false
+    }
+
+    fn crosses_forbidden_floor(&self, from: [f64;3], to: [f64;3], samples: usize) -> bool {
+        self.forbidden_floors && self.floor_crossings(from, to, samples,
+            f64::is_infinite, |_, _, _| true)
+    }
+
+    fn walk_cost(&self, from: [f64;3], to: [f64;3], destination: f32) -> f32 {
+        let base = f64::from(destination);
+        let n = (to[0]-from[0]).hypot(to[2]-from[2]).ceil().max(1.) as usize;
+        // Integrate the most expensive overlapping surface, not the sum of
+        // coincident floors. Keep the usual single crossing allocation-free.
+        let mut first = None;
+        let mut events = Vec::new();
+        self.floor_crossings(from, to, n, |c| c.is_finite() && c > base.max(1.), |cost, a, b| {
+            if b > a {
+                if first.is_none() {
+                    first = Some((cost, a, b));
+                } else {
+                    events.push((a, cost, true));
+                    events.push((b, cost, false));
+                }
+            }
+            false
+        });
+        let Some((cost, a, b)) = first else { return destination };
+        if events.is_empty() { return (base + (cost-base)*(b-a)) as f32; }
+        events.extend([(a, cost, true), (b, cost, false)]);
+        events.sort_unstable_by(|a,b| a.0.total_cmp(&b.0));
+        let mut active = std::collections::BTreeMap::<u64, usize>::new();
+        let mut result = base;
+        let mut last = 0.;
+        for (t, cost, enter) in events {
+            if let Some((&bits, _)) = active.last_key_value() {
+                result += (t-last) * (f64::from_bits(bits)-base);
+            }
+            last = t;
+            let key = cost.to_bits();
+            if enter {
+                *active.entry(key).or_default() += 1;
+            } else if let Some(count) = active.get_mut(&key) {
+                *count -= 1;
+                if *count == 0 { active.remove(&key); }
+            }
+        }
+        result as f32
     }
 
     // Match the controller's forward ladder probe. Only count rungs on
@@ -4026,6 +4098,10 @@ fn run_compute(
                                      open: &mut BinaryHeap<HeapEntry>| {
             if !params.covered_edge(p1, p2) { return; }
             let step_dist = distance(p1, p2);
+            let dest_cost = if nav.expensive_floors && action == ACTION_WALK as u8
+                && p1[1] - p2[1] <= STEP_CLIMB {
+                nav.walk_cost(p1, p2, dest_cost)
+            } else { dest_cost };
             let tentative_g = cur_g + step_dist * dest_cost + extra_penalty;
             if let Some(&existing_idx) = index_by_key.get(&nkey) {
                 let existing = &mut nodes[existing_idx as usize];
@@ -4352,6 +4428,10 @@ fn walk_los_clear(
     let step = probe_stride(nav, params.radius, (params.radius * 0.45).clamp(0.4, 0.9), p1, p2);
     let n = ((dist / step).ceil() as usize).max(2);
     if nav.crosses_forbidden_floor(p1,p2,n) { return false; }
+    if nav.expensive_floors && nav.floor_crossings(p1, p2, n,
+        |c| c > max_allowed_cost + 1e-4, |_, a, b| b > a) {
+        return false;
+    }
     for i in 1..n {
         let t = i as f64 / n as f64;
         let sx = p1[0] + t * (p2[0] - p1[0]);
