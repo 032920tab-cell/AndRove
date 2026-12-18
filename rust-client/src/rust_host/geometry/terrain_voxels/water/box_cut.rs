@@ -175,14 +175,14 @@ pub(super) struct Cut {
     load: V,
 }
 
-// Vertical integrals about the body center for a sampled rectangular column.
+// Vertical integrals about the body center for a constant-section column.
 // Gaps affect the second moment and which faces touch water, not just depth.
 #[derive(Default)]
 pub(super) struct Column {
-    depth: f64,
-    first: f64,
-    second: f64,
-    slope: f64,
+    pub(super) depth: f64,
+    pub(super) first: f64,
+    pub(super) second: f64,
+    pub(super) slope: f64,
 }
 
 impl Column {

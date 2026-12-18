@@ -524,8 +524,9 @@ pub(crate) fn received_with_budget(grid:&crate::save_game::terrain::Liquid, shap
         let min=sub3(center,ext);
         let max=add3(center,ext);
         // Keep horizontal resolution at shorelines. Within each of the
-        // eight vertical bins integrate actual liquid intervals. Only
-        // non-aligned shapes need an equivalent slab for further clipping.
+        // eight vertical bins integrate actual liquid intervals. Shapes with
+        // a constant horizontal section can share one cut across all layers.
+        let upright = matches!(disk, Some((1, _)));
         // A single interval (including a thin surface) remains exact.
         let span=scale3(ext,2./N as f64);
         let layers=i64::from(hi[1])-i64::from(lo[1])+1;
@@ -553,7 +554,7 @@ pub(crate) fn received_with_budget(grid:&crate::save_game::terrain::Liquid, shap
                     let low=level(base).max(min[1]);
                     let high=level(top).min(max[1]);
                     if high>low {
-                        if aligned {
+                        if aligned || upright {
                             column.include(low, high, center[1], min[1], max[1], omega.is_some());
                             continue;
                         }
@@ -567,11 +568,16 @@ pub(crate) fn received_with_budget(grid:&crate::save_game::terrain::Liquid, shap
                 let b=[x+span[0],mid+depth*0.5,z+span[2]];
                 add(&mut ball,&mut drum,&mut poly,a,b);
             }
-            if aligned {
-                poly.add_column(column, span, [
+            if aligned || upright {
+                let mid = [
                     (ix as f64 + 0.5) * span[0] - ext[0],
                     (iz as f64 + 0.5) * span[2] - ext[2],
-                ]);
+                ];
+                if aligned {
+                    poly.add_column(column, span, mid);
+                } else {
+                    drum.add_column(column, span, mid, ext);
+                }
             }
         }}
     }
@@ -1020,6 +1026,28 @@ struct CylinderCut {
 }
 
 impl CylinderCut {
+    // Integrate the disk footprint once, even for separated wet intervals.
+    // Horizontal moments are in unit-radius coordinates; vertical moments
+    // are already measured in studs relative to the cylinder center.
+    fn add_column(&mut self, column: box_cut::Column, [dx, _, dz]: Vector,
+                  [x, z]: [f64; 2], [r, half_height, _]: Vector) {
+        let box_cut::Column { depth, first, second, slope } = column;
+        if depth <= 0. { return; }
+        let lo = [(x - dx * 0.5) / r, 0., (z - dz * 0.5) / r];
+        let hi = [(x + dx * 0.5) / r, 0., (z + dz * 0.5) / r];
+        let [area, x, z, xx, zz, xz] = sphere::disk_slice(lo, hi, 1., self.omega.is_some());
+        if area <= 0. { return; }
+        let norm = std::f64::consts::FRAC_1_PI / (2. * half_height);
+        self.fraction += norm * area * depth;
+        self.slope += norm * area * slope;
+        self.moment = add3(self.moment, scale3([x*r*depth, area*first, z*r*depth], norm));
+        if let Some(w) = self.omega {
+            let rr = r * r * depth;
+            let load = disk_load(w, [xx*rr, area*second, zz*rr, x*r*first, xz*rr, z*r*first]);
+            self.load = add3(self.load, scale3(load, norm));
+        }
+    }
+
     fn add(&mut self, axis: usize, p: [f64; 3], size: [f64; 3],
            a: [f64; 3], b: [f64; 3], sign: f64) {
         let u = (axis + 1) % 3;

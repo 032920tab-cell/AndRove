@@ -1155,6 +1155,39 @@ mod tests {
     }
 
     #[test]
+    fn upright_drum_preserves_layer_spacing_and_end_pressure_while_rolling() {
+        use crate::rust_host::geometry::terrain_voxels::water::received_with_budget;
+        let mut lake = Liquid::default();
+        for x in 0..8 { for y in 0..8 { for z in 0..8 {
+            lake.insert_tile([x,y,z],Layer::Uniform([0,128]));
+        }}}
+        assert!(!lake.visit([8;3],[55;3],512,|_,_,_|{}));
+        let height = 192.;
+        let radius = 96.;
+        let depth = 4. * 128. / 255.;
+        let radial = radius * radius / 4.;
+        let axial = (16. * (48.*48. - 1.) + depth * depth) / 12.;
+        for rot in [
+            [0.,-1.,0.,1.,0.,0.,0.,0.,1.],
+            [0.,-0.8,0.6,1.,0.,0.,0.,0.6,0.8],
+            [0.,1.,0.,-1.,0.,0.,0.,0.,1.],
+        ] {
+            for omega in [None, Some([1.,2.,-3.])] {
+                let wet = received_with_budget(&lake,2,[128.;3],&rot,[height;3],512,omega);
+                assert!((wet.fraction - depth/4.).abs() < 1e-9, "{wet:?}");
+                assert!((wet.center[1] - (126. + depth/2.)).abs() < 1e-8, "{wet:?}");
+                assert!((wet.gradient - 1./height).abs() < 1e-10, "{wet:?}");
+                assert_eq!(wet.spin_load.is_some(), omega.is_some());
+                if let Some(load) = wet.spin_load {
+                    for (v, expected) in load.into_iter().zip([radial+axial,4.*radial,-3.*(radial+axial)]) {
+                        assert!((v-expected).abs() < 1e-6, "{wet:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn received_water_narrow_channels_displace_aligned_boxes() {
         use crate::rust_host::geometry::terrain_voxels::water::received;
         let mut lake=Liquid::default();
