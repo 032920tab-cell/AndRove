@@ -2681,6 +2681,43 @@ fn vertical_force_and_line_drive_share_the_same_external_acceleration() {
 }
 
 #[test]
+fn orientation_only_blocks_auto_rotate_on_constrained_yaw() {
+    for two in [false,true] {
+        run(&format!(r#"
+            local hold=Instance.new("AlignOrientation",root)
+            local a=Instance.new("Attachment",root)
+            hold.Attachment0=a
+            hold.RigidityEnabled=true
+            local b=Instance.new("Attachment",block(40,3,0,1,1,1))
+            if {two} then
+                hold.Attachment1=b
+            else
+                hold.Mode=Enum.OrientationAlignmentMode.OneAttachment
+            end
+            local up=CFrame.fromMatrix(Vector3.zero,Vector3.yAxis,-Vector3.xAxis)
+            local function check(kind,axis,goal,turn)
+                root.CFrame=CFrame.new(0,3,0)
+                root.AssemblyAngularVelocity=Vector3.zero
+                a.CFrame=axis
+                b.CFrame=goal
+                hold.CFrame=goal
+                hold.AlignType=kind
+                walk()
+                steps(6)
+                local x=root.CFrame.LookVector.X
+                assert(turn and x>.5 or not turn and math.abs(x)<.001,tostring(kind)..": "..tostring(x))
+                assert(math.abs(root.Position.X-1.6)<.001,tostring(root.Position))
+            end
+            check(Enum.AlignType.PrimaryAxisParallel,up,up,true)
+            check(Enum.AlignType.PrimaryAxisParallel,CFrame.identity,CFrame.identity,false)
+            check(Enum.AlignType.PrimaryAxisPerpendicular,CFrame.identity,up,true)
+            check(Enum.AlignType.PrimaryAxisPerpendicular,CFrame.identity,CFrame.Angles(0,math.pi/2,0),false)
+            check(Enum.AlignType.AllAxes,up,up,false)
+        "#));
+    }
+}
+
+#[test]
 fn orientation_holds_facing_during_swimming() {
     for legacy in [false,true] {
         run(&format!(r#"

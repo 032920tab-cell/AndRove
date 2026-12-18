@@ -172,6 +172,18 @@ impl Drive {
         self.target_at(body.pos, &body.rot, h)
     }
 
+    pub(super) fn constrains_yaw(&self, pos: [f64; 3], rot: &[f64; 9]) -> bool {
+        // AutoRotate turns about world Y. Use the same angular subspace as
+        // the solver, including rebased and two-attachment frames. The step
+        // length affects speed and impulse limits, not the constrained axes.
+        match self.target_at(pos, rot, 1.).map(|(target, _)| target) {
+            Some(Target::All(_)) => true,
+            Some(Target::Angle(axis, _)) => axis[1].abs() > 1e-6,
+            Some(Target::FreeTwist(axis, _)) => axis[0].hypot(axis[2]) > 1e-6,
+            None => false,
+        }
+    }
+
     fn target_at(&self, pos: [f64;3], rot: &[f64;9], h: f64) -> Option<(Target,f64)> {
         let goal = if self.frame.has_reference() {
             self.frame.basis(rot)

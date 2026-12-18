@@ -4869,8 +4869,12 @@ fn run_simulation(
             let mut driven_facing = false;
             let walking = matches!(cur_state, 3 | 4 | 5 | 7 | 8 | 12)
                 && combined_movers.iter().all(|m| match m {
-                    MoverSpec::AngularVelocity(_) | MoverSpec::AlignOrientation(_) => {
+                    MoverSpec::AngularVelocity(_) => {
                         driven_facing = true;
+                        true
+                    }
+                    MoverSpec::AlignOrientation(d) => {
+                        driven_facing |= d.constrains_yaw(root_pos, &root_rot);
                         true
                     }
                     MoverSpec::BodyAngularVelocity { max_torque, .. }
