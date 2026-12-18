@@ -2,7 +2,7 @@
 use super::*;
 use std::cell::OnceCell;
 
-/// One pull window per mixer, not a growing history per analyzer. Expose
+/// One hot pull window plus bounded active effects histories. Expose
 /// independent Lua arrays so edits by one caller cannot affect the next.
 pub(super) struct Window {
     id: String,
@@ -379,18 +379,26 @@ impl Renderer {
     }
 }
 
-// Retain only the last queried dynamics window and its end state. Replay
-// at most 100 ms of missed frames to bound work after long idle periods.
+// Keep independent active meters, bounded by both count and delay storage.
+// Preserve one oversized graph as before, without retaining others with it.
+const MAX_METERS: usize = 16;
+const HISTORY_BUDGET: usize = 2 * 1024 * 1024;
 pub(super) struct Cursor {
     end: f64,
+    reusable: bool,
     window: Rc<Window>,
     histories: Vec<filter::History>,
 }
 impl Cursor {
+    pub(super) fn invalidate(&mut self) { self.reusable = false; }
+    pub(super) fn id(&self) -> &str { &self.window.id }
+    pub(super) fn fresh(&self, now: f64) -> bool {
+        (now * RATE).round() - self.end <= RATE * 0.1
+    }
+
     pub(super) fn storage_bytes(&self, current: Option<&Rc<Window>>) -> usize {
         let shared = current.is_some_and(|w| Rc::ptr_eq(w, &self.window));
-        std::mem::size_of::<Self>()
-            + self.histories.capacity() * std::mem::size_of::<filter::History>()
+        self.histories.capacity() * std::mem::size_of::<filter::History>()
             + self
                 .histories
                 .iter()
@@ -470,7 +478,10 @@ fn mix(
         ensure_store(lua)
             .mixer
             .as_mut()
-            .and_then(|m| m.dynamics.take())
+            .and_then(|m| {
+                let index = m.dynamics.iter().position(|c| c.id() == id)?;
+                Some(m.dynamics.remove(index))
+            })
             .filter(|c| {
                 c.window.id == id
                     && c.window.signal.len() == n
@@ -561,8 +572,16 @@ fn window(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<Rc<Window>> {
     let epoch = ctx.borrow().nodes.epoch();
     if let Some(hit) = lua
         .app_data_ref::<Store>()
-        .and_then(|s| s.mixer.as_ref()?.window.clone())
-        .filter(|w| w.id == id && w.epoch == epoch)
+        .and_then(|s| {
+            let m = s.mixer.as_ref()?;
+            if let Some(w) = m.window.as_ref().filter(|w| w.id == id && w.epoch == epoch) {
+                return Some(w.clone());
+            }
+            let end = (s.clock * RATE).round();
+            m.dynamics.iter().find(|c| {
+                c.reusable && c.end == end && c.window.epoch == epoch && c.id() == id
+            }).map(|c| c.window.clone())
+        })
     {
         return Ok(hit);
     }
@@ -580,13 +599,20 @@ fn window(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<Rc<Window>> {
         let mut store = ensure_store(lua);
         let end = (store.clock * RATE).round();
         if let Some(m) = store.mixer.as_mut() {
-            m.dynamics = save.map(|histories| {
-                Box::new(Cursor {
-                    end,
-                    histories,
-                    window: result.clone(),
-                })
-            });
+            if let Some(histories) = save {
+                let next = Cursor { end, reusable: true, histories, window: result.clone() };
+                if !m.dynamics.is_empty() {
+                    let mut bytes = next.storage_bytes(None);
+                    let keep = m.dynamics.iter().rev().take(MAX_METERS - 1).take_while(|c| {
+                        bytes += c.storage_bytes(None);
+                        bytes <= HISTORY_BUDGET
+                    }).count();
+                    m.dynamics.drain(..m.dynamics.len() - keep);
+                }
+                m.dynamics.push(next);
+            } else {
+                m.dynamics.retain(|c| c.id() != id);
+            }
             m.window = Some(result.clone());
         }
     }

@@ -591,6 +591,64 @@ fn listener_echo_survives_animated_emitter_leaving_and_reentering_range() {
 }
 
 #[test]
+fn alternating_analyzers_keep_independent_echo_tails() {
+    let (lua, ctx, _) = setup();
+    lua.load(r#"
+        local function wire(s,t)
+            local w=Instance.new("Wire",audio)
+            w.SourceInstance=s;w.TargetInstance=t
+            assert(w.Connected)
+        end
+        function listen(wet)
+            local echo=Instance.new("AudioEcho",audio)
+            echo.DelayTime=.05;echo.Feedback=.5;echo.DryLevel=-80;echo.WetLevel=wet
+            local meter=Instance.new("AudioAnalyzer",audio)
+            wire(p,echo);wire(echo,meter)
+            return meter
+        end
+        a=listen(0)
+        b=listen(-6)
+        direct=Instance.new("AudioAnalyzer",audio)
+        wire(p,direct)
+        p:Play()
+    "#).exec().unwrap();
+    super::super::step(&lua,&ctx,0.01).unwrap();
+    lua.load("assert(a.PeakLevel<.0001 and b.PeakLevel<.0001);p:Stop()").exec().unwrap();
+    for expected in [0.5, 0.25, 0.125] {
+        super::super::step(&lua,&ctx,0.05).unwrap();
+        let (a,b,direct,again) = lua.load("return a.PeakLevel,b.PeakLevel,direct.PeakLevel,a.PeakLevel")
+            .eval::<(f64,f64,f64,f64)>().unwrap();
+        assert!((a-expected).abs()<0.001, "{a} vs {expected}");
+        assert!((b-expected*10f64.powf(-0.3)).abs()<0.001, "{b}");
+        assert_eq!(direct,0.);
+        assert_eq!(again,a);
+    }
+    let count = || ensure_store(&lua).mixer.as_ref().unwrap().dynamics.len();
+    assert_eq!(count(), 2);
+    lua.load("a:Destroy()").exec().unwrap();
+    super::super::step(&lua,&ctx,0.01).unwrap();
+    assert_eq!(count(), 1);
+    super::super::step(&lua,&ctx,0.11).unwrap();
+    assert_eq!(count(), 0);
+    lua.load(r#"
+        for i=1,24 do
+            local meter=listen(0)
+            assert(meter.PeakLevel==0)
+        end
+    "#).exec().unwrap();
+    assert_eq!(count(), 16);
+    lua.load(r#"
+        for i=1,4 do
+            local meter=listen(0)
+            local echo=meter:GetConnectedWires("Input")[1].SourceInstance
+            echo.DelayTime=5
+            assert(meter.PeakLevel==0)
+        end
+    "#).exec().unwrap();
+    assert!((1..=2).contains(&count()));
+}
+
+#[test]
 fn echo_repeats_after_stop_and_releases_recording_history() {
     let (lua, ctx, _) = setup();
     lua.load(r#"
