@@ -22,6 +22,10 @@ export function joinState(i: Instance): JoinState {
     case "connecting": return { stage: "connecting", tone: "violet", label: "Connecting", progress: 0 };
     case "teleporting": return { stage: "connecting", tone: "violet", label: "Teleporting", progress: 0 };
     case "connected":
+      if (i.load_progress?.stall === "connection")
+        return { stage: "connecting", tone: "warn", label: "No connection update", progress: 0 };
+      if (i.load_stage === "world" && i.load_progress?.stall === "world")
+        return { stage: "replicating", tone: "warn", label: "Replication stalled", progress: 0 };
       if (i.load_stage === "runtime") return { stage: "scripts", tone: "violet", label: "Starting Luau", progress: 0 };
       return { stage: "replicating", tone: "violet", progress: 0,
         label: i.load_stage === "globals" ? "Waiting for world"

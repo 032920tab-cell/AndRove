@@ -53,6 +53,7 @@ export interface Instance {
   phase: string;
   load_stage?: "globals" | "world" | "local_player" | "runtime" | null;
   load_progress?: {
+    stall?: "world" | "connection";
     schema_received: boolean;
     world_nodes: number;
     world_packets_committed: number;

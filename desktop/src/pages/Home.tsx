@@ -193,11 +193,15 @@ const ClientCard = memo(function ClientCard({ inst, account }: { inst: Instance;
 }, (a, b) => a.account === b.account && sameCard(a.inst, b.inst));
 
 function joinNote(inst: Instance, j: ReturnType<typeof joinState>): string {
+  if (j.stage === "connecting" && inst.phase === "connected" && inst.load_progress?.stall === "connection")
+    return "no update for 10 s · loading status may be stale";
   switch (j.stage) {
     case "thinking": return inst.rejoin_at ? `trying again in ${Math.max(0, Math.ceil((inst.rejoin_at - Date.now()) / 1000))} s` : "checking the Roblox session";
     case "locating": return inst.place_id ? `asking Roblox for a server · place ${inst.place_id}` : "asking Roblox for a server";
     case "connecting": return inst.phase === "teleporting" ? "moving to another server" : "connecting to the server";
     case "replicating":
+      if (inst.load_stage === "world" && inst.load_progress?.stall === "world")
+        return "no world packets accepted for 10 s";
       if (inst.load_stage === "local_player") return "world received · waiting for your player";
       if (inst.load_stage === "globals" && inst.load_progress?.schema_received === false)
         return "connected · waiting for the world schema";

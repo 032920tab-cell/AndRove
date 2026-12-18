@@ -418,7 +418,7 @@ pub fn worker(target: Target, options: Options) -> Result<(), String> {
         peak = peak.max(rss.unwrap_or(0));
         let mut sample = control.telemetry();
         sample["elapsed_seconds"] = json!(start.elapsed().as_secs_f64());
-        if let Some(message) = loading.observe(&sample) {
+        if let Some(message) = loading.annotate(&mut sample) {
             control.emit(json!({"kind":"notice","message":message}));
         }
         sample["rss_bytes"] = json!(rss);
@@ -738,6 +738,19 @@ struct LoadNotice {
 
 #[cfg(any(feature = "embedded-worker", test))]
 impl LoadNotice {
+    fn annotate(&mut self, sample: &mut Value) -> Option<&'static str> {
+        let message = self.observe(sample);
+        if sample["phase"] == "connected" && !self.was_ready && sample["load_progress"].is_object() {
+            let progress = &mut sample["load_progress"];
+            if self.stale_reported {
+                progress["stall"] = json!("connection");
+            } else if self.world_stalled {
+                progress["stall"] = json!("world");
+            }
+        }
+        message
+    }
+
     fn observe(&mut self, sample: &Value) -> Option<&'static str> {
         let allocation_seq = sample["allocation_seq"].as_u64();
         let wall = sample["elapsed_seconds"].as_f64();
@@ -942,6 +955,23 @@ mod tests {
         assert!(loading.observe(&sample(51, 2, 1, false)).unwrap().contains("stale"));
         assert!(loading.observe(&sample(52, 3, 1, true)).is_none());
         assert!(loading.observe(&sample(72, 3, 1, true)).is_none());
+    }
+
+    #[test]
+    fn worker_marks_each_stalled_sample_and_clears_on_recovery() {
+        let mut loading = LoadNotice::default();
+        let mut sample = |wall, connected, count| {
+            let mut data = json!({"phase":"connected","elapsed_seconds":wall,
+                "connected_seconds":connected,"load_stage":"world","luau_ready":false,
+                "load_progress":{"world_packets_committed":count,"initial_world_tag_received":false}});
+            loading.annotate(&mut data);
+            data["load_progress"]["stall"].clone()
+        };
+        assert_eq!(sample(1, 1, 2), Value::Null);
+        assert_eq!(sample(11, 11, 2), "world");
+        assert_eq!(sample(12, 12, 2), "world");
+        assert_eq!(sample(22, 12, 2), "connection");
+        assert_eq!(sample(23, 23, 3), Value::Null);
     }
 
     #[test]

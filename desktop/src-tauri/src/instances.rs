@@ -75,7 +75,16 @@ pub use crate::logbook::LogLine;
 use crate::logbook::{self, ClientFeed, History, SearchPage, SearchQuery, SessionBudget};
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum LoadStall {
+    Connection,
+    World,
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
 pub struct LoadProgress {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    stall: Option<LoadStall>,
     schema_received: bool,
     world_packets_committed: u64,
     world_packets_rejected: u64,
@@ -2079,6 +2088,16 @@ echo '{"kind":"finished","report":{"ok":true,"stopped_by_user":true}}'
                 "phase":"connected","load_stage":"world","load_progress":progress
             }}));
             assert!(manager.views()[0].load_progress.is_none());
+        }
+        for stall in [json!("world"), json!("connection"), Value::Null] {
+            manager.on_frame(id, generation, json!({"kind":"telemetry","data":{
+                "phase":"connected","load_stage":"world","luau_ready":false,
+                "load_progress":{"schema_received":true,"world_nodes":47,"stall":stall,
+                    "world_packets_committed":9,"world_packets_rejected":2}
+            }}));
+            let view = json!(&manager.views()[0]);
+            assert_eq!(view["load_progress"]["stall"], stall);
+            assert_eq!(view["load_progress"]["world_nodes"], 47);
         }
         manager.kill_all();
         std::fs::remove_dir_all(dir).unwrap();
