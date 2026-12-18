@@ -99,14 +99,9 @@ struct ClosedEntry {
 
 pub struct SignalHub {
     signals: RawHashMap<SignalKey, Vec<ConnectionRecord>, RandomState>,
-    /// Every (world, instance) that has had a key in `signals` since its last
-    /// `cleanup_instance` (a superset: keys removed elsewhere leave theirs here).
-    /// An instance not listed has no keys, so destroying it skips the walk over
-    /// every connection in the game.
-    keyed_instances: RawHashMap<ClosedKey, TimelineInterest, foldhash::fast::RandomState>,
-    /// For each signal name, every (world, instance) that has had a key of that name
-    /// in `signals` since its last `cleanup_instance` (a superset, like
-    /// `keyed_instances`): `observed_ids` reads these instead of every connection.
+    /// Count distinct signal keys, not callbacks. Both indexes are updated
+    /// whenever the first record arrives or the last one leaves.
+    keyed_instances: RawHashMap<ClosedKey, SignalCounts, foldhash::fast::RandomState>,
     keys_by_name: RawHashMap<Arc<str>, RawHashMap<ClosedKey, (), RandomState>, RandomState>,
     closed_instances: RawHashMap<ClosedKey, ClosedEntry, RandomState>,
     closed_order: VecDeque<ClosedKey>,
@@ -230,8 +225,7 @@ pub(crate) fn connection_descriptors(
         Vec::new()
     };
     if remove_key {
-        state.signals.remove(&key);
-        state.maybe_shrink_signals();
+        state.remove_signal(key);
     }
     Ok(out)
 }
@@ -248,23 +242,53 @@ impl SignalHub {
     }
 
     fn records_mut(&mut self, key: &SignalKey) -> &mut Vec<ConnectionRecord> {
-        let interest = match self.keyed_instances.get_mut(&ClosedKeyRef(key.0, &key.1)) {
-            Some(interest) => interest,
-            None => self.keyed_instances.entry((key.0, key.1.clone())).or_default(),
-        };
-        interest.loops |= key.2.as_ref() == "DidLoop";
-        interest.frames |= key.2.as_ref() == "KeyframeReached" || key.2.starts_with("marker:");
-        let named = match self.keys_by_name.get_mut(key.2.as_ref()) {
-            Some(named) => named,
-            None => self
-                .keys_by_name
-                .entry(key.2.clone())
-                .or_insert_with(|| RawHashMap::with_hasher(RandomState::new())),
-        };
-        if !named.contains_key(&ClosedKeyRef(key.0, &key.1)) {
-            named.insert((key.0, key.1.clone()), ());
+        self.signals.entry(key.clone()).or_insert_with(|| {
+            let counts = self.keyed_instances.entry((key.0, key.1.clone())).or_default();
+            counts.keys += 1;
+            counts.frames += u32::from(frame_signal(&key.2));
+            counts.loops |= key.2.as_ref() == "DidLoop";
+            self.keys_by_name.entry(key.2.clone())
+                .or_insert_with(|| RawHashMap::with_hasher(RandomState::new()))
+                .insert((key.0, key.1.clone()), ());
+            Vec::new()
+        })
+    }
+
+    fn unindex(&mut self, key: SignalKeyRef<'_>) {
+        let id = ClosedKeyRef(key.0, key.1);
+        if let Some(counts) = self.keyed_instances.get_mut(&id) {
+            counts.keys -= 1;
+            counts.frames -= u32::from(frame_signal(key.2));
+            if key.2 == "DidLoop" { counts.loops = false; }
+            if counts.keys == 0 { self.keyed_instances.remove(&id); }
         }
-        self.signals.entry(key.clone()).or_default()
+        if let Some(ids) = self.keys_by_name.get_mut(key.2) {
+            ids.remove(&id);
+            if ids.is_empty() {
+                self.keys_by_name.remove(key.2);
+            } else if ids.capacity() > 16 && ids.len() * 4 <= ids.capacity() {
+                ids.shrink_to(ids.len() * 2);
+            }
+        }
+    }
+
+    fn remove_signal(&mut self, key: SignalKeyRef<'_>) {
+        if self.signals.remove(&key).is_some() {
+            self.unindex(key);
+            self.maybe_shrink_signals();
+        }
+    }
+
+    fn retain_records(&mut self, mut keep: impl FnMut(&mut Vec<ConnectionRecord>) -> bool) {
+        let mut removed = Vec::new();
+        self.signals.retain(|key, records| {
+            if keep(records) { return true; }
+            removed.push(key.clone());
+            false
+        });
+        for key in &removed {
+            self.unindex(key_ref(key));
+        }
     }
 
     /// A handle to the running thread for a record's `creator_thread`.
@@ -323,14 +347,19 @@ impl SignalHub {
             false
         };
         if remove_key {
-            self.signals.remove(&key);
-            self.maybe_shrink_signals();
+            self.remove_signal(key);
         }
     }
 
     fn maybe_shrink_signals(&mut self) {
         let len = self.signals.len();
         let cap = self.signals.capacity();
+        if self.keyed_instances.capacity() > 16 && self.keyed_instances.len() * 4 <= self.keyed_instances.capacity() {
+            self.keyed_instances.shrink_to(self.keyed_instances.len() * 2);
+        }
+        if self.keys_by_name.capacity() > 16 && self.keys_by_name.len() * 4 <= self.keys_by_name.capacity() {
+            self.keys_by_name.shrink_to(self.keys_by_name.len() * 2);
+        }
         if len == 0 {
             self.keyed_instances = RawHashMap::with_hasher(Default::default());
             self.keys_by_name = RawHashMap::with_hasher(RandomState::new());
@@ -537,8 +566,17 @@ pub(super) fn may_observe_touches(lua: &Lua) -> bool {
     state.keys_by_name.contains_key("Touched") || state.keys_by_name.contains_key("TouchEnded")
 }
 
-/// Conservative like keyed_instances: a disconnected listener may still
-/// request traversal, but a property listener alone never needs keyframes.
+#[derive(Default)]
+struct SignalCounts {
+    keys: u32,
+    frames: u32,
+    loops: bool,
+}
+
+fn frame_signal(name: &str) -> bool {
+    name == "KeyframeReached" || name.starts_with("marker:")
+}
+
 #[derive(Clone, Copy, Default)]
 pub(super) struct TimelineInterest {
     pub loops: bool,
@@ -548,7 +586,9 @@ pub(super) struct TimelineInterest {
 pub(super) fn timeline_interest(lua: &Lua, ctx: &WorldRef, id: &str) -> TimelineInterest {
     let Some(hub) = lua.app_data_ref::<SignalHubRef>() else { return TimelineInterest::default() };
     let state = hub.borrow();
-    state.keyed_instances.get(&ClosedKeyRef(world_key(ctx), id)).copied().unwrap_or_default()
+    state.keyed_instances.get(&ClosedKeyRef(world_key(ctx), id))
+        .map(|counts| TimelineInterest { frames: counts.frames != 0, loops: counts.loops })
+        .unwrap_or_default()
 }
 
 /// Conservative batch check: any signal on an instance (even stale keys)
@@ -596,8 +636,7 @@ pub(crate) fn has_listeners(lua: &Lua, ctx: &WorldRef, id: &str, key: &str) -> R
         false
     };
     if remove_key {
-        hub.signals.remove(&key_ref);
-        hub.maybe_shrink_signals();
+        hub.remove_signal(key_ref);
     }
     Ok(has)
 }
@@ -608,7 +647,7 @@ pub(crate) fn storage_bytes(lua: &Lua) -> usize {
     let Ok(hub) = hub.try_borrow() else { return 0 };
     hub.signals.capacity() * size_of::<(SignalKey, Vec<ConnectionRecord>)>()
         + hub.signals.values().map(|v| v.capacity()).sum::<usize>() * size_of::<ConnectionRecord>()
-        + hub.keyed_instances.capacity() * size_of::<(ClosedKey, TimelineInterest)>()
+        + hub.keyed_instances.capacity() * size_of::<(ClosedKey, SignalCounts)>()
         + hub.closed_instances.capacity() * size_of::<(ClosedKey, ClosedEntry)>()
         + hub.closed_order.capacity() * size_of::<ClosedKey>()
 }
@@ -618,7 +657,7 @@ pub(crate) fn storage_bytes(lua: &Lua) -> usize {
 pub fn diagnostics(lua: &Lua) -> Result<SignalDiagnostics> {
     let hub = app_hub(lua)?;
     let mut hub = hub.borrow_mut();
-    hub.signals.retain(|_, records| {
+    hub.retain_records(|records| {
         records.retain(|record| record.is_live(lua));
         maybe_shrink_records(records);
         !records.is_empty()
@@ -731,12 +770,7 @@ pub(crate) fn deferred_once(
         } else { Ok(()) };
         let mut state = hub.borrow_mut();
         let uid = world_key(&ctx);
-        state.signals.remove(&SignalKeyRef(uid, &id, "Ready"));
-        state.keyed_instances.remove(&ClosedKeyRef(uid, &id));
-        if let Some(set) = state.keys_by_name.get_mut("Ready") {
-            set.remove(&ClosedKeyRef(uid, &id));
-            if set.is_empty() { state.keys_by_name.remove("Ready"); }
-        }
+        state.remove_signal(SignalKeyRef(uid, &id, "Ready"));
         result
     })?;
     scheduler::enqueue(lua, deliver, args)?;
@@ -937,8 +971,7 @@ pub fn disconnect_owned(lua: &Lua, ctx: &WorldRef, id: &str, key: &str, owner: &
         false
     };
     if remove_key {
-        state.signals.remove(&key_ref);
-        state.maybe_shrink_signals();
+        state.remove_signal(key_ref);
     }
     Ok(())
 }
@@ -961,7 +994,7 @@ pub(crate) fn disconnect_script_connections(
     let mut removed = 0;
     // Many connections share a creator thread; look each one up once.
     let mut by_thread: std::collections::HashMap<usize, bool> = std::collections::HashMap::new();
-    hub.signals.retain(|_, records| {
+    hub.retain_records(|records| {
         let before = records.len();
         records.retain(|record| {
             // Engine listeners (`connect_owned`) and native rows are not a
@@ -997,7 +1030,7 @@ pub fn cleanup_owner(lua: &Lua, owner: &str) -> Result<usize> {
     let hub = app_hub(lua)?;
     let mut hub = hub.borrow_mut();
     let mut removed = 0;
-    hub.signals.retain(|_, records| {
+    hub.retain_records(|records| {
         let before = records.len();
         records.retain(|c| c.owner.as_deref() != Some(owner));
         removed += before - records.len();
@@ -1083,8 +1116,7 @@ pub(super) fn has_receivers(lua: &Lua, ctx: &WorldRef, id: &str, key: &str) -> R
         false
     };
     if remove_key {
-        state.signals.remove(&key_ref);
-        state.maybe_shrink_signals();
+        state.remove_signal(key_ref);
     }
     Ok(has)
 }
@@ -1196,8 +1228,7 @@ pub fn fire(lua: &Lua, ctx: &WorldRef, id: &str, key: &str, args: MultiValue) ->
             false
         };
         if remove_key {
-            state.signals.remove(&key_ref);
-            state.maybe_shrink_signals();
+            state.remove_signal(key_ref);
         }
     }
     if deliveries.is_empty() {
@@ -1355,8 +1386,7 @@ fn deliver_firesignal(lua: &Lua, hub: &SignalHubRef, kref: SignalKeyRef<'_>, arg
             false
         };
         if remove_key {
-            state.signals.remove(&kref);
-            state.maybe_shrink_signals();
+            state.remove_signal(kref);
         }
     }
     for delivery in deliveries {
@@ -1972,8 +2002,7 @@ fn disconnect(lua: &Lua, this: &ConnectionHandle) -> Result<()> {
         false
     };
     if remove_key {
-        state.signals.remove(&kref);
-        state.maybe_shrink_signals();
+        state.remove_signal(kref);
     }
     Ok(())
 }
@@ -1994,8 +2023,7 @@ fn disconnect_foreign(lua: &Lua, foreign: &ForeignConnection) -> Result<()> {
             false
         };
         if remove_key {
-            state.signals.remove(&kref);
-            state.maybe_shrink_signals();
+            state.remove_signal(kref);
         }
         Ok(())
     })?;
