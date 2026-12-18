@@ -233,6 +233,21 @@ fn rotation_before_position_retains_axis_history_without_exposing_an_origin() {
                 local a=workspace.Point
                 assert(not pcall(function() return a.Position end))
                 assert(not pcall(function() return a.WorldCFrame end))
+                vec(a.Axis,-Vector3.zAxis)
+                vec(a.WorldSecondaryAxis,Vector3.yAxis)
+                local child=Instance.new("Attachment",a)
+                child.Orientation=Vector3.new(0,90,0)
+                vec(child.WorldAxis,-Vector3.xAxis)
+                assert(not pcall(function() return child.WorldPosition end))
+                child:Destroy()
+                local copy=a:Clone()
+                assert(not pcall(function() return copy.Position end))
+                copy.Position=Vector3.new(4,5,6)
+                vec(copy.Axis,-Vector3.zAxis)
+                vec(copy.Position,Vector3.new(4,5,6))
+                a.WorldPosition=Vector3.new(12,3,4)
+                vec(a.Axis,-Vector3.zAxis)
+                vec(a.Position,Vector3.new(2,3,4))
             "#);
             assert_eq!(update(&mut r, 3, "point", json!({"SecondaryAxis":{"$vector3":[1,0,0]}}))["ok"], true);
             assert_eq!(update(&mut r, 4, "point", json!({"Position":{"$vector3":[1,2,3]}}))["ok"], true);

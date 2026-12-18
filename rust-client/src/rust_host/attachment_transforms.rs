@@ -346,12 +346,16 @@ fn received_frame(node: &world::Node) -> mlua::Result<Json> {
     finish_components(raw, missing_position)
 }
 
-pub(crate) fn attachment_frame(node: &world::Node) -> mlua::Result<Json> {
+fn attachment_components(node: &world::Node) -> mlua::Result<Json> {
     if let Some(raw) = node.local_overrides.get("CFrame") {
         validate_frame(raw)?;
         return Ok(raw.clone());
     }
-    let raw = received_frame(node)?;
+    received_frame(node)
+}
+
+pub(crate) fn attachment_frame(node: &world::Node) -> mlua::Result<Json> {
+    let raw = attachment_components(node)?;
     if raw["$cframe"].get("position").is_none() {
         return Err(err("attachment position is unavailable"));
     }
@@ -451,7 +455,7 @@ pub(crate) fn preserve_attachment_pose(node: &world::Node, properties: &mut Map<
     {
         return;
     }
-    let raw = attachment_frame(node).unwrap_or_else(|_| json!({"$cframe":{}}));
+    let raw = attachment_components(node).unwrap_or_else(|_| json!({"$cframe":{}}));
     properties.remove(RECEIVED_POSE);
     for key in LOCAL {
         properties.remove(key);
@@ -532,7 +536,7 @@ pub(crate) fn attachment_origin(ctx: &WorldRef, id: &str, key: &str) -> Option<S
 }
 
 fn parent_frame(ctx: &WorldRef, id: &str, animated: bool) -> mlua::Result<Frame> {
-    ancestor_frame(ctx, id, animated, |node| frame(ctx, node, "Transform"))
+    ancestor_frame(ctx, id, animated, false, |node| frame(ctx, node, "Transform"))
 }
 
 // IK runs before the animation batch is committed. Keep the same world
@@ -547,7 +551,7 @@ pub(crate) fn animated_frame(
     if world::is_a(ctx, id, "Bone") {
         local = local.mul(Frame::from_cf(&transform(id)?).ok()?).ok()?;
     }
-    let parent = ancestor_frame(ctx, id, true, |node| {
+    let parent = ancestor_frame(ctx, id, true, false, |node| {
         Frame::from_cf(&transform(node).ok_or_else(|| err("missing bone transform"))?)
     }).ok()?;
     parent.mul(local).ok().map(Frame::value)
@@ -557,6 +561,7 @@ fn ancestor_frame(
     ctx: &WorldRef,
     id: &str,
     animated: bool,
+    rotation_only: bool,
     transform: impl Fn(&str) -> mlua::Result<Frame>,
 ) -> mlua::Result<Frame> {
     let mut result = Frame::identity();
@@ -576,7 +581,13 @@ fn ancestor_frame(
             return Ok(result);
         }
         if attachment(ctx, &id) {
-            let mut local = frame(ctx, &id, "CFrame")?;
+            let mut local = if rotation_only {
+                let mut raw = components(ctx, &id)?;
+                rotation_workspace(&mut raw)?;
+                Frame::decode(&raw)?
+            } else {
+                frame(ctx, &id, "CFrame")?
+            };
             if animated && world::is_a(ctx, &id, "Bone") {
                 local = local.mul(transform(&id)?)?;
             }
@@ -593,12 +604,31 @@ fn ancestor_frame(
     }
     Ok(result)
 }
+// Rotation reads and position edits can use a partial received pose. Keep
+// the ordinary CFrame getter strict for callers that need the translation.
+fn components(ctx: &WorldRef, id: &str) -> mlua::Result<Json> {
+    world::get_property(ctx, id, "CFrame").or_else(|error| {
+        if !attachment(ctx, id) {
+            return Err(error);
+        }
+        ctx.borrow().nodes.with_node(id, attachment_components).ok_or(error)?
+    })
+}
+
 pub(super) fn value(ctx: &WorldRef, id: &str, key: &str) -> mlua::Result<Json> {
     readable_attachment(ctx, id)?;
     if key == "Transform" && world::is_a(ctx, id, "Bone") {
         return world::get_property(ctx, id, key);
     }
-    let raw = world::get_property(ctx, id, "CFrame")?;
+    let rotation_only = matches!(key.strip_prefix("World").unwrap_or(key),
+        "Axis" | "SecondaryAxis" | "Rotation" | "Orientation");
+    let raw = if rotation_only {
+        let mut raw = components(ctx, id)?;
+        rotation_workspace(&mut raw)?;
+        raw
+    } else {
+        world::get_property(ctx, id, "CFrame")?
+    };
     if LOCAL.contains(&key) {
         return local_value(&raw, key);
     }
@@ -612,7 +642,7 @@ pub(super) fn value(ctx: &WorldRef, id: &str, key: &str) -> mlua::Result<Json> {
         }
         return Ok(pose.json());
     }
-    let parent = parent_frame(ctx, id, false)?;
+    let parent = ancestor_frame(ctx, id, false, rotation_only, |node| frame(ctx, node, "Transform"))?;
     if key == "WorldPosition" {
         let p = rotated(parent, position(&raw)?);
         return Ok(json!({"$vector3":std::array::from_fn::<_,3,_>(|i|parent.p[i]+p[i])}));
@@ -641,7 +671,7 @@ fn fingerprint(ctx: &WorldRef, id: &str, key: &str) -> mlua::Result<String> {
             )
         })
         .ok_or_else(|| err("attachment unavailable"))?;
-    let raw = world::get_property(ctx, id, "CFrame").ok();
+    let raw = components(ctx, id).ok();
     let input = json!({"frame":raw,"parent_frame":parent,"parent":node_parent,"class":node_class,"revision":node_revision,
         "sequence":ctx.borrow().sequence,"transform":if node_class=="Bone"{world::get_property(ctx,id,"Transform").ok()}else{None}});
     Ok(format!(
@@ -663,7 +693,7 @@ fn set_json(lua: &Lua, ctx: &WorldRef, id: &str, key: &str, input: &Json) -> mlu
         Frame::decode(input)?;
         Map::from_iter([("Transform".into(), input.clone())])
     } else {
-        let raw = world::get_property(ctx, id, "CFrame").unwrap_or_else(|_| {
+        let raw = components(ctx, id).unwrap_or_else(|_| {
             ctx.borrow()
                 .nodes
                 .with_node(id, |n| world::node_property(n, "CFrame"))
