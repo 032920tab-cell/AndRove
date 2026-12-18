@@ -2765,6 +2765,15 @@ fn vertical_rail_impact_uses_each_endpoints_gravity_state() {
                     near(relative,v(0,6,0),cls.." rebound")
                     if not fixed then
                         near(p.AssemblyLinearVelocity+q.AssemblyLinearVelocity,v(0,-9,0),"momentum")
+                        q.CFrame=p.CFrame
+                        p.AssemblyLinearVelocity,q.AssemblyLinearVelocity=Vector3.zero,Vector3.zero
+                        j.ActuatorType=Enum.ActuatorType.Motor
+                        j.MotorMaxAcceleration,j.MotorMaxForce=1000,480
+                        j.Velocity=if rev then -10 else 10
+                        step()
+                        near(p.AssemblyLinearVelocity,Vector3.zero,"weight balanced")
+                        near(q.AssemblyLinearVelocity,v(0,-1,0),"motor reaction")
+                        j.ActuatorType=Enum.ActuatorType.None
                     end
                 end
             end
@@ -2839,6 +2848,42 @@ fn resting_rail_supports_gravity_without_repeated_restitution() {
                 step()
                 near(q.AssemblyLinearVelocity,v(0,12-workspace.Gravity/60,0),"release")
             end
+            j:Destroy()
+        end
+    "#);
+}
+
+#[test]
+fn flying_rail_sweep_reaches_floor_on_return_leg() {
+    run(r#"
+        workspace.Gravity=14400
+        p.Anchored=true
+        local q,b=body(0)
+        q.Size=v(.25,.25,.25)
+        q.CanCollide=true
+        local model=Instance.new("Model",workspace)
+        q.Name="HumanoidRootPart"
+        q.Parent=model
+        model.PrimaryPart=q
+        local hum=Instance.new("Humanoid",model)
+        hum:ChangeState(Enum.HumanoidStateType.Flying)
+        local floor=body(0)
+        floor.Anchored,floor.CanCollide=true,true
+        floor.Size=v(4,.25,4)
+        floor.Position=p.Position-v(0,1.5,0)
+        floor.CustomPhysicalProperties=PhysicalProperties.new(1,0,0)
+        a.CFrame=CFrame.fromMatrix(Vector3.zero,Vector3.yAxis,-Vector3.xAxis)
+        b.CFrame=a.CFrame
+        for _,cls in {"PrismaticConstraint","CylindricalConstraint"} do
+            local j=Instance.new(cls,workspace)
+            j.LimitsEnabled,j.Restitution=true,1
+            j.LowerLimit,j.UpperLimit=-5,1
+            j.Attachment0,j.Attachment1=a,b
+            q.CFrame=p.CFrame
+            q.AssemblyLinearVelocity=v(0,240,0)
+            step()
+            near(q.Position,p.Position-v(0,1.25,0),cls.." floor contact")
+            near(q.AssemblyLinearVelocity,Vector3.zero,cls.." inelastic floor")
             j:Destroy()
         end
     "#);

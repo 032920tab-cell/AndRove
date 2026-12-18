@@ -153,7 +153,11 @@ pub(super) fn crossings(
         let motor = rate - (initial + acceleration * dt);
         let change = if ends[0].is_some() { -motor } else { motor };
         let mut driven = add3(body.lin_vel, scale3(axis, change));
-        driven[1] -= gravity * dt;
+        // Use the same gravity state as the rail crossing time. Otherwise
+        // a flying body's upward sweep and return path can both vanish.
+        if !body.humanoid_flying {
+            driven[1] -= gravity * dt;
+        }
         let area = Aabb3::from_center_extents(body.center(), [extent; 3])
             .swept(scale3(driven, dt))
             .swept(scale3(axis, -dot3(driven, axis) * dt * (1. + restitution)));
