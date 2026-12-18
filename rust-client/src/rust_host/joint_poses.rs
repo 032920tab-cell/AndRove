@@ -250,9 +250,19 @@ pub(crate) fn advance_motors(
         }
     }
     let mut updates = Vec::new();
+    // Reverse the membership check: walk each selected component once,
+    // instead of allocating an owned list of its parts for every motor.
+    let selected = std::cell::OnceCell::new();
     state.borrow_mut().motors.retain(|id| {
         let Some(edge) = graph.edge(id).filter(|edge| edge.active) else { return false };
         let Some(part) = edge.a.as_deref() else { return false };
+        if let Some(parts) = filter {
+            if !parts.contains(part) && !selected.get_or_init(|| {
+                graph.selected_rigid_parts(parts.iter().map(String::as_str))
+            }).contains(part) {
+                return true;
+            }
+        }
         let number = |field| world::get_property(ctx, id, field).ok()
             .and_then(|v| v.as_f64()).filter(|x| x.is_finite()).unwrap_or(0.);
         let speed = number("MaxVelocity");
@@ -264,13 +274,6 @@ pub(crate) fn advance_motors(
         if !root.map_or_else(|| ctx.borrow().nodes.class_name(&container) == Some("Workspace"),
             |root| root == container) {
             return true;
-        }
-        if let Some(parts) = filter {
-            if !parts.contains(part) && !graph.connected(part, true).is_ok_and(|ids| {
-                ids.iter().any(|id| parts.contains(id))
-            }) {
-                return true;
-            }
         }
         let travel = speed * 60. * dt;
         let next = target.clamp(current - travel, current + travel);

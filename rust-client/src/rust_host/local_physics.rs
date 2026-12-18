@@ -5082,17 +5082,9 @@ fn run_simulation(
         let Some(filter) = filter_parts.filter(|f| !f.contains(part) && !visited_members.contains(part)) else { return true };
         if !graph.incident.contains_key(part) { return false; }
         let included = selected_pins.get_or_insert_with(|| {
-            let mut seen = HashSet::default();
-            let mut pins = HashSet::<&str, foldhash::fast::RandomState>::default();
-            for id in filter {
-                if !root_set.contains_key(id.as_str()) || scene.moving_part(root_set,id).is_some() {
-                    continue;
-                }
-                if let Ok(others) = graph.connected_ids(id,&mut seen) {
-                    pins.extend(others);
-                }
-            }
-            pins
+            graph.selected_rigid_parts(filter.iter().map(String::as_str).filter(|id| {
+                root_set.contains_key(*id) && scene.moving_part(root_set, id).is_none()
+            }))
         });
         included.contains(part)
     };

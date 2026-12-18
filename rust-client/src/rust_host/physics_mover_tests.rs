@@ -4716,6 +4716,45 @@ fn long_steps_check_work_before_mutation_and_only_charge_selected_bodies() {
 }
 
 #[test]
+fn filtered_motor_chain_tracks_splits_and_rejoins_without_stepping_other_rigs() {
+    run(r#"
+        local function chain(x)
+            local base = body(x)
+            base.Anchored = true
+            local prev, motors = base, {}
+            for i=1,8 do
+                local part = body(x)
+                part.CanCollide = false
+                local motor = Instance.new("Motor6D", prev)
+                motor.Part0, motor.Part1 = prev, part
+                motor.MaxVelocity, motor.DesiredAngle = .01, 1
+                motors[i], prev = motor, part
+            end
+            return motors, prev
+        end
+        local motors, tip = chain(30)
+        local other, endPart = chain(60)
+        local function check(list, first, last, expected)
+            for i=first,last do
+                assert(math.abs(list[i].CurrentAngle - expected) < .0001, i)
+            end
+        end
+        workspace:StepPhysics(1/60, {tip})
+        check(motors,1,8,.01)
+        check(other,1,8,0)
+        motors[4].Enabled = false
+        workspace:StepPhysics(1/60, {tip})
+        check(motors,1,4,.01)
+        check(motors,5,8,.02)
+        motors[4].Enabled = true
+        workspace:StepPhysics(1/60, {tip,tip,endPart})
+        check(motors,1,4,.02)
+        check(motors,5,8,.03)
+        check(other,1,8,.01)
+    "#);
+}
+
+#[test]
 fn long_manual_step_advances_motion_and_motors_for_the_same_duration() {
     run(r#"
         local q = body(30)
