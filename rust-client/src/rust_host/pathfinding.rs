@@ -1070,6 +1070,7 @@ enum ShapeGeometry {
 }
 
 struct SolidObstacle {
+    clearance_scale: f32,
     bounds: Bounds,
     geom: ShapeGeometry,
     cost_mult: f64,
@@ -1078,6 +1079,7 @@ struct SolidObstacle {
 }
 
 struct ModifierZone {
+    clearance_scale: f32,
     bounds: Bounds,
     geom: ShapeGeometry,
     cost_mult: f64,
@@ -1095,6 +1097,7 @@ enum ModifierMode {
 
 #[derive(Clone)]
 struct ModifierInfo {
+    clearance_scale: f32,
     mode: ModifierMode,
     label: String,
 }
@@ -2000,7 +2003,14 @@ impl NavWorld {
             } else {
                 ModifierMode::Legacy
             };
-            let info = ModifierInfo { mode, label: bounded_label(prop("Label")) };
+            // Treat the schema's zero default as inherited clearance. Bound
+            // the resulting radius by the same limit as an explicit agent.
+            let clearance_scale = if class == "NavigationModifier" {
+                prop("ClearanceScale").and_then(|v| v.as_f64())
+                    .filter(|s| s.is_finite() && *s > 0.)
+                    .map_or(1., |s| s.min(128. / params.radius) as f32)
+            } else { 1. };
+            let info = ModifierInfo { mode, clearance_scale, label: bounded_label(prop("Label")) };
             if let Some(parent_id) = world.nodes.live_parent(mod_id) {
                 if let Some(p_cls) = world.nodes.class_name(&parent_id) {
                     let is_bp = *is_basepart_cache
@@ -2019,7 +2029,15 @@ impl NavWorld {
             }
         }
 
-        let expanded_bounds = query_bounds.navigation_region(params);
+        let mut expanded_bounds = query_bounds.navigation_region(params);
+        let max_scale = part_modifiers.values().chain(model_modifiers.values())
+            .filter(|m| m.mode != ModifierMode::Ignored)
+            .fold(1_f32, |s, m| s.max(m.clearance_scale));
+        let extra = params.radius * f64::from(max_scale - 1.);
+        for axis in [0, 2] {
+            expanded_bounds.low[axis] -= extra;
+            expanded_bounds.high[axis] += extra;
+        }
 
         let mut solids = Vec::new();
         let mut zones = Vec::new();
@@ -2097,6 +2115,7 @@ impl NavWorld {
                 .unwrap_or(true);
             let mode = modifier.as_ref().map_or(ModifierMode::Legacy, |m| m.mode);
             if mode == ModifierMode::Ignored { continue; }
+            let clearance_scale = modifier.as_ref().map_or(1., |m| m.clearance_scale);
             if !can_collide && modifier.is_none() {
                 continue;
             }
@@ -2161,6 +2180,7 @@ impl NavWorld {
                             .unwrap_or(geom)
                     } else { geom };
                     zones.push(ModifierZone {
+                        clearance_scale,
                         bounds,
                         geom,
                         cost_mult,
@@ -2173,6 +2193,7 @@ impl NavWorld {
                     pending_meshes.push((solids.len(), id));
                 }
                 solids.push(SolidObstacle {
+                    clearance_scale,
                     bounds,
                     geom,
                     cost_mult,
@@ -2191,6 +2212,7 @@ impl NavWorld {
             let mesh = std::rc::Rc::new(mesh);
             let base = solids.len();
             let mut first = mesh.closed_shell().then(|| SolidObstacle {
+                clearance_scale: solids[slot].clearance_scale,
                 bounds: solids[slot].bounds, geom: ShapeGeometry::Interior(mesh.clone()),
                 cost_mult: 1., label: String::new(), is_truss: false,
             });
@@ -2207,6 +2229,7 @@ impl NavWorld {
                     None => ShapeGeometry::Hull { mesh: mesh.clone(), index },
                 };
                 let piece = SolidObstacle {
+                    clearance_scale: solids[slot].clearance_scale,
                     bounds, geom, cost_mult: solids[slot].cost_mult,
                     label: solids[slot].label.clone(), is_truss: false,
                 };
@@ -2231,6 +2254,7 @@ impl NavWorld {
 
         let pad = params.radius + if params.can_climb { 0.75 } else { 0.5 };
         for (idx, obs) in solids.iter().enumerate() {
+            let pad = pad.max(params.radius * f64::from(obs.clearance_scale));
             let Ok(idx16) = u16::try_from(idx) else { break };
             let bx0 = (((obs.bounds.low[0] - pad - origin_x) / BUCKET_SIZE).floor().max(0.0) as usize)
                 .min(nx - 1);
@@ -2247,6 +2271,7 @@ impl NavWorld {
             }
         }
         for (idx, zone) in zones.iter().enumerate() {
+            let pad = pad.max(params.radius * f64::from(zone.clearance_scale));
             let Ok(idx16) = u16::try_from(idx) else { break };
             let bx0 = (((zone.bounds.low[0] - pad - origin_x) / BUCKET_SIZE).floor().max(0.0) as usize)
                 .min(nx - 1);
@@ -2432,6 +2457,7 @@ impl NavWorld {
                     if bounds.overlaps(expanded_bounds) {
                         if solids.len() >= MAX_OBSTACLES_IN_QUERY { return None; }
                         solids.push(SolidObstacle {
+                            clearance_scale: 1.,
                             bounds,
                             geom: ShapeGeometry::Triangle { pts },
                             cost_mult,
@@ -2538,12 +2564,13 @@ impl NavWorld {
                 continue;
             }
             let upper_lo = floor_y + step_band + 0.02;
+            let radius = (params.radius * f64::from(obs.clearance_scale) - 0.02).max(0.);
             if upper_lo < head_y
                 && obs.bounds.high[1] >= upper_lo
                 && obs.bounds.low[1] <= head_y
                 && obs
                     .geom
-                    .intersects_cylinder(x, z, params.radius - 0.02, upper_lo, head_y - 0.02)
+                    .intersects_cylinder(x, z, radius, upper_lo, head_y - 0.02)
             {
                 return None;
             }
@@ -2554,7 +2581,7 @@ impl NavWorld {
                 && obs.geom.intersects_cylinder(
                     x,
                     z,
-                    params.radius - 0.02,
+                    radius,
                     floor_y + 0.08,
                     head_y - 0.02,
                 )
@@ -2575,7 +2602,7 @@ impl NavWorld {
             if zone.geom.intersects_cylinder(
                 x,
                 z,
-                (params.radius * 0.5).max(0.25),
+                (params.radius * 0.5 * f64::from(zone.clearance_scale)).max(0.25),
                 floor_y - 0.05,
                 head_y,
             ) {
@@ -2610,7 +2637,8 @@ impl NavWorld {
             if obs.bounds.high[1] < y_lo || obs.bounds.low[1] > y_hi {
                 continue;
             }
-            if obs.geom.intersects_cylinder(x, z, r, y_lo, y_hi) {
+            let clearance = (radius * f64::from(obs.clearance_scale) - 0.02).max(0.05);
+            if obs.geom.intersects_cylinder(x, z, clearance, y_lo, y_hi) {
                 return false;
             }
         }
@@ -2622,7 +2650,7 @@ impl NavWorld {
             {
                 continue;
             }
-            if zone.geom.intersects_cylinder(x, z, r * 0.5, y_lo, y_hi) {
+            if zone.geom.intersects_cylinder(x, z, r * 0.5 * f64::from(zone.clearance_scale), y_lo, y_hi) {
                 return false;
             }
         }

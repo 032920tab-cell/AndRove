@@ -2795,6 +2795,35 @@ mod tests {
     }
 
     #[test]
+    fn navigation_modifier_scales_clearance_for_model_walls() {
+        let (lua, _) = setup();
+        lua.load(r#"
+            local nav = game:GetService("NavigationService")
+            local floor = Instance.new("Part", workspace)
+            floor.Anchored, floor.Size = true, Vector3.new(100,1,12)
+            local walls = Instance.new("Model", workspace)
+            for _,side in {-1,1} do
+                local wall = Instance.new("Part", walls)
+                wall.Anchored, wall.Size = true, Vector3.new(8,30,40)
+                wall.Position = Vector3.new(0,15,side*21.5)
+            end
+            local m = Instance.new("NavigationModifier", walls)
+            local start, goal = Vector3.new(-20,.5,0), Vector3.new(20,.5,0)
+            local options = {AgentCanJump=false, AgentRadius=2}
+            local f = nav:CreatePathFollower(options)
+            f:SetDestination(goal)
+            for _,scale in {0,.5,1,.6,2,0} do
+                m.ClearanceScale = scale
+                local fits = scale > 0 and scale < .75
+                f:Update(start)
+                assert((f.Status.Name=="TraversingPath")==fits, scale.." "..f.Status.Name)
+                local route = nav:FindPathAsync(start,goal,options)
+                assert((route.status.Name=="Success")==fits, scale.." "..route.status.Name)
+            end
+        "#).exec().unwrap();
+    }
+
+    #[test]
     fn navigation_modifier_changes_invalidate_followers() {
         let (lua, _) = setup();
         lua.load(r#"

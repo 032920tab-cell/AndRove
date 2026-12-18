@@ -21,6 +21,7 @@ pub(super) fn collect_grid(
         remaining,
         |low, high, cost| {
             solids.push(SolidObstacle {
+                clearance_scale: 1.,
                 bounds: Bounds { low, high },
                 geom: ShapeGeometry::AxisAlignedYBox {
                     center: std::array::from_fn(|i| (low[i] + high[i]) * 0.5),
@@ -86,6 +87,7 @@ pub(super) fn collect(
         high[1] -= f64::from(255 - top) * (CELL_SIZE / 255.);
         let material = materials.get(&(code as i64)).map(String::as_str);
         solids.push(SolidObstacle {
+            clearance_scale: 1.,
             bounds: Bounds { low, high },
             geom: ShapeGeometry::AxisAlignedYBox {
                 center: std::array::from_fn(|i| (low[i] + high[i]) * 0.5),
