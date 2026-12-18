@@ -1117,7 +1117,12 @@ impl Rewind {
             self.check_floor_geometry(simulator, [x, top + simulator.state.half_size[1], z], top);
         }
         if let Some(pose) = server {
-            self.reconcile(simulator, pose, on_teleport)?;
+            let result = self.reconcile(simulator, pose, on_teleport);
+            // Replayed changes belong to the already presented timeline.
+            // Clear them here, before genuine new steps can enter and
+            // leave a movement state within the same catch-up frame.
+            drop(simulator.motion.drain_transitions());
+            result?;
         }
         let mut current = self.step.unwrap();
         let gap = ahead(target, current);

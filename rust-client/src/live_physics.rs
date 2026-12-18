@@ -5512,13 +5512,21 @@ impl LocalPrediction {
         self.last_reason = "active";
         let mut transitions: Vec<_> = simulator.motion.drain_transitions().collect();
         if server_authority {
-            // Reconciles replay steps, and their state changes, again and again:
-            // report the presented timeline instead (a jump this tick, a
-            // landing, the current state).
+            // Rewind already discarded historical transitions. Preserve
+            // new substeps, then fill gaps for direct state corrections.
             let now = simulator.humanoid_state();
             let mut last = self.state_log.back().map(|(_, state, _)| *state);
-            transitions.clear();
-            if self.rewind.jumped && !matches!(last, Some(humanoid_motion::JUMPING | humanoid_motion::FREEFALL)) {
+            if self.seated_on.is_some() {
+                // The seat weld overrides the entire simulated path.
+                transitions.clear();
+            }
+            transitions.retain(|&(state, _)| {
+                let changed = last != Some(state);
+                last = Some(state);
+                changed
+            });
+            if transitions.is_empty() && self.rewind.jumped
+                && !matches!(last, Some(humanoid_motion::JUMPING | humanoid_motion::FREEFALL)) {
                 transitions.push((humanoid_motion::JUMPING, 0.));
                 last = Some(humanoid_motion::JUMPING);
             }
@@ -9424,6 +9432,42 @@ mod tests {
                 assert!(collision.raycast([5.,6.,3.],[0.,-1.,0.],10.,&mut scratch).is_none());
             }
         }
+    }
+
+    #[test]
+    fn server_catch_up_preserves_short_swim_once_despite_replay() {
+        use serde_json::json;
+        let mut source = received_world(7.).to_snapshot();
+        let nodes = source["nodes"].as_array_mut().unwrap();
+        nodes.retain(|n| n["id"]!="1:7");
+        nodes.iter_mut().find(|n| n["id"]=="1:4").unwrap()["properties"]["AuthorityMode"] = json!(0);
+        nodes.push(json!({"id":"1:99","class_name":"Terrain","parent":"1:4",
+            "properties":{"CollisionGeometry":{"kind":"voxel_grid","origin":[-2,-6,-8],
+                "cell_size":[4,16,16],"dimensions":[1,1,1],
+                "occupancy":[true],"materials":[2048]}}}));
+        let world = rove_client_core::world::WorldStore::from_snapshot(&source).unwrap();
+        let parents = test_parents();
+        let mut p = LocalPrediction::default();
+        let swim = json!({"sequence":1,"kind":"Move","instance_id":"1:5",
+            "vector":[1,0,0],"relative_to_camera":false});
+        p.input_target = Some((100,1));
+        p.advance(&world.view(),&parents,"1:2",42,7,true,&[swim],1.).unwrap();
+        assert!(p.server_authority());
+        p.input_target = Some((160,2));
+        p.advance(&world.view(),&parents,"1:2",42,7,true,&[],1.25).unwrap();
+        let feedback = p.feedback().unwrap();
+        let rows = feedback["state_transitions"].as_array().unwrap();
+        let swims: Vec<_> = rows.iter().filter(|r| r[1] == 4).collect();
+        assert_eq!(swims.len(),1,"{rows:?}");
+        assert_eq!(swims[0][2],14.);
+        assert_eq!(rows.last().unwrap()[1],humanoid_motion::FREEFALL);
+        let sim = p.simulator.as_mut().unwrap();
+        p.rewind.advance(sim,160,Some(server_pose(100,[0.,2.,1.],0.)),0.,|_,_|{}).unwrap();
+        assert_eq!(p.rewind.report()["replayed_steps"],60);
+        assert!(sim.motion.transitions().is_empty());
+        p.input_target = Some((164,3));
+        p.advance(&world.view(),&parents,"1:2",42,7,true,&[],1.27).unwrap();
+        assert_eq!(p.feedback().unwrap()["state_transitions"],feedback["state_transitions"]);
     }
 
     #[test]
