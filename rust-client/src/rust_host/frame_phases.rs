@@ -167,6 +167,7 @@ pub(crate) fn timings(lua: &Lua) -> serde_json::Value {
 #[derive(Default)]
 struct FrameAdmission {
     tick_fraction: f64,
+    pending_ticks: [u8; 2],
     callbacks: Vec<(Thread, u64)>,
     elapsed: f64,
     /// Time owed to (positive) or borrowed from (negative) the FPS cap's interval by
@@ -257,18 +258,6 @@ pub(crate) fn step(
     let fire = |events: &[&str]| -> mlua::Result<()> {
         if let Some(id) = &service {
             for event in events {
-                let fixed = match *event {
-                    "PreAnimation" => Some("fixed:animation"),
-                    "PreSimulation" => Some("fixed:simulation"),
-                    _ => None,
-                };
-                if let Some(phase) = fixed.filter(|key| due > 0 && signals::has_signal_key(lua, ctx, id, key)) {
-                    let batch = scheduler::frame_callback_batch(scheduler, || {
-                        signals::fire_fixed(lua, ctx, id, phase, due)
-                    })?;
-                    note_pre_physics(&batch);
-                    callbacks.borrow_mut().extend(batch);
-                }
                 // Check at delivery time: earlier phases can install later
                 // listeners. No key means no receiver or waiter to queue.
                 if !signals::has_signal_key(lua, ctx, id, event) {
@@ -293,6 +282,54 @@ pub(crate) fn step(
         }
         Ok(())
     };
+    let prune_finished = || {
+        if let Some(mut set) = lua.app_data_mut::<PrePhysicsThreads>() {
+            callbacks.borrow_mut().retain(|(thread, yields)| {
+                let keep = scheduler::frame_callback_unfinished(scheduler, thread, *yields);
+                if !keep { set.0.remove(&(thread.to_pointer() as usize)); }
+                keep
+            });
+        }
+    };
+    // Run one fixed tick at a time. A callback can replace a binding, and
+    // a paused client must not allocate a full second of threads up front.
+    let run_phase = |phase: &str, events: &[&str], allowance: Duration, pending: &mut u8|
+        -> mlua::Result<scheduler::StepReport> {
+        let mut ticks = pending.saturating_add(due).min(60);
+        *pending = 0;
+        let mut total = scheduler::StepReport::default();
+        loop {
+            let fixed = service.as_ref().filter(|id| ticks > 0 && signals::has_signal_key(lua, ctx, id, phase));
+            let last = fixed.is_none() || ticks <= 1;
+            let slice = allowance.saturating_sub(total.execution_time);
+            let report = scheduler::step_phase(lua, scheduler, slice, || {
+                if let Some(id) = fixed {
+                    let batch = scheduler::frame_callback_batch(scheduler, || {
+                        signals::fire_fixed(lua, ctx, id, phase)
+                    })?;
+                    note_pre_physics(&batch);
+                    callbacks.borrow_mut().extend(batch);
+                }
+                if last { fire(events)?; }
+                Ok(())
+            })?;
+            total.execution_time += report.execution_time;
+            total.resumed += report.resumed;
+            total.completed += report.completed;
+            total.preempted += report.preempted;
+            total.errors.extend(report.errors);
+            if last { return Ok(total); }
+            ticks -= 1;
+            // Drop completed coroutine handles before allocating the next batch.
+            prune_finished();
+            if total.execution_time >= allowance || report.ready != 0 {
+                // Preserve unstarted ticks across admission backpressure;
+                // normal frame events are still emitted exactly once.
+                *pending = ticks;
+                ticks = 0;
+            }
+        }
+    };
     // Reserve execution time for every phase. Unused time carries forward,
     // but a native callback that overruns its slice cannot starve later queues.
     // Keep accounting actual execution time in the returned report.
@@ -302,7 +339,7 @@ pub(crate) fn step(
     // scripts do their per-frame work; give each phase half the slice so a
     // large connection count finishes instead of aborting mid-callback.
     let reserved = budget / 2;
-    let animation = scheduler::step_phase(lua, scheduler, reserved, || fire(&["PreAnimation"]))?;
+    let animation = run_phase("fixed:animation", &["PreAnimation"], reserved, &mut admission.pending_ticks[0])?;
     observe(lua, "pre_animation", stage);
     let stage = Instant::now();
     playback::step(lua, ctx, elapsed)?;
@@ -310,9 +347,8 @@ pub(crate) fn step(
     let stage = Instant::now();
     let remaining = budget.saturating_sub(animation.execution_time.min(reserved));
     let simulation_allowance = remaining.saturating_sub(reserved);
-    let simulation = scheduler::step_phase(lua, scheduler, simulation_allowance, || {
-        fire(&["PreSimulation", "Stepped"])
-    })?;
+    let simulation = run_phase("fixed:simulation", &["PreSimulation", "Stepped"],
+        simulation_allowance, &mut admission.pending_ticks[1])?;
     observe(lua, "pre_simulation", stage);
     // Animator targets and PreSimulation edits are a single batch. Physics
     // and the same frame's contact tests must see the resulting poses.
@@ -363,8 +399,10 @@ pub(crate) fn step(
         scripts: result.execution_time.as_secs_f64(),
         render,
     });
+    prune_finished();
     lua.set_app_data(FrameAdmission {
         tick_fraction,
+        pending_ticks: admission.pending_ticks,
         callbacks: callbacks.into_inner(),
         elapsed: 0.0,
         credit,
@@ -418,6 +456,50 @@ mod tests {
             assert(frames == 4 and once == 1)
             assert(math.abs(anim - 1/15) < 1e-8)
         "#).exec().unwrap();
+    }
+
+    #[test]
+    fn catch_up_observes_binding_changes_before_scheduling_the_next_tick() {
+        let lua = Lua::new();
+        let scheduler = Rc::new(RefCell::new(scheduler::Scheduler::new()));
+        scheduler::install(&lua, &scheduler).unwrap();
+        let ctx = Rc::new(RefCell::new(world::World::from_snapshot(&serde_json::json!({
+            "version":1,"sequence":0,"services":{"RunService":"run"},"nodes":[
+                {"id":"game","class_name":"DataModel","name":"game"},
+                {"id":"run","class_name":"RunService","name":"RunService","parent":"game"}
+            ]
+        }), None).unwrap()));
+        super::super::install_bindings(&lua, &ctx).unwrap();
+        let tasks = scheduler.clone();
+        lua.globals().set("active", lua.create_function(move |_, ()| {
+            Ok(scheduler::snapshot(&tasks).active_tasks)
+        }).unwrap()).unwrap();
+        lua.load(r#"
+            local run = game:GetService("RunService")
+            local first
+            later = 0
+            first = run:BindToSimulation(function()
+                peak = active()
+                first:Disconnect()
+                run:BindToSimulation(function() later += 1 end, Enum.StepFrequency.Hz30)
+            end)
+        "#).exec().unwrap();
+        let report = step(&lua, &ctx, &scheduler, Instant::now(), 1., Duration::from_millis(200)).unwrap();
+        assert!(report.errors.is_empty(), "{report:?}");
+        lua.load("assert(peak==1, tostring(peak)); assert(later==29, tostring(later))").exec().unwrap();
+        assert!(lua.app_data_ref::<FrameAdmission>().unwrap().callbacks.is_empty());
+        assert!(lua.app_data_ref::<PrePhysicsThreads>().unwrap().0.is_empty());
+        // The next tick falls due immediately (59 ticks elapsed since binding).
+        // With no budget, queue that one and carry the rest without spawning.
+        step(&lua, &ctx, &scheduler, Instant::now(), 0.1, Duration::ZERO).unwrap();
+        assert_eq!(scheduler::snapshot(&scheduler).active_tasks, 1);
+        assert_eq!(lua.app_data_ref::<FrameAdmission>().unwrap().pending_ticks, [0, 5]);
+        for _ in 0..2 {
+            let report = step(&lua, &ctx, &scheduler, Instant::now(), 0., Duration::from_millis(100)).unwrap();
+            assert!(report.errors.is_empty(), "{report:?}");
+        }
+        lua.load("assert(later==32, tostring(later))").exec().unwrap();
+        assert_eq!(lua.app_data_ref::<FrameAdmission>().unwrap().pending_ticks, [0, 0]);
     }
 
     #[test]

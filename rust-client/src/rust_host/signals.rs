@@ -1832,25 +1832,21 @@ pub(super) fn bind_fixed(
     Ok(Value::UserData(lua.create_userdata(connection)?))
 }
 
-pub(super) fn fire_fixed(lua: &Lua, ctx: &WorldRef, id: &str, phase: &str, ticks: u8) -> Result<()> {
+pub(super) fn fire_fixed(lua: &Lua, ctx: &WorldRef, id: &str, phase: &str) -> Result<()> {
     let hub = app_hub(lua)?;
     let key = SignalKeyRef(world_key(ctx), id, phase);
     let mut state = hub.borrow_mut();
     let Some(rows) = state.signals.get_mut(&key) else { return Ok(()) };
     let mut deliveries = Vec::new();
     let depth = scheduler::current_depth(lua) + 1;
-    // Tick first, priority second: a slow frame must not run several
-    // iterations of one controller before the others get their first turn.
-    for _ in 0..ticks {
-        for row in rows.iter_mut() {
-            if !row.connected || !row.enabled || row.fixed_period == 0 { continue; }
-            row.fixed_remaining -= 1;
-            if row.fixed_remaining != 0 { continue; }
-            row.fixed_remaining = row.fixed_period;
-            let Some(callback) = row.callback.clone() else { continue };
-            let gate = row.delivery_gate();
-            deliveries.push((callback, row.creator_thread.clone(), gate, row.fixed_period, row.parallel));
-        }
+    for row in rows.iter_mut() {
+        if !row.connected || !row.enabled || row.fixed_period == 0 { continue; }
+        row.fixed_remaining -= 1;
+        if row.fixed_remaining != 0 { continue; }
+        row.fixed_remaining = row.fixed_period;
+        let Some(callback) = row.callback.clone() else { continue };
+        let gate = row.delivery_gate();
+        deliveries.push((callback, row.creator_thread.clone(), gate, row.fixed_period, row.parallel));
     }
     drop(state);
     for (callback, creator, gate, period, parallel) in deliveries {
