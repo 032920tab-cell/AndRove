@@ -194,7 +194,7 @@ pub(super) struct Drive {
 struct Probe {
     id: String,
     mount: String,
-    filter: Option<Box<geometry::SensorFilter>>,
+    filter: Option<Box<part_sensor::StepProbe>>,
 }
 
 fn bounded(v: V, max: f64) -> V {
@@ -491,7 +491,7 @@ impl Drive {
         };
         let (p, rot) = Self::frame(b, member);
         let Some((hit, position)) = part_sensor::probe_at(
-            ctx, id, scene, mount, p, rot, Some((moving, index, filter)),
+            ctx, id, scene, mount, p, rot, Some((moving, index, filter, Some(b))),
         )?
         else {
             return Ok(());
@@ -1198,6 +1198,35 @@ mod checks {
             .exec()
             .unwrap();
     }
+    #[test]
+    fn long_step_reuses_welded_mesh_sensor_geometry() {
+        for touch in [true, false] {
+            part_sensor::MESH_LOADS.with(|n| n.set(0));
+            part_sensor::STEP_LOADS.with(|n| n.set(0));
+            run(&format!(r#"
+                local model=Instance.new("Model")
+                for _,x in {{-2,2}} do
+                    local part=Instance.new("Part",model)
+                    part.Size=v(2,1,2)
+                    part.Position=v(x,3,0)
+                end
+                local foot=game:GetService("GeometryService"):BakeToMeshAsync(model)
+                foot.CanCollide,foot.CanTouch,foot.Anchored=false,{touch},false
+                foot.Parent=workspace
+                local weld=Instance.new("WeldConstraint",p)
+                weld.Part0,weld.Part1=p,foot
+                s.Parent=foot
+                m.ActiveController=g
+                workspace:StepPhysics(.25)
+                assert(p.Position.X>.1 and math.abs(p.Position.Y-3)<.1,tostring(p.Position))
+            "#));
+            let loads = part_sensor::MESH_LOADS.with(|n| n.get());
+            let fallback = part_sensor::STEP_LOADS.with(|n| n.get());
+            assert_eq!(fallback, usize::from(!touch), "touch={touch}");
+            assert!(loads - fallback <= 2, "sensor loaded geometry {loads} times, touch={touch}");
+        }
+    }
+
     #[test]
     fn manager_ground_welded_sensor_leaves_ledge_before_root() {
         run(r#"

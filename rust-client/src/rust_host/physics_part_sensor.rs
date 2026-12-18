@@ -111,9 +111,24 @@ struct MeshFootprint {
     count: usize,
 }
 
-fn mesh_footprint(ctx: &world::WorldRef, part: &str, rot: [f64; 9]) -> Option<MeshFootprint> {
-    if !geometry::moving_mesh(&ctx.borrow(), part) { return None; }
-    let mesh = geometry::FixedGeometry::local(ctx, part)?;
+fn load_mesh(ctx: &world::WorldRef, part: &str) -> Option<geometry::FixedGeometry> {
+    #[cfg(test)]
+    MESH_LOADS.with(|n| n.set(n.get()+1));
+    geometry::FixedGeometry::local(ctx, part)
+}
+
+pub(super) struct StepProbe {
+    filter: geometry::SensorFilter,
+    mesh: Option<Box<StepMesh>>,
+}
+
+#[derive(Default)]
+struct StepMesh {
+    fallback: std::cell::OnceCell<Option<geometry::FixedGeometry>>,
+    projected: Option<([f64; 9], Option<MeshFootprint>)>,
+}
+
+fn project_mesh(mesh: &geometry::FixedGeometry, rot: [f64; 9]) -> Option<MeshFootprint> {
     let mut out = MeshFootprint { center: false, bottom: 0., points: [[0.; 3];16], count: 0 };
     let mut height = 0_f64;
     // Reserve eight slots for the outer silhouette even if the first
@@ -175,7 +190,8 @@ fn extents(ctx: &world::WorldRef, id: &str) -> Option<Aabb3> {
                 bounds.max[i] = bounds.max[i].max(p[i] + offset[i]);
             }
         };
-        if let Some(mesh) = mesh_footprint(ctx, &part, rot) {
+        if let Some(mesh) = geometry::moving_mesh(&ctx.borrow(), &part)
+            .then(|| load_mesh(ctx, &part)).flatten().and_then(|m| project_mesh(&m, rot)) {
             mesh.points[..mesh.count].iter().copied().for_each(include);
         } else if let Some(size) = read_part_size(ctx, &part) {
             floor_offsets(ctx, &part, rot, size).1.for_each(include);
@@ -210,7 +226,7 @@ pub(super) fn probe_at(
     part: &str,
     p: Point,
     rot: [f64; 9],
-    step: Option<(&geometry::SensorScene<'_>, usize, &mut Option<Box<geometry::SensorFilter>>)>,
+    step: Option<(&geometry::SensorScene<'_>, usize, &mut Option<Box<StepProbe>>, Option<&SimulatedAssembly>)>,
 ) -> mlua::Result<Option<Hit>> {
     let reach = reach(ctx, id);
     if reach <= 0. {
@@ -219,14 +235,18 @@ pub(super) fn probe_at(
     // One-shot reads stay on the stack. Only allocate a reusable filter
     // if an automatic controller actually resamples during a long step.
     let local;
-    let (filter, moving) = if let Some((scene, owner, slot)) = step {
+    let (filter, moving, cache) = if let Some((scene, owner, slot, body)) = step {
         if slot.is_none() {
-            *slot = Some(Box::new(geometry::sensor_filter(ctx, root, part)?));
+            *slot = Some(Box::new(StepProbe {
+                filter: geometry::sensor_filter(ctx, root, part)?,
+                mesh: geometry::moving_mesh(&ctx.borrow(), part).then(Box::default),
+            }));
         }
-        (slot.as_deref().unwrap(), Some((scene, owner)))
+        let probe = slot.as_deref_mut().unwrap();
+        (&probe.filter, Some((scene, owner)), probe.mesh.as_deref_mut().map(|m| (m, body)))
     } else {
         local = geometry::sensor_filter(ctx, root, part)?;
-        (&local, None)
+        (&local, None, None)
     };
     let mut ray = geometry::sensor_rays(ctx, root, filter, reach, moving)?;
     let mut cast = |origin, dir, corner| -> mlua::Result<Option<Hit>> {
@@ -270,8 +290,25 @@ pub(super) fn probe_at(
         return Ok(None);
     }
     let down = [0., -1., 0.];
-    let mesh = mesh_footprint(ctx, part, rot);
-    if mesh.as_ref().is_none_or(|m| m.center) {
+    // Geometry is fixed within a step. Translation moves only the ray
+    // origins, while rotation also changes the projected support points.
+    let single;
+    let mesh = if let Some((cache, body)) = cache {
+        if cache.projected.as_ref().is_none_or(|(r, _)| *r != rot) {
+            let source = body.and_then(|b| b.local_geometry(ctx, part)).map(|(_, m)| m)
+                .or_else(|| cache.fallback.get_or_init(|| {
+                    #[cfg(test)]
+                    STEP_LOADS.with(|n| n.set(n.get()+1));
+                    load_mesh(ctx, part)
+                }).as_ref());
+            cache.projected = Some((rot, source.and_then(|m| project_mesh(m, rot))));
+        }
+        cache.projected.as_ref().and_then(|(_, m)| m.as_ref())
+    } else if moving.is_none() && geometry::moving_mesh(&ctx.borrow(), part) {
+        single = load_mesh(ctx, part).and_then(|m| project_mesh(&m, rot));
+        single.as_ref()
+    } else { None };
+    if mesh.is_none_or(|m| m.center) {
         if let Some(hit) = cast(p, down, false)? {
             return Ok(Some(hit));
         }
@@ -301,6 +338,8 @@ pub(super) fn probe_at(
 
 #[cfg(test)]
 thread_local! {
+    pub(super) static STEP_LOADS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static MESH_LOADS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -770,7 +809,7 @@ mod checks {
         let mut filter = None;
         let mut sense = |scene: &geometry::SensorScene<'_>| {
             probe_at(&ctx, &sensor, "ws", &root, [0.,23.,0.], IDENTITY_ROT,
-                Some((scene, 0, &mut filter))).unwrap().map(|(h,_)| h.id)
+                Some((scene, 0, &mut filter, None))).unwrap().map(|(h,_)| h.id)
         };
         let mut scene = geometry::SensorScene::default();
         scene.displaced.insert(&wall);
