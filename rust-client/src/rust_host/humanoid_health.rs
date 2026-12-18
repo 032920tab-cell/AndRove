@@ -565,12 +565,21 @@ pub(super) fn prepare(ctx: &WorldRef, actions: &[Json], previous: Option<u64>,
                 if class == "Humanoid" {
                     let field = |key: &str| n["properties"].get(key)
                         .or_else(|| early.humanoids.get(&index)?.get(key));
+                    // A complete creation omits constructor defaults. Mirror
+                    // the world reader without treating an implicit Health
+                    // as a public override of later Health_XML updates.
+                    let initial = |key: &str, value: Option<&Json>| match value {
+                        Some(value) => number(value),
+                        None if n["received_creation_complete"] == true =>
+                            world::instance_new_default(class, key).as_ref().and_then(number),
+                        None => None,
+                    };
                     state.insert(
                         id.to_owned(),
                         Health {
-                            value: field("Health").or_else(|| field("Health_XML")).and_then(number),
+                            value: initial("Health", field("Health").or_else(|| field("Health_XML"))),
                             public: field("Health").cloned(),
-                            max: field("MaxHealth").and_then(number),
+                            max: initial("MaxHealth", field("MaxHealth")),
                         },
                     );
                 }
@@ -658,6 +667,40 @@ mod tests {
     use crate::{engine_world_projection::ProjectionContext, engine_world_view::SharedWorldView};
     use rove_client_core::{schema::Schema, world::WorldStore};
     use std::{cell::RefCell, rc::Rc};
+    #[test]
+    fn complete_creation_health_events_match_split_receipts() {
+        let actions = [
+            json!({"kind":"create","sequence":1,"node":{"id":"hum","class_name":"Humanoid",
+                "name":"Humanoid","parent":"ws","received_creation_complete":true}}),
+            json!({"kind":"set","sequence":2,"id":"hum","fields":{"Health_XML":100,"MaxHealth":100}}),
+            json!({"kind":"set","sequence":3,"id":"hum","fields":{"MaxHealth":150}}),
+            json!({"kind":"set","sequence":4,"id":"hum","fields":{"Health_XML":0}}),
+        ];
+        for split in [1, 0] {
+            let mut w = world::World::from_snapshot(&json!({"version":1,"sequence":0,"nodes":[
+                {"id":"ws","class_name":"Workspace","name":"Workspace"}
+            ]}), None).unwrap();
+            if split == 1 {
+                w.apply_delta(&json!({"version":1,"delta":true,"sequence":1,"actions":&actions[..1]}), None).unwrap();
+            }
+            let ctx = Rc::new(RefCell::new(w));
+            let events = prepare(&ctx, &actions, Some(split), &Default::default(), &Default::default());
+            assert_eq!(events.0, HashMap::from([
+                (2, ("hum".into(), 100., false)), (3, ("hum".into(), 0., true))
+            ]), "split={split}");
+            let death = prepare(&ctx, &[actions[0].clone(), actions[3].clone()], Some(split),
+                &Default::default(), &Default::default());
+            assert_eq!(death.0, HashMap::from([(1, ("hum".into(), 0., true))]), "split={split}");
+            if split == 0 {
+                let mut partial = actions[0].clone();
+                partial["node"]["received_creation_complete"] = json!(false);
+                let unknown = prepare(&ctx, &[partial, actions[3].clone()], Some(0),
+                    &Default::default(), &Default::default());
+                assert_eq!(unknown.0, HashMap::from([(1, ("hum".into(), 0., false))]));
+            }
+        }
+    }
+
     #[test]
     fn received_health_uses_precreation_values_and_parent() {
         let rows = [
