@@ -22,6 +22,10 @@ struct State {
     followers: BTreeMap<String, Follower>,
     follower_gc: Option<mlua::Table>,
     navigation_monitor: Option<Box<pathfinding::NavigationMonitor>>,
+    // Only IDs, so resetting or destroying the last owner frees the route.
+    recent_followers: std::collections::VecDeque<String>,
+    #[cfg(test)]
+    route_builds: usize,
     tests: BTreeMap<String, Json>,
     suites: BTreeMap<String, TestSuiteState>,
     test_cases: BTreeMap<String, TestCaseState>,
@@ -70,7 +74,7 @@ struct Follower {
     search_origin: [f64; 3],
     #[cfg(test)]
     searches: usize,
-    waypoints: Vec<NavigationWaypoint>,
+    waypoints: Rc<Vec<NavigationWaypoint>>,
     index: usize,
     link_start: Option<usize>,
 }
@@ -89,7 +93,7 @@ impl Default for Follower {
             search_origin: [0.; 3],
             #[cfg(test)]
             searches: 0,
-            waypoints: Vec::new(),
+            waypoints: Rc::default(),
             index: 0,
             link_start: None,
         }
@@ -734,6 +738,7 @@ pub(super) fn forget_follower(lua: &Lua, id: &str) {
     let mut state = state.borrow_mut();
     state.followers.remove(id);
     if state.followers.is_empty() {
+        state.recent_followers = Default::default();
         state.navigation_monitor = None;
         state.follower_gc = None;
     }
@@ -851,7 +856,7 @@ fn follower_set_destination(
     follower.checked = None;
     follower.arrival_radius = arrival_radius;
     follower.root_height = 0.;
-    follower.waypoints = Vec::new();
+    follower.waypoints = Rc::default();
     follower.position = None;
     follower.index = 0;
     drop(state);
@@ -888,25 +893,47 @@ fn follower_update(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlu
                 // Mid-link positions can snap to the wrong floor. Recheck
                 // the edge from its entrance, not from midair.
                 let start = follower.link_start.map_or(position, |i| follower.waypoints[i].position);
-                follower.search_origin = start;
                 (follower.agent.clone(), start, destination, revision)
             })
         });
         (previous, compute)
     };
-    let computed = compute.map(|(agent, start, destination, revision)|
-        (revision, navigation_result(ctx, &agent, start, destination)));
+    let computed = compute.map(|(agent, start, destination, revision)| {
+        let shared = {
+            let s = state.borrow();
+            s.recent_followers.iter().rev().find_map(|source| {
+                if source == id { return None; }
+                let other = s.followers.get(source)?;
+                (other.checked == Some(revision) && other.search_origin == start
+                    && other.destination == Some(destination) && other.agent == agent)
+                    .then(|| Rc::clone(&other.waypoints))
+            })
+        };
+        let points = shared.unwrap_or_else(|| {
+            #[cfg(test)]
+            { state.borrow_mut().route_builds += 1; }
+            let (status, points) = pathfinding::navigation_compute(ctx, &agent, start, destination);
+            Rc::new(if status == "Success" { points } else { Vec::new() })
+        });
+        (revision, start, points)
+    });
     let status = {
         let mut state = state.borrow_mut();
+        if computed.is_some() {
+            let recent = &mut state.recent_followers;
+            let prior = recent.iter().position(|key| key == id).and_then(|i| recent.remove(i));
+            if recent.len() >= 8 { recent.pop_front(); }
+            recent.push_back(prior.unwrap_or_else(|| id.to_owned()));
+        }
         let follower = state.followers.get_mut(id).unwrap();
         let mut sweep_start = previous;
-        if let Some((revision, (path_status, waypoints))) = computed {
+        if let Some((revision, start, waypoints)) = computed {
+            follower.search_origin = start;
             #[cfg(test)]
             { follower.searches += 1; }
             follower.checked = Some(revision);
-            if path_status != "Success" || waypoints.is_empty() {
+            if waypoints.is_empty() {
                 follower.link_start = None;
-                follower.waypoints = Vec::new();
                 follower.index = 0;
             } else {
                 // The route is on the floor; Update may track the root.
@@ -919,7 +946,7 @@ fn follower_update(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlu
                     } else { 0. };
                 }
             }
-            if !waypoints.is_empty() && path_status == "Success" && follower.waypoints != waypoints {
+            if !waypoints.is_empty() && follower.waypoints != waypoints {
                 sweep_start = None;
                 if let Some(i) = follower.link_start.filter(|&i| {
                     waypoints.len() >= 2 && follower.waypoints.get(i..i+2) == waypoints.get(..2)
@@ -931,8 +958,8 @@ fn follower_update(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlu
                     // Skip only an ordinary start, not an outgoing jump or link.
                     follower.index = usize::from(waypoints.len() > 1 && waypoints[0].action == "Walk");
                 }
-                follower.waypoints = waypoints;
             }
+            follower.waypoints = waypoints;
         }
         if follower.destination.is_none() {
             0
@@ -949,15 +976,6 @@ fn follower_update(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlu
 
 fn distance(a: [f64; 3], b: [f64; 3]) -> f64 {
     ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()
-}
-
-fn navigation_result(
-    ctx: &WorldRef,
-    agent: &AgentParameters,
-    start: [f64; 3],
-    finish: [f64; 3],
-) -> (String, Vec<NavigationWaypoint>) {
-    pathfinding::navigation_compute(ctx, agent, start, finish)
 }
 
 fn follower_next_position(
@@ -1076,7 +1094,7 @@ fn follower_reset(lua: &Lua, ctx: &WorldRef, id: &str, _: MultiValue) -> mlua::R
         follower.link_start = None;
         follower.checked = None;
         follower.position = None;
-        follower.waypoints = Vec::new();
+        follower.waypoints = Rc::default();
         follower.index = 0;
     }
     drop(state);
@@ -2475,6 +2493,49 @@ mod tests {
             assert(f.Status.Name == "TraversingPath" and f:GetNextPosition().X > 16)
         "#).exec().unwrap();
         assert_eq!(state(&lua).borrow().followers.values().next().unwrap().searches, 4);
+    }
+
+    #[test]
+    fn navigation_group_shares_route_storage_but_not_progress_or_costs() {
+        let (lua, _) = setup();
+        lua.load(r#"
+            local nav = game:GetService("NavigationService")
+            floor = Instance.new("Part", workspace)
+            floor.Size, floor.Position, floor.Anchored = Vector3.new(120,2,20), Vector3.new(0,-1,0), true
+            group = {}
+            start, goal = Vector3.new(-48,0,0), Vector3.new(48,0,0)
+            for i=1,32 do
+                local f = nav:CreatePathFollower({WaypointSpacing=1})
+                f:SetDestination(goal)
+                f:Update(start)
+                group[i] = f
+            end
+            local first = group[2]:GetNextPosition()
+            group[1]:Update(Vector3.zero)
+            assert(group[1]:GetNextPosition().X > 0 and group[2]:GetNextPosition() == first)
+        "#).exec().unwrap();
+        assert_eq!(state(&lua).borrow().route_builds, 1);
+        {
+            let s = state(&lua);
+            let s = s.borrow();
+            let first = s.followers.values().next().unwrap().waypoints.as_ptr();
+            assert!(s.followers.values().all(|f| f.waypoints.as_ptr() == first));
+        }
+        lua.load(r#"
+            floor.Material = Enum.Material.Grass
+            for _, f in group do f:Update(start) end
+            group[2]:SetCosts({Grass=math.huge})
+            group[2]:Update(start)
+            assert(group[2].Status.Name == "Failed" and group[3]:GetNextPosition())
+            group[1]:Reset()
+            assert(group[3]:GetNextPosition())
+            floor:Destroy()
+            for i=3,32 do
+                group[i]:Update(start)
+                assert(group[i].Status.Name == "Failed")
+            end
+        "#).exec().unwrap();
+        assert_eq!(state(&lua).borrow().route_builds, 4);
     }
 
     #[test]
