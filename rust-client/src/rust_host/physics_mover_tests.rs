@@ -8592,6 +8592,46 @@ fn gravity_starts_offset_sockets_and_welded_pendulums_in_both_orders() {
 }
 
 #[test]
+fn received_explosion_keeps_original_hits_while_waiting_for_listeners() {
+    let (lua, ctx, sched) = tests::setup_world(Vec::new());
+    lua.load(r#"
+        workspace.Gravity = 0
+        for i = 0, 1 do
+            local p = Instance.new("Part", workspace)
+            p.Name = "Target" .. i
+            p.Size = Vector3.one
+            p.Anchored = true
+            p.CanCollide, p.CanQuery = false, false
+            p.Position = Vector3.new(3 + i * 50, 50, 0)
+        end
+        hits = {}
+        workspace.ChildAdded:Connect(function(e)
+            if not e:IsA("Explosion") then return end
+            e.Hit:Connect(function(p, distance) hits[p.Name] = distance end)
+            e.Position = Vector3.new(50, 50, 0)
+            workspace.Target0.Position = Vector3.new(100, 50, 0)
+            moved = true
+        end)
+    "#).exec().unwrap();
+    for seq in 1..=2 {
+        let actions = if seq == 1 { json!([]) } else { json!([{
+            "kind":"create","sequence":2,"node":{"id":"blast","class_name":"Explosion",
+            "name":"Blast","parent":"ws","received_creation_complete":true,
+            "properties":{"Position":{"$vector3":[0,50,0]},"BlastRadius":4,"BlastPressure":0}}
+        }]) };
+        world::apply_delta_with_lua(&lua, &ctx, &json!({
+            "version":1,"delta":true,"sequence":seq,"initial_replication_complete":true,
+            "actions":actions
+        }), None).unwrap();
+    }
+    tests::pump_frames(&lua, &ctx, &sched, 3, 1./60.);
+    lua.load(r#"
+        assert(moved)
+        assert(hits.Target0 == 2.5 and not hits.Target1, tostring(hits.Target0).."/"..tostring(hits.Target1))
+    "#).exec().unwrap();
+}
+
+#[test]
 fn explosion_host_creates_notify_once_without_replaying_authoritative_physics() {
     let (lua,ctx,sched)=tests::setup_world(Vec::new());
     lua.load(r#"
