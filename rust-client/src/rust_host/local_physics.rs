@@ -9848,6 +9848,9 @@ fn read_enum_val(ctx: &world::WorldRef, id: &str, key: &str) -> Option<i64> {
                 .map(|(val, _)| val)
         })
     })?;
+    if matches!(key, "ActuatorType" | "AngularActuatorType") {
+        return Some(crate::rust_host::client_data::actuator_mode(&v));
+    }
     v.get("$enum")
         .and_then(|e| e.get("value"))
         .or(Some(&v))

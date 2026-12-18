@@ -79,6 +79,8 @@ pub(crate) fn field(view: &WorldView, id: &str, name: &str) -> Option<Value> {
 }
 fn enum_field(view: &WorldView, id: &str, key: &str, default: i64) -> Option<i64> {
     match view.get_property(id,key) {
+        Some(v) if matches!(key, "ActuatorType" | "AngularActuatorType") =>
+            Some(crate::rust_host::client_data::actuator_mode(&v)),
         Some(v) => v.as_i64().or_else(|| v["$enum"]["value"].as_i64()),
         None => received::constructor_known(view,id).then_some(default),
     }

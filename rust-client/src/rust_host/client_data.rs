@@ -780,6 +780,11 @@ pub(super) fn lookup(
     host.0.lookup(Query { topic, key, subkey })
 }
 
+/// Invalid actuator metadata must not power the joint or remove its passive stops.
+pub(crate) fn actuator_mode(raw: &Value) -> i64 {
+    i64::from(enum_code("ActuatorType", raw).unwrap_or(0))
+}
+
 /// Resolve host enum records without requiring a Lua state in the solver.
 /// When both representations are supplied they must identify the same item.
 pub(crate) fn enum_code(kind: &str, raw: &Value) -> Option<i32> {
