@@ -326,6 +326,35 @@ fn motor_retargeting_has_no_drift_and_coalesces_part_events() {
 }
 
 #[test]
+fn motor_edit_carries_unchanged_descendants_out_of_distant_coordinates() {
+    run(&format!("{RIG}\n{}", r#"
+        local rotation=CFrame.Angles(.3,.5,.7)
+        ab.C0=CFrame.new(100000000,100000000,100000000)*rotation
+        bc.C0=rotation:Inverse()*CFrame.new(8,0,0)*rotation
+        vec(c.Position-b.Position,Vector3.new(8,0,0))
+        local before=b.CFrame.Rotation:Inverse()*(c.Position-b.Position)
+        ab.C0=CFrame.new(1,2,3)
+        vec(b.Position,Vector3.new(1,2,3))
+        vec(c.Position,b.CFrame:PointToWorldSpace(before))
+    "#));
+}
+
+#[test]
+fn rotating_a_distant_joint_preserves_both_local_socket_offsets() {
+    run(&format!("{RIG}\n{}", r#"
+        b.CFrame=CFrame.new(900000,900000,900000)
+        local left,right=ab.C1,bc.C0
+        b.Orientation=Vector3.new(23,37,51)
+        local inv=b.CFrame.Rotation:Inverse()
+        frame(ab.C1,inv*left)
+        frame(bc.C0,inv*right)
+        b.Position=Vector3.new(900008,900000,900000)
+        frame(ab.C1,inv*CFrame.new(-8,0,0)*left)
+        frame(bc.C0,inv*CFrame.new(-8,0,0)*right)
+    "#));
+}
+
+#[test]
 fn position_and_angle_edits_rebase_joints_without_moving_neighbors() {
     run(&format!(
         "{RIG}\n{}",

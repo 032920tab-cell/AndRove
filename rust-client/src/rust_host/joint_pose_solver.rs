@@ -480,11 +480,11 @@ fn prepare_with_inputs<'a, 'b>(
                             r.inv()
                         }
                     } else {
-                        let inverse = match old_inverse {
-                            Some(inverse) => inverse,
-                            None => *old_inverse.insert(previous(parent)?.inv()),
+                        let to_local = match &old_inverse {
+                            Some(to_local) => to_local,
+                            None => old_inverse.insert(previous(parent)?.to_local()),
                         };
-                        inverse.mul(previous(child)?)?
+                        to_local(previous(child)?)?
                     };
                     pose.mul(relative)?
                 };

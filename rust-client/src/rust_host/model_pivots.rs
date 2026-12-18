@@ -105,6 +105,12 @@ impl Frame {
         let delta = self.mul(Frame { p: [0.; 3], ..source }.inv())?;
         Ok(move |member: Frame| delta.mul(member.relative_to(source.p)))
     }
+
+    // Cache the inverse basis, not an inverse translation rounded in world space.
+    fn to_local(self) -> impl Fn(Frame) -> mlua::Result<Frame> {
+        let basis = Frame { p: [0.; 3], ..self }.inv();
+        move |member: Frame| basis.mul(member.relative_to(self.p))
+    }
 }
 fn frame(ctx: &WorldRef, id: &str, key: &str) -> mlua::Result<Frame> {
     Frame::decode_shorthand(&world::get_property(ctx, id, key)?)

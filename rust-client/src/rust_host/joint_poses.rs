@@ -544,6 +544,7 @@ pub(crate) fn rebase(
             members.insert(part.clone());
         }
     }
+    let mut rebase = None;
     for index in graph.incident.get(id).into_iter().flatten() {
         let edge = &graph.edges[*index];
         if let Some(error) = &edge.error {
@@ -561,10 +562,11 @@ pub(crate) fn rebase(
         } else {
             "C1"
         };
-        let offset = next
-            .inv()
-            .mul(frame(ctx, id, "CFrame")?)?
-            .mul(frame(ctx, &edge.id, key)?)?;
+        let change = match rebase {
+            Some(change) => change,
+            None => *rebase.insert(next.to_local()(frame(ctx, id, "CFrame")?)?),
+        };
+        let offset = change.mul(frame(ctx, &edge.id, key)?)?;
         writes.push(world::PoseWrite {
             id: edge.id.clone(),
             fields: serde_json::Map::from_iter([(key.into(), offset.json())]),
