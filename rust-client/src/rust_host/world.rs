@@ -770,6 +770,10 @@ impl World {
     pub(crate) fn has_live_children(&self, parent: &str) -> bool {
         self.nodes.first_matching_child(parent, &self.node_order, |_| true).is_some()
     }
+    pub(crate) fn has_part_descendant(&self, id: &str) -> bool {
+        self.first_descendant(id, world_nodes::DescendantQuery::IsA, "BasePart").is_some()
+    }
+
     fn first_descendant(&self, root: &str, kind: world_nodes::DescendantQuery, query: &str) -> Option<String> {
         self.nodes.cached_descendant(root, kind, query, (self.order_epoch, self.node_order.len()), || {
             let matches = |entry: &world_nodes::NodeEntry| match kind {

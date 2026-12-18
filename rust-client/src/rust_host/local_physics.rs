@@ -5636,7 +5636,7 @@ fn run_simulation(
         }
     }
     let destroy_height = read_fallen_parts_destroy_height(ctx, world_root_id);
-    let mut fallen_to_destroy = Vec::<String>::new();
+    let mut fallen_parts = Vec::<String>::new();
 
     // Commit updated poses and velocities to the world (and sync live Actor VMs if any).
     let has_actors = actors::has_live_vms(lua);
@@ -5656,7 +5656,7 @@ fn run_simulation(
             if destroy_height.is_some_and(|dh| m_pos[1] <= dh)
                 && ctx.borrow().nodes.server_owned(member.id) != Some(true)
             {
-                fallen_to_destroy.push(member.id.to_owned());
+                fallen_parts.push(member.id.to_owned());
                 continue;
             }
             let motion = physics_pose::Motion {
@@ -5698,14 +5698,11 @@ fn run_simulation(
         }
     }
 
-    if !fallen_to_destroy.is_empty() {
-        for id in &fallen_to_destroy {
-            if ctx.borrow().nodes.is_live(id) {
-                world::destroy_instance(lua, ctx, id)?;
-            }
-        }
+    let mut fallen = ActiveRoots::default();
+    if !fallen_parts.is_empty() {
+        detach_fallen(lua, ctx, world_root_id, &fallen_parts)?;
         // A whole stack can fall together. Scan contact sets once per batch.
-        let fallen: ActiveRoots = fallen_to_destroy.into_iter().collect();
+        fallen.extend(fallen_parts);
         let mut st = state_rc.borrow_mut();
         for id in &fallen {
             st.active_roots.remove(id);
@@ -5751,7 +5748,7 @@ fn run_simulation(
     let workspace_step = ctx.borrow().nodes.class_name(world_root_id) == Some("Workspace");
     let mut last_floor = None;
     for (asm_idx, asm) in assemblies.iter().enumerate() {
-        if !ctx.borrow().nodes.is_live(&asm.root_id) {
+        if fallen.contains(asm.root_id.as_ref()) || !ctx.borrow().nodes.is_live(&asm.root_id) {
             let mut st = state_rc.borrow_mut();
             for m in asm.parts() {
                 st.active_roots.remove(m.id);
@@ -7755,6 +7752,39 @@ fn constraint_reading(
         _ => return Ok(None),
     };
     Ok(Some(Value::Number(value)))
+}
+
+// Falling out of a simulation unparents objects rather than locking their
+// Parent property. Capture shared ancestry once before changing the tree.
+fn detach_fallen(lua: &Lua, ctx: &world::WorldRef, root: &str, parts: &[String]) -> mlua::Result<()> {
+    let mut models = Vec::new();
+    {
+        let w = ctx.borrow();
+        let mut seen = ActiveRoots::default();
+        for part in parts {
+            let mut parent = w.nodes.live_parent(part);
+            while let Some(id) = parent {
+                if id == root || !seen.insert(id.clone()) { break; }
+                parent = w.nodes.live_parent(&id);
+                if w.nodes.server_owned(&id) == Some(false)
+                    && w.nodes.class_name(&id).is_some_and(|class| world::class_is_a_pub(class, "Model"))
+                {
+                    models.push(id);
+                }
+            }
+        }
+    }
+    for id in parts {
+        if ctx.borrow().nodes.is_live(id) {
+            world::set_property(lua, ctx, id, "Parent", Json::Null)?;
+        }
+    }
+    for id in models {
+        if ctx.borrow().nodes.is_live(&id) && !ctx.borrow().has_part_descendant(&id) {
+            world::set_property(lua, ctx, &id, "Parent", Json::Null)?;
+        }
+    }
+    Ok(())
 }
 
 fn read_fallen_parts_destroy_height(ctx: &world::WorldRef, world_root_id: &str) -> Option<f64> {
@@ -14480,6 +14510,41 @@ mod tests {
         }
         let events:String=lua.load("return table.concat(events,',')").eval().unwrap();
         assert_eq!(events,"enter,exit,enter");
+    }
+
+    #[test]
+    fn falling_parts_detach_empty_model_ancestors_without_destroying_handles() {
+        let (lua, ctx, _) = setup_world(Vec::new());
+        lua.load(r#"
+            workspace.Gravity = 0
+            workspace.FallenPartsDestroyHeight = -10
+            local outer = Instance.new("Model", workspace)
+            local holder = Instance.new("Folder", outer)
+            local inner = Instance.new("Model", holder)
+            local metadata = Instance.new("StringValue", inner)
+            local function box(parent, x)
+                local p = Instance.new("Part", parent)
+                p.Position = Vector3.new(x,-20,0)
+                p.AssemblyLinearVelocity = -Vector3.yAxis
+                return p
+            end
+            local first, last = box(inner,0), box(inner,10)
+            local sibling = box(outer,20)
+            workspace:StepPhysics(.01,{first})
+            assert(not first.Parent and inner.Parent == holder and outer.Parent == workspace)
+            workspace:StepPhysics(.01,{last})
+            assert(not inner.Parent and not last.Parent, "empty inner model")
+            assert(metadata.Parent == inner and holder.Parent == outer and outer.Parent == workspace)
+            workspace:StepPhysics(.01,{sibling})
+            assert(not outer.Parent and not sibling.Parent, "empty outer model")
+            first.Position = Vector3.yAxis * 30
+            first.Parent = inner
+            inner.Parent = holder
+            outer.Parent = workspace
+            assert(first:IsDescendantOf(workspace))
+        "#).exec().unwrap();
+        assert!(ensure_state(&lua).borrow().active_roots.is_empty());
+        assert!(ctx.borrow().nodes.is_live("ws"));
     }
 
     #[test]
