@@ -114,31 +114,36 @@ pub(super) fn probe_at(
         }))
     };
     if let Some((dir, offset, height)) = ladder(ctx, id, rot) {
+        use crate::humanoid_motion::{LADDER_MAX_GAP, LADDER_MIN_GAP};
         if height == 0. {
             return Ok(None);
         }
         let count = (height / 0.25).ceil().clamp(1., 64.) as usize;
         let mut first = None;
-        let mut gap = 0.;
+        let spacing = height / count as f64;
+        let mut missed = 0usize;
         for i in 0..count {
             let y = p[1] - offset + height * (i as f64 + 0.5) / count as f64;
             let Some(hit) = cast([p[0], y, p[2]], dir, false)?.filter(|(h, _)| h.normal[1].abs() < 0.5)
             else {
                 if first.is_some() {
-                    gap += height / count as f64;
+                    missed += 1;
                 }
                 continue;
             };
             if world::is_a(ctx, &hit.0.id, "TrussPart") {
                 return Ok(Some(hit));
             }
-            if gap > 0.3 && gap <= crate::humanoid_motion::LADDER_MAX_GAP * offset / 5. {
+            // Offset moves the search window. Rung gaps are distances in
+            // studs, just as in humanoid motion and climb pathfinding.
+            let gap = missed as f64 * spacing;
+            if gap > LADDER_MIN_GAP && gap <= LADDER_MAX_GAP + 1e-9 {
                 return Ok(first);
             }
-            if first.is_none() || gap > 0.3 {
+            if first.is_none() || gap > LADDER_MIN_GAP {
                 first = Some(hit);
             }
-            gap = 0.;
+            missed = 0;
         }
         return Ok(None);
     }
@@ -397,6 +402,42 @@ mod checks {
         )
         .exec()
         .unwrap();
+    }
+
+    #[test]
+    fn ladder_rung_spacing_is_independent_of_search_origin() {
+        let (lua, _, _) = tests::setup_world(vec![]);
+        lua.load(r#"
+            local v = Vector3.new
+            local function block(y,z)
+                local p = Instance.new("Part",workspace)
+                p.Size = v(4,.5,.5)
+                p.Position = v(0,y,z)
+                p.Anchored = true
+                return p
+            end
+            local root, bottom, top = block(20,0), block(21,-2), block(22.5,-2)
+            local s = Instance.new("ControllerPartSensor",root)
+            s.SearchDistance = 4
+            s.LadderSearchHeight = 6
+            for _, mode in {Enum.SensorMode.Ladder, Enum.SensorMode.ClassicLadder} do
+                s.SensorMode = mode
+                for _, offset in {0,1,5,10} do
+                    root.Position = v(0,20+offset,0)
+                    s.LadderSearchOffset = offset
+                    local lo, hi = s:GetExtents()
+                    assert(lo.Y == 20 and hi.Y == 26)
+                    top.Position = v(0,22.5,-2)
+                    assert(s.SensedPart == bottom, "missed one-stud gap at offset " .. offset)
+                    top.Position = v(0,23.5,-2)
+                    assert(s.SensedPart == bottom, "missed two-stud gap")
+                    top.Position = v(0,24.5,-2)
+                    assert(s.SensedPart == nil, "accepted three-stud gap")
+                    top.Position = v(0,21.75,-2)
+                    assert(s.SensedPart == nil, "accepted a seam")
+                end
+            end
+        "#).exec().unwrap();
     }
 
     #[test]
