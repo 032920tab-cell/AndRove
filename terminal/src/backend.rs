@@ -756,6 +756,8 @@ struct LoadNotice {
     stale_reported: bool,
     world_commit: Option<(u64, f64)>,
     world_stalled: bool,
+    runtime_progress: Option<(Option<u64>, f64)>,
+    runtime_stalled: bool,
     wait_phase: Option<&'static str>,
     wait_since: f64,
 }
@@ -770,6 +772,8 @@ impl LoadNotice {
                 progress["stall"] = json!("connection");
             } else if self.world_stalled {
                 progress["stall"] = json!("world");
+            } else if self.runtime_stalled {
+                progress["stall"] = json!("runtime");
             }
         }
         message
@@ -835,12 +839,28 @@ impl LoadNotice {
             self.world_commit = None;
             self.world_stalled = false;
         }
+        // The network loop can keep receiving packets while the VM is
+        // starting. Count only VM activity here, including its first poll.
+        if let (true, Some(now)) = (sample["load_stage"] == "runtime", wall) {
+            let calls = sample["vm_requests"].as_u64();
+            if self.runtime_progress.is_none_or(|(previous, since)| previous != calls || now < since) {
+                self.runtime_progress = Some((calls, now));
+                self.runtime_stalled = false;
+            }
+        } else {
+            self.runtime_progress = None;
+            self.runtime_stalled = false;
+        }
         if matches!((wall, self.last_heartbeat), (Some(now), Some(last)) if now - last >= 10.) {
             return (!std::mem::replace(&mut self.stale_reported, true))
                 .then_some("No connection update for 10 seconds. The displayed loading stage may be stale.");
         }
         if seconds < 10. {
             return None;
+        }
+        if matches!((wall, self.runtime_progress), (Some(now), Some((_, since))) if now - since >= 10.) {
+            return (!std::mem::replace(&mut self.runtime_stalled, true))
+                .then_some("World and player received. No Luau startup progress for 10 seconds.");
         }
         let rejected = progress["world_packets_rejected"].as_u64().unwrap_or(0) > 0;
         if matches!((wall, self.world_commit), (Some(now), Some((_, since))) if now - since >= 10.) {
@@ -1021,6 +1041,31 @@ mod tests {
         assert_eq!(sample(12, 12, 2), "world");
         assert_eq!(sample(22, 12, 2), "connection");
         assert_eq!(sample(23, 23, 3), Value::Null);
+    }
+
+    #[test]
+    fn runtime_wait_tracks_vm_progress_independently_of_network_traffic() {
+        let mut loading = LoadNotice::default();
+        let mut sample = |wall, connected, calls: Option<u64>, seq, ready| {
+            let mut data = json!({"phase":"connected","elapsed_seconds":wall,
+                "connected_seconds":connected,"load_stage":"runtime","luau_ready":ready,
+                "allocation_seq":seq,"vm_requests":calls,"load_progress":{"world_packets_committed":wall}});
+            let notice = loading.annotate(&mut data);
+            (data["load_progress"]["stall"].clone(), notice)
+        };
+        assert_eq!(sample(20, 20, None, 1, false).0, Value::Null);
+        assert_eq!(sample(29, 29, None, 1, false).0, Value::Null);
+        let (stall, message) = sample(30, 30, None, 1, false);
+        assert_eq!(stall, "runtime");
+        assert!(message.unwrap().contains("Luau startup"));
+        assert_eq!(sample(31, 31, None, 1, false), (json!("runtime"), None));
+        assert_eq!(sample(32, 32, Some(1), 1, false).0, Value::Null);
+        assert_eq!(sample(41, 41, Some(2), 1, false).0, Value::Null);
+        assert_eq!(sample(51, 41, Some(2), 1, false).0, "connection");
+        assert_eq!(sample(52, 52, Some(2), 1, false).0, "runtime");
+        assert_eq!(sample(53, 53, Some(2), 2, false).0, Value::Null);
+        assert_eq!(sample(63, 63, Some(2), 2, false).0, "runtime");
+        assert_eq!(sample(64, 64, Some(2), 2, true).0, Value::Null);
     }
 
     #[test]

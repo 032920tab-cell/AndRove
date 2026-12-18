@@ -214,7 +214,10 @@ function joinNote(inst: Instance, j: ReturnType<typeof joinState>): string {
       }
       if (inst.load_stage === "globals") return "connected · waiting for the first world data";
       return inst.load_stage === "world" ? "receiving the initial world" : "connected to the server";
-    case "scripts": return inst.sandbox ? "starting the sandbox" : "world and player received";
+    case "scripts":
+      if (!inst.sandbox && inst.load_stage === "runtime" && inst.load_progress?.stall === "runtime")
+        return "world and player received · no Luau progress for 10 s";
+      return inst.sandbox ? "starting the sandbox" : "world and player received";
     case "joined": return inst.job_id ? `in game · server ${shortJob(inst.job_id)}` : "in game";
     default: return "";
   }

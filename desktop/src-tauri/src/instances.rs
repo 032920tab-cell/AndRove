@@ -79,6 +79,7 @@ use crate::logbook::{self, ClientFeed, History, SearchPage, SearchQuery, Session
 enum LoadStall {
     Connection,
     World,
+    Runtime,
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
@@ -2105,7 +2106,7 @@ echo '{"kind":"finished","report":{"ok":true,"stopped_by_user":true}}'
             }}));
             assert!(manager.views()[0].load_progress.is_none());
         }
-        for stall in [json!("world"), json!("connection"), Value::Null] {
+        for stall in [json!("world"), json!("connection"), json!("runtime"), Value::Null] {
             manager.on_frame(id, generation, json!({"kind":"telemetry","data":{
                 "phase":"connected","load_stage":"world","luau_ready":false,
                 "load_progress":{"schema_received":true,"world_nodes":47,"stall":stall,
