@@ -2883,7 +2883,7 @@ fn active_mechanical_constraint_parts(
         let ((p,r),(q,s)) = physics_joints::rotate_frames(ctx, cid, &part0, &part1)?;
         let spin = if class == "Rotate" {
             pins.vehicles.get_or_init(|| vehicle::Vehicles::read(ctx, world_root_id))
-                .motor(ctx, cid, &part0, &part1)
+                .motor(ctx, cid, &part0, &part1, None)
         } else {
             cylinder::Spin::surface(ctx, cid, &class, &part0, None)
         };
@@ -5133,7 +5133,7 @@ fn run_simulation(
                 if spec.class == "Rotate" {
                     if let ConstraintKind::Hinge(spin) = &mut spec.kind {
                         **spin = vehicles.get_or_init(|| vehicle::Vehicles::read(ctx, world_root_id))
-                            .motor(ctx, &spec.id, parts[0], parts[1]);
+                            .motor(ctx, &spec.id, parts[0], parts[1], Some((&member_lookup, &assemblies)));
                     }
                 }
                 if may_substep {

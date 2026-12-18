@@ -9462,6 +9462,40 @@ fn vehicle_drive_tracks_physical_wheel_radius_after_shape_and_size_edits() {
 }
 
 #[test]
+fn vehicle_drive_uses_coaxial_welded_tire_until_detached() {
+    run(r#"
+        local seat=Instance.new("VehicleSeat",workspace)
+        seat.Anchored,seat.CanCollide=true,false
+        seat.CFrame=p.CFrame*CFrame.new(-5,0,0)
+        local axle=Instance.new("Rotate",seat)
+        axle.Part0,axle.Part1=seat,p
+        axle.C1=CFrame.Angles(0,math.pi/2,0)
+        axle.C0=CFrame.new(5,0,0)*axle.C1
+        seat.MaxSpeed,seat.Torque,seat.Throttle=12,1000000,1
+        local tire=Instance.new("Part",workspace)
+        tire.Shape=Enum.PartType.Cylinder
+        tire.Size=v(1,6,6)
+        tire.CFrame=p.CFrame*CFrame.new(.5,0,0)
+        local weld=Instance.new("WeldConstraint",p)
+        weld.Part0,weld.Part1=p,tire
+        assert(seat.AreHingesDetected==1)
+        step()
+        near(p.AssemblyAngularVelocity,v(-4,0,0),"hub with tire")
+        near(tire.AssemblyAngularVelocity,v(-4,0,0),"welded tire")
+        tire.CanCollide=false
+        step()
+        near(p.AssemblyAngularVelocity,v(-12,0,0),"decorative rim")
+        tire.CanCollide=true
+        step()
+        near(p.AssemblyAngularVelocity,v(-4,0,0),"restored tire")
+        weld:Destroy()
+        step()
+        near(p.AssemblyAngularVelocity,v(-12,0,0),"detached hub")
+        assert(seat.AreHingesDetected==1)
+    "#)
+}
+
+#[test]
 fn vehicle_seat_drives_mirrored_legacy_axles_through_a_weld() {
     let (lua,ctx,sched)=tests::setup_world(Vec::new());
     lua.load(r#"
