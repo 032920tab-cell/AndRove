@@ -115,8 +115,18 @@ impl Vehicles {
             lookup.get(wheel).map(|&(i, _)| &bodies[i])
         }).filter(|body| !body.members.is_empty()) {
             let direction = col0(&axle);
+            // Keep the endpoint as a fallback for visual-only wheels, but
+            // don't let a decorative hub override a smaller physical tire.
+            let mut physical_radius = 0_f64;
             for part in body.parts() {
-                if !part.can_collide || part.id == wheel || !matches!(part.shape, 0 | 2) {
+                if !part.can_collide {
+                    continue;
+                }
+                if part.id == wheel {
+                    physical_radius = physical_radius.max(radius);
+                    continue;
+                }
+                if !matches!(part.shape, 0 | 2) {
                     continue;
                 }
                 let center = add3(body.pos, mul_mat_vec(&body.rot, *part.rel_pos));
@@ -130,7 +140,10 @@ impl Vehicles {
                     let axis = mul_mat_vec(&body.rot, col0(part.rel_rot));
                     if len3(cross3(axis, direction)) > 1e-4 { continue; }
                 }
-                radius = radius.max(half[1]);
+                physical_radius = physical_radius.max(half[1]);
+            }
+            if physical_radius > 0. {
+                radius = physical_radius;
             }
         }
         if radius < 1e-5 {

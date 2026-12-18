@@ -9700,6 +9700,16 @@ fn vehicle_drive_uses_coaxial_welded_tire_until_detached() {
         step()
         near(p.AssemblyAngularVelocity,v(-4,0,0),"hub with tire")
         near(tire.AssemblyAngularVelocity,v(-4,0,0),"welded tire")
+        -- An oversized visual hub must not set the rolling speed of a
+        -- smaller physical tire, even when only the tire is selected.
+        p.Size=v(2,10,10)
+        workspace:StepPhysics(1/60,{tire})
+        near(p.AssemblyAngularVelocity,v(-4,0,0),"decorative hub")
+        p.CanCollide=true
+        workspace:StepPhysics(1/60,{tire})
+        near(p.AssemblyAngularVelocity,v(-2.4,0,0),"physical hub")
+        p.CanCollide=false
+        p.Size=v(2,2,2)
         tire.CanCollide=false
         step()
         near(p.AssemblyAngularVelocity,v(-12,0,0),"decorative rim")
