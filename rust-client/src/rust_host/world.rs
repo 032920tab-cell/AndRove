@@ -2598,6 +2598,26 @@ impl World {
                     } else {
                         return Err("destroy action ids are missing".into());
                     };
+                    // The provisional root survives a received root teardown.
+                    // Move engine services out before collecting descendants;
+                    // explicitly removed services still follow normal destruction.
+                    if roots.iter().any(|id| self.nodes.class_name(id) == Some("DataModel"))
+                        && self.nodes.is_live(SNAPSHOT_ROOT)
+                        && !roots.iter().any(|id| id == SNAPSHOT_ROOT)
+                    {
+                        for id in self.services.values() {
+                            if self.nodes.server_owned(id) != Some(false) || roots.contains(id) {
+                                continue;
+                            }
+                            if self.nodes.live_parent_str(id).is_some_and(|parent|
+                                self.nodes.class_name(&parent) == Some("DataModel")
+                                && roots.iter().any(|root| root == &*parent))
+                            {
+                                remember_node(&self.nodes, before_nodes, id);
+                                self.nodes.get_mut(id).unwrap().parent = Some(SNAPSHOT_ROOT.into());
+                            }
+                        }
+                    }
                     let mut pending = roots;
                     for id in &pending {
                         staged.remove(id.as_str());
@@ -3683,6 +3703,7 @@ pub fn sync_actor_fork_with_lua(
     let workspace_changed;
     let sequence_changed;
     let mut adopted = Vec::new();
+    let mut returned = Vec::new();
     {
         let root = root_world.borrow();
         defaults = binding_defaults(lua, actor_world, super::services::live_local_player(&root),
@@ -3702,6 +3723,23 @@ pub fn sync_actor_fork_with_lua(
                     && !hierarchy_events.parent_edits().any(|(_, moved, _)| moved == id)
                 {
                     adopted.push(id.clone());
+                }
+            }
+        }
+        if sequence_changed && root.nodes.is_live(SNAPSHOT_ROOT)
+            && actor.nodes.class_count(&["DataModel"]) > 1
+            && world_globals::preferred_game(&actor).as_deref() != Some(SNAPSHOT_ROOT)
+        {
+            for id in root.services.values() {
+                if root.nodes.server_owned(id) == Some(false)
+                    && root.nodes.live_parent_str(id).as_deref() == Some(SNAPSHOT_ROOT)
+                    && !hierarchy_events.parent_edits().any(|(_, moved, _)| moved == id)
+                {
+                    if let Some(old) = actor.nodes.live_parent(id).filter(|p| p != SNAPSHOT_ROOT
+                        && actor.nodes.class_name(p) == Some("DataModel") && !root.nodes.is_live(p))
+                    {
+                        returned.push((id.clone(), old));
+                    }
                 }
             }
         }
@@ -3812,6 +3850,10 @@ pub fn sync_actor_fork_with_lua(
         }
     }
     publish_service_adoptions(lua, actor_world, adopted)?;
+    returned.sort_unstable();
+    for (id, old) in returned {
+        super::hierarchy_events::local_parent(lua, actor_world, &id, Some(old), Some(SNAPSHOT_ROOT.into()))?;
+    }
     refresh_derived_properties(lua)
 }
 

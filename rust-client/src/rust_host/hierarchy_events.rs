@@ -472,6 +472,21 @@ pub(super) fn prepare_received(
                         .filter_map(Json::as_str)
                         .collect::<Vec<_>>()
                 };
+                if roots.iter().any(|id| world.nodes.class_name(id) == Some("DataModel"))
+                    && graph.live(world::SNAPSHOT_ROOT) && !roots.contains(&world::SNAPSHOT_ROOT)
+                {
+                    let mut services = world.services.values().filter(|id|
+                        world.nodes.server_owned(id) == Some(false) && !roots.contains(&id.as_str())
+                        && graph.parent(id).is_some_and(|p| roots.contains(&p.as_str())
+                            && world.nodes.class_name(&p) == Some("DataModel"))
+                    ).collect::<Vec<_>>();
+                    services.sort_unstable();
+                    for id in services {
+                        if let Some(change) = graph.move_node(&observed, id, Some(world::SNAPSHOT_ROOT.into()), false)? {
+                            changes.push(change);
+                        }
+                    }
+                }
                 let top = if roots.len() <= 1 {
                     roots
                 } else {

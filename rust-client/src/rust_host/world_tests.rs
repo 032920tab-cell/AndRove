@@ -2931,6 +2931,17 @@ fn service_adoption_notifies_parent_and_ancestry_once_in_each_vm() -> mlua::Resu
             assert_eq!(vm.globals().get::<String>("events")?, "RAP");
         }
     }
+    let removal = json!({"version":1,"delta":true,"sequence":2,
+        "actions":[{"kind":"destroy","sequence":2,"id":"real"}]});
+    super::world::apply_delta_with_lua(&lua, &root, &removal, None)?;
+    super::world::sync_actor_fork_with_lua(&peer, &actor, &root, &[])?;
+    super::world::sync_actor_fork_with_lua(&journal_vm, &journal_actor, &root,
+        removal["actions"].as_array().unwrap())?;
+    for (vm, q) in [(&lua,&queue),(&peer,&peer_queue),(&journal_vm,&journal_queue)] {
+        let report = super::scheduler::step(vm, q, std::time::Instant::now(), std::time::Duration::from_millis(100));
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!(vm.globals().get::<String>("events")?, "RAPAP");
+    }
     Ok(())
 }
 
@@ -2969,6 +2980,26 @@ fn early_engine_services_follow_received_game_without_losing_listeners() -> mlua
     super::signals::fire(&lua, &ctx, &run, "Heartbeat", mlua::MultiValue::new())?;
     super::scheduler::step(&lua, &queue, std::time::Instant::now(), std::time::Duration::from_millis(100));
     assert_eq!(lua.globals().get::<i32>("ticks")?, 1);
+    lua.load(r#"
+        moved = 0
+        early.AncestryChanged:Connect(function(child, parent)
+            assert(child == early and parent == game)
+            moved += 1
+        end)
+    "#).exec()?;
+    let mut removal = json!({"version":1,"delta":true,"sequence":3,
+        "actions":[{"kind":"destroy","sequence":3,"id":"real"}],
+        "services":{"Workspace":"missing"}});
+    assert!(super::world::apply_delta_with_lua(&lua, &ctx, &removal, None).is_err());
+    lua.load("assert(early.Parent == game and game.Name == 'received')").exec()?;
+    removal.as_object_mut().unwrap().remove("services");
+    super::world::apply_delta_with_lua(&lua, &ctx, &removal, None)?;
+    lua.load("assert(early.Parent == game and game:GetService('RunService') == early)").exec()?;
+    assert!(!ctx.borrow().nodes.is_live("light"));
+    super::signals::fire(&lua, &ctx, &run, "Heartbeat", mlua::MultiValue::new())?;
+    super::scheduler::step(&lua, &queue, std::time::Instant::now(), std::time::Duration::from_millis(100));
+    assert_eq!(lua.globals().get::<i32>("ticks")?, 2);
+    assert_eq!(lua.globals().get::<i32>("moved")?, 1);
     Ok(())
 }
 

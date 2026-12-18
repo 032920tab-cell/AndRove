@@ -490,6 +490,26 @@ pub(super) fn prepare_received(
                         .map(str::to_owned)
                         .collect()
                 };
+                if root != world::SNAPSHOT_ROOT && roots.iter().any(|id| id == root)
+                    && !roots.iter().any(|id| id == world::SNAPSHOT_ROOT)
+                    && ctx.borrow().nodes.is_live(world::SNAPSHOT_ROOT)
+                {
+                    root = world::SNAPSHOT_ROOT;
+                    for target in [original_root.as_str(), root] {
+                        for candidate in under_set(&mut index, &mut lazy, &mut full_index, &parents, &overrides, target) {
+                            note(&mut candidates, &mut befores, &mut prior, candidate);
+                        }
+                    }
+                    let w = ctx.borrow();
+                    for id in w.services.values() {
+                        if w.nodes.server_owned(id) == Some(false) && !roots.contains(id)
+                            && parents.get(id).cloned().unwrap_or_else(|| w.nodes.live_parent(id))
+                                .is_some_and(|parent| roots.contains(&parent))
+                        {
+                            parents.insert(id.clone(), Some(root.to_owned()));
+                        }
+                    }
+                }
                 for removed in &roots {
                     for candidate in under_set(&mut index, &mut lazy, &mut full_index, &parents, &overrides, removed) {
                         note(&mut candidates, &mut befores, &mut prior, candidate.clone());
