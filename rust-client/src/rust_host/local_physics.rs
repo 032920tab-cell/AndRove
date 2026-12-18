@@ -14700,6 +14700,14 @@ mod tests {
         lua.load("assert(hit(), 'stale ray filter')").exec().unwrap();
         pump_frames(&lua,&ctx,&sched,3,1./60.);
         lua.load("assert(events=='+-+',events)").exec().unwrap();
+        patch(json!({
+            "CollisionGroupData":{"$bytes_hex":"01020004010000000744656661756c740104020000000547686f7374"},
+            "CollisionGroups":"Default^0^3\\Ghost^1^3",
+            "TouchesUseCollisionGroups":true
+        }));
+        lua.load("assert(not hit(), 'binary matrix did not override legacy data')").exec().unwrap();
+        pump_frames(&lua,&ctx,&sched,3,1./60.);
+        lua.load("assert(events=='+-+-',events)").exec().unwrap();
         world::set_engine_property(&ctx,"ws","CollisionGroups",json!(blocked),None).unwrap();
         patch(json!({"CollisionGroupData":{"$bytes_hex":"invalid"}}));
         lua.load("assert(not hit(), 'received matrix lost priority')").exec().unwrap();

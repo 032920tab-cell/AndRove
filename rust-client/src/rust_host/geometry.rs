@@ -2980,6 +2980,24 @@ fn read_bool_prop_fast(world: &world::World, id: &str, key: &str) -> Option<bool
         .and_then(|v| v.as_bool())
 }
 
+fn projected_group_name(raw: std::borrow::Cow<'_, str>) -> Option<std::borrow::Cow<'_, str>> {
+    use std::borrow::Cow;
+    // Strip the one-byte group ID only when the remaining name is valid UTF-8.
+    if !raw.is_char_boundary(1) {
+        return None;
+    }
+    if raw.len() == 1 || &raw[1..] == "Default" {
+        return Some(Cow::Borrowed("Default"));
+    }
+    Some(match raw {
+        Cow::Borrowed(s) => Cow::Borrowed(&s[1..]),
+        Cow::Owned(mut s) => {
+            s.remove(0);
+            Cow::Owned(s)
+        }
+    })
+}
+
 fn read_collision_group_cow<'w>(
     world: &'w world::World,
     id: &str,
@@ -2999,18 +3017,10 @@ fn read_collision_group_cow<'w>(
             };
         }
         if raw.has_property("CollisionGroupReplicate") {
-            if let Some(s) = raw.property_cow_str("CollisionGroupReplicate") {
-                let bytes = s.as_bytes();
-                if bytes.len() == 1 {
-                    return std::borrow::Cow::Borrowed("Default");
-                }
-                if let Ok(name) = std::str::from_utf8(&bytes[1..]) {
-                    return if name == "Default" {
-                        std::borrow::Cow::Borrowed("Default")
-                    } else {
-                        std::borrow::Cow::Owned(name.to_owned())
-                    };
-                }
+            if let Some(name) = raw.property_cow_str("CollisionGroupReplicate")
+                .and_then(projected_group_name)
+            {
+                return name;
             }
             if let Some(v) = raw.property("CollisionGroupReplicate") {
                 if let Ok(Some(decoded)) =
@@ -5875,14 +5885,16 @@ pub(super) fn group_table_in_world(world: &world::World, root: &str) -> mlua::Re
     };
     let (raw, legacy) = if let Some(found) = read_group_prop(&root)
         .or_else(|| workspace_id.as_deref().filter(|ws| *ws != root).and_then(read_group_prop))
+        .map(|(value, legacy)| (std::borrow::Cow::Owned(value), legacy))
         // Resolve both received encodings before either host encoding. A
         // supplied binary matrix must never mask a received legacy matrix.
         .or_else(|| {
             let settings = world.snapshot.get("client_api")?.get("workspaceSettings")?;
             if let Some(data) = settings.get("CollisionGroupData").filter(|v| !v.is_null()) {
-                return Some((data.clone(), false));
+                return Some((std::borrow::Cow::Borrowed(data), false));
             }
-            settings.get("CollisionGroups").filter(|v| !v.is_null()).cloned().map(|v| (v, true))
+            settings.get("CollisionGroups").filter(|v| !v.is_null())
+                .map(|v| (std::borrow::Cow::Borrowed(v), true))
         })
     {
         found

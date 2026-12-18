@@ -62,6 +62,35 @@ fn collision_rules_follow_received_format_switches() {
 }
 
 #[test]
+fn projected_group_names_preserve_borrowed_utf8_and_reject_missing_ids() {
+    use std::borrow::Cow;
+    assert_eq!(super::projected_group_name(Cow::Borrowed("")), None);
+    assert_eq!(super::projected_group_name(Cow::Borrowed("é")), None);
+    assert!(matches!(super::projected_group_name(Cow::Borrowed("\u{1}Équipe")), Some(Cow::Borrowed("Équipe"))));
+    assert_eq!(super::projected_group_name(Cow::Owned("\u{1}Ghost".into())).as_deref(), Some("Ghost"));
+}
+
+#[test]
+fn projected_collision_group_queries_handle_default_and_named_records() {
+    use crate::{engine_world_projection::ProjectionContext, engine_world_view::SharedWorldView};
+    use rove_client_core::{schema::Schema, world::WorldStore};
+    let store = WorldStore::from_snapshot(&json!({"version":1,"sequence":1,"nodes":[
+        {"id":"ws","class_name":"Workspace","name":"Workspace"},
+        {"id":"p","class_name":"Part","name":"P","parent":"ws","properties":{"CollisionGroupReplicate":"\0"}},
+        {"id":"q","class_name":"Part","name":"Q","parent":"ws","properties":{"CollisionGroupReplicate":"\u{1}Équipe"}}
+    ]})).unwrap();
+    let schema = Schema { version: 3, flags: 0, enums: vec![], classes: vec![], properties: vec![], events: vec![],
+        strings: vec![], names: vec![], lr_types: vec![], parent_property_id: 0, decoded_bytes: 0 };
+    let view = SharedWorldView::projected(store.view(), ProjectionContext::new(&schema, Default::default()).unwrap());
+    let w = World::from_snapshot(&json!({"version":1,"sequence":1,"services":{"Workspace":"ws"},"nodes":[]}), Some(&view)).unwrap();
+    for (id, expected) in [("p","Default"), ("q","Équipe")] {
+        assert!(w.nodes.projected(id).is_some());
+        assert_eq!(super::read_collision_group_cow(&w,id,"Part"), expected);
+        assert!(!w.nodes.is_materialized(id));
+    }
+}
+
+#[test]
 fn collision_group_queries_follow_latest_received_spelling() {
     let mut w=World::from_snapshot(&json!({"version":1,"sequence":0,"nodes":[
         {"id":"ws","class_name":"Workspace","name":"Workspace","properties":{}},
