@@ -2247,7 +2247,7 @@ fn harvest_activity(
                     ids.into_iter().any(|id| pins.mobile.contains(id))));
         if linked { state.active_roots.insert(part.to_string()); }
     }
-    pins.extend_chains();
+    pins.extend_chains(state, excluded_root);
     // A new weight changes even a motionless joint's reaction.
     if !pins.held.is_empty() {
         let gravity = read_gravity(ctx, workspace_id);
@@ -2578,6 +2578,7 @@ fn active_mover_target_part(
 struct WakePins {
     chain_parents: HashMap<Arc<str>, Arc<str>>,
     children: HashMap<Arc<str>, Vec<(Arc<str>, Arc<str>)>>,
+    loose: Vec<(Arc<str>, Arc<str>, Arc<str>)>,
     held: HashMap<Arc<str>, Arc<str>>,
     force_limited: Vec<Arc<str>>,
     track_loads: bool,
@@ -2589,15 +2590,38 @@ struct WakePins {
 }
 
 impl WakePins {
-    fn extend_chains(&mut self) {
-        if self.children.is_empty() { return; }
+    fn extend_chains(&mut self, state: &mut LocalPhysicsState, excluded: Option<&str>) {
+        if self.held.is_empty() || (self.children.is_empty() && self.loose.is_empty()) { return; }
         let mut pending: Vec<_> = self.held.values().cloned().collect();
         while let Some(parent) = pending.pop() {
             let Some(links) = self.children.remove(&parent) else { continue };
             for (joint, child) in links {
+                // The first taut sample may have solved against a sleeping
+                // upper endpoint. Rebind both spans for the new reaction.
+                if state.chain_parents.get(&joint) != Some(&parent)
+                    && excluded != Some(parent.as_ref())
+                {
+                    state.active_roots.insert(parent.to_string());
+                }
                 pending.push(child.clone());
                 self.chain_parents.insert(joint.clone(), parent.clone());
                 self.held.insert(joint, child);
+            }
+        }
+        if self.loose.is_empty() { return; }
+        // A new slack or angled link transmits no static vertical support.
+        // Start its free end under gravity even if the upper chain is idle.
+        let supported: HashSet<_, foldhash::fast::RandomState> = self.held.values().collect();
+        for (joint, a, b) in &self.loose {
+            let child = match (supported.contains(a), supported.contains(b)) {
+                (true, false) => b,
+                (false, true) => a,
+                _ => continue,
+            };
+            if excluded != Some(child.as_ref()) && !state.loads.contains_key(joint)
+                && !state.active_roots.contains(child.as_ref())
+            {
+                state.active_roots.insert(child.to_string());
             }
         }
     }
@@ -2748,6 +2772,9 @@ fn active_mechanical_constraint_parts(
             let w = ctx.borrow();
             pins.children.entry(w.nodes.shared_id(parent)?).or_default()
                 .push((w.nodes.shared_id(cid)?, w.nodes.shared_id(child)?));
+        } else if pins.track_loads && class == "RopeConstraint" && len3(sub3(q,p)) <= length + 1e-9 {
+            let w = ctx.borrow();
+            pins.loose.push((w.nodes.shared_id(cid)?, w.nodes.shared_id(&part0)?, w.nodes.shared_id(&part1)?));
         }
     }
     if u0 && u1 && pins.track_loads {
@@ -5374,6 +5401,15 @@ fn run_simulation(
         }
         for mc in &mech_constraints {
             let Some(i) = mc.supported_body(&assemblies, gravity) else { continue };
+            // A sleeping endpoint outside this pass looks static. When a
+            // slack rope catches, keep the load awake for a coupled solve
+            // before accepting that endpoint as a permanent support.
+            if matches!(mc.kind, ConstraintKind::Rope { .. }) {
+                let fixed = if mc.ep0.body().is_some() { &mc.att1_id } else { &mc.att0_id };
+                if resolve_attachment_part(ctx, fixed).is_some_and(|part| rigid.free(ctx, &part)) {
+                    continue;
+                }
+            }
             let body = &mut assemblies[i];
             if !body.movers.is_empty() || body.controller_driven { continue; }
             let spring = matches!(mc.kind, ConstraintKind::Spring { .. });

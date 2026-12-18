@@ -10744,6 +10744,56 @@ fn check_stationary_guides(impulse: bool) {
 }
 
 #[test]
+fn adding_a_slack_rope_to_a_sleeping_chain_drops_then_catches_the_payload() {
+    for reverse in [false, true] {
+        let (lua, ctx, sched) = tests::setup_world(Vec::new());
+        lua.globals().set("reverse", reverse).unwrap();
+        lua.load(r#"
+            workspace.Gravity=60
+            function body(y)
+                local p=Instance.new("Part",workspace)
+                p.CanCollide,p.Size=false,Vector3.one*2
+                p.CustomPhysicalProperties=PhysicalProperties.new(1,0,0)
+                p.Position=Vector3.new(0,y,0)
+                return Instance.new("Attachment",p)
+            end
+            function rope(a,b)
+                local j=Instance.new("RopeConstraint",workspace)
+                j.Length=4
+                j.Attachment0,j.Attachment1=a,b
+                return j
+            end
+            anchor,hub,tail=body(60),body(56),body(52)
+            anchor.Parent.Anchored=true
+            top=rope(anchor,hub)
+            middle=rope(hub,tail)
+        "#).exec().unwrap();
+        tests::pump_frames(&lua, &ctx, &sched, 5, 1./60.);
+        lua.load(r#"
+            assert(math.abs(top:GetDebugAppliedForce(1).Y-960)<.01)
+            payload=body(50)
+            bottom=if reverse then rope(payload,tail) else rope(tail,payload)
+        "#).exec().unwrap();
+        tests::pump_frames(&lua, &ctx, &sched, 2, 1./60.);
+        lua.load(r#"
+            assert(payload.Parent.Position.Y<50 and payload.Parent.AssemblyLinearVelocity.Y<0)
+            assert(bottom:GetDebugAppliedForce(0).Magnitude<.01)
+            assert(math.abs(top:GetDebugAppliedForce(1).Y-960)<.01)
+        "#).exec().unwrap();
+        tests::pump_frames(&lua, &ctx, &sched, 45, 1./60.);
+        lua.load(r#"
+            assert(math.abs(payload.Parent.Position.Y-48)<.001)
+            local tension=top:GetDebugAppliedForce(1).Y
+            assert(math.abs(tension-1440)<.01,tension)
+        "#).exec().unwrap();
+        let state = ensure_state(&lua);
+        let before = state.borrow().runs;
+        tests::pump_frames(&lua, &ctx, &sched, 10, 1./60.);
+        assert_eq!(before, state.borrow().runs, "caught chain did not settle");
+    }
+}
+
+#[test]
 fn branched_support_sleeps_and_rebalances_after_one_branch_detaches() {
     let (lua, ctx, sched) = tests::setup_world(Vec::new());
     lua.load(r#"
