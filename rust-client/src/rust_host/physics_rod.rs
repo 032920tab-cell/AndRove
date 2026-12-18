@@ -22,6 +22,56 @@ pub(super) fn radial_rate(length:f64, distance:f64, tangent:[f64;3], h:f64) -> O
     Some((length-distance-inward)/h)
 }
 
+pub(super) struct Impact {
+    end: [f64; 3],
+    speed: [f64; 3],
+    change: [f64; 3],
+    remaining: f64,
+}
+
+// Solve |delta + speed*t| = length for the outward crossing. The
+// rationalized root avoids cancellation when the rope is almost taut.
+pub(super) fn impact(
+    mc: &MechanicalConstraintSpec, bodies: &[SimulatedAssembly], h: f64,
+) -> Option<Impact> {
+    let ConstraintKind::Rope { length, restitution, .. } = mc.kind else { return None };
+    if restitution <= 0. || length <= 0. { return None; }
+    let (p, _, v, ..) = eval_endpoint(&mc.ep0, bodies);
+    let (q, _, u, ..) = eval_endpoint(&mc.ep1, bodies);
+    let delta = sub3(q, p);
+    let speed = sub3(u, v);
+    let end = add3(delta, scale3(speed, h));
+    let slack = length * length - dot3(delta, delta);
+    if slack < 0. || dot3(end, end) <= length * length { return None; }
+    let a = dot3(speed, speed);
+    let b = dot3(delta, speed);
+    let root = (b*b + a*slack).sqrt();
+    let outward = root / length;
+    if outward <= BOUNCE_VELOCITY_THRESHOLD { return None; }
+    let time = if b >= 0. { slack / (root + b) } else { (root - b) / a };
+    let normal = scale3(add3(delta, scale3(speed, time)), length.recip());
+    let change = scale3(normal, -(1. + restitution) * outward);
+    Some(Impact { end, speed, change, remaining: (h - time).max(0.) })
+}
+
+impl Impact {
+    pub(super) fn resolve(self, mc: &MechanicalConstraintSpec, bodies: &mut [SimulatedAssembly]) {
+        let (p, _, v, _, ma, _) = eval_endpoint(&mc.ep0, bodies);
+        let (q, _, u, _, mb, _) = eval_endpoint(&mc.ep1, bodies);
+        // A collision or speed clamp invalidates the predicted free flight.
+        // In that case leave the stop to the ordinary position solver.
+        if ma + mb <= 0. || len3(sub3(sub3(q, p), self.end)) > 1e-8
+            || len3(sub3(sub3(u, v), self.speed)) > 1e-8 { return; }
+        for (ep, weight) in [(&mc.ep0, -ma), (&mc.ep1, mb)] {
+            if let Some(i) = ep.body() {
+                let dv = scale3(self.change, weight / (ma + mb));
+                bodies[i].lin_vel = add3(bodies[i].lin_vel, dv);
+                bodies[i].pos = add3(bodies[i].pos, scale3(dv, self.remaining));
+            }
+        }
+    }
+}
+
 // RATTLE position impulse in the relative frame of two centered ends.
 // Preserve the tangential half-step velocity. The radial component must
 // put the end of the straight drift on the sphere, not on its tangent.

@@ -5185,6 +5185,7 @@ fn run_simulation(
     }
 
     let mut flights = round::Sweep::default();
+    let mut rope_impacts = Vec::new();
     let moving_sensor = moving != 0 && no_collide.needs_moving_trace(&assemblies);
     let trace = moving_sensor || (moving != 0 && (colliders.has_triggers() || !passive.is_empty()));
     let walkers = contact_order.iter().any(|&i| assemblies[i].walk.is_some());
@@ -5316,6 +5317,9 @@ fn run_simulation(
             let mc = &mech_constraints[index];
             loads::solve(joint_loads.get_mut(index).map(|r| &mut r.1), mc, &mut assemblies, h,
                 |b| rod::drift(mc, b, h, gravity));
+            if let Some(hit) = rod::impact(mc, &assemblies, h) {
+                rope_impacts.push((index, hit));
+            }
         }
         // Enforce the normal velocity at the initial lever arm before
         // drifting. The final projection uses the rotated plane instead.
@@ -5371,6 +5375,11 @@ fn run_simulation(
         if sweep {
             flights.advance(ctx, &mut assemblies, colliders, &surface_rows, &no_collide,
                 h, &mut substep_contacts, blocks.summaries.as_deref_mut(), &mut nearby, &mut blocks.shapes, trace);
+        }
+        for (index, hit) in rope_impacts.drain(..) {
+            let mc = &mech_constraints[index];
+            loads::solve(joint_loads.get_mut(index).map(|r| &mut r.1), mc, &mut assemblies, h,
+                |b| hit.resolve(mc, b));
         }
         if !plane_steps.is_empty() || !pendulums.is_empty() || pivots.has_planes() {
             for asm in &mut assemblies {

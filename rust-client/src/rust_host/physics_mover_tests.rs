@@ -10597,6 +10597,35 @@ fn orbiting_passive_pairs_keep_relative_energy_and_fall_together() {
 }
 
 #[test]
+fn rope_rebound_uses_the_impact_normal_and_remaining_step() {
+    run(r#"
+        p.Anchored=true
+        local q,b=body(4.75)
+        local rope=Instance.new("RopeConstraint",workspace)
+        rope.Attachment0,rope.Attachment1=b,a
+        rope.Length,rope.Restitution=5,.5
+        q.Position=v(4.75,49.875,0)
+        q.AssemblyLinearVelocity=v(120,60,0)
+        workspace:StepPhysics(1/240)
+        near(q.AssemblyLinearVelocity,v(-60,60,0),"impact")
+        near(q.Position,v(4.875,50.125,0),"remaining flight")
+    "#);
+    run(r#"
+        local q,b=body(4.75)
+        local rope=Instance.new("RopeConstraint",workspace)
+        rope.Attachment0,rope.Attachment1=a,b
+        rope.Length,rope.Restitution=5,.5
+        p.AssemblyLinearVelocity=v(-48,0,0)
+        q.AssemblyLinearVelocity=v(72,0,0)
+        workspace:StepPhysics(1/240)
+        near(p.AssemblyLinearVelocity,v(42,0,0))
+        near(q.AssemblyLinearVelocity,v(-18,0,0))
+        near(p.Position,v(-.0125,50,0))
+        near(q.Position,v(4.8625,50,0))
+    "#);
+}
+
+#[test]
 fn passive_rope_keeps_impact_restitution_and_releases_inward_motion() {
     run(r#"
         p.Anchored = true
@@ -10608,7 +10637,7 @@ fn passive_rope_keeps_impact_restitution_and_releases_inward_motion() {
         step()
         near(q.AssemblyLinearVelocity,v(-3,0,0),"rebound")
         step()
-        near(q.Position,p.Position+v(4.95,0,0),"slack")
+        near(q.Position,p.Position+v(4.9,0,0),"slack")
         near(rope:GetDebugAppliedForce(1),Vector3.zero,"no slack tension")
     "#);
 }
