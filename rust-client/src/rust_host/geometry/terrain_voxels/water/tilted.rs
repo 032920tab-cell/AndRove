@@ -102,7 +102,7 @@ fn section(body: box_cut::Bounds, lo: V, hi: V, t: f64, omega: Option<V>) -> Opt
                         if let Some(first) = start {
                             let edge = sub3(point, first);
                             let len = length3(edge);
-                            let radial = (1. - axis[1] * axis[1]).max(0.).sqrt();
+                            let radial = (axis[0]*axis[0] + axis[2]*axis[2]).sqrt();
                             if len > 1e-12 && radial > 1e-9 {
                                 let offset = sub3(center, first);
                                 let mid = dot3(offset, edge) / len;
@@ -146,7 +146,7 @@ pub(super) fn add(cut: &mut CylinderCut, body: box_cut::Bounds, a: V, b: V, sign
     // Split at disk tangencies and projected cell corners. This keeps
     // narrow wet intervals from disappearing between integration nodes.
     for i in 0..3 {
-        let span = r * (1. - axis[i] * axis[i]).max(0.).sqrt();
+        let span = r * axis[(i+1)%3].hypot(axis[(i+2)%3]);
         if axis[i].abs() < 1e-12 {
             if hi[i] <= -span || lo[i] >= span {
                 return;
@@ -231,6 +231,20 @@ pub(super) fn add(cut: &mut CylinderCut, body: box_cut::Bounds, a: V, b: V, sign
         }
         start = stop;
     }
+}
+
+#[test]
+fn upright_rounded_axis_keeps_waterline_gradient() {
+    let body = box_cut::Bounds {
+        axes: [[0.0001, 1., 0.], [-1., 0.0001, 0.], [0., 0., 1.]],
+        center: [0.; 3],
+        half: [1., 1., 1.],
+        shape: 2,
+    };
+    let mut cut = CylinderCut::default();
+    add(&mut cut, body, [-2.; 3], [2., 0., 2.], 1.);
+    assert!((cut.fraction - 0.5).abs() < 1e-6);
+    assert!((cut.slope - 0.5).abs() < 1e-4, "{}", cut.slope);
 }
 
 #[test]

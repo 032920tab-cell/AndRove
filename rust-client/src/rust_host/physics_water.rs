@@ -25,7 +25,19 @@ fn extents(shape: u8, rot: &[f64; 9], half: [f64; 3]) -> [f64; 3] {
         // Spin about the cylinder's local X axis cannot change its rim.
         2 => std::array::from_fn(|i| {
             let axis = rot[3 * i];
-            half[0] * axis.abs() + half[1] * (1. - axis * axis).max(0.).sqrt()
+            // In f32 a nearly vertical axis can round to 1 while its
+            // transverse components still describe a significant rim.
+            // Use only the axle, never the spinning radial basis.
+            let radial = if axis.abs() > 0.9999 {
+                let a = rot[3*((i+1)%3)];
+                let b = rot[3*((i+2)%3)];
+                // Match the cardinal-axis classification in sample_part:
+                // quarter-turn noise must not cross a voxel boundary.
+                if a.abs().max(b.abs()) < 1e-7 && (axis.abs()-1.).abs() < 1e-12 {
+                    0.
+                } else { a.hypot(b) }
+            } else { (1. - axis * axis).sqrt() };
+            half[0] * axis.abs() + half[1] * radial
         }),
         _ => world_extents(rot, half),
     }
@@ -252,8 +264,15 @@ fn disk(t: f64) -> [f64; 3] {
     use std::f64::consts::FRAC_1_PI;
     if t <= -1. { return [0.; 3]; }
     if t >= 1. { return [1., 0., 0.25]; }
-    let chord = (1. - t * t).sqrt();
-    let area = ((-t).acos() + t * chord) * FRAC_1_PI;
+    let chord = ((1. - t) * (1. + t)).sqrt();
+    // Near the lower rim the circular segment is O(chord³) but the
+    // terms in the usual difference are both O(chord).
+    let area = if t < -0.9999 {
+        let u = chord * chord;
+        chord * u * (2./3. + u * (1./5. + u * (3./28. + u * 5./72.))) * FRAC_1_PI
+    } else {
+        ((-t).acos() + t * chord) * FRAC_1_PI
+    };
     let first = -(2. / 3.) * chord.powi(3) * FRAC_1_PI;
     [area, first, (area + 3. * t * first) * 0.25]
 }
@@ -461,6 +480,44 @@ fn box_waterline_matches_integrated_columns() {
             assert!((wet.fraction - volume*norm).abs() < 2e-5 && error < 2e-5,
                 "{roll} {pitch} {f}: {wet:?} vs {reference:?}, error {error}");
         }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn rounded_upright_cylinder_keeps_rim_lift_and_drag() {
+    let half = [1., 12., 12.];
+    for tilt in [0.0001_f64, -0.0001] {
+        let (s, c) = tilt.sin_cos();
+        let exact = [s, -c, 0., c, s, 0., 0., 0., 1.];
+        let rounded = exact.map(|x| x as f32 as f64);
+        assert_eq!(rounded[3], 1.);
+        let sample = |rot: &[f64; 9]| {
+            let extent = extents(2, rot, half)[1];
+            let mut wet = water::Immersion {
+                fraction: (extent - 1.) / (2. * extent), ..Default::default()
+            };
+            cylinder_cap(&mut wet, [0.; 3], rot, half, extent);
+            let spin = wet_spin(2, half, rot, [0.; 3], &wet, [1., -2., 3.]);
+            (wet, spin)
+        };
+        let (reference, drag) = sample(&exact);
+        let (wet, spin) = sample(&rounded);
+        assert!(reference.fraction > 0.);
+        assert!((wet.fraction / reference.fraction - 1.).abs() < 2e-5);
+        assert!(len3(sub3(wet.center, reference.center)) < 1e-4);
+        assert!(len3(sub3(spin, drag)) < 0.002);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn shallow_disk_centroid_stays_inside_submerged_segment() {
+    for depth in [1e-5, 1e-7, 1e-9, 1e-11] {
+        let [area, moment, second] = disk(depth - 1.);
+        let center = moment / area;
+        assert!((center + 1. - 0.6 * depth).abs() < depth * 0.0002);
+        assert!((second / area - center * center).abs() < depth * depth + 1e-15);
     }
 }
 
