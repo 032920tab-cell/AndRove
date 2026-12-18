@@ -1219,7 +1219,8 @@ pub(crate) fn parent_changed(lua: &Lua, ctx: &world::WorldRef, id: &str, previou
     if st.world_uid != w.uid { return; }
     // A part may leave and re-enter between steps. Drop the old sample
     // immediately but defer signals until the solver releases its borrows.
-    if !st.active_touches.is_empty() && (w.has_live_children(id)
+    let has_children = w.has_live_children(id);
+    if !st.active_touches.is_empty() && (has_children
         || w.nodes.class_name(id).is_some_and(|c| world::class_is_a_pub(c, "BasePart")))
     {
         let LocalPhysicsState { active_touches, pending_departures, .. } = &mut *st;
@@ -1227,11 +1228,17 @@ pub(crate) fn parent_changed(lua: &Lua, ctx: &world::WorldRef, id: &str, previou
             if !in_world_root(&w, previous, root) || in_world_root(&w, id, root) {
                 return true;
             }
-            retain_world_contacts(lua, &w, root, sample, pending_departures)
+            // Only a container can carry other endpoints out with it.
+            // For leaf moves, avoid walking two ancestry chains per pair.
+            if has_children {
+                retain_contacts(lua, &w, sample, pending_departures, |part| in_world_root(&w, part, root))
+            } else {
+                retain_contacts(lua, &w, sample, pending_departures, |part| part != id)
+            }
         });
     }
     if st.loads.is_empty() && st.positions.is_empty() { return; }
-    if w.has_live_children(id) {
+    if has_children {
         retire_displaced_loads(ctx, &mut st);
         return;
     }
@@ -1266,15 +1273,15 @@ fn retire_departed_samples(
     retire_displaced_loads(ctx, state);
     state.active_touches.retain(|root, sample| {
         if !w.nodes.is_live(root) { return false; }
-        retain_world_contacts(lua, &w, root, sample, &mut ended)
+        retain_contacts(lua, &w, sample, &mut ended, |part| in_world_root(&w, part, root))
     });
     ended
 }
 
-fn retain_world_contacts(
-    lua: &Lua, w: &world::World, root: &str, sample: &mut ContactSample, ended: &mut Vec<TouchPair>,
+fn retain_contacts(
+    lua: &Lua, w: &world::World, sample: &mut ContactSample, ended: &mut Vec<TouchPair>,
+    member: impl Fn(&str) -> bool,
 ) -> bool {
-    let member = |id: &str| in_world_root(w, id, root);
     sample.pairs.retain(|pair| {
         let (a, b) = pair;
         if member(a) && member(b) { return true; }
@@ -13173,6 +13180,46 @@ mod tests {
         "#).exec().unwrap();
         poll();
         lua.load("assert(#calls==2)").exec().unwrap();
+    }
+
+    #[test]
+    fn automatic_step_resamples_a_stationary_probe_returned_by_parent_listener() {
+        let (lua, ctx, sched) = setup_world(Vec::new());
+        lua.load(r#"
+            workspace.Gravity = 0
+            preview = Instance.new("WorldModel", workspace)
+            sensor = Instance.new("Part", workspace)
+            sensor.Anchored, sensor.CanCollide = true, false
+            sensor.Position = Vector3.yAxis * 30
+            probe = Instance.new("Part", workspace)
+            probe.Position = sensor.Position
+            events = ""
+            sensor.Touched:Connect(function(p) if p == probe then events ..= "+" end end)
+            sensor.TouchEnded:Connect(function(p) if p == probe then events ..= "-" end end)
+            workspace:StepPhysics(.01)
+        "#).exec().unwrap();
+        pump_frames(&lua, &ctx, &sched, 3, 0.01);
+        lua.load(r#"
+            assert(events == "+", events)
+            local other = Instance.new("Part", workspace)
+            other.Position = sensor.Position + Vector3.xAxis * 1.5
+            other.CanCollide = false
+            workspace:StepPhysics(.01)
+            assert(#sensor:GetTouchingParts() == 2)
+            probe:GetPropertyChangedSignal("Parent"):Once(function()
+                probe.Parent = workspace
+            end)
+            probe.Parent = preview
+            local remaining = sensor:GetTouchingParts()
+            assert(#remaining == 1 and remaining[1] == other)
+            other:Destroy()
+        "#).exec().unwrap();
+        pump_frames(&lua, &ctx, &sched, 5, 0.01);
+        lua.load(r#"
+            assert(probe.Parent == workspace)
+            assert(events == "+-+", "events: "..events)
+            assert(sensor:GetTouchingParts()[1] == probe)
+        "#).exec().unwrap();
     }
 
     #[test]
