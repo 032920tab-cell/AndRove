@@ -416,6 +416,14 @@ impl Motion {
         }
     }
 
+    // A jump without a floor enters Freefall immediately. Keep the
+    // takeoff immersion threshold while rising through the surface.
+    pub(crate) fn water_state(&self) -> i32 {
+        if self.state == FREEFALL && self.velocity[1] > 0. {
+            JUMPING.into()
+        } else { self.state.into() }
+    }
+
     pub(crate) fn allows_state(&self, state: u8) -> bool {
         state < u32::BITS as u8 && self.state_enabled & (1 << state) != 0
     }

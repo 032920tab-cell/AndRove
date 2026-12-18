@@ -646,7 +646,7 @@ impl Walk {
     /// pool in one explicit step. The normal capsule still clips motion
     /// against floors, walls and ceilings; water isn't a solid floor.
     pub(super) fn water(&mut self, fraction: f64, position: [f64; 3], dt: f64) {
-        let swimming = physics_water::deep_enough(self.motion.state as i32, fraction);
+        let swimming = physics_water::deep_enough(self.motion.water_state(), fraction);
         self.input.forced = swimming.then_some(motion::SWIMMING);
         if let Some(target) = self.destination.filter(|_| self.goal_swimming != swimming) {
             self.goal_swimming = swimming;

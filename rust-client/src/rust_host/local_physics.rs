@@ -5473,7 +5473,7 @@ fn run_simulation(
             let Some(walk) = &body.walk else { continue };
             if body.movers.is_empty() { continue; }
             let drive_gravity = if walk.can_swim && water.as_ref().is_some_and(|w| {
-                physics_water::deep_enough(walk.motion.state as i32, w.depth(ctx, body.pos, body.half_size))
+                physics_water::deep_enough(walk.motion.water_state(), w.depth(ctx, body.pos, body.half_size))
             }) { 0. } else { gravity } - walk.vertical_accel;
             for mover in &body.movers {
                 let MoverSpec::LinearVelocity(d) = mover else { continue };

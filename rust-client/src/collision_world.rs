@@ -1050,7 +1050,7 @@ const MAX_CELLS_PER_COLLIDER: i64 = 256;
 pub(crate) struct CollisionWorld {
     pub(crate) floor_grids: Vec<crate::rust_host::geometry::FloorGrid>,
     // Kept out of solid queries, but replaced atomically with the terrain.
-    pub(crate) water: Option<Box<CollisionWorld>>,
+    pub(crate) water: Option<std::sync::Arc<CollisionWorld>>,
     pub(crate) pools: Vec<crate::rust_host::geometry::terrain_voxels::water::PoolMesh>,
     colliders: Vec<Collider>,
     cell_keys: Vec<(i32, i32)>,
@@ -1078,15 +1078,15 @@ fn grid_span(c: &Collider) -> (i64, i64, i64, i64) {
 }
 
 impl CollisionWorld {
-    pub(crate) fn immersion(&self, center: Vec3, half: Vec3, scratch: &mut Vec<u32>) -> f64 {
+    /// Called on the isolated water index, never the solid scene.
+    pub(crate) fn water_fraction(&self, center: Vec3, half: Vec3, scratch: &mut Vec<u32>) -> f64 {
         let lo = [0,1,2].map(|i| center[i] - half[i]);
         let hi = [0,1,2].map(|i| center[i] + half[i]);
         let pools = self.pools.iter().map(|pool| pool.fraction(lo,hi)).sum::<f64>().min(1.);
-        let Some(water) = &self.water else { return pools };
-        water.query(lo, hi, scratch);
+        self.query(lo, hi, scratch);
         // Runs of a voxel grid are disjoint; query emits each run once.
         (pools + scratch.iter().map(|&index| {
-            let c = water.collider(index);
+            let c = self.collider(index);
             (0..3).map(|i| {
                 let extent = hi[i].min(c.maximum[i]) - lo[i].max(c.minimum[i]);
                 extent.max(0.) / (2. * half[i])

@@ -465,6 +465,7 @@ pub struct LivePhysicsSimulator {
     floor_motion: Arc<HashMap<u32, SurfaceMotion>>,
     streamed_water: Option<Arc<crate::save_game::terrain::Liquid>>,
     replay_water: Option<Option<Arc<prediction_rewind::WaterWindow>>>,
+    replay_pool: Option<Option<Arc<CollisionWorld>>>,
     sampled_support: Option<SupportSample>,
     replay_support: Option<SupportSample>,
     // Horizontal floor velocity at the end of the last simulated step.
@@ -560,6 +561,7 @@ impl LivePhysicsSimulator {
             floor_motion: Arc::default(),
             streamed_water: None,
             replay_water: None,
+            replay_pool: None,
             sampled_support: None,
             replay_support: None,
             running_base: [0.; 2],
@@ -648,12 +650,13 @@ impl LivePhysicsSimulator {
     }
 
     fn has_water(&self) -> bool {
-        self.streamed_water.is_some() || self.surfaces.water.is_some() || !self.surfaces.pools.is_empty()
+        self.streamed_water.is_some() || self.replay_pool.as_ref().unwrap_or(&self.surfaces.water).is_some()
             || matches!(self.replay_water, Some(Some(_)))
     }
 
     fn immersion(&mut self, position: [f64; 3], half: [f64; 3]) -> f64 {
-        let snapshot = self.surfaces.immersion(position, half, &mut self.scratch);
+        let snapshot = self.replay_pool.as_ref().unwrap_or(&self.surfaces.water)
+            .as_ref().map_or(0., |pool| pool.water_fraction(position, half, &mut self.scratch));
         if let Some(window) = &self.replay_water {
             let Some(window) = window else { return snapshot };
             if let Some(depth) = window.sample(position,half) { return snapshot.max(depth); }
@@ -679,7 +682,7 @@ impl LivePhysicsSimulator {
         let swimming = self.has_water() && input.forced.is_none()
             && !input.keep_velocity && input.mover_velocity.is_none()
             && self.motion.allows_state(humanoid_motion::SWIMMING)
-            && deep_enough(self.motion.state.into(),
+            && deep_enough(self.motion.water_state(),
                 self.immersion(self.motion.position, dims.root_half));
         if swimming {
             // Re-aim in three dimensions on every wet step, including
@@ -2351,9 +2354,10 @@ impl ColliderMemo {
     fn finish_world(&mut self, surfaces: Vec<Collider>) -> Arc<CollisionWorld> {
         let mut world = CollisionWorld::new(surfaces);
         world.floor_grids = std::mem::take(&mut self.floor_grids);
-        world.pools = std::mem::take(&mut self.pools);
-        if !self.water_runs.is_empty() {
-            world.water = Some(Box::new(CollisionWorld::new(std::mem::take(&mut self.water_runs))));
+        if !self.water_runs.is_empty() || !self.pools.is_empty() {
+            let mut water = CollisionWorld::new(std::mem::take(&mut self.water_runs));
+            water.pools = std::mem::take(&mut self.pools);
+            world.water = Some(Arc::new(water));
         }
         let world = Arc::new(world);
         if !self.mesh_floors.is_empty() {
@@ -4134,7 +4138,7 @@ impl LocalPrediction {
     /// No character: after a while drop the collision geometry and the
     /// per-part memo (every part in the world), which only a body uses.
     fn release_colliders_while_bodiless(&mut self, now: f64) {
-        let has_geometry = self.geometry.len() != 0 || self.geometry.water.is_some() || !self.geometry.pools.is_empty();
+        let has_geometry = self.geometry.len() != 0 || self.geometry.water.is_some();
         let since = *self.bodiless_since.get_or_insert(now);
         if !(now - since >= BODILESS_RELEASE_SECONDS)
             || (self.collider_memo.parts.capacity() == 0
@@ -5680,7 +5684,7 @@ impl LocalPrediction {
             let wet_spawn = frame.fixed_steps == 0 && simulator.has_water()
                 && simulator.motion.allows_state(humanoid_motion::SWIMMING)
                 && crate::rust_host::frame_phases::local_physics::deep_enough(
-                    simulator.motion.state.into(), simulator.immersion(position, simulator.dimensions().root_half));
+                    simulator.motion.water_state(), simulator.immersion(position, simulator.dimensions().root_half));
             let vertical = if simulator.motion.state == humanoid_motion::SWIMMING || wet_spawn {
                 goal[1] - position[1]
             } else { 0. };
@@ -9881,7 +9885,7 @@ mod tests {
             let water = Collider::new(ShapeKind::Block, [0.,top/2.,0.],
                 rove_client_core::physics::IDENTITY_ROTATION, [16.,top,16.], false).unwrap();
             let mut scene = CollisionWorld::default();
-            scene.water = Some(Box::new(CollisionWorld::new(vec![water])));
+            scene.water = Some(Arc::new(CollisionWorld::new(vec![water])));
             Arc::new(scene)
         };
         swimmer.set_surfaces(pool(10.));
