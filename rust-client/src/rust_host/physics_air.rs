@@ -738,7 +738,7 @@ fn update(lua: &Lua, ctx: &world::WorldRef, id: &str) -> mlua::Result<()> {
     let at = time(lua);
     // A workspaceSettings patch can change the air field without a node
     // write or a clock tick, including between two reads of one sensor.
-    let stamp = (at, ctx.borrow().snapshot.lookup_revision);
+    let stamp = (at, ctx.borrow().snapshot.workspace_revision);
     if SensorHistory::<(f64, u64)>::get(lua, ctx, id) == Some(stamp) {
         return Ok(());
     }

@@ -319,6 +319,7 @@ struct LocalPhysicsState {
     idle_topology_revision: u64,
     idle_header_epoch: u64,
     idle_record_epoch: u64,
+    idle_workspace_revision: u64,
     idle_board_axes: Option<[f64; 2]>,
     idle_node_count: usize,
     // A slack joint may engage at a later sample if the frame length changes.
@@ -1548,7 +1549,7 @@ fn refresh_sleepers(ctx: &world::WorldRef, state: &mut LocalPhysicsState, worksp
             scan.root.as_ref() == workspace && scan.stamp.get().1 == state.idle_header_epoch
                 && scan.current(&w)
         });
-    let mut workspace_changed = false;
+    let mut workspace_changed = state.idle_workspace_revision != w.snapshot.workspace_revision;
     let mut leg_changed = false;
     let mut constraints_changed = false;
     let mut regions = Vec::new();
@@ -1793,7 +1794,7 @@ pub(crate) fn step_auto(lua: &Lua, ctx: &world::WorldRef, elapsed: f64) -> mlua:
             loads.remove(&id);
         }
     }
-    let (sequence, topology_rev, node_count, mutations_stamp, intents_max_seq, header_epoch, record_epoch) = {
+    let (sequence, topology_rev, node_count, mutations_stamp, intents_max_seq, header_epoch, record_epoch, workspace_revision) = {
         let w = ctx.borrow();
         let mut_stamp = w
             .effects
@@ -1816,12 +1817,14 @@ pub(crate) fn step_auto(lua: &Lua, ctx: &world::WorldRef, elapsed: f64) -> mlua:
             max_intent,
             w.nodes.header_epoch(),
             w.nodes.epoch(),
+            w.snapshot.workspace_revision,
         )
     };
 
     // O(1) zero-allocation fast exit when nothing has changed and nothing is awake.
     if !st.full_gravity_enabled
         && st.initial_scan_done
+        && st.idle_workspace_revision == workspace_revision
         && st.pending_departures.is_empty()
         && st.idle_board_axes.is_none_or(|axes| {
             st.idle_record_epoch == record_epoch && axes == super::super::input::skateboard_axes(lua)
@@ -1864,6 +1867,7 @@ pub(crate) fn step_auto(lua: &Lua, ctx: &world::WorldRef, elapsed: f64) -> mlua:
         st.idle_topology_revision = topology_rev;
         st.idle_header_epoch = header_epoch;
         st.idle_record_epoch = record_epoch;
+        st.idle_workspace_revision = workspace_revision;
         st.idle_node_count = node_count;
         st.last_mutations_stamp = mutations_stamp;
         st.last_intent_sequence = intents_max_seq;
@@ -1903,6 +1907,7 @@ pub(crate) fn step_auto(lua: &Lua, ctx: &world::WorldRef, elapsed: f64) -> mlua:
         let w = ctx.borrow();
         st.idle_record_epoch = record_epoch;
         let check_contacts = refresh_sleepers(ctx, &mut st, &workspace_id);
+        st.idle_workspace_revision = workspace_revision;
         departed = retire_departed_samples(lua, ctx, &mut st);
         st.active_roots.retain(|id| w.nodes.is_live(id));
         st.active_humanoids.retain(|id, _| w.nodes.is_live(id));
@@ -14830,6 +14835,46 @@ mod tests {
             preview:StepPhysics(.01)
             assert(not other.Parent and high.Parent == preview, "height threshold")
         "#).exec().unwrap();
+    }
+
+    #[test]
+    fn sleeping_physics_observes_host_wind_and_fall_height_without_node_writes() {
+        for wind in [false, true] {
+            let (lua, ctx, sched) = setup_world(Vec::new());
+            lua.load(r#"
+                box=Instance.new("Part",workspace)
+                box.Size=Vector3.one*2
+                box.Position=Vector3.yAxis*4
+                box.AssemblyLinearVelocity=-Vector3.yAxis
+                box.CustomPhysicalProperties=PhysicalProperties.new(1,0,0)
+            "#).exec().unwrap();
+            pump_frames(&lua,&ctx,&sched,60,1./60.);
+            let state = ensure_state(&lua);
+            assert_eq!(state.borrow().sleeping.len(), 1);
+            let before = simulation_runs(&lua);
+            let epoch = ctx.borrow().nodes.epoch();
+            let patch = |key: &str, value| ctx.borrow_mut().snapshot.patch_client_data(
+                [(key.to_owned(), value)].into_iter().collect()
+            );
+            let revision = ctx.borrow().snapshot.workspace_revision;
+            patch("translations", json!({}));
+            assert_eq!(ctx.borrow().snapshot.workspace_revision, revision);
+            pump_frames(&lua,&ctx,&sched,2,1./60.);
+            assert_eq!(simulation_runs(&lua), before);
+            patch("workspaceSettings", if wind {
+                json!({"FluidForces":"Experimental","GlobalWind":[200,0,0],"AirDensity":0.1})
+            } else {
+                json!({"FallenPartsDestroyHeight":2})
+            });
+            assert_eq!(ctx.borrow().nodes.epoch(), epoch);
+            pump_frames(&lua,&ctx,&sched,2,1./60.);
+            assert!(simulation_runs(&lua)>before);
+            lua.load(if wind {
+                "assert(box.AssemblyLinearVelocity.X>0,'wind did not wake box')"
+            } else {
+                "assert(not box.Parent,'missed raised cutoff')"
+            }).exec().unwrap();
+        }
     }
 
     #[test]

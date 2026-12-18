@@ -86,6 +86,7 @@ pub struct SnapshotMeta {
     media_versions: [Option<Rc<std::collections::HashMap<String, u64>>>; 3],
     // Unlike the media revision, this includes non-media topic patches.
     pub(crate) lookup_revision: u64,
+    pub(crate) workspace_revision: u64,
     pub(crate) profile_index: Rc<crate::rust_host::client_data::ProfileIndex>,
 }
 
@@ -220,6 +221,7 @@ impl SnapshotMeta {
         self.asset_revisions.fill(self.generation);
         self.speech_revision = self.generation;
         self.lookup_revision = self.generation;
+        self.workspace_revision = self.generation;
     }
 
     pub(crate) fn asset_revision(&self, kind: AssetKind) -> u64 {
@@ -280,6 +282,7 @@ impl SnapshotMeta {
         let keep_profiles = (!patch.contains_key("userInfo")).then(|| self.profile_index.clone());
         let speech = patch.contains_key("speech");
         let previous = self.speech_revision;
+        let keep_workspace = (!patch.contains_key("workspaceSettings")).then_some(self.workspace_revision);
         let slot = self.get_mut_or_null(CLIENT_API);
         if slot.is_null() {
             *slot = Json::Object(JsonMap::new());
@@ -293,6 +296,9 @@ impl SnapshotMeta {
             }
         }
         self.media_versions = media_versions;
+        if let Some(previous) = keep_workspace {
+            self.workspace_revision = previous;
+        }
         if !speech {
             self.speech_revision = previous;
         }
@@ -398,6 +404,7 @@ impl SnapshotMeta {
             self.asset_revisions.fill(self.generation);
             self.speech_revision = self.generation;
             self.lookup_revision = self.generation;
+            self.workspace_revision = self.generation;
             return Rc::make_mut(&mut self.large).entry(key.to_owned()).or_insert(Json::Null);
         }
         if self.large.contains_key(key) {
@@ -414,6 +421,7 @@ impl SnapshotMeta {
             self.asset_revisions.fill(self.generation);
             self.speech_revision = self.generation;
             self.lookup_revision = self.generation;
+            self.workspace_revision = self.generation;
         }
         if key == SIGNATURES_KEY {
             let previous = self.signatures.take().map(|signatures| signatures.json().clone());
@@ -458,6 +466,7 @@ impl SnapshotMeta {
             self.asset_revisions.fill(self.generation);
             self.speech_revision = self.generation;
             self.lookup_revision = self.generation;
+            self.workspace_revision = self.generation;
         }
         if key == SIGNATURES_KEY {
             if let Some(signatures) = self.signatures.take() {
@@ -510,6 +519,7 @@ impl SnapshotMeta {
         self.asset_revisions = other.asset_revisions;
         self.media_versions = other.media_versions.clone();
         self.lookup_revision = other.lookup_revision;
+        self.workspace_revision = other.workspace_revision;
         self.profile_index = other.profile_index.clone();
         self.small.retain(|key, _| other.small.contains_key(key));
         for (key, value) in &other.small {
