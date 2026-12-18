@@ -2644,7 +2644,27 @@ impl WakePins {
         excluded: Option<&str>, dt: f64, workspace: &str) {
         if self.held.is_empty() || (self.children.is_empty() && self.loose.is_empty()) { return; }
         let mut pending: Vec<_> = self.held.values().cloned().collect();
+        // A lower span may attach to a different member of the same rigid
+        // assembly. Visit each welded component once, keeping the actual
+        // endpoint IDs for reaction readings and subsequent detach events.
+        let mut expanded = HashSet::<&str, foldhash::fast::RandomState>::default();
+        let mut peers = Vec::new();
+        let graph = self.graph.get().and_then(Option::as_ref);
         while let Some(parent) = pending.pop() {
+            if let Some((g, key)) = graph.and_then(|g| g.incident.get_key_value(parent.as_ref())
+                .map(|(key, _)| (g, key.as_str()))) {
+                if !expanded.contains(key) {
+                    let mut seen = HashSet::default();
+                    if g.connected_into(key, &mut seen, &mut peers).is_ok() {
+                        expanded.extend(seen);
+                        for &peer in &peers {
+                            if let Some((key, _)) = self.children.get_key_value(peer) {
+                                pending.push(key.clone());
+                            }
+                        }
+                    }
+                }
+            }
             let Some(links) = self.children.remove(&parent) else { continue };
             for (joint, child) in links {
                 // The first taut sample may have solved against a sleeping
@@ -2667,7 +2687,8 @@ impl WakePins {
         let drop = read_gravity(ctx, workspace) * dt * dt * (steps + 1.) / (2. * steps);
         for rope in &self.loose {
             let [a, b] = &rope.ends;
-            let i = match (supported.contains(a), supported.contains(b)) {
+            let supported_end = |id: &Arc<str>| supported.contains(id) || expanded.contains(id.as_ref());
+            let i = match (supported_end(a), supported_end(b)) {
                 (true, false) => 1,
                 (false, true) => 0,
                 _ => continue,

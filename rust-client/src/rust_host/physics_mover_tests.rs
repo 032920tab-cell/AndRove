@@ -12108,6 +12108,68 @@ fn stationary_rope_reacts_to_anchor_lever_changes_in_both_orders() {
 }
 
 #[test]
+fn sleeping_chain_remeasures_every_span_after_payload_mass_changes() {
+    let (lua, ctx, sched) = tests::setup_world(Vec::new());
+    lua.load(r#"
+        workspace.Gravity = 60
+        links = {}
+        local prev
+        for i=0,5 do
+            local p = Instance.new("Part",workspace)
+            p.CanCollide,p.Anchored = false,i==0
+            p.Size = Vector3.one*2
+            p.CustomPhysicalProperties = PhysicalProperties.new(1,0,0)
+            p.Position = Vector3.new(0,50-4*i,0)
+            local a = Instance.new("Attachment",p)
+            if prev then
+                local j = Instance.new("RopeConstraint",workspace)
+                j.Attachment0,j.Attachment1,j.Length = prev,a,4
+                links[i] = j
+            end
+            prev,payload = a,p
+        end
+        function check(extra)
+            for i,j in links do
+                local force = j:GetDebugAppliedForce(1).Y
+                local expected = 480*(6-i+extra)
+                assert(math.abs(force-expected)<.1, i.." got "..force.." expected "..expected)
+            end
+        end
+    "#).exec().unwrap();
+    let state = ensure_state(&lua);
+    for density in [1, 2, 1, 3, 1, 2] {
+        if density == 3 {
+            lua.load(r#"
+                local mid = links[3].Attachment1.Parent
+                local hub = mid:Clone()
+                hub:ClearAllChildren()
+                hub.Massless,hub.Parent = true,workspace
+                local weld = Instance.new("WeldConstraint",mid)
+                weld.Part0,weld.Part1 = mid,hub
+                links[4].Attachment0 = Instance.new("Attachment",hub)
+            "#).exec().unwrap();
+        }
+        lua.load(format!("payload.CustomPhysicalProperties = PhysicalProperties.new({density},0,0)")).exec().unwrap();
+        tests::pump_frames(&lua, &ctx, &sched, 4, 1./60.);
+        lua.load(format!("check({})", density-1)).exec().unwrap();
+        lua.load("assert(math.abs(payload.Position.Y - 30) < .0001)").exec().unwrap();
+        let before = state.borrow().runs;
+        tests::pump_frames(&lua, &ctx, &sched, 5, 1./60.);
+        assert_eq!(state.borrow().runs, before, "chain stayed awake");
+        lua.load(r#"
+            if not far then
+                far = Instance.new("Part",workspace)
+                far.Anchored = true
+            end
+            far.Position = Vector3.new(200,far.Position.Y+5,0)
+        "#).exec().unwrap();
+        tests::pump_frames(&lua, &ctx, &sched, 3, 1./60.);
+        assert_eq!(state.borrow().runs, before, "unrelated edit woke chain at density {density}");
+        lua.load(format!("check({})", density-1)).exec().unwrap();
+    }
+}
+
+#[test]
 fn sleeping_support_keeps_its_last_load_during_unrelated_automatic_steps() {
     for class in ["RopeConstraint", "RodConstraint", "SpringConstraint"] {
         let (lua, ctx, sched) = tests::setup_world(Vec::new());
