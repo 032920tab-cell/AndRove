@@ -246,7 +246,8 @@ fn character_mover_composition_respects_oblique_and_conflicting_targets() {
 }
 
 #[derive(Clone, Default)]
-struct MoverState(Rc<RefCell<HashMap<usize, (String, Option<LimitedTarget>, f64, Option<[f64; 3]>)>>>);
+struct MoverState(Rc<RefCell<HashMap<usize, (String, Option<LimitedTarget>, f64, Option<SpinCommand>)>>>);
+type SpinCommand = ([f64; 3], Option<[[f64; 3]; 3]>);
 type LimitedTarget = (MoverTarget, Option<crate::humanoid_motion::MoverLimit>);
 
 pub(in crate::rust_host) fn compose_drive(previous: Option<LimitedTarget>, next: LimitedTarget) -> LimitedTarget {
@@ -551,7 +552,7 @@ fn vertical_accel(ctx: &WorldRef, assembly: &CharacterAssembly<'_>) -> f64 {
 
 const ANGULAR_CLASSES: [&str; 4] = ["AngularVelocity", "BodyAngularVelocity", "AlignOrientation", "BodyGyro"];
 
-fn yaw_driven(ctx: &WorldRef, assembly: &CharacterAssembly<'_>) -> Option<[f64; 3]> {
+fn yaw_driven(ctx: &WorldRef, assembly: &CharacterAssembly<'_>) -> Option<SpinCommand> {
     let mut spin = None;
     for class in ANGULAR_CLASSES {
         let ids = {
@@ -564,8 +565,14 @@ fn yaw_driven(ctx: &WorldRef, assembly: &CharacterAssembly<'_>) -> Option<[f64; 
                 ctx, &id, class, |part| assembly.contains(part),
             ) else { continue };
             // Coupled or competing motors require the full angular solver.
-            if spin.is_some() || target.is_none() { return Some([0.; 3]); }
-            spin = target;
+            let Some((omega, max)) = target.filter(|_| spin.is_none()) else { return Some(([0.; 3], None)); };
+            let cost = if max.is_finite() {
+                let Some(tensor) = assembly.parts().and_then(|parts|
+                    crate::rust_host::frame_phases::local_physics::motor_cost(ctx, assembly.root, parts, max))
+                else { return Some(([0.; 3], None)); };
+                Some(tensor)
+            } else { None };
+            spin = Some((omega, cost));
         }
     }
     spin
@@ -626,7 +633,8 @@ pub(super) fn sync_movers(lua: &Lua, ctx: &WorldRef, strict_queue: bool) -> mlua
             "kind": "BodyMoverVelocity",
             "vertical_accel": lift,
             "yaw_driven": yaw.is_some(),
-            "motor_spin": yaw,
+            "motor_spin": yaw.map(|s| s.0),
+            "motor_cost": yaw.and_then(|s| s.1),
             "root_id": root,
             "player_id": player,
             "character_id": character,

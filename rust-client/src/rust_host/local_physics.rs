@@ -9198,7 +9198,7 @@ fn drives_yaw(spec: &MoverSpec, pos: [f64; 3], rot: &[f64; 9]) -> bool {
 }
 
 pub(crate) fn character_yaw_drive(ctx: &world::WorldRef, id: &str, class: &str,
-    belongs: impl Fn(&str) -> bool) -> Option<Option<[f64; 3]>> {
+    belongs: impl Fn(&str) -> bool) -> Option<Option<([f64; 3], f64)>> {
     let workspace = ctx.borrow().services.get("Workspace")?.clone();
     let in_scope = |p: &str| in_world_root(&ctx.borrow(), p, &workspace);
     if !in_scope(id) { return None; }
@@ -9207,9 +9207,30 @@ pub(crate) fn character_yaw_drive(ctx: &world::WorldRef, id: &str, class: &str,
     let (pos, rot) = read_part_frame(ctx, &part)?;
     if !drives_yaw(&spec, pos, &rot) { return None; }
     Some(match spec {
-        MoverSpec::AngularVelocity(d) => d.unlimited_spin(&rot),
+        MoverSpec::AngularVelocity(d) => d.predicted_spin(&rot),
         _ => None,
     })
+}
+
+// Store I / MaxTorque in root coordinates. Its product with a requested
+// angular velocity change gives the impulse cost in seconds of motor time.
+pub(crate) fn motor_cost(ctx: &world::WorldRef, root: &str, members: &[String], max: f64) -> Option<[[f64; 3]; 3]> {
+    let (_, rot) = read_part_frame(ctx, root)?;
+    let tensor = geometry::assembly_inertia::component(ctx, root, members, root).ok()?.1.tensor;
+    let inv = transpose_mat(&rot);
+    let cost: [[f64; 3]; 3] = std::array::from_fn(|i| {
+        let axis = [inv[i*3], inv[i*3+1], inv[i*3+2]];
+        scale3(mul_mat_vec(&inv, geometry::assembly_inertia::multiply(tensor, axis)), 1./max)
+    });
+    cost.iter().flatten().all(|v| v.is_finite()).then_some(cost)
+}
+
+pub(crate) fn limited_spin(rot: &[f64; 9], cost: [[f64; 3]; 3], current: [f64; 3],
+    target: [f64; 3], h: f64) -> [f64; 3] {
+    let delta = sub3(target, current);
+    let local = mul_mat_vec(&transpose_mat(rot), delta);
+    let time = len3(geometry::assembly_inertia::multiply(cost, local));
+    if time <= h { target } else { add3(current, scale3(delta, h/time)) }
 }
 
 fn lift_force(frame: &velocity::Frame, rot: &[f64; 9], force: [f64; 3]) -> [f64; 3] {

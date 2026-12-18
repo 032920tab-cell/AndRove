@@ -87,6 +87,7 @@ pub(super) struct StepInput {
 #[derive(Clone, Copy, Debug)]
 struct Predicted {
     step: u32,
+    motor_rate: [f64; 3],
     body: rove_client_core::physics::BodyState,
     rotation: [f64; 9],
     /// Horizontal launch contribution, separate from walking input.
@@ -168,7 +169,7 @@ pub(super) struct Rewind {
     inputs: VecDeque<RecordedInput>,
     history: VecDeque<Predicted>,
     // Sparse change points on simulation steps, independent of input restamping.
-    movers: VecDeque<(u32, Mover, f64, Option<[f64; 3]>)>,
+    movers: VecDeque<(u32, Mover, f64, Option<[f64; 3]>, Option<[[f64; 3]; 3]>)>,
     /// Ground height and position of the server's last grounded pose.
     floor: Option<(f64, [f64; 2])>,
     /// A matching local collider supplies its own edges, slopes and holes.
@@ -334,6 +335,7 @@ impl Rewind {
     fn snapshot(&self, step: u32, simulator: &LivePhysicsSimulator) -> Predicted {
         Predicted {
             step, body: simulator.state, rotation: simulator.rotation,
+            motor_rate: simulator.motor_rate,
             launch_drift: simulator.launch_drift.map(|v| v as f32),
         }
     }
@@ -359,8 +361,9 @@ impl Rewind {
         let live = current_mover(simulator);
         let lift = simulator.vertical_accel;
         let yaw = simulator.motor_spin;
-        if self.movers.back().map(|&(_, m, a, y)| (m, a, y)).unwrap_or_default() != (live, lift, yaw) {
-            self.movers.push_back((step, live, lift, yaw));
+        let cost = simulator.motor_cost;
+        if self.movers.back().map(|&(_, m, a, y, c)| (m, a, y, c)).unwrap_or_default() != (live, lift, yaw, cost) {
+            self.movers.push_back((step, live, lift, yaw, cost));
         }
     }
 
@@ -784,6 +787,8 @@ impl Rewind {
         // would feed the label error back into every later comparison.
         let step_at = server_step;
         self.adopt(simulator, &pose, grounded, at_step.rotation);
+        let live_rate = simulator.motor_rate;
+        if !confirmed_teleport { simulator.motor_rate = at_step.motor_rate; }
         // A correction after launch won't replay the release input. Remove
         // the walking contribution from that step (not the current input)
         // so replay adds steering exactly once. Never create launch drift
@@ -814,21 +819,24 @@ impl Rewind {
         let live = current_mover(simulator);
         let live_lift = simulator.vertical_accel;
         let live_yaw = simulator.motor_spin;
+        let live_cost = simulator.motor_cost;
         let mut change = self.movers.partition_point(|(at, ..)| ahead(step_at, *at) >= 0);
         if !confirmed_teleport {
             restore_mover(simulator, self.mover_at(step_at));
             let previous = self.movers.get(change.wrapping_sub(1));
             simulator.vertical_accel = previous.map_or(0., |row| row.2);
             simulator.motor_spin = previous.and_then(|row| row.3);
+            simulator.motor_cost = previous.and_then(|row| row.4);
         }
         let mut step = step_at;
         while ahead(current, step) > 0 {
             step = step.wrapping_add(1);
             let mut transition = None;
-            if let Some(&(at, mover, lift, yaw)) = self.movers.get(change) {
+            if let Some(&(at, mover, lift, yaw, cost)) = self.movers.get(change) {
                 if at == step {
                     simulator.vertical_accel = lift;
                     simulator.motor_spin = yaw;
+                    simulator.motor_cost = cost;
                     if mover != current_mover(simulator) { transition = Some(mover); }
                     change += 1;
                 }
@@ -836,6 +844,8 @@ impl Rewind {
             if let Err(error) = self.simulate(simulator, step, transition) {
                 simulator.vertical_accel = live_lift;
                 simulator.motor_spin = live_yaw;
+                simulator.motor_cost = live_cost;
+                simulator.motor_rate = live_rate;
                 restore_mover(simulator, live);
                 return Err(error);
             }
@@ -846,6 +856,7 @@ impl Rewind {
         // Unlike a persistent target, a release won't reapply on the next step.
         simulator.vertical_accel = live_lift;
         simulator.motor_spin = live_yaw;
+        simulator.motor_cost = live_cost;
         if live.is_none() && simulator.mover_velocity.is_some() {
             simulator.release_mover(self.input_at(current.wrapping_add(1)).direction)?;
         } else {
@@ -1161,7 +1172,7 @@ mod tests {
             assert!(sim.state.velocity[1] <= 0., "gap={gap}: {:?}", sim.state);
             rewind.advance(&mut sim, 112, None, 0., |_, _| {}).unwrap();
             assert!((sim.state.velocity[1] + 2. * 196.2 / 240.).abs() < 1e-8);
-            assert_eq!(rewind.movers.back(), Some(&(111, None, 0., None)));
+            assert_eq!(rewind.movers.back(), Some(&(111, None, 0., None, None)));
         }
     }
 
@@ -1239,6 +1250,30 @@ mod tests {
         rewind.record_input(4, 116, walk);
         rewind.record_input(4, 116, stop);
         assert_eq!(rewind.input_at(200), stop);
+    }
+
+    #[test]
+    fn finite_motor_rewinds_from_mid_ramp_and_brakes_without_overshoot() {
+        let mut sim = test_simulator([0.,100.,0.]);
+        let mut rewind = Rewind::default();
+        sim.motor_spin = Some([0.,12.,0.]);
+        sim.motor_cost = Some([[1.,0.,0.],[0.,1./60.,0.],[0.,0.,1.]]);
+        rewind.advance(&mut sim,100,None,0.,|_,_|{}).unwrap();
+        rewind.advance(&mut sim,112,None,0.,|_,_|{}).unwrap();
+        assert!((sim.motor_rate[1]-3.).abs()<1e-8);
+        let mut center = sim.state.center;
+        center[2] += 3.;
+        let pose = ServerPose { step: Some(112), center, velocity: sim.state.velocity, rotation: Some(sim.rotation) };
+        rewind.advance(&mut sim,124,None,0.,|_,_|{}).unwrap();
+        sim.motor_spin = Some([0.;3]);
+        rewind.advance(&mut sim,132,None,0.,|_,_|{}).unwrap();
+        assert!((sim.motor_rate[1]-4.).abs()<1e-8);
+        let before = sim.rotation;
+        rewind.advance(&mut sim,132,Some(pose),0.,|_,_|{}).unwrap();
+        assert_eq!(rewind.replayed_steps,20);
+        assert_eq!(sim.rotation,before);
+        rewind.advance(&mut sim,152,None,0.,|_,_|{}).unwrap();
+        assert_eq!(sim.motor_rate,[0.;3]);
     }
 
     fn test_simulator(center: [f64; 3]) -> LivePhysicsSimulator {

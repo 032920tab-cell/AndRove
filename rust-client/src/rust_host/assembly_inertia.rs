@@ -150,7 +150,7 @@ fn tensor(ctx: &WorldRef, id: &str) -> mlua::Result<Option<Matrix>> {
     Ok(Some(component_inertia(ctx, id, &members, None)?.1.tensor))
 }
 
-pub(super) fn component(ctx: &WorldRef, id: &str, members: &[String], root: &str) -> mlua::Result<(f64, Inertia)> {
+pub(in crate::rust_host) fn component(ctx: &WorldRef, id: &str, members: &[String], root: &str) -> mlua::Result<(f64, Inertia)> {
     component_inertia(ctx, id, members, Some(root))
 }
 
