@@ -68,6 +68,7 @@ impl Clip {
             let mut bytes = size_of::<Self>()
                 + nested(&self.timeline)
                 + self.keyframes.capacity() * size_of::<KeyframeMeta>()
+                + size_of_val(&*self.preview_keys)
                 + size_of_val(&*self.times);
             let mut names = HashSet::new();
             let mut lists = HashSet::new();

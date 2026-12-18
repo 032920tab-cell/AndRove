@@ -415,6 +415,39 @@ fn child_methods_filter_direct_children_and_keep_removed_nodes_alive() {
 }
 
 #[test]
+fn equal_time_body_keys_survive_preview_roundtrip() {
+    let (lua, ctx, scheduler) = setup();
+    start(&lua, &scheduler, r#"
+        local provider = game:GetService("AnimationClipProvider")
+        local seq = Instance.new("KeyframeSequence")
+        for i = 1, 3 do
+            local key = Instance.new("Keyframe", seq)
+            key.Name = "Pose"..i
+            key.Time = 1
+            local root = Instance.new("Pose", key)
+            root.Name = "Root"
+            root.CFrame = CFrame.new(i, 0, 0)
+            local arm = Instance.new("Pose", root)
+            arm.Name = "Arm"
+            arm.CFrame = CFrame.new(0, i*2, 0)
+            arm.Weight = i/4
+        end
+        local id = provider:RegisterActiveAnimationClip(seq)
+        seq:Destroy()
+        local preview = provider:GetAnimationClipAsync(id)
+        assert(#preview:GetKeyframes() == 3)
+        for i = 1, 3 do
+            local key = preview["Pose"..i]
+            assert(key.Time == 1 and key.Root.CFrame.X == i)
+            assert(key.Root.Arm.CFrame.Y == i*2 and key.Root.Arm.Weight == i/4)
+        end
+        completed = true
+    "#);
+    finish(&lua, &ctx, &scheduler);
+    assert!(lua.globals().get::<bool>("completed").unwrap());
+}
+
+#[test]
 fn sparse_facial_tracks_rebuild_shared_zero_weight_parents_per_frame() {
     let (lua, ctx, scheduler) = setup();
     let mut clip = fixture();

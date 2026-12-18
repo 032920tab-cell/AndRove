@@ -201,7 +201,8 @@ impl Builder {
             };
             let poses = clip.poses();
             while let Some(channel) = poses.channels.get(self.channel) {
-                let Some(key) = channel.key_at_frame(self.frame_index) else {
+                let Some(key) = channel.key_at_frame(self.frame_index)
+                    .or_else(|| clip.displaced_key(self.channel, self.frame_index)) else {
                     self.channel += 1;
                     continue;
                 };

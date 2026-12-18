@@ -17,6 +17,9 @@ pub(super) struct Clip {
     /// (about 50 KB as JSON), so a VM keeps one copy (`shared_rig_data`).
     rig_data: Option<Rc<[Json]>>,
     keyframes: Vec<KeyframeMeta>,
+    // Playback samples only the last key at a time. Keep displaced keys from
+    // distinct frames for preview reconstruction, sorted by channel and frame.
+    preview_keys: Box<[(u32, Key)]>,
     /// The keyframe times, shared by the narrow key columns.
     times: Rc<[f64]>,
     /// The pose channels: as columns while the clip is in use, else packed
@@ -553,7 +556,12 @@ impl Clip {
             Some(Json::Array(paths)) => Some(paths),
             Some(_) => return Err(err("invalid animation pose paths")),
         };
-        let mut channels: BTreeMap<Vec<String>, Vec<(Key, [f64; 9])>> = BTreeMap::new();
+        #[derive(Default)]
+        struct BodyKeys {
+            samples: Vec<(Key, [f64; 9])>,
+            displaced: Vec<Key>,
+        }
+        let mut channels: BTreeMap<Vec<String>, BodyKeys> = BTreeMap::new();
         // Store one path per channel, not one owned copy per facial sample.
         let mut numbers: BTreeMap<Vec<String>, (usize, Vec<NumberKey>)> = BTreeMap::new();
         let mut number_paths = Vec::new();
@@ -616,11 +624,17 @@ impl Clip {
                     style: enumeration(&pose["easing_style"], 0, 5)? as u8,
                     direction: enumeration(&pose["easing_direction"], 0, 2)? as u8,
                 };
-                let keys = channels.entry(path).or_default();
+                let body = channels.entry(path).or_default();
+                let keys = &mut body.samples;
                 // Roblox keeps the later of two keys at the same time and
                 // orders keyframes by time.
                 match keys.binary_search_by(|(k, _)| k.time.partial_cmp(&time).unwrap_or(std::cmp::Ordering::Less)) {
-                    Ok(index) => keys[index] = (key, authored),
+                    Ok(index) => {
+                        let (old, _) = std::mem::replace(&mut keys[index], (key, authored));
+                        if old.frame_index != frame_index as u32 {
+                            body.displaced.push(old);
+                        }
+                    }
                     Err(index) => keys.insert(index, (key, authored)),
                 }
                 Ok(())
@@ -733,10 +747,15 @@ impl Clip {
             keyframes.push(meta);
         }
         let times: Rc<[f64]> = times.into();
+        let mut preview_keys = Vec::new();
         let poses = PoseData {
             channels: channels
                 .into_iter()
-                .map(|(path, keys)| Channel { path, keys: Keys::pack(keys, &times) })
+                .enumerate()
+                .map(|(index, (path, body))| {
+                    preview_keys.extend(body.displaced.into_iter().map(|key| (index as u32, key)));
+                    Channel { path, keys: Keys::pack(body.samples, &times) }
+                })
                 .collect(),
             numbers: numbers
                 .into_iter()
@@ -747,6 +766,7 @@ impl Clip {
             timeline,
             rig_data,
             keyframes,
+            preview_keys: preview_keys.into_boxed_slice(),
             times,
             poses: RefCell::new(Poses::Hot(poses)),
             last_used: Cell::new(f64::NEG_INFINITY),
@@ -758,6 +778,13 @@ impl Clip {
 impl Clip {
     pub fn keyframes(&self) -> &[KeyframeMeta] {
         &self.keyframes
+    }
+    pub fn displaced_key(&self, channel: usize, frame: usize) -> Option<Key> {
+        let index = self.preview_keys.binary_search_by_key(
+            &(channel, frame),
+            |(id, key)| (*id as usize, key.frame_index as usize),
+        ).ok()?;
+        Some(self.preview_keys[index].1.clone())
     }
     /// Keyframe `index` as the clip JSON had it, without `poses`.
     pub fn keyframe_json(&self, index: usize) -> Option<Json> {

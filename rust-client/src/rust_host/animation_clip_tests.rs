@@ -72,7 +72,10 @@ fn invalid_frames_paths_enums_and_duplicate_keys_are_rejected() {
     assert!(Clip::compile(&clip).is_ok());
     let mut clip = input();
     clip["keyframes"][1]["time"] = json!(0.);
-    assert!(Clip::compile(&clip).is_ok());
+    let compiled = Clip::compile(&clip).unwrap();
+    let poses = compiled.poses();
+    assert_eq!(poses.channels[0].key_count(), 1);
+    assert_eq!(poses.channels[0].sample(0.).unwrap().0.position, [4., 0., 0.]);
 }
 #[test]
 fn cubic_v2_and_legacy_directions_are_distinct() {
