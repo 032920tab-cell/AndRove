@@ -1476,6 +1476,37 @@ fn test_runner_allows_yielding_and_stops_waiters() -> Result<()> {
 }
 
 #[test]
+fn presence_fills_only_missing_names_from_matching_host_profiles() -> Result<()> {
+    use serde_json::json;
+    let (lua, w) = setup()?;
+    super::world::set_engine_property(&w, "player", "UserId", json!(10), None)?;
+    let game = w.borrow().nodes.first_live_id_of_class("DataModel").unwrap();
+    super::world::set_engine_property(&w, &game, "GameId", json!(12), None)?;
+    w.borrow_mut().snapshot["client_api"] = json!({
+        "friendsOnline":{"10":{"userPresences":[
+            {"userId":21,"userPresenceType":4,"universeId":12},
+            {"userId":22,"userPresenceType":2,"universeId":12,"Username":"Current"},
+            {"userId":23,"userPresenceType":2,"universeId":12,"displayName":"Fresh"},
+            {"userId":24,"userPresenceType":2,"universeId":12,"UserName":"Fallback","DisplayName":""},
+            {"userId":25,"userPresenceType":2,"universeId":12,"username":"Inline","display_name":"Only"}
+        ]}},
+        "userInfo":{"22":{"Id":22,"Username":"Previous","DisplayName":"Host"},
+            "23":{"Username":"Profile","DisplayName":"Old"},
+            "24":{"Id":99,"Username":"Wrong","DisplayName":"Wrong"}}
+    });
+    lua.load(r#"
+        local p=game.Players.LocalPlayer
+        for _,rows in {p:GetFriendsOnlineAsync(4),p:GetFriendsInUniverseAsync()} do
+            assert(#rows==4)
+            assert(rows[1].VisitorId==22 and rows[1].UserName=="Current" and rows[1].DisplayName=="Host")
+            assert(rows[2].UserName=="Profile" and rows[2].DisplayName=="Fresh")
+            assert(rows[3].UserName=="Fallback" and rows[3].DisplayName=="Fallback")
+            assert(rows[4].UserName=="Inline" and rows[4].DisplayName=="Only")
+        end
+    "#).exec()
+}
+
+#[test]
 fn friend_history_projects_public_ids_and_distinguishes_server_from_universe() -> Result<()> {
     use serde_json::json;
     let (lua, w) = setup()?;

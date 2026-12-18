@@ -68,6 +68,14 @@ fn friend_id(row: &Json, owner: i64) -> Option<i64> {
 const UNIVERSE: &[&str] = &["UniverseId", "universeId", "universe_id"];
 const PRESENCE: &[&str] = &["PresenceType", "userPresenceType", "kind"];
 
+fn presence_names(row: &Json) -> (Option<&str>, Option<&str>) {
+    let user = field(row, &["UserName", "Username", "username", "name"])
+        .and_then(Json::as_str).filter(|s| !s.is_empty() && s.len() <= 64);
+    let display = field(row, &["DisplayName", "displayName", "display_name"])
+        .and_then(Json::as_str).filter(|s| !s.is_empty() && s.len() <= 256);
+    (user, display)
+}
+
 fn friend_history(lua: &Lua, ctx: &WorldRef, owner: &str) -> Result<Value> {
     let Some(data) =
         crate::rust_host::client_data::keyed_record(lua, ctx, "friendsWhoPlayed", owner)
@@ -145,7 +153,8 @@ fn presence(lua: &Lua, ctx: &WorldRef, owner: &str, limit: usize, here: bool) ->
             }
         }
         if seen.insert(id) {
-            selected.push((id, row));
+            let (user, display) = presence_names(row);
+            selected.push((id, row, user, display));
         }
     }
     let roster = {
@@ -154,38 +163,25 @@ fn presence(lua: &Lua, ctx: &WorldRef, owner: &str, limit: usize, here: bool) ->
             .then(|| w.services.get("Players").cloned())
             .flatten()
     };
-    let name = |row: &Json| {
-        row["UserName"]
-            .as_str()
-            .or_else(|| row["Username"].as_str())
-            .is_some_and(|s| !s.is_empty())
-    };
     let profiles = client_data::profiles(
         lua,
         ctx,
         selected
             .iter()
-            .filter(|(_, row)| !name(row))
-            .map(|(id, _)| *id),
+            .filter(|(_, _, user, display)| user.is_none() || display.is_none())
+            .map(|(id, ..)| *id),
         roster.as_deref(),
     );
-    for (id, row) in selected {
+    for (id, row, user, display) in selected {
         let item = lua.create_table()?;
         item.raw_set("VisitorId", id)?;
         item.raw_set("IsOnline", true)?;
         let profile = profiles.get(&id);
-        let username = row["UserName"]
-            .as_str()
-            .or_else(|| row["Username"].as_str())
-            .filter(|s| !s.is_empty())
-            .or_else(|| profile.map(|p| p.username.as_str()));
+        let username = user.or_else(|| profile.map(|p| p.username.as_str()));
         item.raw_set("UserName", username)?;
         item.raw_set(
             "DisplayName",
-            row["DisplayName"]
-                .as_str()
-                .or_else(|| profile.map(|p| p.display.as_str()))
-                .or(username),
+            display.or_else(|| profile.map(|p| p.display.as_str())).or(username),
         )?;
         for names in [
             UNIVERSE,
