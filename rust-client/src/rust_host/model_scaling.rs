@@ -867,14 +867,22 @@ fn apply(
     };
     // Cache the getter's resulting pivot, including cancellation roundoff in
     // primary offsets and automatic bounding boxes. The original stays in each entry.
-    if let Some(primary) = primary {
-        cache.pivot = Frame::decode(&staged(&primary, "CFrame")?)?
-            .mul(Frame::decode(&staged(&primary, "PivotOffset")?)?)?
-            .json();
-    } else if automatic(ctx, root) {
-        // Use GetPivot's origin-relative arithmetic and validate the combined
-        // extents before committing, even when every part fits individually.
-        cache.pivot = bounds_with(ctx, &ids, Frame::identity(), false, staged)?.0.json();
+    let auto = primary.is_none() && automatic(ctx, root);
+    let axes = if let Some(primary) = primary {
+        let result = Frame::decode(&staged(&primary, "CFrame")?)?
+            .mul(Frame::decode(&staged(&primary, "PivotOffset")?)?)?;
+        cache.pivot = result.json();
+        result
+    } else if auto {
+        Frame::identity()
+    } else {
+        pivot
+    };
+    // Combined extents can overflow even when each part fits. Measure in
+    // GetBoundingBox's axes, but only automatic pivots follow the center.
+    let (center, _) = bounds_with(ctx, &ids, axes, false, staged)?;
+    if auto {
+        cache.pivot = center.json();
     }
     let mut state = ctx.borrow().scale_state.clone();
     state

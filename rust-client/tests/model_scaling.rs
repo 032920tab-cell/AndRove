@@ -170,6 +170,34 @@ fn automatic_scale_rejects_unreadable_bounds_before_committing() {
 "#);
 }
 #[test]
+fn fixed_pivots_validate_combined_bounds_in_pivot_axes_before_scaling() {
+    run(r#"
+ for _,primary in {false,true} do
+    local model=Instance.new("Model",workspace)
+    local angle=CFrame.Angles(0,0,math.pi/4)
+    local a=part(model,angle*CFrame.new(-1,0,0),Vector3.one)
+    local b=part(model,angle*CFrame.new(1,0,0),Vector3.one)
+    if primary then
+        a.PivotOffset=CFrame.new(1,0,0)
+        model.PrimaryPart=a
+    else
+        model.WorldPivot=angle
+    end
+    local pivot,size=model:GetPivot(),model:GetExtentsSize()
+    local ca,cb=a.CFrame,b.CFrame
+    -- World-aligned width fits, but width along the pivot's X axis overflows.
+    local ok,msg=pcall(function() model:ScaleTo(1.15e38) end)
+    assert(not ok and string.find(msg,"bounds"),tostring(msg))
+    assert(model:GetScale()==1 and model:GetPivot()==pivot and model:GetExtentsSize()==size)
+    assert(a.CFrame==ca and b.CFrame==cb and a.Size==Vector3.one and b.Size==Vector3.one)
+    model:ScaleTo(2)
+    same(model:GetExtentsSize(),size*2)
+    model:ScaleTo(1)
+    assert(model:GetPivot()==pivot and model:GetExtentsSize()==size)
+ end
+"#);
+}
+#[test]
 fn invalid_arguments_and_overflow_are_atomic() {
     run(r#"
  m.WorldPivot=CFrame.new();local a=part();local cf,sz=a.CFrame,a.Size
