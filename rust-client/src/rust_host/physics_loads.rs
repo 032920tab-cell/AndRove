@@ -14,6 +14,7 @@ pub(super) struct Binding {
 
 // Only published readings need an owner, not every substep's scratch slot.
 pub(super) struct Reading {
+    pub gravity: f64,
     pub root: Arc<str>,
     pub first: Arc<str>,
     pub second: Option<Arc<str>>,

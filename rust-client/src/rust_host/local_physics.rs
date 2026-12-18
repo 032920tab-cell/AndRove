@@ -2247,6 +2247,18 @@ fn harvest_activity(
     }
     // Initially balanced loads may never enter the solver. Track their
     // supports too so a deleted or rewired constraint releases the old end.
+    // A new weight changes even a motionless joint's reaction. Resample
+    // only previously measured supports, not every passive snapshot part.
+    if !state.loads.is_empty() && !pins.held.is_empty() {
+        let gravity = read_gravity(ctx, workspace_id);
+        for (joint, part) in &pins.held {
+            if excluded_root != Some(part.as_ref()) && state.loads.get(joint)
+                .is_some_and(|reading| reading.root.as_ref() == workspace_id && reading.gravity != gravity)
+            {
+                state.active_roots.insert(part.to_string());
+            }
+        }
+    }
     for (joint, root) in &state.suspended {
         if excluded_root != Some(root.as_ref())
             && !pins.held.get(joint).is_some_and(|part| pins.same_body(ctx, part, root))
@@ -4733,9 +4745,18 @@ fn run_simulation(
             }
             true
         });
-        state.loads.retain(|id, reading| {
+        let LocalPhysicsState { loads, suspended, .. } = &mut *state;
+        loads.retain(|id, reading| {
             if !w.nodes.is_live(id) { return false; }
             if reading.root.as_ref() != world_root_id { return true; }
+            // An automatic pass for another assembly does not resample
+            // this joint. Keep its last measured reaction until the same
+            // binding is solved again, or the activity scan releases it.
+            if !full_gravity && reading.gravity == gravity && suspended.contains_key(id) && reading.matches(ctx, id)
+                && read_bool(ctx, id, "Enabled") != Some(false)
+            {
+                return true;
+            }
             if support_selected(&reading.first) { return false; }
             if reading.second.as_deref().is_some_and(&mut support_selected) {
                 // A drive cannot run without its primary body, unlike
@@ -5565,6 +5586,7 @@ fn run_simulation(
                     .filter(|(i, (_, s))| s.applied && (*i < first_joint || !legacy_axis(&mech_constraints[*i-first_joint].class)))
                     .map(|(_, reading)| reading)
                     .map(|(binding, sample)| (binding.id, loads::Reading {
+                        gravity,
                         root: root.clone(),
                         first: scan.parts[binding.first].clone(),
                         second: binding.second.map(|i| scan.parts[i].clone()),

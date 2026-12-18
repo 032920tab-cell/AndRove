@@ -10744,6 +10744,57 @@ fn check_stationary_guides(impulse: bool) {
 }
 
 #[test]
+fn sleeping_support_keeps_its_last_load_during_unrelated_automatic_steps() {
+    for class in ["RopeConstraint", "RodConstraint", "SpringConstraint"] {
+        let (lua, ctx, sched) = tests::setup_world(Vec::new());
+        lua.load(format!(r#"
+            workspace.Gravity=60
+            p=Instance.new("Part",workspace)
+            p.Anchored,p.CanCollide=true,false
+            p.Position=Vector3.new(0,50,0)
+            q=Instance.new("Part",workspace)
+            q.CanCollide,q.Size=false,Vector3.one*2
+            q.CustomPhysicalProperties=PhysicalProperties.new(1,0,0)
+            q.Position=Vector3.new(0,46,0)
+            j=Instance.new("{class}",workspace)
+            j.Attachment0,j.Attachment1=Instance.new("Attachment",p),Instance.new("Attachment",q)
+            if j:IsA("SpringConstraint") then
+                j.Stiffness,j.Damping,j.FreeLength=480,120,3
+            else
+                j.Length=4
+            end
+            workspace:StepPhysics(1/60)
+            function check(force)
+                local observed=j:GetDebugAppliedForce(1)
+                assert(math.abs(observed.Y-force)<.01, tostring(observed).." expected "..force)
+                assert((observed+j:GetDebugAppliedForce(0)).Magnitude<.01)
+            end
+            check(480)
+        "#)).exec().unwrap();
+        tests::pump_frames(&lua, &ctx, &sched, 4, 1./60.);
+        lua.load(r#"
+            check(480)
+            other=Instance.new("Part",workspace)
+            other.Position=Vector3.new(100,50,0)
+            other.AssemblyLinearVelocity=-Vector3.yAxis
+        "#).exec().unwrap();
+        tests::pump_frames(&lua, &ctx, &sched, 3, 1./60.);
+        lua.load("assert(other.Position.Y<50); check(480)").exec().unwrap();
+        lua.load("workspace.Gravity=120").exec().unwrap();
+        tests::pump_frames(&lua, &ctx, &sched, 2, 1./60.);
+        if class != "SpringConstraint" {
+            lua.load("check(960)").exec().unwrap();
+            lua.load("workspace.Gravity=0").exec().unwrap();
+            tests::pump_frames(&lua, &ctx, &sched, 2, 1./60.);
+            lua.load("check(0)").exec().unwrap();
+        }
+        lua.load("j.Enabled=false").exec().unwrap();
+        tests::pump_frames(&lua, &ctx, &sched, 2, 1./60.);
+        lua.load("check(0)").exec().unwrap();
+    }
+}
+
+#[test]
 fn vertical_distance_supports_sleep_then_release_under_gravity() {
     for class in ["RopeConstraint", "RodConstraint"] {
         for (initial, release) in [
