@@ -786,6 +786,10 @@ impl AfkPacing {
             None => wait,
         }
     }
+    fn timer(&self, now: Instant, pacing: &FramePacing, vm: &Runtime) -> Option<Instant> {
+        if !self.idle(now) { return None; }
+        vm.next_timer_wake(pacing.last + Self::TIMER_MIN)
+    }
     /// Counts a frame that ran at `now`.
     fn stepped(&mut self, now: Instant, pacing: &FramePacing, timer: Option<Instant>) {
         if !self.enabled() {
@@ -2796,7 +2800,8 @@ fn vm_loop(
         while let Some(batch) = queue.next_queued_with_wait(vm.as_ref().map_or(Duration::from_millis(20), |vm| {
             let normal = vm.idle_poll_interval();
             if afk.enabled() {
-                afk.wait(Instant::now(), &pacing, normal, vm.next_timer_wake())
+                let now = Instant::now();
+                afk.wait(now, &pacing, normal, afk.timer(now, &pacing, vm))
             } else {
                 pacing.wait(Instant::now(), normal)
             }
@@ -2858,7 +2863,7 @@ fn vm_loop(
                     if motion.moving {
                         afk.wake("moving", Instant::now(), &mut pacing, normal);
                     }
-                    let timer = afk.enabled().then(|| vm.next_timer_wake()).flatten();
+                    let timer = afk.timer(Instant::now(), &pacing, vm);
                     let interval = afk.interval(Instant::now(), normal);
                     if afk.enabled() && !pacing.due(Instant::now(), interval)
                         && !timer.is_some_and(|due| due <= Instant::now() && due >= pacing.last + AfkPacing::TIMER_MIN)
@@ -2971,14 +2976,19 @@ fn vm_loop(
                 let mut command = json!({"op":"update","timeout_ms":VM_SLICE_MS});
                 let drain_permits = shared_drain.permits(Instant::now());
                 let wait = if drain_permits { shared_drain.backlog_wait(Instant::now(), queue.producer_behind()) } else { Duration::ZERO };
-                let more_shared = continuable_shared && delta.get("local_player").is_none()
+                // Continuous receipts may prevent an empty mailbox poll.
+                // Honor the same idle timer deadline on this path too.
+                let now = Instant::now();
+                let timer = vm.as_ref().and_then(|vm| afk.timer(now, &pacing, vm));
+                let timer_due = timer.is_some_and(|due| due <= now);
+                let more_shared = !timer_due && continuable_shared && delta.get("local_player").is_none()
                     && (!final_frame || queue.next_shared_compatible_within(&delta, wait)?);
                 // Received data between two frames is applied now and seen by
                 // scripts at the next frame, as a Roblox client processes it once
                 // per frame: a delta must not run a frame of its own, however large
                 // (the VM still runs the frame when the receipts it would hold for
                 // the next one pass their bound).
-                let between_frames = shared_delta
+                let between_frames = !timer_due && shared_delta
                     && delta.get("local_player").is_none()
                     && vm.as_ref().is_some_and(|vm| {
                         let now = Instant::now();
@@ -3006,12 +3016,12 @@ fn vm_loop(
                 if !deferred_pending {
                     let runtime = vm.as_ref().unwrap();
                     let now = Instant::now();
-                    if afk.idle(now) && !pacing.due(now, afk.interval(now, runtime.idle_poll_interval())) {
+                    if !timer_due && afk.idle(now) && !pacing.due(now, afk.interval(now, runtime.idle_poll_interval())) {
                         let why = if !shared_delta { "unshared" }
                             else if command_deferred { "vm_declined" } else { "other" };
                         *afk.early_frames.entry(why).or_default() += 1;
                     }
-                    afk.stepped(now, &pacing, None);
+                    afk.stepped(now, &pacing, timer);
                     pacing.stepped(now, afk.interval(now, runtime.idle_poll_interval()));
                 }
                 if response["script_runtime"]["local_scripts"].as_u64().is_some_and(|n| n > 0) {

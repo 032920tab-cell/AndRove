@@ -390,11 +390,11 @@ impl Runtime {
         // Roblox's default frame rate is 60.
         cpu_saver_interval().unwrap_or(Duration::from_micros(16_667))
     }
-    /// When the root VM's earliest sleeping task (task.wait, task.delay) is due.
-    pub(crate) fn next_timer_wake(&self) -> Option<Instant> {
+    /// Earliest eligible sleeping task or world cleanup deadline.
+    pub(crate) fn next_timer_wake(&self, earliest: Instant) -> Option<Instant> {
         #[cfg(feature = "rust-host")]
         {
-            self.vm.as_ref().and_then(Session::next_timer_wake)
+            self.vm.as_ref().and_then(|vm| vm.next_timer_wake(earliest))
         }
         #[cfg(not(feature = "rust-host"))]
         {

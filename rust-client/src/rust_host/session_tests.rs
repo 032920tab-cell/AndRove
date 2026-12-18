@@ -1,6 +1,32 @@
 use super::*;
 
 #[test]
+fn idle_timer_tracks_cleanup_independently_of_short_task_waits() {
+    let mut session = Session::new();
+    let init = command(&mut session, json!({"op":"init","memory_mb":32,"snapshot":{
+        "version":1,"sequence":0,"nodes":[{"id":"game","class_name":"DataModel","name":"game"}]
+    }}));
+    assert_eq!(init["ok"], true, "{init}");
+    let start = Instant::now();
+    let result = command(&mut session, json!({"op":"execute","source":r#"
+        local d = game:GetService("Debris")
+        early = Instance.new("Folder", game)
+        late = Instance.new("Folder", game)
+        d:AddItem(late, 60)
+        d:AddItem(early, 20)
+        task.delay(5, function() end)
+    "#}));
+    assert_eq!(result["ok"], true, "{result}");
+    let wake = |s: &Session, minimum| s.next_timer_wake(start + Duration::from_secs(minimum))
+        .unwrap().duration_since(start).as_secs();
+    assert_eq!(wake(&session, 0), 5);
+    assert_eq!(wake(&session, 10), 20);
+    let result = command(&mut session, json!({"op":"execute","source":"early:Destroy()"}));
+    assert_eq!(result["ok"], true, "{result}");
+    assert_eq!(wake(&session, 10), 60);
+}
+
+#[test]
 fn authored_environment_is_an_overlay_over_persistent_executor_globals() {
     let mut session = Session::new();
     command(&mut session, json!({"op":"init","memory_mb":32,"snapshot":{

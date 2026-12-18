@@ -155,9 +155,13 @@ impl Session {
             .and_then(|vm| super::frame_phases::fps_cap_handle(&vm.lua))
     }
 
-    /// When the root VM's earliest sleeping task is due (see `scheduler::next_wake_at`).
-    pub fn next_timer_wake(&self) -> Option<Instant> {
-        self.vm.as_ref().and_then(|vm| scheduler::next_wake_at(&vm.scheduler))
+    /// A short task.wait follows the idle cadence, but must not hide a
+    /// later cleanup deadline (or vice versa).
+    pub fn next_timer_wake(&self, earliest: Instant) -> Option<Instant> {
+        let vm = self.vm.as_ref()?;
+        let cleanup = vm.world.borrow().debris.next_deadline();
+        [scheduler::next_wake_at(&vm.scheduler), cleanup]
+            .into_iter().flatten().filter(|due| *due >= earliest).min()
     }
 
     pub(crate) fn with_host_world<R>(

@@ -95,6 +95,10 @@ pub(super) struct Debris {
 }
 
 impl Debris {
+    pub(super) fn next_deadline(&self) -> Option<Instant> {
+        self.queue.borrow().next
+    }
+
     pub(super) fn fork_for_actor(&self) -> Self {
         Self { queue: self.queue.clone(), actor: true }
     }
@@ -102,7 +106,16 @@ impl Debris {
     pub(super) fn forget(&self, id: &str) {
         if self.actor { return; }
         let mut queue = self.queue.borrow_mut();
-        queue.items.retain(|item| item.instance_id != id);
+        let mut removed_first = false;
+        let first = queue.next;
+        queue.items.retain(|item| {
+            if item.instance_id != id { return true; }
+            removed_first |= Some(item.deadline) == first;
+            false
+        });
+        if removed_first {
+            queue.next = queue.items.iter().map(|item| item.deadline).min();
+        }
         queue.evicted.retain(|pending| pending != id);
         if queue.items.is_empty() && queue.evicted.is_empty() {
             *queue = DebrisQueue::default();
