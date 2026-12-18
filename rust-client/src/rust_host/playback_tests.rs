@@ -1802,6 +1802,35 @@ fn plain_clip_loop_boundaries_and_large_clock_steps() -> mlua::Result<()> {
 }
 
 #[test]
+fn unrelated_markers_do_not_starve_repeated_subscriptions() -> mlua::Result<()> {
+    let (lua, ctx) = animation_content_test_world("rbxassetid://12345", "");
+    let scheduler = Rc::new(RefCell::new(super::super::scheduler::Scheduler::new()));
+    super::super::scheduler::install(&lua, &scheduler)?;
+    lua.load(r#"
+        track = animator:LoadAnimation(workspace.IncomingAnimation)
+        track:Play(0, 1, 500)
+        hits = {}
+        track:GetMarkerReachedSignal("hit"):Connect(function(v) table.insert(hits, v) end)
+    "#).exec()?;
+    let mut markers = vec![json!({"name":"noise","value":"x"}); 256];
+    markers[1] = json!({"name":"hit","value":"A"});
+    markers[255] = json!({"name":"hit","value":"B"});
+    complete_animation_requests(&lua, &json!([{"reference":"rbxassetid://12345","clip":{
+        "version":1,"kind":"KeyframeSequence","length":1.0,"looped":true,"priority":null,
+        "keyframes":[{"time":0.5,"name":"Keyframe","markers":markers}]
+    }}]))?;
+    step(&lua, &ctx, 1.)?;
+    super::super::scheduler::step(&lua, &scheduler, Instant::now(), Duration::from_secs(1));
+    lua.load(r#"
+        assert(table.concat(hits) == string.rep("AB", 500), #hits)
+        track:GetMarkerReachedSignal("noise"):Once(function(v) fresh = v end)
+    "#).exec()?;
+    step(&lua, &ctx, 0.0015)?;
+    super::super::scheduler::step(&lua, &scheduler, Instant::now(), Duration::from_secs(1));
+    lua.load("assert(fresh == 'x' and #hits == 1002)").exec()
+}
+
+#[test]
 fn silent_pose_frames_do_not_starve_marker_or_keyframe_listeners() -> mlua::Result<()> {
     let (lua, ctx) = animation_content_test_world("rbxassetid://12345", "");
     let scheduler = Rc::new(RefCell::new(super::super::scheduler::Scheduler::new()));

@@ -2980,6 +2980,14 @@ fn timeline_length(clip: &animation_clip::Clip, source: Option<&animation_parame
     Some(source.map_or(full, |g| g.window.duration(full)))
 }
 
+#[derive(Default)]
+struct TimelineWork {
+    used: usize,
+    // Clips stay borrowed for the duration of advance_tracks. Marker
+    // subscriptions are track-specific, so never reuse across tracks.
+    matches: HashMap<*const animation_clip::KeyframeMeta, Vec<usize>>,
+}
+
 fn fire_animation_frames(
     lua: &Lua,
     ctx: &WorldRef,
@@ -2991,7 +2999,7 @@ fn fire_animation_frames(
     to: f64,
     forward: bool,
     include_start: bool,
-    work: &mut usize,
+    work: &mut TimelineWork,
 ) -> mlua::Result<()> {
     let Some(graph) = &t.graph_source else {
         for frame in crossed_frames(timeline, from, to, forward, include_start) {
@@ -3038,8 +3046,8 @@ fn fire_animation_frames(
                             |at,frame| {
                                 if !blend.selection_audible(index,at) { return Ok(()); }
                                 if blend.nested_event(window,at).is_some_and(|e| !e.1) { return Ok(()); }
-                                if pending.len() + *work >= 100_000 {
-                                    *work = 100_001;
+                                if pending.len() + work.used >= 100_000 {
+                                    work.used = 100_001;
                                     return Err(err("animation timeline event budget exceeded"));
                                 }
                                 pending.push((at,frame));
@@ -3147,11 +3155,11 @@ fn visit_graph_input<'a>(
 
 fn fire_animation_frame(
     lua: &Lua, ctx: &WorldRef, t: &TrackState,
-    frame: &animation_clip::KeyframeMeta, work: &mut usize,
+    frame: &animation_clip::KeyframeMeta, work: &mut TimelineWork,
 ) -> mlua::Result<()> {
     {
-        *work += 1;
-        if *work > 100_000 {
+        work.used += 1;
+        if work.used > 100_000 {
             return Err(err("animation timeline event budget exceeded"));
         }
         if let Some(name) = frame.name.as_deref() {
@@ -3165,11 +3173,19 @@ fn fire_animation_frame(
                 )?;
             }
         }
-        if !frame.markers().is_empty() && super::signals::timeline_interest(lua, ctx, &t.id).markers {
+        let markers = frame.markers();
+        if !markers.is_empty() && super::signals::timeline_interest(lua, ctx, &t.id).markers {
             let mut key = String::from("marker:");
-            for marker in frame.markers() {
-                *work += 1;
-                if *work > 100_000 {
+            // Charge the first scan in full. On subsequent loops skip unrelated
+            // markers, but recheck matches because Once listeners can disappear.
+            let cached = work.matches.get(&std::ptr::from_ref(frame));
+            let mut matched = Vec::new();
+            let remember = cached.is_none() && markers.len() >= 8;
+            for i in 0..cached.map_or(markers.len(), Vec::len) {
+                let index = cached.map_or(i, |ids| ids[i]);
+                let marker = &markers[index];
+                work.used += 1;
+                if work.used > 100_000 {
                     return Err(err("animation timeline event budget exceeded"));
                 }
                 if let (Some(name), Some(value)) = (
@@ -3179,6 +3195,7 @@ fn fire_animation_frame(
                     key.truncate("marker:".len());
                     key.push_str(name);
                     if !super::signals::has_signal_key(lua, ctx, &t.id, &key) { continue; }
+                    if remember { matched.push(index); }
                     playback_event(
                         lua,
                         ctx,
@@ -3187,6 +3204,9 @@ fn fire_animation_frame(
                         vec![Value::String(lua.create_string(value)?)],
                     )?;
                 }
+            }
+            if remember {
+                work.matches.insert(std::ptr::from_ref(frame), matched);
             }
         }
     }
@@ -4793,7 +4813,7 @@ pub fn step(lua: &Lua, ctx: &WorldRef, elapsed: f64) -> mlua::Result<()> {
 // terminate an animation just because a script subscribed to its markers.
 fn advance_plain_clip(
     lua: &Lua, t: &mut TrackState, clip: &animation_clip::Clip, length: f64,
-    delta: f64, forward: bool, watched: bool, work: &mut usize,
+    delta: f64, forward: bool, watched: bool, work: &mut TimelineWork,
 ) -> mlua::Result<()> {
     let distance = if forward { length - t.position } else { t.position };
     let crossed = delta >= distance;
@@ -4819,20 +4839,20 @@ fn advance_plain_clip(
             let mut include = t.start_pending;
             // Preserve chronological order and the incoming boundary marker.
             for segment in 0..=wraps.min(MAX_EVENT_WRAPS) {
-                if *work >= 100_000 { break; }
+                if work.used >= 100_000 { break; }
                 if interest.frames {
                     let to = if segment == wraps { end } else { limit };
                     for frame in crossed_frames(clip, from, to, forward, include) {
-                        if *work >= 100_000 { break; }
+                        if work.used >= 100_000 { break; }
                         if let Err(e) = fire_animation_frame(lua, &t.world, t, frame, work) {
-                            if *work <= 100_000 { return Err(e); }
+                            if work.used <= 100_000 { return Err(e); }
                             break;
                         }
                     }
                 }
-                if segment == wraps || segment == MAX_EVENT_WRAPS || *work >= 100_000 { break; }
+                if segment == wraps || segment == MAX_EVENT_WRAPS || work.used >= 100_000 { break; }
                 if interest.loops {
-                    *work += 1;
+                    work.used += 1;
                     playback_event(lua, &t.world, &t.id, "DidLoop", vec![])?;
                 }
                 from = restart;
@@ -4856,7 +4876,7 @@ fn advance_tracks(
     lua: &Lua, ctx: &WorldRef, store: &Store, elapsed: f64, only: Option<&str>,
 ) -> mlua::Result<Vec<Rc<RefCell<TrackState>>>> {
     let clips = &store.animation_clips;
-    let mut animation_work = 0usize;
+    let mut animation_work = TimelineWork::default();
     let mut ended_emotes = Vec::new();
     for track in &store.tracks {
         let mut t = track.borrow_mut();
@@ -4865,6 +4885,7 @@ fn advance_tracks(
         }
         let watched = (t.playing || t.active || t.emote)
             && !super::signals::none_keyed(lua, &t.world, std::iter::once(t.id.as_str()));
+        animation_work.matches.clear();
         let before = watched.then(|| TrackProperties::read(&t));
         macro_rules! finish_track {
             () => {
@@ -4955,14 +4976,14 @@ fn advance_tracks(
                 amount = g.step_nodes(t.position,if forward {amount} else {-amount},t.parameters.as_deref(),clips).abs();
             }
             let end = t.position + if forward { amount } else { -amount };
-            if interest.frames && segments <= 1024 && animation_work < 100_000 {
+            if interest.frames && segments <= 1024 && animation_work.used < 100_000 {
                 let result = fire_animation_frames(
                     lua, ctx, &t, clip, clips, length, t.position, end, forward,
                     t.start_pending, &mut animation_work,
                 );
                 // As for plain clips, exhausting the shared event budget
                 // must not stop this graph or any subsequent track.
-                if result.is_err() && animation_work <= 100_000 {
+                if result.is_err() && animation_work.used <= 100_000 {
                     t.finish(lua)?;
                     break;
                 }
@@ -4995,7 +5016,7 @@ fn advance_tracks(
                 g.offset.set(g.offset.get() + if forward { length } else { -length });
                 // At a restart boundary, whole cycles leave the local pose
                 // unchanged. Keep elapsed time for independent child clocks.
-                let silent = !interest.loops && (!interest.frames || animation_work >= 100_000);
+                let silent = !interest.loops && (!interest.frames || animation_work.used >= 100_000);
                 if skippable && remaining >= length && (silent || segments >= 1024) {
                     let tail = remaining.rem_euclid(length);
                     let skipped = remaining - tail;
@@ -5010,7 +5031,7 @@ fn advance_tracks(
                 // Synced inputs restart with the root. Deliver their incoming
                 // boundary now, after DidLoop, even with no time left. Never
                 // save it for a listener that connects on a later tick.
-                if t.start_pending && interest.frames && segments < 1024 && animation_work < 100_000 {
+                if t.start_pending && interest.frames && segments < 1024 && animation_work.used < 100_000 {
                     continue;
                 }
                 t.start_pending = false;
