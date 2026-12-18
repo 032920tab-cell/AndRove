@@ -238,7 +238,7 @@ fn frame_from_axes(
     Ok(frame.json())
 }
 
-// Two axes in the same receipt fully specify a basis. Applying them as
+// Two axes fully specify a basis. Applying them as
 // individual edits would require an unrelated previous orientation.
 fn received_axes(raw: &Json, axis: &Json, secondary: &Json) -> mlua::Result<Json> {
     frame_from_axes(position(raw)?, unit(vector_json(axis)?)?, unit(vector_json(secondary)?)?, None)
@@ -285,11 +285,14 @@ fn received_frame(node: &world::Node) -> mlua::Result<Json> {
     }
     let base = received_revision(node, "CFrame");
     let axis_revision = received_revision(node, "Axis");
-    let pair = if axis_revision == received_revision(node, "SecondaryAxis")
-        && (original.is_none() || axis_revision >= base)
+    let secondary_revision = received_revision(node, "SecondaryAxis");
+    let pair = if original.is_none() || axis_revision.min(secondary_revision) >= base
     {
         received_property(node, "Axis").zip(received_property(node, "SecondaryAxis"))
-            .filter(|_| original.is_none() || axis_revision > base || Frame::decode(&raw).is_err())
+            .filter(|_| {
+                (axis_revision == secondary_revision && (original.is_none() || axis_revision > base))
+                    || Frame::decode(&raw).is_err()
+            })
     } else {
         None
     };
@@ -298,7 +301,11 @@ fn received_frame(node: &world::Node) -> mlua::Result<Json> {
         .enumerate()
         .skip(1)
         .filter_map(|(order, key)| {
-            let sequence = received_revision(node, key);
+            let sequence = if pair.is_some() && *key == "Axis" {
+                axis_revision.max(secondary_revision)
+            } else {
+                received_revision(node, key)
+            };
             (sequence > base || original.is_none() || (*key == "Axis" && pair.is_some()))
                 .then_some((sequence, order, *key))
         })
@@ -310,6 +317,10 @@ fn received_frame(node: &world::Node) -> mlua::Result<Json> {
         } else if key == "SecondaryAxis" && pair.is_some() {
             continue;
         } else if let Some(value) = received_property(node, key) {
+            if matches!(key, "Axis" | "SecondaryAxis") && Frame::decode(&raw).is_err() {
+                unit(vector_json(&value)?)?;
+                continue;
+            }
             raw = prepare_local(&raw, key, &value)?;
         }
     }
@@ -366,6 +377,18 @@ pub(crate) fn clear_received_attachment_overrides(
                     continue;
                 }
                 if let Some(value) = fields.get(key) {
+                    if matches!(key, "Axis" | "SecondaryAxis") && Frame::decode(&raw).is_err() {
+                        // Keep a lone axis in the ordinary received properties.
+                        // Never combine it with an axis from an older CFrame.
+                        let other = if key == "Axis" { "SecondaryAxis" } else { "Axis" };
+                        if received_revision(node, other) >= received_revision(node, "CFrame") {
+                            if let Some(previous) = received_property(node, other) {
+                                let (x, y) = if key == "Axis" { (value, &previous) } else { (&previous, value) };
+                                raw = received_axes(&raw, x, y).map_err(|e| e.to_string())?;
+                            }
+                        }
+                        continue;
+                    }
                     raw = prepare_local(&raw, key, value).map_err(|e| e.to_string())?;
                 }
             }

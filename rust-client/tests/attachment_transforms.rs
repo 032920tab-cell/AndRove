@@ -219,6 +219,32 @@ fn complete_axis_pair_supplies_missing_attachment_rotation() {
 }
 
 #[test]
+fn split_axes_complete_a_partial_pose_in_either_order() {
+    for (first, second) in [("Axis", "SecondaryAxis"), ("SecondaryAxis", "Axis")] {
+        let axes = json!({"Axis":{"$vector3":[0,4,0]},"SecondaryAxis":{"$vector3":[0,1,2]}});
+        let mut r = received(json!({"CFrame":{"$cframe":{"position":[1,2,3]}}}), "part");
+        assert_eq!(update(&mut r, 2, "point", json!({first:axes[first]}))["ok"], true);
+        assert_eq!(update(&mut r, 3, "point", json!({"Position":{"$vector3":[4,5,6]}}))["ok"], true);
+        execute(&mut r, r#"
+            local a=workspace.Point
+            vec(a.WorldPosition,Vector3.new(14,5,6))
+            assert(not pcall(function() return a.WorldCFrame end))
+        "#);
+        assert_eq!(update(&mut r, 4, "point", json!({second:axes[second]}))["ok"], true);
+        execute(&mut r, r#"
+            local a=workspace.Point
+            local rot=CFrame.fromMatrix(Vector3.zero,Vector3.yAxis,Vector3.zAxis,Vector3.xAxis)
+            frame(a.WorldCFrame,CFrame.new(14,5,6)*rot)
+            frame(a:Clone().CFrame,CFrame.new(4,5,6)*rot)
+        "#);
+        // A replacement frame invalidates both earlier axes.
+        assert_eq!(update(&mut r, 5, "point", json!({"CFrame":{"$cframe":{"position":[7,8,9]}}}))["ok"], true);
+        assert_eq!(update(&mut r, 6, "point", json!({second:axes[second]}))["ok"], true);
+        execute(&mut r, "assert(not pcall(function() return workspace.Point.WorldCFrame end))");
+    }
+}
+
+#[test]
 fn snapshot_components_and_received_axis_history_survive_clone() {
     let mut r = received(
         json!({"Position":{"$vector3":[1,2,3]},"Orientation":{"$vector3":[20,30,40]}}),
