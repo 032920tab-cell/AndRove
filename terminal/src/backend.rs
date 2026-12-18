@@ -418,7 +418,16 @@ pub fn worker(target: Target, options: Options) -> Result<(), String> {
         peak = peak.max(rss.unwrap_or(0));
         let mut sample = control.telemetry();
         sample["elapsed_seconds"] = json!(start.elapsed().as_secs_f64());
-        if let Some(message) = loading.annotate(&mut sample) {
+        // Poll before announcing progress: a finished session must not leave
+        // telemetry-only consumers displaying a live loading stage.
+        let outcome = match rx.try_recv() {
+            Ok(result) => Some(result),
+            Err(TryRecvError::Disconnected) => Some(Err("Session worker disconnected".into())),
+            Err(TryRecvError::Empty) => None,
+        };
+        if let Some(result) = &outcome {
+            finish_sample(&mut sample, result.as_ref().is_ok_and(|report| report["ok"] == true));
+        } else if let Some(message) = loading.annotate(&mut sample) {
             control.emit(json!({"kind":"notice","message":message}));
         }
         sample["rss_bytes"] = json!(rss);
@@ -432,8 +441,8 @@ pub fn worker(target: Target, options: Options) -> Result<(), String> {
             cancellation.cancel();
             return Err("Terminal closed".into());
         }
-        match rx.try_recv() {
-            Ok(result) => {
+        match outcome {
+            Some(result) => {
                 for event in control.drain_events() {
                     let _ = send_stdout(&event);
                 }
@@ -450,8 +459,7 @@ pub fn worker(target: Target, options: Options) -> Result<(), String> {
                 let _ = session.join();
                 return Ok(());
             }
-            Err(TryRecvError::Disconnected) => return Err("Session worker disconnected".into()),
-            Err(TryRecvError::Empty) => thread::sleep(Duration::from_millis(250)),
+            None => thread::sleep(Duration::from_millis(250)),
         }
     }
 }
@@ -661,6 +669,16 @@ fn join_session(
     }
 }
 
+pub(crate) fn finish_sample(sample: &mut Value, ok: bool) {
+    sample["phase"] = json!(if ok { "ended" } else { "error" });
+    sample["luau_ready"] = json!(false);
+    if let Some(fields) = sample.as_object_mut() {
+        for key in ["load_stage", "load_progress", "active_jobs", "pending_tasks", "vm_requests"] {
+            fields.remove(key);
+        }
+    }
+}
+
 #[cfg(any(feature = "embedded-worker", test))]
 fn add_join_outcome(report: &Value, public: &mut Value) {
     if report["stage"] == "connection_rejected" {
@@ -862,6 +880,17 @@ fn runtime_error(engine: &Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn finished_sample_clears_loading_but_keeps_allocation_and_timing() {
+        for (ok, phase) in [(false, "error"), (true, "ended")] {
+            let mut sample = json!({"phase":"connected","load_stage":"world","luau_ready":true,
+                "load_progress":{"stall":"world"},"active_jobs":1,"pending_tasks":4,"vm_requests":5,
+                "allocation_seq":2,"connected_seconds":12});
+            finish_sample(&mut sample, ok);
+            assert_eq!(sample, json!({"phase":phase,"luau_ready":false,
+                "allocation_seq":2,"connected_seconds":12}));
+        }
+    }
     #[test]
     fn rejected_connection_forwards_only_a_numeric_status() {
         for status in [json!(403), json!(503), json!(700), json!("private")] {

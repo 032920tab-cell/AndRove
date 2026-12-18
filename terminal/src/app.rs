@@ -2,7 +2,7 @@ use crate::memory::current_process_rss_bytes;
 use crate::memory_budget::GrowingMemoryBudget;
 use crate::{
     actions::{self, Action, Palette, View},
-    backend::{Backend, Options, Target},
+    backend::{finish_sample, Backend, Options, Target},
     editor::Editor,
     search::{self, Game},
     ui,
@@ -349,7 +349,8 @@ impl App {
                     self.exit_seen = None;
                     if self.final_report.is_none() {
                         self.log("warn", "Client process ended without a final report.");
-                        self.finish_telemetry("ended");
+                        let failed = self.telemetry["phase"] == "error";
+                        finish_sample(&mut self.telemetry, !failed);
                     }
                     if !self.quitting {
                         if let Some(target) = self.pending.take() {
@@ -358,14 +359,6 @@ impl App {
                     }
                 }
             }
-        }
-    }
-    fn finish_telemetry(&mut self, phase: &str) {
-        self.telemetry["phase"] = json!(phase);
-        self.telemetry["luau_ready"] = json!(false);
-        if let Some(fields) = self.telemetry.as_object_mut() {
-            fields.remove("load_stage");
-            fields.remove("load_progress");
         }
     }
     fn observe(&mut self, event: Value) {
@@ -408,11 +401,7 @@ impl App {
             "notice" => self.log("info", event["message"].as_str().unwrap_or("")),
             "finished" => {
                 let report = event["report"].clone();
-                self.finish_telemetry(if report["ok"] == true {
-                    "ended"
-                } else {
-                    "error"
-                });
+                finish_sample(&mut self.telemetry, report["ok"] == true);
                 if let Some(error) = report["error"].as_str() {
                     self.log("error", error);
                 }
