@@ -711,9 +711,8 @@ fn activity_overlap(ctx: &world::WorldRef, id: &str, bounds: &Aabb3,
     if !bounds.overlaps(&Aabb3::from_center_extents(position, extent), 0.) || !pins.free(ctx, id) {
         return false;
     }
-    // Preserve conservative bounds for degenerate regions or unavailable
-    // collision geometry. Common axis-aligned boxes need no second test.
-    if region.size.contains(&0.) { return true; }
+    // Zero axes describe a point, line or plane, not a bounds-only query.
+    // Common axis-aligned boxes still need no second test.
     let w = ctx.borrow();
     if geometry::moving_mesh(&w, id) {
         return geometry::FixedGeometry::load(ctx, id)
@@ -914,6 +913,45 @@ mod checks {
             assert(f.BuoyancyForce.Y==0)
         "#).exec().unwrap();
     }
+    #[test]
+    fn activity_point_line_and_plane_use_actual_geometry() {
+        let (lua, _, _) = tests::setup_world(vec![]);
+        lua.load(r#"
+            local v = Vector3.new
+            local s = Instance.new("PhysicsActivitySensor", workspace)
+            local p = Instance.new("Part", workspace)
+            p.Size = Vector3.one * 10
+            p.Shape = Enum.PartType.Ball
+            p.Position = v(0,30,0)
+            p.AssemblyLinearVelocity = Vector3.xAxis
+            for _, size in {Vector3.zero, v(2,0,0), v(2,2,0)} do
+                s.Size = size
+                s.Position = v(4,34,4)
+                assert(not s.Active, "empty ball corner " .. tostring(size))
+                s.Position = v(0,30,0)
+                assert(s.Active, "ball interior")
+            end
+            s.Size = v(12,0,0)
+            s.Position = v(0,34,0)
+            assert(s.Active, "segment crosses sphere with both ends outside")
+            p.Shape = Enum.PartType.Block
+            local tool = Instance.new("Part",workspace)
+            tool.Size = v(6,12,6)
+            tool.Position = p.Position
+            local ring = game:GetService("GeometryService"):SubtractAsync(p,{tool})[1]
+            p:Destroy()
+            tool:Destroy()
+            ring.Parent = workspace
+            ring.Anchored = false
+            ring.AssemblyAngularVelocity = Vector3.yAxis
+            s.Position = v(0,30,0)
+            s.Size = Vector3.zero
+            assert(not s.Active, "point inside hole")
+            s.Size = v(12,0,0)
+            assert(s.Active, "line through rim")
+        "#).exec().unwrap();
+    }
+
     #[test]
     fn activity_distinguishes_moving_solids_from_empty_bounds() {
         let (lua, _, _) = tests::setup_world(vec![]);

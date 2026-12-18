@@ -4657,7 +4657,9 @@ impl PosedPrimitive {
 pub(crate) fn primitives_overlap(a: &PosedPrimitive, b: &PosedPrimitive) -> Option<bool> {
     let finite = |p: &PosedPrimitive| {
         p.position.iter().chain(&p.rotation).chain(&p.size).all(|v| v.is_finite())
-            && p.size.iter().all(|v| *v > 0.)
+            // Box support is well-defined even for a planar, linear or
+            // point sensor. Keep other shapes strictly volumetric.
+            && p.size.iter().all(|v| *v > 0. || (p.shape == 1 && *v == 0.))
             && (0..=4).contains(&p.shape)
     };
     if !finite(a) || !finite(b) {
