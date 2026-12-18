@@ -14,6 +14,8 @@ fn test_world() -> WorldRef {
 
 fn local_tween(ctx: &WorldRef, info: TweenInfo) -> Rc<RefCell<TweenState>> {
     Rc::new(RefCell::new(TweenState {
+        name: None,
+        archivable: true,
         tags: Default::default(),
         attributes: None,
         id: "tween-test".into(),
@@ -1437,6 +1439,51 @@ fn animation_player_parameters_are_typed_isolated_and_released() -> mlua::Result
 }
 
 #[test]
+fn playback_instance_properties_notify_once_and_survive_handle_recreation() -> mlua::Result<()> {
+    let (lua, _ctx) = animation_content_test_world("", "");
+    let scheduler = Rc::new(RefCell::new(super::super::scheduler::Scheduler::new()));
+    super::super::scheduler::install(&lua, &scheduler)?;
+    lua.load(r#"
+        tween = game:GetService("TweenService"):Create(workspace, TweenInfo.new(), {})
+        local track = animator:LoadAnimation(workspace.IncomingAnimation)
+        assert(tween.Name == "Tween" and track.Name == "IncomingAnimation")
+        counts = {}
+        for i, obj in {tween, track} do
+            assert(obj.Archivable)
+            local log = {Name = 0, Archivable = 0, specific = 0}
+            counts[i] = log
+            obj.Changed:Connect(function(key)
+                if log[key] then log[key] += 1 end
+            end)
+            for _, key in {"Name", "Archivable"} do
+                obj:GetPropertyChangedSignal(key):Connect(function()
+                    log.specific += 1
+                end)
+            end
+            for n = 1, 2 do
+                obj.Name = "Renamed"..i
+                obj.Archivable = false
+            end
+            assert(tostring(obj) == obj.Name and obj:GetFullName() == obj.Name)
+        end
+        track:Play(0)
+    "#).exec()?;
+    super::super::scheduler::step(&lua, &scheduler, Instant::now(), Duration::from_millis(50));
+    lua.gc_collect()?;
+    lua.gc_collect()?;
+    lua.load(r#"
+        for _, log in counts do
+            assert(log.Name == 1 and log.Archivable == 1 and log.specific == 2)
+        end
+        local track = animator:GetPlayingAnimationTracks()[1]
+        assert(track.Name == "Renamed2" and not track.Archivable)
+        assert(not tween.Archivable and tween.ClassName == "Tween")
+        tween.Name = "Tween"
+        assert(tween:GetFullName() == "Tween" and tostring(tween) == "Tween")
+    "#).exec()
+}
+
+#[test]
 fn playback_tags_are_local_and_shared_with_collection_service() -> mlua::Result<()> {
     let (lua, _ctx) = animation_content_test_world("", "");
     lua.load(r#"
@@ -1759,6 +1806,7 @@ fn animation_response_drives_keyframe_and_marker_signals() {
     ]});
     complete_animation_requests(&lua, &json!([{"reference":reference,"clip":clip}])).unwrap();
     let track = Rc::new(RefCell::new(TrackState {
+        archivable: true,
         tags: Default::default(),
         destroyed: false,
         retired: false,

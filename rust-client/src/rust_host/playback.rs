@@ -182,6 +182,8 @@ type RetiredSignals = Rc<RefCell<Vec<(std::rc::Weak<RefCell<world::World>>, Stri
 
 #[derive(Clone)]
 struct TweenState {
+    name: Option<Rc<str>>,
+    archivable: bool,
     tags: PlaybackTags,
     attributes: PlaybackAttributes,
     id: String,
@@ -405,6 +407,22 @@ pub(super) fn collection_tags(
     Ok(None)
 }
 
+macro_rules! playback_archivable {
+    ($fields:ident) => {
+        $fields.add_field_method_get("Archivable", |_, this| Ok(this.state.borrow().archivable));
+        $fields.add_field_method_set("Archivable", |lua, this, value: bool| {
+            let (ctx, id) = {
+                let mut state = this.state.borrow_mut();
+                world::require_serial(lua, &state.world, "Archivable")?;
+                if state.archivable == value { return Ok(()); }
+                state.archivable = value;
+                (state.world.clone(), state.id.clone())
+            };
+            world::emit_named_change(lua, &ctx, &id, "Archivable", "property:Archivable")
+        });
+    };
+}
+
 macro_rules! playback_attribute_methods {
     ($m:ident) => {
         for method in ["AddTag", "RemoveTag", "HasTag", "GetTags"] {
@@ -470,6 +488,12 @@ macro_rules! playback_attribute_methods {
     };
 }
 
+impl TweenHandle {
+    fn name(&self) -> String {
+        self.state.borrow().name.as_deref().unwrap_or("Tween").to_owned()
+    }
+}
+
 impl UserData for TweenHandle {
     fn add_fields<F: UserDataFields<Self>>(f: &mut F) {
         // Roblox (checked): typeof(tween) is "Instance" and tostring(tween) is
@@ -493,9 +517,19 @@ impl UserData for TweenHandle {
         // A Roblox Tween is an Instance (Tween < TweenBase < Instance): scripts
         // read these and call Destroy/IsA on it (Steal An Egg: tween:Destroy()).
         f.add_field_method_get("ClassName", |_, _| Ok("Tween"));
-        f.add_field_method_get("Name", |_, _| Ok("Tween"));
+        f.add_field_method_get("Name", |_, this| Ok(this.name()));
+        f.add_field_method_set("Name", |lua, this, name: String| {
+            let (ctx, id) = {
+                let mut state = this.state.borrow_mut();
+                world::require_serial(lua, &state.world, "Name")?;
+                if state.name.as_deref().unwrap_or("Tween") == name { return Ok(()); }
+                state.name = (name != "Tween").then(|| Rc::from(name));
+                (state.world.clone(), state.id.clone())
+            };
+            world::emit_named_change(lua, &ctx, &id, "Name", "property:Name")
+        });
         f.add_field_method_get("Parent", |_, _| Ok(Value::Nil));
-        f.add_field_method_get("Archivable", |_, _| Ok(true));
+        playback_archivable!(f);
         f.add_field_method_get("Instance", |lua, this| {
             let s = this.state.borrow();
             if s.world.borrow().nodes.is_live(&s.target) {
@@ -579,12 +613,12 @@ impl UserData for TweenHandle {
         });
         // Roblox (checked): Destroy on a tween doesn't stop it; a later Play
         // still runs. It only locks the (already nil) Parent.
-        m.add_meta_method(MetaMethod::ToString, |_, _, ()| Ok("Tween"));
+        m.add_meta_method(MetaMethod::ToString, |_, this, ()| Ok(this.name()));
         m.add_method("Destroy", |_, _, ()| Ok(()));
         m.add_method("IsA", |_, _, class: String| {
             Ok(matches!(class.as_str(), "Tween" | "TweenBase" | "Instance"))
         });
-        m.add_method("GetFullName", |_, _, ()| Ok("Tween"));
+        m.add_method("GetFullName", |_, this, ()| Ok(this.name()));
         m.add_method("IsDescendantOf", |_, _, _: Value| Ok(false));
         m.add_method("FindFirstChild", |_, _, _: MultiValue| Ok(Value::Nil));
         m.add_method("GetChildren", |lua, _, ()| lua.create_table());
@@ -805,6 +839,8 @@ fn tween_create(
         let tween_id = format!("local-tween-{}", store.next_tween_id);
         let retired = Rc::downgrade(&store.retired_signals);
         let state = Rc::new(RefCell::new(TweenState {
+            name: None,
+            archivable: true,
             tags: Default::default(),
             attributes: None,
             id: tween_id,
@@ -1413,6 +1449,7 @@ struct SoundState {
 }
 #[derive(Clone)]
 struct TrackState {
+    archivable: bool,
     tags: PlaybackTags,
     destroyed: bool,
     retired: bool,
@@ -3180,15 +3217,18 @@ impl UserData for TrackHandle {
         });
         f.add_field_method_set("Name", |lua, s, name: String| {
             let mut t = s.state.borrow_mut();
+            world::require_serial(lua, &t.world, "Name")?;
             if t.name != name {
                 t.name = name;
-                world::emit_named_change(lua, &t.world, &t.id, "Name", "property:Name")?;
+                let (ctx, id) = (t.world.clone(), t.id.clone());
+                drop(t);
+                world::emit_named_change(lua, &ctx, &id, "Name", "property:Name")?;
             }
             Ok(())
         });
         f.add_field_method_get("ClassName", |_, _| Ok("AnimationTrack"));
         f.add_field_method_get("Parent", |_, _| Ok(Value::Nil));
-        f.add_field_method_get("Archivable", |_, _| Ok(true));
+        playback_archivable!(f);
         f.add_field_method_get("IsPlaying", |_, s| Ok(s.state.borrow().playing));
         f.add_field_method_get("TimePosition", |_, s| Ok(s.state.borrow().position));
         f.add_field_method_get("Length", |_, s| Ok(s.state.borrow().length.unwrap_or(0.)));
@@ -3740,6 +3780,7 @@ fn animator_load(
     );
     let name = ctx.borrow().nodes.peek(&animation).map(|n| n.name.to_string()).unwrap_or_else(|| "Animation".into());
     let state = Rc::new(RefCell::new(TrackState {
+        archivable: true,
         tags: Default::default(),
         destroyed: false,
         retired: false,
