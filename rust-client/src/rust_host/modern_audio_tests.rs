@@ -102,6 +102,49 @@ fn pump(lua: &Lua, s: &scheduler::SchedulerRef) {
 }
 
 #[test]
+fn audio_player_refreshes_rewritten_workspace_audio() {
+    use crate::rust_host::source_helpers::{install_audio_fixture, rewrite_audio_fixture};
+    let (lua, ctx, scheduler) = setup();
+    install_audio_fixture(&lua, tone());
+    lua.load(r#"
+        uri="rbxasset://workspace/tone.wav"
+        cp=game:GetService("ContentProvider")
+        states=Enum.AssetFetchStatus
+        clip=Instance.new("AudioPlayer",audio)
+        changes=""
+        clip:GetPropertyChangedSignal("IsReady"):Connect(function()
+            changes..=if clip.IsReady then "Y" else "N"
+        end)
+        clip.Asset=uri
+    "#).exec().unwrap();
+    let settle = || {
+        for _ in 0..300 {
+            super::super::step(&lua, &ctx, 0.).unwrap();
+            pump(&lua, &scheduler);
+            if lua.load("return cp.RequestQueueSize==0").eval::<bool>().unwrap() { return; }
+            thread::sleep(Duration::from_millis(2));
+        }
+        panic!("audio player did not settle")
+    };
+    settle();
+    lua.load("assert(clip.IsReady and clip.TimeLength==1 and changes=='Y',changes)").exec().unwrap();
+    rewrite_audio_fixture(&lua, "tone.wav", vec![1]);
+    lua.load("assert(cp:GetAssetFetchStatus(uri)~=states.Success)").exec().unwrap();
+    settle();
+    lua.load(r#"
+        assert(not clip.IsReady and clip.TimeLength==0 and changes=="YN",changes)
+        assert(cp:GetAssetFetchStatus(uri)==states.Failure)
+    "#).exec().unwrap();
+    rewrite_audio_fixture(&lua, "tone.wav", tone());
+    lua.load("other=Instance.new('AudioPlayer',audio); other.Asset=uri; assert(not other.IsReady)").exec().unwrap();
+    settle();
+    lua.load(r#"
+        assert(other.IsReady and clip.IsReady and changes=="YNY",changes)
+        assert(cp:GetAssetFetchStatus(uri)==states.Success)
+    "#).exec().unwrap();
+}
+
+#[test]
 fn legacy_sound_failed_loads_release_voice_slots() {
     let (lua, ctx, scheduler) = setup();
     lua.load(r#"

@@ -44,6 +44,7 @@ impl SoundMeter {
             Some(a) => a,
             None => mixer.assets.entry(uri.to_owned()).or_default(),
         };
+        asset.refresh_workspace(lua, uri);
         asset.demand = true;
         asset.last_read = now;
         if asset.samples.is_none() {
@@ -108,6 +109,8 @@ pub(super) fn reference(ctx: &WorldRef, id: &str) -> String {
 }
 #[derive(Default)]
 struct Asset {
+    revision: Option<u64>,
+    replaced: bool,
     duration: f64,
     pending: Option<Receiver<Option<audio_samples::Loaded>>>,
     demand: bool,
@@ -119,6 +122,20 @@ struct Asset {
     waiting: bool,
 }
 impl Asset {
+    fn refresh_workspace(&mut self, lua: &Lua, uri: &str) {
+        if !uri.starts_with("rbxasset://workspace/") { return; }
+        let revision = crate::rust_host::source_helpers::workspace_revision(lua, uri);
+        if self.revision.is_some_and(|old| old != revision) {
+            *self = Self {
+                demand: self.demand,
+                last_read: self.last_read,
+                replaced: true,
+                ..Default::default()
+            };
+        }
+        self.revision = Some(revision);
+    }
+
     fn status(&self) -> content_status::Status {
         if self.duration > 0. {
             content_status::Status::Success
@@ -129,6 +146,7 @@ impl Asset {
         }
     }
     fn request(&mut self, lua: &Lua, uri: &str) {
+        self.refresh_workspace(lua, uri);
         if uri.starts_with(recording::PREFIX) {
             if self.samples.is_none() {
                 self.samples=recording::resolve(lua,uri);
@@ -156,6 +174,7 @@ impl Asset {
         }
     }
     fn poll(&mut self, lua: &Lua, uri: &str, now: f64) {
+        self.refresh_workspace(lua, uri);
         if let Some(pending) = &self.pending {
             match pending.try_recv() {
                 Ok(Some(result)) => {
@@ -406,8 +425,12 @@ impl Mixer {
         })
     }
 
-    pub(super) fn status(&self, uri: &str) -> Option<content_status::Status> {
-        self.assets.get(uri).map(Asset::status)
+    pub(super) fn status(&self, lua: &Lua, uri: &str) -> Option<content_status::Status> {
+        let asset = self.assets.get(uri)?;
+        if asset.revision.is_some_and(|r| r != crate::rust_host::source_helpers::workspace_revision(lua, uri)) {
+            return None;
+        }
+        Some(asset.status())
     }
 }
 
@@ -820,7 +843,18 @@ pub(super) fn prepare(lua: &Lua, elapsed: f64) -> Vec<(String, content_status::S
     let mut store = ensure_store(lua);
     let end = clock(store.clock + elapsed);
     let Some(m) = store.mixer.as_mut() else { return status };
+    let mut invalidated = false;
     for (uri, a) in &mut m.assets {
+        if a.revision.is_some() {
+            a.refresh_workspace(lua, uri);
+            if std::mem::take(&mut a.replaced) {
+                invalidated = true;
+                a.request(lua, uri);
+                status.push((uri.clone(), a.status()));
+                // Let listeners see the invalidation before polling the new decoder.
+                continue;
+            }
+        }
         if a.pending.is_none()
             && a.samples.is_none()
             && (a.failed || a.duration > 0. && (!a.demand || a.analysis_failed))
@@ -835,6 +869,7 @@ pub(super) fn prepare(lua: &Lua, elapsed: f64) -> Vec<(String, content_status::S
             status.push((uri.clone(), a.status()));
         }
     }
+    if invalidated { m.invalidate_windows(); }
     status
 }
 
@@ -893,6 +928,12 @@ pub(super) fn step(lua: &Lua, ctx: &WorldRef, elapsed: f64, status: Vec<(String,
                         .request(lua, &p.uri);
                 }
             }
+        }
+        if p.ready && m.assets.get(&p.uri).is_some_and(|a| a.duration == 0.) {
+            p.ready = false;
+            p.timeline = None;
+            notices.push((id.clone(), "TimeLength", true));
+            notices.push((id.clone(), "IsReady", true));
         }
         if p.ready && !p.playing && p.actions.is_empty() && p.timeline.is_none() {
             continue;
