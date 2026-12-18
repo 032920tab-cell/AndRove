@@ -197,22 +197,26 @@ fn start(lua: &Lua, ctx: &WorldRef, uri: &str, source: Source) -> mlua::Result<(
         return Ok(());
     }
     let result = if ok { Status::Success } else { Status::Failure };
-    {
-        let mut store = ensure_store(lua);
-        let cached = status::Cached { status: result, kind, revision };
-        if let Some(current) = store.preloaded.get_mut(uri) {
-            *current = cached;
-        } else {
-            if store.preloaded.len() >= 4096 {
-                let oldest = store.preload_order.pop_front().unwrap();
-                store.preloaded.remove(&oldest);
-            }
-            let key: Rc<str> = uri.into();
-            store.preload_order.push_back(key.clone());
-            store.preloaded.insert(key, cached);
-        }
-    }
+    let mut store = ensure_store(lua);
+    let Store { preloaded, preload_order, .. } = &mut *store;
+    cache_result(preloaded, preload_order, uri, status::Cached { status: result, kind, revision });
+    drop(store);
     status::publish(lua, ctx, uri, result)
+}
+
+pub(super) fn cache_result(preloaded: &mut HashMap<Rc<str>, status::Cached>,
+    order: &mut std::collections::VecDeque<Rc<str>>, uri: &str, cached: status::Cached) {
+    if let Some(current) = preloaded.get_mut(uri) {
+        *current = cached;
+    } else {
+        if preloaded.len() >= 4096 {
+            let oldest = order.pop_front().unwrap();
+            preloaded.remove(&oldest);
+        }
+        let key: Rc<str> = uri.into();
+        order.push_back(key.clone());
+        preloaded.insert(key, cached);
+    }
 }
 
 pub(crate) fn getter(lua: &Lua, ctx: &WorldRef, _: &str, key: &str) -> mlua::Result<Option<Value>> {

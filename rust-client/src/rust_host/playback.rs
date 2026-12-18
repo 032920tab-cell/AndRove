@@ -2,7 +2,7 @@
 //!
 //! This module never fetches assets or claims server acknowledgement.
 //! Animation uses the established `animation_requests` / `animation_intents`
-//! shapes. Sound resolves only VM-registered workspace bytes.
+//! shapes. Sound resolves workspace bytes and session-provided audio assets.
 
 use std::collections::{HashMap, HashSet};
 use std::{
@@ -1285,6 +1285,7 @@ impl SoundState {
         self.decode_failed = false;
         self.playing = false;
         self.loops = 0;
+        self.mixer_pending = false;
         self.pending = None;
         self.pending_action = None;
     }
@@ -1322,6 +1323,7 @@ struct SoundState {
     volume: f64,
     loops: u64,
     pending: Option<Receiver<Option<f64>>>,
+    mixer_pending: bool,
     pending_action: Option<PendingSoundStart>,
 }
 #[derive(Clone)]
@@ -1449,6 +1451,7 @@ fn prune_sounds(sounds: &mut Vec<SoundState>) {
         // The instance holds the settings and stopped position. Retain
         // decoder status for ContentProvider and loop counts for Resume.
         if !s.playing
+            && !s.mixer_pending
             && s.pending.is_none()
             && s.pending_action.is_none()
             && s.position == 0.
@@ -1588,6 +1591,7 @@ fn sound_state(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<usize> {
         speed,
         volume,
         loops: 0,
+        mixer_pending: false,
         pending: None,
         pending_action: None,
     });
@@ -1986,8 +1990,13 @@ fn sound_load(lua: &Lua, ctx: &WorldRef, id: &str, index: usize) -> mlua::Result
         let mut store = ensure_store(lua);
         let s = &mut store.sounds[index];
         if s.asset != uri {
+            let pending = s.mixer_pending;
             s.replace_asset(uri.clone());
+            if pending {
+                if let Some(m) = &mut store.mixer { m.prune = true; }
+            }
         }
+        let s = &mut store.sounds[index];
         if s.attempted {
             return Ok(s.loaded);
         }
@@ -1997,6 +2006,18 @@ fn sound_load(lua: &Lua, ctx: &WorldRef, id: &str, index: usize) -> mlua::Result
         }
     }
     if !uri.starts_with("rbxasset://workspace/") {
+        if super::engine_methods::asset_uri_id(&uri).is_some()
+            && lua.app_data_ref::<std::sync::Arc<dyn crate::animation_assets::AnimationBackend>>().is_some()
+        {
+            let previous = content_status::get(lua, ctx, &uri);
+            let mut store = ensure_store(lua);
+            store.mixer.get_or_insert_with(Default::default).request_sound(lua, &uri);
+            store.sounds[index].mixer_pending = true;
+            drop(store);
+            if previous == content_status::Status::None {
+                content_status::publish(lua, ctx, &uri, content_status::Status::Loading)?;
+            }
+        }
         return Ok(false);
     }
     let Some(bytes) = super::source_helpers::resolve_workspace_asset(lua, &uri) else {
@@ -2058,7 +2079,7 @@ fn sound_action(
                 sound.position = sound.requested_position;
                 sound.requested_position = 0.;
                 sound.loops = 0;
-                if !sound.loaded && sound.pending.is_some() {
+                if !sound.loaded && (sound.pending.is_some() || sound.mixer_pending) {
                     sound.playing = false;
                     sound.pending_action = Some(PendingSoundStart::Play);
                     None
@@ -2069,7 +2090,7 @@ fn sound_action(
                 }
             }
             "Resume" => {
-                if !sound.loaded && sound.pending.is_some() {
+                if !sound.loaded && (sound.pending.is_some() || sound.mixer_pending) {
                     sound.playing = false;
                     sound.pending_action = Some(PendingSoundStart::Resume);
                     None
@@ -2135,7 +2156,11 @@ fn sound_getter(lua: &Lua, ctx: &WorldRef, id: &str, key: &str) -> mlua::Result<
             .ok()
             .and_then(|v| v.as_str().map(|s| s.starts_with("rbxasset://workspace/")))
             .unwrap_or(false);
-        if !is_workspace_asset {
+        let load_metadata = matches!(key, "IsLoaded" | "TimeLength")
+            && lua.app_data_ref::<std::sync::Arc<dyn crate::animation_assets::AnimationBackend>>().is_some()
+            && world::get_property(ctx, id, "SoundId").ok()
+                .is_some_and(|v| v.as_str().and_then(super::engine_methods::asset_uri_id).is_some());
+        if !is_workspace_asset && !load_metadata {
             let playing = world::get_property(ctx, id, "Playing")
                 .ok()
                 .and_then(|v| v.as_bool())
@@ -2300,7 +2325,11 @@ fn set_sound_asset(
         moved = s.position != 0.;
         loaded = s.loaded;
         timed = s.duration.is_some();
+        let pending = s.mixer_pending;
         s.replace_asset(uri.to_owned());
+        if pending {
+            if let Some(m) = &mut store.mixer { m.prune = true; }
+        }
     }
     if live && loaded {
         world::set_engine_property(ctx, id, "IsLoaded", json!(false), None)?;
@@ -4201,11 +4230,15 @@ pub fn step(lua: &Lua, ctx: &WorldRef, elapsed: f64) -> mlua::Result<()> {
     let mut sound_events: Vec<(String, &'static str, Vec<Value>, Option<bool>, Option<f64>, Option<f64>)> =
         Vec::new();
     let mut decoded_assets = Vec::new();
-    for sound in &mut store.sounds {
+    let Store { sounds, mixer, preloaded, preload_order, .. } = &mut *store;
+    for sound in sounds {
         if sound.world_key != wk {
             continue;
         }
         if !ctx.borrow().nodes.is_live(&sound.id) {
+            if sound.mixer_pending {
+                if let Some(m) = mixer.as_mut() { m.prune = true; }
+            }
             sound.id = String::new();
             sound.asset = String::new();
             sound.regions = None;
@@ -4213,14 +4246,31 @@ pub fn step(lua: &Lua, ctx: &WorldRef, elapsed: f64) -> mlua::Result<()> {
             sound.pending_action = None;
             continue;
         }
-        let decoded = sound.pending.as_ref().map(|rx| rx.try_recv());
+        let shared = sound.mixer_pending;
+        let decoded = if shared {
+            Some(mixer.as_ref().map_or(Ok(None), |m| m.sound_duration(&sound.asset)))
+        } else {
+            sound.pending.as_ref().map(|rx| rx.try_recv())
+        };
+        if shared && !matches!(decoded, Some(Err(mpsc::TryRecvError::Empty))) {
+            if let Some(m) = mixer.as_mut() { m.prune = true; }
+            use world::world_snapshot_meta::AssetKind;
+            let kind = AssetKind::Independent;
+            let status = if matches!(decoded, Some(Ok(Some(_)))) {
+                content_status::Status::Success
+            } else { content_status::Status::Failure };
+            content_preload::cache_result(preloaded, preload_order, &sound.asset, content_status::Cached {
+                status, kind, revision: content_status::revision(ctx, kind, &sound.asset),
+            });
+        }
         let mut waiting_decode = false;
         match decoded {
             Some(Ok(Some(duration))) => {
+                sound.mixer_pending = false;
                 sound.pending = None;
                 sound.loaded = true;
                 sound.duration = Some(duration);
-                decoded_assets.push((sound.asset.clone(), true));
+                if !shared { decoded_assets.push((sound.asset.clone(), true)); }
                 sound_events.push((
                     sound.id.clone(),
                     "Loaded",
@@ -4245,10 +4295,11 @@ pub fn step(lua: &Lua, ctx: &WorldRef, elapsed: f64) -> mlua::Result<()> {
                 }
             }
             Some(Ok(None)) | Some(Err(mpsc::TryRecvError::Disconnected)) => {
+                sound.mixer_pending = false;
                 sound.pending = None;
                 sound.loaded = false;
                 sound.decode_failed = true;
-                decoded_assets.push((sound.asset.clone(), false));
+                if !shared { decoded_assets.push((sound.asset.clone(), false)); }
                 sound.pending_action = None;
                 if sound.playing {
                     sound.playing = false;

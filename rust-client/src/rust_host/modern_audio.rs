@@ -345,7 +345,7 @@ pub(super) struct Mixer {
     dynamics: Vec<analysis::Cursor>,
     next_id: u64,
     last_header: u64,
-    prune: bool,
+    pub(super) prune: bool,
     assets: HashMap<String, Asset>,
     players: HashMap<String, Player>,
 }
@@ -382,6 +382,20 @@ pub(super) fn storage_bytes(lua: &Lua, mixer: Option<&Mixer>) -> usize {
 }
 
 impl Mixer {
+    pub(super) fn request_sound(&mut self, lua: &Lua, uri: &str) {
+        let asset = self.assets.entry(uri.to_owned()).or_default();
+        self.prune = true;
+        asset.request(lua, uri);
+    }
+
+    pub(super) fn sound_duration(&self, uri: &str) -> Result<Option<f64>, mpsc::TryRecvError> {
+        match self.assets.get(uri) {
+            Some(a) if a.duration > 0. => Ok(Some(a.duration)),
+            Some(a) if !a.failed => Err(mpsc::TryRecvError::Empty),
+            _ => Ok(None),
+        }
+    }
+
     fn transport(&self, id: &str) -> (bool, f64, f64) {
         let Some(player) = self.players.get(id) else { return Default::default() };
         let length = self.assets.get(&player.uri).map_or(0., |a| a.duration);
@@ -837,7 +851,8 @@ pub(super) fn step(lua: &Lua, ctx: &WorldRef, elapsed: f64, status: Vec<(String,
     let mut store = ensure_store(lua);
     let start = clock(store.clock);
     let end = clock(store.clock + elapsed);
-    let Some(m) = store.mixer.as_mut() else {
+    let Store { mixer, sounds, .. } = &mut *store;
+    let Some(m) = mixer.as_mut() else {
         return Ok(());
     };
     m.window = None;
@@ -853,7 +868,7 @@ pub(super) fn step(lua: &Lua, ctx: &WorldRef, elapsed: f64, status: Vec<(String,
         m.prune |= previous != m.players.len();
     }
     drop(w);
-    if m.players.is_empty() {
+    if m.players.is_empty() && !sounds.iter().any(|s| s.mixer_pending) {
         // A downstream effect can still have delayed samples even after
         // its last input disappears. Only keep the live analyzer histories.
         if m.dynamics.is_empty() {
@@ -866,7 +881,8 @@ pub(super) fn step(lua: &Lua, ctx: &WorldRef, elapsed: f64, status: Vec<(String,
         return Ok(());
     }
     if m.prune {
-        let used: HashSet<_> = m.players.values().map(|p| p.uri.as_str()).collect();
+        let used: HashSet<_> = m.players.values().map(|p| p.uri.as_str())
+            .chain(sounds.iter().filter(|s| s.mixer_pending).map(|s| s.asset.as_str())).collect();
         m.assets.retain(|uri, _| used.contains(uri.as_str()));
         m.prune = false;
     }

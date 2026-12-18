@@ -102,6 +102,48 @@ fn pump(lua: &Lua, s: &scheduler::SchedulerRef) {
 }
 
 #[test]
+fn legacy_asset_duration_drives_loaded_played_and_ended() {
+    let (lua, ctx, scheduler) = setup();
+    lua.load(r#"
+        s=Instance.new("Sound",audio)
+        s.SoundId="rbxassetid://1501"
+        seen=""
+        s.Loaded:Connect(function() seen..="L" end)
+        s.Played:Connect(function() seen..="P" end)
+        s.Ended:Connect(function() seen..="E" end)
+        s:Play()
+        assert(not s.IsPlaying and not s.IsLoaded)
+        cancelled=Instance.new("Sound",audio)
+        cancelled.SoundId=s.SoundId
+        cancelled:Play()
+        cancelled:Stop()
+        replaced=Instance.new("Sound",audio)
+        replaced.SoundId=s.SoundId
+        replaced:Play()
+        replaced.SoundId=""
+    "#).exec().unwrap();
+    for _ in 0..300 {
+        super::super::step(&lua, &ctx, 0.).unwrap();
+        pump(&lua, &scheduler);
+        if lua.load("return s.IsLoaded").eval::<bool>().unwrap() { break; }
+        thread::sleep(Duration::from_millis(2));
+    }
+    lua.load(r#"
+        assert(s.IsLoaded and s.IsPlaying and s.TimeLength==1)
+        assert(cancelled.IsLoaded and not cancelled.IsPlaying)
+        assert(not replaced.IsLoaded and not replaced.IsPlaying and replaced.TimeLength==0)
+        assert(seen=="LP",seen)
+    "#).exec().unwrap();
+    super::super::step(&lua, &ctx, 1.1).unwrap();
+    pump(&lua, &scheduler);
+    lua.load(r#"
+        assert(not s.IsPlaying and s.TimePosition==0 and s.TimeLength==1)
+        assert(seen=="LPE",seen)
+        assert(game:GetService("ContentProvider"):GetAssetFetchStatus(s.SoundId)==Enum.AssetFetchStatus.Success)
+    "#).exec().unwrap();
+}
+
+#[test]
 fn legacy_sound_loudness_tracks_real_audio_and_releases_samples() {
     let (lua, ctx, _) = setup();
     lua.load(r#"
@@ -111,6 +153,7 @@ fn legacy_sound_loudness_tracks_real_audio_and_releases_samples() {
         sound:Play()
         sound.TimePosition=.25
     "#).exec().unwrap();
+    super::super::step(&lua, &ctx, 0.).unwrap();
     let baseline = super::super::sound_bytes(&lua);
     let mut level = 0.;
     for _ in 0..300 {
