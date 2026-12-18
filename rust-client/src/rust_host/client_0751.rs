@@ -93,6 +93,35 @@ impl Default for Follower {
 }
 
 impl Follower {
+    fn advance_walk(&mut self, previous: Option<[f64; 3]>, position: [f64; 3]) {
+        if self.link_start.is_some() { return; }
+        if self.destination.is_some_and(|goal| distance(position, goal) <= self.arrival_radius) {
+            self.index = self.waypoints.len();
+            return;
+        }
+        // A single update can cross several points. Consume only the ordered
+        // prefix on the swept segment; never skip a turn or an outgoing action.
+        let from = previous.unwrap_or(position);
+        let delta: [f64; 3] = std::array::from_fn(|i| position[i] - from[i]);
+        let length2 = delta.iter().map(|v| v * v).sum::<f64>();
+        let mut last = 0.;
+        while let Some(point) = self.waypoints.get(self.index) {
+            if point.action != "Walk" { break; }
+            let t = if length2 > 0. {
+                let dot = (0..3).map(|i| (point.position[i] - from[i]) * delta[i]).sum::<f64>();
+                (dot / length2).clamp(0., 1.)
+            } else { 1. };
+            if t < last { break; }
+            let closest = std::array::from_fn(|i| from[i] + t * delta[i]);
+            // The end of a snapped path can differ from the requested goal.
+            // Intermediate points tolerate a small amount of steering error.
+            let tolerance = if self.index + 1 == self.waypoints.len() { 1e-5 } else { 0.25 };
+            if distance(point.position, closest) > tolerance { break; }
+            self.index += 1;
+            last = t;
+        }
+    }
+
     fn route_status(&self) -> i32 {
         if self.link_start.is_some() {
             3
@@ -817,29 +846,31 @@ fn follower_update(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlu
     let auto_generate = world::get_property(ctx, id, "AutoGenerateNavigation")?.as_bool().unwrap_or(true);
     let position = args.front().ok_or_else(|| mlua::Error::RuntimeError("Update expects a Vector3".into())).and_then(|value| vec3(lua, value))?;
     let state = state(lua);
-    let compute = {
+    let (previous, compute) = {
         let mut state = state.borrow_mut();
         let State { followers, navigation_monitor, .. } = &mut *state;
         let follower = followers.get_mut(id).ok_or_else(|| mlua::Error::RuntimeError("Missing follower".into()))?;
-        let moved = follower.position.replace(position) != Some(position);
-        follower.destination.filter(|_| auto_generate).and_then(|destination| {
+        let previous = follower.position.replace(position);
+        let compute = follower.destination.filter(|_| auto_generate).and_then(|destination| {
             // Share one change cursor across followers, separate from Path
             // signal delivery so Update cannot consume Blocked notifications.
             let revision = navigation_monitor.get_or_insert_with(Default::default).navigation_revision(ctx);
-            let retry = follower.waypoints.is_empty() && moved;
+            let retry = follower.waypoints.is_empty() && previous != Some(position);
             (follower.checked != Some(revision) || retry).then(|| {
                 // Mid-link positions can snap to the wrong floor. Recheck
                 // the edge from its entrance, not from midair.
                 let start = follower.link_start.map_or(position, |i| follower.waypoints[i].position);
                 (follower.agent.clone(), start, destination, revision)
             })
-        })
+        });
+        (previous, compute)
     };
     let computed = compute.map(|(agent, start, destination, revision)|
         (revision, navigation_result(ctx, &agent, start, destination)));
     let status = {
         let mut state = state.borrow_mut();
         let follower = state.followers.get_mut(id).unwrap();
+        let mut sweep_start = previous;
         if let Some((revision, (path_status, waypoints))) = computed {
             #[cfg(test)]
             { follower.searches += 1; }
@@ -849,6 +880,7 @@ fn follower_update(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlu
                 follower.waypoints = Vec::new();
                 follower.index = 0;
             } else if follower.waypoints != waypoints {
+                sweep_start = None;
                 if let Some(i) = follower.link_start.filter(|&i| {
                     waypoints.len() >= 2 && follower.waypoints.get(i..i+2) == waypoints.get(..2)
                 }) {
@@ -867,6 +899,7 @@ fn follower_update(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlu
         } else if follower.waypoints.is_empty() {
             if auto_generate { 5 } else { 1 }
         } else {
+            follower.advance_walk(sweep_start, position);
             follower.route_status()
         }
     };
@@ -2375,6 +2408,34 @@ mod tests {
         let s = state(&lua);
         assert!(s.borrow().followers.is_empty());
         assert!(s.borrow().navigation_monitor.is_none());
+    }
+
+    #[test]
+    fn navigation_position_updates_advance_walk_points_in_order() {
+        let (lua, _) = setup();
+        lua.load(r#"
+            local nav = game:GetService("NavigationService")
+            local floor = Instance.new("Part", workspace)
+            floor.Size, floor.Position, floor.Anchored = Vector3.new(80,2,20), Vector3.new(0,-1,0), true
+            local goal = Vector3.xAxis * 24
+            local f = nav:CreatePathFollower({WaypointSpacing=2})
+            f:SetDestination(goal, 0.25)
+            f:Update(Vector3.zero)
+            local first = f:GetNextPosition()
+            assert(first.X > 0 and first.X < 5)
+            f:Update(first)
+            assert(f:GetNextPosition().X > first.X, "stuck at reached point")
+            f:Update(Vector3.xAxis * 15)
+            local nextPoint = f:GetNextPosition()
+            assert(nextPoint.X > 15 and nextPoint.X < 19, "missed intermediate steps")
+            f:Update(Vector3.xAxis * 20 + Vector3.zAxis * 5)
+            assert(f:GetNextPosition() == nextPoint, "cut across an off-route point")
+            f:Update(nextPoint)
+            assert(f:GetNextPosition().X > nextPoint.X)
+            f:Update(goal - Vector3.xAxis * 0.125)
+            assert(f.Status.Name == "Arrived" and not f:GetNextPosition())
+        "#).exec().unwrap();
+        assert_eq!(state(&lua).borrow().followers.values().next().unwrap().searches, 1);
     }
 
     #[test]
