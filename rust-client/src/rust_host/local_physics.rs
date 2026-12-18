@@ -327,7 +327,7 @@ struct LocalPhysicsState {
     // The last support of a sleeping body. CanTouch is independent of
     // collision, so this cannot be inferred from active_touches.
     sleeping: HashMap<String, SleepingBody>,
-    suspended: HashMap<String, String>,
+    suspended: HashMap<Arc<str>, Arc<str>>,
     sleeping_groups: compound::SleepingGroups,
     sleep_cursor: Option<(u64, u64)>,
     sleep_headers: Option<world::HeaderMark>,
@@ -2236,22 +2236,22 @@ fn harvest_activity(
     }
     // AssemblyMass includes welds, but not loads transmitted by another
     // moving joint. Leave those to the coupled solver regardless of scan order.
-    for part in pins.held.values() {
+    for part in &pins.force_limited {
         if pins.mobile.is_empty() { break; }
-        if excluded_root == Some(part.as_str()) { continue; }
-        let linked = pins.mobile.contains(part.as_str()) || pins.graph.get().and_then(Option::as_ref)
-            .is_some_and(|g| g.incident.contains_key(part.as_str()) &&
+        if excluded_root == Some(part.as_ref()) { continue; }
+        let linked = pins.mobile.contains(part) || pins.graph.get().and_then(Option::as_ref)
+            .is_some_and(|g| g.incident.contains_key(part.as_ref()) &&
                 g.connected_ids(part, &mut HashSet::default()).map_or(true, |ids|
                     ids.into_iter().any(|id| pins.mobile.contains(id))));
-        if linked { state.active_roots.insert(part.clone()); }
+        if linked { state.active_roots.insert(part.to_string()); }
     }
     // Initially balanced loads may never enter the solver. Track their
     // supports too so a deleted or rewired constraint releases the old end.
     for (joint, root) in &state.suspended {
-        if excluded_root != Some(root.as_str())
+        if excluded_root != Some(root.as_ref())
             && !pins.held.get(joint).is_some_and(|part| pins.same_body(ctx, part, root))
         {
-            state.active_roots.insert(root.clone());
+            state.active_roots.insert(root.to_string());
         }
     }
     state.suspended = std::mem::take(&mut pins.held);
@@ -2516,7 +2516,8 @@ fn active_mover_target_part(
 // when possible; after rewiring, visit only queried rigid components.
 #[derive(Default)]
 struct WakePins {
-    held: HashMap<String, String>,
+    held: HashMap<Arc<str>, Arc<str>>,
+    force_limited: Vec<Arc<str>>,
     track_loads: bool,
     mobile: HashSet<Arc<str>, foldhash::fast::RandomState>,
     vehicles: std::cell::OnceCell<vehicle::Vehicles>,
@@ -2721,8 +2722,14 @@ fn active_mechanical_constraint_parts(
                 | "SpringConstraint" | "RopeConstraint" | "RodConstraint" | "PlaneConstraint")
             && {
                 let gravity = read_gravity(ctx, world_root_id);
-                gravity > 0. && pivot_gravity_load(ctx, cid, &class,
-                    if u0 { &part0 } else { &part1 }, [&att0, &att1], u0, gravity, &mut pins.held)
+                let part = if u0 { &part0 } else { &part1 };
+                let moving = gravity > 0. && pivot_gravity_load(ctx, cid, &class,
+                    part, [&att0, &att1], u0, gravity, &mut pins.force_limited);
+                if gravity > 0. && !moving {
+                    let w = ctx.borrow();
+                    pins.held.insert(w.nodes.shared_id(cid)?, w.nodes.shared_id(part)?);
+                }
+                moving
             }) {
         return None;
     }
@@ -2969,7 +2976,7 @@ fn moving_support_load(
 fn distance_gravity_load(
     ctx: &world::WorldRef, id: &str, class: &str, part: &str,
     (base, frame): ([f64; 3], [f64; 9]), (tip, end): ([f64; 3], [f64; 9]), fixed: usize, gravity: f64,
-    held: &mut HashMap<String, String>,
+    force_limited: &mut Vec<Arc<str>>,
 ) -> bool {
     let delta = sub3(tip, base);
     let distance = len3(delta);
@@ -3005,6 +3012,9 @@ fn distance_gravity_load(
             let Some(mass) = geometry::query_mass(ctx, part, "AssemblyMass", &mut work)
                 .ok().and_then(|m| m.as_f64()).filter(|m| *m > 0.) else { return true };
             if support < gravity * mass * radial.abs() { return true; }
+            if let Some(id) = ctx.borrow().nodes.shared_id(part) {
+                force_limited.push(id);
+            }
         }
         let mut tangent = sub3([0., -1., 0.], scale3(axis, radial));
         if let Some(angles) = limits {
@@ -3024,9 +3034,7 @@ fn distance_gravity_load(
             torque = sub3(torque, scale3(blocked, dot3(torque, blocked)));
         }
     }
-    if len3(torque) > 1e-4 { return true; }
-    held.insert(id.to_owned(), part.to_owned());
-    false
+    len3(torque) > 1e-4
 }
 
 // Gravity acts at the assembly center, which may be far from a welded hub.
@@ -3034,7 +3042,7 @@ fn distance_gravity_load(
 fn pivot_gravity_load(
     ctx: &world::WorldRef, id: &str, class: &str, part: &str, attachments: [&str; 2], reversed: bool,
     gravity: f64,
-    held: &mut HashMap<String, String>,
+    force_limited: &mut Vec<Arc<str>>,
 ) -> bool {
     let Some((p, a)) = read_attachment_world_frame(ctx, attachments[0]) else { return false };
     let Some((q, b)) = read_attachment_world_frame(ctx, attachments[1]) else { return false };
@@ -3050,7 +3058,7 @@ fn pivot_gravity_load(
     if matches!(class, "SpringConstraint" | "RopeConstraint" | "RodConstraint") {
         let fixed = usize::from(reversed);
         let ends = [(p, a), (q, b)];
-        return distance_gravity_load(ctx, id, class, part, ends[fixed], ends[1 - fixed], fixed, gravity, held);
+        return distance_gravity_load(ctx, id, class, part, ends[fixed], ends[1 - fixed], fixed, gravity, force_limited);
     }
     let cylinder = class == "CylindricalConstraint";
     if cylinder || class == "PrismaticConstraint" {
@@ -5339,7 +5347,9 @@ fn run_simulation(
                 .or(afloat).or(hanging);
             if let Some(support) = floor_id.filter(|_| sleeping) {
                 if hanging == Some(support) && !st.suspended.contains_key(support) {
-                    st.suspended.insert(support.to_owned(), asm.root_id.to_string());
+                    if let Some(id) = ctx.borrow().nodes.shared_id(support) {
+                        st.suspended.insert(id, asm.root_id.clone());
+                    }
                 }
                 let mut other_supports = asm.other_supports.clone();
                 if let Some((idx, _)) = asm.resting_on {

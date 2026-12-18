@@ -10625,6 +10625,36 @@ fn passive_pendulums_preserve_swing_energy_and_report_tension() {
 }
 
 #[test]
+fn stationary_guides_release_their_loads_in_both_orders() {
+    for class in ["HingeConstraint", "BallSocketConstraint", "UniversalConstraint",
+        "PrismaticConstraint", "CylindricalConstraint", "PlaneConstraint"] {
+        for reverse in [false, true] {
+            let (lua, ctx, sched) = tests::setup_world(Vec::new());
+            lua.load(format!(r#"
+                workspace.Gravity = 60
+                local p = Instance.new("Part",workspace)
+                p.Anchored,p.CanCollide = true,false
+                p.Position = Vector3.new(0,50,0)
+                q = Instance.new("Part",workspace)
+                q.CanCollide,q.Position = false,p.Position
+                local a,b = Instance.new("Attachment",p),Instance.new("Attachment",q)
+                if {reverse} then a,b=b,a end
+                if "{class}"=="PlaneConstraint" then a.Axis=Vector3.yAxis end
+                if "{class}"=="UniversalConstraint" then b.SecondaryAxis=Vector3.zAxis end
+                joint = Instance.new("{class}",workspace)
+                joint.Attachment0,joint.Attachment1 = a,b
+            "#)).exec().unwrap();
+            tests::pump_frames(&lua, &ctx, &sched, 5, 1./60.);
+            lua.load("assert(q.Position.Y == 50)").exec().unwrap();
+            lua.load(if reverse { "joint.Enabled=false" } else { "joint:Destroy()" }).exec().unwrap();
+            tests::pump_frames(&lua, &ctx, &sched, 2, 1./60.);
+            assert!(lua.load("return q.Position.Y < 50 and q.AssemblyLinearVelocity.Y < 0")
+                .eval::<bool>().unwrap(), "{class} reverse={reverse}");
+        }
+    }
+}
+
+#[test]
 fn vertical_distance_supports_sleep_then_release_under_gravity() {
     for class in ["RopeConstraint", "RodConstraint"] {
         for (initial, release) in [
