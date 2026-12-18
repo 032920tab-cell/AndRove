@@ -1098,6 +1098,32 @@ fn require_by_string_resolves_from_the_requiring_script() {
     );
 }
 
+#[test]
+fn disabled_script_releases_already_closed_delay_and_preserves_other_timers() {
+    use std::time::{Duration, Instant};
+    let (lua, world) = session(&json!({
+        "initial_replication_complete":true,
+        "nodes":[
+            {"id":"game","class_name":"DataModel","name":"game"},
+            {"id":"rf","class_name":"ReplicatedFirst","name":"ReplicatedFirst","parent":"game"},
+            {"id":"s","class_name":"LocalScript","name":"Worker","parent":"rf","server_owned":true}
+        ],
+        "script_sources":{"s":{"source":r#"
+            shared.worker = script
+            local closed = task.delay(30, function() error("closed task fired") end)
+            assert(coroutine.close(closed))
+            task.delay(45, function() error("disabled task fired") end)
+        "#}}
+    }));
+    reconcile(&lua, &world).unwrap();
+    assert!(run_scheduler(&lua).is_empty());
+    lua.load("task.delay(90, function() end); shared.worker.Disabled = true").exec().unwrap();
+    reconcile(&lua, &world).unwrap();
+    let sched = lua.app_data_ref::<scheduler::SchedulerRef>().unwrap().clone();
+    assert_eq!(scheduler::snapshot(&sched).sleeping, 1);
+    assert!(scheduler::next_wake_at(&sched, Instant::now()).unwrap() > Instant::now() + Duration::from_secs(60));
+}
+
 /// A script that is destroyed (here with its model, by the server, as when a
 /// character is replaced) or disabled ends everything it started, as on
 /// Roblox: its connections stop firing and read Connected = false, and the

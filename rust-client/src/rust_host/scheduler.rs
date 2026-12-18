@@ -1391,7 +1391,12 @@ pub(super) fn destroy_script_owners(lua: &Lua, ids: &[String]) -> Result<std::co
         }
         if thread_key(&thread) == current_key {
             preserved.insert(owner.trim_start_matches("script:").to_owned());
-        } else if thread.is_resumable() {
+        } else if thread.is_resumable() || (
+            matches!(thread.status(), ThreadStatus::Finished | ThreadStatus::Error)
+            && scheduler.borrow().tasks.contains_key(&thread_key(&thread))
+        ) {
+            // coroutine.close ends execution without unlinking scheduled
+            // work. Retire those tasks too, but leave completed outcomes alone.
             cancel.push(thread);
         }
     }
