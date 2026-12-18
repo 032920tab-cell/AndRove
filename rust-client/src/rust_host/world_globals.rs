@@ -19,6 +19,35 @@ struct Root {
 #[derive(Default)]
 struct Roots(HashMap<usize, Root>);
 
+// An Actor can receive a whole replacement snapshot without a create/remove
+// journal. A live non-provisional root remains preferred across such merges.
+pub(super) fn root_changed(lua: &Lua, ctx: &WorldRef) -> bool {
+    let Some(roots) = lua.app_data_ref::<Roots>() else { return true };
+    let Some(root) = roots.0.get(&(Rc::as_ptr(ctx) as usize)) else { return true };
+    let world = ctx.borrow();
+    match root.id.as_deref() {
+        Some(id) if !world.nodes.is_live(id) || world.nodes.class_name(id) != Some("DataModel") => true,
+        Some(SNAPSHOT_ROOT) => world.nodes.class_count(&["DataModel"]) > 1
+            && world.nodes.live_class_ids("DataModel").len() > 1,
+        None => !world.nodes.live_class_ids("DataModel").is_empty(),
+        Some(_) => false,
+    }
+}
+
+pub(super) fn preferred_game(world: &World) -> Option<String> {
+    let ids = world.nodes.live_class_ids("DataModel");
+    let mut real = ids.iter().copied().filter(|id| *id != SNAPSHOT_ROOT);
+    let Some(first) = real.next() else {
+        return ids.first().map(|id| (*id).to_owned());
+    };
+    if real.next().is_none() {
+        return Some(first.to_owned());
+    }
+    world.node_order.iter()
+        .find(|id| id.as_ref() != SNAPSHOT_ROOT && ids.contains(&id.as_ref()))
+        .map(|id| id.to_string())
+}
+
 pub(super) fn refresh(
     lua: &Lua,
     ctx: &WorldRef,
@@ -60,24 +89,7 @@ pub(super) fn refresh(
         let id = root.id.as_deref().filter(|id| same_owner && still_game(id))?;
         Some(Some(id.to_owned()))
     });
-    let game = cached.unwrap_or_else(|| {
-        // The node map keeps the DataModel ids current; prefer a real one over the
-        // snapshot root, then the earliest received.
-        let mut ids = world.nodes.class_ids_unordered(&["DataModel"]);
-        ids.retain(|id| world.nodes.is_live(id));
-        let (real, snapshot): (Vec<String>, Vec<String>) =
-            ids.into_iter().partition(|id| id.as_str() != SNAPSHOT_ROOT);
-        match real.len() {
-            0 => snapshot.into_iter().next(),
-            1 => real.into_iter().next(),
-            // Rare: several real DataModels; keep the earliest received, as before.
-            _ => world
-                .node_order
-                .iter()
-                .find(|id| real.iter().any(|real| real.as_str() == id.as_ref()))
-                .map(|id| id.to_string()),
-        }
-    });
+    let game = cached.unwrap_or_else(|| preferred_game(&world));
     let workspace = world.services.get("Workspace").cloned();
     let root = Root {
         owner: Rc::downgrade(ctx),

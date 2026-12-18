@@ -1695,11 +1695,7 @@ impl World {
                 },
             );
         }
-        let game_id = world
-            .nodes
-            .matching_class_ids(|class| class == "DataModel")
-            .next()
-            .map(str::to_owned)
+        let game_id = world_globals::preferred_game(&world)
             .ok_or("snapshot DataModel could not be initialized")?;
         for id in world.services.values() {
             if id == &game_id || !world.nodes.contains_key(id) {
@@ -2687,11 +2683,7 @@ impl World {
                         let id = value
                             .as_str()
                             .ok_or("delta service reference must be a node ID or null")?;
-                        let game_id = self
-                            .nodes
-                            .matching_class_ids(|class| class == "DataModel")
-                            .next()
-                            .map(str::to_owned)
+                        let game_id = world_globals::preferred_game(self)
                             .ok_or("delta DataModel is unavailable")?;
                         if !self.nodes.contains_key(id) {
                             return Err("delta service reference is invalid".into());
@@ -3644,11 +3636,15 @@ pub fn sync_actor_fork_with_lua(
     let player_changed;
     let previous_presence;
     let defaults;
+    let workspace_changed;
+    let sequence_changed;
     {
         let root = root_world.borrow();
         defaults = binding_defaults(lua, actor_world, super::services::live_local_player(&root),
             property_events.changed_session_ids());
         let mut actor = actor_world.borrow_mut();
+        workspace_changed = actor.services.get("Workspace") != root.services.get("Workspace");
+        sequence_changed = actor.sequence != root.sequence;
         loaded = actor.snapshot["initial_replication_complete"] != true
             && root.snapshot["initial_replication_complete"] == true;
         first_ready = super::lifecycle::replicated_first_ready(&actor);
@@ -3685,6 +3681,11 @@ pub fn sync_actor_fork_with_lua(
         }
         actor.sync_actor_fork(&root);
     }
+    let game = if loaded || workspace_changed || (sequence_changed && world_globals::root_changed(lua, actor_world)) {
+        world_globals::refresh(lua, actor_world, None, true)?
+    } else {
+        None
+    };
     // Actor sync may merge topology at the same replicated sequence. Mark the
     // instances of the journal's connectivity mutations, so the Actor's joint
     // graphs update just those (rebuilding them for every created part made a
@@ -3728,7 +3729,7 @@ pub fn sync_actor_fork_with_lua(
         fire_replicated_first(lua, actor_world)?;
     }
     if loaded {
-        if let Some(id) = world_globals::refresh(lua, actor_world, None, true)? {
+        if let Some(id) = game {
             fire_loaded(lua, actor_world, &id)?;
         }
     }

@@ -2880,6 +2880,42 @@ fn loaded_resumes_waiters_registered_before_the_received_datamodel() -> mlua::Re
 }
 
 #[test]
+fn actor_globals_follow_root_replacements_before_and_after_loading() -> mlua::Result<()> {
+    let root = Rc::new(RefCell::new(World::from_snapshot(&json!({
+        "version":1,"sequence":0,"initial_replication_complete":false,
+        "services":{"Workspace":"one"},"nodes":[
+            {"id":"__world_snapshot_datamodel__","class_name":"DataModel","name":"fallback"},
+            {"id":"one","class_name":"Workspace","name":"one"},
+            {"id":"two","class_name":"Workspace","name":"two"}
+        ]
+    }), None).unwrap()));
+    let actor = Rc::new(RefCell::new(root.borrow().fork_for_actor("worker")));
+    let lua = Lua::new();
+    let queue = Rc::new(RefCell::new(super::scheduler::Scheduler::new()));
+    super::scheduler::install(&lua, &queue)?;
+    super::world::install(&lua, &actor)?;
+    lua.load("assert(game.Name=='fallback' and workspace.Name=='one')").exec()?;
+    for (sequence, actions, ws, game) in [
+        (1, json!([{"kind":"create","sequence":1,"node":{
+            "id":"real","class_name":"DataModel","name":"received"}}]), "one", "received"),
+        (2, json!([]), "one", "received"),
+        (3, json!([]), "two", "received"),
+        (4, json!([{"kind":"destroy","sequence":4,"id":"real"}]), "one", "fallback"),
+    ] {
+        let delta = json!({"version":1,"delta":true,"sequence":sequence,"actions":actions,
+            "initial_replication_complete":sequence >= 2,"services":{"Workspace":ws}});
+        root.borrow_mut().apply_delta(&delta, None).unwrap();
+        super::world::sync_actor_fork_with_lua(&lua, &actor, &root, &[])?;
+        if sequence == 3 {
+            lua.load("assert(workspace.Parent == game)").exec()?;
+        }
+        assert_eq!(lua.load("return game.Name, workspace.Name").eval::<(String,String)>()?,
+            (game.into(), ws.into()), "sequence {sequence}");
+    }
+    Ok(())
+}
+
+#[test]
 fn loaded_is_fired_on_the_same_preferred_datamodel_exposed_as_game() {
     use std::time::{Duration, Instant};
     let world = Rc::new(RefCell::new(
