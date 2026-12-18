@@ -107,7 +107,7 @@ struct DiskRegion {
 pub(super) struct Counts {
     liquid: u32,
     pure: u32,
-    slabs: std::cell::OnceCell<Option<Box<[box_cut::Slab]>>>,
+    slabs: std::cell::OnceCell<Option<std::rc::Rc<[box_cut::Slab]>>>,
     disks: RefCell<Vec<DiskRegion>>,
 }
 
@@ -457,11 +457,14 @@ pub(super) fn layer(voxel: Voxel) -> Option<(f64, f64)> {
 
 // Walk each equal-height Z run once, from its first cell. Bound both
 // scratch space and the retained result; memoize fragmented grids too.
-fn local_slabs(grid: &TerrainGrid) -> Option<&[box_cut::Slab]> {
+fn local_slabs(grid: &TerrainGrid) -> Option<std::rc::Rc<[box_cut::Slab]>> {
     grid.water.slabs.get_or_init(|| {
         let runs = local_runs(grid, |_, _| true)?;
-        (runs.len() <= 512).then(|| runs.into_boxed_slice())
-    }).as_deref()
+        if runs.len() > 512 { return None; }
+        // A complete grid supersedes all previously cached footprints.
+        grid.water.disks.borrow_mut().clear();
+        Some(runs.into())
+    }).clone()
 }
 
 fn local_runs(grid: &TerrainGrid, include: impl Fn(&mut Vector, &mut Vector) -> bool) -> Option<Vec<box_cut::Slab>> {
@@ -485,9 +488,12 @@ fn local_runs(grid: &TerrainGrid, include: impl Fn(&mut Vector, &mut Vector) -> 
     Some(runs)
 }
 
-// Only used when the entire grid did not fit the slab cache. Include
-// overhead so a sensor and its force query can reuse the same footprint.
+// A distant edit invalidates the whole grid but leaves covered disks
+// valid. Check them before paying for another whole-grid scan.
 fn disk_slabs(grid: &TerrainGrid, min: Vector, max: Vector) -> Option<std::rc::Rc<[box_cut::Slab]>> {
+    if let Some(Some(slabs)) = grid.water.slabs.get() {
+        return Some(slabs.clone());
+    }
     let center = [(min[0]+max[0])*0.5, (min[2]+max[2])*0.5];
     let radius = (max[0]-min[0]).max(max[2]-min[2])*0.5 + 1e-7;
     let bottom = min[1] - 1e-7;
@@ -506,6 +512,10 @@ fn disk_slabs(grid: &TerrainGrid, min: Vector, max: Vector) -> Option<std::rc::R
     }) {
         cache[hit..].rotate_left(1);
         return cache.last().unwrap().slabs.clone();
+    }
+    drop(cache);
+    if let Some(slabs) = local_slabs(grid) {
+        return Some(slabs);
     }
     // Cache nearby cells too, but still clip against the exact current
     // body at use time. Never let padding alone exhaust the slab budget.
@@ -531,6 +541,7 @@ fn disk_slabs(grid: &TerrainGrid, min: Vector, max: Vector) -> Option<std::rc::R
     // Keep recently used regions at the end. Even empty and failed
     // queries consume an entry, and all bodies share one slab budget.
     let mut remaining = 512 - slabs.as_ref().map_or(0, |s| s.len());
+    let mut cache = grid.water.disks.borrow_mut();
     let mut keep = 0;
     for region in cache.iter().rev().take(7) {
         let count = region.slabs.as_ref().map_or(0, |s| s.len());
@@ -550,6 +561,10 @@ fn disk_slabs(grid: &TerrainGrid, min: Vector, max: Vector) -> Option<std::rc::R
 fn water_edits_only_retire_intersecting_cached_regions() {
     use std::rc::Rc;
     let mut grid = TerrainGrid::default();
+    // Force the regional path with disjoint water cells outside the test area.
+    for x in 100..613 {
+        grid.set_voxel([2*x, 1, 0], MATERIAL_WATER, 255).unwrap();
+    }
     for x in [-32, 0, 32] {
         grid.set_voxel([x, 1, 0], MATERIAL_WATER, 255).unwrap();
     }
@@ -622,12 +637,16 @@ fn moving_disk_reuses_covered_water_and_refreshes_on_exit_or_edit() {
     let sample = |grid: &TerrainGrid, dx, dy, dz| disk_slabs(grid,
         [dx-44., dy, dz-44.], [dx+44., dy+32., dz+44.]).unwrap();
     let first = sample(&grid, 0., 0., 0.);
+    grid.set_voxel([100,1,0], MATERIAL_WATER, 255).unwrap();
+    assert!(grid.water.slabs.get().is_none());
     for frame in 1..=60 {
         let t = frame as f64 / 60.;
         let moved = sample(&grid, 0.6*t, -0.5*t, 0.4*t);
         assert!(Rc::ptr_eq(&first, &moved), "rebuilt at frame {frame}");
     }
+    assert!(grid.water.slabs.get().is_none(), "distant edit forced a full scan");
     let outside = sample(&grid, 5., 0., 0.);
+    assert!(grid.water.slabs.get().is_some());
     assert!(!Rc::ptr_eq(&first, &outside));
     grid.set_voxel([0,1,0], MATERIAL_AIR, 0).unwrap();
     let edited = sample(&grid, 5., 0., 0.);
@@ -993,13 +1012,10 @@ pub(crate) fn sample_bounds(
             let dz = (a[2] - z).max(z - b[2]).max(0.);
             dx*dx + dz*dz <= radius*radius
         };
-        let local = if needs_shape && lake.is_none() && tanks.is_empty() && cost > 4096 {
-            grid.and_then(local_slabs)
+        let local = if (needs_shape || circular) && lake.is_none() && tanks.is_empty() && cost > 4096 {
+            grid.and_then(|g| if circular { disk_slabs(g, min, max) } else { local_slabs(g) })
         } else { None };
-        let disk = if local.is_none() && circular && cost > 4096 && lake.is_none() && tanks.is_empty() {
-            grid.and_then(|g| disk_slabs(g, min, max))
-        } else { None };
-        let local = local.or(disk.as_deref());
+        let local = local.as_deref();
         if let Some(slabs) = local {
             cost = slabs.len() as u64;
         } else if (mesh.is_some() || (needs_shape && cost > direct_limit))
