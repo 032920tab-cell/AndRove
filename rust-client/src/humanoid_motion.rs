@@ -441,6 +441,7 @@ impl Motion {
             .flatten();
 
         // Horizontal control.
+        let mut steering = None;
         if !input.keep_velocity && !self.sliding {
             let speed = if input.may_walk { params.walk_speed } else { 0.0 };
             let walk = matches!(self.state, RUNNING | LANDED | JUMPING | FREEFALL | CLIMBING | SWIMMING | SEATED | PLATFORM_STANDING)
@@ -452,6 +453,7 @@ impl Motion {
                 && (was_grounded || input.move_dir[0] != 0. || input.move_dir[2] != 0.)
             {
                 input.mover_axes.steer(&mut v, input.move_dir[0] * speed, input.move_dir[2] * speed);
+                steering = Some([input.move_dir[0] * speed, input.move_dir[2] * speed]);
             }
         }
 
@@ -655,7 +657,11 @@ impl Motion {
         // before resolving walls, so a belt cannot carry a body through
         // one. Height still follows the supporting surface, not the
         // vertical velocity of the belt.
-        let can_ride = climb.is_none() && input.mover_velocity.is_none() && !input.keep_velocity && !self.sliding;
+        let partial_ride = input.mover_velocity.is_some()
+            && matches!(input.mover_axes, MoverAxes::Line(_))
+            && input.mover_axes.vertical_free();
+        let can_ride = climb.is_none() && (input.mover_velocity.is_none() || partial_ride)
+            && !input.keep_velocity && !self.sliding;
         let mut carry_start = None;
         let mut rotating_landing = None;
         let frame_origin = self.position;
@@ -711,7 +717,7 @@ impl Motion {
                     if elapsed > 0. {
                         let y = f.height + dims.root_half[1] + dims.leg;
                         carry_start = Some(([start[0], y, start[2]], elapsed / dt));
-                        if spin != 0. {
+                        if spin != 0. && !partial_ride {
                             rotating_landing = Some((start, [v[0] + base[0], v[2] + base[2]], spin, translation));
                         }
                     }
@@ -719,10 +725,21 @@ impl Motion {
                     base[2] -= spin * dx;
                     carry_dt -= elapsed;
                 }
-                drift = translation;
-                yaw = spin * carry_dt;
-                v[0] += base[0];
-                v[2] += base[2];
+                if partial_ride {
+                    // A fixed world line cannot turn with the platform. Sample
+                    // its tangent at contact and take only the free component.
+                    // Airborne velocity already contains launch drift unless
+                    // this step's steering command replaced it.
+                    if surface.is_some() || steering.is_some() || self.state == JUMPING {
+                        let [x, z] = steering.unwrap_or_default();
+                        input.mover_axes.steer(&mut v, x + base[0], z + base[2]);
+                    }
+                } else {
+                    drift = translation;
+                    yaw = spin * carry_dt;
+                    v[0] += base[0];
+                    v[2] += base[2];
+                }
             }
             let arc = (surface.is_some() && yaw.is_finite() && yaw.abs() > 1e-8)
                 .then_some((v, carry_dt, yaw, drift));

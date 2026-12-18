@@ -901,7 +901,7 @@ impl LivePhysicsSimulator {
     // Sample the actual contact, not a cached index that may refer to a
     // different collider after streaming. Hinted floors have no velocity.
     fn takeoff_velocity(&self, support: Option<humanoid_motion::Floor>) -> [f64; 3] {
-        if self.free_motion || self.mover_velocity.is_some() || self.velocity_pending
+        if self.free_motion || !self.vertical_free() || self.velocity_pending
             || !matches!(self.motion.state, humanoid_motion::RUNNING | humanoid_motion::LANDED | humanoid_motion::FREEFALL)
         { return [0.; 3]; }
         let Some(floor) = support else { return [0.; 3] };
@@ -9388,6 +9388,32 @@ mod tests {
         assert_eq!(p.rewind.report()["replayed_steps"], 11);
         assert!((sim.state.center[0] - 5.1).abs() < 1e-6);
         assert!(!p.rewind.jumped);
+    }
+
+    #[test]
+    fn horizontal_line_inherits_only_free_platform_motion() {
+        use humanoid_motion::MoverAxes;
+        let mut sim = LivePhysicsSimulator::from_received(snapshot()).unwrap();
+        sim.state.center[1] = 0.5;
+        sim.state.grounded = true;
+        sim.floor_motion = Arc::new(HashMap::from([(0, SurfaceMotion {
+            linear: [12., 2., 3.], spin: [0.; 3], center: [0.; 3],
+        })]));
+        sim.set_mover_target(Some([6.,0.,0.]), MoverAxes::Line([1.,0.,0.])).unwrap();
+        for _ in 0..3 {
+            sim.step_once([0.;3], None, None).unwrap();
+            assert_eq!(sim.state.velocity, [6.,0.,3.]);
+        }
+        // Takeoff samples the current platform speed, not the last grounded one.
+        Arc::make_mut(&mut sim.floor_motion).get_mut(&0).unwrap().linear[2] = 5.;
+        assert!(sim.step_once([0.;3], Some(50.), None).unwrap());
+        assert!((sim.state.velocity[1] - (52. - sim.gravity * sim.stepper.step_seconds)).abs() < 1e-6);
+        for _ in 0..3 {
+            sim.step_once([0.;3], None, None).unwrap();
+            assert_eq!([sim.state.velocity[0],sim.state.velocity[2]], [6.,5.]);
+        }
+        sim.step_once([0.,0.,1.], None, None).unwrap();
+        assert_eq!([sim.state.velocity[0],sim.state.velocity[2]], [6.,15.]);
     }
 
     #[test]
