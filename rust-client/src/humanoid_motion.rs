@@ -418,6 +418,19 @@ impl Motion {
             }
         }
 
+        // Tilted constraints project some gravity horizontally. Use the same
+        // mean velocity for the foot cast, wall probe and integrated endpoint.
+        // Keep the other half of the velocity change for the final tangent.
+        let mut lateral_half = [0.; 2];
+        if !was_grounded && gravity > 0. && (acceleration[0] != 0. || acceleration[2] != 0.) {
+            let elapsed = ((v[1] - end_vy) / gravity).clamp(0., dt);
+            for (i, axis) in [0, 2].into_iter().enumerate() {
+                let initial = v[axis].clamp(-speed_limit, speed_limit);
+                let end = (initial + acceleration[axis] * elapsed).clamp(-speed_limit, speed_limit);
+                lateral_half[i] = (end - initial) * 0.5;
+                v[axis] = initial + lateral_half[i];
+            }
+        }
         let floor_along = |origin: Vec3, v: Vec3, end_vy: f64, dt: f64, fall: f64, reach: f64,
                            falling: bool, scratch: &mut Vec<u32>| {
             let feet = origin[1] - dims.root_half[1] - dims.leg;
@@ -587,12 +600,6 @@ impl Motion {
         } else {
             airborne_vy = Some(v[1]);
             v[1] = end_vy;
-            // Gravity along a tilted free axis has a horizontal component too.
-            if gravity > 0. && (acceleration[0] != 0. || acceleration[2] != 0.) {
-                let elapsed = ((incoming_y - end_vy) / gravity).clamp(0., dt);
-                v[0] += acceleration[0] * elapsed;
-                v[2] += acceleration[2] * elapsed;
-            }
             if !forced {
                 // Jumping lasts until the body rises out of its floor's range
                 // (~30 ms at JumpPower 50): real clients' Jumping and Freefall
@@ -688,6 +695,10 @@ impl Motion {
         let surface = if grounded { floor } else { None };
         let incoming = v;
         let (mut p, mut v, mut ride_arc) = horizontal(v, surface, None);
+        if airborne_vy.is_some() {
+            v[0] += lateral_half[0];
+            v[2] += lateral_half[1];
+        }
         let vy_move = airborne_vy.map_or(v[1], |vy0| (vy0 + v[1]) * 0.5);
         p[1] += vy_move * dt;
         if let Some(y) = target_y {
@@ -1489,6 +1500,31 @@ mod tests {
             m.step(&world, &r15(), &params(), &cmd, DT, &mut vec![]);
             for i in 0..3 {
                 assert!((m.velocity[i] - expected[i]).abs() < 1e-8, "{axes:?}: {:?}", m.velocity);
+            }
+        }
+    }
+
+    #[test]
+    fn tilted_mover_flight_is_independent_of_step_count() {
+        let world = CollisionWorld::new(Vec::new());
+        let duration = 0.25;
+        for axes in [MoverAxes::Plane([1.,1.,0.]), MoverAxes::Line([0.,1.,-1.])] {
+            let mut cmd = input([0.;3]);
+            cmd.mover_axes = axes.normalized().unwrap();
+            cmd.mover_velocity = Some([0.;3]);
+            let a = cmd.mover_axes.apply([0.,-params().gravity,0.], [0.;3]);
+            for steps in [1, 8, 60] {
+                let start = [0.,100.,0.];
+                let mut m = Motion::new(start, [0.;3], false);
+                for _ in 0..steps {
+                    m.step(&world, &r15(), &params(), &cmd, duration / steps as f64, &mut vec![]);
+                }
+                for i in 0..3 {
+                    let expected = start[i] + 0.5 * a[i] * duration * duration;
+                    assert!((m.position[i] - expected).abs() < 1e-8,
+                        "{axes:?}, {steps} steps: {:?} axis {i} expected {expected}", m.position);
+                    assert!((m.velocity[i] - a[i] * duration).abs() < 1e-8);
+                }
             }
         }
     }
