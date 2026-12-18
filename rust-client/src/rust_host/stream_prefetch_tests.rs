@@ -64,6 +64,46 @@ fn workspace_settings_prefer_received_values_then_typed_host_data_then_defaults(
 }
 
 #[test]
+fn workspace_host_physics_drives_motion_and_respects_overrides() {
+    let ctx = Rc::new(RefCell::new(world::World::from_snapshot(&json!({
+        "version":1, "sequence":1, "services":{"Workspace":"w"},
+        "client_api":{"workspaceSettings":{
+            "Gravity":60, "GlobalWind":{"$vector3":[3,0,-4]},
+            "AirDensity":0.01, "AirTurbulenceIntensity":0.25,
+            "FallHeightEnabled":false, "FallenPartsDestroyHeight":-120
+        }},
+        "nodes":[
+            {"id":"game","name":"game","class_name":"DataModel","parent":null,"properties":{}},
+            {"id":"w","name":"Workspace","class_name":"Workspace","parent":"game",
+             "properties":{"AirTurbulenceIntensity":0.5}}
+        ]
+    }), None).unwrap()));
+    let lua = Lua::new();
+    super::install_bindings(&lua, &ctx).unwrap();
+    lua.load(r#"
+        assert(workspace.Gravity==60 and workspace.AirTurbulenceIntensity==.5)
+        assert(not workspace.FallHeightEnabled and workspace.FallenPartsDestroyHeight==-120)
+        assert(workspace.GlobalWind==Vector3.new(3,0,-4))
+        assert(math.abs(workspace.AirDensity-.01)<1e-6)
+        local p=Instance.new("Part", workspace)
+        p.Position=Vector3.new(0,50,0)
+        workspace:StepPhysics(1/60)
+        assert(math.abs(p.AssemblyLinearVelocity.Y+1)<.001, tostring(p.AssemblyLinearVelocity))
+        workspace.Gravity=120
+        workspace:StepPhysics(1/60)
+        assert(math.abs(p.AssemblyLinearVelocity.Y+3)<.001, tostring(p.AssemblyLinearVelocity))
+    "#).exec().unwrap();
+    assert!(world::stored_property(&ctx,"w","GlobalWind").is_none());
+    ctx.borrow_mut().snapshot["client_api"]["workspaceSettings"] = json!({
+        "GlobalWind":[1,2,1e100], "AirDensity":-1, "FallHeightEnabled":0, "Gravity":0
+    });
+    lua.load(r#"
+        assert(workspace.Gravity==120 and workspace.FallHeightEnabled)
+        assert(workspace.GlobalWind==Vector3.zero and math.abs(workspace.AirDensity-.0012)<1e-7)
+    "#).exec().unwrap();
+}
+
+#[test]
 fn stream_prefetch_merges_destinations_and_cancels_under_pressure() {
     let q = Prefetch::default();
     let now = Instant::now();

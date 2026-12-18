@@ -5702,6 +5702,11 @@ fn get_property_from_node(world: &World, id: &str, key: &str, node: &Node) -> ml
                 });
         }
     }
+    if node.class_name == "Workspace" {
+        if let Some(value) = workspace_physics_setting(world, key) {
+            return Ok(value);
+        }
+    }
     // AnimationContent is the modern content property; AnimationId is the
     // legacy ContentId accessor, so each resolves through the other.
     if key == "AnimationId" {
@@ -6002,6 +6007,28 @@ fn computed_physics_property(key: &str) -> bool {
     )
 }
 
+// Physics reads the world without a Lua state. Resolve host snapshot values
+// after explicit properties and before constructor defaults in both stores.
+fn workspace_physics_setting(world: &World, key: &str) -> Option<Json> {
+    let raw = world.snapshot.get("client_api")?.get("workspaceSettings")?.get(key)?;
+    let finite = |v: &Json| v.as_f64().map(|v| v as f32).filter(|v| v.is_finite());
+    match key {
+        "FallHeightEnabled" => raw.as_bool().map(Json::Bool),
+        "FallenPartsDestroyHeight" => Some(json!(finite(raw)? as f64)),
+        "Gravity" | "AirDensity" | "AirTurbulenceIntensity" => {
+            let value = finite(raw)?;
+            (value >= 0.).then(|| json!(value as f64))
+        }
+        "GlobalWind" => {
+            let [x, y, z] = raw.get("$vector3").unwrap_or(raw).as_array()?.as_slice() else {
+                return None;
+            };
+            Some(json!({"$vector3":[finite(x)? as f64, finite(y)? as f64, finite(z)? as f64]}))
+        }
+        _ => None,
+    }
+}
+
 fn get_property_from_projected(
     world: &World,
     class_name: &str,
@@ -6056,6 +6083,11 @@ fn get_property_from_projected(
                         "property '{key}' unavailable in snapshot for {class_name} ({class_name})"
                     ))
                 });
+        }
+    }
+    if class_name == "Workspace" {
+        if let Some(value) = workspace_physics_setting(world, key) {
+            return Ok(value);
         }
     }
     if projected_complete {
