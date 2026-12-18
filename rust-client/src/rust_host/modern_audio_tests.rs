@@ -124,6 +124,17 @@ fn legacy_sound_loudness_tracks_real_audio_and_releases_samples() {
         assert(sound.PlaybackLoudness==0)
         sound:Resume()
         assert(sound.PlaybackLoudness>350)
+        sound.PlaybackRegion=NumberRange.new(.25,.5)
+        sound.PlaybackRegionsEnabled=true
+        assert(sound.PlaybackLoudness==0,"trimmed intro leaked into meter")
+        sound.LoopRegion=NumberRange.new(.25,.265625)
+        sound.Looped=true
+    "#).exec().unwrap();
+    super::super::step(&lua, &ctx, 0.015625).unwrap();
+    lua.load(r#"
+        assert(sound.TimePosition==.25)
+        assert(sound.PlaybackLoudness>350,"missing previous loop at seam")
+        assert(not pcall(function() sound.PlaybackLoudness=100 end))
         sound:Stop()
         assert(sound.PlaybackLoudness==0)
     "#).exec().unwrap();

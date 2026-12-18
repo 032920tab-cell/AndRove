@@ -36,7 +36,7 @@ pub(super) struct SoundMeter {
     pending: Option<Receiver<Option<audio_samples::Loaded>>>,
     pcm: Option<audio_samples::Pcm>,
     failed: bool,
-    last: Option<(usize, f64)>,
+    last: Option<([usize; 5], f64)>,
 }
 
 impl SoundMeter {
@@ -44,7 +44,8 @@ impl SoundMeter {
         std::mem::size_of::<Self>() + self.pcm.as_ref().map_or(0, |p| p.samples.capacity() * 2)
     }
 
-    pub(super) fn read(&mut self, lua: &Lua, uri: &str, time: f64) -> f64 {
+    pub(super) fn read(&mut self, lua: &Lua, uri: &str, time: f64,
+        play: [f64; 2], repeat: [f64; 2], loops: u64) -> f64 {
         if self.failed { return 0.; }
         if self.pcm.is_none() && self.pending.is_none() {
             match audio_samples::load(lua, uri, true) {
@@ -63,13 +64,17 @@ impl SoundMeter {
             self.failed = self.pcm.is_none();
         }
         let Some(pcm) = &self.pcm else { return 0. };
-        let end = (time * pcm.rate as f64) as usize;
-        if end == 0 || end > pcm.frames() { return 0.; }
-        if let Some((frame, level)) = self.last {
-            if frame == end { return level; }
+        let frame = |t: f64| (t * pcm.rate as f64) as usize;
+        let end = frame(time);
+        if time < play[0] || time > play[1] || end > pcm.frames() { return 0.; }
+        let [lo, hi] = repeat.map(|t| frame(t).min(pcm.frames()));
+        let wraps = if end >= lo && hi > lo { loops.min(1024) as usize } else { 0 };
+        let key = [end, frame(play[0]), lo, hi, wraps];
+        if let Some((previous, level)) = self.last {
+            if previous == key { return level; }
         }
-        let level = pcm.loudness(end);
-        self.last = Some((end, level));
+        let level = pcm.loudness(end, frame(play[0]), lo, hi, wraps);
+        self.last = Some((key, level));
         level
     }
 }

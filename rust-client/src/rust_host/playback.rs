@@ -2211,7 +2211,9 @@ fn sound_getter(lua: &Lua, ctx: &WorldRef, id: &str, key: &str) -> mlua::Result<
     if key == "PlaybackLoudness" {
         let s = &mut store.sounds[index];
         let level = if s.playing && s.speed > 0. && ctx.borrow().nodes.is_live(id) {
-            s.meter.get_or_insert_with(Default::default).read(lua, &s.asset, s.position)
+            let (play, repeat) = s.bounds();
+            s.meter.get_or_insert_with(Default::default)
+                .read(lua, &s.asset, s.position, play, repeat, s.loops)
         } else { 0. };
         return Ok(Some(Value::Number(level)));
     }
@@ -2334,7 +2336,7 @@ fn sound_setter(
     if world::is_a(ctx, id, "Sound")
         && matches!(
             key,
-            "IsLoaded" | "TimeLength" | "IsPlaying" | "isPlaying" | "IsPaused"
+            "IsLoaded" | "TimeLength" | "IsPlaying" | "isPlaying" | "IsPaused" | "PlaybackLoudness"
         )
     {
         return Err(err("Sound playback property is read-only"));
@@ -4038,7 +4040,7 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
     for key in ["PlaybackRegionsEnabled", "PlaybackRegion", "LoopRegion"] {
         world::register_keyed_setter(ctx, key, set_sound_region);
     }
-    for key in ["IsLoaded", "TimeLength", "IsPlaying", "isPlaying", "IsPaused"] {
+    for key in ["IsLoaded", "TimeLength", "IsPlaying", "isPlaying", "IsPaused", "PlaybackLoudness"] {
         world::register_keyed_setter(ctx, key, set_sound_readonly);
     }
     for class in ["Animator", "Humanoid", "AnimationController"] {

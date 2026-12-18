@@ -73,11 +73,28 @@ impl Pcm {
         self.samples.len() / self.layout.count_ones() as usize
     }
     // Average channel energy, not amplitude: opposite-phase stereo isn't silent.
-    pub(super) fn loudness(&self, end: usize) -> f64 {
+    pub(super) fn loudness(&self, end: usize, start: usize, lo: usize, hi: usize, wraps: usize) -> f64 {
         let width = self.layout.count_ones() as usize;
-        let window = &self.samples[end.saturating_sub(1024) * width..end * width];
-        let energy: i64 = window.iter().map(|&x| i64::from(x).pow(2)).sum();
-        (energy as f64 / window.len() as f64).sqrt() * (1000. / 32768.)
+        let energy = |end: usize, n: usize| self.samples[(end-n)*width..end*width]
+            .iter().map(|&x| i64::from(x).pow(2)).sum::<i64>();
+        let first = if wraps == 0 { start } else { lo };
+        let mut frames = (end - first).min(1024);
+        let mut sum = energy(end, frames);
+        if wraps > 0 && frames < 1024 {
+            // Count complete repetitions once, even for a one-frame loop.
+            // Before the first wrap the source also includes the intro.
+            let span = hi - lo;
+            let full = (wraps - 1).min((1024 - frames) / span);
+            if full > 0 {
+                sum += full as i64 * energy(hi, span);
+                frames += full * span;
+            }
+            let tail = (1024 - frames).min(if full + 1 == wraps { hi - start } else { span });
+            sum += energy(hi, tail);
+            frames += tail;
+        }
+        if frames == 0 { return 0.; }
+        (sum as f64 / (frames * width) as f64).sqrt() * (1000. / 32768.)
     }
     pub(super) fn channel(&self, pin: Option<&str>) -> Option<usize> {
         use symphonia::core::audio::Channels as C;
