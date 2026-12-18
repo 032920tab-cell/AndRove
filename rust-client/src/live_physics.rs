@@ -643,7 +643,8 @@ impl LivePhysicsSimulator {
     }
 
     fn has_water(&self) -> bool {
-        self.streamed_water.is_some() || self.surfaces.water.is_some() || matches!(self.replay_water, Some(Some(_)))
+        self.streamed_water.is_some() || self.surfaces.water.is_some() || !self.surfaces.pools.is_empty()
+            || matches!(self.replay_water, Some(Some(_)))
     }
 
     fn immersion(&mut self, position: [f64; 3], half: [f64; 3]) -> f64 {
@@ -2139,6 +2140,7 @@ pub(crate) struct ColliderMemo {
     terrain_ids: Vec<Arc<str>>,
     terrain_window: Option<([f64;3],f64)>,
     water_runs: Vec<Collider>,
+    pools: Vec<crate::rust_host::geometry::terrain_voxels::water::PoolMesh>,
     floor_materials: Vec<u16>,
     floor_grids: Vec<crate::rust_host::geometry::FloorGrid>,
     // Moving a container can change collision space without a part delta.
@@ -2297,6 +2299,7 @@ impl ColliderMemo {
     fn finish_world(&mut self, surfaces: Vec<Collider>) -> Arc<CollisionWorld> {
         let mut world = CollisionWorld::new(surfaces);
         world.floor_grids = std::mem::take(&mut self.floor_grids);
+        world.pools = std::mem::take(&mut self.pools);
         if !self.water_runs.is_empty() {
             world.water = Some(Box::new(CollisionWorld::new(std::mem::take(&mut self.water_runs))));
         }
@@ -3205,6 +3208,7 @@ fn received_surfaces_near(
 ) -> (Vec<Collider>, Option<u64>) {
     memo.terrain_window = None;
     memo.water_runs.clear();
+    memo.pools.clear();
     memo.floor_grids.clear();
     let materials = &mut memo.floor_materials;
     materials.clear();
@@ -3339,10 +3343,15 @@ fn received_surfaces_near(
                     Some((origin,rotation,read_node_vec3_with_default(view,&node,"Size")?))
                 });
                 if mesh && surface_material(&data["material"]) == 2048 {
-                    if let Some(tanks) = crate::rust_host::geometry::received_water_tanks(data,pose) {
-                        if tanks.len() <= (limit-start).saturating_sub(water_start) {
-                            memo.water_runs.extend(tanks.into_iter().filter_map(|(lo,hi)|
-                                Collider::from_aabb(Aabb::new(lo,hi).ok()?)));
+                    use crate::rust_host::geometry::{received_water_shell, terrain_voxels::water};
+                    if let Some(shell) = received_water_shell(data,pose) {
+                        if let Some(tanks) = water::shell_tanks(&shell) {
+                            if tanks.len() <= (limit-start).saturating_sub(water_start) {
+                                memo.water_runs.extend(tanks.into_iter().filter_map(|(lo,hi)|
+                                    Collider::from_aabb(Aabb::new(lo,hi).ok()?)));
+                            }
+                        } else if let Some(pool) = water::PoolMesh::from_shell(&shell) {
+                            memo.pools.push(pool);
                         }
                     }
                     return;
@@ -4073,7 +4082,7 @@ impl LocalPrediction {
     /// No character: after a while drop the collision geometry and the
     /// per-part memo (every part in the world), which only a body uses.
     fn release_colliders_while_bodiless(&mut self, now: f64) {
-        let has_geometry = self.geometry.len() != 0 || self.geometry.water.is_some();
+        let has_geometry = self.geometry.len() != 0 || self.geometry.water.is_some() || !self.geometry.pools.is_empty();
         let since = *self.bodiless_since.get_or_insert(now);
         if !(now - since >= BODILESS_RELEASE_SECONDS)
             || (self.collider_memo.parts.capacity() == 0
@@ -9654,6 +9663,34 @@ mod tests {
         rewind.advance(&mut sim,168,None,0.,|_,_|{}).unwrap();
         assert_eq!(sim.position(),[0.,5.,0.]);
         assert_eq!(sim.state.velocity,[0.;3]);
+    }
+
+    #[test]
+    fn sloping_water_shell_samples_the_submerged_volume_not_its_bounds() {
+        use serde_json::json;
+        let mut source = received_world(7.).to_snapshot();
+        let nodes = source["nodes"].as_array_mut().unwrap();
+        nodes.retain(|n| n["id"]!="1:7");
+        // Water from y=-2 to y=x+2, extruded between z=-4 and z=4.
+        nodes.push(json!({"id":"1:99","class_name":"Terrain","parent":"1:4","properties":{
+            "CollisionGeometry":{"kind":"triangle_mesh","material":2048,
+                "vertices":[[-4,-2,-4],[4,-2,-4],[4,6,-4],[-4,-2,4],[4,-2,4],[4,6,4]],
+                "triangles":[[0,2,1],[3,4,5],[0,1,4],[0,4,3],[1,2,5],[1,5,4],[2,0,3],[2,3,5]]}}}));
+        let world = rove_client_core::world::WorldStore::from_snapshot(&source).unwrap();
+        let mut p = LocalPrediction::default();
+        for t in [1.,1.02] {
+            p.advance(&world.view(),&test_parents(),"1:2",42,7,true,&[],t).unwrap().unwrap();
+        }
+        let sim = p.simulator.as_mut().unwrap();
+        assert_eq!(sim.humanoid_state(),humanoid_motion::SWIMMING);
+        assert_eq!(sim.surfaces.len(),0);
+        for (pos,expected) in [
+            ([0.,2.,0.],0.5), ([0.,3.,0.],0.125), ([0.,1.,0.],0.875),
+            ([-2.,3.,0.],0.), ([2.,1.,0.],1.), ([0.,2.,4.],0.25),
+        ] {
+            let fraction = sim.immersion(pos,[1.;3]);
+            assert!((fraction-expected).abs()<1e-9,"{pos:?}: {fraction}");
+        }
     }
 
     #[test]

@@ -1051,6 +1051,7 @@ pub(crate) struct CollisionWorld {
     pub(crate) floor_grids: Vec<crate::rust_host::geometry::FloorGrid>,
     // Kept out of solid queries, but replaced atomically with the terrain.
     pub(crate) water: Option<Box<CollisionWorld>>,
+    pub(crate) pools: Vec<crate::rust_host::geometry::terrain_voxels::water::PoolMesh>,
     colliders: Vec<Collider>,
     cell_keys: Vec<(i32, i32)>,
     packed: Vec<u32>,
@@ -1078,18 +1079,19 @@ fn grid_span(c: &Collider) -> (i64, i64, i64, i64) {
 
 impl CollisionWorld {
     pub(crate) fn immersion(&self, center: Vec3, half: Vec3, scratch: &mut Vec<u32>) -> f64 {
-        let Some(water) = &self.water else { return 0. };
         let lo = [0,1,2].map(|i| center[i] - half[i]);
         let hi = [0,1,2].map(|i| center[i] + half[i]);
+        let pools = self.pools.iter().map(|pool| pool.fraction(lo,hi)).sum::<f64>().min(1.);
+        let Some(water) = &self.water else { return pools };
         water.query(lo, hi, scratch);
         // Runs of a voxel grid are disjoint; query emits each run once.
-        scratch.iter().map(|&index| {
+        (pools + scratch.iter().map(|&index| {
             let c = water.collider(index);
             (0..3).map(|i| {
                 let extent = hi[i].min(c.maximum[i]) - lo[i].max(c.minimum[i]);
                 extent.max(0.) / (2. * half[i])
             }).product::<f64>()
-        }).sum::<f64>().min(1.)
+        }).sum::<f64>()).min(1.)
     }
 
     /// A small set already culled by a simulation's own broad phase. Keep

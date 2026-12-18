@@ -955,12 +955,11 @@ fn received_terrain_points(
     Some(points)
 }
 
-pub(crate) fn received_water_tanks(
+pub(crate) fn received_water_shell(
     data: &Json, pose: Option<([f64;3],[f64;9],[f64;3])>,
-) -> Option<Vec<([f64;3],[f64;3])>> {
+) -> Option<FixedGeometry> {
     let points = received_terrain_points(data, pose)?;
-    let shell = FixedGeometry::from_received_points(points,data)?;
-    terrain_voxels::water::shell_tanks(&shell)
+    FixedGeometry::from_received_points(points,data)
 }
 
 pub(crate) fn received_terrain_faces(

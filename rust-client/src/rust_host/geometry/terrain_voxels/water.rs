@@ -151,6 +151,82 @@ use super::snapshot::Snapshot;
 
 type Tank = ([f64; 3], [f64; 3]);
 
+#[derive(Debug)]
+pub(crate) struct PoolMesh {
+    low: [f64;3],
+    high: [f64;3],
+    faces: Vec<[[f64;3];3]>,
+}
+
+impl PoolMesh {
+    pub(crate) fn from_shell(shell: &FixedGeometry) -> Option<Self> {
+        if !shell.closed_shell() || shell.navigation_pieces().len() > 16_384 { return None; }
+        let mut edges = std::collections::HashSet::new();
+        let mut faces = Vec::new();
+        let mut low = [f64::INFINITY;3];
+        let mut high = [f64::NEG_INFINITY;3];
+        for (lo,hi,triangle) in shell.navigation_pieces() {
+            let face = triangle?;
+            for i in 0..3 {
+                low[i] = low[i].min(lo[i]);
+                high[i] = high[i].max(hi[i]);
+                // Closed edges alone don't guarantee consistent winding.
+                let key = |p: [f64;3]| p.map(|v| if v == 0. {0} else {v.to_bits()});
+                let (a,b) = (key(face[i]), key(face[(i+1)%3]));
+                if !edges.remove(&(b,a)) && !edges.insert((a,b)) { return None; }
+            }
+            let a = sub3(face[1],face[0]);
+            let b = sub3(face[2],face[0]);
+            if a[0]*b[2] != a[2]*b[0] { faces.push(face); }
+        }
+        if !edges.is_empty() || faces.is_empty() { return None; }
+        faces.sort_unstable_by(|a,b| min_x(a).total_cmp(&min_x(b)));
+        Some(Self { low, high, faces })
+    }
+
+    pub(crate) fn fraction(&self, lo: [f64;3], hi: [f64;3]) -> f64 {
+        if (0..3).any(|i| hi[i] <= self.low[i] || lo[i] >= self.high[i] || hi[i] <= lo[i]) {
+            return 0.;
+        }
+        // Vertical flux: integrate the signed height above the box bottom
+        // over each projected triangle, capped at the box top. The sides
+        // contribute zero, and opposite faces cancel in dry cavities.
+        let size = sub3(hi,lo);
+        let mut volume = 0.;
+        for face in &self.faces {
+            if min_x(face) >= hi[0] { break; }
+            if face.iter().all(|p| p[0] <= lo[0]) || face.iter().all(|p| p[1] <= lo[1])
+                || face.iter().all(|p| p[2] <= lo[2]) || face.iter().all(|p| p[2] >= hi[2]) { continue; }
+            let mut poly = [[0.;3];10];
+            for i in 0..3 { poly[i] = sub3(face[i],lo); }
+            let n = box_cut::Cut::clip(&mut poly,3,&[
+                ([-1.,0.,0.],0.),([1.,0.,0.],size[0]),([0.,0.,-1.],0.),([0.,0.,1.],size[2]),
+                ([0.,-1.,0.],0.)]);
+            if n < 3 { continue; }
+            let mut above = poly;
+            if poly[..n].iter().any(|p| p[1] > size[1]) {
+                let count = box_cut::Cut::clip(&mut above,n,&[([0.,-1.,0.],-size[1])]);
+                volume += signed_columns(&above[..count],Some(size[1]));
+            }
+            let count = box_cut::Cut::clip(&mut poly,n,&[([0.,1.,0.],size[1])]);
+            volume += signed_columns(&poly[..count],None);
+        }
+        (volume.abs() / (size[0]*size[1]*size[2])).min(1.)
+    }
+}
+
+fn min_x(t: &[[f64;3];3]) -> f64 { t[0][0].min(t[1][0]).min(t[2][0]) }
+
+fn signed_columns(poly: &[[f64;3]], cap: Option<f64>) -> f64 {
+    let Some((&p,rest)) = poly.split_first() else { return 0. };
+    rest.windows(2).map(|pair| {
+        let a = sub3(pair[0],p);
+        let b = sub3(pair[1],p);
+        let height = cap.unwrap_or((p[1]+pair[0][1]+pair[1][1])/3.);
+        (a[0]*b[2]-a[2]*b[0])*0.5*height
+    }).sum()
+}
+
 pub(crate) fn shell_tanks(shell: &FixedGeometry) -> Option<Vec<Tank>> {
     if !shell.closed_shell() { return None; }
     let mut cuts: [Vec<f64>; 3] = Default::default();
