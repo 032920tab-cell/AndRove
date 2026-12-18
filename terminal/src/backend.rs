@@ -713,14 +713,20 @@ fn add_join_outcome(report: &Value, public: &mut Value) {
         public["kick_message"] = json!(message.chars().take(600).collect::<String>());
     }
     let vm = &report["engine_runtime"];
-    let Some(ready) = vm["dashboard_ready_seen"].as_bool() else { return };
-    public["join_ready_seen"] = json!(ready);
-    if ready || report["ok"] != true || report["stopped_by_user"] == true
+    let ready = vm["dashboard_ready_seen"].as_bool();
+    if let Some(seen) = ready {
+        public["join_ready_seen"] = json!(seen);
+    }
+    if ready == Some(true) || report["ok"] != true || report["stopped_by_user"] == true
         || report["stage"] != "receive_duration_complete" || report["error"].is_string()
     {
         return;
     }
-    let (stage, message) = if report["schema_received"] == false && report["globals_received"] != true {
+    // An interactive worker needs positive evidence of readiness. Missing
+    // telemetry cannot prove which loading milestone the engine reached.
+    let (stage, message) = if ready.is_none() {
+        ("runtime", "Session ended without a readiness report from the game runtime.")
+    } else if report["schema_received"] == false && report["globals_received"] != true {
         ("schema", "Session ended before the world schema was installed.")
     } else if report["globals_received"] != true && report["world_packets_rejected"].as_u64().unwrap_or(0) > 0 {
         ("globals", "World packets were rejected before the initial world was loaded.")
@@ -920,6 +926,20 @@ mod tests {
             assert_eq!(public["world_packets_committed"], 0);
             assert_eq!(public["world_packets_rejected"], 3);
             assert!(public.get("world_packet_reject_reasons").is_none());
+        }
+    }
+
+    #[test]
+    fn missing_runtime_readiness_cannot_confirm_an_interactive_join() {
+        for engine in [Value::Null, json!({}), json!({"dashboard_ready_seen":"true"})] {
+            let report = json!({"ok":true,"stage":"receive_duration_complete",
+                "engine_runtime":engine,"globals_received":true,"initial_world_tag_received":true});
+            let mut public = report.clone();
+            add_join_outcome(&report, &mut public);
+            assert_eq!(public["ok"], false);
+            assert_eq!(public["stage"], "join_incomplete");
+            assert_eq!(public["load_stage"], "runtime");
+            assert!(public.get("join_ready_seen").is_none());
         }
     }
 
