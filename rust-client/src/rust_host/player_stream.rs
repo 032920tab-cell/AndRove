@@ -6,7 +6,15 @@ use mlua::{Lua, Value};
 use serde_json::Value as Json;
 use std::{rc::Rc, sync::Arc, time::Instant};
 
-const SETTINGS: &[(&str, &str)] = &[
+macro_rules! workspace_settings {
+    ($(($key:literal, $kind:literal)),* $(,)?) => {
+        pub(in crate::rust_host) const SETTINGS: &[(&str, &str, &str)] = &[
+            $(($key, $kind, concat!("property:", $key))),*
+        ];
+    };
+}
+
+workspace_settings! {
     ("AuthorityMode", "AuthorityMode"),
     ("NextGenerationPhysicsSolver", "RolloutState"),
     ("PredictiveStreamingMode", "PredictiveStreamingMode"),
@@ -22,10 +30,10 @@ const SETTINGS: &[(&str, &str)] = &[
     ("ReplicationFrequency", "ReplicationMode"),
     ("ReplicationThroughput", "ReplicationMode"),
     ("InsertPoint", "Vector3"),
-];
+}
 
 pub(super) fn install_settings(ctx: &WorldRef) {
-    for &(key, _) in SETTINGS {
+    for &(key, _, _) in SETTINGS {
         world::register_class_keyed_getter(ctx, "Workspace", key, setting);
     }
     world::register_class_keyed_getter(ctx, "Player", "FrustumStreaming", setting);
@@ -51,7 +59,7 @@ fn setting(lua: &Lua, ctx: &WorldRef, id: &str, key: &str) -> mlua::Result<Optio
             client_data::keyed_record(lua, ctx, "frustumStreaming", &uid.to_string()),
         )
     } else {
-        let Some(&(_, kind)) = SETTINGS.iter().find(|(name, _)| *name == key) else {
+        let Some(&(_, kind, _)) = SETTINGS.iter().find(|(name, _, _)| *name == key) else {
             return Ok(None);
         };
         (
@@ -76,6 +84,22 @@ fn setting(lua: &Lua, ctx: &WorldRef, id: &str, key: &str) -> mlua::Result<Optio
             None => None,
         },
     })
+}
+
+pub(in crate::rust_host) fn observed_setting(lua: &Lua, ctx: &WorldRef, id: &str, key: &str) -> Option<Json> {
+    use crate::rust_host::{compat_members, values};
+    // A stored value masks host updates, even when its topic is removed.
+    if world::stored_property(ctx, id, key).is_some() {
+        return None;
+    }
+    let value = match setting(lua, ctx, id, key).ok()? {
+        Some(value) => value,
+        None => {
+            let class = if key == "FrustumStreaming" { "Player" } else { "Workspace" };
+            values::from_json(lua, &compat_members::client_default(class, key)?).ok()?
+        }
+    };
+    values::to_json(lua, &value).ok()
 }
 
 fn radius(value: &Json) -> Option<i64> {

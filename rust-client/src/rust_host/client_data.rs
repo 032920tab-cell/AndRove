@@ -72,7 +72,9 @@ fn host_value(lua: &Lua, ctx: &world::WorldRef, id: &str, key: &str) -> Option<V
             let (owner, kind) = services::product_info::place_creator(lua, ctx, id).unwrap_or((0, "User"));
             Some(if key == "CreatorId" { owner.into() } else { kind.into() })
         }
-        _ => services::host_locale(lua, ctx, id, key).map(Value::String),
+        "LocaleId" | "RobloxLocaleId" | "SystemLocaleId" =>
+            services::host_locale(lua, ctx, id, key).map(Value::String),
+        _ => services::player_stream::observed_setting(lua, ctx, id, key),
     }
 }
 
@@ -93,6 +95,7 @@ fn observed_properties(
         ("Workspace", "FallenPartsDestroyHeight", "property:FallenPartsDestroyHeight", workspace),
         ("Workspace", "TouchesUseCollisionGroups", "property:TouchesUseCollisionGroups", workspace),
         ("DataModel", "CreatorId", "property:CreatorId", products),
+        ("Player", "FrustumStreaming", "property:FrustumStreaming", changed("frustumStreaming")),
         ("DataModel", "CreatorType", "property:CreatorType", products),
         ("Player", "PartyId", "property:PartyId", changed("partyId") || changed("initialPartyId")),
         ("Player", "LocaleId", "property:LocaleId", settings || changed("playerLocales")),
@@ -105,7 +108,9 @@ fn observed_properties(
         ("UserGameSettings", "Fullscreen", "property:Fullscreen", settings),
         ("UserGameSettings", "MasterVolume", "property:MasterVolume", settings),
     ];
-    let mut names: Vec<_> = fields.iter().filter(|f| f.3).map(|f| f.2).collect();
+    let fields = fields.into_iter().chain(services::player_stream::SETTINGS.iter()
+        .map(|&(key, _, signal)| ("Workspace", key, signal, workspace)));
+    let mut names: Vec<_> = fields.clone().filter(|f| f.3).map(|f| f.2).collect();
     if names.is_empty() {
         return Vec::new();
     }
@@ -167,6 +172,48 @@ fn notify_properties(
 }
 
 const SUBSCRIPTION_EVENT: &str = "UserSubscriptionStatusChanged";
+
+#[cfg(test)]
+#[test]
+fn streaming_patch_signals_compare_typed_values_and_defaults() {
+    use serde_json::json;
+    let mut vm = Runtime::new(json!({
+        "version":1,"sequence":0,"offline_sandbox":true,"initial_replication_complete":true,
+        "services":{"Workspace":"ws","Players":"players"},"local_player":"p",
+        "nodes":[
+            {"id":"game","class_name":"DataModel","name":"game"},
+            {"id":"ws","class_name":"Workspace","name":"Workspace","parent":"game",
+             "properties":{"StreamingTargetRadius":256}},
+            {"id":"players","class_name":"Players","name":"Players","parent":"game"},
+            {"id":"p","class_name":"Player","name":"Tester","parent":"players","properties":{"UserId":7}}
+        ]
+    }),32).unwrap();
+    let setup = vm.execute_control(r#"
+        counts = {0,0,0,0,0,0}
+        for i,key in {"StreamingEnabled","StreamingMinRadius","StreamOutBehavior","InsertPoint","StreamingTargetRadius","FrustumStreaming"} do
+            local object = if i == 6 then game.Players.LocalPlayer else workspace
+            object:GetPropertyChangedSignal(key):Connect(function() counts[i] += 1 end)
+        end
+        return true
+    "#.into(),500).unwrap();
+    assert_eq!(setup["values"], json!([true]));
+    let mut patch = json!({"workspaceSettings":{"StreamingEnabled":true,"StreamingMinRadius":128,
+        "StreamOutBehavior":"LowMemory","InsertPoint":[1,2,3],"StreamingTargetRadius":512},
+        "frustumStreaming":{"7":"Enabled"}});
+    let mut check = |patch, expected| {
+        vm.patch_client_data(patch).unwrap();
+        vm.step_frame().unwrap();
+        let reply = vm.execute_control("return table.concat(counts, ',')".into(),500).unwrap();
+        assert_eq!(reply["values"],json!([expected]));
+    };
+    check(patch.clone(),"1,1,1,1,0,1");
+    patch["workspaceSettings"]["StreamOutBehavior"] = json!(1);
+    patch["workspaceSettings"]["InsertPoint"] = json!({"$vector3":[1,2,3]});
+    patch["frustumStreaming"]["7"] = json!({"name":"Enabled","value":1});
+    check(patch,"1,1,1,1,0,1");
+    check(json!({"workspaceSettings":{"StreamingMinRadius":-1},"frustumStreaming":null}),"2,2,2,2,0,2");
+    check(json!({"workspaceSettings":null}),"2,2,2,2,0,2");
+}
 
 #[cfg(test)]
 #[test]

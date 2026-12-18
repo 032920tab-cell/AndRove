@@ -9283,7 +9283,7 @@ fn player_local_player(
 }
 
 #[path = "player_stream.rs"]
-mod player_stream;
+pub(super) mod player_stream;
 
 pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
     let queue = Rc::downgrade(&ctx.borrow().debris.queue);
