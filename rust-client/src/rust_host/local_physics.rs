@@ -1607,9 +1607,9 @@ fn refresh_sleepers(ctx: &world::WorldRef, state: &mut LocalPhysicsState, worksp
         && (!state.sleep_exclusions.is_empty() || w.nodes.class_count(&["NoCollisionConstraint"]) != 0)
     {
         let mut current = ExclusionPairs::new();
-        for id in w.nodes.class_ids_unordered(&["NoCollisionConstraint"]) {
-            if in_world_root(&w, &id, workspace) {
-                add_exclusion(ctx, &id, &mut current);
+        for id in w.nodes.live_class_ids("NoCollisionConstraint") {
+            if in_world_root(&w, id, workspace) {
+                add_exclusion(ctx, id, workspace, None, &mut current);
             }
         }
         let old = &state.sleep_exclusions;
@@ -1617,9 +1617,7 @@ fn refresh_sleepers(ctx: &world::WorldRef, state: &mut LocalPhysicsState, worksp
             if old.get(id) == current.get(id) || read_bool(ctx,id,"Anchored") != Some(false) {
                 continue;
             }
-            if let Some(key) = w.nodes.shared_id(id) {
-                changed.insert(key);
-            }
+            changed.insert(id.clone());
         }
         state.sleep_exclusions = current;
     }
@@ -3935,18 +3933,65 @@ struct MemberInit {
     can_collide: bool,
 }
 
-type ExclusionPairs = HashMap<String, HashSet<String>>;
+type ExclusionPairs = HashMap<Arc<str>, ExcludedPeers>;
 
-fn add_exclusion(ctx: &world::WorldRef, id: &str, pairs: &mut ExclusionPairs) {
+// A single rule needs no separate allocation. Promote only on the second
+// distinct peer, so duplicate constraints do not change sleep comparisons.
+#[derive(PartialEq, Eq)]
+enum ExcludedPeers {
+    One(Arc<str>),
+    Many(Box<HashSet<Arc<str>>>),
+}
+
+impl ExcludedPeers {
+    fn contains(&self, id: &str) -> bool {
+        match self {
+            Self::One(peer) => peer.as_ref() == id,
+            Self::Many(peers) => peers.contains(id),
+        }
+    }
+
+    fn link(pairs: &mut ExclusionPairs, part: Arc<str>, peer: Arc<str>) {
+        use std::collections::hash_map::Entry;
+        match pairs.entry(part) {
+            Entry::Vacant(slot) => { slot.insert(Self::One(peer)); }
+            Entry::Occupied(mut slot) => match slot.get_mut() {
+                Self::One(first) if *first != peer => {
+                    let peers = HashSet::from([first.clone(), peer]);
+                    slot.insert(Self::Many(Box::new(peers)));
+                }
+                Self::One(_) => {}
+                Self::Many(peers) => { peers.insert(peer); }
+            }
+        }
+    }
+}
+
+fn add_exclusion(ctx: &world::WorldRef, id: &str, root: &str, scan: Option<&WorkspaceScan>, pairs: &mut ExclusionPairs) {
     if read_bool(ctx, id, "Enabled") == Some(false) {
         return;
     }
-    let (Some(a), Some(b)) = (read_ref(ctx, id, "Part0"), read_ref(ctx, id, "Part1")) else {
+    let w = ctx.borrow();
+    let endpoint = |key| {
+        let value = joint_graph::property_in_world(&w, id, key).ok()?;
+        let part = value.get("$ref")?.as_str()?;
+        if let Some(scan) = scan {
+            return scan.parts.get(*scan.set.get(part)?).cloned();
+        }
+        // A hierarchy edit can invalidate the cached scan before sleepers refresh.
+        if !in_world_root(&w, part, root)
+            || !w.nodes.class_name(part).is_some_and(|cls| world::class_is_a_pub(cls, "BasePart"))
+        {
+            return None;
+        }
+        w.nodes.shared_id(part)
+    };
+    let (Some(a), Some(b)) = (endpoint("Part0"), endpoint("Part1")) else {
         return;
     };
     if a != b {
-        pairs.entry(a.clone()).or_default().insert(b.clone());
-        pairs.entry(b).or_default().insert(a);
+        ExcludedPeers::link(pairs, a.clone(), b.clone());
+        ExcludedPeers::link(pairs, b, a);
     }
 }
 
@@ -3960,7 +4005,7 @@ struct CollisionFilter {
 #[derive(Clone, Copy)]
 struct Excluded<'a> {
     id: &'a str,
-    pairs: Option<&'a HashSet<String>>,
+    pairs: Option<&'a ExcludedPeers>,
     groups: Option<&'a geometry::PhysicsGroups>,
 }
 
@@ -4236,7 +4281,7 @@ fn run_simulation(
                 movers_by_part.entry(target_part).or_default().push(spec);
             }
         } else if cls == "NoCollisionConstraint" {
-            add_exclusion(ctx, id, &mut no_collide.pairs);
+            add_exclusion(ctx, id, world_root_id, Some(&scan), &mut no_collide.pairs);
         } else if MECHANICAL_CONSTRAINT_CLASSES.contains(&cls) {
             if read_bool(ctx, id, "Enabled") != Some(false) {
                 let Some(joint) = JointInputs::read(ctx, id, cls, &scan) else { continue };
@@ -8524,13 +8569,28 @@ pub(crate) fn storage_bytes(lua: &Lua, ctx: &world::WorldRef) -> (usize, usize) 
     let mut parts = st.positions.capacity() * size_of::<(String, position::Record)>()
         + st.loads.capacity() * size_of::<(Arc<str>, loads::Reading)>()
         + st.sleeping_brakes.capacity() * size_of::<Arc<str>>()
+        + st.active_roots.capacity() * size_of::<String>()
+        + st.active_humanoids.capacity() * size_of::<(String, HumanoidController)>()
+        + st.local_owned_humanoids.capacity() * size_of::<String>()
+        + (st.suspended.capacity() + st.chain_parents.capacity()) * size_of::<(Arc<str>, Arc<str>)>()
+        + st.sleeping_groups.storage_bytes()
         + st.sleeping.capacity() * size_of::<(String, SleepingBody)>();
     if let Some(scan) = &st.scan {
         parts += scan.parts.capacity() * size_of::<Arc<str>>()
+            + (scan.humanoids.capacity() + scan.ancestors.capacity()) * size_of::<Arc<str>>()
+            + scan.characters.capacity() * size_of::<(Arc<str>, CharacterId)>()
+            + scan.terrain.capacity() * size_of::<usize>()
             + scan.set.capacity() * size_of::<(Arc<str>, usize)>()
             + scan.controls.capacity() * size_of::<(Arc<str>, &str)>();
     }
     let mut collision = st.surfaces.rows.capacity() * size_of::<SurfaceProps>()
+        + st.pending_departures.capacity() * size_of::<TouchPair>()
+        + st.active_touches.capacity() * size_of::<(String, ContactSample)>()
+        + st.sleep_exclusions.capacity() * size_of::<(Arc<str>, ExcludedPeers)>()
+        + st.sleep_exclusions.values().map(|peers| match peers {
+            ExcludedPeers::One(_) => 0,
+            ExcludedPeers::Many(set) => size_of::<HashSet<Arc<str>>>() + set.capacity() * size_of::<Arc<str>>(),
+        }).sum::<usize>()
         + st.surfaces.index.capacity() * size_of::<([u64; 6], u32)>()
         + st.active_touches.values().map(|s| s.pairs.len() * size_of::<TouchPair>()
             + s.controller_contacts.capacity() * size_of::<physics_walk::ControllerContact>()).sum::<usize>();
@@ -8539,6 +8599,8 @@ pub(crate) fn storage_bytes(lua: &Lua, ctx: &world::WorldRef) -> (usize, usize) 
             + scene.slots.capacity() * size_of::<SlotIndex>()
             + scene.pinned.capacity() * size_of::<usize>();
         collision += scene.fixed.capacity() * size_of::<StaticCollider>()
+            + scene.sparse.capacity() * size_of::<Arc<str>>()
+            + scene.terrain_slots.capacity() * size_of::<(Arc<str>, u8, ColliderSurface)>()
             + scene.blocks.capacity() * size_of::<Aabb3>()
             + scene.triggers.capacity() * size_of::<(u32, u32)>()
             + scene.meshes.try_borrow().map_or(0, |m| m.storage_bytes())
@@ -14211,6 +14273,48 @@ mod tests {
             a:Destroy()
             assert(#floor:GetTouchingParts() == 0 and #a:GetTouchingParts() == 0)
         "#).exec().unwrap();
+    }
+
+    #[test]
+    fn exclusion_storage_shares_single_peers_and_accounts_for_fanout() {
+        let (lua, ctx, _) = setup_world(Vec::new());
+        lua.load(r#"
+            workspace.Gravity=0
+            local function part(x)
+                local p=Instance.new("Part",workspace)
+                p.Position=Vector3.new(x,30,0)
+                return p
+            end
+            a,b,c=part(0),part(10),part(20)
+            local function rule(x,y)
+                local r=Instance.new("NoCollisionConstraint",workspace)
+                r.Part0=x; r.Part1=y
+                return r
+            end
+            ab=rule(a,b); duplicate=rule(b,a); ac=rule(a,c)
+            workspace:StepPhysics(.01)
+        "#).exec().unwrap();
+        let state = ensure_state(&lua);
+        {
+            let st = state.borrow();
+            let pairs = &st.sleep_exclusions;
+            assert_eq!(pairs.len(), 3);
+            let (a, peers) = pairs.iter().find(|(_, p)| matches!(p, ExcludedPeers::Many(_))).unwrap();
+            assert!(matches!(peers, ExcludedPeers::Many(set) if set.len() == 2));
+            for (id, peer) in pairs.iter().filter(|(id, _)| *id != a) {
+                assert!(peers.contains(id));
+                assert!(matches!(peer, ExcludedPeers::One(key) if Arc::ptr_eq(key, a)));
+            }
+        }
+        let before = storage_bytes(&lua, &ctx).1;
+        lua.load("ac.Enabled=false; workspace:StepPhysics(.01)").exec().unwrap();
+        let st = state.borrow();
+        assert_eq!(st.sleep_exclusions.len(), 2);
+        assert!(st.sleep_exclusions.values().all(|p| matches!(p, ExcludedPeers::One(_))));
+        assert!(storage_bytes(&lua, &ctx).1 < before);
+        drop(st);
+        lua.load("b.Parent=nil; workspace:StepPhysics(.01)").exec().unwrap();
+        assert!(state.borrow().sleep_exclusions.is_empty());
     }
 
     #[test]

@@ -188,7 +188,7 @@ mod tests {
     #[test]
     fn moving_trace_ignores_unrelated_exclusions_but_checks_welded_members() {
         let mut filter = CollisionFilter::default();
-        filter.pairs.entry("child".into()).or_default().insert("wall".into());
+        ExcludedPeers::link(&mut filter.pairs, "child".into(), "wall".into());
         let mut bodies = [body(0, [0.; 3])];
         assert!(!filter.needs_moving_trace(&bodies));
         for id in ["part-000", "child"] {

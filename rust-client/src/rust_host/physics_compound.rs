@@ -1630,6 +1630,13 @@ pub(super) struct SleepingGroups {
 }
 
 impl SleepingGroups {
+    pub(super) fn storage_bytes(&self) -> usize {
+        use std::mem::size_of;
+        self.members.capacity() * size_of::<(Arc<str>, Box<[Arc<str>]>)>()
+            + (self.members.values().map(|parts| parts.len()).sum::<usize>()
+                + self.mounts.get().map_or(0, |mounts| mounts.capacity())) * size_of::<Arc<str>>()
+    }
+
     pub(super) fn disturb(
         &mut self,
         ctx: &world::WorldRef,
