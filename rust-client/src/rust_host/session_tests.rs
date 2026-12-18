@@ -1,6 +1,40 @@
 use super::*;
 
 #[test]
+fn idle_wake_tracks_actor_timers_across_cancellation_and_removal() {
+    use super::super::{actors, shared_tables::SharedTableRegistry};
+    let mut session = Session::new();
+    let init = command(&mut session, json!({"op":"init","memory_mb":32,"snapshot":{
+        "version":1,"sequence":0,"nodes":[
+            {"id":"game","class_name":"DataModel","name":"game"},
+            {"id":"ws","class_name":"Workspace","name":"Workspace","parent":"game"},
+            {"id":"a","class_name":"Actor","name":"First","parent":"ws"},
+            {"id":"b","class_name":"Actor","name":"Second","parent":"ws"}
+        ]}}));
+    assert_eq!(init["ok"], true, "{init}");
+    let vm = session.vm.as_ref().unwrap();
+    let pool = vm.lua.app_data_ref::<SharedTableRegistry>().unwrap().clone();
+    for id in ["a", "b"] {
+        actors::ensure_actor(&vm.lua, &vm.world, &pool, id).unwrap();
+    }
+    let run = |id, source: &str| {
+        actors::with_actor(&vm.lua, id, |lua, _, _| lua.load(source).exec()).unwrap().unwrap();
+    };
+    let start = Instant::now();
+    let cutoff = start + Duration::from_secs(3);
+    vm.lua.load("task.delay(60, function() end)").exec().unwrap();
+    let wake = || session.next_timer_wake(cutoff).unwrap().duration_since(start).as_secs();
+    assert_eq!(wake(), 60);
+    run("a", "task.delay(1, function() end); timer=task.delay(10, function() end)");
+    run("b", "task.delay(25, function() end)");
+    assert_eq!(wake(), 10);
+    run("a", "task.cancel(timer)");
+    assert_eq!(wake(), 25);
+    world::destroy_instance(&vm.lua, &vm.world, "b").unwrap();
+    assert_eq!(wake(), 60);
+}
+
+#[test]
 fn idle_timer_tracks_cleanup_independently_of_short_task_waits() {
     let mut session = Session::new();
     let init = command(&mut session, json!({"op":"init","memory_mb":32,"snapshot":{

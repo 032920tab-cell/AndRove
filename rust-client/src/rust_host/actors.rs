@@ -2083,6 +2083,17 @@ pub(super) fn has_live_vms(root_lua: &Lua) -> bool {
     runtime_ref(root_lua).is_ok_and(|runtime| !runtime.borrow().actors.is_empty())
 }
 
+/// Inspect only existing schedulers. A removed Actor may remain in the
+/// runtime map until the next frame, but cannot run its timers anymore.
+pub(super) fn next_timer_wake(root_lua: &Lua, world: &world::World, cutoff: Instant) -> Option<Instant> {
+    let runtime = root_lua.app_data_ref::<RuntimeRef>()?;
+    let runtime = runtime.borrow();
+    runtime.actors.iter().filter_map(|(id, actor)| {
+        let due = scheduler::next_wake_at(&actor.borrow().scheduler, cutoff)?;
+        world.nodes.is_live(id).then_some(due)
+    }).min()
+}
+
 /// Total bytes currently used by isolated Actor Lua states.
 pub fn memory_used(root_lua: &Lua) -> usize {
     runtime_ref(root_lua)
