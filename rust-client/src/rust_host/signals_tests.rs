@@ -79,11 +79,13 @@ fn timeline_interest_tracks_large_sets_across_resizes() -> mlua::Result<()> {
     remove("DidLoop")?;
     for i in 0..500 { remove(&format!("marker:{i}"))?; }
     check(true, false);
+    assert!(!signals::timeline_interest(&lua, &world, "track").markers);
     remove("KeyframeReached")?;
     check(false, false);
     add("DidLoop")?;
     check(false, true);
     add("marker:step")?;
+    assert!(signals::timeline_interest(&lua, &world, "track").markers);
     for i in 0..32 { remove(&format!("prop:{i}"))?; }
     check(true, true);
     remove("marker:step")?;

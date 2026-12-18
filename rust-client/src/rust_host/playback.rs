@@ -2706,6 +2706,7 @@ fn fire_animation_frames(
                                 if !blend.selection_audible(index,at) { return Ok(()); }
                                 if blend.nested_event(window,at).is_some_and(|e| !e.1) { return Ok(()); }
                                 if pending.len() + *work >= 100_000 {
+                                    *work = 100_001;
                                     return Err(err("animation timeline event budget exceeded"));
                                 }
                                 pending.push((at,frame));
@@ -2778,7 +2779,8 @@ fn visit_graph_input<'a>(
         if !forward && start == 0. { start = duration; }
         let mut remaining = ((to - from) * rate).abs();
         if remaining / duration > 256. {
-            return Err(err("animation input loop budget exceeded"));
+            // Only event traversal is capped. The graph clock is stepped separately.
+            return Ok(());
         }
         let mut include = include_start;
         loop {
@@ -2812,7 +2814,7 @@ fn fire_animation_frame(
             return Err(err("animation timeline event budget exceeded"));
         }
         if let Some(name) = frame.name.as_deref() {
-            if name != "Keyframe" {
+            if name != "Keyframe" && super::signals::has_signal_key(lua, ctx, &t.id, "KeyframeReached") {
                 playback_event(
                     lua,
                     ctx,
@@ -2822,7 +2824,8 @@ fn fire_animation_frame(
                 )?;
             }
         }
-        {
+        if !frame.markers().is_empty() && super::signals::timeline_interest(lua, ctx, &t.id).markers {
+            let mut key = String::from("marker:");
             for marker in frame.markers() {
                 *work += 1;
                 if *work > 100_000 {
@@ -2832,11 +2835,14 @@ fn fire_animation_frame(
                     marker.get("name").and_then(Json::as_str),
                     marker.get("value").and_then(Json::as_str),
                 ) {
+                    key.truncate("marker:".len());
+                    key.push_str(name);
+                    if !super::signals::has_signal_key(lua, ctx, &t.id, &key) { continue; }
                     playback_event(
                         lua,
                         ctx,
                         &t.id,
-                        &format!("marker:{name}"),
+                        &key,
                         vec![Value::String(lua.create_string(value)?)],
                     )?;
                 }
@@ -4500,6 +4506,7 @@ fn advance_tracks(
             t.finish(lua)?;
             finish_track!();
         }
+        let interest = super::signals::timeline_interest(lua, &t.world, &t.id);
         let mut segments = 0;
         while t.playing {
             segments += 1;
@@ -4517,23 +4524,17 @@ fn advance_tracks(
                 amount = g.step_nodes(t.position,if forward {amount} else {-amount},t.parameters.as_deref(),clips).abs();
             }
             let end = t.position + if forward { amount } else { -amount };
-            if fire_animation_frames(
-                lua,
-                ctx,
-                &t,
-                clip,
-                clips,
-                length,
-                t.position,
-                end,
-                forward,
-                t.start_pending,
-                &mut animation_work,
-            )
-            .is_err()
-            {
-                t.finish(lua)?;
-                break;
+            if interest.frames && animation_work < 100_000 {
+                let result = fire_animation_frames(
+                    lua, ctx, &t, clip, clips, length, t.position, end, forward,
+                    t.start_pending, &mut animation_work,
+                );
+                // As for plain clips, exhausting the shared event budget
+                // must not stop this graph or any subsequent track.
+                if result.is_err() && animation_work <= 100_000 {
+                    t.finish(lua)?;
+                    break;
+                }
             }
             t.start_pending = false;
             t.position = end;
@@ -4554,7 +4555,9 @@ fn advance_tracks(
                 t.finish(lua)?;
                 break;
             }
-            playback_event(lua, ctx, &t.id, "DidLoop", vec![])?;
+            if interest.loops {
+                playback_event(lua, ctx, &t.id, "DidLoop", vec![])?;
+            }
             t.position = if forward { 0. } else { length };
             t.wrapped = true;
             if let Some(g) = &t.graph_source {

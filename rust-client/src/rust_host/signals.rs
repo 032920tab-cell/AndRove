@@ -639,6 +639,7 @@ fn frame_signal(name: &str) -> bool {
 pub(super) struct TimelineInterest {
     pub loops: bool,
     pub frames: bool,
+    pub markers: bool,
 }
 
 pub(super) fn timeline_interest(lua: &Lua, ctx: &WorldRef, id: &str) -> TimelineInterest {
@@ -646,12 +647,17 @@ pub(super) fn timeline_interest(lua: &Lua, ctx: &WorldRef, id: &str) -> Timeline
     let state = hub.borrow();
     state.keyed_instances.get(&ClosedKeyRef(world_key(ctx), id))
         .map(|entry| {
-            if let InstanceSignals::Large { frames, loops, .. } = entry {
-                return TimelineInterest { frames: *frames != 0, loops: *loops };
+            if let InstanceSignals::Large { frames, loops, names } = entry {
+                return TimelineInterest {
+                    frames: *frames != 0,
+                    loops: *loops,
+                    markers: *frames > 1 || (*frames == 1 && !names.contains("KeyframeReached")),
+                };
             }
             let mut interest = TimelineInterest::default();
             entry.visit(|name| {
                 interest.frames |= frame_signal(name);
+                interest.markers |= name.starts_with("marker:");
                 interest.loops |= name.as_ref() == "DidLoop";
             });
             interest

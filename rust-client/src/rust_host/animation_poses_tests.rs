@@ -206,6 +206,28 @@ fn animation_player_drives_and_releases_joint_and_bone_poses() {
 }
 
 #[test]
+fn blend_event_budget_never_stops_the_graph_clock() {
+    for watch in ["", "movement.KeyframeReached:Connect(function() end)",
+        "movement:GetMarkerReachedSignal('other'):Connect(function() end)"] {
+        let (lua, ctx) = setup();
+        start_blend(&lua);
+        step(&lua, &ctx, 0.);
+        for name in ["Idle", "Walk", "Run"] {
+            let mut data = clip(4.);
+            data["keyframes"][0]["markers"] = Json::Array(vec![json!({"name":"noise","value":"x"}); 600]);
+            complete(&lua, name, data);
+        }
+        lua.load("movement.Looped=true; movement:AdjustSpeed(400)").exec().unwrap();
+        lua.load(watch).exec().unwrap();
+        step(&lua, &ctx, 1.00125);
+        lua.load(r#"
+            assert(movement.IsPlaying, "event overflow stopped graph")
+            assert(math.abs(movement.TimePosition - .5) < .001, tostring(movement.TimePosition))
+        "#).exec().unwrap();
+    }
+}
+
+#[test]
 fn blend_graph_samples_adjacent_motion_and_extrapolates_position() {
     let (lua,ctx)=setup();
     start_blend(&lua);
