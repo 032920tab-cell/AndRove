@@ -7,6 +7,40 @@ use std::collections::BTreeMap;
 const SIGNAL: &str = "$CollisionSummaries";
 const MAX_PATCHES: usize = 16_384;
 
+#[cfg(test)]
+#[test]
+fn last_collision_patch_reaches_both_subscribers() {
+    use crate::rust_host::scheduler;
+    let (lua, ctx, sched) = super::tests::setup_world(Vec::new());
+    lua.load(r#"
+        a = Instance.new("Part",workspace)
+        b = Instance.new("Part",workspace)
+        c = Instance.new("Part",workspace)
+        a:BindToCollisionSummaries(function(rows) left = rows end)
+        b:BindToCollisionSummaries(function(rows) right = rows end)
+    "#).exec().unwrap();
+    let id = |key: &str| world::instance_id(&lua.globals().get::<Value>(key).unwrap()).unwrap();
+    let (a,b,c) = (id("a"),id("b"),id("c"));
+    let mut frame = Frame::new(&lua, &ctx, &id("workspace")).unwrap();
+    let still = Motion { center: [0.;3], linear: [0.;3], angular: [0.;3] };
+    let moving = Motion { linear: [1.,0.,0.], ..still };
+    let face = Face { point: [0.;3], normal: [1.,0.,0.], area: 1., length: 0. };
+    // Repeated support samples collapse into one row during delivery.
+    for _ in 1..MAX_PATCHES {
+        frame.pair(&a, &c, still, still, face);
+    }
+    frame.pair(&a, &b, still, moving, face);
+    frame.flush(&lua).unwrap();
+    let report = scheduler::step(&lua, &sched, std::time::Instant::now(), std::time::Duration::from_millis(50));
+    assert!(report.errors.is_empty());
+    lua.load(r#"
+        assert(#left == 2 and left[2].Part1 == b)
+        assert(right and #right == 1 and right[1].Part1 == a, "lost reciprocal patch")
+        assert(right[1].Normal == -left[2].Normal)
+        assert(right[1].RelativeVelocity == -left[2].RelativeVelocity)
+    "#).exec().unwrap();
+}
+
 pub(super) fn bind(
     lua: &Lua,
     ctx: &world::WorldRef,
@@ -45,8 +79,8 @@ fn in_workspace(ctx: &world::WorldRef, part: &str) -> bool {
 }
 
 struct Patch {
-    part: String,
-    other: String,
+    part: Arc<str>,
+    other: Arc<str>,
     time: f64,
     point: [f64; 3],
     normal: [f64; 3],
@@ -190,39 +224,22 @@ impl Frame {
     pub(super) fn rollback(&mut self, mark: usize) {
         self.patches.truncate(mark);
     }
-    fn push(&mut self, a: &str, b: &str, face: Face, relative: [f64; 3]) {
-        if self.patches.len() >= MAX_PATCHES {
+    pub(super) fn pair(&mut self, a: &str, b: &str, ma: Motion, mb: Motion, face: Face) {
+        if self.patches.len() >= MAX_PATCHES || (!self.watched.contains(a) && !self.watched.contains(b)) {
             return;
         }
+        // Reserve one slot per physical patch, independent of subscriber count.
+        let w = self.ctx.borrow();
+        let (Some(part), Some(other)) = (w.nodes.shared_id(a), w.nodes.shared_id(b)) else { return };
         self.patches.push(Patch {
-            part: a.to_owned(),
-            other: b.to_owned(),
+            part,
+            other,
             time: self.time,
             point: face.point,
             normal: face.normal,
-            relative,
+            relative: sub3(mb.at(face.point), ma.at(face.point)),
             area: face.area,
         });
-    }
-    pub(super) fn pair(&mut self, a: &str, b: &str, ma: Motion, mb: Motion, face: Face) {
-        if !self.watched.contains(a) && !self.watched.contains(b) {
-            return;
-        }
-        let relative = sub3(mb.at(face.point), ma.at(face.point));
-        if self.watched.contains(a) {
-            self.push(a, b, face, relative);
-        }
-        if self.watched.contains(b) {
-            self.push(
-                b,
-                a,
-                Face {
-                    normal: scale3(face.normal, -1.),
-                    ..face
-                },
-                scale3(relative, -1.),
-            );
-        }
     }
     // Controller sweeps discover the hit after integration. Move the patch
     // and both velocity origins back to the same instant before reporting.
@@ -279,20 +296,23 @@ impl Frame {
         // Independent flights may visit the same support in body order.
         // Keep simultaneous rows stable, then deduplicate only at that instant.
         self.patches.sort_by(|a, b| a.time.total_cmp(&b.time));
-        let mut by_part = BTreeMap::<String, Vec<Patch>>::new();
-        for mut p in self.patches {
-            let key = std::mem::take(&mut p.part);
-            let group = by_part.entry(key).or_default();
-            // A walking foot may see the same face in both probe and support.
-            if group
-                .iter()
-                .rev()
-                .take_while(|r| r.time == p.time)
-                .any(|r| r.other == p.other && r.normal == p.normal && r.point == p.point)
-            {
-                continue;
+        let mut by_part = BTreeMap::<&str, Vec<(&Patch, &str, f64)>>::new();
+        for p in &self.patches {
+            for (part, other, sign) in [
+                (p.part.as_ref(), p.other.as_ref(), 1.),
+                (p.other.as_ref(), p.part.as_ref(), -1.),
+            ] {
+                if !self.watched.contains(part) { continue; }
+                let group = by_part.entry(part).or_default();
+                // A probe and support can report the same patch in opposite orders.
+                if group.iter().rev().take_while(|(r, _, _)| r.time == p.time)
+                    .any(|(r, peer, side)| *peer == other && r.point == p.point
+                        && scale3(r.normal, *side) == scale3(p.normal, sign))
+                {
+                    continue;
+                }
+                group.push((p, other, sign));
             }
-            group.push(p);
         }
         let vec = |v: [f64; 3]| Vector::new(v[0] as f32, v[1] as f32, v[2] as f32);
         for (id, items) in by_part {
@@ -304,17 +324,17 @@ impl Frame {
             let part = world::instance(lua, &self.ctx, &id)?;
             let batch = lua.create_table_with_capacity(items.len(), 0)?;
             let mut i = 0;
-            for p in items {
-                if !self.ctx.borrow().nodes.is_live(&p.other) {
+            for (p, other, sign) in items {
+                if !self.ctx.borrow().nodes.is_live(other) {
                     continue;
                 }
                 let row = lua.create_table_with_capacity(0, 7)?;
                 row.raw_set("Time", p.time)?;
                 row.raw_set("Part0", part.clone())?;
-                row.raw_set("Part1", world::instance(lua, &self.ctx, &p.other)?)?;
+                row.raw_set("Part1", world::instance(lua, &self.ctx, other)?)?;
                 row.raw_set("Point", vec(p.point))?;
-                row.raw_set("Normal", vec(p.normal))?;
-                row.raw_set("RelativeVelocity", vec(p.relative))?;
+                row.raw_set("Normal", vec(scale3(p.normal, sign)))?;
+                row.raw_set("RelativeVelocity", vec(scale3(p.relative, sign)))?;
                 row.raw_set("Area", p.area)?;
                 i += 1;
                 batch.raw_set(i, row)?;
