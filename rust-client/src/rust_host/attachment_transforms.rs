@@ -264,13 +264,31 @@ fn received_property(node: &world::Node, key: &str) -> Option<Json> {
     }
 }
 
+// Rotation math uses a complete frame, but its translation is irrelevant.
+// Supply a temporary origin only during composition, never on a public read.
+fn rotation_workspace(raw: &mut Json) -> mlua::Result<bool> {
+    let fields = raw.get_mut("$cframe").and_then(Json::as_object_mut)
+        .ok_or_else(|| err("invalid attachment CFrame"))?;
+    if fields.contains_key("position") {
+        return Ok(false);
+    }
+    fields.insert("position".into(), json!([0., 0., 0.]));
+    Ok(true)
+}
+
+fn finish_components(mut raw: Json, missing_position: bool) -> mlua::Result<Json> {
+    validate_frame(&raw)?;
+    if missing_position {
+        raw["$cframe"].as_object_mut().unwrap().remove("position");
+    }
+    Ok(raw)
+}
+
 // Only component receipts need a canonical pose. Axes are relative operations,
 // so retaining just the latest value of each axis would lose earlier rotations.
 fn received_frame(node: &world::Node) -> mlua::Result<Json> {
     if let Some(state) = node.properties.get(RECEIVED_POSE) {
-        let raw = &state["frame"];
-        validate_frame(raw)?;
-        return Ok(raw.clone());
+        return Ok(state["frame"].clone());
     }
     let original = received_property(node, "CFrame");
     let mut raw = original.clone().unwrap_or_else(|| json!({"$cframe":{}}));
@@ -283,6 +301,7 @@ fn received_frame(node: &world::Node) -> mlua::Result<Json> {
             raw = json!({"$cframe":{"position":[0.0,0.0,0.0],"rotation":[1.0,0.0,0.0,0.0,1.0,0.0,0.0,0.0,1.0]}});
         }
     }
+    let missing_position = rotation_workspace(&mut raw)?;
     let base = received_revision(node, "CFrame");
     let axis_revision = received_revision(node, "Axis");
     let secondary_revision = received_revision(node, "SecondaryAxis");
@@ -324,8 +343,7 @@ fn received_frame(node: &world::Node) -> mlua::Result<Json> {
             raw = prepare_local(&raw, key, &value)?;
         }
     }
-    validate_frame(&raw)?;
-    Ok(raw)
+    finish_components(raw, missing_position)
 }
 
 pub(crate) fn attachment_frame(node: &world::Node) -> mlua::Result<Json> {
@@ -333,7 +351,11 @@ pub(crate) fn attachment_frame(node: &world::Node) -> mlua::Result<Json> {
         validate_frame(raw)?;
         return Ok(raw.clone());
     }
-    received_frame(node)
+    let raw = received_frame(node)?;
+    if raw["$cframe"].get("position").is_none() {
+        return Err(err("attachment position is unavailable"));
+    }
+    Ok(raw)
 }
 pub(crate) fn clear_received_attachment_overrides(
     node: &mut world::Node,
@@ -372,6 +394,8 @@ pub(crate) fn clear_received_attachment_overrides(
             node.properties.remove(RECEIVED_POSE);
         } else {
             let mut raw = received_frame(node).unwrap_or_else(|_| json!({"$cframe":{}}));
+            let missing_position = !fields.contains_key("Position")
+                && rotation_workspace(&mut raw).map_err(|e| e.to_string())?;
             for key in LOCAL.into_iter().skip(1) {
                 if pair.is_some() && matches!(key, "Axis" | "SecondaryAxis") {
                     continue;
@@ -395,6 +419,7 @@ pub(crate) fn clear_received_attachment_overrides(
             if let Some((x, y)) = pair {
                 raw = received_axes(&raw, x, y).map_err(|e| e.to_string())?;
             }
+            let raw = finish_components(raw, missing_position).map_err(|e| e.to_string())?;
             node.properties.insert(
                 RECEIVED_POSE.into(),
                 json!({"frame":raw,"revision":sequence}),

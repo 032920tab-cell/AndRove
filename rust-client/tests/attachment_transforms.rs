@@ -219,6 +219,35 @@ fn complete_axis_pair_supplies_missing_attachment_rotation() {
 }
 
 #[test]
+fn rotation_before_position_retains_axis_history_without_exposing_an_origin() {
+    let orientation = json!({"Orientation":{"$vector3":[0,90,0]}});
+    let axes = json!({"Axis":{"$vector3":[0,0,-1]},"SecondaryAxis":{"$vector3":[0,1,0]}});
+    for initial in [orientation, axes] {
+        for snapshot in [false, true] {
+            let mut r = received(if snapshot { initial.clone() } else { json!({}) }, "part");
+            if !snapshot {
+                let result = update(&mut r, 2, "point", initial.clone());
+                assert_eq!(result["ok"], true, "{result}");
+            }
+            execute(&mut r, r#"
+                local a=workspace.Point
+                assert(not pcall(function() return a.Position end))
+                assert(not pcall(function() return a.WorldCFrame end))
+            "#);
+            assert_eq!(update(&mut r, 3, "point", json!({"SecondaryAxis":{"$vector3":[1,0,0]}}))["ok"], true);
+            assert_eq!(update(&mut r, 4, "point", json!({"Position":{"$vector3":[1,2,3]}}))["ok"], true);
+            execute(&mut r, r#"
+                local a=workspace.Point
+                vec(a.WorldPosition,Vector3.new(11,2,3))
+                vec(a.Axis,-Vector3.zAxis)
+                vec(a.SecondaryAxis,Vector3.xAxis)
+                frame(a:Clone().CFrame,a.CFrame)
+            "#);
+        }
+    }
+}
+
+#[test]
 fn split_axes_complete_a_partial_pose_in_either_order() {
     for (first, second) in [("Axis", "SecondaryAxis"), ("SecondaryAxis", "Axis")] {
         let axes = json!({"Axis":{"$vector3":[0,4,0]},"SecondaryAxis":{"$vector3":[0,1,2]}});
