@@ -262,14 +262,21 @@ impl PoolMesh {
     }
 
     pub(crate) fn fraction(&self, lo: [f64;3], hi: [f64;3]) -> f64 {
+        let size = sub3(hi,lo);
+        let volume = self.columns::<false>(lo,hi).volume;
+        if volume == 0. { return 0.; }
+        (volume / (size[0]*size[1]*size[2])).min(1.)
+    }
+
+    fn columns<const MOMENTS: bool>(&self, lo: Vector, hi: Vector) -> Columns {
+        let mut result = Columns::default();
         if (0..3).any(|i| hi[i] <= self.low[i] || lo[i] >= self.high[i] || hi[i] <= lo[i]) {
-            return 0.;
+            return result;
         }
         // Vertical flux: integrate the signed height above the box bottom
         // over each projected triangle, capped at the box top. The sides
         // contribute zero, and opposite faces cancel in dry cavities.
         let size = sub3(hi,lo);
-        let mut volume = 0.;
         for face in self.candidates(lo,hi) {
             if face.iter().all(|p| p[0] >= hi[0]) { continue; }
             if face.iter().all(|p| p[0] <= lo[0]) || face.iter().all(|p| p[1] <= lo[1])
@@ -283,23 +290,49 @@ impl PoolMesh {
             let mut above = poly;
             if poly[..n].iter().any(|p| p[1] > size[1]) {
                 let count = box_cut::Cut::clip(&mut above,n,&[([0.,-1.,0.],-size[1])]);
-                volume += signed_columns(&above[..count],Some(size[1]));
+                result.add::<MOMENTS>(&above[..count],Some(size[1]));
             }
             let count = box_cut::Cut::clip(&mut poly,n,&[([0.,1.,0.],size[1])]);
-            volume += signed_columns(&poly[..count],None);
+            result.add::<MOMENTS>(&poly[..count],None);
         }
-        (volume.abs() / (size[0]*size[1]*size[2])).min(1.)
+        if result.volume < 0. {
+            result.volume = -result.volume;
+            result.moment = scale3(result.moment,-1.);
+            result.area = -result.area;
+        }
+        result
     }
 }
 
-fn signed_columns(poly: &[[f64;3]], cap: Option<f64>) -> f64 {
-    let Some((&p,rest)) = poly.split_first() else { return 0. };
-    rest.windows(2).map(|pair| {
-        let a = sub3(pair[0],p);
-        let b = sub3(pair[1],p);
-        let height = cap.unwrap_or((p[1]+pair[0][1]+pair[1][1])/3.);
-        (a[0]*b[2]-a[2]*b[0])*0.5*height
-    }).sum()
+#[derive(Default)]
+struct Columns {
+    volume: f64,
+    moment: Vector,
+    area: f64,
+}
+
+impl Columns {
+    fn add<const MOMENTS: bool>(&mut self, poly: &[Vector], cap: Option<f64>) {
+        let Some((&p,rest)) = poly.split_first() else { return };
+        for pair in rest.windows(2) {
+            let [q,r] = [pair[0],pair[1]];
+            let a = sub3(q,p);
+            let b = sub3(r,p);
+            let area = (a[0]*b[2]-a[2]*b[0])*0.5;
+            let [u,v,w] = [p,q,r].map(|point| cap.unwrap_or(point[1]));
+            let sum = u+v+w;
+            self.volume += area*(sum/3.);
+            if MOMENTS {
+                // Integrate x*h, h²/2 and z*h using the quadratic moments
+                // of barycentric coordinates on the projected triangle.
+                for i in [0,2] {
+                    self.moment[i] += area/12.*((p[i]+q[i]+r[i])*sum+p[i]*u+q[i]*v+r[i]*w);
+                }
+                self.moment[1] += area/24.*(sum*sum+u*u+v*v+w*w);
+                if cap.is_none() { self.area += area; }
+            }
+        }
+    }
 }
 
 pub(crate) fn shell_tanks(shell: &FixedGeometry) -> Option<Vec<Tank>> {
@@ -332,14 +365,27 @@ pub(crate) fn shell_tanks(shell: &FixedGeometry) -> Option<Vec<Tank>> {
 
 // A closed rectilinear shell partitions space into constant-membership
 // boxes. Test each box once, not every time a body samples the water.
+#[derive(Clone)]
+enum Pool {
+    Boxes(std::rc::Rc<[Tank]>),
+    Shell(std::rc::Rc<PoolMesh>),
+}
+
 fn tanks(ctx: &WorldRef, id: &str) -> Option<std::rc::Rc<[Tank]>> {
+    match pool(ctx,id)? {
+        Pool::Boxes(boxes) => Some(boxes),
+        Pool::Shell(_) => None,
+    }
+}
+
+fn pool(ctx: &WorldRef, id: &str) -> Option<Pool> {
     let w = ctx.borrow();
     if w.nodes.is_materialized(id) {
         let n = w.nodes.get(id)?;
         let data = n.local_overrides.get("CollisionGeometry").or_else(|| n.properties.get("CollisionGeometry"))?;
         if data["kind"] != "triangle_mesh" { return None; }
     }
-    type Cache = (u64, String, u64, Option<std::rc::Rc<[Tank]>>);
+    type Cache = (u64, String, u64, Option<Pool>);
     thread_local! {
         static LAST: RefCell<Option<Cache>> = const { RefCell::new(None) };
     }
@@ -353,7 +399,11 @@ fn tanks(ctx: &WorldRef, id: &str) -> Option<std::rc::Rc<[Tank]>> {
                 return None;
             }
             let shell = FixedGeometry::from_terrain(ctx, id, &data)?;
-            shell_tanks(&shell).map(std::rc::Rc::<[Tank]>::from)
+            if let Some(boxes) = shell_tanks(&shell) {
+                Some(Pool::Boxes(boxes.into()))
+            } else {
+                PoolMesh::from_shell(&shell).map(|mesh| Pool::Shell(mesh.into()))
+            }
         });
         *slot.borrow_mut() = Some((w.uid, id.to_owned(), rev, boxes.clone()));
         boxes
@@ -556,7 +606,7 @@ pub(crate) fn present(ctx: &WorldRef, id: &str) -> bool {
     }
     let w = ctx.borrow();
     let Some(lake) = Snapshot::water(&w, id) else {
-        return tanks(ctx, id).is_some();
+        return pool(ctx, id).is_some();
     };
     // Avoid rescanning a dry snapshot on every frame.
     thread_local! {
@@ -1136,8 +1186,8 @@ pub(crate) fn sample_bounds(
     with_grid(ctx, id, |grid| {
         let w = ctx.borrow();
         let lake = Snapshot::water(&w, id);
-        let tanks = if lake.is_none() { tanks(ctx, id) } else { None };
-        if lake.is_none() && tanks.is_none() && !grid.is_some_and(|g| g.water.liquid > 0) {
+        let pool = if lake.is_none() { pool(ctx, id) } else { None };
+        if lake.is_none() && pool.is_none() && !grid.is_some_and(|g| g.water.liquid > 0) {
             return Immersion::default();
         };
         let size: [f64; 3] = std::array::from_fn(|i| max[i] - min[i]);
@@ -1174,7 +1224,10 @@ pub(crate) fn sample_bounds(
             cost += n as u64;
             (n > 0).then_some((l, ranges))
         });
-        let tanks = tanks.as_deref().unwrap_or_default();
+        let tanks = match &pool {
+            Some(Pool::Boxes(boxes)) => boxes.as_ref(),
+            _ => &[],
+        };
         cost += tanks.len() as u64;
         // Aligned snapshots and local terrain use identical cell keys. Skip
         // replaced water at the source: subtracting it after a merge would
@@ -1330,7 +1383,8 @@ pub(crate) fn sample_bounds(
                 raw_visit(add);
             }
         };
-        if !sensor && cost > direct_limit {
+        let has_shell = matches!(pool,Some(Pool::Shell(_)));
+        if !sensor && cost > direct_limit && !has_shell {
             let mut wet = stratified(grid, lake.as_ref().map(|(l, _)| *l), tanks, min, size);
             if let Some((p, r)) = sphere.filter(|_| wet.fraction > 0. && wet.fraction < 1.) {
                 sphere::plane(&mut wet, p, r);
@@ -1350,6 +1404,39 @@ pub(crate) fn sample_bounds(
         // Keep box moments intact for the analytic plane cuts. Separately
         // reject water confined to empty corners of the bounding cube.
         let mut intersects = sphere.is_none();
+        if let Some(Pool::Shell(shell)) = &pool {
+            let mut accumulate = |a: Vector, b: Vector, sign: f64| {
+                let start = std::array::from_fn(|i| min[i].max(a[i]));
+                let end = std::array::from_fn(|i| max[i].min(b[i]));
+                let cut = shell.columns::<true>(start,end);
+                volume += sign*cut.volume;
+                for i in 0..3 {
+                    wet.center[i] += sign*(cut.moment[i]+(start[i]-p[i])*cut.volume);
+                }
+                if start[1] == min[1] && end[1] == max[1] {
+                    wet.gradient += sign*cut.area;
+                }
+                if sensor {
+                    let mut top = start;
+                    top[1] = a[1].max(max[1]);
+                    let mut ceiling = end;
+                    ceiling[1] = b[1].min(high[1]-pad);
+                    above += sign*shell.columns::<false>(top,ceiling).volume;
+                    contact[usize::from(sign < 0.)] += shell.columns::<false>(
+                        std::array::from_fn(|i| low[i].max(a[i])),
+                        std::array::from_fn(|i| (max[i]+pad).min(b[i]))).volume;
+                }
+            };
+            accumulate(low,high,1.);
+            if let Some(grid) = grid {
+                for_each_cell_in_grid_aabb(grid,low,high,|cell,_| {
+                    let a = cell.map(|v| f64::from(v)*CELL_SIZE);
+                    accumulate(a,a.map(|v| v+CELL_SIZE),-1.);
+                    true
+                });
+            }
+            intersects |= volume > 0.;
+        }
         let mesh_probe = std::cell::OnceCell::new();
         let mut probe_work = 0;
         let mut add = |a: [f64; 3], b: [f64; 3], sign: f64| {
@@ -1510,13 +1597,13 @@ pub(crate) fn sample_bounds(
             }
             if wet.fraction < 1. {
                 if let Some((center, r)) = sphere {
-                    if !sphere::plane(&mut wet, center, r) {
+                    if !sphere::plane(&mut wet, center, r) && !has_shell {
                         let mut cut = sphere::Cut::default();
                         cut.omega = omega;
                         visit(&mut |a,b,sign| cut.add(center, r, a, b, sign));
                         return cut.finish(center, r);
                     }
-                } else if shaped || omega.is_some() {
+                } else if (shaped || omega.is_some()) && !has_shell {
                     // A single planar shore has a cheaper analytic solution.
                     let planar = (0..3).any(|i| {
                         let offset = (wet.center[i] - p[i]).abs();

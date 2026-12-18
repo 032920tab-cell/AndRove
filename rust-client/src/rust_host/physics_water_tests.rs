@@ -964,6 +964,35 @@ fn closed_terrain_water_mesh_edits_do_not_expand_dry_gaps() {
 }
 
 #[test]
+fn sloping_water_shell_local_buoyancy_and_sensor() {
+    let (lua,ctx,_) = tests::setup_world(vec![json!({
+        "id":"pond","class_name":"Terrain","name":"Terrain","parent":"ws","server_owned":true,
+        "properties":{"CollisionGeometry":{"kind":"triangle_mesh","material":2048,
+            "vertices":[[-4,8,-4],[4,8,-4],[4,16,-4],[-4,8,4],[4,8,4],[4,16,4]],
+            "triangles":[[0,2,1],[3,4,5],[0,1,4],[0,4,3],[1,2,5],[1,5,4],[2,0,3],[2,3,5]]}}
+    })]);
+    let wet = geometry::terrain_voxels::water::sample(&ctx,"pond",[-1.,11.,-1.],[1.,13.,1.],false);
+    assert!((wet.fraction-0.5).abs()<1e-10,"{wet:?}");
+    assert!((wet.gradient-0.5).abs()<1e-10,"{wet:?}");
+    for (a,b) in wet.center.into_iter().zip([1./3.,12.-1./3.,0.]) {
+        assert!((a-b).abs()<1e-10,"{wet:?}");
+    }
+    lua.load(format!("{SETUP}\n{}",r#"
+        local p,s=part(0,12,.25)
+        local _,dry=part(-2,14,1)
+        assert(s.TouchingSurface and not s.FullySubmerged)
+        assert(not dry.TouchingSurface)
+        workspace:StepPhysics(.03,{p})
+        assert(p.AssemblyLinearVelocity.Y>0,"no buoyancy")
+        t:FillBlock(cf(2,10,2),v(4,4,4),Enum.Material.Rock)
+    "#)).exec().unwrap();
+    let sample = |z| geometry::terrain_voxels::water::sample(&ctx,"pond",
+        [1.,9.,z],[3.,11.,z+2.],false).fraction;
+    assert_eq!(sample(1.),0.);
+    assert!((sample(-3.)-1.).abs()<1e-10);
+}
+
+#[test]
 fn closed_terrain_water_mesh_displaces_only_inside_the_shell() {
     let mut data = pool_geometry([-8, 8]);
     let (lua, ctx, _) = tests::setup_world(vec![json!({
