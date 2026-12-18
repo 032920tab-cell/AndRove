@@ -1107,12 +1107,12 @@ fn follower_waypoint_value(lua: &Lua, waypoint: &NavigationWaypoint) -> mlua::Re
 
 fn follower_previous_waypoint(
     lua: &Lua,
-    _: &WorldRef,
+    ctx: &WorldRef,
     id: &str,
     _: MultiValue,
 ) -> mlua::Result<MultiValue> {
     let state = state(lua);
-    let waypoint = {
+    let (waypoint, status) = {
         let mut state = state.borrow_mut();
         let Some(follower) = state.followers.get_mut(id) else {
             return Ok(MultiValue::from_vec(vec![Value::Nil]));
@@ -1121,11 +1121,12 @@ fn follower_previous_waypoint(
             return Ok(MultiValue::from_vec(vec![Value::Nil]));
         }
         follower.index -= 1;
-        follower.waypoints.get(follower.index).cloned()
+        (follower.waypoints.get(follower.index).cloned(), follower.route_status())
     };
     let Some(waypoint) = waypoint else {
         return Ok(MultiValue::from_vec(vec![Value::Nil]));
     };
+    follower_status(lua, ctx, id, status)?;
     Ok(MultiValue::from_vec(vec![follower_waypoint_value(lua, &waypoint)?]))
 }
 
@@ -1156,7 +1157,13 @@ fn follower_exit_link(
     _: MultiValue,
 ) -> mlua::Result<MultiValue> {
     let status = state(lua).borrow_mut().followers.get_mut(id).and_then(|follower| {
-        follower.link_start.take()?;
+        let entrance = follower.link_start.take()?;
+        // Explicit waypoint reads may already have advanced past the entrance.
+        // A position-only caller must not be sent back to the same link.
+        follower.index = follower.index.max(entrance + 1).min(follower.waypoints.len());
+        if let Some(position) = follower.position {
+            follower.advance_walk(None, position);
+        }
         Some(follower.route_status())
     });
     if let Some(status) = status {
@@ -3312,7 +3319,8 @@ mod tests {
                 a.Position = Vector3.yAxis
                 return a
             end
-            local low, high = stop(0), stop(24)
+            -- Keep the landing outside the lower floor's endpoint snap radius.
+            local low, high = stop(0), stop(96)
             local link = Instance.new("PathfindingLink", workspace)
             link.Attachment0, link.Attachment1, link.Label = low, high, "Lift"
             local options = {AgentCanJump=false}
@@ -3351,6 +3359,23 @@ mod tests {
             follower:Update(goal)
             follower:ExitLink()
             assert(follower.Status.Name == "Arrived")
+            assert(not follower:GetNextPosition() and not follower:EnterLink())
+            follower:SetDestination(goal)
+            follower:Update(start)
+            assert(follower:EnterLink())
+            follower:Update(start:Lerp(goal, 0.75))
+            follower:ExitLink()
+            assert(not follower:EnterLink() and follower:GetNextPosition() == goal)
+            assert(follower:GetNextWaypoint().position == goal)
+            assert(follower.Status.Name == "Arrived")
+            assert(follower:GetPreviousWaypoint().position == goal)
+            assert(follower.Status.Name == "TraversingPath")
+            high.Parent.Position += Vector3.xAxis * 100
+            follower:Update(start)
+            assert(follower.Status.Name == "Failed" and not follower:GetNextPosition())
+            high.Parent.Position -= Vector3.xAxis * 100
+            follower:Update(start)
+            assert(follower.Status.Name == "TraversingPath")
             follower:Reset()
             follower:ExitLink()
             assert(follower.Status.Name == "Ready")
