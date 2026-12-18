@@ -782,8 +782,13 @@ impl Nearby<'_> {
         // the load. Reconstruct its velocity change for the capsule sweep,
         // without applying the same impulse a second time.
         let mut drive = None;
+        let mut vertical_force = 0.;
         for mover in &asm.movers {
             let next = match mover {
+                MoverSpec::Force { force, .. } => {
+                    vertical_force += force[1];
+                    continue;
+                }
                 MoverSpec::LinearVelocity(d) => {
                     let Some(next) = d.walker_drive(&asm.rot, asm.mass) else { continue };
                     next
@@ -810,6 +815,14 @@ impl Nearby<'_> {
             let combined = crate::rust_host::movement::compose_drive(drive, next);
             drive = Some(combined);
             if combined.0.1 == motion::MoverAxes::Full { break; }
+        }
+        // Centered world forces change vertical acceleration without
+        // constraining walking. Integrate to the force solver's endpoint
+        // over the full interval, even when several forces oppose each other.
+        let force_only = drive.is_none() && !asm.movers.is_empty();
+        if force_only {
+            drive = Some(((asm.lin_vel, motion::MoverAxes::Line([0., 1., 0.])),
+                Some(motion::MoverLimit::Magnitude(vertical_force.abs() / asm.mass))));
         }
         let mut swim_stroke = walk.input.mover_velocity;
         let solved_velocity = asm.lin_vel;
@@ -1008,6 +1021,7 @@ impl Nearby<'_> {
             // leaving water. Keep the constraint independent of that
             // input, and swim only along its unconstrained directions.
             let mut driven;
+            let mut params = walk.params;
             let input = if let Some(((_, axes), limit)) = drive {
                 driven = walk.input;
                 driven.mover_velocity = Some(solved_velocity);
@@ -1019,6 +1033,15 @@ impl Nearby<'_> {
                     driven.no_gravity = true;
                     driven.keep_velocity = true;
                 }
+                if force_only {
+                    // A constant force has no target speed. Passing the
+                    // endpoint to a servo can brake early on a falling arc.
+                    params.gravity = if driven.no_gravity { 0. } else { params.gravity }
+                        - vertical_force / asm.mass;
+                    driven.no_gravity = false;
+                    driven.mover_velocity = None;
+                    driven.mover_max_accel = None;
+                }
                 &driven
             } else { &walk.input };
             let m = &mut walk.motion;
@@ -1029,7 +1052,7 @@ impl Nearby<'_> {
             let landing = m.step_with_contacts(
                 &self.world,
                 &dims,
-                &walk.params,
+                &params,
                 input,
                 h / steps as f64,
                 &mut self.scratch,

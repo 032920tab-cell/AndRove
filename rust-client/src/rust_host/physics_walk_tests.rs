@@ -2650,6 +2650,42 @@ fn falling_ceiling_hits_at_constant_relative_speed() {
 }
 
 #[test]
+fn centered_vertical_forces_preserve_walking_and_integrate_net_weight() {
+    for legacy in [false, true] {
+        run(&format!(r#"
+            workspace.Gravity=100
+            root.CFrame=CFrame.new(0,4,0)
+            local f
+            if {legacy} then
+                f=Instance.new("BodyForce",root)
+            else
+                f=Instance.new("VectorForce",root)
+                f.Attachment0=Instance.new("Attachment",root)
+                f.RelativeTo=Enum.ActuatorRelativeTo.World
+                f.ApplyAtCenterOfMass=true
+            end
+            local weight=Vector3.yAxis*root.AssemblyMass*100
+            f.Force=weight*.5
+            walk()
+            steps(6)
+            assert((root.Position-v(1.6,3.75,0)).Magnitude<.001,tostring(root.Position))
+            assert((root.AssemblyLinearVelocity-v(16,-5,0)).Magnitude<.001,tostring(root.AssemblyLinearVelocity))
+            steps(8)
+            assert(math.abs(root.Position.Y-3)<.001,tostring(root.Position))
+            local extra=Instance.new("BodyForce",root)
+            extra.Force=weight
+            steps(6)
+            assert(math.abs(root.Position.Y-3.25)<.001,tostring(root.Position))
+            assert((root.AssemblyLinearVelocity-v(16,5,0)).Magnitude<.001,tostring(root.AssemblyLinearVelocity))
+            extra:Destroy()
+            f:Destroy()
+            steps(12)
+            assert(math.abs(root.Position.Y-3)<.001,tostring(root.Position))
+        "#));
+    }
+}
+
+#[test]
 fn submerged_vertical_drives_spend_force_on_motion_not_weight() {
     for legacy in [false, true] {
         run(&format!(r#"

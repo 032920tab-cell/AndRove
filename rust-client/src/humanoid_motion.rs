@@ -552,7 +552,8 @@ impl Motion {
             }
         }
         let gravity = -acceleration[1];
-        let lifting = input.mover_velocity.is_some() && (v[1] > 1e-6 || v[1] - gravity*dt > 1e-6);
+        let lifting = (input.mover_velocity.is_some() || gravity < 0.)
+            && (v[1] > 1e-6 || v[1] - gravity*dt > 1e-6);
         let was_grounded = self.grounded && !lifting;
         let speed_limit = AXIS_SPEED_LIMIT;
         v[1] = v[1].clamp(-speed_limit, speed_limit);

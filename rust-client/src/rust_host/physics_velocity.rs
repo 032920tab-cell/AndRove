@@ -147,6 +147,9 @@ impl Frame {
     pub(super) fn has_reference(&self) -> bool {
         self.reference.is_some()
     }
+    pub(super) fn fixed_world(&self) -> bool {
+        !self.follows_self && !self.has_reference()
+    }
     pub(super) fn reference_part(&self) -> Option<&str> {
         self.reference.as_ref().map(|r| r.part.as_str())
     }
