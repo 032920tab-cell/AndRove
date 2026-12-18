@@ -1139,6 +1139,48 @@ fn sound_deferred_play_obeys_latest_intent_and_decoder_failure() -> mlua::Result
 }
 
 #[test]
+fn workspace_sound_results_survive_voice_reclamation() -> mlua::Result<()> {
+    let (lua, ctx) = animation_content_test_world("", "");
+    lua.load(r#"
+        provider = game:GetService("ContentProvider")
+        states = Enum.AssetFetchStatus
+        held = {}
+        for i=1,512 do
+            local s = Instance.new("Sound", workspace)
+            s.SoundId = "rbxasset://workspace/clip" .. i .. ".wav"
+            held[i] = s
+            s:Play()
+        end
+    "#).exec()?;
+    {
+        let mut store = ensure_store(&lua);
+        assert_eq!(store.sounds.len(), 512);
+        for (i, sound) in store.sounds.iter_mut().enumerate() {
+            let (tx, rx) = mpsc::channel();
+            sound.pending = Some(rx);
+            tx.send((i % 2 == 0).then_some(0.5)).unwrap();
+        }
+    }
+    step(&lua, &ctx, 1.)?;
+    lua.load(r#"
+        local nextClip = Instance.new("Sound", workspace)
+        nextClip:Play()
+        assert(nextClip.Playing)
+        nextClip:Stop()
+        assert(provider:GetAssetFetchStatus(held[1].SoundId) == states.Success)
+        assert(provider:GetAssetFetchStatus(held[2].SoundId) == states.Failure)
+        assert(held[1].IsLoaded and held[1].TimeLength == .5)
+        held[2]:Play()
+        assert(not held[2].Playing)
+        held[1]:Play()
+    "#).exec()?;
+    step(&lua, &ctx, 0.25)?;
+    lua.load("assert(held[1].TimePosition == .25 and held[1].Playing)").exec()?;
+    assert_eq!(ensure_store(&lua).sounds.len(), 1);
+    Ok(())
+}
+
+#[test]
 fn content_status_shares_audio_result_across_sounds() -> mlua::Result<()> {
     let (lua, ctx) = animation_content_test_world("", "");
     let scheduler = Rc::new(RefCell::new(super::super::scheduler::Scheduler::new()));

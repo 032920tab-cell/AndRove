@@ -70,6 +70,11 @@ fn state(store: &Store, ctx: &WorldRef, reference: &str) -> Status {
         return status;
     }
     if reference.starts_with("rbxasset://workspace/") {
+        if store.preloaded.get(reference).is_some_and(|entry| {
+            entry.status == Status::Success && revision(ctx, entry.kind, reference) == entry.revision
+        }) {
+            return Status::Success;
+        }
         let key = world_key(ctx);
         let mut result = Status::None;
         for sound in &store.sounds {
@@ -159,36 +164,42 @@ pub(crate) fn changed(
 
 // Multiple Sound instances can share an asset. A failure is terminal only
 // after the last pending decode; success is published on the first decode.
-pub(super) fn decoded(lua: &Lua, ctx: &WorldRef, assets: Vec<(String, bool)>) -> mlua::Result<()> {
-    for (i, (reference, _)) in assets.iter().enumerate() {
-        if assets[..i].iter().any(|(id, _)| id == reference) {
-            continue;
+pub(super) fn cache_decoded(
+    store: &mut Store, ctx: &WorldRef, assets: Vec<(String, bool)>,
+) -> Vec<(String, Status)> {
+    if assets.is_empty() { return Vec::new(); }
+    let wk = world_key(ctx);
+    let pending: HashSet<_> = store.sounds.iter()
+        .filter(|s| s.world_key == wk && s.pending.is_some())
+        .map(|s| s.asset.as_str()).collect();
+    let mut results = HashMap::new();
+    let mut order = Vec::new();
+    for (uri, ok) in assets {
+        if let Some(success) = results.get_mut(&uri) {
+            *success |= ok;
+        } else {
+            order.push(uri.clone());
+            results.insert(uri, ok);
         }
-        let status = get(lua, ctx, reference);
-        if status == Status::Success {
-            let added = assets[i..]
-                .iter()
-                .filter(|(id, ok)| *ok && id == reference)
-                .count();
-            let total = lua.app_data_ref::<Store>().map_or(0, |s| {
-                s.sounds
-                    .iter()
-                    .filter(|sound| {
-                        sound.world_key == world_key(ctx)
-                            && sound.loaded
-                            && sound.asset == *reference
-                    })
-                    .count()
-            });
-            if added == 0 || total != added {
-                continue;
-            }
-        } else if status != Status::Failure {
-            continue;
-        }
-        publish(lua, ctx, reference, status)?;
     }
-    Ok(())
+    let kind = AssetKind::Independent;
+    let mut notices = Vec::new();
+    for uri in order {
+        let success = results[&uri];
+        if !success && pending.contains(uri.as_str()) { continue; }
+        let revision = revision(ctx, kind, &uri);
+        if store.preloaded.get(uri.as_str()).is_some_and(|entry| {
+            entry.status == Status::Success && entry.revision == revision
+        }) {
+            continue;
+        }
+        let status = if success { Status::Success } else { Status::Failure };
+        content_preload::cache_result(&mut store.preloaded, &mut store.preload_order, &uri, Cached {
+            status, kind, revision, sound_decode_failed: !success,
+        });
+        notices.push((uri, status));
+    }
+    notices
 }
 
 // Call after dropping Store borrows: a listener may query the status again.

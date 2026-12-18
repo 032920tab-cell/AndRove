@@ -1448,8 +1448,8 @@ fn prune_sounds(sounds: &mut Vec<SoundState>) {
                 return false;
             }
         }
-        // The instance holds the settings and stopped position. Retain
-        // decoder status for ContentProvider and loop counts for Resume.
+        // The instance holds settings and duration; the URI cache holds
+        // decoder status. Only transport state needs a voice.
         if !s.playing
             && !s.mixer_pending
             && s.pending.is_none()
@@ -1457,7 +1457,6 @@ fn prune_sounds(sounds: &mut Vec<SoundState>) {
             && s.position == 0.
             && s.requested_position == 0.
             && s.loops == 0
-            && !((s.loaded || s.decode_failed) && s.asset.starts_with("rbxasset://workspace/"))
         {
             return false;
         }
@@ -1571,7 +1570,7 @@ fn sound_state(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<usize> {
             .ok()
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
-    // Remote failures live in the bounded URI cache, not in a voice per
+    // Decoder failures live in the bounded URI cache, not in a voice per
     // instance. Explicit asset reassignment clears this via replace_asset.
     let failed = !loaded && store.preloaded.get(asset.as_str()).is_some_and(|entry| {
         entry.sound_decode_failed && entry.revision == content_status::revision(ctx, entry.kind, &asset)
@@ -4441,6 +4440,7 @@ pub fn step(lua: &Lua, ctx: &WorldRef, elapsed: f64) -> mlua::Result<()> {
     // Missing local asset bytes remain unloaded; known clips run their actual
     // keyframe/marker timelines and audio advances only when duration is known.
     prune_tweens(&mut store.tweens);
+    let audio_notices = content_status::cache_decoded(&mut store, ctx, decoded_assets);
     prune_sounds(&mut store.sounds);
     if store.waiting_for_sound_slot && store.sounds.len() < 512 {
         store.waiting_for_sound_slot = false;
@@ -4453,7 +4453,9 @@ pub fn step(lua: &Lua, ctx: &WorldRef, elapsed: f64) -> mlua::Result<()> {
         release_replicated_animation(lua, &track)?;
     }
     drain_retired_signals(lua);
-    content_status::decoded(lua, ctx, decoded_assets)?;
+    for (uri, status) in audio_notices {
+        content_status::publish(lua, ctx, &uri, status)?;
+    }
     for (sound_id, event_name, args, playing_update, pos_update, loaded_duration) in sound_events {
         if let Some(duration) = loaded_duration {
             let _ = world::set_engine_property(ctx, &sound_id, "IsLoaded", json!(true), None);
