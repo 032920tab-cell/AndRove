@@ -661,7 +661,19 @@ impl Drive {
                 if gap + approach * h < -tolerance {
                     return;
                 }
-                let current = plane(relative, up);
+                let landing = gap < -tolerance;
+                let airborne = if landing { (-gap / approach).min(h) } else { 0. };
+                let rate = dot3(spin, up);
+                let rotating = alignment >= 1. - 1e-9 && self.sensor.is_some()
+                    && rate.abs() * h > 1e-8;
+                // The ray samples the platform before free flight. Advance
+                // the contact radius in the platform's translating frame.
+                let current = if landing && rotating {
+                    let travel = sub3(b.lin_vel, transport);
+                    plane(sub3(relative, scale3(cross3(up, travel), rate * airborne)), up)
+                } else {
+                    plane(relative, up)
+                };
                 let grip_rate = traction.coefficient * stand / b.mass;
                 let grip = grip_rate * h;
                 let accel = acceleration_limit.min(grip_rate);
@@ -690,7 +702,6 @@ impl Drive {
                 };
                 // Compute the response at contact, not at the beginning
                 // of a step that was partly spent in free fall.
-                let landing = gap < -tolerance;
                 // Predict the floor height under the next footprint, so
                 // climbing a ramp does not lag a full substep behind it.
                 let lateral = add3(current, change);
@@ -718,23 +729,13 @@ impl Drive {
                 } else {
                     requested
                 };
-                if landing {
-                    // Sweep only the supported fraction of the correction.
-                    // As with rotating supports, keep the exit velocity
-                    // unless another contact or actuator overrides it.
-                    let supported = (1. + gap / (approach * h)).clamp(0., 1.);
-                    let exit = add3(b.lin_vel, response);
-                    b.lin_vel = add3(b.lin_vel, scale3(response, supported));
-                    self.arc = Some((b.lin_vel, exit));
-                    return;
-                }
+                let incoming = b.lin_vel;
                 b.lin_vel = add3(b.lin_vel, response);
                 // A planted foot follows the rotating velocity field. Sweep
                 // the chord through collision detection and keep the exit
                 // tangent for the next step, including an immediate jump.
-                let angle = dot3(spin, up) * h;
-                if angle.abs() > 1e-8 && alignment >= 1. - 1e-9 && gap.abs() <= tolerance
-                    && self.sensor.is_some() && traction.coefficient > 0.
+                let angle = rate * (h - airborne);
+                if rotating && gap <= tolerance && traction.coefficient > 0.
                     && len3(sub3(lateral, desired)) < 1e-8
                 {
                     let v = plane(sub3(b.lin_vel, transport), up);
@@ -742,6 +743,13 @@ impl Drive {
                     // consume traction. The integrated turn costs speed times
                     // swept angle, even if the final tangent wraps around.
                     self.follow_arc(b, up, angle, v, grip - len3(change));
+                }
+                if landing {
+                    // Blend the free-flight and supported displacements,
+                    // retaining the exit tangent for the following step.
+                    let exit = self.arc.take().map_or(b.lin_vel, |(_, tangent)| tangent);
+                    b.lin_vel = add3(b.lin_vel, scale3(sub3(incoming, b.lin_vel), airborne / h));
+                    self.arc = Some((b.lin_vel, exit));
                 }
             }
         }
@@ -1293,6 +1301,32 @@ mod checks {
                 assert((p.Position-v(0,{height},0)-expected*.01).Magnitude<.001,tostring(p.Position))
             "#))
         }
+    }
+
+    #[test]
+    fn rotating_floor_landing_uses_impact_radius_and_remaining_time() {
+        run(r#"
+            workspace.Gravity=0
+            m.MovingDirection=Vector3.zero
+            m.ActiveController=g
+            local belt=workspace.Baseplate
+            local h=1/240
+            g.StandForce=p.AssemblyMass*500/h
+            for _, rate in {-12,12} do
+                belt.AssemblyAngularVelocity=v(0,rate,0)
+                for _, fraction in {.25,.5,.75} do
+                    local fall=h*fraction
+                    p.Position=v(6,3+24*fall,0)
+                    p.AssemblyLinearVelocity=v(48,-24,0)
+                    workspace:StepPhysics(h)
+                    local angle=rate*(h-fall)
+                    local radius=v(math.cos(angle),0,-math.sin(angle))*(6+48*fall)
+                    local exit=v(0,rate,0):Cross(radius)
+                    assert((p.Position-v(0,3,0)-radius).Magnitude<.0001,tostring(p.Position))
+                    assert((p.AssemblyLinearVelocity-exit).Magnitude<.001,tostring(p.AssemblyLinearVelocity))
+                end
+            end
+        "#)
     }
 
     #[test]
