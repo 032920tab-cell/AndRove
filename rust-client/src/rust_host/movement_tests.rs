@@ -1802,6 +1802,44 @@ fn real_move_input_ends_a_move_to_for_move_direction() {
 }
 
 #[test]
+fn physics_feedback_swimming_and_climbing_speeds_follow_root_motion() {
+    let lua = Lua::new();
+    let world = fixture();
+    let sched = Rc::new(RefCell::new(super::super::scheduler::Scheduler::new()));
+    super::super::scheduler::install(&lua, &sched).unwrap();
+    signals::install(&lua, &world).unwrap();
+    world::install(&lua, &world).unwrap();
+    numeric::install(&lua).unwrap();
+    enums::install(&lua).unwrap();
+    cframe::install(&lua).unwrap();
+    install(&lua, &world).unwrap();
+    lua.load(r#"
+        seen = {}
+        local h = game:GetService("Players").LocalPlayer.Character.Humanoid
+        h.Swimming:Connect(function(v) table.insert(seen, "swim:" .. v) end)
+        h.Climbing:Connect(function(v) table.insert(seen, "climb:" .. v) end)
+        h.Running:Connect(function(v) table.insert(seen, "run:" .. v) end)
+    "#).exec().unwrap();
+    let send = |state, name: &str, x: f64, y: f64| {
+        let frame = json!({"humanoid_id":"hum", "state":{"name":name,"value":state},
+            "running_speed":x,"motion":{"root_id":"root","linear_velocity":[x,y,0.]}});
+        super::apply_physics_feedback(&lua,&world,&frame).unwrap();
+        super::super::scheduler::step(&lua,&sched,std::time::Instant::now(),std::time::Duration::from_secs(1));
+    };
+    send(4,"Swimming",3.,4.);
+    send(4,"Swimming",0.,5.);
+    send(4,"Swimming",0.,5.0005);
+    send(4,"Swimming",0.,0.);
+    send(12,"Climbing",3.,-2.);
+    send(12,"Climbing",0.,-2.);
+    send(12,"Climbing",0.,0.);
+    send(4,"Swimming",0.,0.);
+    send(8,"Running",0.,0.);
+    let events: String = lua.load("return table.concat(seen, ',')").eval().unwrap();
+    assert_eq!(events,"swim:5,swim:0,climb:-2,climb:0,swim:0,run:0");
+}
+
+#[test]
 fn physics_feedback_applies_every_state_transition_in_order_once() {
     let lua = Lua::new();
     let world = fixture();
