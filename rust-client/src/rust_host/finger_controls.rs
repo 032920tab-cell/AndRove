@@ -126,6 +126,22 @@ fn axis(v: Vec3, angle: f64) -> Frame {
     )
 }
 
+// Both ends must be in part space: successive joints share the part,
+// but their sockets can be on different animated bones within it.
+fn socket(ctx: &WorldRef, joint: &str, key: &str) -> Option<Frame> {
+    let mut offset = identity();
+    let attachment = reference(ctx, joint, key)?;
+    super::animation_poses::socket_endpoint(ctx, attachment, false, |node, bone| {
+        let mut local = frame(ctx, node, "CFrame")?;
+        if bone {
+            local = mul(&local, &frame(ctx, node, "Transform")?);
+        }
+        offset = mul(&local, &offset);
+        Some(())
+    })?;
+    Some(offset)
+}
+
 struct Joint {
     id: String,
     /// Base of this segment in its parent, and socket in its child.
@@ -137,7 +153,9 @@ impl Joint {
         let id = reference(ctx, rig, key)?;
         let sockets = match ctx.borrow().nodes.class_name(&id)? {
             "Bone" => frame(ctx, &id, "CFrame").map(|v| (v, identity())),
-            "Motor6D" | "AnimationConstraint" => frame(ctx, &id, "C0").zip(frame(ctx, &id, "C1")),
+            "Motor6D" => frame(ctx, &id, "C0").zip(frame(ctx, &id, "C1")),
+            "AnimationConstraint" => socket(ctx, &id, "Attachment0")
+                .zip(socket(ctx, &id, "Attachment1")),
             _ => return None,
         };
         let mut adjustment = frame(ctx, rig, &format!("{key}TposeAdjustment"));
@@ -156,8 +174,8 @@ impl Joint {
         } else {
             reference(ctx, &self.id, "Part0")?
         };
-        let cf = if world::is_a(ctx, &root, "Bone") {
-            movement::bone_world_frame(ctx, &root)?
+        let cf = if world::is_a(ctx, &root, "Attachment") {
+            movement::animated_frame(ctx, &root, |id| frame(ctx, id, "Transform"))?
         } else {
             movement::spatial_frame(ctx, &root)?
         };
@@ -280,7 +298,15 @@ impl Digit {
         let [a, b, c] = self.links;
         let span = a + b + c;
         let shortest = (2. * a.max(b).max(c) - span).max(0.12 * span);
-        let x = ((distance - shortest) / (span - shortest)).clamp(0., 1.);
+        // A world-space Vector3 target is rounded to f32. Near full
+        // extension acos magnifies even a one-ulp shortfall into a curl.
+        let precision = point.into_iter().chain(base.position)
+            .map(f64::abs).fold(span, f64::max) * f32::EPSILON as f64;
+        let x = if span - distance <= precision.min(span * 1e-5) {
+            1.
+        } else {
+            ((distance - shortest) / (span - shortest)).clamp(0., 1.)
+        };
         if distance < 1e-7 {
             return Some([0.; 3]);
         }
@@ -457,6 +483,52 @@ mod tests {
         )
         .exec()
     }
+    #[test]
+    fn constraint_fingertip_follows_animated_knuckle_and_nested_sockets() -> Result<()> {
+        let (lua, ctx) = setup()?;
+        lua.load(r#"
+            d=Instance.new("DigitsRigDescription")
+            hand=Instance.new("Part",workspace)
+            hand.Anchored=true
+            hand.CFrame=CFrame.new(12,8,1)*CFrame.Angles(0,.7,.3)
+            palm=Instance.new("Bone",hand)
+            palm.CFrame=CFrame.new(0,.5,0)
+            palm.Transform=CFrame.Angles(0,0,.4)
+            local parent=palm
+            for i=1,3 do
+                local part=Instance.new("Part",workspace)
+                local j=Instance.new("AnimationConstraint",part)
+                j.IsKinematic=true
+                local outer=Instance.new("Attachment",parent)
+                outer.Position=Vector3.xAxis*(i==1 and .25 or .5)
+                j.Attachment0=Instance.new("Attachment",outer)
+                local inner=Instance.new("Attachment",part)
+                inner.Position=-Vector3.xAxis*.5
+                j.Attachment1=Instance.new("Attachment",inner)
+                d["Index"..i]=j
+                parent=part
+            end
+            last=parent
+            function reach()
+                local base=palm.TransformedWorldCFrame*CFrame.new(.25,0,0)
+                goal=base:PointToWorldSpace(Vector3.new(math.sqrt(8),1,0))
+                d:SetFingerTip(2,goal)
+                assert(d:GetFingerControl(2).X==1)
+            end
+            reach()
+        "#).exec()?;
+        for _ in 0..2 {
+            movement::flush_joint_poses(&lua, &ctx)?;
+            lua.load(r#"
+                local point=last.CFrame:PointToWorldSpace(Vector3.xAxis*.5)
+                assert((point-goal).Magnitude<.002,tostring(point).." vs "..tostring(goal))
+                palm.Transform=CFrame.Angles(.2,0,-.5)
+                reach()
+            "#).exec()?;
+        }
+        Ok(())
+    }
+
     #[test]
     fn mapped_motors_and_animation_constraints_drive_their_transforms() -> Result<()> {
         let (lua, _ctx) = setup()?;

@@ -147,7 +147,7 @@ fn cached_rig(
 }
 // Playback and IK must agree on where the socket ends. The driving
 // bone owns a separate pose; driven bones contribute to the offset.
-fn socket_endpoint(
+pub(super) fn socket_endpoint(
     ctx: &WorldRef,
     mut cursor: String,
     driving: bool,
