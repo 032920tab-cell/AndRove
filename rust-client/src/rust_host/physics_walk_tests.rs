@@ -1524,6 +1524,23 @@ fn floor_material_tracks_support_and_takeoff() {
 }
 
 #[test]
+fn jump_rechecks_climbing_contact_before_takeoff() {
+    for change in ["ladder:Destroy()", "ladder.CanCollide=false", "ladder.Position=v(40,15,0)"] {
+        run(&format!(r#"
+            local ladder=block(4,15,0,2,30,2,"TrussPart")
+            walk()
+            steps(30)
+            assert(h:GetState()==Enum.HumanoidStateType.Climbing)
+            {change}
+            h.Jump=true
+            steps(3)
+            assert(h:GetState()==Enum.HumanoidStateType.Freefall,h:GetState().Name)
+            assert(root.AssemblyLinearVelocity.Y<12,tostring(root.AssemblyLinearVelocity))
+        "#));
+    }
+}
+
+#[test]
 fn jumping_from_trusses_separates_before_regripping() {
     run(r#"
         block(4,15,0,2,30,2,"TrussPart")

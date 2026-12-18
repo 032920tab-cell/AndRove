@@ -4935,11 +4935,15 @@ fn run_simulation(
                     ctrl.grip = None;
                     ctrl.sliding = false;
                 }
+                let mut climbing = cur_state == 12;
                 let initially_grounded = if !ctrl.initialized || settings.jump {
                     let colliders = Colliders { scene: &scene, frozen, terrain: &terrain.cells, terrain_triggers: terrain.has_triggers };
-                    let floor = nearby.standing(ctx, colliders, root_pos, root_half, foot_clearance,
-                        character_id, &settings.params, |id| !no_collide.is_empty() && component().any(|m|
+                    let grip = (settings.jump && climbing && settings.enabled_states & (1 << 12) != 0)
+                        .then(|| ctrl.grip.unwrap_or([-root_rot[2], -root_rot[8]]));
+                    let (floor, holding) = nearby.standing(ctx, colliders, root_pos, root_half, foot_clearance,
+                        character_id, &settings.params, grip, |id| !no_collide.is_empty() && component().any(|m|
                             no_collide.get(m).is_some_and(|ids| ids.contains(id))));
+                    if settings.jump { climbing = holding; }
                     // The pair solver runs after takeoff. A platform may have
                     // changed motion, rotated out from under the feet, or
                     // disappeared since the previous pair was solved.
@@ -5006,8 +5010,8 @@ fn run_simulation(
                     root_half[1] + foot_clearance,
                     gravity,
                     dt,
-                    initially_grounded || cur_state == 12,
-                    cur_state == 12,
+                    initially_grounded || climbing,
+                    climbing,
                     swim_goal,
                     walking && remaining > 0.,
                     &settings,

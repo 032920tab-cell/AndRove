@@ -437,13 +437,28 @@ impl Nearby<'_> {
         leg: f64,
         character: Option<CharacterId>,
         params: &Params,
+        grip: Option<[f64; 2]>,
         ignore: impl Fn(&str) -> bool,
-    ) -> Option<[f64; 3]> {
+    ) -> (Option<[f64; 3]>, bool) {
+        let dims = Dimensions { root_half, leg };
         let mut area = Aabb3::from_center_extents(pos, root_half);
         area.min[1] -= leg + motion::LAND_TOLERANCE;
+        if let Some([x,z]) = grip {
+            // Include the same chest-to-ladder reach as the climbing scan
+            // without widening ordinary floor queries.
+            let reach = motion::body_radius(&dims) + 0.75;
+            area.max[1] += motion::HEAD_ABOVE_ROOT;
+            for (axis, d) in [(0,x), (2,z)] {
+                let end = pos[axis] + d * reach;
+                area.min[axis] = area.min[axis].min(end);
+                area.max[axis] = area.max[axis].max(end);
+            }
+        }
         self.fill(ctx, cols, area, character, ignore);
-        let dims = Dimensions { root_half, leg };
-        motion::probe_floor(
+        let holding = grip.is_some_and(|[x,z]| motion::ladder_ahead(
+            &self.world, pos, &dims, [x,0.,z], &mut self.scratch,
+        ).is_some());
+        let floor = motion::probe_floor(
             &self.world,
             pos,
             &dims,
@@ -457,7 +472,8 @@ impl Nearby<'_> {
             let index = self.indices[floor.collider as usize];
             let motion = surface_motion(&mut self.velocity, ctx, cols, index);
             motion.at(floor.support_point(pos, root_half))
-        })
+        });
+        (floor, holding)
     }
 }
 
