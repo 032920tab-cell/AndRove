@@ -3780,11 +3780,18 @@ pub(crate) fn navigation_costs(params: &mut AgentParameters, costs: HashMap<Stri
     true
 }
 
-pub(crate) fn navigation_allowed(params: &mut AgentParameters, allowed: Option<BTreeSet<String>>) {
+pub(crate) fn navigation_allowed(params: &mut AgentParameters, allowed: Option<BTreeSet<String>>) -> bool {
+    let jump = allowed.as_ref().is_none_or(|set| set.contains("Jump"));
+    let climb = allowed.as_ref().is_none_or(|set| set.contains("Climb"));
+    if params.navigation_links && params.can_jump == jump && params.can_climb == climb
+        && params.traversal_types.as_deref() == allowed.as_ref() {
+        return false;
+    }
     params.navigation_links = true;
-    params.can_jump = allowed.as_ref().is_none_or(|set| set.contains("Jump"));
-    params.can_climb = allowed.as_ref().is_none_or(|set| set.contains("Climb"));
+    params.can_jump = jump;
+    params.can_climb = climb;
     params.traversal_types = allowed.map(Rc::new);
+    true
 }
 
 pub(crate) fn navigation_compute(

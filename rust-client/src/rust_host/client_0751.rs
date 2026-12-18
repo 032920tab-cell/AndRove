@@ -836,8 +836,9 @@ fn follower_allow_all(lua: &Lua, ctx: &WorldRef, id: &str, _: MultiValue) -> mlu
     let state = state(lua);
     let mut state = state.borrow_mut();
     let follower = live_follower(&mut state, ctx, id)?;
-    pathfinding::navigation_allowed(&mut follower.agent, None);
-    follower.checked = None;
+    if pathfinding::navigation_allowed(&mut follower.agent, None) {
+        follower.checked = None;
+    }
     Ok(MultiValue::new())
 }
 
@@ -853,20 +854,31 @@ fn follower_set_allowed(
         .ok_or_else(|| {
             mlua::Error::RuntimeError("SetAllowedTraversalTypes expects an array".into())
         })?;
+    // Sequence iteration stops silently at holes. Validate every key before
+    // changing permissions so a malformed update cannot drop a live link.
+    let invalid = || mlua::Error::RuntimeError(
+        "SetAllowedTraversalTypes expects a dense array of nonempty strings".into());
     let mut allowed = BTreeSet::new();
-    for value in table.sequence_values::<Value>() {
-        allowed.insert(
-            values::to_json(lua, &value?)?
-                .as_str()
-                .unwrap_or_default()
-                .to_owned(),
-        );
+    let mut count = 0;
+    let len = table.raw_len();
+    for pair in table.pairs::<Value, Value>() {
+        let (key, value) = pair?;
+        if !matches!(key, Value::Integer(i) if i > 0 && i as usize <= len) {
+            return Err(invalid());
+        }
+        let Value::String(name) = value else { return Err(invalid()) };
+        let name = name.to_str().map_err(|_| invalid())?;
+        if name.is_empty() { return Err(invalid()); }
+        allowed.insert(name.to_owned());
+        count += 1;
     }
+    if count != len { return Err(invalid()); }
     let state = state(lua);
     let mut state = state.borrow_mut();
     let follower = live_follower(&mut state, ctx, id)?;
-    pathfinding::navigation_allowed(&mut follower.agent, Some(allowed));
-    follower.checked = None;
+    if pathfinding::navigation_allowed(&mut follower.agent, Some(allowed)) {
+        follower.checked = None;
+    }
     Ok(MultiValue::new())
 }
 
@@ -3288,6 +3300,31 @@ mod tests {
     }
 
     #[test]
+    fn navigation_follower_reuses_unchanged_traversal_permissions() {
+        let (lua, _) = setup();
+        lua.load(r#"
+            local nav=game:GetService("NavigationService")
+            local floor=Instance.new("Part",workspace)
+            floor.Anchored,floor.Size,floor.Position=true,Vector3.new(80,2,20),Vector3.new(0,-1,0)
+            local f=nav:CreatePathFollower()
+            local start=Vector3.new(-24,0,0)
+            f:SetDestination(Vector3.new(24,0,0))
+            f:SetAllowedTraversalTypes({"Walk","Jump"})
+            f:Update(start)
+            assert(f.Status.Name=="TraversingPath")
+            for i=1,10 do
+                f:SetAllowedTraversalTypes({"Jump","Walk","Walk"})
+                f:Update(start)
+            end
+            f:AllowAllTraversalTypes()
+            f:Update(start)
+            f:AllowAllTraversalTypes()
+            f:Update(start)
+        "#).exec().unwrap();
+        assert_eq!(state(&lua).borrow().route_builds, 2);
+    }
+
+    #[test]
     fn navigation_links_respect_direction_permissions_and_live_edits() {
         let (lua, _) = setup();
         lua.load(r#"
@@ -3333,6 +3370,11 @@ mod tests {
             allowed:Update(p)
             blocked:Update(p)
             assert(allowed:GetNextPosition() and blocked.Status.Name == "Failed")
+            for _,bad in {{false},{"Walk",123},{[2]="Elevator"},{Walk=true},{""},{string.char(255)}} do
+                assert(not pcall(function() allowed:SetAllowedTraversalTypes(bad) end))
+                allowed:Update(p)
+                assert(allowed:GetNextPosition(),"invalid permissions replaced a valid route")
+            end
             link.TraversalType = "Cable"
             allowed:Update(p)
             assert(allowed.Status.Name == "Failed")
