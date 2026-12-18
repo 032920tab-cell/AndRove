@@ -400,6 +400,7 @@ pub(in crate::rust_host) struct Monitor {
     cursor: Option<world::SyncCursor>,
     header: Option<world::HeaderMark>,
     revision: u64,
+    pub(super) clear_air: Option<Bounds>,
     rigs: Option<Box<RigFilter>>,
     #[cfg(test)]
     rig_builds: usize,
@@ -608,6 +609,7 @@ impl Monitor {
             RigFilter::trim(&mut self.rigs, prior_entries);
         }
         if dirty || edits.is_some() {
+            self.clear_air = None;
             self.revision = self.revision.wrapping_add(1).max(1);
         }
         self.header = Some(header);

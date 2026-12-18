@@ -869,12 +869,13 @@ fn follower_update(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlu
         let compute = follower.destination.filter(|_| auto_generate).and_then(|destination| {
             // Share one change cursor across followers, separate from Path
             // signal delivery so Update cannot consume Blocked notifications.
-            let revision = navigation_monitor.get_or_insert_with(Default::default).navigation_revision(ctx);
-            let displaced = previous != Some(position) && follower.link_start.is_none()
+            let monitor = navigation_monitor.get_or_insert_with(Default::default);
+            let revision = monitor.navigation_revision(ctx);
+            let displaced = follower.checked == Some(revision) && previous != Some(position) && follower.link_start.is_none()
                 && (follower.waypoints.is_empty()
                     || (follower.index < follower.waypoints.len()
                         && !follower.at_destination(position)
-                        && follower.agent.off_route(ctx, follower.feet(position),
+                        && follower.agent.off_route(ctx, monitor, follower.feet(position),
                             &follower.waypoints[follower.index.saturating_sub(1)..])));
             (follower.checked != Some(revision) || displaced).then(|| {
                 // Mid-link positions can snap to the wrong floor. Recheck
@@ -2466,6 +2467,31 @@ mod tests {
             assert(f.Status.Name == "TraversingPath" and f:GetNextPosition().X > 16)
         "#).exec().unwrap();
         assert_eq!(state(&lua).borrow().followers.values().next().unwrap().searches, 4);
+    }
+
+    #[test]
+    fn navigation_fall_reuses_clear_air_until_a_platform_appears() {
+        let (lua, _) = setup();
+        pathfinding::LANDING_PROBES.with(|count| count.set(0));
+        lua.load(r#"
+            local nav = game:GetService("NavigationService")
+            local function platform(y)
+                local floor = Instance.new("Part", workspace)
+                floor.Size, floor.Position, floor.Anchored = Vector3.new(80,2,40), Vector3.new(0,y-1,0), true
+            end
+            platform(0)
+            local f = nav:CreatePathFollower({AgentCanJump=false})
+            f:SetDestination(Vector3.new(30,0,0))
+            f:Update(Vector3.zero)
+            for i=1,60 do
+                f:Update(Vector3.new(i/60, 18-i/10, 0))
+                assert(f.Status.Name == "TraversingPath")
+            end
+            platform(12)
+            f:Update(Vector3.new(1,12,0))
+            assert(f.Status.Name == "Failed", f.Status.Name)
+        "#).exec().unwrap();
+        assert_eq!(pathfinding::LANDING_PROBES.with(|count| count.get()), 1);
     }
 
     #[test]

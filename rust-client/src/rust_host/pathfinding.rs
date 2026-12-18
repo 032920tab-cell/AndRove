@@ -131,7 +131,8 @@ impl Default for AgentParameters {
 }
 
 impl AgentParameters {
-    pub(super) fn off_route(&self, ctx: &WorldRef, position: [f64; 3], points: &[NavigationWaypoint]) -> bool {
+    pub(super) fn off_route(&self, ctx: &WorldRef, monitor: &mut NavigationMonitor,
+        position: [f64; 3], points: &[NavigationWaypoint]) -> bool {
         let xz = |p: [f64; 3]| [p[0], p[2]];
         let p = xz(position);
         // Allow small steering corrections. Test the nearest upcoming
@@ -155,14 +156,48 @@ impl AgentParameters {
         // A vertical separation alone may just be a jump. Unlike endpoint
         // snapping, require a supporting surface directly under the feet.
         let [x, y, z] = position;
+        if monitor.clear_air.is_some_and(|area| {
+            (0..3).all(|i| position[i] >= area.low[i] && position[i] <= area.high[i])
+        }) {
+            return false;
+        }
         let bounds = Bounds {
             low: [x - self.radius, y - MAX_STEP_UP, z - self.radius],
             high: [x + self.radius, y + self.height, z + self.radius],
         };
+        #[cfg(test)]
+        LANDING_PROBES.with(|count| count.set(count.get() + 1));
         NavWorld::build(ctx, self, bounds).is_some_and(|nav| {
-            nav.supporting_storey(position, MAX_STEP_UP, 0.08, self, &mut Vec::new()).is_some()
+            // Cache only a proven empty volume, never a negative search
+            // caused by agent height, costs or clearance. The point probe
+            // needs a solid directly under the feet, regardless of radius.
+            let mut air = Bounds {
+                low: [x - 1., y - 12., z - 1.],
+                high: [x + 1., y + 12., z + 1.],
+            };
+            for solid in &nav.solids {
+                let b = solid.bounds;
+                if b.high[0] < air.low[0] - 1e-4 || b.low[0] > air.high[0] + 1e-4
+                    || b.high[2] < air.low[2] - 1e-4 || b.low[2] > air.high[2] + 1e-4 {
+                    continue;
+                }
+                if b.high[1] < y - MAX_STEP_UP {
+                    air.low[1] = air.low[1].max(b.high[1] + MAX_STEP_UP + 1e-4);
+                } else if b.low[1] > y + 0.08 {
+                    air.high[1] = air.high[1].min(b.low[1] - 0.08 - 1e-4);
+                } else {
+                    return nav.supporting_storey(position, MAX_STEP_UP, 0.08, self, &mut Vec::new()).is_some();
+                }
+            }
+            monitor.clear_air = Some(air);
+            false
         })
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static LANDING_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[derive(Clone, Debug, PartialEq)]
