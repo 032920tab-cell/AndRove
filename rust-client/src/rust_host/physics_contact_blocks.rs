@@ -186,6 +186,32 @@ mod tests {
     }
 
     #[test]
+    fn moving_trace_ignores_unrelated_exclusions_but_checks_welded_members() {
+        let mut filter = CollisionFilter::default();
+        filter.pairs.entry("child".into()).or_default().insert("wall".into());
+        let mut bodies = [body(0, [0.; 3])];
+        assert!(!filter.needs_moving_trace(&bodies));
+        for id in ["part-000", "child"] {
+            bodies[0].members.push(MemberInit {
+                shape: 1,
+                id: id.into(),
+                rel_pos: [0.; 3],
+                rel_rot: IDENTITY_ROT,
+                half_size: [1.; 3],
+                can_touch: id != "child",
+                can_collide: true,
+            });
+        }
+        assert!(!filter.needs_moving_trace(&bodies));
+        bodies[0].members[1].can_touch = true;
+        assert!(filter.needs_moving_trace(&bodies));
+        filter.pairs.clear();
+        assert!(!filter.needs_moving_trace(&bodies));
+        bodies[0].members[1].can_collide = false;
+        assert!(filter.needs_moving_trace(&bodies));
+    }
+
+    #[test]
     fn ordered_contact_suffixes_match_full_scans_at_block_boundaries() {
         let mut blocks = ContactBlocks::default();
         for count in [0, 1, 7, 8, 9, 47, 48, 49, 64, 71, 151] {

@@ -3944,6 +3944,18 @@ impl Excluded<'_> {
 }
 
 impl CollisionFilter {
+    // Exclusions between scenery or sleeping bodies cannot generate a
+    // crossing. Decide once per step, including welded child endpoints.
+    fn needs_moving_trace(&self, bodies: &[SimulatedAssembly]) -> bool {
+        if !self.filter_touches && self.groups.is_some() {
+            return true;
+        }
+        bodies.iter().any(|body| body.has_sensor() || (
+            !self.pairs.is_empty() && body.can_touch
+                && body.parts().any(|m| m.can_touch && self.pairs.contains_key(m.id))
+        ))
+    }
+
     fn read(ctx: &world::WorldRef, root: &str) -> Self {
         let groups = geometry::PhysicsGroups::read(ctx, root);
         Self {
@@ -5173,9 +5185,8 @@ fn run_simulation(
     }
 
     let mut flights = round::Sweep::default();
-    let moving_sensor = (!no_collide.filter_touches && no_collide.groups.is_some())
-        || !no_collide.pairs.is_empty() || assemblies.iter().any(SimulatedAssembly::has_sensor);
-    let trace = moving_sensor || colliders.has_triggers() || !passive.is_empty();
+    let moving_sensor = moving != 0 && no_collide.needs_moving_trace(&assemblies);
+    let trace = moving_sensor || (moving != 0 && (colliders.has_triggers() || !passive.is_empty()));
     let walkers = contact_order.iter().any(|&i| assemblies[i].walk.is_some());
     let track_visits = trace && signals::may_observe_touches(lua);
     let mut previous_h = 0.;
@@ -5442,13 +5453,15 @@ fn run_simulation(
         for drive in &mut board_drives {
             drive.step(ctx, &mut assemblies, colliders, h);
         }
-        let swept = if track_visits { &mut visits.current } else { &mut substep_contacts };
-        swept_trigger_contacts(
-            ctx, &assemblies, colliders, &passive, swept, &mut blocks, h, moving_sensor, &no_collide,
-            visits.check_resting, track_visits.then_some(&mut visits.runs),
-        );
-        if track_visits {
-            visits.finish(substep, &mut substep_contacts);
+        if trace {
+            let swept = if track_visits { &mut visits.current } else { &mut substep_contacts };
+            swept_trigger_contacts(
+                ctx, &assemblies, colliders, &passive, swept, &mut blocks, h, moving_sensor, &no_collide,
+                visits.check_resting, track_visits.then_some(&mut visits.runs),
+            );
+            if track_visits {
+                visits.finish(substep, &mut substep_contacts);
+            }
         }
     }
 
