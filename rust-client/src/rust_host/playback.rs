@@ -191,9 +191,11 @@ struct TweenState {
     target: Option<String>,
     world: WorldRef,
     goals: Vec<(String, Json)>,
-    starts: Vec<(String, Json)>,
+    // Parallel to immutable goals; only the goals need property names.
+    starts: Vec<Json>,
     info: TweenInfo,
     elapsed: f64,
+    clock_error: f64,
     state: i32,
     last: f64,
     last_error: Option<String>,
@@ -583,6 +585,7 @@ impl UserData for TweenHandle {
                 starts: Vec::new(),
                 elapsed: 0.,
                 state: 0,
+                clock_error: 0.,
                 last: 0.,
                 last_error: None,
                 cancel_on_play: false,
@@ -620,10 +623,11 @@ impl UserData for TweenHandle {
                     if !compatible(&start, goal) {
                         return Err(err("Tween target property changed type"));
                     }
-                    starts.push((key.clone(), start));
+                    starts.push(start);
                 }
                 s.starts = starts;
                 s.elapsed = 0.;
+                s.clock_error = 0.;
                 s.last = 0.;
                 s.last_error = None;
             }
@@ -904,6 +908,7 @@ fn tween_create(
             info,
             elapsed: 0.,
             state: 0,
+            clock_error: 0.,
             last: 0.,
             last_error: None,
             cancel_on_play,
@@ -4447,7 +4452,18 @@ pub fn step(lua: &Lua, ctx: &WorldRef, elapsed: f64) -> mlua::Result<()> {
         let d = s.info.time;
         let travel = d * if s.info.reverses { 2. } else { 1. };
         let cycle = s.info.delay + travel;
-        let previous_phase = if cycle > 0. { s.elapsed % cycle } else { 0. };
+        let previous_phase = if s.elapsed < cycle {
+            s.elapsed
+        } else if cycle > 0. {
+            s.elapsed % cycle
+        } else {
+            0.
+        };
+        let cycle_start = s.elapsed - previous_phase;
+        // Compensated addition keeps decimal frame intervals from pushing
+        // completion one frame late. Only commit the correction on a write.
+        let delta = s.last - s.clock_error;
+        let next = s.elapsed + delta;
         if s.last < 1. / 60. {
             let boundary = if previous_phase < s.info.delay {
                 s.info.delay
@@ -4456,15 +4472,23 @@ pub fn step(lua: &Lua, ctx: &WorldRef, elapsed: f64) -> mlua::Result<()> {
             } else {
                 cycle
             };
-            if previous_phase + s.last < boundary {
+            if next < cycle_start + boundary {
                 continue;
             }
         }
-        let crossed_cycle = previous_phase + s.last >= cycle;
-        s.elapsed += std::mem::take(&mut s.last);
+        let crossed_cycle = next >= cycle_start + cycle;
+        s.clock_error = (next - s.elapsed) - delta;
+        s.elapsed = next;
+        s.last = 0.;
         let done = s.info.repeats >= 0
             && (cycle == 0. || s.elapsed >= cycle * (s.info.repeats as f64 + 1.));
-        let phase = if cycle > 0. { s.elapsed % cycle } else { 0. };
+        let phase = if !crossed_cycle {
+            next - cycle_start
+        } else if cycle > 0. {
+            next % cycle
+        } else {
+            0.
+        };
         let delayed = !done && phase < s.info.delay;
         set_tween_state(lua, &mut s, if delayed { 1 } else { 2 })?;
         // Entering a repeat delay must commit the previous endpoint even
@@ -4495,7 +4519,7 @@ pub fn step(lua: &Lua, ctx: &WorldRef, elapsed: f64) -> mlua::Result<()> {
             // and mixer invalidation without changing spatial tween semantics.
             let Some(target) = s.target.as_deref() else { return Ok(()) };
             let audio = matches!(ctx.borrow().nodes.class_name(target), Some("Sound" | "AudioPlayer"));
-            for ((key, goal), (_, start)) in s.goals.iter().zip(&s.starts) {
+            for ((key, goal), start) in s.goals.iter().zip(&s.starts) {
                 let v = tween_value(lua, start, goal, alpha)?;
                 if world::get_property(ctx, target, key).is_ok_and(|old| old == v) {
                     continue;

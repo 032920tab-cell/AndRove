@@ -23,9 +23,10 @@ fn local_tween(ctx: &WorldRef, info: TweenInfo) -> Rc<RefCell<TweenState>> {
         target: Some("part".into()),
         world: ctx.clone(),
         goals: vec![("Transparency".into(), json!(1.0))],
-        starts: vec![("Transparency".into(), json!(0.0))],
+        starts: vec![json!(0.0)],
         info,
         elapsed: 0.,
+        clock_error: 0.,
         state: 2,
         last: 0.,
         last_error: None,
@@ -160,6 +161,26 @@ fn repeat_delay_holds_completed_leg_even_when_frame_skips_boundary() {
         assert_eq!(value(), json!(0.25));
         assert_tween_state(&state, 2);
     }
+}
+
+#[test]
+fn tween_decimal_frames_finish_on_time_and_replay_from_current_value() -> mlua::Result<()> {
+    let (lua, ctx) = animation_content_test_world("", "");
+    lua.load(r#"
+        v = Instance.new("NumberValue", workspace)
+        tw = game:GetService("TweenService"):Create(v, TweenInfo.new(1, Enum.EasingStyle.Linear), {Value=10})
+        tw:Play()
+    "#).exec()?;
+    for _ in 0..10 {
+        step(&lua, &ctx, 0.1)?;
+    }
+    lua.load(r#"
+        assert(tw.PlaybackState == Enum.PlaybackState.Completed and v.Value == 10)
+        v.Value = 4
+        tw:Play()
+    "#).exec()?;
+    step(&lua, &ctx, 0.5)?;
+    lua.load("assert(v.Value == 7)").exec()
 }
 
 #[test]
