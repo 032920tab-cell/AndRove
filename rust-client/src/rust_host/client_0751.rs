@@ -70,6 +70,7 @@ struct Follower {
     searches: usize,
     waypoints: Vec<NavigationWaypoint>,
     index: usize,
+    link_start: Option<usize>,
 }
 
 impl Default for Follower {
@@ -86,6 +87,21 @@ impl Default for Follower {
             searches: 0,
             waypoints: Vec::new(),
             index: 0,
+            link_start: None,
+        }
+    }
+}
+
+impl Follower {
+    fn route_status(&self) -> i32 {
+        if self.link_start.is_some() {
+            3
+        } else if self.index >= self.waypoints.len()
+            || self.position.zip(self.destination).is_some_and(|(p, goal)| distance(p, goal) <= self.arrival_radius)
+        {
+            4
+        } else {
+            2
         }
     }
 }
@@ -786,6 +802,7 @@ fn follower_set_destination(
     let mut state = state.borrow_mut();
     let follower = live_follower(&mut state, ctx, id)?;
     follower.destination = Some(destination);
+    follower.link_start = None;
     follower.checked = None;
     follower.arrival_radius = arrival_radius;
     follower.waypoints = Vec::new();
@@ -810,12 +827,16 @@ fn follower_update(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlu
             // signal delivery so Update cannot consume Blocked notifications.
             let revision = navigation_monitor.get_or_insert_with(Default::default).navigation_revision(ctx);
             let retry = follower.waypoints.is_empty() && moved;
-            (follower.checked != Some(revision) || retry)
-                .then(|| (follower.agent.clone(), destination, revision))
+            (follower.checked != Some(revision) || retry).then(|| {
+                // Mid-link positions can snap to the wrong floor. Recheck
+                // the edge from its entrance, not from midair.
+                let start = follower.link_start.map_or(position, |i| follower.waypoints[i].position);
+                (follower.agent.clone(), start, destination, revision)
+            })
         })
     };
-    let computed = compute.map(|(agent, destination, revision)|
-        (revision, navigation_result(ctx, &agent, position, destination)));
+    let computed = compute.map(|(agent, start, destination, revision)|
+        (revision, navigation_result(ctx, &agent, start, destination)));
     let status = {
         let mut state = state.borrow_mut();
         let follower = state.followers.get_mut(id).unwrap();
@@ -824,14 +845,21 @@ fn follower_update(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlu
             { follower.searches += 1; }
             follower.checked = Some(revision);
             if path_status != "Success" || waypoints.is_empty() {
+                follower.link_start = None;
                 follower.waypoints = Vec::new();
                 follower.index = 0;
             } else if follower.waypoints != waypoints {
+                if let Some(i) = follower.link_start.filter(|&i| {
+                    waypoints.len() >= 2 && follower.waypoints.get(i..i+2) == waypoints.get(..2)
+                }) {
+                    follower.link_start = Some(0);
+                    follower.index = follower.index.saturating_sub(i).min(waypoints.len());
+                } else {
+                    follower.link_start = None;
+                    // Skip only an ordinary start, not an outgoing jump or link.
+                    follower.index = usize::from(waypoints.len() > 1 && waypoints[0].action == "Walk");
+                }
                 follower.waypoints = waypoints;
-                // Actions describe the outgoing edge. Skip an ordinary start
-                // point, but keep a jump or link that begins at the origin.
-                follower.index = usize::from(follower.waypoints.len() > 1
-                    && follower.waypoints[0].action == "Walk");
             }
         }
         if follower.destination.is_none() {
@@ -839,12 +867,7 @@ fn follower_update(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlu
         } else if follower.waypoints.is_empty() {
             if auto_generate { 5 } else { 1 }
         } else {
-            let final_distance = follower.destination.map(|destination| distance(position, destination)).unwrap_or(f64::INFINITY);
-            if final_distance <= follower.arrival_radius || follower.index >= follower.waypoints.len() {
-                4
-            } else {
-                2
-            }
+            follower.route_status()
         }
     };
     follower_status(lua, ctx, id, status)?;
@@ -897,7 +920,7 @@ fn follower_next_waypoint(
             return Ok(MultiValue::from_vec(vec![Value::Nil]));
         };
         follower.index = follower.index.saturating_add(1).min(follower.waypoints.len());
-        (waypoint, if follower.index >= follower.waypoints.len() { 4 } else { 2 })
+        (waypoint, follower.route_status())
     };
     follower_status(lua, ctx, id, status)?;
     Ok(MultiValue::from_vec(vec![follower_waypoint_value(lua, &waypoint)?]))
@@ -941,9 +964,13 @@ fn follower_enter_link(
     id: &str,
     _: MultiValue,
 ) -> mlua::Result<MultiValue> {
-    let linked = state(lua).borrow().followers.get(id).is_some_and(|follower| {
-        follower.waypoints.get(follower.index)
-            .is_some_and(|waypoint| matches!(waypoint.action, "Jump" | "Custom"))
+    let linked = state(lua).borrow_mut().followers.get_mut(id).is_some_and(|follower| {
+        if follower.link_start.is_some() || !follower.waypoints.get(follower.index)
+            .is_some_and(|waypoint| matches!(waypoint.action, "Jump" | "Custom")) {
+            return false;
+        }
+        follower.link_start = Some(follower.index);
+        true
     });
     if linked {
         follower_status(lua, ctx, id, 3)?;
@@ -957,7 +984,13 @@ fn follower_exit_link(
     id: &str,
     _: MultiValue,
 ) -> mlua::Result<MultiValue> {
-    follower_status(lua, ctx, id, 2)?;
+    let status = state(lua).borrow_mut().followers.get_mut(id).and_then(|follower| {
+        follower.link_start.take()?;
+        Some(follower.route_status())
+    });
+    if let Some(status) = status {
+        follower_status(lua, ctx, id, status)?;
+    }
     Ok(MultiValue::new())
 }
 
@@ -966,6 +999,7 @@ fn follower_reset(lua: &Lua, ctx: &WorldRef, id: &str, _: MultiValue) -> mlua::R
     let mut state = state.borrow_mut();
     if let Some(follower) = state.followers.get_mut(id) {
         follower.destination = None;
+        follower.link_start = None;
         follower.checked = None;
         follower.position = None;
         follower.waypoints = Vec::new();
@@ -2456,15 +2490,38 @@ mod tests {
             follower:SetDestination(goal)
             follower:Update(start)
             assert(follower:EnterLink() and follower.Status.Name == "TraversingLink")
+            follower:Update(start:Lerp(goal, 0.25))
+            assert(follower.Status.Name == "TraversingLink", follower.Status.Name)
             check(follower:GetNextWaypoint())
+            assert(follower.Status.Name == "TraversingLink")
+            -- Force a fresh search near the upper floor. The active edge
+            -- still begins below, even though the cursor has moved ahead.
+            follower:SetCosts({Lift=2})
+            follower:Update(start:Lerp(goal, 0.75))
+            assert(follower.Status.Name == "TraversingLink")
+            assert(follower:GetNextPosition() == goal)
             follower:ExitLink()
+            assert(follower.Status.Name == "TraversingPath")
             assert(not follower:EnterLink())
             assert(follower:GetNextPosition() == goal)
             assert(follower:GetNextWaypoint().action == Enum.PathWaypointAction.Walk)
+            follower:ExitLink()
+            assert(follower.Status.Name == "Arrived")
             follower:SetDestination(goal)
             follower:Update(start)
-            link:Destroy()
+            assert(follower:EnterLink())
+            follower:Update(goal)
+            follower:ExitLink()
+            assert(follower.Status.Name == "Arrived")
+            follower:Reset()
+            follower:ExitLink()
+            assert(follower.Status.Name == "Ready")
+            follower:SetDestination(goal)
             follower:Update(start)
+            assert(follower:EnterLink())
+            link:Destroy()
+            follower:Update(start:Lerp(goal, 0.75))
+            follower:ExitLink()
             assert(follower.Status.Name == "Failed" and not follower:EnterLink())
         "#).exec().unwrap();
     }
