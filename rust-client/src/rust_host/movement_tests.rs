@@ -42,6 +42,36 @@ fn runtime() -> (Lua, WorldRef) {
 }
 
 #[test]
+fn counter_torque_prediction_tracks_reference_and_enabled_state() {
+    let (lua, world) = runtime();
+    crate::rust_host::geometry::install(&lua, &world).unwrap();
+    lua.load(r#"
+        local char = game:GetService("Players").LocalPlayer.Character
+        char.HumanoidRootPart:Destroy()
+        local root = Instance.new("Part",char)
+        root.Name = "HumanoidRootPart"
+        char.PrimaryPart = root
+        local push = Instance.new("BodyThrust",root)
+        push.Location = Vector3.xAxis
+        push.Force = Vector3.yAxis*root.AssemblyMass*100
+        t = Instance.new("Torque",root)
+        t.Attachment0 = Instance.new("Attachment",root)
+        t.Attachment1 = Instance.new("Attachment",workspace.Loose)
+        t.RelativeTo = Enum.ActuatorRelativeTo.Attachment1
+        t.Torque = -Vector3.zAxis*push.Force.Y
+    "#).exec().unwrap();
+    for (edit, expected) in [("",100.), ("t.Enabled=false",0.), ("t.Enabled=true",100.),
+        ("t.Attachment1.CFrame=CFrame.Angles(0,math.pi,0)",0.),
+        ("t.RelativeTo=Enum.ActuatorRelativeTo.World",100.)] {
+        lua.load(edit).exec().unwrap();
+        super::refresh_movers(&lua, &world).unwrap();
+        let w = world.borrow();
+        let last = w.effects.get("movement_intents").and_then(|v| v.as_array()?.last()).expect("missing lift");
+        assert!((last["vertical_accel"].as_f64().unwrap()-expected).abs()<1e-4,"{edit}: {last}");
+    }
+}
+
+#[test]
 fn attachment_lift_tracks_welded_center_of_mass() {
     let (lua, world) = runtime();
     crate::rust_host::geometry::install(&lua, &world).unwrap();

@@ -4881,6 +4881,10 @@ fn run_simulation(
                         lift.add(world_force, arm);
                         true
                     }
+                    MoverSpec::Torque { torque, frame } => {
+                        lift.add_torque(mul_mat_vec(&frame.basis(&root_rot), *torque));
+                        true
+                    }
                     _ => false,
                 })
                 && lift.balanced() && settings.enabled && !settings.stopped;
@@ -9187,6 +9191,7 @@ pub(crate) struct VerticalLift {
     sideways: [f64; 2],
     torque: [f64; 3],
     tolerance: f64,
+    torque_tolerance: f64,
 }
 
 impl VerticalLift {
@@ -9200,14 +9205,23 @@ impl VerticalLift {
             self.sideways[0] += x;
             self.sideways[1] += z;
             // Opposing sideways forces can still produce a yaw couple.
-            self.torque = add3(self.torque, cross3(arm, force));
+            self.add_torque(cross3(arm, force));
             self.tolerance += x.abs().max(y.abs()).max(z.abs()) * 1e-6;
         }
     }
 
+    fn add_torque(&mut self, [x, y, z]: [f64; 3]) {
+        self.torque = add3(self.torque, [x, y, z]);
+        // A long lever can amplify moment rounding without increasing
+        // the acceptable residual sideways force.
+        self.torque_tolerance += x.abs().max(y.abs()).max(z.abs()) * 1e-6;
+    }
+
     fn balanced(&self) -> bool {
         self.centered.is_finite() && self.offset.is_finite() && self.tolerance.is_finite()
-            && self.sideways.iter().chain(&self.torque).all(|v| v.abs() <= self.tolerance)
+            && self.sideways.iter().all(|v| v.abs() <= self.tolerance)
+            && self.torque_tolerance.is_finite()
+            && self.torque.iter().all(|v| v.abs() <= self.torque_tolerance)
     }
 
     pub(crate) fn force(&self) -> f64 {
@@ -9215,22 +9229,28 @@ impl VerticalLift {
     }
 }
 
-pub(crate) fn character_lift(ctx: &world::WorldRef, id: &str, class: &str,
-    belongs: impl FnOnce(&str) -> bool, center: impl FnOnce() -> Option<[f64; 3]>) -> Option<([f64; 3], [f64; 3])> {
+pub(crate) fn accumulate_character_load(lift: &mut VerticalLift, ctx: &world::WorldRef, id: &str, class: &str,
+    belongs: impl FnOnce(&str) -> bool, center: impl FnOnce() -> Option<[f64; 3]>) -> Option<()> {
     let workspace = ctx.borrow().services.get("Workspace")?.clone();
     let in_scope = |p: &str| in_world_root(&ctx.borrow(), p, &workspace);
     if !in_scope(id) { return None; }
     let (part, spec, _) = build_mover_spec(ctx, id, class, in_scope)?;
     if !belongs(&part) { return None; }
+    if let MoverSpec::Torque { torque, frame } = &spec {
+        let rot = if frame.fixed_world() { IDENTITY_ROT } else { read_part_frame(ctx, &part)?.1 };
+        lift.add_torque(mul_mat_vec(&frame.basis(&rot), *torque));
+        return Some(());
+    }
     let MoverSpec::Force { force, frame, location } = spec else { return None };
     let (pos, rot) = if frame.fixed_world() && location.is_none() {
         ([0.; 3], IDENTITY_ROT)
     } else { read_part_frame(ctx, &part)? };
-    let lift = lift_force(&frame, &rot, force);
+    let world_force = lift_force(&frame, &rot, force);
     let arm = if let Some(point) = location {
         add3(sub3(pos, center()?), mul_mat_vec(&rot, point))
     } else { [0.; 3] };
-    Some((lift, arm))
+    lift.add(world_force, arm);
+    Some(())
 }
 
 fn build_mover_spec(

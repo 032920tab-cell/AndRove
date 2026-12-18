@@ -2681,6 +2681,29 @@ fn vertical_force_and_line_drive_share_the_same_external_acceleration() {
 }
 
 #[test]
+fn counter_torque_restores_walking_until_disabled() {
+    run(r#"
+        workspace.Gravity=100
+        root.CFrame=CFrame.new(0,8,0)
+        local f=Instance.new("VectorForce",root)
+        f.Attachment0=Instance.new("Attachment",root)
+        f.Attachment0.Position=v(1,0,0)
+        f.Force=Vector3.yAxis*root.AssemblyMass*100
+        local t=Instance.new("Torque",root)
+        t.Attachment0=Instance.new("Attachment",root)
+        t.Attachment0.CFrame=CFrame.Angles(0,math.pi/2,0)
+        t.Torque=Vector3.xAxis*f.Force.Y
+        walk()
+        steps(6)
+        assert((root.Position-v(1.6,8,0)).Magnitude<.001,tostring(root.Position))
+        assert(root.AssemblyAngularVelocity.Magnitude<.001)
+        t.Enabled=false
+        steps(3)
+        assert(root.AssemblyAngularVelocity.Magnitude>1)
+    "#);
+}
+
+#[test]
 fn mirrored_angled_thrusters_walk_only_when_yaw_also_balances() {
     for yaw in [0, 20] {
         run(&format!(r#"
