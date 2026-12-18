@@ -529,7 +529,12 @@ impl Motion {
         } else {
             v[1]
         };
-        let fall = (-(v[1] + end_vy) * 0.5 * dt).max(0.0);
+        // A lift may arrest a fall and rise again in one step. Cast feet
+        // only to the minimum height, where the downward path ends.
+        let reversing = lifting && v[1] < 0. && end_vy > 0.;
+        let fall_dt = if reversing { dt * (-v[1] / (end_vy - v[1])) } else { dt };
+        let fall_end = if reversing { 0. } else { end_vy };
+        let fall = (-(v[1] + fall_end) * 0.5 * fall_dt).max(0.0);
 
         // Floor under the root.
         let rising = (v[1] > 1e-6 || (lifting && v[1] >= 0.)) && !was_grounded;
@@ -663,7 +668,7 @@ impl Motion {
             floor
         };
         let mut floor = if rising { None } else {
-            floor_along(self.position, v, end_vy, dt, fall, reach, !was_grounded && fall > 0., scratch)
+            floor_along(self.position, v, fall_end, fall_dt, fall, reach, !was_grounded && fall > 0., scratch)
         };
         // The foot cast assumes uninterrupted horizontal travel. Before
         // committing to a fast landing, check for walls that divert it.
@@ -672,7 +677,8 @@ impl Motion {
         if !was_grounded && fall > 0. && dt > 0. && (world.len() > 1 || input.floor_hint.is_some()) {
             let mut path = v.map(|s| s.clamp(-speed_limit, speed_limit));
             let mut origin = self.position;
-            let mut remaining = dt;
+            let mut remaining = fall_dt;
+            let end_vy = fall_end;
             for _ in 0..MAX_SIDE_HITS {
                 let (until, height) = match floor {
                     Some(f) => (f.touchdown_time(origin[1], dims, path[1], end_vy, remaining),
@@ -707,6 +713,30 @@ impl Motion {
                 floor = floor_along(origin, path, end_vy, remaining, drop,
                     dims.leg + LAND_TOLERANCE + drop, true, scratch);
             }
+        }
+        // If the floor interrupts braking, the downward speed is lost
+        // immediately. The drive still lifts for the rest of the frame.
+        let mut lift_start = None;
+        let mut end_vy = end_vy;
+        if reversing && dt > 0. {
+            let (fraction, position, impact_speed) = if let Some(surface) = floor.take() {
+                let contact = surface.touchdown(self.position, dims, v, end_vy, dt);
+                let result = (contact.fraction, contact.position, contact.velocity[1]);
+                if surface.collider != u32::MAX {
+                    touch(surface.collider, Some(contact));
+                }
+                self.contacts += 1;
+                result
+            } else {
+                let mut low = self.position;
+                low[1] -= fall;
+                for axis in [0, 2] {
+                    low[axis] += v[axis].clamp(-speed_limit, speed_limit) * fall_dt;
+                }
+                (fall_dt / dt, low, 0.)
+            };
+            end_vy = (-gravity * dt * (1. - fraction)).min(speed_limit);
+            lift_start = Some((fraction, position, impact_speed, end_vy));
         }
         let mut grounded = false;
         let mut target_y = None;
@@ -921,10 +951,16 @@ impl Motion {
         // Sweep even a short rise: penetration at the final pose cannot
         // recover the time of impact or a roof grazed at the jump apex.
         let rise = p[1] - self.position[1];
-        let mut turnaround = None;
-        if !grounded && (rise > 0. || airborne_vy.is_some_and(|vy| vy > 0.)) {
+        let mut turnaround = lift_start;
+        if !grounded && (lift_start.is_some() || rise > 0. || airborne_vy.is_some_and(|vy| vy > 0.)) {
             let start = center(self.position);
-            let impact = if let Some(initial) = airborne_vy.filter(|&vy| vy >= 0. && vy != v[1]) {
+            let impact = if let Some((at, low, _, speed)) = lift_start {
+                let bend = 0.5 * speed * dt * (1. - at);
+                p[1] = low[1] + bend;
+                let linear = [p[0] - low[0], 0., p[2] - low[2]];
+                world.jump_head(center(low), linear, bend, radius, scratch)
+                    .map(|(t, hit)| (at + (1. - at) * t, hit))
+            } else if let Some(initial) = airborne_vy.filter(|&vy| vy >= 0. && vy != v[1]) {
                 let linear = [p[0] - start[0], initial * dt, p[2] - start[2]];
                 world.jump_head(start, linear, (v[1] - initial) * dt * 0.5, radius, scratch)
             } else {
@@ -934,7 +970,9 @@ impl Motion {
             };
             let descent = if let Some((fraction, hit)) = impact {
                 let mut velocity = v;
-                if let Some(initial) = airborne_vy {
+                if let Some((at, _, _, speed)) = lift_start {
+                    velocity[1] = if at < 1. { speed * (fraction - at) / (1. - at) } else { 0. };
+                } else if let Some(initial) = airborne_vy {
                     velocity[1] = initial + (v[1] - initial) * fraction;
                 }
                 let position = [hit.position[0], hit.position[1] - offset, hit.position[2]];
@@ -943,7 +981,7 @@ impl Motion {
                     normal: hit.normal, fraction, velocity,
                     position,
                 }));
-                p[1] = position[1].max(self.position[1]);
+                p[1] = position[1].max(lift_start.map_or(self.position[1], |(_, low, _, _)| low[1]));
                 v[1] = 0.;
                 Some((fraction, position, (-gravity * dt * (1. - fraction)).clamp(-TERMINAL_SPEED, 0.)))
             } else if let Some(initial) = airborne_vy.filter(|&vy| vy > 0. && v[1] < 0.) {
@@ -2662,6 +2700,40 @@ mod tests {
         inp.forced = Some(DEAD);
         run(&world, &mut m, inp, 0.5);
         assert_eq!(m.state, DEAD);
+    }
+
+    #[test]
+    fn braking_lift_can_touch_floor_then_ceiling_in_one_step() {
+        // Speed -4, acceleration +100: floor at 20 ms (speed -2),
+        // then 0.18 studs of lift to the ceiling over another 60 ms.
+        for hint in [false, true] {
+            for roof in [false, true] {
+                let blocks = if roof { vec![block([0., 5.43, 0.], [8., 0.5, 8.])] } else { vec![] };
+                let world = if hint { CollisionWorld::new(blocks) } else { floor_world(blocks) };
+                let mut cmd = input([0.; 3]);
+                cmd.floor_hint = hint.then_some((0., [0.; 2], 4.));
+                cmd.mover_velocity = Some([0., 100., 0.]);
+                cmd.mover_axes = MoverAxes::Line([0., 1., 0.]);
+                cmd.mover_max_accel = Some(MoverLimit::Magnitude(params().gravity + 100.));
+                let mut m = Motion::new([0., 3.06, 0.], [2., -4., 0.], false);
+                let mut hits = vec![];
+                m.step_with_contacts(&world, &r15(), &params(), &cmd, 0.1,
+                    &mut vec![], false, true, |_| ([0.; 3], 0., [0.; 2]), |_, contact| {
+                        if let Some(c) = contact { hits.push((c.fraction, c.velocity[1])); }
+                    });
+                assert_eq!(hits.len(), (!hint as usize) + roof as usize, "{hits:?}");
+                if !hint {
+                    assert!((hits[0].0 - 0.2).abs() < 1e-8 && (hits[0].1 + 2.).abs() < 1e-8);
+                }
+                if roof {
+                    let (t, vy) = hits.pop().unwrap();
+                    assert!((t - 0.8).abs() < 1e-8 && (vy - 6.).abs() < 1e-8, "{t} {vy}");
+                }
+                assert!(!m.grounded && m.floor.is_none());
+                assert!((m.position[1] - if roof { 3.18 } else { 3.32 }).abs() < 1e-8);
+                assert!((m.velocity[1] - if roof { 0. } else { 8. }).abs() < 1e-8);
+            }
+        }
     }
 
     #[test]
