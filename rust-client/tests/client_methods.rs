@@ -1948,12 +1948,24 @@ fn decal_layers_use_host_pixels_and_preserve_maps_on_failure() {
         local t=a:CreateTextureAsync({NormalMap=blue})
         assert(bytes(t.NormalMapContent)==string.char(0,0,255,128))
         a:ComposeDecalAsync(d,{base,{ColorMap=blue,MetalnessMap=Content.fromAssetId(12)}})
-        assert(bytes(d.ColorMapContent)==string.char(127,0,128,255))
-        assert(bytes(d.MetalnessMapContent)==string.char(127,128,0,255))
-        local before=d.ColorMapContent
+        assert(d.ColorMapContent==Content.none and d.MetalnessMapContent==Content.none)
+        local block=Instance.new("Part",workspace)
+        block.Anchored=true
+        d.Parent=block
         assert(not pcall(a.ComposeDecalAsync,a,d,{base,{ColorMap=blue,NormalMap=Content.fromAssetId(99)}}))
-        assert(d.ColorMapContent==before)
+        assert(d.ColorMapContent==Content.none and d.MetalnessMapContent==Content.none)
     "#);
+    // Composed maps belong to the renderer, not public EditableImage handles.
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    use std::io::Read;
+    let reply = vm.call(json!({"op":"render","parts":true})).unwrap();
+    successful(&reply).unwrap();
+    let frame = &reply["frame"];
+    let key = frame["parts"][0]["decals"][0]["localTexture"].as_str().unwrap();
+    let png = STANDARD.decode(frame["localImages"][key].as_str().unwrap()).unwrap();
+    let mut raw = Vec::new();
+    flate2::read::ZlibDecoder::new(&png[41..]).read_to_end(&mut raw).unwrap();
+    assert_eq!(&raw[1..], &[127,0,128,255]);
 }
 
 #[test]

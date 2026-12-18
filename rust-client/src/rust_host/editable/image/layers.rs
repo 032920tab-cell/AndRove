@@ -96,6 +96,36 @@ fn blend(dst: &mut [u8], src: [u8; 4], alpha: u8) {
 }
 
 #[test]
+fn host_composition_retains_both_maps_after_missing_asset() -> Result<()> {
+    let (lua, world) = crate::rust_host::editable_tests::setup()?;
+    world.borrow_mut().snapshot["client_api"] = json!({
+        "imageAssets":{
+            "11":{"Width":1,"Height":1,"RgbaBase64":"/wAA/w=="},
+            "12":{"Width":1,"Height":1,"RgbaBase64":"AP8AAA=="}
+        },
+        "assetVersionHistory":{"11":{"2":77}},
+        "imageVersions":{"77":{"Width":1,"Height":1,"RgbaBase64":"AAD/gA=="}}
+    });
+    lua.load(r#"
+        decal=Instance.new("Decal")
+        local red=Content.fromAssetId(11)
+        local blue=Content.fromUri("rbxassetid://11?version=2")
+        local base={ColorMap=red,MetalnessMap=red}
+        assets:ComposeDecalAsync(decal,{base,{ColorMap=blue,MetalnessMap=Content.fromAssetId(12)}})
+        assert(not pcall(assets.ComposeDecalAsync,assets,decal,{base,{ColorMap=blue,NormalMap=Content.fromAssetId(99)}}))
+    "#).exec()?;
+    let world = world.borrow();
+    let stack = world.assets.compositions.values().next().unwrap();
+    for (slot, expected) in [(0,[127,0,128,255]), (3,[127,128,0,255])] {
+        stack.outputs[slot].as_ref().unwrap().read(|pixels| {
+            assert_eq!(pixels.data, expected);
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
 fn composed_pixels_use_color_coverage_and_transformed_uvs() {
     let image = |data| Pixels { w: 2, h: 1, data };
     let mut out = image(vec![255, 0, 0, 255, 255, 0, 0, 255]);
