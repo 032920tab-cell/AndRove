@@ -5,6 +5,13 @@ export interface WorldRenderer {
   direction(x: number, z: number): [number, number, number];
   dispose(): void;
   readonly backend: string;
+  readonly stats: { render: null | {
+    backend: "webgl" | "software";
+    cpuFrameMs?: number;
+    gpuFrameMs?: number;
+    drawCalls?: number;
+    triangles?: number;
+  } };
 }
 
 export function mount(

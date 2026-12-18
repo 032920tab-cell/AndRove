@@ -289,7 +289,7 @@ pub enum UiRequest {
     /// `/api/runtime/render` with `{after?}`: the newest GUI frame, or
     /// `{unchanged:true}` when it is still sample `after`. `parts: false`
     /// leaves out the 3D parts for GUI-only tools.
-    Render { after: Option<u64>, parts: bool },
+    Render { after: Option<u64>, parts: bool, metrics: Option<Value> },
     /// `/api/runtime/capture`: rendered PNG bytes or a renderer failure.
     Capture(Value),
     /// `/api/runtime/gui`: a click, pointer, text or wheel action.
@@ -326,11 +326,12 @@ impl UiRequest {
 
     fn check(&self) -> Result<(), String> {
         let (value, limit, what) = match self {
-            Self::Render { after, .. } => {
-                return match after {
-                    Some(n) if *n == 0 || *n >= 1u64 << 53 => Err("Invalid render sample".into()),
-                    _ => Ok(()),
-                };
+            Self::Render { after, metrics, .. } => {
+                if after.is_some_and(|n| n == 0 || n >= 1u64 << 53) {
+                    return Err("Invalid render sample".into());
+                }
+                let Some(v) = metrics else { return Ok(()) };
+                (v, 1024, "render metrics")
             }
             Self::Gui(v) => (v, 16 * 1024, "GUI action"),
             Self::Capture(v) => (v, 16 * 1024 * 1024 + 4096, "screenshot capture"),
@@ -349,8 +350,11 @@ impl UiRequest {
     fn frame(self, id: u64) -> Value {
         let kind = self.kind();
         match self {
-            Self::Render { after, parts } => {
+            Self::Render { after, parts, metrics } => {
                 let mut frame = json!({"op": kind, "id": id});
+                if let Some(metrics) = metrics {
+                    frame["metrics"] = metrics;
+                }
                 if let Some(after) = after {
                     frame["after"] = json!(after);
                 }
@@ -1729,6 +1733,18 @@ fn find_key<'a>(value: &'a Value, key: &str) -> Option<&'a Value> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn render_metrics_are_optional_bounded_and_forwarded() {
+        let request = |metrics| super::UiRequest::Render { after: Some(7), parts: true, metrics };
+        let metrics = serde_json::json!({"backend":"webgl","gpuFrameMs":1.25,"drawCalls":5});
+        let valid = request(Some(metrics.clone()));
+        valid.check().unwrap();
+        assert_eq!(valid.frame(2), serde_json::json!({"op":"ui_render","id":2,"after":7,"metrics":metrics}));
+        assert!(request(None).frame(3).get("metrics").is_none());
+        assert!(request(Some(serde_json::json!([]))).check().is_err());
+        assert!(request(Some(serde_json::json!({"backend":"x".repeat(1024)}))).check().is_err());
+    }
+
     use super::*;
 
     #[test]
@@ -2215,25 +2231,25 @@ done
         runtime.block_on(async {
             use UiRequest::*;
             // Unknown client, bad requests: refused before anything is sent.
-            assert_eq!(manager.ui_request(999, Render { after: None, parts: false }).await.unwrap_err(), "That client is gone");
-            assert!(manager.ui_request(id, Render { after: Some(0), parts: false }).await.is_err());
+            assert_eq!(manager.ui_request(999, Render { after: None, parts: false, metrics: None }).await.unwrap_err(), "That client is gone");
+            assert!(manager.ui_request(id, Render { after: Some(0), parts: false, metrics: None }).await.is_err());
             assert!(manager.ui_request(id, Gui(json!("click"))).await.is_err());
             let big = json!({"kind":"text","id":"x","text":"a".repeat(20_000)});
             assert!(manager.ui_request(id, Gui(big)).await.unwrap_err().contains("too large"));
             // Four renders in flight, answered in reverse: each gets its own.
-            let replies = futures::future::join_all((0..4).map(|_| manager.ui_request(id, Render { after: None, parts: false }))).await;
+            let replies = futures::future::join_all((0..4).map(|_| manager.ui_request(id, Render { after: None, parts: false, metrics: None }))).await;
             let samples: Vec<u64> = replies.iter().map(|r| r.as_ref().unwrap()["sample"].as_u64().unwrap()).collect();
             let mut sorted = samples.clone();
             sorted.sort_unstable();
             sorted.dedup();
             assert_eq!(sorted.len(), 4, "{samples:?}");
             // parts:true is passed through.
-            assert_eq!(manager.ui_request(id, Render { after: None, parts: true }).await.unwrap()["parts"], true);
+            assert_eq!(manager.ui_request(id, Render { after: None, parts: true, metrics: None }).await.unwrap()["parts"], true);
             // A worker error comes back as Err with its message.
             let gui = manager.ui_request(id, Gui(json!({"kind":"click","id":"x"}))).await;
             assert_eq!(gui.unwrap_err(), "GUI target is not attached");
             // No reply: a timeout, and the waiter is cleaned up.
-            let slow = manager.ui_request(id, Render { after: Some(5), parts: false }).await;
+            let slow = manager.ui_request(id, Render { after: Some(5), parts: false, metrics: None }).await;
             assert_eq!(slow.unwrap_err(), "The client didn't answer in time");
             assert!(manager.inner.lock().unwrap().ui_waiters.is_empty());
             // An old worker: refused once, then failed fast.
@@ -2245,7 +2261,7 @@ done
             let gone = manager.ui_request(id, Display(json!({"size":[800,600]}))).await;
             assert_eq!(gone.unwrap_err(), "The client exited");
             assert_eq!(
-                manager.ui_request(id, Render { after: None, parts: false }).await.unwrap_err(),
+                manager.ui_request(id, Render { after: None, parts: false, metrics: None }).await.unwrap_err(),
                 "That client isn't running"
             );
         });

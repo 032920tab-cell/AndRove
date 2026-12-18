@@ -6,6 +6,55 @@ const esbuild=require('../../ui/node_modules/esbuild');
 const root=path.resolve(__dirname,'../../ui');
 function load(source){const result=esbuild.buildSync({entryPoints:[path.join(root,source)],bundle:true,platform:'node',format:'cjs',write:false,logLevel:'silent'});const module=new Module(path.join(root,'renderer-test.cjs'));module.filename=path.join(root,'renderer-test.cjs');module.paths=Module._nodeModulePaths(root);module._compile(result.outputFiles[0].text,module.filename);return module.exports;}
 const {createWorldRenderer}=load('world-renderer-factory.js');
+const {gpuTimer}=load('world-gpu-timer.js');
+
+test('GPU timing never waits for a result, bounds queries, and discards disjoint samples',()=>{
+    let active=null, ready=false, disjoint=false, created=0, deleted=0, ns=2250000;
+    const gl={
+        getExtension:()=>({TIME_ELAPSED_EXT:1,GPU_DISJOINT_EXT:2}),
+        QUERY_RESULT_AVAILABLE:3, QUERY_RESULT:4, CURRENT_QUERY:5,
+        isContextLost:()=>false, getQuery:()=>active,
+        createQuery:()=>++created, deleteQuery:()=>deleted++,
+        beginQuery:(_,query)=>{active=query;}, endQuery:()=>{active=null;},
+        getParameter:()=>disjoint,
+        getQueryParameter:(_,key)=>{
+            if(key===3)return ready;
+            assert.equal(ready,true);
+            return ns;
+        }
+    };
+    const timer=gpuTimer({roveBackend:'webgl',getContext:()=>gl});
+    timer.begin(0);timer.end();
+    assert.equal(timer.read(),undefined);
+    timer.begin(250);timer.end();
+    assert.equal(created,1);
+    ready=true;
+    assert.equal(timer.read(),2.25);
+    timer.begin(300);
+    assert.equal(created,1);
+    timer.begin(500);timer.end();disjoint=true;
+    assert.equal(timer.read(),undefined);
+    disjoint=false;ns=1e9+1;
+    timer.begin(750);timer.end();
+    assert.equal(timer.read(),undefined);
+    timer.begin(1000);timer.dispose();
+    assert.equal(active,null);
+    assert.equal(created,4);
+    assert.equal(deleted,4);
+    timer.begin(1250);
+    assert.equal(created,4);
+});
+
+test('GPU timing is optional and yields to another active query',()=>{
+    assert.equal(gpuTimer({roveBackend:'software'}),null);
+    assert.equal(gpuTimer({roveBackend:'webgl',getContext:()=>({getExtension:()=>null})}),null);
+    let attempts=0;
+    const gl={getExtension:()=>({}),isContextLost:()=>false,getQuery:()=>({}),createQuery:()=>attempts++};
+    const timer=gpuTimer({roveBackend:'webgl',getContext:()=>gl});
+    timer.begin(0);timer.end();
+    assert.equal(attempts,0);
+    assert.equal(timer.read(),undefined);
+});
 const {clipTriangle,rasterTriangle,sampleTexture,packedColor,SoftwareWorldRenderer,channel}=load('software-world-renderer.js');
 const THREE=load('node_modules/three/build/three.cjs');
 const {partShape,partOpacity,makeMaterial,decalMaterial,materialName,primitiveGeometries,PoseTrack,transformOf}=load('world-appearance.js');

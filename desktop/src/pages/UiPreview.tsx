@@ -211,7 +211,9 @@ function Stage({ instance, mode }: { instance: Instance; mode: SizeMode }) {
       const started = performance.now();
       let delay = FRAME_MS;
       try {
-        const reply = await call<RenderReply>("ui_render", sample == null ? { instance: id, parts: true } : { instance: id, after: sample, parts: true });
+        const reply = await call<RenderReply>("ui_render", {
+          instance: id, after: sample ?? undefined, parts: true, metrics: world.stats.render ?? undefined,
+        });
         if (disposed) return;
         const recovered = failures > 0;
         failures = 0;

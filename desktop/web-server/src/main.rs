@@ -1670,7 +1670,10 @@ async fn run(app: &Arc<App>, s: &Arc<Session>, cmd: &str, args: Value) -> Res<Va
         }
         // UI preview. `s.manager` holds only this visitor's clients, so an
         // instance number from anyone else's session is simply not found.
-        "ui_render" => s.manager.ui_request(arg(&args, "instance")?, UiRequest::Render { after: arg(&args, "after")?, parts: arg::<Option<bool>>(&args, "parts")?.unwrap_or(false) }).await,
+        "ui_render" => s.manager.ui_request(arg(&args, "instance")?, UiRequest::Render {
+            after: arg(&args, "after")?, parts: arg::<Option<bool>>(&args, "parts")?.unwrap_or(false),
+            metrics: arg(&args, "metrics")?,
+        }).await,
         "ui_gui" => s.manager.ui_request(arg(&args, "instance")?, UiRequest::Gui(arg(&args, "action")?)).await,
         "ui_asset" => s.manager.ui_request(arg(&args, "instance")?, UiRequest::Asset(arg(&args, "request")?)).await,
         "ui_display" => s.manager.ui_request(arg(&args, "instance")?, UiRequest::Display(arg(&args, "display")?)).await,
