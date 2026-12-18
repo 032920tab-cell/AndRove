@@ -1012,13 +1012,17 @@ fn follower_update(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlu
                 // Mid-link positions can snap to the wrong floor. Recheck
                 // the edge from its entrance, not from midair.
                 let start = follower.link_start.map_or(position, |i| follower.waypoints[i].position);
-                (follower.agent.clone(), start, destination, revision)
+                // Displacement invalidates progress, not the path itself.
+                // Only reuse it when both the origin and revision still match.
+                let reuse = (displaced && start == follower.search_origin)
+                    .then(|| Rc::clone(&follower.waypoints));
+                (follower.agent.clone(), start, destination, revision, reuse)
             })
         });
         (previous, compute, can_generate)
     };
-    let computed = compute.map(|(agent, start, destination, revision)| {
-        let shared = {
+    let computed = compute.map(|(agent, start, destination, revision, reuse)| {
+        let shared = reuse.or_else(|| {
             let s = state.borrow();
             s.recent_followers.iter().rev().find_map(|source| {
                 if source == id { return None; }
@@ -1027,7 +1031,7 @@ fn follower_update(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlu
                     && other.destination == Some(destination) && other.agent == agent)
                     .then(|| Rc::clone(&other.waypoints))
             })
-        };
+        });
         let points = shared.unwrap_or_else(|| {
             #[cfg(test)]
             { state.borrow_mut().route_builds += 1; }
@@ -1067,8 +1071,7 @@ fn follower_update(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlu
             }
             // Returning to the original start can produce the exact same
             // path. Its old cursor and sweep still belong to the prior trip.
-            let restart = previous != Some(position) && follower.index == follower.waypoints.len()
-                && !follower.at_destination(position);
+            let restart = previous != Some(position) && follower.link_start.is_none();
             if !waypoints.is_empty() && (restart || follower.waypoints != waypoints) {
                 sweep_start = None;
                 if let Some(i) = follower.link_start.filter(|&i| {
@@ -2815,6 +2818,29 @@ mod tests {
     }
 
     #[test]
+    fn navigation_rewinds_partial_route_on_return_to_start() {
+        let (lua, _) = setup();
+        lua.load(r#"
+            local nav=game:GetService("NavigationService")
+            local v=Vector3.new
+            local floor=Instance.new("Part",workspace)
+            floor.Anchored,floor.Size,floor.Position=true,v(100,2,20),v(0,-1,0)
+            local f=nav:CreatePathFollower({WaypointSpacing=2,AgentCanJump=false})
+            local start=v(-20,3,0)
+            f:SetDestination(v(20,0,0))
+            f:Update(start)
+            local first=f:GetNextPosition()
+            for i=1,10 do
+                f:Update(v(10,3,0))
+                assert(f:GetNextPosition().X>10)
+                f:Update(start)
+                assert(f:GetNextPosition()==first,"skipped waypoints on return")
+            end
+        "#).exec().unwrap();
+        assert_eq!(state(&lua).borrow().route_builds, 1);
+    }
+
+    #[test]
     fn navigation_follower_resumes_after_displacement_from_goal() {
         let (lua, _) = setup();
         lua.load(r#"
@@ -2847,7 +2873,7 @@ mod tests {
             f:Update(start)
             assert(f.Status.Name=="TraversingPath")
         "#).exec().unwrap();
-        assert_eq!(state(&lua).borrow().route_builds, 6);
+        assert_eq!(state(&lua).borrow().route_builds, 5);
     }
 
     #[test]
