@@ -874,7 +874,7 @@ fn follower_update(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlu
                 && (follower.waypoints.is_empty()
                     || (follower.index < follower.waypoints.len()
                         && !follower.at_destination(position)
-                        && follower.agent.off_route(position,
+                        && follower.agent.off_route(ctx, follower.feet(position),
                             &follower.waypoints[follower.index.saturating_sub(1)..])));
             (follower.checked != Some(revision) || displaced).then(|| {
                 // Mid-link positions can snap to the wrong floor. Recheck
@@ -2466,6 +2466,29 @@ mod tests {
             assert(f.Status.Name == "TraversingPath" and f:GetNextPosition().X > 16)
         "#).exec().unwrap();
         assert_eq!(state(&lua).borrow().followers.values().next().unwrap().searches, 4);
+    }
+
+    #[test]
+    fn navigation_rechecks_stacked_storeys_after_falling_and_returning() {
+        let (lua, _) = setup();
+        lua.load(r#"
+            local nav = game:GetService("NavigationService")
+            for _,y in {0, 16} do
+                local floor = Instance.new("Part", workspace)
+                floor.Size, floor.Position, floor.Anchored = Vector3.new(80,2,40), Vector3.new(0,y-1,0), true
+            end
+            local f = nav:CreatePathFollower({AgentCanJump=false, WaypointSpacing=2})
+            f:SetDestination(Vector3.new(30,16,0))
+            f:Update(Vector3.new(0,19,0))
+            assert(f:GetNextPosition().Y == 16)
+            f:Update(Vector3.new(0,11,0))
+            assert(f:GetNextPosition().Y == 16, "changed route in midair")
+            f:Update(Vector3.new(0,3,0))
+            assert(f.Status.Name == "Failed" and not f:GetNextPosition(), "kept unreachable upper floor")
+            f:Update(Vector3.new(0,19,0))
+            assert(f.Status.Name == "TraversingPath" and f:GetNextPosition().Y == 16)
+        "#).exec().unwrap();
+        assert_eq!(state(&lua).borrow().followers.values().next().unwrap().searches, 3);
     }
 
     #[test]

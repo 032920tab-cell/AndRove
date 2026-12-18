@@ -131,19 +131,37 @@ impl Default for AgentParameters {
 }
 
 impl AgentParameters {
-    pub(super) fn off_route(&self, position: [f64; 3], points: &[NavigationWaypoint]) -> bool {
+    pub(super) fn off_route(&self, ctx: &WorldRef, position: [f64; 3], points: &[NavigationWaypoint]) -> bool {
         let xz = |p: [f64; 3]| [p[0], p[2]];
         let p = xz(position);
         // Allow small steering corrections. Test the nearest upcoming
         // segment first, so ordinary updates only examine one segment.
         let limit = (self.radius * 3.).max(6.).powi(2);
-        match points {
-            [] => false,
-            [only] => dist_sq_point_segment_2d(p, xz(only.position), xz(only.position)) > limit,
-            _ => points.windows(2).all(|pair| {
-                dist_sq_point_segment_2d(p, xz(pair[0].position), xz(pair[1].position)) > limit
-            }),
+        let mut near_column = false;
+        for (i, point) in points.iter().enumerate() {
+            let a = point.position;
+            let b = points.get(i+1).map_or(a, |next| next.position);
+            if dist_sq_point_segment_2d(p, xz(a), xz(b)) > limit { continue; }
+            near_column = true;
+            // Vertical links, stairs and sloped segments cover a range of
+            // heights. Normal steering never needs a separate floor query.
+            if position[1] >= a[1].min(b[1]) - STEP_CLIMB
+                && position[1] <= a[1].max(b[1]) + STEP_CLIMB {
+                return false;
+            }
         }
+        if !near_column { return !points.is_empty(); }
+
+        // A vertical separation alone may just be a jump. Unlike endpoint
+        // snapping, require a supporting surface directly under the feet.
+        let [x, y, z] = position;
+        let bounds = Bounds {
+            low: [x - self.radius, y - MAX_STEP_UP, z - self.radius],
+            high: [x + self.radius, y + self.height, z + self.radius],
+        };
+        NavWorld::build(ctx, self, bounds).is_some_and(|nav| {
+            nav.supporting_storey(position, MAX_STEP_UP, 0.08, self, &mut Vec::new()).is_some()
+        })
     }
 }
 
