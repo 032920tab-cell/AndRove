@@ -5653,12 +5653,6 @@ fn run_simulation(
             } else {
                 compose_frame(asm.pos, asm.rot, *member.rel_pos, *member.rel_rot)
             };
-            if destroy_height.is_some_and(|dh| m_pos[1] <= dh)
-                && ctx.borrow().nodes.server_owned(member.id) != Some(true)
-            {
-                fallen_parts.push(member.id.to_owned());
-                continue;
-            }
             let motion = physics_pose::Motion {
                 position: m_pos,
                 rotation: m_rot,
@@ -5672,6 +5666,14 @@ fn run_simulation(
             }
             if has_actors {
                 actor_sync_rows.push((member.id, motion));
+            }
+            // Detachment preserves script handles. Publish the crossing pose
+            // and velocity, but never register a new contact at that pose.
+            if destroy_height.is_some_and(|dh| m_pos[1] <= dh)
+                && ctx.borrow().nodes.server_owned(member.id) != Some(true)
+            {
+                fallen_parts.push(member.id.to_owned());
+                continue;
             }
             if member.can_touch {
                 touch_candidates.push(TouchCandidate {
@@ -5716,6 +5718,7 @@ fn run_simulation(
         }
         substep_contacts
             .retain(|(a, b)| !fallen.contains(a) && !fallen.contains(b));
+        visits.repeated.retain(|(a, b)| !fallen.contains(a) && !fallen.contains(b));
     }
 
     world::refresh_derived_properties(lua)?;
@@ -5888,7 +5891,8 @@ fn run_simulation(
     // same final moving-part bounds. Build the index once for both.
     blocks.rebuild(&touch_candidates, |c| c.bounds);
     for rider in &assemblies {
-        if rider.walk.is_some() && rider.can_touch && ctx.borrow().nodes.is_live(&rider.root_id) {
+        if rider.walk.is_some() && rider.can_touch && !fallen.contains(rider.root_id.as_ref())
+            && ctx.borrow().nodes.is_live(&rider.root_id) {
             physics_walk::controller_contacts(ctx, colliders, rider, &assemblies, &touch_candidates,
                 &blocks, &no_collide, &mut controller_pairs, &mut controller_contacts);
         }
@@ -5920,6 +5924,11 @@ fn run_simulation(
                 // Legacy JointInstances have no constraint debug-load API.
                 state_rc.borrow_mut().loads.extend(readings.into_iter().enumerate()
                     .filter(|(i, (_, s))| s.applied && (*i < first_joint || !legacy_axis(&mech_constraints[*i-first_joint].class)))
+                    .filter(|(_, (binding, _))| fallen.is_empty() || (
+                        !fallen.contains(scan.parts[binding.first].as_ref())
+                        && binding.second.is_none_or(|i| !fallen.contains(scan.parts[i].as_ref()))
+                        && in_world_root(&ctx.borrow(), &binding.id, &root)
+                    ))
                     .map(|(i, (binding, sample))| (binding.id, loads::Reading {
                         mass: i.checked_sub(first_joint).and_then(|index| {
                             let joint = &mech_constraints[index];
@@ -5937,7 +5946,7 @@ fn run_simulation(
                     })));
             }
             if has_positions || !state_rc.borrow().positions.is_empty() {
-                position::publish(lua, ctx, state_rc, &assemblies, &passive_positions, &root)?;
+                position::publish(lua, ctx, state_rc, &assemblies, &passive_positions, &root, &fallen)?;
             }
         }
     }
@@ -14510,6 +14519,38 @@ mod tests {
         }
         let events:String=lua.load("return table.concat(events,',')").eval().unwrap();
         assert_eq!(events,"enter,exit,enter");
+    }
+
+    #[test]
+    fn fallen_parts_keep_final_motion_but_not_solver_samples_on_reentry() {
+        let (lua, _, _) = setup_world(Vec::new());
+        lua.load(r#"
+            workspace.Gravity = 10
+            workspace.FallenPartsDestroyHeight = -10
+            local p = Instance.new("Part", workspace)
+            p.Position = Vector3.new(100, -9.9, 0)
+            p.AssemblyLinearVelocity = -Vector3.yAxis * 20
+            local a = Instance.new("Attachment", p)
+            local force = Instance.new("VectorForce", p)
+            force.Attachment0 = a
+            force.RelativeTo = Enum.ActuatorRelativeTo.World
+            force.Force = Vector3.xAxis * 10
+            local servo = Instance.new("BodyPosition", p)
+            servo.Position = p.Position + Vector3.zAxis * 10
+            servo.MaxForce = Vector3.zAxis * 10
+            workspace:StepPhysics(.02)
+            assert(not p.Parent)
+            assert(p.Position.Y < -10 and p.CFrame.Position == p.Position, "pre-step pose")
+            assert(p.AssemblyLinearVelocity.Y < -20, "pre-step velocity")
+            p.Position = Vector3.yAxis * 40
+            p.Parent = workspace
+            assert(force:GetDebugAppliedForce(0) == Vector3.zero, "stale force")
+            assert(servo:GetLastForce() == Vector3.zero, "stale servo")
+            assert(#p:GetTouchingParts() == 0)
+            workspace:StepPhysics(.01)
+            assert(force:GetDebugAppliedForce(0).X == 10)
+            assert(servo:GetLastForce().Magnitude > 0)
+        "#).exec().unwrap();
     }
 
     #[test]

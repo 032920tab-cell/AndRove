@@ -156,13 +156,15 @@ pub(super) fn publish(
     bodies: &[SimulatedAssembly],
     passive: &Observers,
     root: &Arc<str>,
+    fallen: &ActiveRoots,
 ) -> mlua::Result<()> {
     let mut events = Vec::new();
     {
         let mut st = state.borrow_mut();
         let w = ctx.borrow();
         for (_, s) in servos(bodies, passive) {
-            if !w.nodes.is_live(&s.id) {
+            if !w.nodes.is_live(&s.id) || (!fallen.is_empty()
+                && (fallen.contains(s.part.as_ref()) || !in_world_root(&w, &s.id, root))) {
                 continue;
             }
             let record = match st.positions.get_mut(&s.id) {
