@@ -2650,6 +2650,53 @@ fn falling_ceiling_hits_at_constant_relative_speed() {
 }
 
 #[test]
+fn world_vector_drives_only_powered_axes_on_a_character() {
+    for (caps, position, velocity) in [
+        ("120,0,0", "1.05,3,3.2", "6,0,16"),
+        ("120,0,80", "1.05,3,1.2", "6,0,8"),
+        ("120,200,0", "1.05,5.5,3.2", "6,10,16"),
+        ("120,200,80", "1.05,5.5,1.2", "6,10,8"),
+    ] {
+        run(&format!(r#"
+            workspace.Gravity=100
+            root.CFrame=CFrame.new(0,4,0)
+            local drive=Instance.new("LinearVelocity",root)
+            drive.Attachment0=Instance.new("Attachment",root)
+            drive.RelativeTo=Enum.ActuatorRelativeTo.World
+            drive.VelocityConstraintMode=Enum.VelocityConstraintMode.Vector
+            drive.VectorVelocity=v(6,10,8)
+            drive.ForceLimitsEnabled=true
+            drive.ForceLimitMode=Enum.ForceLimitMode.PerAxis
+            drive.MaxAxesForce=v({caps})*root.AssemblyMass
+            h:Move(Vector3.zAxis,false)
+            steps(12)
+            assert((root.Position-v({position})).Magnitude<.001,tostring(root.Position))
+            assert((root.AssemblyLinearVelocity-v({velocity})).Magnitude<.001,tostring(root.AssemblyLinearVelocity))
+        "#));
+    }
+}
+
+#[test]
+fn world_vector_drive_spends_one_force_budget_against_gravity() {
+    run(r#"
+        workspace.Gravity=100
+        root.CFrame=CFrame.new(0,10,0)
+        local drive=Instance.new("LinearVelocity",root)
+        drive.Attachment0=Instance.new("Attachment",root)
+        drive.RelativeTo=Enum.ActuatorRelativeTo.World
+        drive.VelocityConstraintMode=Enum.VelocityConstraintMode.Vector
+        drive.VectorVelocity=v(6,10,8)
+        drive.ForceLimitsEnabled=true
+        drive.ForceLimitMode=Enum.ForceLimitMode.Magnitude
+        drive.MaxForce=v(60,200,80).Magnitude*root.AssemblyMass
+        h:Move(Vector3.zAxis,false)
+        steps(12)
+        assert((root.Position-v(.9,11.5,1.2)).Magnitude<.001,tostring(root.Position))
+        assert((root.AssemblyLinearVelocity-drive.VectorVelocity).Magnitude<.001,tostring(root.AssemblyLinearVelocity))
+    "#);
+}
+
+#[test]
 fn world_plane_preserves_free_motion_and_respects_force_budgets() {
     for vertical in [false, true] {
         for separate in [false, true] {

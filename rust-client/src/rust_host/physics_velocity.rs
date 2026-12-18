@@ -303,7 +303,7 @@ impl OwnedLinear {
 impl Drive {
     pub(super) fn world_drive(&self, mass: f64)
         -> Option<(([f64; 3], crate::humanoid_motion::MoverAxes), Option<crate::humanoid_motion::MoverLimit>)> {
-        if self.dimensions > 2 || self.frame.follows_self || self.frame.has_reference() { return None; }
+        if self.frame.follows_self || self.frame.has_reference() { return None; }
         self.motion_target(self.frame.axes, || Some(mass))
     }
 
@@ -323,14 +323,9 @@ impl Drive {
                 }
             }
             Limit::Magnitude(force) if force.is_finite() => {
-                // The plane shares one budget: |delta/t + bias| = force/mass.
-                let spare = (force / mass).powi(2) - dot3(bias, bias);
-                let cross = dot3(delta, bias);
-                let dist = dot3(delta, delta);
-                let disc = cross*cross + spare*dist;
-                if disc >= 0. {
-                    if cross < 0. { emit(dist / (disc.sqrt() - cross)); }
-                    else if spare > 0. { emit((cross + disc.sqrt()) / spare); }
+                // All driven axes share one budget: |delta/t + bias| = force/mass.
+                if let Some(time) = crate::humanoid_motion::ramp_time(delta, bias, force / mass) {
+                    emit(time);
                 }
             }
             _ => {}
@@ -1493,7 +1488,17 @@ pub(super) fn solve(
             let inv0 = 1. / body.mass;
             let inv1 = other.map_or(0., |j| 1. / bodies[j].mass);
             let sum = inv0 + inv1;
-            let (delta, horizontal) = d.correction(&basis, sub3(body.lin_vel, reference), h * sum);
+            let (mut delta, horizontal) = d.correction(&basis, sub3(body.lin_vel, reference), h * sum);
+            if let Some(walk) = body.walk.as_ref().filter(|_| h > 0. && d.dimensions > 1) {
+                if let Some(((target, axes), Some(limit @ crate::humanoid_motion::MoverLimit::Magnitude(_)))) = d.world_drive(body.mass) {
+                    let mut initial = walk.motion.velocity;
+                    let mut accel = scale3(sub3(body.lin_vel, initial), 1. / h);
+                    let driven = axes.apply(initial, target);
+                    let free = axes.apply(accel, [0.; 3]);
+                    limit.drive(&mut initial, &mut accel, driven, free, h);
+                    delta = sub3(add3(initial, scale3(accel, h)), body.lin_vel);
+                }
+            }
             sample.record(scale3(delta, 1./(sum*h)), [0.; 3], other.is_some());
             bodies[i].lin_vel = add3(body.lin_vel, scale3(delta, inv0 / sum));
             bodies[i].horizontal_drive |= horizontal;

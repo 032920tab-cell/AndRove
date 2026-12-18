@@ -172,7 +172,7 @@ impl MoverLimit {
         }
     }
 
-    fn drive(self, v: &mut Vec3, acceleration: &mut Vec3, driven: Vec3, free: Vec3, dt: f64) {
+    pub(crate) fn drive(self, v: &mut Vec3, acceleration: &mut Vec3, driven: Vec3, free: Vec3, dt: f64) {
         let dv: Vec3 = std::array::from_fn(|i| driven[i] - v[i]);
         let da: Vec3 = std::array::from_fn(|i| free[i] - acceleration[i]);
         let impulse: Vec3 = std::array::from_fn(|i| dv[i] + da[i] * dt);
@@ -197,7 +197,14 @@ impl MoverLimit {
             let fraction = (time/dt).clamp(0., 1.);
             (1.-fraction, None, fraction/dt)
         };
-        let vector = |delta: Vec3, compensation: Vec3, required: Vec3, limit| {
+        let vector = |delta: Vec3, compensation: Vec3, required: Vec3, limit: f64| {
+            // If the drive can sustain the target, compensate gravity for
+            // the entire ramp, not just for the current integration step.
+            if dot_axis(required, required) > (limit * dt).powi(2) {
+                if let Some(time) = ramp_time(delta, compensation, limit).filter(|&t| t > dt) {
+                    return (0., None, 1. / time);
+                }
+            }
             factors(required[0].hypot(required[1]).hypot(required[2]), limit,
                 dot_axis(delta, delta), dot_axis(delta, compensation), dot_axis(compensation, compensation))
         };
@@ -246,6 +253,15 @@ impl MoverLimit {
             }
         }
     }
+}
+
+pub(crate) fn ramp_time(delta: Vec3, bias: Vec3, limit: f64) -> Option<f64> {
+    let spare = limit * limit - dot_axis(bias, bias);
+    if spare <= 0. { return None; }
+    let cross = dot_axis(delta, bias);
+    let dist = dot_axis(delta, delta);
+    let root = (cross * cross + spare * dist).sqrt();
+    Some(if cross < 0. { dist / (root - cross) } else { (cross + root) / spare })
 }
 
 fn dot_axis(a: Vec3, b: Vec3) -> f64 {
