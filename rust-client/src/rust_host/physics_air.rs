@@ -736,7 +736,10 @@ fn activity_overlap(ctx: &world::WorldRef, id: &str, bounds: &Aabb3,
 
 fn update(lua: &Lua, ctx: &world::WorldRef, id: &str) -> mlua::Result<()> {
     let at = time(lua);
-    if SensorHistory::<f64>::get(lua, ctx, id) == Some(at) {
+    // A workspaceSettings patch can change the air field without a node
+    // write or a clock tick, including between two reads of one sensor.
+    let stamp = (at, ctx.borrow().snapshot.lookup_revision);
+    if SensorHistory::<(f64, u64)>::get(lua, ctx, id) == Some(stamp) {
         return Ok(());
     }
     if read_enum_val(ctx, id, "UpdateType") == Some(1) {
@@ -869,7 +872,7 @@ fn update(lua: &Lua, ctx: &world::WorldRef, id: &str) -> mlua::Result<()> {
             changed.push(key);
         }
     }
-    SensorHistory::record(lua, ctx, id, at);
+    SensorHistory::record(lua, ctx, id, stamp);
     if !changed.is_empty() {
         for key in changed {
             if !ctx.borrow().nodes.is_live(id) {

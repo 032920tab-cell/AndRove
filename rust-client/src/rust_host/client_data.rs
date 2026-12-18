@@ -675,6 +675,27 @@ pub(super) fn lookup(
     host.0.lookup(Query { topic, key, subkey })
 }
 
+/// Resolve host enum records without requiring a Lua state in the solver.
+/// When both representations are supplied they must identify the same item.
+pub(super) fn enum_code(kind: &str, raw: &Value) -> Option<i32> {
+    let item = raw.get("$enum").unwrap_or(raw);
+    if item.get("type").is_some_and(|ty| ty != kind) {
+        return None;
+    }
+    let label = item.get("name").unwrap_or(item).as_str();
+    let number = item.get("value").unwrap_or(item).as_i64();
+    if (item.get("name").is_some() && label.is_none())
+        || (item.get("value").is_some() && number.is_none()) {
+        return None;
+    }
+    if let Some(n) = number {
+        let name = super::enums::catalog_name(kind, n)?;
+        return label.is_none_or(|s| s == name).then_some(n as i32);
+    }
+    let label = label?;
+    super::enums::catalog_iter(kind)?.find(|&(name, _)| name == label).map(|(_, n)| n)
+}
+
 // Missing topics and missing keys in partial maps allow provider fallback.
 // A present non-map is a mask, not a missing key. A null patch removes the
 // topic before reads reach this point, restoring fallback.

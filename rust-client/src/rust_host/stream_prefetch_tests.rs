@@ -95,6 +95,36 @@ fn workspace_host_physics_drives_motion_and_respects_overrides() {
     "#).exec().unwrap();
     assert!(world::stored_property(&ctx,"w","GlobalWind").is_none());
     ctx.borrow_mut().snapshot["client_api"]["workspaceSettings"] = json!({
+        "GlobalWind":[25,0,0], "AirDensity":0.01,
+        "FluidForces":{"$enum":{"type":"FluidForces","name":"Experimental","value":1}},
+        "FallHeightEnabled":false, "FallenPartsDestroyHeight":-120
+    });
+    lua.load(r#"
+        assert(not pcall(function() return workspace.FluidForces end))
+        probe=Instance.new("Part",workspace)
+        probe.Position=Vector3.new(10,-125,0)
+        force=Instance.new("FluidForceSensor",probe)
+        assert(force.Force.X>0, "missing wind load")
+        workspace:StepPhysics(1/60,{probe})
+        assert(probe.Parent==workspace and probe.AssemblyLinearVelocity.X>0)
+        probe.EnableFluidForces=false
+        assert(force.Force==Vector3.zero)
+        probe.EnableFluidForces=true
+    "#).exec().unwrap();
+    ctx.borrow_mut().snapshot["client_api"]["workspaceSettings"]["FluidForces"] =
+        json!({"name":"Default","value":1});
+    lua.load("assert(force.Force==Vector3.zero)").exec().unwrap();
+    ctx.borrow_mut().snapshot["client_api"]["workspaceSettings"]["FluidForces"] = json!("Experimental");
+    lua.load("assert(force.Force.X>0)").exec().unwrap();
+    world::set_engine_property(&ctx,"w","FluidForces",
+        json!({"$enum":{"type":"FluidForces","value":0}}),None).unwrap();
+    lua.load(r#"
+        assert(force.Force==Vector3.zero)
+        workspace.FallHeightEnabled=true
+        workspace:StepPhysics(1/60,{probe})
+        assert(not probe.Parent)
+    "#).exec().unwrap();
+    ctx.borrow_mut().snapshot["client_api"]["workspaceSettings"] = json!({
         "GlobalWind":[1,2,1e100], "AirDensity":-1, "FallHeightEnabled":0, "Gravity":0
     });
     lua.load(r#"

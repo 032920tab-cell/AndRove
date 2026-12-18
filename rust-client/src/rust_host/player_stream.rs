@@ -71,30 +71,10 @@ fn setting(lua: &Lua, ctx: &WorldRef, id: &str, key: &str) -> mlua::Result<Optio
                 number(2)?,
             )))
         }),
-        name => {
-            let item = raw.get("$enum").unwrap_or(&raw);
-            if item.get("type").is_some_and(|ty| ty != name) {
-                return Ok(None);
-            }
-            let label = item.get("name").unwrap_or(item).as_str();
-            let number = item.get("value").unwrap_or(item).as_i64();
-            // A malformed field must not silently become an omitted field
-            // and let its sibling select an unrelated enum item.
-            if (item.get("name").is_some() && label.is_none())
-                || (item.get("value").is_some() && number.is_none()) {
-                return Ok(None);
-            }
-            match (label, number) {
-                (Some(label), None) => enums::enum_item(lua, name, label).ok().map(Value::UserData),
-                (label, Some(n)) if label.is_none() || enums::catalog_name(name, n) == label => {
-                    match i32::try_from(n) {
-                        Ok(v) => enums::enum_item_by_value(lua, name, v)?.map(Value::UserData),
-                        Err(_) => None,
-                    }
-                }
-                _ => None,
-            }
-        }
+        name => match client_data::enum_code(name, &raw) {
+            Some(code) => enums::enum_item_by_value(lua, name, code)?.map(Value::UserData),
+            None => None,
+        },
     })
 }
 
