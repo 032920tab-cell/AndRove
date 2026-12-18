@@ -101,8 +101,8 @@ impl Stop {
     }
 }
 
-// A centered slider on a nonrotating rail has independent axial motion.
-// Leave offset and spinning impacts to the coupled solver.
+// A centered slider has independent axial motion while the rail direction
+// stays fixed. Spinning about the rail does not change that direction.
 pub(super) fn impact(
     mc: &MechanicalConstraintSpec, bodies: &[SimulatedAssembly], h: f64,
 ) -> Option<rod::Impact> {
@@ -110,8 +110,10 @@ pub(super) fn impact(
         else { return None };
     let (p, r, v, w, ..) = eval_endpoint(&mc.ep0, bodies);
     let (q, _, u, z, ..) = eval_endpoint(&mc.ep1, bodies);
-    if non_zero_vec3(w) || non_zero_vec3(z) { return None; }
-    let axis = col0(&r);
+    let axis = normalize3(col0(&r));
+    // Allow for roundoff when the world axis came through a Luau Vector3.
+    let transverse = |omega| len3(cross3(axis, omega)) > 1e-6 * len3(omega).max(1.);
+    if transverse(w) || transverse(z) { return None; }
     let delta = sub3(q, p);
     let speed = sub3(u, v);
     let station = dot3(delta, axis);

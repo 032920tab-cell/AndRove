@@ -2733,6 +2733,31 @@ fn moving_rails_and_rotary_stops_engage_after_idle_short_frames() {
 }
 
 #[test]
+fn spinning_cylinder_keeps_axial_rebound_travel() {
+    run(r#"
+        p.Anchored=true
+        local q,b=body(0)
+        local j=Instance.new("CylindricalConstraint",workspace)
+        j.LimitsEnabled,j.Restitution=true,.5
+        j.LowerLimit,j.UpperLimit=-2,2
+        local frame=CFrame.new(0,50,0)*CFrame.Angles(.3,-.7,.4)
+        local axis=frame.RightVector
+        p.CFrame=frame
+        for _,reverse in {false,true} do
+            j.Attachment0,j.Attachment1=if reverse then b else a,if reverse then a else b
+            q.CFrame=frame*CFrame.new(1.75,0,0)
+            q.AssemblyLinearVelocity=axis*120
+            q.AssemblyAngularVelocity=axis*12
+            workspace:StepPhysics(1/240)
+            near(q.Position,p.Position+axis*1.875,"slide after impact")
+            near(q.AssemblyLinearVelocity,axis*-60,"rebound")
+            near(q.AssemblyAngularVelocity,axis*12,"independent spin")
+            near(q.CFrame.UpVector,(frame*CFrame.Angles(.05,0,0)).UpVector,"rotation")
+        end
+    "#);
+}
+
+#[test]
 fn sliding_stops_keep_remaining_travel_and_shared_momentum() {
     run(r#"
         for _,class in {"PrismaticConstraint","CylindricalConstraint"} do
