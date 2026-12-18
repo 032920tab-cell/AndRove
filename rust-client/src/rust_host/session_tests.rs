@@ -572,6 +572,61 @@ fn received_players_capacity_tracks_internal_fields_in_shared_and_eager_worlds()
 }
 
 #[test]
+fn place_creator_requires_consistent_product_identity() {
+    for (field, value, expected) in [
+        ("placeId",42,7.), ("placeId",43,0.), ("assetId",43,0.),
+        ("targetId",43,0.), ("assetTypeId",8,0.), ("universeId",78,0.),
+    ] {
+        let mut row = json!({"AssetTypeId":9,"AssetId":42,"UniverseId":77,
+            "Creator":{"CreatorType":"Group","CreatorTargetId":7}});
+        row[field] = json!(value);
+        let mut session = Session::new();
+        command(&mut session,json!({"op":"init","memory_mb":32,"snapshot":{
+            "version":1,"sequence":0,"session_place":{"PlaceId":42,"GameId":77},
+            "client_api":{"productInfo":{"Asset":{"42":row}}},
+            "nodes":[{"id":"game","class_name":"DataModel","name":"game"}]
+        }}));
+        let result = command(&mut session,json!({"op":"execute","source":
+            "return game.CreatorId,game.CreatorType==Enum.CreatorType.Group"}));
+        assert_eq!(result["values"],json!([expected,expected!=0.]),"{field}: {result}");
+    }
+}
+
+#[test]
+fn partial_creator_updates_never_mix_conflicting_owners() {
+    for change_type in [false, true] {
+        let mut session = Session::new();
+        command(&mut session,json!({"op":"init","memory_mb":32,"snapshot":{
+            "version":1,"sequence":0,
+            "session_place":{"PlaceId":42,"GameId":77,"CreatorId":7,"CreatorType":1},
+            "nodes":[{"id":"game","class_name":"DataModel","name":"game"}]
+        }}));
+        let setup = command(&mut session,json!({"op":"execute","source":r#"
+            ids,kinds=0,0
+            game:GetPropertyChangedSignal("CreatorId"):Connect(function() ids+=1 end)
+            game:GetPropertyChangedSignal("CreatorType"):Connect(function() kinds+=1 end)
+        "#}));
+        assert_eq!(setup["ok"],true,"{setup}");
+        for (seq, matches) in [(1,false),(2,false),(3,true)] {
+            let fields = if change_type {
+                json!({"CreatorType":{"$enum":{"type":"CreatorType",
+                    "name":if matches {"Group"} else {"User"},"value":i32::from(matches)}}})
+            } else { json!({"CreatorId":if matches {7} else {18}}) };
+            let update = command(&mut session,json!({"op":"update","delta":{
+                "version":1,"delta":true,"sequence":seq,"actions":[
+                    {"kind":"set","id":"game","sequence":seq,"fields":fields}
+                ]}}));
+            assert_eq!(update["ok"],true,"{update}");
+            let result = command(&mut session,json!({"op":"execute","source":
+                "return game.CreatorId,game.CreatorType==Enum.CreatorType.Group,ids,kinds"}));
+            let owner = if matches {7.} else if change_type {0.} else {18.};
+            let changes = if matches {2.} else {1.};
+            assert_eq!(result["values"],json!([owner,matches,changes,changes]),"step {seq}: {result}");
+        }
+    }
+}
+
+#[test]
 fn place_reassignment_notifies_only_changed_session_metadata() {
     let mut session = Session::new();
     command(&mut session,json!({"op":"init","memory_mb":32,"snapshot":{

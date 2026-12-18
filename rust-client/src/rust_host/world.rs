@@ -5105,9 +5105,23 @@ fn get_property_from_entry(
                 "PlaceVersion" => number(key).filter(|v| *v <= i32::MAX as u64).map(Json::from),
                 "CreatorType" | "CreatorId" => number("CreatorId").filter(|id| *id > 0)
                     .zip(number("CreatorType").filter(|k| *k <= 1))
-                    .and_then(|(id, kind)| if key == "CreatorType" {
-                        enum_item_for("DataModel", key, kind as i64)
-                    } else { Some(id.into()) }),
+                    .and_then(|(owner, kind)| {
+                        // A partial override may describe a different owner.
+                        // Only complete the pair if the supplied half agrees.
+                        let other = if key == "CreatorType" { "CreatorId" } else { "CreatorType" };
+                        let (local, received) = stored_parts(world, id, other);
+                        if let Some(value) = local.or(received) {
+                            if other == "CreatorId" {
+                                if value.as_f64() != Some(owner as f64) { return None; }
+                            } else if value.as_u64() != Some(kind)
+                                && value != enum_item_for("DataModel", other, kind as i64)? {
+                                return None;
+                            }
+                        }
+                        if key == "CreatorType" {
+                            enum_item_for("DataModel", key, kind as i64)
+                        } else { Some(owner.into()) }
+                    }),
                 _ => number(key).map(Json::from),
             };
             if let Some(value) = value { return Ok(value); }

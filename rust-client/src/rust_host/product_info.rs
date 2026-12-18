@@ -192,10 +192,7 @@ pub(in crate::rust_host) fn place_creator(
     if place <= 0 { return None; }
     let universe = scoped_user::experience(ctx);
     metadata(lua, ctx, "Asset", place, |row| {
-        validate_target(row, "Asset", place).ok()?;
-        if row["AssetTypeId"] != 9 || !matches_universe(row, universe)
-            || row.get("PlaceId").is_some_and(|id| id.as_i64() != Some(place))
-        {
+        if row["AssetTypeId"] != 9 || !valid_experience_row(row, "Asset", place, universe) {
             return None;
         }
         let creator = &row["Creator"];

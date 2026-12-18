@@ -518,7 +518,8 @@ fn prepare_where<'a>(
                 .as_ref()
                 .is_some_and(|old| property_equal(key, old, value))
             {
-                if matches!((class.as_str(), key), ("Player", "UserId") | ("DataModel", "PlaceId")) {
+                if matches!((class.as_str(), key), ("Player", "UserId")
+                    | ("DataModel", "PlaceId" | "CreatorId" | "CreatorType")) {
                     receipt.1.push(id);
                 }
                 changes.push(Change {
