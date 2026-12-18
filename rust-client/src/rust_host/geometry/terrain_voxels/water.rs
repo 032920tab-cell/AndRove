@@ -419,6 +419,93 @@ enum Pool {
     Shell(std::rc::Rc<PoolMesh>),
 }
 
+pub(in crate::rust_host::geometry) fn edited_shell(ctx: &WorldRef,id: &str) -> Option<std::rc::Rc<PoolMesh>> {
+    match pool(ctx,id)? {
+        Pool::Shell(shell) => Some(shell),
+        Pool::Boxes(_) => None,
+    }
+}
+
+impl PoolMesh {
+    pub(in crate::rust_host::geometry) fn ray(&self,ctx: &WorldRef,id: &str,o: Vector,d: Vector,
+        limit: f64,blocked: Option<&mut bool>,work: &mut usize) -> mlua::Result<Option<(f64,Vector)>> {
+        // Clip the ray to each replaced cell, then merge adjacent cuts.
+        // A shared face between two empty cells isn't a water surface.
+        let end = add3(o,scale3(d,limit));
+        let low = std::array::from_fn(|i| o[i].min(end[i])-1e-7);
+        let high = std::array::from_fn(|i| o[i].max(end[i])+1e-7);
+        let mut cuts = Vec::new();
+        let mut visit = |pos: [i32;3]| {
+            let (mut near,mut far) = (f64::NEG_INFINITY,f64::INFINITY);
+            let (mut enter,mut exit) = ([0.;3],[0.;3]);
+            for i in 0..3 {
+                let a = f64::from(pos[i])*CELL_SIZE;
+                if d[i] == 0. {
+                    if o[i] < a || o[i] >= a+CELL_SIZE { return; }
+                    continue;
+                }
+                let t = (a-o[i])/d[i];
+                let u = (a+CELL_SIZE-o[i])/d[i];
+                let mut normal = [0.;3];
+                normal[i] = -d[i].signum();
+                if t.min(u)>near { near=t.min(u); enter=normal; }
+                if t.max(u)<far { far=t.max(u); exit=normal; }
+                if near>=far || near>limit || far<0. { return; }
+            }
+            cuts.push((near,far,enter,exit));
+        };
+        if let Some((lo,hi)) = aabb_cell_bounds(low,high) {
+            for cell in self.drains(lo,hi) { visit(cell); }
+        }
+        with_grid(ctx,id,|grid| {
+            if let Some(grid) = grid {
+                for_each_cell_in_grid_aabb(grid,low,high,|cell,_| { visit(cell); true });
+            }
+        });
+        *work = work.saturating_add(cuts.len()+self.faces.len());
+        if *work>1_000_000 { return Err(err("ray query geometry work limit exceeded")); }
+        cuts.sort_unstable_by(|a,b| a.0.total_cmp(&b.0));
+        let mut count = 0;
+        for i in 0..cuts.len() {
+            let cut = cuts[i];
+            if count>0 && cut.0<=cuts[count-1].1+1e-9 {
+                let prev = &mut cuts[count-1];
+                if cut.1>prev.1 { prev.1=cut.1; prev.3=cut.3; }
+            } else {
+                cuts[count]=cut;
+                count+=1;
+            }
+        }
+        cuts.truncate(count);
+        let masked = |t| {
+            let i = cuts.partition_point(|c| c.1<t);
+            cuts.get(i).is_some_and(|c| c.0<=t)
+        };
+        let inside = |p: Vector,work: &mut usize| {
+            if (0..3).any(|i| p[i]<self.low[i] || p[i]>self.high[i]) { return Ok(false); }
+            mesh_contains(&self.faces,p,work)
+        };
+        if let Some(flag) = blocked {
+            if !masked(0.) && inside(o,work)? { *flag=true; return Ok(None); }
+        }
+        let mut best = None;
+        let mut distance = limit;
+        for &[a,b,c] in self.candidates(low,high) {
+            if let Some((t,n)) = ray_triangle(o,d,a,b,c,distance) {
+                if !masked(t) { distance=t; best=Some((t,n)); }
+            }
+        }
+        for (a,b,enter,exit) in cuts {
+            if a>distance { break; }
+            for (t,n,side) in [(a,enter,-1.),(b,exit,1.)] {
+                if t<0. || t>distance { continue; }
+                if inside(add3(o,scale3(d,t+side*1e-7)),work)? { return Ok(Some((t,n))); }
+            }
+        }
+        Ok(best)
+    }
+}
+
 fn tanks(ctx: &WorldRef, id: &str) -> Option<std::rc::Rc<[Tank]>> {
     match pool(ctx,id)? {
         Pool::Boxes(boxes) => Some(boxes),

@@ -1037,6 +1037,23 @@ fn sloping_water_shell_local_buoyancy_and_sensor() {
         local saved=t:CopyRegion(Region3int16.new(vi(-1,2,-1),vi(1,4,0)))
         t:FillBlock(cf(2,10,2),v(4,4,4),Enum.Material.Air)
         assert(t:CountCells()==5,t:CountCells())
+        local params=RaycastParams.new()
+        params.FilterType=Enum.RaycastFilterType.Include
+        params.FilterDescendantsInstances={t}
+        local function ray(o,d) return workspace:Raycast(o,d,params) end
+        assert(not ray(v(2,6,2),v(0,5,0)),"drained floor still hit")
+        local floor=ray(v(2,6,2),v(0,10,0))
+        assert(floor and floor.Material==Enum.Material.Water)
+        near(floor.Position.Y,12)
+        near(floor.Normal.Y,-1)
+        local wall=ray(v(2,10,2),v(0,0,-6))
+        assert(wall and wall.Material==Enum.Material.Water)
+        near(wall.Position.Z,0)
+        near(wall.Normal.Z,1)
+        near(ray(v(2,20,2),v(0,-15,0)).Position.Y,14)
+        params.IgnoreWater=true
+        assert(not ray(v(2,10,2),v(0,0,-6)))
+        params.IgnoreWater=false
         t:PasteRegion(saved,vi(4,2,-1),true)
         assert(t:CountCells()==8,t:CountCells())
         local _,copy=t:ReadVoxels(Region3.new(v(16,8,-4),v(24,16,0)),4)
@@ -1046,6 +1063,17 @@ fn sloping_water_shell_local_buoyancy_and_sensor() {
     "#)).exec().unwrap();
     assert_eq!(sample(1.),0.);
     assert!((sample(-3.)-1.).abs()<1e-10);
+    lua.load(format!("{SETUP}\n{}",r#"
+        t:FillBlock(cf(2,10,-2),v(4,4,4),Enum.Material.Air)
+        local params=RaycastParams.new()
+        params.FilterType=Enum.RaycastFilterType.Include
+        params.FilterDescendantsInstances={t}
+        assert(not workspace:Raycast(v(2,10,2),v(0,0,-8),params),"phantom seam between drains")
+        local hit=workspace:Raycast(v(2,10,2),v(-5,0,0),params)
+        assert(hit and hit.Material==Enum.Material.Water)
+        near(hit.Position.X,0)
+        near(hit.Normal.X,1)
+    "#)).exec().unwrap();
 }
 
 #[test]

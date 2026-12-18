@@ -3415,8 +3415,14 @@ fn ray_terrain(
                 (t, n, material)
             }),
             Some("triangle_mesh") => {
-                let hit = ray_mesh(ctx, id, data, origin, direction, snap_limit, false,
-                    blocked_origin, work)?;
+                let edited_water = data.get("material").and_then(|v| material_value(v).ok()) == Some(2048)
+                    && (data.get("__DrainedWaterCells").is_some() || terrain_has_sparse_voxels(ctx,id));
+                let shell = edited_water.then(|| terrain_voxels::water::edited_shell(ctx,id)).flatten();
+                let hit = if let Some(shell) = shell {
+                    shell.ray(ctx,id,origin,direction,snap_limit,blocked_origin,work)?
+                } else {
+                    ray_mesh(ctx, id, data, origin, direction, snap_limit, false, blocked_origin, work)?
+                };
                 hit.map(|(t, n)| {
                     let material = terrain_mesh_material(world, id, data)
                         .map(|code| json!({"$enum":{"type":"Material","value":code}}))
