@@ -5606,7 +5606,12 @@ fn validate_assembly_report(value: Json, center: bool) -> mlua::Result<Json> {
 }
 
 pub(crate) fn assembly_center_for_motion(ctx: &WorldRef, id: &str) -> Option<[f64;3]> {
-    let center = mass_assembly_value(ctx, id, "AssemblyCenterOfMass").ok()?;
+    let members = mass_assembly_members(ctx, id).ok()?;
+    assembly_center_for_members(ctx, id, &members)
+}
+
+pub(crate) fn assembly_center_for_members(ctx: &WorldRef, id: &str, members: &[String]) -> Option<[f64;3]> {
+    let center = mass_value_for_members(ctx, id, "AssemblyCenterOfMass", members).ok()?;
     part_velocity::motion_vector(&center, "AssemblyCenterOfMass").ok()
 }
 
@@ -5639,7 +5644,7 @@ fn for_each_mass_contributor(
 
 fn mass_assembly_value(ctx: &WorldRef, id: &str, key: &str) -> mlua::Result<Json> {
     let members = mass_assembly_members(ctx, id)?;
-    mass_value_for_members(ctx, id, key, members)
+    mass_value_for_members(ctx, id, key, &members)
 }
 
 pub(super) fn query_mass(
@@ -5650,16 +5655,16 @@ pub(super) fn query_mass(
     }
     let members = mass_assembly_members(ctx, id)?;
     *work = work.saturating_add(members.len());
-    mass_value_for_members(ctx, id, key, members)
+    mass_value_for_members(ctx, id, key, &members)
 }
 
 fn mass_value_for_members(
-    ctx: &WorldRef, id: &str, key: &str, members: Vec<String>,
+    ctx: &WorldRef, id: &str, key: &str, members: &[String],
 ) -> mlua::Result<Json> {
     let is_center = key == "AssemblyCenterOfMass";
     if let Ok(value) = world::get_property(ctx, id, key) {
-        if !value.is_null() && !mass_assembly_authored(ctx, id, &members, is_center)
-            && mass_assembly_report_current(ctx, id, &members, key)? {
+        if !value.is_null() && !mass_assembly_authored(ctx, id, members, is_center)
+            && mass_assembly_report_current(ctx, id, members, key)? {
             return validate_assembly_report(value, is_center);
         }
     }
@@ -5678,7 +5683,7 @@ fn mass_value_for_members(
     let mut total = 0.;
     let mut total32 = 0f32;
     let mut weighted = [0.; 3];
-    for_each_mass_contributor(ctx, id, &members, None, |part| {
+    for_each_mass_contributor(ctx, id, members, None, |part| {
         let mass = part_mass_properties::read(ctx, part)?;
         total += mass;
         if is_center {

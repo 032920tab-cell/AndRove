@@ -756,18 +756,21 @@ fn update(lua: &Lua, ctx: &world::WorldRef, id: &str) -> mlua::Result<()> {
         let mut buoyancy = ZERO;
         let mut torque = ZERO;
         if let (Some(part), Some(root)) = (part.filter(|p| world::is_a(ctx, p, "BasePart")), root) {
-            let air = Air::read(ctx, &root);
-            let v = read_vec3_prop(ctx, &part, "AssemblyLinearVelocity").unwrap_or_default();
-            let w = read_vec3_prop(ctx, &part, "AssemblyAngularVelocity").unwrap_or_default();
-            let pos = read_part_frame(ctx, &part).unwrap_or_default().0;
-            let center = geometry::assembly_center_for_motion(ctx, &part).unwrap_or(pos);
+            let motion = || (
+                read_vec3_prop(ctx, &part, "AssemblyLinearVelocity").unwrap_or_default(),
+                read_vec3_prop(ctx, &part, "AssemblyAngularVelocity").unwrap_or_default(),
+            );
             if class == "AtmosphereSensor" {
-                let local = air.at(pos, at);
+                let (v, w) = motion();
+                let pos = read_part_frame(ctx, &part).unwrap_or_default().0;
+                let local = Air::read(ctx, &root).at(pos, at);
                 density = local.density;
-                relative = sub3(local.wind, add3(v, cross3(w, sub3(pos, center))));
+                relative = sub3(local.wind, v);
+                if w != ZERO {
+                    let center = geometry::assembly_center_for_motion(ctx, &part).unwrap_or(pos);
+                    relative = sub3(relative, cross3(w, sub3(pos, center)));
+                }
             } else if class == "FluidForceSensor" {
-                let members = joint_graph::Graph::build(ctx, joint_graph::Scope::Rigid)?
-                    .connected(&part, true)?;
                 let terrain = ctx
                     .borrow()
                     .nodes
@@ -777,38 +780,43 @@ fn update(lua: &Lua, ctx: &world::WorldRef, id: &str) -> mlua::Result<()> {
                         ctx.borrow().nodes.live_parent_str(t).as_deref() == Some(root.as_str())
                             && physics_water::exerts_force(ctx, t)
                     });
-                let gravity = read_gravity(ctx, &root);
-                let enabled = read_enum_val(ctx, &root, "FluidForces") == Some(1);
-                for p in std::iter::once(part).chain(members) {
-                    let (Some((pos, rot)), Some(size)) =
-                        (read_part_frame(ctx, &p), read_part_size(ctx, &p))
-                    else {
-                        continue;
-                    };
-                    let aerodynamic =
-                        enabled && read_bool(ctx, &p, "EnableFluidForces") != Some(false);
-                    if !aerodynamic && terrain.is_none() {
-                        continue;
-                    }
-                    let half = scale3(size, 0.5);
-                    let shape = geometry::simulation_shape(&ctx.borrow(), &p);
-                    if aerodynamic {
-                        let local = air.at(pos, at);
-                        load.sample(ctx, &p, &local, shape, half, rot, sub3(pos, center), v, w);
-                    }
-                    if let Some(t) = &terrain {
-                        let wet =
-                            physics_water::immersion(ctx, t, &p, shape, pos, &rot, half, false);
-                        if wet.fraction > 0. {
-                            let force = [
-                                0.,
-                                gravity
-                                    * wet.fraction
-                                    * geometry::part_mass_properties::volume(ctx, &p, size),
-                                0.,
-                            ];
-                            buoyancy = add3(buoyancy, force);
-                            torque = add3(torque, cross3(sub3(wet.center, center), force));
+                let air = Air::simulation(ctx, &root);
+                // Still publish zero loads below to clear previous readings.
+                if air.is_some() || terrain.is_some() {
+                    let (v, w) = if air.is_some() { motion() } else { (ZERO, ZERO) };
+                    let members = joint_graph::Graph::build(ctx, joint_graph::Scope::Rigid)?
+                        .connected(&part, true)?;
+                    let center = geometry::assembly_center_for_members(ctx, &part, &members)
+                        .unwrap_or_else(|| read_part_frame(ctx, &part).unwrap_or_default().0);
+                    let gravity = if terrain.is_some() { read_gravity(ctx, &root) } else { 0. };
+                    for p in std::iter::once(part).chain(members) {
+                        let aerodynamic = air.filter(|_| read_bool(ctx, &p, "EnableFluidForces") != Some(false));
+                        if aerodynamic.is_none() && terrain.is_none() { continue; }
+                        let (Some((pos, rot)), Some(size)) =
+                            (read_part_frame(ctx, &p), read_part_size(ctx, &p))
+                        else {
+                            continue;
+                        };
+                        let half = scale3(size, 0.5);
+                        let shape = geometry::simulation_shape(&ctx.borrow(), &p);
+                        if let Some(air) = aerodynamic {
+                            let local = air.at(pos, at);
+                            load.sample(ctx, &p, &local, shape, half, rot, sub3(pos, center), v, w);
+                        }
+                        if let Some(t) = &terrain {
+                            let wet =
+                                physics_water::immersion(ctx, t, &p, shape, pos, &rot, half, false);
+                            if wet.fraction > 0. {
+                                let force = [
+                                    0.,
+                                    gravity
+                                        * wet.fraction
+                                        * geometry::part_mass_properties::volume(ctx, &p, size),
+                                    0.,
+                                ];
+                                buoyancy = add3(buoyancy, force);
+                                torque = add3(torque, cross3(sub3(wet.center, center), force));
+                            }
                         }
                     }
                 }
@@ -1693,6 +1701,32 @@ mod checks {
             near(f.Torque,v(-36,0,0)*(.5*density*40^2))
             workspace:StepPhysics(1/240,{p})
             assert(p.AssemblyAngularVelocity.X<0)
+        "#).exec().unwrap();
+    }
+
+    #[test]
+    fn welded_sensor_loads_clear_and_recover_with_air_density() {
+        let (lua, ctx, _) = tests::setup_world(vec![]);
+        world::set_engine_property(&ctx, "ws", "FluidForces",
+            json!({"$enum":{"type":"FluidForces","value":1}}), None).unwrap();
+        lua.load(r#"
+            local a, b = Instance.new("Part", workspace), Instance.new("Part", workspace)
+            a.Position, b.Position = Vector3.zero, Vector3.yAxis * 10
+            local weld = Instance.new("WeldConstraint", a)
+            weld.Part0, weld.Part1 = a, b
+            local weather = Instance.new("AtmosphereSensor", b)
+            local fluid = Instance.new("FluidForceSensor", b)
+            a.AssemblyLinearVelocity = Vector3.xAxis * 20
+            assert(weather.RelativeWindVelocity == -Vector3.xAxis * 20)
+            a.AssemblyAngularVelocity = Vector3.zAxis * 2
+            assert(weather.RelativeWindVelocity == -Vector3.xAxis * 10)
+            local f, t = fluid.Force, fluid.Torque
+            assert(f.Magnitude > 0 and t.Magnitude > 0)
+            local density = workspace.AirDensity
+            workspace.AirDensity = 0
+            assert(fluid.Force == Vector3.zero and fluid.Torque == Vector3.zero)
+            workspace.AirDensity = density
+            assert((fluid.Force - f).Magnitude < .0001 and (fluid.Torque - t).Magnitude < .0001)
         "#).exec().unwrap();
     }
 
