@@ -3442,7 +3442,13 @@ fn local_player_id<'a>(
     if matches.next().is_some() {
         return Err("ambiguous-session-player");
     }
-    Ok(result)
+    // UserId and Parent can arrive in separate receipts. Keep the
+    // candidate indexed but defer VM readiness and RPC initialization
+    // until it belongs to Players. Check ambiguity before filtering;
+    // an already-bound RPC session still validates every receipt.
+    Ok(result.filter(|id| {
+        world.parent(id).and_then(|parent| world.class_name(parent)) == Some("Players")
+    }))
 }
 
 fn local_network_owner(
@@ -7460,6 +7466,62 @@ mod runtime_tests {
         assert_eq!(p["world_packets_committed"], 1);
         assert_eq!(p["world_nodes"], 2);
         assert_eq!(p["initial_world_tag_received"], false);
+    }
+
+    #[test]
+    fn player_outside_players_cannot_satisfy_join_or_hide_duplicate_identity() {
+        let mut world = engine_world();
+        world.ingest(&fixture_globals()).unwrap();
+        world.ingest(&[131, 16, 13, 0, 0, 0, 0]).unwrap();
+        world.ingest(&fixture_create(3, 2, &42f64.to_le_bytes(), 1)).unwrap();
+        assert_eq!(world.local_player().unwrap(), None);
+        assert!(world.rpc.is_none());
+        assert!(!world.world_and_player_seen);
+        let duplicate = fixture_create(4, 2, &42f64.to_le_bytes(), 2);
+        assert_eq!(world.ingest(&duplicate).unwrap_err(), "ambiguous-session-player");
+        assert!(world.rpc.is_none());
+        assert!(!world.world_and_player_seen);
+    }
+
+    #[test]
+    fn delayed_player_parent_defers_join_until_players_binding() {
+        for interactive in [false, true] {
+            let mut world = engine_world();
+            let dashboard = crate::dashboard::DashboardControl::new();
+            if interactive {
+                let config = RuntimeConfig::interactive(32, dashboard.clone()).unwrap();
+                world.engine = Some(LiveRuntime::new(config, "fixture".into()).unwrap());
+            }
+            world.ingest(&fixture_globals()).unwrap();
+            world.ingest(&[131, 16, 13, 0, 0, 0, 0]).unwrap();
+            let mut player = fixture_create(3, 2, &42f64.to_le_bytes(), 2);
+            // Replace the last parent GUID and terminator with nil and terminator.
+            player.truncate(player.len() - 6);
+            player.extend([0, 0]);
+            world.ingest(&player).unwrap();
+            assert_eq!(world.local_player().unwrap(), None);
+            assert!(world.rpc.is_none());
+            assert!(!world.world_and_player_seen);
+            if interactive {
+                assert_eq!(dashboard.telemetry()["load_stage"], "local_player");
+                assert!(!dashboard.ready());
+            }
+            // Parent arrives separately, without another UserId or load tag.
+            world.ingest(&[131, 3, 1, 3, 0, 0, 0, 2, 0, 0, 1, 2, 0, 0, 0, 0]).unwrap();
+            assert_eq!(world.local_player().unwrap().as_deref(), Some("1:3"));
+            assert!(world.rpc.is_some());
+            assert!(world.world_and_player_seen);
+            if interactive {
+                let deadline = Instant::now() + Duration::from_secs(3);
+                while !dashboard.ready() && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                assert!(dashboard.ready());
+                let report = world.finish_engine().unwrap();
+                assert_eq!(report["ok"], true, "{report}");
+                assert_eq!(report["local_player_bound"], true);
+            }
+        }
     }
 
     #[test]
