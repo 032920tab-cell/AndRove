@@ -171,20 +171,22 @@ impl DashboardControl {
         }
     }
     pub fn telemetry(&self) -> Value {
-        let ready = self.ready();
-        let mut result = self
+        let (ready, mut result) = self
             .0
             .state
             .lock()
             .map(|mut s| {
+                // A teleport can replace the allocation while we wait for
+                // this lock. Never use the previous VM's readiness here.
+                let ready = self.ready();
                 // Discard the loading-only counters before cloning telemetry
                 // so long-running sessions don't copy them on every sample.
                 if ready {
                     s.telemetry.remove("load_progress");
                 }
-                Value::Object(s.telemetry.clone())
+                (ready, Value::Object(s.telemetry.clone()))
             })
-            .unwrap_or_else(|_| json!({}));
+            .unwrap_or_else(|_| (false, json!({})));
         result["luau_ready"] = json!(ready);
         if ready {
             if let Some(stage) = result.get_mut("load_stage") {
@@ -322,6 +324,34 @@ mod tests {
         assert!(c.execute("return 2".into()).is_err());
         c.request_leave();
         assert!(c.status(1).is_err());
+    }
+    #[test]
+    fn dashboard_samples_readiness_from_the_same_allocation_as_progress() {
+        let c = DashboardControl::new();
+        let writer = c.clone();
+        let publish = std::thread::spawn(move || {
+            for seq in 1..=4000 {
+                let mut state = writer.0.state.lock().unwrap();
+                state.telemetry.insert("allocation_seq".into(), json!(seq));
+                state.telemetry.insert("load_stage".into(), json!("world"));
+                state.telemetry.insert("load_progress".into(), json!({"world_nodes":seq}));
+                writer.0.ready.store(seq % 2 == 1, Ordering::Release);
+            }
+        });
+        while !publish.is_finished() {
+            let sample = c.telemetry();
+            let Some(seq) = sample["allocation_seq"].as_u64() else { continue };
+            assert_eq!(sample["luau_ready"], seq % 2 == 1, "{sample}");
+            if seq % 2 == 0 {
+                assert_eq!(sample["load_stage"], "world");
+                assert_eq!(sample["load_progress"]["world_nodes"], seq);
+            } else {
+                assert_eq!(sample["load_stage"], "ready");
+                assert!(sample.get("load_progress").is_none());
+            }
+        }
+        publish.join().unwrap();
+        assert_eq!(c.telemetry()["load_progress"]["world_nodes"], 4000);
     }
     #[test]
     fn dashboard_teleport_discards_previous_server_measurements() {
