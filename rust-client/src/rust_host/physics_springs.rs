@@ -157,6 +157,7 @@ impl System {
         // Solve (compliance + h J M^-1 J^T) F = -extension*k/drag - Jv.
         // Restart conjugate gradients whenever a force hits a bound.
         let mut previous = 0.;
+        let mut hit_bound = false;
         for _ in 0..(self.rows.len() * 3).min(32) {
             let norm: f64 = self.rows.iter().map(|r| r.gradient().powi(2)).sum();
             if norm < 1e-24 || !norm.is_finite() {
@@ -191,6 +192,7 @@ impl System {
             if !step.is_finite() {
                 break;
             }
+            hit_bound |= step == bound;
             previous = if step == bound { 0. } else { norm };
             for r in &mut self.rows {
                 // Snap the limiting row exactly to its bound. Rounding just
@@ -204,12 +206,16 @@ impl System {
                 r.residual -= step * r.product;
             }
         }
-        if self.rows.len() > self.primary
+        // Each distinct cap can consume a whole CG iteration. If the
+        // bounded solve stalled, a projected sweep can clamp many rows
+        // at once without scaling the iteration budget with joint count.
+        let unfinished = hit_bound && self.rows.iter().any(|r| r.gradient().abs() > 1e-12);
+        let clipped_swing = self.rows.len() > self.primary
             && self.rows[..self.primary]
                 .iter()
-                .any(|r| r.partner != 0 && r.force.hypot(self.rows[r.partner].force) > r.cap)
-        {
-            self.resolve_swing_limits(joints, bodies, h);
+                .any(|r| r.partner != 0 && r.force.hypot(self.rows[r.partner].force) > r.cap);
+        if unfinished || clipped_swing {
+            self.refine_limits(joints, bodies, h);
         }
         for r in &self.rows {
             let mc = &joints[r.index];
@@ -236,10 +242,10 @@ impl System {
         }
     }
 
-    // A clipped swing changes the point speeds seen by the other springs.
+    // A clipped force or torque changes the speeds seen by other springs.
     // Refine the box solution with projected block Gauss-Seidel. Scratch
     // motion holds only changes since CG; residual tracks compliance changes.
-    fn resolve_swing_limits(
+    fn refine_limits(
         &mut self,
         joints: &[MechanicalConstraintSpec],
         bodies: &[SimulatedAssembly],

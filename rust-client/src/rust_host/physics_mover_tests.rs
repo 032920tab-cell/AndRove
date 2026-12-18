@@ -11642,6 +11642,28 @@ fn linked_springs_cancel_symmetric_lever_torques() {
 }
 
 #[test]
+fn linked_springs_respect_more_than_thirty_two_distinct_force_caps() {
+    run(r#"
+        p.Anchored=true
+        local q,b=body(10)
+        local springs={}
+        for i=1,48 do
+            local s=Instance.new("SpringConstraint",workspace)
+            s.Attachment0,s.Attachment1=a,b
+            s.FreeLength,s.Stiffness,s.Damping=8,120,0
+            s.MaxForce=i
+            springs[i]=s
+        end
+        workspace:StepPhysics(1/240)
+        -- Extension remains close to 2, so every spring is force limited.
+        for i,s in springs do
+            near(s:GetDebugAppliedForce(1),v(-i,0,0),"limited spring "..i)
+        end
+        near(q.AssemblyLinearVelocity,v(-1176/1920,0,0),"total impulse")
+    "#);
+}
+
+#[test]
 fn linked_springs_share_support_and_keep_individual_force_caps() {
     run(r#"
         workspace.Gravity=60
