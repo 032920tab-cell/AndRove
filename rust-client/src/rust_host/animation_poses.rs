@@ -98,6 +98,11 @@ fn stored_ref_is(ctx: &WorldRef, id: &str, key: &str, expected: &Option<Json>) -
 /// rebuilt, for this process (diagnostics: the session's end report).
 pub(crate) static RIG_CACHE_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub(crate) static RIG_BUILDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(test)]
+thread_local! {
+    // Production diagnostics count all workers, but parallel tests must not.
+    static TEST_RIG_BUILDS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
 /// `refs_hold`: the node map's log shows none of the entry's joint references changed
 /// since they were confirmed. `now`: where the log stood when this plan began.
 fn cached_rig(
@@ -131,6 +136,8 @@ fn cached_rig(
         }
     }
     RIG_BUILDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    #[cfg(test)]
+    TEST_RIG_BUILDS.set(TEST_RIG_BUILDS.get() + 1);
     let mut refs = Vec::new();
     let mut watch = RigWatch::default();
     let rig = rig(ctx, animator, &mut refs, &mut watch)?.map(Rc::new);
