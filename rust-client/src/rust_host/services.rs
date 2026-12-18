@@ -3157,10 +3157,16 @@ run_info_wrapper!(run_script_time, "GetTotalScriptPlusExecutionTime");
 run_info_wrapper!(run_noop, "Pause");
 
 fn run_bind_simulation(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Result<MultiValue> {
-    run_bind(lua, ctx, id, "BindToSimulation", "PreSimulation", args)
+    run_bind(lua, ctx, id, "BindToSimulation", "fixed:simulation", args)
 }
 fn run_bind_animation(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Result<MultiValue> {
-    run_bind(lua, ctx, id, "BindToAnimation", "PreAnimation", args)
+    run_bind(lua, ctx, id, "BindToAnimation", "fixed:animation", args)
+}
+fn run_bind_simulation_parallel(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Result<MultiValue> {
+    run_bind(lua, ctx, id, "BindToSimulationParallel", "fixed:simulation", args)
+}
+fn run_bind_animation_parallel(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Result<MultiValue> {
+    run_bind(lua, ctx, id, "BindToAnimationParallel", "fixed:animation", args)
 }
 /// RunService:BindToSimulation / BindToAnimation(callback, frequency?, priority?):
 /// calls `callback(deltaTime)` every simulation (or animation) step at the
@@ -3189,46 +3195,27 @@ fn run_bind(
             )));
         }
     };
-    let hz = match args.next() {
-        None | Some(Value::Nil) => 60.,
-        Some(value) => {
-            let item = match &value {
-                Value::UserData(ud) => ud.get::<i64>("Value").ok(),
-                Value::Integer(n) => Some(*n),
-                Value::Number(n) => Some(*n as i64),
-                _ => None,
-            };
-            match item {
-                Some(0) => 60.,
-                Some(1) => 30.,
-                Some(2) => 15.,
-                Some(3) => 10.,
-                Some(4) => 5.,
-                Some(5) => 1.,
-                _ => {
-                    return Err(mlua::Error::RuntimeError(format!(
-                        "invalid argument #2 to '{method}' (Enum.StepFrequency expected)"
-                    )))
-                }
-            }
-        }
+    let item = match args.next() {
+        None | Some(Value::Nil) => Some(0),
+        Some(Value::UserData(ud)) if super::enums::enum_item_matches(&ud, "StepFrequency")? =>
+            ud.get::<i64>("Value").ok(),
+        Some(Value::Integer(n)) => Some(n),
+        Some(Value::Number(n)) if n.fract() == 0. => Some(n as i64),
+        _ => None,
     };
-    let interval: f64 = 1. / hz;
-    let pending = std::cell::Cell::new(0f64);
-    let wrapper = lua.create_function(move |_, delta: Option<f64>| {
-        let total = pending.get() + delta.unwrap_or(1. / 60.).max(0.);
-        // A little slack so 60 Hz binds fire on every 60 Hz frame.
-        if total + 1e-4 < interval {
-            pending.set(total);
-            return Ok(());
-        }
-        pending.set(0.);
-        callback.call::<()>(total)
-    })?;
-    let Value::UserData(signal) = super::signals::signal(lua, ctx, id, event)? else {
-        return Err(mlua::Error::RuntimeError(format!("{method} is unavailable")));
+    let period = item.and_then(|n| [1, 2, 4, 6, 12, 60].get(n as usize).copied())
+        .ok_or_else(|| mlua::Error::RuntimeError(format!(
+            "invalid argument #2 to '{method}' (Enum.StepFrequency expected)"
+        )))?;
+    let priority = match args.next() {
+        None | Some(Value::Nil) => 2000,
+        Some(value) => lua.coerce_integer(value)?.and_then(|n| i32::try_from(n).ok())
+            .ok_or_else(|| mlua::Error::RuntimeError(format!(
+                "invalid argument #3 to '{method}' (integer expected)"
+            )))?,
     };
-    let connection: Value = signal.call_method("Connect", wrapper)?;
+    let connection = super::signals::bind_fixed(lua, ctx, id, event, callback,
+        period, priority, method.ends_with("Parallel"))?;
     Ok(MultiValue::from_vec(vec![connection]))
 }
 
@@ -9744,9 +9731,9 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
         ("Reset", run_noop),
         ("SetPredictionMode", run_noop),
         ("BindToSimulation", run_bind_simulation),
-        ("BindToSimulationParallel", run_bind_simulation),
+        ("BindToSimulationParallel", run_bind_simulation_parallel),
         ("BindToAnimation", run_bind_animation),
-        ("BindToAnimationParallel", run_bind_animation),
+        ("BindToAnimationParallel", run_bind_animation_parallel),
     ] {
         world::register_method(ctx, "RunService", name, method);
     }

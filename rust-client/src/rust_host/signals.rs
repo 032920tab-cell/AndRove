@@ -137,6 +137,8 @@ impl Default for SignalHub {
 struct ConnectionRecord {
     id: u64,
     priority: i32,
+    fixed_period: u8,
+    fixed_remaining: u8,
     callback: Option<Function>,
     waiter: Option<Thread>,
     creator_thread: Option<Thread>,
@@ -946,6 +948,8 @@ pub(crate) fn connect_managed(
     hub.push_record(&signal_key, ConnectionRecord {
         id: conn_id,
         priority: 0,
+        fixed_period: 0,
+        fixed_remaining: 0,
         callback: Some(callback),
         waiter: None,
         creator_thread: Some(creator),
@@ -1009,6 +1013,8 @@ pub fn connect_native(
     hub.push_record(&signal_key, ConnectionRecord {
         id: conn_id,
         priority: 0,
+        fixed_period: 0,
+        fixed_remaining: 0,
         callback: None,
         waiter: None,
         creator_thread: None,
@@ -1576,6 +1582,8 @@ fn register_waiter(lua: &Lua, key: SignalKey, hub: Weak<RefCell<SignalHub>>) -> 
         state.push_record(&key, ConnectionRecord {
             id,
             priority: 0,
+            fixed_period: 0,
+            fixed_remaining: 0,
             callback: None,
             waiter: Some(thread.clone()),
             creator_thread: Some(thread.clone()),
@@ -1804,6 +1812,56 @@ pub(super) fn connect_callback(
     Ok(Value::UserData(lua.create_userdata(connection)?))
 }
 
+pub(super) fn bind_fixed(
+    lua: &Lua, ctx: &WorldRef, id: &str, phase: &str, callback: Function,
+    period: u8, priority: i32, parallel: bool,
+) -> Result<Value> {
+    let hub = app_hub(lua)?;
+    let key = make_signal_key(ctx, id, phase);
+    let connection = connect_to(lua, &hub, &key, Some(callback), false, parallel)?;
+    {
+        let mut state = hub.borrow_mut();
+        let rows = state.signals.get_mut(&key).unwrap();
+        let mut row = rows.pop().unwrap();
+        row.priority = priority;
+        row.fixed_period = period;
+        row.fixed_remaining = period;
+        let at = rows.partition_point(|r| r.priority <= priority);
+        rows.insert(at, row);
+    }
+    Ok(Value::UserData(lua.create_userdata(connection)?))
+}
+
+pub(super) fn fire_fixed(lua: &Lua, ctx: &WorldRef, id: &str, phase: &str, ticks: u8) -> Result<()> {
+    let hub = app_hub(lua)?;
+    let key = SignalKeyRef(world_key(ctx), id, phase);
+    let mut state = hub.borrow_mut();
+    let Some(rows) = state.signals.get_mut(&key) else { return Ok(()) };
+    let mut deliveries = Vec::new();
+    let depth = scheduler::current_depth(lua) + 1;
+    // Tick first, priority second: a slow frame must not run several
+    // iterations of one controller before the others get their first turn.
+    for _ in 0..ticks {
+        for row in rows.iter_mut() {
+            if !row.connected || !row.enabled || row.fixed_period == 0 { continue; }
+            row.fixed_remaining -= 1;
+            if row.fixed_remaining != 0 { continue; }
+            row.fixed_remaining = row.fixed_period;
+            let Some(callback) = row.callback.clone() else { continue };
+            let gate = row.delivery_gate();
+            deliveries.push((callback, row.creator_thread.clone(), gate, row.fixed_period, row.parallel));
+        }
+    }
+    drop(state);
+    for (callback, creator, gate, period, parallel) in deliveries {
+        let thread = scheduler::enqueue_gated(lua, callback,
+            MultiValue::from_vec(vec![Value::Number(f64::from(period) / 60.)]),
+            creator.as_ref(), gate, depth)?;
+        if parallel { scheduler::start_parallel(lua, &thread)?; }
+    }
+    Ok(())
+}
+
 fn connect_to(
     lua: &Lua,
     hub: &SignalHubRef,
@@ -1830,6 +1888,8 @@ fn connect_to(
     state.push_record(key, ConnectionRecord {
         id,
         priority: 0,
+        fixed_period: 0,
+        fixed_remaining: 0,
         callback,
         waiter: None,
         creator_thread: Some(creator),

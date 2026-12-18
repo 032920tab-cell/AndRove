@@ -166,6 +166,7 @@ pub(crate) fn timings(lua: &Lua) -> serde_json::Value {
 
 #[derive(Default)]
 struct FrameAdmission {
+    tick_fraction: f64,
     callbacks: Vec<(Thread, u64)>,
     elapsed: f64,
     /// Time owed to (positive) or borrowed from (negative) the FPS cap's interval by
@@ -223,6 +224,11 @@ pub(crate) fn step(
         return Ok(report);
     }
     let elapsed = admission.elapsed;
+    // Keep sub-tick time across admitted frames. Limit backlog after a
+    // suspended client to one second of catch-up work.
+    let ticks = admission.tick_fraction + elapsed.max(0.).min(1.) * 60.;
+    let due = (ticks + 1e-9).floor() as u8;
+    let tick_fraction = ticks - f64::from(due);
     super::visual_effects::tick(ctx, elapsed);
     super::styling::tick(ctx, elapsed);
     super::gui::momentum::tick(lua, ctx, elapsed)?;
@@ -251,6 +257,18 @@ pub(crate) fn step(
     let fire = |events: &[&str]| -> mlua::Result<()> {
         if let Some(id) = &service {
             for event in events {
+                let fixed = match *event {
+                    "PreAnimation" => Some("fixed:animation"),
+                    "PreSimulation" => Some("fixed:simulation"),
+                    _ => None,
+                };
+                if let Some(phase) = fixed.filter(|key| due > 0 && signals::has_signal_key(lua, ctx, id, key)) {
+                    let batch = scheduler::frame_callback_batch(scheduler, || {
+                        signals::fire_fixed(lua, ctx, id, phase, due)
+                    })?;
+                    note_pre_physics(&batch);
+                    callbacks.borrow_mut().extend(batch);
+                }
                 // Check at delivery time: earlier phases can install later
                 // listeners. No key means no receiver or waiter to queue.
                 if !signals::has_signal_key(lua, ctx, id, event) {
@@ -346,6 +364,7 @@ pub(crate) fn step(
         render,
     });
     lua.set_app_data(FrameAdmission {
+        tick_fraction,
         callbacks: callbacks.into_inner(),
         elapsed: 0.0,
         credit,
@@ -357,6 +376,50 @@ pub(crate) fn step(
 mod tests {
     use super::*;
     use std::{cell::RefCell, rc::Rc, time::Duration};
+    #[test]
+    fn fixed_bindings_preserve_ticks_priority_and_disconnect_across_frame_rates() {
+        let lua = Lua::new();
+        let scheduler = Rc::new(RefCell::new(scheduler::Scheduler::new()));
+        scheduler::install(&lua, &scheduler).unwrap();
+        let ctx = Rc::new(RefCell::new(world::World::from_snapshot(&serde_json::json!({
+            "version":1,"sequence":0,"services":{"RunService":"run"},"nodes":[
+                {"id":"game","class_name":"DataModel","name":"game"},
+                {"id":"run","class_name":"RunService","name":"RunService","parent":"game"}
+            ]
+        }), None).unwrap()));
+        super::super::install_bindings(&lua, &ctx).unwrap();
+        lua.load(r#"
+            local run = game:GetService("RunService")
+            order, anim, frames, once = "", 0, 0, 0
+            run.PreSimulation:Connect(function() frames += 1 end)
+            run:BindToSimulation(function(dt)
+                assert(math.abs(dt - 1/60) < 1e-8)
+                order ..= "a"
+            end, nil, 100)
+            run:BindToSimulation(function(dt)
+                assert(math.abs(dt - 1/30) < 1e-8)
+                order ..= "b"
+            end, Enum.StepFrequency.Hz30)
+            run:BindToSimulation(function() order ..= "c" end, nil, 3000)
+            run:BindToAnimation(function(dt) anim += dt end, Enum.StepFrequency.Hz15)
+            local connection
+            connection = run:BindToAnimation(function()
+                once += 1
+                connection:Disconnect()
+            end)
+        "#).exec().unwrap();
+        let started = Instant::now();
+        for dt in [1./30., 1./120., 1./60., 1./120.] {
+            let report = step(&lua, &ctx, &scheduler, started, dt, Duration::from_millis(50)).unwrap();
+            assert!(report.errors.is_empty(), "{report:?}");
+        }
+        lua.load(r#"
+            assert(order == "acabcacabc", order)
+            assert(frames == 4 and once == 1)
+            assert(math.abs(anim - 1/15) < 1e-8)
+        "#).exec().unwrap();
+    }
+
     #[test]
     fn unfinished_frame_callbacks_drain_before_admitting_another_frame() {
         let lua = Lua::new();
