@@ -176,7 +176,7 @@ pub(super) fn set(lua: &Lua, ctx: &WorldRef, id: &str, value: Value) -> mlua::Re
     Ok(true)
 }
 
-use crate::humanoid_motion::MoverAxes;
+use crate::humanoid_motion::{MoverAxes, MoverLimit};
 type MoverTarget = ([f64; 3], MoverAxes);
 
 // Preserve the existing priority for conflicts, but let lower-priority
@@ -248,6 +248,65 @@ fn character_mover_composition_respects_oblique_and_conflicting_targets() {
 #[derive(Clone, Default)]
 struct MoverState(Rc<RefCell<HashMap<usize, (String, Option<LimitedTarget>)>>>);
 type LimitedTarget = (MoverTarget, Option<crate::humanoid_motion::MoverLimit>);
+
+// Maximum acceleration a drive can supply along a unit direction, without
+// spending any budget on a higher priority direction.
+fn axis_cap(limit: Option<MoverLimit>, axis: [f64;3]) -> Option<f64> {
+    match limit? {
+        MoverLimit::Magnitude(a) => Some(a),
+        MoverLimit::Axes { basis, caps } => basis.into_iter().zip(caps)
+            .filter_map(|(b, cap)| {
+                let projection = (b[0]*axis[0]+b[1]*axis[1]+b[2]*axis[2]).abs();
+                let cap = cap?;
+                (projection > 1e-6 && cap > 0.).then(|| cap / projection)
+            }).reduce(f64::min),
+        MoverLimit::PlaneAndLine { .. } => unreachable!("a full drive ends composition"),
+    }
+}
+
+fn merge_limit(previous: Option<MoverTarget>, old: Option<MoverLimit>,
+    next: MoverTarget, new: Option<MoverLimit>, result: MoverTarget) -> Option<MoverLimit> {
+    use MoverAxes::*;
+    let Some(first) = previous else { return new };
+    if first == result || (old.is_none() && new.is_none()) { return old; }
+    let cross = |a: [f64;3], b: [f64;3]| [
+        a[1]*b[2]-a[2]*b[1], a[2]*b[0]-a[0]*b[2], a[0]*b[1]-a[1]*b[0]
+    ];
+    let projected_cap = |axis| {
+        let projected = next.1.apply([0.;3],axis);
+        let length = projected[0].hypot(projected[1]).hypot(projected[2]);
+        if length < 1e-6 { return Some(0.); }
+        axis_cap(new, projected.map(|v| v/length)).map(|cap| cap*length)
+    };
+    // Two independent lines span a plane. The first keeps its direction,
+    // the second uses the remaining tangent.
+    if let (Line(a), Plane(n)) = (first.1, result.1) {
+        let b = cross(n, a);
+        return Some(MoverLimit::Axes { basis: [a,b,n],
+            caps: [axis_cap(old,a), projected_cap(b), Some(0.)] });
+    }
+    let (normal, plane, line) = match first.1 {
+        Plane(n) => (n, old, projected_cap(n)),
+        Line(a) => (a, new, axis_cap(old,a)),
+        Full => return old,
+    };
+    if let Some(MoverLimit::Magnitude(cap)) = plane {
+        return Some(MoverLimit::PlaneAndLine { normal, plane: cap, line });
+    }
+    // Choose the strongest in-plane basis vector to avoid a near-zero
+    // projection when one of the original axes is parallel to the normal.
+    let source = match plane {
+        Some(MoverLimit::Axes { basis, .. }) => basis,
+        _ => [[1.,0.,0.],[0.,1.,0.],[0.,0.,1.]],
+    };
+    let length = |v: [f64;3]| v[0]*v[0]+v[1]*v[1]+v[2]*v[2];
+    let b = source.map(|v| cross(normal, v)).into_iter()
+        .max_by(|a,b| length(*a).total_cmp(&length(*b)))?;
+    let Line(b) = Line(b).normalized()? else { return None };
+    let a = cross(b,normal);
+    Some(MoverLimit::Axes { basis: [a,b,normal],
+        caps: [axis_cap(plane,a),axis_cap(plane,b),line] })
+}
 
 // Only competing movers need ordering. Cache their distance from the start
 // of the receipt list; unrelated appends and hash-table growth leave it valid.
@@ -396,9 +455,7 @@ fn active_character_mover_velocity(
         if !part_belongs_to_character(ctx, &part, character, root) { continue; }
         if let Some((velocity, limit)) = crate::rust_host::frame_phases::local_physics::character_target(ctx, id, &part) {
             let target = combine_mover(combined, velocity);
-            // A single magnitude budget belongs to its original drive only.
-            if combined.is_none() { max_accel = limit; }
-            else if combined != Some(target) { max_accel = None; }
+            max_accel = merge_limit(combined, max_accel, velocity, limit, target);
             combined = Some(target);
             if target.1 == MoverAxes::Full { return Some((target, max_accel)); }
         }
@@ -419,15 +476,25 @@ fn active_character_mover_velocity(
         if !part_belongs_to_character(ctx, &part_id, character, root) {
             continue;
         }
-        let Some(axes) = world::get_property(ctx, id, "MaxForce")
-            .ok()
-            .and_then(|v| body_velocity_axes(&v)) else { continue };
+        let Ok(force) = world::get_property(ctx, id, "MaxForce") else { continue };
+        let Some(axes) = body_velocity_axes(&force) else { continue };
+        let limit = crate::rust_host::geometry::query_mass(ctx, &part_id, "AssemblyMass", &mut 0)
+            .ok().and_then(|v| v.as_f64()).filter(|m| *m > 0.)
+            .map(|mass| MoverLimit::Axes {
+                basis: [[1.,0.,0.],[0.,1.,0.],[0.,0.,1.]],
+                caps: std::array::from_fn(|i| {
+                    let value = &force["$vector3"][i];
+                    if !json_positive_scalar(value) { return Some(0.); }
+                    value.as_f64().map(|f| f/mass).filter(|a| a.is_finite())
+                }),
+            }).filter(|limit| matches!(limit, MoverLimit::Axes { caps, .. }
+                if caps.iter().flatten().any(|a| *a > 0.)));
         let vel = world::get_property(ctx, id, "Velocity")
             .ok()
             .and_then(|v| json_finite_vec3(&v))
             .unwrap_or_default();
         let target = combine_mover(combined, (axes.apply([0.; 3], vel), axes));
-        if combined != Some(target) { max_accel = None; }
+        max_accel = merge_limit(combined, max_accel, (vel, axes), limit, target);
         combined = Some(target);
         if target.1 == MoverAxes::Full { return Some((target, max_accel)); }
     }

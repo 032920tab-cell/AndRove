@@ -148,6 +148,8 @@ impl MoverAxes {
 #[serde(untagged)]
 pub(crate) enum MoverLimit {
     Magnitude(f64),
+    // First two directions share a plane drive's magnitude budget.
+    PlaneAndLine { normal: Vec3, plane: f64, line: Option<f64> },
     Axes { basis: [Vec3; 3], caps: [Option<f64>; 3] },
 }
 
@@ -155,6 +157,10 @@ impl MoverLimit {
     pub(crate) fn valid(self) -> bool {
         match self {
             Self::Magnitude(a) => a.is_finite() && a >= 0.,
+            Self::PlaneAndLine { normal, plane, line } => {
+                (dot_axis(normal, normal) - 1.).abs() < 1e-4 && plane.is_finite() && plane >= 0.
+                    && line.is_none_or(|a| a.is_finite() && a >= 0.)
+            }
             Self::Axes { basis, caps } => {
                 caps.iter().flatten().all(|a| a.is_finite() && *a >= 0.) &&
                 basis.iter().enumerate().all(|(i, axis)| {
@@ -179,6 +185,18 @@ impl MoverLimit {
                 for i in 0..3 {
                     v[i] += dv[i] * s;
                     acceleration[i] += da[i] * s;
+                }
+            }
+            Self::PlaneAndLine { normal, plane, line } => {
+                let along = dot_axis(impulse, normal);
+                let planar: Vec3 = std::array::from_fn(|i| impulse[i] - normal[i]*along);
+                let p = scale(planar[0].hypot(planar[1]).hypot(planar[2]), plane);
+                let l = line.map_or(1., |cap| scale(along.abs(), cap));
+                let v_line = dot_axis(dv, normal) * (l - p);
+                let a_line = dot_axis(da, normal) * (l - p);
+                for i in 0..3 {
+                    v[i] += p*dv[i] + normal[i]*v_line;
+                    acceleration[i] += p*da[i] + normal[i]*a_line;
                 }
             }
             Self::Axes { basis, caps } => {
@@ -1621,6 +1639,19 @@ mod tests {
             for i in 0..3 {
                 assert!((m.velocity[i] - expected[i]).abs() < 1e-8, "{axes:?}: {:?}", m.velocity);
             }
+        }
+    }
+
+    #[test]
+    fn combined_movers_keep_independent_line_and_plane_budgets() {
+        let limit = MoverLimit::PlaneAndLine { normal: [0.,1.,0.], plane: 50., line: Some(250.) };
+        assert!(limit.valid());
+        let mut v = [0.;3];
+        let mut gravity = [0.,-200.,0.];
+        limit.drive(&mut v, &mut gravity, [30.,50.,40.], [0.;3], 0.1);
+        let end: Vec3 = std::array::from_fn(|i| v[i] + gravity[i]*0.1);
+        for (actual, expected) in end.into_iter().zip([3.,5.,4.]) {
+            assert!((actual-expected).abs() < 1e-8, "{end:?}");
         }
     }
 

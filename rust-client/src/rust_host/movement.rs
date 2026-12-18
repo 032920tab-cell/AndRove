@@ -3060,6 +3060,7 @@ mod wave9_teleport_mover_tests {
             assert_eq!(intents.len(), 4, "{intents:?}");
             assert_eq!(intents[1]["velocity"], json!([4.,8.,6.]));
             assert_eq!(intents[1]["mover_axes"], "Full");
+            assert_eq!(intents[1]["mover_max_accel"]["caps"], json!([25.,25.,null]));
             assert_eq!(intents[2]["velocity"], json!([4.,0.,6.]));
             assert_eq!(intents[2]["mover_axes"], json!({"Plane":[0.,1.,0.]}));
             assert_eq!(intents[3]["velocity"], Json::Null);
