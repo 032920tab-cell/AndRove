@@ -1631,6 +1631,13 @@ fn refresh_sleepers(ctx: &world::WorldRef, state: &mut LocalPhysicsState, worksp
     // changing their supports. Include low members of compound assemblies;
     // publication tests each member's center and server ownership exactly.
     if known && workspace_changed {
+        // A stationary free body in zero gravity uses its world as the
+        // support. Restoring gravity releases only these sleepers.
+        if read_gravity(ctx, workspace) > 0. {
+            wake.extend(state.sleeping.iter()
+                .filter(|(_, body)| body.support.as_ref() == workspace)
+                .map(|(root, _)| root.clone()));
+        }
         let height = read_fallen_parts_destroy_height(ctx,workspace);
         if let Some(y) = height.filter(|y|state.sleep_destroy_height.is_none_or(|old|*y>old)) {
             wake.extend(state.sleeping.iter()
@@ -1740,6 +1747,13 @@ fn refresh_sleepers(ctx: &world::WorldRef, state: &mut LocalPhysicsState, worksp
         let Some(body) = state.sleeping.remove(&root) else { continue };
         state.sleep_revision = state.sleep_revision.wrapping_add(1);
         state.sleeping_groups.forget(&root);
+        // A deferred Parent callback can return a free probe after this
+        // frame retires its old contacts. Keep it eligible for the next
+        // workspace scan, as for an active body parked in a preview.
+        if body.support.as_ref() == workspace && w.nodes.is_live(&root) {
+            state.active_roots.insert(root);
+            continue;
+        }
         if w.nodes.is_live(&root)
             && in_world_root(&w, &root, workspace)
             && read_bool(ctx, &root, "Anchored") == Some(false)
@@ -5857,6 +5871,12 @@ fn run_simulation(
             + asm.ang_vel[2] * asm.ang_vel[2];
         let afloat = water.as_ref().and_then(|w| w.support(asm_idx));
         let hanging = suspended.get(&asm_idx).copied();
+        // Preserve even sub-threshold drift in free space. Without contact
+        // friction it can persist indefinitely and must not be rounded away.
+        let weightless = workspace_step && gravity == 0. && !asm.grounded
+            && asm.lin_vel == [0.; 3] && asm.ang_vel == [0.; 3]
+            && asm.humanoid_id.is_none() && asm.movers.is_empty()
+            && mech_constraints.is_empty() && atmosphere.is_none() && water.is_none();
         let awake = asm.movers.iter().any(|m| !asm.grounded || !m.resting_brake())
             || asm.controller_driven
             // Opposing contacts in a tight gap can cancel. Only the net
@@ -5864,7 +5884,7 @@ fn run_simulation(
             || (!explicit_call && asm.shifted_by_contact
                 && len3(sub3(asm.pos, asm.step_start)) > 1e-7)
             || constraint_awake_asm.contains(&asm_idx)
-            || (!asm.grounded && afloat.is_none() && hanging.is_none())
+            || (!asm.grounded && !weightless && afloat.is_none() && hanging.is_none())
             || speed_sq > 1.0e-4
             || ang_sq > 1.0e-4;
 
@@ -5898,11 +5918,11 @@ fn run_simulation(
         if workspace_step {
             let mut st = state_rc.borrow_mut();
             st.sleeping_groups.forget(&asm.root_id);
-            let sleeping = (asm.grounded || afloat.is_some() || hanging.is_some()) && !st.active_roots.contains(asm.root_id.as_ref())
+            let sleeping = (asm.grounded || weightless || afloat.is_some() || hanging.is_some()) && !st.active_roots.contains(asm.root_id.as_ref())
                 && asm.humanoid_id.as_ref().is_none_or(|id| !st.active_humanoids.contains_key(id));
             let floor_id = asm.resting_on.map(|(idx, member)| assemblies[idx].support_id(member).as_ref())
                 .or_else(|| asm.floor_index.map(|index| colliders.get(index).id.as_ref()))
-                .or(afloat).or(hanging);
+                .or(afloat).or(hanging).or(weightless.then_some(world_root_id));
             if let Some(support) = floor_id.filter(|_| sleeping) {
                 for mover in &asm.movers {
                     if !mover.resting_brake() { continue; }
@@ -14835,6 +14855,31 @@ mod tests {
             preview:StepPhysics(.01)
             assert(not other.Parent and high.Parent == preview, "height threshold")
         "#).exec().unwrap();
+    }
+
+    #[test]
+    fn stationary_free_body_sleeps_in_zero_gravity_and_wakes_on_gravity_restore() {
+        let (lua,ctx,sched) = setup_world(Vec::new());
+        lua.load(r#"
+            workspace.Gravity=0
+            box=Instance.new("Part",workspace)
+            box.Position=Vector3.yAxis*50
+            box.AssemblyLinearVelocity=Vector3.xAxis
+        "#).exec().unwrap();
+        pump_frames(&lua,&ctx,&sched,2,1./60.);
+        lua.load("box.AssemblyLinearVelocity=Vector3.zero").exec().unwrap();
+        pump_frames(&lua,&ctx,&sched,3,1./60.);
+        let before=simulation_runs(&lua);
+        pump_frames(&lua,&ctx,&sched,12,1./60.);
+        assert_eq!(simulation_runs(&lua),before,"weightless idle solver");
+        lua.load("box.AssemblyLinearVelocity=Vector3.xAxis*.005; start=box.Position.X").exec().unwrap();
+        pump_frames(&lua,&ctx,&sched,5,1./60.);
+        lua.load("assert(box.Position.X>start+.0003,'lost slow drift'); box.AssemblyLinearVelocity=Vector3.zero").exec().unwrap();
+        pump_frames(&lua,&ctx,&sched,3,1./60.);
+        assert_eq!(ensure_state(&lua).borrow().sleeping.len(),1);
+        lua.load("workspace.Gravity=60").exec().unwrap();
+        pump_frames(&lua,&ctx,&sched,2,1./60.);
+        lua.load("assert(box.Position.Y<50 and box.AssemblyLinearVelocity.Y<0,'gravity did not wake box')").exec().unwrap();
     }
 
     #[test]
