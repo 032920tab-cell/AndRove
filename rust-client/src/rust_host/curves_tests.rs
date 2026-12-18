@@ -117,6 +117,7 @@ fn received_subtree_deletion_releases_curve_storage_only_after_commit() {
     let (lua, root, _) = setup();
     lua.load(r#"
         local folder=Instance.new("Folder",workspace)
+        folder.Name="CurveRemovalTarget"
         for i=1,32 do
             local curve=Instance.new("FloatCurve",folder)
             curve:InsertKey(FloatCurveKey.new(0,i))
@@ -127,7 +128,8 @@ fn received_subtree_deletion_releases_curve_storage_only_after_commit() {
     "#).exec().unwrap();
     let peer = Rc::new(RefCell::new(root.borrow().fork_for_actor("worker")));
     let mut w = root.borrow_mut();
-    let id = w.nodes.matching_class_ids(|c| c=="Folder").next().unwrap().to_owned();
+    let id = w.nodes.matching_class_ids(|c| c=="Folder")
+        .find(|id| w.nodes.get(id).unwrap().name=="CurveRemovalTarget").unwrap().to_owned();
     let seq = w.sequence + 1;
     let remove = json!({"kind":"remove","id":id,"sequence":seq});
     let bad = json!({"version":1,"delta":true,"sequence":seq+1,"actions":[
@@ -138,6 +140,7 @@ fn received_subtree_deletion_releases_curve_storage_only_after_commit() {
     let valid = json!({"version":1,"delta":true,"sequence":seq,"actions":[remove]});
     w.apply_delta(&valid,None).unwrap();
     assert_eq!(w.curve_state.entries.len(),1);
+    assert!(w.curve_state.entries.capacity() <= 4, "retained {} slots", w.curve_state.entries.capacity());
     let (id, entry) = w.curve_state.entries.iter().next().unwrap();
     assert_eq!(w.curve_state.bytes,id.len()+entry.data.bytes());
     assert_eq!(peer.borrow().curve_state.entries.len(),33);
@@ -145,6 +148,31 @@ fn received_subtree_deletion_releases_curve_storage_only_after_commit() {
     assert!(Arc::ptr_eq(&w.curve_state.entries,&peer.borrow().curve_state.entries));
     drop(w);
     lua.load("assert(workspace.Keep:GetMarkerAtIndex(1).Value=='survives')").exec().unwrap();
+}
+
+#[test]
+fn local_curve_subtree_deletion_reclaims_capacity_with_or_without_peers() {
+    for shared in [false, true] {
+        let (lua, root, _) = setup();
+        lua.load(r#"
+            tracks=Instance.new("Folder",workspace)
+            for i=1,256 do
+                local c=Instance.new("MarkerCurve",tracks)
+                c:InsertMarkerAtTime(0,"idle")
+            end
+        "#).exec().unwrap();
+        let peer = shared.then(|| root.borrow().fork_for_actor("worker"));
+        let capacity = root.borrow().curve_state.entries.capacity();
+        assert!(capacity >= 256);
+        lua.load("tracks:Destroy()").exec().unwrap();
+        let w = root.borrow();
+        assert_eq!(w.curve_state.bytes, 0);
+        assert_eq!(w.curve_state.entries.capacity(), 0);
+        if let Some(peer) = peer {
+            assert_eq!(peer.curve_state.entries.len(), 256);
+            assert_eq!(peer.curve_state.entries.capacity(), capacity);
+        }
+    }
 }
 
 #[test]

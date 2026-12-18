@@ -182,6 +182,38 @@ impl CurveState {
         }
         *self = merged;
     }
+    pub(crate) fn contains(&self, id: &str) -> bool {
+        self.entries.contains_key(id)
+    }
+
+    pub(crate) fn remove_destroyed(&mut self, ids: &std::collections::HashSet<String>) {
+        if self.entries.is_empty() || ids.is_empty() { return; }
+        if ids.len() * 2 >= self.entries.len() && Arc::strong_count(&self.entries) > 1 {
+            // Don't detach a worker's shared map for unrelated removals,
+            // or copy the removed keys just to discard them immediately.
+            if !self.entries.keys().any(|id| ids.contains(id)) { return; }
+            let mut kept = HashMap::new();
+            let mut bytes = 0;
+            for (id, entry) in self.entries.iter() {
+                if !ids.contains(id) {
+                    bytes += id.len() + entry.data.bytes();
+                    kept.insert(id.clone(), entry.clone());
+                }
+            }
+            self.entries = Arc::new(kept);
+            self.bytes = bytes;
+            return;
+        }
+        for id in ids {
+            self.remove(id);
+            if self.entries.is_empty() { break; }
+        }
+        let Some(map) = Arc::get_mut(&mut self.entries) else { return };
+        if map.is_empty() || (map.capacity() >= 32 && map.len() * 4 < map.capacity()) {
+            map.shrink_to(map.len() * 2);
+        }
+    }
+
     pub(crate) fn remove(&mut self, id: &str) {
         if let Some(entry) = self.entries.get(id) {
             self.bytes -= id.len() + entry.data.bytes();

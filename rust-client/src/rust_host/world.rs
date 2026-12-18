@@ -1916,17 +1916,17 @@ impl World {
             self.nodes.compact_destroyed(&id);
             if removed && !self.nodes.is_live(&id) {
                 self.release_instance_storage(&id);
-                if !self.scale_state.is_empty() { gone.insert(id); }
+                if !self.scale_state.is_empty() || self.curve_state.contains(&id) { gone.insert(id); }
             } else if self.assets.active() {
                 super::editable::Assets::reconcile(self, &id);
             }
         }
         self.scale_state.remove_destroyed(&gone);
+        self.curve_state.remove_destroyed(&gone);
         Ok(())
     }
 
     fn release_instance_storage(&mut self, id: &str) {
-        self.curve_state.remove(id);
         self.assets.remove(id);
         self.visuals.remove(id);
         self.scrolling.remove(id);
@@ -9161,6 +9161,7 @@ pub(super) fn destroy_with_journal(lua: &Lua, ctx: &WorldRef, root_id: &str, jou
     {
         let mut w = ctx.borrow_mut();
         w.scale_state.remove_destroyed(&seen);
+        w.curve_state.remove_destroyed(&seen);
         for id in &selected {
             w.release_instance_storage(id);
         }
