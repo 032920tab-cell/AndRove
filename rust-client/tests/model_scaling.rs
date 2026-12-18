@@ -198,6 +198,32 @@ fn fixed_pivots_validate_combined_bounds_in_pivot_axes_before_scaling() {
 "#);
 }
 #[test]
+fn parent_scale_checks_nested_bounds_and_composed_primary_pivots() {
+    run(r#"
+ m.WorldPivot=CFrame.new()
+ local folder=Instance.new("Folder",m)
+ local child=Instance.new("Model",folder)
+ local angle=CFrame.Angles(0,0,math.pi/4)
+ child.WorldPivot=angle
+ local a=part(child,angle*CFrame.new(-1,0,0),Vector3.one)
+ local b=part(child,angle*CFrame.new(1,0,0),Vector3.one)
+ local ca,cb=a.CFrame,b.CFrame
+ -- World width fits the root; only the child's rotated width overflows.
+ assert(not pcall(function() m:ScaleTo(1.15e38) end),"unreadable nested bounds")
+ assert(m:GetScale()==1 and child:GetScale()==1 and a.CFrame==ca and b.CFrame==cb)
+ same(child:GetExtentsSize(),Vector3.new(3,1,1))
+ b:Destroy()
+ a.CFrame=CFrame.new(2,0,0)
+ a.PivotOffset=CFrame.new(2,0,0)
+ child.PrimaryPart=a
+ -- Both translations fit separately; the composed pivot does not.
+ assert(not pcall(function() m:ScaleTo(1e38) end),"unreadable nested pivot")
+ assert(child:GetPivot()==CFrame.new(4,0,0) and child:GetScale()==1 and m:GetScale()==1)
+ m:ScaleTo(2)
+ assert(child:GetScale()==2 and child:GetPivot()==CFrame.new(8,0,0))
+"#);
+}
+#[test]
 fn invalid_arguments_and_overflow_are_atomic() {
     run(r#"
  m.WorldPivot=CFrame.new();local a=part();local cf,sz=a.CFrame,a.Size

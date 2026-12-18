@@ -727,8 +727,8 @@ fn apply(
         return Ok(());
     }
     let ids = descendants(ctx, root)?;
-    let primary = primary(ctx, root)?;
-    if primary.as_ref().is_some_and(|p| !ids.contains(p)) {
+    let root_primary = primary(ctx, root)?;
+    if root_primary.as_ref().is_some_and(|p| !ids.contains(p)) {
         return Err(err("ScaleTo PrimaryPart must be inside the model"));
     }
     let pivot = pivot(ctx, root, Some(&ids))?;
@@ -744,6 +744,10 @@ fn apply(
         bytes: Default::default(),
     };
     let mut writes = Vec::new();
+    // Below this threshold even a three-axis rotation, relative translation,
+    // half-size projection and full width fit comfortably in a float. Avoid
+    // traversing every nested model separately for ordinary geometry.
+    let mut extreme_geometry = false;
     for id in &ids {
         let mut after = Map::new();
         let mut entries = BTreeMap::new();
@@ -794,6 +798,16 @@ fn apply(
                     .any(|v| v.as_f64().is_none_or(|v| (v as f32) <= 0.))
             {
                 return Err(err("scaled part Size must be positive"));
+            }
+            if !extreme_geometry {
+                let components = match field.name {
+                    "CFrame" | "PivotOffset" => next["$cframe"]["position"].as_array(),
+                    "Size" => next.get("$vector3").and_then(Json::as_array),
+                    _ => None,
+                };
+                extreme_geometry = components.is_some_and(|values| values.iter().any(|v| {
+                    v.as_f64().is_some_and(|n| n.abs() > f32::MAX as f64 / 64.)
+                }));
             }
             if field.shape == Shape::AttachmentFrame {
                 if next["$cframe"]["position"] != value["$cframe"]["position"] {
@@ -867,8 +881,8 @@ fn apply(
     };
     // Cache the getter's resulting pivot, including cancellation roundoff in
     // primary offsets and automatic bounding boxes. The original stays in each entry.
-    let auto = primary.is_none() && automatic(ctx, root);
-    let axes = if let Some(primary) = primary {
+    let auto = root_primary.is_none() && automatic(ctx, root);
+    let axes = if let Some(primary) = root_primary {
         let result = Frame::decode(&staged(&primary, "CFrame")?)?
             .mul(Frame::decode(&staged(&primary, "PivotOffset")?)?)?;
         cache.pivot = result.json();
@@ -883,6 +897,25 @@ fn apply(
     let (center, _) = bounds_with(ctx, &ids, axes, false, staged)?;
     if auto {
         cache.pivot = center.json();
+    }
+    if extreme_geometry {
+        // Bound work for deeply nested models. Only scaled descendants
+        // participate; folders may intervene between models and parts.
+        let mut remaining = MAX_NODES;
+        for id in ids.iter().skip(1).filter(|id| model(ctx, id)) {
+            let members = descendants(ctx, id)?;
+            remaining = remaining.checked_sub(members.len())
+                .ok_or_else(|| err("nested model bounds traversal limit exceeded"))?;
+            let axes = if let Some(part) = primary(ctx, id)? {
+                Frame::decode_shorthand(&staged(&part, "CFrame")?)?
+                    .mul(Frame::decode_shorthand(&staged(&part, "PivotOffset")?)?)?
+            } else if automatic(ctx, id) {
+                Frame::identity()
+            } else {
+                Frame::decode_shorthand(&staged(id, "WorldPivot")?)?
+            };
+            bounds_with(ctx, &members, axes, false, staged)?;
+        }
     }
     let mut state = ctx.borrow().scale_state.clone();
     state
