@@ -2733,6 +2733,37 @@ fn moving_rails_and_rotary_stops_engage_after_idle_short_frames() {
 }
 
 #[test]
+fn resting_rail_supports_gravity_without_repeated_restitution() {
+    run(r#"
+        workspace.Gravity=196.2
+        p.Anchored=true
+        local q,b=body(0)
+        a.CFrame=CFrame.Angles(0,0,math.pi/2)
+        b.CFrame=a.CFrame
+        for _,cls in {"PrismaticConstraint","CylindricalConstraint"} do
+            local j=Instance.new(cls,workspace)
+            j.LimitsEnabled,j.Restitution=true,.75
+            j.LowerLimit,j.UpperLimit=-2,2
+            for _,rev in {false,true} do
+                j.Attachment0,j.Attachment1=if rev then b else a,if rev then a else b
+                q.Position=p.Position-v(0,2,0)
+                q.AssemblyLinearVelocity=Vector3.zero
+                for i=1,10 do
+                    step()
+                    near(q.Position,p.Position-v(0,2,0),"resting position")
+                    near(q.AssemblyLinearVelocity,Vector3.zero,"resting speed")
+                end
+                near(j:GetDebugAppliedForce(if rev then 0 else 1),v(0,q.AssemblyMass*workspace.Gravity,0),"support")
+                q.AssemblyLinearVelocity=v(0,12,0)
+                step()
+                near(q.AssemblyLinearVelocity,v(0,12-workspace.Gravity/60,0),"release")
+            end
+            j:Destroy()
+        end
+    "#);
+}
+
+#[test]
 fn gravity_driven_slider_stops_before_floor_in_both_orders() {
     run(r#"
         p.Anchored=true

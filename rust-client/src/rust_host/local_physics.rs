@@ -5379,7 +5379,7 @@ fn run_simulation(
         for &index in &bouncing_rails {
             let mc = &mech_constraints[index];
             loads::solve(joint_loads.get_mut(index).map(|r| &mut r.1), mc, &mut assemblies, h,
-                |b| slider::release_stop(mc, b));
+                |b| slider::release_stop(mc, b, gravity * h));
             if let Some(hit) = slider::impact(mc, &assemblies, h) {
                 limit_impacts.push((index, hit));
             }

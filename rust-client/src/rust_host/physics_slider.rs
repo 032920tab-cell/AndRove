@@ -101,6 +101,14 @@ impl Stop {
     }
 }
 
+fn relative_gravity(ma: f64, mb: f64, axis_y: f64, gravity: f64) -> f64 {
+    match (ma > 0., mb > 0.) {
+        (false, true) => -gravity * axis_y,
+        (true, false) => gravity * axis_y,
+        _ => 0.,
+    }
+}
+
 // Schedule each change of direction before collision sweeps. A stop at
 // the beginning of a step is handled by release_stop instead.
 pub(super) fn crossings(
@@ -120,11 +128,7 @@ pub(super) fn crossings(
     if station < lo || station > hi || hi == lo { return; }
     // The motor acts after the gravity kick. Gravity cancels in relative
     // motion when both ends are free, and reverses with attachment order.
-    let acceleration = match (ma > 0., mb > 0.) {
-        (false, true) => -gravity * axis[1],
-        (true, false) => gravity * axis[1],
-        _ => 0.,
-    };
+    let acceleration = relative_gravity(ma, mb, axis[1], gravity);
     let driven_rate = |h| {
         let incoming = initial + acceleration * h;
         drive_limits(&mc.kind, station, h).map_or(incoming, |drive| {
@@ -178,7 +182,9 @@ pub(super) fn crossings(
     }
 }
 
-pub(super) fn release_stop(mc: &MechanicalConstraintSpec, bodies: &mut [SimulatedAssembly]) {
+pub(super) fn release_stop(
+    mc: &MechanicalConstraintSpec, bodies: &mut [SimulatedAssembly], gravity_step: f64,
+) {
     let ConstraintKind::Prismatic { lower_limit, upper_limit, restitution, .. } = mc.kind
         else { return };
     let (p, r, v, w, ma, _) = eval_endpoint(&mc.ep0, bodies);
@@ -195,7 +201,13 @@ pub(super) fn release_stop(mc: &MechanicalConstraintSpec, bodies: &mut [Simulate
     let at = if (station - lo).abs() <= epsilon { lo }
         else if (station - hi).abs() <= epsilon { hi }
         else { return };
-    let Some(target) = Stop::at(at, lo, hi).target(rate, restitution) else { return };
+    let stop = Stop::at(at, lo, hi);
+    if stop.permits(rate) { return; }
+    // Gravity pushing into an already engaged stop is a support load,
+    // not impact speed. Still cancel the full kick in the reaction.
+    let kick = relative_gravity(ma, mb, axis[1], gravity_step);
+    let incident = if stop.permits(kick) { rate } else { rate - kick };
+    let target = stop.target(incident, restitution).unwrap_or(0.);
     let impulse = scale3(axis, (target - rate) / (ma + mb));
     for (ep, weight) in [(&mc.ep0, -ma), (&mc.ep1, mb)] {
         if let Some(i) = ep.body() {
