@@ -159,12 +159,12 @@ fn pending_pose(ctx: &WorldRef, id: &str, store: &Store, desired: &Poses) -> Opt
     read(ctx, id, "Transform")
 }
 
-fn socket_offset(ctx: &WorldRef, id: String, driven: Option<(&Store, &Poses)>) -> Option<(String, Pose)> {
+fn socket_offset(ctx: &WorldRef, id: String, batch: Option<(&Store, &Poses)>) -> Option<(String, Pose)> {
     let mut offset = identity();
-    let owner = socket_endpoint(ctx, id, driven.is_none(), |node, bone| {
+    let owner = socket_endpoint(ctx, id, batch.is_none(), |node, bone| {
         let mut frame = read(ctx, node, "CFrame")?;
         if bone {
-            let (store, desired) = driven?;
+            let (store, desired) = batch?;
             frame = mul(&frame, &pending_pose(ctx, node, store, desired)?);
         }
         offset = mul(&frame, &offset);
@@ -173,15 +173,12 @@ fn socket_offset(ctx: &WorldRef, id: String, driven: Option<(&Store, &Poses)>) -
     Some((owner, offset))
 }
 
-fn part_pose(ctx: &WorldRef, id: &str) -> Option<Pose> {
-    if world::is_a(ctx, id, "Bone") {
-        return movement::bone_world_frame(ctx, id);
-    }
+// A target, pole or chain parent can sit on a separate animated branch.
+// Resolve its entire bone path before the batch is written to the world.
+fn part_pose(ctx: &WorldRef, id: &str, store: &Store, desired: &Poses) -> Option<Pose> {
     if world::is_a(ctx, id, "Attachment") {
-        if let Some((owner, offset)) = socket_offset(ctx, id.to_owned(), None) {
-            let pose = mul(&part_pose(ctx, &owner)?, &offset);
-            return valid(&pose).then_some(pose);
-        }
+        return movement::animated_frame(ctx, id, |node| pending_pose(ctx, node, store, desired))
+            .filter(valid);
     }
     movement::spatial_frame(ctx, id).filter(valid)
 }
@@ -250,9 +247,9 @@ fn resolve<'a>(
         return None;
     }
     let root_pose = if let Some(s) = &root_joint {
-        mul(&part_pose(ctx, &s.link.parent)?, &s.relative())
+        mul(&part_pose(ctx, &s.link.parent, store, desired)?, &s.relative())
     } else {
-        part_pose(ctx, &root)?
+        part_pose(ctx, &root, store, desired)?
     };
     joints.reverse();
     let mut nodes = Vec::with_capacity(joints.len() + 1);
@@ -477,7 +474,7 @@ impl Chain<'_> {
             .unwrap_or(0);
         let weight = number(ctx, id, "Weight", 1.).clamp(0., 1.);
         let offset = read(ctx, id, "Offset").unwrap_or_else(identity);
-        let goal = mul(&part_pose(ctx, &self.target)?, &offset);
+        let goal = mul(&part_pose(ctx, &self.target, store, desired)?, &offset);
         let tip = self.nodes.last()?;
         let mut target = mul(&goal, &inv(&self.grip));
         match mode {
@@ -511,7 +508,7 @@ impl Chain<'_> {
         if weight > 0. {
             if mode < 2 {
                 let pole = reference(ctx, id, "Pole")
-                    .and_then(|s| part_pose(ctx, &s))
+                    .and_then(|s| part_pose(ctx, &s, store, desired))
                     .map(|cf| cf.position);
                 let points = positions(&nodes, smoothed.position, pole);
                 for i in 0..last {
@@ -691,7 +688,7 @@ fn query(
         let mut pose = Poses::new();
         if let Some(chain) = resolve(ctx, id, &rig, &store, &pose) {
             if !matches!(query, Query::Raw | Query::Smoothed) {
-                let nodes = if part_pose(ctx, &chain.target).is_some() {
+                let nodes = if part_pose(ctx, &chain.target, &store, &pose).is_some() {
                     &chain.nodes[..]
                 } else {
                     &[]

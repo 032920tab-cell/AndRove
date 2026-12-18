@@ -435,6 +435,33 @@ pub(crate) fn attachment_origin(ctx: &WorldRef, id: &str, key: &str) -> Option<S
 }
 
 fn parent_frame(ctx: &WorldRef, id: &str, animated: bool) -> mlua::Result<Frame> {
+    ancestor_frame(ctx, id, animated, |node| frame(ctx, node, "Transform"))
+}
+
+// IK runs before the animation batch is committed. Keep the same world
+// boundaries and model pivots as TransformedWorldCFrame, substituting only
+// this frame's bone transforms.
+pub(crate) fn animated_frame(
+    ctx: &WorldRef,
+    id: &str,
+    transform: impl Fn(&str) -> Option<CFrameValue>,
+) -> Option<CFrameValue> {
+    let mut local = frame(ctx, id, "CFrame").ok()?;
+    if world::is_a(ctx, id, "Bone") {
+        local = local.mul(Frame::from_cf(&transform(id)?).ok()?).ok()?;
+    }
+    let parent = ancestor_frame(ctx, id, true, |node| {
+        Frame::from_cf(&transform(node).ok_or_else(|| err("missing bone transform"))?)
+    }).ok()?;
+    parent.mul(local).ok().map(Frame::value)
+}
+
+fn ancestor_frame(
+    ctx: &WorldRef,
+    id: &str,
+    animated: bool,
+    transform: impl Fn(&str) -> mlua::Result<Frame>,
+) -> mlua::Result<Frame> {
     let mut result = Frame::identity();
     let mut seen = HashSet::from([id.to_owned()]);
     let mut parent = ctx.borrow().nodes.parent(id).flatten();
@@ -454,7 +481,7 @@ fn parent_frame(ctx: &WorldRef, id: &str, animated: bool) -> mlua::Result<Frame>
         if attachment(ctx, &id) {
             let mut local = frame(ctx, &id, "CFrame")?;
             if animated && world::is_a(ctx, &id, "Bone") {
-                local = local.mul(frame(ctx, &id, "Transform")?)?;
+                local = local.mul(transform(&id)?)?;
             }
             result = local.mul(result)?;
         } else if world::is_a(ctx, &id, "PVInstance") || world::is_a(ctx, &id, "Camera") {
