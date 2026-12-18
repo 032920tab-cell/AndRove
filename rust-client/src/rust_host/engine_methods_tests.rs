@@ -490,10 +490,37 @@ fn skateboard_tracks_turntable_spin_and_releases_in_air() -> Result<()> {
             assert(math.abs(yaw-spin)<.001, tostring(yaw).." expected "..spin)
             assert(board.AssemblyLinearVelocity.Magnitude<.001)
         end
-        floor:Destroy()
+        floor.Parent=nil
         workspace:StepPhysics(1/60)
         assert(board.AssemblyLinearVelocity.Y<0)
         assert(math.abs(board.AssemblyAngularVelocity.Y-.5)<.001)
+        floor.Parent=workspace
+        -- Move the center of mass without moving the board's root.
+        local ballast=Instance.new("Part",workspace)
+        ballast.CanCollide=false
+        ballast.Size=Vector3.new(2,2,4)
+        ballast.CFrame=board.CFrame*CFrame.new(2,0,0)
+        board.RootPriority=127
+        local weld=Instance.new("WeldConstraint",board)
+        weld.Part0,weld.Part1=board,ballast
+        for _=1,15 do workspace:StepPhysics(1/60) end
+        local center=board.AssemblyCenterOfMass
+        assert((center-board.Position).Magnitude>.25)
+        local expected=floor:GetVelocityAtPosition(center)
+        assert((board.AssemblyLinearVelocity-expected).Magnitude<.002,
+            tostring(board.AssemblyLinearVelocity).." expected "..tostring(expected))
+        -- An asymmetric body can tumble in free flight. Its angular
+        -- momentum, not each component of angular velocity, is invariant.
+        local function momentum()
+            return board:AngularAccelerationToTorque(board.AssemblyAngularVelocity)
+        end
+        assert(math.abs(board.AssemblyAngularVelocity.Y-.5)<.001)
+        local initial=momentum()
+        floor:Destroy()
+        workspace:StepPhysics(1/60)
+        assert(board.AssemblyLinearVelocity.Y<0)
+        assert((momentum()-initial).Magnitude<initial.Magnitude*.001,
+            tostring(momentum()).." before "..tostring(initial))
     "#).exec()
 }
 

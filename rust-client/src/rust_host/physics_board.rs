@@ -222,16 +222,20 @@ impl Drive {
             bodies[self.body].ensure_inertia(ctx);
         }
         let b = &bodies[self.body];
+        // lin_vel is measured at the assembly center, not the root part.
+        // Sample both kinds of support at the same point to avoid slip
+        // when a rider or welded load shifts the center off the axle.
+        let center = b.center();
         let (base, floor_spin) = if let Some((i, _)) = b.resting_on {
             let floor = &bodies[i];
             (
-                add3(floor.lin_vel, cross3(floor.ang_vel, sub3(b.center(), floor.center()))),
+                add3(floor.lin_vel, cross3(floor.ang_vel, sub3(center, floor.center()))),
                 floor.ang_vel,
             )
         } else if let Some(index) = b.floor_index {
             let id = &cols.get(index).id;
-            support_point_motion(ctx, id, b.pos, || {
-                read_part_frame(ctx, id).map_or(b.pos, |(pos, _)| pos)
+            support_point_motion(ctx, id, center, || {
+                read_part_frame(ctx, id).map_or(center, |(pos, _)| pos)
             })
         } else {
             ([0.; 3], [0.; 3])
