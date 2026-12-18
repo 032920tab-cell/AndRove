@@ -9005,6 +9005,10 @@ pub fn clone_instance_tree(
             path_copies.push((source_id.as_str(),id_map[source_id].as_str()));
         } else if original.class_name == "Path2D" {
             path2d_copies.push((source_id.as_str(), id_map[source_id].as_str()));
+        } else if original.class_name == "NavigationPathFollower" {
+            properties.insert("Status".into(), json!({"$enum":{
+                "type":"NavigationPathFollowerStatus", "name":"Ready", "value":0
+            }}));
         }
         let clone_id = id_map[source_id].clone();
         let collection_tags = original
@@ -9079,6 +9083,10 @@ pub fn clone_instance_tree(
     }
     for (source_id, clone_id) in &id_map {
         let key = match ctx.borrow().nodes.class_name(source_id) {
+            Some("NavigationPathFollower") => {
+                super::client_0751::clone_navigation_follower(lua, source_id, clone_id, &id_map);
+                continue;
+            }
             Some("NavigationGenerator") => {
                 super::client_0751::clone_navigation_generator(lua, source_id, clone_id, &id_map);
                 continue;

@@ -3450,6 +3450,15 @@ impl GeneratorRegion {
 }
 
 impl AgentParameters {
+    pub(super) fn cloned_for_tree(&self, ids: &HashMap<String, String>) -> Self {
+        let mut result = self.clone();
+        result.coverage = None;
+        if let Some(mapped) = self.configuration.as_deref().and_then(|id| ids.get(id)) {
+            result.configuration = Some(mapped.as_str().into());
+        }
+        result
+    }
+
     pub(super) fn refresh_coverage(
         &mut self, ctx: &WorldRef, automatic: bool,
         generators: &std::collections::BTreeMap<String, BTreeSet<String>>,

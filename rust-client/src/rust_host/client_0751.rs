@@ -682,6 +682,19 @@ fn navigation_remove(
     Ok(MultiValue::new())
 }
 
+pub(super) fn clone_navigation_follower(
+    lua: &Lua, source: &str, target: &str, ids: &std::collections::HashMap<String, String>,
+) {
+    let state = state(lua);
+    let mut state = state.borrow_mut();
+    let agent = state.followers.get(source)
+        .map(|f| f.agent.cloned_for_tree(ids)).unwrap_or_default();
+    // The new follower has its own destination, progress and search cache.
+    state.followers.insert(target.to_owned(), Follower {
+        agent, factory_created: true, ..Follower::default()
+    });
+}
+
 pub(super) fn clone_navigation_generator(
     lua: &Lua, source: &str, target: &str, ids: &std::collections::HashMap<String, String>,
 ) {
@@ -2986,6 +2999,50 @@ mod tests {
             f:Update(start)
             assert(f.Status.Name == "Failed" and not f:GetNextPosition())
         "#).exec().unwrap();
+    }
+
+    #[test]
+    fn navigation_follower_clones_keep_settings_but_not_running_routes() {
+        let (lua, _) = setup();
+        lua.load(r#"
+            local floor = Instance.new("Part", workspace)
+            floor.Anchored, floor.Size = true, Vector3.new(100,1,30)
+            floor.Material = Enum.Material.Ice
+            local model = Instance.new("Model", workspace)
+            local cfg = Instance.new("NavigationMeshConfiguration", model)
+            cfg.SupportedMaterials = "Ice"
+            local generator = Instance.new("NavigationGenerator", model)
+            generator:AddNavigationMeshConfiguration(cfg)
+            local f = game:GetService("NavigationService"):CreatePathFollower({
+                NavigationMeshConfiguration=cfg, AutoGenerateNavigation=false
+            })
+            f.Name, f.Parent = "Follower", model
+            local a, b = Vector3.new(-20,.5,0), Vector3.new(20,.5,0)
+            f:SetDestination(b)
+            f:Update(a)
+            assert(f.Status.Name == "TraversingPath")
+            local copy = model:Clone()
+            copy.Parent = workspace
+            local other = copy.Follower
+            assert(other.Status.Name=="Ready" and not other.AutoGenerateNavigation)
+            assert(not other:GetNextPosition())
+            other:Update(a)
+            assert(other.Status.Name=="Ready")
+            other:SetDestination(b)
+            other:Update(a)
+            assert(other.Status.Name=="TraversingPath")
+            copy.NavigationMeshConfiguration.SupportedMaterials = "Grass"
+            other:Update(a)
+            assert(other.Status.Name=="Failed")
+            f:Update(a)
+            assert(f.Status.Name=="TraversingPath" and f:GetNextPosition())
+            model:Destroy()
+            copy.NavigationMeshConfiguration.SupportedMaterials = "Ice"
+            other:Update(a)
+            assert(other.Status.Name=="TraversingPath")
+            copy:Destroy()
+        "#).exec().unwrap();
+        assert!(state(&lua).borrow().followers.is_empty());
     }
 
     #[test]
