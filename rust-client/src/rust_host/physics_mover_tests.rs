@@ -12264,6 +12264,52 @@ fn fractional_distance_support_sleeps_until_length_changes() {
 }
 
 #[test]
+fn fractional_rail_stops_sleep_and_release_driven_loads() {
+    for class in ["PrismaticConstraint", "CylindricalConstraint"] {
+        for direction in [-1, 1] {
+            let (lua, ctx, sched) = tests::setup_world(Vec::new());
+            lua.globals().set("class", class).unwrap();
+            lua.globals().set("direction", direction).unwrap();
+            lua.load(r#"
+                workspace.Gravity = 0
+                local function body(x)
+                    local p = Instance.new("Part", workspace)
+                    p.CanCollide = false
+                    p.Position = Vector3.new(x,10,0)
+                    return p, Instance.new("Attachment",p)
+                end
+                local anchor,a = body(50)
+                anchor.Anchored = true
+                q,b = body(50 + direction * 4)
+                rail = Instance.new(class,workspace)
+                rail.Attachment0,rail.Attachment1 = a,b
+                rail.LowerLimit,rail.UpperLimit,rail.LimitsEnabled = -4.3,4.3,true
+                rail.ActuatorType = Enum.ActuatorType.Motor
+                rail.MotorMaxForce,rail.Velocity = 10000,direction * 2
+            "#).exec().unwrap();
+            let state = ensure_state(&lua);
+            tests::pump_frames(&lua, &ctx, &sched, 30, 1./60.);
+            lua.load("assert(math.abs((q.Position.X-50)*direction-4.3)<1e-5)").exec().unwrap();
+            let before = state.borrow().runs;
+            tests::pump_frames(&lua, &ctx, &sched, 10, 1./60.);
+            assert_eq!(state.borrow().runs, before, "{class} {direction} kept stepping at stop");
+            lua.load("rail.Velocity = -direction * 0.000008").exec().unwrap();
+            tests::pump_frames(&lua, &ctx, &sched, 2, 1./60.);
+            let speed = lua.load("return q.AssemblyLinearVelocity.X * direction").eval::<f64>().unwrap();
+            assert!((speed + 8e-6).abs() < 1e-8, "{class} did not reverse: {speed}");
+            lua.load("rail.Velocity = direction * 2").exec().unwrap();
+            tests::pump_frames(&lua, &ctx, &sched, 5, 1./60.);
+            let stopped = state.borrow().runs;
+            tests::pump_frames(&lua, &ctx, &sched, 5, 1./60.);
+            assert_eq!(state.borrow().runs, stopped, "{class} did not settle after reversal");
+            lua.load("rail.LimitsEnabled=false").exec().unwrap();
+            tests::pump_frames(&lua, &ctx, &sched, 2, 1./60.);
+            lua.load("assert((q.Position.X-50)*direction > 4.31)").exec().unwrap();
+        }
+    }
+}
+
+#[test]
 fn small_angular_servo_and_stop_edits_wake_then_settle() {
     for class in ["HingeConstraint", "CylindricalConstraint"] {
         let (lua, ctx, sched) = tests::setup_world(Vec::new());

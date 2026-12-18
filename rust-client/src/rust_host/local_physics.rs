@@ -3416,7 +3416,9 @@ fn mechanical_constraint_wants_wake(
                     .unwrap_or(0.0)
                     .max(0.0);
                 let vel = read_number(ctx, id, "Velocity").unwrap_or(0.0);
-                if max_f > 0.0 && vel.abs() > 1.0e-5 && stop.permits(vel)
+                // Velocity is a continuous command, not a positional residual.
+                // Even a slow reversal can move away from a hard stop.
+                if max_f > 0.0 && vel != 0. && stop.permits(vel)
                     && read_number_allow_inf(ctx, id, "MotorMaxAcceleration").unwrap_or(f64::INFINITY) > 0.
                 {
                     return true;
