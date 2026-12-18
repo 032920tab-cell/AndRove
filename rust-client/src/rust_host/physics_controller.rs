@@ -649,8 +649,18 @@ impl Drive {
                 else {
                     return;
                 };
-                let relative = sub3(b.lin_vel, base);
                 let alignment = dot3(normal, up);
+                let rate = dot3(spin, up);
+                let rotating = alignment >= 1. - 1e-9 && self.sensor.is_some()
+                    && rate.abs() * h > 1e-8;
+                // An offset foot or a corner ray locates the support, but
+                // the drive controls the root's orbit, not the ray's radius.
+                let base = if rotating {
+                    add3(base, scale3(cross3(up, sub3(pos, point)), rate))
+                } else {
+                    base
+                };
+                let relative = sub3(b.lin_vel, base);
                 let vertical = dot3(sub3(pos, point), normal) / alignment;
                 // A sensor can see the floor throughout a jump. Keep balance
                 // active but don't borrow the belt's speed or brake a fall
@@ -663,9 +673,6 @@ impl Drive {
                 }
                 let landing = gap < -tolerance;
                 let airborne = if landing { (-gap / approach).min(h) } else { 0. };
-                let rate = dot3(spin, up);
-                let rotating = alignment >= 1. - 1e-9 && self.sensor.is_some()
-                    && rate.abs() * h > 1e-8;
                 // The ray samples the platform before free flight. Advance
                 // the contact radius in the platform's translating frame.
                 let current = if landing && rotating {
@@ -1522,6 +1529,36 @@ mod checks {
                 assert((p.Position-v(0,3,0)).Magnitude>8,tostring(p.Position))
             "#))
         }
+    }
+
+    #[test]
+    fn offset_foot_on_turntable_preserves_root_orbit_after_release() {
+        run(r#"
+            workspace.Gravity=0
+            local belt=workspace.Baseplate
+            belt.AssemblyAngularVelocity=v(0,3,0)
+            local foot=Instance.new("Part",workspace)
+            foot.Size=v(.2,.2,.2)
+            foot.CanCollide=false
+            foot.Massless=true
+            p.Position=v(6,3,0)
+            foot.Position=v(8,3,0)
+            local weld=Instance.new("WeldConstraint",p)
+            weld.Part0,weld.Part1=p,foot
+            s.Parent=foot
+            m.ActiveController=g
+            m.MovingDirection=Vector3.zero
+            g.StandForce=100000
+            workspace:StepPhysics(.25)
+            local pos=v(6*math.cos(.75),3,-6*math.sin(.75))
+            local tangent=v(0,3,0):Cross(pos)
+            assert((p.Position-pos).Magnitude<.003,tostring(p.Position))
+            assert((p.AssemblyLinearVelocity-tangent).Magnitude<.003,tostring(p.AssemblyLinearVelocity))
+            belt:Destroy()
+            workspace:StepPhysics(.1)
+            assert(not g.Active)
+            assert((p.Position-pos-tangent*.1).Magnitude<.004,tostring(p.Position))
+        "#)
     }
 
     #[test]
