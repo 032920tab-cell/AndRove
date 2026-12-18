@@ -453,6 +453,40 @@ fn stored_humanoid_health_preserves_intermediate_events_and_death() {
 }
 
 #[test]
+fn humanoid_death_uses_collision_rules_before_later_rig_changes() {
+    for split in [true, false] {
+        let mut session = Session::new();
+        let init = command(&mut session, json!({"op":"init","memory_mb":32,"snapshot":{
+            "version":1,"sequence":1,"services":{"Workspace":"ws"},"nodes":[
+                {"id":"game","class_name":"DataModel","name":"game"},
+                {"id":"ws","class_name":"Workspace","name":"Workspace","parent":"game"},
+                {"id":"a","class_name":"Model","name":"A","parent":"ws"},
+                {"id":"p","class_name":"Part","name":"Head","parent":"a","properties":{"CanCollide":false}},
+                {"id":"q","class_name":"Part","name":"HumanoidRootPart","parent":"a","properties":{"CanCollide":true}},
+                {"id":"h","class_name":"Humanoid","name":"H","parent":"a",
+                 "properties":{"Health_XML":75,"MaxHealth":100,"BreakJointsOnDeath":false,"RigType":0}}
+            ]
+        }}));
+        assert_eq!(init["ok"], true, "{init}");
+        let actions = [
+            json!({"kind":"set","sequence":2,"id":"h","fields":{"RigType":1,"UsesAvatarCollider":true}}),
+            json!({"kind":"set","sequence":3,"id":"h","fields":{"Health_XML":0}}),
+            json!({"kind":"set","sequence":4,"id":"h","fields":{"RigType":0,"UsesAvatarCollider":false}}),
+        ];
+        for rows in actions.chunks(if split { 1 } else { 3 }) {
+            let update = command(&mut session, json!({"op":"update","delta":{
+                "version":1,"delta":true,"sequence":rows.last().unwrap()["sequence"],"actions":rows
+            }}));
+            assert_eq!(update["ok"], true, "{update}");
+        }
+        let result = command(&mut session, json!({"op":"execute","source":r#"
+            return workspace.A.Head.CanCollide,workspace.A.HumanoidRootPart.CanCollide
+        "#}));
+        assert_eq!(result["values"], json!([true,false]), "split={split}: {result}");
+    }
+}
+
+#[test]
 fn humanoid_death_breaks_only_the_rig_at_the_health_edge() {
     for split in [false, true] {
         for breaks in [true, false] {

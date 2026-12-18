@@ -63,6 +63,33 @@ fn death_allowed(
     }
     false
 }
+// Unchanged fields stay lazy: ordinary health updates need no collision reads.
+#[derive(Default)]
+struct CollisionSettings {
+    single: Option<bool>,
+    body: Option<bool>,
+    r15: Option<bool>,
+}
+
+impl CollisionSettings {
+    fn is_r15(rig: &Json) -> bool {
+        rig.as_i64().or_else(|| rig["$enum"]["value"].as_i64()) == Some(1)
+            || rig.as_str() == Some("R15")
+    }
+
+    fn resolve(&self, ctx: &WorldRef, id: &str) -> Option<bool> {
+        let single = self.single.unwrap_or_else(||
+            world::stored_property(ctx, id, "UsesAvatarCollider") == Some(Json::Bool(true)));
+        let body = self.body.unwrap_or_else(||
+            world::stored_property(ctx, id, "BodyPartsCollidableOnDeath") != Some(Json::Bool(false)));
+        if !single && body {
+            return None;
+        }
+        self.r15.unwrap_or_else(|| world::get_property(ctx, id, "RigType")
+            .is_ok_and(|rig| Self::is_r15(&rig))).then_some(body)
+    }
+}
+
 struct DeathCollision {
     character: String,
     body: bool,
@@ -71,24 +98,8 @@ struct DeathCollision {
 impl DeathCollision {
     fn read(ctx: &WorldRef, id: &str) -> Option<Self> {
         let character = ctx.borrow().nodes.live_parent(id)?;
-        Self::for_character(ctx, id, &character)
-    }
-
-    fn for_character(ctx: &WorldRef, id: &str, character: &str) -> Option<Self> {
-        let single =
-            world::stored_property(ctx, id, "UsesAvatarCollider") == Some(Json::Bool(true));
-        let body = world::stored_property(ctx, id, "BodyPartsCollidableOnDeath")
-            != Some(Json::Bool(false));
-        if !single && body {
-            return None;
-        }
-        let rig = world::get_property(ctx, id, "RigType").ok()?;
-        if rig.as_i64().or_else(|| rig["$enum"]["value"].as_i64()) != Some(1)
-            && rig.as_str() != Some("R15")
-        {
-            return None;
-        }
-        world::is_a(ctx, character, "Model").then(|| Self { character: character.into(), body })
+        let body = CollisionSettings::default().resolve(ctx, id)?;
+        world::is_a(ctx, &character, "Model").then_some(Self { character, body })
     }
 
     fn decision(&self, ctx: &WorldRef, part: &str) -> Option<bool> {
@@ -144,6 +155,7 @@ fn get_death_collision(
 }
 
 struct Death {
+    collision: Option<bool>,
     character: Option<String>,
     break_joints: bool,
     superseded_from: Option<i32>,
@@ -175,8 +187,10 @@ fn fire(
             }
         }
         let character = death.character.as_deref().filter(|p| ctx.borrow().nodes.is_live(p));
-        if let Some(rule) = character.and_then(|p| DeathCollision::for_character(ctx, id, p)) {
-            rule.apply(lua, ctx)?;
+        if let (Some(model), Some(body)) = (character, death.collision) {
+            if world::is_a(ctx, model, "Model") {
+                DeathCollision { character: model.into(), body }.apply(lua, ctx)?;
+            }
         }
         // A local seat owns its weld, not the avatar rig. Release it after
         // entering Dead so standing up cannot trigger a Running transition.
@@ -444,6 +458,7 @@ fn set_humanoid_health(
             }
         }
         let death = (died && super::humanoid_state::evaluates(ctx, id)).then(|| Death {
+            collision: CollisionSettings::default().resolve(ctx, id),
             character: ctx.borrow().nodes.live_parent(id),
             break_joints: world::stored_property(ctx, id, "BreakJointsOnDeath") != Some(Json::Bool(false)),
             superseded_from: None,
@@ -554,6 +569,7 @@ impl Receipt {
 }
 #[derive(Default)]
 struct Health {
+    collision: CollisionSettings,
     break_joints: Option<bool>,
     evaluates: bool,
     value: Option<f64>,
@@ -606,6 +622,11 @@ pub(super) fn prepare(ctx: &WorldRef, actions: &[Json], previous: Option<u64>,
                     state.insert(
                         id.to_owned(),
                         Health {
+                            collision: CollisionSettings {
+                                single: Some(field("UsesAvatarCollider") == Some(&Json::Bool(true))),
+                                body: Some(field("BodyPartsCollidableOnDeath") != Some(&Json::Bool(false))),
+                                r15: Some(field("RigType").is_some_and(CollisionSettings::is_r15)),
+                            },
                             break_joints: Some(field("BreakJointsOnDeath") != Some(&Json::Bool(false))),
                             evaluates: field("EvaluateStateMachine") != Some(&Json::Bool(false)),
                             value: initial("Health", field("Health").or_else(|| field("Health_XML"))),
@@ -641,7 +662,10 @@ pub(super) fn prepare(ctx: &WorldRef, actions: &[Json], previous: Option<u64>,
             || (!local && fields.contains_key("Health_XML"));
         let evaluation = fields.get("EvaluateStateMachine").and_then(|v| v.as_bool());
         let breaks = fields.get("BreakJointsOnDeath").and_then(|v| v.as_bool());
-        if !health_changed && !fields.contains_key("MaxHealth") && evaluation.is_none() && breaks.is_none() {
+        if !health_changed && !fields.contains_key("MaxHealth") && evaluation.is_none() && breaks.is_none()
+            && !fields.contains_key("UsesAvatarCollider") && !fields.contains_key("BodyPartsCollidableOnDeath")
+            && !fields.contains_key("RigType")
+        {
             continue;
         }
         if !classes.get(id).map_or_else(
@@ -651,12 +675,22 @@ pub(super) fn prepare(ctx: &WorldRef, actions: &[Json], previous: Option<u64>,
             continue;
         }
         let h = state.entry(id.to_owned()).or_insert_with(|| Health {
+            collision: CollisionSettings::default(),
             break_joints: None,
             evaluates: super::humanoid_state::evaluates(ctx, id),
             value: known(ctx, id, "Health").ok(),
             public: world::stored_parts(&ctx.borrow(), id, "Health").1,
             max: known(ctx, id, "MaxHealth").ok(),
         });
+        if let Some(single) = fields.get("UsesAvatarCollider") {
+            h.collision.single = Some(single.as_bool() == Some(true));
+        }
+        if let Some(body) = fields.get("BodyPartsCollidableOnDeath") {
+            h.collision.body = Some(body.as_bool() != Some(false));
+        }
+        if let Some(rig) = fields.get("RigType") {
+            h.collision.r15 = Some(CollisionSettings::is_r15(rig));
+        }
         if breaks.is_some() {
             h.break_joints = breaks;
         }
@@ -698,6 +732,7 @@ pub(super) fn prepare(ctx: &WorldRef, actions: &[Json], previous: Option<u64>,
                 .unwrap_or_else(|| death_allowed(ctx, id, &parents, &classes));
             if died && h.evaluates {
                 receipt.1.insert(index, Death {
+                    collision: h.collision.resolve(ctx, id),
                     character: parents.get(id).cloned().unwrap_or_else(|| ctx.borrow().nodes.live_parent(id)),
                     break_joints: h.break_joints.unwrap_or_else(||
                         world::stored_property(ctx, id, "BreakJointsOnDeath") != Some(Json::Bool(false))),

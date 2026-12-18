@@ -403,15 +403,16 @@ pub(super) struct EarlyFields {
 /// Borrow the values until creation, including explicitly supplied nil.
 #[derive(Default)]
 pub(super) struct EarlyPlanner<'a> {
-    pending: HashMap<&'a str, [Option<&'a Json>; 10]>,
+    pending: HashMap<&'a str, [Option<&'a Json>; 13]>,
     consumed: std::collections::HashSet<String>,
 }
 
 impl<'a> EarlyPlanner<'a> {
     pub(super) fn observe(&mut self, world: &World, i: usize, row: &'a Json,
         live: impl Fn(&str) -> bool, result: &mut EarlyFields) {
-        const FIELDS: [&str; 10] = ["Parent", "Character", "InternalCharacterAppearanceLoaded", "AppearanceDidLoad",
-            "Health", "Health_XML", "MaxHealth", "HumanoidStateType", "EvaluateStateMachine", "BreakJointsOnDeath"];
+        const FIELDS: [&str; 13] = ["Parent", "Character", "InternalCharacterAppearanceLoaded", "AppearanceDidLoad",
+            "Health", "Health_XML", "MaxHealth", "HumanoidStateType", "EvaluateStateMachine", "BreakJointsOnDeath",
+            "UsesAvatarCollider", "BodyPartsCollidableOnDeath", "RigType"];
         let Self { pending, consumed } = self;
         match row["kind"].as_str() {
             Some("set" | "set_property") => {
