@@ -326,6 +326,54 @@ fn animation_content_test_world(animation_id: &str, animation_content: &str) -> 
 }
 
 #[test]
+fn animation_failure_and_natural_end_cancel_unfinished_weight_ramps() -> mlua::Result<()> {
+    let (lua, ctx) = animation_content_test_world("rbxassetid://12345", "");
+    let scheduler = Rc::new(RefCell::new(super::super::scheduler::Scheduler::new()));
+    super::super::scheduler::install(&lua, &scheduler)?;
+    lua.load(r#"
+        function run(id)
+            local anim = Instance.new("Animation")
+            anim.AnimationId = id
+            local track = animator:LoadAnimation(anim)
+            local events = {}
+            track.Stopped:Connect(function() table.insert(events, "stop") end)
+            track.Ended:Connect(function() table.insert(events, "end") end)
+            track:Play(0)
+            track:AdjustWeight(.25, 4)
+            return {track, events}
+        end
+        failed = run("rbxassetid://12345")
+        fading = run("rbxassetid://12345")
+        fading[1]:Stop(5)
+        short = run("rbxassetid://67890")
+        function settled(pair)
+            local t = pair[1]
+            assert(not t.IsPlaying and t.WeightCurrent == 0 and t.WeightTarget == 0,
+                tostring(t.WeightCurrent) .. "/" .. tostring(t.WeightTarget))
+        end
+    "#).exec()?;
+    step(&lua, &ctx, 0.25)?;
+    complete_animation_requests(&lua, &json!([
+        {"reference":"rbxassetid://12345","error":"unavailable"},
+        {"reference":"rbxassetid://67890","clip":{
+            "version":1,"kind":"KeyframeSequence","length":0.5,"looped":false,"priority":null,
+            "keyframes":[{"time":0.0,"name":"Keyframe","markers":[]}]}}
+    ]))?;
+    lua.load("settled(failed); settled(fading); assert(short[1].IsPlaying)").exec()?;
+    step(&lua, &ctx, 0.5)?;
+    lua.load("settled(short)").exec()?;
+    step(&lua, &ctx, 0.5)?;
+    super::super::scheduler::step(&lua, &scheduler, Instant::now(), Duration::from_millis(50));
+    lua.load(r#"
+        for _, pair in {failed, fading, short} do
+            settled(pair)
+            assert(table.concat(pair[2], ",") == "stop,end", table.concat(pair[2], ","))
+        end
+        assert(#animator:GetPlayingAnimationTracks() == 0)
+    "#).exec()
+}
+
+#[test]
 fn track_property_notifications_follow_load_play_fade_and_end() -> mlua::Result<()> {
     let (lua, ctx) = animation_content_test_world("rbxassetid://12345", "");
     let scheduler = Rc::new(RefCell::new(super::super::scheduler::Scheduler::new()));

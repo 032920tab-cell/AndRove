@@ -1397,6 +1397,27 @@ impl TrackProperties {
 }
 
 impl TrackState {
+    // Once an animation can no longer influence a pose, an unfinished fade
+    // must not restore its weight on a later frame. Stop(fade) may already
+    // have emitted Stopped, while Ended is still outstanding.
+    fn finish(&mut self, lua: &Lua) -> mlua::Result<()> {
+        let (playing, active) = (self.playing, self.active);
+        self.playing = false;
+        self.active = false;
+        self.weight = 0.;
+        self.target_weight = 0.;
+        self.fade_from = 0.;
+        self.fade_elapsed = 0.;
+        self.fade_duration = 0.;
+        if playing {
+            playback_event(lua, &self.world, &self.id, "Stopped", vec![])?;
+        }
+        if active {
+            playback_event(lua, &self.world, &self.id, "Ended", vec![])?;
+        }
+        Ok(())
+    }
+
     fn timeline(&self) -> &str {
         self.graph_source.as_ref().map_or(&self.reference, |source| &source.id)
     }
@@ -3867,13 +3888,10 @@ fn complete_animation_entries(lua: &Lua, entries: &[Json], loaded: bool) -> mlua
             store.animation_errors.insert(reference.clone(), failure);
             for track in &store.tracks {
                 let mut t = track.borrow_mut();
-                if t.playing && t.clip_ids().any(|id| id == reference) {
-                    t.playing = false;
-                    t.active = false;
-                    world::emit_named_change(lua, &t.world, &t.id, "IsPlaying", "property:IsPlaying")?;
-                    if let Some(ctx) = &ctx {
-                        playback_event(lua, ctx, &t.id, "Stopped", vec![])?;
-                    }
+                if (t.playing || t.active) && t.clip_ids().any(|id| id == reference) {
+                    let before = TrackProperties::read(&t);
+                    t.finish(lua)?;
+                    before.emit(lua, &t)?;
                 }
             }
         }
@@ -4363,35 +4381,22 @@ fn advance_tracks(
         // The animator can disappear between frames, even while a clip is
         // loading or paused at speed zero. Do not advance an orphaned clock.
         if !t.world.borrow().nodes.is_live(&t.animator) {
-            let (playing, active) = (t.playing, t.active);
             t.destroyed = true;
-            t.active = false;
-            t.playing = false;
-            t.weight = 0.;
-            t.target_weight = 0.;
-            t.fade_duration = 0.;
+            t.finish(lua)?;
             if t.emote {
                 t.emote = false;
                 ended_emotes.push(track.clone());
             }
-            if playing {
-                playback_event(lua, &t.world, &t.id, "Stopped", vec![])?;
-            }
-            if active {
-                playback_event(lua, &t.world, &t.id, "Ended", vec![])?;
-            }
             finish_track!();
         }
-        if t.fade_duration > 0. {
+        if t.fade_duration > 0. && t.fade_elapsed < t.fade_duration {
             t.fade_elapsed = (t.fade_elapsed + elapsed).min(t.fade_duration);
             let a = t.fade_elapsed / t.fade_duration;
             t.weight = t.fade_from + (t.target_weight - t.fade_from) * a;
         }
         if !t.playing {
             if t.active && t.fade_elapsed >= t.fade_duration {
-                t.active = false;
-                t.weight = 0.;
-                playback_event(lua, ctx, &t.id, "Ended", vec![])?;
+                t.finish(lua)?;
             }
             finish_track!();
         }
@@ -4412,10 +4417,7 @@ fn advance_tracks(
         };
         t.length = Some(length);
         if length <= 0. {
-            t.playing = false;
-            t.active = false;
-            playback_event(lua, ctx, &t.id, "Stopped", vec![])?;
-            playback_event(lua, ctx, &t.id, "Ended", vec![])?;
+            t.finish(lua)?;
             finish_track!();
         }
         let mut remaining = elapsed * rate.abs();
@@ -4428,23 +4430,14 @@ fn advance_tracks(
             remaining = remaining.min(length - t.position);
         }
         if !remaining.is_finite() || remaining / length > 256. {
-            t.playing = false;
-            t.active = false;
-            t.weight = 0.;
-            t.target_weight = 0.;
-            playback_event(lua, ctx, &t.id, "Stopped", vec![])?;
-            playback_event(lua, ctx, &t.id, "Ended", vec![])?;
+            t.finish(lua)?;
             finish_track!();
         }
         let mut segments = 0;
         while t.playing {
             segments += 1;
             if segments > 1024 {
-                t.playing=false;
-                t.active=false;
-                t.weight=0.;
-                playback_event(lua,ctx,&t.id,"Stopped",vec![])?;
-                playback_event(lua,ctx,&t.id,"Ended",vec![])?;
+                t.finish(lua)?;
                 break;
             }
             let distance = if forward {
@@ -4472,12 +4465,7 @@ fn advance_tracks(
             )
             .is_err()
             {
-                t.playing = false;
-                t.active = false;
-                t.weight = 0.;
-                t.target_weight = 0.;
-                playback_event(lua, ctx, &t.id, "Stopped", vec![])?;
-                playback_event(lua, ctx, &t.id, "Ended", vec![])?;
+                t.finish(lua)?;
                 break;
             }
             t.start_pending = false;
@@ -4495,13 +4483,8 @@ fn advance_tracks(
                 break;
             }
             if !t.looped {
-                t.playing = false;
-                t.active = false;
                 t.position = if forward { length } else { 0. };
-                t.weight = 0.;
-                t.target_weight = 0.;
-                playback_event(lua, ctx, &t.id, "Stopped", vec![])?;
-                playback_event(lua, ctx, &t.id, "Ended", vec![])?;
+                t.finish(lua)?;
                 break;
             }
             playback_event(lua, ctx, &t.id, "DidLoop", vec![])?;
