@@ -50,7 +50,15 @@ pub(super) fn revision(ctx: &WorldRef, kind: AssetKind, uri: &str) -> u64 {
     w.snapshot.asset_revision(kind)
 }
 
-fn state(store: &Store, ctx: &WorldRef, reference: &str) -> Status {
+pub(super) fn fetch_revision(lua: &Lua, ctx: &WorldRef, kind: AssetKind, uri: &str) -> u64 {
+    if uri.starts_with("rbxasset://workspace/") {
+        crate::rust_host::source_helpers::workspace_revision(lua, uri)
+    } else {
+        revision(ctx, kind, uri)
+    }
+}
+
+fn state(lua: &Lua, store: &Store, ctx: &WorldRef, reference: &str) -> Status {
     if reference.is_empty() {
         return Status::None;
     }
@@ -70,28 +78,15 @@ fn state(store: &Store, ctx: &WorldRef, reference: &str) -> Status {
         return status;
     }
     if reference.starts_with("rbxasset://workspace/") {
-        if store.preloaded.get(reference).is_some_and(|entry| {
-            entry.status == Status::Success && revision(ctx, entry.kind, reference) == entry.revision
-        }) {
-            return Status::Success;
-        }
+        let rev = crate::rust_host::source_helpers::workspace_revision(lua, reference);
+        let cached = store.preloaded.get(reference).filter(|e| e.revision == rev)
+            .map_or(Status::None, |e| e.status);
+        if cached == Status::Success { return cached; }
         let key = world_key(ctx);
-        let mut result = Status::None;
-        for sound in &store.sounds {
-            if sound.world_key != key || sound.asset != reference {
-                continue;
-            }
-            if sound.loaded {
-                return Status::Success;
-            } else if sound.pending.is_some() {
-                result = Status::Loading;
-            } else if sound.decode_failed && result == Status::None {
-                result = Status::Failure;
-            }
-        }
-        if result != Status::None {
-            return result;
-        }
+        if store.sounds.iter().any(|s| s.world_key == key && s.asset == reference
+            && s.pending.as_ref().is_some_and(|job| job.borrow().revision == rev))
+        { return Status::Loading; }
+        return cached;
     }
     store.preloaded.get(reference)
         .filter(|entry| revision(ctx, entry.kind, reference) == entry.revision)
@@ -100,7 +95,7 @@ fn state(store: &Store, ctx: &WorldRef, reference: &str) -> Status {
 
 pub(super) fn get(lua: &Lua, ctx: &WorldRef, reference: &str) -> Status {
     lua.app_data_ref::<Store>()
-        .map_or(Status::None, |store| state(&store, ctx, reference))
+        .map_or(Status::None, |store| state(lua, &store, ctx, reference))
 }
 
 fn key(reference: &str) -> String {
@@ -165,12 +160,13 @@ pub(crate) fn changed(
 // Multiple Sound instances can share an asset. A failure is terminal only
 // after the last pending decode; success is published on the first decode.
 pub(super) fn cache_decoded(
-    store: &mut Store, ctx: &WorldRef, assets: Vec<(String, bool)>,
+    lua: &Lua, store: &mut Store, ctx: &WorldRef, assets: Vec<(String, bool)>,
 ) -> Vec<(String, Status)> {
     if assets.is_empty() { return Vec::new(); }
     let wk = world_key(ctx);
     let pending: HashSet<_> = store.sounds.iter()
-        .filter(|s| s.world_key == wk && s.pending.is_some())
+        .filter(|s| s.world_key == wk && s.pending.as_ref().is_some_and(|job|
+            job.borrow().revision == crate::rust_host::source_helpers::workspace_revision(lua, &s.asset)))
         .map(|s| s.asset.as_str()).collect();
     let mut results = HashMap::new();
     let mut order = Vec::new();
@@ -187,7 +183,7 @@ pub(super) fn cache_decoded(
     for uri in order {
         let success = results[&uri];
         if !success && pending.contains(uri.as_str()) { continue; }
-        let revision = revision(ctx, kind, &uri);
+        let revision = fetch_revision(lua, ctx, kind, &uri);
         if store.preloaded.get(uri.as_str()).is_some_and(|entry| {
             entry.status == Status::Success && entry.revision == revision
         }) {

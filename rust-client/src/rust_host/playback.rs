@@ -1574,7 +1574,7 @@ fn sound_state(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<usize> {
     // Decoder failures live in the bounded URI cache, not in a voice per
     // instance. Explicit asset reassignment clears this via replace_asset.
     let failed = !loaded && store.preloaded.get(asset.as_str()).is_some_and(|entry| {
-        entry.sound_decode_failed && entry.revision == content_status::revision(ctx, entry.kind, &asset)
+        entry.sound_decode_failed && entry.revision == content_status::fetch_revision(lua, ctx, entry.kind, &asset)
     });
     store.sounds.push(SoundState {
         meter: None,
@@ -1940,6 +1940,7 @@ impl WorkspaceDecode {
         if self.last_poll == Some(tick) { return Err(mpsc::TryRecvError::Empty); }
         self.last_poll = Some(tick);
         if matches!(self.state, Err(DecodeError::Busy)) {
+            self.revision = super::source_helpers::workspace_revision(lua, uri);
             self.state = workspace_decode(lua, uri).unwrap_or(Err(DecodeError::Unavailable));
         }
         let result = match &self.state {
@@ -2071,7 +2072,7 @@ fn sound_load(lua: &Lua, ctx: &WorldRef, id: &str, index: usize) -> mlua::Result
         }
         return Ok(false);
     }
-    let revision = super::source_helpers::workspace_revision(lua);
+    let revision = super::source_helpers::workspace_revision(lua, &uri);
     let existing = ensure_store(lua).sounds.iter()
         .filter(|s| s.world_key == world_key(ctx) && s.asset == uri)
         .filter_map(|s| s.pending.as_ref())
@@ -4357,6 +4358,13 @@ pub fn step(lua: &Lua, ctx: &WorldRef, elapsed: f64) -> mlua::Result<()> {
                 sound_decode_failed: status == content_status::Status::Failure,
             });
         }
+        // An old clip can finish playing after a rewrite, but its result
+        // must not overwrite the replacement file's fetch status.
+        if !shared && matches!(decoded, Some(Ok(_))) && sound.pending.as_ref().is_some_and(|job|
+            job.borrow().revision == super::source_helpers::workspace_revision(lua, &sound.asset))
+        {
+            decoded_assets.push((sound.asset.clone(), matches!(decoded, Some(Ok(Some(_))))));
+        }
         let mut waiting_decode = false;
         match decoded {
             Some(Ok(Some(duration))) => {
@@ -4364,7 +4372,6 @@ pub fn step(lua: &Lua, ctx: &WorldRef, elapsed: f64) -> mlua::Result<()> {
                 sound.pending = None;
                 sound.loaded = true;
                 sound.duration = Some(duration);
-                if !shared { decoded_assets.push((sound.asset.clone(), true)); }
                 sound_events.push((
                     sound.id.clone(),
                     "Loaded",
@@ -4393,7 +4400,6 @@ pub fn step(lua: &Lua, ctx: &WorldRef, elapsed: f64) -> mlua::Result<()> {
                 sound.pending = None;
                 sound.loaded = false;
                 sound.decode_failed = true;
-                if !shared { decoded_assets.push((sound.asset.clone(), false)); }
                 sound.pending_action = None;
                 if sound.playing {
                     sound.playing = false;
@@ -4497,7 +4503,7 @@ pub fn step(lua: &Lua, ctx: &WorldRef, elapsed: f64) -> mlua::Result<()> {
     // Missing local asset bytes remain unloaded; known clips run their actual
     // keyframe/marker timelines and audio advances only when duration is known.
     prune_tweens(&mut store.tweens);
-    let audio_notices = content_status::cache_decoded(&mut store, ctx, decoded_assets);
+    let audio_notices = content_status::cache_decoded(lua, &mut store, ctx, decoded_assets);
     prune_sounds(&mut store.sounds);
     if store.waiting_for_sound_slot && store.sounds.len() < 512 {
         store.waiting_for_sound_slot = false;

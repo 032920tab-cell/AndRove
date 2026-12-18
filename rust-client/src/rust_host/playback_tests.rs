@@ -259,6 +259,51 @@ fn workspace_tone() -> Vec<u8> {
 }
 
 #[test]
+fn workspace_sound_status_tracks_file_replacement() -> mlua::Result<()> {
+    use super::super::source_helpers::{install_audio_fixture, rewrite_audio_fixture};
+    let (lua, ctx) = animation_content_test_world("", "");
+    install_audio_fixture(&lua, workspace_tone());
+    lua.load(r#"
+        cp=game:GetService("ContentProvider")
+        uri="rbxasset://workspace/tone.wav"
+        states=Enum.AssetFetchStatus
+        function loadClip()
+            local s=Instance.new("Sound",workspace)
+            s.SoundId=uri
+            s:Play()
+            return s
+        end
+        original=loadClip()
+    "#).exec()?;
+    let finish = || -> mlua::Result<()> {
+        for _ in 0..300 {
+            step(&lua,&ctx,0.)?;
+            if lua.load("return cp.RequestQueueSize==0").eval::<bool>()? { return Ok(()); }
+            thread::sleep(Duration::from_millis(2));
+        }
+        panic!("workspace decode did not settle")
+    };
+    finish()?;
+    rewrite_audio_fixture(&lua, "other.wav", vec![0]);
+    lua.load("assert(cp:GetAssetFetchStatus(uri)==states.Success)").exec()?;
+    rewrite_audio_fixture(&lua, "tone.wav", vec![0]);
+    lua.load(r#"
+        assert(cp:GetAssetFetchStatus(uri)==states.None)
+        broken=loadClip()
+        assert(cp:GetAssetFetchStatus(uri)==states.Loading)
+    "#).exec()?;
+    finish()?;
+    lua.load(r#"
+        assert(cp:GetAssetFetchStatus(uri)==states.Failure and not broken.Playing)
+        assert(original.Playing and original.TimeLength==1)
+    "#).exec()?;
+    rewrite_audio_fixture(&lua, "tone.wav", workspace_tone());
+    lua.load("assert(cp:GetAssetFetchStatus(uri)==states.None); fixed=loadClip()").exec()?;
+    finish()?;
+    lua.load("assert(fixed.Playing and cp:GetAssetFetchStatus(uri)==states.Success)").exec()
+}
+
+#[test]
 fn workspace_sound_waits_for_decoder_capacity() -> mlua::Result<()> {
     let (lua, ctx) = animation_content_test_world("", "");
     super::super::source_helpers::install_audio_fixture(&lua, workspace_tone());
