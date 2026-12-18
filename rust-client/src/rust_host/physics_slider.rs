@@ -161,7 +161,7 @@ pub(super) fn crossings(
         let area = Aabb3::from_center_extents(body.center(), [extent; 3])
             .swept(scale3(driven, dt))
             .swept(scale3(axis, -dot3(driven, axis) * dt * (1. + restitution)));
-        if !rod::sweep_candidate(body, bodies, ends, colliders, sensors, dt, area,
+        if !rod::sweep_candidate(body, bodies, ends, colliders, sensors, dt, gravity, area,
             |bounds| area.overlaps(bounds, TOUCH_MARGIN)) { return; }
     }
     // A shorter step also shortens the acceleration and impulse budgets.

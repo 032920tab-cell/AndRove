@@ -2960,6 +2960,33 @@ fn powered_slider_cannot_push_a_post_outside_its_travel() {
 }
 
 #[test]
+fn rail_turnaround_hits_a_body_falling_into_the_sweep() {
+    run(r#"
+        workspace.Gravity=14400
+        p.Anchored=true
+        local q,b=body(0)
+        local falling=body(0)
+        q.Size,falling.Size=v(.25,.25,.25),v(.25,.25,.25)
+        q.CanCollide,falling.CanCollide=true,true
+        for _,cls in {"PrismaticConstraint","CylindricalConstraint"} do
+            local j=Instance.new(cls,workspace)
+            j.Attachment0,j.Attachment1=a,b
+            j.LimitsEnabled,j.Restitution=true,1
+            j.LowerLimit,j.UpperLimit=-1,1
+            for _,sign in {-1,1} do
+                q.CFrame=p.CFrame
+                q.AssemblyLinearVelocity=v(120*sign,0,0)
+                falling.CFrame=p.CFrame+v(sign,1.2,0)
+                falling.AssemblyLinearVelocity=Vector3.zero
+                step()
+                assert(falling.AssemblyLinearVelocity.Y>-239,cls.." missed contact: "..falling.AssemblyLinearVelocity.Y)
+            end
+            j:Destroy()
+        end
+    "#);
+}
+
+#[test]
 fn isolated_rail_rebounds_do_not_substep_distant_bodies() {
     run(r#"
         workspace.Gravity=72

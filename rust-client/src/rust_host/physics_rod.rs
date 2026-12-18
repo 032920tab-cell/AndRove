@@ -100,7 +100,7 @@ pub(super) fn sweep_steps(
             }
             far2 >= inner * inner
         };
-        if sweep_candidate(bob, bodies, ends, colliders, sensors, dt, area, intersects) {
+        if sweep_candidate(bob, bodies, ends, colliders, sensors, dt, gravity, area, intersects) {
             required = steps;
         }
     }
@@ -112,7 +112,7 @@ pub(super) fn sweep_steps(
 
 pub(super) fn sweep_candidate(
     bob: &SimulatedAssembly, bodies: &[SimulatedAssembly], ends: [Option<usize>; 2],
-    colliders: Colliders<'_>, sensors: Option<&Passives<'_>>, dt: f64,
+    colliders: Colliders<'_>, sensors: Option<&Passives<'_>>, dt: f64, gravity: f64,
     area: Aabb3, intersects: impl Fn(&Aabb3) -> bool,
 ) -> bool {
     let observe = sensors.is_some() && bob.can_touch;
@@ -129,8 +129,15 @@ pub(super) fn sweep_candidate(
         || bodies.iter().enumerate().any(|(j, other)| {
             if !relevant(other.can_collide, other.can_touch) || ends.contains(&Some(j)) { return false; }
             let extent = len3(other.collision_half()) + len3(sub3(other.center(), other.pos));
-            let path = Aabb3::from_center_extents(other.center(), [extent; 3])
+            let mut path = Aabb3::from_center_extents(other.center(), [extent; 3])
                 .swept(scale3(other.lin_vel, dt));
+            // Bound both the initial tangent and the full gravity kick.
+            // Combining the two displacements first can hide the apex.
+            if !other.humanoid_flying {
+                let fall = gravity * dt * dt;
+                path.min[1] -= fall.max(0.);
+                path.max[1] -= fall.min(0.);
+            }
             intersects(&path)
         })
 }
