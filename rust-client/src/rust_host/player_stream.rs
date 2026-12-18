@@ -39,9 +39,29 @@ pub(super) fn install_settings(ctx: &WorldRef) {
     world::register_class_keyed_getter(ctx, "Player", "FrustumStreaming", setting);
 }
 
-fn workspace_value(lua: &Lua, ctx: &WorldRef, id: &str, key: &str) -> Option<Json> {
-    world::stored_property(ctx, id, key)
-        .or_else(|| client_data::keyed_record(lua, ctx, "workspaceSettings", key))
+fn streaming_settings(lua: &Lua, ctx: &WorldRef) -> (Option<bool>, f64) {
+    let ws = ctx.borrow().services.get("Workspace").cloned();
+    let property = |key: &str| {
+        let id = ws.as_deref()?;
+        world::stored_property(ctx, id, key)
+            .or_else(|| client_data::keyed_record(lua, ctx, "workspaceSettings", key))
+    };
+    // A missing flag is not proof that streaming is disabled: the
+    // receive owner may already have observed stream regions.
+    let enabled = property("StreamingEnabled").and_then(|v| v.as_bool());
+    let range = property("StreamingMinRadius")
+        .and_then(|v| radius(&v).map(|n| n as f64))
+        .unwrap_or(64.)
+        .clamp(1., 512.);
+    (enabled, range)
+}
+
+pub(in crate::rust_host) fn refresh_requests(lua: &Lua, ctx: &WorldRef) {
+    let Some(queue) = lua.app_data_ref::<Arc<Prefetch>>().map(|q| q.clone()) else { return };
+    if queue.active() {
+        let (enabled, range) = streaming_settings(lua, ctx);
+        queue.refresh_settings(enabled, range);
+    }
 }
 
 fn setting(lua: &Lua, ctx: &WorldRef, id: &str, key: &str) -> mlua::Result<Option<Value>> {
@@ -148,14 +168,7 @@ pub(super) fn getter(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<Option
             let Some(queue) = lua.app_data_ref::<Arc<Prefetch>>().map(|q| q.clone()) else {
                 return Ok(None);
             };
-            let ws = ctx.borrow().services.get("Workspace").cloned();
-            let property = |key: &str| {
-                ws.as_ref()
-                    .and_then(|ws| workspace_value(lua, &ctx, ws, key))
-            };
-            // A missing flag is not proof that streaming is disabled: the
-            // receive owner may already have observed stream regions.
-            let enabled = property("StreamingEnabled").and_then(|v| v.as_bool());
+            let (enabled, radius) = streaming_settings(lua, &ctx);
             if enabled == Some(false) {
                 return Ok(None);
             }
@@ -164,10 +177,6 @@ pub(super) fn getter(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<Option
                     "RequestStreamAroundAsync requires a yieldable thread",
                 ));
             }
-            let radius = property("StreamingMinRadius")
-                .and_then(|v| radius(&v).map(|n| n as f64))
-                .unwrap_or(64.)
-                .clamp(1., 512.);
             let Some(ticket) =
                 queue.request(pos, radius, timeout, enabled == Some(true), Instant::now())
             else {

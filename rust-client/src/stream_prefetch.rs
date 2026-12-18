@@ -103,6 +103,27 @@ impl Prefetch {
         self.active.load(Ordering::Acquire)
     }
 
+    /// Apply a settings replacement without extending any caller's deadline
+    /// or bypassing the receive owner's existing send interval.
+    pub(crate) fn refresh_settings(&self, enabled: Option<bool>, radius: f64) {
+        let Ok(mut state) = self.state.lock() else { return };
+        state.queued.retain_mut(|entry| {
+            let Some(ticket) = entry.ticket.upgrade() else { return false };
+            if enabled == Some(false) {
+                ticket.done.store(true, Ordering::Release);
+                return false;
+            }
+            entry.enabled_at_request = enabled == Some(true);
+            if entry.radius != radius {
+                entry.radius = radius;
+                entry.sent = Coverage::Pending;
+            }
+            true
+        });
+        state.next_check = None;
+        self.active.store(!state.queued.is_empty(), Ordering::Release);
+    }
+
     /// Only the existing region history decides arrival. No new region map
     /// and no per-frame work in games that never request temporary coverage.
     pub(crate) fn service(

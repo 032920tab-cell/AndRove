@@ -134,6 +134,45 @@ fn workspace_host_physics_drives_motion_and_respects_overrides() {
 }
 
 #[test]
+fn stream_prefetch_host_updates_resume_waiters_without_listeners() {
+    use crate::runtime_owner::Runtime;
+    let mut vm = Runtime::new(json!({
+        "version":1,"sequence":0,"offline_sandbox":true,"initial_replication_complete":true,
+        "local_player":"a","services":{"Players":"p","Workspace":"w"},
+        "client_api":{"workspaceSettings":{"StreamingEnabled":true,"StreamingMinRadius":128}},
+        "nodes":[
+            {"id":"game","class_name":"DataModel","name":"game"},
+            {"id":"w","class_name":"Workspace","name":"Workspace","parent":"game"},
+            {"id":"p","class_name":"Players","name":"Players","parent":"game"},
+            {"id":"a","class_name":"Player","name":"A","parent":"p","properties":{"UserId":1}}
+        ]
+    }),32).unwrap();
+    let queue = Arc::new(Prefetch::default());
+    vm.with_host_world(|lua, _| {
+        lua.set_app_data(queue.clone());
+        Ok(())
+    }).unwrap().unwrap();
+    let now = Instant::now();
+    let pos = [12., 3., 45.];
+    let short = queue.request(pos, 128., 1., true, now).unwrap();
+    let waiting = queue.request(pos, 128., 0., true, now).unwrap();
+    let packet = |radius| rove_client_core::replication_out::stream_prefetch_request(pos, radius, 0.).unwrap();
+    let poll = |ms| queue.service(now + Duration::from_millis(ms), false, false, |_| false);
+    assert_eq!(poll(0), Some(packet(128.)));
+    let settings = json!({"workspaceSettings":{"StreamingEnabled":true,"StreamingMinRadius":256}});
+    vm.patch_client_data(settings.clone()).unwrap();
+    assert_eq!(poll(100), None);
+    assert_eq!(poll(200), Some(packet(256.)));
+    vm.patch_client_data(settings).unwrap();
+    assert_eq!(poll(1100), None);
+    assert!(short.done(now + Duration::from_millis(1100)));
+    assert!(!waiting.done(now + Duration::from_millis(1100)));
+    vm.patch_client_data(json!({"workspaceSettings":{"StreamingEnabled":false}})).unwrap();
+    assert!(waiting.done(now) && !queue.active());
+    assert_eq!(poll(1300), None);
+}
+
+#[test]
 fn stream_prefetch_merges_destinations_and_cancels_under_pressure() {
     let q = Prefetch::default();
     let now = Instant::now();

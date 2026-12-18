@@ -1418,6 +1418,7 @@ impl Runtime {
             w.snapshot.invalidate_media();
             w.snapshot.profile_index = std::rc::Rc::default();
             drop(w);
+            services::player_stream::refresh_requests(lua, world);
             refresh_video_frames(lua, world)?;
             notify_subscriptions(lua, world, subscriptions)?;
             services::notify_social(lua, world, social)?;
@@ -1465,8 +1466,12 @@ impl Runtime {
             let mut w = world.borrow_mut();
             w.note_snapshot_write();
             let video_changed = patch.contains_key("video");
+            let workspace_changed = patch.contains_key("workspaceSettings");
             w.snapshot.patch_client_data(patch);
             drop(w);
+            if workspace_changed {
+                services::player_stream::refresh_requests(lua, world);
+            }
             if video_changed {
                 refresh_video_frames(lua, world)?;
             }
