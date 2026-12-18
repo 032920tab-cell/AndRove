@@ -463,6 +463,8 @@ fn humanoid_death_uses_collision_rules_before_later_rig_changes() {
                 {"id":"a","class_name":"Model","name":"A","parent":"ws"},
                 {"id":"p","class_name":"Part","name":"Head","parent":"a","properties":{"CanCollide":false}},
                 {"id":"q","class_name":"Part","name":"HumanoidRootPart","parent":"a","properties":{"CanCollide":true}},
+                {"id":"hand","class_name":"Part","name":"LeftHand","parent":"a","properties":{"CanCollide":false}},
+                {"id":"foot","class_name":"Part","name":"LeftFoot","parent":"a","properties":{"CanCollide":false}},
                 {"id":"h","class_name":"Humanoid","name":"H","parent":"a",
                  "properties":{"Health_XML":75,"MaxHealth":100,"BreakJointsOnDeath":false,"RigType":0}}
             ]
@@ -472,17 +474,22 @@ fn humanoid_death_uses_collision_rules_before_later_rig_changes() {
             json!({"kind":"set","sequence":2,"id":"h","fields":{"RigType":1,"UsesAvatarCollider":true}}),
             json!({"kind":"set","sequence":3,"id":"h","fields":{"Health_XML":0}}),
             json!({"kind":"set","sequence":4,"id":"h","fields":{"RigType":0,"UsesAvatarCollider":false}}),
+            json!({"kind":"set","sequence":5,"id":"hand","fields":{"CanCollide":false}}),
+            json!({"kind":"set","sequence":6,"id":"foot","fields":{"Name":"MovedFoot","Parent":{"$ref":"ws"}}}),
+            json!({"kind":"create","sequence":7,"node":{"id":"new","class_name":"Part","name":"RightHand",
+                  "parent":"a","properties":{"CanCollide":false}}}),
         ];
-        for rows in actions.chunks(if split { 1 } else { 3 }) {
+        for rows in actions.chunks(if split { 1 } else { actions.len() }) {
             let update = command(&mut session, json!({"op":"update","delta":{
                 "version":1,"delta":true,"sequence":rows.last().unwrap()["sequence"],"actions":rows
             }}));
             assert_eq!(update["ok"], true, "{update}");
         }
         let result = command(&mut session, json!({"op":"execute","source":r#"
-            return workspace.A.Head.CanCollide,workspace.A.HumanoidRootPart.CanCollide
+            return workspace.A.Head.CanCollide,workspace.A.HumanoidRootPart.CanCollide,
+                workspace.A.LeftHand.CanCollide,workspace.MovedFoot.CanCollide,workspace.A.RightHand.CanCollide
         "#}));
-        assert_eq!(result["values"], json!([true,false]), "split={split}: {result}");
+        assert_eq!(result["values"], json!([true,false,false,true,false]), "split={split}: {result}");
     }
 }
 

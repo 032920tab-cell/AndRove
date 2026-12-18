@@ -113,13 +113,17 @@ impl DeathCollision {
             .then_some(self.body && name != "HumanoidRootPart")
     }
 
-    fn apply(&self, lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
+    fn targets(&self, ctx: &WorldRef) -> Vec<(String, bool)> {
+        world::children(ctx, &self.character).into_iter().filter_map(|part| {
+            let collide = self.decision(ctx, &part)?;
+            world::is_a(ctx, &part, "BasePart").then_some((part, collide))
+        }).collect()
+    }
+
+    fn apply(lua: &Lua, ctx: &WorldRef, targets: Vec<(String, bool)>) -> mlua::Result<()> {
         let mut changed = Vec::new();
-        for part in world::children(ctx, &self.character) {
-            let Some(collide) = self.decision(ctx, &part) else {
-                continue;
-            };
-            if !world::is_a(ctx, &part, "BasePart")
+        for (part, collide) in targets {
+            if !ctx.borrow().nodes.is_live(&part)
                 || world::get_property(ctx, &part, "CanCollide").ok() == Some(Json::Bool(collide))
             {
                 continue;
@@ -155,7 +159,7 @@ fn get_death_collision(
 }
 
 struct Death {
-    collision: Option<bool>,
+    collision: Vec<(String, bool)>,
     character: Option<String>,
     break_joints: bool,
     superseded_from: Option<i32>,
@@ -187,11 +191,7 @@ fn fire(
             }
         }
         let character = death.character.as_deref().filter(|p| ctx.borrow().nodes.is_live(p));
-        if let (Some(model), Some(body)) = (character, death.collision) {
-            if world::is_a(ctx, model, "Model") {
-                DeathCollision { character: model.into(), body }.apply(lua, ctx)?;
-            }
-        }
+        DeathCollision::apply(lua, ctx, death.collision)?;
         // A local seat owns its weld, not the avatar rig. Release it after
         // entering Dead so standing up cannot trigger a Running transition.
         super::seats::local_release(lua, ctx, id, false, local)?;
@@ -458,7 +458,7 @@ fn set_humanoid_health(
             }
         }
         let death = (died && super::humanoid_state::evaluates(ctx, id)).then(|| Death {
-            collision: CollisionSettings::default().resolve(ctx, id),
+            collision: DeathCollision::read(ctx, id).map(|rule| rule.targets(ctx)).unwrap_or_default(),
             character: ctx.borrow().nodes.live_parent(id),
             break_joints: world::stored_property(ctx, id, "BreakJointsOnDeath") != Some(Json::Bool(false)),
             superseded_from: None,
@@ -550,6 +550,12 @@ pub(super) fn install(ctx: &WorldRef) {
 #[derive(Default)]
 pub(super) struct Receipt(HashMap<usize, (String, f64, bool)>, HashMap<usize, Death>);
 impl Receipt {
+    fn cancel_collision(&mut self, id: &str) {
+        for death in self.1.values_mut() {
+            death.collision.retain(|(part, _)| part != id);
+        }
+    }
+
     pub(super) fn enters_dead(&self, index: usize) -> bool {
         self.1.contains_key(&index)
     }
@@ -599,11 +605,14 @@ pub(super) fn prepare(ctx: &WorldRef, actions: &[Json], previous: Option<u64>,
     }
     let mut state = HashMap::<String, Health>::new();
     let mut parents = HashMap::new();
+    let mut names = HashMap::new();
     let mut classes = HashMap::new();
     for (index, a) in actions.iter().enumerate().filter(|(_, a)| fresh(a)) {
         if a["kind"] == "create" {
             let n = &a["node"];
             if let (Some(id), Some(class)) = (n["id"].as_str(), n["class_name"].as_str()) {
+                receipt.cancel_collision(id);
+                names.insert(id, n["name"].as_str().or_else(|| n["properties"]["Name"].as_str()).unwrap_or(class));
                 classes.insert(id.to_owned(), class.to_owned());
                 parents.insert(id.to_owned(), reference(&n["parent"]).or_else(|| early.parents.get(&index).cloned()));
                 state.remove(id);
@@ -643,6 +652,7 @@ pub(super) fn prepare(ctx: &WorldRef, actions: &[Json], previous: Option<u64>,
                 .chain(a["ids"].as_array().into_iter().flatten().filter_map(Json::as_str))
                 .chain(hierarchy.removed(index))
             {
+                receipt.cancel_collision(id);
                 parents.insert(id.to_owned(), None);
                 classes.insert(id.to_owned(), String::new());
                 state.remove(id);
@@ -654,6 +664,12 @@ pub(super) fn prepare(ctx: &WorldRef, actions: &[Json], previous: Option<u64>,
             continue;
         }
         let fields = property_events::fields(a);
+        if let Some(name) = fields.get("Name").and_then(|v| v.as_str()) {
+            names.insert(id, name);
+        }
+        if fields.contains_key("CanCollide") {
+            receipt.cancel_collision(id);
+        }
         if let Some(parent) = fields.get("Parent") {
             parents.insert(id.to_owned(), reference(parent));
         }
@@ -731,9 +747,33 @@ pub(super) fn prepare(ctx: &WorldRef, actions: &[Json], previous: Option<u64>,
                 })
                 .unwrap_or_else(|| death_allowed(ctx, id, &parents, &classes));
             if died && h.evaluates {
+                let character = parents.get(id).cloned().unwrap_or_else(|| ctx.borrow().nodes.live_parent(id));
+                // Dispatch runs after the entire batch commits. Snapshot the
+                // parts now, including earlier creations, renames and moves.
+                let mut collision = Vec::new();
+                if let (Some(model), Some(body)) = (character.as_deref(), h.collision.resolve(ctx, id)) {
+                    let w = ctx.borrow();
+                    let class_of = |key: &str| classes.get(key).map(String::as_str)
+                        .or_else(|| w.nodes.live_class_name(key));
+                    if class_of(model).is_some_and(|c| world::class_is_a_pub(c, "Model")) {
+                        let mut parts = world::world_children(&w, model);
+                        parts.retain(|p| !parents.contains_key(p));
+                        parts.extend(parents.iter().filter(|(_, parent)| parent.as_deref() == Some(model))
+                            .map(|(id, _)| id.clone()));
+                        for part in parts {
+                            let original = w.nodes.header_name(&part);
+                            let Some(name) = names.get(part.as_str()).copied().or(original.as_deref()) else { continue };
+                            if world::R15_PARTS.contains(&name)
+                                && class_of(&part).is_some_and(|c| world::class_is_a_pub(c, "BasePart"))
+                            {
+                                collision.push((part, body && name != "HumanoidRootPart"));
+                            }
+                        }
+                    }
+                }
                 receipt.1.insert(index, Death {
-                    collision: h.collision.resolve(ctx, id),
-                    character: parents.get(id).cloned().unwrap_or_else(|| ctx.borrow().nodes.live_parent(id)),
+                    collision,
+                    character,
                     break_joints: h.break_joints.unwrap_or_else(||
                         world::stored_property(ctx, id, "BreakJointsOnDeath") != Some(Json::Bool(false))),
                     superseded_from: None,
