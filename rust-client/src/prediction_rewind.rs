@@ -398,8 +398,10 @@ impl Rewind {
             .then_some(goal.last_step)
     }
 
-    pub fn position_at(&self, step: u32) -> Option<[f64; 3]> {
-        self.history.iter().rev().find(|p| p.step == step).map(|p| p.body.center)
+    pub(super) fn walk_sample_at(&self, step: u32) -> Option<super::WalkSample> {
+        self.history.iter().rev().find(|p| p.step == step).map(|p| super::WalkSample {
+            position: p.body.center, grounded: p.body.grounded, state: p.motion_state,
+        })
     }
 
     /// Keep the mount sample on the input so restamping moves both.

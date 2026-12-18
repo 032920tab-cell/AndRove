@@ -910,7 +910,9 @@ impl LivePhysicsSimulator {
         for step in 0..clock.fixed_steps {
             if cutoff == Some(step) {
                 if let Some(window) = walk.as_mut() {
-                    window.at_deadline = Some(self.motion.position);
+                    window.at_deadline = Some(WalkSample {
+                        position: self.motion.position, grounded: self.motion.grounded, state: self.motion.state,
+                    });
                 }
                 input.move_dir = [0.; 3];
             }
@@ -3870,10 +3872,26 @@ fn jump_speed(settings: &serde_json::Value, gravity: f64) -> Option<f64> {
     speed.is_finite().then_some(speed)
 }
 
+#[derive(Clone, Copy)]
+struct WalkSample {
+    position: [f64; 3],
+    grounded: bool,
+    state: u8,
+}
+
+impl WalkSample {
+    fn height_pending(self, goal_y: f64, feet: f64) -> bool {
+        let dy = goal_y - self.position[1];
+        // A floor waypoint can be below the root by the standing height.
+        // A falling or climbing character must still reach that floor.
+        dy > 1. || dy < -feet - 1. || (!self.grounded && (self.state == humanoid_motion::CLIMBING || dy < -1.))
+    }
+}
+
 struct WalkWindow {
     goal: [f64; 3],
     deadline: f64,
-    at_deadline: Option<[f64; 3]>,
+    at_deadline: Option<WalkSample>,
 }
 
 #[derive(Clone, Debug)]
@@ -5462,13 +5480,16 @@ impl LocalPrediction {
                     goal[2] - position[2],
                 ];
                 let distance = direction[0].hypot(direction[2]);
-                if pose.is_none() && (distance > 1.0 || !server_authority || simulator.has_water()) {
+                let pending = distance > 1.0 || (WalkSample {
+                    position, grounded: simulator.state.grounded, state: simulator.motion.state,
+                }).height_pending(goal[1], simulator.state.half_size[1]);
+                if pose.is_none() && (pending || !server_authority || simulator.has_water()) {
                     walk_window = Some(WalkWindow {
                         goal, deadline: target.started_at + 8., at_deadline: None,
                     });
                 }
                 self.intent = MovementIntent {
-                    direction: if distance <= 1.0 || pose.is_some() { [0.; 3] } else { direction },
+                    direction: if !pending || pose.is_some() { [0.; 3] } else { direction },
                 };
             } else {
                 // A streamed-out target has no observed goal. Stop steering until
@@ -5566,7 +5587,7 @@ impl LocalPrediction {
                         &mut on_teleport,
                     )?;
                     if let Some(cutoff) = server_cutoff {
-                        server_arrival = self.rewind.position_at(cutoff);
+                        server_arrival = self.rewind.walk_sample_at(cutoff);
                         if server_arrival.is_none() { walk_goal = None; }
                     }
                     if self.rewind.jumped {
@@ -5668,8 +5689,11 @@ impl LocalPrediction {
         // Resolve arrival against the actual post-step root, not the
         // previous frame, an interpolated display pose, or a pre-weld pose.
         if let Some((sequence, goal)) = walk_goal.filter(|_| self.seated_on.is_none()) {
-            let position = server_arrival.or_else(|| walk_window.and_then(|window| window.at_deadline))
-                .unwrap_or_else(|| simulator.position());
+            let sample = server_arrival.or_else(|| walk_window.and_then(|window| window.at_deadline))
+                .unwrap_or_else(|| WalkSample {
+                    position: simulator.position(), grounded: simulator.state.grounded, state: simulator.motion.state,
+                });
+            let position = sample.position;
             let horizontal = (goal[0] - position[0]).hypot(goal[2] - position[2]);
             // A newly received body can have a zero-step first frame.
             // Detect immersion before declaring a vertical goal reached.
@@ -5677,10 +5701,12 @@ impl LocalPrediction {
                 && simulator.motion.allows_state(humanoid_motion::SWIMMING)
                 && crate::rust_host::frame_phases::local_physics::deep_enough(
                     simulator.motion.water_state(), simulator.immersion(position, simulator.dimensions().root_half));
-            let vertical = if simulator.motion.state == humanoid_motion::SWIMMING || wet_spawn {
-                goal[1] - position[1]
-            } else { 0. };
-            if horizontal.hypot(vertical) <= 1.0 {
+            let reached = if sample.state == humanoid_motion::SWIMMING || wet_spawn {
+                horizontal.hypot(goal[1] - position[1]) <= 1.
+            } else {
+                horizontal <= 1. && !sample.height_pending(goal[1], simulator.state.half_size[1])
+            };
+            if reached {
                 self.move_to = None;
                 self.intent = MovementIntent { direction: [0.; 3] };
                 self.completed_move_to = self.completed_move_to.saturating_add(1);
@@ -7800,6 +7826,34 @@ mod tests {
     }
 
     #[test]
+    fn walk_above_a_truss_does_not_finish_at_its_base() {
+        use serde_json::json;
+        for server in [false, true] {
+            let mut source = received_world(7.).to_snapshot();
+            if server {
+                let ws = source["nodes"].as_array_mut().unwrap().iter_mut().find(|n| n["id"] == "1:4").unwrap();
+                ws["properties"]["AuthorityMode"] = json!(0);
+            }
+            source["nodes"].as_array_mut().unwrap().push(json!({
+                "id":"1:8","class_name":"TrussPart","parent":"1:4","properties":{
+                    "Anchored":true,"CanCollide":true,"Size":{"$vector3":[2,20,2]},
+                    "CFrame":{"position":[0,10,-2],"rotation_id":2}}}));
+            let world = rove_client_core::world::WorldStore::from_snapshot(&source).unwrap();
+            let mut parents = test_parents();
+            parents.insert("TrussPart".into(), "BasePart".into());
+            let mut p = LocalPrediction::default();
+            let walk = json!({"sequence":1,"kind":"MoveTo","instance_id":"1:5","vector":[0,10,-0.75]});
+            if server { p.input_target = Some((100,1)); }
+            p.advance(&world.view(), &parents, "1:2", 42, 7, true, &[walk], 1.).unwrap();
+            assert!(p.move_to_result.is_none(), "early arrival server={server}");
+            if server { p.input_target = Some((124,2)); }
+            let frame = p.advance(&world.view(), &parents, "1:2", 42, 7, true, &[], 1.1).unwrap().unwrap();
+            assert!(frame.position[1] > 2.5, "server={server} {:?}", frame.position);
+            assert!(p.move_to_result.is_none());
+        }
+    }
+
+    #[test]
     fn disabled_climbing_blocks_trusses_in_both_prediction_modes() {
         for server in [false, true] {
             let mut body = snapshot();
@@ -8304,7 +8358,7 @@ mod tests {
         rewind.advance(&mut sim, 160, Some(server_pose(110, [-1.5, 0.5, 0.], 0.)), 0., |_, _| {}).unwrap();
         assert_eq!(rewind.report()["replayed_steps"], 50);
         assert!((sim.state.center[0] + 1.5 - 14. * 10. / 240.).abs() < 1e-8, "{:?}", sim.state.center);
-        assert_eq!(rewind.position_at(124), Some(sim.state.center));
+        assert_eq!(rewind.walk_sample_at(124).map(|s| s.position), Some(sim.state.center));
     }
 
     #[test]
