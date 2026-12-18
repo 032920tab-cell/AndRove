@@ -3012,7 +3012,7 @@ pub fn apply_delta_with_lua(
     let mut property_events =
         super::property_events::prepare_received(lua, ctx, actions, Some(starting_sequence), &hierarchy_events);
     let binding = delta.get("local_player").map_or(previous_player.as_deref(), Json::as_str);
-    let defaults = binding_defaults(&ctx.borrow(), binding, property_events.changed_session_ids());
+    let defaults = binding_defaults(lua, ctx, binding, property_events.changed_session_ids());
     let mut player_events =
         super::player_lifecycle::prepare(lua, ctx, actions, Some(starting_sequence), shared, &early,
             delta["services"]["Players"].as_str());
@@ -3476,7 +3476,16 @@ const SESSION_PLAYER_KEYS: &[&str] = &[
 // those properties. Compare once per affected Player or DataModel.
 type BindingDefault = (String, &'static str, Option<Json>);
 
-fn binding_defaults(world: &World, next: Option<&str>, changed: &[&str]) -> Vec<BindingDefault> {
+pub(super) fn visible_creator(lua: &Lua, ctx: &WorldRef, id: &str, key: &str) -> Option<Json> {
+    if let Some((owner, kind)) = super::services::product_info::place_creator(lua, ctx, id) {
+        return if key == "CreatorId" { Some(owner.into()) }
+            else { enum_item_json("CreatorType", i64::from(kind == "Group")) };
+    }
+    get_property(ctx, id, key).ok()
+}
+
+fn binding_defaults(lua: &Lua, ctx: &WorldRef, next: Option<&str>, changed: &[&str]) -> Vec<BindingDefault> {
+    let world = &*ctx.borrow();
     let mut before = Vec::new();
     let current = super::services::live_local_player(world);
     if current == next && changed.is_empty() { return before; }
@@ -3491,11 +3500,14 @@ fn binding_defaults(world: &World, next: Option<&str>, changed: &[&str]) -> Vec<
         match world.nodes.live_class_name(id) {
             Some("DataModel") => {
                 if let Some(place) = world.snapshot.get("session_place") {
-                    for key in ["GameId", "PlaceVersion", "CreatorId", "CreatorType"] {
+                    for key in ["GameId", "PlaceVersion"] {
                         if place.get(key).is_some() {
                             before.push((id.to_owned(), key, get_property_from_world(world, id, key).ok()));
                         }
                     }
+                }
+                for key in ["CreatorId", "CreatorType"] {
+                    before.push((id.to_owned(), key, visible_creator(lua, ctx, id, key)));
                 }
                 continue;
             }
@@ -3521,7 +3533,11 @@ fn publish_binding_defaults(lua: &Lua, ctx: &WorldRef, before: Vec<BindingDefaul
             let Some(class) = world.nodes.live_class_name(&id) else { continue };
             if present(key) || super::world_aliases::wire_key(class, key).is_some_and(present)
             { continue; }
-            let new = get_property_from_world(&world, &id, key).ok();
+            let new = if matches!(key, "CreatorId" | "CreatorType") {
+                visible_creator(lua, ctx, &id, key)
+            } else {
+                get_property_from_world(&world, &id, key).ok()
+            };
             if match (&old, &new) {
                 (Some(a), Some(b)) => super::property_events::property_equal(key, a, b),
                 _ => old == new,
@@ -3603,13 +3619,13 @@ pub fn sync_actor_fork_with_lua(
     let defaults;
     {
         let root = root_world.borrow();
+        defaults = binding_defaults(lua, actor_world, super::services::live_local_player(&root),
+            property_events.changed_session_ids());
         let mut actor = actor_world.borrow_mut();
         loaded = actor.snapshot["initial_replication_complete"] != true
             && root.snapshot["initial_replication_complete"] == true;
         first_ready = super::lifecycle::replicated_first_ready(&actor);
         player_changed = super::services::live_local_player(&actor) != super::services::live_local_player(&root);
-        defaults = binding_defaults(&actor, super::services::live_local_player(&root),
-            property_events.changed_session_ids());
         previous_presence = (player_changed && actor.snapshot["initial_replication_complete"] == true)
             .then(|| super::services::live_local_player(&actor).map(str::to_owned)).flatten();
         // Prepare notifications against the old values above, then discard only

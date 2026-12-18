@@ -572,6 +572,41 @@ fn received_players_capacity_tracks_internal_fields_in_shared_and_eager_worlds()
 }
 
 #[test]
+fn creator_events_follow_visible_owner_across_product_and_session_sources() {
+    let mut session = Session::new();
+    let product = json!({"AssetTypeId":9,"UniverseId":77,
+        "Creator":{"CreatorType":"Group","CreatorTargetId":7}});
+    command(&mut session,json!({"op":"init","memory_mb":32,"snapshot":{
+        "version":1,"sequence":0,
+        "session_place":{"PlaceId":42,"GameId":77,"CreatorId":7,"CreatorType":1},
+        "client_api":{"productInfo":{"Asset":{"43":product}}},
+        "nodes":[{"id":"game","class_name":"DataModel","name":"game","properties":{"GameId":77}}]
+    }}));
+    let setup = command(&mut session,json!({"op":"execute","source":r#"
+        ids,kinds=0,0
+        game:GetPropertyChangedSignal("CreatorId"):Connect(function() ids+=1 end)
+        game:GetPropertyChangedSignal("CreatorType"):Connect(function() kinds+=1 end)
+    "#}));
+    assert_eq!(setup["ok"],true,"{setup}");
+    for (seq,fields,owner,group,ids,kinds) in [
+        (1,json!({"PlaceId":43}),7.,true,0.,0.),
+        (2,json!({"GameId":78}),0.,false,1.,1.),
+        (3,json!({"GameId":77}),7.,true,2.,2.),
+        (4,json!({"CreatorId":7}),7.,false,2.,3.),
+        (5,json!({"PlaceId":42}),7.,true,2.,4.),
+    ] {
+        let update = command(&mut session,json!({"op":"update","delta":{
+            "version":1,"delta":true,"sequence":seq,"actions":[
+                {"kind":"set","id":"game","sequence":seq,"fields":fields}
+            ]}}));
+        assert_eq!(update["ok"],true,"{update}");
+        let result = command(&mut session,json!({"op":"execute","source":
+            "return game.CreatorId,game.CreatorType==Enum.CreatorType.Group,ids,kinds"}));
+        assert_eq!(result["values"],json!([owner,group,ids,kinds]),"step {seq}: {result}");
+    }
+}
+
+#[test]
 fn place_creator_requires_consistent_product_identity() {
     for (field, value, expected) in [
         ("placeId",42,7.), ("placeId",43,0.), ("assetId",43,0.),

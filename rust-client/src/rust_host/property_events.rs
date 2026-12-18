@@ -511,15 +511,23 @@ fn prepare_where<'a>(
                 values.insert(key.to_owned(), Some(Cow::Borrowed(value)));
                 continue;
             }
-            let old = values
-                .entry(key.to_owned())
-                .or_insert_with(|| initial(ctx, id, key, created.get(id).map(Cow::as_ref)).map(Cow::Owned));
+            let creator = class == "DataModel" && matches!(key, "CreatorId" | "CreatorType");
+            // Even a matching explicit owner field disables the product
+            // fallback for its counterpart.
+            if creator { receipt.1.push(id); }
+            let old = values.entry(key.to_owned()).or_insert_with(|| {
+                if creator && !created.contains_key(id) {
+                    world::visible_creator(lua, ctx, id, key).map(Cow::Owned)
+                } else {
+                    initial(ctx, id, key, created.get(id).map(Cow::as_ref)).map(Cow::Owned)
+                }
+            });
             if !old
                 .as_ref()
                 .is_some_and(|old| property_equal(key, old, value))
             {
                 if matches!((class.as_str(), key), ("Player", "UserId")
-                    | ("DataModel", "PlaceId" | "CreatorId" | "CreatorType")) {
+                    | ("DataModel", "PlaceId" | "GameId")) {
                     receipt.1.push(id);
                 }
                 changes.push(Change {
