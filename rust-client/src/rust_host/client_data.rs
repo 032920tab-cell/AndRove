@@ -1286,6 +1286,13 @@ pub(super) fn profile_id_matches(row: &Value, uid: i64) -> bool {
 }
 
 pub(super) fn profile_fields(row: &Value, uid: i64) -> Option<(&str, &str, bool)> {
+    let (username, display, verified) = partial_profile(row, uid)?;
+    let username = username?;
+    Some((username, display.unwrap_or(username), verified))
+}
+
+// Keep missing names distinct until all chunks of a friend list are merged.
+pub(super) fn partial_profile(row: &Value, uid: i64) -> Option<(Option<&str>, Option<&str>, bool)> {
     let fields = row.as_object()?;
     if !profile_id_matches(row, uid) {
         return None;
@@ -1295,22 +1302,19 @@ pub(super) fn profile_fields(row: &Value, uid: i64) -> Option<(&str, &str, bool)
         let first = values.next();
         values.all(|v| Some(v) == first).then_some(first)
     };
-    let username = agreed(&["Username", "username", "name"])??.as_str()?;
-    if username.is_empty() || username.len() > 64 {
-        return None;
-    }
-    let display = match agreed(&["DisplayName", "displayName", "display_name"])? {
-        Some(value) => value.as_str()?,
-        None => username,
+    let username = match agreed(&["Username", "username", "name"])? {
+        Some(value) => Some(value.as_str().filter(|s| !s.is_empty() && s.len() <= 64)?),
+        None => None,
     };
-    if display.len() > 256 {
-        return None;
-    }
+    let display = match agreed(&["DisplayName", "displayName", "display_name"])? {
+        Some(value) => Some(value.as_str().filter(|s| s.len() <= 256)?).filter(|s| !s.is_empty()),
+        None => None,
+    };
     let verified = match agreed(&["HasVerifiedBadge", "hasVerifiedBadge", "has_verified_badge"])? {
         Some(value) => value.as_bool()?,
         None => false,
     };
-    Some((username, if display.is_empty() { username } else { display }, verified))
+    Some((username, display, verified))
 }
 
 #[derive(Default)]

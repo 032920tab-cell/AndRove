@@ -1999,6 +1999,33 @@ fn group_info_joins_public_roles_and_emblem_and_respects_host_overrides() -> Res
 }
 
 #[test]
+fn friend_pages_merge_partial_profiles_across_chunks_without_reordering() -> Result<()> {
+    let (lua,w) = setup()?;
+    w.borrow_mut().snapshot["client_api"] = json!({
+        "friendPages":{"4":{"data":[
+            {"Id":7,"Username":"Seven"}, {"Id":8,"displayName":"Eight here"},
+            {"Id":9,"name":"Nine"}, {"Id":11,"display_name":"Hidden"},
+            {"Id":12,"Username":"Twelve"}, {"Id":13,"Username":"First"}
+        ],"nextPageCursor":"next"}},
+        "friendPageChunks":{"4":{"next":{"data":[
+            {"user_id":7,"display_name":"Seven here","private":"omit"},
+            {"id":8,"name":"Eight"}, {"Id":9,"userId":10,"DisplayName":"Wrong"},
+            {"Id":13,"Username":"Second","DisplayName":"Wrong"}
+        ]}}},
+        "userInfo":{"9":{"Username":"Nine","DisplayName":"Nine here"},"11":null}
+    });
+    lua.load(r#"
+        local page=game.Players:GetFriendsAsync(User.fromId(4)):GetCurrentPage()
+        assert(#page==5, #page)
+        assert(page[1].Id==7 and page[1].DisplayName=="Seven here" and page[1].private==nil)
+        assert(page[2].Username=="Eight" and page[2].DisplayName=="Eight here")
+        assert(page[3].Username=="Nine" and page[3].DisplayName=="Nine here")
+        assert(page[4].Id==12 and page[4].DisplayName=="Twelve")
+        assert(page[5].Username=="First" and page[5].DisplayName=="First")
+    "#).exec()
+}
+
+#[test]
 fn friend_pages_request_only_absent_public_profiles_and_recheck_host_masks() -> Result<()> {
     use crate::rust_host::web_lookup::{set_fetch, Fetch, Request};
     use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
