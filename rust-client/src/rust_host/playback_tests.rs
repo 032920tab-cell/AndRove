@@ -1359,6 +1359,42 @@ fn tween_service_get_value_evaluates_real_curves_and_validates_inputs() {
 }
 
 #[test]
+fn snapshot_sounds_advance_before_first_script_read() -> mlua::Result<()> {
+    let snapshot = json!({
+        "version": 1, "sequence": 0, "services": {"Workspace":"workspace"},
+        "nodes": [
+            {"id":"game","class_name":"DataModel","name":"game"},
+            {"id":"workspace","class_name":"Workspace","name":"Workspace","parent":"game"},
+            {"id":"idle","class_name":"Sound","name":"Idle","parent":"workspace"},
+            {"id":"short","class_name":"Sound","name":"Short","parent":"workspace",
+             "properties":{"Playing":true,"TimeLength":0.25,"SoundId":"rbxassetid://901"}},
+            {"id":"music","class_name":"Sound","name":"Music","parent":"workspace",
+             "properties":{"Playing":true,"TimeLength":2.0,"SoundId":"rbxassetid://902",
+                "Looped":true,"TimePosition":1.75,"PlaybackSpeed":2.0}}
+        ]
+    });
+    let ctx = Rc::new(RefCell::new(world::World::from_snapshot(&snapshot, None).unwrap()));
+    let lua = Lua::new();
+    let sched = Rc::new(RefCell::new(super::super::scheduler::Scheduler::new()));
+    super::super::scheduler::install(&lua, &sched)?;
+    super::super::install_bindings(&lua, &ctx)?;
+    step(&lua, &ctx, 0.25)?;
+    assert_eq!(ensure_store(&lua).sounds.len(), 2);
+    lua.load(r#"
+        assert(not workspace.Short.Playing and workspace.Short.TimePosition == 0)
+        assert(workspace.Music.Playing and workspace.Music.TimePosition == .25)
+        copy = workspace.Music:Clone()
+        copy.Parent = workspace
+    "#).exec()?;
+    step(&lua, &ctx, 0.25)?;
+    lua.load(r#"
+        assert(not workspace.Short.Playing)
+        assert(workspace.Music.TimePosition == .75)
+        assert(copy.Playing and copy.TimePosition == .75, tostring(copy.TimePosition))
+    "#).exec()
+}
+
+#[test]
 fn sound_regions_play_intro_loop_and_release_to_trimmed_end() {
     let snapshot = json!({
         "version": 1, "sequence": 0, "services": {"Workspace":"workspace"},
@@ -2067,6 +2103,8 @@ fn playback_keeps_projected_stubs_lazy_and_reclaims_completed_tweens_and_destroy
     );
 
     // 2. Inspecting 600 untouched Sounds does not allocate SoundState entries or hit the 512 limit.
+    step(&lua, &ctx, 0.01).unwrap();
+    assert!(ctx.borrow().nodes.peek("bg_sound_0").is_none());
     lua.load(
         r#"
         for i = 0, 599 do

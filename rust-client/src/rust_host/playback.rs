@@ -214,6 +214,7 @@ struct Store {
     mixer: Option<Box<modern_audio::Mixer>>,
     tweens: Vec<Rc<RefCell<TweenState>>>,
     sounds: Vec<SoundState>,
+    sound_scan: Option<(usize, u64)>,
     tracks: Vec<Rc<RefCell<TrackState>>>,
     retired_signals: RetiredSignals,
     // Only outstanding requests. Completed keys live in exactly one result map.
@@ -1335,6 +1336,29 @@ fn prune_tracks(tracks: &mut Vec<Rc<RefCell<TrackState>>>) {
         true
     });
     shrink_vec(tracks);
+}
+
+fn discover_playing_sounds(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
+    let stamp = (world_key(ctx), ctx.borrow().nodes.sound_arrivals);
+    if ensure_store(lua).sound_scan.replace(stamp) == Some(stamp) {
+        return Ok(());
+    }
+    let mut ids = {
+        let world = ctx.borrow();
+        world.nodes.class_ids_unordered(&["Sound"]).into_iter().filter(|id| {
+            world.nodes.is_live(id)
+                && matches!(world::get_property_from_world(&world, id, "Playing"), Ok(Json::Bool(true)))
+        }).collect::<Vec<_>>()
+    };
+    // Deterministic admission when a snapshot exceeds the local voice limit.
+    ids.sort_unstable();
+    for id in ids {
+        let Ok(index) = sound_state(lua, ctx, &id) else { break };
+        if !ensure_store(lua).sounds[index].attempted {
+            sound_load(lua, ctx, &id, index)?;
+        }
+    }
+    Ok(())
 }
 
 fn sound_state(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<usize> {
@@ -3851,6 +3875,7 @@ pub fn step(lua: &Lua, ctx: &WorldRef, elapsed: f64) -> mlua::Result<()> {
         ));
     }
     sync_replicated_tracks(lua, ctx, elapsed)?;
+    discover_playing_sounds(lua, ctx)?;
     animation_player::step(lua, ctx, elapsed)?;
     let audio_status = modern_audio::prepare(lua, elapsed);
     modern_audio::record(lua, ctx, elapsed)?;

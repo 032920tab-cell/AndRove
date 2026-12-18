@@ -117,6 +117,9 @@ pub struct NodeMap {
     /// its answer: the joint graph checks a hundred leaf classes on every
     /// CFrame write to see whether its cache still holds.
     tracked_version: std::cell::Cell<u64>,
+    /// Playback discovery only needs new Sounds, not unrelated scene edits
+    /// or writes to already running clocks.
+    pub(crate) sound_arrivals: u64,
     /// Only static groups may be keyed by slice address.
     class_count_memo: std::cell::Cell<(usize, usize, u64, usize)>,
     // Parent -> child positions in the caller's order slice. Built only after
@@ -992,6 +995,7 @@ impl NodeMap {
             self.terrain_epoch = self.epoch;
         }
         self.tracked_classes.get_mut().clear();
+        self.sound_arrivals = self.sound_arrivals.wrapping_add(1);
         self.tracked_version.set(self.tracked_version.get() + 1);
         self.invalidate_child_index();
         self.orphan_cache.get_mut().take();
@@ -1379,6 +1383,9 @@ impl NodeMap {
         }
         if let Some(set) = new.and_then(|class| tracked.get_mut(class)) {
             set.insert(id.into());
+            if new == Some("Sound") {
+                self.sound_arrivals = self.sound_arrivals.wrapping_add(1);
+            }
         }
     }
     /// Changes whenever a tracked class gains or loses an entry (or tracking restarts):
@@ -2143,6 +2150,7 @@ impl NodeMap {
         self.bump_header();
         self.bump_epoch_all();
         self.tracked_classes.get_mut().clear();
+        self.sound_arrivals = self.sound_arrivals.wrapping_add(1);
         self.tracked_version.set(self.tracked_version.get() + 1);
         self.invalidate_child_index();
         self.orphan_cache.get_mut().take();
