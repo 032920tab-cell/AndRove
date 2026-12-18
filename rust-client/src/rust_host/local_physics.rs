@@ -5116,8 +5116,8 @@ fn run_simulation(
         } if restitution > 0. && lower_limit != upper_limit) {
             bouncing_rails.push(index);
         }
-        if let ConstraintKind::Hinge(spin) | ConstraintKind::Prismatic { spin: Some(spin), .. } = &mc.kind {
-            if spin.limits.is_some() { twist_limits.push(index); }
+        if cylinder::TwistImpact::limits(&mc.kind).is_some() {
+            twist_limits.push(index);
         }
     }
 
@@ -5335,9 +5335,7 @@ fn run_simulation(
         }
         for &index in &twist_limits {
             let mc = &mech_constraints[index];
-            let (ConstraintKind::Hinge(spin) | ConstraintKind::Prismatic { spin: Some(spin), .. })
-                = &mc.kind else { continue };
-            if let Some(hit) = spin.impact(mc, &assemblies, h) {
+            if let Some(hit) = cylinder::TwistImpact::predict(mc, &assemblies, h) {
                 twist_impacts.push((index, hit));
             }
         }

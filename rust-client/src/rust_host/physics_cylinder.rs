@@ -49,13 +49,26 @@ pub(super) struct TwistImpact {
 }
 
 impl TwistImpact {
+    pub(super) fn limits(kind: &ConstraintKind) -> Option<(f64, f64, f64)> {
+        match kind {
+            ConstraintKind::Hinge(spin) | ConstraintKind::Prismatic { spin: Some(spin), .. } => spin.limits,
+            ConstraintKind::Socket(socket) => socket.twist_limits(),
+            _ => None,
+        }
+    }
+
+    fn reference(kind: &ConstraintKind, a: &Frame, b: &Frame) -> Option<Frame> {
+        match kind {
+            ConstraintKind::Prismatic { spin: Some(spin), .. } => Some(mul_mat(a, &spin.incline)),
+            ConstraintKind::Socket(socket) => socket.twist_reference(a, b),
+            _ => Some(*a),
+        }
+    }
+
     pub(super) fn resolve(self, mc: &MechanicalConstraintSpec, bodies: &mut [SimulatedAssembly]) {
         let (_, a, _, w, ..) = eval_endpoint(&mc.ep0, bodies);
         let (_, b, _, z, ..) = eval_endpoint(&mc.ep1, bodies);
-        let reference = match &mc.kind {
-            ConstraintKind::Prismatic { spin: Some(spin), .. } => mul_mat(&a, &spin.incline),
-            _ => a,
-        };
+        let Some(reference) = Self::reference(&mc.kind, &a, &b) else { return };
         // Reject trajectories changed by contact or free precession.
         if len3(sub3(col0(&b), self.axis)) > 1e-6
             || len3(sub3(col0(&reference), self.axis)) > 1e-6
@@ -71,16 +84,18 @@ impl TwistImpact {
     }
 }
 
-impl Spin {
-    pub(super) fn impact(&self, mc: &MechanicalConstraintSpec, bodies: &[SimulatedAssembly], h: f64)
+impl TwistImpact {
+    pub(super) fn predict(mc: &MechanicalConstraintSpec, bodies: &[SimulatedAssembly], h: f64)
         -> Option<TwistImpact> {
-        let limits = self.limits?;
+        let limits = Self::limits(&mc.kind)?;
         // On an inclined cylinder the first body carries the rail. If
         // it can rotate, twist and translation must be solved together.
-        if self.incline != IDENTITY_ROT && mc.ep0.body().is_some() { return None; }
+        if mc.ep0.body().is_some() && matches!(&mc.kind,
+            ConstraintKind::Prismatic { spin: Some(spin), .. } if spin.incline != IDENTITY_ROT)
+        { return None; }
         let (_, a, _, w, ..) = eval_endpoint(&mc.ep0, bodies);
         let (_, b, _, z, ..) = eval_endpoint(&mc.ep1, bodies);
-        let reference = mul_mat(&a, &self.incline);
+        let reference = Self::reference(&mc.kind, &a, &b)?;
         let axis = normalize3(col0(&reference));
         let transverse = |omega| len3(cross3(axis, omega)) > 1e-6 * len3(omega).max(1.);
         if len3(sub3(axis, col0(&b))) > 1e-6
@@ -90,7 +105,9 @@ impl Spin {
         let (target, outgoing) = slider::rebound(angle, rate, h, limits, 0.)?;
         Some(TwistImpact { axis, rate, end: angle + rate*h, target, outgoing })
     }
+}
 
+impl Spin {
     pub(super) fn surface(
         ctx: &world::WorldRef, id: &str, cls: &str, part: &str, clock: Option<&dyn Fn() -> f64>,
     ) -> Self {

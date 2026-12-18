@@ -403,6 +403,19 @@ pub(crate) struct Socket {
 }
 
 impl Socket {
+    pub(super) fn twist_limits(self) -> Option<(f64, f64, f64)> {
+        self.twist.map(|(lo, hi)| (lo, hi, self.restitution))
+    }
+
+    // Transport the first frame to the second axis without adding twist.
+    // An active cone correction or antipodal axes need the coupled solver.
+    pub(super) fn twist_reference(self, a: &[f64; 9], b: &[f64; 9]) -> Option<[f64; 9]> {
+        let (axis, angle) = swing(a, b);
+        if angle >= std::f64::consts::PI - 1e-7
+            || self.cone.is_some_and(|max| angle > max + 1e-7) { return None; }
+        Some(mul_mat(&axis_angle_matrix(axis, angle), a))
+    }
+
     pub(super) fn has_stops(self) -> bool {
         self.universal || self.cone.is_some() || self.twist.is_some()
     }

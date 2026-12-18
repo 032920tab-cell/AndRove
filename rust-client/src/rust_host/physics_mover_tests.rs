@@ -2733,6 +2733,30 @@ fn moving_rails_and_rotary_stops_engage_after_idle_short_frames() {
 }
 
 #[test]
+fn socket_twist_stop_preserves_tilt_and_rebounds_before_wrap() {
+    run(r#"
+        p.Anchored=true
+        local q,b=body(0)
+        local j=Instance.new("BallSocketConstraint",workspace)
+        j.Attachment0,j.Attachment1=a,b
+        j.LimitsEnabled,j.UpperAngle=true,60
+        j.TwistLimitsEnabled,j.Restitution=true,.5
+        j.TwistLowerAngle,j.TwistUpperAngle=-175,175
+        for _,tilt in {0,35} do
+            local frame=p.CFrame*CFrame.Angles(0,0,math.rad(tilt))
+            for _,sign in {-1,1} do
+                q.CFrame=frame*CFrame.Angles(math.rad(170*sign),0,0)
+                q.AssemblyAngularVelocity=frame.RightVector*math.rad(1200*sign)
+                step()
+                near(q.CFrame.RightVector,frame.RightVector,"tilt")
+                near(q.CFrame.UpVector,(frame*CFrame.Angles(math.rad(167.5*sign),0,0)).UpVector,"twist")
+                near(q.AssemblyAngularVelocity,frame.RightVector*math.rad(-600*sign),"speed")
+            end
+        end
+    "#);
+}
+
+#[test]
 fn inclined_cylinder_rebounds_in_slide_and_twist_in_one_step() {
     run(r#"
         p.Anchored=true
