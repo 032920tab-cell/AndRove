@@ -2880,6 +2880,44 @@ fn loaded_resumes_waiters_registered_before_the_received_datamodel() -> mlua::Re
 }
 
 #[test]
+fn early_engine_services_follow_received_game_without_losing_listeners() -> mlua::Result<()> {
+    let ctx = Rc::new(RefCell::new(World::from_snapshot(
+        &json!({"version":1,"sequence":0,"nodes":[]}), None,
+    ).unwrap()));
+    let lua = Lua::new();
+    let queue = Rc::new(RefCell::new(super::scheduler::Scheduler::new()));
+    super::scheduler::install(&lua, &queue)?;
+    super::world::install(&lua, &ctx)?;
+    super::signals::install(&lua, &ctx)?;
+    super::services::install(&lua, &ctx)?;
+    lua.load(r#"
+        early = game:GetService("RunService")
+        assert(early.Parent == game)
+        ticks = 0
+        early.Heartbeat:Connect(function() ticks += 1 end)
+    "#).exec()?;
+    super::world::apply_delta_with_lua(&lua, &ctx, &json!({
+        "version":1,"delta":true,"sequence":2,"actions":[
+            {"kind":"create","sequence":1,"node":{"id":"real","class_name":"DataModel","name":"received"}},
+            {"kind":"create","sequence":2,"node":{"id":"light","class_name":"Lighting",
+                "name":"Lighting","parent":"real","server_owned":true}}
+        ]
+    }), None)?;
+    lua.load(r#"
+        assert(game.Name == "received" and early.Parent == game)
+        assert(game:GetService("RunService") == early and game:FindService("RunService") == early)
+        assert(game:GetService("Lighting") == game:FindService("Lighting"))
+        assert(game:GetService("Lighting").Parent == game)
+        assert(game:GetService("TweenService").Parent == game)
+    "#).exec()?;
+    let run = ctx.borrow().services["RunService"].clone();
+    super::signals::fire(&lua, &ctx, &run, "Heartbeat", mlua::MultiValue::new())?;
+    super::scheduler::step(&lua, &queue, std::time::Instant::now(), std::time::Duration::from_millis(100));
+    assert_eq!(lua.globals().get::<i32>("ticks")?, 1);
+    Ok(())
+}
+
+#[test]
 fn actor_globals_follow_root_replacements_before_and_after_loading() -> mlua::Result<()> {
     let root = Rc::new(RefCell::new(World::from_snapshot(&json!({
         "version":1,"sequence":0,"initial_replication_complete":false,

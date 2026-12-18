@@ -2047,6 +2047,7 @@ impl World {
             }
         }
         let mut services_might_change = root.contains_key("services");
+        let mut received_game = false;
         let mut last_action_sequence = self.sequence;
         for action in actions {
             let a = action
@@ -2085,6 +2086,7 @@ impl World {
                         .get("class_name")
                         .and_then(Json::as_str)
                         .ok_or_else(|| "node class_name must be a string".to_owned())?;
+                    received_game |= class_str == "DataModel";
                     let mut early = staged.remove(id_str).unwrap_or_default();
                     let mut pending_attrs = staged_attrs.remove(id_str).unwrap_or_default();
                     let fresh_map = staged_maps.remove(id_str).map(|(_, map)| map);
@@ -2719,6 +2721,23 @@ impl World {
                 }
             }
             self.snapshot.insert(key.clone(), value.clone());
+        }
+        // Keep early engine services and their listeners when a projected
+        // snapshot gains its real root. Do not override explicit server parents.
+        if received_game && self.nodes.is_live(world_globals::SNAPSHOT_ROOT) {
+            if let Some(game) = world_globals::preferred_game(self)
+                .filter(|id| id != world_globals::SNAPSHOT_ROOT)
+            {
+                for id in self.services.values() {
+                    if self.nodes.server_owned(id) == Some(false)
+                        && self.nodes.live_parent_str(id).as_deref() == Some(world_globals::SNAPSHOT_ROOT)
+                    {
+                        if let Some(node) = self.nodes.get_mut(id) {
+                            node.parent = Some(game.clone());
+                        }
+                    }
+                }
+            }
         }
         if services_might_change && !self.services.is_empty() {
             let nodes = &self.nodes;
@@ -8208,7 +8227,7 @@ pub(crate) fn prefers_replicated_service(class: &str) -> bool {
 
 /// The server's live instance of service `class` under the DataModel, if any.
 pub(crate) fn replicated_service_id(world: &World, class: &str) -> Option<String> {
-    let game_id = world.nodes.first_live_id_of_class("DataModel")?;
+    let game_id = world_globals::preferred_game(world)?;
     world
         .nodes
         .matching_class_ids(|node_class| node_class == class)
@@ -8303,7 +8322,7 @@ pub fn ensure_client_service(lua: &Lua, ctx: &WorldRef, class: &str) -> mlua::Re
         let mut world = ctx.borrow_mut();
         // Prefer the replicated service (a real client sees the server's
         // StarterPlayer, not a copy); fall back to one made locally.
-        let game_id = world.nodes.first_live_id_of_class("DataModel");
+        let game_id = world_globals::preferred_game(&world);
         // The service this function chose before, while it is still the kind
         // it would choose: indexing `game.RunService` and the like every frame
         // otherwise listed every record of the class by a pass over the world.
@@ -8354,9 +8373,7 @@ pub fn ensure_client_service(lua: &Lua, ctx: &WorldRef, class: &str) -> mlua::Re
         let mut world = ctx.borrow_mut();
         // No node cap here: services are a small fixed set, and a huge world
         // (Grow a Garden) still gets its GetService answer like on Roblox.
-        let game_id = world
-            .nodes
-            .first_live_id_of_class("DataModel")
+        let game_id = world_globals::preferred_game(&world)
             .ok_or_else(|| {
                 mlua::Error::RuntimeError(
                     "DataModel is unavailable for local service creation".into(),
@@ -8544,7 +8561,7 @@ pub(crate) fn apply_actor_create_for_replay(
             }
         }
         if local_service_supported(&source.class_name) {
-            let expected_parent = world.nodes.first_live_id_of_class("DataModel");
+            let expected_parent = world_globals::preferred_game(&world);
             if parent.as_deref() != expected_parent.as_deref()
                 || name != source.class_name
                 || !attributes.is_empty()
@@ -11972,7 +11989,7 @@ fn get_service_member(lua: &Lua, this: &InstanceHandle, name: String) -> mlua::R
             .ok_or_else(|| {
                 mlua::Error::RuntimeError("instance is not in this world".into())
             })?;
-        let game_id = world.nodes.first_live_id_of_class("DataModel");
+        let game_id = world_globals::preferred_game(&world);
         let is_settings = receiver_class == "UserSettings";
         (
             receiver_class,
@@ -12061,7 +12078,7 @@ fn find_service_member(lua: &Lua, this: &InstanceHandle, name: String) -> mlua::
             mlua::Error::RuntimeError("instance is not in this world".into())
         })?;
         let is_settings = receiver_class == "UserSettings";
-        let game_id = world.nodes.first_live_id_of_class("DataModel");
+        let game_id = world_globals::preferred_game(&world);
         let mapped = if prefers_replicated_service(&name) {
             replicated_service_id(&world, &name).or_else(|| world.services.get(&name).cloned())
         } else {

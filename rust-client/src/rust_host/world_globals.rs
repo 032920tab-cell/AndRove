@@ -35,6 +35,9 @@ pub(super) fn root_changed(lua: &Lua, ctx: &WorldRef) -> bool {
 }
 
 pub(super) fn preferred_game(world: &World) -> Option<String> {
+    if world.nodes.class_count(&["DataModel"]) <= 1 {
+        return world.nodes.first_live_id_of_class("DataModel");
+    }
     let ids = world.nodes.live_class_ids("DataModel");
     let mut real = ids.iter().copied().filter(|id| *id != SNAPSHOT_ROOT);
     let Some(first) = real.next() else {
