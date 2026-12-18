@@ -54,8 +54,13 @@ pub(super) struct KeyframeMeta {
     empty_markers: bool,
 }
 impl KeyframeMeta {
-    fn new(frame: &serde_json::Map<String, Json>, time: f64, names: &mut HashMap<String, Rc<str>>) -> Self {
-        let mut meta = Self { time, name: None, rest: None, numbers: None, empty_numbers: false, empty_markers: false };
+    fn new(
+        frame: &serde_json::Map<String, Json>,
+        time: f64,
+        names: &mut HashMap<String, Rc<str>>,
+        numbers: Option<Rc<[u32]>>,
+    ) -> Self {
+        let mut meta = Self { time, name: None, rest: None, numbers, empty_numbers: false, empty_markers: false };
         let mut rest = serde_json::Map::new();
         for (key, value) in frame {
             match (key.as_str(), value) {
@@ -63,6 +68,7 @@ impl KeyframeMeta {
                 ("name", Json::String(name)) => {
                     meta.name = Some(names.entry(name.clone()).or_insert_with(|| name.as_str().into()).clone())
                 }
+                ("number_poses", _) if meta.numbers.is_some() => {}
                 ("number_poses", Json::Array(rows)) if rows.is_empty() => meta.empty_numbers = true,
                 ("markers", Json::Array(rows)) if rows.is_empty() => meta.empty_markers = true,
                 _ => {
@@ -544,9 +550,10 @@ impl Clip {
             Some(_) => return Err(err("invalid animation pose paths")),
         };
         let mut channels: BTreeMap<Vec<String>, Vec<(Key, [f64; 9])>> = BTreeMap::new();
-        let mut numbers: BTreeMap<Vec<String>, Vec<NumberKey>> = BTreeMap::new();
-        let mut number_paths: Vec<Vec<Vec<String>>> = Vec::new();
-        let mut numbers_replaced = false;
+        // Store one path per channel, not one owned copy per facial sample.
+        let mut numbers: BTreeMap<Vec<String>, (usize, Vec<NumberKey>)> = BTreeMap::new();
+        let mut number_paths = Vec::new();
+        let mut replaced = Vec::new();
         let mut count = 0usize;
         let mut times = Vec::new();
         for (frame_index, frame) in input["keyframes"]
@@ -615,6 +622,7 @@ impl Clip {
                 Ok(())
             })?;
             let mut frame_numbers = Vec::new();
+            replaced.push(false);
             each_row(frame, "number_poses", table, |number_pose| {
                 count += 1;
                 if count > 65_536 {
@@ -653,12 +661,14 @@ impl Clip {
                     style: enumeration(&number_pose["easing_style"], 0, 5)?,
                     direction: enumeration(&number_pose["easing_direction"], 0, 2)?,
                 };
-                frame_numbers.push(path.clone());
-                let keys = numbers.entry(path).or_default();
+                let next = numbers.len();
+                let (id, keys) = numbers.entry(path).or_insert_with(|| (next, Vec::new()));
+                frame_numbers.push(*id as u32);
                 match keys.binary_search_by(|k| k.time.partial_cmp(&time).unwrap_or(std::cmp::Ordering::Less)) {
                     Ok(index) => {
+                        replaced[keys[index].frame as usize] = true;
+                        replaced[frame_index] = true;
                         keys[index] = key;
-                        numbers_replaced = true;
                     }
                     Err(index) => keys.insert(index, key),
                 }
@@ -685,50 +695,30 @@ impl Clip {
             Some(Json::Array(rigs)) => Some(shared_rig_data(rigs)),
             _ => None,
         };
+        // Remap first-seen IDs to the sorted channel order used by PoseData.
+        let mut sorted = vec![0u32; numbers.len()];
+        for (index, (id, _)) in numbers.values().enumerate() {
+            sorted[*id] = index as u32;
+        }
         let mut names = HashMap::new();
-        let mut keyframes = input["keyframes"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|frame| {
-                let fields = frame.as_object().ok_or_else(|| err("invalid animation keyframe"))?;
-                let time = frame["time"].as_f64().ok_or_else(|| err("invalid animation time"))?;
-                Ok(KeyframeMeta::new(fields, time, &mut names))
-            })
-            .collect::<mlua::Result<Vec<_>>>()?;
-        // Facial animation repeats ~50 number poses in every keyframe; as JSON they
-        // were most of a dense clip's memory. The number channels already hold each
-        // value, so a keyframe keeps only which channels it had, in order, unless a
-        // key was replaced (two at one time): then the channels no longer say what
-        // each keyframe held and the JSON stays.
-        if !numbers_replaced {
-            let index: HashMap<&Vec<String>, u32> =
-                numbers.keys().enumerate().map(|(i, path)| (path, i as u32)).collect();
-            let mut lists: HashMap<Vec<u32>, Rc<[u32]>> = HashMap::new();
-            for (meta, paths) in keyframes.iter_mut().zip(&number_paths) {
-                if paths.is_empty() {
-                    continue;
+        let mut lists: HashMap<Vec<u32>, Rc<[u32]>> = HashMap::new();
+        let mut keyframes = Vec::with_capacity(times.len());
+        for (i, mut ids) in number_paths.into_iter().enumerate() {
+            let fields = input["keyframes"][i].as_object().ok_or_else(|| err("invalid animation keyframe"))?;
+            // Only frames sharing a replaced key need the original rows.
+            let channels = if replaced[i] || ids.is_empty() {
+                None
+            } else {
+                for id in &mut ids {
+                    *id = sorted[*id as usize];
                 }
-                let Some(rest) = meta.rest.as_mut() else { continue };
-                if !matches!(rest.get("number_poses"), Some(Json::Array(_)))
-                    && !(table.is_some() && matches!(rest.get("number_poses"), Some(Json::String(_))))
-                {
-                    continue;
-                }
-                rest.remove("number_poses");
-                let list: Vec<u32> = paths.iter().map(|path| index[path]).collect();
-                meta.numbers = Some(match lists.get(&list) {
+                Some(match lists.get(&ids) {
                     Some(shared) => shared.clone(),
-                    None => lists.entry(list.clone()).or_insert_with(|| list.into()).clone(),
-                });
-                if rest.is_empty() {
-                    meta.rest = None;
-                }
-            }
-        } else if let Some(table) = table {
-            // The JSON stays: as the rows it was, not packed text.
-            for meta in &mut keyframes {
-                let Some(rest) = meta.rest.as_mut() else { continue };
+                    None => lists.entry(ids.clone()).or_insert_with(|| ids.into()).clone(),
+                })
+            };
+            let mut meta = KeyframeMeta::new(fields, times[i], &mut names, channels);
+            if let (Some(table), Some(rest)) = (table, meta.rest.as_mut()) {
                 if let Some(Json::String(text)) = rest.get("number_poses") {
                     let rows = animation_codec::packed::expand_numbers(text, table)
                         .and_then(|rows| rows.collect::<Option<Vec<_>>>())
@@ -736,6 +726,7 @@ impl Clip {
                     rest.insert("number_poses".into(), Json::Array(rows));
                 }
             }
+            keyframes.push(meta);
         }
         let times: Rc<[f64]> = times.into();
         let poses = PoseData {
@@ -745,7 +736,7 @@ impl Clip {
                 .collect(),
             numbers: numbers
                 .into_iter()
-                .map(|(path, keys)| NumberChannel::new(path, NumberKeys::pack(&keys, &times)))
+                .map(|(path, (_, keys))| NumberChannel::new(path, NumberKeys::pack(&keys, &times)))
                 .collect(),
         };
         Ok(Self {

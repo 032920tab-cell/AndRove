@@ -104,7 +104,25 @@ fn number_channels_interpolate_clamp_and_validate() {
     // A second key at the same time replaces the first, as in Roblox.
     let mut duplicate = value.clone();
     duplicate["keyframes"][1]["time"] = json!(0.);
-    assert!(Clip::compile(&duplicate).is_ok());
+    duplicate["keyframes"].as_array_mut().unwrap().push(json!({
+        "time":2., "number_poses":[
+            {"path":["Head","FaceControls","Smile"],"value":0.5},
+            {"path":["Head","FaceControls","JawDrop"],"value":0.75},
+            {"path":["Head","FaceControls","Blink"],"value":0.25}
+        ]
+    }));
+    let compiled = Clip::compile(&duplicate).unwrap();
+    for i in 0..2 {
+        assert_eq!(compiled.keyframe_json(i).unwrap()["number_poses"], duplicate["keyframes"][i]["number_poses"]);
+    }
+    assert!(compiled.keyframes()[2].numbers.is_some());
+    assert!(compiled.keyframes()[2].field("number_poses").is_none());
+    let third = compiled.keyframe_json(2).unwrap();
+    for i in 0..3 {
+        for field in ["path", "value"] {
+            assert_eq!(third["number_poses"][i][field], duplicate["keyframes"][2]["number_poses"][i][field]);
+        }
+    }
     let mut invalid = value;
     invalid["keyframes"][0]["number_poses"][0]["path"] = json!(["Root", "FaceControls", "JawDrop"]);
     assert!(Clip::compile(&invalid).is_err());
@@ -184,7 +202,9 @@ fn packed_rows_compile_like_plain_json() {
     same(&clip(vec![
         frame(0., vec![pose(&["Root", "Arm"], 1., json!({}))], vec![number("JawDrop", 0.2, json!(2))]),
         frame(0., vec![pose(&["Root", "Arm"], 2., json!({}))], vec![number("JawDrop", 0.4, json!(1))]),
-        frame(1., vec![pose(&["Root", "Arm"], 3., json!({}))], vec![]),
+        frame(1., vec![pose(&["Root", "Arm"], 3., json!({}))], vec![
+            number("Smile", 0.8, json!(0)), number("JawDrop", 0.5, json!(2)), number("Blink", 0.1, json!(1)),
+        ]),
     ]));
     // Rejected the same way.
     same(&clip(vec![frame(0., vec![pose(&["Root", "Arm"], 1., json!({"easing_style":9}))], vec![])]));
