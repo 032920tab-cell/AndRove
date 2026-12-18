@@ -938,14 +938,11 @@ pub(super) fn terrain_snapshot_colliders(
 }
 
 // Prediction receives world vertices directly, or normalized vertices
-// with a part pose and scale. Leave rollback to the caller on bad faces.
-pub(crate) fn received_terrain_faces(
+// with a part pose and scale. Water and solid surfaces share this transform.
+fn received_terrain_points(
     data: &Json, pose: Option<([f64;3],[f64;9],[f64;3])>,
-    mut emit: impl FnMut([[f64;3];3]) -> Option<()>,
-) -> Option<()> {
-    if skip_terrain_mesh(data,true) { return Some(()); }
+) -> Option<Vec<[f64;3]>> {
     let vertices = data["vertices"].as_array().filter(|v| v.len() <= 65_536)?;
-    let triangles = data["triangles"].as_array().filter(|v| v.len() <= 131_072)?;
     let mut points = decode_mesh_points(vertices).ok()?;
     if data["local_scaled"] == true {
         let (origin,rotation,size) = pose?;
@@ -955,6 +952,24 @@ pub(crate) fn received_terrain_faces(
             if point.iter().any(|x| !x.is_finite() || x.abs()>f32::MAX as f64) { return None; }
         }
     }
+    Some(points)
+}
+
+pub(crate) fn received_water_tanks(
+    data: &Json, pose: Option<([f64;3],[f64;9],[f64;3])>,
+) -> Option<Vec<([f64;3],[f64;3])>> {
+    let points = received_terrain_points(data, pose)?;
+    let shell = FixedGeometry::from_received_points(points,data)?;
+    terrain_voxels::water::shell_tanks(&shell)
+}
+
+pub(crate) fn received_terrain_faces(
+    data: &Json, pose: Option<([f64;3],[f64;9],[f64;3])>,
+    mut emit: impl FnMut([[f64;3];3]) -> Option<()>,
+) -> Option<()> {
+    if skip_terrain_mesh(data,true) { return Some(()); }
+    let triangles = data["triangles"].as_array().filter(|v| v.len() <= 131_072)?;
+    let points = received_terrain_points(data, pose)?;
     // Opposite winding and cyclic permutations describe the same
     // double-sided walk surface. Avoid a hash allocation on small meshes.
     let mut seen = std::collections::HashSet::<[u32;3],foldhash::fast::RandomState>::default();

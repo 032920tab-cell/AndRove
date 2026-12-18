@@ -2083,6 +2083,11 @@ impl FixedGeometry {
         (!matches!(body.geometry, Geometry::Primitive(_))).then_some(Self(body, Default::default(), None))
     }
 
+    pub(super) fn from_received_points(points: Vec<V3>, data: &Json) -> Option<Self> {
+        let body = Body::mesh(points, data, [0.;3], &mut 0).ok()?;
+        Some(Self(body, Default::default(), None))
+    }
+
     pub(in crate::rust_host) fn from_terrain(ctx: &WorldRef, id: &str, data: &Json) -> Option<Self> {
         let body = Body::terrain_mesh(ctx, id, data, &mut 0).ok()?;
         Some(Self(body, Default::default(), None))

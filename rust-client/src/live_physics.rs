@@ -3338,6 +3338,15 @@ fn received_surfaces_near(
                 let pose = read_surface_pose(&node).and_then(|(origin,rotation)| {
                     Some((origin,rotation,read_node_vec3_with_default(view,&node,"Size")?))
                 });
+                if mesh && surface_material(&data["material"]) == 2048 {
+                    if let Some(tanks) = crate::rust_host::geometry::received_water_tanks(data,pose) {
+                        if tanks.len() <= (limit-start).saturating_sub(water_start) {
+                            memo.water_runs.extend(tanks.into_iter().filter_map(|(lo,hi)|
+                                Collider::from_aabb(Aabb::new(lo,hi).ok()?)));
+                        }
+                    }
+                    return;
+                }
                 // Avoid allocating the full wedge set for a large remote mesh.
                 let oversized = mesh && data["triangles"].as_array()
                     .is_some_and(|faces| faces.len() > (limit-start)/2);
@@ -9645,6 +9654,48 @@ mod tests {
         rewind.advance(&mut sim,168,None,0.,|_,_|{}).unwrap();
         assert_eq!(sim.position(),[0.,5.,0.]);
         assert_eq!(sim.state.velocity,[0.;3]);
+    }
+
+    #[test]
+    fn live_water_mesh_keeps_dry_gaps_and_rejects_open_shells() {
+        use serde_json::json;
+        for scaled in [false,true] {
+            let mut vertices = Vec::new();
+            let mut faces = Vec::new();
+            for x in [0.,16.] {
+                let base = vertices.len();
+                for [dx,y,z] in [[-4.,-4.,-4.],[4.,-4.,-4.],[4.,8.,-4.],[-4.,8.,-4.],
+                                  [-4.,-4.,4.],[4.,-4.,4.],[4.,8.,4.],[-4.,8.,4.]] {
+                    let point = [x+dx,y,z];
+                    vertices.push(if scaled { [(point[0]-8.)/24.,(y-2.)/12.,z/8.] } else { point });
+                }
+                for face in [[0,2,1],[0,3,2],[4,5,6],[4,6,7],[0,1,5],[0,5,4],
+                             [3,7,6],[3,6,2],[0,4,7],[0,7,3],[1,2,6],[1,6,5]] {
+                    faces.push(face.map(|i| i+base));
+                }
+            }
+            for open in [false,true] {
+                if open { faces.pop(); }
+                let mut source = received_world(7.).to_snapshot();
+                let nodes = source["nodes"].as_array_mut().unwrap();
+                nodes.retain(|n| n["id"]!="1:7");
+                nodes.push(json!({"id":"1:99","class_name":"Terrain","parent":"1:4","properties":{
+                    "Size":[24,12,8],"CFrame":{"position":[8,2,0],"rotation_id":2},
+                    "CollisionGeometry":{"kind":"triangle_mesh","material":2048,"local_scaled":scaled,
+                        "vertices":vertices,"triangles":faces}}}));
+                let world = rove_client_core::world::WorldStore::from_snapshot(&source).unwrap();
+                let mut p = LocalPrediction::default();
+                for t in [1.,1.02] {
+                    p.advance(&world.view(),&test_parents(),"1:2",42,7,true,&[],t).unwrap().unwrap();
+                }
+                let sim = p.simulator.as_mut().unwrap();
+                assert_eq!(sim.surfaces.len(),0);
+                assert_eq!(sim.humanoid_state()==humanoid_motion::SWIMMING,!open,"scaled={scaled}");
+                assert_eq!(sim.immersion([8.,2.,0.],[1.;3]),0.);
+                assert_eq!(sim.immersion([16.,2.,0.],[1.;3]),if open {0.} else {1.});
+                assert_eq!(sim.immersion([4.,2.,0.],[1.;3]),if open {0.} else {0.5});
+            }
+        }
     }
 
     #[test]

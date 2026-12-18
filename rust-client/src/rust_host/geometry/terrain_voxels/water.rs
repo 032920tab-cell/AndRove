@@ -151,6 +151,34 @@ use super::snapshot::Snapshot;
 
 type Tank = ([f64; 3], [f64; 3]);
 
+pub(crate) fn shell_tanks(shell: &FixedGeometry) -> Option<Vec<Tank>> {
+    if !shell.closed_shell() { return None; }
+    let mut cuts: [Vec<f64>; 3] = Default::default();
+    let faces = shell.navigation_pieces().len();
+    for (lo, hi, _) in shell.navigation_pieces() {
+        if !(0..3).any(|i| lo[i] == hi[i]) { return None; }
+        for i in 0..3 { cuts[i].extend([lo[i], hi[i]]); }
+    }
+    let mut cells = 1usize;
+    for axis in &mut cuts {
+        axis.sort_unstable_by(f64::total_cmp);
+        axis.dedup();
+        cells = cells.checked_mul(axis.len().checked_sub(1)?)?;
+    }
+    if cells > 512 || cells * faces > 131_072 { return None; }
+    let mut boxes = Vec::new();
+    for x in cuts[0].windows(2) {
+        for y in cuts[1].windows(2) {
+            for z in cuts[2].windows(2) {
+                let lo = [x[0], y[0], z[0]];
+                let hi = [x[1], y[1], z[1]];
+                if shell.interior(scale3(add3(lo,hi), 0.5)) { boxes.push((lo,hi)); }
+            }
+        }
+    }
+    (!boxes.is_empty()).then_some(boxes)
+}
+
 // A closed rectilinear shell partitions space into constant-membership
 // boxes. Test each box once, not every time a body samples the water.
 fn tanks(ctx: &WorldRef, id: &str) -> Option<std::rc::Rc<[Tank]>> {
@@ -174,31 +202,7 @@ fn tanks(ctx: &WorldRef, id: &str) -> Option<std::rc::Rc<[Tank]>> {
                 return None;
             }
             let shell = FixedGeometry::from_terrain(ctx, id, &data)?;
-            if !shell.closed_shell() { return None; }
-            let mut cuts: [Vec<f64>; 3] = Default::default();
-            let faces = shell.navigation_pieces().len();
-            for (lo, hi, _) in shell.navigation_pieces() {
-                if !(0..3).any(|i| lo[i] == hi[i]) { return None; }
-                for i in 0..3 { cuts[i].extend([lo[i], hi[i]]); }
-            }
-            let mut cells = 1usize;
-            for axis in &mut cuts {
-                axis.sort_unstable_by(f64::total_cmp);
-                axis.dedup();
-                cells = cells.checked_mul(axis.len().checked_sub(1)?)?;
-            }
-            if cells > 512 || cells * faces > 131_072 { return None; }
-            let mut boxes = Vec::new();
-            for x in cuts[0].windows(2) {
-                for y in cuts[1].windows(2) {
-                    for z in cuts[2].windows(2) {
-                        let lo = [x[0], y[0], z[0]];
-                        let hi = [x[1], y[1], z[1]];
-                        if shell.interior(scale3(add3(lo,hi), 0.5)) { boxes.push((lo,hi)); }
-                    }
-                }
-            }
-            (!boxes.is_empty()).then(|| std::rc::Rc::<[Tank]>::from(boxes))
+            shell_tanks(&shell).map(std::rc::Rc::<[Tank]>::from)
         });
         *slot.borrow_mut() = Some((w.uid, id.to_owned(), rev, boxes.clone()));
         boxes
