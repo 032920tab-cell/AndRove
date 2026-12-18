@@ -430,6 +430,40 @@ fn skateboard_ground_drive_brakes_and_leaves_the_floor() -> Result<()> {
 }
 
 #[test]
+fn skateboard_tracks_turntable_spin_and_releases_in_air() -> Result<()> {
+    let (lua, _w) = setup()?;
+    lua.load(r#"
+        local floor=Instance.new("Part",workspace)
+        floor.Anchored=true
+        floor.Size=Vector3.new(100,2,100)
+        floor.Position=Vector3.new(0,48,0)
+        local board=Instance.new("SkateboardPlatform",workspace)
+        board.Size=Vector3.new(2,2,4)
+        board.Position=Vector3.new(0,50,0)
+        local model=Instance.new("Model",workspace)
+        local h=Instance.new("Humanoid",model)
+        h.EvaluateStateMachine=false
+        local root=Instance.new("Part",model)
+        root.Name="HumanoidRootPart"
+        root.Position=board.Position
+        root.CanCollide=false
+        local motor=Instance.new("Motor6D",board)
+        motor.Part0,motor.Part1=board,root
+        for _,spin in {.5,-.5,0,.5} do
+            floor.AssemblyAngularVelocity=Vector3.yAxis*spin
+            for _=1,10 do workspace:StepPhysics(1/60) end
+            local yaw=board.AssemblyAngularVelocity.Y
+            assert(math.abs(yaw-spin)<.001, tostring(yaw).." expected "..spin)
+            assert(board.AssemblyLinearVelocity.Magnitude<.001)
+        end
+        floor:Destroy()
+        workspace:StepPhysics(1/60)
+        assert(board.AssemblyLinearVelocity.Y<0)
+        assert(math.abs(board.AssemblyAngularVelocity.Y-.5)<.001)
+    "#).exec()
+}
+
+#[test]
 fn skateboard_steering_reverses_when_backing_up() -> Result<()> {
     let (lua, _w) = setup()?;
     lua.load(r#"

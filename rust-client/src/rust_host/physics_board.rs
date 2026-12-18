@@ -218,16 +218,19 @@ impl Drive {
             self.transition(4);
             return;
         }
-        let base = if let Some((i, _)) = b.resting_on {
+        let (base, floor_spin) = if let Some((i, _)) = b.resting_on {
             let floor = &bodies[i];
-            add3(
-                floor.lin_vel,
-                cross3(floor.ang_vel, sub3(b.pos, floor.center())),
+            (
+                add3(floor.lin_vel, cross3(floor.ang_vel, sub3(b.pos, floor.center()))),
+                floor.ang_vel,
             )
         } else if let Some(index) = b.floor_index {
-            support_velocity(ctx, &cols.get(index).id, b.pos)
+            let id = &cols.get(index).id;
+            support_point_motion(ctx, id, b.pos, || {
+                read_part_frame(ctx, id).map_or(b.pos, |(pos, _)| pos)
+            })
         } else {
-            [0.; 3]
+            ([0.; 3], [0.; 3])
         };
         let b = &mut bodies[self.body];
         let rot = mul_mat(&b.rot, &self.rotation);
@@ -253,7 +256,8 @@ impl Drive {
         let delta = (target - speed).clamp(-rate * h, rate * h);
         let grip = (-slip).clamp(-60. * h, 60. * h);
         b.lin_vel = add3(b.lin_vel, add3(scale3(forward, delta), scale3(right, grip)));
-        let yaw = -self.steer * ((speed + delta) / 8.).clamp(-2.5, 2.5);
+        // Steering, like traction, targets motion relative to the support.
+        let yaw = floor_spin[1] - self.steer * ((speed + delta) / 8.).clamp(-2.5, 2.5);
         b.ang_vel[1] += (yaw - b.ang_vel[1]).clamp(-12. * h, 12. * h);
         self.transition(
             if (speed + delta).abs() < 1e-5 && (slip + grip).abs() < 1e-5 {
