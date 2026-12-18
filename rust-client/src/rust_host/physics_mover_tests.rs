@@ -10904,6 +10904,50 @@ fn passive_rope_keeps_impact_restitution_and_releases_inward_motion() {
 }
 
 #[test]
+fn fast_orbit_reports_arc_triggers_but_not_chord_triggers() {
+    let (lua, ctx, sched) = tests::setup_world(Vec::new());
+    lua.load(r#"
+        workspace.Gravity=0
+        hits={}
+        for i,solid in {false,true} do
+            local center=Vector3.new(0,40*i,0)
+            local function part(name,offset)
+                local p=Instance.new("Part",workspace)
+                p.Name=name
+                p.Size=Vector3.one*.25
+                p.Anchored=true
+                p.CanCollide=false
+                p.Position=center+offset
+                return p
+            end
+            local pivot=part("pivot",Vector3.zero)
+            local bob=part("bob",Vector3.xAxis*4)
+            bob.Anchored=false
+            bob.CanCollide=solid
+            local mid=Vector3.new(math.cos(.75),0,math.sin(.75))*4
+            part("arc",mid)
+            part("chord",mid*math.cos(.75))
+            local j=Instance.new("RodConstraint",workspace)
+            j.Length=4
+            j.Attachment0=Instance.new("Attachment",pivot)
+            j.Attachment1=Instance.new("Attachment",bob)
+            hits[i]={}
+            bob.Touched:Connect(function(p) table.insert(hits[i],"+"..p.Name) end)
+            bob.TouchEnded:Connect(function(p) table.insert(hits[i],"-"..p.Name) end)
+            bob.AssemblyLinearVelocity=Vector3.zAxis*360
+            workspace:StepPhysics(1/60,{bob})
+            bob.AssemblyLinearVelocity=Vector3.zero
+        end
+    "#).exec().unwrap();
+    tests::pump_frames(&lua,&ctx,&sched,2,1./60.);
+    lua.load(r#"
+        for i,list in hits do
+            assert(table.concat(list,",")=="+arc,-arc",i..": "..table.concat(list,","))
+        end
+    "#).exec().unwrap();
+}
+
+#[test]
 fn fast_orbit_transfers_momentum_to_crossing_ball() {
     run(r#"
         for _,fixed in {true,false} do

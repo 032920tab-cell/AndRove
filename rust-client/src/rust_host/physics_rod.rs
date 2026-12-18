@@ -23,10 +23,12 @@ pub(super) fn passive(mc: &MechanicalConstraintSpec, bodies: &[SimulatedAssembly
 // A single chord can cut inside the orbit and miss a narrow obstacle.
 // Bound its sagitta by a fraction of the bob's smallest half extent.
 pub(super) fn sweep_steps(
-    mc: &MechanicalConstraintSpec, bodies: &[SimulatedAssembly], colliders: Colliders<'_>, dt: f64,
+    mc: &MechanicalConstraintSpec, bodies: &[SimulatedAssembly], colliders: Colliders<'_>,
+    sensors: Option<&Passives<'_>>, dt: f64,
 ) -> usize {
     let ends = [mc.ep0.body(), mc.ep1.body()];
-    if !ends.iter().flatten().any(|&i| bodies[i].can_collide) { return 1; }
+    let active = |b: &SimulatedAssembly| b.can_collide || (sensors.is_some() && b.can_touch);
+    if !ends.iter().flatten().any(|&i| active(&bodies[i])) { return 1; }
     let length = match mc.kind {
         ConstraintKind::Rod { length, .. } | ConstraintKind::Rope { length, .. } => length,
         _ => return 1,
@@ -43,7 +45,7 @@ pub(super) fn sweep_steps(
     for (end, inverse) in ends.into_iter().zip([ma, mb]) {
         let Some(i) = end else { continue };
         let bob = &bodies[i];
-        if !bob.can_collide { continue; }
+        if !active(bob) { continue; }
         let radius = length * inverse / (ma + mb);
         let half = bob.collision_half();
         let tolerance = 0.25 * half[0].min(half[1]).min(half[2]).max(1e-5);
@@ -52,13 +54,23 @@ pub(super) fn sweep_steps(
         if steps <= required { continue; }
         let reach = angle.min(2.) * radius + len3(half);
         let area = Aabb3::from_center_extents(bob.center(), [reach; 3]).swept(drift);
-        if colliders.nearby(area).any(|(_, c)| c.can_collide && area.overlaps(&c.bounds, 0.))
+        let observe = sensors.is_some() && bob.can_touch;
+        let relevant = |solid, touch| (bob.can_collide && solid) || (observe && touch);
+        let mut passive_hit = false;
+        if let Some(passive) = sensors.filter(|_| observe) {
+            passive.visit(area, |_, bounds| {
+                passive_hit = area.overlaps(&bounds, TOUCH_MARGIN);
+                !passive_hit
+            });
+        }
+        if passive_hit || colliders.nearby(area).any(|(_, c)|
+                relevant(c.can_collide, c.can_touch) && area.overlaps(&c.bounds, TOUCH_MARGIN))
             || bodies.iter().enumerate().any(|(j, other)| {
-                if !other.can_collide || ends.contains(&Some(j)) { return false; }
+                if !relevant(other.can_collide, other.can_touch) || ends.contains(&Some(j)) { return false; }
                 let extent = len3(other.collision_half()) + len3(sub3(other.center(), other.pos));
                 let path = Aabb3::from_center_extents(other.center(), [extent; 3])
                     .swept(scale3(other.lin_vel, dt));
-                area.overlaps(&path, 0.)
+                area.overlaps(&path, TOUCH_MARGIN)
             })
         {
             required = steps;

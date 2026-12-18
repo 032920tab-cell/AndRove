@@ -5164,14 +5164,15 @@ fn run_simulation(
     let (mut drives, mut spins) = velocity::Coupled::prepare(&assemblies, drive_count);
     // Sub-step kinematics, forces, constraints, and static + dynamic collisions.
     let mut regular_steps = substep_count(dt);
-    if (!colliders.is_empty() || assemblies.len() > 1) && !pendulums.is_empty() {
+    if !pendulums.is_empty() && (!colliders.is_empty() || assemblies.len() > 1 || !passive.is_empty()) {
+        let sensors = signals::may_observe_touches(lua).then_some(&passive);
         // Bound additional pair work by the same budget as automatic stepping.
         let count = assemblies.len().max(1);
         let budget = MAX_SIMULATED_ASSEMBLIES.pow(2) * substep_count(MAX_AUTO_DT);
         let cap = (budget / count / count).min(regular_steps * 16);
         for &index in &pendulums {
             if regular_steps >= cap { break; }
-            let required = rod::sweep_steps(&mech_constraints[index], &assemblies, colliders, dt);
+            let required = rod::sweep_steps(&mech_constraints[index], &assemblies, colliders, sensors, dt);
             regular_steps = regular_steps.max(required.min(cap));
         }
     }
