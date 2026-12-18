@@ -569,7 +569,7 @@ impl Walk {
     // A braking motor curves the path downward too, but its acceleration
     // does not cancel against gravity on a freely falling obstacle.
     pub(super) fn gravity_arc(&self) -> bool {
-        self.arc_bend < 0. && self.input.mover_max_accel.is_none()
+        self.arc_bend < 0. && (self.input.mover_max_accel.is_none() || self.input.mover_axes.vertical_free())
     }
 
     pub(super) fn new(
@@ -778,12 +778,11 @@ impl Nearby<'_> {
         // the load. Reconstruct its velocity change for the capsule sweep,
         // without applying the same impulse a second time.
         if let [MoverSpec::LinearVelocity(d)] = asm.movers.as_slice() {
-            let initial = asm.freefall_y + walk.params.gravity * h;
-            let target = asm.lin_vel[1];
-            let cap = d.vertical_drive().map_or(0., |(_, force)| force / asm.mass);
-            if cap.is_finite() { asm.lin_vel[1] = initial; }
-            walk.input.mover_velocity = Some([0., target, 0.]);
-            walk.input.mover_axes = motion::MoverAxes::Line([0., 1., 0.]);
+            let (axis, _, force) = d.world_line().expect("walker requires a world line drive");
+            let cap = force / asm.mass;
+            walk.input.mover_velocity = Some(asm.lin_vel);
+            walk.input.mover_axes = motion::MoverAxes::Line(axis);
+            asm.lin_vel = walk.motion.velocity;
             walk.input.mover_max_accel = cap.is_finite().then_some(motion::MoverLimit::Magnitude(cap));
         }
         if let Some(target) = walk.destination.filter(|_| !walk.goal_swimming) {
@@ -830,9 +829,8 @@ impl Nearby<'_> {
                 .swept(scale3(travel, h));
         if !asm.movers.is_empty() {
             if let Some(target) = walk.input.mover_velocity {
-                let y = asm.pos[1] + target[1] * h;
-                area.max[1] = area.max[1].max(y + dims.root_half[1]);
-                area.min[1] = area.min[1].min(y - dims.root_half[1]);
+                let extents = [horizontal, dims.root_half[1], horizontal];
+                area.include(Aabb3::from_center_extents(add3(asm.pos, scale3(target, h)), extents));
             }
         }
         area.min[1] -= dims.leg + motion::GROUND_SNAP + walk.params.gravity * h * h;
@@ -944,6 +942,8 @@ impl Nearby<'_> {
         // Reuse the swept candidate set and bound work for extreme input.
         let horizontal_speed = match stroke {
             Some(v) if swimming_only => horizontal_sq(v).sqrt(),
+            _ if !asm.movers.is_empty() => dry_speed + transport +
+                horizontal_sq(asm.lin_vel).max(horizontal_sq(walk.input.mover_velocity.unwrap_or_default())).sqrt(),
             _ => dry_speed + transport,
         };
         let stride = h * horizontal_speed.max(vertical);

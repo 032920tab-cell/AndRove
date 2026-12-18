@@ -4866,7 +4866,7 @@ fn run_simulation(
             let settings = physics_walk::Settings::read(ctx, &hid, cur_state, gravity);
             let walking = matches!(cur_state, 3 | 4 | 5 | 7 | 8 | 12)
                 && (combined_movers.is_empty() || (water.is_none()
-                    && matches!(combined_movers.as_slice(), [MoverSpec::LinearVelocity(d)] if d.vertical_drive().is_some())))
+                    && matches!(combined_movers.as_slice(), [MoverSpec::LinearVelocity(d)] if d.world_line().is_some())))
                 && settings.enabled && !settings.stopped;
             let can_swim = walking && water.is_some() && settings.enabled_states & (1 << 4) != 0;
             let move_finished: Option<(u64, bool)>;
@@ -5389,7 +5389,7 @@ fn run_simulation(
     // alone would still count a belt or moving target's post-timeout travel.
     // Keep the common no-deadline path allocation-free and at constant dt.
     const TIME_EPS: f64 = 1e-9;
-    // Split a lift at the end of its ramp so both the character and
+    // Split a line drive at the end of its ramp so both the character and
     // moving obstacles use the same clock for impacts during the coast.
     if drive_count != 0 {
         let count = assemblies.len().max(1);
@@ -5399,9 +5399,9 @@ fn run_simulation(
             if regular_steps + boundaries.len() >= cap { break; }
             if body.walk.is_none() { continue; }
             let [MoverSpec::LinearVelocity(d)] = body.movers.as_slice() else { continue };
-            let Some((speed, force)) = d.vertical_drive() else { continue };
-            let delta = speed - body.lin_vel[1];
-            let accel = (force / body.mass).copysign(delta) - gravity;
+            let Some((axis, speed, force)) = d.world_line() else { continue };
+            let delta = speed - dot3(axis, body.lin_vel);
+            let accel = (force / body.mass).copysign(delta) - gravity * axis[1];
             if accel != 0. {
                 let time = delta / accel;
                 if time > TIME_EPS && time < dt - TIME_EPS {
@@ -5482,6 +5482,11 @@ fn run_simulation(
         for asm in &mut assemblies {
             asm.step_start = asm.pos;
             asm.freefall_y = asm.lin_vel[1] - gravity * h;
+            if !asm.movers.is_empty() {
+                if let Some(walk) = &mut asm.walk {
+                    walk.motion.velocity = asm.lin_vel;
+                }
+            }
             if let Some(path) = &mut asm.arcs { path.clear(); }
             let acceleration = if asm.split_gravity { 0.5 * gravity } else { gravity };
             accumulate_forces(ctx, asm, acceleration, h, mover_loads);

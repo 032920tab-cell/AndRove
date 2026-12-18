@@ -2650,6 +2650,32 @@ fn falling_ceiling_hits_at_constant_relative_speed() {
 }
 
 #[test]
+fn world_line_preserves_cross_axis_walking_and_floor_height() {
+    for limited in [false, true] {
+        for diagonal in [false, true] {
+            run(&format!(r#"
+                local axis=if {diagonal} then v(3,0,4).Unit else Vector3.xAxis
+                local across=v(-axis.Z,0,axis.X)
+                local drive=Instance.new("LinearVelocity",root)
+                drive.Attachment0=Instance.new("Attachment",root)
+                drive.RelativeTo=Enum.ActuatorRelativeTo.World
+                drive.VelocityConstraintMode=Enum.VelocityConstraintMode.Line
+                drive.LineDirection=axis
+                drive.LineVelocity=12
+                drive.ForceLimitsEnabled={limited}
+                drive.MaxForce=120*root.AssemblyMass
+                h:Move(across,false)
+                steps(12)
+                local distance=if {limited} then 1.8 else 2.4
+                local goal=v(0,3,0)+axis*distance+across*3.2
+                assert((root.Position-goal).Magnitude<.001,tostring(root.Position))
+                assert((root.AssemblyLinearVelocity-axis*12-across*16).Magnitude<.001,tostring(root.AssemblyLinearVelocity))
+            "#));
+        }
+    }
+}
+
+#[test]
 fn vertical_drive_hovers_walks_and_lands_on_a_belt() {
     for limited in [false, true] {
         run(&format!(r#"
