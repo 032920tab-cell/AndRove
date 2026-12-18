@@ -531,7 +531,7 @@ pub(crate) fn received_with_budget(grid:&crate::save_game::terrain::Liquid, shap
         let span=scale3(ext,2./N as f64);
         let layers=i64::from(hi[1])-i64::from(lo[1])+1;
         if let Some((axis @ (0 | 2), size)) = disk {
-            // Merge adjacent samples along the barrel, not across heights:
+            // Merge equal samples along the barrel, not across heights:
             // separated horizontal strips have different chords and moments.
             let mut strips = CylinderCut { omega, ..Default::default() };
             if strips.horizontal_layers(grid, axis, center, size, min, span, lo[1], layers) {
@@ -1051,30 +1051,37 @@ impl CylinderCut {
             cell[side] = lateral;
             for k in 0..layers {
                 cell[1] = bottom + k as i32;
-                let mut start = 0;
-                let mut previous = None;
-                for j in 0..=N {
-                    let next = along.get(j).and_then(|&index| {
-                        cell[axis] = index;
-                        grid.cell(cell)
-                    });
-                    if next == previous { continue; }
-                    if let Some([base, top]) = previous {
-                        if budget == 0 { return false; }
-                        budget -= 1;
-                        let mut a = min;
-                        a[axis] += start as f64 * span[axis];
-                        a[side] += i as f64 * span[side];
-                        let mut b = a;
-                        b[axis] = min[axis] + j as f64 * span[axis];
-                        b[side] += span[side];
-                        let level = |v: u8| (f64::from(cell[1]) + f64::from(v) / 255.) * CELL_SIZE;
-                        a[1] = level(base);
-                        b[1] = level(top);
-                        self.add(axis, center, size, a, b, 1.);
+                // Equal liquid heights share a disk integral even if dry
+                // gaps separate them. Keep the true axial moments, not the
+                // inertia of a single contiguous interval of equal length.
+                let mut row = along.map(|index| {
+                    cell[axis] = index;
+                    grid.cell(cell)
+                });
+                for j in 0..N {
+                    let Some(pair) = row[j] else { continue };
+                    if budget == 0 { return false; }
+                    budget -= 1;
+                    let mut count = 0.;
+                    let mut first = 0.;
+                    let mut second = 0.;
+                    for (index, entry) in row.iter_mut().enumerate().skip(j) {
+                        if *entry != Some(pair) { continue; }
+                        *entry = None;
+                        let mid = (index as f64 - (N - 1) as f64 * 0.5) * span[axis];
+                        count += 1.;
+                        first += mid;
+                        second += mid * mid;
                     }
-                    start = j;
-                    previous = next;
+                    let mut a = min;
+                    a[side] += i as f64 * span[side];
+                    let mut b = a;
+                    b[side] += span[side];
+                    let level = |v: u8| (f64::from(cell[1]) + f64::from(v) / 255.) * CELL_SIZE;
+                    a[1] = level(pair[0]);
+                    b[1] = level(pair[1]);
+                    self.add_section_from_bounds(axis, center, size, a, b, 1., Some([count / N as f64,
+                        first / count, second / count + span[axis].powi(2) / 12.]));
                 }
             }
         }
@@ -1105,6 +1112,11 @@ impl CylinderCut {
 
     fn add(&mut self, axis: usize, p: [f64; 3], size: [f64; 3],
            a: [f64; 3], b: [f64; 3], sign: f64) {
+        self.add_section_from_bounds(axis, p, size, a, b, sign, None);
+    }
+
+    fn add_section_from_bounds(&mut self, axis: usize, p: Vector, size: Vector,
+        a: Vector, b: Vector, sign: f64, axial: Option<[f64; 3]>) {
         let u = (axis + 1) % 3;
         let v = (axis + 2) % 3;
         let r = size[u] * 0.5;
@@ -1115,13 +1127,17 @@ impl CylinderCut {
         ];
         let lo = local(a);
         let hi = local(b);
-        if (0..3).any(|i| hi[i] <= lo[i]) { return; }
+        if hi[0] <= lo[0] || hi[2] <= lo[2] { return; }
+        let [length, y, yy] = axial.unwrap_or_else(|| {
+            let length = hi[1] - lo[1];
+            let y = size[axis] * (lo[1] + hi[1]) * 0.5;
+            [length, y, y*y + (size[axis]*length).powi(2)/12.]
+        });
+        if length <= 0. { return; }
         let [area, x, z, xx, zz, xz] = sphere::disk_slice(lo, hi, 1., self.omega.is_some());
         if area <= 0. { return; }
-        let weight = sign * std::f64::consts::FRAC_1_PI * (hi[1] - lo[1]);
+        let weight = sign * std::f64::consts::FRAC_1_PI * length;
         if let Some(w) = self.omega {
-            let y = size[axis] * (lo[1] + hi[1]) * 0.5;
-            let yy = y*y + (size[axis]*(hi[1]-lo[1])).powi(2)/12.;
             let load = disk_load([w[u],w[axis],w[v]],
                 [xx*r*r, area*yy, zz*r*r, x*r*y, xz*r*r, z*r*y]);
             for (i, value) in [u,axis,v].into_iter().zip(load) {
@@ -1131,7 +1147,7 @@ impl CylinderCut {
         self.fraction += weight * area;
         self.moment[u] += weight * x * r;
         self.moment[v] += weight * z * r;
-        self.moment[axis] += weight * area * size[axis] * (lo[1] + hi[1]) * 0.5;
+        self.moment[axis] += weight * area * y;
         if axis == 1 {
             let ends = i32::from(lo[1] == -0.5) - i32::from(hi[1] == 0.5);
             self.slope += sign * area * std::f64::consts::FRAC_1_PI * ends as f64 / size[axis];

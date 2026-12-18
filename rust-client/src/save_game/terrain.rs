@@ -1155,6 +1155,39 @@ mod tests {
     }
 
     #[test]
+    fn horizontal_drum_keeps_separated_wet_bands_and_one_sided_loads() {
+        use crate::rust_host::geometry::terrain_voxels::water::received_with_budget;
+        let w = [1.,-2.,3.];
+        for (axis, rot) in [(0,rove_client_core::physics::IDENTITY_ROTATION),
+                            (2,[0.,0.,1.,0.,1.,0.,-1.,0.,0.])] {
+            for bands in [[0,1,2,3],[0,2,4,6]] {
+                let mut lake = Liquid::default();
+                for tile in bands { for y in 0..7 { for side in 0..8 {
+                    let mut key = [side,y,side];
+                    key[axis] = tile;
+                    lake.insert_tile(key, Layer::Uniform([0,128]));
+                }}}
+                assert!(!lake.visit([0;3],[63;3],512,|_,_,_|{}));
+                let mut center = [128.;3];
+                center[axis] = 16.;
+                let one = received_with_budget(&lake,2,center,&rot,[31.,256.,256.],512,Some(w));
+                let all = received_with_budget(&lake,2,[128.;3],&rot,[256.;3],512,Some(w));
+                assert!((all.fraction - one.fraction/2.).abs() < 1e-9, "{all:?} vs {one:?}");
+                assert!((all.gradient - one.gradient/2.).abs() < 1e-9);
+                let locations = bands.map(|i| i as f64 * 32. + 16.);
+                let mean = locations.iter().sum::<f64>() / 4.;
+                let variance = locations.iter().map(|x| (x-mean).powi(2)).sum::<f64>() / 4.;
+                for i in 0..3 {
+                    let expected = if i == axis { mean } else { one.center[i] };
+                    assert!((all.center[i]-expected).abs() < 1e-8);
+                    let extra = if i == axis { 0. } else { w[i]*(variance + (32.*32.-31.*31.)/12.) };
+                    assert!((all.spin_load.unwrap()[i]-one.spin_load.unwrap()[i]-extra).abs() < 1e-6);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn horizontal_drum_layers_match_short_exact_sections() {
         use crate::rust_host::geometry::terrain_voxels::water::received_with_budget;
         let mut lake = Liquid::default();
