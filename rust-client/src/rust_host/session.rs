@@ -159,9 +159,8 @@ impl Session {
     /// later cleanup deadline (or vice versa).
     pub fn next_timer_wake(&self, earliest: Instant) -> Option<Instant> {
         let vm = self.vm.as_ref()?;
-        let cleanup = vm.world.borrow().debris.next_deadline();
-        [scheduler::next_wake_at(&vm.scheduler), cleanup]
-            .into_iter().flatten().filter(|due| *due >= earliest).min()
+        let cleanup = vm.world.borrow().debris.next_deadline(earliest);
+        scheduler::next_wake_at(&vm.scheduler, earliest).into_iter().chain(cleanup).min()
     }
 
     pub(crate) fn with_host_world<R>(

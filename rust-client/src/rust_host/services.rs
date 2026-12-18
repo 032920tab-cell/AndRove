@@ -82,8 +82,8 @@ struct DebrisQueue {
     // Actor overflow can evict objects absent from its private graph.
     // The root consumes these in FIFO order even if the Actor exits.
     evicted: Vec<String>,
-    // An eviction or cancellation may leave an earlier wakeup, never a later one.
     next: Option<Instant>,
+    idle_deadline: super::scheduler::IdleDeadline,
 }
 
 // Actor VMs can disappear before the deadline. Only the root drains the
@@ -95,8 +95,10 @@ pub(super) struct Debris {
 }
 
 impl Debris {
-    pub(super) fn next_deadline(&self) -> Option<Instant> {
-        self.queue.borrow().next
+    pub(super) fn next_deadline(&self, cutoff: Instant) -> Option<Instant> {
+        let queue = self.queue.borrow();
+        queue.idle_deadline.eligible(queue.next, cutoff,
+            queue.items.iter().map(|item| item.deadline))
     }
 
     pub(super) fn fork_for_actor(&self) -> Self {
@@ -107,12 +109,16 @@ impl Debris {
         if self.actor { return; }
         let mut queue = self.queue.borrow_mut();
         let mut removed_first = false;
+        let old_len = queue.items.len();
         let first = queue.next;
         queue.items.retain(|item| {
             if item.instance_id != id { return true; }
             removed_first |= Some(item.deadline) == first;
             false
         });
+        if queue.items.len() != old_len {
+            queue.idle_deadline.reset();
+        }
         if removed_first {
             queue.next = queue.items.iter().map(|item| item.deadline).min();
         }
@@ -780,6 +786,7 @@ pub fn tick(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
                     }
                 });
                 queue.next = next;
+                queue.idle_deadline.reset();
                 if queue.items.is_empty() {
                     *queue = DebrisQueue::default();
                 }
@@ -1252,7 +1259,8 @@ fn debris_add_item(
     let evicted = {
         let world_ref = ctx.borrow();
         let mut queue = world_ref.debris.queue.borrow_mut();
-        if !world_ref.debris.actor && queue.items.len() >= MAX_DEBRIS_ITEMS {
+        let was_full = queue.items.len() >= MAX_DEBRIS_ITEMS;
+        if !world_ref.debris.actor && was_full {
             queue.items.retain(|queued| world_ref.nodes.is_live(&queued.instance_id));
         }
         let evicted = if queue.items.len() >= MAX_DEBRIS_ITEMS {
@@ -1270,6 +1278,10 @@ fn debris_add_item(
             None
         };
         let deadline = Instant::now() + delay;
+        queue.idle_deadline.reset();
+        if was_full {
+            queue.next = queue.items.iter().map(|item| item.deadline).min();
+        }
         queue.next = Some(deadline.min(queue.next.unwrap_or(deadline)));
         queue.items.push_back(ScheduledDebris {
             instance_id: item_id,

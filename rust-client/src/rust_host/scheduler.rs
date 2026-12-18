@@ -15,6 +15,29 @@ mod deadline_interrupt;
 
 pub type SchedulerRef = Rc<RefCell<Scheduler>>;
 
+/// The idle cutoff is fixed between frames. Only search past a short
+/// wait once, even if many incoming receipts query the same deadline.
+#[derive(Default)]
+pub(super) struct IdleDeadline(Cell<Option<(Instant, Option<Instant>)>>);
+
+impl IdleDeadline {
+    pub(super) fn reset(&self) {
+        self.0.set(None);
+    }
+
+    pub(super) fn eligible(&self, first: Option<Instant>, cutoff: Instant,
+        deadlines: impl Iterator<Item = Instant>) -> Option<Instant> {
+        let first = first?;
+        if first >= cutoff { return Some(first); }
+        if let Some((cached, result)) = self.0.get() {
+            if cached == cutoff { return result; }
+        }
+        let result = deadlines.filter(|due| *due >= cutoff).min();
+        self.0.set(Some((cutoff, result)));
+        result
+    }
+}
+
 /// How many finished tasks' diagnostics and results are kept, and how many
 /// tasks one scheduler step may resume. There is no limit on queued tasks:
 /// Roblox (checked: 200,000 task.defer calls and 300,000 deferred event
@@ -218,6 +241,7 @@ pub struct Scheduler {
     late: VecDeque<Pending>,
     sleeping: Vec<Pending>,
     next_wake_at: Option<Instant>,
+    idle_deadline: IdleDeadline,
     tasks: HashMap<usize, TaskState>,
     outcomes: HashMap<usize, TaskOutcome>,
     outcome_order: VecDeque<usize>,
@@ -338,6 +362,7 @@ impl Scheduler {
 
     #[inline]
     fn push_sleeper(&mut self, item: Pending) {
+        self.idle_deadline.reset();
         self.note_queued(thread_key(&item.thread));
         if let Some(due) = item.due {
             self.next_wake_at = Some(self.next_wake_at.map_or(due, |earliest| earliest.min(due)));
@@ -346,6 +371,7 @@ impl Scheduler {
     }
 
     fn recompute_next_wake_at(&mut self) {
+        self.idle_deadline.reset();
         self.next_wake_at = self.sleeping.iter().filter_map(|item| item.due).min();
     }
 
@@ -363,6 +389,7 @@ impl Scheduler {
         }
         if !self.sleeping.is_empty() {
             let earliest = self.next_wake_at;
+            self.idle_deadline.reset();
             let mut removed_earliest = false;
             self.sleeping.retain(|item| {
                 if thread_key(&item.thread) == key {
@@ -562,6 +589,7 @@ impl Scheduler {
         };
         self.next_sequence = self.next_sequence.wrapping_add(1);
         if let Some(due) = item.due {
+            self.idle_deadline.reset();
             self.next_wake_at = Some(self.next_wake_at.map_or(due, |earliest| earliest.min(due)));
             self.sleeping.push(item);
         } else {
@@ -1517,9 +1545,10 @@ pub fn snapshot(scheduler: &SchedulerRef) -> SchedulerSnapshot {
     scheduler.borrow().snapshot()
 }
 
-/// When the earliest sleeping task (task.wait, task.delay) is due, if any.
-pub(crate) fn next_wake_at(scheduler: &SchedulerRef) -> Option<Instant> {
-    scheduler.borrow().next_wake_at
+pub(crate) fn next_wake_at(scheduler: &SchedulerRef, cutoff: Instant) -> Option<Instant> {
+    let state = scheduler.borrow();
+    state.idle_deadline.eligible(state.next_wake_at, cutoff,
+        state.sleeping.iter().filter_map(|item| item.due))
 }
 
 pub fn drain_errors(scheduler: &SchedulerRef) -> Vec<String> {
@@ -2240,6 +2269,7 @@ pub(crate) fn step_phase(
     let (mut ready, mut late, mut sleeping, saved_next_wake) = {
         let mut state = scheduler.borrow_mut();
         let next_wake = state.next_wake_at.take();
+        state.idle_deadline.reset();
         (
             std::mem::take(&mut state.ready),
             std::mem::take(&mut state.late),
@@ -2270,6 +2300,7 @@ pub(crate) fn step_phase(
     state.ready = ready;
     state.late = late;
     state.sleeping = sleeping;
+    state.idle_deadline.reset();
     state.next_wake_at = match (saved_next_wake, state.next_wake_at) {
         (Some(a), Some(b)) => Some(a.min(b)),
         (Some(a), None) => Some(a),
@@ -2355,6 +2386,7 @@ fn step_with_limits_for(
                 }
             }
             state.next_wake_at = next_wake;
+            state.idle_deadline.reset();
             ready_sleepers.sort_unstable_by_key(|item| (item.due, item.sequence));
             for mut item in ready_sleepers {
                 if let Some(wake) = item.wake.take() {

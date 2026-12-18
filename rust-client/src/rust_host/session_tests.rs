@@ -15,11 +15,18 @@ fn idle_timer_tracks_cleanup_independently_of_short_task_waits() {
         d:AddItem(late, 60)
         d:AddItem(early, 20)
         task.delay(5, function() end)
+        middle = task.delay(15, function() end)
     "#}));
     assert_eq!(result["ok"], true, "{result}");
     let wake = |s: &Session, minimum| s.next_timer_wake(start + Duration::from_secs(minimum))
         .unwrap().duration_since(start).as_secs();
     assert_eq!(wake(&session, 0), 5);
+    assert_eq!(wake(&session, 10), 15);
+    assert_eq!(wake(&session, 16), 20);
+    assert_eq!(wake(&session, 25), 60);
+    assert_eq!(wake(&session, 10), 15);
+    let result = command(&mut session, json!({"op":"execute","source":"task.cancel(middle)"}));
+    assert_eq!(result["ok"], true, "{result}");
     assert_eq!(wake(&session, 10), 20);
     let result = command(&mut session, json!({"op":"execute","source":"early:Destroy()"}));
     assert_eq!(result["ok"], true, "{result}");
