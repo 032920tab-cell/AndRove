@@ -139,7 +139,8 @@ impl AngularImpact {
 
 impl Spin {
     pub(super) fn surface(
-        ctx: &world::WorldRef, id: &str, cls: &str, part: &str, clock: Option<&dyn Fn() -> f64>,
+        ctx: &world::WorldRef, id: &str, cls: &str, part: &str,
+        clock: Option<&mut dyn FnMut(f64, f64, f64) -> f64>,
     ) -> Self {
         if cls == "Rotate" { return Self::passive_hinge(); }
         let Some((_, frame)) = physics_joints::rotate_offset(ctx, id, "C0") else {
@@ -158,7 +159,9 @@ impl Spin {
                 if clock.is_none() && a != 0. && b != 0. {
                     return Self::wheel(1., f64::INFINITY);
                 }
-                a * (clock.map_or(0., |now| now()) * b).sin()
+                let base = read_number(ctx,id,"BaseAngle").unwrap_or(0.);
+                let t = clock.map_or(0., |now| now(a,b,base));
+                return Self::surface_input(cls, a * (t * b).sin(), base);
             }
             _ => return Self::passive_hinge(),
         };
@@ -193,7 +196,7 @@ impl Spin {
         Self::surface_input(cls,a*((start+elapsed)*b).sin(),self.target)
     }
 
-    fn surface_input(cls:&str,input:f64,base:f64) -> Self {
+    pub(super) fn surface_input(cls:&str,input:f64,base:f64) -> Self {
         if !input.is_finite() { return Self::passive_hinge(); }
         if cls == "RotateV" {
             Self::wheel(input * 60., f64::INFINITY)

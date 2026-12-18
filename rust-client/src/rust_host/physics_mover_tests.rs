@@ -9423,6 +9423,53 @@ fn make_joints_model_snap_glue_weld_rejects_edges_and_gaps() {
 }
 
 #[test]
+fn surface_motor_integrates_the_same_phase_across_frame_sizes() {
+    let simulate = |kind: &str, manual: bool, count: usize| {
+        let (lua, ctx, sched) = tests::setup_world(Vec::new());
+        lua.globals().set("kind", kind).unwrap();
+        lua.load(r#"
+            workspace.Gravity=0
+            local p=Instance.new("Part",workspace)
+            p.Anchored,p.CanCollide=true,false
+            q=Instance.new("Part",workspace)
+            q.CanCollide=false
+            local j=Instance.new(kind,p)
+            if kind=="RotateP" then j.BaseAngle=.25 end
+            j.Part0,j.Part1=p,q
+            j.C0=CFrame.Angles(-math.pi/2,0,0)
+            j.C1=j.C0
+            p.TopParamA,p.TopParamB=.1,2*math.pi
+            p.TopSurfaceInput=Enum.InputType.Sin
+        "#).exec().unwrap();
+        let dt = 0.25 / count as f64;
+        if manual {
+            lua.globals().set("dt", dt).unwrap();
+            for _ in 0..count {
+                lua.load("workspace:StepPhysics(dt)").exec().unwrap();
+            }
+        } else {
+            tests::pump_frames(&lua, &ctx, &sched, count, dt);
+        }
+        lua.load("return q.AssemblyAngularVelocity.Y, q.CFrame.RightVector.X, q.CFrame.RightVector.Z")
+            .eval::<(f64, f64, f64)>().unwrap()
+    };
+    for kind in ["RotateV", "RotateP"] {
+        let expected = simulate(kind, false, 15);
+        if kind == "RotateV" {
+            assert!((expected.0 - 6.).abs() < 1e-4, "{expected:?}");
+        } else {
+            assert!(expected.2.abs() > 0.2, "{expected:?}");
+        }
+        for (manual, count) in [(false, 1), (true, 1), (true, 15)] {
+            let actual = simulate(kind, manual, count);
+            assert!((actual.0 - expected.0).abs() < 1e-4 &&
+                (actual.1 - expected.1).hypot(actual.2 - expected.2) < 1e-4,
+                "{kind} manual={manual} count={count}: {actual:?} vs {expected:?}");
+        }
+    }
+}
+
+#[test]
 fn surface_rotate_samples_the_admitted_game_clock_without_an_override() {
     let (lua, ctx, sched) = tests::setup_world(Vec::new());
     lua.load(r#"

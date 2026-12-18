@@ -5201,6 +5201,7 @@ fn run_simulation(
 
     // Build mechanical constraint specs bound to simulated assemblies / static endpoints.
     let mut mech_constraints = Vec::<MechanicalConstraintSpec>::new();
+    let mut oscillators = Vec::new();
     let mut moving_pins = Vec::new();
     let may_substep = dt > MAX_SUBSTEP_DT || !deadlines.is_empty()
         || joints.iter().any(|j| matches!(j.cls, "RodConstraint" | "RopeConstraint" | "SpringConstraint"
@@ -5216,10 +5217,25 @@ fn run_simulation(
         }
         let vehicles = std::cell::OnceCell::new();
         let game_time = std::cell::OnceCell::new();
-        let clock = || *game_time.get_or_init(|| super::super::services::distributed_time(lua, ctx));
         for joint in joints {
             let parts = [joint.part0, joint.part1];
-            if let Some(mut spec) = build_mechanical_constraint_spec(ctx, joint, &member_lookup, &assemblies, &clock) {
+            let mut clock = |amplitude, frequency, base| {
+                let (end, pinned) = *game_time.get_or_init(|| {
+                    if let Some(t) = world::stored_property(ctx, world_root_id, "DistributedGameTime")
+                        .and_then(|v| v.as_f64()).filter(|v| v.is_finite()) {
+                        (t, true)
+                    } else if explicit_call {
+                        (start_time + dt, false)
+                    } else {
+                        (super::super::services::distributed_time(lua, ctx), false)
+                    }
+                });
+                if !pinned && may_substep && amplitude != 0. && frequency != 0. {
+                    oscillators.push((mech_constraints.len(), amplitude, frequency, base, end - dt));
+                }
+                end
+            };
+            if let Some(mut spec) = build_mechanical_constraint_spec(ctx, joint, &member_lookup, &assemblies, &mut clock) {
                 if spec.class == "Rotate" {
                     if let ConstraintKind::Hinge(spin) = &mut spec.kind {
                         **spin = vehicles.get_or_init(|| vehicle::Vehicles::read(ctx, world_root_id))
@@ -5489,6 +5505,15 @@ fn run_simulation(
         // this substep. Sample gusts at that same instant, as sensors do.
         let air_time = start_time + elapsed;
         elapsed = end;
+        // Velocity and position drives sample the end of each solver step.
+        // Keep the authored base angle, not the previous sampled target.
+        for &(index, amplitude, frequency, base, start) in &oscillators {
+            let mc = &mut mech_constraints[index];
+            if let ConstraintKind::Hinge(spin) = &mut mc.kind {
+                let input = amplitude * ((start + end) * frequency).sin();
+                **spin = cylinder::Spin::surface_input(&mc.class, input, base);
+            }
+        }
         blocks.substep = h;
         if let Some(frame) = blocks.summaries.as_deref_mut() {
             frame.time = start_time + elapsed;
@@ -7279,7 +7304,7 @@ fn build_mechanical_constraint_spec(
     joint: JointInputs<'_>,
     member_lookup: &MemberLookup<'_>,
     bodies: &[SimulatedAssembly],
-    clock: &dyn Fn() -> f64,
+    clock: &mut dyn FnMut(f64, f64, f64) -> f64,
 ) -> Option<MechanicalConstraintSpec> {
     let JointInputs { id, cls, att0: att0_id, att1: att1_id, part0, part1 } = joint;
     let legacy = legacy_axis(cls);
