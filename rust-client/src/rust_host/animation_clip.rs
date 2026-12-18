@@ -17,6 +17,8 @@ pub(super) struct Clip {
     /// (about 50 KB as JSON), so a VM keeps one copy (`shared_rig_data`).
     rig_data: Option<Rc<[Json]>>,
     keyframes: Vec<KeyframeMeta>,
+    // Sparse timelines skip pose-only frames during marker replay.
+    event_indices: Option<Box<[u32]>>,
     // Playback samples only the last key at a time. Keep displaced keys from
     // distinct frames for preview reconstruction, sorted by channel and frame.
     preview_keys: Box<[(u32, Key)]>,
@@ -57,6 +59,9 @@ pub(super) struct KeyframeMeta {
     empty_markers: bool,
 }
 impl KeyframeMeta {
+    pub fn emits_event(&self) -> bool {
+        self.name.as_deref().is_some_and(|name| name != "Keyframe") || !self.markers().is_empty()
+    }
     fn new(
         frame: &serde_json::Map<String, Json>,
         time: f64,
@@ -756,6 +761,15 @@ impl Clip {
             }
             keyframes.push(meta);
         }
+        let emits = KeyframeMeta::emits_event;
+        let events = keyframes.iter().filter(|f| emits(f)).count();
+        let event_indices = (events <= keyframes.len() / 2).then(|| {
+            let mut indices = Vec::with_capacity(events);
+            for (i, f) in keyframes.iter().enumerate() {
+                if emits(f) { indices.push(i as u32); }
+            }
+            indices.into_boxed_slice()
+        });
         let times: Rc<[f64]> = times.into();
         let mut preview_keys = Vec::new();
         let poses = PoseData {
@@ -776,6 +790,7 @@ impl Clip {
             timeline,
             rig_data,
             keyframes,
+            event_indices,
             preview_keys: preview_keys.into_boxed_slice(),
             times,
             poses: RefCell::new(Poses::Hot(poses)),
@@ -788,6 +803,9 @@ impl Clip {
 impl Clip {
     pub fn keyframes(&self) -> &[KeyframeMeta] {
         &self.keyframes
+    }
+    pub fn event_indices(&self) -> Option<&[u32]> {
+        self.event_indices.as_deref()
     }
     pub fn displaced_key(&self, channel: usize, frame: usize) -> Option<Key> {
         let index = self.preview_keys.binary_search_by_key(

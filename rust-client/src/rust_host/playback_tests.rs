@@ -1802,6 +1802,55 @@ fn plain_clip_loop_boundaries_and_large_clock_steps() -> mlua::Result<()> {
 }
 
 #[test]
+fn silent_pose_frames_do_not_starve_marker_or_keyframe_listeners() -> mlua::Result<()> {
+    let (lua, ctx) = animation_content_test_world("rbxassetid://12345", "");
+    let scheduler = Rc::new(RefCell::new(super::super::scheduler::Scheduler::new()));
+    super::super::scheduler::install(&lua, &scheduler)?;
+    lua.load(r#"
+        track = animator:LoadAnimation(workspace.IncomingAnimation)
+        track:Play(0, 1, 500)
+        hits, names = 0, 0
+        track:GetMarkerReachedSignal("hit"):Connect(function(v) hits += 1 end)
+        track.KeyframeReached:Connect(function(v) names += 1 end)
+    "#).exec()?;
+    let mut frames = (0..256).map(|i| json!({
+        "time":i as f64 / 256., "name":"Keyframe", "markers":[]
+    })).collect::<Vec<_>>();
+    frames[40]["name"] = json!("Footstep");
+    frames[192]["markers"] = json!([{"name":"hit","value":"x"}]);
+    complete_animation_requests(&lua, &json!([{"reference":"rbxassetid://12345","clip":{
+        "version":1,"kind":"KeyframeSequence","length":1.0,"looped":true,"priority":null,
+        "keyframes":frames
+    }}]))?;
+    step(&lua, &ctx, 1.)?;
+    super::super::scheduler::step(&lua, &scheduler, Instant::now(), Duration::from_secs(1));
+    lua.load("assert(hits == 500 and names == 500, hits .. '/' .. names)").exec()
+}
+
+#[test]
+fn sparse_event_index_preserves_reverse_ties_and_boundary_exclusion() {
+    let rows = (0..12).map(|i| json!({
+        "time": i / 4,
+        "name": if i == 4 || i == 6 { "Step" } else { "Keyframe" },
+        "markers": if i == 5 || i == 8 { json!([{"name":"hit","value":"x"}]) } else { json!([]) }
+    })).collect::<Vec<_>>();
+    let clip = animation_clip::Clip::compile(&json!({"length":2.,"keyframes":rows})).unwrap();
+    assert_eq!(clip.event_indices().unwrap(), &[4, 5, 6, 8]);
+    for (from, to, forward, include, expected) in [
+        (2., 1., false, true, vec![8, 6, 5, 4]),
+        (2., 1., false, false, vec![6, 5, 4]),
+        (1., 2., true, false, vec![8]),
+        (1., 1., true, true, vec![4, 5, 6]),
+        (1., 1., false, false, vec![]),
+    ] {
+        let actual = crossed_frames(&clip, from, to, forward, include)
+            .map(|frame| clip.keyframes().iter().position(|f| std::ptr::eq(f, frame)).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(actual, expected);
+    }
+}
+
+#[test]
 fn keyframe_ranges_match_linear_crossings_in_both_directions() {
     let rows: Vec<_> = [0., 0., 0.5, 1., 1., 2., 2.].into_iter().enumerate()
         .map(|(i,time)| json!({"name":i.to_string(),"time":time,"poses":[]}))
@@ -1818,7 +1867,7 @@ fn keyframe_ranges_match_linear_crossings_in_both_directions() {
                         else { (initial || f.time < from) && f.time >= to }
                     }).map(|f| &f.name).collect();
                     if !forward { expected.reverse(); }
-                    let actual: Vec<_> = crossed_frames(frames, from, to, forward, start)
+                    let actual: Vec<_> = crossed_frames(&clip, from, to, forward, start)
                         .map(|f| &f.name).collect();
                     assert_eq!(actual, expected, "{from} -> {to}, forward={forward}, start={start}");
                 }

@@ -2948,12 +2948,13 @@ fn playback_event(
 // Input order is validated at clip load. Equal-time markers must stay
 // together, even on the first tick after a loop or direction change.
 fn crossed_frames(
-    frames: &[animation_clip::KeyframeMeta],
+    clip: &animation_clip::Clip,
     from: f64,
     to: f64,
     forward: bool,
     include_start: bool,
 ) -> impl Iterator<Item = &animation_clip::KeyframeMeta> {
+    let frames = clip.keyframes();
     let (lo, hi) = if forward {
         let lo = frames.partition_point(|f| f.time < from || (!include_start && f.time == from));
         (lo, lo + frames[lo..].partition_point(|f| f.time <= to))
@@ -2961,7 +2962,17 @@ fn crossed_frames(
         let hi = frames.partition_point(|f| f.time < from || (include_start && f.time == from));
         (frames[..hi].partition_point(|f| f.time < to), hi)
     };
-    (lo..hi).map(move |i| &frames[if forward { i } else { hi - 1 - (i - lo) }])
+    let index = clip.event_indices();
+    let (lo, hi) = index.map_or((lo, hi), |ids| {
+        (ids.partition_point(|&id| (id as usize) < lo), ids.partition_point(|&id| (id as usize) < hi))
+    });
+    (lo..hi).filter_map(move |i| {
+        let pos = if forward { i } else { hi - 1 - (i - lo) };
+        match index {
+            Some(ids) => Some(&frames[ids[pos] as usize]),
+            None => frames[pos].emits_event().then_some(&frames[pos]),
+        }
+    })
 }
 
 fn timeline_length(clip: &animation_clip::Clip, source: Option<&animation_parameters::GraphSource>) -> Option<f64> {
@@ -2983,7 +2994,7 @@ fn fire_animation_frames(
     work: &mut usize,
 ) -> mlua::Result<()> {
     let Some(graph) = &t.graph_source else {
-        for frame in crossed_frames(timeline.keyframes(), from, to, forward, include_start) {
+        for frame in crossed_frames(timeline, from, to, forward, include_start) {
             fire_animation_frame(lua, ctx, t, frame, work)?;
         }
         return Ok(());
@@ -3066,7 +3077,7 @@ fn visit_graph_input<'a>(
         let mut segment = |start:f64, end:f64, include| -> mlua::Result<()> {
             let x = window.time(start, full);
             let y = window.time(end, full);
-            for frame in crossed_frames(clip.keyframes(), x, y, y >= x, include) {
+            for frame in crossed_frames(clip, x, y, y >= x, include) {
                 let distance = (frame.time-x).abs()/window.speed;
                 let at = if rate > 0. { (traversed + distance)/rate } else { 0. };
                 if window.shot.is_some_and(|shot| !graph.blend.as_ref().is_some_and(|b| b.shot_audible_at(shot,at))) {
@@ -4811,7 +4822,7 @@ fn advance_plain_clip(
                 if *work >= 100_000 { break; }
                 if interest.frames {
                     let to = if segment == wraps { end } else { limit };
-                    for frame in crossed_frames(clip.keyframes(), from, to, forward, include) {
+                    for frame in crossed_frames(clip, from, to, forward, include) {
                         if *work >= 100_000 { break; }
                         if let Err(e) = fire_animation_frame(lua, &t.world, t, frame, work) {
                             if *work <= 100_000 { return Err(e); }
