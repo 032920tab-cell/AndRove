@@ -15,6 +15,7 @@ pub(super) struct Player {
     failed: bool,
     images: Option<mlua::Table>,
     image_revision: u64,
+    image_record_revision: u64,
 }
 
 impl Player {
@@ -120,6 +121,16 @@ fn sync(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<()> {
     } else {
         String::new()
     };
+    let record_revision = content_status::revision(
+        ctx, world::world_snapshot_meta::AssetKind::AnimatedImage, &reference,
+    );
+    // Avoid cloning and converting all the frame data on unrelated patches.
+    if let Some(p) = ensure_store(lua).players.get_mut(id).filter(|p| {
+        p.content == content && p.images.is_some() && p.image_record_revision == record_revision
+    }) {
+        p.image_revision = revision;
+        return Ok(());
+    }
     // A bad host record must not abort the frame pump or turn an image
     // into a request to the skeletal clip loader.
     let (images, invalid_image) =
@@ -132,13 +143,6 @@ fn sync(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<()> {
             Err(error) => return Err(error),
         };
     let mut store = ensure_store(lua);
-    if let Some(image) = &images {
-        if let Some(p) = store.players.get_mut(id).filter(|p| p.content == content
-            && p.images.as_ref().is_some_and(|old| old.to_pointer() == image.to_pointer())) {
-            p.image_revision = revision;
-            return Ok(());
-        }
-    }
     if images.is_none() && !invalid_image {
         if let Some(p) = store.players.get_mut(id).filter(|p| p.content == content && p.images.is_none() && !p.failed) {
             p.image_revision = revision;
@@ -169,6 +173,7 @@ fn sync(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<()> {
         priority,
         images,
         image_revision: revision,
+        image_record_revision: record_revision,
         ..Player::default()
     };
     let failed = player.images.is_none()

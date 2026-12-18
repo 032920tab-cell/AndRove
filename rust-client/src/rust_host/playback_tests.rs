@@ -609,19 +609,31 @@ fn unrelated_image_refresh_preserves_live_clips_and_player_time() -> mlua::Resul
         p.AnimationContent=image
         provider:AddAnimatedImageClipAsync(image,"Walk",{{FrameName="B",Duration=2}})
         p:SetParameter("Clip","Walk")
+        cp=game:GetService("ContentProvider")
+        cp:Preload(p)
+        assert(cp:GetAssetFetchStatus(image.Uri)==Enum.AssetFetchStatus.Success)
         p:Play()
     "#).exec()?;
     step(&lua, &ctx, 0.25)?;
     for other in ["C", "D"] {
         patch["animatedImages"]["43"] = json!({"Frames":[other]});
         ctx.borrow_mut().snapshot.patch_client_data(patch.as_object().unwrap().clone());
+        lua.load("assert(cp:GetAssetFetchStatus(image.Uri)==Enum.AssetFetchStatus.Success,'lost preload')").exec()?;
         step(&lua, &ctx, 0.25)?;
         lua.load(r#"
             assert(p:GetParameter("Clip")=="Walk","lost override")
             assert(table.concat(provider:GetAnimatedImageClipsAsync(image),",")=="Idle,Walk")
         "#).exec()?;
     }
-    lua.load("assert(p.IsPlaying and p.TimePosition==0.75, tostring(p.TimePosition))").exec()
+    lua.load("assert(p.IsPlaying and p.TimePosition==0.75, tostring(p.TimePosition))").exec()?;
+    patch["animatedImages"]["42"]["FrameImages"]["B"] = json!("rbxassetid://103");
+    ctx.borrow_mut().snapshot.patch_client_data(patch.as_object().unwrap().clone());
+    lua.load(r#"
+        assert(cp:GetAssetFetchStatus(image.Uri)==Enum.AssetFetchStatus.None)
+        cp:Preload(p)
+        assert(cp:GetAssetFetchStatus(image.Uri)==Enum.AssetFetchStatus.Success)
+        assert(p:GetParameter("Clip")=="Idle")
+    "#).exec()
 }
 
 #[test]

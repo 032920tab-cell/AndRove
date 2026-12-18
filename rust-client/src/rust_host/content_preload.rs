@@ -162,7 +162,7 @@ fn start(lua: &Lua, ctx: &WorldRef, uri: &str, source: Source) -> mlua::Result<(
         Source::Unknown => AssetKind::Any,
         _ => AssetKind::Independent,
     };
-    let revision = ctx.borrow().snapshot.asset_revision(kind);
+    let revision = status::revision(ctx, kind, uri);
     let ok = match source {
         Source::AnimatedImage(valid) => valid,
         Source::Animation | Source::Player => {

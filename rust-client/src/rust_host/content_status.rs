@@ -35,6 +35,16 @@ impl Status {
     }
 }
 
+pub(super) fn revision(ctx: &WorldRef, kind: AssetKind, uri: &str) -> u64 {
+    let w = ctx.borrow();
+    if matches!(kind, AssetKind::AnimatedImage) {
+        if let Some(id) = crate::rust_host::engine_methods::asset_uri_id(uri) {
+            return w.snapshot.animated_image_revision(&id.to_string());
+        }
+    }
+    w.snapshot.asset_revision(kind)
+}
+
 fn state(store: &Store, ctx: &WorldRef, reference: &str) -> Status {
     if reference.is_empty() {
         return Status::None;
@@ -74,7 +84,7 @@ fn state(store: &Store, ctx: &WorldRef, reference: &str) -> Status {
         }
     }
     store.preloaded.get(reference)
-        .filter(|entry| ctx.borrow().snapshot.asset_revision(entry.kind) == entry.revision)
+        .filter(|entry| revision(ctx, entry.kind, reference) == entry.revision)
         .map_or(Status::None, |entry| entry.status)
 }
 
