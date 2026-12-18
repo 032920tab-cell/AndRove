@@ -4,7 +4,9 @@ use super::*;
 
 /// Prediction takes a world-space target. Use the solver's attachment frames,
 /// orthonormal plane and support velocity instead of treating local axes as world axes.
-pub(crate) fn character_target(ctx: &world::WorldRef, id: &str, part: &str) -> Option<[f64; 3]> {
+pub(crate) fn character_target(ctx: &world::WorldRef, id: &str, part: &str)
+    -> Option<([f64; 3], crate::humanoid_motion::MoverAxes)> {
+    use crate::humanoid_motion::MoverAxes;
     let workspace = ctx.borrow().services.get("Workspace")?.clone();
     let in_scope = |p: &str| in_world_root(&ctx.borrow(), p, &workspace);
     if !in_scope(id) || !in_scope(part) { return None; }
@@ -19,9 +21,18 @@ pub(crate) fn character_target(ctx: &world::WorldRef, id: &str, part: &str) -> O
         _ => return None,
     };
     let drive = Drive::read(ctx, id, local, other.as_deref(), &|p| p != part && in_scope(p))?;
-    let target = add3(drive.frame.support_velocity(),
-        mul_mat_vec(&drive.frame.basis(&rotation), drive.target));
-    target.iter().all(|x| x.is_finite() && x.abs() < 1e9).then_some(target)
+    let basis = drive.frame.basis(&rotation);
+    let target = add3(drive.frame.support_velocity(), mul_mat_vec(&basis, drive.target));
+    let mut directions = (0..drive.dimensions)
+        .filter(|&i| !matches!(drive.limit, Limit::Axes(f) if f[i] <= 0.))
+        .map(|i| [basis[i], basis[i+3], basis[i+6]]);
+    let axes = match (directions.next(), directions.next(), directions.next()) {
+        (Some(a), None, _) => MoverAxes::Line(a),
+        (Some(a), Some(b), None) => MoverAxes::Plane(cross3(a, b)),
+        (Some(_), Some(_), Some(_)) => MoverAxes::Full,
+        _ => return None,
+    };
+    target.iter().all(|x| x.is_finite() && x.abs() <= 1e6).then_some((target, axes.normalized()?))
 }
 
 #[derive(Clone, Copy, Debug)]

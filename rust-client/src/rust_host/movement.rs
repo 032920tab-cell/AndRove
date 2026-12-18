@@ -2981,6 +2981,8 @@ mod wave9_teleport_mover_tests {
             let intents = w.effects["movement_intents"].as_array().unwrap();
             let velocities: Vec<_> = intents.iter().map(|row| row["velocity"].clone()).collect();
             assert_eq!(velocities, [json!([7.,0.,0.]), Json::Null, json!([2.,3.,0.]), Json::Null]);
+            assert_eq!(intents[0]["mover_axes"], json!({"Line":[1.,0.,0.]}));
+            assert_eq!(intents[2]["mover_axes"], json!({"Plane":[0.,0.,1.]}));
         }
 
         world.borrow_mut().effects.remove("movement_intents");

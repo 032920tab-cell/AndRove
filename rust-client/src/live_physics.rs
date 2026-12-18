@@ -419,6 +419,7 @@ pub struct LivePhysicsSimulator {
     flying: bool,
     active_state: Option<u8>,
     mover_velocity: Option<[f64; 3]>,
+    mover_axes: humanoid_motion::MoverAxes,
     velocity_pending: bool,
     launch_drift: [f64; 2],
     gravity: f64,
@@ -496,6 +497,7 @@ impl LivePhysicsSimulator {
             flying: false,
             active_state: None,
             mover_velocity: None,
+            mover_axes: humanoid_motion::MoverAxes::Full,
             velocity_pending: false,
             launch_drift: [0.; 2],
             gravity,
@@ -569,6 +571,7 @@ impl LivePhysicsSimulator {
             may_walk: self.facing.may_walk(self.active_state),
             forced,
             mover_velocity: self.mover_velocity,
+            mover_axes: self.mover_axes,
             no_gravity: self.flying,
             keep_velocity: self.free_motion || self.velocity_pending,
             facing,
@@ -1016,6 +1019,14 @@ impl LivePhysicsSimulator {
         &mut self,
         velocity: Option<[f64; 3]>,
     ) -> Result<(), LivePhysicsError> {
+        self.set_mover_target(velocity, humanoid_motion::MoverAxes::Full)
+    }
+
+    fn set_mover_target(
+        &mut self,
+        velocity: Option<[f64; 3]>,
+        axes: humanoid_motion::MoverAxes,
+    ) -> Result<(), LivePhysicsError> {
         if self.invalidated {
             return Err(LivePhysicsError::Invalidated);
         }
@@ -1023,6 +1034,7 @@ impl LivePhysicsSimulator {
             if v.iter().any(|c| !c.is_finite() || c.abs() > 1.0e6) {
                 return Err(LivePhysicsError::InvalidIntent);
             }
+            let v = axes.apply(self.state.velocity, v);
             self.state.velocity = v;
             self.launch_drift = [0.; 2];
             if v[1] > 0.0 {
@@ -1031,6 +1043,7 @@ impl LivePhysicsSimulator {
             self.sync_motion_from_body();
         }
         self.mover_velocity = velocity;
+        self.mover_axes = axes;
         Ok(())
     }
 
@@ -1086,6 +1099,12 @@ fn hash_class_parents(parents: &HashMap<String, String>) -> u64 {
 
 fn received_reference(value: Option<serde_json::Value>) -> Option<String> {
     value?.get("$ref")?.as_str().map(str::to_owned)
+}
+
+fn mover_axes(intent: &serde_json::Value) -> Result<humanoid_motion::MoverAxes, LivePhysicsError> {
+    let Some(raw) = intent.get("mover_axes") else { return Ok(humanoid_motion::MoverAxes::Full) };
+    <humanoid_motion::MoverAxes as serde::Deserialize>::deserialize(raw)
+        .ok().and_then(|axes| axes.normalized()).ok_or(LivePhysicsError::InvalidIntent)
 }
 
 fn received_vector_ref(value: Option<&serde_json::Value>) -> Option<[f64; 3]> {
@@ -4156,6 +4175,7 @@ impl LocalPrediction {
                     .or_else(|| intent.get("vector"))
                     .ok_or(LivePhysicsError::InvalidIntent)?;
                 if !raw.is_null() {
+                    mover_axes(intent)?;
                     let v = received_vector_ref(Some(raw)).ok_or(LivePhysicsError::InvalidIntent)?;
                     if v.iter().any(|c| c.abs() > 1e6) {
                         return Err(LivePhysicsError::InvalidIntent);
@@ -4773,7 +4793,7 @@ impl LocalPrediction {
                     } else {
                         let v =
                             received_vector_ref(Some(raw)).ok_or(LivePhysicsError::InvalidIntent)?;
-                        simulator.set_mover_velocity(Some(v))?;
+                        simulator.set_mover_target(Some(v), mover_axes(control)?)?;
                     }
                     self.accepted_velocities += 1;
                 }
@@ -9904,6 +9924,25 @@ mod tests {
         assert!((m1.position[1] - 5.0).abs() < 1e-5);
         assert!((m2.position[1] - 8.0).abs() < 1e-5);
         assert_eq!(m2.velocity, [12.0, 30.0, 0.0]);
+
+        // Changing to a horizontal line must not discard the upward velocity
+        // from the previous drive. Gravity acts during subsequent steps.
+        let mut partial = LocalPrediction::default();
+        partial.advance(&world.view(), &parents, "1:2", 42, 7, true, &mover_on, 1.0)
+            .unwrap().unwrap();
+        let line = [serde_json::json!({
+            "sequence":2,"kind":"BodyMoverVelocity",
+            "root_id":"1:6","player_id":"1:2","character_id":"1:3",
+            "velocity":[6.,0.,0.],"mover_axes":{"Line":[1.,0.,0.]}
+        })];
+        let start = partial.advance(&world.view(), &parents, "1:2", 42, 7, true, &line, 1.05)
+            .unwrap().unwrap();
+        let next = partial.advance(&world.view(), &parents, "1:2", 42, 7, true, &[], 1.1)
+            .unwrap().unwrap();
+        assert_eq!(next.velocity[0], 6.);
+        assert!(start.velocity[1] > next.velocity[1] && next.velocity[1] > 0.,
+            "{:?} -> {:?}", start.velocity, next.velocity);
+        assert!(mover_axes(&serde_json::json!({"mover_axes":{"Plane":[0.,0.,0.]}})).is_err());
 
         // Clearing BodyMoverVelocity with null restores gravity pull immediately.
         let mover_off = [serde_json::json!({

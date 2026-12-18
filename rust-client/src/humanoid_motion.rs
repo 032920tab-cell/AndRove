@@ -77,6 +77,38 @@ impl Params {
     }
 }
 
+/// A line stores the driven axis; a plane stores the one free axis.
+#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub(crate) enum MoverAxes {
+    #[default]
+    Full,
+    Line(Vec3),
+    Plane(Vec3),
+}
+
+impl MoverAxes {
+    pub(crate) fn normalized(self) -> Option<Self> {
+        let axis = match self {
+            Self::Full => return Some(self),
+            Self::Line(a) | Self::Plane(a) => a,
+        };
+        let length = axis[0].hypot(axis[1]).hypot(axis[2]);
+        if !length.is_finite() || length < 1e-8 { return None; }
+        let unit = axis.map(|x| x / length);
+        Some(if matches!(self, Self::Line(_)) { Self::Line(unit) } else { Self::Plane(unit) })
+    }
+
+    pub(crate) fn apply(self, velocity: Vec3, target: Vec3) -> Vec3 {
+        let (axis, base, other) = match self {
+            Self::Full => return target,
+            Self::Line(a) => (a, velocity, target),
+            Self::Plane(a) => (a, target, velocity),
+        };
+        let amount: f64 = (0..3).map(|i| (other[i] - base[i]) * axis[i]).sum();
+        std::array::from_fn(|i| base[i] + amount * axis[i])
+    }
+}
+
 /// What drives one step.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Input {
@@ -87,8 +119,9 @@ pub(crate) struct Input {
     /// A state held from outside (ChangeState, received state, Sit,
     /// PlatformStand, Dead ...). The controller keeps it and only moves the body.
     pub forced: Option<u8>,
-    /// A velocity set by a body mover: it replaces walking and gravity.
+    /// A velocity set by a body mover, restricted to its driven axes.
     pub mover_velocity: Option<Vec3>,
+    pub mover_axes: MoverAxes,
     /// Flying: no gravity.
     pub no_gravity: bool,
     /// Physics state / velocity written by a script: keep the velocity this step.
@@ -327,9 +360,14 @@ impl Motion {
         }
         self.settling = false;
         let forced = requested.is_some();
-        let gravity = if input.no_gravity || input.mover_velocity.is_some() { 0.0 } else { params.gravity };
-        let was_grounded = self.grounded && !input.mover_velocity.is_some_and(|mv| mv[1] > 1e-6);
-        let mut v = input.mover_velocity.unwrap_or(self.velocity);
+        let mut acceleration = [0., if input.no_gravity { 0. } else { -params.gravity }, 0.];
+        let mut v = self.velocity;
+        if let Some(target) = input.mover_velocity {
+            v = input.mover_axes.apply(v, target);
+            acceleration = input.mover_axes.apply(acceleration, [0.; 3]);
+        }
+        let gravity = -acceleration[1];
+        let was_grounded = self.grounded && !(input.mover_velocity.is_some() && v[1] > 1e-6);
         let speed_limit = AXIS_SPEED_LIMIT;
         v[1] = v[1].clamp(-speed_limit, speed_limit);
 
@@ -549,6 +587,12 @@ impl Motion {
         } else {
             airborne_vy = Some(v[1]);
             v[1] = end_vy;
+            // Gravity along a tilted free axis has a horizontal component too.
+            if gravity > 0. && (acceleration[0] != 0. || acceleration[2] != 0.) {
+                let elapsed = ((incoming_y - end_vy) / gravity).clamp(0., dt);
+                v[0] += acceleration[0] * elapsed;
+                v[2] += acceleration[2] * elapsed;
+            }
             if !forced {
                 // Jumping lasts until the body rises out of its floor's range
                 // (~30 ms at JumpPower 50): real clients' Jumping and Freefall
@@ -1408,7 +1452,7 @@ mod tests {
         Params::new(16.0, 196.2, DEFAULT_MAX_SLOPE_ANGLE)
     }
     fn input(dir: Vec3) -> Input {
-        Input { move_dir: dir, may_walk: true, forced: None, mover_velocity: None, no_gravity: false, keep_velocity: false, facing: [0.0, -1.0], floor_hint: None }
+        Input { move_dir: dir, may_walk: true, forced: None, mover_velocity: None, mover_axes: MoverAxes::Full, no_gravity: false, keep_velocity: false, facing: [0.0, -1.0], floor_hint: None }
     }
     fn block(center: Vec3, size: Vec3) -> Collider {
         Collider::new(ShapeKind::Block, center, I, size, false).unwrap()
@@ -1426,6 +1470,27 @@ mod tests {
             states.extend(m.take_transitions());
         }
         states
+    }
+
+    #[test]
+    fn partial_movers_leave_free_axes_and_gravity_intact() {
+        let world = CollisionWorld::new(Vec::new());
+        let fall = params().gravity * DT;
+        for (axes, expected) in [
+            (MoverAxes::Line([1.,0.,0.]), [8.,2.-fall,3.]),
+            (MoverAxes::Line([0.,1.,0.]), [1.,9.,3.]),
+            (MoverAxes::Plane([0.,1.,0.]), [8.,2.-fall,10.]),
+            (MoverAxes::Plane([1.,1.,0.]), [1.-fall*0.5,2.-fall*0.5,10.]),
+        ] {
+            let mut m = Motion::new([0.,100.,0.], [1.,2.,3.], false);
+            let mut cmd = input([0.;3]);
+            cmd.mover_velocity = Some([8.,9.,10.]);
+            cmd.mover_axes = axes.normalized().unwrap();
+            m.step(&world, &r15(), &params(), &cmd, DT, &mut vec![]);
+            for i in 0..3 {
+                assert!((m.velocity[i] - expected[i]).abs() < 1e-8, "{axes:?}: {:?}", m.velocity);
+            }
+        }
     }
 
     #[test]

@@ -176,8 +176,10 @@ pub(super) fn set(lua: &Lua, ctx: &WorldRef, id: &str, value: Value) -> mlua::Re
     Ok(true)
 }
 
+use crate::humanoid_motion::MoverAxes;
+type MoverTarget = ([f64; 3], MoverAxes);
 #[derive(Clone, Default)]
-struct MoverState(Rc<RefCell<HashMap<usize, (String, Option<[f64; 3]>)>>>);
+struct MoverState(Rc<RefCell<HashMap<usize, (String, Option<MoverTarget>)>>>);
 
 fn json_positive_scalar(v: &Json) -> bool {
     if let Some(n) = v.as_f64() {
@@ -228,7 +230,7 @@ fn active_character_mover_velocity(
     ctx: &WorldRef,
     character: &str,
     root: &str,
-) -> Option<[f64; 3]> {
+) -> Option<MoverTarget> {
     {
         let w = ctx.borrow();
         // Usually there are none: the per-class "first live" cache survives
@@ -317,7 +319,7 @@ fn active_character_mover_velocity(
             .and_then(|v| json_finite_vec3(&v))
             .or(Some([0.0; 3]))
         {
-            return Some(vel);
+            return Some((vel, MoverAxes::Full));
         }
     }
 
@@ -372,7 +374,8 @@ pub(super) fn sync_movers(lua: &Lua, ctx: &WorldRef, strict_queue: bool) -> mlua
             "root_id": root,
             "player_id": player,
             "character_id": character,
-            "velocity": desired,
+            "velocity": desired.map(|(v, _)| v),
+            "mover_axes": desired.map(|(_, axes)| axes),
         }),
     )?;
 
