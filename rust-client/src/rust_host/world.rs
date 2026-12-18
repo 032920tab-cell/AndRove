@@ -4992,7 +4992,7 @@ pub fn get_property(ctx: &WorldRef, id: &str, key: &str) -> mlua::Result<Json> {
     get_property_from_world(&ctx.borrow(), id, key)
 }
 
-fn face_channel(key: &str) -> bool {
+pub(super) fn face_channel(key: &str) -> bool {
     super::reflection::property("FaceControls", key)
         .is_some_and(|(class, property)| class.name == "FaceControls" && property.type_name == "float")
 }

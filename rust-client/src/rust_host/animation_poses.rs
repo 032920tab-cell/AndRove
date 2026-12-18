@@ -229,7 +229,7 @@ fn rig(
         else {
             continue;
         };
-        if class == "FaceControls" {
+        if world::class_is_a_pub(&class, "FaceControls") {
             let Some(parent) = parent else { continue };
             let Some(parent_name) = ctx
                 .borrow()
@@ -897,7 +897,7 @@ fn plan(ctx: &WorldRef, store: &Store) -> mlua::Result<Plan> {
                 if work > 65_536 {
                     return Err(err("animation frame exceeds 65536 channel evaluations"));
                 }
-                if faces.is_empty() {
+                if faces.is_empty() || !channel.binds_face_float {
                     continue;
                 }
                 let property = channel.path.last().unwrap();

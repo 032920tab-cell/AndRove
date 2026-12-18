@@ -415,11 +415,15 @@ pub(super) struct NumberChannel {
     // A channel's property name is shared with the mix and ownership
     // tables on every frame, even when the control value is constant.
     pub path: Box<[Rc<str>]>,
+    pub binds_face_float: bool,
     keys: NumberKeys,
 }
 impl NumberChannel {
     fn new(path: Vec<String>, keys: NumberKeys) -> Self {
-        Self { path: path.into_iter().map(Rc::from).collect(), keys }
+        // Keep unknown channels editable, but never use their names as
+        // arbitrary instance properties. Cold clips use this constructor too.
+        let binds_face_float = path.last().is_some_and(|key| crate::rust_host::world::face_channel(key));
+        Self { path: path.into_iter().map(Rc::from).collect(), binds_face_float, keys }
     }
 }
 struct NumberKey {

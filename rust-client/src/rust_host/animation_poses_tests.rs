@@ -3458,6 +3458,60 @@ fn steady_face_channels_respect_external_edits_and_release_only_their_values() {
 }
 
 #[test]
+fn unbound_facial_keys_do_not_block_other_channels_or_animate_instance_fields() {
+    let (lua, ctx) = setup();
+    let mut value = clip(4.);
+    for frame in value["keyframes"].as_array_mut().unwrap() {
+        frame["number_poses"] = json!([
+            {"path":["Head","FaceControls","JawDrop"],"value":0.75},
+            {"path":["Head","FaceControls","UnknownMuscle"],"value":0.5},
+            {"path":["Head","FaceControls","Name"],"value":0.25}
+        ]);
+    }
+    complete(&lua, "test", value);
+    lua.load(r#"
+        head=Instance.new("MeshPart",rig);head.Name="Head"
+        face=Instance.new("FaceControls",head);face.Name="Expression"
+        track:Play(0,1,0);track.TimePosition=1
+    "#).exec().unwrap();
+    step(&lua, &ctx, 0.);
+    lua.load(r#"
+        assert(face.Name=="Expression" and face.JawDrop==.75 and joint.Transform.X==2)
+        assert(not pcall(function() return face.UnknownMuscle end))
+        track:Stop(0)
+    "#).exec().unwrap();
+    step(&lua, &ctx, 0.);
+    lua.load("assert(face.JawDrop==0 and joint.Transform.X==0)").exec().unwrap();
+}
+
+#[test]
+fn inherited_facial_channels_play_on_custom_face_controls() {
+    let (lua, ctx) = setup();
+    let mut value = clip(4.);
+    for frame in value["keyframes"].as_array_mut().unwrap() {
+        frame["number_poses"] = json!([{"path":["Head","FaceControls","JawLeft"],"value":0.5}]);
+    }
+    complete(&lua, "test", value);
+    world::apply_delta_with_lua(&lua, &ctx, &json!({
+        "version":1,"delta":true,"sequence":2,"actions":[
+            {"sequence":1,"kind":"create","node":{"id":"head","name":"Head","class_name":"MeshPart","parent":"workspace"}},
+            {"sequence":2,"kind":"create","node":{"id":"custom","name":"Expression","class_name":"CustomFaceControls",
+                "parent":"head","properties":{"JawLeft":0.}}}
+        ]
+    }), None).unwrap();
+    lua.load(r#"
+        head=workspace.Head;head.Parent=rig
+        face=head.Expression
+        assert(track:GetTargetInstance("FaceControls")==face)
+        track:Play(0,1,0)
+    "#).exec().unwrap();
+    step(&lua, &ctx, 0.);
+    lua.load("assert(face.JawLeft==.5);track:Stop(0)").exec().unwrap();
+    step(&lua, &ctx, 0.);
+    lua.load("assert(face.JawLeft==0)").exec().unwrap();
+}
+
+#[test]
 fn face_target_changes_redirect_only_numeric_channels() {
     let (lua, ctx) = setup();
     let mut value = clip(4.);
