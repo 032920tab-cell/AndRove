@@ -2132,6 +2132,29 @@ fn vertical_cuts(
 }
 
 #[test]
+fn sampled_box_spin_distinguishes_disconnected_water_with_identical_centroids() {
+    let sample = |tanks: &[Tank]| stratified(None, None, tanks, [-1.; 3], [2.; 3],
+        None, None, None, Some([1., 0., 0.]), None);
+    let diagonal = sample(&[
+        ([-0.75, -0.75, -0.25], [-0.25, -0.25, 0.25]),
+        ([0.25, 0.25, -0.25], [0.75, 0.75, 0.25]),
+    ]);
+    let layers = sample(&[
+        ([-0.25, -1., -0.25], [0.25, -0.5, 0.25]),
+        ([-0.25, 0.5, -0.25], [0.25, 1., 0.25]),
+    ]);
+    for (wet, offset, cross) in [(diagonal, 0.5, -0.25), (layers, 0.75, 0.)] {
+        assert_eq!(wet.fraction, 1. / 32.);
+        assert_eq!(wet.center, [0.; 3]);
+        // Each half-stud cube contributes 1/24 about its own X axis.
+        let load = wet.spin_load.expect("missing sampled angular momentum");
+        assert!((load[0] - (1. / 24. + offset * offset)).abs() < 1e-12);
+        assert!((load[1] - cross).abs() < 1e-12);
+        assert!(load[2].abs() < 1e-12);
+    }
+}
+
+#[test]
 fn sampled_sphere_clips_dry_corners_and_integrates_wet_octants() {
     let sample = |low| stratified(None, None, &[(low, [1.; 3])], [-1.; 3], [2.; 3],
         Some(([0.; 3], 1.)), None, None, Some([1., 0., 0.]), None);
@@ -2233,6 +2256,10 @@ fn stratified(
     let (cuts, count) = slices.unwrap_or(([0.; N + 1], N));
     // Retain cells only when the bounding box is not the solid itself.
     let clip = sphere.is_some() || cylinder_axis.is_some() || oriented.is_some() || mesh.is_some();
+    let box_spin = omega.filter(|_| !clip);
+    let mut load = [0.; 3];
+    let vx = (size[0] / N as f64).powi(2) / 12.;
+    let vz = (size[2] / N as f64).powi(2) / 12.;
     let mut slabs = Vec::new();
     let edge = |axis: usize, i: usize| min[axis] + size[axis] * (i as f64 / N as f64);
     let mut depth = 0.;
@@ -2307,10 +2334,19 @@ fn stratified(
                         1.,
                     ));
                 }
-                depth += height;
-                for (i, value) in [x, mid, z].into_iter().enumerate() {
-                    center[i] += (value - origin[i]) * height;
+                let offset = sub3([x, mid, z], origin);
+                if let Some(w) = box_spin {
+                    // Equal horizontal areas cancel on normalization. Include
+                    // each sample's own inertia as well as its offset.
+                    let [dx, dy, dz] = offset;
+                    let sample = disk_load(w, [
+                        dx * dx + vx, dy * dy + height * height / 12., dz * dz + vz,
+                        dx * dy, dx * dz, dy * dz,
+                    ]);
+                    load = add3(load, scale3(sample, height));
                 }
+                depth += height;
+                center = add3(center, scale3(offset, height));
             }
         }
     }
@@ -2319,7 +2355,7 @@ fn stratified(
     }
     let scale = 1. / (size[1] * (N * N) as f64);
     let mut wet = Immersion {
-        spin_load: None,
+        spin_load: box_spin.map(|w| center_load(w, load, center, depth)),
         clip_plane: None,
         shape_clipped: false,
         fraction: (depth * scale).min(1.),
