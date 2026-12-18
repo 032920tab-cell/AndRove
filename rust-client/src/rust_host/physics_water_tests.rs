@@ -1021,6 +1021,31 @@ fn sloping_water_shell_local_buoyancy_and_sensor() {
         [1.,9.,z],[3.,11.,z+2.],false).fraction;
     assert_eq!(sample(1.),0.);
     assert!((sample(-3.)-1.).abs()<1e-10);
+    lua.load(format!("{SETUP}\n{}",r#"
+        local r=Region3.new(v(-4,8,-4),v(4,16,0))
+        local m,o=t:ReadVoxels(r,4)
+        local c=t:ReadVoxelChannels(r,4,{"LiquidOccupancy"})
+        for x,row in ipairs({{.5,0},{1,.5}}) do
+            for y,f in ipairs(row) do
+                assert(m[x][y][1]==(f>0 and Enum.Material.Water or Enum.Material.Air))
+                near(o[x][y][1],f,.003)
+                near(c.LiquidOccupancy[x][y][1],f,.003)
+            end
+        end
+        assert(t:CountCells()==6,t:CountCells())
+        local vi=Vector3int16.new
+        local saved=t:CopyRegion(Region3int16.new(vi(-1,2,-1),vi(1,4,0)))
+        t:FillBlock(cf(2,10,2),v(4,4,4),Enum.Material.Air)
+        assert(t:CountCells()==5,t:CountCells())
+        t:PasteRegion(saved,vi(4,2,-1),true)
+        assert(t:CountCells()==8,t:CountCells())
+        local _,copy=t:ReadVoxels(Region3.new(v(16,8,-4),v(24,16,0)),4)
+        near(copy[1][1][1],.5,.003)
+        near(copy[2][1][1],1)
+        near(copy[2][2][1],.5,.003)
+    "#)).exec().unwrap();
+    assert_eq!(sample(1.),0.);
+    assert!((sample(-3.)-1.).abs()<1e-10);
 }
 
 #[test]

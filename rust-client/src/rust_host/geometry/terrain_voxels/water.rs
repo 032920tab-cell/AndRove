@@ -157,6 +157,7 @@ pub(crate) struct PoolMesh {
     high: [f64;3],
     faces: Vec<[[f64;3];3]>,
     winding: f64,
+    drained: Vec<[i32;3]>,
     index: Vec<PoolBranch>,
 }
 
@@ -236,7 +237,19 @@ impl PoolMesh {
         if faces.len() > PoolBranch::LEAF {
             PoolBranch::build(&mut index, &mut faces, 0);
         }
-        Some(Self { low, high, faces, index, winding: signed_volume.signum() })
+        Some(Self { low, high, faces, index, winding: signed_volume.signum(), drained: Vec::new() })
+    }
+
+    fn cell(&self, pos: [i32;3]) -> Option<Voxel> {
+        if self.drained.binary_search(&pos).is_ok() { return None; }
+        let lo = pos.map(|v| f64::from(v)*CELL_SIZE);
+        water_cell(self.columns::<false>(lo,lo.map(|v| v+CELL_SIZE)).volume)
+    }
+
+    fn drains(&self, lo: [i32;3], hi: [i32;3]) -> impl Iterator<Item=[i32;3]> + '_ {
+        let start = self.drained.partition_point(|p| p[0]<lo[0]);
+        self.drained[start..].iter().copied().take_while(move |p| p[0]<=hi[0])
+            .filter(move |p| (1..3).all(|i| p[i]>=lo[i] && p[i]<=hi[i]))
     }
 
     // Only use the cap formula when all boundaries in the padded query
@@ -437,7 +450,14 @@ fn pool(ctx: &WorldRef, id: &str) -> Option<Pool> {
             if let Some(boxes) = shell_tanks(&shell) {
                 Some(Pool::Boxes(boxes.into()))
             } else {
-                PoolMesh::from_shell(&shell).map(|mesh| Pool::Shell(mesh.into()))
+                let mut mesh = PoolMesh::from_shell(&shell)?;
+                if let Some(cells) = data.get("__DrainedWaterCells").and_then(Json::as_array) {
+                    mesh.drained = cells.iter().take(MAX_TERRAIN_CELLS)
+                        .filter_map(|p| serde_json::from_value(p.clone()).ok()).collect();
+                    mesh.drained.sort_unstable();
+                    mesh.drained.dedup();
+                }
+                Some(Pool::Shell(mesh.into()))
             }
         });
         *slot.borrow_mut() = Some((w.uid, id.to_owned(), rev, boxes.clone()));
@@ -563,9 +583,12 @@ pub(super) fn reader<'a>(
     ctx: &WorldRef, w: &'a world::World, id: &str, grid: Option<&'a TerrainGrid>,
 ) -> impl Fn([i32;3]) -> Option<Voxel> + 'a {
     let source = Snapshot::read(w, id);
-    let pools = if source.is_none() { tanks(ctx,id) } else { None };
+    let pools = if source.is_none() { pool(ctx,id) } else { None };
     move |cell| snapshot::lookup(grid,source.as_ref(),cell).or_else(|| {
-        water_cell(pools.as_ref()?.iter().map(|&tank| overlap(tank,cell)).sum())
+        match pools.as_ref()? {
+            Pool::Boxes(boxes) => water_cell(boxes.iter().map(|&tank| overlap(tank,cell)).sum()),
+            Pool::Shell(shell) => shell.cell(cell),
+        }
     })
 }
 
@@ -573,7 +596,15 @@ pub(super) fn visit_pools(
     ctx: &WorldRef, id: &str, grid: Option<&TerrainGrid>, min: [i32;3], max: [i32;3],
     mut emit: impl FnMut([i32;3],Voxel) -> mlua::Result<()>,
 ) -> mlua::Result<()> {
-    let Some(pools) = tanks(ctx,id) else { return Ok(()) };
+    let Some(source) = pool(ctx,id) else { return Ok(()) };
+    let bounds;
+    let pools: &[Tank] = match &source {
+        Pool::Boxes(boxes) => boxes,
+        Pool::Shell(shell) => {
+            bounds = [(shell.low,shell.high)];
+            &bounds
+        }
+    };
     let mut partial = HashMap::new();
     let mut budget = snapshot::MAX_INTERSECTIONS;
     for &(a,b) in pools.iter() {
@@ -589,6 +620,14 @@ pub(super) fn visit_pools(
                 for z in zs.clone() {
                     let pos = [x,y,z];
                     if grid.is_some_and(|g| g.cells.contains_key(&pos)) { continue; }
+                    if let Pool::Shell(shell) = &source {
+                        let lo = pos.map(|v| f64::from(v)*CELL_SIZE);
+                        let faces = shell.candidates(lo,lo.map(|v| v+CELL_SIZE)).count();
+                        budget = budget.checked_sub(faces as u64)
+                            .ok_or_else(||err("Terrain snapshot expansion limit exceeded"))?;
+                        if let Some(voxel) = shell.cell(pos) { emit(pos,voxel)?; }
+                        continue;
+                    }
                     let volume = overlap((a,b),pos);
                     if volume == CELL_SIZE.powi(3) {
                         emit(pos,Voxel::new(MATERIAL_WATER,255))?;
@@ -609,18 +648,52 @@ pub(super) fn visit_pools(
 }
 
 pub(super) fn mesh_present(ctx: &WorldRef, id: &str) -> bool {
-    tanks(ctx, id).is_some()
+    pool(ctx, id).is_some()
 }
 
 pub(super) fn mesh_overlaps(ctx: &WorldRef, id: &str, min: [i32;3], max: [i32;3]) -> bool {
-    tanks(ctx,id).is_some_and(|boxes| boxes.iter().any(|(low,high)| {
+    let intersects = |(low,high): &Tank| {
         (0..3).all(|i| low[i] < f64::from(max[i])*CELL_SIZE && high[i] > f64::from(min[i])*CELL_SIZE)
-    }))
+    };
+    match pool(ctx,id) {
+        Some(Pool::Boxes(boxes)) => boxes.iter().any(intersects),
+        Some(Pool::Shell(shell)) => intersects(&(shell.low,shell.high)),
+        None => false,
+    }
 }
 
 pub(super) fn prepare_edit(
     ctx: &WorldRef, id: &str, edits: impl ExactSizeIterator<Item = ([i32; 3], Voxel)> + Clone,
 ) -> mlua::Result<bool> {
+    if let Some(Pool::Shell(shell)) = pool(ctx,id) {
+        // Air edits have no sparse voxel. Retain their footprint with the
+        // local geometry override so removing a rock doesn't refill a lake.
+        let occupied = |v: Voxel| v.material != MATERIAL_AIR && v.occupancy != 0;
+        let mut drained = shell.drained.clone();
+        for (pos,v) in edits.clone() {
+            if !occupied(v) && shell.cell(pos).is_some() { drained.push(pos); }
+        }
+        if drained.len() != shell.drained.len() {
+            drained.sort_unstable();
+            drained.dedup();
+            let count = with_grid(ctx,id,|grid| {
+                let mut n = grid.map_or(0,TerrainGrid::len);
+                for (pos,v) in edits.clone() {
+                    n -= usize::from(grid.is_some_and(|g| g.cells.contains_key(&pos)));
+                    n += usize::from(occupied(v));
+                }
+                n
+            });
+            if count > MAX_TERRAIN_CELLS || drained.len() > MAX_TERRAIN_CELLS {
+                return Err(err("Terrain sparse voxel cell limit (65536) exceeded"));
+            }
+            let mut data = terrain_geometry(&ctx.borrow(),id)?.into_owned();
+            data["__DrainedWaterCells"] = json!(drained);
+            world::set_engine_property(ctx,id,"CollisionGeometry",data,None)?;
+            ctx.borrow_mut().nodes.note_terrain_edit(id);
+        }
+        return Ok(false);
+    }
     let (data, absorbed) = match editable_pool(ctx, id, edits.clone())? {
         Some(data) => (Some(data), false),
         None => match large::refill(ctx, id, edits.clone()) {
@@ -1254,6 +1327,9 @@ pub(crate) fn sample_bounds(
             cost = cost.min(grid.len() as u64);
         }
         let local_cost = cost;
+        if let Some(Pool::Shell(shell)) = &pool {
+            if shell.drains(lo,hi).next().is_some() { cost += 1; }
+        }
         if let (Some(Pool::Shell(shell)),Some(cut)) = (&pool,primitive_cut) {
             if cost == 0 {
                 let margin = pad.max(1e-9);
@@ -1500,6 +1576,11 @@ pub(crate) fn sample_bounds(
                 }
             };
             accumulate(low,high,1.);
+            for cell in shell.drains(lo,hi) {
+                if grid.is_some_and(|g| g.cells.contains_key(&cell)) { continue; }
+                let a = cell.map(|v| f64::from(v)*CELL_SIZE);
+                accumulate(a,a.map(|v| v+CELL_SIZE),-1.);
+            }
             if let Some(grid) = grid {
                 for_each_cell_in_grid_aabb(grid,low,high,|cell,_| {
                     let a = cell.map(|v| f64::from(v)*CELL_SIZE);
