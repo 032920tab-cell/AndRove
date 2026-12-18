@@ -417,10 +417,10 @@ pub fn worker(target: Target, options: Options) -> Result<(), String> {
         let rss = ram_budget.sample_process();
         peak = peak.max(rss.unwrap_or(0));
         let mut sample = control.telemetry();
+        sample["elapsed_seconds"] = json!(start.elapsed().as_secs_f64());
         if let Some(message) = loading.observe(&sample) {
             control.emit(json!({"kind":"notice","message":message}));
         }
-        sample["elapsed_seconds"] = json!(start.elapsed().as_secs_f64());
         sample["rss_bytes"] = json!(rss);
         sample["peak_sampled_rss_bytes"] = json!(peak);
         sample["ram_budget_bytes"] = json!(ram_budget.limit_bytes());
@@ -728,25 +728,60 @@ struct LoadNotice {
     last: Option<&'static str>,
     elapsed: f64,
     was_ready: bool,
+    last_heartbeat: Option<f64>,
+    stale_reported: bool,
+    wait_phase: Option<&'static str>,
+    wait_since: f64,
 }
 
 #[cfg(any(feature = "embedded-worker", test))]
 impl LoadNotice {
     fn observe(&mut self, sample: &Value) -> Option<&'static str> {
+        let allocation_seq = sample["allocation_seq"].as_u64();
+        let wall = sample["elapsed_seconds"].as_f64();
         if sample["phase"] != "connected" {
-            *self = Self::default();
+            let (phase, message) = match sample["phase"].as_str() {
+                Some("authenticating") => ("authenticating", "Still waiting for sign-in to finish."),
+                Some("allocating") => ("allocating", "Still waiting for a game server assignment."),
+                Some("connecting") => ("connecting", "Server assigned. Waiting for the connection to open."),
+                Some("teleporting") => ("teleporting", "Waiting for the next game server."),
+                _ => {
+                    *self = Self::default();
+                    return None;
+                }
+            };
+            let now = wall?;
+            if self.wait_phase != Some(phase) || self.allocation_seq != allocation_seq || now < self.wait_since {
+                *self = Self { wait_phase: Some(phase), wait_since: now, allocation_seq, ..Self::default() };
+            }
+            if now - self.wait_since >= 10. && self.last.is_none() {
+                self.last = Some(message);
+                return Some(message);
+            }
             return None;
         }
         let seconds = sample["connected_seconds"].as_f64()?;
         // Short teleports can skip the intermediate phase between samples.
-        let allocation_seq = sample["allocation_seq"].as_u64();
-        if seconds < self.elapsed || self.allocation_seq != allocation_seq {
+        if self.wait_phase.is_some() || seconds < self.elapsed || self.allocation_seq != allocation_seq {
             *self = Self::default();
         }
         self.allocation_seq = allocation_seq;
+        // The network loop supplies connected_seconds. A blocked loop cannot
+        // advance its own timeout, so measure silence in the worker instead.
+        if self.elapsed != seconds || self.last_heartbeat.is_none() {
+            self.last_heartbeat = wall;
+            self.stale_reported = false;
+        }
         self.elapsed = seconds;
         self.was_ready |= sample["luau_ready"] == true;
-        if seconds < 10. || self.was_ready {
+        if self.was_ready {
+            return None;
+        }
+        if matches!((wall, self.last_heartbeat), (Some(now), Some(last)) if now - last >= 10.) {
+            return (!std::mem::replace(&mut self.stale_reported, true))
+                .then_some("No connection update for 10 seconds. The displayed loading stage may be stale.");
+        }
+        if seconds < 10. {
             return None;
         }
         let progress = &sample["load_progress"];
@@ -854,6 +889,38 @@ mod tests {
         assert_eq!(notice["reason"], "é".repeat(600));
         assert!(notice.get("extra").is_none());
         assert_eq!(public["error"], "connection closed");
+    }
+
+    #[test]
+    fn worker_clock_detects_stalled_loading_without_repeating_or_crossing_allocations() {
+        let mut loading = LoadNotice::default();
+        let sample = |wall, connected, seq, ready| json!({
+            "phase":"connected", "elapsed_seconds":wall, "connected_seconds":connected,
+            "allocation_seq":seq, "luau_ready":ready, "load_stage":"world"
+        });
+        assert!(loading.observe(&sample(5, 1, 0, false)).is_none());
+        assert!(loading.observe(&sample(14, 1, 0, false)).is_none());
+        assert!(loading.observe(&sample(15, 1, 0, false)).unwrap().contains("stale"));
+        assert!(loading.observe(&sample(30, 1, 0, false)).is_none());
+        assert!(loading.observe(&sample(31, 2, 0, false)).is_none());
+        assert!(loading.observe(&sample(41, 2, 1, false)).is_none());
+        assert!(loading.observe(&sample(51, 2, 1, false)).unwrap().contains("stale"));
+        assert!(loading.observe(&sample(52, 3, 1, true)).is_none());
+        assert!(loading.observe(&sample(72, 3, 1, true)).is_none());
+    }
+
+    #[test]
+    fn preconnection_notices_use_time_in_each_phase() {
+        let mut loading = LoadNotice::default();
+        let mut wall = 0;
+        for phase in ["authenticating", "allocating", "connecting", "teleporting", "connecting"] {
+            let sample = |seconds| json!({"phase":phase, "elapsed_seconds":seconds});
+            assert!(loading.observe(&sample(wall)).is_none());
+            assert!(loading.observe(&sample(wall + 9)).is_none());
+            assert!(loading.observe(&sample(wall + 10)).is_some());
+            assert!(loading.observe(&sample(wall + 20)).is_none());
+            wall += 21;
+        }
     }
 
     #[test]
