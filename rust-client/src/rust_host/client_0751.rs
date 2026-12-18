@@ -732,7 +732,7 @@ fn prune_followers(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
 
 fn create_path_follower(lua: &Lua, ctx: &WorldRef, _: &str, args: MultiValue) -> mlua::Result<MultiValue> {
     let options = args.front().cloned();
-    let agent = pathfinding::navigation_parameters(options.clone())?;
+    let agent = pathfinding::navigation_parameters(ctx, options.clone())?;
     let auto_generate = match options {
         Some(Value::Table(table)) => table.get::<Option<bool>>("AutoGenerateNavigation")?.unwrap_or(true),
         _ => true,
@@ -885,6 +885,17 @@ fn follower_update(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlu
         let follower = followers.get_mut(id).ok_or_else(|| mlua::Error::RuntimeError("Missing follower".into()))?;
         let previous = follower.position.replace(position);
         let compute = follower.destination.filter(|_| auto_generate).and_then(|destination| {
+            match follower.agent.refresh_configuration(ctx) {
+                Ok(true) => follower.checked = None,
+                Ok(false) => {}
+                Err(_) => {
+                    follower.checked = None;
+                    follower.link_start = None;
+                    follower.waypoints = Rc::default();
+                    follower.index = 0;
+                    return None;
+                }
+            }
             // Share one change cursor across followers, separate from Path
             // signal delivery so Update cannot consume Blocked notifications.
             let monitor = navigation_monitor.get_or_insert_with(Default::default);
@@ -2780,6 +2791,45 @@ mod tests {
             expect("Waiting")
             f.AutoGenerateNavigation = true
             expect("TraversingPath")
+        "#).exec().unwrap();
+    }
+
+    #[test]
+    fn navigation_mesh_dimensions_and_step_height_drive_routes() {
+        let (lua, _) = setup();
+        lua.load(r#"
+            local nav = game:GetService("NavigationService")
+            local function part(size, position)
+                local p = Instance.new("Part", workspace)
+                p.Anchored, p.Size, p.Position = true, size, position
+            end
+            part(Vector3.new(60,1,60), Vector3.new(0,-.5,0))
+            part(Vector3.new(12,2,7), Vector3.new(0,1,0))
+            local cfg = Instance.new("NavigationMeshConfiguration")
+            local options = {NavigationMeshConfiguration=cfg, AgentCanJump=false}
+            local start, goal = Vector3.new(0,0,15), Vector3.new(0,2,0)
+            local f = nav:CreatePathFollower(options)
+            f:SetDestination(goal)
+            local function expect(ok)
+                local route = nav:FindPathAsync(start, goal, options)
+                assert((route.status == Enum.PathStatus.Success) == ok, route.status.Name)
+                f:Update(start)
+                assert((f.Status.Name == "TraversingPath") == ok, f.Status.Name)
+            end
+            expect(true)
+            cfg.AgentMaxStepHeight = 1
+            expect(false)
+            cfg.AgentMaxStepHeight = 2
+            expect(true)
+            part(Vector3.new(60,1,60), Vector3.new(0,8.5,0))
+            cfg.AgentHeight = 7
+            expect(false)
+            cfg.AgentHeight = 5
+            expect(true)
+            assert(not pcall(function() nav:CreatePathFollower({NavigationMeshConfiguration=workspace}) end))
+            cfg:Destroy()
+            f:Update(start)
+            assert(f.Status.Name == "Failed" and not f:GetNextPosition())
         "#).exec().unwrap();
     }
 

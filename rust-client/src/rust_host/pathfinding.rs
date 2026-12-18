@@ -111,6 +111,8 @@ impl PathStatusKind {
 pub(crate) struct AgentParameters {
     radius: f64,
     pub(super) height: f64,
+    max_step: f64,
+    configuration: Option<Rc<str>>,
     can_jump: bool,
     can_climb: bool,
     navigation_links: bool,
@@ -124,6 +126,8 @@ impl Default for AgentParameters {
         Self {
             radius: 2.0,
             height: 5.0,
+            max_step: MAX_STEP_UP,
+            configuration: None,
             can_jump: true,
             can_climb: false,
             navigation_links: false,
@@ -3068,7 +3072,8 @@ fn check_walk_step(
     p2: [f64; 3],
 ) -> bool {
     let dy = p2[1] - p1[1];
-    if dy > STEP_CLIMB + 1e-4 || dy < -MAX_SAFE_DROP {
+    let rise = STEP_CLIMB.max(params.max_step);
+    if dy > rise + 1e-4 || dy < -MAX_SAFE_DROP {
         return false;
     }
     let dist_xz = (p2[0] - p1[0]).hypot(p2[2] - p1[2]);
@@ -3098,26 +3103,26 @@ fn check_walk_step(
             let layers = nav.layers_at(sx, sz, params);
             let supported = (0..layers.len()).any(|li| {
                 let ly = layers[li].y as f64;
-                (ly - interp_y).abs() <= STEP_CLIMB + 0.35
+                (ly - interp_y).abs() <= rise + 0.35
             });
             if !supported {
                 return false;
             }
             // The surface the feet are on here: the highest within a step of
-            // the last one. Rising more than MAX_STEP_UP at once is a ledge
+            // the last one. Rising more than the configured step is a ledge
             // to jump onto, not a step.
             let here = (0..layers.len())
                 .map(|li| layers[li].y as f64)
-                .filter(|ly| *ly <= support + STEP_CLIMB + 0.35)
+                .filter(|ly| *ly <= support + rise + 0.35)
                 .fold(f64::NEG_INFINITY, f64::max);
             if here.is_finite() {
-                if here - support > MAX_STEP_UP {
+                if here - support > params.max_step {
                     return false;
                 }
                 support = here;
             }
         }
-        p2[1] - support <= MAX_STEP_UP
+        p2[1] - support <= params.max_step
     } else {
         // Safe ledge drop-down (`-48 <= dy < -2.5`): translate horizontally at `p1.y` then drop at `p2`.
         for i in 1..=samples {
@@ -3267,8 +3272,40 @@ pub(crate) struct NavigationWaypoint {
     pub label: String,
 }
 
-pub(crate) fn navigation_parameters(options: Option<Value>) -> mlua::Result<AgentParameters> {
+impl AgentParameters {
+    pub(super) fn refresh_configuration(&mut self, ctx: &WorldRef) -> mlua::Result<bool> {
+        let Some(id) = self.configuration.as_deref() else { return Ok(false) };
+        let w = ctx.borrow();
+        let class = "NavigationMeshConfiguration";
+        if w.nodes.live_class_name(id) != Some(class) {
+            return Err(err("NavigationMeshConfiguration is no longer available"));
+        }
+        let number = |key: &str, limit: f64, zero: bool| {
+            read_prop_non_materializing(&w, id, class, key)
+                .and_then(|v| v.as_f64())
+                .filter(|&v| (v > 0. || (zero && v == 0.)) && v <= limit)
+                .ok_or_else(|| err(format!("Invalid NavigationMeshConfiguration.{key}")))
+        };
+        let dimensions = (number("AgentRadius", 128., false)?, number("AgentHeight", 256., false)?,
+            number("AgentMaxStepHeight", 256., true)?);
+        let changed = dimensions != (self.radius, self.height, self.max_step);
+        (self.radius, self.height, self.max_step) = dimensions;
+        Ok(changed)
+    }
+}
+
+pub(crate) fn navigation_parameters(ctx: &WorldRef, options: Option<Value>) -> mlua::Result<AgentParameters> {
+    let config = match &options {
+        Some(Value::Table(t)) => t.get::<Value>("NavigationMeshConfiguration")?,
+        _ => Value::Nil,
+    };
     let mut params = parse_agent_parameters(options)?;
+    if !config.is_nil() {
+        let id = world::instance_id(&config).filter(|_| world::instance_belongs_to(&config, ctx))
+            .ok_or_else(|| err("Expected a NavigationMeshConfiguration"))?;
+        params.configuration = Some(id.into());
+        params.refresh_configuration(ctx)?;
+    }
     params.navigation_links = true;
     Ok(params)
 }
@@ -4383,7 +4420,7 @@ fn navigation_project_method(
     args: MultiValue,
 ) -> mlua::Result<MultiValue> {
     let position = read_vec3(args.front().unwrap_or(&Value::Nil), "position")?;
-    let params = navigation_parameters(args.get(1).cloned())?;
+    let params = navigation_parameters(ctx, args.get(1).cloned())?;
     let Some(position) = navigation_project(ctx, &params, position) else {
         return Ok(MultiValue::from_vec(vec![Value::Nil]));
     };
@@ -4401,7 +4438,7 @@ fn navigation_find_path_method(
 ) -> mlua::Result<MultiValue> {
     let start = read_vec3(args.front().unwrap_or(&Value::Nil), "start")?;
     let finish = read_vec3(args.get(1).unwrap_or(&Value::Nil), "destination")?;
-    let params = navigation_parameters(args.get(2).cloned())?;
+    let params = navigation_parameters(ctx, args.get(2).cloned())?;
     let (status, computed) = navigation_compute(ctx, &params, start, finish);
     let waypoints = lua.create_table_with_capacity(computed.len(), 0)?;
     for (index, waypoint) in computed.into_iter().enumerate() {
