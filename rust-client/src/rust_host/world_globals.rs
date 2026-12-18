@@ -8,7 +8,7 @@ use std::{
     rc::{Rc, Weak},
 };
 
-pub(super) const SNAPSHOT_ROOT: &str = "__world_snapshot_datamodel__";
+pub(in crate::rust_host) const SNAPSHOT_ROOT: &str = "__world_snapshot_datamodel__";
 
 struct Root {
     owner: Weak<RefCell<World>>,
@@ -34,7 +34,7 @@ pub(super) fn root_changed(lua: &Lua, ctx: &WorldRef) -> bool {
     }
 }
 
-pub(super) fn preferred_game(world: &World) -> Option<String> {
+pub(in crate::rust_host) fn preferred_game(world: &World) -> Option<String> {
     if world.nodes.class_count(&["DataModel"]) <= 1 {
         return world.nodes.first_live_id_of_class("DataModel");
     }

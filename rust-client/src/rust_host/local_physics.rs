@@ -2375,8 +2375,7 @@ fn harvest_activity(
         state.initial_scan_done = true;
         let has_projected_root = {
             let w = ctx.borrow();
-            w.nodes
-                .first_live_id_of_class("DataModel")
+            world::preferred_game(&w)
                 .is_some_and(|dm| w.nodes.projected(&dm).is_some())
         };
         if !has_projected_root && node_count <= 4_096 {

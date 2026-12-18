@@ -967,7 +967,7 @@ fn is_in_datamodel_with_root(world: &world::World, id: &str, root: &str) -> bool
 
 fn is_in_datamodel(ctx: &WorldRef, id: &str) -> bool {
     let world = ctx.borrow();
-    let Some(root) = world.nodes.first_live_id_of_class("DataModel") else {
+    let Some(root) = world::preferred_game(&world) else {
         return false;
     };
     is_in_datamodel_with_root(&world, id, &root)
@@ -1157,7 +1157,7 @@ fn collection_method(
                 match cached {
                     Some(ids) => ids,
                     None => {
-                        let ids: Rc<[String]> = if let Some(root) = world.nodes.first_live_id_of_class("DataModel") {
+                        let ids: Rc<[String]> = if let Some(root) = world::preferred_game(&world) {
                             world
                                 .nodes
                                 .live_ids_with_tag(&tag)
@@ -1195,7 +1195,7 @@ fn collection_method(
             let tags: BTreeSet<String> = {
                 let world = ctx.borrow();
                 let mut collected = BTreeSet::new();
-                if let Some(root) = world.nodes.first_live_id_of_class("DataModel") {
+                if let Some(root) = world::preferred_game(&world) {
                     world.nodes.visit_live_tags(|id, tags| {
                         if is_in_datamodel_with_root(&world, id, &root) {
                             collected.extend(tags.iter().cloned());
@@ -3774,7 +3774,7 @@ fn ensure_local_service_node(ctx: &WorldRef, class: &str) -> Option<String> {
         world.services.insert(class.to_owned(), existing.clone());
         return Some(existing);
     }
-    let game_id = world.nodes.first_live_id_of_class("DataModel")?;
+    let game_id = world::preferred_game(&world)?;
     let id = format!("local:service:{class}");
     let properties = serde_json::Map::from_iter([("Archivable".to_owned(), json!(true))]);
     let node = world::Node {

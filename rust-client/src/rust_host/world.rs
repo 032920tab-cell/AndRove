@@ -58,6 +58,7 @@ mod world_data;
 pub use world_data::NodeData;
 #[path = "world_globals.rs"]
 mod world_globals;
+pub(super) use world_globals::{preferred_game, SNAPSHOT_ROOT};
 
 pub type WorldRef = Rc<RefCell<World>>;
 type InstanceHandleWaiters = Rc<RefCell<InstanceHandleWaitState>>;

@@ -176,7 +176,7 @@ fn lazy_under(
 }
 
 fn root(ctx: &WorldRef) -> Option<String> {
-    ctx.borrow().nodes.first_live_id_of_class("DataModel")
+    world::preferred_game(&ctx.borrow())
 }
 /// The ids from `id` up to the top of its ancestry (itself first), with the overlay.
 fn chain(ctx: &WorldRef, parents: &HashMap<String, Option<String>>, id: &str) -> Vec<String> {
@@ -262,9 +262,10 @@ pub(super) fn prepare_received(
     {
         return receipt;
     }
-    let Some(root) = root(ctx) else {
+    let Some(original_root) = root(ctx) else {
         return receipt;
     };
+    let mut root = original_root.as_str();
     // Tags as the world had them before this batch.
     let world_tags = |id: &str| world_tags_of(ctx, id);
     // Tag changes made by earlier actions of this batch (an empty list: no tags).
@@ -313,7 +314,9 @@ pub(super) fn prepare_received(
             continue;
         }
         let reparents = matches!(kind, Some("set" | "set_property")) && parent_field(action).is_some();
-        let needs_full = matches!(kind, Some("remove" | "destroy"))
+        let replaces_root = kind == Some("create") && root == world::SNAPSHOT_ROOT
+            && action["node"]["class_name"] == "DataModel" && id != root;
+        let needs_full = replaces_root || matches!(kind, Some("remove" | "destroy"))
             || reparents
             || (kind == Some("create")
                 && (ctx.borrow().nodes.contains_key(&id) || orphan_parents.contains(&id)));
@@ -350,7 +353,7 @@ pub(super) fn prepare_received(
                 return tags;
             }
             let tags = world_tags(candidate);
-            if tags.is_empty() || candidate == root || !under(ctx, &HashMap::new(), candidate, &root) {
+            if tags.is_empty() || candidate == original_root || !under(ctx, &HashMap::new(), candidate, &original_root) {
                 Vec::new()
             } else {
                 tags
@@ -367,6 +370,22 @@ pub(super) fn prepare_received(
         };
         match kind {
             Some("create") => {
+                if replaces_root {
+                    // The old and new trees can both contain tagged descendants,
+                    // including orphans waiting on this root from a prior batch.
+                    for candidate in under_set(&mut index, &mut lazy, &mut full_index, &parents, &overrides, root) {
+                        note(&mut candidates, &mut befores, &mut prior, candidate);
+                    }
+                    root = action["node"]["id"].as_str().unwrap_or(root);
+                    let w = ctx.borrow();
+                    for service in w.services.values() {
+                        if w.nodes.server_owned(service) == Some(false)
+                            && w.nodes.live_parent_str(service).as_deref() == Some(world::SNAPSHOT_ROOT)
+                        {
+                            parents.entry(service.clone()).or_insert_with(|| Some(root.to_owned()));
+                        }
+                    }
+                }
                 for candidate in under_set(&mut index, &mut lazy, &mut full_index, &parents, &overrides, &id) {
                     note(&mut candidates, &mut befores, &mut prior, candidate);
                 }
@@ -501,7 +520,7 @@ pub(super) fn prepare_received(
             let tags_now = tags_of(&overrides, &candidate);
             let now: Vec<String> = if !tags_now.is_empty()
                 && candidate != root
-                && under(ctx, &parents, &candidate, &root)
+                && under(ctx, &parents, &candidate, root)
             {
                 tags_now
             } else {
@@ -577,6 +596,42 @@ mod tests {
     use rove_client_core::{schema::Schema, world::WorldStore};
     use serde_json::json;
     use std::{cell::RefCell, rc::Rc};
+
+    #[test]
+    fn received_root_admits_tagged_children_in_either_order() {
+        for child_first in [false, true] {
+            let ctx = Rc::new(RefCell::new(world::World::from_snapshot(&json!({
+                "version":1,"sequence":0,"services":{"CollectionService":"collection"},
+                "nodes":[{"id":"collection","class_name":"CollectionService","name":"CollectionService"}]
+            }), None).unwrap()));
+            let game = json!({"id":"real","class_name":"DataModel","name":"received"});
+            let part = json!({"id":"p","class_name":"Part","name":"part","parent":"real",
+                "collection_tags_known":true,"collection_tags":["watch"]});
+            let nodes = if child_first { [part, game] } else { [game, part] };
+            let actions = nodes.into_iter().enumerate().map(|(i,node)|
+                json!({"kind":"create","sequence":i+1,"node":node})).collect::<Vec<_>>();
+            let receipt = prepare(&ctx, &actions, Some(0));
+            assert_eq!(receipt.0, HashMap::from([(1, vec![("p".into(),"watch".into(),true)])]));
+        }
+    }
+
+    #[test]
+    fn root_replacement_excludes_old_tags_but_keeps_local_service_children() {
+        let ctx = Rc::new(RefCell::new(world::World::from_snapshot(&json!({
+            "version":1,"sequence":0,"services":{"CollectionService":"collection"},
+            "nodes":[
+                {"id":"collection","class_name":"CollectionService","name":"CollectionService","server_owned":false},
+                {"id":"kept","class_name":"Folder","name":"kept","parent":"collection",
+                    "collection_tags_known":true,"collection_tags":["watch"]},
+                {"id":"old","class_name":"Folder","name":"old","parent":world::SNAPSHOT_ROOT,
+                    "collection_tags_known":true,"collection_tags":["watch"]}
+            ]
+        }), None).unwrap()));
+        let actions = [json!({"kind":"create","sequence":1,"node":{
+            "id":"real","class_name":"DataModel","name":"received"}})];
+        let receipt = prepare(&ctx, &actions, Some(0));
+        assert_eq!(receipt.0, HashMap::from([(0, vec![("old".into(),"watch".into(),false)])]));
+    }
 
     #[test]
     fn membership_planning_keeps_unrelated_shared_records_unmaterialized() {
