@@ -208,8 +208,64 @@ impl Controller {
     }
 }
 
+// A compact local sample of streamed water, never a reference to the
+// mutable packet cache. Corrected paths are clipped against actual slabs.
+#[derive(Debug)]
+pub(super) struct WaterWindow {
+    revision: u64,
+    center: [f64;3],
+    slabs: Vec<([i32;3],[i32;3],[u8;2])>,
+    cells: Option<Box<[[u8;2];343]>>,
+}
+
+impl WaterWindow {
+    fn capture(grid: &crate::save_game::terrain::Liquid, center: [f64;3]) -> Self {
+        let mut slabs = Vec::new();
+        let low = center.map(|v| ((v-12.) / 4.).floor() as i32);
+        let high = center.map(|v| ((v+12.) / 4.).floor() as i32);
+        // Fragmented shores must not turn history into a second terrain cache.
+        let cells = if grid.visit(low, high, 16, |a,b,h| slabs.push((a,b,h))) {
+            None
+        } else {
+            slabs = Vec::new();
+            Some(Box::new(std::array::from_fn(|n| {
+                let p = [n/49,n/7%7,n%7];
+                grid.cell([0,1,2].map(|i| low[i].saturating_add(p[i] as i32))).unwrap_or_default()
+            })))
+        };
+        Self { revision:grid.revision, center, slabs, cells }
+    }
+
+    pub(super) fn sample(&self, p: [f64;3], half: [f64;3]) -> Option<f64> {
+        if (0..3).any(|i| (p[i]-self.center[i]).abs()+half[i] > 12.) { return None; }
+        let volume = |a,b,h| {
+            let (lo,hi) = crate::rust_host::geometry::terrain_voxels::water::slab(a,b,h);
+            (0..3).map(|i| {
+                let extent = hi[i].min(p[i]+half[i]) - lo[i].max(p[i]-half[i]);
+                extent.max(0.) / (2.*half[i])
+            }).product::<f64>()
+        };
+        let mut wet = 0.;
+        if let Some(cells) = &self.cells {
+            let low = self.center.map(|v| ((v-12.) / 4.).floor() as i32);
+            let index = |i:usize,v:f64| ((v/4.).floor() as i32).saturating_sub(low[i]).clamp(0,6) as usize;
+            let [xs,ys,zs] = [0,1,2].map(|i| index(i,p[i]-half[i])..=index(i,p[i]+half[i]));
+            for x in xs { for y in ys.clone() { for z in zs.clone() {
+                let h = cells[x*49+y*7+z];
+                if h[1] <= h[0] { continue; }
+                let cell = [0,1,2].map(|i| low[i].saturating_add([x,y,z][i] as i32));
+                wet += volume(cell,cell,h);
+            }}}
+        } else {
+            for &(a,b,h) in &self.slabs { wet += volume(a,b,h); }
+        }
+        Some(wet.min(1.))
+    }
+}
+
 #[derive(Debug, Default)]
 pub(super) struct Rewind {
+    water: VecDeque<(u32, Option<std::sync::Arc<WaterWindow>>)>,
     step: Option<u32>,
     inputs: VecDeque<RecordedInput>,
     history: VecDeque<Predicted>,
@@ -404,6 +460,7 @@ impl Rewind {
     }
 
     fn clear_history(&mut self) {
+        self.water.clear();
         self.history.clear();
         self.movers.clear();
         self.controllers.clear();
@@ -443,6 +500,9 @@ impl Rewind {
         }
         // Inputs before the oldest kept step are needed only for that step.
         if let Some(oldest) = self.history.front().map(|p| p.step) {
+            while self.water.len() > 1 && ahead(oldest,self.water[1].0) >= 0 {
+                self.water.pop_front();
+            }
             while self.controllers.len() > 1 && ahead(oldest, self.controllers[1].0) >= 0 {
                 self.controllers.pop_front();
             }
@@ -831,8 +891,18 @@ impl Rewind {
                 settings.restore(simulator);
             }
         }
-        let settled = !self.server_grounded(server_step, &pose) && self.on_floor(&pose, simulator.state.half_size[1]);
-        let grounded = settled || self.server_grounded(server_step, &pose);
+        // A swimmer can hold the exact same height without a floor. Neither
+        // that sample nor its predecessor can establish ground by height.
+        let floating = |p: &Predicted| p.motion_state == crate::humanoid_motion::SWIMMING;
+        let was_swimming = !confirmed_teleport && (floating(&self.history[index])
+            || self.last_server.is_some_and(|(step,_,_)| self.history.iter().rev()
+                .find(|p| p.step == step).is_some_and(floating)));
+        let level = self.server_grounded(server_step, &pose);
+        let settled = !was_swimming && !level && self.on_floor(&pose, simulator.state.half_size[1]);
+        let grounded = if was_swimming {
+            self.floor = None;
+            level && Self::has_support(simulator,pose.center,pose.center[1]-simulator.state.half_size[1])
+        } else { settled || level };
         self.observe_block(server_step, &pose, grounded, simulator.walk_speed);
         self.last_server = Some((server_step, pose.center, pose.velocity[1]));
         let mut pose = pose;
@@ -971,9 +1041,13 @@ impl Rewind {
             changes = self.supports.split_off(split);
             support = self.supports.back().and_then(|row| row.1);
         }
+        let mut water_change = self.water.partition_point(|(at,_)| ahead(step_at,*at) >= 0);
         let mut step = step_at;
         while ahead(current, step) > 0 {
             step = step.wrapping_add(1);
+            if self.water.get(water_change).is_some_and(|row| row.0 == step) {
+                water_change += 1;
+            }
             if let Some(&(at, settings)) = self.controllers.get(controller_change) {
                 if at == step {
                     settings.restore(simulator);
@@ -999,7 +1073,12 @@ impl Rewind {
                 support = changes.pop_front().unwrap().1;
             }
             simulator.replay_support = support;
+            if !confirmed_teleport {
+                simulator.replay_water = Some(self.water.get(water_change.wrapping_sub(1))
+                    .and_then(|row| row.1.clone()));
+            }
             let result = self.simulate(simulator, step, transition);
+            simulator.replay_water = None;
             simulator.replay_support = None;
             if let Err(error) = result {
                 live_controller.restore(simulator);
@@ -1140,6 +1219,17 @@ impl Rewind {
         }
         while ahead(target, current) > 0 {
             current = current.wrapping_add(1);
+            let prior = self.water.back().and_then(|row| row.1.as_ref());
+            if let Some(grid) = simulator.streamed_water.as_ref() {
+                let p = simulator.state.center;
+                if prior.is_none_or(|old| old.revision != grid.revision ||
+                    (0..3).any(|i| (p[i]-old.center[i]).abs() > 6.)) {
+                    let window = WaterWindow::capture(grid,p);
+                    self.water.push_back((current,Some(std::sync::Arc::new(window))));
+                }
+            } else if prior.is_some() {
+                self.water.push_back((current,None));
+            }
             self.jumped |= self.simulate(simulator, current, None)?;
             stepped += 1;
         }

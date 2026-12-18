@@ -669,7 +669,7 @@ pub(crate) fn sample(
     sample_bounds(ctx, id, min, max, sensor, None, None, None, None, None)
 }
 
-fn slab(start:[i32;3],end:[i32;3],[base,top]:[u8;2])->([f64;3],[f64;3]) {
+pub(crate) fn slab(start:[i32;3],end:[i32;3],[base,top]:[u8;2])->([f64;3],[f64;3]) {
     let mut a=start.map(|v|f64::from(v)*CELL_SIZE);
     let mut b=end.map(|v|(f64::from(v)+1.)*CELL_SIZE);
     a[1]+=f64::from(base)*CELL_SIZE/255.;

@@ -639,6 +639,7 @@ fn cluster_entries(packet:&[u8], physics:bool) -> Result<(Vec<ClusterEntry>,Vec<
 // occupancy bytes per 8^3 tile; partial shorelines expand on demand.
 #[derive(Debug,Default)]
 pub(crate) struct Liquid {
+    pub(crate) revision: u64,
     tiles:std::collections::HashMap<[i32;3],WetTile>,
     slots:Vec<[i32;3]>,
     free:Vec<u16>,
@@ -846,6 +847,7 @@ impl Liquid {
 
     pub(crate) fn receive(&mut self,packet:&[u8]) {
         let Ok((entries,data))=cluster_entries(packet,true) else {return};
+        self.revision = self.revision.wrapping_add(1);
         // Runs advance X, Z, Y. Buffer only eight Y layers, arranged
         // in tile order, so each completed tile is committed once.
         let mut slab=Vec::new();

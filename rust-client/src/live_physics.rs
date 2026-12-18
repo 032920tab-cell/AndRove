@@ -460,6 +460,7 @@ pub struct LivePhysicsSimulator {
     surfaces: Arc<CollisionWorld>,
     floor_motion: Arc<HashMap<u32, SurfaceMotion>>,
     streamed_water: Option<Arc<crate::save_game::terrain::Liquid>>,
+    replay_water: Option<Option<Arc<prediction_rewind::WaterWindow>>>,
     sampled_support: Option<SupportSample>,
     replay_support: Option<SupportSample>,
     // Horizontal floor velocity at the end of the last simulated step.
@@ -553,6 +554,7 @@ impl LivePhysicsSimulator {
             surfaces,
             floor_motion: Arc::default(),
             streamed_water: None,
+            replay_water: None,
             sampled_support: None,
             replay_support: None,
             running_base: [0.; 2],
@@ -641,11 +643,15 @@ impl LivePhysicsSimulator {
     }
 
     fn has_water(&self) -> bool {
-        self.streamed_water.is_some() || self.surfaces.water.is_some()
+        self.streamed_water.is_some() || self.surfaces.water.is_some() || matches!(self.replay_water, Some(Some(_)))
     }
 
     fn immersion(&mut self, position: [f64; 3], half: [f64; 3]) -> f64 {
         let snapshot = self.surfaces.immersion(position, half, &mut self.scratch);
+        if let Some(window) = &self.replay_water {
+            let Some(window) = window else { return snapshot };
+            if let Some(depth) = window.sample(position,half) { return snapshot.max(depth); }
+        }
         let Some(grid) = &self.streamed_water else { return snapshot };
         let lo = [0,1,2].map(|i| position[i] - half[i]);
         let hi = [0,1,2].map(|i| position[i] + half[i]);
@@ -9669,12 +9675,29 @@ mod tests {
         let frame = p.last_frame().unwrap();
         assert_eq!(frame.humanoid_state,humanoid_motion::SWIMMING);
         assert_eq!(frame.velocity,[0.;3]);
+        let mut sim = p.simulator.clone().unwrap();
+        let mut rewind = prediction_rewind::Rewind::default();
+        sim.streamed_water = owner.water_grid().cloned();
+        rewind.advance(&mut sim,100,None,0.,|_,_|{}).unwrap();
+        rewind.advance(&mut sim,112,None,0.,|_,_|{}).unwrap();
+        sim.streamed_water = None;
+        assert_eq!(Arc::strong_count(owner.water_grid().unwrap()),1);
         owner.receive_water(&packet(&[1,0,0,0,1,0]));
         assert!(owner.water_grid().is_none());
         let dry = p.advance_with_water(owner.water_grid(),&world.view(),&parents,"1:2",42,7,true,&[],1.04)
             .unwrap().unwrap();
         assert_eq!(dry.humanoid_state,humanoid_motion::FREEFALL);
         assert!(dry.velocity[1]<0.);
+        rewind.advance(&mut sim,116,None,0.,|_,_|{}).unwrap();
+        let expected = sim.state;
+        rewind.advance(&mut sim,116,Some(server_pose(100,[5.,4.,4.],0.)),0.,|_,_|{}).unwrap();
+        assert_eq!(rewind.report()["replayed_steps"],16);
+        assert_eq!(sim.state.velocity,expected.velocity);
+        assert_eq!(sim.state.center[1],expected.center[1]);
+        assert!(sim.replay_water.is_none());
+        rewind.advance(&mut sim,116,Some(server_pose(104,[10.,4.,4.],0.)),0.,|_,_|{}).unwrap();
+        assert!(sim.state.velocity[1] < expected.velocity[1]);
+        assert!(sim.state.center[1] < expected.center[1]);
     }
 
     #[test]
