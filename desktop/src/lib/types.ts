@@ -69,6 +69,7 @@ export interface Instance {
   connected_at: number | null;
   ended_at: number | null;
   end_reason: string | null;
+  connect_http_status?: number;
   failed: boolean;
   rejoin_at: number | null;
   generation: number;

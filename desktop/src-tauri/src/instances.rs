@@ -110,6 +110,8 @@ pub struct InstanceView {
     pub connected_at: Option<u64>,
     pub ended_at: Option<u64>,
     pub end_reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub connect_http_status: Option<u16>,
     pub failed: bool,
     pub rejoin_at: Option<u64>,
     pub generation: u32,
@@ -141,6 +143,7 @@ struct Instance {
     connected_at: Option<u64>,
     ended_at: Option<u64>,
     end_reason: Option<String>,
+    connect_http_status: Option<u16>,
     failed: bool,
     report_seen: bool,
     stdout_drained: bool,
@@ -246,6 +249,7 @@ impl Instance {
             connected_at: self.connected_at,
             ended_at: self.ended_at,
             end_reason: self.end_reason.clone(),
+            connect_http_status: self.connect_http_status,
             failed: self.failed,
             rejoin_at: self.rejoin_at,
             generation: self.generation,
@@ -571,6 +575,7 @@ impl Manager {
                 connected_at: None,
                 ended_at: None,
                 end_reason: None,
+                connect_http_status: None,
                 failed: false,
                 report_seen: false,
                 stdout_drained: true,
@@ -716,6 +721,7 @@ impl Manager {
         inst.allocation_seq = None;
         inst.ended_at = None;
         inst.end_reason = None;
+        inst.connect_http_status = None;
         inst.failed = false;
         inst.report_seen = false;
         inst.stdout_drained = stdout.is_none();
@@ -1045,11 +1051,10 @@ impl Manager {
                 inst.kicked = kicked;
                 inst.failed = !ok || kicked;
                 inst.end_reason = Some(reason.clone());
+                inst.connect_http_status = rejected_connect_status(report);
                 // A fresh worker would reset the hop/session budget and
                 // turn a bounded teleport chain into another lobby join.
-                if matches!(report["teleport_reason"].as_str(), Some("hop_limit" | "session_time_used"))
-                    || stop_connect_retries(report)
-                {
+                if matches!(report["teleport_reason"].as_str(), Some("hop_limit" | "session_time_used")) {
                     inst.spec.options.auto_rejoin = false;
                 }
                 if stopped && inst.stopping.is_none() {
@@ -1594,6 +1599,7 @@ impl Manager {
             }
             let planned = inst.stopping.is_some()
                 || inst.kicked
+                || matches!(inst.connect_http_status, Some(401 | 403 | 429))
                 || inst.spec.sandbox
                 || (!inst.failed
                     && !inst.spec.options.endless
@@ -1676,11 +1682,14 @@ fn check_legacy_join(report: &mut Value, readiness: &JoinReadiness) {
     }
 }
 
-// Don't repeat an access denial or rate-limited CONNECT on the short
-// disconnect retry timer. A missing server or temporary outage can recover.
-fn stop_connect_retries(report: &Value) -> bool {
-    report["stage"] == "connection_rejected"
-        && matches!(report["connect_http_status"].as_u64(), Some(401 | 403 | 429))
+fn rejected_connect_status(report: &Value) -> Option<u16> {
+    if report["stage"] != "connection_rejected" || report["ok"] != false {
+        return None;
+    }
+    match report["connect_http_status"].as_u64()? {
+        status @ (100..=199 | 201..=599) => Some(status as u16),
+        _ => None,
+    }
 }
 
 /// Whether the game kicked the client: a server kick (packet 152, Player:Kick
@@ -1751,14 +1760,45 @@ mod tests {
     }
 
     #[test]
-    fn access_denial_and_throttling_stop_connect_retries() {
-        for (status, stop) in [(401,true), (403,true), (429,true), (404,false), (503,false)] {
-            assert_eq!(stop_connect_retries(&json!({
-                "stage":"connection_rejected", "connect_http_status":status
-            })), stop);
+    fn connect_status_requires_a_rejected_session() {
+        for status in [json!(200), json!(600), json!("403"), Value::Null] {
+            assert_eq!(rejected_connect_status(&json!({
+                "ok":false,"stage":"connection_rejected","connect_http_status":status
+            })), None);
         }
-        assert!(!stop_connect_retries(&json!({"stage":"connection_rejected"})));
-        assert!(!stop_connect_retries(&json!({"stage":"world", "connect_http_status":403})));
+        assert_eq!(rejected_connect_status(&json!({"ok":false,"stage":"world","connect_http_status":403})), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejected_connection_ends_loading_and_limits_retries_for_this_generation() {
+        for (status, retry) in [(401,false),(403,false),(429,false),(404,true),(503,true)] {
+            let (manager, dir, id) = test_worker("IFS= read -r line");
+            let generation = manager.views()[0].generation;
+            {
+                let mut inner = manager.inner.lock().unwrap();
+                inner.instances[0].spec.sandbox = false;
+                inner.instances[0].spec.options.auto_rejoin = true;
+            }
+            manager.on_frame(id, generation, json!({"kind":"joined","allocation_seq":0}));
+            manager.on_frame(id, generation, json!({"kind":"finished","report":{
+                "ok":false,"stage":"connection_rejected","connect_http_status":status,
+                "error":"Game connection rejected before replication."
+            }}));
+            manager.on_frame(id, generation, json!({"kind":"telemetry","data":{
+                "phase":"connected","load_stage":"world","luau_ready":false
+            }}));
+            wait("worker exit", || manager.inner.lock().unwrap().instances[0].child.is_none());
+            let view = manager.views().remove(0);
+            assert!(manager.inner.lock().unwrap().instances[0].spec.options.auto_rejoin);
+            manager.kill_all();
+            std::fs::remove_dir_all(dir).unwrap();
+            assert_eq!(view.connect_http_status, Some(status));
+            assert!(view.failed && view.ended_at.is_some() && !view.luau_ready);
+            assert!(view.load_stage.is_none() && view.load_progress.is_none());
+            assert_eq!(view.rejoin_at.is_some(), retry);
+            assert_eq!(view.status, if retry { "rejoining" } else { "error" });
+        }
     }
 
     #[test]

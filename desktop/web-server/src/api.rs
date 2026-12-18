@@ -395,6 +395,8 @@ pub fn public_client(app: &App, sid: Option<&str>, v: &Value) -> Value {
         "connected_at": v["connected_at"],
         "ended_at": v["ended_at"],
         "end_reason": text("end_reason"),
+        "connect_http_status": v["connect_http_status"].as_u64()
+            .filter(|status| ended && v["failed"] == true && matches!(*status, 100..=199 | 201..=599)),
         "rejoin_at": v["rejoin_at"],
         "memory_bytes": v["rss"],
         "cpu_percent": v["cpu"],

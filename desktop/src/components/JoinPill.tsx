@@ -10,8 +10,10 @@ export interface JoinState { stage: Stage; tone: Tone; label: string; progress: 
 
 /** The join stage of a client, from what the worker reports. */
 export function joinState(i: Instance): JoinState {
-  if (i.ended_at && i.failed) return { stage: "error", tone: "bad", label: "Failed", progress: 0, still: true };
   if (i.rejoin_at) return { stage: "thinking", tone: "violet", label: "Rejoining", progress: 0 };
+  if (i.ended_at && i.failed) return { stage: "error", tone: "bad",
+    label: i.connect_http_status ? `Connection rejected (HTTP ${i.connect_http_status})` : "Failed",
+    progress: 0, still: true };
   if (i.ended_at) return { stage: "idle", tone: "violet", label: "Ended", progress: 0, still: true };
   if (i.sandbox) return i.luau_ready ? { stage: "sandbox", tone: "ok", label: "Sandbox", progress: 1, still: true } : { stage: "scripts", tone: "violet", label: "Starting Luau", progress: 0 };
   if (i.luau_ready) return { stage: "joined", tone: "ok", label: "Joined", progress: 1, still: true };

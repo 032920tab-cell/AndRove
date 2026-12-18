@@ -293,12 +293,13 @@ function JoinCard({ inst }: { inst: Instance }) {
   // A final report clears readiness. Show the last known phase, without
   // claiming a particular loading step caused a disconnect.
   const failed = js.stage === "error";
-  const phase = failed ? joinState({ ...inst, ended_at: null, rejoin_at: null }).stage : js.stage;
+  const phase = failed && inst.connect_http_status ? "connecting"
+    : failed ? joinState({ ...inst, ended_at: null, rejoin_at: null }).stage : js.stage;
   const at = JOIN_STEPS.findIndex((s) => s.stage === phase);
   return (
-    <Card title="Joining" extra={<span className="mono ai-muted">#{inst.id}</span>}>
+    <Card title={inst.rejoin_at ? "Rejoining" : failed ? "Join failed" : "Joining"} extra={<span className="mono ai-muted">#{inst.id}</span>}>
       <p className="ai-join-game ellipsis">{inst.game_name ?? `Place ${inst.place_id ?? "…"}`}</p>
-      <ol className="ai-join">
+      {!inst.rejoin_at && <ol className="ai-join">
         {JOIN_STEPS.map((s, i) => {
           const state = i < at || js.stage === "joined" ? "done" : i === at ? (failed ? "fail" : "now") : "todo";
           return (
@@ -308,8 +309,8 @@ function JoinCard({ inst }: { inst: Instance }) {
             </li>
           );
         })}
-      </ol>
-      {js.stage === "error" && inst.end_reason && <p className="ai-warn">{inst.end_reason}</p>}
+      </ol>}
+      {(failed || !!inst.rejoin_at) && inst.end_reason && <p className="ai-warn">{inst.end_reason}</p>}
     </Card>
   );
 }
