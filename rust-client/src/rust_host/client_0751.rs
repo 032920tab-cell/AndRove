@@ -996,12 +996,18 @@ fn follower_update(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlu
             )) {
                 follower.checked = Some(revision);
             }
-            let displaced = follower.checked == Some(revision) && previous != Some(position) && follower.link_start.is_none()
-                && (follower.waypoints.is_empty()
-                    || (follower.index < follower.waypoints.len()
-                        && !follower.at_destination(position)
-                        && follower.agent.off_route(ctx, monitor, follower.feet(position),
-                            &follower.waypoints[follower.index.saturating_sub(1)..])));
+            let displaced = follower.checked == Some(revision) && previous != Some(position)
+                && follower.link_start.is_none() && (follower.waypoints.is_empty()
+                    || (!follower.at_destination(position) && {
+                        // A completed path has no steering corridor left. Stay
+                        // near its snapped endpoint during a jump, but restart
+                        // even for short horizontal moves outside the goal.
+                        let remaining = &follower.waypoints[follower.index.saturating_sub(1)..];
+                        let end = remaining[0].position;
+                        (follower.index == follower.waypoints.len()
+                            && (position[0] - end[0]).hypot(position[2] - end[2]) > 1e-5)
+                            || follower.agent.off_route(ctx, monitor, follower.feet(position), remaining)
+                    }));
             (follower.checked != Some(revision) || displaced).then(|| {
                 // Mid-link positions can snap to the wrong floor. Recheck
                 // the edge from its entrance, not from midair.
@@ -1059,7 +1065,11 @@ fn follower_update(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlu
                     } else { 0. };
                 }
             }
-            if !waypoints.is_empty() && follower.waypoints != waypoints {
+            // Returning to the original start can produce the exact same
+            // path. Its old cursor and sweep still belong to the prior trip.
+            let restart = previous != Some(position) && follower.index == follower.waypoints.len()
+                && !follower.at_destination(position);
+            if !waypoints.is_empty() && (restart || follower.waypoints != waypoints) {
                 sweep_start = None;
                 if let Some(i) = follower.link_start.filter(|&i| {
                     waypoints.len() >= 2 && follower.waypoints.get(i..i+2) == waypoints.get(..2)
@@ -2802,6 +2812,42 @@ mod tests {
             assert(f:GetNextPosition() == first, "used out-of-body snap distance as root height")
         "#).exec().unwrap();
         assert_eq!(state(&lua).borrow().followers.values().next().unwrap().searches, 4);
+    }
+
+    #[test]
+    fn navigation_follower_resumes_after_displacement_from_goal() {
+        let (lua, _) = setup();
+        lua.load(r#"
+            local nav=game:GetService("NavigationService")
+            local v=Vector3.new
+            local floor=Instance.new("Part",workspace)
+            floor.Anchored,floor.Size,floor.Position=true,v(100,2,20),v(0,-1,0)
+            local f=nav:CreatePathFollower({WaypointSpacing=2,AgentCanJump=false})
+            local start,goal=v(-20,3,0),v(20,0,0)
+            f:SetDestination(goal,0.5)
+            f:Update(start)
+            local first=f:GetNextPosition()
+            f:Update(v(20,3,0))
+            assert(f.Status.Name=="Arrived")
+            f:Update(v(19.75,3,0))
+            assert(f.Status.Name=="Arrived" and not f:GetNextPosition())
+            -- Same start and goal as before: the route is identical but
+            -- its exhausted cursor must not be reused.
+            f:Update(start)
+            assert(f.Status.Name=="TraversingPath" and f:GetNextPosition()==first,"stale arrival")
+            f:Update(v(20,3,0))
+            f:Update(v(4,3,0))
+            assert(f.Status.Name=="TraversingPath" and f:GetNextPosition().X>4)
+            f:Update(v(20,3,0))
+            f:Update(v(19,3,0))
+            assert(f.Status.Name=="TraversingPath" and f:GetNextPosition().X==20)
+            f:Update(v(20,3,0))
+            f:Update(v(0,3,80))
+            assert(f.Status.Name=="Failed" and not f:GetNextPosition())
+            f:Update(start)
+            assert(f.Status.Name=="TraversingPath")
+        "#).exec().unwrap();
+        assert_eq!(state(&lua).borrow().route_builds, 6);
     }
 
     #[test]
