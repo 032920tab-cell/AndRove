@@ -406,7 +406,7 @@ pub(super) fn projected_area(poly: &[V]) -> f64 {
         .sum()
 }
 
-fn cross(a: V, b: V) -> V {
+pub(super) fn cross(a: V, b: V) -> V {
     std::array::from_fn(|i| {
         let (j, k) = ((i + 1) % 3, (i + 2) % 3);
         a[j] * b[k] - a[k] * b[j]

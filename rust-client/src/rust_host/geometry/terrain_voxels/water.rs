@@ -156,6 +156,7 @@ pub(crate) struct PoolMesh {
     low: [f64;3],
     high: [f64;3],
     faces: Vec<[[f64;3];3]>,
+    winding: f64,
     index: Vec<PoolBranch>,
 }
 
@@ -213,6 +214,7 @@ impl PoolMesh {
         let mut faces = Vec::new();
         let mut low = [f64::INFINITY;3];
         let mut high = [f64::NEG_INFINITY;3];
+        let mut signed_volume = 0.;
         for (lo,hi,triangle) in shell.navigation_pieces() {
             let face = triangle?;
             for i in 0..3 {
@@ -225,14 +227,44 @@ impl PoolMesh {
             }
             let a = sub3(face[1],face[0]);
             let b = sub3(face[2],face[0]);
-            if a[0]*b[2] != a[2]*b[0] { faces.push(face); }
+            let origin = faces.first().map_or(face[0], |f: &[Vector;3]| f[0]);
+            signed_volume += dot3(sub3(face[0],origin),box_cut::cross(a,b));
+            faces.push(face);
         }
-        if !edges.is_empty() || faces.is_empty() { return None; }
+        if !edges.is_empty() || signed_volume == 0. { return None; }
         let mut index = Vec::new();
         if faces.len() > PoolBranch::LEAF {
             PoolBranch::build(&mut index, &mut faces, 0);
         }
-        Some(Self { low, high, faces, index })
+        Some(Self { low, high, faces, index, winding: signed_volume.signum() })
+    }
+
+    // Only use the cap formula when all boundaries in the padded query
+    // box agree. At seams, opposite walls or a bend, keep the mesh solver.
+    fn single_plane(&self, center: Vector, lo: Vector, hi: Vector) -> Option<(Vector,f64)> {
+        let mut plane: Option<(Vector,f64)> = None;
+        for &[p,q,r] in self.candidates(lo,hi) {
+            if (0..3).any(|i| p[i].min(q[i]).min(r[i]) > hi[i]
+                || p[i].max(q[i]).max(r[i]) < lo[i]) { continue; }
+            let mut poly = [[0.;3];10];
+            poly[..3].copy_from_slice(&[p,q,r]);
+            if box_cut::Cut::clip(&mut poly,3,&[
+                ([-1.,0.,0.],-lo[0]),([1.,0.,0.],hi[0]),
+                ([0.,-1.,0.],-lo[1]),([0.,1.,0.],hi[1]),
+                ([0.,0.,-1.],-lo[2]),([0.,0.,1.],hi[2]),
+            ]) < 3 { continue; }
+            let n = box_cut::cross(sub3(q,p),sub3(r,p));
+            let length = dot3(n,n).sqrt();
+            if length == 0. { continue; }
+            let normal = scale3(n,self.winding/length);
+            let height = dot3(normal,sub3(p,center));
+            if let Some((prev,d)) = plane {
+                if dot3(prev,normal) < 1.-1e-12 || (d-height).abs() > 1e-9 { return None; }
+            } else {
+                plane = Some((normal,height));
+            }
+        }
+        plane
     }
 
     fn candidates(&self, lo: [f64;3], hi: [f64;3]) -> impl Iterator<Item=&[[f64;3];3]> {
@@ -278,6 +310,9 @@ impl PoolMesh {
         // contribute zero, and opposite faces cancel in dry cavities.
         let size = sub3(hi,lo);
         for face in self.candidates(lo,hi) {
+            let a = sub3(face[1],face[0]);
+            let b = sub3(face[2],face[0]);
+            if a[0]*b[2] == a[2]*b[0] { continue; }
             if face.iter().all(|p| p[0] >= hi[0]) { continue; }
             if face.iter().all(|p| p[0] <= lo[0]) || face.iter().all(|p| p[1] <= lo[1])
                 || face.iter().all(|p| p[2] <= lo[2]) || face.iter().all(|p| p[2] >= hi[2]) { continue; }
@@ -1218,6 +1253,32 @@ pub(crate) fn sample_bounds(
             cost = cost.min(grid.len() as u64);
         }
         let local_cost = cost;
+        if let (Some(Pool::Shell(shell)),Some((center,r))) = (&pool,sphere) {
+            if cost == 0 && r > 0. {
+                let margin = pad.max(1e-9);
+                let lower = min.map(|v| v-margin);
+                let upper = high.map(|v| v+margin);
+                if let Some((normal,height)) = shell.single_plane(center,lower,upper) {
+                    let f = (0.5+0.5*height/r).clamp(0.,1.);
+                    let mut cap = Immersion {
+                        fraction: f*f*(3.-2.*f),
+                        center: sub3(center,scale3(normal,3.*r*(1.-f).powi(2)/(3.-2.*f))),
+                        gradient: 3.*f*(1.-f)*normal[1].max(0.)/r,
+                        touches: height >= -r-pad,
+                        shape_clipped: true,
+                        ..Immersion::default()
+                    };
+                    if sensor && height >= r {
+                        // The overhead sensor covers a disk swept vertically
+                        // from the ball's top, not the corners of its AABB.
+                        let reach = r*normal[0].hypot(normal[2])
+                            + r*normal[1]+CELL_SIZE*normal[1].max(0.);
+                        cap.submerged = height >= reach;
+                    }
+                    return cap;
+                }
+            }
+        }
         let lake = lake.as_ref().and_then(|l| {
             let ranges = l.range(low, high);
             let n = ranges.iter().map(|r| r.len()).product::<usize>();

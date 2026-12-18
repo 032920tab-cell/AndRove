@@ -977,6 +977,19 @@ fn sloping_water_shell_local_buoyancy_and_sensor() {
     for (a,b) in wet.center.into_iter().zip([1./3.,12.-1./3.,0.]) {
         assert!((a-b).abs()<1e-10,"{wet:?}");
     }
+    let ball = |p: [f64;3],sensor| geometry::terrain_voxels::water::sample_bounds(
+        &ctx,"pond",p.map(|v| v-1.),p.map(|v| v+1.),sensor,Some((p,1.)),None,None,None,None);
+    let h = 0.5_f64.sqrt();
+    let cap = ball([0.,12.+h,0.],false);
+    assert!((cap.fraction-0.15625).abs()<1e-10,"{cap:?}");
+    assert!((cap.gradient-0.5625*h).abs()<1e-10,"{cap:?}");
+    assert!((cap.center[0]-0.675*h).abs()<1e-10,"{cap:?}");
+    let dry = ball([0.,13.5,0.],true);
+    assert!(!dry.touches && dry.fraction==0.,"{dry:?}");
+    assert!(ball([0.,12.+2.*h,0.],true).touches);
+    let wall = ball([4.5,11.,0.],false);
+    assert!((wall.fraction-0.15625).abs()<1e-10,"{wall:?}");
+    assert_eq!(wall.gradient,0.);
     lua.load(format!("{SETUP}\n{}",r#"
         local p,s=part(0,12,.25)
         local _,dry=part(-2,14,1)
