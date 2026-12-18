@@ -263,12 +263,11 @@ function M.CreateVideoSamplerAsync(_,content,options)
             local index=sample(t)
             if index then
                 local image=cache[index]
-                if not image then
-                    local frame=if clip.FrameAt then clip.FrameAt(index) else frames[index]
-                    image=frameContent(clip,frame)
+                if image==nil then
+                    image=if clip.FrameAt then clip.FrameAt(index) else frameContent(clip,frames[index])
+                    cache[index]=image or false
                 end
                 if image then
-                    cache[index]=image
                     results[i]={Time=if clip.Times then frames[index] else frames[index].Time,Image=image}
                 end
             end

@@ -289,6 +289,14 @@ impl Object {
         size: usize,
         make: impl FnOnce() -> Payload,
     ) -> Option<Self> {
+        Self::try_new(ctx, class, size, || Some(make()))
+    }
+    fn try_new(
+        ctx: &WorldRef,
+        class: &'static str,
+        size: usize,
+        make: impl FnOnce() -> Option<Payload>,
+    ) -> Option<Self> {
         let reg = ctx.borrow().assets.registry.clone();
         if reg.by_id.borrow().len() >= MAX_OBJECTS || size > LIMIT - reg.used.get() {
             return None;
@@ -303,7 +311,7 @@ impl Object {
             id: id.clone(),
             registry: Rc::downgrade(&reg),
             bytes: Cell::new(0),
-            payload: RefCell::new(Some(make())),
+            payload: RefCell::new(Some(make()?)),
             class,
         });
         if !core.reserve(size) {
@@ -543,6 +551,18 @@ fn make_surface(lua: &Lua, ctx: &WorldRef, _: &str, args: MultiValue) -> Result<
         None,
     )?;
     Ok(MultiValue::from_vec(vec![object]))
+}
+
+// Decode into the final opaque asset, with the same dimensions and device
+// limits as a script-created image. No intermediate Lua pixel buffer.
+pub(super) fn video_frame(lua: &Lua, ctx: &WorldRef, clip: &Json, hex: &str) -> Result<Value> {
+    let dim = |field: &str| clip[field].as_f64()
+        .filter(|v| v.fract() == 0. && (1.0..=1024.).contains(v)).map(|v| v as usize);
+    let (Some(w), Some(h)) = (dim("Width"), dim("Height")) else { return Ok(Value::Nil) };
+    let Some(asset) = Object::try_new(ctx, "EditableImage", w * h * 4, || {
+        image::Pixels::from_video(w, h, hex).map(Payload::Image)
+    }) else { return Ok(Value::Nil) };
+    super::values::from_json(lua, &json!({"$content":{"source_type":3,"object_id":asset.id()}}))
 }
 
 fn data_model_content(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> Result<MultiValue> {

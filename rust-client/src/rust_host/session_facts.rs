@@ -434,9 +434,14 @@ pub(super) fn reader(lua: &Lua, ctx: &WorldRef) -> Result<Function> {
                     if w.snapshot.video_revision(&uri) != revision {
                         return Err(mlua::Error::runtime("Video changed; create a new sampler"));
                     }
-                    let frame = w.snapshot["client_api"]["video"][&uri]["Frames"]
+                    let clip = &w.snapshot["client_api"]["video"][&uri];
+                    let frame = clip["Frames"]
                         .get(index.wrapping_sub(1)).ok_or_else(|| mlua::Error::runtime("Invalid frame"))?;
-                    values::from_json(lua, frame)
+                    if let Some(image) = frame.get("Image").filter(|v| !v.is_null()) {
+                        return values::from_json(lua, image);
+                    }
+                    let Some(hex) = frame["Pixels"]["$buffer_hex"].as_str() else { return Ok(Value::Nil) };
+                    crate::rust_host::editable::video_frame(lua, &ctx, clip, hex)
                 })?)?;
                 return Ok(Value::Table(metadata));
             }

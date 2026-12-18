@@ -2899,6 +2899,35 @@ fn video_frame_uses_host_media_and_tracks_playback_events() -> Result<()> {
 }
 
 #[test]
+fn video_sampler_supports_full_editable_image_size_and_rejects_bad_pixels() -> Result<()> {
+    let (lua, w) = setup()?;
+    w.borrow_mut().snapshot["client_api"] = serde_json::json!({"video":{
+        "rbxassetid://33":{"Width":1024,"Height":1024,"TimeLength":3,"Frames":[
+            {"Time":0,"Pixels":{"$buffer_hex":"123456FF".repeat(1024*1024)}},
+            {"Time":1,"Pixels":{"$buffer_hex":"00"}},
+            {"Time":2,"Pixels":{"$buffer_hex":"ZZ".repeat(4*1024*1024)}}
+        ]}
+    }});
+    lua.load(r#"
+        local s=game:GetService("VideoService"):CreateVideoSamplerAsync(Content.fromAssetId(33))
+        local rows=s:GetSamplesAtTimesAsync({0,1,2,.5})
+        assert(rows[1].Image.SourceType==Enum.ContentSourceType.Opaque)
+        assert(rows[1].Image==rows[4].Image and rows[2]==nil and rows[3]==nil)
+        local img=assets:CreateEditableImageAsync(rows[1].Image)
+        local pixel=img:ReadPixelsBuffer(v(1023,1023),v(1,1))
+        assert(buffer.readu32(pixel,0)==0xFF563412)
+        img:Destroy()
+        retained=rows[1].Image
+    "#).exec()?;
+    lua.gc_collect()?;
+    assert_eq!(w.borrow().assets.texture_bytes(), 4*1024*1024);
+    lua.load("retained=nil").exec()?;
+    lua.gc_collect()?;
+    assert_eq!(w.borrow().assets.texture_bytes(), 0);
+    Ok(())
+}
+
+#[test]
 fn video_sampler_decodes_only_requested_host_frames() -> Result<()> {
     let (lua, w) = setup()?;
     let frames: Vec<_> = (0..8).map(|i| serde_json::json!({
