@@ -156,6 +156,54 @@ pub(crate) struct PoolMesh {
     low: [f64;3],
     high: [f64;3],
     faces: Vec<[[f64;3];3]>,
+    index: Vec<PoolBranch>,
+}
+
+// Preorder layout: rejecting a branch skips both its faces and descendants.
+#[derive(Debug)]
+struct PoolBranch {
+    min_x: f64,
+    min_z: f64,
+    high: [f64;3],
+    end: usize,
+    next: usize,
+}
+
+impl PoolBranch {
+    const LEAF: usize = 12;
+
+    fn build(nodes: &mut Vec<Self>, faces: &mut [[[f64;3];3]], start: usize) {
+        let mut node = Self {
+            min_x: f64::INFINITY, min_z: f64::INFINITY, high: [f64::NEG_INFINITY;3],
+            end: start + faces.len(), next: 0,
+        };
+        let mut low = [f64::INFINITY;2];
+        let mut high = [f64::NEG_INFINITY;2];
+        let center = |f: &[[f64;3];3], axis: usize| f[0][axis]+f[1][axis]+f[2][axis];
+        for face in faces.iter() {
+            for p in face {
+                node.min_x = node.min_x.min(p[0]);
+                node.min_z = node.min_z.min(p[2]);
+                for i in 0..3 { node.high[i] = node.high[i].max(p[i]); }
+            }
+            for i in 0..2 {
+                let c = center(face,2*i);
+                low[i] = low[i].min(c);
+                high[i] = high[i].max(c);
+            }
+        }
+        let pos = nodes.len();
+        nodes.push(node);
+        if faces.len() > Self::LEAF {
+            let axis = if high[0]-low[0] >= high[1]-low[1] { 0 } else { 2 };
+            let mid = faces.len()/2;
+            faces.select_nth_unstable_by(mid, |a,b| center(a,axis).total_cmp(&center(b,axis)));
+            let (left,right) = faces.split_at_mut(mid);
+            Self::build(nodes,left,start);
+            Self::build(nodes,right,start+mid);
+        }
+        nodes[pos].next = nodes.len();
+    }
 }
 
 impl PoolMesh {
@@ -180,8 +228,37 @@ impl PoolMesh {
             if a[0]*b[2] != a[2]*b[0] { faces.push(face); }
         }
         if !edges.is_empty() || faces.is_empty() { return None; }
-        faces.sort_unstable_by(|a,b| min_x(a).total_cmp(&min_x(b)));
-        Some(Self { low, high, faces })
+        let mut index = Vec::new();
+        if faces.len() > PoolBranch::LEAF {
+            PoolBranch::build(&mut index, &mut faces, 0);
+        }
+        Some(Self { low, high, faces, index })
+    }
+
+    fn candidates(&self, lo: [f64;3], hi: [f64;3]) -> impl Iterator<Item=&[[f64;3];3]> {
+        let (mut pos,mut start) = (0,0);
+        std::iter::from_fn(move || {
+            if self.index.is_empty() && start == 0 {
+                start = self.faces.len();
+                return Some(self.faces.as_slice());
+            }
+            while let Some(node) = self.index.get(pos) {
+                // Faces above the box still contribute a full column.
+                if node.min_x >= hi[0] || node.min_z >= hi[2]
+                    || (0..3).any(|i| node.high[i] <= lo[i]) {
+                    pos = node.next;
+                    start = node.end;
+                    continue;
+                }
+                pos += 1;
+                if pos == node.next {
+                    let slice = &self.faces[start..node.end];
+                    start = node.end;
+                    return Some(slice);
+                }
+            }
+            None
+        }).flatten()
     }
 
     pub(crate) fn fraction(&self, lo: [f64;3], hi: [f64;3]) -> f64 {
@@ -193,8 +270,8 @@ impl PoolMesh {
         // contribute zero, and opposite faces cancel in dry cavities.
         let size = sub3(hi,lo);
         let mut volume = 0.;
-        for face in &self.faces {
-            if min_x(face) >= hi[0] { break; }
+        for face in self.candidates(lo,hi) {
+            if face.iter().all(|p| p[0] >= hi[0]) { continue; }
             if face.iter().all(|p| p[0] <= lo[0]) || face.iter().all(|p| p[1] <= lo[1])
                 || face.iter().all(|p| p[2] <= lo[2]) || face.iter().all(|p| p[2] >= hi[2]) { continue; }
             let mut poly = [[0.;3];10];
@@ -214,8 +291,6 @@ impl PoolMesh {
         (volume.abs() / (size[0]*size[1]*size[2])).min(1.)
     }
 }
-
-fn min_x(t: &[[f64;3];3]) -> f64 { t[0][0].min(t[1][0]).min(t[2][0]) }
 
 fn signed_columns(poly: &[[f64;3]], cap: Option<f64>) -> f64 {
     let Some((&p,rest)) = poly.split_first() else { return 0. };
@@ -635,6 +710,46 @@ fn disk_slabs(grid: &TerrainGrid, min: Vector, max: Vector) -> Option<std::rc::R
         center, radius: radius + margin, bottom: bottom - margin, top: top + margin, slabs: slabs.clone(),
     });
     slabs
+}
+
+#[test]
+fn curved_water_index_matches_full_scan() {
+    let n = 256;
+    let step = std::f64::consts::TAU / n as f64;
+    let mut points = Vec::new();
+    let mut triangles = Vec::new();
+    for z in [-4.,4.] {
+        for i in 0..n {
+            let (s,c) = (i as f64 * step).sin_cos();
+            points.push([10.*c,10.*s,z]);
+        }
+        // Cap centers follow both rings.
+    }
+    points.extend([[0.,0.,-4.],[0.,0.,4.]]);
+    for i in 0..n {
+        let j = (i+1)%n;
+        triangles.extend([[i,j,j+n],[i,j+n,i+n],[2*n,j,i],[2*n+1,i+n,j+n]]);
+    }
+    let shell = FixedGeometry::from_received_points(points,&json!({"triangles":triangles})).unwrap();
+    let mut pool = PoolMesh::from_shell(&shell).unwrap();
+    let full = pool.fraction([-10.,-10.,-4.],[10.,10.,4.]);
+    assert!((full - n as f64 * step.sin()/8.).abs() < 1e-10);
+    assert!((pool.fraction([-1.;3],[1.;3])-1.).abs() < 1e-10);
+    assert_eq!(pool.fraction([9.,9.,0.],[10.,10.,1.]),0.);
+    let count = pool.candidates([8.,0.,0.],[8.5,1.,1.]).count();
+    assert!(count > 0 && count < pool.faces.len()/4, "{count}");
+    let mut index = Vec::new();
+    for x in -11..=10 {
+        for y in -11..=10 {
+            let lo = [x as f64,y as f64,-5.];
+            let hi = [lo[0]+1.7,lo[1]+2.3,2.];
+            let indexed = pool.fraction(lo,hi);
+            std::mem::swap(&mut index,&mut pool.index);
+            let reference = pool.fraction(lo,hi);
+            std::mem::swap(&mut index,&mut pool.index);
+            assert!((indexed-reference).abs() < 1e-10, "{lo:?}");
+        }
+    }
 }
 
 #[test]
