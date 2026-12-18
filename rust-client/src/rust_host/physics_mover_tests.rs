@@ -2733,6 +2733,30 @@ fn moving_rails_and_rotary_stops_engage_after_idle_short_frames() {
 }
 
 #[test]
+fn offset_drawer_rebounds_along_fixed_rail_without_tipping() {
+    run(r#"
+        p.Anchored=true
+        local q,b=body(0)
+        q.Size=v(4,1,3)
+        b.Position=v(1,-.5,1.5)
+        local j=Instance.new("PrismaticConstraint",workspace)
+        j.LimitsEnabled,j.Restitution=true,.5
+        j.LowerLimit,j.UpperLimit=-2,2
+        for _,reverse in {false,true} do
+            j.Attachment0,j.Attachment1=if reverse then b else a,if reverse then a else b
+            for _,sign in {-1,1} do
+                q.CFrame=p.CFrame*CFrame.new(1.75*sign,0,0)*b.CFrame:Inverse()
+                q.AssemblyLinearVelocity=v(30*sign,0,0)
+                step()
+                near(b.WorldPosition,p.Position+v(1.875*sign,0,0),"rail")
+                near(q.AssemblyLinearVelocity,v(-15*sign,0,0),"drawer speed")
+                near(q.AssemblyAngularVelocity,Vector3.zero,"orientation lock")
+            end
+        end
+    "#);
+}
+
+#[test]
 fn edge_hinge_rebounds_around_the_pin_with_tangential_velocity() {
     run(r#"
         p.Anchored=true

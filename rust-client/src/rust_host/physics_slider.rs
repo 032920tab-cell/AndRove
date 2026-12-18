@@ -101,8 +101,8 @@ impl Stop {
     }
 }
 
-// A centered slider has independent axial motion while the rail direction
-// stays fixed. Spinning about the rail does not change that direction.
+// Axial travel is independent on a fixed prismatic rail and on centered
+// sliders whose spin leaves the rail direction unchanged.
 pub(super) fn impact(
     mc: &MechanicalConstraintSpec, bodies: &[SimulatedAssembly], h: f64,
 ) -> Option<rod::Impact> {
@@ -110,6 +110,9 @@ pub(super) fn impact(
         else { return None };
     let (p, r, v, w, ..) = eval_endpoint(&mc.ep0, bodies);
     let (q, second, u, z, ..) = eval_endpoint(&mc.ep1, bodies);
+    // An initial alignment correction can move an offset attachment
+    // independently of the predicted linear travel.
+    if spin.is_none() && rotation_error(&r, &second).is_some() { return None; }
     let axis = normalize3(col0(&r));
     // Allow for roundoff when the world axis came through a Luau Vector3.
     let transverse = |omega| len3(cross3(axis, omega)) > 1e-6 * len3(omega).max(1.);

@@ -2,10 +2,11 @@
 use super::*;
 
 pub(super) fn passive(mc: &MechanicalConstraintSpec, bodies: &[SimulatedAssembly]) -> bool {
-    // A fixed hinge has one rotational degree of freedom even when
-    // mounted at the edge. fixed_drive includes the orbital inertia and
-    // hinge_project restores the pin and tangential speed after rotation.
-    let fixed_hinge = matches!(mc.kind, ConstraintKind::Hinge(_))
+    // A fixed hinge or prismatic rail has a single degree of freedom
+    // even when mounted at the edge. The hinge drive includes orbital
+    // inertia; a prismatic rail locks rotation and translates as a unit.
+    let fixed_axis = matches!(mc.kind, ConstraintKind::Hinge(_)
+        | ConstraintKind::Prismatic { spin: None, .. })
         && (mc.ep0.body().is_none() != mc.ep1.body().is_none());
     [&mc.ep0, &mc.ep1].into_iter().all(|ep| match ep {
         ConstraintEndpoint::Static { velocity, angular, .. } =>
@@ -14,7 +15,7 @@ pub(super) fn passive(mc: &MechanicalConstraintSpec, bodies: &[SimulatedAssembly
             let body = &bodies[*asm_idx];
             let center = body.inertia.as_ref().map_or([0.; 3], |mass| mass.center);
             body.joint_count == 1 && body.movers.is_empty() && body.humanoid_id.is_none()
-                && !body.controller_driven && (fixed_hinge || len3(sub3(*local_pos, center)) < 1e-8)
+                && !body.controller_driven && (fixed_axis || len3(sub3(*local_pos, center)) < 1e-8)
         }
     })
 }
