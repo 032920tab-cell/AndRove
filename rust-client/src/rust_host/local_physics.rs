@@ -2527,6 +2527,13 @@ struct WakePins {
 }
 
 impl WakePins {
+    fn record_support(&mut self, ctx: &world::WorldRef, joint: &str, part: &str) {
+        let w = ctx.borrow();
+        if let (Some(joint), Some(part)) = (w.nodes.shared_id(joint), w.nodes.shared_id(part)) {
+            self.held.insert(joint, part);
+        }
+    }
+
     // A new rigid link can suppress the entire automatic pass, including
     // the normal reset of last-step readings. Keep reactions on a fixed
     // support when the other endpoint is still a free (sleeping) body.
@@ -2678,7 +2685,10 @@ fn active_mechanical_constraint_parts(
             if !moving {
                 if read_gravity(ctx, world_root_id) == 0. { return None; }
                 let arm = sub3(geometry::assembly_center_for_motion(ctx, tip)?, pivot);
-                if dot3(col0(&r), [arm[2],0.,-arm[0]]).abs() <= 1e-4 { return None; }
+                if dot3(col0(&r), [arm[2],0.,-arm[0]]).abs() <= 1e-4 {
+                    pins.record_support(ctx, cid, tip);
+                    return None;
+                }
             }
         }
     } else if let Some(drive) = drive {
@@ -2726,8 +2736,7 @@ fn active_mechanical_constraint_parts(
                 let moving = gravity > 0. && pivot_gravity_load(ctx, cid, &class,
                     part, [&att0, &att1], u0, gravity, &mut pins.force_limited);
                 if gravity > 0. && !moving {
-                    let w = ctx.borrow();
-                    pins.held.insert(w.nodes.shared_id(cid)?, w.nodes.shared_id(part)?);
+                    pins.record_support(ctx, cid, part);
                 }
                 moving
             }) {

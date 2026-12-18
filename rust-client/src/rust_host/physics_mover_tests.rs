@@ -3772,6 +3772,39 @@ fn pinned_members_do_not_spend_manual_work_budget() {
 }
 
 #[test]
+fn breaking_idle_rigid_support_releases_only_the_detached_branch() {
+    for release in ["joint.Enabled=false", "joint:Destroy()", "joint.Part1=nil", "anchor:Destroy()"] {
+        let (lua, ctx, sched) = tests::setup_world(Vec::new());
+        lua.load(r#"
+            workspace.Gravity=60
+            local function part(x, fixed)
+                local p=Instance.new("Part",workspace)
+                p.Anchored,p.CanCollide=fixed,false
+                p.Position=Vector3.new(x,50,0)
+                return p
+            end
+            local function link(a,b)
+                local w=Instance.new("WeldConstraint",workspace)
+                w.Part0,w.Part1=a,b
+                return w
+            end
+            anchor=part(0,true)
+            bob,tip=part(4,false),part(8,false)
+            joint=link(anchor,bob)
+            link(bob,tip)
+            fixed=part(16,false)
+            link(part(12,true),fixed)
+        "#).exec().unwrap();
+        tests::pump_frames(&lua, &ctx, &sched, 5, 1./60.);
+        lua.load("assert(bob.Position.Y==50 and tip.Position.Y==50)").exec().unwrap();
+        lua.load(release).exec().unwrap();
+        tests::pump_frames(&lua, &ctx, &sched, 2, 1./60.);
+        assert!(lua.load("return bob.Position.Y<50 and tip.Position.Y==bob.Position.Y and fixed.Position.Y==50")
+            .eval::<bool>().unwrap(), "{release}");
+    }
+}
+
+#[test]
 fn anchored_weld_chain_blocks_motion_until_detached() {
     let (lua,ctx,sched) = tests::setup_world(Vec::new());
     lua.load(r#"
@@ -10627,7 +10660,8 @@ fn passive_pendulums_preserve_swing_energy_and_report_tension() {
 #[test]
 fn stationary_guides_release_their_loads_in_both_orders() {
     for class in ["HingeConstraint", "BallSocketConstraint", "UniversalConstraint",
-        "PrismaticConstraint", "CylindricalConstraint", "PlaneConstraint"] {
+        "PrismaticConstraint", "CylindricalConstraint", "PlaneConstraint",
+        "Rotate", "RotateP", "RotateV"] {
         for reverse in [false, true] {
             let (lua, ctx, sched) = tests::setup_world(Vec::new());
             lua.load(format!(r#"
@@ -10642,7 +10676,11 @@ fn stationary_guides_release_their_loads_in_both_orders() {
                 if "{class}"=="PlaneConstraint" then a.Axis=Vector3.yAxis end
                 if "{class}"=="UniversalConstraint" then b.SecondaryAxis=Vector3.zAxis end
                 joint = Instance.new("{class}",workspace)
-                joint.Attachment0,joint.Attachment1 = a,b
+                if joint:IsA("JointInstance") then
+                    joint.Part0,joint.Part1 = a.Parent,b.Parent
+                else
+                    joint.Attachment0,joint.Attachment1 = a,b
+                end
             "#)).exec().unwrap();
             tests::pump_frames(&lua, &ctx, &sched, 5, 1./60.);
             lua.load("assert(q.Position.Y == 50)").exec().unwrap();
