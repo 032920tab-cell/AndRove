@@ -466,7 +466,13 @@ pub(super) fn update_vehicle(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
             drop(s);
             return write_vehicle_axes(lua, ctx, &stale.seat, stale.applied, [0.; 2]);
         }
-        let down = |key: &str| i32::from(s.contacts.values().any(|c| c.driving && c.key == key));
+        // Stick and pedals belong to the same controller. Preserve the
+        // other pads' held inputs so a slot handoff needs no new press.
+        let active = s.gamepads.first_key_value();
+        let down = |key: &str| i32::from(s.contacts.values().any(|c| {
+            c.driving && c.key == key && (c.input_type == "Keyboard"
+                || active.is_some_and(|(&slot, _)| gamepads::slot(&c.input_type) == Some(slot)))
+        }));
         let keys = [
             down("W").max(down("Up")) - down("S").max(down("Down")),
             down("D") - down("A"),
@@ -477,7 +483,7 @@ pub(super) fn update_vehicle(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
         // PlayerModule picks the lowest connected slot. Keep raw stick
         // positions intact for input queries and apply the radial deadzone
         // only to movement, without rescaling the remaining range.
-        let stick = s.gamepads.first_key_value().and_then(|(_, pad)| {
+        let stick = active.and_then(|(_, pad)| {
             let [x, y] = pad.sticks[0];
             (pad.driving && x*x + y*y > 0.2*0.2).then_some([y, x])
         }).unwrap_or_default();
