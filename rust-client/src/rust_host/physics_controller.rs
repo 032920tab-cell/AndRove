@@ -569,17 +569,43 @@ impl Drive {
         self.arc = Some((b.lin_vel, exit));
     }
 
+    // Integrate the velocity perpendicular to the spin axis along an arc.
+    // Keep straight translation separate and charge only the remaining drive budget.
+    fn follow_arc(&mut self, b: &mut SimulatedAssembly, axis: V, angle: f64, v: V, remaining: f64) {
+        let speed = len3(v);
+        if remaining <= 0. || speed == 0. || angle.abs() <= 1e-8 { return; }
+        let max_turn = remaining / speed;
+        let angle = angle.clamp(-max_turn, max_turn);
+        if angle == 0. { return; }
+        let side = cross3(axis, v);
+        let (sin, cos) = angle.sin_cos();
+        let across = if angle.abs() < 1e-6 { angle * 0.5 } else { (1. - cos) / angle };
+        let chord = add3(b.lin_vel, add3(scale3(v, sin / angle - 1.), scale3(side, across)));
+        let tangent = add3(b.lin_vel, add3(scale3(v, cos - 1.), scale3(side, sin)));
+        b.lin_vel = chord;
+        self.arc = Some((chord, tangent));
+    }
+
     fn translate(&mut self, b: &mut SimulatedAssembly, pos: V, h: f64, gravity: f64) {
         let up = self.up;
         let desired = scale3(plane(self.input, up), self.speed);
         match self.mode {
             Mode::Climb { contact, force } => {
-                let Some(Contact { normal, base, .. }) = contact else {
+                let Some(Contact { normal, base, spin, point, transport }) = contact else {
                     return;
                 };
+                // The controller root follows a different radius than the rung.
+                let base = add3(base, cross3(spin, sub3(pos, point)));
                 let target = add3(base, scale3(plane(self.input, normal), self.speed));
-                let change = bounded(sub3(target, b.lin_vel), force * h / b.mass);
+                let cap = force * h / b.mass;
+                let change = bounded(sub3(target, b.lin_vel), cap);
                 b.lin_vel = add3(b.lin_vel, change);
+                let rate = len3(spin);
+                if self.sensor.is_some() && rate * h > 1e-8 {
+                    let axis = scale3(spin, rate.recip());
+                    let v = plane(sub3(base, transport), axis);
+                    self.follow_arc(b, axis, rate * h, v, cap - len3(change));
+                }
             }
             Mode::Swim { .. } => {
                 b.lin_vel = scale3(self.input, self.speed);
@@ -679,21 +705,7 @@ impl Drive {
                     // Picking up belt speed and following its curvature both
                     // consume traction. The integrated turn costs speed times
                     // swept angle, even if the final tangent wraps around.
-                    let remaining = (grip - len3(change)).max(0.);
-                    let speed = len3(v);
-                    if remaining == 0. || speed == 0. {
-                        return;
-                    }
-                    let max_turn = remaining / speed;
-                    let angle = angle.clamp(-max_turn, max_turn);
-                    let side = cross3(up, v);
-                    let (sin, cos) = angle.sin_cos();
-                    let across = if angle.abs() < 1e-6 { angle * 0.5 } else { (1. - cos) / angle };
-                    let chord = add3(b.lin_vel, add3(scale3(v, sin / angle - 1.),
-                        scale3(side, across)));
-                    let tangent = add3(b.lin_vel, add3(scale3(v, cos - 1.), scale3(side, sin)));
-                    b.lin_vel = chord;
-                    self.arc = Some((chord, tangent));
+                    self.follow_arc(b, up, angle, v, grip - len3(change));
                 }
             }
         }
@@ -823,6 +835,31 @@ mod checks {
             workspace:StepPhysics(.25)
             assert(p.Position.Y<5.7,tostring(p.Position))
             assert(p.AssemblyLinearVelocity.Y<0,tostring(p.AssemblyLinearVelocity))
+        "#)
+    }
+
+    #[test]
+    fn climbing_rotating_truss_preserves_standoff_and_exit_tangent() {
+        run(r#"
+            workspace.Gravity=0
+            local c=Instance.new("ClimbController",m)
+            m.ActiveController=c
+            s.SensorMode=Enum.SensorMode.Ladder
+            m.ClimbSensor=s
+            m.MovingDirection=Vector3.zero
+            m.BaseTurnSpeed=20
+            c.MoveMaxForce=100000
+            local ladder=Instance.new("TrussPart",workspace)
+            ladder.Size=v(2,30,2)
+            ladder.Position=v(0,15,-2.5)
+            ladder.AssemblyLinearVelocity=v(3,0,0)
+            ladder.AssemblyAngularVelocity=v(0,2,0)
+            workspace:StepPhysics(.5)
+            local arm=v(2.5*math.sin(1),-12,2.5*math.cos(1))
+            local expected=v(3,0,0)+v(0,2,0):Cross(arm)
+            assert((p.Position-ladder.Position-arm).Magnitude<.005,tostring(p.Position))
+            assert((p.AssemblyLinearVelocity-expected).Magnitude<.005,tostring(p.AssemblyLinearVelocity))
+            assert(c.Active)
         "#)
     }
 
