@@ -1986,7 +1986,29 @@ struct NavWorld {
     bucket_origin: [f64; 2],
     bucket_dims: [usize; 2],
     solid_buckets: Vec<Vec<u16>>,
+    reduced_clearance: Vec<f32>,
     zone_buckets: Vec<Vec<u16>>,
+}
+
+#[test]
+fn reduced_navigation_clearance_does_not_open_a_solid_wall() {
+    let (lua, ctx, _sched) = super::pathfinding_tests::setup();
+    lua.load(r#"
+        local floor=Instance.new("Part",workspace)
+        floor.Anchored,floor.Size,floor.Position=true,Vector3.new(32,2,12),Vector3.new(0,-1,0)
+        wall=Instance.new("Part",workspace)
+        wall.Anchored,wall.Size,wall.Position=true,Vector3.new(.05,20,32),Vector3.new(.35,9,0)
+        Instance.new("NavigationModifier",wall).ClearanceScale=.025
+    "#).exec().unwrap();
+    let params = AgentParameters::navigation_default();
+    let start = [-8., 0., 0.];
+    let finish = [8., 0., 0.];
+    let nav = NavWorld::build(&ctx, &params, Bounds { low: [-20.; 3], high: [20.; 3] }).unwrap();
+    assert!(!check_walk_step(&nav, &params, start, finish));
+    assert!(!check_jump_arc(&nav, &params, [-3.,0.,0.], [3.,0.,0.]));
+    assert_eq!(navigation_compute(&ctx, &params, start, finish).0, "NoPath");
+    lua.load("wall.Position=Vector3.new(0,9,24)").exec().unwrap();
+    assert_eq!(navigation_compute(&ctx, &params, start, finish).0, "Success");
 }
 
 #[test]
@@ -2308,6 +2330,7 @@ impl NavWorld {
         let nx = (((expanded_bounds.high[0] - origin_x) / BUCKET_SIZE).ceil() as usize).clamp(1, 256);
         let nz = (((expanded_bounds.high[2] - origin_z) / BUCKET_SIZE).ceil() as usize).clamp(1, 256);
         let mut solid_buckets = vec![Vec::new(); nx * nz];
+        let mut reduced_clearance = Vec::new();
         let mut zone_buckets = vec![Vec::new(); nx * nz];
 
         let pad = params.radius + if params.can_climb { 0.75 } else { 0.5 };
@@ -2322,9 +2345,16 @@ impl NavWorld {
                 .min(nz - 1);
             let bz1 = (((obs.bounds.high[2] + pad - origin_z) / BUCKET_SIZE).floor().max(0.0) as usize)
                 .min(nz - 1);
+            if obs.clearance_scale < 1. && reduced_clearance.is_empty() {
+                reduced_clearance.resize(nx * nz, 1_f32);
+            }
             for bx in bx0..=bx1 {
                 for bz in bz0..=bz1 {
-                    solid_buckets[bx * nz + bz].push(idx16);
+                    let index = bx * nz + bz;
+                    solid_buckets[index].push(idx16);
+                    if obs.clearance_scale < 1. {
+                        reduced_clearance[index] = reduced_clearance[index].min(obs.clearance_scale);
+                    }
                 }
             }
         }
@@ -2354,6 +2384,7 @@ impl NavWorld {
             bucket_origin: [origin_x, origin_z],
             bucket_dims: [nx, nz],
             solid_buckets,
+            reduced_clearance,
             zone_buckets,
         };
         nav.links = links::project(&nav, params, anchors);
@@ -3223,8 +3254,25 @@ struct RawNode {
 
 // A fixed minimum stride can leave a gap wider than a small agent.
 // Match the air-clearance probe's lower bound to cap work for tiny radii.
-fn probe_stride(radius: f64, usual: f64) -> f64 {
-    usual.min((radius - 0.02).max(0.05))
+fn probe_stride(nav: &NavWorld, radius: f64, usual: f64, from: [f64;3], to: [f64;3]) -> f64 {
+    let mut stride = usual.min((radius - 0.02).max(0.05));
+    if nav.reduced_clearance.is_empty() || stride <= 0.05 {
+        return stride;
+    }
+    // Each solid's bucket padding includes at least half a stud. A
+    // midpoint per stud therefore covers obstacles along the whole edge.
+    let dx = to[0] - from[0];
+    let dz = to[2] - from[2];
+    let count = dx.hypot(dz).ceil().max(1.) as usize;
+    for i in 0..count {
+        let t = (i as f64 + 0.5) / count as f64;
+        if let Some(index) = nav.bucket_index(from[0] + t * dx, from[2] + t * dz) {
+            let scale = f64::from(nav.reduced_clearance[index]);
+            stride = stride.min((radius * scale - 0.02).max(0.05));
+            if stride <= 0.05 { break; }
+        }
+    }
+    stride
 }
 
 fn check_walk_step(
@@ -3239,7 +3287,7 @@ fn check_walk_step(
         return false;
     }
     let dist_xz = (p2[0] - p1[0]).hypot(p2[2] - p1[2]);
-    let step = probe_stride(params.radius, (params.radius * 0.6).clamp(0.45, 1.0));
+    let step = probe_stride(nav, params.radius, (params.radius * 0.6).clamp(0.45, 1.0), p1, p2);
     let samples = ((dist_xz / step).ceil() as usize).max(2);
     let step_band = STEP_CLIMB.min(params.height * 0.6);
 
@@ -3336,7 +3384,7 @@ fn check_jump_arc(
     }
 
     // Try candidate clearance heights from lowest needed up to `p1[1] + MAX_JUMP_HEIGHT` (`7.2` studs).
-    let step = probe_stride(params.radius, (params.radius * 0.5).clamp(0.45, 0.9));
+    let step = probe_stride(nav, params.radius, (params.radius * 0.5).clamp(0.45, 0.9), p1, p2);
     let samples = ((dist_xz / step).ceil() as usize).max(3);
     for step_idx in 0..=6 {
         let y_clear = min_foot_y + (max_foot_y - min_foot_y) * (step_idx as f64 / 6.0);
@@ -3413,7 +3461,7 @@ fn check_climb_step(
     if !nav.cylinder_air_clear(p1[0], p1[2], params.radius, p1[1]+0.08, head) {
         return false;
     }
-    let stride = probe_stride(params.radius, params.radius.clamp(0.25, 1.));
+    let stride = probe_stride(nav, params.radius, params.radius.clamp(0.25, 1.), p1, p2);
     let steps = (dist_xz / stride).ceil() as usize;
     (1..steps).all(|i| {
         let t = i as f64 / steps as f64;
@@ -4257,7 +4305,7 @@ fn walk_los_clear(
     if dist <= 1e-5 {
         return true;
     }
-    let step = probe_stride(params.radius, (params.radius * 0.45).clamp(0.4, 0.9));
+    let step = probe_stride(nav, params.radius, (params.radius * 0.45).clamp(0.4, 0.9), p1, p2);
     let n = ((dist / step).ceil() as usize).max(2);
     if nav.crosses_forbidden_floor(p1,p2,n) { return false; }
     for i in 1..n {
