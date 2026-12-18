@@ -1211,7 +1211,7 @@ pub(super) fn resolve_profiles(
     let mut out = HashMap::new();
     let mut missing = HashSet::new();
     for uid in ids {
-        if uid <= 0 {
+        if !(1..(1 << 53)).contains(&uid) {
             continue;
         }
         match keyed_record(lua, ctx, "userInfo", &uid.to_string()) {
@@ -1323,7 +1323,7 @@ impl ProfileIndex {
             let mut names = std::collections::HashMap::new();
             for (raw, row) in rows {
                 let Ok(id) = raw.parse::<i64>() else { continue };
-                if id <= 0 || id.to_string() != *raw {
+                if !(1..(1 << 53)).contains(&id) || id.to_string() != *raw {
                     continue;
                 }
                 let Some((username, _, _)) = profile_fields(row, id) else {
@@ -1352,31 +1352,43 @@ fn roster_entry(
     if ctx.borrow().snapshot["offline_sandbox"] != true {
         return None;
     }
+    let children = super::world::children(ctx, players);
     let mut found = None;
-    for child in super::world::children(ctx, players) {
-        let username = {
+    for child in &children {
+        let matches = {
             let world = ctx.borrow();
-            if !world.nodes.is_live(&child) || world.nodes.class_name(&child) != Some("Player") {
+            if !world.nodes.is_live(child) || world.nodes.class_name(child) != Some("Player") {
                 continue;
             }
-            let Some(n) = world.nodes.header_name(&child) else {
-                continue;
-            };
-            if n.is_empty() || n.len() > 64 || name.is_some_and(|s| !n.eq_ignore_ascii_case(s)) {
-                continue;
-            }
-            n.into_owned()
+            name.is_none_or(|s| world.nodes.header_name(child).is_some_and(|n| n.eq_ignore_ascii_case(s)))
         };
-        let uid = super::services::player_user_id(ctx, &child);
-        if uid <= 0 || id.is_some_and(|wanted| uid != wanted) {
+        if !matches {
+            continue;
+        }
+        let uid = super::services::player_user_id(ctx, child);
+        if !(1..(1 << 53)).contains(&uid) || id.is_some_and(|wanted| uid != wanted) {
             continue;
         }
         if found.is_some() {
             return None;
         }
-        found = Some((uid, username));
+        found = Some((uid, child));
     }
-    found
+    let (uid, child) = found?;
+    // A unique name can still refer to an ambiguous UserId. Check only
+    // successful name lookups, reusing the same roster without a second index.
+    if name.is_some() && children.iter().any(|other| {
+        let is_other_player = {
+            let world = ctx.borrow();
+            other != child && world.nodes.is_live(other)
+                && world.nodes.class_name(other) == Some("Player")
+        };
+        is_other_player && super::services::player_user_id(ctx, other) == uid
+    }) {
+        return None;
+    }
+    let username = ctx.borrow().nodes.header_name(child)?.into_owned();
+    (!username.is_empty() && username.len() <= 64).then_some((uid, username))
 }
 
 pub(super) fn username(

@@ -3612,6 +3612,34 @@ fn offline_player_directory_uses_current_roster_and_profile_precedence() {
 }
 
 #[test]
+fn offline_player_directory_rejects_ambiguous_ids_in_both_directions() {
+    let mut initial = snapshot();
+    // A profile outside Luau's safe integer range must not shadow Blue.
+    initial["client_api"]["userInfo"] = json!({"9007199254740992":{"Username":"Blue"}});
+    for (id, uid) in [("Blue", 7_i64), ("Red", 7), ("Large", 1 << 53)] {
+        initial["nodes"].as_array_mut().unwrap().push(json!({
+            "class_name":"Player","id":id,"name":id,"parent":"players",
+            "properties":{"UserId":uid}
+        }));
+    }
+    let mut vm = Runtime::new(initial, 32).unwrap();
+    run(&mut vm, r#"
+        local p=game.Players
+        assert(not pcall(p.GetNameFromUserIdAsync,p,7))
+        for _,name in {"Blue","Red","Large"} do
+            assert(not pcall(p.GetUserIdFromNameAsync,p,name),name)
+        end
+        local service=game:GetService("UserService")
+        assert(#service:GetUserInfosByUserIdsAsync({7,2^53})==0)
+        p.Red:Destroy()
+        assert(p:GetUserIdFromNameAsync("blue")==7)
+        assert(p:GetNameFromUserIdAsync(7)=="Blue")
+        local users=service:GetUserInfosByUserIdsAsync({7,2^53})
+        assert(#users==1 and users[1].Username=="Blue")
+    "#);
+}
+
+#[test]
 fn profile_only_snapshots_resolve_unique_usernames_and_follow_patches() {
     let mut initial = snapshot();
     initial["client_api"]["userInfo"] = json!({
