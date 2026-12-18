@@ -818,7 +818,14 @@ impl Rewind {
             }
             self.replayed_steps += 1;
         }
-        restore_mover(simulator, live);
+        // A release received after the last simulated step already changed
+        // the live body before reconciliation. Replay overwrote that velocity.
+        // Unlike a persistent target, a release won't reapply on the next step.
+        if live.is_none() && simulator.mover_velocity.is_some() {
+            simulator.release_mover(self.input_at(current.wrapping_add(1)).direction)?;
+        } else {
+            restore_mover(simulator, live);
+        }
         self.correct_view(before, simulator.state.center);
         Ok(())
     }
@@ -989,6 +996,28 @@ mod tests {
         assert_eq!(rewind.mover_at(0).unwrap().0[0], 20.);
         rewind.clear_history();
         assert!(rewind.movers.is_empty());
+    }
+
+    #[test]
+    fn correction_does_not_resurrect_a_released_lift_before_its_next_step() {
+        for gap in [0, 1] {
+            let mut sim = test_simulator([0.,100.,0.]);
+            sim.state.grounded = false;
+            let mut rewind = Rewind::default();
+            rewind.advance(&mut sim, 100, None, 0., |_, _| {}).unwrap();
+            sim.set_mover_velocity(Some([0.,48.,0.])).unwrap();
+            rewind.advance(&mut sim, 110, None, 0., |_, _| {}).unwrap();
+            sim.release_mover([0.;3]).unwrap();
+            let pose = ServerPose { step: Some(105), center: [0.,101.,3.],
+                velocity: [0.,48.,0.], rotation: None };
+            rewind.advance(&mut sim, 110 + gap, Some(pose), 0., |_, _| {}).unwrap();
+            assert_eq!(rewind.replayed_steps, 5);
+            assert_eq!(sim.mover_velocity, None);
+            assert!(sim.state.velocity[1] <= 0., "gap={gap}: {:?}", sim.state);
+            rewind.advance(&mut sim, 112, None, 0., |_, _| {}).unwrap();
+            assert!((sim.state.velocity[1] + 2. * 196.2 / 240.).abs() < 1e-8);
+            assert_eq!(rewind.movers.back(), Some(&(111, None)));
+        }
     }
 
     #[test]
