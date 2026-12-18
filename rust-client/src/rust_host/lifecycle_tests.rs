@@ -20,6 +20,37 @@ fn session(snapshot: &Json) -> (Lua, WorldRef) {
 }
 
 #[test]
+fn game_require_and_experience_follow_the_active_root() {
+    let (lua, ctx) = session(&json!({"nodes":[]}));
+    let resolve = || {
+        let target = resolve_require_path(&lua, &ctx, "@game/Pkg/./Module", &Value::Nil).unwrap();
+        world::instance_id(&target).unwrap()
+    };
+    for (base, root, name) in [(0, world::SNAPSHOT_ROOT, "early"), (3, "received", "late")] {
+        let mut actions = vec![];
+        if base != 0 {
+            actions.push(json!({"kind":"create","sequence":base+1,"node":{
+                "id":root,"class_name":"DataModel","name":"received","properties":{"GameId":321}}}));
+        }
+        actions.push(json!({"kind":"create","sequence":base+2,"node":{
+            "id":format!("{name}-pkg"),"class_name":"Folder","name":"Pkg","parent":root}}));
+        actions.push(json!({"kind":"create","sequence":base+3,"node":{
+            "id":name,"class_name":"ModuleScript","name":"Module","parent":format!("{name}-pkg")}}));
+        world::apply_delta_with_lua(&lua, &ctx, &json!({
+            "version":1,"delta":true,"sequence":base+3,"actions":actions
+        }), None).unwrap();
+        assert_eq!(resolve(), name);
+    }
+    assert_eq!(crate::rust_host::scoped_user::experience(&ctx), 321);
+    world::apply_delta_with_lua(&lua, &ctx, &json!({
+        "version":1,"delta":true,"sequence":7,
+        "actions":[{"kind":"destroy","sequence":7,"id":"received"}]
+    }), None).unwrap();
+    assert_eq!(resolve(), "early");
+    assert_eq!(crate::rust_host::scoped_user::experience(&ctx), 0);
+}
+
+#[test]
 fn pinned_builtin_single_entry_validation_accepts_exact_member_only() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
