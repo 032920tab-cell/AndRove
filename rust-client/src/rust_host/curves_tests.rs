@@ -113,6 +113,41 @@ fn float_sampling_uses_time_scaled_tangents_and_exact_boundaries() {
 }
 
 #[test]
+fn received_subtree_deletion_releases_curve_storage_only_after_commit() {
+    let (lua, root, _) = setup();
+    lua.load(r#"
+        local folder=Instance.new("Folder",workspace)
+        for i=1,32 do
+            local curve=Instance.new("FloatCurve",folder)
+            curve:InsertKey(FloatCurveKey.new(0,i))
+        end
+        local keep=Instance.new("MarkerCurve",workspace)
+        keep.Name="Keep"
+        keep:InsertMarkerAtTime(0,"survives")
+    "#).exec().unwrap();
+    let peer = Rc::new(RefCell::new(root.borrow().fork_for_actor("worker")));
+    let mut w = root.borrow_mut();
+    let id = w.nodes.matching_class_ids(|c| c=="Folder").next().unwrap().to_owned();
+    let seq = w.sequence + 1;
+    let remove = json!({"kind":"remove","id":id,"sequence":seq});
+    let bad = json!({"version":1,"delta":true,"sequence":seq+1,"actions":[
+        remove,{"kind":"invalid","sequence":seq+1}]});
+    assert!(w.apply_delta(&bad,None).is_err());
+    assert_eq!(w.curve_state.entries.len(),33);
+    assert!(Arc::ptr_eq(&w.curve_state.entries,&peer.borrow().curve_state.entries));
+    let valid = json!({"version":1,"delta":true,"sequence":seq,"actions":[remove]});
+    w.apply_delta(&valid,None).unwrap();
+    assert_eq!(w.curve_state.entries.len(),1);
+    let (id, entry) = w.curve_state.entries.iter().next().unwrap();
+    assert_eq!(w.curve_state.bytes,id.len()+entry.data.bytes());
+    assert_eq!(peer.borrow().curve_state.entries.len(),33);
+    peer.borrow_mut().sync_actor_fork(&w);
+    assert!(Arc::ptr_eq(&w.curve_state.entries,&peer.borrow().curve_state.entries));
+    drop(w);
+    lua.load("assert(workspace.Keep:GetMarkerAtIndex(1).Value=='survives')").exec().unwrap();
+}
+
+#[test]
 fn curve_maps_are_shared_between_idle_peers_and_independent_after_a_write() {
     let (lua, root, _) = setup();
     lua.load(

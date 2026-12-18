@@ -1842,14 +1842,6 @@ impl World {
             }
             return Err(error);
         }
-        // Commit cache removals only after receipt validation. The before
-        // images include descendants omitted from the removal action.
-        if !self.scale_state.is_empty() && delta["actions"].as_array()
-            .is_some_and(|actions| actions.iter().any(removals))
-        {
-            let gone = before_nodes.keys().filter(|id| !self.nodes.is_live(id)).cloned().collect();
-            self.scale_state.remove_destroyed(&gone);
-        }
         if let Some(before) = assembly_before {
             // An overflowed before-image records overflow whatever the after-image
             // is (see `AssemblyHistory::record`): skip building the second graph.
@@ -1916,13 +1908,30 @@ impl World {
         if delta.get("script_sources").is_some() {
             self.script_catalog_generation = Arc::new(());
         }
-        for id in before_nodes.keys() {
-            if self.assets.active() {
-                super::editable::Assets::reconcile(self, id);
+        // Only release per-instance storage after the entire receipt
+        // commits. Before-images include children removed with a parent.
+        let removed = delta["actions"].as_array().is_some_and(|a| a.iter().any(removals));
+        let mut gone = std::collections::HashSet::new();
+        for id in before_nodes.into_keys() {
+            self.nodes.compact_destroyed(&id);
+            if removed && !self.nodes.is_live(&id) {
+                self.release_instance_storage(&id);
+                if !self.scale_state.is_empty() { gone.insert(id); }
+            } else if self.assets.active() {
+                super::editable::Assets::reconcile(self, &id);
             }
-            self.nodes.compact_destroyed(id);
         }
+        self.scale_state.remove_destroyed(&gone);
         Ok(())
+    }
+
+    fn release_instance_storage(&mut self, id: &str) {
+        self.curve_state.remove(id);
+        self.assets.remove(id);
+        self.visuals.remove(id);
+        self.scrolling.remove(id);
+        self.styling.remove(id);
+        self.fingers.remove(id);
     }
 
     /// Whether this client simulates the part itself: part of its own
@@ -9149,17 +9158,14 @@ pub(super) fn destroy_with_journal(lua: &Lua, ctx: &WorldRef, root_id: &str, jou
         w.material_history
             .record(material_before, after, false, sequence);
     }
-    ctx.borrow_mut().scale_state.remove_destroyed(&seen);
-    drop(seen);
-    for id in &selected {
+    {
         let mut w = ctx.borrow_mut();
-        w.curve_state.remove(id);
-        w.assets.remove(id);
-        w.visuals.remove(id);
-        w.scrolling.remove(id);
-        w.styling.remove(id);
-        w.fingers.remove(id);
+        w.scale_state.remove_destroyed(&seen);
+        for id in &selected {
+            w.release_instance_storage(id);
+        }
     }
+    drop(seen);
     if journal {
         let mut mutation = json!({"kind":"destroy","ids":selected});
         if actor_internal_revision {
