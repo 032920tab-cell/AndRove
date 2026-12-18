@@ -1185,6 +1185,7 @@ fn mul_rot_t(r: &[f64; 9], v: [f64; 3]) -> [f64; 3] {
 }
 
 fn build_shape_geometry(frame: CFrameValue, half: [f64; 3], shape: i64) -> (Bounds, ShapeGeometry) {
+    let half = super::geometry::collision_half(half, shape);
     // Fast exact path for unrotated or pure Y-rotated blocks (r[4] == +1).
     let y_aligned = shape == 1
         && (frame.rotation[4] - 1.0).abs() < 1e-6
@@ -1305,6 +1306,40 @@ fn build_shape_geometry(frame: CFrameValue, half: [f64; 3], shape: i64) -> (Boun
         },
         ShapeGeometry::Curved { frame, half, shape },
     )
+}
+
+#[cfg(test)]
+mod curved_clearance_tests {
+    use super::*;
+
+    fn curved(position: [f64; 3], half: [f64; 3], shape: i64) -> ShapeGeometry {
+        let frame = CFrameValue::new(position, [1., 0., 0., 0., 1., 0., 0., 0., 1.]);
+        build_shape_geometry(frame, half, shape).1
+    }
+
+    #[test]
+    fn thin_curves_grazing_the_agent_between_sample_heights_block_travel() {
+        for obstacle in [
+            curved([0., 0.5, 1.099], [0.1; 3], 0),
+            curved([0., 0.5, 1.099], [2., 0.1, 0.1], 2),
+        ] {
+            assert!(obstacle.intersects_cylinder(0., 0., 1., 0., 6.));
+            assert!(!obstacle.intersects_cylinder(0., 0., 0.98, 0., 6.));
+            assert!(!obstacle.intersects_cylinder(0., 0., 1., 0.61, 6.));
+        }
+    }
+
+    #[test]
+    fn nonuniform_curves_use_physics_radii_for_floors_and_clearance() {
+        for obstacle in [
+            curved([0.; 3], [1., 3., 4.], 0),
+            curved([0.; 3], [2., 1., 4.], 2),
+        ] {
+            assert_eq!(obstacle.vertical_span_at(0., 0.), Some((-1., 1.)));
+            assert_eq!(obstacle.vertical_span_at(0., 2.), None);
+            assert!(!obstacle.intersects_cylinder(0., 2., 0.5, -1., 1.));
+        }
+    }
 }
 
 impl ShapeGeometry {
@@ -1520,52 +1555,30 @@ impl ShapeGeometry {
                 polygon_disk_intersects(&mut pts[..count], [cx, cz], radius)
             }
             Self::Curved { frame, half, shape } => {
-                // Sample vertical segment `[y_lo, y_hi]` at 5 points + exact y-closest projection.
-                let samples = 6usize;
-                for s in 0..=samples {
-                    let y = y_lo + (y_hi - y_lo) * (s as f64 / samples as f64);
-                    let lp = mul_rot_t(
-                        &frame.rotation,
-                        [
-                            cx - frame.position[0],
-                            y - frame.position[1],
-                            cz - frame.position[2],
-                        ],
-                    );
-                    let closest_local = if *shape == 0 {
-                        // Sphere / ellipsoid surface approximation via scaled radial projection.
-                        let nx = lp[0] / half[0];
-                        let ny = lp[1] / half[1];
-                        let nz = lp[2] / half[2];
-                        let len = (nx * nx + ny * ny + nz * nz).sqrt();
-                        if len <= 1.0 {
-                            lp
-                        } else {
-                            [lp[0] / len, lp[1] / len, lp[2] / len]
-                        }
-                    } else {
-                        let clamped_x = lp[0].clamp(-half[0], half[0]);
-                        let ny = lp[1] / half[1];
-                        let nz = lp[2] / half[2];
-                        let len = ny.hypot(nz);
-                        if len <= 1.0 {
-                            [clamped_x, lp[1], lp[2]]
-                        } else {
-                            [clamped_x, lp[1] / len, lp[2] / len]
-                        }
-                    };
-                    let rw = mul_rot(&frame.rotation, closest_local);
-                    let wx = frame.position[0] + rw[0];
-                    let wy = frame.position[1] + rw[1];
-                    let wz = frame.position[2] + rw[2];
-                    if wy >= y_lo - 0.15
-                        && wy <= y_hi + 0.15
-                        && (wx - cx).powi(2) + (wz - cz).powi(2) <= radius * radius
-                    {
-                        return true;
-                    }
+                let radius = radius.max(0.);
+                if *shape == 0 {
+                    // Distance from the ball center to the finite agent cylinder.
+                    let [x, y, z] = frame.position;
+                    let radial = ((x - cx).hypot(z - cz) - radius).max(0.);
+                    let vertical = y - y.clamp(y_lo, y_hi);
+                    return radial * radial + vertical * vertical <= half[0] * half[0];
                 }
-                false
+                use super::geometry::{primitives_overlap, PosedPrimitive};
+                let obstacle = PosedPrimitive {
+                    position: frame.position,
+                    rotation: frame.rotation,
+                    size: half.map(|h| h * 2.),
+                    shape: *shape,
+                };
+                // Cylinder length runs along local X. Rotate it onto world Y.
+                let diameter = (2. * radius).max(1e-9);
+                let agent = PosedPrimitive {
+                    position: [cx, (y_lo + y_hi) * 0.5, cz],
+                    rotation: [0., -1., 0., 1., 0., 0., 0., 0., 1.],
+                    size: [(y_hi - y_lo).max(1e-9), diameter, diameter],
+                    shape: 2,
+                };
+                primitives_overlap(&obstacle, &agent).unwrap_or(true)
             }
             Self::Triangle { pts } => {
                 let mut clipped = [[0.0; 2]; 12];
