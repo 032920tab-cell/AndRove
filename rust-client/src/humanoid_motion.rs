@@ -179,37 +179,65 @@ impl MoverLimit {
         // A saturated drive accelerates throughout the step. Applying even
         // part of it as an initial speed makes a weak lift leave the floor
         // before gravity has acted, and makes travel depend on step size.
-        let factors = |amount: f64, limit: f64| {
-            if amount > limit * dt { (0., limit / amount) } else { (1., 0.) }
+        // When the target is reachable, solve |dv/t + da| = limit for
+        // the ramp duration. Preserve both end speed and integrated distance
+        // in the stepper's constant-acceleration representation.
+        let factors = |amount: f64, limit: f64, speed_sq: f64, bias: f64, gravity_sq: f64| {
+            if amount > limit * dt { return (0., Some(limit / amount), 0.); }
+            if speed_sq == 0. || dt <= 0. { return (1., None, 0.); }
+            let spare = limit*limit - gravity_sq;
+            let root = (bias*bias + spare*speed_sq).max(0.).sqrt();
+            let time = if bias < 0. {
+                speed_sq / (root - bias)
+            } else if spare > 0. {
+                (bias + root) / spare
+            } else {
+                dt
+            };
+            let fraction = (time/dt).clamp(0., 1.);
+            (1.-fraction, None, fraction/dt)
+        };
+        let vector = |delta: Vec3, compensation: Vec3, required: Vec3, limit| {
+            factors(required[0].hypot(required[1]).hypot(required[2]), limit,
+                dot_axis(delta, delta), dot_axis(delta, compensation), dot_axis(compensation, compensation))
+        };
+        let scalar = |delta: f64, compensation: f64, required: f64, cap: Option<f64>| {
+            cap.map_or((1.,None,0.), |limit| factors(required.abs(),limit,
+                delta*delta,delta*compensation,compensation*compensation))
         };
         match self {
             Self::Magnitude(limit) => {
-                let (s, rate) = factors(impulse[0].hypot(impulse[1]).hypot(impulse[2]), limit);
+                let (s, rate, ramp) = vector(dv, da, impulse, limit);
                 for i in 0..3 {
                     v[i] += dv[i] * s;
-                    acceleration[i] += da[i] * s + impulse[i] * rate;
+                    acceleration[i] += rate.map_or_else(|| da[i] + dv[i]*ramp, |r| impulse[i]*r);
                 }
             }
             Self::PlaneAndLine { normal, plane, line } => {
                 let along = dot_axis(impulse, normal);
                 let planar: Vec3 = std::array::from_fn(|i| impulse[i] - normal[i]*along);
-                let (p, pr) = factors(planar[0].hypot(planar[1]).hypot(planar[2]), plane);
-                let (l, lr) = line.map_or((1.,0.), |cap| factors(along.abs(), cap));
-                let v_line = dot_axis(dv, normal) * (l - p);
-                let a_line = dot_axis(da, normal) * (l - p);
+                let dl = dot_axis(dv, normal);
+                let gl = dot_axis(da, normal);
+                let dp = std::array::from_fn(|i| dv[i] - normal[i]*dl);
+                let gp = std::array::from_fn(|i| da[i] - normal[i]*gl);
+                let (p, pr, pt) = vector(dp, gp, planar, plane);
+                let (l, lr, lt) = scalar(dl, gl, along, line);
+                let a_line = lr.map_or_else(|| gl + dl*lt, |r| along*r);
                 for i in 0..3 {
-                    v[i] += p*dv[i] + normal[i]*v_line;
-                    acceleration[i] += p*da[i] + normal[i]*a_line
-                        + planar[i]*pr + normal[i]*along*lr;
+                    v[i] += p*dp[i] + normal[i]*dl*l;
+                    let a_plane = pr.map_or_else(|| gp[i] + dp[i]*pt, |r| planar[i]*r);
+                    acceleration[i] += a_plane + normal[i]*a_line;
                 }
             }
             Self::Axes { basis, caps } => {
                 for (axis, cap) in basis.into_iter().zip(caps) {
                     if cap == Some(0.) { continue; }
                     let amount = dot_axis(impulse, axis);
-                    let (s, rate) = cap.map_or((1.,0.), |a| factors(amount.abs(), a));
-                    let velocity = dot_axis(dv, axis) * s;
-                    let gravity = dot_axis(da, axis) * s + amount * rate;
+                    let delta = dot_axis(dv, axis);
+                    let compensation = dot_axis(da, axis);
+                    let (s, rate, ramp) = scalar(delta, compensation, amount, cap);
+                    let velocity = delta * s;
+                    let gravity = rate.map_or_else(|| compensation + delta*ramp, |r| amount*r);
                     for i in 0..3 {
                         v[i] += axis[i] * velocity;
                         acceleration[i] += axis[i] * gravity;
@@ -1646,6 +1674,41 @@ mod tests {
             m.step(&world, &r15(), &params(), &cmd, DT, &mut vec![]);
             for i in 0..3 {
                 assert!((m.velocity[i] - expected[i]).abs() < 1e-8, "{axes:?}: {:?}", m.velocity);
+            }
+        }
+    }
+
+    #[test]
+    fn zero_budget_cannot_cancel_gravity() {
+        for limit in [
+            MoverLimit::Magnitude(0.),
+            MoverLimit::PlaneAndLine { normal: [0.,1.,0.], plane: 0., line: Some(0.) },
+        ] {
+            let mut v = [0.;3];
+            let mut acceleration = [0., -196.2, 0.];
+            limit.drive(&mut v, &mut acceleration, [10.;3], [0.;3], DT);
+            assert_eq!(v, [0.;3]);
+            assert_eq!(acceleration, [0.,-196.2,0.]);
+        }
+    }
+
+    #[test]
+    fn capped_drive_reaches_speed_mid_step_then_coasts() {
+        let world = CollisionWorld::new(Vec::new());
+        for steps in [1, 2, 7, 24] {
+            for (axis, cap) in [([1.,0.,0.],40.), ([0.,1.,0.],params().gravity+40.)] {
+                let mut m = Motion::new([0.,100.,0.], [0.;3], false);
+                let mut cmd = input([0.;3]);
+                cmd.mover_velocity = Some(axis.map(|a| a*2.));
+                cmd.mover_axes = MoverAxes::Line(axis);
+                cmd.mover_max_accel = Some(MoverLimit::Magnitude(cap));
+                for _ in 0..steps {
+                    m.step(&world, &r15(), &params(), &cmd, 0.1/steps as f64, &mut vec![]);
+                }
+                // 50 ms ramp at 40 studs/s² followed by 50 ms at 2 studs/s.
+                let distance = dot_axis(m.position, axis) - 100.*axis[1];
+                assert!((distance - 0.15).abs() < 1e-8, "{steps} {axis:?}: {distance}");
+                assert!((dot_axis(m.velocity, axis) - 2.).abs() < 1e-8);
             }
         }
     }
