@@ -564,6 +564,7 @@ pub struct World {
     actor_root_joint_cursor: Option<(u64, u64)>,
     lightweight_assets: bool,
     pub effects: JsonMap<String, Json>,
+    pub(super) remote_bytes: super::remotes::QueueBytes,
     /// Present only for a root frame with no observer of its mutation reply.
     frame_poses: Option<world_frame_poses::Journal>,
     pub focused_textbox: Option<String>,
@@ -888,6 +889,7 @@ impl World {
             actor_root_joint_cursor: None,
             lightweight_assets: self.lightweight_assets,
             effects: JsonMap::new(),
+            remote_bytes: Default::default(),
             frame_poses: None,
             focused_textbox: self.focused_textbox.clone(),
             focused_text: self.focused_text.clone(),
@@ -1386,6 +1388,7 @@ impl World {
                 .and_then(Json::as_bool)
                 .unwrap_or(false),
             effects: JsonMap::new(),
+            remote_bytes: Default::default(),
             frame_poses: None,
             focused_textbox: None,
             focused_text: String::new(),

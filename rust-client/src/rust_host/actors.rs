@@ -1534,7 +1534,7 @@ impl ActorVm {
         } else {
             "ready"
         };
-        let effects = Json::Object(std::mem::take(&mut self.world.borrow_mut().effects));
+        let effects = Json::Object(self.world.borrow_mut().take_all_effects());
         let mutations = effects
             .get("mutations")
             .cloned()
@@ -1632,7 +1632,7 @@ fn merge_actor_world_effects(
 ) -> Result<()> {
     let (actor_world, effects) = {
         let actor = actor_vm.borrow();
-        let effects = std::mem::take(&mut actor.world.borrow_mut().effects);
+        let effects = actor.world.borrow_mut().take_all_effects();
         (actor.world.clone(), effects)
     };
     let has_movement = effects

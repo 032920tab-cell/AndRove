@@ -61,6 +61,11 @@ impl World {
     pub(crate) fn take_frame_effects(&mut self, export_mutations: bool) -> JsonMap<String, Json> {
         debug_assert!(!export_mutations || !self.numeric_poses());
         self.frame_poses = None;
+        self.take_all_effects()
+    }
+
+    pub(crate) fn take_all_effects(&mut self) -> JsonMap<String, Json> {
+        self.remote_bytes = Default::default();
         std::mem::take(&mut self.effects)
     }
 }
