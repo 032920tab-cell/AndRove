@@ -25,14 +25,53 @@ fn ladder(ctx: &world::WorldRef, id: &str, rot: [f64; 9]) -> Option<(Point, f64,
     Some(([-rot[2], -rot[5], -rot[8]], offset, height))
 }
 
-fn floor_offsets(rot: [f64; 9], size: Point) -> impl Iterator<Item = Point> {
+fn floor_offsets(ctx: &world::WorldRef, part: &str, rot: [f64; 9], size: Point)
+    -> (f64, impl Iterator<Item = Point>) {
+    let shape = geometry::simulation_shape(&ctx.borrow(), part);
+    let half = geometry::collision_half(scale3(size, 0.5), shape.into());
+    let axis = col0(&rot);
+    let horizontal = axis[0].hypot(axis[2]);
+    let disk = shape == 0 || (shape == 2 && horizontal < 1e-7);
+    let bottom = match shape {
+        0 => half[0],
+        2 => half[0] * axis[1].abs() + half[1] * horizontal,
+        _ => world_extents(&rot, half)[1],
+    };
+    let radial = 0.9 * half[1];
+    let diagonal = radial * std::f64::consts::FRAC_1_SQRT_2;
     // Project the box onto the horizontal plane. A vertical local axis
     // contributes no footprint, so upright and quarter-turned parts keep
     // four distinct rays even with float32 rotation noise.
     let span = std::array::from_fn::<_, 3, _>(|i| {
         if rot[i].abs() < 1e-7 && rot[6+i].abs() < 1e-7 { 0. } else { size[i] * 0.45 }
     });
-    (0..8).filter_map(move |bits| {
+    let offsets = (0..8).filter_map(move |bits| {
+        if disk {
+            let (x,z) = match bits / 2 {
+                0 => (radial, 0.),
+                1 => (0., radial),
+                2 => (diagonal, diagonal),
+                _ => (diagonal, -diagonal),
+            };
+            return Some(if bits % 2 == 0 { [x,0.,z] } else { [-x,0.,-z] });
+        }
+        if shape == 2 {
+            // Project each cap onto the floor. Sample both sides of the
+            // axle and the world X/Z extrema, independent of axial spin.
+            let sign = if bits % 2 == 0 { 1. } else { -1. };
+            let cap = scale3(axis, sign * 0.9 * half[0]);
+            if bits < 4 {
+                let side = if bits < 2 { radial } else { -radial };
+                return Some(add3(cap, scale3([-axis[2],0.,axis[0]], side / horizontal)));
+            }
+            let i = if bits < 6 { 0 } else { 2 };
+            if axis[i].abs() < 1e-7 { return None; }
+            let mut rim = scale3(axis, -axis[i]);
+            rim[i] += 1.;
+            let length = len3(rim);
+            if length < 1e-7 { return None; }
+            return Some(add3(cap, scale3(rim, sign * axis[i].signum() * radial / length)));
+        }
         let mut corner = span;
         for (i, value) in corner.iter_mut().enumerate() {
             if bits & (1 << (2-i)) != 0 {
@@ -41,7 +80,8 @@ fn floor_offsets(rot: [f64; 9], size: Point) -> impl Iterator<Item = Point> {
             }
         }
         Some(mul_mat_vec(&rot, corner))
-    })
+    });
+    (bottom, offsets)
 }
 
 // World-space search envelope, independent of whether a ray has a hit.
@@ -64,7 +104,7 @@ fn extents(ctx: &world::WorldRef, id: &str) -> Option<Aabb3> {
         }
     } else {
         if let Some(size) = read_part_size(ctx, &part) {
-            for offset in floor_offsets(rot, size) {
+            for offset in floor_offsets(ctx, &part, rot, size).1 {
                 for i in [0, 2] {
                     bounds.min[i] = bounds.min[i].min(p[i] + offset[i]);
                     bounds.max[i] = bounds.max[i].max(p[i] + offset[i]);
@@ -168,8 +208,8 @@ pub(super) fn probe_at(
         return Ok(None);
     };
     let mut best: Option<Hit> = None;
-    let bottom = world_extents(&rot, scale3(size, 0.5))[1];
-    for offset in floor_offsets(rot, size) {
+    let (bottom, offsets) = floor_offsets(ctx, part, rot, size);
+    for offset in offsets {
         if let Some(hit) = cast([p[0] + offset[0], p[1], p[2] + offset[2]], down, true)? {
             if hit.0.distance + 1e-7 * bottom.max(1.) >= bottom
                 && best.as_ref().is_none_or(|b| hit.0.distance < b.0.distance)
@@ -488,6 +528,36 @@ mod checks {
         )
         .exec()
         .unwrap();
+    }
+
+    #[test]
+    fn round_floor_sensor_tracks_rim_without_box_corners_or_spin() {
+        let (lua, _, _) = tests::setup_world(vec![]);
+        lua.load(r#"
+            local v = Vector3.new
+            local root = Instance.new("Part", workspace)
+            local edge = Instance.new("Part", workspace)
+            root.Anchored, edge.Anchored = true, true
+            root.Size, edge.Size = v(4,4,4), v(.25,1,.25)
+            local s = Instance.new("ControllerPartSensor", root)
+            s.SearchDistance = 5
+            for _, shape in {Enum.PartType.Ball, Enum.PartType.Cylinder} do
+                root.Shape = shape
+                for _, spin in {0, .6, 1.1} do
+                    root.CFrame = CFrame.new(0,20,0)*CFrame.Angles(0,0,math.pi/2)*CFrame.Angles(spin,0,0)
+                    edge.Position = v(1.8,17.5,1.8)
+                    assert(not s.SensedPart, "phantom support at box corner")
+                    edge.Position = v(1.8,17.5,0)
+                    assert(s.SensedPart == edge, "missed round rim")
+                    local lo, hi = s:GetExtents()
+                    assert((lo-v(-1.8,15,-1.8)).Magnitude < .0001)
+                    assert((hi-v(1.8,20,1.8)).Magnitude < .0001)
+                end
+            end
+            root.CFrame = CFrame.new(0,20,0)*CFrame.Angles(.6,0,0)
+            edge.Position = v(1.8,17.5,1.8)
+            assert(s.SensedPart == edge, "horizontal cylinder lost cap edge")
+        "#).exec().unwrap();
     }
 
     #[test]
