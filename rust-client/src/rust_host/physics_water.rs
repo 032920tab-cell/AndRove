@@ -257,6 +257,44 @@ fn disk(t: f64) -> [f64; 3] {
     [area, first, (area + 3. * t * first) * 0.25]
 }
 
+// Normalized axial/radial first and second moments, volume and its
+// derivative with respect to water height. The fully wet strip is analytic.
+fn cylinder_strip(a: f64, b: f64, height: f64) -> [f64; 7] {
+    let low = ((height - a) / b).clamp(-1., 1.);
+    let high = ((height + a) / b).clamp(-1., 1.);
+    let full = disk(low);
+    let mut sums = [0., full[1], full[0] / 3., 0., full[2], full[0], 0.];
+    // On the partially wet strip use t=sin(theta) to remove the
+    // square-root singularities at the rim. Gauss pairs avoid the
+    // cancellation of large polynomial terms for near-horizontal axes.
+    let mid = (low.asin() + high.asin()) * 0.5;
+    let span = (high.asin() - low.asin()) * 0.5;
+    for (node, weight) in [
+        (0.125233408511469, 0.249147045813403),
+        (0.367831498998180, 0.233492536538355),
+        (0.587317954286617, 0.203167426723066),
+        (0.769902674194305, 0.160078328543346),
+        (0.904117256370475, 0.106939325995318),
+        (0.981560634246719, 0.047175336386512),
+    ] {
+        for angle in [mid - span * node, mid + span * node] {
+            let (t, chord) = angle.sin_cos();
+            let q = (0.5 + (height - b*t) / (2.*a)).clamp(0., 1.);
+            let strip = 2. * span * weight * chord * chord / std::f64::consts::PI;
+            let w = strip * q;
+            sums[5] += w;
+            sums[6] += strip / (2. * a);
+            let x = q - 1.;
+            sums[0] += w*x;
+            sums[1] += w*t;
+            sums[2] += w*(x*x + q*q/3.);
+            sums[3] += w*x*t;
+            sums[4] += w*t*t;
+        }
+    }
+    sums
+}
+
 fn cylinder_cap(
     wet: &mut water::Immersion,
     pos: [f64; 3],
@@ -273,11 +311,16 @@ fn cylinder_cap(
     let (fraction, axial, radial, gradient) = if b <= a * 1e-8 {
         let f = wet.fraction;
         (f, -f * (1. - f), 0., 0.5 / extent)
-    } else if a <= b * 1e-5 {
+    } else if a <= b * 1e-10 {
         let t = (height / b).clamp(-1., 1.);
         let [area, first, _] = disk(t);
         let slope = 2. * (1. - t * t).sqrt() / (std::f64::consts::PI * b);
         (area, -a * slope / 3., first, slope)
+    } else if a < b * 0.01 || height + extent < extent * 0.01 {
+        // Near horizontal or barely wet, differencing antiderivatives
+        // magnifies roundoff by (b/a)^2 before dividing by the volume.
+        let [x, y, _, _, _, volume, slope] = cylinder_strip(a, b, height);
+        (volume, x, y, slope)
     } else {
         let lo = disk((height - a) / b);
         let hi = disk((height + a) / b);
@@ -422,6 +465,36 @@ fn cylinder_spin_matches_independent_disk_slices() {
             let actual = wet_spin(2, half, &rot, [0.; 3], &wet, omega);
             assert!(len3(sub3(actual,reference))<1.0e-5,
                 "tilt {angle}, fill {f}: {actual:?} vs {reference:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn shallow_cylinder_lift_stays_centered_across_small_tilts() {
+    let half = [3., 1., 1.];
+    for tilt in [1.01e-5_f64, -1.01e-5, 2e-5, 5e-5, 1e-4, 3e-4, 1e-3] {
+        let s = tilt / half[0];
+        let c = (1. - s*s).sqrt();
+        let rot = [c, -s, 0., s, c, 0., 0., 0., 1.];
+        let extent = extents(2, &rot, half)[1];
+        for f in [0.0001, 0.002, 0.03, 0.16, 0.9] {
+            let mut wet = water::Immersion { fraction: f, ..Default::default() };
+            cylinder_cap(&mut wet, [0.; 3], &rot, half, extent);
+            let height = (2.*f - 1.) * extent;
+            let mut volume = 0.;
+            let mut moment = 0.;
+            let n = 32768;
+            for i in 0..n {
+                let x = 6. * (i as f64 + 0.5) / n as f64 - 3.;
+                let area = disk((height - x*s) / c)[0];
+                volume += area;
+                moment += x * area;
+            }
+            let actual = mul_mat_vec(&transpose_mat(&rot), wet.center)[0];
+            let expected = moment / volume;
+            assert!((actual - expected).abs() < 1e-6,
+                "tilt {tilt}, fill {f}: lift at {actual}, expected {expected}");
         }
     }
 }
@@ -718,40 +791,12 @@ fn cylinder_spin(
         let cross = side + (length * fraction).powi(2) / 3.;
         return [2. * side * omega[0], cross * omega[1], cross * omega[2]];
     }
-    let [mx, my, xx, xy, yy] = if a <= b * 1.0e-5 {
+    let [mx, my, xx, xy, yy] = if a <= b * 1.0e-10 {
         let [area, first, second] = disk(height / b);
         [0., first, area / 3., 0., second]
     } else {
-        let low = ((height - a) / b).clamp(-1., 1.);
-        let high = ((height + a) / b).clamp(-1., 1.);
-        let full = disk(low);
-        let mut sums = [0., full[1], full[0] / 3., 0., full[2]];
-        // On the partially wet strip use t=sin(theta) to remove the
-        // square-root singularities at the rim. Gauss pairs avoid the
-        // cancellation of large polynomial terms for near-horizontal axes.
-        let mid = (low.asin() + high.asin()) * 0.5;
-        let span = (high.asin() - low.asin()) * 0.5;
-        for (node, weight) in [
-            (0.125233408511469, 0.249147045813403),
-            (0.367831498998180, 0.233492536538355),
-            (0.587317954286617, 0.203167426723066),
-            (0.769902674194305, 0.160078328543346),
-            (0.904117256370475, 0.106939325995318),
-            (0.981560634246719, 0.047175336386512),
-        ] {
-            for angle in [mid - span * node, mid + span * node] {
-                let (t, chord) = angle.sin_cos();
-                let q = (0.5 + (height - b*t) / (2.*a)).clamp(0., 1.);
-                let w = 2. * span * weight * chord * chord * q / std::f64::consts::PI;
-                let x = q - 1.;
-                sums[0] += w*x;
-                sums[1] += w*t;
-                sums[2] += w*(x*x + q*q/3.);
-                sums[3] += w*x*t;
-                sums[4] += w*t*t;
-            }
-        }
-        sums
+        let [x, y, xx, xy, yy, _, _] = cylinder_strip(a, b, height);
+        [x, y, xx, xy, yy]
     };
     let inv = fraction.recip();
     let vx = length*length*(xx*inv - (mx*inv).powi(2)).max(0.);
