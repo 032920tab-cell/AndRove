@@ -762,6 +762,11 @@ pub(crate) fn received_with_budget(grid:&crate::save_game::terrain::Liquid, shap
         // A single interval (including a thin surface) remains exact.
         let span=scale3(ext,2./N as f64);
         let layers=i64::from(hi[1])-i64::from(lo[1])+1;
+        if shape == 0 && layers <= (N*N) as i64 {
+            if let Some(wet) = sphere_layers(grid, center, half[0], min, span, lo[1], layers, omega) {
+                return wet;
+            }
+        }
         if let Some((axis @ (0 | 2), size)) = disk {
             // Merge equal samples along the barrel, not across heights:
             // separated horizontal strips have different chords and moments.
@@ -826,6 +831,45 @@ pub(crate) fn received_with_budget(grid:&crate::save_game::terrain::Liquid, shap
         2=>drum.finish(center),
         _=>poly.finish(body),
     }
+}
+
+// Keep the vertical gaps between disk sections. Merge equal horizontal
+// samples into rectangles first so fragmented shores can fall back to
+// bins without spending another full budget on sphere intersections.
+fn sphere_layers(grid: &crate::save_game::terrain::Liquid, center: Vector, radius: f64,
+    min: Vector, span: Vector, bottom: i32, layers: i64, omega: Option<Vector>) -> Option<Immersion> {
+    let samples = |dim: usize| -> [i32; N] {
+        std::array::from_fn(|i| ((min[dim] + (i as f64 + 0.5)*span[dim])/CELL_SIZE).floor() as i32)
+    };
+    let xs = samples(0);
+    let zs = samples(2);
+    let mut cuts = [[0u8; 7]; N*N*N];
+    let mut count = 0;
+    for k in 0..layers {
+        let mut rows = zs.map(|z| xs.map(|x| grid.cell([x, bottom+k as i32, z])));
+        for z in 0..N {
+            for x in 0..N {
+                let Some(pair) = rows[z][x] else { continue };
+                let mut end = x+1;
+                while end < N && rows[z][end] == Some(pair) { end += 1; }
+                let mut back = z;
+                while back < N && rows[back][x..end].iter().all(|&v| v == Some(pair)) {
+                    rows[back][x..end].fill(None);
+                    back += 1;
+                }
+                *cuts.get_mut(count)? = [x as u8,end as u8,z as u8,back as u8,k as u8,pair[0],pair[1]];
+                count += 1;
+            }
+        }
+    }
+    let mut ball = sphere::Cut::default();
+    ball.omega = omega;
+    for &[x,end,z,back,k,base,top] in &cuts[..count] {
+        let level = |v: u8| (f64::from(bottom)+f64::from(k)+f64::from(v)/255.)*CELL_SIZE;
+        let point = |i: u8, j: u8, y| [min[0]+f64::from(i)*span[0],y,min[2]+f64::from(j)*span[2]];
+        ball.add(center,radius,point(x,z,level(base)),point(end,back,level(top)),1.);
+    }
+    Some(ball.finish(center,radius))
 }
 
 // A four-stud edit can refine the entire snapshot. Scan contiguous rows

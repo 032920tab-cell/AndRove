@@ -1155,6 +1155,54 @@ mod tests {
     }
 
     #[test]
+    fn flooded_sphere_keeps_separate_disk_layers_after_cut_budget() {
+        use crate::rust_host::geometry::terrain_voxels::water::received_with_budget;
+        let mut lake = Liquid::default();
+        for x in 0..8 { for y in 0..5 { for z in 0..8 {
+            lake.insert_tile([x,y,z],Layer::Uniform([0,128]));
+        }}}
+        assert!(!lake.visit([0;3],[63;3],512,|_,_,_|{}));
+        let rot = rove_client_core::physics::IDENTITY_ROTATION;
+        let wet = received_with_budget(&lake,0,[128.;3],&rot,[256.;3],512,Some([1.;3]));
+        // Integrate horizontal disks in unit sphere coordinates, omitting
+        // the common pi factor from volume and moments.
+        let (mut volume,mut first,mut second,mut side,mut slope) = (0.,0.,0.,0.,0.);
+        for i in 0..40 {
+            let a = i as f64 / 32. - 1.;
+            let b = a + 128./(255.*32.);
+            let d = |n| b.powi(n)-a.powi(n);
+            volume += d(1)-d(3)/3.;
+            first += d(2)/2.-d(4)/4.;
+            second += d(3)/3.-d(5)/5.;
+            side += (d(1)-2.*d(3)/3.+d(5)/5.)/4.;
+            slope -= d(2);
+        }
+        assert!((wet.fraction-0.75*volume).abs()<1e-9,"{wet:?}");
+        assert!((wet.gradient-0.75*slope/128.).abs()<1e-9);
+        assert!((wet.center[1]-128.*(1.+first/volume)).abs()<1e-8);
+        let axial = second/volume-(first/volume).powi(2);
+        let radial = side/volume;
+        for (actual,expected) in wet.spin_load.unwrap().into_iter().zip([axial+radial,2.*radial,axial+radial]) {
+            assert!((actual-128.*128.*expected).abs()<1e-6);
+        }
+        // A shoreline through the center halves every disk. Test both
+        // sides without spin so the dry columns cannot contribute twice.
+        for start in [0,4] {
+            let mut shore = Liquid::default();
+            for x in start..start+4 { for y in 0..5 { for z in 0..8 {
+                shore.insert_tile([x,y,z],Layer::Uniform([0,128]));
+            }}}
+            assert!(!shore.visit([0;3],[63;3],512,|_,_,_|{}));
+            let half = received_with_budget(&shore,0,[128.;3],&rot,[256.;3],512,None);
+            assert!((half.fraction-wet.fraction/2.).abs()<1e-9);
+            assert!((half.gradient-wet.gradient/2.).abs()<1e-9);
+            assert!((half.center[1]-wet.center[1]).abs()<1e-8);
+            assert_eq!(half.center[0]<128.,start==0);
+            assert!(half.spin_load.is_none());
+        }
+    }
+
+    #[test]
     fn horizontal_drum_keeps_separated_wet_bands_and_one_sided_loads() {
         use crate::rust_host::geometry::terrain_voxels::water::received_with_budget;
         let w = [1.,-2.,3.];
