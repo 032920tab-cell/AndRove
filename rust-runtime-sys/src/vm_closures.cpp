@@ -1476,6 +1476,17 @@ static int vector_index(lua_State* L) {
     lua_settop(L, 2);
     size_t len = 0;
     const char* key = lua_type(L, 2) == LUA_TSTRING ? lua_tolstring(L, 2, &len) : nullptr;
+    if (key && lua_isvector(L, 1) && len >= 3 && len <= 7 && lua_istable(L, lua_upvalueindex(2))) {
+        // Resolve the method directly in the VM. Calling a Rust lookup
+        // followed by a protected Lua clone would add two native frames.
+        lua_pushvalue(L, 2);
+        lua_rawget(L, lua_upvalueindex(2));
+        if (lua_iscfunction(L, -1)) {
+            lua_replace(L, 1);
+            return rove_vm_clone_cfunction(L);
+        }
+        lua_pop(L, 1);
+    }
     // v:X() is no method call on Roblox: the host reports it.
     if (key != nullptr && lua_isvector(L, 1) && !rove_vm_index_by_namecall(L, key, len)) {
         const float* v = lua_tovector(L, 1);
@@ -1505,7 +1516,7 @@ extern "C" void rove_vm_wrap_vector3_new(lua_State* L) {
     lua_pushcclosurek(L, vector3_new, "new", 1, nullptr);
 }
 extern "C" void rove_vm_wrap_vector_index(lua_State* L) {
-    lua_pushcclosurek(L, vector_index, nullptr, 1, nullptr);
+    lua_pushcclosurek(L, vector_index, nullptr, 2, nullptr);
 }
 
 // GetChildren/GetDescendants in one call: with the instance handle cache and a

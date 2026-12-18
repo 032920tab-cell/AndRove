@@ -815,6 +815,20 @@ fn run_as_game_script(lua: &Lua, sched: &scheduler::SchedulerRef, source: &str) 
 // first, pcall costs a level too: 198 nested wraps under a pcall call
 // through and 199 don't (199 and 200 before getfenv).
 #[test]
+fn vector_methods_do_not_consume_extra_coroutine_frames() {
+    let (lua, _ctx, sched) = setup();
+    run_as_game_script(&lua, &sched, r#"
+        local v = Vector3.new(1, 2, 3)
+        for n = 195, 198 do
+            local f = function() return v:Dot(v), v:Cross(v), v:Abs() end
+            for _ = 1, n do f = coroutine.wrap(f) end
+            local ok, dot, cross, abs = pcall(f)
+            assert(ok and dot == 14 and cross == Vector3.zero and abs == v, tostring(dot))
+        end
+    "#);
+}
+
+#[test]
 fn coroutine_wrap_overflow_is_catchable_and_does_not_poison_the_next_resume() {
     let (lua, _ctx, sched) = setup();
     run_as_game_script(&lua, &sched, r#"
