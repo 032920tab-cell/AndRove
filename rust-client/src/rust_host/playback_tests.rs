@@ -819,6 +819,62 @@ fn content_status_observes_real_transitions_without_requesting_assets() -> mlua:
 }
 
 #[test]
+fn sound_asset_aliases_clear_paused_state_and_cancel_old_decoder() -> mlua::Result<()> {
+    let (lua, ctx) = animation_content_test_world("", "");
+    let scheduler = Rc::new(RefCell::new(super::super::scheduler::Scheduler::new()));
+    super::super::scheduler::install(&lua, &scheduler)?;
+    let value: Value = lua.load(r#"
+        s = Instance.new("Sound", workspace)
+        s.SoundId = "rbxasset://workspace/old.mp3"
+        return s
+    "#).eval()?;
+    let id = world::instance_id(&value).unwrap();
+    let index = sound_state(&lua, &ctx, &id)?;
+    let queue = || {
+        let (tx, rx) = mpsc::channel();
+        let mut store = ensure_store(&lua);
+        store.sounds[index].attempted = true;
+        store.sounds[index].pending = Some(rx);
+        tx
+    };
+    let pump = || super::super::scheduler::step(
+        &lua, &scheduler, Instant::now(), Duration::from_millis(50)
+    );
+    queue().send(Some(4.)).unwrap();
+    lua.load("s:Play()").exec()?;
+    step(&lua, &ctx, 0.5)?;
+    pump();
+    lua.load(r#"
+        s:Pause()
+        counts = {SoundId=0, AudioContent=0, IsLoaded=0, TimeLength=0, TimePosition=0, Playing=0}
+        for key in counts do
+            s:GetPropertyChangedSignal(key):Connect(function() counts[key] += 1 end)
+        end
+        s.SoundId = s.SoundId
+        s.AudioContent = s.AudioContent
+        assert(s.IsLoaded and s.TimeLength == 4 and s.TimePosition == .5)
+        s.AudioContent = Content.fromUri("rbxasset://workspace/new.mp3")
+        assert(s.SoundId == "rbxasset://workspace/new.mp3")
+        assert(not s.IsLoaded and s.TimeLength == 0 and s.TimePosition == 0)
+    "#).exec()?;
+    pump();
+    for key in ["TimePosition", "TimeLength"] {
+        assert_eq!(world::get_property(&ctx, &id, key)?.as_f64(), Some(0.));
+    }
+    assert_eq!(world::get_property(&ctx, &id, "IsLoaded")?, json!(false));
+    let old = queue();
+    lua.load(r#"
+        for key, n in counts do assert(n == (key == "Playing" and 0 or 1), key .. ":" .. n) end
+        s:Play()
+        s.SoundId = "rbxassetid://123"
+        assert(s.AudioContent == Content.fromUri(s.SoundId))
+    "#).exec()?;
+    assert!(old.send(Some(5.)).is_err());
+    pump();
+    lua.load("assert(counts.SoundId == 2 and counts.AudioContent == 2 and not s.Playing)").exec()
+}
+
+#[test]
 fn sound_deferred_play_obeys_latest_intent_and_decoder_failure() -> mlua::Result<()> {
     let (lua, ctx) = animation_content_test_world("", "");
     let scheduler = Rc::new(RefCell::new(super::super::scheduler::Scheduler::new()));

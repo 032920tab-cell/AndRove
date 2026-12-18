@@ -1193,6 +1193,20 @@ impl SoundRegions {
 }
 
 impl SoundState {
+    fn replace_asset(&mut self, asset: String) {
+        self.asset = asset;
+        self.position = 0.;
+        self.requested_position = 0.;
+        self.duration = None;
+        self.loaded = false;
+        self.attempted = false;
+        self.decode_failed = false;
+        self.playing = false;
+        self.loops = 0;
+        self.pending = None;
+        self.pending_action = None;
+    }
+
     fn bounds(&self) -> ([f64; 2], [f64; 2]) {
         let len = self.duration.unwrap_or(86400.).max(0.);
         match &self.regions {
@@ -1797,28 +1811,7 @@ fn sound_load(lua: &Lua, ctx: &WorldRef, id: &str, index: usize) -> mlua::Result
         let mut store = ensure_store(lua);
         let s = &mut store.sounds[index];
         if s.asset != uri {
-            let (wk, weak_world, looped, speed, volume) =
-                (s.world_key, s.world.clone(), s.looped, s.speed, s.volume);
-            *s = SoundState {
-                regions: s.regions.take(),
-                world_key: wk,
-                world: weak_world,
-                id: id.into(),
-                asset: uri.clone(),
-                attempted: false,
-                decode_failed: false,
-                position: 0.,
-                requested_position: 0.,
-                duration: None,
-                playing: false,
-                loaded: false,
-                looped,
-                speed,
-                volume,
-                loops: 0,
-                pending: None,
-                pending_action: None,
-            };
+            s.replace_asset(uri.clone());
         }
         if s.attempted {
             return Ok(s.loaded);
@@ -2077,6 +2070,75 @@ sound_getter_adapter!(get_sound_resumed_signal, "Resumed");
 sound_getter_adapter!(get_sound_stopped_signal, "Stopped");
 sound_getter_adapter!(get_sound_ended_signal, "Ended");
 sound_getter_adapter!(get_sound_loop_signal, "DidLoop");
+fn set_sound_asset(
+    lua: &Lua, ctx: &WorldRef, id: &str, key: &str, value: Value,
+) -> mlua::Result<bool> {
+    use super::reflection::{as_address, as_content};
+    let raw = if key == "SoundId" {
+        checked_sound_value(key, &value)?
+    } else {
+        let raw = values::to_json(lua, &value)?;
+        if raw.get("$content").is_none() {
+            return Err(err("Expected Content"));
+        }
+        raw
+    };
+    let address = as_address(raw.clone());
+    let uri = address.as_str().ok_or_else(|| err("invalid SoundId"))?;
+    if uri.len() > 16384 || uri.contains('\0') {
+        return Err(err("invalid SoundId"));
+    }
+    let old = world::get_property(ctx, id, "AudioContent")
+        .map(as_content)
+        .unwrap_or_else(|_| as_content(world::get_property(ctx, id, "SoundId").unwrap_or_default()));
+    let changed = old != as_content(raw.clone());
+    let live = ctx.borrow().nodes.is_live(id);
+    let index = if live {
+        Some(sound_state(lua, ctx, id)?)
+    } else {
+        let wk = world_key(ctx);
+        ensure_store(lua).sounds.iter().position(|s| s.world_key == wk && s.id == id)
+    };
+    let mut playing = false;
+    let mut moved = false;
+    let mut loaded = false;
+    let mut timed = false;
+    if let Some(index) = index {
+        let mut store = ensure_store(lua);
+        let s = &mut store.sounds[index];
+        if !changed && s.asset == uri && !s.decode_failed {
+            return Ok(true);
+        }
+        playing = s.playing;
+        moved = s.position != 0.;
+        loaded = s.loaded;
+        timed = s.duration.is_some();
+        s.replace_asset(uri.to_owned());
+    }
+    if live && loaded {
+        world::set_engine_property(ctx, id, "IsLoaded", json!(false), None)?;
+    }
+    if live && timed {
+        world::set_engine_property(ctx, id, "TimeLength", json!(0.), None)?;
+    }
+    world::set_property(lua, ctx, id, key, raw)?;
+    if live {
+        sync_sound_feedback(lua, ctx, id, playing.then_some(false), moved.then_some(0.))?;
+        if loaded {
+            world::emit_property_changed(lua, ctx, id, "IsLoaded")?;
+        }
+        if timed {
+            world::emit_property_changed(lua, ctx, id, "TimeLength")?;
+        }
+        if key == "AudioContent" && as_address(old) != address {
+            world::emit_property_changed_direct(lua, ctx, id, "SoundId")?;
+        } else if key == "SoundId" && changed {
+            world::emit_property_changed_direct(lua, ctx, id, "AudioContent")?;
+        }
+    }
+    Ok(true)
+}
+
 fn sound_setter(
     lua: &Lua,
     ctx: &WorldRef,
@@ -2095,10 +2157,13 @@ fn sound_setter(
     if !world::is_a(ctx, id, "Sound")
         || !matches!(
             key,
-            "SoundId" | "TimePosition" | "PlaybackSpeed" | "Volume" | "Playing" | "Looped"
+            "SoundId" | "AudioContent" | "TimePosition" | "PlaybackSpeed" | "Volume" | "Playing" | "Looped"
         )
     {
         return Ok(false);
+    }
+    if matches!(key, "SoundId" | "AudioContent") {
+        return set_sound_asset(lua, ctx, id, key, value);
     }
     if !ctx.borrow().nodes.is_live(id) {
         // Roblox lets scripts keep writing to a destroyed Sound (only Parent
@@ -2120,18 +2185,6 @@ fn sound_setter(
                         s.position = checked.as_f64().unwrap_or(s.position);
                         s.requested_position = s.position;
                     }
-                    "SoundId" => {
-                        s.asset = checked.as_str().unwrap_or_default().to_owned();
-                        s.position = 0.;
-                        s.requested_position = 0.;
-                        s.duration = None;
-                        s.loaded = false;
-                        s.attempted = false;
-                        s.decode_failed = false;
-                        s.pending = None;
-                        s.pending_action = None;
-                        s.playing = false;
-                    }
                     _ => {}
                 }
             }
@@ -2148,37 +2201,6 @@ fn sound_setter(
         // Repeated true writes must preserve Play vs Resume; false cancels either.
         was_playing = s.playing || (key == "Playing" && s.pending_action.is_some());
         match key {
-            "SoundId" => {
-                let new = match &value {
-                    Value::String(v) => {
-                        if v.as_bytes().contains(&0) {
-                            return Err(err("SoundId must not contain NUL"));
-                        }
-                        v.to_str()?.to_string()
-                    }
-                    _ => return Err(err("SoundId must be a string")),
-                };
-                if new.len() > 16384 {
-                    return Err(err("SoundId is too long"));
-                }
-                s.position = 0.;
-                s.requested_position = 0.;
-                s.duration = None;
-                s.loaded = false;
-                s.asset = new.clone();
-                s.attempted = false;
-                s.decode_failed = false;
-                s.playing = false;
-                s.loops = 0;
-                s.pending = None;
-                s.pending_action = None;
-                drop(store);
-                world::set_property(lua, ctx, id, key, json!(new))?;
-                if was_playing {
-                    sync_sound_feedback(lua, ctx, id, Some(false), Some(0.))?;
-                }
-                return Ok(true);
-            }
             "TimePosition" => {
                 let n = number_value(&value)?;
                 if !(0.0..=86400.0).contains(&n) {
@@ -2288,6 +2310,7 @@ macro_rules! sound_setter_adapter {
     };
 }
 sound_setter_adapter!(set_sound_id, "SoundId");
+sound_setter_adapter!(set_sound_content, "AudioContent");
 sound_setter_adapter!(set_sound_time_position, "TimePosition");
 sound_setter_adapter!(set_sound_speed, "PlaybackSpeed");
 sound_setter_adapter!(set_sound_volume, "Volume");
@@ -3769,6 +3792,7 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
     }
     for (key, setter) in [
         ("SoundId", set_sound_id as world::Setter),
+        ("AudioContent", set_sound_content),
         ("TimePosition", set_sound_time_position),
         ("PlaybackSpeed", set_sound_speed),
         ("Volume", set_sound_volume),
