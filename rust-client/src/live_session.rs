@@ -1911,7 +1911,7 @@ impl ReceivedWorld {
         // removed before tag 13 never joined the completed world. Reuse
         // the VM's lookup and stop looking up receive-only joins once seen.
         if let Some(engine) = self.engine.as_mut() {
-            let local_player = local_player_id(&view, &self.player_ids, self.user_id)?;
+            let local_player = local_player_id(&view, &self.player_ids, self.user_id, self.announced_players.as_ref())?;
             self.world_and_player_seen |= self.initial_tag && local_player.is_some();
             if let Err(error) = engine.observe(
                 &self.core,
@@ -1927,7 +1927,9 @@ impl ReceivedWorld {
             }
             self.flush_remote_physics_poses();
         } else if self.initial_tag && !self.world_and_player_seen {
-            self.world_and_player_seen = local_player_id(&view, &self.player_ids, self.user_id)?.is_some();
+            self.world_and_player_seen = local_player_id(
+                &view, &self.player_ids, self.user_id, self.announced_players.as_ref(),
+            )?.is_some();
         }
         self.stage_timings
             .entry("vm_enqueue")
@@ -2352,7 +2354,7 @@ impl ReceivedWorld {
                     // A touch the server wouldn't accept from this client is
                     // dropped (and counted), never a reason to end the session.
                     let local_owner = *local_owner.get_or_insert_with(|| {
-                        local_player_id(&view, &self.player_ids, self.user_id).ok().flatten().and_then(|player| {
+                        local_player_id(&view, &self.player_ids, self.user_id, self.announced_players.as_ref()).ok().flatten().and_then(|player| {
                             local_network_owner(
                                 &view,
                                 &player,
@@ -3058,7 +3060,7 @@ impl ReceivedWorld {
         let Some(world) = self.core.world_view() else {
             return Ok(None);
         };
-        local_player_id(&world, &self.player_ids, self.user_id)
+        local_player_id(&world, &self.player_ids, self.user_id, self.announced_players.as_ref())
     }
     fn finish_engine(&mut self) -> Option<Value> {
         self.engine.take().map(|engine| {
@@ -3433,6 +3435,7 @@ fn local_player_id<'a>(
     world: &rove_client_core::world::WorldView,
     player_ids: impl IntoIterator<Item = &'a String>,
     user_id: u64,
+    announced: Option<&rove_client_core::rpc::AnnouncedPlayers>,
 ) -> Result<Option<String>, &'static str> {
     let mut matches = player_ids.into_iter().filter(|id| {
         world.class_name(id) == Some("Player")
@@ -3447,7 +3450,9 @@ fn local_player_id<'a>(
     // until it belongs to Players. Check ambiguity before filtering;
     // an already-bound RPC session still validates every receipt.
     Ok(result.filter(|id| {
-        world.parent(id).and_then(|parent| world.class_name(parent)) == Some("Players")
+        world.parent(id).is_some_and(|parent| {
+            rove_client_core::rpc::AnnouncedPlayers::accepts_parent(announced, world, parent)
+        })
     }))
 }
 
@@ -7466,6 +7471,27 @@ mod runtime_tests {
         assert_eq!(p["world_packets_committed"], 1);
         assert_eq!(p["world_nodes"], 2);
         assert_eq!(p["initial_world_tag_received"], false);
+    }
+
+    #[test]
+    fn late_user_id_waits_for_the_announced_players_service() {
+        let mut world = engine_world();
+        world.ingest(&fixture_globals()).unwrap();
+        assert!(world.announced_players.is_some());
+        world.ingest(&[131, 16, 13, 0, 0, 0, 0]).unwrap();
+        world.ingest(&fixture_create(4, 1, &[], 1)).unwrap();
+        world.ingest(&fixture_create(3, 2, &0f64.to_le_bytes(), 4)).unwrap();
+        let mut user_id = vec![131, 3, 1, 3, 0, 0, 0, 0, 0, 0];
+        user_id.extend(42f64.to_le_bytes());
+        user_id.push(0);
+        world.ingest(&user_id).unwrap();
+        assert_eq!(world.local_player().unwrap(), None);
+        assert!(!world.world_and_player_seen);
+        assert!(world.rpc.is_none());
+        world.ingest(&[131, 3, 1, 3, 0, 0, 0, 2, 0, 0, 1, 2, 0, 0, 0, 0]).unwrap();
+        assert_eq!(world.local_player().unwrap().as_deref(), Some("1:3"));
+        assert!(world.world_and_player_seen);
+        assert!(world.rpc.is_some());
     }
 
     #[test]
