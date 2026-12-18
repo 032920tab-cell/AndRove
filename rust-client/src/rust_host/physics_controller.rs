@@ -683,25 +683,21 @@ impl Drive {
                         };
                     }
                 }
-                let mut change = if distance > limit {
+                let change = if distance > limit {
                     scale3(delta, limit / distance)
                 } else {
                     delta
                 };
-                if gap < -tolerance {
-                    // The solver advances position using the updated velocity.
-                    // Only the post-contact fraction contributes belt travel.
-                    let supported = (1. + gap / (approach * h)).clamp(0., 1.);
-                    change = scale3(change, supported);
-                }
+                // Compute the response at contact, not at the beginning
+                // of a step that was partly spent in free fall.
+                let landing = gap < -tolerance;
                 // Predict the floor height under the next footprint, so
                 // climbing a ramp does not lag a full substep behind it.
                 let lateral = add3(current, change);
                 let slope_rate = -dot3(lateral, normal) / alignment;
-                // For a crossing, gap/h consumes the distance to contact.
                 // While lifting, only gravity can brake the ascent.
                 let braking = gravity * up[1];
-                let mut correction = gap / h;
+                let mut correction = if landing { 0. } else { gap / h };
                 if gap > 0. && braking > 0. {
                     let half_step = 0.5 * braking * h;
                     let safe =
@@ -722,6 +718,16 @@ impl Drive {
                 } else {
                     requested
                 };
+                if landing {
+                    // Sweep only the supported fraction of the correction.
+                    // As with rotating supports, keep the exit velocity
+                    // unless another contact or actuator overrides it.
+                    let supported = (1. + gap / (approach * h)).clamp(0., 1.);
+                    let exit = add3(b.lin_vel, response);
+                    b.lin_vel = add3(b.lin_vel, scale3(response, supported));
+                    self.arc = Some((b.lin_vel, exit));
+                    return;
+                }
                 b.lin_vel = add3(b.lin_vel, response);
                 // A planted foot follows the rotating velocity field. Sweep
                 // the chord through collision detection and keep the exit
@@ -1287,6 +1293,29 @@ mod checks {
                 assert((p.Position-v(0,{height},0)-expected*.01).Magnitude<.001,tostring(p.Position))
             "#))
         }
+    }
+
+    #[test]
+    fn halfway_landing_keeps_exit_velocity_separate_from_travel() {
+        run(r#"
+            workspace.Gravity=0
+            m.MovingDirection=Vector3.zero
+            m.ActiveController=g
+            workspace.Baseplate.AssemblyLinearVelocity=v(8,0,0)
+            workspace.Baseplate.CustomPhysicalProperties=PhysicalProperties.new(1,1,0,1,1)
+            g.Friction=1
+            local h=1/240
+            for _, cap in {100,4} do
+                p.Position=v(0,3+6*h,0)
+                p.AssemblyLinearVelocity=v(0,-12,0)
+                g.StandForce=p.AssemblyMass*cap/h
+                workspace:StepPhysics(h)
+                local exit=v(math.min(8,cap),-12+math.min(12,cap),0)
+                local expected=v(0,3,0)+exit*h/2
+                assert((p.Position-expected).Magnitude<.0001,tostring(p.Position))
+                assert((p.AssemblyLinearVelocity-exit).Magnitude<.001,tostring(p.AssemblyLinearVelocity))
+            end
+        "#)
     }
 
     #[test]
