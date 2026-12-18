@@ -778,13 +778,19 @@ impl Rewind {
         // A motor can be turning in place. Compare against the labeled
         // step (not a nearby position match) and ignore sub-degree noise.
         // Ordinary walking retains its locally controlled facing.
-        let motor_mismatch = pose.rotation.is_some_and(|r| {
+        let motor_mismatch = pose.rotation.as_mut().is_some_and(|r| {
+            let Some(row) = self.movers.iter().rev().find(|(at, ..)| ahead(server_step, *at) >= 0)
+                else { return false };
+            if row.3.is_none() || !crate::physics_sender::validate_rotation(*r) { return false; }
+            // A tilt-only motor leaves yaw to the Humanoid. Merge the
+            // labeled heading even when a position error also needs replay.
+            // Teleports explicitly replace the whole pose.
+            if !confirmed_teleport && row.5.as_ref().is_some_and(|g| g.free_yaw) {
+                *r = super::prediction_facing::preserve_yaw(*r, at_step.rotation);
+            }
             let delta = r.iter().zip(at_step.rotation).map(|(a,b)| (a-b).powi(2)).sum::<f64>();
             // Squared Frobenius distance between rotations = 8 sin²(angle/2).
             delta > 8. * (0.5_f64.to_radians().sin()).powi(2)
-                && crate::physics_sender::validate_rotation(r)
-                && self.movers.iter().rev().find(|(at, ..)| ahead(server_step, *at) >= 0)
-                    .is_some_and(|row| row.3.is_some() && !row.5.as_ref().is_some_and(|g| g.free_yaw))
         });
         let correct = error > POSITION_TOLERANCE || vertical_mismatch || launch_mismatch || motor_mismatch;
         let r = |v: [f64; 3]| v.map(|x| (x * 100.0).round() / 100.0);
@@ -1058,6 +1064,31 @@ impl Rewind {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tilt_only_motor_reconciles_roll_without_replacing_local_heading() {
+        for (roll, offset, replay) in [(0_f64,0.,false),(0.005,0.,false),(0.4,0.,true),(0.4,2.,true)] {
+            let mut sim = test_simulator([0.,100.,0.]);
+            sim.motor_spin = Some([0.;3]);
+            sim.motor_group = super::super::motor_group(&serde_json::json!({
+                "yaw_driven":false, "motor_spin":[0.,0.,0.],
+                "motor_cost":[[1.,0.,0.],[0.,1.,0.],[0.,0.,1.]],
+                "motor_group":[{"speed":[0.,0.,0.],"gain":1000.,"limits":[0.,0.,60.]}]
+            })).unwrap();
+            let mut rewind = Rewind::default();
+            sim.rotation = [0.,0.,1., 0.,1.,0., -1.,0.,0.];
+            rewind.advance(&mut sim,100,None,0.,|_,_|{}).unwrap();
+            let (s,c) = roll.sin_cos();
+            let pose = ServerPose { step: Some(100), center:[offset,100.,0.], velocity:[0.;3],
+                rotation:Some([c,-s,0., s,c,0., 0.,0.,1.]) };
+            rewind.advance(&mut sim,104,None,0.,|_,_|{}).unwrap();
+            rewind.advance(&mut sim,104,Some(pose),0.,|_,_|{}).unwrap();
+            assert_eq!(rewind.replayed_steps,if replay {4} else {0});
+            assert!((sim.rotation[2]-1.).abs()<1e-7);
+            assert!((sim.rotation[3]-if replay {s} else {0.}).abs()<1e-7);
+            assert!((sim.state.center[0]-offset).abs()<1e-7);
+        }
+    }
 
     #[test]
     fn tilt_only_motor_preserves_walking_yaw_in_both_prediction_paths() {
