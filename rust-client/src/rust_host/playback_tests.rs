@@ -229,6 +229,17 @@ fn invalid_elapsed_is_rejected() {
 
 #[test]
 fn workspace_wave_metadata_yields_deterministic_local_duration() {
+    let bytes = workspace_tone();
+    assert_eq!(audio_duration(&bytes), Some(1.0));
+    assert_eq!(audio_duration(b"RIFFbad"), None);
+    let result = queue_audio_decode(&bytes)
+        .unwrap()
+        .recv_timeout(Duration::from_secs(2))
+        .unwrap();
+    assert_eq!(result, Some(1.0));
+}
+
+fn workspace_tone() -> Vec<u8> {
     let data_bytes = 16_000u32;
     let mut bytes = Vec::new();
     bytes.extend_from_slice(b"RIFF");
@@ -244,13 +255,49 @@ fn workspace_wave_metadata_yields_deterministic_local_duration() {
     bytes.extend_from_slice(b"data");
     bytes.extend_from_slice(&data_bytes.to_le_bytes());
     bytes.resize(bytes.len() + data_bytes as usize, 0);
-    assert_eq!(audio_duration(&bytes), Some(1.0));
-    assert_eq!(audio_duration(b"RIFFbad"), None);
-    let result = queue_audio_decode(bytes)
-        .unwrap()
-        .recv_timeout(Duration::from_secs(2))
-        .unwrap();
-    assert_eq!(result, Some(1.0));
+    bytes
+}
+
+#[test]
+fn workspace_sound_waits_for_decoder_capacity() -> mlua::Result<()> {
+    let (lua, ctx) = animation_content_test_world("", "");
+    super::super::source_helpers::install_audio_fixture(&lua, workspace_tone());
+    lua.set_app_data(BusyDecoder);
+    lua.load(r#"
+        cp=game:GetService("ContentProvider")
+        uri="rbxasset://workspace/tone.wav"
+        clips={}
+        for i=1,20 do
+            local s=Instance.new("Sound",workspace)
+            s.SoundId=uri
+            s:Play()
+            clips[i]=s
+        end
+        clips[2]:Stop()
+        clips[3].SoundId=""
+        clips[4]:Destroy()
+    "#).exec()?;
+    step(&lua, &ctx, 1.)?;
+    lua.load(r#"
+        assert(cp.RequestQueueSize==1)
+        assert(cp:GetAssetFetchStatus(uri)==Enum.AssetFetchStatus.Loading)
+        assert(not clips[1].Playing and clips[1].TimePosition==0)
+    "#).exec()?;
+    lua.remove_app_data::<BusyDecoder>();
+    for _ in 0..300 {
+        step(&lua, &ctx, 0.)?;
+        if lua.load("return cp.RequestQueueSize==0").eval::<bool>()? { break; }
+        thread::sleep(Duration::from_millis(2));
+    }
+    step(&lua, &ctx, 0.25)?;
+    lua.load(r#"
+        assert(cp.RequestQueueSize==0)
+        assert(cp:GetAssetFetchStatus(uri)==Enum.AssetFetchStatus.Success)
+        assert(clips[1].Playing and clips[1].TimePosition==.25)
+        assert(clips[2].IsLoaded and not clips[2].Playing)
+        assert(not clips[3].IsLoaded and not clips[3].Playing)
+        for i=5,20 do assert(clips[i].Playing and clips[i].TimeLength==1) end
+    "#).exec()
 }
 
 #[cfg(target_os = "macos")]

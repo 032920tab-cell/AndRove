@@ -83,7 +83,7 @@ fn state(store: &Store, ctx: &WorldRef, reference: &str) -> Status {
             }
             if sound.loaded {
                 return Status::Success;
-            } else if sound.pending.is_some() {
+            } else if sound.pending.is_some() || sound.waiting_decode {
                 result = Status::Loading;
             } else if sound.decode_failed && result == Status::None {
                 result = Status::Failure;
@@ -130,7 +130,7 @@ pub(crate) fn queue_size(
     }
     let key = world_key(ctx);
     for sound in &store.sounds {
-        if sound.world_key == key && sound.pending.is_some() && !sound.asset.is_empty() {
+        if sound.world_key == key && (sound.pending.is_some() || sound.waiting_decode) && !sound.asset.is_empty() {
             pending.insert(sound.asset.as_str());
         }
     }
@@ -170,7 +170,7 @@ pub(super) fn cache_decoded(
     if assets.is_empty() { return Vec::new(); }
     let wk = world_key(ctx);
     let pending: HashSet<_> = store.sounds.iter()
-        .filter(|s| s.world_key == wk && s.pending.is_some())
+        .filter(|s| s.world_key == wk && (s.pending.is_some() || s.waiting_decode))
         .map(|s| s.asset.as_str()).collect();
     let mut results = HashMap::new();
     let mut order = Vec::new();

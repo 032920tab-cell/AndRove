@@ -1286,6 +1286,7 @@ impl SoundState {
         self.playing = false;
         self.loops = 0;
         self.mixer_pending = false;
+        self.waiting_decode = false;
         self.pending = None;
         self.pending_action = None;
     }
@@ -1324,6 +1325,7 @@ struct SoundState {
     loops: u64,
     pending: Option<Receiver<Option<f64>>>,
     mixer_pending: bool,
+    waiting_decode: bool,
     pending_action: Option<PendingSoundStart>,
 }
 #[derive(Clone)]
@@ -1452,6 +1454,7 @@ fn prune_sounds(sounds: &mut Vec<SoundState>) {
         // decoder status. Only transport state needs a voice.
         if !s.playing
             && !s.mixer_pending
+            && !s.waiting_decode
             && s.pending.is_none()
             && s.pending_action.is_none()
             && s.position == 0.
@@ -1595,6 +1598,7 @@ fn sound_state(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<usize> {
         volume,
         loops: 0,
         mixer_pending: false,
+        waiting_decode: false,
         pending: None,
         pending_action: None,
     });
@@ -1916,25 +1920,39 @@ fn audio_duration_audio_toolbox(bytes: &[u8]) -> Option<f64> {
     }
     result
 }
-fn queue_audio_decode(bytes: Vec<u8>) -> Option<Receiver<Option<f64>>> {
+#[derive(Debug)]
+enum DecodeError { Busy, Unavailable }
+
+#[cfg(test)]
+struct BusyDecoder;
+
+fn workspace_decode(lua: &Lua, uri: &str) -> Option<Result<Receiver<Option<f64>>, DecodeError>> {
+    #[cfg(test)]
+    if lua.app_data_ref::<BusyDecoder>().is_some() { return Some(Err(DecodeError::Busy)); }
+    super::source_helpers::with_workspace_asset(lua, uri, queue_audio_decode)
+}
+
+fn queue_audio_decode(bytes: &[u8]) -> Result<Receiver<Option<f64>>, DecodeError> {
     const MAX_COUNT: usize = 16;
     const MAX_BYTES: usize = 128 * 1024 * 1024;
     static QUEUE: OnceLock<Mutex<(usize, usize)>> = OnceLock::new();
     let len = bytes.len();
     if len < 12 || len > 100 * 1024 * 1024 {
-        return None;
+        return Err(DecodeError::Unavailable);
     }
     let counter = QUEUE.get_or_init(|| Mutex::new((0, 0)));
     {
-        let mut state = counter.lock().ok()?;
+        let mut state = counter.lock().map_err(|_| DecodeError::Unavailable)?;
         if state.0 >= MAX_COUNT || len > MAX_BYTES.saturating_sub(state.1) {
-            return None;
+            return Err(DecodeError::Busy);
         }
         state.0 += 1;
         state.1 += len;
     }
     let (send, receive) = mpsc::channel();
     let counter_ref = counter;
+    // Copy only after admission: queued voices retain just their URI.
+    let bytes = bytes.to_vec();
     let task = thread::Builder::new()
         .name("rove-audio-metadata".into())
         .spawn(move || {
@@ -1950,9 +1968,9 @@ fn queue_audio_decode(bytes: Vec<u8>) -> Option<Receiver<Option<f64>>> {
             state.0 = state.0.saturating_sub(1);
             state.1 = state.1.saturating_sub(len);
         }
-        return None;
+        return Err(DecodeError::Unavailable);
     }
-    Some(receive)
+    Ok(receive)
 }
 fn sync_sound_feedback(
     lua: &Lua,
@@ -2023,14 +2041,19 @@ fn sound_load(lua: &Lua, ctx: &WorldRef, id: &str, index: usize) -> mlua::Result
         }
         return Ok(false);
     }
-    let Some(bytes) = super::source_helpers::resolve_workspace_asset(lua, &uri) else {
-        return Ok(false);
-    };
-    let Some(pending) = queue_audio_decode(bytes) else {
+    let Some(result) = workspace_decode(lua, &uri) else {
         return Ok(false);
     };
     let previous = content_status::get(lua, ctx, &uri);
-    ensure_store(lua).sounds[index].pending = Some(pending);
+    match result {
+        Ok(rx) => ensure_store(lua).sounds[index].pending = Some(rx),
+        Err(DecodeError::Busy) => ensure_store(lua).sounds[index].waiting_decode = true,
+        Err(DecodeError::Unavailable) => {
+            let (tx, rx) = mpsc::channel();
+            drop(tx);
+            ensure_store(lua).sounds[index].pending = Some(rx);
+        }
+    }
     if matches!(previous, content_status::Status::None | content_status::Status::Failure) {
         content_status::publish(lua, ctx, &uri, content_status::Status::Loading)?;
     }
@@ -2083,7 +2106,7 @@ fn sound_action(
                 sound.position = sound.requested_position;
                 sound.requested_position = 0.;
                 sound.loops = 0;
-                if !sound.loaded && (sound.pending.is_some() || sound.mixer_pending) {
+                if !sound.loaded && (sound.pending.is_some() || sound.waiting_decode || sound.mixer_pending) {
                     sound.playing = false;
                     sound.pending_action = Some(PendingSoundStart::Play);
                     None
@@ -2094,7 +2117,7 @@ fn sound_action(
                 }
             }
             "Resume" => {
-                if !sound.loaded && (sound.pending.is_some() || sound.mixer_pending) {
+                if !sound.loaded && (sound.pending.is_some() || sound.waiting_decode || sound.mixer_pending) {
                     sound.playing = false;
                     sound.pending_action = Some(PendingSoundStart::Resume);
                     None
@@ -4283,6 +4306,14 @@ pub fn step(lua: &Lua, ctx: &WorldRef, elapsed: f64) -> mlua::Result<()> {
             continue;
         }
         let shared = sound.mixer_pending;
+        if sound.waiting_decode {
+            match workspace_decode(lua, &sound.asset) {
+                Some(Err(DecodeError::Busy)) => continue,
+                Some(Ok(rx)) => sound.pending = Some(rx),
+                _ => sound.pending = Some(mpsc::channel().1),
+            }
+            sound.waiting_decode = false;
+        }
         let decoded = if shared {
             Some(mixer.as_ref().map_or(Ok(None), |m| m.sound_duration(&sound.asset)))
         } else {

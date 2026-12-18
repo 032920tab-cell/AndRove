@@ -749,6 +749,10 @@ fn decode_workspace_uri(uri: &str) -> Option<String> {
 
 /// Resolves an asset URI only from this VM's in-memory workspace.
 pub fn resolve_workspace_asset(lua: &Lua, uri: &str) -> Option<Vec<u8>> {
+    with_workspace_asset(lua, uri, <[u8]>::to_vec)
+}
+
+pub(super) fn with_workspace_asset<T>(lua: &Lua, uri: &str, read: impl FnOnce(&[u8]) -> T) -> Option<T> {
     lua.app_data_ref::<Rc<RefCell<LocalState>>>()
         .and_then(|state| {
             let state = state.borrow();
@@ -756,8 +760,16 @@ pub fn resolve_workspace_asset(lua: &Lua, uri: &str) -> Option<Vec<u8>> {
             if decode_workspace_uri(uri).as_deref() != Some(path.as_str()) {
                 return None;
             }
-            state.files.get(path).cloned()
+            Some(read(state.files.get(path)?))
         })
+}
+
+#[cfg(test)]
+pub(super) fn install_audio_fixture(lua: &Lua, bytes: Vec<u8>) {
+    let mut state = LocalState::default();
+    state.files.insert("tone.wav".into(), bytes);
+    state.assets.insert(workspace_uri("tone.wav"), "tone.wav".into());
+    lua.set_app_data(Rc::new(RefCell::new(state)));
 }
 
 fn insert_dirs(state: &mut LocalState, path: &str) -> mlua::Result<()> {
