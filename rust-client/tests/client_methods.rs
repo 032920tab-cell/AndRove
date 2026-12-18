@@ -1889,6 +1889,33 @@ fn catalog_search_filters_sorts_and_freezes_host_results() {
 }
 
 #[test]
+fn sound_input_selection_rechecks_host_records_and_is_world_local() {
+    let mut vm = Runtime::new(snapshot(),32).unwrap();
+    vm.set_client_data_provider(Some(Box::new(LocalCatalog(json!({
+        "inputDevices":{"Test input":{"left":true,"right":false}}
+    }))))).unwrap();
+    run(&mut vm,r#"
+        audio=game:GetService("SoundService")
+        audio:SetInputDevice("Test input","left")
+        assert(not pcall(audio.SetInputDevice,audio,"Test input","right"))
+        local source,pin=audio:GetInputDevice()
+        assert(source=="Test input" and pin=="left")
+        local original=getthreadidentity()
+        setthreadidentity(2)
+        local readable=pcall(function() return audio:GetInputDevice() end)
+        setthreadidentity(original)
+        assert(not readable)
+    "#);
+    let mut other = Runtime::new(snapshot(),32).unwrap();
+    let read = r#"return game:GetService("SoundService"):GetInputDevice()"#;
+    assert_eq!(run(&mut other,read),json!(["",""]));
+    vm.patch_client_data(json!({"inputDevices":{"Test input":{"left":false}}})).unwrap();
+    assert_eq!(run(&mut vm,read),json!(["",""]));
+    vm.patch_client_data(json!({"inputDevices":null})).unwrap();
+    assert_eq!(run(&mut vm,read),json!(["",""]));
+}
+
+#[test]
 fn audio_flat_aliases_preserve_search_filters_and_reject_mixed_identities() {
     let mut initial=snapshot();
     initial["client_api"]["audioCatalog"]=json!([

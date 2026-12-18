@@ -398,7 +398,7 @@ pub(super) fn install(ctx: &WorldRef) {
             ),
             ("VideoPlayer", &["LoadAsync", "Play", "Pause", "Unload"]),
             ("HapticEffect", &["Play", "Stop", "SetWaveformKeys", "GetWaveformKeys"]),
-            ("SoundService", &["SetInputDevice"]),
+            ("SoundService", &["SetInputDevice", "GetInputDevice"]),
             ("VideoService", &["CreateVideoSamplerAsync"]),
         ],
     );

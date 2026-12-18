@@ -265,14 +265,28 @@ function M.CreateVideoSamplerAsync(_,content,options)
     sampler=object(data)
     return sampler
 end
+local function availableInput(device,pin)
+    if typeof(device)=="Instance" then
+        return owned(device) and not device:IsA("AudioDeviceInput")
+            and table.find(device:GetOutputPins(),pin)~=nil
+    end
+    return type(device)=="string" and (device=="" or read("inputDevices",device,pin)==true)
+end
 function M.SetInputDevice(service,device,pin)
     local cache=state(service)
-    if typeof(device)=="Instance" then
-        assert(owned(device) and table.find(device:GetOutputPins(),pin),"Expected a local audio output pin")
-        assert(not device:IsA("AudioDeviceInput"),"Physical inputs are unavailable")
-    else
-        assert(type(device)=="string" and (device=="" or read("inputDevices",device,pin)==true),"Audio input device unavailable")
-    end
+    assert(type(pin)=="string" and availableInput(device,pin),"Audio input device unavailable")
     cache.inputDevice={device,pin}
+end
+function M.GetInputDevice(service)
+    local cache=state(service)
+    local selected=cache.inputDevice
+    if selected then
+        -- A destroyed local source fails the live-instance check. A host
+        -- device can also disappear between selection and readback.
+        local ok,available=pcall(availableInput,selected[1],selected[2])
+        if ok and available then return selected[1],selected[2] end
+        cache.inputDevice=nil
+    end
+    return "",""
 end
 return M

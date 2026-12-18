@@ -511,6 +511,8 @@ pub trait Provider: 'static {
     /// `userThumbnails` keys are userId/ThumbnailType/ThumbnailSize (or
     /// scoped/experienceId/ followed by that key). Supply {Content, IsReady},
     /// a thumbnail service row or {data:[...]} with one matching targetId.
+    /// inputDevices maps a logical input name and GUID to a boolean.
+    /// These records describe local selections only; they grant no audio access.
     /// Unkeyed teleportArrival is read once per world. Supply only client-
     /// visible data: {guiId: local ScreenGui node ID, data: teleport value,
     /// settings: map of values carried into this experience}.
@@ -653,6 +655,7 @@ pub(super) fn lookup(
         | "textDocuments"
         | "animatedImages"
         | "clientSettings"
+        | "inputDevices"
         | "playerLocales"
         | "translations"
         | "localizationEntries"
