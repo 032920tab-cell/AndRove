@@ -12228,6 +12228,42 @@ fn vertical_distance_supports_sleep_then_release_under_gravity() {
 }
 
 #[test]
+fn fractional_distance_support_sleeps_until_length_changes() {
+    for (class, direction) in [("RopeConstraint", -1), ("RodConstraint", -1), ("RodConstraint", 1)] {
+        for length in [4.1, 4.2, 4.3] {
+            let (lua, ctx, sched) = tests::setup_world(Vec::new());
+            lua.globals().set("class", class).unwrap();
+            lua.globals().set("length", length).unwrap();
+            lua.globals().set("direction", direction).unwrap();
+            lua.load(r#"
+                workspace.Gravity = 60
+                local function body(y)
+                    local p = Instance.new("Part", workspace)
+                    p.CanCollide = false
+                    p.Position = Vector3.new(0,y,0)
+                    return p, Instance.new("Attachment",p)
+                end
+                local anchor,a = body(50)
+                anchor.Anchored = true
+                q,b = body(50+direction*length)
+                q.AssemblyLinearVelocity = Vector3.new(0,direction,0)
+                joint = Instance.new(class,workspace)
+                joint.Attachment0,joint.Attachment1,joint.Length = a,b,length
+            "#).exec().unwrap();
+            tests::pump_frames(&lua, &ctx, &sched, 10, 1./60.);
+            let state = ensure_state(&lua);
+            let before = state.borrow().runs;
+            assert!(before > 0, "initial motion never solved");
+            tests::pump_frames(&lua, &ctx, &sched, 10, 1./60.);
+            assert_eq!(state.borrow().runs, before, "{class} {length} {direction} kept stepping");
+            lua.load("joint.Length = length + 1").exec().unwrap();
+            tests::pump_frames(&lua, &ctx, &sched, 2, 1./60.);
+            lua.load("assert((q.Position.Y-50)*direction > length+.001)").exec().unwrap();
+        }
+    }
+}
+
+#[test]
 fn fractional_winch_target_sleeps_without_ignoring_a_force_cut() {
     for reverse in [false, true] {
         let (lua, ctx, sched) = tests::setup_world(Vec::new());
