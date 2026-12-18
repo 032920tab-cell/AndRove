@@ -238,6 +238,15 @@ fn rotation_before_position_retains_axis_history_without_exposing_an_origin() {
                 local child=Instance.new("Attachment",a)
                 child.Orientation=Vector3.new(0,90,0)
                 vec(child.WorldAxis,-Vector3.xAxis)
+                child.Position=Vector3.new(1,2,3)
+                child.WorldOrientation=Vector3.new(0,0,90)
+                vec(child.WorldAxis,Vector3.yAxis)
+                child.WorldAxis=Vector3.zAxis
+                child.WorldSecondaryAxis=Vector3.xAxis
+                vec(child.WorldAxis,Vector3.zAxis)
+                vec(child.WorldSecondaryAxis,Vector3.xAxis)
+                vec(child.Position,Vector3.new(1,2,3))
+                assert(not pcall(function() child.WorldPosition=Vector3.zero end))
                 assert(not pcall(function() return child.WorldPosition end))
                 child:Destroy()
                 local copy=a:Clone()
@@ -260,6 +269,21 @@ fn rotation_before_position_retains_axis_history_without_exposing_an_origin() {
             "#);
         }
     }
+}
+
+#[test]
+fn world_orientation_keeps_small_local_offset_far_from_origin() {
+    run(r#"
+        local p=Instance.new("Part",workspace)
+        p.Anchored=true
+        p.CFrame=CFrame.new(1e8,1e8,1e8)*CFrame.Angles(.3,.5,.7)
+        local a=Instance.new("Attachment",p)
+        a.Position=Vector3.new(.125,.25,.5)
+        local before=a.Position
+        a.WorldOrientation=Vector3.new(10,20,30)
+        vec(a.WorldOrientation,Vector3.new(10,20,30))
+        assert(a.Position==before,tostring(a.Position))
+    "#);
 }
 
 #[test]

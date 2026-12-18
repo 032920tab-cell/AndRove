@@ -539,6 +539,15 @@ fn parent_frame(ctx: &WorldRef, id: &str, animated: bool) -> mlua::Result<Frame>
     ancestor_frame(ctx, id, animated, false, |node| frame(ctx, node, "Transform"))
 }
 
+fn rotation_property(key: &str) -> bool {
+    matches!(key.strip_prefix("World").unwrap_or(key),
+        "Axis" | "SecondaryAxis" | "Rotation" | "Orientation")
+}
+
+fn property_parent(ctx: &WorldRef, id: &str, key: &str) -> mlua::Result<Frame> {
+    ancestor_frame(ctx, id, false, rotation_property(key), |node| frame(ctx, node, "Transform"))
+}
+
 // IK runs before the animation batch is committed. Keep the same world
 // boundaries and model pivots as TransformedWorldCFrame, substituting only
 // this frame's bone transforms.
@@ -620,9 +629,7 @@ pub(super) fn value(ctx: &WorldRef, id: &str, key: &str) -> mlua::Result<Json> {
     if key == "Transform" && world::is_a(ctx, id, "Bone") {
         return world::get_property(ctx, id, key);
     }
-    let rotation_only = matches!(key.strip_prefix("World").unwrap_or(key),
-        "Axis" | "SecondaryAxis" | "Rotation" | "Orientation");
-    let raw = if rotation_only {
+    let raw = if rotation_property(key) {
         let mut raw = components(ctx, id)?;
         rotation_workspace(&mut raw)?;
         raw
@@ -642,7 +649,7 @@ pub(super) fn value(ctx: &WorldRef, id: &str, key: &str) -> mlua::Result<Json> {
         }
         return Ok(pose.json());
     }
-    let parent = ancestor_frame(ctx, id, false, rotation_only, |node| frame(ctx, node, "Transform"))?;
+    let parent = property_parent(ctx, id, key)?;
     if key == "WorldPosition" {
         let p = rotated(parent, position(&raw)?);
         return Ok(json!({"$vector3":std::array::from_fn::<_,3,_>(|i|parent.p[i]+p[i])}));
@@ -656,7 +663,7 @@ pub(super) fn value(ctx: &WorldRef, id: &str, key: &str) -> mlua::Result<Json> {
 fn fingerprint(ctx: &WorldRef, id: &str, key: &str) -> mlua::Result<String> {
     readable_attachment(ctx, id)?;
     let parent = if WORLD.contains(&key) {
-        Some(parent_frame(ctx, id, false)?.json())
+        Some(property_parent(ctx, id, key)?.json())
     } else {
         None
     };
@@ -701,7 +708,7 @@ fn set_json(lua: &Lua, ctx: &WorldRef, id: &str, key: &str, input: &Json) -> mlu
                 .unwrap_or_else(|| json!({"$cframe":{}}))
         });
         let next = if let Some(key) = key.strip_prefix("World") {
-            let parent = parent_frame(ctx, id, false)?;
+            let parent = property_parent(ctx, id, key)?;
             let inv = parent.inv();
             match key {
                 "CFrame" => inv.mul(Frame::decode(input)?)?.json(),
@@ -716,10 +723,12 @@ fn set_json(lua: &Lua, ctx: &WorldRef, id: &str, key: &str, input: &Json) -> mlu
                     &json!({"$vector3":rotated(inv,vector_json(input)?)}),
                 )?,
                 "Orientation" => {
-                    let p = vector_json(&value(ctx, id, "WorldPosition")?)?;
-                    let mut target = angles(vector_json(input)?, true)?;
-                    target.p = p;
-                    inv.mul(target)?.json()
+                    // Only change the basis. Round-tripping a small offset
+                    // through world coordinates loses precision far from zero.
+                    let basis = Frame { p: [0.; 3], ..inv };
+                    let mut local = basis.mul(angles(vector_json(input)?, true)?)?;
+                    local.p = position(&raw)?;
+                    local.json()
                 }
                 _ => return Err(err("unsupported attachment world setter")),
             }
