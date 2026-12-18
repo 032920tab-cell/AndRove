@@ -138,16 +138,24 @@ pub(super) fn crossings(
             incoming + drive.applied_change(incoming, ma + mb, acceleration * h)
         })
     };
-    // A coasting slider can cross a stop and come back before dt. Check
-    // the outward branch of s(t) = initial*t + acceleration*t² first.
+    // Before reaching the requested speed a saturated drive adds a
+    // constant acceleration of either sign. Check each possible peak
+    // of s(t) = initial*t + a*t² against the actual drive, since braking
+    // or gravity can erase an earlier crossing by the end of the frame.
     let mut horizon = dt;
-    if initial * acceleration < 0. && drive_limits(&mc.kind, station, dt)
-        .is_none_or(|d| d.max_impulse == 0. || d.max_change == 0.)
-    {
-        let peak = -0.5 * initial / acceleration;
+    if initial != 0. {
         let distance = if initial > 0. { hi - station } else { station - lo };
-        if peak < dt && 0.5 * initial.abs() * peak >= distance {
-            horizon = peak;
+        let limit = drive_limits(&mc.kind, station, dt).map_or(0., |d| {
+            d.max_change.min(d.max_impulse * (ma + mb)) / dt
+        });
+        for a in [acceleration - limit, acceleration + limit] {
+            if initial * a < 0. {
+                let peak = -0.5 * initial / a;
+                if peak > 0. && peak < horizon && driven_rate(peak) * initial.signum() * peak >= distance {
+                    horizon = peak;
+                }
+            }
+            if limit == 0. { break; }
         }
     }
     let rate = driven_rate(horizon);

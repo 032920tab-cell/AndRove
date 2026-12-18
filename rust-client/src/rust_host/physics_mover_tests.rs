@@ -2890,6 +2890,40 @@ fn flying_rail_sweep_reaches_floor_on_return_leg() {
 }
 
 #[test]
+fn braking_rail_reaches_stop_before_motor_or_servo_can_halt_it() {
+    run(r#"
+        p.Anchored=true
+        local q,b=body(0)
+        q.Size=v(.5,.5,.5)
+        q.CanCollide=true
+        local post=body(0)
+        post.Anchored,post.CanCollide=true,true
+        post.Size=v(.5,4,4)
+        for _,cls in {"PrismaticConstraint","CylindricalConstraint"} do
+            local j=Instance.new(cls,workspace)
+            j.Attachment0,j.Attachment1=a,b
+            j.LimitsEnabled,j.Restitution=true,0
+            j.LowerLimit,j.UpperLimit=-.75,.75
+            j.MotorMaxForce,j.ServoMaxForce=1e6,14400*q.AssemblyMass
+            j.MotorMaxAcceleration=14400
+            j.Speed,j.Velocity=0,0
+            for _,mode in {Enum.ActuatorType.Motor,Enum.ActuatorType.Servo} do
+                j.ActuatorType=mode
+                for _,sign in {-1,1} do
+                    post.Position=p.Position+v(1.5*sign,0,0)
+                    q.CFrame=p.CFrame
+                    q.AssemblyLinearVelocity=v(240*sign,0,0)
+                    step()
+                    near(q.Position,p.Position+v(.75*sign,0,0),cls.." braking distance")
+                    near(q.AssemblyLinearVelocity,Vector3.zero,"braking speed")
+                end
+            end
+            j:Destroy()
+        end
+    "#);
+}
+
+#[test]
 fn upward_slider_catches_upper_stop_before_gravity_reverses_motion() {
     run(r#"
         p.Anchored=true
