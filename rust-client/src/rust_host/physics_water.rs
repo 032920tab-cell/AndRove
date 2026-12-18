@@ -164,19 +164,19 @@ fn box_cap(
 ) {
     let mut span = [0.; 3];
     let mut mask = 0usize;
-    let mut height = 0.;
     for i in 0..3 {
         let length = 2. * half[i] * rot[3 + i].abs();
-        if length > extent * 1e-7 {
+        // A tiny projection can still span the entire wet tip. The
+        // shortest-edge integral below handles zero width explicitly.
+        if length > 0. {
             span[i] = length;
             mask |= 1 << i;
-            height += length;
         }
     }
     let n = mask.count_ones();
     if n < 2 { return; } // A level box already has the correct sample.
     let reflect = wet.fraction > 0.5;
-    let depth = 2. * extent * wet.fraction.min(1. - wet.fraction) - (extent - height * 0.5);
+    let depth = 2. * extent * wet.fraction.min(1. - wet.fraction);
     if depth <= 0. { return; }
     wet.clip_plane = Some(([rot[3], rot[4], rot[5]], (2. * wet.fraction - 1.) * extent));
     let mut volume = 0.;
@@ -185,11 +185,12 @@ fn box_cap(
     let longest = if span[0] >= span[1].max(span[2]) { 0 }
         else if span[1] >= span[2] { 1 } else { 2 };
     let axis = span[longest];
-    if depth >= height - axis {
+    let across = span[(longest + 1) % 3] + span[(longest + 2) % 3];
+    if depth >= across {
         // The plane intersects every column parallel to the longest
         // projected edge. Integrate their linear fill directly: this
         // stays well conditioned even for nearly level planks.
-        volume = (depth - 0.5 * (height - axis)) / axis;
+        volume = (depth - 0.5 * across) / axis;
         slope = 1. / axis;
         moment[longest] = volume * (volume - 1.) / 2.;
         for i in 0..3 {
@@ -382,6 +383,37 @@ fn sphere_spin_matches_integrated_disks_at_flat_waterlines() {
                 assert!(len3(sub3(actual, expected)) < radius * radius * 1.0e-6,
                     "height fraction {fraction}: {actual:?} vs {expected:?}");
             }
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn thin_plank_first_contact_preserves_cross_slope_lift() {
+    let half = [100., 1., 0.25];
+    let (s, c) = 0.01_f64.sin_cos();
+    for pitch in [-3e-7_f64, 3e-7, 5e-7] {
+        let (u, v) = pitch.sin_cos();
+        let rot = [c, -s*v, s*u, s, c*v, -c*u, 0., u, v];
+        let extent = world_extents(&rot, half)[1];
+        for depth in [1e-7, 1e-5, 0.01] {
+            let mut wet = water::Immersion { fraction: depth / (2.*extent), ..Default::default() };
+            box_cap(&mut wet, [0.; 3], &rot, half, extent);
+            // At each local z the two long edges bound a right triangle.
+            let mut area = 0.;
+            let mut moment = 0.;
+            let n = 4096;
+            for i in 0..n {
+                let z = half[2] * ((2*i+1) as f64 / n as f64 - 1.);
+                let h = (depth - rot[5].abs()*half[2] - rot[5]*z).max(0.);
+                area += h*h;
+                moment += z*h*h;
+            }
+            let local = mul_mat_vec(&transpose_mat(&rot), wet.center);
+            assert!((local[2] - moment/area).abs() < 1e-7,
+                "pitch {pitch}, depth {depth}: z={}, expected {}", local[2], moment/area);
+            let expected = area / (n as f64 * 8. * s * c * v * half[0] * half[1]);
+            assert!((wet.fraction / expected - 1.).abs() < 1e-6);
         }
     }
 }
