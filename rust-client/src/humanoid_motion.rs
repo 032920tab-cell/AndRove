@@ -1638,10 +1638,9 @@ const LADDER_RAY_SPACING: f64 = 0.25;
 pub(crate) const LADDER_MAX_GAP: f64 = 2.0;
 pub(crate) const LADDER_MIN_GAP: f64 = 0.3;
 
-/// What is in front of the body, from forward rays from the feet to the head:
-/// a TrussPart's normal, the first surface's normal, and the smallest gap
-/// (studs) between two hits.
-pub(crate) fn ladder_profile(world: &CollisionWorld, p: Vec3, dims: &Dimensions, dir: Vec3, scratch: &mut Vec<u32>) -> (Option<Vec3>, Option<Vec3>, Option<f64>) {
+/// Prefer a visible truss, otherwise use the lower surface of the first
+/// climbable gap, matching the controller's bottom-up rung scan.
+pub(crate) fn ladder_ahead(world: &CollisionWorld, p: Vec3, dims: &Dimensions, dir: Vec3, scratch: &mut Vec<u32>) -> Option<Vec3> {
     let reach = body_radius(dims) + 0.75;
     let foot = p[1] - dims.root_half[1] - dims.leg;
     let top = p[1] + dims.root_half[1] + HEAD_ABOVE_ROOT;
@@ -1650,7 +1649,7 @@ pub(crate) fn ladder_profile(world: &CollisionWorld, p: Vec3, dims: &Dimensions,
     let x = p[0] + dir[0] * reach;
     let z = p[2] + dir[2] * reach;
     world.query([p[0].min(x), foot, p[2].min(z)], [p[0].max(x), top, p[2].max(z)], scratch);
-    if scratch.is_empty() { return (None, None, None); }
+    if scratch.is_empty() { return None; }
     let count = (((top - foot) / LADDER_RAY_SPACING).ceil() as usize).clamp(2, 64);
     let mut cuts = [0.; 129];
     for (i, y) in cuts[..=count].iter_mut().enumerate() {
@@ -1671,11 +1670,9 @@ pub(crate) fn ladder_profile(world: &CollisionWorld, p: Vec3, dims: &Dimensions,
     }
     let cuts = &mut cuts[..n];
     if n > count + 1 { cuts.sort_unstable_by(f64::total_cmp); }
-    let mut truss = None;
-    let mut surface = None;
-    let mut seen_hit = false;
-    let mut gap_start: Option<f64> = None;
-    let mut min_gap: Option<f64> = None;
+    let mut ladder = None;
+    let mut lower = None;
+    let mut gap = 0.;
     for pair in cuts.windows(2) {
         if pair[1] - pair[0] <= 1e-9 { continue; }
         let y = (pair[0] + pair[1]) * 0.5;
@@ -1685,32 +1682,20 @@ pub(crate) fn ladder_profile(world: &CollisionWorld, p: Vec3, dims: &Dimensions,
         match hit {
             Some(hit) => {
                 if world.collider(hit.collider).climbable {
-                    truss.get_or_insert(hit.normal);
+                    return Some(hit.normal);
                 }
-                if let Some(start) = gap_start.take() {
-                    let gap = pair[0] - start;
-                    if gap > LADDER_MIN_GAP {
-                        min_gap = Some(min_gap.map_or(gap, |g: f64| g.min(gap)));
+                if lower.is_none() || gap > LADDER_MIN_GAP {
+                    if ladder.is_none() && gap <= LADDER_MAX_GAP + 1e-9 {
+                        ladder = lower;
                     }
+                    lower = Some(hit.normal);
                 }
-                seen_hit = true;
-                surface.get_or_insert(hit.normal);
+                gap = 0.;
             }
-            None => {
-                if seen_hit && gap_start.is_none() {
-                    gap_start = Some(pair[0]);
-                }
-            }
+            None => gap += pair[1] - pair[0],
         }
     }
-    (truss, surface, min_gap)
-}
-
-/// A climbable surface's normal in front of the body: a TrussPart, or hits
-/// separated by short gaps (ladder rungs).
-pub(crate) fn ladder_ahead(world: &CollisionWorld, p: Vec3, dims: &Dimensions, dir: Vec3, scratch: &mut Vec<u32>) -> Option<Vec3> {
-    let (truss, surface, gap) = ladder_profile(world, p, dims, dir, scratch);
-    truss.or(surface.filter(|_| gap.is_some_and(|g| g <= LADDER_MAX_GAP + 1e-9)))
+    ladder
 }
 
 /// The outward normal of a climbable surface (a TrussPart, or rungs like a
@@ -2759,6 +2744,19 @@ mod tests {
         // At the bottom it stands and walks away.
         let states = run(&world, &mut m, input([0.0, 0.0, 1.0]), 1.0);
         assert!(states.contains(&RUNNING) && m.position[2] > 5.0, "{states:?} {:?}", m.position);
+    }
+
+    #[test]
+    fn ladder_normal_belongs_to_the_reachable_rungs_not_a_low_side_wall() {
+        let dir = [0.1_f64, 0., -0.99_f64.sqrt()];
+        let side = block([0.55, 0.25, -0.5], [1., 0.5, 1.]);
+        let rung = |y| block([0., y, -1.5], [3., 0.25, 0.5]);
+        let world = floor_world(vec![side, rung(3.), rung(4.)]);
+        let p = [0., 3., 0.];
+        let mut scratch = Vec::new();
+        let expected = Some([0., 0., 1.]);
+        assert_eq!(ladder_ahead(&world, p, &r15(), dir, &mut scratch), expected);
+        assert_eq!(truss_ahead(&world, p, &r15(), &input(dir), false, &mut scratch), expected);
     }
 
     #[test]
