@@ -1636,11 +1636,8 @@ pub(crate) fn sample_bounds(
         };
         let has_shell = matches!(pool,Some(Pool::Shell(_)));
         if !sensor && cost > direct_limit && !has_shell {
-            let mut wet = stratified(grid, lake.as_ref().map(|(l, _)| *l), tanks, min, size);
-            if let Some((p, r)) = sphere.filter(|_| wet.fraction > 0. && wet.fraction < 1.) {
-                sphere::plane(&mut wet, p, r);
-            }
-            return wet;
+            return stratified(grid, lake.as_ref().map(|(l, _)| *l), tanks, min, size,
+                sphere, cylinder_axis, omega);
         }
         let oriented = oriented.map(|(center, rotation, half, shape)| box_cut::Bounds {
             center, axes: axes_rot(&rotation), half, shape,
@@ -2124,6 +2121,40 @@ fn vertical_cuts(
     Some((cuts, count))
 }
 
+#[test]
+fn sampled_sphere_clips_dry_corners_and_integrates_wet_octants() {
+    let sample = |low| stratified(None, None, &[(low, [1.; 3])], [-1.; 3], [2.; 3],
+        Some(([0.; 3], 1.)), None, Some([1., 0., 0.]));
+    assert_eq!(sample([0.75; 3]).fraction, 0.);
+    let octant = sample([0.; 3]);
+    assert!((octant.fraction - 0.125).abs() < 1e-8);
+    for c in octant.center {
+        assert!((c - 0.375).abs() < 1e-4);
+    }
+    let load = octant.spin_load.unwrap();
+    assert!((load[0] - 2. * (0.2 - 0.375_f64.powi(2))).abs() < 1e-4);
+}
+
+#[test]
+fn sampled_cylinder_clips_radial_corners_on_each_axis() {
+    for axis in 0..3 {
+        let mut omega = [0.; 3];
+        omega[axis] = 1.;
+        let sample = |low| stratified(None, None, &[(low, [1.; 3])], [-1.; 3], [2.; 3],
+            None, Some(axis), Some(omega));
+        assert_eq!(sample([0.75; 3]).fraction, 0.);
+        let octant = sample([0.; 3]);
+        assert!((octant.fraction - 0.125).abs() < 1e-10);
+        let radial = 4. / (3. * std::f64::consts::PI);
+        for (i, c) in octant.center.into_iter().enumerate() {
+            let expected = if i == axis { 0.5 } else { radial };
+            assert!((c - expected).abs() < 1e-10);
+        }
+        let load = octant.spin_load.unwrap();
+        assert!((load[axis] - (0.5 - 2. * radial * radial)).abs() < 1e-10);
+    }
+}
+
 // Bound the cost of a big raft to 512 samples.
 fn stratified(
     grid: Option<&TerrainGrid>,
@@ -2131,6 +2162,9 @@ fn stratified(
     tanks: &[Tank],
     min: [f64; 3],
     size: [f64; 3],
+    sphere: Option<(Vector, f64)>,
+    cylinder_axis: Option<usize>,
+    omega: Option<Vector>,
 ) -> Immersion {
     let point = |axis: usize, i: usize| min[axis] + size[axis] * (i as f64 + 0.5) / N as f64;
     let top = min[1] + size[1];
@@ -2154,6 +2188,10 @@ fn stratified(
     }
     let exact = slices.is_some();
     let (cuts, count) = slices.unwrap_or(([0.; N + 1], N));
+    // Keep the sampled cells only for round parts. A non-planar shoreline
+    // needs a shape integral, not the volume of the enclosing cube.
+    let mut slabs = Vec::new();
+    let edge = |axis: usize, i: usize| min[axis] + size[axis] * (i as f64 / N as f64);
     let mut depth = 0.;
     let mut slope = 0.;
     let mut center = [0.; 3];
@@ -2214,6 +2252,18 @@ fn stratified(
                 } else {
                     continue;
                 };
+                if sphere.is_some() || cylinder_axis.is_some() {
+                    let (bottom, end) = if exact {
+                        (cuts[iy].max(low), cuts[iy + 1].min(high))
+                    } else {
+                        (edge(1, iy), edge(1, iy + 1))
+                    };
+                    slabs.push((
+                        [edge(0, ix), bottom, edge(2, iz)],
+                        [edge(0, ix + 1), end, edge(2, iz + 1)],
+                        1.,
+                    ));
+                }
                 depth += height;
                 for (i, value) in [x, mid, z].into_iter().enumerate() {
                     center[i] += (value - origin[i]) * height;
@@ -2225,7 +2275,7 @@ fn stratified(
         return Immersion::default();
     }
     let scale = 1. / (size[1] * (N * N) as f64);
-    Immersion {
+    let mut wet = Immersion {
         spin_load: None,
         clip_plane: None,
         shape_clipped: false,
@@ -2234,5 +2284,24 @@ fn stratified(
         center: std::array::from_fn(|i| origin[i] + center[i] / depth),
         touches: true,
         submerged: false,
+    };
+    if let Some((p, r)) = sphere.filter(|_| wet.fraction < 1. - 1e-9) {
+        if !sphere::plane(&mut wet, p, r) {
+            box_cut::merge_slabs(&mut slabs, 1);
+            let mut cut = sphere::Cut::default();
+            cut.omega = omega;
+            for (a, b, sign) in slabs {
+                cut.add(p, r, a, b, sign);
+            }
+            return cut.finish(p, r);
+        }
+    } else if let Some(axis) = cylinder_axis.filter(|_| wet.fraction < 1. - 1e-9) {
+        box_cut::merge_slabs(&mut slabs, 1);
+        let mut cut = CylinderCut { omega, ..Default::default() };
+        for (a, b, sign) in slabs {
+            cut.add(axis, origin, size, a, b, sign);
+        }
+        return cut.finish(origin);
     }
+    wet
 }
