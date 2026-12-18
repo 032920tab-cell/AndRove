@@ -211,6 +211,10 @@ pub(super) struct Rewind {
     inputs: VecDeque<RecordedInput>,
     history: VecDeque<Predicted>,
     controllers: VecDeque<(u32, Controller)>,
+    // Keep only changes to the contacted surface, never a whole moving-world
+    // map per tick. Collider indices are valid only within one scene.
+    supports: VecDeque<(u32, Option<super::SupportSample>)>,
+    support_scene: std::sync::Weak<crate::collision_world::CollisionWorld>,
     // Sparse change points on simulation steps, independent of input restamping.
     movers: VecDeque<(u32, Mover, f64, Option<[f64; 3]>, Option<[[f64; 3]; 3]>, Option<std::sync::Arc<super::MotorGroup>>)>,
     /// Ground height and position of the server's last grounded pose.
@@ -394,6 +398,8 @@ impl Rewind {
         self.history.clear();
         self.movers.clear();
         self.controllers.clear();
+        self.supports.clear();
+        self.support_scene = Default::default();
     }
 
     fn seed_history(&mut self, step: u32, simulator: &LivePhysicsSimulator) {
@@ -431,6 +437,9 @@ impl Rewind {
             while self.controllers.len() > 1 && ahead(oldest, self.controllers[1].0) >= 0 {
                 self.controllers.pop_front();
             }
+            while self.supports.len() > 1 && ahead(oldest, self.supports[1].0) >= 0 {
+                self.supports.pop_front();
+            }
             while self.movers.len() > 1 && ahead(oldest, self.movers[1].0) >= 0 {
                 self.movers.pop_front();
             }
@@ -463,6 +472,7 @@ impl Rewind {
             None => {}
         }
         let hint = if self.mapped_floor { None } else { self.floor };
+        simulator.sampled_support = None;
         let jumped = if let Some(RecordedInput { step: at, launch: Some(sample), .. }) = entry {
             // Unlike movement, the seat release is a one-step event.
             let release = *at == step && simulator.motion.allows_state(crate::humanoid_motion::JUMPING);
@@ -479,6 +489,13 @@ impl Rewind {
             simulator.step_once(input.direction, input.jump, hint)?
         };
         self.apply_block(simulator, &input);
+        if self.support_scene.as_ptr() != std::sync::Arc::as_ptr(&simulator.surfaces) {
+            self.supports.clear();
+            self.support_scene = std::sync::Arc::downgrade(&simulator.surfaces);
+        }
+        if self.supports.back().and_then(|row| row.1) != simulator.sampled_support {
+            self.supports.push_back((step, simulator.sampled_support));
+        }
         if jumped {
             self.jumping = true;
         }
@@ -923,6 +940,15 @@ impl Rewind {
             simulator.motor_cost = previous.and_then(|row| row.4);
             simulator.motor_group = previous.and_then(|row| row.5.clone());
         }
+        // Rebuild the affected contact history. A corrected path can land
+        // on a different collider; only reuse samples on the original one.
+        let mut support = None;
+        let mut changes = VecDeque::new();
+        if self.support_scene.as_ptr() == std::sync::Arc::as_ptr(&simulator.surfaces) {
+            let split = self.supports.partition_point(|(at, _)| ahead(step_at, *at) >= 0);
+            changes = self.supports.split_off(split);
+            support = self.supports.back().and_then(|row| row.1);
+        }
         let mut step = step_at;
         while ahead(current, step) > 0 {
             step = step.wrapping_add(1);
@@ -947,7 +973,13 @@ impl Rewind {
                     change += 1;
                 }
             }
-            if let Err(error) = self.simulate(simulator, step, transition) {
+            if changes.front().is_some_and(|row| row.0 == step) {
+                support = changes.pop_front().unwrap().1;
+            }
+            simulator.replay_support = support;
+            let result = self.simulate(simulator, step, transition);
+            simulator.replay_support = None;
+            if let Err(error) = result {
                 live_controller.restore(simulator);
                 simulator.vertical_accel = live_lift;
                 simulator.motor_spin = live_yaw;

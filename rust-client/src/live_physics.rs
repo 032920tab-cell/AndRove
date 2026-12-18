@@ -459,6 +459,8 @@ pub struct LivePhysicsSimulator {
     /// Collision geometry (oriented primitive shapes in a spatial grid).
     surfaces: Arc<CollisionWorld>,
     floor_motion: Arc<HashMap<u32, SurfaceMotion>>,
+    sampled_support: Option<SupportSample>,
+    replay_support: Option<SupportSample>,
     /// The Humanoid controller's state machine and floor contact.
     motion: humanoid_motion::Motion,
     /// Hip height below the root (HipHeight; R6 adds its leg length).
@@ -546,6 +548,8 @@ impl LivePhysicsSimulator {
             walk_speed,
             surfaces,
             floor_motion: Arc::default(),
+            sampled_support: None,
+            replay_support: None,
             motion,
             leg_height: 0.0,
             max_slope_angle: humanoid_motion::DEFAULT_MAX_SLOPE_ANGLE,
@@ -636,10 +640,14 @@ impl LivePhysicsSimulator {
         let [x, z] = self.launch_drift;
         let [px, _, pz] = self.motion.position;
         let moving = &self.floor_motion;
+        let sampled = &mut self.sampled_support;
+        let replay = self.replay_support;
         self.motion.step_with_contacts(&self.surfaces, dims, params, input, self.stepper.step_seconds,
             &mut self.scratch, climb, false, |floor| {
                 if let Some(f) = floor {
-                    if let Some(m) = moving.get(&f.collider) {
+                    let contact = SupportSample::resolve(f.collider, moving, replay);
+                    *sampled = Some(contact);
+                    if let Some(m) = contact.motion {
                         return (m.at([px, f.height, pz]), m.spin[1], [0.; 2]);
                     }
                 }
@@ -1017,12 +1025,14 @@ impl LivePhysicsSimulator {
 
     // Sample the actual contact, not a cached index that may refer to a
     // different collider after streaming. Hinted floors have no velocity.
-    fn takeoff_velocity(&self, support: Option<humanoid_motion::Floor>) -> [f64; 3] {
+    fn takeoff_velocity(&mut self, support: Option<humanoid_motion::Floor>) -> [f64; 3] {
         if self.free_motion || !self.vertical_free() || self.velocity_pending
             || !matches!(self.motion.state, humanoid_motion::RUNNING | humanoid_motion::LANDED | humanoid_motion::FREEFALL)
         { return [0.; 3]; }
         let Some(floor) = support else { return [0.; 3] };
-        let Some(motion) = self.floor_motion.get(&floor.collider) else { return [0.; 3] };
+        let contact = SupportSample::resolve(floor.collider, &self.floor_motion, self.replay_support);
+        self.sampled_support = Some(contact);
+        let Some(motion) = contact.motion else { return [0.; 3] };
         let [x, _, z] = self.motion.position;
         motion.at([x, floor.height, z])
     }
@@ -2091,7 +2101,21 @@ impl SeatBase {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct SupportSample {
+    collider: u32,
+    // A stationary contact must remain stationary if the belt later starts.
+    motion: Option<SurfaceMotion>,
+}
+
+impl SupportSample {
+    fn resolve(collider: u32, motions: &HashMap<u32, SurfaceMotion>, replay: Option<Self>) -> Self {
+        replay.filter(|s| s.collider == collider)
+            .unwrap_or_else(|| Self { collider, motion: motions.get(&collider).copied() })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct SurfaceMotion {
     pub linear: [f64; 3],
     pub spin: [f64; 3],
@@ -7776,6 +7800,37 @@ mod tests {
         assert!(sim.state.grounded);
         rewind.advance(&mut sim, 128, None, 0., |_, _| {}).unwrap();
         assert!(sim.state.grounded && sim.state.center[1] == 10.5, "{:?}",sim.state);
+    }
+
+    #[test]
+    fn replay_samples_original_conveyor_and_takeoff_motion() {
+        use prediction_rewind::{Rewind, StepInput};
+        for stationary in [false,true] {
+            let mut body = snapshot();
+            body.body.center = [0.,0.5,0.];
+            body.body.grounded = true;
+            let mut sim = LivePhysicsSimulator::from_received(body).unwrap();
+            let mut rewind = Rewind::default();
+            let belt = |x,y| Arc::new(HashMap::from([(0, SurfaceMotion {
+                linear:[x,y,0.], spin:[0.;3], center:[0.;3],
+            })]));
+            if !stationary { sim.floor_motion = belt(6.,0.); }
+            rewind.advance(&mut sim,100,Some(server_pose(96,[0.,0.5,0.],0.)),0.,|_,_|{}).unwrap();
+            rewind.advance(&mut sim,104,None,0.,|_,_|{}).unwrap();
+            if !stationary { sim.floor_motion = belt(12.,3.); }
+            rewind.record_input(1,105,StepInput { direction:[0.;3], jump:Some(50.) });
+            rewind.advance(&mut sim,112,None,0.,|_,_|{}).unwrap();
+            let before = sim.state;
+            assert_eq!(before.velocity[0],if stationary {0.} else {12.});
+            assert!(before.velocity[1]>40.);
+            sim.floor_motion = belt(-20.,-5.);
+            rewind.advance(&mut sim,112,Some(server_pose(100,[0.,0.5,1.],0.)),0.,|_,_|{}).unwrap();
+            assert_eq!(sim.state.velocity,before.velocity);
+            assert_eq!(sim.state.center[..2],before.center[..2]);
+            assert_eq!(sim.state.center[2],1.);
+            assert!(sim.replay_support.is_none());
+            assert_eq!(sim.floor_motion[&0].linear[0],-20.);
+        }
     }
 
     #[test]
