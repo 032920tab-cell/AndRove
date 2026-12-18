@@ -1638,6 +1638,40 @@ const LADDER_RAY_SPACING: f64 = 0.25;
 pub(crate) const LADDER_MAX_GAP: f64 = 2.0;
 pub(crate) const LADDER_MIN_GAP: f64 = 0.3;
 
+/// Shared bottom-up scan for humanoid normals and controller hit records.
+/// Keep the first valid rung pair while checking for a visible truss.
+pub(crate) struct LadderScan<T> {
+    lower: Option<T>,
+    selected: Option<T>,
+    gap: f64,
+    has_truss: bool,
+}
+
+impl<T> LadderScan<T> {
+    pub(crate) fn new(has_truss: bool) -> Self {
+        Self { lower: None, selected: None, gap: 0., has_truss }
+    }
+
+    pub(crate) fn sample(&mut self, spacing: f64, hit: Option<(T, bool)>) -> Option<T> {
+        let Some((surface, truss)) = hit else {
+            self.gap += spacing;
+            return None;
+        };
+        if truss { return Some(surface); }
+        if self.selected.is_some() { return None; }
+        if self.lower.is_none() || self.gap > LADDER_MIN_GAP {
+            if self.gap <= LADDER_MAX_GAP + 1e-9 {
+                self.selected = self.lower.take();
+            }
+            self.lower = Some(surface);
+        }
+        self.gap = 0.;
+        if self.has_truss { None } else { self.selected.take() }
+    }
+
+    pub(crate) fn finish(self) -> Option<T> { self.selected }
+}
+
 /// Prefer a visible truss, otherwise use the lower surface of the first
 /// climbable gap, matching the controller's bottom-up rung scan.
 pub(crate) fn ladder_ahead(world: &CollisionWorld, p: Vec3, dims: &Dimensions, dir: Vec3, scratch: &mut Vec<u32>) -> Option<Vec3> {
@@ -1670,32 +1704,19 @@ pub(crate) fn ladder_ahead(world: &CollisionWorld, p: Vec3, dims: &Dimensions, d
     }
     let cuts = &mut cuts[..n];
     if n > count + 1 { cuts.sort_unstable_by(f64::total_cmp); }
-    let mut ladder = None;
-    let mut lower = None;
-    let mut gap = 0.;
+    let mut scan = LadderScan::new(scratch.iter().any(|&id| world.collider(id).climbable));
     for pair in cuts.windows(2) {
         if pair[1] - pair[0] <= 1e-9 { continue; }
         let y = (pair[0] + pair[1]) * 0.5;
         let hit = world
             .strip_ray([p[0], y, p[2]], dir, reach, scratch)
             .filter(|hit| hit.normal[1].abs() < 0.5);
-        match hit {
-            Some(hit) => {
-                if world.collider(hit.collider).climbable {
-                    return Some(hit.normal);
-                }
-                if lower.is_none() || gap > LADDER_MIN_GAP {
-                    if ladder.is_none() && gap <= LADDER_MAX_GAP + 1e-9 {
-                        ladder = lower;
-                    }
-                    lower = Some(hit.normal);
-                }
-                gap = 0.;
-            }
-            None => gap += pair[1] - pair[0],
+        let sample = hit.map(|h| (h.normal, world.collider(h.collider).climbable));
+        if let Some(normal) = scan.sample(pair[1] - pair[0], sample) {
+            return Some(normal);
         }
     }
-    ladder
+    scan.finish()
 }
 
 /// The outward normal of a climbable surface (a TrussPart, or rungs like a

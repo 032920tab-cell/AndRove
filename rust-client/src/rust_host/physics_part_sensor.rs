@@ -256,7 +256,7 @@ pub(super) fn probe_at(
         }))
     };
     if let Some((dir, offset, height)) = ladder(ctx, id, rot) {
-        use crate::humanoid_motion::{LADDER_MAX_GAP, LADDER_MIN_GAP};
+        use crate::humanoid_motion::LadderScan;
         if height == 0. {
             return Ok(None);
         }
@@ -270,33 +270,23 @@ pub(super) fn probe_at(
             moving, &mut cuts[count+1..]);
         let cuts = &mut cuts[..=count+extra];
         if extra > 0 { cuts.sort_unstable_by(f64::total_cmp); }
-        let mut first = None;
-        let mut gap = 0.;
+        let has_truss = ctx.borrow().nodes.class_count(&["TrussPart"]) != 0;
+        let mut scan = LadderScan::new(has_truss);
         for pair in cuts.windows(2) {
             let spacing = pair[1] - pair[0];
             if spacing <= 1e-9 { continue; }
             let y = pair[0] + spacing * 0.5;
-            let Some(hit) = cast([p[0], y, p[2]], dir, false)?.filter(|(h, _)| h.normal[1].abs() < 0.5)
-            else {
-                if first.is_some() {
-                    gap += spacing;
-                }
-                continue;
-            };
-            if world::is_a(ctx, &hit.0.id, "TrussPart") {
+            let sample = cast([p[0], y, p[2]], dir, false)?
+                .filter(|(h, _)| h.normal[1].abs() < 0.5)
+                .map(|hit| {
+                    let truss = has_truss && world::is_a(ctx, &hit.0.id, "TrussPart");
+                    (hit, truss)
+                });
+            if let Some(hit) = scan.sample(spacing, sample) {
                 return Ok(Some(hit));
             }
-            // Offset moves the search window. Rung gaps are distances in
-            // studs, just as in humanoid motion and climb pathfinding.
-            if gap > LADDER_MIN_GAP && gap <= LADDER_MAX_GAP + 1e-9 {
-                return Ok(first);
-            }
-            if first.is_none() || gap > LADDER_MIN_GAP {
-                first = Some(hit);
-            }
-            gap = 0.;
         }
-        return Ok(None);
+        return Ok(scan.finish());
     }
     let down = [0., -1., 0.];
     // Geometry is fixed within a step. Translation moves only the ray
@@ -582,6 +572,36 @@ mod checks {
         )
         .exec()
         .unwrap();
+    }
+
+    #[test]
+    fn ladder_sensor_prioritizes_visible_truss_over_lower_rungs() {
+        let (lua, _, _) = tests::setup_world(vec![]);
+        lua.load(r#"
+            local v = Vector3.new
+            local function part(class, y, z, height)
+                local p = Instance.new(class,workspace)
+                p.Anchored,p.Size,p.Position = true,v(2,height,2),v(0,y,z)
+                return p
+            end
+            local root = part("Part",20,0,2)
+            local lo = part("Part",21,-3,.5)
+            part("Part",22,-3,.5)
+            local truss = part("TrussPart",25,-3,2)
+            local sensor = Instance.new("ControllerPartSensor",root)
+            sensor.SearchDistance,sensor.LadderSearchHeight,sensor.LadderSearchOffset = 5,6,0
+            for _, mode in {Enum.SensorMode.Ladder,Enum.SensorMode.ClassicLadder} do
+                sensor.SensorMode = mode
+                assert(sensor.SensedPart == truss, "lower rungs masked visible truss")
+                assert(sensor.HitFrame.Position.Y >= 24)
+                local wall = part("Part",25,-2,2)
+                assert(sensor.SensedPart == lo, "occluded truss won")
+                wall:Destroy()
+                truss.CanCollide = false
+                assert(sensor.SensedPart == lo, "noncollidable truss won")
+                truss.CanCollide = true
+            end
+        "#).exec().unwrap();
     }
 
     #[test]
