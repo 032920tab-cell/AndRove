@@ -12264,6 +12264,48 @@ fn fractional_distance_support_sleeps_until_length_changes() {
 }
 
 #[test]
+fn automatic_distance_stops_follow_small_length_edits_without_pushing_slack_ropes() {
+    for class in ["RodConstraint", "RopeConstraint"] {
+        let (lua, ctx, sched) = tests::setup_world(Vec::new());
+        lua.globals().set("class", class).unwrap();
+        lua.load(r#"
+            workspace.Gravity = 0
+            local function body(x)
+                local p = Instance.new("Part", workspace)
+                p.CanCollide = false
+                p.Position = Vector3.new(x, 20, 0)
+                return p, Instance.new("Attachment", p)
+            end
+            local anchor, a = body(0)
+            anchor.Anchored = true
+            q, b = body(1)
+            joint = Instance.new(class, workspace)
+            joint.Attachment0, joint.Attachment1, joint.Length = a, b, 1
+        "#).exec().unwrap();
+        let state = ensure_state(&lua);
+        tests::pump_frames(&lua, &ctx, &sched, 5, 1./60.);
+        let short = 1. - 1./4096.;
+        for target in [short, 1.] {
+            lua.globals().set("target", target).unwrap();
+            lua.load("joint.Length = target").exec().unwrap();
+            tests::pump_frames(&lua, &ctx, &sched, 3, 1./60.);
+            let x = lua.load("return q.Position.X").eval::<f64>().unwrap();
+            let expected = if class == "RopeConstraint" { short } else { target };
+            assert!((x - expected).abs() < 1e-6, "{class}: position {x}, expected {expected}");
+            let before = state.borrow().runs;
+            tests::pump_frames(&lua, &ctx, &sched, 5, 1./60.);
+            assert_eq!(state.borrow().runs, before, "{class} kept stepping");
+        }
+        lua.load("joint.Length = 0").exec().unwrap();
+        tests::pump_frames(&lua, &ctx, &sched, 3, 1./60.);
+        lua.load("assert(math.abs(q.Position.X) < 1e-7)").exec().unwrap();
+        let before = state.borrow().runs;
+        tests::pump_frames(&lua, &ctx, &sched, 5, 1./60.);
+        assert_eq!(state.borrow().runs, before, "zero-length {class} kept stepping");
+    }
+}
+
+#[test]
 fn sleeping_winch_follows_small_target_edits_in_zero_gravity() {
     let (lua, ctx, sched) = tests::setup_world(Vec::new());
     lua.load(r#"

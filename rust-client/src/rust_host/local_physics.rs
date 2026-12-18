@@ -3321,6 +3321,14 @@ fn pivot_gravity_load(
     physics_socket::Socket::read(ctx, id, class).gravity_load(&a, &b, torque)
 }
 
+// Keep numerical noise at a settled distance from retriggering the solver
+// without swallowing small edits or treating a short link as a pin.
+fn distance_stop_tolerance(length: f64) -> f64 {
+    // Zero-length links use the socket solver, whose position threshold
+    // is 1e-14 in squared distance.
+    if length == 0. { 1e-7 } else { 1e-9_f64.min(length * 1e-6) }
+}
+
 fn mechanical_constraint_wants_wake(
     ctx: &world::WorldRef,
     id: &str,
@@ -3369,12 +3377,12 @@ fn mechanical_constraint_wants_wake(
         }
         "RopeConstraint" => {
             let length = read_number(ctx, id, "Length").unwrap_or(5.0).max(0.0);
-            dist > length + 1.0e-3 || physics_winch::Winch::read(ctx, id, length)
+            dist > length + distance_stop_tolerance(length) || physics_winch::Winch::read(ctx, id, length)
                 .is_some_and(|motor| motor.wants_wake(dist))
         }
         "RodConstraint" => {
             let length = read_number(ctx, id, "Length").unwrap_or(5.0).max(0.0);
-            (dist - length).abs() > 1.0e-3
+            (dist - length).abs() > distance_stop_tolerance(length)
                 || rod::limits(ctx, id).is_some_and(|angles| rod::outside(delta, &r0, &r1, angles))
         }
         "HingeConstraint" => dist > 1e-4 || cylinder::Spin::hinge(ctx, id).wake(&r0, &r1),
