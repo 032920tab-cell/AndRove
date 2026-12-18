@@ -10625,6 +10625,45 @@ fn passive_pendulums_preserve_swing_energy_and_report_tension() {
 }
 
 #[test]
+fn reeled_in_winch_sleeps_and_releases_when_support_disappears() {
+    for release in [
+        "rope:Destroy()", "rope.Enabled=false", "b:Destroy()", "p:Destroy()",
+        "rope.Attachment1=nil", "rope.WinchEnabled=false", "rope.WinchTarget=6",
+        "rope.WinchForce=1", "p.Anchored=false",
+    ] {
+        let (lua, ctx, sched) = tests::setup_world(Vec::new());
+        lua.load(r#"
+            workspace.Gravity=60
+            local function body(y)
+                local q=Instance.new("Part",workspace)
+                q.CanCollide,q.Size=false,Vector3.one*2
+                q.CustomPhysicalProperties=PhysicalProperties.new(1,0,0)
+                q.Position=Vector3.new(0,y,0)
+                return q,Instance.new("Attachment",q)
+            end
+            p,a=body(50)
+            p.Anchored=true
+            q,b=body(44)
+            rope=Instance.new("RopeConstraint",workspace)
+            rope.Attachment0,rope.Attachment1=a,b
+            rope.Length,rope.WinchTarget,rope.WinchForce=10,4,10000
+            rope.WinchSpeed,rope.WinchEnabled=12,true
+        "#).exec().unwrap();
+        tests::pump_frames(&lua, &ctx, &sched, 40, 1./60.);
+        lua.load("assert(math.abs(q.Position.Y-46)<.0001)").exec().unwrap();
+        let state = ensure_state(&lua);
+        let before = state.borrow().runs;
+        tests::pump_frames(&lua, &ctx, &sched, 10, 1./60.);
+        assert_eq!(state.borrow().runs, before, "settled winch still active");
+        assert_eq!(state.borrow().suspended_roots.len(), 1);
+        lua.load(release).exec().unwrap();
+        tests::pump_frames(&lua, &ctx, &sched, 2, 1./60.);
+        assert!(state.borrow().suspended_roots.is_empty(), "{release}");
+        assert!(lua.load("return q.Position.Y<46 and q.AssemblyLinearVelocity.Y<0").eval::<bool>().unwrap(),"{release}");
+    }
+}
+
+#[test]
 fn winch_does_not_sleep_through_a_linked_payload() {
     let (lua, ctx, sched) = tests::setup_world(Vec::new());
     lua.load(r#"

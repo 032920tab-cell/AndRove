@@ -327,6 +327,7 @@ struct LocalPhysicsState {
     // The last support of a sleeping body. CanTouch is independent of
     // collision, so this cannot be inferred from active_touches.
     sleeping: HashMap<String, SleepingBody>,
+    suspended_roots: HashSet<Arc<str>>,
     sleeping_groups: compound::SleepingGroups,
     sleep_cursor: Option<(u64, u64)>,
     sleep_headers: Option<world::HeaderMark>,
@@ -1034,6 +1035,7 @@ impl LocalPhysicsState {
         self.auto_cursor = 0;
         self.auto_throttle = None;
         self.sleeping.clear();
+        self.suspended_roots.clear();
         self.sleeping_groups = compound::SleepingGroups::default();
         self.water = physics_water::Watch::default();
         self.wind = air::Watch::default();
@@ -1701,6 +1703,7 @@ fn refresh_sleepers(ctx: &world::WorldRef, state: &mut LocalPhysicsState, worksp
     }
     for root in wake {
         let Some(body) = state.sleeping.remove(&root) else { continue };
+        state.suspended_roots.remove(root.as_str());
         state.sleeping_groups.forget(&root);
         if w.nodes.is_live(&root)
             && in_world_root(&w, &root, workspace)
@@ -2233,7 +2236,7 @@ fn harvest_activity(
     }
     // AssemblyMass includes welds, but not loads transmitted by another
     // moving joint. Leave those to the coupled solver regardless of scan order.
-    for part in &pins.held {
+    for part in pins.held.values() {
         if pins.mobile.is_empty() { break; }
         if excluded_root == Some(part.as_str()) { continue; }
         let linked = pins.mobile.contains(part.as_str()) || pins.graph.get().and_then(Option::as_ref)
@@ -2241,6 +2244,19 @@ fn harvest_activity(
                 g.connected_ids(part, &mut HashSet::default()).map_or(true, |ids|
                     ids.into_iter().any(|id| pins.mobile.contains(id))));
         if linked { state.active_roots.insert(part.clone()); }
+    }
+    // A detached or disabled winch no longer has a live constraint to
+    // request a wake. Revalidate the support on each activity scan.
+    for root in &state.suspended_roots {
+        let Some(body) = state.sleeping.get(root.as_ref()) else { continue };
+        if excluded_root != Some(root.as_ref())
+            && !pins.held.get(body.support.as_ref()).is_some_and(|part| {
+                part == root.as_ref() || pins.graph.get().and_then(Option::as_ref)
+                    .is_some_and(|graph| graph.same_body(part, root))
+            })
+        {
+            state.active_roots.insert(root.to_string());
+        }
     }
 
     // 3. Check Humanoids for active local intents (`MoveDirection`, `Jump`).
@@ -2503,7 +2519,7 @@ fn active_mover_target_part(
 // when possible; after rewiring, visit only queried rigid components.
 #[derive(Default)]
 struct WakePins {
-    held: Vec<String>,
+    held: HashMap<String, String>,
     track_loads: bool,
     mobile: HashSet<Arc<str>, foldhash::fast::RandomState>,
     vehicles: std::cell::OnceCell<vehicle::Vehicles>,
@@ -2956,7 +2972,7 @@ fn moving_support_load(
 fn distance_gravity_load(
     ctx: &world::WorldRef, id: &str, class: &str, part: &str,
     (base, frame): ([f64; 3], [f64; 9]), (tip, end): ([f64; 3], [f64; 9]), fixed: usize, gravity: f64,
-    held: &mut Vec<String>,
+    held: &mut HashMap<String, String>,
 ) -> bool {
     let delta = sub3(tip, base);
     let distance = len3(delta);
@@ -2992,7 +3008,7 @@ fn distance_gravity_load(
             let Some(mass) = geometry::query_mass(ctx, part, "AssemblyMass", &mut work)
                 .ok().and_then(|m| m.as_f64()).filter(|m| *m > 0.) else { return true };
             if support < gravity * mass * radial.abs() { return true; }
-            held.push(part.to_owned());
+            held.insert(id.to_owned(), part.to_owned());
         }
         let mut tangent = sub3([0., -1., 0.], scale3(axis, radial));
         if let Some(angles) = limits {
@@ -3020,7 +3036,7 @@ fn distance_gravity_load(
 fn pivot_gravity_load(
     ctx: &world::WorldRef, id: &str, class: &str, part: &str, attachments: [&str; 2], reversed: bool,
     gravity: f64,
-    held: &mut Vec<String>,
+    held: &mut HashMap<String, String>,
 ) -> bool {
     let Some((p, a)) = read_attachment_world_frame(ctx, attachments[0]) else { return false };
     let Some((q, b)) = read_attachment_world_frame(ctx, attachments[1]) else { return false };
@@ -5183,6 +5199,7 @@ fn run_simulation(
         for id in &fallen {
             st.active_roots.remove(id);
             st.sleeping.remove(id);
+            st.suspended_roots.remove(id.as_str());
             st.sleeping_groups.forget(id);
         }
         if let Some(contacts) = st.active_touches.get_mut(world_root_id) {
@@ -5205,7 +5222,15 @@ fn run_simulation(
     }
 
     let mut constraint_awake_asm = HashSet::<usize>::new();
+    let mut suspended = HashMap::new();
     for mc in &mech_constraints {
+        if !explicit_call && gravity > 0. {
+            if let ConstraintKind::Rope { winch: Some(motor), .. } = mc.kind {
+                if let Some(i) = motor.supported_body(mc, &assemblies, gravity) {
+                    suspended.insert(i, mc.id.as_str());
+                }
+            }
+        }
         if ctx.borrow().nodes.is_live(&mc.id)
             && mechanical_constraint_wants_wake(ctx, &mc.id, &mc.class, &mc.att0_id, &mc.att1_id)
         {
@@ -5234,6 +5259,7 @@ fn run_simulation(
             + asm.ang_vel[1] * asm.ang_vel[1]
             + asm.ang_vel[2] * asm.ang_vel[2];
         let afloat = water.as_ref().and_then(|w| w.support(asm_idx));
+        let hanging = suspended.get(&asm_idx).copied();
         let awake = !asm.movers.is_empty()
             || asm.controller_driven
             // Opposing contacts in a tight gap can cancel. Only the net
@@ -5241,7 +5267,7 @@ fn run_simulation(
             || (!explicit_call && asm.shifted_by_contact
                 && len3(sub3(asm.pos, asm.step_start)) > 1e-7)
             || constraint_awake_asm.contains(&asm_idx)
-            || (!asm.grounded && afloat.is_none())
+            || (!asm.grounded && afloat.is_none() && hanging.is_none())
             || speed_sq > 1.0e-4
             || ang_sq > 1.0e-4;
 
@@ -5275,12 +5301,16 @@ fn run_simulation(
         if workspace_step {
             let mut st = state_rc.borrow_mut();
             st.sleeping_groups.forget(&asm.root_id);
-            let sleeping = (asm.grounded || afloat.is_some()) && !st.active_roots.contains(asm.root_id.as_ref())
+            st.suspended_roots.remove(asm.root_id.as_ref());
+            let sleeping = (asm.grounded || afloat.is_some() || hanging.is_some()) && !st.active_roots.contains(asm.root_id.as_ref())
                 && asm.humanoid_id.as_ref().is_none_or(|id| !st.active_humanoids.contains_key(id));
             let floor_id = asm.resting_on.map(|(idx, member)| assemblies[idx].support_id(member).as_ref())
                 .or_else(|| asm.floor_index.map(|index| colliders.get(index).id.as_ref()))
-                .or(afloat);
+                .or(afloat).or(hanging);
             if let Some(support) = floor_id.filter(|_| sleeping) {
+                if hanging == Some(support) {
+                    st.suspended_roots.insert(asm.root_id.clone());
+                }
                 let mut other_supports = asm.other_supports.clone();
                 if let Some((idx, _)) = asm.resting_on {
                     let root = &assemblies[idx].root_id;

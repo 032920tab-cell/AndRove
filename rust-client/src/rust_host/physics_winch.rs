@@ -36,6 +36,32 @@ impl Winch {
         if self.target == distance { self.force } else { 0. }
     }
 
+    // Only a stationary, centered load has no remaining swing or torque.
+    pub(super) fn supported_body(
+        self, mc: &MechanicalConstraintSpec, bodies: &[SimulatedAssembly], gravity: f64,
+    ) -> Option<usize> {
+        use ConstraintEndpoint::{Assembly, Static};
+        let (anchor, endpoint) = match (&mc.ep0, &mc.ep1) {
+            (Static { world_pos, velocity, angular, .. }, end @ Assembly { .. })
+            | (end @ Assembly { .. }, Static { world_pos, velocity, angular, .. })
+                if !non_zero_vec3(*velocity) && !non_zero_vec3(*angular) => (*world_pos, end),
+            _ => return None,
+        };
+        let i = endpoint.body()?;
+        let body = &bodies[i];
+        if body.joint_count != 1 || body.humanoid_id.is_some() || body.grounded
+            || non_zero_vec3(body.lin_vel) || non_zero_vec3(body.ang_vel)
+        {
+            return None;
+        }
+        let (point, ..) = eval_endpoint(endpoint, bodies);
+        let delta = sub3(point, anchor);
+        let arm = sub3(point, body.center());
+        (delta[0] == 0. && delta[2] == 0. && delta[1] != 0.
+            && arm[0] == 0. && arm[2] == 0.
+            && self.holding_force(delta[1].abs()) >= gravity * body.mass).then_some(i)
+    }
+
     pub(super) fn wants_wake(self, distance: f64) -> bool {
         (distance - self.target).abs() > 1e-4
     }
