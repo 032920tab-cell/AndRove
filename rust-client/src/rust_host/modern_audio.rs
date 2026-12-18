@@ -718,7 +718,32 @@ pub(super) fn install(ctx: &WorldRef) {
     }
 }
 
-pub(super) fn step(lua: &Lua, ctx: &WorldRef, elapsed: f64) -> mlua::Result<()> {
+// Freeze decoder results before recording the upcoming interval. Transport
+// and the recorder must see the same samples, even on the first ready tick.
+pub(super) fn prepare(lua: &Lua, elapsed: f64) -> Vec<(String, content_status::Status)> {
+    let mut status = Vec::new();
+    let mut store = ensure_store(lua);
+    let end = clock(store.clock + elapsed);
+    let Some(m) = store.mixer.as_mut() else { return status };
+    for (uri, a) in &mut m.assets {
+        if a.pending.is_none()
+            && a.samples.is_none()
+            && (a.failed || a.duration > 0. && (!a.demand || a.analysis_failed))
+        {
+            continue;
+        }
+        // Retry a full decoder pool only once per mixer tick.
+        a.waiting = false;
+        let before = a.status();
+        a.poll(lua, uri, end);
+        if a.status() != before {
+            status.push((uri.clone(), a.status()));
+        }
+    }
+    status
+}
+
+pub(super) fn step(lua: &Lua, ctx: &WorldRef, elapsed: f64, status: Vec<(String, content_status::Status)>) -> mlua::Result<()> {
     let mut store = ensure_store(lua);
     let start = clock(store.clock);
     let end = clock(store.clock + elapsed);
@@ -727,7 +752,6 @@ pub(super) fn step(lua: &Lua, ctx: &WorldRef, elapsed: f64) -> mlua::Result<()> 
     };
     m.window = None;
     let mut notices = Vec::new();
-    let mut status = Vec::new();
     let w = ctx.borrow();
     let header = w.nodes.header_epoch();
     let edited = header != m.last_header;
@@ -755,22 +779,6 @@ pub(super) fn step(lua: &Lua, ctx: &WorldRef, elapsed: f64) -> mlua::Result<()> 
         let used: HashSet<_> = m.players.values().map(|p| p.uri.as_str()).collect();
         m.assets.retain(|uri, _| used.contains(uri.as_str()));
         m.prune = false;
-    }
-    for (uri, a) in &mut m.assets {
-        if a.pending.is_none()
-            && a.samples.is_none()
-            && (a.failed || a.duration > 0. && (!a.demand || a.analysis_failed))
-        {
-            continue;
-        }
-        // A full decoder pool is temporary, not an invalid asset. Retry at
-        // most once per mixer tick, irrespective of IsReady polling.
-        a.waiting = false;
-        let before = a.status();
-        a.poll(lua, uri, end);
-        if a.status() != before {
-            status.push((uri.clone(), a.status()));
-        }
     }
     let mut events = Vec::new();
     for (id, p) in &mut m.players {
@@ -807,6 +815,10 @@ pub(super) fn step(lua: &Lua, ctx: &WorldRef, elapsed: f64) -> mlua::Result<()> 
             if p.playing {
                 p.audible_since = start;
                 p.command(true, len);
+                if let Some(history) = &mut p.timeline {
+                    history.since = start;
+                    history.position = p.position;
+                }
             }
         }
         if !p.playing && p.actions.is_empty() && p.timeline.is_none() {

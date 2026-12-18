@@ -1248,6 +1248,56 @@ fn saturated_decoder_pool_retries_even_if_readiness_is_polled_repeatedly() {
         .unwrap();
 }
 #[test]
+fn scheduled_start_waits_for_decoded_audio_before_counting_samples() {
+    let (lua,ctx,_) = setup();
+    // Hold the ready fixture behind a pending decoder for exactly 512 frames.
+    let (sender, receiver) = mpsc::channel();
+    let loaded = {
+        let mut store = ensure_store(&lua);
+        let mixer = store.mixer.as_mut().unwrap();
+        let player = mixer.players.values_mut().next().unwrap();
+        player.ready = false;
+        mixer.assets.insert(player.uri.clone(), Asset {
+            pending: Some(receiver),
+            ..Default::default()
+        }).unwrap()
+    };
+    lua.load(r#"
+        meter=Instance.new("AudioAnalyzer",audio)
+        rec=Instance.new("AudioRecorder",audio)
+        for _,node in {meter,rec} do
+            local w=Instance.new("Wire",audio)
+            w.SourceInstance,w.TargetInstance=p,node
+        end
+        local now=audio:GetMixerTime()
+        p:Play(now+128/48000)
+        p:Stop(now+768/48000)
+        rec:RecordAsync()
+    "#).exec().unwrap();
+    super::super::step(&lua,&ctx,512./RATE).unwrap();
+    lua.load("assert(not p.IsReady and p.TimePosition==0 and meter.PeakLevel==0)").exec().unwrap();
+    sender.send(Some(audio_samples::Loaded {
+        duration: loaded.duration,
+        pcm: Some(Rc::try_unwrap(loaded.samples.unwrap()).ok().unwrap()),
+    })).unwrap();
+    for frames in [128,384] {
+        super::super::step(&lua,&ctx,frames as f64/RATE).unwrap();
+        let rms = lua.load("return meter.RmsLevel").eval::<f64>().unwrap();
+        let mut checked = false;
+        recording::visit_samples(&lua,|pcm| {
+            assert!(pcm.samples[..512].iter().all(|&x| x==0));
+            let energy=pcm.samples.iter().map(|v| (*v as f64/32768.).powi(2)).sum::<f64>();
+            let expected=(energy/1024.).sqrt();
+            assert!(expected>0.1 && (rms-expected).abs()<0.0001,"{rms} vs {expected}");
+            checked = true;
+        });
+        assert!(checked);
+    }
+    lua.load("assert(p.IsReady and not p.IsPlaying and math.abs(p.TimePosition-256/48000)<1e-6)")
+        .exec().unwrap();
+}
+
+#[test]
 fn scheduled_actions_are_sample_clocked_even_in_a_single_tick() {
     let mut p = Player {
         speed: 1.,

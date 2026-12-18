@@ -3733,6 +3733,7 @@ pub fn step(lua: &Lua, ctx: &WorldRef, elapsed: f64) -> mlua::Result<()> {
     }
     sync_replicated_tracks(lua, ctx, elapsed)?;
     animation_player::step(lua, ctx, elapsed)?;
+    let audio_status = modern_audio::prepare(lua, elapsed);
     modern_audio::record(lua, ctx, elapsed)?;
     super::engine_methods::step(lua,ctx,elapsed)?;
     super::camera::step_interpolations(lua, ctx, elapsed)?;
@@ -3740,7 +3741,7 @@ pub fn step(lua: &Lua, ctx: &WorldRef, elapsed: f64) -> mlua::Result<()> {
     flush_deferred_animations(&mut store, ctx);
     if store.mixer.is_some() {
         drop(store);
-        modern_audio::step(lua, ctx, elapsed)?;
+        modern_audio::step(lua, ctx, elapsed, audio_status)?;
         store = ensure_store(lua);
     }
     store.clock += elapsed;
