@@ -1397,6 +1397,25 @@ fn pathfinding_reads_received_links_and_local_edits_without_expanding_the_map() 
 }
 
 #[test]
+fn isolated_discount_does_not_exhaust_long_walk_search() -> mlua::Result<()> {
+    let (lua, _world, _sched) = setup();
+    lua.load(r#"
+        local v=Vector3.new
+        local floor=Instance.new("Part",workspace)
+        floor.Anchored,floor.Size,floor.Position=true,v(640,2,320),v(240,-1,0)
+        local island=Instance.new("Part",workspace)
+        island.Anchored,island.Size,island.Position=true,v(8,2,8),v(-30,15,60)
+        island.Material=Enum.Material.Ice
+        local path=game:GetService("PathfindingService"):CreatePath({
+            AgentCanJump=false,WaypointSpacing=math.huge,Costs={Ice=.01}
+        })
+        path:ComputeAsync(Vector3.zero,v(480,0,0))
+        assert(path.Status==Enum.PathStatus.Success,tostring(path.Status))
+        assert(#path:GetWaypoints()==2)
+    "#).exec()
+}
+
+#[test]
 fn pathfinding_discounted_dead_end_does_not_exhaust_the_search_budget() -> mlua::Result<()> {
     let (lua, _world, _sched) = setup();
     lua.load(r#"

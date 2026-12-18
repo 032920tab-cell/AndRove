@@ -168,6 +168,7 @@ pub(super) fn stop(links: &[Link], key: NodeKey) -> Option<(&Stop, &str)> {
 pub(super) struct Estimate {
     finish: [f64; 3],
     walk: f32,
+    full_price_tail: f32,
     rides: Vec<Ride>,
 }
 
@@ -180,22 +181,51 @@ struct Ride {
 }
 
 impl Estimate {
-    pub fn new(nav: &NavWorld, finish: [f64; 3]) -> Self {
+    pub fn new(nav: &NavWorld, finish: [f64; 3], radius: f64) -> Self {
         let mut result = Self {
             finish,
             walk: 1.,
+            full_price_tail: 0.,
             rides: Vec::new(),
         };
         // Discounted walking can beat a direct route even without links.
         // A unit estimate would let A* close the goal before finding it.
         // Use costs of actual surfaces, not the names of unused cost entries.
         // Overlapping modifier zones can multiply the cost of a floor.
-        let mut walk = nav.solids.iter().map(|s| s.cost_mult).fold(1., f64::min);
+        // After the final discounted landing every edge costs at least its
+        // length. Bound that tail by the closest possible landing to the
+        // goal. Ignore height so surfaces on other storeys remain eligible.
+        let mut tail = f64::INFINITY;
+        let mut include = |bounds: Bounds, pad: f64| {
+            let gap = |i: usize| (bounds.low[i] - finish[i])
+                .max(finish[i] - bounds.high[i]).max(0.);
+            tail = tail.min((gap(0).hypot(gap(2)) - pad).max(0.));
+        };
+        let mut walk = 1_f64;
+        for solid in &nav.solids {
+            if solid.cost_mult < 1. {
+                walk = walk.min(solid.cost_mult);
+                include(solid.bounds, 0.01);
+            }
+        }
         for zone in &nav.zones {
-            walk *= zone.cost_mult.min(1.);
+            if zone.cost_mult < 1. {
+                walk *= zone.cost_mult;
+                include(zone.bounds, zone_radius(radius, zone.clearance_scale));
+            }
         }
         let walk = walk as f32;
         result.walk = walk;
+        if walk < 1. {
+            // Even a fare above the cheapest floor can shorten this tail.
+            for link in nav.links.iter().filter(|l| l.cost < 1.) {
+                tail = tail.min(f64::from(distance(link.stops[1].pos, finish)));
+                if link.both {
+                    tail = tail.min(f64::from(distance(link.stops[0].pos, finish)));
+                }
+            }
+            result.full_price_tail = tail as f32;
+        }
         let rides = &mut result.rides;
         for link in &nav.links {
             if link.cost >= walk {
@@ -239,13 +269,16 @@ impl Estimate {
 
     #[inline]
     pub fn at(&self, p: [f64; 3]) -> f32 {
-        let mut best = self.walk * distance(p, self.finish);
+        let direct = distance(p, self.finish);
+        let mut best = self.walk * direct;
         for ride in &self.rides {
             if ride.remaining < best {
                 best = best.min(self.walk * distance(p, ride.from) + ride.remaining);
             }
         }
-        best
+        // Either there is no discounted edge left (direct), or the route
+        // must pay at least the final stretch from a discounted destination.
+        best.max(direct.min(self.full_price_tail))
     }
 }
 

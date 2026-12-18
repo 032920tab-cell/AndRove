@@ -4014,7 +4014,7 @@ fn run_compute(
         goal_keys.insert(synthetic_goal_key);
     }
 
-    let heuristic = links::Estimate::new(&nav, finish_snapped);
+    let heuristic = links::Estimate::new(&nav, finish_snapped, params.radius);
 
     let start_key = NodeKey {
         gx: 0,
