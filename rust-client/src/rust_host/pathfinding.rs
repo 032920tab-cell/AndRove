@@ -4473,10 +4473,15 @@ fn smooth_walk_runs(
         // leading up to it. End a walk there, never smooth across it.
         let base_y = raw[i].pos[1];
         let base_label = &raw[i].label;
+        // Preserve both sides of a price transition. A single expensive
+        // endpoint must not authorize a shortcut over an entire costly
+        // surface, or erase the benefit of a discounted lane.
+        let base_cost = raw[i].cost;
         let mut run_end = i;
         while run_end + 1 < raw.len()
             && raw[run_end].action == ACTION_WALK
             && (raw[run_end + 1].pos[1] - base_y).abs() <= 0.2
+            && raw[run_end + 1].cost as f32 == base_cost as f32
             && (&raw[run_end + 1].label == base_label
                 || matches!(raw[run_end + 1].action, ACTION_CUSTOM | ACTION_JUMP | TRUSS))
         {
@@ -4507,16 +4512,12 @@ fn smooth_walk_runs(
             });
             let mut chosen = anchor + 1;
             for candidate in ((anchor + 2)..=run_end).rev() {
-                let max_cost = raw[anchor..=candidate]
-                    .iter()
-                    .map(|n| n.cost)
-                    .fold(1.0, f64::max);
                 if walk_los_clear(
                     nav,
                     params,
                     raw[anchor].pos,
                     raw[candidate].pos,
-                    max_cost,
+                    base_cost,
                     base_label,
                 ) {
                     chosen = candidate;

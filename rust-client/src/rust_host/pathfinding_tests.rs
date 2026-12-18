@@ -1791,6 +1791,35 @@ fn reports_honest_failure_statuses_and_supports_terrain_voxels() -> mlua::Result
 /// Endpoint snapping and characters, each case checked against a Roblox
 /// server with the same parts (Dec 2026; ~/luraph-agents/wsdfix-work/pf*.lua).
 #[test]
+fn smoothing_preserves_cheaper_routes_between_same_material_endpoints() -> mlua::Result<()> {
+    let (lua, _world, _sched) = setup();
+    lua.load(r#"
+        local v=Vector3.new
+        local function slab(z,width,material)
+            local p=Instance.new("Part",workspace)
+            p.Anchored,p.Size,p.Position=true,v(48,1,width),v(0,-.5,z)
+            p.Material=material
+        end
+        slab(0,6,Enum.Material.Ice)
+        slab(9,12,Enum.Material.Plastic)
+        local function route(ice,plastic)
+            local p=game:GetService("PathfindingService"):CreatePath({
+                AgentCanJump=false,WaypointSpacing=math.huge,Costs={Ice=ice,Plastic=plastic}
+            })
+            p:ComputeAsync(v(-16,1,0),v(16,1,0))
+            assert(p.Status==Enum.PathStatus.Success and p:CheckOcclusionAsync(1)==-1)
+            local z=0
+            for _,wp in p:GetWaypoints() do z=math.max(z,wp.Position.Z) end
+            return z
+        end
+        assert(route(1,1)==0,"equal prices should allow a straight path")
+        assert(route(20,1)>3,"smoothing erased a detour off expensive ice")
+        assert(route(1,.05)>3,"search missed a discounted lane")
+        assert(route(.05,.05)==0,"uniform discounts should allow a straight path")
+    "#).exec()
+}
+
+#[test]
 fn thin_expensive_floor_affects_search_and_smoothing_without_blocking() -> mlua::Result<()> {
     let (lua, _world, _sched) = setup();
     lua.load(r#"

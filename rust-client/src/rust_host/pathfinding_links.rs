@@ -186,9 +186,8 @@ impl Estimate {
             walk: 1.,
             rides: Vec::new(),
         };
-        if nav.links.is_empty() {
-            return result;
-        }
+        // Discounted walking can beat a direct route even without links.
+        // A unit estimate would let A* close the goal before finding it.
         // Use costs of actual surfaces, not the names of unused cost entries.
         // Overlapping modifier zones can multiply the cost of a floor.
         let mut walk = nav.solids.iter().map(|s| s.cost_mult).fold(1., f64::min);
