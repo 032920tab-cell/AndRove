@@ -113,6 +113,7 @@ end
 -- Control points live here, keyed by instance id: Roblox keeps them off the
 -- property list, reachable only through these methods.
 local paths = {}
+M.paths = paths
 local MAX_POINTS = 100 -- Path2D:GetMaxControlPoints()
 
 local function points(id)
@@ -149,9 +150,6 @@ local function drawingParent(path)
     return parent
 end
 
-function M.Path2DGetControlPoints(id)
-    return table.clone(points(id))
-end
 function M.Path2DSetControlPoints(id, list)
     if type(list) ~= "table" then
         error("Unable to cast " .. typeof(list) .. " to Array", 0)
@@ -192,9 +190,6 @@ function M.Path2DUpdateControlPoint(path, id, index, point)
     checkPoint(point)
     drawingParent(path)
     list[index] = point
-end
-function M.Path2DGetMaxControlPoints()
-    return MAX_POINTS
 end
 
 -- Geometry. Points resolve against the parent's absolute rectangle
@@ -569,19 +564,45 @@ macro_rules! path_method {
         }
     };
 }
-path_method!(path_get_control_points, "Path2DGetControlPoints", false);
+// Read the same private list as the geometry helpers. An untouched path
+// needs neither a retained empty list nor a nested call to the Luau module.
+fn path_get_control_points(lua: &Lua, _: &WorldRef, id: &str, _: MultiValue) -> mlua::Result<MultiValue> {
+    let list = match lua.named_registry_value::<Option<Table>>(COMPAT_KEY)? {
+        Some(module) => module.raw_get::<Table>("paths")?
+            .raw_get_existing_str::<Option<Table>>(id.as_bytes())?,
+        None => None,
+    };
+    let len = list.as_ref().map_or(0, Table::raw_len);
+    let copy = lua.create_table_with_capacity(len, 0)?;
+    if let Some(list) = list {
+        for i in 1..=len {
+            copy.raw_set(i, list.raw_get::<Value>(i)?)?;
+        }
+    }
+    Ok(MultiValue::from_vec(vec![Value::Table(copy)]))
+}
+
+fn path_get_max_control_points(_: &Lua, _: &WorldRef, _: &str, _: MultiValue) -> mlua::Result<MultiValue> {
+    Ok(MultiValue::from_vec(vec![Value::Integer(100)]))
+}
+
+fn path_get_length(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Result<MultiValue> {
+    let parent = ctx.borrow().nodes.live_parent(id);
+    if !parent.is_some_and(|p| world::is_a(ctx, &p, "GuiBase2d")) {
+        return Err(mlua::Error::RuntimeError("Attempting to use Path2D with invalid parent".into()));
+    }
+    call_path(lua, ctx, id, "Path2DGetLength", true, args)
+}
 path_method!(path_set_control_points, "Path2DSetControlPoints", false);
 path_method!(path_get_control_point, "Path2DGetControlPoint", false);
 path_method!(path_insert_control_point, "Path2DInsertControlPoint", true);
 path_method!(path_remove_control_point, "Path2DRemoveControlPoint", false);
 path_method!(path_update_control_point, "Path2DUpdateControlPoint", true);
-path_method!(path_get_max_control_points, "Path2DGetMaxControlPoints", false);
 path_method!(path_get_segment_count, "Path2DGetSegmentCount", true);
 path_method!(path_get_position_on_curve, "Path2DGetPositionOnCurve", true);
 path_method!(path_get_position_on_curve_arc, "Path2DGetPositionOnCurveArcLength", true);
 path_method!(path_get_tangent_on_curve, "Path2DGetTangentOnCurve", true);
 path_method!(path_get_tangent_on_curve_arc, "Path2DGetTangentOnCurveArcLength", true);
-path_method!(path_get_length, "Path2DGetLength", true);
 path_method!(path_get_bounding_rect, "Path2DGetBoundingRect", true);
 
 macro_rules! compat_method {

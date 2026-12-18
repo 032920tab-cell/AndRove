@@ -815,6 +815,39 @@ fn run_as_game_script(lua: &Lua, sched: &scheduler::SchedulerRef, source: &str) 
 // first, pcall costs a level too: 198 nested wraps under a pcall call
 // through and 199 don't (199 and 200 before getfenv).
 #[test]
+fn path2d_reads_copy_live_points_at_the_coroutine_limit() {
+    let (lua, _ctx, sched) = setup();
+    run_as_game_script(&lua, &sched, r#"
+        local path = Instance.new("Path2D")
+        local function read()
+            return path:GetControlPoints(), path:GetMaxControlPoints()
+        end
+        local function deep(n)
+            local f = read
+            for _ = 1, n do f = coroutine.wrap(f) end
+            local ok, points, limit = pcall(f)
+            assert(ok and limit == 100, tostring(points))
+            return points
+        end
+        assert(#deep(197) == 0)
+        local p = Path2DControlPoint.new(UDim2.fromOffset(7, 8))
+        path:SetControlPoints({p,p})
+        for n = 196, 198 do
+            local points = deep(n)
+            assert(#points == 2 and points[1].Position == p.Position)
+            table.clear(points)
+            assert(#path:GetControlPoints() == 2)
+            local function length() return path:GetLength() end
+            for _ = 1, n do length = coroutine.wrap(length) end
+            local ok, message = pcall(length)
+            assert(not ok and message == "Attempting to use Path2D with invalid parent", tostring(message))
+        end
+        path:RemoveControlPoint(1)
+        assert(#deep(198) == 1)
+    "#);
+}
+
+#[test]
 fn vector_methods_do_not_consume_extra_coroutine_frames() {
     let (lua, _ctx, sched) = setup();
     run_as_game_script(&lua, &sched, r#"

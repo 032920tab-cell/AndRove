@@ -1095,18 +1095,19 @@ reentry:
                         setobj2s(L, ra + 1, rb);
                         // Built-in Instance and vector method lookup is internal to
                         // NAMECALL, even before the default metatable is cached.
-                        // Preserve the non-yieldable depth delta.
-                        const bool nativeLookup = L->nCcalls == LUAI_MAXCCALLS - 1 && L->baseCcalls > 0 &&
+                        // Allow for both index dispatch and protected method
+                        // creation on a cache miss. Preserve the yield boundary.
+                        const bool nativeLookup = L->nCcalls >= LUAI_MAXCCALLS - 2 && L->baseCcalls >= 2 &&
                             tmi && ttisfunction(tmi) && clvalue(tmi)->isC &&
                             rove_is_builtin_index(clvalue(tmi)->c.f);
                         if (nativeLookup) {
-                            --L->nCcalls;
-                            --L->baseCcalls;
+                            L->nCcalls -= 2;
+                            L->baseCcalls -= 2;
                         }
                         VM_PROTECT(luaV_gettable(L, rb, kv, ra));
                         if (nativeLookup) {
-                            ++L->baseCcalls;
-                            ++L->nCcalls;
+                            L->baseCcalls += 2;
+                            L->nCcalls += 2;
                         }
                         // recompute ra since stack might have been reallocated
                         ra = VM_REG(LUAU_INSN_A(insn));
