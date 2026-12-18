@@ -229,6 +229,15 @@ pub struct SchedulerSnapshot {
     pub ready_owner_attribution_available: bool,
 }
 
+// Frame callbacks run separately from ordinary work. Keep suspended
+// queues reachable so cancellation and explicit resumes can unlink jobs.
+struct SuspendedQueues {
+    ready: VecDeque<Pending>,
+    late: VecDeque<Pending>,
+    sleeping: Vec<Pending>,
+    next_wake_at: Option<Instant>,
+}
+
 #[derive(Default)]
 pub struct Scheduler {
     /// Milliseconds of resumes per owning script ("script:<id>" or another
@@ -242,6 +251,7 @@ pub struct Scheduler {
     sleeping: Vec<Pending>,
     next_wake_at: Option<Instant>,
     idle_deadline: IdleDeadline,
+    suspended: Vec<SuspendedQueues>,
     tasks: HashMap<usize, TaskState>,
     outcomes: HashMap<usize, TaskOutcome>,
     outcome_order: VecDeque<usize>,
@@ -380,6 +390,15 @@ impl Scheduler {
         match self.tasks.get_mut(&key) {
             Some(task) if task.queued > 0 => task.queued = 0,
             _ => return,
+        }
+        for saved in &mut self.suspended {
+            saved.ready.retain(|item| thread_key(&item.thread) != key);
+            saved.late.retain(|item| thread_key(&item.thread) != key);
+            let before = saved.sleeping.len();
+            saved.sleeping.retain(|item| thread_key(&item.thread) != key);
+            if saved.sleeping.len() != before {
+                saved.next_wake_at = saved.sleeping.iter().filter_map(|item| item.due).min();
+            }
         }
         if !self.ready.is_empty() {
             self.ready.retain(|item| thread_key(&item.thread) != key);
@@ -2266,17 +2285,17 @@ pub(crate) fn step_phase(
     budget: Duration,
     fire: impl FnOnce() -> Result<()>,
 ) -> Result<StepReport> {
-    let (mut ready, mut late, mut sleeping, saved_next_wake) = {
+    {
         let mut state = scheduler.borrow_mut();
-        let next_wake = state.next_wake_at.take();
+        let saved = SuspendedQueues {
+            ready: std::mem::take(&mut state.ready),
+            late: std::mem::take(&mut state.late),
+            sleeping: std::mem::take(&mut state.sleeping),
+            next_wake_at: state.next_wake_at.take(),
+        };
+        state.suspended.push(saved);
         state.idle_deadline.reset();
-        (
-            std::mem::take(&mut state.ready),
-            std::mem::take(&mut state.late),
-            std::mem::take(&mut state.sleeping),
-            next_wake,
-        )
-    };
+    }
     let fire_result = fire();
     let has_phase_work = {
         let state = scheduler.borrow();
@@ -2294,6 +2313,8 @@ pub(crate) fn step_phase(
     });
     // Restore on enqueue errors too; unrelated jobs must never disappear.
     let mut state = scheduler.borrow_mut();
+    let SuspendedQueues { mut ready, mut late, mut sleeping, next_wake_at: saved_next_wake } =
+        state.suspended.pop().expect("frame phase has suspended queues");
     ready.append(&mut state.ready);
     late.append(&mut state.late);
     sleeping.append(&mut state.sleeping);
@@ -3276,6 +3297,51 @@ mod queue_diagnostic_tests {
         // Its order entry is left behind and skipped when it comes up.
         assert!(!scheduler.outcomes.contains_key(&key));
         assert!(!scheduler.outcome_order.contains(&key));
+    }
+
+    #[test]
+    fn nested_frame_error_does_not_restore_cancelled_timers() {
+        let lua = Lua::new();
+        let scheduler = Rc::new(RefCell::new(Scheduler::new()));
+        install(&lua, &scheduler).unwrap();
+        lua.load("outer = task.delay(60, function() end)").exec().unwrap();
+        let result = step_phase(&lua, &scheduler, Duration::ZERO, || {
+            lua.load("inner = task.delay(30, function() end)").exec()?;
+            step_phase(&lua, &scheduler, Duration::ZERO, || {
+                lua.load("task.cancel(outer); task.cancel(inner)").exec()?;
+                Err(mlua::Error::RuntimeError("phase failed".into()))
+            })?;
+            Ok(())
+        });
+        assert!(result.is_err());
+        let state = scheduler.borrow();
+        assert!(state.suspended.is_empty());
+        assert!(state.sleeping.is_empty());
+        assert_eq!(state.next_wake_at, None);
+    }
+
+    #[test]
+    fn frame_cancellation_drops_suspended_jobs_and_recomputes_idle_deadline() {
+        let lua = Lua::new();
+        let scheduler = Rc::new(RefCell::new(Scheduler::new()));
+        install(&lua, &scheduler).unwrap();
+        lua.load(r#"
+            pending = task.defer(function() error("cancelled defer") end)
+            early = task.delay(10, function() error("cancelled timer") end)
+            survivor = task.delay(30, function() fired = true end)
+        "#).exec().unwrap();
+        let survivor = scheduler.borrow().sleeping.last().unwrap().due.unwrap();
+        let budget = Duration::from_millis(50);
+        let report = step_phase(&lua, &scheduler, budget, || {
+            lua.load("task.defer(function() task.cancel(pending); task.cancel(early) end)").exec()
+        }).unwrap();
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!(scheduler.borrow().sleeping.len(), 1);
+        assert!(scheduler.borrow().ready.is_empty());
+        assert_eq!(scheduler.borrow().next_wake_at, Some(survivor));
+        let report = step(&lua, &scheduler, survivor, budget);
+        assert!(report.errors.is_empty());
+        assert!(lua.globals().get::<bool>("fired").unwrap());
     }
 
     #[test]
