@@ -404,16 +404,35 @@ const FACS_FIELDS: &[&str] = &[
     "UpperLipSuck",
 ];
 
+fn facial_weights(ctx: &WorldRef, id: &str) -> mlua::Result<[f64; FACS_FIELDS.len()]> {
+    if !world::is_a(ctx, id, "FaceControls") {
+        return Err(mlua::Error::RuntimeError("Expected a FaceControls instance".into()));
+    }
+    let mut weights = [0.; FACS_FIELDS.len()];
+    for (&field, weight) in FACS_FIELDS.iter().zip(&mut weights) {
+        *weight = world::face_number(ctx, id, field)?
+            .filter(|v| v.is_finite())
+            .ok_or_else(|| mlua::Error::RuntimeError(format!("Invalid facial weight: {field}")))?;
+    }
+    Ok(weights)
+}
+
 fn get_static_facial_pose(
     lua: &Lua,
     ctx: &WorldRef,
     id: &str,
     _: MultiValue,
 ) -> mlua::Result<MultiValue> {
-    expect_class(ctx, id, "FaceControls", "GetStaticFacialPose")?;
-    Ok(MultiValue::from_vec(vec![world::clone_instance(
-        lua, ctx, id,
-    )?]))
+    // A pose is a value snapshot, not a clone of the head's descendants.
+    // Share constructor defaults for all the neutral weights.
+    let fields = FACS_FIELDS.iter().zip(facial_weights(ctx, id)?)
+        .filter(|(_, value)| *value != 0.)
+        .map(|(&field, value)| (field.to_owned(), json!(value)))
+        .collect();
+    let pose = world::create_initialized_instance(
+        lua, ctx, "FaceControls", None, Some(("FaceControls", fields)), None,
+    )?;
+    Ok(MultiValue::from_vec(vec![pose]))
 }
 
 fn set_static_facial_pose(
@@ -422,14 +441,16 @@ fn set_static_facial_pose(
     id: &str,
     args: MultiValue,
 ) -> mlua::Result<MultiValue> {
-    expect_class(ctx, id, "FaceControls", "SetStaticFacialPose")?;
-    let pose = args.front().and_then(world::instance_id).ok_or_else(|| {
+    let pose = args.front().filter(|value| world::instance_belongs_to(value, ctx))
+        .and_then(world::instance_id).ok_or_else(|| {
         mlua::Error::RuntimeError("SetStaticFacialPose expects a FaceControls instance".into())
     })?;
-    expect_class(ctx, &pose, "FaceControls", "SetStaticFacialPose")?;
-    for field in FACS_FIELDS {
-        let value = world::stored_property(ctx, &pose, field).unwrap_or(json!(0.0));
-        world::set_property(lua, ctx, id, field, value)?;
+    let weights = facial_weights(ctx, &pose)?;
+    let current = facial_weights(ctx, id)?;
+    for ((&field, value), previous) in FACS_FIELDS.iter().zip(weights).zip(current) {
+        if value != previous {
+            world::set_property(lua, ctx, id, field, json!(value))?;
+        }
     }
     Ok(MultiValue::new())
 }
@@ -2460,6 +2481,29 @@ mod tests {
         let lua = Lua::new();
         super::super::install_bindings(&lua, &world).unwrap();
         (lua, world)
+    }
+
+    #[test]
+    fn static_pose_copies_only_weights_without_requiring_archivable() {
+        let (lua, _world) = setup();
+        lua.load(r#"
+            local face = Instance.new("FaceControls")
+            face.JawDrop = .75
+            face.LeftEyeClosed = .25
+            face.Archivable = false
+            face:SetAttribute("metadata", true)
+            Instance.new("Folder", face)
+            local pose = face:GetStaticFacialPose()
+            assert(pose and pose.Parent == nil and #pose:GetChildren() == 0)
+            assert(pose:GetAttribute("metadata") == nil)
+            assert(pose.JawDrop == .75 and pose.LeftEyeClosed == .25)
+            pose.JawDrop = .5
+            assert(face.JawDrop == .75)
+            face.JawRight = .75
+            face:SetStaticFacialPose(pose)
+            assert(face.JawDrop == .5 and face.JawRight == 0)
+            assert(not face.Archivable and #face:GetChildren() == 1)
+        "#).exec().unwrap();
     }
 
     #[test]
