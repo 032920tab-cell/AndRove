@@ -529,7 +529,7 @@ fn vertical_accel(ctx: &WorldRef, assembly: &CharacterAssembly<'_>) -> f64 {
     let center = std::cell::OnceCell::new();
     let center_of_mass = || *center.get_or_init(|| crate::rust_host::geometry::assembly_center_for_members(
         ctx, assembly.root, assembly.parts()?));
-    let mut force = 0.;
+    let mut lift = crate::rust_host::frame_phases::local_physics::VerticalLift::default();
     for class in ["BodyForce", "VectorForce", "BodyThrust"] {
         let ids = {
             let w = ctx.borrow();
@@ -538,11 +538,12 @@ fn vertical_accel(ctx: &WorldRef, assembly: &CharacterAssembly<'_>) -> f64 {
         };
         for id in ids {
             let belongs = |part: &str| assembly.contains(part);
-            if let Some(y) = crate::rust_host::frame_phases::local_physics::character_lift(ctx, &id, class, belongs, center_of_mass) {
-                force += y;
+            if let Some((y, arm)) = crate::rust_host::frame_phases::local_physics::character_lift(ctx, &id, class, belongs, center_of_mass) {
+                lift.add(y, arm);
             }
         }
     }
+    let force = lift.force();
     if force == 0. { return 0.; }
     assembly.mass()
         .map(|m| force / m).filter(|a| a.is_finite() && a.abs() <= 1e6).unwrap_or(0.)

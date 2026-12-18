@@ -67,7 +67,10 @@ fn attachment_lift_tracks_welded_center_of_mass() {
     "#).exec().unwrap();
     for (edit, expected) in [("",100.), ("socket.Position=Vector3.zero",0.),
         ("thrust.Parent=target",50.), ("socket.Position=-Vector3.xAxis*2",150.),
-        ("thrust.Location=Vector3.zero",100.)] {
+        ("thrust.Location=Vector3.zero",100.),
+        ("socket.Position=-Vector3.xAxis",150.),
+        ("socket.Position=Vector3.new(-1,0,1)",0.),
+        ("thrust.Location=Vector3.new(0,0,-2)",150.)] {
         lua.load(edit).exec().unwrap();
         super::refresh_movers(&lua, &world).unwrap();
         let w = world.borrow();

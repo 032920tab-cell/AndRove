@@ -2681,6 +2681,28 @@ fn vertical_force_and_line_drive_share_the_same_external_acceleration() {
 }
 
 #[test]
+fn balanced_vertical_thrusters_preserve_walking_until_one_cuts_out() {
+    run(r#"
+        workspace.Gravity=100
+        root.CFrame=CFrame.new(0,8,0)
+        local left=Instance.new("VectorForce",root)
+        left.Attachment0=Instance.new("Attachment",root)
+        left.Attachment0.Position=v(-2,0,-1)
+        left.Force=Vector3.yAxis*root.AssemblyMass*40
+        local right=Instance.new("BodyThrust",root)
+        right.Location=v(1,0,.5)
+        right.Force=Vector3.yAxis*root.AssemblyMass*80
+        walk()
+        steps(6)
+        assert((root.Position-v(1.6,8.1,0)).Magnitude<.001,tostring(root.Position))
+        assert(root.AssemblyAngularVelocity.Magnitude<.001)
+        left.Enabled=false
+        steps(3)
+        assert(root.AssemblyAngularVelocity.Magnitude>1)
+    "#);
+}
+
+#[test]
 fn attachment_force_through_mass_center_preserves_walking_but_offset_spins() {
     for offset in [0,1] {
         run(&format!(r#"

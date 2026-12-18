@@ -4865,7 +4865,7 @@ fn run_simulation(
             humanoid_physics_state = cur_state == 16;
             character_id = scan.characters.get(cid.as_str()).copied();
             let settings = physics_walk::Settings::read(ctx, &hid, cur_state, gravity);
-            let mut vertical_force = 0.;
+            let mut lift = VerticalLift::default();
             let walking = matches!(cur_state, 3 | 4 | 5 | 7 | 8 | 12)
                 && combined_movers.iter().all(|m| match m {
                     MoverSpec::BodyVelocity { .. } => true,
@@ -4874,17 +4874,16 @@ fn run_simulation(
                             && d.walker_drive(&root_rot, mass).is_some(),
                     MoverSpec::Force { force, frame, location } => {
                         let Some(y) = centered_lift(frame, &root_rot, *force) else { return false };
-                        if let Some(point) = location {
+                        let arm = if let Some(point) = location {
                             let Some(tensor) = &inertia else { return false };
-                            let arm = mul_mat_vec(&root_rot, sub3(*point, tensor.center));
-                            if !vertical_arm(arm) { return false; }
-                        }
-                        vertical_force += y;
+                            mul_mat_vec(&root_rot, sub3(*point, tensor.center))
+                        } else { [0.; 3] };
+                        lift.add(y, arm);
                         true
                     }
                     _ => false,
                 })
-                && settings.enabled && !settings.stopped;
+                && lift.balanced() && settings.enabled && !settings.stopped;
             let can_swim = walking && water.is_some() && settings.enabled_states & (1 << 4) != 0;
             let move_finished: Option<(u64, bool)>;
             let jumped;
@@ -4999,7 +4998,7 @@ fn run_simulation(
                         settings.params, vel, state, ctrl.sliding && jump_v.is_none(), settings.enabled_states & (1 << 12) != 0,
                     );
                     gait.motion.state_enabled = settings.enabled_states;
-                    gait.vertical_accel = vertical_force / mass;
+                    gait.vertical_accel = lift.force() / mass;
                     gait.goal_feet = root_half[1] + foot_clearance;
                     if state == 12 { gait.grip = ctrl.grip; }
                     gait.base = ctrl.floor_velocity;
@@ -9181,14 +9180,38 @@ fn centered_lift(frame: &velocity::Frame, rot: &[f64; 9], force: [f64; 3]) -> Op
     (x.abs() <= tolerance && z.abs() <= tolerance && y.is_finite()).then_some(y)
 }
 
-// An attachment above or below the COM still has zero moment about it
-// under vertical load. Allow for f32 rounding of the attachment pose.
-fn vertical_arm([x, _, z]: [f64; 3]) -> bool {
-    x.abs() <= 1e-6 && z.abs() <= 1e-6
+#[derive(Default)]
+pub(crate) struct VerticalLift {
+    centered: f64,
+    offset: f64,
+    torque: [f64; 2],
+    tolerance: f64,
+}
+
+impl VerticalLift {
+    pub(crate) fn add(&mut self, y: f64, [x, _, z]: [f64; 3]) {
+        // Keep through-center loads independent of unbalanced thrusters.
+        if x.abs() <= 1e-6 && z.abs() <= 1e-6 {
+            self.centered += y;
+        } else {
+            self.offset += y;
+            self.torque[0] -= z * y;
+            self.torque[1] += x * y;
+            self.tolerance += y.abs() * 1e-6;
+        }
+    }
+
+    fn balanced(&self) -> bool {
+        self.torque.iter().all(|moment| moment.abs() <= self.tolerance)
+    }
+
+    pub(crate) fn force(&self) -> f64 {
+        if self.balanced() { self.centered + self.offset } else { self.centered }
+    }
 }
 
 pub(crate) fn character_lift(ctx: &world::WorldRef, id: &str, class: &str,
-    belongs: impl FnOnce(&str) -> bool, center: impl FnOnce() -> Option<[f64; 3]>) -> Option<f64> {
+    belongs: impl FnOnce(&str) -> bool, center: impl FnOnce() -> Option<[f64; 3]>) -> Option<(f64, [f64; 3])> {
     let workspace = ctx.borrow().services.get("Workspace")?.clone();
     let in_scope = |p: &str| in_world_root(&ctx.borrow(), p, &workspace);
     if !in_scope(id) { return None; }
@@ -9199,11 +9222,10 @@ pub(crate) fn character_lift(ctx: &world::WorldRef, id: &str, class: &str,
         ([0.; 3], IDENTITY_ROT)
     } else { read_part_frame(ctx, &part)? };
     let lift = centered_lift(&frame, &rot, force)?;
-    if let Some(point) = location {
-        let arm = add3(sub3(pos, center()?), mul_mat_vec(&rot, point));
-        if !vertical_arm(arm) { return None; }
-    }
-    Some(lift)
+    let arm = if let Some(point) = location {
+        add3(sub3(pos, center()?), mul_mat_vec(&rot, point))
+    } else { [0.; 3] };
+    Some((lift, arm))
 }
 
 fn build_mover_spec(
