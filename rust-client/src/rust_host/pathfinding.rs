@@ -1084,9 +1084,18 @@ struct ModifierZone {
     label: String,
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Copy, PartialEq)]
+enum ModifierMode {
+    Legacy,
+    PassThrough,
+    Obstacle,
+    Ignored,
+    Excluded,
+}
+
+#[derive(Clone)]
 struct ModifierInfo {
-    pass_through: bool,
+    mode: ModifierMode,
     label: String,
 }
 
@@ -1965,7 +1974,7 @@ impl NavWorld {
         let mut model_modifiers: HashMap<String, ModifierInfo> = HashMap::new();
         let mut link_ids = Vec::new();
         let modifiers = world.nodes.class_ids_any(if params.navigation_links {
-            &["PathfindingModifier", "PathfindingLink", "NavigationLink"]
+            &["PathfindingModifier", "PathfindingLink", "NavigationLink", "NavigationModifier"]
         } else { &["PathfindingModifier", "PathfindingLink"] });
         for mod_id in modifiers.iter().map(String::as_str) {
             if !in_workspace_root(&world, mod_id, &workspace_id, &mut ws_memo) {
@@ -1975,21 +1984,23 @@ impl NavWorld {
                 link_ids.push(mod_id);
                 continue;
             }
-            let pass_through = read_prop_non_materializing(
-                &world,
-                mod_id,
-                "PathfindingModifier",
-                "PassThrough",
-            )
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-            let label = bounded_label(read_prop_non_materializing(
-                &world, mod_id, "PathfindingModifier", "Label",
-            ));
-            let info = ModifierInfo {
-                pass_through,
-                label,
+            let Some(class) = world.nodes.class_name(mod_id) else { continue };
+            let prop = |key| read_prop_non_materializing(&world, mod_id, class, key);
+            let mode = if class == "NavigationModifier" {
+                let value = prop("Mode").unwrap_or_default();
+                let code = value["$enum"]["value"].as_i64().or_else(|| value.as_i64());
+                let name = value["$enum"]["name"].as_str().or_else(|| value.as_str());
+                match (code, name) {
+                    (Some(1), _) | (_, Some("Ignored")) => ModifierMode::Ignored,
+                    (Some(2), _) | (_, Some("Excluded")) => ModifierMode::Excluded,
+                    _ => ModifierMode::Obstacle,
+                }
+            } else if prop("PassThrough").and_then(|v| v.as_bool()).unwrap_or(false) {
+                ModifierMode::PassThrough
+            } else {
+                ModifierMode::Legacy
             };
+            let info = ModifierInfo { mode, label: bounded_label(prop("Label")) };
             if let Some(parent_id) = world.nodes.live_parent(mod_id) {
                 if let Some(p_cls) = world.nodes.class_name(&parent_id) {
                     let is_bp = *is_basepart_cache
@@ -2084,7 +2095,8 @@ impl NavWorld {
             let can_collide = read_prop_non_materializing(&world, id, cls, "CanCollide")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(true);
-            let pass_through = modifier.as_ref().is_some_and(|m| m.pass_through);
+            let mode = modifier.as_ref().map_or(ModifierMode::Legacy, |m| m.mode);
+            if mode == ModifierMode::Ignored { continue; }
             if !can_collide && modifier.is_none() {
                 continue;
             }
@@ -2131,9 +2143,15 @@ impl NavWorld {
                 .as_ref()
                 .map(|m| m.label.clone())
                 .unwrap_or_default();
-            let cost_mult = resolve_cost(&params.costs, &label, mat_name.as_deref());
+            let cost_mult = if mode == ModifierMode::Excluded {
+                f64::INFINITY
+            } else {
+                resolve_cost(&params.costs, &label, mat_name.as_deref())
+            };
 
-            if pass_through || !can_collide {
+            if matches!(mode, ModifierMode::PassThrough | ModifierMode::Excluded)
+                || (mode == ModifierMode::Legacy && !can_collide)
+            {
                 if !label.is_empty() || cost_mult != 1.0 {
                     if zones.len() >= MAX_OBSTACLES_IN_QUERY { return None; }
                     // One modifier per part, independent of triangle count.

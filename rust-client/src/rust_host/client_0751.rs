@@ -2795,6 +2795,42 @@ mod tests {
     }
 
     #[test]
+    fn navigation_modifier_changes_invalidate_followers() {
+        let (lua, _) = setup();
+        lua.load(r#"
+            local nav = game:GetService("NavigationService")
+            local floor = Instance.new("Part", workspace)
+            floor.Anchored, floor.Size = true, Vector3.new(100,1,12)
+            local wall = Instance.new("Part", workspace)
+            wall.Anchored, wall.Size = true, Vector3.new(4,30,100)
+            wall.Position = Vector3.new(0,15,0)
+            local m = Instance.new("NavigationModifier", wall)
+            local modes = Enum.NavigationModifierMode
+            assert(m.Mode == modes.Obstacle, typeof(m.Mode).." "..tostring(m.Mode))
+            assert(m.Label == "" and m.ClearanceScale == 0, tostring(m.Label).." "..tostring(m.ClearanceScale))
+            local start, goal = Vector3.new(-20,.5,0), Vector3.new(20,.5,0)
+            local options = {AgentCanJump=false}
+            local f = nav:CreatePathFollower(options)
+            f:SetDestination(goal)
+            local function check(expected)
+                f:Update(start)
+                assert((f.Status.Name=="TraversingPath")==expected, tostring(m.Mode).." "..f.Status.Name)
+                local route = nav:FindPathAsync(start,goal,options)
+                assert((route.status.Name=="Success")==expected, tostring(m.Mode).." "..route.status.Name)
+            end
+            check(false)
+            m.Mode = modes.Ignored
+            check(true)
+            m.Mode = modes.Excluded
+            check(false)
+            m.Mode = modes.Ignored
+            check(true)
+            m.Parent = nil
+            check(false)
+        "#).exec().unwrap();
+    }
+
+    #[test]
     fn navigation_mesh_limits_use_surface_slope_even_across_the_ramp() {
         let (lua, _) = setup();
         lua.load(r#"

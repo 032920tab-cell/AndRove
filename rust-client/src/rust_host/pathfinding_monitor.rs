@@ -536,7 +536,7 @@ impl Monitor {
         let nodes = &world.nodes;
         let relevant = |id: &str| nodes.class_name(id).is_none_or(|class| {
             matches!(class, "Workspace" | "WorldModel" | "Terrain" | "Humanoid"
-                | "PathfindingLink" | "NavigationLink" | "PathfindingModifier")
+                | "PathfindingLink" | "NavigationLink" | "PathfindingModifier" | "NavigationModifier")
                 || world::class_is_a_pub(class,"BasePart")
                 || world::class_is_a_pub(class,"Attachment")
         });
@@ -599,7 +599,7 @@ impl Monitor {
                     }
                     dirty = match class {
                         None
-                        | Some("Terrain" | "PathfindingLink" | "NavigationLink" | "PathfindingModifier" | "Model") => {
+                        | Some("Terrain" | "PathfindingLink" | "NavigationLink" | "PathfindingModifier" | "NavigationModifier" | "Model") => {
                             true
                         }
                         Some(class) => {

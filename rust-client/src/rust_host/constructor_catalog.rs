@@ -65,7 +65,16 @@ pub(super) fn class(name: &str) -> Option<&'static Value> {
             }
         })));
     }
-    // The 751 reflection schema adds NavigationLink after the pinned catalog.
+    // The 751 reflection schema adds navigation classes after the pinned catalog.
+    if name == "NavigationModifier" {
+        static MODIFIER: OnceLock<Value> = OnceLock::new();
+        return Some(MODIFIER.get_or_init(|| serde_json::json!({
+            "name":name, "creatable":true, "properties":{
+                "Archivable":{"value":true}, "ClearanceScale":{"value":0},
+                "Label":{"value":""}, "Mode":{"value":{"$enum":{"type":"NavigationModifierMode","value":0}}}
+            }
+        })));
+    }
     if name == "NavigationLink" {
         static LINK: OnceLock<Value> = OnceLock::new();
         return Some(LINK.get_or_init(|| serde_json::json!({
