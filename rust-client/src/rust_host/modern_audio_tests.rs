@@ -401,6 +401,12 @@ fn listener_mixes_spatial_sources_and_rejects_physical_recording() {
 
 #[test]
 fn reverb_delays_reflections_and_decays_after_source_stops() {
+    for action in ["p:Stop()", "p:Destroy()"] {
+        check_reverb_release(action);
+    }
+}
+
+fn check_reverb_release(action: &str) {
     let (lua, ctx, _) = setup();
     lua.load(r#"
         room=Instance.new("AudioReverb", audio)
@@ -421,7 +427,8 @@ fn reverb_delays_reflections_and_decays_after_source_stops() {
         p:Play()
     "#).exec().unwrap();
     super::super::step(&lua,&ctx,0.01).unwrap();
-    lua.load("assert(a.PeakLevel<.0001); p:Stop()").exec().unwrap();
+    lua.load("assert(a.PeakLevel<.0001)").exec().unwrap();
+    lua.load(action).exec().unwrap();
     super::super::step(&lua,&ctx,0.02).unwrap();
     lua.load("assert(a.PeakLevel>.2)").exec().unwrap();
     super::super::step(&lua,&ctx,0.07).unwrap();
@@ -588,6 +595,60 @@ fn listener_echo_survives_animated_emitter_leaving_and_reentering_range() {
         checked = true;
     });
     assert!(checked);
+}
+
+#[test]
+fn wind_echo_does_not_require_an_audio_player() {
+    let (lua, ctx, _) = setup();
+    lua.load("p:Destroy()").exec().unwrap();
+    super::super::step(&lua, &ctx, 0.01).unwrap();
+    assert!(ensure_store(&lua).mixer.is_none());
+    lua.load(r#"
+        workspace.GlobalWind=Vector3.new(80,0,0)
+        wind=Instance.new("AudioWindSynthesizer",Instance.new("Part",workspace))
+        local echo=Instance.new("AudioEcho",audio)
+        echo.DelayTime=.05;echo.Feedback=0;echo.DryLevel=-80;echo.WetLevel=0
+        meter=Instance.new("AudioAnalyzer",audio)
+        for _,pair in {{wind,echo},{echo,meter}} do
+            local wire=Instance.new("Wire",audio)
+            wire.SourceInstance=pair[1];wire.TargetInstance=pair[2]
+            assert(wire.Connected)
+        end
+    "#).exec().unwrap();
+    super::super::step(&lua, &ctx, 0.01).unwrap();
+    lua.load("assert(meter.PeakLevel<.0001);wind.Enabled=false").exec().unwrap();
+    super::super::step(&lua, &ctx, 0.05).unwrap();
+    lua.load("assert(meter.PeakLevel>.001);meter:Destroy()").exec().unwrap();
+    super::super::step(&lua, &ctx, 0.01).unwrap();
+    assert!(ensure_store(&lua).mixer.is_none());
+}
+
+#[test]
+fn echo_outlives_last_player_without_retaining_source_assets() {
+    let (lua,ctx,_) = setup();
+    lua.load(r#"
+        local echo=Instance.new("AudioEcho",audio)
+        echo.DelayTime=.05;echo.Feedback=.5;echo.DryLevel=-80;echo.WetLevel=0
+        meter=Instance.new("AudioAnalyzer",audio)
+        for _,pair in {{p,echo},{echo,meter}} do
+            local wire=Instance.new("Wire",audio)
+            wire.SourceInstance=pair[1];wire.TargetInstance=pair[2]
+            assert(wire.Connected)
+        end
+        p:Play()
+    "#).exec().unwrap();
+    super::super::step(&lua,&ctx,0.01).unwrap();
+    lua.load("assert(meter.PeakLevel<.0001);p:Destroy()").exec().unwrap();
+    for expected in [0.5,0.25,0.125] {
+        super::super::step(&lua,&ctx,0.05).unwrap();
+        let peak=lua.load("return meter.PeakLevel").eval::<f64>().unwrap();
+        assert!((peak-expected).abs()<0.001, "{peak} vs {expected}");
+        let store=ensure_store(&lua);
+        let mixer=store.mixer.as_ref().unwrap();
+        assert!(mixer.assets.is_empty() && mixer.players.is_empty());
+    }
+    super::super::step(&lua,&ctx,0.11).unwrap();
+    assert!(ensure_store(&lua).mixer.is_none());
 }
 
 #[test]

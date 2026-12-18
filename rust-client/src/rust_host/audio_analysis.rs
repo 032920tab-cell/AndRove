@@ -598,6 +598,10 @@ fn window(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<Rc<Window>> {
     if complete && !result.signal.is_empty() {
         let mut store = ensure_store(lua);
         let end = (store.clock * RATE).round();
+        // Synthesizers and speech can feed effects without any AudioPlayer.
+        if save.is_some() && store.mixer.is_none() {
+            store.mixer = Some(Default::default());
+        }
         if let Some(m) = store.mixer.as_mut() {
             if let Some(histories) = save {
                 let next = Cursor { end, reusable: true, histories, window: result.clone() };

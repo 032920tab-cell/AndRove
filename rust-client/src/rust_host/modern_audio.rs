@@ -648,7 +648,15 @@ pub(super) fn step(lua: &Lua, ctx: &WorldRef, elapsed: f64) -> mlua::Result<()> 
     }
     drop(w);
     if m.players.is_empty() {
-        store.mixer = None;
+        // A downstream effect can still have delayed samples even after
+        // its last input disappears. Only keep the live analyzer histories.
+        if m.dynamics.is_empty() {
+            store.mixer = None;
+        } else if m.prune {
+            m.assets = HashMap::new();
+            m.players = HashMap::new();
+            m.prune = false;
+        }
         return Ok(());
     }
     if m.prune {
