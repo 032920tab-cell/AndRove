@@ -480,13 +480,7 @@ pub(super) fn update_vehicle(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
         // VehicleController applies digital pedal and steering actions
         // on top of the current movement vector, not as analog pressure.
         let extra = [down("ButtonR2") - down("ButtonL2"), down("Right") - down("Left")];
-        // PlayerModule picks the lowest connected slot. Keep raw stick
-        // positions intact for input queries and apply the radial deadzone
-        // only to movement, without rescaling the remaining range.
-        let stick = active.and_then(|(_, pad)| {
-            let [x, y] = pad.sticks[0];
-            (pad.driving && x*x + y*y > 0.2*0.2).then_some([y, x])
-        }).unwrap_or_default();
+        let stick = movement_stick(active.map(|(_, pad)| pad));
         let next = std::array::from_fn(|i| {
             let axis = if keys[i] == 0 { stick[i] } else { keys[i] as f64 };
             (axis + extra[i] as f64).clamp(-1., 1.)
@@ -551,13 +545,26 @@ fn controller_method(lua: &Lua, id: &str, args: MultiValue, method: &str) -> mlu
     Ok(MultiValue::new())
 }
 
-pub(super) fn skateboard_axes(lua: &Lua) -> [i32; 2] {
-    let Ok(input) = state(lua) else { return [0; 2] };
+// Apply the radial deadzone only to movement, preserving raw queries.
+fn movement_stick(active: Option<&gamepads::Pad>) -> [f64; 2] {
+    active.and_then(|pad| {
+        let [x, y] = pad.sticks[0];
+        (pad.driving && x*x + y*y > 0.2*0.2).then_some([y, x])
+    }).unwrap_or_default()
+}
+
+pub(super) fn skateboard_axes(lua: &Lua) -> [f64; 2] {
+    let Ok(input) = state(lua) else { return [0.; 2] };
     let input = input.borrow();
-    let down = |key: &str| i32::from(input.contacts.values().any(|c| {
-        c.driving && c.key == key
-    }));
-    [down("W") - down("S"), down("D") - down("A")]
+    let stick = movement_stick(input.gamepads.first_key_value().map(|(_, pad)| pad));
+    let down = |key: &str| input.contacts.values().any(|c| c.driving && c.key == key);
+    let axis = |plus, minus, analog: f64| match (down(plus), down(minus)) {
+        (true, true) => 0.,
+        (true, false) => 1.,
+        (false, true) => -1.,
+        (false, false) => analog.clamp(-1., 1.),
+    };
+    [axis("W", "S", stick[0]), axis("D", "A", stick[1])]
 }
 
 fn modifier_down(lua: &Lua, _: &WorldRef, _: &str, args: MultiValue) -> mlua::Result<MultiValue> {

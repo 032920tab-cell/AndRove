@@ -337,6 +337,36 @@ fn skateboard_auto_wakes_from_rest_tracks_keys_and_releases_pinned_rider() -> Re
     let before = crate::rust_host::frame_phases::local_physics::simulation_runs(&lua);
     for _ in 0..10 { frame()?; }
     assert_eq!(crate::rust_host::frame_phases::local_physics::simulation_runs(&lua), before);
+    use crate::rust_host::input;
+    use serde_json::json;
+    input::update_capabilities(&lua, &json!({"GamepadEnabled":true}))?;
+    let stick = |x: f64, y: f64| input::action(&lua, &world, &json!([{
+        "input_type":"Gamepad1","key_code":"Thumbstick1","phase":"change","position":[x,y,0]
+    }]));
+    stick(0.1, 0.1)?;
+    frame()?;
+    lua.load("assert(ctrl.Throttle==0 and ctrl.Steer==0)").exec()?;
+    stick(-0.25, 0.5)?;
+    frame()?;
+    lua.load(r#"
+        assert(ctrl.Throttle==.5 and ctrl.Steer==-.25)
+        assert(board.AssemblyLinearVelocity.Z<0, "stick did not wake board")
+        push(true)
+    "#).exec()?;
+    frame()?;
+    lua.load("assert(ctrl.Throttle==1 and ctrl.Steer==-.25); push(false)").exec()?;
+    frame()?;
+    lua.load("assert(ctrl.Throttle==.5)").exec()?;
+    input::action(&lua,&world,&json!([{"input_type":"Focus","phase":"end"}]))?;
+    frame()?;
+    lua.load("assert(ctrl.Throttle==0 and ctrl.Steer==0)").exec()?;
+    input::action(&lua,&world,&json!([{"input_type":"Focus","phase":"begin"}]))?;
+    stick(0., -0.75)?;
+    frame()?;
+    lua.load("assert(ctrl.Throttle==-.75)").exec()?;
+    input::update_capabilities(&lua, &json!({"GamepadEnabled":false}))?;
+    for _ in 0..12 { frame()?; }
+    lua.load("assert(ctrl.Throttle==0 and ctrl.Steer==0)").exec()?;
     lua.load("push(true)").exec()?;
     frame()?;
     lua.load("assert(board.AssemblyLinearVelocity.Z<0,'sleeping board did not wake'); board.Anchored=true").exec()?;

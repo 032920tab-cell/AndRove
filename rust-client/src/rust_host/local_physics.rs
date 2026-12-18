@@ -319,7 +319,7 @@ struct LocalPhysicsState {
     idle_topology_revision: u64,
     idle_header_epoch: u64,
     idle_record_epoch: u64,
-    idle_board_axes: Option<[i32; 2]>,
+    idle_board_axes: Option<[f64; 2]>,
     idle_node_count: usize,
     // A slack joint may engage at a later sample if the frame length changes.
     idle_support_dt: Option<f64>,

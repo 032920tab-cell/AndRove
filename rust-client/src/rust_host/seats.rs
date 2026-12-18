@@ -176,7 +176,7 @@ pub(super) fn boards(
             equipped.push(board);
             if !local_humanoid(ctx, &h) { continue; }
             for (key, axis) in ["Throttle", "Steer"].into_iter().zip(super::input::skateboard_axes(lua)) {
-                if world::get_property(ctx, &c, key)?.as_f64() != Some(axis as f64) {
+                if world::get_property(ctx, &c, key)?.as_f64() != Some(axis) {
                     set(lua, ctx, &c, key, json!(axis))?;
                     let args = MultiValue::from_vec(vec![Value::String(lua.create_string(key)?)]);
                     signals::fire(lua, ctx, &c, "AxisChanged", args)?;
