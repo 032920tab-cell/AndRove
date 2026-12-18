@@ -4975,7 +4975,7 @@ fn run_simulation(
     let mut mech_constraints = Vec::<MechanicalConstraintSpec>::new();
     let mut moving_pins = Vec::new();
     let may_substep = dt > MAX_SUBSTEP_DT || !deadlines.is_empty()
-        || joints.iter().any(|j| matches!(j.cls, "RodConstraint" | "RopeConstraint"));
+        || joints.iter().any(|j| matches!(j.cls, "RodConstraint" | "RopeConstraint" | "SpringConstraint"));
     let mut member_lookup = MemberLookup::default();
     if has_rockets || !boards.is_empty() || !joints.is_empty() || drive_references > 3 || !goal_parts.is_empty() || !controllers.is_empty() {
         member_lookup.reserve(assemblies.len());
@@ -5165,13 +5165,14 @@ fn run_simulation(
     // Sub-step kinematics, forces, constraints, and static + dynamic collisions.
     let mut regular_steps = substep_count(dt);
     let mut boundaries = Vec::new();
-    if !pendulums.is_empty() && (!colliders.is_empty() || assemblies.len() > 1 || !passive.is_empty()) {
+    if (!pendulums.is_empty() || !spring_stops.is_empty())
+        && (!colliders.is_empty() || assemblies.len() > 1 || !passive.is_empty()) {
         let sensors = signals::may_observe_touches(lua).then_some(&passive);
         // Bound additional pair work by the same budget as automatic stepping.
         let count = assemblies.len().max(1);
         let budget = MAX_SIMULATED_ASSEMBLIES.pow(2) * substep_count(MAX_AUTO_DT);
         let cap = (budget / count / count).min(regular_steps * 16);
-        for &index in &pendulums {
+        for &index in pendulums.iter().chain(&spring_stops) {
             if regular_steps + boundaries.len() >= cap { break; }
             let required = rod::sweep_steps(&mech_constraints[index], &assemblies, colliders,
                 sensors, dt, gravity, &mut boundaries);
@@ -5358,7 +5359,14 @@ fn run_simulation(
             }
         }
         for &index in &spring_stops {
-            if let Some(hit) = springs::impact(&mech_constraints[index], &assemblies, h) {
+            let mc = &mech_constraints[index];
+            // A stop at t=0 cannot create a shorter substep. Remove
+            // closing speed before sweeping against unrelated bodies.
+            if let Some((length, upper)) = springs::loaded_stop(mc, &assemblies) {
+                loads::solve(joint_loads.get_mut(index).map(|r| &mut r.1), mc, &mut assemblies, h,
+                    |b| project_distance_constraint(&mc.ep0, &mc.ep1, b, length, 0., upper, !upper));
+            }
+            if let Some(hit) = springs::impact(mc, &assemblies, h) {
                 limit_impacts.push((index, hit));
             }
         }

@@ -31,6 +31,18 @@ pub(super) struct System {
     motion: Vec<Motion>,
 }
 
+pub(super) fn loaded_stop(
+    mc: &MechanicalConstraintSpec, bodies: &[SimulatedAssembly],
+) -> Option<(f64, bool)> {
+    let ConstraintKind::Spring { min_length, max_length, .. } = mc.kind else { return None };
+    let (p, _, v, ..) = eval_endpoint(&mc.ep0, bodies);
+    let (q, _, u, ..) = eval_endpoint(&mc.ep1, bodies);
+    let delta = sub3(q, p);
+    let upper = dot3(delta, sub3(u, v)) > 0.;
+    let length = if upper { max_length } else { min_length };
+    (length > 0. && len3(delta) == length).then_some((length, upper))
+}
+
 pub(super) fn impact(
     mc: &MechanicalConstraintSpec, bodies: &[SimulatedAssembly], h: f64,
 ) -> Option<rod::Impact> {
@@ -59,7 +71,7 @@ pub(super) fn impact(
 
 // A positive minimum excludes a sphere in relative space. Both ends of
 // a step can be outside even when the path passes through the sphere.
-fn compression(delta: V, speed: V, min_length: f64, h: f64) -> Option<(f64, V)> {
+pub(super) fn compression(delta: V, speed: V, min_length: f64, h: f64) -> Option<(f64, V)> {
     let approach = -dot3(delta, speed);
     if approach <= 0. { return None; }
     let radius2 = min_length * min_length;

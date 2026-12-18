@@ -12236,6 +12236,35 @@ fn tiny_spring_coincident_damping_follows_relative_motion() {
 }
 
 #[test]
+fn spring_stops_prevent_impacts_beyond_either_limit() {
+    run(r#"
+        p.Anchored=true
+        local q,b=body(3)
+        q.Size=v(.25,.25,.25)
+        q.Shape=Enum.PartType.Ball
+        q.CanCollide=true
+        local post=body(0)
+        post.Size=v(.25,4,.25)
+        post.CanCollide=true
+        local j=Instance.new("SpringConstraint",workspace)
+        j.Attachment0,j.Attachment1=a,b
+        j.Stiffness,j.Damping=0,0
+        j.LimitsEnabled,j.MaxLength,j.MinLength=true,4,2
+        for _,case in {{-1,3},{1,3},{-1,2},{1,4}} do
+            local sign,start=unpack(case)
+            q.Position=p.Position+v(start,0,0)
+            q.AssemblyLinearVelocity=v(sign*240,0,0)
+            post.Position=p.Position+v(3+sign*1.4,0,0)
+            post.AssemblyLinearVelocity=Vector3.zero
+            step()
+            near(post.AssemblyLinearVelocity,Vector3.zero,"unreachable post")
+            near(q.Position,p.Position+v(3+sign,0,0),"spring limit")
+            near(q.AssemblyLinearVelocity,Vector3.zero,"spring speed")
+        end
+    "#);
+}
+
+#[test]
 fn spring_crosses_both_stops_in_one_step() {
     run(r#"
         p.Anchored=true

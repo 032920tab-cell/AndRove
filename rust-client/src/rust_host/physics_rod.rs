@@ -31,6 +31,7 @@ pub(super) fn sweep_steps(
     if !ends.iter().flatten().any(|&i| active(&bodies[i])) { return 1; }
     let length = match mc.kind {
         ConstraintKind::Rod { length, .. } | ConstraintKind::Rope { length, .. } => length,
+        ConstraintKind::Spring { max_length, .. } => max_length,
         _ => return 1,
     };
     if length < 1e-6 { return 1; }
@@ -41,7 +42,17 @@ pub(super) fn sweep_steps(
     let gap = length - len3(delta);
     let mut speed = sub3(u, v);
     let mut catch = None;
-    if gap.abs() > (length * 1e-5).min(1e-5) {
+    if let ConstraintKind::Spring { min_length, .. } = mc.kind {
+        if ma == 0. { speed[1] -= gravity * dt; }
+        if mb == 0. { speed[1] += gravity * dt; }
+        if min_length > 0. {
+            catch = springs::compression(delta, speed, min_length, dt).map(|(time, _)| time);
+        }
+        if catch.is_none() {
+            let Some((time, _)) = crossing(delta, speed, length, dt) else { return 1 };
+            catch = Some(time);
+        }
+    } else if gap.abs() > (length * 1e-5).min(1e-5) {
         if gap < 0. || !matches!(mc.kind, ConstraintKind::Rope { .. }) { return 1; }
         if ma == 0. { speed[1] -= gravity * dt * 0.5; }
         if mb == 0. { speed[1] += gravity * dt * 0.5; }
