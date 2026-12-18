@@ -4974,7 +4974,8 @@ fn run_simulation(
     // Build mechanical constraint specs bound to simulated assemblies / static endpoints.
     let mut mech_constraints = Vec::<MechanicalConstraintSpec>::new();
     let mut moving_pins = Vec::new();
-    let may_substep = dt > MAX_SUBSTEP_DT || !deadlines.is_empty();
+    let may_substep = dt > MAX_SUBSTEP_DT || !deadlines.is_empty()
+        || joints.iter().any(|j| matches!(j.cls, "RodConstraint" | "RopeConstraint"));
     let mut member_lookup = MemberLookup::default();
     if has_rockets || !boards.is_empty() || !joints.is_empty() || drive_references > 3 || !goal_parts.is_empty() || !controllers.is_empty() {
         member_lookup.reserve(assemblies.len());
@@ -5162,7 +5163,18 @@ fn run_simulation(
     let first_joint = readings.len() - mech_constraints.len();
     let (mut drives, mut spins) = velocity::Coupled::prepare(&assemblies, drive_count);
     // Sub-step kinematics, forces, constraints, and static + dynamic collisions.
-    let regular_steps = substep_count(dt);
+    let mut regular_steps = substep_count(dt);
+    if !colliders.is_empty() && !pendulums.is_empty() {
+        // Bound additional pair work by the same budget as automatic stepping.
+        let count = assemblies.len().max(1);
+        let budget = MAX_SIMULATED_ASSEMBLIES.pow(2) * substep_count(MAX_AUTO_DT);
+        let cap = (budget / count / count).min(regular_steps * 16);
+        for &index in &pendulums {
+            if regular_steps >= cap { break; }
+            let required = rod::sweep_steps(&mech_constraints[index], &assemblies, colliders, dt);
+            regular_steps = regular_steps.max(required.min(cap));
+        }
+    }
     let regular_h = dt / regular_steps as f64;
     // Split only steps containing an actual deadline. Scaling walk input
     // alone would still count a belt or moving target's post-timeout travel.

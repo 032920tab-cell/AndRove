@@ -10904,6 +10904,30 @@ fn passive_rope_keeps_impact_restitution_and_releases_inward_motion() {
 }
 
 #[test]
+fn fast_orbit_hits_a_post_on_the_arc_outside_the_endpoint_chord() {
+    run(r#"
+        p.Anchored=true
+        local q,b=body(4)
+        q.Size=v(.3,.3,.3)
+        q.Shape=Enum.PartType.Ball
+        q.CanCollide=true
+        local post=body(0)
+        post.Anchored=true
+        post.Size=v(.3,4,.3)
+        post.CanCollide=true
+        post.Position=p.Position+v(4*math.cos(.75),0,4*math.sin(.75))
+        local j=Instance.new("RodConstraint",workspace)
+        j.Length=4
+        j.Attachment0,j.Attachment1=a,b
+        q.AssemblyLinearVelocity=v(0,0,360)
+        step()
+        local d=q.Position-p.Position
+        assert(math.atan2(d.Z,d.X)<.75,"missed post: "..tostring(d))
+        assert(math.abs(d.Magnitude-4)<.001,"rod length")
+    "#);
+}
+
+#[test]
 fn fast_passive_orbits_keep_phase_and_speed_across_step_sizes() {
     run(r#"
         p.Anchored=true

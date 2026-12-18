@@ -20,6 +20,41 @@ pub(super) fn passive(mc: &MechanicalConstraintSpec, bodies: &[SimulatedAssembly
     })
 }
 
+// A single chord can cut inside the orbit and miss a narrow obstacle.
+// Bound its sagitta by a fraction of the bob's smallest half extent.
+pub(super) fn sweep_steps(
+    mc: &MechanicalConstraintSpec, bodies: &[SimulatedAssembly], colliders: Colliders<'_>, dt: f64,
+) -> usize {
+    let (fixed, i) = match (mc.ep0.body(), mc.ep1.body()) {
+        (None, Some(i)) => (&mc.ep0, i),
+        (Some(i), None) => (&mc.ep1, i),
+        _ => return 1,
+    };
+    let bob = &bodies[i];
+    if !bob.can_collide { return 1; }
+    let length = match mc.kind {
+        ConstraintKind::Rod { length, .. } | ConstraintKind::Rope { length, .. } => length,
+        _ => return 1,
+    };
+    if length < 1e-6 { return 1; }
+    let (pivot, ..) = eval_endpoint(fixed, bodies);
+    let delta = sub3(bob.center(), pivot);
+    if (len3(delta) - length).abs() > (length * 1e-5).min(1e-5) { return 1; }
+    let half = bob.collision_half();
+    let tolerance = 0.25 * half[0].min(half[1]).min(half[2]).max(1e-5);
+    let arc = len3(cross3(delta, bob.lin_vel)) * dt / length;
+    // R(1 - cos(theta/2)) <= R theta²/8.
+    let steps = (arc / (8. * length * tolerance).sqrt()).ceil() as usize;
+    if steps <= 1 { return 1; }
+    let reach = arc.min(2. * length) + len3(half);
+    let area = Aabb3::from_center_extents(bob.center(), [reach; 3]);
+    if colliders.nearby(area).any(|(_, c)| c.can_collide && area.overlaps(&c.bounds, 0.)) {
+        steps
+    } else {
+        1
+    }
+}
+
 pub(super) fn radial_rate(length:f64, distance:f64, tangent:[f64;3], h:f64) -> Option<f64> {
     let travel2 = dot3(tangent,tangent)*h*h;
     if travel2 >= length*length { return None; }
