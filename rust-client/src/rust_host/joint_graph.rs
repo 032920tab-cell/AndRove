@@ -1826,14 +1826,14 @@ pub(crate) fn can_collide_with(
         return Err(err("CanCollideWith expects a BasePart argument."));
     }
     // Both parts must be in the same Workspace or WorldModel.
-    match (world_root(ctx, id), world_root(ctx, &other)) {
-        (Some(a), Some(b)) if a == b => {}
+    let root = match (world_root(ctx, id), world_root(ctx, &other)) {
+        (Some(a), Some(b)) if a == b => a,
         _ => {
             return Err(err(
                 "CanCollideWith expects both parts to be descendants of the same WorldRoot.",
             ))
         }
-    }
+    };
     if !world::is_a(ctx, id, "BasePart")
         || !world::is_a(ctx, &other, "BasePart")
         || !ctx.borrow().nodes.is_live(id)
@@ -1871,14 +1871,17 @@ pub(crate) fn can_collide_with(
             if !enabled {
                 continue;
             }
-            let p0 = property_in_world(&w, cid, "Part0")
-                .ok()
-                .and_then(|v| v.get("$ref").and_then(Json::as_str).map(str::to_owned));
-            let p1 = property_in_world(&w, cid, "Part1")
-                .ok()
-                .and_then(|v| v.get("$ref").and_then(Json::as_str).map(str::to_owned));
-            if (p0.as_deref() == Some(id) && p1.as_deref() == Some(other.as_str()))
-                || (p0.as_deref() == Some(other.as_str()) && p1.as_deref() == Some(id))
+            // Resolve ancestry only for a matching pair. A detached folder
+            // or a different WorldModel cannot disable collisions here.
+            let Ok(first) = property_in_world(&w, cid, "Part0") else { continue };
+            let expected = match first["$ref"].as_str() {
+                Some(part) if part == id => other.as_str(),
+                Some(part) if part == other => id,
+                _ => continue,
+            };
+            if property_in_world(&w, cid, "Part1")
+                .is_ok_and(|v| v["$ref"].as_str() == Some(expected))
+                && container_in(&w, cid, false).ok().flatten().as_deref() == Some(root.as_str())
             {
                 blocked = true;
                 break;
@@ -2751,6 +2754,21 @@ mod graph_cache_tests {
             assert(a:CanCollideWith(b) == true)
             ncc.Enabled = true
             assert(a:CanCollideWith(b) == false)
+
+            -- A constraint must participate in the same simulation as both parts.
+            local holder = Instance.new("Folder", workspace)
+            local preview = Instance.new("WorldModel", workspace)
+            ncc.Parent = holder
+            assert(not a:CanCollideWith(b))
+            holder.Parent = preview
+            assert(a:CanCollideWith(b) and b:CanCollideWith(a), "foreign constraint")
+            holder.Parent = nil
+            assert(a:CanCollideWith(b), "detached constraint")
+            holder.Parent = workspace
+            assert(not a:CanCollideWith(b), "restored constraint")
+            ncc.Parent = workspace.Rig
+            holder:Destroy()
+            preview:Destroy()
 
             -- Add Weld, WeldConstraint, Motor6D, and SpringConstraint, then test BasePart:BreakJoints & Model:BreakJoints
             local d = Instance.new("Part", workspace.Rig)
