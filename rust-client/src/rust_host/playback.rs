@@ -182,6 +182,7 @@ type RetiredSignals = Rc<RefCell<Vec<(std::rc::Weak<RefCell<world::World>>, Stri
 
 #[derive(Clone)]
 struct TweenState {
+    tags: PlaybackTags,
     attributes: PlaybackAttributes,
     id: String,
     target: String,
@@ -333,8 +334,90 @@ struct TweenHandle {
 }
 type PlaybackAttributes = Option<Rc<HashMap<String, Json>>>;
 
+// Playback objects have no DataModel parent. Their tags belong to the
+// underlying playback state, never to the target or the world tag index.
+#[derive(Clone, Default)]
+struct PlaybackTags(Option<Rc<Vec<String>>>);
+
+impl PlaybackTags {
+    fn call(&mut self, lua: &Lua, method: &str, tag: String) -> mlua::Result<MultiValue> {
+        let tags = self.0.as_deref().map_or(&[][..], Vec::as_slice);
+        let mut out = MultiValue::new();
+        if method == "GetTags" {
+            out.push_back(Value::Table(lua.create_sequence_from(tags.iter().map(String::as_str))?));
+            return Ok(out);
+        }
+        let index = tags.binary_search(&tag);
+        match (method, index) {
+            ("HasTag", _) => out.push_back(Value::Boolean(index.is_ok())),
+            ("AddTag", Err(i)) => {
+                if tags.len() >= 256 { return Err(err("instance tag limit exceeded")); }
+                Rc::make_mut(self.0.get_or_insert_with(Default::default)).insert(i, tag);
+            }
+            ("RemoveTag", Ok(i)) => {
+                if tags.len() == 1 {
+                    self.0 = None;
+                } else {
+                    Rc::make_mut(self.0.as_mut().unwrap()).remove(i);
+                }
+            }
+            _ => {}
+        }
+        Ok(out)
+    }
+}
+
+pub(super) fn is_tag_target(ud: &AnyUserData) -> bool {
+    ud.is::<TweenHandle>() || ud.is::<TrackHandle>()
+}
+
+pub(super) fn collection_tags(
+    lua: &Lua, ctx: &WorldRef, method: &str, args: &[Value],
+) -> mlua::Result<Option<MultiValue>> {
+    let Some(Value::UserData(target)) = args.first() else { return Ok(None) };
+    if !is_tag_target(target) { return Ok(None); }
+    macro_rules! dispatch {
+        ($handle:ty) => {
+            if let Ok(handle) = target.borrow::<$handle>() {
+                if !Rc::ptr_eq(ctx, &handle.state.borrow().world) { return Ok(None); }
+                let value = args.get(1).unwrap_or(&Value::Nil);
+                if method == "HasTag" && value.is_nil() {
+                    return Ok(Some(MultiValue::from_vec(vec![Value::Boolean(false)])));
+                }
+                if method == "GetTags" && args.len() != 1 {
+                    return Err(err("GetTags expects one Instance"));
+                }
+                if method != "GetTags" && args.len() != 2 {
+                    return Err(err(format!("{method} expects an Instance and tag")));
+                }
+                if matches!(method, "AddTag" | "RemoveTag") {
+                    world::require_serial(lua, ctx, method)?;
+                }
+                let tag = if method == "GetTags" { String::new() } else {
+                    super::services::tag_arg(lua, value, 2, 3)?
+                };
+                return handle.state.borrow_mut().tags.call(lua, method, tag).map(Some);
+            }
+        };
+    }
+    dispatch!(TweenHandle);
+    dispatch!(TrackHandle);
+    Ok(None)
+}
+
 macro_rules! playback_attribute_methods {
     ($m:ident) => {
+        for method in ["AddTag", "RemoveTag", "HasTag", "GetTags"] {
+            $m.add_method(method, move |lua, this, value: Value| {
+                if matches!(method, "AddTag" | "RemoveTag") {
+                    world::require_serial(lua, &this.state.borrow().world, method)?;
+                }
+                let tag = if method == "GetTags" { String::new() } else {
+                    super::services::tag_arg(lua, &value, 1, 1)?
+                };
+                this.state.borrow_mut().tags.call(lua, method, tag)
+            });
+        }
         $m.add_method("GetAttributeChangedSignal", |lua, this, key: String| {
             let s = this.state.borrow();
             super::signals::signal(lua, &s.world, &s.id, &format!("attribute:{key}"))
@@ -722,6 +805,7 @@ fn tween_create(
         let tween_id = format!("local-tween-{}", store.next_tween_id);
         let retired = Rc::downgrade(&store.retired_signals);
         let state = Rc::new(RefCell::new(TweenState {
+            tags: Default::default(),
             attributes: None,
             id: tween_id,
             target,
@@ -1329,6 +1413,7 @@ struct SoundState {
 }
 #[derive(Clone)]
 struct TrackState {
+    tags: PlaybackTags,
     destroyed: bool,
     retired: bool,
     attributes: PlaybackAttributes,
@@ -3346,8 +3431,6 @@ impl UserData for TrackHandle {
         }
         m.add_method("GetChildren", |lua, _, ()| lua.create_table());
         m.add_method("GetDescendants", |lua, _, ()| lua.create_table());
-        m.add_method("GetTags", |lua, _, ()| lua.create_table());
-        m.add_method("HasTag", |_, _, _: MultiValue| Ok(false));
         m.add_method("GetFullName", |_, s, ()| Ok(s.state.borrow().name.clone()));
         m.add_method("IsDescendantOf", |_, _, _: MultiValue| Ok(false));
         m.add_method("IsAncestorOf", |_, _, _: MultiValue| Ok(false));
@@ -3657,6 +3740,7 @@ fn animator_load(
     );
     let name = ctx.borrow().nodes.peek(&animation).map(|n| n.name.to_string()).unwrap_or_else(|| "Animation".into());
     let state = Rc::new(RefCell::new(TrackState {
+        tags: Default::default(),
         destroyed: false,
         retired: false,
         attributes: None,

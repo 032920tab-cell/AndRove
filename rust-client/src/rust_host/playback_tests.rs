@@ -14,6 +14,7 @@ fn test_world() -> WorldRef {
 
 fn local_tween(ctx: &WorldRef, info: TweenInfo) -> Rc<RefCell<TweenState>> {
     Rc::new(RefCell::new(TweenState {
+        tags: Default::default(),
         attributes: None,
         id: "tween-test".into(),
         target: "part".into(),
@@ -1436,6 +1437,45 @@ fn animation_player_parameters_are_typed_isolated_and_released() -> mlua::Result
 }
 
 #[test]
+fn playback_tags_are_local_and_shared_with_collection_service() -> mlua::Result<()> {
+    let (lua, _ctx) = animation_content_test_world("", "");
+    lua.load(r#"
+        local cs = game:GetService("CollectionService")
+        tween = game:GetService("TweenService"):Create(workspace, TweenInfo.new(), {})
+        assert(not pcall(cs.AddTag, cs, {}, "Playback"))
+        assert(not pcall(cs.GetTags, cs, "not an instance"))
+        local track = animator:LoadAnimation(workspace.IncomingAnimation)
+        for _, obj in {tween, track} do
+            assert(#obj:GetTags() == 0 and not cs:HasTag(obj, "Playback"))
+            obj:AddTag("Playback")
+            obj:AddTag("Playback")
+            cs:AddTag(obj, "Other")
+            assert(obj:HasTag("Other") and cs:HasTag(obj, "Playback"))
+            assert(#cs:GetTagged("Playback") == 0)
+            local copy = cs:GetTags(obj)
+            assert(#copy == 2)
+            table.clear(copy)
+            assert(#obj:GetTags() == 2)
+            cs:RemoveTag(obj, "Other")
+            obj:RemoveTag("Other")
+            assert(not obj:HasTag("Other"))
+            assert(not pcall(obj.AddTag, obj, nil))
+            assert(not pcall(obj.AddTag, obj, "bad\0tag"))
+            assert(not cs:HasTag(obj, nil))
+        end
+        tween:RemoveTag("Playback")
+        assert(not cs:HasTag(tween, "Playback") and track:HasTag("Playback"))
+        track:Play(0)
+    "#).exec()?;
+    lua.gc_collect()?;
+    lua.gc_collect()?;
+    lua.load(r#"
+        local t = animator:GetPlayingAnimationTracks()[1]
+        assert(t:HasTag("Playback") and #t:GetTags() == 1)
+    "#).exec()
+}
+
+#[test]
 fn playback_attributes_survive_handle_gc_and_notify_only_on_change() -> mlua::Result<()> {
     let (lua, _ctx) = animation_content_test_world("", "");
     let scheduler = Rc::new(RefCell::new(super::super::scheduler::Scheduler::new()));
@@ -1719,6 +1759,7 @@ fn animation_response_drives_keyframe_and_marker_signals() {
     ]});
     complete_animation_requests(&lua, &json!([{"reference":reference,"clip":clip}])).unwrap();
     let track = Rc::new(RefCell::new(TrackState {
+        tags: Default::default(),
         destroyed: false,
         retired: false,
         attributes: None,

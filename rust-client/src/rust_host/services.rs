@@ -814,7 +814,7 @@ fn expected(class: &str, method: &str) -> mlua::Error {
 /// A tag argument the way Roblox reads one (checked on a server): strings
 /// as they are (even ""), nil is "Argument N missing or nil", and anything else
 /// is read as `reflected_string_arg` does.
-fn tag_arg(lua: &Lua, value: &Value, position: usize, nil_position: usize) -> mlua::Result<String> {
+pub(super) fn tag_arg(lua: &Lua, value: &Value, position: usize, nil_position: usize) -> mlua::Result<String> {
     match value {
         Value::Nil => Err(mlua::Error::RuntimeError(format!(
             "Argument {nil_position} missing or nil"
@@ -1004,6 +1004,11 @@ fn collection_method(
     let values = collect_args(args);
     if ctx.borrow().nodes.class_name(id) != Some("CollectionService") {
         return Err(expected("CollectionService", method));
+    }
+    if matches!(method, "AddTag" | "RemoveTag" | "HasTag" | "GetTags") {
+        if let Some(result) = super::playback::collection_tags(lua, ctx, method, &values)? {
+            return Ok(result);
+        }
     }
     let mut out = MultiValue::new();
     // Roblox (checked on a live server): CollectionService:HasTag answers
