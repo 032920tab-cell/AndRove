@@ -2733,6 +2733,39 @@ fn moving_rails_and_rotary_stops_engage_after_idle_short_frames() {
 }
 
 #[test]
+fn gravity_driven_slider_stops_before_floor_in_both_orders() {
+    run(r#"
+        p.Anchored=true
+        workspace.Gravity=7200
+        local q,b=body(0)
+        q.Size=v(.25,.25,.25)
+        q.CanCollide=true
+        local floor=body(0)
+        floor.Size=v(4,.25,4)
+        floor.CanCollide=true
+        floor.Anchored=true
+        floor.Position=p.Position-v(0,1.4,0)
+        floor.CustomPhysicalProperties=PhysicalProperties.new(1,0,1,1,100)
+        a.CFrame=CFrame.Angles(0,0,math.pi/2)
+        b.CFrame=a.CFrame
+        for _,class in {"PrismaticConstraint","CylindricalConstraint"} do
+            local j=Instance.new(class,workspace)
+            j.LimitsEnabled,j.Restitution=true,0
+            j.LowerLimit,j.UpperLimit=-1,1
+            for _,rev in {false,true} do
+                j.Attachment0,j.Attachment1=if rev then b else a,if rev then a else b
+                q.Position=p.Position
+                q.AssemblyLinearVelocity=Vector3.zero
+                step()
+                near(q.Position,p.Position-v(0,1,0),"gravity stop")
+                near(q.AssemblyLinearVelocity,Vector3.zero,"unreachable floor")
+            end
+            j:Destroy()
+        end
+    "#);
+}
+
+#[test]
 fn powered_slider_cannot_push_a_post_outside_its_travel() {
     run(r#"
         p.Anchored=true

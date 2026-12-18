@@ -104,7 +104,7 @@ impl Stop {
 // Schedule each change of direction before collision sweeps. A stop at
 // the beginning of a step is handled by release_stop instead.
 pub(super) fn crossings(
-    mc: &MechanicalConstraintSpec, bodies: &[SimulatedAssembly], dt: f64,
+    mc: &MechanicalConstraintSpec, bodies: &[SimulatedAssembly], dt: f64, gravity: f64,
     times: &mut Vec<f64>, cap: usize, colliders: Colliders<'_>, sensors: Option<&Passives<'_>>,
 ) {
     let ConstraintKind::Prismatic { lower_limit, upper_limit, restitution, .. } = mc.kind
@@ -118,9 +118,19 @@ pub(super) fn crossings(
     let station = dot3(sub3(q, p), axis);
     let (lo, hi) = (lower_limit.min(upper_limit), lower_limit.max(upper_limit));
     if station < lo || station > hi || hi == lo { return; }
-    let driven_rate = |h| drive_limits(&mc.kind, station, h).map_or(initial, |drive| {
-        initial + drive.applied_change(initial, ma + mb)
-    });
+    // The motor acts after the gravity kick. Gravity cancels in relative
+    // motion when both ends are free, and reverses with attachment order.
+    let acceleration = match (ma > 0., mb > 0.) {
+        (false, true) => -gravity * axis[1],
+        (true, false) => gravity * axis[1],
+        _ => 0.,
+    };
+    let driven_rate = |h| {
+        let incoming = initial + acceleration * h;
+        drive_limits(&mc.kind, station, h).map_or(incoming, |drive| {
+            incoming + drive.applied_change(incoming, ma + mb)
+        })
+    };
     let rate = driven_rate(dt);
     if rate == 0. { return; }
     let travel = (if rate > 0. { hi } else { lo }) - station;
@@ -133,8 +143,10 @@ pub(super) fn crossings(
     if let [Some(i), None] | [None, Some(i)] = ends {
         let body = &bodies[i];
         let extent = len3(body.collision_half()) + len3(sub3(body.center(), body.pos));
-        let change = if ends[0].is_some() { initial - rate } else { rate - initial };
-        let driven = add3(body.lin_vel, scale3(axis, change));
+        let motor = rate - (initial + acceleration * dt);
+        let change = if ends[0].is_some() { -motor } else { motor };
+        let mut driven = add3(body.lin_vel, scale3(axis, change));
+        driven[1] -= gravity * dt;
         let area = Aabb3::from_center_extents(body.center(), [extent; 3])
             .swept(scale3(driven, dt))
             .swept(scale3(axis, -dot3(driven, axis) * dt * (1. + restitution)));
@@ -143,7 +155,7 @@ pub(super) fn crossings(
     }
     // A shorter step also shortens the acceleration and impulse budgets.
     // Find the time at which the actual drive first covers the distance.
-    if time > 0. && rate != initial && driven_rate(time) != rate {
+    if time > 0. && driven_rate(time) != rate {
         let (mut left, mut right) = (0., dt);
         for _ in 0..32 {
             let mid = (left + right) * 0.5;
@@ -175,9 +187,15 @@ pub(super) fn release_stop(mc: &MechanicalConstraintSpec, bodies: &mut [Simulate
     if ma + mb <= 0. || non_zero_vec3(cross3(axis, w)) { return; }
     let station = dot3(sub3(q, p), axis);
     let (lo, hi) = (lower_limit.min(upper_limit), lower_limit.max(upper_limit));
-    if station < lo || station > hi { return; }
     let rate = dot3(sub3(u, v), axis);
-    let Some(target) = Stop::at(station, lo, hi).target(rate, restitution) else { return };
+    // A rotated axis or subtraction of world positions can put a
+    // projected stop a few ulps inside the rail on the next substep.
+    let epsilon = (16. * f64::EPSILON * (1. + len3(p) + len3(q)))
+        .min(if hi > lo { (hi - lo) * 0.25 } else { f64::INFINITY });
+    let at = if (station - lo).abs() <= epsilon { lo }
+        else if (station - hi).abs() <= epsilon { hi }
+        else { return };
+    let Some(target) = Stop::at(at, lo, hi).target(rate, restitution) else { return };
     let impulse = scale3(axis, (target - rate) / (ma + mb));
     for (ep, weight) in [(&mc.ep0, -ma), (&mc.ep1, mb)] {
         if let Some(i) = ep.body() {
