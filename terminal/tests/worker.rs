@@ -155,6 +155,10 @@ fn missing_cookie_is_a_reported_failure_not_a_fake_connection() {
         && e["data"]["luau_ready"] == false);
     let end = until(&rx, |e| e["kind"] == "finished");
     assert_eq!(end["report"]["ok"], false);
+    assert_eq!(end["report"]["stage"], "account_unavailable");
+    assert_eq!(end["report"]["connect_retryable"], false);
+    assert_eq!(end["report"]["game_authentication_attempted"], false);
+    assert_eq!(end["report"]["player_spawned"], false);
     assert!(end["report"]["error"].is_string());
     assert!(end["report"]["connected_seconds"].is_null());
     assert!(child.0.wait().unwrap().success());

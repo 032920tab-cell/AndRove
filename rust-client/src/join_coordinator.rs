@@ -520,6 +520,9 @@ fn checked_data<'a>(
     if reply.challenge_present {
         return Err(SessionError::new("Roblox requires an account challenge"));
     }
+    if matches!(reply.http_status, 408 | 500..=599) {
+        return Err(SessionError::new("Roblox lookup temporarily unavailable"));
+    }
     if reply.http_status != 200 {
         return Err(SessionError::new(error));
     }

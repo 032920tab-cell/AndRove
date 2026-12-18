@@ -16,11 +16,15 @@ const COOKIE_LIMIT: usize = 32 * 1024;
 const IDENTITY_TEXT_LIMIT: usize = 256;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct AccountError(&'static str);
+pub struct AccountError(&'static str, bool);
 
 impl AccountError {
     const fn new(message: &'static str) -> Self {
-        Self(message)
+        Self(message, false)
+    }
+
+    pub fn retryable_lookup(&self) -> bool {
+        self.1
     }
 }
 
@@ -145,7 +149,10 @@ impl AccountSession {
                     None,
                     false,
                 )
-                .map_err(|e| AccountError::new(e.network_message().unwrap_or("Could not verify the account session")))?;
+                .map_err(|e| AccountError(
+                    e.network_message().unwrap_or("Could not verify the account session"),
+                    e.retryable_lookup(),
+                ))?;
             self.identity = Some(parse_authenticated_identity(&reply)?);
         }
         Ok(self
@@ -180,6 +187,9 @@ fn parse_authenticated_identity(reply: &HttpReply) -> Result<AuthenticatedIdenti
         return Err(AccountError::new("Roblox requires an account challenge"));
     }
     if reply.http_status != 200 {
+        if matches!(reply.http_status, 408 | 500..=599) {
+            return Err(AccountError("Roblox account lookup temporarily unavailable", true));
+        }
         return Err(AccountError::new(
             "Roblox did not authenticate this account session",
         ));
@@ -346,6 +356,15 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(fallback.display_name(), "AltName");
+    }
+
+    #[test]
+    fn account_checks_retry_temporary_errors_only() {
+        for (status, challenge, retry) in [(401,false,false), (403,false,false),
+            (429,false,false), (503,false,true), (503,true,false), (408,false,true)] {
+            let error = parse_authenticated_identity(&reply(status, challenge, "application/json", None)).unwrap_err();
+            assert_eq!(error.retryable_lookup(), retry);
+        }
     }
 
     #[test]

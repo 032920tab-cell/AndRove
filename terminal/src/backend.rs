@@ -517,6 +517,27 @@ fn join(
 }
 
 #[cfg(feature = "embedded-worker")]
+fn before_connection(stage: &str, error: impl ToString, retry: bool) -> Value {
+    json!({"ok":false, "stage":stage, "error":error.to_string(), "connect_retryable":retry,
+        "game_authentication_attempted":false, "player_spawned":false, "join_ready_seen":false})
+}
+
+#[cfg(feature = "embedded-worker")]
+fn allocation_rejected(http_status: u16, status: Option<i64>, message: Option<String>) -> Value {
+    let full = http_status == 200 && status == Some(6);
+    let reason = match (message, status) {
+        (Some(message), _) => format!("Roblox rejected this join: {message}"),
+        (None, _) if full => "That server is full".into(),
+        (None, Some(status)) => format!("Roblox rejected this join (status {status})"),
+        (None, None) => format!("Roblox rejected this join (HTTP {http_status})"),
+    };
+    let mut report = before_connection("allocation_rejected", reason,
+        full || matches!(http_status, 408 | 500..=599));
+    report["server_full"] = json!(full);
+    report
+}
+
+#[cfg(feature = "embedded-worker")]
 fn join_session(
     request: JoinRequest,
     options: Options,
@@ -526,12 +547,18 @@ fn join_session(
     let saving = options.save_game.is_some();
     control.update(json!({"phase":"authenticating"}));
     control.emit(json!({"kind":"notice","message":"Checking the saved Roblox session…"}));
-    let mut account = match options.credential_file {
+    let account = match options.credential_file {
         Some(path) => AccountSession::from_private_file(path),
         None => AccountSession::from_default_project(),
-    }
-    .map_err(|e| e.to_string())?;
-    let identity = account.validate().map_err(|e| e.to_string())?;
+    };
+    let mut account = match account {
+        Ok(account) => account,
+        Err(e) => return Ok(before_connection("account_unavailable", e, false)),
+    };
+    let identity = match account.validate() {
+        Ok(identity) => identity,
+        Err(e) => return Ok(before_connection("account_check_failed", &e, e.retryable_lookup())),
+    };
     let user_id = identity.user_id();
     control.update(json!({"account":identity.name(), "phase":"allocating"}));
     if cancel.is_cancelled() {
@@ -542,17 +569,17 @@ fn join_session(
         None | Some("" | "0" | "off" | "false") => None,
         Some(text) => Some(headless_luau::purchases::PurchasePolicy::parse(text)?),
     };
-    let (target, invite) = match request {
-        JoinRequest::Place(place_id) => (
+    let lookup = match request {
+        JoinRequest::Place(place_id) =>
             join_coordinator::lookup_target(&mut account, Some(place_id), options.job_id.as_deref(), user_id)
-                .map_err(|e| e.to_string())?,
-            None,
-        ),
-        JoinRequest::PrivateLink(link) => {
-            let (target, invite) = join_coordinator::resolve_private_share_link(&mut account, &link)
-                .map_err(|e| e.to_string())?;
-            (target, Some(invite))
-        }
+                .map(|target| (target, None)),
+        JoinRequest::PrivateLink(link) =>
+            join_coordinator::resolve_private_share_link(&mut account, &link)
+                .map(|(target, invite)| (target, Some(invite))),
+    };
+    let (target, invite) = match lookup {
+        Ok(pair) => pair,
+        Err(e) => return Ok(before_connection("target_lookup_failed", &e, e.retryable_lookup())),
     };
     let outcome = join_coordinator::request_until_ready(&mut account, &target, invite.as_ref(), user_id, cancel, |progress| {
         let message = match progress.status {
@@ -562,7 +589,13 @@ fn join_session(
             _ => format!("Join attempt {} · {:?} · HTTP {}", progress.attempt, progress.state, progress.http_status),
         };
         control.emit(json!({"kind":"notice","message":message}));
-    }).map_err(|e| e.to_string())?;
+    });
+    // A lost response here may follow an accepted join POST. Do not
+    // automatically submit a second join with a fresh attempt ID.
+    let outcome = match outcome {
+        Ok(outcome) => outcome,
+        Err(e) => return Ok(before_connection("allocation_failed", e, false)),
+    };
     match outcome {
         JoinOutcome::Ready { allocation, .. } => {
             if cancel.is_cancelled() { return Ok(json!({"ok":true,"stopped_by_user":true})); }
@@ -657,15 +690,15 @@ fn join_session(
             Ok(public)
         }
         JoinOutcome::Cancelled { .. } => Ok(json!({"ok":true,"stopped_by_user":true})),
-        JoinOutcome::Challenge { http_status, .. } => Err(format!("Roblox requires an account check (HTTP {http_status}); complete it in Roblox before retrying")),
-        JoinOutcome::Rejected { http_status, status, message, .. } => Err(match (message, status) {
-            (Some(message), _) => format!("Roblox rejected this join: {message}"),
-            (None, Some(6)) => "That server is full".into(),
-            (None, Some(status)) => format!("Roblox rejected this join (status {status})"),
-            (None, None) => format!("Roblox rejected this join (HTTP {http_status})"),
-        }),
-        JoinOutcome::PendingExhausted { status: 22, .. } => Err("Still queued for that server after 3 minutes; try another server".into()),
-        JoinOutcome::PendingExhausted { .. } => Err("Roblox kept the join pending; try again shortly".into()),
+        JoinOutcome::Challenge { http_status, .. } => Ok(before_connection("account_challenge",
+            format!("Roblox requires an account check (HTTP {http_status}); complete it in Roblox before retrying"), false)),
+        JoinOutcome::Rejected { http_status, status, message, .. } => {
+            Ok(allocation_rejected(http_status, status, message))
+        }
+        JoinOutcome::PendingExhausted { status: 22, .. } => Ok(before_connection("queue_expired",
+            "Still queued for that server after 3 minutes; try another server", false)),
+        JoinOutcome::PendingExhausted { .. } => Ok(before_connection("allocation_expired",
+            "Roblox kept the join pending; try again shortly", false)),
     }
 }
 
@@ -913,6 +946,17 @@ fn runtime_error(engine: &Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "embedded-worker")]
+    #[test]
+    fn http_denial_overrides_server_full_status() {
+        for (http, retry, full) in [(200,true,true), (403,false,false),
+            (429,false,false), (503,true,false)] {
+            let report = allocation_rejected(http, Some(6), None);
+            assert_eq!(report["connect_retryable"], retry);
+            assert_eq!(report["server_full"], full);
+            assert_eq!(report["join_ready_seen"], false);
+        }
+    }
     #[test]
     fn finished_sample_clears_loading_but_keeps_allocation_and_timing() {
         for (ok, phase) in [(false, "error"), (true, "ended")] {

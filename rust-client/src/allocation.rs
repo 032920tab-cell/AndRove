@@ -111,6 +111,12 @@ fn https_failure(error: &ureq::Transport) -> SessionError {
 }
 
 impl SessionError {
+    /// Only temporary failures may start a new worker. A timed-out join
+    /// submission itself must not be replayed automatically.
+    pub fn retryable_lookup(&self) -> bool {
+        matches!(self.0, RESET | TIMEOUT | DNS | "Roblox lookup temporarily unavailable")
+    }
+
     pub(crate) fn network_message(&self) -> Option<&'static str> {
         matches!(self.0, DNS | TLS | REFUSED | RESET | TIMEOUT).then_some(self.0)
     }
