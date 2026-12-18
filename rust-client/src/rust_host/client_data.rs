@@ -60,7 +60,7 @@ type ObservedProperty = (String, &'static str, Value);
 fn host_value(lua: &Lua, ctx: &world::WorldRef, id: &str, key: &str) -> Option<Value> {
     match key {
         "PartyId" => Some(Value::String(party_id(lua, ctx, id))),
-        "CameraYInverted" | "MouseSensitivity" | "GamepadCameraSensitivity" | "SavedQualityLevel" | "Fullscreen" =>
+        _ if services::is_game_preference(key) =>
             services::game_preference(lua, ctx, id, key),
         "CreatorId" | "CreatorType" => {
             let (owner, kind) = services::product_info::place_creator(lua, ctx, id).unwrap_or((0, "User"));

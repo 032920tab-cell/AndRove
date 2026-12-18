@@ -696,6 +696,36 @@ fn place_reassignment_notifies_only_changed_session_metadata() {
 }
 
 #[test]
+fn script_preferences_compare_against_visible_host_values() {
+    let mut session = Session::new();
+    command(&mut session,json!({"op":"init","memory_mb":32,"snapshot":{
+        "version":1,"sequence":0,
+        "client_api":{"clientSettings":{"MouseSensitivity":2.5,"GamepadCameraSensitivity":1.75,
+            "SavedQualityLevel":7,"CameraYInverted":true}},
+        "nodes":[{"id":"game","class_name":"DataModel","name":"game"}]
+    }}));
+    let setup = command(&mut session,json!({"op":"execute","source":r#"
+        gs=UserSettings().GameSettings
+        assert(gs.MouseSensitivity==2.5 and gs:GetCameraYInvertValue()==-1)
+        counts={0,0,0,0}
+        for i,key in {"MouseSensitivity","GamepadCameraSensitivity","SavedQualityLevel","CameraYInverted"} do
+            gs:GetPropertyChangedSignal(key):Connect(function() counts[i]+=1 end)
+        end
+        gs.MouseSensitivity=2.5
+        gs.GamepadCameraSensitivity=1
+        gs.SavedQualityLevel=Enum.SavedQualitySetting.QualityLevel7
+        gs.CameraYInverted=false
+    "#}));
+    assert_eq!(setup["ok"],true,"{setup}");
+    let result = command(&mut session,json!({"op":"execute","source":r#"
+        return counts[1],counts[2],counts[3],counts[4],
+            gs.MouseSensitivity,gs.GamepadCameraSensitivity,gs:GetCameraYInvertValue(),
+            gs.SavedQualityLevel==Enum.SavedQualitySetting.QualityLevel7
+    "#}));
+    assert_eq!(result["values"],json!([0.,1.,0.,1.,2.5,1.,1.,true]),"{result}");
+}
+
+#[test]
 fn player_host_properties_follow_identity_binding_and_locale_service() {
     let mut session = Session::new();
     command(&mut session,json!({"op":"init","memory_mb":32,"snapshot":{

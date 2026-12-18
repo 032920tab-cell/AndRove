@@ -6892,7 +6892,13 @@ fn set_property_value_watched(
             .then(|| super::material_history::capture(&w, None))
     };
     let wiring = super::audio_wiring::before_edit(lua, ctx, class.as_deref(), key);
-    let old_value = get_property(ctx, id, key).ok();
+    // A first script write still installs an override if it matches the host.
+    // Compare against what the getter exposed, not the constructor fallback.
+    let old_value = if class.as_deref() == Some("UserGameSettings") && super::services::is_game_preference(key) {
+        super::services::game_preference(lua, ctx, id, key)
+    } else {
+        get_property(ctx, id, key).ok()
+    };
     let anchor_change = key == "Anchored" && old_value.as_ref() != Some(&value)
         && value.is_boolean() && ctx.borrow().nodes.server_owned(id) == Some(false)
         && class.as_deref().is_some_and(|c| class_is_a_pub(c, "BasePart"));

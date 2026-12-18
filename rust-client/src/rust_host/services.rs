@@ -5872,6 +5872,11 @@ fn ensure_user_settings(lua: &Lua, ctx: &WorldRef) -> mlua::Result<String> {
     Ok(settings_id)
 }
 
+pub(super) fn is_game_preference(key: &str) -> bool {
+    matches!(key, "CameraYInverted" | "MouseSensitivity" | "GamepadCameraSensitivity"
+        | "SavedQualityLevel" | "Fullscreen")
+}
+
 /// Script writes take priority over host preferences, which take priority
 /// over local constructor values. Keep method and property reads consistent.
 pub(super) fn game_preference(lua: &Lua, ctx: &WorldRef, id: &str, key: &str) -> Option<Json> {
@@ -5900,10 +5905,10 @@ fn client_setting_getter(
     key: &str,
 ) -> mlua::Result<Option<Value>> {
     if ctx.borrow().nodes.class_name(id) != Some("UserGameSettings") { return Ok(None); }
-    let value = match key {
-        "CameraYInverted" | "MouseSensitivity" | "GamepadCameraSensitivity" | "SavedQualityLevel" | "Fullscreen" =>
-            game_preference(lua, ctx, id, key),
-        _ => world::stored_property(ctx, id, key),
+    let value = if is_game_preference(key) {
+        game_preference(lua, ctx, id, key)
+    } else {
+        world::stored_property(ctx, id, key)
     };
     match value {
         Some(value) => values::from_json(lua, &value).map(Some),
