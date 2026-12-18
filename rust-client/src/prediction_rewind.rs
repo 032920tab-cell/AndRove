@@ -86,6 +86,7 @@ pub(super) struct StepInput {
 
 #[derive(Clone, Debug)]
 struct Predicted {
+    consumed_jump: Option<u64>,
     motion_state: u8,
     sliding: bool,
     reactions: Option<Box<[crate::rust_host::frame_phases::local_physics::ReactionState]>>,
@@ -228,6 +229,9 @@ pub(super) struct Rewind {
     /// (step, center, vertical speed) of the last server pose.
     last_server: Option<(u32, [f64; 3], f64)>,
     pub jumping: bool,
+    // A held input may span multiple simulation steps. Retry until takeoff,
+    // then consume that tick once, even if the host keeps Swimming active.
+    consumed_jump: Option<u64>,
     /// The last `advance` simulated a jump in its new steps.
     pub jumped: bool,
     visual_offset: [f64; 3],
@@ -383,6 +387,7 @@ impl Rewind {
 
     fn snapshot(&self, step: u32, simulator: &LivePhysicsSimulator) -> Predicted {
         Predicted {
+            consumed_jump: self.consumed_jump,
             motion_state: simulator.motion.state,
             sliding: simulator.motion.sliding,
             step, body: simulator.state, rotation: simulator.rotation,
@@ -458,6 +463,9 @@ impl Rewind {
         transition: Option<Mover>) -> Result<bool, LivePhysicsError> {
         let entry = self.inputs.iter().rev().find(|entry| ahead(step, entry.step) >= 0);
         let mut input = entry.map(|entry| entry.at(step)).unwrap_or_default();
+        if entry.is_some_and(|e| Some(e.tick) == self.consumed_jump) {
+            input.jump = None;
+        }
         // Recompute steering from the replayed position, not the position at
         // receipt. Limit the last stride without clipping external motion.
         if let Some([x, z]) = entry.and_then(|entry| entry.goal)
@@ -492,6 +500,9 @@ impl Rewind {
         } else {
             simulator.step_once(input.direction, input.jump, hint)?
         };
+        if jumped {
+            self.consumed_jump = entry.map(|e| e.tick);
+        }
         self.apply_block(simulator, &input);
         if self.support_scene.as_ptr() != std::sync::Arc::as_ptr(&simulator.surfaces) {
             self.supports.clear();
@@ -901,6 +912,7 @@ impl Rewind {
             // state before that input, not the airborne state at receipt.
             // Keep the floor cleared: the corrected footprint can differ.
             simulator.motion.state = at_step.motion_state;
+            self.consumed_jump = at_step.consumed_jump;
             simulator.motion.sliding = !grounded && at_step.sliding;
             simulator.reactions.clear();
             simulator.reactions.extend_from_slice(at_step.reactions.as_deref().unwrap_or_default());
@@ -1375,6 +1387,31 @@ mod tests {
             for p in &rewind.history {
                 assert_eq!(p.body.half_size, if p.step <= 108 { [1.,2.,1.] } else { [1.5,3.,1.5] });
             }
+        }
+    }
+
+    #[test]
+    fn swimming_jump_is_consumed_once_across_replay() {
+        let mut sim = test_simulator([0.,100.,0.]);
+        sim.state.grounded = false;
+        sim.apply_humanoid_state(crate::humanoid_motion::SWIMMING.into());
+        let mut rewind = Rewind::default();
+        rewind.advance(&mut sim,100,None,0.,|_,_|{}).unwrap();
+        rewind.advance(&mut sim,101,None,0.,|_,_|{}).unwrap();
+        rewind.record_input(1,102,StepInput { direction:[0.;3], jump:Some(50.) });
+        rewind.advance(&mut sim,109,None,0.,|_,_|{}).unwrap();
+        assert!(rewind.jumped);
+        let expected = 50. - 8. * sim.stepper.step_seconds * sim.stepper.gravity;
+        assert!((sim.state.velocity[1] - expected).abs() < 1e-8);
+        for step in [101,105] {
+            let body = rewind.history.iter().find(|p| p.step == step).unwrap().body;
+            let mut center = body.center;
+            center[2] += 2.;
+            let pose = ServerPose { step:Some(step), center, velocity:body.velocity, rotation:None };
+            rewind.advance(&mut sim,109,Some(pose),0.,|_,_|{}).unwrap();
+            assert_eq!(sim.state.center[2],center[2]);
+            assert!(!rewind.jumped);
+            assert!((sim.state.velocity[1] - expected).abs() < 1e-8);
         }
     }
 

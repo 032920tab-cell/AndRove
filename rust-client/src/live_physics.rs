@@ -934,7 +934,9 @@ impl LivePhysicsSimulator {
         self.sync_motion_from_body();
         let mut jumped = false;
         if let Some(speed) = jump.filter(|s| s.is_finite() && *s > 0.0 && *s <= 100_000.0) {
-            if self.state.grounded
+            let off_floor = matches!(self.motion.state, humanoid_motion::CLIMBING | humanoid_motion::SWIMMING)
+                && self.motion.allows_state(self.motion.state);
+            if (self.state.grounded || off_floor)
                 && self.motion.allows_state(humanoid_motion::JUMPING)
                 && !self.free_motion
                 && self.vertical_free()
@@ -945,7 +947,7 @@ impl LivePhysicsSimulator {
                 let foot = self.state.center[1] - self.state.half_size[1];
                 let support = self.motion.takeoff_support(&self.surfaces, &self.dimensions(),
                     &self.motion_params(), &mut self.scratch);
-                if support.is_some() || prediction_rewind::Rewind::matches_floor(floor, self.state.center, foot)
+                if off_floor || support.is_some() || prediction_rewind::Rewind::matches_floor(floor, self.state.center, foot)
                 {
                     let [x, y, z] = self.takeoff_velocity(support);
                     self.launch_drift = [x, z];
@@ -7513,6 +7515,26 @@ mod tests {
                 assert_eq!(sim.humanoid_state() == humanoid_motion::CLIMBING, tick == 2, "server={server}");
             }
         }
+    }
+
+    #[test]
+    fn predicted_climber_jumps_clear_of_a_truss_without_a_floor() {
+        let mut body = snapshot();
+        body.body.center = [0., 9., 0.5];
+        body.body.half_size = [1., 3., 0.5];
+        body.body.grounded = false;
+        let mut sim = LivePhysicsSimulator::from_received(body).unwrap();
+        sim.set_humanoid_shape(2., 45.);
+        let truss = Collider::new(ShapeKind::Block, [0., 10., -2.], sim.rotation, [2., 20., 2.], true).unwrap();
+        sim.set_surfaces(Arc::new(CollisionWorld::new(vec![truss])));
+        let forward = [0., 0., -1.];
+        sim.step_once(forward, None, None).unwrap();
+        assert_eq!(sim.motion.state, humanoid_motion::CLIMBING);
+        assert!(!sim.state.grounded);
+        assert!(sim.step_once(forward, Some(50.), None).unwrap());
+        assert!(sim.state.velocity[1] > 49.);
+        assert!(!sim.step_once(forward, Some(50.), None).unwrap());
+        assert_eq!(sim.motion.state, humanoid_motion::FREEFALL);
     }
 
     #[test]
