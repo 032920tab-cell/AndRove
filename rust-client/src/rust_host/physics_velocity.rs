@@ -28,6 +28,15 @@ pub(crate) fn character_target(ctx: &world::WorldRef, id: &str, part: &str,
 }
 
 impl Drive {
+    pub(super) fn unlimited_spin(&self, rot: &[f64; 9]) -> Option<[f64; 3]> {
+        if !matches!(self.limit, Limit::Magnitude(max) if max == f64::INFINITY)
+            || self.frame.reaction_part().is_some() {
+            return None;
+        }
+        let target = add3(mul_mat_vec(&self.frame.basis(rot), self.target), self.frame.support_velocity());
+        target.iter().all(|v| v.is_finite() && v.abs() <= 1e6).then_some(target)
+    }
+
     fn motion_target(&self, basis: [f64; 9], mass: impl FnOnce() -> Option<f64>)
         -> Option<(([f64; 3], crate::humanoid_motion::MoverAxes), Option<crate::humanoid_motion::MoverLimit>)> {
         use crate::humanoid_motion::{MoverAxes, MoverLimit};

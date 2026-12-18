@@ -246,7 +246,7 @@ fn character_mover_composition_respects_oblique_and_conflicting_targets() {
 }
 
 #[derive(Clone, Default)]
-struct MoverState(Rc<RefCell<HashMap<usize, (String, Option<LimitedTarget>, f64, bool)>>>);
+struct MoverState(Rc<RefCell<HashMap<usize, (String, Option<LimitedTarget>, f64, Option<[f64; 3]>)>>>);
 type LimitedTarget = (MoverTarget, Option<crate::humanoid_motion::MoverLimit>);
 
 pub(in crate::rust_host) fn compose_drive(previous: Option<LimitedTarget>, next: LimitedTarget) -> LimitedTarget {
@@ -551,17 +551,24 @@ fn vertical_accel(ctx: &WorldRef, assembly: &CharacterAssembly<'_>) -> f64 {
 
 const ANGULAR_CLASSES: [&str; 4] = ["AngularVelocity", "BodyAngularVelocity", "AlignOrientation", "BodyGyro"];
 
-fn yaw_driven(ctx: &WorldRef, assembly: &CharacterAssembly<'_>) -> bool {
-    ANGULAR_CLASSES.iter().any(|class| {
+fn yaw_driven(ctx: &WorldRef, assembly: &CharacterAssembly<'_>) -> Option<[f64; 3]> {
+    let mut spin = None;
+    for class in ANGULAR_CLASSES {
         let ids = {
             let w = ctx.borrow();
-            if w.nodes.first_live_id_of_class(class).is_none() { return false; }
+            if w.nodes.first_live_id_of_class(class).is_none() { continue; }
             w.nodes.class_ids_unordered(&[class])
         };
-        ids.iter().any(|id| crate::rust_host::frame_phases::local_physics::character_yaw_drive(
-            ctx, id, class, |part| assembly.contains(part),
-        ) == Some(true))
-    })
+        for id in ids {
+            let Some(target) = crate::rust_host::frame_phases::local_physics::character_yaw_drive(
+                ctx, &id, class, |part| assembly.contains(part),
+            ) else { continue };
+            // Coupled or competing motors require the full angular solver.
+            if spin.is_some() || target.is_none() { return Some([0.; 3]); }
+            spin = target;
+        }
+    }
+    spin
 }
 
 pub(super) fn sync_movers(lua: &Lua, ctx: &WorldRef, strict_queue: bool) -> mlua::Result<()> {
@@ -599,7 +606,7 @@ pub(super) fn sync_movers(lua: &Lua, ctx: &WorldRef, strict_queue: bool) -> mlua
     let unchanged = {
         let guard = state.borrow();
         match guard.get(&world_key) {
-            None => desired.is_none() && lift == 0. && !yaw,
+            None => desired.is_none() && lift == 0. && yaw.is_none(),
             Some((prev_root, prev_vel, prev_lift, prev_yaw)) => prev_root == &root
                 && *prev_vel == desired && *prev_lift == lift && *prev_yaw == yaw,
         }
@@ -618,7 +625,8 @@ pub(super) fn sync_movers(lua: &Lua, ctx: &WorldRef, strict_queue: bool) -> mlua
         json!({
             "kind": "BodyMoverVelocity",
             "vertical_accel": lift,
-            "yaw_driven": yaw,
+            "yaw_driven": yaw.is_some(),
+            "motor_spin": yaw,
             "root_id": root,
             "player_id": player,
             "character_id": character,
@@ -629,7 +637,7 @@ pub(super) fn sync_movers(lua: &Lua, ctx: &WorldRef, strict_queue: bool) -> mlua
     )?;
 
     let mut guard = state.borrow_mut();
-    if desired.is_some() || lift != 0. || yaw {
+    if desired.is_some() || lift != 0. || yaw.is_some() {
         guard.insert(world_key, (root, desired, lift, yaw));
     } else {
         guard.remove(&world_key);

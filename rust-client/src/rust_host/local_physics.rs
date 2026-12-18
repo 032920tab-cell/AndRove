@@ -6531,11 +6531,15 @@ fn integrate_rotation(asm: &mut SimulatedAssembly, h: f64) {
 }
 
 fn integrate_fixed_axis(asm: &mut SimulatedAssembly, h: f64, speed: f64) {
-    let axis = scale3(asm.ang_vel, 1. / speed);
-    let step_rot = axis_angle_matrix(axis, speed * h);
     let before = asm.rot;
-    asm.rot = orthonormalize(mul_mat(&step_rot, &asm.rot));
+    asm.rot = spin_rotation(before, asm.ang_vel, h, speed);
     asm.keep_center(before);
+}
+
+pub(crate) fn spin_rotation(rot: [f64; 9], omega: [f64; 3], h: f64, speed: f64) -> [f64; 9] {
+    if speed <= 1e-8 || h == 0. { return rot; }
+    let step_rot = axis_angle_matrix(scale3(omega, 1. / speed), speed * h);
+    orthonormalize(mul_mat(&step_rot, &rot))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -9194,14 +9198,18 @@ fn drives_yaw(spec: &MoverSpec, pos: [f64; 3], rot: &[f64; 9]) -> bool {
 }
 
 pub(crate) fn character_yaw_drive(ctx: &world::WorldRef, id: &str, class: &str,
-    belongs: impl Fn(&str) -> bool) -> Option<bool> {
+    belongs: impl Fn(&str) -> bool) -> Option<Option<[f64; 3]>> {
     let workspace = ctx.borrow().services.get("Workspace")?.clone();
     let in_scope = |p: &str| in_world_root(&ctx.borrow(), p, &workspace);
     if !in_scope(id) { return None; }
     let (part, spec, _) = build_mover_spec(ctx, id, class, in_scope)?;
     if !belongs(&part) || spec.relative_body().is_some_and(belongs) { return None; }
     let (pos, rot) = read_part_frame(ctx, &part)?;
-    Some(drives_yaw(&spec, pos, &rot))
+    if !drives_yaw(&spec, pos, &rot) { return None; }
+    Some(match spec {
+        MoverSpec::AngularVelocity(d) => d.unlimited_spin(&rot),
+        _ => None,
+    })
 }
 
 fn lift_force(frame: &velocity::Frame, rot: &[f64; 9], force: [f64; 3]) -> [f64; 3] {

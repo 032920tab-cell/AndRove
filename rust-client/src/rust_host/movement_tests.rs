@@ -42,6 +42,29 @@ fn runtime() -> (Lua, WorldRef) {
 }
 
 #[test]
+fn motor_spin_intent_resolves_attachment_and_torque_limit() {
+    let (lua, world) = runtime();
+    lua.load(r#"
+        local root=game:GetService("Players").LocalPlayer.Character.HumanoidRootPart
+        motor=Instance.new("AngularVelocity",root)
+        motor.Attachment0=Instance.new("Attachment",root)
+        motor.Attachment0.CFrame=CFrame.fromMatrix(Vector3.zero,Vector3.yAxis,-Vector3.xAxis)
+        motor.RelativeTo=Enum.ActuatorRelativeTo.Attachment0
+        motor.AngularVelocity=Vector3.xAxis*6
+        motor.MaxTorque=math.huge
+    "#).exec().unwrap();
+    for (edit, expected) in [("",json!([0.,6.,0.])),
+        ("motor.RelativeTo=Enum.ActuatorRelativeTo.World",json!([6.,0.,0.])),
+        ("motor.MaxTorque=5",json!([0.,0.,0.])), ("motor.Enabled=false",json!(null))] {
+        lua.load(edit).exec().unwrap();
+        super::refresh_movers(&lua, &world).unwrap();
+        let w = world.borrow();
+        let last = w.effects["movement_intents"].as_array().unwrap().last().unwrap();
+        assert_eq!(last["motor_spin"],expected,"{edit}");
+    }
+}
+
+#[test]
 fn yaw_drive_prediction_respects_free_twist_and_disabled_motors() {
     let (lua, world) = runtime();
     lua.load(r#"

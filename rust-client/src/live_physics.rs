@@ -422,7 +422,7 @@ pub struct LivePhysicsSimulator {
     mover_axes: humanoid_motion::MoverAxes,
     mover_max_accel: Option<humanoid_motion::MoverLimit>,
     vertical_accel: f64,
-    yaw_driven: bool,
+    motor_spin: Option<[f64; 3]>,
     velocity_pending: bool,
     launch_drift: [f64; 2],
     gravity: f64,
@@ -503,7 +503,7 @@ impl LivePhysicsSimulator {
             mover_axes: humanoid_motion::MoverAxes::Full,
             mover_max_accel: None,
             vertical_accel: 0.,
-            yaw_driven: false,
+            motor_spin: None,
             velocity_pending: false,
             launch_drift: [0.; 2],
             gravity,
@@ -798,7 +798,9 @@ impl LivePhysicsSimulator {
         };
         // AutoRotate: the Humanoid turns its root toward the move direction.
         let initial = self.rotation;
-        if !self.yaw_driven {
+        if let Some(omega) = self.motor_spin {
+            self.advance_motor(omega, clock.simulated_seconds);
+        } else {
             self.rotation = self.facing.turn(initial, intent.direction, steering_seconds,
                 self.active_state.or(Some(self.motion.state)), self.free_motion);
         }
@@ -810,7 +812,14 @@ impl LivePhysicsSimulator {
                 self.contact_path[0].yaw = -delta;
                 let gain = |s:f64| -(-prediction_facing::TURN_RATE*s).exp_m1();
                 let total = gain(steering_seconds);
-                if self.facing.camera_heading.is_none() && total > 0. {
+                if let Some(omega) = self.motor_spin {
+                    if omega[0] == 0. && omega[2] == 0. {
+                        delta = omega[1] * clock.simulated_seconds;
+                    }
+                    for (i, point) in self.contact_path.iter_mut().enumerate() {
+                        point.yaw = delta * (i as f64 / clock.fixed_steps as f64 - 1.);
+                    }
+                } else if self.facing.camera_heading.is_none() && total > 0. {
                     for i in 1..clock.fixed_steps as usize {
                         let elapsed = capped_delta * i as f64 / clock.fixed_steps as f64;
                         self.contact_path[i].yaw = delta * (gain(elapsed.min(steering_seconds))/total - 1.);
@@ -905,12 +914,21 @@ impl LivePhysicsSimulator {
         self.state.center = self.motion.position;
         self.state.velocity = self.motion.velocity;
         self.state.grounded = self.motion.grounded && !self.flying;
-        if !self.yaw_driven {
+        if let Some(omega) = self.motor_spin {
+            self.advance_motor(omega, self.stepper.step_seconds);
+        } else {
             self.rotation = self.facing.turn(self.rotation, direction, self.stepper.step_seconds,
                 self.active_state.or(Some(self.motion.state)), self.free_motion);
         }
         self.velocity_pending = false;
         Ok(jumped)
+    }
+
+    fn advance_motor(&mut self, omega: [f64; 3], seconds: f64) {
+        let speed = omega.iter().map(|v| v*v).sum::<f64>().sqrt();
+        self.rotation = crate::rust_host::frame_phases::local_physics::spin_rotation(
+            self.rotation, omega, seconds, speed,
+        );
     }
 
     // Sample the actual contact, not a cached index that may refer to a
@@ -1148,6 +1166,16 @@ fn hash_class_parents(parents: &HashMap<String, String>) -> u64 {
 
 fn received_reference(value: Option<serde_json::Value>) -> Option<String> {
     value?.get("$ref")?.as_str().map(str::to_owned)
+}
+
+fn motor_spin(intent: &serde_json::Value) -> Result<Option<[f64; 3]>, LivePhysicsError> {
+    let locked = intent["yaw_driven"] == true;
+    if intent["motor_spin"].is_null() { return Ok(locked.then_some([0.; 3])); }
+    let spin = received_vector_ref(intent.get("motor_spin")).ok_or(LivePhysicsError::InvalidIntent)?;
+    if !locked || spin.iter().any(|v| !v.is_finite() || v.abs() > 1e6) {
+        return Err(LivePhysicsError::InvalidIntent);
+    }
+    Ok(Some(spin))
 }
 
 fn mover_limit(intent: &serde_json::Value) -> Result<Option<humanoid_motion::MoverLimit>, LivePhysicsError> {
@@ -4227,6 +4255,7 @@ impl LocalPrediction {
                     self.rejected_intents += 1;
                     continue;
                 }
+                motor_spin(intent)?;
                 if intent.get("yaw_driven").is_some_and(|v| !v.is_boolean())
                     || intent.get("vertical_accel").is_some_and(|a| !a.as_f64().is_some_and(|v| v.abs() <= 1e6)) {
                     return Err(LivePhysicsError::InvalidIntent);
@@ -4849,7 +4878,7 @@ impl LocalPrediction {
                         simulator.set_limited_mover(Some(v), mover_axes(control)?, mover_limit(control)?)?;
                     }
                     simulator.vertical_accel = control["vertical_accel"].as_f64().unwrap_or_default();
-                    simulator.yaw_driven = control["yaw_driven"].as_bool().unwrap_or_default();
+                    simulator.motor_spin = motor_spin(control)?;
                     self.accepted_velocities += 1;
                 }
                 Some("SetStateEnabled") => {
