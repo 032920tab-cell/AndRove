@@ -498,6 +498,7 @@ pub struct World {
     /// Snapshot metadata; large catalogs are shared with Actor forks.
     pub snapshot: SnapshotMeta,
     pub(super) loading_screen: super::services::LoadingScreen,
+    pub(super) debris: super::services::Debris,
     pub(crate) camera_state: super::camera::CameraState,
     pub(crate) scale_state: super::movement::ScaleState,
     pub(crate) material_history: super::material_history::MaterialHistory,
@@ -844,6 +845,7 @@ impl World {
             services: self.services.clone(),
             snapshot: self.snapshot.clone(),
             loading_screen: self.loading_screen.fork(),
+            debris: Default::default(),
             camera_state: self.camera_state.fork_for_vm(),
             scale_state: self.scale_state.clone(),
             material_history: self.material_history.clone(),
@@ -910,6 +912,7 @@ impl World {
 
     pub fn fork_for_actor(&self, actor_id: &str) -> World {
         let mut fork = self.fork_for_vm();
+        fork.debris = self.debris.fork_for_actor();
         fork.actor_last_root_topology_revision = Some(self.joint_topology_revision);
         fork.actor_root_joint_cursor = Some(super::joint_graph::topology_cursor(self));
         let mut encoded = String::with_capacity(actor_id.len() * 2);
@@ -1337,6 +1340,7 @@ impl World {
             services: HashMap::new(),
             snapshot: SnapshotMeta::default(),
             loading_screen: Default::default(),
+            debris: Default::default(),
             camera_state: super::camera::CameraState::default(),
             scale_state: super::movement::ScaleState::default(),
             material_history: super::material_history::MaterialHistory::default(),
@@ -6630,7 +6634,7 @@ fn hierarchy_changed(
 }
 
 fn cleanup_destroyed_bindings(lua: &Lua, ctx: &WorldRef, id: &str) {
-    super::services::forget_debris(lua, ctx, id);
+    ctx.borrow().debris.forget(id);
     super::engine_methods::forget(lua,id);
     super::player_lifecycle::forget(lua, ctx, id);
     super::gui::forget_selection(lua, ctx, id);

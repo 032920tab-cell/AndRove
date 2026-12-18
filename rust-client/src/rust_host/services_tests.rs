@@ -485,6 +485,27 @@ fn debris_overflow_uses_full_destruction_and_keeps_new_items_queued() {
 }
 
 #[test]
+fn actor_debris_survives_vm_exit_and_only_ticks_in_its_root_world() -> mlua::Result<()> {
+    let (lua, root) = setup();
+    let (other_lua, other) = setup();
+    {
+        let actor = Rc::new(RefCell::new(root.borrow().fork_for_actor("worker")));
+        let peer = Lua::new();
+        world::install(&peer, &actor)?;
+        signals::install(&peer, &actor)?;
+        services::install(&peer, &actor)?;
+        peer.load("game:GetService('Debris'):AddItem(game.TaggedPart, 0)").exec()?;
+        services::tick(&peer, &actor)?;
+        assert!(actor.borrow().nodes.is_live("part"));
+    }
+    services::tick(&other_lua, &other)?;
+    assert!(other.borrow().nodes.is_live("part"));
+    services::tick(&lua, &root)?;
+    assert!(!root.borrow().nodes.is_live("part"));
+    Ok(())
+}
+
+#[test]
 fn debris_earlier_deadline_wakes_an_idle_queue() -> mlua::Result<()> {
     let (lua, world) = setup();
     lua.load("d=game:GetService('Debris'); slow=Instance.new('Folder',game); d:AddItem(slow,60)").exec()?;

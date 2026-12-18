@@ -83,16 +83,25 @@ struct DebrisQueue {
     next: Option<Instant>,
 }
 
-type DebrisQueues = Rc<RefCell<HashMap<usize, (Weak<RefCell<world::World>>, DebrisQueue)>>>;
+// Actor VMs can disappear before the deadline. Only the root drains the
+// shared queue, after the Actor's mutations have reached the root graph.
+#[derive(Default)]
+pub(super) struct Debris {
+    queue: Rc<RefCell<DebrisQueue>>,
+    actor: bool,
+}
 
-pub(super) fn forget_debris(lua: &Lua, ctx: &WorldRef, id: &str) {
-    let Some(queues) = lua.app_data_ref::<DebrisQueues>() else { return };
-    let mut queues = queues.borrow_mut();
-    let key = world_key(ctx);
-    if let Some((_, queue)) = queues.get_mut(&key) {
+impl Debris {
+    pub(super) fn fork_for_actor(&self) -> Self {
+        Self { queue: self.queue.clone(), actor: true }
+    }
+
+    pub(super) fn forget(&self, id: &str) {
+        if self.actor { return; }
+        let mut queue = self.queue.borrow_mut();
         queue.items.retain(|item| item.instance_id != id);
         if queue.items.is_empty() {
-            queues.remove(&key);
+            *queue = DebrisQueue::default();
         }
     }
 }
@@ -669,15 +678,6 @@ fn with_workspace_runtime_state<R>(
     f(state)
 }
 
-fn debris_queues(lua: &Lua) -> DebrisQueues {
-    if lua.app_data_ref::<DebrisQueues>().is_none() {
-        lua.set_app_data(DebrisQueues::default());
-    }
-    lua.app_data_ref::<DebrisQueues>()
-        .expect("debris queue installed")
-        .clone()
-}
-
 fn world_key(ctx: &WorldRef) -> usize {
     Rc::as_ptr(ctx) as usize
 }
@@ -742,26 +742,15 @@ pub fn tick(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
     teleport_feedback::deliver(lua, ctx)?;
     super::client_0751::tick(lua, ctx)?;
     let _ = ensure_log_listener(lua, ctx);
-    let Some(queues) = lua.app_data_ref::<DebrisQueues>().map(|queues| queues.clone()) else {
-        return Ok(());
-    };
     let due = {
-        let mut queues = queues.borrow_mut();
-        queues.retain(|_, (world, _)| world.strong_count() > 0);
-        let key = world_key(ctx);
-        let weak_ctx = Rc::downgrade(ctx);
-        let Some((stored_world, queue)) = queues.get_mut(&key) else {
-            return Ok(());
-        };
-        if !Weak::ptr_eq(stored_world, &weak_ctx) {
-            queues.remove(&key);
-            return Ok(());
-        }
-        let now = Instant::now();
-        if queue.next.is_some_and(|deadline| deadline > now) {
-            return Ok(());
-        }
         let world_ref = ctx.borrow();
+        if world_ref.debris.actor { return Ok(()); }
+        let mut queue = world_ref.debris.queue.borrow_mut();
+        let Some(deadline) = queue.next else { return Ok(()) };
+        let now = Instant::now();
+        if deadline > now {
+            return Ok(());
+        }
         let mut due = Vec::new();
         let mut next = None;
         queue.items.retain(|item| {
@@ -776,9 +765,8 @@ pub fn tick(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
             }
         });
         queue.next = next;
-        drop(world_ref);
         if queue.items.is_empty() {
-            queues.remove(&key);
+            *queue = DebrisQueue::default();
         }
         due
     };
@@ -1242,25 +1230,12 @@ fn debris_add_item(
     if !ctx.borrow().nodes.is_live(&item_id) {
         return Ok(MultiValue::new());
     }
-    let queues = debris_queues(lua);
     // Very large finite lifetimes are bounded to avoid Duration overflow.
     let delay = Duration::from_secs_f64(seconds.clamp(0.0, 1.0e9));
     let evicted = {
-        let mut queues = queues.borrow_mut();
-        queues.retain(|_, (world, _)| world.strong_count() > 0);
-        let key = world_key(ctx);
-        let weak_ctx = Rc::downgrade(ctx);
-        let replace = queues
-            .get(&key)
-            .is_some_and(|(stored, _)| !Weak::ptr_eq(stored, &weak_ctx));
-        if replace {
-            queues.remove(&key);
-        }
-        let (_, queue) = queues
-            .entry(key)
-            .or_insert_with(|| (weak_ctx, DebrisQueue::default()));
-        if queue.items.len() >= MAX_DEBRIS_ITEMS {
-            let world_ref = ctx.borrow();
+        let world_ref = ctx.borrow();
+        let mut queue = world_ref.debris.queue.borrow_mut();
+        if !world_ref.debris.actor && queue.items.len() >= MAX_DEBRIS_ITEMS {
             queue.items.retain(|queued| world_ref.nodes.is_live(&queued.instance_id));
         }
         let evicted = if queue.items.len() >= MAX_DEBRIS_ITEMS {
