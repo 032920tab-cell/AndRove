@@ -13436,6 +13436,58 @@ mod tests {
     }
 
     #[test]
+    fn received_world_round_trip_ends_only_departing_contacts() {
+        let (lua, ctx, sched) = setup_world(Vec::new());
+        lua.load(r#"
+            workspace.Gravity = 0
+            preview = Instance.new("WorldModel", workspace)
+            sibling = Instance.new("Folder", workspace)
+            folder = Instance.new("Folder", workspace)
+            sensor = Instance.new("Part", workspace)
+            sensor.Anchored, sensor.CanCollide = true, false
+            sensor.Size = Vector3.one * 12
+            sensor.Position = Vector3.yAxis * 30
+            probe = Instance.new("Part", folder)
+            probe.Position = sensor.Position - Vector3.xAxis * 4
+            fixed = Instance.new("Part", workspace)
+            fixed.Position = sensor.Position + Vector3.xAxis * 4
+            events = {}
+            sensor.Touched:Connect(function(p)
+                if p == probe then table.insert(events, "+") end
+            end)
+            sensor.TouchEnded:Connect(function(p)
+                table.insert(events, if p == probe then "-" else "unexpected")
+            end)
+            workspace:StepPhysics(.01)
+            assert(#sensor:GetTouchingParts() == 2)
+        "#).exec().unwrap();
+        let id = |name: &str| world::instance_id(&lua.globals().get::<Value>(name).unwrap()).unwrap();
+        let trip = |node: &str, away: &str, back: &str| {
+            let start = ctx.borrow().sequence;
+            world::apply_delta_with_lua(&lua, &ctx, &json!({
+                "version":1,"delta":true,"sequence":start+2,"actions":[
+                    {"kind":"set","id":id(node),"sequence":start+1,"fields":{"Parent":id(away)}},
+                    {"kind":"set","id":id(node),"sequence":start+2,"fields":{"Parent":id(back)}}
+                ]
+            }), None).unwrap();
+        };
+        trip("folder","sibling","workspace");
+        lua.load("assert(#sensor:GetTouchingParts() == 2)").exec().unwrap();
+        for (node, back) in [("folder","workspace"), ("probe","folder")] {
+            trip(node,"preview",back);
+            lua.load(r#"
+                local parts = sensor:GetTouchingParts()
+                assert(#parts == 1 and parts[1] == fixed, "wrong contacts after transfer")
+                assert(#probe:GetTouchingParts() == 0)
+                workspace:StepPhysics(.01)
+                assert(#sensor:GetTouchingParts() == 2)
+            "#).exec().unwrap();
+        }
+        pump_frames(&lua, &ctx, &sched, 2, 0.01);
+        lua.load(r#"assert(table.concat(events) == "+-+-+", table.concat(events))"#).exec().unwrap();
+    }
+
+    #[test]
     fn same_frame_world_round_trip_retires_contacts_before_reentry() {
         let (lua, ctx, sched) = setup_world(Vec::new());
         lua.load(r#"

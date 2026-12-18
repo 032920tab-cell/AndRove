@@ -225,7 +225,9 @@ pub(in crate::rust_host) fn received_bindings(lua: &Lua, ctx: &world::WorldRef, 
     hierarchy: &crate::rust_host::hierarchy_events::Receipt) {
     let Some(state) = lua.app_data_ref::<LocalPhysicsRef>() else { return };
     let Ok(mut st) = state.0.try_borrow_mut() else { return };
-    if (st.loads.is_empty() && st.positions.is_empty()) || st.world_uid != ctx.borrow().uid { return; }
+    if st.world_uid != ctx.borrow().uid
+        || (st.loads.is_empty() && st.positions.is_empty() && st.active_touches.is_empty())
+    { return; }
     let w = ctx.borrow();
     {
         let mut edits = HashMap::<_, Vec<_>>::new();
@@ -241,6 +243,23 @@ pub(in crate::rust_host) fn received_bindings(lua: &Lua, ctx: &world::WorldRef, 
             let stayed_in_world = |id: &str, root: &str| {
                 kept_ancestor(&w, &edits, id, root, |class| matches!(class, "Workspace" | "WorldModel"))
             };
+            // Retire contacts before hierarchy callbacks can query them.
+            // Queue TouchEnded for the same phase as a local reparent.
+            let LocalPhysicsState { active_touches, pending_departures, .. } = &mut *st;
+            if !active_touches.is_empty() {
+                // If no edited node has children in the final tree, an
+                // unchanged endpoint cannot have an edited ancestor.
+                let containers = edits.keys().any(|id| w.has_live_children(id));
+                if containers || edits.keys().any(|id| w.nodes.class_name(id)
+                    .is_some_and(|class| world::class_is_a_pub(class, "BasePart")))
+                {
+                    active_touches.retain(|root, sample| {
+                        retain_contacts(lua, &w, sample, pending_departures, |part| {
+                            (!containers && !edits.contains_key(part)) || stayed_in_world(part, root)
+                        })
+                    });
+                }
+            }
             st.loads.retain(|id, reading| {
                 stayed_in_world(id, &reading.root) &&
                     reading.sockets.iter().zip([Some(&reading.first), reading.second.as_ref()])
