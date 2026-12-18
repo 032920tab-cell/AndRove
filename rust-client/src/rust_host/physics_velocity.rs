@@ -248,6 +248,20 @@ impl OwnedLinear {
 }
 
 impl Drive {
+    pub(super) fn resting_brake(&self, angular: bool) -> bool {
+        // Attachment1 adds its own motion even at a zero target. A rotating
+        // Attachment0 can tilt a linear brake into the gravity axis.
+        if self.frame.has_reference() || (!angular && self.frame.follows_self) {
+            return false;
+        }
+        (0..self.dimensions).all(|i| {
+            if matches!(self.limit, Limit::Axes(f) if f[i] <= 0.) {
+                return true;
+            }
+            self.target[i] == 0. && (angular || self.frame.axes[3 + i] == 0.)
+        })
+    }
+
     pub(super) fn read(
         ctx: &world::WorldRef,
         id: &str,

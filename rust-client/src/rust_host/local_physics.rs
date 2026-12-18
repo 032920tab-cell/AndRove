@@ -3822,6 +3822,8 @@ impl MoverSpec {
             }
             Self::BodyAngularVelocity { ang_vel, .. } => *ang_vel == [0.; 3],
             Self::BodyGyro { p, .. } => *p == 0.,
+            Self::LinearVelocity(drive) => drive.resting_brake(false),
+            Self::AngularVelocity(drive) => drive.resting_brake(true),
             _ => false,
         }
     }
@@ -14692,9 +14694,10 @@ mod tests {
     }
 
     #[test]
-    fn resting_velocity_brakes_sleep_and_wake_on_legacy_target_edits() {
+    fn resting_velocity_brakes_sleep_and_wake_on_target_edits() {
         for (welded, class) in [false, true].into_iter().flat_map(|welded|
-            ["BodyVelocity", "BodyAngularVelocity", "BodyGyro"].map(|class| (welded, class)))
+            ["BodyVelocity", "BodyAngularVelocity", "BodyGyro", "Line", "Plane", "Vector", "AngularVelocity"]
+                .map(|class| (welded, class)))
         {
             let (lua,ctx,_) = setup_world(Vec::new());
             lua.globals().set("welded",welded).unwrap();
@@ -14715,8 +14718,30 @@ mod tests {
                     joint.Part0,joint.Part1=box,mount
                     assert(mount.AssemblyRootPart==box)
                 end
-                motor=Instance.new(motorClass,mount)
-                if motorClass=="BodyVelocity" then
+                linear=motorClass=="Line" or motorClass=="Plane" or motorClass=="Vector"
+                motor=Instance.new(if linear then "LinearVelocity" else motorClass,mount)
+                if linear or motorClass=="AngularVelocity" then
+                    motor.Attachment0=Instance.new("Attachment",mount)
+                    motor.RelativeTo=Enum.ActuatorRelativeTo.World
+                end
+                if linear then
+                    motor.VelocityConstraintMode=Enum.VelocityConstraintMode[motorClass]
+                    motor.MaxForce=4000
+                    motor.LineDirection=Vector3.xAxis
+                    motor.PrimaryTangentAxis=Vector3.xAxis
+                    motor.SecondaryTangentAxis=Vector3.zAxis
+                    motor.LineVelocity=0
+                    motor.PlaneVelocity=Vector2.zero
+                    motor.VectorVelocity=Vector3.zero
+                    if motorClass=="Vector" then
+                        motor.ForceLimitsEnabled=true
+                        motor.ForceLimitMode=Enum.ForceLimitMode.PerAxis
+                        motor.MaxAxesForce=Vector3.new(4000,0,4000)
+                    end
+                elseif motorClass=="AngularVelocity" then
+                    motor.MaxTorque=4000
+                    motor.AngularVelocity=Vector3.zero
+                elseif motorClass=="BodyVelocity" then
                     motor.maxForce=Vector3.new(4000,0,4000)
                     motor.velocity=Vector3.zero
                 elseif motorClass=="BodyGyro" then
@@ -14738,13 +14763,66 @@ mod tests {
             assert_eq!(simulation_runs(&lua), before, "{class} welded={welded} kept a resting box awake");
             lua.load(r#"
                 if motorClass=="BodyVelocity" then motor.velocity=Vector3.xAxis*8
+                elseif motorClass=="Line" then motor.LineVelocity=8
+                elseif motorClass=="Plane" then motor.PlaneVelocity=Vector2.new(8,0)
+                elseif motorClass=="Vector" then motor.VectorVelocity=Vector3.xAxis*8
+                elseif motorClass=="AngularVelocity" then motor.AngularVelocity=Vector3.yAxis*8
                 elseif motorClass=="BodyGyro" then motor.P=2000
                 else motor.angularvelocity=Vector3.yAxis*8 end
             "#).exec().unwrap();
             step_auto(&lua,&ctx,1./60.).unwrap();
             lua.load(r#"
-                if motorClass=="BodyVelocity" then assert(box.AssemblyLinearVelocity.X>0)
+                if linear or motorClass=="BodyVelocity" then assert(box.AssemblyLinearVelocity.X>0)
                 else assert(box.AssemblyAngularVelocity.Y>0) end
+            "#).exec().unwrap();
+        }
+    }
+
+    #[test]
+    fn zero_target_velocity_drives_wake_for_gravity_and_moving_references() {
+        for angular in [false,true] {
+            let (lua,ctx,_) = setup_world(Vec::new());
+            lua.globals().set("angular",angular).unwrap();
+            lua.load(r#"
+                box=Instance.new("Part",workspace)
+                box.Size=Vector3.one*2
+                box.CFrame=CFrame.new(0,4,0)
+                ref=Instance.new("Part",workspace)
+                ref.Anchored=true
+                ref.CFrame=CFrame.new(20,10,0)
+                motor=Instance.new(if angular then "AngularVelocity" else "LinearVelocity",box)
+                motor.Attachment0=Instance.new("Attachment",box)
+                motor.Attachment1=Instance.new("Attachment",ref)
+                motor.RelativeTo=Enum.ActuatorRelativeTo.World
+                if angular then
+                    motor.MaxTorque=4000
+                    motor.AngularVelocity=Vector3.zero
+                else
+                    motor.VelocityConstraintMode=Enum.VelocityConstraintMode.Line
+                    motor.LineDirection=Vector3.xAxis
+                    motor.LineVelocity=0
+                    motor.MaxForce=4000
+                end
+                workspace:StepPhysics(.5)
+            "#).exec().unwrap();
+            for _ in 0..5 { step_auto(&lua,&ctx,1./60.).unwrap(); }
+            if !angular {
+                let before = simulation_runs(&lua);
+                lua.load("motor.LineDirection=Vector3.yAxis").exec().unwrap();
+                step_auto(&lua,&ctx,1./60.).unwrap();
+                assert!(simulation_runs(&lua)>before, "vertical brake must sample gravity");
+                lua.load("motor.LineDirection=Vector3.xAxis").exec().unwrap();
+                for _ in 0..5 { step_auto(&lua,&ctx,1./60.).unwrap(); }
+            }
+            lua.load(r#"
+                motor.RelativeTo=Enum.ActuatorRelativeTo.Attachment1
+                if angular then ref.AssemblyAngularVelocity=Vector3.yAxis*5
+                else ref.AssemblyLinearVelocity=Vector3.xAxis*5 end
+            "#).exec().unwrap();
+            step_auto(&lua,&ctx,1./60.).unwrap();
+            lua.load(r#"
+                if angular then assert(box.AssemblyAngularVelocity.Y>0)
+                else assert(box.AssemblyLinearVelocity.X>0) end
             "#).exec().unwrap();
         }
     }
