@@ -804,7 +804,8 @@ fn dispatch_batch(lua:&Lua,ctx:&WorldRef,action:&Json,synthetic:bool,record:bool
         let key = e.get("key_code").and_then(Json::as_str).unwrap_or("None");
         let pad = gamepads::slot(input_type);
         if matches!(phase, "connect" | "disconnect") {
-            if pad.is_none() || e.as_object().is_none_or(|obj| obj.len() != 2)
+            if pad.is_none() || (e.as_object().is_none_or(|obj| obj.len() != 2)
+                && crate::input_bridge::standard_pad(e).is_none())
                 || (phase == "connect" && state(lua)?.borrow().capabilities.get("GamepadEnabled") != Some(&true))
             {
                 return Err(mlua::Error::RuntimeError("invalid gamepad connection event".into()));
@@ -908,7 +909,9 @@ fn dispatch_batch(lua:&Lua,ctx:&WorldRef,action:&Json,synthetic:bool,record:bool
     }
     for (event, input_type, key, state_name, controller) in parsed {
         if matches!(state_name.as_str(), "connect" | "disconnect") {
-            gamepads::connection(lua, ctx, &sid, &input_type, state_name == "connect")?;
+            let standard=crate::input_bridge::standard_pad(&event)
+                .map(|(buttons,sticks,rumble)| (buttons,sticks,rumble && !playback && !synthetic));
+            gamepads::connection(lua, ctx, &sid, &input_type, state_name == "connect",standard)?;
             continue;
         }
         super::idle::record_activity(lua, &input_type, &state_name, synthetic);
@@ -2538,8 +2541,9 @@ fn validate_recorded_input(lua: &Lua, event: &Json) -> mlua::Result<()> {
     let phase = event.get("phase").and_then(Json::as_str);
     let input_type = event.get("input_type").and_then(Json::as_str);
     if input_type.and_then(gamepads::slot).is_some() {
-        if matches!(phase, Some("connect" | "disconnect"))
-            && event.as_object().is_some_and(|o| o.len() == 2)
+        if (matches!(phase, Some("connect" | "disconnect"))
+            && event.as_object().is_some_and(|o| o.len() == 2))
+            || crate::input_bridge::standard_pad(event).is_some()
         {
             return Ok(());
         }

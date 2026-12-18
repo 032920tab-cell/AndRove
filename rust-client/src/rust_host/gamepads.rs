@@ -13,6 +13,7 @@ pub(super) struct Pad {
     pub playback_sticks: [bool; 2],
     pub driving: bool,
     motors: [f32;6],
+    dual_rumble: bool,
     stick: Option<&'static str>,
 }
 
@@ -49,7 +50,8 @@ pub(super) fn stop(ctx: &WorldRef, slot: u8, pad: &mut Pad, keep: u8) {
 pub(super) fn refresh(lua: &Lua,ctx: &WorldRef) {
     let Ok(data)=state(lua) else { return };
     for (&slot,pad) in &mut data.borrow_mut().gamepads {
-        stop(ctx,slot,pad,supported(ctx,slot));
+        let keep=supported(ctx,slot) | if pad.dual_rumble { 3 } else { 0 };
+        stop(ctx,slot,pad,keep);
     }
 }
 
@@ -60,7 +62,7 @@ pub(super) fn haptic(lua: &Lua,ctx: &WorldRef,args: &MultiValue,method: &str) ->
     let mut state=data.borrow_mut();
     let focused=state.window_focused;
     let pad=state.gamepads.get_mut(&slot);
-    let mask=if pad.is_some() { supported(ctx,slot) } else { 0 };
+    let mask=pad.as_ref().map_or(0,|p| supported(ctx,slot) | if p.dual_rumble { 3 } else { 0 });
     let ret=|value| Ok(MultiValue::from_vec(vec![value]));
     if method=="IsVibrationSupported" { return ret(Value::Boolean(mask!=0)); }
     let motor=enums::cast_enum_arg(lua,"VibrationMotor",args.get(1),2)? as usize;
@@ -145,7 +147,7 @@ pub(super) fn reconcile(lua: &Lua, ctx: &WorldRef, mask: u8) -> Result<()> {
     for (changes, connected) in [(mask & !old, true), (old & !mask, false)] {
         for i in 0..8 {
             if changes & (1 << i) != 0 {
-                connection(lua,ctx,&service,&format!("Gamepad{}",i+1),connected)?;
+                connection(lua,ctx,&service,&format!("Gamepad{}",i+1),connected,None)?;
             }
         }
     }
@@ -167,15 +169,24 @@ pub(super) fn connection(
     service: &str,
     name: &str,
     connected: bool,
+    standard: Option<(usize,usize,bool)>,
 ) -> Result<()> {
     let Some(index) = slot(name) else { return Ok(()) };
     let data = state(lua)?;
-    if data.borrow().gamepads.contains_key(&index) == connected {
-        return Ok(());
-    }
     if connected {
-        data.borrow_mut().gamepads.insert(index, Pad::default());
+        let mut state=data.borrow_mut();
+        let existing=state.gamepads.contains_key(&index);
+        let pad=state.gamepads.entry(index).or_default();
+        if let Some((buttons,sticks,rumble))=standard {
+            for key in crate::input_bridge::pad_keys(buttons,sticks) {
+                pad.observed |= 1 << (code(lua,key)?-1000);
+            }
+            pad.dual_rumble=rumble;
+            if !rumble { stop(ctx,index,pad,supported(ctx,index)); }
+        }
+        if existing { return Ok(()); }
     } else {
+        if !data.borrow().gamepads.contains_key(&index) { return Ok(()); }
         // Cancel while the pad is still present so releases keep their
         // InputObject identities and cannot reconnect a removed device.
         cancel_devices(lua, ctx, |cap| cap == "GamepadEnabled", Some(index), false)?;

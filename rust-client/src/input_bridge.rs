@@ -655,6 +655,18 @@ const PAD_BUTTONS: [&str; 16] = [
     "DPadRight",
 ];
 
+pub(crate) fn standard_pad(event: &Value) -> Option<(usize,usize,bool)> {
+    if event["phase"]!="connect" || event.as_object()?.len()!=5 { return None; }
+    let buttons=event["buttons"].as_u64()?;
+    let sticks=event["sticks"].as_u64()?;
+    if buttons>16 || sticks>2 { return None; }
+    Some((buttons as usize,sticks as usize,event["dual_rumble"].as_bool()?))
+}
+
+pub(crate) fn pad_keys(buttons: usize, sticks: usize) -> impl Iterator<Item=&'static str> {
+    PAD_BUTTONS.into_iter().take(buttons).chain(["Thumbstick1","Thumbstick2"].into_iter().take(sticks))
+}
+
 fn pad_transition(pad: &mut Option<u16>, event: &Value) -> Result<(), InputError> {
     let phase = event["phase"].as_str().unwrap_or_default();
     match phase {
@@ -717,7 +729,7 @@ fn validate_event(event: &Value) -> Result<(), InputError> {
         }
         if pad_slot(event).is_some() {
             let phase = event["phase"].as_str().unwrap_or_default();
-            if matches!(phase, "connect" | "disconnect") && obj.len() == 2 {
+            if (matches!(phase, "connect" | "disconnect") && obj.len() == 2) || standard_pad(event).is_some() {
                 return Ok(());
             }
             let key = event["key_code"].as_str().unwrap_or_default();

@@ -12,10 +12,40 @@
         const previousTouchAction = surface.style?.touchAction;
         if (surface.style) surface.style.touchAction = 'none';
         let padTimer = null;
+        let padGeneration = 0;
+        function drive(pad, stop = false) {
+            if (!pad.actuator) return;
+            const strongMagnitude = stop ? 0 : pad.strong;
+            const weakMagnitude = stop ? 0 : pad.weak;
+            if (!strongMagnitude && !weakMagnitude && !pad.running) return;
+            pad.running = !!(strongMagnitude || weakMagnitude);
+            try {
+                const result = !pad.running && pad.actuator.reset
+                    ? pad.actuator.reset()
+                    : pad.actuator.playEffect('dual-rumble', {
+                        duration: pad.running ? 750 : 0, strongMagnitude, weakMagnitude
+                    });
+                Promise.resolve(result).catch(() => {});
+            } catch { /* The OS may revoke actuator access independently of input. */ }
+        }
+        function feedback(result, generation) {
+            if (generation !== padGeneration || !desired || !connected || disposed || !focused()) return;
+            for (const [i, pad] of pads) {
+                const levels = result.haptic_motors?.['Gamepad' + (i + 1)];
+                if (Number.isFinite(levels?.Large)) pad.strong = Math.max(0, Math.min(1, levels.Large));
+                if (Number.isFinite(levels?.Small)) pad.weak = Math.max(0, Math.min(1, levels.Small));
+                if (levels || (pad.running && Date.now() - pad.updated >= 400)) {
+                    drive(pad);
+                    pad.updated = Date.now();
+                }
+            }
+        }
         const padButtons = ['ButtonA', 'ButtonB', 'ButtonX', 'ButtonY', 'ButtonL1', 'ButtonR1',
             'ButtonL2', 'ButtonR2', 'ButtonSelect', 'ButtonStart', 'ButtonL3', 'ButtonR3',
             'DPadUp', 'DPadDown', 'DPadLeft', 'DPadRight'];
         function stopPads() {
+            padGeneration++;
+            for (const pad of pads.values()) drive(pad, true);
             clearInterval(padTimer);
             padTimer = null;
             pads.clear();
@@ -33,12 +63,23 @@
             for (let i = 0; i < 8 && desired; i++) {
                 const pad = devices[i], input_type = 'Gamepad' + (i + 1);
                 if (!pad?.connected || pad.mapping !== 'standard') {
-                    if (pads.delete(i)) enqueue({input_type, phase: 'disconnect'});
+                    if (pads.has(i)) {
+                        drive(pads.get(i), true);
+                        pads.delete(i);
+                        padGeneration++;
+                        enqueue({input_type, phase: 'disconnect'});
+                    }
                     continue;
                 }
                 if (!pads.has(i)) {
-                    pads.set(i, Array(20).fill(0));
-                    enqueue({input_type, phase: 'connect'});
+                    const actuator = pad.vibrationActuator;
+                    const dual_rumble = typeof actuator?.playEffect === 'function' &&
+                        (actuator.effects?.includes('dual-rumble') ?? actuator.type === 'dual-rumble');
+                    pads.set(i, Object.assign(Array(20).fill(0), {
+                        actuator: dual_rumble ? actuator : null, strong: 0, weak: 0, running: false
+                    }));
+                    enqueue({input_type, phase: 'connect', buttons: Math.min(16, pad.buttons.length),
+                        sticks: Math.min(2, Math.floor(pad.axes.length / 2)), dual_rumble});
                 }
                 const last = pads.get(i);
                 if (!last) return;
@@ -70,6 +111,7 @@
         }
         function idle() { show(connected ? 'Click here to control · Esc to release' : 'Waiting for runtime'); }
         async function post(action, extra = {}, token = lease) {
+            const generation = padGeneration;
             const body = {action, client_id: client, sequence: ++sequence, ...extra};
             if (action !== 'attach') body.lease = token;
             const controller = new AbortController();
@@ -81,6 +123,7 @@
                 });
                 const result = await response.json();
                 if (!response.ok || !result.ok) throw new Error(result.error || 'Keyboard input unavailable');
+                if (action === 'events' || action === 'heartbeat') feedback(result, generation);
                 onResult(result);
                 return result;
             } finally { clearTimeout(timer); }

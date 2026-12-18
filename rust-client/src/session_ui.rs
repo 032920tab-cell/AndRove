@@ -117,7 +117,12 @@ impl SessionUi {
                     .input
                     .plan_keyboard(&payload, Instant::now())
                     .map_err(|e| e.to_string())?;
-                self.apply_plan(plan)
+                let mut reply=self.apply_plan(plan)?;
+                let motors=self.runtime.take_haptic_motors();
+                if payload["action"]=="events" || (payload["action"]=="heartbeat" && reply["focused"]==true) {
+                    if let Some(levels)=motors { reply["haptic_motors"]=levels; }
+                }
+                Ok(reply)
             }
             UiOperation::Display => {
                 let action = InputBridge::plan_display(&payload).map_err(|e| e.to_string())?;
@@ -313,12 +318,17 @@ mod tests {
             Ok(())
         };
         send(&mut ui, 2, json!([
-            {"input_type":"Gamepad2","phase":"connect"},
+            {"input_type":"Gamepad2","phase":"connect","buttons":16,"sticks":2,"dual_rumble":true},
             {"input_type":"Gamepad2","phase":"begin","key_code":"ButtonA","position":[0,0,1]}
         ]))?;
         ui.runtime.execute_control(r#"
             local u = game:GetService("UserInputService")
             assert(u.GamepadEnabled and u:IsGamepadButtonDown(Enum.UserInputType.Gamepad2, Enum.KeyCode.ButtonA), "early pad")
+            assert(#u:GetSupportedGamepadKeyCodes("Gamepad2")==18)
+            local h=game:GetService("HapticService")
+            assert(h:IsVibrationSupported("Gamepad2"))
+            h:SetMotor("Gamepad2","Large",.75)
+            h:SetMotor("Gamepad2","Small",.5)
             local finger
             u.TouchStarted:Connect(function(i) finger = i end)
             u.TouchMoved:Connect(function(i)
@@ -328,10 +338,15 @@ mod tests {
                 _G.cancelled = finger == i and i.UserInputState == Enum.UserInputState.Cancel
             end)
         "#.into(), 50)?;
-        send(&mut ui, 3, json!([
+        ui.runtime.execute_control("game:GetService('HapticService'):SetMotor('Gamepad2','Large',0)".into(),50)?;
+        let feedback=ui.dispatch(UiOperation::Keyboard,json!({
+            "action":"heartbeat","client_id":client,"lease":attached["lease"],"sequence":3
+        }))?;
+        assert_eq!(feedback["haptic_motors"],json!({"Gamepad2":{"Large":0.0,"Small":0.5}}));
+        send(&mut ui, 4, json!([
             {"input_type":"Touch","pointer_id":3,"phase":"begin","position":[20,30]}
         ]))?;
-        send(&mut ui, 4, json!([
+        send(&mut ui, 5, json!([
             {"input_type":"Touch","pointer_id":3,"phase":"change","position":[25,32]}
         ]))?;
         ui.runtime.execute_control(r#"
@@ -339,7 +354,7 @@ mod tests {
             assert(_G.moved, "touch delta or identity")
         "#.into(), 50)?;
         ui.dispatch(UiOperation::Keyboard, json!({
-            "action":"detach","client_id":client,"lease":attached["lease"],"sequence":5
+            "action":"detach","client_id":client,"lease":attached["lease"],"sequence":6
         }))?;
         ui.tick()?;
         ui.runtime.execute_control(r#"
