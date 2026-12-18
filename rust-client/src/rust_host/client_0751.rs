@@ -884,12 +884,13 @@ fn follower_update(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlu
         let State { followers, navigation_monitor, navigation_configs, .. } = &mut *state;
         let follower = followers.get_mut(id).ok_or_else(|| mlua::Error::RuntimeError("Missing follower".into()))?;
         let previous = follower.position.replace(position);
+        if follower.agent.refresh_coverage(ctx, auto_generate, navigation_configs) {
+            follower.checked = None;
+        }
         let can_generate = auto_generate || follower.destination.is_some_and(|goal| {
-            navigation_configs.iter().any(|(id, configs)| {
-                follower.agent.generator_covers(ctx, id, configs, position, goal)
-            })
+            follower.agent.covered(position) && follower.agent.covered(goal)
         });
-        if !can_generate && follower.checked.is_some() {
+        if !can_generate && (follower.checked.is_some() || !follower.waypoints.is_empty()) {
             follower.checked = None;
             follower.waypoints = Rc::default();
             follower.link_start = None;
@@ -2959,6 +2960,44 @@ mod tests {
             cfg:Destroy()
             f:Update(start)
             assert(f.Status.Name == "Failed" and not f:GetNextPosition())
+        "#).exec().unwrap();
+    }
+
+    #[test]
+    fn navigation_generators_cover_detours_but_not_small_gaps() {
+        let (lua, _) = setup();
+        lua.load(r#"
+            local floor = Instance.new("Part", workspace)
+            floor.Anchored, floor.Size = true, Vector3.new(100,1,80)
+            local cfg = Instance.new("NavigationMeshConfiguration")
+            local function region(x,z)
+                local g = Instance.new("NavigationGenerator", floor)
+                g.Position, g.Radius = Vector3.new(x,.5,z), 10
+                g:AddNavigationMeshConfiguration(cfg)
+                return g
+            end
+            local left,right = region(-10.05,0),region(10.05,0)
+            local f = game:GetService("NavigationService"):CreatePathFollower({
+                AutoGenerateNavigation=false, NavigationMeshConfiguration=cfg,
+                AgentCanJump=false, WaypointSpacing=math.huge
+            })
+            f:SetDestination(Vector3.new(15,.5,0))
+            local function check(status)
+                f:Update(Vector3.new(-15,.5,0))
+                assert(f.Status.Name==status, f.Status.Name.." expected "..status)
+            end
+            check("Failed")
+            local bridge = region(0,12)
+            check("TraversingPath")
+            assert(f:GetNextPosition().Z > 1)
+            bridge.Enabled = false
+            check("Failed")
+            right.Position = Vector3.new(9,.5,0)
+            check("TraversingPath")
+            left:Destroy()
+            check("Waiting")
+            f.AutoGenerateNavigation = true
+            check("TraversingPath")
         "#).exec().unwrap();
     }
 

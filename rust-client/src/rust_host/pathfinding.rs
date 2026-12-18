@@ -114,6 +114,7 @@ pub(crate) struct AgentParameters {
     max_step: f64,
     min_surface_up: f64,
     configuration: Option<Rc<str>>,
+    coverage: Option<Rc<Vec<GeneratorRegion>>>,
     materials: Option<Rc<MaterialFilter>>,
     can_jump: bool,
     can_climb: bool,
@@ -131,6 +132,7 @@ impl Default for AgentParameters {
             max_step: MAX_STEP_UP,
             min_surface_up: 0.,
             configuration: None,
+            coverage: None,
             materials: None,
             can_jump: true,
             can_climb: false,
@@ -3422,26 +3424,77 @@ pub(crate) struct NavigationWaypoint {
     pub label: String,
 }
 
-impl AgentParameters {
-    pub(super) fn generator_covers(
-        &self, ctx: &WorldRef, generator: &str, configs: &BTreeSet<String>,
-        start: [f64; 3], goal: [f64; 3],
-    ) -> bool {
-        let Some(config) = self.configuration.as_deref() else { return false };
-        if !configs.contains(config) { return false; }
+#[derive(Debug, PartialEq)]
+struct GeneratorRegion {
+    center: [f64; 3],
+    radius: f64,
+}
+
+impl GeneratorRegion {
+    fn contains(&self, p: [f64; 3]) -> bool {
+        (0..3).map(|i| (p[i] - self.center[i]).powi(2)).sum::<f64>() <= self.radius * self.radius
+    }
+
+    fn read(ctx: &WorldRef, generator: &str) -> Option<Self> {
         let radius = {
             let w = ctx.borrow();
-            let Some(workspace) = w.services.get("Workspace") else { return false };
-            if !in_workspace_root(&w, generator, workspace, &mut HashMap::new()) { return false; }
+            let workspace = w.services.get("Workspace")?;
+            if !in_workspace_root(&w, generator, workspace, &mut HashMap::new()) { return None; }
             let prop = |key| read_prop_non_materializing(&w, generator, "NavigationGenerator", key);
-            if prop("Enabled").and_then(|v| v.as_bool()) != Some(true) { return false; }
-            prop("Radius").and_then(|v| v.as_f64()).unwrap_or(0.)
+            if !prop("Enabled")?.as_bool()? { return None; }
+            prop("Radius")?.as_f64()?
         };
-        if radius <= 0. { return false; }
-        let Some(frame) = super::movement::spatial_frame(ctx, generator) else { return false };
-        [start, goal].iter().all(|p| {
-            (0..3).map(|i| (p[i] - frame.position[i]).powi(2)).sum::<f64>() <= radius * radius
-        })
+        if radius <= 0. { return None; }
+        Some(Self { center: super::movement::spatial_frame(ctx, generator)?.position, radius })
+    }
+}
+
+impl AgentParameters {
+    pub(super) fn refresh_coverage(
+        &mut self, ctx: &WorldRef, automatic: bool,
+        generators: &std::collections::BTreeMap<String, BTreeSet<String>>,
+    ) -> bool {
+        if automatic { return self.coverage.take().is_some(); }
+        let regions: Vec<_> = generators.iter().filter_map(|(id, configs)| {
+            if !configs.contains(self.configuration.as_deref()?) { return None; }
+            GeneratorRegion::read(ctx, id)
+        }).collect();
+        if self.coverage.as_deref() == Some(&regions) { return false; }
+        self.coverage = Some(Rc::new(regions));
+        true
+    }
+
+    pub(super) fn covered(&self, point: [f64; 3]) -> bool {
+        self.coverage.as_ref().is_none_or(|regions| regions.iter().any(|r| r.contains(point)))
+    }
+
+    // Each sphere cuts a single interval from the segment. Merge those
+    // intervals so even a gap shorter than a pathfinding cell is respected.
+    fn covered_edge(&self, a: [f64; 3], b: [f64; 3]) -> bool {
+        let Some(regions) = &self.coverage else { return true };
+        if regions.iter().any(|r| r.contains(a) && r.contains(b)) { return true; }
+        if regions.len() < 2 { return false; }
+        let d = [0,1,2].map(|i| b[i] - a[i]);
+        let length_sq = d.iter().map(|x| x*x).sum::<f64>();
+        if length_sq == 0. { return false; }
+        let mut spans = Vec::new();
+        for r in regions.iter() {
+            let v = [0,1,2].map(|i| r.center[i] - a[i]);
+            let t = (0..3).map(|i| v[i]*d[i]).sum::<f64>() / length_sq;
+            let dist_sq = (0..3).map(|i| (v[i]-t*d[i]).powi(2)).sum::<f64>();
+            let chord = r.radius*r.radius - dist_sq;
+            if chord < 0. { continue; }
+            let half = (chord / length_sq).sqrt();
+            spans.push((t-half, t+half));
+        }
+        spans.sort_unstable_by(|a,b| a.0.total_cmp(&b.0));
+        let mut end = 0_f64;
+        for (lo, hi) in spans {
+            if lo > end + 1e-10 { break; }
+            end = end.max(hi);
+            if end >= 1. - 1e-10 { return true; }
+        }
+        false
     }
 
     pub(super) fn refresh_configuration(&mut self, ctx: &WorldRef) -> mlua::Result<bool> {
@@ -3644,6 +3697,9 @@ fn run_compute(
     else {
         return (PathStatusKind::NoPath, Vec::new());
     };
+    if !params.covered_edge(start, start_snapped) || !params.covered_edge(finish, finish_snapped) {
+        return (PathStatusKind::NoPath, Vec::new());
+    }
     // The search may also step around ground an endpoint snapped to.
     let mut query_bounds = query_bounds;
     for p in [start_snapped, finish_snapped] {
@@ -3656,6 +3712,7 @@ fn run_compute(
     // Fast trivial / direct check when start and finish practically coincide.
     if (finish_snapped[0] - start_snapped[0]).hypot(finish_snapped[2] - start_snapped[2]) < 0.05
         && (finish_snapped[1] - start_snapped[1]).abs() < 0.2
+        && params.covered_edge(start_snapped, finish_snapped)
     {
         return (
             PathStatusKind::Success,
@@ -3847,6 +3904,7 @@ fn run_compute(
                                      nodes: &mut Vec<SearchNode>,
                                      index_by_key: &mut HashMap<NodeKey, u32>,
                                      open: &mut BinaryHeap<HeapEntry>| {
+            if !params.covered_edge(p1, p2) { return; }
             let step_dist = distance(p1, p2);
             let tentative_g = cur_g + step_dist * dest_cost + extra_penalty;
             if let Some(&existing_idx) = index_by_key.get(&nkey) {
@@ -4149,7 +4207,8 @@ fn run_compute(
     };
 
     // Never announce success with a truncated crossing or a missing goal.
-    if smoothed.len() > MAX_WAYPOINTS {
+    if smoothed.len() > MAX_WAYPOINTS || (params.coverage.is_some()
+        && smoothed.windows(2).any(|pair| !params.covered_edge(pair[0].pos, pair[1].pos))) {
         return (PathStatusKind::NoPath, Vec::new());
     }
     // Subdivide segments according to `WaypointSpacing`.
@@ -4165,6 +4224,7 @@ fn walk_los_clear(
     max_allowed_cost: f64,
     expected_label: &str,
 ) -> bool {
+    if !params.covered_edge(p1, p2) { return false; }
     let dist = (p2[0] - p1[0]).hypot(p2[2] - p1[2]);
     if dist <= 1e-5 {
         return true;
