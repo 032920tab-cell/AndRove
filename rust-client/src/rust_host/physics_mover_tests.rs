@@ -12638,6 +12638,44 @@ fn tiny_spring_coincident_damping_follows_relative_motion() {
 }
 
 #[test]
+fn gravity_driven_distance_limits_catch_before_an_unreachable_floor() {
+    run(r#"
+        p.Anchored=true
+        local q,b=body(0)
+        q.Size=v(.25,.25,.25)
+        q.CanCollide=true
+        local floor=body(0)
+        floor.Anchored,floor.CanCollide=true,true
+        floor.Size=v(4,.25,4)
+        floor.CustomPhysicalProperties=PhysicalProperties.new(1,0,1,1,100)
+        for _,mode in {"rope","extension","compression"} do
+            local j
+            if mode=="rope" then
+                j=Instance.new("RopeConstraint",workspace)
+                j.Length,j.Restitution=4,0
+                workspace.Gravity=28800
+            else
+                j=Instance.new("SpringConstraint",workspace)
+                j.Stiffness,j.Damping=0,0
+                j.LimitsEnabled,j.MaxLength,j.MinLength=true,4,2
+                workspace.Gravity=14400
+            end
+            for _,rev in {false,true} do
+                j.Attachment0,j.Attachment1=if rev then b else a,if rev then a else b
+                local start=p.Position+v(0,if mode=="compression" then 3 else -3,0)
+                q.Position=start
+                q.AssemblyLinearVelocity=Vector3.zero
+                floor.Position=start-v(0,1.5,0)
+                step()
+                near(q.Position,start-v(0,1,0),mode.." travel")
+                near(q.AssemblyLinearVelocity,Vector3.zero,mode.." unreachable floor")
+            end
+            j:Destroy()
+        end
+    "#);
+}
+
+#[test]
 fn spring_stops_prevent_impacts_beyond_either_limit() {
     run(r#"
         p.Anchored=true

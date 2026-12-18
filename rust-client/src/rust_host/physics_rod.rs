@@ -23,6 +23,74 @@ pub(super) fn passive(mc: &MechanicalConstraintSpec, bodies: &[SimulatedAssembly
     })
 }
 
+// Split a polynomial at its turning points so a brief crossing with
+// both endpoints on the same side isn't missed. Times are fractions of
+// one frame. Only sign-changing roots matter; grazing needs no impulse.
+fn roots(c: &[f64], out: &mut [f64; 4]) -> usize {
+    let degree = c.len() - 1;
+    if degree == 0 { return 0; }
+    if c[degree] == 0. { return roots(&c[..degree], out); }
+    if degree == 1 {
+        let t = -c[0] / c[1];
+        if t > 0. && t < 1. { out[0] = t; return 1; }
+        return 0;
+    }
+    let mut derivative = [0.; 4];
+    for i in 1..=degree { derivative[i-1] = c[i] * i as f64; }
+    let mut cuts = [0.; 4];
+    let n = roots(&derivative[..degree], &mut cuts);
+    cuts[n] = 1.;
+    let value = |t: f64| c.iter().rev().fold(0., |v, a| v*t+a);
+    let mut count = 0;
+    let mut left = 0.;
+    for &right in &cuts[..=n] {
+        let first = value(left);
+        let last = value(right);
+        if (first < 0. && last > 0.) || (first > 0. && last < 0.) {
+            let (mut lo, mut hi) = (left, right);
+            for _ in 0..48 {
+                let mid = (lo + hi) * 0.5;
+                if (value(mid) < 0.) == (first < 0.) { lo = mid; } else { hi = mid; }
+            }
+            out[count] = hi;
+            count += 1;
+        }
+        left = right;
+    }
+    count
+}
+
+fn accelerated_stop(delta: [f64;3], velocity: [f64;3], drop: f64, dt: f64,
+    min: f64, max: f64) -> Option<f64> {
+    let travel = scale3(velocity, dt);
+    let distance = len3(delta);
+    let reach = len3(travel) + drop.abs();
+    if distance + reach < max && (min <= 0. || distance - reach > min) { return None; }
+    // |delta + travel*t + Y*drop*t²|² = radius².
+    let hit = |radius: f64| {
+        let c = [dot3(delta, delta) - radius*radius, 2.*dot3(delta, travel),
+            dot3(travel, travel) + 2.*delta[1]*drop, 2.*travel[1]*drop, drop*drop];
+        let mut times = [0.; 4];
+        (roots(&c, &mut times) > 0).then_some(times[0] * dt)
+    };
+    let outer = (distance < max && distance + reach >= max).then(|| hit(max)).flatten();
+    let inner = (min > 0. && distance > min && distance - reach <= min).then(|| hit(min)).flatten();
+    match (outer, inner) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        _ => outer.or(inner),
+    }
+}
+
+#[test]
+fn accelerated_stop_finds_first_crossing_even_if_the_endpoint_returns() {
+    // y = 3 + 8t(1-t) crosses 4 twice; y = 3 - 8t(1-t) crosses 2 twice.
+    let first = (1. - 0.5_f64.sqrt()) / 2.;
+    for sign in [-1., 1.] {
+        let t = accelerated_stop([0., 3., 0.], [0., 8.*sign, 0.], -8.*sign, 1., 2., 4.);
+        assert!((t.unwrap() - first).abs() < 1e-12);
+    }
+}
+
 // A single chord can cut inside the orbit and miss a narrow obstacle.
 // Bound its sagitta by a fraction of the bob's smallest half extent.
 pub(super) fn sweep_steps(
@@ -44,10 +112,20 @@ pub(super) fn sweep_steps(
     let delta = sub3(q, p);
     let gap = length - len3(delta);
     let mut speed = sub3(u, v);
+    let launch_speed = len3(speed);
     let mut catch = None;
-    if let ConstraintKind::Spring { min_length, .. } = mc.kind {
-        if ma == 0. { speed[1] -= gravity * dt; }
-        if mb == 0. { speed[1] += gravity * dt; }
+    let accel = if ma == 0. { -gravity } else if mb == 0. { gravity } else { 0. };
+    if accel != 0. && (matches!(mc.kind, ConstraintKind::Spring { .. })
+        || (matches!(mc.kind, ConstraintKind::Rope { .. }) && gap > (length * 1e-5).min(1e-5))) {
+        let (min, factor) = match mc.kind {
+            ConstraintKind::Spring { min_length, .. } => (min_length, 1.),
+            _ => (0., 0.5),
+        };
+        let kick = accel * dt * factor;
+        catch = accelerated_stop(delta, speed, kick * dt, dt, min, length);
+        if catch.is_none() { return 1; }
+        speed[1] += kick;
+    } else if let ConstraintKind::Spring { min_length, .. } = mc.kind {
         if min_length > 0. {
             catch = springs::compression(delta, speed, min_length, dt).map(|(time, _)| time);
         }
@@ -57,8 +135,6 @@ pub(super) fn sweep_steps(
         }
     } else if gap.abs() > (length * 1e-5).min(1e-5) {
         if gap < 0. || !matches!(mc.kind, ConstraintKind::Rope { .. }) { return 1; }
-        if ma == 0. { speed[1] -= gravity * dt * 0.5; }
-        if mb == 0. { speed[1] += gravity * dt * 0.5; }
         let Some((time, _)) = crossing(delta, speed, length, dt) else { return 1 };
         catch = Some(time);
     }
@@ -86,7 +162,9 @@ pub(super) fn sweep_steps(
         if steps <= required || (steps == 1 && catch.is_none()) { continue; }
         let extent = len3(half) + len3(sub3(bob.center(), bob.pos));
         let reach = if catch.is_some() {
-            len3(speed) * dt * inverse / (ma + mb)
+            // The acceleration can cancel the launch by the end of the
+            // frame, even when the intermediate sweep reaches a stop.
+            launch_speed.max(len3(speed)) * dt * inverse / (ma + mb)
         } else { angle.min(2.) * radius } + extent;
         let mut area = Aabb3::from_center_extents(bob.center(), [reach; 3]);
         area.min = add3(area.min, translation.min);
