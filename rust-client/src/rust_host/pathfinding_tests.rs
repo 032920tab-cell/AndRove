@@ -255,6 +255,35 @@ fn straight_walk_subdivides_by_waypoint_spacing_and_supports_helper_methods() ->
 }
 
 #[test]
+fn tiny_agents_cannot_cross_thin_walls_between_samples() -> mlua::Result<()> {
+    let (lua, _world, _sched) = setup();
+    lua.load(r#"
+        local v = Vector3.new
+        local function block(size, pos)
+            local p = Instance.new("Part", workspace)
+            p.Anchored, p.Size, p.Position = true, size, pos
+            return p
+        end
+        block(v(32,2,12),v(0,-1,0))
+        local service = game:GetService("PathfindingService")
+        local function route(jump)
+            local path = service:CreatePath({AgentRadius=0.05,AgentCanJump=jump,WaypointSpacing=32})
+            path:ComputeAsync(v(-8,1,0),v(8,1,0))
+            return path
+        end
+        local open = route(false)
+        assert(open.Status==Enum.PathStatus.Success and open:CheckOcclusionAsync(1)==-1)
+        local wall = block(v(.05,16,32),v(.2,8,0))
+        assert(open:CheckOcclusionAsync(1)>0,"missed new wall")
+        assert(route(false).Status==Enum.PathStatus.NoPath,"walked through wall")
+        assert(route(true).Status==Enum.PathStatus.NoPath,"jumped through wall")
+        wall.CanCollide=false
+        assert(open:CheckOcclusionAsync(1)==-1)
+        assert(route(false).Status==Enum.PathStatus.Success)
+    "#).exec()
+}
+
+#[test]
 fn routes_around_tall_wall_and_ignores_non_collidable_parts() -> mlua::Result<()> {
     let (lua, _world, _sched) = setup();
     lua.load(

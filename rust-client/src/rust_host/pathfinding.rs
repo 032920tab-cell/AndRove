@@ -3221,6 +3221,12 @@ struct RawNode {
     label: String,
 }
 
+// A fixed minimum stride can leave a gap wider than a small agent.
+// Match the air-clearance probe's lower bound to cap work for tiny radii.
+fn probe_stride(radius: f64, usual: f64) -> f64 {
+    usual.min((radius - 0.02).max(0.05))
+}
+
 fn check_walk_step(
     nav: &NavWorld,
     params: &AgentParameters,
@@ -3233,7 +3239,8 @@ fn check_walk_step(
         return false;
     }
     let dist_xz = (p2[0] - p1[0]).hypot(p2[2] - p1[2]);
-    let samples = ((dist_xz / (params.radius * 0.6).clamp(0.45, 1.0)).ceil() as usize).max(2);
+    let step = probe_stride(params.radius, (params.radius * 0.6).clamp(0.45, 1.0));
+    let samples = ((dist_xz / step).ceil() as usize).max(2);
     let step_band = STEP_CLIMB.min(params.height * 0.6);
 
     if dy >= -STEP_CLIMB - 1e-4 {
@@ -3329,7 +3336,8 @@ fn check_jump_arc(
     }
 
     // Try candidate clearance heights from lowest needed up to `p1[1] + MAX_JUMP_HEIGHT` (`7.2` studs).
-    let samples = ((dist_xz / (params.radius * 0.5).clamp(0.45, 0.9)).ceil() as usize).max(3);
+    let step = probe_stride(params.radius, (params.radius * 0.5).clamp(0.45, 0.9));
+    let samples = ((dist_xz / step).ceil() as usize).max(3);
     for step_idx in 0..=6 {
         let y_clear = min_foot_y + (max_foot_y - min_foot_y) * (step_idx as f64 / 6.0);
         // 1. Ascent at takeoff `(p1.x, p1.z)`.
@@ -3405,7 +3413,8 @@ fn check_climb_step(
     if !nav.cylinder_air_clear(p1[0], p1[2], params.radius, p1[1]+0.08, head) {
         return false;
     }
-    let steps = (dist_xz / params.radius.clamp(0.25,1.)).ceil() as usize;
+    let stride = probe_stride(params.radius, params.radius.clamp(0.25, 1.));
+    let steps = (dist_xz / stride).ceil() as usize;
     (1..steps).all(|i| {
         let t = i as f64 / steps as f64;
         nav.cylinder_air_clear(p1[0]+(p2[0]-p1[0])*t, p1[2]+(p2[2]-p1[2])*t,
@@ -4248,7 +4257,7 @@ fn walk_los_clear(
     if dist <= 1e-5 {
         return true;
     }
-    let step = (params.radius * 0.45).clamp(0.4, 0.9);
+    let step = probe_stride(params.radius, (params.radius * 0.45).clamp(0.4, 0.9));
     let n = ((dist / step).ceil() as usize).max(2);
     if nav.crosses_forbidden_floor(p1,p2,n) { return false; }
     for i in 1..n {
